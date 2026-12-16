@@ -736,9 +736,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-01A](#kv-01a) | 公共分页管理器CPU回归（原5项＋3项LRU） | 已实现（正式C++页管理器；Python编排/报告） | 已通过（2026-11-30用户回传132543Z页池退出码0、8/8 PASS；非代理运行） | 验收成功 | 覆盖完整页/内容、位置隔离、多池前缀、活动清理、淘汰及LRU冷尾页/复用观测/受保护后代；不替代GPU、S11-06～08或完整跨路径验收 |
 | [KV-02](#kv-02) | 普通 TP / Attention DP/EP KV 布局统一 | 未实现 | 待验证 | 未验收 | 讨论布局、管理接口与迁移范围 |
 | [KV-03](#kv-03) | [KV 分层缓存命令行总开关](../docs/kv_hierarchical_cache.md#cli) | 待实现 | 待验证 | 未验收 | 对齐 SGLang 的 `--enable-hierarchical-cache`，核对默认关闭和显式开启行为 |
-| [KV-04](#kv-04) | [KV 分层缓存自动分配的主机内存占比上限](../docs/kv_hierarchical_cache.md#capacity) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-host-memory-fraction`，核对默认值、取值范围和同机各 Rank 的合计预算 |
-| [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache.md#write-policy) | 方案待确认 | 待验证 | 未验收 | 建议引入 `--hicache-write-policy`，对齐三种策略名称和默认值 |
-| [KV-06](#kv-06) | PD 分离场景下的 KV 分层缓存 | 待讨论 | 待定 | 未验收 | 后续单独讨论 P、D 两端的缓存配置及其与 KV 交接的关系 |
+| [KV-04](#kv-04) | [KV 分层缓存自动分配的主机内存占比上限](../docs/kv_hierarchical_cache.md#capacity) | 待实现 | 待验证 | 未验收 | 本机先预留 10 GiB，再按 `--hicache-host-memory-fraction`（默认 `0.8`）计算同一实例所有本地 Rank 的合计上限 |
+| [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache.md#write-policy) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-write-policy`，默认 `write_through`，可选 `write_through_selective`、`write_back` |
+| [KV-06](#kv-06) | [P、D 独立配置分层缓存](../docs/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 核对 P、D 分别启停的四种组合 |
+| [KV-06A](#kv-06a) | [D 端 CPU 前缀命中免重复传输](../docs/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 在 PD-36 基础上核对 D 本地回载范围和 P → D 实际传输范围 |
+| [KV-06B](#kv-06b) | [P → D 交接与本地回载期间的页保护](../docs/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 核对在途页不会被提前回收或覆盖，结束后解除相应占用 |
 | [KV-07](#kv-07) | [KV 分层缓存传输后端选择](../docs/kv_hierarchical_cache.md#io-backend) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-io-backend`，默认 `auto`，支持指定 `direct` 或 `kernel` |
 | [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 待实现 | 待验证 | 未验收 | 第一阶段 `--hicache-host-memory-mode` 默认且仅支持 `cache`，拒绝 `buffer_only` |
 | [KV-09](#kv-09) | [主机内存中转模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 后续阶段（依赖 L3） | 待验证 | 未验收 | 接入 L3 后支持 `buffer_only`，核对传输完成后缓冲区复用及 L3 回载 |
@@ -753,9 +755,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
 | [OBS-01](#obs-01) | 推理性能（TTFT、ITL、输出吞吐量） | 待核对 | 待验证 | 未验收 | 用请求时间戳和输出 Token 数复算 |
-| [OBS-02](#obs-02) | 资源利用（GPU 利用率、显存占用、内存带宽） | 待核对 | 待验证 | 未验收 | 按设备和采样时间核对硬件读数 |
+| [OBS-02](#obs-02) | 资源利用（GPU 利用率、显存占用、内存带宽） | 待核对 | 待验证 | 未验收 | 由外部工具独立采集，按设备和采样时间核对硬件读数 |
 | [OBS-03](#obs-03) | 缓存监控（KV Cache 使用率、前缀缓存命中率） | 待核对 | 待验证 | 未验收 | 对照页池占用和前缀复用记录 |
 | [OBS-04](#obs-04) | 调度监控（排队时间、请求并发数、抢占次数） | 待核对 | 待验证 | 未验收 | 对照请求入队、运行和抢占事件 |
+| [OBS-05](#obs-05) | 推理服务指标采集开关 | 待实现 | 待验证 | 未验收 | 默认关闭，显式指定 `--enable-metrics` 后开启，核对关闭时跳过额外统计 |
 
 ### 验证规则
 
@@ -6551,6 +6554,7 @@ PD 分离实现清单。调整方案见 [Pull 校验前移](../docs/pd_disaggreg
 push 由 P 跳过相应发送范围，pull 由 D 跳过相应读取范围。C++ 负责缓存匹配、
 范围协商、映射与生命周期，CUDA C++ 执行必要的本地恢复及 GPU 拷贝，Python 仅做
 配置、接口适配与测试。现有 D→P 回传的本地优先复用不能替代本项。
+D 从本地 CPU 回载前缀的情况见 [KV-06A](#kv-06a)，与 P → D 交接并行时的页保护见 [KV-06B](#kv-06b)。
 
 **验收范围与通过标准**：
 
@@ -9510,7 +9514,7 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 ## KV 分层缓存
 
-见 [FT KV Cache 分层存储设计](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入范围、写入时机、CPU 淘汰策略和前缀回载流程。
+见 [FT KV 分层缓存功能清单](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入范围、写入时机、CPU 淘汰策略、前缀回载流程及[可观测性](../docs/kv_hierarchical_cache.md#metrics)。
 
 <a id="kv-03"></a>
 
@@ -9519,7 +9523,7 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 2026-12-15 用户确认 FT 采用 SGLang 的总开关模式，命令行参数与 SGLang 同名。
 
 - 主参数为 `--enable-hierarchical-cache`，兼容 SGLang 的别名 `--enable-hicache`。两者是同一个布尔开关，无需附加参数值。
-- 默认关闭，省略开关时保留现有 KV 缓存行为。后续引入的 `--hicache-*` 参数沿用 SGLang 对应名称，单独指定这些参数不会开启分层缓存。
+- 默认关闭，省略开关时保留现有 KV 缓存行为。单独指定 `--hicache-*` 子参数或[服务指标开关](#obs-05)不会开启分层缓存。
 - 命令行验收覆盖省略开关、使用主参数、使用别名三种情况，检查正式服务入口解析并传递的开关值依次为关闭、开启、开启。
 
 命名依据见 [SGLang 服务参数说明](https://docs.sglang.io/docs/advanced_features/server_arguments#hierarchical-cache)及 [memory.py:109–112](https://github.com/sgl-project/sglang/blob/e64bd2a5ffefaef081d5736e72bb7e14446261cd/python/sglang/srt/arg_groups/fields/memory.py#L109-L112)。
@@ -9528,12 +9532,13 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 **KV-04｜自动分配的主机内存占比上限**
 
-2026-12-15 用户要求 FT 沿用 SGLang 的 `--hicache-host-memory-fraction` 参数。
+2026-12-15 用户要求 FT 沿用 SGLang 的 `--hicache-host-memory-fraction` 参数。2026-12-16 用户确认自动分配时固定预留 10 GiB，再按比例计算[主机内存预算](../docs/kv_hierarchical_cache.md#capacity)，第一阶段不新增预留量参数。
 
 - 接受浮点数，默认 `0.8`，取值范围为 `(0, 1]`。仅在开启 [KV 分层缓存](#kv-03) 且自动分配容量时生效。
-- 同一实例在本机的所有 Rank 共用一份 CPU KV 缓存预算。预算上限为扣除系统预留后可用的主机内存乘以该比例，实际分配可以更少。
-- 例如扣除预留后还有 100 GiB 可用内存，比例为 `0.8`，则本机 4 个 Rank 合计上限为 80 GiB，均分时每个 Rank 的预算为 20 GiB。
-- 验收时核对省略参数、显式传入 `0.5` 和 `1` 的配置结果，检查拒绝零、负数和大于 1 的值，并核对同机多 Rank 的合计预算。
+- 按主机可用内存和容器剩余额度确定可用量。同一实例在本机只扣除一次 10 GiB，所有本地 Rank 的合计上限为 `max(0, 可用量 − 10 GiB) × 内存占比`。
+- 例如预留前可用量为 100 GiB，默认比例下本机合计上限为 72 GiB，4 个 Rank 均分时每个 Rank 的预算为 18 GiB。
+- 验收时核对省略参数、显式传入 `0.5` 和 `1` 的结果，检查拒绝零、负数和大于 1 的比例。核对可用量不超过 10 GiB 时预算为零，同机多 Rank 时只扣一次预留。
+- 多个独立实例之间如何协调预算以避免超分，留待单独讨论。
 
 参数定义及自动分配条件见 SGLang [memory.py:133–136](https://github.com/sgl-project/sglang/blob/e64bd2a5ffefaef081d5736e72bb7e14446261cd/python/sglang/srt/arg_groups/fields/memory.py#L133-L136) 和 [hicache_hook.py:167–176](https://github.com/sgl-project/sglang/blob/e64bd2a5ffefaef081d5736e72bb7e14446261cd/python/sglang/srt/arg_groups/hicache_hook.py#L167-L176)。
 
@@ -9541,15 +9546,27 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 **KV-05｜写入策略选择**
 
-2026-12-15 讨论引入 SGLang 的 `--hicache-write-policy`。建议默认直写 `write_through`，另支持选择性直写 `write_through_selective` 和淘汰时写回 `write_back`。三种策略的触发条件与示例见[写入策略说明](../docs/kv_hierarchical_cache.md#write-policy)。
+2026-12-15 讨论引入 SGLang 的 `--hicache-write-policy`。2026-12-16 用户确认默认采用直写 `write_through`。另外两种可选策略为选择性直写 `write_through_selective` 和淘汰时写回 `write_back`。三种策略的触发条件与示例见[写入策略说明](../docs/kv_hierarchical_cache.md#write-policy)。
 
-本项验收命令行策略选择。核对省略参数时的默认值、三个合法值的解析与传递、非法值的拒绝行为，以及单独指定策略时总开关保持关闭。实际 KV 传输与前缀复用需独立验证。
+本项验收命令行策略选择。核对省略参数与显式指定 `write_through` 等效、三个合法值的解析与传递、非法值的拒绝行为，以及单独指定策略时总开关保持关闭。实际 KV 传输与前缀复用需独立验证。
 
 <a id="kv-06"></a>
 
-**KV-06｜PD 分离场景下的 KV 分层缓存**
+**KV-06｜P、D 独立配置分层缓存**
 
-2026-12-15 用户要求先记录议题，后续单独讨论。届时再确定 P 端和 D 端能否独立启用分层缓存，以及 CPU 缓存命中时如何与 P → D 的 KV 交接配合。
+2026-12-16 用户确认[PD 分离场景的三项设计](../docs/kv_hierarchical_cache.md#pd-handoff)。P、D 各自使用分层缓存总开关，核对两端均关闭、仅 P 开启、仅 D 开启和两端均开启四种配置。启用本地分层缓存不会自动开启 D → P 历史回传。
+
+<a id="kv-06a"></a>
+
+**KV-06A｜D 端 CPU 前缀命中免重复传输**
+
+在 [PD-36](#pd-36) 的范围协商中纳入 D 端 CPU 可回载的有效前缀。分别核对 push、pull 下 D 端已有的 GPU 页、从 CPU 回载的页和从 P 接收的页。三者应覆盖完整交接范围，已复用的部分不重复传输。核对实际传输字节数，全部所需 KV 就绪后才能开始生成。
+
+<a id="kv-06b"></a>
+
+**KV-06B｜P → D 交接与本地回载期间的页保护**
+
+核对 P 端传输源页、D 端本地复用页、CPU 回载源页和 GPU 目标页的占用。正常完成、取消或失败时，都要等相应在途访问结束后才能解除传输占用。仍被计算或其他请求引用的页不得回收或覆盖。
 
 <a id="kv-07"></a>
 
@@ -9672,7 +9689,8 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 **OBS-02｜资源利用**
 
-逐卡核对 GPU 利用率和显存占用。内存带宽注明测量对象、单位和采样区间。
+GPU 硬件指标由外部工具独立采集，不受 [`--enable-metrics`](#obs-05) 控制。
+用 nvidia-smi 或 DCGM 逐卡核对 GPU 利用率和显存占用。内存带宽注明测量对象、单位和采样区间。
 估算值标记为 `estimated`，实际 GPU 显存带宽以 Nsight Compute 采集的硬件指标核验。
 
 <a id="obs-03"></a>
@@ -9688,6 +9706,14 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 按请求核对每段入队至获调度的等待时间，按同一时刻运行中的请求数核对并发数。
 按实际抢占事件计次，区分首次排队与抢占后重新排队。
+
+<a id="obs-05"></a>
+
+**OBS-05｜推理服务指标采集开关**
+
+2026-12-16 用户确认采用 `--enable-metrics` 作为服务级开关。默认关闭，显式指定后开启推理性能、缓存及调度指标采集。[KV 分层缓存](../docs/kv_hierarchical_cache.md#metrics)与指标采集独立启用。
+
+验收时用同一组请求分别核对开关两种状态。关闭时跳过仅用于监控的计时、计数和汇总，保留调度和缓存策略所需的状态。开启时核对服务指标随请求更新。两种状态均不自动启动 GPU 硬件分析工具。
 
 ## Attention DP/EP 后续功能与优化
 

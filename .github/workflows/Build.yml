@@ -1,4 +1,4 @@
-name: Action Build
+name: Build WeaveInfer
 on: [push]
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
         #ls ${NDK}/build/cmake/android.toolchain.cmake
     #    cmake -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_CXX_COMPILER=/usr/bin/g++ -DCMAKE_TOOLCHAIN_FILE=${NDK}/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DCMAKE_CXX_FLAGS=-march=armv8.2a+dotprod ..
     #    make -j -B
-    #    cp main fastllm-main-android
+    #    cp main weaveinfer-main-android
         
     - name: Install dependencies
       run: |
@@ -37,12 +37,12 @@ jobs:
         cd build-x86
         cmake .. -DUSE_CUDA=OFF
         make -j $(nproc)
-        cp main fastllm-main-x86_64
+        cp main weaveinfer-main-x86_64
         
     - name: Export and Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: Output
+        name: WeaveInfer
         path: |
-            build-android/fastllm-main-android
-            build-x86/fastllm-main-x86_64
+            build-android/weaveinfer-main-android
+            build-x86/weaveinfer-main-x86_64

@@ -35,8 +35,8 @@ RUN apt install ./amdgpu-install_6.3.60303-1_all.deb -y
 RUN amdgpu-install --usecase=hiplibsdk,rocm,dkms -y
 RUN apt-get install python-is-python3 -y
 RUN apt-get install python3.12-venv -y
-RUN python3 -m venv ~/ftllm
-#RUN source ~/ftllm/bin/activate
+RUN python3 -m venv ~/weaveinfer
+#RUN source ~/weaveinfer/bin/activate
 #RUN pip install setuptools wheel -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple
 
 #RUN apt remove --purge cmake -y

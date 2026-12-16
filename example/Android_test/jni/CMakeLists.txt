@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18.1)
-project("fastllm_jni")
+project("weaveinfer_jni")
 
 set(FASTLLM_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --std=c++17 -O2")
@@ -67,6 +67,6 @@ include_directories(
     ${FASTLLM_ROOT}/third_party/gguf
     ${FASTLLM_ROOT}/third_party/flashinfer)
 
-add_library(fastllm SHARED ${FASTLLM_SOURCES} jni_bridge.cpp)
+add_library(weaveinfer SHARED ${FASTLLM_SOURCES} jni_bridge.cpp)
 find_library(log-lib log)
-target_link_libraries(fastllm ${log-lib})
+target_link_libraries(weaveinfer ${log-lib})

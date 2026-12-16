@@ -1,2 +1,3 @@
 ./models
-./build/
+/build*/
+/test/distributed/results/

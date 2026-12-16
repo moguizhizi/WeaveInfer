@@ -433,7 +433,7 @@ cmake --build "$ATTENTION_EP_BUILD" --target weaveinfer_process_tp_package -j 4
 每层Attention/MoE输出、final norm和logits，记录完整张量与末Token各自的max/mean误差、
 不同元素数及首个差异位置。最早不同阶段是观测到的计算边界，不等于已证明具体算子错误。
 
-完整FP16轨迹默认仍限制32 MiB。本入口只向子进程设置`FASTLLM_MOE_TRACE_MAX_MIB=256`，
+完整FP16轨迹默认仍限制32 MiB。本入口只向子进程设置`WEAVEINFER_MOE_TRACE_MAX_MIB=256`，
 该变量只接受32或256，且仍计入原有512 MiB总工作区预算。长Prompt的二进制文件按块比较，
 不展开为全部Python浮点对象。以1024-token、2048隐藏宽度、24层为例，每rank每次快照约
 196 MiB；两组合含warmup共约2.3 GiB文件。仅诊断需要这些快照，不输出性能结果。
@@ -456,7 +456,7 @@ cmake --build "$ATTENTION_EP_BUILD" --target weaveinfer_process_tp_package -j 4
 Eager/Prefix-off路径。两请求和四请求各做一次Prefill warmup与一次正式采集，
 每次End并核验KV释放，不执行后续Decode、HF对齐或性能测试。
 
-只向本次子进程设置`FASTLLM_MOE_BLOCK_TRACE_DIR`，与完整逐层快照互斥。
+只向本次子进程设置`WEAVEINFER_MOE_BLOCK_TRACE_DIR`，与完整逐层快照互斥。
 观察器在第0层原有路由计数同步后，按实际专家行数预建空间；GPU快照最多256 MiB，
 仍计入原512 MiB总工作区预算。之后只在原stream追加D2D复制，最终统一读回；
 不更换GEMM、路由、累加精度、NCCL调用或同步位置。含warmup共16份rank快照，
@@ -730,7 +730,7 @@ Prompt长度、专家GEMM形状和HF缓存/完整计算的舍入差异均需结�
 正式`StepMoe`完整历史Eager前向中的Embedding、每层Attention残差、MoE残差，
 以及最终Norm的末Token输出。输入仍为原失败的实际Token历史。
 
-采集默认关闭，仅诊断子进程设置`FASTLLM_MOE_TRACE_DIR`。它要求Prefix/Graph关闭、
+采集默认关闭，仅诊断子进程设置`WEAVEINFER_MOE_TRACE_DIR`。它要求Prefix/Graph关闭、
 位置零的Begin；Decode和不支持模式明确拒绝，不静默回退。快照区最多32 MiB，计入
 原有512 MiB工作区预算；源张量、算子选择、stream及计算顺序不变。每阶段只在原
 stream复制快照，无逐层同步；一次整体读回后在原有最终同步之后落盘。临时快照
@@ -907,7 +907,7 @@ bash test/distributed/run_attention_ep_v100.sh reproduce f16_bias_ep4_graph1_pre
 ```bash
 cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 export PYTHONPATH="$PWD/tools"
-/venv/main/bin/python3 -m fastllm_pytools.cli run \
+/venv/main/bin/python3 -m weaveinfer.cli run \
   /home/models/Qwen1.5-MoE-A2.7B-Chat \
   --tp-backend process --dp 1 --tp 1 --attention-dp 4 --ep 4 \
   --tp-binary build-attention-ep-cu126/weaveinfer_moe_generate \

@@ -9,7 +9,7 @@ WeaveInfer 是基于 [FastLLM](https://github.com/ztxz16/fastllm) 持续开发�
 | 进程后端 `process`（实验性） | Linux + NVIDIA GPU 上的多副本、张量并行、Attention DP/EP 和预填充与解码分离 | [双卡运行 Qwen3](#快速开始) |
 | 线程后端 `thread`（默认） | 更多模型和量化格式、CPU/GPU 混合推理、WebUI 和工具调用 | [构建线程后端](#线程后端) |
 
-**从本仓库源码构建。** 本地发行包名为 `weaveinfer`，原生构建目标使用 `weaveinfer_` 前缀。Python 导入名和命令仍为 `ftllm`，请使用独立虚拟环境，避免覆盖上游包。见 [发行名 setup.py:13](tools/scripts/setup.py#L13) 和 [命令入口 setup.py:61](tools/scripts/setup.py#L61)。
+**从本仓库源码构建。** 发行包、Python 导入名和命令均为 `weaveinfer`，项目环境变量使用 `WEAVEINFER_` 前缀。升级旧工程时请在新构建目录中重新构建并安装，参见[迁移说明](docs/migration.md)。
 
 ## 快速开始
 
@@ -38,27 +38,27 @@ export PYTHONPATH="$PWD/build-process-tp/process-tp-python"
 
 ### 查看设备分配并生成文本
 
-将 `MODEL` 指向本地 [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) 目录，包含 `config.json`、Safetensors 权重、分词器和对话模板。进程后端读取本地文件，支持未量化的 `qwen3` 和 `qwen2_moe` 模型。见 [process_tp.py:180](tools/fastllm_pytools/process_tp.py#L180)。
+将 `MODEL` 指向本地 [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) 目录，包含 `config.json`、Safetensors 权重、分词器和对话模板。进程后端读取本地文件，支持未量化的 `qwen3` 和 `qwen2_moe` 模型。见 [process_tp.py:180](tools/weaveinfer/process_tp.py#L180)。
 
 ```bash
 export MODEL="$HOME/models/Qwen3-1.7B"
 export CUDA_VISIBLE_DEVICES=0,1
-python -m ftllm.cli run "$MODEL" --tp-backend process --tp 2 --parallel-plan
+python -m weaveinfer.cli run "$MODEL" --tp-backend process --tp 2 --parallel-plan
 ```
 
 双卡示例中，检查输出的 JSON，确认 `total_gpus` 为 `2`，`replicas` 中有一个包含两张卡的副本。预览只查询设备和规划分配，不加载权重或启动工作进程。
 
 ```bash
-python -m ftllm.cli run "$MODEL" --tp-backend process --tp 2 \
+python -m weaveinfer.cli run "$MODEL" --tp-backend process --tp 2 \
   --prompt '用一句话解释什么是张量并行。' --max-new-tokens 32
 ```
 
-当前进程入口使用 FP16。规划请求长度时需满足 `套用对话模板后的输入 token 数 + 最大输出 token 数 − 1 ≤ 2048`，见 [qwen3_process_chat.py:28](tools/fastllm_pytools/qwen3_process_chat.py#L28)。
+当前进程入口使用 FP16。规划请求长度时需满足 `套用对话模板后的输入 token 数 + 最大输出 token 数 − 1 ≤ 2048`，见 [qwen3_process_chat.py:28](tools/weaveinfer/qwen3_process_chat.py#L28)。
 
 ### 启动本地服务
 
 ```bash
-python -m ftllm.cli serve "$MODEL" --tp-backend process --tp 2 \
+python -m weaveinfer.cli serve "$MODEL" --tp-backend process --tp 2 \
   --host 127.0.0.1 --port 8000 --model_name qwen3
 ```
 
@@ -71,7 +71,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen3","messages":[{"role":"user","content":"你好，请介绍一下自己。"}],"max_tokens":32}'
 ```
 
-从 `choices[0].message.content` 读取回复。进程服务支持文本对话和 SSE 流式输出，暂不接受工具调用或多模态消息。见 [请求校验 qwen3_process_server.py:38](tools/fastllm_pytools/qwen3_process_server.py#L38) 和 [HTTP 路由 qwen3_process_server.py:529](tools/fastllm_pytools/qwen3_process_server.py#L529)。
+从 `choices[0].message.content` 读取回复。进程服务支持文本对话和 SSE 流式输出，暂不接受工具调用或多模态消息。见 [请求校验 qwen3_process_server.py:38](tools/weaveinfer/qwen3_process_server.py#L38) 和 [HTTP 路由 qwen3_process_server.py:529](tools/weaveinfer/qwen3_process_server.py#L529)。
 
 ## 并行架构
 
@@ -101,13 +101,13 @@ flowchart TD
     B0 <-->|AllReduce| B1
 ```
 
-1. **分配请求。** Python 服务负责分词、排队和副本选择。普通进程 DP 支持按负载、轮询或前缀匹配路由。见 [DP 设计](docs/dp/README.md) 和 [process_dp.py:168](tools/fastllm_pytools/process_dp.py#L168)。
+1. **分配请求。** Python 服务负责分词、排队和副本选择。普通进程 DP 支持按负载、轮询或前缀匹配路由。见 [DP 设计](docs/dp/README.md) 和 [process_dp.py:168](tools/weaveinfer/process_dp.py#L168)。
 2. **计算分片。** C++ 协调器向组内每张卡的工作进程下发相同的 token。CUDA C++ 内核执行各自的分片，注意力输出投影和 MLP 下投影分别通过 AllReduce 求和。见 [TP 框架图](docs/tp/README.md) 和 [qwen3_layer.cu:929](src/distributed/qwen3_layer.cu#L929)、[qwen3_layer.cu:947](src/distributed/qwen3_layer.cu#L947)。
 3. **生成下一个 token。** 协调器拼接词表分片并采样，将新 token 发回同组工作进程，各卡复用自己的 KV 继续解码。见 [process_group.cpp:472](src/distributed/process_group.cpp#L472) 和 [qwen3_generation.cpp:80](src/distributed/qwen3_generation.cpp#L80)。
 
 ### MoE 专家并行与 PD 分离
 
-- **[Attention DP + EP](docs/attention_dp_ep/README.md)** 复用同一组 GPU。Qwen2 MoE 的路由专家按 `专家编号 % EP 卡数` 分配。NCCL AllGather 汇集隐藏状态与路由信息，ReduceScatter 将专家贡献送回请求所在卡。当前要求 `dp=tp=1`，`attention_dp=ep` 可取 1、2 或 4。要改用普通 DP×TP，显式指定 `--moe-parallel-mode tp`。见 [parallel_config.py:16](tools/fastllm_pytools/parallel_config.py#L16) 和 [parallel_config.py:148](tools/fastllm_pytools/parallel_config.py#L148)。
+- **[Attention DP + EP](docs/attention_dp_ep/README.md)** 复用同一组 GPU。Qwen2 MoE 的路由专家按 `专家编号 % EP 卡数` 分配。NCCL AllGather 汇集隐藏状态与路由信息，ReduceScatter 将专家贡献送回请求所在卡。当前要求 `dp=tp=1`，`attention_dp=ep` 可取 1、2 或 4。要改用普通 DP×TP，显式指定 `--moe-parallel-mode tp`。见 [parallel_config.py:16](tools/weaveinfer/parallel_config.py#L16) 和 [parallel_config.py:148](tools/weaveinfer/parallel_config.py#L148)。
 - **[预填充与解码分离](docs/pd_disaggregation/RUNNING.md)** 允许单独分配两阶段的 GPU。预填充端建立 KV，C++ 通过 CUDA IPC 和异步 GPU 拷贝交接缓存。解码端重算输入末尾的 token，随后生成全部输出。部署前检查两组设备间的 P2P 访问能力。见 [PD 架构](docs/pd_disaggregation/README.md) 和 [pd_cuda.cpp:213](src/distributed/pd_cuda.cpp#L213)。
 
 ## 线程后端
@@ -121,7 +121,7 @@ unset PYTHONPATH
 cmake -S . -B build-thread -DUSE_CUDA=ON -DCUDA_ARCH=native -DUSE_NUMAS=OFF
 cmake --build build-thread --target weaveinfer_tools -j 4
 python -m pip install ./build-thread/tools
-ftllm run "$HOME/models/Qwen3-1.7B" --device cuda
+weaveinfer run "$HOME/models/Qwen3-1.7B" --device cuda
 ```
 
 <a id="3-如何设定运行设备"></a>
@@ -132,9 +132,9 @@ ftllm run "$HOME/models/Qwen3-1.7B" --device cuda
 | --- | --- |
 | 指定设备 | `--device cuda` 使用 GPU，`--device cpu` 使用 CPU。支持混合部署的 MoE 模型可另加 `--moe_device cpu` |
 | 配置精度 | `--dtype` 设置权重类型，`--moe_dtype` 单独指定专家权重类型。详见[分层精度配置](docs/dtype_config.md) |
-| 切换入口 | `ftllm tui` 打开部署向导，`ftllm webui` 启动网页，`ftllm serve` 启动 API，`ftllm export` 导出模型 |
+| 切换入口 | `weaveinfer tui` 打开部署向导，`weaveinfer webui` 启动网页，`weaveinfer serve` 启动 API，`weaveinfer export` 导出模型 |
 
-使用 [NUMA 混合推理](docs/mixforward.md)前需安装 NUMA 开发库，并在构建时改用 `-DUSE_NUMAS=ON`。如需导出量化权重，可用 `ftllm export "$HOME/models/Qwen3-1.7B" -o "$HOME/models/Qwen3-1.7B-INT4" --dtype int4 -t 16`，请指定新的输出目录。
+使用 [NUMA 混合推理](docs/mixforward.md)前需安装 NUMA 开发库，并在构建时改用 `-DUSE_NUMAS=ON`。如需导出量化权重，可用 `weaveinfer export "$HOME/models/Qwen3-1.7B" -o "$HOME/models/Qwen3-1.7B-INT4" --dtype int4 -t 16`，请指定新的输出目录。
 
 [参数说明](docs/demo_arguments.md) · [模型列表](docs/models.md) · [自定义模型](docs/custom.md) · [CPU 权重卸载](docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md) · [常见问题](docs/faq.md)
 
@@ -144,7 +144,7 @@ ftllm run "$HOME/models/Qwen3-1.7B" --device cuda
 
 ### 工具调用
 
-线程服务可通过 `--tool_call_parser` 选择解析器，通过 `--chat_template` 指定匹配模型的对话模板。见 [util.py:578](tools/fastllm_pytools/util.py#L578) 和[工具调用示例](test/toolcall/README.md)。
+线程服务可通过 `--tool_call_parser` 选择解析器，通过 `--chat_template` 指定匹配模型的对话模板。见 [util.py:578](tools/weaveinfer/util.py#L578) 和[工具调用示例](test/toolcall/README.md)。
 
 ## 量化与算子
 

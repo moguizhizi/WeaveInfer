@@ -145,7 +145,7 @@ D 副本 2 所需的 KV 和原始请求就绪后，从首个输出 Token 开始�
 该选项原有的权重一致性责任仍适用。运行方式见 [运行说明](RUNNING.md#router-请求模型名)。
 
 实现边界：Python 在既有 HTTP 接口适配层校验请求字段和构造错误响应，见
-[router.py:68](../../tools/fastllm_pytools/pd/router.py#L68)；
+[router.py:68](../../tools/weaveinfer/pd/router.py#L68)；
 C++ 继续负责服务选择、P/D 配对及 KV 元信息中的模型一致性检查，CUDA C++ 负责实际 GPU 传输。
 本项不提供多模型加载、动态切换或多模型路由。
 独立回归调用正式 Python HTTP 入口，替换分词器、生成器与原生重试预算，覆盖两个接口、
@@ -637,7 +637,7 @@ Router 依次请求 P Prefill、D 准备接收空间、D 拉取，见
 
 | 图中位置 | 检查内容 | 当前代码 |
 |---|---|---|
-| A：第 5 步收到源 meta 后、第 6 步申请读取占用前 | 解析元信息；用传输 ID 查 D 本地记录，再核对完整请求身份；核对源描述与配对预留的模型、布局、GPU 和 Head 范围。 | [service.py:238](../../tools/fastllm_pytools/pd/service.py#L238)、[pd_service.cpp:55](../../src/distributed/pd_service.cpp#L55)、[pd_pairing.cpp:152](../../src/distributed/pd_pairing.cpp#L152) |
+| A：第 5 步收到源 meta 后、第 6 步申请读取占用前 | 解析元信息；用传输 ID 查 D 本地记录，再核对完整请求身份；核对源描述与配对预留的模型、布局、GPU 和 Head 范围。 | [service.py:238](../../tools/weaveinfer/pd/service.py#L238)、[pd_service.cpp:55](../../src/distributed/pd_service.cpp#L55)、[pd_pairing.cpp:152](../../src/distributed/pd_pairing.cpp#L152) |
 | B：第 6 步成功后、第 7 步实际拷贝前 | 同时使用 P 源 meta 和 D 目标 meta，复查身份、模型/KV 语义、前缀和 Token 范围；检查源覆盖、目标范围重复及缺失，生成拷贝映射。 | 调用入口 [pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250)；身份/布局 [pd_metadata.cpp:109](../../src/distributed/pd_metadata.cpp#L109)；目标重复 [pd_metadata.cpp:141](../../src/distributed/pd_metadata.cpp#L141)；源覆盖 [pd_metadata.cpp:166](../../src/distributed/pd_metadata.cpp#L166)；目标完整性 [pd_metadata.cpp:193](../../src/distributed/pd_metadata.cpp#L193) |
 | C：独立测试，不是线上额外步骤 | 将 meta 转成 JSON，再解析回来，断言前后对象一致。 | [check_protocol.py:280](../../test/distributed/pd/check_protocol.py#L280) |
 
@@ -687,7 +687,7 @@ P 计算与 D 准备的完成顺序不固定，图中的上下排布不表示 D 
 
 | 图中位置 | 检查内容 | 当前代码 |
 |---|---|---|
-| A：第 2 步 P 收到 D 的目标 meta | 解析元信息；核对 Push 模式与目标归属；用传输 ID 查本地记录并核对完整身份；检查未取消、目标描述符合配对预留，且重复登记时描述未变。 | [service.py:238](../../tools/fastllm_pytools/pd/service.py#L238)、[pd_service.cpp:55](../../src/distributed/pd_service.cpp#L55)、[pd_service_transfer.cpp:168](../../src/distributed/pd_service_transfer.cpp#L168)、[pd_pairing.cpp:152](../../src/distributed/pd_pairing.cpp#L152) |
+| A：第 2 步 P 收到 D 的目标 meta | 解析元信息；核对 Push 模式与目标归属；用传输 ID 查本地记录并核对完整身份；检查未取消、目标描述符合配对预留，且重复登记时描述未变。 | [service.py:238](../../tools/weaveinfer/pd/service.py#L238)、[pd_service.cpp:55](../../src/distributed/pd_service.cpp#L55)、[pd_service_transfer.cpp:168](../../src/distributed/pd_service_transfer.cpp#L168)、[pd_pairing.cpp:152](../../src/distributed/pd_pairing.cpp#L152) |
 | 第 3 步：启动条件 | 尚未启动、未取消、本地源 meta 与远端目标 meta 均已具备，才继续提交；缺少描述时本次暂不提交，后续描述就绪时再次触发检查。 | 条件 [pd_service_transfer.cpp:186](../../src/distributed/pd_service_transfer.cpp#L186)；目标登记触发 [pd_service_transfer.cpp:182](../../src/distributed/pd_service_transfer.cpp#L182)；源准备触发 [pd_service.cpp:331](../../src/distributed/pd_service.cpp#L331) |
 | B：第 4 步生成映射、第 5 步实际拷贝前 | 同时使用 P 源 meta 与 D 目标 meta，复查身份、模型/KV 语义、前缀和 Token 范围；检查源覆盖、目标范围重复及缺失，生成拷贝映射。 | 调用入口 [pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250)；身份/布局 [pd_metadata.cpp:109](../../src/distributed/pd_metadata.cpp#L109)；目标重复 [pd_metadata.cpp:141](../../src/distributed/pd_metadata.cpp#L141)；源覆盖 [pd_metadata.cpp:166](../../src/distributed/pd_metadata.cpp#L166)；目标完整性 [pd_metadata.cpp:193](../../src/distributed/pd_metadata.cpp#L193) |
 | C：独立测试，不是线上额外步骤 | 将 meta 转成 JSON，再解析回来，断言前后对象一致；这是 Push/Pull 共用元信息类型的测试。 | [check_protocol.py:280](../../test/distributed/pd/check_protocol.py#L280) |

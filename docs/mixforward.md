@@ -8,13 +8,13 @@
 
 
 ```
-ftllm server fastllm/DeepSeek-V4-Flash
+weaveinfer server fastllm/DeepSeek-V4-Flash
 ```
 
 这时候会默认将模型的moe部分运行在numa上，非moe部分运行在cuda上，等价于如下命令：
 
 ```
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device numa
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device numa
 ```
 
 ## 将部分moe层运行在单张显卡上
@@ -23,7 +23,7 @@ ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device numa
 指定在cuda上运行
 
 ```
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'numa':19}"
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'numa':19}"
 ```
 
 上述命令中将`moe_device`设置为`"{'cuda':1,'numa':19}"`，代表`1/20`的moe层运行在cuda上，`19/20`的moe层运行在numa上
@@ -35,7 +35,7 @@ ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'nu
 当机器的内存不足以放下全部moe权重，或者希望把显卡、numa和SSD都利用起来时，可以把`moe_device`同时设置为`cuda`、`numa`和`disk`
 
 ```
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'numa':8,'disk':1}"
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'numa':8,'disk':1}"
 ```
 
 上述命令中将`moe_device`设置为`"{'cuda':1,'numa':8,'disk':1}"`，代表`1/10`的moe层运行在cuda上，`8/10`的moe层运行在numa上，`1/10`的moe层从硬盘读取并推理
@@ -47,7 +47,7 @@ ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'cuda':1,'nu
 使用下面的命令可以使用多张显卡来加速部分moe层
 
 ```
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
 ```
 
 上述命令中将`moe_device`设置为`"{'multicuda:0,1':15,'numa':85}"`，代表`15/100`的moe层使用0,1两张gpu张量并行推理，`85/100`的moe层运行在numa上
@@ -60,22 +60,22 @@ multicuda会为每张CUDA卡维护专用worker线程来执行多卡任务，减�
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `FASTLLM_DISABLE_MULTICUDA_DEDICATED_WORKERS` | 未设置 | 设为`1`、`true`等有效值时关闭multicuda专用worker，回退到通用线程池执行多卡任务。设为`0`、`false`或`off`等价于未设置。 |
-| `FASTLLM_MULTICUDA_WORKER_CPU_BASE` | `0` | 专用worker绑核的起始CPU编号。第`i`个worker会绑定到`(CPU_BASE + i) % CPU数量`。 |
-| `FASTLLM_MULTICUDA_WORKER_SPIN_ITERS` | `262144` | worker没有新任务时的忙等轮数，超过后进入条件变量等待。数值越大，任务延迟可能更低，但空闲CPU占用更高；设为`0`可以尽量减少忙等。 |
+| `WEAVEINFER_DISABLE_MULTICUDA_DEDICATED_WORKERS` | 未设置 | 设为`1`、`true`等有效值时关闭multicuda专用worker，回退到通用线程池执行多卡任务。设为`0`、`false`或`off`等价于未设置。 |
+| `WEAVEINFER_MULTICUDA_WORKER_CPU_BASE` | `0` | 专用worker绑核的起始CPU编号。第`i`个worker会绑定到`(CPU_BASE + i) % CPU数量`。 |
+| `WEAVEINFER_MULTICUDA_WORKER_SPIN_ITERS` | `262144` | worker没有新任务时的忙等轮数，超过后进入条件变量等待。数值越大，任务延迟可能更低，但空闲CPU占用更高；设为`0`可以尽量减少忙等。 |
 
 例如希望worker从CPU 16开始绑核，并减少空闲忙等：
 
 ```
-export FASTLLM_MULTICUDA_WORKER_CPU_BASE=16
-export FASTLLM_MULTICUDA_WORKER_SPIN_ITERS=4096
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
+export WEAVEINFER_MULTICUDA_WORKER_CPU_BASE=16
+export WEAVEINFER_MULTICUDA_WORKER_SPIN_ITERS=4096
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
 ```
 
 如果怀疑专用worker导致调度或绑核问题，可以临时关闭：
 
 ```
-export FASTLLM_DISABLE_MULTICUDA_DEDICATED_WORKERS=1
-ftllm server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
+export WEAVEINFER_DISABLE_MULTICUDA_DEDICATED_WORKERS=1
+weaveinfer server fastllm/DeepSeek-V4-Flash --device cuda --moe_device "{'multicuda:0,1':15,'numa':85}"
 ```
 

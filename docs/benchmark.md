@@ -2,12 +2,12 @@
 
 可以使用benchmark程序进行测速，根据不同配置、不同输入，推理速度也会有一些差别
 
-### ftllm benchmark
+### weaveinfer benchmark
 
-Python 包安装后可以直接使用 `ftllm benchmark`，也可以简写为 `ftllm bench`：
+Python 包安装后可以直接使用 `weaveinfer benchmark`，也可以简写为 `weaveinfer bench`：
 
 ``` sh
-ftllm bench Qwen/Qwen3-0.6B --device cuda --input_tokens 512 --output_tokens 128 --batch 4
+weaveinfer bench Qwen/Qwen3-0.6B --device cuda --input_tokens 512 --output_tokens 128 --batch 4
 ```
 
 常用参数：

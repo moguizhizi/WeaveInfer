@@ -9,7 +9,7 @@ WeaveInfer is a C++ inference engine built on [FastLLM](https://github.com/ztxz1
 | `process` (experimental) | Multiple replicas, tensor parallelism, Attention DP/EP, or separate prefill and decode services on Linux with NVIDIA GPUs | [Run Qwen3 on two GPUs](#quick-start) |
 | `thread` (default) | A wider range of models and quantization formats, CPU/GPU placement, WebUI, or tool calling | [Build the thread backend](#thread-backend) |
 
-**Build from this repository.** The local distribution is `weaveinfer`. Native build targets use the `weaveinfer_` prefix. The Python import and CLI still use `ftllm`, so use a separate virtual environment to avoid overwriting the upstream package. See [distribution name in setup.py:13](tools/scripts/setup.py#L13) and [CLI in setup.py:61](tools/scripts/setup.py#L61).
+**Build from this repository.** Use `weaveinfer` for the package, Python imports and the CLI. Project environment variables start with `WEAVEINFER_`. When upgrading, rebuild in a fresh directory and reinstall. See the [migration guide](docs/migration.md).
 
 ## Quick start
 
@@ -38,27 +38,27 @@ This target stages the Python package, coordinator and GPU workers together. See
 
 ### Inspect the GPU assignment and generate text
 
-Set `MODEL` to a local [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) directory containing `config.json`, Safetensors weights, tokenizer files and a chat template. The process backend reads local files and accepts unquantized `qwen3` and `qwen2_moe` checkpoints. See [process_tp.py:180](tools/fastllm_pytools/process_tp.py#L180).
+Set `MODEL` to a local [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) directory containing `config.json`, Safetensors weights, tokenizer files and a chat template. The process backend reads local files and accepts unquantized `qwen3` and `qwen2_moe` checkpoints. See [process_tp.py:180](tools/weaveinfer/process_tp.py#L180).
 
 ```bash
 export MODEL="$HOME/models/Qwen3-1.7B"
 export CUDA_VISIBLE_DEVICES=0,1
-python -m ftllm.cli run "$MODEL" --tp-backend process --tp 2 --parallel-plan
+python -m weaveinfer.cli run "$MODEL" --tp-backend process --tp 2 --parallel-plan
 ```
 
 For two GPUs, look for `total_gpus` equal to `2` and one entry in `replicas` containing both devices. The preview queries the driver and plans device placement without loading weights or starting workers.
 
 ```bash
-python -m ftllm.cli run "$MODEL" --tp-backend process --tp 2 \
+python -m weaveinfer.cli run "$MODEL" --tp-backend process --tp 2 \
   --prompt 'Explain tensor parallelism in one sentence.' --max-new-tokens 32
 ```
 
-The process backend runs in FP16. The request must satisfy `prompt tokens after chat formatting + maximum output tokens − 1 ≤ 2048`. See [qwen3_process_chat.py:28](tools/fastllm_pytools/qwen3_process_chat.py#L28).
+The process backend runs in FP16. The request must satisfy `prompt tokens after chat formatting + maximum output tokens − 1 ≤ 2048`. See [qwen3_process_chat.py:28](tools/weaveinfer/qwen3_process_chat.py#L28).
 
 ### Serve the model locally
 
 ```bash
-python -m ftllm.cli serve "$MODEL" --tp-backend process --tp 2 \
+python -m weaveinfer.cli serve "$MODEL" --tp-backend process --tp 2 \
   --host 127.0.0.1 --port 8000 --model_name qwen3
 ```
 
@@ -71,7 +71,7 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"qwen3","messages":[{"role":"user","content":"Please introduce yourself."}],"max_tokens":32}'
 ```
 
-Read the reply from `choices[0].message.content`. The process server supports text chat and SSE streaming. It rejects tool calls and multimodal inputs. See [request validation in qwen3_process_server.py:38](tools/fastllm_pytools/qwen3_process_server.py#L38) and [HTTP routes in qwen3_process_server.py:529](tools/fastllm_pytools/qwen3_process_server.py#L529).
+Read the reply from `choices[0].message.content`. The process server supports text chat and SSE streaming. It rejects tool calls and multimodal inputs. See [request validation in qwen3_process_server.py:38](tools/weaveinfer/qwen3_process_server.py#L38) and [HTTP routes in qwen3_process_server.py:529](tools/weaveinfer/qwen3_process_server.py#L529).
 
 ## Parallel architecture
 
@@ -101,13 +101,13 @@ flowchart TD
     B0 <-->|AllReduce| B1
 ```
 
-1. **Route the request.** The Python server handles tokenization, queuing and replica selection. Ordinary process DP supports load-based, round-robin and prefix-based routing. See [DP design](docs/dp/README.md) and [process_dp.py:168](tools/fastllm_pytools/process_dp.py#L168).
+1. **Route the request.** The Python server handles tokenization, queuing and replica selection. Ordinary process DP supports load-based, round-robin and prefix-based routing. See [DP design](docs/dp/README.md) and [process_dp.py:168](tools/weaveinfer/process_dp.py#L168).
 2. **Compute the shards.** The C++ coordinator sends the same tokens to each worker in the replica. CUDA C++ kernels compute local shards. AllReduce sums the partial results after the attention output projection and again after the MLP down projection. See the [TP diagram](docs/tp/README.md), [qwen3_layer.cu:929](src/distributed/qwen3_layer.cu#L929) and [qwen3_layer.cu:947](src/distributed/qwen3_layer.cu#L947).
 3. **Generate the next token.** The coordinator assembles the vocabulary logits, samples a token and sends it back to the same group. Each GPU reuses its local KV cache for the next step. See [process_group.cpp:472](src/distributed/process_group.cpp#L472) and [qwen3_generation.cpp:80](src/distributed/qwen3_generation.cpp#L80).
 
 ### Expert parallelism and separate prefill and decode services
 
-- **[Attention DP + EP](docs/attention_dp_ep/README.md)** uses the same GPUs for both roles. Qwen2 MoE assigns each routed expert to `expert_id % ep_size`. NCCL AllGather collects hidden states and routing information. ReduceScatter returns expert contributions to the GPU that owns the request. Set `dp=tp=1` and choose the same value for `attention_dp` and `ep` from 1, 2 or 4. To use ordinary DP×TP instead, specify `--moe-parallel-mode tp`. See [parallel_config.py:16](tools/fastllm_pytools/parallel_config.py#L16) and [parallel_config.py:148](tools/fastllm_pytools/parallel_config.py#L148).
+- **[Attention DP + EP](docs/attention_dp_ep/README.md)** uses the same GPUs for both roles. Qwen2 MoE assigns each routed expert to `expert_id % ep_size`. NCCL AllGather collects hidden states and routing information. ReduceScatter returns expert contributions to the GPU that owns the request. Set `dp=tp=1` and choose the same value for `attention_dp` and `ep` from 1, 2 or 4. To use ordinary DP×TP instead, specify `--moe-parallel-mode tp`. See [parallel_config.py:16](tools/weaveinfer/parallel_config.py#L16) and [parallel_config.py:148](tools/weaveinfer/parallel_config.py#L148).
 - **[Prefill and decode disaggregation](docs/pd_disaggregation/RUNNING.md)** lets you allocate GPUs separately to the two stages. The prefill service builds the KV cache. C++ transfers it using CUDA IPC and asynchronous GPU copies. The decode service recomputes the last prompt token and generates all output tokens. Check that the participating devices support peer access. See the [PD design](docs/pd_disaggregation/README.md) and [pd_cuda.cpp:213](src/distributed/pd_cuda.cpp#L213).
 
 ## Thread backend
@@ -121,7 +121,7 @@ unset PYTHONPATH
 cmake -S . -B build-thread -DUSE_CUDA=ON -DCUDA_ARCH=native -DUSE_NUMAS=OFF
 cmake --build build-thread --target weaveinfer_tools -j 4
 python -m pip install ./build-thread/tools
-ftllm run "$HOME/models/Qwen3-1.7B" --device cuda
+weaveinfer run "$HOME/models/Qwen3-1.7B" --device cuda
 ```
 
 ### Common options
@@ -130,9 +130,9 @@ ftllm run "$HOME/models/Qwen3-1.7B" --device cuda
 | --- | --- |
 | Choose devices | Use `--device cuda` or `--device cpu`. For compatible MoE models, add `--moe_device cpu` to place experts on the CPU |
 | Select precision | Set the weight type with `--dtype` and override it for experts with `--moe_dtype`. See [per-layer precision](docs/dtype_config.md) |
-| Choose an entry point | `ftllm tui` opens the deployment wizard, `ftllm webui` starts the web UI, `ftllm serve` starts the API and `ftllm export` exports a model |
+| Choose an entry point | `weaveinfer tui` opens the deployment wizard, `weaveinfer webui` starts the web UI, `weaveinfer serve` starts the API and `weaveinfer export` exports a model |
 
-For [NUMA placement](docs/mixforward.md), install the NUMA development library and build with `-DUSE_NUMAS=ON`. To export quantized weights, use a new output directory, for example `ftllm export "$HOME/models/Qwen3-1.7B" -o "$HOME/models/Qwen3-1.7B-INT4" --dtype int4 -t 16`.
+For [NUMA placement](docs/mixforward.md), install the NUMA development library and build with `-DUSE_NUMAS=ON`. To export quantized weights, use a new output directory, for example `weaveinfer export "$HOME/models/Qwen3-1.7B" -o "$HOME/models/Qwen3-1.7B-INT4" --dtype int4 -t 16`.
 
 [CLI reference](docs/english_demo_arguments.md) · [Models](docs/models.md) · [Custom models](docs/english_custom.md) · [CPU weight offload](docs/cpu_offload/IMPLEMENTATION_CHECKLIST.md) · [FAQ](docs/faq.md)
 
@@ -142,7 +142,7 @@ Some guides below retain FastLLM names and installation instructions. Use the so
 
 ### Tool calling
 
-For the thread server, select a parser with `--tool_call_parser` and provide a matching model template with `--chat_template`. See [util.py:578](tools/fastllm_pytools/util.py#L578) and [tool calling examples](test/toolcall/README.md).
+For the thread server, select a parser with `--tool_call_parser` and provide a matching model template with `--chat_template`. See [util.py:578](tools/weaveinfer/util.py#L578) and [tool calling examples](test/toolcall/README.md).
 
 ## Quantization and kernels
 

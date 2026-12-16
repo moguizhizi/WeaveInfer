@@ -260,4 +260,4 @@ Nsight安装仍只生成`.qdstrm`而没有`.nsys-rep`，脚本会停止并给出
 注意：SM90 grouped CUTLASS 的目标格式是 standard per-token/per-channel FP8；Qwen3 官方 FP8 是 128x128 blockwise，不能拿它证明 standard grouped kernel 命中。
 HF Mixtral fallback 的 `config.json` 是 compressed-tensors `float-quantized`：FP8 weight 为 static symmetric channel，activation 为 dynamic symmetric token。
 
-开关：`FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90=0` 可单独关闭SM90 grouped CUTLASS，便于和原grouped CUDA fallback做A/B性能对比；`FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1` 会在目标CUTLASS提交失败时直接报错，避免功能或性能测试静默回退。
+开关：`WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90=0` 可单独关闭SM90 grouped CUTLASS，便于和原grouped CUDA fallback做A/B性能对比；`WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1` 会在目标CUTLASS提交失败时直接报错，避免功能或性能测试静默回退。

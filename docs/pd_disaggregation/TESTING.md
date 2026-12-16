@@ -36,7 +36,7 @@ case；不执行真实 GPU 拷贝或模型计算，不能替代第 7 步普通 D
 ```bash
 cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 cmake --build build-process-tp --target weaveinfer_pd_core -j 4
-FT_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so" \
+WEAVEINFER_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so" \
   python3 test/distributed/pd/launch.py pairing
 ```
 
@@ -137,7 +137,7 @@ MoE 并行配置选择仍调用 Python 配置入口。传输后端使用模拟�
 - **映射规划是真代码，GPU 数据是模拟描述。** 输入使用 2 层、4 个 KV Head、4 个 Token 的小布局，
   源端分页、目标连续；检查逻辑坐标覆盖，不分配显存或比较拷贝后的 KV 数值。TP8 也是逻辑布局，
   不需要八张卡。见 [check_protocol.py:43](../../test/distributed/pd/check_protocol.py#L43)、
-  [mapping.py:23](../../tools/fastllm_pytools/pd/mapping.py#L23)。
+  [mapping.py:23](../../tools/weaveinfer/pd/mapping.py#L23)。
 - **取消与完成判断调用正式管理逻辑，底层完成事件是模拟的。** 测试主动设置事件，检查资源是否提前释放、
   重复释放；不会调用 CUDA IPC。见 [check_protocol.py:74](../../test/distributed/pd/check_protocol.py#L74)。
 - **480 秒通过假时钟推进到 481 秒验证**，不用真的等待。重试项检查是否允许重试及交接 ID，
@@ -154,7 +154,7 @@ MoE 并行配置选择仍调用 Python 配置入口。传输后端使用模拟�
 ### 运行前提与结果
 
 当前版本需要服务器上已构建的 `_pd_core.so`。缺少原生扩展会直接报错，不会回退到 Python 核心，
-也不会由此命令自动编译。加载规则见 [_core.py:20](../../tools/fastllm_pytools/pd/_core.py#L20)，
+也不会由此命令自动编译。加载规则见 [_core.py:20](../../tools/weaveinfer/pd/_core.py#L20)，
 服务器构建说明见 [原生迁移记录](NATIVE_MIGRATION.md#构建与打包)。
 
 启动器自动后台运行，在 `test/distributed/results/` 下生成独立目录，保存命令、PID、

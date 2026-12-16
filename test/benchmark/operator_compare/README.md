@@ -254,7 +254,7 @@ selected_speedup_vs_reference = vLLM延迟 / FastLLM最优版本延迟
     "vLLM": ["/opt/vllm/bin/python", "/opt/bench/vllm_moe.py"]
   },
   "implementation_env": {
-    "FastLLM": {"FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT": "1"}
+    "FastLLM": {"WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT": "1"}
   }
 }
 ```

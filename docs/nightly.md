@@ -1,6 +1,6 @@
 # WeaveInfer 开发预览版
 
-Linux + NVIDIA GPU 环境下，在仓库根目录构建 `weaveinfer-nightly`。请使用独立虚拟环境，避免与稳定版、ROCm 版或上游包共用 `ftllm` 命令和 Python 模块。
+Linux + NVIDIA GPU 环境下，在仓库根目录构建 `weaveinfer-nightly`。请使用独立虚拟环境，避免与稳定版或 ROCm 版共用 `weaveinfer` 命令和 Python 模块。
 
 ```bash
 bash make_whl.sh --nightly
@@ -11,13 +11,13 @@ python3 -m pip install ./build-weaveinfer-nightly/tools/dist/weaveinfer_nightly-
 
 ## 参数说明
 
-以下是 `ftllm` 命令支持的全部参数，按功能分类介绍。
+以下是 `weaveinfer` 命令支持的全部参数，按功能分类介绍。
 
-如果您是第一次使用 ftllm，建议直接使用基本的启动命令，所有参数都会自动设置：
+如果您是第一次使用 weaveinfer，建议直接使用基本的启动命令，所有参数都会自动设置：
 
 ```
-ftllm run Qwen/Qwen3-0.6B
-ftllm server Qwen/Qwen3-0.6B
+weaveinfer run Qwen/Qwen3-0.6B
+weaveinfer server Qwen/Qwen3-0.6B
 ```
 
 如果您希望进一步调优，请参照以下参数说明。
@@ -26,35 +26,35 @@ ftllm server Qwen/Qwen3-0.6B
 
 - `model`:
   - **描述**: 位置参数，指定要加载的模型。可以是 Huggingface 模型名、本地 HF 模型文件夹、fastllm 模型文件或 JSON 配置文件。
-  - **示例**: `ftllm run Qwen/Qwen3-0.6B`、`ftllm run /mnt/Qwen3-0.6B`
+  - **示例**: `weaveinfer run Qwen/Qwen3-0.6B`、`weaveinfer run /mnt/Qwen3-0.6B`
 
 - `-p` 或 `--path`:
   - **描述**: 与 `model` 位置参数等价的可选写法，指定模型路径。
-  - **示例**: `ftllm run -p /mnt/Qwen3-0.6B`
+  - **示例**: `weaveinfer run -p /mnt/Qwen3-0.6B`
 
 - `--custom`:
   - **描述**: 指定描述自定义模型结构的 python 文件。文件中需定义 `__model__` 变量作为模型图。
-  - **示例**: `ftllm run Qwen/Qwen3-0.6B --custom my_model.py`
+  - **示例**: `weaveinfer run Qwen/Qwen3-0.6B --custom my_model.py`
 
 - `--lora`:
   - **描述**: 指定 LoRA 权重路径，加载模型时会同时加载 LoRA 适配器。
-  - **示例**: `ftllm run Qwen/Qwen3-0.6B --lora /mnt/my_lora`
+  - **示例**: `weaveinfer run Qwen/Qwen3-0.6B --lora /mnt/my_lora`
 
 - `--cache_dir`:
-  - **描述**: 指定在线 Huggingface 模型的本地缓存目录。不设定时默认缓存到系统缓存路径（Linux 下为 `~/.cache/fastllm`）。
-  - **示例**: `ftllm run Qwen/Qwen3-0.6B --cache_dir /mnt/model_cache`
+  - **描述**: 指定在线 Huggingface 模型的本地缓存目录。不设定时默认缓存到系统缓存路径（Linux 下为 `~/.cache/weaveinfer`）。
+  - **示例**: `weaveinfer run Qwen/Qwen3-0.6B --cache_dir /mnt/model_cache`
 
 - `--ori`:
-  - **描述**: 指定原始模型权重路径，读取 GGUF 格式文件时需要配合使用。ftllm暂不支持从GGUF文件中读取模型配置
+  - **描述**: 指定原始模型权重路径，读取 GGUF 格式文件时需要配合使用。weaveinfer暂不支持从GGUF文件中读取模型配置
   - **示例**:
 
 ``` sh
-ftllm server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
+weaveinfer server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
 ```
 
 ### 数据类型参数
 
-当启动的模型为浮点精度（`BF16`、`FP16`、`FP8`）时，可以通过以下参数来设置推理精度。若不设定，ftllm 会使用模型中设定的精度进行推理。若使用的模型已经是量化好的模型（如 AWQ、Fastllm 导出的量化模型等），建议不指定这些参数。
+当启动的模型为浮点精度（`BF16`、`FP16`、`FP8`）时，可以通过以下参数来设置推理精度。若不设定，weaveinfer 会使用模型中设定的精度进行推理。若使用的模型已经是量化好的模型（如 AWQ、Fastllm 导出的量化模型等），建议不指定这些参数。
 
 - `--dtype`:
   - **描述**: 指定模型的权重数据类型（读取 HF 模型时有效）。
@@ -126,7 +126,7 @@ ftllm server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
 
 - `--cuda_embedding`:
   - **描述**: 开关参数，在 CUDA 上进行 embedding 计算。启用后可以减少 CPU-GPU 之间的数据传输。
-  - **示例**: `ftllm server Qwen/Qwen3-0.6B --cuda_embedding`
+  - **示例**: `weaveinfer server Qwen/Qwen3-0.6B --cuda_embedding`
 
 - `--cuda_shared_expert` 或 `--cuda_se`:
   - **描述**: 指定 MOE 中的共享专家是否在 CUDA 上执行，默认为 `true`。设为 `false` 可以节省显存。
@@ -185,7 +185,7 @@ ftllm server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
 
 ### 服务部署参数
 
-以下参数在使用 `ftllm server` 部署 API 服务时可用。
+以下参数在使用 `weaveinfer server` 部署 API 服务时可用。
 
 - `--model_name`:
   - **描述**: 设置部署的模型名称。调用 API 时会进行名称核验。不设定时，如果使用在线模型会自动使用模型的 repo id。
@@ -212,11 +212,11 @@ ftllm server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
 
 - `--hide_input`:
   - **描述**: 开关参数，隐藏日志中的请求信息。在生产环境中使用可以保护用户隐私。
-  - **示例**: `ftllm server Qwen/Qwen3-0.6B --hide_input`
+  - **示例**: `weaveinfer server Qwen/Qwen3-0.6B --hide_input`
 
 - `--dev_mode`:
   - **描述**: 开关参数，启用开发模式。开启后可以通过 API 获取当前对话列表并主动停止推理任务，方便调试。
-  - **示例**: `ftllm server Qwen/Qwen3-0.6B --dev_mode`
+  - **示例**: `weaveinfer server Qwen/Qwen3-0.6B --dev_mode`
 
 ## 注意事项
 
@@ -227,5 +227,5 @@ ftllm server DeepSeek-V3-0324-Q4_K_M-00001-of-00009.gguf --ori DeepSeek-V3
 ## 版本查看
 
 ```
-ftllm -v
+weaveinfer -v
 ```

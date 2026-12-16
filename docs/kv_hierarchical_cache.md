@@ -22,7 +22,7 @@ GPU 淘汰某段前缀后，后续请求如果命中 CPU 副本，就可以把�
 省略总开关时保留现有 KV 缓存行为，单独指定子参数不会开启分层缓存。以下示例将主机内存预算上限设为 50%，并选择只备份重复使用的前缀。
 
 ```bash
-ftllm server /path/to/model \
+weaveinfer server /path/to/model \
     --enable-hierarchical-cache \
     --hicache-host-memory-fraction 0.5 \
     --hicache-host-memory-mode cache \
@@ -111,7 +111,7 @@ vLLM 在 H100 上采用的参考条件是单块小于 28 KiB、大小按 8 字�
 | --- | --- |
 | 手动指定容量 | `--hicache-size` 按 Rank 指定 GB，正值优先于 `--hicache-ratio`。后者按每个 Rank 的 GPU KV Token 容量设置倍数。SGLang 仅在 size 为 0 且未传 ratio 时自动分配，显式传 ratio 为 0 也会关闭自动分配 |
 | 数据如何排列 | `--hicache-mem-layout` 决定 CPU 端的物理布局。下例比较三种常见布局 |
-| 每页多少 Token | SGLang 用 `--page-size` 控制分页粒度。FT 已有 [`--page_size`（util.py:539）](../tools/fastllm_pytools/util.py#L539)，是否增加同名连字符别名待讨论 |
+| 每页多少 Token | SGLang 用 `--page-size` 控制分页粒度。FT 已有 [`--page_size`（util.py:539）](../tools/weaveinfer/util.py#L539)，是否增加同名连字符别名待讨论 |
 
 ### 同一批 Token 的三种布局
 

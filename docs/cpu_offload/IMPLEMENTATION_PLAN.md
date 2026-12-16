@@ -46,5 +46,5 @@ C++ 负责 CPU 权重、设备副本和缓存槽的生命周期，CUDA 流与事
 
 1. 在 Linux CUDA 服务器编译进程后端并启用 `BUILD_PROCESS_TP`，为单卡合批用例准备线程推理库及稠密 Qwen3 checkpoint。
 2. 先运行[命令行校验](../../test/distributed/run_weight_offload_cli.py)和[初始化放置](../../test/distributed/run_weight_offload_placement.py)，取得串行与并发加载的逐 rank 清单和权重内容。
-3. 再运行[单卡、TP、EP 推理](../../test/distributed/run_weight_offload.py)、[DP 与 DP×TP](../../test/distributed/run_weight_offload_dp.py)、[PD 隔离](../../test/distributed/run_weight_offload_pd.py)和[批内复用](../../test/distributed/run_weight_offload_batch.py)。使用 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1` 取证，再在可控环境单独复现真实显存不足、UVA 不可用和容器内存限额。
+3. 再运行[单卡、TP、EP 推理](../../test/distributed/run_weight_offload.py)、[DP 与 DP×TP](../../test/distributed/run_weight_offload_dp.py)、[PD 隔离](../../test/distributed/run_weight_offload_pd.py)和[批内复用](../../test/distributed/run_weight_offload_batch.py)。使用 `WEAVEINFER_WEIGHT_OFFLOAD_TRACE=1` 取证，再在可控环境单独复现真实显存不足、UVA 不可用和容器内存限额。
 4. 每次后台运行记录完整命令、PID 或会话、标准输出、标准错误和退出码。在 `test/distributed/results/` 的独立运行目录保存 Markdown、CSV、JSON、XLSX 报告。按各项实际结果更新[项目待办主表](../../project/TODO.md#load-01)。

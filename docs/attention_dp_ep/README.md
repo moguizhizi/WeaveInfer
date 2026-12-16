@@ -25,7 +25,7 @@ Attention 按请求分工，MoE 按专家分工，两者使用同一组 GPU。
 当前配置边界为 `attention_dp=ep∈{1,2,4}`、普通 `dp=1`、`tp=1`；
 真实模型的四卡验收与单/双卡缩小模型验收应分别看待。
 
-代码定位：拓扑见 [parallel_config.py:245](../../tools/fastllm_pytools/parallel_config.py#L245)，
+代码定位：拓扑见 [parallel_config.py:245](../../tools/weaveinfer/parallel_config.py#L245)，
 权重分配见 [qwen3_shard_loader.cpp:319](../../src/distributed/qwen3_shard_loader.cpp#L319)、
 [qwen3_shard_loader.cpp:429](../../src/distributed/qwen3_shard_loader.cpp#L429)，
 采样与返回见 [moe_generate.cpp:173](../../tools/src/moe_generate.cpp#L173)。
@@ -73,10 +73,10 @@ A 在第 4 轮 End，槽位在该轮完成后释放，E 在第 5 轮 Begin。
 依据排队数、活动请求和上下文占用评分；默认配置解析也选择 `load`。
 图中仍标注“已接入、待验证”，表示接入状态与服务器验收结论需要分开记录。
 
-代码定位：负载评分见 [qwen_moe_process_session.py:179](../../tools/fastllm_pytools/qwen_moe_process_session.py#L179)，
-默认策略见 [parallel_config.py:50](../../tools/fastllm_pytools/parallel_config.py#L50)，
-联合轮次见 [qwen_moe_process_session.py:262](../../tools/fastllm_pytools/qwen_moe_process_session.py#L262)，
-释放槽位见 [qwen_moe_process_session.py:328](../../tools/fastllm_pytools/qwen_moe_process_session.py#L328)。
+代码定位：负载评分见 [qwen_moe_process_session.py:179](../../tools/weaveinfer/qwen_moe_process_session.py#L179)，
+默认策略见 [parallel_config.py:50](../../tools/weaveinfer/parallel_config.py#L50)，
+联合轮次见 [qwen_moe_process_session.py:262](../../tools/weaveinfer/qwen_moe_process_session.py#L262)，
+释放槽位见 [qwen_moe_process_session.py:328](../../tools/weaveinfer/qwen_moe_process_session.py#L328)。
 
 ### KV 与前缀缓存
 
@@ -89,7 +89,7 @@ End 结束活动请求，前缀快照可以继续保留；活动请求结束不�
 
 代码定位：前缀恢复见 [qwen3_layer.cu:1452](../../src/distributed/qwen3_layer.cu#L1452)，
 快照保存与活动请求结束见 [qwen3_layer.cu:1564](../../src/distributed/qwen3_layer.cu#L1564)，
-清理入口见 [qwen_moe_process_session.py:400](../../tools/fastllm_pytools/qwen_moe_process_session.py#L400)。
+清理入口见 [qwen_moe_process_session.py:400](../../tools/weaveinfer/qwen_moe_process_session.py#L400)。
 
 ### CUDA Graph
 
@@ -107,8 +107,8 @@ End 结束活动请求，前缀快照可以继续保留；活动请求结束不�
 
 | 模块 | 实现语言 / 技术 | 职责及调用边界 |
 | --- | --- | --- |
-| 配置与拓扑 | Python | 解析并校验并行参数，构造 rank 与通信组计划；[parallel_config.py:148](../../tools/fastllm_pytools/parallel_config.py#L148)。 |
-| 会话与请求调度 | Python | 管理队列、请求路由、活动槽位、取消和流式结果，构造联合轮次后调用原生协调器；[qwen_moe_process_session.py:262](../../tools/fastllm_pytools/qwen_moe_process_session.py#L262)。 |
+| 配置与拓扑 | Python | 解析并校验并行参数，构造 rank 与通信组计划；[parallel_config.py:148](../../tools/weaveinfer/parallel_config.py#L148)。 |
+| 会话与请求调度 | Python | 管理队列、请求路由、活动槽位、取消和流式结果，构造联合轮次后调用原生协调器；[qwen_moe_process_session.py:262](../../tools/weaveinfer/qwen_moe_process_session.py#L262)。 |
 | 原生协调器与采样 | C++ | 校验联合动作、选择执行方式、调用进程组，并在 CPU 采样返回 Token；[moe_generate.cpp:143](../../tools/src/moe_generate.cpp#L143)。 |
 | 进程通信与 worker | C++ | 编解码轮次协议、下发工作并收集结果，worker 转交执行器；[process_group.cpp:1199](../../src/distributed/process_group.cpp#L1199)、[tp_worker.cpp:712](../../tools/src/tp_worker.cpp#L712)。 |
 | 权重加载与专家分配 | C++ | 加载复制权重及本 rank 拥有的专家；[qwen3_shard_loader.cpp:429](../../src/distributed/qwen3_shard_loader.cpp#L429)。 |

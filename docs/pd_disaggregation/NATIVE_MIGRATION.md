@@ -136,7 +136,7 @@ GPU 运行必须使用 `USE_CUDA=ON` 构建。Python 开发头文件必须与服
 CMake 至少 3.18，pybind11 头文件可来自已有子模块或所选 Python 环境。
 
 进程包和工具包都包含扩展；源码运行优先加载包内扩展，其次查找
-`build-process-tp/_pd_core.so`、`build/_pd_core.so`，也可用 `FT_PD_CORE_LIBRARY` 指定路径。
+`build-process-tp/_pd_core.so`、`build/_pd_core.so`，也可用 `WEAVEINFER_PD_CORE_LIBRARY` 指定路径。
 缺少扩展或 ABI 不匹配时直接报错。
 
 仅在服务器执行构建，当前本地工作区未获编译授权：
@@ -177,7 +177,7 @@ PD 核心迁移本身不解决第三方 CPU SIMD 编译问题；后续完整组�
 FT 通过 CMake 接入当前 FlashInfer 上游使用的 CCCL v3.3.2 完整固定提交，
 同时选择其 CUB、Thrust 和 libcudacxx。依赖存放在构建目录，第三方源码保持原样。
 现有 Toolkit 头文件已具备所需接口时直接使用；默认缺少接口时通过 Git 获取，
-离线环境可通过 `FASTLLM_CCCL_ROOT` 指定同一提交的完整干净 checkout。
+离线环境可通过 `WEAVEINFER_CCCL_ROOT` 指定同一提交的完整干净 checkout。
 
 依赖选择由 CMake/Git 实现，CCCL 为 CUDA C++ 头文件库；FT 的 CUDA C++ 推理调用不变。
 版本、离线配置与兼容边界见[CCCL 依赖说明](../../tools/third_party/README.md#flashinfer-的-cccl-构建依赖2026-11-27)。

@@ -817,7 +817,7 @@ curl -N -sS http://127.0.0.1:8000/v1/chat/completions \
 请通过上下文管理器或 `close()` / `release_memory()` 显式释放模型。
 提前关闭流式迭代器会取消请求、排空原生结果、清理 KV；关闭模型会取消在途请求并回收进程。
 
-正式 CLI 已支持 `ftllm chat/run/server/serve ... --tp_backend process --tp 2`。
+正式 CLI 已支持 `weaveinfer chat/run/server/serve ... --tp_backend process --tp 2`。
 `chat/run` 支持 `--prompt` 单次输出以及交互历史、`clear`、`stop`、EOF；历史每次重新编码，
 不截断；跨请求 KV 复用需显式开启文末的前缀缓存。`server/serve` 使用同一个模型工厂和已有的受限 HTTP/SSE 实现，
 不是线程后端的完整 FastAPI 服务：仅文本 chat completions、models、health、取消接口，
@@ -834,7 +834,7 @@ curl -N -sS http://127.0.0.1:8000/v1/chat/completions \
   不支持的显式选项（如 `--api_key`、量化、paged KV、LoRA）明确拒绝。
 - 默认从 Python 包目录或 PATH 查找原生程序，也可传 `--tp-binary` / `--tp-worker`。
   不自动编译或下载模型。标准 wheel 也包含进程公共模块，并在开启构建时打包生成协调器。
-- `weaveinfer_process_tp_package` 仅构建进程产物并生成 `build-process-tp-cu126/process-tp-python/ftllm`，
+- `weaveinfer_process_tp_package` 仅构建进程产物并生成 `build-process-tp-cu126/process-tp-python/weaveinfer`，
   不要求编译完整旧线程后端。该目录是用于服务器验收的进程专用包，不含线程后端共享库。
 
 服务器（双 V100，CUDA 12.6，master 已合并 sk）执行：
@@ -844,13 +844,13 @@ bash test/distributed/run_qwen3_entrypoint_v100.sh /home/models/Qwen3-1.7B
 ```
 
 预计三组 PASS：合成模型常驻/取消/流式 84 项、真实模型对应 14 项、正式入口 12 项。
-最后一组实际启动 `python3 -m ftllm.cli` 子进程，验证模型工厂复用、非流式/流式文本、
+最后一组实际启动 `python3 -m weaveinfer.cli` 子进程，验证模型工厂复用、非流式/流式文本、
 非法输入后的恢复、HTTP/SSE、SIGTERM 清理，以及不支持 API Key 时必须拒绝启动。
 与原生入口统一 Prompt ID、采样/EOS、FP16 KV、Eager 和空前缀缓存，并比较实际 Token ID、
 文本、finish reason、usage 及 worker 身份；底层数学回归由前两组承担。
 报告包含 JSON/Markdown/CSV/XLSX，失败保留部分结果并返回非零。
 
-一键验收成功后，手动运行正式 CLI（使用本次构建出的包，不依赖旧版已安装 ftllm）：
+一键验收成功后，手动运行正式 CLI（使用本次构建出的包，不依赖旧版已安装 weaveinfer）：
 
 ```bash
 export PYTHONPATH="$PWD/build-process-tp-cu126/process-tp-python${PYTHONPATH:+:$PYTHONPATH}"
@@ -858,19 +858,19 @@ export CUDA_HOME=/usr/local/cuda-12.6
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CUDA_VISIBLE_DEVICES=0,1
 export USE_TORCH=0
-python3 -m ftllm.cli run /home/models/Qwen3-1.7B \
+python3 -m weaveinfer.cli run /home/models/Qwen3-1.7B \
   --tp_backend process --tp 2 --prompt '请用一句话介绍你自己。' --max-new-tokens 32
-python3 -m ftllm.cli server /home/models/Qwen3-1.7B \
+python3 -m weaveinfer.cli server /home/models/Qwen3-1.7B \
   --tp_backend process --tp 2 --host 127.0.0.1 --port 8000 --model_name qwen3
 ```
 
-这里的模块调用与已安装 `ftllm` 命令使用相同的 `ftllm.cli.main`；不添加另一条推理实现。
+这里的模块调用与已安装 `weaveinfer` 命令使用相同的 `weaveinfer.cli.main`；不添加另一条推理实现。
 用户已确认这一步的 84 / 14 / 12 项服务器验收全部 PASS；下一项为以下 Decode CUDA Graph。
 
 
 ## Decode CUDA Graph（第 2 项，用户服务器验收已通过）
 
-正式模型工厂和 `ftllm chat/run/server/serve --tp_backend process` 增加 `--cuda-graph`。
+正式模型工厂和 `weaveinfer chat/run/server/serve --tp_backend process` 增加 `--cuda-graph`。
 默认关闭。开启后 Prefill 仍为 Eager，单 token Decode 捕获 embedding、全部 decoder 层、
 两次/层 NCCL AllReduce、最终 Norm 和分片 lm_head；CPU 采样、控制通信和 logits 读回在图外。
 图路径与 Eager 共用算子、权重布局、FP16 KV、stream 和同步边界，不新增测试专用推理路径。
@@ -885,7 +885,7 @@ python3 -m ftllm.cli server /home/models/Qwen3-1.7B \
 - 所有 rank 使用统一开关。捕获、实例化、重放或 NCCL 失败均报错并终止整组，不静默回退。
   `controlOnly + cudaGraph` 拒绝。该阶段协议为 v2；后续自定义规约升级为 v3，协调器/worker 必须一起重建。
 - 原生 `weaveinfer_tp_generate` / `weaveinfer_tp_decode_check` 使用 `--cuda-graph 0|1`；
-  Python 正式入口为无值开关。线程后端的 `FASTLLM_CUDA_GRAPH` 环境变量不控制此进程实现，
+  Python 正式入口为无值开关。线程后端的 `WEAVEINFER_CUDA_GRAPH` 环境变量不控制此进程实现，
   开启该环境变量时正式进程入口明确拒绝，避免两套设置混用。
 - `ready.json`、每请求原生报告包含 `execution` 与各 rank `graph`；后者记录
   enabled、active、captures、replays、warmups、eager_decodes、workspace_bytes。
@@ -914,7 +914,7 @@ export CUDA_HOME=/usr/local/cuda-12.6
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CUDA_VISIBLE_DEVICES=0,1
 export USE_TORCH=0
-python3 -m ftllm.cli run /home/models/Qwen3-1.7B \
+python3 -m weaveinfer.cli run /home/models/Qwen3-1.7B \
   --tp_backend process --tp 2 --cuda-graph \
   --prompt '请用一句话介绍你自己。' --max-new-tokens 32
 ```
@@ -947,7 +947,7 @@ NCCL 模式保留原来的卡数范围。此处未扩展为多机或 4/8 卡自�
   关闭对端映射，再经过集体屏障释放所有者分配。失败不做单 rank 重试，沿用整组终止/回收。
   模型重载、交错无状态 Prefill 和新请求共用该生命周期。
 - 原生 `weaveinfer_tp_generate`、`weaveinfer_tp_decode_check`、`weaveinfer_tp_check` 接受 `--custom-allreduce 0|1`。
-  正式 Python CLI 为无值开关。旧线程环境变量 `FASTLLM_CUDA_CUSTOM_ALLREDUCE` 不控制本实现。
+  正式 Python CLI 为无值开关。旧线程环境变量 `WEAVEINFER_CUDA_CUSTOM_ALLREDUCE` 不控制本实现。
   该阶段控制协议 v3；前缀缓存阶段升级为 v4。新旧 worker/协调器混用明确拒绝，脚本一起重建所需产物。
 - 每个 rank 的 `graph` 诊断新增 `allreduce`：enabled、active、custom_calls、nccl_calls、workspace_bytes。
   即使 Eager 也有这份诊断。custom_calls/nccl_calls 来自 GPU，包含 Graph warmup/replay 的实际操作，
@@ -979,7 +979,7 @@ bash test/distributed/run_qwen3_custom_allreduce_v100.sh /home/models/Qwen3-1.7B
 单次正式入口（上面脚本完成构建，并使用上一节 CUDA/PYTHONPATH 环境后）：
 
 ```bash
-python3 -m ftllm.cli run /home/models/Qwen3-1.7B \
+python3 -m weaveinfer.cli run /home/models/Qwen3-1.7B \
   --tp_backend process --tp 2 --cuda-graph --custom-allreduce \
   --prompt '请用一句话介绍你自己。' --max-new-tokens 32
 ```
@@ -1043,7 +1043,7 @@ Dense Qwen3使用FT正式页管理器、分页追加算子与分页Attention后�
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 -m fastllm_pytools.cli serve \
+  python3 -m weaveinfer.cli serve \
   --tp-backend process --dp 2 --tp 1 --parallel-plan
 ```
 
@@ -1051,7 +1051,7 @@ CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}" \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 -m fastllm_pytools.cli serve \
+  python3 -m weaveinfer.cli serve \
   --tp-backend process --dp 2 --tp 2 --parallel-plan
 ```
 
@@ -1076,7 +1076,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 test/distributed/run_parallel_config.py --r
 
 ## DP 多副本执行（第二步）
 
-正式模型工厂及 `ftllm run/chat/server/serve` 支持完整模型副本 DP：
+正式模型工厂及 `weaveinfer run/chat/server/serve` 支持完整模型副本 DP：
 
 | 参数 | 执行方式 | GPU 分配 |
 | --- | --- | --- |
@@ -1113,13 +1113,13 @@ GPU 编号是 CUDA 可见逻辑编号；子进程继承启动时的环境快照�
 ```bash
 export USE_TORCH=0
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
-CUDA_VISIBLE_DEVICES=0,1 python3 -m fastllm_pytools.cli run /home/models/Qwen3-1.7B \
+CUDA_VISIBLE_DEVICES=0,1 python3 -m weaveinfer.cli run /home/models/Qwen3-1.7B \
   --tp-backend process --dp 2 \
   --tp-binary build-process-tp-cu126/weaveinfer_tp_generate \
   --tp-worker build-process-tp-cu126/weaveinfer_tp_worker \
   --prompt '请用一句话介绍你自己。' --max-new-tokens 32
 
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m fastllm_pytools.cli serve /home/models/Qwen3-1.7B \
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m weaveinfer.cli serve /home/models/Qwen3-1.7B \
   --tp-backend process --dp 2 --tp 2 \
   --tp-binary build-process-tp-cu126/weaveinfer_tp_generate \
   --tp-worker build-process-tp-cu126/weaveinfer_tp_worker \
@@ -1368,7 +1368,7 @@ bash test/distributed/run_qwen3_dp_routing_v100.sh \
 
 ## DP HTTP/SSE 持续稳定性验收（第五步）
 
-`run_qwen3_dp_service.py` 在独立 Linux Python 子进程中调用正式 `ftllm serve` CLI，使用端口 0，
+`run_qwen3_dp_service.py` 在独立 Linux Python 子进程中调用正式 `weaveinfer serve` CLI，使用端口 0，
 从正式 ready 文件获取监听地址。客户端通过真实 loopback HTTP/1.1 socket 请求服务；模型工厂、
 tokenizer、队列、DP 路由、取消、KV 和停服流程均使用正式实现。服务器运行需要第四步已经构建的
 原生产物，本步骤不改变原生协议，不执行编译或安装。
@@ -1527,7 +1527,7 @@ bash test/distributed/diagnose_qwen3_dp_lengths_v100.sh /home/models/Qwen3-1.7B 
 两套均使用正式进程后端、FP16 KV、CUDA Graph、轮转路由、关闭 Prefix Cache、开启请求日志，
 TP2 启用自定义 AllReduce，并保留正式路径的 NCCL 使用条件。客户端并发指同一时间在途的请求数，
 由调用方控制；等待队列容量不是服务端全局并发上限，也不会约束其它客户端的在途请求数。
-生产启动器与请求验证器共用 `fastllm_pytools.dp_baseline` 构造的参数，经过正式 CLI、模型工厂
+生产启动器与请求验证器共用 `weaveinfer.dp_baseline` 构造的参数，经过正式 CLI、模型工厂
 和 HTTP/SSE 路径，不调用独立的推理实现。
 
 选择依据来自第七步服务器报告 `20261112T133217Z_dp_lengths_728d2163` 和

@@ -15,7 +15,7 @@ Qwen3.5 的 MTP 会先用轻量草稿层预测多个 token，再由量化后的�
 导出时分别量化主模型和草稿层：
 
 ```bash
-ftllm export /path/to/model \
+weaveinfer export /path/to/model \
   --dtype auto \
   --dtype_config example/quant/qwen3_5/Q2_K_MIXED_TEXT_MTP_FP8.json \
   -t 32 \
@@ -35,7 +35,7 @@ cmake --build build-sm120 --target weaveinfer_tools -j 16
 单卡贪心解码推荐 `--mtp 5`。它对应 1 个当前 token 加 5 个草稿 token，恰好位于当前 6-token 小序列快路径内；`--mtp 6` 会越过该边界，实测反而更慢。
 
 ```bash
-ftllm server /path/to/output \
+weaveinfer server /path/to/output \
   --device cuda \
   --tp 0 \
   --mtp 5 \

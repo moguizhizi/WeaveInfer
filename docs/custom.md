@@ -6,26 +6,26 @@ Pyhton 自定义模型只需要一个python文件来描述模型结构，可参�
 
 ### Python自定义模型的使用
 
-使用ftllm.chat, ftllm.webui, ftllm.server时，可以加入参数--custom来指定自定义模型文件
+使用weaveinfer.chat, weaveinfer.webui, weaveinfer.server时，可以加入参数--custom来指定自定义模型文件
 
 假设我们的模型位于 `~/Qwen2-7B-Instruct/` 目录，自定义模型位于 `~/qwen2.py`
 
 那么可以使用命令
 
 ``` sh
-python3 -m ftllm.chat -t 16 -p ~/Qwen2-7B-Instruct/ --custom ~/qwen2.py 
+python3 -m weaveinfer.chat -t 16 -p ~/Qwen2-7B-Instruct/ --custom ~/qwen2.py
 ```
 
 来通过自定义模型文件加在Qwen2模型，server和webui用法类似
 
 ### Python自定义模型的写法
 
-自定义模型时，需要实现一个模型的描述类，继承自ftllm.llm.ComputeGraph
+自定义模型时，需要实现一个模型的描述类，继承自weaveinfer.llm.ComputeGraph
 
 对应 [QWEN](../example/python/qwen2.py) 中的代码
 
 ``` python
-from ftllm.llm import ComputeGraph
+from weaveinfer.llm import ComputeGraph
 class Qwen2Model(ComputeGraph):
 ```
 

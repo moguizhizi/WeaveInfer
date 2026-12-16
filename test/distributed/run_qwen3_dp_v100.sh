@@ -19,9 +19,9 @@ python3 test/distributed/run_parallel_config.py --execution-tests --real-cuda --
 cmake -S . -B build-process-tp-cu126 \
     -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
     -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
-cmake --build build-process-tp-cu126 --target fastllm_process_tp_package -j 4
-DP_COMMON=(--model "$DP_MODEL_PATH" --generate build-process-tp-cu126/fastllm_tp_generate
-           --worker build-process-tp-cu126/fastllm_tp_worker
+cmake --build build-process-tp-cu126 --target weaveinfer_process_tp_package -j 4
+DP_COMMON=(--model "$DP_MODEL_PATH" --generate build-process-tp-cu126/weaveinfer_tp_generate
+           --worker build-process-tp-cu126/weaveinfer_tp_worker
            --build-cache build-process-tp-cu126/CMakeCache.txt)
 python3 test/distributed/run_qwen3_dp.py "${DP_COMMON[@]}" --dp 2 --tp 1
 python3 test/distributed/run_qwen3_dp.py "${DP_COMMON[@]}" --dp 4 --tp 1 --cuda-graph --prefix-cache

@@ -164,7 +164,7 @@ def invoke(build, model, folder, devices, row, sizes):
     env.update(FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
     request = folder / 'request.json'
     request.write_text(json.dumps(REQUEST))
-    command = [str(build / 'fastllm_tp_generate'), '--worker', str(build / 'fastllm_tp_worker'),
+    command = [str(build / 'weaveinfer_tp_generate'), '--worker', str(build / 'weaveinfer_tp_worker'),
                '--devices', ','.join(map(str, devices)), '--model', str(model), '--request', str(request),
                '--trace-logits', '1', '--page-size', '128', '--tokens', '256']
     if row.get('max_tensor_bytes') is not None:
@@ -189,7 +189,7 @@ def invoke(build, model, folder, devices, row, sizes):
 def rank_records(log, rank):
     """/** 多个 worker 共用 stderr，逐条定位记录，避免相邻 rank 的字段串行。 */"""
     pattern = (rf'\[weight-(check|offload|capacity|layer|pool|allocation)\] rank={rank} '
-               r'([^\n\[]+?)(?=fastllm_tp_worker:|\[|\n|$)')
+               r'([^\n\[]+?)(?=weaveinfer_tp_worker:|\[|\n|$)')
     return [(kind, dict(re.findall(r'(\w+)=([^\s\[]+)', body))) for kind, body in re.findall(pattern, log)]
 
 
@@ -336,7 +336,7 @@ def validate(row, report, log, sizes, baseline):
         require(row['exit_code'] == 1 and report['status'] == 'FAIL' and report.get('group_failed')
                 and message in row['observed_error'] and 'timeout' not in row['observed_error'].lower()
                 and not report['steps'] and not report.get('token_ids')
-                and re.search(r'fastllm_tp_worker: rank=0 .*?phase=execute .*?' + re.escape(message), log),
+                and re.search(r'weaveinfer_tp_worker: rank=0 .*?phase=execute .*?' + re.escape(message), log),
                 f'expected rank 0 {message}, got {row["observed_error"]}')
     else:
         require(row['exit_code'] == 0 and report['status'] == 'PASS' and report['request'] == REQUEST,

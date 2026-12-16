@@ -113,7 +113,7 @@ def probe(build, folder, case, row):
      */"""
     folder.mkdir()
     snapshot(folder, case)
-    cmd = [str(build / 'fastllm_paged_budget_check'), str(folder), str(case.get('budget_bytes', 'auto')),
+    cmd = [str(build / 'weaveinfer_paged_budget_check'), str(folder), str(case.get('budget_bytes', 'auto')),
            str(int(case.get('disk', True))), str(case.get('k', 2))]
     row.update(backend='C++ CPU budget snapshot', slot_bytes=GIB, command=shlex.join(cmd))
     (folder / 'command.txt').write_text(row['command'])

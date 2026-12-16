@@ -25,21 +25,21 @@ cmake -S . -B "$TP_PREFILL_BUILD_DIR" \
     -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
     -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build "$TP_PREFILL_BUILD_DIR" \
-    --target fastllm_tp_worker fastllm_tp_check fastllm_tp_model_check \
-             fastllm_tp_layer_check fastllm_tp_prefill_check -j 4
+    --target weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_model_check \
+             weaveinfer_tp_layer_check weaveinfer_tp_prefill_check -j 4
 
-TP_PREFILL_COMMON_ARGS=(--worker "$TP_PREFILL_BUILD_DIR/fastllm_tp_worker"
+TP_PREFILL_COMMON_ARGS=(--worker "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_worker"
                        --devices 0,1 --build-cache "$TP_PREFILL_BUILD_DIR/CMakeCache.txt")
 python3 test/distributed/run_process_tp.py \
-    --check "$TP_PREFILL_BUILD_DIR/fastllm_tp_check" "${TP_PREFILL_COMMON_ARGS[@]}" --cuda
+    --check "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_check" "${TP_PREFILL_COMMON_ARGS[@]}" --cuda
 python3 test/distributed/run_qwen3_device_weights.py \
-    --check "$TP_PREFILL_BUILD_DIR/fastllm_tp_model_check" "${TP_PREFILL_COMMON_ARGS[@]}"
+    --check "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_model_check" "${TP_PREFILL_COMMON_ARGS[@]}"
 python3 test/distributed/run_qwen3_layer.py \
-    --check "$TP_PREFILL_BUILD_DIR/fastllm_tp_layer_check" "${TP_PREFILL_COMMON_ARGS[@]}"
+    --check "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_layer_check" "${TP_PREFILL_COMMON_ARGS[@]}"
 python3 test/distributed/run_qwen3_prefill.py \
-    --check "$TP_PREFILL_BUILD_DIR/fastllm_tp_prefill_check" "${TP_PREFILL_COMMON_ARGS[@]}"
+    --check "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_prefill_check" "${TP_PREFILL_COMMON_ARGS[@]}"
 python3 test/distributed/run_qwen3_prefill.py \
-    --check "$TP_PREFILL_BUILD_DIR/fastllm_tp_prefill_check" "${TP_PREFILL_COMMON_ARGS[@]}" \
+    --check "$TP_PREFILL_BUILD_DIR/weaveinfer_tp_prefill_check" "${TP_PREFILL_COMMON_ARGS[@]}" \
     --model "$TP_PREFILL_MODEL_DIR"
 
 echo "五组验收均通过；各组报告目录见上方 PASS 输出。"

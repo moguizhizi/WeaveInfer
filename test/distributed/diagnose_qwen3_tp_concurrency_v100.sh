@@ -19,6 +19,6 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia
 export NCCL_DEBUG=WARN
 python3 test/distributed/diagnose_qwen3_tp_concurrency.py \
     --model "$TP_DIAG_MODEL" --request-file "$TP_DIAG_REQUEST" \
-    --generate build-process-tp-cu126/fastllm_tp_generate \
-    --worker build-process-tp-cu126/fastllm_tp_worker \
+    --generate build-process-tp-cu126/weaveinfer_tp_generate \
+    --worker build-process-tp-cu126/weaveinfer_tp_worker \
     --build-cache build-process-tp-cu126/CMakeCache.txt "$@"

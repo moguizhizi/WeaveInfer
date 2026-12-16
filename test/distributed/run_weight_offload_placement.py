@@ -71,7 +71,7 @@ def main():
             cli = make_normal_parser('test').parse_args([str(model), '--tp-backend', 'process', *options])
             env = worker_environment(cli)
             env['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
-            command = [str(build / 'fastllm_tp_model_check'), '--worker', str(build / 'fastllm_tp_worker'),
+            command = [str(build / 'weaveinfer_tp_model_check'), '--worker', str(build / 'weaveinfer_tp_worker'),
                        '--devices', args.devices, '--model', str(model), '--output', str(directory / 'data')]
             row['command'] = shlex.join(command)
             with (directory / 'stdout').open('wb') as stdout, (directory / 'stderr').open('wb') as stderr:

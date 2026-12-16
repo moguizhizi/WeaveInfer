@@ -92,7 +92,7 @@ class MonitorBuildScriptTest(unittest.TestCase):
         self.assertEqual(len(self.tests), 1)
         self.assertIn("-DUSE_CUDA=ON", self.configures[0])
         self.assertIn("-DBUILD_PROCESS_TP=ON", self.configures[0])
-        self.assertIn("fastllm_process_tp_package", self.builds[0])
+        self.assertIn("weaveinfer_process_tp_package", self.builds[0])
 
     def test_cache_reset_reapplies_all_options_before_build(self):
         result = self.run_script("reset_once")

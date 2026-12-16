@@ -97,7 +97,7 @@ class Suite:
         w = np.ascontiguousarray(w, dtype=np.float16)
         x.tofile(directory / 'input.bin')
         w.tofile(directory / 'weight.bin')
-        command = [str(self.args.build / 'fastllm_sm70_expert_gemm_check'), '--m', str(len(x)), '--n', str(len(w)),
+        command = [str(self.args.build / 'weaveinfer_sm70_expert_gemm_check'), '--m', str(len(x)), '--n', str(len(w)),
                    '--k', str(w.shape[1]), '--input', str(directory / 'input.bin'), '--weight', str(directory / 'weight.bin'),
                    '--output', str(directory / 'output.bin'), '--backend', backend, '--device', str(device),
                    '--fp32', str(int(fp32)), '--graph', str(int(graph)), '--warmup', str(self.args.warmup),

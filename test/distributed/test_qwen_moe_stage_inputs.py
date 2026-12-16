@@ -99,9 +99,9 @@ class StageInputTests(unittest.TestCase):
         config = json.loads(config_path.read_text())
         config.update(num_experts=2, num_experts_per_tok=1)
         config_path.write_text(json.dumps(config))
-        (build / 'fastllm_moe_layer_check').write_text('not executable')
+        (build / 'weaveinfer_moe_layer_check').write_text('not executable')
         if mode == 'worker_changed':
-            (build / 'fastllm_tp_worker').write_text('changed')
+            (build / 'weaveinfer_tp_worker').write_text('changed')
         if mode == 'trace_changed':
             path = source / 'trace/trace.f16'
             path.write_bytes(struct.pack('<e', 2.) + path.read_bytes()[2:])
@@ -110,7 +110,7 @@ class StageInputTests(unittest.TestCase):
 
         def native(command, directory, timeout):
             """/** 读真实任务文件，确保两个输入都保留全部Token且只激活rank0。 */"""
-            self.assertEqual(Path(command[0]).name, 'fastllm_moe_layer_check')
+            self.assertEqual(Path(command[0]).name, 'weaveinfer_moe_layer_check')
             tasks = json.loads(Path(command[command.index('--tasks')+1]).read_text())
             self.assertEqual([t['inputs'][0]['hidden'] for t in tasks], [[.5]*4, [2., 3., -1., 0.]])
             self.assertTrue(all(t['stage'] == 2 and len(t['inputs']) == 4 for t in tasks))

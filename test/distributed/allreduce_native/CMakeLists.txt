@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(fastllm_allreduce_adapter LANGUAGES CXX CUDA)
+project(weaveinfer_allreduce_adapter LANGUAGES CXX CUDA)
 
 find_package(CUDAToolkit REQUIRED)
 set(NCCL_ROOT "" CACHE PATH "NCCL headers and library prefix used by the server Python environment")
@@ -22,16 +22,16 @@ execute_process(COMMAND git -C "${FT_ROOT}" rev-parse HEAD OUTPUT_VARIABLE AR_BU
 if(NOT AR_GIT_RESULT EQUAL 0)
     message(FATAL_ERROR "Cannot record source Git revision")
 endif()
-add_library(fastllm_allreduce_adapter SHARED adapter.cpp
+add_library(weaveinfer_allreduce_adapter SHARED adapter.cpp
     "${FT_ROOT}/src/distributed/process_allreduce.cu")
-target_include_directories(fastllm_allreduce_adapter PRIVATE "${FT_ROOT}/include" "${NCCL_INCLUDE_DIR}")
-target_link_libraries(fastllm_allreduce_adapter PRIVATE CUDA::cudart "${NCCL_LIBRARY}")
-set_target_properties(fastllm_allreduce_adapter PROPERTIES
+target_include_directories(weaveinfer_allreduce_adapter PRIVATE "${FT_ROOT}/include" "${NCCL_INCLUDE_DIR}")
+target_link_libraries(weaveinfer_allreduce_adapter PRIVATE CUDA::cudart "${NCCL_LIBRARY}")
+set_target_properties(weaveinfer_allreduce_adapter PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-target_compile_options(fastllm_allreduce_adapter PRIVATE -O2)
+target_compile_options(weaveinfer_allreduce_adapter PRIVATE -O2)
 string(REPLACE ";" "," AR_ARCH_STRING "${CMAKE_CUDA_ARCHITECTURES}")
-target_compile_definitions(fastllm_allreduce_adapter PRIVATE AR_BUILD_ARCH="${AR_ARCH_STRING}")
-target_compile_definitions(fastllm_allreduce_adapter PRIVATE
+target_compile_definitions(weaveinfer_allreduce_adapter PRIVATE AR_BUILD_ARCH="${AR_ARCH_STRING}")
+target_compile_definitions(weaveinfer_allreduce_adapter PRIVATE
     AR_SOURCE_SHA="${AR_SOURCE_SHA}" AR_HEADER_SHA="${AR_HEADER_SHA}" AR_BUILD_GIT="${AR_BUILD_GIT}")
 get_filename_component(NCCL_LIBRARY_DIR "${NCCL_LIBRARY}" DIRECTORY)
-set_target_properties(fastllm_allreduce_adapter PROPERTIES BUILD_RPATH "${NCCL_LIBRARY_DIR}")
+set_target_properties(weaveinfer_allreduce_adapter PROPERTIES BUILD_RPATH "${NCCL_LIBRARY_DIR}")

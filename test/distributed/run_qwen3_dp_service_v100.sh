@@ -17,8 +17,8 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia
 export NCCL_DEBUG=WARN
 
 python3 test/distributed/run_parallel_config.py --execution-tests --benchmark-tests
-DP_SERVICE_COMMON=(--model "$DP_SERVICE_MODEL" --generate build-process-tp-cu126/fastllm_tp_generate
-                   --worker build-process-tp-cu126/fastllm_tp_worker --build-cache build-process-tp-cu126/CMakeCache.txt)
+DP_SERVICE_COMMON=(--model "$DP_SERVICE_MODEL" --generate build-process-tp-cu126/weaveinfer_tp_generate
+                   --worker build-process-tp-cu126/weaveinfer_tp_worker --build-cache build-process-tp-cu126/CMakeCache.txt)
 for dp_service_routing in round_robin prefix; do
     python3 test/distributed/run_qwen3_dp_service.py "${DP_SERVICE_COMMON[@]}" --dp 4 --tp 1 --routing "$dp_service_routing"
     python3 test/distributed/run_qwen3_dp_service.py "${DP_SERVICE_COMMON[@]}" --dp 2 --tp 2 --routing "$dp_service_routing"

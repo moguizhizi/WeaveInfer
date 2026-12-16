@@ -68,14 +68,14 @@ nvidia-smi
 git log -1 --oneline
 cmake -S . -B "$moe_build" -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
     -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
-cmake --build "$moe_build" --target fastllm_tp_worker fastllm_moe_layer_check \
-    fastllm_tp_shard_check fastllm_tp_model_check fastllm_tp_layer_check -j "${ATTENTION_EP_JOBS:-4}"
+cmake --build "$moe_build" --target weaveinfer_tp_worker weaveinfer_moe_layer_check \
+    weaveinfer_tp_shard_check weaveinfer_tp_model_check weaveinfer_tp_layer_check -j "${ATTENTION_EP_JOBS:-4}"
 
 # 权重读取、GPU 上传和稠密单层是本次复用的组件，先执行对应既有回归。
-"$moe_python" test/distributed/run_qwen3_shards.py --check "$moe_build/fastllm_tp_shard_check" --build-cache "$moe_build/CMakeCache.txt"
-moe_common=(--worker "$moe_build/fastllm_tp_worker" --devices 0,1 --build-cache "$moe_build/CMakeCache.txt")
-"$moe_python" test/distributed/run_qwen3_device_weights.py --check "$moe_build/fastllm_tp_model_check" "${moe_common[@]}"
-"$moe_python" test/distributed/run_qwen3_layer.py --check "$moe_build/fastllm_tp_layer_check" "${moe_common[@]}"
-"$moe_python" test/distributed/run_qwen_moe_layer.py --check "$moe_build/fastllm_moe_layer_check" \
-    --worker "$moe_build/fastllm_tp_worker" --devices 0,1,2,3 --build-cache "$moe_build/CMakeCache.txt"
+"$moe_python" test/distributed/run_qwen3_shards.py --check "$moe_build/weaveinfer_tp_shard_check" --build-cache "$moe_build/CMakeCache.txt"
+moe_common=(--worker "$moe_build/weaveinfer_tp_worker" --devices 0,1 --build-cache "$moe_build/CMakeCache.txt")
+"$moe_python" test/distributed/run_qwen3_device_weights.py --check "$moe_build/weaveinfer_tp_model_check" "${moe_common[@]}"
+"$moe_python" test/distributed/run_qwen3_layer.py --check "$moe_build/weaveinfer_tp_layer_check" "${moe_common[@]}"
+"$moe_python" test/distributed/run_qwen_moe_layer.py --check "$moe_build/weaveinfer_moe_layer_check" \
+    --worker "$moe_build/weaveinfer_tp_worker" --devices 0,1,2,3 --build-cache "$moe_build/CMakeCache.txt"
 echo '阶段 2 与既有权重/单层回归均通过；报告路径见各组输出。'

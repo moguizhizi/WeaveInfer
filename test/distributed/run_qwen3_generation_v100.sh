@@ -14,11 +14,11 @@ hash -r
 python3 -c 'import jinja2; from transformers import AutoTokenizer'
 
 bash test/distributed/run_qwen3_decode_v100.sh "$TP_GENERATION_MODEL_DIR"
-cmake --build build-process-tp-cu126 --target fastllm_tp_generate fastllm_tp_sampling_check -j 4
-TP_GENERATION_ARGS=(--generate build-process-tp-cu126/fastllm_tp_generate
-                   --sampling-check build-process-tp-cu126/fastllm_tp_sampling_check
-                   --decode-check build-process-tp-cu126/fastllm_tp_decode_check
-                   --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1
+cmake --build build-process-tp-cu126 --target weaveinfer_tp_generate weaveinfer_tp_sampling_check -j 4
+TP_GENERATION_ARGS=(--generate build-process-tp-cu126/weaveinfer_tp_generate
+                   --sampling-check build-process-tp-cu126/weaveinfer_tp_sampling_check
+                   --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check
+                   --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1
                    --build-cache build-process-tp-cu126/CMakeCache.txt)
 python3 test/distributed/run_qwen3_generation.py "${TP_GENERATION_ARGS[@]}"
 python3 test/distributed/run_qwen3_generation.py "${TP_GENERATION_ARGS[@]}" --model "$TP_GENERATION_MODEL_DIR"

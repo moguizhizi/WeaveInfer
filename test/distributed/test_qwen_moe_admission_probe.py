@@ -89,7 +89,7 @@ class AdmissionProbeTests(unittest.TestCase):
             model.mkdir()
             build.mkdir()
             (model / 'config.json').write_text('{"vocab_size": 8}')
-            for name in ('CMakeCache.txt', 'fastllm_moe_generate', 'fastllm_tp_worker'):
+            for name in ('CMakeCache.txt', 'weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
                 (build / name).write_text('mock data; never execute')
             argv = ['probe', '--model', str(model), '--build', str(build), '--prompt-length', '2',
                     '--output-tokens', '4', '--trace-tokens', '2', '3', '4', '--output', str(root / 'out')]

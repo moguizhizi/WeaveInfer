@@ -22,4 +22,4 @@ cmake -S "$AR_ROOT/test/distributed/allreduce_native" -B "$AR_BUILD" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 \
   -DCMAKE_CUDA_COMPILER="$AR_CUDA/bin/nvcc" -DCUDAToolkit_ROOT="$AR_CUDA" \
   -DNCCL_ROOT="$AR_NCCL_ROOT"
-cmake --build "$AR_BUILD" --target fastllm_allreduce_adapter -j "${AR_JOBS:-4}"
+cmake --build "$AR_BUILD" --target weaveinfer_allreduce_adapter -j "${AR_JOBS:-4}"

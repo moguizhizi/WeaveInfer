@@ -9,7 +9,7 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
 accept_python="${ATTENTION_EP_PYTHON:-/venv/fastllm-main-cu126/bin/python3}"
-accept_build="${ATTENTION_EP_BUILD:-/home/project/vllm_fastllm/build-attention-ep-cu126}"
+accept_build="${ATTENTION_EP_BUILD:-$PWD/build-attention-ep-cu126}"
 accept_model="${ATTENTION_EP_MODEL:-/home/models/Qwen1.5-MoE-A2.7B-Chat}"
 [[ -x "$accept_python" ]] || { echo "缺少Python：$accept_python" >&2; exit 1; }
 accept_dir="$("$accept_python" test/distributed/attention_ep_acceptance.py prepare \

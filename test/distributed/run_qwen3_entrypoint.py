@@ -74,7 +74,7 @@ def main():
         metadata['compile_architecture'] = [line for line in metadata['build_cache'].splitlines()
                                             if line.startswith(('CUDA_ARCH:', 'CMAKE_CUDA_ARCHITECTURES:'))]
         package_root = args.package_root.resolve()
-        require((package_root / 'ftllm/process_tp.py').is_file(), 'build fastllm_process_tp_package first')
+        require((package_root / 'ftllm/process_tp.py').is_file(), 'build weaveinfer_process_tp_package first')
         sys.path.insert(0, str(package_root))
         from ftllm.util import make_normal_parser, make_normal_llm_model
         metadata['model_factory_module'] = make_normal_llm_model.__module__

@@ -101,8 +101,8 @@ def service(stack, root, model, build, role, devices, tp, flags, expected_error,
     prefix = prefix or [sys.executable, '-m', 'fastllm_pytools.cli']
     cmd = [*prefix, 'serve', str(model), '--role', role,
            '--host', '127.0.0.1', '--port', str(port), '--tp-backend', 'process', '--tp', str(tp),
-           '--moe-parallel-mode', 'tp', '--tp-binary', str(build / 'fastllm_tp_generate'),
-           '--tp-worker', str(build / 'fastllm_tp_worker'), '--tp-output', str(path),
+           '--moe-parallel-mode', 'tp', '--tp-binary', str(build / 'weaveinfer_tp_generate'),
+           '--tp-worker', str(build / 'weaveinfer_tp_worker'), '--tp-output', str(path),
            '--instance', role, *flags]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=','.join(devices), FT_PD_TOKEN='offload-fixture',
                FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=EXPERT+','+ATTENTION)

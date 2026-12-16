@@ -144,7 +144,7 @@ class BlockBatchTests(unittest.TestCase):
                 path.mkdir()
             (model/'config.json').write_text(json.dumps(CONFIG))
             (model/'model.safetensors.index.json').write_text('{}')
-            for name in ('CMakeCache.txt', 'fastllm_moe_generate', 'fastllm_tp_worker'):
+            for name in ('CMakeCache.txt', 'weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
                 (build/name).write_text('mock; never execute')
             job = request([1, 2], 4)
             old = dict(scope='formal_prefill_batch_trace_diagnostic', trace_attribution_valid=True,

@@ -268,7 +268,7 @@ def main():
             raise ValueError('expected multi-token greedy Prefill with no EOS')
         metadata.update(request=job, model=str(args.model), baseline_git=old['git'],
             build_cache=(args.build / 'CMakeCache.txt').read_text(),
-            binary_sha256={n: file_hash(args.build/n) for n in ('fastllm_moe_generate', 'fastllm_tp_worker')},
+            binary_sha256={n: file_hash(args.build/n) for n in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker')},
             baseline_binary_sha256=old['binary_sha256'])
         for filename, key in (('config.json', 'model_config_sha256'), ('model.safetensors.index.json', 'model_index_sha256')):
             metadata[key] = file_hash(args.model/filename)

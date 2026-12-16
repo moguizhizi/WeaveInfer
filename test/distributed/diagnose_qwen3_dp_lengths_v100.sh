@@ -19,7 +19,7 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia
 export NCCL_DEBUG=WARN
 
 if [[ "$DP_LENGTH_REUSE_BUILD" == --reuse-build ]]; then
-    for dp_length_binary in build-process-tp-cu126/fastllm_tp_generate build-process-tp-cu126/fastllm_tp_worker; do
+    for dp_length_binary in build-process-tp-cu126/weaveinfer_tp_generate build-process-tp-cu126/weaveinfer_tp_worker; do
         if [[ ! -x "$dp_length_binary" ]]; then
             echo "缺少可执行产物：$dp_length_binary；请先完成长Prompt服务器编译与验收" >&2
             exit 1
@@ -33,7 +33,7 @@ fi
 
 echo 'STEP 1/5: Python回归（详细用例写入报告目录）'
 python3 test/distributed/run_parallel_config.py --execution-tests --benchmark-tests
-DP_LENGTH_COMMON=(--worker build-process-tp-cu126/fastllm_tp_worker --build-cache build-process-tp-cu126/CMakeCache.txt)
+DP_LENGTH_COMMON=(--worker build-process-tp-cu126/weaveinfer_tp_worker --build-cache build-process-tp-cu126/CMakeCache.txt)
 if [[ "$DP_LENGTH_REUSE_BUILD" == --reuse-build ]]; then
     echo 'STEP 2/5: 复用已验收的长Prompt原生产物，不编译'
     echo 'STEP 3/5: 跳过已通过的数值/边界验收'
@@ -41,19 +41,19 @@ else
     echo 'STEP 2/5: 编译长Prompt原生产物'
     cmake -S . -B build-process-tp-cu126 -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
         -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
-    cmake --build build-process-tp-cu126 --target fastllm_process_tp_package fastllm_tp_prefill_check \
-        fastllm_tp_decode_check fastllm_tp_sampling_check -j 4
+    cmake --build build-process-tp-cu126 --target weaveinfer_process_tp_package weaveinfer_tp_prefill_check \
+        weaveinfer_tp_decode_check weaveinfer_tp_sampling_check -j 4
     echo 'STEP 3/5: 长Prefill、生成与Prefix Cache数值/边界检查（含独立CPU参考）'
-    python3 test/distributed/run_qwen3_prefill.py "${DP_LENGTH_COMMON[@]}" --long-context --check build-process-tp-cu126/fastllm_tp_prefill_check
+    python3 test/distributed/run_qwen3_prefill.py "${DP_LENGTH_COMMON[@]}" --long-context --check build-process-tp-cu126/weaveinfer_tp_prefill_check
     python3 test/distributed/run_qwen3_generation.py "${DP_LENGTH_COMMON[@]}" --long-context \
-        --generate build-process-tp-cu126/fastllm_tp_generate --decode-check build-process-tp-cu126/fastllm_tp_decode_check \
-        --sampling-check build-process-tp-cu126/fastllm_tp_sampling_check
+        --generate build-process-tp-cu126/weaveinfer_tp_generate --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check \
+        --sampling-check build-process-tp-cu126/weaveinfer_tp_sampling_check
     python3 test/distributed/run_qwen3_prefix_cache.py "${DP_LENGTH_COMMON[@]}" --long-context --cuda-graph --custom-allreduce \
-        --check build-process-tp-cu126/fastllm_tp_decode_check
+        --check build-process-tp-cu126/weaveinfer_tp_decode_check
 fi
 echo 'STEP 4/5: DP4×TP1混合长度，C1/C4/C8各五轮'
 python3 test/distributed/diagnose_qwen3_dp_lengths.py "${DP_LENGTH_COMMON[@]}" --model "$DP_LENGTH_MODEL" \
-    --generate build-process-tp-cu126/fastllm_tp_generate --dp 4 --tp 1
+    --generate build-process-tp-cu126/weaveinfer_tp_generate --dp 4 --tp 1
 echo 'STEP 5/5: DP2×TP2混合长度，C1/C2/C4各五轮'
 python3 test/distributed/diagnose_qwen3_dp_lengths.py "${DP_LENGTH_COMMON[@]}" --model "$DP_LENGTH_MODEL" \
-    --generate build-process-tp-cu126/fastllm_tp_generate --dp 2 --tp 2
+    --generate build-process-tp-cu126/weaveinfer_tp_generate --dp 2 --tp 2

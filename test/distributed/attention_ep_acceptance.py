@@ -49,8 +49,8 @@ def jobs_for(args, output):
     from run_qwen3_decode import cases as decode_cases
 
     jobs = []
-    common = ['--binary', str(args.build / 'fastllm_moe_generate'),
-              '--worker', str(args.build / 'fastllm_tp_worker'),
+    common = ['--binary', str(args.build / 'weaveinfer_moe_generate'),
+              '--worker', str(args.build / 'weaveinfer_tp_worker'),
               '--build-cache', str(args.build / 'CMakeCache.txt')]
 
     def add(name, group, script, flags, count, output_option='--output'):
@@ -65,7 +65,7 @@ def jobs_for(args, output):
 
     for world in (1, 2, 4):
         add(f'layer_ep{world}', 'validation', 'run_qwen_moe_layer.py',
-            ['--check', args.build / 'fastllm_moe_layer_check', '--worker', args.build / 'fastllm_tp_worker',
+            ['--check', args.build / 'weaveinfer_moe_layer_check', '--worker', args.build / 'weaveinfer_tp_worker',
              '--build-cache', args.build / 'CMakeCache.txt', '--world-size', world], len(layer_cases()), '--output-root')
     fixtures = list(SYNTHETIC_FIXTURES)
     for offset in range(0, len(fixtures), 4):
@@ -82,7 +82,7 @@ def jobs_for(args, output):
 
     for graph in (False, True):
         add(f'decode_graph{int(graph)}', 'validation', 'run_qwen3_decode.py',
-            ['--check', args.build / 'fastllm_tp_decode_check', '--worker', args.build / 'fastllm_tp_worker',
+            ['--check', args.build / 'weaveinfer_tp_decode_check', '--worker', args.build / 'weaveinfer_tp_worker',
              '--build-cache', args.build / 'CMakeCache.txt', *(['--cuda-graph'] if graph else [])], len(decode_cases()))
     for config in ('dp2_tp1_eager', 'dp4_tp1_graph', 'dp2_tp2_eager', 'dp2_tp2_graph'):
         add('dense_' + config, 'validation', 'run_attention_ep_dense_regression.py',
@@ -138,8 +138,8 @@ def prepare(args):
         (directory / 'run.sh').write_text(script)
         (directory / 'command.txt').write_text(shlex.join(job['command']) + '\n')
         job['script_sha256'] = fingerprint(directory / 'run.sh')
-    build_files = [args.build / name for name in ('CMakeCache.txt', 'fastllm_moe_generate',
-                   'fastllm_tp_worker', 'fastllm_moe_layer_check', 'fastllm_tp_decode_check', 'fastllm_tp_generate')]
+    build_files = [args.build / name for name in ('CMakeCache.txt', 'weaveinfer_moe_generate',
+                   'weaveinfer_tp_worker', 'weaveinfer_moe_layer_check', 'weaveinfer_tp_decode_check', 'weaveinfer_tp_generate')]
     # 固定源码与原生产物；长时间后台运行中若被更新，后续批次明确失败。
     tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
     sources = [ROOT / name for name in tracked if name and Path(name).suffix in ('.py', '.cu', '.cuh', '.cpp', '.h', '.sh')]

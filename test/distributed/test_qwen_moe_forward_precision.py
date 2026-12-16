@@ -251,7 +251,7 @@ class ForwardPrecisionTests(unittest.TestCase):
                     directory.mkdir()
                 (model / 'config.json').write_text(json.dumps(dict(model_type='qwen2_moe', hidden_size=2,
                     num_hidden_layers=1, vocab_size=2)))
-                for name in ('CMakeCache.txt', 'fastllm_moe_generate', 'fastllm_tp_worker'):
+                for name in ('CMakeCache.txt', 'weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
                     (build / name).write_text('cpu fixture')
                 (source / 'request.json').write_text(json.dumps(dict(dp_rank=0,
                     request=dict(token_ids=[1, 2]), steps=[dict(logits=[.1, 0.], execution='eager', token_id=0)])))

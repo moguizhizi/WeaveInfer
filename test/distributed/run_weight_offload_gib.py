@@ -57,7 +57,7 @@ def launch(folder, row, command, env):
 
 
 def reject_option(folder, row, build, value):
-    command = [str(build / 'fastllm_tp_generate'), '--max-tensor-bytes', value]
+    command = [str(build / 'weaveinfer_tp_generate'), '--max-tensor-bytes', value]
     stdout, _ = launch(folder, row, command, os.environ.copy())
     report = json.loads(stdout)
     row['observed_error'] = report.get('error', '')
@@ -113,7 +113,7 @@ def slot_case(folder, row, cuda, build, step, tight, overheads):
         target_free_bytes=FREE if tight else None, layout=[196608, 8192], dtype='FP16', forward_rounds=2)
     require(not tight or step in overheads, 'missing idle calibration')
     with pressure(cuda, row, overheads[step] if tight else None):
-        stdout, log = launch(folder, row, [str(build / 'fastllm_weight_slot_check')], env)
+        stdout, log = launch(folder, row, [str(build / 'weaveinfer_weight_slot_check')], env)
 
     records = rank_records(log, 0)
     names = {TARGET.replace('.0.', f'.{i}.'): SLOT for i in (3, 7)}

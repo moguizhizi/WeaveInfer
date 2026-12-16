@@ -207,8 +207,8 @@ def run_cleanup_checks(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", type=Path, help="已编译的 fastllm_tp_check")
-    parser.add_argument("--worker", type=Path, help="已编译的 fastllm_tp_worker")
+    parser.add_argument("--check", type=Path, help="已编译的 weaveinfer_tp_check")
+    parser.add_argument("--worker", type=Path, help="已编译的 weaveinfer_tp_worker")
     parser.add_argument("--devices", default="0,1", help="CUDA_VISIBLE_DEVICES 之后的显式逻辑设备列表")
     parser.add_argument("--cuda", action="store_true", help="额外验证真实 CUDA/NCCL，必须有 GPU")
     parser.add_argument("--custom-allreduce", action="store_true", help="CUDA 进程使用 TP2 IPC 规约并验证分支边界")

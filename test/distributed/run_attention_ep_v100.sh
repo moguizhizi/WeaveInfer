@@ -14,7 +14,7 @@ export CUDACXX="$CUDA_HOME/bin/nvcc"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0,1,2,3}"
-moe_common=(--binary "$moe_build/fastllm_moe_generate" --worker "$moe_build/fastllm_tp_worker"
+moe_common=(--binary "$moe_build/weaveinfer_moe_generate" --worker "$moe_build/weaveinfer_tp_worker"
             --build-cache "$moe_build/CMakeCache.txt")
 case "${ATTENTION_EP_BATCH_INVARIANT:-0}" in
     0) ;;
@@ -39,9 +39,9 @@ PY
         nvidia-smi
         cmake -S . -B "$moe_build" -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
             -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
-        cmake --build "$moe_build" --target fastllm_process_tp_package fastllm_moe_layer_check \
-            fastllm_tp_decode_check fastllm_tp_prefill_check fastllm_tp_model_check fastllm_tp_layer_check \
-            fastllm_tp_shard_check fastllm_sm70_expert_gemm_check -j "${ATTENTION_EP_JOBS:-4}"
+        cmake --build "$moe_build" --target weaveinfer_process_tp_package weaveinfer_moe_layer_check \
+            weaveinfer_tp_decode_check weaveinfer_tp_prefill_check weaveinfer_tp_model_check weaveinfer_tp_layer_check \
+            weaveinfer_tp_shard_check weaveinfer_sm70_expert_gemm_check -j "${ATTENTION_EP_JOBS:-4}"
         ;;
     invariant-gemm)
         moe_replay=()
@@ -69,8 +69,8 @@ PY
         ;;
     synthetic)
         "${ATTENTION_EP_REFERENCE_PYTHON:-$moe_python}" test/distributed/run_parallel_config.py --execution-tests --benchmark-tests
-        "$moe_python" test/distributed/run_qwen_moe_layer.py --check "$moe_build/fastllm_moe_layer_check" \
-            --worker "$moe_build/fastllm_tp_worker" --devices 0,1,2,3 --build-cache "$moe_build/CMakeCache.txt"
+        "$moe_python" test/distributed/run_qwen_moe_layer.py --check "$moe_build/weaveinfer_moe_layer_check" \
+            --worker "$moe_build/weaveinfer_tp_worker" --devices 0,1,2,3 --build-cache "$moe_build/CMakeCache.txt"
         "$moe_python" test/distributed/run_qwen_moe_full.py "${moe_common[@]}"
         ;;
     reproduce)
@@ -102,9 +102,9 @@ PY
         "$moe_python" test/distributed/run_qwen_moe_http.py "${moe_common[@]}" --model "$moe_model"
         ;;
     regression)
-        moe_dense=(--worker "$moe_build/fastllm_tp_worker" --devices 0,1 --build-cache "$moe_build/CMakeCache.txt")
-        "$moe_python" test/distributed/run_qwen3_decode.py --check "$moe_build/fastllm_tp_decode_check" "${moe_dense[@]}"
-        "$moe_python" test/distributed/run_qwen3_decode.py --check "$moe_build/fastllm_tp_decode_check" "${moe_dense[@]}" --cuda-graph
+        moe_dense=(--worker "$moe_build/weaveinfer_tp_worker" --devices 0,1 --build-cache "$moe_build/CMakeCache.txt")
+        "$moe_python" test/distributed/run_qwen3_decode.py --check "$moe_build/weaveinfer_tp_decode_check" "${moe_dense[@]}"
+        "$moe_python" test/distributed/run_qwen3_decode.py --check "$moe_build/weaveinfer_tp_decode_check" "${moe_dense[@]}" --cuda-graph
         "$moe_python" test/distributed/run_attention_ep_dense_regression.py --build "$moe_build"
         ;;
     *) echo 'usage: bash test/distributed/run_attention_ep_v100.sh {build|invariant-gemm|invariant|invariant-trace|invariant-admission|invariant-performance|synthetic|reproduce CASE [REPEAT]|real|real-exact|real-numeric|real-all|http|performance|regression}' >&2; exit 2 ;;

@@ -87,7 +87,7 @@ def main():
         report_description='正式公开会话端到端计时；未串入 HF。加速比=旧路径耗时/候选耗时，输出历史不同则不可直接比较。')
     try:
         for name, enabled in (('legacy', False), ('candidate', True)):
-            options = SimpleNamespace(binary=args.build / 'fastllm_moe_generate', worker=args.build / 'fastllm_tp_worker',
+            options = SimpleNamespace(binary=args.build / 'weaveinfer_moe_generate', worker=args.build / 'weaveinfer_tp_worker',
                 model=args.model, build_cache=args.build / 'CMakeCache.txt', timeout=args.timeout,
                 batch_invariant=enabled, performance_prompt_lengths=args.prompt_lengths,
                 performance_output_tokens=args.output_tokens, performance_cache_states=args.cache_states,

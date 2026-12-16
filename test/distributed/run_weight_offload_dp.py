@@ -53,8 +53,8 @@ def main():
             try:
                 opts = make_normal_parser(label).parse_args([
                     str(model), '--dp', str(dp), '--tp', str(tp), '--tp-backend', 'process',
-                    '--dp-routing', 'round_robin', '--tp-binary', str(build / 'fastllm_tp_generate'),
-                    '--tp-worker', str(build / 'fastllm_tp_worker'), '--tp-output', str(directory / label),
+                    '--dp-routing', 'round_robin', '--tp-binary', str(build / 'weaveinfer_tp_generate'),
+                    '--tp-worker', str(build / 'weaveinfer_tp_worker'), '--tp-output', str(directory / label),
                     *([ENABLE] + flags if flags else [])])
                 with make_normal_llm_model(opts) as pool:
                     row['requests'] = []

@@ -165,7 +165,7 @@ def main():
         validate_request(job, vocab)
         metadata['build_cache'] = (args.build / 'CMakeCache.txt').read_text()
         metadata['binary_sha256'] = {name: file_hash(args.build / name)
-                                    for name in ('fastllm_moe_generate', 'fastllm_tp_worker')}
+                                    for name in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker')}
         metadata['model_config_sha256'] = file_hash(args.model / 'config.json')
         index = args.model / 'model.safetensors.index.json'
         if index.exists():
@@ -178,7 +178,7 @@ def main():
                 label = f'{mode}_first{wave}_then{4-wave}'
                 directory = output / label
                 try:
-                    with RoundTransport(args.build / 'fastllm_moe_generate', args.build / 'fastllm_tp_worker',
+                    with RoundTransport(args.build / 'weaveinfer_moe_generate', args.build / 'weaveinfer_tp_worker',
                             args.model, '0,1,2,3', directory / 'native', timeout=args.timeout,
                             cuda_graph=graph, prefix_cache=False, batch_invariant=args.batch_invariant) as session:
                         _, previous = collect_schedule(session, job, wave, graph, args.trace_tokens, vocab,

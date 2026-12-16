@@ -175,7 +175,7 @@ def native_forward(args, output, original, ids, trace_directory=None):
     environment.pop(TRACE_ENV, None)
     if trace_directory is not None:
         environment[TRACE_ENV] = str(trace_directory.resolve())
-    with QwenMoeProcessSession(args.build / 'fastllm_moe_generate', args.build / 'fastllm_tp_worker',
+    with QwenMoeProcessSession(args.build / 'weaveinfer_moe_generate', args.build / 'weaveinfer_tp_worker',
             args.model, '0,1,2,3', output, timeout=args.timeout, trace=True,
             cuda_graph=False, prefix_cache=False, environment=environment) as session:
         report = session.generate(request)
@@ -245,7 +245,7 @@ def head_probe(args, config, hf, native, output):
     final = f'layer_{layers-1}_moe'
     tensors = [torch.tensor(values, dtype=torch.float16, device=device).reshape(-1, hidden)
                for values in (hf[final], native[final], native['final_norm'])]
-    library = linked_cublas(args.build / 'fastllm_tp_worker')
+    library = linked_cublas(args.build / 'weaveinfer_tp_worker')
     gemm = MoeGemm(library, torch.cuda.current_stream().cuda_stream)
     try:
         values = head_values(torch, norm, head, *tensors, gemm)
@@ -319,7 +319,7 @@ def main():
         saved_hf = next(row['logits'] for row in full_reference['rows'] if row['ids'] == ids)
         metadata.update(source_dir=str(source_dir), source_git=source_meta.get('git'), target=target,
             source_rank=rank, reference=reference['metadata'], build_cache=(args.build / 'CMakeCache.txt').read_text(),
-            binary_sha256={name: digest(args.build / name) for name in ('fastllm_moe_generate', 'fastllm_tp_worker')})
+            binary_sha256={name: digest(args.build / name) for name in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker')})
         previous = [row for row in source['cases'] if row['status'] != 'PASS' and row['case'] != 'saved_full_model_logits']
         metadata['previous_independent_failures'] = previous
         print(f'此前独立子层非PASS项：{len(previous)}；completed_tasks={source_meta.get("completed_tasks")}', flush=True)

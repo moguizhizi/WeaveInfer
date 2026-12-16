@@ -123,7 +123,7 @@ def main():
         """/** 每个配置创建独立进程组，复用正式捕获与缓存管理；无跨模式缓存传递。 */"""
         nonlocal counter
         counter += 1
-        return QwenMoeProcessSession(args.build / 'fastllm_moe_generate', args.build / 'fastllm_tp_worker',
+        return QwenMoeProcessSession(args.build / 'weaveinfer_moe_generate', args.build / 'weaveinfer_tp_worker',
             args.model, '0,1,2,3', output / f'session{counter:04d}', cuda_graph=graph, prefix_cache=prefix,
             batch_invariant=True, timeout=args.timeout, queue_size=16, trace=True, request_log=True,
             trace_token_positions=[p for p in (2, 79) if p <= args.output_tokens])

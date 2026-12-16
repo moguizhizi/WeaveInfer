@@ -15,7 +15,7 @@ if [[ -e "$AR_RUN" ]]; then
 fi
 AR_BASE=(test/distributed/benchmark_allreduce.py --python "$AR_PYTHON")
 AR_COMMON=(--pair "$AR_PAIR" --devices "$AR_DEVICES" --timeout "$AR_TIMEOUT" \
-  --native "${AR_BUILD:-$AR_ROOT/build-allreduce-cu126}/libfastllm_allreduce_adapter.so")
+  --native "${AR_BUILD:-$AR_ROOT/build-allreduce-cu126}/libweaveinfer_allreduce_adapter.so")
 
 # 后续步骤出错时仍生成已有阶段的汇总，原始退出码不会被报告写入覆盖。
 ar_partial_report() {

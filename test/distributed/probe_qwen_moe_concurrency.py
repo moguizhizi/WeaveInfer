@@ -163,7 +163,7 @@ def main():
     try:
         metadata['build_cache'] = (args.build / 'CMakeCache.txt').read_text()
         metadata['binary_sha256'] = {name: file_hash(args.build / name)
-                                    for name in ('fastllm_moe_generate', 'fastllm_tp_worker')}
+                                    for name in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker')}
         metadata['model_config_sha256'] = file_hash(args.model / 'config.json')
         index = args.model / 'model.safetensors.index.json'
         if index.exists():
@@ -175,7 +175,7 @@ def main():
             first_report, first_path = None, None
             metadata[mode + '_variants'] = {}
             try:
-                with QwenMoeProcessSession(args.build / 'fastllm_moe_generate', args.build / 'fastllm_tp_worker',
+                with QwenMoeProcessSession(args.build / 'weaveinfer_moe_generate', args.build / 'weaveinfer_tp_worker',
                         args.model, '0,1,2,3', output / mode, timeout=args.timeout, trace=True,
                         trace_token_positions=args.trace_tokens, cuda_graph=graph, prefix_cache=False,
                         routing='round_robin', queue_size=16, request_log=True) as session:

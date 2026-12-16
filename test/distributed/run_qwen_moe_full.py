@@ -494,7 +494,7 @@ class Suite:
         tasks = [{k: v for k, v in row.items() if k != 'reference'} for row in layers]
         (directory / 'tasks.json').write_text(json.dumps(tasks))
         def run(metrics):
-            command = [str(self.args.binary.resolve().parent / 'fastllm_moe_layer_check'),
+            command = [str(self.args.binary.resolve().parent / 'weaveinfer_moe_layer_check'),
                        '--worker', str(self.args.worker.resolve()), '--model', str(model.resolve()),
                        '--tasks', str(directory / 'tasks.json'), '--devices', '0,1,2,3',
                        '--output', str(directory / 'native'), '--dump-weights', '0']

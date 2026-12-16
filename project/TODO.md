@@ -747,6 +747,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache.md#write-scope) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-write-scope`，默认 `prompt`，选择 `all` 后允许写入 Decode KV |
 | [KV-11](#kv-11) | [CPU KV 缓存布局](../docs/kv_hierarchical_cache.md#mem-layout) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-mem-layout`，默认且仅支持 `layer_first` |
 | [KV-12](#kv-12) | [CPU KV 缓存淘汰策略选择](../docs/kv_hierarchical_cache.md#eviction-policy) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-eviction-policy`，对齐 vLLM 内置策略，默认 `lru`，可选 `arc` |
+| [KV-13A](#kv-13a) | Dense TP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 登记包含生成 Token 的完整页，核对各 Rank 在下一轮共同复用的长度 |
+| [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 核对同一副本跨轮复用生成内容，其他副本独立判断本地命中 |
+| [KV-13C](#kv-13c) | Attention DP/EP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 扩展本地前缀快照，核对各 Attention 副本按自身历史复用生成内容 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -9615,6 +9618,30 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 2026-12-16 用户要求 CPU KV 缓存淘汰策略与 vLLM 对齐。FT 参数命名为 [`--hicache-eviction-policy`](../docs/kv_hierarchical_cache.md#eviction-policy)，默认 `lru`，可选 `arc`。该参数只控制 CPU 副本的淘汰，不改变 GPU 淘汰策略和[写入时机](#kv-05)。
 
 验收时核对省略参数与显式 `lru` 等效，指定 `arc` 时选择 ARC，非法值应报错。单独指定该参数不会开启分层缓存。
+
+## 分布式 Decode KV 前缀缓存
+
+2026-12-16 用户确认对齐 vLLM 和 SGLang 的多轮前缀复用能力。保留现有 Prompt KV 复用，并将上一轮 Decode 已计算的有效 KV 纳入本地 GPU 前缀缓存。下一轮输入包含相同的历史 Token 前缀时，Prefill 可跳过已命中的生成内容。该功能独立于 [CPU 卸载范围](#kv-10)和 [PD 多轮回传](../docs/kv_hierarchical_cache.md#pd-handoff)。
+
+各路径分别用两轮请求验收。第二轮原样追加上轮回答和新问题，确保有足够的已计算生成 Token 可供复用。核对实际复用长度超过首轮 Prompt 长度，且不超过已计算的有效 KV 长度。修改历史回答中的一个 Token 后，复用范围不得越过首个差异。两组输出均与关闭前缀缓存的同输入结果比对。
+
+<a id="kv-13a"></a>
+
+**KV-13A｜Dense TP**
+
+覆盖 Prompt 与 Decode 共同填满的页和纯 Decode 完整页。各 Rank 按共同可用的完整前缀恢复，排除未满页和仅采样、尚未计算 KV 的 Token。
+
+<a id="kv-13b"></a>
+
+**KV-13B｜普通 DP**
+
+将下一轮请求送到原副本，验证命中上一轮生成内容。切换到没有该历史的副本时，核对其只复用本地有效前缀，缺失部分重新计算。
+
+<a id="kv-13c"></a>
+
+**KV-13C｜Attention DP/EP**
+
+在现有连续 KV 快照中保留有效的生成部分。让不同 Attention 副本处理不同历史，分别核对下一轮命中长度和输出，避免不同副本之间误用 KV。
 
 ## 实例内部请求路由统一
 

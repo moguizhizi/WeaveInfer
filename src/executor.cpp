@@ -32,7 +32,7 @@
 #include "devices/numas/numasdevice.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 #ifdef USE_CUDA
     static bool KeepKimiK3NumaTensorOnSource(
             const std::string &opType, const std::string &name,
@@ -111,7 +111,7 @@ namespace fastllm {
     }
 
     static void SyncCudaDeviceForProfiler(BaseDevice *device) {
-        if (!GetFastllmEnv().cudaSync || device == nullptr) {
+        if (!GetWeaveInferEnv().cudaSync || device == nullptr) {
             return;
         }
         if (device->deviceType == "cuda") {
@@ -161,7 +161,7 @@ namespace fastllm {
         this->devices.clear();
     }
 
-    void Executor::AddDevice(fastllm::BaseDevice *device) {
+    void Executor::AddDevice(weaveinfer::BaseDevice *device) {
         this->devices.push_back(device);
     }
 
@@ -205,16 +205,16 @@ namespace fastllm {
         return {0};
     }
 
-    bool Executor::CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams) {
+    bool Executor::CanRunOnFirstDevice(const std::string &opType, const weaveinfer::DataDict &datas, const weaveinfer::FloatDict &floatParams,
+                       const weaveinfer::IntDict &intParams) {
 #ifdef USE_CUDA
         SelectCudaDeviceForCandidate(this->devices[0]);
 #endif
         return this->devices[0]->CanRun(opType, datas, floatParams, intParams);
     }
 
-    void Executor::Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams) {
+    void Executor::Run(const std::string &opType, const weaveinfer::DataDict &datas, const weaveinfer::FloatDict &floatParams,
+                       const weaveinfer::IntDict &intParams) {
         auto st = std::chrono::system_clock::now();
         {
             auto positionIt = datas.find("positionIds");
@@ -337,9 +337,9 @@ namespace fastllm {
 
     void Executor::RunOnDevice(const std::string &deviceType,
                                const std::string &opType,
-                               const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams,
-                               const fastllm::IntDict &intParams) {
+                               const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams,
+                               const weaveinfer::IntDict &intParams) {
         auto st = std::chrono::system_clock::now();
         bool run = false;
         for (auto device: devices) {

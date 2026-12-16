@@ -29,7 +29,7 @@
 #include "models/qwen3_cuda_common.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -146,9 +146,9 @@ namespace fastllm {
                                                   std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env == nullptr || MinimaxM2IsDisabledTpSpec(MinimaxM2TrimString(env))) {
-                env = std::getenv("FASTLLM_MINIMAX_M2_TP");
+                env = std::getenv("WEAVEINFER_MINIMAX_M2_TP");
             }
             if (env != nullptr) {
                 ParseMinimaxM2GPUForwardSpec(env, devices, ratios);
@@ -777,8 +777,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int MinimaxM2Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int MinimaxM2Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -1823,8 +1823,8 @@ namespace fastllm {
 
     void MinimaxM2Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

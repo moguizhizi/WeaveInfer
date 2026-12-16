@@ -2,8 +2,8 @@
 // Created by huangyuyang on 6/1/23.
 //
 
-#ifndef FASTLLM_MINICPM_H
-#define FASTLLM_MINICPM_H
+#ifndef WEAVEINFER_MINICPM_H
+#define WEAVEINFER_MINICPM_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -11,7 +11,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class MiniCpmModel: public LlamaModel {
     public:
         MiniCpmModel(); // 构造函数
@@ -61,4 +61,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_MINICPM_H
+#endif //WEAVEINFER_MINICPM_H

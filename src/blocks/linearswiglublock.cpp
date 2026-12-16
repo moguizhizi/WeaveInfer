@@ -1,7 +1,7 @@
 #include "baseblock.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     /*
     output = Swiglu(Linear(input, weight, bias))
     */

@@ -2,14 +2,14 @@
 // Created by huangyuyang on 6/24/24.
 //
 
-#ifndef FASTLLM_GRAPHLLM_H
-#define FASTLLM_GRAPHLLM_H
+#ifndef WEAVEINFER_GRAPHLLM_H
+#define WEAVEINFER_GRAPHLLM_H
 
 #include "basellm.h"
 #include "graph.h"
 #include "cmath"
 
-namespace fastllm {
+namespace weaveinfer {
     class GraphLLMModelConfig;
 
     class GraphLLMModel: public basellm {
@@ -122,4 +122,4 @@ namespace fastllm {
     className##GraphModelConfigHelper className##graphModelConfighelper;
 }
 
-#endif // FASTLLM_GRAPHLLM_H
+#endif // WEAVEINFER_GRAPHLLM_H

@@ -8,7 +8,7 @@
 #include <limits>
 #include <stdexcept>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using Json = json11::Json;
 namespace fs = std::filesystem;
 

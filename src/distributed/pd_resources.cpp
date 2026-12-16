@@ -1,6 +1,6 @@
 #include "pd_bindings.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 static D records(O s) {
     return py::cast<D>(get(s, "records"));
@@ -275,4 +275,4 @@ void BindResources(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

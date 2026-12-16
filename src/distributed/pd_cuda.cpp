@@ -2,11 +2,11 @@
 #include <cstring>
 #include <memory>
 #include <thread>
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
 #include <cuda_runtime.h>
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 
 struct PendingCopy {
@@ -15,7 +15,7 @@ struct PendingCopy {
     std::string error;
     uint64_t bytes = 0;
     double gpuMs = 0;
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
     cudaStream_t stream = nullptr;
     cudaEvent_t event = nullptr, start = nullptr;
 #endif
@@ -35,7 +35,7 @@ class CudaBackend {
     std::map<std::pair<int, std::string>, std::pair<void *, size_t>> mappings;
     std::vector<std::shared_ptr<PendingCopy>> pending;
     std::vector<std::shared_ptr<PendingCopy>> quarantined;
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
     static void Check(cudaError_t result) {
         if (result != cudaSuccess)
             throw std::runtime_error(std::string("CUDA PD: ") + cudaGetErrorString(result));
@@ -76,7 +76,7 @@ class CudaBackend {
      * @return devices 按本地 CUDA 编号排列；access 仅包含可执行的传输边。
      */
     D Topology() const {
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         int count = 0;
         Check(cudaGetDeviceCount(&count));
         L visible, access;
@@ -111,7 +111,7 @@ class CudaBackend {
                 throw std::runtime_error("CUDA IPC must use its owner thread");
             return;
         }
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         int count = 0;
         Check(cudaGetDeviceCount(&count));
         for (int device = 0; device < count; ++device) {
@@ -134,7 +134,7 @@ class CudaBackend {
 
     std::shared_ptr<PendingCopy> Submit(O copies) {
         Start();
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         if (!py::len(copies))
             throw std::runtime_error("empty copy batch");
         auto task = std::make_shared<PendingCopy>();
@@ -228,7 +228,7 @@ class CudaBackend {
 
     bool Query(const std::shared_ptr<PendingCopy> &task) {
         Start();
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         Check(cudaSetDevice(task->device));
         if (task->done)
             return true;
@@ -259,7 +259,7 @@ class CudaBackend {
         Start();
         if (!task->done)
             throw std::runtime_error("cannot retire in-flight CUDA access");
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         Check(cudaSetDevice(task->device));
         Dispose(*task);
         auto found = std::find(pending.begin(), pending.end(), task);
@@ -269,7 +269,7 @@ class CudaBackend {
 #endif
     }
     void Close() {
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
         // 预提交失败没有在途访问；重试关闭残留映射，不能把不可达任务永久留在 pending。
         while (!quarantined.empty()) {
             auto task = quarantined.back();
@@ -284,7 +284,7 @@ class CudaBackend {
 };
 
 void BindCuda(py::module_ &m) {
-#ifdef FASTLLM_PD_CUDA
+#ifdef WEAVEINFER_PD_CUDA
     m.attr("cuda_enabled") = true;
     m.attr("cuda_runtime_headers") = CUDART_VERSION;
 #else
@@ -305,4 +305,4 @@ void BindCuda(py::module_ &m) {
         .def("close", &CudaBackend::Close);
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

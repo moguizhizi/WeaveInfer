@@ -10,14 +10,14 @@
 #include "model.h"
 #include <shellapi.h>
 
-std::map <std::string, fastllm::DataType> dataTypeDict = {
-	{"float32", fastllm::DataType::FLOAT32},
-	{"half", fastllm::DataType::FLOAT16},
-	{"float16", fastllm::DataType::FLOAT16},
-	{"int8", fastllm::DataType::INT8},
-	{"int4", fastllm::DataType::INT4_NOZERO},
-	{"int4z", fastllm::DataType::INT4},
-	{"int4g", fastllm::DataType::INT4_GROUP}
+std::map <std::string, weaveinfer::DataType> dataTypeDict = {
+	{"float32", weaveinfer::DataType::FLOAT32},
+	{"half", weaveinfer::DataType::FLOAT16},
+	{"float16", weaveinfer::DataType::FLOAT16},
+	{"int8", weaveinfer::DataType::INT8},
+	{"int4", weaveinfer::DataType::INT4_NOZERO},
+	{"int4z", weaveinfer::DataType::INT4},
+	{"int4g", weaveinfer::DataType::INT4_GROUP}
 };
 
 enum RUN_TYPE {
@@ -27,10 +27,10 @@ enum RUN_TYPE {
 
 static int modeltype = 0;
 static RUN_TYPE runType = RUN_TYPE_CONSOLE;
-static std::unique_ptr<fastllm::basellm> model;
-static fastllm::GenerationConfig* generationConfig;
+static std::unique_ptr<weaveinfer::basellm> model;
+static weaveinfer::GenerationConfig* generationConfig;
 static std::string modelType;
-static fastllm::ChatMessages* messages;
+static weaveinfer::ChatMessages* messages;
 static std::string currentContent = "";
 
 
@@ -40,8 +40,8 @@ struct RunConfig {
 	std::set <std::string> eosToken;
 	int threads = 4; // 使用的线程数
 	bool lowMemMode = false; // 是否使用低内存模式
-	fastllm::DataType dtype = fastllm::DataType::FLOAT16;
-	fastllm::DataType kvtype = fastllm::DataType::FLOAT32;
+	weaveinfer::DataType dtype = weaveinfer::DataType::FLOAT16;
+	weaveinfer::DataType kvtype = weaveinfer::DataType::FLOAT32;
 	int groupCnt = -1;
 	bool webuiType = false; // false 控制台运行 true webui
 };
@@ -63,7 +63,7 @@ void Usage() {
 	std::cout << "<-w|--webui> <args>:				启用webui" << std::endl;
 }
 
-void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConfig &generationConfig) {
+void ParseArgs(int argc, char **argv, RunConfig &config, weaveinfer::GenerationConfig &generationConfig) {
 	std::vector <std::string> sargv;
 	for (int i = 0; i < argc; i++) {
 		sargv.push_back(std::string(argv[i]));
@@ -98,12 +98,12 @@ void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConf
 				config.groupCnt = atoi(dtypeStr.substr(5).c_str());
 				dtypeStr = dtypeStr.substr(0, 5);
 			}
-			fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+			weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
 									"Unsupport data type: " + dtypeStr);
 			config.dtype = dataTypeDict[dtypeStr];
 		} else if (sargv[i] == "--kvtype") {
 			std::string atypeStr = sargv[++i];
-			fastllm::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
+			weaveinfer::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
 									"Unsupport act type: " + atypeStr);
 			config.kvtype = dataTypeDict[atypeStr];
 		} else if (sargv[i] == "-w" || sargv[i] == "--webui") {
@@ -116,16 +116,16 @@ void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConf
 }
 
 int initLLMConf(RunConfig config) {
-	fastllm::PrintInstructionInfo();
-	fastllm::SetThreads(config.threads);
-	fastllm::SetLowMemMode(config.lowMemMode);
-	if (!fastllm::FileExists(config.path)) {
+	weaveinfer::PrintInstructionInfo();
+	weaveinfer::SetThreads(config.threads);
+	weaveinfer::SetLowMemMode(config.lowMemMode);
+	if (!weaveinfer::FileExists(config.path)) {
 		printf("模型文件 %s 不存在！\n", config.path.c_str());
 		exit(0);
 	}
-	bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-	model = isHFDir ? fastllm::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt) : fastllm::CreateLLMModelFromFile(config.path);
-	if (config.kvtype != fastllm::DataType::FLOAT32) {
+	bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+	model = isHFDir ? weaveinfer::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt) : weaveinfer::CreateLLMModelFromFile(config.path);
+	if (config.kvtype != weaveinfer::DataType::FLOAT32) {
 		model->SetDataType(config.kvtype);
 	}
 	model->SetSaveHistoryChat(true);
@@ -133,7 +133,7 @@ int initLLMConf(RunConfig config) {
 		generationConfig->stop_token_ids.insert(model->weight.tokenizer.GetTokenId(it));
 	}
 	std::string systemConfig = config.systemPrompt;
-	messages = systemConfig.empty() ? new fastllm::ChatMessages() : new fastllm::ChatMessages({{"system", systemConfig}});
+	messages = systemConfig.empty() ? new weaveinfer::ChatMessages() : new weaveinfer::ChatMessages({{"system", systemConfig}});
 
 	modelType = model->model_type;
 	runType = config.webuiType ? RUN_TYPE_WEBUI : RUN_TYPE_CONSOLE;
@@ -249,7 +249,7 @@ void runWebUI(RunConfig &config)
 
 int main(int argc, char **argv) {
 	RunConfig config;
-	generationConfig = new fastllm::GenerationConfig();
+	generationConfig = new weaveinfer::GenerationConfig();
 	ParseArgs(argc, argv, config, *generationConfig);
 	initLLMConf(config);
 

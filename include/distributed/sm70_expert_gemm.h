@@ -1,10 +1,10 @@
-#ifndef FASTLLM_DISTRIBUTED_SM70_EXPERT_GEMM_H
-#define FASTLLM_DISTRIBUTED_SM70_EXPERT_GEMM_H
+#ifndef WEAVEINFER_DISTRIBUTED_SM70_EXPERT_GEMM_H
+#define WEAVEINFER_DISTRIBUTED_SM70_EXPERT_GEMM_H
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 /** 在加载阶段检查当前设备为 SM70；检查编译产物及 kernel 资源，不分配内存，失败抛异常。 */
@@ -31,5 +31,5 @@ void Sm70ExpertGemm(const half *input, const half *weight, const half *bias, voi
                     int m, int n, int k, bool fp32, cudaStream_t stream);
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

@@ -1,9 +1,9 @@
-#ifndef FASTLLM_CPU_KIMI_K3_OPS_H
-#define FASTLLM_CPU_KIMI_K3_OPS_H
+#ifndef WEAVEINFER_CPU_KIMI_K3_OPS_H
+#define WEAVEINFER_CPU_KIMI_K3_OPS_H
 
 #include "device.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class CpuKimiK3RMSNormOp : public BaseOperator {
     public:
         bool CanRun(const std::string &opType, const DataDict &datas,

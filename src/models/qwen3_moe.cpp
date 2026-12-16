@@ -32,7 +32,7 @@
 #include "models/qwen3_cuda_common.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -44,7 +44,7 @@ namespace fastllm {
     }
 
     static bool Qwen3MoeDisableFusedMoe() {
-        const char *env = std::getenv("FASTLLM_QWEN3_MOE_DISABLE_FUSED_MOE");
+        const char *env = std::getenv("WEAVEINFER_QWEN3_MOE_DISABLE_FUSED_MOE");
         return env != nullptr && Qwen3MoeIsTrueString(env);
     }
 
@@ -537,12 +537,12 @@ namespace fastllm {
                                                  std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env == nullptr || Qwen3MoeIsDisabledTpSpec(Qwen3MoeTrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN3_MOE_TP");
+                env = std::getenv("WEAVEINFER_QWEN3_MOE_TP");
             }
             if (env == nullptr || Qwen3MoeIsDisabledTpSpec(Qwen3MoeTrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN3_THREAD_TP");
+                env = std::getenv("WEAVEINFER_QWEN3_THREAD_TP");
             }
             if (env != nullptr) {
                 ParseQwen3MoeGPUForwardSpec(env, devices, ratios);
@@ -926,7 +926,7 @@ namespace fastllm {
         }
 
         static bool Qwen3MoeCudaGraphEnabled() {
-            return GetFastllmEnv().cudaGraph;
+            return GetWeaveInferEnv().cudaGraph;
         }
 
         /**
@@ -935,10 +935,10 @@ namespace fastllm {
          * 该开关只控制状态日志，不改变Graph选择、捕获、回放或回退语义。
          * 正式性能测试应保持关闭，避免日志输出干扰主线程调度。
          *
-         * @return 环境变量FASTLLM_CUDA_GRAPH_TRACE为真值时返回true。
+         * @return 环境变量WEAVEINFER_CUDA_GRAPH_TRACE为真值时返回true。
          */
         static bool Qwen3MoeCudaGraphTraceEnabled() {
-            const char *env = std::getenv("FASTLLM_CUDA_GRAPH_TRACE");
+            const char *env = std::getenv("WEAVEINFER_CUDA_GRAPH_TRACE");
             return env != nullptr && Qwen3MoeIsTrueString(env);
         }
 
@@ -949,10 +949,10 @@ namespace fastllm {
          * cudaGraphLaunch在CPU侧的提交耗时，不代表GPU执行完成时间。开关默认
          * 关闭，避免逐token计时和日志输出影响正式性能。
          *
-         * @return 环境变量FASTLLM_CUDA_GRAPH_CPU_TRACE为真值时返回true。
+         * @return 环境变量WEAVEINFER_CUDA_GRAPH_CPU_TRACE为真值时返回true。
          */
         static bool Qwen3MoeCudaGraphCpuTraceEnabled() {
-            const char *env = std::getenv("FASTLLM_CUDA_GRAPH_CPU_TRACE");
+            const char *env = std::getenv("WEAVEINFER_CUDA_GRAPH_CPU_TRACE");
             return env != nullptr && Qwen3MoeIsTrueString(env);
         }
 
@@ -1033,10 +1033,10 @@ namespace fastllm {
          * 该开关只增加CPU单调时钟记录和单行日志，不改变模型计算、采样、
          * 同步或后端选择。正式性能测试应保持关闭。
          *
-         * @return 环境变量FASTLLM_QWEN3_MOE_FORWARD_CPU_TRACE为真值时返回true。
+         * @return 环境变量WEAVEINFER_QWEN3_MOE_FORWARD_CPU_TRACE为真值时返回true。
          */
         static bool Qwen3MoeForwardCpuTraceEnabled() {
-            const char *env = std::getenv("FASTLLM_QWEN3_MOE_FORWARD_CPU_TRACE");
+            const char *env = std::getenv("WEAVEINFER_QWEN3_MOE_FORWARD_CPU_TRACE");
             return env != nullptr && Qwen3MoeIsTrueString(env);
         }
 
@@ -2290,7 +2290,7 @@ namespace fastllm {
 
     void Qwen3MOEModel::OnAutoWarmupFinished() {
 #ifdef USE_CUDA
-        if (GetFastllmEnv().cudaGraph) {
+        if (GetWeaveInferEnv().cudaGraph) {
             if (threadTpWorkerGroup.HasWorkers()) {
                 threadTpWorkerGroup.Stop();
             }
@@ -2342,7 +2342,7 @@ namespace fastllm {
 
     void Qwen3MOEModel::PreCaptureCudaGraphAfterWarmup() {
 #ifdef USE_CUDA
-        if (!GetFastllmEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
+        if (!GetWeaveInferEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
             return;
         }
         std::vector<int> devices;
@@ -3232,8 +3232,8 @@ namespace fastllm {
         moeWeightsPrepared = true;
     }
 
-    int Qwen3MOEModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Qwen3MOEModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -5105,8 +5105,8 @@ namespace fastllm {
 
     void Qwen3MOEModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

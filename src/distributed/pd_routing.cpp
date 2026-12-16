@@ -1,6 +1,6 @@
 #include "pd_bindings.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 
 static D dictfield(O o, const char *key) {
@@ -389,4 +389,4 @@ void BindRouting(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

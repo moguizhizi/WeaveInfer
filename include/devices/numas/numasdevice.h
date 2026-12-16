@@ -2,13 +2,13 @@
 // Created by huangyuyang on 10/15/25.
 //
 
-#ifndef FASTLLM_NUMASDEVICE_H
-#define FASTLLM_NUMASDEVICE_H
+#ifndef WEAVEINFER_NUMASDEVICE_H
+#define WEAVEINFER_NUMASDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class NumasDevice : BaseDevice {
     public:
         NumasDevice();

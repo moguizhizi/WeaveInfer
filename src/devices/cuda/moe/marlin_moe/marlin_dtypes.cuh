@@ -20,7 +20,7 @@ template <long scalar_type_id>
 class MarlinScalarType {};
 
 template <>
-class MarlinScalarType<fastllm_marlin_moe_types::kFloat16.id()> {
+class MarlinScalarType<weaveinfer_marlin_moe_types::kFloat16.id()> {
  public:
   using scalar_t = half;
   using scalar_t2 = half2;
@@ -59,7 +59,7 @@ class MarlinScalarType<fastllm_marlin_moe_types::kFloat16.id()> {
 };
 
 template <>
-class MarlinScalarType<fastllm_marlin_moe_types::kBFloat16.id()> {
+class MarlinScalarType<weaveinfer_marlin_moe_types::kBFloat16.id()> {
  public:
   using scalar_t = nv_bfloat16;
   using scalar_t2 = nv_bfloat162;
@@ -98,7 +98,7 @@ class MarlinScalarType<fastllm_marlin_moe_types::kBFloat16.id()> {
 };
 
 template <>
-class MarlinScalarType<fastllm_marlin_moe_types::kFE4M3fn.id()> {
+class MarlinScalarType<weaveinfer_marlin_moe_types::kFE4M3fn.id()> {
  public:
   using scalar_t = __nv_fp8_e4m3;
   using scalar_t2 = __nv_fp8x2_e4m3;
@@ -117,7 +117,7 @@ class MarlinScalarType<fastllm_marlin_moe_types::kFE4M3fn.id()> {
 };
 
 template <>
-class MarlinScalarType<fastllm_marlin_moe_types::kS8.id()> {
+class MarlinScalarType<weaveinfer_marlin_moe_types::kS8.id()> {
  public:
   using scalar_t = int8_t;
   using scalar_t2 = int16_t;
@@ -134,18 +134,18 @@ template <typename scalar_t>
 class MarlinScalarType2 {};
 
 template <>
-class MarlinScalarType2<half> : public MarlinScalarType<fastllm_marlin_moe_types::kFloat16.id()> {};
+class MarlinScalarType2<half> : public MarlinScalarType<weaveinfer_marlin_moe_types::kFloat16.id()> {};
 
 template <>
 class MarlinScalarType2<nv_bfloat16>
-    : public MarlinScalarType<fastllm_marlin_moe_types::kBFloat16.id()> {};
+    : public MarlinScalarType<weaveinfer_marlin_moe_types::kBFloat16.id()> {};
 
 template <>
 class MarlinScalarType2<__nv_fp8_e4m3>
-    : public MarlinScalarType<fastllm_marlin_moe_types::kFE4M3fn.id()> {};
+    : public MarlinScalarType<weaveinfer_marlin_moe_types::kFE4M3fn.id()> {};
 
 template <>
-class MarlinScalarType2<int8_t> : public MarlinScalarType<fastllm_marlin_moe_types::kS8.id()> {};
+class MarlinScalarType2<int8_t> : public MarlinScalarType<weaveinfer_marlin_moe_types::kS8.id()> {};
 
 }  // namespace MARLIN_NAMESPACE_NAME
 

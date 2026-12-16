@@ -3,7 +3,7 @@
 #include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/computeutils.h"
 #include "utils.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         class KimiK3RangeTask final : public MultiThreadBaseOp {
         public:

@@ -8,7 +8,7 @@
 #include "devices/multicuda/multicudadevice.h"
 
 #include "fastllm-multicuda.cuh"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #include "utils.h"
 
@@ -33,7 +33,7 @@
 #include <unistd.h>
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     static void SyncCudaAndCheck(int device, const char *where);
     void DeviceGetInfos(int deviceId, std::string &specialId, int &mallocType);
 
@@ -48,13 +48,13 @@ namespace fastllm {
     }
 
     static bool MultiCudaDedicatedWorkersEnabled() {
-        return !MultiCudaEnvFlagEnabled("FASTLLM_DISABLE_MULTICUDA_DEDICATED_WORKERS");
+        return !MultiCudaEnvFlagEnabled("WEAVEINFER_DISABLE_MULTICUDA_DEDICATED_WORKERS");
     }
 
     static bool MultiCudaDsv4DeepGemmMoeEnabled() {
-        const char *v = std::getenv("FASTLLM_CUDA_DSV4_MOE_DEEPGEMM_SM120");
+        const char *v = std::getenv("WEAVEINFER_CUDA_DSV4_MOE_DEEPGEMM_SM120");
         return v == nullptr || MultiCudaEnvFlagEnabled(
-            "FASTLLM_CUDA_DSV4_MOE_DEEPGEMM_SM120");
+            "WEAVEINFER_CUDA_DSV4_MOE_DEEPGEMM_SM120");
     }
 
     static bool IsDedicatedWorkerCudaDevice(int device) {
@@ -65,12 +65,12 @@ namespace fastllm {
     }
 
     static int GetMultiCudaWorkerCpuBase() {
-        const char *v = std::getenv("FASTLLM_MULTICUDA_WORKER_CPU_BASE");
+        const char *v = std::getenv("WEAVEINFER_MULTICUDA_WORKER_CPU_BASE");
         return v == nullptr ? -1 : std::max(0, std::atoi(v));
     }
 
     static int GetMultiCudaWorkerSpinIters() {
-        const char *v = std::getenv("FASTLLM_MULTICUDA_WORKER_SPIN_ITERS");
+        const char *v = std::getenv("WEAVEINFER_MULTICUDA_WORKER_SPIN_ITERS");
         return v == nullptr ? (1 << 18) : std::max(0, std::atoi(v));
     }
 
@@ -274,7 +274,7 @@ namespace fastllm {
     }
 
     static bool SubmitMultiCudaDeviceOps(const std::vector<int> &opDevices,
-                                         const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+                                         const std::vector<weaveinfer::MultiThreadBaseOp*> &ops,
                                          std::vector<MultiCudaDedicatedWorker*> &workers,
                                          std::vector<uint64_t> &targetIds,
                                          bool syncDeviceAfterRun = true) {
@@ -298,7 +298,7 @@ namespace fastllm {
 
     static bool SubmitOrderedMultiCudaDeviceOps(
             const std::vector<int> &opDevices,
-            const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+            const std::vector<weaveinfer::MultiThreadBaseOp*> &ops,
             std::vector<MultiCudaDedicatedWorker*> &workers,
             std::vector<uint64_t> &targetIds) {
         if (opDevices.size() != ops.size()) {
@@ -348,7 +348,7 @@ namespace fastllm {
     // the result.  Returning false means nothing was submitted and the synchronous fallback is safe.
     static bool RunPersistentMultiCudaDeviceOpsAsync(
             const std::vector<int> &opDevices,
-            const std::vector<fastllm::MultiThreadBaseOp*> &ops,
+            const std::vector<weaveinfer::MultiThreadBaseOp*> &ops,
             int completionDevice,
             void *&completionEvent) {
         completionEvent = nullptr;
@@ -430,9 +430,9 @@ namespace fastllm {
         return RunMultiCudaGraphEventOps(devices, events, false);
     }
 
-    static void RunMultiCudaDeviceOpsOnTemporaryThreads(const std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+    static void RunMultiCudaDeviceOpsOnTemporaryThreads(const std::vector<weaveinfer::MultiThreadBaseOp*> &ops) {
         if (ops.size() <= 1) {
-            for (fastllm::MultiThreadBaseOp *op : ops) {
+            for (weaveinfer::MultiThreadBaseOp *op : ops) {
                 op->Run();
             }
             return;
@@ -440,7 +440,7 @@ namespace fastllm {
 
         std::vector<std::thread> threads;
         threads.reserve(ops.size());
-        for (fastllm::MultiThreadBaseOp *op : ops) {
+        for (weaveinfer::MultiThreadBaseOp *op : ops) {
             threads.emplace_back([op]() {
                 op->Run();
                 // MultiCUDA operators may enqueue work on several internal CUDA streams.
@@ -455,7 +455,7 @@ namespace fastllm {
     }
 
     static void RunMultiCudaDeviceOps(const std::vector<int> &opDevices,
-                                      const std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+                                      const std::vector<weaveinfer::MultiThreadBaseOp*> &ops) {
         if (currentMultiCudaDedicatedWorker != nullptr) {
             // Finish every producer stream on the outer worker's device before handing its
             // tensor pointers to nested workers on other devices.
@@ -493,7 +493,7 @@ namespace fastllm {
             return;
         }
 
-        auto *pool = fastllm::GetAlivePool();
+        auto *pool = weaveinfer::GetAlivePool();
         for (int i = 0; i < (int)ops.size(); i++) {
             pool->PushOp(i, ops[i]);
         }
@@ -516,9 +516,9 @@ namespace fastllm {
     }
 
     static void RunMultiCudaDeviceOpsAndDelete(const std::vector<int> &opDevices,
-                                               std::vector<fastllm::MultiThreadBaseOp*> &ops) {
+                                               std::vector<weaveinfer::MultiThreadBaseOp*> &ops) {
         RunMultiCudaDeviceOps(opDevices, ops);
-        for (fastllm::MultiThreadBaseOp *op : ops) {
+        for (weaveinfer::MultiThreadBaseOp *op : ops) {
             delete op;
         }
         ops.clear();
@@ -711,7 +711,7 @@ namespace fastllm {
         this->ops["MergeAttention"] = (BaseOperator*)(new MultiCudaMergeAttention());
     }
 
-    static void ResetMultiCudaTensor(fastllm::Data &data) {
+    static void ResetMultiCudaTensor(weaveinfer::Data &data) {
         if (!data.multiDeviceData) {
             data.ClearTensorParallelLayout();
             return;
@@ -724,7 +724,7 @@ namespace fastllm {
         data.ClearTensorParallelLayout();
     }
 
-    static bool HasReplicatedMultiCudaTensor(const fastllm::Data &data, const std::vector <int> &devices) {
+    static bool HasReplicatedMultiCudaTensor(const weaveinfer::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return false;
         }
@@ -749,7 +749,7 @@ namespace fastllm {
         return true;
     }
 
-    static bool PromoteReplicatedCudaReplicaToRoot(fastllm::Data &data,
+    static bool PromoteReplicatedCudaReplicaToRoot(weaveinfer::Data &data,
                                                     const std::vector<int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return false;
@@ -792,7 +792,7 @@ namespace fastllm {
         return true;
     }
 
-    static void SyncReplicatedCpuIntData(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedCpuIntData(weaveinfer::Data &data, const std::vector <int> &devices) {
         if (data.cpuIntDatas.empty()) {
             return;
         }
@@ -806,7 +806,7 @@ namespace fastllm {
     }
 
     // 确保 data 在指定设备上具有 REPLICATED 布局；已有完整副本时直接复用，否则重建并按需拷贝数据。
-    static void EnsureReplicatedMultiCudaTensor(fastllm::Data &data, const std::vector <int> &devices, bool copyData) {
+    static void EnsureReplicatedMultiCudaTensor(weaveinfer::Data &data, const std::vector <int> &devices, bool copyData) {
         bool rootHasSource = data.dims.empty() || data.Count(0) == 0 ||
             (data.dataDevice == DataDevice::CUDA && data.cudaData != nullptr) ||
             (data.dataDevice == DataDevice::CPU && data.cpuData != nullptr);
@@ -842,14 +842,14 @@ namespace fastllm {
         SyncReplicatedCpuIntData(data, devices);
     }
 
-    static void RefreshReplicatedMultiCudaTensor(fastllm::Data &data, const std::vector <int> &devices) {
+    static void RefreshReplicatedMultiCudaTensor(weaveinfer::Data &data, const std::vector <int> &devices) {
         ResetMultiCudaTensor(data);
         PrepareMultiCudaReplicatedData(data, devices, true);
         SyncReplicatedCpuIntData(data, devices);
     }
 
-    static void EnsureReplicatedMultiCudaScratch(fastllm::Data &scratch,
-                                                 const fastllm::Data &reference,
+    static void EnsureReplicatedMultiCudaScratch(weaveinfer::Data &scratch,
+                                                 const weaveinfer::Data &reference,
                                                  const std::vector<int> &devices) {
         bool stale = scratch.dataType != reference.dataType;
         if (!stale && scratch.multiDeviceData) {
@@ -893,7 +893,7 @@ namespace fastllm {
         }
     }
 
-    static void SyncReplicatedRootFromReplica(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedRootFromReplica(weaveinfer::Data &data, const std::vector <int> &devices) {
         if (devices.empty()) {
             return;
         }
@@ -967,23 +967,23 @@ namespace fastllm {
         return a / GcdInt(a, b) * b;
     }
 
-    static bool IsGGUFTensor(const fastllm::Data &data) {
-        return data.dataType == fastllm::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
+    static bool IsGGUFTensor(const weaveinfer::Data &data) {
+        return data.dataType == weaveinfer::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
     }
 
-    static int GetGGUFBlockSize(const fastllm::Data &data) {
+    static int GetGGUFBlockSize(const weaveinfer::Data &data) {
         return IsGGUFTensor(data) ? (int)ggml_blck_size((ggml_type)data.ggmlType) : 1;
     }
 
-    static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
+    static int GetMultiCudaSplitUnit(const weaveinfer::Data &data, int splitAxis) {
         int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
-        if (data.dataType == fastllm::DataType::FP8_E4M3) {
+        if (data.dataType == weaveinfer::DataType::FP8_E4M3) {
             int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
             if (blockSize > 0) {
                 unit = blockSize;
             }
         }
-        if (data.dataType == fastllm::DataType::NVFP4) {
+        if (data.dataType == weaveinfer::DataType::NVFP4) {
             if (data.blockK > 0) {
                 unit = LcmInt(unit, data.blockK);
             }
@@ -997,9 +997,9 @@ namespace fastllm {
         return std::max(1, unit);
     }
 
-    static int GetMultiCudaSplitUnit(const fastllm::Data &data0, const fastllm::Data &data1) {
+    static int GetMultiCudaSplitUnit(const weaveinfer::Data &data0, const weaveinfer::Data &data1) {
         int unit = GetMultiCudaSplitUnit(data0, 0);
-        if (data1.dataType == fastllm::DataType::FP8_E4M3 && data1.blockM > 0) {
+        if (data1.dataType == weaveinfer::DataType::FP8_E4M3 && data1.blockM > 0) {
             unit = LcmInt(unit, data1.blockM);
         }
         if (IsGGUFTensor(data1)) {
@@ -1008,7 +1008,7 @@ namespace fastllm {
         return std::max(1, unit);
     }
 
-    static int GetGGUFHeadSplitUnit(const fastllm::Data &data, int widthPerHead) {
+    static int GetGGUFHeadSplitUnit(const weaveinfer::Data &data, int widthPerHead) {
         if (!IsGGUFTensor(data)) {
             return 1;
         }
@@ -1017,7 +1017,7 @@ namespace fastllm {
         return std::max(1, blockSize / gcd);
     }
 
-    static bool IsTensorParallelRowWeight(const fastllm::Data &weight) {
+    static bool IsTensorParallelRowWeight(const weaveinfer::Data &weight) {
         if (weight.tpLinearType == TP_LINEAR_ROW) {
             return true;
         }
@@ -1031,7 +1031,7 @@ namespace fastllm {
                HasSuffix(weight.name, ".mlp.up_proj.weight");
     }
 
-    static bool IsTensorParallelColumnWeight(const fastllm::Data &weight) {
+    static bool IsTensorParallelColumnWeight(const weaveinfer::Data &weight) {
         if (weight.tpLinearType == TP_LINEAR_COLUMN) {
             return true;
         }
@@ -1039,7 +1039,7 @@ namespace fastllm {
                HasSuffix(weight.name, ".mlp.down_proj.weight");
     }
 
-    static void SyncReplicatedLocalShapeFromRoot(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncReplicatedLocalShapeFromRoot(weaveinfer::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelReplicated()) {
             return;
         }
@@ -1054,7 +1054,7 @@ namespace fastllm {
         }
     }
 
-    static void SyncShardedLocalShapeFromRoot(fastllm::Data &data, const std::vector <int> &devices) {
+    static void SyncShardedLocalShapeFromRoot(weaveinfer::Data &data, const std::vector <int> &devices) {
         if (!data.multiDeviceData || !data.IsTensorParallelSharded() || data.dims.empty()) {
             return;
         }
@@ -1099,7 +1099,7 @@ namespace fastllm {
         }
     }
 
-    static void CopyShardedLayout(fastllm::Data &output, const fastllm::Data &input, const std::vector <int> &devices) {
+    static void CopyShardedLayout(weaveinfer::Data &output, const weaveinfer::Data &input, const std::vector <int> &devices) {
         output.multiDeviceData = true;
         output.tpLayout = TP_LAYOUT_SHARDED;
         output.tpAxis = input.tpAxis;
@@ -1134,7 +1134,7 @@ namespace fastllm {
     }
 
     static PagedCacheManager* GetOrCreateLocalPagedCacheManager(PagedCacheManager &rootManager,
-                                                                const fastllm::Data &localInput,
+                                                                const weaveinfer::Data &localInput,
                                                                 int deviceId) {
         Data localDesc(rootManager.dataType, localInput.dims);
         localDesc.dataDevice = DataDevice::CUDA;
@@ -1150,7 +1150,7 @@ namespace fastllm {
         );
     }
 
-    static void AppendPagedCacheLocal(PagedCacheManager &pagedKVCache, fastllm::Data &cache, const fastllm::Data &input) {
+    static void AppendPagedCacheLocal(PagedCacheManager &pagedKVCache, weaveinfer::Data &cache, const weaveinfer::Data &input) {
         int numHeads = input.dims[0];
         int seqLen = input.dims[1];
         int headDim = input.dims[2];
@@ -1233,7 +1233,7 @@ namespace fastllm {
         }
     }
 
-    static void SyncRootPagedCacheMeta(fastllm::Data &rootCache, const fastllm::Data &localCache,
+    static void SyncRootPagedCacheMeta(weaveinfer::Data &rootCache, const weaveinfer::Data &localCache,
                                        PagedCacheManager &rootManager) {
         if (rootCache.pageIndex != localCache.pageIndex) {
             if (!rootCache.pageIndex.empty()) {
@@ -1250,7 +1250,7 @@ namespace fastllm {
         rootCache.isPagedKVCache = true;
     }
 
-    static void CopyPagedCacheSliceToDense(fastllm::Data &cache, int startSeq) {
+    static void CopyPagedCacheSliceToDense(weaveinfer::Data &cache, int startSeq) {
         if (cache.pagedKVCacheData == nullptr || cache.dims.size() != 3 || cache.cudaData == nullptr) {
             return;
         }
@@ -1263,7 +1263,7 @@ namespace fastllm {
         }
         startSeq = std::max(0, startSeq);
 
-        fastllm::Data *pagedKVCache = cache.pagedKVCacheData;
+        weaveinfer::Data *pagedKVCache = cache.pagedKVCacheData;
         size_t rowBytes = (size_t)headDim * cache.unitSize;
         size_t srcPitch = (size_t)numHeads * rowBytes;
         size_t dstPitch = rowBytes;
@@ -1296,7 +1296,7 @@ namespace fastllm {
         }
     }
 
-    static void EnsureDenseMirrorFromPagedCache(fastllm::Data &cache,
+    static void EnsureDenseMirrorFromPagedCache(weaveinfer::Data &cache,
                                                 const std::vector<int> &oldPageIndex,
                                                 int oldSeqLen) {
         if (!cache.isPagedKVCache || cache.pagedKVCacheData == nullptr || cache.dims.size() != 3) {
@@ -1330,7 +1330,7 @@ namespace fastllm {
         }
     }
 
-    static int ReadDataIntValue(const fastllm::Data &data, int index) {
+    static int ReadDataIntValue(const weaveinfer::Data &data, int index) {
         if ((int)data.cpuIntDatas.size() > index) {
             return data.cpuIntDatas[index];
         }
@@ -1348,7 +1348,7 @@ namespace fastllm {
         return (int)value;
     }
 
-    static void CopyToPagedCachePosition(PagedCacheManager &pagedKVCache, const fastllm::Data &input,
+    static void CopyToPagedCachePosition(PagedCacheManager &pagedKVCache, const weaveinfer::Data &input,
                                          int pageIdx, int pageOffset) {
         AssertInFastLLM(input.dims.size() == 3, "CopyToPagedCachePosition: input should be 3D.\n");
         AssertInFastLLM(input.dataType == pagedKVCache.dataType,
@@ -1377,8 +1377,8 @@ namespace fastllm {
         }
     }
 
-    static void SyncLocalPagedCacheMeta(fastllm::Data &localCache,
-                                        const fastllm::Data &rootCache,
+    static void SyncLocalPagedCacheMeta(weaveinfer::Data &localCache,
+                                        const weaveinfer::Data &rootCache,
                                         PagedCacheManager &localManager) {
         std::vector<int> oldPageIndex = localCache.pageIndex;
         if (oldPageIndex != rootCache.pageIndex) {
@@ -1416,12 +1416,12 @@ namespace fastllm {
         return ret;
     }
 
-    static size_t GetTensorSliceBytes(const fastllm::Data &data, int axis, int len) {
+    static size_t GetTensorSliceBytes(const weaveinfer::Data &data, int axis, int len) {
         long long elements = (long long)len * CountRange(data.dims, axis + 1, (int)data.dims.size());
         return (size_t)((elements * data.unitSize - 1) / data.unitSizeDiv + 1);
     }
 
-    static size_t GetTensorRowBytes(const fastllm::Data &data, int axis) {
+    static size_t GetTensorRowBytes(const weaveinfer::Data &data, int axis) {
         long long elements = (long long)data.dims[axis] * CountRange(data.dims, axis + 1, (int)data.dims.size());
         return (size_t)((elements * data.unitSize - 1) / data.unitSizeDiv + 1);
     }
@@ -1555,7 +1555,7 @@ namespace fastllm {
         return true;
     }
 
-    static void RedistributeShardedTensor(fastllm::Data &data, const std::vector <int> &devices,
+    static void RedistributeShardedTensor(weaveinfer::Data &data, const std::vector <int> &devices,
                                           const DivisionScheme &targetScheme) {
         if (!data.multiDeviceData || !data.IsTensorParallelSharded() || devices.empty()) {
             return;
@@ -1652,7 +1652,7 @@ namespace fastllm {
         data.cudaData = nullptr;
     }
 
-    static void EnsureEmptyPagedCacheCapacity(PagedCacheManager &manager, fastllm::Data &cache, int seqLen) {
+    static void EnsureEmptyPagedCacheCapacity(PagedCacheManager &manager, weaveinfer::Data &cache, int seqLen) {
         if (seqLen <= 0 || manager.pageLen <= 0) {
             return;
         }
@@ -1679,10 +1679,10 @@ namespace fastllm {
     static bool NeedTpCudaCheck() {
         static int cached = -1;
         if (cached == -1) {
-            const char *env = getenv("FASTLLM_TP_CUDA_CHECK");
+            const char *env = getenv("WEAVEINFER_TP_CUDA_CHECK");
             cached = (env != nullptr && strcmp(env, "0") != 0) ? 1 : 0;
         }
-        return cached != 0 || GetFastllmEnv().cudaSync;
+        return cached != 0 || GetWeaveInferEnv().cudaSync;
     }
 
     static void SyncCudaAndCheck(int device, const char *where) {
@@ -1792,7 +1792,7 @@ namespace fastllm {
 
         void Run() {
             FastllmCudaSetDevice(deviceId);
-            FastllmNcclAllReduce(buffer, buffer, count, (int)fastllm::DataType::FLOAT32, deviceId);
+            FastllmNcclAllReduce(buffer, buffer, count, (int)weaveinfer::DataType::FLOAT32, deviceId);
             SyncCudaAndCheck(deviceId, "MultiCudaAllReduceFloatOp");
         }
     };
@@ -2222,7 +2222,7 @@ namespace fastllm {
             }
         };
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearSwigluShardOp(
@@ -2277,7 +2277,7 @@ namespace fastllm {
             }
         }
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoRMSNormOp(
@@ -2327,7 +2327,7 @@ namespace fastllm {
                 SyncReplicatedLocalShapeFromRoot(output, devices);
             }
 
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
+            std::vector <weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(devices.size());
             for (int device : devices) {
                 ops.push_back(new MultiCudaDoRMSNormPartOp(
@@ -2403,7 +2403,7 @@ namespace fastllm {
 
         if (!needAllReduce) {
             // 快速路径:一张卡持有完整 [start, end)。直接走旧逻辑。
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
+            std::vector <weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(shardedDevices.size());
             for (int device : shardedDevices) {
                 Data *localInput = input.multiDeviceDatas[device];
@@ -2449,7 +2449,7 @@ namespace fastllm {
 
         // 阶段 A: 每张卡算本地 sum2
         {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
+            std::vector <weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(shardedDevices.size());
             for (int device : shardedDevices) {
                 Data *localInput = input.multiDeviceDatas[device];
@@ -2478,7 +2478,7 @@ namespace fastllm {
 
         // 阶段 NCCL: all-reduce sum buffers (SUM)
         {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
+            std::vector <weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(shardedDevices.size());
             for (int device : shardedDevices) {
                 ops.push_back(new MultiCudaAllReduceFloatOp(sumBuffers[device], (int)outer, device));
@@ -2488,7 +2488,7 @@ namespace fastllm {
 
         // 阶段 B: 用聚合后的 sumBuffer apply normalize
         {
-            std::vector <fastllm::MultiThreadBaseOp*> ops;
+            std::vector <weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(shardedDevices.size());
             for (int device : shardedDevices) {
                 Data *localInput = input.multiDeviceDatas[device];
@@ -2562,7 +2562,7 @@ namespace fastllm {
                 "MultiCuda AddTo requires identical sharded layouts.\n");
             SyncShardedLocalShapeFromRoot(input0, devices);
             SyncShardedLocalShapeFromRoot(input1, devices);
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<weaveinfer::MultiThreadBaseOp*> ops;
             ops.reserve(devices.size());
             for (int device : devices) {
                 auto lhs = input0.multiDeviceDatas.find(device);
@@ -2583,7 +2583,7 @@ namespace fastllm {
         EnsureReplicatedMultiCudaTensor(input0, devices, true);
         EnsureReplicatedMultiCudaTensor(input1, devices, true);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoAddToOp(
@@ -3812,7 +3812,7 @@ namespace fastllm {
         FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
 
         {
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<weaveinfer::MultiThreadBaseOp*> ops;
             std::vector<int> opDevices;
             for (int i = 0; i < devices.size(); i++) {
                 auto device = devices[i];
@@ -3839,9 +3839,9 @@ namespace fastllm {
         uint8_t *partOutput = (uint8_t*)FastllmCudaMalloc(output.GetBytes() * devices.size());
         
         // Launch cuda op
-        auto *pool = fastllm::GetAlivePool();
+        auto *pool = weaveinfer::GetAlivePool();
 
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<weaveinfer::MultiThreadBaseOp*> ops;
         for (int i = 0; i < devices.size(); i++) {
             auto device = devices[i];
             std::string specialId = "";
@@ -4611,7 +4611,7 @@ namespace fastllm {
                 RunCudaSelectExpertOp(*opType, localDatas, *floatParams, *intParams);
             }
         };
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaRunSelectExpertOp(
@@ -4650,7 +4650,7 @@ namespace fastllm {
         SyncReplicatedLocalShapeFromRoot(bias, devices);
         SyncReplicatedLocalShapeFromRoot(output, devices);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearShardOp(
@@ -4715,7 +4715,7 @@ namespace fastllm {
             output.cudaData = nullptr;
         }
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearShardOp(
@@ -4743,7 +4743,7 @@ namespace fastllm {
             return false;
         }
         bool useNccl = !deferReduction && FastllmInitNccl(devices);
-        if (const char *disableNccl = getenv("FASTLLM_DISABLE_NCCL")) {
+        if (const char *disableNccl = getenv("WEAVEINFER_DISABLE_NCCL")) {
             if (strcmp(disableNccl, "1") == 0 || strcasecmp(disableNccl, "true") == 0) {
                 useNccl = false;
             }
@@ -4755,7 +4755,7 @@ namespace fastllm {
         DoCudaLinearReshape(input, weight, output);
         EnsureReplicatedMultiCudaTensor(output, devices, false);
 
-        std::vector <fastllm::MultiThreadBaseOp*> ops;
+        std::vector <weaveinfer::MultiThreadBaseOp*> ops;
         ops.reserve(devices.size());
         for (int device : devices) {
             ops.push_back(new MultiCudaDoLinearReduceOp(
@@ -4879,7 +4879,7 @@ auto st = std::chrono::system_clock::now();
         EnsureReplicatedMultiCudaTensor(input, devices, true);
         curOutput.dataDevice = input.dataDevice;
         CopyToMultiDevices(curOutput, devices, false);
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<weaveinfer::MultiThreadBaseOp*> ops;
         for (int i = 0; i < devices.size(); i++) {
             auto device = devices[i];
             int start = points[i], len = points[i + 1] - points[i];
@@ -4896,8 +4896,8 @@ auto st = std::chrono::system_clock::now();
 // printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
     }
     
-    void MultiCudaMergeAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void MultiCudaMergeAttention::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight1 = *(datas.find("weight1")->second);
         Data &output = *(datas.find("output")->second);
@@ -5136,8 +5136,8 @@ auto st = std::chrono::system_clock::now();
         }
     };
 
-    void MultiCudaMergeAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void MultiCudaMergeAttention::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight0 = *(datas.find("weight0")->second);
         Data &bias0 = *(datas.find("bias0")->second);
@@ -5223,7 +5223,7 @@ auto st = std::chrono::system_clock::now();
         output.dataDevice = input.dataDevice;
         EnsureReplicatedMultiCudaTensor(output, devices, false);
         FastllmCudaSetDevice(devices.empty() ? 0 : devices[0]);
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<weaveinfer::MultiThreadBaseOp*> ops;
 
         for (int i = 0; i < devices.size(); i++) {
             int device = devices[i];
@@ -5725,7 +5725,7 @@ auto st = std::chrono::system_clock::now();
                 const float *gpuRouteScore =
                     (const float*)((uint8_t*)gpuRoutePacket.cudaData + routeOffset + routeBytes);
                 bool ok = false;
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_MOE_DEEPGEMM_SM120
                 if (MultiCudaDsv4DeepGemmMoeEnabled() &&
                     input->dataType == DataType::BFLOAT16) {
                     ok = FastllmCudaBFloat16MergeMOEDeepGemmSm120ExpertParallel(
@@ -5880,7 +5880,7 @@ auto st = std::chrono::system_clock::now();
                 broadcastInput();
                 int topk = deviceIndex->dims[1];
                 bool deepGemmOk = false;
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_MOE_DEEPGEMM_SM120
                 if (MultiCudaDsv4DeepGemmMoeEnabled() &&
                     input->dataType == DataType::BFLOAT16) {
                     deepGemmOk =
@@ -5942,7 +5942,7 @@ auto st = std::chrono::system_clock::now();
                     curWeights[i] = it == weights[i]->multiDeviceDatas.end() ? nullptr : it->second;
                 }
                 broadcastInput();
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_MOE_DEEPGEMM_SM120
                 if (MultiCudaDsv4DeepGemmMoeEnabled() &&
                     !expertParallel && directGpuRouteAvailable &&
                     input->dataType == DataType::BFLOAT16) {
@@ -6169,8 +6169,8 @@ auto st = std::chrono::system_clock::now();
         }
     };
 
-    void MultiCudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void MultiCudaMergeMOE::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &index = *(datas.find("index")->second);
@@ -6202,7 +6202,7 @@ auto st = std::chrono::system_clock::now();
         bool useExpertParallel =
             devices.size() > 1 &&
             ((expertParallelIt != intParams.end() && expertParallelIt->second != 0) ||
-             MultiCudaEnvFlagEnabled("FASTLLM_MULTICUDA_MOE_EXPERT_PARALLEL"));
+             MultiCudaEnvFlagEnabled("WEAVEINFER_MULTICUDA_MOE_EXPERT_PARALLEL"));
         if (useExpertParallel && hasSharedExpert && !weights[0]->multiDeviceData) {
             AssertInFastLLM(weights[1] != nullptr && weights[0]->dims.size() == 2 &&
                             weights[1]->dims.size() == 2 &&
@@ -6386,7 +6386,7 @@ auto st = std::chrono::system_clock::now();
                 }
             }
 
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<weaveinfer::MultiThreadBaseOp*> ops;
             std::vector<MultiCudaDoMergeMOEOp> localOps;
             ops.reserve(devices.size());
             localOps.reserve(devices.size());
@@ -6531,7 +6531,7 @@ auto st = std::chrono::system_clock::now();
                              (output.dataType == DataType::FLOAT16 || output.dataType == DataType::BFLOAT16 ||
                               output.dataType == DataType::FLOAT32) &&
                              output.Count(0) > 0;
-        if (const char *disableNccl = getenv("FASTLLM_DISABLE_NCCL")) {
+        if (const char *disableNccl = getenv("WEAVEINFER_DISABLE_NCCL")) {
             if (strcmp(disableNccl, "1") == 0 || strcasecmp(disableNccl, "true") == 0) {
                 useNcclReduce = false;
             }
@@ -6560,7 +6560,7 @@ auto st = std::chrono::system_clock::now();
                     *pairedReduceInput, devices);
             }
 
-            std::vector<fastllm::MultiThreadBaseOp*> ops;
+            std::vector<weaveinfer::MultiThreadBaseOp*> ops;
             int rootDeviceId = devices.empty() ? 0 : devices[0];
             size_t outputBytes = output.GetBytes();
             for (int i = 0; i < devices.size(); i++) {
@@ -6604,7 +6604,7 @@ auto st = std::chrono::system_clock::now();
         size_t outputBytes = output.GetBytes();
         uint8_t *partOutput = (uint8_t*)FastllmCudaMalloc(outputBytes * devices.size());
 
-        std::vector<fastllm::MultiThreadBaseOp*> ops;
+        std::vector<weaveinfer::MultiThreadBaseOp*> ops;
         std::vector<int> opDevices;
         int rootDeviceId = devices.empty() ? 0 : devices[0];
         for (int i = 0; i < devices.size(); i++) {
@@ -6634,7 +6634,7 @@ auto st = std::chrono::system_clock::now();
         std::vector<uint64_t> dedicatedTargetIds;
         bool usingDedicatedWorkers = SubmitMultiCudaDeviceOps(opDevices, ops, dedicatedWorkers, dedicatedTargetIds);
         bool runOnTemporaryThreads = !usingDedicatedWorkers && currentMultiCudaDedicatedWorker != nullptr;
-        auto *pool = (usingDedicatedWorkers || runOnTemporaryThreads) ? nullptr : fastllm::GetAlivePool();
+        auto *pool = (usingDedicatedWorkers || runOnTemporaryThreads) ? nullptr : weaveinfer::GetAlivePool();
         if (runOnTemporaryThreads) {
             RunMultiCudaDeviceOpsOnTemporaryThreads(ops);
         } else if (!usingDedicatedWorkers) {

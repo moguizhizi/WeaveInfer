@@ -36,15 +36,15 @@
 #include <type_traits>
 #include <vector>
 
-#define MARLIN_NAMESPACE_NAME fastllm_marlin_moe_wna16
+#define MARLIN_NAMESPACE_NAME weaveinfer_marlin_moe_wna16
 #include "marlin_moe/marlin_template.cuh"
 #undef STATIC_ASSERT_SCALAR_TYPE_VALID
 #undef MARLIN_NAMESPACE_NAME
 
-namespace fastllm_marlin_moe {
+namespace weaveinfer_marlin_moe {
 
-namespace marlin_kernel = ::fastllm_marlin_moe_wna16;
-namespace marlin_types = ::fastllm_marlin_moe_types;
+namespace marlin_kernel = ::weaveinfer_marlin_moe_wna16;
+namespace marlin_types = ::weaveinfer_marlin_moe_types;
 
 using MarlinMoeKernelFn = void (*)(
     const int4 *, const int4 *, int4 *, int4 *, const int4 *,
@@ -1138,16 +1138,16 @@ static std::mutex &LayerCacheRegistryMutex() {
     return *mutex;
 }
 
-static std::map<const fastllm::Data *, std::shared_ptr<MarlinLayerCache>> &
+static std::map<const weaveinfer::Data *, std::shared_ptr<MarlinLayerCache>> &
 LayerCacheRegistry() {
     // Data destruction explicitly retires entries. Keep the registry object
     // itself alive so static teardown never calls CUDA after runtime shutdown.
     static auto *registry =
-        new std::map<const fastllm::Data *, std::shared_ptr<MarlinLayerCache>>();
+        new std::map<const weaveinfer::Data *, std::shared_ptr<MarlinLayerCache>>();
     return *registry;
 }
 
-static thread_local std::map<const fastllm::Data *,
+static thread_local std::map<const weaveinfer::Data *,
                              std::weak_ptr<MarlinLayerCache>> layerCacheFront;
 
 static void *AllocateDirect(size_t bytes) {
@@ -1199,8 +1199,8 @@ MarlinLayerCache::~MarlinLayerCache() {
     ReleaseCacheStorage(*this);
 }
 
-static bool ValidateWeight(const fastllm::Data *weight, int rows, int columns) {
-    if (weight == nullptr || weight->dataType != fastllm::DataType::NVFP4 ||
+static bool ValidateWeight(const weaveinfer::Data *weight, int rows, int columns) {
+    if (weight == nullptr || weight->dataType != weaveinfer::DataType::NVFP4 ||
         weight->dims.size() != 2 || weight->dims[0] != rows ||
         weight->dims[1] != columns || weight->blockK != 1 ||
         weight->blockM != 32 || !weight->scales.empty() ||
@@ -1212,7 +1212,7 @@ static bool ValidateWeight(const fastllm::Data *weight, int rows, int columns) {
     return weight->expansionBytes >= weightBytes + scaleBytes;
 }
 
-static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
+static bool BuildLayerCache(weaveinfer::Data **weights, int weightsBatch,
                             int topk, MarlinLayerCache &cache) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) != 0 ||
         topk <= 0 || topk > 16 || weights[2] == nullptr || weights[3] == nullptr ||
@@ -1312,8 +1312,8 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     constexpr int threads = 256;
     for (int expert = 0; expert < experts && success; ++expert) {
         int slot = 2 + expert * 2;
-        fastllm::Data *gate = weights[slot];
-        fastllm::Data *down = weights[slot + 1];
+        weaveinfer::Data *gate = weights[slot];
+        weaveinfer::Data *down = weights[slot + 1];
 
         int gatePackedK = hidden / 8;
         int gateWords = intermediate * 2 * gatePackedK;
@@ -1372,7 +1372,7 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     for (int expert = 0; expert < experts; ++expert) {
         int slot = 2 + expert * 2;
         for (int offset = 0; offset < 2; ++offset) {
-            fastllm::Data *weight = weights[slot + offset];
+            weaveinfer::Data *weight = weights[slot + offset];
             void *old = weight->cudaData;
             weight->cudaData = nullptr;
             weight->cudaDataBorrowed = false;
@@ -1390,11 +1390,11 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
 }
 
 static std::shared_ptr<MarlinLayerCache> GetOrBuildLayerCache(
-        fastllm::Data **weights, int weightsBatch, int topk) {
+        weaveinfer::Data **weights, int weightsBatch, int topk) {
     if (weights == nullptr || weightsBatch < 4 || weights[2] == nullptr) {
         return {};
     }
-    const fastllm::Data *key = weights[2];
+    const weaveinfer::Data *key = weights[2];
     auto local = layerCacheFront.find(key);
     if (local != layerCacheFront.end()) {
         std::shared_ptr<MarlinLayerCache> cached = local->second.lock();
@@ -1451,7 +1451,7 @@ static std::shared_ptr<MarlinLayerCache> GetOrBuildLayerCache(
     return cache;
 }
 
-static void ReleaseLayerCache(const fastllm::Data *key) {
+static void ReleaseLayerCache(const weaveinfer::Data *key) {
     if (key == nullptr) {
         return;
     }
@@ -1498,7 +1498,7 @@ __global__ void AwqInt4GroupToMarlinQWeightKernel(
 }
 
 static void AppendAwqMarlinScalesAndZeros(
-        const fastllm::Data &weight, std::vector<half> &scales,
+        const weaveinfer::Data &weight, std::vector<half> &scales,
         std::vector<uint32_t> &zeros, int outputColumns) {
     const int groups = weight.group;
     const size_t values = (size_t)groups * outputColumns;
@@ -1551,7 +1551,7 @@ static void AppendAwqMarlinScalesAndZeros(
 }
 
 static void AppendAwqDecodeScalesAndZeros(
-        const fastllm::Data &weight, std::vector<half> &scales,
+        const weaveinfer::Data &weight, std::vector<half> &scales,
         std::vector<uint8_t> &zeros) {
     const size_t values = weight.scales.size();
     const size_t scaleBase = scales.size();
@@ -1575,7 +1575,7 @@ static void AppendAwqDecodeScalesAndZeros(
 // the 16-output tasks used by the shape-specialized GEMV kernels.  One half2
 // and one byte then describe the two outputs sharing a Marlin weight word.
 static void AppendAwqPairedDecodeScalesAndZeros(
-        const fastllm::Data &weight, std::vector<half> &scales,
+        const weaveinfer::Data &weight, std::vector<half> &scales,
         std::vector<uint8_t> &zeros) {
     const int outputs = weight.dims[0];
     const int groups = weight.group;
@@ -1660,14 +1660,14 @@ struct AwqMarlinLayerCache {
 };
 
 static bool AwqCompactFallbackUnavailable(
-        fastllm::Data **weights, int weightsBatch) {
+        weaveinfer::Data **weights, int weightsBatch) {
     if (weights == nullptr || weightsBatch < 4) {
         return false;
     }
     for (int slot = 2; slot < weightsBatch; ++slot) {
-        const fastllm::Data *weight = weights[slot];
+        const weaveinfer::Data *weight = weights[slot];
         if (weight != nullptr &&
-            weight->dataType == fastllm::DataType::INT4_GROUP &&
+            weight->dataType == weaveinfer::DataType::INT4_GROUP &&
             weight->cudaData == nullptr) {
             return true;
         }
@@ -1703,15 +1703,15 @@ static std::mutex &AwqLayerCacheRegistryMutex() {
     return *mutex;
 }
 
-static std::map<const fastllm::Data *, std::shared_ptr<AwqMarlinLayerCache>> &
+static std::map<const weaveinfer::Data *, std::shared_ptr<AwqMarlinLayerCache>> &
 AwqLayerCacheRegistry() {
     static auto *registry = new std::map<
-        const fastllm::Data *, std::shared_ptr<AwqMarlinLayerCache>>();
+        const weaveinfer::Data *, std::shared_ptr<AwqMarlinLayerCache>>();
     return *registry;
 }
 
 static thread_local std::map<
-    const fastllm::Data *, std::weak_ptr<AwqMarlinLayerCache>>
+    const weaveinfer::Data *, std::weak_ptr<AwqMarlinLayerCache>>
     awqLayerCacheFront;
 
 static void ReleaseAwqRouteStorage(AwqMarlinRouteStorage &storage) {
@@ -1777,10 +1777,10 @@ AwqMarlinLayerCache::~AwqMarlinLayerCache() {
     ReleaseAwqCacheStorage(*this);
 }
 
-static bool ValidateAwqWeight(const fastllm::Data *weight,
+static bool ValidateAwqWeight(const weaveinfer::Data *weight,
                               int outputColumns, int inputColumns) {
     return weight != nullptr &&
-           weight->dataType == fastllm::DataType::INT4_GROUP &&
+           weight->dataType == weaveinfer::DataType::INT4_GROUP &&
            weight->dims.size() == 2 &&
            weight->dims[0] == outputColumns &&
            weight->dims[1] == inputColumns &&
@@ -1794,7 +1794,7 @@ static bool ValidateAwqWeight(const fastllm::Data *weight,
            !weight->cudaDataBorrowed;
 }
 
-static void ReleaseAwqOriginalWeight(fastllm::Data &weight) {
+static void ReleaseAwqOriginalWeight(weaveinfer::Data &weight) {
     // Legacy INT4_GROUP setup intentionally aliases its FP16 scale/min slots
     // to extraCudaData[0/1]. Repacking may happen after that fallback metadata
     // has been initialized, so release unique allocations rather than vector
@@ -1823,7 +1823,7 @@ static void ReleaseAwqOriginalWeight(fastllm::Data &weight) {
     }
 }
 
-static bool BuildAwqLayerCache(fastllm::Data **weights, int weightsBatch,
+static bool BuildAwqLayerCache(weaveinfer::Data **weights, int weightsBatch,
                                AwqMarlinLayerCache &cache) {
     if (weights == nullptr || weightsBatch < 4 ||
         (weightsBatch & 1) != 0 || weights[0] != nullptr ||
@@ -1991,8 +1991,8 @@ static bool BuildAwqLayerCache(fastllm::Data **weights, int weightsBatch,
                         (size_t)sms * 4 * sizeof(int), stream) ==
         cudaSuccess;
     for (int expert = 0; expert < experts && success; ++expert) {
-        fastllm::Data &gate = *weights[2 + expert * 2];
-        fastllm::Data &down = *weights[3 + expert * 2];
+        weaveinfer::Data &gate = *weights[2 + expert * 2];
+        weaveinfer::Data &down = *weights[3 + expert * 2];
 
         AwqInt4GroupToMarlinQWeightKernel<<<
             (gateQWeightCount + threads - 1) / threads, threads, 0,
@@ -2094,8 +2094,8 @@ static bool BuildAwqLayerCache(fastllm::Data **weights, int weightsBatch,
     // for both prefill and decode. Drop compact AWQ weights and their old
     // pointer/quant-metadata caches so resident GPU memory stays single-copy.
     for (int expert = 0; expert < experts; ++expert) {
-        fastllm::Data *gate = weights[2 + expert * 2];
-        fastllm::Data *down = weights[3 + expert * 2];
+        weaveinfer::Data *gate = weights[2 + expert * 2];
+        weaveinfer::Data *down = weights[3 + expert * 2];
         cache.sourceDirectWeights += gate->directMemory ? 1 : 0;
         cache.sourceDirectWeights += down->directMemory ? 1 : 0;
         cache.sourceWeightBytes += gate->GetBytes() + down->GetBytes();
@@ -2171,11 +2171,11 @@ static AwqMarlinRouteStorage *EnsureAwqRuntimeCapacity(
 }
 
 static std::shared_ptr<AwqMarlinLayerCache> GetOrBuildAwqLayerCache(
-        fastllm::Data **weights, int weightsBatch) {
+        weaveinfer::Data **weights, int weightsBatch) {
     if (weights == nullptr || weightsBatch < 4 || weights[2] == nullptr) {
         return {};
     }
-    const fastllm::Data *key = weights[2];
+    const weaveinfer::Data *key = weights[2];
     auto local = awqLayerCacheFront.find(key);
     if (local != awqLayerCacheFront.end()) {
         std::shared_ptr<AwqMarlinLayerCache> cached = local->second.lock();
@@ -2215,7 +2215,7 @@ static std::shared_ptr<AwqMarlinLayerCache> GetOrBuildAwqLayerCache(
     return cache;
 }
 
-static void ReleaseAwqLayerCache(const fastllm::Data *key) {
+static void ReleaseAwqLayerCache(const weaveinfer::Data *key) {
     if (key == nullptr) {
         return;
     }
@@ -2234,13 +2234,13 @@ static void ReleaseAwqLayerCache(const fastllm::Data *key) {
 }
 
 static bool RunAwqMarlinMoe(
-        const fastllm::Data &input, fastllm::Data &gateOutput,
-        fastllm::Data &activation, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &gateOutput,
+        weaveinfer::Data &activation, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *indices, const float *scores,
         int batch, int topk) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
         input.dims.size() != 2 || input.dims[0] != batch ||
         input.cudaData == nullptr || indices == nullptr || scores == nullptr ||
         batch <= 0 || topk <= 0 || topk > 8) {
@@ -2263,13 +2263,13 @@ static bool RunAwqMarlinMoe(
     }
 
     if (batch == 1) {
-        activation.dataType = fastllm::DataType::FLOAT16;
-        activation.dataDevice = fastllm::DataDevice::CUDA;
+        activation.dataType = weaveinfer::DataType::FLOAT16;
+        activation.dataDevice = weaveinfer::DataDevice::CUDA;
         activation.dataDeviceIds = input.dataDeviceIds;
         activation.Resize({topk, cache->intermediate});
         activation.Allocate(false);
-        output.dataType = fastllm::DataType::FLOAT16;
-        output.dataDevice = fastllm::DataDevice::CUDA;
+        output.dataType = weaveinfer::DataType::FLOAT16;
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
         output.Resize(input.dims);
         output.Allocate(false);
@@ -2338,19 +2338,19 @@ static bool RunAwqMarlinMoe(
         FailAwqMarlinAfterRepack("route-buffer allocation", cache.get());
     }
 
-    gateOutput.dataType = fastllm::DataType::FLOAT16;
-    gateOutput.dataDevice = fastllm::DataDevice::CUDA;
+    gateOutput.dataType = weaveinfer::DataType::FLOAT16;
+    gateOutput.dataDevice = weaveinfer::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     gateOutput.Resize(
         {routes, std::max(cache->hidden, cache->intermediate * 2)});
     gateOutput.Allocate(false);
-    activation.dataType = fastllm::DataType::FLOAT16;
-    activation.dataDevice = fastllm::DataDevice::CUDA;
+    activation.dataType = weaveinfer::DataType::FLOAT16;
+    activation.dataDevice = weaveinfer::DataDevice::CUDA;
     activation.dataDeviceIds = input.dataDeviceIds;
     activation.Resize({routes, cache->intermediate});
     activation.Allocate(false);
-    output.dataType = fastllm::DataType::FLOAT16;
-    output.dataDevice = fastllm::DataDevice::CUDA;
+    output.dataType = weaveinfer::DataType::FLOAT16;
+    output.dataDevice = weaveinfer::DataDevice::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
     output.Resize(input.dims);
     output.Allocate(false);
@@ -2421,14 +2421,14 @@ static bool RunAwqMarlinMoe(
 }
 
 template <typename T>
-static bool RunMarlinMoe(const fastllm::Data &input, fastllm::Data &w1,
-                             fastllm::Data &output, fastllm::Data **weights,
+static bool RunMarlinMoe(const weaveinfer::Data &input, weaveinfer::Data &w1,
+                             weaveinfer::Data &output, weaveinfer::Data **weights,
                              int weightsBatch, const int32_t *globalIndices,
                              const float *scores, int topk, int ownerRank,
                              int ownerCount) {
     if (globalIndices == nullptr || scores == nullptr || topk <= 0 ||
         topk > 16 || ownerCount <= 0 ||
-        input.dims.empty() || input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dims.empty() || input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
     // The in-tree MXFP4 instantiations intentionally cover DeepSeek V4's BF16
@@ -2624,39 +2624,39 @@ static bool RunMarlinMoe(const fastllm::Data &input, fastllm::Data &w1,
     return true;
 }
 
-}  // namespace fastllm_marlin_moe
+}  // namespace weaveinfer_marlin_moe
 
 void FastllmCudaReleaseMergeMOEVllmMarlinCache(
-        const fastllm::Data *layerKey) {
-    fastllm_marlin_moe::ReleaseLayerCache(layerKey);
-    fastllm_marlin_moe::ReleaseAwqLayerCache(layerKey);
+        const weaveinfer::Data *layerKey) {
+    weaveinfer_marlin_moe::ReleaseLayerCache(layerKey);
+    weaveinfer_marlin_moe::ReleaseAwqLayerCache(layerKey);
 }
 
 bool FastllmCudaHalfMergeMOEInt4GroupMarlinIndexed(
-        const fastllm::Data &input, fastllm::Data &gateOutput,
-        fastllm::Data &activation, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &gateOutput,
+        weaveinfer::Data &activation, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *indices, const float *scores,
         int batch, int topk) {
-    return fastllm_marlin_moe::RunAwqMarlinMoe(
+    return weaveinfer_marlin_moe::RunAwqMarlinMoe(
         input, gateOutput, activation, output, weights, weightsBatch,
         indices, scores, batch, topk);
 }
 
 bool FastllmCudaHalfMergeMOEVllmMarlinBatch1ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *globalIndices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *globalIndices,
         const float *scores, int topk, int ownerRank, int ownerCount) {
-    return fastllm_marlin_moe::RunMarlinMoe<half>(
+    return weaveinfer_marlin_moe::RunMarlinMoe<half>(
         input, w1, output, weights, weightsBatch, globalIndices, scores, topk,
         ownerRank, ownerCount);
 }
 
 bool FastllmCudaBFloat16MergeMOEVllmMarlinBatch1ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *globalIndices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *globalIndices,
         const float *scores, int topk, int ownerRank, int ownerCount) {
-    return fastllm_marlin_moe::RunMarlinMoe<__nv_bfloat16>(
+    return weaveinfer_marlin_moe::RunMarlinMoe<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, globalIndices, scores, topk,
         ownerRank, ownerCount);
 }

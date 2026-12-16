@@ -2,8 +2,8 @@
 // Created by tylunasli on 3/14/24.
 //
 
-#ifndef FASTLLM_INTERNLM2_H
-#define FASTLLM_INTERNLM2_H
+#ifndef WEAVEINFER_INTERNLM2_H
+#define WEAVEINFER_INTERNLM2_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -11,7 +11,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Internlm2Model : public LlamaModel {
     public:
         Internlm2Model(); // 构造函数
@@ -54,4 +54,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_INTERNLM2_H
+#endif //WEAVEINFER_INTERNLM2_H

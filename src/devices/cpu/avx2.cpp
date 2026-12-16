@@ -13,7 +13,7 @@
 #include "utils.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
 #ifdef __AVX2__
     // BF16到FP32的转换辅助函数
     inline __m256 bf16_to_fp32_avx2(__m128i bf16_data) {

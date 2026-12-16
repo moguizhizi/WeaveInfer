@@ -5,7 +5,7 @@
 #include <nccl.h>
 #include <memory>
 
-namespace fastllm { namespace distributed {
+namespace weaveinfer { namespace distributed {
 
 /** 单机进程通信器；固定 IPC 缓冲属于通信组，晚于全部请求图释放。 */
 class ProcessAllReduce {
@@ -43,4 +43,4 @@ private:
     std::unique_ptr<Impl> impl;
 };
 
-}} // namespace fastllm::distributed
+}} // namespace weaveinfer::distributed

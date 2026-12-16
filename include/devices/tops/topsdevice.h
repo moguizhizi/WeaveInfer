@@ -2,13 +2,13 @@
 // Created by huangyuyang on 2/24/225.
 //
 
-#ifndef FASTLLM_TOPSDEVICE_H
-#define FASTLLM_TOPSDEVICE_H
+#ifndef WEAVEINFER_TOPSDEVICE_H
+#define WEAVEINFER_TOPSDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class TopsDevice : BaseDevice {
     public:
         TopsDevice();

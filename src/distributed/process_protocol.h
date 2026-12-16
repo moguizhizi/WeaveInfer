@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PROCESS_PROTOCOL_H
-#define FASTLLM_PROCESS_PROTOCOL_H
+#ifndef WEAVEINFER_PROCESS_PROTOCOL_H
+#define WEAVEINFER_PROCESS_PROTOCOL_H
 
 #include <chrono>
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace protocol {
 
@@ -67,5 +67,5 @@ std::string ErrorText(const Message &message);
 
 } // namespace protocol
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

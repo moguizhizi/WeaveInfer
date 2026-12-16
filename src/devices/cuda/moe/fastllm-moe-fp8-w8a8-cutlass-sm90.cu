@@ -20,7 +20,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace fastllm_fp8_w8a8_moe_sm90_detail {
+namespace weaveinfer_fp8_w8a8_moe_sm90_detail {
 
 using namespace cute;
 
@@ -184,28 +184,28 @@ struct GroupedKernel {
             return destination;
         };
 
-#define FASTLLM_FP8_MOE_UPLOAD(VECTOR) \
+#define WEAVEINFER_FP8_MOE_UPLOAD(VECTOR) \
         upload((VECTOR).data(), (VECTOR).size() * sizeof((VECTOR)[0]))
         auto *deviceProblems =
             static_cast<typename ProblemShape::UnderlyingProblemShape*>(
-                FASTLLM_FP8_MOE_UPLOAD(problems));
+                WEAVEINFER_FP8_MOE_UPLOAD(problems));
         auto *deviceActivations = static_cast<const Fp8Element**>(
-            FASTLLM_FP8_MOE_UPLOAD(activationPtrs));
+            WEAVEINFER_FP8_MOE_UPLOAD(activationPtrs));
         auto *deviceWeights = static_cast<const Fp8Element**>(
-            FASTLLM_FP8_MOE_UPLOAD(weightPtrs));
+            WEAVEINFER_FP8_MOE_UPLOAD(weightPtrs));
         auto *deviceTokenScales = static_cast<const float**>(
-            FASTLLM_FP8_MOE_UPLOAD(tokenScalePtrs));
+            WEAVEINFER_FP8_MOE_UPLOAD(tokenScalePtrs));
         auto *deviceChannelScales = static_cast<const float**>(
-            FASTLLM_FP8_MOE_UPLOAD(channelScalePtrs));
+            WEAVEINFER_FP8_MOE_UPLOAD(channelScalePtrs));
         auto *deviceOutputs = static_cast<ElementOutput**>(
-            FASTLLM_FP8_MOE_UPLOAD(outputPtrs));
+            WEAVEINFER_FP8_MOE_UPLOAD(outputPtrs));
         auto *deviceStridesA = static_cast<StrideA*>(
-            FASTLLM_FP8_MOE_UPLOAD(stridesA));
+            WEAVEINFER_FP8_MOE_UPLOAD(stridesA));
         auto *deviceStridesB = static_cast<StrideB*>(
-            FASTLLM_FP8_MOE_UPLOAD(stridesB));
+            WEAVEINFER_FP8_MOE_UPLOAD(stridesB));
         auto *deviceStridesD = static_cast<StrideD*>(
-            FASTLLM_FP8_MOE_UPLOAD(stridesD));
-#undef FASTLLM_FP8_MOE_UPLOAD
+            WEAVEINFER_FP8_MOE_UPLOAD(stridesD));
+#undef WEAVEINFER_FP8_MOE_UPLOAD
 
         bool ok = false;
         if (copied) {
@@ -281,26 +281,26 @@ static bool DispatchGrouped(
     const std::vector<ElementOutput*> &outputPtrs,
     const std::vector<int> &counts, int totalTasks,
     int inChannels, int outChannels, cudaStream_t stream) {
-#define FASTLLM_FP8_MOE_RUN(TM, TN, TK, CM, CN, CK, SWAP) \
+#define WEAVEINFER_FP8_MOE_RUN(TM, TN, TK, CM, CN, CK, SWAP) \
     GroupedKernel<ElementOutput, Shape<Int<TM>, Int<TN>, Int<TK>>, \
                   Shape<Int<CM>, Int<CN>, Int<CK>>, SWAP>::run( \
         activationPtrs, weightPtrs, tokenScalePtrs, channelScalePtrs, \
         outputPtrs, counts, inChannels, outChannels, stream)
     // 与vLLM grouped_mm_c3x_sm90保持相同的分派顺序和Tile配置。
     if (totalTasks <= 4) {
-        return FASTLLM_FP8_MOE_RUN(128, 16, 128, 1, 1, 1, true);
+        return WEAVEINFER_FP8_MOE_RUN(128, 16, 128, 1, 1, 1, true);
     }
     if (totalTasks <= 64) {
-        return FASTLLM_FP8_MOE_RUN(128, 16, 256, 2, 1, 1, true);
+        return WEAVEINFER_FP8_MOE_RUN(128, 16, 256, 2, 1, 1, true);
     }
     if (outChannels >= 8192) {
-        return FASTLLM_FP8_MOE_RUN(64, 128, 256, 1, 8, 1, false);
+        return WEAVEINFER_FP8_MOE_RUN(64, 128, 256, 1, 8, 1, false);
     }
     if (inChannels >= 8192) {
-        return FASTLLM_FP8_MOE_RUN(128, 128, 128, 1, 8, 1, false);
+        return WEAVEINFER_FP8_MOE_RUN(128, 128, 128, 1, 8, 1, false);
     }
-    return FASTLLM_FP8_MOE_RUN(64, 256, 128, 1, 2, 1, false);
-#undef FASTLLM_FP8_MOE_RUN
+    return WEAVEINFER_FP8_MOE_RUN(64, 256, 128, 1, 2, 1, false);
+#undef WEAVEINFER_FP8_MOE_RUN
 }
 
 template <typename T>
@@ -369,8 +369,8 @@ __global__ void ReduceRoutesKernel(
 }
 
 static bool StandardWeightSupported(
-    const fastllm::Data &weight, int inChannels, int outChannels) {
-    return weight.dataType == fastllm::DataType::FP8_E4M3 &&
+    const weaveinfer::Data &weight, int inChannels, int outChannels) {
+    return weight.dataType == weaveinfer::DataType::FP8_E4M3 &&
            weight.cudaData != nullptr &&
            weight.dims == std::vector<int>({outChannels, inChannels}) &&
            weight.blockK == 1 && weight.blockM == inChannels &&
@@ -380,8 +380,8 @@ static bool StandardWeightSupported(
 
 template <typename InputOutput, typename CutlassOutput>
 static bool RunMoe(
-    const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2,
-    fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
+    const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2,
+    weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
     const int *routeRows, const float *routeScales,
     const int *routePositions, const int *expertStarts,
     const int *expertCounts, int batch, int topk, int totalTasks,
@@ -398,9 +398,9 @@ static bool RunMoe(
         }
     }
 
-    auto makeCuda = [&](fastllm::Data &data,
+    auto makeCuda = [&](weaveinfer::Data &data,
                         const std::vector<int> &dims) -> bool {
-        data.dataDevice = fastllm::DataDevice::CUDA;
+        data.dataDevice = weaveinfer::DataDevice::CUDA;
         data.dataDeviceIds = input.dataDeviceIds;
         data.dataType = input.dataType;
         data.Resize(dims);
@@ -408,8 +408,8 @@ static bool RunMoe(
         return data.cudaData != nullptr;
     };
 
-    fastllm::Data gathered;
-    fastllm::Data gateOutput;
+    weaveinfer::Data gathered;
+    weaveinfer::Data gateOutput;
     if (!makeCuda(gathered, {totalTasks, hidden}) ||
         !makeCuda(gateOutput, {totalTasks, inter * 2}) ||
         !makeCuda(w1, {totalTasks, inter}) ||
@@ -479,12 +479,12 @@ static bool RunMoe(
         std::vector<const float*> channelScalePtrs;
         std::vector<CutlassOutput*> outputPtrs;
         std::vector<int> activeCounts;
-        fastllm::Data emptyBias;
+        weaveinfer::Data emptyBias;
         for (int expert = 0; expert < experts; ++expert) {
             if (expertCounts[expert] == 0) {
                 continue;
             }
-            fastllm::Data &weight =
+            weaveinfer::Data &weight =
                 *weights[(expert + 1) * 2 + (gate ? 0 : 1)];
             FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(
                 weight, emptyBias, outChannels);
@@ -543,7 +543,7 @@ static bool RunMoe(
     return ok;
 }
 
-} // namespace fastllm_fp8_w8a8_moe_sm90_detail
+} // namespace weaveinfer_fp8_w8a8_moe_sm90_detail
 
 /**
  * 执行SM90标准FP8 W8A8 CUTLASS grouped MoE。
@@ -572,18 +572,18 @@ static bool RunMoe(
  * @return true表示完整routed MoE成功；false表示语义不支持或CUDA提交失败。
  */
 bool FastllmCudaMergeMOEFp8W8A8CutlassSm90(
-    const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2,
-    fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
+    const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2,
+    weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
     const int *routeRows, const float *routeScales,
     const int *routePositions, const int *expertStarts,
     const int *expertCounts, int batch, int topk, int totalTasks,
     int hidden, int inter) {
-    using namespace fastllm_fp8_w8a8_moe_sm90_detail;
+    using namespace weaveinfer_fp8_w8a8_moe_sm90_detail;
 
     if (FastllmCudaRuntimeArch() != 90 ||
-        (input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
         routeRows == nullptr || routeScales == nullptr ||
         routePositions == nullptr || expertStarts == nullptr ||
@@ -593,7 +593,7 @@ bool FastllmCudaMergeMOEFp8W8A8CutlassSm90(
         return false;
     }
 
-    if (input.dataType == fastllm::DataType::FLOAT16) {
+    if (input.dataType == weaveinfer::DataType::FLOAT16) {
         return RunMoe<__half, cutlass::half_t>(
             input, w1, w2, output, weights, weightsBatch,
             routeRows, routeScales, routePositions,

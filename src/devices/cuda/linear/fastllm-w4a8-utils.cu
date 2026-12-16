@@ -6,7 +6,7 @@
 
 #include <cuda_runtime.h>
 
-namespace fastllm::cuda::w4a8 {
+namespace weaveinfer::cuda::w4a8 {
 
 __constant__ uint8_t kInt4EncodeLut[256];
 
@@ -76,4 +76,4 @@ bool EncodeInt4ForCutlass(const cutlass::int4b_t *input,
     return true;
 }
 
-} // namespace fastllm::cuda::w4a8
+} // namespace weaveinfer::cuda::w4a8

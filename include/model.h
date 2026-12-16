@@ -2,14 +2,14 @@
 // Created by huangyuyang on 6/20/23.
 //
 
-#ifndef FASTLLM_MODEL_H
-#define FASTLLM_MODEL_H
+#ifndef WEAVEINFER_MODEL_H
+#define WEAVEINFER_MODEL_H
 
 #include "basellm.h"
 #include "bert.h"
 #include "xlmroberta.h"
 
-namespace fastllm {
+namespace weaveinfer {
     struct CompressedW4A8LinearProbe {
         std::string tensorPrefix;
         std::vector<int> logicalShape;
@@ -59,7 +59,7 @@ namespace fastllm {
     std::unique_ptr<basellm> CreateLLMTokenizerFromHF(const std::string &modelPath);
 
     struct ModelMetaInfo {
-        DataType autoAtype = fastllm::DataType::FLOAT32; // 当atype设置为auto时采用的atype
+        DataType autoAtype = weaveinfer::DataType::FLOAT32; // 当atype设置为auto时采用的atype
         bool autoSaveHistoryChat = false; // 默认是否开启前缀缓存（一般moe模型会开启）
         bool supportFP16Atype = false; // 是否支持atype设置为FP16
         bool isMOE = false; // 是否是MOE模型
@@ -71,4 +71,4 @@ namespace fastllm {
 
 }
 
-#endif //FASTLLM_MODEL_H
+#endif //WEAVEINFER_MODEL_H

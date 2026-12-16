@@ -51,7 +51,7 @@ std::mutex cacheMutex;
 // 保存该权重在对应GPU上的打包E2M1权重、swizzle E4M3 group scale和
 // FP32 global scale。相同Data在不同GPU上必须分别重排，不能共享设备指针。
 // 所有读取、创建和销毁操作均由cacheMutex保护。
-std::map<std::pair<const fastllm::Data *, int>, WeightCache> weightCaches;
+std::map<std::pair<const weaveinfer::Data *, int>, WeightCache> weightCaches;
 std::map<int, ActivationScratch> activationScratch;
 std::map<int, OutputScratch> outputScratch;
 
@@ -64,18 +64,18 @@ enum class FusionState : uint8_t {
 };
 
 std::mutex stateMutex;
-std::map<std::pair<const fastllm::Data *, int>, BackendState> backendStates;
-std::map<std::pair<const fastllm::Data *, int>, FusionState> fusionStates;
+std::map<std::pair<const weaveinfer::Data *, int>, BackendState> backendStates;
+std::map<std::pair<const weaveinfer::Data *, int>, FusionState> fusionStates;
 
 static bool Enabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_W4A4");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_W4A4");
     return value == nullptr || value[0] == '\0' || value[0] != '0';
 }
 
 // 严格模式供算子验证和性能测试使用：Dense W4A4只允许CUTLASS，
 // 权重预重排、首次GEMM验证或固定后端任一阶段失败都直接报错。
 static bool StrictEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_W4A4_STRICT");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_W4A4_STRICT");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -85,7 +85,7 @@ static bool StrictEnabled() {
 }
 
 static bool TraceEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_TRACE");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_TRACE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -115,20 +115,20 @@ static bool TraceSynchronize(const char *stage, bool force = false) {
     return true;
 }
 
-static bool SemanticsSupported(const fastllm::Data &input,
-                               const fastllm::Data &weight,
-                               const fastllm::Data &bias,
-                               const fastllm::Data &output,
+static bool SemanticsSupported(const weaveinfer::Data &input,
+                               const weaveinfer::Data &weight,
+                               const weaveinfer::Data &bias,
+                               const weaveinfer::Data &output,
                                int n, int m, int k, bool checkBackendPolicy,
                                const char **reason) {
     // 首次后端选择只检查显式开关，不使用运行时M作为CUTLASS准入条件。
     if (checkBackendPolicy && !Enabled()) { *reason = "disabled"; return false; }
-    if (input.dataType != fastllm::DataType::FLOAT16 &&
-        input.dataType != fastllm::DataType::BFLOAT16) {
+    if (input.dataType != weaveinfer::DataType::FLOAT16 &&
+        input.dataType != weaveinfer::DataType::BFLOAT16) {
         *reason = "activation is not FP16/BF16"; return false;
     }
     if (output.dataType != input.dataType) { *reason = "output dtype differs from input"; return false; }
-    if (weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 || weight.blockM != 16) {
+    if (weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 || weight.blockM != 16) {
         *reason = "weight is not NVFP4_BLOCK_16"; return false;
     }
     if (m <= 0 || k <= 0 || m % 16 != 0) {
@@ -140,7 +140,7 @@ static bool SemanticsSupported(const fastllm::Data &input,
         *reason = "original E4M3/global scales are unavailable"; return false;
     }
     if (!bias.dims.empty() &&
-        (bias.dataType != fastllm::DataType::FLOAT32 || bias.Count(0) != (uint64_t)k)) {
+        (bias.dataType != weaveinfer::DataType::FLOAT32 || bias.Count(0) != (uint64_t)k)) {
         *reason = "bias must be empty or FP32 with N elements"; return false;
     }
     if (weight.dims.size() != 2 || weight.dims[0] != k || weight.dims[1] != m) {
@@ -171,26 +171,26 @@ static int CurrentDevice() {
  * @return 当前后端状态；除CUTLASS生命周期外，也可能是统一选择器固定的
  *         MarlinW4A16Fallback或NativeW4A16Fallback。
  */
-static BackendState GetBackendState(const fastllm::Data &weight, int device) {
+static BackendState GetBackendState(const weaveinfer::Data &weight, int device) {
     std::lock_guard<std::mutex> guard(stateMutex);
     auto it = backendStates.find({&weight, device});
     return it == backendStates.end() ? BackendState::Uninitialized : it->second;
 }
 
-static void SetBackendState(const fastllm::Data &weight, int device, BackendState state) {
+static void SetBackendState(const weaveinfer::Data &weight, int device, BackendState state) {
     std::lock_guard<std::mutex> guard(stateMutex);
     backendStates[{&weight, device}] = state;
 }
 
-static FusionState GetFusionState(const fastllm::Data &weight, int device) {
+static FusionState GetFusionState(const weaveinfer::Data &weight, int device) {
     std::lock_guard<std::mutex> guard(stateMutex);
     auto it = fusionStates.find({&weight, device});
     return it == fusionStates.end() ? FusionState::Uninitialized : it->second;
 }
 
-static void ReleaseWeightCacheForDevice(const fastllm::Data *weight, int device);
+static void ReleaseWeightCacheForDevice(const weaveinfer::Data *weight, int device);
 
-static void SetFusionState(const fastllm::Data &weight, int device, FusionState state) {
+static void SetFusionState(const weaveinfer::Data &weight, int device, FusionState state) {
     std::lock_guard<std::mutex> guard(stateMutex);
     fusionStates[{&weight, device}] = state;
 }
@@ -206,7 +206,7 @@ static void SetFusionState(const fastllm::Data &weight, int device, FusionState 
  * @param device 权重当前所在的CUDA设备号。
  * @return true表示Legacy原始CUDA权重已经就绪。
  */
-static bool RejectCutlassAndRestoreLegacy(fastllm::Data &weight, int device) {
+static bool RejectCutlassAndRestoreLegacy(weaveinfer::Data &weight, int device) {
     ReleaseWeightCacheForDevice(&weight, device);
     if (weight.cudaData == nullptr &&
         !weight.RestoreCudaDataForRepackedWeight(device)) {
@@ -242,7 +242,7 @@ static void ReleaseCache(WeightCache &cache) {
  * @param releaseSourceAfterRepack 是否在重排成功后立即释放原始CUDA权重。
  * @return 成功时返回当前GPU对应的WeightCache；失败时返回nullptr。
  */
-static WeightCache *GetWeightCache(fastllm::Data &weight, int m, int n, int k,
+static WeightCache *GetWeightCache(weaveinfer::Data &weight, int m, int n, int k,
                                    bool releaseSourceAfterRepack) {
     // M不改变B矩阵的内容或布局，因此不进入cache键和重排尺寸计算。
     (void)m;
@@ -251,10 +251,10 @@ static WeightCache *GetWeightCache(fastllm::Data &weight, int m, int n, int k,
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
     std::lock_guard<std::mutex> guard(cacheMutex);
-    auto key = std::make_pair((const fastllm::Data *)&weight, device);
+    auto key = std::make_pair((const weaveinfer::Data *)&weight, device);
     WeightCache &cache = weightCaches[key];
-    const int paddedK = fastllm::round_to_next_multiple_of(k, 32);
-    const int paddedN = fastllm::round_to_next_multiple_of(n, 32);
+    const int paddedK = weaveinfer::round_to_next_multiple_of(k, 32);
+    const int paddedN = weaveinfer::round_to_next_multiple_of(n, 32);
 
     // N/K及已分配内容完全匹配时直接复用，不重复上传和重排权重。
     if (cache.sourceRows == n && cache.sourceColumns == k &&
@@ -338,7 +338,7 @@ static WeightCache *GetWeightCache(fastllm::Data &weight, int m, int n, int k,
  * @param weight 用于定位缓存的逻辑权重对象；不取得其所有权。
  * @param device 缓存所属的CUDA设备号。
  */
-static void ReleaseWeightCacheForDevice(const fastllm::Data *weight, int device) {
+static void ReleaseWeightCacheForDevice(const weaveinfer::Data *weight, int device) {
     std::lock_guard<std::mutex> guard(cacheMutex);
     auto it = weightCaches.find({weight, device});
     if (it != weightCaches.end()) {
@@ -441,16 +441,16 @@ __global__ void FinalizeOutputKernel(const T *source, T *destination,
 }
 
 static bool FinalizeOutput(const void *source, void *destination,
-                           const float *bias, fastllm::DataType dataType,
+                           const float *bias, weaveinfer::DataType dataType,
                            int rows, int columns, int sourceStride) {
     const size_t elements = (size_t)rows * columns;
     const int threads = 256;
     const int blocks = (elements + threads - 1) / threads;
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         FinalizeOutputKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
             static_cast<const half *>(source), static_cast<half *>(destination),
             bias, rows, columns, sourceStride);
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         FinalizeOutputKernel<<<blocks, threads, 0, cudaStreamPerThread>>>(
             static_cast<const __nv_bfloat16 *>(source),
             static_cast<__nv_bfloat16 *>(destination), bias,
@@ -475,7 +475,7 @@ static bool FinalizeOutput(const void *source, void *destination,
  * @return 当前设备上的Uninitialized、Prepared、Cutlass或Rejected状态。
  */
 FastllmCudaNvfp4BackendState FastllmCudaGetNvfp4W4A4BackendState(
-        const fastllm::Data &weight, int device) {
+        const weaveinfer::Data &weight, int device) {
     return GetBackendState(weight, device);
 }
 
@@ -490,7 +490,7 @@ FastllmCudaNvfp4BackendState FastllmCudaGetNvfp4W4A4BackendState(
  * @param state  已完成资源转换后需要记录的最终状态。
  */
 void FastllmCudaSetNvfp4W4A4BackendState(
-        const fastllm::Data &weight, int device,
+        const weaveinfer::Data &weight, int device,
         FastllmCudaNvfp4BackendState state) {
     SetBackendState(weight, device, state);
 }
@@ -506,16 +506,16 @@ void FastllmCudaSetNvfp4W4A4BackendState(
  * @param device cache所属CUDA设备号。
  */
 void FastllmCudaReleaseNvfp4W4A4CacheForDevice(
-        const fastllm::Data *weight, int device) {
+        const weaveinfer::Data *weight, int device) {
     ReleaseWeightCacheForDevice(weight, device);
 }
 
 bool FastllmCudaPrepareNvfp4W4A4Weight(
-        fastllm::Data &weight, int inFeatures, int outFeatures,
+        weaveinfer::Data &weight, int inFeatures, int outFeatures,
         const uint8_t **packedWeight, const uint8_t **scales,
         const float **alpha) {
     if (packedWeight == nullptr || scales == nullptr || alpha == nullptr ||
-        weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+        weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
         weight.blockM != 16 || inFeatures <= 0 || outFeatures <= 0 ||
         inFeatures % 32 != 0 || outFeatures % 32 != 0 ||
         weight.nvfp4GroupScales.size() !=
@@ -546,8 +546,8 @@ bool FastllmCudaPrepareNvfp4W4A4Weight(
  * @param weight 已上传到当前GPU的NVFP4_BLOCK_16二维权重[N,K]。
  * @return true表示已存在或成功创建CUTLASS格式；false表示固定走Legacy。
  */
-bool FastllmCudaTryPrepackNvfp4W4A4Weight(fastllm::Data &weight) {
-    if (weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+bool FastllmCudaTryPrepackNvfp4W4A4Weight(weaveinfer::Data &weight) {
+    if (weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
         weight.blockM != 16 || weight.dims.size() != 2) {
         return false;
     }
@@ -628,8 +628,8 @@ bool FastllmCudaTryPrepackNvfp4W4A4Weight(fastllm::Data &weight) {
  *         不满足条件或执行失败，具体阶段通过Trace记录。
  */
 static bool RunCutlassNvfp4W4A4(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int m, int n, int k, bool siluMulInput,
         bool checkBackendPolicy, bool validateWarmup) {
     // 先检查运行架构、数据类型、权重格式、scale元数据和维度语义。
@@ -755,11 +755,11 @@ static bool RunCutlassNvfp4W4A4(
  *         应使用已经选定的其他后端。
  */
 bool TryCudaCutlassNvfp4W4A4(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int m, int n, int k) {
     // 本入口只处理每16个权重共享一组缩放因子的NVFP4权重。
-    if (weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+    if (weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
         weight.blockM != 16) return false;
     const int device = CurrentDevice();
     if (device < 0) {
@@ -824,8 +824,8 @@ bool TryCudaCutlassNvfp4W4A4(
 }
 
 bool FastllmCudaCutlassNvfp4W4A4FromSwiglu(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
     const int device = CurrentDevice();
     if (device < 0) {
@@ -878,12 +878,12 @@ bool FastllmCudaCutlassNvfp4W4A4FromSwiglu(
     return ok;
 }
 
-void FastllmCudaReleaseNvfp4W4A4Cache(const fastllm::Data *weight) {
+void FastllmCudaReleaseNvfp4W4A4Cache(const weaveinfer::Data *weight) {
     // Data析构、CopyFrom和ToDevice会统一调用缓存释放接口。只有
     // NVFP4_BLOCK_16权重可能成为W4A4 cache/state的键，普通激活、
     // position和logits必须在获取全局互斥锁前直接返回。
     if (weight == nullptr ||
-        weight->dataType != fastllm::DataType::NVFP4_BLOCK_16) {
+        weight->dataType != weaveinfer::DataType::NVFP4_BLOCK_16) {
         return;
     }
     {

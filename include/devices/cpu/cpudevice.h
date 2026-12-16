@@ -2,13 +2,13 @@
 // Created by huangyuyang on 6/13/23.
 //
 
-#ifndef FASTLLM_CPUDEVICE_H
-#define FASTLLM_CPUDEVICE_H
+#ifndef WEAVEINFER_CPUDEVICE_H
+#define WEAVEINFER_CPUDEVICE_H
 
 #include "device.h"
 #include "alivethreadpool.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void DoCpuLinearReshape(Data &input, Data &weight, Data &output);
     void DoCpuLinear(Data &input, Data &weight, const Data &bias, Data &output);
 
@@ -252,7 +252,7 @@ namespace fastllm {
         int *weightSums, float *weightMins, float *scales, float *bias,
         std::vector <float> &inputSums, std::vector <float> &iscales, std::vector <float> &izeros,
         std::vector <LowBitConfig> &configs, int startTid, int threadNum, int group, int groupCnt,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool);
+        std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool);
 
 
     class CpuDevice : BaseDevice {
@@ -722,4 +722,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_CPUDEVICE_H
+#endif //WEAVEINFER_CPUDEVICE_H

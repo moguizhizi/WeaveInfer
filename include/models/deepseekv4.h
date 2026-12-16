@@ -23,8 +23,8 @@
 // 当前文件先给出类骨架与数据成员定义，便于后续逐步实现。
 //
 
-#ifndef FASTLLM_DEEPSEEKV4_H
-#define FASTLLM_DEEPSEEKV4_H
+#ifndef WEAVEINFER_DEEPSEEKV4_H
+#define WEAVEINFER_DEEPSEEKV4_H
 
 #include "basellm.h"
 #include "deepseekv2.h"
@@ -40,7 +40,7 @@
 #include <memory>
 #include <mutex>
 
-namespace fastllm {
+namespace weaveinfer {
     struct DeepSeekV4DecodeLayerCache {
         DeepSeekV4DecodeLayerCache() = default;
         DeepSeekV4DecodeLayerCache(const DeepSeekV4DecodeLayerCache &other);
@@ -536,4 +536,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_DEEPSEEKV4_H
+#endif //WEAVEINFER_DEEPSEEKV4_H

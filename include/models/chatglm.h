@@ -2,15 +2,15 @@
 // Created by huangyuyang on 5/11/23.
 //
 
-#ifndef FASTLLM_CHATGLM_H
-#define FASTLLM_CHATGLM_H
+#ifndef WEAVEINFER_CHATGLM_H
+#define WEAVEINFER_CHATGLM_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class ChatGLMModel: public basellm {
 	public:
         ChatGLMModel (); // 构造函数
@@ -80,4 +80,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_CHATGLM_H
+#endif //WEAVEINFER_CHATGLM_H

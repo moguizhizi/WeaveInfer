@@ -1,6 +1,6 @@
 #include "pd_service.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 namespace {
 
@@ -274,4 +274,4 @@ void BindPairing(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

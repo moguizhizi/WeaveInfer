@@ -4,7 +4,7 @@
 #include "weight_offload.h"
 #include <mutex>
 
-namespace fastllm {
+namespace weaveinfer {
 
 /** 单 GPU 线程执行器的模型私有权重。Data 只借用主机原件和模块内的设备地址。 */
 class ThreadWeightOffload {
@@ -35,4 +35,4 @@ class ThreadWeightOffload {
     std::unique_ptr<WeightOffload> store;     // 锁页主机原件和预取池。
     std::map<int, std::vector<Data *>> views; // 每层借用 store 地址的张量，指针由模型持有。
 };
-} // namespace fastllm
+} // namespace weaveinfer

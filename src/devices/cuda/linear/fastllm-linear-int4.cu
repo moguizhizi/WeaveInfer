@@ -45,7 +45,7 @@ void LaunchFastllmGemvInt4Kernel2(float *input, uint8_t *weight, float *output, 
     }
 }
 
-static void FastllmCudaInt4EnsureScalesZeropointsAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4EnsureScalesZeropointsAndBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaScales;
@@ -75,7 +75,7 @@ static void FastllmCudaInt4EnsureScalesZeropointsAndBiasOnDevice(fastllm::Data &
     }
 }
 
-bool FastllmCudaMatMulFloatInt4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatInt4(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt4EnsureScalesZeropointsAndBiasOnDevice(weight, bias, k);
 
     float *cudaScales = (float*)weight.extraCudaData[0];

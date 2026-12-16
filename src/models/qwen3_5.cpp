@@ -34,9 +34,9 @@
 #include "fastllm-tfacc.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 #ifdef USE_NUMAS
-    extern void RegisterNumas(fastllm::Data *data, std::string weightType);
+    extern void RegisterNumas(weaveinfer::Data *data, std::string weightType);
 #endif
 
     static std::string Qwen35MoeExpertPrefix(int layer, int expert) {
@@ -116,9 +116,9 @@ namespace fastllm {
     }
 
     static bool Qwen35MoeDisableFusedMoe() {
-        const char *env = std::getenv("FASTLLM_QWEN35_MOE_DISABLE_FUSED_MOE");
+        const char *env = std::getenv("WEAVEINFER_QWEN35_MOE_DISABLE_FUSED_MOE");
         if (env == nullptr) {
-            env = std::getenv("FASTLLM_QWEN3_MOE_DISABLE_FUSED_MOE");
+            env = std::getenv("WEAVEINFER_QWEN3_MOE_DISABLE_FUSED_MOE");
         }
         return env != nullptr && Qwen35MoeIsTrueString(env);
     }
@@ -134,31 +134,31 @@ namespace fastllm {
     static constexpr int QWEN35_BATCH_PREFILL_SEQ_MAX = 4096;
 
     static bool Qwen35DisableBatchPrefill() {
-        const char *env = std::getenv("FASTLLM_QWEN35_DISABLE_BATCH_PREFILL");
+        const char *env = std::getenv("WEAVEINFER_QWEN35_DISABLE_BATCH_PREFILL");
         return env != nullptr && Qwen35MoeIsTrueString(env);
     }
 
     static bool Qwen35TransposedBatchDecodeEnabled() {
         const char *env =
-            std::getenv("FASTLLM_QWEN35_DISABLE_TRANSPOSED_BATCH_DECODE");
+            std::getenv("WEAVEINFER_QWEN35_DISABLE_TRANSPOSED_BATCH_DECODE");
         return env == nullptr || !Qwen35MoeIsTrueString(env);
     }
 
     static bool Qwen35SinglePrefillFusedConvEnabled() {
         const char *env =
-            std::getenv("FASTLLM_QWEN35_DISABLE_SINGLE_PREFILL_FUSED_CONV");
+            std::getenv("WEAVEINFER_QWEN35_DISABLE_SINGLE_PREFILL_FUSED_CONV");
         return env == nullptr || !Qwen35MoeIsTrueString(env);
     }
 
     static bool Qwen35ShardedGreedyEnabled() {
         const char *env =
-            std::getenv("FASTLLM_QWEN35_DISABLE_SHARDED_GREEDY");
+            std::getenv("WEAVEINFER_QWEN35_DISABLE_SHARDED_GREEDY");
         return env == nullptr || !Qwen35MoeIsTrueString(env);
     }
 
     static bool Qwen35SkipIntermediateChunkHeadEnabled() {
         const char *env = std::getenv(
-            "FASTLLM_QWEN35_SKIP_INTERMEDIATE_CHUNK_HEAD");
+            "WEAVEINFER_QWEN35_SKIP_INTERMEDIATE_CHUNK_HEAD");
         return env == nullptr || env[0] == '\0' ||
                Qwen35MoeIsTrueString(env);
     }
@@ -244,7 +244,7 @@ namespace fastllm {
     }
 
     static int Qwen35MtpDraftsPerStep() {
-        const char *env = std::getenv("FASTLLM_QWEN35_ENABLE_MTP");
+        const char *env = std::getenv("WEAVEINFER_QWEN35_ENABLE_MTP");
         if (env == nullptr || env[0] == '\0') {
             return 0;
         }
@@ -260,13 +260,13 @@ namespace fastllm {
     }
 
     static bool Qwen35MtpWarmupEnabled() {
-        const char *env = std::getenv("FASTLLM_QWEN35_MTP_WARMUP");
+        const char *env = std::getenv("WEAVEINFER_QWEN35_MTP_WARMUP");
         return env == nullptr || env[0] == '\0' || Qwen35MoeIsTrueString(env);
     }
 
     static bool Qwen35MtpFusedLinearSeqEnabled() {
         static bool enabled = []() {
-            const char *env = std::getenv("FASTLLM_QWEN35_MTP_FUSED_LINEAR_SEQ");
+            const char *env = std::getenv("WEAVEINFER_QWEN35_MTP_FUSED_LINEAR_SEQ");
             return env == nullptr || env[0] == '\0' || Qwen35MoeIsTrueString(env);
         }();
         return enabled;
@@ -274,7 +274,7 @@ namespace fastllm {
 
     static bool Qwen35MtpFp8DraftHeadEnabled() {
         static bool enabled = []() {
-            const char *env = std::getenv("FASTLLM_MTP_FP8_DRAFT_HEAD");
+            const char *env = std::getenv("WEAVEINFER_MTP_FP8_DRAFT_HEAD");
             return env == nullptr || env[0] == '\0' ||
                    Qwen35MoeIsTrueString(env);
         }();
@@ -283,7 +283,7 @@ namespace fastllm {
 
     static int Qwen35MtpProfileInterval() {
         static int interval = []() {
-            const char *env = std::getenv("FASTLLM_QWEN35_MTP_PROFILE");
+            const char *env = std::getenv("WEAVEINFER_QWEN35_MTP_PROFILE");
             if (env == nullptr || env[0] == '\0') {
                 return 0;
             }
@@ -298,7 +298,7 @@ namespace fastllm {
 
     static int Qwen35MtpWorkerProfileInterval() {
         static int interval = []() {
-            const char *env = std::getenv("FASTLLM_QWEN35_MTP_WORKER_PROFILE");
+            const char *env = std::getenv("WEAVEINFER_QWEN35_MTP_WORKER_PROFILE");
             if (env == nullptr || env[0] == '\0') {
                 return 0;
             }
@@ -874,7 +874,7 @@ namespace fastllm {
 
         static bool Qwen35GpuTokenHandoffEnabled() {
             const char *value =
-                std::getenv("FASTLLM_GPU_TOKEN_HANDOFF");
+                std::getenv("WEAVEINFER_GPU_TOKEN_HANDOFF");
             return value != nullptr && Qwen35MoeIsTrueString(value);
         }
 
@@ -1519,8 +1519,8 @@ namespace fastllm {
         }
 
         static bool Qwen35ShouldPrintLogits() {
-            return GetFastllmEnv().printLogits ||
-                   Qwen35IsLogitsEnvEnabled(std::getenv("FASTLLM_PRINT_LOGITS"));
+            return GetWeaveInferEnv().printLogits ||
+                   Qwen35IsLogitsEnvEnabled(std::getenv("WEAVEINFER_PRINT_LOGITS"));
         }
 
         static void Qwen35PrintTopKRows(const char *tag, const float *topkData, int batch, int topK) {
@@ -1649,9 +1649,9 @@ namespace fastllm {
                                                std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env == nullptr || Qwen35IsDisabledTpSpec(Qwen35TrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN35_THREAD_TP");
+                env = std::getenv("WEAVEINFER_QWEN35_THREAD_TP");
             }
             if (env != nullptr) {
                 ParseQwen35GPUForwardSpec(env, devices, ratios);
@@ -3015,7 +3015,7 @@ namespace fastllm {
         }
 
         static bool Qwen35CudaGraphEnabled() {
-            return GetFastllmEnv().cudaGraph;
+            return GetWeaveInferEnv().cudaGraph;
         }
 
         static void Qwen35PrepareGraphCudaTensor(Data &dst, const Data &src,
@@ -3157,7 +3157,7 @@ namespace fastllm {
                 const int defaultMaxBatch = 32;
                 const int hardMaxBatch = 128;
                 const char *env = std::getenv(
-                    "FASTLLM_QWEN35_CUDA_GRAPH_MAX_BATCH");
+                    "WEAVEINFER_QWEN35_CUDA_GRAPH_MAX_BATCH");
                 if (env == nullptr || env[0] == '\0') {
                     return defaultMaxBatch;
                 }
@@ -3181,7 +3181,7 @@ namespace fastllm {
 
         static int Qwen35PreCaptureStartBatch(int maxGraphBatch) {
             const char *env = std::getenv(
-                "FASTLLM_QWEN35_CUDA_GRAPH_PRECAPTURE_START_BATCH");
+                "WEAVEINFER_QWEN35_CUDA_GRAPH_PRECAPTURE_START_BATCH");
             if (env == nullptr || env[0] == '\0') {
                 return 1;
             }
@@ -3195,7 +3195,7 @@ namespace fastllm {
 
         static bool Qwen35DensePreCaptureBatches() {
             const char *env = std::getenv(
-                "FASTLLM_QWEN35_CUDA_GRAPH_PRECAPTURE_DENSE");
+                "WEAVEINFER_QWEN35_CUDA_GRAPH_PRECAPTURE_DENSE");
             return env != nullptr && Qwen35MoeIsTrueString(env);
         }
 
@@ -3231,7 +3231,7 @@ namespace fastllm {
 
         static long long Qwen35CudaGraphServingReserveBytes(
                 const Qwen3_5Model *model) {
-            if (!GetFastllmEnv().cudaGraph) {
+            if (!GetWeaveInferEnv().cudaGraph) {
                 return 0;
             }
             // This is accounting headroom for automatic KV sizing, not a
@@ -3651,22 +3651,22 @@ namespace fastllm {
         }
 
         static bool Qwen35LinearPrefixCacheEnabled() {
-            const char *enabled = std::getenv("FASTLLM_PREFIX_CACHE");
+            const char *enabled = std::getenv("WEAVEINFER_PREFIX_CACHE");
             return enabled == nullptr || enabled[0] == 0 || Qwen35MoeIsTrueString(enabled);
         }
 
         static int Qwen35LinearPrefixSnapshotIntervalTokens() {
-            int pages = Qwen35EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16);
+            int pages = Qwen35EnvInt("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES", 16);
             pages = std::max(1, pages);
-            return pages * fastllm::GetPageLen();
+            return pages * weaveinfer::GetPageLen();
         }
 
         static int Qwen35LinearPrefixSnapshotMaxPerRequest() {
-            return std::max(1, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4));
+            return std::max(1, Qwen35EnvInt("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", 4));
         }
 
         static int Qwen35LinearPrefixSnapshotMaxRecords() {
-            return std::max(1, Qwen35EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", 8));
+            return std::max(1, Qwen35EnvInt("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", 8));
         }
 
         static bool Qwen35LayerIsLinearAttention(const Qwen3_5Model *model, int layer) {
@@ -4416,7 +4416,7 @@ namespace fastllm {
                 int base, float maskValue) {
             using namespace qwen3cuda;
             return Qwen3CudaEnvDefaultEnabled(
-                       "FASTLLM_CUDA_QWEN35_GDN_FUSED_MUL_CAUSAL_MASK") &&
+                       "WEAVEINFER_CUDA_QWEN35_GDN_FUSED_MUL_CAUSAL_MASK") &&
                    FastllmCudaMulToCausalMask(
                        input, scale, 1.0f, base, maskValue);
         }
@@ -4427,7 +4427,7 @@ namespace fastllm {
                 int base, float maskValue, Data &output) {
             using namespace qwen3cuda;
             if (!Qwen3CudaEnvDefaultEnabled(
-                    "FASTLLM_CUDA_QWEN35_GDN_FUSED_NEG_MUL_CAUSAL_MASK") ||
+                    "WEAVEINFER_CUDA_QWEN35_GDN_FUSED_NEG_MUL_CAUSAL_MASK") ||
                 input.dataDevice != DataDevice::CUDA ||
                 scale.dataDevice != DataDevice::CUDA ||
                 input.dataType != DataType::FLOAT16 ||
@@ -4465,7 +4465,7 @@ namespace fastllm {
                 Data &input, Data &output) {
             using namespace qwen3cuda;
             if (!Qwen3CudaEnvDefaultEnabled(
-                    "FASTLLM_CUDA_QWEN35_GDN_FUSED_CUMSUM_DECAY_MASK") ||
+                    "WEAVEINFER_CUDA_QWEN35_GDN_FUSED_CUMSUM_DECAY_MASK") ||
                 input.dataDevice != DataDevice::CUDA ||
                 input.dataType != DataType::FLOAT16 ||
                 input.dims.empty()) {
@@ -4483,7 +4483,7 @@ namespace fastllm {
 
         static bool Qwen35CudaUseCumSumDecayNegMulCausalMask() {
             const char *name =
-                "FASTLLM_CUDA_QWEN35_GDN_"
+                "WEAVEINFER_CUDA_QWEN35_GDN_"
                 "FUSED_CUMSUM_DECAY_NEG_MASK";
             return qwen3cuda::Qwen3CudaEnvDefaultEnabled(name);
         }
@@ -4684,13 +4684,13 @@ namespace fastllm {
                 float ropeScale) {
             using namespace qwen3cuda;
             if (!Qwen3CudaEnvDefaultEnabled(
-                    "FASTLLM_CUDA_QWEN35_FUSED_ATTN_PREFILL") ||
+                    "WEAVEINFER_CUDA_QWEN35_FUSED_ATTN_PREFILL") ||
                 qgatekv.dataType != DataType::FLOAT16 ||
                 qgatekv.dims.size() != 3 ||
                 qgatekv.dims[0] != 1 ||
                 qgatekv.dims[1] <
                     Qwen3CudaEnvInt(
-                        "FASTLLM_CUDA_QWEN35_FUSED_ATTN_PREFILL_MIN_BATCH",
+                        "WEAVEINFER_CUDA_QWEN35_FUSED_ATTN_PREFILL_MIN_BATCH",
                         128) ||
                 (headDim != 128 && headDim != 256) ||
                 rotaryDim <= 0 || rotaryDim > headDim ||
@@ -4775,7 +4775,7 @@ namespace fastllm {
             bool fusedInputProjection =
                 inputRmsWeight != nullptr && hiddenStates != nullptr &&
                 Qwen3CudaEnvDefaultEnabled(
-                    "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
+                    "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
                 Qwen3CudaTryRMSNormLinearFp8(
                     runner, *hiddenStates, *inputRmsWeight, rmsNormEps,
                     *mergeQkvWeight, *mergeQkvBias, *merged);
@@ -5100,11 +5100,11 @@ namespace fastllm {
 
         static bool Qwen35ServingHighWaterWarmupRequested() {
             const char *servingWarmup =
-                std::getenv("FASTLLM_CUDA_SERVING_WARMUP");
+                std::getenv("WEAVEINFER_CUDA_SERVING_WARMUP");
             const char *legacyFreezeAfterWarmup =
-                std::getenv("FASTLLM_CUDA_FREEZE_AFTER_WARMUP");
-            return GetFastllmEnv().cudaGraph ||
-                   GetFastllmEnv().cudaMemCheck ||
+                std::getenv("WEAVEINFER_CUDA_FREEZE_AFTER_WARMUP");
+            return GetWeaveInferEnv().cudaGraph ||
+                   GetWeaveInferEnv().cudaMemCheck ||
                    (servingWarmup != nullptr &&
                     Qwen35MoeIsTrueString(servingWarmup)) ||
                    (legacyFreezeAfterWarmup != nullptr &&
@@ -5115,7 +5115,7 @@ namespace fastllm {
             // DisableCudaMalloc() is a no-op unless cudaMemCheck is enabled.
             // CUDA graph owns an explicit max-batch workspace and does not need
             // the fixed 1.5 GiB allocation-free dummy pool in ordinary mode.
-            return GetFastllmEnv().cudaMemCheck;
+            return GetWeaveInferEnv().cudaMemCheck;
         }
 
         static void Qwen35WarmupCudaRuntimeScratchBuffers() {
@@ -5757,7 +5757,7 @@ namespace fastllm {
         }
 
         static int Qwen35LinearPrefixSnapshotIntervalTokens() {
-            return fastllm::GetPageLen();
+            return weaveinfer::GetPageLen();
         }
 
         static int Qwen35LinearPrefixSnapshotMaxPerRequest() {
@@ -6540,8 +6540,8 @@ namespace fastllm {
         }
     }
 
-    int Qwen3_5Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Qwen3_5Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -6792,7 +6792,7 @@ namespace fastllm {
 
     long long Qwen3_5Model::GetAutoWarmupCudaServingReserveBytes(int deviceId) const {
 #ifdef USE_CUDA
-        const bool cudaGraphEnabled = GetFastllmEnv().cudaGraph;
+        const bool cudaGraphEnabled = GetWeaveInferEnv().cudaGraph;
         const bool allocationFreeServing = Qwen35NeedsAllocationFreeServing();
         if (!cudaGraphEnabled && !allocationFreeServing) {
             return 0;
@@ -6888,7 +6888,7 @@ namespace fastllm {
         // CUDA graph capture owns page-backed pointers and is handled by the
         // explicit two-stage final-KV calibration. The non-graph API path can
         // safely materialize eager-serving scratch directly here.
-        if (GetFastllmEnv().cudaGraph ||
+        if (GetWeaveInferEnv().cudaGraph ||
             !Qwen35ServingHighWaterWarmupRequested()) {
             return;
         }
@@ -6899,7 +6899,7 @@ namespace fastllm {
 
     bool Qwen3_5Model::MaterializeCudaServingForFinalKvCalibration() {
 #ifdef USE_CUDA
-        if (!GetFastllmEnv().cudaGraph || GetKVCacheInCPU()) {
+        if (!GetWeaveInferEnv().cudaGraph || GetKVCacheInCPU()) {
             return false;
         }
         if (cudaServingPrepared) {
@@ -6943,7 +6943,7 @@ namespace fastllm {
     void Qwen3_5Model::OnAutoWarmupFinished() {
 #ifdef USE_CUDA
         PrepareMtpCudaServingWarmup();
-        if (GetFastllmEnv().cudaGraph && !cudaServingPrepared) {
+        if (GetWeaveInferEnv().cudaGraph && !cudaServingPrepared) {
             if (threadTpWorkerGroup.HasWorkers()) {
                 threadTpWorkerGroup.Stop();
             }
@@ -7019,7 +7019,7 @@ namespace fastllm {
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
             return false;
         }
-        int pageLen = fastllm::GetPageLen();
+        int pageLen = weaveinfer::GetPageLen();
         int currentLen = Qwen35CurrentTokenGrowingCacheLen(this, this->block_cnt, context->pastKeyValues);
         if (currentLen <= 0 || currentLen > (int)context->allTokens.size() ||
             currentLen % pageLen != 0) {
@@ -7224,7 +7224,7 @@ namespace fastllm {
             return base;
         }
         int interval = Qwen35LinearPrefixSnapshotIntervalTokens();
-        int pageLen = fastllm::GetPageLen();
+        int pageLen = weaveinfer::GetPageLen();
         interval = std::max(pageLen, interval / pageLen * pageLen);
         return std::max(pageLen, std::min(base, interval));
     }
@@ -7379,7 +7379,7 @@ namespace fastllm {
         }
         const bool servingHighWaterWarmup =
             Qwen35ServingHighWaterWarmupRequested();
-        const bool cudaGraphEnabled = GetFastllmEnv().cudaGraph;
+        const bool cudaGraphEnabled = GetWeaveInferEnv().cudaGraph;
         const bool allocationFreeServing =
             Qwen35NeedsAllocationFreeServing();
         // Graph capture has an explicit shared workspace. Only strict memcheck
@@ -7635,7 +7635,7 @@ namespace fastllm {
                                              servingPrefillTokenLimit);
             int warmupTokenLimit = this->tokensLimit > 0
                 ? this->tokensLimit
-                : fastllm::GetMaxTokens();
+                : weaveinfer::GetMaxTokens();
             if (warmupTokenLimit > 0) {
                 eagerWarmupBatch = std::min(
                     eagerWarmupBatch,
@@ -8480,7 +8480,7 @@ namespace fastllm {
                     bool fusedInputProjection =
                         hasMergedGdnInLinear &&
                         Qwen3CudaEnvDefaultEnabled(
-                            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
+                            "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
                         Qwen3CudaTryRMSNormLinearFp8(
                             cudaRunner, buf.hiddenStates,
                             inputRmsWeight, rms_norm_eps,
@@ -9123,7 +9123,7 @@ namespace fastllm {
 
         int parallelMoeLayers = FastllmCudaGraphOptimizeQwen35Moe(capturedGraph);
         if (parallelMoeLayers ==
-            FASTLLM_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS) {
+            WEAVEINFER_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS) {
             FastllmCudaGraphDestroy(capturedGraph);
             capturedGraph = nullptr;
             captureFailure = capturePreparedGraph(false, capturedGraph);
@@ -9495,7 +9495,7 @@ namespace fastllm {
                 bool fusedInputProjection =
                     hasMergedGdnInLinear &&
                     Qwen3CudaEnvDefaultEnabled(
-                        "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
+                        "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_INPUT_RMSNORM_QUANT_TP") &&
                     Qwen3CudaTryRMSNormLinearFp8(
                         cudaRunner, hiddenStates,
                         inputRmsWeight, rms_norm_eps,
@@ -9508,7 +9508,7 @@ namespace fastllm {
                 if (!fusedInputProjection &&
                     !hasMergedGdnInLinear &&
                     Qwen3CudaEnvDefaultEnabled(
-                        "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_GDN_INPUT_RMSNORM_QUANT_TP")) {
+                        "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_GDN_INPUT_RMSNORM_QUANT_TP")) {
                     fusedInputProjection =
                         Qwen3CudaTryRMSNormLinearFp8Materialize(
                             cudaRunner, hiddenStates,
@@ -10354,10 +10354,10 @@ namespace fastllm {
                     bool logicalRagged = false;
                     bool normalizedBeforeRepeat = false;
                     const char *fusedOutputDecayMaskKey =
-                        "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_"
+                        "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_"
                         "O_FUSED_DECAY_MASK";
                     bool fuseOutputDecayMask =
-                        GetFastllmEnv().cudaTriton &&
+                        GetWeaveInferEnv().cudaTriton &&
                         qwen3cuda::Qwen3CudaEnvDefaultEnabled(
                             fusedOutputDecayMaskKey);
 #ifdef USE_CUDA
@@ -10609,9 +10609,9 @@ namespace fastllm {
                     }
                     Qwen35CudaTransferAttn(cudaRunner, attn);
                     bool recomputeInternalExp =
-                        GetFastllmEnv().cudaTriton &&
+                        GetWeaveInferEnv().cudaTriton &&
                         Qwen3CudaEnvDefaultEnabled(
-                            "FASTLLM_CUDA_TRITON_CHUNK_GDN_"
+                            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_"
                             "RECOMPUTE_INTERNAL_EXP");
                     if (!recomputeInternalExp) {
                         Qwen35CudaExp(cudaRunner, *pgg, gExp);
@@ -10629,7 +10629,7 @@ namespace fastllm {
                             cudaRunner, attn, kBeta, kCumdecay);
                     }
                     const char *directOutputQkKey =
-                        "FASTLLM_CUDA_TRITON_CHUNK_GDN_"
+                        "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_"
                         "DIRECT_OUTPUT_QK";
                     const char *directOutputQkEnv =
                         std::getenv(directOutputQkKey);
@@ -10638,7 +10638,7 @@ namespace fastllm {
                     // Hgemm closely enough to preserve the model benchmark.
                     bool directOutputQk =
                         logicalRagged && fuseOutputDecayMask &&
-                        GetFastllmEnv().cudaTriton &&
+                        GetWeaveInferEnv().cudaTriton &&
                         directOutputQkEnv != nullptr &&
                         directOutputQkEnv[0] != '\0' &&
                         Qwen3CudaEnvDefaultEnabled(directOutputQkKey);
@@ -16315,7 +16315,7 @@ namespace fastllm {
         int maxTotalLens = 0;
         int totalPages = 0;
         int pagesLimit = 0;
-        int pageLen = fastllm::GetPageLen();
+        int pageLen = weaveinfer::GetPageLen();
 
         const int mtpDraftsPerStep = Qwen35MtpDraftsPerStep();
         const bool canUseMtpBatchForward =
@@ -16965,13 +16965,13 @@ namespace fastllm {
             handoffIdlePrefillBatchWaitUs > 0 ? 20000 : 0;
         if (gpuTokenHandoffConfigured && mtpSchedulerLanes > 1) {
             const char *waitEnv =
-                std::getenv("FASTLLM_IDLE_PREFILL_BATCH_WAIT_US");
+                std::getenv("WEAVEINFER_IDLE_PREFILL_BATCH_WAIT_US");
             if (waitEnv != nullptr) {
                 handoffIdlePrefillBatchWaitUs =
                     std::max(0, std::atoi(waitEnv));
             }
             const char *quietEnv =
-                std::getenv("FASTLLM_IDLE_PREFILL_BATCH_QUIET_US");
+                std::getenv("WEAVEINFER_IDLE_PREFILL_BATCH_QUIET_US");
             if (quietEnv != nullptr) {
                 handoffIdlePrefillBatchQuietUs =
                     std::max(0, std::atoi(quietEnv));
@@ -20018,12 +20018,12 @@ namespace fastllm {
 
     void Qwen3_5Model::ApplyMultimodalRotary(Data &input, const Data &positionIds, float ropeScale) {
         if (positionIds.dims.size() == 2 && positionIds.dims[0] == 3) {
-            fastllm::Qwen35InterleavedRope(
+            weaveinfer::Qwen35InterleavedRope(
                 input, positionIds, rotary_dim,
                 mrope_sections[0], mrope_sections[1], mrope_sections[2],
                 rope_base, ropeScale);
         } else {
-            fastllm::RopeEncoding(input, positionIds, rotary_dim, rope_base, ropeScale);
+            weaveinfer::RopeEncoding(input, positionIds, rotary_dim, rope_base, ropeScale);
         }
     }
 
@@ -21749,7 +21749,7 @@ namespace fastllm {
                         attn.dataDevice == DataDevice::CUDA &&
                         k_cumdecay.dataDevice == DataDevice::CUDA &&
                         last_recurrent_state.dataDevice == DataDevice::CUDA) {
-                        useFusedChunkPrefill = GetFastllmEnv().useFusedGdnPrefill;
+                        useFusedChunkPrefill = GetWeaveInferEnv().useFusedGdnPrefill;
                     }
                     #endif
 
@@ -22021,8 +22021,8 @@ namespace fastllm {
         return lastRet;
     }
 
-    std::vector <int> Qwen3_5Model::ForwardMultimodal(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                                                      const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Qwen3_5Model::ForwardMultimodal(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                                                      const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                                                       const std::map <std::string, std::vector <Data*> > &multimodalInput,
                                                       const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                                                       std::vector <std::vector <float>*> *retLogits) {
@@ -23064,7 +23064,7 @@ namespace fastllm {
                         attn.dataDevice == DataDevice::CUDA &&
                         k_cumdecay.dataDevice == DataDevice::CUDA &&
                         last_recurrent_state.dataDevice == DataDevice::CUDA) {
-                        useFusedChunkPrefill = GetFastllmEnv().useFusedGdnPrefill;
+                        useFusedChunkPrefill = GetWeaveInferEnv().useFusedGdnPrefill;
                     }
 #endif
 

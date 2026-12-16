@@ -2,8 +2,8 @@
 // Created by huangyuyang on 7/1/25.
 //
 
-#ifndef FASTLLM_ERNIE4_5_H
-#define FASTLLM_ERNIE4_5_H
+#ifndef WEAVEINFER_ERNIE4_5_H
+#define WEAVEINFER_ERNIE4_5_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Ernie4_5Model : public basellm {
     public:
         Ernie4_5Model (); // 构造函数
@@ -87,4 +87,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_ERNIE4_5_H
+#endif //WEAVEINFER_ERNIE4_5_H

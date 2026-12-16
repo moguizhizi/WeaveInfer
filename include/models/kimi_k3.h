@@ -1,5 +1,5 @@
-#ifndef FASTLLM_KIMI_K3_H
-#define FASTLLM_KIMI_K3_H
+#ifndef WEAVEINFER_KIMI_K3_H
+#define WEAVEINFER_KIMI_K3_H
 
 #include "basellm.h"
 
@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     class KimiK3Model : public basellm {
     public:
         KimiK3Model();

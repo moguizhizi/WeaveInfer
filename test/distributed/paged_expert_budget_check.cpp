@@ -8,7 +8,7 @@
  * @return 成功输出预算和行数并返回 0。预期拒绝由外层按退出码及错误原因核对。
  */
 int main(int argc, char **argv) {
-    using namespace fastllm::expert_budget;
+    using namespace weaveinfer::expert_budget;
     if (argc != 5)
         return 2;
     constexpr uint64_t row = 1ull << 30, full = row * 16;

@@ -7,7 +7,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 static bool stopped(O event) {
     return !event.is_none() && truth(event.attr("is_set")());
@@ -468,4 +468,4 @@ void BindNative(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

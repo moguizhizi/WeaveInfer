@@ -10,7 +10,7 @@
 #include <set>
 #include <stdexcept>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace {
 void Check(cudaError_t result, const std::string &operation) {
     if (result != cudaSuccess)
@@ -132,7 +132,7 @@ WeightOffload::WeightOffload(const std::string &config, const std::vector<Offloa
     Check(cudaGetDevice(&s.device), "weight offload device");
     s.compute = static_cast<cudaStream_t>(computeStream);
     s.rank = rank;
-    const char *trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE");
+    const char *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
     s.trace = trace && std::string(trace) == "1";
     int n = cfg["group"].int_value(), m = cfg["count"].int_value();
     uint64_t total = 0, budget = 0;
@@ -322,4 +322,4 @@ void WeightOffload::Finish(int layer) {
         s.Schedule(next);
     }
 }
-} // namespace fastllm
+} // namespace weaveinfer

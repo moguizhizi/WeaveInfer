@@ -11,7 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace awq_sm70 {
 
 // True only on SM70 devices where the ported TurboMind kernels are registered.
@@ -34,4 +34,4 @@ bool Gemm(void *handle, const half *in, half *out, int tokens, cudaStream_t stre
 void Free(void *handle);
 
 }  // namespace awq_sm70
-}  // namespace fastllm
+}  // namespace weaveinfer

@@ -26,16 +26,16 @@ std::string utf8_to_gbk(const std::string& str)
 }
 #endif
 
-std::map <std::string, fastllm::DataType> dataTypeDict = {
-    {"float32", fastllm::DataType::FLOAT32},
-    {"half", fastllm::DataType::FLOAT16},
-    {"float16", fastllm::DataType::FLOAT16},
-    {"fp8", fastllm::DataType::FP8_E4M3},
-    {"fp8_e4m3", fastllm::DataType::FP8_E4M3},
-    {"int8", fastllm::DataType::INT8},
-    {"int4", fastllm::DataType::INT4_NOZERO},
-    {"int4z", fastllm::DataType::INT4},
-    {"int4g", fastllm::DataType::INT4_GROUP}
+std::map <std::string, weaveinfer::DataType> dataTypeDict = {
+    {"float32", weaveinfer::DataType::FLOAT32},
+    {"half", weaveinfer::DataType::FLOAT16},
+    {"float16", weaveinfer::DataType::FLOAT16},
+    {"fp8", weaveinfer::DataType::FP8_E4M3},
+    {"fp8_e4m3", weaveinfer::DataType::FP8_E4M3},
+    {"int8", weaveinfer::DataType::INT8},
+    {"int4", weaveinfer::DataType::INT4_NOZERO},
+    {"int4z", weaveinfer::DataType::INT4},
+    {"int4g", weaveinfer::DataType::INT4_GROUP}
 };
 
 struct BenchmarkConfig {
@@ -46,8 +46,8 @@ struct BenchmarkConfig {
     std::string file; // 输入文件
     std::string output; // 输出文件，如果不设定则输出到屏幕
 
-    fastllm::DataType dtype = fastllm::DataType::FLOAT16;
-    fastllm::DataType atype = fastllm::DataType::FLOAT32;
+    weaveinfer::DataType dtype = weaveinfer::DataType::FLOAT16;
+    weaveinfer::DataType atype = weaveinfer::DataType::FLOAT32;
     int groupCnt = -1;
 };
 
@@ -91,12 +91,12 @@ void ParseArgs(int argc, char **argv, BenchmarkConfig &config) {
                 config.groupCnt = atoi(dtypeStr.substr(5).c_str());
                 dtypeStr = dtypeStr.substr(0, 5);
             }
-            fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
                                     "Unsupport data type: " + dtypeStr);
             config.dtype = dataTypeDict[dtypeStr];
         } else if (sargv[i] == "--atype") {
             std::string atypeStr = sargv[++i];
-            fastllm::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
                                     "Unsupport act type: " + atypeStr);
             config.atype = dataTypeDict[atypeStr];
         } else {
@@ -109,22 +109,22 @@ void ParseArgs(int argc, char **argv, BenchmarkConfig &config) {
 int main(int argc, char **argv) {
     BenchmarkConfig config;
     ParseArgs(argc, argv, config);
-    fastllm::SetThreads(config.threads);
+    weaveinfer::SetThreads(config.threads);
 
-     if (!fastllm::FileExists(config.path)) {
+     if (!weaveinfer::FileExists(config.path)) {
         printf("模型文件 %s 不存在！\n", config.path.c_str());
         exit(0);
     }
-    bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-    auto model = !isHFDir ? fastllm::CreateLLMModelFromFile(config.path) : fastllm::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt);
-    if (config.atype != fastllm::DataType::FLOAT32) {
+    bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+    auto model = !isHFDir ? weaveinfer::CreateLLMModelFromFile(config.path) : weaveinfer::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt);
+    if (config.atype != weaveinfer::DataType::FLOAT32) {
         model->SetDataType(config.atype);
     }
 
-    fastllm::GenerationConfig generationConfig;
+    weaveinfer::GenerationConfig generationConfig;
     generationConfig.output_token_limit = config.limit;
 
-    fastllm::PrintInstructionInfo();
+    weaveinfer::PrintInstructionInfo();
     std::vector <std::string> inputs;
     if (config.file != "") {
         std::ifstream finputs(config.file, std::ios::in);
@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
 
     int promptTokenNum = 0;
     for (int i = 0; i < inputs.size(); i++) {
-        fastllm::ChatMessages messages;
+        weaveinfer::ChatMessages messages;
         messages.push_back({"user", inputs[i]});
         inputs[i] = model->ApplyChatTemplate(messages);
         promptTokenNum += model->weight.tokenizer.Encode(inputs[i]).Count(0);
@@ -177,8 +177,8 @@ int main(int argc, char **argv) {
             }
         }
     }, generationConfig);
-    float promptSpend = fastllm::GetSpan(st, promptTime);
-    float spend = fastllm::GetSpan(promptTime, std::chrono::system_clock::now());
+    float promptSpend = weaveinfer::GetSpan(st, promptTime);
+    float spend = weaveinfer::GetSpan(promptTime, std::chrono::system_clock::now());
 
     if (config.output != "") {
         FILE *fo = fopen(config.output.c_str(), "w");

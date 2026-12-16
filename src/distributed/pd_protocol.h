@@ -1,10 +1,10 @@
-#ifndef FASTLLM_PD_PROTOCOL_H
-#define FASTLLM_PD_PROTOCOL_H
+#ifndef WEAVEINFER_PD_PROTOCOL_H
+#define WEAVEINFER_PD_PROTOCOL_H
 #include "distributed/pd_native.h"
 #include "process_protocol.h"
 #include <cstring>
 
-namespace fastllm { namespace distributed { namespace protocol {
+namespace weaveinfer { namespace distributed { namespace protocol {
 
 /** 编码固定长度本地存储调用；网络身份不经此通道传递，由服务交接模块先校验。 */
 inline std::vector<uint8_t> EncodePD(const PDCommand &c) {

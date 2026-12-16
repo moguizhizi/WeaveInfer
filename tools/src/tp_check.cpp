@@ -19,7 +19,7 @@
 #include <thread>
 #include <unistd.h>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 
 namespace {
 void Require(bool condition, const std::string &reason) {
@@ -299,7 +299,7 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             report["stop_return_ms"] = maximum;
             report["restarts"] = 7;
         } else if (fixture) {
-            const char *directory = std::getenv("FASTLLM_TEST_EXIT_DIR");
+            const char *directory = std::getenv("WEAVEINFER_TEST_EXIT_DIR");
             Require(directory && *directory, "missing monitor fixture directory");
             const auto root = std::filesystem::path(directory);
             const auto prefix = mode == "heartbeat_healthy" ? "heartbeat.3." : "heartbeat.1.";

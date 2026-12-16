@@ -2,15 +2,15 @@
 // Created by huangyuyang on 9/27/24.
 //
 
-#ifndef FASTLLM_COGVLM_H
-#define FASTLLM_COGVLM_H
+#ifndef WEAVEINFER_COGVLM_H
+#define WEAVEINFER_COGVLM_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class CogvlmModel: public basellm {
     public:
         CogvlmModel (); // 构造函数

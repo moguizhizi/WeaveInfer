@@ -16,7 +16,7 @@
 #include <pybind11/embed.h>
 namespace py = pybind11;
 #endif
-namespace fastllm {
+namespace weaveinfer {
 
     Tokenizer::TrieNode::TrieNode() {
         this->tokenId = -999999;

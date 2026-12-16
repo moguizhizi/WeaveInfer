@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     template <typename T>
     class TaskQueue {
     private:

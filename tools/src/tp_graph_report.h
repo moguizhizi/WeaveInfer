@@ -10,7 +10,7 @@
  * @param infos 按 rank 排列的原生请求状态，允许尚未加载或已经卸载模型。
  * @return 包含 Graph、通信与前缀目录的 JSON 数组。
  */
-inline json11::Json::array GraphState(const std::vector<fastllm::distributed::Qwen3RequestInfo> &infos) {
+inline json11::Json::array GraphState(const std::vector<weaveinfer::distributed::Qwen3RequestInfo> &infos) {
     json11::Json::array states;
     for (const auto &info : infos) {
         const auto &g = info.graph;
@@ -53,7 +53,7 @@ inline json11::Json::array GraphState(const std::vector<fastllm::distributed::Qw
 }
 
 /** 查询一次原生状态并序列化，避免同一轮重复查询改变计时范围。 */
-inline json11::Json::array GraphState(fastllm::distributed::ProcessGroup &group) {
+inline json11::Json::array GraphState(weaveinfer::distributed::ProcessGroup &group) {
     return GraphState(group.Qwen3Requests());
 }
 

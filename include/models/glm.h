@@ -2,15 +2,15 @@
 // Created by huangyuyang on 5/11/23.
 //
 
-#ifndef FASTLLM_GLM_H
-#define FASTLLM_GLM_H
+#ifndef WEAVEINFER_GLM_H
+#define WEAVEINFER_GLM_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class GLMModel: public basellm {
 	public:
         GLMModel (); // 构造函数
@@ -59,4 +59,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_GLM_H
+#endif //WEAVEINFER_GLM_H

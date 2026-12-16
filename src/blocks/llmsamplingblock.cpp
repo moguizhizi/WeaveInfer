@@ -17,7 +17,7 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         static bool NeedRepeatPenalty(const GenerationConfig &config) {
             float diff = config.repeat_penalty - 1.0f;
@@ -522,9 +522,9 @@ namespace fastllm {
     static const LogitsDebugOptions &GetLogitsDebugOptions() {
         static const LogitsDebugOptions options = []() {
             LogitsDebugOptions ret;
-            ret.printLogits = GetFastllmEnv().printLogits ||
-                              IsLogitsEnvEnabled(std::getenv("FASTLLM_PRINT_LOGITS"));
-            const char *path = std::getenv("FASTLLM_DSV4_DUMP_LOGITS");
+            ret.printLogits = GetWeaveInferEnv().printLogits ||
+                              IsLogitsEnvEnabled(std::getenv("WEAVEINFER_PRINT_LOGITS"));
+            const char *path = std::getenv("WEAVEINFER_DSV4_DUMP_LOGITS");
             if (path != nullptr) {
                 ret.dumpPath = path;
             }
@@ -540,7 +540,7 @@ namespace fastllm {
     /**
      * 判断是否比较同一份正式logits的CUDA Top1与CPU argmax。
      *
-     * 该诊断仅在FASTLLM_SAMPLING_TOP1_TRACE为真值时启用。启用后会产生
+     * 该诊断仅在WEAVEINFER_SAMPLING_TOP1_TRACE为真值时启用。启用后会产生
      * 一次额外的设备内拷贝和设备到主机同步，只用于定位采样差异，不应在
      * 性能测试中开启。
      *
@@ -548,20 +548,20 @@ namespace fastllm {
      */
     static bool ShouldTraceSamplingTop1() {
         return IsLogitsEnvEnabled(
-            std::getenv("FASTLLM_SAMPLING_TOP1_TRACE"));
+            std::getenv("WEAVEINFER_SAMPLING_TOP1_TRACE"));
     }
 
     /**
      * 取得同一次正式采样需要输出的TopK数量。
      *
-     * FASTLLM_SAMPLING_TOPK_TRACE未设置或不是正整数时不输出TopK；为避免
+     * WEAVEINFER_SAMPLING_TOPK_TRACE未设置或不是正整数时不输出TopK；为避免
      * 诊断日志失控，最大只输出64项。该开关仅影响诊断副本，不改变正式
      * logits、采样配置或Token选择结果。
      *
      * @return 0表示不输出TopK；正数表示每个batch输出的TopK数量。
      */
     static int SamplingTopKTraceCount() {
-        const char *value = std::getenv("FASTLLM_SAMPLING_TOPK_TRACE");
+        const char *value = std::getenv("WEAVEINFER_SAMPLING_TOPK_TRACE");
         if (value == nullptr) {
             return 0;
         }

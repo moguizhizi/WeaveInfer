@@ -1,6 +1,6 @@
 
-#ifndef FASTLLM_BASELLM_H
-#define FASTLLM_BASELLM_H
+#ifndef WEAVEINFER_BASELLM_H
+#define WEAVEINFER_BASELLM_H
 
 #include "fastllm.h"
 #include "baseblock.h"
@@ -21,7 +21,7 @@ using RuntimeResult = std::function<void(int index, const char* content)>;
 using RuntimeResultBatch = std::function<void(int index, std::vector <std::string> &contents)>;
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     using ChatMessages = std::vector <std::pair <std::string, std::string> >;
 
     enum ResponseContextError {
@@ -597,4 +597,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_BASELLM_H
+#endif //WEAVEINFER_BASELLM_H

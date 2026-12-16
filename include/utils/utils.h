@@ -3,8 +3,8 @@
 //
 #pragma once
 
-#ifndef FASTLLM_UTILS_H
-#define FASTLLM_UTILS_H
+#ifndef WEAVEINFER_UTILS_H
+#define WEAVEINFER_UTILS_H
 
 #include <cmath>
 #include <algorithm>
@@ -83,7 +83,7 @@
 #endif
 #endif // ifndef __aarch64__
 
-namespace fastllm {
+namespace weaveinfer {
     static bool StringEndWith(const std::string &s, const std::string &end) {
         return s.size() >= end.size() && s.substr(s.size() - end.size()) == end;
     }
@@ -554,4 +554,4 @@ namespace fastllm {
 #endif
 }
 
-#endif //FASTLLM_UTILS_H
+#endif //WEAVEINFER_UTILS_H

@@ -1,12 +1,12 @@
-#ifndef FASTLLM_DISTRIBUTED_QWEN3_LAYER_H
-#define FASTLLM_DISTRIBUTED_QWEN3_LAYER_H
+#ifndef WEAVEINFER_DISTRIBUTED_QWEN3_LAYER_H
+#define WEAVEINFER_DISTRIBUTED_QWEN3_LAYER_H
 
 #include "distributed/process_group.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/qwen3_device_weights.h"
 #include <nccl.h>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 class Qwen3LayerExecutor {
@@ -128,5 +128,5 @@ private:
 };
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

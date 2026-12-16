@@ -29,7 +29,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace fastllm_deepgemm_moe {
+namespace weaveinfer_deepgemm_moe {
 
 using namespace deep_gemm;
 
@@ -82,7 +82,7 @@ static void ReleaseDirect(void *pointer) {
 }
 
 static bool CompactExpertWeightsReleased(
-        fastllm::Data **weights, int weightsBatch) {
+        weaveinfer::Data **weights, int weightsBatch) {
     if (weights == nullptr || weightsBatch < 4) {
         return false;
     }
@@ -263,14 +263,14 @@ static std::mutex &LayerRegistryMutex() {
     return *mutex;
 }
 
-static std::map<const fastllm::Data *, std::shared_ptr<LayerCache> > &
+static std::map<const weaveinfer::Data *, std::shared_ptr<LayerCache> > &
 LayerRegistry() {
     static auto *registry =
-        new std::map<const fastllm::Data *, std::shared_ptr<LayerCache> >();
+        new std::map<const weaveinfer::Data *, std::shared_ptr<LayerCache> >();
     return *registry;
 }
 
-static thread_local std::map<const fastllm::Data *, std::weak_ptr<LayerCache> >
+static thread_local std::map<const weaveinfer::Data *, std::weak_ptr<LayerCache> >
     layerCacheFront;
 
 static void ReleaseLayerStorage(LayerCache &cache) {
@@ -298,9 +298,9 @@ LayerCache::~LayerCache() {
     ReleaseLayerStorage(*this);
 }
 
-static bool ValidateWeight(const fastllm::Data *weight, int rows,
+static bool ValidateWeight(const weaveinfer::Data *weight, int rows,
                            int columns, bool requireDirectMemory = true) {
-    if (weight == nullptr || weight->dataType != fastllm::DataType::NVFP4 ||
+    if (weight == nullptr || weight->dataType != weaveinfer::DataType::NVFP4 ||
         weight->dims.size() != 2 || weight->dims[0] != rows ||
         weight->dims[1] != columns || weight->blockK != 1 ||
         weight->blockM != 32 || !weight->scales.empty() ||
@@ -390,7 +390,7 @@ static bool BuildTmaDescriptors(LayerCache &cache) {
                   CU_TENSOR_MAP_SWIZZLE_128B);
 }
 
-static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
+static bool BuildLayerCache(weaveinfer::Data **weights, int weightsBatch,
                             LayerCache &cache) {
     if (weights == nullptr || weightsBatch != 2 + kLocalExperts * 2) {
         return false;
@@ -454,8 +454,8 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     bool success = true;
     for (int expert = 0; expert < kLocalExperts && success; ++expert) {
         const int slot = 2 + expert * 2;
-        fastllm::Data *gate = weights[slot];
-        fastllm::Data *down = weights[slot + 1];
+        weaveinfer::Data *gate = weights[slot];
+        weaveinfer::Data *down = weights[slot + 1];
         success = cudaMemcpyAsync(
             cache.gateWeight + gateWeightBytes * expert, gate->cudaData,
             gateWeightBytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
@@ -501,7 +501,7 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     for (int expert = 0; expert < kLocalExperts; ++expert) {
         const int slot = 2 + expert * 2;
         for (int offset = 0; offset < 2; ++offset) {
-            fastllm::Data *weight = weights[slot + offset];
+            weaveinfer::Data *weight = weights[slot + offset];
             void *old = weight->cudaData;
             weight->cudaData = nullptr;
             weight->cudaDataBorrowed = false;
@@ -514,11 +514,11 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
 }
 
 static std::shared_ptr<LayerCache> GetOrBuildLayerCache(
-        fastllm::Data **weights, int weightsBatch) {
+        weaveinfer::Data **weights, int weightsBatch) {
     if (weights == nullptr || weightsBatch < 4 || weights[2] == nullptr) {
         return nullptr;
     }
-    const fastllm::Data *key = weights[2];
+    const weaveinfer::Data *key = weights[2];
     auto front = layerCacheFront.find(key);
     if (front != layerCacheFront.end()) {
         std::shared_ptr<LayerCache> cached = front->second.lock();
@@ -567,7 +567,7 @@ static std::shared_ptr<LayerCache> GetOrBuildLayerCache(
     return cache;
 }
 
-static void ReleaseLayerCache(const fastllm::Data *key) {
+static void ReleaseLayerCache(const weaveinfer::Data *key) {
     if (key == nullptr) {
         return;
     }
@@ -772,12 +772,12 @@ static bool LaunchDeepGemm(DeepGemmKernel kernel,
 }
 
 static bool RunDeepGemmMoe(
-        const fastllm::Data &input, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *globalIndices, const float *scores,
         int topk, int ownerRank, int ownerCount, float swigluLimit) {
-    if (input.dataType != fastllm::DataType::BFLOAT16 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+    if (input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.empty() || input.dims.back() != kHidden ||
         globalIndices == nullptr || scores == nullptr ||
         topk <= 0 || topk > kMaxTopK || ownerRank < 0 || ownerCount <= 0) {
@@ -1037,14 +1037,14 @@ static std::mutex &LayerRegistryMutex() {
     return *mutex;
 }
 
-static std::map<const fastllm::Data *, std::shared_ptr<LayerCache> > &
+static std::map<const weaveinfer::Data *, std::shared_ptr<LayerCache> > &
 LayerRegistry() {
     static auto *registry =
-        new std::map<const fastllm::Data *, std::shared_ptr<LayerCache> >();
+        new std::map<const weaveinfer::Data *, std::shared_ptr<LayerCache> >();
     return *registry;
 }
 
-static thread_local std::map<const fastllm::Data *, std::weak_ptr<LayerCache> >
+static thread_local std::map<const weaveinfer::Data *, std::weak_ptr<LayerCache> >
     layerCacheFront;
 
 static void ReleaseLayerStorage(LayerCache &cache) {
@@ -1128,7 +1128,7 @@ static bool BuildTmaDescriptors(LayerCache &cache) {
                   CU_TENSOR_MAP_SWIZZLE_128B);
 }
 
-static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
+static bool BuildLayerCache(weaveinfer::Data **weights, int weightsBatch,
                             LayerCache &cache) {
     if (weights == nullptr || weightsBatch != 2 + kTpExperts * 2) {
         return false;
@@ -1193,8 +1193,8 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     bool success = true;
     for (int expert = 0; expert < kTpExperts && success; ++expert) {
         const int slot = 2 + expert * 2;
-        fastllm::Data *gate = weights[slot];
-        fastllm::Data *down = weights[slot + 1];
+        weaveinfer::Data *gate = weights[slot];
+        weaveinfer::Data *down = weights[slot + 1];
         success = cudaMemcpyAsync(
             cache.gateWeight + gateWeightBytes * expert, gate->cudaData,
             gateWeightBytes, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
@@ -1237,7 +1237,7 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
     for (int expert = 0; expert < kTpExperts; ++expert) {
         const int slot = 2 + expert * 2;
         for (int offset = 0; offset < 2; ++offset) {
-            fastllm::Data *weight = weights[slot + offset];
+            weaveinfer::Data *weight = weights[slot + offset];
             void *old = weight->cudaData;
             weight->cudaData = nullptr;
             weight->cudaDataBorrowed = false;
@@ -1254,11 +1254,11 @@ static bool BuildLayerCache(fastllm::Data **weights, int weightsBatch,
 }
 
 static std::shared_ptr<LayerCache> GetOrBuildLayerCache(
-        fastllm::Data **weights, int weightsBatch) {
+        weaveinfer::Data **weights, int weightsBatch) {
     if (weights == nullptr || weightsBatch < 4 || weights[2] == nullptr) {
         return nullptr;
     }
-    const fastllm::Data *key = weights[2];
+    const weaveinfer::Data *key = weights[2];
     auto front = layerCacheFront.find(key);
     if (front != layerCacheFront.end()) {
         std::shared_ptr<LayerCache> cached = front->second.lock();
@@ -1307,7 +1307,7 @@ static std::shared_ptr<LayerCache> GetOrBuildLayerCache(
     return cache;
 }
 
-static void ReleaseLayerCache(const fastllm::Data *key) {
+static void ReleaseLayerCache(const weaveinfer::Data *key) {
     if (key == nullptr) {
         return;
     }
@@ -1468,7 +1468,7 @@ __global__ void BuildRouteMetadataKernel(
 static bool UseReferenceRouteMetadata() {
     static const bool enabled = []() {
         const char *env = std::getenv(
-            "FASTLLM_DSV4_REFERENCE_ROUTE_METADATA");
+            "WEAVEINFER_DSV4_REFERENCE_ROUTE_METADATA");
         return env != nullptr && env[0] != '\0' &&
             std::strcmp(env, "0") != 0;
     }();
@@ -1496,12 +1496,12 @@ static bool LaunchDeepGemm(DeepGemmKernel kernel,
 }
 
 static bool RunDeepGemmMoe(
-        const fastllm::Data &input, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *globalIndices, const float *scores, int topk,
         float swigluLimit) {
-    if (input.dataType != fastllm::DataType::BFLOAT16 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+    if (input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.empty() || input.dims.back() != kHidden ||
         globalIndices == nullptr || scores == nullptr ||
         topk <= 0 || topk > kMaxTopK) {
@@ -1614,30 +1614,30 @@ static bool RunDeepGemmMoe(
 
 }  // namespace tensor_parallel
 
-}  // namespace fastllm_deepgemm_moe
+}  // namespace weaveinfer_deepgemm_moe
 
 bool FastllmCudaBFloat16MergeMOEDeepGemmSm120ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *globalIndices, const float *scores,
         int topk, int ownerRank, int ownerCount, float swigluLimit) {
-    return fastllm_deepgemm_moe::RunDeepGemmMoe(
+    return weaveinfer_deepgemm_moe::RunDeepGemmMoe(
         input, output, weights, weightsBatch, globalIndices, scores,
         topk, ownerRank, ownerCount, swigluLimit);
 }
 
 bool FastllmCudaBFloat16MergeMOEDeepGemmSm120TensorParallel(
-        const fastllm::Data &input, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch,
         const int32_t *globalIndices, const float *scores, int topk,
         float swigluLimit) {
-    return fastllm_deepgemm_moe::tensor_parallel::RunDeepGemmMoe(
+    return weaveinfer_deepgemm_moe::tensor_parallel::RunDeepGemmMoe(
         input, output, weights, weightsBatch, globalIndices, scores, topk,
         swigluLimit);
 }
 
 void FastllmCudaReleaseMergeMOEDeepGemmSm120Cache(
-        const fastllm::Data *layerKey) {
-    fastllm_deepgemm_moe::ReleaseLayerCache(layerKey);
-    fastllm_deepgemm_moe::tensor_parallel::ReleaseLayerCache(layerKey);
+        const weaveinfer::Data *layerKey) {
+    weaveinfer_deepgemm_moe::ReleaseLayerCache(layerKey);
+    weaveinfer_deepgemm_moe::tensor_parallel::ReleaseLayerCache(layerKey);
 }

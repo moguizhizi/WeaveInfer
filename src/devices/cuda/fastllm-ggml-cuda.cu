@@ -22,7 +22,7 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 static __device__ __forceinline__ float warp_reduce_max(float x) {
 #pragma unroll
@@ -1986,7 +1986,7 @@ static bool FastllmGGUFIsKQuantType(ggml_type type) {
 }
 
 static bool FastllmGGUFMatchesFp32DequantMode(const std::string &mode,
-                                              const fastllm::Data &weight,
+                                              const weaveinfer::Data &weight,
                                               ggml_type type) {
     if (mode == "1" || mode == "true" || mode == "on" || mode == "all") {
         return true;
@@ -2034,12 +2034,12 @@ static bool FastllmGGUFMatchesFp32DequantMode(const std::string &mode,
     return false;
 }
 
-static bool FastllmGGUFUseFp32Dequant(const fastllm::Data &weight, ggml_type type) {
+static bool FastllmGGUFUseFp32Dequant(const weaveinfer::Data &weight, ggml_type type) {
     if (weight.forceGGUFFp32Dequant) {
         return true;
     }
 
-    const char *env = std::getenv("FASTLLM_GGUF_FP32_DEQUANT");
+    const char *env = std::getenv("WEAVEINFER_GGUF_FP32_DEQUANT");
     if (env == nullptr || env[0] == '\0') {
         return false;
     }
@@ -2059,8 +2059,8 @@ static bool FastllmGGUFUseFp32Dequant(const fastllm::Data &weight, ggml_type typ
     return FastllmGGUFMatchesFp32DequantMode(cur, weight, type);
 }
 
-static bool FastllmGGUFUsePedanticSgemm(const fastllm::Data &weight, ggml_type type) {
-    const char *env = std::getenv("FASTLLM_GGUF_PEDANTIC_SGEMM");
+static bool FastllmGGUFUsePedanticSgemm(const weaveinfer::Data &weight, ggml_type type) {
+    const char *env = std::getenv("WEAVEINFER_GGUF_PEDANTIC_SGEMM");
     if (env == nullptr || env[0] == '\0') {
         return false;
     }
@@ -2080,8 +2080,8 @@ static bool FastllmGGUFUsePedanticSgemm(const fastllm::Data &weight, ggml_type t
     return FastllmGGUFMatchesFp32DequantMode(cur, weight, type);
 }
 
-static bool FastllmGGUFUseForceMmvq(const fastllm::Data &weight, ggml_type type) {
-    const char *env = std::getenv("FASTLLM_GGUF_FORCE_MMVQ");
+static bool FastllmGGUFUseForceMmvq(const weaveinfer::Data &weight, ggml_type type) {
+    const char *env = std::getenv("WEAVEINFER_GGUF_FORCE_MMVQ");
     if (env == nullptr || env[0] == '\0') {
         return false;
     }
@@ -2134,16 +2134,16 @@ static size_t FastllmGGUFAlignBytes(size_t bytes) {
     return ((bytes + align - 1) / align) * align;
 }
 
-static const char *FastllmGGUFWeightDisplayName(const fastllm::Data &weight) {
+static const char *FastllmGGUFWeightDisplayName(const weaveinfer::Data &weight) {
     return weight.name.empty() ? "(unnamed)" : weight.name.c_str();
 }
 
 static void *FastllmGGUFGetDequantWorkspace(size_t *workspaceBytes,
-                                            const fastllm::Data &weight,
+                                            const weaveinfer::Data &weight,
                                             const char *context) {
     void *workspace = FastllmCudaGetFlashInferFloatWorkspace(workspaceBytes);
     if (workspace == nullptr || workspaceBytes == nullptr || *workspaceBytes == 0) {
-        fastllm::ErrorInFastLLM(
+        weaveinfer::ErrorInFastLLM(
                 "Fastllm GGUF CUDA " + std::string(context) +
                 " failed to get dequant workspace, weight = " +
                 FastllmGGUFWeightDisplayName(weight) + ".\n");
@@ -2158,13 +2158,13 @@ static int FastllmGGUFDequantRowGroup(ggml_type type) {
 static int FastllmGGUFCalcChunkRows(size_t workspaceBytes, int m, int k,
                                     size_t bytesPerElement, size_t extraBytesPerElement,
                                     int rowGroup,
-                                    const fastllm::Data &weight,
+                                    const weaveinfer::Data &weight,
                                     const char *context) {
     if (m <= 0 || k <= 0) {
         return 0;
     }
     if (rowGroup > 1 && k % rowGroup != 0) {
-        fastllm::ErrorInFastLLM(
+        weaveinfer::ErrorInFastLLM(
                 "Fastllm GGUF CUDA " + std::string(context) +
                 " requires output rows aligned to " + std::to_string(rowGroup) +
                 " for R4 dequant, got rows = " + std::to_string(k) +
@@ -2191,7 +2191,7 @@ static int FastllmGGUFCalcChunkRows(size_t workspaceBytes, int m, int k,
     size_t minMainBytes = minRows * (size_t)m * bytesPerElement;
     size_t minBytes = FastllmGGUFAlignBytes(minMainBytes) +
                       minRows * (size_t)m * extraBytesPerElement;
-    fastllm::ErrorInFastLLM(
+    weaveinfer::ErrorInFastLLM(
             "Fastllm GGUF CUDA " + std::string(context) +
             " dequant workspace is too small, need at least " +
             std::to_string(minBytes) + " bytes, got " +
@@ -2366,7 +2366,7 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
     }
 }
 
-bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatGGUF(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         float *cudaBiasData;
         auto state = cudaMalloc(&cudaBiasData, k * sizeof(float));
@@ -2529,7 +2529,7 @@ bool FastllmCudaMatMulFloatGGUF(const fastllm::Data &input, fastllm::Data &weigh
     return true;
 }
 
-bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulGGUF(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (weight.cudaData == nullptr || 
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         half *cudaBiasData;
@@ -2650,7 +2650,7 @@ bool FastllmCudaHalfMatMulGGUF(const fastllm::Data &input, fastllm::Data &weight
     return true;   
 }
 
-bool FastllmCudaBFloat16MatMulGGUF(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulGGUF(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (weight.cudaData == nullptr ||
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         __nv_bfloat16 *cudaBiasData;
@@ -2772,7 +2772,7 @@ struct FastllmMoeGGUFTraits;
 
 template <>
 struct FastllmMoeGGUFTraits<half> {
-    static constexpr fastllm::DataType dataType = fastllm::DataType::FLOAT16;
+    static constexpr weaveinfer::DataType dataType = weaveinfer::DataType::FLOAT16;
     __device__ __forceinline__ static float toFloat(half value) {
         return __half2float(value);
     }
@@ -2783,7 +2783,7 @@ struct FastllmMoeGGUFTraits<half> {
 
 template <>
 struct FastllmMoeGGUFTraits<__nv_bfloat16> {
-    static constexpr fastllm::DataType dataType = fastllm::DataType::BFLOAT16;
+    static constexpr weaveinfer::DataType dataType = weaveinfer::DataType::BFLOAT16;
     __device__ __forceinline__ static float toFloat(__nv_bfloat16 value) {
         return __bfloat162float(value);
     }
@@ -2794,7 +2794,7 @@ struct FastllmMoeGGUFTraits<__nv_bfloat16> {
 
 template <>
 struct FastllmMoeGGUFTraits<float> {
-    static constexpr fastllm::DataType dataType = fastllm::DataType::FLOAT32;
+    static constexpr weaveinfer::DataType dataType = weaveinfer::DataType::FLOAT32;
     __device__ __forceinline__ static float toFloat(float value) {
         return value;
     }
@@ -2834,8 +2834,8 @@ static void FastllmMoeGGUFMatMulQ8(ggml_type type, const void *weight, const blo
     );
 }
 
-static bool FastllmMoeGGUFCanRunWeight(const fastllm::Data *weight, int m, int k) {
-    if (weight == nullptr || weight->dataType != fastllm::DataType::DATA_GGUF_FORMAT ||
+static bool FastllmMoeGGUFCanRunWeight(const weaveinfer::Data *weight, int m, int k) {
+    if (weight == nullptr || weight->dataType != weaveinfer::DataType::DATA_GGUF_FORMAT ||
         weight->ggmlType < 0 || weight->cudaData == nullptr ||
         weight->dims.size() != 2 || weight->dims[0] != k || weight->dims[1] != m) {
         return false;
@@ -2845,14 +2845,14 @@ static bool FastllmMoeGGUFCanRunWeight(const fastllm::Data *weight, int m, int k
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data &w1,
-                                               fastllm::Data &output, fastllm::Data **gateups,
-                                               fastllm::Data **downs, const float *scores,
+static bool FastllmCudaTypedMergeMOEGGUFBatch1(const weaveinfer::Data &input, weaveinfer::Data &w1,
+                                               weaveinfer::Data &output, weaveinfer::Data **gateups,
+                                               weaveinfer::Data **downs, const float *scores,
                                                bool scoresOnCuda, int topk, int hidden, int inter) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 || scores == nullptr ||
         gateups == nullptr || downs == nullptr ||
         input.dataType != FastllmMoeGGUFTraits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         hidden % QK8_1 != 0 || inter % QK8_1 != 0) {
         return false;
     }
@@ -2864,7 +2864,7 @@ static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastl
         }
     }
 
-    fastllm::Data gateOutput;
+    weaveinfer::Data gateOutput;
     gateOutput.dataDevice = input.dataDevice;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
     gateOutput.dataType = FastllmMoeGGUFTraits<T>::dataType;
@@ -2877,7 +2877,7 @@ static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastl
     w1.Resize({topk, inter});
     w1.Allocate(false);
 
-    fastllm::Data downOutput;
+    weaveinfer::Data downOutput;
     downOutput.dataDevice = input.dataDevice;
     downOutput.dataDeviceIds = input.dataDeviceIds;
     downOutput.dataType = FastllmMoeGGUFTraits<T>::dataType;
@@ -2937,25 +2937,25 @@ static bool FastllmCudaTypedMergeMOEGGUFBatch1(const fastllm::Data &input, fastl
     return true;
 }
 
-bool FastllmCudaFloatMergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data &w1,
-                                        fastllm::Data &output, fastllm::Data **gateups,
-                                        fastllm::Data **downs, const float *scores,
+bool FastllmCudaFloatMergeMOEGGUFBatch1(const weaveinfer::Data &input, weaveinfer::Data &w1,
+                                        weaveinfer::Data &output, weaveinfer::Data **gateups,
+                                        weaveinfer::Data **downs, const float *scores,
                                         bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEGGUFBatch1<float>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
-bool FastllmCudaHalfMergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data &w1,
-                                       fastllm::Data &output, fastllm::Data **gateups,
-                                       fastllm::Data **downs, const float *scores,
+bool FastllmCudaHalfMergeMOEGGUFBatch1(const weaveinfer::Data &input, weaveinfer::Data &w1,
+                                       weaveinfer::Data &output, weaveinfer::Data **gateups,
+                                       weaveinfer::Data **downs, const float *scores,
                                        bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEGGUFBatch1<half>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOEGGUFBatch1(const fastllm::Data &input, fastllm::Data &w1,
-                                           fastllm::Data &output, fastllm::Data **gateups,
-                                           fastllm::Data **downs, const float *scores,
+bool FastllmCudaBFloat16MergeMOEGGUFBatch1(const weaveinfer::Data &input, weaveinfer::Data &w1,
+                                           weaveinfer::Data &output, weaveinfer::Data **gateups,
+                                           weaveinfer::Data **downs, const float *scores,
                                            bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEGGUFBatch1<__nv_bfloat16>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);

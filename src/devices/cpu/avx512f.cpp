@@ -13,7 +13,7 @@
 #include "utils.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void AddBiasAVX512(float *outputData, float *biasData, int n, int k, int st, int end) {
 #ifdef __AVX512F__
         if (biasData) {

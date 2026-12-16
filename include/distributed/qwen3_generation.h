@@ -1,11 +1,11 @@
-#ifndef FASTLLM_DISTRIBUTED_QWEN3_GENERATION_H
-#define FASTLLM_DISTRIBUTED_QWEN3_GENERATION_H
+#ifndef WEAVEINFER_DISTRIBUTED_QWEN3_GENERATION_H
+#define WEAVEINFER_DISTRIBUTED_QWEN3_GENERATION_H
 
 #include "distributed/process_group.h"
 #include <functional>
 #include <stdexcept>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 struct Qwen3GenerationOptions {
@@ -62,5 +62,5 @@ Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint3
     const std::function<bool()> &cancelled = {});
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

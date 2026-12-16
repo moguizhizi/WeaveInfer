@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <mutex>
 
-#define MARLIN_NAMESPACE_NAME fastllm_marlin_dense_fp8
+#define MARLIN_NAMESPACE_NAME weaveinfer_marlin_dense_fp8
 #include "marlin_dense_fp8/kernel.h"
 #include "marlin_dense_fp8/marlin_template.h"
 

@@ -21,7 +21,7 @@ void Usage() {
     std::cout << "<--device_map> <dev_num> <dev1> <num1> <dev2> <num2>....:    采样参数重复惩罚" << std::endl;
 }
 
-void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConfig &generationConfig) {
+void ParseArgs(int argc, char **argv, RunConfig &config, weaveinfer::GenerationConfig &generationConfig) {
 	std::vector <std::string> sargv;
 	for (int i = 0; i < argc; i++) {
 		sargv.push_back(std::string(argv[i]));
@@ -79,7 +79,7 @@ std::vector<std::string> StringSplit(const std::string& str, char delim) {
 }
 
 
-void ParseGenerationConfig(const std::string& str, fastllm::GenerationConfig& generationConfig) {
+void ParseGenerationConfig(const std::string& str, weaveinfer::GenerationConfig& generationConfig) {
     std::vector<std::string> sargv = StringSplit(str,' ');
     int argc = sargv.size();
 
@@ -108,18 +108,18 @@ int main(int argc, char **argv) {
     std::string history = "";
 
     RunConfig config;
-    fastllm::GenerationConfig generationConfig;
+    weaveinfer::GenerationConfig generationConfig;
 
 	ParseArgs(argc, argv, config, generationConfig);
     if (config.dev_map.size())
     {
-        fastllm::SetDeviceMap(config.dev_map);
+        weaveinfer::SetDeviceMap(config.dev_map);
     }
 
-    fastllm::PrintInstructionInfo();
-    fastllm::SetThreads(config.threads);
-    fastllm::SetLowMemMode(config.lowMemMode);
-    auto model = fastllm::CreateLLMModelFromFile(config.path);
+    weaveinfer::PrintInstructionInfo();
+    weaveinfer::SetThreads(config.threads);
+    weaveinfer::SetLowMemMode(config.lowMemMode);
+    auto model = weaveinfer::CreateLLMModelFromFile(config.path);
 
     static std::string modelType = model->model_type;
     printf("欢迎使用 %s 模型. 输入内容对话，reset清空历史记录，stop退出程序.\n", model->model_type.c_str());

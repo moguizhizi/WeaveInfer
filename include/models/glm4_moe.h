@@ -2,8 +2,8 @@
 // Created by huangyuyang on 9/2/25.
 //
 
-#ifndef FASTLLM_GLM4MOE_H
-#define FASTLLM_GLM4MOE_H
+#ifndef WEAVEINFER_GLM4MOE_H
+#define WEAVEINFER_GLM4MOE_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Glm4MOEModel : public basellm {
     public:
         Glm4MOEModel (); // 构造函数
@@ -87,4 +87,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_GLM4MOE_H
+#endif //WEAVEINFER_GLM4MOE_H

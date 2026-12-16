@@ -2,12 +2,12 @@
 // Created by huangyuyang on 4/11/24.
 //
 
-#ifndef FASTLLM_TFACC_COMPUTE_H
-#define FASTLLM_TFACC_COMPUTE_H
+#ifndef WEAVEINFER_TFACC_COMPUTE_H
+#define WEAVEINFER_TFACC_COMPUTE_H
 
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     struct TfaccClient {
         int fd;
         volatile uint8_t *buf;
@@ -29,22 +29,22 @@ namespace fastllm {
 
         void SendLongMessage(uint8_t *buffer, uint64_t len);
 
-        void RegisterFastllmData(fastllm::Data *data, const std::string &weightType);
+        void RegisterFastllmData(weaveinfer::Data *data, const std::string &weightType);
 
         void UnregisterFastllmData(const std::string &dataName);
 
         void RunTfaccLinearU(int n, int m, int k, int group, int groupCnt,
-                             fastllm::Data *weight, fastllm::Data *bias,
+                             weaveinfer::Data *weight, weaveinfer::Data *bias,
                              std::vector <LowBitConfig> *inputConfigs,
                              uint8_t *uinput, float *output, 
                              LinearExType exType, 
                              DataType outputType);
 
-        void RunTfaccLinearF(int n, int m, int k, fastllm::Data *weight, fastllm::Data *bias,
+        void RunTfaccLinearF(int n, int m, int k, weaveinfer::Data *weight, weaveinfer::Data *bias,
                             float *input, float *output, LinearExType exType, DataType dataType);
         
         void RunTfaccMOEU(int n, int m, int k, int group, int groupCnt,
-                        std::vector <fastllm::Data*> weights, std::vector <float> factors,
+                        std::vector <weaveinfer::Data*> weights, std::vector <float> factors,
                         std::vector <LowBitConfig> *inputConfigs,
                         uint8_t *uinput, float *output, 
                         DataType outputType);
@@ -54,7 +54,7 @@ namespace fastllm {
         void Attention(Data *q, Data *k, Data *v, int group, float scale, int maskType, Data *output);
     };
 
-    void RegisterFastllmData(fastllm::Data *data, const std::string &weightType);
+    void RegisterFastllmData(weaveinfer::Data *data, const std::string &weightType);
 }
 
 #endif

@@ -337,26 +337,26 @@ void LaunchFastllmGemmFp32Int4Group(float *input, uint8_t *weight, float *output
     if ((m & 15) == 0 && groupCnt > 0 && (groupCnt & 15) == 0) {
         constexpr int W = 8;  // 每个 block 8 个 warp (256 线程)
         const int grid = (k + W - 1) / W;
-#define FASTLLM_INT4G_WARP_LAUNCH_F32(PARTVAL, OFF) \
+#define WEAVEINFER_INT4G_WARP_LAUNCH_F32(PARTVAL, OFF) \
         FastllmGemvFloatInt4GroupKernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
             input + (OFF) * m, weight, output + (OFF) * k, bias, scales, mins, m, k, group, groupCnt, useZeroPoint)
         switch (n) {
-            case 1:  FASTLLM_INT4G_WARP_LAUNCH_F32(1, 0);  return;
-            case 2:  FASTLLM_INT4G_WARP_LAUNCH_F32(2, 0);  return;
-            case 3:  FASTLLM_INT4G_WARP_LAUNCH_F32(3, 0);  return;
-            case 4:  FASTLLM_INT4G_WARP_LAUNCH_F32(4, 0);  return;
-            case 5:  FASTLLM_INT4G_WARP_LAUNCH_F32(5, 0);  return;
-            case 6:  FASTLLM_INT4G_WARP_LAUNCH_F32(6, 0);  return;
-            case 7:  FASTLLM_INT4G_WARP_LAUNCH_F32(7, 0);  return;
-            case 8:  FASTLLM_INT4G_WARP_LAUNCH_F32(8, 0);  return;
+            case 1:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(1, 0);  return;
+            case 2:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(2, 0);  return;
+            case 3:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(3, 0);  return;
+            case 4:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(4, 0);  return;
+            case 5:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(5, 0);  return;
+            case 6:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(6, 0);  return;
+            case 7:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(7, 0);  return;
+            case 8:  WEAVEINFER_INT4G_WARP_LAUNCH_F32(8, 0);  return;
             default: break;
         }
         int i = 0;
-        for (; i + 7 < n; i += 8) FASTLLM_INT4G_WARP_LAUNCH_F32(8, i);
-        for (; i + 3 < n; i += 4) FASTLLM_INT4G_WARP_LAUNCH_F32(4, i);
-        for (; i + 1 < n; i += 2) FASTLLM_INT4G_WARP_LAUNCH_F32(2, i);
-        for (; i < n; i++)        FASTLLM_INT4G_WARP_LAUNCH_F32(1, i);
-#undef FASTLLM_INT4G_WARP_LAUNCH_F32
+        for (; i + 7 < n; i += 8) WEAVEINFER_INT4G_WARP_LAUNCH_F32(8, i);
+        for (; i + 3 < n; i += 4) WEAVEINFER_INT4G_WARP_LAUNCH_F32(4, i);
+        for (; i + 1 < n; i += 2) WEAVEINFER_INT4G_WARP_LAUNCH_F32(2, i);
+        for (; i < n; i++)        WEAVEINFER_INT4G_WARP_LAUNCH_F32(1, i);
+#undef WEAVEINFER_INT4G_WARP_LAUNCH_F32
         return;
     }
 
@@ -389,10 +389,10 @@ static constexpr int INT4GROUP_MARLIN_SCALES_HALF_IDX = 3;
 // 速度与 FP8 无异。这里为 SM70 提供一条真正的 W4A16 GEMM 路径：把 INT4_GROUP
 // 权重重排为 TurboMind 所需的解包权重 / scale / zero，交由移植的 s884 内核计算。
 // Handle 为主机侧指针，不能放入 extraCudaData（会被 FastllmCudaFree），单独缓存。
-static std::unordered_map<const fastllm::Data*, void*> g_sm70AwqHandles;
+static std::unordered_map<const weaveinfer::Data*, void*> g_sm70AwqHandles;
 
 // 重排成功后释放原始 INT4_GROUP 权重，定义在后面，这里前置声明。
-static void FastllmCudaInt4GroupReleaseOriginalWeight(fastllm::Data &weight);
+static void FastllmCudaInt4GroupReleaseOriginalWeight(weaveinfer::Data &weight);
 
 // weight: [k, m] 每字节两个 nibble（输出在外、输入在内），偶数输入在高位。
 // 输出 out: [K=m, N=k] 行主序，out[in * k + outIdx] = 该 (输入 in, 输出 outIdx) 的 4bit 值。
@@ -413,11 +413,11 @@ static bool FastllmCudaInt4GroupSm70AwqEnabled(int n, int m, int k, int groupCnt
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
-    static const bool disabled = (getenv("FASTLLM_DISABLE_SM70_AWQ") != nullptr);
+    static const bool disabled = (getenv("WEAVEINFER_DISABLE_SM70_AWQ") != nullptr);
     if (disabled) {
         return false;
     }
-    if (!fastllm::awq_sm70::Supported()) {
+    if (!weaveinfer::awq_sm70::Supported()) {
         return false;
     }
     // K = m (输入维), N = k (输出维)，TurboMind 要求 K/N 为 8 的倍数，按 K 分组。
@@ -426,7 +426,7 @@ static bool FastllmCudaInt4GroupSm70AwqEnabled(int n, int m, int k, int groupCnt
 #endif
 }
 
-static bool FastllmCudaInt4GroupEnsureSm70AwqOnDevice(fastllm::Data &weight, int m, int k) {
+static bool FastllmCudaInt4GroupEnsureSm70AwqOnDevice(weaveinfer::Data &weight, int m, int k) {
     auto it = g_sm70AwqHandles.find(&weight);
     if (it != g_sm70AwqHandles.end()) {
         return it->second != nullptr;
@@ -490,7 +490,7 @@ static bool FastllmCudaInt4GroupEnsureSm70AwqOnDevice(fastllm::Data &weight, int
     FastllmCudaInt4GroupReleaseOriginalWeight(weight);
     FastllmCudaClearBigBuffer();
 
-    void *handle = fastllm::awq_sm70::Prepare(dU16, dScales, dZeros, K, N, numGroups, groupCnt, 0);
+    void *handle = weaveinfer::awq_sm70::Prepare(dU16, dScales, dZeros, K, N, numGroups, groupCnt, 0);
 
     FastllmCudaFree(dU16);
     FastllmCudaFree(dScales);
@@ -500,7 +500,7 @@ static bool FastllmCudaInt4GroupEnsureSm70AwqOnDevice(fastllm::Data &weight, int
     return handle != nullptr;
 }
 
-static bool FastllmCudaInt4GroupHasMarlinOnDevice(const fastllm::Data &weight) {
+static bool FastllmCudaInt4GroupHasMarlinOnDevice(const weaveinfer::Data &weight) {
     return (int)weight.extraCudaData.size() > INT4GROUP_MARLIN_WORKSPACE_IDX &&
            (int)weight.extraCudaHalfData.size() > INT4GROUP_MARLIN_SCALES_HALF_IDX &&
            weight.extraCudaData[INT4GROUP_MARLIN_WEIGHT_IDX] != nullptr &&
@@ -515,7 +515,7 @@ static void FastllmCudaInt4GroupFallbackUnavailable() {
     exit(0);
 }
 
-static void FastllmCudaInt4GroupReleaseExtraCudaData(fastllm::Data &weight, int index) {
+static void FastllmCudaInt4GroupReleaseExtraCudaData(weaveinfer::Data &weight, int index) {
     if ((int)weight.extraCudaData.size() <= index || weight.extraCudaData[index] == nullptr) {
         return;
     }
@@ -530,7 +530,7 @@ static void FastllmCudaInt4GroupReleaseExtraCudaData(fastllm::Data &weight, int 
     weight.extraCudaData[index] = nullptr;
 }
 
-static void FastllmCudaInt4GroupReleaseFallbackCaches(fastllm::Data &weight) {
+static void FastllmCudaInt4GroupReleaseFallbackCaches(weaveinfer::Data &weight) {
     FastllmCudaInt4GroupReleaseExtraCudaData(weight, INT4GROUP_CUDA_SCALES_IDX);
     FastllmCudaInt4GroupReleaseExtraCudaData(weight, INT4GROUP_CUDA_MINS_IDX);
     FastllmCudaInt4GroupReleaseExtraCudaData(weight, INT4GROUP_CUDA_BIAS_IDX);
@@ -539,7 +539,7 @@ static void FastllmCudaInt4GroupReleaseFallbackCaches(fastllm::Data &weight) {
     FastllmCudaInt4GroupReleaseExtraCudaData(weight, INT4GROUP_MOE_PACKED_ZEROS_IDX);
 }
 
-static void FastllmCudaInt4GroupReleaseOriginalWeight(fastllm::Data &weight) {
+static void FastllmCudaInt4GroupReleaseOriginalWeight(weaveinfer::Data &weight) {
     if (weight.cudaData != nullptr) {
         FastllmCudaFree(weight.cudaData);
         weight.cudaData = nullptr;
@@ -547,7 +547,7 @@ static void FastllmCudaInt4GroupReleaseOriginalWeight(fastllm::Data &weight) {
     FastllmCudaInt4GroupReleaseFallbackCaches(weight);
 }
 
-static void FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr) {
         FastllmCudaInt4GroupFallbackUnavailable();
     }
@@ -598,7 +598,7 @@ static void FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(fastllm::Data &w
     }
 }
 
-bool FastllmCudaMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, 
+bool FastllmCudaMatMulFloatInt4Group(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output,
                                     int n, int m, int k) {
     int group = weight.group, groupCnt = weight.groupCnt;
     const bool useZeroPoint = weight.zeros.size() == (size_t)k * group;
@@ -787,26 +787,26 @@ void LaunchFastllmGemmFp16Int4Group(half *input, uint8_t *weight, half *output, 
     if ((m & 15) == 0 && groupCnt > 0 && (groupCnt & 15) == 0) {
         constexpr int W = 8;  // 每个 block 8 个 warp (256 线程)
         const int grid = (k + W - 1) / W;
-#define FASTLLM_INT4G_WARP_LAUNCH(PARTVAL, OFF) \
+#define WEAVEINFER_INT4G_WARP_LAUNCH(PARTVAL, OFF) \
         FastllmGemvHalfInt4GroupKernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
             input + (OFF) * m, weight, output + (OFF) * k, bias, scales, mins, m, k, group, groupCnt, useZeroPoint)
         switch (n) {
-            case 1:  FASTLLM_INT4G_WARP_LAUNCH(1, 0);  return;
-            case 2:  FASTLLM_INT4G_WARP_LAUNCH(2, 0);  return;
-            case 3:  FASTLLM_INT4G_WARP_LAUNCH(3, 0);  return;
-            case 4:  FASTLLM_INT4G_WARP_LAUNCH(4, 0);  return;
-            case 5:  FASTLLM_INT4G_WARP_LAUNCH(5, 0);  return;
-            case 6:  FASTLLM_INT4G_WARP_LAUNCH(6, 0);  return;
-            case 7:  FASTLLM_INT4G_WARP_LAUNCH(7, 0);  return;
-            case 8:  FASTLLM_INT4G_WARP_LAUNCH(8, 0);  return;
+            case 1:  WEAVEINFER_INT4G_WARP_LAUNCH(1, 0);  return;
+            case 2:  WEAVEINFER_INT4G_WARP_LAUNCH(2, 0);  return;
+            case 3:  WEAVEINFER_INT4G_WARP_LAUNCH(3, 0);  return;
+            case 4:  WEAVEINFER_INT4G_WARP_LAUNCH(4, 0);  return;
+            case 5:  WEAVEINFER_INT4G_WARP_LAUNCH(5, 0);  return;
+            case 6:  WEAVEINFER_INT4G_WARP_LAUNCH(6, 0);  return;
+            case 7:  WEAVEINFER_INT4G_WARP_LAUNCH(7, 0);  return;
+            case 8:  WEAVEINFER_INT4G_WARP_LAUNCH(8, 0);  return;
             default: break;
         }
         int i = 0;
-        for (; i + 7 < n; i += 8) FASTLLM_INT4G_WARP_LAUNCH(8, i);
-        for (; i + 3 < n; i += 4) FASTLLM_INT4G_WARP_LAUNCH(4, i);
-        for (; i + 1 < n; i += 2) FASTLLM_INT4G_WARP_LAUNCH(2, i);
-        for (; i < n; i++)        FASTLLM_INT4G_WARP_LAUNCH(1, i);
-#undef FASTLLM_INT4G_WARP_LAUNCH
+        for (; i + 7 < n; i += 8) WEAVEINFER_INT4G_WARP_LAUNCH(8, i);
+        for (; i + 3 < n; i += 4) WEAVEINFER_INT4G_WARP_LAUNCH(4, i);
+        for (; i + 1 < n; i += 2) WEAVEINFER_INT4G_WARP_LAUNCH(2, i);
+        for (; i < n; i++)        WEAVEINFER_INT4G_WARP_LAUNCH(1, i);
+#undef WEAVEINFER_INT4G_WARP_LAUNCH
         return;
     }
 
@@ -891,7 +891,7 @@ static bool FastllmCudaInt4GroupMarlinEnabled(int n, int m, int k, int groupCnt)
 #endif
 }
 
-static void FastllmBuildMarlinPermutedScalesAndZeros(const fastllm::Data &weight,
+static void FastllmBuildMarlinPermutedScalesAndZeros(const weaveinfer::Data &weight,
                                                       std::vector<half> &scales,
                                                       std::vector<uint32_t> &zeros,
                                                       int m, int k) {
@@ -951,7 +951,7 @@ static void FastllmBuildMarlinPermutedScalesAndZeros(const fastllm::Data &weight
     }
 }
 
-static bool FastllmCudaInt4GroupEnsureMarlinOnDevice(fastllm::Data &weight, int m, int k) {
+static bool FastllmCudaInt4GroupEnsureMarlinOnDevice(weaveinfer::Data &weight, int m, int k) {
     if (FastllmCudaInt4GroupHasMarlinOnDevice(weight)) {
         return true;
     }
@@ -1015,7 +1015,7 @@ static bool FastllmCudaInt4GroupEnsureMarlinOnDevice(fastllm::Data &weight, int 
     return true;
 }
 
-static half *FastllmCudaInt4GroupEnsureHalfBiasDataOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static half *FastllmCudaInt4GroupEnsureHalfBiasDataOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if ((int)weight.extraCudaHalfData.size() <= INT4GROUP_HALF_BIAS_IDX) {
         weight.extraCudaHalfData.resize(INT4GROUP_HALF_BIAS_IDX + 1, nullptr);
     }
@@ -1038,7 +1038,7 @@ static half *FastllmCudaInt4GroupEnsureHalfBiasDataOnDevice(fastllm::Data &weigh
     return (half*)weight.extraCudaHalfData[INT4GROUP_HALF_BIAS_IDX];
 }
 
-static void FastllmCudaInt4GroupEnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4GroupEnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     FastllmCudaInt4GroupEnsureScalesMinsAndBiasOnDevice(weight, bias, k);
     if ((int)weight.extraCudaHalfData.size() <= INT4GROUP_HALF_BIAS_IDX) {
         weight.extraCudaHalfData.resize(INT4GROUP_HALF_BIAS_IDX + 1, nullptr);
@@ -1083,7 +1083,7 @@ namespace {
         int downGroupCnt = 0;
     };
 
-    static bool PrepareInt4GroupMoeBatch1Table(fastllm::Data **weights,
+    static bool PrepareInt4GroupMoeBatch1Table(weaveinfer::Data **weights,
                                                 int weightsBatch,
                                                 Int4GroupMoeBatch1Table &table) {
         if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) != 0 ||
@@ -1093,10 +1093,10 @@ namespace {
         }
 
         const int expertCount = weightsBatch / 2 - 1;
-        fastllm::Data &firstGateup = *weights[2];
-        fastllm::Data &firstDown = *weights[3];
-        if (firstGateup.dataType != fastllm::DataType::INT4_GROUP ||
-            firstDown.dataType != fastllm::DataType::INT4_GROUP ||
+        weaveinfer::Data &firstGateup = *weights[2];
+        weaveinfer::Data &firstDown = *weights[3];
+        if (firstGateup.dataType != weaveinfer::DataType::INT4_GROUP ||
+            firstDown.dataType != weaveinfer::DataType::INT4_GROUP ||
             firstGateup.dims.size() != 2 || firstDown.dims.size() != 2 ||
             (firstGateup.dims[0] & 1) != 0) {
             return false;
@@ -1124,11 +1124,11 @@ namespace {
                                   firstDown.zeros.size() == downPerExpert;
 
         for (int expert = 0; expert < expertCount; expert++) {
-            fastllm::Data *gateup = weights[(expert + 1) * 2];
-            fastllm::Data *down = weights[(expert + 1) * 2 + 1];
+            weaveinfer::Data *gateup = weights[(expert + 1) * 2];
+            weaveinfer::Data *down = weights[(expert + 1) * 2 + 1];
             if (gateup == nullptr || down == nullptr ||
-                gateup->dataType != fastllm::DataType::INT4_GROUP ||
-                down->dataType != fastllm::DataType::INT4_GROUP ||
+                gateup->dataType != weaveinfer::DataType::INT4_GROUP ||
+                down->dataType != weaveinfer::DataType::INT4_GROUP ||
                 gateup->dims != firstGateup.dims || down->dims != firstDown.dims ||
                 gateup->group != gateupGroup || gateup->groupCnt != gateupGroupCnt ||
                 down->group != downGroup || down->groupCnt != downGroupCnt ||
@@ -1184,9 +1184,9 @@ namespace {
             };
             if (packedZerosValid) {
                 for (int expert = 0; expert < expertCount; expert++) {
-                    const fastllm::Data &gateup =
+                    const weaveinfer::Data &gateup =
                         *weights[(expert + 1) * 2];
-                    const fastllm::Data &down =
+                    const weaveinfer::Data &down =
                         *weights[(expert + 1) * 2 + 1];
                     for (size_t i = 0; i < gateupPerExpert; i++) {
                         size_t index =
@@ -1216,8 +1216,8 @@ namespace {
                     gateupCount + downCount :
                     gateupCount * 2 + downCount * 2);
             for (int expert = 0; expert < expertCount; expert++) {
-                const fastllm::Data &gateup = *weights[(expert + 1) * 2];
-                const fastllm::Data &down =
+                const weaveinfer::Data &gateup = *weights[(expert + 1) * 2];
+                const weaveinfer::Data &down =
                     *weights[(expert + 1) * 2 + 1];
                 for (size_t i = 0; i < gateupPerExpert; i++) {
                     size_t index =
@@ -1699,10 +1699,10 @@ namespace {
 }
 
 bool FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
-        const fastllm::Data &input,
-        fastllm::Data &scratch,
-        fastllm::Data &output,
-        fastllm::Data **weights,
+        const weaveinfer::Data &input,
+        weaveinfer::Data &scratch,
+        weaveinfer::Data &output,
+        weaveinfer::Data **weights,
         int weightsBatch,
         const int32_t *indices,
         const float *scores,
@@ -1711,8 +1711,8 @@ bool FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
         input.dims.size() != 2 || input.dims[0] != batch ||
         input.cudaData == nullptr || output.cudaData == nullptr ||
         indices == nullptr || scores == nullptr ||
@@ -1727,8 +1727,8 @@ bool FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
         return false;
     }
 
-    scratch.dataType = fastllm::DataType::FLOAT16;
-    scratch.dataDevice = fastllm::DataDevice::CUDA;
+    scratch.dataType = weaveinfer::DataType::FLOAT16;
+    scratch.dataDevice = weaveinfer::DataDevice::CUDA;
     scratch.dataDeviceIds = input.dataDeviceIds;
     scratch.Resize({batch * topk, table.inter});
     scratch.Allocate(false);
@@ -1794,10 +1794,10 @@ bool FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
 #endif
 }
 
-bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const fastllm::Data &input,
-                                                   fastllm::Data &scratch,
-                                                   fastllm::Data &output,
-                                                   fastllm::Data **weights,
+bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const weaveinfer::Data &input,
+                                                   weaveinfer::Data &scratch,
+                                                   weaveinfer::Data &output,
+                                                   weaveinfer::Data **weights,
                                                    int weightsBatch,
                                                    const int32_t *indices,
                                                    const float *scores,
@@ -1805,8 +1805,8 @@ bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const fastllm::Data &input,
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
         input.dims.size() != 2 || input.dims[0] != 1 ||
         input.cudaData == nullptr || output.cudaData == nullptr ||
         indices == nullptr || scores == nullptr ||
@@ -1820,8 +1820,8 @@ bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const fastllm::Data &input,
         return false;
     }
 
-    scratch.dataType = fastllm::DataType::FLOAT16;
-    scratch.dataDevice = fastllm::DataDevice::CUDA;
+    scratch.dataType = weaveinfer::DataType::FLOAT16;
+    scratch.dataDevice = weaveinfer::DataDevice::CUDA;
     scratch.dataDeviceIds = input.dataDeviceIds;
     scratch.Resize({topk, table.inter});
     scratch.Allocate(false);
@@ -1916,7 +1916,7 @@ bool FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(const fastllm::Data &input,
 #endif
 }
 
-bool FastllmCudaHalfMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatInt4Group(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     int group = weight.group, groupCnt = weight.groupCnt;
     const bool useZeroPoint = weight.zeros.size() == (size_t)k * group;
     // Individual routed-expert tensors are consumed by the batch-1 fused MoE
@@ -1943,7 +1943,7 @@ bool FastllmCudaHalfMatMulFloatInt4Group(const fastllm::Data &input, fastllm::Da
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
 
     if (useSm70Awq) {
-        bool ok = fastllm::awq_sm70::Gemm(g_sm70AwqHandles[&weight], cudaInput, cudaOutput, n, 0);
+        bool ok = weaveinfer::awq_sm70::Gemm(g_sm70AwqHandles[&weight], cudaInput, cudaOutput, n, 0);
         if (!ok) {
             printf("Error: INT4_GROUP SM70 AWQ GEMM failed.\n");
             throw("int4group sm70 awq gemm error");
@@ -2327,7 +2327,7 @@ void LaunchFastllmGemmFp16Int4Group128(half *input, uint8_t *weight, half *outpu
     }
 }
 
-static void FastllmCudaInt4Group128EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4Group128EnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.extraCudaHalfData.size() == 0) {
         half *cudaBiasData;
         cudaError_t state = cudaMalloc(&cudaBiasData, k * sizeof(half));
@@ -2346,7 +2346,7 @@ static void FastllmCudaInt4Group128EnsureHalfBiasOnDevice(fastllm::Data &weight,
     }
 }
 
-bool FastllmCudaHalfMatMulFloatInt4Group128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatInt4Group128(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt4Group128EnsureHalfBiasOnDevice(weight, bias, k);
 
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half*)weight.extraCudaHalfData[0];
@@ -2663,7 +2663,7 @@ static void LaunchFastllmGemmInt4Group32Compact(
         int n, int m, int k) {
     constexpr int warps = 8;
     const int grid = (k + warps - 1) / warps;
-#define FASTLLM_LAUNCH_INT4G32(PART, OFFSET) \
+#define WEAVEINFER_LAUNCH_INT4G32(PART, OFFSET) \
     if (m % 128 == 0) { \
         FastllmGemvInt4Group32CompactKernel<T, warps, PART, true> \
             <<<grid, warps * 32, 0, cudaStreamPerThread>>>( \
@@ -2677,26 +2677,26 @@ static void LaunchFastllmGemmInt4Group32Compact(
     }
     int offset = 0;
     for (; offset + 7 < n; offset += 8) {
-        FASTLLM_LAUNCH_INT4G32(8, offset);
+        WEAVEINFER_LAUNCH_INT4G32(8, offset);
     }
     if (offset + 3 < n) {
-        FASTLLM_LAUNCH_INT4G32(4, offset);
+        WEAVEINFER_LAUNCH_INT4G32(4, offset);
         offset += 4;
     }
     if (offset + 1 < n) {
-        FASTLLM_LAUNCH_INT4G32(2, offset);
+        WEAVEINFER_LAUNCH_INT4G32(2, offset);
         offset += 2;
     }
     if (offset < n) {
-        FASTLLM_LAUNCH_INT4G32(1, offset);
+        WEAVEINFER_LAUNCH_INT4G32(1, offset);
     }
-#undef FASTLLM_LAUNCH_INT4G32
+#undef WEAVEINFER_LAUNCH_INT4G32
 }
 
 template <typename T>
 static bool FastllmCudaMatMulInt4Group32CompactBase(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k, cudaDataType_t cudaType,
         cudaDataType_t computeType) {
     if (m <= 0 || m % 32 != 0 || weight.cudaData == nullptr) {
@@ -2734,8 +2734,8 @@ static bool FastllmCudaMatMulInt4Group32CompactBase(
             const size_t bytesPerRow = (size_t)m * sizeof(half);
             const int rowsPerChunk = (int)std::min<size_t>(
                 (size_t)k, std::max<size_t>(1, scratchBytes / bytesPerRow));
-            const size_t compactRowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::INT4_GROUP32, 1, m);
+            const size_t compactRowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::INT4_GROUP32, 1, m);
             auto handle = getFastllmCublasHandle();
             cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
             for (int row = 0; row < k; row += rowsPerChunk) {
@@ -2798,8 +2798,8 @@ static bool FastllmCudaMatMulInt4Group32CompactBase(
             const size_t bytesPerRow = (size_t)m * sizeof(T);
             const int rowsPerChunk = (int)std::min<size_t>(
                 (size_t)k, std::max<size_t>(1, scratchBytes / bytesPerRow));
-            const size_t compactRowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::INT4_GROUP32, 1, m);
+            const size_t compactRowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::INT4_GROUP32, 1, m);
             auto handle = getFastllmCublasHandle();
             cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
             for (int row = 0; row < k; row += rowsPerChunk) {
@@ -2845,24 +2845,24 @@ static bool FastllmCudaMatMulInt4Group32CompactBase(
 }
 
 bool FastllmCudaHalfMatMulFloatInt4Group32(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
     return FastllmCudaMatMulInt4Group32CompactBase<half>(
         input, weight, bias, output, n, m, k, CUDA_R_16F, CUDA_R_16F);
 }
 
 bool FastllmCudaBFloat16MatMulInt4Group32(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
     return FastllmCudaMatMulInt4Group32CompactBase<__nv_bfloat16>(
         input, weight, bias, output, n, m, k, CUDA_R_16BF, CUDA_R_32F);
 }
 
 bool FastllmCudaMatMulFloatInt4Group32(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
     return FastllmCudaMatMulInt4Group32CompactBase<float>(
         input, weight, bias, output, n, m, k, CUDA_R_32F, CUDA_R_32F);

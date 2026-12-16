@@ -2,8 +2,8 @@
 // Created by huangyuyang on 7/1/25.
 //
 
-#ifndef FASTLLM_PANGU_MOE_H
-#define FASTLLM_PANGU_MOE_H
+#ifndef WEAVEINFER_PANGU_MOE_H
+#define WEAVEINFER_PANGU_MOE_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class PanguMOEModel : public basellm {
     public:
         PanguMOEModel (); // 构造函数
@@ -89,4 +89,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_PANGU_MOE_H
+#endif //WEAVEINFER_PANGU_MOE_H

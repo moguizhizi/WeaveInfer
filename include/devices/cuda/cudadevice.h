@@ -2,13 +2,13 @@
 // Created by huangyuyang on 6/14/23.
 //
 
-#ifndef FASTLLM_CUDADEVICE_H
-#define FASTLLM_CUDADEVICE_H
+#ifndef WEAVEINFER_CUDADEVICE_H
+#define WEAVEINFER_CUDADEVICE_H
 
 #include "device.h"
 #include "devices/cpu/kimi_k3_ops.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void DoCudaAttentionReshape(Data &q, Data &v, Data &output);
     void DoCudaAttention(Data &q, Data &k, Data &v, Data &mask, Data &output, int group, float scale, int maskType);
     void DoCudaAttentionBatchReshape(Data **qs, Data **vs, Data **outputs, int batch);
@@ -574,4 +574,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_CUDADEVICE_H
+#endif //WEAVEINFER_CUDADEVICE_H

@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace fastllm_machete {
+namespace weaveinfer_machete {
 namespace {
 
 /** 检查CUDA调用，保留实际错误信息；失败不允许回退到其他后端。 */

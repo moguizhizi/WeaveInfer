@@ -101,7 +101,7 @@ struct Vec {
 using I4 = Vec<int, 4>;
 
 __host__ __device__ constexpr int div_ceil(int a, int b) {
-  return fastllm::div_ceil(a, b);
+  return weaveinfer::div_ceil(a, b);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -2153,7 +2153,7 @@ exec_config_t determine_thread_config(int prob_m, int prob_n, int prob_k,
   // FastLLM only calls this file through FastllmCudaMarlinHalfInt4Gemm:
   // half activations, uint4 weights, AWQ-style zero points, no act-order,
   // group_size 32/128 (group_blocks 2/8), and fp16 reduction.
-  #define FASTLLM_INT4GROUP_CALL_IF_GROUP(GROUP_BLOCKS, N_BLOCKS, K_BLOCKS, NUM_THREADS) \
+  #define WEAVEINFER_INT4GROUP_CALL_IF_GROUP(GROUP_BLOCKS, N_BLOCKS, K_BLOCKS, NUM_THREADS) \
     __CALL_IF(vllm::kU4, 1, N_BLOCKS, K_BLOCKS, false, true, GROUP_BLOCKS,                \
               NUM_THREADS, false)                                                         \
     __CALL_IF(vllm::kU4, 2, N_BLOCKS, K_BLOCKS, false, true, GROUP_BLOCKS,                \
@@ -2163,9 +2163,9 @@ exec_config_t determine_thread_config(int prob_m, int prob_n, int prob_k,
     __CALL_IF(vllm::kU4, 4, N_BLOCKS, K_BLOCKS, false, true, GROUP_BLOCKS,                \
               NUM_THREADS, false)
 
-  #define FASTLLM_INT4GROUP_CALL_IF(N_BLOCKS, K_BLOCKS, NUM_THREADS)              \
-    FASTLLM_INT4GROUP_CALL_IF_GROUP(2, N_BLOCKS, K_BLOCKS, NUM_THREADS)            \
-    FASTLLM_INT4GROUP_CALL_IF_GROUP(8, N_BLOCKS, K_BLOCKS, NUM_THREADS)
+  #define WEAVEINFER_INT4GROUP_CALL_IF(N_BLOCKS, K_BLOCKS, NUM_THREADS)              \
+    WEAVEINFER_INT4GROUP_CALL_IF_GROUP(2, N_BLOCKS, K_BLOCKS, NUM_THREADS)            \
+    WEAVEINFER_INT4GROUP_CALL_IF_GROUP(8, N_BLOCKS, K_BLOCKS, NUM_THREADS)
 
 template <typename scalar_t>
 void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* s,
@@ -2310,10 +2310,10 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* s,
 
     if (false) {
     }
-    FASTLLM_INT4GROUP_CALL_IF(16, 4, 256)
-    FASTLLM_INT4GROUP_CALL_IF(8, 8, 256)
-    FASTLLM_INT4GROUP_CALL_IF(8, 4, 128)
-    FASTLLM_INT4GROUP_CALL_IF(4, 8, 128)
+    WEAVEINFER_INT4GROUP_CALL_IF(16, 4, 256)
+    WEAVEINFER_INT4GROUP_CALL_IF(8, 8, 256)
+    WEAVEINFER_INT4GROUP_CALL_IF(8, 4, 128)
+    WEAVEINFER_INT4GROUP_CALL_IF(4, 8, 128)
     else {
       TORCH_CHECK(false, "Unsupported shapes: MNK = [", prob_m, ", ", prob_n,
                   ", ", prob_k, "]", ", has_act_order = ", has_act_order,
@@ -2329,8 +2329,8 @@ void marlin_mm(const void* A, const void* B, void* C, void* C_tmp, void* s,
   }
 }
 
-#undef FASTLLM_INT4GROUP_CALL_IF
-#undef FASTLLM_INT4GROUP_CALL_IF_GROUP
+#undef WEAVEINFER_INT4GROUP_CALL_IF
+#undef WEAVEINFER_INT4GROUP_CALL_IF_GROUP
 #undef __CALL_IF
 
 }  // namespace marlin

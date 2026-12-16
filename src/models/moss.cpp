@@ -16,7 +16,7 @@
 
 #include <unordered_map>
 
-namespace fastllm {
+namespace weaveinfer {
     extern double GetSpan(std::chrono::system_clock::time_point time1, std::chrono::system_clock::time_point time2);
 
     MOSSModel::MOSSModel() {
@@ -319,7 +319,7 @@ namespace fastllm {
 
     void
     MOSSModel::FillLLMInputs(std::vector<std::vector<float>> &inputTokens, const std::map<std::string, int> &params,
-                             fastllm::Data &inputIds, fastllm::Data &attentionMask, fastllm::Data &positionIds) {
+                             weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask, weaveinfer::Data &positionIds) {
         int index = params.find("index")->second;
         int promptLen = params.find("promptLen")->second;
         inputIds.ToDevice(DataDevice::CPU);

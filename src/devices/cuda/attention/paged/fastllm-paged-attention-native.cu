@@ -80,7 +80,7 @@ static void FastllmCudaPagedCacheGatherContiguous(
 }
 
 static void FastllmCudaPagedCacheGatherToHalf(
-    fastllm::Data *pagedKVCache,
+    weaveinfer::Data *pagedKVCache,
     const std::vector<int32_t> &pageIndices,
     int lastPageLen,
     int pageLen,
@@ -95,13 +95,13 @@ static void FastllmCudaPagedCacheGatherToHalf(
     int32_t *pageIndicesGpu = (int32_t*)FastllmCudaMalloc((size_t)numPages * sizeof(int32_t));
     cudaMemcpy(pageIndicesGpu, pageIndices.data(), (size_t)numPages * sizeof(int32_t), cudaMemcpyHostToDevice);
     uint8_t *pagedBytes = (uint8_t*)pagedKVCache->cudaData;
-    if (pagedKVCache->dataType == fastllm::DataType::FLOAT16) {
+    if (pagedKVCache->dataType == weaveinfer::DataType::FLOAT16) {
         FastllmCudaPagedCacheGatherContiguous<half>(pagedBytes, pageIndicesGpu, numPages, lastPageLen,
                                                     pageLen, numHeads, headDim, kvLen, outData);
-    } else if (pagedKVCache->dataType == fastllm::DataType::BFLOAT16) {
+    } else if (pagedKVCache->dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmCudaPagedCacheGatherContiguous<__nv_bfloat16>(pagedBytes, pageIndicesGpu, numPages, lastPageLen,
                                                              pageLen, numHeads, headDim, kvLen, outData);
-    } else if (pagedKVCache->dataType == fastllm::DataType::FP8_E4M3) {
+    } else if (pagedKVCache->dataType == weaveinfer::DataType::FP8_E4M3) {
         FastllmCudaPagedCacheGatherContiguous<__nv_fp8_e4m3>(pagedBytes, pageIndicesGpu, numPages, lastPageLen,
                                                              pageLen, numHeads, headDim, kvLen, outData);
     } else {
@@ -145,7 +145,7 @@ __global__ void FastllmPagedCacheGatherHeadRangeKernel(
 }
 
 static bool FastllmCudaPagedCacheGatherHeadRangeToHalf(
-    fastllm::Data *pagedKVCache,
+    weaveinfer::Data *pagedKVCache,
     const int32_t *pageIndicesGpu,
     int kvStart,
     int chunkLen,
@@ -161,13 +161,13 @@ static bool FastllmCudaPagedCacheGatherHeadRangeToHalf(
     const int THREAD_PER_BLOCK = 256;
     int numBlocks = (totalElements + THREAD_PER_BLOCK - 1) / THREAD_PER_BLOCK;
     uint8_t *pagedBytes = (uint8_t*)pagedKVCache->cudaData;
-    if (pagedKVCache->dataType == fastllm::DataType::FLOAT16) {
+    if (pagedKVCache->dataType == weaveinfer::DataType::FLOAT16) {
         FastllmPagedCacheGatherHeadRangeKernel<half><<<numBlocks, THREAD_PER_BLOCK>>>(
             pagedBytes, pageIndicesGpu, kvStart, chunkLen, pageLen, numHeads, headDim, kvHead, outData);
-    } else if (pagedKVCache->dataType == fastllm::DataType::BFLOAT16) {
+    } else if (pagedKVCache->dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmPagedCacheGatherHeadRangeKernel<__nv_bfloat16><<<numBlocks, THREAD_PER_BLOCK>>>(
             pagedBytes, pageIndicesGpu, kvStart, chunkLen, pageLen, numHeads, headDim, kvHead, outData);
-    } else if (pagedKVCache->dataType == fastllm::DataType::FP8_E4M3) {
+    } else if (pagedKVCache->dataType == weaveinfer::DataType::FP8_E4M3) {
         FastllmPagedCacheGatherHeadRangeKernel<__nv_fp8_e4m3><<<numBlocks, THREAD_PER_BLOCK>>>(
             pagedBytes, pageIndicesGpu, kvStart, chunkLen, pageLen, numHeads, headDim, kvHead, outData);
     } else {
@@ -329,7 +329,7 @@ static size_t FastllmPagedAlignWorkspaceOffset(size_t offset) {
 }
 
 static int FastllmPagedCublasChunkSizeFromEnv(int fallback) {
-    const char *env = std::getenv("FASTLLM_PAGED_CUBLAS_CHUNK");
+    const char *env = std::getenv("WEAVEINFER_PAGED_CUBLAS_CHUNK");
     if (env == nullptr || env[0] == '\0') {
         return fallback;
     }
@@ -342,7 +342,7 @@ static int FastllmPagedCublasChunkSizeFromEnv(int fallback) {
 
 static bool FastllmCudaPagedAttentionNativeChunkedCublasRaw(
     void *qData,
-    fastllm::DataType qType,
+    weaveinfer::DataType qType,
     int H,
     int qoLen,
     int qDim,
@@ -351,13 +351,13 @@ static bool FastllmCudaPagedAttentionNativeChunkedCublasRaw(
     const std::vector<int32_t> &pageIndices,
     const int32_t *pageIndicesGpuIn,
     int lastPageLen,
-    fastllm::Data *pagedKVCacheK,
-    fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data *pagedKVCacheK,
+    weaveinfer::Data *pagedKVCacheV,
     int pageLen,
     int numKvHeads,
     int headDim,
     void *outData,
-    fastllm::DataType outType,
+    weaveinfer::DataType outType,
     int outHeadStride,
     int outTokenStride,
     int group,
@@ -365,10 +365,10 @@ static bool FastllmCudaPagedAttentionNativeChunkedCublasRaw(
     if (qData == nullptr || outData == nullptr) {
         return false;
     }
-    bool qIsHalf = qType == fastllm::DataType::FLOAT16;
-    bool qIsBf16 = qType == fastllm::DataType::BFLOAT16;
-    bool outIsHalf = outType == fastllm::DataType::FLOAT16;
-    bool outIsBf16 = outType == fastllm::DataType::BFLOAT16;
+    bool qIsHalf = qType == weaveinfer::DataType::FLOAT16;
+    bool qIsBf16 = qType == weaveinfer::DataType::BFLOAT16;
+    bool outIsHalf = outType == weaveinfer::DataType::FLOAT16;
+    bool outIsBf16 = outType == weaveinfer::DataType::BFLOAT16;
     if ((!qIsHalf && !qIsBf16) || (!outIsHalf && !outIsBf16)) {
         printf("FastllmCudaPagedAttentionNativeChunkedCublas: unsupported q/out dataType=%d/%d\n",
                (int)qType, (int)outType);
@@ -571,19 +571,19 @@ static bool FastllmCudaPagedAttentionNativeChunkedCublasRaw(
 }
 
 static bool FastllmCudaHalfPagedAttentionNative(
-    fastllm::Data &q,
+    weaveinfer::Data &q,
     const std::vector<int32_t> &pageIndices,
     int lastPageLen,
-    fastllm::Data *pagedKVCacheK,
-    fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data *pagedKVCacheK,
+    weaveinfer::Data *pagedKVCacheV,
     int pageLen,
     int numKvHeads,
     int headDim,
-    fastllm::Data &output,
+    weaveinfer::Data &output,
     int group,
     float scale,
     bool permuteOutput = true) {
-    if (q.dataType != fastllm::DataType::FLOAT16) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16) {
         printf("FastllmCudaHalfPagedAttentionNative: only FLOAT16 query is supported, got %d\n", (int)q.dataType);
         return false;
     }
@@ -603,9 +603,9 @@ static bool FastllmCudaHalfPagedAttentionNative(
     FastllmCudaPagedCacheGatherToHalf(pagedKVCacheK, pageIndices, lastPageLen, pageLen, numKvHeads, headDim, kvLen, kContig);
     FastllmCudaPagedCacheGatherToHalf(pagedKVCacheV, pageIndices, lastPageLen, pageLen, numKvHeads, headDim, kvLen, vContig);
 
-    fastllm::Data kData, vData, emptyMask;
-    kData.dataType = fastllm::DataType::FLOAT16;
-    kData.dataDevice = fastllm::DataDevice::CUDA;
+    weaveinfer::Data kData, vData, emptyMask;
+    kData.dataType = weaveinfer::DataType::FLOAT16;
+    kData.dataDevice = weaveinfer::DataDevice::CUDA;
     // 使用 Resize 正确填充 strides，否则 Data::Count 会越界访问 strides。
     kData.Resize({numKvHeads, kvLen, headDim});
     kData.cudaData = kContig;
@@ -632,18 +632,18 @@ static bool FastllmCudaHalfPagedAttentionNative(
 }
 
 bool FastllmCudaHalfPagedAttentionFastllmFallback(
-    fastllm::Data &q,
-    fastllm::Data &k,
-    fastllm::Data &v,
-    fastllm::Data &output,
+    weaveinfer::Data &q,
+    weaveinfer::Data &k,
+    weaveinfer::Data &v,
+    weaveinfer::Data &output,
     int group,
     float scale) {
     if (!k.isPagedKVCache || !v.isPagedKVCache) {
         printf("FastllmCudaHalfPagedAttentionFastllmFallback: k/v must be paged KV cache.\n");
         exit(0);
     }
-    fastllm::Data *pagedKVCacheK = k.pagedKVCacheData;
-    fastllm::Data *pagedKVCacheV = v.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheK = k.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheV = v.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("FastllmCudaHalfPagedAttentionFastllmFallback: pagedKVCacheData is nullptr.\n");
         exit(0);
@@ -688,13 +688,13 @@ __device__ __forceinline__ size_t FastllmPagedKvTokenBase(
 }
 
 static bool FastllmPagedUseGqaDecode() {
-    const char *env = std::getenv("FASTLLM_PAGED_GQA_DECODE");
+    const char *env = std::getenv("WEAVEINFER_PAGED_GQA_DECODE");
     return env == nullptr || env[0] != '0';
 }
 
 // 微基准 / 对照：强制走非 split 的 BatchKernel（与部分 CUDA graph 捕获路径一致）。
 static bool FastllmPagedForceNoSplit() {
-    const char *env = std::getenv("FASTLLM_PAGED_NO_SPLIT");
+    const char *env = std::getenv("WEAVEINFER_PAGED_NO_SPLIT");
     return env != nullptr && env[0] == '1';
 }
 
@@ -909,21 +909,21 @@ __global__ void FastllmPagedAttentionBatchKernel(
 template <typename QType, int DIMS_PER_LANE>
 static bool FastllmPagedAttentionBatchKernelDispatchKV(
     dim3 grid, dim3 block, QType *qd, QType *od,
-    fastllm::Data *pagedKVCacheK, fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data *pagedKVCacheK, weaveinfer::Data *pagedKVCacheV,
     int32_t *qSizesData, int32_t *pageSizesData, int32_t *pageIndexsData, int32_t *lastPageLensData,
     int H, int group, int numKvHeads, int headDim, int pageLen,
     int q_stride_h, int q_stride_n, float scale) {
-    if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+    if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
         FastllmPagedAttentionBatchKernel<QType, __nv_fp8_e4m3, DIMS_PER_LANE><<<grid, block>>>(
             qd, (__nv_fp8_e4m3*)pagedKVCacheK->cudaData, (__nv_fp8_e4m3*)pagedKVCacheV->cudaData, od,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
             H, group, numKvHeads, headDim, pageLen, q_stride_h, q_stride_n, scale);
-    } else if (pagedKVCacheK->dataType == fastllm::DataType::BFLOAT16) {
+    } else if (pagedKVCacheK->dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmPagedAttentionBatchKernel<QType, __nv_bfloat16, DIMS_PER_LANE><<<grid, block>>>(
             qd, (__nv_bfloat16*)pagedKVCacheK->cudaData, (__nv_bfloat16*)pagedKVCacheV->cudaData, od,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
             H, group, numKvHeads, headDim, pageLen, q_stride_h, q_stride_n, scale);
-    } else if (pagedKVCacheK->dataType == fastllm::DataType::FLOAT16) {
+    } else if (pagedKVCacheK->dataType == weaveinfer::DataType::FLOAT16) {
         FastllmPagedAttentionBatchKernel<QType, half, DIMS_PER_LANE><<<grid, block>>>(
             qd, (half*)pagedKVCacheK->cudaData, (half*)pagedKVCacheV->cudaData, od,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -938,8 +938,8 @@ static bool FastllmPagedAttentionBatchKernelDispatchKV(
 
 template <typename QType>
 static bool FastllmCudaPagedAttentionBatchKernelLaunch(
-    fastllm::Data &q, fastllm::Data &output,
-    fastllm::Data *pagedKVCacheK, fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data &q, weaveinfer::Data &output,
+    weaveinfer::Data *pagedKVCacheK, weaveinfer::Data *pagedKVCacheV,
     int32_t *qSizesData, int32_t *pageSizesData, int32_t *pageIndexsData, int32_t *lastPageLensData,
     uint32_t batch_size, int H, int group, int numKvHeads, int headDim, int pageLen,
     int q_stride_h, int q_stride_n, float scale) {
@@ -973,17 +973,17 @@ static bool FastllmCudaPagedAttentionBatchKernelLaunch(
 // 部分结果写入进程级持久 scratch（首次在非捕获的 warmup 前向中分配，之后固定地址复用），
 // 因此整条路径对 CUDA graph 捕获 / 重放安全。
 
-static const int FASTLLM_PAGED_MAX_SPLITS = 128;
-static const int FASTLLM_PAGED_SPLIT_TARGET_BLOCKS = 1024;   // per-head split 期望并发 block 数
-static const int FASTLLM_PAGED_SPLIT_TARGET_BLOCKS_GQA = 384; // GQA：在 SM 占用与 combine 开销间折中（batch=1 时 S≈48）
+static const int WEAVEINFER_PAGED_MAX_SPLITS = 128;
+static const int WEAVEINFER_PAGED_SPLIT_TARGET_BLOCKS = 1024;   // per-head split 期望并发 block 数
+static const int WEAVEINFER_PAGED_SPLIT_TARGET_BLOCKS_GQA = 384; // GQA：在 SM 占用与 combine 开销间折中（batch=1 时 S≈48）
 
 static int FastllmPagedSplitTargetBlocks(bool gqa) {
-    const char *env = std::getenv("FASTLLM_PAGED_SPLIT_TARGET");
+    const char *env = std::getenv("WEAVEINFER_PAGED_SPLIT_TARGET");
     if (env != nullptr && env[0] != '\0') {
         int t = atoi(env);
         return t < 32 ? 32 : (t > 4096 ? 4096 : t);
     }
-    return gqa ? FASTLLM_PAGED_SPLIT_TARGET_BLOCKS_GQA : FASTLLM_PAGED_SPLIT_TARGET_BLOCKS;
+    return gqa ? WEAVEINFER_PAGED_SPLIT_TARGET_BLOCKS_GQA : WEAVEINFER_PAGED_SPLIT_TARGET_BLOCKS;
 }
 
 // 根据 batch 与并行 head 数选择切分段数（host 端确定，CUDA graph 捕获与重放一致）。
@@ -997,8 +997,8 @@ static int FastllmChoosePagedSplits(uint32_t batch_size, int parallelHeads, bool
     if (s < 1) {
         s = 1;
     }
-    if (s > FASTLLM_PAGED_MAX_SPLITS) {
-        s = FASTLLM_PAGED_MAX_SPLITS;
+    if (s > WEAVEINFER_PAGED_MAX_SPLITS) {
+        s = WEAVEINFER_PAGED_MAX_SPLITS;
     }
     return s;
 }
@@ -1022,8 +1022,8 @@ static float *FastllmGetPagedSplitScratch(int device, int H, int maxBatch, int h
     //   - S 受 MAX_SPLITS 限制（bh 很小）时 ≈ MAX_SPLITS*H；
     //   - bh*ceil(TARGET/bh) 的峰值可接近 2*TARGET。
     // 覆盖 GQA decode：S 可达 MAX_SPLITS，槽位按 batch*H*S 计。
-    size_t worstSlots = (size_t)maxBatch * H * FASTLLM_PAGED_MAX_SPLITS;
-    worstSlots = std::max(worstSlots, (size_t)2 * FASTLLM_PAGED_SPLIT_TARGET_BLOCKS);
+    size_t worstSlots = (size_t)maxBatch * H * WEAVEINFER_PAGED_MAX_SPLITS;
+    worstSlots = std::max(worstSlots, (size_t)2 * WEAVEINFER_PAGED_SPLIT_TARGET_BLOCKS);
     if (entry.ptr != nullptr && entry.slots >= worstSlots) {
         capacitySlots = entry.slots;
         return entry.ptr;
@@ -1282,10 +1282,10 @@ __device__ __forceinline__ void FastllmPagedGqaAttnKvRange(
 // 单 SM 在途访存请求不足以掩盖 HBM 延迟（实测带宽仅 ~31% 峰值）。用 __launch_bounds__ 强约束寄存器，
 // 把每 SM 驻留 block 数提到 5（48 寄存器/线程、无 spill，受 18.7KB 共享内存约束 96KB/18.7KB≈5），
 // 占用率 25% -> 62.5%，显著提升访存级并行与有效带宽（实测 split kernel 196us -> 176us，整体 attn 9.8ms -> ~7.5ms）。
-#define FASTLLM_PAGED_GQA_MIN_BLOCKS_PER_SM 5
+#define WEAVEINFER_PAGED_GQA_MIN_BLOCKS_PER_SM 5
 // 通过把切分段数 S 按 numKvHeads 选取，保持足够 SM 并行且控制 combine 段数。GROUP_MAX 为编译期上界。
 template <typename QType, typename KVType, int GROUP_MAX>
-__global__ void __launch_bounds__(256, FASTLLM_PAGED_GQA_MIN_BLOCKS_PER_SM)
+__global__ void __launch_bounds__(256, WEAVEINFER_PAGED_GQA_MIN_BLOCKS_PER_SM)
 FastllmPagedAttentionSplitGQAKernel(
     const QType *qd,
     const KVType *pagedK,
@@ -1412,7 +1412,7 @@ FastllmPagedAttentionSplitGQAKernel(
 // 解码 GQA 非 split：grid = (batch, numKvHeads)，一次扫完整 KV，无 scratch/combine。
 // 同样用 __launch_bounds__ 提高 V100 占用率（短上下文 decode 走此路径）。
 template <typename QType, typename KVType, int GROUP_MAX>
-__global__ void __launch_bounds__(256, FASTLLM_PAGED_GQA_MIN_BLOCKS_PER_SM)
+__global__ void __launch_bounds__(256, WEAVEINFER_PAGED_GQA_MIN_BLOCKS_PER_SM)
 FastllmPagedAttentionBatchGQAKernel(
     const QType *qd,
     const KVType *pagedK,
@@ -1530,8 +1530,8 @@ __global__ void FastllmPagedAttentionCombineKernel(
     int headDimPlus = headDim + 2;
     const float *base = scratch + ((size_t)(b * H + h) * S) * headDimPlus;
 
-    __shared__ float sMs[FASTLLM_PAGED_MAX_SPLITS];
-    __shared__ float sLs[FASTLLM_PAGED_MAX_SPLITS];
+    __shared__ float sMs[WEAVEINFER_PAGED_MAX_SPLITS];
+    __shared__ float sLs[WEAVEINFER_PAGED_MAX_SPLITS];
     for (int s = tid; s < S; s += blockDim.x) {
         sMs[s] = base[(size_t)s * headDimPlus + headDim];
         sLs[s] = base[(size_t)s * headDimPlus + headDim + 1];
@@ -1570,8 +1570,8 @@ __global__ void FastllmPagedAttentionCombineGQAKernel(
     int token = qSizes[b];
     int headDimPlus = headDim + 2;
 
-    __shared__ float sMs[FASTLLM_PAGED_MAX_SPLITS];
-    __shared__ float sLs[FASTLLM_PAGED_MAX_SPLITS];
+    __shared__ float sMs[WEAVEINFER_PAGED_MAX_SPLITS];
+    __shared__ float sLs[WEAVEINFER_PAGED_MAX_SPLITS];
 
     for (int g = 0; g < group; g++) {
         int h = kvh * group + g;
@@ -1605,8 +1605,8 @@ __global__ void FastllmPagedAttentionCombineGQAKernel(
 
 template <typename QType>
 static void FastllmCudaPagedAttentionBatchGqaLaunch(
-    fastllm::Data &q, fastllm::Data &output,
-    fastllm::Data *pagedKVCacheK, fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data &q, weaveinfer::Data &output,
+    weaveinfer::Data *pagedKVCacheK, weaveinfer::Data *pagedKVCacheV,
     int32_t *qSizesData, int32_t *pageSizesData, int32_t *pageIndexsData, int32_t *lastPageLensData,
     uint32_t batch_size, int H, int group, int numKvHeads, int headDim, int pageLen,
     int q_stride_h, int q_stride_n, float scale) {
@@ -1615,7 +1615,7 @@ static void FastllmCudaPagedAttentionBatchGqaLaunch(
     dim3 block(kBlockThreads, 1, 1);
     QType *qd = (QType*)q.cudaData;
     QType *od = (QType*)output.cudaData;
-    if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+    if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
         if (group == 2) {
             FastllmPagedAttentionBatchGQAKernel<QType, __nv_fp8_e4m3, 2><<<grid, block>>>(
                 qd, (__nv_fp8_e4m3*)pagedKVCacheK->cudaData, (__nv_fp8_e4m3*)pagedKVCacheV->cudaData, od,
@@ -1632,7 +1632,7 @@ static void FastllmCudaPagedAttentionBatchGqaLaunch(
                 qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
                 H, group, numKvHeads, headDim, pageLen, q_stride_h, q_stride_n, scale);
         }
-    } else if (pagedKVCacheK->dataType == fastllm::DataType::BFLOAT16) {
+    } else if (pagedKVCacheK->dataType == weaveinfer::DataType::BFLOAT16) {
         if (group == 2) {
             FastllmPagedAttentionBatchGQAKernel<QType, __nv_bfloat16, 2><<<grid, block>>>(
                 qd, (__nv_bfloat16*)pagedKVCacheK->cudaData, (__nv_bfloat16*)pagedKVCacheV->cudaData, od,
@@ -1694,16 +1694,16 @@ static void FastllmCudaPagedAttentionSplitLaunchGqa(
 template <typename QType, int DIMS_PER_LANE>
 static void FastllmPagedAttentionSplitKernelDispatchKV(
     dim3 grid1, dim3 block1, QType *qd, float *scratch,
-    fastllm::Data *pagedKVCacheK, fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data *pagedKVCacheK, weaveinfer::Data *pagedKVCacheV,
     int32_t *qSizesData, int32_t *pageSizesData, int32_t *pageIndexsData, int32_t *lastPageLensData,
     int H, int group, int numKvHeads, int headDim, int pageLen,
     int q_stride_h, int q_stride_n, float scale, int S) {
-    if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+    if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
         FastllmPagedAttentionSplitKernel<QType, __nv_fp8_e4m3, DIMS_PER_LANE><<<grid1, block1>>>(
             qd, (__nv_fp8_e4m3*)pagedKVCacheK->cudaData, (__nv_fp8_e4m3*)pagedKVCacheV->cudaData, scratch,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
             H, group, numKvHeads, headDim, pageLen, q_stride_h, q_stride_n, scale, S);
-    } else if (pagedKVCacheK->dataType == fastllm::DataType::BFLOAT16) {
+    } else if (pagedKVCacheK->dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmPagedAttentionSplitKernel<QType, __nv_bfloat16, DIMS_PER_LANE><<<grid1, block1>>>(
             qd, (__nv_bfloat16*)pagedKVCacheK->cudaData, (__nv_bfloat16*)pagedKVCacheV->cudaData, scratch,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -1718,8 +1718,8 @@ static void FastllmPagedAttentionSplitKernelDispatchKV(
 
 template <typename QType>
 static void FastllmCudaPagedAttentionSplitLaunch(
-    fastllm::Data &q, fastllm::Data &output, float *scratch,
-    fastllm::Data *pagedKVCacheK, fastllm::Data *pagedKVCacheV,
+    weaveinfer::Data &q, weaveinfer::Data &output, float *scratch,
+    weaveinfer::Data *pagedKVCacheK, weaveinfer::Data *pagedKVCacheV,
     int32_t *qSizesData, int32_t *pageSizesData, int32_t *pageIndexsData, int32_t *lastPageLensData,
     uint32_t batch_size, int H, int group, int numKvHeads, int headDim, int pageLen,
     int q_stride_h, int q_stride_n, float scale, int S) {
@@ -1730,12 +1730,12 @@ static void FastllmCudaPagedAttentionSplitLaunch(
     const bool useGqa = FastllmPagedUseGqaDecodeFor(group, headDim, H, numKvHeads);
 
     if (useGqa) {
-        if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+        if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedAttentionSplitLaunchGqa<QType, __nv_fp8_e4m3>(
                 qd, (__nv_fp8_e4m3*)pagedKVCacheK->cudaData, (__nv_fp8_e4m3*)pagedKVCacheV->cudaData,
                 scratch, od, qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
                 batch_size, H, group, numKvHeads, headDim, pageLen, q_stride_h, q_stride_n, scale, S, block1);
-        } else if (pagedKVCacheK->dataType == fastllm::DataType::BFLOAT16) {
+        } else if (pagedKVCacheK->dataType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedAttentionSplitLaunchGqa<QType, __nv_bfloat16>(
                 qd, (__nv_bfloat16*)pagedKVCacheK->cudaData, (__nv_bfloat16*)pagedKVCacheV->cudaData,
                 scratch, od, qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -1782,22 +1782,22 @@ static void FastllmCudaPagedAttentionSplitLaunch(
 
 // 使用可捕获 kernel 计算批量分页注意力。读取 device 端元数据，输出 token-major [totalTokens, H, headDim]。
 static bool FastllmCudaHalfPagedAttentionBatchCapturable(
-    fastllm::Data &q,
-    fastllm::Data &kCaches,
-    fastllm::Data &vCaches,
-    fastllm::Data &qSizes,
-    fastllm::Data &pageSizes,
-    fastllm::Data &pageIndexs,
-    fastllm::Data &lastPageLens,
-    fastllm::Data &output,
+    weaveinfer::Data &q,
+    weaveinfer::Data &kCaches,
+    weaveinfer::Data &vCaches,
+    weaveinfer::Data &qSizes,
+    weaveinfer::Data &pageSizes,
+    weaveinfer::Data &pageIndexs,
+    weaveinfer::Data &lastPageLens,
+    weaveinfer::Data &output,
     int group,
     float scale) {
     uint32_t batch_size = qSizes.dims[0] - 1;
     int numKvHeads = kCaches.dims[0];
     int H = group * numKvHeads;
     int q2 = q.dims[2];
-    fastllm::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
-    fastllm::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
     int pageLen = kCaches.pageLen;
     int headDim = pagedKVCacheK->dims[3];
     int totalTokens = q.dims[1];
@@ -1832,7 +1832,7 @@ static bool FastllmCudaHalfPagedAttentionBatchCapturable(
         int S = useGqa ? FastllmChoosePagedSplits(batch_size, numKvHeads, true)
                        : FastllmChoosePagedSplits(batch_size, H, false);
         if (useGqa && S == 1) {
-            if (q.dataType == fastllm::DataType::BFLOAT16) {
+            if (q.dataType == weaveinfer::DataType::BFLOAT16) {
                 FastllmCudaPagedAttentionBatchGqaLaunch<__nv_bfloat16>(
                     q, output, pagedKVCacheK, pagedKVCacheV,
                     qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -1847,7 +1847,7 @@ static bool FastllmCudaHalfPagedAttentionBatchCapturable(
             return true;
         }
         if (scratch != nullptr && capacitySlots >= (size_t)batch_size * H * S && S > 1) {
-            if (q.dataType == fastllm::DataType::BFLOAT16) {
+            if (q.dataType == weaveinfer::DataType::BFLOAT16) {
                 FastllmCudaPagedAttentionSplitLaunch<__nv_bfloat16>(
                     q, output, scratch, pagedKVCacheK, pagedKVCacheV,
                     qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -1865,7 +1865,7 @@ static bool FastllmCudaHalfPagedAttentionBatchCapturable(
     }
 
     bool ok;
-    if (q.dataType == fastllm::DataType::BFLOAT16) {
+    if (q.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = FastllmCudaPagedAttentionBatchKernelLaunch<__nv_bfloat16>(
             q, output, pagedKVCacheK, pagedKVCacheV,
             qSizesData, pageSizesData, pageIndexsData, lastPageLensData,
@@ -1884,14 +1884,14 @@ static bool FastllmCudaHalfPagedAttentionBatchCapturable(
 }
 
 bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
-    fastllm::Data &q,
-    fastllm::Data &kCaches,
-    fastllm::Data &vCaches,
-    fastllm::Data &qSizes,
-    fastllm::Data &pageSizes,
-    fastllm::Data &pageIndexs,
-    fastllm::Data &lastPageLens,
-    fastllm::Data &output,
+    weaveinfer::Data &q,
+    weaveinfer::Data &kCaches,
+    weaveinfer::Data &vCaches,
+    weaveinfer::Data &qSizes,
+    weaveinfer::Data &pageSizes,
+    weaveinfer::Data &pageIndexs,
+    weaveinfer::Data &lastPageLens,
+    weaveinfer::Data &output,
     int group,
     float scale) {
     uint32_t batch_size = qSizes.dims[0] - 1;
@@ -1918,7 +1918,7 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     bool isDecode = (q.dims.size() >= 2 && (int)q.dims[1] == (int)batch_size);
     if ((capturing || isDecode) &&
         kCaches.pagedKVCacheData != nullptr && vCaches.pagedKVCacheData != nullptr &&
-        (q.dataType == fastllm::DataType::FLOAT16 || q.dataType == fastllm::DataType::BFLOAT16)) {
+        (q.dataType == weaveinfer::DataType::FLOAT16 || q.dataType == weaveinfer::DataType::BFLOAT16)) {
         return FastllmCudaHalfPagedAttentionBatchCapturable(
             q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale);
     }
@@ -1942,8 +1942,8 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         printf("FastllmCudaHalfPagedAttentionBatchFastllmFallback: invalid head layout.\n");
         return false;
     }
-    fastllm::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
-    fastllm::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatchFastllmFallback: pagedKVCacheData is nullptr.\n");
         exit(0);
@@ -1951,8 +1951,8 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     int pageLen = kCaches.pageLen;
     int headDim = pagedKVCacheK->dims[3];
 
-    if (q.dataType != fastllm::DataType::FLOAT16 &&
-        !(useChunkedCublasPrefill && q.dataType == fastllm::DataType::BFLOAT16)) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16 &&
+        !(useChunkedCublasPrefill && q.dataType == weaveinfer::DataType::BFLOAT16)) {
         printf("FastllmCudaHalfPagedAttentionBatchFastllmFallback: only FLOAT16 query is supported by the legacy path.\n");
         return false;
     }
@@ -1960,12 +1960,12 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     // 分页元数据（qSizes/pageSizes/pageIndexs/lastPageLens）在 decode 阶段可能只在 GPU 上更新
     // （见 fillLastPageLensOnDevice 等机制），host 端的 cpuIntDatas 可能是过期值。
     // 这里统一从 GPU 拷贝最新值，与 FlashInfer 路径读取的缓冲保持一致。
-    auto loadHostInts = [](fastllm::Data &data, int count, const std::vector<int> &fallbackHost) -> std::vector<int32_t> {
+    auto loadHostInts = [](weaveinfer::Data &data, int count, const std::vector<int> &fallbackHost) -> std::vector<int32_t> {
         std::vector<int32_t> host((size_t)std::max(count, 0));
         if (count <= 0) {
             return host;
         }
-        if (data.dataDevice == fastllm::DataDevice::CUDA && data.cudaData != nullptr) {
+        if (data.dataDevice == weaveinfer::DataDevice::CUDA && data.cudaData != nullptr) {
             FastllmCudaCopyFromDeviceToHost(host.data(), data.cudaData, (size_t)count * sizeof(int32_t));
         } else {
             for (int i = 0; i < count && i < (int)fallbackHost.size(); i++) {
@@ -2003,7 +2003,7 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         }
         int lastPageLen = lastPageLensHost[b];
         const int32_t *pageIndicesGpu = nullptr;
-        if (pageIndexs.dataDevice == fastllm::DataDevice::CUDA && pageIndexs.cudaData != nullptr) {
+        if (pageIndexs.dataDevice == weaveinfer::DataDevice::CUDA && pageIndexs.cudaData != nullptr) {
             pageIndicesGpu = (const int32_t*)pageIndexs.cudaData + page_start;
         }
 
@@ -2011,8 +2011,8 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         if (useChunkedCublasPrefill && !decodeLayout) {
             int qHeadStride = q.strides.size() >= 1 ? (int)q.strides[0] : totalTokens * q2;
             int qTokenStride = q.strides.size() >= 2 ? (int)q.strides[1] : q2;
-            size_t qUnit = q.dataType == fastllm::DataType::BFLOAT16 ? sizeof(__nv_bfloat16) : sizeof(half);
-            size_t outUnit = output.dataType == fastllm::DataType::BFLOAT16 ? sizeof(__nv_bfloat16) : sizeof(half);
+            size_t qUnit = q.dataType == weaveinfer::DataType::BFLOAT16 ? sizeof(__nv_bfloat16) : sizeof(half);
+            size_t outUnit = output.dataType == weaveinfer::DataType::BFLOAT16 ? sizeof(__nv_bfloat16) : sizeof(half);
             void *qBatchBase = (uint8_t*)q.cudaData + (size_t)qo_start * qTokenStride * qUnit;
             void *outBatchBase = (uint8_t*)output.cudaData + (size_t)qo_start * H * q2 * outUnit;
             bool okBatch = FastllmCudaPagedAttentionNativeChunkedCublasRaw(
@@ -2036,9 +2036,9 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         // 底层 FastllmCudaHalfAttention 的 cublas 批量 GEMM 路径假设同一 kv-head 下的 group 个 head
         // 在内存中按 head 跨度=q1*headDim 连续排布，无法处理 prefill 这种 head 跨度=totalTokens*headDim
         // 的跨步视图。因此 prefill 时必须先把该 batch 的 query 收集成连续的 [H, qo_len, headDim]。
-        fastllm::Data qBatch;
-        qBatch.dataType = fastllm::DataType::FLOAT16;
-        qBatch.dataDevice = fastllm::DataDevice::CUDA;
+        weaveinfer::Data qBatch;
+        qBatch.dataType = weaveinfer::DataType::FLOAT16;
+        qBatch.dataDevice = weaveinfer::DataDevice::CUDA;
         qBatch.isFake = true;
         qBatch.Resize({H, qo_len, q2});
         bool qBatchOwned = false;
@@ -2058,9 +2058,9 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         }
 
         // Native 的输出是连续 head-major 写入，这里用一块连续临时缓冲承接，再让 Native 转置为 token-major。
-        fastllm::Data tmpOut;
+        weaveinfer::Data tmpOut;
         tmpOut.dataType = output.dataType;
-        tmpOut.dataDevice = fastllm::DataDevice::CUDA;
+        tmpOut.dataDevice = weaveinfer::DataDevice::CUDA;
         tmpOut.Resize({H, qo_len, q2});
         tmpOut.cudaData = FastllmCudaMalloc((size_t)H * qo_len * q2 * unit);
         tmpOut.isFake = true; // 内存由本函数显式管理

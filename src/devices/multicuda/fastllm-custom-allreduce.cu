@@ -59,7 +59,7 @@ enum class CustomArEnableMode {
 
 CustomArEnableMode CustomArModeFromEnv() {
     static const CustomArEnableMode mode = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE");
+        const char *env = std::getenv("WEAVEINFER_CUDA_CUSTOM_ALLREDUCE");
         if (env == nullptr || env[0] == '\0') {
             return CustomArEnableMode::Auto;
         }
@@ -80,7 +80,7 @@ CustomArEnableMode CustomArModeFromEnv() {
 
 bool CustomArPushEnabledFromEnv() {
     static const bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_CUSTOM_ALLREDUCE_PUSH");
+        const char *env = std::getenv("WEAVEINFER_CUDA_CUSTOM_ALLREDUCE_PUSH");
         if (env == nullptr || env[0] == '\0') {
             return false;
         }
@@ -95,7 +95,7 @@ bool CustomArPushEnabledFromEnv() {
 
 bool CustomArPushPdlEnabledFromEnv() {
     const char *env = std::getenv(
-        "FASTLLM_CUDA_CUSTOM_ALLREDUCE_PUSH_PDL");
+        "WEAVEINFER_CUDA_CUSTOM_ALLREDUCE_PUSH_PDL");
     if (env == nullptr || env[0] == '\0') {
         return true;
     }
@@ -108,7 +108,7 @@ bool CustomArPushPdlEnabledFromEnv() {
 
 int CustomArPushBlocksFromEnv(int availableBlocks) {
     const char *env = std::getenv(
-        "FASTLLM_CUDA_CUSTOM_ALLREDUCE_PUSH_BLOCKS");
+        "WEAVEINFER_CUDA_CUSTOM_ALLREDUCE_PUSH_BLOCKS");
     if (env == nullptr || env[0] == '\0') {
         return availableBlocks;
     }
@@ -124,7 +124,7 @@ int CustomArPushBlocksFromEnv(int availableBlocks) {
 bool CustomArFusedCopyBackEnabledByEnv() {
     static const bool enabled = []() {
         const char *env = std::getenv(
-            "FASTLLM_CUDA_CUSTOM_ALLREDUCE_FUSED_COPYBACK");
+            "WEAVEINFER_CUDA_CUSTOM_ALLREDUCE_FUSED_COPYBACK");
         if (env == nullptr || env[0] == '\0') {
             return true;
         }
@@ -142,7 +142,7 @@ void LogCustomArDisabledOnce() {
     std::call_once(once, []() {
         std::fprintf(stderr,
                      "[Fastllm] graph-safe custom all-reduce is disabled; "
-                     "unset FASTLLM_CUDA_CUSTOM_ALLREDUCE or set it to auto "
+                     "unset WEAVEINFER_CUDA_CUSTOM_ALLREDUCE or set it to auto "
                      "to benchmark the current 2/4/6/8-GPU path, or set it "
                      "to 1 to force-enable.\n");
         std::fflush(stderr);
@@ -993,10 +993,10 @@ uint32_t CustomArPathFor(size_t ranks, size_t bytes, int dataType) {
         : CustomArUseTwoStage(ranks, bytes);
     uint32_t fp16Path = large
         ? kCustomArFp16LargePath : kCustomArFp16SmallPath;
-    if (dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         return fp16Path << 2;
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         return fp16Path << 4;
     }
     return fp16Path;
@@ -1056,11 +1056,11 @@ private:
 };
 
 size_t CustomArTypeBytes(int dataType) {
-    if (dataType == fastllm::DataType::FLOAT16 ||
-        dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16 ||
+        dataType == weaveinfer::DataType::BFLOAT16) {
         return 2;
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         return 4;
     }
     return 0;
@@ -1461,15 +1461,15 @@ bool RunCustomArCandidate(void *data, void *dest, int count,
     void *kernelDest = data == dest && !useTwoStage && !fusedCopyBack
         ? state.inplaceScratch[rank] : dest;
     bool launched = false;
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         launched = LaunchCustomAr(state, rankData,
                                   reinterpret_cast<half *>(kernelDest),
                                   rank, count, fusedCopyBack);
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         launched = LaunchCustomAr(
             state, rankData, reinterpret_cast<__nv_bfloat16 *>(kernelDest),
             rank, count, fusedCopyBack);
-    } else if (dataType == fastllm::DataType::FLOAT32) {
+    } else if (dataType == weaveinfer::DataType::FLOAT32) {
         launched = LaunchCustomAr(state, rankData,
                                   reinterpret_cast<float *>(kernelDest),
                                   rank, count, fusedCopyBack);
@@ -1524,17 +1524,17 @@ bool RunCustomArPairAddCandidate(void *first, void *second, void *dest,
             state, rank, second, count, dataType, secondRankData)) {
         return false;
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         return LaunchCustomArPairAdd(
             state, firstRankData, secondRankData,
             reinterpret_cast<half *>(dest), rank, count);
     }
-    if (dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         return LaunchCustomArPairAdd(
             state, firstRankData, secondRankData,
             reinterpret_cast<__nv_bfloat16 *>(dest), rank, count);
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         return LaunchCustomArPairAdd(
             state, firstRankData, secondRankData,
             reinterpret_cast<float *>(dest), rank, count);
@@ -1569,19 +1569,19 @@ bool RunCustomArAddCandidate(void *data, void *dest, int count,
                                         dataType, rankData)) {
         return false;
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         return LaunchCustomArAdd(
             state, rankData, reinterpret_cast<const half *>(data),
             reinterpret_cast<const half *>(dest),
             reinterpret_cast<half *>(dest), rank, count);
     }
-    if (dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         return LaunchCustomArAdd(
             state, rankData, reinterpret_cast<const __nv_bfloat16 *>(data),
             reinterpret_cast<const __nv_bfloat16 *>(dest),
             reinterpret_cast<__nv_bfloat16 *>(dest), rank, count);
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         return LaunchCustomArAdd(
             state, rankData, reinterpret_cast<const float *>(data),
             reinterpret_cast<const float *>(dest),
@@ -1923,15 +1923,15 @@ bool CheckCustomArCorrectnessTyped(const CustomArState &state,
 bool CheckCustomArCorrectness(const CustomArState &state,
                               CustomArBenchBuffers &buffers,
                               size_t bytes, int dataType) {
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         return CheckCustomArCorrectnessTyped<half>(
             state, buffers, bytes, dataType);
     }
-    if (dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         return CheckCustomArCorrectnessTyped<__nv_bfloat16>(
             state, buffers, bytes, dataType);
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         return CheckCustomArCorrectnessTyped<float>(
             state, buffers, bytes, dataType);
     }
@@ -2075,7 +2075,7 @@ uint32_t AutoTuneCustomAr(CustomArState &state) {
         }
     } scopedNcclForceSync;
 
-    const bool useCudaGraph = fastllm::GetFastllmEnv().cudaGraph;
+    const bool useCudaGraph = weaveinfer::GetWeaveInferEnv().cudaGraph;
     struct PathCase {
         uint32_t bit;
         size_t bytes;
@@ -2085,17 +2085,17 @@ uint32_t AutoTuneCustomAr(CustomArState &state) {
     };
     const PathCase paths[] = {
         {kCustomArFp16SmallPath, kCustomArAutoSmallBytes,
-         (int)fastllm::DataType::FLOAT16, "FP16", "small"},
+         (int)weaveinfer::DataType::FLOAT16, "FP16", "small"},
         {kCustomArFp16LargePath, kCustomArAutoLargeBytes,
-         (int)fastllm::DataType::FLOAT16, "FP16", "large"},
+         (int)weaveinfer::DataType::FLOAT16, "FP16", "large"},
         {kCustomArBf16SmallPath, kCustomArAutoSmallBytes,
-         (int)fastllm::DataType::BFLOAT16, "BF16", "small"},
+         (int)weaveinfer::DataType::BFLOAT16, "BF16", "small"},
         {kCustomArBf16LargePath, kCustomArAutoLargeBytes,
-         (int)fastllm::DataType::BFLOAT16, "BF16", "large"},
+         (int)weaveinfer::DataType::BFLOAT16, "BF16", "large"},
         {kCustomArFloatSmallPath, kCustomArAutoSmallBytes,
-         (int)fastllm::DataType::FLOAT32, "FP32", "small"},
+         (int)weaveinfer::DataType::FLOAT32, "FP32", "small"},
         {kCustomArFloatLargePath, kCustomArAutoLargeBytes,
-         (int)fastllm::DataType::FLOAT32, "FP32", "large"},
+         (int)weaveinfer::DataType::FLOAT32, "FP32", "large"},
     };
 
     uint32_t enabledPaths = 0;

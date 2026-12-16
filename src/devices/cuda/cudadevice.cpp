@@ -35,11 +35,11 @@
 #include <unistd.h>
 #endif
 
-#ifndef FASTLLM_SOURCE_DIR
-#define FASTLLM_SOURCE_DIR "."
+#ifndef WEAVEINFER_SOURCE_DIR
+#define WEAVEINFER_SOURCE_DIR "."
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     // CUDA graph replay cannot reuse a MergeMOE path that picked experts on CPU.
     static thread_local bool cudaMergeMOEUsedGraphUnsafeFallback = false;
 
@@ -100,7 +100,7 @@ namespace fastllm {
         bool isCrossSwiglu = false);
 
     static void TraceCudaLinearFp8Path(const char *path, int n, int m, int k) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_LINEAR_FP8_TRACE")) {
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_LINEAR_FP8_TRACE")) {
             return;
         }
         static std::mutex mutex;
@@ -338,19 +338,19 @@ namespace fastllm {
     }
 
     static std::string CudaTritonCacheDir() {
-        const char *dir = std::getenv("FASTLLM_CUDA_TRITON_CACHE_DIR");
+        const char *dir = std::getenv("WEAVEINFER_CUDA_TRITON_CACHE_DIR");
         if (dir != nullptr && dir[0] != '\0') {
             return CudaTritonExpandUser(dir);
         }
         const char *xdg = std::getenv("XDG_CACHE_HOME");
         if (xdg != nullptr && xdg[0] != '\0') {
-            return CudaTritonJoinPath(CudaTritonExpandUser(xdg), "fastllm/triton");
+            return CudaTritonJoinPath(CudaTritonExpandUser(xdg), "weaveinfer/triton");
         }
         std::string home = CudaTritonHomePath();
         if (!home.empty()) {
-            return CudaTritonJoinPath(home, ".cache/fastllm/triton");
+            return CudaTritonJoinPath(home, ".cache/weaveinfer/triton");
         }
-        return "/tmp/fastllm-triton";
+        return "/tmp/weaveinfer-triton";
     }
 
     static bool CudaTritonDataTypeName(DataType type, std::string &name) {
@@ -928,11 +928,11 @@ namespace fastllm {
         const std::string &method, const std::string &path, const std::string &body,
         int *status, std::string &responseBody) {
         std::string host = "127.0.0.1";
-        const char *hostEnv = std::getenv("FASTLLM_CUDA_TRITON_SERVER_HOST");
+        const char *hostEnv = std::getenv("WEAVEINFER_CUDA_TRITON_SERVER_HOST");
         if (hostEnv != nullptr && hostEnv[0] != '\0') {
             host = hostEnv;
         }
-        int port = CudaEnvIntRange("FASTLLM_CUDA_TRITON_SERVER_PORT", 48989, 1, 65535);
+        int port = CudaEnvIntRange("WEAVEINFER_CUDA_TRITON_SERVER_PORT", 48989, 1, 65535);
 
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) {
@@ -1002,11 +1002,11 @@ namespace fastllm {
     }
 
     static std::string CudaTritonServerScript() {
-        const char *script = std::getenv("FASTLLM_CUDA_TRITON_SERVER_SCRIPT");
+        const char *script = std::getenv("WEAVEINFER_CUDA_TRITON_SERVER_SCRIPT");
         if (script != nullptr && script[0] != '\0') {
             return CudaTritonExpandUser(script);
         }
-        std::string sourceScript = CudaTritonJoinPath(FASTLLM_SOURCE_DIR, "tools/fastllm_triton_server.py");
+        std::string sourceScript = CudaTritonJoinPath(WEAVEINFER_SOURCE_DIR, "tools/fastllm_triton_server.py");
         if (CudaTritonFileExists(sourceScript)) {
             return sourceScript;
         }
@@ -1065,19 +1065,19 @@ namespace fastllm {
             return false;
         }
         std::string python = CudaTritonDefaultPython();
-        const char *pythonEnv = std::getenv("FASTLLM_CUDA_TRITON_PYTHON");
+        const char *pythonEnv = std::getenv("WEAVEINFER_CUDA_TRITON_PYTHON");
         if (pythonEnv != nullptr && pythonEnv[0] != '\0') {
             python = pythonEnv;
         }
         std::string host = "127.0.0.1";
-        const char *hostEnv = std::getenv("FASTLLM_CUDA_TRITON_SERVER_HOST");
+        const char *hostEnv = std::getenv("WEAVEINFER_CUDA_TRITON_SERVER_HOST");
         if (hostEnv != nullptr && hostEnv[0] != '\0') {
             host = hostEnv;
         }
-        int port = CudaEnvIntRange("FASTLLM_CUDA_TRITON_SERVER_PORT", 48989, 1, 65535);
+        int port = CudaEnvIntRange("WEAVEINFER_CUDA_TRITON_SERVER_PORT", 48989, 1, 65535);
         std::string portText = std::to_string(port);
         std::string logPath = "/tmp/fastllm_triton_server.log";
-        const char *logEnv = std::getenv("FASTLLM_CUDA_TRITON_SERVER_LOG");
+        const char *logEnv = std::getenv("WEAVEINFER_CUDA_TRITON_SERVER_LOG");
         if (logEnv != nullptr && logEnv[0] != '\0') {
             logPath = CudaTritonExpandUser(logEnv);
         }
@@ -1115,7 +1115,7 @@ namespace fastllm {
             state = 0;
             return false;
         }
-        int waitMs = CudaEnvIntRange("FASTLLM_CUDA_TRITON_SERVER_WAIT_MS", 5000, 100, 60000);
+        int waitMs = CudaEnvIntRange("WEAVEINFER_CUDA_TRITON_SERVER_WAIT_MS", 5000, 100, 60000);
         for (int waited = 0; waited < waitMs; waited += 100) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (CudaTritonServerHealthy()) {
@@ -2143,7 +2143,7 @@ namespace fastllm {
 
     static bool TryCudaCutlassLinearFp8Block128(
         Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true)) {
+        if (!CudaEnvFlagDefaultEnabled("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8", true)) {
             return false;
         }
         if (n <= 0 || m <= 0 || k <= 0 || (m % 128) != 0 || (k % 128) != 0 ||
@@ -2161,7 +2161,7 @@ namespace fastllm {
             return false;
         }
 
-        int minBatch = CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
+        int minBatch = CudaEnvInt("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
         if (n < minBatch) {
             return false;
         }
@@ -2178,8 +2178,8 @@ namespace fastllm {
 
     static bool RunCudaTritonLinearFp8Block128(
         Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
-            !CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_TRITON_LINEAR_FP8", true)) {
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
+            !CudaEnvFlagDefaultEnabled("WEAVEINFER_CUDA_TRITON_LINEAR_FP8", true)) {
             return false;
         }
         if (n <= 0 || m <= 0 || k <= 0 || (m % 128) != 0 ||
@@ -2214,7 +2214,7 @@ namespace fastllm {
         }
 
         int defaultMaxBatch = arch == 89 ? 256 : 64;
-        int maxBatch = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_MAX_BATCH", defaultMaxBatch);
+        int maxBatch = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_MAX_BATCH", defaultMaxBatch);
         if (maxBatch > 0 && n > maxBatch) {
             return false;
         }
@@ -2224,7 +2224,7 @@ namespace fastllm {
             return false;
         }
         std::string matmulVariant = arch == 89 ? "strided" : "fastllm";
-        const char *kernelEnv = std::getenv("FASTLLM_CUDA_TRITON_LINEAR_FP8_KERNEL");
+        const char *kernelEnv = std::getenv("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_KERNEL");
         if (kernelEnv != nullptr && kernelEnv[0] != '\0') {
             if (strcmp(kernelEnv, "strided") == 0 || strcmp(kernelEnv, "STRIDED") == 0) {
                 matmulVariant = "strided";
@@ -2238,13 +2238,13 @@ namespace fastllm {
 
         int defaultBlockM = matmulVariant == "strided" ? 64 : (n <= 64 ? 16 : 64);
         int defaultBlockN = matmulVariant == "strided" ? 128 : (n <= 64 ? 64 : 32);
-        int blockM = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_BLOCK_M", defaultBlockM);
-        int blockN = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_BLOCK_N", defaultBlockN);
-        int blockK = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_BLOCK_K", 128);
-        int groupSizeM = CudaEnvIntRange("FASTLLM_CUDA_TRITON_LINEAR_FP8_GROUP_SIZE_M", 32, 1, 4096);
-        int quantNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_QUANT_NUM_WARPS", 4);
-        int matmulNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_MATMUL_NUM_WARPS", 4);
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_LINEAR_FP8_NUM_STAGES",
+        int blockM = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_BLOCK_M", defaultBlockM);
+        int blockN = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_BLOCK_N", defaultBlockN);
+        int blockK = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_BLOCK_K", 128);
+        int groupSizeM = CudaEnvIntRange("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_GROUP_SIZE_M", 32, 1, 4096);
+        int quantNumWarps = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_QUANT_NUM_WARPS", 4);
+        int matmulNumWarps = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_MATMUL_NUM_WARPS", 4);
+        int numStages = CudaEnvInt("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_NUM_STAGES",
                                    matmulVariant == "strided" ? 2 : 3);
         if (blockK != 128 || blockN <= 0 || blockM <= 0) {
             return false;
@@ -2403,7 +2403,7 @@ namespace fastllm {
         Data &input, Data &weight, const Data &bias, Data &output,
         int n, int m, int k) {
         if (!CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8", true) ||
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8", true) ||
             !CudaLinearFp8IsPerChannelWeight(weight, m, k) ||
             n <= 0 || (m % 16) != 0 || (k % 4) != 0 ||
             input.dataDevice != DataDevice::CUDA ||
@@ -2422,7 +2422,7 @@ namespace fastllm {
             return false;
         }
 
-        bool cudaGraph = GetFastllmEnv().cudaGraph;
+        bool cudaGraph = GetWeaveInferEnv().cudaGraph;
         CudaLinearFp8PerChannelAutotuneKey key = {
             FastllmCudaGetDevice(), (int)input.dataType,
             cudaGraph ? 1 : 0, bias.dims.empty() ? 0 : 1,
@@ -2522,7 +2522,7 @@ namespace fastllm {
             std::lock_guard<std::mutex> guard(decisionsMutex);
             decisions[key] = useCutlass;
         }
-        if (CudaEnvFlagEnabled("FASTLLM_CUDA_LINEAR_FP8_TRACE")) {
+        if (CudaEnvFlagEnabled("WEAVEINFER_CUDA_LINEAR_FP8_TRACE")) {
             printf("FastLLM CUDA FP8 per-channel autotune: "
                    "n=%d m=%d k=%d cutlass=%.4fms native=%.4fms -> %s\n",
                    n, m, k, cutlassMs, nativeMs,
@@ -2616,8 +2616,8 @@ namespace fastllm {
 
     static bool TryCudaTritonLinearFp8Block128(
         Data &input, Data &weight, const Data &bias, Data &output, int n, int m, int k) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
-            !CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_TRITON_LINEAR_FP8", true)) {
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
+            !CudaEnvFlagDefaultEnabled("WEAVEINFER_CUDA_TRITON_LINEAR_FP8", true)) {
             return false;
         }
 
@@ -2628,12 +2628,12 @@ namespace fastllm {
                                     !weight.scales.empty();
 
         const char *minBatchEnv = std::getenv(
-            "FASTLLM_CUDA_TRITON_LINEAR_FP8_MIN_BATCH");
+            "WEAVEINFER_CUDA_TRITON_LINEAR_FP8_MIN_BATCH");
         if (minBatchEnv != nullptr && minBatchEnv[0] != '\0') {
             int defaultMinBatch =
                 arch == 89 && separateScalesWeight && !hasBias ? 32 : 8;
             int minBatch = CudaEnvInt(
-                "FASTLLM_CUDA_TRITON_LINEAR_FP8_MIN_BATCH", defaultMinBatch);
+                "WEAVEINFER_CUDA_TRITON_LINEAR_FP8_MIN_BATCH", defaultMinBatch);
             if (n < minBatch) {
                 return false;
             }
@@ -2656,7 +2656,7 @@ namespace fastllm {
                 input, weight, bias, output, n, m, k);
         }
 
-        bool cudaGraph = GetFastllmEnv().cudaGraph;
+        bool cudaGraph = GetWeaveInferEnv().cudaGraph;
         CudaLinearFp8AutotuneKey key = {
             FastllmCudaGetDevice(), (int)input.dataType, cudaGraph ? 1 : 0,
             n, m, k};
@@ -2747,9 +2747,9 @@ namespace fastllm {
         Data *decayMask, Data &kCumdecay,
         Data &lastRecurrentState, Data &coreAttnOut,
         bool fuseDecayMask) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL", true)) {
             return false;
         }
         auto isDense = [](const Data &data) {
@@ -2802,9 +2802,9 @@ namespace fastllm {
             return false;
         }
         int minBatch = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_MIN_BATCH", 1, 1, 4096);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_MIN_BATCH", 1, 1, 4096);
         int maxChunks = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_MAX_CHUNKS", 64, 1, 256);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_MAX_CHUNKS", 64, 1, 256);
         if (batch < minBatch || chunks > maxChunks) {
             return false;
         }
@@ -2814,24 +2814,24 @@ namespace fastllm {
             return false;
         }
         int blockV = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
         if (blockV != 32 && blockV != 64) {
             return false;
         }
         int numWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
         constexpr const char *commonStagesKey =
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
         const char *commonStagesValue = std::getenv(commonStagesKey);
         bool commonStagesSet =
             commonStagesValue != nullptr && commonStagesValue[0] != '\0';
         int commonNumStages =
             CudaEnvIntRange(commonStagesKey, 3, 1, 8);
         int hNumStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
             commonStagesSet ? commonNumStages : 2, 1, 8);
         int oNumStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
             commonStagesSet ? commonNumStages : 3, 1, 8);
         std::string cacheDir = CudaTritonCacheDir();
         std::string base = CudaTritonChunkGdnPrefillBaseName(
@@ -2847,7 +2847,7 @@ namespace fastllm {
         const CudaTritonChunkGdnPrefillMeta *oMeta = meta;
         int oBlockV = blockV;
         if (blockV == 32 && CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V",
                 true)) {
             oBlockV = 64;
         }
@@ -2864,7 +2864,7 @@ namespace fastllm {
             }
         }
         bool precomputeScale = CudaEnvFlagDefaultEnabled(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
             true);
         Data &decayMaskArg =
             decayMask == nullptr ? attn : *decayMask;
@@ -2893,9 +2893,9 @@ namespace fastllm {
         Data *decayMask, Data &kCumdecay, Data &lastRecurrentState,
         bool fuseDecayMask, bool directOutputQk,
         const std::vector<int> &seqLens, Data &coreAttnOut) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL", true) ||
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL", true) ||
             seqLens.empty()) {
             return false;
         }
@@ -2965,7 +2965,7 @@ namespace fastllm {
             actualMaxChunks = std::max(actualMaxChunks, requestChunks);
         }
         int maxChunks = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL_MAX_CHUNKS",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL_MAX_CHUNKS",
             256, 1, 1024);
         if (countedChunks != totalChunks || actualMaxChunks > maxChunks) {
             return false;
@@ -2980,28 +2980,28 @@ namespace fastllm {
             return false;
         }
         int hBlockV = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
         int oBlockV = CudaEnvFlagDefaultEnabled(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V", true)
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V", true)
             ? 64 : hBlockV;
         if ((hBlockV != 32 && hBlockV != 64) ||
             (oBlockV != 32 && oBlockV != 64)) {
             return false;
         }
         int numWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
         constexpr const char *commonStagesKey =
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
         const char *commonStagesValue = std::getenv(commonStagesKey);
         bool commonStagesSet =
             commonStagesValue != nullptr && commonStagesValue[0] != '\0';
         int commonNumStages =
             CudaEnvIntRange(commonStagesKey, 3, 1, 8);
         int hNumStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
             commonStagesSet ? commonNumStages : 2, 1, 8);
         int oNumStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
             commonStagesSet ? commonNumStages : 3, 1, 8);
         std::string cacheDir = CudaTritonCacheDir();
         std::string base = CudaTritonChunkGdnVarlenPrefillBaseName(
@@ -3016,7 +3016,7 @@ namespace fastllm {
             return false;
         }
         bool precomputeScale = CudaEnvFlagDefaultEnabled(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
             true);
         Data &decayMaskArg =
             decayMask == nullptr ? attn : *decayMask;
@@ -3048,9 +3048,9 @@ namespace fastllm {
         int batch, int seqLen, int inputChannels,
         int baOffset, int channels,
         Data &sigmoidOutput, Data &softplusOutput) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_COMBINED_BA", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_COMBINED_BA", true)) {
             return false;
         }
         return FastllmCudaSigmoidMambaSoftplusCombinedFloat16(
@@ -3064,9 +3064,9 @@ namespace fastllm {
         const std::vector<Data*> &caches,
         const Data &combinedInput,
         Data &weight, Data &bias, Data &output) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_COMBINED_CONV_INPUT",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_COMBINED_CONV_INPUT",
                 true)) {
             return false;
         }
@@ -3081,9 +3081,9 @@ namespace fastllm {
         const Data &combinedGateInput,
         int gateOffset, int gateHeads,
         Data &output, float eps) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_COMBINED_Z", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_COMBINED_Z", true)) {
             return false;
         }
         return FastllmCudaRMSNormSiluMulFloat16CombinedGate(
@@ -3097,11 +3097,11 @@ namespace fastllm {
         int batch, int seqLen,
         int gateOffset, int gateHeads,
         Data &output, float eps) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_COMBINED_Z", true) ||
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_COMBINED_Z", true) ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_FUSED_OUTPUT_GATE",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_FUSED_OUTPUT_GATE",
                 true)) {
             return false;
         }
@@ -3119,9 +3119,9 @@ namespace fastllm {
         Data &normalizedQ, Data &normalizedK,
         Data &q, Data &k, Data &v, Data &g, Data &beta,
         Data &kBeta, Data &vBeta) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_POSTCONV", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_POSTCONV", true)) {
             return false;
         }
         auto isDense = [](const Data &data) {
@@ -3168,17 +3168,17 @@ namespace fastllm {
             return false;
         }
         int minBatch = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_POSTCONV_MIN_BATCH",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_POSTCONV_MIN_BATCH",
             1, 1, 4096);
         int maxChunks = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_POSTCONV_MAX_CHUNKS",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_POSTCONV_MAX_CHUNKS",
             64, 1, 256);
         if (batch < minBatch || chunks > maxChunks) {
             return false;
         }
 
         if (CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_QWEN35_GDN_FUSED_RMSNORM_POSTCONV",
+                "WEAVEINFER_CUDA_QWEN35_GDN_FUSED_RMSNORM_POSTCONV",
                 true) &&
             FastllmCudaQwen35GdnPostConvExactFloat16(
                 qkvInput, normWeight, gInput, betaInput,
@@ -3194,10 +3194,10 @@ namespace fastllm {
         }
         int blockT = 16;
         int numWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_POSTCONV_NUM_WARPS",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_POSTCONV_NUM_WARPS",
             4, 1, 32);
         int numStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_POSTCONV_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_POSTCONV_NUM_STAGES",
             2, 1, 8);
         std::string cacheDir = CudaTritonCacheDir();
         std::string base = CudaTritonChunkGdnPostConvBaseName(
@@ -3237,13 +3237,13 @@ namespace fastllm {
         float normEps, float qScale,
         Data &q, Data &k, Data &g,
         Data &kBeta, Data &vBeta) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_RAGGED_POSTCONV", true) ||
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RAGGED_POSTCONV", true) ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true) ||
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true) ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_QWEN35_GDN_FUSED_RMSNORM_POSTCONV", true)) {
+                "WEAVEINFER_CUDA_QWEN35_GDN_FUSED_RMSNORM_POSTCONV", true)) {
             return false;
         }
         return FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
@@ -3257,16 +3257,16 @@ namespace fastllm {
         const Data &kBeta, const Data &k,
         int headGroup, Data &output) {
         if (headGroup <= 1 ||
-            !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+            !CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true)) {
             return false;
         }
         // The Triton logical-head KKT kernel is numerically close, but it does
         // not reproduce cuBLAS Hgemm bit-for-bit and showed no stable
         // end-to-end gain. Keep the exact mapped-cuBLAS path as the default.
         if (CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_KKT", false) &&
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_KKT", false) &&
             kBeta.dataDevice == DataDevice::CUDA &&
             kBeta.dataType == DataType::FLOAT16 &&
             kBeta.cudaData != nullptr && kBeta.dims.size() == 5 &&
@@ -3284,10 +3284,10 @@ namespace fastllm {
             constexpr int vDim = 128;
             constexpr int blockD = 64;
             int numWarps = CudaEnvIntRange(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_WARPS",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_WARPS",
                 4, 1, 32);
             int numStages = CudaEnvIntRange(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_STAGES",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_STAGES",
                 2, 1, 8);
             if (arch >= 80) {
                 std::string cacheDir = CudaTritonCacheDir();
@@ -3318,9 +3318,9 @@ namespace fastllm {
         const Data &attn, const Data &vBeta,
         const Data &kBeta, const Data &gExp, const Data &g,
         Data &vOutput, Data &kOutput) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE", true)) {
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE", true)) {
             return false;
         }
         auto isDenseCudaFp16 = [](const Data &data) {
@@ -3340,7 +3340,7 @@ namespace fastllm {
             return true;
         };
         bool internalExp = CudaEnvFlagDefaultEnabled(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_INTERNAL_EXP",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_INTERNAL_EXP",
             true);
         if (!isDenseCudaFp16(attn) ||
             !isDenseCudaFp16(vBeta) ||
@@ -3375,7 +3375,7 @@ namespace fastllm {
             return false;
         }
         int maxChunks = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_MAX_CHUNKS",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_MAX_CHUNKS",
             64, 1, 256);
         if (chunks > maxChunks) {
             return false;
@@ -3387,10 +3387,10 @@ namespace fastllm {
         }
         constexpr int blockD = 64;
         int numWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_WARPS",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_WARPS",
             4, 1, 32);
         int numStages = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_RECOMPUTE_NUM_STAGES",
             2, 1, 8);
         std::string cacheDir = CudaTritonCacheDir();
         std::string base = CudaTritonChunkGdnRecomputeBaseName(
@@ -3404,7 +3404,7 @@ namespace fastllm {
             return false;
         }
         bool precomputeScale = CudaEnvFlagDefaultEnabled(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_PRECOMPUTE_SCALE",
             true);
         int kernelIndex =
             (internalExp ? 2 : 0) + (precomputeScale ? 1 : 0);
@@ -3422,10 +3422,10 @@ namespace fastllm {
     bool FastllmCudaTryTritonDeepSeekV4WoA(
         const Data &input, Data &weight, int groups, int oRank, Data &output) {
         const bool dsparkAuto =
-            CudaEnvIntRange("FASTLLM_DSPARK_TOKENS", 0, 0, 1024) > 0;
-        if ((!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") && !dsparkAuto) ||
+            CudaEnvIntRange("WEAVEINFER_DSPARK_TOKENS", 0, 0, 1024) > 0;
+        if ((!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") && !dsparkAuto) ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_FP8_WOA", true)) {
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_FP8_WOA", true)) {
             return false;
         }
         if (input.dataDevice != DataDevice::CUDA || input.cudaData == nullptr ||
@@ -3491,9 +3491,9 @@ namespace fastllm {
         const Data &q, const Data &windowKV, const Data &compressedKV,
         const Data &attnSink, int windowSize, int compressRatio,
         const int32_t *decodeMeta, float softmaxScale, float *output) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE", true)) {
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE", true)) {
             return false;
         }
         if (decodeMeta == nullptr || output == nullptr || windowSize <= 0 ||
@@ -3530,13 +3530,13 @@ namespace fastllm {
                 compressedCapacity, compressedKV.expansionDims[1]);
         }
         int mergeBlockD = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_DSV4_SPARSE_MERGE_BLOCK_D", 32, 16, 128);
+            "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_MERGE_BLOCK_D", 32, 16, 128);
         if (mergeBlockD != 16 && mergeBlockD != 32 &&
             mergeBlockD != 64 && mergeBlockD != 128) {
             mergeBlockD = 32;
         }
         int mergeNumWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_DSV4_SPARSE_MERGE_WARPS", 4, 1, 8);
+            "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_MERGE_WARPS", 4, 1, 8);
         constexpr int numStages = 2;
         if (compressedCapacity <= 0) {
             return false;
@@ -3587,17 +3587,17 @@ namespace fastllm {
         bool trySm120 = (arch == 120 || arch == 121) && numHeads <= 16 &&
                         headDim == 512 &&
                         CudaEnvFlagDefaultEnabled(
-                            "FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120", true);
+                            "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120", true);
         if (trySm120) {
             int sm120SplitSize = CudaEnvIntRange(
-                "FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_SIZE",
+                "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_SIZE",
                 16, 16, 64);
             if (sm120SplitSize != 16 && sm120SplitSize != 32 &&
                 sm120SplitSize != 64) {
                 sm120SplitSize = 16;
             }
             int sm120SplitWarps = CudaEnvIntRange(
-                "FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_WARPS",
+                "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_WARPS",
                 8, 4, 8);
             if (tryVariant("sm120_tensorcore", sm120SplitSize,
                            sm120SplitWarps)) {
@@ -3606,13 +3606,13 @@ namespace fastllm {
         }
 
         int splitSize = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_DSV4_SPARSE_SPLIT_SIZE", 8, 8, 64);
+            "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SPLIT_SIZE", 8, 8, 64);
         if (splitSize != 8 && splitSize != 16 &&
             splitSize != 32 && splitSize != 64) {
             splitSize = 8;
         }
         int splitNumWarps = CudaEnvIntRange(
-            "FASTLLM_CUDA_TRITON_DSV4_SPARSE_SPLIT_WARPS", 4, 1, 8);
+            "WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SPLIT_WARPS", 4, 1, 8);
         return tryVariant("generic", splitSize, splitNumWarps);
     }
 
@@ -3628,11 +3628,11 @@ namespace fastllm {
     bool FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
         const Data &logits, const Data &gateBias, float routeScale,
         Data &expertIndex, Data &expertScore) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON") ||
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON") ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_ROUTER", true) ||
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_ROUTER", true) ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DSV4_ROUTER_SM120", true)) {
+                "WEAVEINFER_CUDA_TRITON_DSV4_ROUTER_SM120", true)) {
             return false;
         }
         constexpr int numExperts = 256;
@@ -3686,11 +3686,11 @@ namespace fastllm {
     static bool TryCudaTritonMergeMOEFp8Indexed(
         Data &input, Data &output, Data &index, Data &score, int batch, int topk,
         Data &w1, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON")) {
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON")) {
             return false;
         }
-        const char *moeEnv = std::getenv("FASTLLM_CUDA_TRITON_MERGE_MOE");
-        if (moeEnv != nullptr && moeEnv[0] != '\0' && !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON_MERGE_MOE")) {
+        const char *moeEnv = std::getenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE");
+        if (moeEnv != nullptr && moeEnv[0] != '\0' && !CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON_MERGE_MOE")) {
             return false;
         }
         if (batch <= 0 || topk <= 0 || gateType != MoeGateSwiglu ||
@@ -3736,24 +3736,24 @@ namespace fastllm {
         }
         const std::string weightLayout = block128 ? "block128" : "separate";
 
-        int routeBlockT = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_BLOCK_T", 1024);
-        int maxExperts = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MAX_EXPERTS", 256);
+        int routeBlockT = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_ROUTE_BLOCK_T", 1024);
+        int maxExperts = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_MAX_EXPERTS", 256);
         int experts = weightsBatch / 2 - 1;
         int groupBlockM = batch <= 64 ? 16 : 64;
         int groupBlockN = 128;
         int groupBlockK = 128;
         int groupSizeM = batch <= 16 ? 1 : 32;
         int minBatch = block128 ? 1 :
-            CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
+            CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
         bool packedTableReady = !block128 &&
             FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
                 weights, weightsBatch, hidden, inter);
         if (batch < minBatch && !packedTableReady) {
             return false;
         }
-        int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
+        int routeNumWarps = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
         if (experts <= 0 || experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -3845,7 +3845,7 @@ namespace fastllm {
             score.dataDevice != DataDevice::CUDA ||
             score.dataType != DataType::FLOAT32 || score.cudaData == nullptr ||
             !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_MOE_BLOCK128_SM90", true)) {
+                "WEAVEINFER_CUDA_MOE_BLOCK128_SM90", true)) {
             return false;
         }
 
@@ -3892,7 +3892,7 @@ namespace fastllm {
             FastllmCudaAddTo(output, w1, sharedScale);
         }
 
-        if (CudaEnvFlagEnabled("FASTLLM_CUDA_W8A8_TRACE")) {
+        if (CudaEnvFlagEnabled("WEAVEINFER_CUDA_W8A8_TRACE")) {
             printf("[fastllm][w8a8] path=sm90-fp8-block128-moe-triton "
                    "reason=success m=%d n=%d k=%d sm=90\n",
                    batch * topk, down->dims[1] * 2, hidden);
@@ -3905,11 +3905,11 @@ namespace fastllm {
         Data &gate, Data &up, Data &down, Data &w1,
         int batch, int topk, int hidden, int inter, int experts,
         MoeGateType gateType, float swigluLimit) {
-        if (!CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON")) {
+        if (!CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON")) {
             return false;
         }
-        const char *moeEnv = std::getenv("FASTLLM_CUDA_TRITON_MERGE_MOE");
-        if (moeEnv != nullptr && moeEnv[0] != '\0' && !CudaEnvFlagEnabled("FASTLLM_CUDA_TRITON_MERGE_MOE")) {
+        const char *moeEnv = std::getenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE");
+        if (moeEnv != nullptr && moeEnv[0] != '\0' && !CudaEnvFlagEnabled("WEAVEINFER_CUDA_TRITON_MERGE_MOE")) {
             return false;
         }
         const bool block128 =
@@ -3947,25 +3947,25 @@ namespace fastllm {
         int arch = CudaTritonRuntimeArch();
         if (arch <= 0 || (block128 && arch != 90) ||
             (block128 && !CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_MOE_BLOCK128_SM90", true))) {
+                "WEAVEINFER_CUDA_MOE_BLOCK128_SM90", true))) {
             return false;
         }
         const std::string weightLayout = block128 ? "block128" : "separate";
 
-        int routeBlockT = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_BLOCK_T", 1024);
-        int maxExperts = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MAX_EXPERTS", 256);
+        int routeBlockT = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_ROUTE_BLOCK_T", 1024);
+        int maxExperts = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_MAX_EXPERTS", 256);
         int groupBlockM = batch <= 64 ? 16 : 64;
         int groupBlockN = 128;
         int groupBlockK = 128;
         int groupSizeM = batch <= 16 ? 1 : 32;
         int minBatch = block128 ? 1 :
-            CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
+            CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_MIN_BATCH", 16);
         if (batch < minBatch) {
             return false;
         }
-        int routeNumWarps = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
+        int routeNumWarps = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_ROUTE_NUM_WARPS", 4);
         int groupNumWarps = 4;
-        int numStages = CudaEnvInt("FASTLLM_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
+        int numStages = CudaEnvInt("WEAVEINFER_CUDA_TRITON_MERGE_MOE_NUM_STAGES", 3);
         if (experts > maxExperts || groupBlockN != groupBlockK) {
             return false;
         }
@@ -4008,7 +4008,7 @@ namespace fastllm {
                 meta->groupBlockN, meta->groupBlockK, meta->groupSizeM,
                 input, gate, up, down, index, score, w1, output,
                 batch, topk, hidden, inter, experts);
-        if (ok && block128 && CudaEnvFlagEnabled("FASTLLM_CUDA_W8A8_TRACE")) {
+        if (ok && block128 && CudaEnvFlagEnabled("WEAVEINFER_CUDA_W8A8_TRACE")) {
             printf("[fastllm][w8a8] path=sm90-fp8-block128-fused-moe-triton "
                    "reason=success m=%d n=%d k=%d sm=90\n",
                    batch * topk, inter * 2, hidden);
@@ -4325,8 +4325,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT16) {
             return;
@@ -4357,8 +4357,8 @@ namespace fastllm {
         InvalidateCpuMirror(data);
     }
 
-    void CudaToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToFloat32::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT32) {
             return;
@@ -4406,8 +4406,8 @@ namespace fastllm {
         InvalidateCpuMirror(data);
     }
 
-    void CudaConvertToFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat16::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT16;
@@ -4417,8 +4417,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CudaConvertToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
@@ -4435,8 +4435,8 @@ namespace fastllm {
         }
     }
 
-    void CudaConvertToFloat32::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat32::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT32;
@@ -4446,8 +4446,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CudaConvertToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToFloat32::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
@@ -4464,8 +4464,8 @@ namespace fastllm {
         }
     }
 
-    void CudaToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaToBFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::BFLOAT16) {
             return;
@@ -4496,8 +4496,8 @@ namespace fastllm {
         InvalidateCpuMirror(data);
     }
 
-    void CudaConvertToBFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToBFloat16::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::BFLOAT16;
@@ -4507,8 +4507,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CudaConvertToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConvertToBFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
@@ -4531,8 +4531,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttention::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -4592,8 +4592,8 @@ namespace fastllm {
         }
     }
 
-    void CudaAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttention::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data emptyData;
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
@@ -4607,13 +4607,13 @@ namespace fastllm {
         DoCudaAttention(q, k, v, mask, output, group, scale, maskType);
     }
 
-    void CudaCopyKVCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCopyKVCacheOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                   const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return;
     }
 
-    void CudaCopyKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCopyKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &oldCache = *(datas.find("oldCache")->second);
         Data &newCache = *(datas.find("newCache")->second);
 
@@ -4632,13 +4632,13 @@ namespace fastllm {
                                           oldCache.dims[1] * oldCache.dims[2] * unitSize, bs);
     }
 
-    bool CudaRMSNormOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaRMSNormOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
-    void CudaRMSNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRMSNormOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -4654,13 +4654,13 @@ namespace fastllm {
         FastllmCudaRMSNorm(input, weight, output, eps);
     }
 
-    bool CudaRMSNormPartOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaRMSNormPartOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
-    void CudaRMSNormPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRMSNormPartOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -4964,8 +4964,8 @@ namespace fastllm {
             "CUDA KimiK3CausalAttention launch failed.");
     }
 
-    bool CudaLayerNormOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLayerNormOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
         int dimsLen = input.dims.size();
@@ -4974,8 +4974,8 @@ namespace fastllm {
         return inner == 1;
     }
 
-    void CudaLayerNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLayerNormOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &gamma = *(datas.find("gamma")->second);
@@ -4999,8 +4999,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaEmbedding::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaEmbedding::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5020,8 +5020,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaEmbeddingDirect::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaEmbeddingDirect::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5030,8 +5030,8 @@ namespace fastllm {
         FastllmCudaEmbeddingDirect(input, weight, output);
     }
 
-    void CudaConv1DPerChannel::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaConv1DPerChannel::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5082,8 +5082,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaLinearOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5093,8 +5093,8 @@ namespace fastllm {
         DoCudaLinearReshape(input, weight, output);
     }
 
-    bool CudaLinearOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLinearOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }
@@ -5391,8 +5391,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaLinearOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5400,8 +5400,8 @@ namespace fastllm {
         DoCudaLinear(input, weight, bias, output);
     }
 
-    void CudaLinearAddOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearAddOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5416,13 +5416,13 @@ namespace fastllm {
         weight.weightType = WeightType::LINEAR;
     }
 
-    bool CudaLinearAddOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLinearAddOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
-    void CudaLinearAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearAddOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5453,7 +5453,7 @@ namespace fastllm {
         int inter = gateup / 2;
         int hidden = output.dims.back();
         if (weight.dataType == DataType::NVFP4_BLOCK_16 && weight.blockM == 16) {
-            return CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_NVFP4_SWIGLU_QUANT", true) &&
+            return CudaEnvFlagDefaultEnabled("WEAVEINFER_CUDA_NVFP4_SWIGLU_QUANT", true) &&
                    n > 0 &&
                    (input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16) &&
                    output.dataType == input.dataType &&
@@ -5462,10 +5462,10 @@ namespace fastllm {
                    (bias.dims.empty() || (bias.dataType == DataType::FLOAT32 &&
                                           bias.Count(0) == (uint64_t)hidden));
         }
-        if (!CudaEnvFlagDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT", true)) {
+        if (!CudaEnvFlagDefaultEnabled("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT", true)) {
             return false;
         }
-        int minBatch = CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
+        int minBatch = CudaEnvInt("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
         if (n < minBatch) {
             return false;
         }
@@ -5478,8 +5478,8 @@ namespace fastllm {
                (bias.dims.empty() || bias.dataType == DataType::FLOAT32);
     }
 
-    void CudaSwigluLinearAddOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluLinearAddOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5499,8 +5499,8 @@ namespace fastllm {
         weight.weightType = WeightType::LINEAR;
     }
 
-    bool CudaSwigluLinearAddOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaSwigluLinearAddOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         auto inputIt = datas.find("input");
         auto weightIt = datas.find("weight");
         auto biasIt = datas.find("bias");
@@ -5515,8 +5515,8 @@ namespace fastllm {
             *inputIt->second, *weightIt->second, *biasIt->second, *outputIt->second);
     }
 
-    void CudaSwigluLinearAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluLinearAddOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5545,8 +5545,8 @@ namespace fastllm {
         FastllmCudaAddTo(output, middle, 1.0f);
     }
 
-    void CudaLinearSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearSwigluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5562,8 +5562,8 @@ namespace fastllm {
         DoCudaSwigluReshape(middle, output);
     }
 
-    bool CudaLinearSwigluOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaLinearSwigluOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
@@ -5593,8 +5593,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaLinearSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLinearSwigluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5622,8 +5622,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaSplitOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSplitOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -5652,8 +5652,8 @@ namespace fastllm {
                                           (end - start) * inner * unitSize, outer);
     }
 
-    void CudaSplitOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSplitOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -5662,8 +5662,8 @@ namespace fastllm {
         DoCudaSplit(input, axis, start, end, output);
     }
 
-    void CudaRepeatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRepeatOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -5682,8 +5682,8 @@ namespace fastllm {
         FastllmCudaRepeat(input.cudaData, output.cudaData, outer, repeatTimes, inputStride * unitSize, outputStride * unitSize, channels * inner * unitSize, channels * inner * unitSize);
     }
 
-    void CudaCopyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCopyOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         if (&input == &output) {
@@ -5695,8 +5695,8 @@ namespace fastllm {
         }
     }
 
-    bool CudaDeepSeekV4HcPreOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4HcPreOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &hcFn = *(datas.find("hcFn")->second);
         Data &hcScale = *(datas.find("hcScale")->second);
@@ -5723,8 +5723,8 @@ namespace fastllm {
                hcScale.Count(0) >= 3 && hcBase.Count(0) >= (uint64_t)mixHc;
     }
 
-    void CudaDeepSeekV4HcPreOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4HcPreOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &hcFn = *(datas.find("hcFn")->second);
         Data &hcScale = *(datas.find("hcScale")->second);
@@ -5742,8 +5742,8 @@ namespace fastllm {
         }
     }
 
-    bool CudaDeepSeekV4HcPostOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4HcPostOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &residual = *(datas.find("residual")->second);
         Data &post = *(datas.find("post")->second);
@@ -5765,8 +5765,8 @@ namespace fastllm {
                comb.Count(0) == (uint64_t)bsz * seqlen * hcMult * hcMult;
     }
 
-    void CudaDeepSeekV4HcPostOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4HcPostOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &residual = *(datas.find("residual")->second);
         Data &post = *(datas.find("post")->second);
@@ -5778,8 +5778,8 @@ namespace fastllm {
         }
     }
 
-    bool CudaScaleQRatoryOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaScaleQRatoryOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         return q.dataDevice == DataDevice::CUDA &&
@@ -5788,8 +5788,8 @@ namespace fastllm {
                q.dataType == DataType::BFLOAT16;
     }
 
-    void CudaScaleQRatoryOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaScaleQRatoryOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -5805,8 +5805,8 @@ namespace fastllm {
         }
     }
 
-    bool CudaDeepSeekV4RotaryQuantOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4RotaryQuantOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         int quantDim = intParams.find("quantDim") != intParams.end() ? intParams.find("quantDim")->second : 0;
@@ -5820,8 +5820,8 @@ namespace fastllm {
                blockSize > 0;
     }
 
-    void CudaDeepSeekV4RotaryQuantOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4RotaryQuantOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -5840,8 +5840,8 @@ namespace fastllm {
         }
     }
 
-    bool CudaDeepSeekV4WoAOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4WoAOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         int groups = intParams.find("groups") != intParams.end() ? intParams.find("groups")->second : 1;
@@ -5859,8 +5859,8 @@ namespace fastllm {
                input.dataType == DataType::BFLOAT16;
     }
 
-    void CudaDeepSeekV4WoAOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4WoAOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -5872,9 +5872,9 @@ namespace fastllm {
     }
 
     bool CudaDeepSeekV4BuildCompressedKVFromRawOp::CanRun(const std::string &opType,
-                                                          const fastllm::DataDict &datas,
-                                                          const fastllm::FloatDict &floatParams,
-                                                          const fastllm::IntDict &intParams) {
+                                                          const weaveinfer::DataDict &datas,
+                                                          const weaveinfer::FloatDict &floatParams,
+                                                          const weaveinfer::IntDict &intParams) {
         if (intParams.find("preferCudaOutput") == intParams.end() ||
             intParams.find("preferCudaOutput")->second == 0) {
             return false;
@@ -5904,9 +5904,9 @@ namespace fastllm {
     }
 
     void CudaDeepSeekV4BuildCompressedKVFromRawOp::Run(const std::string &opType,
-                                                       const fastllm::DataDict &datas,
-                                                       const fastllm::FloatDict &floatParams,
-                                                       const fastllm::IntDict &intParams) {
+                                                       const weaveinfer::DataDict &datas,
+                                                       const weaveinfer::FloatDict &floatParams,
+                                                       const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("kv")->second);
         Data &score = *(datas.find("score")->second);
         Data &ape = *(datas.find("ape")->second);
@@ -5939,7 +5939,7 @@ namespace fastllm {
         }
 
         const bool fusedFinalize =
-            std::getenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV") == nullptr &&
+            std::getenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV") == nullptr &&
             !multiCudaDispatch && bsz == 1 &&
             (headDim == 128 || headDim == 512) &&
             normWeight.dataType == DataType::FLOAT32 &&
@@ -6047,8 +6047,8 @@ namespace fastllm {
         cache.ToDevice(DataDevice::CUDA, currentDevice);
     }
 
-    bool CudaDeepSeekV4StoreWindowKVCacheOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4StoreWindowKVCacheOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
         int windowSize = intParams.find("windowSize") != intParams.end() ? intParams.find("windowSize")->second : 0;
@@ -6057,8 +6057,8 @@ namespace fastllm {
                 kv.dataType == DataType::BFLOAT16);
     }
 
-    void CudaDeepSeekV4StoreWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4StoreWindowKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         Data &windowKV = *(datas.find("cache")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -6069,8 +6069,8 @@ namespace fastllm {
         windowKV.SetKVCache();
     }
 
-    bool CudaDeepSeekV4UpdateWindowKVCacheOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaDeepSeekV4UpdateWindowKVCacheOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         Data &windowKV = *(datas.find("cache")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -6086,8 +6086,8 @@ namespace fastllm {
                (windowKV.cpuData != nullptr || windowKV.cudaData != nullptr);
     }
 
-    void CudaDeepSeekV4UpdateWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaDeepSeekV4UpdateWindowKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         Data &windowKV = *(datas.find("cache")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -6098,8 +6098,8 @@ namespace fastllm {
         windowKV.SetKVCache();
     }
 
-    void CudaCatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6134,8 +6134,8 @@ namespace fastllm {
                                             input1.dims[axis] * inner * unitSize, outer);
     }
 
-    void CudaPadOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaPadOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -6214,8 +6214,8 @@ namespace fastllm {
                                           input1.dims[axis] * inner * unitSize, outer);
     }
 
-    void CudaCatDirectOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatDirectOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
 
@@ -6223,8 +6223,8 @@ namespace fastllm {
         DoCudaCatDirect(input0, input1, axis);
     }
 
-    void CudaMatMulOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6254,8 +6254,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaMatMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6280,8 +6280,8 @@ namespace fastllm {
                                batch1, n, m, k, alpha);
     }
 
-    void CudaMatMulTransBOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6310,8 +6310,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaMatMulTransBOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6336,8 +6336,8 @@ namespace fastllm {
                                      batch1, n, m, k, alpha);
     }
 
-    bool CudaSoftMaxOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaSoftMaxOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -6350,8 +6350,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaSoftMaxOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSoftMaxOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate(false);
@@ -6364,8 +6364,8 @@ namespace fastllm {
         FastllmCudaSoftmax(input, output, axis);
     }
 
-    void CudaGeluNewOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeluNewOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6373,8 +6373,8 @@ namespace fastllm {
         FastllmCudaGeluNew(input, output);
     }
 
-    void CudaGeluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6387,8 +6387,8 @@ namespace fastllm {
         DoCudaSwigluReshape(input, output);
     }
 
-    void CudaGegluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGegluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaGegluReshape(input, output);
@@ -6399,8 +6399,8 @@ namespace fastllm {
         FastllmCudaGeglu(input, output);
     }
 
-    void CudaGegluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGegluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
@@ -6410,8 +6410,8 @@ namespace fastllm {
         DoCudaGeglu(input, output);
     }
 
-    void CudaExpOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaExpOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6420,8 +6420,8 @@ namespace fastllm {
         FastllmCudaExp(input, output);
     }
 
-    void CudaReluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaReluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6436,8 +6436,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaSwigluReshape(input, output);
@@ -6448,8 +6448,8 @@ namespace fastllm {
         FastllmCudaSwiglu(input, output);
     }
 
-    void CudaSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSwigluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
@@ -6459,15 +6459,15 @@ namespace fastllm {
         DoCudaSwiglu(input, output);
     }
 
-    void CudaCrossSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCrossSwigluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCudaSwigluReshape(input, output);
     }
 
-    void CudaCrossSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCrossSwigluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         AssertInFastLLM(input.dataType == DataType::FLOAT32 ||
@@ -6477,8 +6477,8 @@ namespace fastllm {
         FastllmCudaCrossSwiglu(input, output);
     }
 
-    void CudaSiluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSiluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6488,8 +6488,8 @@ namespace fastllm {
         FastllmCudaSilu(input, output);
     }
 
-    void CudaSigmoidOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSigmoidOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6500,8 +6500,8 @@ namespace fastllm {
         FastllmCudaSigmoid(input, output);
     }
 
-    void CudaMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMambaSoftplusOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &aLogData = *(datas.find("aLog")->second);
@@ -6517,8 +6517,8 @@ namespace fastllm {
         FastllmCudaMambaSoftplus(input, output, aLogData, dtBiasData, outputScale);
     }
 
-    void CudaSigmoidMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSigmoidMambaSoftplusOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &sigmoidInputOutput = *(datas.find("sigmoidInputOutput")->second);
         Data &softplusInput = *(datas.find("softplusInput")->second);
         Data &softplusOutput = *(datas.find("softplusOutput")->second);
@@ -6537,8 +6537,8 @@ namespace fastllm {
         FastllmCudaSigmoidMambaSoftplus(sigmoidInputOutput, softplusInput, softplusOutput, aLogData, dtBiasData);
     }
 
-    void CudaAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAddOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6550,8 +6550,8 @@ namespace fastllm {
         FastllmCudaAdd(input, v, output);
     }
 
-    void CudaMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMulOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6563,8 +6563,8 @@ namespace fastllm {
         FastllmCudaMul(input, v, output);
     }
 
-    void CudaAddToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAddToOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
@@ -6597,8 +6597,8 @@ namespace fastllm {
         FastllmCudaAddTo(input0, input1, alpha);
     }
 
-    void CudaMulToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMulToOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
@@ -6613,30 +6613,30 @@ namespace fastllm {
         FastllmCudaMulTo(input0, input1, alpha);
     }
 
-    void CudaAttentionMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &mask = *(datas.find("mask")->second);
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
         FastllmCudaAttentionMask(input, mask, maskValue);
     }
 
-    void CudaAlibiMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAlibiMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &mask = *(datas.find("mask")->second);
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
         FastllmCudaAlibiMask(input, mask, maskValue);
     }
 
-    void CudaTransferAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTransferAttnOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         FastllmCudaTransferAttn(input);
     }
 
-    void CudaApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &g = *(datas.find("g")->second);
         AssertInFastLLM((input.dataType == DataType::FLOAT32 && g.dataType == DataType::FLOAT32) ||
@@ -6651,14 +6651,14 @@ namespace fastllm {
         FastllmCudaApplyChunkDecayByLastLogG(input, g);
     }
 
-    void CudaCumSumLastDimOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCumSumLastDimOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         FastllmCudaCumSumLastDim(input);
     }
 
-    void CudaTopKOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTopKOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
@@ -6673,8 +6673,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    bool CudaTopKOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaTopKOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
         if (topk > 50) {
             return false;
@@ -6682,8 +6682,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaTopKOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaTopKOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -6691,8 +6691,8 @@ namespace fastllm {
         FastllmCudaTopK(input, output, topk);
     }
 
-    void CudaSelectExpertOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSelectExpertOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -6713,8 +6713,8 @@ namespace fastllm {
         score.Resize({n, topk});
     }
 
-    bool CudaSelectExpertOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CudaSelectExpertOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
         if (topk > 50) {
             return false; // 回退到 CPU 实现
@@ -6722,8 +6722,8 @@ namespace fastllm {
         return true;
     }
 
-    void CudaSelectExpertOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSelectExpertOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -6743,8 +6743,8 @@ namespace fastllm {
     }
 
     void CudaFusedSelectExpertOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -6761,8 +6761,8 @@ namespace fastllm {
     }
 
     bool CudaFusedSelectExpertOp::CanRun(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         auto logitsIt = datas.find("logits");
         auto indexIt = datas.find("index");
         auto scoreIt = datas.find("score");
@@ -6796,8 +6796,8 @@ namespace fastllm {
     }
 
     void CudaFusedSelectExpertOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -6838,8 +6838,8 @@ namespace fastllm {
         FastllmCudaPermute(input, axis);
     }
 
-    void CudaPermuteSelfOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaPermuteSelfOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &axisData = *(datas.find("axis")->second);
         std::vector <int> axis;
@@ -6855,8 +6855,8 @@ namespace fastllm {
         DoCudaPermuteSelf(input, axis);
     }
 
-    void CudaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -6866,8 +6866,8 @@ namespace fastllm {
         FastllmCudaRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim);
     }
 
-    void CudaNearlyRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaNearlyRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -6878,8 +6878,8 @@ namespace fastllm {
         FastllmCudaNearlyRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim, positionStride);
     }
 
-    void CudaLlamaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLlamaRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -6889,8 +6889,8 @@ namespace fastllm {
         FastllmCudaLlamaRotatePosition2D(data, positionIds, sinData, cosData, rotaryDim);
     }
 
-    void CudaLlamaRotatePosition2DPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLlamaRotatePosition2DPartOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -6901,8 +6901,8 @@ namespace fastllm {
         FastllmCudaLlamaRotatePosition2DPart(data, positionIds, sinData, cosData, rotaryDim, part);
     }
 
-    void CudaRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -6912,8 +6912,8 @@ namespace fastllm {
         FastllmCudaRopeEncoding(data, positionIds, rotaryDim, ropeTheta, ropeScale);
     }
 
-    void CudaLlama3RopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaLlama3RopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -6927,8 +6927,8 @@ namespace fastllm {
                                       originalMaxPosition, lowFreqFactor, highFreqFactor);
     }
 
-    void CudaYarnRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaYarnRopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -6942,8 +6942,8 @@ namespace fastllm {
                                     attentionFactor, correctionLow, correctionHigh);
     }
 
-    void CudaQwen35InterleavedRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaQwen35InterleavedRopeOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -6956,8 +6956,8 @@ namespace fastllm {
         FastllmCudaQwen35InterleavedRope(data, positionIds, rotaryDim, sectionT, sectionH, sectionW, ropeTheta, ropeScale);
     }
 
-    void CudaQKVRMSNormRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaQKVRMSNormRopeOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qkv = *(datas.find("qkv")->second);
         Data &qNormWeight = *(datas.find("qNormWeight")->second);
         Data &kNormWeight = *(datas.find("kNormWeight")->second);
@@ -6974,8 +6974,8 @@ namespace fastllm {
                                    q_heads, k_heads, head_dim, rotateDim, eps, ropeTheta, ropeScale);
     }
 
-    void CudaQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qkv = *(datas.find("qkv")->second);
         Data &qNormWeight = *(datas.find("qNormWeight")->second);
         Data &kNormWeight = *(datas.find("kNormWeight")->second);
@@ -7084,8 +7084,8 @@ namespace fastllm {
     }
 
     void CudaQwen35QGateKVRMSNormRopeSplitAppendPagedCacheOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qgatekv = *(datas.find("qgatekv")->second);
         Data &qNormWeight = *(datas.find("qNormWeight")->second);
         Data &kNormWeight = *(datas.find("kNormWeight")->second);
@@ -7152,8 +7152,8 @@ namespace fastllm {
             pagedKCacheData.dataType, batch, doQKNorm);
     }
 
-    void CudaRepeatPenaltyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRepeatPenaltyOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &penalty = *(datas.find("penalty")->second);
         Data &penaltyScale = *(datas.find("penaltyScale")->second);
@@ -7162,8 +7162,8 @@ namespace fastllm {
         FastllmCudaRepeatPenalty(input, penalty, penaltyScale);
     }
 
-    void CudaApplyLognAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaApplyLognAttnOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &lognAttn = *(datas.find("lognAttn")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
@@ -7171,8 +7171,8 @@ namespace fastllm {
         FastllmCudaApplyLognAttn(input, lognAttn, positionIds);
     }
 
-    void CudaRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -7185,8 +7185,8 @@ namespace fastllm {
         FastllmRecurrentGatedDeltaRule(q, k, v, g, b, last_recurrent_state, core_attn_out, qScale);
     }
 
-    void CudaChunkGatedDeltaRulePrefillOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaChunkGatedDeltaRulePrefillOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -7217,24 +7217,24 @@ namespace fastllm {
         FastllmChunkGatedDeltaRulePrefill(q, k, v, g, attn, k_cumdecay, last_recurrent_state, core_attn_out);
     }
 
-    void CudaCausalMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCausalMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int base = intParams.find("base") != intParams.end() ? intParams.find("base")->second : 0;
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
         FastllmCudaCausalMask(input, base, maskValue);
     }
 
-    void CudaMakeDecayMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMakeDecayMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
         FastllmCudaMakeDecayMask(input, output);
     }
 
-    void CudaMergeMLA::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMLA::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &output = *(datas.find("output")->second);
         // int b = qNope.dims[0], s = q_nope.dims[1], h = q_nope.dims[2], d = q_nope.dims[3], c = qNope.dims.back();
@@ -7242,8 +7242,8 @@ namespace fastllm {
         output.Resize(qNope.dims);
     }
 
-    void CudaMergeMLA::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMLA::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &qPe = *(datas.find("qPe")->second);
         Data &kvCache = *(datas.find("kvCache")->second);
@@ -7323,16 +7323,16 @@ namespace fastllm {
         }
     }
 
-    void CudaMergeMLAPaged::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMLAPaged::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &output = *(datas.find("output")->second);
         output.dataType = qNope.dataType;
         output.Resize(qNope.dims);
     }
 
-    void CudaMergeMLAPaged::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMLAPaged::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &qPe = *(datas.find("qPe")->second);
         Data &kvCachePaged = *(datas.find("kvCachePaged")->second);
@@ -7605,12 +7605,12 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             DoCudaLinearReshape(tempSwiglu, *weights[i * 2 + 1], tempOutput);
             DoCudaLinear(tempSwiglu, *weights[i * 2 + 1], *GetEmptyData(), tempOutput);
 
-            // debug: 输出指定token关联的所有专家计算结果（通过环境变量 FASTLLM_DEBUG_TOKEN_ID 指定token id，逗号分隔）
+            // debug: 输出指定token关联的所有专家计算结果（通过环境变量 WEAVEINFER_DEBUG_TOKEN_ID 指定token id，逗号分隔）
             /* {
                 static std::set<int> debugTokenIds;
                 static bool debugTokenIdInited = false;
                 if (!debugTokenIdInited) {
-                    const char *env = getenv("FASTLLM_DEBUG_TOKEN_ID");
+                    const char *env = getenv("WEAVEINFER_DEBUG_TOKEN_ID");
                     if (env) {
                         std::string s(env);
                         size_t pos = 0;
@@ -8025,7 +8025,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             int batch, int topk, Data &scratch, Data **weights, int weightsBatch,
             MoeGateType gateType) {
         if (!CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH", true) ||
+                "WEAVEINFER_CUDA_MOE_INT4_GROUP_SMALL_BATCH", true) ||
             gateType != MoeGateSwiglu || input.dataType != DataType::FLOAT16 ||
             input.dataDevice != DataDevice::CUDA || input.dims.size() != 2 ||
             input.dims[0] != batch || batch <= 1 || batch > 64 ||
@@ -8561,7 +8561,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         Data &input, Data &output, const int32_t *indexData, const float *scoreData, int batch, int topk,
         Data &w1, Data &w2, Data **weights, int weightsBatch, float sharedScale, MoeGateType gateType) {
         int minGroupedBatch = CudaEnvInt(
-            "FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH", 1);
+            "WEAVEINFER_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH", 1);
         if (batch < minGroupedBatch || gateType != MoeGateSwiglu ||
             !IsCudaMergeMoeFp16Bf16InputType(input.dataType) || input.dims.size() == 0 ||
             weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
@@ -8644,7 +8644,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         }
         const bool fp8CutlassEnabled = FastllmCudaRuntimeArch() == 90 &&
             CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90", true);
+                "WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90", true);
         if (fp8CutlassEnabled && FastllmCudaMergeMOEFp8W8A8CutlassSm90(
                 input, w1, w2, output, weights, weightsBatch,
                 routeRows.data(), routeScales.data(), routePositions.data(),
@@ -8660,7 +8660,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 DoCudaLinear(w2, *sharedDown, *GetEmptyData(), w1);
                 FastllmCudaAddTo(output, w1, sharedScale);
             }
-            if (CudaEnvFlagEnabled("FASTLLM_CUDA_W8A8_TRACE")) {
+            if (CudaEnvFlagEnabled("WEAVEINFER_CUDA_W8A8_TRACE")) {
                 printf("[fastllm][w8a8] path=sm90-fp8-grouped-moe-cutlass "
                        "reason=success m=%d n=%d k=%d sm=90\n",
                        totalTasks, inter * 2, hidden);
@@ -8668,7 +8668,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             return true;
         }
         if (fp8CutlassEnabled && CudaEnvFlagEnabled(
-                "FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90_STRICT")) {
+                "WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90_STRICT")) {
             throw std::runtime_error(
                 "strict SM90 FP8 W8A8 grouped MoE CUTLASS execution failed");
         }
@@ -8689,7 +8689,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         const float *scoreData, int batch, int topk, Data &w1, Data &w2,
         Data **weights, int weightsBatch, float sharedScale,
         MoeGateType gateType) {
-#ifdef FASTLLM_ENABLE_CUTLASS_W4A8
+#ifdef WEAVEINFER_ENABLE_CUTLASS_W4A8
         if (FastllmCudaRuntimeArch() != 90 ||
             input.dataType != DataType::BFLOAT16 ||
             gateType != MoeGateSwiglu || batch <= 0 || topk <= 0 ||
@@ -8861,16 +8861,16 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 firstGate->dataType == DataType::FP8_E4M3 &&
                 firstGate->dims.size() == 2 && firstGate->blockK == 1 &&
                 firstGate->blockM == firstGate->dims[1] &&
-                CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
+                CudaEnvFlagEnabled("WEAVEINFER_CUDA_MOE_GROUPED_INDEXED") &&
                 CudaEnvFlagDefaultEnabled(
-                    "FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90", true);
+                    "WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90", true);
             const bool preferSm90Fp8Block128 =
                 runtimeArch == 90 && batch > 0 &&
                 gateType == MoeGateSwiglu && firstGate != nullptr &&
                 firstGate->dataType == DataType::FP8_E4M3_BLOCK_128 &&
                 firstGate->dims.size() == 2 && index.dims.size() >= 2 &&
                 CudaEnvFlagDefaultEnabled(
-                    "FASTLLM_CUDA_MOE_BLOCK128_SM90", true);
+                    "WEAVEINFER_CUDA_MOE_BLOCK128_SM90", true);
 
             if (preferSm90Fp8Block128 && TryCudaMergeMOEBlock128Sm90(
                     input, output, index, score, batch, index.dims[1], w1, w2,
@@ -8878,7 +8878,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 return;
             }
             if (preferSm90Fp8Block128 && CudaEnvFlagEnabled(
-                    "FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT")) {
+                    "WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT")) {
                 throw std::runtime_error(
                     "strict SM90 Block128 FP8 W8A8 MoE Triton execution failed");
             }
@@ -8971,7 +8971,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 return;
             }
 
-            if (CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_GROUPED_INDEXED") &&
+            if (CudaEnvFlagEnabled("WEAVEINFER_CUDA_MOE_GROUPED_INDEXED") &&
                 TryCudaMergeMOELargeBatchFp8Grouped(
                     input, output, indexData, scoreData, batch, topk,
                     w1, w2, weights, weightsBatch, sharedScale, gateType)) {
@@ -9165,8 +9165,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
 // printf("[DoCudaMergeMOE] total: %f s.\n", totalTime);
     }
 
-    void CudaMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeMOE::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &index = *(datas.find("index")->second);
@@ -9256,7 +9256,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             return;
         }
         if (allowTriton && isFp8Block128 &&
-            CudaEnvFlagEnabled("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT")) {
+            CudaEnvFlagEnabled("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT")) {
             ErrorInFastLLM("SM90 Block128 FP8 FusedMOE target path failed in strict mode.\n");
         }
 
@@ -9279,8 +9279,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         }
     }
 
-    void CudaFusedMOE::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaFusedMOE::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &index = *(datas.find("index")->second);
         Data &gate = *(datas.find("gate")->second);
@@ -9294,8 +9294,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         }
     }
 
-    void CudaFusedMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaFusedMOE::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &index = *(datas.find("index")->second);
@@ -9314,8 +9314,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                        gateType, swigluLimit, allowTriton);
     }
 
-    void CudaMergeAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeAttention::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight1 = *(datas.find("weight1")->second);
         Data &output = *(datas.find("output")->second);
@@ -9325,8 +9325,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         output.Resize(dims);
     }
 
-    void CudaMergeAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMergeAttention::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight0 = *(datas.find("weight0")->second);
         Data &bias0 = *(datas.find("bias0")->second);
@@ -9421,8 +9421,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         DoCudaLinear(qkv, weight1, bias1, output);
     }
 
-    void CudaAppendPagedCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         PagedCacheManager &pagedCacheManager = *((PagedCacheManager*)datas.find("pagedCacheManager")->second);
@@ -9483,8 +9483,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         }
     }
 
-    void CudaAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
 
@@ -9516,7 +9516,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             (remainingAfterFirst + pageLen - 1) / pageLen;
         bool useMultiPageCopy =
             CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_PAGED_CACHE_MULTI_PAGE_COPY", true) &&
+                "WEAVEINFER_CUDA_PAGED_CACHE_MULTI_PAGE_COPY", true) &&
             seqLen > 0 && appendPageCount > 1 && appendPageCount <= 256;
         if (useMultiPageCopy) {
             std::vector<int> appendPages;
@@ -9613,8 +9613,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         FastllmCudaHalfPagedAttention(q, k, v, output, group, scale, inited);
     }
 
-    void CudaAttentionPagedOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionPagedOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -9626,8 +9626,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         DoCudaAttentionPaged(q, k, v, output, group, scale, inited);
     }
 
-    void CudaAppendPagedCacheBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data **currentCaches = (Data**)(datas.find("currentCaches")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
@@ -9665,8 +9665,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         }
     }
 
-    void CudaAppendPagedCacheBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendPagedCacheBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second); // batch, num_heads, head_dim
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
@@ -9694,8 +9694,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         );
     }
 
-    void CudaGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
@@ -9959,8 +9959,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
     }
 #endif
 
-    void CudaAttentionPagedBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionPagedBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kCaches = *(datas.find("kCaches")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
@@ -9981,8 +9981,8 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         DoCudaAttentionPagedBatch(q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale, attentionType, inited, sync, enableCudaGraph, flashInferCudaGraph, windowLeft);
     }
 
-    void CudaGeneratePagedBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaGeneratePagedBatchParamsOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);
@@ -10106,7 +10106,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
         if (batch == 1 && !lastPageLensOnDevice &&
             totalPageSlots <= 256 &&
             CudaEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_PAGED_BATCH_PARAMS_SINGLE_KERNEL", true)) {
+                "WEAVEINFER_CUDA_PAGED_BATCH_PARAMS_SINGLE_KERNEL", true)) {
             singleBatchPrepared = FastllmCudaPreparePagedBatchParamsSingle(
                 (int32_t*)qSizes.cudaData,
                 (int32_t*)pageSizes.cudaData,

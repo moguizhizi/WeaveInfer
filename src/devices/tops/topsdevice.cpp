@@ -50,7 +50,7 @@
   }
 
 
-namespace fastllm {
+namespace weaveinfer {
     TopsDevice::TopsDevice() {
         this->deviceType = "tops";
         this->ops["Linear"] = (BaseOperator *) (new TopsLinearOp());
@@ -74,8 +74,8 @@ namespace fastllm {
         return true;
     }
 
-    void TopsLinearOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void TopsLinearOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -91,8 +91,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    bool TopsLinearOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool TopsLinearOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }

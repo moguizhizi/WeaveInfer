@@ -11,7 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {

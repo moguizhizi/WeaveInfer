@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8)
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -34,7 +34,7 @@
 #include "cutlass/numeric_types.h"
 #include "cutlass/util/packed_stride.hpp"
 
-namespace fastllm_w8a8_dense_detail {
+namespace weaveinfer_w8a8_dense_detail {
 using namespace cute;
 
 using BackendState = FastllmCudaFp8W8A8BackendState;
@@ -89,35 +89,35 @@ struct ScaleCache {
     int count = 0;
 };
 
-using WeightCacheKey = std::tuple<const fastllm::Data *, const fastllm::Data *,
-                                  int, fastllm::DataType>;
+using WeightCacheKey = std::tuple<const weaveinfer::Data *, const weaveinfer::Data *,
+                                  int, weaveinfer::DataType>;
 
 std::mutex scratchMutex;
 std::map<int, ExecutionScratch> executionScratch;
 std::mutex backendMutex;
-std::map<std::pair<const fastllm::Data *, int>, BackendState> backendStates;
+std::map<std::pair<const weaveinfer::Data *, int>, BackendState> backendStates;
 std::mutex weightCacheMutex;
 std::map<WeightCacheKey, WeightCache> weightCaches;
-std::map<std::pair<const fastllm::Data *, int>, ScaleCache> scaleCaches;
+std::map<std::pair<const weaveinfer::Data *, int>, ScaleCache> scaleCaches;
 
 static bool Enabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_W8A8");
+    const char *value = std::getenv("WEAVEINFER_CUDA_W8A8");
     return value == nullptr || value[0] == '\0' || value[0] != '0';
 }
 
 static bool StrictEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_W8A8_STRICT");
+    const char *value = std::getenv("WEAVEINFER_CUDA_W8A8_STRICT");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 static bool TraceEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_W8A8_TRACE");
+    const char *value = std::getenv("WEAVEINFER_CUDA_W8A8_TRACE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 static bool ForceGemmFailureForTest() {
     const char *value = std::getenv(
-        "FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+        "WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -135,13 +135,13 @@ static void Trace(const char *path, const char *reason,
                  path, reason, m, n, k, FastllmCudaRuntimeArch());
 }
 
-static BackendState GetBackendState(const fastllm::Data &weight, int device) {
+static BackendState GetBackendState(const weaveinfer::Data &weight, int device) {
     std::lock_guard<std::mutex> guard(backendMutex);
     auto it = backendStates.find({&weight, device});
     return it == backendStates.end() ? BackendState::Uninitialized : it->second;
 }
 
-static void SetBackendState(const fastllm::Data &weight, int device,
+static void SetBackendState(const weaveinfer::Data &weight, int device,
                             BackendState state) {
     std::lock_guard<std::mutex> guard(backendMutex);
     backendStates[{&weight, device}] = state;
@@ -465,8 +465,8 @@ static void ReleaseScaleCache(ScaleCache &cache) {
     cache = ScaleCache();
 }
 
-static ScaleCache *GetScaleCache(fastllm::Data &weight, int device) {
-    const std::pair<const fastllm::Data *, int> key{&weight, device};
+static ScaleCache *GetScaleCache(weaveinfer::Data &weight, int device) {
+    const std::pair<const weaveinfer::Data *, int> key{&weight, device};
     auto found = scaleCaches.find(key);
 
     if (found != scaleCaches.end()) {
@@ -501,7 +501,7 @@ static ScaleCache *GetScaleCache(fastllm::Data &weight, int device) {
     return &inserted.first->second;
 }
 
-static void ReleaseWeightCacheForDevice(const fastllm::Data *weight,
+static void ReleaseWeightCacheForDevice(const weaveinfer::Data *weight,
                                         int device) {
     std::lock_guard<std::mutex> guard(weightCacheMutex);
     int originalDevice = 0;
@@ -543,15 +543,15 @@ static void ReleaseWeightCacheForDevice(const fastllm::Data *weight,
  * @return 成功时返回地址稳定的参数缓存；失败时返回nullptr。
  */
 template <typename Output>
-static WeightCache *GetWeightCache(fastllm::Data &weight,
-                                   const fastllm::Data &bias,
+static WeightCache *GetWeightCache(weaveinfer::Data &weight,
+                                   const weaveinfer::Data &bias,
                                    int device, int n, int k,
                                    bool needAzpAdj = false,
                                    int32_t azpMultiplier = 1) {
-    const fastllm::DataType outputType =
+    const weaveinfer::DataType outputType =
         std::is_same_v<Output, cutlass::half_t>
-            ? fastllm::DataType::FLOAT16
-            : fastllm::DataType::BFLOAT16;
+            ? weaveinfer::DataType::FLOAT16
+            : weaveinfer::DataType::BFLOAT16;
     const WeightCacheKey key{&weight, &bias, device, outputType};
 
     std::lock_guard<std::mutex> guard(weightCacheMutex);
@@ -904,7 +904,7 @@ struct Sm90Int8AzpDenseKernel {
     struct GemmKernel : EnableSm90Only<Base> {};
 };
 
-#if defined(FASTLLM_CUTLASS_W8A8_SM90)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM90)
 /**
  * 定义与vLLM SM90标准FP8 scaled-mm一致的CUTLASS GEMM。
  *
@@ -1173,7 +1173,7 @@ bool DispatchAzp(const int8_t *a, const int8_t *b, Output *d,
         perChannel, azpAdj, azp, bias, m, n, k, stream, scratch);
 }
 
-#if defined(FASTLLM_CUTLASS_W8A8_SM90)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM90)
 /**
  * 提交一次SM90标准FP8 W8A8 GEMM，并处理可选的A/B转置计算。
  *
@@ -1249,7 +1249,7 @@ bool Dispatch(int arch, Element const *a, Element const *b, Output *d,
               const Output *bias,
               int m, int n, int k, cudaStream_t stream,
               ExecutionScratch &scratch) {
-#if defined(FASTLLM_CUTLASS_W8A8_SM90)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM90)
     if constexpr (std::is_same_v<Element, cutlass::float_e4m3_t>) {
         if (arch != 90) return false;
 
@@ -1371,7 +1371,7 @@ bool Dispatch(int arch, Element const *a, Element const *b, Output *d,
                       bias, m, n, k, stream, scratch);
     }
 #endif
-#if defined(FASTLLM_CUTLASS_W8A8_SM120)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM120)
     if constexpr (std::is_same_v<Element, cutlass::float_e4m3_t>) {
         if (arch != 120) return false;
         if (m <= 16) {
@@ -1447,8 +1447,8 @@ bool Dispatch(int arch, Element const *a, Element const *b, Output *d,
  *         scale/bias准备、CUTLASS分派或CUDA kernel启动失败。
  */
 template <typename Input, typename Quant, typename Output, int MaxValue>
-bool Execute(const fastllm::Data &input, fastllm::Data &weight,
-             const fastllm::Data &bias, fastllm::Data &output,
+bool Execute(const weaveinfer::Data &input, weaveinfer::Data &weight,
+             const weaveinfer::Data &bias, weaveinfer::Data &output,
              int m, int k, int n, int arch) {
     ExecutionScratch *scratch = GetExecutionScratch(
         (size_t)m * k * sizeof(Quant), (size_t)m * sizeof(float));
@@ -1496,8 +1496,8 @@ bool Execute(const fastllm::Data &input, fastllm::Data &weight,
  * @return true表示激活量化、AZP参数准备和CUTLASS GEMM均成功。
  */
 template <typename Input, typename Output>
-bool ExecuteInt8(const fastllm::Data &input, fastllm::Data &weight,
-                 const fastllm::Data &bias, fastllm::Data &output,
+bool ExecuteInt8(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                 const weaveinfer::Data &bias, weaveinfer::Data &output,
                  int m, int k, int n) {
     const bool asymmetric = !weight.w8a8InputSymmetric;
     const bool staticAzp = asymmetric && !weight.w8a8InputDynamic;
@@ -1575,7 +1575,7 @@ bool ExecuteInt8(const fastllm::Data &input, fastllm::Data &weight,
           success ? "success" : "INT8 GEMM failed", m, n, k);
     return success;
 }
-} // namespace fastllm_w8a8_dense_detail
+} // namespace weaveinfer_w8a8_dense_detail
 #endif
 
 /**
@@ -1587,9 +1587,9 @@ bool ExecuteInt8(const fastllm::Data &input, fastllm::Data &weight,
  *
  * @param weight 即将销毁、覆盖或迁移的权重；nullptr表示无需处理。
  */
-void FastllmCudaReleaseFp8W8A8BackendState(const fastllm::Data *weight) {
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8)
-    using namespace fastllm_w8a8_dense_detail;
+void FastllmCudaReleaseFp8W8A8BackendState(const weaveinfer::Data *weight) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8)
+    using namespace weaveinfer_w8a8_dense_detail;
     if (weight == nullptr) return;
     {
         std::lock_guard<std::mutex> guard(backendMutex);
@@ -1633,9 +1633,9 @@ void FastllmCudaReleaseFp8W8A8BackendState(const fastllm::Data *weight) {
 }
 
 FastllmCudaFp8W8A8BackendState FastllmCudaGetFp8W8A8BackendState(
-        const fastllm::Data &weight, int device) {
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8)
-    return fastllm_w8a8_dense_detail::GetBackendState(weight, device);
+        const weaveinfer::Data &weight, int device) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8)
+    return weaveinfer_w8a8_dense_detail::GetBackendState(weight, device);
 #else
     (void)weight;
     (void)device;
@@ -1656,13 +1656,13 @@ FastllmCudaFp8W8A8BackendState FastllmCudaGetFp8W8A8BackendState(
  * @return true表示权重已处于Prepared/Cutlass；false表示不是目标格式或
  *         已固定交给Legacy。
  */
-bool FastllmCudaTryPrepareFp8W8A8Weight(fastllm::Data &weight) {
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8) && \
-    (defined(FASTLLM_CUTLASS_W8A8_SM90) || \
-     defined(FASTLLM_CUTLASS_W8A8_SM120))
-    using namespace fastllm_w8a8_dense_detail;
-    if (weight.dataType != fastllm::DataType::FP8_E4M3 ||
-        weight.weightType != fastllm::WeightType::LINEAR ||
+bool FastllmCudaTryPrepareFp8W8A8Weight(weaveinfer::Data &weight) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8) && \
+    (defined(WEAVEINFER_CUTLASS_W8A8_SM90) || \
+     defined(WEAVEINFER_CUTLASS_W8A8_SM120))
+    using namespace weaveinfer_w8a8_dense_detail;
+    if (weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
+        weight.weightType != weaveinfer::WeightType::LINEAR ||
         weight.dims.size() != 2) return false;
     const int device = FastllmCudaGetDevice();
     const BackendState state = GetBackendState(weight, device);
@@ -1670,10 +1670,10 @@ bool FastllmCudaTryPrepareFp8W8A8Weight(fastllm::Data &weight) {
     if (state == BackendState::Rejected) return false;
     const int arch = FastllmCudaRuntimeArch();
     bool archSupported = false;
-#if defined(FASTLLM_CUTLASS_W8A8_SM90)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM90)
     archSupported = archSupported || arch == 90;
 #endif
-#if defined(FASTLLM_CUTLASS_W8A8_SM120)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM120)
     archSupported = archSupported || arch == 120;
 #endif
 
@@ -1736,24 +1736,24 @@ bool FastllmCudaTryPrepareFp8W8A8Weight(fastllm::Data &weight) {
  *         或资源/kernel提交失败。
  */
 bool FastllmCudaCutlassLinearInt8W8A8Sm90(
-    const fastllm::Data &input, fastllm::Data &weight,
-    const fastllm::Data &bias, fastllm::Data &output, int m, int k, int n) {
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8) && defined(FASTLLM_CUTLASS_W8A8_SM90)
-    using namespace fastllm_w8a8_dense_detail;
+    const weaveinfer::Data &input, weaveinfer::Data &weight,
+    const weaveinfer::Data &bias, weaveinfer::Data &output, int m, int k, int n) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8) && defined(WEAVEINFER_CUTLASS_W8A8_SM90)
+    using namespace weaveinfer_w8a8_dense_detail;
     if (!Enabled() || FastllmCudaRuntimeArch() != 90 ||
         m <= 0 || k <= 0 || n <= 0 ||
         k % 16 || n % 8 || input.cudaData == nullptr || weight.cudaData == nullptr ||
-        output.cudaData == nullptr || weight.dataType != fastllm::DataType::INT8_W8A8 ||
+        output.cudaData == nullptr || weight.dataType != weaveinfer::DataType::INT8_W8A8 ||
         weight.dims != std::vector<int>({n, k}) || weight.perChannelAxis != 0 ||
         !weight.mins.empty() || !weight.zeros.empty() || weight.scales.size() != (size_t)n ||
         (weight.w8a8InputSymmetric && weight.w8a8InputZeroPoint != 0) ||
         (!weight.w8a8InputDynamic && (!(weight.w8a8InputScale > 0.0f) ||
                                      !std::isfinite(weight.w8a8InputScale))) ||
-        (input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 && input.dataType != weaveinfer::DataType::BFLOAT16) ||
         output.dataType != input.dataType ||
-        (!bias.dims.empty() && (bias.dataType != fastllm::DataType::FLOAT32 ||
+        (!bias.dims.empty() && (bias.dataType != weaveinfer::DataType::FLOAT32 ||
                                bias.cudaData == nullptr || bias.Count(0) != n))) return false;
-    if (input.dataType == fastllm::DataType::FLOAT16)
+    if (input.dataType == weaveinfer::DataType::FLOAT16)
         return ExecuteInt8<half, cutlass::half_t>(
             input, weight, bias, output, m, k, n);
     return ExecuteInt8<__nv_bfloat16, cutlass::bfloat16_t>(
@@ -1792,15 +1792,15 @@ bool FastllmCudaCutlassLinearInt8W8A8Sm90(
  *         Legacy。严格模式及固定Cutlass后的失败通过异常报告。
  */
 bool FastllmCudaCutlassLinearFp8W8A8(
-    const fastllm::Data &input, fastllm::Data &weight,
-    const fastllm::Data &bias, fastllm::Data &output, int m, int k, int n) {
-#if defined(FASTLLM_ENABLE_CUTLASS_W8A8) && \
-    (defined(FASTLLM_CUTLASS_W8A8_SM90) || \
-     defined(FASTLLM_CUTLASS_W8A8_SM120))
-    using namespace fastllm_w8a8_dense_detail;
+    const weaveinfer::Data &input, weaveinfer::Data &weight,
+    const weaveinfer::Data &bias, weaveinfer::Data &output, int m, int k, int n) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_W8A8) && \
+    (defined(WEAVEINFER_CUTLASS_W8A8_SM90) || \
+     defined(WEAVEINFER_CUTLASS_W8A8_SM120))
+    using namespace weaveinfer_w8a8_dense_detail;
     // 本入口只接管标准FP8权重及per-channel/tensorwise scale；blockwise
     // 等其他布局继续交给原有后端。
-    if (weight.dataType != fastllm::DataType::FP8_E4M3) return false;
+    if (weight.dataType != weaveinfer::DataType::FP8_E4M3) return false;
 
     const int device = FastllmCudaGetDevice();
     const int arch = FastllmCudaRuntimeArch();
@@ -1818,10 +1818,10 @@ bool FastllmCudaCutlassLinearFp8W8A8(
     const bool selecting = state == BackendState::Uninitialized ||
                            state == BackendState::Prepared;
     bool archSupported = false;
-#if defined(FASTLLM_CUTLASS_W8A8_SM90)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM90)
     archSupported = archSupported || arch == 90;
 #endif
-#if defined(FASTLLM_CUTLASS_W8A8_SM120)
+#if defined(WEAVEINFER_CUTLASS_W8A8_SM120)
     archSupported = archSupported || arch == 120;
 #endif
 
@@ -1839,11 +1839,11 @@ bool FastllmCudaCutlassLinearFp8W8A8(
               weight.scales.size() != (size_t)n)) {
         failure = "weight scale layout mismatch";
     }
-    else if (input.dataType != fastllm::DataType::FLOAT16 &&
-             input.dataType != fastllm::DataType::BFLOAT16) failure = "input is not FP16/BF16";
+    else if (input.dataType != weaveinfer::DataType::FLOAT16 &&
+             input.dataType != weaveinfer::DataType::BFLOAT16) failure = "input is not FP16/BF16";
     else if (output.dataType != input.dataType) failure = "output dtype differs from input";
     else if (!bias.dims.empty() &&
-             (bias.dataType != fastllm::DataType::FLOAT32 ||
+             (bias.dataType != weaveinfer::DataType::FLOAT32 ||
               bias.cudaData == nullptr || bias.Count(0) != n)) {
         failure = "bias must be empty or FP32[N] on CUDA";
     }
@@ -1863,7 +1863,7 @@ bool FastllmCudaCutlassLinearFp8W8A8(
         ThrowFixedBackend(arch, failure);
     }
 
-    const bool ok = input.dataType == fastllm::DataType::FLOAT16
+    const bool ok = input.dataType == weaveinfer::DataType::FLOAT16
         ? Execute<half, cutlass::float_e4m3_t, cutlass::half_t, 448>(
               input, weight, bias, output, m, k, n, arch)
         : Execute<__nv_bfloat16, cutlass::float_e4m3_t,
@@ -1914,8 +1914,8 @@ bool FastllmCudaCutlassLinearFp8W8A8(
  * @return 运行时为SM120时转发到通用Dense FP8 W8A8入口，否则返回false。
  */
 bool FastllmCudaCutlassLinearFp8W8A8Sm120(
-    const fastllm::Data &input, fastllm::Data &weight,
-    const fastllm::Data &bias, fastllm::Data &output, int m, int k, int n) {
+    const weaveinfer::Data &input, weaveinfer::Data &weight,
+    const weaveinfer::Data &bias, weaveinfer::Data &output, int m, int k, int n) {
     if (FastllmCudaRuntimeArch() != 120) return false;
 
     return FastllmCudaCutlassLinearFp8W8A8(

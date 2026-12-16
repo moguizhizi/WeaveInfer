@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace {
 
@@ -108,4 +108,4 @@ void Sm70ExpertGemm(const half *input, const half *weight, const half *bias, voi
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

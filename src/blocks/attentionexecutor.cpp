@@ -1,7 +1,7 @@
 #include "blocks/attentionexecutor.h"
 #include "utils.h"
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         /** 返回模型KV Cache布局的配置名称。 */
         const char *LayoutName(ModelKVCacheLayout layout) {

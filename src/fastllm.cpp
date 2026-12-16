@@ -5,7 +5,7 @@
 #include "utils.h"
 
 #include "fastllm.h"
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
 #include "weight_offload.h"
 #endif
 #include <memory>
@@ -56,9 +56,9 @@ namespace py = pybind11;
 
 #include <mutex>
 
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
-namespace fastllm {
+namespace weaveinfer {
     extern BF16ToFP32Manager bf16tofp32;
 
     namespace {
@@ -155,7 +155,7 @@ namespace fastllm {
             // failure is not recoverable at this layer, so fail the complete TP
             // process promptly; the serving supervisor can restart it and
             // clients receive a connection failure instead of an infinite wait.
-            fprintf(stderr, "FastLLM fatal CUDA allocation error: %s", msg.c_str());
+            fprintf(stderr, "WeaveInfer fatal CUDA allocation error: %s", msg.c_str());
             fflush(stdout);
             fflush(stderr);
             std::_Exit(EXIT_FAILURE);
@@ -338,7 +338,7 @@ namespace fastllm {
             callback({stage, current, total, completedBytes, totalBytes});
         }
     }
-    static FastllmEnv fastllmEnv;
+    static WeaveInferEnv weaveinferEnv;
 
     static std::map <DataType, int> DataTypeBits = {
         {DataType::FLOAT32, 32}, {DataType::BFLOAT16, 16}, {DataType::INT16, 16}, 
@@ -348,12 +348,12 @@ namespace fastllm {
         {DataType::NVFP4, 4}
     };
 
-    FastllmEnv::FastllmEnv() {
-        const char *activateNumaEnv = std::getenv("FASTLLM_ACTIVATE_NUMA");
+    WeaveInferEnv::WeaveInferEnv() {
+        const char *activateNumaEnv = std::getenv("WEAVEINFER_ACTIVATE_NUMA");
         std::string activateNumaValue = activateNumaEnv ? activateNumaEnv : "";
         this->activateNuma = !activateNumaValue.empty() && activateNumaValue != "OFF";
 
-        const char *numaThreadsEnv = std::getenv("FASTLLM_NUMA_THREADS");
+        const char *numaThreadsEnv = std::getenv("WEAVEINFER_NUMA_THREADS");
         if (numaThreadsEnv != nullptr) {
             int value = atoi(numaThreadsEnv);
             if (value > 0) {
@@ -361,7 +361,7 @@ namespace fastllm {
             }
         }
 
-        const char *numasEnv = std::getenv("FASTLLM_NUMAS");
+        const char *numasEnv = std::getenv("WEAVEINFER_NUMAS");
         if (numasEnv != nullptr) {
             int value = atoi(numasEnv);
             if (value > 0) {
@@ -369,34 +369,34 @@ namespace fastllm {
             }
         }
 
-        const char *cudaSyncEnv = std::getenv("FASTLLM_CUDA_SYNC");
+        const char *cudaSyncEnv = std::getenv("WEAVEINFER_CUDA_SYNC");
         this->cudaSync = cudaSyncEnv != nullptr && std::strcmp(cudaSyncEnv, "1") == 0;
 
-        this->printLogits = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_PRINT_LOGITS"));
-        this->printProfile = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_PRINT_PROFILE"));
-        this->skipWarmup = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_SKIP_WARMUP"));
-        this->cudaGraph = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_CUDA_GRAPH"));
-        this->cudaMemCheck = IsEnvValueEnabledUnlessFalseIgnoreCase(std::getenv("FASTLLM_CUDA_MEM_CHECK"));
-        this->cudaTriton = IsEnvValueTrueIgnoreCase(std::getenv("FASTLLM_CUDA_TRITON"));
+        this->printLogits = IsEnvValueTrueIgnoreCase(std::getenv("WEAVEINFER_PRINT_LOGITS"));
+        this->printProfile = IsEnvValueTrueIgnoreCase(std::getenv("WEAVEINFER_PRINT_PROFILE"));
+        this->skipWarmup = IsEnvValueTrueIgnoreCase(std::getenv("WEAVEINFER_SKIP_WARMUP"));
+        this->cudaGraph = IsEnvValueTrueIgnoreCase(std::getenv("WEAVEINFER_CUDA_GRAPH"));
+        this->cudaMemCheck = IsEnvValueEnabledUnlessFalseIgnoreCase(std::getenv("WEAVEINFER_CUDA_MEM_CHECK"));
+        this->cudaTriton = IsEnvValueTrueIgnoreCase(std::getenv("WEAVEINFER_CUDA_TRITON"));
 
-        const char *useFusedTransferAttnEnv = std::getenv("FASTLLM_USE_FUSED_TRANSFER_ATTN");
+        const char *useFusedTransferAttnEnv = std::getenv("WEAVEINFER_USE_FUSED_TRANSFER_ATTN");
         if (useFusedTransferAttnEnv != nullptr && std::strcmp(useFusedTransferAttnEnv, "0") == 0) {
             this->useFusedTransferAttn = false;
         }
 
-        const char *useFusedGdnPrefillEnv = std::getenv("FASTLLM_USE_FUSED_GDN_PREFILL");
+        const char *useFusedGdnPrefillEnv = std::getenv("WEAVEINFER_USE_FUSED_GDN_PREFILL");
         if (useFusedGdnPrefillEnv != nullptr && std::strcmp(useFusedGdnPrefillEnv, "0") == 0) {
             this->useFusedGdnPrefill = false;
         }
 
-        const char *debugTokenIdEnv = std::getenv("FASTLLM_DEBUG_TOKEN_ID");
+        const char *debugTokenIdEnv = std::getenv("WEAVEINFER_DEBUG_TOKEN_ID");
         if (debugTokenIdEnv != nullptr) {
             this->debugTokenId = debugTokenIdEnv;
         }
     }
 
-    const FastllmEnv &GetFastllmEnv() {
-        return fastllmEnv;
+    const WeaveInferEnv &GetWeaveInferEnv() {
+        return weaveinferEnv;
     }
 
     void PrintInstructionInfo() {
@@ -432,7 +432,7 @@ namespace fastllm {
     }
 
     bool GetCudaEmbedding() {
-        return cudaEmbedding || GetFastllmEnv().cudaGraph;
+        return cudaEmbedding || GetWeaveInferEnv().cudaGraph;
     }
 
     bool GetCudaEmbeddingRequested() {
@@ -990,17 +990,17 @@ namespace fastllm {
         }
     };
 
-    Data::Data(fastllm::DataType type) {
+    Data::Data(weaveinfer::DataType type) {
         this->dataType = type;
         this->UpdateUnitSize();
     }
 
-    Data::Data(fastllm::DataType type, const std::vector<int> &dims) {
+    Data::Data(weaveinfer::DataType type, const std::vector<int> &dims) {
         this->dataType = type;
         Resize(dims);
     }
 
-    Data::Data(fastllm::DataType type, int ggmlType, const std::vector <int> &dims) {
+    Data::Data(weaveinfer::DataType type, int ggmlType, const std::vector <int> &dims) {
         this->dataType = type;
         this->ggmlType = (ggml_type)ggmlType;
         Resize(dims);
@@ -1023,7 +1023,7 @@ namespace fastllm {
         }
     }
 
-    Data::Data(fastllm::DataType type, const std::vector<int> &dims, const std::vector<float> &data) : Data::Data(type, dims) {
+    Data::Data(weaveinfer::DataType type, const std::vector<int> &dims, const std::vector<float> &data) : Data::Data(type, dims) {
         // std::cout<<"调用数值构造"<<std::endl;
         this->Allocate();
         if (type == DataType::FLOAT32) {
@@ -1053,7 +1053,7 @@ namespace fastllm {
     /**
      * 输出分页路径中空CUDA源张量的深拷贝现场。
      *
-     * 该诊断仅在FASTLLM_CUDA_PAGED_DEBUG启用时由Data::CopyFrom调用，最多
+     * 该诊断仅在WEAVEINFER_CUDA_PAGED_DEBUG启用时由Data::CopyFrom调用，最多
      * 输出前8个现场，避免同一错误在多层K/V Cache中级联刷屏。函数只读取
      * 张量元数据和主机调用栈，不读取设备内存，也不改变原有失败语义。
      *
@@ -2562,7 +2562,7 @@ namespace fastllm {
                 MultiCudaReleaseMoeWeightCaches(this);
                 FastllmCudaReleaseMergeMOEVllmMarlinCache(this);
             }
-#ifdef FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_MOE_DEEPGEMM_SM120
             FastllmCudaReleaseMergeMOEDeepGemmSm120Cache(this);
 #endif
         } else if (this->dataType == DataType::INT4_GROUP &&
@@ -2897,7 +2897,7 @@ namespace fastllm {
         }
     }
 
-    void Data::ToDevice(fastllm::DataDevice device, bool copyData) {
+    void Data::ToDevice(weaveinfer::DataDevice device, bool copyData) {
         if (device == DataDevice::CUDA) {
             ToDevice(device, curExecutor->GetDeviceIds("cuda"), copyData);
         } else {
@@ -2909,7 +2909,7 @@ namespace fastllm {
         }
     }
 
-    void Data::ToDevice(fastllm::DataDevice device, const std::vector <int> &deviceIds, bool copyData) {
+    void Data::ToDevice(weaveinfer::DataDevice device, const std::vector <int> &deviceIds, bool copyData) {
         // TODO: 同一个Weight切分到不同 Device 上
         // NOTICE: 目前还不支持，暂时只切到deviceIds[0]上
 
@@ -2920,7 +2920,7 @@ namespace fastllm {
         // TODO: 这里先直接跳过了
         return;
 #endif
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         if (cpuWeightStore) {
             if (device != DataDevice::CUDA ||
                 (!deviceIds.empty() && deviceIds != dataDeviceIds))
@@ -4089,7 +4089,7 @@ namespace fastllm {
                             bytes = (k * m + 1) / 2;
                         }
                         uDatas.resize(bytes);
-                        std::vector<fastllm::MultiThreadPerChannelQuantizationOp*> ops;
+                        std::vector<weaveinfer::MultiThreadPerChannelQuantizationOp*> ops;
                 
                         for (int i = 0; i < threadNum; i++) {
                             int end = cur + per;
@@ -4224,20 +4224,20 @@ namespace fastllm {
         }
     }
 
-    void WeightMap::AddEmptyWeight(const std::string &key, const std::vector<int> &dims, fastllm::DataType dataType) {
+    void WeightMap::AddEmptyWeight(const std::string &key, const std::vector<int> &dims, weaveinfer::DataType dataType) {
         this->weight[key] = Data(dataType, dims);
         this->weight[key].name = std::string(key);
         this->weight[key].isModelWeight = true;
     }
 
-    void WeightMap::AddEmptyGGMLWeight(const std::string &key, const std::vector<int> &dims, fastllm::DataType dataType, int ggmlType) {
+    void WeightMap::AddEmptyGGMLWeight(const std::string &key, const std::vector<int> &dims, weaveinfer::DataType dataType, int ggmlType) {
         this->weight[key] = Data(dataType, ggmlType, dims);
         this->weight[key].name = std::string(key);
         this->weight[key].isModelWeight = true;
     }
 
-    void WeightMap::AddWeight(const std::string &key, const std::vector<int> &dims, fastllm::DataType dataType,
-                              fastllm::WeightType weightType, fastllm::DataType oriDataType, uint8_t *oriData, int groupCnt) {
+    void WeightMap::AddWeight(const std::string &key, const std::vector<int> &dims, weaveinfer::DataType dataType,
+                              weaveinfer::WeightType weightType, weaveinfer::DataType oriDataType, uint8_t *oriData, int groupCnt) {
         if (weightType == WeightType::AUTO) {
             weightType = GetWeightType(key);
             if (weightType == WeightType::EMBEDDING) {
@@ -4286,7 +4286,7 @@ namespace fastllm {
                 bytes = (k * m + 1) / 2;
             }
             uDatas.resize(bytes);
-            std::vector<fastllm::MultiThreadGroupQuantizationOp*> ops;
+            std::vector<weaveinfer::MultiThreadGroupQuantizationOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per;
                 if (i == threadNum - 1) {
@@ -4336,7 +4336,7 @@ namespace fastllm {
                 bytes = (k * m + 1) / 2;
             }
             uDatas.resize(bytes);
-            std::vector<fastllm::MultiThreadPerChannelQuantizationOp*> ops;
+            std::vector<weaveinfer::MultiThreadPerChannelQuantizationOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per;
                 if (i == threadNum - 1) {
@@ -5012,7 +5012,7 @@ namespace fastllm {
         }, {}, {{"axis", axis}});
     }
 
-    void Silu(const fastllm::Data &input, fastllm::Data &output) {
+    void Silu(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Silu", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
@@ -5024,43 +5024,43 @@ namespace fastllm {
         }, {}, {});
     }
 
-    void Relu(const fastllm::Data &input, fastllm::Data &output) {
+    void Relu(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Relu", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Sigmoid(const fastllm::Data &input, fastllm::Data &output) {
+    void Sigmoid(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Sigmoid", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Exp(const fastllm::Data &input, fastllm::Data &output) {
+    void Exp(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Exp", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Gelu(const fastllm::Data &input, fastllm::Data &output) {
+    void Gelu(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Gelu", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void GeluNew(const fastllm::Data &input, fastllm::Data &output) {
+    void GeluNew(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("GeluNew", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Geglu(const fastllm::Data &input, fastllm::Data &output) {
+    void Geglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Geglu", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Swiglu(const fastllm::Data &input, fastllm::Data &output) {
+    void Swiglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("Swiglu", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
@@ -5079,13 +5079,13 @@ namespace fastllm {
         }, {}, {});
     }
 
-    void SwigluGptOss(const fastllm::Data &input, fastllm::Data &output) {
+    void SwigluGptOss(const weaveinfer::Data &input, weaveinfer::Data &output) {
         curExecutor->Run("SwigluGptOss", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {}, {});
     }
 
-    void Mul(const fastllm::Data &input, float v, fastllm::Data &output) {
+    void Mul(const weaveinfer::Data &input, float v, weaveinfer::Data &output) {
         curExecutor->Run("Mul", {
                 {"input", (Data*)&input}, {"output", &output}
         }, {{"v", v}}, {});

@@ -25,7 +25,7 @@ struct FastllmMoeFp8Traits;
 
 template <>
 struct FastllmMoeFp8Traits<half> {
-    static constexpr fastllm::DataType dataType = fastllm::DataType::FLOAT16;
+    static constexpr weaveinfer::DataType dataType = weaveinfer::DataType::FLOAT16;
 
     __device__ __forceinline__ static float toFloat(half value) {
         return __half2float(value);
@@ -46,7 +46,7 @@ struct FastllmMoeFp8Traits<half> {
 
 template <>
 struct FastllmMoeFp8Traits<__nv_bfloat16> {
-    static constexpr fastllm::DataType dataType = fastllm::DataType::BFLOAT16;
+    static constexpr weaveinfer::DataType dataType = weaveinfer::DataType::BFLOAT16;
 
     __device__ __forceinline__ static float toFloat(__nv_bfloat16 value) {
         return __bfloat162float(value);
@@ -4378,16 +4378,16 @@ static void LaunchFastllmGemmTypedFP8E4M3Block128AddTo(T *input, uint8_t *weight
 }
 
 template <typename T>
-static bool FastllmCudaTypedMatMulFP8E4M3Swiglu(const fastllm::Data &input, fastllm::Data &weight,
-                                                const fastllm::Data &bias, fastllm::Data &output,
+static bool FastllmCudaTypedMatMulFP8E4M3Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                                const weaveinfer::Data &bias, weaveinfer::Data &output,
                                                 int n, int m, int k) {
-    if (n != 1 || bias.dims.size() > 0 || weight.dataType != fastllm::DataType::FP8_E4M3 ||
+    if (n != 1 || bias.dims.size() > 0 || weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType || weight.blockM <= 0 || weight.blockK <= 0) {
         return false;
     }
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
-        output.dataDevice = fastllm::DataDevice::CUDA;
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
     }
     output.dataType = FastllmMoeFp8Traits<T>::dataType;
@@ -4402,19 +4402,19 @@ static bool FastllmCudaTypedMatMulFP8E4M3Swiglu(const fastllm::Data &input, fast
 }
 
 template <typename T>
-static bool FastllmCudaTypedMatMulFP8E4M3AddTo(const fastllm::Data &input, fastllm::Data &weight,
-                                               fastllm::Data &output, float alpha, bool overwrite,
+static bool FastllmCudaTypedMatMulFP8E4M3AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                               weaveinfer::Data &output, float alpha, bool overwrite,
                                                int n, int m, int k) {
-    if (n != 1 || weight.dataType != fastllm::DataType::FP8_E4M3 ||
+    if (n != 1 || weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
         output.dataType != FastllmMoeFp8Traits<T>::dataType ||
         weight.blockM <= 0 || weight.blockK <= 0) {
         return false;
     }
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, emptyBias, k);
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
-        output.dataDevice = fastllm::DataDevice::CUDA;
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
     }
     output.Allocate(false);
@@ -4428,15 +4428,15 @@ static bool FastllmCudaTypedMatMulFP8E4M3AddTo(const fastllm::Data &input, fastl
 }
 
 template <typename T>
-static bool FastllmCudaTypedMatMulFP8E4M3Block128Swiglu(const fastllm::Data &input, fastllm::Data &weight,
-                                                        const fastllm::Data &bias, fastllm::Data &output,
+static bool FastllmCudaTypedMatMulFP8E4M3Block128Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                                        const weaveinfer::Data &bias, weaveinfer::Data &output,
                                                         int n, int m, int k) {
-    if (n != 1 || bias.dims.size() > 0 || weight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+    if (n != 1 || bias.dims.size() > 0 || weight.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType) {
         return false;
     }
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
-        output.dataDevice = fastllm::DataDevice::CUDA;
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
     }
     output.dataType = FastllmMoeFp8Traits<T>::dataType;
@@ -4451,16 +4451,16 @@ static bool FastllmCudaTypedMatMulFP8E4M3Block128Swiglu(const fastllm::Data &inp
 }
 
 template <typename T>
-static bool FastllmCudaTypedMatMulFP8E4M3Block128AddTo(const fastllm::Data &input, fastllm::Data &weight,
-                                                       fastllm::Data &output, float alpha, bool overwrite,
+static bool FastllmCudaTypedMatMulFP8E4M3Block128AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                                       weaveinfer::Data &output, float alpha, bool overwrite,
                                                        int n, int m, int k) {
-    if (n != 1 || weight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+    if (n != 1 || weight.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
         output.dataType != FastllmMoeFp8Traits<T>::dataType) {
         return false;
     }
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
-        output.dataDevice = fastllm::DataDevice::CUDA;
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
     }
     output.Allocate(false);
@@ -4473,19 +4473,19 @@ static bool FastllmCudaTypedMatMulFP8E4M3Block128AddTo(const fastllm::Data &inpu
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Swiglu<half>(input, weight, bias, output, n, m, k);
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float alpha, bool overwrite, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3AddTo<half>(input, weight, output, alpha, overwrite, n, m, k);
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Swiglu<__nv_bfloat16>(input, weight, bias, output, n, m, k);
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float alpha, bool overwrite, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3AddTo<__nv_bfloat16>(input, weight, output, alpha, overwrite, n, m, k);
 }
 
@@ -4535,7 +4535,7 @@ struct FastllmMoeFp8ExpertTable {
 static std::map<std::pair<int, const void*>, FastllmMoeFp8ExpertTable> fastllmMoeFp8ExpertTables;
 static std::mutex fastllmMoeFp8ExpertTablesMutex;
 
-bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
+bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(weaveinfer::Data **weights, int weightsBatch, int hidden, int inter,
                                                     void *packedGateWeights, void *packedGateScales,
                                                     void *packedDownWeights, void *packedDownScales,
                                                     int gateBlockM, int gateBlockK, int downBlockM, int downBlockK) {
@@ -4616,7 +4616,7 @@ bool FastllmCudaRegisterMoeFp8ExpertTableFromPacked(fastllm::Data **weights, int
     return true;
 }
 
-static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
+static bool FastllmGetMoeFp8ExpertTable(weaveinfer::Data **weights, int weightsBatch, int hidden, int inter,
                                         FastllmMoeFp8ExpertTable *&table) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1)) {
         return false;
@@ -4638,17 +4638,17 @@ static bool FastllmGetMoeFp8ExpertTable(fastllm::Data **weights, int weightsBatc
         return true;
     }
 
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     std::vector<uint8_t*> hGateWeights(experts), hDownWeights(experts);
     std::vector<float*> hGateScales(experts), hDownScales(experts);
     int gateBlockM = -1, gateBlockK = -1, downBlockM = -1, downBlockK = -1;
 
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
-        fastllm::Data *gateup = weights[idx];
-        fastllm::Data *down = weights[idx + 1];
+        weaveinfer::Data *gateup = weights[idx];
+        weaveinfer::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
-            gateup->dataType != fastllm::DataType::FP8_E4M3 || down->dataType != fastllm::DataType::FP8_E4M3 ||
+            gateup->dataType != weaveinfer::DataType::FP8_E4M3 || down->dataType != weaveinfer::DataType::FP8_E4M3 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
             down->dims[1] != inter || down->dims[0] != hidden ||
@@ -4720,7 +4720,7 @@ struct FastllmMoeFp8Block128ExpertTable {
 static std::map<std::pair<int, const void*>, FastllmMoeFp8Block128ExpertTable> fastllmMoeFp8Block128ExpertTables;
 static std::mutex fastllmMoeFp8Block128ExpertTablesMutex;
 
-static bool FastllmGetMoeFp8Block128ExpertTable(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
+static bool FastllmGetMoeFp8Block128ExpertTable(weaveinfer::Data **weights, int weightsBatch, int hidden, int inter,
                                                 FastllmMoeFp8Block128ExpertTable *&table) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
         hidden <= 0 || inter <= 0) {
@@ -4748,11 +4748,11 @@ static bool FastllmGetMoeFp8Block128ExpertTable(fastllm::Data **weights, int wei
     int downPerRow = inter + ((inter - 1) / 128 + 1) * (int)sizeof(float);
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
-        fastllm::Data *gateup = weights[idx];
-        fastllm::Data *down = weights[idx + 1];
+        weaveinfer::Data *gateup = weights[idx];
+        weaveinfer::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
-            gateup->dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
-            down->dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+            gateup->dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
+            down->dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
             down->dims[1] != inter || down->dims[0] != hidden ||
@@ -4782,15 +4782,15 @@ static bool FastllmGetMoeFp8Block128ExpertTable(fastllm::Data **weights, int wei
     return true;
 }
 
-static inline bool FastllmMoeNVFP4IsWeightType(fastllm::DataType type) {
-    return type == fastllm::DataType::NVFP4 ||
-           type == fastllm::DataType::NVFP4_BLOCK_16 ||
-           type == fastllm::DataType::NVFP4_BLOCK_16_E8M0;
+static inline bool FastllmMoeNVFP4IsWeightType(weaveinfer::DataType type) {
+    return type == weaveinfer::DataType::NVFP4 ||
+           type == weaveinfer::DataType::NVFP4_BLOCK_16 ||
+           type == weaveinfer::DataType::NVFP4_BLOCK_16_E8M0;
 }
 
-static inline bool FastllmMoeNVFP4ScaleE8M0(fastllm::DataType type) {
-    return type == fastllm::DataType::NVFP4 ||
-           type == fastllm::DataType::NVFP4_BLOCK_16_E8M0;
+static inline bool FastllmMoeNVFP4ScaleE8M0(weaveinfer::DataType type) {
+    return type == weaveinfer::DataType::NVFP4 ||
+           type == weaveinfer::DataType::NVFP4_BLOCK_16_E8M0;
 }
 
 struct FastllmMoeNVFP4Batch1Scratch {
@@ -4839,7 +4839,7 @@ struct FastllmMoeNVFP4ExpertTable {
 static std::map<std::pair<int, const void*>, FastllmMoeNVFP4ExpertTable> fastllmMoeNVFP4ExpertTables;
 static std::mutex fastllmMoeNVFP4ExpertTablesMutex;
 
-static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBatch, int hidden, int inter,
+static bool FastllmGetMoeNVFP4ExpertTable(weaveinfer::Data **weights, int weightsBatch, int hidden, int inter,
                                           FastllmMoeNVFP4ExpertTable *&table) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1)) {
         return false;
@@ -4849,15 +4849,15 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
         return false;
     }
 
-    fastllm::Data *firstGate = weights[2];
-    fastllm::Data *firstDown = weights[3];
+    weaveinfer::Data *firstGate = weights[2];
+    weaveinfer::Data *firstDown = weights[3];
     if (firstGate == nullptr || firstDown == nullptr ||
         !FastllmMoeNVFP4IsWeightType(firstGate->dataType) ||
         firstGate->dataType != firstDown->dataType) {
         return false;
     }
-    fastllm::DataType weightType = firstGate->dataType;
-    bool compact = weightType == fastllm::DataType::NVFP4;
+    weaveinfer::DataType weightType = firstGate->dataType;
+    bool compact = weightType == weaveinfer::DataType::NVFP4;
     bool scaleE8M0 = FastllmMoeNVFP4ScaleE8M0(weightType);
     int gateBlockK = compact ? firstGate->blockK : 0;
     int gateBlockM = compact ? firstGate->blockM : 0;
@@ -4888,8 +4888,8 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
     std::vector<uint8_t*> hGateWeights(experts), hDownWeights(experts);
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
-        fastllm::Data *gateup = weights[idx];
-        fastllm::Data *down = weights[idx + 1];
+        weaveinfer::Data *gateup = weights[idx];
+        weaveinfer::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
             gateup->dataType != weightType || down->dataType != weightType ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
@@ -4936,11 +4936,11 @@ static bool FastllmGetMoeNVFP4ExpertTable(fastllm::Data **weights, int weightsBa
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                       fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                       weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                        const float *scores, int topk, int hidden, int inter) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
 
@@ -4989,22 +4989,22 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1Indexed(const fastllm::Data &inpu
 
 template <typename T>
 static bool FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, float sharedScale, int topk, int hidden, int inter) {
     if (topk <= 0 || topk + 1 > 16 || hidden <= 0 || inter <= 0 ||
         indices == nullptr || scores == nullptr || sharedScale == 0.0f ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         weights == nullptr || weightsBatch < 4) {
         return false;
     }
 
-    fastllm::Data *sharedGateup = weights[0];
-    fastllm::Data *sharedDown = weights[1];
+    weaveinfer::Data *sharedGateup = weights[0];
+    weaveinfer::Data *sharedDown = weights[1];
     if (sharedGateup == nullptr || sharedDown == nullptr ||
-        sharedGateup->dataType != fastllm::DataType::FP8_E4M3 ||
-        sharedDown->dataType != fastllm::DataType::FP8_E4M3 ||
+        sharedGateup->dataType != weaveinfer::DataType::FP8_E4M3 ||
+        sharedDown->dataType != weaveinfer::DataType::FP8_E4M3 ||
         sharedGateup->dims.size() != 2 || sharedDown->dims.size() != 2 ||
         sharedGateup->dims[0] != inter * 2 || sharedGateup->dims[1] != hidden ||
         sharedDown->dims[0] != hidden || sharedDown->dims[1] != inter ||
@@ -5020,7 +5020,7 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8(
         return false;
     }
 
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*sharedGateup, emptyBias, inter);
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(*sharedDown, emptyBias, hidden);
     if (sharedGateup->extraCudaData.empty() || sharedGateup->extraCudaData[0] == nullptr ||
@@ -5061,15 +5061,15 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8(
     return true;
 }
 
-bool FastllmCudaHalfMergeMOENVFP4Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                               fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaHalfMergeMOENVFP4Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                               weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                const float *scores, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1Indexed<half>(
         input, w1, output, weights, weightsBatch, indices, scores, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOENVFP4Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                   fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaBFloat16MergeMOENVFP4Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                   weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                    const float *scores, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1Indexed<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, indices, scores, topk, hidden, inter);
@@ -5077,12 +5077,12 @@ bool FastllmCudaBFloat16MergeMOENVFP4Batch1Indexed(const fastllm::Data &input, f
 
 template <typename T>
 static bool FastllmCudaTypedMergeMOENVFP4Batch1ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *globalIndices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *globalIndices,
         const float *scores, int topk, int ownerRank, int ownerCount) {
     if (topk <= 0 || topk > 16 || ownerCount <= 0 || globalIndices == nullptr || scores == nullptr ||
         input.dims.empty() || input.dataType != FastllmMoeFp8Traits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
     int hidden = input.dims.back();
@@ -5123,8 +5123,8 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1ExpertParallel(
 }
 
 bool FastllmCudaHalfMergeMOENVFP4Batch1ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *globalIndices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *globalIndices,
         const float *scores, int topk, int ownerRank, int ownerCount) {
     return FastllmCudaTypedMergeMOENVFP4Batch1ExpertParallel<half>(
         input, w1, output, weights, weightsBatch, globalIndices, scores,
@@ -5132,8 +5132,8 @@ bool FastllmCudaHalfMergeMOENVFP4Batch1ExpertParallel(
 }
 
 bool FastllmCudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *globalIndices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *globalIndices,
         const float *scores, int topk, int ownerRank, int ownerCount) {
     return FastllmCudaTypedMergeMOENVFP4Batch1ExpertParallel<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, globalIndices, scores,
@@ -5141,8 +5141,8 @@ bool FastllmCudaBFloat16MergeMOENVFP4Batch1ExpertParallel(
 }
 
 bool FastllmCudaHalfMergeMOENVFP4Batch1IndexedSharedFP8(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, float sharedScale, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8<half>(
         input, w1, output, weights, weightsBatch, indices, scores,
@@ -5150,8 +5150,8 @@ bool FastllmCudaHalfMergeMOENVFP4Batch1IndexedSharedFP8(
 }
 
 bool FastllmCudaBFloat16MergeMOENVFP4Batch1IndexedSharedFP8(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, float sharedScale, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1IndexedSharedFP8<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, indices, scores,
@@ -5159,11 +5159,11 @@ bool FastllmCudaBFloat16MergeMOENVFP4Batch1IndexedSharedFP8(
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                           fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                           weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                            const float *scores, int batch, int topk, int hidden, int inter) {
     if (batch <= 0 || batch > 64 || topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;
     }
@@ -5211,30 +5211,30 @@ static bool FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &
     return true;
 }
 
-bool FastllmCudaHalfMergeMOENVFP4SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                   fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaHalfMergeMOENVFP4SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                   weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                    const float *scores, int batch, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed<half>(
         input, w1, output, weights, weightsBatch, indices, scores, batch, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOENVFP4SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                       fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaBFloat16MergeMOENVFP4SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                       weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                        const float *scores, int batch, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4SmallBatchIndexed<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, indices, scores, batch, topk, hidden, inter);
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOENVFP4GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                        fastllm::Data **weights, int weightsBatch,
+static bool FastllmCudaTypedMergeMOENVFP4GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                        weaveinfer::Data **weights, int weightsBatch,
                                                         const int *routeRows, const float *routeScales,
                                                         const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                         int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
     if (batch <= 0 || topk <= 0 || totalTasks <= 0 || maxExpertTasks <= 0 || hidden <= 0 || inter <= 0 ||
         routeRows == nullptr || routeScales == nullptr || routePositions == nullptr ||
         expertStarts == nullptr || expertCounts == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;
     }
@@ -5332,8 +5332,8 @@ static bool FastllmCudaTypedMergeMOENVFP4GroupedIndexed(const fastllm::Data &inp
     return true;
 }
 
-bool FastllmCudaHalfMergeMOENVFP4GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                fastllm::Data **weights, int weightsBatch,
+bool FastllmCudaHalfMergeMOENVFP4GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                weaveinfer::Data **weights, int weightsBatch,
                                                 const int *routeRows, const float *routeScales,
                                                 const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                 int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
@@ -5343,8 +5343,8 @@ bool FastllmCudaHalfMergeMOENVFP4GroupedIndexed(const fastllm::Data &input, fast
         batch, topk, totalTasks, maxExpertTasks, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOENVFP4GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                    fastllm::Data **weights, int weightsBatch,
+bool FastllmCudaBFloat16MergeMOENVFP4GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                    weaveinfer::Data **weights, int weightsBatch,
                                                     const int *routeRows, const float *routeScales,
                                                     const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                     int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
@@ -5355,12 +5355,12 @@ bool FastllmCudaBFloat16MergeMOENVFP4GroupedIndexed(const fastllm::Data &input, 
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                         fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                         weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                          const float *scores, int topk, int hidden, int inter,
                                                          bool allowWarpSpecialization) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
 
@@ -5395,8 +5395,8 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &in
     return true;
 }
 
-bool FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                 fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                 weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                  const float *scores, int topk, int hidden, int inter,
                                                  bool allowWarpSpecialization) {
     return FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed<half>(
@@ -5404,8 +5404,8 @@ bool FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input, fas
         allowWarpSpecialization);
 }
 
-bool FastllmCudaBFloat16MergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                     fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaBFloat16MergeMOEFP8E4M3Batch1Indexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                     weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                      const float *scores, int topk, int hidden, int inter,
                                                      bool allowWarpSpecialization) {
     return FastllmCudaTypedMergeMOEFP8E4M3Batch1Indexed<__nv_bfloat16>(
@@ -5415,12 +5415,12 @@ bool FastllmCudaBFloat16MergeMOEFP8E4M3Batch1Indexed(const fastllm::Data &input,
 
 template <typename T>
 static bool FastllmCudaTypedMergeMOEFP8E4M3Block128Batch1Indexed(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, int topk, int hidden, int inter) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
 
@@ -5454,16 +5454,16 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Block128Batch1Indexed(
 }
 
 bool FastllmCudaHalfMergeMOEFP8E4M3Block128Batch1Indexed(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3Block128Batch1Indexed<half>(
         input, w1, output, weights, weightsBatch, indices, scores, topk, hidden, inter);
 }
 
 bool FastllmCudaBFloat16MergeMOEFP8E4M3Block128Batch1Indexed(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-        fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+        weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
         const float *scores, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3Block128Batch1Indexed<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, indices, scores, topk, hidden, inter);
@@ -5471,22 +5471,22 @@ bool FastllmCudaBFloat16MergeMOEFP8E4M3Block128Batch1Indexed(
 
 template <typename T>
 static bool FastllmCudaTypedFusedMOEFP8E4M3(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
-        const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up, weaveinfer::Data &down,
+        const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit,
         bool allowWarpSpecialization) {
     if (batch <= 0 || topk <= 0 || hidden <= 0 || inter <= 0 || experts <= 0 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        index.dataDevice != fastllm::DataDevice::CUDA || index.dataType != fastllm::DataType::INT32 ||
-        score.dataDevice != fastllm::DataDevice::CUDA || score.dataType != fastllm::DataType::FLOAT32 ||
-        gate.dataDevice != fastllm::DataDevice::CUDA ||
-        up.dataDevice != fastllm::DataDevice::CUDA ||
-        down.dataDevice != fastllm::DataDevice::CUDA ||
-        gate.dataType != fastllm::DataType::FP8_E4M3 ||
-        up.dataType != fastllm::DataType::FP8_E4M3 ||
-        down.dataType != fastllm::DataType::FP8_E4M3 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        index.dataDevice != weaveinfer::DataDevice::CUDA || index.dataType != weaveinfer::DataType::INT32 ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA || score.dataType != weaveinfer::DataType::FLOAT32 ||
+        gate.dataDevice != weaveinfer::DataDevice::CUDA ||
+        up.dataDevice != weaveinfer::DataDevice::CUDA ||
+        down.dataDevice != weaveinfer::DataDevice::CUDA ||
+        gate.dataType != weaveinfer::DataType::FP8_E4M3 ||
+        up.dataType != weaveinfer::DataType::FP8_E4M3 ||
+        down.dataType != weaveinfer::DataType::FP8_E4M3 ||
         gate.cudaData == nullptr || up.cudaData == nullptr || down.cudaData == nullptr ||
         index.cudaData == nullptr || score.cudaData == nullptr ||
         gate.extraCudaData.empty() || up.extraCudaData.empty() || down.extraCudaData.empty()) {
@@ -5539,9 +5539,9 @@ static bool FastllmCudaTypedFusedMOEFP8E4M3(
 }
 
 bool FastllmCudaHalfFusedMOEFP8E4M3(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up,
-        fastllm::Data &down, const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up,
+        weaveinfer::Data &down, const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit,
         bool allowWarpSpecialization) {
     return FastllmCudaTypedFusedMOEFP8E4M3<half>(
@@ -5550,9 +5550,9 @@ bool FastllmCudaHalfFusedMOEFP8E4M3(
 }
 
 bool FastllmCudaBFloat16FusedMOEFP8E4M3(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up,
-        fastllm::Data &down, const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up,
+        weaveinfer::Data &down, const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit,
         bool allowWarpSpecialization) {
     return FastllmCudaTypedFusedMOEFP8E4M3<__nv_bfloat16>(
@@ -5562,21 +5562,21 @@ bool FastllmCudaBFloat16FusedMOEFP8E4M3(
 
 template <typename T>
 static bool FastllmCudaTypedFusedMOEFP8E4M3Block128(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
-        const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up, weaveinfer::Data &down,
+        const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit) {
     if (batch <= 0 || topk <= 0 || hidden <= 0 || inter <= 0 || experts <= 0 ||
         input.dataType != FastllmMoeFp8Traits<T>::dataType ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        index.dataDevice != fastllm::DataDevice::CUDA || index.dataType != fastllm::DataType::INT32 ||
-        score.dataDevice != fastllm::DataDevice::CUDA || score.dataType != fastllm::DataType::FLOAT32 ||
-        gate.dataDevice != fastllm::DataDevice::CUDA ||
-        up.dataDevice != fastllm::DataDevice::CUDA ||
-        down.dataDevice != fastllm::DataDevice::CUDA ||
-        gate.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
-        up.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
-        down.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        index.dataDevice != weaveinfer::DataDevice::CUDA || index.dataType != weaveinfer::DataType::INT32 ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA || score.dataType != weaveinfer::DataType::FLOAT32 ||
+        gate.dataDevice != weaveinfer::DataDevice::CUDA ||
+        up.dataDevice != weaveinfer::DataDevice::CUDA ||
+        down.dataDevice != weaveinfer::DataDevice::CUDA ||
+        gate.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
+        up.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
+        down.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
         gate.cudaData == nullptr || up.cudaData == nullptr || down.cudaData == nullptr ||
         index.cudaData == nullptr || score.cudaData == nullptr) {
         return false;
@@ -5620,29 +5620,29 @@ static bool FastllmCudaTypedFusedMOEFP8E4M3Block128(
 }
 
 bool FastllmCudaHalfFusedMOEFP8E4M3Block128(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up,
-        fastllm::Data &down, const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up,
+        weaveinfer::Data &down, const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit) {
     return FastllmCudaTypedFusedMOEFP8E4M3Block128<half>(
         input, gate, up, down, index, score, w1, output, batch, topk, hidden, inter, experts, swigluLimit);
 }
 
 bool FastllmCudaBFloat16FusedMOEFP8E4M3Block128(
-        const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up,
-        fastllm::Data &down, const fastllm::Data &index, const fastllm::Data &score,
-        fastllm::Data &w1, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up,
+        weaveinfer::Data &down, const weaveinfer::Data &index, const weaveinfer::Data &score,
+        weaveinfer::Data &w1, weaveinfer::Data &output,
         int batch, int topk, int hidden, int inter, int experts, float swigluLimit) {
     return FastllmCudaTypedFusedMOEFP8E4M3Block128<__nv_bfloat16>(
         input, gate, up, down, index, score, w1, output, batch, topk, hidden, inter, experts, swigluLimit);
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                             fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+static bool FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                             weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                              const float *scores, int batch, int topk, int hidden, int inter) {
     if (batch <= 0 || batch > 64 || topk <= 0 || hidden <= 0 || inter <= 0 || indices == nullptr || scores == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;
     }
@@ -5676,30 +5676,30 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed(const fastllm::Data
     return true;
 }
 
-bool FastllmCudaHalfMergeMOEFP8E4M3SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                     fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaHalfMergeMOEFP8E4M3SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                     weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                      const float *scores, int batch, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed<half>(
         input, w1, output, weights, weightsBatch, indices, scores, batch, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOEFP8E4M3SmallBatchIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                         fastllm::Data **weights, int weightsBatch, const int32_t *indices,
+bool FastllmCudaBFloat16MergeMOEFP8E4M3SmallBatchIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                         weaveinfer::Data **weights, int weightsBatch, const int32_t *indices,
                                                          const float *scores, int batch, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3SmallBatchIndexed<__nv_bfloat16>(
         input, w1, output, weights, weightsBatch, indices, scores, batch, topk, hidden, inter);
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                          fastllm::Data **weights, int weightsBatch,
+static bool FastllmCudaTypedMergeMOEFP8E4M3GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                          weaveinfer::Data **weights, int weightsBatch,
                                                           const int *routeRows, const float *routeScales,
                                                           const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                           int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
     if (batch <= 0 || topk <= 0 || totalTasks <= 0 || maxExpertTasks <= 0 || hidden <= 0 || inter <= 0 ||
         routeRows == nullptr || routeScales == nullptr || routePositions == nullptr ||
         expertStarts == nullptr || expertCounts == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.dims.size() == 0 || input.dims[0] != batch) {
         return false;
     }
@@ -5780,8 +5780,8 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &i
     return true;
 }
 
-bool FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                  fastllm::Data **weights, int weightsBatch,
+bool FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                  weaveinfer::Data **weights, int weightsBatch,
                                                   const int *routeRows, const float *routeScales,
                                                   const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                   int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
@@ -5791,8 +5791,8 @@ bool FastllmCudaHalfMergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fa
         batch, topk, totalTasks, maxExpertTasks, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2, fastllm::Data &output,
-                                                      fastllm::Data **weights, int weightsBatch,
+bool FastllmCudaBFloat16MergeMOEFP8E4M3GroupedIndexed(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2, weaveinfer::Data &output,
+                                                      weaveinfer::Data **weights, int weightsBatch,
                                                       const int *routeRows, const float *routeScales,
                                                       const int *routePositions, const int *expertStarts, const int *expertCounts,
                                                       int batch, int topk, int totalTasks, int maxExpertTasks, int hidden, int inter) {
@@ -5803,11 +5803,11 @@ bool FastllmCudaBFloat16MergeMOEFP8E4M3GroupedIndexed(const fastllm::Data &input
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                  fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                  weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                                   bool scoresOnCuda, int topk, int hidden, int inter) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA) {
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
 
@@ -5817,14 +5817,14 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1(const fastllm::Data &input, fa
         return false;
     }
 
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     std::vector<uint8_t*> hGateWeights(topk), hDownWeights(topk);
     std::vector<float*> hGateScales(topk), hDownScales(topk);
     for (int i = 0; i < topk; i++) {
-        fastllm::Data *gateup = gateups[i];
-        fastllm::Data *down = downs[i];
+        weaveinfer::Data *gateup = gateups[i];
+        weaveinfer::Data *down = downs[i];
         if (gateup == nullptr || down == nullptr ||
-            gateup->dataType != fastllm::DataType::FP8_E4M3 || down->dataType != fastllm::DataType::FP8_E4M3 ||
+            gateup->dataType != weaveinfer::DataType::FP8_E4M3 || down->dataType != weaveinfer::DataType::FP8_E4M3 ||
             gateup->blockM != gateBlockM || gateup->blockK != gateBlockK ||
             down->blockM != downBlockM || down->blockK != downBlockK ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
@@ -5840,10 +5840,10 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1(const fastllm::Data &input, fa
         hDownScales[i] = (float*)down->extraCudaData[0];
     }
 
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
-        w1.dataDevice = fastllm::DataDevice::CUDA;
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
+        w1.dataDevice = weaveinfer::DataDevice::CUDA;
         w1.dataDeviceIds = input.dataDeviceIds;
-        output.dataDevice = fastllm::DataDevice::CUDA;
+        output.dataDevice = weaveinfer::DataDevice::CUDA;
         output.dataDeviceIds = input.dataDeviceIds;
     }
     w1.dataType = FastllmMoeFp8Traits<T>::dataType;
@@ -5886,41 +5886,41 @@ static bool FastllmCudaTypedMergeMOEFP8E4M3Batch1(const fastllm::Data &input, fa
     return true;
 }
 
-bool FastllmCudaHalfMergeMOEFP8E4M3Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                          fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+bool FastllmCudaHalfMergeMOEFP8E4M3Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                          weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                           bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3Batch1<half>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOEFP8E4M3Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                              fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+bool FastllmCudaBFloat16MergeMOEFP8E4M3Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                              weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                               bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOEFP8E4M3Batch1<__nv_bfloat16>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
 template <typename T>
-static bool FastllmCudaTypedMergeMOENVFP4Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                                fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+static bool FastllmCudaTypedMergeMOENVFP4Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                                weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                                 bool scoresOnCuda, int topk, int hidden, int inter) {
     if (topk <= 0 || hidden <= 0 || inter <= 0 || scores == nullptr ||
-        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != FastllmMoeFp8Traits<T>::dataType || input.dataDevice != weaveinfer::DataDevice::CUDA ||
         gateups == nullptr || downs == nullptr || gateups[0] == nullptr || downs[0] == nullptr ||
         !FastllmMoeNVFP4IsWeightType(gateups[0]->dataType) || gateups[0]->dataType != downs[0]->dataType ||
-        gateups[0]->dataType == fastllm::DataType::NVFP4) {
+        gateups[0]->dataType == weaveinfer::DataType::NVFP4) {
         return false;
     }
 
-    fastllm::DataType weightType = gateups[0]->dataType;
+    weaveinfer::DataType weightType = gateups[0]->dataType;
     bool scaleE8M0 = FastllmMoeNVFP4ScaleE8M0(weightType);
     int gatePerRow = (int)FastllmMoeNVFP4Block16BytesPerRow(hidden, scaleE8M0);
     int downPerRow = (int)FastllmMoeNVFP4Block16BytesPerRow(inter, scaleE8M0);
 
     std::vector<uint8_t*> hGateWeights(topk), hDownWeights(topk);
     for (int i = 0; i < topk; i++) {
-        fastllm::Data *gateup = gateups[i];
-        fastllm::Data *down = downs[i];
+        weaveinfer::Data *gateup = gateups[i];
+        weaveinfer::Data *down = downs[i];
         if (gateup == nullptr || down == nullptr ||
             gateup->dataType != weightType || down->dataType != weightType ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
@@ -5981,32 +5981,32 @@ static bool FastllmCudaTypedMergeMOENVFP4Batch1(const fastllm::Data &input, fast
     return true;
 }
 
-bool FastllmCudaHalfMergeMOENVFP4Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                        fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+bool FastllmCudaHalfMergeMOENVFP4Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                        weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                         bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1<half>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
-bool FastllmCudaBFloat16MergeMOENVFP4Batch1(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-                                            fastllm::Data **gateups, fastllm::Data **downs, const float *scores,
+bool FastllmCudaBFloat16MergeMOENVFP4Batch1(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+                                            weaveinfer::Data **gateups, weaveinfer::Data **downs, const float *scores,
                                             bool scoresOnCuda, int topk, int hidden, int inter) {
     return FastllmCudaTypedMergeMOENVFP4Batch1<__nv_bfloat16>(
         input, w1, output, gateups, downs, scores, scoresOnCuda, topk, hidden, inter);
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3Block128Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3Block128Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Block128Swiglu<half>(input, weight, bias, output, n, m, k);
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3Block128AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3Block128AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float alpha, bool overwrite, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Block128AddTo<half>(input, weight, output, alpha, overwrite, n, m, k);
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3Block128Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Block128Swiglu<__nv_bfloat16>(input, weight, bias, output, n, m, k);
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float alpha, bool overwrite, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3Block128AddTo(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float alpha, bool overwrite, int n, int m, int k) {
     return FastllmCudaTypedMatMulFP8E4M3Block128AddTo<__nv_bfloat16>(input, weight, output, alpha, overwrite, n, m, k);
 }

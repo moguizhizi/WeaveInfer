@@ -20,135 +20,135 @@ namespace pyfastllm{
   // 对接不断更新的后端接口
   // 需优化，减少内存拷贝
   
-  fastllm::Data Embedding(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output){
-    fastllm::Embedding(input, weight, output);
-    // output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Embedding(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output){
+    weaveinfer::Embedding(input, weight, output);
+    // output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
-  fastllm::Data &RMSNorm(const fastllm::Data &input, const fastllm::Data &weight, float eps, fastllm::Data &output){
-    // fastllm::Data output;
+  weaveinfer::Data &RMSNorm(const weaveinfer::Data &input, const weaveinfer::Data &weight, float eps, weaveinfer::Data &output){
+    // weaveinfer::Data output;
     // std::cout<<"run rms norm"<<std::endl;
-    fastllm::RMSNorm(input, weight, eps, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+    weaveinfer::RMSNorm(input, weight, eps, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data LayerNorm(fastllm::Data &input, fastllm::Data &gamma, fastllm::Data &beta, int axis){
-    fastllm::Data output;
-    fastllm::LayerNorm(input, gamma, beta, axis, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data LayerNorm(weaveinfer::Data &input, weaveinfer::Data &gamma, weaveinfer::Data &beta, int axis){
+    weaveinfer::Data output;
+    weaveinfer::LayerNorm(input, gamma, beta, axis, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Linear(fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output){
-    // fastllm::Data output;
-    fastllm::Linear(input, weight, bias, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Linear(weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output){
+    // weaveinfer::Data output;
+    weaveinfer::Linear(input, weight, bias, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data MatMul(const fastllm::Data &input0, const fastllm::Data &input1, float alpha){
-    fastllm::Data output;
-    fastllm::MatMul(input0, input1, output, alpha);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data MatMul(const weaveinfer::Data &input0, const weaveinfer::Data &input1, float alpha){
+    weaveinfer::Data output;
+    weaveinfer::MatMul(input0, input1, output, alpha);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Attention(const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v, const fastllm::Data &mask,
-                   int group, float scale, int attentionType, fastllm::Data &output) {
-    fastllm::Attention(q, k, v, mask, output, group, scale, attentionType);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Attention(const weaveinfer::Data &q, const weaveinfer::Data &k, const weaveinfer::Data &v, const weaveinfer::Data &mask,
+                   int group, float scale, int attentionType, weaveinfer::Data &output) {
+    weaveinfer::Attention(q, k, v, mask, output, group, scale, attentionType);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Softmax(const fastllm::Data &input,int axis) {
-    fastllm::Data output;
-    fastllm::Softmax(input, output, axis);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Softmax(const weaveinfer::Data &input,int axis) {
+    weaveinfer::Data output;
+    weaveinfer::Softmax(input, output, axis);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Silu(const fastllm::Data &input) {
-    fastllm::Data output;
-    fastllm::Silu(input, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Silu(const weaveinfer::Data &input) {
+    weaveinfer::Data output;
+    weaveinfer::Silu(input, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Gelu(const fastllm::Data &input) {
-    fastllm::Data output;
-    fastllm::GeluNew(input, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Gelu(const weaveinfer::Data &input) {
+    weaveinfer::Data output;
+    weaveinfer::GeluNew(input, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Swiglu(const fastllm::Data &input, fastllm::Data &output) {
-    fastllm::Swiglu(input, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Swiglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
+    weaveinfer::Swiglu(input, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Mul(const fastllm::Data &input, float v, fastllm::Data &output){
-    fastllm::Mul(input, v, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Mul(const weaveinfer::Data &input, float v, weaveinfer::Data &output){
+    weaveinfer::Mul(input, v, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Add(fastllm::Data &input0, const fastllm::Data &input1, float alpha) {
-    // fastllm::Data output;
-    fastllm::AddTo(input0, input1, alpha);
-    input0.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Add(weaveinfer::Data &input0, const weaveinfer::Data &input1, float alpha) {
+    // weaveinfer::Data output;
+    weaveinfer::AddTo(input0, input1, alpha);
+    input0.ToDevice(weaveinfer::DataDevice::CPU);
     return input0;
   }
 
-  fastllm::Data Split(const fastllm::Data &input, int axis, int start, int end, fastllm::Data &output){
-    fastllm::Split(input, axis, start, end, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Split(const weaveinfer::Data &input, int axis, int start, int end, weaveinfer::Data &output){
+    weaveinfer::Split(input, axis, start, end, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Permute(const fastllm::Data &input, const std::vector<int> &axis, fastllm::Data &output){
-    fastllm::Permute(input, axis, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Permute(const weaveinfer::Data &input, const std::vector<int> &axis, weaveinfer::Data &output){
+    weaveinfer::Permute(input, axis, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data Cat(const fastllm::Data &input0, const fastllm::Data &input1, int axis) {
-    fastllm::Data output;
-    fastllm::Cat(input0, input1, axis, output);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data Cat(const weaveinfer::Data &input0, const weaveinfer::Data &input1, int axis) {
+    weaveinfer::Data output;
+    weaveinfer::Cat(input0, input1, axis, output);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data CatDirect(fastllm::Data &input0, const fastllm::Data &input1, int axis) {
-    fastllm::CatDirect(input0, input1, axis);
-    input0.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data CatDirect(weaveinfer::Data &input0, const weaveinfer::Data &input1, int axis) {
+    weaveinfer::CatDirect(input0, input1, axis);
+    input0.ToDevice(weaveinfer::DataDevice::CPU);
     return input0;
   }
 
-  fastllm::Data TopK(const fastllm::Data &input, int topk, fastllm::Data &output) {
-    fastllm::TopK(input, output, topk);
-    output.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data TopK(const weaveinfer::Data &input, int topk, weaveinfer::Data &output) {
+    weaveinfer::TopK(input, output, topk);
+    output.ToDevice(weaveinfer::DataDevice::CPU);
     return output;
   }
 
-  fastllm::Data RotatePosition2D(fastllm::Data &input, const fastllm::Data &positionIds, fastllm::Data &sinData, fastllm::Data &cosData, int rotaryDim){
-    fastllm::RotatePosition2D(input, positionIds, sinData, cosData, rotaryDim);
-    // input.ToDevice(fastllm::DataDevice::CPU);
+  weaveinfer::Data RotatePosition2D(weaveinfer::Data &input, const weaveinfer::Data &positionIds, weaveinfer::Data &sinData, weaveinfer::Data &cosData, int rotaryDim){
+    weaveinfer::RotatePosition2D(input, positionIds, sinData, cosData, rotaryDim);
+    // input.ToDevice(weaveinfer::DataDevice::CPU);
     return input;
   }
 
-  fastllm::Data NearlyRotatePosition2D(fastllm::Data &input, 
-                          const fastllm::Data &positionIds, 
-                          fastllm::Data &sinData, 
-                          fastllm::Data &cosData, 
+  weaveinfer::Data NearlyRotatePosition2D(weaveinfer::Data &input,
+                          const weaveinfer::Data &positionIds,
+                          weaveinfer::Data &sinData,
+                          weaveinfer::Data &cosData,
                           int rotaryDim){
-    fastllm::NearlyRotatePosition2D(input, positionIds, sinData, cosData, rotaryDim);
-    input.ToDevice(fastllm::DataDevice::CPU);
+    weaveinfer::NearlyRotatePosition2D(input, positionIds, sinData, cosData, rotaryDim);
+    input.ToDevice(weaveinfer::DataDevice::CPU);
     return input;
   }
 
-  std::string String(const fastllm::Data &data){
+  std::string String(const weaveinfer::Data &data){
     std::string ss;
     ss += "tensor([";
     int last_dim = data.dims.back();
@@ -172,24 +172,24 @@ namespace pyfastllm{
     return ss;
   }
 
-  std::vector<int> GetDims(const fastllm::Data &data){
+  std::vector<int> GetDims(const weaveinfer::Data &data){
     return data.dims;
   }
 
-  int GetSize(const fastllm::Data &data, int idx){
+  int GetSize(const weaveinfer::Data &data, int idx){
      int n = data.dims.size();
      idx = (idx + n) % n;
      return data.dims[idx];
   }
   
 
-  fastllm::Data ToDevice(fastllm::Data &data, const std::string &devices){
+  weaveinfer::Data ToDevice(weaveinfer::Data &data, const std::string &devices){
     size_t pos = devices.find(":");
     int len = devices.length();
 
     std::vector<int>deviceIds;
     std::string deviceStr = devices; 
-    int device = fastllm::DataDevice::CPU;
+    int device = weaveinfer::DataDevice::CPU;
     int deviceNum = 0;
 
     if (pos != -1){
@@ -201,30 +201,30 @@ namespace pyfastllm{
     std::cout<<deviceStr<<std::endl;
 
     if (deviceStr == "cuda"){
-       data.ToDevice(fastllm::DataDevice::CUDA, deviceIds);
+       data.ToDevice(weaveinfer::DataDevice::CUDA, deviceIds);
     }else{
-       data.ToDevice(fastllm::DataDevice::CPU, deviceIds);
+       data.ToDevice(weaveinfer::DataDevice::CPU, deviceIds);
     }
     return data;
   }
 
 
-  fastllm::Data ToCuda(fastllm::Data &data){
+  weaveinfer::Data ToCuda(weaveinfer::Data &data){
     std::vector<int>deviceIds{0};
-    data.ToDevice(fastllm::DataDevice::CUDA, deviceIds);
+    data.ToDevice(weaveinfer::DataDevice::CUDA, deviceIds);
     return data;
   }
 
-  fastllm::Data ToCpu(fastllm::Data &data){
+  weaveinfer::Data ToCpu(weaveinfer::Data &data){
     std::vector<int>deviceIds{0};
-    data.ToDevice(fastllm::DataDevice::CPU, deviceIds);
+    data.ToDevice(weaveinfer::DataDevice::CPU, deviceIds);
     return data;
   }
 
 
   // TODO:fix data double free bug
   template<typename data_t = float>
-  py::array_t<data_t> ToNumpy(fastllm::Data &data){
+  py::array_t<data_t> ToNumpy(weaveinfer::Data &data){
       py::capsule free_when_done_d(data.cpuData, [](void* f) {
             delete[] f;
       });
@@ -250,24 +250,24 @@ namespace pyfastllm{
       this->ptr = rhs.ptr;
     }
 
-    Tensor(fastllm::DataType type) {
-      // auto *tensor = new fastllm::Data(type);
-      ptr = std::make_shared<fastllm::Data>(type);
+    Tensor(weaveinfer::DataType type) {
+      // auto *tensor = new weaveinfer::Data(type);
+      ptr = std::make_shared<weaveinfer::Data>(type);
     }
 
-    Tensor(fastllm::DataType type, const std::vector<int> &dims) {
-      // auto *tensor = new fastllm::Data(type, dims);
-      this->ptr = std::make_shared<fastllm::Data>(type, dims);
+    Tensor(weaveinfer::DataType type, const std::vector<int> &dims) {
+      // auto *tensor = new weaveinfer::Data(type, dims);
+      this->ptr = std::make_shared<weaveinfer::Data>(type, dims);
     }
 
-    Tensor(fastllm::DataType type, const std::vector<int> &dims, const std::vector<float> &data){
-        // auto *tensor = new fastllm::Data(type, dims, data);
-        this->ptr = std::make_shared<fastllm::Data>(type, dims, data);
+    Tensor(weaveinfer::DataType type, const std::vector<int> &dims, const std::vector<float> &data){
+        // auto *tensor = new weaveinfer::Data(type, dims, data);
+        this->ptr = std::make_shared<weaveinfer::Data>(type, dims, data);
     }
 
-    Tensor(fastllm::Data &data){
-      // auto *tensor = new fastllm::Data(data);
-      this->ptr = std::make_shared<fastllm::Data>(data);
+    Tensor(weaveinfer::Data &data){
+      // auto *tensor = new weaveinfer::Data(data);
+      this->ptr = std::make_shared<weaveinfer::Data>(data);
     }
 
     py::buffer_info MemBuffer(){
@@ -342,18 +342,18 @@ namespace pyfastllm{
       return ss;
     }
 
-    std::shared_ptr<fastllm::Data> ptr;
+    std::shared_ptr<weaveinfer::Data> ptr;
   };
 
-  fastllm::WeightMap &LoadWeights(const std::string &fileName){
-    fastllm::WeightMap wm;
+  weaveinfer::WeightMap &LoadWeights(const std::string &fileName){
+    weaveinfer::WeightMap wm;
     wm.LoadFromFile(fileName);
     return wm;
   }
 
   // 浅拷贝
   template<typename data_t>
-  fastllm::Data fromNumpy(pybind11::array_t<data_t> NpData){
+  weaveinfer::Data fromNumpy(pybind11::array_t<data_t> NpData){
     pybind11::buffer_info buf = NpData.request();
     // printf("%u \n", buf.ptr);
     data_t *ptr = (data_t*) buf.ptr;
@@ -379,7 +379,7 @@ namespace pyfastllm{
     }
 
     // output.dims = newShape;
-    // output.dataType = fastllm::DataType::FLOAT32;
+    // output.dataType = weaveinfer::DataType::FLOAT32;
     // // output.Resize(newShape)
     // output.UpdateUnitSize();
 
@@ -387,10 +387,10 @@ namespace pyfastllm{
     // // std::memcpy(output.cpuData, ptr, output.GetBytes());
     // output.cpuData = (uint8_t*)ptr;
 
-    // Tensor data = Tensor(fastllm::DataType::FLOAT32, dataSize, Vdata);
-    fastllm::Data data = fastllm::Data(fastllm::DataType::FLOAT32, dataSize, Vdata);
-    // output(std::move(fastllm::Data(fastllm::DataType::FLOAT32, dataSize, Vdata))); 
-    // = fastllm::Data(fastllm::DataType::FLOAT32, dataSize, Vdata);
+    // Tensor data = Tensor(weaveinfer::DataType::FLOAT32, dataSize, Vdata);
+    weaveinfer::Data data = weaveinfer::Data(weaveinfer::DataType::FLOAT32, dataSize, Vdata);
+    // output(std::move(weaveinfer::Data(weaveinfer::DataType::FLOAT32, dataSize, Vdata)));
+    // = weaveinfer::Data(weaveinfer::DataType::FLOAT32, dataSize, Vdata);
     // printf("build end!!!\n");
     // std::memcpy(data.cpuData, ptr, data.GetBytes());
     return data;
@@ -406,34 +406,34 @@ using namespace pybind11::literals;
 // using overload_cast_ = pybind11::detail::overload_cast_impl<Args...>;
 
 
-using pastKV = std::vector<std::pair<fastllm::Data,fastllm::Data>>;
-// PYBIND11_MAKE_OPAQUE(std::vector<std::pair<fastllm::Data,fastllm::Data>>);
-PYBIND11_MAKE_OPAQUE(fastllm::Data);
+using pastKV = std::vector<std::pair<weaveinfer::Data,weaveinfer::Data>>;
+// PYBIND11_MAKE_OPAQUE(std::vector<std::pair<weaveinfer::Data,weaveinfer::Data>>);
+PYBIND11_MAKE_OPAQUE(weaveinfer::Data);
 
 PYBIND11_MODULE(pyfastllm, m) {
   m.doc() = "fastllm python bindings";
   
-  py::class_<fastllm::GenerationConfig>(m, "GenerationConfig")
+  py::class_<weaveinfer::GenerationConfig>(m, "GenerationConfig")
 	  .def(py::init<>())
-	  .def_readwrite("max_length", &fastllm::GenerationConfig::output_token_limit) 
-	  .def_readwrite("last_n", &fastllm::GenerationConfig::last_n) 
-	  .def_readwrite("repeat_penalty", &fastllm::GenerationConfig::repeat_penalty) 
-	  .def_readwrite("do_sample", &fastllm::GenerationConfig::do_sample)
-	  .def_readwrite("top_k", &fastllm::GenerationConfig::top_k) 
-	  .def_readwrite("top_p", &fastllm::GenerationConfig::top_p) 
-	  .def_readwrite("temperature", &fastllm::GenerationConfig::temperature)
-	  .def_readwrite("enable_hash_id", &fastllm::GenerationConfig::enable_hash_id)
-	  .def("is_simple_greedy", &fastllm::GenerationConfig::IsSimpleGreedy); 
+	  .def_readwrite("max_length", &weaveinfer::GenerationConfig::output_token_limit)
+	  .def_readwrite("last_n", &weaveinfer::GenerationConfig::last_n)
+	  .def_readwrite("repeat_penalty", &weaveinfer::GenerationConfig::repeat_penalty)
+	  .def_readwrite("do_sample", &weaveinfer::GenerationConfig::do_sample)
+	  .def_readwrite("top_k", &weaveinfer::GenerationConfig::top_k)
+	  .def_readwrite("top_p", &weaveinfer::GenerationConfig::top_p)
+	  .def_readwrite("temperature", &weaveinfer::GenerationConfig::temperature)
+	  .def_readwrite("enable_hash_id", &weaveinfer::GenerationConfig::enable_hash_id)
+	  .def("is_simple_greedy", &weaveinfer::GenerationConfig::IsSimpleGreedy);
 
   // high level
-  m.def("set_threads", &fastllm::SetThreads)
-    .def("get_threads", &fastllm::GetThreads)
-    .def("set_low_memory", &fastllm::SetLowMemMode)
-    .def("get_low_memory", &fastllm::GetLowMemMode)
-    .def("set_kv_cache", &fastllm::SetKVCacheInCPU)
-    .def("get_kv_cache", &fastllm::GetKVCacheInCPU)
-    .def("set_device_map", &fastllm::SetDeviceMap)
-    .def("create_llm", &fastllm::CreateLLMModelFromFile);
+  m.def("set_threads", &weaveinfer::SetThreads)
+    .def("get_threads", &weaveinfer::GetThreads)
+    .def("set_low_memory", &weaveinfer::SetLowMemMode)
+    .def("get_low_memory", &weaveinfer::GetLowMemMode)
+    .def("set_kv_cache", &weaveinfer::SetKVCacheInCPU)
+    .def("get_kv_cache", &weaveinfer::GetKVCacheInCPU)
+    .def("set_device_map", &weaveinfer::SetDeviceMap)
+    .def("create_llm", &weaveinfer::CreateLLMModelFromFile);
 #ifdef USE_CUDA
   m.def("disable_cuda_malloc", &DisableCudaMalloc);
 #endif
@@ -442,8 +442,8 @@ PYBIND11_MODULE(pyfastllm, m) {
   }); 
 
   // low level
-  m.def("get_llm_type", &fastllm::GetModelTypeFromFile);
-  m.def("llm_sampling", &fastllm::LLMSampling)
+  m.def("get_llm_type", &weaveinfer::GetModelTypeFromFile);
+  m.def("llm_sampling", &weaveinfer::LLMSampling)
     .def("embedding", &pyfastllm::Embedding)
     .def("rms_norm", &pyfastllm::RMSNorm)
     .def("layer_norm", &pyfastllm::LayerNorm)
@@ -452,42 +452,42 @@ PYBIND11_MODULE(pyfastllm, m) {
     .def("cat", &pyfastllm::Cat)
     .def("cat_direct", &pyfastllm::CatDirect)
     .def("matmul", &pyfastllm::MatMul)
-    // .def("matmul_transB", &fastllm::MatMulTransB)
+    // .def("matmul_transB", &weaveinfer::MatMulTransB)
     .def("softmax", &pyfastllm::Softmax)
     .def("silu", &pyfastllm::Silu)
     .def("gelu", &pyfastllm::Gelu)
     .def("swiglu", &pyfastllm::Swiglu)
     .def("mul", &pyfastllm::Mul)
     .def("attention", &pyfastllm::Attention)
-    .def("mul_to", &fastllm::MulTo)
-    .def("add_to", &fastllm::AddTo)
+    .def("mul_to", &weaveinfer::MulTo)
+    .def("add_to", &weaveinfer::AddTo)
     .def("add", &pyfastllm::Add)
-    // .def("attention_mask", &fastllm::AttentionMask)
-    // .def("alibi_mask", &fastllm::AlibiMask)
+    // .def("attention_mask", &weaveinfer::AttentionMask)
+    // .def("alibi_mask", &weaveinfer::AlibiMask)
     .def("permute", &pyfastllm::Permute)
-    .def("permute_", &fastllm::PermuteSelf)
+    .def("permute_", &weaveinfer::PermuteSelf)
     .def("topk", &pyfastllm::TopK)
     .def("rotateposition2D", &pyfastllm::RotatePosition2D)
     .def("nearlyrotateposition2D", &pyfastllm::NearlyRotatePosition2D)
-    .def("llama_rotateposition2D", &fastllm::LlamaRotatePosition2D)
-    // .def("repeat_penalty", &fastllm::RepeatPenalty);
+    .def("llama_rotateposition2D", &weaveinfer::LlamaRotatePosition2D)
+    // .def("repeat_penalty", &weaveinfer::RepeatPenalty);
     // .def("load", &pyfastllm::LoadWeights)
     .def("from_numpy", &pyfastllm::fromNumpy<float>);
 
-  py::enum_<fastllm::DataType>(m, "DataType")
-    .value("float32", fastllm::DataType::FLOAT32)
-    .value("bfloat16", fastllm::DataType::BFLOAT16)
-    .value("int16", fastllm::DataType::INT16)
-    .value("int8", fastllm::DataType::INT8)
-    .value("int4", fastllm::DataType::INT4)
-    .value("int2", fastllm::DataType::INT2)
-    .value("float16", fastllm::DataType::FLOAT16)
-    .value("bit", fastllm::DataType::BIT)
-    .value("int32param", fastllm::DataType::INT32PARAM)
+  py::enum_<weaveinfer::DataType>(m, "DataType")
+    .value("float32", weaveinfer::DataType::FLOAT32)
+    .value("bfloat16", weaveinfer::DataType::BFLOAT16)
+    .value("int16", weaveinfer::DataType::INT16)
+    .value("int8", weaveinfer::DataType::INT8)
+    .value("int4", weaveinfer::DataType::INT4)
+    .value("int2", weaveinfer::DataType::INT2)
+    .value("float16", weaveinfer::DataType::FLOAT16)
+    .value("bit", weaveinfer::DataType::BIT)
+    .value("int32param", weaveinfer::DataType::INT32PARAM)
     .export_values();
 
-  py::class_<fastllm::Data>(m, "Tensor", py::buffer_protocol())
-    .def_buffer([](fastllm::Data &m) -> py::buffer_info {
+  py::class_<weaveinfer::Data>(m, "Tensor", py::buffer_protocol())
+    .def_buffer([](weaveinfer::Data &m) -> py::buffer_info {
         std::vector<uint64_t> newStrides(std::move(m.strides));
         for(auto &stride:newStrides){
           stride *= sizeof(float);
@@ -503,18 +503,18 @@ PYBIND11_MODULE(pyfastllm, m) {
             //   sizeof(float) }
         );
      })
-    .def_readonly("shape", &fastllm::Data::dims)
-    .def_readonly("expansionDims", &fastllm::Data::expansionDims)
+    .def_readonly("shape", &weaveinfer::Data::dims)
+    .def_readonly("expansionDims", &weaveinfer::Data::expansionDims)
     .def(py::init<>())
-    .def(py::init<fastllm::DataType>())
-    .def(py::init<fastllm::DataType, const std::vector<int>&>())
-    .def(py::init<fastllm::DataType, const std::vector<int>&, const std::vector<float>&>())
-    .def(py::init<fastllm::Data>())
-    .def("copy_from", &fastllm::Data::CopyFrom)
-    .def("count", &fastllm::Data::Count)
-    .def("reshape", &fastllm::Data::Reshape)
-    .def("expansion", &fastllm::Data::Expansion)
-    .def("to_list", [](fastllm::Data& data){
+    .def(py::init<weaveinfer::DataType>())
+    .def(py::init<weaveinfer::DataType, const std::vector<int>&>())
+    .def(py::init<weaveinfer::DataType, const std::vector<int>&, const std::vector<float>&>())
+    .def(py::init<weaveinfer::Data>())
+    .def("copy_from", &weaveinfer::Data::CopyFrom)
+    .def("count", &weaveinfer::Data::Count)
+    .def("reshape", &weaveinfer::Data::Reshape)
+    .def("expansion", &weaveinfer::Data::Expansion)
+    .def("to_list", [](weaveinfer::Data& data){
       std::vector <float> vecData;
       for (int i = 0; i < data.Count(0); i++) {
             vecData.push_back(((float*)data.cpuData)[i]);
@@ -528,47 +528,47 @@ PYBIND11_MODULE(pyfastllm, m) {
     .def("cuda", &pyfastllm::ToCuda)
     .def("cpu", &pyfastllm::ToCpu);
 
-  m.def("zeros", [](const std::vector<int> &dims, fastllm::DataType dtype)->fastllm::Data {
+  m.def("zeros", [](const std::vector<int> &dims, weaveinfer::DataType dtype)->weaveinfer::Data {
     int nums = 1;
     for (auto dim:dims){nums *= dim; } 
     std::vector<float>zero_data(nums, 0);
-    auto data = fastllm::Data(dtype, dims, zero_data);
+    auto data = weaveinfer::Data(dtype, dims, zero_data);
     return data;
   }, py::arg("dims"), py::arg("dtype"));
 
 
-  py::class_<fastllm::Tokenizer>(m, "Tokenizer")
-    .def_readonly("add_dummy_prefix", &fastllm::Tokenizer::addDummyPrefix)
-    .def_readonly("remove_extra_whitespaces", &fastllm::Tokenizer::removeExtraWhitespaces)
-    .def_readonly("byte_as_char", &fastllm::Tokenizer::byteAsChar)
-    .def("encode", &fastllm::Tokenizer::Encode)
-    // .def("decode", &fastllm::Tokenizer::Decode)
-    .def("decode", &fastllm::Tokenizer::Decode, "Decode from Tensor")
-    .def("decode", &fastllm::Tokenizer::DecodeTokens, "Decode from Vector")
-    .def("decode_byte", [](fastllm::Tokenizer &tokenizer, const fastllm::Data &data){
+  py::class_<weaveinfer::Tokenizer>(m, "Tokenizer")
+    .def_readonly("add_dummy_prefix", &weaveinfer::Tokenizer::addDummyPrefix)
+    .def_readonly("remove_extra_whitespaces", &weaveinfer::Tokenizer::removeExtraWhitespaces)
+    .def_readonly("byte_as_char", &weaveinfer::Tokenizer::byteAsChar)
+    .def("encode", &weaveinfer::Tokenizer::Encode)
+    // .def("decode", &weaveinfer::Tokenizer::Decode)
+    .def("decode", &weaveinfer::Tokenizer::Decode, "Decode from Tensor")
+    .def("decode", &weaveinfer::Tokenizer::DecodeTokens, "Decode from Vector")
+    .def("decode_byte", [](weaveinfer::Tokenizer &tokenizer, const weaveinfer::Data &data){
       std::string ret = tokenizer.Decode(data);
       return py::bytes(ret);
     })
-    .def("decode_byte", [](fastllm::Tokenizer &tokenizer, const std::vector<int>& data){
+    .def("decode_byte", [](weaveinfer::Tokenizer &tokenizer, const std::vector<int>& data){
       std::string ret = tokenizer.DecodeTokens(data);
       return py::bytes(ret);
     })
-    .def("clear", &fastllm::Tokenizer::Clear)
-    .def("insert", &fastllm::Tokenizer::Insert)
-    .def("set_special_tokens", &fastllm::Tokenizer::SetSpecialTokens);
+    .def("clear", &weaveinfer::Tokenizer::Clear)
+    .def("insert", &weaveinfer::Tokenizer::Insert)
+    .def("set_special_tokens", &weaveinfer::Tokenizer::SetSpecialTokens);
   
-  py::class_<fastllm::WeightMap>(m, "WeightMap")
+  py::class_<weaveinfer::WeightMap>(m, "WeightMap")
     .def(py::init<>())
-    .def_readonly("tokenizer", &fastllm::WeightMap::tokenizer)
-    .def("load", &fastllm::WeightMap::LoadFromFile)
-    .def("save_lowbit", &fastllm::WeightMap::SaveLowBitModel)
-    .def("set_kv", &fastllm::WeightMap::AddDict)
-    .def("set_weight", &fastllm::WeightMap::AddWeight)
-    .def("__getitem__", [](fastllm::WeightMap &weight, std::string key){
-        fastllm::Data &data = weight[key];
+    .def_readonly("tokenizer", &weaveinfer::WeightMap::tokenizer)
+    .def("load", &weaveinfer::WeightMap::LoadFromFile)
+    .def("save_lowbit", &weaveinfer::WeightMap::SaveLowBitModel)
+    .def("set_kv", &weaveinfer::WeightMap::AddDict)
+    .def("set_weight", &weaveinfer::WeightMap::AddWeight)
+    .def("__getitem__", [](weaveinfer::WeightMap &weight, std::string key){
+        weaveinfer::Data &data = weight[key];
         return data; 
     }, py::return_value_policy::take_ownership)
-    .def("keys", [](fastllm::WeightMap &weight){
+    .def("keys", [](weaveinfer::WeightMap &weight){
       std::vector<std::string> keys;
       for (auto iter:weight.weight){
         keys.push_back(iter.first);
@@ -578,10 +578,10 @@ PYBIND11_MODULE(pyfastllm, m) {
     
   py::class_<pyfastllm::Tensor>(m, "Tensor_", py::buffer_protocol())
     .def(py::init<>())
-    .def(py::init<fastllm::DataType>())
-    .def(py::init<fastllm::DataType, const std::vector<int>&>())
-    .def(py::init<fastllm::DataType, const std::vector<int>&, const std::vector<float>&>())
-    // .def(py::init<fastllm::Data>())
+    .def(py::init<weaveinfer::DataType>())
+    .def(py::init<weaveinfer::DataType, const std::vector<int>&>())
+    .def(py::init<weaveinfer::DataType, const std::vector<int>&, const std::vector<float>&>())
+    // .def(py::init<weaveinfer::Data>())
     .def_buffer(&pyfastllm::Tensor::MemBuffer)
     // .def("size", py::overload_cast<>(&pyfastllm::Tensor::GetDims))
     .def("size", &pyfastllm::Tensor::GetSize)
@@ -596,145 +596,145 @@ PYBIND11_MODULE(pyfastllm, m) {
     // .def("to", &pyfastllm::ToDevice);
 
   // model classes
-  py::class_<fastllm::basellm>(m, "basellm");
+  py::class_<weaveinfer::basellm>(m, "basellm");
 
-  py::class_<fastllm::ChatGLMModel, fastllm::basellm>(m, "ChatGLMModel")
+  py::class_<weaveinfer::ChatGLMModel, weaveinfer::basellm>(m, "ChatGLMModel")
     .def(py::init<>())
-    .def_readonly("model_type", &fastllm::ChatGLMModel::model_type)
-    .def_readonly("weight", &fastllm::ChatGLMModel::weight)
-    .def_readonly("block_cnt", &fastllm::ChatGLMModel::block_cnt)
-    .def_readonly("bos_token_id", &fastllm::ChatGLMModel::bos_token_id)
-    .def_readonly("eos_token_id", &fastllm::ChatGLMModel::eos_token_id)
-    .def_readonly("gmask_token_id", &fastllm::ChatGLMModel::gmask_token_id)
-    .def("load_weights", &fastllm::ChatGLMModel::LoadFromFile)
-    .def("make_input", &fastllm::ChatGLMModel::MakeInput)
-    .def("make_history", &fastllm::ChatGLMModel::MakeHistory)
-    .def("response", &fastllm::ChatGLMModel::Response)
-    .def("batch_response", [](fastllm::ChatGLMModel &model, 
+    .def_readonly("model_type", &weaveinfer::ChatGLMModel::model_type)
+    .def_readonly("weight", &weaveinfer::ChatGLMModel::weight)
+    .def_readonly("block_cnt", &weaveinfer::ChatGLMModel::block_cnt)
+    .def_readonly("bos_token_id", &weaveinfer::ChatGLMModel::bos_token_id)
+    .def_readonly("eos_token_id", &weaveinfer::ChatGLMModel::eos_token_id)
+    .def_readonly("gmask_token_id", &weaveinfer::ChatGLMModel::gmask_token_id)
+    .def("load_weights", &weaveinfer::ChatGLMModel::LoadFromFile)
+    .def("make_input", &weaveinfer::ChatGLMModel::MakeInput)
+    .def("make_history", &weaveinfer::ChatGLMModel::MakeHistory)
+    .def("response", &weaveinfer::ChatGLMModel::Response)
+    .def("batch_response", [](weaveinfer::ChatGLMModel &model,
                               const std::vector <std::string> &inputs,
                                RuntimeResultBatch retCb,
-							   fastllm::GenerationConfig config)->std::vector<std::string> {
+							   weaveinfer::GenerationConfig config)->std::vector<std::string> {
       std::vector <std::string> outputs;
       model.ResponseBatch(inputs, outputs, retCb, config);
       return outputs;
     })
-    .def("warmup", &fastllm::ChatGLMModel::WarmUp)
+    .def("warmup", &weaveinfer::ChatGLMModel::WarmUp)
     .def("forward",
-        [](fastllm::ChatGLMModel &model, 
-           const fastllm::Data &inputIds, 
-           const fastllm::Data &attentionMask,
-           const fastllm::Data &positionIds, std::vector<std::pair<fastllm::Data, fastllm::Data>> &pastKeyValues,
-           const fastllm::GenerationConfig &generationConfig, const fastllm::LastTokensManager &tokens) {
+        [](weaveinfer::ChatGLMModel &model,
+           const weaveinfer::Data &inputIds,
+           const weaveinfer::Data &attentionMask,
+           const weaveinfer::Data &positionIds, std::vector<std::pair<weaveinfer::Data, weaveinfer::Data>> &pastKeyValues,
+           const weaveinfer::GenerationConfig &generationConfig, const weaveinfer::LastTokensManager &tokens) {
 
           int retV = model.Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, tokens);
           return std::make_tuple(retV, pastKeyValues);
     })
-    .def("launch_response", &fastllm::ChatGLMModel::LaunchResponseTokens)
-    .def("fetch_response", &fastllm::ChatGLMModel::FetchResponseTokens)
-    .def("save_lowbit_model", &fastllm::ChatGLMModel::SaveLowBitModel)
-    .def("make_input", &fastllm::ChatGLMModel::MakeInput);
+    .def("launch_response", &weaveinfer::ChatGLMModel::LaunchResponseTokens)
+    .def("fetch_response", &weaveinfer::ChatGLMModel::FetchResponseTokens)
+    .def("save_lowbit_model", &weaveinfer::ChatGLMModel::SaveLowBitModel)
+    .def("make_input", &weaveinfer::ChatGLMModel::MakeInput);
 
-  py::class_<fastllm::MOSSModel, fastllm::basellm>(m, "MOSSModel")
+  py::class_<weaveinfer::MOSSModel, weaveinfer::basellm>(m, "MOSSModel")
     .def(py::init<>())
-    .def_readonly("model_type", &fastllm::MOSSModel::model_type)
-    .def_readonly("weight", &fastllm::MOSSModel::weight)
-    .def_readonly("block_cnt", &fastllm::MOSSModel::block_cnt)
-    .def_readonly("bos_token_id", &fastllm::MOSSModel::bos_token_id)
-    .def_readonly("eos_token_id", &fastllm::MOSSModel::eos_token_id)
-    .def("load_weights", &fastllm::MOSSModel::LoadFromFile)
-    .def("make_input", &fastllm::MOSSModel::MakeInput)
-    .def("make_history", &fastllm::MOSSModel::MakeHistory)
-    .def("response", &fastllm::MOSSModel::Response)
-    .def("batch_response", [](fastllm::MOSSModel &model, 
+    .def_readonly("model_type", &weaveinfer::MOSSModel::model_type)
+    .def_readonly("weight", &weaveinfer::MOSSModel::weight)
+    .def_readonly("block_cnt", &weaveinfer::MOSSModel::block_cnt)
+    .def_readonly("bos_token_id", &weaveinfer::MOSSModel::bos_token_id)
+    .def_readonly("eos_token_id", &weaveinfer::MOSSModel::eos_token_id)
+    .def("load_weights", &weaveinfer::MOSSModel::LoadFromFile)
+    .def("make_input", &weaveinfer::MOSSModel::MakeInput)
+    .def("make_history", &weaveinfer::MOSSModel::MakeHistory)
+    .def("response", &weaveinfer::MOSSModel::Response)
+    .def("batch_response", [](weaveinfer::MOSSModel &model,
                               const std::vector <std::string> &inputs,
                                RuntimeResultBatch retCb,
-							   fastllm::GenerationConfig config)->std::vector<std::string> {
+							   weaveinfer::GenerationConfig config)->std::vector<std::string> {
       std::vector <std::string> outputs;
       model.ResponseBatch(inputs, outputs, retCb, config);
       return outputs;
     })
     .def("forward",
-        [](fastllm::MOSSModel &model, 
-           const fastllm::Data &inputIds, 
-           const fastllm::Data &attentionMask,
-           const fastllm::Data &positionIds, std::vector<std::pair<fastllm::Data, fastllm::Data>> &pastKeyValues,
-           const fastllm::GenerationConfig &generationConfig, const fastllm::LastTokensManager &tokens) {
+        [](weaveinfer::MOSSModel &model,
+           const weaveinfer::Data &inputIds,
+           const weaveinfer::Data &attentionMask,
+           const weaveinfer::Data &positionIds, std::vector<std::pair<weaveinfer::Data, weaveinfer::Data>> &pastKeyValues,
+           const weaveinfer::GenerationConfig &generationConfig, const weaveinfer::LastTokensManager &tokens) {
           int retV = model.Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, tokens);
           return std::make_tuple(retV, pastKeyValues);
     })
-    .def("launch_response", &fastllm::MOSSModel::LaunchResponseTokens)
-    .def("fetch_response", &fastllm::MOSSModel::FetchResponseTokens)
-    .def("save_lowbit_model", &fastllm::MOSSModel::SaveLowBitModel)
-    .def("make_input", &fastllm::MOSSModel::MakeInput);
+    .def("launch_response", &weaveinfer::MOSSModel::LaunchResponseTokens)
+    .def("fetch_response", &weaveinfer::MOSSModel::FetchResponseTokens)
+    .def("save_lowbit_model", &weaveinfer::MOSSModel::SaveLowBitModel)
+    .def("make_input", &weaveinfer::MOSSModel::MakeInput);
 
-  py::class_<fastllm::LlamaModel, fastllm::basellm>(m, "LlamaModel")
+  py::class_<weaveinfer::LlamaModel, weaveinfer::basellm>(m, "LlamaModel")
     .def(py::init<>())
-    .def_readonly("model_type", &fastllm::LlamaModel::model_type)
-    .def_readonly("weight", &fastllm::LlamaModel::weight)
-    .def_readonly("block_cnt", &fastllm::LlamaModel::block_cnt)
-    .def_readonly("bos_token_id", &fastllm::LlamaModel::bos_token_id)
-    .def_readonly("eos_token_id", &fastllm::LlamaModel::eos_token_id)
-    .def("load_weights", &fastllm::LlamaModel::LoadFromFile)
-    .def("make_input", &fastllm::LlamaModel::MakeInput)
-    .def("make_history", &fastllm::LlamaModel::MakeHistory)
-    .def("response", &fastllm::LlamaModel::Response)
-    .def("batch_response", [](fastllm::LlamaModel &model, 
+    .def_readonly("model_type", &weaveinfer::LlamaModel::model_type)
+    .def_readonly("weight", &weaveinfer::LlamaModel::weight)
+    .def_readonly("block_cnt", &weaveinfer::LlamaModel::block_cnt)
+    .def_readonly("bos_token_id", &weaveinfer::LlamaModel::bos_token_id)
+    .def_readonly("eos_token_id", &weaveinfer::LlamaModel::eos_token_id)
+    .def("load_weights", &weaveinfer::LlamaModel::LoadFromFile)
+    .def("make_input", &weaveinfer::LlamaModel::MakeInput)
+    .def("make_history", &weaveinfer::LlamaModel::MakeHistory)
+    .def("response", &weaveinfer::LlamaModel::Response)
+    .def("batch_response", [](weaveinfer::LlamaModel &model,
                               const std::vector <std::string> &inputs,
                                RuntimeResultBatch retCb,
-							   fastllm::GenerationConfig config)->std::vector<std::string> {
+							   weaveinfer::GenerationConfig config)->std::vector<std::string> {
       std::vector <std::string> outputs;
       model.ResponseBatch(inputs, outputs, retCb, config);
       return outputs;
     })
-    .def("warmup", &fastllm::LlamaModel::WarmUp)
+    .def("warmup", &weaveinfer::LlamaModel::WarmUp)
     .def("forward",
-        [](fastllm::LlamaModel &model, 
-           const fastllm::Data &inputIds, 
-           const fastllm::Data &attentionMask,
-           const fastllm::Data &positionIds, std::vector<std::pair<fastllm::Data, fastllm::Data>> &pastKeyValues,
-           const fastllm::GenerationConfig &generationConfig, const fastllm::LastTokensManager &tokens) {
+        [](weaveinfer::LlamaModel &model,
+           const weaveinfer::Data &inputIds,
+           const weaveinfer::Data &attentionMask,
+           const weaveinfer::Data &positionIds, std::vector<std::pair<weaveinfer::Data, weaveinfer::Data>> &pastKeyValues,
+           const weaveinfer::GenerationConfig &generationConfig, const weaveinfer::LastTokensManager &tokens) {
           int retV = model.Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, tokens);
           return std::make_tuple(retV, pastKeyValues);
     })
-    .def("launch_response", &fastllm::LlamaModel::LaunchResponseTokens)
-    .def("fetch_response", &fastllm::LlamaModel::FetchResponseTokens)
-    .def("save_lowbit_model", &fastllm::LlamaModel::SaveLowBitModel)
-    .def("make_input", &fastllm::LlamaModel::MakeInput);
+    .def("launch_response", &weaveinfer::LlamaModel::LaunchResponseTokens)
+    .def("fetch_response", &weaveinfer::LlamaModel::FetchResponseTokens)
+    .def("save_lowbit_model", &weaveinfer::LlamaModel::SaveLowBitModel)
+    .def("make_input", &weaveinfer::LlamaModel::MakeInput);
 
-  py::class_<fastllm::QWenModel, fastllm::basellm>(m, "QWenModel")
+  py::class_<weaveinfer::QWenModel, weaveinfer::basellm>(m, "QWenModel")
     .def(py::init<>())
-    .def_readonly("model_type", &fastllm::QWenModel::model_type)
-    .def_readonly("weight", &fastllm::QWenModel::weight)
-    .def_readonly("block_cnt", &fastllm::QWenModel::block_cnt)
-    .def_readonly("bos_token_id", &fastllm::QWenModel::bos_token_id)
-    .def_readonly("eos_token_id", &fastllm::QWenModel::eos_token_id)
-    .def("load_weights", &fastllm::QWenModel::LoadFromFile)
-    .def("make_input", &fastllm::QWenModel::MakeInput)
-    .def("make_history", &fastllm::QWenModel::MakeHistory)
-    .def("response", &fastllm::QWenModel::Response)
-    .def("batch_response", [](fastllm::QWenModel &model, 
+    .def_readonly("model_type", &weaveinfer::QWenModel::model_type)
+    .def_readonly("weight", &weaveinfer::QWenModel::weight)
+    .def_readonly("block_cnt", &weaveinfer::QWenModel::block_cnt)
+    .def_readonly("bos_token_id", &weaveinfer::QWenModel::bos_token_id)
+    .def_readonly("eos_token_id", &weaveinfer::QWenModel::eos_token_id)
+    .def("load_weights", &weaveinfer::QWenModel::LoadFromFile)
+    .def("make_input", &weaveinfer::QWenModel::MakeInput)
+    .def("make_history", &weaveinfer::QWenModel::MakeHistory)
+    .def("response", &weaveinfer::QWenModel::Response)
+    .def("batch_response", [](weaveinfer::QWenModel &model,
                                 const std::vector <std::string> &inputs,
                                 RuntimeResultBatch retCb,
-                                fastllm::GenerationConfig config)->std::vector<std::string> {
+                                weaveinfer::GenerationConfig config)->std::vector<std::string> {
         std::vector <std::string> outputs;
         model.ResponseBatch(inputs, outputs, retCb, config);
         return outputs;
     })
-    .def("warmup", &fastllm::QWenModel::WarmUp)
+    .def("warmup", &weaveinfer::QWenModel::WarmUp)
     .def("forward",
-        [](fastllm::QWenModel &model, 
-            const fastllm::Data &inputIds, 
-            const fastllm::Data &attentionMask,
-            const fastllm::Data &positionIds, std::vector<std::pair<fastllm::Data, fastllm::Data>> &pastKeyValues,
-            const fastllm::GenerationConfig &generationConfig, const fastllm::LastTokensManager &tokens) {
+        [](weaveinfer::QWenModel &model,
+            const weaveinfer::Data &inputIds,
+            const weaveinfer::Data &attentionMask,
+            const weaveinfer::Data &positionIds, std::vector<std::pair<weaveinfer::Data, weaveinfer::Data>> &pastKeyValues,
+            const weaveinfer::GenerationConfig &generationConfig, const weaveinfer::LastTokensManager &tokens) {
 
             int retV = model.Forward(inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, tokens);
             return std::make_tuple(retV, pastKeyValues);
     })
-    .def("launch_response", &fastllm::QWenModel::LaunchResponseTokens)
-    .def("fetch_response", &fastllm::QWenModel::FetchResponseTokens)
-    .def("save_lowbit_model", &fastllm::QWenModel::SaveLowBitModel)
-    .def("make_input", &fastllm::QWenModel::MakeInput);
+    .def("launch_response", &weaveinfer::QWenModel::LaunchResponseTokens)
+    .def("fetch_response", &weaveinfer::QWenModel::FetchResponseTokens)
+    .def("save_lowbit_model", &weaveinfer::QWenModel::SaveLowBitModel)
+    .def("make_input", &weaveinfer::QWenModel::MakeInput);
 
 #ifdef VERSION_INFO
     m.attr("__version__") = VERSION_INFO;

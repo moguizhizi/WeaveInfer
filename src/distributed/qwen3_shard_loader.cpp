@@ -16,7 +16,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace {
 using Json = json11::Json;
@@ -453,7 +453,7 @@ struct Qwen3ShardLoader::Impl {
                             {name + "up_proj.weight", channels.first, channels.second, 0, hidden}});
                         add(name + "down_proj.weight", {hidden, count}, {
                             {name + "down_proj.weight", 0, hidden, channels.first, channels.second}});
-                    } else if (std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD")) {
+                    } else if (std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")) {
                         plan.remoteExpertNames.push_back(name + "gateup_proj.weight");
                         plan.remoteExpertNames.push_back(name + "down_proj.weight");
                     }
@@ -543,7 +543,7 @@ LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t
     for (const auto &slice : tensor.slices) {
         const auto &source = impl->sources.at(slice.source);
         Require(fs::file_size(source.file) == source.fileSize, "source file size changed: " + source.file.string());
-        const char *trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE");
+        const char *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
         bool traceReads = trace && std::string(trace) == "1";
         using Clock = std::chrono::steady_clock;
         auto started = traceReads ? Clock::now() : Clock::time_point{};
@@ -579,4 +579,4 @@ LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

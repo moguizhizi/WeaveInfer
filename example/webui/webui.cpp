@@ -12,14 +12,14 @@
 #include <string>
 #include <mutex>
 
-std::map <std::string, fastllm::DataType> dataTypeDict = {
-    {"float32", fastllm::DataType::FLOAT32},
-    {"half", fastllm::DataType::FLOAT16},
-    {"float16", fastllm::DataType::FLOAT16},
-    {"int8", fastllm::DataType::INT8},
-    {"int4", fastllm::DataType::INT4_NOZERO},
-    {"int4z", fastllm::DataType::INT4},
-    {"int4g", fastllm::DataType::INT4_GROUP}
+std::map <std::string, weaveinfer::DataType> dataTypeDict = {
+    {"float32", weaveinfer::DataType::FLOAT32},
+    {"half", weaveinfer::DataType::FLOAT16},
+    {"float16", weaveinfer::DataType::FLOAT16},
+    {"int8", weaveinfer::DataType::INT8},
+    {"int4", weaveinfer::DataType::INT4_NOZERO},
+    {"int4z", weaveinfer::DataType::INT4},
+    {"int4g", weaveinfer::DataType::INT4_GROUP}
 };
 
 struct WebConfig {
@@ -29,7 +29,7 @@ struct WebConfig {
     int threads = 4; // 使用的线程数
     bool lowMemMode = false; // 是否使用低内存模式
     int port = 8081; // 端口号
-    fastllm::DataType dtype = fastllm::DataType::FLOAT16;
+    weaveinfer::DataType dtype = weaveinfer::DataType::FLOAT16;
     int groupCnt = -1;
 };
 
@@ -69,7 +69,7 @@ void ParseArgs(int argc, char **argv, WebConfig &config) {
                 config.groupCnt = atoi(dtypeStr.substr(5).c_str());
                 dtypeStr = dtypeStr.substr(0, 5);
             }
-            fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
                                     "Unsupport data type: " + dtypeStr);
             config.dtype = dataTypeDict[dtypeStr];
         } else if (sargv[i] == "-w" || sargv[i] == "--web") {
@@ -84,7 +84,7 @@ void ParseArgs(int argc, char **argv, WebConfig &config) {
 }
 
 struct ChatSession {
-    fastllm::ChatMessages messages;
+    weaveinfer::ChatMessages messages;
     std::string input = "";
     std::string output = "";
     int status = 0; // 0: 空闲 1: 结果生成好了 2: 已经写回了
@@ -97,15 +97,15 @@ int main(int argc, char** argv) {
     WebConfig config;
     ParseArgs(argc, argv, config);
 
-    fastllm::SetThreads(config.threads);
-    fastllm::SetLowMemMode(config.lowMemMode);
-    if (!fastllm::FileExists(config.path)) {
+    weaveinfer::SetThreads(config.threads);
+    weaveinfer::SetLowMemMode(config.lowMemMode);
+    if (!weaveinfer::FileExists(config.path)) {
         printf("模型文件 %s 不存在！\n", config.path.c_str());
         exit(0);
     }
-    bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-    auto model = isHFDir ? fastllm::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt)
-        : fastllm::CreateLLMModelFromFile(config.path);
+    bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+    auto model = isHFDir ? weaveinfer::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt)
+        : weaveinfer::CreateLLMModelFromFile(config.path);
 
     httplib::Server svr;
     auto chat = [&](ChatSession *session, const std::string input) {
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
                 } else {
                     results.clear();
                     results.push_back(result);
-                    session->output += model->weight.tokenizer.Decode(fastllm::Data (fastllm::DataType::FLOAT32, {(int)results.size()}, results));
+                    session->output += model->weight.tokenizer.Decode(weaveinfer::Data (weaveinfer::DataType::FLOAT32, {(int)results.size()}, results));
                 }
                 if (session->status == 2) {
                     break;

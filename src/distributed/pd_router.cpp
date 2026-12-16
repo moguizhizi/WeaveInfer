@@ -1,5 +1,5 @@
 #include "pd_service.h"
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 根据请求重试预算决定是否重新配对，输出已交付之后不再重试。 */
 static void Generate(O s, D a, bool full) {
@@ -392,4 +392,4 @@ void BindRouter(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

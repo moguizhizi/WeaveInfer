@@ -11,7 +11,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace detail {
 
@@ -62,7 +62,7 @@ class MoeForwardTrace {
 public:
     /**
      * 预建连续 FP16 快照布局，默认最多使用 32 MiB GPU 和等量 CPU 存储。
-     * 独立长Prompt诊断可设置FASTLLM_MOE_TRACE_MAX_MIB=256；只接受32或256，
+     * 独立长Prompt诊断可设置WEAVEINFER_MOE_TRACE_MAX_MIB=256；只接受32或256，
      * 不改变执行器已有的512 MiB总工作区限制，也不改变正常推理的分配或计算。
      * @param directory 已创建的独立目录，保存时只新增文件。
      * @param ids 当前完整历史 Token ID，非空且从位置零开始。
@@ -73,10 +73,10 @@ public:
     MoeForwardTrace(const std::string &directory, const std::vector<uint32_t> &ids,
                     uint32_t hidden, uint32_t layers, uint32_t rank)
         : ids(ids), directory(directory), hidden(hidden), layers(layers), rank(rank) {
-        if (const char *value = std::getenv("FASTLLM_MOE_TRACE_MAX_MIB")) {
+        if (const char *value = std::getenv("WEAVEINFER_MOE_TRACE_MAX_MIB")) {
             const std::string setting(value);
             if (setting != "32" && setting != "256") {
-                throw std::runtime_error("FASTLLM_MOE_TRACE_MAX_MIB must be 32 or 256");
+                throw std::runtime_error("WEAVEINFER_MOE_TRACE_MAX_MIB must be 32 or 256");
             }
             limitMiB = setting == "256" ? 256 : 32;
         }
@@ -161,4 +161,4 @@ public:
 
 } // namespace detail
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

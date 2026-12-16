@@ -24,7 +24,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 
     GLMModel::GLMModel() {
         this->model_type = "glm";
@@ -41,8 +41,8 @@ namespace fastllm {
         weight.tokenizer.Insert("[gMASK]",gmask_token_id);
     }
 
-    int GLMModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                              const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int GLMModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                              const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                               const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                               std::vector <float> *logits) {
         std::vector <std::vector <float>*> batchLogits;

@@ -16,7 +16,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -180,8 +180,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int Qwen3NextModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Qwen3NextModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -218,8 +218,8 @@ namespace fastllm {
         }
     }
 
-    std::vector <int> Qwen3NextModel::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Qwen3NextModel::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         int maxLen = inputIds.dims[1];
@@ -320,15 +320,15 @@ namespace fastllm {
                     Split(q, -1, dim, q.dims.back(), qPass);
                     Split(k, -1, 0, dim, kRot);
                     Split(k, -1, dim, k.dims.back(), kPass);
-                    fastllm::LlamaRotatePosition2D(qRot, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                    fastllm::LlamaRotatePosition2D(kRot, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                    weaveinfer::LlamaRotatePosition2D(qRot, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                    weaveinfer::LlamaRotatePosition2D(kRot, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                     Cat(qRot, qPass, -1, q);
                     Cat(kRot, kPass, -1, k);
                 } else {
                     int dim = cosDataPtr->dims.back();
-                    fastllm::LlamaRotatePosition2DPart(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
-                    fastllm::LlamaRotatePosition2DPart(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
+                    weaveinfer::LlamaRotatePosition2DPart(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
+                    weaveinfer::LlamaRotatePosition2DPart(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim, dim);
                 }
 
                 PermuteSelf(q, {0, 2, 1, 3});
@@ -981,8 +981,8 @@ namespace fastllm {
                     Split(k, -1, 0, dim, kRot);
                     Split(k, -1, dim, k.dims.back(), kPass);
 
-                    fastllm::LlamaRotatePosition2D(qRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                    fastllm::LlamaRotatePosition2D(kRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                    weaveinfer::LlamaRotatePosition2D(qRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                    weaveinfer::LlamaRotatePosition2D(kRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                     Cat(qRot, qPass, -1, q);
                     Cat(kRot, kPass, -1, k);
@@ -1266,8 +1266,8 @@ namespace fastllm {
 
     void Qwen3NextModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

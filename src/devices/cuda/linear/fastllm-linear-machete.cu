@@ -10,21 +10,21 @@
 #include <tuple>
 #include <thread>
 
-#ifdef FASTLLM_ENABLE_MACHETE
+#ifdef WEAVEINFER_ENABLE_MACHETE
 #include "machete/fastllm-machete-kernel.cuh"
 #endif
 
 namespace {
-using fastllm::Data;
-using fastllm::DataType;
+using weaveinfer::Data;
+using weaveinfer::DataType;
 std::mutex cacheMutex;
 
 struct State {
     const void *source = nullptr;
     int n = 0, k = 0, groupSize = 0;
     std::string policy;
-#ifdef FASTLLM_ENABLE_MACHETE
-    std::unique_ptr<fastllm_machete::Weight> weight;
+#ifdef WEAVEINFER_ENABLE_MACHETE
+    std::unique_ptr<weaveinfer_machete::Weight> weight;
 #endif
     std::mutex submissionMutex;
 };
@@ -34,10 +34,10 @@ std::set<std::tuple<const Data*, int, int, std::string>> traces;
 
 /** 读取正式Linear后端策略；默认native以保持旧模型行为不变。 */
 std::string Policy() {
-    const char *value = std::getenv("FASTLLM_LINEAR_BACKEND");
+    const char *value = std::getenv("WEAVEINFER_LINEAR_BACKEND");
     std::string policy = value && *value ? value : "native";
     if (policy != "native" && policy != "machete" && policy != "auto") {
-        throw std::runtime_error("FASTLLM_LINEAR_BACKEND must be native, machete or auto");
+        throw std::runtime_error("WEAVEINFER_LINEAR_BACKEND must be native, machete or auto");
     }
     return policy;
 }
@@ -52,13 +52,13 @@ bool Target(DataType type) {
 /** 在路径确认阶段记录选择和量化参数舍入误差，每个权重/设备/类型仅记录一次。 */
 void Trace(const Data &weight, int device, int dtype, const std::string &requested,
            const std::string &actual, const std::string &reason, const State *state = nullptr) {
-    const char *enabled = std::getenv("FASTLLM_LINEAR_BACKEND_TRACE");
+    const char *enabled = std::getenv("WEAVEINFER_LINEAR_BACKEND_TRACE");
     if (!enabled || std::string(enabled) != "1") return;
     if (!traces.emplace(&weight, device, dtype, requested).second) return;
     float scaleError = 0, offsetError = 0;
     size_t bytes = 0;
     const char *encoding = "native";
-#ifdef FASTLLM_ENABLE_MACHETE
+#ifdef WEAVEINFER_ENABLE_MACHETE
     if (state && state->weight) {
         scaleError = state->weight->maxScaleError;
         offsetError = state->weight->maxOffsetError;
@@ -79,7 +79,7 @@ void Trace(const Data &weight, int device, int dtype, const std::string &request
 /** 检查FastLLM原生量化元数据能否映射为Machete unsigned+scale+offset。 */
 std::string Support(const Data &input, const Data &weight, const Data &bias,
                     const Data &output, int &groupSize, int device) {
-#ifndef FASTLLM_ENABLE_MACHETE
+#ifndef WEAVEINFER_ENABLE_MACHETE
     return "build_without_machete_sm90a";
 #else
     cudaDeviceProp prop;
@@ -95,8 +95,8 @@ std::string Support(const Data &input, const Data &weight, const Data &bias,
         output.dims.empty() || output.dims.back() != n ||
         output.Count(0) != input.Count(0) / k * n) return "invalid_io_shape_or_dtype";
     if (!input.cudaData || !weight.cudaData || !output.cudaData) return "requires_resident_cuda_tensors";
-    if (input.dataDevice != fastllm::DataDevice::CUDA || weight.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA) return "requires_cuda_tensors";
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA || weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA) return "requires_cuda_tensors";
     if (weight.strides.size() != 2 || weight.strides[1] != 1 || weight.strides[0] != uint64_t(k)) return "requires_contiguous_weight";
     for (const Data *data : {&input, &output}) {
         uint64_t stride = 1;
@@ -169,7 +169,7 @@ bool FastllmCudaTryMacheteLinear(const Data &input, Data &weight, const Data &bi
                 if (policy == "machete") throw std::runtime_error("Machete rejected weight '" + weight.name + "': " + reason);
                 return false;
             }
-#ifdef FASTLLM_ENABLE_MACHETE
+#ifdef WEAVEINFER_ENABLE_MACHETE
             state = std::make_shared<State>();
             state->source = weight.cudaData;
             state->n = weight.dims[0];
@@ -182,7 +182,7 @@ bool FastllmCudaTryMacheteLinear(const Data &input, Data &weight, const Data &bi
             for (size_t i = 0; i < offsets.size(); i++) {
                 offsets[i] = zero ? -weight.scales[i] * weight.zeros[i] : weight.mins[i];
             }
-            state->weight = fastllm_machete::Create(weight.dataType == DataType::INT8 ? 8 : 4,
+            state->weight = weaveinfer_machete::Create(weight.dataType == DataType::INT8 ? 8 : 4,
                 input.dataType == DataType::BFLOAT16, weight.cudaData, state->n, state->k,
                 groupSize, weight.scales.data(), offsets.data(), cudaStreamPerThread);
             states.emplace(key, state);
@@ -190,7 +190,7 @@ bool FastllmCudaTryMacheteLinear(const Data &input, Data &weight, const Data &bi
 #endif
         }
     }
-#ifdef FASTLLM_ENABLE_MACHETE
+#ifdef WEAVEINFER_ENABLE_MACHETE
     // 与正式CUDA编译的per-thread默认stream一致；不同线程和设备不共享workspace。
     std::lock_guard<std::mutex> submission(state->submissionMutex);
     state->weight->Run(input.cudaData, output.cudaData,

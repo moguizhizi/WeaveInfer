@@ -18,7 +18,7 @@
 #include "qwen3_paged_cache.cuh"
 #include "pd_contiguous.cuh"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace {
 struct PDLayerNotice {
@@ -1141,7 +1141,7 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
         if (weights.Paging()) impl->ReserveMoeKV();
         impl->pdContinuous.reset(new detail::PDContiguous(p.layerCount, p.kvHeadCount, p.headDim));
     }
-    if (const char *trace = std::getenv("FASTLLM_MOE_TRACE_DIR")) {
+    if (const char *trace = std::getenv("WEAVEINFER_MOE_TRACE_DIR")) {
         if (*trace) {
             if (weights.Plan().model != ShardModel::Qwen2Moe || cudaGraph || prefixCache) {
                 throw std::runtime_error("MoE forward trace requires Eager with Prefix disabled");
@@ -1149,7 +1149,7 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
             impl->forwardTraceDirectory = trace;
         }
     }
-    if (const char *trace = std::getenv("FASTLLM_MOE_BLOCK_TRACE_DIR")) {
+    if (const char *trace = std::getenv("WEAVEINFER_MOE_BLOCK_TRACE_DIR")) {
         if (*trace) {
             if (weights.Plan().model != ShardModel::Qwen2Moe || cudaGraph || prefixCache ||
                 !impl->forwardTraceDirectory.empty()) {
@@ -1816,4 +1816,4 @@ void Qwen3LayerExecutor::Clear() {
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

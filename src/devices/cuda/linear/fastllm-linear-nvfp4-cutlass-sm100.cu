@@ -1,7 +1,7 @@
 /* Apache-2.0: adapted from vLLM nvfp4_scaled_mm_kernels.cu. */
 #include "fastllm-cuda.cuh"
 
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM100)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM100)
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -129,14 +129,14 @@ bool Dispatch(const uint8_t *a, const uint8_t *b, const uint8_t *scaleA,
 bool FastllmCudaNvfp4CutlassGemmSm100(
         const uint8_t *a, const uint8_t *b, const uint8_t *scaleA,
         const uint8_t *scaleB, const float *alpha, void *d,
-        fastllm::DataType outputType, int m, int n, int k, void *streamPtr) {
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM100)
+        weaveinfer::DataType outputType, int m, int n, int k, void *streamPtr) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM100)
     if (a == nullptr || b == nullptr || scaleA == nullptr || scaleB == nullptr ||
         alpha == nullptr || d == nullptr || m <= 0 || n % 32 != 0 || k % 32 != 0) return false;
     cudaStream_t stream = streamPtr == nullptr ? 0 : static_cast<cudaStream_t>(streamPtr);
-    if (outputType == fastllm::DataType::FLOAT16)
+    if (outputType == weaveinfer::DataType::FLOAT16)
         return Dispatch(a, b, scaleA, scaleB, alpha, static_cast<cutlass::half_t *>(d), m, n, k, stream);
-    if (outputType == fastllm::DataType::BFLOAT16)
+    if (outputType == weaveinfer::DataType::BFLOAT16)
         return Dispatch(a, b, scaleA, scaleB, alpha, static_cast<cutlass::bfloat16_t *>(d), m, n, k, stream);
 #else
     (void)a; (void)b; (void)scaleA; (void)scaleB; (void)alpha; (void)d;

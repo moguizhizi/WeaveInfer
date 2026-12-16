@@ -2,13 +2,13 @@
 // Created by huangyuyang on 4/11/24.
 //
 
-#ifndef FASTLLM_TFACCDEVICE_H
-#define FASTLLM_TFACCDEVICE_H
+#ifndef WEAVEINFER_TFACCDEVICE_H
+#define WEAVEINFER_TFACCDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class TfaccDevice : BaseDevice {
     public:
         TfaccDevice();

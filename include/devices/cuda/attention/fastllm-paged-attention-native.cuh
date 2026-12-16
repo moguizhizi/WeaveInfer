@@ -4,9 +4,9 @@
 
 // V100 等无 FlashInfer 时的原生分页注意力实现（gather + cublas / graph-capturable kernel）。
 bool FastllmCudaHalfPagedAttentionFastllmFallback(
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &output, int group, float scale);
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &output, int group, float scale);
 
 bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
-    fastllm::Data &q, fastllm::Data &kCaches, fastllm::Data &vCaches,
-    fastllm::Data &qSizes, fastllm::Data &pageSizes, fastllm::Data &pageIndexs,
-    fastllm::Data &lastPageLens, fastllm::Data &output, int group, float scale);
+    weaveinfer::Data &q, weaveinfer::Data &kCaches, weaveinfer::Data &vCaches,
+    weaveinfer::Data &qSizes, weaveinfer::Data &pageSizes, weaveinfer::Data &pageIndexs,
+    weaveinfer::Data &lastPageLens, weaveinfer::Data &output, int group, float scale);

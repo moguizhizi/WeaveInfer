@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         bool EnvDefaultEnabled(const char *name) {
             const char *env = std::getenv(name);
@@ -40,14 +40,14 @@ namespace fastllm {
             const bool isNvfp4 = down->dataType == DataType::NVFP4_BLOCK_16 &&
                                  down->blockM == 16;
             if (isNvfp4) {
-                return EnvDefaultEnabled("FASTLLM_CUDA_NVFP4_SWIGLU_QUANT") && tokens > 0 &&
+                return EnvDefaultEnabled("WEAVEINFER_CUDA_NVFP4_SWIGLU_QUANT") && tokens > 0 &&
                        (input->dataType == DataType::FLOAT16 || input->dataType == DataType::BFLOAT16) &&
                        output->dataType == input->dataType;
             }
-            if (!EnvDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
+            if (!EnvDefaultEnabled("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
                 return false;
             }
-            int minBatch = EnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
+            int minBatch = EnvInt("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
             if (tokens < minBatch) {
                 return false;
             }

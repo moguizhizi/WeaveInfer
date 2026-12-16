@@ -1,6 +1,6 @@
 #include "pd_bindings.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 按 rank 合并控制请求，一个原生联合轮次至多提交每个 rank 的一条命令。 */
 void BindMoe(Handlers &h) {
@@ -188,4 +188,4 @@ void BindMoe(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

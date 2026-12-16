@@ -22,7 +22,7 @@
 
 #include "json11.hpp"
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -242,8 +242,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int DeepSeekV2Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int DeepSeekV2Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -280,8 +280,8 @@ namespace fastllm {
         return ret;
     }
 
-    std::vector <int> DeepSeekV2Model::ForwardBatchV2(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-        const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> DeepSeekV2Model::ForwardBatchV2(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+        const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
         const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits) {
             Executor &excutor = *((Executor*)GetExecutor());
@@ -389,18 +389,18 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
 
             if (true) {
-                const int pageLen = fastllm::GetPageLen();
+                const int pageLen = weaveinfer::GetPageLen();
                 k_pe.Reshape({k_pe.dims[0], k_pe.dims[2], k_pe.dims[3]});
                 Data &pastKey = pastKeyValues[i].first, &pastValue = pastKeyValues[i].second;
                 PagedCacheManager *pagedKpeManager = AllocatePagedCacheManager(i * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE, k_pe, pageLen, -1);
@@ -696,8 +696,8 @@ namespace fastllm {
         return lastRet;
     }
 
-    std::vector <int> DeepSeekV2Model::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> DeepSeekV2Model::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         Executor &excutor = *((Executor*)GetExecutor());
@@ -803,13 +803,13 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
 
@@ -1368,13 +1368,13 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
 
@@ -1890,8 +1890,8 @@ namespace fastllm {
 
     void DeepSeekV2Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

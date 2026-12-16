@@ -8,8 +8,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-static std::unique_ptr<fastllm::basellm> g_model = nullptr;
-static fastllm::ChatMessages g_messages;
+static std::unique_ptr<weaveinfer::basellm> g_model = nullptr;
+static weaveinfer::ChatMessages g_messages;
 
 static JavaVM *g_jvm = nullptr;
 
@@ -23,7 +23,7 @@ Java_com_fastllm_chat_FastllmJNI_initModel(JNIEnv *env, jclass, jstring jpath, j
     const char *path = env->GetStringUTFChars(jpath, nullptr);
     LOGI("Loading model: %s threads=%d", path, threads);
 
-    fastllm::SetThreads(threads);
+    weaveinfer::SetThreads(threads);
     g_model.reset();
     g_messages.clear();
 
@@ -31,12 +31,12 @@ Java_com_fastllm_chat_FastllmJNI_initModel(JNIEnv *env, jclass, jstring jpath, j
     env->ReleaseStringUTFChars(jpath, path);
 
     try {
-        bool isHFDir = fastllm::FileExists(p + "/config.json") || fastllm::FileExists(p + "config.json");
+        bool isHFDir = weaveinfer::FileExists(p + "/config.json") || weaveinfer::FileExists(p + "config.json");
         if (isHFDir) {
             LOGI("Detected HF directory, using CreateLLMModelFromHF");
-            g_model = fastllm::CreateLLMModelFromHF(p, fastllm::DataType::FLOAT16);
+            g_model = weaveinfer::CreateLLMModelFromHF(p, weaveinfer::DataType::FLOAT16);
         } else {
-            g_model = fastllm::CreateLLMModelFromFile(p);
+            g_model = weaveinfer::CreateLLMModelFromFile(p);
         }
     } catch (const std::exception &e) {
         LOGE("Model load exception: %s", e.what());
@@ -85,7 +85,7 @@ Java_com_fastllm_chat_FastllmJNI_chat(JNIEnv *env, jclass, jstring jinput, jobje
             }
             if (detach) g_jvm->DetachCurrentThread();
         },
-        fastllm::GenerationConfig());
+        weaveinfer::GenerationConfig());
 
     g_messages.push_back({"assistant", ret});
     env->DeleteGlobalRef(gCallback);

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using json11::Json;
 
 /**

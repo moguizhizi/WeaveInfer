@@ -1,7 +1,7 @@
 #include "kimi_k3.h"
 
 #include "utils.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
 #endif
@@ -21,7 +21,7 @@
 #include <limits>
 #include <set>
 
-namespace fastllm {
+namespace weaveinfer {
     const std::string KimiK3Model::languagePrefix = "language_model.model.";
 
     namespace {
@@ -424,7 +424,7 @@ namespace fastllm {
                 "The loaded DSpark checkpoint is incompatible with the "
                 "published Kimi-K3 DSpark architecture.");
             const char *confidenceThresholdEnv = std::getenv(
-                "FASTLLM_DSPARK_CONFIDENCE_THRESHOLD");
+                "WEAVEINFER_DSPARK_CONFIDENCE_THRESHOLD");
             if (confidenceThresholdEnv != nullptr &&
                 confidenceThresholdEnv[0] != '\0') {
                 char *end = nullptr;
@@ -435,7 +435,7 @@ namespace fastllm {
                     std::isfinite(dsparkConfidenceThreshold) &&
                     dsparkConfidenceThreshold >= 0.0f &&
                     dsparkConfidenceThreshold <= 1.0f,
-                    "FASTLLM_DSPARK_CONFIDENCE_THRESHOLD must be in [0, 1].");
+                    "WEAVEINFER_DSPARK_CONFIDENCE_THRESHOLD must be in [0, 1].");
             }
             weight.embeddingNames.insert(
                 "dspark.markov_head.markov_w1.weight");

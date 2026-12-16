@@ -268,7 +268,7 @@ __global__ void FastllmGemvFp32Fp32KernelForBf16(float *A, float *B, float *C, f
     }
 }
 
-static void FastllmCudaBF16EnsureBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaBF16EnsureBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaBiasData;
@@ -283,7 +283,7 @@ static void FastllmCudaBF16EnsureBiasOnDevice(fastllm::Data &weight, const fastl
     }
 }
 
-static void FastllmCudaBF16EnsureBiasBf16OnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaBF16EnsureBiasBf16OnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() < 2) {
         __nv_bfloat16 *cudaBiasData;
         cudaError_t state = cudaSuccess;
@@ -307,7 +307,7 @@ static void FastllmCudaBF16EnsureBiasBf16OnDevice(fastllm::Data &weight, const f
 }
 
 // Half (FP16) bias for FP16×BF16 matmul output
-static void FastllmCudaBF16EnsureBiasHalfOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaBF16EnsureBiasHalfOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || (bias.dims.size() > 0 && weight.extraCudaHalfData.size() == 0)) {
         half *cudaBiasData;
         cudaError_t state = cudaSuccess;
@@ -416,7 +416,7 @@ void LaunchFastllmGemmBf16Bf16(__nv_bfloat16 *input, __nv_bfloat16 *weight, __nv
     }
 }
 
-bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulBFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
     float *cudaBiasData = (float *)weight.extraCudaData[0];
     float *cudaInput = (float *)FastllmCudaPrepareInput(input);
@@ -465,7 +465,7 @@ bool FastllmCudaMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight
 }
 
 // FP16 input × BF16 weight -> FP16 output
-bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulBFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
     FastllmCudaBF16EnsureBiasHalfOnDevice(weight, bias, k);
 
@@ -587,7 +587,7 @@ bool FastllmCudaHalfMatMulBFloat16(const fastllm::Data &input, fastllm::Data &we
 }
 
 // BF16 input × BF16 weight -> BF16 output
-bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulBFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
     FastllmCudaBF16EnsureBiasBf16OnDevice(weight, bias, k);
 
@@ -630,7 +630,7 @@ bool FastllmCudaBFloat16MatMulBFloat16(const fastllm::Data &input, fastllm::Data
 }
 
 // BF16 input × FP32 weight -> BF16 output
-bool FastllmCudaBFloat16MatMulFloat32(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFloat32(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaBF16EnsureBiasOnDevice(weight, bias, k);
 
     float *cudaBiasData = (float *)weight.extraCudaData[0];

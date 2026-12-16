@@ -2,13 +2,13 @@
 // Created by huangyuyang on 6/24/24.
 //
 
-#ifndef FASTLLM_GRAPH_H
-#define FASTLLM_GRAPH_H
+#ifndef WEAVEINFER_GRAPH_H
+#define WEAVEINFER_GRAPH_H
 
 #include "fastllm.h"
 #include "executor.h"
 
-namespace fastllm {
+namespace weaveinfer {
     // 计算图基本信息
     struct ComputeGraphInfo {
         std::string type; // {none, llm, embedding}
@@ -93,4 +93,4 @@ namespace fastllm {
                             std::vector <Data*> &masks);
 }
 
-#endif //FASTLLM_GRAPH_H
+#endif //WEAVEINFER_GRAPH_H

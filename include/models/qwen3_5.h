@@ -2,8 +2,8 @@
 // Created by huangyuyang on 3/5/26.
 //
 
-#ifndef FASTLLM_QWEN3_5_H
-#define FASTLLM_QWEN3_5_H
+#ifndef WEAVEINFER_QWEN3_5_H
+#define WEAVEINFER_QWEN3_5_H
 #include "basellm.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     class Qwen3_5Model: public basellm {
     public:
     Qwen3_5Model (); // 构造函数
@@ -424,4 +424,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_QWEN3_5_H
+#endif //WEAVEINFER_QWEN3_5_H

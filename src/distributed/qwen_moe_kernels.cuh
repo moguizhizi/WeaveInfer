@@ -1,5 +1,5 @@
-#ifndef FASTLLM_QWEN_MOE_KERNELS_CUH
-#define FASTLLM_QWEN_MOE_KERNELS_CUH
+#ifndef WEAVEINFER_QWEN_MOE_KERNELS_CUH
+#define WEAVEINFER_QWEN_MOE_KERNELS_CUH
 
 // 仅由 qwen3_layer.cu 包含；使用同一 worker stream，专家贡献按全局专家顺序逐次舍入为 FP16。
 namespace moe {

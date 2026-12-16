@@ -12,11 +12,11 @@ float exponential_rand() {
 extern "C" {
     DLL_EXPORT long long* t2s_decode(char *model_path, int src_len, int y_len, 
     	void *xy_pos_pt, void **k_cache_pt_list, void **v_cache_pt_list, long long* y_pt, float *pe_list) {
-    	using namespace fastllm;
+        using namespace weaveinfer;
         static bool init_done = false;
         static std::unique_ptr<basellm> model;
         if (!init_done) {
-        	printf("fastllm: load t2s_model's safetensors from path: %s\n", model_path);
+            printf("WeaveInfer: load t2s_model's safetensors from path: %s\n", model_path);
             model =  CreateLLMModelFromHF(model_path, DataType::FLOAT32, -1, true, "", "", true);
             init_done = true;
         }

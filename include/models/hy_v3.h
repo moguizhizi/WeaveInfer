@@ -2,8 +2,8 @@
 // Created by huangyuyang on 4/29/25.
 //
 
-#ifndef FASTLLM_HY_V3_H
-#define FASTLLM_HY_V3_H
+#ifndef WEAVEINFER_HY_V3_H
+#define WEAVEINFER_HY_V3_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -18,7 +18,7 @@
 #include <set>
 #include <unordered_map>
 
-namespace fastllm {
+namespace weaveinfer {
     class HyV3Model : public basellm {
     public:
         HyV3Model (); // 构造函数
@@ -227,4 +227,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_HY_V3_H
+#endif //WEAVEINFER_HY_V3_H

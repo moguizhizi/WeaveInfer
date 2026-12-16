@@ -1,5 +1,5 @@
-#ifndef FASTLLM_TOOLS_PD_MOE_H
-#define FASTLLM_TOOLS_PD_MOE_H
+#ifndef WEAVEINFER_TOOLS_PD_MOE_H
+#define WEAVEINFER_TOOLS_PD_MOE_H
 
 /** 编码 CUDA IPC 字节；仅用于已认证的本地服务控制消息。 */
 std::string MoePDHex(const uint8_t *bytes, size_t count) {

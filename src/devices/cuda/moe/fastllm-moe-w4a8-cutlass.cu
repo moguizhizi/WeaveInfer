@@ -21,7 +21,7 @@
 #include <vector>
 
 // Native FastLLM adaptation of vLLM's SM90 grouped W4A8 CUTLASS entry.
-namespace fastllm_w4a8_moe_detail {
+namespace weaveinfer_w4a8_moe_detail {
 
 using namespace cute;
 
@@ -179,34 +179,34 @@ struct FastllmW4A8GroupedGemmKernel {
             return device;
         };
 
-#define FASTLLM_W4A8_COPY_VECTOR(VECTOR) \
+#define WEAVEINFER_W4A8_COPY_VECTOR(VECTOR) \
         copyToDevice((VECTOR).data(), (VECTOR).size() * sizeof((VECTOR)[0]))
         auto *deviceProblems =
             static_cast<typename W4A8ProblemShape::UnderlyingProblemShape*>(
-                FASTLLM_W4A8_COPY_VECTOR(hostProblems));
+                WEAVEINFER_W4A8_COPY_VECTOR(hostProblems));
         auto *deviceActivationPtrs = static_cast<const W4A8MmaType**>(
-            FASTLLM_W4A8_COPY_VECTOR(activationPtrs));
+            WEAVEINFER_W4A8_COPY_VECTOR(activationPtrs));
         auto *deviceWeightPtrs = static_cast<const W4A8QuantType**>(
-            FASTLLM_W4A8_COPY_VECTOR(weightPtrs));
+            WEAVEINFER_W4A8_COPY_VECTOR(weightPtrs));
         auto *deviceGroupScalePtrs =
             static_cast<const cutlass::Array<
                 W4A8MmaType, W4A8_SCALE_PACK_SIZE>**>(
-                FASTLLM_W4A8_COPY_VECTOR(groupScalePtrs));
+                WEAVEINFER_W4A8_COPY_VECTOR(groupScalePtrs));
         auto *deviceChannelScalePtrs = static_cast<const float**>(
-            FASTLLM_W4A8_COPY_VECTOR(channelScalePtrs));
+            WEAVEINFER_W4A8_COPY_VECTOR(channelScalePtrs));
         auto *deviceTokenScalePtrs = static_cast<const float**>(
-            FASTLLM_W4A8_COPY_VECTOR(tokenScalePtrs));
+            WEAVEINFER_W4A8_COPY_VECTOR(tokenScalePtrs));
         auto *deviceOutputPtrs = static_cast<W4A8OutputType**>(
-            FASTLLM_W4A8_COPY_VECTOR(outputPtrs));
+            WEAVEINFER_W4A8_COPY_VECTOR(outputPtrs));
         auto *deviceStridesA =
-            static_cast<W4A8StrideA*>(FASTLLM_W4A8_COPY_VECTOR(hostStridesA));
+            static_cast<W4A8StrideA*>(WEAVEINFER_W4A8_COPY_VECTOR(hostStridesA));
         auto *deviceLayoutsB = static_cast<W4A8LayoutBReordered*>(
-            FASTLLM_W4A8_COPY_VECTOR(hostLayoutsB));
+            WEAVEINFER_W4A8_COPY_VECTOR(hostLayoutsB));
         auto *deviceStridesD =
-            static_cast<StrideD*>(FASTLLM_W4A8_COPY_VECTOR(hostStridesD));
+            static_cast<StrideD*>(WEAVEINFER_W4A8_COPY_VECTOR(hostStridesD));
         auto *deviceStridesS =
-            static_cast<StrideS*>(FASTLLM_W4A8_COPY_VECTOR(hostStridesS));
-#undef FASTLLM_W4A8_COPY_VECTOR
+            static_cast<StrideS*>(WEAVEINFER_W4A8_COPY_VECTOR(hostStridesS));
+#undef WEAVEINFER_W4A8_COPY_VECTOR
 
         bool copied = copyOk && deviceProblems != nullptr &&
                       deviceActivationPtrs != nullptr &&
@@ -295,7 +295,7 @@ static bool FastllmW4A8DispatchGroupedGemm(
     int averageTasks =
         (totalTasks + static_cast<int>(expertCounts.size()) - 1) /
         static_cast<int>(expertCounts.size());
-#define FASTLLM_W4A8_GROUPED_RUN(TILE_M, TILE_N, CLUSTER_M) \
+#define WEAVEINFER_W4A8_GROUPED_RUN(TILE_M, TILE_N, CLUSTER_M) \
     FastllmW4A8RunGroupedKernel<FastllmW4A8GroupedGemmKernel< \
         Shape<Int<TILE_M>, Int<TILE_N>>, \
         Shape<Int<CLUSTER_M>, Int<1>, Int<1>>>>( \
@@ -303,19 +303,19 @@ static bool FastllmW4A8DispatchGroupedGemm(
             tokenScalePtrs, outputPtrs, expertCounts, inChannels, \
             outChannels, stream)
     if (averageTasks <= 16) {
-        return FASTLLM_W4A8_GROUPED_RUN(128, 16, 2);
+        return WEAVEINFER_W4A8_GROUPED_RUN(128, 16, 2);
     }
     if (averageTasks <= 32) {
-        return FASTLLM_W4A8_GROUPED_RUN(256, 32, 1);
+        return WEAVEINFER_W4A8_GROUPED_RUN(256, 32, 1);
     }
     if (averageTasks <= 64) {
-        return FASTLLM_W4A8_GROUPED_RUN(256, 64, 1);
+        return WEAVEINFER_W4A8_GROUPED_RUN(256, 64, 1);
     }
     if (averageTasks <= 128) {
-        return FASTLLM_W4A8_GROUPED_RUN(256, 128, 2);
+        return WEAVEINFER_W4A8_GROUPED_RUN(256, 128, 2);
     }
-    return FASTLLM_W4A8_GROUPED_RUN(128, 256, 2);
-#undef FASTLLM_W4A8_GROUPED_RUN
+    return WEAVEINFER_W4A8_GROUPED_RUN(128, 256, 2);
+#undef WEAVEINFER_W4A8_GROUPED_RUN
 }
 
 __global__ void FastllmW4A8GatherRowsKernel(
@@ -351,8 +351,8 @@ __global__ void FastllmW4A8ReduceRoutesKernel(
 }
 
 static bool FastllmW4A8WeightShapeSupported(
-    const fastllm::Data &weight, int inChannels, int outChannels) {
-    return weight.dataType == fastllm::DataType::INT4_W4A8 &&
+    const weaveinfer::Data &weight, int inChannels, int outChannels) {
+    return weight.dataType == weaveinfer::DataType::INT4_W4A8 &&
            weight.dims.size() == 2 &&
            weight.dims[0] == outChannels &&
            weight.dims[1] == inChannels &&
@@ -363,7 +363,7 @@ static bool FastllmW4A8WeightShapeSupported(
 }
 
 static bool FastllmW4A8CollectCaches(
-    fastllm::Data **weights, int weightsBatch, bool gate,
+    weaveinfer::Data **weights, int weightsBatch, bool gate,
     int inChannels, int outChannels, const int *expertCounts,
     const int *expertStarts, const W4A8MmaType *activation,
     const float *tokenScales, W4A8OutputType *output,
@@ -381,7 +381,7 @@ static bool FastllmW4A8CollectCaches(
         if (expertCounts[expert] == 0) {
             continue;
         }
-        fastllm::Data *weight =
+        weaveinfer::Data *weight =
             weights[(expert + 1) * 2 + (gate ? 0 : 1)];
         if (weight == nullptr ||
             !FastllmW4A8WeightShapeSupported(
@@ -412,20 +412,20 @@ static bool FastllmW4A8CollectCaches(
     return !activeCounts.empty();
 }
 
-} // namespace fastllm_w4a8_moe_detail
+} // namespace weaveinfer_w4a8_moe_detail
 
-using namespace fastllm_w4a8_moe_detail;
+using namespace weaveinfer_w4a8_moe_detail;
 
 bool FastllmCudaBFloat16MergeMOEW4A8GroupedIndexed(
-    const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2,
-    fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
+    const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2,
+    weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
     const int *routeRows, const float *routeScales,
     const int *routePositions, const int *expertStarts,
     const int *expertCounts, int batch, int topk, int totalTasks,
     int hidden, int inter) {
     if (FastllmCudaRuntimeArch() != 90 ||
-        input.dataType != fastllm::DataType::BFLOAT16 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
         routeRows == nullptr || routeScales == nullptr ||
         routePositions == nullptr || expertStarts == nullptr ||
@@ -437,8 +437,8 @@ bool FastllmCudaBFloat16MergeMOEW4A8GroupedIndexed(
 
     int experts = weightsBatch / 2 - 1;
     for (int expert = 0; expert < experts; ++expert) {
-        fastllm::Data *gateWeight = weights[(expert + 1) * 2];
-        fastllm::Data *downWeight = weights[(expert + 1) * 2 + 1];
+        weaveinfer::Data *gateWeight = weights[(expert + 1) * 2];
+        weaveinfer::Data *downWeight = weights[(expert + 1) * 2 + 1];
         if (gateWeight == nullptr || downWeight == nullptr ||
             !FastllmW4A8WeightShapeSupported(
                 *gateWeight, hidden, inter * 2) ||
@@ -448,32 +448,32 @@ bool FastllmCudaBFloat16MergeMOEW4A8GroupedIndexed(
         }
     }
 
-    w1.dataDevice = fastllm::DataDevice::CUDA;
+    w1.dataDevice = weaveinfer::DataDevice::CUDA;
     w1.dataDeviceIds = input.dataDeviceIds;
-    w1.dataType = fastllm::DataType::BFLOAT16;
+    w1.dataType = weaveinfer::DataType::BFLOAT16;
     w1.Resize({totalTasks, inter});
     w1.Allocate(false);
-    w2.dataDevice = fastllm::DataDevice::CUDA;
+    w2.dataDevice = weaveinfer::DataDevice::CUDA;
     w2.dataDeviceIds = input.dataDeviceIds;
-    w2.dataType = fastllm::DataType::BFLOAT16;
+    w2.dataType = weaveinfer::DataType::BFLOAT16;
     w2.Resize({totalTasks, hidden});
     w2.Allocate(false);
-    output.dataDevice = fastllm::DataDevice::CUDA;
+    output.dataDevice = weaveinfer::DataDevice::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
-    output.dataType = fastllm::DataType::BFLOAT16;
+    output.dataType = weaveinfer::DataType::BFLOAT16;
     output.Resize(input.dims);
     output.Allocate(false);
 
-    fastllm::Data gathered;
-    gathered.dataDevice = fastllm::DataDevice::CUDA;
+    weaveinfer::Data gathered;
+    gathered.dataDevice = weaveinfer::DataDevice::CUDA;
     gathered.dataDeviceIds = input.dataDeviceIds;
-    gathered.dataType = fastllm::DataType::BFLOAT16;
+    gathered.dataType = weaveinfer::DataType::BFLOAT16;
     gathered.Resize({totalTasks, hidden});
     gathered.Allocate(false);
-    fastllm::Data gateOutput;
-    gateOutput.dataDevice = fastllm::DataDevice::CUDA;
+    weaveinfer::Data gateOutput;
+    gateOutput.dataDevice = weaveinfer::DataDevice::CUDA;
     gateOutput.dataDeviceIds = input.dataDeviceIds;
-    gateOutput.dataType = fastllm::DataType::BFLOAT16;
+    gateOutput.dataType = weaveinfer::DataType::BFLOAT16;
     gateOutput.Resize({totalTasks, inter * 2});
     gateOutput.Allocate(false);
 

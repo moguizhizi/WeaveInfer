@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 
 /** 模型初始化后的一份本地参数描述。顺序由模型决定，同一描述只计一次预算。 */
 struct OffloadParameter {
@@ -41,4 +41,4 @@ class WeightOffload {
     std::unique_ptr<Impl> impl; // 绑定创建时的 CUDA 设备；模型销毁前清理在途工作。
 };
 
-} // namespace fastllm
+} // namespace weaveinfer

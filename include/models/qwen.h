@@ -7,7 +7,7 @@
 
 #include "basellm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class QWenModel : public basellm {
     public:
         QWenModel();

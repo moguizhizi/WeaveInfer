@@ -1,6 +1,6 @@
 #include "graphllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class FastllmJsonModelConfig : GraphLLMModelConfig {
     public:
         json11::Json json, graphJson, configJson, tokenizerConfigJson, generationConfigJson;

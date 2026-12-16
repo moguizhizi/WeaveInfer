@@ -1,5 +1,5 @@
 #include "pd_service.h"
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 交接完成与源端解除占用分别判断，取消不绕过真实 CUDA 完成事件。 */
 void BindServiceTransfer(Handlers &h) {
@@ -394,4 +394,4 @@ void BindServiceTransfer(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

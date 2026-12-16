@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PD_CONTIGUOUS_CUH
-#define FASTLLM_PD_CONTIGUOUS_CUH
+#ifndef WEAVEINFER_PD_CONTIGUOUS_CUH
+#define WEAVEINFER_PD_CONTIGUOUS_CUH
 
 #include "distributed/pd_native.h"
 #include <cuda_runtime.h>
@@ -8,7 +8,7 @@
 #include <map>
 #include <stdexcept>
 
-namespace fastllm { namespace distributed { namespace detail {
+namespace weaveinfer { namespace distributed { namespace detail {
 
 /**
  * 连续 KV 的独立交接缓冲；计算保留原有固定地址，避免破坏 EP Decode Graph。

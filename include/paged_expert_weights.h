@@ -2,7 +2,7 @@
 
 #include "weight_offload.h"
 
-namespace fastllm {
+namespace weaveinfer {
 
 /** 单卡模型的路由专家缓存。CPU 行、GPU 槽以及磁盘文件均按层和逻辑专家编号索引。 */
 class PagedExpertWeights {
@@ -41,4 +41,4 @@ class PagedExpertWeights {
     std::unique_ptr<Impl> impl; // 持有本实例独立的缓存状态及 CUDA 资源。
 };
 
-} // namespace fastllm
+} // namespace weaveinfer

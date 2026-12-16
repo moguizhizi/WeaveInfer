@@ -446,13 +446,13 @@ bool RunSelectedPaths(const std::vector<int> &devices, int dataType,
 bool RunAllSelectedPaths(const std::vector<int> &devices,
                          int &selectedPaths, int &testedPaths) {
     return RunSelectedPaths<half>(
-               devices, (int)fastllm::DataType::FLOAT16, "FP16",
+               devices, (int)weaveinfer::DataType::FLOAT16, "FP16",
                selectedPaths, testedPaths) &&
            RunSelectedPaths<__nv_bfloat16>(
-               devices, (int)fastllm::DataType::BFLOAT16, "BF16",
+               devices, (int)weaveinfer::DataType::BFLOAT16, "BF16",
                selectedPaths, testedPaths) &&
            RunSelectedPaths<float>(
-               devices, (int)fastllm::DataType::FLOAT32, "FP32",
+               devices, (int)weaveinfer::DataType::FLOAT32, "FP32",
                selectedPaths, testedPaths);
 }
 
@@ -482,12 +482,12 @@ bool HasFullMeshP2P(const std::vector<int> &devices, bool &queryOk) {
 
 int main() {
     const char *expectedValue =
-        std::getenv("FASTLLM_TEST_EXPECT_CUSTOM_ALLREDUCE");
+        std::getenv("WEAVEINFER_TEST_EXPECT_CUSTOM_ALLREDUCE");
     if (expectedValue == nullptr ||
         (std::string(expectedValue) != "0" &&
          std::string(expectedValue) != "1" &&
          std::string(expectedValue) != "auto")) {
-        std::cerr << "FASTLLM_TEST_EXPECT_CUSTOM_ALLREDUCE must be 0, 1, "
+        std::cerr << "WEAVEINFER_TEST_EXPECT_CUSTOM_ALLREDUCE must be 0, 1, "
                      "or auto.\n";
         return 2;
     }
@@ -496,7 +496,7 @@ int main() {
 
     int ranks = 2;
     const char *ranksValue =
-        std::getenv("FASTLLM_TEST_CUSTOM_ALLREDUCE_RANKS");
+        std::getenv("WEAVEINFER_TEST_CUSTOM_ALLREDUCE_RANKS");
     if (ranksValue != nullptr && ranksValue[0] != '\0') {
         try {
             ranks = std::stoi(ranksValue);
@@ -505,7 +505,7 @@ int main() {
         }
     }
     if (!SupportedRankCount(ranks)) {
-        std::cerr << "FASTLLM_TEST_CUSTOM_ALLREDUCE_RANKS must be 2, 4, 6, "
+        std::cerr << "WEAVEINFER_TEST_CUSTOM_ALLREDUCE_RANKS must be 2, 4, 6, "
                      "or 8.\n";
         return 2;
     }
@@ -553,10 +553,10 @@ int main() {
     float fp16B8GraphFusedUs = 0.0f;
     float bf16B8GraphFusedUs = 0.0f;
     if (!RunGraphFusedRegression<half>(
-            devices, (int)fastllm::DataType::FLOAT16, "FP16",
+            devices, (int)weaveinfer::DataType::FLOAT16, "FP16",
             fp16B8GraphFusedUs) ||
         !RunGraphFusedRegression<__nv_bfloat16>(
-            devices, (int)fastllm::DataType::BFLOAT16, "BF16",
+            devices, (int)weaveinfer::DataType::BFLOAT16, "BF16",
             bf16B8GraphFusedUs)) {
         return 1;
     }
@@ -575,7 +575,7 @@ int main() {
     if (FastllmCudaCustomAllReduceEnabled() ||
         FastllmCudaCustomAllReduceCanRun(
             (int)(kSmallBytes / sizeof(half)),
-            (int)fastllm::DataType::FLOAT16, devices[0]) ||
+            (int)weaveinfer::DataType::FLOAT16, devices[0]) ||
         FastllmGetNcclGeneration() != stableGeneration) {
         std::cerr << "custom all-reduce reset left stale published state.\n";
         return 1;

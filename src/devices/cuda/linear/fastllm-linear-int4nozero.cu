@@ -234,7 +234,7 @@ __global__ void FastllmGemvInt4NoZeroKernel1(float *A, uint8_t *B, float *C,
     }
 }
 
-static void FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaScales;
@@ -264,7 +264,7 @@ static void FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(fastllm::Data &wei
     }
 }
 
-static void FastllmCudaInt4NoZeroEnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt4NoZeroEnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaHalfData.size() == 0) {
         FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(weight, bias, k);
         weight.extraCudaHalfData.push_back((void*)weight.extraCudaData[0]);
@@ -310,7 +310,7 @@ void LaunchFastllmGemmFp32Int4NoZero(float *input, uint8_t *weight, float *outpu
     }
 }
 
-bool FastllmCudaMatMulFloatInt4NoZero(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatInt4NoZero(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(weight, bias, k);
 
     float *cudaScales = (float*)weight.extraCudaData[0];
@@ -432,7 +432,7 @@ void LaunchFastllmGemmFp16Int4NoZero(half *input, uint8_t *weight, half *output,
     }
 }
 
-bool FastllmCudaHalfMatMulFloatInt4NoZero(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatInt4NoZero(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt4NoZeroEnsureScalesMinsBiasOnDevice(weight, bias, k);
     FastllmCudaInt4NoZeroEnsureHalfBiasOnDevice(weight, bias, k);
     float *cudaScales = (float*)weight.extraCudaHalfData[0];

@@ -28,7 +28,7 @@
 #include <thread>
 #include <tuple>
 
-namespace fastllm {
+namespace weaveinfer {
     static const std::string STEP3P5_BOS = "<｜begin▁of▁sentence｜>";
     static const std::string STEP3P5_IM_START = "<|im_start|>";
     static const std::string STEP3P5_IM_END = "<|im_end|>";
@@ -57,12 +57,12 @@ namespace fastllm {
 #endif
 
     static bool Step3p5DisableFusedMoe() {
-        const char *env = getenv("FASTLLM_STEP3P5_DISABLE_FUSED_MOE");
+        const char *env = getenv("WEAVEINFER_STEP3P5_DISABLE_FUSED_MOE");
         return env != nullptr && Step3p5IsTrueString(env);
     }
 
     static bool Step3p7CudaGraphDecodeEnabled() {
-        const char *env = getenv("FASTLLM_STEP3P7_CUDA_GRAPH_DECODE");
+        const char *env = getenv("WEAVEINFER_STEP3P7_CUDA_GRAPH_DECODE");
         return env == nullptr || Step3p5IsTrueString(env);
     }
 
@@ -99,7 +99,7 @@ namespace fastllm {
     }
 
     static void Step3p7DebugCudaMemory(const char *tag) {
-        const char *env = getenv("FASTLLM_STEP3P7_DEBUG");
+        const char *env = getenv("WEAVEINFER_STEP3P7_DEBUG");
         if (env == nullptr || !Step3p5IsTrueString(env)) {
             return;
         }
@@ -333,7 +333,7 @@ namespace fastllm {
         int blocks = (cols - 1) / blockSize + 1;
 
         int threadNum = (int)std::thread::hardware_concurrency();
-        if (const char *env = getenv("FT_THREADS")) {
+        if (const char *env = getenv("WEAVEINFER_THREADS")) {
             threadNum = atoi(env);
         }
         threadNum = std::max(1, std::min({threadNum, 32, (int)totalRows}));
@@ -989,12 +989,12 @@ namespace fastllm {
                                                 std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env == nullptr || Step3p5IsDisabledTpSpec(Step3p5TrimString(env))) {
-                env = std::getenv("FASTLLM_STEP3P5_TP");
+                env = std::getenv("WEAVEINFER_STEP3P5_TP");
             }
             if (env == nullptr || Step3p5IsDisabledTpSpec(Step3p5TrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN3_THREAD_TP");
+                env = std::getenv("WEAVEINFER_QWEN3_THREAD_TP");
             }
             if (env != nullptr) {
                 Step3p5ParseGPUForwardSpec(env, devices, ratios);
@@ -1763,7 +1763,7 @@ namespace fastllm {
         };
 
         static bool Step3p5CudaGraphEnabled(const Step3p5Model *model) {
-            return GetFastllmEnv().cudaGraph &&
+            return GetWeaveInferEnv().cudaGraph &&
                    (model == nullptr || !model->autoWarmupRunning.load());
         }
 
@@ -2824,7 +2824,7 @@ namespace fastllm {
 
     bool Step3p5Model::GPUForwardTargetsSupportFlashInfer() const {
 #ifdef USE_CUDA
-        if (Step3p5CudaEnvFlagEnabled("FASTLLM_FORCE_NATIVE_ATTN")) {
+        if (Step3p5CudaEnvFlagEnabled("WEAVEINFER_FORCE_NATIVE_ATTN")) {
             return false;
         }
 
@@ -2858,7 +2858,7 @@ namespace fastllm {
         }
 
         // Keep the environment override live, but cache the immutable device capability.
-        if (Step3p5CudaEnvFlagEnabled("FASTLLM_FORCE_NATIVE_ATTN")) {
+        if (Step3p5CudaEnvFlagEnabled("WEAVEINFER_FORCE_NATIVE_ATTN")) {
             return false;
         }
         gpuForwardTargetsFlashInferSupportCache.store(
@@ -2871,9 +2871,9 @@ namespace fastllm {
 
     void Step3p5Model::OnAutoWarmupFinished() {
 #ifdef USE_CUDA
-        if (GetFastllmEnv().cudaGraph) {
+        if (GetWeaveInferEnv().cudaGraph) {
             if (step3p7VisionAvailable) {
-                const char *forcePreCapture = std::getenv("FASTLLM_STEP3P7_CUDA_GRAPH_PRECAPTURE");
+                const char *forcePreCapture = std::getenv("WEAVEINFER_STEP3P7_CUDA_GRAPH_PRECAPTURE");
                 bool force = forcePreCapture != nullptr &&
                              !(forcePreCapture[0] == '\0' ||
                                (forcePreCapture[0] == '0' && forcePreCapture[1] == '\0'));
@@ -2881,7 +2881,7 @@ namespace fastllm {
                     if (Step3p7CudaGraphDecodeEnabled()) {
                         printf("[Fastllm] Step3.7 CUDA graph: skip startup pre-capture to keep vision prefill headroom; decode graph will warm up lazily per request.\n");
                     } else {
-                        printf("[Fastllm] Step3.7 CUDA graph: skip startup pre-capture to keep vision prefill headroom; decode graph is disabled by FASTLLM_STEP3P7_CUDA_GRAPH_DECODE=0.\n");
+                        printf("[Fastllm] Step3.7 CUDA graph: skip startup pre-capture to keep vision prefill headroom; decode graph is disabled by WEAVEINFER_STEP3P7_CUDA_GRAPH_DECODE=0.\n");
                     }
                     return;
                 }
@@ -2941,7 +2941,7 @@ namespace fastllm {
         const int maxCudaGraphDecodeBatch = 32;
         std::vector<int> ret;
         std::set<int> seen;
-        const char *env = std::getenv("FASTLLM_CUDA_GRAPH_WARMUP_BATCHES");
+        const char *env = std::getenv("WEAVEINFER_CUDA_GRAPH_WARMUP_BATCHES");
         std::string config = env == nullptr ? "" : env;
         if (config.empty()) {
             ret = {1};
@@ -2972,7 +2972,7 @@ namespace fastllm {
 
     void Step3p5Model::PreCaptureCudaGraphAfterWarmup() {
 #ifdef USE_CUDA
-        if (!GetFastllmEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
+        if (!GetWeaveInferEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
             return;
         }
         std::vector<int> devices;
@@ -4681,13 +4681,13 @@ namespace fastllm {
         int curRotaryDim = layer < (int)layer_rotary_dims.size() ? layer_rotary_dims[layer] : head_dim;
         float theta = layer < (int)layer_rope_thetas.size() ? layer_rope_thetas[layer] : rope_base;
         if (UseLlama3Rope(layer)) {
-            fastllm::Llama3RopeEncoding(input, positionIds, curRotaryDim, theta, rope_factor,
+            weaveinfer::Llama3RopeEncoding(input, positionIds, curRotaryDim, theta, rope_factor,
                                          llama3_original_max_position_embeddings,
                                          llama3_low_freq_factor, llama3_high_freq_factor);
             return;
         }
         float ropeScale = 1.0f;
-        fastllm::RopeEncoding(input, positionIds, curRotaryDim, theta, ropeScale);
+        weaveinfer::RopeEncoding(input, positionIds, curRotaryDim, theta, ropeScale);
     }
 
     void Step3p5Model::PrepareRuntimeWeights() {
@@ -4750,7 +4750,7 @@ namespace fastllm {
         int visionDevice = -1;
 #ifdef USE_CUDA
         visionDevice = Step3p7ResolveVisionDevice(this->deviceMap);
-        if (getenv("FASTLLM_STEP3P7_DEBUG") != nullptr) {
+        if (getenv("WEAVEINFER_STEP3P7_DEBUG") != nullptr) {
             printf("[Step3.7 debug] prepare vision device=%d\n", visionDevice);
             fflush(stdout);
         }
@@ -5276,8 +5276,8 @@ namespace fastllm {
                         "Step3.7 image feature count does not match image placeholders.\n");
     }
 
-    int Step3p5Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Step3p5Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -5300,9 +5300,9 @@ namespace fastllm {
     }
 
     std::vector <int> Step3p5Model::ForwardMultimodal(
-            const fastllm::Data &inputIds,
-            const fastllm::Data &attentionMask,
-            const fastllm::Data &positionIds,
+            const weaveinfer::Data &inputIds,
+            const weaveinfer::Data &attentionMask,
+            const weaveinfer::Data &positionIds,
             std::vector<std::pair<Data, Data>> &pastKeyValues,
             const std::map <std::string, std::vector <Data*> > &multimodalInput,
             const GenerationConfig &generationConfig,
@@ -5335,7 +5335,7 @@ namespace fastllm {
 #ifdef USE_CUDA
             int visionDevice = -1;
             visionDevice = Step3p7ResolveVisionDevice(this->deviceMap);
-            if (getenv("FASTLLM_STEP3P7_DEBUG") != nullptr) {
+            if (getenv("WEAVEINFER_STEP3P7_DEBUG") != nullptr) {
                 printf("[Step3.7 debug] vision device=%d\n", visionDevice);
                 fflush(stdout);
             }
@@ -5402,7 +5402,7 @@ namespace fastllm {
             std::vector <int> curSeqLens = {curLen};
             bool isLastChunk = (st + curLen >= seqLen);
 #ifdef USE_CUDA
-            if (getenv("FASTLLM_STEP3P7_DEBUG") != nullptr) {
+            if (getenv("WEAVEINFER_STEP3P7_DEBUG") != nullptr) {
                 printf("[Step3.7 debug] text chunk %d-%d / %d\n", st, st + curLen, seqLen);
                 fflush(stdout);
             }
@@ -6066,8 +6066,8 @@ namespace fastllm {
         }
 
         int vocabSize = lmHead.dims[0];
-        const char *printLogitsEnv = std::getenv("FASTLLM_PRINT_LOGITS");
-        bool printLogits = GetFastllmEnv().printLogits ||
+        const char *printLogitsEnv = std::getenv("WEAVEINFER_PRINT_LOGITS");
+        bool printLogits = GetWeaveInferEnv().printLogits ||
             (printLogitsEnv != nullptr && printLogitsEnv[0] != '\0' &&
              !(printLogitsEnv[0] == '0' && printLogitsEnv[1] == '\0'));
         bool allSimpleCudaSampling = true;

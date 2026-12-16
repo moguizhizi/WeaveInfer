@@ -5,7 +5,7 @@
 #include "utils.h"
 #include "device.h"
 
-namespace fastllm {
+namespace weaveinfer {
     bool BaseDevice::Malloc(void **ret, Data &data) {
         return Malloc(ret, data.expansionBytes);
     }
@@ -30,21 +30,21 @@ namespace fastllm {
         return ret;
     }
 
-    bool BaseDevice::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool BaseDevice::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         if (this->ops.find(opType) == this->ops.end()) {
             return false;
         }
         return this->ops[opType]->CanRun(opType, datas, floatParams, intParams);
     }
 
-    void BaseDevice::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void BaseDevice::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         this->ops[opType]->Reshape(opType, datas, floatParams, intParams);
     }
 
-    void BaseDevice::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void BaseDevice::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         this->ops[opType]->Run(opType, datas, floatParams, intParams);
     }
 
@@ -68,8 +68,8 @@ namespace fastllm {
         outputs[0].Resize(inputs[0].dims);
     }
 
-    void BaseBatchOperator::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void BaseBatchOperator::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         if (datas.find("output") == datas.end()) {
             return;
         }

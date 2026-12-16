@@ -1,7 +1,7 @@
 /* Apache-2.0: adapted from vLLM nvfp4_blockwise_moe_kernel.cu. */
 #include "fastllm-cuda.cuh"
 
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM100)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM100)
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -206,16 +206,16 @@ bool FastllmCudaNvfp4GroupedGemmSm100(
         const uint8_t *const *a, const uint8_t *const *b,
         const uint8_t *const *scaleA, const uint8_t *const *scaleB,
         const float *const *alpha, void *const *d, const int *rows,
-        int groups, int n, int k, fastllm::DataType outputType,
+        int groups, int n, int k, weaveinfer::DataType outputType,
         void *streamPtr) {
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM100)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM100)
     if (!a || !b || !scaleA || !scaleB || !alpha || !d || !rows ||
         groups <= 0 || groups > 256 || n <= 0 || k <= 0 ||
         n % 32 != 0 || k % 32 != 0) return false;
     cudaStream_t stream = streamPtr ? static_cast<cudaStream_t>(streamPtr) : 0;
-    if (outputType == fastllm::DataType::FLOAT16)
+    if (outputType == weaveinfer::DataType::FLOAT16)
         return RunGrouped<cutlass::half_t>(a, b, scaleA, scaleB, alpha, d, rows, groups, n, k, stream);
-    if (outputType == fastllm::DataType::BFLOAT16)
+    if (outputType == weaveinfer::DataType::BFLOAT16)
         return RunGrouped<cutlass::bfloat16_t>(a, b, scaleA, scaleB, alpha, d, rows, groups, n, k, stream);
 #else
     (void)a; (void)b; (void)scaleA; (void)scaleB; (void)alpha; (void)d;

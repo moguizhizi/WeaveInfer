@@ -2,12 +2,12 @@
 // Created by huangyuyang on 8/2/24.
 //
 
-#ifndef FASTLLM_MULTICUDADEVICE_H
-#define FASTLLM_MULTICUDADEVICE_H
+#ifndef WEAVEINFER_MULTICUDADEVICE_H
+#define WEAVEINFER_MULTICUDADEVICE_H
 
 #include "device.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class MultiCudaDevice : BaseDevice {
         
     private:
@@ -179,4 +179,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_MULTICUDADEVICE_H
+#endif //WEAVEINFER_MULTICUDADEVICE_H

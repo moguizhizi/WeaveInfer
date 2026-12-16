@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PROCESS_QWEN3_PAGED_CACHE_CUH
-#define FASTLLM_PROCESS_QWEN3_PAGED_CACHE_CUH
+#ifndef WEAVEINFER_PROCESS_QWEN3_PAGED_CACHE_CUH
+#define WEAVEINFER_PROCESS_QWEN3_PAGED_CACHE_CUH
 
 #include <cuda_fp16.h>
 #include "fastllm.h"
@@ -10,7 +10,7 @@
 #include <map>
 #include <cstring>
 
-namespace fastllm { namespace distributed { namespace detail {
+namespace weaveinfer { namespace distributed { namespace detail {
 
 /** 将CUDA错误交给worker的统一失败路径。 */
 inline void CheckPagedCuda(cudaError_t error) {

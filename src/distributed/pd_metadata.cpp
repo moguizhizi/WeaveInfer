@@ -1,7 +1,7 @@
 #include "pd_bindings.h"
 #include <cctype>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 
 /** 严格读取有界整数，拒绝 bool、截断和超出 int64 的协议值。 */
@@ -391,4 +391,4 @@ void BindProtocol(Handlers &h) {
     h["mapping.plan_transfer"] = [](D a) { return plan(at(a, "source"), at(a, "target")); };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

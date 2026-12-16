@@ -228,7 +228,7 @@ def restore(context):
      * @param context export 生成并只读挂载到构建容器的目录。
      * @return 无返回值；成功表示环境恢复及版本检查完成，不代表 GPU 验收通过。
      */"""
-    if os.environ.get("FASTLLM_IMAGE_BUILD") != "1":
+    if os.environ.get("WEAVEINFER_IMAGE_BUILD") != "1":
         raise RuntimeError("restore 只能由配套 Dockerfile 在构建容器内调用")
     run(["sha256sum", "-c", "SHA256SUMS"], cwd=context)
     manifest = json.loads((context / "manifest.json").read_text())

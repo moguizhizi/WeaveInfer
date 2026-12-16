@@ -737,7 +737,7 @@ if (BUILD_PROCESS_TP)
     set_target_properties(weaveinfer_pd_core PROPERTIES PREFIX "" OUTPUT_NAME "_pd_core"
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION ftllm/pd)
+    install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
         src/distributed/qwen3_generation.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -836,13 +836,13 @@ if (BUILD_PROCESS_TP)
     install(TARGETS weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_generate weaveinfer_moe_generate RUNTIME DESTINATION bin)
     # 独立打包进程后端，不要求构建旧线程后端的完整共享库。
     add_custom_target(weaveinfer_process_tp_package
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
-        COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/tools/fastllm_pytools
-            ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/tools/weaveinfer
+            ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_tp_generate> $<TARGET_FILE:weaveinfer_moe_generate>
-            $<TARGET_FILE:weaveinfer_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/
+            $<TARGET_FILE:weaveinfer_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer/
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_pd_core>
-            ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/pd/
+            ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer/pd/
         DEPENDS weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_tp_worker weaveinfer_pd_core
         VERBATIM
         COMMENT "Stage the process TP Python package and native executables")
@@ -877,7 +877,7 @@ if (PY_API)
     endif()
     target_link_libraries(weaveinfer_python PUBLIC pybind11::module ${WEAVEINFER_LINKED_LIBS})
     pybind11_extension(weaveinfer_python)
-    set_target_properties(weaveinfer_python PROPERTIES OUTPUT_NAME pyfastllm)
+    set_target_properties(weaveinfer_python PROPERTIES OUTPUT_NAME pyweaveinfer)
 else()
 add_library(weaveinfer OBJECT
             ${WEAVEINFER_CXX_SOURCES}
@@ -984,7 +984,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/build_info.json"
 "{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
 
 # 直接把共享库写到加载器所在目录，多配置生成器也不追加 Debug/Release 子目录。
-set(WEAVEINFER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
+set(WEAVEINFER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/tools/weaveinfer")
 set_target_properties(weaveinfer_tools PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>"
     RUNTIME_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>")
@@ -1000,7 +1000,7 @@ else()
 endif()
 add_custom_target(weaveinfer_stage_python
     COMMAND ${CMAKE_COMMAND} -E make_directory "${WEAVEINFER_PACKAGE_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools" "${WEAVEINFER_PACKAGE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/weaveinfer" "${WEAVEINFER_PACKAGE_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts" "${CMAKE_BINARY_DIR}/tools"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts/${WEAVEINFER_SETUP_SCRIPT}" "${CMAKE_BINARY_DIR}/tools/setup.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/build_info.json" "${WEAVEINFER_PACKAGE_DIR}/"

@@ -21,7 +21,7 @@ cmake -S "$root" -B "$build_dir" -DMAKE_WHL_X86=ON -DUSE_ROCM=ON -DUSE_NUMAS=ON 
 cmake --build "$build_dir" --target weaveinfer_tools --parallel "$(nproc)"
 
 cd "$build_dir/tools"
-cp "$build_dir/cpu/tools/ftllm/libweaveinfer_tools.so" ftllm/libweaveinfer_tools-cpu.so
-ldd ftllm/libweaveinfer_tools.so | awk '/libnuma.* => \// {print $3}' | xargs -r -I {} cp -L {} ftllm/
+cp "$build_dir/cpu/tools/weaveinfer/libweaveinfer_tools.so" weaveinfer/libweaveinfer_tools-cpu.so
+ldd weaveinfer/libweaveinfer_tools.so | awk '/libnuma.* => \// {print $3}' | xargs -r -I {} cp -L {} weaveinfer/
 python3 setup_rocm.py sdist build
 python3 setup_rocm.py bdist_wheel --plat-name "manylinux2014_$(uname -m)"

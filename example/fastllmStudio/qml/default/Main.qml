@@ -263,7 +263,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                         }
                         Text {
-                            text: "ftllm"
+                            text: "weaveinfer"
                             color: Styles.Theme.infoColor
                             font.pixelSize: Styles.Theme.fontSizeTiny
                             font.weight: Font.DemiBold

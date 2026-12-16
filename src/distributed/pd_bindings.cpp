@@ -16,7 +16,7 @@ Handlers MakeHandlers() {
     return result;
 }
 std::string &Package() {
-    static std::string package = "fastllm_pytools.pd";
+    static std::string package = "weaveinfer.pd";
     return package;
 }
 O Invoke(const std::string &name, D arguments) {
@@ -43,7 +43,7 @@ PYBIND11_MODULE(_pd_core, module) {
     module.attr("host_arch") = "other";
 #endif
     module.def("configure", [](const std::string &package) {
-        require(package == "fastllm_pytools.pd" || package == "ftllm.pd", "unsupported PD package name");
+        require(package == "weaveinfer.pd", "unsupported PD package name");
         Package() = package;
     });
     module.def("invoke", &Invoke);

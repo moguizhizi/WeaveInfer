@@ -10,11 +10,11 @@ if TOOLS_DIR not in sys.path:
 
 def get_cache_path(repo_id: str) -> str:
     try:
-        from fastllm_pytools.util import get_fastllm_cache_path
-        return get_fastllm_cache_path(repo_id)
+        from weaveinfer.util import get_weaveinfer_cache_path
+        return get_weaveinfer_cache_path(repo_id)
     except ImportError:
         home = os.path.expanduser("~")
-        return os.path.join(home, ".cache", "fastllm", repo_id)
+        return os.path.join(home, ".cache", "weaveinfer", repo_id)
 
 
 def download_model(repo_id: str, local_dir: str = "") -> str:
@@ -22,11 +22,11 @@ def download_model(repo_id: str, local_dir: str = "") -> str:
         local_dir = get_cache_path(repo_id)
 
     try:
-        from fastllm_pytools.download import HFDNormalDownloader
+        from weaveinfer.download import HFDNormalDownloader
         downloader = HFDNormalDownloader(repo_id, local_dir=local_dir)
         downloader.run()
         return str(downloader.local_dir)
     except ImportError:
         raise RuntimeError(
-            "fastllm_pytools not found. Please ensure the fastllm tools directory is available."
+            "weaveinfer not found. Please ensure the WeaveInfer tools directory is available."
         )

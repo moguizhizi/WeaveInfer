@@ -1,6 +1,6 @@
 import sys
 from transformers import AutoTokenizer, AutoModel
-from ftllm import torch2flm
+from weaveinfer import torch2flm
 
 if __name__ == "__main__":
     modelNameOrPath = sys.argv[3] if len(sys.argv) >= 4 else 'THUDM/chatglm2-6b'

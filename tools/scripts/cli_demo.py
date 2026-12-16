@@ -1,9 +1,9 @@
 import argparse
-from ftllm import llm
+from weaveinfer import llm
 import readline
 
 def args_parser():
-    parser = argparse.ArgumentParser(description = 'fastllm_chat_demo')
+    parser = argparse.ArgumentParser(description = 'weaveinfer_chat_demo')
     parser.add_argument('-p', '--path', type = str, required = True, default = '', help = '模型文件的路径')
     parser.add_argument('-t', '--threads', type=int, default=4,  help='使用的线程数量')
     parser.add_argument('-l', '--low', action='store_true', help='使用低内存模式')

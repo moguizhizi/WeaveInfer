@@ -15,7 +15,7 @@
 namespace py = pybind11;
 using namespace pybind11::literals;  
 
-namespace pyfastllm{
+namespace pyweaveinfer{
   // TODO GPU内存不释放的bug
   // 对接不断更新的后端接口
   // 需优化，减少内存拷贝
@@ -410,8 +410,8 @@ using pastKV = std::vector<std::pair<weaveinfer::Data,weaveinfer::Data>>;
 // PYBIND11_MAKE_OPAQUE(std::vector<std::pair<weaveinfer::Data,weaveinfer::Data>>);
 PYBIND11_MAKE_OPAQUE(weaveinfer::Data);
 
-PYBIND11_MODULE(pyfastllm, m) {
-  m.doc() = "fastllm python bindings";
+PYBIND11_MODULE(pyweaveinfer, m) {
+  m.doc() = "WeaveInfer Python bindings";
   
   py::class_<weaveinfer::GenerationConfig>(m, "GenerationConfig")
 	  .def(py::init<>())
@@ -444,35 +444,35 @@ PYBIND11_MODULE(pyfastllm, m) {
   // low level
   m.def("get_llm_type", &weaveinfer::GetModelTypeFromFile);
   m.def("llm_sampling", &weaveinfer::LLMSampling)
-    .def("embedding", &pyfastllm::Embedding)
-    .def("rms_norm", &pyfastllm::RMSNorm)
-    .def("layer_norm", &pyfastllm::LayerNorm)
-    .def("linear", &pyfastllm::Linear)
-    .def("split", &pyfastllm::Split)
-    .def("cat", &pyfastllm::Cat)
-    .def("cat_direct", &pyfastllm::CatDirect)
-    .def("matmul", &pyfastllm::MatMul)
+    .def("embedding", &pyweaveinfer::Embedding)
+    .def("rms_norm", &pyweaveinfer::RMSNorm)
+    .def("layer_norm", &pyweaveinfer::LayerNorm)
+    .def("linear", &pyweaveinfer::Linear)
+    .def("split", &pyweaveinfer::Split)
+    .def("cat", &pyweaveinfer::Cat)
+    .def("cat_direct", &pyweaveinfer::CatDirect)
+    .def("matmul", &pyweaveinfer::MatMul)
     // .def("matmul_transB", &weaveinfer::MatMulTransB)
-    .def("softmax", &pyfastllm::Softmax)
-    .def("silu", &pyfastllm::Silu)
-    .def("gelu", &pyfastllm::Gelu)
-    .def("swiglu", &pyfastllm::Swiglu)
-    .def("mul", &pyfastllm::Mul)
-    .def("attention", &pyfastllm::Attention)
+    .def("softmax", &pyweaveinfer::Softmax)
+    .def("silu", &pyweaveinfer::Silu)
+    .def("gelu", &pyweaveinfer::Gelu)
+    .def("swiglu", &pyweaveinfer::Swiglu)
+    .def("mul", &pyweaveinfer::Mul)
+    .def("attention", &pyweaveinfer::Attention)
     .def("mul_to", &weaveinfer::MulTo)
     .def("add_to", &weaveinfer::AddTo)
-    .def("add", &pyfastllm::Add)
+    .def("add", &pyweaveinfer::Add)
     // .def("attention_mask", &weaveinfer::AttentionMask)
     // .def("alibi_mask", &weaveinfer::AlibiMask)
-    .def("permute", &pyfastllm::Permute)
+    .def("permute", &pyweaveinfer::Permute)
     .def("permute_", &weaveinfer::PermuteSelf)
-    .def("topk", &pyfastllm::TopK)
-    .def("rotateposition2D", &pyfastllm::RotatePosition2D)
-    .def("nearlyrotateposition2D", &pyfastllm::NearlyRotatePosition2D)
+    .def("topk", &pyweaveinfer::TopK)
+    .def("rotateposition2D", &pyweaveinfer::RotatePosition2D)
+    .def("nearlyrotateposition2D", &pyweaveinfer::NearlyRotatePosition2D)
     .def("llama_rotateposition2D", &weaveinfer::LlamaRotatePosition2D)
     // .def("repeat_penalty", &weaveinfer::RepeatPenalty);
-    // .def("load", &pyfastllm::LoadWeights)
-    .def("from_numpy", &pyfastllm::fromNumpy<float>);
+    // .def("load", &pyweaveinfer::LoadWeights)
+    .def("from_numpy", &pyweaveinfer::fromNumpy<float>);
 
   py::enum_<weaveinfer::DataType>(m, "DataType")
     .value("float32", weaveinfer::DataType::FLOAT32)
@@ -521,12 +521,12 @@ PYBIND11_MODULE(pyfastllm, m) {
         }
         return vecData;
     })
-    .def("__str__", &pyfastllm::String)
-    .def("size", &pyfastllm::GetDims)
-    .def("size", &pyfastllm::GetSize)
-    .def("to", &pyfastllm::ToDevice)
-    .def("cuda", &pyfastllm::ToCuda)
-    .def("cpu", &pyfastllm::ToCpu);
+    .def("__str__", &pyweaveinfer::String)
+    .def("size", &pyweaveinfer::GetDims)
+    .def("size", &pyweaveinfer::GetSize)
+    .def("to", &pyweaveinfer::ToDevice)
+    .def("cuda", &pyweaveinfer::ToCuda)
+    .def("cpu", &pyweaveinfer::ToCpu);
 
   m.def("zeros", [](const std::vector<int> &dims, weaveinfer::DataType dtype)->weaveinfer::Data {
     int nums = 1;
@@ -576,24 +576,24 @@ PYBIND11_MODULE(pyfastllm, m) {
       return keys;
     });
     
-  py::class_<pyfastllm::Tensor>(m, "Tensor_", py::buffer_protocol())
+  py::class_<pyweaveinfer::Tensor>(m, "Tensor_", py::buffer_protocol())
     .def(py::init<>())
     .def(py::init<weaveinfer::DataType>())
     .def(py::init<weaveinfer::DataType, const std::vector<int>&>())
     .def(py::init<weaveinfer::DataType, const std::vector<int>&, const std::vector<float>&>())
     // .def(py::init<weaveinfer::Data>())
-    .def_buffer(&pyfastllm::Tensor::MemBuffer)
-    // .def("size", py::overload_cast<>(&pyfastllm::Tensor::GetDims))
-    .def("size", &pyfastllm::Tensor::GetSize)
-    .def("size", &pyfastllm::Tensor::GetDims)
-    .def("expand_size", &pyfastllm::Tensor::GetExpansionDims)
-    .def("count", &pyfastllm::Tensor::Count)
-    .def("reshape", &pyfastllm::Tensor::Reshape)
-    .def("expansion", &pyfastllm::Tensor::Expansion)
-    .def("to_list", &pyfastllm::Tensor::ToList)
-    .def("__str__", &pyfastllm::Tensor::HostString);
-    // .def("numpy", &pyfastllm::ToNumpy<float>)
-    // .def("to", &pyfastllm::ToDevice);
+    .def_buffer(&pyweaveinfer::Tensor::MemBuffer)
+    // .def("size", py::overload_cast<>(&pyweaveinfer::Tensor::GetDims))
+    .def("size", &pyweaveinfer::Tensor::GetSize)
+    .def("size", &pyweaveinfer::Tensor::GetDims)
+    .def("expand_size", &pyweaveinfer::Tensor::GetExpansionDims)
+    .def("count", &pyweaveinfer::Tensor::Count)
+    .def("reshape", &pyweaveinfer::Tensor::Reshape)
+    .def("expansion", &pyweaveinfer::Tensor::Expansion)
+    .def("to_list", &pyweaveinfer::Tensor::ToList)
+    .def("__str__", &pyweaveinfer::Tensor::HostString);
+    // .def("numpy", &pyweaveinfer::ToNumpy<float>)
+    // .def("to", &pyweaveinfer::ToDevice);
 
   // model classes
   py::class_<weaveinfer::basellm>(m, "basellm");

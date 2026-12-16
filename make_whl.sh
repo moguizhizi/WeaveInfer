@@ -3,10 +3,10 @@ set -eo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 build_dir="$root/build-weaveinfer-wheel"
-export FASTLLM_NIGHTLY=0
+export WEAVEINFER_NIGHTLY=0
 for arg in "$@"; do
     if [[ "$arg" == --nightly ]]; then
-        export FASTLLM_NIGHTLY=1
+        export WEAVEINFER_NIGHTLY=1
         build_dir="$root/build-weaveinfer-nightly"
     fi
 done
@@ -63,7 +63,7 @@ cmake -S "$root" -B "$build_dir" \
 cmake --build "$build_dir" --target weaveinfer_tools --parallel 30
 
 cd "$build_dir/tools"
-cp "$build_dir/cpu/tools/ftllm/libweaveinfer_tools.so" ftllm/libweaveinfer_tools-cpu.so
-ldd ftllm/libweaveinfer_tools.so | awk '/libnuma.* => \// {print $3}' | xargs -r -I {} cp -L {} ftllm/
+cp "$build_dir/cpu/tools/weaveinfer/libweaveinfer_tools.so" weaveinfer/libweaveinfer_tools-cpu.so
+ldd weaveinfer/libweaveinfer_tools.so | awk '/libnuma.* => \// {print $3}' | xargs -r -I {} cp -L {} weaveinfer/
 python3 setup.py sdist build
 python3 setup.py bdist_wheel --plat-name "manylinux2014_$(uname -m)"

@@ -16,7 +16,7 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import make_model, require, report_error, compare_logits
 from run_qwen3_decode import invoke, verify, verify_graph, verify_allreduce, compare_results, expected_cache, expectations, verify_failure
 from run_qwen3_shards import decode, encode, save_fixture
-from fastllm_pytools.tp_graph import validate_prefix
+from weaveinfer.tp_graph import validate_prefix
 from qwen3_layer_reference import prefill
 
 

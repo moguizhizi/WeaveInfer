@@ -101,9 +101,9 @@ def main():
         parser.error("recording requires --reference and must not specify --router")
     if not args.record_reference and not args.router:
         parser.error("comparison requires --router")
-    args.token = os.environ.get("FT_PD_TOKEN", "")
+    args.token = os.environ.get("WEAVEINFER_PD_TOKEN", "")
     if not args.token:
-        parser.error("FT_PD_TOKEN must be set")
+        parser.error("WEAVEINFER_PD_TOKEN must be set")
     ids = json.loads(args.prompt_token_ids.read_text())
     if not isinstance(ids, list) or not ids or any(type(t) is not int or t < 0 for t in ids):
         parser.error("prompt token file must be a nonempty uint32 array")

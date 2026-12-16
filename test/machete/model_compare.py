@@ -62,7 +62,7 @@ def main():
                 input_tokens=args.input_tokens, output_tokens=args.output_tokens,
                 accuracy_scope="first generated token and common first-step TopK logprobs; not full logits")
     rows, images = [], []
-    original_env = {key: os.environ.get(key) for key in ("FASTLLM_LINEAR_BACKEND", "FASTLLM_LINEAR_BACKEND_TRACE")}
+    original_env = {key: os.environ.get(key) for key in ("WEAVEINFER_LINEAR_BACKEND", "WEAVEINFER_LINEAR_BACKEND_TRACE")}
 
     def persist():
         return save(root, rows, meta, images)
@@ -91,8 +91,8 @@ def main():
                                          reason="native BF16 dispatch lacks these INT8/INT4_GROUP formats"))
                         persist()
                         continue
-                    os.environ["FASTLLM_LINEAR_BACKEND"] = backend
-                    os.environ["FASTLLM_LINEAR_BACKEND_TRACE"] = "1"
+                    os.environ["WEAVEINFER_LINEAR_BACKEND"] = backend
+                    os.environ["WEAVEINFER_LINEAR_BACKEND_TRACE"] = "1"
                     env = os.environ.copy()
                     common = ["--model", args.model, "--flm-dtype", dtype, "--flm-atype", atype,
                               "--flm-device", args.device, "--flm-kv-cache-layout", args.kv_cache_layout,

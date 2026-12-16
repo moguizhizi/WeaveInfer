@@ -9,14 +9,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
 )
-from tools.fastllm_pytools.openai_server.toolcall_constraints import (  # noqa: E402
+from tools.weaveinfer.openai_server.toolcall_constraints import (  # noqa: E402
     apply_tool_call_constraint_to_decoder,
     compile_tool_call_constraint,
 )
-from tools.fastllm_pytools.openai_server.toolcall_parser import (  # noqa: E402
+from tools.weaveinfer.openai_server.toolcall_parser import (  # noqa: E402
     FunctionCallParser,
 )
 
@@ -149,7 +149,7 @@ class ToolCallConstraintCompilerTest(unittest.TestCase):
         spec = compile_tool_call_constraint(
             _descriptor(tools=[_weather_tool(), _time_tool()]))
 
-        self.assertEqual(spec.backend, "fastllm_toolcall_prototype")
+        self.assertEqual(spec.backend, "weaveinfer_toolcall_prototype")
         self.assertEqual(spec.structural_tag["format"], "deepseek_v4_dsml")
         self.assertEqual(spec.structural_tag["invoke"]["allowed_names"],
                          ["get_weather", "get_time"])
@@ -315,7 +315,7 @@ class ToolCallConstraintCompilerTest(unittest.TestCase):
         self.assertTrue(result.applied)
         self.assertEqual(result.mode, "tool_call_constraint")
         self.assertEqual(decoder.payload["backend"],
-                         "fastllm_toolcall_prototype")
+                         "weaveinfer_toolcall_prototype")
         self.assertEqual(decoder.payload["name_constraint"]["allowed_names"],
                          ["get_weather"])
         self.assertEqual(

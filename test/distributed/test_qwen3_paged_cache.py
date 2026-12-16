@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 from run_qwen3_prefix_cache import make_tasks
 from run_qwen3_decode import expected_cache
-from fastllm_pytools.process_dp import ProcessDPModel
-from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
-from fastllm_pytools.tp_graph import validate_prefix, validate_prefix_directory
+from weaveinfer.process_dp import ProcessDPModel
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+from weaveinfer.tp_graph import validate_prefix, validate_prefix_directory
 
 
 def paged_states():

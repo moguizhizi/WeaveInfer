@@ -7,8 +7,8 @@ import statistics
 import struct
 import time
 
-from ftllm.llm import encode_hf_prompt, fastllm_lib
-from ftllm.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.llm import encode_hf_prompt, weaveinfer_lib
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 TASKS = [
@@ -65,7 +65,7 @@ def decode_tokens(model, tokens):
     tokenizer = getattr(model, "hf_tokenizer", None)
     if tokenizer is not None:
         return tokenizer.decode(tokens)
-    decoder = getattr(model, "_decode_fastllm_token", None)
+    decoder = getattr(model, "_decode_weaveinfer_token", None)
     if decoder is None:
         return ""
     return b"".join(decoder(token) for token in tokens).decode(
@@ -83,7 +83,7 @@ def run_request(model, label, query, output_tokens):
     stop_token_len, stop_token_list = model.stop_token_ctypes(None)
     input_buffer = (ctypes.c_int * len(input_tokens))(*input_tokens)
     start = time.perf_counter()
-    handle = fastllm_lib.launch_response_llm_model(
+    handle = weaveinfer_lib.launch_response_llm_model(
         model.model,
         len(input_tokens),
         input_buffer,
@@ -102,10 +102,10 @@ def run_request(model, label, query, output_tokens):
     first_token_time = None
     finish_code = None
     while True:
-        if not fastllm_lib.can_fetch_response_llm_model(model.model, handle):
+        if not weaveinfer_lib.can_fetch_response_llm_model(model.model, handle):
             time.sleep(0.0005)
             continue
-        token = fastllm_lib.fetch_response_llm_model(model.model, handle)
+        token = weaveinfer_lib.fetch_response_llm_model(model.model, handle)
         now = time.perf_counter()
         if token <= -1:
             finish_code = token

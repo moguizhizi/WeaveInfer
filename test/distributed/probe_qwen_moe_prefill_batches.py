@@ -16,12 +16,12 @@ import numpy as np
 
 from probe_qwen_moe_concurrency import file_hash
 from run_process_tp import ROOT, capture, save_report
-from fastllm_pytools.qwen3_process_chat import validate_request
-from fastllm_pytools.qwen_moe_process_session import RoundTransport
+from weaveinfer.qwen3_process_chat import validate_request
+from weaveinfer.qwen_moe_process_session import RoundTransport
 
-TRACE_ENV = 'FASTLLM_MOE_TRACE_DIR'
-LIMIT_ENV = 'FASTLLM_MOE_TRACE_MAX_MIB'
-BLOCK_ENV = 'FASTLLM_MOE_BLOCK_TRACE_DIR'
+TRACE_ENV = 'WEAVEINFER_MOE_TRACE_DIR'
+LIMIT_ENV = 'WEAVEINFER_MOE_TRACE_MAX_MIB'
+BLOCK_ENV = 'WEAVEINFER_MOE_BLOCK_TRACE_DIR'
 
 
 def stage_names(layers):

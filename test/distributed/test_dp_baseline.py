@@ -13,7 +13,7 @@ from unittest import mock
 import diagnose_qwen3_dp_lengths as runner
 from qwen3_request_inputs import read_requests
 import test_process_dp as fixtures
-from fastllm_pytools import cli, dp_baseline, parallel_config
+from weaveinfer import cli, dp_baseline, parallel_config
 
 
 class BaselineConfigTests(unittest.TestCase):

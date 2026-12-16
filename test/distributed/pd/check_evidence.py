@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.service import Service
+from weaveinfer.pd.service import Service
 from generation_reference import deployment
 from report import run
 

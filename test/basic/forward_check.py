@@ -9,7 +9,7 @@ import tempfile
 import torch
 import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from ftllm import llm
+from weaveinfer import llm
 
 def args_parser():
     parser = argparse.ArgumentParser(description = 'fastllm_test')
@@ -55,8 +55,8 @@ def response_with_first_top_logprobs(model, prompt, max_length, top_logprobs,
                                      repeat_penalty):
     """执行一次正式FastLLM请求，并从同次请求取得首步TopK。"""
     trace_variables = {
-        "FASTLLM_SAMPLING_TOP1_TRACE": "1",
-        "FASTLLM_SAMPLING_TOPK_TRACE": str(top_logprobs),
+        "WEAVEINFER_SAMPLING_TOP1_TRACE": "1",
+        "WEAVEINFER_SAMPLING_TOPK_TRACE": str(top_logprobs),
     }
     previous = {key: os.environ.get(key) for key in trace_variables}
     os.environ.update(trace_variables)
@@ -108,8 +108,8 @@ if __name__ == "__main__":
     hf_tokenizer = AutoTokenizer.from_pretrained(model_path)
     logger.info("读取成功")
     logger.info("正在用Fastllm读取模型")
-    fastllm_model = llm.model(model_path, dtype = args.flm_dtype)
-    fastllm_model.set_atype(args.flm_atype)
+    weaveinfer_model = llm.model(model_path, dtype = args.flm_dtype)
+    weaveinfer_model.set_atype(args.flm_atype)
     fastllm_tokenizer = llm.tokenizer(model_path)
     logger.info("读取成功")
     logger.info("使用fastllm进行推理")
@@ -122,15 +122,15 @@ if __name__ == "__main__":
     fastllm_response_list = []
     for messages in tqdm.tqdm(messages_list):
         fastllm_text = fastllm_tokenizer.apply_chat_template(messages, tokenize = False, add_generation_prompt = True)
-        fastllm_model.direct_query = True
+        weaveinfer_model.direct_query = True
         fastllm_response, fastllm_top_logprobs = response_with_first_top_logprobs(
-            fastllm_model, fastllm_text, args.tokens,
+            weaveinfer_model, fastllm_text, args.tokens,
             args.top_logprobs, repeat_penalty)
 
         fastllm_top_logprobs_list.append(fastllm_top_logprobs)
         fastllm_response_list.append(fastllm_response)
     logger.info("释放fastllm模型")
-    fastllm_model.release_memory()
+    weaveinfer_model.release_memory()
 
     logger.info("使用Transformer进行推理")
     hf_top_logprobs_list = []

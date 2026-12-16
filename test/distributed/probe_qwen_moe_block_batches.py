@@ -15,7 +15,7 @@ import numpy as np
 
 from probe_qwen_moe_prefill_batches import difference, file_hash, load_traces, prefill
 from run_process_tp import ROOT, capture, save_report
-from fastllm_pytools.qwen3_process_chat import validate_request
+from weaveinfer.qwen3_process_chat import validate_request
 
 DTYPES = {'float16': '<f2', 'float32': '<f4', 'int32': '<i4'}
 LIMIT = 256 * 1024 * 1024

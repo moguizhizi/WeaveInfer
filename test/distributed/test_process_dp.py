@@ -15,11 +15,11 @@ from unittest import mock
 
 from test_parallel_config import inventory
 import test_process_tp_entrypoint as entry_tests
-from fastllm_pytools import cli, parallel_config, process_tp, qwen3_process_session
-from fastllm_pytools.process_dp import ProcessDPModel
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
-from fastllm_pytools.qwen3_process_session import GenerationCancelled, GenerationObserverError
-from fastllm_pytools.qwen3_process_server import ChatService, HTTPError
+from weaveinfer import cli, parallel_config, process_tp, qwen3_process_session
+from weaveinfer.process_dp import ProcessDPModel
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.qwen3_process_session import GenerationCancelled, GenerationObserverError
+from weaveinfer.qwen3_process_server import ChatService, HTTPError
 
 
 class ProcessDPTests(unittest.TestCase):
@@ -189,7 +189,7 @@ class ProcessDPTests(unittest.TestCase):
 
             with self.subTest(signal=signum), \
                     mock.patch.object(qwen3_process_session.Qwen3ProcessSession, '_read', interrupt_read), \
-                    mock.patch.object(sys, 'argv', ['ftllm', 'run', *self.fixture.base, '--dp', '2', '--tp', '2']), \
+                    mock.patch.object(sys, 'argv', ['weaveinfer', 'run', *self.fixture.base, '--dp', '2', '--tp', '2']), \
                     self.assertRaises(exception) as error:
                 cli.main()
             if signum == signal.SIGTERM:
@@ -267,7 +267,7 @@ class ProcessDPTests(unittest.TestCase):
         with make_normal_llm_model(self.args()) as model, ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(model.response, '你好', max_length=1) for _ in range(2)]
             self.assertEqual([f.result(timeout=6) for f in futures], ['答', '答'])
-        with mock.patch.object(sys, 'argv', ['ftllm', 'run', *self.fixture.base, '--dp', '2', '--tp', '1',
+        with mock.patch.object(sys, 'argv', ['weaveinfer', 'run', *self.fixture.base, '--dp', '2', '--tp', '1',
                                              '--prompt', '你好', '--max-new-tokens', '1']), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             cli.main()
@@ -328,7 +328,7 @@ class ProcessDPTests(unittest.TestCase):
             self.assertEqual(model.replicas[1].session._next_id, 1)
 
     def test_cli_termination_during_startup_reaps_and_restores_handler(self):
-        from fastllm_pytools import process_dp
+        from weaveinfer import process_dp
         original, created = process_dp.ProcessTPModel, []
         previous = signal.getsignal(signal.SIGTERM)
         def start(*args, **kwargs):
@@ -341,7 +341,7 @@ class ProcessDPTests(unittest.TestCase):
             created.append(replica)
             return replica
         with mock.patch.object(process_dp, 'ProcessTPModel', side_effect=start), \
-                mock.patch.object(sys, 'argv', ['ftllm', 'run', *self.fixture.base, '--dp', '2', '--tp', '1']), \
+                mock.patch.object(sys, 'argv', ['weaveinfer', 'run', *self.fixture.base, '--dp', '2', '--tp', '1']), \
                 self.assertRaises(SystemExit) as error:
             cli.main()
         self.assertEqual(error.exception.code, 128 + signal.SIGTERM)

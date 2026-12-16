@@ -427,8 +427,8 @@ def run_server(command, env, server_log, backend, base_url, prompts, args, mode)
     with Path(server_log).open("w", encoding="utf-8") as log_handle:
         log_handle.write(f"COMMAND: {shlex.join(command)}\n\n")
         for name in sorted(name for name in env if name.startswith(
-                ("FASTLLM_CUDA_NVFP4", "FASTLLM_CUDA_GRAPH",
-                 "FASTLLM_CUDA_W8A8", "FASTLLM_CUDA_PAGED_DEBUG",
+                ("WEAVEINFER_CUDA_NVFP4", "WEAVEINFER_CUDA_GRAPH",
+                 "WEAVEINFER_CUDA_W8A8", "WEAVEINFER_CUDA_PAGED_DEBUG",
                  "VLLM_USE_FLASHINFER"))):
             log_handle.write(f"ENV: {name}={env[name]}\n")
         log_handle.write("\n")
@@ -473,27 +473,27 @@ def run_fastllm(args, prompts, result_dir, mode):
     if args.flm_attention_backend_strict:
         command.append("--attention-backend-strict")
     env = os.environ.copy()
-    env.pop("FASTLLM_CUDA_NVFP4_TRACE", None)
-    env.pop("FASTLLM_CUDA_GRAPH_TRACE", None)
+    env.pop("WEAVEINFER_CUDA_NVFP4_TRACE", None)
+    env.pop("WEAVEINFER_CUDA_GRAPH_TRACE", None)
     if args.quantization == "nvfp4":
-        env["FASTLLM_CUDA_NVFP4_W4A4"] = "1"
-        env["FASTLLM_CUDA_NVFP4_W4A4_STRICT"] = "1"
-        env["FASTLLM_CUDA_MOE_NVFP4_W4A4"] = "1"
-        env["FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT"] = "1"
+        env["WEAVEINFER_CUDA_NVFP4_W4A4"] = "1"
+        env["WEAVEINFER_CUDA_NVFP4_W4A4_STRICT"] = "1"
+        env["WEAVEINFER_CUDA_MOE_NVFP4_W4A4"] = "1"
+        env["WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT"] = "1"
     elif args.quantization == "w8a8":
-        env.pop("FASTLLM_CUDA_NVFP4_W4A4", None)
-        env.pop("FASTLLM_CUDA_NVFP4_W4A4_STRICT", None)
-        env.pop("FASTLLM_CUDA_MOE_NVFP4_W4A4", None)
-        env.pop("FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT", None)
-        env["FASTLLM_CUDA_W8A8"] = "1"
-        env["FASTLLM_CUDA_W8A8_STRICT"] = "1"
+        env.pop("WEAVEINFER_CUDA_NVFP4_W4A4", None)
+        env.pop("WEAVEINFER_CUDA_NVFP4_W4A4_STRICT", None)
+        env.pop("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", None)
+        env.pop("WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT", None)
+        env["WEAVEINFER_CUDA_W8A8"] = "1"
+        env["WEAVEINFER_CUDA_W8A8_STRICT"] = "1"
     elif args.quantization == "a16":
         # 供W4A16/W8A16原生/Machete矩阵复用正式HTTP测量流程。
-        for key in ("FASTLLM_CUDA_NVFP4_W4A4", "FASTLLM_CUDA_NVFP4_W4A4_STRICT",
-                    "FASTLLM_CUDA_MOE_NVFP4_W4A4", "FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT",
-                    "FASTLLM_CUDA_W8A8", "FASTLLM_CUDA_W8A8_STRICT"):
+        for key in ("WEAVEINFER_CUDA_NVFP4_W4A4", "WEAVEINFER_CUDA_NVFP4_W4A4_STRICT",
+                    "WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT",
+                    "WEAVEINFER_CUDA_W8A8", "WEAVEINFER_CUDA_W8A8_STRICT"):
             env.pop(key, None)
-    env["FASTLLM_CUDA_GRAPH"] = "0" if mode == "eager" else "1"
+    env["WEAVEINFER_CUDA_GRAPH"] = "0" if mode == "eager" else "1"
     server_log = result_dir / f"fastllm-{mode}-server.log"
     rows = run_server(
         command, env, server_log, "FastLLM", base_url, prompts, args, mode)

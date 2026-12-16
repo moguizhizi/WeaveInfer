@@ -10,9 +10,9 @@ TOOLS_DIR = os.path.abspath(
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from fastllm_pytools.openai_server.fastllm_model import FastLLmModel
-from fastllm_pytools.tui import DeployConfig, build_fastllm_argv
-from fastllm_pytools.util import add_server_args
+from weaveinfer.openai_server.weaveinfer_model import WeaveInferModel
+from weaveinfer.tui import DeployConfig, build_weaveinfer_argv
+from weaveinfer.util import add_server_args
 
 
 class _FakeModel:
@@ -35,9 +35,9 @@ class _FakeModel:
         return self._model_type
 
 
-class FastLLmModelContextMetadataTest(unittest.TestCase):
+class WeaveInferModelContextMetadataTest(unittest.TestCase):
     def test_model_limit_is_used_when_kv_cache_is_larger(self):
-        metadata = FastLLmModel(
+        metadata = WeaveInferModel(
             "Qwen3.6-27B-FP8",
             _FakeModel(262144, 358400),
         )
@@ -50,7 +50,7 @@ class FastLLmModelContextMetadataTest(unittest.TestCase):
         self.assertEqual(model["auto_compact_token_limit"], 235929)
 
     def test_kv_cache_limit_is_used_when_it_is_smaller(self):
-        metadata = FastLLmModel(
+        metadata = WeaveInferModel(
             "large-context-model",
             _FakeModel(1048576, 358400),
         )
@@ -58,7 +58,7 @@ class FastLLmModelContextMetadataTest(unittest.TestCase):
         self.assertEqual(metadata.context_window, 358400)
 
     def test_configured_per_session_limit_is_reported(self):
-        metadata = FastLLmModel(
+        metadata = WeaveInferModel(
             "limited-model",
             _FakeModel(
                 131072,
@@ -74,12 +74,12 @@ class FastLLmModelContextMetadataTest(unittest.TestCase):
         self.assertEqual(model["configured_context_window_limit"], 131072)
 
     def test_legacy_constructor_keeps_safe_fallback(self):
-        metadata = FastLLmModel("unknown-model")
+        metadata = WeaveInferModel("unknown-model")
 
         self.assertEqual(metadata.context_window, 32768)
 
     def test_kimi_k3_reasoning_efforts_are_discoverable(self):
-        metadata = FastLLmModel(
+        metadata = WeaveInferModel(
             "kimi-k3",
             _FakeModel(262144, 262144, model_type = "kimi_k3"),
         )
@@ -103,7 +103,7 @@ class ServerContextArgumentTest(unittest.TestCase):
         self.assertEqual(args.max_context_length, 131072)
 
     def test_tui_adds_context_limit_to_server_command(self):
-        argv = build_fastllm_argv(DeployConfig(
+        argv = build_weaveinfer_argv(DeployConfig(
             command = "server",
             model = "/models/qwen",
             max_context_length = "131072",

@@ -95,7 +95,7 @@ run_build() {
 run_standard_check() {
     local name=$1 m=$2 n=$3 k=$4 dtype=$5 bias=$6
     run_logged "${name}_${dtype}_bias${bias}" env \
-        FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+        WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
         "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
         --param batch="${m}" --param in="${k}" --param out="${n}" \
         --param weight_layout=perchannel --param input_type="${dtype}" \
@@ -105,7 +105,7 @@ run_standard_check() {
 run_sm120_block128_check() {
     local name=$1 m=$2 n=$3 k=$4 dtype=$5
     run_logged "${name}_${dtype}" env \
-        FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+        WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
         "${optest}" --op linear_fp8_block128 --device cuda:0 \
         --param batch="${m}" --param in="${k}" --param out="${n}" \
         --param block=128 --param weight_layout=separate \
@@ -146,7 +146,7 @@ EOF
 
             for bias in 0 1; do
                 run_logged "sm90_tensorwise_weight_bias${bias}" env \
-                    FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                     "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
                     --param batch=17 --param in=4096 --param out=4096 \
                     --param weight_layout=tensorwise --param input_type=bf16 \
@@ -156,7 +156,7 @@ EOF
 
             for check in 2 3 4 5 6; do
                 run_logged "sm90_dense_lifecycle_${check}" env \
-                    FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                     "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
                     --param batch=17 --param in=4096 --param out=4096 \
                     --param weight_layout=perchannel --param input_type=bf16 \
@@ -175,8 +175,8 @@ EOF
                 for dtype in fp16 bf16; do
                     for bias in 0 1; do
                         run_logged "sm90_int8_w8a8_${activation_scheme}_${dtype}_bias${bias}" env \
-                            FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
-                            FASTLLM_CUDA_W8A8_TRACE=1 \
+                            WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
+                            WEAVEINFER_CUDA_W8A8_TRACE=1 \
                             "${optest}" --op linear_int8_w8a8 --device cuda:0 \
                             --param batch=17 --param in=4096 --param out=4096 \
                             --param input_type="${dtype}" --param has_bias="${bias}" \
@@ -190,8 +190,8 @@ EOF
         if [[ "${scope}" == all || "${scope}" == int8-azp ]]; then
             while read -r name m n; do
                 run_logged "sm90_int8_w8a8_azp_${name}" env \
-                    FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
-                    FASTLLM_CUDA_W8A8_TRACE=1 \
+                    WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8_TRACE=1 \
                     "${optest}" --op linear_int8_w8a8 --device cuda:0 \
                     --param batch="${m}" --param in=128 --param out="${n}" \
                     --param input_type=bf16 --param has_bias=1 \
@@ -209,22 +209,22 @@ branch_m17_n8176 17 8176
 branch_m17_n8192 17 8192
 EOF
             run_logged sm90_int8_w8a8_reject_weight_zero_point env \
-                FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
-                FASTLLM_CUDA_W8A8_TRACE=1 \
+                WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
+                WEAVEINFER_CUDA_W8A8_TRACE=1 \
                 "${optest}" --op linear_int8_w8a8 --device cuda:0 \
                 --param batch=17 --param in=4096 --param out=4096 \
                 --param input_type=bf16 --param has_bias=1 \
                 --param activation_scheme=azp_dynamic \
                 --param check=2 --warmup 0 --iters 1
             run_logged sm90_int8_w8a8_reject_static_scale env \
-                FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                 "${optest}" --op linear_int8_w8a8 --device cuda:0 \
                 --param batch=17 --param in=4096 --param out=4096 \
                 --param input_type=bf16 --param has_bias=1 \
                 --param activation_scheme=azp_static \
                 --param check=3 --warmup 0 --iters 1
             run_logged sm90_int8_w8a8_reject_symmetric_zero_point env \
-                FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                 "${optest}" --op linear_int8_w8a8 --device cuda:0 \
                 --param batch=17 --param in=4096 --param out=4096 \
                 --param input_type=bf16 --param has_bias=1 \
@@ -234,7 +234,7 @@ EOF
 
         if [[ "${scope}" == all || "${scope}" == block128 ]]; then
             run_logged sm90_fp8_blockwise_function env \
-                FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                 "${optest}" --op linear_fp8_block128 --device cuda:0 \
                 --param batch=17 --param in=4096 --param out=4096 \
                 --param block=128 --param weight_layout=separate \
@@ -244,12 +244,12 @@ EOF
         if [[ "${scope}" == all || "${scope}" == moe ]]; then
             while read -r case_name batch hidden inter input_type scale_layout shared_expert; do
                 run_logged "${case_name}" env \
-                    FASTLLM_CUDA_MOE_GROUPED_INDEXED=1 \
-                    FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
-                    FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90=1 \
-                    FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1 \
-                    FASTLLM_CUDA_W8A8_TRACE=1 \
-                    FASTLLM_CUDA_TRITON_MERGE_MOE=0 \
+                    WEAVEINFER_CUDA_MOE_GROUPED_INDEXED=1 \
+                    WEAVEINFER_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
+                    WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90=1 \
+                    WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8_TRACE=1 \
+                    WEAVEINFER_CUDA_TRITON_MERGE_MOE=0 \
                     "${optest}" --op mergemoe_fp8 --device cuda:0 \
                     --param batch="${batch}" --param hidden="${hidden}" \
                     --param inter="${inter}" --param experts=16 --param topk=4 \
@@ -267,12 +267,12 @@ EOF
 
             while read -r case_name batch input_type shared_expert; do
                 run_logged "${case_name}" env \
-                    FASTLLM_CUDA_TRITON=1 \
-                    FASTLLM_CUDA_TRITON_MERGE_MOE=1 \
-                    FASTLLM_CUDA_TRITON_PYTHON="${vllm_python}" \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90=1 \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
-                    FASTLLM_CUDA_W8A8_TRACE=1 \
+                    WEAVEINFER_CUDA_TRITON=1 \
+                    WEAVEINFER_CUDA_TRITON_MERGE_MOE=1 \
+                    WEAVEINFER_CUDA_TRITON_PYTHON="${vllm_python}" \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90=1 \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8_TRACE=1 \
                     "${optest}" --op mergemoe_fp8 --device cuda:0 \
                     --param batch="${batch}" --param hidden=2048 \
                     --param inter=768 --param experts=16 --param topk=4 \
@@ -290,12 +290,12 @@ EOF
 
             while read -r case_name batch input_type; do
                 run_logged "${case_name}" env \
-                    FASTLLM_CUDA_TRITON=1 \
-                    FASTLLM_CUDA_TRITON_MERGE_MOE=1 \
-                    FASTLLM_CUDA_TRITON_PYTHON="${vllm_python}" \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90=1 \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
-                    FASTLLM_CUDA_W8A8_TRACE=1 \
+                    WEAVEINFER_CUDA_TRITON=1 \
+                    WEAVEINFER_CUDA_TRITON_MERGE_MOE=1 \
+                    WEAVEINFER_CUDA_TRITON_PYTHON="${vllm_python}" \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90=1 \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8_TRACE=1 \
                     "${optest}" --op fusedmoe_fp8 --device cuda:0 \
                     --param batch="${batch}" --param hidden=2048 \
                     --param inter=768 --param experts=16 --param topk=4 \
@@ -335,14 +335,14 @@ EOF
         # 该case仍走正式Linear入口，覆盖融合epilogue的标量广播分支。
         for bias in 0 1; do
             run_logged "sm120_tensorwise_weight_bias${bias}" env \
-                FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                 "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
                 --param batch=17 --param in=4096 --param out=4096 \
                 --param weight_layout=tensorwise --param input_type=bf16 \
                 --param has_bias="${bias}" --param check=1 --warmup 0 --iters 1
         done
         run_logged sm120_fixed_backend_lifecycle env \
-            FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+            WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
             "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
             --param batch=17 --param in=4096 --param out=4096 \
             --param weight_layout=perchannel --param input_type=bf16 \
@@ -350,25 +350,25 @@ EOF
         # 后端生命周期故障测试使用正式CUTLASS入口，只通过测试开关注入
         # GEMM失败；不绕过正式状态机、缓存或同步边界。
         run_logged sm120_first_gemm_failure_rejected env \
-            FASTLLM_CUDA_W8A8=1 \
+            WEAVEINFER_CUDA_W8A8=1 \
             "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
             --param batch=17 --param in=4096 --param out=4096 \
             --param weight_layout=perchannel --param input_type=bf16 \
             --param has_bias=1 --param check=3 --warmup 0 --iters 1
         run_logged sm120_fixed_cutlass_failure_no_fallback env \
-            FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+            WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
             "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
             --param batch=17 --param in=4096 --param out=4096 \
             --param weight_layout=perchannel --param input_type=bf16 \
             --param has_bias=1 --param check=4 --warmup 0 --iters 1
         run_logged sm120_destructor_clears_backend_state env \
-            FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+            WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
             "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
             --param batch=17 --param in=4096 --param out=4096 \
             --param weight_layout=perchannel --param input_type=bf16 \
             --param has_bias=1 --param check=5 --warmup 0 --iters 1
         run_logged sm120_gpu_migration_rebuilds_cache env \
-            FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+            WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
             "${optest}" --op linear_fp8_w8a8 --device cuda:0 \
             --param batch=17 --param in=4096 --param out=4096 \
             --param weight_layout=perchannel --param input_type=bf16 \
@@ -438,7 +438,7 @@ EOF
 
         for check in 2 3 4 5 6; do
             run_logged "sm120_fp8_blockwise_lifecycle_${check}" env \
-                FASTLLM_CUDA_W8A8=1 \
+                WEAVEINFER_CUDA_W8A8=1 \
                 "${optest}" --op linear_fp8_block128 --device cuda:0 \
                 --param batch=68 --param in=4096 --param out=4096 \
                 --param block=128 --param weight_layout=separate \
@@ -499,7 +499,7 @@ run_ops_performance() {
         for batch in 1 16 64 256 1024; do
             if [[ "${scope}" == all || "${scope}" == block128 ]]; then
                 run_logged "sm90_fp8_blockwise_m${batch}_perf" env \
-                    FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+                    WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
                     "${optest}" --op linear_fp8_block128 --device cuda:0 \
                     --param batch="${batch}" --param in=4096 --param out=4096 \
                     --param block=128 --param weight_layout=separate \
@@ -518,11 +518,11 @@ run_ops_performance() {
 
         if [[ "${scope}" == all || "${scope}" == moe ]]; then
             run_logged sm90_fp8_grouped_moe_perf env \
-                FASTLLM_CUDA_MOE_GROUPED_INDEXED=1 \
-                FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
-                FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90=1 \
-                FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1 \
-                FASTLLM_CUDA_TRITON_MERGE_MOE=0 \
+                WEAVEINFER_CUDA_MOE_GROUPED_INDEXED=1 \
+                WEAVEINFER_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
+                WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90=1 \
+                WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=1 \
+                WEAVEINFER_CUDA_TRITON_MERGE_MOE=0 \
                 "${optest}" --op mergemoe_fp8 --device cuda:0 \
                 --param batch=256 --param hidden=2048 --param inter=768 \
                 --param experts=16 --param topk=4 --param block=128 \
@@ -531,11 +531,11 @@ run_ops_performance() {
                 --param path=operator --warmup 20 --iters 200
 
             run_logged sm90_fp8_grouped_moe_fallback_perf env \
-                FASTLLM_CUDA_MOE_GROUPED_INDEXED=1 \
-                FASTLLM_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
-                FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90=0 \
-                FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=0 \
-                FASTLLM_CUDA_TRITON_MERGE_MOE=0 \
+                WEAVEINFER_CUDA_MOE_GROUPED_INDEXED=1 \
+                WEAVEINFER_CUDA_MOE_GROUPED_INDEXED_MIN_BATCH=1 \
+                WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90=0 \
+                WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90_STRICT=0 \
+                WEAVEINFER_CUDA_TRITON_MERGE_MOE=0 \
                 "${optest}" --op mergemoe_fp8 --device cuda:0 \
                 --param batch=256 --param hidden=2048 --param inter=768 \
                 --param experts=16 --param topk=4 --param block=128 \
@@ -545,11 +545,11 @@ run_ops_performance() {
 
             for batch in 1 16 64 256; do
                 run_logged "sm90_block128_moe_m$((batch * 4))_perf" env \
-                    FASTLLM_CUDA_TRITON=1 \
-                    FASTLLM_CUDA_TRITON_MERGE_MOE=1 \
-                    FASTLLM_CUDA_TRITON_PYTHON="${vllm_python}" \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90=1 \
-                    FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
+                    WEAVEINFER_CUDA_TRITON=1 \
+                    WEAVEINFER_CUDA_TRITON_MERGE_MOE=1 \
+                    WEAVEINFER_CUDA_TRITON_PYTHON="${vllm_python}" \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90=1 \
+                    WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
                     "${optest}" --op mergemoe_fp8 --device cuda:0 \
                     --param batch="${batch}" --param hidden=2048 \
                     --param inter=768 --param experts=16 --param topk=4 \
@@ -559,10 +559,10 @@ run_ops_performance() {
             done
 
             run_logged sm90_block128_moe_fallback_perf env \
-                FASTLLM_CUDA_TRITON=1 \
-                FASTLLM_CUDA_TRITON_MERGE_MOE=0 \
-                FASTLLM_CUDA_MOE_BLOCK128_SM90=0 \
-                FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT=0 \
+                WEAVEINFER_CUDA_TRITON=1 \
+                WEAVEINFER_CUDA_TRITON_MERGE_MOE=0 \
+                WEAVEINFER_CUDA_MOE_BLOCK128_SM90=0 \
+                WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT=0 \
                 "${optest}" --op mergemoe_fp8 --device cuda:0 \
                 --param batch=256 --param hidden=2048 --param inter=768 \
                 --param experts=16 --param topk=4 --param block=128 \
@@ -571,11 +571,11 @@ run_ops_performance() {
                 --param path=operator --warmup 20 --iters 200
 
             run_logged sm90_block128_fused_moe_perf env \
-                FASTLLM_CUDA_TRITON=1 \
-                FASTLLM_CUDA_TRITON_MERGE_MOE=1 \
-                FASTLLM_CUDA_TRITON_PYTHON="${vllm_python}" \
-                FASTLLM_CUDA_MOE_BLOCK128_SM90=1 \
-                FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
+                WEAVEINFER_CUDA_TRITON=1 \
+                WEAVEINFER_CUDA_TRITON_MERGE_MOE=1 \
+                WEAVEINFER_CUDA_TRITON_PYTHON="${vllm_python}" \
+                WEAVEINFER_CUDA_MOE_BLOCK128_SM90=1 \
+                WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT=1 \
                 "${optest}" --op fusedmoe_fp8 --device cuda:0 \
                 --param batch=256 --param hidden=2048 --param inter=768 \
                 --param experts=16 --param topk=4 --param block=128 \
@@ -609,9 +609,9 @@ require_model() {
 
 run_forward() {
     require_model
-    run_logged forward_check env FASTLLM_CUDA_W8A8=1 \
-        FASTLLM_CUDA_W8A8_STRICT=1 FASTLLM_CUDA_W8A8_TRACE=1 \
-        FASTLLM_SAMPLING_TOP1_TRACE=1 \
+    run_logged forward_check env WEAVEINFER_CUDA_W8A8=1 \
+        WEAVEINFER_CUDA_W8A8_STRICT=1 WEAVEINFER_CUDA_W8A8_TRACE=1 \
+        WEAVEINFER_SAMPLING_TOP1_TRACE=1 \
         W8A8_VLLM_PYTHON="${vllm_python}" \
         "${vllm_python}" test/w8a8/forward_check_vllm.py \
         --model "${model}" --tokens 8 --top-logprobs 10 \
@@ -641,8 +641,8 @@ run_forward_attention_layout_case() {
     fi
 
     run_logged "forward_single_request_${layout}_${backend}" \
-        env FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
-        FASTLLM_CUDA_W8A8_TRACE=1 FASTLLM_SAMPLING_TOP1_TRACE=1 \
+        env WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
+        WEAVEINFER_CUDA_W8A8_TRACE=1 WEAVEINFER_SAMPLING_TOP1_TRACE=1 \
         W8A8_VLLM_PYTHON="${vllm_python}" \
         "${vllm_python}" test/w8a8/forward_check_vllm.py \
         --model "${model}" --tokens 8 --top-logprobs 10 \
@@ -664,8 +664,8 @@ run_attention_layout_forward() {
 
 run_model_performance() {
     require_model
-    run_logged model_performance_compare env FASTLLM_CUDA_W8A8=1 \
-        FASTLLM_CUDA_W8A8_STRICT=1 \
+    run_logged model_performance_compare env WEAVEINFER_CUDA_W8A8=1 \
+        WEAVEINFER_CUDA_W8A8_STRICT=1 \
         "${vllm_python}" test/w8a8/model_performance_compare.py \
         --model "${model}" --result-dir "${log_dir}/model-compare" \
         --vllm-python "${vllm_python}" --fastllm-python "${vllm_python}" \
@@ -684,7 +684,7 @@ run_model_performance_attention_layout_case() {
     fi
 
     run_logged "model_performance_${layout}_${backend}" \
-        env FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+        env WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
         "${vllm_python}" test/w8a8/model_performance_compare.py \
         --model "${model}" \
         --result-dir "${result_root}/${layout}-${backend}" \
@@ -721,7 +721,7 @@ run_decode_nsys_attention_layout_case() {
     fi
 
     run_logged "decode_nsys_${layout}_${backend}" \
-        env FASTLLM_CUDA_W8A8=1 FASTLLM_CUDA_W8A8_STRICT=1 \
+        env WEAVEINFER_CUDA_W8A8=1 WEAVEINFER_CUDA_W8A8_STRICT=1 \
         VLLM_USE_FLASHINFER_SAMPLER=0 \
         "${vllm_python}" test/w8a8/decode_nsys_compare.py \
         --model "${model}" \

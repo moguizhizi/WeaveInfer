@@ -17,11 +17,11 @@ import time
 import uuid
 
 from run_process_tp import ROOT, capture, write_xlsx
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
-from fastllm_pytools.parallel_config import build_parallel_plan
-from fastllm_pytools.qwen3_process_chat import prepare_request
-from fastllm_pytools.qwen3_process_session import BACKEND, EMPTY
-from fastllm_pytools.tp_graph import validate_graph, validate_allreduce, validate_prefix
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
+from weaveinfer.parallel_config import build_parallel_plan
+from weaveinfer.qwen3_process_chat import prepare_request
+from weaveinfer.qwen3_process_session import BACKEND, EMPTY
+from weaveinfer.tp_graph import validate_graph, validate_allreduce, validate_prefix
 
 
 def parse_args(argv=None):

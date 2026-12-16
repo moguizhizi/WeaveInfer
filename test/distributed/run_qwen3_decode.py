@@ -16,7 +16,7 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import compare_logits, invoke, make_model, report_error, require
 from run_qwen3_shards import decode, encode, save_fixture
 from qwen3_layer_reference import prefill
-from fastllm_pytools.tp_graph import validate_graph, validate_allreduce
+from weaveinfer.tp_graph import validate_graph, validate_allreduce
 
 BACKEND = "qwen3_process_decode_cublas_nccl"
 EMPTY = dict(active=False, tokens=0, capacity=0, position_begin=0, device_bytes=0)

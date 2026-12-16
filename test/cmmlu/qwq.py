@@ -72,7 +72,7 @@ if __name__ == "__main__":
     parser.add_argument("--cot", action='store_true')
     args = parser.parse_args()
 
-    from ftllm import llm;
+    from weaveinfer import llm;
     model = llm.model(args.model_name_or_path, tokenizer_type = "auto", dtype = "int8")
     tokenizer = AutoTokenizer.from_pretrained(args.model_name_or_path, trust_remote_code=True,)
     run_eval(model, tokenizer, eval_chat_multithread, args)

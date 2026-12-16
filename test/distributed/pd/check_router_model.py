@@ -20,7 +20,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
-from fastllm_pytools.pd import router as router_module
+from weaveinfer.pd import router as router_module
 from report import run_cases
 
 MODEL = "test-qwen3-version-1"

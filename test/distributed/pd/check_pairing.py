@@ -13,9 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.native import NativeReplica
-from fastllm_pytools.pd.protocol import Identity, Peer, Manifest, Region, ProtocolError, token_digest
-from fastllm_pytools.pd.service import Service
+from weaveinfer.pd.native import NativeReplica
+from weaveinfer.pd.protocol import Identity, Peer, Manifest, Region, ProtocolError, token_digest
+from weaveinfer.pd.service import Service
 from report import run
 
 
@@ -75,11 +75,11 @@ def services(p_groups=((0,), (2,)), d_groups=((1,), (3,)), *, policy="load", edg
         service = {"p-url": p, "d-url": d}[url]
         method = path.removeprefix("/internal/")
         if method == "cancel":
-            from fastllm_pytools.pd.service import identity_from
+            from weaveinfer.pd.service import identity_from
             return service.cancel(identity_from(body["identity"]))
         return getattr(service, method)(body)
 
-    with patch("fastllm_pytools.pd.http.rpc", rpc):
+    with patch("weaveinfer.pd.http.rpc", rpc):
         try:
             yield p, d, calls
         finally:
@@ -226,7 +226,7 @@ def unpaired():
 
 
 def cancel_during_pair():
-    from fastllm_pytools.pd import http
+    from weaveinfer.pd import http
     with services() as (p, d, _):
         payload = body(p, d)
         original = http.rpc
@@ -237,7 +237,7 @@ def cancel_during_pair():
                 p.cancel(record(p, payload).identity)
             return result
 
-        with patch("fastllm_pytools.pd.http.rpc", delayed):
+        with patch("weaveinfer.pd.http.rpc", delayed):
             rejects(lambda: p.pair(payload), "cancelled, expired")
         check(record(p, payload).pair is None and record(p, payload).released,
               "late reservation revived cancelled P")
@@ -246,7 +246,7 @@ def cancel_during_pair():
 
 
 def create_during_pair(side):
-    from fastllm_pytools.pd import http
+    from weaveinfer.pd import http
     with services(((0,),), ((1,),)) as (p, d, _):
         payload = body(p, d)
         receiver = dict(payload, peer_url="p-url")
@@ -266,7 +266,7 @@ def create_during_pair(side):
                 rejected.append(True)
             return topology()
 
-        with patch("fastllm_pytools.pd.http.rpc", concurrent_rpc), \
+        with patch("weaveinfer.pd.http.rpc", concurrent_rpc), \
                 patch.object(d.transfers.backend, "topology", concurrent_topology):
             p.pair(payload)
         check(rejected == [True], "preparation race was not exercised")
@@ -275,7 +275,7 @@ def create_during_pair(side):
 
 
 def fake_manifest(r, peer, side):
-    from fastllm_pytools.pd.protocol import Layout
+    from weaveinfer.pd.protocol import Layout
     description = r.pair[side]
     layout = Layout(**description["layout"])
     regions = []

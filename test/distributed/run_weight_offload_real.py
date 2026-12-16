@@ -16,8 +16,8 @@ import uuid
 from run_process_tp import ROOT, capture, save_report
 from run_weight_offload import ENABLE, args_for
 from run_weight_offload_capacity import MIB, check_storage, rank_records, rank_sizes, require
-from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+from weaveinfer.weight_offload import worker_environment
 from generation_alignment import compare_generation_top5
 
 REVISION = '1cfa9a7208912126459214e8b04321603b3df60c'
@@ -218,9 +218,9 @@ def run_case(build, model, folder, devices, tokenizer, requests, row, meta, base
     flags = row['flags'] + ['--threads', str(row['readers'])]
     env = worker_environment(args_for(model, flags, folder, devices))
     sizes = rank_sizes(meta['config'], len(devices))
-    env.update(FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
-    row['environment'] = {key: env.get(key) for key in ('FASTLLM_WORKER_WEIGHT_OFFLOAD', 'FASTLLM_WEIGHT_OFFLOAD_TRACE',
-                                                        'FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS', 'CUDA_VISIBLE_DEVICES')}
+    env.update(WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1', WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
+    row['environment'] = {key: env.get(key) for key in ('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', 'WEAVEINFER_WEIGHT_OFFLOAD_TRACE',
+                                                        'WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS', 'CUDA_VISIBLE_DEVICES')}
     outputs = []
     with Qwen3ProcessSession(build / 'weaveinfer_tp_generate', build / 'weaveinfer_tp_worker', model,
                              ','.join(map(str, devices)), folder, environment=env, timeout=420,

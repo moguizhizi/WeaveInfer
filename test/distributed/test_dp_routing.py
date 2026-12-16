@@ -8,11 +8,11 @@ import unittest
 from unittest import mock
 
 import test_process_dp as fixtures
-from fastllm_pytools import process_tp
-from fastllm_pytools.parallel_config import validate_parallel_options
-from fastllm_pytools.qwen3_process_session import GenerationCancelled
-from fastllm_pytools.tp_graph import validate_prefix, validate_prefix_directory
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from weaveinfer import process_tp
+from weaveinfer.parallel_config import validate_parallel_options
+from weaveinfer.qwen3_process_session import GenerationCancelled
+from weaveinfer.tp_graph import validate_prefix, validate_prefix_directory
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 class RoutingTests(unittest.TestCase):
@@ -104,7 +104,7 @@ class RoutingTests(unittest.TestCase):
             self.assertEqual(result['graph'][0]['prefix_cache']['last_reused_tokens'], 1)
 
     def test_text_stream_and_http_use_same_routing(self):
-        from fastllm_pytools.qwen3_process_server import ChatService
+        from weaveinfer.qwen3_process_server import ChatService
         with make_normal_llm_model(self.args()) as model:
             tokenizer = self.fixture.fixture.tokenizer
             self.assertEqual(model.response('你好', max_length=1), '答')

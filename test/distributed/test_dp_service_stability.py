@@ -9,7 +9,7 @@ from unittest import mock
 
 import run_qwen3_dp_service as runner
 import test_process_dp as fixtures
-from fastllm_pytools.process_dp import ProcessDPModel
+from weaveinfer.process_dp import ProcessDPModel
 
 
 class DPServiceStabilityTests(unittest.TestCase):

@@ -12,9 +12,9 @@ import unittest
 
 import test_process_dp as fixtures
 import test_qwen3_session as sessions
-from fastllm_pytools.qwen3_process_session import GenerationCancelled
-from fastllm_pytools.qwen3_process_server import ChatService, HTTPError
-from fastllm_pytools.util import make_normal_llm_model
+from weaveinfer.qwen3_process_session import GenerationCancelled
+from weaveinfer.qwen3_process_server import ChatService, HTTPError
+from weaveinfer.util import make_normal_llm_model
 
 
 class LoadRoutingTests(unittest.TestCase):

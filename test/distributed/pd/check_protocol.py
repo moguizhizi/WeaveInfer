@@ -13,14 +13,14 @@ import tempfile
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.protocol import Identity, Peer, Layout, Region, Manifest, ProtocolError, token_digest
-from fastllm_pytools.pd.mapping import plan_transfer
-from fastllm_pytools.pd.tasks import TransferManager, State
-from fastllm_pytools.pd.routing import Registry, POLICIES
-from fastllm_pytools.pd.retry import RetryBudget
-from fastllm_pytools.pd.history import History
-from fastllm_pytools.pd.admission import Admission
-from fastllm_pytools.parallel_config import is_attention_ep
+from weaveinfer.pd.protocol import Identity, Peer, Layout, Region, Manifest, ProtocolError, token_digest
+from weaveinfer.pd.mapping import plan_transfer
+from weaveinfer.pd.tasks import TransferManager, State
+from weaveinfer.pd.routing import Registry, POLICIES
+from weaveinfer.pd.retry import RetryBudget
+from weaveinfer.pd.history import History
+from weaveinfer.pd.admission import Admission
+from weaveinfer.parallel_config import is_attention_ep
 from report import run
 
 P, D = Peer("p", "boot-p", "host"), Peer("d", "boot-d", "host")

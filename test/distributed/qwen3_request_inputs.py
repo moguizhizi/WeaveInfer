@@ -4,8 +4,8 @@ import json
 import re
 
 from run_process_tp import ROOT  # 初始化与正式包一致的导入路径。
-from fastllm_pytools.qwen3_process_chat import prepare_request
-from fastllm_pytools.qwen3_process_server import validate_payload
+from weaveinfer.qwen3_process_chat import prepare_request
+from weaveinfer.qwen3_process_server import validate_payload
 
 
 def read_requests(text):

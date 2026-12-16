@@ -186,7 +186,7 @@ def prepare_target(args, backend, backend_dir):
     pid_dir.mkdir(parents=True, exist_ok=True)
     for stale_pid in pid_dir.glob("*.pid"):
         stale_pid.unlink()
-    target_env["FASTLLM_NCU_TARGET_PID_DIR"] = str(pid_dir)
+    target_env["WEAVEINFER_NCU_TARGET_PID_DIR"] = str(pid_dir)
     sitecustomize_dir = str(
         REPO_DIR / "test" / "nvfp4" / "ncu_sitecustomize")
     current_pythonpath = target_env.get("PYTHONPATH", "")

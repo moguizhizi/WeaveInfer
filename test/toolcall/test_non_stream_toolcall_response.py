@@ -10,10 +10,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.fastllm_completion import (  # noqa: E402
-    FastLLmCompletion,
+from tools.weaveinfer.openai_server.weaveinfer_completion import (  # noqa: E402
+    WeaveInferCompletion,
 )
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
     ErrorResponse,
@@ -143,7 +143,7 @@ def _search_code_dsml_call() -> str:
     return _tool_calls(_invoke(
         "search_code",
         _param("query", True, "FunctionCallParser"),
-        _param("path", True, "tools/fastllm_pytools/openai_server"),
+        _param("path", True, "tools/weaveinfer/openai_server"),
         _param("file_pattern", True, "*.py"),
     ))
 
@@ -251,7 +251,7 @@ class _DummyModel:
 
 
 def _completion():
-    completion = FastLLmCompletion.__new__(FastLLmCompletion)
+    completion = WeaveInferCompletion.__new__(WeaveInferCompletion)
     completion.model_name = "dummy"
     completion.model = _DummyModel()
     completion.conversation_handles = {}
@@ -314,7 +314,7 @@ class NonStreamToolCallResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_call.function.name, "search_code")
         self.assertEqual(json.loads(tool_call.function.arguments), {
             "query": "FunctionCallParser",
-            "path": "tools/fastllm_pytools/openai_server",
+            "path": "tools/weaveinfer/openai_server",
             "file_pattern": "*.py",
         })
 
@@ -351,7 +351,7 @@ class NonStreamToolCallResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("invalid_tool_name", "\n".join(logs.output))
 
     async def test_compat_mode_error_includes_closest_match_diagnostic(self):
-        with patch.dict("os.environ", {"FT_TOOLCALL_COMPAT_MODE": "ON"}):
+        with patch.dict("os.environ", {"WEAVEINFER_TOOLCALL_COMPAT_MODE": "ON"}):
             with self.assertLogs(level="WARNING"):
                 response = await self._run_full_generator(
                     _dsml_call("get_wearher"),
@@ -366,7 +366,7 @@ class NonStreamToolCallResponseTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_forward_unknown_tools_returns_raw_unknown_tool_call(self):
         with patch.dict("os.environ",
-                        {"FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
+                        {"WEAVEINFER_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
             response = await self._run_full_generator(
                 _dsml_call("get_wearher"),
                 _request(tools=[_weather_tool()]),

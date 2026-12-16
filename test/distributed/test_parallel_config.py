@@ -16,8 +16,8 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
-from fastllm_pytools import cli, parallel_config, process_tp
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
+from weaveinfer import cli, parallel_config, process_tp
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
 
 
 def inventory(order=(0, 1, 2, 3)):
@@ -41,7 +41,7 @@ class ParallelConfigTests(unittest.TestCase):
         return self.parser.parse_args(['missing-model', '--tp-backend', 'process', *flags])
 
     def preview(self, *flags):
-        with mock.patch.object(sys, 'argv', ['ftllm', 'serve', 'missing-model', '--tp-backend', 'process',
+        with mock.patch.object(sys, 'argv', ['weaveinfer', 'serve', 'missing-model', '--tp-backend', 'process',
                                             '--parallel-plan', *flags]), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(), 0)
         self.factory.assert_not_called()
@@ -172,7 +172,7 @@ class ParallelConfigTests(unittest.TestCase):
             self.preview()
 
     def test_dp_inference_cannot_silently_execute_one_replica(self):
-        with mock.patch('fastllm_pytools.process_dp.ProcessDPModel') as pool:
+        with mock.patch('weaveinfer.process_dp.ProcessDPModel') as pool:
             self.assertIs(make_normal_llm_model(self.args('--dp', '2')), pool.return_value)
             pool.assert_called_once()
         with self.assertRaisesRegex(ValueError, 'requires the model factory'):
@@ -198,7 +198,7 @@ class ParallelConfigTests(unittest.TestCase):
             for entry in (make_normal_llm_model, process_tp.ProcessTPModel):
                 with self.subTest(value=value, entry=entry.__name__), self.assertRaisesRegex(ValueError, '--dp'):
                     entry(self.parser.parse_args([str(path)]))
-            with mock.patch.object(sys, 'argv', ['ftllm', 'serve', str(path)]):
+            with mock.patch.object(sys, 'argv', ['weaveinfer', 'serve', str(path)]):
                 with self.assertRaisesRegex(ValueError, '--dp'):
                     cli.main()
         self.query.assert_not_called()
@@ -214,7 +214,7 @@ class ParallelConfigTests(unittest.TestCase):
         path = self.root / 'options.json'
         for key in ('parallel_plan', 'parallel-plan'):
             path.write_text(json.dumps({'model': 'missing', 'dp': 2, 'tp': '1', 'tp_backend': 'process', key: True}))
-            with mock.patch.object(sys, 'argv', ['ftllm', 'run', str(path), '--dp', '3']), redirect_stdout(io.StringIO()) as output:
+            with mock.patch.object(sys, 'argv', ['weaveinfer', 'run', str(path), '--dp', '3']), redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main(), 0)
             self.assertEqual(json.loads(output.getvalue())['dp_size'], 2)
         path.write_text(json.dumps({'parallel_plan': False, 'parallel-plan': True}))
@@ -226,7 +226,7 @@ class ParallelConfigTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             cli.save_defaults_to_json(self.parser, str(path))
         args = self.parser.parse_args([str(path)])
-        from fastllm_pytools.util import load_model_args
+        from weaveinfer.util import load_model_args
         load_model_args(args)
         self.assertEqual(args.dp, 1)
         self.assertIs(args.parallel_plan, False)
@@ -236,7 +236,7 @@ class ParallelConfigTests(unittest.TestCase):
     def test_preview_routes_all_formal_inference_commands(self):
         for command in ('chat', 'run', 'serve', 'server'):
             with self.subTest(command=command), mock.patch.object(sys, 'argv',
-                    ['ftllm', command, '--dp', '2', '--tp-backend', 'process', '--parallel-plan']), \
+                    ['weaveinfer', command, '--dp', '2', '--tp-backend', 'process', '--parallel-plan']), \
                     redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(cli.main(), 0)
                 self.assertEqual(json.loads(output.getvalue())['dp_size'], 2)
@@ -254,12 +254,12 @@ class ParallelConfigTests(unittest.TestCase):
 
     def test_packaged_preview_needs_no_model_library_or_worker(self):
         package = self.root / 'package'
-        shutil.copytree(ROOT / 'tools/fastllm_pytools', package / 'ftllm', ignore=shutil.ignore_patterns('__pycache__'))
-        script = ("import sys\nfrom unittest.mock import patch\nfrom ftllm import cli\n"
-                  "sys.argv=['ftllm','serve','--dp','2','--tp-backend','process','--parallel-plan']\n"
-                  f"with patch('ftllm.parallel_config.cuda_inventory', return_value={inventory()!r}):\n"
+        shutil.copytree(ROOT / 'tools/weaveinfer', package / 'weaveinfer', ignore=shutil.ignore_patterns('__pycache__'))
+        script = ("import sys\nfrom unittest.mock import patch\nfrom weaveinfer import cli\n"
+                  "sys.argv=['weaveinfer','serve','--dp','2','--tp-backend','process','--parallel-plan']\n"
+                  f"with patch('weaveinfer.parallel_config.cuda_inventory', return_value={inventory()!r}):\n"
                   "    cli.main()\n"
-                  "assert not any(x in sys.modules for x in ('torch','transformers','ftllm.llm','ftllm.process_tp'))\n")
+                  "assert not any(x in sys.modules for x in ('torch','transformers','weaveinfer.llm','weaveinfer.process_tp'))\n")
         result = subprocess.run([sys.executable, '-c', script], cwd=self.root,
                                 env=dict(os.environ, PYTHONPATH=str(package)), capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

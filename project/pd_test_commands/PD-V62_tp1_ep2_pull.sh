@@ -4,7 +4,7 @@ cd /home/project/vllm_fastllm
 umask 077
 pd_next="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_pd_tp1_ep2_pull_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir "$pd_next"
-export FT_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
+export WEAVEINFER_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH="$PWD/build-process-tp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONUNBUFFERED=1
@@ -72,7 +72,7 @@ def check():
             save(name + '.command.json', command)
     require(len(tokens) == 1 and all(tokens), '认证不一致')
     token = tokens.pop()
-    os.environ['FT_PD_TOKEN'] = token
+    os.environ['WEAVEINFER_PD_TOKEN'] = token
     save('processes.before.json', {k: dict(pid=v['pid'], start=v['mark']) for k, v in specs.items()})
     urls = dict(p=m.P, d=m.D, full=FULL)
 
@@ -147,13 +147,13 @@ def check():
             command[command.index(key) + 1] = str(value)
         return command
 
-    from fastllm_pytools.cli import args_parser
+    from weaveinfer.cli import args_parser
     commands, envs = {}, {}
     preview = """import json, sys
-from fastllm_pytools.cli import args_parser
-from fastllm_pytools.util import load_model_args
-from fastllm_pytools.process_tp import validate_options
-from fastllm_pytools.parallel_config import build_parallel_plan
+from weaveinfer.cli import args_parser
+from weaveinfer.util import load_model_args
+from weaveinfer.process_tp import validate_options
+from weaveinfer.parallel_config import build_parallel_plan
 args = args_parser().parse_args(json.loads(sys.argv[1]))
 load_model_args(args)
 validate_options(args, allow_dp=True, allow_pd=True)
@@ -162,11 +162,11 @@ print(json.dumps(build_parallel_plan(args)))
     for role, donor, port, order in [('p', 'd', 8100, [3, 0, 1, 2]), ('d', 'p', 8200, [0, 2, 1, 3])]:
         commands[role] = changed(specs[donor]['command'], {
             '--role': role, '--port': port, '--instance': role + '_tp1_ep2', '--tp-output': OUT / role})
-        envs[role] = dict(specs[donor]['env'], FT_PD_TOKEN=token, PYTHONUNBUFFERED='1',
-            FT_PD_CORE_LIBRARY=os.environ['FT_PD_CORE_LIBRARY'],
+        envs[role] = dict(specs[donor]['env'], WEAVEINFER_PD_TOKEN=token, PYTHONUNBUFFERED='1',
+            WEAVEINFER_PD_CORE_LIBRARY=os.environ['WEAVEINFER_PD_CORE_LIBRARY'],
             CUDA_VISIBLE_DEVICES=','.join(uuids[i] for i in order))
         command = commands[role]
-        cli_args = command[command.index('fastllm_pytools.cli') + 1:]
+        cli_args = command[command.index('weaveinfer.cli') + 1:]
         args = args_parser().parse_args(cli_args)
         require(args.role == role and args.port == port and args.router_managed
                 and args.tp_backend == 'process' and args.tp == '1' and args.dp == 1
@@ -195,12 +195,12 @@ print(json.dumps(build_parallel_plan(args)))
     require(command.count('--kv-mode') == 1 and command[command.index('--kv-mode') + 1] == 'push',
             '8000 当前不是上轮 push Router')
     commands['router'] = changed(command, {'--kv-mode': 'pull'})
-    args = args_parser().parse_args(commands['router'][commands['router'].index('fastllm_pytools.cli') + 1:])
+    args = args_parser().parse_args(commands['router'][commands['router'].index('weaveinfer.cli') + 1:])
     require(args.command == 'router' and args.port == 8000 and args.prefill == [m.P]
             and args.decode == [m.D] and not args.worker and not args.pd_return_kv
             and args.pd_model_id == model_id, 'Router 参数不符')
-    envs['router'] = dict(specs['router']['env'], FT_PD_TOKEN=token, PYTHONUNBUFFERED='1',
-                         FT_PD_CORE_LIBRARY=os.environ['FT_PD_CORE_LIBRARY'])
+    envs['router'] = dict(specs['router']['env'], WEAVEINFER_PD_TOKEN=token, PYTHONUNBUFFERED='1',
+                         WEAVEINFER_PD_CORE_LIBRARY=os.environ['WEAVEINFER_PD_CORE_LIBRARY'])
     unchanged(original, snapshot())
     print('复用 Attention 离线基线；切换 P=GPU3 TP1、D=GPU0/2 Attention DP2/EP2。', flush=True)
     m.stop(specs['router'], 8000)

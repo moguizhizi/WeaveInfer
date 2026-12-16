@@ -33,7 +33,7 @@ set -euo pipefail
 pd_directory=$(cd -- "$(dirname -- "$0")" && pwd)
 trap 'pd_code=$?; echo "$pd_code" > "$pd_directory/exit_code"' EXIT
 cd /home/project/vllm_fastllm
-export FT_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
+export WEAVEINFER_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH="$PWD/build-process-tp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONUNBUFFERED=1

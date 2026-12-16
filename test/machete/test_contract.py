@@ -48,7 +48,7 @@ class MacheteContractTests(unittest.TestCase):
             self.assertEqual(save(tmp, [{"status": "UNSUPPORTED"}], {}), "INCOMPLETE")
 
     def test_python_selector_without_loading_library(self):
-        source = ast.parse((REPO / "tools/fastllm_pytools/llm.py").read_text())
+        source = ast.parse((REPO / "tools/weaveinfer/llm.py").read_text())
         functions = [node for node in source.body if isinstance(node, ast.FunctionDef) and
                      node.name in ("set_linear_backend", "set_linear_backend_trace")]
         namespace = {"os": os}
@@ -56,11 +56,11 @@ class MacheteContractTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             for value in ("native", "machete", "auto"):
                 namespace["set_linear_backend"](value)
-                self.assertEqual(os.environ["FASTLLM_LINEAR_BACKEND"], value)
+                self.assertEqual(os.environ["WEAVEINFER_LINEAR_BACKEND"], value)
             with self.assertRaises(ValueError):
                 namespace["set_linear_backend"]("unknown")
             namespace["set_linear_backend_trace"](False)
-            self.assertEqual(os.environ["FASTLLM_LINEAR_BACKEND_TRACE"], "0")
+            self.assertEqual(os.environ["WEAVEINFER_LINEAR_BACKEND_TRACE"], "0")
 
     def test_int4_nibble_order_conversion(self):
         for high in range(16):

@@ -14,11 +14,11 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.protocol import Peer, Identity, Layout, Region, Manifest, ProtocolError, token_digest
-from fastllm_pytools.pd.mapping import plan_transfer
-from fastllm_pytools.pd.cuda_ipc import CudaIPC
+from weaveinfer.pd.protocol import Peer, Identity, Layout, Region, Manifest, ProtocolError, token_digest
+from weaveinfer.pd.mapping import plan_transfer
+from weaveinfer.pd.cuda_ipc import CudaIPC
 from cuda_fixture import CudaFixture, _Handle
-from fastllm_pytools.pd.tasks import TransferManager, State
+from weaveinfer.pd.tasks import TransferManager, State
 from report import run
 
 

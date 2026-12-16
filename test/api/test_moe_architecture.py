@@ -9,7 +9,7 @@ TOOLS_DIR = os.path.abspath(
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from fastllm_pytools.util import (
+from weaveinfer.util import (
     _is_moe_architecture,
     _prefers_laguna_hybrid_tp,
     _prefers_multicuda_tp,

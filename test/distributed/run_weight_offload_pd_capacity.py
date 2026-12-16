@@ -17,8 +17,8 @@ import urllib.error
 import uuid
 
 import run_weight_offload_pd_forward as pd
-from fastllm_pytools.pd.cli import fingerprint
-from fastllm_pytools.pd.http import rpc
+from weaveinfer.pd.cli import fingerprint
+from weaveinfer.pd.http import rpc
 from generation_alignment import compare_generation_top5
 from run_process_tp import ROOT, capture, save_report
 from run_weight_offload_capacity import (
@@ -66,7 +66,7 @@ def execute(stack, folder, build, devices, model, cfg, sizes, row, reference):
     token = uuid.uuid4().hex
     endpoints = {}
     steps = folder / 'd' / 'steps.jsonl'
-    env = dict(FT_PD_TOKEN=token, FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sorted(sizes)))
+    env = dict(WEAVEINFER_PD_TOKEN=token, WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sorted(sizes)))
     for role in ('dp' if row['role'] == 'p' else 'pd'):
         row['stage'] = 'startup_' + role
         prefix = [sys.executable, str(Path(pd.__file__).resolve()), '--trace-decode', str(steps)]
@@ -274,10 +274,10 @@ def main():
     try:
         cache = (build / 'CMakeCache.txt').read_text()
         meta['arch'] = re.search(r'^CUDA_ARCH:[^=]+=(.+)$', cache, re.M)[1]
-        os.environ['FT_PD_CORE_LIBRARY'] = str(build / '_pd_core.so')
+        os.environ['WEAVEINFER_PD_CORE_LIBRARY'] = str(build / '_pd_core.so')
         os.environ['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tools'), os.environ.get('PYTHONPATH', '')])
         os.environ['TOKENIZERS_PARALLELISM'] = 'false'
-        os.environ.pop('FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR', None)
+        os.environ.pop('WEAVEINFER_WEIGHT_OFFLOAD_REFERENCE_DIR', None)
         available = capture(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader']).splitlines()
         devices = args.devices.split(',') if args.devices else available[:2]
         require(len(devices) == len(set(devices)) == 2 and set(devices) <= set(available), 'expected 2 distinct GPUs')

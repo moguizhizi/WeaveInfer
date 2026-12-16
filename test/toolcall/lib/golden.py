@@ -8,10 +8,10 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
 )
-from tools.fastllm_pytools.openai_server.tool_parsers import ToolParserManager  # noqa: E402
+from tools.weaveinfer.openai_server.tool_parsers import ToolParserManager  # noqa: E402
 
 
 DEFAULT_CHUNK_SIZES = [1, 2, 5, 13]

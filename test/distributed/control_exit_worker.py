@@ -59,8 +59,8 @@ def main():
         raise ValueError("exit fixture requires control-only TP=2")
     rank = int(args["--rank"])
     session = int(args["--session"])
-    mode = os.environ["FASTLLM_TEST_EXIT_MODE"]
-    root = Path(os.environ["FASTLLM_TEST_EXIT_DIR"])
+    mode = os.environ["WEAVEINFER_TEST_EXIT_MODE"]
+    root = Path(os.environ["WEAVEINFER_TEST_EXIT_DIR"])
     marker = root / f"{session}.waiting"
     own_pid = root / f"{session}.{rank}.pid"
     own_pid.write_text(str(os.getpid()))

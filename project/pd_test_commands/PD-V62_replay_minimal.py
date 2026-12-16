@@ -33,7 +33,7 @@ def setup():
     command = Path(f'/proc/{pid}/cmdline').read_bytes().decode().rstrip('\0').split('\0')
     require(command == json.loads((SOURCE / 'router.command.json').read_text()), 'Router 已变化；不提交请求')
     env = dict(entry.split('=', 1) for entry in Path(f'/proc/{pid}/environ').read_bytes().decode().split('\0') if '=' in entry)
-    token = command[command.index('--pd-token') + 1] if '--pd-token' in command else env.get('FT_PD_TOKEN', '')
+    token = command[command.index('--pd-token') + 1] if '--pd-token' in command else env.get('WEAVEINFER_PD_TOKEN', '')
     require(bool(token), '未取得当前服务认证')
     old = json.loads((SOURCE / 'deployment.before.json').read_text())
     summary = json.loads((GEN / 'summary.json').read_text())

@@ -9,8 +9,8 @@ import sys
 import uuid
 
 from run_process_tp import ROOT, capture, save_report
-from fastllm_pytools.util import make_normal_parser
-from fastllm_pytools.weight_offload import configuration
+from weaveinfer.util import make_normal_parser
+from weaveinfer.weight_offload import configuration
 
 
 def main():
@@ -58,7 +58,7 @@ def main():
     for label, flags, expected, message in cases:
         row = dict(case=label, backend='CLI', flags=flags, reason='', status='FAIL')
         try:
-            parsed = make_normal_parser('ftllm').parse_args(shlex.split(flags))
+            parsed = make_normal_parser('weaveinfer').parse_args(shlex.split(flags))
             actual = configuration(parsed)
             row['configuration'] = actual
             if expected is None or actual != expected:

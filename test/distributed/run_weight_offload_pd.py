@@ -19,7 +19,7 @@ import uuid
 from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from run_weight_offload import ENABLE, PAGE, routed_fixture
 from run_qwen3_shards import partition, save_fixture
-from fastllm_pytools.pd.http import rpc
+from weaveinfer.pd.http import rpc
 
 EXPERT = 'model.layers.0.mlp.experts.0.down_proj.weight'
 ATTENTION = 'model.layers.3.self_attn.o_proj.weight'
@@ -98,14 +98,14 @@ def service(stack, root, model, build, role, devices, tp, flags, expected_error,
     path.mkdir(parents=True)
     port = local_port()
     (path / 'endpoint.txt').write_text(f'http://127.0.0.1:{port}')
-    prefix = prefix or [sys.executable, '-m', 'fastllm_pytools.cli']
+    prefix = prefix or [sys.executable, '-m', 'weaveinfer.cli']
     cmd = [*prefix, 'serve', str(model), '--role', role,
            '--host', '127.0.0.1', '--port', str(port), '--tp-backend', 'process', '--tp', str(tp),
            '--moe-parallel-mode', 'tp', '--tp-binary', str(build / 'weaveinfer_tp_generate'),
            '--tp-worker', str(build / 'weaveinfer_tp_worker'), '--tp-output', str(path),
            '--instance', role, *flags]
-    env = dict(os.environ, CUDA_VISIBLE_DEVICES=','.join(devices), FT_PD_TOKEN='offload-fixture',
-               FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=EXPERT+','+ATTENTION)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=','.join(devices), WEAVEINFER_PD_TOKEN='offload-fixture',
+               WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1', WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS=EXPERT+','+ATTENTION)
     env['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tools'), env.get('PYTHONPATH', '')])
     env.update(extra_env or {})
     process = start_process(stack, path, cmd, env)
@@ -121,7 +121,7 @@ def service(stack, root, model, build, role, devices, tp, flags, expected_error,
                     raise AssertionError('D opened a worker before rejecting its configuration')
                 return None
             raise RuntimeError(f'{role}: exit={code}, see {path}')
-        health = probe_health(role, port, env['FT_PD_TOKEN'])
+        health = probe_health(role, port, env['WEAVEINFER_PD_TOKEN'])
         if health is not None:
             if expected_error:
                 raise AssertionError(f'{role} unexpectedly became ready')

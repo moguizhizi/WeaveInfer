@@ -13,10 +13,10 @@ import time
 import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.protocol import Peer
-from fastllm_pytools.pd.router import Router
-from fastllm_pytools.pd.routing import Registry
-from fastllm_pytools.pd.retry import RetryBudget
+from weaveinfer.pd.protocol import Peer
+from weaveinfer.pd.router import Router
+from weaveinfer.pd.routing import Registry
+from weaveinfer.pd.retry import RetryBudget
 from report import run
 
 

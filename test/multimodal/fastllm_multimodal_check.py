@@ -7,7 +7,7 @@ import time
 from PIL import Image
 
 from common import (
-    FASTLLM_TOOLS_PATH,
+    WEAVEINFER_TOOLS_PATH,
     SUPPORTED_PROFILE_CHOICES,
     create_probe_image,
     create_probe_video,
@@ -64,7 +64,7 @@ def parse_args():
     parser.add_argument(
         "--dtype",
         default="float16",
-        help="ftllm.llm.model 的 dtype。",
+        help="weaveinfer.llm.model 的 dtype。",
     )
     parser.add_argument(
         "--device",
@@ -136,9 +136,9 @@ def parse_args():
 
 
 def load_fastllm_llm():
-    if FASTLLM_TOOLS_PATH not in sys.path:
-        sys.path.insert(0, FASTLLM_TOOLS_PATH)
-    from ftllm import llm
+    if WEAVEINFER_TOOLS_PATH not in sys.path:
+        sys.path.insert(0, WEAVEINFER_TOOLS_PATH)
+    from weaveinfer import llm
 
     return llm
 

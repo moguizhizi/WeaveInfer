@@ -8,13 +8,13 @@ from transformers import AutoTokenizer
 
 
 WORKSPACE_ROOT = os.path.dirname(os.path.abspath(__file__))
-FASTLLM_TOOLS_PATH = os.path.join(WORKSPACE_ROOT, "build", "tools")
+WEAVEINFER_TOOLS_PATH = os.path.join(WORKSPACE_ROOT, "build", "tools")
 
 DENSE_MODEL_PATH = "/home/use/gemma-4-31B-it"
 MOE_MODEL_PATH = "/home/use/gemma-4-26B-A4B-it"
 
-FASTLLM_CHILD_FLAG = "--fastllm-child"
-FASTLLM_MAX_NEW_TOKENS = 16
+WEAVEINFER_CHILD_FLAG = "--fastllm-child"
+WEAVEINFER_MAX_NEW_TOKENS = 16
 
 FIXED_MESSAGES = [
     {"role": "user", "content": "What is the capital of France? Answer concisely."},
@@ -22,9 +22,9 @@ FIXED_MESSAGES = [
 
 
 def load_fastllm_llm():
-    if FASTLLM_TOOLS_PATH not in sys.path:
-        sys.path.insert(0, FASTLLM_TOOLS_PATH)
-    from ftllm import llm
+    if WEAVEINFER_TOOLS_PATH not in sys.path:
+        sys.path.insert(0, WEAVEINFER_TOOLS_PATH)
+    from weaveinfer import llm
 
     return llm
 
@@ -99,7 +99,7 @@ def run_fastllm_child(model_path, input_ids):
     command = [
         sys.executable,
         __file__,
-        FASTLLM_CHILD_FLAG,
+        WEAVEINFER_CHILD_FLAG,
         model_path,
         json.dumps(input_ids),
     ]
@@ -110,10 +110,10 @@ def print_fastllm_child_summary(label, result):
     print_banner(f"{label} fastllm fixed-input run")
     print(f"child_exit_code: {result.returncode}")
 
-    load_sec = extract_marker(result.stdout, "FASTLLM_DEBUG_LOAD_SEC=")
-    gen_sec = extract_marker(result.stdout, "FASTLLM_DEBUG_GEN_SEC=")
-    new_ids = extract_marker(result.stdout, "FASTLLM_DEBUG_NEW_IDS=")
-    decoded = extract_marker(result.stdout, "FASTLLM_DEBUG_DECODED=")
+    load_sec = extract_marker(result.stdout, "WEAVEINFER_DEBUG_LOAD_SEC=")
+    gen_sec = extract_marker(result.stdout, "WEAVEINFER_DEBUG_GEN_SEC=")
+    new_ids = extract_marker(result.stdout, "WEAVEINFER_DEBUG_NEW_IDS=")
+    decoded = extract_marker(result.stdout, "WEAVEINFER_DEBUG_DECODED=")
 
     if load_sec is not None:
         print(f"load_sec: {load_sec}")
@@ -149,7 +149,7 @@ def fastllm_child_main(model_path, input_ids):
     t1 = time.time()
     output_ids = model.generate(
         [input_ids.copy()],
-        max_new_tokens=FASTLLM_MAX_NEW_TOKENS,
+        max_new_tokens=WEAVEINFER_MAX_NEW_TOKENS,
         do_sample=False,
         top_k=1,
         top_p=1.0,
@@ -160,10 +160,10 @@ def fastllm_child_main(model_path, input_ids):
     new_ids = output_ids[len(input_ids):]
     decoded = tokenizer.decode(new_ids, skip_special_tokens=False)
 
-    print(f"\nFASTLLM_DEBUG_LOAD_SEC={load_sec:.6f}", flush=True)
-    print(f"FASTLLM_DEBUG_GEN_SEC={gen_sec:.6f}", flush=True)
-    print("FASTLLM_DEBUG_NEW_IDS=" + json.dumps(new_ids), flush=True)
-    print("FASTLLM_DEBUG_DECODED=" + json.dumps(decoded, ensure_ascii=False), flush=True)
+    print(f"\nWEAVEINFER_DEBUG_LOAD_SEC={load_sec:.6f}", flush=True)
+    print(f"WEAVEINFER_DEBUG_GEN_SEC={gen_sec:.6f}", flush=True)
+    print("WEAVEINFER_DEBUG_NEW_IDS=" + json.dumps(new_ids), flush=True)
+    print("WEAVEINFER_DEBUG_DECODED=" + json.dumps(decoded, ensure_ascii=False), flush=True)
 
     sys.stdout.flush()
     sys.stderr.flush()
@@ -197,7 +197,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == FASTLLM_CHILD_FLAG:
+    if len(sys.argv) >= 4 and sys.argv[1] == WEAVEINFER_CHILD_FLAG:
         fastllm_child_main(sys.argv[2], json.loads(sys.argv[3]))
     else:
         main()

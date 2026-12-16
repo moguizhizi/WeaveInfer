@@ -14,7 +14,7 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_full import Suite
-from fastllm_pytools.moe_batch_invariant import BACKEND
+from weaveinfer.moe_batch_invariant import BACKEND
 
 
 def compare_samples(old, new, old_status, new_status):

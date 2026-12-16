@@ -12,8 +12,8 @@ import unittest
 from unittest import mock
 
 from test_parallel_config import inventory, ROOT
-from fastllm_pytools import cli, parallel_config, process_tp
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
+from weaveinfer import cli, parallel_config, process_tp
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
 from run_parallel_config import real_cuda_case
 
 
@@ -32,7 +32,7 @@ class AttentionEPConfigTests(unittest.TestCase):
         return self.parser.parse_args(['missing-model', '--tp-backend', 'process', '--attention-dp', '4', '--ep', '4', *flags])
 
     def preview(self, *flags):
-        with mock.patch.object(sys, 'argv', ['ftllm', 'serve', 'missing-model', '--tp-backend', 'process',
+        with mock.patch.object(sys, 'argv', ['weaveinfer', 'serve', 'missing-model', '--tp-backend', 'process',
                     '--attention-dp', '4', '--ep', '4', '--parallel-plan', *flags]), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(), 0)
         self.binary.assert_not_called()
@@ -128,7 +128,7 @@ class AttentionEPConfigTests(unittest.TestCase):
         path = self.root / 'options.json'
         path.write_text(json.dumps({'model': 'missing', 'attention-dp': 2, 'ep': 2,
                                     'tp_backend': 'process', 'parallel-plan': True}))
-        with mock.patch.object(sys, 'argv', ['ftllm', 'serve', str(path), '--attention-dp', '4', '--ep', '4']), \
+        with mock.patch.object(sys, 'argv', ['weaveinfer', 'serve', str(path), '--attention-dp', '4', '--ep', '4']), \
                 redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(), 0)
         self.assertEqual(json.loads(out.getvalue())['attention_dp_size'], 2)
@@ -137,7 +137,7 @@ class AttentionEPConfigTests(unittest.TestCase):
             make_normal_llm_model(self.parser.parse_args([str(path)]))
 
     def test_execution_uses_moe_factory_and_rejects_dense_adapter(self):
-        with mock.patch('fastllm_pytools.process_moe.ProcessMoeModel') as model:
+        with mock.patch('weaveinfer.process_moe.ProcessMoeModel') as model:
             self.assertIs(make_normal_llm_model(self.args()), model.return_value)
             model.assert_called_once()
         with self.assertRaisesRegex(ValueError, 'requires ProcessMoeModel'):
@@ -173,7 +173,7 @@ class AttentionEPConfigTests(unittest.TestCase):
         path = self.root / 'defaults.json'
         with redirect_stdout(io.StringIO()):
             cli.save_defaults_to_json(self.parser, str(path))
-        from fastllm_pytools.util import load_model_args
+        from weaveinfer.util import load_model_args
         args = self.parser.parse_args([str(path)])
         load_model_args(args)
         self.assertEqual((args.attention_dp, args.ep), (1, 1))
@@ -182,10 +182,10 @@ class AttentionEPConfigTests(unittest.TestCase):
 
     def test_all_formal_commands_preview_without_model_imports(self):
         for command in ('chat', 'run', 'serve', 'server'):
-            script = ("import sys\nfrom unittest.mock import patch\nfrom fastllm_pytools import cli\n"
-                      f"sys.argv=['ftllm',{command!r},'--attention-dp','4','--ep','4','--tp-backend','process','--parallel-plan']\n"
-                      f"with patch('fastllm_pytools.parallel_config.cuda_inventory',return_value={inventory()!r}): cli.main()\n"
-                      "assert not any(m in sys.modules for m in ('torch','transformers','fastllm_pytools.llm','fastllm_pytools.process_tp'))\n")
+            script = ("import sys\nfrom unittest.mock import patch\nfrom weaveinfer import cli\n"
+                      f"sys.argv=['weaveinfer',{command!r},'--attention-dp','4','--ep','4','--tp-backend','process','--parallel-plan']\n"
+                      f"with patch('weaveinfer.parallel_config.cuda_inventory',return_value={inventory()!r}): cli.main()\n"
+                      "assert not any(m in sys.modules for m in ('torch','transformers','weaveinfer.llm','weaveinfer.process_tp'))\n")
             p = subprocess.run([sys.executable, '-c', script], env=dict(os.environ, PYTHONPATH=str(ROOT / 'tools')),
                                capture_output=True, text=True, timeout=15)
             self.assertEqual(p.returncode, 0, p.stderr)

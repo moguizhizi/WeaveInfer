@@ -16,8 +16,8 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_full import batch, request, performance_token_differences
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession
-from fastllm_pytools.qwen3_process_chat import MAX_CONTEXT_TOKENS
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession
+from weaveinfer.qwen3_process_chat import MAX_CONTEXT_TOKENS
 
 
 def file_hash(path):

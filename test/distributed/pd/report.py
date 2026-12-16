@@ -22,7 +22,7 @@ def run(cases, output, *, backend, metadata_extra=None, scope="控制与映射�
     output.mkdir(parents=True, exist_ok=True)
     if (output / "summary.json").exists():
         raise ValueError("refusing to overwrite a historical test run")
-    from fastllm_pytools.pd import _core
+    from weaveinfer.pd import _core
     native = _core.load()
     if native.implementation != "cpp" or native.abi_version != 1:
         raise RuntimeError("PD verification requires the production C++ core")

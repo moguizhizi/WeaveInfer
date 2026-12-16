@@ -16,9 +16,9 @@ import uuid
 
 import numpy as np
 
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.weight_offload import worker_environment
 from generation_alignment import compare_generation_all, compare_generation_top5
 from qwen_moe_reference import fixture as moe_fixture, weights_for_rank
 from run_process_tp import ROOT, capture, save_report
@@ -42,7 +42,7 @@ CASES = {
              ('prefetch', 2, True), ('prefetch', 1, True)]}
 EP_TARGET = 'model.layers.0.mlp.experts.0.gateup_proj.weight'
 TARGET_FREE = {'module': 576 * MIB, 'pool': 1056 * MIB}
-REF_DIR = 'FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR'
+REF_DIR = 'WEAVEINFER_WEIGHT_OFFLOAD_REFERENCE_DIR'
 
 
 def matrix(topologies, families):
@@ -363,7 +363,7 @@ def run_group(cuda, build, output, group, rows, metadata):
     cfg, sizes, hashes, tokenizer = prepare(model, topology, family)
     metadata['models'][model.name] = cfg
     (model / 'expected.json').write_text(json.dumps(dict(sizes=sizes, hashes=hashes), indent=2))
-    os.environ['FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS'] = ','.join(sorted(set().union(*sizes)))
+    os.environ['WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS'] = ','.join(sorted(set().union(*sizes)))
     if hashes:
         os.environ[REF_DIR] = str(model)
     else:
@@ -428,7 +428,7 @@ def main():
     try:
         cache = (build / 'CMakeCache.txt').read_text()
         metadata['arch'] = re.search(r'^CUDA_ARCH:[^=]+=(.+)$', cache, re.M)[1]
-        os.environ['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
+        os.environ['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
         cuda = ct.CDLL(str(Path(os.environ['CUDA_HOME']) / 'lib64/libcudart.so'))
         cuda_call(cuda.cudaSetDevice, 0)
         cuda_call(cuda.cudaFree, None)

@@ -66,7 +66,7 @@ def real_cuda_case(output, dp, tp, metadata, attention_dp=1, ep=1):
      * @param ep 专家分片数；第一版须与 attention_dp 相等。
      * @return 包含实际输出、编号误差和 PASS/FAIL 的用例记录；失败也保留日志。
      */"""
-    command = [sys.executable, '-m', 'fastllm_pytools.cli', 'serve', '--tp-backend', 'process',
+    command = [sys.executable, '-m', 'weaveinfer.cli', 'serve', '--tp-backend', 'process',
                '--dp', str(dp), '--tp', str(tp), '--attention-dp', str(attention_dp), '--ep', str(ep), '--parallel-plan']
     env = dict(os.environ)
     env['PYTHONPATH'] = str(ROOT / 'tools') + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')

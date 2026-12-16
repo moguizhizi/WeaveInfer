@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证正式 ftllm 模型工厂、run/server 入口；使用已有产物，不编译。"""
+"""验证正式 weaveinfer 模型工厂、run/server 入口；使用已有产物，不编译。"""
 
 import argparse
 from datetime import datetime, timezone
@@ -11,7 +11,7 @@ import signal
 import sys
 import uuid
 
-from run_process_tp import ROOT, capture, case_process, save_report, wait_case
+from run_process_tp import ROOT, capture, case_process, packaged_weaveinfer, save_report, wait_case
 from run_qwen3_prefill import require
 from run_qwen3_http import call, stream_call, verify_completion, verify_stream, wait_for
 from qwen3_process_chat import BACKEND, prepare_request, run_native
@@ -53,7 +53,7 @@ def main():
         cuda_visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'), devices=args.devices,
         expected_case_count=13 if args.prefix_cache else 12, execution='decode_cuda_graph' if args.cuda_graph else 'eager',
         custom_allreduce=args.custom_allreduce, graph_warmup_per_request=1 if args.cuda_graph else 0, prefix_cache=args.prefix_cache, kv_cache='FP16 FT paged + shared prefix pages',
-        report_title='FastLLM process TP public entrypoint',
+        report_title='WeaveInfer process TP public entrypoint',
         report_description='正式工厂/CLI 与原生生成的 Token ID 精确对照；不代表性能或独立数学精度验证。')
     rows = []
 
@@ -69,14 +69,14 @@ def main():
         save_report(output, rows, metadata)
         require(row['status'] == 'PASS', f'{name}: {row["reason"]}')
 
-    try:
+    def run_cases():
+        """/** 在指定进程包的作用域内验证工厂及命令行入口，失败时保留已完成的结果。 */"""
         metadata['build_cache'] = args.build_cache.read_text()
         metadata['compile_architecture'] = [line for line in metadata['build_cache'].splitlines()
                                             if line.startswith(('CUDA_ARCH:', 'CMAKE_CUDA_ARCHITECTURES:'))]
         package_root = args.package_root.resolve()
-        require((package_root / 'ftllm/process_tp.py').is_file(), 'build weaveinfer_process_tp_package first')
-        sys.path.insert(0, str(package_root))
-        from ftllm.util import make_normal_parser, make_normal_llm_model
+        require((package_root / 'weaveinfer/process_tp.py').is_file(), 'build weaveinfer_process_tp_package first')
+        from weaveinfer.util import make_normal_parser, make_normal_llm_model
         metadata['model_factory_module'] = make_normal_llm_model.__module__
         os.environ['USE_TORCH'] = '0'
         from transformers import AutoTokenizer
@@ -154,7 +154,7 @@ def main():
         case('factory_shutdown', factory_closed)
 
         env = dict(os.environ, PYTHONPATH=str(package_root) + os.pathsep + os.environ.get('PYTHONPATH', ''))
-        cli = [sys.executable, '-m', 'ftllm.cli']
+        cli = [sys.executable, '-m', 'weaveinfer.cli']
 
         def command_case(name, command):
             (output / f'{name}.command.txt').write_text(shlex.join(command) + '\n')
@@ -224,6 +224,10 @@ def main():
             require(code != 0 and 'does not support api_key' in (output / 'reject-cli.stderr.log').read_text(), 'auth flag silently ignored')
             require(not log_root.exists(), 'rejected configuration started model')
         case('cli_reject_unsupported', reject_cli)
+
+    try:
+        with packaged_weaveinfer(args.package_root):
+            run_cases()
     except Exception as error:
         metadata['error'] = f'{type(error).__name__}: {error}'
     finally:

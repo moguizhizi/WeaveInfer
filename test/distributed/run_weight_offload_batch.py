@@ -15,8 +15,7 @@ import traceback
 import uuid
 
 from generation_alignment import compare_generation_all, validate_output
-from run_process_tp import ROOT, capture, case_process, save_report, wait_case
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from run_process_tp import ROOT, capture, case_process, packaged_weaveinfer, save_report, wait_case
 
 WEIGHT = 'model.layers.3.mlp.gateup_proj.weight'
 GIB_WEIGHT = 'model.layers.0.mlp.gateup_proj.weight'
@@ -36,15 +35,14 @@ def gib_config():
 
 
 def generate(args):
+    from weaveinfer.util import make_normal_llm_model, make_normal_parser
+    from weaveinfer.llm import weaveinfer_lib
+
     if args.gib:
         tools = args.build.resolve() / 'tools'
-        sys.path.insert(0, str(tools))
-        from ftllm.llm import fastllm_lib
-        if Path(fastllm_lib._name).resolve() != (tools / 'ftllm/libweaveinfer_tools.so').resolve():
-            raise RuntimeError(f'unexpected thread library {fastllm_lib._name}')
-        print('thread library', fastllm_lib._name, flush=True)
-    else:
-        from fastllm_pytools.llm import fastllm_lib
+        if Path(weaveinfer_lib._name).resolve() != (tools / 'weaveinfer/libweaveinfer_tools.so').resolve():
+            raise RuntimeError(f'unexpected thread library {weaveinfer_lib._name}')
+        print('thread library', weaveinfer_lib._name, flush=True)
     decode = args.shape.startswith('decode')
     batched = args.shape == 'decode_batch'
     config = json.loads((args.model / 'config.json').read_text())
@@ -76,7 +74,7 @@ def generate(args):
             handles = []
             for prompt in group:
                 data = (ctypes.c_int * len(prompt))(*prompt)
-                handle = fastllm_lib.launch_response_llm_model(model.model, len(prompt), data, length, length,
+                handle = weaveinfer_lib.launch_response_llm_model(model.model, len(prompt), data, length, length,
                                                               False, 1.0, 0, 0.0, 1.0, True, 0, None)
                 if handle < 0:
                     raise RuntimeError(f'request admission failed: {handle}')
@@ -87,7 +85,7 @@ def generate(args):
                 while True:
                     # 空 logits 不能沿用前一步数据获得通过。
                     ctypes.memset(buffer, 255, ctypes.sizeof(buffer))
-                    token = fastllm_lib.fetch_response_logits_llm_model(model.model, handle, buffer)
+                    token = weaveinfer_lib.fetch_response_logits_llm_model(model.model, handle, buffer)
                     if token == -1:
                         break
                     if not 0 <= token < len(buffer) or len(ids) == length or not all(map(math.isfinite, buffer)):
@@ -200,7 +198,11 @@ def main():
     if not args.model and (not args.gib or args.mode):
         parser.error('missing --model')
     if args.mode:
-        generate(args)
+        if args.gib:
+            with packaged_weaveinfer(args.build / 'tools'):
+                generate(args)
+        else:
+            generate(args)
         return 0
     root = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
                                     + '_offload_batch_' + uuid.uuid4().hex[:8])
@@ -242,7 +244,7 @@ def main():
             print(name, 'START', flush=True)
             errors = []
             try:
-                env = dict(os.environ, FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_CUDA_GRAPH='0')
+                env = dict(os.environ, WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1', WEAVEINFER_CUDA_GRAPH='0')
                 with (folder / 'stdout').open('wb') as stdout, (folder / 'stderr').open('wb') as stderr:
                     with case_process(command, stdout=stdout, stderr=stderr, env=env) as child:
                         (folder / 'pid').write_text(str(child.pid))

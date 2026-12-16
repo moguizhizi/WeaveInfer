@@ -25,6 +25,39 @@ sys.path.insert(0, str(ROOT / "tools"))
 from tp_process_utils import enable_child_subreaper, wait_case, cleanup_process_group, isolated_process
 
 
+@contextmanager
+def packaged_weaveinfer(root):
+    """/**
+     * 在单进程验收脚本中临时选择指定构建目录的 Python 包。
+     * 工具模块先导入的同名源码包会被 Python 缓存，单独修改搜索路径不能切换包。
+     * 离开作用域时恢复原有模块和搜索路径，避免不同用例混用构建产物。
+     * @param root 构建输出中包含 weaveinfer 子目录的路径。
+     * @return 上下文管理器。目标包缺失或实际加载路径不符时抛出异常。
+     */"""
+    root = Path(root).resolve()
+    expected = root / 'weaveinfer' / '__init__.py'
+    if not expected.is_file():
+        raise FileNotFoundError(expected)
+
+    previous_path = sys.path[:]
+    saved = {name: module for name, module in sys.modules.copy().items()
+             if name == 'weaveinfer' or name.startswith('weaveinfer.')}
+    try:
+        for name in saved:
+            del sys.modules[name]
+        sys.path.insert(0, str(root))
+        import weaveinfer
+        if Path(weaveinfer.__file__).resolve() != expected.resolve():
+            raise ImportError(f'unexpected WeaveInfer package {weaveinfer.__file__}')
+        yield
+    finally:
+        sys.path[:] = previous_path
+        for name in list(sys.modules):
+            if name == 'weaveinfer' or name.startswith('weaveinfer.'):
+                del sys.modules[name]
+        sys.modules.update(saved)
+
+
 def capture(command, timeout=10):
     try:
         result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, timeout=timeout)
@@ -279,7 +312,7 @@ def main():
             for name in ("startup_timeout", "protocol_version", "protocol_session"):
                 command = [str(args.check.resolve()), "--worker", str(fixture.resolve()), "--devices", args.devices,
                            "--control-only", "--case", name, "--startup-timeout-ms", "2000"]
-                environment = dict(os.environ, FASTLLM_TEST_STARTUP_FAULT="timeout" if name == "startup_timeout" else name)
+                environment = dict(os.environ, WEAVEINFER_TEST_STARTUP_FAULT="timeout" if name == "startup_timeout" else name)
                 rows.append(run_case("control_" + name, command, output, 20, environment=environment))
             exit_fixture = output / "control_exit_worker"
             exit_fixture.write_text((ROOT / "test/distributed/control_exit_worker.py").read_text(encoding="utf-8"), encoding="utf-8")
@@ -293,8 +326,8 @@ def main():
                 barrier_dir.mkdir()
                 command = [str(args.check.resolve()), "--worker", str(exit_fixture.resolve()),
                            "--devices", "0,1", "--control-only", "--case", name]
-                environment = dict(os.environ, FASTLLM_TEST_EXIT_MODE=mode,
-                                   FASTLLM_TEST_EXIT_DIR=str(barrier_dir.resolve()))
+                environment = dict(os.environ, WEAVEINFER_TEST_EXIT_MODE=mode,
+                                   WEAVEINFER_TEST_EXIT_DIR=str(barrier_dir.resolve()))
                 rows.append(run_case("control_" + name, command, output, 45, environment=environment))
             for mode in ("heartbeat_healthy", "stop_heartbeat"):
                 name = "monitor_" + mode
@@ -302,8 +335,8 @@ def main():
                 barrier_dir.mkdir()
                 command = [str(args.check.resolve()), "--worker", str(exit_fixture.resolve()),
                            "--devices", "0,1", "--control-only", "--case", name]
-                environment = dict(os.environ, FASTLLM_TEST_EXIT_MODE=mode,
-                                   FASTLLM_TEST_EXIT_DIR=str(barrier_dir.resolve()))
+                environment = dict(os.environ, WEAVEINFER_TEST_EXIT_MODE=mode,
+                                   WEAVEINFER_TEST_EXIT_DIR=str(barrier_dir.resolve()))
                 rows.append(run_case("control_" + name, command, output, 45, environment=environment))
             rows.append(parent_death_case(base + ["--control-only", "--case", "hold"], 90, output))
             if args.pid_namespace:

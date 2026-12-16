@@ -1,5 +1,38 @@
 # PD 测试跨会话交接
 
+## 2026-12-16 WeaveInfer 更名后的四卡 V100 回归
+
+用户在 C.66170193 使用 `d3aa910d`。本轮 PD 任务均已返回，总退出码均为 0。
+已有结果依次见 [基础检查](TODO.md#repo-09q)、[Eager 生成](TODO.md#repo-09u)、
+[Graph + Prefix 生成](TODO.md#repo-09x)。最后一轮的目录为
+`test/distributed/results/20261216T095157Z_pd_graph_prefix_cc3ea48b`，服务退出检查已通过。
+本机 P 用 GPU 0、1，D 和完整服务分别用 GPU 2、3，三个阶段单独启动并关闭。
+push 按 P 端复制量统计，D 本地缓存命中与主动复制均可为零。保留结果，不重复启动服务。
+
+接续时先查 [更名回归主表](TODO.md#weaveinfer-本地迁移) 和机器上的任务、锁及 GPU 占用。
+用户已回传 [MoE 无前缀缓存的批次不变性抽查](TODO.md#repo-10a)，排除基线后 129/129 exact，退出码 0。
+[热缓存单请求](TODO.md#repo-10c)与[每轮清空后并发 8](TODO.md#repo-10d)已结束。用户回传
+生成对照 PASS，40/90 exact，退出码 0。原目录为
+`test/distributed/results/20261216T102843Z_moe_prefix_check_1598d7cf`。
+用户已回传该轮分组日志。40 条未命中均为 exact，50 条命中均以 Top-5 接受，
+第 99 个输出 token 从基线 20 变为 3。Eager 和 Graph 各复现 25 条。
+用户 2026-12-16 明确跳过 [EP-01](TODO.md#ep-01)，保留差异和原始日志，暂停诊断及修复。
+用户回传[线程后端共享库构建](TODO.md#repo-07d)及加载检查 3/3 PASS，退出码 0。
+保留 `20261216T105208Z_v100_thread_b192ed62` 的线程库和 `20261216T074804Z_v100_tp_bdad941f`
+的[进程程序及 PD 扩展](TODO.md#repo-07e)。用户回传
+`20261216T110632Z_v100_wheel_9ebd224d` 的[本机打包](TODO.md#repo-07f1)、
+[包内原生产物](TODO.md#repo-07g1)和 [CLI 安装、版本、卸载](TODO.md#repo-08e)共 5/5 PASS，退出码 0。
+原打包验证环境已卸载该包。用户回传 `20261216T111355Z_v100_loader_8a9b71e3` 的
+[正式 Python 加载、缺库报错与恢复](TODO.md#repo-07g)共 4/4 PASS，退出码 0。
+用户回传 `20261216T111937Z_wheel_tp_2bef44f2` 的已安装 CLI 验证结果。
+Qwen3-1.7B 的[单卡](TODO.md#repo-08h)与[四卡 TP](TODO.md#repo-08i)生成 2/2 PASS，
+输出 16/16 个 token 一致，包内程序路径、KV 释放及进程退出检查通过，退出码 0。
+用户回传 `20261216T112759Z_moe_perf_off_3db7f6e4` 的[无前缀缓存端到端性能对照](TODO.md#repo-10e)，
+Eager 和 CUDA Graph 各 3 项，6/6 PASS，退出码 0。2026-12-16 用户决定不再测试
+[多架构及其他发行包](TODO.md#repo-07f)、[GGUF 加载](TODO.md#repo-08f)和
+[可选 Pybind11 扩展](TODO.md#repo-08g)。本轮四卡更名回归结束，无需追加任务。
+历史主机的进程、端口和 UUID 不适用于本机。
+
 ## 2026-12-13 CPU 卸载第八轮
 
 [第八轮记录](TODO.md#load-v100-pd-capacity)沿用第七轮的服务锁和独立端口，先跑单卡线程组，再测 P TP1 → D TP1。

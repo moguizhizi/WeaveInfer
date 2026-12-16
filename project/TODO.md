@@ -295,6 +295,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | <a id="tp-01"></a>[TP-01](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-01) | Embedding 词表分片、查表与合并 | 待实现 | 待验证 | 未验收 | 明确模型、后端和布局；实现局部查表/填零及 AllReduce SUM |
 | <a id="tp-02"></a>[TP-02](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-02) | 分片 Embedding 正式生成与 Graph 兼容 | 待实现 | 待验证 | 未验收 | TP-01 接入后，按后端对照完整词表路径验证生成与生命周期 |
 | <a id="tp-03"></a>[TP-03](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-03) | 分片 Embedding 显存与性能 | 待测量 | 待验证 | 未验收 | 功能通过后，对比显存、查表加通信及端到端性能 |
+| [TP-04](#tp-04) | 移除旧线程推理后端（thread） | 待实现 | 待验证 | 未验收 | 梳理依赖线程后端的功能，明确迁移到进程后端（process）的范围 |
 
 ### Attention DP/EP
 
@@ -306,8 +307,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
-| [EP-01](#ep-01) | 前缀缓存命中/未命中输出一致性 | 部分实现（前缀未修复） | 未通过 | 未通过 | 先讨论最小诊断，定位首差 |
-| [EP-02](#ep-02) | 全链路批次不变性 | 部分实现（专家 GEMM） | 未通过 | 未通过 | 定位后逐步补齐，复验完整 Token |
+| [EP-01](#ep-01) | 前缀缓存命中/未命中输出一致性 | 部分实现（前缀未修复） | [12 月 16 日复验](#repo-10c)未命中 40/40 exact，命中 50/50 均在第 99 步由 20 变为 3 | 未通过 | 2026-12-16 按用户要求暂停排查和修复，保留证据 |
+| [EP-02](#ep-02) | 全链路批次不变性 | 部分实现（专家 GEMM） | 未通过 | 未通过 | 保留完整生成目标，本轮跳过前缀差异排查 |
 | [EP-03](#ep-03) | 完整正确性与回归矩阵 | 部分实现（已有脚本） | 未通过（仅局部 PASS） | 未通过 | 修复后拆分 165 项矩阵，每脚本 ≤50 |
 | [EP-04](#ep-04) | 服务与生命周期验收 | 部分实现（已有入口/测试） | 部分通过 | 未验收 | 核对 HTTP、取消、超时等缺项 |
 | [EP-05](#ep-05) | 性能与最终交付 | 部分实现（已有报告入口） | 未通过（部分组 FAIL） | 未通过 | 补缺失报告，修复版本重新对比 |
@@ -741,6 +742,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-07](#kv-07) | [KV 分层缓存传输后端选择](../docs/kv_hierarchical_cache.md#io-backend) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-io-backend`，默认 `auto`，支持指定 `direct` 或 `kernel` |
 | [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 待实现 | 待验证 | 未验收 | 第一阶段 `--hicache-host-memory-mode` 默认且仅支持 `cache`，拒绝 `buffer_only` |
 | [KV-09](#kv-09) | [主机内存中转模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 后续阶段（依赖 L3） | 待验证 | 未验收 | 接入 L3 后支持 `buffer_only`，核对传输完成后缓冲区复用及 L3 回载 |
+| [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache.md#write-scope) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-write-scope`，默认 `prompt`，选择 `all` 后允许写入 Decode KV |
+| [KV-11](#kv-11) | [CPU KV 缓存布局](../docs/kv_hierarchical_cache.md#mem-layout) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-mem-layout`，默认且仅支持 `layer_first` |
+| [KV-12](#kv-12) | [CPU KV 缓存淘汰策略选择](../docs/kv_hierarchical_cache.md#eviction-policy) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-eviction-policy`，对齐 vLLM 内置策略，默认 `lru`，可选 `arc` |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -770,19 +774,54 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [REPO-05C](#repo-05c) | 本地编辑器路径 | 已更新 | 278 条编译数据库记录路径均有效 | 验收成功 | 从新目录打开工程 |
 | [REPO-05D](#repo-05d) | 启动脚本及操作示例路径 | 已更新 | Shell 语法和路径静态核对通过 | 验收成功 | 服务器运行前核实实际目录 |
 | [REPO-07A](#repo-07a) | 原生构建目标名称 | 已更名 | 4 份 CMake 配置的目标引用与结构静态核对通过 | 验收成功 | 服务器编译见 REPO-07D、07E |
-| [REPO-07B](#repo-07b) | 原生库与 Python 安装清单 | 已更新 | 三平台库名、发行名、包目录及进程文件清单静态核对通过 | 验收成功 | 实际安装见 REPO-07F、07G |
+| [REPO-07B](#repo-07b) | 原生库与 Python 安装清单 | 已更新 | 三平台库名、发行名、包目录及进程文件清单静态核对通过 | 验收成功 | V100 本机打包和加载见 REPO-07F1、07G |
 | [REPO-07C](#repo-07c) | 编译安装脚本与启动示例 | 已更新 | 31 个 Shell、58 个 Python 文件语法及中英文首页引用静态核对通过 | 验收成功 | 按新名称重新构建 |
-| [REPO-07D](#repo-07d) | 线程后端原生库编译 | 已更新配置 | 待服务器编译 | 未验收 | 核对新库的文件名及依赖 |
-| [REPO-07E](#repo-07e) | 进程后端原生产物构建 | 已更新配置 | 待服务器编译 | 未验收 | 核对进程专用包实际产物 |
-| [REPO-07F](#repo-07f) | 发行包构建 | 已更新脚本 | 待服务器打包 | 未验收 | 核对 wheel 内容和发行元数据 |
-| [REPO-07G](#repo-07g) | 安装后的原生库加载 | 已更新入口 | 待服务器安装验证 | 未验收 | 在隔离环境核对实际加载路径 |
+| [REPO-07D](#repo-07d) | 线程后端原生库编译 | 已构建 SM70 线程库 | 用户回传 C.66170193 构建、动态库和设备检查 3/3 PASS，退出码 0 | 验收成功 | 已用于 [V100 本机验证包](#repo-07f1)，模型生成另验 |
+| [REPO-07E](#repo-07e) | 进程后端原生产物构建 | 已构建 SM70 进程包 | 用户回传 C.66170193 构建 170/170、BUILD PASS | 验收成功 | 线程后端及本机验证包分别见 REPO-07D、REPO-07F1 |
+| [REPO-07F](#repo-07f) | 多架构及其他发行包构建 | 已更新脚本 | 用户决定不再测试 | 已取消（未验收） | 不再安排，V100 本机验证包见 REPO-07F1 |
+| [REPO-07F1](#repo-07f1) | V100 本机验证包 | 复用 SM70 线程库和进程包 | 用户回传 C.66170193 的 weaveinfer 0.1.7.1 打包及清单检查 PASS | 验收成功 | 仅覆盖本机 CPython 3.12 包，发行变体见 REPO-07F |
+| [REPO-07G](#repo-07g) | 安装后的原生库加载 | 已更新入口 | 用户回传 C.66170193 准备、正式加载、缺库报错和恢复 4/4 PASS，退出码 0 | 验收成功 | 同一环境的模型生成见 [TP1](#repo-08h) 和 [TP4](#repo-08i) |
+| [REPO-07G1](#repo-07g1) | V100 安装包内的原生产物 | 复用独立 CUDA 12.6 | 用户回传 native PASS，线程库和 PD 扩展均来自新虚拟环境 | 验收成功 | 直接加载、设备注册、PD ABI 和进程程序权限，正式入口见 REPO-07G |
 | [REPO-08A](#repo-08a) | C++ / CUDA C++ 命名空间 | 已迁移 | 命名空间及 3 个构建入口静态核对通过 | 验收成功 | 原生构建见 REPO-07D、07E |
-| [REPO-08B](#repo-08b) | Python 包与打包清单 | 已迁移 | 导入路径、安装清单及同名包隔离检查通过 | 验收成功 | 实际打包和加载见 REPO-07F、07G |
+| [REPO-08B](#repo-08b) | Python 包与打包清单 | 已迁移 | 导入路径、安装清单及同名包隔离检查通过 | 验收成功 | V100 本机打包和加载见 REPO-07F1、07G |
 | [REPO-08C](#repo-08c) | CLI 命令与参数解析 | 已迁移 | 帮助、版本、示例参数及模拟设备配置检查通过 | 验收成功 | 实际安装命令见 REPO-08E |
 | [REPO-08D](#repo-08d) | 环境变量迁移与配置读取 | 已迁移 | 前缀映射、缓存配置及 PD 认证信息过滤通过 | 验收成功 | 按迁移说明更新外部部署配置 |
-| [REPO-08E](#repo-08e) | 安装后的 CLI 入口 | 已更新 | 待服务器安装验证 | 未验收 | 核对可执行文件和导入包来源 |
-| [REPO-08F](#repo-08f) | GGUF 模型加载 | 已适配 | 待服务器验证 | 未验收 | 使用现有 GGUF 样本验证加载与输出 |
-| [REPO-08G](#repo-08g) | 可选 Pybind11 扩展导入 | 已更新 | 待服务器验证 | 未验收 | 验证新模块和转换命令 |
+| [REPO-08E](#repo-08e) | 安装后的 CLI 入口 | 已更新 | 用户回传 install、cli、uninstall 均 PASS，版本 0.1.7.1，整轮退出码 0 | 验收成功 | 保留本机 wheel，原测试虚拟环境已卸载该包 |
+| [REPO-08F](#repo-08f) | GGUF 模型加载 | 已适配 | 用户决定不再测试 | 已取消（未验收） | 保留实现，不再安排测试 |
+| [REPO-08G](#repo-08g) | 可选 Pybind11 扩展导入 | 已更新 | 用户决定不再测试 | 已取消（未验收） | 保留实现，不再安排测试 |
+| [REPO-08H](#repo-08h) | 已安装 CLI 的 Qwen3 单卡生成 | 复用 V100 本机包 | 用户回传 C.66170193 的 TP1 PASS，GPU 0 生成 16 个 token，包内路径、KV 释放和进程退出检查通过 | 验收成功 | 保留该条中文请求作为 [TP4](#repo-08i) 对照 |
+| [REPO-08I](#repo-08i) | 已安装 CLI 的 Qwen3 四卡 TP 生成 | 复用 V100 本机包 | 用户回传 GPU 0–3 的 TP4 PASS，16/16 个 token 和文本与 TP1 一致，整轮 2/2 PASS，退出码 0 | 验收成功 | 包内程序路径、KV 释放和进程退出检查通过，限同一条请求 |
+| [REPO-09A](#repo-09a) | C.66162909 硬件与互联快照 | 已采集 | 用户回传 4 张 V100，6 对 NV2，P2P 读写均为 12/12 OK | 验收成功 | 仅覆盖原机设备及拓扑查询 |
+| [REPO-09B](#repo-09b) | C.66162909 的 V100 编译依赖 | 已隔离准备 CUDA 12.6、NCCL cu12 和 pybind11 | 用户回传 V100 ENV PASS，支持 SM70，退出码 0 | 验收成功 | 仅覆盖原机独立环境 |
+| [REPO-09C](#repo-09c) | 进程后端双卡、四卡 NCCL 求和 | 进程后端正式 worker | 用户回传 C.66170193 双卡各 3、四卡各 10，均 PASS，退出码 0 | 验收成功 | 仅覆盖 FP32 标量求和 |
+| [REPO-09D](#repo-09d) | C.66170193 硬件和任务快照 | 已采集 | 用户回传 4 张 V100，6 对 NV2，P2P 读写均为 12/12 OK，采集时无 GPU 进程 | 验收成功 | 仅覆盖新机硬件与任务查询 |
+| [REPO-09E](#repo-09e) | C.66170193 的代码和编译环境 | 已准备独立 CUDA 12.6、NCCL cu12 和 pybind11 | 用户回传 V100 ENV PASS，nvcc 12.6.85 支持 SM70，退出码 0 | 验收成功 | 编译和通信分别见 REPO-07E、REPO-09C |
+| [REPO-09F](#repo-09f) | 构建目录的 PD 扩展和进程 worker 依赖 | 进程包加载 | 用户回传 C.66170193 的扩展路径、动态依赖及 LOAD PASS | 验收成功 | 安装后的库加载另见 REPO-07G |
+| [REPO-09G](#repo-09g) | Qwen3-1.7B 进程单卡生成 | 复用 SM70 进程包 | 用户回传 C.66170193 复测 TP1 PASS，输入 23、输出 16 个 token | 验收成功 | 限本条中文贪心请求 |
+| [REPO-09H](#repo-09h) | Qwen3-1.7B 进程 TP2 生成 | 同输入单卡对照 | 用户回传 TP2 PASS exact，16/16 个 token 和文本与 TP1 一致 | 验收成功 | 限本条中文贪心请求 |
+| [REPO-09I](#repo-09i) | Qwen3-1.7B 进程 TP4 生成 | 同输入单卡对照 | 用户回传 TP4 PASS exact，16/16 个 token 和文本与 TP1 一致 | 验收成功 | 限本条中文贪心请求 |
+| [REPO-09J](#repo-09j) | Qwen3-1.7B 普通 DP4×TP1 | 进程后端轮询分配 | 用户回传 4/4 个请求 PASS exact，覆盖全部 4 个副本 | 验收成功 | 每请求输出 16 个 token，对照 DP1×TP1 |
+| [REPO-09K](#repo-09k) | Qwen3-1.7B 混合 DP2×TP2 | 进程后端轮询分配 | 用户回传 2/2 个请求 PASS exact，覆盖两个 TP2 副本 | 验收成功 | 每请求输出 16 个 token，对照 DP1×TP2 |
+| [REPO-09L](#repo-09l) | 合成 Qwen2 MoE 的 Attention DP4 + EP4 自由生成 | Eager，关闭前缀缓存 | 用户回传 4/4 请求 PASS exact，四卡执行检查 PASS | 验收成功 | 每条 8 个 token，独立 CPU 对照 |
+| [REPO-09M](#repo-09m) | 合成 Qwen2 MoE 的 Attention DP4 + EP4 解码图回放 | CUDA Graph，关闭前缀缓存 | 用户回传 4/4 请求 PASS exact，每卡捕获 1 次、回放 7 次 | 验收成功 | 限本轮合成模型的解码回放 |
+| [REPO-09N](#repo-09n) | Qwen1.5-MoE-A2.7B-Chat 官方模型文件 | 指定 revision 与本地目录 | 用户回传 C.66170193 整轮退出码 0，已通过文件与 8 分片索引前置校验 | 验收成功 | 限本次所选模型文件 |
+| [REPO-09O](#repo-09o) | 四卡 V100 的 Transformers 独立生成参考 | FP16，按层放置 | 用户回传整轮 PASS，四卡放置检查及 4 条独立参考均通过 | 验收成功 | 仅用于该批生成对照 |
+| [REPO-09P](#repo-09p) | 真实 Qwen1.5 MoE 的 Attention DP4 + EP4 生成对照 | Eager / CUDA Graph，前缀缓存关 / 开 | 用户回传 38/38 PASS，32 次常规生成与 2 次前缀路由生成均 exact，4 项执行检查通过 | 验收成功 | 限 4 条输入，不涵盖完整批次不变性或性能 |
+| [REPO-09Q](#repo-09q) | 更名后 PD 协议及逻辑映射 | C++ 核心，模拟传输完成 | 用户回传 C.66170193 protocol 41/41 PASS，退出码 0 | 验收成功 | 仅协议、映射与控制逻辑 |
+| [REPO-09R](#repo-09r) | 更名后 PD Router 重试边界 | HTTP 故障注入 | 用户回传 C.66170193 router 20/20 PASS，退出码 0 | 验收成功 | 完整服务及 PD 路由重试与响应 |
+| [REPO-09S](#repo-09s) | 更名后 PD 副本配对控制 | 注入拓扑和 RPC | 用户回传 C.66170193 pairing 35/35 PASS，退出码 0 | 验收成功 | 仅配对控制 |
+| [REPO-09T](#repo-09t) | 更名后 PD 跨进程 KV 传输 | 四卡 V100，CUDA IPC，pull / push | 用户回传 C.66170193 ipc 24/24 PASS，退出码 0 | 验收成功 | 传输、拒绝和取消，模型生成另验 |
+| [REPO-09U](#repo-09u) | Qwen3-1.7B 普通 TP2 完整服务基线 | GPU 2、3，Eager，关闭前缀缓存 | 用户回传 C.66170193 整轮 45/45 PASS，基线阶段 15 项、21 条记录完整 | 验收成功 | 生成基线，供 REPO-09V/W 对照 |
+| [REPO-09V](#repo-09v) | Qwen3-1.7B 四卡 TP2 → TP2 生成对照（pull） | P 用 GPU 0、1，D 用 GPU 2、3 | 用户回传整轮通过，含 pull 15/15、21/21 exact | 验收成功 | Eager、前缀缓存关闭，核对 D 端 KV 拉取和请求释放 |
+| [REPO-09W](#repo-09w) | Qwen3-1.7B 四卡 TP2 → TP2 生成对照（push） | P 用 GPU 0、1，D 用 GPU 2、3 | 用户回传 push 15/15 PASS、21/21 exact，总退出码 0 | 验收成功 | Eager、前缀缓存关闭，核对 P 端 KV 推送和请求释放 |
+| [REPO-09X](#repo-09x) | Qwen3-1.7B TP2 完整服务基线（Graph + Prefix） | GPU 2、3 | 用户回传 C.66170193 整轮 45/45 PASS，含基线 15 项、21 条记录 | 验收成功 | 基线供 REPO-09Y/Z 对照 |
+| [REPO-09Y](#repo-09y) | Qwen3-1.7B 四卡 TP2 → TP2 生成对照（Graph + Prefix，pull） | P 用 GPU 0、1，D 用 GPU 2、3 | 用户回传整轮通过，含 pull 15/15、21/21 exact | 验收成功 | P 前缀复用、D 图回放及 KV 拉取 |
+| [REPO-09Z](#repo-09z) | Qwen3-1.7B 四卡 TP2 → TP2 生成对照（Graph + Prefix，push） | P 用 GPU 0、1，D 用 GPU 2、3 | 用户回传 push 15/15 PASS、21/21 exact，D 每卡回放 161 次，总退出码 0 | 验收成功 | P 端推送 1,176 批 KV，核对两端执行及卸载 |
+| [REPO-10A](#repo-10a) | Qwen1.5 MoE 关闭前缀缓存的批次不变性抽查（Eager） | Attention DP4 + EP4，SM70 专家 GEMM | 用户回传 C.66170193 并发 1、4、8 各 5 轮，排除基线后 64/64 exact | 验收成功 | 限固定输入 1,024、输出 128，缓存开启另验 |
+| [REPO-10B](#repo-10b) | Qwen1.5 MoE 关闭前缀缓存的批次不变性抽查（CUDA Graph） | Attention DP4 + EP4，SM70 专家 GEMM | 用户回传 65/65 exact，四卡各组均有回放，整轮 129/129、退出码 0 | 验收成功 | 与 REPO-10A 共用基线，限本轮输入和并发 |
+| [REPO-10C](#repo-10c) | Qwen1.5 MoE 热缓存单请求生成对照（Eager 和 Graph） | 四个 rank 各预热一次 | 用户回传两种模式各 5 条 Top-5，合计 0/10 exact，退出码 0 | 验收成功 | 限三级生成对照。10 条均复用 1,023 个 token，逐 token 一致性见 [EP-01](#ep-01) |
+| [REPO-10D](#repo-10d) | Qwen1.5 MoE 每轮清空缓存后并发 8 的生成对照（Eager 和 Graph） | Attention DP4 + EP4，按实际复用量分组 | 用户回传两种模式各 20 条未命中 exact、20 条命中 Top-5，合计 40/80 exact，退出码 0 | 验收成功 | 限三级生成对照。40 条命中均在第 99 步出现差异，见 [EP-01](#ep-01) |
+| [REPO-10E](#repo-10e) | Qwen1.5 MoE 无前缀缓存的 Eager 与 CUDA Graph 端到端性能对照 | 复用 SM70 进程包和正式测速入口 | 用户回传 C.66170193 的 6/6 PASS，退出码 0，最高输出吞吐量为 58.435 token/s（Graph，并发 4） | 验收成功 | 保留输入 1,024、输出 128 的性能基线，本轮回归结束 |
 
 ### 已完成事项
 
@@ -813,13 +852,30 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 </details>
 
+<a id="tp-04"></a>
+
+<details>
+<summary>TP-04｜移除旧线程推理后端</summary>
+
+2026-12-16 用户要求将移除旧线程推理后端列入待办。先核对模型、量化格式和 CPU/GPU
+混合推理等功能的依赖，迁移需要保留的功能，再将默认入口切换到进程后端，移除线程后端
+专用实现、配置和构建打包项，保留共用算子与基础组件。
+
+验收时确认默认入口使用进程后端，旧线程后端不再可选，保留的推理功能可在移除后正常运行。
+
+</details>
+
 <a id="ep-01"></a>
 
 <details>
 <summary>EP-01｜前缀缓存命中/未命中输出一致性｜未通过</summary>
 
-**当前状态（2026-11-27）**：实现：部分实现（前缀未修复）；验证：未通过；验收：未通过。
-**下一步**：先讨论最小诊断，定位首差。
+2026-12-16 用户回传的[热缓存单请求](#repo-10c)与[清空后并发 8](#repo-10d)共 90 条，
+其中 40 条未命中请求全部与关闭缓存时的基线逐 token 一致。复用 1,023 个 token 的
+50 条请求均在第 99 个生成位置首次与基线不同，基线选 20，命中选 3。Eager 与 CUDA Graph
+各复现 25 条，均按 Top-5 接受，未执行容差级。单请求和并发 8 均可复现。
+输出分歧与 11 月一致。此次尚未核对更早的 logits 差异、每条序列不同位置数或首个差异算子。
+同日用户明确跳过此问题，保留记录，不继续采集或修改推理代码。后续更名回归转至 [REPO-07D](#repo-07d)。
 
 七个诊断与复验子步骤保留如下；本次仅整理文档，不恢复已回退的诊断代码。
 
@@ -845,7 +901,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 完整矩阵日志中，Graph 开启时也出现对应缓存场景失败。现有详细诊断针对上述两个 Eager 用例。
 
-## 已有证据
+## 2026-11-20 历史证据
 
 - 热缓存、单请求：5 个请求均复用 1023 Token，全部与无缓存单请求基准不同。
 - 每轮冷启动、并发 8：20 个未命中请求全部与基准一致；20 个复用 1023 Token 的请求全部不同。
@@ -6820,6 +6876,18 @@ Android JNI 加载端、Windows 工程、Docker 和 CI 产物引用。保留旧�
 在服务器的新构建目录配置目标平台，构建 `weaveinfer_tools`，核对实际库路径及依赖解析。
 构建结果与安装后加载分别验收。
 
+2026-12-16 在 C.66170193 复用 [REPO-09E](#repo-09e) 的 CUDA 12.6、NCCL 和
+已校验的 CCCL，指定 SM70，单独构建线程后端。检查 `tools/weaveinfer/libweaveinfer_tools.so`
+及构建信息、动态依赖，直接加载本轮共享库并查询 CPU、CUDA 设备注册。保留进程后端原目录。
+本轮不含 wheel 安装、CLI 及模型推理。
+
+2026-12-16 用户回传构建日志第 68–83 项，目标为 `weaveinfer_tools`。本轮和进程后端
+使用不同的目标文件目录，部分 C++ 和 CUDA 源码分别编译。保留两轮产物，不重复启动。
+
+同日用户回传 `d3aa910d` 的 `test/distributed/results/20261216T105208Z_v100_thread_b192ed62`
+最终汇总。构建、动态库检查和设备注册均为 PASS，CPU 和 CUDA 均返回 True，
+总结果 `THREAD BUILD + LOAD PASS`，退出码 0。这里只验证构建目录中的库。
+
 </details>
 
 <a id="repo-07e"></a>
@@ -6830,15 +6898,37 @@ Android JNI 加载端、Windows 工程、Docker 和 CI 产物引用。保留旧�
 在 Linux 服务器启用进程后端并构建 `weaveinfer_process_tp_package`，
 核对 TP、MoE 协调器、worker 和 PD 扩展的位置与执行权限。模型生成验证另计。
 
+2026-12-16 用户回传 C.66170193 上 master `d3aa910d` 的 SM70 构建结果。
+`test/distributed/results/20261216T074804Z_v100_tp_bdad941f/build` 完成 170/170，
+TP、MoE 生成器、worker 和通信检查程序通过可执行文件检查，PD 扩展非空，输出
+`BUILD PASS`。此次构建仅覆盖进程包及其依赖。
+
 </details>
 
 <a id="repo-07f"></a>
 
 <details>
-<summary>REPO-07F｜发行包构建</summary>
+<summary>REPO-07F｜多架构及其他发行包构建</summary>
 
-在适用的服务器环境分别检查稳定版、预览版、ROCm 和可选绑定的 wheel 名称、包元数据与文件清单。
-按实际启用的后端核对原生库和进程程序。
+原计划检查不同架构下稳定版、预览版、ROCm 和可选绑定的 wheel 名称、元数据与文件清单。
+2026-12-16 用户决定不再测试这些发行变体。[V100 本机验证包](#repo-07f1)的结果单独保留。
+
+</details>
+
+<a id="repo-07f1"></a>
+
+<details>
+<summary>REPO-07F1｜V100 本机验证包</summary>
+
+在 C.66170193 新建目录，复制 [线程库](#repo-07d) 和 [进程程序及 PD 扩展](#repo-07e)，
+按稳定版清单离线生成供本机 CPython 3.12 验证的 wheel。核对名称、版本和包内文件。
+保留原构建目录。通用发行包脚本、多架构和其他发行变体验证仍归 REPO-07F。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的
+`test/distributed/results/20261216T110632Z_v100_wheel_9ebd224d` 汇总。
+`wheel`、`install`、`native`、`cli`、`uninstall` 共 5/5 PASS，退出码 0。
+本机包为 `pkg/dist/weaveinfer-0.1.7.1-cp312-none-linux_x86_64.whl`。
+本轮检查了线程库、四个进程程序、PD 扩展和构建信息，未安装完整依赖或运行模型。
 
 </details>
 
@@ -6849,6 +6939,31 @@ Android JNI 加载端、Windows 工程、Docker 和 CI 产物引用。保留旧�
 
 在干净的虚拟环境中安装对应构建产物，确认版本、命令入口与实际加载的共享库来自同一份构建。
 单独验证库缺失时能明确报告失败。此项不包含模型生成和性能测试。
+
+复用 [V100 本机验证包](#repo-07f1)，在新环境中通过 `weaveinfer.llm` 检查包内加载路径
+和设备注册。只临时移走新环境中的线程库副本，在独立进程中检查缺库报错，恢复后再次导入。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的
+`test/distributed/results/20261216T111355Z_v100_loader_8a9b71e3` 汇总。
+`prepare`、`load`、`missing_library`、`restore` 均为 PASS，整轮退出码 0。
+按该轮命令，正常加载和恢复后均检查版本、共享库实际路径及 CPU、CUDA 设备注册，
+缺库时检查异常类型、库路径和非零退出码。保留本轮虚拟环境供后续使用。
+
+</details>
+
+<a id="repo-07g1"></a>
+
+<details>
+<summary>REPO-07G1｜V100 安装包内的原生产物</summary>
+
+在独立虚拟环境中隔离源码搜索路径后导入安装包，按包内绝对路径加载线程库，核对 CPU、CUDA 注册，
+通过 PD 入口检查扩展路径和 ABI，核对四个进程程序的执行权限。此项不覆盖完整 Python 依赖、
+线程后端模型入口的加载和缺库报错。命令行安装、版本及卸载见 [REPO-08E](#repo-08e)。
+
+2026-12-16 用户回传 [同轮](#repo-07f1) `native PASS`。
+线程库和 PD 扩展分别来自该轮 `venv/lib/python3.12/site-packages/weaveinfer/` 下的
+`libweaveinfer_tools.so` 和 `pd/_pd_core.so`。该检查还覆盖 CPU、CUDA 注册、PD ABI 1
+和四个进程程序的可执行权限，未启动 worker。
 
 </details>
 
@@ -6895,6 +7010,10 @@ Python、C++ 和 CUDA C++ 使用 `WEAVEINFER_` 前缀。分开保留引擎与 NU
 
 在独立虚拟环境中安装新 wheel，确认命令路径、包目录、版本一致，卸载后无旧入口残留。
 
+2026-12-16 用户回传 [V100 本机验证包](#repo-07f1)的安装、命令检查及卸载均为 PASS。
+导入包来自本轮虚拟环境，版本与命令行显示的 `0.1.7.1` 一致。帮助包含 chat、serve、router，
+卸载后命令文件和包导入入口均未检出。本轮采用离线安装并跳过依赖解析。
+
 </details>
 
 <a id="repo-08f"></a>
@@ -6902,7 +7021,8 @@ Python、C++ 和 CUDA C++ 使用 `WEAVEINFER_` 前缀。分开保留引擎与 NU
 <details>
 <summary>REPO-08F｜GGUF 模型加载</summary>
 
-以新命名空间构建后，使用已有 GGUF 权重执行加载和固定输入推理，检查结果。静态检查不覆盖链接和实际推理。
+原计划使用已有 GGUF 权重检查加载和固定输入推理。2026-12-16 用户决定不再测试此项。
+已有静态检查不覆盖链接和实际推理。
 
 </details>
 
@@ -6911,7 +7031,563 @@ Python、C++ 和 CUDA C++ 使用 `WEAVEINFER_` 前缀。分开保留引擎与 NU
 <details>
 <summary>REPO-08G｜可选 Pybind11 扩展导入</summary>
 
-构建可选绑定，安装后分别导入扩展与封装包，检查转换命令的入口。
+原计划构建可选绑定，安装后分别导入扩展与封装包，检查转换命令的入口。
+2026-12-16 用户决定不再测试此项。已测的 PD 扩展与该可选绑定分别记录。
+
+</details>
+
+<a id="repo-08h"></a>
+
+<details>
+<summary>REPO-08H｜已安装 CLI 的 Qwen3 单卡生成</summary>
+
+使用 [REPO-07G](#repo-07g) 的虚拟环境和本机 Qwen3-1.7B 权重，复用原参考环境的分词依赖。
+以固定中文输入通过已安装的命令执行进程 TP1。检查程序来自安装包、实际设备、生成的
+16 个 token 与命令行文本对应、KV 释放和正常退出。保存实际请求和输出供 TP4 对照。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的
+`test/distributed/results/20261216T111937Z_wheel_tp_2bef44f2` 结果。
+安装包版本为 0.1.7.1，`wheel_qwen3_tp1_out16` 在 GPU 0 上生成 16 个 token，
+命令行显示“长城是中国古代最伟大的军事工程之一，其历史可以追溯到公元前7”。
+包内原生程序路径、KV 释放和进程退出检查均通过。输出达到指定长度，未检查完整回答质量。
+
+</details>
+
+<a id="repo-08i"></a>
+
+<details>
+<summary>REPO-08I｜已安装 CLI 的 Qwen3 四卡 TP 生成</summary>
+
+同一安装包、模型和生成配置下，通过默认查找路径启动包内协调器与四个 worker。
+核对四张卡、KV 释放和正常退出。将请求、输出 token 和解码文本与 [TP1](#repo-08h) 对照。
+该命令只记录生成 ID，若出现分歧，保留首次差异和候选证据不足的原因，不推定 Top-5 通过。
+
+2026-12-16 用户回传 [TP1 同轮](#repo-08h) 的 `wheel_qwen3_tp4_out16` 结果。
+实际使用 GPU 0、1、2、3，原生程序路径、KV 释放和进程退出均通过。16 个 token ID
+和解码文本与单卡一致，exact 为 PASS，Top-5、Top-5 near tie 均为 SKIP。
+整轮 WHEEL TP1 + TP4 PASS，退出码 0。该轮未测量耗时或吞吐量。
+
+</details>
+
+<a id="repo-09a"></a>
+
+<details>
+<summary>REPO-09A｜四卡 V100 硬件与互联快照</summary>
+
+2026-12-16 用户回传 C.66162909 的 nvidia-smi 输出。4 张 Tesla V100-SXM2-32GB 均在 NUMA 0，
+每对 GPU 显示 NV2，卡间 12 个有向组合的 P2P 读写均为 OK。采集时没有 GPU 进程。
+主机内存可用 361 GiB，/dev/shm 可用 188 GiB。该快照仅说明拓扑和访问能力，未测实际数据传输。
+
+</details>
+
+<a id="repo-09b"></a>
+
+<details>
+<summary>REPO-09B｜V100 编译依赖</summary>
+
+2026-12-16 用户回传 Ubuntu 24.04、驱动 580.178.04、默认 nvcc 13.0.88、
+Python 3.12.16、CMake 3.28.3、GCC 13.3 和系统 NCCL 动态库。核对本机 CUDA 12 的
+SM70 目标、开发头文件、运行库、cuBLAS、NCCL 配套版本、G++ 和 Python 开发头文件。
+其他服务器的工具链记录不作为本机凭据。
+
+2026-12-16 用户补充回传 C.66162909 的 master 提交 `d3aa910d`。/usr/local 下的
+CUDA 入口均指向 13.0，nvcc 的目标列表中没有 sm_70。已安装 cuBLAS 13.1.1.3、
+NCCL 2.28.3 的 CUDA 13 运行库与开发包，软件包处于 hold 状态。G++ 13.3 和 Ninja 可用，
+未找到 aria2c。第二次回传确认 Make 和 /venv/main/bin/python3 对应的 Python.h 可用。
+该解释器未发现 pybind11、numpy、transformers、tokenizers、safetensors、torch、jinja2
+和 openpyxl。主分支工作区干净。以上为准备独立环境前的系统及 Python 环境快照。
+
+2026-12-16 用户回传同机 `d3aa910d` 的环境准备日志，
+`test/distributed/results/20261216T072311Z_v100_env_ad5108f4`，PID 15231，
+`V100 ENV PASS`，退出码 0。独立目录为 `/home/project/weaveinfer-env/cu126`。
+nvcc 12.6.85 的目标列表包含 sm_70，CUDA runtime、cuBLAS、cuBLASLt 和 NCCL
+头文件及库检查通过，Python.h 可用。实际加载该目录中的 NCCL 2.28.3（cu12）和
+pybind11 2.13.6。磁盘剩余 77 GiB。本次只核对工具链和依赖，未覆盖 WeaveInfer
+原生产物构建或多卡通信。后续独立核对 REPO-07E 和 REPO-09C。
+
+</details>
+
+<a id="repo-09c"></a>
+
+<details>
+<summary>REPO-09C｜双卡和四卡 NCCL 求和</summary>
+
+用同一提交独立构建的检查程序和正式进程 worker，分别在 2 张和 4 张卡上执行 FP32 求和。
+双卡每个 rank 的结果应为 3，四卡每个 rank 应为 10。核对进程数、NCCL 路径、实际值、
+零错误元素、正常退出及汇总报告。此处不覆盖模型生成、PD 传输和性能。
+
+2026-12-16 用户回传 C.66170193 的 `20261216T074804Z_v100_tp_bdad941f` 终端结果。
+同一份构建依次输出 `tp2 PASS [3.0, 3.0]`、`tp4 PASS [10.0, 10.0, 10.0, 10.0]`，
+总退出码 0。执行命令校验进程数、NCCL 后端、每卡结果及错误数，并按报告状态退出。
+本地未重新运行服务器用例。
+
+</details>
+
+<a id="repo-09d"></a>
+
+<details>
+<summary>REPO-09D｜换机后的硬件和任务快照</summary>
+
+2026-12-16 用户更换设备，要求重新开始。先核查新机标识、可见卡数、GPU 型号、驱动、
+互联与 P2P 读写能力、GPU 和构建任务、主机内存、共享内存及磁盘空间。
+不沿用 C.66162909 的设备编号、拓扑或空闲结论，不停止或重复启动已有任务。
+
+2026-12-16 用户回传 C.66170193（主机名 e955194caf57）07:30:19 的查询结果。
+4 张 Tesla V100-SXM2-32GB，计算能力 7.0，驱动 580.159.03，各卡功耗上限 250 W。
+均在 NUMA 0，6 对 NV2，两个 P2P 矩阵的 12 个有向组合全部为 OK。
+采集时显存占用均为 0 MiB，未见 GPU 进程或所查构建任务。主机内存可用 367 GiB，
+共享内存可用 188 GiB，根目录可用 80 GiB。查询未测量实际通信性能。
+
+</details>
+
+<a id="repo-09e"></a>
+
+<details>
+<summary>REPO-09E｜换机后的代码和编译环境</summary>
+
+记录实际仓库路径、分支、提交和工作区状态。核查新机编译器支持的目标架构、
+CUDA 和 NCCL 开发库、构建工具及 Python 头文件与依赖。按实际设备补齐缺项，
+若存在原机遗留环境先检查兼容性。实际编译与多卡通信分别在 REPO-07E、REPO-09C 验收。
+
+2026-12-16 用户回传新机为 x86_64 Ubuntu 24.04.5，当前目录 /workspace。
+所查路径未显示原有仓库、独立环境或模型。NVCC 13.0.88 的目标列表不含 sm_70，
+NCCL 为 2.28.3+cuda13.0。GCC/G++ 13.3、CMake 3.28.3、Make、Ninja、Git 和 curl 可用，
+未找到 aria2c。/venv/main 下的 Python 3.12.16 有 Python.h，未发现 pybind11。
+本次只回传了环境盘点，原机的编译依赖验收记录不适用于新机。
+
+2026-12-16 用户随后回传 C.66170193 环境准备末段，`V100 ENV PASS`，退出码 0。
+准备命令在进入仓库后校验 master 与 `d3aa910d`。回传片段未展示 Git 状态，
+构建前再次核对提交与已跟踪文件。独立目录 `/home/project/weaveinfer-env/cu126`
+的 nvcc 12.6.85 列出 sm_70，CUDA runtime、cuBLAS、cuBLASLt 和 NCCL 头文件与库
+检查通过。实际加载独立 NCCL 2.28.3 和 pybind11 2.13.6，磁盘剩余 77 GiB。
+该次只确认新机环境准备。后续编译和 NCCL 通信结果分别见 REPO-07E 和 REPO-09C。
+
+</details>
+
+<a id="repo-09f"></a>
+
+<details>
+<summary>REPO-09F｜构建目录中的扩展和动态依赖</summary>
+
+2026-12-16 用户回传 C.66170193 的 `20261216T074804Z_v100_tp_bdad941f` 加载结果。
+PD 扩展来自本轮 `build/process-tp-python/weaveinfer/pd/_pd_core.so`，worker 的
+CUDA runtime、cuBLAS、cuBLASLt 和 NCCL 解析至独立 cu126 环境，驱动来自系统。
+命令输出 `LOAD PASS`。未覆盖发行包安装和 PD 服务传输。
+
+</details>
+
+<a id="repo-09g"></a>
+
+<details>
+<summary>REPO-09G｜Qwen3-1.7B 单卡生成</summary>
+
+在 C.66170193 复用本轮进程包，以官方未量化权重和固定中文输入进行单卡贪心生成。
+核对后端和实际 worker、输出长度、每步贪心选择、可解码文本、请求结束与卸载后的 KV 释放。
+保存结果作为 TP2、TP4 的单卡基线。该项只覆盖单卡功能，不衡量答案质量或性能。
+
+2026-12-16 用户回传 C.66170193 的 `20261216T080833Z_qwen3_tp_903af61c`。
+tokenizers 0.21.4 的 wheel 校验通过，同一 Python 进程解压后导入时报
+`ModuleNotFoundError: No module named 'tokenizers'`，退出码 1。此时尚未构造请求，
+TP1、TP2、TP4 都未执行。保留首次日志，重试在新的结果目录预先解压已缓存的 wheel，
+再启动解释器，复用 `/home/models/Qwen3-1.7B` 和原 SM70 构建。
+
+2026-12-16 用户回传 C.66170193 复测目录
+`test/distributed/results/20261216T081402Z_qwen3_retry_1cd8eb41`。分词器 0.21.4
+导入成功，沿用 `20261216T074804Z_v100_tp_bdad941f` 构建的进程包。关于长城的中文输入
+共 23 个 token，贪心生成固定 16 个 token，`qwen3_tp1_out16 PASS`。返回文本为
+“长城是中国古代的一项伟大工程，始建于春秋战国时期，历经多个朝代”。
+三项总结果 PASS，退出码 0。通过范围仅为用户回传的这轮生成验证。
+
+</details>
+
+<a id="repo-09h"></a>
+
+<details>
+<summary>REPO-09H｜Qwen3-1.7B 双卡生成</summary>
+
+使用 REPO-09G 的权重、输入和生成参数，验证 TP2 的两个 worker 与输出，和单卡结果按
+exact、top5、top5_near_tie 逐级比较。保存实际接受等级、告警、首次分歧和候选证据。
+
+2026-12-16 用户回传 `20261216T081402Z_qwen3_retry_1cd8eb41` 中
+`qwen3_tp2_out16 PASS exact []`。16 个输出 ID 及解码文本与 TP1 全部一致。
+无告警，top5 和 top5_near_tie 均为 SKIP。
+
+</details>
+
+<a id="repo-09i"></a>
+
+<details>
+<summary>REPO-09I｜Qwen3-1.7B 四卡生成</summary>
+
+使用 REPO-09G 的权重、输入和生成参数，验证 TP4 的四个 worker 与输出，独立对照单卡结果，
+沿用相同的三级比较和证据记录规则。该项与双卡生成分别判定。
+
+2026-12-16 用户回传 `20261216T081402Z_qwen3_retry_1cd8eb41` 中
+`qwen3_tp4_out16 PASS exact []`。16 个输出 ID 及解码文本与 TP1 全部一致。
+无告警，top5 和 top5_near_tie 均为 SKIP。
+
+</details>
+
+<a id="repo-09j"></a>
+
+<details>
+<summary>REPO-09J｜Qwen3-1.7B 普通数据并行</summary>
+
+复用 C.66170193 进程包及 Qwen3-1.7B。4 个单卡副本按轮询策略处理 4 条并发中文请求，
+以 DP1×TP1 的逐请求结果为参考。检查每卡独占、实际副本覆盖、请求编号和退出情况。
+按 exact、top5、top5_near_tie 顺序逐请求判定，保留分歧证据。仅覆盖 Eager 生成与轮询分配。
+
+2026-12-16 用户回传 C.66170193 的
+`test/distributed/results/20261216T082408Z_qwen3_dp_81ca4500`，总结果 PASS，退出码 0。
+`dp4_tp1_out16` 的逻辑卡分组为 [[0], [1], [2], [3]]，按请求编号 0 至 3 依次对应
+副本 3、2、1、0。4 条请求均为 PASS exact，无比对告警，后两级均为 SKIP。
+
+</details>
+
+<a id="repo-09k"></a>
+
+<details>
+<summary>REPO-09K｜Qwen3-1.7B 数据并行和张量并行组合</summary>
+
+复用同一进程包和模型，两个 TP2 副本分别使用逻辑卡 0、1 和 2、3。轮询处理 2 条并发中文
+请求，逐请求对照 DP1×TP2。核对 worker 分组、请求编号、两副本覆盖和退出情况，
+按同样三级规则记录结果。此处不覆盖 Attention DP/EP 和性能。
+
+2026-12-16 用户回传 C.66170193 的
+`test/distributed/results/20261216T082408Z_qwen3_dp_81ca4500`，总结果 PASS，退出码 0。
+`dp2_tp2_out16` 的逻辑卡分组为 [[0, 1], [2, 3]]，请求 0、1 分别由副本 1、0 处理。
+2 条请求均为 PASS exact，无比对告警，后两级均为 SKIP。
+
+</details>
+
+<a id="repo-09l"></a>
+
+<details>
+<summary>REPO-09L｜四卡 Attention DP + 专家并行的 Eager 生成</summary>
+
+复用 C.66170193 的 SM70 进程包，使用固定种子生成的两层 FP16 小模型，5 个路由专家，
+每个 token 选 2 个。关闭前缀缓存，通过正式会话并发提交 4 条请求，每条贪心生成 8 个 token。
+独立 CPU 参考以自身生成历史逐步计算。合成词表的 ID 0 至 12 一一对应字符 A 至 M。
+核对四个 rank、Eager 执行路径与会话退出。逐请求按 exact、top5、top5_near_tie
+依次验收，保存实际等级、告警和未执行项。该项不覆盖真实权重或性能。
+
+2026-12-16 用户回传 C.66170193 的
+`test/distributed/results/20261216T084116Z_moe_ep4_f633f992`。Eager 下请求 0 至 3 分别落在
+rank 0 至 3，4 条输出共 32 个 token 与独立 CPU 参考逐个一致。4 项均为 exact PASS，
+后两级均为 SKIP。各卡捕获和回放均为 0，`ep4_eager_execution` 通过。
+
+</details>
+
+<a id="repo-09m"></a>
+
+<details>
+<summary>REPO-09M｜四卡 Attention DP + 专家并行的 CUDA Graph 解码</summary>
+
+使用 REPO-09L 的同一份合成权重、输入与独立参考，另开四卡会话并启用 CUDA Graph。
+逐请求沿用三级验收，核对四个 rank 各捕获一次且实际回放，并检查会话退出。
+仅覆盖关闭前缀缓存时的解码图回放，不作为完整批次不变性结论。
+
+2026-12-16 用户回传 C.66170193 的
+`test/distributed/results/20261216T084116Z_moe_ep4_f633f992`。请求 0 至 3 分别落在 rank 0 至 3，
+每卡捕获 1 次、回放 7 次。4 条输出共 32 个 token 与 CPU 参考逐个一致，均为 exact PASS，
+后两级均为 SKIP。`ep4_graph_execution` 通过。与 REPO-09L 合计 8 项请求对照和 2 项执行检查，
+总结果 10/10 PASS，退出码 0。
+
+</details>
+
+<a id="repo-09n"></a>
+
+<details>
+<summary>REPO-09N｜真实 Qwen1.5 MoE 模型文件校验</summary>
+
+在 C.66170193 使用 `/home/models/Qwen1.5-MoE-A2.7B-Chat`，固定官方 revision
+`ec052fda178e241c7c443468d2fa1db6618996be`。校验选取的配置、分词器、索引和权重文件的
+长度以及上游 Git blob ID 或 LFS SHA-256，核对索引引用与 8 个分片一致。已校验文件可复用。
+
+2026-12-16 用户回传 `20261216T085813Z_real_ep4_517b3610` 的末段汇总及退出码 0。
+按本轮命令，模型版本、文件摘要或分片索引校验失败就会提前退出。依据本轮成功进入生成并完成
+记录该项，回传片段未逐个展示文件摘要。
+
+</details>
+
+<a id="repo-09o"></a>
+
+<details>
+<summary>REPO-09O｜真实 Qwen1.5 MoE 的独立生成参考</summary>
+
+单独准备 PyTorch 2.7.1、Transformers 4.57.6、Accelerate 1.12.0 的参考环境。用仓库中文
+请求集的前 4 条，依次贪心生成 8、6、10、8 个 token，禁用 EOS 截断。检查 FP16 参考模型
+在四卡上的权重和执行位置、逐请求输出及完整 logits。参考进程退出后再启动引擎会话。
+
+2026-12-16 用户回传与 REPO-09N 同一轮的生成汇总。参考进程成功退出、四卡放置检查通过并
+提供 4 条参考结果，才会完成后续对照。回传片段未逐层展示设备映射。
+
+</details>
+
+<a id="repo-09p"></a>
+
+<details>
+<summary>REPO-09P｜真实权重下的四卡 Attention DP + 专家并行生成对照</summary>
+
+复用 SM70 进程产物，按 REPO-09O 的输入与参考结果核对 Eager 和 CUDA Graph，各自开关
+前缀缓存。4 种配置各运行首次和重复请求，共 32 项，另有 4 项执行检查和 2 项前缀路由检查。
+每条生成按 exact、top5、top5_near_tie 顺序接受，保留 WARNING、SKIP 与接受等级。核对
+38 项明细、根汇总和退出码，仅覆盖这批请求的生成对照，不涵盖性能或完整批次不变性。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的结果，目录为
+`test/distributed/results/20261216T085813Z_real_ep4_517b3610/20261216T090447Z_moe_full_262a8ff5/generation`。
+4 种配置 × 2 轮 × 4 条请求，加上两次前缀命中后的独立生成，共 34 项按 exact 接受，
+无需进入后两级。另 4 项执行检查通过，含开启图时各卡捕获和回放检查、开启前缀缓存时的复用检查。
+生成阶段及根汇总均为 PASS，38/38，退出码 0。证据来自用户服务器回传，本地未重跑。
+
+</details>
+
+<a id="repo-09q"></a>
+
+<details>
+<summary>REPO-09Q｜更名后 PD 协议及逻辑映射</summary>
+
+在 C.66170193 复用更名后的 SM70 进程包，核对正式 C++ 模块路径及 41 个协议、映射、
+调度和生命周期用例。要求报告 41/41 PASS、退出码 0。模拟完成通知只覆盖控制逻辑。
+
+2026-12-16 用户回传 `d3aa910d` 本轮启动记录，服务器目录为
+`test/distributed/results/20261216T092458Z_pd_base_c8c1064d`，启动脚本 PID 为 47098。
+用户随后回传同一轮的阶段日志与汇总，protocol 41/41 PASS，退出码 0。REPO-09Q 至 REPO-09T
+合计 120/120 PASS，总退出码 0，启动进程已结束。结果来自用户服务器，未在本地重跑。
+
+</details>
+
+<a id="repo-09r"></a>
+
+<details>
+<summary>REPO-09R｜更名后 PD Router 重试边界</summary>
+
+通过 HTTP 后端注入状态码、断连、部分响应及取消，分别检查完整服务和 PD 路由的重试边界。
+要求正式 C++ Router 的 20/20 项 PASS、退出码 0。
+
+2026-12-16 用户回传 [REPO-09Q 同轮](#repo-09q) router 20/20 PASS，阶段退出码 0。
+
+</details>
+
+<a id="repo-09s"></a>
+
+<details>
+<summary>REPO-09S｜更名后 PD 副本配对控制</summary>
+
+注入 GPU 拓扑和控制 RPC，核对副本选择、方向性、预留冲突、取消及身份拒绝。
+要求 35/35 项 PASS、退出码 0。真实 GPU 传输单列在 REPO-09T。
+
+2026-12-16 用户回传 [REPO-09Q 同轮](#repo-09q) pairing 35/35 PASS，阶段退出码 0。
+
+</details>
+
+<a id="repo-09t"></a>
+
+<details>
+<summary>REPO-09T｜更名后 PD 跨进程 KV 传输</summary>
+
+在四卡 V100 复用 CUDA 12.6 核心和运行库。针对 pull 和 push 各检查 6 种逻辑 TP 组合，
+以及 4 种非法请求和 2 个取消时点。核对实际 GPU 的 KV 内容、保护区、拒绝后的无写入及资源释放。
+要求 24/24 项 PASS、退出码 0。分片可复用物理卡，独立 P/D 模型服务的生成对照在本轮之外。
+
+2026-12-16 用户回传 [REPO-09Q 同轮](#repo-09q) ipc 24/24 PASS，阶段退出码 0。
+
+</details>
+
+<a id="repo-09u"></a>
+
+<details>
+<summary>REPO-09U｜Qwen3-1.7B 普通 TP2 完整服务基线</summary>
+
+在 C.66170193 复用 SM70 进程包和本地 Qwen3-1.7B，以 GPU 2、3 运行完整服务和独立 Router。
+关闭 CUDA Graph、前缀缓存及自定义 AllReduce。覆盖输入长度 1、128、511、512、513 的普通和
+流式生成、仅首 token、固定种子采样、并发 2/4 及三轮完整历史。要求 15/15、21 条基线请求与
+输出完整、两个 rank 的 NCCL 计数有增量且服务正常卸载。录制完成后释放 GPU，再启动分离服务。
+
+2026-12-16 用户回传 C.66170193 的 `test/distributed/results/20261216T094221Z_qwen3_pd_fcda319d`，
+整轮 45/45 PASS，退出码 0。按本轮命令，完整服务的 15 项和 21 条基线记录检查通过后才继续
+pull、push 对照。回传末段未逐项展示基线或 NCCL 计数。结果来自用户服务器，本地未重跑。
+
+</details>
+
+<a id="repo-09v"></a>
+
+<details>
+<summary>REPO-09V｜Qwen3-1.7B 四卡 PD 生成对照（pull）</summary>
+
+按 [本机拓扑](#repo-09d) 分配 P 端 GPU 0、1 和 D 端 GPU 2、3，均为普通 TP2。
+沿用 REPO-09U 的模型、执行配置和请求，逐条核对 21 次生成，要求 15/15 项 PASS。
+核对两端 NCCL 计数、D 端实际拉取 KV 的批次和字节增量、请求配对、释放和正常卸载。
+公开 HTTP 入口在 token 不一致时缺少候选证据，依现有验收器保留差异并报错。未启用 D→P 回传。
+
+2026-12-16 用户回传 [REPO-09U 同轮](#repo-09u) 的 push 结果与总汇总。脚本按 full、pull、
+push 顺序执行，任一检查失败即中止。由整轮 45/45 PASS、退出码 0 确认 pull 15/15 项及 21/21
+条逐 token 对照通过。回传末段未列出 pull 的实际传输字节数。
+
+</details>
+
+<a id="repo-09w"></a>
+
+<details>
+<summary>REPO-09W｜Qwen3-1.7B 四卡 PD 生成对照（push）</summary>
+
+沿用 REPO-09V 的设备布局和 REPO-09U 的基线，独立启动 push 模式。要求 15/15 项 PASS、
+21 次生成逐条核对，检查两端 NCCL 计数、P 端实际推送 KV 的批次和字节增量、请求配对、
+释放及正常卸载。本轮只验收生成与交接，不衡量性能或批次不变性。
+
+2026-12-16 用户回传 [REPO-09U 同轮](#repo-09u) 服务退出检查后的 `push PASS 15/15 exact 21/21`，
+整轮 45/45 PASS，退出码 0。回传末段未列出 push 的实际传输字节数。
+
+</details>
+
+<a id="repo-09x"></a>
+
+<details>
+<summary>REPO-09X｜Qwen3-1.7B TP2 完整服务基线（Graph + Prefix）</summary>
+
+复用 REPO-09U 的模型和固定输入 ID，在 GPU 2、3 开启解码 CUDA Graph 与前缀缓存，
+重新录制 15 个用例、21 条请求的完整服务输出。核对两个 rank 的 NCCL、捕获、回放、前缀命中
+和复用 token 增量，保留前后快照及基线摘要。要求服务正常卸载，旧 Eager 报告保持不变。
+
+2026-12-16 用户回传服务器 C.66170193（`d3aa910d`）的末段日志。目录为
+`test/distributed/results/20261216T095157Z_pd_graph_prefix_cc3ea48b`。
+命令按 full、pull、push 串行执行，前一阶段的生成、执行路径及卸载检查通过后才继续。
+整轮 45/45 PASS、退出码 0，涵盖完整服务的 15 项、21 条基线记录。回传末段未列出基线计数。
+
+</details>
+
+<a id="repo-09y"></a>
+
+<details>
+<summary>REPO-09Y｜四卡 PD 生成对照（Graph + Prefix，pull）</summary>
+
+P 端 GPU 0、1 使用 Eager，D 端 GPU 2、3 开启解码图，双端开启前缀缓存。对照 REPO-09X
+的 15 项、21 条请求，核对两端实际 NCCL、D 端图捕获与回放、KV 拉取增量、请求配对、释放和卸载。
+P 端用各 rank 的命中与复用增量或本轮请求的本地复用记录确认命中。同一逻辑 token 不跨 rank
+重复累计。D 端接收 P 端的 KV，不要求本地前缀命中。未开启 D→P 回传。
+
+2026-12-16 依据用户回传的 [REPO-09X 同轮](#repo-09x) 总汇总和顺序检查，确认 pull 阶段
+15/15 项通过，21/21 条请求逐 token 匹配基线。回传末段未列出 pull 传输量或各卡计数。
+
+</details>
+
+<a id="repo-09z"></a>
+
+<details>
+<summary>REPO-09Z｜四卡 PD 生成对照（Graph + Prefix，push）</summary>
+
+按 REPO-09Y 的设备和执行配置独立启动 push 服务。对照 REPO-09X 的 15 项、21 条请求，
+核对 P 端实际前缀复用和 KV 推送增量、D 端图捕获与回放、双端 NCCL、请求配对、释放和卸载。
+两种传输方向分别保存记录，仅验收本轮配置下的功能，不作性能或完整批次不变性结论。
+
+2026-12-16 用户回传 [REPO-09X 同轮](#repo-09x) 服务退出检查后的 `push PASS 15/15 exact 21/21`。
+P 端每个 rank 的 NCCL 调用 1,176 次，图捕获及回放均为 0，前缀命中 4 次、复用 768 个 token。
+请求级本地复用合计 2,944 个 token，与 rank 计数分开记录。P 端推送 811,761,664 字节，共 1,176 批。
+D 端每个 rank 的 NCCL 调用 10,192 次，图捕获 21 次、回放 161 次，本地前缀命中及复用均为 0。
+本次 push 由 P 端发起，D 端主动复制的字节数和批次数均为 0。
+
+</details>
+
+<a id="repo-10a"></a>
+
+<details>
+<summary>REPO-10A｜四卡 V100 关闭前缀缓存的 MoE 批次不变性抽查（Eager）</summary>
+
+复用 [REPO-09N](#repo-09n) 的 Qwen1.5-MoE-A2.7B-Chat 和 SM70 进程包。启用固定配置的
+专家 GEMM，关闭前缀缓存。输入为 1、2、3、4 循环拼成的 1,024 个 token，固定贪心生成
+128 个 token。按并发 1、4、8 同时提交，各 5 轮，共 65 条，含首轮单请求基线。
+记录实际专家后端、各轮联合执行、请求释放和正常卸载。保留完整 token 及第 2、79、99 步的
+候选依据。按 [QA-01](#qa-01) 对每条请求逐级判定，缺少首差位置的必要证据时报告失败。
+单独统计逐 token 完全一致的请求数，候选级接受保留差异，不据此认定批次不变。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的结果，目录为
+`test/distributed/results/20261216T100730Z_moe_invariant_off_fd043d4c`，退出码 0。
+专家后端 `cutlass_sm70_moe_experts_v1` 实际启用。Eager 三组分别记录 5、20、40 条 exact，
+四卡捕获和回放均为 0。首组第 1 条为基线，去除自身比较后其余 64 条均与基线逐 token 一致。
+
+</details>
+
+<a id="repo-10b"></a>
+
+<details>
+<summary>REPO-10B｜四卡 V100 关闭前缀缓存的 MoE 批次不变性抽查（CUDA Graph）</summary>
+
+独立启用解码图，沿用 [REPO-10A](#repo-10a) 的输入、采样、单请求基线和逐条判定规则。
+并发 1、4、8 各 5 轮，共 65 条。核对四个 rank 的专家 GEMM、图捕获及实际回放、请求释放
+和正常卸载。两组抽查仅覆盖当前输入和提交方式，不覆盖 [EP-01](#ep-01) 的缓存差异，
+也不替代 [EP-02](#ep-02) 的完整矩阵。
+
+2026-12-16 用户回传 [REPO-10A 同轮](#repo-10a) Graph 三组分别为 5、20、40 条 exact。
+并发 1、4、8 的独立会话中，每卡各捕获一次，回放次数依次为 635、635、1,270。
+两种模式共生成 130 条，排除基线自身后 129/129 条完整输出一致，生成对照 PASS、退出码 0。
+
+</details>
+
+<a id="repo-10c"></a>
+
+<details>
+<summary>REPO-10C｜四卡 V100 热缓存单请求生成对照</summary>
+
+复用 [REPO-10A](#repo-10a) 的单请求基线、模型和固定输入。Eager、CUDA Graph 各开独立
+会话，每个 rank 预热一次，随后各运行 5 次单请求。核对每条复用 1,023 个 token、计算 1 个
+token，检查专家后端、图执行及资源释放。逐条比较 128 个输出，按 [QA-01](#qa-01) 记录等级。
+只在第 2、79、99 步保留候选，其他位置首差缺证据时保留失败。单独报告完全一致数和首差，
+候选接受不能证明 [EP-01](#ep-01) 的历史分歧已解决。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的汇总，目录为
+`test/distributed/results/20261216T102843Z_moe_prefix_check_1598d7cf`。
+四组生成对照 PASS，退出码 0。用户回传的 `stdout.log` 第 12、22–23、42–43、55–60 行
+显示 Eager 和 Graph 各 5 条均复用 1,023 个 token，第 99 步基线为 20，实际为 3。
+本项共 10 条 Top-5，预热不计入。与 [REPO-10D](#repo-10d) 合计 40/90 exact、50/90 Top-5。
+
+</details>
+
+<a id="repo-10d"></a>
+
+<details>
+<summary>REPO-10D｜四卡 V100 每轮清空缓存后并发 8 的生成对照</summary>
+
+使用 [REPO-10C](#repo-10c) 的输入、基线与判定规则。Eager、CUDA Graph 各运行 5 轮，
+每轮清空四个 rank 的前缀缓存再同时提交 8 条。按各请求实际复用量区分未命中与复用 1,023 个
+token 的请求，核对每个 rank 两种路径均有执行。每种模式保留 40 条结果，分组报告完全一致数、
+首差位置与双方 token ID。只验证所选配置，不改历史 [EP-02](#ep-02) 全链路结论。
+
+2026-12-16 用户回传 [REPO-10C 同轮](#repo-10c) 生成对照 PASS，退出码 0。
+用户回传的 `stdout.log` 第 31–33、51–53、55–60 行显示 Eager 和 Graph 各有 20 条
+未命中请求与基线完全一致，另各有 20 条复用 1,023 个 token 的请求通过 Top-5。
+40 条命中请求首差均为第 99 步，基线 20、实际 3。未定位具体原因。
+
+</details>
+
+<a id="repo-10e"></a>
+
+<details>
+<summary>REPO-10E｜四卡 V100 无前缀缓存的 Qwen1.5 MoE 端到端性能对照</summary>
+
+复用 [REPO-10A](#repo-10a) 的模型、输入、固定专家 GEMM 和 Attention DP4 + EP4 配置，
+对比 Eager 与解码 CUDA Graph。每种模式分别跑并发 1、4、8，均预热 1 轮，独立计时 5 轮。
+同并发下核对输出历史、零前缀复用和实际执行路径。要求 6 项报告完整、退出码 0，
+保留原始样本、整批耗时中位数及 P95、CV、输出吞吐量、首 token 和相邻 token 延迟。
+仅按同并发的 Eager 与 Graph 整批耗时中位数计算比值，不设加速门槛。
+该对照仅用于当前版本的端到端测量，不能推导单算子或更名前后的性能变化。
+
+2026-12-16 用户回传 C.66170193 上 `d3aa910d` 的 MoE PERF PASS 6/6，退出码 0。
+服务器结果目录为 `test/distributed/results/20261216T112759Z_moe_perf_off_3db7f6e4`。
+以下保留终端汇总，耗时单位为 ms，TTFT 与 ITL 均取中位数。原始逐轮样本留在服务器报告中。
+
+```text
+模式 并发 整批中位ms P95ms CV% TTFTms ITLms 输出token/s 加速比
+Eager 1 8226.165 8254.693 0.522 484.807 60.547 15.560 1.000
+Eager 4 8836.880 8844.405 0.131 825.308 62.544 57.939 1.000
+Eager 8 20438.903 20701.146 4.208 5007.586 73.236 50.101 1.000
+Graph 1 8156.878 8168.993 0.090 426.010 60.515 15.692 1.008
+Graph 4 8761.870 10232.800 6.458 829.590 62.112 58.435 1.009
+Graph 8 20332.974 20435.873 0.243 5691.148 73.189 50.362 1.005
+```
+
+本次测得 Graph 的整批耗时中位数比同并发 Eager 低 0.518%–0.849%。
+并发 4 时 Graph 的吞吐量最高，整批 P95 耗时较 Eager 增加 15.698%。
+每组仅测 5 轮，P95 取这 5 轮的最大值，不能据此判定稳定的尾延迟趋势。
 
 </details>
 
@@ -8834,7 +9510,7 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 ## KV 分层缓存
 
-见 [FT KV Cache 分层存储设计](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入时机和前缀回载流程。
+见 [FT KV Cache 分层存储设计](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入范围、写入时机、CPU 淘汰策略和前缀回载流程。
 
 <a id="kv-03"></a>
 
@@ -8898,6 +9574,30 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 2026-12-15 用户确认接入 L3 后再支持 `--hicache-host-memory-mode buffer_only`。L3 后端另行选型。
 
 验收时验证未配置 L3 时拒绝中转模式。配置 L3 后，待 KV 写入完成，复用 CPU 中转缓冲区并淘汰 GPU 副本，再用相同前缀请求验证 KV 能从 L3 正确回载，且没有命中本机 L2 副本。
+
+<a id="kv-10"></a>
+
+**KV-10｜KV 分层缓存写入范围**
+
+2026-12-16 用户要求借鉴 vLLM 的 `offload_prompt_only`。FT 采用 `--hicache-write-scope`，默认 `prompt` 仅允许备份本轮输入范围内的完整页，`all` 还允许备份含本轮生成 Token 的完整页。详见[写入范围与分页示例](../docs/kv_hierarchical_cache.md#write-scope)。
+
+验收时核对省略参数与显式 `prompt` 等效，拒绝非法值，单独指定范围不会开启分层缓存。固定写入策略，分别用页对齐和未对齐的 Prompt 核对实际写入的页，确保 `prompt` 排除跨界页和纯 Decode 页，`all` 允许两类页按策略写入。
+
+<a id="kv-11"></a>
+
+**KV-11｜CPU KV 缓存布局**
+
+2026-12-16 用户确认沿用 SGLang 的 `--hicache-mem-layout` 参数名，FT 默认且仅支持 `layer_first`。CPU 按层组织 KV，每层内部分页。[传输后端](#kv-07)的选择不改变[缓存布局](../docs/kv_hierarchical_cache.md#mem-layout)。
+
+本项验收布局配置。省略参数与显式指定 `layer_first` 时，`auto`、`direct` 和 `kernel` 均应收到同一布局。指定 `page_first`、`page_first_direct` 或其他非法值时应拒绝启动并提示 `layer_first`。单独指定布局不会开启分层缓存。
+
+<a id="kv-12"></a>
+
+**KV-12｜CPU KV 缓存淘汰策略选择**
+
+2026-12-16 用户要求 CPU KV 缓存淘汰策略与 vLLM 对齐。FT 参数命名为 [`--hicache-eviction-policy`](../docs/kv_hierarchical_cache.md#eviction-policy)，默认 `lru`，可选 `arc`。该参数只控制 CPU 副本的淘汰，不改变 GPU 淘汰策略和[写入时机](#kv-05)。
+
+验收时核对省略参数与显式 `lru` 等效，指定 `arc` 时选择 ARC，非法值应报错。单独指定该参数不会开启分层缓存。
 
 ## 实例内部请求路由统一
 

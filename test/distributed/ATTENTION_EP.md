@@ -208,7 +208,7 @@ FP16串行结果为1，FP32或Top-K顺序 `[2,0,3,1]` 均为2。该用例通过�
 保留服务器自己的未提交改动；如 Git 拒绝更新，先贴出报错，不执行强制重置。
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git status --short
 git fetch origin
 git switch master
@@ -420,7 +420,7 @@ V编号只在本次运行内比较。换服务器后先检查GPU/CPU、编译缓
 需要先在GPU服务器重编译worker；保留已有CMake缓存、CPU/CUDA架构与依赖配置：
 
 ```bash
-cmake --build "$ATTENTION_EP_BUILD" --target fastllm_process_tp_package -j 4
+cmake --build "$ATTENTION_EP_BUILD" --target weaveinfer_process_tp_package -j 4
 "$ATTENTION_EP_PYTHON" test/distributed/probe_qwen_moe_prefill_batches.py \
   --build "$ATTENTION_EP_BUILD" --model "$ATTENTION_EP_MODEL" \
   --baseline /绝对路径/时间戳_moe_admission_probe_随机号
@@ -445,7 +445,7 @@ cmake --build "$ATTENTION_EP_BUILD" --target fastllm_process_tp_package -j 4
 若首个差异已经定位到`layer_0_moe`，使用下一步内部诊断：
 
 ```bash
-cmake --build "$ATTENTION_EP_BUILD" --target fastllm_process_tp_package -j 4
+cmake --build "$ATTENTION_EP_BUILD" --target weaveinfer_process_tp_package -j 4
 "$ATTENTION_EP_PYTHON" test/distributed/probe_qwen_moe_block_batches.py \
   --build "$ATTENTION_EP_BUILD" --model "$ATTENTION_EP_MODEL" \
   --baseline /绝对路径/时间戳_moe_prefill_batches_随机号
@@ -557,7 +557,7 @@ PyTorch Linear和使用已有worker链接的cuBLAS库、修复前参数的FP32_P
 /venv/fastllm-reference-cu126/bin/python3 test/distributed/probe_qwen_moe_router_precision.py \
   --diagnostic test/distributed/results/20261114T154834Z_moe_precision_b7cc418d \
   --model /home/models/Qwen1.5-MoE-A2.7B-Chat \
-  --worker build-attention-ep-cu126/fastllm_tp_worker
+  --worker build-attention-ep-cu126/weaveinfer_tp_worker
 ```
 
 每组显示Norm差异数、四种组合与已保存HF/原生router输出的精确差异数和最大误差。
@@ -598,7 +598,7 @@ PyTorch Linear和使用已有worker链接的cuBLAS库、修复前参数的FP32_P
 /venv/fastllm-reference-cu126/bin/python3 test/distributed/probe_qwen_moe_attention_precision.py \
   --diagnostic test/distributed/results/20261115T011823Z_moe_precision_49509d28 \
   --model /home/models/Qwen1.5-MoE-A2.7B-Chat \
-  --worker build-attention-ep-cu126/fastllm_tp_worker
+  --worker build-attention-ep-cu126/weaveinfer_tp_worker
 ```
 
 默认检查第6、9、16、18、22、23层，可用`--layers`指定唯一层号。脚本限定已记录的
@@ -639,7 +639,7 @@ EP1/2/4、Eager/Graph、Prefix开关和完整logits。CPU检查用独立PyTorch 
 /venv/fastllm-reference-cu126/bin/python3 test/distributed/probe_qwen_moe_attention_precision.py \
   --diagnostic test/distributed/results/20261115T032151Z_moe_precision_6950e33c \
   --model /home/models/Qwen1.5-MoE-A2.7B-Chat \
-  --worker build-attention-ep-cu126/fastllm_tp_worker \
+  --worker build-attention-ep-cu126/weaveinfer_tp_worker \
   --layers 4 7 13 --router-replay
 ```
 
@@ -679,7 +679,7 @@ PyTorch 2.7.1的[带bias Linear实现](https://github.com/pytorch/pytorch/blob/v
 /venv/fastllm-reference-cu126/bin/python3 test/distributed/probe_qwen_moe_attention_precision.py \
   --diagnostic test/distributed/results/20261115T032151Z_moe_precision_6950e33c \
   --model /home/models/Qwen1.5-MoE-A2.7B-Chat \
-  --worker build-attention-ep-cu126/fastllm_tp_worker \
+  --worker build-attention-ep-cu126/weaveinfer_tp_worker \
   --layers 13 4 7 --router-replay --qkv-report \
   --modes hf_replay fused_qkv torch_merged_qkv separate_fused_qkv fp32_qkv lt_separate_qkv lt_qkv
 ```
@@ -905,12 +905,13 @@ bash test/distributed/run_attention_ep_v100.sh reproduce f16_bias_ep4_graph1_pre
 ## 正式运行示例
 
 ```bash
-export PYTHONPATH=/home/project/vllm_fastllm/tools
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
+export PYTHONPATH="$PWD/tools"
 /venv/main/bin/python3 -m fastllm_pytools.cli run \
   /home/models/Qwen1.5-MoE-A2.7B-Chat \
   --tp-backend process --dp 1 --tp 1 --attention-dp 4 --ep 4 \
-  --tp-binary build-attention-ep-cu126/fastllm_moe_generate \
-  --tp-worker build-attention-ep-cu126/fastllm_tp_worker \
+  --tp-binary build-attention-ep-cu126/weaveinfer_moe_generate \
+  --tp-worker build-attention-ep-cu126/weaveinfer_tp_worker \
   --cuda-graph --prefix-cache true --dp-routing prefix \
   --tp-timeout 1800 --prompt '请用一句话介绍北京。' --max-new-tokens 32
 ```
@@ -932,7 +933,7 @@ HTTP 将 `run` 改为 `serve`，去掉 `--prompt`、`--max-new-tokens`，添加
 (
 set -eo pipefail
 source /workspace/fastllm-v100-setup/env.sh
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 bash test/distributed/run_attention_ep_acceptance_v100.sh
 )

@@ -49,7 +49,7 @@ Python在加载模型前调用`llm.set_linear_backend("machete")`。
 
 ```bash
 python3 test/machete/operator_compare.py \
-  --executable ./build-fastllm/macheteLinearTest \
+  --executable ./build-weaveinfer/macheteLinearTest \
   --result-dir /tmp/machete-operators-$(date -u +%Y%m%dT%H%M%SZ) \
   --batch-sizes 1,7,8,9,16,17,32,64 \
   --n 256 --k 256 --repeats 5 --iterations 100

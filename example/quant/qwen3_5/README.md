@@ -29,7 +29,7 @@ cmake -S . -B build-sm120 \
   -DUSE_CUDA=ON \
   -DCUDA_ARCH=120 \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build build-sm120 --target fastllm_tools -j 16
+cmake --build build-sm120 --target weaveinfer_tools -j 16
 ```
 
 单卡贪心解码推荐 `--mtp 5`。它对应 1 个当前 token 加 5 个草稿 token，恰好位于当前 6-token 小序列快路径内；`--mtp 6` 会越过该边界，实测反而更慢。

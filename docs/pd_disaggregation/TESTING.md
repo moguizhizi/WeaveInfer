@@ -34,8 +34,8 @@ case；不执行真实 GPU 拷贝或模型计算，不能替代第 7 步普通 D
 更新后的服务器工作区执行（不在本地代编译）：
 
 ```bash
-cd /home/project/vllm_fastllm
-cmake --build build-process-tp --target fastllm_pd_core -j 4
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
+cmake --build build-process-tp --target weaveinfer_pd_core -j 4
 FT_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so" \
   python3 test/distributed/pd/launch.py pairing
 ```

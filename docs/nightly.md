@@ -1,32 +1,13 @@
-# fastllm-nightly 使用文档
+# WeaveInfer 开发预览版
 
-`fastllm-nightly` 是 fastllm 的开发预览版本，包含最新的功能和改进，适合希望提前体验新特性的用户。
+Linux + NVIDIA GPU 环境下，在仓库根目录构建 `weaveinfer-nightly`。请使用独立虚拟环境，避免与稳定版、ROCm 版或上游包共用 `ftllm` 命令和 Python 模块。
 
-> **注意：** 目前 nightly 版本仅支持 **Linux + Nvidia GPU** 环境，暂不支持 AMD GPU、Windows 等其他平台。
-
-查看 [Nightly 更新日志](nightly_changelog.md) 了解每次更新的详细变更记录。
-
-安装 nightly 版本：
-
-```
-pip install ftllm-nightly -U
+```bash
+bash make_whl.sh --nightly
+python3 -m pip install ./build-weaveinfer-nightly/tools/dist/weaveinfer_nightly-*.whl
 ```
 
-## 与稳定版的区别
-
-`ftllm-nightly` 和 `ftllm` 的使用方式完全一致，安装后同样通过 `ftllm` 命令使用。两者不能同时安装，安装 nightly 版本前请先卸载稳定版：
-
-```
-pip uninstall ftllm
-pip install ftllm-nightly -U
-```
-
-如需切换回稳定版：
-
-```
-pip uninstall ftllm-nightly
-pip install ftllm -U
-```
+稳定版的构建方式见[线程后端安装说明](../README.md#线程后端)。[上游预览版更新日志](nightly_changelog.md)保留历史版本记录。
 
 ## 参数说明
 

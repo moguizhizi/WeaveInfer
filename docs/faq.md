@@ -98,11 +98,11 @@ cmake .. -DFASTLLM_LINKED_LIBS=stdc++fs
 
 > File "...Python\lib\ctypes\_\_init\_\_.py", line 374, in \_\_init\_\_  
 >     self._handle = _dlopen(self._name, mode)  
-> FileNotFoundError: Could not find module 'tools\fastllm_pytools\fastllm_tools.dll' (or one of its dependencies). Try using the full path with constructor syntax.
+> FileNotFoundError: Could not find module 'tools\ftllm\weaveinfer_tools.dll' (or one of its dependencies). Try using the full path with constructor syntax.
 
 **解决办法：** 非CPU编译时，部分版本的python存在这一问题。
 
-GPU编译时，根据使用的CUDA版本，将cudart cublas的相关dll文件复制到fastllm_tools同一目录下，例如：
+GPU编译时，根据使用的CUDA版本，将cudart cublas的相关dll文件复制到weaveinfer_tools同一目录下，例如：
 
 * CUDA 9.2
   * %CUDA_PATH%\bin\cublas64_92.dll
@@ -133,7 +133,7 @@ GPU编译时，根据使用的CUDA版本，将cudart cublas的相关dll文件复
 ### ftllm加载报错
 
 **现象：**
-调用ftllm时报错，显示Load fastllm failed. (或者version `GLIBCXX_3.4.32' not found)
+调用ftllm时报错，显示Load WeaveInfer failed. (或者version `GLIBCXX_3.4.32' not found)
 
 **原因：** 
 可能是GLIBC版本低于运行要求，可能发生于Ubuntu 20.04以下版本

@@ -130,7 +130,7 @@ D 端实际拉取和 P/Router 保持不变核查验收；详细目录、报告�
 
 ## 构建与打包
 
-新增独立目标 `fastllm_pd_core`，输出 `_pd_core.so`。它不链接模型/CPU 算子对象，
+新增独立目标 `weaveinfer_pd_core`，输出 `_pd_core.so`。它不链接模型/CPU 算子对象，
 可在 `USE_CUDA=OFF` 时单独用于协议与 Router 回归；此类产物调用 GPU 传输会明确拒绝。
 GPU 运行必须使用 `USE_CUDA=ON` 构建。Python 开发头文件必须与服务解释器匹配；
 CMake 至少 3.18，pybind11 头文件可来自已有子模块或所选 Python 环境。
@@ -142,9 +142,9 @@ CMake 至少 3.18，pybind11 头文件可来自已有子模块或所选 Python �
 仅在服务器执行构建，当前本地工作区未获编译授权：
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 cmake -S . -B build-process-tp -DUSE_CUDA=ON -DBUILD_PROCESS_TP=ON -DCUDA_ARCH=70 -DMAKE_WHL_X86=OFF
-cmake --build build-process-tp --target fastllm_pd_core fastllm_tp_generate fastllm_moe_generate fastllm_tp_worker -j 4
+cmake --build build-process-tp --target weaveinfer_pd_core weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_tp_worker -j 4
 ```
 
 这里 `70` 对应当前验证服务器的 V100；其他服务器沿用各自 GPU 架构配置。

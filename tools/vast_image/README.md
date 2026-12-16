@@ -21,7 +21,7 @@ Docker Desktop 的 Linux 引擎上构建。导出和构建均不编译 FastLLM�
 保持当前环境稳定，导出期间不要同时修改 Python 环境或安装系统包。
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git fetch origin
 git switch sk
 git pull --ff-only origin sk
@@ -60,7 +60,7 @@ if [ ! -s "$image_archive" ]; then
   tar -cf "${image_archive}.part" -C "$image_export" .
   mv "${image_archive}.part" "$image_archive"
 fi
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 python3 tools/vast_image/serve_archive.py "$image_archive"
 )
 ```

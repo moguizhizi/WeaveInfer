@@ -9,7 +9,7 @@ CustomAllreduce 和原生 NCCL。先建立当前实现基线，不修改通信 k
 第一步（无需 GPU、不编译）：
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 export AR_RUN="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_allreduce"
 python3 test/distributed/benchmark_allreduce.py plan --output "$AR_RUN/01-plan"
 ```

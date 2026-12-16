@@ -15,7 +15,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace {
 void CheckCuda(cudaError_t result) {
@@ -64,7 +64,7 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
     }
 
     int readerCount = 1;
-    if (const char *config = std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD")) {
+    if (const char *config = std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")) {
         std::vector<OffloadParameter> params;
         std::vector<std::string> names = plan.remoteExpertNames;
         for (const auto &t : plan.tensors) {
@@ -204,10 +204,10 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         if (paging) paging->Start();
 
         // PD 的不同服务可能在不同拓扑上启动。仅对显式点名的张量读回实际存储取证。
-        if (const char *selected = std::getenv("FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS")) {
+        if (const char *selected = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS")) {
             std::istringstream input(selected);
             // 可选的逐字节验收只消费本 rank 持有的张量，按点名顺序拼接，不含对齐填充。
-            const char *directory = std::getenv("FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR");
+            const char *directory = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_REFERENCE_DIR");
             std::ifstream reference;
             uint64_t compared = 0;
             size_t count = 0;
@@ -325,4 +325,4 @@ void Qwen3DeviceWeights::Clear() {
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

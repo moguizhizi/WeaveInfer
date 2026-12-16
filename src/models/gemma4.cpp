@@ -12,7 +12,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     Gemma4Model::Gemma4Model() {
         this->model_struct = "gemma4";
         this->model_type = "gemma4";
@@ -947,8 +947,8 @@ namespace fastllm {
                 pastValue.ToDevice(k.dataDevice);
             }
 
-            fastllm::LlamaRotatePosition2D(q, positionIds, *curSinData, *curCosData, curRotaryDim);
-            fastllm::LlamaRotatePosition2D(k, positionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(q, positionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(k, positionIds, *curSinData, *curCosData, curRotaryDim);
 
             PermuteSelf(q, {0, 2, 1, 3});
             PermuteSelf(k, {0, 2, 1, 3});
@@ -1325,8 +1325,8 @@ namespace fastllm {
         return true;
     }
 
-    int Gemma4Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Gemma4Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -1334,8 +1334,8 @@ namespace fastllm {
         return ForwardBatch(1, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, &batchLogits)[0];
     }
 
-    std::vector <int> Gemma4Model::ForwardMultimodal(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                                                     const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Gemma4Model::ForwardMultimodal(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                                                     const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                                                      const std::map <std::string, std::vector <Data*> > &multimodalInput,
                                                      const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                                                      std::vector <std::vector <float>*> *retLogits) {
@@ -1390,8 +1390,8 @@ namespace fastllm {
         return ret;
     }
 
-    std::vector <int> Gemma4Model::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Gemma4Model::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         int maxLen = inputIds.dims[1];
@@ -1493,8 +1493,8 @@ namespace fastllm {
                 pastValue.ToDevice(k.dataDevice);
             }
 
-            fastllm::LlamaRotatePosition2D(q, positionIds, *curSinData, *curCosData, curRotaryDim);
-            fastllm::LlamaRotatePosition2D(k, positionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(q, positionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(k, positionIds, *curSinData, *curCosData, curRotaryDim);
 
             PermuteSelf(q, {0, 2, 1, 3});
             PermuteSelf(k, {0, 2, 1, 3});
@@ -1811,8 +1811,8 @@ namespace fastllm {
                 }
             }
 
-            fastllm::LlamaRotatePosition2D(q, allPositionIds, *curSinData, *curCosData, curRotaryDim);
-            fastllm::LlamaRotatePosition2D(k, allPositionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(q, allPositionIds, *curSinData, *curCosData, curRotaryDim);
+            weaveinfer::LlamaRotatePosition2D(k, allPositionIds, *curSinData, *curCosData, curRotaryDim);
 
             int curEmbedDim = num_attention_heads * curHeadDim;
             Data attenOutput = Data(this->dataType);
@@ -1970,8 +1970,8 @@ namespace fastllm {
 
     void Gemma4Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

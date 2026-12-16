@@ -1,5 +1,5 @@
-#ifndef FASTLLM_ATTENTION_EXECUTOR_H
-#define FASTLLM_ATTENTION_EXECUTOR_H
+#ifndef WEAVEINFER_ATTENTION_EXECUTOR_H
+#define WEAVEINFER_ATTENTION_EXECUTOR_H
 
 #include "fastllm.h"
 
@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 
     enum class ModelKVCacheLayout {
         CONTINUOUS,
@@ -112,6 +112,6 @@ namespace fastllm {
         ModelAttentionExecutionPlan plan;
     };
 
-} // namespace fastllm
+} // namespace weaveinfer
 
 #endif

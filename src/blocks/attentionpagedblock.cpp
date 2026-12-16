@@ -9,7 +9,7 @@
 #include <cmath>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     /*
     Paged Attention Block:
     Decode 路径 (isPrefill=false):

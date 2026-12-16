@@ -1,5 +1,5 @@
-#ifndef FASTLLM_PERSISTENT_WORKER_GROUP_H
-#define FASTLLM_PERSISTENT_WORKER_GROUP_H
+#ifndef WEAVEINFER_PERSISTENT_WORKER_GROUP_H
+#define WEAVEINFER_PERSISTENT_WORKER_GROUP_H
 
 #include <condition_variable>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <thread>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     class PersistentWorkerGroup {
     public:
         PersistentWorkerGroup() = default;

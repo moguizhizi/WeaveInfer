@@ -4,14 +4,14 @@ import numpy as np
 import torch
 import binascii
 from transformers import AutoTokenizer, AutoModel
-from ftllm import torch2flm
+from weaveinfer import torch2flm
 
 def glmtofile(exportPath,
            model,
            tokenizer = None,
            dtype = "float16"):
-    if (dtype not in torch2flm.fastllm_data_type_dict):
-        print("dtype should in ", list(torch2flm.fastllm_data_type_dict.keys()))
+    if (dtype not in torch2flm.weaveinfer_data_type_dict):
+        print("dtype should in ", list(torch2flm.weaveinfer_data_type_dict.keys()))
         exit(0)
 
     dict = model.state_dict()
@@ -90,11 +90,11 @@ def glmtofile(exportPath,
         ori_data_type = 0
         ori_np_data_type = np.float32
         cur_weight_type = 0
-        if (key in weight_type_dict and weight_type_dict[key] in torch2flm.fastllm_weight_type_dict):
-            cur_weight_type = torch2flm.fastllm_weight_type_dict[weight_type_dict[key]]
+        if (key in weight_type_dict and weight_type_dict[key] in torch2flm.weaveinfer_weight_type_dict):
+            cur_weight_type = torch2flm.weaveinfer_weight_type_dict[weight_type_dict[key]]
         to_data_type = 0
         if (cur_weight_type == 1):
-            to_data_type = torch2flm.fastllm_data_type_dict[dtype]
+            to_data_type = torch2flm.weaveinfer_data_type_dict[dtype]
             if (to_data_type == 7):
                 ori_data_type = 7
                 ori_np_data_type = np.float16

@@ -19,7 +19,7 @@ import uuid
 
 import numpy as np
 
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.weight_offload import worker_environment
 from generation_alignment import compare_generation_all
 from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from run_weight_offload import ENABLE, PAGE, args_for, expected_expert_file, infer, moe_fixture
@@ -234,7 +234,7 @@ def model_case(build, out, family, case, row, state):
                backend='Qwen2 MoE CUDA Eager EP4' if len(devices) == 4 else 'Qwen2 MoE CUDA Eager single')
     args = args_for(model, row['flags'], out / family, devices)
     env = worker_environment(args)
-    config = row['config'] = json.loads(env.get('FASTLLM_WORKER_WEIGHT_OFFLOAD', '{}'))
+    config = row['config'] = json.loads(env.get('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', '{}'))
     if not baseline:
         require(config['resident'] == (case.get('k', 2) or 'auto'), config)
         if 'budget_bytes' in case:
@@ -368,7 +368,7 @@ def main():
                                    '_offload_limits_' + uuid.uuid4().hex[:8])
     out.mkdir(parents=True)
     print(out, flush=True)
-    os.environ.update(FASTLLM_PAGED_EXPERT_AUDIT='1', FASTLLM_WEIGHT_OFFLOAD_TRACE='1')
+    os.environ.update(WEAVEINFER_PAGED_EXPERT_AUDIT='1', WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1')
     build = args.build.resolve()
     meta = dict(command=shlex.join([sys.executable, *sys.argv]), git=capture(['git', 'rev-parse', 'HEAD']),
                 gpu=capture(['nvidia-smi', '--query-gpu=index,name,driver_version,memory.total', '--format=csv']),

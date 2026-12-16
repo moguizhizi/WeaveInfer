@@ -12,19 +12,19 @@ if(NOT CMAKE_CUDA_ARCHITECTURES)
     message(FATAL_ERROR "Specify CMAKE_CUDA_ARCHITECTURES explicitly (V100: 70)")
 endif()
 
-get_filename_component(FT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+get_filename_component(WEAVEINFER_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-    "${FT_ROOT}/src/distributed/process_allreduce.cu" "${FT_ROOT}/include/distributed/process_allreduce.h")
-file(SHA256 "${FT_ROOT}/src/distributed/process_allreduce.cu" AR_SOURCE_SHA)
-file(SHA256 "${FT_ROOT}/include/distributed/process_allreduce.h" AR_HEADER_SHA)
-execute_process(COMMAND git -C "${FT_ROOT}" rev-parse HEAD OUTPUT_VARIABLE AR_BUILD_GIT
+    "${WEAVEINFER_ROOT}/src/distributed/process_allreduce.cu" "${WEAVEINFER_ROOT}/include/distributed/process_allreduce.h")
+file(SHA256 "${WEAVEINFER_ROOT}/src/distributed/process_allreduce.cu" AR_SOURCE_SHA)
+file(SHA256 "${WEAVEINFER_ROOT}/include/distributed/process_allreduce.h" AR_HEADER_SHA)
+execute_process(COMMAND git -C "${WEAVEINFER_ROOT}" rev-parse HEAD OUTPUT_VARIABLE AR_BUILD_GIT
     OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE AR_GIT_RESULT)
 if(NOT AR_GIT_RESULT EQUAL 0)
     message(FATAL_ERROR "Cannot record source Git revision")
 endif()
 add_library(weaveinfer_allreduce_adapter SHARED adapter.cpp
-    "${FT_ROOT}/src/distributed/process_allreduce.cu")
-target_include_directories(weaveinfer_allreduce_adapter PRIVATE "${FT_ROOT}/include" "${NCCL_INCLUDE_DIR}")
+    "${WEAVEINFER_ROOT}/src/distributed/process_allreduce.cu")
+target_include_directories(weaveinfer_allreduce_adapter PRIVATE "${WEAVEINFER_ROOT}/include" "${NCCL_INCLUDE_DIR}")
 target_link_libraries(weaveinfer_allreduce_adapter PRIVATE CUDA::cudart "${NCCL_LIBRARY}")
 set_target_properties(weaveinfer_allreduce_adapter PROPERTIES
     CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)

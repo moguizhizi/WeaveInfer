@@ -2,12 +2,12 @@
 // Created by huangyuyang on 6/13/23.
 //
 
-#ifndef FASTLLM_DEVICE_H
-#define FASTLLM_DEVICE_H
+#ifndef WEAVEINFER_DEVICE_H
+#define WEAVEINFER_DEVICE_H
 
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     typedef std::map <std::string, Data*> DataDict;
     typedef std::map <std::string, float> FloatDict;
     typedef std::map <std::string, int> IntDict;
@@ -65,4 +65,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_DEVICE_H
+#endif //WEAVEINFER_DEVICE_H

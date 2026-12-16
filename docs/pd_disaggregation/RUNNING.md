@@ -57,7 +57,7 @@ cmake --build build-process-tp --target weaveinfer_pd_core weaveinfer_tp_generat
 构建还需要 CMake ≥ 3.18、与运行服务相同 Python 的开发头文件，以及 pybind11 头文件；
 优先使用已有子模块，也可使用所选 Python 环境中安装的 pybind11。
 `weaveinfer_pd_core` 生成 `build-process-tp/_pd_core.so`，源码入口会自动查找该产物。
-其他构建目录通过 `FT_PD_CORE_LIBRARY=/绝对路径/_pd_core.so` 指定。
+其他构建目录通过 `WEAVEINFER_PD_CORE_LIBRARY=/绝对路径/_pd_core.so` 指定。
 原生模块缺失时明确报错，不会运行旧 Python 核心实现。
 
 要求 Linux、同一主机上的 NVIDIA GPU、CUDA IPC，以及所选 GPU 对的 P2P 能力。
@@ -68,7 +68,7 @@ cmake --build build-process-tp --target weaveinfer_pd_core weaveinfer_tp_generat
 ## 启动示例
 
 以下是四卡、未量化 Qwen3 的验证部署示例，**不是已验证成功的部署结果**。
-先设置 `FT_PD_TOKEN` 环境变量；每个服务和 Router 使用同一个内部令牌。
+先设置 `WEAVEINFER_PD_TOKEN` 环境变量；每个服务和 Router 使用同一个内部令牌。
 `MODEL_PATH` 指向本地模型目录。默认模型指纹会读取配置和权重；`--pd-model-id`
 可指定可信的部署版本标识，使用该选项时部署者必须保证所有服务权重一致。
 
@@ -78,7 +78,7 @@ export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
 export PD_RUN_DIR="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_pd_deploy_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$PD_RUN_DIR"
 
-nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
+nohup python3 -m weaveinfer.cli serve "$MODEL_PATH" \
   --tp_backend process --tp 0 --role p --instance p0 --port 8100 \
   --tp-binary "$PWD/build-process-tp/weaveinfer_tp_generate" \
   --tp-worker "$PWD/build-process-tp/weaveinfer_tp_worker" \
@@ -86,7 +86,7 @@ nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
   >"$PD_RUN_DIR/p0.stdout.log" 2>"$PD_RUN_DIR/p0.stderr.log" </dev/null &
 echo "$!" >"$PD_RUN_DIR/p0.pid"
 
-nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
+nohup python3 -m weaveinfer.cli serve "$MODEL_PATH" \
   --tp_backend process --tp 1,2 --role d --instance d0 --port 8200 \
   --tp-binary "$PWD/build-process-tp/weaveinfer_tp_generate" \
   --tp-worker "$PWD/build-process-tp/weaveinfer_tp_worker" \
@@ -94,7 +94,7 @@ nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
   >"$PD_RUN_DIR/d0.stdout.log" 2>"$PD_RUN_DIR/d0.stderr.log" </dev/null &
 echo "$!" >"$PD_RUN_DIR/d0.pid"
 
-nohup python3 -m fastllm_pytools.cli router "$MODEL_PATH" \
+nohup python3 -m weaveinfer.cli router "$MODEL_PATH" \
   --prefill http://127.0.0.1:8100 --decode http://127.0.0.1:8200 \
   --kv-mode pull --port 8000 \
   >"$PD_RUN_DIR/router.stdout.log" 2>"$PD_RUN_DIR/router.stderr.log" </dev/null &
@@ -132,7 +132,7 @@ P/D 服务无需重启，传输模式随交接身份指定。需要同时保留�
 
 指定标识不会切换或加载其他权重；部署者仍须保证同标识服务使用相同模型版本。
 接口校验采用 Python，正式选路及 P/D 交接采用 C++，GPU 拷贝采用 CUDA C++。
-字段检查见 [router.py:68](../../tools/fastllm_pytools/pd/router.py#L68)。
+字段检查见 [router.py:68](../../tools/weaveinfer/pd/router.py#L68)。
 
 ## 并行模式与部署矩阵
 

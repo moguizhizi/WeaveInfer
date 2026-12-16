@@ -28,7 +28,7 @@ uint64_t FastllmGetNcclGeneration();
 // and can also be used by graph-safe peer signaling with NCCL collectives.
 bool FastllmCudaPeerAccessInit(const std::vector<int>& devices);
 // Graph-safe small-tensor all-reduce backed by direct peer reads and a GPU-side
-// barrier. With FASTLLM_CUDA_CUSTOM_ALLREDUCE unset or set to "auto", it is
+// barrier. With WEAVEINFER_CUDA_CUSTOM_ALLREDUCE unset or set to "auto", it is
 // correctness-tested and benchmarked against NCCL on the active eager or CUDA
 // Graph path. FP16/BF16/FP32 and small/large messages are selected independently
 // for supported 2/4/6/8-GPU groups. Set the variable to 1 to
@@ -87,29 +87,29 @@ void BalanceMultiCudaDivisionSchemeByLayer(const std::string &weightName,
 void BalanceMultiCudaPairedHalfDivisionSchemeSizesByLayer(const std::string &weightName,
     const std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme,
     int mid, bool explicitDeviceRatios = false);
-bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias, 
+bool SplitMultiCudaWeight(weaveinfer::Data &weight, weaveinfer::Data &bias,
     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
     bool explicitDeviceRatios = false, bool directLocalMemory = false);
-bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme); // 1维的多卡切分
-bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &multiCudaCurrentDevices, int targetDevice);
-void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool copyData);
-void PrepareMultiCudaReplicatedData(fastllm::Data &data, std::vector <int> devices, bool copyData);
-void PrepareMultiCudaShardedData(fastllm::Data &data, std::vector <int> devices,
+bool SplitMultiCudaWeight1D(weaveinfer::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme); // 1维的多卡切分
+bool PlaceMultiCudaWeightOnDevice(weaveinfer::Data &weight, std::vector <int> &multiCudaCurrentDevices, int targetDevice);
+void CopyToMultiDevices(weaveinfer::Data &data, std::vector <int> devices, bool copyData);
+void PrepareMultiCudaReplicatedData(weaveinfer::Data &data, std::vector <int> devices, bool copyData);
+void PrepareMultiCudaShardedData(weaveinfer::Data &data, std::vector <int> devices,
     const std::vector <int> &globalDims, int axis, DivisionScheme divisionScheme);
-DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios);
-DivisionScheme BuildMultiCudaColumnSplitScheme(fastllm::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios);
+DivisionScheme BuildMultiCudaRowSplitScheme(weaveinfer::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios);
+DivisionScheme BuildMultiCudaColumnSplitScheme(weaveinfer::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios);
 
 void FastllmMultiCudaSetDevice(std::vector <int> ids);
 void FastllmMultiCudaSetDeviceRatio(std::map <int, int> &deviceRatio);
 
-bool FastllmMultiCudaHalfMatMul(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
-bool FastllmMultiCudaMatMul(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k);
+bool FastllmMultiCudaHalfMatMul(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k);
+bool FastllmMultiCudaMatMul(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k);
 
 #ifdef  __cplusplus
 }
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     // Retire EP caches keyed by a routed-expert Data object before the object's
     // address can be reused by a subsequently loaded model.
     void MultiCudaReleaseMoeWeightCaches(const Data *layerKey);

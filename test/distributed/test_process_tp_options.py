@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 class ProcessTPOptionsTest(unittest.TestCase):

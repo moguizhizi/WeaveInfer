@@ -30,7 +30,7 @@
 #include "models/qwen3_cuda_common.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -78,7 +78,7 @@ namespace fastllm {
     }
 
     static bool HyV3DisableFusedMoe() {
-        const char *env = std::getenv("FASTLLM_DISABLE_FUSED_MOE");
+        const char *env = std::getenv("WEAVEINFER_DISABLE_FUSED_MOE");
         return env != nullptr && HyV3IsTrueString(env);
     }
 
@@ -506,7 +506,7 @@ namespace fastllm {
         }
 
         static bool HyV3UseCudappSerialDeviceMap() {
-            const char *env = std::getenv("FASTLLM_CUDAPP_SERIAL");
+            const char *env = std::getenv("WEAVEINFER_CUDAPP_SERIAL");
             return env != nullptr && HyV3IsTrueString(env);
         }
 
@@ -576,7 +576,7 @@ namespace fastllm {
                                                  std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env != nullptr) {
                 ParseHyV3GPUForwardSpec(env, devices, ratios);
             }
@@ -963,7 +963,7 @@ namespace fastllm {
         }
 
         static bool HyV3CudaGraphEnabled() {
-            return GetFastllmEnv().cudaGraph;
+            return GetWeaveInferEnv().cudaGraph;
         }
 
         static bool HyV3NeedRepeatPenalty(const GenerationConfig &config) {
@@ -2072,7 +2072,7 @@ namespace fastllm {
 
     void HyV3Model::OnAutoWarmupFinished() {
 #ifdef USE_CUDA
-        if (GetFastllmEnv().cudaGraph) {
+        if (GetWeaveInferEnv().cudaGraph) {
             if (threadTpWorkerGroup.HasWorkers()) {
                 threadTpWorkerGroup.Stop();
             }
@@ -2133,7 +2133,7 @@ namespace fastllm {
 
     void HyV3Model::PreCaptureCudaGraphAfterWarmup() {
 #ifdef USE_CUDA
-        if (!GetFastllmEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
+        if (!GetWeaveInferEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
             return;
         }
         std::vector<int> devices;
@@ -3088,8 +3088,8 @@ namespace fastllm {
         moeWeightsPrepared = true;
     }
 
-    int HyV3Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int HyV3Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -4950,8 +4950,8 @@ namespace fastllm {
 
     void HyV3Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

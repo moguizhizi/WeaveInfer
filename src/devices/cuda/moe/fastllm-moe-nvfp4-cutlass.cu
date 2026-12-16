@@ -76,7 +76,7 @@ QuantizeExpertRows(const T *input, uint8_t *output, uint8_t *outputScales,
                    const int *blockscaleOffsets, int rows, int columns,
                    int experts) {
     const int pack = blockIdx.y * blockDim.x + threadIdx.x;
-    const int packs = columns / fastllm_nvfp4::kElementsPerThread;
+    const int packs = columns / weaveinfer_nvfp4::kElementsPerThread;
     if (pack >= packs) return;
     const int roundedScaleColumns = ((columns / 16) + 3) / 4 * 4;
     const int kTiles = (columns + 63) / 64;
@@ -91,24 +91,24 @@ QuantizeExpertRows(const T *input, uint8_t *output, uint8_t *outputScales,
             else { expert = middle; break; }
         }
         const int rowInExpert = row - expertOffsets[expert];
-        const int element = pack * fastllm_nvfp4::kElementsPerThread;
-        fastllm_nvfp4::PackedVec<T> values;
+        const int element = pack * weaveinfer_nvfp4::kElementsPerThread;
+        weaveinfer_nvfp4::PackedVec<T> values;
         if constexpr (FusedSiluMul) {
-            fastllm_nvfp4::PackedVec<T> gate, up;
+            weaveinfer_nvfp4::PackedVec<T> gate, up;
             const T *rowInput = input + (size_t)row * columns * 2;
-            fastllm_nvfp4::LoadOrZero(gate, rowInput + element, true);
-            fastllm_nvfp4::LoadOrZero(up, rowInput + columns + element, true);
-            values = fastllm_nvfp4::SiluMul(gate, up);
+            weaveinfer_nvfp4::LoadOrZero(gate, rowInput + element, true);
+            weaveinfer_nvfp4::LoadOrZero(up, rowInput + columns + element, true);
+            values = weaveinfer_nvfp4::SiluMul(gate, up);
         } else {
-            fastllm_nvfp4::LoadOrZero(
+            weaveinfer_nvfp4::LoadOrZero(
                 values, input + (size_t)row * columns + element, true);
         }
         uint8_t *expertScales = outputScales +
             (size_t)blockscaleOffsets[expert] * roundedScaleColumns;
-        uint8_t *scale = fastllm_nvfp4::QuantScaleAddress(
+        uint8_t *scale = weaveinfer_nvfp4::QuantScaleAddress(
             rowInExpert, pack, kTiles, expertScales);
-        const auto packed = fastllm_nvfp4::Quantize(values, 1.0f, scale);
-        fastllm_nvfp4::StoreFp4(
+        const auto packed = weaveinfer_nvfp4::Quantize(values, 1.0f, scale);
+        weaveinfer_nvfp4::StoreFp4(
             output + (size_t)row * (columns / 2) + element / 2, packed);
     }
 }
@@ -234,7 +234,7 @@ struct MoeLayerWeightMetadata {
     std::vector<const float *> downAlphas;
 };
 
-using MoeLayerWeightKey = std::pair<const fastllm::Data *, int>;
+using MoeLayerWeightKey = std::pair<const weaveinfer::Data *, int>;
 static thread_local std::map<MoeLayerWeightKey, MoeLayerWeightMetadata>
     moeLayerWeightMetadata;
 
@@ -253,7 +253,7 @@ static thread_local std::map<MoeLayerWeightKey, MoeLayerWeightMetadata>
  * @return 成功时返回当前GPU上的整层指针表，否则返回nullptr。
  */
 static MoeLayerWeightMetadata *GetLayerWeightMetadata(
-        fastllm::Data **weights, int weightsBatch, int hidden, int inter) {
+        weaveinfer::Data **weights, int weightsBatch, int hidden, int inter) {
     const int experts = weightsBatch / 2 - 1;
     const int device = FastllmCudaGetDevice();
     if (!weights || experts <= 0 || device < 0 || !weights[2]) return nullptr;
@@ -276,8 +276,8 @@ static MoeLayerWeightMetadata *GetLayerWeightMetadata(
     metadata.downScales.resize(experts);
     metadata.downAlphas.resize(experts);
     for (int expert = 0; expert < experts; ++expert) {
-        fastllm::Data *gate = weights[2 + expert * 2];
-        fastllm::Data *down = weights[3 + expert * 2];
+        weaveinfer::Data *gate = weights[2 + expert * 2];
+        weaveinfer::Data *down = weights[3 + expert * 2];
         if (!gate || !down ||
             !FastllmCudaPrepareNvfp4W4A4Weight(
                 *gate, hidden, inter * 2, &metadata.gateWeights[expert],
@@ -348,12 +348,12 @@ static MoeScratch *GetMoeScratch(size_t routeCount, size_t gatheredBytes,
 }
 
 static bool Enabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_MOE_NVFP4_W4A4");
+    const char *value = std::getenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4");
     return value == nullptr || value[0] == '\0' || value[0] != '0';
 }
 
 static bool StrictEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT");
+    const char *value = std::getenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -406,23 +406,23 @@ static bool StrictEnabled() {
  *         决定首次回退或固定后报错。
  */
 template <typename T>
-bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2,
-         fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
+bool RunHostRoutes(const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2,
+         weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
          const int *routeRows, const float *routeScales,
          const int *routePositions, const int *expertStarts,
          const int *expertCounts, int batch, int topk, int totalTasks,
-         int hidden, int inter, fastllm::MoeGateType gateType) {
-    const fastllm::DataType dtype = std::is_same_v<T, half>
-        ? fastllm::DataType::FLOAT16 : fastllm::DataType::BFLOAT16;
+         int hidden, int inter, weaveinfer::MoeGateType gateType) {
+    const weaveinfer::DataType dtype = std::is_same_v<T, half>
+        ? weaveinfer::DataType::FLOAT16 : weaveinfer::DataType::BFLOAT16;
     const int experts = weightsBatch / 2 - 1;
     const int arch = FastllmCudaRuntimeArch();
     // 先验证架构、输入类型、路由规模和张量布局；任一条件不满足时交由
     // 外层决定是否进入Legacy，不在本函数中改变后端生命周期。
     // vLLM 的 SM120 grouped kernel 固定输出 BF16；SM100 同时支持 FP16/BF16。
-    if (input.dataType != dtype || input.dataDevice != fastllm::DataDevice::CUDA ||
-        (arch >= 120 && dtype != fastllm::DataType::BFLOAT16) ||
-        (gateType != fastllm::MoeGateSwiglu &&
-         gateType != fastllm::MoeGateGeglu) ||
+    if (input.dataType != dtype || input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        (arch >= 120 && dtype != weaveinfer::DataType::BFLOAT16) ||
+        (gateType != weaveinfer::MoeGateSwiglu &&
+         gateType != weaveinfer::MoeGateGeglu) ||
         batch <= 0 || topk <= 0 || totalTasks != batch * topk ||
         experts <= 0 || experts > 256 || hidden % 32 != 0 || inter % 32 != 0 ||
         routeRows == nullptr || routeScales == nullptr || routePositions == nullptr ||
@@ -430,10 +430,10 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
         FastllmCudaGraphIsCapturing()) return false;
 
     for (int e = 0; e < experts; ++e) {
-        fastllm::Data *gate = weights[(e + 1) * 2];
-        fastllm::Data *down = weights[(e + 1) * 2 + 1];
-        if (!gate || !down || gate->dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
-            down->dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+        weaveinfer::Data *gate = weights[(e + 1) * 2];
+        weaveinfer::Data *down = weights[(e + 1) * 2 + 1];
+        if (!gate || !down || gate->dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
+            down->dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
             gate->blockM != 16 || down->blockM != 16 ||
             gate->dims != std::vector<int>({inter * 2, hidden}) ||
             down->dims != std::vector<int>({hidden, inter})) return false;
@@ -441,19 +441,19 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
 
     // 为两次grouped GEMM准备正式推理使用的中间张量：w1保存gate/up，
     // w2保存down结果；output保持与输入相同的batch/token布局。
-    w1.dataDevice = fastllm::DataDevice::CUDA;
+    w1.dataDevice = weaveinfer::DataDevice::CUDA;
     w1.dataDeviceIds = input.dataDeviceIds;
     w1.dataType = dtype;
     w1.UpdateUnitSize();
     w1.Resize({totalTasks, inter * 2});
     w1.Allocate(false);
-    w2.dataDevice = fastllm::DataDevice::CUDA;
+    w2.dataDevice = weaveinfer::DataDevice::CUDA;
     w2.dataDeviceIds = input.dataDeviceIds;
     w2.dataType = dtype;
     w2.UpdateUnitSize();
     w2.Resize({totalTasks, hidden});
     w2.Allocate(false);
-    output.dataDevice = fastllm::DataDevice::CUDA;
+    output.dataDevice = weaveinfer::DataDevice::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
     output.dataType = dtype;
     output.UpdateUnitSize();
@@ -481,7 +481,7 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
         totalTasks, (size_t)totalTasks * hidden * sizeof(T),
         (size_t)totalTasks * hidden / 2, gateScaleBytes,
         (size_t)totalTasks * inter / 2, downScaleBytes,
-        gateType == fastllm::MoeGateGeglu
+        gateType == weaveinfer::MoeGateGeglu
             ? (size_t)totalTasks * inter * sizeof(T) : sizeof(T), experts);
     if (scratch == nullptr) return false;
 
@@ -523,7 +523,7 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
         uint8_t *quantScales = scratch->gateScales + gateScaleOffsets[i];
         const uint8_t *weight = nullptr, *weightScales = nullptr;
         const float *weightAlpha = nullptr;
-        fastllm::Data &gate = *weights[(e + 1) * 2];
+        weaveinfer::Data &gate = *weights[(e + 1) * 2];
         ok = FastllmCudaNvfp4QuantizeActivation(
                  reinterpret_cast<T *>(scratch->gathered) + (size_t)start * hidden,
                  dtype, quantValues, quantScales, count, hidden, 1.0f, (void *)stream) &&
@@ -556,10 +556,10 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
         uint8_t *quantScales = scratch->downScales + downScaleOffsets[i];
         const uint8_t *weight = nullptr, *weightScales = nullptr;
         const float *weightAlpha = nullptr;
-        fastllm::Data &down = *weights[(e + 1) * 2 + 1];
+        weaveinfer::Data &down = *weights[(e + 1) * 2 + 1];
         const T *gateInput = static_cast<T *>(w1.cudaData) +
                              (size_t)start * inter * 2;
-        if (gateType == fastllm::MoeGateSwiglu) {
+        if (gateType == weaveinfer::MoeGateSwiglu) {
             // SwiGLU沿用vLLM对应的激活+FP4量化融合路径。
             ok = FastllmCudaSiluMulNvfp4Quantize(
                 gateInput, dtype, quantValues, quantScales,
@@ -636,41 +636,41 @@ bool RunHostRoutes(const fastllm::Data &input, fastllm::Data &w1, fastllm::Data 
  */
 template <typename T>
 bool RunDeviceRoutesSm120(
-        const fastllm::Data &input, const fastllm::Data &index,
-        const fastllm::Data &score, fastllm::Data &w1, fastllm::Data &w2,
-        fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
+        const weaveinfer::Data &input, const weaveinfer::Data &index,
+        const weaveinfer::Data &score, weaveinfer::Data &w1, weaveinfer::Data &w2,
+        weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
         int batch, int topk, int hidden, int inter,
-        fastllm::MoeGateType gateType) {
+        weaveinfer::MoeGateType gateType) {
     const int experts = weightsBatch / 2 - 1;
     const int totalTasks = batch * topk;
     if (!std::is_same_v<T, __nv_bfloat16> ||
-        (gateType != fastllm::MoeGateSwiglu &&
-         gateType != fastllm::MoeGateGeglu) ||
+        (gateType != weaveinfer::MoeGateSwiglu &&
+         gateType != weaveinfer::MoeGateGeglu) ||
         FastllmCudaRuntimeArch() < 120 || FastllmCudaRuntimeArch() >= 130 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::BFLOAT16 ||
-        index.dataDevice != fastllm::DataDevice::CUDA ||
-        index.dataType != fastllm::DataType::INT32 ||
-        score.dataDevice != fastllm::DataDevice::CUDA ||
-        score.dataType != fastllm::DataType::FLOAT32 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        index.dataDevice != weaveinfer::DataDevice::CUDA ||
+        index.dataType != weaveinfer::DataType::INT32 ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA ||
+        score.dataType != weaveinfer::DataType::FLOAT32 ||
         batch <= 0 || topk <= 0 || experts <= 0 || experts > 256 ||
         totalTasks <= 0 || hidden % 32 != 0 || inter % 32 != 0) return false;
 
-    w1.dataDevice = fastllm::DataDevice::CUDA;
+    w1.dataDevice = weaveinfer::DataDevice::CUDA;
     w1.dataDeviceIds = input.dataDeviceIds;
-    w1.dataType = fastllm::DataType::BFLOAT16;
+    w1.dataType = weaveinfer::DataType::BFLOAT16;
     w1.UpdateUnitSize();
     w1.Resize({totalTasks, inter * 2});
     w1.Allocate(false);
-    w2.dataDevice = fastllm::DataDevice::CUDA;
+    w2.dataDevice = weaveinfer::DataDevice::CUDA;
     w2.dataDeviceIds = input.dataDeviceIds;
-    w2.dataType = fastllm::DataType::BFLOAT16;
+    w2.dataType = weaveinfer::DataType::BFLOAT16;
     w2.UpdateUnitSize();
     w2.Resize({totalTasks, hidden});
     w2.Allocate(false);
-    output.dataDevice = fastllm::DataDevice::CUDA;
+    output.dataDevice = weaveinfer::DataDevice::CUDA;
     output.dataDeviceIds = input.dataDeviceIds;
-    output.dataType = fastllm::DataType::BFLOAT16;
+    output.dataType = weaveinfer::DataType::BFLOAT16;
     output.UpdateUnitSize();
     output.Resize(input.dims);
     output.Allocate(false);
@@ -686,7 +686,7 @@ bool RunDeviceRoutesSm120(
         totalTasks, (size_t)totalTasks * hidden * sizeof(T),
         (size_t)totalTasks * hidden / 2, gateScaleBytes,
         (size_t)totalTasks * inter / 2, downScaleBytes,
-        gateType == fastllm::MoeGateGeglu
+        gateType == weaveinfer::MoeGateGeglu
             ? (size_t)totalTasks * inter * sizeof(T) : sizeof(T), experts);
     if (scratch == nullptr) return false;
 
@@ -723,7 +723,7 @@ bool RunDeviceRoutesSm120(
         ? GetLayerWeightMetadata(weights, weightsBatch, hidden, inter) : nullptr;
     ok = ok && weightMetadata != nullptr;
 
-    const int gatePacks = hidden / fastllm_nvfp4::kElementsPerThread;
+    const int gatePacks = hidden / weaveinfer_nvfp4::kElementsPerThread;
     if (ok) {
         const int quantThreads = std::min(512, gatePacks);
         QuantizeExpertRows<T, false>
@@ -741,17 +741,17 @@ bool RunDeviceRoutesSm120(
                  weightMetadata->gateScales.data(),
                  weightMetadata->gateAlphas.data(),
                  scratch->expertOffsets, scratch->blockscaleOffsets,
-                 experts, inter * 2, hidden, fastllm::DataType::BFLOAT16,
+                 experts, inter * 2, hidden, weaveinfer::DataType::BFLOAT16,
                  (void *)stream);
     }
 
-    const int downPacks = inter / fastllm_nvfp4::kElementsPerThread;
+    const int downPacks = inter / weaveinfer_nvfp4::kElementsPerThread;
     if (ok) {
         const int quantThreads = std::min(512, downPacks);
         const dim3 quantGrid(
             std::min(totalTasks, 128),
             (downPacks + quantThreads - 1) / quantThreads);
-        if (gateType == fastllm::MoeGateSwiglu) {
+        if (gateType == weaveinfer::MoeGateSwiglu) {
             QuantizeExpertRows<T, true><<<quantGrid, quantThreads, 0, stream>>>(
                 static_cast<const T *>(w1.cudaData), scratch->downValues,
                 scratch->downScales, scratch->expertOffsets,
@@ -774,7 +774,7 @@ bool RunDeviceRoutesSm120(
                  weightMetadata->downScales.data(),
                  weightMetadata->downAlphas.data(),
                  scratch->expertOffsets, scratch->blockscaleOffsets,
-                 experts, hidden, inter, fastllm::DataType::BFLOAT16,
+                 experts, hidden, inter, weaveinfer::DataType::BFLOAT16,
                  (void *)stream);
     }
     if (ok) {
@@ -790,12 +790,12 @@ bool RunDeviceRoutesSm120(
 }
 
 static bool TraceEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_TRACE");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_TRACE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 /** 返回代表本层routed experts后端生命周期的首个gate/up权重。 */
-static fastllm::Data *BackendAnchor(fastllm::Data **weights, int weightsBatch) {
+static weaveinfer::Data *BackendAnchor(weaveinfer::Data **weights, int weightsBatch) {
     return weights != nullptr && weightsBatch >= 4 ? weights[2] : nullptr;
 }
 
@@ -812,15 +812,15 @@ static fastllm::Data *BackendAnchor(fastllm::Data **weights, int weightsBatch) {
  * @param device       当前CUDA设备号。
  * @return true表示全部routed权重都具备CUTLASS表示。
  */
-static bool PrepareRoutedWeights(fastllm::Data **weights, int weightsBatch,
+static bool PrepareRoutedWeights(weaveinfer::Data **weights, int weightsBatch,
                                  int device) {
     for (int i = 2; i < weightsBatch; ++i) {
-        fastllm::Data *weight = weights[i];
+        weaveinfer::Data *weight = weights[i];
         const FastllmCudaNvfp4BackendState state = weight == nullptr
             ? FastllmCudaNvfp4BackendState::Rejected
             : FastllmCudaGetNvfp4W4A4BackendState(*weight, device);
         if (weight == nullptr ||
-            weight->dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+            weight->dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
             weight->dims.size() != 2 ||
             (state != FastllmCudaNvfp4BackendState::Uninitialized &&
              state != FastllmCudaNvfp4BackendState::Prepared &&
@@ -853,12 +853,12 @@ static bool PrepareRoutedWeights(fastllm::Data **weights, int weightsBatch,
  * @param weightsBatch 权重指针数量。
  * @param device       当前CUDA设备号。
  */
-static void CommitRoutedWeights(fastllm::Data **weights, int weightsBatch,
+static void CommitRoutedWeights(weaveinfer::Data **weights, int weightsBatch,
                                 int device) {
     for (int i = 2; i < weightsBatch; ++i) {
-        fastllm::Data *weight = weights[i];
+        weaveinfer::Data *weight = weights[i];
         if (weight != nullptr &&
-            weight->dataType == fastllm::DataType::NVFP4_BLOCK_16) {
+            weight->dataType == weaveinfer::DataType::NVFP4_BLOCK_16) {
             FastllmCudaSetNvfp4W4A4BackendState(
                 *weight, device, FastllmCudaNvfp4BackendState::CutlassW4A4);
         }
@@ -878,22 +878,22 @@ static void CommitRoutedWeights(fastllm::Data **weights, int weightsBatch,
  * @param device       当前CUDA设备号。
  * @return true表示全部原始CUDA权重恢复成功并已固定为Rejected。
  */
-static bool RejectRoutedWeights(fastllm::Data **weights, int weightsBatch,
+static bool RejectRoutedWeights(weaveinfer::Data **weights, int weightsBatch,
                                 int device) {
     // 第一阶段只清cache，不立即恢复，先降低整层回退时的显存峰值。
     for (int i = 2; i < weightsBatch; ++i) {
-        fastllm::Data *weight = weights[i];
+        weaveinfer::Data *weight = weights[i];
         if (weight != nullptr &&
-            weight->dataType == fastllm::DataType::NVFP4_BLOCK_16) {
+            weight->dataType == weaveinfer::DataType::NVFP4_BLOCK_16) {
             FastllmCudaReleaseNvfp4W4A4CacheForDevice(weight, device);
         }
     }
 
     // 第二阶段恢复Legacy需要的原始设备表示。
     for (int i = 2; i < weightsBatch; ++i) {
-        fastllm::Data *weight = weights[i];
+        weaveinfer::Data *weight = weights[i];
         if (weight != nullptr &&
-            weight->dataType == fastllm::DataType::NVFP4_BLOCK_16 &&
+            weight->dataType == weaveinfer::DataType::NVFP4_BLOCK_16 &&
             weight->cudaData == nullptr &&
             !weight->RestoreCudaDataForRepackedWeight(device)) {
             return false;
@@ -902,9 +902,9 @@ static bool RejectRoutedWeights(fastllm::Data **weights, int weightsBatch,
 
     // 资源全部就绪后再提交状态，正式推理不再重复尝试grouped CUTLASS。
     for (int i = 2; i < weightsBatch; ++i) {
-        fastllm::Data *weight = weights[i];
+        weaveinfer::Data *weight = weights[i];
         if (weight != nullptr &&
-            weight->dataType == fastllm::DataType::NVFP4_BLOCK_16) {
+            weight->dataType == weaveinfer::DataType::NVFP4_BLOCK_16) {
             FastllmCudaSetNvfp4W4A4BackendState(
                 *weight, device, FastllmCudaNvfp4BackendState::Rejected);
         }
@@ -952,17 +952,17 @@ static bool RejectRoutedWeights(fastllm::Data **weights, int weightsBatch,
  * @param gateType         门控激活类型，当前支持MoeGateSwiglu和
  *                        MoeGateGeglu。
  * @return true表示两次grouped W4A4 GEMM和路由归并均成功；false表示条件
- *         不满足或执行失败，具体路径可通过FASTLLM_CUDA_NVFP4_TRACE查看。
+ *         不满足或执行失败，具体路径可通过WEAVEINFER_CUDA_NVFP4_TRACE查看。
  */
 bool FastllmCudaMergeMoeNvfp4W4A4Grouped(
-        const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &w2,
-        fastllm::Data &output, fastllm::Data **weights, int weightsBatch,
-        const fastllm::Data &index, const fastllm::Data &score,
+        const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &w2,
+        weaveinfer::Data &output, weaveinfer::Data **weights, int weightsBatch,
+        const weaveinfer::Data &index, const weaveinfer::Data &score,
         int batch, int topk, int hidden, int inter,
-        fastllm::MoeGateType gateType) {
+        weaveinfer::MoeGateType gateType) {
     const int arch = FastllmCudaRuntimeArch();
     const int device = FastllmCudaGetDevice();
-    fastllm::Data *anchor = BackendAnchor(weights, weightsBatch);
+    weaveinfer::Data *anchor = BackendAnchor(weights, weightsBatch);
     if (device < 0 || anchor == nullptr) return false;
 
     const FastllmCudaNvfp4BackendState state =
@@ -998,7 +998,7 @@ bool FastllmCudaMergeMoeNvfp4W4A4Grouped(
 
     // 首次选择时必须先验证整层所有routed权重，而不是只检查本批活跃expert。
     bool ok = !selecting || PrepareRoutedWeights(weights, weightsBatch, device);
-    if (ok && arch >= 120 && input.dataType == fastllm::DataType::BFLOAT16) {
+    if (ok && arch >= 120 && input.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = RunDeviceRoutesSm120<__nv_bfloat16>(
             input, index, score, w1, w2, output, weights, weightsBatch,
             batch, topk, hidden, inter, gateType);
@@ -1007,10 +1007,10 @@ bool FastllmCudaMergeMoeNvfp4W4A4Grouped(
         const int totalTasks = batch * topk;
         std::vector<int32_t> hostIndex(totalTasks);
         std::vector<float> hostScore(totalTasks);
-        ok = index.dataDevice == fastllm::DataDevice::CUDA &&
-             index.dataType == fastllm::DataType::INT32 &&
-             score.dataDevice == fastllm::DataDevice::CUDA &&
-             score.dataType == fastllm::DataType::FLOAT32 &&
+        ok = index.dataDevice == weaveinfer::DataDevice::CUDA &&
+             index.dataType == weaveinfer::DataType::INT32 &&
+             score.dataDevice == weaveinfer::DataDevice::CUDA &&
+             score.dataType == weaveinfer::DataType::FLOAT32 &&
              cudaMemcpyAsync(hostIndex.data(), index.cudaData,
                              sizeof(int32_t) * (size_t)totalTasks,
                              cudaMemcpyDeviceToHost, cudaStreamPerThread) == cudaSuccess &&
@@ -1038,12 +1038,12 @@ bool FastllmCudaMergeMoeNvfp4W4A4Grouped(
             scales[position] = hostScore[route];
             positions[route] = position;
         }
-        if (ok && input.dataType == fastllm::DataType::FLOAT16)
+        if (ok && input.dataType == weaveinfer::DataType::FLOAT16)
             ok = RunHostRoutes<half>(
                 input, w1, w2, output, weights, weightsBatch,
                 rows.data(), scales.data(), positions.data(), starts.data(),
                 counts.data(), batch, topk, totalTasks, hidden, inter, gateType);
-        else if (ok && input.dataType == fastllm::DataType::BFLOAT16)
+        else if (ok && input.dataType == weaveinfer::DataType::BFLOAT16)
             ok = RunHostRoutes<__nv_bfloat16>(
                 input, w1, w2, output, weights, weightsBatch,
                 rows.data(), scales.data(), positions.data(), starts.data(),

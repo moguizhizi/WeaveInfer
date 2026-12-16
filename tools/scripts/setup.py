@@ -37,7 +37,7 @@ def load_package_info_from_metadata():
 
 
 def resolve_package_info():
-    if os.environ.get("FASTLLM_NIGHTLY", "0") == "1":
+    if os.environ.get("WEAVEINFER_NIGHTLY", "0") == "1":
         return PACKAGE_INFO["nightly"]
     metadata_package_info = load_package_info_from_metadata()
     if metadata_package_info is not None:
@@ -58,16 +58,16 @@ setup (
     url = "https://github.com/moguizhizi/WeaveInfer",
     entry_points = {
         'console_scripts' : [
-            'ftllm=ftllm.cli:main'
+            'weaveinfer=weaveinfer.cli:main'
         ]
     },
-    packages = ['ftllm', 'ftllm.openai_server', 'ftllm.openai_server.protocal',
-                'ftllm.openai_server.tool_parsers', 'ftllm.pd'],
+    packages = ['weaveinfer', 'weaveinfer.openai_server', 'weaveinfer.openai_server.protocal',
+                'weaveinfer.openai_server.tool_parsers', 'weaveinfer.pd'],
     package_data = {
-        'ftllm': ['libweaveinfer_tools*.so', 'libweaveinfer_tools.dylib', 'weaveinfer_tools.dll',
+        'weaveinfer': ['libweaveinfer_tools*.so', 'libweaveinfer_tools.dylib', 'weaveinfer_tools.dll',
                   'libnuma.so.*', 'build_info.json', 'weaveinfer_tp_worker', 'weaveinfer_tp_check',
                   'weaveinfer_tp_generate', 'weaveinfer_moe_generate'],
-        'ftllm.pd': ['_pd_core*.so'],
+        'weaveinfer.pd': ['_pd_core*.so'],
     },
     install_requires=[
         'pyreadline3',

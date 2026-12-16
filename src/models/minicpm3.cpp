@@ -16,7 +16,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     
     MiniCpm3Model::MiniCpm3Model() {
         this->model_type = "minicpm3";
@@ -89,8 +89,8 @@ namespace fastllm {
                 true, false, false, false};
     }
 
-    int MiniCpm3Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int MiniCpm3Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -98,8 +98,8 @@ namespace fastllm {
         return ForwardBatch(1, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, &batchLogits)[0];
     }
 
-    std::vector <int> MiniCpm3Model::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> MiniCpm3Model::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
 
@@ -151,8 +151,8 @@ namespace fastllm {
 
             PermuteSelf(q_rope, {0, 2, 1, 3});
             PermuteSelf(k_rope, {0, 2, 1, 3});
-            fastllm::LlamaRotatePosition2D(q_rope, positionIds, sinData, cosData, rotary_dim);
-            fastllm::LlamaRotatePosition2D(k_rope, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(q_rope, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(k_rope, positionIds, sinData, cosData, rotary_dim);
             PermuteSelf(q_rope, {0, 2, 1, 3});
             PermuteSelf(k_rope, {0, 2, 1, 3});
             Cat(q_nope, q_rope, -1, query_states);
@@ -352,8 +352,8 @@ namespace fastllm {
 
                 PermuteSelf(q_rope, {0, 2, 1, 3});
                 PermuteSelf(k_rope, {0, 2, 1, 3});
-                fastllm::LlamaRotatePosition2D(q_rope, *positionIds[b], sinData, cosData, rotary_dim);
-                fastllm::LlamaRotatePosition2D(k_rope, *positionIds[b], sinData, cosData, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(q_rope, *positionIds[b], sinData, cosData, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(k_rope, *positionIds[b], sinData, cosData, rotary_dim);
                 PermuteSelf(q_rope, {0, 2, 1, 3});
                 PermuteSelf(k_rope, {0, 2, 1, 3});
                 Cat(q_nope, q_rope, -1, query_states);

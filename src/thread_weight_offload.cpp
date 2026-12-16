@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace fastllm {
+namespace weaveinfer {
 
 ThreadWeightOffload::ThreadWeightOffload(WeightMap &weights, const std::string &config, int device)
     : device(device) {
@@ -86,7 +86,7 @@ ThreadWeightOffload::Forward::Forward(ThreadWeightOffload *owner, int batch, int
     if (error != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(error));
     active = true;
-    const char *trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE");
+    const char *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
     if (trace && std::strcmp(trace, "1") == 0)
         std::fprintf(stderr, "[weight-forward] batch=%d tokens=%d\n", batch, tokens);
 }
@@ -123,4 +123,4 @@ ThreadWeightOffload::Forward::~Forward() {
         }
     }
 }
-} // namespace fastllm
+} // namespace weaveinfer

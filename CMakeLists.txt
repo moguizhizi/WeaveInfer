@@ -207,7 +207,8 @@ message(STATUS "CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 file(GLOB GRAPH_MODEL_FILES "src/models/graph/*.cpp")
 file(GLOB BLOCK_FILES "src/blocks/*.cpp")
 file(GLOB CPU_DEVICE_FILES "src/devices/cpu/*.cpp")
-set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/executor.cpp src/template.cpp src/graph.cpp src/tokenizer.cpp
+include(cmake/WeaveInferGGUF.cmake)
+set(WEAVEINFER_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/executor.cpp src/template.cpp src/graph.cpp src/tokenizer.cpp
         src/devices/disk/diskdevice.cpp
         src/models/graphllm.cpp src/models/chatglm.cpp src/models/moss.cpp src/models/llama.cpp src/models/qwen.cpp src/models/basellm.cpp
         src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp
@@ -216,8 +217,7 @@ set(FASTLLM_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/executo
         src/models/ernie4_5.cpp src/models/pangu_moe.cpp src/models/glm4_moe.cpp src/models/glm5_moe_dsa.cpp src/models/gpt_oss.cpp
         src/models/minimax_m2.cpp src/models/qwen2.cpp src/models/qwen3_5.cpp src/models/gemma4.cpp src/models/step3p5.cpp src/models/laguna.cpp
         third_party/json11/json11.cpp
-        third_party/gguf/gguf.cpp third_party/gguf/ggml-quant.cpp third_party/gguf/ggml-iqk.cpp third_party/gguf/ggml-dequantize.cpp
-        third_party/gguf/gguf-adapter.cpp
+        ${WEAVEINFER_GGUF_SOURCES}
         ${CPU_DEVICE_FILES}
         ${BLOCK_FILES}
         ${GRAPH_MODEL_FILES})
@@ -239,7 +239,7 @@ endif()
 if (USE_SENTENCEPIECE)
     set(CMAKE_CXX_STANDARD 17)
     add_compile_definitions(USE_SENTENCEPIECE)
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} sentencepiece)
+    set(WEAVEINFER_LINKED_LIBS ${WEAVEINFER_LINKED_LIBS} sentencepiece)
 endif()
 
 if (USE_CUDA)
@@ -248,11 +248,11 @@ if (USE_CUDA)
     set_target_properties(weaveinfer_weight_offload PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_weight_offload PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     if (NOT USE_ROCM)
-        add_compile_definitions(FASTLLM_CUDA_WEIGHT_OFFLOAD)
-        list(APPEND FASTLLM_CXX_SOURCES src/thread_weight_offload.cpp)
+        add_compile_definitions(WEAVEINFER_CUDA_WEIGHT_OFFLOAD)
+        list(APPEND WEAVEINFER_CXX_SOURCES src/thread_weight_offload.cpp)
         set_property(SOURCE src/thread_weight_offload.cpp APPEND PROPERTY
             INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
-        list(APPEND FASTLLM_LINKED_LIBS weaveinfer_weight_offload)
+        list(APPEND WEAVEINFER_LINKED_LIBS weaveinfer_weight_offload)
     endif()
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fastllm_cccl.cmake")
     if (CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CUDA_FLAGS_RELEASE STREQUAL "")
@@ -269,35 +269,35 @@ if (USE_CUDA)
     # TurboMind s884 内核（third_party/turbomind）依赖这些 nvcc 特性。
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>)
-    set(FASTLLM_CUDA_ARCHITECTURES ${CUDA_ARCH})
+    set(WEAVEINFER_CUDA_ARCHITECTURES ${CUDA_ARCH})
     if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-        set(FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "")
-        foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
-            if (FASTLLM_CUDA_ARCH STREQUAL "100")
+        set(WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "")
+        foreach(WEAVEINFER_CUDA_ARCH IN LISTS WEAVEINFER_CUDA_ARCHITECTURES)
+            if (WEAVEINFER_CUDA_ARCH STREQUAL "100")
                 if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "100f")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "100f")
                 else()
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "100a")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "100a")
                 endif()
-            elseif (FASTLLM_CUDA_ARCH STREQUAL "120")
+            elseif (WEAVEINFER_CUDA_ARCH STREQUAL "120")
                 if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "120f")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "120f")
                 else()
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "120a")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "120a")
                 endif()
-            elseif (FASTLLM_CUDA_ARCH STREQUAL "121")
+            elseif (WEAVEINFER_CUDA_ARCH STREQUAL "121")
                 if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "121f")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "121f")
                 else()
-                    list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "121a")
+                    list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "121a")
                 endif()
             else()
-                list(APPEND FASTLLM_CUDA_ARCHITECTURES_NORMALIZED "${FASTLLM_CUDA_ARCH}")
+                list(APPEND WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED "${WEAVEINFER_CUDA_ARCH}")
             endif()
         endforeach()
-        set(FASTLLM_CUDA_ARCHITECTURES ${FASTLLM_CUDA_ARCHITECTURES_NORMALIZED})
+        set(WEAVEINFER_CUDA_ARCHITECTURES ${WEAVEINFER_CUDA_ARCHITECTURES_NORMALIZED})
     endif()
-    message(STATUS "Effective CUDA architectures: ${FASTLLM_CUDA_ARCHITECTURES}")
+    message(STATUS "Effective CUDA architectures: ${WEAVEINFER_CUDA_ARCHITECTURES}")
     add_compile_definitions(USE_CUDA)
     if (CUDA_NO_TENSOR_CORE)
         add_compile_definitions(CUDA_NO_TENSOR_CORE)
@@ -307,96 +307,96 @@ if (USE_CUDA)
     endif()
     include_directories(include/devices/cuda)
     include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/devices/cuda/linear/marlin_dense_fp8)
-    set(FASTLLM_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
-    set(FASTLLM_CUTLASS_FP8_ARCH_ENABLED OFF)
-    set(FASTLLM_CUTLASS_FP8_SM89_ENABLED OFF)
-    set(FASTLLM_CUTLASS_FP8_SM90_ENABLED OFF)
-    set(FASTLLM_CUTLASS_FP8_SM120_ENABLED OFF)
-    set(FASTLLM_CUTLASS_FP8_SM121_ENABLED OFF)
-    foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
-        if (FASTLLM_CUDA_ARCH STREQUAL "89")
-            set(FASTLLM_CUTLASS_FP8_SM89_ENABLED ON)
-        elseif (FASTLLM_CUDA_ARCH STREQUAL "90a" OR
-            FASTLLM_CUDA_ARCH STREQUAL "9.0a")
-            set(FASTLLM_CUTLASS_FP8_ARCH_ENABLED ON)
-            set(FASTLLM_CUTLASS_FP8_SM90_ENABLED ON)
+    set(WEAVEINFER_CUTLASS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cutlass")
+    set(WEAVEINFER_CUTLASS_FP8_ARCH_ENABLED OFF)
+    set(WEAVEINFER_CUTLASS_FP8_SM89_ENABLED OFF)
+    set(WEAVEINFER_CUTLASS_FP8_SM90_ENABLED OFF)
+    set(WEAVEINFER_CUTLASS_FP8_SM120_ENABLED OFF)
+    set(WEAVEINFER_CUTLASS_FP8_SM121_ENABLED OFF)
+    foreach(WEAVEINFER_CUDA_ARCH IN LISTS WEAVEINFER_CUDA_ARCHITECTURES)
+        if (WEAVEINFER_CUDA_ARCH STREQUAL "89")
+            set(WEAVEINFER_CUTLASS_FP8_SM89_ENABLED ON)
+        elseif (WEAVEINFER_CUDA_ARCH STREQUAL "90a" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "9.0a")
+            set(WEAVEINFER_CUTLASS_FP8_ARCH_ENABLED ON)
+            set(WEAVEINFER_CUTLASS_FP8_SM90_ENABLED ON)
         endif()
-        if (FASTLLM_CUDA_ARCH STREQUAL "120a" OR FASTLLM_CUDA_ARCH STREQUAL "120f")
-            set(FASTLLM_CUTLASS_FP8_SM120_ENABLED ON)
-        elseif (FASTLLM_CUDA_ARCH STREQUAL "121a" OR FASTLLM_CUDA_ARCH STREQUAL "121f")
-            set(FASTLLM_CUTLASS_FP8_SM121_ENABLED ON)
+        if (WEAVEINFER_CUDA_ARCH STREQUAL "120a" OR WEAVEINFER_CUDA_ARCH STREQUAL "120f")
+            set(WEAVEINFER_CUTLASS_FP8_SM120_ENABLED ON)
+        elseif (WEAVEINFER_CUDA_ARCH STREQUAL "121a" OR WEAVEINFER_CUDA_ARCH STREQUAL "121f")
+            set(WEAVEINFER_CUTLASS_FP8_SM121_ENABLED ON)
         endif()
     endforeach()
-    if (FASTLLM_CUTLASS_FP8_SM89_ENABLED AND
+    if (WEAVEINFER_CUTLASS_FP8_SM89_ENABLED AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.4)
-        set(FASTLLM_CUTLASS_FP8_ARCH_ENABLED ON)
+        set(WEAVEINFER_CUTLASS_FP8_ARCH_ENABLED ON)
     endif()
-    if ((FASTLLM_CUTLASS_FP8_SM120_ENABLED OR FASTLLM_CUTLASS_FP8_SM121_ENABLED) AND
+    if ((WEAVEINFER_CUTLASS_FP8_SM120_ENABLED OR WEAVEINFER_CUTLASS_FP8_SM121_ENABLED) AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-        set(FASTLLM_CUTLASS_FP8_ARCH_ENABLED ON)
+        set(WEAVEINFER_CUTLASS_FP8_ARCH_ENABLED ON)
     endif()
-    if (NOT FASTLLM_CUTLASS_DIR STREQUAL "" AND EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
-        FASTLLM_CUTLASS_FP8_ARCH_ENABLED)
-        message(STATUS "CUTLASS FP8 kernels: ON (${FASTLLM_CUTLASS_DIR})")
-        include_directories("${FASTLLM_CUTLASS_DIR}/include")
-        if (EXISTS "${FASTLLM_CUTLASS_DIR}/tools/util/include")
-            include_directories("${FASTLLM_CUTLASS_DIR}/tools/util/include")
+    if (NOT WEAVEINFER_CUTLASS_DIR STREQUAL "" AND EXISTS "${WEAVEINFER_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
+        WEAVEINFER_CUTLASS_FP8_ARCH_ENABLED)
+        message(STATUS "CUTLASS FP8 kernels: ON (${WEAVEINFER_CUTLASS_DIR})")
+        include_directories("${WEAVEINFER_CUTLASS_DIR}/include")
+        if (EXISTS "${WEAVEINFER_CUTLASS_DIR}/tools/util/include")
+            include_directories("${WEAVEINFER_CUTLASS_DIR}/tools/util/include")
         endif()
-        add_compile_definitions(FASTLLM_ENABLE_CUTLASS_FP8)
-        if (FASTLLM_CUTLASS_FP8_SM89_ENABLED AND
+        add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_FP8)
+        if (WEAVEINFER_CUTLASS_FP8_SM89_ENABLED AND
             CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.4)
-            add_compile_definitions(FASTLLM_CUTLASS_FP8_ENABLE_SM89)
+            add_compile_definitions(WEAVEINFER_CUTLASS_FP8_ENABLE_SM89)
         endif()
-        if (FASTLLM_CUTLASS_FP8_SM90_ENABLED)
-            add_compile_definitions(FASTLLM_CUTLASS_FP8_ENABLE_SM90)
+        if (WEAVEINFER_CUTLASS_FP8_SM90_ENABLED)
+            add_compile_definitions(WEAVEINFER_CUTLASS_FP8_ENABLE_SM90)
         endif()
-        if (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND
+        if (WEAVEINFER_CUTLASS_FP8_SM120_ENABLED AND
             CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-            add_compile_definitions(FASTLLM_CUTLASS_FP8_ENABLE_SM120)
+            add_compile_definitions(WEAVEINFER_CUTLASS_FP8_ENABLE_SM120)
         endif()
-        if (FASTLLM_CUTLASS_FP8_SM121_ENABLED AND
+        if (WEAVEINFER_CUTLASS_FP8_SM121_ENABLED AND
             CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-            add_compile_definitions(FASTLLM_CUTLASS_FP8_ENABLE_SM121)
+            add_compile_definitions(WEAVEINFER_CUTLASS_FP8_ENABLE_SM121)
         endif()
     else()
-        message(STATUS "CUTLASS FP8 kernels: OFF (${FASTLLM_CUTLASS_DIR})")
+        message(STATUS "CUTLASS FP8 kernels: OFF (${WEAVEINFER_CUTLASS_DIR})")
     endif()
 
     # Native NVFP4 W4A4 uses block-scaled Tensor Core instructions.  Keep the
     # feature tied to the exact accelerated architecture variants that CUTLASS
     # requires; a plain PTX-compatible target is not sufficient.
-    set(FASTLLM_CUTLASS_NVFP4_SM100_ENABLED OFF)
-    set(FASTLLM_CUTLASS_NVFP4_SM120_ENABLED OFF)
-    foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
-        if (FASTLLM_CUDA_ARCH STREQUAL "100a" OR
-            FASTLLM_CUDA_ARCH STREQUAL "100f" OR
-            FASTLLM_CUDA_ARCH STREQUAL "10.0a" OR
-            FASTLLM_CUDA_ARCH STREQUAL "10.0f")
-            set(FASTLLM_CUTLASS_NVFP4_SM100_ENABLED ON)
-        elseif(FASTLLM_CUDA_ARCH STREQUAL "120a" OR
-               FASTLLM_CUDA_ARCH STREQUAL "121a" OR
-               FASTLLM_CUDA_ARCH STREQUAL "120f" OR
-               FASTLLM_CUDA_ARCH STREQUAL "121f" OR
-               FASTLLM_CUDA_ARCH STREQUAL "12.0a" OR
-               FASTLLM_CUDA_ARCH STREQUAL "12.1a" OR
-               FASTLLM_CUDA_ARCH STREQUAL "12.0f" OR
-               FASTLLM_CUDA_ARCH STREQUAL "12.1f")
-            set(FASTLLM_CUTLASS_NVFP4_SM120_ENABLED ON)
+    set(WEAVEINFER_CUTLASS_NVFP4_SM100_ENABLED OFF)
+    set(WEAVEINFER_CUTLASS_NVFP4_SM120_ENABLED OFF)
+    foreach(WEAVEINFER_CUDA_ARCH IN LISTS WEAVEINFER_CUDA_ARCHITECTURES)
+        if (WEAVEINFER_CUDA_ARCH STREQUAL "100a" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "100f" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "10.0a" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "10.0f")
+            set(WEAVEINFER_CUTLASS_NVFP4_SM100_ENABLED ON)
+        elseif(WEAVEINFER_CUDA_ARCH STREQUAL "120a" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "121a" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "120f" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "121f" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "12.0a" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "12.1a" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "12.0f" OR
+               WEAVEINFER_CUDA_ARCH STREQUAL "12.1f")
+            set(WEAVEINFER_CUTLASS_NVFP4_SM120_ENABLED ON)
         endif()
     endforeach()
-    set(FASTLLM_CUTLASS_NVFP4_ENABLED OFF)
-    if (EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
+    set(WEAVEINFER_CUTLASS_NVFP4_ENABLED OFF)
+    if (EXISTS "${WEAVEINFER_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8 AND
-        (FASTLLM_CUTLASS_NVFP4_SM100_ENABLED OR FASTLLM_CUTLASS_NVFP4_SM120_ENABLED))
-        set(FASTLLM_CUTLASS_NVFP4_ENABLED ON)
-        include_directories("${FASTLLM_CUTLASS_DIR}/include")
+        (WEAVEINFER_CUTLASS_NVFP4_SM100_ENABLED OR WEAVEINFER_CUTLASS_NVFP4_SM120_ENABLED))
+        set(WEAVEINFER_CUTLASS_NVFP4_ENABLED ON)
+        include_directories("${WEAVEINFER_CUTLASS_DIR}/include")
         include_directories(src/devices/cuda/fp4)
-        add_compile_definitions(FASTLLM_ENABLE_CUTLASS_NVFP4)
-        if (FASTLLM_CUTLASS_NVFP4_SM100_ENABLED)
-            add_compile_definitions(FASTLLM_ENABLE_CUTLASS_NVFP4_SM100)
+        add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
+        if (WEAVEINFER_CUTLASS_NVFP4_SM100_ENABLED)
+            add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM100)
         endif()
-        if (FASTLLM_CUTLASS_NVFP4_SM120_ENABLED)
-            add_compile_definitions(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+        if (WEAVEINFER_CUTLASS_NVFP4_SM120_ENABLED)
+            add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
         endif()
         if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
             message(STATUS "CUTLASS NVFP4 W4A4 kernels: ON (PACK16 activation quantization)")
@@ -407,46 +407,46 @@ if (USE_CUDA)
         message(STATUS "CUTLASS NVFP4 W4A4 kernels: OFF")
     endif()
 
-    set(FASTLLM_CUTLASS_W4A8_ARCH_ENABLED OFF)
-    foreach(FASTLLM_CUDA_ARCH IN LISTS FASTLLM_CUDA_ARCHITECTURES)
-        if (FASTLLM_CUDA_ARCH STREQUAL "90a" OR
-            FASTLLM_CUDA_ARCH STREQUAL "90" OR
-            FASTLLM_CUDA_ARCH STREQUAL "9.0a")
-            set(FASTLLM_CUTLASS_W4A8_ARCH_ENABLED ON)
+    set(WEAVEINFER_CUTLASS_W4A8_ARCH_ENABLED OFF)
+    foreach(WEAVEINFER_CUDA_ARCH IN LISTS WEAVEINFER_CUDA_ARCHITECTURES)
+        if (WEAVEINFER_CUDA_ARCH STREQUAL "90a" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "90" OR
+            WEAVEINFER_CUDA_ARCH STREQUAL "9.0a")
+            set(WEAVEINFER_CUTLASS_W4A8_ARCH_ENABLED ON)
         endif()
     endforeach()
-    set(FASTLLM_CUTLASS_W4A8_ENABLED OFF)
-    if (NOT FASTLLM_CUTLASS_DIR STREQUAL "" AND
-        EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
-        FASTLLM_CUTLASS_W4A8_ARCH_ENABLED AND
+    set(WEAVEINFER_CUTLASS_W4A8_ENABLED OFF)
+    if (NOT WEAVEINFER_CUTLASS_DIR STREQUAL "" AND
+        EXISTS "${WEAVEINFER_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
+        WEAVEINFER_CUTLASS_W4A8_ARCH_ENABLED AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0)
-        set(FASTLLM_CUTLASS_W4A8_ENABLED ON)
-        include_directories("${FASTLLM_CUTLASS_DIR}/include")
-        if (EXISTS "${FASTLLM_CUTLASS_DIR}/tools/util/include")
-            include_directories("${FASTLLM_CUTLASS_DIR}/tools/util/include")
+        set(WEAVEINFER_CUTLASS_W4A8_ENABLED ON)
+        include_directories("${WEAVEINFER_CUTLASS_DIR}/include")
+        if (EXISTS "${WEAVEINFER_CUTLASS_DIR}/tools/util/include")
+            include_directories("${WEAVEINFER_CUTLASS_DIR}/tools/util/include")
         endif()
-        add_compile_definitions(FASTLLM_ENABLE_CUTLASS_W4A8)
-        message(STATUS "CUTLASS W4A8 kernels: ON (${FASTLLM_CUTLASS_DIR})")
+        add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_W4A8)
+        message(STATUS "CUTLASS W4A8 kernels: ON (${WEAVEINFER_CUTLASS_DIR})")
     else()
-        message(STATUS "CUTLASS W4A8 kernels: OFF (${FASTLLM_CUTLASS_DIR})")
+        message(STATUS "CUTLASS W4A8 kernels: OFF (${WEAVEINFER_CUTLASS_DIR})")
     endif()
 
-    set(FASTLLM_CUTLASS_W8A8_ENABLED OFF)
-    if (EXISTS "${FASTLLM_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
-        ((FASTLLM_CUTLASS_FP8_SM90_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3) OR
-         (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)))
-        set(FASTLLM_CUTLASS_W8A8_ENABLED ON)
-        add_compile_definitions(FASTLLM_ENABLE_CUTLASS_W8A8)
-        if (FASTLLM_CUTLASS_FP8_SM90_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3)
-            add_compile_definitions(FASTLLM_CUTLASS_W8A8_SM90)
+    set(WEAVEINFER_CUTLASS_W8A8_ENABLED OFF)
+    if (EXISTS "${WEAVEINFER_CUTLASS_DIR}/include/cutlass/cutlass.h" AND
+        ((WEAVEINFER_CUTLASS_FP8_SM90_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3) OR
+         (WEAVEINFER_CUTLASS_FP8_SM120_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)))
+        set(WEAVEINFER_CUTLASS_W8A8_ENABLED ON)
+        add_compile_definitions(WEAVEINFER_ENABLE_CUTLASS_W8A8)
+        if (WEAVEINFER_CUTLASS_FP8_SM90_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.3)
+            add_compile_definitions(WEAVEINFER_CUTLASS_W8A8_SM90)
         endif()
-        if (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
-            add_compile_definitions(FASTLLM_CUTLASS_W8A8_SM120)
+        if (WEAVEINFER_CUTLASS_FP8_SM120_ENABLED AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
+            add_compile_definitions(WEAVEINFER_CUTLASS_W8A8_SM120)
         endif()
     endif()
 
     #message(${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
-    set(FASTLLM_CUDA_SOURCES src/devices/cuda/cudadevice.cpp src/devices/cuda/cudadevicebatch.cpp 
+    set(WEAVEINFER_CUDA_SOURCES src/devices/cuda/cudadevice.cpp src/devices/cuda/cudadevicebatch.cpp
         src/devices/cuda/fastllm-cuda.cu 
         src/devices/cuda/fastllm-triton-cuda.cu
         src/devices/cuda/fastllm-ggml-cuda.cu
@@ -473,8 +473,8 @@ if (USE_CUDA)
         src/devices/cuda/linear/fastllm-linear-int4nozero.cu
         src/devices/cuda/models/deepseekv4-kernels.cu)
 
-    option(FASTLLM_ENABLE_MACHETE_BUILD "Build Hopper Machete W4A16/W8A16 backend" ON)
-    if(FASTLLM_ENABLE_MACHETE_BUILD AND FASTLLM_CUTLASS_W4A8_ENABLED)
+    option(WEAVEINFER_ENABLE_MACHETE_BUILD "Build Hopper Machete W4A16/W8A16 backend" ON)
+    if(WEAVEINFER_ENABLE_MACHETE_BUILD AND WEAVEINFER_CUTLASS_W4A8_ENABLED)
         # 独立目标强制90a，不能仅设置无效的逐源文件CUDA_ARCHITECTURES属性。
         add_library(weaveinfer_machete_kernels OBJECT
             src/devices/cuda/linear/machete/fastllm-machete-kernel.cu)
@@ -483,30 +483,30 @@ if (USE_CUDA)
             POSITION_INDEPENDENT_CODE ON)
         target_compile_options(weaveinfer_machete_kernels PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
-        add_compile_definitions(FASTLLM_ENABLE_MACHETE)
-        list(APPEND FASTLLM_CUDA_SOURCES $<TARGET_OBJECTS:weaveinfer_machete_kernels>)
+        add_compile_definitions(WEAVEINFER_ENABLE_MACHETE)
+        list(APPEND WEAVEINFER_CUDA_SOURCES $<TARGET_OBJECTS:weaveinfer_machete_kernels>)
         message(STATUS "Machete W4A16/W8A16: ON (sm_90a; runtime opt-in)")
     else()
         message(STATUS "Machete W4A16/W8A16: OFF")
     endif()
 
-    if(FASTLLM_CUTLASS_W4A8_ENABLED)
+    if(WEAVEINFER_CUTLASS_W4A8_ENABLED)
         include_directories(src)
-        list(APPEND FASTLLM_CUDA_SOURCES
+        list(APPEND WEAVEINFER_CUDA_SOURCES
             src/devices/cuda/linear/fastllm-linear-w4a8-cutlass.cu
             src/devices/cuda/linear/fastllm-w4a8-utils.cu
             src/devices/cuda/moe/fastllm-moe-w4a8-cutlass.cu
         )
     endif()
 
-    if(FASTLLM_CUTLASS_W8A8_ENABLED AND FASTLLM_CUTLASS_FP8_SM90_ENABLED)
-        list(APPEND FASTLLM_CUDA_SOURCES
+    if(WEAVEINFER_CUTLASS_W8A8_ENABLED AND WEAVEINFER_CUTLASS_FP8_SM90_ENABLED)
+        list(APPEND WEAVEINFER_CUDA_SOURCES
             src/devices/cuda/moe/fastllm-moe-fp8-w8a8-cutlass-sm90.cu
         )
     endif()
 
-    if(FASTLLM_CUTLASS_NVFP4_ENABLED)
-        list(APPEND FASTLLM_CUDA_SOURCES
+    if(WEAVEINFER_CUTLASS_NVFP4_ENABLED)
+        list(APPEND WEAVEINFER_CUDA_SOURCES
             src/devices/cuda/fp4/fastllm-nvfp4-quant.cu
             src/devices/cuda/linear/fastllm-linear-nvfp4-cutlass.cu
             src/devices/cuda/linear/fastllm-linear-nvfp4-cutlass-sm100.cu
@@ -521,28 +521,28 @@ if (USE_CUDA)
     # block-scaled FP8 MMA instructions.  Compile it as a separate fatbin so a
     # multi-architecture WeaveInfer build keeps the generic sparse-attention path
     # for older GPUs instead of embedding unsupported PTX in their code.
-    if (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND
+    if (WEAVEINFER_CUTLASS_FP8_SM120_ENABLED AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
         include_directories(
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/deep_gemm/include")
-        set(FASTLLM_DSV4_SPARSE_MLA_SM120_SOURCE
+        set(WEAVEINFER_DSV4_SPARSE_MLA_SM120_SOURCE
             src/devices/cuda/models/fastllm-deepseekv4-sparse-mla-sm120.cu)
-        set(FASTLLM_DSV4_MOE_DEEPGEMM_SM120_SOURCE
+        set(WEAVEINFER_DSV4_MOE_DEEPGEMM_SM120_SOURCE
             src/devices/cuda/moe/fastllm-moe-deepgemm-sm120.cu)
-        set(FASTLLM_DSV4_WOA_DEEPGEMM_SM120_SOURCE
+        set(WEAVEINFER_DSV4_WOA_DEEPGEMM_SM120_SOURCE
             src/devices/cuda/models/fastllm-deepseekv4-woa-deepgemm-sm120.cu)
-        list(APPEND FASTLLM_CUDA_SOURCES
-            ${FASTLLM_DSV4_SPARSE_MLA_SM120_SOURCE}
-            ${FASTLLM_DSV4_MOE_DEEPGEMM_SM120_SOURCE}
-            ${FASTLLM_DSV4_WOA_DEEPGEMM_SM120_SOURCE})
+        list(APPEND WEAVEINFER_CUDA_SOURCES
+            ${WEAVEINFER_DSV4_SPARSE_MLA_SM120_SOURCE}
+            ${WEAVEINFER_DSV4_MOE_DEEPGEMM_SM120_SOURCE}
+            ${WEAVEINFER_DSV4_WOA_DEEPGEMM_SM120_SOURCE})
         set_source_files_properties(
-            ${FASTLLM_DSV4_SPARSE_MLA_SM120_SOURCE}
-            ${FASTLLM_DSV4_MOE_DEEPGEMM_SM120_SOURCE}
-            ${FASTLLM_DSV4_WOA_DEEPGEMM_SM120_SOURCE}
+            ${WEAVEINFER_DSV4_SPARSE_MLA_SM120_SOURCE}
+            ${WEAVEINFER_DSV4_MOE_DEEPGEMM_SM120_SOURCE}
+            ${WEAVEINFER_DSV4_WOA_DEEPGEMM_SM120_SOURCE}
             PROPERTIES CUDA_ARCHITECTURES "120f")
-        add_compile_definitions(FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120)
-        add_compile_definitions(FASTLLM_ENABLE_DSV4_MOE_DEEPGEMM_SM120)
-        add_compile_definitions(FASTLLM_ENABLE_DSV4_WOA_DEEPGEMM_SM120)
+        add_compile_definitions(WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120)
+        add_compile_definitions(WEAVEINFER_ENABLE_DSV4_MOE_DEEPGEMM_SM120)
+        add_compile_definitions(WEAVEINFER_ENABLE_DSV4_WOA_DEEPGEMM_SM120)
         message(STATUS "DeepSeek-V4 SM120 sparse MLA kernel: ON")
         message(STATUS "DeepSeek-V4 SM120 DeepGEMM MoE kernel: ON")
         message(STATUS "DeepSeek-V4 SM120 DeepGEMM WoA kernel: ON")
@@ -559,7 +559,7 @@ if (USE_CUDA)
     # 仅在编译目标包含 sm_70 时编译；其它算力下这些 .cu 编译为占位实现（运行期不调度）。
     include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/turbomind)
     set(TURBOMIND_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/turbomind/src/turbomind)
-    set(FASTLLM_CUDA_SOURCES ${FASTLLM_CUDA_SOURCES}
+    set(WEAVEINFER_CUDA_SOURCES ${WEAVEINFER_CUDA_SOURCES}
         src/devices/cuda/awq_sm70/fastllm-awq-sm70.cu
         src/devices/cuda/awq_sm70/tm_registry_sm70.cu
         ${TURBOMIND_ROOT}/core/check.cc
@@ -601,14 +601,14 @@ if (USE_CUDA)
         PROPERTIES LANGUAGE CUDA)
 
     include_directories(include/devices/multicuda)
-    set(FASTLLM_CUDA_SOURCES ${FASTLLM_CUDA_SOURCES}
+    set(WEAVEINFER_CUDA_SOURCES ${WEAVEINFER_CUDA_SOURCES}
         src/devices/multicuda/multicudadevice.cpp
         src/devices/multicuda/fastllm-multicuda.cu
         src/devices/multicuda/fastllm-custom-allreduce.cu)
 
-    add_compile_definitions(FASTLLM_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} cublas nccl cuda)
-    set(CMAKE_CUDA_ARCHITECTURES ${FASTLLM_CUDA_ARCHITECTURES})
+    add_compile_definitions(WEAVEINFER_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    set(WEAVEINFER_LINKED_LIBS ${WEAVEINFER_LINKED_LIBS} cublas nccl cuda)
+    set(CMAKE_CUDA_ARCHITECTURES ${WEAVEINFER_CUDA_ARCHITECTURES})
 endif()
 
 if(USE_ROCM)
@@ -623,7 +623,7 @@ if(USE_ROCM)
     hipify(CUDA_SOURCE_DIR ${PROJECT_SOURCE_DIR}/src/devices/multicuda HIP_SOURCE_DIR "${PROJECT_SOURCE_DIR}/src/devices/multihip")
     include_directories(include/devices/cuda)
     include_directories(include/devices/multicuda)
-    set(FASTLLM_CUDA_SOURCES src/devices/cuda/cudadevice.cpp src/devices/cuda/cudadevicebatch.cpp 
+    set(WEAVEINFER_CUDA_SOURCES src/devices/cuda/cudadevice.cpp src/devices/cuda/cudadevicebatch.cpp
         src/devices/hip/fastllm-hip.hip src/devices/hip/fastllm-ggml-hip.hip 
         src/devices/multicuda/multicudadevice.cpp src/devices/multihip/fastllm-multihip.hip)
     add_compile_definitions(USE_ROCM)
@@ -643,7 +643,7 @@ if(USE_ROCM)
     find_package(hip REQUIRED) 
     find_package(hipblas REQUIRED)
     find_package(rocprim REQUIRED)
-    list(APPEND FASTLLM_LINKED_LIBS hip::device roc::hipblas roc::rocprim)
+    list(APPEND WEAVEINFER_LINKED_LIBS hip::device roc::hipblas roc::rocprim)
     set(CMAKE_HIP_ARCHITECTURES ${ROCM_ARCH})
     add_compile_definitions(HIPBLAS_V2)
 
@@ -665,7 +665,7 @@ if(USE_ROCM)
 endif()
 
 if (USE_IVCOREX)
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} cudart)
+    set(WEAVEINFER_LINKED_LIBS ${WEAVEINFER_LINKED_LIBS} cudart)
     set(CMAKE_CUDA_ARCHITECTURES ${IVCOREX_ARCH})
 endif()
 
@@ -676,20 +676,20 @@ if (USE_TFACC)
     #)
 
     add_compile_definitions(USE_TFACC)
-    set(FASTLLM_TFACC_SOURCES src/devices/tfacc/tfaccdevice.cpp src/devices/tfacc/fastllm-tfacc.cpp)
+    set(WEAVEINFER_TFACC_SOURCES src/devices/tfacc/tfaccdevice.cpp src/devices/tfacc/fastllm-tfacc.cpp)
     include_directories(include/devices/tfacc)
 endif()
 
 if (USE_NUMAS)
     add_compile_definitions(USE_NUMAS)
-    set(FASTLLM_CXX_SOURCES ${FASTLLM_CXX_SOURCES} src/devices/numas/numasdevice.cpp src/devices/numas/numas.cpp)
+    set(WEAVEINFER_CXX_SOURCES ${WEAVEINFER_CXX_SOURCES} src/devices/numas/numasdevice.cpp src/devices/numas/numas.cpp)
     include_directories(include/devices/numas)
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} numa)
+    set(WEAVEINFER_LINKED_LIBS ${WEAVEINFER_LINKED_LIBS} numa)
 endif()
 
 if (USE_TOPS) # For suiyuan
     add_compile_definitions(USE_TOPS)
-    set(FASTLLM_TOPS_SOURCES src/devices/tops/topsdevice.cpp)
+    set(WEAVEINFER_TOPS_SOURCES src/devices/tops/topsdevice.cpp)
     include_directories(include/devices/tops)
 
     include_directories(/usr/include/gcu/)
@@ -699,7 +699,7 @@ if (USE_TOPS) # For suiyuan
 
     link_directories(/usr/lib)
     link_directories(/opt/tops/lib)
-    set(FASTLLM_LINKED_LIBS ${FASTLLM_LINKED_LIBS} topsaten /opt/tops/lib/libtopsrt.so)
+    set(WEAVEINFER_LINKED_LIBS ${WEAVEINFER_LINKED_LIBS} topsaten /opt/tops/lib/libtopsrt.so)
     #target_link_libraries(main rtcu)
 endif()
 
@@ -713,13 +713,13 @@ if (BUILD_PROCESS_TP)
         message(FATAL_ERROR "The PD Python extension requires CMake 3.18 or newer")
     endif()
     find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
-    set(FASTLLM_PD_PYBIND_INCLUDE "${PROJECT_SOURCE_DIR}/third_party/pybind11/include")
-    if(NOT EXISTS "${FASTLLM_PD_PYBIND_INCLUDE}/pybind11/pybind11.h")
+    set(WEAVEINFER_PD_PYBIND_INCLUDE "${PROJECT_SOURCE_DIR}/third_party/pybind11/include")
+    if(NOT EXISTS "${WEAVEINFER_PD_PYBIND_INCLUDE}/pybind11/pybind11.h")
         execute_process(COMMAND ${Python3_EXECUTABLE} -c
             "import pybind11; print(pybind11.get_include())"
-            OUTPUT_VARIABLE FASTLLM_PD_PYBIND_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE
-            RESULT_VARIABLE FASTLLM_PD_PYBIND_STATUS)
-        if(NOT FASTLLM_PD_PYBIND_STATUS EQUAL 0)
+            OUTPUT_VARIABLE WEAVEINFER_PD_PYBIND_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE WEAVEINFER_PD_PYBIND_STATUS)
+        if(NOT WEAVEINFER_PD_PYBIND_STATUS EQUAL 0)
             message(FATAL_ERROR "PD requires pybind11 headers from the existing submodule or selected Python environment")
         endif()
     endif()
@@ -731,13 +731,13 @@ if (BUILD_PROCESS_TP)
         src/distributed/pd_service.cpp src/distributed/pd_service_transfer.cpp
         src/distributed/pd_service_output.cpp src/distributed/pd_router.cpp
         src/distributed/pd_pairing.cpp)
-    target_include_directories(weaveinfer_pd_core PRIVATE ${FASTLLM_PD_PYBIND_INCLUDE})
+    target_include_directories(weaveinfer_pd_core PRIVATE ${WEAVEINFER_PD_PYBIND_INCLUDE})
     target_link_libraries(weaveinfer_pd_core PRIVATE Python3::Module Threads::Threads)
     target_compile_features(weaveinfer_pd_core PRIVATE cxx_std_17)
     set_target_properties(weaveinfer_pd_core PROPERTIES PREFIX "" OUTPUT_NAME "_pd_core"
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION ftllm/pd)
+    install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
         src/distributed/qwen3_generation.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -757,18 +757,18 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_process_tp)
     if(USE_CUDA)
-        find_library(FASTLLM_PROCESS_CUDART cudart HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
-        if(NOT FASTLLM_PROCESS_CUDART)
+        find_library(WEAVEINFER_PROCESS_CUDART cudart HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
+        if(NOT WEAVEINFER_PROCESS_CUDART)
             message(FATAL_ERROR "Process TP worker requires the CUDA runtime library (cudart)")
         endif()
         set_target_properties(weaveinfer_pd_core PROPERTIES
             INSTALL_RPATH "$ORIGIN/../../nvidia/cuda_runtime/lib")
-        target_compile_definitions(weaveinfer_pd_core PRIVATE FASTLLM_PD_CUDA)
+        target_compile_definitions(weaveinfer_pd_core PRIVATE WEAVEINFER_PD_CUDA)
         target_include_directories(weaveinfer_pd_core PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_link_libraries(weaveinfer_pd_core PRIVATE ${FASTLLM_PROCESS_CUDART})
-        target_compile_definitions(weaveinfer_tp_worker PRIVATE FASTLLM_PROCESS_TP_CUDA)
+        target_link_libraries(weaveinfer_pd_core PRIVATE ${WEAVEINFER_PROCESS_CUDART})
+        target_compile_definitions(weaveinfer_tp_worker PRIVATE WEAVEINFER_PROCESS_TP_CUDA)
         target_include_directories(weaveinfer_tp_worker PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_link_libraries(weaveinfer_tp_worker PRIVATE ${FASTLLM_PROCESS_CUDART} nccl)
+        target_link_libraries(weaveinfer_tp_worker PRIVATE ${WEAVEINFER_PROCESS_CUDART} nccl)
         set_target_properties(weaveinfer_tp_worker PROPERTIES
             BUILD_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib"
             INSTALL_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib")
@@ -794,29 +794,29 @@ if (BUILD_PROCESS_TP)
         target_include_directories(weaveinfer_tp_device_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_compile_features(weaveinfer_tp_device_weights PUBLIC cxx_std_17)
-        target_link_libraries(weaveinfer_tp_device_weights PUBLIC weaveinfer_weight_offload weaveinfer_tp_weights ${FASTLLM_PROCESS_CUDART})
-        find_library(FASTLLM_PROCESS_CUBLAS cublas HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
-        find_library(FASTLLM_PROCESS_CUBLASLT cublasLt HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
-        if(NOT FASTLLM_PROCESS_CUBLAS OR NOT FASTLLM_PROCESS_CUBLASLT)
+        target_link_libraries(weaveinfer_tp_device_weights PUBLIC weaveinfer_weight_offload weaveinfer_tp_weights ${WEAVEINFER_PROCESS_CUDART})
+        find_library(WEAVEINFER_PROCESS_CUBLAS cublas HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
+        find_library(WEAVEINFER_PROCESS_CUBLASLT cublasLt HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
+        if(NOT WEAVEINFER_PROCESS_CUBLAS OR NOT WEAVEINFER_PROCESS_CUBLASLT)
             message(FATAL_ERROR "Process TP layer execution requires cuBLAS and cuBLASLt")
         endif()
         add_executable(weaveinfer_weight_slot_check EXCLUDE_FROM_ALL test/distributed/weight_slot_check.cpp)
         target_include_directories(weaveinfer_weight_slot_check PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
-            ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
+            ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
-            ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUBLASLT} nccl)
+            ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)
         target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_sm70_expert_gemm_check tools/src/sm70_expert_gemm_check.cu
             src/distributed/sm70_expert_gemm.cu third_party/json11/json11.cpp)
         target_include_directories(weaveinfer_sm70_expert_gemm_check PRIVATE
             ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${PROJECT_SOURCE_DIR}/third_party/json11)
         set_target_properties(weaveinfer_sm70_expert_gemm_check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-        target_link_libraries(weaveinfer_sm70_expert_gemm_check PRIVATE ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
+        target_link_libraries(weaveinfer_sm70_expert_gemm_check PRIVATE ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_executable(weaveinfer_tp_model_check tools/src/tp_model_check.cpp)
         target_include_directories(weaveinfer_tp_model_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
         target_link_libraries(weaveinfer_tp_model_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
@@ -836,13 +836,13 @@ if (BUILD_PROCESS_TP)
     install(TARGETS weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_generate weaveinfer_moe_generate RUNTIME DESTINATION bin)
     # 独立打包进程后端，不要求构建旧线程后端的完整共享库。
     add_custom_target(weaveinfer_process_tp_package
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
-        COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/tools/fastllm_pytools
-            ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/tools/weaveinfer
+            ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_tp_generate> $<TARGET_FILE:weaveinfer_moe_generate>
-            $<TARGET_FILE:weaveinfer_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/
+            $<TARGET_FILE:weaveinfer_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer/
         COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_pd_core>
-            ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/pd/
+            ${CMAKE_BINARY_DIR}/process-tp-python/weaveinfer/pd/
         DEPENDS weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_tp_worker weaveinfer_pd_core
         VERBATIM
         COMMENT "Stage the process TP Python package and native executables")
@@ -860,32 +860,32 @@ if (PY_API)
     find_package(Python3 REQUIRED)
 
     include_directories(third_party/pybind11/include)
-    file(GLOB FASTLLM_CXX_HEADERS include/**/*.h)
+    file(GLOB WEAVEINFER_CXX_HEADERS include/**/*.h)
     if (BUILD_PROCESS_TP AND USE_CUDA)
         # Python模块与进程worker共享同一份FT核心对象，缓存与CUDA实现只编译一次。
-        add_library(weaveinfer_process_core OBJECT ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+        add_library(weaveinfer_process_core OBJECT ${WEAVEINFER_CXX_SOURCES} ${WEAVEINFER_CUDA_SOURCES} ${WEAVEINFER_TFACC_SOURCES} ${WEAVEINFER_TOPS_SOURCES})
         set_target_properties(weaveinfer_process_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-        target_link_libraries(weaveinfer_process_core PUBLIC ${FASTLLM_LINKED_LIBS} pybind11::embed)
-        add_library(weaveinfer_python MODULE src/pybinding.cpp ${FASTLLM_CXX_HEADERS})
+        target_link_libraries(weaveinfer_process_core PUBLIC ${WEAVEINFER_LINKED_LIBS} pybind11::embed)
+        add_library(weaveinfer_python MODULE src/pybinding.cpp ${WEAVEINFER_CXX_HEADERS})
         target_link_libraries(weaveinfer_python PUBLIC weaveinfer_process_core)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_process_core)
         add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
         target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
         target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer_process_core)
     else()
-        add_library(weaveinfer_python MODULE src/pybinding.cpp ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+        add_library(weaveinfer_python MODULE src/pybinding.cpp ${WEAVEINFER_CXX_SOURCES} ${WEAVEINFER_CXX_HEADERS} ${WEAVEINFER_CUDA_SOURCES} ${WEAVEINFER_TFACC_SOURCES} ${WEAVEINFER_TOPS_SOURCES})
     endif()
-    target_link_libraries(weaveinfer_python PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
+    target_link_libraries(weaveinfer_python PUBLIC pybind11::module ${WEAVEINFER_LINKED_LIBS})
     pybind11_extension(weaveinfer_python)
-    set_target_properties(weaveinfer_python PROPERTIES OUTPUT_NAME pyfastllm)
+    set_target_properties(weaveinfer_python PROPERTIES OUTPUT_NAME pyweaveinfer)
 else()
 add_library(weaveinfer OBJECT
-            ${FASTLLM_CXX_SOURCES}
-            ${FASTLLM_CUDA_SOURCES}
-            ${FASTLLM_TFACC_SOURCES}
-            ${FASTLLM_TOPS_SOURCES}
+            ${WEAVEINFER_CXX_SOURCES}
+            ${WEAVEINFER_CUDA_SOURCES}
+            ${WEAVEINFER_TFACC_SOURCES}
+            ${WEAVEINFER_TOPS_SOURCES}
             )
-target_link_libraries(weaveinfer PUBLIC ${FASTLLM_LINKED_LIBS})
+target_link_libraries(weaveinfer PUBLIC ${WEAVEINFER_LINKED_LIBS})
 if (BUILD_PROCESS_TP AND USE_CUDA)
     target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer)
     add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
@@ -953,8 +953,8 @@ if (BUILD_CLI)
     target_link_libraries(WeaveInferStudio_cli weaveinfer)
 endif()
 
-add_library(weaveinfer_tools SHARED ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES} tools/src/pytools.cpp)
-target_link_libraries(weaveinfer_tools PUBLIC ${FASTLLM_LINKED_LIBS})
+add_library(weaveinfer_tools SHARED ${WEAVEINFER_CXX_SOURCES} ${WEAVEINFER_CUDA_SOURCES} ${WEAVEINFER_TFACC_SOURCES} ${WEAVEINFER_TOPS_SOURCES} tools/src/pytools.cpp)
+target_link_libraries(weaveinfer_tools PUBLIC ${WEAVEINFER_LINKED_LIBS})
 
 set(BUILD_INFO_USE_CUDA "false")
 set(BUILD_INFO_USE_ROCM "false")
@@ -984,7 +984,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/build_info.json"
 "{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
 
 # 直接把共享库写到加载器所在目录，多配置生成器也不追加 Debug/Release 子目录。
-set(WEAVEINFER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
+set(WEAVEINFER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/tools/weaveinfer")
 set_target_properties(weaveinfer_tools PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>"
     RUNTIME_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>")
@@ -1000,7 +1000,7 @@ else()
 endif()
 add_custom_target(weaveinfer_stage_python
     COMMAND ${CMAKE_COMMAND} -E make_directory "${WEAVEINFER_PACKAGE_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools" "${WEAVEINFER_PACKAGE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/weaveinfer" "${WEAVEINFER_PACKAGE_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts" "${CMAKE_BINARY_DIR}/tools"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts/${WEAVEINFER_SETUP_SCRIPT}" "${CMAKE_BINARY_DIR}/tools/setup.py"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/build_info.json" "${WEAVEINFER_PACKAGE_DIR}/"

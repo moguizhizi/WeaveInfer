@@ -26,15 +26,15 @@ TP 将一个模型的张量计算分配到多张 GPU。同一请求的每个生�
 
 | 后端 | 进程与 GPU 的关系 | 调用边界与代码依据 |
 | --- | --- | --- |
-| `thread`（默认） | 一个进程内由常驻线程驱动多张 GPU；各卡执行本地分片 | 默认配置见 [util.py:515](../../tools/fastllm_pytools/util.py#L515)；线程 Qwen3 的逐卡执行见 [qwen3.cpp:2925](../../src/models/qwen3.cpp#L2925)。 |
-| `process`（主图） | Python 服务连接独立 C++ 协调器；协调器管理每张 GPU 对应的 C++ worker 进程 | 工厂分支见 [util.py:653](../../tools/fastllm_pytools/util.py#L653)；会话启动见 [qwen3_process_session.py:186](../../tools/fastllm_pytools/qwen3_process_session.py#L186)；进程组启动见 [process_group.cpp:829](../../src/distributed/process_group.cpp#L829)。 |
+| `thread`（默认） | 一个进程内由常驻线程驱动多张 GPU；各卡执行本地分片 | 默认配置见 [util.py:515](../../tools/weaveinfer/util.py#L515)；线程 Qwen3 的逐卡执行见 [qwen3.cpp:2925](../../src/models/qwen3.cpp#L2925)。 |
+| `process`（主图） | Python 服务连接独立 C++ 协调器；协调器管理每张 GPU 对应的 C++ worker 进程 | 工厂分支见 [util.py:653](../../tools/weaveinfer/util.py#L653)；会话启动见 [qwen3_process_session.py:186](../../tools/weaveinfer/qwen3_process_session.py#L186)；进程组启动见 [process_group.cpp:829](../../src/distributed/process_group.cpp#L829)。 |
 
 两种后端有各自的执行和资源管理流程。主图中的 Unix socket、协调器拼接 logits 和
 CPU 采样说明针对进程路径，不能直接套用到线程路径。线程模型与具体算子还可能采用不同
 执行策略；本图不将所有模型描述为同一个执行器。
 
 普通进程入口当前允许未量化的 Qwen3 或 Qwen2 MoE，见
-[process_tp.py:174](../../tools/fastllm_pytools/process_tp.py#L174)。本图只展开稠密 Qwen3，
+[process_tp.py:174](../../tools/weaveinfer/process_tp.py#L174)。本图只展开稠密 Qwen3，
 MoE 的专家计算不属于图中的稠密 MLP；Attention DP/EP 的另一种分工见
 [Attention DP/EP 文档](../attention_dp_ep/README.md)。
 
@@ -42,8 +42,8 @@ MoE 的专家计算不属于图中的稠密 MLP；Attention DP/EP 的另一种�
 
 1. **建立常驻会话。** Python 层解析参数、加载 Tokenizer、启动原生协调器并等待就绪。
    模型权重与 worker 跨请求保留；入口与会话接入见
-   [process_tp.py:178](../../tools/fastllm_pytools/process_tp.py#L178)、
-   [process_tp.py:203](../../tools/fastllm_pytools/process_tp.py#L203)。
+   [process_tp.py:178](../../tools/weaveinfer/process_tp.py#L178)、
+   [process_tp.py:203](../../tools/weaveinfer/process_tp.py#L203)。
 2. **Prefill。** C++ 协调器将同一 Prompt 下发整组。各 rank 从相同 Token 开始，
    逐层计算各自的分片，并建立本地 KV。完整 GPU 提交链见
    [qwen3_layer.cu:1007](../../src/distributed/qwen3_layer.cu#L1007)。
@@ -57,7 +57,7 @@ MoE 的专家计算不属于图中的稠密 MLP；Attention DP/EP 的另一种�
    [qwen3_generation.cpp:101](../../src/distributed/qwen3_generation.cpp#L101)。
 
 普通进程 TP 的单副本请求串行推进；图中四个 worker 不分别处理四个独立请求。
-会话模型的边界见 [process_tp.py:145](../../tools/fastllm_pytools/process_tp.py#L145)。
+会话模型的边界见 [process_tp.py:145](../../tools/weaveinfer/process_tp.py#L145)。
 需要多个完整副本并行处理请求时，可组合普通 DP，见 [DP 框架说明](../dp/README.md)。
 
 ## 单层计算与张量切分
@@ -98,8 +98,8 @@ TP 数超过 KV 头数时，多个 rank 可以共享同一个 KV 头的副本，
 
 | 模块 | 实现语言 / 技术 | 职责与调用边界 |
 | --- | --- | --- |
-| 参数、Tokenizer、服务接口 | Python | 选择后端、校验配置、编码请求并适配文本/流式接口；进入常驻会话后由原生端推进模型生成。[process_tp.py:151](../../tools/fastllm_pytools/process_tp.py#L151) |
-| 常驻会话适配 | Python、Unix socket | 启动协调器、传递请求和取消、接收结果；用于复用现有服务入口。[qwen3_process_session.py:186](../../tools/fastllm_pytools/qwen3_process_session.py#L186) |
+| 参数、Tokenizer、服务接口 | Python | 选择后端、校验配置、编码请求并适配文本/流式接口；进入常驻会话后由原生端推进模型生成。[process_tp.py:151](../../tools/weaveinfer/process_tp.py#L151) |
+| 常驻会话适配 | Python、Unix socket | 启动协调器、传递请求和取消、接收结果；用于复用现有服务入口。[qwen3_process_session.py:186](../../tools/weaveinfer/qwen3_process_session.py#L186) |
 | 协调器、采样、进程管理 | C++ | 管理 worker 进程组及故障回收，执行 Prefill/Decode 循环、词表拼接与采样。[process_group.cpp:829](../../src/distributed/process_group.cpp#L829)、[qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80) |
 | 分片权重规划与加载 | C++ | 根据 rank 规划头、中间维和词表区间，复制必要权重，构造本地分片。[qwen3_shard_loader.cpp:309](../../src/distributed/qwen3_shard_loader.cpp#L309) |
 | 模型层计算 | CUDA C++、cuBLAS | 主机侧组织 GPU stream 与张量依赖，CUDA kernel 执行归一化、位置编码、激活与残差，线性层调用 GEMM。[qwen3_layer.cu:876](../../src/distributed/qwen3_layer.cu#L876) |
@@ -107,7 +107,7 @@ TP 数超过 KV 头数时，多个 rank 可以共享同一个 KV 头的副本，
 | KV、前缀与 Decode Graph | CUDA C++ 主机代码、CUDA Runtime | 各 worker 管理本地缓存；请求开始可恢复前缀，Decode 可使用固定缓冲区捕获/回放。[qwen3_layer.cu:1310](../../src/distributed/qwen3_layer.cu#L1310)、[qwen3_layer.cu:1372](../../src/distributed/qwen3_layer.cu#L1372) |
 
 图示四卡采用 NCCL，不能套用双卡自定义 AllReduce。当前普通进程 Qwen3 的激活与 KV
-配置边界见 [process_tp.py:84](../../tools/fastllm_pytools/process_tp.py#L84)；
+配置边界见 [process_tp.py:84](../../tools/weaveinfer/process_tp.py#L84)；
 支持的 KV 布局为 `auto` / `paged`。完整执行、验收与报告约定见
 [分布式测试说明](../../test/distributed/README.md)。
 

@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm_deepgemm_woa {
+namespace weaveinfer_deepgemm_woa {
 
 using namespace deep_gemm;
 
@@ -263,7 +263,7 @@ static uint8_t Ue8m0Byte(float scale) {
 }
 
 static bool PrepareWeightCache(WeightCache &cache,
-                               const fastllm::Data &weight,
+                               const weaveinfer::Data &weight,
                                int device) {
     std::lock_guard<std::mutex> guard(cache.mutex);
     if (cache.ready) {
@@ -327,7 +327,7 @@ static bool PrepareWeightCache(WeightCache &cache,
 }
 
 static std::shared_ptr<WeightCache> GetWeightCache(
-        const fastllm::Data &weight, int device) {
+        const weaveinfer::Data &weight, int device) {
     const WeightKey key(device, weight.cudaData);
     std::shared_ptr<WeightCache> cache;
     {
@@ -412,9 +412,9 @@ __global__ void QuantizeInputKernel(
     cudaTriggerProgrammaticLaunchCompletion();
 }
 
-static bool Launch(const fastllm::Data &input,
-                   const fastllm::Data &weight,
-                   fastllm::Data &output,
+static bool Launch(const weaveinfer::Data &input,
+                   const weaveinfer::Data &weight,
+                   weaveinfer::Data &output,
                    int rows) {
     int device = -1;
     int major = 0;
@@ -492,20 +492,20 @@ static bool Launch(const fastllm::Data &input,
     return state == cudaSuccess;
 }
 
-static bool Run(const fastllm::Data &input,
-                const fastllm::Data &weight,
+static bool Run(const weaveinfer::Data &input,
+                const weaveinfer::Data &weight,
                 int groups, int outputRank,
-                fastllm::Data &output) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::BFLOAT16 ||
+                weaveinfer::Data &output) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::BFLOAT16 ||
         input.cudaData == nullptr || input.dims.size() != 4 ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataType != fastllm::DataType::FP8_E4M3 ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
         weight.cudaData == nullptr || weight.dims.size() != 2 ||
         weight.blockK != kScaleGranularity ||
         weight.blockM != kScaleGranularity ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataType != fastllm::DataType::BFLOAT16 ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataType != weaveinfer::DataType::BFLOAT16 ||
         output.cudaData == nullptr || groups != 1 ||
         outputRank != kOutputRank) {
         return false;
@@ -524,11 +524,11 @@ static bool Run(const fastllm::Data &input,
     return Launch(input, weight, output, rows);
 }
 
-}  // namespace fastllm_deepgemm_woa
+}  // namespace weaveinfer_deepgemm_woa
 
 extern "C" bool FastllmCudaDeepSeekV4WoADeepGemmSm120(
-        const fastllm::Data &input, const fastllm::Data &weight,
-        int groups, int outputRank, fastllm::Data &output) {
-    return fastllm_deepgemm_woa::Run(
+        const weaveinfer::Data &input, const weaveinfer::Data &weight,
+        int groups, int outputRank, weaveinfer::Data &output) {
+    return weaveinfer_deepgemm_woa::Run(
         input, weight, groups, outputRank, output);
 }

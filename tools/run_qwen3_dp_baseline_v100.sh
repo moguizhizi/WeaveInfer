@@ -18,4 +18,4 @@ export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
 export PYTHONPATH="$PWD/tools"
 export NCCL_DEBUG=WARN
-exec python3 -m fastllm_pytools.dp_baseline --model "$DP_BASELINE_MODEL" --profile "$DP_BASELINE_PROFILE" "$@"
+exec python3 -m weaveinfer.dp_baseline --model "$DP_BASELINE_MODEL" --profile "$DP_BASELINE_PROFILE" "$@"

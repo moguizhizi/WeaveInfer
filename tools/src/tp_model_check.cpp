@@ -12,7 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using json11::Json;
 namespace fs = std::filesystem;
 
@@ -78,7 +78,7 @@ Json Dump(ProcessGroup &group, const std::string &model, const std::vector<Proce
         }
         // 开启卸载时，设备槽容量和实际读盘量由外部独立预期核对。
         // 关闭卸载继续对全部显存字节和 checkpoint 读取量执行原检查。
-        if (!std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD") &&
+        if (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") &&
             (infos[rank].deviceBytes != expectedBytes || infos[rank].sourceBytesRead != expectedRead)) {
             throw std::runtime_error("worker weight byte accounting differs from plan");
         }

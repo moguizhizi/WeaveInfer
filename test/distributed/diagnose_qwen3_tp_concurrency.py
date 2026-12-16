@@ -15,7 +15,7 @@ import uuid
 
 import benchmark_qwen3_dp as bench
 from benchmark_observer import observer
-from fastllm_pytools.qwen3_process_chat import validate_request
+from weaveinfer.qwen3_process_chat import validate_request
 
 
 def schedule(blocks):

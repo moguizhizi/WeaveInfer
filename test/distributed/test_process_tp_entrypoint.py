@@ -12,8 +12,8 @@ import unittest
 from unittest import mock
 
 import test_qwen3_session as fixture_module
-from fastllm_pytools import cli, process_tp
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
+from weaveinfer import cli, process_tp
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
 
 
 class ProcessEntryTests(unittest.TestCase):
@@ -64,7 +64,7 @@ class ProcessEntryTests(unittest.TestCase):
             self.assertEqual(''.join(model.stream_response('你好', max_length=1)), '答')
             self.assertEqual(model.ready['workers'], workers)
             self.assertEqual(model.session._next_id, 3)
-            self.assertNotIn('fastllm_pytools.llm', sys.modules)
+            self.assertNotIn('weaveinfer.llm', sys.modules)
         self.assertEqual(model.state, 'closed')
         self.assertTrue((model.output / 'session/shutdown.json').exists())
 
@@ -114,7 +114,7 @@ class ProcessEntryTests(unittest.TestCase):
             self.assertIn('--custom-allreduce 1', (model.output / 'session/command.txt').read_text())
 
     def test_legacy_optimization_envs_are_rejected(self):
-        for name in ('FASTLLM_PREFIX_CACHE', 'FASTLLM_CUDA_GRAPH', 'FASTLLM_CUDA_CUSTOM_ALLREDUCE'):
+        for name in ('WEAVEINFER_PREFIX_CACHE', 'WEAVEINFER_CUDA_GRAPH', 'WEAVEINFER_CUDA_CUSTOM_ALLREDUCE'):
             with self.subTest(name=name), mock.patch.dict(os.environ, {name: '1'}), \
                     self.assertRaisesRegex(ValueError, name):
                 make_normal_llm_model(self.args())
@@ -135,7 +135,7 @@ class ProcessEntryTests(unittest.TestCase):
         config = self.root / 'options.json'
         for update in ({'command': 'export'}, {'tp_backend': 'process', 'unknown': 'value'}):
             config.write_text(json.dumps(dict(vars(self.args()), **update)))
-            with mock.patch('sys.argv', ['ftllm', 'run', str(config)]), self.assertRaises(ValueError):
+            with mock.patch('sys.argv', ['weaveinfer', 'run', str(config)]), self.assertRaises(ValueError):
                 cli.main()
 
     def test_history_is_encoded_and_never_silently_truncated(self):
@@ -178,18 +178,18 @@ class ProcessEntryTests(unittest.TestCase):
 
     def test_cli_routes_process_without_loading_thread_backend(self):
         for command, target in [('run', 'run_chat'), ('chat', 'run_chat'), ('server', 'run_server'), ('serve', 'run_server')]:
-            with self.subTest(command=command), mock.patch('sys.argv', ['ftllm', command, *self.base]), \
+            with self.subTest(command=command), mock.patch('sys.argv', ['weaveinfer', command, *self.base]), \
                     mock.patch.object(process_tp, target, return_value=0) as action:
                 self.assertEqual(cli.main(), 0)
                 action.assert_called_once()
-        with mock.patch('sys.argv', ['ftllm', 'export', *self.base, '-o', 'x']):
+        with mock.patch('sys.argv', ['weaveinfer', 'export', *self.base, '-o', 'x']):
             with self.assertRaisesRegex(ValueError, 'supports chat/run/server/serve'):
                 cli.main()
 
     def test_cli_config_file_selects_same_backend_and_model(self):
         config = self.root / 'options.json'
         config.write_text(json.dumps(vars(self.args())))
-        with mock.patch('sys.argv', ['ftllm', 'run', str(config), '--prompt', '你好', '--max-new-tokens', '1']), \
+        with mock.patch('sys.argv', ['weaveinfer', 'run', str(config), '--prompt', '你好', '--max-new-tokens', '1']), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             cli.main()
         self.assertEqual(output.getvalue(), '答\n')
@@ -198,7 +198,7 @@ class ProcessEntryTests(unittest.TestCase):
         self.assertTrue((directories[0] / 'session/shutdown.json').is_file())
 
     def test_cli_chat_eof_and_clear_preserve_cleanup(self):
-        with mock.patch('sys.argv', ['ftllm', 'chat', *self.base, '--max-new-tokens', '1']), \
+        with mock.patch('sys.argv', ['weaveinfer', 'chat', *self.base, '--max-new-tokens', '1']), \
                 mock.patch('sys.stdin', io.StringIO('你好\nclear\n你好\n')), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             cli.main()
@@ -207,23 +207,23 @@ class ProcessEntryTests(unittest.TestCase):
         self.assertTrue((directory / 'session/shutdown.json').exists())
 
     def test_default_thread_dispatch_is_unchanged(self):
-        with mock.patch('sys.argv', ['ftllm', 'chat', 'model']), \
-                mock.patch('fastllm_pytools.chat.fastllm_chat') as thread_chat:
+        with mock.patch('sys.argv', ['weaveinfer', 'chat', 'model']), \
+                mock.patch('weaveinfer.chat.weaveinfer_chat') as thread_chat:
             cli.main()
         thread_chat.assert_called_once()
         self.assertEqual(thread_chat.call_args.args[0].tp_backend, 'thread')
 
     def test_packaged_layout_imports_without_repository_tools_or_shared_library(self):
         package = self.root / 'package'
-        shutil.copytree(Path(process_tp.__file__).parent, package / 'ftllm', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(Path(process_tp.__file__).parent, package / 'weaveinfer', ignore=shutil.ignore_patterns('__pycache__'))
         env = dict(os.environ, PYTHONPATH=str(package))
-        result = subprocess.run([sys.executable, '-m', 'ftllm.cli', 'server', '--help'], cwd=self.root,
+        result = subprocess.run([sys.executable, '-m', 'weaveinfer.cli', 'server', '--help'], cwd=self.root,
                                 env=env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
         self.assertIn('--tp-binary', result.stdout)
-        result = subprocess.run([sys.executable, '-c', 'from ftllm import process_tp; '
-                                 'from ftllm.qwen3_process_server import ChatService'],
+        result = subprocess.run([sys.executable, '-c', 'from weaveinfer import process_tp; '
+                                 'from weaveinfer.qwen3_process_server import ChatService'],
                                 cwd=self.root, env=env, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -231,9 +231,9 @@ class ProcessEntryTests(unittest.TestCase):
         import run_qwen3_entrypoint as runner
 
         package = self.root / 'package'
-        shutil.copytree(Path(process_tp.__file__).parent, package / 'ftllm', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(Path(process_tp.__file__).parent, package / 'weaveinfer', ignore=shutil.ignore_patterns('__pycache__'))
         for name in ('weaveinfer_tp_generate', 'weaveinfer_tp_worker'):
-            shutil.copy2(self.fixture.binary, package / 'ftllm' / name)
+            shutil.copy2(self.fixture.binary, package / 'weaveinfer' / name)
         # 只有原生协调器与 tokenizer 是测试替身，正式 CLI/工厂/HTTP/清理逻辑全部照常执行。
         (package / 'transformers.py').write_text('''class Tokenizer:
     chat_template = 'template'
@@ -258,7 +258,7 @@ class AutoTokenizer:
             return dict(backend=process_tp.BACKEND, request=request, token_ids=[1], finish_reason='eos')
 
         prior_path = sys.path[:]
-        modules = {k: v for k, v in sys.modules.items() if k == 'ftllm' or k.startswith('ftllm.')}
+        modules = {k: v for k, v in sys.modules.items() if k == 'weaveinfer' or k.startswith('weaveinfer.')}
         try:
             with mock.patch('sys.argv', argv), mock.patch.object(runner, 'run_native', side_effect=reference), \
                     mock.patch.object(runner, 'capture', return_value='fixture'), redirect_stdout(io.StringIO()):
@@ -284,7 +284,7 @@ class AutoTokenizer:
         finally:
             sys.path[:] = prior_path
             for key in list(sys.modules):
-                if key == 'ftllm' or key.startswith('ftllm.'):
+                if key == 'weaveinfer' or key.startswith('weaveinfer.'):
                     del sys.modules[key]
             sys.modules.update(modules)
 

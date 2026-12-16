@@ -1,4 +1,4 @@
-from ftllm.llm import ComputeGraph
+from weaveinfer.llm import ComputeGraph
 import math
 
 class Qwen2Model(ComputeGraph):

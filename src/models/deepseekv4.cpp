@@ -47,7 +47,7 @@
 
 #include "json11.hpp"
 
-namespace fastllm {
+namespace weaveinfer {
 #ifdef USE_CUDA
     void DoCudaCatDirect(Data &input0, Data &input1, int axis);
 #endif
@@ -125,16 +125,16 @@ namespace fastllm {
 
         static bool DeepSeekV4SparseMlaSm120Enabled() {
             const char *v = std::getenv(
-                "FASTLLM_CUDA_DSV4_SPARSE_MLA_SM120");
+                "WEAVEINFER_CUDA_DSV4_SPARSE_MLA_SM120");
             return v == nullptr || EnvFlagEnabled(
-                "FASTLLM_CUDA_DSV4_SPARSE_MLA_SM120");
+                "WEAVEINFER_CUDA_DSV4_SPARSE_MLA_SM120");
         }
 
         static bool DeepSeekV4PairedAllReduceEnabled() {
 #ifdef USE_CUDA
             return FastllmCudaCustomAllReduceEnabled() &&
                    !EnvFlagEnabled(
-                       "FASTLLM_DSV4_DISABLE_PAIRED_ALLREDUCE");
+                       "WEAVEINFER_DSV4_DISABLE_PAIRED_ALLREDUCE");
 #else
             return false;
 #endif
@@ -309,7 +309,7 @@ namespace fastllm {
         }
 
         static bool DeepSeekV4NumasGpuPrefillEnabled() {
-            const char *value = std::getenv("FT_GPU_PREFILL");
+            const char *value = std::getenv("WEAVEINFER_GPU_PREFILL");
             if (value == nullptr) {
                 return true;
             }
@@ -472,7 +472,7 @@ namespace fastllm {
 
         static uint64_t CachedWeightMaxBytes() {
             static uint64_t maxBytes = []() -> uint64_t {
-                int mb = EnvInt("FASTLLM_WEIGHT_CACHE_MAX_MB", 256);
+                int mb = EnvInt("WEAVEINFER_WEIGHT_CACHE_MAX_MB", 256);
                 if (mb <= 0) {
                     return 0;
                 }
@@ -696,7 +696,7 @@ namespace fastllm {
                             input.dims.back() % 128 == 0,
                             "DeepSeek-V4 FP8 activation quantization expects BF16 rows divisible by 128.\n");
             if (input.dataDevice == DataDevice::CPU && input.cpuData != nullptr &&
-                std::getenv("FASTLLM_DSV4_DISABLE_CPU_ACT_QUANT_FAST") == nullptr) {
+                std::getenv("WEAVEINFER_DSV4_DISABLE_CPU_ACT_QUANT_FAST") == nullptr) {
                 ResetData(output);
                 output = Data(DataType::BFLOAT16, input.dims);
                 output.Allocate(false);
@@ -2034,7 +2034,7 @@ namespace fastllm {
             auto *pool = GetAlivePool();
             int threadNum = std::min((int)pool->threads.size(), (int)std::min<uint64_t>(total, 64));
             if (threadNum <= 1 || total < 4096 ||
-                EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CPU_COMPRESSKV_PARALLEL")) {
+                EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CPU_COMPRESSKV_PARALLEL")) {
                 BuildCompressedKVRangeOp(kv.data(), score.data(), ape.data(), compressed.data(), 0, total,
                                          bsz, rawTokenBase, rawLen, blockStart, blockCount, compressRatio,
                                          headDim, wideDim, overlap).Run();
@@ -2665,7 +2665,7 @@ namespace fastllm {
                 return;
             }
             if (compressedTopK == nullptr &&
-                !EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CUDA_SPARSE_PREFILL") &&
+                !EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CUDA_SPARSE_PREFILL") &&
                 DeepSeekV4PreferCuda() && q.dims.size() == 4 && kv.dims.size() == 3) {
                 Data qCuda, kvCuda;
                 const Data *qForCuda = &q;
@@ -3088,7 +3088,7 @@ namespace fastllm {
             bool useParallelHeads =
                 bsz * heads > 1 &&
                 !EnvFlagEnabled(
-                    "FASTLLM_DSV4_DISABLE_CPU_SPARSE_DECODE_PARALLEL");
+                    "WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_DECODE_PARALLEL");
             if (useParallelHeads) {
                 auto *pool = GetAlivePool();
                 int sparseThreads = idxs.size() <= 8 ? 12 : 24;
@@ -3272,7 +3272,7 @@ namespace fastllm {
                 DeepSeekV4DecodeLayerCache *decodeCache,
                 Data &topKIndices) {
             if (compressRatio != 4 || DeepSeekV4PreferCuda() ||
-                EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CPU_INDEXER") ||
+                EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER") ||
                 !HasCpuIndexerWeights(weight, attentionPrefix)) {
                 return false;
             }
@@ -3576,7 +3576,7 @@ namespace fastllm {
 
 #ifdef USE_CUDA
             bool hashRoutingForCuda = weight.weight.find(prefix + ".gate.tid2eid") != weight.weight.end();
-            if (!EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CUDA_ROUTE") && hashRoutingForCuda &&
+            if (!EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CUDA_ROUTE") && hashRoutingForCuda &&
                 routerLogits.dataDevice == DataDevice::CUDA && routerLogits.dataType == DataType::FLOAT32 &&
                 inputIds.size() >= (size_t)x.dims[0]) {
                 int scoreFuncMode = scoreFunc == "softmax" ? 0 : (scoreFunc == "sigmoid" ? 1 : 2);
@@ -3587,7 +3587,7 @@ namespace fastllm {
                     return;
                 }
             }
-            if (!EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CUDA_ROUTE") && !hashRoutingForCuda &&
+            if (!EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CUDA_ROUTE") && !hashRoutingForCuda &&
                 routerLogits.dataDevice == DataDevice::CUDA && routerLogits.dataType == DataType::FLOAT32) {
                 int scoreFuncMode = scoreFunc == "softmax" ? 0 : (scoreFunc == "sigmoid" ? 1 : 2);
                 Data *gateBiasData = nullptr;
@@ -4348,7 +4348,7 @@ namespace fastllm {
     }
 
     static bool DeepSeekV4DecodeCudaGraphEnabled() {
-        return GetFastllmEnv().cudaGraph;
+        return GetWeaveInferEnv().cudaGraph;
     }
 
     static std::shared_ptr<DeepSeekV4CudaGraphState> GetDeepSeekV4CudaGraphState(
@@ -5250,12 +5250,12 @@ namespace fastllm {
     }
 
     static bool DeepSeekV4PrefixCacheDebugEnabled() {
-        return EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_DEBUG") ||
-               EnvFlagEnabled("FASTLLM_DSV4_DEBUG_PREFIX_CACHE");
+        return EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_DEBUG") ||
+               EnvFlagEnabled("WEAVEINFER_DSV4_DEBUG_PREFIX_CACHE");
     }
 
     static bool DeepSeekV4PrefixCacheEnabledByEnv() {
-        const char *value = std::getenv("FASTLLM_PREFIX_CACHE");
+        const char *value = std::getenv("WEAVEINFER_PREFIX_CACHE");
         if (value == nullptr || value[0] == 0) {
             return true;
         }
@@ -5273,13 +5273,13 @@ namespace fastllm {
         // explicitly disabled through the common flag.  Restored V4 caches
         // acquire a fresh request-local graph, so their old addresses never
         // leak into CUDA Graph replay.
-        return EnvFlagEnabled("FASTLLM_DSV4_DISABLE_PREFIX_CACHE") ||
+        return EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_PREFIX_CACHE") ||
                !DeepSeekV4PrefixCacheEnabledByEnv();
     }
 
     static bool DeepSeekV4PrefixCacheEveryBlockSplitEnabled() {
-        return EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_ENABLE_CHUNK_SPLIT") &&
-               !EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_DISABLE_CHUNK_SPLIT");
+        return EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_ENABLE_CHUNK_SPLIT") &&
+               !EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_DISABLE_CHUNK_SPLIT");
     }
 
     static thread_local int gDeepSeekV4SuppressHistorySnapshot = 0;
@@ -5302,7 +5302,7 @@ namespace fastllm {
 
     static bool DeepSeekV4HistorySnapshotSuppressed() {
         return gDeepSeekV4SuppressHistorySnapshot > 0 &&
-               !EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_RECORD_INTERMEDIATE_CHUNKS");
+               !EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_RECORD_INTERMEDIATE_CHUNKS");
     }
 
     DeepSeekV4DecodeLayerCache::DeepSeekV4DecodeLayerCache(const DeepSeekV4DecodeLayerCache &other) {
@@ -5409,9 +5409,9 @@ namespace fastllm {
             return;
         }
         std::lock_guard<std::mutex> guard(this->locker);
-        int commonMax = EnvInt("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS",
+        int commonMax = EnvInt("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS",
                                this->maxRecordNum);
-        int envMax = EnvInt("FASTLLM_DSV4_PREFIX_CACHE_MAX_RECORDS",
+        int envMax = EnvInt("WEAVEINFER_DSV4_PREFIX_CACHE_MAX_RECORDS",
                             commonMax);
         this->maxRecordNum = std::max(1, envMax);
 
@@ -5699,7 +5699,7 @@ namespace fastllm {
         memory.inputToken.assign(tokens.begin(), tokens.begin() + totalLen);
         memory.blockHash = DeepSeekV4TokenBlockHash(memory.inputToken, totalLen, 256);
         memory.layers.resize(decodeCaches.size());
-        bool storeFullRaw = EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_FULL_RAW");
+        bool storeFullRaw = EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_FULL_RAW");
         for (int i = 0; i < (int)decodeCaches.size(); i++) {
             const auto &src = decodeCaches[i];
             auto &dst = memory.layers[i];
@@ -6038,8 +6038,8 @@ namespace fastllm {
                 maxTotalLens = kvCacheLimit / bytesPerToken;
             }
         }
-        if (fastllm::GetMaxTokens() > 0) {
-            maxTotalLens = fastllm::GetMaxTokens();
+        if (weaveinfer::GetMaxTokens() > 0) {
+            maxTotalLens = weaveinfer::GetMaxTokens();
         }
         if (model->tokensLimit > 0) {
             maxTotalLens = model->tokensLimit;
@@ -6288,7 +6288,7 @@ namespace fastllm {
                 }
 #endif
                 std::chrono::system_clock::time_point profileStartTime;
-                const bool printProfile = GetFastllmEnv().printProfile;
+                const bool printProfile = GetWeaveInferEnv().printProfile;
                 if (printProfile) {
                     profileStartTime = std::chrono::system_clock::now();
                     ClearProfiler();
@@ -6666,7 +6666,7 @@ namespace fastllm {
 
     void DeepSeekV4Model::OnModelWeightsLoaded() {
 #ifdef USE_CUDA
-        if (!EnvFlagEnabled("FASTLLM_TP") ||
+        if (!EnvFlagEnabled("WEAVEINFER_TP") ||
             !DeepSeekV4DeviceMapUsesMultiCuda(this->deviceMap)) {
             return;
         }
@@ -6860,7 +6860,7 @@ namespace fastllm {
         num_hash_layers = GetIntWithFallback(this->weight, {"num_hash_layers", "n_hash_layers"}, num_hash_layers);
         num_nextn_predict_layers = GetIntWithFallback(this->weight, {"num_nextn_predict_layers", "n_mtp_layers"}, num_nextn_predict_layers);
 
-        dsparkTokens = std::max(0, EnvInt("FASTLLM_DSPARK_TOKENS", 0));
+        dsparkTokens = std::max(0, EnvInt("WEAVEINFER_DSPARK_TOKENS", 0));
         dsparkEnabled = dsparkTokens > 0;
         if (dsparkEnabled) {
             // The model-specific scheduler can drain several already-verified
@@ -6897,7 +6897,7 @@ namespace fastllm {
                 dsparkTargetLayerIds == std::vector<int>({40, 41, 42}),
                 "The embedded DeepSeek-V4 DSpark configuration is unsupported.");
             const char *confidenceThresholdEnv = std::getenv(
-                "FASTLLM_DSPARK_CONFIDENCE_THRESHOLD");
+                "WEAVEINFER_DSPARK_CONFIDENCE_THRESHOLD");
             if (confidenceThresholdEnv != nullptr &&
                 confidenceThresholdEnv[0] != '\0') {
                 char *end = nullptr;
@@ -6908,7 +6908,7 @@ namespace fastllm {
                     std::isfinite(dsparkConfidenceThreshold) &&
                     dsparkConfidenceThreshold >= 0.0f &&
                     dsparkConfidenceThreshold <= 1.0f,
-                    "FASTLLM_DSPARK_CONFIDENCE_THRESHOLD must be in [0, 1].");
+                    "WEAVEINFER_DSPARK_CONFIDENCE_THRESHOLD must be in [0, 1].");
             }
         }
 
@@ -6973,7 +6973,7 @@ namespace fastllm {
         compressCosData.CopyFrom(Data(DataType::FLOAT32, { (int)this->compressCos.size(), (int)this->compressCos[0].size() }, cpair.second));
 
         // -------- 注册 expert merge / 特殊层（与 V2 类似，用 V4 的命名） --------
-        bool tensorParallelLoad = EnvFlagEnabled("FASTLLM_TP");
+        bool tensorParallelLoad = EnvFlagEnabled("WEAVEINFER_TP");
         bool tensorParallelAttention = tensorParallelLoad &&
                                        DeepSeekV4DeviceMapUsesMultiCuda(this->deviceMap);
         // wo_a is bandwidth-bound during single-token CUDA decode.  Keep its
@@ -9488,7 +9488,7 @@ namespace fastllm {
             0, std::min(
                 1024,
                 EnvInt(
-                    "FASTLLM_DSV4_DSPARK_TARGET_ONLY_COOLDOWN_ROUNDS",
+                    "WEAVEINFER_DSV4_DSPARK_TARGET_ONLY_COOLDOWN_ROUNDS",
                     0)));
         const auto dsparkRoundBegin = DsparkProfileClock::now();
         double dsparkDraftSubmitMs = 0.0;
@@ -10149,8 +10149,8 @@ namespace fastllm {
         return outputs[0];
     }
 
-    int DeepSeekV4Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                                 const fastllm::Data &positionIds,
+    int DeepSeekV4Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                                 const weaveinfer::Data &positionIds,
                                  std::vector<std::pair<Data, Data>> &pastKeyValues,
                                  const GenerationConfig &generationConfig,
                                  const LastTokensManager &lastTokens,
@@ -10167,9 +10167,9 @@ namespace fastllm {
     }
 
     std::vector <int> DeepSeekV4Model::ForwardBatch(int batch,
-                                                   const fastllm::Data &inputIds,
-                                                   const fastllm::Data &attentionMask,
-                                                   const fastllm::Data &positionIds,
+                                                   const weaveinfer::Data &inputIds,
+                                                   const weaveinfer::Data &attentionMask,
+                                                   const weaveinfer::Data &positionIds,
                                                    std::vector<std::pair<Data, Data>> &pastKeyValues,
                                                    const GenerationConfig &generationConfig,
                                                    const LastTokensManager &lastTokens,
@@ -10200,7 +10200,7 @@ namespace fastllm {
         if (!this->dsparkEnabled && this->saveHistoryChat &&
             !DeepSeekV4PrefixCacheDisabled() &&
             batch == 1 && inputIds.dims.size() >= 2 && inputIds.dims[1] > 1 &&
-            !EnvFlagEnabled("FASTLLM_DSV4_PREFIX_CACHE_DISABLE_CHUNK_SPLIT")) {
+            !EnvFlagEnabled("WEAVEINFER_DSV4_PREFIX_CACHE_DISABLE_CHUNK_SPLIT")) {
             int seq = inputIds.dims[1];
             int finalTotalLen = originalStartPos + seq;
             int lastRecordBoundary = (finalTotalLen / 256) * 256;
@@ -10840,7 +10840,7 @@ namespace fastllm {
             graphSafeDecode ||
             (batch == 1 && seqlen == 1 && originalStartPos > 0 &&
              DeepSeekV4PreferCuda() &&
-             !EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CUDA_HCPRENORM"));
+             !EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CUDA_HCPRENORM"));
 #else
         bool persistentTpAsync = false;
 #endif
@@ -11477,7 +11477,7 @@ namespace fastllm {
             Data compressedTopK;
             const Data *compressedTopKPtr = nullptr;
             if (compressRatio == 4 && !DeepSeekV4PreferCuda() &&
-                !EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CPU_INDEXER") &&
+                !EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER") &&
                 startPos + seqlen >= compressRatio) {
                 bool indexerReady = PrepareCpuIndexerTopK(
                     weight, pre + ".attn", attnInput, qNorm, bsz, seqlen,
@@ -11615,7 +11615,7 @@ namespace fastllm {
                 bool preCopiedNumasMoeInputs = false;
                 bool canPreCopyNumasMoeInputs =
                     std::getenv(
-                        "FASTLLM_DSV4_DISABLE_NUMAS_MOE_PRECOPY") == nullptr &&
+                        "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_PRECOPY") == nullptr &&
                     ffnInput.dims.size() > 0 &&
                     moeWeights.size() > 2 &&
                     moeWeights[2] != nullptr &&
@@ -12873,7 +12873,7 @@ namespace fastllm {
             std::vector<Data*> qPartPtrs(batch);
             bool cpuIndexerLayer =
                 compressRatio == 4 && !DeepSeekV4PreferCuda() &&
-                !EnvFlagEnabled("FASTLLM_DSV4_DISABLE_CPU_INDEXER");
+                !EnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER");
             std::vector<Data> indexerAttnInputParts(batch);
             std::vector<Data> indexerQNormParts(batch);
             std::vector<Data> compressedTopKParts(batch);
@@ -13099,7 +13099,7 @@ namespace fastllm {
 #ifdef USE_CUDA
                 bool canPreCopyNumasMoeInputs =
                     std::getenv(
-                        "FASTLLM_DSV4_DISABLE_NUMAS_MOE_PRECOPY") == nullptr &&
+                        "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_PRECOPY") == nullptr &&
                     ffnInput.dims.size() > 0 &&
                     moeWeights.size() > 2 &&
                     moeWeights[2] != nullptr &&
@@ -13250,8 +13250,8 @@ namespace fastllm {
 
     void DeepSeekV4Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                              const std::vector<std::map<std::string, int>> &params,
-                                             fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                             fastllm::Data &positionIds) {
+                                             weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                             weaveinfer::Data &positionIds) {
         // 先复用 DeepSeekV2 的 batch 填充逻辑：左填充 + 因果 mask + 顺序 positionIds
         // 后续若 hash gate 需要原始 input_ids，可以保持当前 inputIds 直接被消费
         inputIds.ToDevice(DataDevice::CPU);

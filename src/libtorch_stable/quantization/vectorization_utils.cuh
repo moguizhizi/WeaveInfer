@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace fastllm {
+namespace weaveinfer {
 template <int VEC_SIZE, typename InT, typename ScaOp>
 struct DefaultReadVecOp {
     ScaOp scalar_op;
@@ -176,4 +176,4 @@ __device__ __forceinline__ void vectorize_with_alignment(const InT *in, OutT *ou
     using Vec = DefaultVecOp<VEC_SIZE, InT, OutT, std::decay_t<ScaOp>>;
     vectorize_with_alignment<VEC_SIZE>(in, out, len, tid, stride, Vec{scalar_op}, std::forward<ScaOp>(scalar_op));
 }
-} // namespace fastllm
+} // namespace weaveinfer

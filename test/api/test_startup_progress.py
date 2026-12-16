@@ -12,11 +12,11 @@ TOOLS_DIR = os.path.abspath(
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from fastllm_pytools.startup_progress import (
+from weaveinfer.startup_progress import (
     PROGRESS_PREFIX,
     StartupProgressReporter,
 )
-from fastllm_pytools.util import add_server_args
+from weaveinfer.util import add_server_args
 
 
 def read_events(stream):

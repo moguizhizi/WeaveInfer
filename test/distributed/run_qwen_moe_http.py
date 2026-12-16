@@ -13,7 +13,7 @@ import time
 from run_qwen_moe_full import Suite, require
 from run_process_tp import ROOT, case_process, save_report, wait_case
 from run_qwen3_http import call, stream_call, wait_for
-from fastllm_pytools.qwen_moe_process_session import BACKEND
+from weaveinfer.qwen_moe_process_session import BACKEND
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
     args = parser.parse_args()
     suite = Suite(args)
     directory = suite.output / 'service'
-    command = [sys.executable, '-m', 'fastllm_pytools.cli', 'serve', str(args.model.resolve()),
+    command = [sys.executable, '-m', 'weaveinfer.cli', 'serve', str(args.model.resolve()),
         '--tp-backend', 'process', '--tp', '1', '--attention-dp', '4', '--ep', '4', '--dp', '1',
         '--tp-binary', str(args.binary.resolve()), '--tp-worker', str(args.worker.resolve()),
         '--cuda-graph', '--prefix-cache', 'true', '--dp-routing', 'prefix',

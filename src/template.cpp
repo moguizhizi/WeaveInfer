@@ -4,7 +4,7 @@
 
 #include "template.h"
 
-namespace fastllm {
+namespace weaveinfer {
     bool JinjaVar::BoolValue() const {
         if (this->type == JinjaInt) {
             return (this->intValue != 0);

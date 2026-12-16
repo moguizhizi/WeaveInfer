@@ -54,7 +54,7 @@ Goal: introduce a SGLang-style parser facade that wraps existing FastLLM parsers
 Implementation:
 
 - Add a module such as:
-  - `tools/fastllm_pytools/openai_server/toolcall_parser.py`
+  - `tools/weaveinfer/openai_server/toolcall_parser.py`
 - Add a request-local parser facade:
   - `FunctionCallParser`
 - Inputs:
@@ -115,7 +115,7 @@ Goal: route non-stream OpenAI toolcall parsing through the new facade.
 
 Implementation:
 
-- In `FastLLmCompletion.chat_completion_full_generator`, replace direct parser calls:
+- In `WeaveInferCompletion.chat_completion_full_generator`, replace direct parser calls:
   - from `tool_parser.extract_tool_calls(...)`
   - to `FunctionCallParser.parse_non_stream(...)`
 - If all tool calls are valid:
@@ -209,7 +209,7 @@ Goal: add SGLang-like compatibility mode as diagnostics and controlled recovery,
 Implementation:
 
 - Add opt-in environment variable, for example:
-  - `FT_TOOLCALL_COMPAT_MODE=ON`
+  - `WEAVEINFER_TOOLCALL_COMPAT_MODE=ON`
 - Add structured diagnostics:
   - `invalid_tool_name`
   - `malformed_arguments_json`
@@ -227,7 +227,7 @@ Implementation:
 Optional compat behavior:
 
 - Forward unknown tool calls only if explicitly enabled by a separate variable:
-  - `FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS=ON`
+  - `WEAVEINFER_TOOLCALL_FORWARD_UNKNOWN_TOOLS=ON`
 - Default remains strict.
 
 Unit tests:

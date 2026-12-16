@@ -47,7 +47,7 @@ class AllAlignmentTests(unittest.TestCase):
             console = io.StringIO()
             with mock.patch('sys.argv', argv), mock.patch.dict('sys.modules', transformers=transformers), \
                     mock.patch.object(runner, 'capture', return_value='mock hardware'), \
-                    mock.patch('fastllm_pytools.qwen3_process_chat.prepare_request', return_value=actual['request']), \
+                    mock.patch('weaveinfer.qwen3_process_chat.prepare_request', return_value=actual['request']), \
                     mock.patch.object(runner, 'case_process', side_effect=reference_process), \
                     mock.patch.object(runner, 'wait_case', side_effect=generation_error, return_value=0), \
                     mock.patch.object(runner.Suite, 'session', side_effect=lambda *a: nullcontext(

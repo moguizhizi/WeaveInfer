@@ -1,12 +1,12 @@
 
-from ftllm import llm
+from weaveinfer import llm
 import sys
 import os
 import argparse
 
 def make_normal_parser(des: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description = des)
-    parser.add_argument('-p', '--path', type = str, required = True, default = '', help = '模型路径，fastllm模型文件或HF模型文件夹')
+    parser.add_argument('-p', '--path', type = str, required = True, default = '', help = '模型路径，FLM 模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = 4,  help = '线程数量')
     parser.add_argument('-l', '--low', action = 'store_true', help = '是否使用低内存模式')
     parser.add_argument('--dtype', type = str, default = "float16", help = '权重类型（读取HF模型时有效）')
@@ -16,9 +16,9 @@ def make_normal_parser(des: str) -> argparse.ArgumentParser:
     return parser
 
 def parse_args():
-    parser = make_normal_parser("fastllm webui")
+    parser = make_normal_parser("WeaveInfer WebUI")
     parser.add_argument("--port", type = int, default = 8080, help = "网页端口")
-    parser.add_argument("--title", type = str, default = "fastllm webui", help = "页面标题")
+    parser.add_argument("--title", type = str, default = "WeaveInfer WebUI", help = "页面标题")
     return parser.parse_args()
 
 def make_normal_llm_model(args):

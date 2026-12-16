@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <memory>
 
-namespace fastllm_machete {
+namespace weaveinfer_machete {
 
 // 仅限宿主侧接口；不会引入PyTorch或改变FastLLM的张量ABI。
 struct Weight {

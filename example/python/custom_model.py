@@ -1,4 +1,4 @@
-from ftllm import llm
+from weaveinfer import llm
 from qwen2 import Qwen2Model
 import os
 

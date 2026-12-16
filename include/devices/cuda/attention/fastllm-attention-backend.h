@@ -1,12 +1,12 @@
-#ifndef FASTLLM_ATTENTION_BACKEND_H
-#define FASTLLM_ATTENTION_BACKEND_H
+#ifndef WEAVEINFER_ATTENTION_BACKEND_H
+#define WEAVEINFER_ATTENTION_BACKEND_H
 
 #include "fastllm.h"
 
 #include <string>
 #include <functional>
 
-namespace fastllm {
+namespace weaveinfer {
 
     enum class CudaAttentionCacheLayout {
         CONTIGUOUS,
@@ -122,6 +122,6 @@ namespace fastllm {
     void RegisterCudaContiguousAttentionBackends();
     void RegisterCudaPagedAttentionBackends();
 
-} // namespace fastllm
+} // namespace weaveinfer
 
 #endif

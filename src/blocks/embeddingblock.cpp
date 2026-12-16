@@ -1,7 +1,7 @@
 #include "baseblock.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void EmbeddingBlock (
         Data *input,
         Data *weight,

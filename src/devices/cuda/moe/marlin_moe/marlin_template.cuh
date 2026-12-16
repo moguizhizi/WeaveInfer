@@ -41,10 +41,10 @@ namespace MARLIN_NAMESPACE_NAME {
 // FastLLM can be built as a multi-architecture CUDA binary.  Keep an
 // ABI-identical no-op specialization below SM80 so the translation unit still
 // compiles; the host launcher rejects those devices before dispatch.
-template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,
-          const fastllm_marlin_moe_types::ScalarTypeId b_type_id,
-          const fastllm_marlin_moe_types::ScalarTypeId c_type_id,
-          const fastllm_marlin_moe_types::ScalarTypeId s_type_id,
+template <const weaveinfer_marlin_moe_types::ScalarTypeId a_type_id,
+          const weaveinfer_marlin_moe_types::ScalarTypeId b_type_id,
+          const weaveinfer_marlin_moe_types::ScalarTypeId c_type_id,
+          const weaveinfer_marlin_moe_types::ScalarTypeId s_type_id,
           const int threads, const int thread_m_blocks,
           const int thread_n_blocks, const int thread_k_blocks,
           const bool m_block_size_8, const int stages,
@@ -71,7 +71,7 @@ __global__ void Marlin(
 
 // Instruction for loading a full 16x16 matrix fragment of operand A from shared
 // memory, directly in tensor core layout.
-template <int count, fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <int count, weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void ldsm(typename MarlinScalarType<type_id>::FragA& frag_a,
                             const void* smem_ptr) {
   uint32_t* a = reinterpret_cast<uint32_t*>(&frag_a);
@@ -96,7 +96,7 @@ __device__ inline void ldsm(typename MarlinScalarType<type_id>::FragA& frag_a,
 
 // Multiply dequantized values by the corresponding quantization scale; used
 // only for grouped quantization.
-template <fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void scale(typename MarlinScalarType<type_id>::FragB& frag_b,
                              typename MarlinScalarType<type_id>::FragS& frag_s,
                              int i) {
@@ -108,7 +108,7 @@ __device__ inline void scale(typename MarlinScalarType<type_id>::FragB& frag_b,
   frag_b[1] = __hmul2(frag_b[1], s);
 }
 
-template <fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void scale_and_sub(
     typename MarlinScalarType<type_id>::FragB& frag_b,
     typename MarlinScalarType<type_id>::scalar_t s,
@@ -121,7 +121,7 @@ __device__ inline void scale_and_sub(
   frag_b[1] = __hfma2(frag_b[1], s2, __hneg2(zp2));
 }
 
-template <fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void sub_zp(
     typename MarlinScalarType<type_id>::FragB& frag_b,
     typename MarlinScalarType<type_id>::scalar_t2& frag_zp, int i) {
@@ -134,7 +134,7 @@ __device__ inline void sub_zp(
 }
 
 // Same as above, but for act_order (each K is multiplied individually)
-template <fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void scale4(
     typename MarlinScalarType<type_id>::FragB& frag_b,
     typename MarlinScalarType<type_id>::FragS& frag_s_1,
@@ -157,7 +157,7 @@ __device__ inline void scale4(
 }
 
 // Given 2 floats multiply by 2 scales (halves)
-template <fastllm_marlin_moe_types::ScalarTypeId type_id>
+template <weaveinfer_marlin_moe_types::ScalarTypeId type_id>
 __device__ inline void scale_float(
     float* c, typename MarlinScalarType<type_id>::FragS& s) {
   using scalar_t = typename MarlinScalarType<type_id>::scalar_t;
@@ -215,10 +215,10 @@ __device__ inline void wait_negative_and_add(int* lock) {
   __syncthreads();
 }
 
-template <const fastllm_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarType id
-          const fastllm_marlin_moe_types::ScalarTypeId b_type_id,  // B ScalarType id
-          const fastllm_marlin_moe_types::ScalarTypeId c_type_id,  // C ScalarType id
-          const fastllm_marlin_moe_types::ScalarTypeId s_type_id,  // B_SCALE ScalarType id
+template <const weaveinfer_marlin_moe_types::ScalarTypeId a_type_id,  // A ScalarType id
+          const weaveinfer_marlin_moe_types::ScalarTypeId b_type_id,  // B ScalarType id
+          const weaveinfer_marlin_moe_types::ScalarTypeId c_type_id,  // C ScalarType id
+          const weaveinfer_marlin_moe_types::ScalarTypeId s_type_id,  // B_SCALE ScalarType id
           const int threads,          // number of threads in a threadblock
           const int thread_m_blocks,  // number of 16x16 blocks in the m
                                       // dimension (batchsize) of the
@@ -280,12 +280,12 @@ __global__ void Marlin(
 
   #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
   // FP8 computation is only supported for Ada Lovelace or newer architectures.
-  if constexpr (a_type_id == fastllm_marlin_moe_types::kFE4M3fn.id()) return;
+  if constexpr (a_type_id == weaveinfer_marlin_moe_types::kFE4M3fn.id()) return;
   #endif
 
   #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
   // Turing TensorCore only supports fp16 and int8
-  if constexpr (a_type_id != fastllm_marlin_moe_types::kFloat16.id() && a_type_id != fastllm_marlin_moe_types::kS8.id())
+  if constexpr (a_type_id != weaveinfer_marlin_moe_types::kFloat16.id() && a_type_id != weaveinfer_marlin_moe_types::kS8.id())
     return;
   #endif
 
@@ -294,12 +294,12 @@ __global__ void Marlin(
 
   #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
   static constexpr auto num_bits =
-      fastllm_marlin_moe_types::ScalarType::from_id(b_type_id).size_bits();
+      weaveinfer_marlin_moe_types::ScalarType::from_id(b_type_id).size_bits();
   // Disable use_fp16_accum for NVFP4 and cases when group_size == -1 &&
   // num_bits == 4
   constexpr bool use_fp16_accum =
-      a_type_id == fastllm_marlin_moe_types::kFloat16.id() &&
-      (!(b_type_id == fastllm_marlin_moe_types::kFE2M1f.id() && s_type_id == fastllm_marlin_moe_types::kFE4M3fn.id()) &&
+      a_type_id == weaveinfer_marlin_moe_types::kFloat16.id() &&
+      (!(b_type_id == weaveinfer_marlin_moe_types::kFE2M1f.id() && s_type_id == weaveinfer_marlin_moe_types::kFE4M3fn.id()) &&
        !(group_blocks == -1 && num_bits == 4));
   #else
   constexpr bool use_fp16_accum = false;
@@ -321,36 +321,36 @@ __global__ void Marlin(
   using FragZP = typename MarlinScalarType<c_type_id>::FragZP;
 
   extern __shared__ int4 sh[];
-  static constexpr auto a_type = fastllm_marlin_moe_types::ScalarType::from_id(a_type_id);
-  static constexpr auto b_type = fastllm_marlin_moe_types::ScalarType::from_id(b_type_id);
-  static constexpr auto c_type = fastllm_marlin_moe_types::ScalarType::from_id(c_type_id);
-  static constexpr auto s_type = fastllm_marlin_moe_types::ScalarType::from_id(s_type_id);
-  if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f) {
-    static_assert(s_type == fastllm_marlin_moe_types::kFE4M3fn && group_blocks == 1 ||
-                  s_type == fastllm_marlin_moe_types::kFE8M0fnu && group_blocks == 2);
-  } else if constexpr (b_type == fastllm_marlin_moe_types::kFE4M3fn && s_type == fastllm_marlin_moe_types::kFE8M0fnu) {
+  static constexpr auto a_type = weaveinfer_marlin_moe_types::ScalarType::from_id(a_type_id);
+  static constexpr auto b_type = weaveinfer_marlin_moe_types::ScalarType::from_id(b_type_id);
+  static constexpr auto c_type = weaveinfer_marlin_moe_types::ScalarType::from_id(c_type_id);
+  static constexpr auto s_type = weaveinfer_marlin_moe_types::ScalarType::from_id(s_type_id);
+  if constexpr (b_type == weaveinfer_marlin_moe_types::kFE2M1f) {
+    static_assert(s_type == weaveinfer_marlin_moe_types::kFE4M3fn && group_blocks == 1 ||
+                  s_type == weaveinfer_marlin_moe_types::kFE8M0fnu && group_blocks == 2);
+  } else if constexpr (b_type == weaveinfer_marlin_moe_types::kFE4M3fn && s_type == weaveinfer_marlin_moe_types::kFE8M0fnu) {
     static_assert(group_blocks == 2);
   } else if constexpr (std::is_same<scalar_t, nv_bfloat16>::value) {
-    static_assert(s_type == fastllm_marlin_moe_types::kBFloat16);
+    static_assert(s_type == weaveinfer_marlin_moe_types::kBFloat16);
   } else if constexpr (std::is_same<scalar_t, half>::value) {
-    static_assert(s_type == fastllm_marlin_moe_types::kFloat16);
+    static_assert(s_type == weaveinfer_marlin_moe_types::kFloat16);
   }
 
   constexpr bool is_a_8bit = a_type.size_bits() == 8;
   if constexpr (!is_a_8bit) {
     static_assert(std::is_same<scalar_t, c_scalar_t>::value);
   }
-  constexpr bool has_zp = b_type == fastllm_marlin_moe_types::kU4 || b_type == fastllm_marlin_moe_types::kU8;
-  constexpr bool is_int_type = b_type == fastllm_marlin_moe_types::kU4 || b_type == fastllm_marlin_moe_types::kU8 ||
-                               b_type == fastllm_marlin_moe_types::kS4 || b_type == fastllm_marlin_moe_types::kS8 ||
-                               b_type == fastllm_marlin_moe_types::kU4B8 || b_type == fastllm_marlin_moe_types::kU8B128;
+  constexpr bool has_zp = b_type == weaveinfer_marlin_moe_types::kU4 || b_type == weaveinfer_marlin_moe_types::kU8;
+  constexpr bool is_int_type = b_type == weaveinfer_marlin_moe_types::kU4 || b_type == weaveinfer_marlin_moe_types::kU8 ||
+                               b_type == weaveinfer_marlin_moe_types::kS4 || b_type == weaveinfer_marlin_moe_types::kS8 ||
+                               b_type == weaveinfer_marlin_moe_types::kU4B8 || b_type == weaveinfer_marlin_moe_types::kU8B128;
   constexpr bool is_8bit_scale = s_type.size_bits() == 8;
   // see comments of dequant.h for more details
   constexpr bool dequant_skip_flop =
-      is_a_8bit || (b_type == fastllm_marlin_moe_types::kFE4M3fn && !(s_type == fastllm_marlin_moe_types::kFE8M0fnu)) ||
-      b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn ||
+      is_a_8bit || (b_type == weaveinfer_marlin_moe_types::kFE4M3fn && !(s_type == weaveinfer_marlin_moe_types::kFE8M0fnu)) ||
+      b_type == weaveinfer_marlin_moe_types::kFE2M1f && s_type == weaveinfer_marlin_moe_types::kFE4M3fn ||
       has_zp && !is_zp_float && !std::is_same<scalar_t, nv_bfloat16>::value ||
-      has_zp && !is_zp_float && !(b_type == fastllm_marlin_moe_types::kU8);
+      has_zp && !is_zp_float && !(b_type == weaveinfer_marlin_moe_types::kU8);
 
   float global_scale_f32 = 1.0f;
 
@@ -503,7 +503,7 @@ __global__ void Marlin(
       if (mul_topk_weights) {
         idx = idx < prob_m_top_k ? idx : 0;
         float topk_weight_tmp = topk_weights_ptr[idx];
-        if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
+        if constexpr (b_type == weaveinfer_marlin_moe_types::kFE2M1f && s_type == weaveinfer_marlin_moe_types::kFE4M3fn) {
           topk_weight_tmp *= global_scale_f32;
         }
         c_scalar_t2 topk_weight_val =
@@ -527,7 +527,7 @@ __global__ void Marlin(
     block_id = par_id;
     expert_id = expert_ids_ptr[block_id];
 
-    if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
+    if constexpr (b_type == weaveinfer_marlin_moe_types::kFE2M1f && s_type == weaveinfer_marlin_moe_types::kFE4M3fn) {
       global_scale_f32 = global_scale_ptr[expert_id];
     }
 
@@ -1328,7 +1328,7 @@ __global__ void Marlin(
       }
     }
 
-    if constexpr (s_type == fastllm_marlin_moe_types::kFE4M3fn || s_type == fastllm_marlin_moe_types::kFE8M0fnu) {
+    if constexpr (s_type == weaveinfer_marlin_moe_types::kFE4M3fn || s_type == weaveinfer_marlin_moe_types::kFE8M0fnu) {
       int s_quant_0 = reinterpret_cast<int*>(frag_s[k2])[0];
       int s_quant_1 = reinterpret_cast<int*>(frag_s[k2])[1];
 
@@ -1346,7 +1346,7 @@ __global__ void Marlin(
       FragB frag_b1;
       int b_quant_0, b_quant_1;
 
-      if constexpr (b_type_id == fastllm_marlin_moe_types::kFE2M1f.id()) {
+      if constexpr (b_type_id == weaveinfer_marlin_moe_types::kFE2M1f.id()) {
         b_quant_1 = frag_b_quant[k2][0][j];
         b_quant_0 = b_quant_1 << 8;
       } else if constexpr (b_type.size_bits() == 4) {
@@ -1448,7 +1448,7 @@ __global__ void Marlin(
 
       if constexpr (group_blocks != -1) {
         if (group_blocks == 2 || k == 1) {
-          if constexpr (a_type == fastllm_marlin_moe_types::kS8) {
+          if constexpr (a_type == weaveinfer_marlin_moe_types::kS8) {
             int2 s_vals[2];
             s_vals[0] = {
                 (int)reinterpret_cast<uint16_t*>(&frag_s[k2][j * 2][0])[0],
@@ -1479,7 +1479,7 @@ __global__ void Marlin(
             }
           } else {
             float2 s_vals[2];
-            if constexpr (s_type_id != fastllm_marlin_moe_types::kFE8M0fnu.id()) {
+            if constexpr (s_type_id != weaveinfer_marlin_moe_types::kFE8M0fnu.id()) {
               static_assert(a_type.size_bits() == 16 ||
                             s_type.size_bits() == 16);
               s_vals[0] = Cdtype::num22float2(frag_s[k2][j * 2][0]);
@@ -1778,7 +1778,7 @@ __global__ void Marlin(
     // We first reorder in shared memory to guarantee the most efficient final
     // global write patterns
     auto write = [&](int idx, float c0, float c1, FragS& s, FragS& b_bias) {
-      if constexpr (b_type == fastllm_marlin_moe_types::kFE2M1f && s_type == fastllm_marlin_moe_types::kFE4M3fn) {
+      if constexpr (b_type == weaveinfer_marlin_moe_types::kFE2M1f && s_type == weaveinfer_marlin_moe_types::kFE4M3fn) {
         if (!mul_topk_weights) {
           c0 *= global_scale_f32;
           c1 *= global_scale_f32;
@@ -2020,7 +2020,7 @@ __global__ void Marlin(
             for (int g = 0; g < 4; g++) {
               float c_val = frag_c[i][j][0][g];
 
-              if constexpr (a_type == fastllm_marlin_moe_types::kS8) {
+              if constexpr (a_type == weaveinfer_marlin_moe_types::kS8) {
                 c_val = __int2float_rn(*reinterpret_cast<int32_t*>(&c_val));
               }
               float s_val = frag_a_s[i * 2 + g / 2];
@@ -2030,7 +2030,7 @@ __global__ void Marlin(
             for (int g = 0; g < 4; g++) {
               float c_val = frag_c[i][j][1][g];
 
-              if constexpr (a_type == fastllm_marlin_moe_types::kS8) {
+              if constexpr (a_type == weaveinfer_marlin_moe_types::kS8) {
                 c_val = __int2float_rn(*reinterpret_cast<int32_t*>(&c_val));
               }
               float s_val = frag_a_s[i * 2 + g / 2];

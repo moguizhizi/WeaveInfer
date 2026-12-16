@@ -28,7 +28,7 @@
 #include "models/qwen3_cuda_common.h"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -124,9 +124,9 @@ namespace fastllm {
                                               std::map<int, int> &ratios) {
             devices.clear();
             ratios.clear();
-            const char *env = std::getenv("FASTLLM_TP");
+            const char *env = std::getenv("WEAVEINFER_TP");
             if (env == nullptr || IsDisabledQwen3TpSpec(TrimString(env))) {
-                env = std::getenv("FASTLLM_QWEN3_THREAD_TP");
+                env = std::getenv("WEAVEINFER_QWEN3_THREAD_TP");
             }
             if (env != nullptr) {
                 ParseQwen3GPUForwardSpec(env, devices, ratios);
@@ -542,7 +542,7 @@ namespace fastllm {
         }
 
         static bool Qwen3CudaGraphEnabled() {
-            return GetFastllmEnv().cudaGraph;
+            return GetWeaveInferEnv().cudaGraph;
         }
 
         static void Qwen3PrepareGraphCudaTensor(Data &dst, const Data &src, int device) {
@@ -716,7 +716,7 @@ namespace fastllm {
             const bool isNvfp4 = down.dataType == DataType::NVFP4_BLOCK_16 &&
                                  down.blockM == 16;
             if (isNvfp4) {
-                return Qwen3CudaEnvDefaultEnabled("FASTLLM_CUDA_NVFP4_SWIGLU_QUANT") &&
+                return Qwen3CudaEnvDefaultEnabled("WEAVEINFER_CUDA_NVFP4_SWIGLU_QUANT") &&
                        n > 0 &&
                        (input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16) &&
                        hiddenStates.dataType == input.dataType &&
@@ -726,10 +726,10 @@ namespace fastllm {
                         (downBias.dataType == DataType::FLOAT32 &&
                          downBias.Count(0) == (uint64_t)hidden));
             }
-            if (!Qwen3CudaEnvDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
+            if (!Qwen3CudaEnvDefaultEnabled("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
                 return false;
             }
-            int minBatch = Qwen3CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
+            int minBatch = Qwen3CudaEnvInt("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
             if (n < minBatch) {
                 return false;
             }
@@ -1490,9 +1490,9 @@ namespace fastllm {
         };
     }
 
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
     void Qwen3Model::ConfigureWeightOffload(const std::string &config, int device) {
-        if (threadOffload || !GetCudaEmbedding() || GetLowMemMode() || GetFastllmEnv().cudaGraph)
+        if (threadOffload || !GetCudaEmbedding() || GetLowMemMode() || GetWeaveInferEnv().cudaGraph)
             throw std::invalid_argument("thread weight offload requires CUDA embedding and Eager execution");
         FastllmCudaSetDevice(device);
         auto &embedding = weight["model.embed_tokens.weight"];
@@ -1507,7 +1507,7 @@ namespace fastllm {
 #endif
 
     Qwen3Model::~Qwen3Model() {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         if (threadOffload) {
             ShutdownRuntime();
             threadOffload.reset();
@@ -1529,7 +1529,7 @@ namespace fastllm {
     }
 
     bool Qwen3Model::CanUseGPUForward() const {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         if (threadOffload) return false; // 固定设备权重的快速路径与动态执行视图不共用。
 #endif
 #ifdef USE_CUDA
@@ -1621,7 +1621,7 @@ namespace fastllm {
 
     void Qwen3Model::OnAutoWarmupFinished() {
 #ifdef USE_CUDA
-        if (GetFastllmEnv().cudaGraph) {
+        if (GetWeaveInferEnv().cudaGraph) {
             if (threadTpWorkerGroup.HasWorkers()) {
                 threadTpWorkerGroup.Stop();
             }
@@ -1674,7 +1674,7 @@ namespace fastllm {
 
     void Qwen3Model::PreCaptureCudaGraphAfterWarmup() {
 #ifdef USE_CUDA
-        if (!GetFastllmEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
+        if (!GetWeaveInferEnv().cudaGraph || autoWarmupRunning.load() || GetKVCacheInCPU()) {
             return;
         }
         std::vector<int> devices;
@@ -2531,8 +2531,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int Qwen3Model::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Qwen3Model::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         Data attentionMaskCopy(attentionMask), positionIdsCopy(positionIds);
@@ -2555,8 +2555,8 @@ namespace fastllm {
                          &batchLogits)[0];
     }
 /*
-    std::vector <int> Qwen3Model::ForwardBatchV2(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Qwen3Model::ForwardBatchV2(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         int maxLen = inputIds.dims[1];
@@ -2626,10 +2626,10 @@ namespace fastllm {
                 }
                 float ropeScale = (rope_type == RoPEType::LINEAR_SCALE) ? rope_factor : 1.0f;
                 RMSNorm(q, this->weight["model.layers." + std::to_string(i) + ".self_attn.q_norm.weight"], rms_norm_eps, q);
-                fastllm::RopeEncoding(q, positionIds, rotary_dim, curRopeTheta, ropeScale);
+                weaveinfer::RopeEncoding(q, positionIds, rotary_dim, curRopeTheta, ropeScale);
 
                 RMSNorm(k, this->weight["model.layers." + std::to_string(i) + ".self_attn.k_norm.weight"], rms_norm_eps, k);
-                fastllm::RopeEncoding(k, positionIds, rotary_dim, curRopeTheta, ropeScale);
+                weaveinfer::RopeEncoding(k, positionIds, rotary_dim, curRopeTheta, ropeScale);
 
                 PermuteSelf(q, {0, 2, 1, 3});
                 PermuteSelf(k, {0, 2, 1, 3});
@@ -3108,7 +3108,7 @@ namespace fastllm {
         const std::vector <GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
 #endif
         int seqLen = inputIds.dims[1];
@@ -3185,7 +3185,7 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
             offloadScope.Enter(i);
 #endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
@@ -3247,7 +3247,7 @@ namespace fastllm {
             MLPBlock(&attenInput, &weight[swigluWeightName], &weight[downWeightName], &v, &q, &hiddenStates);
         }
 
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Enter(-1);
 #endif
         std::vector <int> lastRet;
@@ -3258,17 +3258,17 @@ namespace fastllm {
             pastKeyValues, generationConfigs, lastTokens,
             retLogits, lastRet
         );
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Finish();
 #endif
         return lastRet;
     }
 
-    std::vector <int> Qwen3Model::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Qwen3Model::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
 #endif
         int maxLen = inputIds.dims[1];
@@ -3286,7 +3286,7 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
             offloadScope.Enter(i);
 #endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
@@ -3377,8 +3377,8 @@ namespace fastllm {
                     cosDataPtr = new Data(DataType::FLOAT32, {(int)this->cos.size(), (int)this->cos[0].size()}, pair.second);
                 }
 
-                fastllm::LlamaRotatePosition2D(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                fastllm::LlamaRotatePosition2D(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                 PermuteSelf(q, {0, 2, 1, 3});
                 PermuteSelf(k, {0, 2, 1, 3});
@@ -3471,7 +3471,7 @@ namespace fastllm {
             lastHiddenStates = &hiddenStates;
         }
 
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Enter(-1);
 #endif
         std::vector <int> lastRet;
@@ -3548,7 +3548,7 @@ namespace fastllm {
         if (cosDataPtr != &cosData)
             delete cosDataPtr;
 
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Finish();
 #endif
         return lastRet;
@@ -3563,7 +3563,7 @@ namespace fastllm {
                                                const std::vector <GenerationConfig> &generationConfigs,
                                                const LastTokensManager &lastTokens,
                                                std::vector <std::vector <float>*> *retLogits) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         ThreadWeightOffload::Forward offloadScope(threadOffload.get(), batch, inputIds.Count(0));
 #endif
         int seqLen = inputIds.dims[1];
@@ -3618,7 +3618,7 @@ namespace fastllm {
 
         int seqlen = hiddenStates.dims[1];
         for (int i = 0; i < block_cnt; i++) {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
             offloadScope.Enter(i);
 #endif
             ApplyDeviceMap(this->deviceMap, i + 1, block_cnt);
@@ -3748,8 +3748,8 @@ namespace fastllm {
                     }
                 }
 
-                fastllm::LlamaRotatePosition2D(q, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                fastllm::LlamaRotatePosition2D(k, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(q, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(k, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                 Data attenOutput = Data(this->dataType);
                 int total = 0;
@@ -3889,7 +3889,7 @@ namespace fastllm {
             }
         }
 
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Enter(-1);
 #endif
         std::vector <int> lastRet;
@@ -3904,7 +3904,7 @@ namespace fastllm {
             delete sinDataPtr;
         if (cosDataPtr != &cosData)
             delete cosDataPtr;
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         offloadScope.Finish();
 #endif
         return lastRet;
@@ -3919,8 +3919,8 @@ namespace fastllm {
 
     void Qwen3Model::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

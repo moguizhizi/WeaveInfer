@@ -101,9 +101,9 @@ def main():
     parser.add_argument("--service", action="append", required=True, help="repeat for every P/D/full service; used outside timing")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    args.token = os.environ.get("FT_PD_TOKEN", "")
+    args.token = os.environ.get("WEAVEINFER_PD_TOKEN", "")
     if not args.token:
-        parser.error("FT_PD_TOKEN is required")
+        parser.error("WEAVEINFER_PD_TOKEN is required")
     if args.cache_state not in ("off", "warm"):
         parser.error("cache-state must be off or warm; cold runs require a separate cache-clear protocol")
     ids = json.loads(args.prompt_token_ids.read_text())

@@ -7,7 +7,7 @@
 #include <sstream>
 #include <cstring>
 
-namespace fastllm {
+namespace weaveinfer {
     XlmRobertaModel::XlmRobertaModel() {
         this->model_struct = "xlmroberta";
         this->model_type = "xlmroberta";
@@ -60,10 +60,10 @@ namespace fastllm {
                 std::fill(&attention_mask[i * len * len + j * len], &attention_mask[i * len * len + j * len + tokens[i].size()], 0.0f);
             }            
         }
-        inputIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, ids));
-        attentionMask.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len, len}, attention_mask));
-        tokenTypeIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, token_type_ids));
-        positionIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, position_ids));
+        inputIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, ids));
+        attentionMask.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len, len}, attention_mask));
+        tokenTypeIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, token_type_ids));
+        positionIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, position_ids));
     }
 
     std::vector <std::vector <float> > XlmRobertaModel::ForwardAll(

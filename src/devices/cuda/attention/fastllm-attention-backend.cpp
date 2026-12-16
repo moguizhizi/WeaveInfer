@@ -8,7 +8,7 @@
 #include <tuple>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         std::mutex graphResourceMutex;
         std::map<const void*, std::vector<std::function<void()>>> graphResources;

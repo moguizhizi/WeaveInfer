@@ -2,8 +2,8 @@
 // Created by huangyuyang on 6/30/25.
 //
 
-#ifndef FASTLLM_HUNYUAN_H
-#define FASTLLM_HUNYUAN_H
+#ifndef WEAVEINFER_HUNYUAN_H
+#define WEAVEINFER_HUNYUAN_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class HunyuanModel : public basellm {
     public:
         HunyuanModel (); // 构造函数
@@ -87,4 +87,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_HUNYUAN_H
+#endif //WEAVEINFER_HUNYUAN_H

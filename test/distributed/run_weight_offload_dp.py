@@ -14,7 +14,7 @@ from generation_alignment import compare_generation_top5
 from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import make_model
 from run_weight_offload import ENABLE, check_dense_ranks
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 def main():
@@ -34,7 +34,7 @@ def main():
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token='w0')),
                                         unk_token='w0')
     tokenizer.save_pretrained(model)
-    os.environ['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
+    os.environ['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
     modes = [('baseline', []), ('copy', ['--cpu-offload-gb', '20']),
              ('uva', ['--cpu-offload-gb', '20', '--offload-backend', 'uva']),
              ('prefetch', ['--offload-group-size', '4'])]

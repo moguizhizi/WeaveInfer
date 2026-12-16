@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace expert_budget {
 namespace fs = std::filesystem;
 
@@ -123,4 +123,4 @@ inline size_t HostRows(uint64_t budget, uint64_t full, int layers, int experts, 
 }
 
 } // namespace expert_budget
-} // namespace fastllm
+} // namespace weaveinfer

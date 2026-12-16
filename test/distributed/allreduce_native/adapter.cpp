@@ -11,7 +11,7 @@ thread_local std::string lastError;
 struct Handle {
     cudaStream_t stream = nullptr;
     ncclComm_t comm = nullptr;
-    std::unique_ptr<fastllm::distributed::ProcessAllReduce> ft;
+    std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> ft;
 };
 
 /** 将 CUDA 错误转换为由 Python 协调器处理的异常。 */
@@ -95,7 +95,7 @@ int ar_create(int device, int world, int rank, int mode, const void *id,
         std::memcpy(&unique, id, sizeof(unique));
         CheckNccl(ncclCommInitRank(&handle->comm, world, unique, rank));
         if (mode != 0) {
-            handle->ft = std::make_unique<fastllm::distributed::ProcessAllReduce>(
+            handle->ft = std::make_unique<weaveinfer::distributed::ProcessAllReduce>(
                 handle->stream, handle->comm, mode == 1);
         }
         *output = handle.release();

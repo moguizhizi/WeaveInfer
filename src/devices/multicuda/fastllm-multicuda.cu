@@ -25,7 +25,7 @@
 #include "fastllm-multicuda.cuh"
 #include "fastllm.h"
 #include "utils.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #include "devices/cpu/alivethreadpool.h"
 #include "devices/cpu/cpudevice.h"
@@ -250,7 +250,7 @@ std::map <int, int> multiCudaCurrentRatios;
 static std::set<int> multiCudaExplicitRatioDevices;
 
 static bool FastllmMultiCudaLayerBalanceDisabled() {
-    const char *env = std::getenv("FASTLLM_DISABLE_MULTICUDA_LAYER_BALANCE");
+    const char *env = std::getenv("WEAVEINFER_DISABLE_MULTICUDA_LAYER_BALANCE");
     if (env == nullptr || env[0] == '\0') {
         return false;
     }
@@ -459,7 +459,7 @@ void BalanceMultiCudaPairedHalfDivisionSchemeSizesByLayer(const std::string &wei
     }
 }
 
-static void BalanceDivisionSchemeByLayer(const fastllm::Data &weight,
+static void BalanceDivisionSchemeByLayer(const weaveinfer::Data &weight,
                                          const std::vector<int> &devices,
                                          DivisionScheme &scheme,
                                          bool explicitDeviceRatios) {
@@ -569,52 +569,52 @@ static int LcmInt(int a, int b) {
     return a / GcdInt(a, b) * b;
 }
 
-static bool IsGGUFTensor(const fastllm::Data &data) {
-    return data.dataType == fastllm::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
+static bool IsGGUFTensor(const weaveinfer::Data &data) {
+    return data.dataType == weaveinfer::DataType::DATA_GGUF_FORMAT && data.ggmlType >= 0;
 }
 
-static int GetGGUFBlockSize(const fastllm::Data &data) {
+static int GetGGUFBlockSize(const weaveinfer::Data &data) {
     return IsGGUFTensor(data) ? (int)ggml_blck_size((ggml_type)data.ggmlType) : 1;
 }
 
-static size_t GetGGUFRowBytes(const fastllm::Data &data, int columns) {
+static size_t GetGGUFRowBytes(const weaveinfer::Data &data, int columns) {
     int blockSize = GetGGUFBlockSize(data);
-    fastllm::AssertInFastLLM(blockSize > 0 && columns % blockSize == 0,
+    weaveinfer::AssertInFastLLM(blockSize > 0 && columns % blockSize == 0,
                              "GGUF split requires aligned columns, got " + std::to_string(columns) +
                              " for block size " + std::to_string(blockSize) + ".\n");
     return ggml_row_size((ggml_type)data.ggmlType, columns);
 }
 
-static bool IsRowContiguousNumaGateUpSource(const fastllm::Data &data) {
-    if (data.tpPackType != fastllm::TP_PACK_GATEUP || data.numasData.empty()) {
+static bool IsRowContiguousNumaGateUpSource(const weaveinfer::Data &data) {
+    if (data.tpPackType != weaveinfer::TP_PACK_GATEUP || data.numasData.empty()) {
         return false;
     }
     if (IsGGUFTensor(data)) {
         return true;
     }
-    return data.dataType == fastllm::DataType::FLOAT32 ||
-           data.dataType == fastllm::DataType::BFLOAT16 ||
-           data.dataType == fastllm::DataType::FLOAT16 ||
-           data.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128 ||
-           data.dataType == fastllm::DataType::FP8_E4M3_PERCHANNEL;
+    return data.dataType == weaveinfer::DataType::FLOAT32 ||
+           data.dataType == weaveinfer::DataType::BFLOAT16 ||
+           data.dataType == weaveinfer::DataType::FLOAT16 ||
+           data.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
+           data.dataType == weaveinfer::DataType::FP8_E4M3_PERCHANNEL;
 }
 
-static size_t GetRowContiguousNumaGateUpRowBytes(const fastllm::Data &data, int columns) {
+static size_t GetRowContiguousNumaGateUpRowBytes(const weaveinfer::Data &data, int columns) {
     return IsGGUFTensor(data) ? GetGGUFRowBytes(data, columns)
-                              : fastllm::GetDataBytes(data.dataType, 1, columns);
+                              : weaveinfer::GetDataBytes(data.dataType, 1, columns);
 }
 
-static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
+static int GetMultiCudaSplitUnit(const weaveinfer::Data &data, int splitAxis) {
     int unit = data.groupCnt <= 0 ? 128 : data.groupCnt;
-    if (data.dataType == fastllm::DataType::FP8_E4M3) {
+    if (data.dataType == weaveinfer::DataType::FP8_E4M3) {
         int blockSize = splitAxis == 0 ? data.blockK : data.blockM;
         if (blockSize > 0) {
             unit = blockSize;
         }
-    } else if (data.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128) {
+    } else if (data.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128) {
         unit = 128;
     }
-    if (data.dataType == fastllm::DataType::NVFP4) {
+    if (data.dataType == weaveinfer::DataType::NVFP4) {
         if (data.blockK > 0) {
             unit = LcmInt(unit, data.blockK);
         }
@@ -631,7 +631,7 @@ static int GetMultiCudaSplitUnit(const fastllm::Data &data, int splitAxis) {
     return std::max(1, unit);
 }
 
-static int GetGGUFHeadSplitUnit(const fastllm::Data &data, int widthPerHead) {
+static int GetGGUFHeadSplitUnit(const weaveinfer::Data &data, int widthPerHead) {
     if (!IsGGUFTensor(data)) {
         return 1;
     }
@@ -640,9 +640,9 @@ static int GetGGUFHeadSplitUnit(const fastllm::Data &data, int widthPerHead) {
     return std::max(1, blockSize / gcd);
 }
 
-static void SetLocalQKVPackMeta(fastllm::Data *local, const fastllm::Data &weight,
+static void SetLocalQKVPackMeta(weaveinfer::Data *local, const weaveinfer::Data &weight,
                                 const std::vector<std::pair<int, int> > &div) {
-    if (local == nullptr || weight.tpPackType != fastllm::TP_PACK_QKV) {
+    if (local == nullptr || weight.tpPackType != weaveinfer::TP_PACK_QKV) {
         return;
     }
     int headDim = std::max(1, weight.tpHeadDim);
@@ -666,7 +666,7 @@ static void SetLocalQKVPackMeta(fastllm::Data *local, const fastllm::Data &weigh
     }
 }
 
-static void InitMultiCudaLocalTensorMeta(const fastllm::Data &src, fastllm::Data &dst) {
+static void InitMultiCudaLocalTensorMeta(const weaveinfer::Data &src, weaveinfer::Data &dst) {
     dst.name = src.name;
     dst.isModelWeight = src.isModelWeight;
     dst.weightType = src.weightType;
@@ -686,11 +686,11 @@ static void InitMultiCudaLocalTensorMeta(const fastllm::Data &src, fastllm::Data
     // carries the tensor-level dequant multipliers needed when preparing the
     // Marlin layout, so every tensor-parallel shard must retain that metadata.
     // Shape-dependent scale arrays for other formats are split below instead.
-    if (src.dataType == fastllm::DataType::NVFP4_BLOCK_16) {
+    if (src.dataType == weaveinfer::DataType::NVFP4_BLOCK_16) {
         dst.scales = src.scales;
     }
     dst.perChannelAxis = src.perChannelAxis;
-    dst.isGGUFData = src.isGGUFData || src.dataType == fastllm::DataType::DATA_GGUF_FORMAT;
+    dst.isGGUFData = src.isGGUFData || src.dataType == weaveinfer::DataType::DATA_GGUF_FORMAT;
     dst.ggmlType = src.ggmlType;
     dst.IsRepacked = src.IsRepacked;
     dst.disableGGUFRepack = src.disableGGUFRepack;
@@ -703,22 +703,22 @@ static void InitMultiCudaLocalTensorMeta(const fastllm::Data &src, fastllm::Data
     dst.tpSplitUnit = src.tpSplitUnit;
 }
 
-static fastllm::Data *CreateMultiCudaLocalTensor(const fastllm::Data &src, const std::vector <int> &dims) {
-    fastllm::Data *local = nullptr;
+static weaveinfer::Data *CreateMultiCudaLocalTensor(const weaveinfer::Data &src, const std::vector <int> &dims) {
+    weaveinfer::Data *local = nullptr;
     if (dims.empty()) {
-        local = new fastllm::Data(src.dataType);
-    } else if (src.dataType == fastllm::DataType::DATA_GGUF_FORMAT) {
-        fastllm::AssertInFastLLM(src.ggmlType >= 0,
+        local = new weaveinfer::Data(src.dataType);
+    } else if (src.dataType == weaveinfer::DataType::DATA_GGUF_FORMAT) {
+        weaveinfer::AssertInFastLLM(src.ggmlType >= 0,
                                  "GGUF tensor \"" + src.name + "\" is missing ggmlType when creating multicuda local tensor.\n");
-        local = new fastllm::Data(src.dataType, src.ggmlType, dims);
+        local = new weaveinfer::Data(src.dataType, src.ggmlType, dims);
     } else {
-        local = new fastllm::Data(src.dataType, dims);
+        local = new weaveinfer::Data(src.dataType, dims);
     }
     InitMultiCudaLocalTensorMeta(src, *local);
     return local;
 }
 
-static void ClearGGUFExtraCudaCaches(fastllm::Data &data) {
+static void ClearGGUFExtraCudaCaches(weaveinfer::Data &data) {
 #ifdef USE_CUDA
     if (!IsGGUFTensor(data)) {
         return;
@@ -738,7 +738,7 @@ static void ClearGGUFExtraCudaCaches(fastllm::Data &data) {
     data.extraCudaHalfData.clear();
 }
 
-static void ResetMultiDeviceData(fastllm::Data &data) {
+static void ResetMultiDeviceData(weaveinfer::Data &data) {
     if (!data.multiDeviceData) {
         data.ClearTensorParallelLayout();
         return;
@@ -751,7 +751,7 @@ static void ResetMultiDeviceData(fastllm::Data &data) {
     data.ClearTensorParallelLayout();
 }
 
-void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool copyData) {
+void CopyToMultiDevices(weaveinfer::Data &data, std::vector <int> devices, bool copyData) {
     if (data.multiDeviceData) {
         return;
     }
@@ -759,7 +759,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
     int oriId = FastllmCudaGetDevice();
 
     if (copyData) {
-        bool srcOnGpu = (data.dataDevice == fastllm::DataDevice::CUDA && data.cudaData != nullptr);
+        bool srcOnGpu = (data.dataDevice == weaveinfer::DataDevice::CUDA && data.cudaData != nullptr);
         int srcDevice = srcOnGpu ? GetPointerDeviceId(data.cudaData) : -1;
         if (srcOnGpu && srcDevice < 0) {
             srcDevice = data.dataDeviceIds.empty() ? FastllmCudaGetDevice() : data.dataDeviceIds[0];
@@ -770,7 +770,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
             for (int device : devices) {
                 FastllmCudaSetDevice(device);
                 auto *local = CreateMultiCudaLocalTensor(data, data.dims);
-                local->dataDevice = fastllm::DataDevice::CUDA;
+                local->dataDevice = weaveinfer::DataDevice::CUDA;
                 local->dataDeviceIds = {device};
                 if (!data.expansionDims.empty() && data.expansionSize > 0) {
                     // Cache tensors often have logical dims smaller than their backing
@@ -783,7 +783,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
                 } else {
                     local->Allocate(false);
                 }
-                fastllm::AssertInFastLLM(local->expansionBytes >= bytes,
+                weaveinfer::AssertInFastLLM(local->expansionBytes >= bytes,
                                          "MultiCuda replicated tensor allocation is smaller than its source layout.\n");
 
                 if (device == srcDevice) {
@@ -802,17 +802,17 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
                 data.multiDeviceDatas[device] = local;
             }
         } else {
-            data.ToDevice(fastllm::DataDevice::CPU);
-            fastllm::AssertInFastLLM(
+            data.ToDevice(weaveinfer::DataDevice::CPU);
+            weaveinfer::AssertInFastLLM(
                 data.dims.empty() || data.Count(0) == 0 || data.cpuData != nullptr,
                 "CopyToMultiDevices cannot replicate a metadata-only tensor without a payload.\n");
             for (int device : devices) {
                 int mallocType = 0;
                 std::string specialId = "";
                 SwitchDeviceAndGetInfos(device, specialId, mallocType);
-                fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
+                weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU :weaveinfer::DataDevice::CUDA);
 
-                data.multiDeviceDatas[device] = new fastllm::Data();
+                data.multiDeviceDatas[device] = new weaveinfer::Data();
                 data.multiDeviceDatas[device]->CopyFrom(data);
                 InitMultiCudaLocalTensorMeta(data, *data.multiDeviceDatas[device]);
                 data.multiDeviceDatas[device]->ToDevice(dataDevice, std::vector <int> {device});
@@ -831,7 +831,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
             int mallocType = 0;
             std::string specialId = "";
             SwitchDeviceAndGetInfos(device, specialId, mallocType);
-            fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
+            weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU :weaveinfer::DataDevice::CUDA);
             data.multiDeviceDatas[device] = CreateMultiCudaLocalTensor(data, data.dims);
             data.multiDeviceDatas[device]->dataDevice = dataDevice;
             data.multiDeviceDatas[device]->dataDeviceIds = {device};
@@ -840,7 +840,7 @@ void CopyToMultiDevices(fastllm::Data &data, std::vector <int> devices, bool cop
     FastllmCudaSetDevice(oriId);
 }
 
-void PrepareMultiCudaReplicatedData(fastllm::Data &data, std::vector <int> devices, bool copyData) {
+void PrepareMultiCudaReplicatedData(weaveinfer::Data &data, std::vector <int> devices, bool copyData) {
     if (data.IsTensorParallelReplicated() && data.multiDeviceData) {
         return;
     }
@@ -848,23 +848,23 @@ void PrepareMultiCudaReplicatedData(fastllm::Data &data, std::vector <int> devic
     auto oriDeviceIds = data.dataDeviceIds;
     ResetMultiDeviceData(data);
     CopyToMultiDevices(data, devices, copyData);
-    if (copyData && oriDevice == fastllm::DataDevice::CUDA) {
+    if (copyData && oriDevice == weaveinfer::DataDevice::CUDA) {
         data.ToDevice(oriDevice, oriDeviceIds, true);
     }
-    data.tpLayout = fastllm::TP_LAYOUT_REPLICATED;
+    data.tpLayout = weaveinfer::TP_LAYOUT_REPLICATED;
     data.tpAxis = -1;
     data.tpGlobalDims = data.dims;
 }
 
-void PrepareMultiCudaShardedData(fastllm::Data &data, std::vector <int> devices,
+void PrepareMultiCudaShardedData(weaveinfer::Data &data, std::vector <int> devices,
     const std::vector <int> &globalDims, int axis, DivisionScheme divisionScheme) {
     ResetMultiDeviceData(data);
     data.multiDeviceData = true;
-    data.tpLayout = fastllm::TP_LAYOUT_SHARDED;
+    data.tpLayout = weaveinfer::TP_LAYOUT_SHARDED;
     data.tpAxis = axis;
     data.tpGlobalDims = globalDims;
     data.tpRanges = divisionScheme;
-    data.dataDevice = fastllm::DataDevice::CUDA;
+    data.dataDevice = weaveinfer::DataDevice::CUDA;
     data.dataDeviceIds = devices;
     data.Resize(globalDims);
     int oriId = FastllmCudaGetDevice();
@@ -872,7 +872,7 @@ void PrepareMultiCudaShardedData(fastllm::Data &data, std::vector <int> devices,
         int mallocType = 0;
         std::string specialId = "";
         SwitchDeviceAndGetInfos(device, specialId, mallocType);
-        fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU : fastllm::DataDevice::CUDA);
+        weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU : weaveinfer::DataDevice::CUDA);
         std::vector <int> localDims = globalDims;
         int len = 0;
         for (auto &range : divisionScheme[device]) {
@@ -887,9 +887,9 @@ void PrepareMultiCudaShardedData(fastllm::Data &data, std::vector <int> devices,
     FastllmCudaSetDevice(oriId);
 }
 
-DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios) {
+DivisionScheme BuildMultiCudaRowSplitScheme(weaveinfer::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios) {
     DivisionScheme divisionScheme;
-    if (weight.tpPackType == fastllm::TP_PACK_QKV) {
+    if (weight.tpPackType == weaveinfer::TP_PACK_QKV) {
         int kvHeads = weight.tpKVHeads;
         int qHeads = weight.tpQHeads;
         int headDim = weight.tpHeadDim;
@@ -897,15 +897,15 @@ DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <
         int qWidth = qHeads * headDim;
         int kvWidth = kvHeads * headDim;
         int headUnit = GetGGUFHeadSplitUnit(weight, group * headDim);
-        fastllm::AssertInFastLLM(kvHeads > 0 && qHeads > 0 && headDim > 0 && qHeads % kvHeads == 0,
+        weaveinfer::AssertInFastLLM(kvHeads > 0 && qHeads > 0 && headDim > 0 && qHeads % kvHeads == 0,
                                  "QKV tensor parallel requires valid q/kv head metadata.\n");
-        fastllm::AssertInFastLLM(!IsGGUFTensor(weight) || kvHeads % headUnit == 0,
+        weaveinfer::AssertInFastLLM(!IsGGUFTensor(weight) || kvHeads % headUnit == 0,
                                  "GGUF QKV tensor parallel requires kv heads aligned to head unit " +
                                  std::to_string(headUnit) + ".\n");
         if ((int)devices.size() > kvHeads) {
-            fastllm::AssertInFastLLM(!IsGGUFTensor(weight),
+            weaveinfer::AssertInFastLLM(!IsGGUFTensor(weight),
                                      "GGUF QKV tensor parallel doesn't support splitting one KV head across devices.\n");
-            fastllm::AssertInFastLLM((int)devices.size() <= qHeads,
+            weaveinfer::AssertInFastLLM((int)devices.size() <= qHeads,
                                      "QKV tensor parallel has more devices than query heads.\n");
             int offset = 0;
             for (int kv = 0; kv < kvHeads; kv++) {
@@ -924,7 +924,7 @@ DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <
                     int deviceId = groupDevices[j];
                     int qSt = kv * group + qPoints[j];
                     int qEnd = kv * group + qPoints[j + 1];
-                    fastllm::AssertInFastLLM(qSt < qEnd && qEnd <= (kv + 1) * group,
+                    weaveinfer::AssertInFastLLM(qSt < qEnd && qEnd <= (kv + 1) * group,
                                              "QKV tensor parallel got invalid query head split.\n");
                     divisionScheme[deviceId].push_back({qSt * headDim, qEnd * headDim});
                     divisionScheme[deviceId].push_back({qWidth + kv * headDim, qWidth + (kv + 1) * headDim});
@@ -947,10 +947,10 @@ DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <
         return divisionScheme;
     }
 
-    if (weight.tpPackType == fastllm::TP_PACK_GATEUP) {
+    if (weight.tpPackType == weaveinfer::TP_PACK_GATEUP) {
         int mid = weight.dims[0] / 2;
         int unit = GetMultiCudaSplitUnit(weight, 0);
-        fastllm::AssertInFastLLM(!IsGGUFTensor(weight) || mid % unit == 0,
+        weaveinfer::AssertInFastLLM(!IsGGUFTensor(weight) || mid % unit == 0,
                                  "GGUF GateUp tensor parallel requires aligned split unit " +
                                  std::to_string(unit) + ".\n");
         std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, mid, unit);
@@ -964,7 +964,7 @@ DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <
     }
 
     int unit = GetMultiCudaSplitUnit(weight, 0);
-    fastllm::AssertInFastLLM(!IsGGUFTensor(weight) || weight.dims[0] % unit == 0,
+    weaveinfer::AssertInFastLLM(!IsGGUFTensor(weight) || weight.dims[0] % unit == 0,
                              "GGUF row split requires aligned split unit " + std::to_string(unit) + ".\n");
     std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, weight.dims[0], unit);
     for (int i = 0; i < devices.size(); i++) {
@@ -973,12 +973,12 @@ DivisionScheme BuildMultiCudaRowSplitScheme(fastllm::Data &weight, std::vector <
     return divisionScheme;
 }
 
-DivisionScheme BuildMultiCudaColumnSplitScheme(fastllm::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios) {
+DivisionScheme BuildMultiCudaColumnSplitScheme(weaveinfer::Data &weight, std::vector <int> &devices, std::map <int, int> &ratios) {
     DivisionScheme divisionScheme;
-    fastllm::AssertInFastLLM(weight.dims.size() == 2,
+    weaveinfer::AssertInFastLLM(weight.dims.size() == 2,
                              "Column split requires 2D weight \"" + weight.name + "\".\n");
     int unit = GetMultiCudaSplitUnit(weight, 1);
-    fastllm::AssertInFastLLM(!IsGGUFTensor(weight) || weight.dims[1] % unit == 0,
+    weaveinfer::AssertInFastLLM(!IsGGUFTensor(weight) || weight.dims[1] % unit == 0,
                              "GGUF column split requires aligned split unit " + std::to_string(unit) + ".\n");
     std::vector <int> points = FastllmMultiCudaGetSplitPoints(devices, ratios, weight.dims[1], unit);
     for (int i = 0; i < devices.size(); i++) {
@@ -987,7 +987,7 @@ DivisionScheme BuildMultiCudaColumnSplitScheme(fastllm::Data &weight, std::vecto
     return divisionScheme;
 }
 
-bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias, 
+bool SplitMultiCudaWeight(weaveinfer::Data &weight, weaveinfer::Data &bias,
                     std::vector <int> &multiCudaCurrentDevices, DivisionScheme &divisionScheme, int splitAxis,
                     bool explicitDeviceRatios, bool directLocalMemory) {
     int deviceNum = multiCudaCurrentDevices.size();
@@ -1014,26 +1014,26 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
     if (hasRequestedLocalTensors()) {
         return true;
     }
-    fastllm::AssertInFastLLM(weight.dataType != fastllm::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
+    weaveinfer::AssertInFastLLM(weight.dataType != weaveinfer::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
                              "GGUF weight \"" + weight.name + "\" is missing ggmlType before multicuda split.\n");
     bool useCpuWeightSource = weight.cpuData != nullptr;
     if (!useCpuWeightSource &&
-        (weight.dataDevice != fastllm::DataDevice::CUDA || weight.cudaData == nullptr ||
+        (weight.dataDevice != weaveinfer::DataDevice::CUDA || weight.cudaData == nullptr ||
          weight.dataDeviceIds.size() == 0 || weight.dataDeviceIds[0] != rootDevice)) {
-        weight.ToDevice(fastllm::DataDevice::CUDA, {rootDevice}, true);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA, {rootDevice}, true);
         if (weight.cudaData == nullptr) {
-            fastllm::ErrorInFastLLM("SplitMultiCudaWeight failed to move weight \"" + weight.name +
+            weaveinfer::ErrorInFastLLM("SplitMultiCudaWeight failed to move weight \"" + weight.name +
                                     "\" to CUDA root device " + std::to_string(rootDevice) + ".\n");
         }
     }
     void *sourceWeightData = useCpuWeightSource ? (void*)weight.cpuData : weight.cudaData;
     int sourceWeightType = useCpuWeightSource ? 0 : 1;
     if (bias.dims.size() > 0 &&
-        (bias.dataDevice != fastllm::DataDevice::CUDA || bias.cudaData == nullptr ||
+        (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.cudaData == nullptr ||
          bias.dataDeviceIds.size() == 0 || bias.dataDeviceIds[0] != rootDevice)) {
-        bias.ToDevice(fastllm::DataDevice::CUDA, {rootDevice}, true);
+        bias.ToDevice(weaveinfer::DataDevice::CUDA, {rootDevice}, true);
         if (bias.cudaData == nullptr) {
-            fastllm::ErrorInFastLLM("SplitMultiCudaWeight failed to move bias \"" + bias.name +
+            weaveinfer::ErrorInFastLLM("SplitMultiCudaWeight failed to move bias \"" + bias.name +
                                     "\" to CUDA root device " + std::to_string(rootDevice) + ".\n");
         }
     }
@@ -1081,7 +1081,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
     if (hasBias) {
         cudaBiasData = (float*)FastllmCudaMalloc(biasBytes);
         if (cudaBiasData == nullptr) {
-            fastllm::ErrorInFastLLM("SplitMultiCudaWeight failed to allocate temporary bias for \"" +
+            weaveinfer::ErrorInFastLLM("SplitMultiCudaWeight failed to allocate temporary bias for \"" +
                                     weight.name + "\".\n");
         }
         state = cudaMemcpy(cudaBiasData, (uint8_t *) bias.cudaData, biasBytes, cudaMemcpyDeviceToDevice);
@@ -1100,7 +1100,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         int deviceId = multiCudaCurrentDevices[i], mallocType = 0;
         std::string specialId = "";
         SwitchDeviceAndGetInfos(deviceId, specialId, mallocType);
-        fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
+        weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU :weaveinfer::DataDevice::CUDA);
 
         auto &div = divisionScheme[deviceId];
         int len = 0;
@@ -1192,8 +1192,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128) {
-                size_t rowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
+            } else if (weight.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128) {
+                size_t rowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
                 }
@@ -1215,8 +1215,8 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::FP8_E4M3_PERCHANNEL) {
-                size_t rowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
+            } else if (weight.dataType == weaveinfer::DataType::FP8_E4M3_PERCHANNEL) {
+                size_t rowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
                 }
@@ -1238,18 +1238,18 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4 &&
+            } else if (weight.dataType == weaveinfer::DataType::NVFP4 &&
                        weight.scales.empty() && weight.blockK > 0 && weight.blockM > 0) {
-                size_t rowBytes = fastllm::GetNVFP4WeightBytes(1, m);
-                size_t srcWeightBytes = fastllm::GetNVFP4WeightBytes(k, m);
-                size_t dstWeightBytes = fastllm::GetNVFP4WeightBytes(len, m);
+                size_t rowBytes = weaveinfer::GetNVFP4WeightBytes(1, m);
+                size_t srcWeightBytes = weaveinfer::GetNVFP4WeightBytes(k, m);
+                size_t dstWeightBytes = weaveinfer::GetNVFP4WeightBytes(len, m);
                 size_t scaleCols = static_cast<size_t>((m - 1) / weight.blockM + 1);
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
                 }
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    fastllm::AssertInFastLLM(it.first % weight.blockK == 0 && copyLen % weight.blockK == 0,
+                    weaveinfer::AssertInFastLLM(it.first % weight.blockK == 0 && copyLen % weight.blockK == 0,
                                              "NVFP4 tensor parallel row split should align to blockK.\n");
                     state = cudaMemcpy((uint8_t*)deviceWeightData + (size_t)curLen * rowBytes,
                                        (uint8_t*)sourceWeightData + (size_t)it.first * rowBytes,
@@ -1276,10 +1276,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
-                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E8M0 ||
-                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0) {
-                size_t rowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
+            } else if (weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16 ||
+                       weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16_E8M0 ||
+                       weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_32_E8M0) {
+                size_t rowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
                 }
@@ -1373,13 +1373,13 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     dstOffsetBytes += copyBytes;
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128) {
-                size_t srcRowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
-                size_t dstRowBytes = fastllm::GetDataBytes(weight.dataType, 1, len);
+            } else if (weight.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128) {
+                size_t srcRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
+                size_t dstRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, len);
                 size_t dstOffsetBytes = 0;
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    fastllm::AssertInFastLLM(it.first % 128 == 0 && copyLen % 128 == 0,
+                    weaveinfer::AssertInFastLLM(it.first % 128 == 0 && copyLen % 128 == 0,
                                              "FP8 block128 tensor parallel column split should align to 128.\n");
                     if (mallocType == 0) {
                         cudaSetDevice(rootDevice);
@@ -1399,9 +1399,9 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     dstOffsetBytes += copyBytes;
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::FP8_E4M3_PERCHANNEL) {
-                size_t srcRowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
-                size_t dstRowBytes = fastllm::GetDataBytes(weight.dataType, 1, len);
+            } else if (weight.dataType == weaveinfer::DataType::FP8_E4M3_PERCHANNEL) {
+                size_t srcRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
+                size_t dstRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, len);
                 size_t dstOffsetBytes = 0;
                 if (mallocType == 0) {
                     cudaSetDevice(rootDevice);
@@ -1428,18 +1428,18 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                                                 sizeof(float),
                                                 k, GetCudaMemcpyType(mallocType, 1), deviceId, rootDevice);
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4 &&
+            } else if (weight.dataType == weaveinfer::DataType::NVFP4 &&
                        weight.scales.empty() && weight.blockK > 0 && weight.blockM > 0) {
-                size_t srcRowBytes = fastllm::GetNVFP4WeightBytes(1, m);
-                size_t dstRowBytes = fastllm::GetNVFP4WeightBytes(1, len);
-                size_t srcWeightBytes = fastllm::GetNVFP4WeightBytes(k, m);
-                size_t dstWeightBytes = fastllm::GetNVFP4WeightBytes(k, len);
+                size_t srcRowBytes = weaveinfer::GetNVFP4WeightBytes(1, m);
+                size_t dstRowBytes = weaveinfer::GetNVFP4WeightBytes(1, len);
+                size_t srcWeightBytes = weaveinfer::GetNVFP4WeightBytes(k, m);
+                size_t dstWeightBytes = weaveinfer::GetNVFP4WeightBytes(k, len);
                 size_t srcScaleCols = static_cast<size_t>((m - 1) / weight.blockM + 1);
                 size_t dstScaleCols = static_cast<size_t>((len - 1) / weight.blockM + 1);
                 size_t scaleRows = static_cast<size_t>((k - 1) / weight.blockK + 1);
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    fastllm::AssertInFastLLM((it.first & 1) == 0 && (copyLen & 1) == 0 &&
+                    weaveinfer::AssertInFastLLM((it.first & 1) == 0 && (copyLen & 1) == 0 &&
                                              it.first % weight.blockM == 0 && copyLen % weight.blockM == 0,
                                              "NVFP4 tensor parallel column split should align to packed bytes and blockM.\n");
                     if (mallocType == 0) {
@@ -1467,19 +1467,19 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                     curLen += copyLen;
                 }
-            } else if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 ||
-                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_16_E8M0 ||
-                       weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0) {
+            } else if (weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16 ||
+                       weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16_E8M0 ||
+                       weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_32_E8M0) {
                 const size_t packedBlock = weight.dataType ==
-                        fastllm::DataType::NVFP4_BLOCK_32_E8M0 ? 32 : 16;
+                        weaveinfer::DataType::NVFP4_BLOCK_32_E8M0 ? 32 : 16;
                 const size_t blockBytes = weight.dataType ==
-                        fastllm::DataType::NVFP4_BLOCK_16 ?
+                        weaveinfer::DataType::NVFP4_BLOCK_16 ?
                     8 + sizeof(float) : packedBlock / 2 + sizeof(uint8_t);
-                size_t srcRowBytes = fastllm::GetDataBytes(weight.dataType, 1, m);
-                size_t dstRowBytes = fastllm::GetDataBytes(weight.dataType, 1, len);
+                size_t srcRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, m);
+                size_t dstRowBytes = weaveinfer::GetDataBytes(weight.dataType, 1, len);
                 for (auto &it : div) {
                     int copyLen = it.second - it.first;
-                    fastllm::AssertInFastLLM(
+                    weaveinfer::AssertInFastLLM(
                         it.first % packedBlock == 0 &&
                             copyLen % packedBlock == 0,
                         "Packed NVFP4 tensor parallel column split should "
@@ -1550,7 +1550,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         cudaBiasData = nullptr;
     }
 
-    if (weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 &&
+    if (weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16 &&
         weight.blockM == 16 && weight.dims.size() == 2 && m % 16 == 0 &&
         weight.nvfp4GroupScales.size() == (size_t)k * (m / 16)) {
         const size_t sourceGroups = (size_t)m / 16;
@@ -1574,7 +1574,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                 for (int row = 0; row < k; ++row) {
                     size_t dstGroup = 0;
                     for (auto &range : div) {
-                        fastllm::AssertInFastLLM(range.first % 16 == 0 && range.second % 16 == 0,
+                        weaveinfer::AssertInFastLLM(range.first % 16 == 0 && range.second % 16 == 0,
                                                  "NVFP4 scale split should align to 16.\n");
                         size_t firstGroup = (size_t)range.first / 16;
                         size_t groupCount = (size_t)(range.second - range.first) / 16;
@@ -1588,7 +1588,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
         }
     }
 
-    if (weight.dataType == fastllm::DataType::FP8_E4M3) {
+    if (weight.dataType == weaveinfer::DataType::FP8_E4M3) {
         for (int i = 0; i < multiCudaCurrentDevices.size(); i++) {
             int deviceId = multiCudaCurrentDevices[i], mallocType = 0;
             std::string specialId = "";
@@ -1616,7 +1616,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             if (splitAxis == 0) {
                 size_t oriKs = static_cast<size_t>((k - 1) / weight.blockK + 1);
                 size_t oriMs = static_cast<size_t>((m - 1) / weight.blockM + 1);
-                fastllm::AssertInFastLLM(weight.scales.size() == oriKs * oriMs && ms == oriMs,
+                weaveinfer::AssertInFastLLM(weight.scales.size() == oriKs * oriMs && ms == oriMs,
                                          "FP8 tensor parallel row split scale shape mismatch.\n");
                 std::vector<int> sourceScaleRows(ks, -1);
                 size_t localRow = 0;
@@ -1626,12 +1626,12 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     while (sourceRow < sourceEnd) {
                         size_t localScaleRow = localRow / static_cast<size_t>(weight.blockK);
                         size_t sourceScaleRow = sourceRow / static_cast<size_t>(weight.blockK);
-                        fastllm::AssertInFastLLM(localScaleRow < ks && sourceScaleRow < oriKs,
+                        weaveinfer::AssertInFastLLM(localScaleRow < ks && sourceScaleRow < oriKs,
                                                  "FP8 tensor parallel row split scale index overflow.\n");
                         if (sourceScaleRows[localScaleRow] < 0) {
                             sourceScaleRows[localScaleRow] = static_cast<int>(sourceScaleRow);
                         } else {
-                            fastllm::AssertInFastLLM(sourceScaleRows[localScaleRow] == (int)sourceScaleRow,
+                            weaveinfer::AssertInFastLLM(sourceScaleRows[localScaleRow] == (int)sourceScaleRow,
                                                      "FP8 tensor parallel row split crosses incompatible scale blocks.\n");
                         }
                         size_t localRemain = static_cast<size_t>(weight.blockK) -
@@ -1643,10 +1643,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                         sourceRow += step;
                     }
                 }
-                fastllm::AssertInFastLLM(localRow == static_cast<size_t>(curDevice->dims[0]),
+                weaveinfer::AssertInFastLLM(localRow == static_cast<size_t>(curDevice->dims[0]),
                                          "FP8 tensor parallel row split scale length mismatch.\n");
                 for (size_t row = 0; row < ks; row++) {
-                    fastllm::AssertInFastLLM(sourceScaleRows[row] >= 0,
+                    weaveinfer::AssertInFastLLM(sourceScaleRows[row] >= 0,
                                              "FP8 tensor parallel row split has an unmapped scale block.\n");
                     memcpy(curDevice->scales.data() + row * ms,
                            weight.scales.data() + static_cast<size_t>(sourceScaleRows[row]) * oriMs,
@@ -1655,7 +1655,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
             } else {
                 size_t oriKs = static_cast<size_t>((k - 1) / weight.blockK + 1);
                 size_t oriMs = static_cast<size_t>((m - 1) / weight.blockM + 1);
-                fastllm::AssertInFastLLM(weight.scales.size() == oriKs * oriMs && ks == oriKs,
+                weaveinfer::AssertInFastLLM(weight.scales.size() == oriKs * oriMs && ks == oriKs,
                                          "FP8 tensor parallel column split scale shape mismatch.\n");
                 std::vector<int> sourceScaleColumns(ms, -1);
                 size_t localColumn = 0;
@@ -1665,12 +1665,12 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     while (sourceColumn < sourceEnd) {
                         size_t localScaleColumn = localColumn / static_cast<size_t>(weight.blockM);
                         size_t sourceScaleColumn = sourceColumn / static_cast<size_t>(weight.blockM);
-                        fastllm::AssertInFastLLM(localScaleColumn < ms && sourceScaleColumn < oriMs,
+                        weaveinfer::AssertInFastLLM(localScaleColumn < ms && sourceScaleColumn < oriMs,
                                                  "FP8 tensor parallel column split scale index overflow.\n");
                         if (sourceScaleColumns[localScaleColumn] < 0) {
                             sourceScaleColumns[localScaleColumn] = static_cast<int>(sourceScaleColumn);
                         } else {
-                            fastllm::AssertInFastLLM(sourceScaleColumns[localScaleColumn] == (int)sourceScaleColumn,
+                            weaveinfer::AssertInFastLLM(sourceScaleColumns[localScaleColumn] == (int)sourceScaleColumn,
                                                      "FP8 tensor parallel column split crosses incompatible scale blocks.\n");
                         }
                         size_t localRemain = static_cast<size_t>(weight.blockM) -
@@ -1682,10 +1682,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                         sourceColumn += step;
                     }
                 }
-                fastllm::AssertInFastLLM(localColumn == static_cast<size_t>(curDevice->dims[1]),
+                weaveinfer::AssertInFastLLM(localColumn == static_cast<size_t>(curDevice->dims[1]),
                                          "FP8 tensor parallel column split scale length mismatch.\n");
                 for (size_t column = 0; column < ms; column++) {
-                    fastllm::AssertInFastLLM(sourceScaleColumns[column] >= 0,
+                    weaveinfer::AssertInFastLLM(sourceScaleColumns[column] >= 0,
                                              "FP8 tensor parallel column split has an unmapped scale block.\n");
                 }
                 for (size_t row = 0; row < ks; row++) {
@@ -1738,9 +1738,9 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     size_t lenGroupCount = static_cast<size_t>(len) * weightGroupSize;
                     curDevice->scales.resize(lenGroupCount);
                     curDevice->mins.resize(lenGroupCount);
-                    if (weight.dataType == fastllm::DataType::INT4_GROUP) {
+                    if (weight.dataType == weaveinfer::DataType::INT4_GROUP) {
                         if (!weight.zeros.empty()) {
-                            fastllm::AssertInFastLLM(weight.zeros.size() == kGroupCount,
+                            weaveinfer::AssertInFastLLM(weight.zeros.size() == kGroupCount,
                                                      "INT4_GROUP tensor parallel row split zero-point shape mismatch.\n");
                             curDevice->zeros.resize(lenGroupCount);
                         }
@@ -1777,10 +1777,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                     }
                 } else {
                     curDevice->groupCnt = weight.groupCnt;
-                    if (weight.dataType == fastllm::DataType::INT4_GROUP) {
-                        fastllm::AssertInFastLLM(weight.groupCnt > 0 && weight.group > 0,
+                    if (weight.dataType == weaveinfer::DataType::INT4_GROUP) {
+                        weaveinfer::AssertInFastLLM(weight.groupCnt > 0 && weight.group > 0,
                                                  "INT4_GROUP tensor parallel column split requires valid group metadata.\n");
-                        fastllm::AssertInFastLLM(weight.scales.size() == kGroupCount &&
+                        weaveinfer::AssertInFastLLM(weight.scales.size() == kGroupCount &&
                                                  weight.mins.size() == kGroupCount,
                                                  "INT4_GROUP tensor parallel column split scale shape mismatch.\n");
 
@@ -1789,7 +1789,7 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                         curDevice->scales.resize(kSize * static_cast<size_t>(localGroup));
                         curDevice->mins.resize(kSize * static_cast<size_t>(localGroup));
                         if (!weight.zeros.empty()) {
-                            fastllm::AssertInFastLLM(weight.zeros.size() == kGroupCount,
+                            weaveinfer::AssertInFastLLM(weight.zeros.size() == kGroupCount,
                                                      "INT4_GROUP tensor parallel column split zero-point shape mismatch.\n");
                             curDevice->zeros.resize(kSize * static_cast<size_t>(localGroup));
                         }
@@ -1800,20 +1800,20 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                         std::vector<int> sourceGroups(static_cast<size_t>(localGroup), -1);
                         size_t localColumn = 0;
                         for (auto &it : div) {
-                            fastllm::AssertInFastLLM(it.first >= 0 && it.second >= it.first && it.second <= m,
+                            weaveinfer::AssertInFastLLM(it.first >= 0 && it.second >= it.first && it.second <= m,
                                                      "INT4_GROUP tensor parallel column split range is invalid.\n");
                             size_t sourceColumn = static_cast<size_t>(it.first);
                             size_t sourceEnd = static_cast<size_t>(it.second);
                             while (sourceColumn < sourceEnd) {
                                 size_t localScaleColumn = localColumn / static_cast<size_t>(weight.groupCnt);
                                 size_t sourceScaleColumn = sourceColumn / static_cast<size_t>(weight.groupCnt);
-                                fastllm::AssertInFastLLM(localScaleColumn < sourceGroups.size() &&
+                                weaveinfer::AssertInFastLLM(localScaleColumn < sourceGroups.size() &&
                                                          sourceScaleColumn < weightGroupSize,
                                                          "INT4_GROUP tensor parallel column split scale index overflow.\n");
                                 if (sourceGroups[localScaleColumn] < 0) {
                                     sourceGroups[localScaleColumn] = static_cast<int>(sourceScaleColumn);
                                 } else {
-                                    fastllm::AssertInFastLLM(
+                                    weaveinfer::AssertInFastLLM(
                                         sourceGroups[localScaleColumn] == static_cast<int>(sourceScaleColumn),
                                         "INT4_GROUP tensor parallel column split crosses incompatible groups.\n");
                                 }
@@ -1827,10 +1827,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
                                 sourceColumn += step;
                             }
                         }
-                        fastllm::AssertInFastLLM(localColumn == static_cast<size_t>(len),
+                        weaveinfer::AssertInFastLLM(localColumn == static_cast<size_t>(len),
                                                  "INT4_GROUP tensor parallel column split scale length mismatch.\n");
                         for (int group = 0; group < localGroup; group++) {
-                            fastllm::AssertInFastLLM(sourceGroups[group] >= 0,
+                            weaveinfer::AssertInFastLLM(sourceGroups[group] >= 0,
                                                      "INT4_GROUP tensor parallel column split has an unmapped group.\n");
                         }
                         for (size_t row = 0; row < kSize; row++) {
@@ -1875,10 +1875,10 @@ bool SplitMultiCudaWeight(fastllm::Data &weight, fastllm::Data &bias,
     return true;
 }
 
-bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &multiCudaCurrentDevices, int targetDevice) {
+bool PlaceMultiCudaWeightOnDevice(weaveinfer::Data &weight, std::vector <int> &multiCudaCurrentDevices, int targetDevice) {
     int deviceNum = multiCudaCurrentDevices.size();
     int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
-    fastllm::AssertInFastLLM(weight.dataType != fastllm::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
+    weaveinfer::AssertInFastLLM(weight.dataType != weaveinfer::DataType::DATA_GGUF_FORMAT || weight.ggmlType >= 0,
                              "GGUF weight \"" + weight.name + "\" is missing ggmlType before multicuda placement.\n");
     if (weight.multiDeviceData) {
         return true;
@@ -1889,7 +1889,7 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
     // those source allocations out of the model-weight slab so they can be
     // returned to CUDA immediately instead of leaving an unreclaimable slab
     // hole for every expert.
-    if (weight.dataType == fastllm::DataType::NVFP4 &&
+    if (weight.dataType == weaveinfer::DataType::NVFP4 &&
         weight.name.find(".experts.") != std::string::npos) {
         weight.directMemory = true;
     }
@@ -1898,14 +1898,14 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
     int mallocType = 0;
     std::string specialId = "";
     SwitchDeviceAndGetInfos(targetDevice, specialId, mallocType);
-    fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU : fastllm::DataDevice::CUDA);
+    weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU : weaveinfer::DataDevice::CUDA);
     int stagingDevice = mallocType == 0 ? rootDevice : targetDevice;
-    if (weight.dataDevice != fastllm::DataDevice::CUDA || weight.cudaData == nullptr ||
+    if (weight.dataDevice != weaveinfer::DataDevice::CUDA || weight.cudaData == nullptr ||
         weight.dataDeviceIds.size() == 0 || weight.dataDeviceIds[0] != stagingDevice) {
         // Load GPU-owned expert weights directly onto their final device.  Going
         // through the MultiCuda root leaves unreusable holes in model-weight
         // slabs while thousands of experts are distributed across devices.
-        weight.ToDevice(fastllm::DataDevice::CUDA, {stagingDevice}, true);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA, {stagingDevice}, true);
     }
     int sourceDevice = weight.dataDeviceIds.empty() ? stagingDevice : weight.dataDeviceIds[0];
 
@@ -1954,7 +1954,7 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
 
     weight.multiDeviceData = true;
     weight.multiDeviceDatas[targetDevice] = local;
-    weight.tpLayout = fastllm::TP_LAYOUT_NONE;
+    weight.tpLayout = weaveinfer::TP_LAYOUT_NONE;
     weight.tpAxis = -1;
     weight.tpGlobalDims.clear();
     weight.tpRanges.clear();
@@ -1970,13 +1970,13 @@ bool PlaceMultiCudaWeightOnDevice(fastllm::Data &weight, std::vector <int> &mult
     return true;
 }
 
-bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme) {
+bool SplitMultiCudaWeight1D(weaveinfer::Data &bias, std::vector <int> &multiCudaCurrentDevices, DivisionScheme divisionScheme) {
     int deviceNum = multiCudaCurrentDevices.size();
     int rootDevice = deviceNum > 0 ? multiCudaCurrentDevices[0] : 0;
     if (bias.dims.size() > 0 &&
-        (bias.dataDevice != fastllm::DataDevice::CUDA || bias.cudaData == nullptr ||
+        (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.cudaData == nullptr ||
          bias.dataDeviceIds.size() == 0 || bias.dataDeviceIds[0] != rootDevice)) {
-        bias.ToDevice(fastllm::DataDevice::CUDA, {rootDevice}, true);
+        bias.ToDevice(weaveinfer::DataDevice::CUDA, {rootDevice}, true);
     }
     for (int i = 0; i < deviceNum; i++) {
         if (specialDeviceIds.find(multiCudaCurrentDevices[i]) == specialDeviceIds.end()) {
@@ -2018,7 +2018,7 @@ bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCur
         int deviceId = multiCudaCurrentDevices[i], mallocType = 0;
         std::string specialId = "";
         SwitchDeviceAndGetInfos(deviceId, specialId, mallocType);
-        fastllm::DataDevice dataDevice = (mallocType == 0 ? fastllm::DataDevice::CPU :fastllm::DataDevice::CUDA);
+        weaveinfer::DataDevice dataDevice = (mallocType == 0 ? weaveinfer::DataDevice::CPU :weaveinfer::DataDevice::CUDA);
 
         auto &div = divisionScheme[deviceId];
         int len = 0;
@@ -2030,7 +2030,7 @@ bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCur
         float *deviceBiasData;
         cudaError_t state = cudaSuccess;
         {
-            bias.multiDeviceDatas[deviceId] = new fastllm::Data(bias.dataType, {len});
+            bias.multiDeviceDatas[deviceId] = new weaveinfer::Data(bias.dataType, {len});
             bias.multiDeviceDatas[deviceId]->dataDevice = dataDevice;
             bias.multiDeviceDatas[deviceId]->dataDeviceIds = {deviceId};
             bias.multiDeviceDatas[deviceId]->name = bias.name;
@@ -2056,7 +2056,7 @@ bool SplitMultiCudaWeight1D(fastllm::Data &bias, std::vector <int> &multiCudaCur
 
     cudaSetDevice(0);
     FastllmCudaFree(cudaBiasData);
-    bias.tpLayout = fastllm::TP_LAYOUT_SHARDED;
+    bias.tpLayout = weaveinfer::TP_LAYOUT_SHARDED;
     bias.tpAxis = 0;
     bias.tpGlobalDims = bias.dims;
     bias.tpRanges = divisionScheme;
@@ -2172,13 +2172,13 @@ bool FastllmCudaPeerAccessInit(const std::vector<int> &devices) {
 }
 
 static size_t FastllmNcclDataTypeBytes(int dataType) {
-    if (dataType == fastllm::DataType::INT8) {
+    if (dataType == weaveinfer::DataType::INT8) {
         return sizeof(int8_t);
-    } else if (dataType == fastllm::DataType::FLOAT32) {
+    } else if (dataType == weaveinfer::DataType::FLOAT32) {
         return sizeof(float);
-    } else if (dataType == fastllm::DataType::INT32) {
+    } else if (dataType == weaveinfer::DataType::INT32) {
         return sizeof(int32_t);
-    } else if (dataType == fastllm::DataType::FLOAT16 || dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16 || dataType == weaveinfer::DataType::BFLOAT16) {
         return sizeof(uint16_t);
     }
     return 0;
@@ -2461,16 +2461,16 @@ namespace {
 // readily exceed the old 64K-element speculative-decoding limit (for example,
 // batch 64 x hidden 5120 is 640 KiB), where falling back to NCCL dominates the
 // layer time despite the tensor still being a good fit for one-stage P2P.
-constexpr int FASTLLM_TP2_P2P_MIN_ELEMENTS = 4096;
-constexpr size_t FASTLLM_TP2_P2P_MAX_BYTES =
+constexpr int WEAVEINFER_TP2_P2P_MIN_ELEMENTS = 4096;
+constexpr size_t WEAVEINFER_TP2_P2P_MAX_BYTES =
     8ULL * 1024ULL * 1024ULL;
-constexpr int FASTLLM_TP2_P2P_MAX_BLOCKS = 36;
+constexpr int WEAVEINFER_TP2_P2P_MAX_BLOCKS = 36;
 
 struct alignas(128) FastllmTP2P2PSignal {
     // Two synchronization points and two alternating slots prevent a faster
     // rank from overwriting a flag before its peer has observed it.
-    uint32_t flags[2][2][FASTLLM_TP2_P2P_MAX_BLOCKS][2];
-    uint64_t inputPointers[2][FASTLLM_TP2_P2P_MAX_BLOCKS][2];
+    uint32_t flags[2][2][WEAVEINFER_TP2_P2P_MAX_BLOCKS][2];
+    uint64_t inputPointers[2][WEAVEINFER_TP2_P2P_MAX_BLOCKS][2];
 };
 
 struct FastllmTP2P2PState {
@@ -2507,7 +2507,7 @@ FastllmTP2P2PState &FastllmGetTP2P2PState() {
 
 bool FastllmTP2P2PEnabled() {
     static bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_TP2_P2P_ALLREDUCE");
+        const char *env = std::getenv("WEAVEINFER_CUDA_TP2_P2P_ALLREDUCE");
         if (env == nullptr || env[0] == '\0') {
             return true;
         }
@@ -2522,7 +2522,7 @@ bool FastllmTP2P2PEnabled() {
 
 bool FastllmTP2P2PHostPointerExchangeEnabled() {
     static bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_TP2_HOST_POINTER_EXCHANGE");
+        const char *env = std::getenv("WEAVEINFER_CUDA_TP2_HOST_POINTER_EXCHANGE");
         if (env == nullptr || env[0] == '\0') {
             return true;
         }
@@ -2817,7 +2817,7 @@ void FastllmLaunchTP2P2PReduceAddDirect(
         int rank, uint32_t sequence, cudaStream_t stream) {
     constexpr int valuesPerPack = 16 / sizeof(T);
     int packedCount = count / valuesPerPack;
-    int blocks = std::max(1, std::min(FASTLLM_TP2_P2P_MAX_BLOCKS,
+    int blocks = std::max(1, std::min(WEAVEINFER_TP2_P2P_MAX_BLOCKS,
                                      (packedCount + 511) / 512));
     FastllmTP2P2PReduceAddDirectKernel<T><<<blocks, 512, 0, stream>>>(
         dst, residual, localInput, count,
@@ -2833,7 +2833,7 @@ void FastllmLaunchTP2P2PReduceAddKnownPeer(
         int rank, uint32_t sequence, cudaStream_t stream) {
     constexpr int valuesPerPack = 16 / sizeof(T);
     int packedCount = count / valuesPerPack;
-    int blocks = std::max(1, std::min(FASTLLM_TP2_P2P_MAX_BLOCKS,
+    int blocks = std::max(1, std::min(WEAVEINFER_TP2_P2P_MAX_BLOCKS,
                                      (packedCount + 511) / 512));
     FastllmTP2P2PReduceAddKnownPeerKernel<T><<<blocks, 512, 0, stream>>>(
         dst, residual, localInput, peerInput, count,
@@ -2868,21 +2868,21 @@ const void *FastllmTP2P2PExchangeHostPointer(
 
 static bool FastllmCanUseTP2P2PAllReduceAddImpl(
         int count, int dataType, int deviceId, int *rankOut) {
-    size_t typeBytes = dataType == fastllm::DataType::FLOAT32
+    size_t typeBytes = dataType == weaveinfer::DataType::FLOAT32
         ? sizeof(float) : sizeof(uint16_t);
     size_t bytes = (size_t)count * typeBytes;
-    if (count < FASTLLM_TP2_P2P_MIN_ELEMENTS ||
-        bytes > FASTLLM_TP2_P2P_MAX_BYTES || bytes % 16 != 0 ||
-        (dataType != fastllm::DataType::FLOAT16 &&
-         dataType != fastllm::DataType::BFLOAT16 &&
-         dataType != fastllm::DataType::FLOAT32) ||
+    if (count < WEAVEINFER_TP2_P2P_MIN_ELEMENTS ||
+        bytes > WEAVEINFER_TP2_P2P_MAX_BYTES || bytes % 16 != 0 ||
+        (dataType != weaveinfer::DataType::FLOAT16 &&
+         dataType != weaveinfer::DataType::BFLOAT16 &&
+         dataType != weaveinfer::DataType::FLOAT32) ||
         FastllmCudaGetNcclForceSync()) {
         return false;
     }
 
     // CUDA Graph uses pre-registered pointer tuples and device-side counters.
     // Avoid touching the eager path's host sequence state while capturing.
-    if (fastllm::GetFastllmEnv().cudaGraph) {
+    if (weaveinfer::GetWeaveInferEnv().cudaGraph) {
         return FastllmCudaCustomAllReduceCanRun(
                    count, dataType, deviceId) &&
                g_ncclWorldSize == 2 &&
@@ -2918,7 +2918,7 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count,
         return false;
     }
 
-    if (fastllm::GetFastllmEnv().cudaGraph) {
+    if (weaveinfer::GetWeaveInferEnv().cudaGraph) {
         return FastllmCudaCustomAllReduceAdd(
             data, dest, count, dataType, deviceId);
     }
@@ -2938,7 +2938,7 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count,
         peerData = FastllmTP2P2PExchangeHostPointer(
             state, rank, sequence, data);
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         if (peerData != nullptr) {
             FastllmLaunchTP2P2PReduceAddKnownPeer(
                 (half*)dest, (const half*)dest, (const half*)data,
@@ -2951,7 +2951,7 @@ bool FastllmTryTP2P2PAllReduceAdd(void* data, void* dest, int count,
                 state.signals[rank], state.signals[1 - rank],
                 rank, sequence, stream);
         }
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         if (peerData != nullptr) {
             FastllmLaunchTP2P2PReduceAddKnownPeer(
                 (__nv_bfloat16*)dest, (const __nv_bfloat16*)dest,
@@ -2997,23 +2997,23 @@ static int FastllmNcclRootRank(int root) {
 }
 
 static bool FastllmNcclResolveDataType(int dataType, ncclDataType_t &ncclType, const char *opName) {
-    if (dataType == fastllm::DataType::INT8) {
+    if (dataType == weaveinfer::DataType::INT8) {
         ncclType = ncclInt8;
         return true;
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         ncclType = ncclHalf;
         return true;
     }
-    if (dataType == fastllm::DataType::BFLOAT16) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         ncclType = ncclBfloat16;
         return true;
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         ncclType = ncclFloat;
         return true;
     }
-    if (dataType == fastllm::DataType::INT32) {
+    if (dataType == weaveinfer::DataType::INT32) {
         ncclType = ncclInt32;
         return true;
     }
@@ -3123,11 +3123,11 @@ static void FastllmNcclAllReduceImpl(void* data, void* dest, int count,
 
     // 2. 映射数据类型 (Fastllm DataType -> NCCL type)
     ncclDataType_t ncclType = ncclFloat; 
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         ncclType = ncclHalf;
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         ncclType = ncclBfloat16;
-    } else if (dataType == fastllm::DataType::FLOAT32) {
+    } else if (dataType == weaveinfer::DataType::FLOAT32) {
         ncclType = ncclFloat;
     } else {
         // 如果有其他类型，需在此补充

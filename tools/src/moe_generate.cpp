@@ -16,7 +16,7 @@
 #include <set>
 #include <sstream>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using json11::Json;
 
 namespace {

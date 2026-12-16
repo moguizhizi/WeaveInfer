@@ -11,10 +11,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.fastllm_completion import (  # noqa: E402
-    FastLLmCompletion,
+from tools.weaveinfer.openai_server.weaveinfer_completion import (  # noqa: E402
+    WeaveInferCompletion,
 )
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
 )
 from lib.software_dev_tools import (  # noqa: E402
@@ -177,7 +177,7 @@ class _DummyModel:
 
 
 def _completion():
-    completion = FastLLmCompletion.__new__(FastLLmCompletion)
+    completion = WeaveInferCompletion.__new__(WeaveInferCompletion)
     completion.model_name = "dummy"
     completion.model = _DummyModel()
     completion.conversation_handles = {}
@@ -275,7 +275,7 @@ class StreamToolCallResponseTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_forward_unknown_tools_streams_raw_unknown_name(self):
         with patch.dict("os.environ",
-                        {"FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
+                        {"WEAVEINFER_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
             with self.assertLogs(level="WARNING") as logs:
                 chunks, saw_done = await self._collect_stream(
                     _weather_call("get_wearher"),

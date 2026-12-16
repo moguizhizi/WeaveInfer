@@ -5,7 +5,7 @@
 // Minimal compile-time scalar descriptors required by the vendored Marlin
 // kernel.  These IDs are private to FastLLM's CUDA translation unit; they are
 // not the vLLM ABI and deliberately carry no Torch dependency.
-namespace fastllm_marlin_moe_types {
+namespace weaveinfer_marlin_moe_types {
 
 class ScalarType {
  public:
@@ -55,4 +55,4 @@ static constexpr ScalarType kFE8M0fnu = MakeScalarType(9, 8);
 static constexpr ScalarType kFloat16 = MakeScalarType(10, 16);
 static constexpr ScalarType kBFloat16 = MakeScalarType(11, 16);
 
-}  // namespace fastllm_marlin_moe_types
+}  // namespace weaveinfer_marlin_moe_types

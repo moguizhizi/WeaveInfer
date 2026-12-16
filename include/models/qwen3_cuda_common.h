@@ -16,7 +16,7 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 
 #ifdef USE_CUDA
 
@@ -320,7 +320,7 @@ namespace fastllm {
             Qwen3CudaDirectRunner &runner,
             Data &input, Data &normWeight, float eps,
             Data &weight, const Data &bias, Data &output) {
-        if (GetFastllmEnv().cudaGraph ||
+        if (GetWeaveInferEnv().cudaGraph ||
             input.dims.empty() || weight.dims.size() != 2 ||
             input.cudaData == nullptr || normWeight.cudaData == nullptr ||
             weight.cudaData == nullptr ||
@@ -356,7 +356,7 @@ namespace fastllm {
             Data &input, Data &normWeight, float eps,
             Data &normOutput,
             Data &weight, const Data &bias, Data &output) {
-        if (GetFastllmEnv().cudaGraph ||
+        if (GetWeaveInferEnv().cudaGraph ||
             input.dims.empty() || weight.dims.size() != 2 ||
             input.cudaData == nullptr || normWeight.cudaData == nullptr ||
             weight.cudaData == nullptr ||
@@ -399,7 +399,7 @@ namespace fastllm {
             const Data &hiddenStates, int gpuId,
             bool inputIsGateUp = false) {
         if (!Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP") ||
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP") ||
             input.dims.empty() || weight.dims.size() != 2 ||
             hiddenStates.dims.empty() || !bias.dims.empty() ||
             input.dataType != DataType::FLOAT16 ||
@@ -416,7 +416,7 @@ namespace fastllm {
         }
         int tokens = input.Count(0) / input.dims.back();
         int minTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP_MIN_BATCH",
+            "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP_MIN_BATCH",
             128);
         return tokens >= minTokens &&
                !FastllmCanUseTP2P2PAllReduceAdd(
@@ -443,7 +443,7 @@ namespace fastllm {
         const bool isNvfp4 = down.dataType == DataType::NVFP4_BLOCK_16 &&
                              down.blockM == 16;
         if (isNvfp4) {
-            return Qwen3CudaEnvDefaultEnabled("FASTLLM_CUDA_NVFP4_SWIGLU_QUANT") &&
+            return Qwen3CudaEnvDefaultEnabled("WEAVEINFER_CUDA_NVFP4_SWIGLU_QUANT") &&
                    n > 0 &&
                    (input.dataType == DataType::FLOAT16 || input.dataType == DataType::BFLOAT16) &&
                    hiddenStates.dataType == input.dataType &&
@@ -453,10 +453,10 @@ namespace fastllm {
                     (downBias.dataType == DataType::FLOAT32 &&
                      downBias.Count(0) == (uint64_t)hidden));
         }
-        if (!Qwen3CudaEnvDefaultEnabled("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
+        if (!Qwen3CudaEnvDefaultEnabled("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT")) {
             return false;
         }
-        int minBatch = Qwen3CudaEnvInt("FASTLLM_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
+        int minBatch = Qwen3CudaEnvInt("WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_MIN_BATCH", 8);
         if (n < minBatch) {
             return false;
         }
@@ -513,7 +513,7 @@ namespace fastllm {
             float preRmsEps = 0.0f) {
         if (!tensorParallel ||
             !Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP") ||
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP") ||
             !Qwen3CudaCanUseSwigluLinearAdd(
                 input, gateUp, down, downBias,
                 hiddenStates, false)) {
@@ -521,7 +521,7 @@ namespace fastllm {
         }
         int tokens = input.Count(0) / input.dims.back();
         int minTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP_MIN_BATCH",
+            "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_SWIGLU_QUANT_TP_MIN_BATCH",
             128);
         if (tokens < minTokens) {
             return false;
@@ -529,7 +529,7 @@ namespace fastllm {
 
         if (preRmsWeight != nullptr) {
             if (!Qwen3CudaEnvDefaultEnabled(
-                    "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_RMSNORM_QUANT_TP")) {
+                    "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_RMSNORM_QUANT_TP")) {
                 return false;
             }
             if (!Qwen3CudaTryRMSNormLinearFp8(
@@ -556,7 +556,7 @@ namespace fastllm {
         bool directPartialOutput =
             !firstTensorParallelRank && !useP2P &&
             Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_TP_DIRECT_OUTPUT");
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_TP_DIRECT_OUTPUT");
         bool exactResidual = false;
         if (firstTensorParallelRank && !useP2P &&
             Qwen3CudaCanUseTpFp8ExactResidual(
@@ -606,11 +606,11 @@ namespace fastllm {
             Data &middle, Data &hiddenStates,
             bool tensorParallel, bool firstTensorParallelRank,
             int gpuId) {
-        if (GetFastllmEnv().cudaGraph ||
-            !GetFastllmEnv().cudaTriton ||
+        if (GetWeaveInferEnv().cudaGraph ||
+            !GetWeaveInferEnv().cudaTriton ||
             !tensorParallel ||
             !Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP") ||
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP") ||
             batch <= 0 || seqLen <= 0 ||
             gateOffset < 0 || gateHeads <= 0 ||
             headMajorInput.dataType != DataType::FLOAT16 ||
@@ -630,7 +630,7 @@ namespace fastllm {
         int m = gateHeads * 128;
         int k = weight.dims[0];
         int minTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP_MIN_BATCH",
+            "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_GDN_OUTPUT_GATE_QUANT_TP_MIN_BATCH",
             128);
         if (n < minTokens || m <= 0 || k <= 0 ||
             (m % 128) != 0 || (k % 128) != 0 ||
@@ -652,15 +652,15 @@ namespace fastllm {
         bool directPartialOutput =
             !firstTensorParallelRank && !useP2P &&
             Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_TP_DIRECT_OUTPUT");
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_TP_DIRECT_OUTPUT");
         int exactMinTokens = Qwen3CudaEnvInt(
-            "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP_MIN_BATCH",
+            "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP_MIN_BATCH",
             128);
         bool exactResidual = false;
         if (firstTensorParallelRank && !useP2P &&
             n >= exactMinTokens &&
             Qwen3CudaEnvDefaultEnabled(
-                "FASTLLM_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP")) {
+                "WEAVEINFER_CUDA_CUTLASS_LINEAR_FP8_EXACT_RESIDUAL_TP")) {
             exactResidual =
                 FastllmCudaCutlassLinearFP8E4M3Block128FromGdnOutputGateAdd(
                     headMajorInput, normWeight, combinedGateInput,

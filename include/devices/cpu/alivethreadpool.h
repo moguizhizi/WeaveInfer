@@ -16,7 +16,7 @@
 #endif
 #include <cstring>
 
-namespace fastllm {
+namespace weaveinfer {
     static void barrier() {
 #ifdef __aarch64__
         asm volatile("dmb ish");
@@ -177,7 +177,7 @@ namespace fastllm {
 
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadMemcpyOp*> ops;
+        std::vector<weaveinfer::MultiThreadMemcpyOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
             ops.push_back(new MultiThreadMemcpyOp(output + cur, input + cur, end - cur));
@@ -236,7 +236,7 @@ namespace fastllm {
         int n = tasks.size();
         int per = n / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadMemcpyMultiLinesOp*> ops;
+        std::vector<weaveinfer::MultiThreadMemcpyMultiLinesOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
             ops.push_back(new MultiThreadMemcpyMultiLinesOp(
@@ -282,7 +282,7 @@ namespace fastllm {
 
         int per = dim / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadReduceOp*> ops;
+        std::vector<weaveinfer::MultiThreadReduceOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? dim : cur + per + (cur + per * (threadNum - i) < dim));
             ops.push_back(new MultiThreadReduceOp(inputLen, inputs, values, output, lastOutput, cur, end));
@@ -329,7 +329,7 @@ namespace fastllm {
         int n = task->size();
         int per = n / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadMoeReduceOp*> ops;
+        std::vector<weaveinfer::MultiThreadMoeReduceOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
             ops.push_back(new MultiThreadMoeReduceOp(task, tempResult, curOutput, dim, cur, end));
@@ -370,7 +370,7 @@ namespace fastllm {
         int len = n * m;
         int per = len / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadTransposeByLineOp*> ops;
+        std::vector<weaveinfer::MultiThreadTransposeByLineOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
             ops.push_back(new MultiThreadTransposeByLineOp(output, input, n, m, k, cur, end));

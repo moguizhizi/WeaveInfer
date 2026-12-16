@@ -13,7 +13,7 @@
 #include <vector>
 
 using json11::Json;
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 
 namespace {
 /** 检查 CUDA 调用并保留具体阶段错误。 */

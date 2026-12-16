@@ -178,7 +178,7 @@ if __name__ == '__main__':
             router_start = router_identity()
             env = dict(s.split('=', 1) for s in Path(f'/proc/{router_pid}/environ').read_bytes().decode().split('\0') if '=' in s)
             token = (router_command[router_command.index('--pd-token') + 1]
-                     if '--pd-token' in router_command else env.get('FT_PD_TOKEN', ''))
+                     if '--pd-token' in router_command else env.get('WEAVEINFER_PD_TOKEN', ''))
             require(bool(token), '未取得原完整服务认证')
 
             summary = read(GEN / 'summary.json')
@@ -228,7 +228,7 @@ set -euo pipefail
 pd_directory=$(cd -- "$(dirname -- "$0")" && pwd)
 trap 'pd_code=$?; echo "$pd_code" > "$pd_directory/exit_code"' EXIT
 cd /home/project/vllm_fastllm
-export FT_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
+export WEAVEINFER_PD_CORE_LIBRARY="$PWD/build-process-tp/_pd_core.so"
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
 export LD_LIBRARY_PATH="$PWD/build-process-tp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONUNBUFFERED=1

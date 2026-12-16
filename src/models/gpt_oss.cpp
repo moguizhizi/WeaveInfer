@@ -16,7 +16,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -222,8 +222,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int GptOssModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int GptOssModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -231,8 +231,8 @@ namespace fastllm {
         return ForwardBatch(1, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, &batchLogits)[0];
     }
 
-    std::vector <int> GptOssModel::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> GptOssModel::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         int maxLen = inputIds.dims[1];
@@ -354,8 +354,8 @@ namespace fastllm {
                     cosDataPtr = new Data(DataType::FLOAT32, {(int)this->cos.size(), (int)this->cos[0].size()}, pair.second);
                 }
 
-                fastllm::LlamaRotatePosition2D(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                fastllm::LlamaRotatePosition2D(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(q, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(k, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                 PermuteSelf(q, {0, 2, 1, 3});
                 PermuteSelf(k, {0, 2, 1, 3});
@@ -786,8 +786,8 @@ namespace fastllm {
                 Split(k, -1, 0, dim / 2, kRot);
                 Split(k, -1, dim / 2, dim, kPass);
 
-                fastllm::LlamaRotatePosition2D(qRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
-                fastllm::LlamaRotatePosition2D(kRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(qRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(kRot, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
 
                 Cat(qRot, qPass, -1, q);
                 Cat(kRot, kPass, -1, k);
@@ -1102,8 +1102,8 @@ namespace fastllm {
 
     void GptOssModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

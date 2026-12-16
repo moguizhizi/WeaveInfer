@@ -15,7 +15,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     GraphLLMModel::GraphLLMModel(const std::string &type) {
         this->model_struct = "graph";
         this->model_type = type;
@@ -93,8 +93,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int GraphLLMModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int GraphLLMModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -102,8 +102,8 @@ namespace fastllm {
         return ForwardBatch(1, inputIds, attentionMask, positionIds, pastKeyValues, generationConfig, lastTokens, &batchLogits)[0];
     }
 
-    std::vector <int> GraphLLMModel::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> GraphLLMModel::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         BuildGraph();

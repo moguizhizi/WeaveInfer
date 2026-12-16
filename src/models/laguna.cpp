@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         static std::string LagunaGet(const std::map<std::string, std::string> &dicts,
                                      const std::string &key,
@@ -72,7 +72,7 @@ namespace fastllm {
         }
 
         static bool LagunaFusedMoeDisabled() {
-            const char *value = std::getenv("FASTLLM_LAGUNA_DISABLE_FUSED_MOE");
+            const char *value = std::getenv("WEAVEINFER_LAGUNA_DISABLE_FUSED_MOE");
             if (value == nullptr) {
                 return false;
             }
@@ -321,12 +321,12 @@ namespace fastllm {
         }
 
         static bool LagunaPrefixCacheEnabled() {
-            return LagunaTrueString(std::getenv("FASTLLM_PREFIX_CACHE"));
+            return LagunaTrueString(std::getenv("WEAVEINFER_PREFIX_CACHE"));
         }
 
         static int LagunaPrefixSnapshotMaxRecords() {
             const char *value =
-                std::getenv("FASTLLM_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS");
+                std::getenv("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS");
             if (value == nullptr || value[0] == 0) {
                 return 8;
             }
@@ -1060,7 +1060,7 @@ namespace fastllm {
         // is enabled; compact per-layer pools allocate different descending
         // page IDs and make graph replay invalid.  Eager mode keeps the smaller
         // sliding-window pools below.
-        if (GetFastllmEnv().cudaGraph) {
+        if (GetWeaveInferEnv().cudaGraph) {
             return -1;
         }
 
@@ -1069,8 +1069,8 @@ namespace fastllm {
             return -1;
         }
 
-        const int pageLen = std::max(1, fastllm::GetPageLen());
-        const int globalMaxTokens = fastllm::GetMaxTokens();
+        const int pageLen = std::max(1, weaveinfer::GetPageLen());
+        const int globalMaxTokens = weaveinfer::GetMaxTokens();
         const int globalPages = globalMaxTokens > 0
             ? std::max(1, (int)(((long long)globalMaxTokens + pageLen - 1) /
                                 pageLen))
@@ -1122,14 +1122,14 @@ namespace fastllm {
 
     void LagunaModel::ApplyStepRotary(Data &input, const Data &positionIds, int layer) {
         if (this->IsFullAttentionLayer(layer)) {
-            fastllm::YarnRopeEncoding(
+            weaveinfer::YarnRopeEncoding(
                 input, positionIds, this->fullRotaryDim,
                 this->fullRopeTheta, this->fullRopeFactor,
                 (float)this->fullRopeOriginalMaxPosition,
                 this->fullRopeBetaFast, this->fullRopeBetaSlow,
                 this->fullRopeAttentionFactor);
         } else {
-            fastllm::RopeEncoding(
+            weaveinfer::RopeEncoding(
                 input, positionIds, this->slidingRotaryDim,
                 this->slidingRopeTheta, 1.0f);
         }
@@ -1180,7 +1180,7 @@ namespace fastllm {
         // The direct decode graph keeps sliding-window page ids aligned with
         // full-attention layers.  The logical attention window stays bounded,
         // but the backing page pools grow with the advertised token limit.
-        return GetFastllmEnv().cudaGraph;
+        return GetWeaveInferEnv().cudaGraph;
     }
 
     bool LagunaModel::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
@@ -1188,7 +1188,7 @@ namespace fastllm {
             (int)context->pastKeyValues.size() < this->block_cnt) {
             return false;
         }
-        int pageLen = std::max(1, fastllm::GetPageLen());
+        int pageLen = std::max(1, weaveinfer::GetPageLen());
         int currentLen = 0;
         for (int i = 0; i < this->block_cnt; i++) {
             if (!this->IsFullAttentionLayer(i)) {

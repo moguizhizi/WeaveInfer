@@ -5,8 +5,8 @@ from pathlib import Path
 import unittest
 
 import test_qwen3_session as fixture
-from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession, GenerationRejected
-from fastllm_pytools.tp_graph import validate_prefix
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession, GenerationRejected
+from weaveinfer.tp_graph import validate_prefix
 from run_qwen3_prefix_cache import make_tasks
 from run_qwen3_decode import expectations
 

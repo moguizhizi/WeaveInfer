@@ -1,5 +1,5 @@
 #include "pd_service.h"
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 首 Token 与后续 Decode 均由 D 产生，C++ 检查输出进度并通知统一输出入口。 */
 void BindServiceOutput(Handlers &h) {
@@ -246,4 +246,4 @@ void BindServiceOutput(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

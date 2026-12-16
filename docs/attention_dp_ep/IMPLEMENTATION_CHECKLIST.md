@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | 并行拓扑 | 已接入 Attention DP=EP、TP=1 的同组部署；配置边界见 [README.md:25](README.md#L25) | Python 配置校验 | 拓扑与缩小模型覆盖见 [EP-06](../../project/TODO.md#ep-06) |
 | 权重分配 | 已接入复制 Attention 等权重、按专家归属分配路由专家；见 [README.md:16](README.md#L16) | C++ 权重加载 | 模型与回归见 [EP-03](../../project/TODO.md#ep-03)、[EP-06](../../project/TODO.md#ep-06) |
-| 请求选择副本 | 已接入轮转、前缀匹配和负载评分；见 [qwen_moe_process_session.py:179](../../tools/fastllm_pytools/qwen_moe_process_session.py#L179) | Python 现有会话队列与路由 | `load`、默认策略及实例内接口统一集中跟踪 [RT-01](../../project/TODO.md#rt-01)、[RT-02](../../project/TODO.md#rt-02) |
+| 请求选择副本 | 已接入轮转、前缀匹配和负载评分；见 [qwen_moe_process_session.py:179](../../tools/weaveinfer/qwen_moe_process_session.py#L179) | Python 现有会话队列与路由 | `load`、默认策略及实例内接口统一集中跟踪 [RT-01](../../project/TODO.md#rt-01)、[RT-02](../../project/TODO.md#rt-02) |
 | 联合轮次与空闲 worker | 已接入整组动作下发，空闲 rank 仍参与 EP；见 [README.md:63](README.md#L63) | Python 会话组织；C++ 协议、worker 与采样 | 生命周期见 [EP-04](../../project/TODO.md#ep-04)；现有 Python 层复用队列、取消与流式接口，新增核心调度优先 C++ |
 | 本地 Attention 与 KV | 已接入请求所属 rank 上的 Attention、活动 KV 和前缀快照；见 [README.md:38](README.md#L38)、[README.md:81](README.md#L81) | CUDA C++ 计算与缓存管理 | 前缀一致性 [EP-01](../../project/TODO.md#ep-01)；共用 KV 管理与布局 [KV-01](../../project/TODO.md#kv-01)、[KV-02](../../project/TODO.md#kv-02) |
 | 当前 EP 通信 | 已接入全组 AllGather 隐藏状态和路由信息、ReduceScatter 返回专家贡献；见 [qwen3_layer.cu:743](../../src/distributed/qwen3_layer.cu#L743)、[qwen3_layer.cu:819](../../src/distributed/qwen3_layer.cu#L819) | CUDA C++ 调用 NCCL | 当前路径回归见 [EP-03](../../project/TODO.md#ep-03)；按目标 rank 分发另列 [EP-10](#ep-10) |

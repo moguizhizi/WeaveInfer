@@ -19,11 +19,11 @@
 #include "utils.h"
 #include "computeutils.h"
 #include <array>  // For std::array
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 #include <assert.h>
 #include <cstdlib>
 
-namespace fastllm {
+namespace weaveinfer {
     extern CPUInstructInfo cpuInstructInfo;
     extern FP16ToFP32Manager fp16tofp32;
     extern BF16ToFP32Manager bf16tofp32;
@@ -581,7 +581,7 @@ namespace fastllm {
                 return;
             }
         }
-        if (cpuInstructInfo.hasAVX2 && (n > 1 || std::getenv("FASTLLM_DSV4_ENABLE_CPU_F32_F16_AVX2_N1") != nullptr)) {
+        if (cpuInstructInfo.hasAVX2 && (n > 1 || std::getenv("WEAVEINFER_DSV4_ENABLE_CPU_F32_F16_AVX2_N1") != nullptr)) {
             if (LinearFloat32Float16_AVX2_Kernel(
                 inputData, weightData, biasData, outputData, n, m, k, st, end
                 )) {
@@ -1629,7 +1629,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Float32Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearFloat32Float32Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Float32Op(inputData, weightData, biasData, outputData,
@@ -1684,7 +1684,7 @@ namespace fastllm {
         if (n > 4) {
             int per = n * m / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> ops;
+            std::vector<weaveinfer::MultiThreadFloat32ToBFloat16Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < n * m);
                 if (i == threadNum - 1) {
@@ -1705,7 +1705,7 @@ namespace fastllm {
         }
 /*
         int stride = 64;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < k; i += stride) {
             ops.push_back(new MultiThreadLinearBFloat16BFloat16Op(bf16Input.data(), weightData, biasData, outputData,
                                                 n, m, k, i, i + stride));
@@ -1762,7 +1762,7 @@ namespace fastllm {
 */
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1786,7 +1786,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16BFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16BFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1810,7 +1810,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1839,7 +1839,7 @@ namespace fastllm {
         if (n > 31) {
             int per = k / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadLinearBFloat16NVFP4PrefillOp*> ops;
+            std::vector<weaveinfer::MultiThreadLinearBFloat16NVFP4PrefillOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < k);
                 if (i == threadNum - 1) {
@@ -1862,7 +1862,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1884,7 +1884,7 @@ namespace fastllm {
     void LaunchLinearInt8Int8(uint8_t *a, uint8_t *b, float *c, int n, int m, int k, 
         int *weightSums, int *weightZeros, float *scales, float *bias,
         float *inputSums, float *iscales, float *izeros,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -1910,7 +1910,7 @@ namespace fastllm {
                             AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearInt8Int8Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearInt8Int8Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -1938,7 +1938,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearInt8Int4GroupOp*> ops;
+        std::vector<weaveinfer::MultiThreadLinearInt8Int4GroupOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? k : cur + per + (cur + per * (threadNum - i) < k));
             ops.push_back(new MultiThreadLinearInt8Int4GroupOp(a, b + cur * m / 2, c + cur, n, m, end - cur, k,
@@ -2004,7 +2004,7 @@ namespace fastllm {
         if (n > 4) {
             int per = n * m / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> ops;
+            std::vector<weaveinfer::MultiThreadFloat32ToBFloat16Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < n * m);
                 if (i == threadNum - 1) {
@@ -2026,7 +2026,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16FP8E4M3Op(bf16Input.data(), weight.cpuData, biasData, outputData,
@@ -2044,7 +2044,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16FP8E4M3(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
         int n, int m, int k, 
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2078,7 +2078,7 @@ namespace fastllm {
                 if (n > 4) {
                     int per = n * m / threadNum;
                     int cur = 0;
-                    std::vector<fastllm::MultiThreadFloat32ToBFloat16Op*> convertOps;
+                    std::vector<weaveinfer::MultiThreadFloat32ToBFloat16Op*> convertOps;
                     for (int i = 0; i < threadNum; i++) {
                         int end = cur + per + (cur + per * (threadNum - i) < n * m);
                         if (i == threadNum - 1) {
@@ -2106,7 +2106,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32NVFP4Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearFloat32NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32NVFP4Op(inputData, weight.cpuData, biasData, outputData,
@@ -2124,7 +2124,7 @@ namespace fastllm {
 
     void LaunchLinearFloat32NVFP4(float *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
         uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
         int per = k / threadNum;
@@ -2145,7 +2145,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16NVFP4(uint16_t *inputData, Data &weight, float *outputData, float *biasData,
         int n, int m, int k,
-        std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+        std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         float *scaleFloats = weight.scales.empty() ? nullptr : weight.scales.data();
         uint8_t *scaleBytes = GetNVFP4ScaleData(weight);
         int per = k / threadNum;
@@ -2166,7 +2166,7 @@ namespace fastllm {
 
     void LaunchLinearBFloat16BFloat16(uint16_t *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                                std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2185,7 +2185,7 @@ namespace fastllm {
 
     void LaunchLinearFloat32Float16(float *inputData, Data &weight, float *outputData, float *biasData, 
                                 int n, int m, int k, 
-                                std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                                std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
                                     int per = k / threadNum;
         int cur = 0;
         for (int i = 0; i < threadNum; i++) {
@@ -2347,7 +2347,7 @@ namespace fastllm {
         AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Int2GroupOp*> ops;
+        std::vector<weaveinfer::MultiThreadLinearFloat32Int2GroupOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Int2GroupOp(inputData, &weight, biasData, outputData,
@@ -2368,7 +2368,7 @@ namespace fastllm {
                                 AliveThreadPool *pool, int startTid, int threadNum) {
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat16Float16Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearFloat16Float16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat16Float16Op(inputData, weightData, biasData, outputData,
@@ -2417,7 +2417,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16FP8E4M3Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16FP8E4M3Op(bf16Input.data(), weight.cpuData, biasData, floatOutput.data(), 
@@ -2449,7 +2449,7 @@ namespace fastllm {
 
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearBFloat16NVFP4Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearBFloat16NVFP4Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearBFloat16NVFP4Op(bf16Input.data(), weight.cpuData, biasData, floatOutput.data(),
@@ -2480,7 +2480,7 @@ namespace fastllm {
 
     void LaunchLinearQ8KGGUF(uint8_t *a, uint8_t *b, float *c, float *bias, Data *weight, 
                             int n, int m, int k,
-                            std::vector<fastllm::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
+                            std::vector<weaveinfer::MultiThreadBaseOp*> &ops, AliveThreadPool *pool, int startTid, int threadNum) {
         weight->Repack();
         int rows = 8;
         int ks = (k / rows);
@@ -2517,7 +2517,7 @@ namespace fastllm {
                 q8kInputs.resize(n * rowCount);
             }
             if (n > 1) {
-                std::vector<fastllm::MultiThreadFloat32ToQ8KOp*> ops;
+                std::vector<weaveinfer::MultiThreadFloat32ToQ8KOp*> ops;
                 int per = n / threadNum;
                 int cur = 0;
                 for (int i = 0; i < threadNum; i++) {
@@ -2546,7 +2546,7 @@ namespace fastllm {
             int ks = (k / rows);
             int per = ks / threadNum;
             int cur = 0;
-            std::vector<fastllm::MultiThreadLinearFloat32GGUFOp*> ops;
+            std::vector<weaveinfer::MultiThreadLinearFloat32GGUFOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = cur + per + (cur + per * (threadNum - i) < ks);
                 ops.push_back(new MultiThreadLinearFloat32GGUFOp((uint8_t*)q8kInputs.data(), weightData, biasData, outputData,
@@ -2570,7 +2570,7 @@ namespace fastllm {
         
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadLinearFloat32Float32Op*> ops;
+        std::vector<weaveinfer::MultiThreadLinearFloat32Float32Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             ops.push_back(new MultiThreadLinearFloat32Float32Op(inputData, floatWeight.data(), biasData, outputData,

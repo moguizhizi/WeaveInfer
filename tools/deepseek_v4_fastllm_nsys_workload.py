@@ -9,7 +9,7 @@ import os
 import time
 from pathlib import Path
 
-from ftllm.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 def parse_args():
@@ -45,12 +45,12 @@ def check_cuda(state: int, operation: str) -> None:
 
 
 def run_request(model, input_ids: list[int], output_tokens: int) -> dict[str, object]:
-    from ftllm import llm
+    from weaveinfer import llm
 
     stop_token_len, stop_token_list = model.stop_token_ctypes(None)
     input_buffer = (ctypes.c_int * len(input_ids))(*input_ids)
     started = time.perf_counter()
-    handle = llm.fastllm_lib.launch_response_llm_model(
+    handle = llm.weaveinfer_lib.launch_response_llm_model(
         model.model,
         len(input_ids),
         input_buffer,
@@ -68,10 +68,10 @@ def run_request(model, input_ids: list[int], output_tokens: int) -> dict[str, ob
     token_ids: list[int] = []
     first_token_time: float | None = None
     while True:
-        if not llm.fastllm_lib.can_fetch_response_llm_model(model.model, handle):
+        if not llm.weaveinfer_lib.can_fetch_response_llm_model(model.model, handle):
             time.sleep(0.0002)
             continue
-        token_id = llm.fastllm_lib.fetch_response_llm_model(model.model, handle)
+        token_id = llm.weaveinfer_lib.fetch_response_llm_model(model.model, handle)
         if token_id < 0:
             finish_code = int(token_id)
             break
@@ -101,7 +101,7 @@ def main() -> None:
     args = parse_args()
     if args.output_tokens <= 0 or args.warmup_tokens <= 0:
         raise ValueError("output and warmup token counts must be positive")
-    os.environ.setdefault("FASTLLM_SKIP_WARMUP", "1")
+    os.environ.setdefault("WEAVEINFER_SKIP_WARMUP", "1")
     args.max_batch = 1
     if args.tokens <= 0:
         args.tokens = 512

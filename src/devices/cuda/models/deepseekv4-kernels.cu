@@ -13,7 +13,7 @@
 #include <cooperative_groups.h>
 #include <cub/block/block_scan.cuh>
 
-#ifdef FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120
 extern "C" bool FastllmCudaDeepSeekV4SparseMlaSm120Raw(
     const void *q, const uint8_t *kvCache, const int32_t *indices,
     void *midOut, float *midLse, const int *topkLength, void *output,
@@ -419,7 +419,7 @@ struct DeepSeekV4RouteTableCacheEntry {
     void *cudaData = nullptr;
     const void *sourceData = nullptr;
     uint64_t count = 0;
-    fastllm::DataType dataType = fastllm::DataType::FLOAT32;
+    weaveinfer::DataType dataType = weaveinfer::DataType::FLOAT32;
     bool verifyContent = false;
     uint64_t fingerprint = 0;
     // A changed non-model table can still have an in-flight kernel referring
@@ -431,8 +431,8 @@ struct DeepSeekV4RouteTableCacheEntry {
 using DeepSeekV4RouteTableDeviceCache =
     std::map<int, DeepSeekV4RouteTableCacheEntry>;
 using DeepSeekV4RouteTableCache =
-    std::map<const fastllm::Data*, DeepSeekV4RouteTableDeviceCache,
-             std::less<const fastllm::Data*> >;
+    std::map<const weaveinfer::Data*, DeepSeekV4RouteTableDeviceCache,
+             std::less<const weaveinfer::Data*> >;
 
 std::mutex &DeepSeekV4RouteTableCacheMutex() {
     // Data objects can be destroyed by language bindings during shared-library
@@ -460,12 +460,12 @@ uint64_t DeepSeekV4RouteTableFingerprint(const void *data, size_t bytes) {
     return hash;
 }
 
-const void *DeepSeekV4GetCudaRouteTable(fastllm::Data &routeTable) {
-    if (routeTable.dataDevice == fastllm::DataDevice::CUDA &&
+const void *DeepSeekV4GetCudaRouteTable(weaveinfer::Data &routeTable) {
+    if (routeTable.dataDevice == weaveinfer::DataDevice::CUDA &&
         routeTable.cudaData != nullptr) {
         return routeTable.cudaData;
     }
-    if (routeTable.dataDevice != fastllm::DataDevice::CPU ||
+    if (routeTable.dataDevice != weaveinfer::DataDevice::CPU ||
         routeTable.cpuData == nullptr) {
         return nullptr;
     }
@@ -515,7 +515,7 @@ const void *DeepSeekV4GetCudaRouteTable(fastllm::Data &routeTable) {
 
 size_t DeepSeekV4SparsePrefillTempBytesLimit() {
     size_t ret = kDeepSeekV4SparsePrefillDefaultTempBytes;
-    if (const char *env = std::getenv("FASTLLM_DSV4_SPARSE_PREFILL_TEMP_MB")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_SPARSE_PREFILL_TEMP_MB")) {
         int mb = std::atoi(env);
         if (mb > 0) {
             ret = (size_t)mb * 1024ULL * 1024ULL;
@@ -553,7 +553,7 @@ bool DeepSeekV4DsparkMarkovPeerRuntimeEnabled() {
 }
 
 bool DeepSeekV4SparseMlaSm120RuntimeEnabled() {
-#ifdef FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120
     return DeepSeekV4Sm120RuntimeEnabled();
 #else
     return false;
@@ -822,8 +822,8 @@ __device__ __forceinline__ float DeepSeekV4Fp8E4M3ScaledHalfToFloat(uint8_t valu
 // representable in BF16, so materializing that value here preserves the FP8
 // operand semantics while allowing both the generic CUDA kernel and the
 // optional Triton kernel to consume the existing BF16 ABI.
-bool DeepSeekV4PrepareCudaOutput(fastllm::Data &output,
-                                 fastllm::DataType dataType,
+bool DeepSeekV4PrepareCudaOutput(weaveinfer::Data &output,
+                                 weaveinfer::DataType dataType,
                                  const std::vector<int> &dims);
 
 template <typename InT>
@@ -861,25 +861,25 @@ __global__ void DeepSeekV4WoAQuantizeInputE4M3Kernel(
         Dsv4Fp8E4M3RoundTrip(value, quantScale));
 }
 
-bool DeepSeekV4PrepareWoAQuantizedInput(const fastllm::Data &input,
-                                       fastllm::Data &output) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
+bool DeepSeekV4PrepareWoAQuantizedInput(const weaveinfer::Data &input,
+                                       weaveinfer::Data &output) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr || input.dims.size() != 4 ||
         input.Count(0) == 0 || input.Count(0) % 128 != 0 ||
         !DeepSeekV4PrepareCudaOutput(
-            output, fastllm::DataType::BFLOAT16, input.dims)) {
+            output, weaveinfer::DataType::BFLOAT16, input.dims)) {
         return false;
     }
     int blocks = (int)(input.Count(0) / 128);
-    if (input.dataType == fastllm::DataType::BFLOAT16) {
+    if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4WoAQuantizeInputE4M3Kernel<<<blocks, 128>>>(
             (const __nv_bfloat16 *)input.cudaData,
             (__nv_bfloat16 *)output.cudaData);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4WoAQuantizeInputE4M3Kernel<<<blocks, 128>>>(
             (const half *)input.cudaData,
             (__nv_bfloat16 *)output.cudaData);
-    } else if (input.dataType == fastllm::DataType::FLOAT32) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4WoAQuantizeInputE4M3Kernel<<<blocks, 128>>>(
             (const float *)input.cudaData,
             (__nv_bfloat16 *)output.cudaData);
@@ -956,10 +956,10 @@ __global__ void DeepSeekV4PrepareMoeDownInputKernel(
 }
 
 bool DeepSeekV4PrepareMoeDownInputImpl(
-        const fastllm::Data &gateUp, fastllm::Data &downInput,
+        const weaveinfer::Data &gateUp, weaveinfer::Data &downInput,
         const float *routeScales, float swigluLimit, bool quantize) {
-    if (gateUp.dataDevice != fastllm::DataDevice::CUDA ||
-        gateUp.dataType != fastllm::DataType::BFLOAT16 ||
+    if (gateUp.dataDevice != weaveinfer::DataDevice::CUDA ||
+        gateUp.dataType != weaveinfer::DataType::BFLOAT16 ||
         gateUp.cudaData == nullptr || routeScales == nullptr ||
         gateUp.dims.size() != 2 || gateUp.dims[0] <= 0 ||
         gateUp.dims[1] <= 0 || (gateUp.dims[1] & 1) != 0) {
@@ -969,7 +969,7 @@ bool DeepSeekV4PrepareMoeDownInputImpl(
     const int intermediateDimension = gateUp.dims[1] / 2;
     if ((intermediateDimension & 127) != 0 ||
         !DeepSeekV4PrepareCudaOutput(
-            downInput, fastllm::DataType::BFLOAT16,
+            downInput, weaveinfer::DataType::BFLOAT16,
             {rows, intermediateDimension})) {
         return false;
     }
@@ -3857,7 +3857,7 @@ void DeepSeekV4LaunchHcPreFinishNorm4x4096(
         int tokens, int sinkhornIters, float eps, float normEps,
         int dotsStride, int dotParts) {
     bool useSm120 = FastllmCudaRuntimeArch() >= 120 &&
-        std::getenv("FASTLLM_DSV4_REFERENCE_HC_PRE_FINISH") == nullptr;
+        std::getenv("WEAVEINFER_DSV4_REFERENCE_HC_PRE_FINISH") == nullptr;
     if (!useSm120) {
         constexpr int finishThreads = 1024;
         DeepSeekV4HcPreFinishNorm4x4096Kernel<finishThreads, false>
@@ -5440,7 +5440,7 @@ bool DeepSeekV4CanLaunchHcPostPreCooperative() {
     return capacity.supported;
 }
 
-bool DeepSeekV4PrepareCudaOutput(fastllm::Data &output, fastllm::DataType dataType,
+bool DeepSeekV4PrepareCudaOutput(weaveinfer::Data &output, weaveinfer::DataType dataType,
                                  const std::vector<int> &dims) {
     output.dataType = dataType;
     output.Resize(dims);
@@ -5449,15 +5449,15 @@ bool DeepSeekV4PrepareCudaOutput(fastllm::Data &output, fastllm::DataType dataTy
     // device (normally device 0), which would switch non-root workers back to
     // GPU 0 before launching the kernel.  Keep temporary/output tensors on the
     // worker's current CUDA device instead.
-    output.ToDevice(fastllm::DataDevice::CUDA, {FastllmCudaGetDevice()}, false);
+    output.ToDevice(weaveinfer::DataDevice::CUDA, {FastllmCudaGetDevice()}, false);
     output.Allocate(false);
     return output.cudaData != nullptr;
 }
 
 extern "C" bool FastllmCudaDeepSeekV4HcMean(
-        const fastllm::Data &x, fastllm::Data &output) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || x.cudaData == nullptr ||
-        x.dataType != fastllm::DataType::BFLOAT16 || x.dims.size() != 4 ||
+        const weaveinfer::Data &x, weaveinfer::Data &output) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || x.cudaData == nullptr ||
+        x.dataType != weaveinfer::DataType::BFLOAT16 || x.dims.size() != 4 ||
         x.dims[0] <= 0 || x.dims[1] <= 0 || x.dims[2] <= 0 ||
         x.dims[3] <= 0) {
         return false;
@@ -5466,7 +5466,7 @@ extern "C" bool FastllmCudaDeepSeekV4HcMean(
     int hc = x.dims[2];
     int dim = x.dims[3];
     if (!DeepSeekV4PrepareCudaOutput(
-            output, fastllm::DataType::BFLOAT16,
+            output, weaveinfer::DataType::BFLOAT16,
             {x.dims[0], x.dims[1], dim})) {
         return false;
     }
@@ -5478,16 +5478,16 @@ extern "C" bool FastllmCudaDeepSeekV4HcMean(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool DeepSeekV4CublasDataType(fastllm::DataType dataType, cudaDataType_t &cudaType) {
-    if (dataType == fastllm::DataType::BFLOAT16) {
+bool DeepSeekV4CublasDataType(weaveinfer::DataType dataType, cudaDataType_t &cudaType) {
+    if (dataType == weaveinfer::DataType::BFLOAT16) {
         cudaType = CUDA_R_16BF;
         return true;
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         cudaType = CUDA_R_16F;
         return true;
     }
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         cudaType = CUDA_R_32F;
         return true;
     }
@@ -5536,8 +5536,8 @@ cublasStatus_t DeepSeekV4CublasBf16GemmToFloat(
 #endif
 }
 
-bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
-                             fastllm::Data &output, int bsz, int seqlen,
+bool DeepSeekV4LaunchWoAGemm(const weaveinfer::Data &o, const weaveinfer::Data &woA,
+                             weaveinfer::Data &output, int bsz, int seqlen,
                              int heads, int headDim, int groups, int oRank) {
     int tokens = bsz * seqlen;
     if (tokens < 16) {
@@ -5546,7 +5546,7 @@ bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
     cudaDataType_t oType, wType;
     if (!DeepSeekV4CublasDataType(o.dataType, oType) ||
         !DeepSeekV4CublasDataType(woA.dataType, wType) ||
-        output.dataType != fastllm::DataType::BFLOAT16 ||
+        output.dataType != weaveinfer::DataType::BFLOAT16 ||
         heads % groups != 0) {
         return false;
     }
@@ -5557,7 +5557,7 @@ bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
     float alpha = 1.0f, beta = 0.0f;
     auto handle = getFastllmCublasHandle();
 
-    if (o.dataType == fastllm::DataType::BFLOAT16 && woA.dataType == fastllm::DataType::FLOAT16) {
+    if (o.dataType == weaveinfer::DataType::BFLOAT16 && woA.dataType == weaveinfer::DataType::FLOAT16) {
         half *halfO = (half *)FastllmCudaMalloc(o.Count(0) * sizeof(half));
         half *halfOut = (half *)FastllmCudaMalloc(output.Count(0) * sizeof(half));
         if (halfO != nullptr && halfOut != nullptr) {
@@ -5579,7 +5579,7 @@ bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
                 FastllmCudaFree(halfOut);
                 return true;
             }
-            if (std::getenv("FASTLLM_DSV4_DEBUG_CUDA_WOA_GEMM") != nullptr) {
+            if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUDA_WOA_GEMM") != nullptr) {
                 printf("DeepSeekV4WoA half cuBLAS fallback: status=%d tokens=%d groupDim=%d groups=%d oRank=%d\n",
                        (int)halfStatus, tokens, groupDim, groups, oRank);
             }
@@ -5609,7 +5609,7 @@ bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
         return true;
     }
 
-    if (status != CUBLAS_STATUS_SUCCESS && std::getenv("FASTLLM_DSV4_DEBUG_CUDA_WOA_GEMM") != nullptr) {
+    if (status != CUBLAS_STATUS_SUCCESS && std::getenv("WEAVEINFER_DSV4_DEBUG_CUDA_WOA_GEMM") != nullptr) {
         printf("DeepSeekV4WoA cuBLAS fallback: status=%d oType=%d wType=%d tokens=%d groupDim=%d groups=%d oRank=%d\n",
                (int)status, (int)o.dataType, (int)woA.dataType, tokens, groupDim, groups, oRank);
     }
@@ -5617,20 +5617,20 @@ bool DeepSeekV4LaunchWoAGemm(const fastllm::Data &o, const fastllm::Data &woA,
 }
 
 template <typename InT>
-bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &woA, int groups,
-                                 int oRank, fastllm::Data &output, int bsz, int seqlen,
+bool DeepSeekV4LaunchWoAByWeight(const weaveinfer::Data &o, const weaveinfer::Data &woA, int groups,
+                                 int oRank, weaveinfer::Data &output, int bsz, int seqlen,
                                  int heads, int headDim) {
-    if (std::getenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_GEMM") == nullptr &&
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_GEMM") == nullptr &&
         DeepSeekV4LaunchWoAGemm(o, woA, output, bsz, seqlen, heads, headDim, groups, oRank)) {
         return true;
     }
-    bool usePair = std::getenv("FASTLLM_DSV4_ENABLE_CUDA_WOA_PAIR") != nullptr && (oRank % 2 == 0);
-    bool useFloatAcc = !usePair && std::getenv("FASTLLM_DSV4_ENABLE_CUDA_WOA_FLOAT_ACC") != nullptr;
-    bool useKahanAcc = !usePair && !useFloatAcc && std::getenv("FASTLLM_DSV4_ENABLE_CUDA_WOA_KAHAN_ACC") != nullptr;
+    bool usePair = std::getenv("WEAVEINFER_DSV4_ENABLE_CUDA_WOA_PAIR") != nullptr && (oRank % 2 == 0);
+    bool useFloatAcc = !usePair && std::getenv("WEAVEINFER_DSV4_ENABLE_CUDA_WOA_FLOAT_ACC") != nullptr;
+    bool useKahanAcc = !usePair && !useFloatAcc && std::getenv("WEAVEINFER_DSV4_ENABLE_CUDA_WOA_KAHAN_ACC") != nullptr;
     bool useBlockReduce = !usePair && !useFloatAcc && !useKahanAcc &&
-                          std::getenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_BLOCK") == nullptr;
+                          std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_BLOCK") == nullptr;
     bool usePairBlockReduce = useBlockReduce && seqlen == 1 && (oRank % 2 == 0) &&
-                              std::getenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_PAIR_BLOCK") == nullptr;
+                              std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_PAIR_BLOCK") == nullptr;
     int total = bsz * seqlen * groups * oRank;
     int threads = std::min(256, std::max(1, total));
     int pairTotal = bsz * seqlen * groups * (oRank / 2);
@@ -5639,7 +5639,7 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
     const InT *oData = (const InT *)o.cudaData;
     __nv_bfloat16 *outData = (__nv_bfloat16 *)output.cudaData;
 
-    if (woA.dataType == fastllm::DataType::FP8_E4M3) {
+    if (woA.dataType == weaveinfer::DataType::FP8_E4M3) {
         int headsPerGroup = heads / groups;
         int groupDim = headsPerGroup * headDim;
         int weightRows = groups * oRank;
@@ -5649,8 +5649,8 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
             woA.scales.size() != (size_t)scaleRows * scaleCols) {
             return false;
         }
-        fastllm::Data &mutableWeight = const_cast<fastllm::Data&>(woA);
-        fastllm::Data emptyBias;
+        weaveinfer::Data &mutableWeight = const_cast<weaveinfer::Data&>(woA);
+        weaveinfer::Data emptyBias;
         FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(mutableWeight, emptyBias, weightRows);
         if (mutableWeight.extraCudaData.empty() || mutableWeight.extraCudaData[0] == nullptr) {
             return false;
@@ -5666,20 +5666,20 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
             const int totalTokens = bsz * seqlen;
             int tokensPerBlock = totalTokens == 2 ? 2 : 4;
             const char *tokenTile =
-                std::getenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
+                std::getenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
             if (tokenTile != nullptr) {
                 tokensPerBlock = std::atoi(tokenTile);
             }
             int rowsPerBlock =
                 (oRank % 8 == 0 && woA.blockK % 8 == 0) ? 8 : 4;
             const char *rowTile =
-                std::getenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
+                std::getenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
             if (rowTile != nullptr) {
                 rowsPerBlock = std::atoi(rowTile);
             }
             const bool useTokenTile =
                 totalTokens >= 2 &&
-                std::getenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE") ==
+                std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE") ==
                     nullptr && rowsPerBlock > 0 &&
                 oRank % rowsPerBlock == 0 &&
                 woA.blockK % rowsPerBlock == 0;
@@ -5746,7 +5746,7 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
         return true;
     }
 
-    if (woA.dataType == fastllm::DataType::BFLOAT16) {
+    if (woA.dataType == weaveinfer::DataType::BFLOAT16) {
         if (usePair) {
             DeepSeekV4WoAPairKernel<<<blocks, threads>>>(oData, (const __nv_bfloat16 *)woA.cudaData, outData,
                                                          bsz, seqlen, heads, headDim, groups, oRank);
@@ -5768,7 +5768,7 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
             DeepSeekV4WoAKernel<<<blocks, threads>>>(oData, (const __nv_bfloat16 *)woA.cudaData, outData,
                                                      bsz, seqlen, heads, headDim, groups, oRank);
         }
-    } else if (woA.dataType == fastllm::DataType::FLOAT16) {
+    } else if (woA.dataType == weaveinfer::DataType::FLOAT16) {
         if (usePair) {
             DeepSeekV4WoAPairKernel<<<blocks, threads>>>(oData, (const half *)woA.cudaData, outData,
                                                          bsz, seqlen, heads, headDim, groups, oRank);
@@ -5790,7 +5790,7 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
             DeepSeekV4WoAKernel<<<blocks, threads>>>(oData, (const half *)woA.cudaData, outData,
                                                      bsz, seqlen, heads, headDim, groups, oRank);
         }
-    } else if (woA.dataType == fastllm::DataType::FLOAT32) {
+    } else if (woA.dataType == weaveinfer::DataType::FLOAT32) {
         if (usePair) {
             DeepSeekV4WoAPairKernel<<<blocks, threads>>>(oData, (const float *)woA.cudaData, outData,
                                                          bsz, seqlen, heads, headDim, groups, oRank);
@@ -5819,33 +5819,33 @@ bool DeepSeekV4LaunchWoAByWeight(const fastllm::Data &o, const fastllm::Data &wo
 }
 
 template <typename XT, typename RT>
-bool DeepSeekV4LaunchHcPostByOutput(const fastllm::Data &x, const fastllm::Data &residual,
+bool DeepSeekV4LaunchHcPostByOutput(const weaveinfer::Data &x, const weaveinfer::Data &residual,
                                     const float *cudaPost, const float *cudaComb,
-                                    fastllm::Data &output, int tokens, int hcMult, int dim) {
+                                    weaveinfer::Data &output, int tokens, int hcMult, int dim) {
     int threads = 256;
     const XT *xData = (const XT *)x.cudaData;
     const RT *resData = (const RT *)residual.cudaData;
 
     int hcPost4MinTokens = 16384;
-    if (const char *env = std::getenv("FASTLLM_DSV4_HCPOST4_MIN_TOKENS")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_HCPOST4_MIN_TOKENS")) {
         hcPost4MinTokens = std::max(1, std::atoi(env));
     }
     bool useHcPost4 = hcMult == 4 &&
-                      std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPOST4") == nullptr &&
-                      (std::getenv("FASTLLM_DSV4_ENABLE_CUDA_HCPOST4") != nullptr ||
+                      std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_HCPOST4") == nullptr &&
+                      (std::getenv("WEAVEINFER_DSV4_ENABLE_CUDA_HCPOST4") != nullptr ||
                        tokens >= hcPost4MinTokens);
     if (useHcPost4) {
         uint64_t total = (uint64_t)tokens * dim;
         int blocks = (int)((total + threads - 1) / threads);
-        if (output.dataType == fastllm::DataType::BFLOAT16) {
+        if (output.dataType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                          (__nv_bfloat16 *)output.cudaData, tokens, dim);
             return true;
-        } else if (output.dataType == fastllm::DataType::FLOAT16) {
+        } else if (output.dataType == weaveinfer::DataType::FLOAT16) {
             DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                          (half *)output.cudaData, tokens, dim);
             return true;
-        } else if (output.dataType == fastllm::DataType::FLOAT32) {
+        } else if (output.dataType == weaveinfer::DataType::FLOAT32) {
             DeepSeekV4HcPost4Kernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                          (float *)output.cudaData, tokens, dim);
             return true;
@@ -5854,13 +5854,13 @@ bool DeepSeekV4LaunchHcPostByOutput(const fastllm::Data &x, const fastllm::Data 
 
     uint64_t total = (uint64_t)tokens * hcMult * dim;
     int blocks = (int)((total + threads - 1) / threads);
-    if (output.dataType == fastllm::DataType::BFLOAT16) {
+    if (output.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4HcPostKernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                     (__nv_bfloat16 *)output.cudaData, tokens, hcMult, dim);
-    } else if (output.dataType == fastllm::DataType::FLOAT16) {
+    } else if (output.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4HcPostKernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                     (half *)output.cudaData, tokens, hcMult, dim);
-    } else if (output.dataType == fastllm::DataType::FLOAT32) {
+    } else if (output.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4HcPostKernel<<<blocks, threads>>>(xData, resData, cudaPost, cudaComb,
                                                     (float *)output.cudaData, tokens, hcMult, dim);
     } else {
@@ -5870,18 +5870,18 @@ bool DeepSeekV4LaunchHcPostByOutput(const fastllm::Data &x, const fastllm::Data 
 }
 
 template <typename XT>
-bool DeepSeekV4LaunchHcPostByResidual(const fastllm::Data &x, const fastllm::Data &residual,
+bool DeepSeekV4LaunchHcPostByResidual(const weaveinfer::Data &x, const weaveinfer::Data &residual,
                                       const float *cudaPost, const float *cudaComb,
-                                      fastllm::Data &output, int tokens, int hcMult, int dim) {
-    if (residual.dataType == fastllm::DataType::BFLOAT16) {
+                                      weaveinfer::Data &output, int tokens, int hcMult, int dim) {
+    if (residual.dataType == weaveinfer::DataType::BFLOAT16) {
         return DeepSeekV4LaunchHcPostByOutput<XT, __nv_bfloat16>(x, residual, cudaPost, cudaComb,
                                                                 output, tokens, hcMult, dim);
     }
-    if (residual.dataType == fastllm::DataType::FLOAT16) {
+    if (residual.dataType == weaveinfer::DataType::FLOAT16) {
         return DeepSeekV4LaunchHcPostByOutput<XT, half>(x, residual, cudaPost, cudaComb,
                                                        output, tokens, hcMult, dim);
     }
-    if (residual.dataType == fastllm::DataType::FLOAT32) {
+    if (residual.dataType == weaveinfer::DataType::FLOAT32) {
         return DeepSeekV4LaunchHcPostByOutput<XT, float>(x, residual, cudaPost, cudaComb,
                                                         output, tokens, hcMult, dim);
     }
@@ -5890,12 +5890,12 @@ bool DeepSeekV4LaunchHcPostByResidual(const fastllm::Data &x, const fastllm::Dat
 
 template <typename QT>
 bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompressed,
-                                        fastllm::DataType compressedType, const float *cudaWindow,
+                                        weaveinfer::DataType compressedType, const float *cudaWindow,
                                         const float *cudaSink, float *outData,
                                         int bsz, int heads, int dim, int windowSize,
                                         int startPos, int compressedCount, int liveWindow,
                                         int keyCount, float softmaxScale) {
-    if (std::getenv("FASTLLM_DSV4_DISABLE_CUBLAS_SPARSE_DECODE") != nullptr) {
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_CUBLAS_SPARSE_DECODE") != nullptr) {
         return false;
     }
     // A TP shard can contain only a handful of heads.  For small decode
@@ -5907,7 +5907,7 @@ bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompr
         return false;
     }
     int maxCublasKeys = kDeepSeekV4SparseDecodeMaxKeys;
-    if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_DECODE_MAX_KEYS")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_CUBLAS_SPARSE_DECODE_MAX_KEYS")) {
         maxCublasKeys = std::max(1, std::atoi(env));
     }
     if (keyCount <= 0 || keyCount > maxCublasKeys || dim <= 0 || heads <= 0 || bsz <= 0) {
@@ -5943,17 +5943,17 @@ bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompr
             (int)((kvElems + threads - 1) / threads), threads>>>(
                 cudaWindow, (const float *)nullptr, kvFloat, bsz, dim, windowSize,
                 startPos, 0, liveWindow, keyCount);
-    } else if (compressedType == fastllm::DataType::BFLOAT16) {
+    } else if (compressedType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4SparseDecodeGatherKVKernel<__nv_bfloat16><<<
             (int)((kvElems + threads - 1) / threads), threads>>>(
                 cudaWindow, (const __nv_bfloat16 *)cudaCompressed, kvFloat, bsz, dim, windowSize,
                 startPos, compressedCount, liveWindow, keyCount);
-    } else if (compressedType == fastllm::DataType::FLOAT16) {
+    } else if (compressedType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4SparseDecodeGatherKVKernel<half><<<
             (int)((kvElems + threads - 1) / threads), threads>>>(
                 cudaWindow, (const half *)cudaCompressed, kvFloat, bsz, dim, windowSize,
                 startPos, compressedCount, liveWindow, keyCount);
-    } else if (compressedType == fastllm::DataType::FLOAT32) {
+    } else if (compressedType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4SparseDecodeGatherKVKernel<float><<<
             (int)((kvElems + threads - 1) / threads), threads>>>(
                 cudaWindow, (const float *)cudaCompressed, kvFloat, bsz, dim, windowSize,
@@ -5993,7 +5993,7 @@ bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompr
                 bsz);
         }
         ok = status == CUBLAS_STATUS_SUCCESS;
-        if (!ok && std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_DECODE") != nullptr) {
+        if (!ok && std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_DECODE") != nullptr) {
             std::fprintf(stderr,
                          "DeepSeekV4SparseDecode cuBLAS fallback: status=%d bsz=%d heads=%d dim=%d keys=%d compressed=%d\n",
                          (int)status, bsz, heads, dim, keyCount, compressedCount);
@@ -6008,7 +6008,7 @@ bool DeepSeekV4LaunchSparseDecodeCublas(const void *cudaQ, const void *cudaCompr
 
 template <typename QT>
 bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cudaCompressed,
-                                              fastllm::DataType compressedType, const float *cudaWindow,
+                                              weaveinfer::DataType compressedType, const float *cudaWindow,
                                               const float *cudaSink, float *outData,
                                               int bsz, int heads, int dim, int windowSize,
                                               int startPos, int compressedCount, float softmaxScale,
@@ -6033,24 +6033,24 @@ bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cud
         return true;
     }
     bool useOnlineDecode = dim <= 256 * 4 &&
-                           std::getenv("FASTLLM_DSV4_DISABLE_ONLINE_SPARSE_DECODE") == nullptr;
+                           std::getenv("WEAVEINFER_DSV4_DISABLE_ONLINE_SPARSE_DECODE") == nullptr;
     if (useOnlineDecode) {
         if (compressedCount == 0 || cudaCompressed == nullptr) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<QT, float><<<blocks, 256>>>(
                 qData, cudaWindow, (const float *)nullptr, cudaSink, outData,
                 bsz, 1, heads, dim, windowSize, startPos, 0, 0,
                 nullptr, nullptr, softmaxScale, nullptr, 0);
-        } else if (compressedType == fastllm::DataType::BFLOAT16) {
+        } else if (compressedType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<QT, __nv_bfloat16><<<blocks, 256>>>(
                 qData, cudaWindow, (const __nv_bfloat16 *)cudaCompressed, cudaSink, outData,
                 bsz, 1, heads, dim, windowSize, startPos, compressedCount,
                 compressedCount, nullptr, nullptr, softmaxScale, nullptr, 0);
-        } else if (compressedType == fastllm::DataType::FLOAT16) {
+        } else if (compressedType == weaveinfer::DataType::FLOAT16) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<QT, half><<<blocks, 256>>>(
                 qData, cudaWindow, (const half *)cudaCompressed, cudaSink, outData,
                 bsz, 1, heads, dim, windowSize, startPos, compressedCount,
                 compressedCount, nullptr, nullptr, softmaxScale, nullptr, 0);
-        } else if (compressedType == fastllm::DataType::FLOAT32) {
+        } else if (compressedType == weaveinfer::DataType::FLOAT32) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<QT, float><<<blocks, 256>>>(
                 qData, cudaWindow, (const float *)cudaCompressed, cudaSink, outData,
                 bsz, 1, heads, dim, windowSize, startPos, compressedCount,
@@ -6072,7 +6072,7 @@ bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cud
         kernel<<<blocks, 256, sharedBytes>>>(
             qData, cudaWindow, (const float *)nullptr, cudaSink, outData,
             bsz, heads, dim, windowSize, startPos, 0, maxKeys, softmaxScale);
-    } else if (compressedType == fastllm::DataType::BFLOAT16) {
+    } else if (compressedType == weaveinfer::DataType::BFLOAT16) {
         auto kernel = DeepSeekV4SparseAttentionDecodeCachedBlockKernel<QT, __nv_bfloat16>;
         if (!DeepSeekV4EnsureDynamicSharedMemory(kernel, sharedBytes)) {
             return false;
@@ -6080,7 +6080,7 @@ bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cud
         kernel<<<blocks, 256, sharedBytes>>>(
             qData, cudaWindow, (const __nv_bfloat16 *)cudaCompressed, cudaSink, outData,
             bsz, heads, dim, windowSize, startPos, compressedCount, maxKeys, softmaxScale);
-    } else if (compressedType == fastllm::DataType::FLOAT16) {
+    } else if (compressedType == weaveinfer::DataType::FLOAT16) {
         auto kernel = DeepSeekV4SparseAttentionDecodeCachedBlockKernel<QT, half>;
         if (!DeepSeekV4EnsureDynamicSharedMemory(kernel, sharedBytes)) {
             return false;
@@ -6088,7 +6088,7 @@ bool DeepSeekV4LaunchSparseDecodeByCompressed(const void *cudaQ, const void *cud
         kernel<<<blocks, 256, sharedBytes>>>(
             qData, cudaWindow, (const half *)cudaCompressed, cudaSink, outData,
             bsz, heads, dim, windowSize, startPos, compressedCount, maxKeys, softmaxScale);
-    } else if (compressedType == fastllm::DataType::FLOAT32) {
+    } else if (compressedType == weaveinfer::DataType::FLOAT32) {
         auto kernel = DeepSeekV4SparseAttentionDecodeCachedBlockKernel<QT, float>;
         if (!DeepSeekV4EnsureDynamicSharedMemory(kernel, sharedBytes)) {
             return false;
@@ -6126,26 +6126,26 @@ template <typename QT>
 bool DeepSeekV4LaunchSparseDecodeBatchByCompressed(const void * const *cudaQPtrs,
                                                    const float * const *cudaWindowPtrs,
                                                    const void * const *cudaCompressedPtrs,
-                                                   fastllm::DataType compressedType,
+                                                   weaveinfer::DataType compressedType,
                                                    const float *cudaSink,
                                                    const int *cudaStartPositions,
                                                    const int *cudaCompressedCounts,
                                                    float *outData, int batch, int heads,
                                                    int dim, int windowSize,
                                                    float softmaxScale) {
-    if (compressedType == fastllm::DataType::BFLOAT16) {
+    if (compressedType == weaveinfer::DataType::BFLOAT16) {
         return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, __nv_bfloat16>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
             cudaStartPositions, cudaCompressedCounts, outData,
             batch, heads, dim, windowSize, softmaxScale);
     }
-    if (compressedType == fastllm::DataType::FLOAT16) {
+    if (compressedType == weaveinfer::DataType::FLOAT16) {
         return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, half>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
             cudaStartPositions, cudaCompressedCounts, outData,
             batch, heads, dim, windowSize, softmaxScale);
     }
-    if (compressedType == fastllm::DataType::FLOAT32) {
+    if (compressedType == weaveinfer::DataType::FLOAT32) {
         return DeepSeekV4LaunchSparseDecodeBatchOnline<QT, float>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, cudaSink,
             cudaStartPositions, cudaCompressedCounts, outData,
@@ -6156,7 +6156,7 @@ bool DeepSeekV4LaunchSparseDecodeBatchByCompressed(const void * const *cudaQPtrs
 
 template <typename QT, typename KT>
 bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
-        const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
+        const weaveinfer::Data &q, const weaveinfer::Data &kv, const float *cudaSink,
         float *compressedScores, float *compressedKVFloat, float *outData,
         int bsz, int seqlen, int heads, int dim, int kvLen,
         int windowSize, int compressRatio, int startPos, int prefixLen,
@@ -6182,7 +6182,7 @@ bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
     float beta = 0.0f;
     auto handle = getFastllmCublasHandle();
     cublasStatus_t status;
-    if (q.dataType == fastllm::DataType::FLOAT32) {
+    if (q.dataType == weaveinfer::DataType::FLOAT32) {
         status = cublasSgemm(
             handle, CUBLAS_OP_T, CUBLAS_OP_N,
             compressedCount, rows, dim,
@@ -6204,7 +6204,7 @@ bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+        if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
                          "DeepSeekV4SparsePrefill compressed cuBLAS QK failed: status=%d rows=%d dim=%d compressed=%d type=%d\n",
                          (int)status, rows, dim, compressedCount, (int)q.dataType);
@@ -6228,7 +6228,7 @@ bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
         compressedStart, compressedCount, softmaxScale, rowOffset);
 
     const float *compressedKVForGemm = nullptr;
-    if (kv.dataType == fastllm::DataType::FLOAT32) {
+    if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         compressedKVForGemm = (const float *)kvPtr;
     } else {
         if (compressedKVFloat == nullptr) {
@@ -6254,7 +6254,7 @@ bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
         &avBeta,
         outData, dim);
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+        if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
                          "DeepSeekV4SparsePrefill compressed cuBLAS AV failed: status=%d rows=%d dim=%d compressed=%d type=%d\n",
                          (int)status, rows, dim, compressedCount, (int)kv.dataType);
@@ -6265,13 +6265,13 @@ bool DeepSeekV4LaunchSparsePrefillCompressedCublasSegment(
 }
 
 bool DeepSeekV4RunSparsePrefillCompressedCublas(
-        const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
-        fastllm::Data &output,
+        const weaveinfer::Data &q, const weaveinfer::Data &kv, const float *cudaSink,
+        weaveinfer::Data &output,
         int bsz, int seqlen, int heads, int dim, int kvLen,
         int windowSize, int compressRatio, int startPos, int prefixLen,
         int ropeDim, float ropeBase, int originalSeqLen, float ropeFactor,
         int betaFast, int betaSlow, float softmaxScale) {
-    if (std::getenv("FASTLLM_DSV4_ENABLE_CUBLAS_SPARSE_PREFILL_COMPRESSED") == nullptr) {
+    if (std::getenv("WEAVEINFER_DSV4_ENABLE_CUBLAS_SPARSE_PREFILL_COMPRESSED") == nullptr) {
         return false;
     }
     if (q.dataType != kv.dataType || compressRatio <= 0 || windowSize <= 0 ||
@@ -6285,7 +6285,7 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
         return false;
     }
     int maxCompressed = kDeepSeekV4Sparse1MCompressedKeys;
-    if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
         maxCompressed = std::max(1, std::atoi(env));
     }
     if (compressedCount > maxCompressed) {
@@ -6304,7 +6304,7 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
     }
     size_t tempBytes = (size_t)rowsPerChunk * rowBytes;
     size_t scoreBytes = (size_t)rowsPerChunk * scoreRowBytes;
-    size_t kvFloatBytes = q.dataType == fastllm::DataType::FLOAT32 ?
+    size_t kvFloatBytes = q.dataType == weaveinfer::DataType::FLOAT32 ?
         0 : (size_t)compressedCount * dim * sizeof(float);
     uint8_t *scratch = (uint8_t *)FastllmCudaMalloc(tempBytes + scoreBytes + kvFloatBytes);
     if (scratch == nullptr) {
@@ -6325,19 +6325,19 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
             int segmentRows = batchEnd - globalRow;
             float *segmentScores = compressedScores + (uint64_t)localStart * compressedCount;
             float *segmentTemp = cudaTemp + (uint64_t)localStart * dim;
-            if (q.dataType == fastllm::DataType::BFLOAT16) {
+            if (q.dataType == weaveinfer::DataType::BFLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillCompressedCublasSegment<__nv_bfloat16, __nv_bfloat16>(
                     q, kv, cudaSink, segmentScores, compressedKVFloat, segmentTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos,
                     realPrefixLen, compressedStart, compressedCount, softmaxScale,
                     globalRow, segmentRows);
-            } else if (q.dataType == fastllm::DataType::FLOAT16) {
+            } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillCompressedCublasSegment<half, half>(
                     q, kv, cudaSink, segmentScores, compressedKVFloat, segmentTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos,
                     realPrefixLen, compressedStart, compressedCount, softmaxScale,
                     globalRow, segmentRows);
-            } else if (q.dataType == fastllm::DataType::FLOAT32) {
+            } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
                 ok = DeepSeekV4LaunchSparsePrefillCompressedCublasSegment<float, float>(
                     q, kv, cudaSink, segmentScores, compressedKVFloat, segmentTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos,
@@ -6359,7 +6359,7 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
     }
     if (ok) {
         DeviceSync();
-    } else if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+    } else if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
         std::fprintf(stderr, "DeepSeekV4SparsePrefill compressed cuBLAS path fell back to row-wise kernel.\n");
     }
 
@@ -6369,7 +6369,7 @@ bool DeepSeekV4RunSparsePrefillCompressedCublas(
 
 template <typename QT, typename KT>
 bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
-        const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
+        const weaveinfer::Data &q, const weaveinfer::Data &kv, const float *cudaSink,
         float *localScores, float *compressedScores,
         __nv_bfloat16 *localScoresBf16, __nv_bfloat16 *compressedScoresBf16,
         float *rawKVFloat,
@@ -6396,7 +6396,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     const KT *rawKVPtr = (const KT *)kv.cudaData + ((uint64_t)b * kvLen + rawStart) * dim;
     const KT *compressedKVPtr = compressedCount > 0 ?
         (const KT *)kv.cudaData + ((uint64_t)b * kvLen + compressedStart) * dim : nullptr;
-    bool useBf16TensorGemm = q.dataType == fastllm::DataType::BFLOAT16 &&
+    bool useBf16TensorGemm = q.dataType == weaveinfer::DataType::BFLOAT16 &&
                              localScoresBf16 != nullptr &&
                              (compressedCount == 0 || compressedScoresBf16 != nullptr);
 
@@ -6405,7 +6405,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
     const float *compressedKVForGemm = nullptr;
     if (useBf16TensorGemm) {
         // BF16 Tensor Core path reads q/kv directly and keeps FP32 scores for softmax.
-    } else if (q.dataType == fastllm::DataType::FLOAT32) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
         qForGemm = (const float *)qPtr;
         rawKVForGemm = (const float *)rawKVPtr;
         compressedKVForGemm = (const float *)compressedKVPtr;
@@ -6467,7 +6467,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
             localScores, rawKeyCount);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+        if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
                          "DeepSeekV4SparsePrefill local cuBLAS QK failed: status=%d rows=%d dim=%d rawKeys=%d type=%d\n",
                          (int)status, rows, dim, rawKeyCount, (int)q.dataType);
@@ -6496,7 +6496,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
                 compressedScores, compressedCount);
         }
         if (status != CUBLAS_STATUS_SUCCESS) {
-            if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+            if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
                 std::fprintf(stderr,
                              "DeepSeekV4SparsePrefill local cuBLAS compressed QK failed: status=%d rows=%d dim=%d compressed=%d type=%d\n",
                              (int)status, rows, dim, compressedCount, (int)q.dataType);
@@ -6535,7 +6535,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
             outData, dim);
     }
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+        if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
             std::fprintf(stderr,
                          "DeepSeekV4SparsePrefill local cuBLAS AV failed: status=%d rows=%d dim=%d rawKeys=%d type=%d\n",
                          (int)status, rows, dim, rawKeyCount, (int)kv.dataType);
@@ -6565,7 +6565,7 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
                 outData, dim);
         }
         if (status != CUBLAS_STATUS_SUCCESS) {
-            if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+            if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
                 std::fprintf(stderr,
                              "DeepSeekV4SparsePrefill local cuBLAS compressed AV failed: status=%d rows=%d dim=%d compressed=%d type=%d\n",
                              (int)status, rows, dim, compressedCount, (int)kv.dataType);
@@ -6577,13 +6577,13 @@ bool DeepSeekV4LaunchSparsePrefillLocalCublasSegment(
 }
 
 bool DeepSeekV4RunSparsePrefillLocalCublas(
-        const fastllm::Data &q, const fastllm::Data &kv, const float *cudaSink,
-        fastllm::Data &output,
+        const weaveinfer::Data &q, const weaveinfer::Data &kv, const float *cudaSink,
+        weaveinfer::Data &output,
         int bsz, int seqlen, int heads, int dim, int kvLen,
         int windowSize, int compressRatio, int startPos, int prefixLen,
         int ropeDim, float ropeBase, int originalSeqLen, float ropeFactor,
         int betaFast, int betaSlow, float softmaxScale) {
-    if (std::getenv("FASTLLM_DSV4_DISABLE_CUBLAS_SPARSE_PREFILL_LOCAL") != nullptr) {
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_CUBLAS_SPARSE_PREFILL_LOCAL") != nullptr) {
         return false;
     }
     if (q.dataType != kv.dataType || windowSize <= 0 || dim <= 0 || heads <= 0 || seqlen <= 0) {
@@ -6595,17 +6595,17 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     int compressedStart = realPrefixLen + seqlen;
     int compressedCount = std::max(0, kvLen - compressedStart);
     int maxCompressed = kDeepSeekV4Sparse1MCompressedKeys;
-    if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_CUBLAS_SPARSE_PREFILL_MAX_COMPRESSED")) {
         maxCompressed = std::max(1, std::atoi(env));
     }
     if (compressedCount > maxCompressed || rawTotal <= 0) {
         return false;
     }
-    bool useBf16TensorGemm = q.dataType == fastllm::DataType::BFLOAT16 &&
-                             std::getenv("FASTLLM_DSV4_DISABLE_BF16_SPARSE_PREFILL_GEMM") == nullptr;
+    bool useBf16TensorGemm = q.dataType == weaveinfer::DataType::BFLOAT16 &&
+                             std::getenv("WEAVEINFER_DSV4_DISABLE_BF16_SPARSE_PREFILL_GEMM") == nullptr;
 
     int tokenBlock = 64;
-    if (const char *env = std::getenv("FASTLLM_DSV4_CUBLAS_SPARSE_PREFILL_LOCAL_TOKENS")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_CUBLAS_SPARSE_PREFILL_LOCAL_TOKENS")) {
         tokenBlock = std::max(1, std::atoi(env));
     }
     tokenBlock = std::min(tokenBlock, seqlen);
@@ -6616,9 +6616,9 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
         uint64_t tempFloats = (uint64_t)rowsMax * dim;
         uint64_t localScoreFloats = (uint64_t)rowsMax * maxRawKeys;
         uint64_t compressedScoreFloats = (uint64_t)rowsMax * compressedCount;
-        uint64_t rawKVFloats = (q.dataType == fastllm::DataType::FLOAT32 || useBf16TensorGemm) ?
+        uint64_t rawKVFloats = (q.dataType == weaveinfer::DataType::FLOAT32 || useBf16TensorGemm) ?
             0ULL : (uint64_t)maxRawKeys * dim;
-        uint64_t compressedKVFloats = (q.dataType == fastllm::DataType::FLOAT32 ||
+        uint64_t compressedKVFloats = (q.dataType == weaveinfer::DataType::FLOAT32 ||
                                        useBf16TensorGemm || compressedCount <= 0) ?
             0ULL : (uint64_t)bsz * compressedCount * dim;
         uint64_t localScoreBf16Elems = useBf16TensorGemm ? (uint64_t)rowsMax * maxRawKeys : 0ULL;
@@ -6637,9 +6637,9 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     size_t tempBytes = (size_t)rowsMax * dim * sizeof(float);
     size_t localScoreBytes = (size_t)rowsMax * maxRawKeys * sizeof(float);
     size_t compressedScoreBytes = (size_t)rowsMax * compressedCount * sizeof(float);
-    size_t rawKVBytes = (q.dataType == fastllm::DataType::FLOAT32 || useBf16TensorGemm) ?
+    size_t rawKVBytes = (q.dataType == weaveinfer::DataType::FLOAT32 || useBf16TensorGemm) ?
         0 : (size_t)maxRawKeys * dim * sizeof(float);
-    size_t compressedKVBytes = (q.dataType == fastllm::DataType::FLOAT32 ||
+    size_t compressedKVBytes = (q.dataType == weaveinfer::DataType::FLOAT32 ||
                                 useBf16TensorGemm || compressedCount <= 0) ?
         0 : (size_t)bsz * compressedCount * dim * sizeof(float);
     size_t localScoreBf16Bytes = useBf16TensorGemm ?
@@ -6673,13 +6673,13 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     if (compressedKVFloat != nullptr && compressedCount > 0) {
         uint64_t compressedElems = (uint64_t)bsz * compressedCount * dim;
         int threads = 256;
-        if (kv.dataType == fastllm::DataType::BFLOAT16) {
+        if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4SparsePrefillCastCompressedKVKernel<<<
                 (int)((compressedElems + threads - 1) / threads), threads>>>(
                     (const __nv_bfloat16 *)kv.cudaData, compressedKVFloat,
                     bsz, kvLen, compressedStart, compressedCount, dim);
             compressedKVFloatReady = true;
-        } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+        } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
             DeepSeekV4SparsePrefillCastCompressedKVKernel<<<
                 (int)((compressedElems + threads - 1) / threads), threads>>>(
                     (const half *)kv.cudaData, compressedKVFloat,
@@ -6706,21 +6706,21 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
                 activeCompressedCount = std::min(compressedCount,
                                                  (startPos + tokenStart + tokenCount) / compressRatio);
             }
-            if (q.dataType == fastllm::DataType::BFLOAT16) {
+            if (q.dataType == weaveinfer::DataType::BFLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<__nv_bfloat16, __nv_bfloat16>(
                     q, kv, cudaSink, localScores, compressedScores, localScoresBf16, compressedScoresBf16,
                     rawKVFloat, compressedKVFloat, cudaTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
                     rawStart, rawKeyCount, compressedStart, activeCompressedCount, compressedCount,
                     softmaxScale, rowOffset, rows, compressedKVFloatReady);
-            } else if (q.dataType == fastllm::DataType::FLOAT16) {
+            } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<half, half>(
                     q, kv, cudaSink, localScores, compressedScores, nullptr, nullptr,
                     rawKVFloat, compressedKVFloat, cudaTemp,
                     bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
                     rawStart, rawKeyCount, compressedStart, activeCompressedCount, compressedCount,
                     softmaxScale, rowOffset, rows, compressedKVFloatReady);
-            } else if (q.dataType == fastllm::DataType::FLOAT32) {
+            } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
                 ok = DeepSeekV4LaunchSparsePrefillLocalCublasSegment<float, float>(
                     q, kv, cudaSink, localScores, compressedScores, nullptr, nullptr,
                     rawKVFloat, compressedKVFloat, cudaTemp,
@@ -6742,7 +6742,7 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
     }
     if (ok) {
         DeviceSync();
-    } else if (std::getenv("FASTLLM_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
+    } else if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUBLAS_SPARSE_PREFILL") != nullptr) {
         std::fprintf(stderr, "DeepSeekV4SparsePrefill local cuBLAS path fell back to hybrid kernel.\n");
     }
 
@@ -6751,7 +6751,7 @@ bool DeepSeekV4RunSparsePrefillLocalCublas(
 }
 
 template <typename QT, typename KT>
-bool DeepSeekV4LaunchSparsePrefillByKV(const fastllm::Data &q, const fastllm::Data &kv,
+bool DeepSeekV4LaunchSparsePrefillByKV(const weaveinfer::Data &q, const weaveinfer::Data &kv,
                                        const float *cudaSink, float *outData,
                                        int bsz, int seqlen, int heads, int dim, int kvLen,
                                        int windowSize, int compressRatio, int startPos, int prefixLen,
@@ -6778,25 +6778,25 @@ bool DeepSeekV4LaunchSparsePrefillByKV(const fastllm::Data &q, const fastllm::Da
 }
 
 template <typename QT>
-bool DeepSeekV4LaunchSparsePrefillByQ(const fastllm::Data &q, const fastllm::Data &kv,
+bool DeepSeekV4LaunchSparsePrefillByQ(const weaveinfer::Data &q, const weaveinfer::Data &kv,
                                       const float *cudaSink, float *outData,
                                       int bsz, int seqlen, int heads, int dim, int kvLen,
                                       int windowSize, int compressRatio, int startPos, int prefixLen,
                                       float softmaxScale, int rowOffset, int rows,
                                       bool nonCausalBlock) {
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         return DeepSeekV4LaunchSparsePrefillByKV<QT, __nv_bfloat16>(
             q, kv, cudaSink, outData, bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio,
             startPos, prefixLen, softmaxScale, rowOffset, rows,
             nonCausalBlock);
     }
-    if (kv.dataType == fastllm::DataType::FLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         return DeepSeekV4LaunchSparsePrefillByKV<QT, half>(
             q, kv, cudaSink, outData, bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio,
             startPos, prefixLen, softmaxScale, rowOffset, rows,
             nonCausalBlock);
     }
-    if (kv.dataType == fastllm::DataType::FLOAT32) {
+    if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         return DeepSeekV4LaunchSparsePrefillByKV<QT, float>(
             q, kv, cudaSink, outData, bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio,
             startPos, prefixLen, softmaxScale, rowOffset, rows,
@@ -6805,10 +6805,10 @@ bool DeepSeekV4LaunchSparsePrefillByQ(const fastllm::Data &q, const fastllm::Dat
     return false;
 }
 
-bool DeepSeekV4LaunchHcPreCublasDots(const fastllm::Data &x, const fastllm::Data &hcFn,
+bool DeepSeekV4LaunchHcPreCublasDots(const weaveinfer::Data &x, const weaveinfer::Data &hcFn,
                                      float *dotsData, int tokens, int flatDim,
                                      int mixHc, int dotsStride) {
-    if (std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") != nullptr) {
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") != nullptr) {
         return false;
     }
     cudaDataType_t xType, wType;
@@ -6829,7 +6829,7 @@ bool DeepSeekV4LaunchHcPreCublasDots(const fastllm::Data &x, const fastllm::Data
         CUBLAS_COMPUTE_32F,
         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (status != CUBLAS_STATUS_SUCCESS) {
-        if (std::getenv("FASTLLM_DSV4_DEBUG_CUDA_HCPRE_CUBLAS") != nullptr) {
+        if (std::getenv("WEAVEINFER_DSV4_DEBUG_CUDA_HCPRE_CUBLAS") != nullptr) {
             std::fprintf(stderr, "DeepSeekV4HcPre cuBLAS dots failed: status=%d tokens=%d flatDim=%d mixHc=%d xType=%d wType=%d\n",
                          (int)status, tokens, flatDim, mixHc, (int)x.dataType, (int)hcFn.dataType);
         }
@@ -6839,9 +6839,9 @@ bool DeepSeekV4LaunchHcPreCublasDots(const fastllm::Data &x, const fastllm::Data
 }
 
 template <typename XT>
-bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
-                                   const fastllm::Data &hcScale, const fastllm::Data &hcBase,
-                                   fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb,
+bool DeepSeekV4LaunchHcPreByWeight(const weaveinfer::Data &x, const weaveinfer::Data &hcFn,
+                                   const weaveinfer::Data &hcScale, const weaveinfer::Data &hcBase,
+                                   weaveinfer::Data &y, weaveinfer::Data &post, weaveinfer::Data &comb,
                                    float *dotsData,
                                    int tokens, int dim, int hcMult, int sinkhornIters,
                                    float eps, float normEps) {
@@ -6861,13 +6861,13 @@ bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &
     float *combData = (float *)comb.cudaData;
     const float *scaleData = (const float *)hcScale.cudaData;
     const float *baseData = (const float *)hcBase.cudaData;
-    if (hcFn.dataType == fastllm::DataType::BFLOAT16) {
+    if (hcFn.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4HcPreDotsBlockKernel<<<dotBlocks, threads, dotSharedBytes>>>(
             xData, (const __nv_bfloat16 *)hcFn.cudaData, dotsData, tokens, flatDim, mixHc, dotsStride, dotParts);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT16) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4HcPreDotsBlockKernel<<<dotBlocks, threads, dotSharedBytes>>>(
             xData, (const half *)hcFn.cudaData, dotsData, tokens, flatDim, mixHc, dotsStride, dotParts);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT32) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4HcPreDotsBlockKernel<<<dotBlocks, threads, dotSharedBytes>>>(
             xData, (const float *)hcFn.cudaData, dotsData, tokens, flatDim, mixHc, dotsStride, dotParts);
     } else {
@@ -6880,9 +6880,9 @@ bool DeepSeekV4LaunchHcPreByWeight(const fastllm::Data &x, const fastllm::Data &
 }
 
 template <typename XT>
-bool DeepSeekV4LaunchHcPreCublasByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
-                                         const fastllm::Data &hcScale, const fastllm::Data &hcBase,
-                                         fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb,
+bool DeepSeekV4LaunchHcPreCublasByWeight(const weaveinfer::Data &x, const weaveinfer::Data &hcFn,
+                                         const weaveinfer::Data &hcScale, const weaveinfer::Data &hcBase,
+                                         weaveinfer::Data &y, weaveinfer::Data &post, weaveinfer::Data &comb,
                                          float *dotsData,
                                          int tokens, int dim, int hcMult, int sinkhornIters,
                                          float eps, float normEps) {
@@ -6909,20 +6909,20 @@ bool DeepSeekV4LaunchHcPreCublasByWeight(const fastllm::Data &x, const fastllm::
 }
 
 template <typename XT>
-bool DeepSeekV4LaunchHcPreDotsByWeight(const fastllm::Data &x, const fastllm::Data &hcFn,
-                                       fastllm::Data &dotsFloat, int tokens, int flatDim, int mixHc) {
+bool DeepSeekV4LaunchHcPreDotsByWeight(const weaveinfer::Data &x, const weaveinfer::Data &hcFn,
+                                       weaveinfer::Data &dotsFloat, int tokens, int flatDim, int mixHc) {
     int total = tokens * mixHc;
     int threads = std::min(256, std::max(1, total));
     int blocks = (total + threads - 1) / threads;
     const XT *xData = (const XT *)x.cudaData;
     float *dotsData = (float *)dotsFloat.cudaData;
-    if (hcFn.dataType == fastllm::DataType::BFLOAT16) {
+    if (hcFn.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4HcPreDotsKernel<<<blocks, threads>>>(xData, (const __nv_bfloat16 *)hcFn.cudaData,
                                                        dotsData, tokens, flatDim, mixHc);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT16) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4HcPreDotsKernel<<<blocks, threads>>>(xData, (const half *)hcFn.cudaData,
                                                        dotsData, tokens, flatDim, mixHc);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT32) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4HcPreDotsKernel<<<blocks, threads>>>(xData, (const float *)hcFn.cudaData,
                                                        dotsData, tokens, flatDim, mixHc);
     } else {
@@ -6932,22 +6932,22 @@ bool DeepSeekV4LaunchHcPreDotsByWeight(const fastllm::Data &x, const fastllm::Da
 }
 
 template <typename XT>
-bool DeepSeekV4LaunchHcHeadDotsByWeight(const fastllm::Data &x,
-                                        const fastllm::Data &hcFn,
+bool DeepSeekV4LaunchHcHeadDotsByWeight(const weaveinfer::Data &x,
+                                        const weaveinfer::Data &hcFn,
                                         float *dots, int tokens, int flatDim,
                                         int hcMult, int dotsStride) {
     constexpr int threads = 256;
     int blocks = tokens * hcMult;
     size_t sharedBytes = threads * sizeof(double);
-    if (hcFn.dataType == fastllm::DataType::BFLOAT16) {
+    if (hcFn.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4HcHeadDotsKernel<<<blocks, threads, sharedBytes>>>(
             (const XT *)x.cudaData, (const __nv_bfloat16 *)hcFn.cudaData,
             dots, tokens, flatDim, hcMult, dotsStride);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT16) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4HcHeadDotsKernel<<<blocks, threads, sharedBytes>>>(
             (const XT *)x.cudaData, (const half *)hcFn.cudaData,
             dots, tokens, flatDim, hcMult, dotsStride);
-    } else if (hcFn.dataType == fastllm::DataType::FLOAT32) {
+    } else if (hcFn.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4HcHeadDotsKernel<<<blocks, threads, sharedBytes>>>(
             (const XT *)x.cudaData, (const float *)hcFn.cudaData,
             dots, tokens, flatDim, hcMult, dotsStride);
@@ -6960,7 +6960,7 @@ bool DeepSeekV4LaunchHcHeadDotsByWeight(const fastllm::Data &x,
 } // namespace
 
 extern "C" bool FastllmCudaDeepSeekV4PrepareMoeDownInput(
-        const fastllm::Data &gateUp, fastllm::Data &downInput,
+        const weaveinfer::Data &gateUp, weaveinfer::Data &downInput,
         const float *routeScales, float swigluLimit, bool quantize) {
     return DeepSeekV4PrepareMoeDownInputImpl(
         gateUp, downInput, routeScales, swigluLimit, quantize);
@@ -6983,12 +6983,12 @@ extern "C" bool FastllmCudaDeepSeekV4DsparkMarkovPeerAvailable() {
 }
 
 extern "C" bool FastllmCudaDeepSeekV4DsparkMarkovLinearPeer(
-        const float *peerLatent, const fastllm::Data &localWeight,
+        const float *peerLatent, const weaveinfer::Data &localWeight,
         float *localOutput, int hiddenSize, int localVocabSize) {
     if (!DeepSeekV4DsparkMarkovPeerRuntimeEnabled() ||
         peerLatent == nullptr || localOutput == nullptr ||
-        localWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        localWeight.dataType != fastllm::DataType::FLOAT16 ||
+        localWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        localWeight.dataType != weaveinfer::DataType::FLOAT16 ||
         localWeight.cudaData == nullptr || localWeight.dims.size() != 2 ||
         localWeight.dims[0] != localVocabSize ||
         localWeight.dims[1] != hiddenSize || hiddenSize <= 0 ||
@@ -7133,15 +7133,15 @@ extern "C" bool FastllmCudaDeepSeekV4DsparkPrepareDraftPeer(
     return cudaGetLastError() == cudaSuccess;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data &hcFn,
-                                           fastllm::Data &hcScale, fastllm::Data &hcBase,
+extern "C" bool FastllmCudaDeepSeekV4HcPre(const weaveinfer::Data &x, weaveinfer::Data &hcFn,
+                                           weaveinfer::Data &hcScale, weaveinfer::Data &hcBase,
                                            int hcMult, int sinkhornIters, float eps, float normEps,
-                                           fastllm::Data &y, fastllm::Data &post, fastllm::Data &comb) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || hcFn.dataDevice != fastllm::DataDevice::CUDA ||
-        hcScale.dataDevice != fastllm::DataDevice::CUDA || hcBase.dataDevice != fastllm::DataDevice::CUDA ||
+                                           weaveinfer::Data &y, weaveinfer::Data &post, weaveinfer::Data &comb) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || hcFn.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcScale.dataDevice != weaveinfer::DataDevice::CUDA || hcBase.dataDevice != weaveinfer::DataDevice::CUDA ||
         x.dims.size() != 4 || hcMult <= 0 || sinkhornIters <= 0 ||
-        hcScale.dataType != fastllm::DataType::FLOAT32 ||
-        hcBase.dataType != fastllm::DataType::FLOAT32) {
+        hcScale.dataType != weaveinfer::DataType::FLOAT32 ||
+        hcBase.dataType != weaveinfer::DataType::FLOAT32) {
         return false;
     }
     int bsz = x.dims[0], seqlen = x.dims[1], dim = x.dims[3];
@@ -7153,29 +7153,29 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
         return false;
     }
     if (!DeepSeekV4PrepareCudaOutput(y, x.dataType, {bsz, seqlen, dim}) ||
-        !DeepSeekV4PrepareCudaOutput(post, fastllm::DataType::FLOAT32, {bsz, seqlen, hcMult}) ||
-        !DeepSeekV4PrepareCudaOutput(comb, fastllm::DataType::FLOAT32, {bsz, seqlen, hcMult, hcMult})) {
+        !DeepSeekV4PrepareCudaOutput(post, weaveinfer::DataType::FLOAT32, {bsz, seqlen, hcMult}) ||
+        !DeepSeekV4PrepareCudaOutput(comb, weaveinfer::DataType::FLOAT32, {bsz, seqlen, hcMult, hcMult})) {
         return false;
     }
 
     int cublasMinTokens = 128;
-    if (const char *env = std::getenv("FASTLLM_DSV4_HCPRE_CUBLAS_MIN_TOKENS")) {
+    if (const char *env = std::getenv("WEAVEINFER_DSV4_HCPRE_CUBLAS_MIN_TOKENS")) {
         cublasMinTokens = std::max(1, std::atoi(env));
     }
-    if (std::getenv("FASTLLM_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") == nullptr &&
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_CUDA_HCPRE_CUBLAS") == nullptr &&
         tokens >= cublasMinTokens) {
         float *cublasDots = (float *)FastllmCudaMalloc((size_t)tokens * (mixHc + 1) * sizeof(float));
         if (cublasDots != nullptr) {
             bool cublasOk = false;
-            if (x.dataType == fastllm::DataType::BFLOAT16) {
+            if (x.dataType == weaveinfer::DataType::BFLOAT16) {
                 cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<__nv_bfloat16>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
-            } else if (x.dataType == fastllm::DataType::FLOAT16) {
+            } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
                 cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<half>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
-            } else if (x.dataType == fastllm::DataType::FLOAT32) {
+            } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
                 cublasOk = DeepSeekV4LaunchHcPreCublasByWeight<float>(
                     x, hcFn, hcScale, hcBase, y, post, comb, cublasDots,
                     tokens, dim, hcMult, sinkhornIters, eps, normEps);
@@ -7195,15 +7195,15 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
     }
 
     bool ok = false;
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchHcPreByWeight<__nv_bfloat16>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchHcPreByWeight<half>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchHcPreByWeight<float>(
             x, hcFn, hcScale, hcBase, y, post, comb, dotsData,
             tokens, dim, hcMult, sinkhornIters, eps, normEps);
@@ -7213,32 +7213,32 @@ extern "C" bool FastllmCudaDeepSeekV4HcPre(const fastllm::Data &x, fastllm::Data
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPreNorm(const fastllm::Data &x,
-                                                fastllm::Data &hcFn,
-                                                fastllm::Data &hcScale,
-                                                fastllm::Data &hcBase,
-                                                fastllm::Data &normWeight,
+extern "C" bool FastllmCudaDeepSeekV4HcPreNorm(const weaveinfer::Data &x,
+                                                weaveinfer::Data &hcFn,
+                                                weaveinfer::Data &hcScale,
+                                                weaveinfer::Data &hcBase,
+                                                weaveinfer::Data &normWeight,
                                                 int hcMult, int sinkhornIters,
                                                 float eps, float normEps,
-                                                fastllm::Data &normOutput,
-                                                fastllm::Data &post,
-                                                fastllm::Data &comb) {
+                                                weaveinfer::Data &normOutput,
+                                                weaveinfer::Data &post,
+                                                weaveinfer::Data &comb) {
     // Cover ordinary one-token decode and DSpark-7's eight-row target
     // verification.  Other multi-token execution retains the established
     // graph-safe generic HcPre + RMSNorm path.
     const bool supportedRows =
         x.dims.size() == 4 && x.dims[0] == 1 &&
         (x.dims[1] == 1 || x.dims[1] == 8);
-    if (x.dataDevice != fastllm::DataDevice::CUDA ||
-        hcFn.dataDevice != fastllm::DataDevice::CUDA ||
-        hcScale.dataDevice != fastllm::DataDevice::CUDA ||
-        hcBase.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        x.dataType != fastllm::DataType::BFLOAT16 ||
-        hcFn.dataType != fastllm::DataType::FLOAT32 ||
-        hcScale.dataType != fastllm::DataType::FLOAT32 ||
-        hcBase.dataType != fastllm::DataType::FLOAT32 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcFn.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcScale.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcBase.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        x.dataType != weaveinfer::DataType::BFLOAT16 ||
+        hcFn.dataType != weaveinfer::DataType::FLOAT32 ||
+        hcScale.dataType != weaveinfer::DataType::FLOAT32 ||
+        hcBase.dataType != weaveinfer::DataType::FLOAT32 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
         !supportedRows || x.dims[2] != 4 || x.dims[3] != 4096 ||
         hcMult != 4 || sinkhornIters <= 0) {
         return false;
@@ -7257,11 +7257,11 @@ extern "C" bool FastllmCudaDeepSeekV4HcPreNorm(const fastllm::Data &x,
         normWeight.Count(0) < dim) {
         return false;
     }
-    if (!DeepSeekV4PrepareCudaOutput(normOutput, fastllm::DataType::BFLOAT16,
+    if (!DeepSeekV4PrepareCudaOutput(normOutput, weaveinfer::DataType::BFLOAT16,
                                      {bsz, seqlen, dim}) ||
-        !DeepSeekV4PrepareCudaOutput(post, fastllm::DataType::FLOAT32,
+        !DeepSeekV4PrepareCudaOutput(post, weaveinfer::DataType::FLOAT32,
                                      {bsz, seqlen, hcMult}) ||
-        !DeepSeekV4PrepareCudaOutput(comb, fastllm::DataType::FLOAT32,
+        !DeepSeekV4PrepareCudaOutput(comb, weaveinfer::DataType::FLOAT32,
                                      {bsz, seqlen, hcMult, hcMult})) {
         return false;
     }
@@ -7292,14 +7292,14 @@ extern "C" bool FastllmCudaDeepSeekV4HcPreNorm(const fastllm::Data &x,
 }
 
 extern "C" bool FastllmCudaDeepSeekV4HcPostPreNorm(
-        const fastllm::Data &x, const fastllm::Data &residual,
-        const fastllm::Data &previousPost,
-        const fastllm::Data &previousComb, fastllm::Data &nextHcFn,
-        fastllm::Data &nextHcScale, fastllm::Data &nextHcBase,
-        fastllm::Data &nextNormWeight, int hcMult, int sinkhornIters,
-        float eps, float normEps, fastllm::Data &residualOutput,
-        fastllm::Data &normOutput, fastllm::Data &nextPost,
-        fastllm::Data &nextComb) {
+        const weaveinfer::Data &x, const weaveinfer::Data &residual,
+        const weaveinfer::Data &previousPost,
+        const weaveinfer::Data &previousComb, weaveinfer::Data &nextHcFn,
+        weaveinfer::Data &nextHcScale, weaveinfer::Data &nextHcBase,
+        weaveinfer::Data &nextNormWeight, int hcMult, int sinkhornIters,
+        float eps, float normEps, weaveinfer::Data &residualOutput,
+        weaveinfer::Data &normOutput, weaveinfer::Data &nextPost,
+        weaveinfer::Data &nextComb) {
     // Keep this path deliberately narrow: ordinary one-token decode and the
     // eight-row DSpark-7 target verification use it; prefill and unrelated
     // multi-token shapes retain the established generic transition path.
@@ -7310,22 +7310,22 @@ extern "C" bool FastllmCudaDeepSeekV4HcPostPreNorm(
     const bool supportedRows =
         residual.dims.size() == 4 && residual.dims[0] == 1 &&
         (residual.dims[1] == 1 || residual.dims[1] == 8);
-    if (x.dataDevice != fastllm::DataDevice::CUDA ||
-        residual.dataDevice != fastllm::DataDevice::CUDA ||
-        previousPost.dataDevice != fastllm::DataDevice::CUDA ||
-        previousComb.dataDevice != fastllm::DataDevice::CUDA ||
-        nextHcFn.dataDevice != fastllm::DataDevice::CUDA ||
-        nextHcScale.dataDevice != fastllm::DataDevice::CUDA ||
-        nextHcBase.dataDevice != fastllm::DataDevice::CUDA ||
-        nextNormWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        x.dataType != fastllm::DataType::BFLOAT16 ||
-        residual.dataType != fastllm::DataType::BFLOAT16 ||
-        previousPost.dataType != fastllm::DataType::FLOAT32 ||
-        previousComb.dataType != fastllm::DataType::FLOAT32 ||
-        nextHcFn.dataType != fastllm::DataType::FLOAT32 ||
-        nextHcScale.dataType != fastllm::DataType::FLOAT32 ||
-        nextHcBase.dataType != fastllm::DataType::FLOAT32 ||
-        nextNormWeight.dataType != fastllm::DataType::FLOAT32 ||
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA ||
+        residual.dataDevice != weaveinfer::DataDevice::CUDA ||
+        previousPost.dataDevice != weaveinfer::DataDevice::CUDA ||
+        previousComb.dataDevice != weaveinfer::DataDevice::CUDA ||
+        nextHcFn.dataDevice != weaveinfer::DataDevice::CUDA ||
+        nextHcScale.dataDevice != weaveinfer::DataDevice::CUDA ||
+        nextHcBase.dataDevice != weaveinfer::DataDevice::CUDA ||
+        nextNormWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        x.dataType != weaveinfer::DataType::BFLOAT16 ||
+        residual.dataType != weaveinfer::DataType::BFLOAT16 ||
+        previousPost.dataType != weaveinfer::DataType::FLOAT32 ||
+        previousComb.dataType != weaveinfer::DataType::FLOAT32 ||
+        nextHcFn.dataType != weaveinfer::DataType::FLOAT32 ||
+        nextHcScale.dataType != weaveinfer::DataType::FLOAT32 ||
+        nextHcBase.dataType != weaveinfer::DataType::FLOAT32 ||
+        nextNormWeight.dataType != weaveinfer::DataType::FLOAT32 ||
         !supportedRows || residual.dims[2] != 4 ||
         residual.dims[3] != dim ||
         hcMult != 4 || sinkhornIters <= 0) {
@@ -7338,7 +7338,7 @@ extern "C" bool FastllmCudaDeepSeekV4HcPostPreNorm(
     const bool useSm120PreciseDecode =
         tokens == 1 && FastllmCudaRuntimeArch() >= 120 &&
         DeepSeekV4CanLaunchHcPostPreCooperative() &&
-        std::getenv("FASTLLM_DSV4_DISABLE_SM120_HC_PRECISE_DECODE") == nullptr;
+        std::getenv("WEAVEINFER_DSV4_DISABLE_SM120_HC_PRECISE_DECODE") == nullptr;
     const bool useSm120VllmSchedule =
         tokens == 8 && FastllmCudaRuntimeArch() >= 120;
     const int dotParts = useSm120VllmSchedule ? 4 : 16;
@@ -7352,16 +7352,16 @@ extern "C" bool FastllmCudaDeepSeekV4HcPostPreNorm(
         return false;
     }
     if (!DeepSeekV4PrepareCudaOutput(
-            residualOutput, fastllm::DataType::BFLOAT16,
+            residualOutput, weaveinfer::DataType::BFLOAT16,
             {bsz, seqlen, hcMult, dim}) ||
         !DeepSeekV4PrepareCudaOutput(
-            normOutput, fastllm::DataType::BFLOAT16,
+            normOutput, weaveinfer::DataType::BFLOAT16,
             {bsz, seqlen, dim}) ||
         !DeepSeekV4PrepareCudaOutput(
-            nextPost, fastllm::DataType::FLOAT32,
+            nextPost, weaveinfer::DataType::FLOAT32,
             {bsz, seqlen, hcMult}) ||
         !DeepSeekV4PrepareCudaOutput(
-            nextComb, fastllm::DataType::FLOAT32,
+            nextComb, weaveinfer::DataType::FLOAT32,
             {bsz, seqlen, hcMult, hcMult})) {
         return false;
     }
@@ -7433,9 +7433,9 @@ extern "C" bool FastllmCudaDeepSeekV4HcPostPreNorm(
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPreDots(const fastllm::Data &x, const fastllm::Data &hcFn,
-                                               int hcMult, fastllm::Data &dotsFloat) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || hcFn.dataDevice != fastllm::DataDevice::CUDA ||
+extern "C" bool FastllmCudaDeepSeekV4HcPreDots(const weaveinfer::Data &x, const weaveinfer::Data &hcFn,
+                                               int hcMult, weaveinfer::Data &dotsFloat) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || hcFn.dataDevice != weaveinfer::DataDevice::CUDA ||
         x.dims.size() != 4 || hcMult <= 0) {
         return false;
     }
@@ -7446,40 +7446,40 @@ extern "C" bool FastllmCudaDeepSeekV4HcPreDots(const fastllm::Data &x, const fas
     if (x.dims[2] != hcMult || hcFn.Count(0) != (uint64_t)mixHc * flatDim) {
         return false;
     }
-    dotsFloat.dataType = fastllm::DataType::FLOAT32;
+    dotsFloat.dataType = weaveinfer::DataType::FLOAT32;
     dotsFloat.Resize({tokens, mixHc});
     dotsFloat.Allocate(false);
     float *cudaOutput = (float *)FastllmCudaPrepareOutput(dotsFloat);
     dotsFloat.cudaData = cudaOutput;
 
     bool ok = false;
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchHcPreDotsByWeight<__nv_bfloat16>(x, hcFn, dotsFloat, tokens, flatDim, mixHc);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchHcPreDotsByWeight<half>(x, hcFn, dotsFloat, tokens, flatDim, mixHc);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchHcPreDotsByWeight<float>(x, hcFn, dotsFloat, tokens, flatDim, mixHc);
     }
 
     FastllmCudaFinishOutput(dotsFloat, cudaOutput);
     dotsFloat.cudaData = nullptr;
-    dotsFloat.dataDevice = fastllm::DataDevice::CPU;
+    dotsFloat.dataDevice = weaveinfer::DataDevice::CPU;
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
-                                             const fastllm::Data &hcFn,
-                                             const fastllm::Data &hcScale,
-                                             const fastllm::Data &hcBase,
+extern "C" bool FastllmCudaDeepSeekV4HcHead(const weaveinfer::Data &x,
+                                             const weaveinfer::Data &hcFn,
+                                             const weaveinfer::Data &hcScale,
+                                             const weaveinfer::Data &hcBase,
                                              int hcMult, float eps, float normEps,
-                                             fastllm::Data &output) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA ||
-        hcFn.dataDevice != fastllm::DataDevice::CUDA ||
-        hcScale.dataDevice != fastllm::DataDevice::CUDA ||
-        hcBase.dataDevice != fastllm::DataDevice::CUDA ||
+                                             weaveinfer::Data &output) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcFn.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcScale.dataDevice != weaveinfer::DataDevice::CUDA ||
+        hcBase.dataDevice != weaveinfer::DataDevice::CUDA ||
         x.dims.size() != 4 || hcMult <= 0 || x.dims[2] != hcMult ||
-        hcScale.dataType != fastllm::DataType::FLOAT32 ||
-        hcBase.dataType != fastllm::DataType::FLOAT32) {
+        hcScale.dataType != weaveinfer::DataType::FLOAT32 ||
+        hcBase.dataType != weaveinfer::DataType::FLOAT32) {
         return false;
     }
     int bsz = x.dims[0], seqlen = x.dims[1], dim = x.dims[3];
@@ -7501,13 +7501,13 @@ extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
         dotsOk = DeepSeekV4LaunchHcPreCublasDots(
             x, hcFn, dots, tokens, flatDim, hcMult, dotsStride);
     }
-    if (!dotsOk && x.dataType == fastllm::DataType::BFLOAT16) {
+    if (!dotsOk && x.dataType == weaveinfer::DataType::BFLOAT16) {
         dotsOk = DeepSeekV4LaunchHcHeadDotsByWeight<__nv_bfloat16>(
             x, hcFn, dots, tokens, flatDim, hcMult, dotsStride);
-    } else if (!dotsOk && x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (!dotsOk && x.dataType == weaveinfer::DataType::FLOAT16) {
         dotsOk = DeepSeekV4LaunchHcHeadDotsByWeight<half>(
             x, hcFn, dots, tokens, flatDim, hcMult, dotsStride);
-    } else if (!dotsOk && x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (!dotsOk && x.dataType == weaveinfer::DataType::FLOAT32) {
         dotsOk = DeepSeekV4LaunchHcHeadDotsByWeight<float>(
             x, hcFn, dots, tokens, flatDim, hcMult, dotsStride);
     }
@@ -7517,21 +7517,21 @@ extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
     }
     int threads = 256;
     bool ok = true;
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const __nv_bfloat16 *)x.cudaData, dots, tokens, flatDim, dotsStride);
         DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
             (const __nv_bfloat16 *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (__nv_bfloat16 *)output.cudaData, tokens, dim, hcMult, eps, normEps);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const half *)x.cudaData, dots, tokens, flatDim, dotsStride);
         DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
             (const half *)x.cudaData, dots,
             (const float *)hcScale.cudaData, (const float *)hcBase.cudaData,
             (half *)output.cudaData, tokens, dim, hcMult, eps, normEps);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4HcPreSqSumKernel<<<tokens, threads, threads * sizeof(float)>>>(
             (const float *)x.cudaData, dots, tokens, flatDim, dotsStride);
         DeepSeekV4HcHeadFinishKernel<<<tokens, threads, (hcMult + 1) * sizeof(float)>>>(
@@ -7546,11 +7546,11 @@ extern "C" bool FastllmCudaDeepSeekV4HcHead(const fastllm::Data &x,
     return ok;
 }
 
-static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(fastllm::Data &q, int ropeDim, float ropeBase,
+static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(weaveinfer::Data &q, int ropeDim, float ropeBase,
                                                   int startPos, const int32_t *decodeMeta,
                                                   int originalSeqLen, float ropeFactor,
                                                   int betaFast, int betaSlow, float eps) {
-    if (q.dataDevice != fastllm::DataDevice::CUDA || q.dims.size() != 4 ||
+    if (q.dataDevice != weaveinfer::DataDevice::CUDA || q.dims.size() != 4 ||
         ropeDim <= 0 || ropeDim > q.dims[3]) {
         return false;
     }
@@ -7559,15 +7559,15 @@ static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(fastllm::Data &q, int ropeDim,
     int threads = 256;
     int blocks = rows;
     size_t sharedBytes = (size_t)threads * sizeof(float);
-    if (q.dataType == fastllm::DataType::BFLOAT16) {
+    if (q.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4ScaleQRotaryBlockKernel<<<blocks, threads, sharedBytes>>>(
             (__nv_bfloat16 *)q.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, eps, decodeMeta);
-    } else if (q.dataType == fastllm::DataType::FLOAT16) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4ScaleQRotaryBlockKernel<<<blocks, threads, sharedBytes>>>(
             (half *)q.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, eps, decodeMeta);
-    } else if (q.dataType == fastllm::DataType::FLOAT32) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4ScaleQRotaryBlockKernel<<<blocks, threads, sharedBytes>>>(
             (float *)q.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, eps, decodeMeta);
@@ -7578,7 +7578,7 @@ static bool FastllmCudaDeepSeekV4ScaleQRotaryImpl(fastllm::Data &q, int ropeDim,
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4ScaleQRotary(fastllm::Data &q, int ropeDim, float ropeBase,
+extern "C" bool FastllmCudaDeepSeekV4ScaleQRotary(weaveinfer::Data &q, int ropeDim, float ropeBase,
                                                     int startPos, int originalSeqLen,
                                                     float ropeFactor, int betaFast, int betaSlow,
                                                     float eps) {
@@ -7587,7 +7587,7 @@ extern "C" bool FastllmCudaDeepSeekV4ScaleQRotary(fastllm::Data &q, int ropeDim,
 }
 
 extern "C" bool FastllmCudaDeepSeekV4ScaleQRotaryGraph(
-                                                    fastllm::Data &q, int ropeDim, float ropeBase,
+                                                    weaveinfer::Data &q, int ropeDim, float ropeBase,
                                                     const int32_t *decodeMeta, int originalSeqLen,
                                                     float ropeFactor, int betaFast, int betaSlow,
                                                     float eps) {
@@ -7598,12 +7598,12 @@ extern "C" bool FastllmCudaDeepSeekV4ScaleQRotaryGraph(
                                                  originalSeqLen, ropeFactor, betaFast, betaSlow, eps);
 }
 
-static bool FastllmCudaDeepSeekV4RotaryQuantImpl(fastllm::Data &x, int ropeDim, float ropeBase,
+static bool FastllmCudaDeepSeekV4RotaryQuantImpl(weaveinfer::Data &x, int ropeDim, float ropeBase,
                                                  int startPos, const int32_t *decodeMeta,
                                                  int originalSeqLen, float ropeFactor,
                                                  int betaFast, int betaSlow, int quantDim,
                                                  int blockSize, int posStep) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || x.dims.size() < 3 || x.dims.size() > 4 ||
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || x.dims.size() < 3 || x.dims.size() > 4 ||
         ropeDim <= 0 || blockSize <= 0) {
         return false;
     }
@@ -7618,17 +7618,17 @@ static bool FastllmCudaDeepSeekV4RotaryQuantImpl(fastllm::Data &x, int ropeDim, 
     int blocks = rows;
     size_t sharedBytes = (size_t)threads * sizeof(float);
     bool realFp8 = DeepSeekV4SparseMlaSm120RuntimeEnabled();
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4RotaryQuantBlockKernel<<<blocks, threads, sharedBytes>>>(
             (__nv_bfloat16 *)x.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, quantDim, blockSize, posStep,
             decodeMeta, realFp8);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4RotaryQuantBlockKernel<<<blocks, threads, sharedBytes>>>(
             (half *)x.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, quantDim, blockSize, posStep,
             decodeMeta, realFp8);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4RotaryQuantBlockKernel<<<blocks, threads, sharedBytes>>>(
             (float *)x.cudaData, rows, seqlen, heads, dim, ropeDim, ropeBase, startPos,
             originalSeqLen, ropeFactor, betaFast, betaSlow, quantDim, blockSize, posStep,
@@ -7640,7 +7640,7 @@ static bool FastllmCudaDeepSeekV4RotaryQuantImpl(fastllm::Data &x, int ropeDim, 
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4RotaryQuant(fastllm::Data &x, int ropeDim, float ropeBase,
+extern "C" bool FastllmCudaDeepSeekV4RotaryQuant(weaveinfer::Data &x, int ropeDim, float ropeBase,
                                                    int startPos, int originalSeqLen,
                                                    float ropeFactor, int betaFast, int betaSlow,
                                                    int quantDim, int blockSize, int posStep) {
@@ -7650,7 +7650,7 @@ extern "C" bool FastllmCudaDeepSeekV4RotaryQuant(fastllm::Data &x, int ropeDim, 
 }
 
 extern "C" bool FastllmCudaDeepSeekV4RotaryQuantGraph(
-                                                   fastllm::Data &x, int ropeDim, float ropeBase,
+                                                   weaveinfer::Data &x, int ropeDim, float ropeBase,
                                                    const int32_t *decodeMeta, int originalSeqLen,
                                                    float ropeFactor, int betaFast, int betaSlow,
                                                    int quantDim, int blockSize, int posStep) {
@@ -7663,24 +7663,24 @@ extern "C" bool FastllmCudaDeepSeekV4RotaryQuantGraph(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
-                                                   fastllm::Data &q, fastllm::Data &kv,
-                                                   fastllm::Data &kvNormWeight,
+                                                   weaveinfer::Data &q, weaveinfer::Data &kv,
+                                                   weaveinfer::Data &kvNormWeight,
                                                    const int32_t *decodeMeta,
                                                    int ropeDim, float ropeBase,
                                                    int originalSeqLen, float ropeFactor,
                                                    int betaFast, int betaSlow, float eps,
                                                    int quantDim, int quantBlockSize,
-                                                   int windowSize, fastllm::Data &windowKV) {
+                                                   int windowSize, weaveinfer::Data &windowKV) {
     // Keep this specialization intentionally narrow.  The caller retains the
     // established RMSNorm/rotary/cache-update sequence as the fallback.
-    if (decodeMeta == nullptr || q.dataDevice != fastllm::DataDevice::CUDA ||
-        kv.dataDevice != fastllm::DataDevice::CUDA ||
-        kvNormWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::BFLOAT16 ||
-        kv.dataType != fastllm::DataType::BFLOAT16 ||
-        kvNormWeight.dataType != fastllm::DataType::FLOAT32 ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+    if (decodeMeta == nullptr || q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        kvNormWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::BFLOAT16 ||
+        kv.dataType != weaveinfer::DataType::BFLOAT16 ||
+        kvNormWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
         q.cudaData == nullptr || kv.cudaData == nullptr ||
         kvNormWeight.cudaData == nullptr || windowKV.cudaData == nullptr ||
         q.dims.size() != 4 || q.dims[0] != 1 || q.dims[1] <= 0 ||
@@ -7717,26 +7717,26 @@ extern "C" bool FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4StoreWindowKVCache(const fastllm::Data &kv, int startPos,
-                                                        int windowSize, fastllm::Data &windowKV) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
+extern "C" bool FastllmCudaDeepSeekV4StoreWindowKVCache(const weaveinfer::Data &kv, int startPos,
+                                                        int windowSize, weaveinfer::Data &windowKV) {
+    if (kv.dataDevice != weaveinfer::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
         startPos < 0 || windowSize <= 0) {
         return false;
     }
     int bsz = kv.dims[0], seqlen = kv.dims[1], headDim = kv.dims[2];
-    if (!DeepSeekV4PrepareCudaOutput(windowKV, fastllm::DataType::FLOAT32, {bsz, windowSize, headDim})) {
+    if (!DeepSeekV4PrepareCudaOutput(windowKV, weaveinfer::DataType::FLOAT32, {bsz, windowSize, headDim})) {
         return false;
     }
     int total = bsz * windowSize * headDim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
             (__nv_bfloat16 *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
             (half *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
-    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4StoreWindowKVCacheKernel<<<blocks, threads>>>(
             (float *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim, startPos, windowSize);
     } else {
@@ -7746,31 +7746,31 @@ extern "C" bool FastllmCudaDeepSeekV4StoreWindowKVCache(const fastllm::Data &kv,
     return true;
 }
 
-static bool FastllmCudaDeepSeekV4UpdateWindowKVCacheImpl(const fastllm::Data &kv, int startPos,
+static bool FastllmCudaDeepSeekV4UpdateWindowKVCacheImpl(const weaveinfer::Data &kv, int startPos,
                                                          const int32_t *decodeMeta, int windowSize,
-                                                         fastllm::Data &windowKV) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
+                                                         weaveinfer::Data &windowKV) {
+    if (kv.dataDevice != weaveinfer::DataDevice::CUDA || kv.dims.size() != 3 || kv.dims[1] <= 0 ||
         startPos < 0 || windowSize <= 0) {
         return false;
     }
     int bsz = kv.dims[0], seqlen = kv.dims[1], headDim = kv.dims[2];
-    if (!DeepSeekV4PrepareCudaOutput(windowKV, fastllm::DataType::FLOAT32, {bsz, windowSize, headDim})) {
+    if (!DeepSeekV4PrepareCudaOutput(windowKV, weaveinfer::DataType::FLOAT32, {bsz, windowSize, headDim})) {
         return false;
     }
     int total = bsz * seqlen * headDim;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4UpdateWindowKVCacheKernel
             <<<blocks, threads, 0, cudaStreamPerThread>>>(
             (__nv_bfloat16 *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim,
             startPos, windowSize, decodeMeta);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4UpdateWindowKVCacheKernel
             <<<blocks, threads, 0, cudaStreamPerThread>>>(
             (half *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim,
             startPos, windowSize, decodeMeta);
-    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4UpdateWindowKVCacheKernel
             <<<blocks, threads, 0, cudaStreamPerThread>>>(
             (float *)kv.cudaData, (float *)windowKV.cudaData, bsz, seqlen, headDim,
@@ -7782,15 +7782,15 @@ static bool FastllmCudaDeepSeekV4UpdateWindowKVCacheImpl(const fastllm::Data &kv
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCache(const fastllm::Data &kv, int startPos,
-                                                           int windowSize, fastllm::Data &windowKV) {
+extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCache(const weaveinfer::Data &kv, int startPos,
+                                                           int windowSize, weaveinfer::Data &windowKV) {
     return FastllmCudaDeepSeekV4UpdateWindowKVCacheImpl(kv, startPos, nullptr, windowSize, windowKV);
 }
 
 extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCacheGraph(
-                                                           const fastllm::Data &kv,
+                                                           const weaveinfer::Data &kv,
                                                            const int32_t *decodeMeta,
-                                                           int windowSize, fastllm::Data &windowKV) {
+                                                           int windowSize, weaveinfer::Data &windowKV) {
     if (decodeMeta == nullptr) {
         return false;
     }
@@ -7798,10 +7798,10 @@ extern "C" bool FastllmCudaDeepSeekV4UpdateWindowKVCacheGraph(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4AppendFullWindowKVCache(
-        const fastllm::Data &kv, int appendTokens,
-        fastllm::Data &windowKV) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
+        const weaveinfer::Data &kv, int appendTokens,
+        weaveinfer::Data &windowKV) {
+    if (kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
         kv.cudaData == nullptr || windowKV.cudaData == nullptr ||
         kv.dims.size() != 3 || windowKV.dims.size() != 3 ||
         kv.dims[0] <= 0 || kv.dims[0] != windowKV.dims[0] ||
@@ -7815,18 +7815,18 @@ extern "C" bool FastllmCudaDeepSeekV4AppendFullWindowKVCache(
     const int headDim = kv.dims[2];
     const int windowSize = windowKV.dims[1];
     constexpr int threads = 256;
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4AppendFullWindowKVCacheKernel<<<
             bsz, threads, 0, cudaStreamPerThread>>>(
             (const __nv_bfloat16*)kv.cudaData,
             (__nv_bfloat16*)windowKV.cudaData, bsz, seqlen,
             headDim, windowSize, appendTokens);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4AppendFullWindowKVCacheKernel<<<
             bsz, threads, 0, cudaStreamPerThread>>>(
             (const half*)kv.cudaData, (half*)windowKV.cudaData,
             bsz, seqlen, headDim, windowSize, appendTokens);
-    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4AppendFullWindowKVCacheKernel<<<
             bsz, threads, 0, cudaStreamPerThread>>>(
             (const float*)kv.cudaData, (float*)windowKV.cudaData,
@@ -7838,11 +7838,11 @@ extern "C" bool FastllmCudaDeepSeekV4AppendFullWindowKVCache(
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4BuildWindowKVPrefix(const fastllm::Data &windowKV, int startPos,
+extern "C" bool FastllmCudaDeepSeekV4BuildWindowKVPrefix(const weaveinfer::Data &windowKV, int startPos,
                                                          int windowSize, int prefixLen,
-                                                         fastllm::Data &output) {
-    if (windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+                                                         weaveinfer::Data &output) {
+    if (windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
         windowKV.dims.size() != 3 || prefixLen <= 0 || startPos < prefixLen ||
         windowSize <= 0 || windowKV.dims[1] != windowSize) {
         return false;
@@ -7857,7 +7857,7 @@ extern "C" bool FastllmCudaDeepSeekV4BuildWindowKVPrefix(const fastllm::Data &wi
     // set, so select the device from the actual pointer before launching this
     // direct (non-executor) CUDA operator.
     FastllmCudaSetDevice(sourceDevice);
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::FLOAT32, {bsz, prefixLen, headDim})) {
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::FLOAT32, {bsz, prefixLen, headDim})) {
         return false;
     }
     int total = bsz * prefixLen * headDim;
@@ -7870,18 +7870,18 @@ extern "C" bool FastllmCudaDeepSeekV4BuildWindowKVPrefix(const fastllm::Data &wi
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4BuildCompressedKV(const fastllm::Data &kv,
-                                                       const fastllm::Data &score,
-                                                       const fastllm::Data &ape,
+extern "C" bool FastllmCudaDeepSeekV4BuildCompressedKV(const weaveinfer::Data &kv,
+                                                       const weaveinfer::Data &score,
+                                                       const weaveinfer::Data &ape,
                                                        int rawTokenBase, int rawLen,
                                                        int blockStart, int blockCount,
                                                        int compressRatio, int headDim,
                                                        int wideDim, bool overlap,
-                                                       fastllm::Data &output) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA ||
-        score.dataDevice != fastllm::DataDevice::CUDA ||
-        ape.dataDevice != fastllm::DataDevice::CUDA ||
-        ape.dataType != fastllm::DataType::FLOAT32 ||
+                                                       weaveinfer::Data &output) {
+    if (kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ape.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ape.dataType != weaveinfer::DataType::FLOAT32 ||
         score.dataType != kv.dataType ||
         kv.dims.size() != 3 || score.dims != kv.dims ||
         rawLen <= 0 || blockCount <= 0 || compressRatio <= 0 ||
@@ -7901,23 +7901,23 @@ extern "C" bool FastllmCudaDeepSeekV4BuildCompressedKV(const fastllm::Data &kv,
     if (rawTokenBase > firstNeededToken || rawTokenBase + rawLen < lastNeededToken) {
         return false;
     }
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::FLOAT32, {bsz, blockCount, headDim})) {
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::FLOAT32, {bsz, blockCount, headDim})) {
         return false;
     }
     uint64_t total = (uint64_t)bsz * blockCount * headDim;
     int threads = 256;
     int blocks = (int)((total + threads - 1) / threads);
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
             (const __nv_bfloat16 *)kv.cudaData, (const __nv_bfloat16 *)score.cudaData,
             (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
             blockStart, blockCount, compressRatio, headDim, wideDim, overlap);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
             (const half *)kv.cudaData, (const half *)score.cudaData,
             (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
             blockStart, blockCount, compressRatio, headDim, wideDim, overlap);
-    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4BuildCompressedKVKernel<<<blocks, threads>>>(
             (const float *)kv.cudaData, (const float *)score.cudaData,
             (const float *)ape.cudaData, (float *)output.cudaData, bsz, rawTokenBase, rawLen,
@@ -7930,19 +7930,19 @@ extern "C" bool FastllmCudaDeepSeekV4BuildCompressedKV(const fastllm::Data &kv,
 }
 
 extern "C" bool FastllmCudaDeepSeekV4FinalizeCompressedKV(
-                                            const fastllm::Data &compressed,
-                                            const fastllm::Data &normWeight,
+                                            const weaveinfer::Data &compressed,
+                                            const weaveinfer::Data &normWeight,
                                             int blockStart, int compressRatio,
                                             int ropeDim, float ropeBase,
                                             int originalSeqLen, float ropeFactor,
                                             int betaFast, int betaSlow,
-                                            fastllm::Data &cache) {
-    if (compressed.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        cache.dataDevice != fastllm::DataDevice::CUDA ||
-        compressed.dataType != fastllm::DataType::FLOAT32 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        cache.dataType != fastllm::DataType::BFLOAT16 ||
+                                            weaveinfer::Data &cache) {
+    if (compressed.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        cache.dataDevice != weaveinfer::DataDevice::CUDA ||
+        compressed.dataType != weaveinfer::DataType::FLOAT32 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        cache.dataType != weaveinfer::DataType::BFLOAT16 ||
         compressed.cudaData == nullptr || normWeight.cudaData == nullptr ||
         cache.cudaData == nullptr || compressed.dims.size() != 3 ||
         cache.dims.size() != 3 || blockStart < 0 || compressRatio <= 0) {
@@ -7981,11 +7981,11 @@ extern "C" bool FastllmCudaDeepSeekV4FinalizeCompressedKV(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4CompactCompressorRaw(
-                                            fastllm::Data &kv,
-                                            fastllm::Data &score,
+                                            weaveinfer::Data &kv,
+                                            weaveinfer::Data &score,
                                             int dropLen) {
-    if (kv.dataDevice != fastllm::DataDevice::CUDA ||
-        score.dataDevice != fastllm::DataDevice::CUDA ||
+    if (kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA ||
         kv.cudaData == nullptr || score.cudaData == nullptr ||
         kv.dataType != score.dataType || kv.dims.size() != 3 ||
         score.dims != kv.dims || kv.strides.size() != 3 ||
@@ -8008,15 +8008,15 @@ extern "C" bool FastllmCudaDeepSeekV4CompactCompressorRaw(
     uint64_t total = (uint64_t)bsz * newLen * wideDim * 2;
     int threads = 256;
     int blocks = (int)((total + threads - 1) / threads);
-    if (kv.dataType == fastllm::DataType::FLOAT32) {
+    if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4CompactCompressorRawKernel<<<blocks, threads>>>(
             (float*)kv.cudaData, (float*)score.cudaData, bsz, newLen,
             wideDim, rowCapacity, dropLen);
-    } else if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4CompactCompressorRawKernel<<<blocks, threads>>>(
             (__nv_bfloat16*)kv.cudaData, (__nv_bfloat16*)score.cudaData,
             bsz, newLen, wideDim, rowCapacity, dropLen);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4CompactCompressorRawKernel<<<blocks, threads>>>(
             (half*)kv.cudaData, (half*)score.cudaData, bsz, newLen,
             wideDim, rowCapacity, dropLen);
@@ -8031,11 +8031,11 @@ extern "C" bool FastllmCudaDeepSeekV4CompactCompressorRaw(
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4InitGraphRawRing(const fastllm::Data &raw,
+extern "C" bool FastllmCudaDeepSeekV4InitGraphRawRing(const weaveinfer::Data &raw,
                                                        int rawTokenBase,
-                                                       fastllm::Data &ring) {
-    if (raw.dataDevice != fastllm::DataDevice::CUDA ||
-        ring.dataDevice != fastllm::DataDevice::CUDA ||
+                                                       weaveinfer::Data &ring) {
+    if (raw.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ring.dataDevice != weaveinfer::DataDevice::CUDA ||
         raw.cudaData == nullptr || ring.cudaData == nullptr ||
         raw.dataType != ring.dataType || raw.dims.size() != 3 ||
         ring.dims.size() != 3 || raw.dims[0] != ring.dims[0] ||
@@ -8047,15 +8047,15 @@ extern "C" bool FastllmCudaDeepSeekV4InitGraphRawRing(const fastllm::Data &raw,
     uint64_t total = (uint64_t)bsz * rawLen * wideDim;
     int threads = 256;
     int blocks = (int)((total + threads - 1) / threads);
-    if (raw.dataType == fastllm::DataType::BFLOAT16) {
+    if (raw.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4InitGraphRawRingKernel<<<blocks, threads>>>(
             (const __nv_bfloat16 *)raw.cudaData, (__nv_bfloat16 *)ring.cudaData,
             bsz, rawLen, wideDim, rawTokenBase, ringCapacity);
-    } else if (raw.dataType == fastllm::DataType::FLOAT16) {
+    } else if (raw.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4InitGraphRawRingKernel<<<blocks, threads>>>(
             (const half *)raw.cudaData, (half *)ring.cudaData,
             bsz, rawLen, wideDim, rawTokenBase, ringCapacity);
-    } else if (raw.dataType == fastllm::DataType::FLOAT32) {
+    } else if (raw.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4InitGraphRawRingKernel<<<blocks, threads>>>(
             (const float *)raw.cudaData, (float *)ring.cudaData,
             bsz, rawLen, wideDim, rawTokenBase, ringCapacity);
@@ -8068,18 +8068,18 @@ extern "C" bool FastllmCudaDeepSeekV4InitGraphRawRing(const fastllm::Data &raw,
 
 template <typename T>
 static bool DeepSeekV4LaunchUpdateCompressedKVGraph(
-                                            const fastllm::Data &kv,
-                                            const fastllm::Data &score,
-                                            const fastllm::Data &ape,
-                                            const fastllm::Data &normWeight,
+                                            const weaveinfer::Data &kv,
+                                            const weaveinfer::Data &score,
+                                            const weaveinfer::Data &ape,
+                                            const weaveinfer::Data &normWeight,
                                             const int32_t *decodeMeta,
                                             int compressRatio, int headDim,
                                             int ropeDim, float ropeBase,
                                             int originalSeqLen, float ropeFactor,
                                             int betaFast, int betaSlow,
-                                            fastllm::Data &kvRing,
-                                            fastllm::Data &scoreRing,
-                                            fastllm::Data &compressedKV,
+                                            weaveinfer::Data &kvRing,
+                                            weaveinfer::Data &scoreRing,
+                                            weaveinfer::Data &compressedKV,
                                             int bsz, int ringCapacity,
                                             int compressedCapacity, int wideDim,
                                             int seqlen) {
@@ -8093,7 +8093,7 @@ static bool DeepSeekV4LaunchUpdateCompressedKVGraph(
 
     size_t sharedBytes = (size_t)(headDim + threads) * sizeof(float);
     bool realFp8 = DeepSeekV4SparseMlaSm120RuntimeEnabled();
-    if (normWeight.dataType == fastllm::DataType::BFLOAT16) {
+    if (normWeight.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4UpdateCompressedKVGraphKernel<<<bsz * seqlen, threads, sharedBytes>>>(
             (const T *)kvRing.cudaData, (const T *)scoreRing.cudaData,
             (const float *)ape.cudaData, (const __nv_bfloat16 *)normWeight.cudaData,
@@ -8101,7 +8101,7 @@ static bool DeepSeekV4LaunchUpdateCompressedKVGraph(
             bsz, ringCapacity, compressedCapacity, seqlen, compressRatio, headDim,
             wideDim, ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast,
             betaSlow, realFp8);
-    } else if (normWeight.dataType == fastllm::DataType::FLOAT16) {
+    } else if (normWeight.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4UpdateCompressedKVGraphKernel<<<bsz * seqlen, threads, sharedBytes>>>(
             (const T *)kvRing.cudaData, (const T *)scoreRing.cudaData,
             (const float *)ape.cudaData, (const half *)normWeight.cudaData,
@@ -8109,7 +8109,7 @@ static bool DeepSeekV4LaunchUpdateCompressedKVGraph(
             bsz, ringCapacity, compressedCapacity, seqlen, compressRatio, headDim,
             wideDim, ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast,
             betaSlow, realFp8);
-    } else if (normWeight.dataType == fastllm::DataType::FLOAT32) {
+    } else if (normWeight.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4UpdateCompressedKVGraphKernel<<<bsz * seqlen, threads, sharedBytes>>>(
             (const T *)kvRing.cudaData, (const T *)scoreRing.cudaData,
             (const float *)ape.cudaData, (const float *)normWeight.cudaData,
@@ -8124,32 +8124,32 @@ static bool DeepSeekV4LaunchUpdateCompressedKVGraph(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4UpdateCompressedKVGraph(
-                                            const fastllm::Data &kv,
-                                            const fastllm::Data &score,
-                                            const fastllm::Data &ape,
-                                            const fastllm::Data &normWeight,
+                                            const weaveinfer::Data &kv,
+                                            const weaveinfer::Data &score,
+                                            const weaveinfer::Data &ape,
+                                            const weaveinfer::Data &normWeight,
                                             const int32_t *decodeMeta,
                                             int compressRatio, int headDim,
                                             int ropeDim, float ropeBase,
                                             int originalSeqLen, float ropeFactor,
                                             int betaFast, int betaSlow,
-                                            fastllm::Data &kvRing,
-                                            fastllm::Data &scoreRing,
-                                            fastllm::Data &compressedKV) {
+                                            weaveinfer::Data &kvRing,
+                                            weaveinfer::Data &scoreRing,
+                                            weaveinfer::Data &compressedKV) {
     if (decodeMeta == nullptr || compressRatio <= 0 || headDim <= 0 ||
-        ropeDim <= 0 || ropeDim > headDim || kv.dataDevice != fastllm::DataDevice::CUDA ||
-        score.dataDevice != fastllm::DataDevice::CUDA ||
-        ape.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        kvRing.dataDevice != fastllm::DataDevice::CUDA ||
-        scoreRing.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
+        ropeDim <= 0 || ropeDim > headDim || kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ape.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        kvRing.dataDevice != weaveinfer::DataDevice::CUDA ||
+        scoreRing.dataDevice != weaveinfer::DataDevice::CUDA ||
+        compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
         kv.cudaData == nullptr || score.cudaData == nullptr || ape.cudaData == nullptr ||
         normWeight.cudaData == nullptr || kvRing.cudaData == nullptr ||
         scoreRing.cudaData == nullptr || compressedKV.cudaData == nullptr ||
         kv.dataType != score.dataType || kv.dataType != kvRing.dataType ||
-        kv.dataType != scoreRing.dataType || ape.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKV.dataType != fastllm::DataType::BFLOAT16 ||
+        kv.dataType != scoreRing.dataType || ape.dataType != weaveinfer::DataType::FLOAT32 ||
+        compressedKV.dataType != weaveinfer::DataType::BFLOAT16 ||
         kv.dims.size() != 3 || score.dims != kv.dims ||
         kvRing.dims.size() != 3 || scoreRing.dims != kvRing.dims ||
         compressedKV.dims.size() != 3) {
@@ -8173,19 +8173,19 @@ extern "C" bool FastllmCudaDeepSeekV4UpdateCompressedKVGraph(
         return false;
     }
     bool ok = false;
-    if (kv.dataType == fastllm::DataType::BFLOAT16) {
+    if (kv.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchUpdateCompressedKVGraph<__nv_bfloat16>(
             kv, score, ape, normWeight, decodeMeta, compressRatio, headDim,
             ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow,
             kvRing, scoreRing, compressedKV, bsz, ringCapacity,
             compressedCapacity, wideDim, seqlen);
-    } else if (kv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchUpdateCompressedKVGraph<half>(
             kv, score, ape, normWeight, decodeMeta, compressRatio, headDim,
             ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow,
             kvRing, scoreRing, compressedKV, bsz, ringCapacity,
             compressedCapacity, wideDim, seqlen);
-    } else if (kv.dataType == fastllm::DataType::FLOAT32) {
+    } else if (kv.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchUpdateCompressedKVGraph<float>(
             kv, score, ape, normWeight, decodeMeta, compressRatio, headDim,
             ropeDim, ropeBase, originalSeqLen, ropeFactor, betaFast, betaSlow,
@@ -8196,8 +8196,8 @@ extern "C" bool FastllmCudaDeepSeekV4UpdateCompressedKVGraph(
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4RouteScoreTransform(fastllm::Data &logits, int scoreFuncMode) {
-    if (logits.dataDevice != fastllm::DataDevice::CUDA || logits.dataType != fastllm::DataType::FLOAT32 ||
+extern "C" bool FastllmCudaDeepSeekV4RouteScoreTransform(weaveinfer::Data &logits, int scoreFuncMode) {
+    if (logits.dataDevice != weaveinfer::DataDevice::CUDA || logits.dataType != weaveinfer::DataType::FLOAT32 ||
         logits.dims.empty() || scoreFuncMode < 0 || scoreFuncMode > 2) {
         return false;
     }
@@ -8212,38 +8212,38 @@ extern "C" bool FastllmCudaDeepSeekV4RouteScoreTransform(fastllm::Data &logits, 
 }
 
 extern "C" bool FastllmCudaDeepSeekV4SqrtSoftplusRouter(
-        const fastllm::Data &logits, const fastllm::Data &gateBias,
-        float routeScale, fastllm::Data &expertIndex,
-        fastllm::Data &expertScore, bool allowTriton) {
+        const weaveinfer::Data &logits, const weaveinfer::Data &gateBias,
+        float routeScale, weaveinfer::Data &expertIndex,
+        weaveinfer::Data &expertScore, bool allowTriton) {
     constexpr int experts = 256;
     constexpr int topk = 6;
-    if (logits.dataDevice != fastllm::DataDevice::CUDA ||
-        logits.dataType != fastllm::DataType::FLOAT32 ||
+    if (logits.dataDevice != weaveinfer::DataDevice::CUDA ||
+        logits.dataType != weaveinfer::DataType::FLOAT32 ||
         logits.cudaData == nullptr || logits.dims.empty() ||
         logits.dims.back() != experts || logits.Count(0) == 0 ||
         logits.Count(0) % experts != 0 ||
-        gateBias.dataDevice != fastllm::DataDevice::CUDA ||
-        gateBias.dataType != fastllm::DataType::FLOAT32 ||
+        gateBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        gateBias.dataType != weaveinfer::DataType::FLOAT32 ||
         gateBias.cudaData == nullptr || gateBias.Count(0) != experts ||
         !isfinite(routeScale)) {
         return false;
     }
     int tokens = (int)(logits.Count(0) / experts);
     if (!DeepSeekV4PrepareCudaOutput(
-            expertIndex, fastllm::DataType::INT32, {tokens, topk}) ||
+            expertIndex, weaveinfer::DataType::INT32, {tokens, topk}) ||
         !DeepSeekV4PrepareCudaOutput(
-            expertScore, fastllm::DataType::FLOAT32, {tokens, topk})) {
+            expertScore, weaveinfer::DataType::FLOAT32, {tokens, topk})) {
         return false;
     }
 #ifndef USE_ROCM
     if (allowTriton &&
-        fastllm::FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
+        weaveinfer::FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
             logits, gateBias, routeScale, expertIndex, expertScore)) {
         return true;
     }
     if (allowTriton && FastllmCudaRuntimeArch() >= 120 &&
         std::getenv(
-            "FASTLLM_DSV4_REFERENCE_SQRTSOFTPLUS_ROUTER") == nullptr) {
+            "WEAVEINFER_DSV4_REFERENCE_SQRTSOFTPLUS_ROUTER") == nullptr) {
         constexpr int rowsPerBlock = 4;
         dim3 threads(32, rowsPerBlock);
         DeepSeekV4SqrtSoftplusTop6Warp4Kernel<<<
@@ -8270,7 +8270,7 @@ extern "C" bool FastllmCudaDeepSeekV4SqrtSoftplusRouter(
 }
 
 void FastllmCudaReleaseDeepSeekV4RouteTableCache(
-        const fastllm::Data *routeTable) {
+        const weaveinfer::Data *routeTable) {
     if (routeTable == nullptr) {
         return;
     }
@@ -8299,20 +8299,20 @@ void FastllmCudaReleaseDeepSeekV4RouteTableCache(
     FastllmCudaSetDevice(originalDevice);
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HashRouteScore(const fastllm::Data &logits,
-                                                    fastllm::Data &tid2eid,
+extern "C" bool FastllmCudaDeepSeekV4HashRouteScore(const weaveinfer::Data &logits,
+                                                    weaveinfer::Data &tid2eid,
                                                     const int *inputIds, int tokens,
                                                     int topk, int scoreFuncMode,
                                                     float routeScale,
-                                                    fastllm::Data &expertIndex,
-                                                    fastllm::Data &expertScore) {
-    if (logits.dataDevice != fastllm::DataDevice::CUDA ||
-        logits.dataType != fastllm::DataType::FLOAT32 ||
+                                                    weaveinfer::Data &expertIndex,
+                                                    weaveinfer::Data &expertScore) {
+    if (logits.dataDevice != weaveinfer::DataDevice::CUDA ||
+        logits.dataType != weaveinfer::DataType::FLOAT32 ||
         logits.dims.empty() || inputIds == nullptr ||
         tokens <= 0 || topk <= 0 || scoreFuncMode < 0 || scoreFuncMode > 2 ||
-        (tid2eid.dataType != fastllm::DataType::FLOAT32 &&
-         tid2eid.dataType != fastllm::DataType::INT32 &&
-         tid2eid.dataType != fastllm::DataType::INT32PARAM)) {
+        (tid2eid.dataType != weaveinfer::DataType::FLOAT32 &&
+         tid2eid.dataType != weaveinfer::DataType::INT32 &&
+         tid2eid.dataType != weaveinfer::DataType::INT32PARAM)) {
         return false;
     }
     int experts = logits.dims.back();
@@ -8331,11 +8331,11 @@ extern "C" bool FastllmCudaDeepSeekV4HashRouteScore(const fastllm::Data &logits,
         return false;
     }
     const void *cudaRouteTable = DeepSeekV4GetCudaRouteTable(tid2eid);
-    bool intRouteTable = tid2eid.dataType == fastllm::DataType::INT32 ||
-                         tid2eid.dataType == fastllm::DataType::INT32PARAM;
+    bool intRouteTable = tid2eid.dataType == weaveinfer::DataType::INT32 ||
+                         tid2eid.dataType == weaveinfer::DataType::INT32PARAM;
     if (cudaRouteTable == nullptr ||
-        !DeepSeekV4PrepareCudaOutput(expertIndex, fastllm::DataType::INT32, {tokens, topk}) ||
-        !DeepSeekV4PrepareCudaOutput(expertScore, fastllm::DataType::FLOAT32, {tokens, topk})) {
+        !DeepSeekV4PrepareCudaOutput(expertIndex, weaveinfer::DataType::INT32, {tokens, topk}) ||
+        !DeepSeekV4PrepareCudaOutput(expertScore, weaveinfer::DataType::FLOAT32, {tokens, topk})) {
         return false;
     }
 
@@ -8372,22 +8372,22 @@ extern "C" bool FastllmCudaDeepSeekV4HashRouteScore(const fastllm::Data &logits,
 }
 
 extern "C" bool FastllmCudaDeepSeekV4HashRouteScoreGraph(
-                                                    const fastllm::Data &logits,
-                                                    fastllm::Data &tid2eid,
+                                                    const weaveinfer::Data &logits,
+                                                    weaveinfer::Data &tid2eid,
                                                     const int32_t *decodeMeta,
                                                     int tokens, int topk,
                                                     int scoreFuncMode,
                                                     float routeScale,
-                                                    fastllm::Data &expertIndex,
-                                                    fastllm::Data &expertScore) {
+                                                    weaveinfer::Data &expertIndex,
+                                                    weaveinfer::Data &expertScore) {
     if (decodeMeta == nullptr || tokens <= 0 ||
-        logits.dataDevice != fastllm::DataDevice::CUDA ||
-        logits.dataType != fastllm::DataType::FLOAT32 || logits.dims.empty() ||
+        logits.dataDevice != weaveinfer::DataDevice::CUDA ||
+        logits.dataType != weaveinfer::DataType::FLOAT32 || logits.dims.empty() ||
         topk <= 0 || scoreFuncMode < 0 || scoreFuncMode > 2 ||
         tid2eid.Count(0) < (uint64_t)topk ||
-        (tid2eid.dataType != fastllm::DataType::FLOAT32 &&
-         tid2eid.dataType != fastllm::DataType::INT32 &&
-         tid2eid.dataType != fastllm::DataType::INT32PARAM)) {
+        (tid2eid.dataType != weaveinfer::DataType::FLOAT32 &&
+         tid2eid.dataType != weaveinfer::DataType::INT32 &&
+         tid2eid.dataType != weaveinfer::DataType::INT32PARAM)) {
         return false;
     }
     int experts = logits.dims.back();
@@ -8396,11 +8396,11 @@ extern "C" bool FastllmCudaDeepSeekV4HashRouteScoreGraph(
     }
 
     const void *cudaRouteTable = DeepSeekV4GetCudaRouteTable(tid2eid);
-    bool intRouteTable = tid2eid.dataType == fastllm::DataType::INT32 ||
-                         tid2eid.dataType == fastllm::DataType::INT32PARAM;
+    bool intRouteTable = tid2eid.dataType == weaveinfer::DataType::INT32 ||
+                         tid2eid.dataType == weaveinfer::DataType::INT32PARAM;
     if (cudaRouteTable == nullptr ||
-        !DeepSeekV4PrepareCudaOutput(expertIndex, fastllm::DataType::INT32, {tokens, topk}) ||
-        !DeepSeekV4PrepareCudaOutput(expertScore, fastllm::DataType::FLOAT32, {tokens, topk})) {
+        !DeepSeekV4PrepareCudaOutput(expertIndex, weaveinfer::DataType::INT32, {tokens, topk}) ||
+        !DeepSeekV4PrepareCudaOutput(expertScore, weaveinfer::DataType::FLOAT32, {tokens, topk})) {
         return false;
     }
 
@@ -8423,22 +8423,22 @@ extern "C" bool FastllmCudaDeepSeekV4HashRouteScoreGraph(
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const fastllm::Data &q,
-                                                            const fastllm::Data &kv,
-                                                            fastllm::Data &attnSink,
+extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const weaveinfer::Data &q,
+                                                            const weaveinfer::Data &kv,
+                                                            weaveinfer::Data &attnSink,
                                                             int windowSize, int startPos,
                                                             int compressRatio,
                                                             int ropeDim, float ropeBase,
                                                             int originalSeqLen,
                                                             float ropeFactor, int betaFast,
                                                             int betaSlow, float softmaxScale,
-                                                            fastllm::Data &output, int prefixLen,
+                                                            weaveinfer::Data &output, int prefixLen,
                                                             bool nonCausalBlock,
                                                             const int32_t *decodeMeta) {
-    if (q.dataDevice != fastllm::DataDevice::CUDA ||
-        kv.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+    if (q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        kv.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
         q.dims.size() != 4 || kv.dims.size() != 3 ||
         windowSize <= 0 || ropeDim <= 0 || ropeDim > q.dims[3]) {
         return false;
@@ -8460,7 +8460,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const fastllm::Data 
     if (maxKeys <= 0 || maxKeys > kDeepSeekV4SparsePrefillMaxKeys) {
         return false;
     }
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16,
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::BFLOAT16,
                                      {bsz, seqlen, heads, dim})) {
         return false;
     }
@@ -8495,17 +8495,17 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionPrefill(const fastllm::Data 
     for (int rowOffset = 0; rowOffset < rows; rowOffset += rowsPerChunk) {
         int chunkRows = std::min(rowsPerChunk, rows - rowOffset);
         bool launched = false;
-        if (q.dataType == fastllm::DataType::BFLOAT16) {
+        if (q.dataType == weaveinfer::DataType::BFLOAT16) {
             launched = DeepSeekV4LaunchSparsePrefillByQ<__nv_bfloat16>(
                 q, kv, (const float *)attnSink.cudaData, cudaTemp,
                 bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
                 softmaxScale, rowOffset, chunkRows, nonCausalBlock);
-        } else if (q.dataType == fastllm::DataType::FLOAT16) {
+        } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
             launched = DeepSeekV4LaunchSparsePrefillByQ<half>(
                 q, kv, (const float *)attnSink.cudaData, cudaTemp,
                 bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
                 softmaxScale, rowOffset, chunkRows, nonCausalBlock);
-        } else if (q.dataType == fastllm::DataType::FLOAT32) {
+        } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
             launched = DeepSeekV4LaunchSparsePrefillByQ<float>(
                 q, kv, (const float *)attnSink.cudaData, cudaTemp,
                 bsz, seqlen, heads, dim, kvLen, windowSize, compressRatio, startPos, realPrefixLen,
@@ -8546,25 +8546,25 @@ extern "C" bool FastllmCudaDeepSeekV4SparseMlaSm120Available() {
 }
 
 extern "C" bool FastllmCudaDeepSeekV4PrepareSparseMlaSm120Cache(
-                                                        const fastllm::Data &windowKV,
+                                                        const weaveinfer::Data &windowKV,
                                                         int totalLen, int windowSize,
-                                                        const fastllm::Data &compressedKV,
+                                                        const weaveinfer::Data &compressedKV,
                                                         int compressedCount,
-                                                        fastllm::Data &packedWindowKV,
-                                                        fastllm::Data &packedCompressedKV) {
+                                                        weaveinfer::Data &packedWindowKV,
+                                                        weaveinfer::Data &packedCompressedKV) {
     if (!DeepSeekV4SparseMlaSm120RuntimeEnabled() || totalLen < 0 ||
         windowSize != 128 || compressedCount < 0 ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
         windowKV.cudaData == nullptr || windowKV.dims.size() != 3 ||
         windowKV.dims[0] != 1 || windowKV.dims[1] != windowSize ||
         windowKV.dims[2] != kDeepSeekV4SparseMlaHeadDim ||
-        packedWindowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        packedWindowKV.dataType != fastllm::DataType::INT8 ||
+        packedWindowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        packedWindowKV.dataType != weaveinfer::DataType::INT8 ||
         packedWindowKV.cudaData == nullptr || packedWindowKV.dims.size() != 2 ||
         packedWindowKV.dims[1] != kDeepSeekV4SparseMlaPageBytes ||
-        packedCompressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-        packedCompressedKV.dataType != fastllm::DataType::INT8 ||
+        packedCompressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        packedCompressedKV.dataType != weaveinfer::DataType::INT8 ||
         packedCompressedKV.cudaData == nullptr ||
         packedCompressedKV.dims.size() != 2 ||
         packedCompressedKV.dims[1] != kDeepSeekV4SparseMlaPageBytes) {
@@ -8590,8 +8590,8 @@ extern "C" bool FastllmCudaDeepSeekV4PrepareSparseMlaSm120Cache(
             (uint8_t *)packedWindowKV.cudaData, totalLen, windowSize);
     }
     if (compressedCount > 0) {
-        if (compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-            compressedKV.dataType != fastllm::DataType::BFLOAT16 ||
+        if (compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+            compressedKV.dataType != weaveinfer::DataType::BFLOAT16 ||
             compressedKV.cudaData == nullptr || compressedKV.dims.size() != 3 ||
             compressedKV.dims[0] != 1 ||
             compressedKV.dims[2] != kDeepSeekV4SparseMlaHeadDim ||
@@ -8607,9 +8607,9 @@ extern "C" bool FastllmCudaDeepSeekV4PrepareSparseMlaSm120Cache(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
-                                                        const fastllm::Data &q,
-                                                        const fastllm::Data &weights,
-                                                        const fastllm::Data &compressedKV,
+                                                        const weaveinfer::Data &q,
+                                                        const weaveinfer::Data &weights,
+                                                        const weaveinfer::Data &compressedKV,
                                                         const int32_t *decodeMeta,
                                                         int compressRatio,
                                                         float ropeBase,
@@ -8617,20 +8617,20 @@ extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
                                                         float ropeFactor,
                                                         int betaFast,
                                                         int betaSlow,
-                                                        fastllm::Data &indices,
-                                                        fastllm::Data &lengths) {
+                                                        weaveinfer::Data &indices,
+                                                        weaveinfer::Data &lengths) {
     if (decodeMeta == nullptr || compressRatio != 4 ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::BFLOAT16 ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::BFLOAT16 ||
         q.cudaData == nullptr || q.dims.size() != 4 || q.dims[0] != 1 ||
         q.dims[2] != kDeepSeekV4IndexerHeads ||
         q.dims[3] != kDeepSeekV4IndexerHeadDim ||
-        weights.dataDevice != fastllm::DataDevice::CUDA ||
+        weights.dataDevice != weaveinfer::DataDevice::CUDA ||
         weights.cudaData == nullptr ||
         weights.Count(0) != (uint64_t)q.dims[1] *
                              kDeepSeekV4IndexerHeads ||
-        compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKV.dataType != fastllm::DataType::BFLOAT16 ||
+        compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        compressedKV.dataType != weaveinfer::DataType::BFLOAT16 ||
         compressedKV.cudaData == nullptr || compressedKV.dims.size() != 3 ||
         compressedKV.dims[0] != 1 ||
         compressedKV.dims[2] != kDeepSeekV4IndexerHeadDim) {
@@ -8654,10 +8654,10 @@ extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
     }
     int kvCapacity = (sourceCapacity + 127) / 128 * 128;
     if (!DeepSeekV4PrepareCudaOutput(
-            indices, fastllm::DataType::INT32,
+            indices, weaveinfer::DataType::INT32,
             {seqlen, kDeepSeekV4IndexerTopK}) ||
         !DeepSeekV4PrepareCudaOutput(
-            lengths, fastllm::DataType::INT32, {seqlen})) {
+            lengths, weaveinfer::DataType::INT32, {seqlen})) {
         return false;
     }
 
@@ -8693,21 +8693,21 @@ extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
     float *logits = (float *)(scratch + logitsOffset);
 
     int qRows = seqlen * kDeepSeekV4IndexerHeads;
-    if (weights.dataType == fastllm::DataType::BFLOAT16) {
+    if (weights.dataType == weaveinfer::DataType::BFLOAT16) {
         DeepSeekV4IndexerQuantQKernel<<<
             qRows, kDeepSeekV4IndexerHeadDim>>>(
             (const __nv_bfloat16 *)q.cudaData,
             (const __nv_bfloat16 *)weights.cudaData, decodeMeta,
             qFp8, foldedWeights, seqlen, ropeBase, originalSeqLen,
             ropeFactor, betaFast, betaSlow);
-    } else if (weights.dataType == fastllm::DataType::FLOAT16) {
+    } else if (weights.dataType == weaveinfer::DataType::FLOAT16) {
         DeepSeekV4IndexerQuantQKernel<<<
             qRows, kDeepSeekV4IndexerHeadDim>>>(
             (const __nv_bfloat16 *)q.cudaData,
             (const half *)weights.cudaData, decodeMeta,
             qFp8, foldedWeights, seqlen, ropeBase, originalSeqLen,
             ropeFactor, betaFast, betaSlow);
-    } else if (weights.dataType == fastllm::DataType::FLOAT32) {
+    } else if (weights.dataType == weaveinfer::DataType::FLOAT32) {
         DeepSeekV4IndexerQuantQKernel<<<
             qRows, kDeepSeekV4IndexerHeadDim>>>(
             (const __nv_bfloat16 *)q.cudaData,
@@ -8728,7 +8728,7 @@ extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
         sourceCapacity);
 
     bool sm120 = false;
-#ifdef FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120
     sm120 = FastllmCudaDeepSeekV4IndexerLogitsSm120Raw(
         qFp8, kvFp8, kvScales, foldedWeights, starts, ends,
         logits, seqlen, kvCapacity, kvCapacity,
@@ -8752,7 +8752,7 @@ extern "C" bool FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
 extern "C" size_t
 FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120ScratchBytes(
         int seqlen, int heads, int compressRatio) {
-#ifndef FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
+#ifndef WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120
     (void)seqlen;
     (void)heads;
     (void)compressRatio;
@@ -8794,23 +8794,23 @@ FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120ScratchBytes(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
-                                                        const fastllm::Data &q,
-                                                        const fastllm::Data &windowKV,
-                                                        const fastllm::Data &compressedKV,
-                                                        const fastllm::Data *compressedIndices,
-                                                        const fastllm::Data *compressedLengths,
-                                                        fastllm::Data &packedWindowKV,
-                                                        fastllm::Data &packedCompressedKV,
-                                                        fastllm::Data *scratchWorkspace,
-                                                        fastllm::Data &attnSink,
+                                                        const weaveinfer::Data &q,
+                                                        const weaveinfer::Data &windowKV,
+                                                        const weaveinfer::Data &compressedKV,
+                                                        const weaveinfer::Data *compressedIndices,
+                                                        const weaveinfer::Data *compressedLengths,
+                                                        weaveinfer::Data &packedWindowKV,
+                                                        weaveinfer::Data &packedCompressedKV,
+                                                        weaveinfer::Data *scratchWorkspace,
+                                                        weaveinfer::Data &attnSink,
                                                         int windowSize, int compressRatio,
                                                         const int32_t *decodeMeta,
                                                         int ropeDim, float ropeBase,
                                                         int originalSeqLen,
                                                         float ropeFactor, int betaFast,
                                                         int betaSlow, float softmaxScale,
-                                                        fastllm::Data &output) {
-#ifndef FASTLLM_ENABLE_DSV4_SPARSE_MLA_SM120
+                                                        weaveinfer::Data &output) {
+#ifndef WEAVEINFER_ENABLE_DSV4_SPARSE_MLA_SM120
     (void)q; (void)windowKV; (void)compressedKV; (void)packedWindowKV;
     (void)compressedIndices; (void)compressedLengths; (void)scratchWorkspace;
     (void)packedCompressedKV; (void)attnSink; (void)windowSize;
@@ -8820,8 +8820,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
     return false;
 #else
     if (!DeepSeekV4SparseMlaSm120RuntimeEnabled() || decodeMeta == nullptr ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::BFLOAT16 || q.cudaData == nullptr ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::BFLOAT16 || q.cudaData == nullptr ||
         q.dims.size() != 4 || q.dims[0] != 1 || q.dims[1] <= 0 ||
         q.dims[1] > 64 || q.dims[3] != kDeepSeekV4SparseMlaHeadDim ||
         (q.dims[2] != 8 && q.dims[2] != 16 && q.dims[2] != 32 &&
@@ -8829,25 +8829,25 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
          q.dims[2] != 128) || windowSize != 128 ||
         (compressRatio != 0 && compressRatio != 4 && compressRatio != 128) ||
         ropeDim != kDeepSeekV4SparseMlaRopeDim ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
         windowKV.cudaData == nullptr ||
-        compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKV.dataType != fastllm::DataType::BFLOAT16 ||
+        compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        compressedKV.dataType != weaveinfer::DataType::BFLOAT16 ||
         compressedKV.cudaData == nullptr || compressedKV.dims.size() != 3 ||
         compressedKV.dims[0] != 1 ||
         compressedKV.dims[2] != kDeepSeekV4SparseMlaHeadDim ||
-        packedWindowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        packedWindowKV.dataType != fastllm::DataType::INT8 ||
+        packedWindowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        packedWindowKV.dataType != weaveinfer::DataType::INT8 ||
         packedWindowKV.cudaData == nullptr || packedWindowKV.dims.size() != 2 ||
         packedWindowKV.dims[1] != kDeepSeekV4SparseMlaPageBytes ||
-        packedCompressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-        packedCompressedKV.dataType != fastllm::DataType::INT8 ||
+        packedCompressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        packedCompressedKV.dataType != weaveinfer::DataType::INT8 ||
         packedCompressedKV.cudaData == nullptr ||
         packedCompressedKV.dims.size() != 2 ||
         packedCompressedKV.dims[1] != kDeepSeekV4SparseMlaPageBytes ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
         attnSink.cudaData == nullptr ||
         attnSink.Count(0) != (uint64_t)q.dims[2]) {
         return false;
@@ -8868,12 +8868,12 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
                                    compressedLengths != nullptr;
     if (hasIndexerIndices &&
         (compressedIndices == nullptr || compressedLengths == nullptr ||
-         compressedIndices->dataDevice != fastllm::DataDevice::CUDA ||
-         compressedIndices->dataType != fastllm::DataType::INT32 ||
+         compressedIndices->dataDevice != weaveinfer::DataDevice::CUDA ||
+         compressedIndices->dataType != weaveinfer::DataType::INT32 ||
          compressedIndices->cudaData == nullptr ||
          compressedIndices->dims != std::vector<int>({seqlen, 512}) ||
-         compressedLengths->dataDevice != fastllm::DataDevice::CUDA ||
-         compressedLengths->dataType != fastllm::DataType::INT32 ||
+         compressedLengths->dataDevice != weaveinfer::DataDevice::CUDA ||
+         compressedLengths->dataType != weaveinfer::DataType::INT32 ||
          compressedLengths->cudaData == nullptr ||
          compressedLengths->Count(0) != (uint64_t)seqlen ||
          GetPointerDeviceId(compressedIndices->cudaData) != device ||
@@ -8894,7 +8894,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
         return false;
     }
     if (!DeepSeekV4PrepareCudaOutput(
-            output, fastllm::DataType::BFLOAT16,
+            output, weaveinfer::DataType::BFLOAT16,
             {1, seqlen, heads, kDeepSeekV4SparseMlaHeadDim})) {
         return false;
     }
@@ -8945,8 +8945,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
     }
     const bool ownsScratch = scratchWorkspace == nullptr;
     if (!ownsScratch &&
-        (scratchWorkspace->dataDevice != fastllm::DataDevice::CUDA ||
-         scratchWorkspace->dataType != fastllm::DataType::INT8 ||
+        (scratchWorkspace->dataDevice != weaveinfer::DataDevice::CUDA ||
+         scratchWorkspace->dataType != weaveinfer::DataType::INT8 ||
          scratchWorkspace->cudaData == nullptr ||
          scratchWorkspace->Count(0) < scratchBytes ||
          GetPointerDeviceId(scratchWorkspace->cudaData) != device)) {
@@ -9005,27 +9005,27 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraphSm120(
 #endif
 }
 
-extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::Data &q,
-                                                                 const fastllm::Data &windowKV,
-                                                                 const fastllm::Data &compressedKV,
-                                                                 fastllm::Data &attnSink,
+extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const weaveinfer::Data &q,
+                                                                 const weaveinfer::Data &windowKV,
+                                                                 const weaveinfer::Data &compressedKV,
+                                                                 weaveinfer::Data &attnSink,
                                                                  int windowSize, int startPos,
                                                                  int compressedCount,
                                                                  int ropeDim, float ropeBase,
                                                                  int originalSeqLen,
                                                                  float ropeFactor, int betaFast,
                                                                  int betaSlow, float softmaxScale,
-                                                                 fastllm::Data &output) {
+                                                                 weaveinfer::Data &output) {
     if (q.dims.size() != 4 || q.dims[1] != 1 ||
         windowSize <= 0 || compressedCount < 0 ||
         windowSize + compressedCount > kDeepSeekV4SparseDecodeMaxKeys ||
         ropeDim <= 0 || ropeDim > q.dims[3] ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
-        (compressedCount > 0 && compressedKV.dataDevice != fastllm::DataDevice::CUDA)) {
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
+        (compressedCount > 0 && compressedKV.dataDevice != weaveinfer::DataDevice::CUDA)) {
         return false;
     }
     int bsz = q.dims[0], heads = q.dims[2], dim = q.dims[3];
@@ -9049,7 +9049,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
     }
     const float *cudaWindow = (const float *)windowKV.cudaData;
 
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16, {bsz, 1, heads, dim})) {
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::BFLOAT16, {bsz, 1, heads, dim})) {
         return false;
     }
 
@@ -9057,20 +9057,20 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
     float *cudaTemp = (float *)FastllmCudaMalloc(tempBytes);
 
     bool ok = false;
-    bool sparseDecodeStats = std::getenv("FASTLLM_DSV4_SPARSE_DECODE_STATS") != nullptr;
+    bool sparseDecodeStats = std::getenv("WEAVEINFER_DSV4_SPARSE_DECODE_STATS") != nullptr;
     auto sparseDecodeStart = std::chrono::steady_clock::now();
     int sparseDecodeMode = 0;
-    if (q.dataType == fastllm::DataType::BFLOAT16) {
+    if (q.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchSparseDecodeByCompressed<__nv_bfloat16>(
             q.cudaData, compressedCount > 0 ? compressedKV.cudaData : nullptr, compressedKV.dataType,
             cudaWindow, (const float *)attnSink.cudaData, cudaTemp,
             bsz, heads, dim, windowSize, startPos, compressedCount, softmaxScale, &sparseDecodeMode);
-    } else if (q.dataType == fastllm::DataType::FLOAT16) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchSparseDecodeByCompressed<half>(
             q.cudaData, compressedCount > 0 ? compressedKV.cudaData : nullptr, compressedKV.dataType,
             cudaWindow, (const float *)attnSink.cudaData, cudaTemp,
             bsz, heads, dim, windowSize, startPos, compressedCount, softmaxScale, &sparseDecodeMode);
-    } else if (q.dataType == fastllm::DataType::FLOAT32) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchSparseDecodeByCompressed<float>(
             q.cudaData, compressedCount > 0 ? compressedKV.cudaData : nullptr, compressedKV.dataType,
             cudaWindow, (const float *)attnSink.cudaData, cudaTemp,
@@ -9094,7 +9094,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
         int kvPasses = sparseDecodeMode == 0 ? 2 : 1;
         double windowBytes = (double)bsz * heads * dim * liveWindow * sizeof(float) * kvPasses;
         double compressedBytes = compressedCount > 0
-                                     ? (double)bsz * heads * fastllm::GetDataBytes(compressedKV.dataType,
+                                     ? (double)bsz * heads * weaveinfer::GetDataBytes(compressedKV.dataType,
                                                                                    compressedCount, dim) * kvPasses
                                      : 0.0;
         double kvGB = (windowBytes + compressedBytes) / 1.0e9;
@@ -9107,7 +9107,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
         statMs += ms;
         statKvGB += kvGB;
         int printEvery = 43;
-        if (const char *envEvery = std::getenv("FASTLLM_DSV4_SPARSE_DECODE_STATS_EVERY")) {
+        if (const char *envEvery = std::getenv("WEAVEINFER_DSV4_SPARSE_DECODE_STATS_EVERY")) {
             printEvery = std::max(1, std::atoi(envEvery));
         }
         if (statCalls % (unsigned long long)printEvery == 0) {
@@ -9132,28 +9132,28 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCached(const fastllm::
 }
 
 extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
-                                                                 const fastllm::Data &q,
-                                                                 const fastllm::Data &windowKV,
-                                                                 const fastllm::Data &compressedKV,
-                                                                 const fastllm::Data *compressedIndices,
-                                                                 const fastllm::Data *compressedLengths,
-                                                                 fastllm::Data &attnSink,
+                                                                 const weaveinfer::Data &q,
+                                                                 const weaveinfer::Data &windowKV,
+                                                                 const weaveinfer::Data &compressedKV,
+                                                                 const weaveinfer::Data *compressedIndices,
+                                                                 const weaveinfer::Data *compressedLengths,
+                                                                 weaveinfer::Data &attnSink,
                                                                  int windowSize, int compressRatio,
                                                                  const int32_t *decodeMeta,
                                                                  int ropeDim, float ropeBase,
                                                                  int originalSeqLen,
                                                                  float ropeFactor, int betaFast,
                                                                  int betaSlow, float softmaxScale,
-                                                                 fastllm::Data &output,
+                                                                 weaveinfer::Data &output,
                                                                  bool allowTriton) {
     if (decodeMeta == nullptr || q.dims.size() != 4 || q.dims[1] <= 0 ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
-        compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
+        compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
         compressedKV.cudaData == nullptr ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
         windowSize <= 0 || compressRatio < 0 || ropeDim <= 0 ||
         ropeDim > q.dims[3]) {
         return false;
@@ -9175,12 +9175,12 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                                    compressedLengths != nullptr;
     if (hasIndexerIndices &&
         (compressedIndices == nullptr || compressedLengths == nullptr ||
-         compressedIndices->dataDevice != fastllm::DataDevice::CUDA ||
-         compressedIndices->dataType != fastllm::DataType::INT32 ||
+         compressedIndices->dataDevice != weaveinfer::DataDevice::CUDA ||
+         compressedIndices->dataType != weaveinfer::DataType::INT32 ||
          compressedIndices->cudaData == nullptr ||
          compressedIndices->dims != std::vector<int>({seqlen, 512}) ||
-         compressedLengths->dataDevice != fastllm::DataDevice::CUDA ||
-         compressedLengths->dataType != fastllm::DataType::INT32 ||
+         compressedLengths->dataDevice != weaveinfer::DataDevice::CUDA ||
+         compressedLengths->dataType != weaveinfer::DataType::INT32 ||
          compressedLengths->cudaData == nullptr ||
          compressedLengths->Count(0) != (uint64_t)seqlen)) {
         return false;
@@ -9206,7 +9206,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
         (lengthsDevice >= 0 && lengthsDevice != kernelDevice)) {
         return false;
     }
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16,
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::BFLOAT16,
                                      {bsz, seqlen, heads, dim})) {
         return false;
     }
@@ -9217,13 +9217,13 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
         return false;
     }
     bool ok = !hasIndexerIndices && seqlen == 1 && allowTriton &&
-        fastllm::FastllmCudaTryTritonDeepSeekV4SparseAttentionDecodeGraph(
+        weaveinfer::FastllmCudaTryTritonDeepSeekV4SparseAttentionDecodeGraph(
             q, windowKV, compressedKV, attnSink, windowSize, compressRatio,
             decodeMeta, softmaxScale, cudaTemp);
     int blocks = bsz * seqlen * heads;
     if (!ok) {
-        if (q.dataType == fastllm::DataType::BFLOAT16 &&
-            compressedKV.dataType == fastllm::DataType::BFLOAT16) {
+        if (q.dataType == weaveinfer::DataType::BFLOAT16 &&
+            compressedKV.dataType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<__nv_bfloat16, __nv_bfloat16>
                 <<<blocks, 256>>>((const __nv_bfloat16 *)q.cudaData,
                                   (const float *)windowKV.cudaData,
@@ -9236,8 +9236,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                                   softmaxScale,
                                   decodeMeta, compressRatio);
             ok = true;
-        } else if (q.dataType == fastllm::DataType::FLOAT16 &&
-                   compressedKV.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (q.dataType == weaveinfer::DataType::FLOAT16 &&
+                   compressedKV.dataType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<half, __nv_bfloat16>
                 <<<blocks, 256>>>((const half *)q.cudaData,
                                   (const float *)windowKV.cudaData,
@@ -9250,8 +9250,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                                   softmaxScale,
                                   decodeMeta, compressRatio);
             ok = true;
-        } else if (q.dataType == fastllm::DataType::FLOAT32 &&
-                   compressedKV.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (q.dataType == weaveinfer::DataType::FLOAT32 &&
+                   compressedKV.dataType == weaveinfer::DataType::BFLOAT16) {
             DeepSeekV4SparseAttentionDecodeCachedOnlineKernel<float, __nv_bfloat16>
                 <<<blocks, 256>>>((const float *)q.cudaData,
                                   (const float *)windowKV.cudaData,
@@ -9282,10 +9282,10 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
 }
 
 extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
-                                                                 const std::vector<fastllm::Data*> &qParts,
-                                                                 const std::vector<fastllm::Data*> &windowKVs,
-                                                                 const std::vector<fastllm::Data*> &compressedKVs,
-                                                                 fastllm::Data &attnSink,
+                                                                 const std::vector<weaveinfer::Data*> &qParts,
+                                                                 const std::vector<weaveinfer::Data*> &windowKVs,
+                                                                 const std::vector<weaveinfer::Data*> &compressedKVs,
+                                                                 weaveinfer::Data &attnSink,
                                                                  int windowSize,
                                                                  const std::vector<int> &startPositions,
                                                                  const std::vector<int> &compressedCounts,
@@ -9293,8 +9293,8 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
                                                                  int originalSeqLen,
                                                                  float ropeFactor, int betaFast,
                                                                  int betaSlow, float softmaxScale,
-                                                                 fastllm::Data &output) {
-    if (std::getenv("FASTLLM_DSV4_DISABLE_BATCH_SPARSE_DECODE") != nullptr) {
+                                                                 weaveinfer::Data &output) {
+    if (std::getenv("WEAVEINFER_DSV4_DISABLE_BATCH_SPARSE_DECODE") != nullptr) {
         return false;
     }
     int batch = (int)qParts.size();
@@ -9304,27 +9304,27 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
         return false;
     }
     if (qParts[0] == nullptr || qParts[0]->dims.size() != 4 || qParts[0]->dims[0] != 1 ||
-        qParts[0]->dims[1] != 1 || qParts[0]->dataDevice != fastllm::DataDevice::CUDA) {
+        qParts[0]->dims[1] != 1 || qParts[0]->dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
     int heads = qParts[0]->dims[2], dim = qParts[0]->dims[3];
     if (heads <= 0 || dim <= 0 || ropeDim > dim || dim > 256 * 4 ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
         attnSink.Count(0) != (uint64_t)heads) {
         return false;
     }
 
-    fastllm::DataType qType = qParts[0]->dataType;
-    fastllm::DataType compressedType = fastllm::DataType::FLOAT32;
+    weaveinfer::DataType qType = qParts[0]->dataType;
+    weaveinfer::DataType compressedType = weaveinfer::DataType::FLOAT32;
     bool hasCompressed = false;
     std::vector<const void*> qPtrs(batch, nullptr);
     std::vector<const float*> windowPtrs(batch, nullptr);
     std::vector<const void*> compressedPtrs(batch, nullptr);
     for (int b = 0; b < batch; b++) {
-        const fastllm::Data *q = qParts[b];
-        const fastllm::Data *windowKV = windowKVs[b];
-        const fastllm::Data *compressedKV = compressedKVs[b];
+        const weaveinfer::Data *q = qParts[b];
+        const weaveinfer::Data *windowKV = windowKVs[b];
+        const weaveinfer::Data *compressedKV = compressedKVs[b];
         int startPos = startPositions[b];
         int compressedCount = compressedCounts[b];
         int liveWindow = startPos >= windowSize - 1 ? windowSize : (startPos + 1);
@@ -9333,9 +9333,9 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
             liveWindow + compressedCount > kDeepSeekV4SparseDecodeMaxKeys ||
             q->dims.size() != 4 || q->dims[0] != 1 || q->dims[1] != 1 ||
             q->dims[2] != heads || q->dims[3] != dim ||
-            q->dataType != qType || q->dataDevice != fastllm::DataDevice::CUDA ||
-            windowKV->dataDevice != fastllm::DataDevice::CUDA ||
-            windowKV->dataType != fastllm::DataType::FLOAT32 ||
+            q->dataType != qType || q->dataDevice != weaveinfer::DataDevice::CUDA ||
+            windowKV->dataDevice != weaveinfer::DataDevice::CUDA ||
+            windowKV->dataType != weaveinfer::DataType::FLOAT32 ||
             windowKV->Count(0) != (uint64_t)windowSize * dim) {
             return false;
         }
@@ -9343,7 +9343,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
         windowPtrs[b] = (const float*)windowKV->cudaData;
         if (compressedCount > 0) {
             if (compressedKV == nullptr ||
-                compressedKV->dataDevice != fastllm::DataDevice::CUDA ||
+                compressedKV->dataDevice != weaveinfer::DataDevice::CUDA ||
                 compressedKV->Count(0) < (uint64_t)compressedCount * dim) {
                 return false;
             }
@@ -9353,24 +9353,24 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
             } else if (compressedKV->dataType != compressedType) {
                 return false;
             }
-            if (compressedType != fastllm::DataType::BFLOAT16 &&
-                compressedType != fastllm::DataType::FLOAT16 &&
-                compressedType != fastllm::DataType::FLOAT32) {
+            if (compressedType != weaveinfer::DataType::BFLOAT16 &&
+                compressedType != weaveinfer::DataType::FLOAT16 &&
+                compressedType != weaveinfer::DataType::FLOAT32) {
                 return false;
             }
             compressedPtrs[b] = compressedKV->cudaData;
         }
     }
     if (!hasCompressed) {
-        compressedType = fastllm::DataType::FLOAT32;
+        compressedType = weaveinfer::DataType::FLOAT32;
     }
-    if (qType != fastllm::DataType::BFLOAT16 &&
-        qType != fastllm::DataType::FLOAT16 &&
-        qType != fastllm::DataType::FLOAT32) {
+    if (qType != weaveinfer::DataType::BFLOAT16 &&
+        qType != weaveinfer::DataType::FLOAT16 &&
+        qType != weaveinfer::DataType::FLOAT32) {
         return false;
     }
 
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16, {batch, 1, heads, dim})) {
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::BFLOAT16, {batch, 1, heads, dim})) {
         return false;
     }
 
@@ -9410,17 +9410,17 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
     cudaMemcpy(cudaCompressedCounts, compressedCounts.data(), (size_t)batch * sizeof(int), cudaMemcpyHostToDevice);
 
     bool ok = false;
-    if (qType == fastllm::DataType::BFLOAT16) {
+    if (qType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<__nv_bfloat16>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
             (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
             cudaTemp, batch, heads, dim, windowSize, softmaxScale);
-    } else if (qType == fastllm::DataType::FLOAT16) {
+    } else if (qType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<half>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
             (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
             cudaTemp, batch, heads, dim, windowSize, softmaxScale);
-    } else if (qType == fastllm::DataType::FLOAT32) {
+    } else if (qType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchSparseDecodeBatchByCompressed<float>(
             cudaQPtrs, cudaWindowPtrs, cudaCompressedPtrs, compressedType,
             (const float*)attnSink.cudaData, cudaStartPositions, cudaCompressedCounts,
@@ -9448,10 +9448,10 @@ extern "C" bool FastllmCudaDeepSeekV4SparseAttentionDecodeCachedBatch(
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::Data &woA,
-                                         int groups, int oRank, fastllm::Data &output,
+extern "C" bool FastllmCudaDeepSeekV4WoA(const weaveinfer::Data &o, const weaveinfer::Data &woA,
+                                         int groups, int oRank, weaveinfer::Data &output,
                                          bool allowTriton) {
-    if (o.dataDevice != fastllm::DataDevice::CUDA || woA.dataDevice != fastllm::DataDevice::CUDA ||
+    if (o.dataDevice != weaveinfer::DataDevice::CUDA || woA.dataDevice != weaveinfer::DataDevice::CUDA ||
         o.dims.size() != 4 || groups <= 0 || oRank <= 0) {
         return false;
     }
@@ -9465,17 +9465,17 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
         return false;
     }
 
-    if (!DeepSeekV4PrepareCudaOutput(output, fastllm::DataType::BFLOAT16,
+    if (!DeepSeekV4PrepareCudaOutput(output, weaveinfer::DataType::BFLOAT16,
                                      {bsz, seqlen, groups * oRank})) {
         return false;
     }
 
-#ifdef FASTLLM_ENABLE_DSV4_WOA_DEEPGEMM_SM120
+#ifdef WEAVEINFER_ENABLE_DSV4_WOA_DEEPGEMM_SM120
     // The SM120 DeepGEMM specialization produces its FP8 operand and packed
     // UE8M0 scales directly from the inverse-RoPE BF16 tensor.  Calling it
     // before the compatibility round-trip avoids quantizing the same values
     // twice; all unsupported shapes continue through the generic path below.
-    if (woA.dataType == fastllm::DataType::FP8_E4M3 &&
+    if (woA.dataType == weaveinfer::DataType::FP8_E4M3 &&
         FastllmCudaRuntimeArch() >= 120 &&
         FastllmCudaDeepSeekV4WoADeepGemmSm120(
             o, woA, groups, oRank, output)) {
@@ -9484,10 +9484,10 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
     }
 #endif
 
-    const fastllm::Data *projectionInput = &o;
-    fastllm::Data quantizedInput;
+    const weaveinfer::Data *projectionInput = &o;
+    weaveinfer::Data quantizedInput;
     bool useVllmFp8Input =
-        woA.dataType == fastllm::DataType::FP8_E4M3 &&
+        woA.dataType == weaveinfer::DataType::FP8_E4M3 &&
         FastllmCudaRuntimeArch() >= 120;
     if (useVllmFp8Input) {
         if (!DeepSeekV4PrepareWoAQuantizedInput(o, quantizedInput)) {
@@ -9496,23 +9496,23 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
         projectionInput = &quantizedInput;
     }
 
-    fastllm::Data &mutableWoA = const_cast<fastllm::Data&>(woA);
-    if (allowTriton && fastllm::FastllmCudaTryTritonDeepSeekV4WoA(
+    weaveinfer::Data &mutableWoA = const_cast<weaveinfer::Data&>(woA);
+    if (allowTriton && weaveinfer::FastllmCudaTryTritonDeepSeekV4WoA(
             *projectionInput, mutableWoA, groups, oRank, output)) {
         DeviceSync();
         return true;
     }
 
     bool ok = false;
-    if (projectionInput->dataType == fastllm::DataType::BFLOAT16) {
+    if (projectionInput->dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchWoAByWeight<__nv_bfloat16>(
             *projectionInput, woA, groups, oRank, output,
             bsz, seqlen, heads, headDim);
-    } else if (projectionInput->dataType == fastllm::DataType::FLOAT16) {
+    } else if (projectionInput->dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchWoAByWeight<half>(
             *projectionInput, woA, groups, oRank, output,
             bsz, seqlen, heads, headDim);
-    } else if (projectionInput->dataType == fastllm::DataType::FLOAT32) {
+    } else if (projectionInput->dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchWoAByWeight<float>(
             *projectionInput, woA, groups, oRank, output,
             bsz, seqlen, heads, headDim);
@@ -9524,10 +9524,10 @@ extern "C" bool FastllmCudaDeepSeekV4WoA(const fastllm::Data &o, const fastllm::
     return true;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPost(const fastllm::Data &x, const fastllm::Data &residual,
+extern "C" bool FastllmCudaDeepSeekV4HcPost(const weaveinfer::Data &x, const weaveinfer::Data &residual,
                                             const float *post, const float *comb, int bsz,
-                                            int seqlen, int hcMult, int dim, fastllm::Data &output) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || residual.dataDevice != fastllm::DataDevice::CUDA ||
+                                            int seqlen, int hcMult, int dim, weaveinfer::Data &output) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || residual.dataDevice != weaveinfer::DataDevice::CUDA ||
         post == nullptr || comb == nullptr || bsz <= 0 || seqlen <= 0 || hcMult <= 0 || dim <= 0 ||
         x.Count(0) != (uint64_t)bsz * seqlen * dim ||
         residual.Count(0) != (uint64_t)bsz * seqlen * hcMult * dim) {
@@ -9547,13 +9547,13 @@ extern "C" bool FastllmCudaDeepSeekV4HcPost(const fastllm::Data &x, const fastll
     FastllmCudaCopyFromHostToDevice(cudaComb, (void *)comb, combBytes);
 
     bool ok = false;
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchHcPostByResidual<__nv_bfloat16>(x, residual, cudaPost, cudaComb,
                                                             output, tokens, hcMult, dim);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchHcPostByResidual<half>(x, residual, cudaPost, cudaComb,
                                                    output, tokens, hcMult, dim);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchHcPostByResidual<float>(x, residual, cudaPost, cudaComb,
                                                     output, tokens, hcMult, dim);
     }
@@ -9564,13 +9564,13 @@ extern "C" bool FastllmCudaDeepSeekV4HcPost(const fastllm::Data &x, const fastll
     return ok;
 }
 
-extern "C" bool FastllmCudaDeepSeekV4HcPostCudaMix(const fastllm::Data &x, const fastllm::Data &residual,
-                                                   const fastllm::Data &post, const fastllm::Data &comb,
+extern "C" bool FastllmCudaDeepSeekV4HcPostCudaMix(const weaveinfer::Data &x, const weaveinfer::Data &residual,
+                                                   const weaveinfer::Data &post, const weaveinfer::Data &comb,
                                                    int bsz, int seqlen, int hcMult, int dim,
-                                                   fastllm::Data &output) {
-    if (x.dataDevice != fastllm::DataDevice::CUDA || residual.dataDevice != fastllm::DataDevice::CUDA ||
-        post.dataDevice != fastllm::DataDevice::CUDA || comb.dataDevice != fastllm::DataDevice::CUDA ||
-        post.dataType != fastllm::DataType::FLOAT32 || comb.dataType != fastllm::DataType::FLOAT32 ||
+                                                   weaveinfer::Data &output) {
+    if (x.dataDevice != weaveinfer::DataDevice::CUDA || residual.dataDevice != weaveinfer::DataDevice::CUDA ||
+        post.dataDevice != weaveinfer::DataDevice::CUDA || comb.dataDevice != weaveinfer::DataDevice::CUDA ||
+        post.dataType != weaveinfer::DataType::FLOAT32 || comb.dataType != weaveinfer::DataType::FLOAT32 ||
         bsz <= 0 || seqlen <= 0 || hcMult <= 0 || dim <= 0 ||
         x.Count(0) != (uint64_t)bsz * seqlen * dim ||
         residual.Count(0) != (uint64_t)bsz * seqlen * hcMult * dim ||
@@ -9587,13 +9587,13 @@ extern "C" bool FastllmCudaDeepSeekV4HcPostCudaMix(const fastllm::Data &x, const
     bool ok = false;
     const float *cudaPost = (const float *)post.cudaData;
     const float *cudaComb = (const float *)comb.cudaData;
-    if (x.dataType == fastllm::DataType::BFLOAT16) {
+    if (x.dataType == weaveinfer::DataType::BFLOAT16) {
         ok = DeepSeekV4LaunchHcPostByResidual<__nv_bfloat16>(x, residual, cudaPost, cudaComb,
                                                             output, tokens, hcMult, dim);
-    } else if (x.dataType == fastllm::DataType::FLOAT16) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT16) {
         ok = DeepSeekV4LaunchHcPostByResidual<half>(x, residual, cudaPost, cudaComb,
                                                    output, tokens, hcMult, dim);
-    } else if (x.dataType == fastllm::DataType::FLOAT32) {
+    } else if (x.dataType == weaveinfer::DataType::FLOAT32) {
         ok = DeepSeekV4LaunchHcPostByResidual<float>(x, residual, cudaPost, cudaComb,
                                                     output, tokens, hcMult, dim);
     }

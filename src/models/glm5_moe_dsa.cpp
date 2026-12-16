@@ -8,7 +8,7 @@
 
 #include "utils.h"
 
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #include <sstream>
 
@@ -30,7 +30,7 @@
 
 #include "json11.hpp"
 
-namespace fastllm {
+namespace weaveinfer {
     extern std::vector <float> GetInterLeavePowerOf2(int n);
     extern std::vector <float> GetInterleave(int n);
 
@@ -60,24 +60,24 @@ namespace fastllm {
     }
 
     static bool Glm5MoeDsaShouldPrintLogits() {
-        return GetFastllmEnv().printLogits;
+        return GetWeaveInferEnv().printLogits;
     }
 
     static bool Glm5MoeDsaShouldPrintIntermediate() {
-        const char *value = std::getenv("FASTLLM_PRINT_INTERMEDIATE");
+        const char *value = std::getenv("WEAVEINFER_PRINT_INTERMEDIATE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }
 
     static bool Glm5MoeDsaDisableSharedGateupMerge() {
-        const char *value = std::getenv("FASTLLM_GLM_MOE_DSA_DISABLE_SHARED_GATEUP_MERGE");
+        const char *value = std::getenv("WEAVEINFER_GLM_MOE_DSA_DISABLE_SHARED_GATEUP_MERGE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }
 
     static void Glm5MoeDsaMaybeMarkGlmDenseFp32Dequant(WeightMap &weight, bool isGlmMoeDsa) {
-        if (!isGlmMoeDsa || std::getenv("FASTLLM_GGUF_FP32_DEQUANT") != nullptr) {
+        if (!isGlmMoeDsa || std::getenv("WEAVEINFER_GGUF_FP32_DEQUANT") != nullptr) {
             return;
         }
-        const char *disable = std::getenv("FASTLLM_GLM_MOE_DSA_DISABLE_FP32_DENSE_DEQUANT");
+        const char *disable = std::getenv("WEAVEINFER_GLM_MOE_DSA_DISABLE_FP32_DENSE_DEQUANT");
         if (disable != nullptr && disable[0] != '\0' && disable[0] != '0') {
             return;
         }
@@ -107,7 +107,7 @@ namespace fastllm {
     }
 
     static bool Glm5MoeDsaShouldPrintLayer(int layer) {
-        const char *value = std::getenv("FASTLLM_PRINT_LAYER");
+        const char *value = std::getenv("WEAVEINFER_PRINT_LAYER");
         if (value == nullptr) {
             return false;
         }
@@ -131,7 +131,7 @@ namespace fastllm {
     }
 
     static bool Glm5MoeDsaShouldForceCpuOProj(int layer) {
-        const char *value = std::getenv("FASTLLM_FORCE_CPU_O_PROJ_LAYER");
+        const char *value = std::getenv("WEAVEINFER_FORCE_CPU_O_PROJ_LAYER");
         if (value == nullptr || value[0] == '\0' || value[0] == '0') {
             return false;
         }
@@ -155,7 +155,7 @@ namespace fastllm {
     }
 
     static bool Glm5MoeDsaShouldForceCpuDenseFFN(int layer) {
-        const char *value = std::getenv("FASTLLM_FORCE_CPU_DENSE_FFN_LAYER");
+        const char *value = std::getenv("WEAVEINFER_FORCE_CPU_DENSE_FFN_LAYER");
         if (value == nullptr || value[0] == '\0' || value[0] == '0') {
             return false;
         }
@@ -186,7 +186,7 @@ namespace fastllm {
     }
 
     static bool Glm5MoeDsaShouldDisableMergeMLA(int layer) {
-        const char *value = std::getenv("FASTLLM_DISABLE_MERGE_MLA_LAYER");
+        const char *value = std::getenv("WEAVEINFER_DISABLE_MERGE_MLA_LAYER");
         if (value == nullptr || value[0] == '\0' || value[0] == '0') {
             return false;
         }
@@ -219,7 +219,7 @@ namespace fastllm {
         tmp.ToDevice(DataDevice::CPU);
         int hidden = tmp.dims.empty() ? (int)tmp.Count(0) : tmp.dims.back();
         int printLimit = 16;
-        const char *limitEnv = std::getenv("FASTLLM_PRINT_VECTOR_LIMIT");
+        const char *limitEnv = std::getenv("WEAVEINFER_PRINT_VECTOR_LIMIT");
         if (limitEnv != nullptr && limitEnv[0] != '\0') {
             printLimit = atoi(limitEnv);
         }
@@ -261,7 +261,7 @@ namespace fastllm {
 
         int hidden = tmp.dims.back();
         int printLimit = 16;
-        const char *limitEnv = std::getenv("FASTLLM_PRINT_VECTOR_LIMIT");
+        const char *limitEnv = std::getenv("WEAVEINFER_PRINT_VECTOR_LIMIT");
         if (limitEnv != nullptr && limitEnv[0] != '\0') {
             printLimit = atoi(limitEnv);
         }
@@ -830,8 +830,8 @@ namespace fastllm {
         return std::make_pair(fsin, fcos);
     }
 
-    int Glm5MoeDsaModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int Glm5MoeDsaModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -868,8 +868,8 @@ namespace fastllm {
         return ret;
     }
 
-    std::vector <int> Glm5MoeDsaModel::ForwardBatchV2(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-        const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Glm5MoeDsaModel::ForwardBatchV2(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+        const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
         const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits) {
             Executor &excutor = *((Executor*)GetExecutor());
@@ -978,13 +978,13 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
 
@@ -992,7 +992,7 @@ namespace fastllm {
                                (pastKeyValues[i].first.dims.empty() ||
                                 pastKeyValues[i].first.isPagedKVCache);
             if (usePagedMLA) {
-                const int pageLen = fastllm::GetPageLen();
+                const int pageLen = weaveinfer::GetPageLen();
                 k_pe.Reshape({k_pe.dims[0], k_pe.dims[2], k_pe.dims[3]});
                 Data &pastKey = pastKeyValues[i].first, &pastValue = pastKeyValues[i].second;
                 PagedCacheManager *pagedKpeManager = AllocatePagedCacheManager(i * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_MLP_CACHE, k_pe, pageLen, -1);
@@ -1437,8 +1437,8 @@ namespace fastllm {
         return lastRet;
     }
 
-    std::vector <int> Glm5MoeDsaModel::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> Glm5MoeDsaModel::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
         Executor &excutor = *((Executor*)GetExecutor());
@@ -1551,14 +1551,14 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             Glm5MoeDsaPrintLayerData(k_pe, i, "Glm5MoeDsa ForwardBatch attn_k_pe");
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, positionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
             Glm5MoeDsaPrintLayerData(k_pe, i, "Glm5MoeDsa ForwardBatch attn_k_pe_rope");
@@ -2191,13 +2191,13 @@ namespace fastllm {
 
             PermuteSelf(q_pe, {0, 2, 1, 3});
             PermuteSelf(q_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(q_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(q_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(q_pe, {1, 0, 2, 3});
             PermuteSelf(q_pe, {0, 2, 1, 3});
 
             k_pe.Reshape({bsz, seqlen, 1, qk_rope_head_dim});
             PermuteSelf(k_pe, {1, 0, 2, 3});
-            fastllm::NearlyRotatePosition2D(k_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
+            weaveinfer::NearlyRotatePosition2D(k_pe, allPositionIds, *sinDataPtr, *cosDataPtr, rotary_dim);
             PermuteSelf(k_pe, {1, 0, 2, 3});
             PermuteSelf(k_pe, {0, 2, 1, 3});
 
@@ -2753,8 +2753,8 @@ namespace fastllm {
 
     void Glm5MoeDsaModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

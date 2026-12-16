@@ -28,8 +28,8 @@ def workers(mode):
                         "--control-fd", str(child.fileno()), "--rank", str(rank),
                         "--world-size", "2", "--device", str(rank), "--session", "123",
                         "--control-only", "1"]
-                environment = dict(os.environ, FASTLLM_TEST_EXIT_MODE=mode,
-                                   FASTLLM_TEST_EXIT_DIR=directory)
+                environment = dict(os.environ, WEAVEINFER_TEST_EXIT_MODE=mode,
+                                   WEAVEINFER_TEST_EXIT_DIR=directory)
                 try:
                     processes.append(subprocess.Popen(args, pass_fds=(child.fileno(),), env=environment,
                                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))

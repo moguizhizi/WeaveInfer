@@ -15,10 +15,10 @@ sys.path = [
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.fastllm_completion import (  # noqa: E402
-    FastLLmCompletion,
+from tools.weaveinfer.openai_server.weaveinfer_completion import (  # noqa: E402
+    WeaveInferCompletion,
 )
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
 )
 sys.path[:] = ORIGINAL_SYS_PATH
@@ -42,7 +42,7 @@ class FakeKimiK3Model:
 
 
 def completion():
-    instance = FastLLmCompletion.__new__(FastLLmCompletion)
+    instance = WeaveInferCompletion.__new__(WeaveInferCompletion)
     instance.model = FakeKimiK3Model()
     return instance
 

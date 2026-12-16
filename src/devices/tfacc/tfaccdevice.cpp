@@ -23,7 +23,7 @@
 
 #include "utils.h"
 
-namespace fastllm {
+namespace weaveinfer {
     extern FP16ToFP32Manager fp16tofp32;
     extern void Float16ToFloat32(uint16_t *float16, float *float32, int len);
 
@@ -158,7 +158,7 @@ namespace fastllm {
                     int threadNum = pool->threads.size();
                     int per = n / pool->threads.size();
                     int cur = 0;
-                    std::vector<fastllm::MultiThreadOnlineQuantizationOp*> ops;
+                    std::vector<weaveinfer::MultiThreadOnlineQuantizationOp*> ops;
                     for (int i = 0; i < threadNum; i++) {
                         int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
                         ops.push_back(new MultiThreadOnlineQuantizationOp(
@@ -222,7 +222,7 @@ namespace fastllm {
                     int threadNum = pool->threads.size();
                     int per = n / pool->threads.size();
                     int cur = 0;
-                    std::vector<fastllm::MultiThreadOnlineQuantizationOp*> ops;
+                    std::vector<weaveinfer::MultiThreadOnlineQuantizationOp*> ops;
                     for (int i = 0; i < threadNum; i++) {
                         int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
                         ops.push_back(new MultiThreadOnlineQuantizationOp(
@@ -343,7 +343,7 @@ namespace fastllm {
             OnlineQuantization(inputData, uinput, inputConfigs, 1, m, group, groupCnt, 
                                 inputSums, iscales, izeros, 1);
             
-            std::vector <fastllm::Data*> ws;
+            std::vector <weaveinfer::Data*> ws;
             std::vector <float> factors;
             for (int i = 0; i < v.size(); i++) {
                 if (weights[v[i].first * 2] == nullptr) {
@@ -418,9 +418,9 @@ namespace fastllm {
 */
     }
 
-    void TfaccAttentionBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new TfaccAttention());
+    void TfaccAttentionBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
+        weaveinfer::BaseOperator *op = (weaveinfer::BaseOperator*)(new TfaccAttention());
         int batch = intParams.find("q___batch")->second;
         DataDict tempDatas = datas;
         for (int i = 0; i < batch; i++) {
@@ -434,9 +434,9 @@ namespace fastllm {
         delete op;
     }
 
-    void TfaccCatDirectBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new TfaccCatDirectOp());
+    void TfaccCatDirectBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
+        weaveinfer::BaseOperator *op = (weaveinfer::BaseOperator*)(new TfaccCatDirectOp());
         int batch = intParams.find("input0___batch")->second;
         DataDict tempDatas = datas;
         for (int i = 0; i < batch; i++) {
@@ -447,7 +447,7 @@ namespace fastllm {
         delete op;
     }
 
-    void RegisterFastllmData(fastllm::Data *data, const std::string &weightType) {
+    void RegisterFastllmData(weaveinfer::Data *data, const std::string &weightType) {
         tfaccClient.RegisterFastllmData(data, weightType);
     }
 }

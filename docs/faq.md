@@ -55,13 +55,13 @@ cmake .. -DUSE_CUDA=ON -DCUDA_ARCH="52;61" -DCUDA_NO_TENSOR_CORE=ON
 
 **现象：** 
 
-> CMakeFiles/fastllm.dir/src/model.cpp.o: In function `fastllm::ExportLLMModelFromHF(std::string const&, fastllm::DataType, int, std::string const&, std::string const&, std::string const&, bool, fastllm::DataType, int)':
+> CMakeFiles/fastllm.dir/src/model.cpp.o: In function `weaveinfer::ExportLLMModelFromHF(std::string const&, weaveinfer::DataType, int, std::string const&, std::string const&, std::string const&, bool, weaveinfer::DataType, int)':
 > model.cpp:(.text+0x10748): undefined reference to `std::experimental::filesystem::v1::status(std::experimental::filesystem::v1::path const&)'
 > ...
 
 **原因：** 8.0 版本之前的GCC （包括某些 GCC 8.X版本）并不完全支持C++ 17的 `<filesystem>` 库，某些环境需要手动链接。
 
-**解决办法：** 设置`FASTLLM_LINKED_LIBS`，手动指定链接`stdc++fs`
+**解决办法：** 设置`WEAVEINFER_LINKED_LIBS`，手动指定链接`stdc++fs`
 
 ```shell
 cmake .. -DFASTLLM_LINKED_LIBS=stdc++fs
@@ -98,7 +98,7 @@ cmake .. -DFASTLLM_LINKED_LIBS=stdc++fs
 
 > File "...Python\lib\ctypes\_\_init\_\_.py", line 374, in \_\_init\_\_  
 >     self._handle = _dlopen(self._name, mode)  
-> FileNotFoundError: Could not find module 'tools\ftllm\weaveinfer_tools.dll' (or one of its dependencies). Try using the full path with constructor syntax.
+> FileNotFoundError: Could not find module 'tools\weaveinfer\weaveinfer_tools.dll' (or one of its dependencies). Try using the full path with constructor syntax.
 
 **解决办法：** 非CPU编译时，部分版本的python存在这一问题。
 
@@ -116,7 +116,7 @@ GPU编译时，根据使用的CUDA版本，将cudart cublas的相关dll文件复
   * %CUDA_PATH%\bin\cublas64_12.dll
   * %CUDA_PATH%\bin\cublasLt64_12.dll
 
-## ftllm
+## weaveinfer
 
 ### 释放内存报错： CUDA error when release memory
 
@@ -130,10 +130,10 @@ GPU编译时，根据使用的CUDA版本，将cudart cublas的相关dll文件复
 
 **解决办法：** python程序退出时，先显式调用 `llm.release_memory()`方法。
 
-### ftllm加载报错
+### weaveinfer加载报错
 
 **现象：**
-调用ftllm时报错，显示Load WeaveInfer failed. (或者version `GLIBCXX_3.4.32' not found)
+调用weaveinfer时报错，显示Load WeaveInfer failed. (或者version `GLIBCXX_3.4.32' not found)
 
 **原因：** 
 可能是GLIBC版本低于运行要求，可能发生于Ubuntu 20.04以下版本
@@ -169,6 +169,6 @@ sudo apt install libc6
 ```
 ldd --version
 ```
-若版本 >= 2.35，说明更新成功，此时应该可以成功载入ftllm了
+若版本 >= 2.35，说明更新成功，此时应该可以成功载入weaveinfer了
 
 若仍无法载入，可尝试[源码安装](../README.md#快速开始)

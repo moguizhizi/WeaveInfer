@@ -17,9 +17,9 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_precision_diagnostic import ATOL, RTOL, difference, failing_history
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession
 
-TRACE_ENV = 'FASTLLM_MOE_TRACE_DIR'
+TRACE_ENV = 'WEAVEINFER_MOE_TRACE_DIR'
 BACKEND = 'independent_formal_eager_forward_trace'
 
 

@@ -152,7 +152,7 @@ namespace {
         return result;
     }
 
-    static fastllm::Data MakeTensor(const std::vector<int> &dims, float seed = 0.0f, float scale = 1.0f) {
+    static weaveinfer::Data MakeTensor(const std::vector<int> &dims, float seed = 0.0f, float scale = 1.0f) {
         int count = 1;
         for (int dim : dims) {
             count *= dim;
@@ -162,10 +162,10 @@ namespace {
             float v = std::sin((i + 1) * 0.37f + seed) + std::cos((i + 3) * 0.19f + seed * 0.5f);
             data[i] = v * scale;
         }
-        return fastllm::Data(fastllm::DataType::FLOAT32, dims, data);
+        return weaveinfer::Data(weaveinfer::DataType::FLOAT32, dims, data);
     }
 
-    static fastllm::Data MakeRampTensor(const std::vector<int> &dims, float seed = 0.0f) {
+    static weaveinfer::Data MakeRampTensor(const std::vector<int> &dims, float seed = 0.0f) {
         int count = 1;
         for (int dim : dims) {
             count *= dim;
@@ -174,14 +174,14 @@ namespace {
         for (int i = 0; i < count; i++) {
             data[i] = seed + (float) i / std::max(1, count);
         }
-        return fastllm::Data(fastllm::DataType::FLOAT32, dims, data);
+        return weaveinfer::Data(weaveinfer::DataType::FLOAT32, dims, data);
     }
 
-    static void InitLinearWeight(const OpTestParams &params, int out, int in, fastllm::Data &weight) {
-        fastllm::Data fp32Weight = MakeTensor({out, in}, 0.4f);
+    static void InitLinearWeight(const OpTestParams &params, int out, int in, weaveinfer::Data &weight) {
+        weaveinfer::Data fp32Weight = MakeTensor({out, in}, 0.4f);
         std::string weightType = params.Has("weight_type") ? params.GetString("weight_type") : "float32";
         if (weightType == "float32") {
-            weight.dataType = fastllm::DataType::FLOAT32;
+            weight.dataType = weaveinfer::DataType::FLOAT32;
             weight.Resize({out, in});
             weight.Allocate();
             std::memcpy(weight.cpuData, fp32Weight.cpuData, weight.GetBytes());
@@ -189,9 +189,9 @@ namespace {
         }
         if (weightType == "int4group") {
             int groupCnt = params.Has("group_cnt") ? params.GetInt("group_cnt") : 128;
-            weight.dataType = fastllm::DataType::INT4_GROUP;
+            weight.dataType = weaveinfer::DataType::INT4_GROUP;
             weight.Resize({out, in});
-            weight.CreateFromOriData(fastllm::WeightType::LINEAR, fastllm::DataType::FLOAT32,
+            weight.CreateFromOriData(weaveinfer::WeightType::LINEAR, weaveinfer::DataType::FLOAT32,
                                      (uint8_t *) fp32Weight.cpuData, nullptr, nullptr, groupCnt);
             return;
         }
@@ -200,12 +200,12 @@ namespace {
             if (in % groupCnt != 0) {
                 throw std::runtime_error("int4group32 input features must be divisible by 32");
             }
-            weight.dataType = fastllm::DataType::INT4_GROUP32;
+            weight.dataType = weaveinfer::DataType::INT4_GROUP32;
             weight.Resize({out, in});
             weight.Allocate(true);
             const int groups = in / groupCnt;
-            const size_t rowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::INT4_GROUP32, 1, in);
+            const size_t rowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::INT4_GROUP32, 1, in);
             const float *source = (const float*)fp32Weight.cpuData;
             for (int row = 0; row < out; row++) {
                 uint8_t *rowData = weight.cpuData + (size_t)row * rowBytes;
@@ -217,13 +217,13 @@ namespace {
                         absMax = std::max(absMax, std::fabs(sourceBlock[column]));
                     }
                     uint8_t *block = rowData +
-                        fastllm::GetInt4Group32DataOffset(group, groups);
-                    const uint16_t scaleBits = fastllm::Float32ToBFloat16RNEBits(
+                        weaveinfer::GetInt4Group32DataOffset(group, groups);
+                    const uint16_t scaleBits = weaveinfer::Float32ToBFloat16RNEBits(
                         absMax == 0.0f ? 0.0f : absMax / 7.0f);
                     std::memcpy(rowData +
-                                    fastllm::GetInt4Group32ScaleOffset(group, groups),
+                                    weaveinfer::GetInt4Group32ScaleOffset(group, groups),
                                 &scaleBits, sizeof(scaleBits));
-                    const float scale = fastllm::BFloat16BitsToFloat32(scaleBits);
+                    const float scale = weaveinfer::BFloat16BitsToFloat32(scaleBits);
                     for (int column = 0; column < groupCnt; column += 2) {
                         auto quantize = [scale](float value) {
                             if (scale == 0.0f) {
@@ -315,7 +315,7 @@ namespace {
     struct W4A8ActivationQuantFixture {
         int tokens = 0;
         int hidden = 0;
-        fastllm::DataType inputType = fastllm::DataType::BFLOAT16;
+        weaveinfer::DataType inputType = weaveinfer::DataType::BFLOAT16;
         std::vector<float> inputValues;
 
         explicit W4A8ActivationQuantFixture(const OpTestParams &params) {
@@ -328,9 +328,9 @@ namespace {
 
             std::string dtype = params.GetString("dtype");
             if (dtype == "bfloat16") {
-                inputType = fastllm::DataType::BFLOAT16;
+                inputType = weaveinfer::DataType::BFLOAT16;
             } else if (dtype == "float16") {
-                inputType = fastllm::DataType::FLOAT16;
+                inputType = weaveinfer::DataType::FLOAT16;
             } else {
                 throw std::runtime_error(
                     "w4a8_activation_quant dtype must be bfloat16 or float16");
@@ -352,19 +352,19 @@ namespace {
                 }
             }
 
-            fastllm::Data typed(inputType, {tokens, hidden}, source);
-            fastllm::Data normalized;
-            fastllm::ToDataType(typed, normalized, fastllm::DataType::FLOAT32);
-            normalized.ToDevice(fastllm::DataDevice::CPU);
+            weaveinfer::Data typed(inputType, {tokens, hidden}, source);
+            weaveinfer::Data normalized;
+            weaveinfer::ToDataType(typed, normalized, weaveinfer::DataType::FLOAT32);
+            normalized.ToDevice(weaveinfer::DataDevice::CPU);
             const float *ptr = (const float*)normalized.cpuData;
             inputValues.assign(ptr, ptr + source.size());
         }
 
-        fastllm::Data MakeInput() const {
-            return fastllm::Data(inputType, {tokens, hidden}, inputValues);
+        weaveinfer::Data MakeInput() const {
+            return weaveinfer::Data(inputType, {tokens, hidden}, inputValues);
         }
 
-        fastllm::Data CpuReference() const {
+        weaveinfer::Data CpuReference() const {
             std::vector<float> result((size_t)tokens * (hidden + 1));
             for (int token = 0; token < tokens; ++token) {
                 size_t inputOffset = (size_t)token * hidden;
@@ -385,14 +385,14 @@ namespace {
                         RoundFp8E4M3(value) * scale;
                 }
             }
-            return fastllm::Data(
-                fastllm::DataType::FLOAT32, {tokens, hidden + 1}, result);
+            return weaveinfer::Data(
+                weaveinfer::DataType::FLOAT32, {tokens, hidden + 1}, result);
         }
 
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
-        fastllm::Data CudaResult() const {
-            fastllm::Data input = MakeInput();
-            input.ToDevice(fastllm::DataDevice::CUDA);
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
+        weaveinfer::Data CudaResult() const {
+            weaveinfer::Data input = MakeInput();
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
             std::vector<uint8_t> fp8Bytes;
             std::vector<float> tokenScales;
             if (!FastllmCudaInspectW4A8Activation(
@@ -412,15 +412,15 @@ namespace {
                         DecodeFp8E4M3(fp8Bytes[inputOffset + col]) * scale;
                 }
             }
-            return fastllm::Data(
-                fastllm::DataType::FLOAT32, {tokens, hidden + 1}, result);
+            return weaveinfer::Data(
+                weaveinfer::DataType::FLOAT32, {tokens, hidden + 1}, result);
         }
 #endif
     };
 
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
     struct W4A8ActivationQuantBenchmarkState {
-        fastllm::Data input;
+        weaveinfer::Data input;
         int tokens = 0;
         int hidden = 0;
         void *fp8 = nullptr;
@@ -431,7 +431,7 @@ namespace {
             : input(fixture.MakeInput()),
               tokens(fixture.tokens),
               hidden(fixture.hidden) {
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
             fp8 = FastllmCudaMalloc((size_t)tokens * hidden);
             scales = (float*)FastllmCudaMalloc((size_t)tokens * sizeof(float));
             if (fp8 == nullptr || scales == nullptr) {
@@ -479,14 +479,14 @@ namespace {
             out = params.GetInt("out");
             seed = params.Has("seed") ? params.GetInt("seed") : 0;
             if (batch <= 0 || in <= 0 || out <= 0 ||
-                in % fastllm::COMPRESSED_W4A8_GROUP_SIZE != 0 ||
-                out % fastllm::COMPRESSED_W4A8_GROUP_SIZE != 0) {
+                in % weaveinfer::COMPRESSED_W4A8_GROUP_SIZE != 0 ||
+                out % weaveinfer::COMPRESSED_W4A8_GROUP_SIZE != 0) {
                 throw std::runtime_error(
                     "linear weight_type=int4_w4a8 requires positive batch "
                     "and 128-aligned in/out");
             }
 
-            groups = in / fastllm::COMPRESSED_W4A8_GROUP_SIZE;
+            groups = in / weaveinfer::COMPRESSED_W4A8_GROUP_SIZE;
             inputValues.resize((size_t)batch * in);
             for (size_t i = 0; i < inputValues.size(); ++i) {
                 float value = 0.5f * std::sin(float(i + 1) * 0.013f) +
@@ -586,7 +586,7 @@ namespace {
                             float(q) *
                             decodedScales[(size_t)row * groups +
                                           col /
-                                              fastllm::COMPRESSED_W4A8_GROUP_SIZE];
+                                              weaveinfer::COMPRESSED_W4A8_GROUP_SIZE];
                     }
                     value = BFloat16ToFloat(
                         FloatToBFloat16RoundToNearest(value));
@@ -601,7 +601,7 @@ namespace {
             return result;
         }
 
-        fastllm::Data CpuReference() const {
+        weaveinfer::Data CpuReference() const {
             std::vector<float> quantizedInput(inputValues.size());
             for (int token = 0; token < batch; ++token) {
                 size_t offset = (size_t)token * in;
@@ -653,7 +653,7 @@ namespace {
                             float(q) *
                             decodedScales[(size_t)row * groups +
                                           col /
-                                              fastllm::COMPRESSED_W4A8_GROUP_SIZE];
+                                              weaveinfer::COMPRESSED_W4A8_GROUP_SIZE];
                     }
                     value = BFloat16ToFloat(
                         FloatToBFloat16RoundToNearest(value));
@@ -662,46 +662,46 @@ namespace {
                             value + biasValues[row]));
                 }
             }
-            return fastllm::Data(
-                fastllm::DataType::FLOAT32, {batch, out}, expected);
+            return weaveinfer::Data(
+                weaveinfer::DataType::FLOAT32, {batch, out}, expected);
         }
 
-        void InitDeviceWeight(fastllm::Data &weight) const {
-            weight.dataType = fastllm::DataType::INT4_W4A8;
+        void InitDeviceWeight(weaveinfer::Data &weight) const {
+            weight.dataType = weaveinfer::DataType::INT4_W4A8;
             weight.UpdateUnitSize();
             weight.Resize({out, in});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.InitW4A8Weight(
-                fastllm::W4A8WeightEncoding::COMPRESSED_TENSORS_UINT4B8);
+                weaveinfer::W4A8WeightEncoding::COMPRESSED_TENSORS_UINT4B8);
             weight.SetW4A8GroupScales(
                 bf16Scales.data(), bf16Scales.size());
             weight.Allocate(false);
             std::memcpy(
                 weight.cpuData, packedWeights.data(), packedWeights.size());
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        void InitDeviceData(fastllm::Data &input,
-                            fastllm::Data &weight,
-                            fastllm::Data &bias,
-                            fastllm::Data &output) const {
-            fastllm::Data inputSource(
-                fastllm::DataType::BFLOAT16, {batch, in}, inputValues);
+        void InitDeviceData(weaveinfer::Data &input,
+                            weaveinfer::Data &weight,
+                            weaveinfer::Data &bias,
+                            weaveinfer::Data &output) const {
+            weaveinfer::Data inputSource(
+                weaveinfer::DataType::BFLOAT16, {batch, in}, inputValues);
             input.CopyFrom(inputSource);
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
 
             InitDeviceWeight(weight);
 
-            fastllm::Data biasSource(
-                fastllm::DataType::FLOAT32, {out}, biasValues);
+            weaveinfer::Data biasSource(
+                weaveinfer::DataType::FLOAT32, {out}, biasValues);
             bias.CopyFrom(biasSource);
-            bias.ToDevice(fastllm::DataDevice::CUDA);
+            bias.ToDevice(weaveinfer::DataDevice::CUDA);
 
-            output.dataType = fastllm::DataType::BFLOAT16;
+            output.dataType = weaveinfer::DataType::BFLOAT16;
             output.UpdateUnitSize();
             output.Resize({batch, out});
             output.Allocate(false);
-            output.ToDevice(fastllm::DataDevice::CUDA, false);
+            output.ToDevice(weaveinfer::DataDevice::CUDA, false);
         }
     };
 
@@ -795,7 +795,7 @@ namespace {
             }
         }
 
-        fastllm::Data CpuReference() const {
+        weaveinfer::Data CpuReference() const {
             std::vector<float> result((size_t)batch * hidden, 0.0f);
             for (int expert = 0; expert < experts; ++expert) {
                 int count = expertCounts[expert];
@@ -841,33 +841,33 @@ namespace {
                 value = BFloat16ToFloat(
                     FloatToBFloat16RoundToNearest(value));
             }
-            return fastllm::Data(
-                fastllm::DataType::FLOAT32, {batch, hidden}, result);
+            return weaveinfer::Data(
+                weaveinfer::DataType::FLOAT32, {batch, hidden}, result);
         }
     };
 
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
     struct MergeMoeW4A8BenchmarkState {
         std::shared_ptr<MergeMoeW4A8Fixture> fixture;
-        fastllm::Data input, w1, w2, output;
-        std::vector<std::shared_ptr<fastllm::Data>> ownedWeights;
-        std::vector<fastllm::Data*> weights;
+        weaveinfer::Data input, w1, w2, output;
+        std::vector<std::shared_ptr<weaveinfer::Data>> ownedWeights;
+        std::vector<weaveinfer::Data*> weights;
 
         explicit MergeMoeW4A8BenchmarkState(
                 std::shared_ptr<MergeMoeW4A8Fixture> fixture)
             : fixture(std::move(fixture)) {
-            fastllm::Data inputSource(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data inputSource(
+                weaveinfer::DataType::BFLOAT16,
                 {this->fixture->batch, this->fixture->hidden},
                 this->fixture->inputValues);
             input.CopyFrom(inputSource);
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
 
             weights.assign((size_t)(this->fixture->experts + 1) * 2, nullptr);
             for (int expert = 0; expert < this->fixture->experts; ++expert) {
-                auto gateWeight = std::make_shared<fastllm::Data>();
-                auto downWeight = std::make_shared<fastllm::Data>();
-                fastllm::Data unusedInput, unusedBias, unusedOutput;
+                auto gateWeight = std::make_shared<weaveinfer::Data>();
+                auto downWeight = std::make_shared<weaveinfer::Data>();
+                weaveinfer::Data unusedInput, unusedBias, unusedOutput;
                 this->fixture->gateFixtures[expert]->InitDeviceData(
                     unusedInput, *gateWeight, unusedBias, unusedOutput);
                 this->fixture->downFixtures[expert]->InitDeviceData(
@@ -927,11 +927,11 @@ namespace {
         return os.str();
     }
 
-    static std::vector<float> ToFloatVector(fastllm::Data data) {
-        data.ToDevice(fastllm::DataDevice::CPU);
+    static std::vector<float> ToFloatVector(weaveinfer::Data data) {
+        data.ToDevice(weaveinfer::DataDevice::CPU);
         size_t count = data.Count(0);
         std::vector<float> result(count);
-        if (data.dataType == fastllm::DataType::FLOAT32) {
+        if (data.dataType == weaveinfer::DataType::FLOAT32) {
             const float *ptr = reinterpret_cast<const float*>(data.cpuData);
             for (size_t i = 0; i < count; i++) {
                 result[i] = ptr[i];
@@ -941,30 +941,30 @@ namespace {
         throw std::runtime_error("only FLOAT32 outputs are supported in optest currently");
     }
 
-    static std::vector<int32_t> ToInt32Vector(fastllm::Data data) {
-        data.ToDevice(fastllm::DataDevice::CPU);
+    static std::vector<int32_t> ToInt32Vector(weaveinfer::Data data) {
+        data.ToDevice(weaveinfer::DataDevice::CPU);
         size_t count = data.Count(0);
-        if (data.dataType != fastllm::DataType::INT32) {
+        if (data.dataType != weaveinfer::DataType::INT32) {
             throw std::runtime_error("only INT32 index outputs are supported");
         }
         const int32_t *ptr = reinterpret_cast<const int32_t*>(data.cpuData);
         return std::vector<int32_t>(ptr, ptr + count);
     }
 
-    static fastllm::Data ConvertToFloat32Data(const fastllm::Data &data) {
-        fastllm::Data output;
-        fastllm::ToDataType(data, output, fastllm::DataType::FLOAT32);
-        output.ToDevice(fastllm::DataDevice::CPU);
+    static weaveinfer::Data ConvertToFloat32Data(const weaveinfer::Data &data) {
+        weaveinfer::Data output;
+        weaveinfer::ToDataType(data, output, weaveinfer::DataType::FLOAT32);
+        output.ToDevice(weaveinfer::DataDevice::CPU);
         return output;
     }
 
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
-    static fastllm::Data MergeMoeW4A8DenseReference(
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
+    static weaveinfer::Data MergeMoeW4A8DenseReference(
             const MergeMoeW4A8Fixture &fixture) {
         const int totalTasks = fixture.batch * fixture.topk;
         std::vector<float> routedValues(
             (size_t)totalTasks * fixture.hidden, 0.0f);
-        fastllm::Data emptyBias;
+        weaveinfer::Data emptyBias;
 
         for (int expert = 0; expert < fixture.experts; ++expert) {
             int count = fixture.expertCounts[expert];
@@ -982,20 +982,20 @@ namespace {
                     expertValues.data() + (size_t)local * fixture.hidden);
             }
 
-            fastllm::Data expertSource(
-                fastllm::DataType::BFLOAT16, {count, fixture.hidden},
+            weaveinfer::Data expertSource(
+                weaveinfer::DataType::BFLOAT16, {count, fixture.hidden},
                 expertValues);
-            fastllm::Data expertInput;
+            weaveinfer::Data expertInput;
             expertInput.CopyFrom(expertSource);
-            expertInput.ToDevice(fastllm::DataDevice::CUDA);
+            expertInput.ToDevice(weaveinfer::DataDevice::CUDA);
 
-            fastllm::Data gateWeight, gateOutput, activated;
+            weaveinfer::Data gateWeight, gateOutput, activated;
             fixture.gateFixtures[expert]->InitDeviceWeight(gateWeight);
-            gateOutput.dataType = fastllm::DataType::BFLOAT16;
+            gateOutput.dataType = weaveinfer::DataType::BFLOAT16;
             gateOutput.UpdateUnitSize();
             gateOutput.Resize({count, fixture.inter * 2});
             gateOutput.Allocate(false);
-            gateOutput.ToDevice(fastllm::DataDevice::CUDA, false);
+            gateOutput.ToDevice(weaveinfer::DataDevice::CUDA, false);
             if (!TryCudaCutlassW4A8(
                     expertInput, gateWeight, emptyBias, gateOutput,
                     count, fixture.hidden, fixture.inter * 2)) {
@@ -1003,23 +1003,23 @@ namespace {
                     "W4A8 dense gate reference launch failed");
             }
 
-            activated.dataType = fastllm::DataType::BFLOAT16;
+            activated.dataType = weaveinfer::DataType::BFLOAT16;
             activated.UpdateUnitSize();
             activated.Resize({count, fixture.inter});
             activated.Allocate(false);
-            activated.ToDevice(fastllm::DataDevice::CUDA, false);
+            activated.ToDevice(weaveinfer::DataDevice::CUDA, false);
             if (!FastllmCudaSwiglu(gateOutput, activated)) {
                 throw std::runtime_error(
                     "W4A8 dense reference SwiGLU launch failed");
             }
 
-            fastllm::Data downWeight, routeOutput;
+            weaveinfer::Data downWeight, routeOutput;
             fixture.downFixtures[expert]->InitDeviceWeight(downWeight);
-            routeOutput.dataType = fastllm::DataType::BFLOAT16;
+            routeOutput.dataType = weaveinfer::DataType::BFLOAT16;
             routeOutput.UpdateUnitSize();
             routeOutput.Resize({count, fixture.hidden});
             routeOutput.Allocate(false);
-            routeOutput.ToDevice(fastllm::DataDevice::CUDA, false);
+            routeOutput.ToDevice(weaveinfer::DataDevice::CUDA, false);
             if (!TryCudaCutlassW4A8(
                     activated, downWeight, emptyBias, routeOutput,
                     count, fixture.inter, fixture.hidden)) {
@@ -1055,18 +1055,18 @@ namespace {
                         FloatToBFloat16RoundToNearest(value));
             }
         }
-        return fastllm::Data(
-            fastllm::DataType::FLOAT32,
+        return weaveinfer::Data(
+            weaveinfer::DataType::FLOAT32,
             {fixture.batch, fixture.hidden}, result);
     }
 #endif
 
-    static ComparisonStats CompareData(const fastllm::Data &expectedData, const fastllm::Data &actualData,
+    static ComparisonStats CompareData(const weaveinfer::Data &expectedData, const weaveinfer::Data &actualData,
                                        float atol, float rtol) {
-        fastllm::Data expected(expectedData);
-        fastllm::Data actual(actualData);
-        expected.ToDevice(fastllm::DataDevice::CPU);
-        actual.ToDevice(fastllm::DataDevice::CPU);
+        weaveinfer::Data expected(expectedData);
+        weaveinfer::Data actual(actualData);
+        expected.ToDevice(weaveinfer::DataDevice::CPU);
+        actual.ToDevice(weaveinfer::DataDevice::CPU);
         if (expected.dims != actual.dims) {
             throw std::runtime_error("output shape mismatch");
         }
@@ -1103,7 +1103,7 @@ namespace {
     class ScopedFirstDevice {
     public:
         explicit ScopedFirstDevice(const std::string &device) {
-            executor = (fastllm::Executor*) fastllm::GetExecutor();
+            executor = (weaveinfer::Executor*) weaveinfer::GetExecutor();
             previous = executor->firstDevice;
             executor->SetFirstDevice(device);
         }
@@ -1115,7 +1115,7 @@ namespace {
         }
 
     private:
-        fastllm::Executor *executor = nullptr;
+        weaveinfer::Executor *executor = nullptr;
         std::string previous;
     };
 
@@ -1124,12 +1124,12 @@ namespace {
         std::string description;
         std::function<OpTestParams()> makeDefaultParams;
         std::function<bool(const OpTestParams&, const std::string&)> canRun;
-        std::function<fastllm::Data(const OpTestParams&, const std::string&)> run;
+        std::function<weaveinfer::Data(const OpTestParams&, const std::string&)> run;
         std::function<std::function<void()>(const OpTestParams&, const std::string&)> makeBenchmarkRun = nullptr;
         std::function<BenchmarkResult(const OpTestParams&, const std::string&, int, int)> benchmarkOverride = nullptr;
         std::function<double(const OpTestParams&)> GetIOBytes = nullptr;
         std::function<double(const OpTestParams&)> GetComputeOps = nullptr;
-        std::function<fastllm::Data(
+        std::function<weaveinfer::Data(
             const OpTestParams&, const std::string&)> runReference = nullptr;
         bool benchmarkOnly = false;
 
@@ -1138,7 +1138,7 @@ namespace {
         OpCase(std::string name, std::string description,
                std::function<OpTestParams()> makeDefaultParams,
                std::function<bool(const OpTestParams&, const std::string&)> canRun,
-               std::function<fastllm::Data(const OpTestParams&, const std::string&)> run,
+               std::function<weaveinfer::Data(const OpTestParams&, const std::string&)> run,
                std::function<double(const OpTestParams&)> GetIOBytes,
                std::function<double(const OpTestParams&)> GetComputeOps)
             : name(std::move(name)), description(std::move(description)),
@@ -1149,7 +1149,7 @@ namespace {
         OpCase(std::string name, std::string description,
                std::function<OpTestParams()> makeDefaultParams,
                std::function<bool(const OpTestParams&, const std::string&)> canRun,
-               std::function<fastllm::Data(const OpTestParams&, const std::string&)> run,
+               std::function<weaveinfer::Data(const OpTestParams&, const std::string&)> run,
                std::function<std::function<void()>(const OpTestParams&, const std::string&)> makeBenchmarkRun,
                std::function<double(const OpTestParams&)> GetIOBytes,
                std::function<double(const OpTestParams&)> GetComputeOps)
@@ -1161,7 +1161,7 @@ namespace {
         OpCase(std::string name, std::string description,
                std::function<OpTestParams()> makeDefaultParams,
                std::function<bool(const OpTestParams&, const std::string&)> canRun,
-               std::function<fastllm::Data(const OpTestParams&, const std::string&)> run,
+               std::function<weaveinfer::Data(const OpTestParams&, const std::string&)> run,
                std::function<BenchmarkResult(const OpTestParams&, const std::string&, int, int)> benchmarkOverride,
                std::function<double(const OpTestParams&)> GetIOBytes,
                std::function<double(const OpTestParams&)> GetComputeOps,
@@ -1174,11 +1174,11 @@ namespace {
     };
 
     static bool CanRunOnDevice(const std::string &device, const std::string &opType,
-                               const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams,
-                               const fastllm::IntDict &intParams) {
+                               const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams,
+                               const weaveinfer::IntDict &intParams) {
         ScopedFirstDevice guard(device);
-        return ((fastllm::Executor*) fastllm::GetExecutor())->CanRunOnFirstDevice(opType, datas, floatParams, intParams);
+        return ((weaveinfer::Executor*) weaveinfer::GetExecutor())->CanRunOnFirstDevice(opType, datas, floatParams, intParams);
     }
 
     static void SyncBenchmarkDevice(const std::string &device) {
@@ -1229,13 +1229,13 @@ namespace {
         }
 
         for (int i = 0; i < warmup; i++) {
-            fastllm::Data output = opCase.run(params, device);
-            output.ToDevice(fastllm::DataDevice::CPU);
+            weaveinfer::Data output = opCase.run(params, device);
+            output.ToDevice(weaveinfer::DataDevice::CPU);
         }
         auto begin = Clock::now();
         for (int i = 0; i < iters; i++) {
-            fastllm::Data output = opCase.run(params, device);
-            output.ToDevice(fastllm::DataDevice::CPU);
+            weaveinfer::Data output = opCase.run(params, device);
+            output.ToDevice(weaveinfer::DataDevice::CPU);
         }
         auto end = Clock::now();
         double totalMs = std::chrono::duration<double, std::milli>(end - begin).count();
@@ -1260,13 +1260,13 @@ namespace {
     static std::vector<std::string> GetAvailableDevices() {
         std::vector<std::string> devices = {"cpu"};
 
-        if (fastllm::HasDeviceType("cuda")) {
+        if (weaveinfer::HasDeviceType("cuda")) {
 #ifdef USE_CUDA
             int cudaDeviceCount = FastllmCudaGetDeviceCount();
             if (cudaDeviceCount > 0) {
                 devices.push_back("cuda:0");
             }
-            if (fastllm::HasDeviceType("multicuda") && cudaDeviceCount > 1) {
+            if (weaveinfer::HasDeviceType("multicuda") && cudaDeviceCount > 1) {
                 std::string spec = "multicuda:";
                 for (int i = 0; i < cudaDeviceCount; i++) {
                     if (i > 0) {
@@ -1280,16 +1280,16 @@ namespace {
             devices.push_back("cuda");
 #endif
         }
-        if (fastllm::HasDeviceType("numa")) {
+        if (weaveinfer::HasDeviceType("numa")) {
             devices.push_back("numa");
         }
-        if (fastllm::HasDeviceType("numas")) {
+        if (weaveinfer::HasDeviceType("numas")) {
             devices.push_back("numas");
         }
-        if (fastllm::HasDeviceType("tfacc")) {
+        if (weaveinfer::HasDeviceType("tfacc")) {
             devices.push_back("tfacc");
         }
-        if (fastllm::HasDeviceType("tops")) {
+        if (weaveinfer::HasDeviceType("tops")) {
             devices.push_back("tops");
         }
         return devices;
@@ -1321,17 +1321,17 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input0 = MakeTensor(params.GetInts("dims"), 0.1f);
-                fastllm::Data input1 = MakeTensor(params.GetInts("dims"), 0.7f);
+                weaveinfer::Data input0 = MakeTensor(params.GetInts("dims"), 0.1f);
+                weaveinfer::Data input1 = MakeTensor(params.GetInts("dims"), 0.7f);
                 return CanRunOnDevice(device, "AddTo", {{"input0", &input0}, {"input1", &input1}},
                                       {{"alpha", params.GetFloat("alpha")}}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input0 = MakeTensor(params.GetInts("dims"), 0.1f);
-                fastllm::Data input1 = MakeTensor(params.GetInts("dims"), 0.7f);
+                weaveinfer::Data input0 = MakeTensor(params.GetInts("dims"), 0.1f);
+                weaveinfer::Data input1 = MakeTensor(params.GetInts("dims"), 0.7f);
                 ScopedFirstDevice guard(device);
-                fastllm::AddTo(input0, input1, params.GetFloat("alpha"));
-                input0.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::AddTo(input0, input1, params.GetFloat("alpha"));
+                input0.ToDevice(weaveinfer::DataDevice::CPU);
                 return input0;
             },
             [](const OpTestParams &params) {
@@ -1355,18 +1355,18 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input0 = MakeTensor(params.GetInts("dims0"), 0.2f);
-                fastllm::Data input1 = MakeTensor(params.GetInts("dims1"), 0.5f);
+                weaveinfer::Data input0 = MakeTensor(params.GetInts("dims0"), 0.2f);
+                weaveinfer::Data input1 = MakeTensor(params.GetInts("dims1"), 0.5f);
                 return CanRunOnDevice(device, "Cat", {{"input0", &input0}, {"input1", &input1}},
                                       {}, {{"axis", params.GetInt("axis")}});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input0 = MakeTensor(params.GetInts("dims0"), 0.2f);
-                fastllm::Data input1 = MakeTensor(params.GetInts("dims1"), 0.5f);
-                fastllm::Data output;
+                weaveinfer::Data input0 = MakeTensor(params.GetInts("dims0"), 0.2f);
+                weaveinfer::Data input1 = MakeTensor(params.GetInts("dims1"), 0.5f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Cat(input0, input1, params.GetInt("axis"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Cat(input0, input1, params.GetInt("axis"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1393,17 +1393,17 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.3f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.3f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Mul", {{"input", &input}, {"output", &output}},
                                       {{"v", params.GetFloat("value")}}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.3f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.3f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Mul(input, params.GetFloat("value"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Mul(input, params.GetFloat("value"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1426,9 +1426,9 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
-                fastllm::Data output;
-                fastllm::Data axisData(fastllm::DataType::INT32PARAM, {(int) params.GetInts("axis").size()});
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
+                weaveinfer::Data output;
+                weaveinfer::Data axisData(weaveinfer::DataType::INT32PARAM, {(int) params.GetInts("axis").size()});
                 axisData.Allocate();
                 std::vector<int> axis = params.GetInts("axis");
                 for (int i = 0; i < (int) axis.size(); i++) {
@@ -1437,11 +1437,11 @@ namespace {
                 return CanRunOnDevice(device, "Permute", {{"input", &input}, {"axis", &axisData}, {"output", &output}}, {}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Permute(input, params.GetInts("axis"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Permute(input, params.GetInts("axis"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1466,17 +1466,17 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.9f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.9f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Split", {{"input", &input}, {"output", &output}},
                                       {}, {{"axis", params.GetInt("axis")}, {"start", params.GetInt("start")}, {"end", params.GetInt("end")}});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.9f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.9f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Split(input, params.GetInt("axis"), params.GetInt("start"), params.GetInt("end"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Split(input, params.GetInt("axis"), params.GetInt("start"), params.GetInt("end"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1504,20 +1504,20 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 int m = params.GetInt("m"), k = params.GetInt("k"), n = params.GetInt("n");
-                fastllm::Data input0 = MakeTensor({m, k}, 0.2f);
-                fastllm::Data input1 = MakeTensor({k, n}, 0.8f);
-                fastllm::Data output;
+                weaveinfer::Data input0 = MakeTensor({m, k}, 0.2f);
+                weaveinfer::Data input1 = MakeTensor({k, n}, 0.8f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "MatMul", {{"input0", &input0}, {"input1", &input1}, {"output", &output}},
                                       {{"alpha", params.GetFloat("alpha")}}, {{"group", 1}});
             },
             [](const OpTestParams &params, const std::string &device) {
                 int m = params.GetInt("m"), k = params.GetInt("k"), n = params.GetInt("n");
-                fastllm::Data input0 = MakeTensor({m, k}, 0.2f);
-                fastllm::Data input1 = MakeTensor({k, n}, 0.8f);
-                fastllm::Data output;
+                weaveinfer::Data input0 = MakeTensor({m, k}, 0.2f);
+                weaveinfer::Data input1 = MakeTensor({k, n}, 0.8f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::MatMul(input0, input1, output, params.GetFloat("alpha"), 1);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::MatMul(input0, input1, output, params.GetFloat("alpha"), 1);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1543,22 +1543,22 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden}, 0.1f);
-                fastllm::Data gamma = MakeRampTensor({hidden}, 0.8f);
-                fastllm::Data beta = MakeRampTensor({hidden}, -0.3f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden}, 0.1f);
+                weaveinfer::Data gamma = MakeRampTensor({hidden}, 0.8f);
+                weaveinfer::Data beta = MakeRampTensor({hidden}, -0.3f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "LayerNorm", {{"input", &input}, {"gamma", &gamma}, {"beta", &beta}, {"output", &output}},
                                       {}, {{"axis", params.GetInt("axis")}});
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden}, 0.1f);
-                fastllm::Data gamma = MakeRampTensor({hidden}, 0.8f);
-                fastllm::Data beta = MakeRampTensor({hidden}, -0.3f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden}, 0.1f);
+                weaveinfer::Data gamma = MakeRampTensor({hidden}, 0.8f);
+                weaveinfer::Data beta = MakeRampTensor({hidden}, -0.3f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::LayerNorm(input, gamma, beta, params.GetInt("axis"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::LayerNorm(input, gamma, beta, params.GetInt("axis"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1584,20 +1584,20 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden}, 0.6f);
-                fastllm::Data weight = MakeRampTensor({hidden}, 1.0f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden}, 0.6f);
+                weaveinfer::Data weight = MakeRampTensor({hidden}, 1.0f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "RMSNorm", {{"input", &input}, {"weight", &weight}, {"output", &output}},
                                       {{"eps", params.GetFloat("eps")}}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden}, 0.6f);
-                fastllm::Data weight = MakeRampTensor({hidden}, 1.0f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden}, 0.6f);
+                weaveinfer::Data weight = MakeRampTensor({hidden}, 1.0f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::RMSNorm(input, weight, params.GetFloat("eps"), output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::RMSNorm(input, weight, params.GetFloat("eps"), output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -1614,37 +1614,37 @@ namespace {
     struct RmsNormSpecializedBenchState {
         std::string kind;
         std::string path;
-        fastllm::DataType dataType = fastllm::DataType::FLOAT16;
+        weaveinfer::DataType dataType = weaveinfer::DataType::FLOAT16;
         int threads = 0;
         float eps = 1.0e-6f;
-        fastllm::Data input, weight, gate;
-        fastllm::Data legacyOutput, fastOutput;
+        weaveinfer::Data input, weight, gate;
+        weaveinfer::Data legacyOutput, fastOutput;
 
-        static void PrepareTensor(fastllm::Data &data, const std::vector<int> &dims,
-                                  float seed, fastllm::DataType dataType) {
+        static void PrepareTensor(weaveinfer::Data &data, const std::vector<int> &dims,
+                                  float seed, weaveinfer::DataType dataType) {
             data.CopyFrom(MakeTensor(dims, seed, 0.25f));
-            fastllm::ToDataType(data, dataType);
-            data.ToDevice(fastllm::DataDevice::CUDA);
+            weaveinfer::ToDataType(data, dataType);
+            data.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        static void PrepareOutput(fastllm::Data &data, const std::vector<int> &dims,
-                                  fastllm::DataType dataType) {
+        static void PrepareOutput(weaveinfer::Data &data, const std::vector<int> &dims,
+                                  weaveinfer::DataType dataType) {
             data.dataType = dataType;
             data.UpdateUnitSize();
             data.Resize(dims);
             data.Allocate(false);
-            data.ToDevice(fastllm::DataDevice::CUDA);
+            data.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        void RunOne(const fastllm::Data &source, fastllm::Data &output, int threadCount) {
+        void RunOne(const weaveinfer::Data &source, weaveinfer::Data &output, int threadCount) {
             bool ok = false;
-            if (dataType == fastllm::DataType::BFLOAT16 && kind == "rmsnorm") {
+            if (dataType == weaveinfer::DataType::BFLOAT16 && kind == "rmsnorm") {
                 ok = FastllmCudaRMSNormBFloat16WithThreadCount(
                     source, weight, output, eps, threadCount);
-            } else if (dataType == fastllm::DataType::FLOAT16 && kind == "rmsnorm") {
+            } else if (dataType == weaveinfer::DataType::FLOAT16 && kind == "rmsnorm") {
                 ok = FastllmCudaRMSNormFloat16WithThreadCount(
                     source, weight, output, eps, threadCount);
-            } else if (dataType == fastllm::DataType::FLOAT16 &&
+            } else if (dataType == weaveinfer::DataType::FLOAT16 &&
                        kind == "rmsnorm_silu_mul") {
                 ok = FastllmCudaRMSNormSiluMulFloat16WithThreadCount(
                     source, weight, gate, output, eps, threadCount);
@@ -1657,8 +1657,8 @@ namespace {
             }
         }
 
-        static void ExpectExact(const fastllm::Data &expectedData,
-                                const fastllm::Data &actualData,
+        static void ExpectExact(const weaveinfer::Data &expectedData,
+                                const weaveinfer::Data &actualData,
                                 const char *label) {
             std::vector<float> expected = ToFloatVector(ConvertToFloat32Data(expectedData));
             std::vector<float> actual = ToFloatVector(ConvertToFloat32Data(actualData));
@@ -1682,7 +1682,7 @@ namespace {
             ForceDeviceSync();
             ExpectExact(legacyOutput, fastOutput, "out-of-place RMSNorm");
 
-            fastllm::Data legacyInplace, fastInplace;
+            weaveinfer::Data legacyInplace, fastInplace;
             PrepareTensor(legacyInplace, dims, 0.413f, dataType);
             PrepareTensor(fastInplace, dims, 0.413f, dataType);
             RunOne(legacyInplace, legacyInplace, 0);
@@ -1698,9 +1698,9 @@ namespace {
             path = params.GetString("path");
             std::string dtype = params.GetString("dtype");
             if (dtype == "fp16") {
-                dataType = fastllm::DataType::FLOAT16;
+                dataType = weaveinfer::DataType::FLOAT16;
             } else if (dtype == "bf16") {
-                dataType = fastllm::DataType::BFLOAT16;
+                dataType = weaveinfer::DataType::BFLOAT16;
             } else {
                 throw std::runtime_error("dtype must be fp16 or bf16");
             }
@@ -1712,7 +1712,7 @@ namespace {
             PrepareTensor(input, dims, 0.413f, dataType);
             PrepareTensor(gate, dims, 0.927f, dataType);
             weight.CopyFrom(MakeRampTensor({hidden}, 0.731f));
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
             PrepareOutput(legacyOutput, dims, dataType);
             PrepareOutput(fastOutput, dims, dataType);
             Check(dims);
@@ -1782,7 +1782,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -1809,25 +1809,25 @@ namespace {
         int headVDim = 128;
         float eps = 1.0e-6f;
         float qScale = 1.0f / std::sqrt(128.0f);
-        fastllm::Data conv, ba, normWeight, aLog, dtBias;
-        fastllm::Data workState, workOutput;
+        weaveinfer::Data conv, ba, normWeight, aLog, dtBias;
+        weaveinfer::Data workState, workOutput;
 
-        static void PrepareFp16Tensor(fastllm::Data &data,
+        static void PrepareFp16Tensor(weaveinfer::Data &data,
                                       const std::vector<int> &dims,
                                       float seed, float scale) {
             data.CopyFrom(MakeTensor(dims, seed, scale));
-            fastllm::ToDataType(data, fastllm::DataType::FLOAT16);
-            data.ToDevice(fastllm::DataDevice::CUDA);
+            weaveinfer::ToDataType(data, weaveinfer::DataType::FLOAT16);
+            data.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        void PrepareState(fastllm::Data &state) const {
+        void PrepareState(weaveinfer::Data &state) const {
             PrepareFp16Tensor(state,
                               {1, numVHeads, headKDim, headVDim},
                               0.517f, 0.035f);
             state.isLinearAttentionTransposed = true;
         }
 
-        void RunOne(fastllm::Data &state, fastllm::Data &output,
+        void RunOne(weaveinfer::Data &state, weaveinfer::Data &output,
                     int selectedTileV, bool selectedExactNorm) {
             if (!FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16WithConfig(
                     conv, ba, normWeight, aLog, dtBias,
@@ -1839,8 +1839,8 @@ namespace {
         }
 
         void Check() {
-            fastllm::Data legacyState, candidateState;
-            fastllm::Data legacyOutput, candidateOutput;
+            weaveinfer::Data legacyState, candidateState;
+            weaveinfer::Data legacyOutput, candidateOutput;
             PrepareState(legacyState);
             PrepareState(candidateState);
             RunOne(legacyState, legacyOutput, 8, false);
@@ -1869,11 +1869,11 @@ namespace {
             PrepareFp16Tensor(conv, {1, 1, qkvDim}, 0.271f, 0.08f);
             PrepareFp16Tensor(ba, {1, 1, numVHeads * 2}, 0.913f, 0.10f);
             normWeight.CopyFrom(MakeRampTensor({headKDim}, 0.85f));
-            normWeight.ToDevice(fastllm::DataDevice::CUDA);
+            normWeight.ToDevice(weaveinfer::DataDevice::CUDA);
             aLog.CopyFrom(MakeTensor({numVHeads}, 0.419f, 0.15f));
-            aLog.ToDevice(fastllm::DataDevice::CUDA);
+            aLog.ToDevice(weaveinfer::DataDevice::CUDA);
             dtBias.CopyFrom(MakeTensor({numVHeads}, 0.731f, 0.10f));
-            dtBias.ToDevice(fastllm::DataDevice::CUDA);
+            dtBias.ToDevice(weaveinfer::DataDevice::CUDA);
 
             Check();
             PrepareState(workState);
@@ -1944,7 +1944,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -1963,14 +1963,14 @@ namespace {
         };
     }
 
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
     struct Nvfp4SwiGLUQuantState {
         int rows = 0, hidden = 0;
-        fastllm::DataType inputType = fastllm::DataType::FLOAT16;
+        weaveinfer::DataType inputType = weaveinfer::DataType::FLOAT16;
         bool useProduction = true;
         FastllmCudaNvfp4SiluMulVersion implementation =
             FastllmCudaNvfp4SiluMulVersion::Cached;
-        fastllm::Data input;
+        weaveinfer::Data input;
         uint8_t *packed = nullptr;
         uint8_t *scales = nullptr;
         size_t packedBytes = 0, scaleBytes = 0;
@@ -1979,7 +1979,7 @@ namespace {
             rows = params.GetInt("rows");
             hidden = params.GetInt("hidden");
             inputType = params.GetString("input_type") == "bf16"
-                ? fastllm::DataType::BFLOAT16 : fastllm::DataType::FLOAT16;
+                ? weaveinfer::DataType::BFLOAT16 : weaveinfer::DataType::FLOAT16;
             const std::string implementationName = params.GetString("implementation");
             if (implementationName == "production") {
                 // 常规功能和性能测试必须经过正式推理入口，避免测试路径
@@ -2005,8 +2005,8 @@ namespace {
                     "nvfp4_swiglu_quant requires rows>0, 32-aligned hidden and fp16/bf16 input");
             }
             input.CopyFrom(MakeTensor({rows, hidden * 2}, 0.619f, 0.5f));
-            fastllm::ToDataType(input, inputType);
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            weaveinfer::ToDataType(input, inputType);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
             packedBytes = (size_t)rows * hidden / 2;
             scaleBytes = FastllmCudaNvfp4SwizzledScaleBytes(rows, hidden);
             packed = static_cast<uint8_t *>(FastllmCudaMalloc(packedBytes));
@@ -2034,7 +2034,7 @@ namespace {
             }
         }
 
-        fastllm::Data DequantizedBuffers(uint8_t *sourcePacked,
+        weaveinfer::Data DequantizedBuffers(uint8_t *sourcePacked,
                                          uint8_t *sourceScales) const {
             ForceDeviceSync();
             std::vector<uint8_t> hostPacked(packedBytes), hostScales(scaleBytes);
@@ -2061,18 +2061,18 @@ namespace {
                         e2m1[q] * DecodeFp8E4M3(hostScales[scaleOffset]);
                 }
             }
-            return fastllm::Data(fastllm::DataType::FLOAT32, {rows, hidden}, values);
+            return weaveinfer::Data(weaveinfer::DataType::FLOAT32, {rows, hidden}, values);
         }
 
-        fastllm::Data Dequantized() {
+        weaveinfer::Data Dequantized() {
             Run();
             return DequantizedBuffers(packed, scales);
         }
 
-        fastllm::Data Reference() const {
+        weaveinfer::Data Reference() const {
             // 对照路径与 vLLM 测试一致：普通 SwiGLU，再单独做 NVFP4 动态量化。
-            fastllm::Data ordinary;
-            ordinary.dataDevice = fastllm::DataDevice::CUDA;
+            weaveinfer::Data ordinary;
+            ordinary.dataDevice = weaveinfer::DataDevice::CUDA;
             ordinary.dataType = inputType;
             ordinary.UpdateUnitSize();
             ordinary.Resize({rows, hidden});
@@ -2090,7 +2090,7 @@ namespace {
                 FastllmCudaFree(referenceScales);
                 throw std::runtime_error("separate NVFP4 activation quantization failed");
             }
-            fastllm::Data result = DequantizedBuffers(referencePacked, referenceScales);
+            weaveinfer::Data result = DequantizedBuffers(referencePacked, referenceScales);
             FastllmCudaFree(referencePacked);
             FastllmCudaFree(referenceScales);
             return result;
@@ -2117,7 +2117,7 @@ namespace {
     static BenchmarkResult BenchmarkNvfp4SwiGLUQuantCuda(
             const OpTestParams &params, const std::string &device,
             int warmup, int iters) {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
         ScopedFirstDevice guard(device);
         auto state = std::make_shared<Nvfp4SwiGLUQuantState>(params);
 
@@ -2166,7 +2166,7 @@ namespace {
                 return params;
             },
             [](const OpTestParams&, const std::string &device) {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
                 return device.rfind("cuda:", 0) == 0 &&
                        FastllmCudaRuntimeArch() >= 100 && FastllmCudaRuntimeArch() < 130;
 #else
@@ -2174,8 +2174,8 @@ namespace {
                 return false;
 #endif
             },
-            [](const OpTestParams &params, const std::string &device) -> fastllm::Data {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+            [](const OpTestParams &params, const std::string &device) -> weaveinfer::Data {
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
                 ScopedFirstDevice guard(device);
                 Nvfp4SwiGLUQuantState state(params);
                 return state.Dequantized();
@@ -2185,7 +2185,7 @@ namespace {
 #endif
             },
             [](const OpTestParams &params, const std::string &device) -> std::function<void()> {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
                 ScopedFirstDevice guard(device);
                 auto state = std::make_shared<Nvfp4SwiGLUQuantState>(params);
                 return [state]() { state->Run(); };
@@ -2201,12 +2201,12 @@ namespace {
                 return (double)params.GetInt("rows") * params.GetInt("hidden") * 5.0;
             }};
         result.runReference = [](const OpTestParams &params, const std::string&) {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_NVFP4)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4)
             Nvfp4SwiGLUQuantState state(params);
             return state.Reference();
 #else
             (void)params;
-            return fastllm::Data();
+            return weaveinfer::Data();
 #endif
         };
         result.benchmarkOverride = BenchmarkNvfp4SwiGLUQuantCuda;
@@ -2222,9 +2222,9 @@ namespace {
         bool checkMarlinFallback = false;
         bool checkDeviceMove = false;
         bool checkFusionSeparation = false;
-        fastllm::LinearQuantScheme quantScheme =
-            fastllm::LinearQuantScheme::LEGACY_AUTO;
-        fastllm::DataType inputType = fastllm::DataType::FLOAT16;
+        weaveinfer::LinearQuantScheme quantScheme =
+            weaveinfer::LinearQuantScheme::LEGACY_AUTO;
+        weaveinfer::DataType inputType = weaveinfer::DataType::FLOAT16;
         std::vector<float> inputValues;
         std::vector<float> biasValues;
         std::vector<uint8_t> weightBytes;
@@ -2246,33 +2246,33 @@ namespace {
             checkFusionSeparation = params.GetInt("check_fusion_separation") != 0;
             const std::string scheme = params.GetString("quant_scheme");
             if (scheme == "w4a4") {
-                quantScheme = fastllm::LinearQuantScheme::NVFP4_W4A4;
+                quantScheme = weaveinfer::LinearQuantScheme::NVFP4_W4A4;
             } else if (scheme == "w4a16") {
-                quantScheme = fastllm::LinearQuantScheme::NVFP4_W4A16;
+                quantScheme = weaveinfer::LinearQuantScheme::NVFP4_W4A16;
             } else if (scheme != "auto") {
                 throw std::runtime_error(
                     "linear_nvfp4 quant_scheme must be auto, w4a4 or w4a16");
             }
             const std::string dtype = params.GetString("input_type");
-            inputType = dtype == "bf16" ? fastllm::DataType::BFLOAT16
-                                         : fastllm::DataType::FLOAT16;
+            inputType = dtype == "bf16" ? weaveinfer::DataType::BFLOAT16
+                                         : weaveinfer::DataType::FLOAT16;
             if (batch <= 0 || in <= 0 || out <= 0 || in % 16 != 0 ||
                 (dtype != "fp16" && dtype != "bf16")) {
                 throw std::runtime_error(
                     "linear_nvfp4 requires positive batch/out, 16-aligned in, and fp16/bf16 input");
             }
 
-            fastllm::Data typed(inputType, {batch, in},
+            weaveinfer::Data typed(inputType, {batch, in},
                                 ToFloatVector(MakeTensor({batch, in}, 0.271f, 0.35f)));
-            fastllm::Data normalized;
-            fastllm::ToDataType(typed, normalized, fastllm::DataType::FLOAT32);
-            normalized.ToDevice(fastllm::DataDevice::CPU);
+            weaveinfer::Data normalized;
+            weaveinfer::ToDataType(typed, normalized, weaveinfer::DataType::FLOAT32);
+            normalized.ToDevice(weaveinfer::DataDevice::CPU);
             inputValues = ToFloatVector(normalized);
             biasValues.resize(out);
             for (int i = 0; i < out; ++i) biasValues[i] = 0.001f * float((i % 17) - 8);
 
-            const size_t rowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::NVFP4_BLOCK_16, 1, in);
+            const size_t rowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::NVFP4_BLOCK_16, 1, in);
             weightBytes.resize((size_t)out * rowBytes);
             groupScales.resize((size_t)out * (in / 16));
             for (int row = 0; row < out; ++row) {
@@ -2295,15 +2295,15 @@ namespace {
             }
         }
 
-        fastllm::Data MakeInput() const {
-            return fastllm::Data(inputType, {batch, in}, inputValues);
+        weaveinfer::Data MakeInput() const {
+            return weaveinfer::Data(inputType, {batch, in}, inputValues);
         }
 
-        void MakeWeight(fastllm::Data &weight) const {
-            weight.dataType = fastllm::DataType::NVFP4_BLOCK_16;
+        void MakeWeight(weaveinfer::Data &weight) const {
+            weight.dataType = weaveinfer::DataType::NVFP4_BLOCK_16;
             weight.blockM = 16;
             weight.blockK = 1;
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.linearQuantScheme = quantScheme;
             weight.UpdateUnitSize();
             weight.Resize({out, in});
@@ -2313,18 +2313,18 @@ namespace {
             weight.nvfp4GlobalScale = globalScale;
         }
 
-        fastllm::Data MakeBias() const {
+        weaveinfer::Data MakeBias() const {
             return useBias
-                ? fastllm::Data(fastllm::DataType::FLOAT32, {out}, biasValues)
-                : fastllm::Data();
+                ? weaveinfer::Data(weaveinfer::DataType::FLOAT32, {out}, biasValues)
+                : weaveinfer::Data();
         }
 
-        fastllm::Data Reference() const {
+        weaveinfer::Data Reference() const {
             static const float e2m1[16] = {
                 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                 -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-            const size_t rowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::NVFP4_BLOCK_16, 1, in);
+            const size_t rowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::NVFP4_BLOCK_16, 1, in);
             std::vector<float> result((size_t)batch * out, 0.0f);
             for (int token = 0; token < batch; ++token) {
                 for (int row = 0; row < out; ++row) {
@@ -2342,25 +2342,25 @@ namespace {
                         (useBias ? biasValues[row] : 0.0f);
                 }
             }
-            return fastllm::Data(fastllm::DataType::FLOAT32, {batch, out}, result);
+            return weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, out}, result);
         }
 
-        fastllm::Data RunCuda() const {
-            fastllm::Data input = MakeInput(), weight, bias = MakeBias(), output;
+        weaveinfer::Data RunCuda() const {
+            weaveinfer::Data input = MakeInput(), weight, bias = MakeBias(), output;
             MakeWeight(weight);
-            input.ToDevice(fastllm::DataDevice::CUDA);
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
             if (checkRelease && FastllmCudaRuntimeArch() >= 100 &&
                 FastllmCudaRuntimeArch() < 130 && weight.cudaData != nullptr) {
                 throw std::runtime_error(
                     "NVFP4 upload-time prepack retained the original CUDA weight");
             }
             if (checkFusionSeparation) {
-                fastllm::Data malformed(
+                weaveinfer::Data malformed(
                     inputType, {batch, in * 2 - 16},
                     std::vector<float>((size_t)batch * (in * 2 - 16), 0.25f));
-                malformed.ToDevice(fastllm::DataDevice::CUDA);
-                fastllm::Data fusedOutput;
+                malformed.ToDevice(weaveinfer::DataDevice::CUDA);
+                weaveinfer::Data fusedOutput;
                 fusedOutput.dataType = inputType;
                 fusedOutput.UpdateUnitSize();
                 fusedOutput.Resize({batch, out});
@@ -2370,17 +2370,17 @@ namespace {
                         "malformed NVFP4 SwiGLU unexpectedly used the fused backend");
                 }
             }
-            const char *oldValue = std::getenv("FASTLLM_CUDA_NVFP4_W4A4");
+            const char *oldValue = std::getenv("WEAVEINFER_CUDA_NVFP4_W4A4");
             const bool hadOldValue = oldValue != nullptr;
             const std::string savedValue = hadOldValue ? oldValue : "";
             if (checkWarmupFallback) {
                 // 权重已在ToDevice阶段预重排。用错误的激活宽度触发首次
                 // GEMM验证失败，检查cache销毁、原始权重恢复和Legacy固定。
-                fastllm::Data malformed(
+                weaveinfer::Data malformed(
                     inputType, {batch, in - 16},
                     std::vector<float>((size_t)batch * (in - 16), 0.25f));
-                malformed.ToDevice(fastllm::DataDevice::CUDA);
-                fastllm::Data rejectedOutput;
+                malformed.ToDevice(weaveinfer::DataDevice::CUDA);
+                weaveinfer::Data rejectedOutput;
                 rejectedOutput.dataType = inputType;
                 rejectedOutput.UpdateUnitSize();
                 rejectedOutput.Resize({batch, out});
@@ -2391,7 +2391,7 @@ namespace {
                         "malformed NVFP4 warmup unexpectedly used CUTLASS");
                 }
             }
-            fastllm::Linear(input, weight, bias, output);
+            weaveinfer::Linear(input, weight, bias, output);
             if (checkMarlinFallback &&
                 FastllmCudaGetNvfp4W4A4BackendState(
                     weight, FastllmCudaGetDevice()) !=
@@ -2404,14 +2404,14 @@ namespace {
                 throw std::runtime_error(
                     "NVFP4 W4A4 retained the original CUDA weight after repack");
             }
-            fastllm::Data nativeOutput = ConvertToFloat32Data(output);
+            weaveinfer::Data nativeOutput = ConvertToFloat32Data(output);
             if (checkFixedBackend && FastllmCudaRuntimeArch() >= 100 &&
                 FastllmCudaRuntimeArch() < 130) {
-                setenv("FASTLLM_CUDA_NVFP4_W4A4", "0", 1);
-                fastllm::Data fixedOutput;
-                fastllm::Linear(input, weight, bias, fixedOutput);
-                if (hadOldValue) setenv("FASTLLM_CUDA_NVFP4_W4A4", savedValue.c_str(), 1);
-                else unsetenv("FASTLLM_CUDA_NVFP4_W4A4");
+                setenv("WEAVEINFER_CUDA_NVFP4_W4A4", "0", 1);
+                weaveinfer::Data fixedOutput;
+                weaveinfer::Linear(input, weight, bias, fixedOutput);
+                if (hadOldValue) setenv("WEAVEINFER_CUDA_NVFP4_W4A4", savedValue.c_str(), 1);
+                else unsetenv("WEAVEINFER_CUDA_NVFP4_W4A4");
                 if (weight.cudaData != nullptr) {
                     throw std::runtime_error(
                         "NVFP4 changed a fixed CUTLASS backend during inference");
@@ -2422,8 +2422,8 @@ namespace {
                     "NVFP4 warmup fallback did not retain the original CUDA weight");
             }
             if (checkWarmupFallback) {
-                fastllm::Data fixedLegacyOutput;
-                fastllm::Linear(input, weight, bias, fixedLegacyOutput);
+                weaveinfer::Data fixedLegacyOutput;
+                weaveinfer::Linear(input, weight, bias, fixedLegacyOutput);
                 if (weight.cudaData == nullptr) {
                     throw std::runtime_error(
                         "NVFP4 warmup fallback did not retain its original CUDA weight");
@@ -2439,16 +2439,16 @@ namespace {
                 int deviceCount = FastllmCudaGetDeviceCount();
                 if (deviceCount >= 2 && FastllmCudaRuntimeArch() >= 100 &&
                     FastllmCudaRuntimeArch() < 130) {
-                    input.ToDevice(fastllm::DataDevice::CUDA, {1});
-                    weight.ToDevice(fastllm::DataDevice::CUDA, {1});
-                    if (useBias) bias.ToDevice(fastllm::DataDevice::CUDA, {1});
+                    input.ToDevice(weaveinfer::DataDevice::CUDA, {1});
+                    weight.ToDevice(weaveinfer::DataDevice::CUDA, {1});
+                    if (useBias) bias.ToDevice(weaveinfer::DataDevice::CUDA, {1});
                     if (weight.cudaData != nullptr) {
                         throw std::runtime_error(
                             "NVFP4 device move retained the destination original CUDA weight");
                     }
                     FastllmCudaSetDevice(1);
-                    fastllm::Data movedOutput;
-                    fastllm::Linear(input, weight, bias, movedOutput);
+                    weaveinfer::Data movedOutput;
+                    weaveinfer::Linear(input, weight, bias, movedOutput);
                     if (weight.cudaData != nullptr) {
                         throw std::runtime_error(
                             "NVFP4 destination warmup retained the original CUDA weight");
@@ -2469,7 +2469,7 @@ namespace {
     struct LinearNvfp4BenchState {
         int batch = 0, in = 0, out = 0;
         bool requireCutlass = false;
-        fastllm::Data input, weight, bias, output;
+        weaveinfer::Data input, weight, bias, output;
 
         void Init(const OpTestParams &params) {
             LinearNvfp4Fixture fixture(params);
@@ -2477,20 +2477,20 @@ namespace {
             in = fixture.in;
             out = fixture.out;
             requireCutlass = fixture.checkRelease;
-            fastllm::Data hostInput = fixture.MakeInput();
+            weaveinfer::Data hostInput = fixture.MakeInput();
             input.CopyFrom(hostInput);
             fixture.MakeWeight(weight);
             if (fixture.useBias) {
-                fastllm::Data hostBias = fixture.MakeBias();
+                weaveinfer::Data hostBias = fixture.MakeBias();
                 bias.CopyFrom(hostBias);
-                bias.ToDevice(fastllm::DataDevice::CUDA);
+                bias.ToDevice(weaveinfer::DataDevice::CUDA);
             }
-            input.ToDevice(fastllm::DataDevice::CUDA);
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
         void Run() {
-            fastllm::Linear(input, weight, bias, output);
+            weaveinfer::Linear(input, weight, bias, output);
         }
 
         void CheckRequiredBackend() const {
@@ -2520,8 +2520,8 @@ namespace {
         result.avgMs = std::chrono::duration<double, std::milli>(end - begin).count() /
                        std::max(iters, 1);
         result.bytesMoved = (double)state->batch * state->in * 2.0 +
-                            (double)fastllm::GetDataBytes(
-                                fastllm::DataType::NVFP4_BLOCK_16,
+                            (double)weaveinfer::GetDataBytes(
+                                weaveinfer::DataType::NVFP4_BLOCK_16,
                                 state->out, state->in) +
                             (double)state->batch * state->out * 2.0;
         result.flops = 2.0 * state->batch * state->in * state->out;
@@ -2566,10 +2566,10 @@ namespace {
                 if (device.rfind("cuda:", 0) != 0) return false;
                 LinearNvfp4Fixture fixture(params);
                 int arch = FastllmCudaRuntimeArch();
-#ifdef FASTLLM_ENABLE_CUTLASS_NVFP4
+#ifdef WEAVEINFER_ENABLE_CUTLASS_NVFP4
                 if (arch >= 100 && arch < 130) return true;
 #endif
-                return arch >= 75 && arch < 100 && fixture.inputType == fastllm::DataType::FLOAT16 &&
+                return arch >= 75 && arch < 100 && fixture.inputType == weaveinfer::DataType::FLOAT16 &&
                        fixture.batch >= 2 && fixture.in % 64 == 0 && fixture.out % 64 == 0;
 #else
                 (void)params; (void)device;
@@ -2580,7 +2580,7 @@ namespace {
 #ifdef USE_CUDA
                 ScopedFirstDevice guard(device);
                 if (params.GetInt("performance_only") != 0) {
-                    fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                    weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                     marker.Allocate(0.0f);
                     return marker;
                 }
@@ -2593,7 +2593,7 @@ namespace {
             [](const OpTestParams &params) {
                 int batch = params.GetInt("batch"), in = params.GetInt("in"), out = params.GetInt("out");
                 return (double)batch * in * 2.0 +
-                       (double)fastllm::GetDataBytes(fastllm::DataType::NVFP4_BLOCK_16, out, in) +
+                       (double)weaveinfer::GetDataBytes(weaveinfer::DataType::NVFP4_BLOCK_16, out, in) +
                        (double)batch * out * 2.0;
             },
             [](const OpTestParams &params) {
@@ -2601,7 +2601,7 @@ namespace {
             }};
         result.runReference = [](const OpTestParams &params, const std::string&) {
             if (params.GetInt("performance_only") != 0) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             }
@@ -2627,13 +2627,13 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 if (params.GetString("weight_type") == "int4_w4a8") {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                     int batch = params.GetInt("batch");
                     int in = params.GetInt("in");
                     int out = params.GetInt("out");
                     if (batch <= 0 || in <= 0 || out <= 0 ||
-                        in % fastllm::COMPRESSED_W4A8_GROUP_SIZE != 0 ||
-                        out % fastllm::COMPRESSED_W4A8_GROUP_SIZE != 0) {
+                        in % weaveinfer::COMPRESSED_W4A8_GROUP_SIZE != 0 ||
+                        out % weaveinfer::COMPRESSED_W4A8_GROUP_SIZE != 0) {
                         throw std::runtime_error(
                             "linear weight_type=int4_w4a8 requires positive "
                             "batch and 128-aligned in/out");
@@ -2650,11 +2650,11 @@ namespace {
 #endif
                 }
                 int batch = params.GetInt("batch"), in = params.GetInt("in"), out = params.GetInt("out");
-                fastllm::Data input = MakeTensor({batch, in}, 0.2f);
-                fastllm::Data weight;
+                weaveinfer::Data input = MakeTensor({batch, in}, 0.2f);
+                weaveinfer::Data weight;
                 InitLinearWeight(params, out, in, weight);
-                fastllm::Data bias = MakeRampTensor({out}, -0.1f);
-                fastllm::Data output;
+                weaveinfer::Data bias = MakeRampTensor({out}, -0.1f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Linear", {{"input", &input}, {"weight", &weight}, {"bias", &bias}, {"output", &output}},
                                       {}, {});
             },
@@ -2664,11 +2664,11 @@ namespace {
                     if (device == "cpu") {
                         return fixture.CpuReference();
                     }
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                     ScopedFirstDevice guard(device);
-                    fastllm::Data input, weight, bias, output;
+                    weaveinfer::Data input, weight, bias, output;
                     fixture.InitDeviceData(input, weight, bias, output);
-                    fastllm::Linear(input, weight, bias, output);
+                    weaveinfer::Linear(input, weight, bias, output);
                     return ConvertToFloat32Data(output);
 #else
                     throw std::runtime_error(
@@ -2676,26 +2676,26 @@ namespace {
 #endif
                 }
                 int batch = params.GetInt("batch"), in = params.GetInt("in"), out = params.GetInt("out");
-                fastllm::Data input = MakeTensor({batch, in}, 0.2f);
-                fastllm::Data weight;
+                weaveinfer::Data input = MakeTensor({batch, in}, 0.2f);
+                weaveinfer::Data weight;
                 InitLinearWeight(params, out, in, weight);
-                fastllm::Data bias = MakeRampTensor({out}, -0.1f);
-                fastllm::Data output;
+                weaveinfer::Data bias = MakeRampTensor({out}, -0.1f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Linear(input, weight, bias, output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Linear(input, weight, bias, output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params, const std::string &device)
                 -> std::function<void()> {
                 if (params.GetString("weight_type") == "int4_w4a8") {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                     auto fixture =
                         std::make_shared<LinearW4A8Fixture>(params);
-                    auto input = std::make_shared<fastllm::Data>();
-                    auto weight = std::make_shared<fastllm::Data>();
-                    auto bias = std::make_shared<fastllm::Data>();
-                    auto output = std::make_shared<fastllm::Data>();
+                    auto input = std::make_shared<weaveinfer::Data>();
+                    auto weight = std::make_shared<weaveinfer::Data>();
+                    auto bias = std::make_shared<weaveinfer::Data>();
+                    auto output = std::make_shared<weaveinfer::Data>();
                     {
                         ScopedFirstDevice guard(device);
                         fixture->InitDeviceData(
@@ -2703,7 +2703,7 @@ namespace {
                     }
                     return [device, input, weight, bias, output]() {
                         ScopedFirstDevice guard(device);
-                        fastllm::Linear(*input, *weight, *bias, *output);
+                        weaveinfer::Linear(*input, *weight, *bias, *output);
                     };
 #else
                     throw std::runtime_error(
@@ -2711,21 +2711,21 @@ namespace {
 #endif
                 }
                 int batch = params.GetInt("batch"), in = params.GetInt("in"), out = params.GetInt("out");
-                auto input = std::make_shared<fastllm::Data>(MakeTensor({batch, in}, 0.2f));
-                auto weight = std::make_shared<fastllm::Data>();
+                auto input = std::make_shared<weaveinfer::Data>(MakeTensor({batch, in}, 0.2f));
+                auto weight = std::make_shared<weaveinfer::Data>();
                 InitLinearWeight(params, out, in, *weight);
-                auto bias = std::make_shared<fastllm::Data>(MakeRampTensor({out}, -0.1f));
-                auto output = std::make_shared<fastllm::Data>();
+                auto bias = std::make_shared<weaveinfer::Data>(MakeRampTensor({out}, -0.1f));
+                auto output = std::make_shared<weaveinfer::Data>();
                 return [device, input, weight, bias, output]() {
                     ScopedFirstDevice guard(device);
-                    fastllm::Linear(*input, *weight, *bias, *output);
+                    weaveinfer::Linear(*input, *weight, *bias, *output);
                 };
             },
             [](const OpTestParams &params) {
                 int batch = params.GetInt("batch"), in = params.GetInt("in"), out = params.GetInt("out");
                 double weightBytes = FloatBytes({out, in});
                 if (params.GetString("weight_type") == "int4_w4a8") {
-                    int groups = in / fastllm::COMPRESSED_W4A8_GROUP_SIZE;
+                    int groups = in / weaveinfer::COMPRESSED_W4A8_GROUP_SIZE;
                     return (double)batch * in * 2.0 +
                            (double)out * in * 0.5 +
                            (double)out * groups * 2.0 +
@@ -2733,8 +2733,8 @@ namespace {
                            (double)batch * out * 2.0;
                 }
                 if (params.GetString("weight_type") == "int4group32") {
-                    weightBytes = (double)fastllm::GetDataBytes(
-                        fastllm::DataType::INT4_GROUP32, out, in);
+                    weightBytes = (double)weaveinfer::GetDataBytes(
+                        weaveinfer::DataType::INT4_GROUP32, out, in);
                 }
                 return FloatBytes({batch, in}) + weightBytes +
                        FloatBytes({out}) + FloatBytes({batch, out});
@@ -2761,7 +2761,7 @@ namespace {
             [](const OpTestParams &params, const std::string &device) {
                 W4A8ActivationQuantFixture fixture(params);
                 (void)fixture;
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 if (device.rfind("cuda:", 0) != 0) {
                     return false;
                 }
@@ -2777,7 +2777,7 @@ namespace {
                 if (device == "cpu") {
                     return fixture.CpuReference();
                 }
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 ScopedFirstDevice guard(device);
                 return fixture.CudaResult();
 #else
@@ -2787,7 +2787,7 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device)
                 -> std::function<void()> {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 ScopedFirstDevice guard(device);
                 W4A8ActivationQuantFixture fixture(params);
                 auto state =
@@ -2832,7 +2832,7 @@ namespace {
             [](const OpTestParams &params, const std::string &device) {
                 MergeMoeW4A8Fixture fixture(params);
                 (void)fixture;
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 if (device.rfind("cuda:", 0) != 0) {
                     return false;
                 }
@@ -2849,7 +2849,7 @@ namespace {
                 if (device == "cpu") {
                     return fixture->CpuReference();
                 }
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 ScopedFirstDevice guard(device);
                 MergeMoeW4A8BenchmarkState state(fixture);
                 state.Run();
@@ -2861,7 +2861,7 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device)
                 -> std::function<void()> {
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
                 ScopedFirstDevice guard(device);
                 auto fixture =
                     std::make_shared<MergeMoeW4A8Fixture>(params);
@@ -2897,7 +2897,7 @@ namespace {
                 return batch * topk * 6.0 * hidden * inter;
             }
         };
-#if defined(USE_CUDA) && defined(FASTLLM_ENABLE_CUTLASS_W4A8)
+#if defined(USE_CUDA) && defined(WEAVEINFER_ENABLE_CUTLASS_W4A8)
         result.runReference = [](
                 const OpTestParams &params, const std::string &device) {
             ScopedFirstDevice guard(device);
@@ -2918,16 +2918,16 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Silu", {{"input", &input}, {"output", &output}}, {}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.4f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Silu(input, output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Silu(input, output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -2950,17 +2950,17 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.1f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.1f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "SoftMax", {{"input", &input}, {"output", &output}},
                                       {}, {{"axis", params.GetInt("axis")}});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.1f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.1f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Softmax(input, output, params.GetInt("axis"));
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Softmax(input, output, params.GetInt("axis"));
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -2982,16 +2982,16 @@ namespace {
                 return params;
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.5f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.5f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "GeluNew", {{"input", &input}, {"output", &output}}, {}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
-                fastllm::Data input = MakeTensor(params.GetInts("dims"), 0.5f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor(params.GetInts("dims"), 0.5f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::GeluNew(input, output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::GeluNew(input, output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -3015,17 +3015,17 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden * 2}, 0.7f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden * 2}, 0.7f);
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Swiglu", {{"input", &input}, {"output", &output}}, {}, {});
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), hidden = params.GetInt("hidden");
-                fastllm::Data input = MakeTensor({batch, hidden * 2}, 0.7f);
-                fastllm::Data output;
+                weaveinfer::Data input = MakeTensor({batch, hidden * 2}, 0.7f);
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Swiglu(input, output);
-                output.ToDevice(fastllm::DataDevice::CPU);
+                weaveinfer::Swiglu(input, output);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -3053,26 +3053,26 @@ namespace {
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), seq = params.GetInt("seq"), dim = params.GetInt("dim");
-                fastllm::Data q = MakeTensor({batch, seq, dim}, 0.1f);
-                fastllm::Data k = MakeTensor({batch, seq, dim}, 0.5f);
-                fastllm::Data v = MakeTensor({batch, seq, dim}, 0.9f);
-                fastllm::Data mask;
-                fastllm::Data output;
+                weaveinfer::Data q = MakeTensor({batch, seq, dim}, 0.1f);
+                weaveinfer::Data k = MakeTensor({batch, seq, dim}, 0.5f);
+                weaveinfer::Data v = MakeTensor({batch, seq, dim}, 0.9f);
+                weaveinfer::Data mask;
+                weaveinfer::Data output;
                 return CanRunOnDevice(device, "Attention", {{"q", &q}, {"k", &k}, {"v", &v}, {"mask", &mask}, {"output", &output}},
                                       {{"scale", 1.0f / std::sqrt((float) dim)}},
                                       {{"group", params.GetInt("group")}, {"maskType", params.GetInt("attention_type") == 2 ? 2 : 0}});
             },
             [](const OpTestParams &params, const std::string &device) {
                 int batch = params.GetInt("batch"), seq = params.GetInt("seq"), dim = params.GetInt("dim");
-                fastllm::Data q = MakeTensor({batch, seq, dim}, 0.1f);
-                fastllm::Data k = MakeTensor({batch, seq, dim}, 0.5f);
-                fastllm::Data v = MakeTensor({batch, seq, dim}, 0.9f);
-                fastllm::Data mask;
-                fastllm::Data output;
+                weaveinfer::Data q = MakeTensor({batch, seq, dim}, 0.1f);
+                weaveinfer::Data k = MakeTensor({batch, seq, dim}, 0.5f);
+                weaveinfer::Data v = MakeTensor({batch, seq, dim}, 0.9f);
+                weaveinfer::Data mask;
+                weaveinfer::Data output;
                 ScopedFirstDevice guard(device);
-                fastllm::Attention(q, k, v, mask, output, params.GetInt("group"),
+                weaveinfer::Attention(q, k, v, mask, output, params.GetInt("group"),
                                    1.0f / std::sqrt((float) dim), params.GetInt("attention_type"));
-                output.ToDevice(fastllm::DataDevice::CPU);
+                output.ToDevice(weaveinfer::DataDevice::CPU);
                 return output;
             },
             [](const OpTestParams &params) {
@@ -3092,22 +3092,22 @@ namespace {
         int in = 4096;
         int out = 4096;
         int block = 128;
-        fastllm::Data input, weight, bias, output;
+        weaveinfer::Data input, weight, bias, output;
 
-        static void InitPackedWeight(fastllm::Data &weight, int out, int in, int block, float seed) {
+        static void InitPackedWeight(weaveinfer::Data &weight, int out, int in, int block, float seed) {
             if (block != 128 || (in % block) != 0) {
                 throw std::runtime_error("linear_fp8_block128 requires block=128 and input features aligned to 128");
             }
-            weight.dataType = fastllm::DataType::FP8_E4M3_BLOCK_128;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3_BLOCK_128;
             weight.UpdateUnitSize();
             weight.Resize({out, in});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = block;
             weight.blockM = block;
             weight.Allocate(false);
 
             uint8_t *ptr = reinterpret_cast<uint8_t*>(weight.cpuData);
-            size_t perRow = fastllm::GetDataBytes(fastllm::DataType::FP8_E4M3_BLOCK_128, 1, in);
+            size_t perRow = weaveinfer::GetDataBytes(weaveinfer::DataType::FP8_E4M3_BLOCK_128, 1, in);
             int blocks = (in + block - 1) / block;
             for (int r = 0; r < out; r++) {
                 uint8_t *row = ptr + (size_t)r * perRow;
@@ -3123,14 +3123,14 @@ namespace {
             }
         }
 
-        static void InitSeparateScaleWeight(fastllm::Data &weight, int out, int in, int block, float seed) {
+        static void InitSeparateScaleWeight(weaveinfer::Data &weight, int out, int in, int block, float seed) {
             if (block != 128 || (in % block) != 0 || (out % block) != 0) {
                 throw std::runtime_error("linear_fp8_block128 separate layout requires in/out aligned to 128");
             }
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.UpdateUnitSize();
             weight.Resize({out, in});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = block;
             weight.blockM = block;
             weight.Allocate(false);
@@ -3152,15 +3152,15 @@ namespace {
         }
 
         static void InitPerChannelWeight(
-                fastllm::Data &weight, int out, int in, float seed) {
+                weaveinfer::Data &weight, int out, int in, float seed) {
             if ((in % 16) != 0 || (out % 4) != 0) {
                 throw std::runtime_error(
                     "linear_fp8 per-channel layout requires in aligned to 16 and out aligned to 4");
             }
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.UpdateUnitSize();
             weight.Resize({out, in});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = 1;
             weight.blockM = in;
             weight.perChannelAxis = 0;
@@ -3177,7 +3177,7 @@ namespace {
             }
         }
 
-        static void MakeBlockyInput(fastllm::Data &input, int batch, int in, int block) {
+        static void MakeBlockyInput(weaveinfer::Data &input, int batch, int in, int block) {
             float *ptr = reinterpret_cast<float*>(input.cpuData);
             int groups = (in + block - 1) / block;
             for (int r = 0; r < batch; r++) {
@@ -3199,20 +3199,20 @@ namespace {
             block = params.GetInt("block");
             FastllmCudaSetDevice(0);
 
-            fastllm::Data fp32Input = MakeTensor({batch, in}, 0.23f, 0.02f);
+            weaveinfer::Data fp32Input = MakeTensor({batch, in}, 0.23f, 0.02f);
             if (params.GetString("input_pattern") == "blocky") {
                 MakeBlockyInput(fp32Input, batch, in, block);
             }
             input.CopyFrom(fp32Input);
             std::string inputType = params.GetString("input_type");
             if (inputType == "fp16") {
-                fastllm::ToDataType(input, fastllm::DataType::FLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::FLOAT16);
             } else if (inputType == "bf16") {
-                fastllm::ToDataType(input, fastllm::DataType::BFLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::BFLOAT16);
             } else {
                 throw std::runtime_error("input_type must be fp16 or bf16");
             }
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
 
             std::string weightLayout = params.GetString("weight_layout");
             if (weightLayout == "packed") {
@@ -3220,31 +3220,31 @@ namespace {
             } else if (weightLayout == "separate") {
                 InitSeparateScaleWeight(weight, out, in, block, 0.7f);
                 weight.linearQuantScheme =
-                    fastllm::LinearQuantScheme::FP8_W8A8_BLOCK128;
+                    weaveinfer::LinearQuantScheme::FP8_W8A8_BLOCK128;
             } else if (weightLayout == "perchannel") {
                 InitPerChannelWeight(weight, out, in, 0.7f);
-                weight.linearQuantScheme = fastllm::LinearQuantScheme::FP8_W8A8;
+                weight.linearQuantScheme = weaveinfer::LinearQuantScheme::FP8_W8A8;
             } else if (weightLayout == "tensorwise") {
                 InitPerChannelWeight(weight, out, in, 0.7f);
                 weight.scales.assign(1, 0.0075f);
                 weight.perChannelAxis = -1;
-                weight.linearQuantScheme = fastllm::LinearQuantScheme::FP8_W8A8;
+                weight.linearQuantScheme = weaveinfer::LinearQuantScheme::FP8_W8A8;
             } else {
                 throw std::runtime_error(
                     "weight_layout must be packed, separate, perchannel or tensorwise");
             }
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
 
             if (params.GetInt("has_bias") != 0) {
-                fastllm::Data fp32Bias = MakeRampTensor({out}, -0.1f);
+                weaveinfer::Data fp32Bias = MakeRampTensor({out}, -0.1f);
                 bias.CopyFrom(fp32Bias);
-                bias.ToDevice(fastllm::DataDevice::CUDA);
+                bias.ToDevice(weaveinfer::DataDevice::CUDA);
             }
             output.dataType = input.dataType;
             output.UpdateUnitSize();
             output.Resize({batch, out});
             output.Allocate(false);
-            output.ToDevice(fastllm::DataDevice::CUDA, false);
+            output.ToDevice(weaveinfer::DataDevice::CUDA, false);
             ForceDeviceSync();
 #else
             (void)params;
@@ -3253,22 +3253,22 @@ namespace {
         }
 
         void Run() {
-            fastllm::Linear(input, weight, bias, output);
+            weaveinfer::Linear(input, weight, bias, output);
         }
 
         void ConvertWeightToMarlin() {
 #ifdef USE_CUDA
-            fastllm::Data fp32Warmup = MakeTensor({2, in}, 0.31f, 0.02f);
-            fastllm::Data warmupInput;
+            weaveinfer::Data fp32Warmup = MakeTensor({2, in}, 0.31f, 0.02f);
+            weaveinfer::Data warmupInput;
             warmupInput.CopyFrom(fp32Warmup);
-            fastllm::ToDataType(warmupInput, fastllm::DataType::FLOAT16);
-            warmupInput.ToDevice(fastllm::DataDevice::CUDA);
-            fastllm::Data warmupOutput;
-            warmupOutput.dataType = fastllm::DataType::FLOAT16;
+            weaveinfer::ToDataType(warmupInput, weaveinfer::DataType::FLOAT16);
+            warmupInput.ToDevice(weaveinfer::DataDevice::CUDA);
+            weaveinfer::Data warmupOutput;
+            warmupOutput.dataType = weaveinfer::DataType::FLOAT16;
             warmupOutput.UpdateUnitSize();
             warmupOutput.Resize({2, out});
             warmupOutput.Allocate(false);
-            warmupOutput.ToDevice(fastllm::DataDevice::CUDA, false);
+            warmupOutput.ToDevice(weaveinfer::DataDevice::CUDA, false);
             FastllmCudaSetNcclForceSync(true);
             bool ok = FastllmCudaHalfMatMulFloatFP8E4M3(
                 warmupInput, weight, bias, warmupOutput, 2, in, out);
@@ -3280,13 +3280,13 @@ namespace {
         }
     };
 
-    static fastllm::Data MakeCudaOutputLike(fastllm::DataType dataType, int batch, int out) {
-        fastllm::Data output;
+    static weaveinfer::Data MakeCudaOutputLike(weaveinfer::DataType dataType, int batch, int out) {
+        weaveinfer::Data output;
         output.dataType = dataType;
         output.UpdateUnitSize();
         output.Resize({batch, out});
         output.Allocate(false);
-        output.ToDevice(fastllm::DataDevice::CUDA, false);
+        output.ToDevice(weaveinfer::DataDevice::CUDA, false);
         return output;
     }
 
@@ -3377,14 +3377,14 @@ namespace {
         auto state = std::make_shared<LinearFp8Block128BenchState>();
         state->Init(params);
 
-        fastllm::Data ref = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
-        fastllm::Data cutlass = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data ref = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data cutlass = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
 
         bool ok = false;
-        if (state->input.dataType == fastllm::DataType::FLOAT16) {
+        if (state->input.dataType == weaveinfer::DataType::FLOAT16) {
             ok = FastllmCudaHalfMatMulFloatFP8E4M3(state->input, state->weight, state->bias,
                                                    ref, state->batch, state->in, state->out);
-        } else if (state->input.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (state->input.dataType == weaveinfer::DataType::BFLOAT16) {
             ok = FastllmCudaBFloat16MatMulFP8E4M3(state->input, state->weight, state->bias,
                                                   ref, state->batch, state->in, state->out);
         } else {
@@ -3397,11 +3397,11 @@ namespace {
 
         // 被测结果走正式Linear入口；权重在Init阶段已经声明为Block128
         // W8A8，严格模式下目标CUTLASS后端未接管会直接失败。
-        fastllm::Linear(state->input, state->weight, state->bias, cutlass);
+        weaveinfer::Linear(state->input, state->weight, state->bias, cutlass);
         ForceDeviceSync();
 
-        fastllm::Data ref32 = ConvertToFloat32Data(ref);
-        fastllm::Data cutlass32 = ConvertToFloat32Data(cutlass);
+        weaveinfer::Data ref32 = ConvertToFloat32Data(ref);
+        weaveinfer::Data cutlass32 = ConvertToFloat32Data(cutlass);
         std::vector<float> refVec = ToFloatVector(ref32);
         std::vector<float> cutlassVec = ToFloatVector(cutlass32);
         PrintLinearFp8CheckStats(refVec, cutlassVec, state->batch, state->out);
@@ -3413,8 +3413,8 @@ namespace {
         }
 
         if (params.GetInt("print") != 0) {
-            fastllm::Data input32 = ConvertToFloat32Data(state->input);
-            fastllm::Data scales(fastllm::DataType::FLOAT32,
+            weaveinfer::Data input32 = ConvertToFloat32Data(state->input);
+            weaveinfer::Data scales(weaveinfer::DataType::FLOAT32,
                                   {state->out / state->block, state->in / state->block},
                                   state->weight.scales);
             input32.Print("linear_fp8_check.input.float32");
@@ -3432,8 +3432,8 @@ namespace {
         }
         auto state = std::make_shared<LinearFp8Block128BenchState>();
         state->Init(params);
-        fastllm::Data reference = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
-        fastllm::Data actual = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data reference = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data actual = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
         // 旧参考kernel只实现per-channel scale。tensorwise case仅在参考
         // 计算期间把同一个标量广播成N份；正式Linear调用前恢复单元素，
         // 确保被测CUTLASS路径真正执行标量广播分支。
@@ -3442,7 +3442,7 @@ namespace {
         if (tensorwise) {
             state->weight.scales.assign(state->out, tensorScale);
         }
-        bool ok = state->input.dataType == fastllm::DataType::FLOAT16
+        bool ok = state->input.dataType == weaveinfer::DataType::FLOAT16
             ? FastllmCudaHalfMatMulFloatFP8E4M3(state->input, state->weight, state->bias,
                                                 reference, state->batch, state->in, state->out)
             : FastllmCudaBFloat16MatMulFP8E4M3(state->input, state->weight, state->bias,
@@ -3453,11 +3453,11 @@ namespace {
         if (!ok) throw std::runtime_error("standard FP8 reference failed");
         // 正确性case走正式Linear入口；严格模式保证该标准FP8权重必须由
         // Dense FP8 W8A8 CUTLASS完成，避免测试绕过生产后端选择和缓存流程。
-        fastllm::Linear(
+        weaveinfer::Linear(
             state->input, state->weight, state->bias, actual);
         ForceDeviceSync();
-        fastllm::Data reference32 = ConvertToFloat32Data(reference);
-        fastllm::Data actual32 = ConvertToFloat32Data(actual);
+        weaveinfer::Data reference32 = ConvertToFloat32Data(reference);
+        weaveinfer::Data actual32 = ConvertToFloat32Data(actual);
         PrintLinearFp8CheckStats(
             ToFloatVector(reference32), ToFloatVector(actual32),
             state->batch, state->out);
@@ -3473,16 +3473,16 @@ namespace {
             if (existed) setenv(name, value.c_str(), 1);
             else unsetenv(name);
         };
-        const char *enabledValue = std::getenv("FASTLLM_CUDA_W8A8");
-        const char *strictValue = std::getenv("FASTLLM_CUDA_W8A8_STRICT");
+        const char *enabledValue = std::getenv("WEAVEINFER_CUDA_W8A8");
+        const char *strictValue = std::getenv("WEAVEINFER_CUDA_W8A8_STRICT");
         const bool enabledExisted = enabledValue != nullptr;
         const bool strictExisted = strictValue != nullptr;
         const std::string oldEnabled = enabledValue == nullptr ? "" : enabledValue;
         const std::string oldStrict = strictValue == nullptr ? "" : strictValue;
 
         try {
-            setenv("FASTLLM_CUDA_W8A8", "1", 1);
-            setenv("FASTLLM_CUDA_W8A8_STRICT", "1", 1);
+            setenv("WEAVEINFER_CUDA_W8A8", "1", 1);
+            setenv("WEAVEINFER_CUDA_W8A8_STRICT", "1", 1);
             auto fixed = std::make_shared<LinearFp8Block128BenchState>();
             fixed->Init(params);
             bool ok = FastllmCudaCutlassLinearFp8W8A8(
@@ -3492,7 +3492,7 @@ namespace {
 
             // 后端固定为CUTLASS后，运行期开关变化不能令同一权重静默改走
             // Legacy；第二次调用仍必须由已经固定的CUTLASS完成。
-            setenv("FASTLLM_CUDA_W8A8", "0", 1);
+            setenv("WEAVEINFER_CUDA_W8A8", "0", 1);
             ok = FastllmCudaCutlassLinearFp8W8A8(
                 fixed->input, fixed->weight, fixed->bias, fixed->output,
                 fixed->batch, fixed->in, fixed->out);
@@ -3500,7 +3500,7 @@ namespace {
 
             // 新权重在开关关闭时只能固定为Rejected。关闭strict以便直接
             // 观察false返回；后续主流程会据此选择既有Legacy后端。
-            unsetenv("FASTLLM_CUDA_W8A8_STRICT");
+            unsetenv("WEAVEINFER_CUDA_W8A8_STRICT");
             auto rejected = std::make_shared<LinearFp8Block128BenchState>();
             rejected->Init(params);
             ok = FastllmCudaCutlassLinearFp8W8A8(
@@ -3508,21 +3508,21 @@ namespace {
                 rejected->output, rejected->batch, rejected->in, rejected->out);
             if (ok) throw std::runtime_error("disabled W8A8 backend was not rejected");
         } catch (...) {
-            restoreEnv("FASTLLM_CUDA_W8A8", oldEnabled, enabledExisted);
-            restoreEnv("FASTLLM_CUDA_W8A8_STRICT", oldStrict, strictExisted);
+            restoreEnv("WEAVEINFER_CUDA_W8A8", oldEnabled, enabledExisted);
+            restoreEnv("WEAVEINFER_CUDA_W8A8_STRICT", oldStrict, strictExisted);
             throw;
         }
-        restoreEnv("FASTLLM_CUDA_W8A8", oldEnabled, enabledExisted);
-        restoreEnv("FASTLLM_CUDA_W8A8_STRICT", oldStrict, strictExisted);
+        restoreEnv("WEAVEINFER_CUDA_W8A8", oldEnabled, enabledExisted);
+        restoreEnv("WEAVEINFER_CUDA_W8A8_STRICT", oldStrict, strictExisted);
         std::cout << "Dense FP8 W8A8 fixed backend lifecycle: PASS\n";
     }
 
     static void CheckLinearFp8W8A8FirstFailureRejectedCuda(
             const OpTestParams &params) {
-        const char *enabledValue = std::getenv("FASTLLM_CUDA_W8A8");
-        const char *strictValue = std::getenv("FASTLLM_CUDA_W8A8_STRICT");
+        const char *enabledValue = std::getenv("WEAVEINFER_CUDA_W8A8");
+        const char *strictValue = std::getenv("WEAVEINFER_CUDA_W8A8_STRICT");
         const char *failureValue = std::getenv(
-            "FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            "WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
         const std::optional<std::string> oldEnabled = enabledValue == nullptr
             ? std::nullopt : std::optional<std::string>(enabledValue);
         const std::optional<std::string> oldStrict = strictValue == nullptr
@@ -3536,9 +3536,9 @@ namespace {
         };
 
         try {
-            setenv("FASTLLM_CUDA_W8A8", "1", 1);
-            unsetenv("FASTLLM_CUDA_W8A8_STRICT");
-            setenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
+            setenv("WEAVEINFER_CUDA_W8A8", "1", 1);
+            unsetenv("WEAVEINFER_CUDA_W8A8_STRICT");
+            setenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
             LinearFp8Block128BenchState state;
             state.Init(params);
             bool ok = FastllmCudaCutlassLinearFp8W8A8(
@@ -3552,7 +3552,7 @@ namespace {
             }
 
             // 清除故障后同一权重仍必须保持Rejected，不能重新探测CUTLASS。
-            unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
             ok = FastllmCudaCutlassLinearFp8W8A8(
                 state.input, state.weight, state.bias, state.output,
                 state.batch, state.in, state.out);
@@ -3561,34 +3561,34 @@ namespace {
                     "Rejected W8A8 weight unexpectedly retried CUTLASS");
             }
         } catch (...) {
-            restore("FASTLLM_CUDA_W8A8", oldEnabled);
-            restore("FASTLLM_CUDA_W8A8_STRICT", oldStrict);
-            restore("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
+            restore("WEAVEINFER_CUDA_W8A8", oldEnabled);
+            restore("WEAVEINFER_CUDA_W8A8_STRICT", oldStrict);
+            restore("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
             throw;
         }
-        restore("FASTLLM_CUDA_W8A8", oldEnabled);
-        restore("FASTLLM_CUDA_W8A8_STRICT", oldStrict);
-        restore("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
+        restore("WEAVEINFER_CUDA_W8A8", oldEnabled);
+        restore("WEAVEINFER_CUDA_W8A8_STRICT", oldStrict);
+        restore("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
         std::cout << "Dense FP8 W8A8 first GEMM failure -> Rejected: PASS\n";
     }
 
     static void CheckLinearFp8W8A8FixedFailureThrowsCuda(
             const OpTestParams &params) {
         const char *failureValue = std::getenv(
-            "FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            "WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
         const std::optional<std::string> oldFailure = failureValue == nullptr
             ? std::nullopt : std::optional<std::string>(failureValue);
         auto restoreFailure = [&]() {
             if (oldFailure.has_value()) {
-                setenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE",
+                setenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE",
                        oldFailure->c_str(), 1);
             } else {
-                unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+                unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
             }
         };
 
         try {
-            unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
             LinearFp8Block128BenchState state;
             state.Init(params);
             bool ok = FastllmCudaCutlassLinearFp8W8A8(
@@ -3600,7 +3600,7 @@ namespace {
                 throw std::runtime_error("W8A8 backend was not fixed to CUTLASS");
             }
 
-            setenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
+            setenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
             bool threw = false;
             try {
                 FastllmCudaCutlassLinearFp8W8A8(
@@ -3617,7 +3617,7 @@ namespace {
             }
 
             // 故障消失后仍使用原来固定的CUTLASS，不允许中途切到Legacy。
-            unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
             if (!FastllmCudaCutlassLinearFp8W8A8(
                     state.input, state.weight, state.bias, state.output,
                     state.batch, state.in, state.out)) {
@@ -3642,7 +3642,7 @@ namespace {
                 holder->batch, holder->in, holder->out)) {
             throw std::runtime_error("W8A8 destructor test selection failed");
         }
-        const fastllm::Data *oldAddress = &holder->weight;
+        const weaveinfer::Data *oldAddress = &holder->weight;
         if (FastllmCudaGetFp8W8A8BackendState(
                 holder->weight, FastllmCudaGetDevice()) !=
                 FastllmCudaFp8W8A8BackendState::Cutlass) {
@@ -3677,16 +3677,16 @@ namespace {
             throw std::runtime_error("W8A8 GPU0 backend selection failed");
         }
         ForceDeviceSync();
-        fastllm::Data gpu0 = ConvertToFloat32Data(state.output);
+        weaveinfer::Data gpu0 = ConvertToFloat32Data(state.output);
 
         // Data::ToDevice必须先销毁GPU0的scale/bias cache和后端状态，再从
         // Data::scales主机源在GPU1创建新cache，不能沿用extraCudaData地址。
-        state.input.ToDevice(fastllm::DataDevice::CUDA, {1});
-        state.weight.ToDevice(fastllm::DataDevice::CUDA, {1});
+        state.input.ToDevice(weaveinfer::DataDevice::CUDA, {1});
+        state.weight.ToDevice(weaveinfer::DataDevice::CUDA, {1});
         if (!state.bias.dims.empty()) {
-            state.bias.ToDevice(fastllm::DataDevice::CUDA, {1});
+            state.bias.ToDevice(weaveinfer::DataDevice::CUDA, {1});
         }
-        state.output.ToDevice(fastllm::DataDevice::CUDA, {1}, false);
+        state.output.ToDevice(weaveinfer::DataDevice::CUDA, {1}, false);
         FastllmCudaSetDevice(1);
         if (FastllmCudaGetFp8W8A8BackendState(state.weight, 0) !=
                 FastllmCudaFp8W8A8BackendState::Uninitialized ||
@@ -3700,7 +3700,7 @@ namespace {
             throw std::runtime_error("W8A8 GPU1 backend selection failed");
         }
         ForceDeviceSync();
-        fastllm::Data gpu1 = ConvertToFloat32Data(state.output);
+        weaveinfer::Data gpu1 = ConvertToFloat32Data(state.output);
         ComparisonStats stats = CompareData(gpu0, gpu1, 0.02f, 0.02f);
         if (!stats.passed) {
             throw std::runtime_error("W8A8 GPU migration output mismatch");
@@ -3711,10 +3711,10 @@ namespace {
 
     static void CheckLinearFp8Block128LifecycleCuda(
             const OpTestParams &params, int mode) {
-        const char *enabledValue = std::getenv("FASTLLM_CUDA_W8A8");
-        const char *strictValue = std::getenv("FASTLLM_CUDA_W8A8_STRICT");
+        const char *enabledValue = std::getenv("WEAVEINFER_CUDA_W8A8");
+        const char *strictValue = std::getenv("WEAVEINFER_CUDA_W8A8_STRICT");
         const char *failureValue = std::getenv(
-            "FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            "WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
         const std::optional<std::string> oldEnabled = enabledValue == nullptr
             ? std::nullopt : std::optional<std::string>(enabledValue);
         const std::optional<std::string> oldStrict = strictValue == nullptr
@@ -3727,17 +3727,17 @@ namespace {
             else unsetenv(name);
         };
         auto restoreAll = [&]() {
-            restore("FASTLLM_CUDA_W8A8", oldEnabled);
-            restore("FASTLLM_CUDA_W8A8_STRICT", oldStrict);
-            restore("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
+            restore("WEAVEINFER_CUDA_W8A8", oldEnabled);
+            restore("WEAVEINFER_CUDA_W8A8_STRICT", oldStrict);
+            restore("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", oldFailure);
         };
 
         try {
-            setenv("FASTLLM_CUDA_W8A8", "1", 1);
-            unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+            setenv("WEAVEINFER_CUDA_W8A8", "1", 1);
+            unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
 
             if (mode == 0) {
-                setenv("FASTLLM_CUDA_W8A8_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_W8A8_STRICT", "1", 1);
                 LinearFp8Block128BenchState state;
                 state.Init(params);
                 if (!FastllmCudaCutlassLinearFp8W8A8Block128(
@@ -3746,7 +3746,7 @@ namespace {
                     throw std::runtime_error(
                         "Block128 first backend selection failed");
                 }
-                setenv("FASTLLM_CUDA_W8A8", "0", 1);
+                setenv("WEAVEINFER_CUDA_W8A8", "0", 1);
                 if (!FastllmCudaCutlassLinearFp8W8A8Block128(
                         state.input, state.weight, state.bias, state.output,
                         state.batch, state.in, state.out)) {
@@ -3754,8 +3754,8 @@ namespace {
                         "fixed Block128 backend was not retained");
                 }
             } else if (mode == 1) {
-                unsetenv("FASTLLM_CUDA_W8A8_STRICT");
-                setenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
+                unsetenv("WEAVEINFER_CUDA_W8A8_STRICT");
+                setenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
                 LinearFp8Block128BenchState state;
                 state.Init(params);
                 bool ok = FastllmCudaCutlassLinearFp8W8A8Block128(
@@ -3767,7 +3767,7 @@ namespace {
                     throw std::runtime_error(
                         "Block128 first failure did not fix Rejected");
                 }
-                unsetenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
+                unsetenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE");
                 if (FastllmCudaCutlassLinearFp8W8A8Block128(
                         state.input, state.weight, state.bias, state.output,
                         state.batch, state.in, state.out)) {
@@ -3775,7 +3775,7 @@ namespace {
                         "Rejected Block128 weight retried CUTLASS");
                 }
             } else if (mode == 2) {
-                setenv("FASTLLM_CUDA_W8A8_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_W8A8_STRICT", "1", 1);
                 LinearFp8Block128BenchState state;
                 state.Init(params);
                 if (!FastllmCudaCutlassLinearFp8W8A8Block128(
@@ -3784,7 +3784,7 @@ namespace {
                     throw std::runtime_error(
                         "Block128 backend was not fixed to CUTLASS");
                 }
-                setenv("FASTLLM_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
+                setenv("WEAVEINFER_CUDA_W8A8_TEST_FORCE_GEMM_FAILURE", "1", 1);
                 bool threw = false;
                 try {
                     FastllmCudaCutlassLinearFp8W8A8Block128(
@@ -3810,7 +3810,7 @@ namespace {
                     throw std::runtime_error(
                         "Block128 destructor test selection failed");
                 }
-                const fastllm::Data *address = &holder->weight;
+                const weaveinfer::Data *address = &holder->weight;
                 holder.reset();
                 holder.emplace();
                 if (&holder->weight != address ||
@@ -3828,7 +3828,7 @@ namespace {
                     return;
                 }
 
-                setenv("FASTLLM_CUDA_W8A8_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_W8A8_STRICT", "1", 1);
                 LinearFp8Block128BenchState state;
                 state.Init(params);
 
@@ -3839,15 +3839,15 @@ namespace {
                         "Block128 GPU0 backend selection failed");
                 }
                 ForceDeviceSync();
-                fastllm::Data gpu0 = ConvertToFloat32Data(state.output);
+                weaveinfer::Data gpu0 = ConvertToFloat32Data(state.output);
 
-                state.input.ToDevice(fastllm::DataDevice::CUDA, {1});
-                state.weight.ToDevice(fastllm::DataDevice::CUDA, {1});
+                state.input.ToDevice(weaveinfer::DataDevice::CUDA, {1});
+                state.weight.ToDevice(weaveinfer::DataDevice::CUDA, {1});
                 if (!state.bias.dims.empty()) {
-                    state.bias.ToDevice(fastllm::DataDevice::CUDA, {1});
+                    state.bias.ToDevice(weaveinfer::DataDevice::CUDA, {1});
                 }
                 state.output.ToDevice(
-                    fastllm::DataDevice::CUDA, {1}, false);
+                    weaveinfer::DataDevice::CUDA, {1}, false);
                 FastllmCudaSetDevice(1);
 
                 if (FastllmCudaGetFp8W8A8Block128BackendState(
@@ -3867,7 +3867,7 @@ namespace {
                         "Block128 GPU1 backend selection failed");
                 }
                 ForceDeviceSync();
-                fastllm::Data gpu1 = ConvertToFloat32Data(state.output);
+                weaveinfer::Data gpu1 = ConvertToFloat32Data(state.output);
 
                 ComparisonStats stats = CompareData(gpu0, gpu1, 0.02f, 0.02f);
                 if (!stats.passed) {
@@ -3894,12 +3894,12 @@ namespace {
         }
         auto state = std::make_shared<LinearFp8Block128BenchState>();
         state->Init(params);
-        fastllm::Data reference = MakeCudaOutputLike(
+        weaveinfer::Data reference = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
-        fastllm::Data cutlass = MakeCudaOutputLike(
+        weaveinfer::Data cutlass = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
 
-        bool ok = state->input.dataType == fastllm::DataType::FLOAT16
+        bool ok = state->input.dataType == weaveinfer::DataType::FLOAT16
             ? FastllmCudaHalfMatMulFloatFP8E4M3(
                   state->input, state->weight, state->bias, reference,
                   state->batch, state->in, state->out)
@@ -3922,7 +3922,7 @@ namespace {
         std::vector<float> cutlassVec = ToFloatVector(ConvertToFloat32Data(cutlass));
         PrintLinearFp8CheckStats(
             refVec, cutlassVec, state->batch, state->out);
-        const float atol = state->input.dataType == fastllm::DataType::FLOAT16
+        const float atol = state->input.dataType == weaveinfer::DataType::FLOAT16
             ? 2.0e-3f : 8.0e-3f;
         CheckLinearFp8Near(refVec, cutlassVec, atol, 2.0e-3f,
                            "CUTLASS per-channel FP8 linear");
@@ -3950,9 +3950,9 @@ namespace {
         } restoreForceSync;
         FastllmCudaSetNcclForceSync(false);
 
-        fastllm::Data reference = MakeCudaOutputLike(
+        weaveinfer::Data reference = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
-        fastllm::Data single = MakeCudaOutputLike(
+        weaveinfer::Data single = MakeCudaOutputLike(
             state->input.dataType, 1, state->out);
         bool ok = FastllmCudaHalfMatMulFloatFP8E4M3(
             state->input, state->weight, state->bias, reference,
@@ -4004,18 +4004,18 @@ namespace {
             throw std::runtime_error("FP8 Marlin tail check requires batch > 8");
         }
 
-        fastllm::Data referenceWeight;
+        weaveinfer::Data referenceWeight;
         LinearFp8Block128BenchState::InitSeparateScaleWeight(
             referenceWeight, state->out, state->in, state->block, 0.7f);
-        referenceWeight.ToDevice(fastllm::DataDevice::CUDA);
+        referenceWeight.ToDevice(weaveinfer::DataDevice::CUDA);
 
-        fastllm::Data reference = MakeCudaOutputLike(
+        weaveinfer::Data reference = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
-        fastllm::Data actual = MakeCudaOutputLike(
+        weaveinfer::Data actual = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
-        fastllm::Data warmup = MakeCudaOutputLike(
+        weaveinfer::Data warmup = MakeCudaOutputLike(
             state->input.dataType, 2, state->out);
-        fastllm::Data actualSingle = MakeCudaOutputLike(
+        weaveinfer::Data actualSingle = MakeCudaOutputLike(
             state->input.dataType, 1, state->out);
 
         // A fresh weight with M > 8 stays on the legacy FP8 path and provides
@@ -4100,10 +4100,10 @@ namespace {
         if (arch != 120 && arch != 121) {
             throw std::runtime_error("FP8 layout safety check targets SM120/SM121");
         }
-        const char *marlinEnv = std::getenv("FASTLLM_CUDA_FP8_MARLIN");
+        const char *marlinEnv = std::getenv("WEAVEINFER_CUDA_FP8_MARLIN");
         if (marlinEnv != nullptr && marlinEnv[0] != '\0') {
             throw std::runtime_error(
-                "FP8 layout safety check requires FASTLLM_CUDA_FP8_MARLIN to be unset");
+                "FP8 layout safety check requires WEAVEINFER_CUDA_FP8_MARLIN to be unset");
         }
 
         auto state = std::make_shared<LinearFp8Block128BenchState>();
@@ -4119,7 +4119,7 @@ namespace {
             }
         } forceSync;
 
-        fastllm::Data warmup = MakeCudaOutputLike(
+        weaveinfer::Data warmup = MakeCudaOutputLike(
             state->input.dataType, 2, state->out);
         bool ok = FastllmCudaHalfMatMulFloatFP8E4M3(
             state->input, state->weight, state->bias, warmup,
@@ -4137,11 +4137,11 @@ namespace {
         // default policy. The fake non-null metadata is restored before Data
         // destruction and is never dereferenced by the expected reject path.
         struct ScopedFakeMarlinLayout {
-            fastllm::Data &weight;
+            weaveinfer::Data &weight;
             std::vector<void*> oldExtraCudaData;
             std::vector<void*> oldExtraCudaHalfData;
 
-            explicit ScopedFakeMarlinLayout(fastllm::Data &weight)
+            explicit ScopedFakeMarlinLayout(weaveinfer::Data &weight)
                 : weight(weight),
                   oldExtraCudaData(weight.extraCudaData),
                   oldExtraCudaHalfData(weight.extraCudaHalfData) {
@@ -4160,7 +4160,7 @@ namespace {
         if (!FastllmCudaHasFp8MarlinLayout(state->weight)) {
             throw std::runtime_error("FP8 layout safety test metadata setup failed");
         }
-        fastllm::Data cutlass = MakeCudaOutputLike(
+        weaveinfer::Data cutlass = MakeCudaOutputLike(
             state->input.dataType, state->batch, state->out);
         ok = FastllmCudaCutlassLinearFP8E4M3Block128(
             state->input, state->weight, state->bias, cutlass,
@@ -4179,26 +4179,26 @@ namespace {
         auto state = std::make_shared<LinearFp8Block128BenchState>();
         state->Init(params);
 
-        fastllm::Data gateupFp32 = MakeTensor({state->batch, state->in * 2}, 0.17f, 0.03f);
+        weaveinfer::Data gateupFp32 = MakeTensor({state->batch, state->in * 2}, 0.17f, 0.03f);
         if (params.GetString("input_pattern") == "blocky") {
             LinearFp8Block128BenchState::MakeBlockyInput(gateupFp32, state->batch, state->in * 2, state->block);
         }
-        fastllm::Data gateup;
+        weaveinfer::Data gateup;
         gateup.CopyFrom(gateupFp32);
-        if (state->input.dataType == fastllm::DataType::FLOAT16) {
-            fastllm::ToDataType(gateup, fastllm::DataType::FLOAT16);
-        } else if (state->input.dataType == fastllm::DataType::BFLOAT16) {
-            fastllm::ToDataType(gateup, fastllm::DataType::BFLOAT16);
+        if (state->input.dataType == weaveinfer::DataType::FLOAT16) {
+            weaveinfer::ToDataType(gateup, weaveinfer::DataType::FLOAT16);
+        } else if (state->input.dataType == weaveinfer::DataType::BFLOAT16) {
+            weaveinfer::ToDataType(gateup, weaveinfer::DataType::BFLOAT16);
         } else {
             throw std::runtime_error("linear_fp8_block128 swiglu check requires fp16 or bf16 input");
         }
-        gateup.ToDevice(fastllm::DataDevice::CUDA);
+        gateup.ToDevice(weaveinfer::DataDevice::CUDA);
 
-        fastllm::Data swiglu = MakeCudaOutputLike(state->input.dataType, state->batch, state->in);
-        fastllm::Data ref = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
-        fastllm::Data fused = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data swiglu = MakeCudaOutputLike(state->input.dataType, state->batch, state->in);
+        weaveinfer::Data ref = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
+        weaveinfer::Data fused = MakeCudaOutputLike(state->input.dataType, state->batch, state->out);
 
-        fastllm::Swiglu(gateup, swiglu);
+        weaveinfer::Swiglu(gateup, swiglu);
         ForceDeviceSync();
 
         bool ok = FastllmCudaCutlassLinearFP8E4M3Block128(
@@ -4215,8 +4215,8 @@ namespace {
         }
         ForceDeviceSync();
 
-        fastllm::Data ref32 = ConvertToFloat32Data(ref);
-        fastllm::Data fused32 = ConvertToFloat32Data(fused);
+        weaveinfer::Data ref32 = ConvertToFloat32Data(ref);
+        weaveinfer::Data fused32 = ConvertToFloat32Data(fused);
         std::vector<float> refVec = ToFloatVector(ref32);
         std::vector<float> fusedVec = ToFloatVector(fused32);
         PrintLinearFp8CheckStats(refVec, fusedVec, state->batch, state->out);
@@ -4230,8 +4230,8 @@ namespace {
         }
 
         if (params.GetInt("print") != 0) {
-            fastllm::Data gateup32 = ConvertToFloat32Data(gateup);
-            fastllm::Data swiglu32 = ConvertToFloat32Data(swiglu);
+            weaveinfer::Data gateup32 = ConvertToFloat32Data(gateup);
+            weaveinfer::Data swiglu32 = ConvertToFloat32Data(swiglu);
             gateup32.Print("linear_fp8_swiglu_check.gateup.float32");
             swiglu32.Print("linear_fp8_swiglu_check.swiglu.float32");
             ref32.Print("linear_fp8_swiglu_check.ref.float32");
@@ -4463,7 +4463,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -4527,7 +4527,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -4589,7 +4589,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -4600,8 +4600,8 @@ namespace {
                 int out = params.GetInt("out");
                 return (double)batch * in * 2.0 +
                        (double)batch * out * 2.0 +
-                       (double)fastllm::GetDataBytes(
-                           fastllm::DataType::FP8_E4M3_BLOCK_128, out, in) +
+                       (double)weaveinfer::GetDataBytes(
+                           weaveinfer::DataType::FP8_E4M3_BLOCK_128, out, in) +
                        (double)out * sizeof(float);
             },
             [](const OpTestParams &params) {
@@ -4615,7 +4615,7 @@ namespace {
     struct LinearInt8W8A8State {
         int batch, in, out, check;
         std::string activationScheme;
-        fastllm::Data input, weight, bias, output;
+        weaveinfer::Data input, weight, bias, output;
         void Init(const OpTestParams &params) {
 #ifdef USE_CUDA
             batch = params.GetInt("batch"); in = params.GetInt("in"); out = params.GetInt("out");
@@ -4624,16 +4624,16 @@ namespace {
             for (size_t i = 0; i < inputValues.size(); ++i) {
                 inputValues[i] = ((int)(i * 37 % 501) - 100) * 0.001f;
             }
-            fastllm::Data fp32(
-                fastllm::DataType::FLOAT32, {batch, in}, inputValues);
+            weaveinfer::Data fp32(
+                weaveinfer::DataType::FLOAT32, {batch, in}, inputValues);
             input.CopyFrom(fp32);
-            fastllm::ToDataType(input, params.GetString("input_type") == "fp16"
-                ? fastllm::DataType::FLOAT16 : fastllm::DataType::BFLOAT16);
-            input.ToDevice(fastllm::DataDevice::CUDA);
-            weight.dataType = fastllm::DataType::INT8_W8A8;
+            weaveinfer::ToDataType(input, params.GetString("input_type") == "fp16"
+                ? weaveinfer::DataType::FLOAT16 : weaveinfer::DataType::BFLOAT16);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
+            weight.dataType = weaveinfer::DataType::INT8_W8A8;
             weight.UpdateUnitSize(); weight.Resize({out, in}); weight.Allocate(false);
-            weight.weightType = fastllm::WeightType::LINEAR;
-            weight.linearQuantScheme = fastllm::LinearQuantScheme::INT8_W8A8;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
+            weight.linearQuantScheme = weaveinfer::LinearQuantScheme::INT8_W8A8;
             activationScheme = params.GetString("activation_scheme");
             if (activationScheme != "symmetric" &&
                 activationScheme != "symmetric_static" &&
@@ -4658,14 +4658,14 @@ namespace {
                 for (int col = 0; col < in; ++col)
                     q[(size_t)row * in + col] = (int8_t)(((row * 17 + col * 13) % 255) - 127);
             }
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
             if (params.GetInt("has_bias")) {
                 bias.CopyFrom(MakeRampTensor({out}, -0.1f));
-                bias.ToDevice(fastllm::DataDevice::CUDA);
+                bias.ToDevice(weaveinfer::DataDevice::CUDA);
             }
             output.dataType = input.dataType; output.UpdateUnitSize();
             output.Resize({batch, out}); output.Allocate(false);
-            output.ToDevice(fastllm::DataDevice::CUDA, false);
+            output.ToDevice(weaveinfer::DataDevice::CUDA, false);
 #else
             (void)params;
 #endif
@@ -4834,7 +4834,7 @@ namespace {
                 return false;
 #endif
             },
-            [](const OpTestParams&, const std::string&) { fastllm::Data x(fastllm::DataType::FLOAT32,{1}); x.Allocate(0.0f); return x; },
+            [](const OpTestParams&, const std::string&) { weaveinfer::Data x(weaveinfer::DataType::FLOAT32,{1}); x.Allocate(0.0f); return x; },
             BenchmarkLinearInt8W8A8,
             [](const OpTestParams &p) { return (double)p.GetInt("batch")*p.GetInt("in")*2 +
                 (double)p.GetInt("out")*p.GetInt("in") + (double)p.GetInt("batch")*p.GetInt("out")*2; },
@@ -4852,21 +4852,21 @@ namespace {
         std::string weightType = "fp8";
         std::string scaleLayout = "block128";
         float sharedScale = 0.0f;
-        fastllm::MoeGateType gateType = fastllm::MoeGateSwiglu;
-        fastllm::Data input, index, score, output;
-        fastllm::Data w1, w2, w3, curInput, curOutput;
-        fastllm::Data referenceW1, referenceOutput;
-        std::vector<std::unique_ptr<fastllm::Data>> ownedWeights;
-        std::vector<fastllm::Data*> weights;
-        std::vector<std::unique_ptr<fastllm::Data>> referenceOwnedWeights;
-        std::vector<fastllm::Data*> referenceWeights;
-        std::vector<fastllm::Data*> biass;
+        weaveinfer::MoeGateType gateType = weaveinfer::MoeGateSwiglu;
+        weaveinfer::Data input, index, score, output;
+        weaveinfer::Data w1, w2, w3, curInput, curOutput;
+        weaveinfer::Data referenceW1, referenceOutput;
+        std::vector<std::unique_ptr<weaveinfer::Data>> ownedWeights;
+        std::vector<weaveinfer::Data*> weights;
+        std::vector<std::unique_ptr<weaveinfer::Data>> referenceOwnedWeights;
+        std::vector<weaveinfer::Data*> referenceWeights;
+        std::vector<weaveinfer::Data*> biass;
 
-        static void InitFp8Weight(fastllm::Data &weight, int rows, int cols, int block, float seed) {
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+        static void InitFp8Weight(weaveinfer::Data &weight, int rows, int cols, int block, float seed) {
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.UpdateUnitSize();
             weight.Resize({rows, cols});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = block;
             weight.blockM = block;
             weight.Allocate(false);
@@ -4880,7 +4880,7 @@ namespace {
             for (size_t i = 0; i < weight.scales.size(); i++) {
                 weight.scales[i] = 0.015f + 0.0001f * (float)((i + (int)seed) % 7);
             }
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
         /**
@@ -4893,18 +4893,18 @@ namespace {
          * @param seed 固定测试数据的确定性种子。
          */
         static void InitFp8PackedBlock128Weight(
-            fastllm::Data &weight, int rows, int cols, int block, float seed) {
+            weaveinfer::Data &weight, int rows, int cols, int block, float seed) {
             LinearFp8Block128BenchState::InitPackedWeight(
                 weight, rows, cols, block, seed);
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        static void InitFp8PerChannelWeight(fastllm::Data &weight, int rows,
+        static void InitFp8PerChannelWeight(weaveinfer::Data &weight, int rows,
                                              int cols, float seed) {
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.UpdateUnitSize();
             weight.Resize({rows, cols});
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = 1;
             weight.blockM = cols;
             weight.Allocate(false);
@@ -4914,10 +4914,10 @@ namespace {
             weight.scales.resize(rows);
             for (int i = 0; i < rows; ++i)
                 weight.scales[i] = 0.015f + 0.0001f * (float)((i + (int)seed) % 7);
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
-        static void InitFp8TensorwiseWeight(fastllm::Data &weight, int rows,
+        static void InitFp8TensorwiseWeight(weaveinfer::Data &weight, int rows,
                                              int cols, float seed) {
             InitFp8PerChannelWeight(weight, rows, cols, seed);
             weight.scales.resize(1);
@@ -4925,16 +4925,16 @@ namespace {
                 0.0001f * static_cast<float>(static_cast<int>(seed) % 7);
         }
 
-        static void InitNvfp4Weight(fastllm::Data &weight, int rows, int cols, int seed) {
-            weight.dataType = fastllm::DataType::NVFP4_BLOCK_16;
+        static void InitNvfp4Weight(weaveinfer::Data &weight, int rows, int cols, int seed) {
+            weight.dataType = weaveinfer::DataType::NVFP4_BLOCK_16;
             weight.blockM = 16;
             weight.blockK = 1;
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.UpdateUnitSize();
             weight.Resize({rows, cols});
             weight.Allocate(false);
-            const size_t rowBytes = fastllm::GetDataBytes(
-                fastllm::DataType::NVFP4_BLOCK_16, 1, cols);
+            const size_t rowBytes = weaveinfer::GetDataBytes(
+                weaveinfer::DataType::NVFP4_BLOCK_16, 1, cols);
             weight.nvfp4GlobalScale = 0.01f;
             weight.nvfp4GroupScales.resize((size_t)rows * (cols / 16));
             for (int row = 0; row < rows; ++row) {
@@ -4954,7 +4954,7 @@ namespace {
                     std::memcpy(dst + 8, &scale, sizeof(scale));
                 }
             }
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
         void Init(const OpTestParams &params) {
@@ -4971,31 +4971,31 @@ namespace {
             sharedScale = params.GetInt("shared_expert") ? 0.5f : 0.0f;
             const std::string gateTypeName = params.GetString("gate_type");
             if (gateTypeName == "swiglu") {
-                gateType = fastllm::MoeGateSwiglu;
+                gateType = weaveinfer::MoeGateSwiglu;
             } else if (gateTypeName == "geglu") {
-                gateType = fastllm::MoeGateGeglu;
+                gateType = weaveinfer::MoeGateGeglu;
             } else {
                 throw std::runtime_error("gate_type must be swiglu or geglu");
             }
             FastllmCudaSetDevice(0);
 
-            fastllm::Data fp32Input = MakeTensor({batch, hidden}, 0.11f, 0.02f);
+            weaveinfer::Data fp32Input = MakeTensor({batch, hidden}, 0.11f, 0.02f);
             input.CopyFrom(fp32Input);
             std::string inputType = params.GetString("input_type");
             if (inputType == "fp16") {
-                fastllm::ToDataType(input, fastllm::DataType::FLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::FLOAT16);
             } else if (inputType == "bf16") {
-                fastllm::ToDataType(input, fastllm::DataType::BFLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::BFLOAT16);
             } else {
                 throw std::runtime_error("input_type must be fp16 or bf16");
             }
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
 
-            index.dataType = fastllm::DataType::INT32;
+            index.dataType = weaveinfer::DataType::INT32;
             index.UpdateUnitSize();
             index.Resize({batch, topk});
             index.Allocate(false);
-            score.dataType = fastllm::DataType::FLOAT32;
+            score.dataType = weaveinfer::DataType::FLOAT32;
             score.UpdateUnitSize();
             score.Resize({batch, topk});
             score.Allocate(false);
@@ -5007,15 +5007,15 @@ namespace {
                     scorePtr[b * topk + j] = 1.0f / std::max(topk, 1);
                 }
             }
-            index.ToDevice(fastllm::DataDevice::CUDA);
-            score.ToDevice(fastllm::DataDevice::CUDA);
+            index.ToDevice(weaveinfer::DataDevice::CUDA);
+            score.ToDevice(weaveinfer::DataDevice::CUDA);
 
             ownedWeights.resize((size_t)(experts + 1) * 2);
             weights.assign((size_t)(experts + 1) * 2, nullptr);
             biass.assign((size_t)(experts + 1) * 2, nullptr);
             if (sharedScale != 0.0f) {
-                ownedWeights[0] = std::make_unique<fastllm::Data>();
-                ownedWeights[1] = std::make_unique<fastllm::Data>();
+                ownedWeights[0] = std::make_unique<weaveinfer::Data>();
+                ownedWeights[1] = std::make_unique<weaveinfer::Data>();
                 if (weightType == "nvfp4") {
                     InitNvfp4Weight(*ownedWeights[0], inter * 2, hidden, 101);
                     InitNvfp4Weight(*ownedWeights[1], hidden, inter, 117);
@@ -5043,8 +5043,8 @@ namespace {
             }
             for (int e = 0; e < experts; e++) {
                 int idx = (e + 1) * 2;
-                ownedWeights[idx] = std::make_unique<fastllm::Data>();
-                ownedWeights[idx + 1] = std::make_unique<fastllm::Data>();
+                ownedWeights[idx] = std::make_unique<weaveinfer::Data>();
+                ownedWeights[idx + 1] = std::make_unique<weaveinfer::Data>();
                 if (weightType == "nvfp4") {
                     InitNvfp4Weight(*ownedWeights[idx], inter * 2, hidden, e + 3);
                     InitNvfp4Weight(*ownedWeights[idx + 1], hidden, inter, e + 17);
@@ -5079,8 +5079,8 @@ namespace {
                 referenceOwnedWeights.resize(weights.size());
                 referenceWeights.assign(weights.size(), nullptr);
                 if (sharedScale != 0.0f) {
-                    referenceOwnedWeights[0] = std::make_unique<fastllm::Data>();
-                    referenceOwnedWeights[1] = std::make_unique<fastllm::Data>();
+                    referenceOwnedWeights[0] = std::make_unique<weaveinfer::Data>();
+                    referenceOwnedWeights[1] = std::make_unique<weaveinfer::Data>();
                     InitNvfp4Weight(*referenceOwnedWeights[0], inter * 2, hidden, 101);
                     InitNvfp4Weight(*referenceOwnedWeights[1], hidden, inter, 117);
                     referenceWeights[0] = referenceOwnedWeights[0].get();
@@ -5088,8 +5088,8 @@ namespace {
                 }
                 for (int e = 0; e < experts; ++e) {
                     const int idx = (e + 1) * 2;
-                    referenceOwnedWeights[idx] = std::make_unique<fastllm::Data>();
-                    referenceOwnedWeights[idx + 1] = std::make_unique<fastllm::Data>();
+                    referenceOwnedWeights[idx] = std::make_unique<weaveinfer::Data>();
+                    referenceOwnedWeights[idx + 1] = std::make_unique<weaveinfer::Data>();
                     InitNvfp4Weight(*referenceOwnedWeights[idx], inter * 2, hidden, e + 3);
                     InitNvfp4Weight(*referenceOwnedWeights[idx + 1], hidden, inter, e + 17);
                     referenceWeights[idx] = referenceOwnedWeights[idx].get();
@@ -5100,7 +5100,7 @@ namespace {
             output.dataType = input.dataType;
             output.UpdateUnitSize();
             output.Resize({batch, hidden});
-            output.ToDevice(fastllm::DataDevice::CUDA);
+            output.ToDevice(weaveinfer::DataDevice::CUDA);
             output.Allocate(false);
             ForceDeviceSync();
             CheckWarpSpecialization();
@@ -5110,12 +5110,12 @@ namespace {
 #endif
         }
 
-        bool RunIndexed(fastllm::Data &work, fastllm::Data &result,
+        bool RunIndexed(weaveinfer::Data &work, weaveinfer::Data &result,
                         bool allowWarpSpecialization) {
 #ifdef USE_CUDA
             const int32_t *indices = reinterpret_cast<const int32_t*>(index.cudaData);
             const float *scores = reinterpret_cast<const float*>(score.cudaData);
-            if (input.dataType == fastllm::DataType::FLOAT16) {
+            if (input.dataType == weaveinfer::DataType::FLOAT16) {
                 return FastllmCudaHalfMergeMOEFP8E4M3Batch1Indexed(
                     input, work, result, weights.data(), (int)weights.size(),
                     indices, scores, topk, hidden, inter, allowWarpSpecialization);
@@ -5164,7 +5164,7 @@ namespace {
 
         void Run() {
             if (path == "operator") {
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   w1, w2, w3, curInput, curOutput,
                                   sharedScale, output, 0, gateType);
             } else if (path == "check_nvfp4") {
@@ -5173,24 +5173,24 @@ namespace {
                 }
                 // 先用正式权重走grouped入口完成首次后端选择；随后关闭MoE
                 // grouped，使用数值相同但生命周期独立的权重计算参考值。
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4", "1", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "1", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   w1, w2, w3, curInput, curOutput,
                                   sharedScale, output, 0, gateType);
                 ForceDeviceSync();
-                if (index.dataDevice != fastllm::DataDevice::CUDA ||
-                    score.dataDevice != fastllm::DataDevice::CUDA) {
+                if (index.dataDevice != weaveinfer::DataDevice::CUDA ||
+                    score.dataDevice != weaveinfer::DataDevice::CUDA) {
                     throw std::runtime_error(
                         "grouped NVFP4 W4A4 moved routing tensors off CUDA");
                 }
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT", "0", 1);
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4", "0", 1);
-                fastllm::MergeMOE(input, index, score, referenceWeights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT", "0", 1);
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "0", 1);
+                weaveinfer::MergeMOE(input, index, score, referenceWeights, biass,
                                   referenceW1, w2, w3, curInput, curOutput,
                                   sharedScale, referenceOutput, 0, gateType);
                 ForceDeviceSync();
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT", "1", 1);
                 ComparisonStats stats = CompareData(
                     ConvertToFloat32Data(referenceOutput),
                     ConvertToFloat32Data(output), 0.25f, 0.25f);
@@ -5205,8 +5205,8 @@ namespace {
                 }
                 // 人为让首次grouped选择失败；主流程应整层清cache、恢复原始
                 // 权重并固定Rejected，随后即使条件恢复也不得再次尝试CUTLASS。
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4", "0", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "0", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   referenceW1, w2, w3, curInput, curOutput,
                                   sharedScale, referenceOutput, 0, gateType);
                 ForceDeviceSync();
@@ -5221,8 +5221,8 @@ namespace {
                     }
                 }
 
-                setenv("FASTLLM_CUDA_MOE_NVFP4_W4A4", "1", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "1", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   w1, w2, w3, curInput, curOutput,
                                   sharedScale, output, 0, gateType);
                 ForceDeviceSync();
@@ -5242,23 +5242,23 @@ namespace {
                 if (weightType != "fp8" ||
                     (scaleLayout != "perchannel" &&
                      scaleLayout != "tensorwise") ||
-                    (input.dataType != fastllm::DataType::FLOAT16 &&
-                     input.dataType != fastllm::DataType::BFLOAT16)) {
+                    (input.dataType != weaveinfer::DataType::FLOAT16 &&
+                     input.dataType != weaveinfer::DataType::BFLOAT16)) {
                     throw std::runtime_error(
                         "check_fp8 requires fp16/bf16 + fp8 + "
                         "perchannel/tensorwise scales");
                 }
-                setenv("FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90", "0", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90", "0", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   referenceW1, w2, w3, curInput, curOutput,
                                   sharedScale, referenceOutput, 0,
-                                  fastllm::MoeGateSwiglu);
+                                  weaveinfer::MoeGateSwiglu);
                 ForceDeviceSync();
-                setenv("FASTLLM_CUDA_MOE_CUTLASS_FP8_SM90", "1", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_CUTLASS_FP8_SM90", "1", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   w1, w2, w3, curInput, curOutput,
                                   sharedScale, output, 0,
-                                  fastllm::MoeGateSwiglu);
+                                  weaveinfer::MoeGateSwiglu);
                 ForceDeviceSync();
                 ComparisonStats stats = CompareData(
                     ConvertToFloat32Data(referenceOutput),
@@ -5275,32 +5275,32 @@ namespace {
                 }
             } else if (path == "check_block128") {
                 if (weightType != "fp8" || scaleLayout != "block128" ||
-                    (input.dataType != fastllm::DataType::FLOAT16 &&
-                     input.dataType != fastllm::DataType::BFLOAT16)) {
+                    (input.dataType != weaveinfer::DataType::FLOAT16 &&
+                     input.dataType != weaveinfer::DataType::BFLOAT16)) {
                     throw std::runtime_error(
                         "check_block128 requires fp16/bf16 + packed Block128 FP8");
                 }
-                setenv("FASTLLM_CUDA_TRITON", "1", 1);
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_TRITON", "1", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   w1, w2, w3, curInput, curOutput,
                                   sharedScale, output, 0,
-                                  fastllm::MoeGateSwiglu);
+                                  weaveinfer::MoeGateSwiglu);
                 ForceDeviceSync();
 
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "0", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "0", 1);
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "0", 1);
-                fastllm::MergeMOE(input, index, score, weights, biass,
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "0", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "0", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "0", 1);
+                weaveinfer::MergeMOE(input, index, score, weights, biass,
                                   referenceW1, w2, w3, curInput, curOutput,
                                   sharedScale, referenceOutput, 0,
-                                  fastllm::MoeGateSwiglu);
+                                  weaveinfer::MoeGateSwiglu);
                 ForceDeviceSync();
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
 
                 ComparisonStats stats = CompareData(
                     ConvertToFloat32Data(referenceOutput),
@@ -5411,7 +5411,7 @@ namespace {
                 return true;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -5437,23 +5437,23 @@ namespace {
         int block = 128;
         std::string path = "warp";
         std::string scaleLayout = "separate";
-        fastllm::Data input, index, score;
-        fastllm::Data gate, up, down;
-        fastllm::Data w1, output, referenceW1, referenceOutput;
+        weaveinfer::Data input, index, score;
+        weaveinfer::Data gate, up, down;
+        weaveinfer::Data w1, output, referenceW1, referenceOutput;
 
-        static void InitWeight(fastllm::Data &weight, const std::vector<int> &dims,
+        static void InitWeight(weaveinfer::Data &weight, const std::vector<int> &dims,
                                int block, int seed, const std::string &scaleLayout) {
             if (scaleLayout == "block128") {
                 LinearFp8Block128BenchState::InitPackedWeight(
                     weight, dims[0] * dims[1], dims[2], block, (float)seed);
                 weight.Resize(dims);
-                weight.ToDevice(fastllm::DataDevice::CUDA);
+                weight.ToDevice(weaveinfer::DataDevice::CUDA);
                 return;
             }
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.UpdateUnitSize();
             weight.Resize(dims);
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             weight.blockK = block;
             weight.blockM = block;
             weight.Allocate(false);
@@ -5467,16 +5467,16 @@ namespace {
             for (size_t i = 0; i < weight.scales.size(); i++) {
                 weight.scales[i] = 0.015f + 0.0001f * (float)((i + seed) % 7);
             }
-            weight.ToDevice(fastllm::DataDevice::CUDA);
-            fastllm::Data emptyBias;
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
+            weaveinfer::Data emptyBias;
             FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, emptyBias, 1);
         }
 
-        bool RunDirect(fastllm::Data &work, fastllm::Data &result,
+        bool RunDirect(weaveinfer::Data &work, weaveinfer::Data &result,
                        bool allowWarpSpecialization) {
 #ifdef USE_CUDA
             if (scaleLayout == "block128") {
-                return input.dataType == fastllm::DataType::FLOAT16 ?
+                return input.dataType == weaveinfer::DataType::FLOAT16 ?
                     FastllmCudaHalfFusedMOEFP8E4M3Block128(
                         input, gate, up, down, index, score, work, result,
                         batch, topk, hidden, inter, experts, 0.0f) :
@@ -5484,7 +5484,7 @@ namespace {
                         input, gate, up, down, index, score, work, result,
                         batch, topk, hidden, inter, experts, 0.0f);
             }
-            if (input.dataType == fastllm::DataType::FLOAT16) {
+            if (input.dataType == weaveinfer::DataType::FLOAT16) {
                 return FastllmCudaHalfFusedMOEFP8E4M3(
                     input, gate, up, down, index, score, work, result,
                     batch, topk, hidden, inter, experts, 0.0f,
@@ -5544,23 +5544,23 @@ namespace {
             scaleLayout = params.GetString("scale_layout");
             FastllmCudaSetDevice(0);
 
-            fastllm::Data fp32Input = MakeTensor({batch, hidden}, 0.11f, 0.02f);
+            weaveinfer::Data fp32Input = MakeTensor({batch, hidden}, 0.11f, 0.02f);
             input.CopyFrom(fp32Input);
             std::string inputType = params.GetString("input_type");
             if (inputType == "fp16") {
-                fastllm::ToDataType(input, fastllm::DataType::FLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::FLOAT16);
             } else if (inputType == "bf16") {
-                fastllm::ToDataType(input, fastllm::DataType::BFLOAT16);
+                weaveinfer::ToDataType(input, weaveinfer::DataType::BFLOAT16);
             } else {
                 throw std::runtime_error("input_type must be fp16 or bf16");
             }
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
 
-            index.dataType = fastllm::DataType::INT32;
+            index.dataType = weaveinfer::DataType::INT32;
             index.UpdateUnitSize();
             index.Resize({batch, topk});
             index.Allocate(false);
-            score.dataType = fastllm::DataType::FLOAT32;
+            score.dataType = weaveinfer::DataType::FLOAT32;
             score.UpdateUnitSize();
             score.Resize({batch, topk});
             score.Allocate(false);
@@ -5572,8 +5572,8 @@ namespace {
                     scorePtr[b * topk + j] = 1.0f / std::max(topk, 1);
                 }
             }
-            index.ToDevice(fastllm::DataDevice::CUDA);
-            score.ToDevice(fastllm::DataDevice::CUDA);
+            index.ToDevice(weaveinfer::DataDevice::CUDA);
+            score.ToDevice(weaveinfer::DataDevice::CUDA);
 
             InitWeight(gate, {experts, inter, hidden}, block, 3, scaleLayout);
             InitWeight(up, {experts, inter, hidden}, block, 17, scaleLayout);
@@ -5588,31 +5588,31 @@ namespace {
 
         void Run() {
             if (path == "operator") {
-                fastllm::FusedMOE(input, index, score, gate, up, down, w1,
-                                  output, 0, fastllm::MoeGateSwiglu, 0.0f);
+                weaveinfer::FusedMOE(input, index, score, gate, up, down, w1,
+                                  output, 0, weaveinfer::MoeGateSwiglu, 0.0f);
             } else if (path == "check_block128") {
                 if (scaleLayout != "block128") {
                     throw std::runtime_error(
                         "check_block128 requires packed Block128 FP8 weights");
                 }
-                setenv("FASTLLM_CUDA_TRITON", "1", 1);
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
-                fastllm::FusedMOE(input, index, score, gate, up, down, w1,
-                                  output, 0, fastllm::MoeGateSwiglu, 0.0f);
+                setenv("WEAVEINFER_CUDA_TRITON", "1", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
+                weaveinfer::FusedMOE(input, index, score, gate, up, down, w1,
+                                  output, 0, weaveinfer::MoeGateSwiglu, 0.0f);
                 ForceDeviceSync();
 
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "0", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "0", 1);
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "0", 1);
-                fastllm::FusedMOE(
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "0", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "0", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "0", 1);
+                weaveinfer::FusedMOE(
                     input, index, score, gate, up, down, referenceW1,
-                    referenceOutput, 0, fastllm::MoeGateSwiglu, 0.0f);
+                    referenceOutput, 0, weaveinfer::MoeGateSwiglu, 0.0f);
                 ForceDeviceSync();
-                setenv("FASTLLM_CUDA_TRITON_MERGE_MOE", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90", "1", 1);
-                setenv("FASTLLM_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
+                setenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90", "1", 1);
+                setenv("WEAVEINFER_CUDA_MOE_BLOCK128_SM90_STRICT", "1", 1);
 
                 ComparisonStats stats = CompareData(
                     ConvertToFloat32Data(referenceOutput),
@@ -5701,7 +5701,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -5723,30 +5723,30 @@ namespace {
         bool withBias = false;
         std::string path;
         FastllmCudaLinearFp16Path selectedPath =
-            FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO;
+            WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO;
         FastllmCudaLinearFp16Path resolvedAutoPath =
-            FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS;
-        fastllm::Data input, weight, bias;
-        fastllm::Data autoOutput, nativeOutput, cublasOutput;
+            WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS;
+        weaveinfer::Data input, weight, bias;
+        weaveinfer::Data autoOutput, nativeOutput, cublasOutput;
 
-        void PrepareOutput(fastllm::Data &data) const {
-            data.dataType = fastllm::DataType::FLOAT16;
+        void PrepareOutput(weaveinfer::Data &data) const {
+            data.dataType = weaveinfer::DataType::FLOAT16;
             data.UpdateUnitSize();
             data.Resize({batch, outputDim});
             data.Allocate(false);
-            data.ToDevice(fastllm::DataDevice::CUDA);
+            data.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
         static FastllmCudaLinearFp16Path ParsePath(
                 const std::string &value) {
             if (value == "auto" || value == "fast") {
-                return FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO;
+                return WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO;
             }
             if (value == "native") {
-                return FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE;
+                return WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE;
             }
             if (value == "cublas" || value == "legacy") {
-                return FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS;
+                return WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS;
             }
             throw std::runtime_error(
                 "path must be auto, native, or cublas");
@@ -5764,20 +5764,20 @@ namespace {
 
         static void CheckAutoDispatchPolicy() {
             CheckAutoPath(7, 2048, 256, false, false,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE);
             CheckAutoPath(8, 5120, 48, false, false,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE);
             CheckAutoPath(8, 5120, 48, true, false,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS);
             CheckAutoPath(8, 5120, 48, false, true,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS);
             CheckAutoPath(8, 2048, 256, false, false,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS);
             CheckAutoPath(9, 5120, 48, false, false,
-                          FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS);
+                          WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS);
         }
 
-        void RunOne(fastllm::Data &output,
+        void RunOne(weaveinfer::Data &output,
                     FastllmCudaLinearFp16Path selected) {
             bool ok = FastllmCudaHalfMatMulFloat16WithPath(
                 input, weight, bias, output,
@@ -5790,15 +5790,15 @@ namespace {
         }
 
         void Check() {
-            RunOne(cublasOutput, FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS);
-            RunOne(autoOutput, FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO);
+            RunOne(cublasOutput, WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS);
+            RunOne(autoOutput, WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO);
             if (batch <= 8) {
-                RunOne(nativeOutput, FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE);
+                RunOne(nativeOutput, WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE);
             }
             ForceDeviceSync();
 
-            const fastllm::Data &expectedAutoOutput =
-                resolvedAutoPath == FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE
+            const weaveinfer::Data &expectedAutoOutput =
+                resolvedAutoPath == WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE
                     ? nativeOutput
                     : cublasOutput;
             std::vector<float> autoValues =
@@ -5839,7 +5839,7 @@ namespace {
                     }
                 }
 
-                auto validate = [&](const fastllm::Data &output,
+                auto validate = [&](const weaveinfer::Data &output,
                                     const char *label) {
                     std::vector<float> actual =
                         ToFloatVector(ConvertToFloat32Data(output));
@@ -5897,27 +5897,27 @@ namespace {
                 !withBias;
             FastllmCudaLinearFp16Path expectedAutoPath =
                 (batch >= 1 && batch < 8) || qwen36GdnB8
-                    ? FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE
-                    : FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS;
+                    ? WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE
+                    : WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS;
             if (resolvedAutoPath != expectedAutoPath) {
                 throw std::runtime_error(
                     "FP16 AUTO resolved an unexpected production path");
             }
-            if (selectedPath == FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE &&
+            if (selectedPath == WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE &&
                 batch > 8) {
                 throw std::runtime_error(
                     "native FP16 path supports batch 1 through 8");
             }
             input.CopyFrom(MakeTensor({batch, inputDim}, 0.271f, 0.25f));
-            fastllm::ToDataType(input, fastllm::DataType::FLOAT16);
-            input.ToDevice(fastllm::DataDevice::CUDA);
+            weaveinfer::ToDataType(input, weaveinfer::DataType::FLOAT16);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
             weight.CopyFrom(
                 MakeTensor({outputDim, inputDim}, 0.619f, 0.125f));
-            fastllm::ToDataType(weight, fastllm::DataType::FLOAT16);
-            weight.ToDevice(fastllm::DataDevice::CUDA);
+            weaveinfer::ToDataType(weight, weaveinfer::DataType::FLOAT16);
+            weight.ToDevice(weaveinfer::DataDevice::CUDA);
             if (withBias) {
                 bias.CopyFrom(MakeTensor({outputDim}, 0.887f, 0.03125f));
-                bias.ToDevice(fastllm::DataDevice::CUDA);
+                bias.ToDevice(weaveinfer::DataDevice::CUDA);
             }
             PrepareOutput(autoOutput);
             PrepareOutput(nativeOutput);
@@ -5930,10 +5930,10 @@ namespace {
         }
 
         void Run() {
-            if (selectedPath == FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO) {
+            if (selectedPath == WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO) {
                 RunOne(autoOutput, selectedPath);
             } else if (selectedPath ==
-                       FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE) {
+                       WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE) {
                 RunOne(nativeOutput, selectedPath);
             } else {
                 RunOne(cublasOutput, selectedPath);
@@ -6023,7 +6023,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -6052,28 +6052,28 @@ namespace {
         bool sigmoid = false;
         float routeScale = 1.0f;
         std::string path;
-        fastllm::Data logits, bias;
-        fastllm::Data fusedIndex, fusedScore;
-        fastllm::Data referenceLogits, referenceProb, referenceBias;
-        fastllm::Data referenceIndex, referenceScore;
+        weaveinfer::Data logits, bias;
+        weaveinfer::Data fusedIndex, fusedScore;
+        weaveinfer::Data referenceLogits, referenceProb, referenceBias;
+        weaveinfer::Data referenceIndex, referenceScore;
 
-        static void PrepareOutput(fastllm::Data &data, fastllm::DataType type,
+        static void PrepareOutput(weaveinfer::Data &data, weaveinfer::DataType type,
                                   const std::vector<int> &dims) {
             data.dataType = type;
             data.UpdateUnitSize();
             data.Resize(dims);
             data.Allocate(false);
-            data.ToDevice(fastllm::DataDevice::CUDA);
+            data.ToDevice(weaveinfer::DataDevice::CUDA);
         }
 
         void RunReference() {
-            fastllm::ToDataType(logits, referenceLogits, fastllm::DataType::FLOAT32);
+            weaveinfer::ToDataType(logits, referenceLogits, weaveinfer::DataType::FLOAT32);
             if (sigmoid) {
-                fastllm::Sigmoid(referenceLogits, referenceProb);
+                weaveinfer::Sigmoid(referenceLogits, referenceProb);
             } else {
-                fastllm::Softmax(referenceLogits, referenceProb, -1);
+                weaveinfer::Softmax(referenceLogits, referenceProb, -1);
             }
-            fastllm::SelectExpert(referenceProb, referenceIndex, referenceScore, topk,
+            weaveinfer::SelectExpert(referenceProb, referenceIndex, referenceScore, topk,
                                   needNorm, routeScale,
                                   withBias ? &referenceBias : nullptr);
         }
@@ -6157,9 +6157,9 @@ namespace {
             path = params.GetString("path");
 
             std::string pattern = params.GetString("pattern");
-            fastllm::Data fp32Logits;
+            weaveinfer::Data fp32Logits;
             if (pattern == "unique") {
-                fastllm::Data generated = MakeTensor({batch, 256}, 0.731f, 1.7f);
+                weaveinfer::Data generated = MakeTensor({batch, 256}, 0.731f, 1.7f);
                 fp32Logits.CopyFrom(generated);
             } else if (pattern == "tied") {
                 std::vector<float> values((size_t)batch * 256);
@@ -6169,7 +6169,7 @@ namespace {
                             (float)((expert * 17 + token * 13) & 7) * 0.25f;
                     }
                 }
-                fastllm::Data generated(fastllm::DataType::FLOAT32,
+                weaveinfer::Data generated(weaveinfer::DataType::FLOAT32,
                                         {batch, 256}, values);
                 fp32Logits.CopyFrom(generated);
             } else {
@@ -6178,42 +6178,42 @@ namespace {
             logits.CopyFrom(fp32Logits);
             std::string inputType = params.GetString("input_type");
             if (inputType == "fp16") {
-                fastllm::ToDataType(logits, fastllm::DataType::FLOAT16);
+                weaveinfer::ToDataType(logits, weaveinfer::DataType::FLOAT16);
             } else if (inputType == "bf16") {
-                fastllm::ToDataType(logits, fastllm::DataType::BFLOAT16);
+                weaveinfer::ToDataType(logits, weaveinfer::DataType::BFLOAT16);
             } else if (inputType != "fp32") {
                 throw std::runtime_error("input_type must be fp16, bf16 or fp32");
             }
-            logits.ToDevice(fastllm::DataDevice::CUDA);
+            logits.ToDevice(weaveinfer::DataDevice::CUDA);
 
-            fastllm::Data fp32Bias;
+            weaveinfer::Data fp32Bias;
             if (pattern == "unique") {
-                fastllm::Data generated = MakeTensor({256}, 1.217f, 0.015f);
+                weaveinfer::Data generated = MakeTensor({256}, 1.217f, 0.015f);
                 fp32Bias.CopyFrom(generated);
             } else {
                 std::vector<float> values(256);
                 for (int expert = 0; expert < 256; expert++) {
                     values[expert] = (float)(expert & 3) * 0.001f;
                 }
-                fastllm::Data generated(fastllm::DataType::FLOAT32,
+                weaveinfer::Data generated(weaveinfer::DataType::FLOAT32,
                                         {256}, values);
                 fp32Bias.CopyFrom(generated);
             }
             bias.CopyFrom(fp32Bias);
             std::string biasType = params.GetString("bias_type");
             if (biasType == "fp16") {
-                fastllm::ToDataType(bias, fastllm::DataType::FLOAT16);
+                weaveinfer::ToDataType(bias, weaveinfer::DataType::FLOAT16);
             } else if (biasType == "bf16") {
-                fastllm::ToDataType(bias, fastllm::DataType::BFLOAT16);
+                weaveinfer::ToDataType(bias, weaveinfer::DataType::BFLOAT16);
             } else if (biasType != "fp32") {
                 throw std::runtime_error("bias_type must be fp16, bf16 or fp32");
             }
             referenceBias.CopyFrom(bias);
-            fastllm::ToDataType(referenceBias, fastllm::DataType::FLOAT32);
-            referenceBias.ToDevice(fastllm::DataDevice::CUDA);
-            bias.ToDevice(fastllm::DataDevice::CUDA);
-            PrepareOutput(fusedIndex, fastllm::DataType::INT32, {batch, topk});
-            PrepareOutput(fusedScore, fastllm::DataType::FLOAT32, {batch, topk});
+            weaveinfer::ToDataType(referenceBias, weaveinfer::DataType::FLOAT32);
+            referenceBias.ToDevice(weaveinfer::DataDevice::CUDA);
+            bias.ToDevice(weaveinfer::DataDevice::CUDA);
+            PrepareOutput(fusedIndex, weaveinfer::DataType::INT32, {batch, topk});
+            PrepareOutput(fusedScore, weaveinfer::DataType::FLOAT32, {batch, topk});
             Check();
 #else
             (void)params;
@@ -6283,7 +6283,7 @@ namespace {
                 return device.rfind("cuda", 0) == 0;
             },
             [](const OpTestParams&, const std::string&) {
-                fastllm::Data marker(fastllm::DataType::FLOAT32, {1});
+                weaveinfer::Data marker(weaveinfer::DataType::FLOAT32, {1});
                 marker.Allocate(0.0f);
                 return marker;
             },
@@ -6451,12 +6451,12 @@ namespace {
                 continue;
             }
 
-            fastllm::Data baseline = opCase.runReference
+            weaveinfer::Data baseline = opCase.runReference
                 ? opCase.runReference(params, device)
                 : opCase.run(params, "cpu");
-            baseline.ToDevice(fastllm::DataDevice::CPU);
-            fastllm::Data output = opCase.run(params, device);
-            output.ToDevice(fastllm::DataDevice::CPU);
+            baseline.ToDevice(weaveinfer::DataDevice::CPU);
+            weaveinfer::Data output = opCase.run(params, device);
+            output.ToDevice(weaveinfer::DataDevice::CPU);
             ComparisonStats stats = CompareData(baseline, output, config.atol, config.rtol);
             bool pass = stats.passed;
             BenchmarkResult bench = Benchmark(opCase, params, device, config.warmup, config.iters);

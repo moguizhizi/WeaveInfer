@@ -14,7 +14,7 @@
 #include <thread>
 #include <unistd.h>
 
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
 #include <cuda_runtime_api.h>
 #include <nccl.h>
 #include "distributed/qwen3_device_weights.h"
@@ -23,10 +23,10 @@
 #include "distributed/process_allreduce.h"
 #endif
 
-using namespace fastllm::distributed::protocol;
+using namespace weaveinfer::distributed::protocol;
 
 namespace {
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
 void CheckCuda(cudaError_t result) {
     if (result != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(result));
@@ -52,19 +52,19 @@ struct DeviceRuntime {
     bool customAllReduce;
     bool prefixCache;
     bool batchInvariant = false;
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
     cudaStream_t stream = nullptr;
     ncclComm_t comm = nullptr;
-    std::unique_ptr<fastllm::distributed::ProcessAllReduce> allReduce;
-    std::unique_ptr<fastllm::distributed::Qwen3DeviceWeights> weights;
-    std::unique_ptr<fastllm::distributed::Qwen3LayerExecutor> layerExecutor;
+    std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce;
+    std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights;
+    std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor;
 #endif
 
     void Bind(int device) {
         if (controlOnly) {
             return;
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         CheckCuda(cudaSetDevice(device));
         stream = cudaStreamPerThread;
 #else
@@ -73,7 +73,7 @@ struct DeviceRuntime {
     }
 
     std::vector<uint8_t> CreateId() {
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         ncclUniqueId id;
         CheckNccl(ncclGetUniqueId(&id));
         const auto *bytes = reinterpret_cast<const uint8_t*>(&id);
@@ -90,14 +90,14 @@ struct DeviceRuntime {
             }
             return;
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (payload.size() != sizeof(ncclUniqueId)) {
             throw std::runtime_error("NCCL unique ID size mismatch");
         }
         ncclUniqueId id;
         memcpy(&id, payload.data(), sizeof(id));
         CheckNccl(ncclCommInitRank(&comm, world, id, rank));
-        allReduce = std::make_unique<fastllm::distributed::ProcessAllReduce>(stream, comm, customAllReduce);
+        allReduce = std::make_unique<weaveinfer::distributed::ProcessAllReduce>(stream, comm, customAllReduce);
 #endif
     }
 
@@ -107,7 +107,7 @@ struct DeviceRuntime {
             Get32(payload, 0) > 131072 || Get32(payload, 4) > 1024) {
             throw std::runtime_error("invalid AllReduce check payload/state");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         const auto count = Get32(payload, 0), salt = Get32(payload, 4);
         std::vector<float> values(count);
         for (uint32_t i = 0; i < count; ++i) values[i] = (rank + 1) * (1.0f + (i % 257) * 0.125f + salt * 0.25f);
@@ -132,7 +132,7 @@ struct DeviceRuntime {
     }
 
     void Shutdown() {
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!controlOnly) {
             UnloadWeights();
             CheckCuda(cudaStreamSynchronize(stream));
@@ -158,7 +158,7 @@ struct DeviceRuntime {
         if (controlOnly) {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (weights) {
             throw std::runtime_error("Qwen3 weights already loaded; unload first");
         }
@@ -174,21 +174,21 @@ struct DeviceRuntime {
         }
         if (batchInvariant && !moe)
             throw std::runtime_error("batch-invariant currently supports Qwen2 MoE only");
-        fastllm::distributed::Qwen3ShardLoader loader(directory, rank, world,
-            moe ? fastllm::distributed::ShardModel::Qwen2Moe : fastllm::distributed::ShardModel::DenseQwen3);
-        weights = std::make_unique<fastllm::distributed::Qwen3DeviceWeights>(
-            loader, stream, Get64(payload, 0), Get64(payload, 8), fastllm::GetPageLen());
+        weaveinfer::distributed::Qwen3ShardLoader loader(directory, rank, world,
+            moe ? weaveinfer::distributed::ShardModel::Qwen2Moe : weaveinfer::distributed::ShardModel::DenseQwen3);
+        weights = std::make_unique<weaveinfer::distributed::Qwen3DeviceWeights>(
+            loader, stream, Get64(payload, 0), Get64(payload, 8), weaveinfer::GetPageLen());
         std::vector<uint8_t> result;
         Put32(result, weights->TensorCount());
         Put64(result, weights->DeviceBytes());
         Put64(result, weights->SourceBytesRead());
         if (batchInvariant || weights->Paging()) {
-            layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         }
         if (batchInvariant) {
             Put32(result, 1);
-            for (auto value : fastllm::distributed::MoeBatchInvariantConfig()) Put32(result, value);
+            for (auto value : weaveinfer::distributed::MoeBatchInvariantConfig()) Put32(result, value);
         }
         return result;
 #else
@@ -207,7 +207,7 @@ struct DeviceRuntime {
         if (controlOnly || payload.size() != 20 || Get32(payload, 0) >= uint32_t(world)) {
             throw std::runtime_error("invalid Qwen3 read payload/state");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!weights) {
             throw std::runtime_error("Qwen3 weights not loaded");
         }
@@ -225,7 +225,7 @@ struct DeviceRuntime {
         if (controlOnly) {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (layerExecutor) {
             layerExecutor->Clear();
             layerExecutor.reset();
@@ -252,8 +252,8 @@ struct DeviceRuntime {
             !Get32(payload, 16) || Get32(payload, 16) > INT_MAX) {
             throw std::runtime_error("invalid MoE layer payload/state");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
-        if (!weights || weights->Plan().model != fastllm::distributed::ShardModel::Qwen2Moe) {
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if (!weights || weights->Plan().model != weaveinfer::distributed::ShardModel::Qwen2Moe) {
             throw std::runtime_error("MoE weights not loaded");
         }
         uint32_t hidden = Get32(payload, 4), capacity = 1, tokens = 0, position = 0;
@@ -282,11 +282,11 @@ struct DeviceRuntime {
         }
         if (offset != payload.size()) throw std::runtime_error("trailing MoE payload");
         if (!layerExecutor) {
-            layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, false, false, batchInvariant);
         }
         auto output = layerExecutor->ForwardMoe(Get32(payload, 0), tokens, capacity, position,
-            static_cast<fastllm::distributed::Qwen3LayerStage>(Get32(payload, 8)), input);
+            static_cast<weaveinfer::distributed::Qwen3LayerStage>(Get32(payload, 8)), input);
         std::vector<uint8_t> result;
         Put32(result, output.allGatherCalls);
         Put32(result, output.reduceScatterCalls);
@@ -322,8 +322,8 @@ struct DeviceRuntime {
             Get32(payload, 4) > 1 || !Get32(payload, 8) || Get32(payload, 8) > INT_MAX) {
             throw std::runtime_error("invalid joint MoE payload");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
-        using namespace fastllm::distributed;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        using namespace weaveinfer::distributed;
         if (!weights || weights->Plan().model != ShardModel::Qwen2Moe) throw std::runtime_error("MoE weights not loaded");
         const bool graph = Get32(payload, 4);
         QwenMoeStep local;
@@ -376,7 +376,7 @@ struct DeviceRuntime {
             !Get32(payload, 20) || Get32(payload, 20) > INT_MAX) {
             throw std::runtime_error("invalid Qwen3 layer payload/state");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!weights) {
             throw std::runtime_error("Qwen3 weights not loaded");
         }
@@ -386,10 +386,10 @@ struct DeviceRuntime {
             memcpy(&input[i], &bits, sizeof(bits));
         }
         if (!layerExecutor) {
-            layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         }
         auto output = layerExecutor->Forward(Get32(payload, 0), Get32(payload, 4), Get32(payload, 8),
-            Get32(payload, 12), static_cast<fastllm::distributed::Qwen3LayerStage>(Get32(payload, 16)), input);
+            Get32(payload, 12), static_cast<weaveinfer::distributed::Qwen3LayerStage>(Get32(payload, 16)), input);
         std::vector<uint8_t> result;
         for (float value : output) {
             uint32_t bits;
@@ -412,11 +412,11 @@ struct DeviceRuntime {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
         const bool valid = decode ? payload.size() == 8 :
-            (payload.size() >= header + 4 && payload.size() <= header + fastllm::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0);
+            (payload.size() >= header + 4 && payload.size() <= header + weaveinfer::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0);
         if (controlOnly || !valid || !Get32(payload, 4) || Get32(payload, 4) > INT_MAX) {
             throw std::runtime_error("invalid Qwen3 prefill payload/state");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!weights) {
             throw std::runtime_error("Qwen3 weights not loaded");
         }
@@ -425,7 +425,7 @@ struct DeviceRuntime {
             ids.push_back(Get32(payload, offset));
         }
         if (!layerExecutor) {
-            layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         }
         auto logits = decode ? layerExecutor->Decode(Get32(payload, 0)) :
             begin ? layerExecutor->BeginRequest(ids, Get32(payload, 8), Get32(payload, 0)) :
@@ -448,12 +448,12 @@ struct DeviceRuntime {
     /** 执行服务已授权的 PD 存储调用；与 TP/EP 的计算消息保持明确的命令边界。 */
     std::vector<uint8_t> PDStorage(const std::vector<uint8_t> &payload) {
         auto command = DecodePD(payload);
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!weights || controlOnly) throw std::runtime_error("PD storage requires loaded CUDA workers");
         if (command.targetRank < -1 || command.targetRank >= weights->Plan().worldSize)
             throw std::runtime_error("invalid PD target rank");
         if (command.targetRank >= 0 && command.targetRank != weights->Plan().rank) return EncodePDRegions({});
-        if (!layerExecutor) layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(
+        if (!layerExecutor) layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
             *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         return EncodePDRegions(layerExecutor->PDStorage(command));
 #else
@@ -466,14 +466,14 @@ struct DeviceRuntime {
         if (payload.size() < 16) throw std::runtime_error("invalid PD Prefill header");
         auto key = Get64(payload, 0);
         auto length = Get32(payload, 8), count = Get32(payload, 12);
-        if (!key || !length || length > 107 || !count || count > fastllm::distributed::kQwen3MaxPromptTokens ||
+        if (!key || !length || length > 107 || !count || count > weaveinfer::distributed::kQwen3MaxPromptTokens ||
             payload.size() != 16ULL + length + 4ULL * count)
             throw std::runtime_error("invalid PD Prefill payload");
         std::string path(payload.begin() + 16, payload.begin() + 16 + length);
         if (path.find('\0') != std::string::npos) throw std::runtime_error("invalid PD notification path");
         std::vector<uint32_t> tokens;
         for (size_t i = 0; i < count; ++i) tokens.push_back(Get32(payload, 16 + length + 4 * i));
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!layerExecutor || controlOnly) throw std::runtime_error("PD Prefill requires prepared executor");
         layerExecutor->PDPrefill(tokens, key, path);
 #else
@@ -484,8 +484,8 @@ struct DeviceRuntime {
     /** 只查询真实页池CPU计数；未建立执行器时返回0，不为统计提前分配GPU资源。 */
     std::vector<uint8_t> KVUsage() {
         if (controlOnly) throw std::runtime_error("KV pressure requires CUDA");
-#ifdef FASTLLM_PROCESS_TP_CUDA
-        auto info = layerExecutor ? layerExecutor->KVUsage() : fastllm::distributed::Qwen3KVUsage{};
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        auto info = layerExecutor ? layerExecutor->KVUsage() : weaveinfer::distributed::Qwen3KVUsage{};
         std::vector<uint8_t> result;
         Put32(result, info.totalPages);
         Put32(result, info.freePages);
@@ -500,16 +500,16 @@ struct DeviceRuntime {
         if (controlOnly) {
             throw std::runtime_error("Qwen3 request requires CUDA");
         }
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if ((clearPrefix || preparePrefix) && prefixCache && weights && !layerExecutor) {
-            layerExecutor = std::make_unique<fastllm::distributed::Qwen3LayerExecutor>(
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         }
         if (end && layerExecutor) {
             layerExecutor->EndRequest();
         }
         if (clearPrefix && layerExecutor) layerExecutor->ClearPrefixCache(clearLayer);
-        auto info = layerExecutor ? layerExecutor->RequestInfo() : fastllm::distributed::Qwen3RequestInfo{};
+        auto info = layerExecutor ? layerExecutor->RequestInfo() : weaveinfer::distributed::Qwen3RequestInfo{};
         if (!layerExecutor) info.graph.enabled = cudaGraph;
         if (!layerExecutor) info.prefix.enabled = prefixCache;
         std::vector<uint8_t> result;
@@ -563,7 +563,7 @@ struct DeviceRuntime {
     }
 
     void CheckHealth() {
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!controlOnly) {
             ncclResult_t asynchronous;
             CheckNccl(ncclCommGetAsyncError(comm, &asynchronous));
@@ -643,13 +643,13 @@ int main(int argc, char **argv) {
         DeviceRuntime runtime{args.at("--control-only") != 0, args.at("--cuda-graph") != 0,
                               args.at("--custom-allreduce") != 0, args.at("--prefix-cache") != 0,
                               args.count("--batch-invariant") && args.at("--batch-invariant") != 0};
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         for (const auto &name : {"--page-size", "--tokens"}) {
             if (args.count(name) && (!args.at(name) || args.at(name) > INT_MAX))
                 throw std::runtime_error("invalid paged cache size");
         }
-        if (args.count("--page-size")) fastllm::SetPageLen(args.at("--page-size"));
-        if (args.count("--tokens")) fastllm::SetMaxTokens(args.at("--tokens"));
+        if (args.count("--page-size")) weaveinfer::SetPageLen(args.at("--page-size"));
+        if (args.count("--tokens")) weaveinfer::SetMaxTokens(args.at("--tokens"));
 #endif
         phase = "device_bind";
         runtime.Bind(device);
@@ -663,7 +663,7 @@ int main(int argc, char **argv) {
         int ncclVersion = 0;
         std::string deviceName = "control-only (no GPU)";
         std::vector<uint8_t> deviceUuid(16, 0);
-#ifdef FASTLLM_PROCESS_TP_CUDA
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!runtime.controlOnly) {
             cudaDeviceProp properties;
             CheckCuda(cudaGetDeviceProperties(&properties, device));

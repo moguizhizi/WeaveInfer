@@ -1,11 +1,11 @@
-#ifndef FASTLLM_DISTRIBUTED_PD_NATIVE_H
-#define FASTLLM_DISTRIBUTED_PD_NATIVE_H
+#ifndef WEAVEINFER_DISTRIBUTED_PD_NATIVE_H
+#define WEAVEINFER_DISTRIBUTED_PD_NATIVE_H
 
 #include <array>
 #include <cstdint>
 #include <vector>
 
-namespace fastllm { namespace distributed {
+namespace weaveinfer { namespace distributed {
 
 enum class PDAction : uint32_t { Prepare = 1, Export = 2, Commit = 3, Release = 4, RestorePrefix = 5, RestoreLocal = 6, Initialize = 7 };
 

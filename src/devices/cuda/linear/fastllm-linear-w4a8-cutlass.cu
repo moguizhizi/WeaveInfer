@@ -219,32 +219,32 @@ struct FastllmCudaW4A8GemmKernel {
 static std::mutex g_w4a8WeightCacheMutex;
 
 static bool FastllmCudaW4A8PrepareCacheEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_PREPARE_CACHE");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_PREPARE_CACHE");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 static bool FastllmCudaW4A8PrepareActivationEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_PREPARE_ACTIVATION");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_PREPARE_ACTIVATION");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 static bool FastllmCudaW4A8PrepareOutputEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_PREPARE_OUTPUT");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_PREPARE_OUTPUT");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 static bool FastllmCudaW4A8GemmEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_ENABLE_GEMM");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_ENABLE_GEMM");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 static bool FastllmCudaW4A8ValidateEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_VALIDATE");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_VALIDATE");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
 static bool FastllmCudaW4A8TraceEnabled() {
-    const char *env = std::getenv("FASTLLM_CUDA_W4A8_TRACE");
+    const char *env = std::getenv("WEAVEINFER_CUDA_W4A8_TRACE");
     return env != nullptr && env[0] != '\0' && env[0] != '0';
 }
 
@@ -257,10 +257,10 @@ static void FastllmCudaW4A8TraceSkip(const char *reason,
                                      int m,
                                      int k,
                                      int arch,
-                                     const fastllm::Data &input,
-                                     const fastllm::Data &weight,
-                                     const fastllm::Data &bias,
-                                     const fastllm::Data &output) {
+                                     const weaveinfer::Data &input,
+                                     const weaveinfer::Data &weight,
+                                     const weaveinfer::Data &bias,
+                                     const weaveinfer::Data &output) {
     if (!FastllmCudaW4A8TraceEnabled() && !FastllmCudaW4A8ValidateEnabled()) {
         return;
     }
@@ -284,24 +284,24 @@ static bool FastllmCudaW4A8BasicShapeSupported(int m, int k) {
     return m > 0 && k > 0 && (m % W4A8_GROUP_SIZE) == 0 && (k % W4A8_GROUP_SIZE) == 0;
 }
 
-static bool FastllmCudaW4A8CanUseWeightSource(const fastllm::Data &weight,
+static bool FastllmCudaW4A8CanUseWeightSource(const weaveinfer::Data &weight,
                                               int m,
                                               int k,
                                               const char **reason = nullptr);
 
-static bool FastllmCudaW4A8CanQuantizeActivation(const fastllm::Data &input,
+static bool FastllmCudaW4A8CanQuantizeActivation(const weaveinfer::Data &input,
                                                  int n,
                                                  int m) {
     return n > 0 &&
            m > 0 &&
-           (input.dataType == fastllm::DataType::FLOAT16 ||
-            input.dataType == fastllm::DataType::BFLOAT16);
+           (input.dataType == weaveinfer::DataType::FLOAT16 ||
+            input.dataType == weaveinfer::DataType::BFLOAT16);
 }
 
-static bool FastllmCudaW4A8LinearSemanticsSupported(const fastllm::Data &input,
-                                                    const fastllm::Data &weight,
-                                                    const fastllm::Data &bias,
-                                                    const fastllm::Data &output,
+static bool FastllmCudaW4A8LinearSemanticsSupported(const weaveinfer::Data &input,
+                                                    const weaveinfer::Data &weight,
+                                                    const weaveinfer::Data &bias,
+                                                    const weaveinfer::Data &output,
                                                     int n,
                                                     int m,
                                                     int k,
@@ -350,7 +350,7 @@ static bool FastllmCudaW4A8LinearSemanticsSupported(const fastllm::Data &input,
     }
 
     if (bias.dims.size() > 0 &&
-        (bias.dataType != fastllm::DataType::FLOAT32 ||
+        (bias.dataType != weaveinfer::DataType::FLOAT32 ||
          bias.cudaData == nullptr ||
          bias.Count(0) != k)) {
         if (reason != nullptr) {
@@ -361,12 +361,12 @@ static bool FastllmCudaW4A8LinearSemanticsSupported(const fastllm::Data &input,
     return FastllmCudaW4A8CanUseWeightSource(weight, m, k, reason);
 }
 
-static bool FastllmCudaW4A8CanUseWeightSource(const fastllm::Data &weight,
+static bool FastllmCudaW4A8CanUseWeightSource(const weaveinfer::Data &weight,
                                               int m,
                                               int k,
                                               const char **reason) {
-    bool legacyInt4Group = weight.dataType == fastllm::DataType::INT4_GROUP;
-    bool compressedW4A8 = weight.dataType == fastllm::DataType::INT4_W4A8;
+    bool legacyInt4Group = weight.dataType == weaveinfer::DataType::INT4_GROUP;
+    bool compressedW4A8 = weight.dataType == weaveinfer::DataType::INT4_W4A8;
     if (!legacyInt4Group && !compressedW4A8) {
         if (reason != nullptr) {
             *reason = "weight dtype is not INT4_GROUP/INT4_W4A8";
@@ -524,7 +524,7 @@ __global__ void FastllmCudaW4A8QuantizeActivationPerTokenKernel(
     cutlass::float_e4m3_t *tokenFp8 = fp8 + (size_t)row * hidden;
 
     float localMax = 0.0f;
-    fastllm::vectorize_read_with_alignment<16>(
+    weaveinfer::vectorize_read_with_alignment<16>(
         tokenInput, hidden, tid, blockDim.x,
         [&] __device__(T value) {
             localMax = fmaxf(
@@ -542,7 +542,7 @@ __global__ void FastllmCudaW4A8QuantizeActivationPerTokenKernel(
     }
     __syncthreads();
 
-    fastllm::vectorize_with_alignment<16>(
+    weaveinfer::vectorize_with_alignment<16>(
         tokenInput, tokenFp8, hidden, tid, blockDim.x,
         [=] __device__(cutlass::float_e4m3_t &dst, const T &src) {
             float value = FastllmCudaW4A8ToFloat(src) / tokenScale;
@@ -553,7 +553,7 @@ __global__ void FastllmCudaW4A8QuantizeActivationPerTokenKernel(
 }
 
 static bool FastllmCudaW4A8LaunchActivationQuant(
-    const fastllm::Data &input,
+    const weaveinfer::Data &input,
     const void *inputData,
     cutlass::float_e4m3_t *fp8,
     float *tokenScales,
@@ -566,7 +566,7 @@ static bool FastllmCudaW4A8LaunchActivationQuant(
     }
 
     dim3 grid(n);
-    if (input.dataType == fastllm::DataType::FLOAT16) {
+    if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmCudaW4A8QuantizeActivationPerTokenKernel<<<
             grid, W4A8_FP8_QUANT_THREADS, 0, stream>>>(
                 (const half*)inputData, fp8, tokenScales, n, m);
@@ -589,7 +589,7 @@ static bool FastllmCudaW4A8EncodeAndReorderInt4B(uint8_t *rawPackedWeight,
     auto packedPtr = reinterpret_cast<QuantType*>(cutlassPackedWeight);
     size_t numInt4Elems = (size_t)inChannels * outChannels;
 
-    if (!fastllm::cuda::w4a8::EncodeInt4ForCutlass(rawPtr, packedPtr, numInt4Elems)) {
+    if (!weaveinfer::cuda::w4a8::EncodeInt4ForCutlass(rawPtr, packedPtr, numInt4Elems)) {
         return false;
     }
 
@@ -651,7 +651,7 @@ static bool FastllmCudaW4A8DispatchForOutputType(
         schedule = "128x256_2x1x1";
     }
 
-#define FASTLLM_W4A8_DISPATCH(SCHEDULE, TILE_M, TILE_N, CLUSTER_M, CLUSTER_N, CLUSTER_K) \
+#define WEAVEINFER_W4A8_DISPATCH(SCHEDULE, TILE_M, TILE_N, CLUSTER_M, CLUSTER_N, CLUSTER_K) \
     if (schedule == SCHEDULE) { \
         using Kernel = FastllmCudaW4A8GemmKernel<OutType, Shape<Int<TILE_M>, Int<TILE_N>>, \
                                                 Shape<Int<CLUSTER_M>, Int<CLUSTER_N>, Int<CLUSTER_K>>>; \
@@ -659,23 +659,23 @@ static bool FastllmCudaW4A8DispatchForOutputType(
                            output, n, k, m, stream); \
     }
 
-    FASTLLM_W4A8_DISPATCH("256x128_1x1x1", 256, 128, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("256x64_1x1x1", 256, 64, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("256x32_1x1x1", 256, 32, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("256x16_1x1x1", 256, 16, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x256_2x1x1", 128, 256, 2, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x256_1x1x1", 128, 256, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x128_1x1x1", 128, 128, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x64_1x1x1", 128, 64, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x32_1x1x1", 128, 32, 1, 1, 1)
-    FASTLLM_W4A8_DISPATCH("128x16_1x1x1", 128, 16, 1, 1, 1)
-#undef FASTLLM_W4A8_DISPATCH
+    WEAVEINFER_W4A8_DISPATCH("256x128_1x1x1", 256, 128, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("256x64_1x1x1", 256, 64, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("256x32_1x1x1", 256, 32, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("256x16_1x1x1", 256, 16, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x256_2x1x1", 128, 256, 2, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x256_1x1x1", 128, 256, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x128_1x1x1", 128, 128, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x64_1x1x1", 128, 64, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x32_1x1x1", 128, 32, 1, 1, 1)
+    WEAVEINFER_W4A8_DISPATCH("128x16_1x1x1", 128, 16, 1, 1, 1)
+#undef WEAVEINFER_W4A8_DISPATCH
     return false;
 }
 
-static bool FastllmCudaW4A8RunGemm(const fastllm::Data &output,
+static bool FastllmCudaW4A8RunGemm(const weaveinfer::Data &output,
                                    const W4A8ActivationScratch &activation,
-                                   const fastllm::Data &weight,
+                                   const weaveinfer::Data &weight,
                                    void *outputData,
                                    int n,
                                    int m,
@@ -690,7 +690,7 @@ static bool FastllmCudaW4A8RunGemm(const fastllm::Data &output,
         return false;
     }
 
-    const fastllm::W4A8CudaWeightCache &cache = cacheIt->second;
+    const weaveinfer::W4A8CudaWeightCache &cache = cacheIt->second;
     if (cache.packedWeight == nullptr || cache.packedGroupScales == nullptr ||
         cache.channelScales == nullptr) {
         return false;
@@ -703,12 +703,12 @@ static bool FastllmCudaW4A8RunGemm(const fastllm::Data &output,
     const float *channelScales =
         reinterpret_cast<const float*>(cache.channelScales);
 
-    if (output.dataType == fastllm::DataType::FLOAT16) {
+    if (output.dataType == weaveinfer::DataType::FLOAT16) {
         return FastllmCudaW4A8DispatchForOutputType(
             activation.fp8, packedWeight, packedGroupScales, channelScales,
             activation.tokenScales, (cutlass::half_t*)outputData, n, m, k, stream);
     }
-    if (output.dataType == fastllm::DataType::BFLOAT16) {
+    if (output.dataType == weaveinfer::DataType::BFLOAT16) {
         return FastllmCudaW4A8DispatchForOutputType(
             activation.fp8, packedWeight, packedGroupScales, channelScales,
             activation.tokenScales, (cutlass::bfloat16_t*)outputData, n, m, k, stream);
@@ -716,14 +716,14 @@ static bool FastllmCudaW4A8RunGemm(const fastllm::Data &output,
     return false;
 }
 
-static size_t FastllmCudaW4A8SourceScaleCount(const fastllm::Data &weight) {
-    return weight.dataType == fastllm::DataType::INT4_W4A8
+static size_t FastllmCudaW4A8SourceScaleCount(const weaveinfer::Data &weight) {
+    return weight.dataType == weaveinfer::DataType::INT4_W4A8
         ? weight.w4a8GroupScales.size()
         : weight.scales.size();
 }
 
-static const void *FastllmCudaW4A8SourceScaleData(const fastllm::Data &weight) {
-    return weight.dataType == fastllm::DataType::INT4_W4A8
+static const void *FastllmCudaW4A8SourceScaleData(const weaveinfer::Data &weight) {
+    return weight.dataType == weaveinfer::DataType::INT4_W4A8
         ? static_cast<const void*>(weight.w4a8GroupScales.data())
         : static_cast<const void*>(weight.scales.data());
 }
@@ -735,16 +735,16 @@ static float FastllmCudaW4A8BFloat16ToFloat(uint16_t bits) {
     return result;
 }
 
-static float FastllmCudaW4A8SourceScaleAt(const fastllm::Data &weight,
+static float FastllmCudaW4A8SourceScaleAt(const weaveinfer::Data &weight,
                                           size_t index) {
-    if (weight.dataType == fastllm::DataType::INT4_W4A8) {
+    if (weight.dataType == weaveinfer::DataType::INT4_W4A8) {
         return FastllmCudaW4A8BFloat16ToFloat(weight.w4a8GroupScales[index]);
     }
     return weight.scales[index];
 }
 
 static bool FastllmCudaW4A8BuildScaleCaches(
-    const fastllm::Data &weight,
+    const weaveinfer::Data &weight,
     int m,
     int k,
     cutlass::Array<W4A8MmaType, W4A8_SCALE_PACK_SIZE> **packedGroupScales,
@@ -845,7 +845,7 @@ static void FastllmCudaW4A8ReleaseActivationScratch(W4A8ActivationScratch &scrat
     scratch = W4A8ActivationScratch{};
 }
 
-static bool FastllmCudaW4A8QuantizeActivation(const fastllm::Data &input,
+static bool FastllmCudaW4A8QuantizeActivation(const weaveinfer::Data &input,
                                               const void *inputData,
                                               int n,
                                               int m,
@@ -874,9 +874,9 @@ static bool FastllmCudaW4A8QuantizeActivation(const fastllm::Data &input,
     return true;
 }
 
-static bool FastllmCudaW4A8ApplyFloatBias(const fastllm::Data &output,
+static bool FastllmCudaW4A8ApplyFloatBias(const weaveinfer::Data &output,
                                           void *outputData,
-                                          const fastllm::Data &bias,
+                                          const weaveinfer::Data &bias,
                                           int n,
                                           int k) {
     if (bias.dims.empty()) {
@@ -884,17 +884,17 @@ static bool FastllmCudaW4A8ApplyFloatBias(const fastllm::Data &output,
     }
     if (outputData == nullptr ||
         bias.cudaData == nullptr ||
-        bias.dataType != fastllm::DataType::FLOAT32 ||
+        bias.dataType != weaveinfer::DataType::FLOAT32 ||
         bias.Count(0) != k) {
         return false;
     }
 
     int threads = 256;
     int blocks = (int)std::min<size_t>(4096, ((size_t)n * k + threads - 1) / threads);
-    if (output.dataType == fastllm::DataType::FLOAT16) {
+    if (output.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmCudaW4A8AddFloatBiasKernel<<<blocks, threads>>>(
             (half*)outputData, (const float*)bias.cudaData, n, k);
-    } else if (output.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (output.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmCudaW4A8AddFloatBiasKernel<<<blocks, threads>>>(
             (__nv_bfloat16*)outputData, (const float*)bias.cudaData, n, k);
     } else {
@@ -903,7 +903,7 @@ static bool FastllmCudaW4A8ApplyFloatBias(const fastllm::Data &output,
     return cudaGetLastError() == cudaSuccess;
 }
 
-static void FastllmCudaW4A8ReleaseCacheEntry(fastllm::W4A8CudaWeightCache &cache) {
+static void FastllmCudaW4A8ReleaseCacheEntry(weaveinfer::W4A8CudaWeightCache &cache) {
     int originalDevice = FastllmCudaGetDevice();
     if (cache.deviceId >= 0 && cache.deviceId != originalDevice) {
         FastllmCudaSetDevice(cache.deviceId);
@@ -920,10 +920,10 @@ static void FastllmCudaW4A8ReleaseCacheEntry(fastllm::W4A8CudaWeightCache &cache
     if (cache.deviceId >= 0 && cache.deviceId != originalDevice) {
         FastllmCudaSetDevice(originalDevice);
     }
-    cache = fastllm::W4A8CudaWeightCache();
+    cache = weaveinfer::W4A8CudaWeightCache();
 }
 
-static bool FastllmCudaW4A8HasPackedWeightCache(const fastllm::Data &weight,
+static bool FastllmCudaW4A8HasPackedWeightCache(const weaveinfer::Data &weight,
                                                 int m,
                                                 int k,
                                                 int deviceId) {
@@ -931,7 +931,7 @@ static bool FastllmCudaW4A8HasPackedWeightCache(const fastllm::Data &weight,
     if (it == weight.w4a8CudaCaches.end()) {
         return false;
     }
-    const fastllm::W4A8CudaWeightCache &meta = it->second;
+    const weaveinfer::W4A8CudaWeightCache &meta = it->second;
     size_t sourceScaleCount = FastllmCudaW4A8SourceScaleCount(weight);
     return meta.magic == W4A8_CACHE_MAGIC &&
            meta.deviceId == deviceId &&
@@ -950,7 +950,7 @@ static bool FastllmCudaW4A8HasPackedWeightCache(const fastllm::Data &weight,
            meta.channelScaleBytes == (size_t)k * sizeof(float);
 }
 
-static bool FastllmCudaW4A8EnsurePackedWeightCache(fastllm::Data &weight,
+static bool FastllmCudaW4A8EnsurePackedWeightCache(weaveinfer::Data &weight,
                                                    int m,
                                                    int k) {
     if (!FastllmCudaW4A8CanUseWeightSource(weight, m, k)) {
@@ -982,7 +982,7 @@ static bool FastllmCudaW4A8EnsurePackedWeightCache(fastllm::Data &weight,
     }
 
     int threads = 256;
-    if (weight.dataType == fastllm::DataType::INT4_W4A8) {
+    if (weight.dataType == weaveinfer::DataType::INT4_W4A8) {
         FastllmCudaW4A8ConvertUint4B8ToSignedInt4Kernel<<<
             (packedBytes + threads - 1) / threads, threads>>>(
                 (const uint8_t*)weight.cudaData, rawPackedWeight, packedBytes);
@@ -1013,7 +1013,7 @@ static bool FastllmCudaW4A8EnsurePackedWeightCache(fastllm::Data &weight,
     }
 
     FastllmCudaFree(rawPackedWeight);
-    fastllm::W4A8CudaWeightCache cache;
+    weaveinfer::W4A8CudaWeightCache cache;
     cache.magic = W4A8_CACHE_MAGIC;
     cache.deviceId = deviceId;
     cache.sourceType = weight.dataType;
@@ -1037,14 +1037,14 @@ static bool FastllmCudaW4A8EnsurePackedWeightCache(fastllm::Data &weight,
 
 } // namespace
 
-bool FastllmCudaW4A8PrepareWeightCache(fastllm::Data &weight,
+bool FastllmCudaW4A8PrepareWeightCache(weaveinfer::Data &weight,
                                        int inChannels,
                                        int outChannels) {
     return FastllmCudaW4A8EnsurePackedWeightCache(
         weight, inChannels, outChannels);
 }
 
-void FastllmCudaReleaseW4A8WeightCache(fastllm::Data &weight) {
+void FastllmCudaReleaseW4A8WeightCache(weaveinfer::Data &weight) {
     std::lock_guard<std::mutex> guard(g_w4a8WeightCacheMutex);
     for (auto &entry : weight.w4a8CudaCaches) {
         FastllmCudaW4A8ReleaseCacheEntry(entry.second);
@@ -1053,7 +1053,7 @@ void FastllmCudaReleaseW4A8WeightCache(fastllm::Data &weight) {
 }
 
 bool FastllmCudaW4A8QuantizeActivationPerToken(
-    const fastllm::Data &input, int n, int m,
+    const weaveinfer::Data &input, int n, int m,
     void *fp8Data, float *tokenScales) {
     void *inputData = FastllmCudaPrepareInput(input);
     if (inputData == nullptr) {
@@ -1067,7 +1067,7 @@ bool FastllmCudaW4A8QuantizeActivationPerToken(
 }
 
 bool FastllmCudaW4A8QuantizeActivationPerTokenStream(
-    const fastllm::Data &input, int n, int m,
+    const weaveinfer::Data &input, int n, int m,
     void *fp8Data, float *tokenScales, void *streamPtr) {
     void *inputData = FastllmCudaPrepareInput(input);
     if (inputData == nullptr) {
@@ -1083,7 +1083,7 @@ bool FastllmCudaW4A8QuantizeActivationPerTokenStream(
 }
 
 bool FastllmCudaInspectW4A8Activation(
-    const fastllm::Data &input, int n, int m,
+    const weaveinfer::Data &input, int n, int m,
     std::vector<uint8_t> &fp8Bytes, std::vector<float> &tokenScales) {
     fp8Bytes.clear();
     tokenScales.clear();
@@ -1113,13 +1113,13 @@ bool FastllmCudaInspectW4A8Activation(
     }
     return copied;
 }
-bool TryCudaCutlassW4A8(const fastllm::Data &input, fastllm::Data &weight,
-                        const fastllm::Data &bias, fastllm::Data &output,
+bool TryCudaCutlassW4A8(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                        const weaveinfer::Data &bias, weaveinfer::Data &output,
                         int n, int m, int k) {
     // INT4_W4A8 is the model-owned compressed-tensors format and therefore
     // uses the production path automatically. The environment switches remain
     // development-only opt-ins for the legacy signed INT4_GROUP adapter.
-    bool productionW4A8 = weight.dataType == fastllm::DataType::INT4_W4A8;
+    bool productionW4A8 = weight.dataType == weaveinfer::DataType::INT4_W4A8;
     bool prepareCache = productionW4A8 || FastllmCudaW4A8PrepareCacheEnabled();
     bool prepareActivation = productionW4A8 || FastllmCudaW4A8PrepareActivationEnabled();
     bool prepareOutput = productionW4A8 || FastllmCudaW4A8PrepareOutputEnabled();

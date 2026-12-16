@@ -7,7 +7,7 @@
 #include <unistd.h>
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 /**
  * 在进程内拼好整条权重诊断，再写入共享的标准错误流。
  *
@@ -49,4 +49,4 @@ inline void WriteWeightTrace(const char *format, Args... args) {
     std::fwrite(data, 1, static_cast<size_t>(length), stderr);
 #endif
 }
-} // namespace fastllm
+} // namespace weaveinfer

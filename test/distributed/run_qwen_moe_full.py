@@ -20,9 +20,9 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report, case_process, wait_case, parse_report
 from qwen_moe_reference import fixture, full_logits
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession, BACKEND
-from fastllm_pytools.qwen3_process_session import GenerationCancelled, GenerationObserverError
-from fastllm_pytools.qwen3_process_chat import MAX_CONTEXT_TOKENS
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession, BACKEND
+from weaveinfer.qwen3_process_session import GenerationCancelled, GenerationObserverError
+from weaveinfer.qwen3_process_chat import MAX_CONTEXT_TOKENS
 from generation_alignment import POLICY_SOURCE, compare_generation, compare_generation_all, validate_policy
 
 
@@ -603,7 +603,7 @@ class Suite:
                             responses.append(result)
                     record['states'] = session._states
                     if getattr(self.args, 'batch_invariant', False):
-                        from fastllm_pytools.moe_batch_invariant import BACKEND as GEMM_BACKEND
+                        from weaveinfer.moe_batch_invariant import BACKEND as GEMM_BACKEND
                         require(all(s.get('expert_gemm_submissions', 0) > 0 and
                                     s.get('expert_gemm_backend') == GEMM_BACKEND for s in session._states),
                                 'benchmark missed requested SM70 expert GEMM backend')
@@ -823,7 +823,7 @@ def main():
         elif args.model:
             # 在CPU统一Prompt ID；两种验收模式均分开加载后端，避免显存争用。
             from transformers import AutoTokenizer
-            from fastllm_pytools.qwen3_process_chat import prepare_request
+            from weaveinfer.qwen3_process_chat import prepare_request
             tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True, trust_remote_code=False)
             prompts = [prepare_request(args.model, tokenizer, None, messages=row['messages'],
                         max_new_tokens=row['max_new_tokens'], ignore_eos=True, seed=20261114)

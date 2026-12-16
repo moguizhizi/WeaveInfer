@@ -32,7 +32,7 @@ for proc in sorted(Path('/proc').glob('[0-9]*'), key=lambda p: int(p.name)):
         continue
     try:
         args = proc.joinpath('cmdline').read_bytes().decode(errors='replace').rstrip('\0').split('\0')
-        if not any('fastllm' in a or '/test/distributed/' in a for a in args):
+        if not any('weaveinfer' in a.lower() or 'fastllm' in a or '/test/distributed/' in a for a in args):
             continue
         stat = proc.joinpath('stat').read_text().rsplit(')', 1)[1].split()
         result['processes'].append(dict(pid=int(proc.name), state=stat[0], start_ticks=int(stat[19]),

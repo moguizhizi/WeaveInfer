@@ -76,28 +76,28 @@ warp-specialized IO pipeline。
 需要启用总 Triton 开关：
 
 ```bash
-FASTLLM_CUDA_TRITON=1
+WEAVEINFER_CUDA_TRITON=1
 ```
 
 相关环境变量：
 
 | 环境变量 | 默认值 | 作用 |
 |---|---:|---|
-| `FASTLLM_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE` | `1` | sparse decode Triton 总开关 |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120` | `1` | SM12x 专用路径 |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_SIZE` | `16` | SM12x candidate tile，可选 16/32/64 |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_WARPS` | `8` | SM12x split kernel warps |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_SPLIT_SIZE` | `8` | 通用路径 split size，可选 8/16/32/64 |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_SPLIT_WARPS` | `4` | 通用 split kernel warps |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_MERGE_BLOCK_D` | `32` | merge kernel 的输出维 tile |
-| `FASTLLM_CUDA_TRITON_DSV4_SPARSE_MERGE_WARPS` | `4` | merge kernel warps |
+| `WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE` | `1` | sparse decode Triton 总开关 |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120` | `1` | SM12x 专用路径 |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_SIZE` | `16` | SM12x candidate tile，可选 16/32/64 |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120_SPLIT_WARPS` | `8` | SM12x split kernel warps |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SPLIT_SIZE` | `8` | 通用路径 split size，可选 8/16/32/64 |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SPLIT_WARPS` | `4` | 通用 split kernel warps |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_MERGE_BLOCK_D` | `32` | merge kernel 的输出维 tile |
+| `WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_MERGE_WARPS` | `4` | merge kernel warps |
 
 推荐 TP8 decode 同时开启：
 
 ```bash
-FASTLLM_CUDA_GRAPH=1
-FASTLLM_CUDA_CUSTOM_ALLREDUCE=1
-FASTLLM_CUDA_TRITON=1
+WEAVEINFER_CUDA_GRAPH=1
+WEAVEINFER_CUDA_CUSTOM_ALLREDUCE=1
+WEAVEINFER_CUDA_TRITON=1
 ```
 
 ## 性能结果
@@ -119,7 +119,7 @@ FastLLM 新主核平均 4.079 us，merge 平均 1.716 us。相对旧 FastLLM cor
 
 ### 全模型 TP8，input 128 / output 256
 
-固定 `FASTLLM_CUDA_GRAPH=1` 和 `FASTLLM_CUDA_CUSTOM_ALLREDUCE=1`：
+固定 `WEAVEINFER_CUDA_GRAPH=1` 和 `WEAVEINFER_CUDA_CUSTOM_ALLREDUCE=1`：
 
 | 指标 | 优化前 | SM120 fast path | 变化 |
 |---|---:|---:|---:|
@@ -141,7 +141,7 @@ FastLLM 新主核平均 4.079 us，merge 平均 1.716 us。相对旧 FastLLM cor
 
 SM120 路径的 BF16 tensor-core reduction 顺序与原 FP32 serial reduction 不同，
 所以不承诺 bit-exact decode logits。需要严格复现旧 FastLLM logits 时，可设置
-`FASTLLM_CUDA_TRITON_DSV4_SPARSE_SM120=0` 使用通用 FP32 split-K 路径。
+`WEAVEINFER_CUDA_TRITON_DSV4_SPARSE_SM120=0` 使用通用 FP32 split-K 路径。
 
 ## 后续重点
 

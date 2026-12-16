@@ -1,11 +1,11 @@
 
-#ifndef FASTLLM_BERT_H
-#define FASTLLM_BERT_H
+#ifndef WEAVEINFER_BERT_H
+#define WEAVEINFER_BERT_H
 
 #include "basellm.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     // 类BERT类大模型基础类
     // 支持Compute-Score，计算两个token序列的相似程度（用于reranker)
     // 支持Embedding，生成token序列的向量
@@ -77,4 +77,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_BERT_H
+#endif //WEAVEINFER_BERT_H

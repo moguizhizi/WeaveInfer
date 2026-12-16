@@ -1,6 +1,6 @@
 #include "pd_bindings.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 建立唯一原生调度表；未知入口拒绝，不执行 Python 核心回退。 */
 Handlers MakeHandlers() {
@@ -16,7 +16,7 @@ Handlers MakeHandlers() {
     return result;
 }
 std::string &Package() {
-    static std::string package = "fastllm_pytools.pd";
+    static std::string package = "weaveinfer.pd";
     return package;
 }
 O Invoke(const std::string &name, D arguments) {
@@ -27,10 +27,10 @@ O Invoke(const std::string &name, D arguments) {
     return found->second(std::move(arguments));
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer
 
 PYBIND11_MODULE(_pd_core, module) {
-    using namespace fastllm::pd;
+    using namespace weaveinfer::pd;
     module.attr("abi_version") = 1;
     module.attr("implementation") = "cpp";
     module.attr("compiler") = __VERSION__;
@@ -43,7 +43,7 @@ PYBIND11_MODULE(_pd_core, module) {
     module.attr("host_arch") = "other";
 #endif
     module.def("configure", [](const std::string &package) {
-        require(package == "fastllm_pytools.pd" || package == "ftllm.pd", "unsupported PD package name");
+        require(package == "weaveinfer.pd", "unsupported PD package name");
         Package() = package;
     });
     module.def("invoke", &Invoke);

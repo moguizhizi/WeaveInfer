@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     static float DeepSeekV4HcPreSigmoidFloat(float x) {
         if (x >= 0.0f) {
             float z = std::exp(-x);
@@ -599,7 +599,7 @@ namespace fastllm {
             "DeepSeekV4 indexer preprocessing requires a power-of-two "
             "dimension divisible by 32.\n");
         bool useFp4Simd = !DeepSeekV4HcPreEnvFlagEnabled(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
         std::vector<float> ropeCos, ropeSin;
         DeepSeekV4BuildRotaryCache(
             seqlen, ropeDim, ropeBase, startPos, originalSeqLen,
@@ -724,8 +724,8 @@ namespace fastllm {
         }
     }
 
-    void CpuScaleQRatoryOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuScaleQRatoryOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -778,8 +778,8 @@ namespace fastllm {
         DeepSeekV4HcPreWriteFloatData(qv, q);
     }
 
-    void CpuDeepSeekV4RotaryQuantOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4RotaryQuantOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int ropeDim = intParams.find("ropeDim") != intParams.end() ? intParams.find("ropeDim")->second : 0;
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -814,7 +814,7 @@ namespace fastllm {
     static inline double DeepSeekV4SparseAttentionDot(
             const float *a, const float *b, int len) {
         static const bool disableSimd = DeepSeekV4HcPreEnvFlagEnabled(
-            "FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_SIMD");
+            "WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_SIMD");
         int i = 0;
         double sum = 0.0;
         if (!disableSimd) {
@@ -1083,9 +1083,9 @@ namespace fastllm {
     };
 
     void CpuDeepSeekV4SparseAttentionOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &output = *(datas.find("output")->second);
         output.dataType = DataType::BFLOAT16;
@@ -1093,9 +1093,9 @@ namespace fastllm {
     }
 
     void CpuDeepSeekV4SparseAttentionOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kv = *(datas.find("kv")->second);
         Data &attnSink = *(datas.find("attnSink")->second);
@@ -1186,7 +1186,7 @@ namespace fastllm {
         int threadCount = std::min(availableThreads, totalTokens);
         if (threadCount > 1 &&
             !DeepSeekV4HcPreEnvFlagEnabled(
-                "FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL")) {
+                "WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL")) {
             std::vector<DeepSeekV4SparseAttentionTokenTask*> tasks;
             tasks.reserve(threadCount);
             for (int thread = 0; thread < threadCount; thread++) {
@@ -1517,9 +1517,9 @@ namespace fastllm {
     };
 
     void CpuDeepSeekV4SparseAttentionDecodeCachedOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &output = *(datas.find("output")->second);
         output.dataType = DataType::BFLOAT16;
@@ -1527,9 +1527,9 @@ namespace fastllm {
     }
 
     void CpuDeepSeekV4SparseAttentionDecodeCachedOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &windowKV = *(datas.find("windowKV")->second);
         Data &compressedKV = *(datas.find("compressedKV")->second);
@@ -1749,7 +1749,7 @@ namespace fastllm {
             const float *precomputedScores = nullptr;
             if (candidateCount >= 256 && availableThreads > totalBlocks &&
                 !DeepSeekV4HcPreEnvFlagEnabled(
-                    "FASTLLM_DSV4_DISABLE_CPU_SPARSE_SCORE_SPLIT")) {
+                    "WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_SCORE_SPLIT")) {
                 const int totalScoreUnits = totalBlocks * candidateCount;
                 const int scoreThreads = std::min(
                     {availableThreads, 40, totalScoreUnits});
@@ -2202,7 +2202,7 @@ namespace fastllm {
             std::vector<float> qByDim(useHeadSimd ? heads * dim : 0);
             bool useEightBlocks =
                 !DeepSeekV4HcPreEnvFlagEnabled(
-                    "FASTLLM_DSV4_DISABLE_CPU_INDEXER_8BLOCK");
+                    "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_8BLOCK");
 #endif
             scores.reserve(blocks);
             ranked.reserve(blocks);
@@ -2336,9 +2336,9 @@ namespace fastllm {
     };
 
     void CpuDeepSeekV4IndexerTopKOp::Reshape(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &compressedKV = *(datas.find("compressedKV")->second);
         Data &output = *(datas.find("output")->second);
@@ -2350,9 +2350,9 @@ namespace fastllm {
     }
 
     void CpuDeepSeekV4IndexerTopKOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &weights = *(datas.find("weights")->second);
         Data &compressedKV = *(datas.find("compressedKV")->second);
@@ -2400,15 +2400,15 @@ namespace fastllm {
         auto weightValues = DeepSeekV4HcPreReadFloatData(weights);
         auto kvValues = DeepSeekV4HcPreReadFloatData(compressedKV);
         bool fusedPrepare = !DeepSeekV4HcPreEnvFlagEnabled(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
         bool useHeadSimd = false;
 #if defined(__AVX512F__)
         useHeadSimd = heads == 64 && dim == 128 &&
             !DeepSeekV4HcPreEnvFlagEnabled(
-                "FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
+                "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
 #endif
         bool useFp4Simd = !DeepSeekV4HcPreEnvFlagEnabled(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
         std::vector<float> qValues;
         const float *preparedQ = nullptr;
         const float *ropeCos = nullptr;
@@ -2648,8 +2648,8 @@ namespace fastllm {
         }
     }
 
-    void CpuDeepSeekV4WoAOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4WoAOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -2665,13 +2665,13 @@ namespace fastllm {
         AssertInFastLLM(weight.Count(0) == (uint64_t)groups * oRank * groupDim,
                         "DeepSeekV4WoA error: weight shape mismatch.\n");
 
-        const bool profileWoALinear = GetFastllmEnv().printProfile;
+        const bool profileWoALinear = GetWeaveInferEnv().printProfile;
         const int tokens = bsz * seqlen;
         auto *pool = GetAlivePool();
         int threadNum = (int)pool->threads.size();
         bool useFastFloat16Path = weight.dataType == DataType::FLOAT16 &&
                                   !DeepSeekV4HcPreEnvFlagEnabled(
-                                      "FASTLLM_DSV4_DISABLE_CPU_WOA_FAST");
+                                      "WEAVEINFER_DSV4_DISABLE_CPU_WOA_FAST");
 
         if (useFastFloat16Path && tokens > 1) {
             AssertInFastLLM(
@@ -2943,7 +2943,7 @@ namespace fastllm {
         auto *pool = GetAlivePool();
         int threadNum = std::min((int)pool->threads.size(), (int)std::min<uint64_t>(total, 64));
         if (threadNum <= 1 || total < 4096 ||
-            DeepSeekV4HcPreEnvFlagEnabled("FASTLLM_DSV4_DISABLE_CPU_COMPRESSKV_PARALLEL")) {
+            DeepSeekV4HcPreEnvFlagEnabled("WEAVEINFER_DSV4_DISABLE_CPU_COMPRESSKV_PARALLEL")) {
             DeepSeekV4BuildCompressedKVFromRawReferenceOp(
                 kv.data(), score.data(), ape.data(), compressed.data(), 0, total,
                 bsz, rawTokenBase, rawLen, blockStart, blockCount,
@@ -3016,9 +3016,9 @@ namespace fastllm {
     }
 
     void CpuDeepSeekV4BuildCompressedKVFromRawOp::Run(const std::string &opType,
-                                                      const fastllm::DataDict &datas,
-                                                      const fastllm::FloatDict &floatParams,
-                                                      const fastllm::IntDict &intParams) {
+                                                      const weaveinfer::DataDict &datas,
+                                                      const weaveinfer::FloatDict &floatParams,
+                                                      const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("kv")->second);
         Data &score = *(datas.find("score")->second);
         Data &ape = *(datas.find("ape")->second);
@@ -3326,8 +3326,8 @@ namespace fastllm {
         }
     }
 
-    void CpuDeepSeekV4HcPreOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4HcPreOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &hcFn = *(datas.find("hcFn")->second);
         Data &hcScale = *(datas.find("hcScale")->second);
@@ -3357,8 +3357,8 @@ namespace fastllm {
         comb.Resize({bsz, seqlen, hcMult, hcMult});
     }
 
-    void CpuDeepSeekV4HcPreOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4HcPreOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                   const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &hcFn = *(datas.find("hcFn")->second);
         Data &hcScale = *(datas.find("hcScale")->second);
@@ -3495,8 +3495,8 @@ namespace fastllm {
         DeepSeekV4HcPreWriteFloatData(y, output);
     }
 
-    void CpuDeepSeekV4HcPostOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4HcPostOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &residual = *(datas.find("residual")->second);
         Data &post = *(datas.find("post")->second);
@@ -3558,8 +3558,8 @@ namespace fastllm {
         }
     };
 
-    void CpuDeepSeekV4HcPostOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4HcPostOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &residual = *(datas.find("residual")->second);
         Data &postData = *(datas.find("post")->second);
@@ -3575,7 +3575,7 @@ namespace fastllm {
             postData.cpuData != nullptr && combData.cpuData != nullptr &&
             &output != &residual &&
             !DeepSeekV4HcPreEnvFlagEnabled(
-                "FASTLLM_DSV4_DISABLE_CPU_HCPOST_FAST")) {
+                "WEAVEINFER_DSV4_DISABLE_CPU_HCPOST_FAST")) {
             output.Allocate(false);
             std::vector<MultiThreadBaseOp*> ops;
             ops.reserve(tokens * hcMult);
@@ -3628,8 +3628,8 @@ namespace fastllm {
         DeepSeekV4HcPreWriteFloatData(y, output);
     }
 
-    void CpuDeepSeekV4StoreWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4StoreWindowKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         Data &windowKV = *(datas.find("cache")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;
@@ -3672,8 +3672,8 @@ namespace fastllm {
         windowKV.SetKVCache();
     }
 
-    void CpuDeepSeekV4UpdateWindowKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuDeepSeekV4UpdateWindowKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &kv = *(datas.find("input")->second);
         Data &windowKV = *(datas.find("cache")->second);
         int startPos = intParams.find("startPos") != intParams.end() ? intParams.find("startPos")->second : 0;

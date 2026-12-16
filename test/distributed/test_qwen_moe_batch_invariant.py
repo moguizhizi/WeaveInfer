@@ -13,9 +13,9 @@ from unittest import mock
 import numpy as np
 
 import test_parallel_config
-from fastllm_pytools.moe_batch_invariant import BACKEND, CONFIG, validate_ready
-from fastllm_pytools.parallel_config import prepare_parallel_entry
-from fastllm_pytools.util import make_normal_parser
+from weaveinfer.moe_batch_invariant import BACKEND, CONFIG, validate_ready
+from weaveinfer.parallel_config import prepare_parallel_entry
+from weaveinfer.util import make_normal_parser
 import run_qwen_moe_batch_invariant as full
 import run_sm70_expert_gemm as gemm
 from run_qwen_moe_batch_performance import compare_samples

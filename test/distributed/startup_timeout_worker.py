@@ -7,7 +7,7 @@ import struct
 import sys
 import time
 
-fault = os.environ.get("FASTLLM_TEST_STARTUP_FAULT", "timeout")
+fault = os.environ.get("WEAVEINFER_TEST_STARTUP_FAULT", "timeout")
 if fault == "timeout":
     time.sleep(120)
 else:

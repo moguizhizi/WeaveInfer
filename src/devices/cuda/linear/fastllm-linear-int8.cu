@@ -175,7 +175,7 @@ void LaunchFastllmGemmFp32Int8(float *input, uint8_t *weight, float *output, flo
     }
 }
 
-static void FastllmCudaInt8EnsureScalesZerosAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt8EnsureScalesZerosAndBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr) {
         return;
     }
@@ -212,7 +212,7 @@ static void FastllmCudaInt8EnsureScalesZerosAndBiasOnDevice(fastllm::Data &weigh
     }
 }
 
-bool FastllmCudaMatMulFloatInt8(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatInt8(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt8EnsureScalesZerosAndBiasOnDevice(weight, bias, k);
 
     float *cudaScales = (float*)weight.extraCudaData[0];
@@ -322,7 +322,7 @@ void LaunchFastllmGemmFp16Int8(half *input, uint8_t *weight, half *output, half 
     }
 }
 
-static void FastllmCudaInt8EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaInt8EnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr) {
         return;
     }
@@ -369,7 +369,7 @@ namespace {
         int gateupRows = 0;
     };
 
-    static bool PrepareInt8MoeBatch1Table(fastllm::Data **weights,
+    static bool PrepareInt8MoeBatch1Table(weaveinfer::Data **weights,
                                           int weightsBatch,
                                           Int8MoeBatch1Table &table) {
         if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) != 0 ||
@@ -378,10 +378,10 @@ namespace {
             return false;
         }
         const int expertCount = weightsBatch / 2 - 1;
-        fastllm::Data &firstGateup = *weights[2];
-        fastllm::Data &firstDown = *weights[3];
-        if (firstGateup.dataType != fastllm::DataType::INT8 ||
-            firstDown.dataType != fastllm::DataType::INT8 ||
+        weaveinfer::Data &firstGateup = *weights[2];
+        weaveinfer::Data &firstDown = *weights[3];
+        if (firstGateup.dataType != weaveinfer::DataType::INT8 ||
+            firstDown.dataType != weaveinfer::DataType::INT8 ||
             firstGateup.dims.size() != 2 || firstDown.dims.size() != 2 ||
             (firstGateup.dims[0] & 1) != 0) {
             return false;
@@ -396,11 +396,11 @@ namespace {
         }
 
         for (int expert = 0; expert < expertCount; expert++) {
-            fastllm::Data *gateup = weights[(expert + 1) * 2];
-            fastllm::Data *down = weights[(expert + 1) * 2 + 1];
+            weaveinfer::Data *gateup = weights[(expert + 1) * 2];
+            weaveinfer::Data *down = weights[(expert + 1) * 2 + 1];
             if (gateup == nullptr || down == nullptr ||
-                gateup->dataType != fastllm::DataType::INT8 ||
-                down->dataType != fastllm::DataType::INT8 ||
+                gateup->dataType != weaveinfer::DataType::INT8 ||
+                down->dataType != weaveinfer::DataType::INT8 ||
                 gateup->dims != firstGateup.dims || down->dims != firstDown.dims ||
                 gateup->cudaData == nullptr || down->cudaData == nullptr ||
                 gateup->scales.size() != (size_t)gateupRows ||
@@ -424,8 +424,8 @@ namespace {
             std::vector<float> hostScales(gateupCount + downCount);
             std::vector<uint8_t> hostZeros(gateupCount + downCount);
             for (int expert = 0; expert < expertCount; expert++) {
-                const fastllm::Data &gateup = *weights[(expert + 1) * 2];
-                const fastllm::Data &down = *weights[(expert + 1) * 2 + 1];
+                const weaveinfer::Data &gateup = *weights[(expert + 1) * 2];
+                const weaveinfer::Data &down = *weights[(expert + 1) * 2 + 1];
                 hostPointers[expert] = (uint8_t*)gateup.cudaData;
                 hostPointers[expertCount + expert] = (uint8_t*)down.cudaData;
                 std::copy(gateup.scales.begin(), gateup.scales.end(),
@@ -592,10 +592,10 @@ namespace {
     }
 }
 
-bool FastllmCudaHalfMergeMOEInt8Batch1Indexed(const fastllm::Data &input,
-                                              fastllm::Data &scratch,
-                                              fastllm::Data &output,
-                                              fastllm::Data **weights,
+bool FastllmCudaHalfMergeMOEInt8Batch1Indexed(const weaveinfer::Data &input,
+                                              weaveinfer::Data &scratch,
+                                              weaveinfer::Data &output,
+                                              weaveinfer::Data **weights,
                                               int weightsBatch,
                                               const int32_t *indices,
                                               const float *scores,
@@ -603,8 +603,8 @@ bool FastllmCudaHalfMergeMOEInt8Batch1Indexed(const fastllm::Data &input,
 #ifdef CUDA_NO_TENSOR_CORE
     return false;
 #else
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
         input.dims.size() != 2 || input.dims[0] != 1 ||
         input.cudaData == nullptr || output.cudaData == nullptr ||
         indices == nullptr || scores == nullptr || topk <= 0 || topk > INT8_MOE_WARPS) {
@@ -615,8 +615,8 @@ bool FastllmCudaHalfMergeMOEInt8Batch1Indexed(const fastllm::Data &input,
         input.dims[1] != table.hidden) {
         return false;
     }
-    scratch.dataType = fastllm::DataType::FLOAT16;
-    scratch.dataDevice = fastllm::DataDevice::CUDA;
+    scratch.dataType = weaveinfer::DataType::FLOAT16;
+    scratch.dataDevice = weaveinfer::DataDevice::CUDA;
     scratch.dataDeviceIds = input.dataDeviceIds;
     scratch.Resize({topk, table.inter});
     scratch.Allocate(false);
@@ -647,7 +647,7 @@ bool FastllmCudaHalfMergeMOEInt8Batch1Indexed(const fastllm::Data &input,
 #endif
 }
 
-bool FastllmCudaHalfMatMulFloatInt8(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatInt8(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaInt8EnsureScalesZerosAndBiasOnDevice(weight, bias, k);
     FastllmCudaInt8EnsureHalfBiasOnDevice(weight, bias, k);
 

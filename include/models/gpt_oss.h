@@ -2,8 +2,8 @@
 // Created by huangyuyang on 9/10/25.
 //
 
-#ifndef FASTLLM_GPTOSS_H
-#define FASTLLM_GPTOSS_H
+#ifndef WEAVEINFER_GPTOSS_H
+#define WEAVEINFER_GPTOSS_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class GptOssModel : public basellm {
     public:
         GptOssModel (); // 构造函数
@@ -94,4 +94,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_GPTOSS_H
+#endif //WEAVEINFER_GPTOSS_H

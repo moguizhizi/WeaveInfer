@@ -1,6 +1,6 @@
 #include "pd_service.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 /** 管理服务身份、布局协商及队列准入；HTTP 适配层不参与选择或生命周期判断。 */
 void BindService(Handlers &h) {
@@ -359,4 +359,4 @@ void BindService(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

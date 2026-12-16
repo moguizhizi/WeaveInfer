@@ -520,7 +520,7 @@ __global__ void FastllmGemvFp32Fp16Kernel2MultiRow(float *A, half *B, float *C, 
     __syncthreads();
 }
 
-static void FastllmCudaFP16EnsureBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP16EnsureBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaBiasData;
@@ -535,7 +535,7 @@ static void FastllmCudaFP16EnsureBiasOnDevice(fastllm::Data &weight, const fastl
     }
 }
 
-static void FastllmCudaFP16EnsureBiasHalfOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP16EnsureBiasHalfOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr ||
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         half *cudaBiasData;
@@ -582,7 +582,7 @@ void LaunchFastllmGemmFp32Fp16(float *input, half *weight, float *output, float 
     }
 }
 
-bool FastllmCudaMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP16EnsureBiasOnDevice(weight, bias, k);
     float *cudaBiasData = (float*)weight.extraCudaData[0];
     float *cudaInput = (float*)FastllmCudaPrepareInput(input);
@@ -742,16 +742,16 @@ void LaunchFastllmGemmFp16Fp16AddToNoBias(half *input, half *weight, half *outpu
 FastllmCudaLinearFp16Path FastllmCudaResolveLinearFp16AutoPath(
         int n, int m, int k, bool addTo, bool hasBias) {
     if (n >= 1 && n < 8) {
-        return FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE;
+        return WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE;
     }
     // Qwen3.6's B8 GDN projection is the only N=8 shape where the native
     // multi-row kernel has been verified to beat cuBLAS in both eager and
     // CUDA Graph execution. Keep every other N=8 shape on the established
     // cuBLAS path instead of extrapolating from eager launch overhead.
     if (n == 8 && m == 5120 && k == 48 && !addTo && !hasBias) {
-        return FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE;
+        return WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE;
     }
-    return FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS;
+    return WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS;
 }
 
 namespace {
@@ -846,8 +846,8 @@ namespace {
 }
 
 bool FastllmCudaHalfMatMulFloat16WithPath(
-                                 const fastllm::Data &input, fastllm::Data &weight,
-                                 const fastllm::Data &bias, fastllm::Data &output,
+                                 const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                 const weaveinfer::Data &bias, weaveinfer::Data &output,
                                  int n, int m, int k, bool addTo,
                                  bool allowRouterSpecialization,
                                  FastllmCudaLinearFp16Path path) {
@@ -859,24 +859,24 @@ bool FastllmCudaHalfMatMulFloat16WithPath(
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
 
     bool ok = true;
-    if (path == FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE) {
+    if (path == WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE) {
         ok = n >= 1 && n <= 8 && RunFastllmCudaLinearFp16Native(
             cudaInput, (half *)weight.cudaData, cudaOutput, cudaBiasData,
             n, m, k, addTo, allowRouterSpecialization);
-    } else if (path == FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS) {
+    } else if (path == WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS) {
         ok = RunFastllmCudaLinearFp16Cublas(
             cudaInput, (half *)weight.cudaData, cudaOutput, cudaBiasData,
             n, m, k, addTo);
-    } else if (path == FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO) {
+    } else if (path == WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO) {
         FastllmCudaLinearFp16Path autoPath =
             FastllmCudaResolveLinearFp16AutoPath(
                 n, m, k, addTo, cudaBiasData != nullptr);
-        if (autoPath == FASTLLM_CUDA_LINEAR_FP16_PATH_NATIVE) {
+        if (autoPath == WEAVEINFER_CUDA_LINEAR_FP16_PATH_NATIVE) {
             ok = RunFastllmCudaLinearFp16Native(
                 cudaInput, (half *)weight.cudaData, cudaOutput, cudaBiasData,
                 n, m, k, addTo, allowRouterSpecialization);
         }
-        if (autoPath == FASTLLM_CUDA_LINEAR_FP16_PATH_CUBLAS || !ok) {
+        if (autoPath == WEAVEINFER_CUDA_LINEAR_FP16_PATH_CUBLAS || !ok) {
             ok = RunFastllmCudaLinearFp16Cublas(
                 cudaInput, (half *)weight.cudaData, cudaOutput, cudaBiasData,
                 n, m, k, addTo);
@@ -884,7 +884,7 @@ bool FastllmCudaHalfMatMulFloat16WithPath(
     } else {
         ok = false;
     }
-    if (!ok && path == FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO) {
+    if (!ok && path == WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO) {
         ThrowFastllmCudaLinearFp16CublasError();
     }
 
@@ -894,39 +894,39 @@ bool FastllmCudaHalfMatMulFloat16WithPath(
 }
 
 bool FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
-                                 const fastllm::Data &input, fastllm::Data &weight,
-                                 const fastllm::Data &bias, fastllm::Data &output,
+                                 const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                 const weaveinfer::Data &bias, weaveinfer::Data &output,
                                  int n, int m, int k, bool addTo,
                                  bool allowRouterSpecialization) {
     return FastllmCudaHalfMatMulFloat16WithPath(
         input, weight, bias, output, n, m, k, addTo,
-        allowRouterSpecialization, FASTLLM_CUDA_LINEAR_FP16_PATH_AUTO);
+        allowRouterSpecialization, WEAVEINFER_CUDA_LINEAR_FP16_PATH_AUTO);
 }
 
-bool FastllmCudaHalfMatMulFloat16(const fastllm::Data &input, fastllm::Data &weight,
-                                 const fastllm::Data &bias, fastllm::Data &output,
+bool FastllmCudaHalfMatMulFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                 const weaveinfer::Data &bias, weaveinfer::Data &output,
                                  int n, int m, int k, bool addTo) {
     return FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
         input, weight, bias, output, n, m, k, addTo, true);
 }
 
 bool FastllmCudaQwen35RouterSharedGateFloat16(
-        const fastllm::Data &input,
-        fastllm::Data &routerWeight,
-        fastllm::Data &sharedGateWeight,
-        fastllm::Data &routerOutput,
-        fastllm::Data &sharedGateOutput,
+        const weaveinfer::Data &input,
+        weaveinfer::Data &routerWeight,
+        weaveinfer::Data &sharedGateWeight,
+        weaveinfer::Data &routerOutput,
+        weaveinfer::Data &sharedGateOutput,
         bool sigmoidSharedGate) {
     constexpr int HIDDEN = 2048;
     constexpr int EXPERTS = 256;
     constexpr int MAX_GEMV_ROWS = 7;
     const int inputCount = input.Count(0);
     const int rows = inputCount > 0 ? inputCount / HIDDEN : 0;
-    if (input.dataType != fastllm::DataType::FLOAT16 ||
-        routerWeight.dataType != fastllm::DataType::FLOAT16 ||
-        sharedGateWeight.dataType != fastllm::DataType::FLOAT16 ||
-        routerOutput.dataType != fastllm::DataType::FLOAT16 ||
-        sharedGateOutput.dataType != fastllm::DataType::FLOAT16 ||
+    if (input.dataType != weaveinfer::DataType::FLOAT16 ||
+        routerWeight.dataType != weaveinfer::DataType::FLOAT16 ||
+        sharedGateWeight.dataType != weaveinfer::DataType::FLOAT16 ||
+        routerOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        sharedGateOutput.dataType != weaveinfer::DataType::FLOAT16 ||
         input.dims.empty() ||
         inputCount <= 0 ||
         inputCount % HIDDEN != 0 ||
@@ -1007,9 +1007,9 @@ bool FastllmCudaQwen35RouterSharedGateFloat16(
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloat16AddToNoBias(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, int n, int m, int k) {
-    if (n >= 8 || input.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT16 || output.dataType != fastllm::DataType::FLOAT16) {
+bool FastllmCudaHalfMatMulFloat16AddToNoBias(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, int n, int m, int k) {
+    if (n >= 8 || input.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT16 || output.dataType != weaveinfer::DataType::FLOAT16) {
         return false;
     }
 
@@ -1144,7 +1144,7 @@ void LaunchFastllmGemmFp16Fp16Swiglu(half *input, half *weight, half *output, ha
     }
 }
 
-bool FastllmCudaHalfMatMulFloat16Swiglu(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloat16Swiglu(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (n >= 8) {
         return false;
     }
@@ -1166,7 +1166,7 @@ bool FastllmCudaHalfMatMulFloat16Swiglu(const fastllm::Data &input, fastllm::Dat
 
 // ============ BF16 input × FP16 weight -> BF16 output ============
 
-static void FastllmCudaFP16EnsureBiasBf16OnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP16EnsureBiasBf16OnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     // Store BF16 bias in extraCudaData[1] (extraCudaData[0] is float bias)
     if (weight.cudaData == nullptr || weight.extraCudaData.size() < 2) {
         __nv_bfloat16 *cudaBiasData;
@@ -1220,7 +1220,7 @@ void LaunchFastllmGemmBf16Fp16(__nv_bfloat16 *input, half *weight, __nv_bfloat16
 }
 
 // BF16 input × FP16 weight -> BF16 output
-bool FastllmCudaBFloat16MatMulFloat16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP16EnsureBiasOnDevice(weight, bias, k);
     FastllmCudaFP16EnsureBiasBf16OnDevice(weight, bias, k);
 

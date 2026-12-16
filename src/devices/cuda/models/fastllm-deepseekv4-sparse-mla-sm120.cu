@@ -20,7 +20,7 @@
 
 namespace flashinfer::sparse_mla_sm120 {
 
-#define FASTLLM_DSV4_CUDA_CHECK_BOOL(call)                                  \
+#define WEAVEINFER_DSV4_CUDA_CHECK_BOOL(call)                                  \
   do {                                                                       \
     cudaError_t e = (call);                                                  \
     if (e != cudaSuccess) {                                                  \
@@ -56,13 +56,13 @@ static bool LaunchDecodeDsv4Impl(
   auto kernel =
       sparse_mla_decode_dsv4_kernel<ModelType::DSV4, NUM_HEADS, TOPK,
                                     PAGE_BLOCK_SIZE>;
-  FASTLLM_DSV4_CUDA_CHECK_BOOL(cudaFuncSetAttribute(
+  WEAVEINFER_DSV4_CUDA_CHECK_BOOL(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN_SMEM_BYTES));
 
   int smCount = 0;
   int device = 0;
-  FASTLLM_DSV4_CUDA_CHECK_BOOL(cudaGetDevice(&device));
-  FASTLLM_DSV4_CUDA_CHECK_BOOL(
+  WEAVEINFER_DSV4_CUDA_CHECK_BOOL(cudaGetDevice(&device));
+  WEAVEINFER_DSV4_CUDA_CHECK_BOOL(
       cudaDeviceGetAttribute(&smCount, cudaDevAttrMultiProcessorCount, device));
   int chunksPerBlock = 1;
   float bestGap = 2.0f;
@@ -90,7 +90,7 @@ static bool LaunchDecodeDsv4Impl(
       extraIndices, extraTopkLength, extraTopk,
       extraKvCache == nullptr ? 0 : 64, strideExtraKvBlock, numTokens,
       numSplits, chunksPerBlock, smScale, strideKvBlock);
-  FASTLLM_DSV4_CUDA_CHECK_BOOL(cudaGetLastError());
+  WEAVEINFER_DSV4_CUDA_CHECK_BOOL(cudaGetLastError());
 
   constexpr int MERGE_THREADS = 64;
   constexpr int DIMS_PER_THREAD = KV::D_V / MERGE_THREADS;
@@ -100,7 +100,7 @@ static bool LaunchDecodeDsv4Impl(
   mergeKernel<<<dim3(numTokens, NUM_HEADS), MERGE_THREADS, mergeSmemBytes,
                 stream>>>(midOut, midLse, output, nullptr, attnSink, numTokens,
                           numSplits);
-  FASTLLM_DSV4_CUDA_CHECK_BOOL(cudaGetLastError());
+  WEAVEINFER_DSV4_CUDA_CHECK_BOOL(cudaGetLastError());
   return true;
 }
 
@@ -125,7 +125,7 @@ extern "C" bool FastllmCudaDeepSeekV4SparseMlaSm120Raw(
   }
   using namespace flashinfer::sparse_mla_sm120;
   cudaStream_t cudaStream = reinterpret_cast<cudaStream_t>(stream);
-#define FASTLLM_DSV4_DISPATCH_HEADS(H)                                      \
+#define WEAVEINFER_DSV4_DISPATCH_HEADS(H)                                      \
   if (numHeads == (H)) {                                                     \
     if (extraTopk == 0) {                                                    \
       return LaunchDecodeDsv4Impl<(H), 128, 64>(                            \
@@ -139,12 +139,12 @@ extern "C" bool FastllmCudaDeepSeekV4SparseMlaSm120Raw(
         extraTopkLength, extraTopk, strideExtraKvBlock, numTokens,           \
         numSplits, smScale, strideKvBlock, cudaStream);                      \
   }
-  FASTLLM_DSV4_DISPATCH_HEADS(16)
-  FASTLLM_DSV4_DISPATCH_HEADS(8)
-  FASTLLM_DSV4_DISPATCH_HEADS(32)
-  FASTLLM_DSV4_DISPATCH_HEADS(64)
-  FASTLLM_DSV4_DISPATCH_HEADS(128)
-#undef FASTLLM_DSV4_DISPATCH_HEADS
+  WEAVEINFER_DSV4_DISPATCH_HEADS(16)
+  WEAVEINFER_DSV4_DISPATCH_HEADS(8)
+  WEAVEINFER_DSV4_DISPATCH_HEADS(32)
+  WEAVEINFER_DSV4_DISPATCH_HEADS(64)
+  WEAVEINFER_DSV4_DISPATCH_HEADS(128)
+#undef WEAVEINFER_DSV4_DISPATCH_HEADS
   return false;
 }
 

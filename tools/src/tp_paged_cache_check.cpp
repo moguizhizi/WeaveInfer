@@ -7,7 +7,7 @@
 #include <memory>
 #include <stdexcept>
 
-using namespace fastllm;
+using namespace weaveinfer;
 using json11::Json;
 
 /** 检查真实页管理器输出，不编写另一份前缀索引或淘汰实现。 */

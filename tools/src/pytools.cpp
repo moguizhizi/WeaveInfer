@@ -3,7 +3,7 @@
 //
 
 #include "model.h"
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
 #include "models/qwen3.h"
 #endif
 
@@ -36,11 +36,11 @@ void signal_handler(int signal) {
     }
 }
 
-struct FASTLLM_PYTOOLS_INIT {
-    FASTLLM_PYTOOLS_INIT () {
+struct WEAVEINFER_PYTOOLS_INIT {
+    WEAVEINFER_PYTOOLS_INIT () {
         std::signal(SIGINT, signal_handler);
     }
-} fastllm_pytools_init;
+} weaveinfer_init;
 
 static thread_local std::string fastllmPytoolsWarmupError;
 
@@ -53,11 +53,11 @@ extern "C" {
 
     DLL_EXPORT void set_model_load_progress_callback(FastllmModelLoadProgressCallback callback) {
         if (callback == nullptr) {
-            fastllm::ClearModelLoadProgressCallback();
+            weaveinfer::ClearModelLoadProgressCallback();
             return;
         }
-        fastllm::SetModelLoadProgressCallback(
-            [callback](const fastllm::ModelLoadProgress &progress) {
+        weaveinfer::SetModelLoadProgressCallback(
+            [callback](const weaveinfer::ModelLoadProgress &progress) {
                 callback(progress.stage.c_str(),
                          progress.current,
                          progress.total,
@@ -67,31 +67,31 @@ extern "C" {
     }
 
     DLL_EXPORT void print_cpu_ins() {
-        fastllm::PrintInstructionInfo();
+        weaveinfer::PrintInstructionInfo();
     }
 
     DLL_EXPORT bool has_device(char *deviceType) {
-        return fastllm::HasDeviceType(std::string(deviceType));
+        return weaveinfer::HasDeviceType(std::string(deviceType));
     }
 
     DLL_EXPORT void set_cpu_threads(int threads) {
-        fastllm::SetThreads(threads);
+        weaveinfer::SetThreads(threads);
     }
 
     DLL_EXPORT int get_cpu_threads() {
-        return fastllm::GetThreads();
+        return weaveinfer::GetThreads();
     }
 
     DLL_EXPORT void set_cpu_low_mem(bool low) {
-        fastllm::SetLowMemMode(low);
+        weaveinfer::SetLowMemMode(low);
     }
 
     DLL_EXPORT void set_cuda_embedding(bool cuda_embedding) {
-        fastllm::SetCudaEmbedding(cuda_embedding);
+        weaveinfer::SetCudaEmbedding(cuda_embedding);
     }
 
     DLL_EXPORT void set_cuda_slab(int mb) {
-        fastllm::SetCudaSlabMB(mb);
+        weaveinfer::SetCudaSlabMB(mb);
     }
 
     DLL_EXPORT void disable_cuda_malloc() {
@@ -101,63 +101,63 @@ extern "C" {
     }
 
     DLL_EXPORT void set_cuda_shared_expert(bool cuda_shared_expert) {
-        fastllm::SetCudaSharedExpert(cuda_shared_expert);
+        weaveinfer::SetCudaSharedExpert(cuda_shared_expert);
     }
 
     DLL_EXPORT void set_enable_amx(bool enable_amx) {
-        fastllm::EnableAMX(enable_amx);
+        weaveinfer::EnableAMX(enable_amx);
     }
 
     DLL_EXPORT void set_max_tokens(int max_tokens) {
-        fastllm::SetMaxTokens(max_tokens);
+        weaveinfer::SetMaxTokens(max_tokens);
     }
 
     DLL_EXPORT void set_page_size(int page_size) {
-        fastllm::SetPageLen(page_size);
+        weaveinfer::SetPageLen(page_size);
     }
 
     /** 设置支持双KV布局模型使用的Cache布局。 */
     DLL_EXPORT void set_kv_cache_layout(const char *layout) {
-        fastllm::SetKVCacheLayout(layout == nullptr ? "auto" : layout);
+        weaveinfer::SetKVCacheLayout(layout == nullptr ? "auto" : layout);
     }
 
     /** 设置进程级Attention Backend名称，空字符串等价于auto。 */
     DLL_EXPORT void set_attention_backend(const char *backend) {
-        fastllm::SetAttentionBackend(backend == nullptr ? "auto" : backend);
+        weaveinfer::SetAttentionBackend(backend == nullptr ? "auto" : backend);
     }
 
     /** 设置显式Attention Backend不兼容时是否禁止fallback。 */
     DLL_EXPORT void set_attention_backend_strict(bool strict) {
-        fastllm::SetAttentionBackendStrict(strict);
+        weaveinfer::SetAttentionBackendStrict(strict);
     }
 
     /** 设置是否输出每种静态调用签名的首次Attention路径记录。 */
     DLL_EXPORT void set_attention_backend_trace(bool trace) {
-        fastllm::SetAttentionBackendTrace(trace);
+        weaveinfer::SetAttentionBackendTrace(trace);
     }
 
     DLL_EXPORT void set_gpu_mem_ratio(float ratio) {
-        fastllm::SetGpuMemRatio(ratio);
+        weaveinfer::SetGpuMemRatio(ratio);
     }
 
     DLL_EXPORT bool get_cpu_low_mem(bool low) {
-        return fastllm::GetLowMemMode();
+        return weaveinfer::GetLowMemMode();
     }
 
     DLL_EXPORT void set_kvcache_in_cpu(bool in) {
-        fastllm::SetKVCacheInCPU(in);
+        weaveinfer::SetKVCacheInCPU(in);
     }
 
     DLL_EXPORT bool get_kvcache_in_cpu() {
-        return fastllm::GetKVCacheInCPU();
+        return weaveinfer::GetKVCacheInCPU();
     }
 
     DLL_EXPORT void set_historycache_in_cpu(bool in) {
-        fastllm::SetHistoryCacheInCPU(in);
+        weaveinfer::SetHistoryCacheInCPU(in);
     }
 
     DLL_EXPORT bool get_historycache_in_cpu() {
-        return fastllm::GetHistoryCacheInCPU();
+        return weaveinfer::GetHistoryCacheInCPU();
     }
 
     DLL_EXPORT void set_device_map(int device_cnt, int *lens, char *devices, int *values) {
@@ -170,7 +170,7 @@ extern "C" {
             }
             deviceMap[key] = values[i];
         }
-        fastllm::SetDeviceMap(deviceMap);
+        weaveinfer::SetDeviceMap(deviceMap);
     }
 
     DLL_EXPORT void set_moe_device_map(int device_cnt, int *lens, char *devices, int *values) {
@@ -183,7 +183,7 @@ extern "C" {
             }
             deviceMap[key] = values[i];
         }
-        fastllm::SetMoeDeviceMap(deviceMap);
+        weaveinfer::SetMoeDeviceMap(deviceMap);
     }
 
     DLL_EXPORT void set_layered_moe_device_map(int device_cnt, int *lens, char *devices, int *values) {
@@ -196,25 +196,25 @@ extern "C" {
             }
             deviceMap[key] = values[i];
         }
-        fastllm::SetLayeredMoeDeviceMap(deviceMap);
+        weaveinfer::SetLayeredMoeDeviceMap(deviceMap);
     }
 
     DLL_EXPORT void set_moe_device_layers(int layers) {
-        fastllm::SetMoeDeviceLayers(layers);
+        weaveinfer::SetMoeDeviceLayers(layers);
     }
 
     DLL_EXPORT struct ModelManager {
         std::mutex locker;
-        std::map <int, std::unique_ptr<fastllm::basellm> > models;
+        std::map <int, std::unique_ptr<weaveinfer::basellm> > models;
 
-        fastllm::basellm *GetModel(int handle) {
+        weaveinfer::basellm *GetModel(int handle) {
             locker.lock();
             auto ret = models[handle].get();
             locker.unlock();
             return ret;
         }
 
-        std::unique_ptr<fastllm::basellm> TakeModel(int handle) {
+        std::unique_ptr<weaveinfer::basellm> TakeModel(int handle) {
             std::lock_guard<std::mutex> guard(locker);
             auto it = models.find(handle);
             if (it == models.end()) {
@@ -233,9 +233,9 @@ extern "C" {
         return svalue;
     }
 
-    DLL_EXPORT fastllm::GenerationConfig make_config(int max_length, int min_length, bool do_sample, float top_p, int top_k,
+    DLL_EXPORT weaveinfer::GenerationConfig make_config(int max_length, int min_length, bool do_sample, float top_p, int top_k,
                                           float temperature, float repeat_penalty, bool output_logits, bool add_special_tokens) {
-        fastllm::GenerationConfig config;
+        weaveinfer::GenerationConfig config;
         config.output_token_limit = max_length;
         config.output_token_least = min_length;
         config.do_sample = do_sample;
@@ -281,7 +281,7 @@ extern "C" {
     }
 
     static bool apply_tool_call_constraint_json(
-            fastllm::GenerationConfig &config,
+            weaveinfer::GenerationConfig &config,
             const std::string &payload) {
         if (payload.empty() || payload == "null") {
             return true;
@@ -363,7 +363,7 @@ extern "C" {
         return true;
     }
 
-    static bool apply_pending_tool_call_constraint(fastllm::GenerationConfig &config) {
+    static bool apply_pending_tool_call_constraint(weaveinfer::GenerationConfig &config) {
         if (pendingToolCallConstraintJson.empty()) {
             return true;
         }
@@ -392,7 +392,7 @@ extern "C" {
     DLL_EXPORT int create_llm_model(char *path) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromFile(path);
+        models.models[id] = weaveinfer::CreateLLMModelFromFile(path);
         models.locker.unlock();
         return id;
     }
@@ -400,8 +400,8 @@ extern "C" {
     DLL_EXPORT void export_llm_model_fromhf(char *path, int dataType, int groupCnt, char *lora, char *outputPath, 
                                             bool useMoe, int moeDataType, int moeGroupCnt, char *dtypeConfigString) {
         models.locker.lock();
-        fastllm::ExportLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, outputPath, "", lora, 
-                        useMoe, (fastllm::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
+        weaveinfer::ExportLLMModelFromHF(path, (weaveinfer::DataType)dataType, groupCnt, outputPath, "", lora,
+                        useMoe, (weaveinfer::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
         models.locker.unlock();
         return;
     }
@@ -410,8 +410,8 @@ extern "C" {
                                         bool useMoe, int moeDataType, int moeGroupCnt, char *dtypeConfigString) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, "", lora, 
-                            false, useMoe, (fastllm::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
+        models.models[id] = weaveinfer::CreateLLMModelFromHF(path, (weaveinfer::DataType)dataType, groupCnt, skipTokenizer, "", lora,
+                            false, useMoe, (weaveinfer::DataType)moeDataType, moeGroupCnt, dtypeConfigString);
         models.locker.unlock();
         return id;
     }
@@ -419,7 +419,7 @@ extern "C" {
     DLL_EXPORT int create_llm_model_fromhf_with_config(char *path, int dataType, int groupCnt, bool skipTokenizer, char *config) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromHF(path, (fastllm::DataType)dataType, groupCnt, skipTokenizer, (std::string)config);
+        models.models[id] = weaveinfer::CreateLLMModelFromHF(path, (weaveinfer::DataType)dataType, groupCnt, skipTokenizer, (std::string)config);
         models.locker.unlock();
         return id;
     }
@@ -427,7 +427,7 @@ extern "C" {
     DLL_EXPORT int create_llm_model_from_gguf(char *path, char *oriPath) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMModelFromGGUFFile(path, oriPath);
+        models.models[id] = weaveinfer::CreateLLMModelFromGGUFFile(path, oriPath);
         models.locker.unlock();
         return id;
     }
@@ -435,7 +435,7 @@ extern "C" {
     DLL_EXPORT int create_llm_tokenizer_fromhf(char *path) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateLLMTokenizerFromHF(path);
+        models.models[id] = weaveinfer::CreateLLMTokenizerFromHF(path);
         models.locker.unlock();
         return id;
     }
@@ -443,7 +443,7 @@ extern "C" {
     DLL_EXPORT int create_empty_llm_model(char *type) {
         models.locker.lock();
         int id = models.models.size();
-        models.models[id] = fastllm::CreateEmptyLLMModel(type);
+        models.models[id] = weaveinfer::CreateEmptyLLMModel(type);
         models.locker.unlock();
         return id;
     }
@@ -530,8 +530,8 @@ extern "C" {
     /** 配置当前模型的单卡权重卸载。返回线程局部错误消息，成功时返回空指针。 */
     DLL_EXPORT const char *configure_cpu_weight_offload(int id, const char *config, int device) {
         try {
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
-            auto *model = dynamic_cast<fastllm::Qwen3Model*>(models.GetModel(id));
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
+            auto *model = dynamic_cast<weaveinfer::Qwen3Model*>(models.GetModel(id));
             if (!model) throw std::invalid_argument("thread CPU weight offload requires dense Qwen3");
             model->ConfigureWeightOffload(config, device);
             return nullptr;
@@ -555,7 +555,7 @@ extern "C" {
         auto model = models.TakeModel(modelId);
         model.reset();
 #ifdef USE_NUMAS
-        fastllm::ClearNumasMoeRuntimeCache();
+        weaveinfer::ClearNumasMoeRuntimeCache();
 #endif
         return;
     }
@@ -576,15 +576,15 @@ extern "C" {
         auto model = models.GetModel(modelId);
         std::string atypeStr = moe_atype;
         if (atypeStr == "" || atypeStr == "auto") {
-            model->SetMoeAtype(fastllm::DataType::DATA_AUTO_NONE);
+            model->SetMoeAtype(weaveinfer::DataType::DATA_AUTO_NONE);
         } else if (atypeStr == "float16" || atypeStr == "half") {
-            model->SetMoeAtype(fastllm::DataType::FLOAT16);
+            model->SetMoeAtype(weaveinfer::DataType::FLOAT16);
         } else if (atypeStr == "bfloat16" || atypeStr == "bf16") {
-            model->SetMoeAtype(fastllm::DataType::BFLOAT16);
+            model->SetMoeAtype(weaveinfer::DataType::BFLOAT16);
         } else if (atypeStr == "float" || atypeStr == "float32") {
-            model->SetMoeAtype(fastllm::DataType::FLOAT32);
+            model->SetMoeAtype(weaveinfer::DataType::FLOAT32);
         } else {
-            fastllm::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16 or bfloat16.");
+            weaveinfer::ErrorInFastLLM("set_model_moe_atype error: moe_atype should be auto, float32, float16 or bfloat16.");
         }
         return;
     }
@@ -594,7 +594,7 @@ extern "C" {
         std::string atypeStr = atype;
         if (atypeStr == "auto") {
 #ifdef USE_ROCM
-            model->SetDataType(fastllm::DataType::FLOAT32);
+            model->SetDataType(weaveinfer::DataType::FLOAT32);
 #else
             if (model->model_type == "laguna" ||
                 model->model_type == "kimi_k3") {
@@ -603,9 +603,9 @@ extern "C" {
                 // BF16.  Preserve BF16 for both models in auto mode; this
                 // also keeps Kimi-K3's KV capacity accounting consistent
                 // with the cache tensors created by its attention path.
-                model->SetDataType(fastllm::DataType::BFLOAT16);
+                model->SetDataType(weaveinfer::DataType::BFLOAT16);
             } else if (model->model_type == "glm_moe_dsa") {
-                model->SetDataType(fastllm::DataType::FLOAT32);
+                model->SetDataType(weaveinfer::DataType::FLOAT32);
             } else if (model->use_new_engine
                 || model->model_struct == "chatglm" 
                 || model->model_struct == "llama"
@@ -620,19 +620,19 @@ extern "C" {
                  || model->model_struct == "pangu_moe"
                  || model->model_struct == "glm4_moe"
                 ) {
-                model->SetDataType(fastllm::DataType::FLOAT16);
+                model->SetDataType(weaveinfer::DataType::FLOAT16);
             } else {
-                model->SetDataType(fastllm::DataType::FLOAT32);
+                model->SetDataType(weaveinfer::DataType::FLOAT32);
             }
 #endif
         } else if (atypeStr == "float16" || atypeStr == "half") {
-            model->SetDataType(fastllm::DataType::FLOAT16);
+            model->SetDataType(weaveinfer::DataType::FLOAT16);
         } else if (atypeStr == "bfloat16" || atypeStr == "bf16") {
-            model->SetDataType(fastllm::DataType::BFLOAT16);
+            model->SetDataType(weaveinfer::DataType::BFLOAT16);
         } else if (atypeStr == "float" || atypeStr == "float32") {
-            model->SetDataType(fastllm::DataType::FLOAT32);
+            model->SetDataType(weaveinfer::DataType::FLOAT32);
         } else {
-            fastllm::ErrorInFastLLM("set_model_atype error: atype should be float32, float16 or bfloat16.");
+            weaveinfer::ErrorInFastLLM("set_model_atype error: atype should be float32, float16 or bfloat16.");
         }
         return;
     }
@@ -644,15 +644,15 @@ extern "C" {
             model->kvCacheDataType = model->dataType;
             model->useCustomKVCacheDataType = false;
         } else if (dtypeStr == "float16" || dtypeStr == "half") {
-            model->SetKVCacheDataType(fastllm::DataType::FLOAT16);
+            model->SetKVCacheDataType(weaveinfer::DataType::FLOAT16);
         } else if (dtypeStr == "bfloat16" || dtypeStr == "bf16") {
-            model->SetKVCacheDataType(fastllm::DataType::BFLOAT16);
+            model->SetKVCacheDataType(weaveinfer::DataType::BFLOAT16);
         } else if (dtypeStr == "float" || dtypeStr == "float32") {
-            model->SetKVCacheDataType(fastllm::DataType::FLOAT32);
+            model->SetKVCacheDataType(weaveinfer::DataType::FLOAT32);
         } else if (dtypeStr == "fp8" || dtypeStr == "float8" || dtypeStr == "fp8_e4m3") {
-            model->SetKVCacheDataType(fastllm::DataType::FP8_E4M3);
+            model->SetKVCacheDataType(weaveinfer::DataType::FP8_E4M3);
         } else {
-            fastllm::ErrorInFastLLM("set_model_kv_cache_dtype error: kv_cache_dtype should be auto, float32, float16, bfloat16 or fp8_e4m3.");
+            weaveinfer::ErrorInFastLLM("set_model_kv_cache_dtype error: kv_cache_dtype should be auto, float32, float16, bfloat16 or fp8_e4m3.");
         }
         return;
     }
@@ -697,9 +697,9 @@ extern "C" {
             dims[i] = ((int*)dimsData)[i];
         }
         model->weight.AddWeight(key, dims,
-                                (fastllm::DataType)dataType,
-                                (fastllm::WeightType)weightType,
-                                (fastllm::DataType)oriDataType,
+                                (weaveinfer::DataType)dataType,
+                                (weaveinfer::WeightType)weightType,
+                                (weaveinfer::DataType)oriDataType,
                                 (uint8_t*)oriData, groupCnt);
         return;
     }
@@ -728,7 +728,7 @@ extern "C" {
 
     DLL_EXPORT char *apply_chat_template(int modelId, char *str, int cnt, int *pos, int *len) {
         auto model = models.GetModel(modelId);
-        fastllm::ChatMessages messages;
+        weaveinfer::ChatMessages messages;
         for (int i = 0; i < cnt / 2; i++) {
             std::string role, content;
             for (int j = 0; j < len[i * 2]; j++) {
@@ -858,7 +858,7 @@ extern "C" {
         std::string error;
         auto multimodal_config = json11::Json::parse(multimodal_json, error);
         std::vector <float> imageInput;
-        std::map <std::string, std::vector <fastllm::Data*> > *multimodalInput = new std::map <std::string, std::vector <fastllm::Data*> > ();
+        std::map <std::string, std::vector <weaveinfer::Data*> > *multimodalInput = new std::map <std::string, std::vector <weaveinfer::Data*> > ();
         std::string mode = multimodal_config["mode"].string_value();
         const float *multimodalFloat = (const float*) multimodal_data;
 
@@ -880,54 +880,54 @@ extern "C" {
             return total;
         };
         auto addPayloadTensor = [&](const std::string &name, const std::vector<int> &shape, int offset, int length) {
-            fastllm::AssertInFastLLM(shapeCount(shape) == length,
+            weaveinfer::AssertInFastLLM(shapeCount(shape) == length,
                                      (std::string("Payload shape mismatch for ") + name + ".").c_str());
             if (length == 0) {
                 return;
             }
             std::vector<float> values(length);
             memcpy(values.data(), multimodalFloat + offset, (size_t) length * sizeof(float));
-            fastllm::Data *tensorData = new fastllm::Data();
-            tensorData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, shape, values));
+            weaveinfer::Data *tensorData = new weaveinfer::Data();
+            tensorData->CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, shape, values));
             (*multimodalInput)[name].push_back(tensorData);
         };
         auto parseDataType = [](const std::string &dtype) {
             if (dtype == "float32") {
-                return fastllm::DataType::FLOAT32;
+                return weaveinfer::DataType::FLOAT32;
             }
             if (dtype == "float16") {
-                return fastllm::DataType::FLOAT16;
+                return weaveinfer::DataType::FLOAT16;
             }
             if (dtype == "bfloat16") {
-                return fastllm::DataType::BFLOAT16;
+                return weaveinfer::DataType::BFLOAT16;
             }
             if (dtype == "int32") {
-                return fastllm::DataType::INT32;
+                return weaveinfer::DataType::INT32;
             }
-            fastllm::ErrorInFastLLM(("Unsupported multimodal payload dtype: " + dtype).c_str());
-            return fastllm::DataType::FLOAT32;
+            weaveinfer::ErrorInFastLLM(("Unsupported multimodal payload dtype: " + dtype).c_str());
+            return weaveinfer::DataType::FLOAT32;
         };
-        auto dataTypeBytes = [](fastllm::DataType dataType) -> int {
+        auto dataTypeBytes = [](weaveinfer::DataType dataType) -> int {
             switch (dataType) {
-                case fastllm::DataType::FLOAT32:
-                case fastllm::DataType::INT32:
+                case weaveinfer::DataType::FLOAT32:
+                case weaveinfer::DataType::INT32:
                     return 4;
-                case fastllm::DataType::FLOAT16:
-                case fastllm::DataType::BFLOAT16:
+                case weaveinfer::DataType::FLOAT16:
+                case weaveinfer::DataType::BFLOAT16:
                     return 2;
                 default:
                     return 0;
             }
         };
-        auto addTypedPayloadTensor = [&](const std::string &name, fastllm::DataType dataType,
+        auto addTypedPayloadTensor = [&](const std::string &name, weaveinfer::DataType dataType,
                                          const std::vector<int> &shape, int offsetBytes, int nbytes) {
             int expectedBytes = shapeCount(shape) * dataTypeBytes(dataType);
-            fastllm::AssertInFastLLM(expectedBytes == nbytes,
+            weaveinfer::AssertInFastLLM(expectedBytes == nbytes,
                                      (std::string("Payload byte size mismatch for ") + name + ".").c_str());
             if (nbytes == 0) {
                 return;
             }
-            fastllm::Data *tensorData = new fastllm::Data(dataType, shape);
+            weaveinfer::Data *tensorData = new weaveinfer::Data(dataType, shape);
             tensorData->Allocate(false);
             memcpy(tensorData->cpuData, multimodal_data + offsetBytes, (size_t) nbytes);
             (*multimodalInput)[name].push_back(tensorData);
@@ -945,26 +945,26 @@ extern "C" {
             int mmTypeOffset = multimodal_config["mm_token_type_ids_offset"].int_value();
             int mmTypeLength = multimodal_config["mm_token_type_ids_length"].int_value();
 
-            fastllm::AssertInFastLLM(shapeCount(pixelShape) == pixelLength, "Gemma4 pixel_values payload shape mismatch.");
-            fastllm::AssertInFastLLM(shapeCount(imagePosShape) == imagePosLength, "Gemma4 image_position_ids payload shape mismatch.");
-            fastllm::AssertInFastLLM(shapeCount(mmTypeShape) == mmTypeLength, "Gemma4 mm_token_type_ids payload shape mismatch.");
+            weaveinfer::AssertInFastLLM(shapeCount(pixelShape) == pixelLength, "Gemma4 pixel_values payload shape mismatch.");
+            weaveinfer::AssertInFastLLM(shapeCount(imagePosShape) == imagePosLength, "Gemma4 image_position_ids payload shape mismatch.");
+            weaveinfer::AssertInFastLLM(shapeCount(mmTypeShape) == mmTypeLength, "Gemma4 mm_token_type_ids payload shape mismatch.");
 
             std::vector<float> pixelValues(pixelLength);
             memcpy(pixelValues.data(), multimodalFloat + pixelOffset, (size_t) pixelLength * sizeof(float));
-            fastllm::Data *pixelValuesData = new fastllm::Data();
-            pixelValuesData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, pixelShape, pixelValues));
+            weaveinfer::Data *pixelValuesData = new weaveinfer::Data();
+            pixelValuesData->CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, pixelShape, pixelValues));
             (*multimodalInput)["pixel_values"].push_back(pixelValuesData);
 
             std::vector<float> imagePositionIds(imagePosLength);
             memcpy(imagePositionIds.data(), multimodalFloat + imagePosOffset, (size_t) imagePosLength * sizeof(float));
-            fastllm::Data *imagePositionIdsData = new fastllm::Data();
-            imagePositionIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, imagePosShape, imagePositionIds));
+            weaveinfer::Data *imagePositionIdsData = new weaveinfer::Data();
+            imagePositionIdsData->CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, imagePosShape, imagePositionIds));
             (*multimodalInput)["image_position_ids"].push_back(imagePositionIdsData);
 
             std::vector<float> mmTokenTypeIds(mmTypeLength);
             memcpy(mmTokenTypeIds.data(), multimodalFloat + mmTypeOffset, (size_t) mmTypeLength * sizeof(float));
-            fastllm::Data *mmTokenTypeIdsData = new fastllm::Data();
-            mmTokenTypeIdsData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, mmTypeShape, mmTokenTypeIds));
+            weaveinfer::Data *mmTokenTypeIdsData = new weaveinfer::Data();
+            mmTokenTypeIdsData->CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, mmTypeShape, mmTokenTypeIds));
             (*multimodalInput)["mm_token_type_ids"].push_back(mmTokenTypeIdsData);
         } else if (mode == "qwen35") {
             if (multimodal_config["tensors"].is_array()) {
@@ -1016,8 +1016,8 @@ extern "C" {
             imageInput.resize(1 * image_channels * image_height * image_width);
             memcpy(&imageInput[0], multimodalFloat, imageInput.size() * sizeof(float));
 
-            fastllm::Data *imageInputData = new fastllm::Data();
-            imageInputData->CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {1, image_channels, image_height, image_width}, imageInput));
+            weaveinfer::Data *imageInputData = new weaveinfer::Data();
+            imageInputData->CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {1, image_channels, image_height, image_width}, imageInput));
             (*multimodalInput)["images"].push_back(imageInputData);
         }
 
@@ -1087,7 +1087,7 @@ extern "C" {
         if (model->tokensLimit > 0) {
             return model->tokensLimit;
         }
-        return fastllm::GetMaxTokens();
+        return weaveinfer::GetMaxTokens();
     }
 
     DLL_EXPORT void set_chunked_prefill_size_llm_model(int modelId, int size) {
@@ -1118,7 +1118,7 @@ extern "C" {
     }
 
     DLL_EXPORT float* embedding_sentence(int modelId, char *input, bool normalize, int *embeddingLen) {
-        fastllm::BertModel *model = (fastllm::BertModel*)models.GetModel(modelId);
+        weaveinfer::BertModel *model = (weaveinfer::BertModel*)models.GetModel(modelId);
         std::string str(input);
         std::vector <float> result = model->EmbeddingSentence(str, normalize);
         float *fvalue = new float[result.size()];
@@ -1128,7 +1128,7 @@ extern "C" {
     }
 
     DLL_EXPORT float* embedding_tokens(int modelId, int inputLen, int *input, bool normalize, int *embeddingLen) {
-        fastllm::BertModel *model = (fastllm::BertModel*)models.GetModel(modelId);
+        weaveinfer::BertModel *model = (weaveinfer::BertModel*)models.GetModel(modelId);
         std::vector <int> tokens;
         for (int i = 0; i < inputLen; i++) {
             tokens.push_back(input[i]);
@@ -1141,7 +1141,7 @@ extern "C" {
     }
 
     DLL_EXPORT float* reranker_compute_score(int modelId, int batch, int *seqLens, int *tokens) {
-        fastllm::BertModel *model = (fastllm::BertModel*)models.GetModel(modelId);
+        weaveinfer::BertModel *model = (weaveinfer::BertModel*)models.GetModel(modelId);
         std::vector <std::vector <int> > inputIds;
         inputIds.resize(batch);
         int pos = 0;

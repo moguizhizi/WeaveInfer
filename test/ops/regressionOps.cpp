@@ -4,7 +4,7 @@
 #include "models/basellm.h"
 #include "models/deepseekv4.h"
 #include "devices/cpu/computeutils.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 #include "utils/math.hpp"
 
 #ifdef USE_NUMAS
@@ -42,26 +42,26 @@
 #include <utility>
 #include <vector>
 
-static_assert(fastllm::next_pow_2(0) == 0 && fastllm::next_pow_2(1) == 1,
+static_assert(weaveinfer::next_pow_2(0) == 0 && weaveinfer::next_pow_2(1) == 1,
               "Power-of-two rounding must preserve zero and one");
-static_assert(fastllm::next_pow_2(8) == 8 && fastllm::next_pow_2(9) == 16 &&
-              fastllm::next_pow_2(0x80000000u) == 0x80000000u,
+static_assert(weaveinfer::next_pow_2(8) == 8 && weaveinfer::next_pow_2(9) == 16 &&
+              weaveinfer::next_pow_2(0x80000000u) == 0x80000000u,
               "Power-of-two rounding must support exact powers and the upper bound");
-static_assert(fastllm::div_ceil(0, 256) == 0 && fastllm::div_ceil(1024, 256) == 4 &&
-              fastllm::div_ceil(1025, 256) == 5,
+static_assert(weaveinfer::div_ceil(0, 256) == 0 && weaveinfer::div_ceil(1024, 256) == 4 &&
+              weaveinfer::div_ceil(1025, 256) == 5,
               "Block counts must include a partial final block");
-static_assert(fastllm::div_ceil(std::uint64_t{1} << 40, 256) == (std::uint64_t{1} << 32),
+static_assert(weaveinfer::div_ceil(std::uint64_t{1} << 40, 256) == (std::uint64_t{1} << 32),
               "Mixed-width division must preserve large dimensions");
-static_assert(fastllm::round_to_previous_multiple_of(0, 4) == 0 &&
-              fastllm::round_to_previous_multiple_of(8, 4) == 8 &&
-              fastllm::round_to_previous_multiple_of(10, 4) == 8,
+static_assert(weaveinfer::round_to_previous_multiple_of(0, 4) == 0 &&
+              weaveinfer::round_to_previous_multiple_of(8, 4) == 8 &&
+              weaveinfer::round_to_previous_multiple_of(10, 4) == 8,
               "Downward alignment must preserve aligned values and truncate remainders");
-static_assert(fastllm::round_to_next_multiple_of(0, 4) == 0 &&
-              fastllm::round_to_next_multiple_of(8, 4) == 8 &&
-              fastllm::round_to_next_multiple_of(10, 4) == 12,
+static_assert(weaveinfer::round_to_next_multiple_of(0, 4) == 0 &&
+              weaveinfer::round_to_next_multiple_of(8, 4) == 8 &&
+              weaveinfer::round_to_next_multiple_of(10, 4) == 12,
               "Upward alignment must preserve aligned values and pad remainders");
 
-namespace fastllm {
+namespace weaveinfer {
     bool FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16(
         const void *A, long lda, const void *B, long ldb,
         void *C, long ldc, int n, int m, int k, int st, int end);
@@ -71,7 +71,7 @@ namespace fastllm {
 }
 
 #ifdef USE_CUDA
-namespace fastllm {
+namespace weaveinfer {
     bool DeepSeekV4CopyCudaTensorToCpuForTest(
         const Data &source, Data &destination);
     bool DeepSeekV4AddQuantizedCudaReplicaForTest(
@@ -117,7 +117,7 @@ namespace {
         std::vector<uint16_t> input((size_t)rows * inputDim);
         for (uint16_t &bits : input) {
             const int value = (int)(nextRandom() >> 24) - 128;
-            bits = fastllm::Float32ToBFloat16RNEBits(value / 32.0f);
+            bits = weaveinfer::Float32ToBFloat16RNEBits(value / 32.0f);
         }
         std::vector<uint8_t> block16Weight(
             (size_t)outputDim * block16Stride);
@@ -157,13 +157,13 @@ namespace {
         std::vector<float> output((size_t)rows * outputDim);
         auto run = [&](bool block32, int activeRows) {
             std::fill(output.begin(), output.end(), 0.0f);
-            bool used = block32 ? fastllm::
+            bool used = block32 ? weaveinfer::
                 FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16(
                     input.data(), inputDim * (long)sizeof(uint16_t),
                     block32Weight.data(), block32Stride,
                     output.data(), outputDim * (long)sizeof(float),
                     activeRows, inputDim, outputDim, 0, outputDim) :
-                fastllm::
+                weaveinfer::
                 FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16(
                     input.data(), inputDim * (long)sizeof(uint16_t),
                     block16Weight.data(), block16Stride,
@@ -203,22 +203,22 @@ namespace {
             (size_t)prefillRows * outputDim);
         std::vector<float> prefillOutput32(
             (size_t)prefillRows * outputDim);
-        fastllm::FastllmGemm(
+        weaveinfer::FastllmGemm(
             prefillRows, inputDim, outputDim,
             prefillInput.data(), inputDim * (long)sizeof(uint16_t),
             block16Weight.data(), block16Stride,
             prefillOutput16.data(), outputDim * (long)sizeof(float),
-            0, outputDim, fastllm::DataType::BFLOAT16,
-            fastllm::DataType::NVFP4_BLOCK_16_E8M0,
-            fastllm::DataType::FLOAT32);
-        fastllm::FastllmGemm(
+            0, outputDim, weaveinfer::DataType::BFLOAT16,
+            weaveinfer::DataType::NVFP4_BLOCK_16_E8M0,
+            weaveinfer::DataType::FLOAT32);
+        weaveinfer::FastllmGemm(
             prefillRows, inputDim, outputDim,
             prefillInput.data(), inputDim * (long)sizeof(uint16_t),
             block32Weight.data(), block32Stride,
             prefillOutput32.data(), outputDim * (long)sizeof(float),
-            0, outputDim, fastllm::DataType::BFLOAT16,
-            fastllm::DataType::NVFP4_BLOCK_32_E8M0,
-            fastllm::DataType::FLOAT32);
+            0, outputDim, weaveinfer::DataType::BFLOAT16,
+            weaveinfer::DataType::NVFP4_BLOCK_32_E8M0,
+            weaveinfer::DataType::FLOAT32);
         Expect(std::memcmp(
                    prefillOutput16.data(), prefillOutput32.data(),
                    prefillOutput16.size() * sizeof(float)) == 0,
@@ -238,46 +238,46 @@ namespace {
                     input.data() + (size_t)(row % rows) * inputDim,
                     (size_t)inputDim * sizeof(uint16_t));
             }
-            fastllm::Data cudaInput(
-                fastllm::DataType::BFLOAT16, {cudaRows, inputDim});
+            weaveinfer::Data cudaInput(
+                weaveinfer::DataType::BFLOAT16, {cudaRows, inputDim});
             cudaInput.Allocate(false);
             std::memcpy(cudaInput.cpuData, cudaInputValues.data(),
                         cudaInput.GetBytes());
             cudaInput.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
 
-            fastllm::Data cudaWeight16(
-                fastllm::DataType::NVFP4_BLOCK_16_E8M0,
+            weaveinfer::Data cudaWeight16(
+                weaveinfer::DataType::NVFP4_BLOCK_16_E8M0,
                 {outputDim, inputDim});
             cudaWeight16.Allocate(false);
             std::memcpy(cudaWeight16.cpuData, block16Weight.data(),
                         block16Weight.size());
             cudaWeight16.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-            fastllm::Data cudaWeight32(
-                fastllm::DataType::NVFP4_BLOCK_32_E8M0,
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::Data cudaWeight32(
+                weaveinfer::DataType::NVFP4_BLOCK_32_E8M0,
                 {outputDim, inputDim});
             cudaWeight32.Allocate(false);
             std::memcpy(cudaWeight32.cpuData, block32Weight.data(),
                         block32Weight.size());
             cudaWeight32.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
 
-            fastllm::Data cudaOutput16(
-                fastllm::DataType::BFLOAT16, {cudaRows, outputDim});
-            fastllm::Data cudaOutput32(
-                fastllm::DataType::BFLOAT16, {cudaRows, outputDim});
+            weaveinfer::Data cudaOutput16(
+                weaveinfer::DataType::BFLOAT16, {cudaRows, outputDim});
+            weaveinfer::Data cudaOutput32(
+                weaveinfer::DataType::BFLOAT16, {cudaRows, outputDim});
             cudaOutput16.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             cudaOutput32.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             cudaOutput16.Allocate(false);
             cudaOutput32.Allocate(false);
-            fastllm::Data emptyBias;
-            Expect(fastllm::IsCudaLinearDataTypeSupported(
-                       fastllm::DataType::BFLOAT16,
-                       fastllm::DataType::NVFP4_BLOCK_32_E8M0,
-                       fastllm::DataType::FLOAT32),
+            weaveinfer::Data emptyBias;
+            Expect(weaveinfer::IsCudaLinearDataTypeSupported(
+                       weaveinfer::DataType::BFLOAT16,
+                       weaveinfer::DataType::NVFP4_BLOCK_32_E8M0,
+                       weaveinfer::DataType::FLOAT32),
                    "CUDA Linear does not advertise NVFP4 block32 support.");
             Expect(FastllmCudaBFloat16MatMulNVFP4Block16E8M0(
                        cudaInput, cudaWeight16, emptyBias, cudaOutput16,
@@ -288,38 +288,38 @@ namespace {
                        cudaRows, inputDim, outputDim),
                    "CUDA NVFP4 block32 E8M0 path failed.");
             FastllmCudaSyncCurrentThreadStream();
-            cudaOutput16.ToDevice(fastllm::DataDevice::CPU);
-            cudaOutput32.ToDevice(fastllm::DataDevice::CPU);
+            cudaOutput16.ToDevice(weaveinfer::DataDevice::CPU);
+            cudaOutput32.ToDevice(weaveinfer::DataDevice::CPU);
             Expect(std::memcmp(
                        cudaOutput16.cpuData, cudaOutput32.cpuData,
                        cudaOutput16.GetBytes()) == 0,
                    "CUDA NVFP4 block32 changed BF16 output bits.");
             for (int gemvRows : {1, 7, 8, 31}) {
-                fastllm::Data halfInput(
-                    fastllm::DataType::FLOAT16,
+                weaveinfer::Data halfInput(
+                    weaveinfer::DataType::FLOAT16,
                     {gemvRows, inputDim});
                 halfInput.Allocate(false);
                 uint16_t *halfBits = (uint16_t*)halfInput.cpuData;
                 for (int index = 0; index < gemvRows * inputDim;
                      index++) {
-                    const float value = fastllm::BFloat16BitsToFloat32(
+                    const float value = weaveinfer::BFloat16BitsToFloat32(
                         input[(size_t)(index % (rows * inputDim))]);
-                    halfBits[index] = fastllm::float_to_half(value);
+                    halfBits[index] = weaveinfer::float_to_half(value);
                 }
                 halfInput.ToDevice(
-                    fastllm::DataDevice::CUDA,
+                    weaveinfer::DataDevice::CUDA,
                     std::vector<int>{0}, true);
-                fastllm::Data halfOutput16(
-                    fastllm::DataType::FLOAT16,
+                weaveinfer::Data halfOutput16(
+                    weaveinfer::DataType::FLOAT16,
                     {gemvRows, outputDim});
-                fastllm::Data halfOutput32(
-                    fastllm::DataType::FLOAT16,
+                weaveinfer::Data halfOutput32(
+                    weaveinfer::DataType::FLOAT16,
                     {gemvRows, outputDim});
                 halfOutput16.ToDevice(
-                    fastllm::DataDevice::CUDA,
+                    weaveinfer::DataDevice::CUDA,
                     std::vector<int>{0}, false);
                 halfOutput32.ToDevice(
-                    fastllm::DataDevice::CUDA,
+                    weaveinfer::DataDevice::CUDA,
                     std::vector<int>{0}, false);
                 halfOutput16.Allocate(false);
                 halfOutput32.Allocate(false);
@@ -332,8 +332,8 @@ namespace {
                            halfOutput32, gemvRows, inputDim, outputDim),
                        "CUDA NVFP4 block32 FP16 GEMV failed.");
                 FastllmCudaSyncCurrentThreadStream();
-                halfOutput16.ToDevice(fastllm::DataDevice::CPU);
-                halfOutput32.ToDevice(fastllm::DataDevice::CPU);
+                halfOutput16.ToDevice(weaveinfer::DataDevice::CPU);
+                halfOutput32.ToDevice(weaveinfer::DataDevice::CPU);
                 Expect(std::memcmp(
                            halfOutput16.cpuData, halfOutput32.cpuData,
                            halfOutput16.GetBytes()) == 0,
@@ -347,8 +347,8 @@ namespace {
                 const int originalDevice = FastllmCudaGetDevice();
                 const std::vector<int> devices = {0, 1};
                 auto makeCpuWeight = [&]() {
-                    fastllm::Data weight(
-                        fastllm::DataType::NVFP4_BLOCK_32_E8M0,
+                    weaveinfer::Data weight(
+                        weaveinfer::DataType::NVFP4_BLOCK_32_E8M0,
                         {outputDim, inputDim});
                     weight.name =
                         "regression.nvfp4_block32_cpu_source.weight";
@@ -358,7 +358,7 @@ namespace {
                         block32Weight.size());
                     return weight;
                 };
-                auto copyLocalBytes = [](fastllm::Data *local) {
+                auto copyLocalBytes = [](weaveinfer::Data *local) {
                     Expect(
                         local != nullptr && local->cudaData != nullptr,
                         "NVFP4 block32 TP shard is missing CUDA storage.");
@@ -371,8 +371,8 @@ namespace {
                 };
 
                 {
-                    fastllm::Data weight = makeCpuWeight();
-                    fastllm::Data bias;
+                    weaveinfer::Data weight = makeCpuWeight();
+                    weaveinfer::Data bias;
                     DivisionScheme scheme = {
                         {0, {{0, outputDim / 2}}},
                         {1, {{outputDim / 2, outputDim}}}
@@ -383,7 +383,7 @@ namespace {
                             weight, bias, mutableDevices, scheme, 0, true),
                         "NVFP4 block32 CPU-source TP row split failed.");
                     for (int device : devices) {
-                        fastllm::Data *local =
+                        weaveinfer::Data *local =
                             weight.multiDeviceDatas.at(device);
                         std::vector<uint8_t> actual =
                             copyLocalBytes(local);
@@ -400,8 +400,8 @@ namespace {
                 }
 
                 {
-                    fastllm::Data weight = makeCpuWeight();
-                    fastllm::Data bias;
+                    weaveinfer::Data weight = makeCpuWeight();
+                    weaveinfer::Data bias;
                     DivisionScheme scheme = {
                         {0, {{0, inputDim / 2}}},
                         {1, {{inputDim / 2, inputDim}}}
@@ -412,11 +412,11 @@ namespace {
                             weight, bias, mutableDevices, scheme, 1, true),
                         "NVFP4 block32 CPU-source TP column split failed.");
                     const size_t localRowBytes =
-                        fastllm::GetDataBytes(
-                            fastllm::DataType::NVFP4_BLOCK_32_E8M0,
+                        weaveinfer::GetDataBytes(
+                            weaveinfer::DataType::NVFP4_BLOCK_32_E8M0,
                             1, inputDim / 2);
                     for (int device : devices) {
-                        fastllm::Data *local =
+                        weaveinfer::Data *local =
                             weight.multiDeviceDatas.at(device);
                         std::vector<uint8_t> actual =
                             copyLocalBytes(local);
@@ -517,30 +517,30 @@ namespace {
             } else if (index % 271 == 0) {
                 value = -127.5f;
             }
-            input[index] = fastllm::Float32ToBFloat16RNEBits(value);
+            input[index] = weaveinfer::Float32ToBFloat16RNEBits(value);
             referenceInput[index] =
-                fastllm::BFloat16BitsToFloat32(input[index]);
+                weaveinfer::BFloat16BitsToFloat32(input[index]);
         }
 
         const std::vector<ggml_type> types = {
             GGML_TYPE_Q8_K, GGML_TYPE_Q8_K32
         };
         for (ggml_type type : types) {
-            const fastllm::DataType dataType = (fastllm::DataType)(
-                (int)fastllm::DataType::DATA_GGUF_FORMAT + (int)type);
+            const weaveinfer::DataType dataType = (weaveinfer::DataType)(
+                (int)weaveinfer::DataType::DATA_GGUF_FORMAT + (int)type);
             const size_t bytes =
-                fastllm::GetDataBytes(dataType, rows, columns);
+                weaveinfer::GetDataBytes(dataType, rows, columns);
             std::vector<uint8_t> expected(bytes, 0xa5);
             std::vector<uint8_t> actual(bytes, 0x5a);
             std::vector<uint8_t> threaded(bytes, 0x3c);
-            fastllm::ConvertFromFloat32(
+            weaveinfer::ConvertFromFloat32(
                 expected.data(), dataType, referenceInput.data(),
                 rows, columns);
-            fastllm::ConvertFromBFloat16(
+            weaveinfer::ConvertFromBFloat16(
                 actual.data(), dataType, input.data(), rows, columns);
-            fastllm::RunMultiThreadConvertFromBFloat16(
+            weaveinfer::RunMultiThreadConvertFromBFloat16(
                 threaded.data(), dataType, input.data(), rows, columns,
-                fastllm::GetAlivePool());
+                weaveinfer::GetAlivePool());
             const std::string typeName = ggml_type_name(type);
             Expect(memcmp(expected.data(), actual.data(), bytes) == 0,
                    "direct BF16 to " + typeName +
@@ -551,7 +551,7 @@ namespace {
         }
     }
 
-    class MoeAtypeConfigTestModel final : public fastllm::basellm {
+    class MoeAtypeConfigTestModel final : public weaveinfer::basellm {
     public:
         std::string MakeInput(const std::string &, int, const std::string &) override {
             return "";
@@ -566,7 +566,7 @@ namespace {
     class ScopedFirstDevice {
     public:
         explicit ScopedFirstDevice(const std::string &device) {
-            executor = (fastllm::Executor*) fastllm::GetExecutor();
+            executor = (weaveinfer::Executor*) weaveinfer::GetExecutor();
             previous = executor->firstDevice;
             executor->SetFirstDevice(device);
         }
@@ -578,7 +578,7 @@ namespace {
         }
 
     private:
-        fastllm::Executor *executor = nullptr;
+        weaveinfer::Executor *executor = nullptr;
         std::string previous;
     };
 
@@ -618,20 +618,20 @@ namespace {
         MoeAtypeConfigTestModel model;
         Expect(!model.useCustomMoeAtype, "moe_atype should default to auto.");
 
-        model.SetMoeAtype(fastllm::DataType::FLOAT32);
-        Expect(model.useCustomMoeAtype && model.moeAtype == fastllm::DataType::FLOAT32,
+        model.SetMoeAtype(weaveinfer::DataType::FLOAT32);
+        Expect(model.useCustomMoeAtype && model.moeAtype == weaveinfer::DataType::FLOAT32,
                "explicit float32 moe_atype was not preserved.");
 
-        model.SetMoeAtype(fastllm::DataType::DATA_AUTO_NONE);
+        model.SetMoeAtype(weaveinfer::DataType::DATA_AUTO_NONE);
         Expect(!model.useCustomMoeAtype,
                "auto moe_atype did not clear the explicit configuration.");
-        Expect(model.moeAtype == fastllm::DataType::FLOAT32,
+        Expect(model.moeAtype == weaveinfer::DataType::FLOAT32,
                "auto moe_atype did not restore the compatibility sentinel.");
 
-        model.SetMoeAtype(fastllm::DataType::BFLOAT16);
-        Expect(model.useCustomMoeAtype && model.moeAtype == fastllm::DataType::BFLOAT16,
+        model.SetMoeAtype(weaveinfer::DataType::BFLOAT16);
+        Expect(model.useCustomMoeAtype && model.moeAtype == weaveinfer::DataType::BFLOAT16,
                "explicit bfloat16 moe_atype was not preserved.");
-        model.SetMoeAtype(fastllm::DataType::DATA_AUTO_NONE);
+        model.SetMoeAtype(weaveinfer::DataType::DATA_AUTO_NONE);
         Expect(!model.useCustomMoeAtype,
                "auto moe_atype did not reset a previous bfloat16 configuration.");
     }
@@ -693,8 +693,8 @@ namespace {
         ScopedTempDirectory temp("fastllm_laguna_nvfp4_auto_");
         WriteLagunaAutoDtypeFixture(temp.Path());
 
-        auto model = fastllm::CreateLLMModelFromHF(
-            temp.Path().string(), fastllm::DataType::DATA_AUTO_SOURCE,
+        auto model = weaveinfer::CreateLLMModelFromHF(
+            temp.Path().string(), weaveinfer::DataType::DATA_AUTO_SOURCE,
             -1, true);
         Expect(model != nullptr && model->model_type == "laguna",
                "Laguna dtype fixture did not create a Laguna model.");
@@ -704,7 +704,7 @@ namespace {
         auto packed = model->weight.weight.find(packedWeight);
         Expect(packed != model->weight.weight.end(),
                "packed Laguna expert weight was not loaded.");
-        Expect(packed->second.dataType == fastllm::DataType::NVFP4,
+        Expect(packed->second.dataType == weaveinfer::DataType::NVFP4,
                "Laguna auto dtype did not preserve packed NVFP4 expert weight.");
         Expect(packed->second.blockK == 4 && packed->second.blockM == 4 &&
                    packed->second.scales.empty(),
@@ -713,7 +713,7 @@ namespace {
         auto unquantized = model->weight.weight.find("lm_head.weight");
         Expect(unquantized != model->weight.weight.end(),
                "unquantized Laguna linear weight was not loaded.");
-        Expect(unquantized->second.dataType == fastllm::DataType::FLOAT16,
+        Expect(unquantized->second.dataType == weaveinfer::DataType::FLOAT16,
                "Laguna auto dtype unexpectedly overrode the standard linear dtype.");
     }
 
@@ -819,8 +819,8 @@ namespace {
         ScopedTempDirectory temp("fastllm_laguna_packed_int4_auto_");
         WriteLagunaPackedInt4Fixture(temp.Path());
 
-        auto model = fastllm::CreateLLMModelFromHF(
-            temp.Path().string(), fastllm::DataType::DATA_AUTO_SOURCE,
+        auto model = weaveinfer::CreateLLMModelFromHF(
+            temp.Path().string(), weaveinfer::DataType::DATA_AUTO_SOURCE,
             -1, true);
         Expect(model != nullptr && model->model_type == "laguna",
                "Laguna packed INT4 fixture did not create a Laguna model.");
@@ -830,8 +830,8 @@ namespace {
         auto packed = model->weight.weight.find(weightName);
         Expect(packed != model->weight.weight.end(),
                "packed Laguna INT4 expert weight was not loaded.");
-        const fastllm::Data &weight = packed->second;
-        Expect(weight.dataType == fastllm::DataType::INT4_GROUP32,
+        const weaveinfer::Data &weight = packed->second;
+        Expect(weight.dataType == weaveinfer::DataType::INT4_GROUP32,
                "Laguna auto dtype did not preserve compressed-tensors INT4 weight.");
         Expect(weight.dims == std::vector<int>({32, 64}) &&
                    weight.groupCnt == 32 && weight.group == 2,
@@ -846,14 +846,14 @@ namespace {
             const uint8_t *rowData = data + row * 36;
             for (int group = 0; group < 2; group++) {
                 const uint8_t *block = rowData +
-                    fastllm::GetInt4Group32DataOffset(group, 2);
+                    weaveinfer::GetInt4Group32DataOffset(group, 2);
                 float expectedScale =
                     0.125f * (float)((row + group) % 7 + 1);
                 uint16_t scaleBits;
                 memcpy(&scaleBits, rowData +
-                           fastllm::GetInt4Group32ScaleOffset(group, 2),
+                           weaveinfer::GetInt4Group32ScaleOffset(group, 2),
                        sizeof(scaleBits));
-                Expect(std::fabs(fastllm::BFloat16BitsToFloat32(scaleBits) -
+                Expect(std::fabs(weaveinfer::BFloat16BitsToFloat32(scaleBits) -
                                  expectedScale) < 1e-6f,
                        "Laguna packed INT4 inline BF16 scale is incorrect.");
                 for (int localColumn = 0; localColumn < 32; localColumn++) {
@@ -878,24 +878,24 @@ namespace {
         const int batch = 4;
         const int generatedTokens[batch] = {2, 4, 6, 0};
         const int inputTokens[batch] = {10, 20, 30, 40};
-        std::vector<fastllm::Data> keys;
-        std::vector<fastllm::Data> values;
-        std::vector<std::pair<fastllm::Data*, fastllm::Data*> > pastKeyValues;
+        std::vector<weaveinfer::Data> keys;
+        std::vector<weaveinfer::Data> values;
+        std::vector<std::pair<weaveinfer::Data*, weaveinfer::Data*> > pastKeyValues;
         keys.reserve(batch * model.block_cnt);
         values.reserve(batch * model.block_cnt);
         pastKeyValues.reserve(batch * model.block_cnt);
         for (int b = 0; b < batch; b++) {
             int cacheLen = inputTokens[b] + generatedTokens[b];
             for (int layer = 0; layer < model.block_cnt; layer++) {
-                keys.emplace_back(fastllm::DataType::FLOAT32,
+                keys.emplace_back(weaveinfer::DataType::FLOAT32,
                                   std::vector<int>{1, cacheLen, 1});
-                values.emplace_back(fastllm::DataType::FLOAT32,
+                values.emplace_back(weaveinfer::DataType::FLOAT32,
                                     std::vector<int>{1, cacheLen, 1});
                 pastKeyValues.push_back({&keys.back(), &values.back()});
             }
         }
 
-        std::vector<fastllm::GenerationConfig> configs(batch);
+        std::vector<weaveinfer::GenerationConfig> configs(batch);
         for (int b = 0; b < batch; b++) {
             configs[b].input_token_length = inputTokens[b];
             configs[b].output_token_least = b == batch - 1 ? 0 : 5;
@@ -910,19 +910,19 @@ namespace {
         for (int b = 0; b < batch; b++) {
             logits[b * stride + model.eos_token_id] = 7.0f;
         }
-        fastllm::Data logitsData(fastllm::DataType::FLOAT32,
+        weaveinfer::Data logitsData(weaveinfer::DataType::FLOAT32,
                                  {batch, stride}, logits);
         model.ResetLogitsOfEOS(batch, &logitsData, pastKeyValues, configs);
         ExpectMinOutputLengthLogits((float*)logitsData.cpuData, batch, stride,
                                     model.eos_token_id, resetLengths, "CPU");
 
 #ifdef USE_CUDA
-        if (fastllm::HasDeviceType("cuda")) {
-            fastllm::Data cudaLogitsData(fastllm::DataType::FLOAT32,
+        if (weaveinfer::HasDeviceType("cuda")) {
+            weaveinfer::Data cudaLogitsData(weaveinfer::DataType::FLOAT32,
                                          {batch, stride}, logits);
-            cudaLogitsData.ToDevice(fastllm::DataDevice::CUDA);
+            cudaLogitsData.ToDevice(weaveinfer::DataDevice::CUDA);
             model.ResetLogitsOfEOS(batch, &cudaLogitsData, pastKeyValues, configs);
-            cudaLogitsData.ToDevice(fastllm::DataDevice::CPU);
+            cudaLogitsData.ToDevice(weaveinfer::DataDevice::CPU);
             ExpectMinOutputLengthLogits((float*)cudaLogitsData.cpuData, batch, stride,
                                         model.eos_token_id, resetLengths, "CUDA");
         }
@@ -930,7 +930,7 @@ namespace {
     }
 
     void RunDeepSeekV4DsparkPrefixSelectionRegression() {
-        fastllm::DeepSeekV4HistoryCacheManager manager;
+        weaveinfer::DeepSeekV4HistoryCacheManager manager;
         std::vector<int> input(700);
         for (int i = 0; i < (int)input.size(); ++i) {
             input[i] = (i * 37 + 11) % 32000;
@@ -954,7 +954,7 @@ namespace {
         };
 
         auto makeMemory = [&](int tokens, bool dsparkValid) {
-            fastllm::DeepSeekV4HistoryCacheMemory memory;
+            weaveinfer::DeepSeekV4HistoryCacheMemory memory;
             memory.tokens = tokens;
             memory.blockCount = tokens / manager.logicalBlockSize;
             memory.inputToken.assign(input.begin(), input.begin() + tokens);
@@ -967,7 +967,7 @@ namespace {
 
         manager.Record(makeMemory(256, true));
         manager.Record(makeMemory(512, false));
-        fastllm::DeepSeekV4HistoryCacheMemory hit;
+        weaveinfer::DeepSeekV4HistoryCacheMemory hit;
         int hitLen = 0;
         Expect(manager.Get(input, hit, hitLen, false) && hitLen == 512,
                "DeepSeek-V4 target prefix lookup did not choose the longest snapshot.");
@@ -975,21 +975,21 @@ namespace {
                    hit.dsparkValid,
                "DeepSeek-V4 DSpark prefix lookup reused a target-only snapshot.");
 
-        struct TestDeepSeekV4Model : fastllm::DeepSeekV4Model {
-            using fastllm::DeepSeekV4Model::dsparkConfidenceThreshold;
-            using fastllm::DeepSeekV4Model::dsparkDraftBestUs;
-            using fastllm::DeepSeekV4Model::dsparkTokens;
-            using fastllm::DeepSeekV4Model::dsparkValidationCount;
-            using fastllm::DeepSeekV4Model::dsparkVerifyBestUs;
-            using fastllm::DeepSeekV4Model::SelectDsparkVerifyDrafts;
+        struct TestDeepSeekV4Model : weaveinfer::DeepSeekV4Model {
+            using weaveinfer::DeepSeekV4Model::dsparkConfidenceThreshold;
+            using weaveinfer::DeepSeekV4Model::dsparkDraftBestUs;
+            using weaveinfer::DeepSeekV4Model::dsparkTokens;
+            using weaveinfer::DeepSeekV4Model::dsparkValidationCount;
+            using weaveinfer::DeepSeekV4Model::dsparkVerifyBestUs;
+            using weaveinfer::DeepSeekV4Model::SelectDsparkVerifyDrafts;
         } model;
         model.dsparkTokens = 7;
         model.dsparkConfidenceThreshold = 0.5f;
-        fastllm::DeepSeekV4DsparkProposal proposal;
+        weaveinfer::DeepSeekV4DsparkProposal proposal;
         proposal.tokens.assign(7, 11);
         proposal.confidence = {
             0.96f, 0.83f, 0.61f, 0.49f, 0.80f, 0.77f, 0.75f};
-        fastllm::DeepSeekV4DsparkContext context;
+        weaveinfer::DeepSeekV4DsparkContext context;
         Expect(model.SelectDsparkVerifyDrafts(proposal, context) == 7,
                "DeepSeek-V4 DSpark scheduler skipped calibration probes.");
         model.dsparkValidationCount.store(6);
@@ -1006,7 +1006,7 @@ namespace {
         model.dsparkConfidenceThreshold = 0.0f;
         Expect(model.SelectDsparkVerifyDrafts(proposal, context) == 7,
                "DeepSeek-V4 DSpark fixed-block compatibility mode was pruned.");
-        proposal = fastllm::DeepSeekV4DsparkProposal();
+        proposal = weaveinfer::DeepSeekV4DsparkProposal();
         proposal.gpuDeferred = true;
         model.dsparkConfidenceThreshold = 0.5f;
         Expect(model.SelectDsparkVerifyDrafts(proposal, context) == 7,
@@ -1168,8 +1168,8 @@ namespace {
     }
 
     void RunCudaLinearDataTypeCapabilityRegression() {
-        using fastllm::DataType;
-        using fastllm::IsCudaLinearDataTypeSupported;
+        using weaveinfer::DataType;
+        using weaveinfer::IsCudaLinearDataTypeSupported;
 
         Expect(IsCudaLinearDataTypeSupported(DataType::FLOAT16, DataType::INT4_GROUP128,
                                              DataType::FLOAT32),
@@ -1208,7 +1208,7 @@ namespace {
     }
 #endif
 
-    fastllm::Data MakeTensor(fastllm::DataType dataType, const std::vector<int> &dims, float seed = 0.0f) {
+    weaveinfer::Data MakeTensor(weaveinfer::DataType dataType, const std::vector<int> &dims, float seed = 0.0f) {
         int count = 1;
         for (int dim : dims) {
             count *= dim;
@@ -1217,11 +1217,11 @@ namespace {
         for (int i = 0; i < count; i++) {
             values[i] = std::sin((i + 1) * 0.17f + seed) + std::cos((i + 3) * 0.11f + seed * 0.5f);
         }
-        return fastllm::Data(dataType, dims, values);
+        return weaveinfer::Data(dataType, dims, values);
     }
 
-    fastllm::Data MakeFloatTensor(const std::vector<int> &dims, float seed = 0.0f) {
-        return MakeTensor(fastllm::DataType::FLOAT32, dims, seed);
+    weaveinfer::Data MakeFloatTensor(const std::vector<int> &dims, float seed = 0.0f) {
+        return MakeTensor(weaveinfer::DataType::FLOAT32, dims, seed);
     }
 
     void RunCpuPackedInt4Group32KernelRegression() {
@@ -1230,10 +1230,10 @@ namespace {
         constexpr int k = 5;
         constexpr int groupCnt = 32;
         constexpr int groups = m / groupCnt;
-        const size_t inputRowBytes = fastllm::GetDataBytes(
-            fastllm::DataType::INF_INT8_GROUP32, 1, m);
-        const size_t weightRowBytes = fastllm::GetDataBytes(
-            fastllm::DataType::INT4_GROUP32, 1, m);
+        const size_t inputRowBytes = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::INF_INT8_GROUP32, 1, m);
+        const size_t weightRowBytes = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::INT4_GROUP32, 1, m);
         constexpr size_t inputGroupBytes = groupCnt + sizeof(float) + sizeof(int);
 
         std::vector<uint8_t> input(n * inputRowBytes, 0);
@@ -1260,16 +1260,16 @@ namespace {
             for (int group = 0; group < groups; group++) {
                 uint8_t *rowData = weight.data() + row * weightRowBytes;
                 uint8_t *block = rowData +
-                    fastllm::GetInt4Group32DataOffset(group, groups);
+                    weaveinfer::GetInt4Group32DataOffset(group, groups);
                 for (int column = 0; column < groupCnt; column += 2) {
                     int high = (row * 5 + group * 3 + column) % 16;
                     int low = (row * 5 + group * 3 + column + 1) % 16;
                     block[column / 2] = (uint8_t)((high << 4) | low);
                 }
                 float scale = 0.025f * (float)(row + group + 1);
-                uint16_t scaleBits = fastllm::Float32ToBFloat16RNEBits(scale);
+                uint16_t scaleBits = weaveinfer::Float32ToBFloat16RNEBits(scale);
                 memcpy(rowData +
-                           fastllm::GetInt4Group32ScaleOffset(group, groups),
+                           weaveinfer::GetInt4Group32ScaleOffset(group, groups),
                        &scaleBits, sizeof(scaleBits));
             }
         }
@@ -1285,12 +1285,12 @@ namespace {
                     memcpy(&inputScale, inputBlock + groupCnt, sizeof(inputScale));
                     const uint8_t *weightRowData = weight.data() + weightRow * weightRowBytes;
                     const uint8_t *weightBlock = weightRowData +
-                        fastllm::GetInt4Group32DataOffset(group, groups);
+                        weaveinfer::GetInt4Group32DataOffset(group, groups);
                     uint16_t weightScaleBits;
                     memcpy(&weightScaleBits, weightRowData +
-                               fastllm::GetInt4Group32ScaleOffset(group, groups),
+                               weaveinfer::GetInt4Group32ScaleOffset(group, groups),
                            sizeof(weightScaleBits));
-                    float weightScale = fastllm::BFloat16BitsToFloat32(weightScaleBits);
+                    float weightScale = weaveinfer::BFloat16BitsToFloat32(weightScaleBits);
                     int dot = 0;
                     for (int column = 0; column < groupCnt; column++) {
                         uint8_t packed = weightBlock[column / 2];
@@ -1309,7 +1309,7 @@ namespace {
         for (int batch : {1, 2, 3, 4, 5, 6, 7, 8,
                           9, 15, 16, 17, 23, 24, 25, 31}) {
             std::fill(actual.begin(), actual.end(), 0.0f);
-            Expect(fastllm::LinearINT8GROUP32_INT4GROUP32_Kernel(
+            Expect(weaveinfer::LinearINT8GROUP32_INT4GROUP32_Kernel(
                        input.data(), weight.data(), nullptr, actual.data(),
                        batch, m, k, 0, k),
                    "packed INT4_GROUP(32) kernel rejected a valid small batch.");
@@ -1332,36 +1332,36 @@ namespace {
             }
         }
         std::vector<uint8_t> referenceInput(
-            fastllm::GetDataBytes(fastllm::DataType::INF_INT8_GROUP32,
+            weaveinfer::GetDataBytes(weaveinfer::DataType::INF_INT8_GROUP32,
                                   parallelRows, m));
-        fastllm::ConvertFromFloat32(
-            referenceInput.data(), fastllm::DataType::INF_INT8_GROUP32,
+        weaveinfer::ConvertFromFloat32(
+            referenceInput.data(), weaveinfer::DataType::INF_INT8_GROUP32,
             floatInput.data(), parallelRows, m);
         std::vector<float> parallelExpected((size_t)parallelRows * k);
-        Expect(fastllm::LinearINT8GROUP32_INT4GROUP32_Kernel(
+        Expect(weaveinfer::LinearINT8GROUP32_INT4GROUP32_Kernel(
                    referenceInput.data(), weight.data(), nullptr,
                    parallelExpected.data(), parallelRows, m, k, 0, k),
                "packed INT4_GROUP(32) reference kernel rejected a valid shape.");
 
-        fastllm::Data compactWeight(fastllm::DataType::INT4_GROUP32, {k, m});
+        weaveinfer::Data compactWeight(weaveinfer::DataType::INT4_GROUP32, {k, m});
         compactWeight.Allocate();
         memcpy(compactWeight.cpuData, weight.data(), weight.size());
         std::vector<float> parallelActual((size_t)parallelRows * k);
-        fastllm::AliveThreadPool *pool = fastllm::GetAlivePool();
-        fastllm::RunLinearFloat32Int4Group32(
+        weaveinfer::AliveThreadPool *pool = weaveinfer::GetAlivePool();
+        weaveinfer::RunLinearFloat32Int4Group32(
             floatInput.data(), compactWeight, parallelActual.data(), nullptr,
             parallelRows, m, k, pool, 0, (int)pool->threads.size());
         ExpectFloatNear(parallelExpected, parallelActual, 1e-4f, 1e-5f,
                         "parallel compact INT4_GROUP(32) linear");
     }
 
-    fastllm::Data MakeIntTensor(const std::vector<int> &dims, const std::vector<int32_t> &values) {
+    weaveinfer::Data MakeIntTensor(const std::vector<int> &dims, const std::vector<int32_t> &values) {
         int count = 1;
         for (int dim : dims) {
             count *= dim;
         }
         Expect(count == (int) values.size(), "INT32 tensor element count mismatch.");
-        fastllm::Data data(fastllm::DataType::INT32, dims);
+        weaveinfer::Data data(weaveinfer::DataType::INT32, dims);
         data.Allocate();
         if (count > 0) {
             std::memcpy(data.cpuData, values.data(), (size_t) count * sizeof(int32_t));
@@ -1369,8 +1369,8 @@ namespace {
         return data;
     }
 
-    std::vector<int32_t> ToIntVector(fastllm::Data data, int logicalCount = -1) {
-        data.ToDevice(fastllm::DataDevice::CPU);
+    std::vector<int32_t> ToIntVector(weaveinfer::Data data, int logicalCount = -1) {
+        data.ToDevice(weaveinfer::DataDevice::CPU);
         int count = logicalCount >= 0 ? logicalCount : (int) data.Count(0);
         std::vector<int32_t> values(count);
         if (count > 0) {
@@ -1380,14 +1380,14 @@ namespace {
         return values;
     }
 
-    std::vector<float> ToFloatVector(fastllm::Data data) {
-        data.ToDevice(fastllm::DataDevice::CPU);
-        if (data.dataType != fastllm::DataType::FLOAT32) {
-            fastllm::ToDataTypeForceCPU(data, fastllm::DataType::FLOAT32);
+    std::vector<float> ToFloatVector(weaveinfer::Data data) {
+        data.ToDevice(weaveinfer::DataDevice::CPU);
+        if (data.dataType != weaveinfer::DataType::FLOAT32) {
+            weaveinfer::ToDataTypeForceCPU(data, weaveinfer::DataType::FLOAT32);
         }
         int count = (int) data.Count(0);
         std::vector<float> values(count);
-        Expect(data.dataType == fastllm::DataType::FLOAT32, "Only FLOAT32 tensors are supported here.");
+        Expect(data.dataType == weaveinfer::DataType::FLOAT32, "Only FLOAT32 tensors are supported here.");
         if (count > 0) {
             Expect(data.cpuData != nullptr, "FLOAT32 tensor has no CPU buffer.");
             std::memcpy(values.data(), data.cpuData, (size_t) count * sizeof(float));
@@ -1414,56 +1414,56 @@ namespace {
         for (int i = 0; i < mixHc; i++) {
             baseValues[i] = (float)((i * 5) % 17 - 8) / 32.0f;
         }
-        fastllm::Data input(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data input(
+            weaveinfer::DataType::BFLOAT16,
             {1, tokens, hcMult, dim});
         input.Allocate();
         uint16_t *inputBits = (uint16_t*)input.cpuData;
         for (size_t i = 0; i < inputValues.size(); i++) {
             inputBits[i] =
-                fastllm::Float32ToBFloat16RNEBits(inputValues[i]);
+                weaveinfer::Float32ToBFloat16RNEBits(inputValues[i]);
         }
-        fastllm::Data hcFn(
-            fastllm::DataType::FLOAT32, {mixHc, flatDim}, fnValues);
-        fastllm::Data hcScale(
-            fastllm::DataType::FLOAT32, {3},
+        weaveinfer::Data hcFn(
+            weaveinfer::DataType::FLOAT32, {mixHc, flatDim}, fnValues);
+        weaveinfer::Data hcScale(
+            weaveinfer::DataType::FLOAT32, {3},
             std::vector<float>({0.75f, -0.5f, 1.25f}));
-        fastllm::Data hcBase(
-            fastllm::DataType::FLOAT32, {mixHc}, baseValues);
+        weaveinfer::Data hcBase(
+            weaveinfer::DataType::FLOAT32, {mixHc}, baseValues);
 
         std::vector<float> roundedInputValues(inputValues.size());
         for (size_t i = 0; i < inputValues.size(); i++) {
-            roundedInputValues[i] = fastllm::BFloat16BitsToFloat32(
+            roundedInputValues[i] = weaveinfer::BFloat16BitsToFloat32(
                 inputBits[i]);
         }
-        fastllm::Data referenceInput(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data referenceInput(
+            weaveinfer::DataType::FLOAT32,
             {1, tokens, hcMult, dim}, roundedInputValues);
-        fastllm::Data referenceOutput, referencePost, referenceComb;
+        weaveinfer::Data referenceOutput, referencePost, referenceComb;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4HcPre(
+            weaveinfer::DeepSeekV4HcPre(
                 referenceInput, hcFn, hcScale, hcBase, hcMult, 20,
                 1e-6f, 1e-6f, referenceOutput, referencePost,
                 referenceComb);
         }
-        fastllm::Data parallelOutput, parallelPost, parallelComb;
+        weaveinfer::Data parallelOutput, parallelPost, parallelComb;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4HcPre(
+            weaveinfer::DeepSeekV4HcPre(
                 input, hcFn, hcScale, hcBase, hcMult, 20,
                 1e-6f, 1e-6f, parallelOutput, parallelPost,
                 parallelComb);
         }
         std::vector<float> referenceOutputValues =
             ToFloatVector(referenceOutput);
-        fastllm::Data roundedReferenceOutput(
-            fastllm::DataType::BFLOAT16, referenceOutput.dims);
+        weaveinfer::Data roundedReferenceOutput(
+            weaveinfer::DataType::BFLOAT16, referenceOutput.dims);
         roundedReferenceOutput.Allocate();
         uint16_t *referenceOutputBits =
             (uint16_t*)roundedReferenceOutput.cpuData;
         for (size_t i = 0; i < referenceOutputValues.size(); i++) {
-            referenceOutputBits[i] = fastllm::Float32ToBFloat16RNEBits(
+            referenceOutputBits[i] = weaveinfer::Float32ToBFloat16RNEBits(
                 referenceOutputValues[i]);
         }
         ExpectFloatNear(
@@ -1494,14 +1494,14 @@ namespace {
         constexpr int flatDim = hcMult * dim;
         constexpr int mixHc = (2 + hcMult) * hcMult;
         constexpr int repeats = 200;
-        fastllm::SetThreads(40);
+        weaveinfer::SetThreads(40);
 
-        fastllm::Data input(
-            fastllm::DataType::BFLOAT16, {1, 1, hcMult, dim});
+        weaveinfer::Data input(
+            weaveinfer::DataType::BFLOAT16, {1, 1, hcMult, dim});
         input.Allocate();
         for (int i = 0; i < flatDim; i++) {
             ((uint16_t*)input.cpuData)[i] =
-                fastllm::Float32ToBFloat16RNEBits(
+                weaveinfer::Float32ToBFloat16RNEBits(
                     (float)((i * 17) % 257 - 128) / 256.0f);
         }
         std::vector<float> fnValues((size_t)mixHc * flatDim);
@@ -1510,26 +1510,26 @@ namespace {
                 (float)((int)((i * 13 + i / 7) % 251) - 125) /
                 16384.0f;
         }
-        fastllm::Data hcFn(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data hcFn(
+            weaveinfer::DataType::FLOAT32,
             {mixHc, flatDim}, fnValues);
-        fastllm::Data hcScale(
-            fastllm::DataType::FLOAT32, {3},
+        weaveinfer::Data hcScale(
+            weaveinfer::DataType::FLOAT32, {3},
             std::vector<float>({0.75f, -0.5f, 1.25f}));
-        fastllm::Data hcBase(
-            fastllm::DataType::FLOAT32, {mixHc},
+        weaveinfer::Data hcBase(
+            weaveinfer::DataType::FLOAT32, {mixHc},
             std::vector<float>(mixHc, 0.125f));
-        fastllm::Data output, post, comb;
+        weaveinfer::Data output, post, comb;
         {
             ScopedFirstDevice device("cpu");
             for (int i = 0; i < 5; i++) {
-                fastllm::DeepSeekV4HcPre(
+                weaveinfer::DeepSeekV4HcPre(
                     input, hcFn, hcScale, hcBase, hcMult, 20,
                     1e-6f, 1e-6f, output, post, comb);
             }
             auto begin = std::chrono::steady_clock::now();
             for (int i = 0; i < repeats; i++) {
-                fastllm::DeepSeekV4HcPre(
+                weaveinfer::DeepSeekV4HcPre(
                     input, hcFn, hcScale, hcBase, hcMult, 20,
                     1e-6f, 1e-6f, output, post, comb);
             }
@@ -1544,7 +1544,7 @@ namespace {
     }
 
     void RunCpuDeepSeekV4WindowKVUpdateRegressionCase(
-            fastllm::DataType inputType) {
+            weaveinfer::DataType inputType) {
         constexpr int batch = 2;
         constexpr int sequence = 8;
         constexpr int window = 5;
@@ -1560,30 +1560,30 @@ namespace {
                               16.0f;
         }
 
-        fastllm::Data input(inputType, {batch, sequence, headDim});
+        weaveinfer::Data input(inputType, {batch, sequence, headDim});
         input.Allocate();
         std::vector<float> roundedSource(sourceValues.size());
-        if (inputType == fastllm::DataType::FLOAT32) {
+        if (inputType == weaveinfer::DataType::FLOAT32) {
             memcpy(input.cpuData, sourceValues.data(),
                    sourceValues.size() * sizeof(float));
             roundedSource = sourceValues;
-        } else if (inputType == fastllm::DataType::FLOAT16) {
+        } else if (inputType == weaveinfer::DataType::FLOAT16) {
             uint16_t *bits = (uint16_t*)input.cpuData;
             for (size_t i = 0; i < sourceValues.size(); i++) {
-                bits[i] = fastllm::float_to_half(sourceValues[i]);
-                roundedSource[i] = fastllm::half_to_float(bits[i]);
+                bits[i] = weaveinfer::float_to_half(sourceValues[i]);
+                roundedSource[i] = weaveinfer::half_to_float(bits[i]);
             }
         } else {
             uint16_t *bits = (uint16_t*)input.cpuData;
             for (size_t i = 0; i < sourceValues.size(); i++) {
-                bits[i] = fastllm::Float32ToBFloat16RNEBits(sourceValues[i]);
+                bits[i] = weaveinfer::Float32ToBFloat16RNEBits(sourceValues[i]);
                 roundedSource[i] =
-                    fastllm::BFloat16BitsToFloat32(bits[i]);
+                    weaveinfer::BFloat16BitsToFloat32(bits[i]);
             }
         }
 
-        fastllm::Data cache(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data cache(
+            weaveinfer::DataType::FLOAT32,
             {batch, window, headDim}, initialValues);
         std::vector<float> expected = initialValues;
         for (int b = 0; b < batch; b++) {
@@ -1600,13 +1600,13 @@ namespace {
         {
             ScopedFirstDevice device("cpu");
             auto *executor =
-                (fastllm::Executor*)fastllm::GetExecutor();
+                (weaveinfer::Executor*)weaveinfer::GetExecutor();
             executor->Run(
                 "DeepSeekV4UpdateWindowKVCache",
                 {{"input", &input}, {"cache", &cache}}, {},
                 {{"startPos", startPos}, {"windowSize", window}});
         }
-        Expect(cache.dataType == fastllm::DataType::FLOAT32,
+        Expect(cache.dataType == weaveinfer::DataType::FLOAT32,
                "DeepSeek-V4 CPU window update changed cache dtype.");
         Expect(cache.dims == std::vector<int>({batch, window, headDim}),
                "DeepSeek-V4 CPU window update changed cache shape.");
@@ -1617,11 +1617,11 @@ namespace {
 
     void RunCpuDeepSeekV4WindowKVUpdateRegression() {
         RunCpuDeepSeekV4WindowKVUpdateRegressionCase(
-            fastllm::DataType::FLOAT32);
+            weaveinfer::DataType::FLOAT32);
         RunCpuDeepSeekV4WindowKVUpdateRegressionCase(
-            fastllm::DataType::FLOAT16);
+            weaveinfer::DataType::FLOAT16);
         RunCpuDeepSeekV4WindowKVUpdateRegressionCase(
-            fastllm::DataType::BFLOAT16);
+            weaveinfer::DataType::BFLOAT16);
     }
 
     void RunCpuDeepSeekV4ScaleQRatoryRegressionCase(int tokens) {
@@ -1635,16 +1635,16 @@ namespace {
             state = state * 1664525u + 1013904223u;
             float value = (float)((int32_t)(state % 32749u) - 16374) /
                           2048.0f;
-            inputBits[i] = fastllm::Float32ToBFloat16RNEBits(value);
+            inputBits[i] = weaveinfer::Float32ToBFloat16RNEBits(value);
             referenceValues[i] =
-                fastllm::BFloat16BitsToFloat32(inputBits[i]);
+                weaveinfer::BFloat16BitsToFloat32(inputBits[i]);
         }
 
-        fastllm::Data reference(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data reference(
+            weaveinfer::DataType::FLOAT32,
             {1, tokens, heads, dim}, referenceValues);
-        fastllm::Data actual(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data actual(
+            weaveinfer::DataType::BFLOAT16,
             {1, tokens, heads, dim});
         actual.Allocate();
         memcpy(actual.cpuData, inputBits.data(),
@@ -1652,17 +1652,17 @@ namespace {
 
         {
             ScopedFirstDevice device("cpu");
-            fastllm::ScaleQRatory(
+            weaveinfer::ScaleQRatory(
                 reference, 1e-6f, ropeDim, 10000.0f, 137, 4096,
                 8.0f, 32, 1);
-            fastllm::ScaleQRatory(
+            weaveinfer::ScaleQRatory(
                 actual, 1e-6f, ropeDim, 10000.0f, 137, 4096,
                 8.0f, 32, 1);
         }
 
-        Expect(reference.dataType == fastllm::DataType::BFLOAT16,
+        Expect(reference.dataType == weaveinfer::DataType::BFLOAT16,
                "ScaleQRatory reference output should be BF16.");
-        Expect(actual.dataType == fastllm::DataType::BFLOAT16,
+        Expect(actual.dataType == weaveinfer::DataType::BFLOAT16,
                "ScaleQRatory optimized output should be BF16.");
         Expect(reference.Count(0) == actual.Count(0),
                "ScaleQRatory reference and optimized output sizes differ.");
@@ -1679,7 +1679,7 @@ namespace {
     }
 
     void RunCpuDeepSeekV4PreprocessRegression() {
-        fastllm::SetThreads(40);
+        weaveinfer::SetThreads(40);
 
         // More than 4K independent blocks exercise the parallel activation
         // quantizer.  Periodic very large blocks also cover the non-lookup
@@ -1699,18 +1699,18 @@ namespace {
             }
             float mantissa =
                 (float)((int32_t)(state % 2047u) - 1023) / 1024.0f;
-            quantInput[i] = fastllm::Float32ToBFloat16RNEBits(
+            quantInput[i] = weaveinfer::Float32ToBFloat16RNEBits(
                 std::ldexp(mantissa, exponent));
         }
 
         std::vector<uint16_t> quantReference(quantCount);
-        static const fastllm::FP8E4M3ToFP32Manager fp8;
+        static const weaveinfer::FP8E4M3ToFP32Manager fp8;
         for (uint64_t start = 0; start < quantCount; start += 128) {
             float amax = 1e-4f;
             for (uint64_t i = start; i < start + 128; i++) {
                 amax = std::max(
                     amax, std::fabs(
-                        fastllm::BFloat16BitsToFloat32(quantInput[i])));
+                        weaveinfer::BFloat16BitsToFloat32(quantInput[i])));
             }
             float normalized = amax / 448.0f;
             uint32_t bits;
@@ -1719,23 +1719,23 @@ namespace {
                            ((bits & ((1u << 23) - 1)) != 0);
             float scale = std::ldexp(1.0f, exponent);
             const uint16_t *lookupRow =
-                fastllm::GetFP8E4M3BFloat16QuantizeLookupRow(exponent);
+                weaveinfer::GetFP8E4M3BFloat16QuantizeLookupRow(exponent);
             for (uint64_t i = start; i < start + 128; i++) {
                 if (lookupRow != nullptr) {
                     quantReference[i] = lookupRow[quantInput[i]];
                 } else {
-                    float value = fastllm::BFloat16BitsToFloat32(
+                    float value = weaveinfer::BFloat16BitsToFloat32(
                         quantInput[i]);
                     float q = std::max(
                         -448.0f, std::min(448.0f, value / scale));
                     quantReference[i] =
-                        fastllm::Float32ToBFloat16RNEBits(
+                        weaveinfer::Float32ToBFloat16RNEBits(
                             fp8.quantizeDequantize(q) * scale);
                 }
             }
         }
         std::vector<uint16_t> quantActual(quantCount);
-        fastllm::RunCpuDeepSeekV4ActivationQuantization(
+        weaveinfer::RunCpuDeepSeekV4ActivationQuantization(
             quantInput.data(), quantActual.data(), quantCount);
         Expect(memcmp(
                    quantReference.data(), quantActual.data(),
@@ -1757,7 +1757,7 @@ namespace {
             float value =
                 (float)((int32_t)(state % 8191u) - 4095) / 1024.0f;
             normInput[i] =
-                fastllm::Float32ToBFloat16RNEBits(value);
+                weaveinfer::Float32ToBFloat16RNEBits(value);
         }
         for (int channel = 0; channel < normChannels; channel++) {
             normWeight[channel] =
@@ -1772,22 +1772,22 @@ namespace {
             double sumSquares = 0.0;
             for (int channel = 0; channel < normChannels; channel++) {
                 float value =
-                    fastllm::BFloat16BitsToFloat32(source[channel]);
+                    weaveinfer::BFloat16BitsToFloat32(source[channel]);
                 sumSquares += (double)value * value;
             }
             float scale = 1.0f / std::sqrt(
                 (float)(sumSquares / normChannels) + normEps);
             for (int channel = 0; channel < normChannels; channel++) {
                 float value =
-                    fastllm::BFloat16BitsToFloat32(source[channel]);
+                    weaveinfer::BFloat16BitsToFloat32(source[channel]);
                 destination[channel] =
-                    fastllm::Float32ToBFloat16RNEBits(
+                    weaveinfer::Float32ToBFloat16RNEBits(
                         value * scale * normWeight[channel]);
             }
         }
 
         std::vector<uint16_t> normActual(normCount);
-        fastllm::RunCpuDeepSeekV4RMSNormBFloat16(
+        weaveinfer::RunCpuDeepSeekV4RMSNormBFloat16(
             normInput.data(), normWeight.data(), normActual.data(),
             normRows, normChannels, normEps);
         Expect(memcmp(
@@ -1796,7 +1796,7 @@ namespace {
                "DeepSeek-V4 parallel BF16 RMSNorm changed output bits.");
 
         std::vector<uint16_t> normInPlace = normInput;
-        fastllm::RunCpuDeepSeekV4RMSNormBFloat16(
+        weaveinfer::RunCpuDeepSeekV4RMSNormBFloat16(
             normInPlace.data(), normWeight.data(), normInPlace.data(),
             normRows, normChannels, normEps);
         Expect(memcmp(
@@ -1815,9 +1815,9 @@ namespace {
         constexpr int inputStride = heads * headDim;
         constexpr int outputStride = groups * oRank;
 
-        fastllm::SetThreads(40);
-        fastllm::Data input(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::SetThreads(40);
+        weaveinfer::Data input(
+            weaveinfer::DataType::BFLOAT16,
             {1, tokens, heads, headDim});
         input.Allocate();
         uint16_t *inputBits = (uint16_t*)input.cpuData;
@@ -1826,11 +1826,11 @@ namespace {
             inputState = inputState * 1664525u + 1013904223u;
             float value =
                 (float)((int32_t)(inputState % 4093u) - 2046) / 512.0f;
-            inputBits[i] = fastllm::Float32ToBFloat16RNEBits(value);
+            inputBits[i] = weaveinfer::Float32ToBFloat16RNEBits(value);
         }
 
-        fastllm::Data weight(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data weight(
+            weaveinfer::DataType::FLOAT16,
             {groups, oRank, groupDim});
         weight.Allocate();
         uint16_t *weightBits = (uint16_t*)weight.cpuData;
@@ -1839,7 +1839,7 @@ namespace {
             weightState = weightState * 1103515245u + 12345u;
             float value =
                 (float)((int32_t)(weightState % 2039u) - 1019) / 4096.0f;
-            weightBits[i] = fastllm::float_to_half(value);
+            weightBits[i] = weaveinfer::float_to_half(value);
         }
 
         // Reproduce the old prefill path exactly: materialize token-major FP32,
@@ -1847,13 +1847,13 @@ namespace {
         // token-major FP32, then round to BF16.
         std::vector<float> inputFloat(input.Count(0));
         for (uint64_t i = 0; i < input.Count(0); i++) {
-            inputFloat[i] = fastllm::BFloat16BitsToFloat32(inputBits[i]);
+            inputFloat[i] = weaveinfer::BFloat16BitsToFloat32(inputBits[i]);
         }
         std::vector<float> referenceFloat(
             (uint64_t)tokens * outputStride, 0.0f);
         std::vector<float> groupInput((uint64_t)tokens * groupDim);
         std::vector<float> groupOutput((uint64_t)tokens * oRank);
-        fastllm::AliveThreadPool *pool = fastllm::GetAlivePool();
+        weaveinfer::AliveThreadPool *pool = weaveinfer::GetAlivePool();
         int threadCount = (int)pool->threads.size();
         for (int group = 0; group < groups; group++) {
             for (int token = 0; token < tokens; token++) {
@@ -1863,7 +1863,7 @@ namespace {
                         (uint64_t)group * groupDim,
                     (uint64_t)groupDim * sizeof(float));
             }
-            fastllm::RunLinearFloat32Float16(
+            weaveinfer::RunLinearFloat32Float16(
                 groupInput.data(),
                 weightBits + (uint64_t)group * oRank * groupDim,
                 groupOutput.data(), nullptr,
@@ -1880,16 +1880,16 @@ namespace {
         std::vector<uint16_t> referenceBits(referenceFloat.size());
         for (size_t i = 0; i < referenceFloat.size(); i++) {
             referenceBits[i] =
-                fastllm::Float32ToBFloat16RNEBits(referenceFloat[i]);
+                weaveinfer::Float32ToBFloat16RNEBits(referenceFloat[i]);
         }
 
-        fastllm::Data output;
+        weaveinfer::Data output;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4WoA(
+            weaveinfer::DeepSeekV4WoA(
                 input, weight, groups, oRank, output);
         }
-        Expect(output.dataType == fastllm::DataType::BFLOAT16,
+        Expect(output.dataType == weaveinfer::DataType::BFLOAT16,
                "DeepSeek-V4 CPU WoA output should be BF16.");
         Expect(output.dims == std::vector<int>({1, tokens, outputStride}),
                "DeepSeek-V4 CPU WoA output shape mismatch.");
@@ -1900,15 +1900,15 @@ namespace {
                "DeepSeek-V4 CPU WoA global Linear queue changed BF16 output bits.");
 
 #ifdef USE_NUMAS
-        if (fastllm::HasDeviceType("numa")) {
-            fastllm::Data numaOutput;
+        if (weaveinfer::HasDeviceType("numa")) {
+            weaveinfer::Data numaOutput;
             {
                 ScopedFirstDevice device("numa");
-                fastllm::DeepSeekV4WoA(
+                weaveinfer::DeepSeekV4WoA(
                     input, weight, groups, oRank, numaOutput);
             }
             Expect(
-                numaOutput.dataType == fastllm::DataType::BFLOAT16 &&
+                numaOutput.dataType == weaveinfer::DataType::BFLOAT16 &&
                     numaOutput.dims ==
                         std::vector<int>({1, tokens, outputStride}),
                 "DeepSeek-V4 NUMA WoA prefill output metadata mismatch.");
@@ -1926,21 +1926,21 @@ namespace {
                            }),
                    "DeepSeek-V4 NUMA WoA did not create every weight shard.");
 
-            fastllm::Data decodeInput(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data decodeInput(
+                weaveinfer::DataType::BFLOAT16,
                 {1, 1, heads, headDim});
             decodeInput.Allocate();
             memcpy(
                 decodeInput.cpuData, input.cpuData,
                 (size_t)inputStride * sizeof(uint16_t));
-            fastllm::Data decodeOutput;
+            weaveinfer::Data decodeOutput;
             {
                 ScopedFirstDevice device("numa");
-                fastllm::DeepSeekV4WoA(
+                weaveinfer::DeepSeekV4WoA(
                     decodeInput, weight, groups, oRank, decodeOutput);
             }
             Expect(
-                decodeOutput.dataType == fastllm::DataType::BFLOAT16 &&
+                decodeOutput.dataType == weaveinfer::DataType::BFLOAT16 &&
                     decodeOutput.dims ==
                         std::vector<int>({1, 1, outputStride}),
                 "DeepSeek-V4 NUMA WoA decode output metadata mismatch.");
@@ -1953,20 +1953,20 @@ namespace {
     }
 
     void RunCpuDeepSeekV4SparseAttentionRegression() {
-        fastllm::Data q(
-            fastllm::DataType::FLOAT32, {1, 1, 1, 4},
+        weaveinfer::Data q(
+            weaveinfer::DataType::FLOAT32, {1, 1, 1, 4},
             std::vector<float>({1.0f, 1.0f, 1.0f, 1.0f}));
-        fastllm::Data kv(
-            fastllm::DataType::FLOAT32, {1, 1, 4},
+        weaveinfer::Data kv(
+            weaveinfer::DataType::FLOAT32, {1, 1, 4},
             std::vector<float>({
                 std::numeric_limits<float>::quiet_NaN(), 1.0f, 2.0f, 3.0f
             }));
-        fastllm::Data sink(
-            fastllm::DataType::FLOAT32, {1}, std::vector<float>({0.0f}));
-        fastllm::Data output;
+        weaveinfer::Data sink(
+            weaveinfer::DataType::FLOAT32, {1}, std::vector<float>({0.0f}));
+        weaveinfer::Data output;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttention(
+            weaveinfer::DeepSeekV4SparseAttention(
                 q, kv, sink, 1, 2, 10000.0f, 0, 0.5f, output,
                 0, 0, 1.0f, 32, 1, 0);
         }
@@ -1976,22 +1976,22 @@ namespace {
                    "non-finite score.");
         }
 
-        fastllm::Data fusedQ(
-            fastllm::DataType::BFLOAT16, {1, 2, 1, 4},
+        weaveinfer::Data fusedQ(
+            weaveinfer::DataType::BFLOAT16, {1, 2, 1, 4},
             std::vector<float>(8, 0.0f));
-        fastllm::Data fusedKv(
-            fastllm::DataType::BFLOAT16, {1, 2, 4},
+        weaveinfer::Data fusedKv(
+            weaveinfer::DataType::BFLOAT16, {1, 2, 4},
             std::vector<float>({1.0f, 2.0f, 3.0f, 4.0f,
                                 5.0f, 6.0f, 7.0f, 8.0f}));
-        fastllm::Data fusedSink(
-            fastllm::DataType::FLOAT32, {1},
+        weaveinfer::Data fusedSink(
+            weaveinfer::DataType::FLOAT32, {1},
             std::vector<float>({
                 -std::numeric_limits<float>::infinity()
             }));
-        fastllm::Data fusedOutput;
+        weaveinfer::Data fusedOutput;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttention(
+            weaveinfer::DeepSeekV4SparseAttention(
                 fusedQ, fusedKv, fusedSink, 2, 2, 10000.0f, 0, 1.0f,
                 fusedOutput, 0, 0, 1.0f, 32, 1, 0);
         }
@@ -2001,14 +2001,14 @@ namespace {
             3.0f, 4.0f, 5.0f * c + 6.0f * sn,
             -5.0f * sn + 6.0f * c
         };
-        Expect(fusedOutput.dataType == fastllm::DataType::BFLOAT16 &&
+        Expect(fusedOutput.dataType == weaveinfer::DataType::BFLOAT16 &&
                    fusedOutput.cpuData != nullptr,
                "DeepSeek-V4 fused sparse output should be CPU BF16.");
         const uint16_t *fusedBits =
             reinterpret_cast<const uint16_t *>(fusedOutput.cpuData);
         for (int i = 0; i < (int)fusedExpected.size(); i++) {
             Expect(fusedBits[i] ==
-                       fastllm::Float32ToBFloat16RNEBits(fusedExpected[i]),
+                       weaveinfer::Float32ToBFloat16RNEBits(fusedExpected[i]),
                    "DeepSeek-V4 fused sparse output mismatch at index " +
                        std::to_string(i));
         }
@@ -2025,35 +2025,35 @@ namespace {
         for (int i = 0; i < (int)kvValues.size(); i++) {
             kvValues[i] = (float)((i * 13) % 37 - 18) / 19.0f;
         }
-        fastllm::Data finiteQ(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data finiteQ(
+            weaveinfer::DataType::FLOAT32,
             {batch, sequence, heads, dimension}, qValues);
-        fastllm::Data finiteKv(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data finiteKv(
+            weaveinfer::DataType::FLOAT32,
             {batch, sequence, dimension}, kvValues);
-        fastllm::Data finiteSink(
-            fastllm::DataType::FLOAT32, {heads},
+        weaveinfer::Data finiteSink(
+            weaveinfer::DataType::FLOAT32, {heads},
             std::vector<float>({-0.25f, 0.0f, 0.25f}));
-        fastllm::Data serialOutput, parallelOutput;
+        weaveinfer::Data serialOutput, parallelOutput;
         const char *oldDisable = std::getenv(
-            "FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL");
+            "WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL");
         std::string oldDisableValue = oldDisable == nullptr ? "" : oldDisable;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL", "1", 1);
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttention(
+            weaveinfer::DeepSeekV4SparseAttention(
                 finiteQ, finiteKv, finiteSink, sequence, 4, 10000.0f,
                 0, 0.5f, serialOutput, 0, 0, 1.0f, 32, 1, 0);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttention(
+            weaveinfer::DeepSeekV4SparseAttention(
                 finiteQ, finiteKv, finiteSink, sequence, 4, 10000.0f,
                 0, 0.5f, parallelOutput, 0, 0, 1.0f, 32, 1, 0);
         }
         if (oldDisable != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_SPARSE_PREFILL_PARALLEL",
                    oldDisableValue.c_str(), 1);
         }
         ExpectFloatNear(
@@ -2064,11 +2064,11 @@ namespace {
         // The compressed index tensor must be consumed as a real gather, not
         // merely computed and then ignored.  With zero queries and no sink the
         // selected live/compressed values have uniform attention weights.
-        fastllm::Data gatherQ(
-            fastllm::DataType::FLOAT32, {1, 4, 1, 4},
+        weaveinfer::Data gatherQ(
+            weaveinfer::DataType::FLOAT32, {1, 4, 1, 4},
             std::vector<float>(16, 0.0f));
-        fastllm::Data gatherKv(
-            fastllm::DataType::FLOAT32, {1, 6, 4},
+        weaveinfer::Data gatherKv(
+            weaveinfer::DataType::FLOAT32, {1, 6, 4},
             std::vector<float>({
                 1.0f, 0.0f, 0.0f, 0.0f,
                 2.0f, 0.0f, 0.0f, 0.0f,
@@ -2077,12 +2077,12 @@ namespace {
                 10.0f, 0.0f, 0.0f, 0.0f,
                 20.0f, 0.0f, 0.0f, 0.0f
             }));
-        fastllm::Data gatherTopK = MakeIntTensor(
+        weaveinfer::Data gatherTopK = MakeIntTensor(
             {1, 4, 1}, {-1, 0, 0, 1});
-        fastllm::Data gatherOutput;
+        weaveinfer::Data gatherOutput;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttention(
+            weaveinfer::DeepSeekV4SparseAttention(
                 gatherQ, gatherKv, fusedSink, 1, 2, 10000.0f, 0,
                 1.0f, gatherOutput, 2, 0, 1.0f, 32, 1, 0,
                 &gatherTopK);
@@ -2114,20 +2114,20 @@ namespace {
                       indexKv.begin() + (size_t)(block + 1) * indexDimension,
                       (float)(block + 1));
         }
-        fastllm::Data indexQData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data indexQData(
+            weaveinfer::DataType::FLOAT32,
             {1, indexSequence, indexHeads, indexDimension}, indexQ);
-        fastllm::Data indexWeights(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data indexWeights(
+            weaveinfer::DataType::FLOAT32,
             {1, indexSequence, indexHeads},
             std::vector<float>(indexSequence * indexHeads, 1.0f));
-        fastllm::Data indexKvData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data indexKvData(
+            weaveinfer::DataType::FLOAT32,
             {1, indexBlocks, indexDimension}, indexKv);
-        fastllm::Data indexTopKData;
+        weaveinfer::Data indexTopKData;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 indexQData, indexWeights, indexKvData, indexTopK, 4,
                 2, 10000.0f, 0, 0, 1.0f, 32, 1, indexTopKData);
         }
@@ -2172,37 +2172,37 @@ namespace {
                       simdKv.begin() + (size_t)(block + 1) * simdDimension,
                       (float)(block + 1));
         }
-        fastllm::Data simdQData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data simdQData(
+            weaveinfer::DataType::FLOAT32,
             {1, simdSequence, simdHeads, simdDimension}, simdQ);
-        fastllm::Data simdWeights(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data simdWeights(
+            weaveinfer::DataType::FLOAT32,
             {1, simdSequence, simdHeads},
             std::vector<float>(simdSequence * simdHeads, 1.0f));
-        fastllm::Data simdKvData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data simdKvData(
+            weaveinfer::DataType::FLOAT32,
             {1, simdBlocks, simdDimension}, simdKv);
-        fastllm::Data fallbackTopK, simdTopKData;
+        weaveinfer::Data fallbackTopK, simdTopKData;
         const char *oldHeadSimd = std::getenv(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
         std::string oldHeadSimdValue =
             oldHeadSimd == nullptr ? "" : oldHeadSimd;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD", "1", 1);
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 simdQData, simdWeights, simdKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1, fallbackTopK);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 simdQData, simdWeights, simdKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1, simdTopKData);
         }
         if (oldHeadSimd != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD",
                    oldHeadSimdValue.c_str(), 1);
         }
         ExpectIntEqual(
@@ -2245,34 +2245,34 @@ namespace {
                     (float)((block * 13 + d * 7) % 31 - 15) / 16.0f;
             }
         }
-        fastllm::Data mixedQData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data mixedQData(
+            weaveinfer::DataType::FLOAT32,
             {1, simdSequence, simdHeads, simdDimension}, mixedQ);
-        fastllm::Data mixedWeightData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data mixedWeightData(
+            weaveinfer::DataType::FLOAT32,
             {1, simdSequence, simdHeads}, mixedWeights);
-        fastllm::Data mixedKvData(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data mixedKvData(
+            weaveinfer::DataType::FLOAT32,
             {1, simdBlocks, simdDimension}, mixedKv);
-        fastllm::Data mixedFallbackTopK, mixedSimdTopK;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD", "1", 1);
+        weaveinfer::Data mixedFallbackTopK, mixedSimdTopK;
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedFallbackTopK);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedSimdTopK);
         }
         if (oldHeadSimd != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_HEAD_SIMD",
                    oldHeadSimdValue.c_str(), 1);
         }
         ExpectIntEqual(
@@ -2283,28 +2283,28 @@ namespace {
         // worker instead of materializing a full FP32 Q tensor first.  It must
         // preserve the exact selected indices of the original two-pass path.
         const char *oldFusedPrep = std::getenv(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
         std::string oldFusedPrepValue =
             oldFusedPrep == nullptr ? "" : oldFusedPrep;
-        fastllm::Data mixedTwoPassTopK, mixedFusedTopK;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP", "1", 1);
+        weaveinfer::Data mixedTwoPassTopK, mixedFusedTopK;
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedTwoPassTopK);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedFusedTopK);
         }
         if (oldFusedPrep != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP",
                    oldFusedPrepValue.c_str(), 1);
         }
         ExpectIntEqual(
@@ -2317,39 +2317,39 @@ namespace {
         auto makeBFloat16Tensor = [](
                 const std::vector<int> &dims,
                 const std::vector<float> &values) {
-            fastllm::Data tensor(fastllm::DataType::BFLOAT16, dims);
+            weaveinfer::Data tensor(weaveinfer::DataType::BFLOAT16, dims);
             tensor.Allocate();
             uint16_t *bits = (uint16_t*)tensor.cpuData;
             for (size_t i = 0; i < values.size(); i++) {
-                bits[i] = fastllm::Float32ToBFloat16RNEBits(values[i]);
+                bits[i] = weaveinfer::Float32ToBFloat16RNEBits(values[i]);
             }
             return tensor;
         };
-        fastllm::Data mixedQBFloat = makeBFloat16Tensor(
+        weaveinfer::Data mixedQBFloat = makeBFloat16Tensor(
             {1, simdSequence, simdHeads, simdDimension}, mixedQ);
-        fastllm::Data mixedWeightBFloat = makeBFloat16Tensor(
+        weaveinfer::Data mixedWeightBFloat = makeBFloat16Tensor(
             {1, simdSequence, simdHeads}, mixedWeights);
-        fastllm::Data mixedKvBFloat = makeBFloat16Tensor(
+        weaveinfer::Data mixedKvBFloat = makeBFloat16Tensor(
             {1, simdBlocks, simdDimension}, mixedKv);
-        fastllm::Data mixedBFloatTwoPassTopK, mixedBFloatFusedTopK;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP", "1", 1);
+        weaveinfer::Data mixedBFloatTwoPassTopK, mixedBFloatFusedTopK;
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQBFloat, mixedWeightBFloat, mixedKvBFloat,
                 simdTopK, 4, 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedBFloatTwoPassTopK);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQBFloat, mixedWeightBFloat, mixedKvBFloat,
                 simdTopK, 4, 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedBFloatFusedTopK);
         }
         if (oldFusedPrep != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FUSED_PREP",
                    oldFusedPrepValue.c_str(), 1);
         }
         ExpectIntEqual(
@@ -2362,28 +2362,28 @@ namespace {
         // mixed signs and non-power-of-two inputs exercise scale selection,
         // midpoint direction and signed dequantization before top-k scoring.
         const char *oldFp4Simd = std::getenv(
-            "FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
+            "WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
         std::string oldFp4SimdValue =
             oldFp4Simd == nullptr ? "" : oldFp4Simd;
-        fastllm::Data mixedFp4ReferenceTopK, mixedFp4SimdTopK;
-        setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD", "1", 1);
+        weaveinfer::Data mixedFp4ReferenceTopK, mixedFp4SimdTopK;
+        setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD", "1", 1);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedFp4ReferenceTopK);
         }
-        unsetenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD");
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4IndexerTopK(
+            weaveinfer::DeepSeekV4IndexerTopK(
                 mixedQData, mixedWeightData, mixedKvData, simdTopK, 4,
                 64, 10000.0f, 0, 0, 1.0f, 32, 1,
                 mixedFp4SimdTopK);
         }
         if (oldFp4Simd != nullptr) {
-            setenv("FASTLLM_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD",
+            setenv("WEAVEINFER_DSV4_DISABLE_CPU_INDEXER_FP4_SIMD",
                    oldFp4SimdValue.c_str(), 1);
         }
         ExpectIntEqual(
@@ -2429,24 +2429,24 @@ namespace {
                 (float)((head * 7) % 19 - 9) / 11.0f;
         }
 
-        fastllm::Data q(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data q(
+            weaveinfer::DataType::BFLOAT16,
             {batch, 1, heads, dimension}, qInput);
-        fastllm::Data windowKV(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data windowKV(
+            weaveinfer::DataType::BFLOAT16,
             {batch, windowSize, dimension}, windowValues);
         windowValues = ToFloatVector(windowKV);
-        fastllm::Data compressedKV(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data compressedKV(
+            weaveinfer::DataType::BFLOAT16,
             {batch, compressedCount, dimension}, compressedValues);
         compressedValues = ToFloatVector(compressedKV);
-        fastllm::Data sink(
-            fastllm::DataType::FLOAT32, {heads}, sinkValues);
+        weaveinfer::Data sink(
+            weaveinfer::DataType::FLOAT32, {heads}, sinkValues);
         std::vector<int32_t> topKValues = {-1, compressedCount};
         for (int i = 0; i < 512; i++) {
             topKValues.push_back(compressedCount - 1 - i);
         }
-        fastllm::Data topK = MakeIntTensor(
+        weaveinfer::Data topK = MakeIntTensor(
             {batch, 1, (int)topKValues.size()}, topKValues);
 
         std::vector<float> qValues = ToFloatVector(q);
@@ -2550,18 +2550,18 @@ namespace {
         std::vector<uint16_t> referenceBits(reference.size());
         for (size_t i = 0; i < reference.size(); i++) {
             referenceBits[i] =
-                fastllm::Float32ToBFloat16RNEBits(reference[i]);
+                weaveinfer::Float32ToBFloat16RNEBits(reference[i]);
         }
 
-        fastllm::Data output;
+        weaveinfer::Data output;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4SparseAttentionDecodeCached(
+            weaveinfer::DeepSeekV4SparseAttentionDecodeCached(
                 q, windowKV, compressedKV, sink, windowSize, startPos,
                 compressedCount, ropeDim, ropeBase, softmaxScale, output,
                 originalSeqLen, ropeFactor, betaFast, betaSlow, &topK);
         }
-        Expect(output.dataType == fastllm::DataType::BFLOAT16 &&
+        Expect(output.dataType == weaveinfer::DataType::BFLOAT16 &&
                    output.dims ==
                        std::vector<int>({batch, 1, heads, dimension}) &&
                    output.cpuData != nullptr,
@@ -2582,23 +2582,23 @@ namespace {
         constexpr int startPos = 2048;
         constexpr int ropeDim = 64;
         constexpr int repeats = 100;
-        fastllm::Data q(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data q(
+            weaveinfer::DataType::BFLOAT16,
             {batch, 1, heads, dimension});
-        fastllm::Data windowKV(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data windowKV(
+            weaveinfer::DataType::BFLOAT16,
             {batch, windowSize, dimension});
-        fastllm::Data compressedKV(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data compressedKV(
+            weaveinfer::DataType::BFLOAT16,
             {batch, compressedCount, dimension});
         q.Allocate();
         windowKV.Allocate();
         compressedKV.Allocate();
-        auto fillBFloat = [](fastllm::Data &data, uint32_t state) {
+        auto fillBFloat = [](weaveinfer::Data &data, uint32_t state) {
             uint16_t *values = (uint16_t*)data.cpuData;
             for (uint64_t i = 0; i < data.Count(0); i++) {
                 state = state * 1664525u + 1013904223u;
-                values[i] = fastllm::Float32ToBFloat16RNEBits(
+                values[i] = weaveinfer::Float32ToBFloat16RNEBits(
                     (float)((int32_t)(state % 4093u) - 2046) / 4096.0f);
             }
         };
@@ -2610,18 +2610,18 @@ namespace {
             sinkValues[head] =
                 (float)((head * 7) % 19 - 9) / 11.0f;
         }
-        fastllm::Data sink(
-            fastllm::DataType::FLOAT32, {heads}, sinkValues);
+        weaveinfer::Data sink(
+            weaveinfer::DataType::FLOAT32, {heads}, sinkValues);
         const int topKCount = std::min(512, compressedCount);
         std::vector<int32_t> topKValues(topKCount);
         std::iota(topKValues.begin(), topKValues.end(), 0);
-        fastllm::Data topK = MakeIntTensor(
+        weaveinfer::Data topK = MakeIntTensor(
             {batch, 1, topKCount}, topKValues);
-        fastllm::Data output;
+        weaveinfer::Data output;
         {
             ScopedFirstDevice device("cpu");
             for (int repeat = 0; repeat < 5; repeat++) {
-                fastllm::DeepSeekV4SparseAttentionDecodeCached(
+                weaveinfer::DeepSeekV4SparseAttentionDecodeCached(
                     q, windowKV, compressedKV, sink, windowSize,
                     startPos, compressedCount, ropeDim, 160000.0f,
                     0.04419417f, output, 65536, 16.0f, 32, 1,
@@ -2629,7 +2629,7 @@ namespace {
             }
             auto begin = std::chrono::steady_clock::now();
             for (int repeat = 0; repeat < repeats; repeat++) {
-                fastllm::DeepSeekV4SparseAttentionDecodeCached(
+                weaveinfer::DeepSeekV4SparseAttentionDecodeCached(
                     q, windowKV, compressedKV, sink, windowSize,
                     startPos, compressedCount, ropeDim, 160000.0f,
                     0.04419417f, output, 65536, 16.0f, 32, 1,
@@ -2650,7 +2650,7 @@ namespace {
     }
 
     void RunCpuDeepSeekV4SparseDecodeCachedBenchmark() {
-        fastllm::SetThreads(40);
+        weaveinfer::SetThreads(40);
         RunCpuDeepSeekV4SparseDecodeCachedBenchmarkCase(512);
         RunCpuDeepSeekV4SparseDecodeCachedBenchmarkCase(16);
     }
@@ -2663,38 +2663,38 @@ namespace {
         Expect(sequence >= 4 && sequence % 4 == 0,
                "DeepSeek-V4 indexer benchmark length must be divisible by 4.");
 
-        fastllm::SetThreads(40);
-        fastllm::Data q(
-            fastllm::DataType::BFLOAT16, {1, sequence, heads, dim});
-        fastllm::Data weights(
-            fastllm::DataType::BFLOAT16, {1, sequence, heads});
-        fastllm::Data kv(
-            fastllm::DataType::BFLOAT16, {1, blocks, dim});
+        weaveinfer::SetThreads(40);
+        weaveinfer::Data q(
+            weaveinfer::DataType::BFLOAT16, {1, sequence, heads, dim});
+        weaveinfer::Data weights(
+            weaveinfer::DataType::BFLOAT16, {1, sequence, heads});
+        weaveinfer::Data kv(
+            weaveinfer::DataType::BFLOAT16, {1, blocks, dim});
         q.Allocate();
         weights.Allocate();
         kv.Allocate();
         std::fill_n(
             (uint16_t*)q.cpuData, q.Count(0),
-            fastllm::Float32ToBFloat16RNEBits(0.375f));
+            weaveinfer::Float32ToBFloat16RNEBits(0.375f));
         std::fill_n(
             (uint16_t*)weights.cpuData, weights.Count(0),
-            fastllm::Float32ToBFloat16RNEBits(1.0f / heads));
+            weaveinfer::Float32ToBFloat16RNEBits(1.0f / heads));
         uint16_t *kvBits = (uint16_t*)kv.cpuData;
         for (int block = 0; block < blocks; block++) {
             for (int d = 0; d < dim; d++) {
                 float value = (float)((block * 13 + d * 7) % 31 - 15) /
                     16.0f;
                 kvBits[(uint64_t)block * dim + d] =
-                    fastllm::Float32ToBFloat16RNEBits(value);
+                    weaveinfer::Float32ToBFloat16RNEBits(value);
             }
         }
 
         for (int repeat = 0; repeat < 2; repeat++) {
-            fastllm::Data output;
+            weaveinfer::Data output;
             auto begin = std::chrono::steady_clock::now();
             {
                 ScopedFirstDevice device("cpu");
-                fastllm::DeepSeekV4IndexerTopK(
+                weaveinfer::DeepSeekV4IndexerTopK(
                     q, weights, kv, topK, 4, 64, 10000.0f, 0, 0,
                     1.0f, 32, 1, output);
             }
@@ -2806,17 +2806,17 @@ namespace {
         constexpr float betaSlow = 1.0f;
         constexpr float attentionFactor = 1.3465735902799727f;
 
-        fastllm::Data initialData = MakeFloatTensor(dims, 0.37f);
+        weaveinfer::Data initialData = MakeFloatTensor(dims, 0.37f);
         std::vector<float> initial = ToFloatVector(initialData);
         std::vector<float> expected = ApplyCachedYarnReference(
             initial, dims, positions, rotaryDim, ropeTheta, factor,
             originalMaxPosition, betaFast, betaSlow, attentionFactor);
-        fastllm::Data positionIds(fastllm::DataType::FLOAT32, {2, 4}, positions);
+        weaveinfer::Data positionIds(weaveinfer::DataType::FLOAT32, {2, 4}, positions);
 
-        fastllm::Data cpuInput(fastllm::DataType::FLOAT32, dims, initial);
+        weaveinfer::Data cpuInput(weaveinfer::DataType::FLOAT32, dims, initial);
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::YarnRopeEncoding(
+            weaveinfer::YarnRopeEncoding(
                 cpuInput, positionIds, rotaryDim, ropeTheta, factor,
                 originalMaxPosition, betaFast, betaSlow, attentionFactor);
         }
@@ -2824,30 +2824,30 @@ namespace {
                         "CPU direct YaRN versus cached reference");
 
 #ifdef USE_CUDA
-        if (fastllm::HasDeviceType("cuda")) {
-            for (fastllm::DataType dataType : {
-                     fastllm::DataType::FLOAT32,
-                     fastllm::DataType::FLOAT16,
-                     fastllm::DataType::BFLOAT16}) {
-                fastllm::Data typedCpu(dataType, dims, initial);
-                fastllm::Data typedCuda(dataType, dims, initial);
+        if (weaveinfer::HasDeviceType("cuda")) {
+            for (weaveinfer::DataType dataType : {
+                     weaveinfer::DataType::FLOAT32,
+                     weaveinfer::DataType::FLOAT16,
+                     weaveinfer::DataType::BFLOAT16}) {
+                weaveinfer::Data typedCpu(dataType, dims, initial);
+                weaveinfer::Data typedCuda(dataType, dims, initial);
                 {
                     ScopedFirstDevice guard("cpu");
-                    fastllm::YarnRopeEncoding(
+                    weaveinfer::YarnRopeEncoding(
                         typedCpu, positionIds, rotaryDim, ropeTheta, factor,
                         originalMaxPosition, betaFast, betaSlow, attentionFactor);
                 }
-                typedCuda.ToDevice(fastllm::DataDevice::CUDA);
+                typedCuda.ToDevice(weaveinfer::DataDevice::CUDA);
                 {
                     ScopedFirstDevice guard("cuda");
-                    fastllm::YarnRopeEncoding(
+                    weaveinfer::YarnRopeEncoding(
                         typedCuda, positionIds, rotaryDim, ropeTheta, factor,
                         originalMaxPosition, betaFast, betaSlow, attentionFactor);
                 }
-                float atol = dataType == fastllm::DataType::FLOAT32 ? 5e-4f :
-                    (dataType == fastllm::DataType::FLOAT16 ? 1.5e-3f : 1e-2f);
-                float rtol = dataType == fastllm::DataType::FLOAT32 ? 2e-4f :
-                    (dataType == fastllm::DataType::FLOAT16 ? 1e-3f : 5e-3f);
+                float atol = dataType == weaveinfer::DataType::FLOAT32 ? 5e-4f :
+                    (dataType == weaveinfer::DataType::FLOAT16 ? 1.5e-3f : 1e-2f);
+                float rtol = dataType == weaveinfer::DataType::FLOAT32 ? 2e-4f :
+                    (dataType == weaveinfer::DataType::FLOAT16 ? 1e-3f : 5e-3f);
                 ExpectFloatNear(ToFloatVector(typedCpu), ToFloatVector(typedCuda),
                                 atol, rtol, "CUDA direct YaRN versus CPU");
             }
@@ -2895,22 +2895,22 @@ namespace {
     };
 
     bool RunCudaVarlenChunkGdnSelected(
-            fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-            fastllm::Data &g, fastllm::Data &attn,
-            fastllm::Data &decayMask, fastllm::Data &kCumdecay,
-            fastllm::Data &lastRecurrentState,
+            weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+            weaveinfer::Data &g, weaveinfer::Data &attn,
+            weaveinfer::Data &decayMask, weaveinfer::Data &kCumdecay,
+            weaveinfer::Data &lastRecurrentState,
             bool fuseDecayMask, bool directOutputQk,
-            const std::vector<int> &seqLens, fastllm::Data &coreAttnOut,
+            const std::vector<int> &seqLens, weaveinfer::Data &coreAttnOut,
             const std::string &label) {
-        bool requireTriton = fastllm::GetFastllmEnv().cudaTriton &&
+        bool requireTriton = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL", true);
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_VARLEN_PREFILL", true);
         bool ok = requireTriton
-            ? fastllm::FastllmCudaTryTritonChunkGdnVarlenPrefill(
+            ? weaveinfer::FastllmCudaTryTritonChunkGdnVarlenPrefill(
                   q, k, v, g, attn, decayMask, kCumdecay,
                   lastRecurrentState, fuseDecayMask, directOutputQk,
                   seqLens, coreAttnOut)
-            : fastllm::FastllmCudaChunkGatedDeltaRuleVarlenPrefill(
+            : weaveinfer::FastllmCudaChunkGatedDeltaRuleVarlenPrefill(
                   q, k, v, g, attn, decayMask, kCumdecay,
                   lastRecurrentState, fuseDecayMask, directOutputQk,
                   seqLens, coreAttnOut);
@@ -2920,32 +2920,32 @@ namespace {
         return ok;
     }
 
-    fastllm::Data MakeCudaTensor(fastllm::DataType dataType, const std::vector<int> &dims,
+    weaveinfer::Data MakeCudaTensor(weaveinfer::DataType dataType, const std::vector<int> &dims,
                                  const std::vector<float> &values) {
-        fastllm::Data data(dataType, dims, values);
-        data.ToDevice(fastllm::DataDevice::CUDA);
+        weaveinfer::Data data(dataType, dims, values);
+        data.ToDevice(weaveinfer::DataDevice::CUDA);
         return data;
     }
 
     std::vector<float> MakeRegressionValues(int count, float seed, float scale);
 
 #ifndef USE_ROCM
-    fastllm::Data MakeNvfp4Block16Weight(
+    weaveinfer::Data MakeNvfp4Block16Weight(
             int outputDim, int inputDim, float globalScale) {
         Expect(outputDim > 0 && inputDim > 0 && inputDim % 16 == 0,
                "NVFP4_BLOCK_16 regression weight shape is invalid");
-        fastllm::Data weight;
-        weight.dataType = fastllm::DataType::NVFP4_BLOCK_16;
+        weaveinfer::Data weight;
+        weight.dataType = weaveinfer::DataType::NVFP4_BLOCK_16;
         weight.UpdateUnitSize();
         weight.Resize({outputDim, inputDim});
-        weight.weightType = fastllm::WeightType::LINEAR;
+        weight.weightType = weaveinfer::WeightType::LINEAR;
         weight.blockK = 1;
         weight.blockM = 16;
         weight.Allocate(false);
 
         const int groups = inputDim / 16;
-        const size_t rowBytes = fastllm::GetDataBytes(
-            fastllm::DataType::NVFP4_BLOCK_16, 1, inputDim);
+        const size_t rowBytes = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::NVFP4_BLOCK_16, 1, inputDim);
         auto *bytes = reinterpret_cast<uint8_t *>(weight.cpuData);
         for (int row = 0; row < outputDim; row++) {
             for (int group = 0; group < groups; group++) {
@@ -2967,7 +2967,7 @@ namespace {
         // without losing the effective inline block scales.
         weight.scales = {globalScale * 2.0f, globalScale};
         weight.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0});
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0});
         return weight;
     }
 
@@ -2981,7 +2981,7 @@ namespace {
             return;
         }
 
-        ScopedEnvOverride forceMarlin("FASTLLM_CUDA_NVFP4_MARLIN", "1");
+        ScopedEnvOverride forceMarlin("WEAVEINFER_CUDA_NVFP4_MARLIN", "1");
         struct ScopedNcclForceSyncRestore {
             bool previous = FastllmCudaGetNcclForceSync();
             ~ScopedNcclForceSyncRestore() {
@@ -2990,30 +2990,30 @@ namespace {
         } restoreForceSync;
 
         constexpr float globalScale = 1.0f / 256.0f;
-        fastllm::Data referenceWeight = MakeNvfp4Block16Weight(
+        weaveinfer::Data referenceWeight = MakeNvfp4Block16Weight(
             outputDim, inputDim, globalScale);
-        fastllm::Data marlinWeight = MakeNvfp4Block16Weight(
+        weaveinfer::Data marlinWeight = MakeNvfp4Block16Weight(
             outputDim, inputDim, globalScale);
         std::vector<float> inputValues = MakeRegressionValues(
             batch * inputDim, 0.43f, 0.08f);
-        fastllm::Data input = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, inputDim}, inputValues);
-        fastllm::Data warmupInput = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {2, inputDim},
+        weaveinfer::Data input = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, inputDim}, inputValues);
+        weaveinfer::Data warmupInput = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {2, inputDim},
             std::vector<float>(inputValues.begin(),
                                inputValues.begin() + 2 * inputDim));
-        fastllm::Data bias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {outputDim},
+        weaveinfer::Data bias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {outputDim},
             MakeRegressionValues(outputDim, 0.79f, 0.015f));
-        fastllm::Data noBias;
-        fastllm::Data reference = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, outputDim},
+        weaveinfer::Data noBias;
+        weaveinfer::Data reference = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, outputDim},
             std::vector<float>((size_t)batch * outputDim, 0.0f));
-        fastllm::Data actual = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, outputDim},
+        weaveinfer::Data actual = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, outputDim},
             std::vector<float>((size_t)batch * outputDim, 0.0f));
-        fastllm::Data warmup = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {2, outputDim},
+        weaveinfer::Data warmup = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {2, outputDim},
             std::vector<float>(2 * outputDim, 0.0f));
 
         FastllmCudaSetNcclForceSync(false);
@@ -3043,11 +3043,11 @@ namespace {
                         2.0e-2f, 2.0e-3f,
                         "NVFP4 Marlin large-M output with bias");
 
-        fastllm::Data referenceSingle = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, outputDim},
+        weaveinfer::Data referenceSingle = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, outputDim},
             std::vector<float>(outputDim, 0.0f));
-        fastllm::Data actualSingle = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, outputDim},
+        weaveinfer::Data actualSingle = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, outputDim},
             std::vector<float>(outputDim, 0.0f));
         FastllmCudaSetNcclForceSync(false);
         Expect(FastllmCudaHalfMatMulFloatNVFP4Block16(
@@ -3078,16 +3078,16 @@ namespace {
         for (int i = 0; i < hidden; i++) {
             weightValues[i] = 0.85f + 0.2f * std::sin((i + 1) * 0.017f);
         }
-        fastllm::Data weight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {hidden}, weightValues);
+        weaveinfer::Data weight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {hidden}, weightValues);
 
-        fastllm::Data input = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, dims, inputValues);
-        fastllm::Data legacyOutput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, dims,
+        weaveinfer::Data input = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, dims, inputValues);
+        weaveinfer::Data legacyOutput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, dims,
             std::vector<float>(outer * hidden, 0.0f));
-        fastllm::Data specializedOutput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, dims,
+        weaveinfer::Data specializedOutput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, dims,
             std::vector<float>(outer * hidden, 0.0f));
         Expect(FastllmCudaRMSNormBFloat16WithThreadCount(
                    input, weight, legacyOutput, eps, 0),
@@ -3099,10 +3099,10 @@ namespace {
                         ToFloatVector(specializedOutput), 0.0f, 0.0f,
                         "out-of-place BF16 hidden-3072 RMSNorm");
 
-        fastllm::Data legacyInplace = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, dims, inputValues);
-        fastllm::Data specializedInplace = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, dims, inputValues);
+        weaveinfer::Data legacyInplace = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, dims, inputValues);
+        weaveinfer::Data specializedInplace = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, dims, inputValues);
         Expect(FastllmCudaRMSNormBFloat16WithThreadCount(
                    legacyInplace, weight, legacyInplace, eps, 0),
                "legacy in-place BF16 hidden-3072 RMSNorm launch failed");
@@ -3119,21 +3119,21 @@ namespace {
         const std::vector<float> sigmoidValues = {
             -9.0f, -2.5f, -0.1f, 0.0f, 0.1f, 2.5f, 9.0f
         };
-        fastllm::Data cpuSigmoidInput(
-            fastllm::DataType::BFLOAT16, {(int)sigmoidValues.size()},
+        weaveinfer::Data cpuSigmoidInput(
+            weaveinfer::DataType::BFLOAT16, {(int)sigmoidValues.size()},
             sigmoidValues);
-        fastllm::Data cpuSigmoidOutput;
+        weaveinfer::Data cpuSigmoidOutput;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::Sigmoid(cpuSigmoidInput, cpuSigmoidOutput);
+            weaveinfer::Sigmoid(cpuSigmoidInput, cpuSigmoidOutput);
         }
-        fastllm::Data cudaSigmoidInput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {(int)sigmoidValues.size()},
+        weaveinfer::Data cudaSigmoidInput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {(int)sigmoidValues.size()},
             sigmoidValues);
-        fastllm::Data cudaSigmoidOutput;
+        weaveinfer::Data cudaSigmoidOutput;
         {
             ScopedFirstDevice device("cuda:0");
-            fastllm::Sigmoid(cudaSigmoidInput, cudaSigmoidOutput);
+            weaveinfer::Sigmoid(cudaSigmoidInput, cudaSigmoidOutput);
         }
         ExpectFloatNear(ToFloatVector(cpuSigmoidOutput),
                         ToFloatVector(cudaSigmoidOutput),
@@ -3150,24 +3150,24 @@ namespace {
                 {{2}, {0.5f, -1.25f}},
             };
         for (const auto &multiplier : multipliers) {
-            fastllm::Data cpuInput(
-                fastllm::DataType::BFLOAT16, {2, 3}, inputValues);
-            fastllm::Data cpuMultiplier(
-                fastllm::DataType::BFLOAT16, multiplier.first,
+            weaveinfer::Data cpuInput(
+                weaveinfer::DataType::BFLOAT16, {2, 3}, inputValues);
+            weaveinfer::Data cpuMultiplier(
+                weaveinfer::DataType::BFLOAT16, multiplier.first,
                 multiplier.second);
             {
                 ScopedFirstDevice device("cpu");
-                fastllm::MulTo(cpuInput, cpuMultiplier);
+                weaveinfer::MulTo(cpuInput, cpuMultiplier);
             }
 
-            fastllm::Data cudaInput = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {2, 3}, inputValues);
-            fastllm::Data cudaMultiplier = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, multiplier.first,
+            weaveinfer::Data cudaInput = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {2, 3}, inputValues);
+            weaveinfer::Data cudaMultiplier = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, multiplier.first,
                 multiplier.second);
             {
                 ScopedFirstDevice device("cuda:0");
-                fastllm::MulTo(cudaInput, cudaMultiplier);
+                weaveinfer::MulTo(cudaInput, cudaMultiplier);
             }
             ExpectFloatNear(ToFloatVector(cpuInput), ToFloatVector(cudaInput),
                             0.0f, 0.0f, "CUDA BF16 MulTo output");
@@ -3181,12 +3181,12 @@ namespace {
         const std::vector<float> routeScores = {
             0.05f, 0.10f, 0.15f, 0.20f, 0.25f, 0.30f, 0.35f, 0.40f
         };
-        fastllm::Data index = MakeIntTensor({1, (int)routeIndices.size()}, routeIndices);
-        fastllm::Data score(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data index = MakeIntTensor({1, (int)routeIndices.size()}, routeIndices);
+        weaveinfer::Data score(
+            weaveinfer::DataType::FLOAT32,
             {1, (int)routeScores.size()}, routeScores);
-        index.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        score.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+        index.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        score.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
 
         Expect(FastllmCudaMaskAndRemapExpertsForLocalRange(index, score, 32, 64),
                "CUDA local expert range mask rejected valid inputs.");
@@ -3202,10 +3202,10 @@ namespace {
                         "CUDA local expert range mask scores");
     }
 
-    void ExpectCudaTensorMeta(const fastllm::Data &data, fastllm::DataType dataType,
+    void ExpectCudaTensorMeta(const weaveinfer::Data &data, weaveinfer::DataType dataType,
                               const std::vector<int> &dims, const std::string &name) {
         Expect(data.dataType == dataType, name + " dtype mismatch");
-        Expect(data.dataDevice == fastllm::DataDevice::CUDA, name + " device mismatch");
+        Expect(data.dataDevice == weaveinfer::DataDevice::CUDA, name + " device mismatch");
         Expect(data.dims == dims, name + " shape mismatch");
         Expect(data.strides.size() == dims.size(), name + " stride rank mismatch");
         uint64_t expectedStride = 1;
@@ -3247,25 +3247,25 @@ namespace {
             const std::vector<float> initialValues =
                 MakeRegressionValues(cacheItems, 1.43f + batch, 0.4f);
 
-            fastllm::Data cpuQ(
-                fastllm::DataType::BFLOAT16, inputDims, qValues);
-            fastllm::Data cpuK(
-                fastllm::DataType::BFLOAT16, inputDims, kValues);
-            fastllm::Data cpuV(
-                fastllm::DataType::BFLOAT16, inputDims, vValues);
-            fastllm::Data initialCache(
-                fastllm::DataType::BFLOAT16, cacheDims, initialValues);
+            weaveinfer::Data cpuQ(
+                weaveinfer::DataType::BFLOAT16, inputDims, qValues);
+            weaveinfer::Data cpuK(
+                weaveinfer::DataType::BFLOAT16, inputDims, kValues);
+            weaveinfer::Data cpuV(
+                weaveinfer::DataType::BFLOAT16, inputDims, vValues);
+            weaveinfer::Data initialCache(
+                weaveinfer::DataType::BFLOAT16, cacheDims, initialValues);
             const std::vector<std::vector<float>> roundedInputs = {
                 ToFloatVector(cpuQ), ToFloatVector(cpuK),
                 ToFloatVector(cpuV)};
             const std::vector<float> roundedInitial =
                 ToFloatVector(initialCache);
-            fastllm::Data cudaQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, inputDims, qValues);
-            fastllm::Data cudaK = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, inputDims, kValues);
-            fastllm::Data cudaV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, inputDims, vValues);
+            weaveinfer::Data cudaQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, inputDims, qValues);
+            weaveinfer::Data cudaK = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, inputDims, kValues);
+            weaveinfer::Data cudaV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, inputDims, vValues);
 
             for (int tokens = 1; tokens <= sequence; tokens++) {
                 std::vector<float> expected = roundedInitial;
@@ -3303,18 +3303,18 @@ namespace {
                     }
                 }
 
-                fastllm::Data cpuCache(
-                    fastllm::DataType::BFLOAT16, cacheDims, initialValues);
+                weaveinfer::Data cpuCache(
+                    weaveinfer::DataType::BFLOAT16, cacheDims, initialValues);
                 {
                     ScopedFirstDevice device("cpu");
-                    fastllm::KimiK3UpdatePackedConvCache(
+                    weaveinfer::KimiK3UpdatePackedConvCache(
                         cpuQ, cpuK, cpuV, history, tokens, cpuCache);
                 }
-                fastllm::Data cudaCache = MakeCudaTensor(
-                    fastllm::DataType::BFLOAT16, cacheDims, initialValues);
+                weaveinfer::Data cudaCache = MakeCudaTensor(
+                    weaveinfer::DataType::BFLOAT16, cacheDims, initialValues);
                 {
                     ScopedFirstDevice device("cuda:0");
-                    fastllm::KimiK3UpdatePackedConvCache(
+                    weaveinfer::KimiK3UpdatePackedConvCache(
                         cudaQ, cudaK, cudaV, history, tokens, cudaCache);
                 }
                 FastllmCudaSyncCurrentThreadStream();
@@ -3360,47 +3360,47 @@ namespace {
         const std::vector<float> initialStateValues = MakeRegressionValues(
             batch * heads * dimension * dimension, 2.47f, 0.015f);
 
-        fastllm::Data cpuQ(fastllm::DataType::BFLOAT16, vectorDims, qValues);
-        fastllm::Data cpuK(fastllm::DataType::BFLOAT16, vectorDims, kValues);
-        fastllm::Data cpuV(fastllm::DataType::BFLOAT16, vectorDims, vValues);
-        fastllm::Data cpuGate(
-            fastllm::DataType::BFLOAT16, vectorDims, gateValues);
-        fastllm::Data cpuRawBeta(
-            fastllm::DataType::FLOAT32, betaDims, rawBetaValues);
-        fastllm::Data cpuALog(
-            fastllm::DataType::FLOAT32, {heads}, aLogValues);
-        fastllm::Data cpuDtBias(
-            fastllm::DataType::FLOAT32, {heads, dimension}, dtBiasValues);
-        fastllm::Data cpuState(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
-        fastllm::Data cpuOutput, cpuDecay, cpuBeta;
+        weaveinfer::Data cpuQ(weaveinfer::DataType::BFLOAT16, vectorDims, qValues);
+        weaveinfer::Data cpuK(weaveinfer::DataType::BFLOAT16, vectorDims, kValues);
+        weaveinfer::Data cpuV(weaveinfer::DataType::BFLOAT16, vectorDims, vValues);
+        weaveinfer::Data cpuGate(
+            weaveinfer::DataType::BFLOAT16, vectorDims, gateValues);
+        weaveinfer::Data cpuRawBeta(
+            weaveinfer::DataType::FLOAT32, betaDims, rawBetaValues);
+        weaveinfer::Data cpuALog(
+            weaveinfer::DataType::FLOAT32, {heads}, aLogValues);
+        weaveinfer::Data cpuDtBias(
+            weaveinfer::DataType::FLOAT32, {heads, dimension}, dtBiasValues);
+        weaveinfer::Data cpuState(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cpuOutput, cpuDecay, cpuBeta;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::KimiK3RecurrentKDA(
+            weaveinfer::KimiK3RecurrentKDA(
                 cpuQ, cpuK, cpuV, cpuGate, cpuRawBeta, cpuALog, cpuDtBias,
                 -5.0f, cpuState, cpuOutput, cpuDecay, cpuBeta);
         }
 
-        fastllm::Data cudaQ = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, vectorDims, qValues);
-        fastllm::Data cudaK = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, vectorDims, kValues);
-        fastllm::Data cudaV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, vectorDims, vValues);
-        fastllm::Data cudaGate = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, vectorDims, gateValues);
-        fastllm::Data cudaRawBeta = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, betaDims, rawBetaValues);
-        fastllm::Data cudaALog = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {heads}, aLogValues);
-        fastllm::Data cudaDtBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {heads, dimension}, dtBiasValues);
-        fastllm::Data cudaState = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
-        fastllm::Data cudaOutput, cudaDecay, cudaBeta;
+        weaveinfer::Data cudaQ = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, vectorDims, qValues);
+        weaveinfer::Data cudaK = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, vectorDims, kValues);
+        weaveinfer::Data cudaV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, vectorDims, vValues);
+        weaveinfer::Data cudaGate = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, vectorDims, gateValues);
+        weaveinfer::Data cudaRawBeta = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, betaDims, rawBetaValues);
+        weaveinfer::Data cudaALog = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {heads}, aLogValues);
+        weaveinfer::Data cudaDtBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {heads, dimension}, dtBiasValues);
+        weaveinfer::Data cudaState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cudaOutput, cudaDecay, cudaBeta;
         {
             ScopedFirstDevice device("cuda:0");
-            fastllm::KimiK3RecurrentKDA(
+            weaveinfer::KimiK3RecurrentKDA(
                 cudaQ, cudaK, cudaV, cudaGate, cudaRawBeta, cudaALog,
                 cudaDtBias, -5.0f, cudaState, cudaOutput, cudaDecay,
                 cudaBeta);
@@ -3420,12 +3420,12 @@ namespace {
                         2e-5f, 2e-5f,
                         "CUDA Kimi-K3 recurrent KDA state");
 
-        fastllm::Data cpuOutputOnlyState(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
-        fastllm::Data cpuOutputOnly;
+        weaveinfer::Data cpuOutputOnlyState(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cpuOutputOnly;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::KimiK3RecurrentKDAOutputOnly(
+            weaveinfer::KimiK3RecurrentKDAOutputOnly(
                 cpuQ, cpuK, cpuV, cpuGate, cpuRawBeta, cpuALog, cpuDtBias,
                 -5.0f, cpuOutputOnlyState, cpuOutputOnly);
         }
@@ -3436,9 +3436,9 @@ namespace {
                         ToFloatVector(cpuOutputOnlyState), 0.0f, 0.0f,
                         "CPU Kimi-K3 output-only KDA state");
 
-        fastllm::Data cudaChunkedState = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
-        fastllm::Data cudaChunkedOutput;
+        weaveinfer::Data cudaChunkedState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cudaChunkedOutput;
         {
             ScopedFirstDevice device("cuda:0");
             constexpr int recurrentChunkSize = 3;
@@ -3446,23 +3446,23 @@ namespace {
                  start += recurrentChunkSize) {
                 const int end = std::min(
                     sequence, start + recurrentChunkSize);
-                fastllm::Data qChunk, kChunk, vChunk, gateChunk;
-                fastllm::Data betaChunk, outputChunk;
-                fastllm::Split(cudaQ, 1, start, end, qChunk);
-                fastllm::Split(cudaK, 1, start, end, kChunk);
-                fastllm::Split(cudaV, 1, start, end, vChunk);
-                fastllm::Split(cudaGate, 1, start, end, gateChunk);
-                fastllm::Split(
+                weaveinfer::Data qChunk, kChunk, vChunk, gateChunk;
+                weaveinfer::Data betaChunk, outputChunk;
+                weaveinfer::Split(cudaQ, 1, start, end, qChunk);
+                weaveinfer::Split(cudaK, 1, start, end, kChunk);
+                weaveinfer::Split(cudaV, 1, start, end, vChunk);
+                weaveinfer::Split(cudaGate, 1, start, end, gateChunk);
+                weaveinfer::Split(
                     cudaRawBeta, 1, start, end, betaChunk);
-                fastllm::KimiK3RecurrentKDAOutputOnly(
+                weaveinfer::KimiK3RecurrentKDAOutputOnly(
                     qChunk, kChunk, vChunk, gateChunk, betaChunk,
                     cudaALog, cudaDtBias, -5.0f,
                     cudaChunkedState, outputChunk);
                 if (start == 0) {
-                    fastllm::Copy(outputChunk, cudaChunkedOutput);
+                    weaveinfer::Copy(outputChunk, cudaChunkedOutput);
                     cudaChunkedOutput.Expansion(vectorDims);
                 } else {
-                    fastllm::CatDirect(
+                    weaveinfer::CatDirect(
                         cudaChunkedOutput, outputChunk, 1);
                 }
             }
@@ -3483,42 +3483,42 @@ namespace {
             batch, replayTokens, heads, dimension};
         const std::vector<int> replayBetaDims = {
             batch, replayTokens, heads};
-        fastllm::Data replayQ(
-            fastllm::DataType::BFLOAT16, replayVectorDims,
+        weaveinfer::Data replayQ(
+            weaveinfer::DataType::BFLOAT16, replayVectorDims,
             std::vector<float>(qValues.begin(),
                                qValues.begin() + replayVectorItems));
-        fastllm::Data replayK(
-            fastllm::DataType::BFLOAT16, replayVectorDims,
+        weaveinfer::Data replayK(
+            weaveinfer::DataType::BFLOAT16, replayVectorDims,
             std::vector<float>(kValues.begin(),
                                kValues.begin() + replayVectorItems));
-        fastllm::Data replayV(
-            fastllm::DataType::BFLOAT16, replayVectorDims,
+        weaveinfer::Data replayV(
+            weaveinfer::DataType::BFLOAT16, replayVectorDims,
             std::vector<float>(vValues.begin(),
                                vValues.begin() + replayVectorItems));
-        fastllm::Data replayGate(
-            fastllm::DataType::BFLOAT16, replayVectorDims,
+        weaveinfer::Data replayGate(
+            weaveinfer::DataType::BFLOAT16, replayVectorDims,
             std::vector<float>(gateValues.begin(),
                                gateValues.begin() + replayVectorItems));
-        fastllm::Data replayRawBeta(
-            fastllm::DataType::FLOAT32, replayBetaDims,
+        weaveinfer::Data replayRawBeta(
+            weaveinfer::DataType::FLOAT32, replayBetaDims,
             std::vector<float>(rawBetaValues.begin(),
                                rawBetaValues.begin() + replayBetaItems));
-        fastllm::Data referenceReplayState(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
-        fastllm::Data replayOutput, replayDecay, replayBeta;
+        weaveinfer::Data referenceReplayState(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data replayOutput, replayDecay, replayBeta;
         {
             ScopedFirstDevice device("cpu");
-            fastllm::KimiK3RecurrentKDA(
+            weaveinfer::KimiK3RecurrentKDA(
                 replayQ, replayK, replayV, replayGate, replayRawBeta,
                 cpuALog, cpuDtBias, -5.0f, referenceReplayState,
                 replayOutput, replayDecay, replayBeta);
         }
 
-        fastllm::Data cpuReplayState(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cpuReplayState(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::KimiK3RecurrentKDAUpdateState(
+            weaveinfer::KimiK3RecurrentKDAUpdateState(
                 cpuK, cpuV, cpuGate, cpuRawBeta,
                 cpuALog, cpuDtBias, -5.0f, replayTokens,
                 cpuReplayState);
@@ -3527,11 +3527,11 @@ namespace {
                         ToFloatVector(cpuReplayState), 0.0f, 0.0f,
                         "CPU Kimi-K3 state-only KDA replay");
 
-        fastllm::Data cudaReplayState = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, stateDims, initialStateValues);
+        weaveinfer::Data cudaReplayState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, stateDims, initialStateValues);
         {
             ScopedFirstDevice device("cuda:0");
-            fastllm::KimiK3RecurrentKDAUpdateState(
+            weaveinfer::KimiK3RecurrentKDAUpdateState(
                 cudaK, cudaV, cudaGate, cudaRawBeta,
                 cudaALog, cudaDtBias, -5.0f, replayTokens,
                 cudaReplayState);
@@ -3554,32 +3554,32 @@ namespace {
         constexpr int ckvDimension = 512;
         constexpr int kpeDimension = 64;
 
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
         {
-        fastllm::Data kpe = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data kpe = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, kvLength, kpeDimension},
             MakeRegressionValues(
                 kvLength * kpeDimension, 3.11f, 0.015f));
-        fastllm::Data ckv = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data ckv = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, kvLength, ckvDimension},
             MakeRegressionValues(
                 kvLength * ckvDimension, 3.47f, 0.012f));
-        fastllm::Data qNope = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data qNope = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {heads, queryLength, ckvDimension},
             MakeRegressionValues(
                 heads * queryLength * ckvDimension, 3.83f, 0.01f));
-        fastllm::Data qPe = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data qPe = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, queryLength, heads, kpeDimension},
             MakeRegressionValues(
                 queryLength * heads * kpeDimension, 4.19f, 0.014f));
 
-        fastllm::Data kpeCache, ckvCache;
-        auto prepareDescriptor = [](fastllm::Data &cache,
-                                    const fastllm::Data &current) {
+        weaveinfer::Data kpeCache, ckvCache;
+        auto prepareDescriptor = [](weaveinfer::Data &cache,
+                                    const weaveinfer::Data &current) {
             cache.dataType = current.dataType;
             cache.UpdateUnitSize();
             cache.dataDevice = current.dataDevice;
@@ -3588,30 +3588,30 @@ namespace {
         };
         prepareDescriptor(kpeCache, kpe);
         prepareDescriptor(ckvCache, ckv);
-        fastllm::PagedCacheManager *kpeManager =
-            fastllm::AllocatePagedCacheManager(
+        weaveinfer::PagedCacheManager *kpeManager =
+            weaveinfer::AllocatePagedCacheManager(
                 10000,
-                fastllm::PagedCacheManager::
+                weaveinfer::PagedCacheManager::
                     PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
                 kpe, pageLen, 4);
-        fastllm::PagedCacheManager *ckvManager =
-            fastllm::AllocatePagedCacheManager(
+        weaveinfer::PagedCacheManager *ckvManager =
+            weaveinfer::AllocatePagedCacheManager(
                 10001,
-                fastllm::PagedCacheManager::
+                weaveinfer::PagedCacheManager::
                     PAGED_CACHE_MANAGER_TYPE_MLP_CACHE,
                 ckv, pageLen, 4);
         kpeCache.ToDevice(kpe.dataDevice, kpe.dataDeviceIds, false);
         ckvCache.ToDevice(ckv.dataDevice, ckv.dataDeviceIds, false);
 
-        fastllm::Data fullOutput, explicitFullOutput, chunkedOutput;
+        weaveinfer::Data fullOutput, explicitFullOutput, chunkedOutput;
         {
             ScopedFirstDevice device("cuda:0");
-            fastllm::AppendPagedCache(*kpeManager, kpeCache, kpe);
-            fastllm::AppendPagedCache(*ckvManager, ckvCache, ckv);
-            fastllm::MergeMLAPaged(
+            weaveinfer::AppendPagedCache(*kpeManager, kpeCache, kpe);
+            weaveinfer::AppendPagedCache(*ckvManager, ckvCache, ckv);
+            weaveinfer::MergeMLAPaged(
                 qNope, qPe, kpeCache, ckvCache,
                 fullOutput, 1.0f / std::sqrt(576.0f));
-            fastllm::MergeMLAPaged(
+            weaveinfer::MergeMLAPaged(
                 qNope, qPe, kpeCache, ckvCache,
                 explicitFullOutput, 1.0f / std::sqrt(576.0f),
                 kvLength);
@@ -3621,21 +3621,21 @@ namespace {
                  start += mlaChunkSize) {
                 const int end = std::min(
                     queryLength, start + mlaChunkSize);
-                fastllm::Data qNopeChunk, qPeChunk, outputChunk;
-                fastllm::Split(
+                weaveinfer::Data qNopeChunk, qPeChunk, outputChunk;
+                weaveinfer::Split(
                     qNope, 1, start, end, qNopeChunk);
-                fastllm::Split(qPe, 1, start, end, qPeChunk);
-                fastllm::MergeMLAPaged(
+                weaveinfer::Split(qPe, 1, start, end, qPeChunk);
+                weaveinfer::MergeMLAPaged(
                     qNopeChunk, qPeChunk,
                     kpeCache, ckvCache, outputChunk,
                     1.0f / std::sqrt(576.0f),
                     historyLength + end);
                 if (start == 0) {
-                    fastllm::Copy(outputChunk, chunkedOutput);
+                    weaveinfer::Copy(outputChunk, chunkedOutput);
                     chunkedOutput.Expansion(
                         {heads, queryLength, ckvDimension});
                 } else {
-                    fastllm::CatDirect(
+                    weaveinfer::CatDirect(
                         chunkedOutput, outputChunk, 1);
                 }
             }
@@ -3651,14 +3651,14 @@ namespace {
             0.0f, 0.0f,
             "CUDA chunked paged MLA output");
         }
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
         std::cout << "CUDA chunked paged MLA regression: PASS\n";
     }
 
     void RunCudaTritonChunkGdnPrefillRegression() {
-        bool tritonEnabled = fastllm::GetFastllmEnv().cudaTriton &&
+        bool tritonEnabled = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL", true);
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL", true);
         FastllmCudaSetDevice(0);
         int arch = FastllmCudaRuntimeArch();
         if (!tritonEnabled || arch < 80) {
@@ -3679,49 +3679,49 @@ namespace {
             batch, heads, chunks, chunkSize, chunkSize};
         const std::vector<int> stateDims = {batch, heads, kDim, vDim};
 
-        fastllm::Data q = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims,
+        weaveinfer::Data q = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize * kDim, 0.11f, 0.008f));
-        fastllm::Data k = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims,
+        weaveinfer::Data k = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize * kDim, 0.37f, 0.007f));
-        fastllm::Data v = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, vDims,
+        weaveinfer::Data v = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, vDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize * vDim, 0.59f, 0.012f));
-        fastllm::Data g = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, gDims,
+        weaveinfer::Data g = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, gDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize, 0.83f, 0.003f));
-        fastllm::Data attn = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, attnDims,
+        weaveinfer::Data attn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, attnDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize * chunkSize,
                 1.07f, 0.002f));
-        fastllm::Data kCumdecay = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims,
+        weaveinfer::Data kCumdecay = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims,
             MakeRegressionValues(
                 batch * heads * chunks * chunkSize * kDim, 1.31f, 0.006f));
         const std::vector<float> initialState = MakeRegressionValues(
             batch * heads * kDim * vDim, 1.73f, 0.015f);
-        fastllm::Data referenceState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
-        fastllm::Data tritonState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data referenceState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data tritonState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
 
-        fastllm::Data referenceOutput;
+        weaveinfer::Data referenceOutput;
         FastllmChunkGatedDeltaRulePrefill(
             q, k, v, g, attn, kCumdecay, referenceState, referenceOutput);
         FastllmCudaSyncCurrentThreadStream();
         const std::vector<float> referenceStateValues = ToFloatVector(referenceState);
         const std::vector<float> referenceOutputValues = ToFloatVector(referenceOutput);
 
-        fastllm::Data tritonOutput;
+        weaveinfer::Data tritonOutput;
         {
             ScopedFirstDevice device("cuda:0");
-            fastllm::ChunkGatedDeltaRulePrefill(
+            weaveinfer::ChunkGatedDeltaRulePrefill(
                 q, k, v, g, attn, kCumdecay, tritonState, tritonOutput);
         }
         FastllmCudaSyncCurrentThreadStream();
@@ -3744,34 +3744,34 @@ namespace {
                 ? fallback : (int)value;
         };
         int blockV = envIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_BLOCK_V", 32, 32, 64);
         if (blockV != 32 && blockV != 64) {
             blockV = 32;
         }
         int numWarps = envIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_WARPS", 4, 1, 32);
         constexpr const char *commonStagesKey =
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_NUM_STAGES";
         const char *commonStagesValue = std::getenv(commonStagesKey);
         bool commonStagesSet =
             commonStagesValue != nullptr && commonStagesValue[0] != '\0';
         int commonNumStages =
             envIntRange(commonStagesKey, 3, 1, 8);
         int hNumStages = envIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_H_NUM_STAGES",
             commonStagesSet ? commonNumStages : 2, 1, 8);
         int oNumStages = envIntRange(
-            "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
+            "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_O_NUM_STAGES",
             commonStagesSet ? commonNumStages : 3, 1, 8);
         int oBlockV = blockV;
         if (blockV == 32 && RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V",
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_PREFILL_SPLIT_BLOCK_V",
                 true)) {
             oBlockV = 64;
         }
 
         std::string cacheDir;
-        const char *cacheEnv = std::getenv("FASTLLM_CUDA_TRITON_CACHE_DIR");
+        const char *cacheEnv = std::getenv("WEAVEINFER_CUDA_TRITON_CACHE_DIR");
         if (cacheEnv != nullptr && cacheEnv[0] != '\0') {
             cacheDir = cacheEnv;
         } else {
@@ -3860,9 +3860,9 @@ namespace {
                    hPrecomputedScaleNumWarps > 0,
                "Triton chunk GDN prefill kernel metadata is incomplete");
 
-        fastllm::Data directState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
-        fastllm::Data directOutput;
+        weaveinfer::Data directState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data directOutput;
         Expect(FastllmCudaTritonChunkGatedDeltaRulePrefill(
                    hCubin.c_str(), hKernel.c_str(), hNumWarps, hShared,
                    oCubin.c_str(), oKernel.c_str(), oNumWarps, oShared,
@@ -3885,10 +3885,10 @@ namespace {
                         1e-3f, 1e-3f,
                         "direct Triton chunk GDN output");
 
-        fastllm::Data failedState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data failedState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
         const std::vector<float> initialFp16 = ToFloatVector(failedState);
-        fastllm::Data failedOutput;
+        weaveinfer::Data failedOutput;
         bool accepted = FastllmCudaTritonChunkGatedDeltaRulePrefill(
             hCubin.c_str(), hKernel.c_str(), hNumWarps, hShared,
             oCubin.c_str(), oKernel.c_str(), 1024, oShared,
@@ -3953,20 +3953,20 @@ namespace {
             valueHeads, -1.7f, 0.03f);
         std::vector<float> dtBiasValues = MakeRegressionValues(
             valueHeads, -0.2f, 0.02f);
-        fastllm::Data qkv = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data qkv = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, qkvChannels}, qkvValues);
-        fastllm::Data combinedBa = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data combinedBa = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, baChannels}, baValues);
-        fastllm::Data normWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {kDim}, normValues);
-        fastllm::Data aLog = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {valueHeads}, aLogValues);
-        fastllm::Data dtBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {valueHeads}, dtBiasValues);
+        weaveinfer::Data normWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {kDim}, normValues);
+        weaveinfer::Data aLog = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {valueHeads}, aLogValues);
+        weaveinfer::Data dtBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {valueHeads}, dtBiasValues);
 
-        fastllm::Data logicalQ, logicalK, packedG, kBeta, vBeta;
+        weaveinfer::Data logicalQ, logicalK, packedG, kBeta, vBeta;
         Expect(FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
                    qkv, normWeight, combinedBa, aLog, dtBias,
                    baOffset, seqLens, chunkSize,
@@ -3976,25 +3976,25 @@ namespace {
                "ragged exact GDN post-conv rejected valid input");
         FastllmCudaSyncCurrentThreadStream();
         ExpectCudaTensorMeta(
-            logicalQ, fastllm::DataType::FLOAT16,
+            logicalQ, weaveinfer::DataType::FLOAT16,
             {1, keyHeads, packedTokens, kDim},
             "ragged logical Q");
         ExpectCudaTensorMeta(
-            logicalK, fastllm::DataType::FLOAT16,
+            logicalK, weaveinfer::DataType::FLOAT16,
             {1, keyHeads, packedTokens, kDim},
             "ragged logical K");
         ExpectCudaTensorMeta(
-            packedG, fastllm::DataType::FLOAT16,
+            packedG, weaveinfer::DataType::FLOAT16,
             {1, valueHeads, packedTokens},
             "ragged packed G");
 
-        fastllm::Data normalizedQ, normalizedK;
+        weaveinfer::Data normalizedQ, normalizedK;
         Expect(FastllmCudaRMSNormCombinedQKFloat16(
                    qkv, normWeight, 1, totalTokens,
                    keyHeads, valueHeads, kDim, vDim, eps,
                    normalizedQ, normalizedK),
                "combined Q/K RMSNorm reference failed");
-        fastllm::Data tokenBeta, tokenG;
+        weaveinfer::Data tokenBeta, tokenG;
         Expect(FastllmCudaSigmoidMambaSoftplusCombinedFloat16(
                    combinedBa, aLog, dtBias, 1, totalTokens,
                    baChannels, baOffset, valueHeads,
@@ -4033,17 +4033,17 @@ namespace {
                 }
             }
         }
-        fastllm::Data repeatedQ = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data repeatedQ = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, valueHeads, kDim}, repeatedQValues);
-        fastllm::Data repeatedK = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data repeatedK = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, valueHeads, kDim}, repeatedKValues);
-        fastllm::Data tokenV = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenV = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, valueHeads, vDim}, tokenVValues);
-        fastllm::Data referenceQRepeated, referenceKRepeated;
-        fastllm::Data referenceV, referenceBeta, referenceG;
+        weaveinfer::Data referenceQRepeated, referenceKRepeated;
+        weaveinfer::Data referenceV, referenceBeta, referenceG;
         Expect(FastllmCudaPackRaggedGdnPrefillChunksFloat16(
                    repeatedQ, repeatedK, tokenV, tokenBeta, tokenG,
                    seqLens, chunkSize, qScale,
@@ -4055,17 +4055,17 @@ namespace {
             (size_t)totalTokens * keyHeads * kDim, 0.0f);
         std::vector<float> scalarZeros(
             (size_t)totalTokens * keyHeads, 0.0f);
-        fastllm::Data dummyV = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data dummyV = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, keyHeads, vDim}, zeros);
-        fastllm::Data dummyB = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data dummyB = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, keyHeads}, scalarZeros);
-        fastllm::Data dummyG = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data dummyG = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, keyHeads}, scalarZeros);
-        fastllm::Data referenceLogicalQ, referenceLogicalK;
-        fastllm::Data unusedV, unusedB, unusedG;
+        weaveinfer::Data referenceLogicalQ, referenceLogicalK;
+        weaveinfer::Data unusedV, unusedB, unusedG;
         Expect(FastllmCudaPackRaggedGdnPrefillChunksFloat16(
                    normalizedQ, normalizedK, dummyV, dummyB, dummyG,
                    seqLens, chunkSize, qScale,
@@ -4075,11 +4075,11 @@ namespace {
 
         referenceBeta.Reshape(
             {1, valueHeads, packedTokens, 1});
-        fastllm::Data referenceKBeta = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data referenceKBeta = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             referenceKRepeated.dims, ToFloatVector(referenceKRepeated));
-        fastllm::Data referenceVBeta = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data referenceVBeta = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             referenceV.dims, ToFloatVector(referenceV));
         Expect(FastllmCudaMulTo(referenceKBeta, referenceBeta, 1.0f),
                "legacy K beta reference failed");
@@ -4110,16 +4110,16 @@ namespace {
             {1, valueHeads, totalChunks, chunkSize, kDim});
         referenceKBeta.Reshape(
             {1, valueHeads, totalChunks, chunkSize, kDim});
-        fastllm::Data mappedAt;
+        weaveinfer::Data mappedAt;
         Expect(FastllmCudaBatchMatMulTransBHeadMapped(
                    kBeta, logicalK, mappedAt, headGroup, 1.0f),
                "mapped ragged GDN KKT failed");
-        fastllm::Data referenceAt;
-        referenceAt.dataType = fastllm::DataType::FLOAT16;
+        weaveinfer::Data referenceAt;
+        referenceAt.dataType = weaveinfer::DataType::FLOAT16;
         referenceAt.Resize(
             {1, valueHeads, totalChunks, chunkSize, chunkSize});
         referenceAt.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0});
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0});
         referenceAt.Allocate(false);
         Expect(FastllmCudaBatchMatMulTransB(
                    referenceKBeta, referenceKRepeated, referenceAt,
@@ -4134,8 +4134,8 @@ namespace {
                         "mapped ragged GDN KKT bitwise output");
         {
             ScopedEnvOverride forceRepeatedHead(
-                "FASTLLM_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS", "0");
-            fastllm::Data fallbackAt;
+                "WEAVEINFER_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS", "0");
+            weaveinfer::Data fallbackAt;
             Expect(FastllmCudaBatchMatMulTransBHeadMapped(
                        kBeta, logicalK, fallbackAt, headGroup, 1.0f),
                    "repeated-head GDN KKT fallback failed");
@@ -4146,17 +4146,17 @@ namespace {
                 "repeated-head GDN KKT fallback bitwise output");
         }
         std::cout << "CUDA repeated-head GDN KKT fallback regression: PASS\n";
-        bool mappedKktSelected = fastllm::GetFastllmEnv().cudaTriton &&
+        bool mappedKktSelected = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true);
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_MAPPED_KKT", true);
         if (mappedKktSelected) {
-            fastllm::Data selectedAt;
-            Expect(fastllm::FastllmCudaMappedGdnKkt(
+            weaveinfer::Data selectedAt;
+            Expect(weaveinfer::FastllmCudaMappedGdnKkt(
                        kBeta, logicalK, headGroup, selectedAt),
                    "selected mapped ragged GDN KKT failed");
             FastllmCudaSyncCurrentThreadStream();
             bool tritonKkt = RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_CHUNK_GDN_KKT", false);
+                "WEAVEINFER_CUDA_TRITON_CHUNK_GDN_KKT", false);
             float tolerance = tritonKkt ? 2e-3f : 0.0f;
             ExpectFloatNear(
                 ToFloatVector(referenceAt), ToFloatVector(selectedAt),
@@ -4196,22 +4196,22 @@ namespace {
             totalTokens * heads, 0.61f, 0.02f);
         const std::vector<float> tokenGValues = MakeRegressionValues(
             totalTokens * heads, 0.79f, 0.001f);
-        fastllm::Data tokenQ = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenQ = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads, kDim}, tokenQValues);
-        fastllm::Data tokenK = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenK = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads, kDim}, tokenKValues);
-        fastllm::Data tokenV = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenV = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads, vDim}, tokenVValues);
-        fastllm::Data tokenB = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenB = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads}, tokenBValues);
-        fastllm::Data tokenG = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data tokenG = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads}, tokenGValues);
-        fastllm::Data packedQ, packedK, packedV, packedB, packedG;
+        weaveinfer::Data packedQ, packedK, packedV, packedB, packedG;
         Expect(FastllmCudaPackRaggedGdnPrefillChunksFloat16(
                    tokenQ, tokenK, tokenV, tokenB, tokenG,
                    seqLens, chunkSize, 1.0f,
@@ -4219,10 +4219,10 @@ namespace {
                "packed varlen GDN input packing failed");
         FastllmCudaSyncCurrentThreadStream();
         ExpectCudaTensorMeta(
-            packedQ, fastllm::DataType::FLOAT16,
+            packedQ, weaveinfer::DataType::FLOAT16,
             {1, heads, totalChunks * chunkSize, kDim},
             "packed varlen GDN Q");
-        fastllm::Data unpackedQ;
+        weaveinfer::Data unpackedQ;
         Expect(FastllmCudaUnpackRaggedGdnPrefillChunksFloat16(
                    packedQ, seqLens, chunkSize, unpackedQ),
                "packed varlen GDN output unpacking failed");
@@ -4283,38 +4283,38 @@ namespace {
                 {1, heads, requestChunks, chunkSize};
             std::vector<int> requestAttnDims =
                 {1, heads, requestChunks, chunkSize, chunkSize};
-            fastllm::Data requestQ = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestQDims,
+            weaveinfer::Data requestQ = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestQDims,
                 makeChunkSlice(qValues, qBegin,
                                (size_t)requestChunks * chunkSize * kDim));
-            fastllm::Data requestK = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestQDims,
+            weaveinfer::Data requestK = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestQDims,
                 makeChunkSlice(kValues, qBegin,
                                (size_t)requestChunks * chunkSize * kDim));
-            fastllm::Data requestV = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestVDims,
+            weaveinfer::Data requestV = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestVDims,
                 makeChunkSlice(vValues, vBegin,
                                (size_t)requestChunks * chunkSize * vDim));
-            fastllm::Data requestG = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestGDims,
+            weaveinfer::Data requestG = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestGDims,
                 makeChunkSlice(gValues, gBegin,
                                (size_t)requestChunks * chunkSize));
-            fastllm::Data requestAttn = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestAttnDims,
+            weaveinfer::Data requestAttn = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestAttnDims,
                 makeChunkSlice(
                     attnValues, attnBegin,
                     (size_t)requestChunks * chunkSize * chunkSize));
-            fastllm::Data requestKCum = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, requestQDims,
+            weaveinfer::Data requestKCum = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, requestQDims,
                 makeChunkSlice(kCumValues, qBegin,
                                (size_t)requestChunks * chunkSize * kDim));
-            fastllm::Data requestState = MakeCudaTensor(
-                fastllm::DataType::FLOAT16,
+            weaveinfer::Data requestState = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16,
                 {1, heads, kDim, vDim},
                 makeChunkSlice(
                     initialState, (size_t)request * kDim * vDim,
                     (size_t)kDim * vDim));
-            fastllm::Data requestOutput;
+            weaveinfer::Data requestOutput;
             FastllmChunkGatedDeltaRulePrefill(
                 requestQ, requestK, requestV, requestG, requestAttn,
                 requestKCum, requestState, requestOutput);
@@ -4328,29 +4328,29 @@ namespace {
                 referenceStateValues.end(), state.begin(), state.end());
         }
 
-        fastllm::Data q = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims, qValues);
-        fastllm::Data k = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims, kValues);
-        fastllm::Data v = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, vDims, vValues);
-        fastllm::Data g = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, gDims, gValues);
-        fastllm::Data attn = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, attnDims, attnValues);
-        fastllm::Data kCum = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, qDims, kCumValues);
+        weaveinfer::Data q = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims, qValues);
+        weaveinfer::Data k = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims, kValues);
+        weaveinfer::Data v = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, vDims, vValues);
+        weaveinfer::Data g = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, gDims, gValues);
+        weaveinfer::Data attn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, attnDims, attnValues);
+        weaveinfer::Data kCum = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, qDims, kCumValues);
 
-        fastllm::Data nativeState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
-        fastllm::Data nativeOutput;
+        weaveinfer::Data nativeState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data nativeOutput;
         Expect(FastllmChunkGatedDeltaRuleVarlenPrefillNative(
                    q, k, v, g, attn, kCum, nativeState,
                    seqLens, nativeOutput),
                "native packed varlen GDN prefill failed");
         FastllmCudaSyncCurrentThreadStream();
         ExpectCudaTensorMeta(
-            nativeOutput, fastllm::DataType::FLOAT16,
+            nativeOutput, weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads, vDim},
             "native direct ragged GDN output");
         ExpectFloatNear(referenceStateValues, ToFloatVector(nativeState),
@@ -4360,9 +4360,9 @@ namespace {
                         2e-3f, 2e-3f,
                         "native packed varlen GDN output");
 
-        fastllm::Data selectedState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, initialState);
-        fastllm::Data selectedOutput;
+        weaveinfer::Data selectedState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, initialState);
+        weaveinfer::Data selectedOutput;
         Expect(RunCudaVarlenChunkGdnSelected(
                    q, k, v, g, attn, attn, kCum, selectedState,
                    false, false, seqLens, selectedOutput,
@@ -4370,7 +4370,7 @@ namespace {
                "selected packed varlen GDN prefill failed");
         FastllmCudaSyncCurrentThreadStream();
         ExpectCudaTensorMeta(
-            selectedOutput, fastllm::DataType::FLOAT16,
+            selectedOutput, weaveinfer::DataType::FLOAT16,
             {1, totalTokens, heads, vDim},
             "selected direct ragged GDN output");
         ExpectFloatNear(referenceStateValues, ToFloatVector(selectedState),
@@ -4458,41 +4458,41 @@ namespace {
             (size_t)batch * valueHeads * kDim * vDim,
             1.23f, 0.001f);
 
-        fastllm::Data physicalQ = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, physicalQDims, physicalQValues);
-        fastllm::Data physicalK = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, physicalQDims, physicalKValues);
-        fastllm::Data logicalQ = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, logicalQDims, logicalQValues);
-        fastllm::Data logicalK = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, logicalQDims, logicalKValues);
-        fastllm::Data v = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, vDims, vValues);
-        fastllm::Data g = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, gDims, gValues);
-        fastllm::Data physicalAttn = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data physicalQ = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, physicalQDims, physicalQValues);
+        weaveinfer::Data physicalK = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, physicalQDims, physicalKValues);
+        weaveinfer::Data logicalQ = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, logicalQDims, logicalQValues);
+        weaveinfer::Data logicalK = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, logicalQDims, logicalKValues);
+        weaveinfer::Data v = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, vDims, vValues);
+        weaveinfer::Data g = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, gDims, gValues);
+        weaveinfer::Data physicalAttn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             physicalAttnDims, physicalAttnValues);
-        fastllm::Data logicalAttn = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data logicalAttn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             logicalAttnDims, logicalAttnValues);
-        fastllm::Data decay = MakeCudaTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data decay = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16,
             physicalAttnDims, decayValues);
-        fastllm::Data kCum = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, physicalQDims, kCumValues);
+        weaveinfer::Data kCum = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, physicalQDims, kCumValues);
 
-        fastllm::Data referenceState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, stateValues);
-        fastllm::Data referenceOutput;
+        weaveinfer::Data referenceState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, stateValues);
+        weaveinfer::Data referenceOutput;
         Expect(FastllmChunkGatedDeltaRuleVarlenPrefillNative(
                    physicalQ, physicalK, v, g, physicalAttn,
                    kCum, referenceState, seqLens, referenceOutput,
                    &decay, true),
                "physical-head varlen GDN reference failed");
-        fastllm::Data mappedNativeState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, stateValues);
-        fastllm::Data mappedNativeOutput;
+        weaveinfer::Data mappedNativeState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, stateValues);
+        weaveinfer::Data mappedNativeOutput;
         Expect(FastllmChunkGatedDeltaRuleVarlenPrefillNative(
                    logicalQ, logicalK, v, g, logicalAttn,
                    kCum, mappedNativeState, seqLens, mappedNativeOutput,
@@ -4508,9 +4508,9 @@ namespace {
                         0.0f, 0.0f,
                         "logical-head native varlen GDN output");
 
-        fastllm::Data selectedState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, stateValues);
-        fastllm::Data selectedOutput;
+        weaveinfer::Data selectedState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, stateValues);
+        weaveinfer::Data selectedOutput;
         Expect(RunCudaVarlenChunkGdnSelected(
                    logicalQ, logicalK, v, g, logicalAttn, decay,
                    kCum, selectedState, true, false,
@@ -4519,7 +4519,7 @@ namespace {
                "selected logical-head varlen GDN failed");
         FastllmCudaSyncCurrentThreadStream();
         ExpectCudaTensorMeta(
-            selectedOutput, fastllm::DataType::FLOAT16,
+            selectedOutput, weaveinfer::DataType::FLOAT16,
             {1, totalTokens, valueHeads, vDim},
             "selected logical-head direct varlen output");
         ExpectFloatNear(ToFloatVector(referenceState),
@@ -4534,11 +4534,11 @@ namespace {
         // Exercise the direct-QK O variant against the legacy FP16
         // materialization boundary. This comparison keeps QK and the decay
         // mask explicit only on the reference side.
-        fastllm::Data directAttn;
-        directAttn.dataType = fastllm::DataType::FLOAT16;
+        weaveinfer::Data directAttn;
+        directAttn.dataType = weaveinfer::DataType::FLOAT16;
         directAttn.Resize(logicalAttnDims);
         directAttn.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0});
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0});
         directAttn.Allocate(false);
         Expect(FastllmCudaBatchMatMulTransB(
                    logicalQ, logicalK, directAttn,
@@ -4547,26 +4547,26 @@ namespace {
                    keyHeads * totalChunks,
                    chunkSize, kDim, chunkSize, 1.0f),
                "direct-QK legacy attention reference failed");
-        fastllm::Data directDecay;
-        directDecay.dataType = fastllm::DataType::FLOAT16;
+        weaveinfer::Data directDecay;
+        directDecay.dataType = weaveinfer::DataType::FLOAT16;
         directDecay.Resize(physicalAttnDims);
         directDecay.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0});
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0});
         directDecay.Allocate(false);
         Expect(FastllmCudaMakeDecayMask(g, directDecay),
                "direct-QK decay reference failed");
 
-        fastllm::Data directReferenceState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, stateValues);
-        fastllm::Data directReferenceOutput;
+        weaveinfer::Data directReferenceState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, stateValues);
+        weaveinfer::Data directReferenceOutput;
         Expect(FastllmChunkGatedDeltaRuleVarlenPrefillNative(
                    logicalQ, logicalK, v, g, directAttn,
                    kCum, directReferenceState, seqLens,
                    directReferenceOutput, &directDecay, true),
                "direct-QK native reference failed");
-        fastllm::Data directSelectedState = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, stateDims, stateValues);
-        fastllm::Data directSelectedOutput;
+        weaveinfer::Data directSelectedState = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, stateDims, stateValues);
+        weaveinfer::Data directSelectedOutput;
         Expect(RunCudaVarlenChunkGdnSelected(
                    logicalQ, logicalK, v, g, directAttn, directDecay,
                    kCum, directSelectedState, true, true,
@@ -4593,11 +4593,11 @@ namespace {
         constexpr int hidden = (heads / groups) * headDim;
         constexpr int outRank = 128;
 
-        fastllm::Data weight;
-        weight.dataType = fastllm::DataType::FP8_E4M3;
+        weaveinfer::Data weight;
+        weight.dataType = weaveinfer::DataType::FP8_E4M3;
         weight.UpdateUnitSize();
         weight.Resize({groups * outRank, hidden});
-        weight.weightType = fastllm::WeightType::LINEAR;
+        weight.weightType = weaveinfer::WeightType::LINEAR;
         weight.blockK = 128;
         weight.blockM = 128;
         weight.Allocate(false);
@@ -4613,27 +4613,27 @@ namespace {
         for (size_t i = 0; i < weight.scales.size(); i++) {
             weight.scales[i] = 1.0f / (float)(16 << (i % 4));
         }
-        weight.ToDevice(fastllm::DataDevice::CUDA);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA);
 
         const char *savedDisable = std::getenv(
-            "FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
+            "WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
         const bool hadDisable = savedDisable != nullptr;
         const std::string disableValue = hadDisable ? savedDisable : "";
         const char *savedTile = std::getenv(
-            "FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
+            "WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
         const bool hadTile = savedTile != nullptr;
         const std::string tileValue = hadTile ? savedTile : "";
         const char *savedRowTile = std::getenv(
-            "FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
+            "WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
         const bool hadRowTile = savedRowTile != nullptr;
         const std::string rowTileValue = hadRowTile ? savedRowTile : "";
 
         const std::vector<std::pair<int, int>> tiles = {
             {2, 4}, {4, 4}, {8, 4}, {2, 8}, {4, 8}, {8, 8}};
-        const std::vector<fastllm::DataType> inputTypes = {
-            fastllm::DataType::BFLOAT16,
-            fastllm::DataType::FLOAT16,
-            fastllm::DataType::FLOAT32};
+        const std::vector<weaveinfer::DataType> inputTypes = {
+            weaveinfer::DataType::BFLOAT16,
+            weaveinfer::DataType::FLOAT16,
+            weaveinfer::DataType::FLOAT32};
 
         for (const std::pair<int, int> shape : {
                  std::pair<int, int>{1, 2}, {1, 7}, {1, 8}, {1, 9}, {2, 5}}) {
@@ -4647,29 +4647,29 @@ namespace {
                     (float)((int)((i * 17 + i / 31) % 257) - 128) /
                     64.0f;
             }
-            for (const fastllm::DataType inputType : inputTypes) {
-                fastllm::Data input = MakeCudaTensor(
+            for (const weaveinfer::DataType inputType : inputTypes) {
+                weaveinfer::Data input = MakeCudaTensor(
                     inputType, {bsz, seqlen, heads, headDim}, inputValues);
 
-                setenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE", "1", 1);
-                fastllm::Data reference;
+                setenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE", "1", 1);
+                weaveinfer::Data reference;
                 Expect(FastllmCudaDeepSeekV4WoA(
                            input, weight, groups, outRank, reference, false),
                        "one-token DeepSeek-V4 WoA reference rejected input");
-                reference.ToDevice(fastllm::DataDevice::CPU);
+                reference.ToDevice(weaveinfer::DataDevice::CPU);
                 for (const auto &tile : tiles) {
-                    unsetenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
-                    setenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
+                    unsetenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
+                    setenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
                            std::to_string(tile.first).c_str(), 1);
-                    setenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
+                    setenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
                            std::to_string(tile.second).c_str(), 1);
-                    fastllm::Data actual;
+                    weaveinfer::Data actual;
                     Expect(FastllmCudaDeepSeekV4WoA(
                                input, weight, groups, outRank, actual, false),
                            "token-tiled DeepSeek-V4 WoA rejected input");
-                    actual.ToDevice(fastllm::DataDevice::CPU);
-                    Expect(reference.dataType == fastllm::DataType::BFLOAT16 &&
-                               actual.dataType == fastllm::DataType::BFLOAT16 &&
+                    actual.ToDevice(weaveinfer::DataDevice::CPU);
+                    Expect(reference.dataType == weaveinfer::DataType::BFLOAT16 &&
+                               actual.dataType == weaveinfer::DataType::BFLOAT16 &&
                                reference.GetBytes() == actual.GetBytes(),
                            "token-tiled DeepSeek-V4 WoA output metadata mismatch");
                     Expect(std::memcmp(reference.cpuData, actual.cpuData,
@@ -4685,22 +4685,22 @@ namespace {
         }
 
         if (hadDisable) {
-            setenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE",
+            setenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE",
                    disableValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
         }
         if (hadTile) {
-            setenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
+            setenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
                    tileValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
+            unsetenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
         }
         if (hadRowTile) {
-            setenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
+            setenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
                    rowTileValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
+            unsetenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
         }
         std::cout << "DeepSeek-V4 CUDA token-tiled WoA regression: PASS "
                   << "(BF16 output bitwise, BF16/FP16/FP32 inputs, K=4096, "
@@ -4715,11 +4715,11 @@ namespace {
         constexpr int hidden = (heads / groups) * headDim;
         constexpr int outRank = 1024;
 
-        fastllm::Data weight;
-        weight.dataType = fastllm::DataType::FP8_E4M3;
+        weaveinfer::Data weight;
+        weight.dataType = weaveinfer::DataType::FP8_E4M3;
         weight.UpdateUnitSize();
         weight.Resize({groups * outRank, hidden});
-        weight.weightType = fastllm::WeightType::LINEAR;
+        weight.weightType = weaveinfer::WeightType::LINEAR;
         weight.blockK = 128;
         weight.blockM = 128;
         weight.Allocate(false);
@@ -4734,36 +4734,36 @@ namespace {
         for (size_t i = 0; i < weight.scales.size(); i++) {
             weight.scales[i] = 1.0f / (float)(32 << (i % 3));
         }
-        weight.ToDevice(fastllm::DataDevice::CUDA);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA);
 
         const char *benchTokens = std::getenv(
-            "FASTLLM_DSV4_WOA_BENCH_TOKENS");
+            "WEAVEINFER_DSV4_WOA_BENCH_TOKENS");
         const int tokens = benchTokens == nullptr ? 2048 :
             std::max(1, std::atoi(benchTokens));
-        fastllm::Data input(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data input(
+            weaveinfer::DataType::BFLOAT16,
             {1, tokens, heads, headDim});
         input.Allocate(false);
         uint16_t *inputBits = reinterpret_cast<uint16_t*>(input.cpuData);
         for (uint64_t i = 0; i < input.Count(0); i++) {
             const float value =
                 (float)((int)((i * 17 + i / 31) % 257) - 128) / 64.0f;
-            inputBits[i] = fastllm::Float32ToBFloat16RNEBits(value);
+            inputBits[i] = weaveinfer::Float32ToBFloat16RNEBits(value);
         }
-        input.ToDevice(fastllm::DataDevice::CUDA);
+        input.ToDevice(weaveinfer::DataDevice::CUDA);
 
         auto measure = [&](const char *label, int tokenTile, int rowTile,
                            bool disabled) {
             if (disabled) {
-                setenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE", "1", 1);
+                setenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE", "1", 1);
             } else {
-                unsetenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
-                setenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
+                unsetenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
+                setenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK",
                        std::to_string(tokenTile).c_str(), 1);
-                setenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
+                setenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK",
                        std::to_string(rowTile).c_str(), 1);
             }
-            fastllm::Data output;
+            weaveinfer::Data output;
             for (int i = 0; i < 2; i++) {
                 Expect(FastllmCudaDeepSeekV4WoA(
                            input, weight, groups, outRank, output, false),
@@ -4791,15 +4791,15 @@ namespace {
         measure("tile=2x8", 2, 8, false);
         measure("tile=4x8", 4, 8, false);
         measure("tile=8x8", 8, 8, false);
-        unsetenv("FASTLLM_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
-        unsetenv("FASTLLM_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
-        unsetenv("FASTLLM_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_CUDA_WOA_TOKEN_TILE");
+        unsetenv("WEAVEINFER_DSV4_CUDA_WOA_TOKENS_PER_BLOCK");
+        unsetenv("WEAVEINFER_DSV4_CUDA_WOA_ROWS_PER_BLOCK");
     }
 
     void RunCudaDeepSeekV4TritonWoARegression() {
-        bool tritonEnabled = fastllm::GetFastllmEnv().cudaTriton &&
+        bool tritonEnabled = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_FP8_WOA", true);
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_FP8_WOA", true);
         FastllmCudaSetDevice(0);
         constexpr int groups = 2;
         constexpr int heads = 4;
@@ -4807,11 +4807,11 @@ namespace {
         constexpr int hidden = (heads / groups) * headDim;
         constexpr int outRank = 128;
 
-        fastllm::Data weight;
-        weight.dataType = fastllm::DataType::FP8_E4M3;
+        weaveinfer::Data weight;
+        weight.dataType = weaveinfer::DataType::FP8_E4M3;
         weight.UpdateUnitSize();
         weight.Resize({groups * outRank, hidden});
-        weight.weightType = fastllm::WeightType::LINEAR;
+        weight.weightType = weaveinfer::WeightType::LINEAR;
         weight.blockK = 128;
         weight.blockM = 128;
         weight.Allocate(false);
@@ -4820,25 +4820,25 @@ namespace {
             weightBytes[i] = static_cast<uint8_t>(0x20 + (i & 0x1f));
         }
         weight.scales = {1.0f / 64.0f, 1.0f / 32.0f};
-        weight.ToDevice(fastllm::DataDevice::CUDA);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA);
 
         for (int tokens : {1, 8}) {
             std::vector<float> inputValues(
                 (size_t)tokens * heads * headDim, 1.0f);
-            fastllm::Data input = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data input = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, tokens, heads, headDim}, inputValues);
 
-            fastllm::Data reference;
+            weaveinfer::Data reference;
             Expect(FastllmCudaDeepSeekV4WoA(
                        input, weight, groups, outRank, reference, false),
                    "built-in DeepSeek-V4 WoA reference rejected its test input");
 
-            fastllm::Data actual = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data actual = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, tokens, groups * outRank},
                 std::vector<float>((size_t)tokens * groups * outRank, 0.0f));
-            bool usedTriton = fastllm::FastllmCudaTryTritonDeepSeekV4WoA(
+            bool usedTriton = weaveinfer::FastllmCudaTryTritonDeepSeekV4WoA(
                 input, weight, groups, outRank, actual);
             if (tritonEnabled) {
                 Expect(usedTriton,
@@ -4862,9 +4862,9 @@ namespace {
     }
 
     void RunCudaDeepSeekV4TritonSparseDecodeRegression() {
-        bool tritonEnabled = fastllm::GetFastllmEnv().cudaTriton &&
+        bool tritonEnabled = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE", true);
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_SPARSE_DECODE", true);
         FastllmCudaSetDevice(0);
         constexpr int heads = 4;
         constexpr int headDim = 64;
@@ -4873,27 +4873,27 @@ namespace {
         constexpr int startPos = 13;
         constexpr int ropeDim = 16;
 
-        fastllm::Data q = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, heads, headDim},
+        weaveinfer::Data q = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, heads, headDim},
             MakeRegressionValues(heads * headDim, 0.31f, 0.16f));
-        fastllm::Data windowKV = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, windowSize, headDim},
+        weaveinfer::Data windowKV = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, windowSize, headDim},
             MakeRegressionValues(windowSize * headDim, 0.73f, 0.12f));
-        fastllm::Data compressedKV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, compressedCapacity, headDim},
+        weaveinfer::Data compressedKV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, compressedCapacity, headDim},
             MakeRegressionValues(compressedCapacity * headDim, 1.07f, 0.10f));
-        fastllm::Data sink = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {heads},
+        weaveinfer::Data sink = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {heads},
             MakeRegressionValues(heads, 1.41f, 0.08f));
-        fastllm::Data decodeMeta = MakeIntTensor({2}, {startPos, 123});
-        decodeMeta.ToDevice(fastllm::DataDevice::CUDA);
+        weaveinfer::Data decodeMeta = MakeIntTensor({2}, {startPos, 123});
+        decodeMeta.ToDevice(weaveinfer::DataDevice::CUDA);
         const int32_t *decodeMetaPtr =
             reinterpret_cast<const int32_t*>(decodeMeta.cudaData);
         float softmaxScale = 1.0f / std::sqrt((float)headDim);
 
         const int compressRatios[] = {0, 4, 128};
         for (int compressRatio : compressRatios) {
-            fastllm::Data reference;
+            weaveinfer::Data reference;
             Expect(FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                        q, windowKV, compressedKV, nullptr, nullptr, sink,
                        windowSize, compressRatio,
@@ -4902,15 +4902,15 @@ namespace {
                    "built-in DeepSeek-V4 sparse decode rejected ratio=" +
                        std::to_string(compressRatio));
 
-            fastllm::Data directOutput = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {1, 1, heads, headDim},
+            weaveinfer::Data directOutput = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {1, 1, heads, headDim},
                 std::vector<float>(heads * headDim, 0.0f));
             bool usedTriton =
-                fastllm::FastllmCudaTryTritonDeepSeekV4SparseAttentionDecodeGraph(
+                weaveinfer::FastllmCudaTryTritonDeepSeekV4SparseAttentionDecodeGraph(
                     q, windowKV, compressedKV, sink, windowSize, compressRatio,
                     decodeMetaPtr, softmaxScale,
                     reinterpret_cast<float*>(directOutput.cudaData));
-            fastllm::Data actual;
+            weaveinfer::Data actual;
             if (tritonEnabled) {
                 Expect(usedTriton,
                        "Triton DeepSeek-V4 sparse decode rejected ratio=" +
@@ -4943,28 +4943,28 @@ namespace {
         constexpr int smWindowSize = 128;
         constexpr int smCompressedCapacity = 64;
         constexpr int smStartPos = 127;
-        fastllm::Data smQ = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, smHeads, smHeadDim},
+        weaveinfer::Data smQ = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, smHeads, smHeadDim},
             MakeRegressionValues(smHeads * smHeadDim, 0.19f, 0.11f));
-        fastllm::Data smWindowKV = MakeCudaTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data smWindowKV = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32,
             {1, smWindowSize, smHeadDim},
             MakeRegressionValues(smWindowSize * smHeadDim, 0.47f, 0.09f));
-        fastllm::Data smCompressedKV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data smCompressedKV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, smCompressedCapacity, smHeadDim},
             MakeRegressionValues(
                 smCompressedCapacity * smHeadDim, 0.83f, 0.08f));
-        fastllm::Data smSink = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {smHeads},
+        weaveinfer::Data smSink = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {smHeads},
             MakeRegressionValues(smHeads, 1.29f, 0.07f));
-        fastllm::Data smDecodeMeta =
+        weaveinfer::Data smDecodeMeta =
             MakeIntTensor({2}, {smStartPos, 456});
-        smDecodeMeta.ToDevice(fastllm::DataDevice::CUDA);
+        smDecodeMeta.ToDevice(weaveinfer::DataDevice::CUDA);
         const int32_t *smDecodeMetaPtr =
             reinterpret_cast<const int32_t*>(smDecodeMeta.cudaData);
         float smSoftmaxScale = 1.0f / std::sqrt((float)smHeadDim);
-        fastllm::Data smReference, smActual;
+        weaveinfer::Data smReference, smActual;
         Expect(FastllmCudaDeepSeekV4SparseAttentionDecodeCachedGraph(
                    smQ, smWindowKV, smCompressedKV, nullptr, nullptr, smSink,
                    smWindowSize, 4,
@@ -4993,23 +4993,23 @@ namespace {
         constexpr int compressedRows = 640;
         constexpr int startPos = compressedRows * 4 - 1;
 
-        fastllm::Data q = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, heads, headDim},
+        weaveinfer::Data q = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, heads, headDim},
             MakeRegressionValues(heads * headDim, 0.271f, 0.37f));
-        fastllm::Data weights = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, heads},
+        weaveinfer::Data weights = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, heads},
             MakeRegressionValues(heads, 0.613f, 0.29f));
-        fastllm::Data compressedKV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data compressedKV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, compressedRows, headDim},
             MakeRegressionValues(compressedRows * headDim, 0.947f, 0.41f));
-        fastllm::Data decodeMeta =
+        weaveinfer::Data decodeMeta =
             MakeIntTensor({2}, {startPos, 123});
-        decodeMeta.ToDevice(fastllm::DataDevice::CUDA);
+        decodeMeta.ToDevice(weaveinfer::DataDevice::CUDA);
         const int32_t *decodeMetaPtr =
             reinterpret_cast<const int32_t *>(decodeMeta.cudaData);
 
-        fastllm::Data optimizedIndices, optimizedLengths;
+        weaveinfer::Data optimizedIndices, optimizedLengths;
         Expect(FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
                    q, weights, compressedKV, decodeMetaPtr, 4,
                    160000.0f, 65536, 16.0f, 32, 1,
@@ -5037,10 +5037,10 @@ namespace {
         // vLLM bypasses q/score/top-k entirely while the compressed row has no
         // more than 512 candidates.  The public helper must preserve that exact
         // ascending-order contract as well.
-        fastllm::Data shortMeta =
+        weaveinfer::Data shortMeta =
             MakeIntTensor({2}, {127 * 4 - 1, 456});
-        shortMeta.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data shortIndices, shortLengths;
+        shortMeta.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data shortIndices, shortLengths;
         Expect(FastllmCudaDeepSeekV4BuildIndexerTopKGraph(
                    q, weights, compressedKV,
                    reinterpret_cast<const int32_t *>(shortMeta.cudaData), 4,
@@ -5066,14 +5066,14 @@ namespace {
         constexpr int appendTokens = 13;
         constexpr int headDim = 5;
 
-        fastllm::Data source = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data source = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {bsz, appendTokens, headDim},
             MakeRegressionValues(appendTokens * headDim, 0.37f, 0.17f));
         const std::vector<float> sourceValues = ToFloatVector(source);
 
-        fastllm::Data longWindow = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data longWindow = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {bsz, windowSize, headDim},
             MakeRegressionValues(windowSize * headDim, 0.71f, 0.13f));
         Expect(FastllmCudaDeepSeekV4AppendFullWindowKVCache(
@@ -5088,8 +5088,8 @@ namespace {
                         "DeepSeek-V4 long-prefill full-window append");
 
         constexpr int shortAppend = 3;
-        fastllm::Data shortWindow = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data shortWindow = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {bsz, windowSize, headDim},
             MakeRegressionValues(windowSize * headDim, 0.91f, 0.11f));
         const std::vector<float> shortWindowValues = ToFloatVector(shortWindow);
@@ -5164,23 +5164,23 @@ namespace {
         const std::vector<float> sinkValues = MakeRegressionValues(
             heads, 1.31f, 0.09f);
 
-        std::vector<std::unique_ptr<fastllm::Data>> queries;
-        std::vector<std::unique_ptr<fastllm::Data>> keys;
-        std::vector<std::unique_ptr<fastllm::Data>> sinks;
-        std::vector<std::unique_ptr<fastllm::Data>> outputs;
+        std::vector<std::unique_ptr<weaveinfer::Data>> queries;
+        std::vector<std::unique_ptr<weaveinfer::Data>> keys;
+        std::vector<std::unique_ptr<weaveinfer::Data>> sinks;
+        std::vector<std::unique_ptr<weaveinfer::Data>> outputs;
         for (int device : devices) {
             FastllmCudaSetDevice(device);
-            queries.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::BFLOAT16, qDims, qValues));
-            keys.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::BFLOAT16, kvDims, kvValues));
-            sinks.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::FLOAT32, std::vector<int>{heads}, sinkValues));
-            outputs.emplace_back(std::make_unique<fastllm::Data>());
+            queries.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::BFLOAT16, qDims, qValues));
+            keys.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::BFLOAT16, kvDims, kvValues));
+            sinks.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::FLOAT32, std::vector<int>{heads}, sinkValues));
+            outputs.emplace_back(std::make_unique<weaveinfer::Data>());
             const std::vector<int> targetDevice = {device};
-            queries.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
-            keys.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
-            sinks.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
+            queries.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
+            keys.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
+            sinks.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
             Expect(GetPointerDeviceId(queries.back()->cudaData) == device &&
                        GetPointerDeviceId(keys.back()->cudaData) == device &&
                        GetPointerDeviceId(sinks.back()->cudaData) == device,
@@ -5188,7 +5188,7 @@ namespace {
         }
 
         std::vector<char> accepted(devices.size(), 0);
-        bool dispatched = fastllm::MultiCudaRunDeviceCallbacks(
+        bool dispatched = weaveinfer::MultiCudaRunDeviceCallbacks(
             devices, [&](int rank, int device) {
                 accepted[rank] = FastllmCudaDeepSeekV4SparseAttentionPrefill(
                     *queries[rank], *keys[rank], *sinks[rank],
@@ -5241,20 +5241,20 @@ namespace {
         outputs.clear();
         for (int device : devices) {
             FastllmCudaSetDevice(device);
-            queries.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::BFLOAT16, cachedQDims, cachedQValues));
-            keys.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::BFLOAT16, cachedKvDims, cachedKvValues));
-            sinks.emplace_back(std::make_unique<fastllm::Data>(
-                fastllm::DataType::FLOAT32, std::vector<int>{heads}, sinkValues));
-            outputs.emplace_back(std::make_unique<fastllm::Data>());
+            queries.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::BFLOAT16, cachedQDims, cachedQValues));
+            keys.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::BFLOAT16, cachedKvDims, cachedKvValues));
+            sinks.emplace_back(std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::FLOAT32, std::vector<int>{heads}, sinkValues));
+            outputs.emplace_back(std::make_unique<weaveinfer::Data>());
             const std::vector<int> targetDevice = {device};
-            queries.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
-            keys.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
-            sinks.back()->ToDevice(fastllm::DataDevice::CUDA, targetDevice);
+            queries.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
+            keys.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
+            sinks.back()->ToDevice(weaveinfer::DataDevice::CUDA, targetDevice);
         }
         accepted.assign(devices.size(), 0);
-        dispatched = fastllm::MultiCudaRunDeviceCallbacks(
+        dispatched = weaveinfer::MultiCudaRunDeviceCallbacks(
             devices, [&](int rank, int device) {
                 accepted[rank] = FastllmCudaDeepSeekV4SparseAttentionPrefill(
                     *queries[rank], *keys[rank], *sinks[rank],
@@ -5288,13 +5288,13 @@ namespace {
     void RunCudaDeepSeekV4HashRouteCacheRegression() {
         FastllmCudaSetDevice(0);
         constexpr int topk = 2;
-        fastllm::Data logits = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, 4},
+        weaveinfer::Data logits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, 4},
             {0.3f, -0.1f, 0.8f, 0.2f});
-        fastllm::Data routeTable = MakeIntTensor(
+        weaveinfer::Data routeTable = MakeIntTensor(
             {2, topk}, {0, 1, 2, 3});
         int inputId = 0;
-        fastllm::Data expertIndex, expertScore;
+        weaveinfer::Data expertIndex, expertScore;
         Expect(FastllmCudaDeepSeekV4HashRouteScore(
                    logits, routeTable, &inputId, 1, topk, 0, 1.0f,
                    expertIndex, expertScore),
@@ -5307,8 +5307,8 @@ namespace {
         int32_t *routeValues = reinterpret_cast<int32_t*>(routeTable.cpuData);
         routeValues[0] = 3;
         routeValues[1] = 2;
-        fastllm::Data decodeMeta = MakeIntTensor({2}, {0, inputId});
-        decodeMeta.ToDevice(fastllm::DataDevice::CUDA);
+        weaveinfer::Data decodeMeta = MakeIntTensor({2}, {0, inputId});
+        decodeMeta.ToDevice(weaveinfer::DataDevice::CUDA);
         Expect(FastllmCudaDeepSeekV4HashRouteScoreGraph(
                    logits, routeTable,
                    reinterpret_cast<const int32_t*>(decodeMeta.cudaData),
@@ -5345,14 +5345,14 @@ namespace {
             biasValues[expert] =
                 ((expert * 11) % 17 - 8) * 4.0e-4f + expert * 1.0e-7f;
         }
-        fastllm::Data gateBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {experts}, biasValues);
+        weaveinfer::Data gateBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {experts}, biasValues);
 
-        bool tritonGate = fastllm::GetFastllmEnv().cudaTriton &&
+        bool tritonGate = weaveinfer::GetWeaveInferEnv().cudaTriton &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DEEPSEEK_V4_ROUTER", true) &&
+                "WEAVEINFER_CUDA_TRITON_DEEPSEEK_V4_ROUTER", true) &&
             RegressionEnvFlagDefaultEnabled(
-                "FASTLLM_CUDA_TRITON_DSV4_ROUTER_SM120", true);
+                "WEAVEINFER_CUDA_TRITON_DSV4_ROUTER_SM120", true);
         int major = 0, minor = 0;
 #ifndef USE_ROCM
         int device = 0;
@@ -5384,15 +5384,15 @@ namespace {
                 logitsValues[(size_t)token * experts + 1] = 25.0f + token;
             }
 
-            fastllm::Data referenceLogits = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {tokens, experts}, logitsValues);
-            fastllm::Data fusedLogits = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {tokens, experts}, logitsValues);
-            fastllm::Data referenceIndex = MakeIntTensor(
+            weaveinfer::Data referenceLogits = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {tokens, experts}, logitsValues);
+            weaveinfer::Data fusedLogits = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {tokens, experts}, logitsValues);
+            weaveinfer::Data referenceIndex = MakeIntTensor(
                 {tokens, topk}, std::vector<int32_t>(tokens * topk, -1));
-            referenceIndex.ToDevice(fastllm::DataDevice::CUDA);
-            fastllm::Data referenceScore = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {tokens, topk},
+            referenceIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+            weaveinfer::Data referenceScore = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {tokens, topk},
                 std::vector<float>(tokens * topk, 0.0f));
             Expect(FastllmCudaDeepSeekV4RouteScoreTransform(
                        referenceLogits, 2),
@@ -5408,7 +5408,7 @@ namespace {
             const std::vector<float> expectedScore =
                 ToFloatVector(referenceScore);
 
-            fastllm::Data genericIndex, genericScore;
+            weaveinfer::Data genericIndex, genericScore;
             Expect(FastllmCudaDeepSeekV4SqrtSoftplusRouter(
                        fusedLogits, gateBias, routeScale,
                        genericIndex, genericScore, false),
@@ -5425,7 +5425,7 @@ namespace {
             // Exercise the production dispatch as well. With Triton disabled
             // this selects the native one-warp-per-row SM120 kernel; with it
             // enabled it continues to validate the preferred Triton kernel.
-            fastllm::Data productionIndex, productionScore;
+            weaveinfer::Data productionIndex, productionScore;
             Expect(FastllmCudaDeepSeekV4SqrtSoftplusRouter(
                        fusedLogits, gateBias, routeScale,
                        productionIndex, productionScore, true),
@@ -5444,14 +5444,14 @@ namespace {
                        "DeepSeek-V4 fused router score sum mismatch");
             }
 
-            fastllm::Data tritonIndex = MakeIntTensor(
+            weaveinfer::Data tritonIndex = MakeIntTensor(
                 {tokens, topk}, std::vector<int32_t>(tokens * topk, -1));
-            tritonIndex.ToDevice(fastllm::DataDevice::CUDA);
-            fastllm::Data tritonScore = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {tokens, topk},
+            tritonIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+            weaveinfer::Data tritonScore = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {tokens, topk},
                 std::vector<float>(tokens * topk, 0.0f));
             bool usedTriton =
-                fastllm::FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
+                weaveinfer::FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
                     fusedLogits, gateBias, routeScale,
                     tritonIndex, tritonScore);
             if (expectSm120Triton) {
@@ -5522,7 +5522,7 @@ namespace {
                     graphExec = nullptr;
                     Expect(FastllmCudaGraphBeginCapture(),
                            "SM120 DeepSeek-V4 router graph capture did not start");
-                    Expect(fastllm::
+                    Expect(weaveinfer::
                                FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
                                    fusedLogits, gateBias, routeScale,
                                    tritonIndex, tritonScore),
@@ -5548,9 +5548,9 @@ namespace {
 
         std::vector<float> nonFiniteValues(
             2 * experts, std::numeric_limits<float>::quiet_NaN());
-        fastllm::Data nonFiniteLogits = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {2, experts}, nonFiniteValues);
-        fastllm::Data nonFiniteIndex, nonFiniteScore;
+        weaveinfer::Data nonFiniteLogits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {2, experts}, nonFiniteValues);
+        weaveinfer::Data nonFiniteIndex, nonFiniteScore;
         Expect(FastllmCudaDeepSeekV4SqrtSoftplusRouter(
                    nonFiniteLogits, gateBias, routeScale,
                    nonFiniteIndex, nonFiniteScore, false),
@@ -5563,7 +5563,7 @@ namespace {
             Expect(std::isfinite(score) && score == 0.0f,
                    "generic DeepSeek-V4 router returned a non-finite score");
         }
-        fastllm::Data productionNonFiniteIndex, productionNonFiniteScore;
+        weaveinfer::Data productionNonFiniteIndex, productionNonFiniteScore;
         Expect(FastllmCudaDeepSeekV4SqrtSoftplusRouter(
                    nonFiniteLogits, gateBias, routeScale,
                    productionNonFiniteIndex, productionNonFiniteScore, true),
@@ -5577,13 +5577,13 @@ namespace {
                    "production DeepSeek-V4 router returned a non-finite score");
         }
         if (expectSm120Triton) {
-            fastllm::Data tritonIndex = MakeIntTensor(
+            weaveinfer::Data tritonIndex = MakeIntTensor(
                 {2, topk}, std::vector<int32_t>(2 * topk, -1));
-            tritonIndex.ToDevice(fastllm::DataDevice::CUDA);
-            fastllm::Data tritonScore = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {2, topk},
+            tritonIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+            weaveinfer::Data tritonScore = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {2, topk},
                 std::vector<float>(2 * topk, -1.0f));
-            Expect(fastllm::
+            Expect(weaveinfer::
                        FastllmCudaTryTritonDeepSeekV4SqrtSoftplusRouter(
                            nonFiniteLogits, gateBias, routeScale,
                            tritonIndex, tritonScore),
@@ -5616,36 +5616,36 @@ namespace {
         constexpr int sinkhornIters = 20;
         constexpr float eps = 1e-6f;
 
-        fastllm::Data input = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, tokens, hcMult, hidden},
+        weaveinfer::Data input = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, tokens, hcMult, hidden},
             MakeRegressionValues(tokens * flat, 0.23f, 0.06f));
-        fastllm::Data hcFn = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {mixHc, flat},
+        weaveinfer::Data hcFn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {mixHc, flat},
             MakeRegressionValues(mixHc * flat, 0.67f, 0.008f));
-        fastllm::Data hcScale = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {3}, {0.71f, 0.83f, 0.57f});
-        fastllm::Data hcBase = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {mixHc},
+        weaveinfer::Data hcScale = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {3}, {0.71f, 0.83f, 0.57f});
+        weaveinfer::Data hcBase = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {mixHc},
             MakeRegressionValues(mixHc, 1.11f, 0.12f));
         std::vector<float> normValues(hidden);
         for (int i = 0; i < hidden; i++) {
             normValues[i] = 1.0f + 0.08f * std::sin((i + 1) * 0.013f);
         }
-        fastllm::Data normWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {hidden}, normValues);
+        weaveinfer::Data normWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {hidden}, normValues);
 
-        fastllm::Data preOutput, referencePost, referenceComb;
+        weaveinfer::Data preOutput, referencePost, referenceComb;
         Expect(FastllmCudaDeepSeekV4HcPre(
                    input, hcFn, hcScale, hcBase, hcMult, sinkhornIters,
                    eps, eps, preOutput, referencePost, referenceComb),
                "built-in DeepSeek-V4 HcPre rejected fused-norm regression input");
-        fastllm::Data referenceNorm = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, tokens, hidden},
+        weaveinfer::Data referenceNorm = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, tokens, hidden},
             std::vector<float>(tokens * hidden, 0.0f));
         Expect(FastllmCudaRMSNorm(preOutput, normWeight, referenceNorm, eps),
                "built-in RMSNorm rejected fused HcPre regression input");
 
-        fastllm::Data actualNorm, actualPost, actualComb;
+        weaveinfer::Data actualNorm, actualPost, actualComb;
         Expect(FastllmCudaDeepSeekV4HcPreNorm(
                    input, hcFn, hcScale, hcBase, normWeight, hcMult,
                    sinkhornIters, eps, eps, actualNorm, actualPost, actualComb),
@@ -5657,34 +5657,34 @@ namespace {
         ExpectFloatNear(ToFloatVector(referenceComb), ToFloatVector(actualComb),
                         2e-5f, 2e-5f, "DeepSeek-V4 fused HcPreNorm comb mix");
 
-        fastllm::Data layerOutput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, tokens, hidden},
+        weaveinfer::Data layerOutput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, tokens, hidden},
             MakeRegressionValues(tokens * hidden, 0.91f, 0.09f));
-        fastllm::Data previousPost = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, tokens, hcMult},
+        weaveinfer::Data previousPost = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, tokens, hcMult},
             MakeRegressionValues(tokens * hcMult, 0.62f, 0.08f));
-        fastllm::Data previousComb = MakeCudaTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data previousComb = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32,
             {1, tokens, hcMult, hcMult},
             MakeRegressionValues(tokens * hcMult * hcMult, 0.70f, 0.05f));
-        fastllm::Data referenceResidual;
+        weaveinfer::Data referenceResidual;
         Expect(FastllmCudaDeepSeekV4HcPostCudaMix(
                    layerOutput, input, previousPost, previousComb,
                    1, tokens, hcMult, hidden, referenceResidual),
                "built-in DeepSeek-V4 HcPost rejected transition regression input");
-        fastllm::Data transitionReferenceNorm;
-        fastllm::Data transitionReferencePost;
-        fastllm::Data transitionReferenceComb;
+        weaveinfer::Data transitionReferenceNorm;
+        weaveinfer::Data transitionReferencePost;
+        weaveinfer::Data transitionReferenceComb;
         Expect(FastllmCudaDeepSeekV4HcPreNorm(
                    referenceResidual, hcFn, hcScale, hcBase, normWeight,
                    hcMult, sinkhornIters, eps, eps, transitionReferenceNorm,
                    transitionReferencePost, transitionReferenceComb),
                "built-in DeepSeek-V4 HcPreNorm rejected transition reference");
 
-        fastllm::Data transitionResidual;
-        fastllm::Data transitionNorm;
-        fastllm::Data transitionPost;
-        fastllm::Data transitionComb;
+        weaveinfer::Data transitionResidual;
+        weaveinfer::Data transitionNorm;
+        weaveinfer::Data transitionPost;
+        weaveinfer::Data transitionComb;
         Expect(FastllmCudaDeepSeekV4HcPostPreNorm(
                    layerOutput, input, previousPost, previousComb, hcFn,
                    hcScale, hcBase, normWeight, hcMult, sinkhornIters,
@@ -5708,24 +5708,24 @@ namespace {
         // that production shape against the established operator-composed
         // path; every row must preserve the same BF16 tensor boundaries.
         constexpr int dsparkRows = 8;
-        fastllm::Data dsparkInput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data dsparkInput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {1, dsparkRows, hcMult, hidden},
             MakeRegressionValues(dsparkRows * flat, 0.29f, 0.055f));
-        fastllm::Data dsparkPre, dsparkReferencePost, dsparkReferenceComb;
+        weaveinfer::Data dsparkPre, dsparkReferencePost, dsparkReferenceComb;
         Expect(FastllmCudaDeepSeekV4HcPre(
                    dsparkInput, hcFn, hcScale, hcBase, hcMult,
                    sinkhornIters, eps, eps, dsparkPre,
                    dsparkReferencePost, dsparkReferenceComb),
                "built-in DeepSeek-V4 HcPre rejected DSpark rows");
-        fastllm::Data dsparkReferenceNorm = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, dsparkRows, hidden},
+        weaveinfer::Data dsparkReferenceNorm = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, dsparkRows, hidden},
             std::vector<float>(dsparkRows * hidden, 0.0f));
         Expect(FastllmCudaRMSNorm(
                    dsparkPre, normWeight, dsparkReferenceNorm, eps),
                "built-in RMSNorm rejected DSpark HcPre rows");
 
-        fastllm::Data dsparkNorm, dsparkPost, dsparkComb;
+        weaveinfer::Data dsparkNorm, dsparkPost, dsparkComb;
         Expect(FastllmCudaDeepSeekV4HcPreNorm(
                    dsparkInput, hcFn, hcScale, hcBase, normWeight,
                    hcMult, sinkhornIters, eps, eps, dsparkNorm,
@@ -5741,44 +5741,44 @@ namespace {
                         ToFloatVector(dsparkComb), 0.0f, 0.0f,
                         "DeepSeek-V4 DSpark fused HcPreNorm comb mix");
 
-        fastllm::Data dsparkLayerOutput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, dsparkRows, hidden},
+        weaveinfer::Data dsparkLayerOutput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, dsparkRows, hidden},
             MakeRegressionValues(dsparkRows * hidden, 0.87f, 0.085f));
-        fastllm::Data dsparkPreviousPost = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, dsparkRows, hcMult},
+        weaveinfer::Data dsparkPreviousPost = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, dsparkRows, hcMult},
             MakeRegressionValues(dsparkRows * hcMult, 0.59f, 0.075f));
-        fastllm::Data dsparkPreviousComb = MakeCudaTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data dsparkPreviousComb = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32,
             {1, dsparkRows, hcMult, hcMult},
             MakeRegressionValues(dsparkRows * hcMult * hcMult,
                                  0.73f, 0.045f));
-        fastllm::Data dsparkReferenceResidual;
+        weaveinfer::Data dsparkReferenceResidual;
         Expect(FastllmCudaDeepSeekV4HcPostCudaMix(
                    dsparkLayerOutput, dsparkInput, dsparkPreviousPost,
                    dsparkPreviousComb, 1, dsparkRows, hcMult, hidden,
                    dsparkReferenceResidual),
                "built-in DeepSeek-V4 HcPost rejected DSpark rows");
-        fastllm::Data dsparkTransitionPre;
-        fastllm::Data dsparkTransitionReferencePost;
-        fastllm::Data dsparkTransitionReferenceComb;
+        weaveinfer::Data dsparkTransitionPre;
+        weaveinfer::Data dsparkTransitionReferencePost;
+        weaveinfer::Data dsparkTransitionReferenceComb;
         Expect(FastllmCudaDeepSeekV4HcPre(
                    dsparkReferenceResidual, hcFn, hcScale, hcBase,
                    hcMult, sinkhornIters, eps, eps, dsparkTransitionPre,
                    dsparkTransitionReferencePost,
                    dsparkTransitionReferenceComb),
                "built-in DeepSeek-V4 HcPre rejected DSpark transition");
-        fastllm::Data dsparkTransitionReferenceNorm = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, dsparkRows, hidden},
+        weaveinfer::Data dsparkTransitionReferenceNorm = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, dsparkRows, hidden},
             std::vector<float>(dsparkRows * hidden, 0.0f));
         Expect(FastllmCudaRMSNorm(
                    dsparkTransitionPre, normWeight,
                    dsparkTransitionReferenceNorm, eps),
                "built-in RMSNorm rejected DSpark transition");
 
-        fastllm::Data dsparkTransitionResidual;
-        fastllm::Data dsparkTransitionNorm;
-        fastllm::Data dsparkTransitionPost;
-        fastllm::Data dsparkTransitionComb;
+        weaveinfer::Data dsparkTransitionResidual;
+        weaveinfer::Data dsparkTransitionNorm;
+        weaveinfer::Data dsparkTransitionPost;
+        weaveinfer::Data dsparkTransitionComb;
         Expect(FastllmCudaDeepSeekV4HcPostPreNorm(
                    dsparkLayerOutput, dsparkInput, dsparkPreviousPost,
                    dsparkPreviousComb, hcFn, hcScale, hcBase, normWeight,
@@ -5828,28 +5828,28 @@ namespace {
         constexpr int sinkhornIters = 20;
         constexpr float eps = 1e-6f;
         FastllmCudaSetDevice(0);
-        fastllm::Data warmupInput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data warmupInput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {batch, 1, 1, hidden},
             MakeRegressionValues(batch * hidden, 0.17f, 0.019f));
-        fastllm::Data requestInput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data requestInput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16,
             {batch, seqlen, 1, hidden},
             MakeRegressionValues(batch * seqlen * hidden, 0.19f, 0.021f));
-        fastllm::Data hcFn = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {mixHc, flat},
+        weaveinfer::Data hcFn = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {mixHc, flat},
             MakeRegressionValues(mixHc * flat, 0.53f, 0.006f));
-        fastllm::Data hcScale = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {3}, {0.71f, 0.83f, 0.57f});
-        fastllm::Data hcBase = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {mixHc},
+        weaveinfer::Data hcScale = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {3}, {0.71f, 0.83f, 0.57f});
+        weaveinfer::Data hcBase = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {mixHc},
             MakeRegressionValues(mixHc, 1.07f, 0.09f));
 
-        fastllm::Data repeated, output, post, comb;
+        weaveinfer::Data repeated, output, post, comb;
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::Repeat(warmupInput, 2, hcMult, repeated);
-            fastllm::DeepSeekV4HcPre(
+            weaveinfer::Repeat(warmupInput, 2, hcMult, repeated);
+            weaveinfer::DeepSeekV4HcPre(
                 repeated, hcFn, hcScale, hcBase, hcMult, sinkhornIters,
                 eps, eps, output, post, comb);
 
@@ -5858,19 +5858,19 @@ namespace {
             // covers stale replicated metadata around the generic CUDA Repeat
             // fallback immediately before the dedicated MultiCuda HcPre op.
             FastllmCudaSetDevice(1);
-            fastllm::Repeat(requestInput, 2, hcMult, repeated);
-            fastllm::DeepSeekV4HcPre(
+            weaveinfer::Repeat(requestInput, 2, hcMult, repeated);
+            weaveinfer::DeepSeekV4HcPre(
                 repeated, hcFn, hcScale, hcBase, hcMult, sinkhornIters,
                 eps, eps, output, post, comb);
         }
-        const std::vector<fastllm::Data*> outputs = {&output, &post, &comb};
+        const std::vector<weaveinfer::Data*> outputs = {&output, &post, &comb};
         const std::vector<std::vector<int>> expectedDims = {
             {batch, seqlen, hidden},
             {batch, seqlen, hcMult},
             {batch, seqlen, hcMult, hcMult}
         };
         for (int tensor = 0; tensor < (int)outputs.size(); tensor++) {
-            fastllm::Data &value = *outputs[tensor];
+            weaveinfer::Data &value = *outputs[tensor];
             Expect(value.IsTensorParallelReplicated() && value.multiDeviceData &&
                        value.dims == expectedDims[tensor],
                    "DeepSeek-V4 HcPre prefill output " + std::to_string(tensor) +
@@ -5911,10 +5911,10 @@ namespace {
         delete missing->second;
         output.multiDeviceDatas.erase(missing);
 
-        fastllm::Data tail;
+        weaveinfer::Data tail;
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::Split(output, 1, seqlen - 2, seqlen, tail);
+            weaveinfer::Split(output, 1, seqlen - 2, seqlen, tail);
         }
         Expect(output.IsTensorParallelReplicated() && output.multiDeviceData &&
                    output.multiDeviceDatas.size() == 2,
@@ -5946,24 +5946,24 @@ namespace {
         constexpr int experts = 256;
         const int originalDevice = FastllmCudaGetDevice();
         FastllmCudaSetDevice(0);
-        fastllm::Data weight = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {experts, hidden},
+        weaveinfer::Data weight = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {experts, hidden},
             MakeRegressionValues(experts * hidden, 0.37f, 0.003f));
         weight.name = "layers.0.ffn.gate.weight";
-        fastllm::Data gateBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {experts},
+        weaveinfer::Data gateBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {experts},
             MakeRegressionValues(experts, 8.7f, 0.001f));
 
         for (int tokens : {121, 137, 1024}) {
-            fastllm::Data input = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {tokens, hidden},
+            weaveinfer::Data input = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {tokens, hidden},
                 MakeRegressionValues(tokens * hidden,
                                      0.61f + tokens * 0.001f, 0.005f));
             PrepareMultiCudaReplicatedData(input, {0, 1}, true);
-            fastllm::Data output;
+            weaveinfer::Data output;
             {
                 ScopedFirstDevice device("multicuda:0,1");
-                fastllm::Linear(input, weight, fastllm::Data(), output, true);
+                weaveinfer::Linear(input, weight, weaveinfer::Data(), output, true);
             }
             Expect(output.multiDeviceData &&
                        output.IsTensorParallelReplicated() &&
@@ -5987,7 +5987,7 @@ namespace {
 
             std::vector<int> devices = {0, 1};
             std::vector<char> transformed(devices.size(), 0);
-            Expect(fastllm::MultiCudaRunDeviceCallbacks(
+            Expect(weaveinfer::MultiCudaRunDeviceCallbacks(
                        devices, [&](int rank, int device) {
                            transformed[rank] =
                                FastllmCudaDeepSeekV4RouteScoreTransform(
@@ -6000,10 +6000,10 @@ namespace {
 
             constexpr int topk = 6;
             constexpr float routeScale = 1.5f;
-            fastllm::Data expertIndex, expertScore;
+            weaveinfer::Data expertIndex, expertScore;
             {
                 ScopedFirstDevice device("multicuda:0,1");
-                fastllm::SelectExpert(output, expertIndex, expertScore,
+                weaveinfer::SelectExpert(output, expertIndex, expertScore,
                                       topk, true, routeScale, &gateBias);
             }
             Expect(expertIndex.multiDeviceData && expertScore.multiDeviceData &&
@@ -6059,13 +6059,13 @@ namespace {
         // and finite zero scores so the request can fail safely downstream.
         std::vector<float> nonFiniteValues(2 * experts,
                                            std::numeric_limits<float>::quiet_NaN());
-        fastllm::Data nonFiniteLogits = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {2, experts}, nonFiniteValues);
+        weaveinfer::Data nonFiniteLogits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {2, experts}, nonFiniteValues);
         PrepareMultiCudaReplicatedData(nonFiniteLogits, {0, 1}, true);
-        fastllm::Data nonFiniteIndex, nonFiniteScore;
+        weaveinfer::Data nonFiniteIndex, nonFiniteScore;
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::SelectExpert(nonFiniteLogits, nonFiniteIndex,
+            weaveinfer::SelectExpert(nonFiniteLogits, nonFiniteIndex,
                                   nonFiniteScore, 6, true, 1.5f, &gateBias);
         }
         for (int device : {0, 1}) {
@@ -6113,27 +6113,27 @@ namespace {
         // History keeps one expanded CPU payload: four live ratio-4 tail rows
         // inside a 128-row allocation.  The resumed projections are replicated
         // CUDA tensors and push the destination past that original capacity.
-        fastllm::Data allKV(fastllm::DataType::FLOAT32,
+        weaveinfer::Data allKV(weaveinfer::DataType::FLOAT32,
                             {bsz, oldLen, wideDim}, oldKV);
-        fastllm::Data allScore(fastllm::DataType::FLOAT32,
+        weaveinfer::Data allScore(weaveinfer::DataType::FLOAT32,
                                {bsz, oldLen, wideDim}, oldScore);
         allKV.Expansion({bsz, 128, wideDim});
         allScore.Expansion({bsz, 128, wideDim});
         allKV.lockInCPU = true;
         allScore.lockInCPU = true;
 
-        fastllm::Data newKV(fastllm::DataType::FLOAT32,
+        weaveinfer::Data newKV(weaveinfer::DataType::FLOAT32,
                             {bsz, suffixLen, wideDim}, suffixKV);
-        fastllm::Data newScore(fastllm::DataType::FLOAT32,
+        weaveinfer::Data newScore(weaveinfer::DataType::FLOAT32,
                                {bsz, suffixLen, wideDim}, suffixScore);
         FastllmCudaSetDevice(0);
-        newKV.ToDevice(fastllm::DataDevice::CUDA, {0}, true);
-        newScore.ToDevice(fastllm::DataDevice::CUDA, {0}, true);
+        newKV.ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
+        newScore.ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
         PrepareMultiCudaReplicatedData(newKV, {0, 1}, true);
         PrepareMultiCudaReplicatedData(newScore, {0, 1}, true);
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::DeepSeekV4AppendCompressorRawForTest(
+            weaveinfer::DeepSeekV4AppendCompressorRawForTest(
                 newKV, newScore, bsz, suffixLen, wideDim, allKV, allScore);
         }
 
@@ -6156,8 +6156,8 @@ namespace {
         for (int device : {0, 1}) {
             FastllmCudaSetDevice(device);
             ForceDeviceSync();
-            fastllm::Data *localKV = allKV.multiDeviceDatas.at(device);
-            fastllm::Data *localScore = allScore.multiDeviceDatas.at(device);
+            weaveinfer::Data *localKV = allKV.multiDeviceDatas.at(device);
+            weaveinfer::Data *localScore = allScore.multiDeviceDatas.at(device);
             Expect(localKV->dims == allKV.dims &&
                        localKV->strides == allKV.strides &&
                        localKV->expansionDims == allKV.expansionDims &&
@@ -6183,13 +6183,13 @@ namespace {
     }
 
     void RunCudaDeepSeekV4CompressedKvMaintenanceRegression() {
-        auto toLogicalBFloat16Bits = [](fastllm::Data data) {
+        auto toLogicalBFloat16Bits = [](weaveinfer::Data data) {
             const int count = std::accumulate(
                 data.dims.begin(), data.dims.end(), 1,
                 std::multiplies<int>());
-            Expect(data.dataType == fastllm::DataType::BFLOAT16,
+            Expect(data.dataType == weaveinfer::DataType::BFLOAT16,
                    "Expected a BFLOAT16 tensor.");
-            data.ToDevice(fastllm::DataDevice::CPU);
+            data.ToDevice(weaveinfer::DataDevice::CPU);
             std::vector<uint16_t> values(count);
             if (count > 0) {
                 Expect(data.cpuData != nullptr,
@@ -6199,13 +6199,13 @@ namespace {
             }
             return values;
         };
-        auto toLogicalFloatVector = [](fastllm::Data data) {
+        auto toLogicalFloatVector = [](weaveinfer::Data data) {
             const int count = std::accumulate(
                 data.dims.begin(), data.dims.end(), 1,
                 std::multiplies<int>());
-            Expect(data.dataType == fastllm::DataType::FLOAT32,
+            Expect(data.dataType == weaveinfer::DataType::FLOAT32,
                    "Expected a FLOAT32 tensor.");
-            data.ToDevice(fastllm::DataDevice::CPU);
+            data.ToDevice(weaveinfer::DataDevice::CPU);
             std::vector<float> values(count);
             if (count > 0) {
                 Expect(data.cpuData != nullptr,
@@ -6216,7 +6216,7 @@ namespace {
             return values;
         };
         const char *oldDisable = std::getenv(
-            "FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV");
+            "WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV");
         const bool hadOldDisable = oldDisable != nullptr;
         const std::string oldDisableValue =
             oldDisable == nullptr ? std::string() : std::string(oldDisable);
@@ -6244,39 +6244,39 @@ namespace {
             std::vector<float> cacheValues = MakeRegressionValues(
                 (uint64_t)bsz * blockStart * headDim, 0.71f, 0.005f);
 
-            fastllm::Data kv(fastllm::DataType::FLOAT32,
+            weaveinfer::Data kv(weaveinfer::DataType::FLOAT32,
                               {bsz, rawLen, wideDim}, kvValues);
-            fastllm::Data score(fastllm::DataType::FLOAT32,
+            weaveinfer::Data score(weaveinfer::DataType::FLOAT32,
                                  {bsz, rawLen, wideDim}, scoreValues);
-            fastllm::Data ape(fastllm::DataType::FLOAT32,
+            weaveinfer::Data ape(weaveinfer::DataType::FLOAT32,
                                {compressRatio, wideDim}, apeValues);
-            fastllm::Data norm(fastllm::DataType::FLOAT32,
+            weaveinfer::Data norm(weaveinfer::DataType::FLOAT32,
                                 {headDim}, normValues);
-            fastllm::Data referenceCache(fastllm::DataType::BFLOAT16,
+            weaveinfer::Data referenceCache(weaveinfer::DataType::BFLOAT16,
                                           {bsz, blockStart, headDim},
                                           cacheValues);
-            fastllm::Data fusedCache(fastllm::DataType::BFLOAT16,
+            weaveinfer::Data fusedCache(weaveinfer::DataType::BFLOAT16,
                                       {bsz, blockStart, headDim},
                                       cacheValues);
             FastllmCudaSetDevice(0);
-            for (fastllm::Data *data :
+            for (weaveinfer::Data *data :
                  {&kv, &score, &ape, &norm, &referenceCache, &fusedCache}) {
-                data->ToDevice(fastllm::DataDevice::CUDA, {0}, true);
+                data->ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
             }
 
-            setenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV", "1", 1);
+            setenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV", "1", 1);
             {
                 ScopedFirstDevice device("cuda:0");
-                fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+                weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                     kv, score, ape, norm, rawTokenBase, rawLen,
                     blockStart, blockCount, compressRatio, headDim,
                     ropeDim, 10000.0f, 1.0f, 32, 1, 4096,
                     true, true, referenceCache, indexer);
             }
-            unsetenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV");
             {
                 ScopedFirstDevice device("cuda:0");
-                fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+                weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                     kv, score, ape, norm, rawTokenBase, rawLen,
                     blockStart, blockCount, compressRatio, headDim,
                     ropeDim, 10000.0f, 1.0f, 32, 1, 4096,
@@ -6319,19 +6319,19 @@ namespace {
                    "DeepSeek-V4 fused compressed finalize changed BF16 bits");
 
             void *reservedPointer = fusedCache.cudaData;
-            setenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV", "1", 1);
+            setenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV", "1", 1);
             {
                 ScopedFirstDevice device("cuda:0");
-                fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+                weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                     kv, score, ape, norm, rawTokenBase, rawLen,
                     blockStart + blockCount, blockCount, compressRatio,
                     headDim, ropeDim, 10000.0f, 1.0f, 32, 1, 4096,
                     true, true, referenceCache, indexer);
             }
-            unsetenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV");
             {
                 ScopedFirstDevice device("cuda:0");
-                fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+                weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                     kv, score, ape, norm, rawTokenBase, rawLen,
                     blockStart + blockCount, blockCount, compressRatio,
                     headDim, ropeDim, 10000.0f, 1.0f, 32, 1, 4096,
@@ -6364,18 +6364,18 @@ namespace {
             rawKvValues.begin() + 4 * wideDim, rawKvValues.end());
         std::vector<float> expectedScore(
             rawScoreValues.begin() + 4 * wideDim, rawScoreValues.end());
-        fastllm::Data rawKv(fastllm::DataType::FLOAT32,
+        weaveinfer::Data rawKv(weaveinfer::DataType::FLOAT32,
                              {bsz, oldLen, wideDim}, rawKvValues);
-        fastllm::Data rawScore(fastllm::DataType::FLOAT32,
+        weaveinfer::Data rawScore(weaveinfer::DataType::FLOAT32,
                                 {bsz, oldLen, wideDim}, rawScoreValues);
-        rawKv.ToDevice(fastllm::DataDevice::CUDA, {0}, true);
-        rawScore.ToDevice(fastllm::DataDevice::CUDA, {0}, true);
+        rawKv.ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
+        rawScore.ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
         rawKv.Expansion({bsz, 128, wideDim});
         rawScore.Expansion({bsz, 128, wideDim});
         void *kvPointer = rawKv.cudaData;
         void *scorePointer = rawScore.cudaData;
         int rawTokenBase = 0;
-        fastllm::DeepSeekV4TrimCompressorRawForTest(
+        weaveinfer::DeepSeekV4TrimCompressorRawForTest(
             bsz, oldLen, 4, wideDim, 2,
             rawKv, rawScore, rawTokenBase);
         ForceDeviceSync();
@@ -6394,10 +6394,10 @@ namespace {
                         "DeepSeek-V4 raw score in-place compaction");
 
         if (hadOldDisable) {
-            setenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV",
+            setenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV",
                    oldDisableValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_DSV4_DISABLE_FUSED_COMPRESSED_KV");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_FUSED_COMPRESSED_KV");
         }
         std::cout << "DeepSeek-V4 compressed-KV maintenance regression: PASS\n";
     }
@@ -6430,19 +6430,19 @@ namespace {
         const std::vector<float> cacheValues = MakeRegressionValues(
             (uint64_t)bsz * blockStart * headDim, 0.71f, 0.005f);
 
-        fastllm::Data cpuKV(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data cpuKV(weaveinfer::DataType::BFLOAT16,
                             {bsz, rawLen, wideDim}, kvValues);
-        fastllm::Data cpuScore(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data cpuScore(weaveinfer::DataType::BFLOAT16,
                                {bsz, rawLen, wideDim}, scoreValues);
-        fastllm::Data cpuApe(fastllm::DataType::FLOAT32,
+        weaveinfer::Data cpuApe(weaveinfer::DataType::FLOAT32,
                              {compressRatio, wideDim}, apeValues);
-        fastllm::Data cpuNorm(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data cpuNorm(weaveinfer::DataType::BFLOAT16,
                               {headDim}, normValues);
-        fastllm::Data cpuCache(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data cpuCache(weaveinfer::DataType::BFLOAT16,
                                {bsz, blockStart, headDim}, cacheValues);
         {
             ScopedFirstDevice device("cpu");
-            fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+            weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                 cpuKV, cpuScore, cpuApe, cpuNorm,
                 rawTokenBase, rawLen, blockStart, blockCount,
                 compressRatio, headDim, ropeDim, 10000.0f,
@@ -6452,15 +6452,15 @@ namespace {
                    std::vector<int>({bsz, totalBlocks, headDim}),
                "DeepSeek-V4 CPU compressed-cache append returned the wrong shape");
 
-        fastllm::Data actualKV(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data actualKV(weaveinfer::DataType::BFLOAT16,
                                {bsz, rawLen, wideDim}, kvValues);
-        fastllm::Data actualScore(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data actualScore(weaveinfer::DataType::BFLOAT16,
                                   {bsz, rawLen, wideDim}, scoreValues);
-        fastllm::Data actualApe(fastllm::DataType::FLOAT32,
+        weaveinfer::Data actualApe(weaveinfer::DataType::FLOAT32,
                                 {compressRatio, wideDim}, apeValues);
-        fastllm::Data actualNorm(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data actualNorm(weaveinfer::DataType::BFLOAT16,
                                  {headDim}, normValues);
-        fastllm::Data residentCache(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data residentCache(weaveinfer::DataType::BFLOAT16,
                                     {bsz, blockStart, headDim}, cacheValues);
         // The cold suffix starts from an already replicated compressed cache.
         // Use it as the CUDA-path reference; the CPU implementation is also
@@ -6469,23 +6469,23 @@ namespace {
         PrepareMultiCudaReplicatedData(residentCache, {0, 1}, true);
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+            weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                 actualKV, actualScore, actualApe, actualNorm,
                 rawTokenBase, rawLen, blockStart, blockCount,
                 compressRatio, headDim, ropeDim, 10000.0f,
                 1.0f, 32, 1, 4096, true, true, residentCache);
         }
-        fastllm::Data actualCache(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data actualCache(weaveinfer::DataType::BFLOAT16,
                                   {bsz, blockStart, headDim}, cacheValues);
         // Match a history snapshot: one CPU cache payload is restored to the
         // root GPU immediately before the MultiCUDA operator recreates both
         // physical replicas and appends the suffix-compressed rows.
         actualCache.lockInCPU = false;
         FastllmCudaSetDevice(0);
-        actualCache.ToDevice(fastllm::DataDevice::CUDA, {0}, true);
+        actualCache.ToDevice(weaveinfer::DataDevice::CUDA, {0}, true);
         {
             ScopedFirstDevice device("multicuda:0,1");
-            fastllm::DeepSeekV4BuildCompressedKVFromRaw(
+            weaveinfer::DeepSeekV4BuildCompressedKVFromRaw(
                 actualKV, actualScore, actualApe, actualNorm,
                 rawTokenBase, rawLen, blockStart, blockCount,
                 compressRatio, headDim, ropeDim, 10000.0f,
@@ -6523,29 +6523,29 @@ namespace {
         constexpr int logicalTokens = 3;
         constexpr int capacityTokens = 8;
         constexpr int dim = 16;
-        fastllm::DeepSeekV4HistoryLayerCache source;
-        fastllm::Data &cache = source.windowKV;
-        cache.dataType = fastllm::DataType::FLOAT32;
+        weaveinfer::DeepSeekV4HistoryLayerCache source;
+        weaveinfer::Data &cache = source.windowKV;
+        cache.dataType = weaveinfer::DataType::FLOAT32;
         cache.UpdateUnitSize();
         cache.Resize({1, logicalTokens, dim});
-        cache.dataDevice = fastllm::DataDevice::CUDA;
+        cache.dataDevice = weaveinfer::DataDevice::CUDA;
         cache.dataDeviceIds = {0};
         FastllmCudaSetDevice(0);
         cache.Allocate(false);
         std::vector<float> values =
             MakeRegressionValues(logicalTokens * dim, 0.73f, 0.14f);
-        fastllm::Data initial = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, logicalTokens, dim}, values);
+        weaveinfer::Data initial = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, logicalTokens, dim}, values);
         FastllmCudaCopyFromDeviceToDevice(
             cache.cudaData, initial.cudaData, initial.GetBytes());
         cache.Expansion({1, capacityTokens, dim});
         PrepareMultiCudaReplicatedData(cache, {0, 1}, true);
 
         FastllmCudaSetDevice(0);
-        fastllm::DeepSeekV4HistoryLayerCache snapshot(source);
+        weaveinfer::DeepSeekV4HistoryLayerCache snapshot(source);
         Expect(FastllmCudaGetDevice() == 0,
                "DeepSeek-V4 prefix snapshot leaked its last CUDA device");
-        Expect(snapshot.windowKV.dataDevice == fastllm::DataDevice::CPU &&
+        Expect(snapshot.windowKV.dataDevice == weaveinfer::DataDevice::CPU &&
                    !snapshot.windowKV.multiDeviceData &&
                    snapshot.windowKV.expansionDims.empty() &&
                    snapshot.windowKV.expansionBytes >=
@@ -6561,11 +6561,11 @@ namespace {
         // A restored CPU snapshot has one physical GPU allocation but retains
         // the logical {0,1} device list.  Launch the direct prefix builder while
         // GPU 1 is current and verify that it follows the source pointer to GPU 0.
-        snapshot.windowKV.ToDevice(fastllm::DataDevice::CUDA, {0, 1}, true);
+        snapshot.windowKV.ToDevice(weaveinfer::DataDevice::CUDA, {0, 1}, true);
         Expect(GetPointerDeviceId(snapshot.windowKV.cudaData) == 0,
                "DeepSeek-V4 restored prefix snapshot is not resident on GPU 0");
         FastllmCudaSetDevice(1);
-        fastllm::Data prefix;
+        weaveinfer::Data prefix;
         Expect(FastllmCudaDeepSeekV4BuildWindowKVPrefix(
                    snapshot.windowKV, logicalTokens, logicalTokens, 2, prefix),
                "DeepSeek-V4 prefix builder rejected a restored snapshot");
@@ -6580,14 +6580,14 @@ namespace {
         // per TP rank before building the prefix.  Exercise that exact path so
         // the model helper cannot accidentally launch through the metadata-only
         // root tensor or return a single-rank prefix.
-        fastllm::DeepSeekV4HistoryLayerCache replicatedSnapshot(source);
+        weaveinfer::DeepSeekV4HistoryLayerCache replicatedSnapshot(source);
         replicatedSnapshot.windowKV.lockInCPU = false;
         replicatedSnapshot.windowKV.ToDevice(
-            fastllm::DataDevice::CUDA, {0}, true);
+            weaveinfer::DataDevice::CUDA, {0}, true);
         PrepareMultiCudaReplicatedData(
             replicatedSnapshot.windowKV, {0, 1}, true);
-        fastllm::Data replicatedPrefix;
-        Expect(fastllm::DeepSeekV4BuildWindowKVPrefixForTest(
+        weaveinfer::Data replicatedPrefix;
+        Expect(weaveinfer::DeepSeekV4BuildWindowKVPrefixForTest(
                    replicatedSnapshot.windowKV, 1, dim, logicalTokens,
                    logicalTokens, replicatedPrefix) == logicalTokens,
                "DeepSeek-V4 replicated prefix builder rejected a restored snapshot");
@@ -6612,14 +6612,14 @@ namespace {
         constexpr int suffixTokens = 137;
         std::vector<float> modelWindowValues = MakeRegressionValues(
             modelWindow * modelHeadDim, 0.41f, 0.07f);
-        fastllm::DeepSeekV4HistoryLayerCache modelSource;
-        fastllm::Data modelWindowInitial = MakeCudaTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::DeepSeekV4HistoryLayerCache modelSource;
+        weaveinfer::Data modelWindowInitial = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32,
             {1, modelWindow, modelHeadDim}, modelWindowValues);
-        modelSource.windowKV.dataType = fastllm::DataType::FLOAT32;
+        modelSource.windowKV.dataType = weaveinfer::DataType::FLOAT32;
         modelSource.windowKV.UpdateUnitSize();
         modelSource.windowKV.Resize({1, modelWindow, modelHeadDim});
-        modelSource.windowKV.dataDevice = fastllm::DataDevice::CUDA;
+        modelSource.windowKV.dataDevice = weaveinfer::DataDevice::CUDA;
         modelSource.windowKV.dataDeviceIds = {0};
         FastllmCudaSetDevice(0);
         modelSource.windowKV.Allocate(false);
@@ -6627,25 +6627,25 @@ namespace {
             modelSource.windowKV.cudaData, modelWindowInitial.cudaData,
             modelWindowInitial.GetBytes());
         PrepareMultiCudaReplicatedData(modelSource.windowKV, {0, 1}, true);
-        fastllm::DeepSeekV4HistoryLayerCache modelSnapshot(modelSource);
+        weaveinfer::DeepSeekV4HistoryLayerCache modelSnapshot(modelSource);
         modelSnapshot.windowKV.lockInCPU = false;
         modelSnapshot.windowKV.ToDevice(
-            fastllm::DataDevice::CUDA, {0}, true);
+            weaveinfer::DataDevice::CUDA, {0}, true);
         PrepareMultiCudaReplicatedData(
             modelSnapshot.windowKV, {0, 1}, true);
 
-        fastllm::Data modelPrefix;
-        Expect(fastllm::DeepSeekV4BuildWindowKVPrefixForTest(
+        weaveinfer::Data modelPrefix;
+        Expect(weaveinfer::DeepSeekV4BuildWindowKVPrefixForTest(
                    modelSnapshot.windowKV, 1, modelHeadDim, 256,
                    modelWindow, modelPrefix) == modelWindow,
                "DeepSeek-V4 model-shape prefix builder rejected the restored window");
         std::vector<float> suffixValues = MakeRegressionValues(
             suffixTokens * modelHeadDim, 0.83f, 0.11f);
-        fastllm::Data suffix = MakeCudaTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data suffix = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32,
             {1, suffixTokens, modelHeadDim}, suffixValues);
         PrepareMultiCudaReplicatedData(suffix, {0, 1}, true);
-        fastllm::DeepSeekV4UpdateWindowKVCacheForTest(
+        weaveinfer::DeepSeekV4UpdateWindowKVCacheForTest(
             suffix, 1, modelHeadDim, 256, modelWindow,
             modelSnapshot.windowKV);
 
@@ -6686,8 +6686,8 @@ namespace {
         // regression on every TP rank.
         for (int device = 0; device < std::min(2, FastllmCudaGetDeviceCount()); device++) {
             FastllmCudaSetDevice(device);
-            fastllm::Data chunkKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {1, 28, 1, headDim},
+            weaveinfer::Data chunkKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {1, 28, 1, headDim},
                 MakeRegressionValues(28 * headDim, 0.37f + device, 0.61f));
             Expect(FastllmCudaDeepSeekV4RotaryQuant(
                        chunkKV, ropeDim, 160000.0f, 256,
@@ -6699,17 +6699,17 @@ namespace {
         FastllmCudaSetDevice(0);
 
         if (FastllmCudaGetDeviceCount() >= 2) {
-            fastllm::Data chunkKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {1, 28, 1, headDim},
+            weaveinfer::Data chunkKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {1, 28, 1, headDim},
                 MakeRegressionValues(28 * headDim, 0.83f, 0.61f));
             {
                 ScopedFirstDevice device("multicuda:0,1");
-                bool previousAsync = fastllm::MultiCudaSetPersistentAsyncDispatch(true);
-                fastllm::DeepSeekV4RotaryQuant(
+                bool previousAsync = weaveinfer::MultiCudaSetPersistentAsyncDispatch(true);
+                weaveinfer::DeepSeekV4RotaryQuant(
                     chunkKV, ropeDim, 10000.0f, 256,
                     65536, 16.0f, 32, 1,
                     headDim - ropeDim, 64, 1);
-                fastllm::MultiCudaSetPersistentAsyncDispatch(previousAsync);
+                weaveinfer::MultiCudaSetPersistentAsyncDispatch(previousAsync);
             }
             Expect(chunkKV.IsTensorParallelReplicated() &&
                        chunkKV.multiDeviceData &&
@@ -6740,12 +6740,12 @@ namespace {
             cacheValues[i] = -0.4f + 0.03f * std::sin((i + 1) * 0.007f);
         }
 
-        fastllm::Data decodeMeta = MakeIntTensor({2}, {position, 123});
-        decodeMeta.ToDevice(fastllm::DataDevice::CUDA);
+        weaveinfer::Data decodeMeta = MakeIntTensor({2}, {position, 123});
+        decodeMeta.ToDevice(weaveinfer::DataDevice::CUDA);
         const int32_t *decodeMetaPtr =
             reinterpret_cast<const int32_t*>(decodeMeta.cudaData);
-        fastllm::Data kvNormWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {headDim}, weightValues);
+        weaveinfer::Data kvNormWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {headDim}, weightValues);
 
         // CUDA graphs keep the decode position in a stable device-side metadata
         // buffer.  Its dynamic-position kernels must remain bit-identical to
@@ -6757,11 +6757,11 @@ namespace {
             constexpr int localHeads = 8;
             const std::vector<float> draftQValues = MakeRegressionValues(
                 draftTokens * localHeads * headDim, 0.73f, 0.41f);
-            fastllm::Data staticQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data staticQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, draftTokens, localHeads, headDim}, draftQValues);
-            fastllm::Data dynamicQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data dynamicQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, draftTokens, localHeads, headDim}, draftQValues);
             Expect(FastllmCudaDeepSeekV4ScaleQRotary(
                        staticQ, ropeDim, 160000.0f, position,
@@ -6777,11 +6777,11 @@ namespace {
 
             const std::vector<float> draftKVValues = MakeRegressionValues(
                 draftTokens * headDim, 1.17f, 0.37f);
-            fastllm::Data staticKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data staticKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, draftTokens, 1, headDim}, draftKVValues);
-            fastllm::Data dynamicKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data dynamicKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, draftTokens, 1, headDim}, draftKVValues);
             Expect(FastllmCudaDeepSeekV4RotaryQuant(
                        staticKV, ropeDim, 160000.0f, position,
@@ -6801,16 +6801,16 @@ namespace {
                 (windowSize + draftTokens) * headDim, 0.97f, 0.43f);
             const std::vector<float> attentionSinkValues =
                 MakeRegressionValues(localHeads, 1.23f, 0.17f);
-            fastllm::Data attentionQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data attentionQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, draftTokens, localHeads, headDim}, attentionQValues);
-            fastllm::Data attentionKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data attentionKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, windowSize + draftTokens, headDim}, attentionKVValues);
-            fastllm::Data attentionSink = MakeCudaTensor(
-                fastllm::DataType::FLOAT32, {localHeads},
+            weaveinfer::Data attentionSink = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32, {localHeads},
                 attentionSinkValues);
-            fastllm::Data staticAttention, dynamicAttention;
+            weaveinfer::Data staticAttention, dynamicAttention;
             Expect(FastllmCudaDeepSeekV4SparseAttentionPrefill(
                        attentionQ, attentionKV, attentionSink,
                        windowSize, position, 0, ropeDim, 160000.0f,
@@ -6830,12 +6830,12 @@ namespace {
                             "DeepSeek-V4 dynamic draft sparse attention");
         }
 
-        fastllm::Data referenceQ = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, heads, headDim}, qValues);
-        fastllm::Data referenceKVInput = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
-        fastllm::Data referenceKV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, 1, headDim},
+        weaveinfer::Data referenceQ = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, heads, headDim}, qValues);
+        weaveinfer::Data referenceKVInput = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
+        weaveinfer::Data referenceKV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim},
             std::vector<float>(headDim, 0.0f));
         Expect(FastllmCudaRMSNorm(referenceKVInput, kvNormWeight, referenceKV, eps),
                "built-in RMSNorm rejected fused QKV reference input");
@@ -6848,18 +6848,18 @@ namespace {
                    4096, 4.0f, 32, 1, headDim - ropeDim, 64, 1),
                "built-in KV rotary rejected fused QKV reference input");
         referenceKV.Reshape({1, 1, headDim});
-        fastllm::Data referenceCache = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, windowSize, headDim}, cacheValues);
+        weaveinfer::Data referenceCache = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, windowSize, headDim}, cacheValues);
         Expect(FastllmCudaDeepSeekV4UpdateWindowKVCacheGraph(
                    referenceKV, decodeMetaPtr, windowSize, referenceCache),
                "built-in cache update rejected fused QKV reference input");
 
-        fastllm::Data actualQ = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, heads, headDim}, qValues);
-        fastllm::Data actualKV = MakeCudaTensor(
-            fastllm::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
-        fastllm::Data actualCache = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, windowSize, headDim}, cacheValues);
+        weaveinfer::Data actualQ = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, heads, headDim}, qValues);
+        weaveinfer::Data actualKV = MakeCudaTensor(
+            weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
+        weaveinfer::Data actualCache = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, windowSize, headDim}, cacheValues);
         Expect(FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
                    actualQ, actualKV, kvNormWeight, decodeMetaPtr,
                    ropeDim, 160000.0f, 4096, 4.0f, 32, 1, eps,
@@ -6880,13 +6880,13 @@ namespace {
             constexpr int localHeads = 8;
             std::vector<float> localQValues =
                 MakeRegressionValues(localHeads * headDim, 0.91f, 0.58f);
-            fastllm::Data localReferenceQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data localReferenceQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, 1, localHeads, headDim}, localQValues);
-            fastllm::Data localReferenceKVInput = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
-            fastllm::Data localReferenceKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {1, 1, 1, headDim},
+            weaveinfer::Data localReferenceKVInput = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
+            weaveinfer::Data localReferenceKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim},
                 std::vector<float>(headDim, 0.0f));
             Expect(FastllmCudaRMSNorm(
                        localReferenceKVInput, kvNormWeight,
@@ -6901,21 +6901,21 @@ namespace {
                        4096, 4.0f, 32, 1, headDim - ropeDim, 64, 1),
                    "built-in KV rotary rejected TP8 fused QKV reference input");
             localReferenceKV.Reshape({1, 1, headDim});
-            fastllm::Data localReferenceCache = MakeCudaTensor(
-                fastllm::DataType::FLOAT32,
+            weaveinfer::Data localReferenceCache = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32,
                 {1, windowSize, headDim}, cacheValues);
             Expect(FastllmCudaDeepSeekV4UpdateWindowKVCacheGraph(
                        localReferenceKV, decodeMetaPtr,
                        windowSize, localReferenceCache),
                    "built-in cache update rejected TP8 fused QKV reference input");
 
-            fastllm::Data localActualQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data localActualQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, 1, localHeads, headDim}, localQValues);
-            fastllm::Data localActualKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
-            fastllm::Data localActualCache = MakeCudaTensor(
-                fastllm::DataType::FLOAT32,
+            weaveinfer::Data localActualKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16, {1, 1, 1, headDim}, kvValues);
+            weaveinfer::Data localActualCache = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32,
                 {1, windowSize, headDim}, cacheValues);
             Expect(FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
                        localActualQ, localActualKV, kvNormWeight, decodeMetaPtr,
@@ -6947,14 +6947,14 @@ namespace {
             std::vector<float> targetKVValues = MakeRegressionValues(
                 targetTokens * headDim, 1.41f, 0.69f);
 
-            fastllm::Data targetReferenceQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data targetReferenceQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, targetTokens, localHeads, headDim}, targetQValues);
-            fastllm::Data targetReferenceKVInput = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data targetReferenceKVInput = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, targetTokens, 1, headDim}, targetKVValues);
-            fastllm::Data targetReferenceKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data targetReferenceKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, targetTokens, 1, headDim},
                 std::vector<float>(targetTokens * headDim, 0.0f));
             Expect(FastllmCudaRMSNorm(
@@ -6970,22 +6970,22 @@ namespace {
                        4096, 4.0f, 32, 1, headDim - ropeDim, 64, 1),
                    "built-in KV rotary rejected DSpark target QKV input");
             targetReferenceKV.Reshape({1, targetTokens, headDim});
-            fastllm::Data targetReferenceCache = MakeCudaTensor(
-                fastllm::DataType::FLOAT32,
+            weaveinfer::Data targetReferenceCache = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32,
                 {1, windowSize, headDim}, cacheValues);
             Expect(FastllmCudaDeepSeekV4UpdateWindowKVCacheGraph(
                        targetReferenceKV, decodeMetaPtr,
                        windowSize, targetReferenceCache),
                    "built-in cache update rejected DSpark target QKV input");
 
-            fastllm::Data targetActualQ = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data targetActualQ = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, targetTokens, localHeads, headDim}, targetQValues);
-            fastllm::Data targetActualKV = MakeCudaTensor(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data targetActualKV = MakeCudaTensor(
+                weaveinfer::DataType::BFLOAT16,
                 {1, targetTokens, 1, headDim}, targetKVValues);
-            fastllm::Data targetActualCache = MakeCudaTensor(
-                fastllm::DataType::FLOAT32,
+            weaveinfer::Data targetActualCache = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT32,
                 {1, windowSize, headDim}, cacheValues);
             Expect(FastllmCudaDeepSeekV4FusedQKVRopeCacheGraph(
                        targetActualQ, targetActualKV, kvNormWeight,
@@ -7156,19 +7156,19 @@ namespace {
         std::vector<float> initialCacheValues = MakeRegressionValues(rows * 4, 0.2f, 0.35f);
         std::vector<float> weightValues = MakeRegressionValues(channels * 4, 0.7f, 0.25f);
         std::vector<float> biasValues = MakeRegressionValues(channels, 1.1f, 0.08f);
-        fastllm::Data weight = MakeCudaTensor(fastllm::DataType::FLOAT32,
+        weaveinfer::Data weight = MakeCudaTensor(weaveinfer::DataType::FLOAT32,
                                               {channels, 4}, weightValues);
-        fastllm::Data bias = MakeCudaTensor(fastllm::DataType::FLOAT32,
+        weaveinfer::Data bias = MakeCudaTensor(weaveinfer::DataType::FLOAT32,
                                             {channels}, biasValues);
 
         for (int tokenCount = 1; tokenCount <= 6; tokenCount++) {
             std::vector<float> tokenValues =
                 MakeRegressionValues(rows * tokenCount, 1.7f + tokenCount, 0.4f);
-            fastllm::Data allTokens = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data allTokens = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                      {batch, channels, tokenCount}, tokenValues);
-            fastllm::Data sequentialCache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data sequentialCache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                            {batch, channels, 4}, initialCacheValues);
-            fastllm::Data multiCache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data multiCache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                       {batch, channels, 4}, initialCacheValues);
 
             std::vector<std::vector<float> > expectedOutputs(tokenCount);
@@ -7178,9 +7178,9 @@ namespace {
                 for (int row = 0; row < rows; row++) {
                     singleTokenValues[row] = tokenValues[(size_t) row * tokenCount + token];
                 }
-                fastllm::Data singleToken = MakeCudaTensor(fastllm::DataType::FLOAT16,
+                weaveinfer::Data singleToken = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                            {batch, channels, 1}, singleTokenValues);
-                fastllm::Data singleOutput;
+                weaveinfer::Data singleOutput;
                 Expect(FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16(
                            sequentialCache, singleToken, weight, bias, singleOutput),
                        "single-token conv reference rejected N=" + std::to_string(tokenCount) +
@@ -7189,17 +7189,17 @@ namespace {
                 expectedCaches[token] = ToFloatVector(sequentialCache);
             }
 
-            std::vector<fastllm::Data> snapshots(tokenCount);
-            std::vector<fastllm::Data*> snapshotPtrs(tokenCount);
+            std::vector<weaveinfer::Data> snapshots(tokenCount);
+            std::vector<weaveinfer::Data*> snapshotPtrs(tokenCount);
             for (int token = 0; token < tokenCount; token++) {
                 snapshotPtrs[token] = &snapshots[token];
             }
-            fastllm::Data multiOutput;
+            weaveinfer::Data multiOutput;
             Expect(FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        multiCache, allTokens, weight, bias, multiOutput,
                        snapshotPtrs.data(), tokenCount),
                    "multi-token conv rejected N=" + std::to_string(tokenCount));
-            ExpectCudaTensorMeta(multiOutput, fastllm::DataType::FLOAT16,
+            ExpectCudaTensorMeta(multiOutput, weaveinfer::DataType::FLOAT16,
                                  {batch, channels, tokenCount},
                                  "multi-token conv output metadata");
 
@@ -7212,7 +7212,7 @@ namespace {
                                 1e-3f, 1e-3f, "multi-token conv output" + suffix);
                 ExpectFloatNear(expectedCaches[token], ToFloatVector(snapshots[token]),
                                 1e-3f, 1e-3f, "multi-token conv snapshot" + suffix);
-                ExpectCudaTensorMeta(snapshots[token], fastllm::DataType::FLOAT16,
+                ExpectCudaTensorMeta(snapshots[token], weaveinfer::DataType::FLOAT16,
                                      {batch, channels, 4},
                                      "multi-token conv snapshot metadata" + suffix);
             }
@@ -7220,14 +7220,14 @@ namespace {
                             1e-3f, 1e-3f,
                             "multi-token conv final cache N=" + std::to_string(tokenCount));
             if (tokenCount == 6) {
-                fastllm::Data partialCache = MakeCudaTensor(
-                    fastllm::DataType::FLOAT16, {batch, channels, 4}, initialCacheValues);
-                std::vector<fastllm::Data> partialSnapshots(5);
-                std::vector<fastllm::Data*> partialSnapshotPtrs(5);
+                weaveinfer::Data partialCache = MakeCudaTensor(
+                    weaveinfer::DataType::FLOAT16, {batch, channels, 4}, initialCacheValues);
+                std::vector<weaveinfer::Data> partialSnapshots(5);
+                std::vector<weaveinfer::Data*> partialSnapshotPtrs(5);
                 for (int token = 0; token < 5; token++) {
                     partialSnapshotPtrs[token] = &partialSnapshots[token];
                 }
-                fastllm::Data partialOutput;
+                weaveinfer::Data partialOutput;
                 Expect(FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                            partialCache, allTokens, weight, bias, partialOutput,
                            partialSnapshotPtrs.data(), 5),
@@ -7249,38 +7249,38 @@ namespace {
 
         const int tokenCount = 2;
         std::vector<float> tokenValues = MakeRegressionValues(rows * tokenCount, 3.4f, 0.4f);
-        fastllm::Data allTokens = MakeCudaTensor(fastllm::DataType::FLOAT16,
+        weaveinfer::Data allTokens = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, tokenCount}, tokenValues);
         {
-            fastllm::Data cache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data cache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, 4}, initialCacheValues);
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        cache, allTokens, weight, bias, output, nullptr, 0),
                    "multi-token conv should accept nullptr snapshots when count is zero");
         }
         {
-            fastllm::Data cache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data cache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, 4}, initialCacheValues);
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        cache, allTokens, weight, bias, output, nullptr, 1),
                    "multi-token conv accepted nullptr snapshots with a positive count");
         }
         {
-            fastllm::Data badCache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data badCache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                     {batch, channels * 4}, initialCacheValues);
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        badCache, allTokens, weight, bias, output, nullptr, 0),
                    "multi-token conv accepted a rank-2 cache");
         }
         {
-            fastllm::Data cache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data cache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, 4}, initialCacheValues);
-            fastllm::Data badTokens = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data badTokens = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                      {batch, channels * tokenCount}, tokenValues);
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        cache, badTokens, weight, bias, output, nullptr, 0),
                    "multi-token conv accepted rank-2 new tokens");
@@ -7288,40 +7288,40 @@ namespace {
         {
             // Keep valid backing buffers so this case specifically exercises
             // the zero-channel/grid guard rather than failing on null data.
-            fastllm::Data emptyCache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data emptyCache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                       {batch, channels, 4}, initialCacheValues);
-            fastllm::Data emptyTokens(allTokens);
-            fastllm::Data emptyWeight(weight);
-            fastllm::Data emptyBias(bias);
+            weaveinfer::Data emptyTokens(allTokens);
+            weaveinfer::Data emptyWeight(weight);
+            weaveinfer::Data emptyBias(bias);
             emptyCache.Resize({batch, 0, 4});
             emptyTokens.Resize({batch, 0, 1});
             emptyWeight.Resize({0, 4});
             emptyBias.Resize({0});
-            fastllm::Data output = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {batch, channels, 1},
+            weaveinfer::Data output = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {batch, channels, 1},
                 MakeRegressionValues(rows, 6.1f, 0.1f));
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        emptyCache, emptyTokens, emptyWeight, emptyBias, output, nullptr, 0),
                    "multi-token conv accepted zero channels");
         }
         {
-            fastllm::Data cache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data cache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, 4}, initialCacheValues);
-            fastllm::Data snapshots[3];
-            fastllm::Data *snapshotPtrs[3] = {&snapshots[0], &snapshots[1], &snapshots[2]};
-            fastllm::Data output;
+            weaveinfer::Data snapshots[3];
+            weaveinfer::Data *snapshotPtrs[3] = {&snapshots[0], &snapshots[1], &snapshots[2]};
+            weaveinfer::Data output;
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        cache, allTokens, weight, bias, output, snapshotPtrs, 3),
                        "multi-token conv accepted a snapshot count larger than N");
         }
         {
             const int tooManyTokens = 7;
-            fastllm::Data cache = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data cache = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {batch, channels, 4}, initialCacheValues);
-            fastllm::Data tokens = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {batch, channels, tooManyTokens},
+            weaveinfer::Data tokens = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {batch, channels, tooManyTokens},
                 MakeRegressionValues(rows * tooManyTokens, 6.7f, 0.4f));
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                        cache, tokens, weight, bias, output, nullptr, 0),
                    "multi-token conv accepted N=7");
@@ -7338,21 +7338,21 @@ namespace {
         const int batch = 1;
         const int channels = 2;
         FastllmCudaSetDevice(0);
-        fastllm::Data cache = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, channels, 4},
+        weaveinfer::Data cache = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, channels, 4},
             MakeRegressionValues(batch * channels * 4, 7.3f, 0.2f));
-        fastllm::Data weight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {channels, 4},
+        weaveinfer::Data weight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {channels, 4},
             MakeRegressionValues(channels * 4, 7.7f, 0.1f));
-        fastllm::Data bias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {channels},
+        weaveinfer::Data bias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {channels},
             MakeRegressionValues(channels, 8.1f, 0.05f));
 
         FastllmCudaSetDevice(1);
-        fastllm::Data remoteTokens = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, channels, 2},
+        weaveinfer::Data remoteTokens = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, channels, 2},
             MakeRegressionValues(batch * channels * 2, 8.5f, 0.2f));
-        fastllm::Data remoteView;
+        weaveinfer::Data remoteView;
         remoteView.FakeFrom(remoteTokens, 0);
         remoteView.dims = remoteTokens.dims;
         remoteView.strides = remoteTokens.strides;
@@ -7360,7 +7360,7 @@ namespace {
                "cross-device fake view unexpectedly inherited device IDs");
 
         FastllmCudaSetDevice(0);
-        fastllm::Data output;
+        weaveinfer::Data output;
         Expect(!FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
                    cache, remoteView, weight, bias, output, nullptr, 0),
                "multi-token conv accepted a CUDA view owned by another device");
@@ -7372,23 +7372,23 @@ namespace {
         // A legal view may omit metadata. Its actual pointer device must still
         // control where a reusable destination is migrated and allocated.
         FastllmCudaSetDevice(1);
-        fastllm::Data localCache = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, channels, 4},
+        weaveinfer::Data localCache = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, channels, 4},
             MakeRegressionValues(batch * channels * 4, 8.9f, 0.2f));
-        fastllm::Data localTokens = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, channels, 2},
+        weaveinfer::Data localTokens = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, channels, 2},
             MakeRegressionValues(batch * channels * 2, 9.3f, 0.2f));
-        fastllm::Data localWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {channels, 4},
+        weaveinfer::Data localWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {channels, 4},
             MakeRegressionValues(channels * 4, 9.7f, 0.1f));
-        fastllm::Data localBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {channels},
+        weaveinfer::Data localBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {channels},
             MakeRegressionValues(channels, 10.1f, 0.05f));
         localCache.dataDeviceIds.clear();
 
         FastllmCudaSetDevice(0);
-        fastllm::Data reusableOutput = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {batch, channels, 2},
+        weaveinfer::Data reusableOutput = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {batch, channels, 2},
             MakeRegressionValues(batch * channels * 2, 10.5f, 0.1f));
         Expect(GetPointerDeviceId(reusableOutput.cudaData) == 0,
                "cross-device output fixture was not allocated on GPU 0");
@@ -7412,8 +7412,8 @@ namespace {
 
         const int originalDevice = FastllmCudaGetDevice();
         FastllmCudaSetDevice(0);
-        fastllm::Data data = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, 3, 8}, MakeRegressionValues(24, 10.9f, 0.2f));
+        weaveinfer::Data data = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, 3, 8}, MakeRegressionValues(24, 10.9f, 0.2f));
         data.Expansion({1, 16, 8});
         const size_t bytes = data.GetBytes();
         Expect(bytes == data.expansionBytes && bytes > 24 * sizeof(float),
@@ -7430,7 +7430,7 @@ namespace {
             auto it = data.multiDeviceDatas.find(device);
             Expect(it != data.multiDeviceDatas.end() && it->second != nullptr,
                    "expanded tensor is missing a device replica");
-            fastllm::Data *local = it->second;
+            weaveinfer::Data *local = it->second;
             Expect(local->dims == data.dims && local->strides == data.strides &&
                        local->expansionDims == data.expansionDims &&
                        local->expansionBytes >= bytes,
@@ -7447,8 +7447,8 @@ namespace {
 
 #ifndef USE_ROCM
     void RunMultiCudaDeepSeekV4AttentionSplitUnitRegression() {
-        fastllm::Data weight(
-            fastllm::DataType::FP8_E4M3_BLOCK_128, {64 * 512, 1024});
+        weaveinfer::Data weight(
+            weaveinfer::DataType::FP8_E4M3_BLOCK_128, {64 * 512, 1024});
         weight.name = "layers.0.attn.wq_b.weight";
         weight.tpSplitUnit = 8 * 512;
         std::vector<int> devices = {0, 1};
@@ -7467,7 +7467,7 @@ namespace {
             }
         }
 
-        fastllm::Data woA(fastllm::DataType::BFLOAT16, {8 * 1024, 4096});
+        weaveinfer::Data woA(weaveinfer::DataType::BFLOAT16, {8 * 1024, 4096});
         woA.name = "layers.0.attn.wo_a.weight";
         woA.tpSplitUnit = 1024;
         DivisionScheme woAScheme =
@@ -7476,7 +7476,7 @@ namespace {
                    woAScheme[1] == DivisionScheme::mapped_type({{4 * 1024, 8 * 1024}}),
                "DeepSeek-V4 wo_a split did not follow attention output groups");
 
-        fastllm::Data woB(fastllm::DataType::BFLOAT16, {6144, 8 * 1024});
+        weaveinfer::Data woB(weaveinfer::DataType::BFLOAT16, {6144, 8 * 1024});
         woB.name = "layers.0.attn.wo_b.weight";
         woB.tpSplitUnit = 1024;
         DivisionScheme woBScheme =
@@ -7499,7 +7499,7 @@ namespace {
 
         const int originalDevice = FastllmCudaGetDevice();
         FastllmCudaSetDevice(0);
-        fastllm::Data weight(fastllm::DataType::INT4_GROUP, {rows, columns});
+        weaveinfer::Data weight(weaveinfer::DataType::INT4_GROUP, {rows, columns});
         weight.name = "regression.int4_group_column_split.weight";
         weight.group = globalGroup;
         weight.groupCnt = groupCnt;
@@ -7516,9 +7516,9 @@ namespace {
                 weight.zeros[index] = row * globalGroup + group + 1;
             }
         }
-        weight.ToDevice(fastllm::DataDevice::CUDA, {0});
+        weight.ToDevice(weaveinfer::DataDevice::CUDA, {0});
 
-        fastllm::Data bias;
+        weaveinfer::Data bias;
         std::vector<int> devices = {0};
         DivisionScheme scheme;
         scheme[0] = {{splitBegin, splitEnd}};
@@ -7528,7 +7528,7 @@ namespace {
         auto localIt = weight.multiDeviceDatas.find(0);
         Expect(localIt != weight.multiDeviceDatas.end() && localIt->second != nullptr,
                "INT4_GROUP column split did not create the local tensor");
-        fastllm::Data *local = localIt->second;
+        weaveinfer::Data *local = localIt->second;
         Expect(local->dims == std::vector<int>({rows, localColumns}),
                "INT4_GROUP column split produced the wrong local shape");
         Expect(local->group == localGroup && local->groupCnt == groupCnt,
@@ -7578,16 +7578,16 @@ namespace {
             return false;
         }
 
-        fastllm::Data weight(fastllm::DataType::BFLOAT16, {rows, columns});
+        weaveinfer::Data weight(weaveinfer::DataType::BFLOAT16, {rows, columns});
         weight.name = "regression.large_lm_head.weight";
-        weight.dataDevice = fastllm::DataDevice::CUDA;
+        weight.dataDevice = weaveinfer::DataDevice::CUDA;
         weight.dataDeviceIds = {0};
         weight.cudaData = managed;
         // SplitMultiCudaWeight consumes and releases the root CUDA storage.
         // Treat the managed allocation as owned so its normal cleanup path is
         // exercised without reserving the full logical tensor physically.
         weight.cudaDataBorrowed = false;
-        fastllm::Data bias;
+        weaveinfer::Data bias;
         std::vector<int> devices = {0};
         DivisionScheme scheme;
         scheme[0] = {{0, 1}, {lateRow, lateRow + 1}};
@@ -7604,7 +7604,7 @@ namespace {
         auto localIt = weight.multiDeviceDatas.find(0);
         Expect(localIt != weight.multiDeviceDatas.end() && localIt->second != nullptr,
                "large-weight split did not create the local tensor");
-        fastllm::Data *local = localIt->second;
+        weaveinfer::Data *local = localIt->second;
         Expect(local->dims == std::vector<int>({2, columns}),
                "large-weight split produced the wrong local shape");
         std::vector<uint8_t> actual(2 * rowBytes);
@@ -7639,11 +7639,11 @@ namespace {
         }
         std::vector<float> initialStateValues =
             MakeRegressionValues(numVHeads * headVDim * headKDim, 0.9f, 0.025f);
-        fastllm::Data normWeight = MakeCudaTensor(fastllm::DataType::FLOAT32,
+        weaveinfer::Data normWeight = MakeCudaTensor(weaveinfer::DataType::FLOAT32,
                                                   {headKDim}, normValues);
-        fastllm::Data aLog = MakeCudaTensor(fastllm::DataType::FLOAT32,
+        weaveinfer::Data aLog = MakeCudaTensor(weaveinfer::DataType::FLOAT32,
                                             {numVHeads}, {-0.7f, -0.55f});
-        fastllm::Data dtBias = MakeCudaTensor(fastllm::DataType::FLOAT32,
+        weaveinfer::Data dtBias = MakeCudaTensor(weaveinfer::DataType::FLOAT32,
                                               {numVHeads}, {0.15f, -0.08f});
 
         for (int tokenCount = 2; tokenCount <= 6; tokenCount++) {
@@ -7659,14 +7659,14 @@ namespace {
                 }
             }
 
-            fastllm::Data convSequence = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data convSequence = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                         {1, tokenCount, qkvDim}, convValues);
-            fastllm::Data baSequence = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data baSequence = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                       {1, tokenCount, numVHeads * 2}, baValues);
-            fastllm::Data sequentialState = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data sequentialState = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                            {1, numVHeads, headKDim, headVDim},
                                                            initialStateValues);
-            fastllm::Data sequenceState = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data sequenceState = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                          {1, numVHeads, headKDim, headVDim},
                                                          initialStateValues);
             sequentialState.isLinearAttentionTransposed = true;
@@ -7683,11 +7683,11 @@ namespace {
                 std::copy(baValues.begin() + (size_t) token * numVHeads * 2,
                           baValues.begin() + (size_t) (token + 1) * numVHeads * 2,
                           singleBa.begin());
-                fastllm::Data convToken = MakeCudaTensor(fastllm::DataType::FLOAT16,
+                weaveinfer::Data convToken = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                          {1, 1, qkvDim}, singleConv);
-                fastllm::Data baToken = MakeCudaTensor(fastllm::DataType::FLOAT16,
+                weaveinfer::Data baToken = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                        {1, 1, numVHeads * 2}, singleBa);
-                fastllm::Data singleOutput;
+                weaveinfer::Data singleOutput;
                 Expect(FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
                            convToken, baToken, normWeight, aLog, dtBias,
                            sequentialState, singleOutput,
@@ -7699,33 +7699,33 @@ namespace {
             }
 
             int snapshotCount = std::min(tokenCount, 5);
-            std::vector<fastllm::Data> snapshots(snapshotCount);
-            std::vector<fastllm::Data*> snapshotPtrs(snapshotCount);
+            std::vector<weaveinfer::Data> snapshots(snapshotCount);
+            std::vector<weaveinfer::Data*> snapshotPtrs(snapshotCount);
             for (int token = 0; token < snapshotCount; token++) {
                 snapshotPtrs[token] = &snapshots[token];
             }
-            fastllm::Data sequenceOutput;
+            weaveinfer::Data sequenceOutput;
             Expect(FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
                        convSequence, baSequence, normWeight, aLog, dtBias,
                        sequenceState, sequenceOutput, snapshotPtrs.data(), snapshotCount,
                        numKHeads, numVHeads, headKDim, headVDim, eps, qScale),
                    "recurrent snapshot sequence rejected N=" + std::to_string(tokenCount));
-            ExpectCudaTensorMeta(sequenceOutput, fastllm::DataType::FLOAT16,
+            ExpectCudaTensorMeta(sequenceOutput, weaveinfer::DataType::FLOAT16,
                                  {1, tokenCount, numVHeads, headVDim},
                                  "recurrent sequence output metadata");
 
-            fastllm::Data noSnapshotState = MakeCudaTensor(
-                fastllm::DataType::FLOAT16,
+            weaveinfer::Data noSnapshotState = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16,
                 {1, numVHeads, headKDim, headVDim}, initialStateValues);
             noSnapshotState.isLinearAttentionTransposed = true;
-            fastllm::Data noSnapshotOutput;
+            weaveinfer::Data noSnapshotOutput;
             Expect(FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16(
                        convSequence, baSequence, normWeight, aLog, dtBias,
                        noSnapshotState, noSnapshotOutput,
                        numKHeads, numVHeads, headKDim, headVDim, eps, qScale),
                    "recurrent no-snapshot sequence rejected N=" +
                    std::to_string(tokenCount));
-            ExpectCudaTensorMeta(noSnapshotOutput, fastllm::DataType::FLOAT16,
+            ExpectCudaTensorMeta(noSnapshotOutput, weaveinfer::DataType::FLOAT16,
                                  {1, tokenCount, numVHeads, headVDim},
                                  "recurrent no-snapshot output metadata");
             ExpectFloatNear(ToFloatVector(sequenceOutput), ToFloatVector(noSnapshotOutput),
@@ -7750,7 +7750,7 @@ namespace {
                                     2e-3f, 2e-3f, "recurrent state snapshot" + suffix);
                     Expect(snapshots[token].isLinearAttentionTransposed,
                            "recurrent snapshot lost transposed layout marker" + suffix);
-                    ExpectCudaTensorMeta(snapshots[token], fastllm::DataType::FLOAT16,
+                    ExpectCudaTensorMeta(snapshots[token], weaveinfer::DataType::FLOAT16,
                                          {1, numVHeads, headKDim, headVDim},
                                          "recurrent snapshot metadata" + suffix);
                 }
@@ -7759,16 +7759,16 @@ namespace {
                             2e-3f, 2e-3f,
                             "recurrent final state N=" + std::to_string(tokenCount));
             if (tokenCount == 6) {
-                fastllm::Data rejectedState = MakeCudaTensor(
-                    fastllm::DataType::FLOAT16,
+                weaveinfer::Data rejectedState = MakeCudaTensor(
+                    weaveinfer::DataType::FLOAT16,
                     {1, numVHeads, headKDim, headVDim}, initialStateValues);
                 rejectedState.isLinearAttentionTransposed = true;
-                fastllm::Data rejectedSnapshots[6];
-                fastllm::Data *rejectedSnapshotPtrs[6];
+                weaveinfer::Data rejectedSnapshots[6];
+                weaveinfer::Data *rejectedSnapshotPtrs[6];
                 for (int token = 0; token < 6; token++) {
                     rejectedSnapshotPtrs[token] = &rejectedSnapshots[token];
                 }
-                fastllm::Data rejectedOutput;
+                weaveinfer::Data rejectedOutput;
                 Expect(!FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
                            convSequence, baSequence, normWeight, aLog, dtBias,
                            rejectedState, rejectedOutput, rejectedSnapshotPtrs, 6,
@@ -7780,17 +7780,17 @@ namespace {
         std::vector<float> oneConvValues = MakeRegressionValues(qkvDim, 5.2f, 0.12f);
         std::vector<float> oneBaValues = {-4.5f, -4.53f, -0.35f, -0.33f};
         {
-            fastllm::Data conv = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data conv = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                 {1, 1, qkvDim}, oneConvValues);
-            fastllm::Data ba = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data ba = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                               {1, 1, numVHeads * 2}, oneBaValues);
-            fastllm::Data state = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data state = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {1, numVHeads, headKDim, headVDim},
                                                  initialStateValues);
             state.isLinearAttentionTransposed = true;
-            fastllm::Data snapshot;
-            fastllm::Data *snapshotPtr = &snapshot;
-            fastllm::Data output;
+            weaveinfer::Data snapshot;
+            weaveinfer::Data *snapshotPtr = &snapshot;
+            weaveinfer::Data output;
             Expect(!FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
                        conv, ba, normWeight, aLog, dtBias, state, output, &snapshotPtr, 1,
                        numKHeads, numVHeads, headKDim, headVDim, eps, qScale),
@@ -7802,15 +7802,15 @@ namespace {
                 -4.5f, -4.53f, -0.35f, -0.33f,
                 -4.46f, -4.49f, -0.32f, -0.30f
             };
-            fastllm::Data conv = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data conv = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                 {1, 2, qkvDim}, twoConvValues);
-            fastllm::Data ba = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data ba = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                               {1, 2, numVHeads * 2}, twoBaValues);
-            fastllm::Data state = MakeCudaTensor(fastllm::DataType::FLOAT16,
+            weaveinfer::Data state = MakeCudaTensor(weaveinfer::DataType::FLOAT16,
                                                  {1, numVHeads, headKDim, headVDim},
                                                  initialStateValues);
             state.isLinearAttentionTransposed = true;
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
                        conv, ba, normWeight, aLog, dtBias, state, output, nullptr, 2,
                        numKHeads, numVHeads, headKDim, headVDim, eps, qScale),
@@ -7818,18 +7818,18 @@ namespace {
         }
         {
             const int tooManyTokens = 7;
-            fastllm::Data conv = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {1, tooManyTokens, qkvDim},
+            weaveinfer::Data conv = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {1, tooManyTokens, qkvDim},
                 MakeRegressionValues(tooManyTokens * qkvDim, 6.4f, 0.12f));
-            fastllm::Data ba = MakeCudaTensor(
-                fastllm::DataType::FLOAT16,
+            weaveinfer::Data ba = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16,
                 {1, tooManyTokens, numVHeads * 2},
                 MakeRegressionValues(tooManyTokens * numVHeads * 2, 6.9f, 0.08f));
-            fastllm::Data state = MakeCudaTensor(
-                fastllm::DataType::FLOAT16,
+            weaveinfer::Data state = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16,
                 {1, numVHeads, headKDim, headVDim}, initialStateValues);
             state.isLinearAttentionTransposed = true;
-            fastllm::Data output;
+            weaveinfer::Data output;
             Expect(!FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16(
                        conv, ba, normWeight, aLog, dtBias, state, output,
                        numKHeads, numVHeads, headKDim, headVDim, eps, qScale),
@@ -7839,14 +7839,14 @@ namespace {
 #endif
 
     struct PastKeyBatch {
-        std::vector<fastllm::Data> keys;
-        std::vector<fastllm::Data*> keyPtrs;
+        std::vector<weaveinfer::Data> keys;
+        std::vector<weaveinfer::Data*> keyPtrs;
         std::vector<int> seqLens;
         int totalPages = 0;
         int totalSeq = 0;
     };
 
-    PastKeyBatch BuildPastKeysForPagedRegression(int batch, int pageLen, fastllm::PagedCacheManager *manager) {
+    PastKeyBatch BuildPastKeysForPagedRegression(int batch, int pageLen, weaveinfer::PagedCacheManager *manager) {
         PastKeyBatch result;
         result.keys.reserve(batch);
         result.keyPtrs.reserve(batch);
@@ -7854,7 +7854,7 @@ namespace {
 
         for (int b = 0; b < batch; b++) {
             result.keys.emplace_back();
-            fastllm::Data &key = result.keys.back();
+            weaveinfer::Data &key = result.keys.back();
             key.isKVCache = true;
             key.isPagedKVCache = true;
             key.pageLen = pageLen;
@@ -7889,11 +7889,11 @@ namespace {
         return result;
     }
 
-    fastllm::PagedCacheManager* CreateManager(int layerIndex, int pageLen, int maxPages) {
-        fastllm::Data cache = MakeFloatTensor({4, 1, 8}, 0.2f);
-        return fastllm::AllocatePagedCacheManager(
+    weaveinfer::PagedCacheManager* CreateManager(int layerIndex, int pageLen, int maxPages) {
+        weaveinfer::Data cache = MakeFloatTensor({4, 1, 8}, 0.2f);
+        return weaveinfer::AllocatePagedCacheManager(
             layerIndex,
-            fastllm::PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE,
+            weaveinfer::PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE,
             cache,
             pageLen,
             maxPages
@@ -7902,39 +7902,39 @@ namespace {
 
     void RunGenerateAppendPagedCacheBatchParams(const std::string &device, int batch) {
         const int pageLen = 128;
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
         {
-            fastllm::PagedCacheManager *cpuManager = CreateManager(0, pageLen, batch * 4);
-            fastllm::PagedCacheManager *deviceManager = CreateManager(1, pageLen, batch * 4);
+            weaveinfer::PagedCacheManager *cpuManager = CreateManager(0, pageLen, batch * 4);
+            weaveinfer::PagedCacheManager *deviceManager = CreateManager(1, pageLen, batch * 4);
 
             PastKeyBatch cpuPast = BuildPastKeysForPagedRegression(batch, pageLen, cpuManager);
             PastKeyBatch devicePast = BuildPastKeysForPagedRegression(batch, pageLen, deviceManager);
 
-            fastllm::Data cpuInsertIndexs, cpuInsertPositions;
+            weaveinfer::Data cpuInsertIndexs, cpuInsertPositions;
             {
                 ScopedFirstDevice guard("cpu");
-                fastllm::GenerateAppendPagedCacheBatchParams(
+                weaveinfer::GenerateAppendPagedCacheBatchParams(
                     *cpuManager, cpuPast.keyPtrs, batch, cpuInsertIndexs, cpuInsertPositions);
             }
 
-            fastllm::Data deviceInsertIndexs, deviceInsertPositions;
+            weaveinfer::Data deviceInsertIndexs, deviceInsertPositions;
             {
                 ScopedFirstDevice guard(device);
-                fastllm::GenerateAppendPagedCacheBatchParams(
+                weaveinfer::GenerateAppendPagedCacheBatchParams(
                     *deviceManager, devicePast.keyPtrs, batch, deviceInsertIndexs, deviceInsertPositions);
             }
 
             ExpectIntEqual(ToIntVector(cpuInsertIndexs), ToIntVector(deviceInsertIndexs), "insertIndexs");
             ExpectIntEqual(ToIntVector(cpuInsertPositions), ToIntVector(deviceInsertPositions), "insertPositions");
         }
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
     }
 
     void RunGeneratePagedBatchParams(const std::string &device, int batch, bool zeroPages) {
         const int pageLen = 128;
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
         {
-            fastllm::PagedCacheManager *manager = CreateManager(2, pageLen, std::max(batch * 4, 16));
+            weaveinfer::PagedCacheManager *manager = CreateManager(2, pageLen, std::max(batch * 4, 16));
             PastKeyBatch past = zeroPages ? PastKeyBatch() : BuildPastKeysForPagedRegression(batch, pageLen, manager);
             if (zeroPages) {
                 past.keys.reserve(batch);
@@ -7942,7 +7942,7 @@ namespace {
                 past.seqLens.reserve(batch);
                 for (int b = 0; b < batch; b++) {
                     past.keys.emplace_back();
-                    fastllm::Data &key = past.keys.back();
+                    weaveinfer::Data &key = past.keys.back();
                     key.isKVCache = true;
                     key.isPagedKVCache = true;
                     key.pageLen = pageLen;
@@ -7956,19 +7956,19 @@ namespace {
                 past.totalPages = 0;
             }
 
-            fastllm::Data q = MakeFloatTensor({4, past.totalSeq, 8}, 0.3f);
+            weaveinfer::Data q = MakeFloatTensor({4, past.totalSeq, 8}, 0.3f);
 
-            fastllm::Data cpuQSizes, cpuPageSizes, cpuPageIndexs, cpuLastPageLens;
+            weaveinfer::Data cpuQSizes, cpuPageSizes, cpuPageIndexs, cpuLastPageLens;
             {
                 ScopedFirstDevice guard("cpu");
-                fastllm::GeneratePagedBatchParams(
+                weaveinfer::GeneratePagedBatchParams(
                     q, past.keyPtrs, batch, cpuQSizes, cpuPageSizes, cpuPageIndexs, cpuLastPageLens, past.seqLens);
             }
 
-            fastllm::Data deviceQSizes, devicePageSizes, devicePageIndexs, deviceLastPageLens;
+            weaveinfer::Data deviceQSizes, devicePageSizes, devicePageIndexs, deviceLastPageLens;
             {
                 ScopedFirstDevice guard(device);
-                fastllm::GeneratePagedBatchParams(
+                weaveinfer::GeneratePagedBatchParams(
                     q, past.keyPtrs, batch, deviceQSizes, devicePageSizes, devicePageIndexs, deviceLastPageLens, past.seqLens);
             }
 
@@ -7987,7 +7987,7 @@ namespace {
             Expect(devicePageIndexs.dims.empty() || devicePageIndexs.dims[0] >= logicalPages,
                    "device pageIndexs shape is smaller than the logical page count.");
         }
-        fastllm::ClearAllPagedCacheManagers();
+        weaveinfer::ClearAllPagedCacheManagers();
     }
 
     float DecodeFP8E4M3(uint8_t value) {
@@ -8002,7 +8002,7 @@ namespace {
 
     void RunDiskOperatorsRegression() {
         // Exercise multiple decode chunks without creating a 64 MiB fixture.
-        setenv("FASTLLM_DISK_LINEAR_CHUNK_MB", "1", 1);
+        setenv("WEAVEINFER_DISK_LINEAR_CHUNK_MB", "1", 1);
         constexpr int inputDim = 256;
         constexpr int outputDim = 8704;
         constexpr int splitRows = 4352;
@@ -8037,8 +8037,8 @@ namespace {
         std::vector<float> roundedEmbedding(sourceEmbedding.size());
         for (size_t i = 0; i < sourceEmbedding.size(); i++) {
             float value = (float)((int)(i * 11 % 101) - 50) / 19.0f;
-            sourceEmbedding[i] = fastllm::Float32ToBFloat16RNEBits(value);
-            roundedEmbedding[i] = fastllm::BFloat16BitsToFloat32(sourceEmbedding[i]);
+            sourceEmbedding[i] = weaveinfer::Float32ToBFloat16RNEBits(value);
+            roundedEmbedding[i] = weaveinfer::BFloat16BitsToFloat32(sourceEmbedding[i]);
         }
         const uint64_t embeddingOffset = fp8Weights.size();
         {
@@ -8051,7 +8051,7 @@ namespace {
             Expect(output.good(), "failed to write disk operator fixture.");
         }
 
-        fastllm::Data residentWeight(fastllm::DataType::FP8_E4M3,
+        weaveinfer::Data residentWeight(weaveinfer::DataType::FP8_E4M3,
                                      {outputDim, inputDim});
         residentWeight.blockK = blockK;
         residentWeight.blockM = blockM;
@@ -8059,21 +8059,21 @@ namespace {
         residentWeight.Allocate();
         memcpy(residentWeight.cpuData, fp8Weights.data(), fp8Weights.size());
 
-        fastllm::Data diskWeight(fastllm::DataType::FP8_E4M3,
+        weaveinfer::Data diskWeight(weaveinfer::DataType::FP8_E4M3,
                                  {outputDim, inputDim});
         diskWeight.name = "regression.disk.fp8.weight";
         diskWeight.blockK = blockK;
         diskWeight.blockM = blockM;
         diskWeight.scales = scales;
-        diskWeight.weightType = fastllm::WeightType::LINEAR;
+        diskWeight.weightType = weaveinfer::WeightType::LINEAR;
         diskWeight.isDiskWeight = true;
         for (const auto &range : {std::pair<int, int>{0, splitRows},
                                   std::pair<int, int>{splitRows, outputDim}}) {
-            fastllm::DiskWeightPart part;
+            weaveinfer::DiskWeightPart part;
             part.fileName = weightPath.string();
             part.fileOffset = (long long)range.first * inputDim;
             part.bytes = (uint64_t)(range.second - range.first) * inputDim;
-            part.sourceDataType = fastllm::DataType::FP8_E4M3;
+            part.sourceDataType = weaveinfer::DataType::FP8_E4M3;
             part.dims = {range.second - range.first, inputDim};
             diskWeight.diskWeightParts.push_back(part);
         }
@@ -8085,17 +8085,17 @@ namespace {
                     (float)((column * (b + 5) + 13 * b) % 97 - 48) / 37.0f;
             }
         }
-        fastllm::Data input(fastllm::DataType::FLOAT32,
+        weaveinfer::Data input(weaveinfer::DataType::FLOAT32,
                             {batch, inputDim}, inputValues);
-        fastllm::Data bias(fastllm::DataType::FLOAT32, {outputDim}, biasValues);
-        fastllm::Data cpuOutput, diskOutput;
+        weaveinfer::Data bias(weaveinfer::DataType::FLOAT32, {outputDim}, biasValues);
+        weaveinfer::Data cpuOutput, diskOutput;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(input, residentWeight, bias, cpuOutput);
+            weaveinfer::Linear(input, residentWeight, bias, cpuOutput);
         }
         {
             ScopedFirstDevice guard("disk");
-            fastllm::Linear(input, diskWeight, bias, diskOutput);
+            weaveinfer::Linear(input, diskWeight, bias, diskOutput);
         }
         ExpectFloatNear(ToFloatVector(cpuOutput), ToFloatVector(diskOutput),
                         2e-4f, 2e-4f, "disk transient-prefill FP8 linear batch 2");
@@ -8106,8 +8106,8 @@ namespace {
         for (int row = 0; row < outputDim; row++) {
             float sum = biasValues[row];
             for (int column = 0; column < inputDim; column++) {
-                float roundedInput = fastllm::BFloat16BitsToFloat32(
-                    fastllm::Float32ToBFloat16RNEBits(inputValues[column]));
+                float roundedInput = weaveinfer::BFloat16BitsToFloat32(
+                    weaveinfer::Float32ToBFloat16RNEBits(inputValues[column]));
                 float scale = scales[(size_t)(row / blockK) * scaleColumns +
                                      column / blockM];
                 sum += roundedInput *
@@ -8121,16 +8121,16 @@ namespace {
         ExpectFloatNear(manual, cpuValues, 3e-3f, 3e-3f,
                         "ARM/vector FP8 linear numerical reference");
 
-        fastllm::Data singleInput(fastllm::DataType::FLOAT32, {1, inputDim},
+        weaveinfer::Data singleInput(weaveinfer::DataType::FLOAT32, {1, inputDim},
                                   std::vector<float>(inputValues.begin(),
                                                      inputValues.begin() + inputDim));
-        std::vector<fastllm::Data*> mergeWeights = {
+        std::vector<weaveinfer::Data*> mergeWeights = {
             nullptr, nullptr, &diskWeight, &diskWeight
         };
-        std::vector<fastllm::Data*> mergeBiass(mergeWeights.size(), nullptr);
+        std::vector<weaveinfer::Data*> mergeBiass(mergeWeights.size(), nullptr);
         {
             ScopedFirstDevice guard("disk");
-            Expect(fastllm::CanRunMergeMOE(singleInput, mergeWeights, mergeBiass),
+            Expect(weaveinfer::CanRunMergeMOE(singleInput, mergeWeights, mergeBiass),
                    "disk MergeMOE capability probe did not receive disk weights.");
         }
 
@@ -8162,11 +8162,11 @@ namespace {
             Expect(output.good(), "failed to write disk MergeMOE fixture.");
         }
 
-        auto initMoeWeight = [&](fastllm::Data &weight,
+        auto initMoeWeight = [&](weaveinfer::Data &weight,
                                  const std::vector<int> &dims,
                                  const std::vector<uint8_t> &bytes,
                                  long long fileOffset, bool disk) {
-            weight.dataType = fastllm::DataType::FP8_E4M3;
+            weight.dataType = weaveinfer::DataType::FP8_E4M3;
             weight.Resize(dims);
             weight.blockK = moeBlock;
             weight.blockM = moeBlock;
@@ -8176,14 +8176,14 @@ namespace {
             for (size_t i = 0; i < weight.scales.size(); i++) {
                 weight.scales[i] = 0.01f * (float)(i + 1);
             }
-            weight.weightType = fastllm::WeightType::LINEAR;
+            weight.weightType = weaveinfer::WeightType::LINEAR;
             if (disk) {
                 weight.isDiskWeight = true;
-                fastllm::DiskWeightPart part;
+                weaveinfer::DiskWeightPart part;
                 part.fileName = moePath.string();
                 part.fileOffset = fileOffset;
                 part.bytes = bytes.size();
-                part.sourceDataType = fastllm::DataType::FP8_E4M3;
+                part.sourceDataType = weaveinfer::DataType::FP8_E4M3;
                 part.dims = dims;
                 weight.diskWeightParts.push_back(part);
             } else {
@@ -8191,8 +8191,8 @@ namespace {
                 memcpy(weight.cpuData, bytes.data(), bytes.size());
             }
         };
-        fastllm::Data residentMoeGate, residentMoeDown;
-        fastllm::Data diskMoeGate, diskMoeDown;
+        weaveinfer::Data residentMoeGate, residentMoeDown;
+        weaveinfer::Data diskMoeGate, diskMoeDown;
         initMoeWeight(residentMoeGate, {moeInter * 2, moeHidden},
                       moeGateBytes, 0, false);
         initMoeWeight(residentMoeDown, {moeHidden, moeInter},
@@ -8206,46 +8206,46 @@ namespace {
         for (size_t i = 0; i < moeInputValues.size(); i++) {
             moeInputValues[i] = (float)((int)(i * 13 % 67) - 33) / 29.0f;
         }
-        fastllm::Data moeInput(fastllm::DataType::FLOAT32,
+        weaveinfer::Data moeInput(weaveinfer::DataType::FLOAT32,
                                {moeBatch, moeHidden}, moeInputValues);
-        fastllm::Data moeIndex = MakeIntTensor(
+        weaveinfer::Data moeIndex = MakeIntTensor(
             {moeBatch, 1}, std::vector<int32_t>(moeBatch, 0));
-        fastllm::Data moeScore(fastllm::DataType::FLOAT32, {moeBatch, 1},
+        weaveinfer::Data moeScore(weaveinfer::DataType::FLOAT32, {moeBatch, 1},
                                std::vector<float>(moeBatch, 1.0f));
-        std::vector<fastllm::Data*> residentMoeWeights = {
+        std::vector<weaveinfer::Data*> residentMoeWeights = {
             nullptr, nullptr, &residentMoeGate, &residentMoeDown
         };
-        std::vector<fastllm::Data*> diskMoeWeights = {
+        std::vector<weaveinfer::Data*> diskMoeWeights = {
             nullptr, nullptr, &diskMoeGate, &diskMoeDown
         };
-        std::vector<fastllm::Data*> moeBiass(4, nullptr);
-        fastllm::Data cpuMoeW1, cpuMoeW2, cpuMoeW3;
-        fastllm::Data cpuMoeInput, cpuMoeIntermediate;
-        fastllm::Data cpuMoeOutput(fastllm::DataType::FLOAT32,
+        std::vector<weaveinfer::Data*> moeBiass(4, nullptr);
+        weaveinfer::Data cpuMoeW1, cpuMoeW2, cpuMoeW3;
+        weaveinfer::Data cpuMoeInput, cpuMoeIntermediate;
+        weaveinfer::Data cpuMoeOutput(weaveinfer::DataType::FLOAT32,
                                    {moeBatch, moeHidden});
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 moeInput, moeIndex, moeScore, residentMoeWeights, moeBiass,
                 cpuMoeW1, cpuMoeW2, cpuMoeW3,
                 cpuMoeInput, cpuMoeIntermediate, 0.0f, cpuMoeOutput);
         }
 
-        fastllm::Data diskMoeW1(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data diskMoeW1(weaveinfer::DataType::BFLOAT16,
                                 {moeBatch, moeInter});
         diskMoeW1.Allocate(false);
-        fastllm::Data diskMoeW3(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data diskMoeW3(weaveinfer::DataType::BFLOAT16,
                                 {moeBatch, moeInter * 2});
         diskMoeW3.Allocate(false);
-        fastllm::Data diskMoeW2(fastllm::DataType::BFLOAT16,
+        weaveinfer::Data diskMoeW2(weaveinfer::DataType::BFLOAT16,
                                 {moeBatch, moeHidden});
         diskMoeW2.Allocate(false);
-        fastllm::Data diskMoeInput, diskMoeIntermediate;
-        fastllm::Data diskMoeOutput(fastllm::DataType::FLOAT32,
+        weaveinfer::Data diskMoeInput, diskMoeIntermediate;
+        weaveinfer::Data diskMoeOutput(weaveinfer::DataType::FLOAT32,
                                     {moeBatch, moeHidden});
         {
             ScopedFirstDevice guard("disk");
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 moeInput, moeIndex, moeScore, diskMoeWeights, moeBiass,
                 diskMoeW1, diskMoeW2, diskMoeW3,
                 diskMoeInput, diskMoeIntermediate, 0.0f, diskMoeOutput);
@@ -8256,45 +8256,45 @@ namespace {
         Expect(diskMoeGate.cpuData == nullptr && diskMoeDown.cpuData == nullptr,
                "disk MergeMOE retained an expert weight after the operator finished.");
 
-        fastllm::Data singleCpuOutput, singleDiskOutput;
+        weaveinfer::Data singleCpuOutput, singleDiskOutput;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(singleInput, residentWeight, bias, singleCpuOutput);
+            weaveinfer::Linear(singleInput, residentWeight, bias, singleCpuOutput);
         }
         {
             ScopedFirstDevice guard("disk");
-            fastllm::Linear(singleInput, diskWeight, bias, singleDiskOutput);
+            weaveinfer::Linear(singleInput, diskWeight, bias, singleDiskOutput);
         }
         ExpectFloatNear(ToFloatVector(singleCpuOutput), ToFloatVector(singleDiskOutput),
                         2e-4f, 2e-4f, "disk chunked FP8 linear batch 1");
         Expect(diskWeight.cpuData == nullptr,
                "disk Linear materialized the full resident weight.");
 
-        fastllm::Data residentEmbedding(fastllm::DataType::FLOAT16,
+        weaveinfer::Data residentEmbedding(weaveinfer::DataType::FLOAT16,
                                         {vocabSize, embeddingDim}, roundedEmbedding);
-        fastllm::Data diskEmbedding(fastllm::DataType::FLOAT16,
+        weaveinfer::Data diskEmbedding(weaveinfer::DataType::FLOAT16,
                                     {vocabSize, embeddingDim});
         diskEmbedding.name = "regression.disk.embedding.weight";
-        diskEmbedding.weightType = fastllm::WeightType::EMBEDDING;
+        diskEmbedding.weightType = weaveinfer::WeightType::EMBEDDING;
         diskEmbedding.isDiskWeight = true;
-        fastllm::DiskWeightPart embeddingPart;
+        weaveinfer::DiskWeightPart embeddingPart;
         embeddingPart.fileName = weightPath.string();
         embeddingPart.fileOffset = embeddingOffset;
         embeddingPart.bytes = sourceEmbedding.size() * sizeof(uint16_t);
-        embeddingPart.sourceDataType = fastllm::DataType::BFLOAT16;
+        embeddingPart.sourceDataType = weaveinfer::DataType::BFLOAT16;
         embeddingPart.dims = {vocabSize, embeddingDim};
         diskEmbedding.diskWeightParts.push_back(embeddingPart);
 
         const std::vector<float> tokenValues = {5, 1, 5, 0, 8, 1};
-        fastllm::Data tokenIds(fastllm::DataType::FLOAT32, {2, 3}, tokenValues);
-        fastllm::Data cpuEmbedding, diskEmbeddingOutput;
+        weaveinfer::Data tokenIds(weaveinfer::DataType::FLOAT32, {2, 3}, tokenValues);
+        weaveinfer::Data cpuEmbedding, diskEmbeddingOutput;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Embedding(tokenIds, residentEmbedding, cpuEmbedding);
+            weaveinfer::Embedding(tokenIds, residentEmbedding, cpuEmbedding);
         }
         {
             ScopedFirstDevice guard("disk");
-            fastllm::Embedding(tokenIds, diskEmbedding, diskEmbeddingOutput);
+            weaveinfer::Embedding(tokenIds, diskEmbedding, diskEmbeddingOutput);
         }
         ExpectFloatNear(ToFloatVector(cpuEmbedding), ToFloatVector(diskEmbeddingOutput),
                         0.0f, 0.0f, "disk row-wise BF16 embedding");
@@ -8312,40 +8312,40 @@ namespace {
         std::ofstream kimiFile(kimiPath, std::ios::binary);
         Expect(kimiFile.good(), "failed to create disk Kimi fixture.");
         long long kimiFileOffset = 0;
-        std::vector<std::unique_ptr<fastllm::Data>> kimiResidentWeights;
-        std::vector<std::unique_ptr<fastllm::Data>> kimiDiskWeights;
-        std::vector<fastllm::Data*> residentW1s, residentW2s, residentW3s;
-        std::vector<fastllm::Data*> diskW1s, diskW2s, diskW3s;
+        std::vector<std::unique_ptr<weaveinfer::Data>> kimiResidentWeights;
+        std::vector<std::unique_ptr<weaveinfer::Data>> kimiDiskWeights;
+        std::vector<weaveinfer::Data*> residentW1s, residentW2s, residentW3s;
+        std::vector<weaveinfer::Data*> diskW1s, diskW2s, diskW3s;
 
         auto makeKimiWeight = [&](const std::vector<int> &dims, float seed,
                                   const std::string &name) {
-            fastllm::Data source = MakeFloatTensor(dims, seed);
-            auto resident = std::make_unique<fastllm::Data>(
-                fastllm::DataType::DATA_GGUF_FORMAT,
+            weaveinfer::Data source = MakeFloatTensor(dims, seed);
+            auto resident = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::DATA_GGUF_FORMAT,
                 (int)GGML_TYPE_Q2_K, dims);
             resident->name = name + ".resident";
             resident->disableGGUFRepack = true;
             resident->CreateFromOriData(
-                fastllm::WeightType::LINEAR,
-                fastllm::DataType::FLOAT32,
+                weaveinfer::WeightType::LINEAR,
+                weaveinfer::DataType::FLOAT32,
                 source.cpuData, nullptr, nullptr);
             const uint64_t bytes = resident->GetBytes();
             kimiFile.write(
                 reinterpret_cast<const char*>(resident->cpuData), bytes);
             Expect(kimiFile.good(), "failed to write disk Kimi fixture.");
 
-            auto disk = std::make_unique<fastllm::Data>(
-                fastllm::DataType::DATA_GGUF_FORMAT,
+            auto disk = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::DATA_GGUF_FORMAT,
                 (int)GGML_TYPE_Q2_K, dims);
             disk->name = name + ".disk";
-            disk->weightType = fastllm::WeightType::LINEAR;
+            disk->weightType = weaveinfer::WeightType::LINEAR;
             disk->isDiskWeight = true;
             disk->disableGGUFRepack = true;
-            fastllm::DiskWeightPart part;
+            weaveinfer::DiskWeightPart part;
             part.fileName = kimiPath.string();
             part.fileOffset = kimiFileOffset;
             part.bytes = bytes;
-            part.sourceDataType = fastllm::DataType::DATA_GGUF_FORMAT;
+            part.sourceDataType = weaveinfer::DataType::DATA_GGUF_FORMAT;
             part.dims = dims;
             disk->diskWeightParts.push_back(part);
             kimiFileOffset += bytes;
@@ -8382,30 +8382,30 @@ namespace {
         // materializes selected experts only.
         const std::string unusedKimiPath =
             (temp.Path() / "unused_kimi_expert.bin").string();
-        for (fastllm::Data *weight :
+        for (weaveinfer::Data *weight :
              {diskW1s[1], diskW2s[1], diskW3s[1]}) {
             weight->diskWeightParts[0].fileName = unusedKimiPath;
         }
 
-        fastllm::Data kimiInput = MakeTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data kimiInput = MakeTensor(
+            weaveinfer::DataType::BFLOAT16,
             {kimiTokens, kimiHidden}, 0.4f);
-        fastllm::Data kimiIndex = MakeIntTensor(
+        weaveinfer::Data kimiIndex = MakeIntTensor(
             {kimiTokens, kimiTopk}, {0, 2, 2, 0});
-        fastllm::Data kimiScore(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data kimiScore(
+            weaveinfer::DataType::FLOAT32,
             {kimiTokens, kimiTopk}, {0.65f, 0.35f, 0.4f, 0.6f});
-        fastllm::Data cpuKimiOutput, diskKimiOutput;
+        weaveinfer::Data cpuKimiOutput, diskKimiOutput;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::KimiK3RoutedExperts(
+            weaveinfer::KimiK3RoutedExperts(
                 kimiInput, kimiIndex, kimiScore,
                 residentW1s, residentW2s, residentW3s,
                 kimiBeta, kimiLinearBeta, cpuKimiOutput);
         }
         {
             ScopedFirstDevice guard("disk");
-            fastllm::KimiK3RoutedExperts(
+            weaveinfer::KimiK3RoutedExperts(
                 kimiInput, kimiIndex, kimiScore,
                 diskW1s, diskW2s, diskW3s,
                 kimiBeta, kimiLinearBeta, diskKimiOutput);
@@ -8435,7 +8435,7 @@ namespace {
             }
         }
 
-        fastllm::Data quantWeight(fastllm::DataType::INT4_GROUP, {outputDim, inputDim});
+        weaveinfer::Data quantWeight(weaveinfer::DataType::INT4_GROUP, {outputDim, inputDim});
         quantWeight.group = group;
         quantWeight.groupCnt = groupCnt;
         quantWeight.perChannelAxis = 0;
@@ -8466,14 +8466,14 @@ namespace {
             }
         }
 
-        fastllm::Data input(fastllm::DataType::FLOAT32, {batch, inputDim}, inputValues);
-        fastllm::Data floatWeight(fastllm::DataType::FLOAT32,
+        weaveinfer::Data input(weaveinfer::DataType::FLOAT32, {batch, inputDim}, inputValues);
+        weaveinfer::Data floatWeight(weaveinfer::DataType::FLOAT32,
                                   {outputDim, inputDim}, floatWeightValues);
-        fastllm::Data emptyBias, expected, actual;
+        weaveinfer::Data emptyBias, expected, actual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(input, floatWeight, emptyBias, expected);
-            fastllm::Linear(input, quantWeight, emptyBias, actual);
+            weaveinfer::Linear(input, floatWeight, emptyBias, expected);
+            weaveinfer::Linear(input, quantWeight, emptyBias, actual);
         }
 
         ExpectFloatNear(ToFloatVector(expected), ToFloatVector(actual),
@@ -8514,54 +8514,54 @@ namespace {
         }
 
         for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q4_K}) {
-            fastllm::Data weight(
-                fastllm::DataType::DATA_GGUF_FORMAT, (int)type,
+            weaveinfer::Data weight(
+                weaveinfer::DataType::DATA_GGUF_FORMAT, (int)type,
                 {outputDim, inputDim});
             weight.name = "regression.cuda_gguf_mmvq_batch8." +
                 std::string(ggml_type_name(type));
             weight.CreateFromOriData(
-                fastllm::WeightType::LINEAR, fastllm::DataType::FLOAT32,
+                weaveinfer::WeightType::LINEAR, weaveinfer::DataType::FLOAT32,
                 (uint8_t*)weightValues.data(), nullptr, nullptr);
             weight.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
 
-            fastllm::Data emptyBias;
-            fastllm::Data input8(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data emptyBias;
+            weaveinfer::Data input8(
+                weaveinfer::DataType::BFLOAT16,
                 {batch, inputDim}, inputValues);
             input8.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-            fastllm::Data output8;
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::Data output8;
             {
                 ScopedFirstDevice guard("cuda");
-                fastllm::Linear(input8, weight, emptyBias, output8);
+                weaveinfer::Linear(input8, weight, emptyBias, output8);
             }
 
             std::vector<float> firstSevenValues(
                 inputValues.begin(),
                 inputValues.begin() + (batch - 1) * inputDim);
-            fastllm::Data input7(
-                fastllm::DataType::BFLOAT16,
+            weaveinfer::Data input7(
+                weaveinfer::DataType::BFLOAT16,
                 {batch - 1, inputDim}, firstSevenValues);
             input7.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-            fastllm::Data output7;
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::Data output7;
             {
                 ScopedFirstDevice guard("cuda");
-                fastllm::Linear(input7, weight, emptyBias, output7);
+                weaveinfer::Linear(input7, weight, emptyBias, output7);
             }
 
             std::vector<float> lastValue(
                 inputValues.begin() + (batch - 1) * inputDim,
                 inputValues.end());
-            fastllm::Data input1(
-                fastllm::DataType::BFLOAT16, {1, inputDim}, lastValue);
+            weaveinfer::Data input1(
+                weaveinfer::DataType::BFLOAT16, {1, inputDim}, lastValue);
             input1.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-            fastllm::Data output1;
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::Data output1;
             {
                 ScopedFirstDevice guard("cuda");
-                fastllm::Linear(input1, weight, emptyBias, output1);
+                weaveinfer::Linear(input1, weight, emptyBias, output1);
             }
 
             std::vector<float> expected = ToFloatVector(output7);
@@ -8580,7 +8580,7 @@ namespace {
         const int groupCnt = 32;
         const int group = inputDim / groupCnt;
 
-        fastllm::Data quantWeight(fastllm::DataType::INT4_GROUP, {outputDim, inputDim});
+        weaveinfer::Data quantWeight(weaveinfer::DataType::INT4_GROUP, {outputDim, inputDim});
         quantWeight.name = "regression.cuda_int4_group32.weight";
         quantWeight.group = group;
         quantWeight.groupCnt = groupCnt;
@@ -8612,10 +8612,10 @@ namespace {
             }
         }
 
-        fastllm::Data floatWeight(fastllm::DataType::FLOAT32,
+        weaveinfer::Data floatWeight(weaveinfer::DataType::FLOAT32,
                                   {outputDim, inputDim}, floatWeightValues);
-        quantWeight.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data emptyBias;
+        quantWeight.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data emptyBias;
 
         for (int batch : {1, 3, 33}) {
             std::vector<float> inputValues((size_t)batch * inputDim);
@@ -8626,21 +8626,21 @@ namespace {
                 }
             }
 
-            fastllm::Data inputFloat(fastllm::DataType::FLOAT32,
+            weaveinfer::Data inputFloat(weaveinfer::DataType::FLOAT32,
                                      {batch, inputDim}, inputValues);
-            fastllm::Data expected;
+            weaveinfer::Data expected;
             {
                 ScopedFirstDevice guard("cpu");
-                fastllm::Linear(inputFloat, floatWeight, emptyBias, expected);
+                weaveinfer::Linear(inputFloat, floatWeight, emptyBias, expected);
             }
 
-            fastllm::Data inputHalf(fastllm::DataType::FLOAT16,
+            weaveinfer::Data inputHalf(weaveinfer::DataType::FLOAT16,
                                     {batch, inputDim}, inputValues);
-            inputHalf.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-            fastllm::Data actual;
+            inputHalf.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::Data actual;
             {
                 ScopedFirstDevice guard("cuda");
-                fastllm::Linear(inputHalf, quantWeight, emptyBias, actual);
+                weaveinfer::Linear(inputHalf, quantWeight, emptyBias, actual);
             }
 #if !defined(USE_ROCM) && !defined(CUDA_NO_TENSOR_CORE)
             int cudaDevice = 0, major = 0, minor = 0;
@@ -8664,10 +8664,10 @@ namespace {
         constexpr int inputDim = 160;
         constexpr int outputDim = 64;
         constexpr int groups = inputDim / 32;
-        const size_t rowBytes = fastllm::GetDataBytes(
-            fastllm::DataType::INT4_GROUP32, 1, inputDim);
+        const size_t rowBytes = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::INT4_GROUP32, 1, inputDim);
 
-        fastllm::Data compactWeight(fastllm::DataType::INT4_GROUP32,
+        weaveinfer::Data compactWeight(weaveinfer::DataType::INT4_GROUP32,
                                     {outputDim, inputDim});
         compactWeight.name = "regression.cuda_compact_int4_group32.weight";
         compactWeight.group = groups;
@@ -8679,13 +8679,13 @@ namespace {
             uint8_t *weightRow = compactWeight.cpuData + (size_t)row * rowBytes;
             for (int group = 0; group < groups; group++) {
                 uint8_t *weightBlock = weightRow +
-                    fastllm::GetInt4Group32DataOffset(group, groups);
+                    weaveinfer::GetInt4Group32DataOffset(group, groups);
                 float sourceScale = 0.0025f * (float)(1 + ((row + group * 2) % 7));
-                uint16_t scaleBits = fastllm::Float32ToBFloat16RNEBits(sourceScale);
+                uint16_t scaleBits = weaveinfer::Float32ToBFloat16RNEBits(sourceScale);
                 memcpy(weightRow +
-                           fastllm::GetInt4Group32ScaleOffset(group, groups),
+                           weaveinfer::GetInt4Group32ScaleOffset(group, groups),
                        &scaleBits, sizeof(scaleBits));
-                float scale = fastllm::BFloat16BitsToFloat32(scaleBits);
+                float scale = weaveinfer::BFloat16BitsToFloat32(scaleBits);
                 for (int column = group * 32; column < (group + 1) * 32; column++) {
                     int q = (row * 7 + column * 5 + group * 3) & 15;
                     const int localColumn = column - group * 32;
@@ -8699,14 +8699,14 @@ namespace {
                 }
             }
         }
-        fastllm::Data floatWeight(fastllm::DataType::FLOAT32,
+        weaveinfer::Data floatWeight(weaveinfer::DataType::FLOAT32,
                                   {outputDim, inputDim}, floatWeightValues);
-        compactWeight.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data emptyBias;
+        compactWeight.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data emptyBias;
 
-        for (fastllm::DataType inputType : {fastllm::DataType::FLOAT16,
-                                            fastllm::DataType::BFLOAT16,
-                                            fastllm::DataType::FLOAT32}) {
+        for (weaveinfer::DataType inputType : {weaveinfer::DataType::FLOAT16,
+                                            weaveinfer::DataType::BFLOAT16,
+                                            weaveinfer::DataType::FLOAT32}) {
             for (int batch : {1, 2, 4, 8, 9, 16}) {
                 std::vector<float> values((size_t)batch * inputDim);
                 for (int b = 0; b < batch; b++) {
@@ -8715,31 +8715,31 @@ namespace {
                             (float)((x * (b + 5) + 13 * b) % 97 - 48) / 64.0f;
                     }
                 }
-                fastllm::Data referenceInput(inputType, {batch, inputDim}, values);
-                fastllm::Data expected;
+                weaveinfer::Data referenceInput(inputType, {batch, inputDim}, values);
+                weaveinfer::Data expected;
                 {
                     ScopedFirstDevice guard("cpu");
-                    fastllm::Data referenceFloat;
-                    fastllm::ToDataType(referenceInput, referenceFloat,
-                                        fastllm::DataType::FLOAT32);
-                    fastllm::Linear(referenceFloat, floatWeight, emptyBias, expected);
+                    weaveinfer::Data referenceFloat;
+                    weaveinfer::ToDataType(referenceInput, referenceFloat,
+                                        weaveinfer::DataType::FLOAT32);
+                    weaveinfer::Linear(referenceFloat, floatWeight, emptyBias, expected);
                 }
-                fastllm::Data cudaInput(inputType, {batch, inputDim}, values);
-                cudaInput.ToDevice(fastllm::DataDevice::CUDA,
+                weaveinfer::Data cudaInput(inputType, {batch, inputDim}, values);
+                cudaInput.ToDevice(weaveinfer::DataDevice::CUDA,
                                    std::vector<int>{0}, true);
-                fastllm::Data actual;
+                weaveinfer::Data actual;
                 {
                     ScopedFirstDevice guard("cuda");
-                    fastllm::Linear(cudaInput, compactWeight, emptyBias, actual);
+                    weaveinfer::Linear(cudaInput, compactWeight, emptyBias, actual);
                 }
                 const bool directFloatPath =
-                    inputType == fastllm::DataType::FLOAT32 && batch <= 9;
+                    inputType == weaveinfer::DataType::FLOAT32 && batch <= 9;
                 ExpectFloatNear(
                     ToFloatVector(expected), ToFloatVector(actual),
                     directFloatPath ? 2e-4f : 5e-2f,
                     directFloatPath ? 2e-4f : 2e-2f,
                     "CUDA compact INT4_GROUP32 linear " +
-                        fastllm::GetDataTypeName(inputType) + " batch " +
+                        weaveinfer::GetDataTypeName(inputType) + " batch " +
                         std::to_string(batch));
             }
         }
@@ -8754,7 +8754,7 @@ namespace {
         const int q = 7;
         const float sourceScale = 0.0005f;
 
-        fastllm::Data weight(fastllm::DataType::INT4_GROUP, {outputDim, inputDim});
+        weaveinfer::Data weight(weaveinfer::DataType::INT4_GROUP, {outputDim, inputDim});
         // Routed-expert weights intentionally retain the source AWQ layout and
         // exercise the small-batch GEMV rather than the Marlin repack path.
         weight.name = "regression.model.layers.0.mlp.experts.0.gate_up_proj.weight";
@@ -8770,23 +8770,23 @@ namespace {
         }
 
         std::vector<float> inputValues(inputDim, 1.0f);
-        fastllm::Data input(fastllm::DataType::FLOAT16, {1, inputDim}, inputValues);
-        input.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        weight.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data output;
-        fastllm::Data emptyBias;
+        weaveinfer::Data input(weaveinfer::DataType::FLOAT16, {1, inputDim}, inputValues);
+        input.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data output;
+        weaveinfer::Data emptyBias;
         {
             ScopedFirstDevice guard("cuda");
-            fastllm::Linear(input, weight, emptyBias, output);
+            weaveinfer::Linear(input, weight, emptyBias, output);
         }
 
-        float halfScale = fastllm::half_to_float(fastllm::float_to_half(sourceScale));
-        float halfWeight = fastllm::half_to_float(
-            fastllm::float_to_half(halfScale * (q - zero)));
-        float expected = fastllm::half_to_float(
-            fastllm::float_to_half(halfWeight * inputDim));
-        float unrounded = fastllm::half_to_float(
-            fastllm::float_to_half(halfScale * (q - zero) * inputDim));
+        float halfScale = weaveinfer::half_to_float(weaveinfer::float_to_half(sourceScale));
+        float halfWeight = weaveinfer::half_to_float(
+            weaveinfer::float_to_half(halfScale * (q - zero)));
+        float expected = weaveinfer::half_to_float(
+            weaveinfer::float_to_half(halfWeight * inputDim));
+        float unrounded = weaveinfer::half_to_float(
+            weaveinfer::float_to_half(halfScale * (q - zero) * inputDim));
         Expect(expected != unrounded,
                "INT4_GROUP rounding regression fixture does not distinguish A16 semantics.");
         std::vector<float> actual = ToFloatVector(output);
@@ -8802,16 +8802,16 @@ namespace {
         constexpr int outputDim = 256;
         constexpr int block = 128;
 
-        fastllm::Data weight;
-        weight.dataType = fastllm::DataType::FP8_E4M3_BLOCK_128;
+        weaveinfer::Data weight;
+        weight.dataType = weaveinfer::DataType::FP8_E4M3_BLOCK_128;
         weight.UpdateUnitSize();
         weight.Resize({outputDim, inputDim});
-        weight.weightType = fastllm::WeightType::LINEAR;
+        weight.weightType = weaveinfer::WeightType::LINEAR;
         weight.blockK = block;
         weight.blockM = block;
         weight.Allocate(false);
-        const size_t perRow = fastllm::GetDataBytes(
-            fastllm::DataType::FP8_E4M3_BLOCK_128, 1, inputDim);
+        const size_t perRow = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::FP8_E4M3_BLOCK_128, 1, inputDim);
         uint8_t *weightData = (uint8_t *)weight.cpuData;
         for (int row = 0; row < outputDim; ++row) {
             uint8_t *rowData = weightData + (size_t)row * perRow;
@@ -8827,43 +8827,43 @@ namespace {
                 std::memcpy(groupData + block, &scale, sizeof(scale));
             }
         }
-        weight.ToDevice(fastllm::DataDevice::CUDA);
+        weight.ToDevice(weaveinfer::DataDevice::CUDA);
 
-        fastllm::Data emptyBias;
-        for (fastllm::DataType dataType : {
-                 fastllm::DataType::FLOAT16,
-                 fastllm::DataType::BFLOAT16}) {
+        weaveinfer::Data emptyBias;
+        for (weaveinfer::DataType dataType : {
+                 weaveinfer::DataType::FLOAT16,
+                 weaveinfer::DataType::BFLOAT16}) {
             const std::string typeName =
-                dataType == fastllm::DataType::FLOAT16 ? "FP16" : "BF16";
-            fastllm::Data input = MakeCudaTensor(
+                dataType == weaveinfer::DataType::FLOAT16 ? "FP16" : "BF16";
+            weaveinfer::Data input = MakeCudaTensor(
                 dataType, {1, inputDim},
                 MakeRegressionValues(inputDim, 0.47f, 0.19f));
             const std::vector<float> residualValues =
                 MakeRegressionValues(outputDim, 1.13f, 0.23f);
-            fastllm::Data reference = MakeCudaTensor(
+            weaveinfer::Data reference = MakeCudaTensor(
                 dataType, {1, outputDim}, residualValues);
-            fastllm::Data fused = MakeCudaTensor(
+            weaveinfer::Data fused = MakeCudaTensor(
                 dataType, {1, outputDim}, residualValues);
-            fastllm::Data projection;
-            fastllm::Data middle;
+            weaveinfer::Data projection;
+            weaveinfer::Data middle;
             middle.isFake = true;
 
             {
                 ScopedFirstDevice guard("cuda");
-                fastllm::Linear(
+                weaveinfer::Linear(
                     input, weight, emptyBias, projection);
-                fastllm::AddTo(reference, projection);
-                Expect(fastllm::CanRunLinearAdd(
+                weaveinfer::AddTo(reference, projection);
+                Expect(weaveinfer::CanRunLinearAdd(
                            input, weight, emptyBias, fused),
                        typeName + " FP8 LinearAdd capability check failed");
-                fastllm::LinearAdd(
+                weaveinfer::LinearAdd(
                     input, weight, emptyBias, middle, fused);
             }
             FastllmCudaSyncCurrentThreadStream();
             Expect(middle.dims.empty() && middle.cudaData == nullptr,
                    typeName + " FP8 LinearAdd used the unfused fallback");
             const float tolerance =
-                dataType == fastllm::DataType::FLOAT16 ? 2.0e-3f : 2.0e-2f;
+                dataType == weaveinfer::DataType::FLOAT16 ? 2.0e-3f : 2.0e-2f;
             ExpectFloatNear(
                 ToFloatVector(reference), ToFloatVector(fused),
                 tolerance, tolerance, typeName + " FP8 LinearAdd output");
@@ -8872,27 +8872,27 @@ namespace {
 
     void RunCudaFp16WarpRowsGemvRegression() {
         FastllmCudaSetDevice(0);
-        fastllm::Data emptyBias;
+        weaveinfer::Data emptyBias;
 
         auto runCase = [&](int inputDim, int outputDim, bool withBias,
                            bool addTo, bool graphTimingCase) {
-            fastllm::Data input = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {1, inputDim},
+            weaveinfer::Data input = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {1, inputDim},
                 MakeRegressionValues(inputDim, 0.31f, 0.27f));
-            fastllm::Data weight = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {outputDim, inputDim},
+            weaveinfer::Data weight = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {outputDim, inputDim},
                 MakeRegressionValues(
                     (size_t)outputDim * inputDim, 0.79f, 0.019f));
-            fastllm::Data bias = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {outputDim},
+            weaveinfer::Data bias = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {outputDim},
                 MakeRegressionValues(outputDim, 1.23f, 0.043f));
             std::vector<float> initial =
                 MakeRegressionValues(outputDim, 1.71f, 0.13f);
-            fastllm::Data reference = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {1, outputDim}, initial);
-            fastllm::Data actual = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {1, outputDim}, initial);
-            const fastllm::Data &caseBias = withBias ? bias : emptyBias;
+            weaveinfer::Data reference = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {1, outputDim}, initial);
+            weaveinfer::Data actual = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {1, outputDim}, initial);
+            const weaveinfer::Data &caseBias = withBias ? bias : emptyBias;
 
             Expect(FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
                        input, weight, caseBias, reference,
@@ -8959,15 +8959,15 @@ namespace {
             biasValues[i] =
                 (float)(((i * 53 + 7) % 251) - 125) * 0.00031f;
         }
-        fastllm::Data logits = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, experts}, logitValues);
-        fastllm::Data gateBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {experts}, biasValues);
-        fastllm::Data index = MakeIntTensor(
+        weaveinfer::Data logits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, experts}, logitValues);
+        weaveinfer::Data gateBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {experts}, biasValues);
+        weaveinfer::Data index = MakeIntTensor(
             {1, topk}, std::vector<int32_t>(topk, -1));
-        index.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data score = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, topk},
+        index.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data score = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, topk},
             std::vector<float>(topk, 0.0f));
 
         Expect(FastllmCudaFusedSoftmaxSelectExpert(
@@ -9007,11 +9007,11 @@ namespace {
         Expect(std::fabs(eagerScoreSum - routeScale) < 2.0e-5f,
                "fused router normalized scores do not sum to route scale");
 
-        fastllm::Data noBiasIndex = MakeIntTensor(
+        weaveinfer::Data noBiasIndex = MakeIntTensor(
             {1, topk}, std::vector<int32_t>(topk, -1));
-        noBiasIndex.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data noBiasScore = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, topk},
+        noBiasIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data noBiasScore = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, topk},
             std::vector<float>(topk, 0.0f));
         Expect(FastllmCudaFusedSoftmaxSelectExpert(
                    logits, nullptr, noBiasIndex, noBiasScore,
@@ -9040,14 +9040,14 @@ namespace {
         Expect(std::fabs(eagerNoBiasScoreSum - routeScale) < 2.0e-5f,
                "bias-free fused router scores do not sum to route scale");
 
-        fastllm::Data zeroBias = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {experts},
+        weaveinfer::Data zeroBias = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {experts},
             std::vector<float>(experts, 0.0f));
-        fastllm::Data fullSoftmaxIndex = MakeIntTensor(
+        weaveinfer::Data fullSoftmaxIndex = MakeIntTensor(
             {1, topk}, std::vector<int32_t>(topk, -1));
-        fullSoftmaxIndex.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data fullSoftmaxScore = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, topk},
+        fullSoftmaxIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data fullSoftmaxScore = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, topk},
             std::vector<float>(topk, 0.0f));
         Expect(FastllmCudaFusedSoftmaxSelectExpert(
                    logits, &zeroBias,
@@ -9063,14 +9063,14 @@ namespace {
             2.0e-6f, 2.0e-6f,
             "selected-logit and full-softmax router scores");
 
-        fastllm::Data tiedLogits = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, experts},
+        weaveinfer::Data tiedLogits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, experts},
             std::vector<float>(experts, 0.0f));
-        fastllm::Data tiedIndex = MakeIntTensor(
+        weaveinfer::Data tiedIndex = MakeIntTensor(
             {1, topk}, std::vector<int32_t>(topk, -1));
-        tiedIndex.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data tiedScore = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {1, topk},
+        tiedIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data tiedScore = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {1, topk},
             std::vector<float>(topk, 0.0f));
         Expect(FastllmCudaFusedSoftmaxSelectExpert(
                    tiedLogits, nullptr, tiedIndex, tiedScore,
@@ -9098,22 +9098,22 @@ namespace {
                     (float)((expert + token) % 7) * 0.00031f;
             }
         }
-        fastllm::Data multiLogits = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiTokens, experts},
+        weaveinfer::Data multiLogits = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiTokens, experts},
             multiLogitValues);
-        fastllm::Data multiReferenceIndex = MakeIntTensor(
+        weaveinfer::Data multiReferenceIndex = MakeIntTensor(
             {multiTokens, topk},
             std::vector<int32_t>(multiTokens * topk, -1));
-        multiReferenceIndex.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data multiReferenceScore = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {multiTokens, topk},
+        multiReferenceIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data multiReferenceScore = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {multiTokens, topk},
             std::vector<float>(multiTokens * topk, 0.0f));
-        fastllm::Data multiPackedIndex = MakeIntTensor(
+        weaveinfer::Data multiPackedIndex = MakeIntTensor(
             {multiTokens, topk},
             std::vector<int32_t>(multiTokens * topk, -1));
-        multiPackedIndex.ToDevice(fastllm::DataDevice::CUDA);
-        fastllm::Data multiPackedScore = MakeCudaTensor(
-            fastllm::DataType::FLOAT32, {multiTokens, topk},
+        multiPackedIndex.ToDevice(weaveinfer::DataDevice::CUDA);
+        weaveinfer::Data multiPackedScore = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT32, {multiTokens, topk},
             std::vector<float>(multiTokens * topk, 0.0f));
         Expect(FastllmCudaFusedSoftmaxSelectExpert(
                    multiLogits, &zeroBias,
@@ -9196,22 +9196,22 @@ namespace {
         FastllmCudaSetDevice(0);
         constexpr int hidden = 2048;
         constexpr int experts = 256;
-        fastllm::Data input = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden},
+        weaveinfer::Data input = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden},
             MakeRegressionValues(hidden, 0.29f, 0.37f));
-        fastllm::Data routerWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {experts, hidden},
+        weaveinfer::Data routerWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {experts, hidden},
             MakeRegressionValues(experts * hidden, 0.83f, 0.051f));
-        fastllm::Data sharedGateWeight = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden},
+        weaveinfer::Data sharedGateWeight = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden},
             MakeRegressionValues(hidden, 1.37f, 0.063f));
-        fastllm::Data emptyBias;
+        weaveinfer::Data emptyBias;
 
-        fastllm::Data referenceRouter = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, experts},
+        weaveinfer::Data referenceRouter = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, experts},
             std::vector<float>(experts, 0.0f));
-        fastllm::Data referenceSharedGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, 1},
+        weaveinfer::Data referenceSharedGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, 1},
             std::vector<float>(1, 0.0f));
         Expect(FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
                    input, routerWeight, emptyBias, referenceRouter,
@@ -9225,11 +9225,11 @@ namespace {
                    referenceSharedGate, referenceSharedGate),
                "Qwen3.5 shared-gate reference sigmoid failed");
 
-        fastllm::Data fusedRouter = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, experts},
+        weaveinfer::Data fusedRouter = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, experts},
             std::vector<float>(experts, 0.0f));
-        fastllm::Data fusedSharedGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, 1},
+        weaveinfer::Data fusedSharedGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, 1},
             std::vector<float>(1, 0.0f));
         Expect(FastllmCudaQwen35RouterSharedGateFloat16(
                    input, routerWeight, sharedGateWeight,
@@ -9247,14 +9247,14 @@ namespace {
             "Qwen3.5 fused shared-gate GEMV exact FP16 result");
 
         constexpr int multiRows = 7;
-        fastllm::Data multiInput = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, hidden},
+        weaveinfer::Data multiInput = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, hidden},
             MakeRegressionValues(multiRows * hidden, 1.73f, 0.41f));
-        fastllm::Data multiReferenceRouter = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, experts},
+        weaveinfer::Data multiReferenceRouter = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, experts},
             std::vector<float>(multiRows * experts, 0.0f));
-        fastllm::Data multiReferenceSharedGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, 1},
+        weaveinfer::Data multiReferenceSharedGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, 1},
             std::vector<float>(multiRows, 0.0f));
         Expect(FastllmCudaHalfMatMulFloat16WithRouterSpecialization(
                    multiInput, routerWeight, emptyBias,
@@ -9270,11 +9270,11 @@ namespace {
                    multiReferenceSharedGate, multiReferenceSharedGate),
                "Qwen3.5 multi-row shared-gate reference sigmoid failed");
 
-        fastllm::Data multiFusedRouter = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, experts},
+        weaveinfer::Data multiFusedRouter = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, experts},
             std::vector<float>(multiRows * experts, 0.0f));
-        fastllm::Data multiFusedSharedGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, 1},
+        weaveinfer::Data multiFusedSharedGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, 1},
             std::vector<float>(multiRows, 0.0f));
         Expect(FastllmCudaQwen35RouterSharedGateFloat16(
                    multiInput, routerWeight, sharedGateWeight,
@@ -9292,11 +9292,11 @@ namespace {
             0.0f, 0.0f,
             "Qwen3.5 fused multi-row shared-gate exact FP16 result");
 
-        fastllm::Data graphRouter = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, experts},
+        weaveinfer::Data graphRouter = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, experts},
             std::vector<float>(multiRows * experts, 0.0f));
-        fastllm::Data graphSharedGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {multiRows, 1},
+        weaveinfer::Data graphSharedGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {multiRows, 1},
             std::vector<float>(multiRows, 0.0f));
         void *graph = nullptr;
         void *graphExec = nullptr;
@@ -9346,18 +9346,18 @@ namespace {
             const std::vector<float> gateValues =
                 MakeRegressionValues(rows, 1.67f, 1.4f);
 
-            fastllm::Data referenceResidual = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, residualValues);
-            fastllm::Data referenceRouted = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, routedValues);
-            fastllm::Data referenceShared = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, sharedValues);
-            std::unique_ptr<fastllm::Data> referenceGate;
+            weaveinfer::Data referenceResidual = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, residualValues);
+            weaveinfer::Data referenceRouted = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, routedValues);
+            weaveinfer::Data referenceShared = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, sharedValues);
+            std::unique_ptr<weaveinfer::Data> referenceGate;
             if (hasGate) {
-                referenceGate = std::make_unique<fastllm::Data>(
-                    fastllm::DataType::FLOAT16,
+                referenceGate = std::make_unique<weaveinfer::Data>(
+                    weaveinfer::DataType::FLOAT16,
                     std::vector<int>{rows}, gateValues);
-                referenceGate->ToDevice(fastllm::DataDevice::CUDA);
+                referenceGate->ToDevice(weaveinfer::DataDevice::CUDA);
                 Expect(FastllmCudaSigmoid(*referenceGate, *referenceGate),
                        "Qwen3.5 fused MoE join reference sigmoid failed");
                 Expect(FastllmCudaMulTo(
@@ -9367,7 +9367,7 @@ namespace {
             Expect(FastllmCudaAddTo(
                        referenceRouted, referenceShared, 1.0f),
                    "Qwen3.5 fused MoE join reference branch add failed");
-            fastllm::Data *referenceOutput = &referenceRouted;
+            weaveinfer::Data *referenceOutput = &referenceRouted;
             if (addResidual) {
                 Expect(FastllmCudaAddTo(
                            referenceResidual, referenceRouted, 1.0f),
@@ -9375,26 +9375,26 @@ namespace {
                 referenceOutput = &referenceResidual;
             }
 
-            fastllm::Data fusedResidual = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, residualValues);
-            fastllm::Data fusedRouted = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, routedValues);
-            fastllm::Data fusedShared = MakeCudaTensor(
-                fastllm::DataType::FLOAT16, {rows, hidden}, sharedValues);
-            std::unique_ptr<fastllm::Data> fusedGate;
-            const fastllm::Data *fusedGatePointer = nullptr;
+            weaveinfer::Data fusedResidual = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, residualValues);
+            weaveinfer::Data fusedRouted = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, routedValues);
+            weaveinfer::Data fusedShared = MakeCudaTensor(
+                weaveinfer::DataType::FLOAT16, {rows, hidden}, sharedValues);
+            std::unique_ptr<weaveinfer::Data> fusedGate;
+            const weaveinfer::Data *fusedGatePointer = nullptr;
             if (hasGate) {
-                fusedGate = std::make_unique<fastllm::Data>(
-                    fastllm::DataType::FLOAT16,
+                fusedGate = std::make_unique<weaveinfer::Data>(
+                    weaveinfer::DataType::FLOAT16,
                     std::vector<int>{rows}, gateValues);
-                fusedGate->ToDevice(fastllm::DataDevice::CUDA);
+                fusedGate->ToDevice(weaveinfer::DataDevice::CUDA);
                 if (gateAlreadySigmoid) {
                     Expect(FastllmCudaSigmoid(*fusedGate, *fusedGate),
                            "Qwen3.5 fused MoE pre-sigmoid gate setup failed");
                 }
                 fusedGatePointer = fusedGate.get();
             }
-            fastllm::Data &fusedOutput =
+            weaveinfer::Data &fusedOutput =
                 addResidual ? fusedResidual : fusedRouted;
             Expect(FastllmCudaQwen35FusedMoeJoin(
                        fusedOutput, fusedRouted, fusedShared,
@@ -9427,28 +9427,28 @@ namespace {
         const std::vector<float> sharedValues =
             MakeRegressionValues(hidden, 2.79f, 0.23f);
         const std::vector<float> gateValues = {-0.625f};
-        fastllm::Data referenceResidual = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, residualValues);
-        fastllm::Data referenceRouted = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, routedValues);
-        fastllm::Data referenceShared = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, sharedValues);
-        fastllm::Data referenceGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1}, gateValues);
+        weaveinfer::Data referenceResidual = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, residualValues);
+        weaveinfer::Data referenceRouted = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, routedValues);
+        weaveinfer::Data referenceShared = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, sharedValues);
+        weaveinfer::Data referenceGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1}, gateValues);
         Expect(FastllmCudaSigmoid(referenceGate, referenceGate) &&
                    FastllmCudaMulTo(referenceShared, referenceGate, 1.0f) &&
                    FastllmCudaAddTo(referenceRouted, referenceShared, 1.0f) &&
                    FastllmCudaAddTo(referenceResidual, referenceRouted, 1.0f),
                "Qwen3.5 fused MoE graph reference failed");
 
-        fastllm::Data graphResidual = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, residualValues);
-        fastllm::Data graphRouted = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, routedValues);
-        fastllm::Data graphShared = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1, hidden}, sharedValues);
-        fastllm::Data graphGate = MakeCudaTensor(
-            fastllm::DataType::FLOAT16, {1}, gateValues);
+        weaveinfer::Data graphResidual = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, residualValues);
+        weaveinfer::Data graphRouted = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, routedValues);
+        weaveinfer::Data graphShared = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1, hidden}, sharedValues);
+        weaveinfer::Data graphGate = MakeCudaTensor(
+            weaveinfer::DataType::FLOAT16, {1}, gateValues);
         void *graph = nullptr;
         void *graphExec = nullptr;
         Expect(FastllmCudaGraphBeginCapture(),
@@ -9483,15 +9483,15 @@ namespace {
             inputValues[x] = (float)((x * 13 + 7) % 67 - 33) / 48.0f;
         }
 
-        std::vector<std::unique_ptr<fastllm::Data>> ownedWeights;
-        std::vector<fastllm::Data*> weights((size_t)expertCount * 2 + 2, nullptr);
+        std::vector<std::unique_ptr<weaveinfer::Data>> ownedWeights;
+        std::vector<weaveinfer::Data*> weights((size_t)expertCount * 2 + 2, nullptr);
         std::vector<std::vector<float>> gateupFloat(expertCount);
         std::vector<std::vector<float>> downFloat(expertCount);
 
         auto makeWeight = [&](int rows, int cols, int expert, int salt,
                               std::vector<float> &dequantized) {
-            auto weight = std::make_unique<fastllm::Data>(
-                fastllm::DataType::INT4_GROUP, std::vector<int>{rows, cols});
+            auto weight = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::INT4_GROUP, std::vector<int>{rows, cols});
             weight->name =
                 "regression.model.layers.0.mlp.experts." +
                 std::to_string(expert) + "." + std::to_string(salt);
@@ -9527,7 +9527,7 @@ namespace {
             // compact representation can be returned to CUDA immediately
             // after grouped-Marlin repacking.
             weight->directMemory = true;
-            weight->ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+            weight->ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
             return weight;
         };
 
@@ -9572,17 +9572,17 @@ namespace {
             }
         }
 
-        fastllm::Data input(fastllm::DataType::FLOAT16, {1, hidden}, inputValues);
-        input.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data index = MakeIntTensor({1, topk}, routeIndices);
-        index.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data score(fastllm::DataType::FLOAT32, {1, topk}, routeScores);
-        score.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data scratch;
-        scratch.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
-        fastllm::Data output(fastllm::DataType::FLOAT16);
+        weaveinfer::Data input(weaveinfer::DataType::FLOAT16, {1, hidden}, inputValues);
+        input.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data index = MakeIntTensor({1, topk}, routeIndices);
+        index.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data score(weaveinfer::DataType::FLOAT32, {1, topk}, routeScores);
+        score.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data scratch;
+        scratch.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
+        weaveinfer::Data output(weaveinfer::DataType::FLOAT16);
         output.Resize({1, hidden});
-        output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+        output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
         output.Allocate(false);
 
         const bool productionMarlinShape =
@@ -9599,10 +9599,10 @@ namespace {
             ExpectFloatNear(expected, ToFloatVector(output), 3e-2f, 3e-2f,
                             "CUDA INT4_GROUP batch-1 fused MoE");
 
-            fastllm::Data graphOutput(fastllm::DataType::FLOAT16);
+            weaveinfer::Data graphOutput(weaveinfer::DataType::FLOAT16);
             graphOutput.Resize({1, hidden});
             graphOutput.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             graphOutput.Allocate(false);
             FastllmCudaMemset0(output.cudaData, output.GetBytes());
             FastllmCudaMemset0(
@@ -9652,12 +9652,12 @@ namespace {
             // grouped-Marlin builder replaces and releases the compact AWQ
             // representation. Production routed-expert names deliberately
             // keep this invocation on the legacy layout.
-            fastllm::Data legacyGateOutput(fastllm::DataType::FLOAT16);
+            weaveinfer::Data legacyGateOutput(weaveinfer::DataType::FLOAT16);
             legacyGateOutput.Resize({1, inter * 2});
             legacyGateOutput.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             legacyGateOutput.Allocate(false);
-            fastllm::Data emptyBias;
+            weaveinfer::Data emptyBias;
             Expect(
                 FastllmCudaHalfMatMulFloatInt4Group(
                     input, *weights[2], emptyBias, legacyGateOutput,
@@ -9677,11 +9677,11 @@ namespace {
                 "CUDA INT4_GROUP legacy metadata did not create the expected "
                 "scale/min pointer aliases.");
 
-            fastllm::Data marlinDecodeGate, marlinDecodeActivation;
-            fastllm::Data marlinDecodeOutput(fastllm::DataType::FLOAT16);
+            weaveinfer::Data marlinDecodeGate, marlinDecodeActivation;
+            weaveinfer::Data marlinDecodeOutput(weaveinfer::DataType::FLOAT16);
             marlinDecodeOutput.Resize({1, hidden});
             marlinDecodeOutput.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             cudaGetLastError();
             ok = FastllmCudaHalfMergeMOEInt4GroupMarlinIndexed(
                 input, marlinDecodeGate, marlinDecodeActivation,
@@ -9701,8 +9701,8 @@ namespace {
                 5e-2f, 5e-2f,
                 "CUDA INT4_GROUP grouped Marlin decode");
             for (int expert = 0; expert < expertCount; expert++) {
-                fastllm::Data *gateup = weights[2 + expert * 2];
-                fastllm::Data *down = weights[3 + expert * 2];
+                weaveinfer::Data *gateup = weights[2 + expert * 2];
+                weaveinfer::Data *down = weights[3 + expert * 2];
                 Expect(gateup->cudaData == nullptr &&
                            down->cudaData == nullptr,
                        "CUDA INT4_GROUP grouped Marlin repack retained "
@@ -9735,9 +9735,9 @@ namespace {
             // verify that the operator fails explicitly instead of returning
             // false to the dispatcher's fallback chain.
             {
-                fastllm::Data failedGateOutput;
-                fastllm::Data failedActivation;
-                fastllm::Data failedOutput(fastllm::DataType::FLOAT16);
+                weaveinfer::Data failedGateOutput;
+                weaveinfer::Data failedActivation;
+                weaveinfer::Data failedOutput(weaveinfer::DataType::FLOAT16);
                 failedActivation.isFake = true;
                 bool rejectedAfterRepack = false;
                 try {
@@ -9760,10 +9760,10 @@ namespace {
                 FastllmCudaClearGraphError();
             }
 
-            fastllm::Data marlinGraphOutput(fastllm::DataType::FLOAT16);
+            weaveinfer::Data marlinGraphOutput(weaveinfer::DataType::FLOAT16);
             marlinGraphOutput.Resize({1, hidden});
             marlinGraphOutput.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
             marlinGraphOutput.Allocate(false);
             void *marlinGraph = nullptr;
             void *marlinGraphExec = nullptr;
@@ -9860,25 +9860,25 @@ namespace {
                     }
                 }
 
-                fastllm::Data marlinInput(
-                    fastllm::DataType::FLOAT16,
+                weaveinfer::Data marlinInput(
+                    weaveinfer::DataType::FLOAT16,
                     {marlinBatch, hidden}, marlinInputValues);
                 marlinInput.ToDevice(
-                    fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-                fastllm::Data marlinIndex = MakeIntTensor(
+                    weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::Data marlinIndex = MakeIntTensor(
                     {marlinBatch, topk}, marlinRouteIndices);
                 marlinIndex.ToDevice(
-                    fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-                fastllm::Data marlinScore(
-                    fastllm::DataType::FLOAT32,
+                    weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::Data marlinScore(
+                    weaveinfer::DataType::FLOAT32,
                     {marlinBatch, topk}, marlinRouteScores);
                 marlinScore.ToDevice(
-                    fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-                fastllm::Data marlinGateOutput, marlinActivation;
-                fastllm::Data marlinOutput(fastllm::DataType::FLOAT16);
+                    weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::Data marlinGateOutput, marlinActivation;
+                weaveinfer::Data marlinOutput(weaveinfer::DataType::FLOAT16);
                 marlinOutput.Resize({marlinBatch, hidden});
                 marlinOutput.ToDevice(
-                    fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+                    weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
                 ok = FastllmCudaHalfMergeMOEInt4GroupMarlinIndexed(
                     marlinInput, marlinGateOutput, marlinActivation,
                     marlinOutput, weights.data(), (int)weights.size(),
@@ -9969,21 +9969,21 @@ namespace {
             }
         }
 
-        fastllm::Data batchInput(fastllm::DataType::FLOAT16,
+        weaveinfer::Data batchInput(weaveinfer::DataType::FLOAT16,
                                  {smallBatch, hidden}, batchInputValues);
-        batchInput.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data batchIndex = MakeIntTensor(
+        batchInput.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data batchIndex = MakeIntTensor(
             {smallBatch, topk}, batchRouteIndices);
-        batchIndex.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data batchScore(fastllm::DataType::FLOAT32,
+        batchIndex.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data batchScore(weaveinfer::DataType::FLOAT32,
                                  {smallBatch, topk}, batchRouteScores);
-        batchScore.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data batchScratch;
-        batchScratch.ToDevice(fastllm::DataDevice::CUDA,
+        batchScore.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data batchScratch;
+        batchScratch.ToDevice(weaveinfer::DataDevice::CUDA,
                               std::vector<int>{0}, false);
-        fastllm::Data batchOutput(fastllm::DataType::FLOAT16);
+        weaveinfer::Data batchOutput(weaveinfer::DataType::FLOAT16);
         batchOutput.Resize({smallBatch, hidden});
-        batchOutput.ToDevice(fastllm::DataDevice::CUDA,
+        batchOutput.ToDevice(weaveinfer::DataDevice::CUDA,
                              std::vector<int>{0}, false);
         batchOutput.Allocate(false);
         ok = FastllmCudaHalfMergeMOEInt4GroupSmallBatchIndexed(
@@ -10008,23 +10008,23 @@ namespace {
             std::vector<float> rowScores(
                 batchRouteScores.begin() + b * topk,
                 batchRouteScores.begin() + (b + 1) * topk);
-            fastllm::Data rowInput(fastllm::DataType::FLOAT16,
+            weaveinfer::Data rowInput(weaveinfer::DataType::FLOAT16,
                                    {1, hidden}, rowInputValues);
-            rowInput.ToDevice(fastllm::DataDevice::CUDA,
+            rowInput.ToDevice(weaveinfer::DataDevice::CUDA,
                               std::vector<int>{0}, true);
-            fastllm::Data rowIndex = MakeIntTensor({1, topk}, rowIndices);
-            rowIndex.ToDevice(fastllm::DataDevice::CUDA,
+            weaveinfer::Data rowIndex = MakeIntTensor({1, topk}, rowIndices);
+            rowIndex.ToDevice(weaveinfer::DataDevice::CUDA,
                               std::vector<int>{0}, true);
-            fastllm::Data rowScore(fastllm::DataType::FLOAT32,
+            weaveinfer::Data rowScore(weaveinfer::DataType::FLOAT32,
                                    {1, topk}, rowScores);
-            rowScore.ToDevice(fastllm::DataDevice::CUDA,
+            rowScore.ToDevice(weaveinfer::DataDevice::CUDA,
                               std::vector<int>{0}, true);
-            fastllm::Data rowScratch;
-            rowScratch.ToDevice(fastllm::DataDevice::CUDA,
+            weaveinfer::Data rowScratch;
+            rowScratch.ToDevice(weaveinfer::DataDevice::CUDA,
                                 std::vector<int>{0}, false);
-            fastllm::Data rowOutput(fastllm::DataType::FLOAT16);
+            weaveinfer::Data rowOutput(weaveinfer::DataType::FLOAT16);
             rowOutput.Resize({1, hidden});
-            rowOutput.ToDevice(fastllm::DataDevice::CUDA,
+            rowOutput.ToDevice(weaveinfer::DataDevice::CUDA,
                                std::vector<int>{0}, false);
             rowOutput.Allocate(false);
             ok = FastllmCudaHalfMergeMOEInt4GroupBatch1Indexed(
@@ -10041,41 +10041,41 @@ namespace {
                         1e-3f, 1e-3f,
                         "CUDA INT4_GROUP small-batch versus row-wise fused MoE");
 
-        fastllm::Data fallbackIndex = MakeIntTensor(
+        weaveinfer::Data fallbackIndex = MakeIntTensor(
             {smallBatch, topk}, batchRouteIndices);
-        fallbackIndex.ToDevice(fastllm::DataDevice::CUDA,
+        fallbackIndex.ToDevice(weaveinfer::DataDevice::CUDA,
                                std::vector<int>{0}, true);
-        fastllm::Data fallbackScore(fastllm::DataType::FLOAT32,
+        weaveinfer::Data fallbackScore(weaveinfer::DataType::FLOAT32,
                                     {smallBatch, topk}, batchRouteScores);
-        fallbackScore.ToDevice(fastllm::DataDevice::CUDA,
+        fallbackScore.ToDevice(weaveinfer::DataDevice::CUDA,
                                std::vector<int>{0}, true);
-        fastllm::Data fallbackW1, fallbackW2, fallbackW3;
-        fastllm::Data fallbackInput, fallbackIntermediate;
-        fastllm::Data fallbackOutput(fastllm::DataType::FLOAT16);
+        weaveinfer::Data fallbackW1, fallbackW2, fallbackW3;
+        weaveinfer::Data fallbackInput, fallbackIntermediate;
+        weaveinfer::Data fallbackOutput(weaveinfer::DataType::FLOAT16);
         fallbackOutput.Resize({smallBatch, hidden});
-        fallbackOutput.ToDevice(fastllm::DataDevice::CUDA,
+        fallbackOutput.ToDevice(weaveinfer::DataDevice::CUDA,
                                 std::vector<int>{0}, false);
-        std::vector<fastllm::Data*> biases(weights.size(), nullptr);
+        std::vector<weaveinfer::Data*> biases(weights.size(), nullptr);
 
         const char *oldSmallBatchEnv =
-            std::getenv("FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH");
+            std::getenv("WEAVEINFER_CUDA_MOE_INT4_GROUP_SMALL_BATCH");
         const bool hadSmallBatchEnv = oldSmallBatchEnv != nullptr;
         const std::string oldSmallBatchEnvValue =
             hadSmallBatchEnv ? oldSmallBatchEnv : "";
-        setenv("FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH", "0", 1);
+        setenv("WEAVEINFER_CUDA_MOE_INT4_GROUP_SMALL_BATCH", "0", 1);
         {
             ScopedFirstDevice guard("cuda");
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 batchInput, fallbackIndex, fallbackScore, weights, biases,
                 fallbackW1, fallbackW2, fallbackW3,
                 fallbackInput, fallbackIntermediate,
                 0.0f, fallbackOutput);
         }
         if (hadSmallBatchEnv) {
-            setenv("FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH",
+            setenv("WEAVEINFER_CUDA_MOE_INT4_GROUP_SMALL_BATCH",
                    oldSmallBatchEnvValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_CUDA_MOE_INT4_GROUP_SMALL_BATCH");
+            unsetenv("WEAVEINFER_CUDA_MOE_INT4_GROUP_SMALL_BATCH");
         }
         ExpectFloatNear(ToFloatVector(fallbackOutput), ToFloatVector(batchOutput),
                         0.0f, 0.0f,
@@ -10101,13 +10101,13 @@ namespace {
             inputValues[x] = (float)((x * 17 + 5) % 73 - 36) / 56.0f;
         }
 
-        std::vector<std::unique_ptr<fastllm::Data>> ownedWeights;
-        std::vector<fastllm::Data*> weights((size_t)expertCount * 2 + 2, nullptr);
+        std::vector<std::unique_ptr<weaveinfer::Data>> ownedWeights;
+        std::vector<weaveinfer::Data*> weights((size_t)expertCount * 2 + 2, nullptr);
         std::vector<std::vector<float>> gateupFloat(expertCount), downFloat(expertCount);
         auto makeWeight = [&](int rows, int cols, int expert, int salt,
                               std::vector<float> &dequantized) {
-            auto weight = std::make_unique<fastllm::Data>(
-                fastllm::DataType::INT8, std::vector<int>{rows, cols});
+            auto weight = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::INT8, std::vector<int>{rows, cols});
             weight->name = "regression.cuda_int8.moe." + std::to_string(expert) +
                            "." + std::to_string(salt);
             weight->perChannelAxis = 0;
@@ -10127,7 +10127,7 @@ namespace {
                     dequantized[(size_t)row * cols + col] = (q - zero) * scale;
                 }
             }
-            weight->ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+            weight->ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
             return weight;
         };
 
@@ -10163,17 +10163,17 @@ namespace {
             }
         }
 
-        fastllm::Data input(fastllm::DataType::FLOAT16, {1, hidden}, inputValues);
-        input.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data index = MakeIntTensor({1, topk}, routeIndices);
-        index.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data score(fastllm::DataType::FLOAT32, {1, topk}, routeScores);
-        score.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data scratch;
-        scratch.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
-        fastllm::Data output(fastllm::DataType::FLOAT16);
+        weaveinfer::Data input(weaveinfer::DataType::FLOAT16, {1, hidden}, inputValues);
+        input.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data index = MakeIntTensor({1, topk}, routeIndices);
+        index.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data score(weaveinfer::DataType::FLOAT32, {1, topk}, routeScores);
+        score.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data scratch;
+        scratch.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
+        weaveinfer::Data output(weaveinfer::DataType::FLOAT16);
         output.Resize({1, hidden});
-        output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+        output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
         output.Allocate(false);
         bool ok = FastllmCudaHalfMergeMOEInt8Batch1Indexed(
             input, scratch, output, weights.data(), (int)weights.size(),
@@ -10182,9 +10182,9 @@ namespace {
         ExpectFloatNear(expected, ToFloatVector(output), 2e-2f, 2e-2f,
                         "CUDA INT8 batch-1 fused MoE");
 
-        fastllm::Data graphOutput(fastllm::DataType::FLOAT16);
+        weaveinfer::Data graphOutput(weaveinfer::DataType::FLOAT16);
         graphOutput.Resize({1, hidden});
-        graphOutput.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{0}, false);
+        graphOutput.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{0}, false);
         graphOutput.Allocate(false);
         FastllmCudaMemset0(output.cudaData, output.GetBytes());
         FastllmCudaMemset0(graphOutput.cudaData, graphOutput.GetBytes());
@@ -10213,43 +10213,43 @@ namespace {
 #endif
 
     struct MoeWeights {
-        fastllm::Data routedGate;
-        fastllm::Data routedDown;
+        weaveinfer::Data routedGate;
+        weaveinfer::Data routedDown;
     };
 
     MoeWeights MakeMoeWeights(int inputDim, int interDim, int outputDim, float seed) {
         MoeWeights weights {
-            MakeTensor(fastllm::DataType::FLOAT16, {interDim * 2, inputDim}, seed),
-            MakeTensor(fastllm::DataType::FLOAT16, {outputDim, interDim}, seed + 1.0f)
+            MakeTensor(weaveinfer::DataType::FLOAT16, {interDim * 2, inputDim}, seed),
+            MakeTensor(weaveinfer::DataType::FLOAT16, {outputDim, interDim}, seed + 1.0f)
         };
         weights.routedGate.name = "test.routed_gate";
         weights.routedDown.name = "test.routed_down";
         return weights;
     }
 
-    fastllm::Data MakeCompactInt4Group32Weight(int outputDim, int inputDim,
+    weaveinfer::Data MakeCompactInt4Group32Weight(int outputDim, int inputDim,
                                                float seed) {
         constexpr int groupCnt = 32;
         Expect(inputDim % groupCnt == 0,
                "compact INT4_GROUP32 test weight has an invalid input dimension.");
-        fastllm::Data weight(fastllm::DataType::INT4_GROUP32,
+        weaveinfer::Data weight(weaveinfer::DataType::INT4_GROUP32,
                              {outputDim, inputDim});
         weight.Allocate(true);
-        const size_t rowBytes = fastllm::GetDataBytes(
-            fastllm::DataType::INT4_GROUP32, 1, inputDim);
+        const size_t rowBytes = weaveinfer::GetDataBytes(
+            weaveinfer::DataType::INT4_GROUP32, 1, inputDim);
         const int groups = inputDim / groupCnt;
         const int seedValue = (int)std::lround(seed * 100.0f);
         for (int row = 0; row < outputDim; row++) {
             uint8_t *rowData = weight.cpuData + (size_t)row * rowBytes;
             for (int group = 0; group < groups; group++) {
                 uint8_t *block = rowData +
-                    fastllm::GetInt4Group32DataOffset(group, groups);
+                    weaveinfer::GetInt4Group32DataOffset(group, groups);
                 const float sourceScale =
                     0.005f * (float)(1 + ((row + group + seedValue) % 11));
                 const uint16_t scale =
-                    fastllm::Float32ToBFloat16RNEBits(sourceScale);
+                    weaveinfer::Float32ToBFloat16RNEBits(sourceScale);
                 memcpy(rowData +
-                           fastllm::GetInt4Group32ScaleOffset(group, groups),
+                           weaveinfer::GetInt4Group32ScaleOffset(group, groups),
                        &scale, sizeof(scale));
                 for (int column = 0; column < groupCnt; column += 2) {
                     const int high =
@@ -10263,11 +10263,11 @@ namespace {
         return weight;
     }
 
-    fastllm::Data MakeInt4GroupWeight(int outputDim, int inputDim, float seed,
+    weaveinfer::Data MakeInt4GroupWeight(int outputDim, int inputDim, float seed,
                                       int groupCnt = 128) {
-        fastllm::Data source = MakeFloatTensor({outputDim, inputDim}, seed);
-        fastllm::Data weight(fastllm::DataType::INT4_GROUP, {outputDim, inputDim});
-        weight.CreateFromOriData(fastllm::WeightType::LINEAR, fastllm::DataType::FLOAT32,
+        weaveinfer::Data source = MakeFloatTensor({outputDim, inputDim}, seed);
+        weaveinfer::Data weight(weaveinfer::DataType::INT4_GROUP, {outputDim, inputDim});
+        weight.CreateFromOriData(weaveinfer::WeightType::LINEAR, weaveinfer::DataType::FLOAT32,
                                  source.cpuData, nullptr, nullptr, groupCnt);
         return weight;
     }
@@ -10295,27 +10295,27 @@ namespace {
     }
 
 #ifdef USE_NUMAS
-    fastllm::DataType KimiNumaTestActType(const fastllm::Data &weight) {
-        if (weight.dataType == fastllm::DataType::FLOAT32) {
-            return fastllm::DataType::FLOAT32;
+    weaveinfer::DataType KimiNumaTestActType(const weaveinfer::Data &weight) {
+        if (weight.dataType == weaveinfer::DataType::FLOAT32) {
+            return weaveinfer::DataType::FLOAT32;
         }
-        if (weight.dataType == fastllm::DataType::BFLOAT16) {
-            return fastllm::DataType::BFLOAT16;
+        if (weight.dataType == weaveinfer::DataType::BFLOAT16) {
+            return weaveinfer::DataType::BFLOAT16;
         }
-        if (weight.dataType == fastllm::DataType::INT4_GROUP32) {
-            return fastllm::DataType::INF_INT8_GROUP32;
+        if (weight.dataType == weaveinfer::DataType::INT4_GROUP32) {
+            return weaveinfer::DataType::INF_INT8_GROUP32;
         }
         throw std::runtime_error(
             "unsupported Kimi NUMA regression weight type");
     }
 
     std::vector<float> RunKimiRoutedExpertsReference(
-            const fastllm::Data &input,
+            const weaveinfer::Data &input,
             const std::vector<int32_t> &indices,
             const std::vector<float> &scores,
-            int topk, std::vector<fastllm::Data> &w1s,
-            std::vector<fastllm::Data> &w2s,
-            std::vector<fastllm::Data> &w3s,
+            int topk, std::vector<weaveinfer::Data> &w1s,
+            std::vector<weaveinfer::Data> &w2s,
+            std::vector<weaveinfer::Data> &w3s,
             float beta, float linearBeta) {
         const int tokens = input.dims[0];
         const int inputDim = input.dims[1];
@@ -10328,47 +10328,47 @@ namespace {
         for (int token = 0; token < tokens; token++) {
             std::vector<float> inputFloat(inputDim);
             for (int channel = 0; channel < inputDim; channel++) {
-                inputFloat[channel] = fastllm::BFloat16BitsToFloat32(
+                inputFloat[channel] = weaveinfer::BFloat16BitsToFloat32(
                     inputData[(size_t)token * inputDim + channel]);
             }
             for (int slot = 0; slot < topk; slot++) {
                 int expert = indices[(size_t)token * topk + slot];
-                fastllm::Data &w1 = w1s[expert];
-                fastllm::Data &w2 = w2s[expert];
-                fastllm::Data &w3 = w3s[expert];
-                fastllm::DataType gateType = KimiNumaTestActType(w1);
-                fastllm::DataType downType = KimiNumaTestActType(w2);
+                weaveinfer::Data &w1 = w1s[expert];
+                weaveinfer::Data &w2 = w2s[expert];
+                weaveinfer::Data &w3 = w3s[expert];
+                weaveinfer::DataType gateType = KimiNumaTestActType(w1);
+                weaveinfer::DataType downType = KimiNumaTestActType(w2);
                 std::vector<uint8_t> gateInput(
-                    fastllm::GetDataBytes(gateType, 1, inputDim));
-                fastllm::ConvertFromFloat32(
+                    weaveinfer::GetDataBytes(gateType, 1, inputDim));
+                weaveinfer::ConvertFromFloat32(
                     gateInput.data(), gateType, inputFloat.data(), 1,
                     inputDim);
                 std::vector<float> gate(interDim), up(interDim);
-                fastllm::FastllmGemm(
+                weaveinfer::FastllmGemm(
                     1, inputDim, interDim,
                     gateInput.data(),
-                    fastllm::GetDataBytes(gateType, 1, inputDim),
+                    weaveinfer::GetDataBytes(gateType, 1, inputDim),
                     w1.cpuData,
-                    fastllm::GetDataBytes(w1.GetDataType(), 1, inputDim),
+                    weaveinfer::GetDataBytes(w1.GetDataType(), 1, inputDim),
                     gate.data(), sizeof(float) * interDim,
                     0, interDim, gateType, w1.GetDataType(),
-                    fastllm::DataType::FLOAT32);
-                fastllm::FastllmGemm(
+                    weaveinfer::DataType::FLOAT32);
+                weaveinfer::FastllmGemm(
                     1, inputDim, interDim,
                     gateInput.data(),
-                    fastllm::GetDataBytes(gateType, 1, inputDim),
+                    weaveinfer::GetDataBytes(gateType, 1, inputDim),
                     w3.cpuData,
-                    fastllm::GetDataBytes(w3.GetDataType(), 1, inputDim),
+                    weaveinfer::GetDataBytes(w3.GetDataType(), 1, inputDim),
                     up.data(), sizeof(float) * interDim,
                     0, interDim, gateType, w3.GetDataType(),
-                    fastllm::DataType::FLOAT32);
+                    weaveinfer::DataType::FLOAT32);
 
                 std::vector<float> activated(interDim);
                 for (int channel = 0; channel < interDim; channel++) {
                     float gateValue =
-                        fastllm::RoundFloat32ToBFloat16RNE(gate[channel]);
+                        weaveinfer::RoundFloat32ToBFloat16RNE(gate[channel]);
                     float upValue =
-                        fastllm::RoundFloat32ToBFloat16RNE(up[channel]);
+                        weaveinfer::RoundFloat32ToBFloat16RNE(up[channel]);
                     float sigmoid =
                         1.0f / (1.0f + std::exp(-gateValue));
                     float situ = beta * std::tanh(gateValue / beta) *
@@ -10376,31 +10376,31 @@ namespace {
                     float boundedUp = linearBeta > 0.0f ?
                         linearBeta * std::tanh(upValue / linearBeta) :
                         upValue;
-                    uint16_t bits = fastllm::Float32ToBFloat16RNEBits(
+                    uint16_t bits = weaveinfer::Float32ToBFloat16RNEBits(
                         situ * boundedUp);
                     activated[channel] =
-                        fastllm::BFloat16BitsToFloat32(bits);
+                        weaveinfer::BFloat16BitsToFloat32(bits);
                 }
                 std::vector<uint8_t> downInput(
-                    fastllm::GetDataBytes(downType, 1, interDim));
-                fastllm::ConvertFromFloat32(
+                    weaveinfer::GetDataBytes(downType, 1, interDim));
+                weaveinfer::ConvertFromFloat32(
                     downInput.data(), downType, activated.data(), 1,
                     interDim);
                 std::vector<float> down(outputDim);
-                fastllm::FastllmGemm(
+                weaveinfer::FastllmGemm(
                     1, interDim, outputDim,
                     downInput.data(),
-                    fastllm::GetDataBytes(downType, 1, interDim),
+                    weaveinfer::GetDataBytes(downType, 1, interDim),
                     w2.cpuData,
-                    fastllm::GetDataBytes(w2.GetDataType(), 1, interDim),
+                    weaveinfer::GetDataBytes(w2.GetDataType(), 1, interDim),
                     down.data(), sizeof(float) * outputDim,
                     0, outputDim, downType, w2.GetDataType(),
-                    fastllm::DataType::FLOAT32);
+                    weaveinfer::DataType::FLOAT32);
                 uint16_t *destination = routed.data() +
                     ((size_t)token * topk + slot) * outputDim;
                 for (int channel = 0; channel < outputDim; channel++) {
                     destination[channel] =
-                        fastllm::Float32ToBFloat16RNEBits(down[channel]);
+                        weaveinfer::Float32ToBFloat16RNEBits(down[channel]);
                 }
             }
         }
@@ -10410,22 +10410,22 @@ namespace {
             for (int channel = 0; channel < outputDim; channel++) {
                 float sum = 0.0f;
                 for (int slot = 0; slot < topk; slot++) {
-                    sum += fastllm::BFloat16BitsToFloat32(
+                    sum += weaveinfer::BFloat16BitsToFloat32(
                                routed[((size_t)token * topk + slot) *
                                       outputDim + channel]) *
                            scores[(size_t)token * topk + slot];
                 }
                 output[(size_t)token * outputDim + channel] =
-                    fastllm::RoundFloat32ToBFloat16RNE(sum);
+                    weaveinfer::RoundFloat32ToBFloat16RNE(sum);
             }
         }
         return output;
     }
 
-    fastllm::Data MakeKimiNumaTestWeight(
-            fastllm::DataType dataType, int outputDim, int inputDim,
+    weaveinfer::Data MakeKimiNumaTestWeight(
+            weaveinfer::DataType dataType, int outputDim, int inputDim,
             float seed) {
-        if (dataType == fastllm::DataType::INT4_GROUP32) {
+        if (dataType == weaveinfer::DataType::INT4_GROUP32) {
             return MakeCompactInt4Group32Weight(
                 outputDim, inputDim, seed);
         }
@@ -10433,7 +10433,7 @@ namespace {
     }
 
     void RunNumasKimiRoutedExpertsFormatCase(
-            fastllm::DataType dataType, const std::string &formatName) {
+            weaveinfer::DataType dataType, const std::string &formatName) {
         constexpr int tokens = 2;
         constexpr int topk = 2;
         constexpr int expertCount = 3;
@@ -10442,17 +10442,17 @@ namespace {
         constexpr int outputDim = 64;
         constexpr float beta = 1.7f;
         constexpr float linearBeta = 2.5f;
-        fastllm::Data input = MakeTensor(
-            fastllm::DataType::BFLOAT16, {tokens, inputDim}, 0.4f);
+        weaveinfer::Data input = MakeTensor(
+            weaveinfer::DataType::BFLOAT16, {tokens, inputDim}, 0.4f);
         std::vector<int32_t> indices = {0, 1, 1, 2};
         std::vector<float> scores = {0.65f, 0.35f, 0.4f, 0.6f};
-        fastllm::Data index = MakeIntTensor({tokens, topk}, indices);
-        fastllm::Data score(
-            fastllm::DataType::FLOAT32, {tokens, topk}, scores);
+        weaveinfer::Data index = MakeIntTensor({tokens, topk}, indices);
+        weaveinfer::Data score(
+            weaveinfer::DataType::FLOAT32, {tokens, topk}, scores);
 
-        std::vector<fastllm::Data> w1s;
-        std::vector<fastllm::Data> w2s;
-        std::vector<fastllm::Data> w3s;
+        std::vector<weaveinfer::Data> w1s;
+        std::vector<weaveinfer::Data> w2s;
+        std::vector<weaveinfer::Data> w3s;
         w1s.reserve(expertCount);
         w2s.reserve(expertCount);
         w3s.reserve(expertCount);
@@ -10468,7 +10468,7 @@ namespace {
             input, indices, scores, topk, w1s, w2s, w3s,
             beta, linearBeta);
 
-        std::vector<fastllm::Data*> w1Ptrs, w2Ptrs, w3Ptrs, allWeights;
+        std::vector<weaveinfer::Data*> w1Ptrs, w2Ptrs, w3Ptrs, allWeights;
         for (int expert = 0; expert < expertCount; expert++) {
             w1Ptrs.push_back(&w1s[expert]);
             w2Ptrs.push_back(&w2s[expert]);
@@ -10477,9 +10477,9 @@ namespace {
             allWeights.push_back(&w2s[expert]);
             allWeights.push_back(&w3s[expert]);
         }
-        fastllm::RegisterNumasLinearWeightBatch(allWeights);
-        for (fastllm::Data *weight : allWeights) {
-            Expect(fastllm::IsNumasLinearWeightRegistered(weight),
+        weaveinfer::RegisterNumasLinearWeightBatch(allWeights);
+        for (weaveinfer::Data *weight : allWeights) {
+            Expect(weaveinfer::IsNumasLinearWeightRegistered(weight),
                    formatName + " Kimi weight was not registered.");
             Expect(weight->cpuData == nullptr,
                    formatName + " Kimi source weight was not released.");
@@ -10489,10 +10489,10 @@ namespace {
         // per-expert GEMM task plan, including refreshed input/output
         // pointers and route counts.
         for (int invocation = 0; invocation < 2; invocation++) {
-            fastllm::Data output;
+            weaveinfer::Data output;
             {
                 ScopedFirstDevice guard("numa");
-                fastllm::KimiK3RoutedExperts(
+                weaveinfer::KimiK3RoutedExperts(
                     input, index, score, w1Ptrs, w2Ptrs, w3Ptrs,
                     beta, linearBeta, output);
             }
@@ -10505,11 +10505,11 @@ namespace {
 
     void RunNumasKimiRoutedExpertsFormatRegression() {
         RunNumasKimiRoutedExpertsFormatCase(
-            fastllm::DataType::FLOAT32, "FLOAT32");
+            weaveinfer::DataType::FLOAT32, "FLOAT32");
         RunNumasKimiRoutedExpertsFormatCase(
-            fastllm::DataType::BFLOAT16, "BFLOAT16");
+            weaveinfer::DataType::BFLOAT16, "BFLOAT16");
         RunNumasKimiRoutedExpertsFormatCase(
-            fastllm::DataType::INT4_GROUP32, "INT4_GROUP32");
+            weaveinfer::DataType::INT4_GROUP32, "INT4_GROUP32");
     }
 
 #ifdef USE_CUDA
@@ -10522,8 +10522,8 @@ namespace {
         constexpr float beta = 1.7f;
         constexpr float linearBeta = 2.5f;
 
-        fastllm::Data input = MakeTensor(
-            fastllm::DataType::BFLOAT16, {tokens, inputDim}, 0.4f);
+        weaveinfer::Data input = MakeTensor(
+            weaveinfer::DataType::BFLOAT16, {tokens, inputDim}, 0.4f);
         std::vector<int32_t> indices((size_t)tokens * topk);
         std::vector<float> scores((size_t)tokens * topk);
         for (int token = 0; token < tokens; token++) {
@@ -10533,30 +10533,30 @@ namespace {
             scores[(size_t)token * topk] = 0.6f;
             scores[(size_t)token * topk + 1] = 0.4f;
         }
-        fastllm::Data index = MakeIntTensor({tokens, topk}, indices);
-        fastllm::Data score(
-            fastllm::DataType::FLOAT32, {tokens, topk}, scores);
+        weaveinfer::Data index = MakeIntTensor({tokens, topk}, indices);
+        weaveinfer::Data score(
+            weaveinfer::DataType::FLOAT32, {tokens, topk}, scores);
 
-        std::vector<fastllm::Data> w1s, w2s, w3s;
+        std::vector<weaveinfer::Data> w1s, w2s, w3s;
         w1s.reserve(expertCount);
         w2s.reserve(expertCount);
         w3s.reserve(expertCount);
         for (int expert = 0; expert < expertCount; expert++) {
             w1s.push_back(MakeTensor(
-                fastllm::DataType::BFLOAT16,
+                weaveinfer::DataType::BFLOAT16,
                 {interDim, inputDim}, 1.0f + expert));
             w2s.push_back(MakeTensor(
-                fastllm::DataType::BFLOAT16,
+                weaveinfer::DataType::BFLOAT16,
                 {inputDim, interDim}, 4.0f + expert));
             w3s.push_back(MakeTensor(
-                fastllm::DataType::BFLOAT16,
+                weaveinfer::DataType::BFLOAT16,
                 {interDim, inputDim}, 7.0f + expert));
         }
         std::vector<float> expected = RunKimiRoutedExpertsReference(
             input, indices, scores, topk, w1s, w2s, w3s,
             beta, linearBeta);
 
-        std::vector<fastllm::Data*> w1Ptrs, w2Ptrs, w3Ptrs, allWeights;
+        std::vector<weaveinfer::Data*> w1Ptrs, w2Ptrs, w3Ptrs, allWeights;
         for (int expert = 0; expert < expertCount; expert++) {
             w1Ptrs.push_back(&w1s[expert]);
             w2Ptrs.push_back(&w2s[expert]);
@@ -10565,19 +10565,19 @@ namespace {
             allWeights.push_back(&w2s[expert]);
             allWeights.push_back(&w3s[expert]);
         }
-        fastllm::RegisterNumasLinearWeightBatch(allWeights);
-        input.ToDevice(fastllm::DataDevice::CUDA);
-        index.ToDevice(fastllm::DataDevice::CUDA);
-        score.ToDevice(fastllm::DataDevice::CUDA);
+        weaveinfer::RegisterNumasLinearWeightBatch(allWeights);
+        input.ToDevice(weaveinfer::DataDevice::CUDA);
+        index.ToDevice(weaveinfer::DataDevice::CUDA);
+        score.ToDevice(weaveinfer::DataDevice::CUDA);
 
-        fastllm::Data output;
+        weaveinfer::Data output;
         {
             ScopedFirstDevice guard("numa");
-            fastllm::KimiK3RoutedExperts(
+            weaveinfer::KimiK3RoutedExperts(
                 input, index, score, w1Ptrs, w2Ptrs, w3Ptrs,
                 beta, linearBeta, output);
         }
-        Expect(output.dataDevice == fastllm::DataDevice::CUDA,
+        Expect(output.dataDevice == weaveinfer::DataDevice::CUDA,
                "NUMA Kimi hybrid prefill did not return a CUDA tensor.");
         ExpectFloatNear(
             expected, ToFloatVector(output), 0.25f, 0.03f,
@@ -10591,37 +10591,37 @@ namespace {
         const int inputDim = weights.routedGate.dims[1];
         const int outputDim = weights.routedDown.dims[0];
 
-        fastllm::Data input = MakeFloatTensor({batch, inputDim}, 0.7f);
+        weaveinfer::Data input = MakeFloatTensor({batch, inputDim}, 0.7f);
         if (keepCudaInputMirror) {
 #ifdef USE_CUDA
-            input.ToDevice(fastllm::DataDevice::CUDA);
-            input.ToDevice(fastllm::DataDevice::CPU);
+            input.ToDevice(weaveinfer::DataDevice::CUDA);
+            input.ToDevice(weaveinfer::DataDevice::CPU);
             Expect(input.cudaData != nullptr,
                    "failed to retain a CUDA input mirror for NUMA GPU-prefill regression.");
 #else
             throw std::runtime_error("CUDA input mirror requested in a non-CUDA build.");
 #endif
         }
-        fastllm::Data output(fastllm::DataType::FLOAT32, {batch, outputDim});
-        fastllm::Data index = MakeIntTensor({batch, 1}, std::vector<int32_t>(batch, 0));
-        fastllm::Data score(fastllm::DataType::FLOAT32, {batch, 1}, std::vector<float>(batch, 1.0f));
-        fastllm::Data w1, w2, w3, curInput, curOutput;
+        weaveinfer::Data output(weaveinfer::DataType::FLOAT32, {batch, outputDim});
+        weaveinfer::Data index = MakeIntTensor({batch, 1}, std::vector<int32_t>(batch, 0));
+        weaveinfer::Data score(weaveinfer::DataType::FLOAT32, {batch, 1}, std::vector<float>(batch, 1.0f));
+        weaveinfer::Data w1, w2, w3, curInput, curOutput;
 
-        std::vector<fastllm::Data*> weightPtrs = {
+        std::vector<weaveinfer::Data*> weightPtrs = {
             nullptr, nullptr, &weights.routedGate, &weights.routedDown
         };
-        std::vector<fastllm::Data*> biasPtrs(4, nullptr);
+        std::vector<weaveinfer::Data*> biasPtrs(4, nullptr);
 
         {
             ScopedFirstDevice guard(device);
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 input, index, score, weightPtrs, biasPtrs,
                 w1, w2, w3, curInput, curOutput,
                 0.0f, output, 0
             );
         }
 
-        Expect(output.dataType == fastllm::DataType::FLOAT32,
+        Expect(output.dataType == weaveinfer::DataType::FLOAT32,
                "MergeMOE output dtype mismatch.");
         return ToFloatVector(output);
     }
@@ -10644,14 +10644,14 @@ namespace {
         Expect(numasWeights.routedDown.cpuData == nullptr, "routed down CPU buffer should be released after NUMA registration.");
     }
 
-    fastllm::Data MakeDeepSeekV4Fp8MoeWeight(
+    weaveinfer::Data MakeDeepSeekV4Fp8MoeWeight(
             int outputDim, int inputDim, float seed,
             const std::string &name) {
         constexpr int block = 128;
         Expect(outputDim % block == 0 && inputDim % block == 0,
                "DeepSeek-V4 FP8 NUMA regression requires block-aligned weights.");
-        fastllm::Data weight(
-            fastllm::DataType::FP8_E4M3, {outputDim, inputDim});
+        weaveinfer::Data weight(
+            weaveinfer::DataType::FP8_E4M3, {outputDim, inputDim});
         weight.name = name;
         weight.blockK = block;
         weight.blockM = block;
@@ -10675,20 +10675,20 @@ namespace {
         return weight;
     }
 
-    fastllm::Data MakeDeepSeekV4Nvfp4MoeWeight(
+    weaveinfer::Data MakeDeepSeekV4Nvfp4MoeWeight(
             int outputDim, int inputDim, int seed,
             const std::string &name) {
         constexpr int block = 32;
         Expect(outputDim > 0 && inputDim % block == 0,
                "DeepSeek-V4 NVFP4 NUMA regression requires block-aligned weights.");
-        fastllm::Data weight(
-            fastllm::DataType::NVFP4, {outputDim, inputDim});
+        weaveinfer::Data weight(
+            weaveinfer::DataType::NVFP4, {outputDim, inputDim});
         weight.name = name;
         weight.blockK = 1;
         weight.blockM = block;
         weight.Allocate(false);
 
-        const size_t packedBytes = fastllm::GetNVFP4WeightBytes(
+        const size_t packedBytes = weaveinfer::GetNVFP4WeightBytes(
             outputDim, inputDim);
         for (size_t i = 0; i < packedBytes; i++) {
             const uint8_t low = (uint8_t)((i * 5 + seed) & 0xf);
@@ -10696,10 +10696,10 @@ namespace {
                 (uint8_t)((i * 11 + seed * 3 + 1) & 0xf);
             weight.cpuData[i] = low | (high << 4);
         }
-        uint8_t *scales = fastllm::GetNVFP4ScaleData(weight);
+        uint8_t *scales = weaveinfer::GetNVFP4ScaleData(weight);
         Expect(scales != nullptr,
                "DeepSeek-V4 NVFP4 NUMA regression scale storage is missing.");
-        const size_t scaleBytes = fastllm::GetNVFP4ScaleBytes(
+        const size_t scaleBytes = weaveinfer::GetNVFP4ScaleBytes(
             outputDim, inputDim, weight.blockK, weight.blockM);
         for (size_t i = 0; i < scaleBytes; i++) {
             scales[i] = (uint8_t)(119 + ((i + seed) % 7));
@@ -10715,20 +10715,20 @@ namespace {
             return parsed > 0 ? parsed : fallback;
         };
         const int batch = readPositiveEnv(
-            "FASTLLM_DSV4_NUMAS_MOE_BENCH_BATCH", 8);
+            "WEAVEINFER_DSV4_NUMAS_MOE_BENCH_BATCH", 8);
         const int threads = readPositiveEnv(
-            "FASTLLM_DSV4_NUMAS_MOE_BENCH_THREADS", 24);
+            "WEAVEINFER_DSV4_NUMAS_MOE_BENCH_THREADS", 24);
         const int iterations = readPositiveEnv(
-            "FASTLLM_DSV4_NUMAS_MOE_BENCH_ITERATIONS", 40);
+            "WEAVEINFER_DSV4_NUMAS_MOE_BENCH_ITERATIONS", 40);
         constexpr int topk = 6;
         constexpr int expertCount = 24;
         constexpr int inputDim = 4096;
         constexpr int interDim = 2048;
         constexpr int outputDim = 4096;
 
-        fastllm::SetThreads(threads);
-        fastllm::Data input = MakeTensor(
-            fastllm::DataType::BFLOAT16, {batch, inputDim}, 0.73f);
+        weaveinfer::SetThreads(threads);
+        weaveinfer::Data input = MakeTensor(
+            weaveinfer::DataType::BFLOAT16, {batch, inputDim}, 0.73f);
         std::vector<int32_t> indices((size_t)batch * topk);
         std::vector<float> scores((size_t)batch * topk);
         for (int row = 0; row < batch; row++) {
@@ -10739,22 +10739,22 @@ namespace {
                     0.125f + 0.03125f * (float)slot;
             }
         }
-        fastllm::Data index = MakeIntTensor({batch, topk}, indices);
-        fastllm::Data score(
-            fastllm::DataType::FLOAT32, {batch, topk}, scores);
+        weaveinfer::Data index = MakeIntTensor({batch, topk}, indices);
+        weaveinfer::Data score(
+            weaveinfer::DataType::FLOAT32, {batch, topk}, scores);
 
-        std::vector<fastllm::Data> gateWeights;
-        std::vector<fastllm::Data> downWeights;
+        std::vector<weaveinfer::Data> gateWeights;
+        std::vector<weaveinfer::Data> downWeights;
         gateWeights.reserve(expertCount);
         downWeights.reserve(expertCount);
-        auto initializeWeight = [](fastllm::Data &weight,
+        auto initializeWeight = [](weaveinfer::Data &weight,
                                    int outputChannels, int inputChannels,
                                    int seed, const std::string &name) {
             weight.name = name;
             weight.blockK = 1;
             weight.blockM = 32;
             weight.Allocate(false);
-            const size_t packedBytes = fastllm::GetNVFP4WeightBytes(
+            const size_t packedBytes = weaveinfer::GetNVFP4WeightBytes(
                 outputChannels, inputChannels);
             for (size_t i = 0; i < packedBytes; i++) {
                 const uint8_t low = (uint8_t)((i * 5 + seed) & 0xf);
@@ -10762,10 +10762,10 @@ namespace {
                     (uint8_t)((i * 11 + seed * 3 + 1) & 0xf);
                 weight.cpuData[i] = low | (high << 4);
             }
-            uint8_t *scaleData = fastllm::GetNVFP4ScaleData(weight);
+            uint8_t *scaleData = weaveinfer::GetNVFP4ScaleData(weight);
             Expect(scaleData != nullptr,
                    "NUMA MoE benchmark NVFP4 scale storage is missing.");
-            const size_t scaleBytes = fastllm::GetNVFP4ScaleBytes(
+            const size_t scaleBytes = weaveinfer::GetNVFP4ScaleBytes(
                 outputChannels, inputChannels,
                 weight.blockK, weight.blockM);
             for (size_t i = 0; i < scaleBytes; i++) {
@@ -10774,35 +10774,35 @@ namespace {
         };
         for (int expert = 0; expert < expertCount; expert++) {
             gateWeights.emplace_back(
-                fastllm::DataType::NVFP4,
+                weaveinfer::DataType::NVFP4,
                 std::vector<int>{interDim * 2, inputDim});
             initializeWeight(
                 gateWeights.back(), interDim * 2, inputDim,
                 101 + expert * 7,
                 "bench.dsv4_nvfp4_gate." + std::to_string(expert));
             downWeights.emplace_back(
-                fastllm::DataType::NVFP4,
+                weaveinfer::DataType::NVFP4,
                 std::vector<int>{outputDim, interDim});
             initializeWeight(
                 downWeights.back(), outputDim, interDim,
                 211 + expert * 11,
                 "bench.dsv4_nvfp4_down." + std::to_string(expert));
         }
-        std::vector<fastllm::Data*> weights(
+        std::vector<weaveinfer::Data*> weights(
             (expertCount + 1) * 2, nullptr);
         for (int expert = 0; expert < expertCount; expert++) {
             weights[(expert + 1) * 2] = &gateWeights[expert];
             weights[(expert + 1) * 2 + 1] = &downWeights[expert];
         }
-        std::vector<fastllm::Data*> biass(weights.size(), nullptr);
-        fastllm::Data output(
-            fastllm::DataType::BFLOAT16, {batch, outputDim});
-        fastllm::Data w1, w2, w3, curInput, curOutput;
+        std::vector<weaveinfer::Data*> biass(weights.size(), nullptr);
+        weaveinfer::Data output(
+            weaveinfer::DataType::BFLOAT16, {batch, outputDim});
+        weaveinfer::Data w1, w2, w3, curInput, curOutput;
         auto run = [&]() {
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 input, index, score, weights, biass,
                 w1, w2, w3, curInput, curOutput,
-                0.0f, output, 0, fastllm::MoeGateSwiglu,
+                0.0f, output, 0, weaveinfer::MoeGateSwiglu,
                 false, 7.0f, true);
         };
 
@@ -10845,25 +10845,25 @@ namespace {
         constexpr int inputDim = 256;
         constexpr int outputDim = 256;
 
-        fastllm::Data input = MakeTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data input = MakeTensor(
+            weaveinfer::DataType::BFLOAT16,
             {prefillTokens, inputDim}, 0.37f);
-        fastllm::Data cpuWeight = MakeDeepSeekV4Fp8MoeWeight(
+        weaveinfer::Data cpuWeight = MakeDeepSeekV4Fp8MoeWeight(
             outputDim, inputDim, 1.9f, "test.cpu_linear_fp8");
-        fastllm::Data numaWeight = MakeDeepSeekV4Fp8MoeWeight(
+        weaveinfer::Data numaWeight = MakeDeepSeekV4Fp8MoeWeight(
             outputDim, inputDim, 1.9f, "test.numa_linear_fp8");
-        fastllm::Data emptyBias;
-        fastllm::Data expected, actual;
+        weaveinfer::Data emptyBias;
+        weaveinfer::Data expected, actual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(input, cpuWeight, emptyBias, expected);
+            weaveinfer::Linear(input, cpuWeight, emptyBias, expected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(input, numaWeight, emptyBias, actual);
+            weaveinfer::Linear(input, numaWeight, emptyBias, actual);
         }
-        Expect(expected.dataType == fastllm::DataType::BFLOAT16 &&
-                   actual.dataType == fastllm::DataType::BFLOAT16,
+        Expect(expected.dataType == weaveinfer::DataType::BFLOAT16 &&
+                   actual.dataType == weaveinfer::DataType::BFLOAT16,
                "NUMA FP8 Linear output dtype mismatch.");
         Expect(expected.GetBytes() == actual.GetBytes() &&
                    memcmp(expected.cpuData, actual.cpuData,
@@ -10875,17 +10875,17 @@ namespace {
 
         // A registered prefill weight is reused by subsequent one-token
         // decode calls, so cover the packed small-batch kernel as well.
-        fastllm::Data decodeInput = MakeTensor(
-            fastllm::DataType::BFLOAT16, {1, inputDim}, 0.53f);
-        fastllm::Data decodeExpected, decodeActual;
+        weaveinfer::Data decodeInput = MakeTensor(
+            weaveinfer::DataType::BFLOAT16, {1, inputDim}, 0.53f);
+        weaveinfer::Data decodeExpected, decodeActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 decodeInput, cpuWeight, emptyBias, decodeExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 decodeInput, numaWeight, emptyBias, decodeActual);
         }
         Expect(decodeExpected.GetBytes() == decodeActual.GetBytes() &&
@@ -10896,28 +10896,28 @@ namespace {
         // Compressor, router and LM-head projections enter Linear as FLOAT32
         // activations with BF16 weights.  The CPU path first rounds the input
         // to BF16, then accumulates to FP32; NUMA must preserve that boundary.
-        fastllm::Data floatInput = MakeTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data floatInput = MakeTensor(
+            weaveinfer::DataType::FLOAT32,
             {prefillTokens, inputDim}, 0.71f);
-        fastllm::Data cpuBfloatWeight = MakeTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data cpuBfloatWeight = MakeTensor(
+            weaveinfer::DataType::BFLOAT16,
             {outputDim, inputDim}, 0.83f);
-        fastllm::Data numaBfloatWeight = MakeTensor(
-            fastllm::DataType::BFLOAT16,
+        weaveinfer::Data numaBfloatWeight = MakeTensor(
+            weaveinfer::DataType::BFLOAT16,
             {outputDim, inputDim}, 0.83f);
-        fastllm::Data floatExpected, floatActual;
+        weaveinfer::Data floatExpected, floatActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, cpuBfloatWeight, emptyBias, floatExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, numaBfloatWeight, emptyBias, floatActual);
         }
-        Expect(floatExpected.dataType == fastllm::DataType::FLOAT32 &&
-                   floatActual.dataType == fastllm::DataType::FLOAT32 &&
+        Expect(floatExpected.dataType == weaveinfer::DataType::FLOAT32 &&
+                   floatActual.dataType == weaveinfer::DataType::FLOAT32 &&
                    floatExpected.GetBytes() == floatActual.GetBytes() &&
                    memcmp(floatExpected.cpuData, floatActual.cpuData,
                           floatExpected.GetBytes()) == 0,
@@ -10926,25 +10926,25 @@ namespace {
         // DeepSeek-V4 keeps compressor and router projections as FP16.  Their
         // FLOAT32-input path must retain the original FP32 x FP16 accumulation
         // order (including bias), while BF16 input is expanded to FP32 first.
-        fastllm::Data cpuHalfWeight = MakeTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data cpuHalfWeight = MakeTensor(
+            weaveinfer::DataType::FLOAT16,
             {outputDim, inputDim}, 0.91f);
-        fastllm::Data numaHalfWeight = MakeTensor(
-            fastllm::DataType::FLOAT16,
+        weaveinfer::Data numaHalfWeight = MakeTensor(
+            weaveinfer::DataType::FLOAT16,
             {outputDim, inputDim}, 0.91f);
-        fastllm::Data cpuBias = MakeTensor(
-            fastllm::DataType::FLOAT32, {outputDim}, 0.11f);
-        fastllm::Data numaBias = MakeTensor(
-            fastllm::DataType::FLOAT32, {outputDim}, 0.11f);
-        fastllm::Data halfFloatExpected, halfFloatActual;
+        weaveinfer::Data cpuBias = MakeTensor(
+            weaveinfer::DataType::FLOAT32, {outputDim}, 0.11f);
+        weaveinfer::Data numaBias = MakeTensor(
+            weaveinfer::DataType::FLOAT32, {outputDim}, 0.11f);
+        weaveinfer::Data halfFloatExpected, halfFloatActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, cpuHalfWeight, cpuBias, halfFloatExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, numaHalfWeight, numaBias, halfFloatActual);
         }
         Expect(halfFloatExpected.GetBytes() == halfFloatActual.GetBytes() &&
@@ -10953,15 +10953,15 @@ namespace {
                "NUMA FLOAT32 x FLOAT16 Linear differs bitwise from CPU "
                "Linear.");
 
-        fastllm::Data halfBfloatExpected, halfBfloatActual;
+        weaveinfer::Data halfBfloatExpected, halfBfloatActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 input, cpuHalfWeight, cpuBias, halfBfloatExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 input, numaHalfWeight, numaBias, halfBfloatActual);
         }
         Expect(halfBfloatExpected.GetBytes() == halfBfloatActual.GetBytes() &&
@@ -10973,16 +10973,16 @@ namespace {
         // The one-token path expands BF16 directly in the AVX512 dot-product
         // kernel instead of materializing an FP32 input row.  Its FMA and
         // reduction order must remain identical to the CPU reference.
-        fastllm::Data halfDecodeExpected, halfDecodeActual;
+        weaveinfer::Data halfDecodeExpected, halfDecodeActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 decodeInput, cpuHalfWeight, cpuBias,
                 halfDecodeExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 decodeInput, numaHalfWeight, numaBias,
                 halfDecodeActual);
         }
@@ -10995,21 +10995,21 @@ namespace {
                "Linear.");
 
         // Also cover native FP32 weights and their bias accumulation order.
-        fastllm::Data cpuFloatWeight = MakeTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data cpuFloatWeight = MakeTensor(
+            weaveinfer::DataType::FLOAT32,
             {outputDim, inputDim}, 0.97f);
-        fastllm::Data numaFloatWeight = MakeTensor(
-            fastllm::DataType::FLOAT32,
+        weaveinfer::Data numaFloatWeight = MakeTensor(
+            weaveinfer::DataType::FLOAT32,
             {outputDim, inputDim}, 0.97f);
-        fastllm::Data nativeExpected, nativeActual;
+        weaveinfer::Data nativeExpected, nativeActual;
         {
             ScopedFirstDevice guard("cpu");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, cpuFloatWeight, cpuBias, nativeExpected);
         }
         {
             ScopedFirstDevice guard("numa");
-            fastllm::Linear(
+            weaveinfer::Linear(
                 floatInput, numaFloatWeight, numaBias, nativeActual);
         }
         Expect(nativeExpected.GetBytes() == nativeActual.GetBytes() &&
@@ -11021,58 +11021,58 @@ namespace {
 
     std::vector<uint16_t> RunNumasDeepSeekV4LargeMoeCase(
             MoeWeights &weights, int batch,
-            fastllm::DataDevice *mergeOutputDevice = nullptr,
+            weaveinfer::DataDevice *mergeOutputDevice = nullptr,
             bool keepCudaInputMirror = false) {
         const int inputDim = weights.routedGate.dims[1];
         const int outputDim = weights.routedDown.dims[0];
-        fastllm::Data input = MakeTensor(
-            fastllm::DataType::BFLOAT16, {batch, inputDim}, 0.73f);
+        weaveinfer::Data input = MakeTensor(
+            weaveinfer::DataType::BFLOAT16, {batch, inputDim}, 0.73f);
 #ifdef USE_CUDA
         if (keepCudaInputMirror) {
             input.ToDevice(
-                fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+                weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
             input.ToDevice(
-                fastllm::DataDevice::CPU, std::vector<int>{0}, true);
+                weaveinfer::DataDevice::CPU, std::vector<int>{0}, true);
             Expect(input.cudaData != nullptr &&
-                       input.dataDevice == fastllm::DataDevice::CPU,
+                       input.dataDevice == weaveinfer::DataDevice::CPU,
                    "failed to retain the DeepSeek-V4 mixed-inference CUDA mirror.");
         }
 #else
         Expect(!keepCudaInputMirror,
                "CUDA input mirror requested in a non-CUDA build.");
 #endif
-        fastllm::Data index = MakeIntTensor(
+        weaveinfer::Data index = MakeIntTensor(
             {batch, 1}, std::vector<int32_t>(batch, 0));
         std::vector<float> routeScores(batch);
         for (int i = 0; i < batch; i++) {
             routeScores[i] = 0.25f + (float)(i % 7) * 0.0625f;
         }
-        fastllm::Data score(
-            fastllm::DataType::FLOAT32, {batch, 1}, routeScores);
-        fastllm::Data output(
-            fastllm::DataType::BFLOAT16, {batch, outputDim});
-        fastllm::Data w1, w2, w3, curInput, curOutput;
-        std::vector<fastllm::Data*> weightPtrs = {
+        weaveinfer::Data score(
+            weaveinfer::DataType::FLOAT32, {batch, 1}, routeScores);
+        weaveinfer::Data output(
+            weaveinfer::DataType::BFLOAT16, {batch, outputDim});
+        weaveinfer::Data w1, w2, w3, curInput, curOutput;
+        std::vector<weaveinfer::Data*> weightPtrs = {
             nullptr, nullptr, &weights.routedGate, &weights.routedDown
         };
-        std::vector<fastllm::Data*> biasPtrs(4, nullptr);
+        std::vector<weaveinfer::Data*> biasPtrs(4, nullptr);
         {
             ScopedFirstDevice guard("numa");
-            fastllm::MergeMOE(
+            weaveinfer::MergeMOE(
                 input, index, score, weightPtrs, biasPtrs,
                 w1, w2, w3, curInput, curOutput,
-                0.0f, output, 0, fastllm::MoeGateSwiglu,
+                0.0f, output, 0, weaveinfer::MoeGateSwiglu,
                 false, 7.0f, true);
         }
-        Expect(output.dataType == fastllm::DataType::BFLOAT16,
+        Expect(output.dataType == weaveinfer::DataType::BFLOAT16,
                "DeepSeek-V4 NUMA MergeMOE output dtype mismatch.");
 #ifdef USE_CUDA
         if (mergeOutputDevice != nullptr) {
             *mergeOutputDevice = output.dataDevice;
         }
-        if (output.dataDevice == fastllm::DataDevice::CUDA) {
+        if (output.dataDevice == weaveinfer::DataDevice::CUDA) {
             output.ToDevice(
-                fastllm::DataDevice::CPU, output.dataDeviceIds, true);
+                weaveinfer::DataDevice::CPU, output.dataDeviceIds, true);
         }
 #else
         if (mergeOutputDevice != nullptr) {
@@ -11114,7 +11114,7 @@ namespace {
         // NVFP4 GEMMs.  Compare every fused row count against the established
         // row-at-a-time path before exercising the large prefill path below.
         const char *savedGroupedDecodeDisable = std::getenv(
-            "FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
+            "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
         const bool hadGroupedDecodeDisable =
             savedGroupedDecodeDisable != nullptr;
         const std::string savedGroupedDecodeDisableValue =
@@ -11122,11 +11122,11 @@ namespace {
         MoeWeights groupedDecodeWeights = makeNvfp4Weights();
         for (int smallBatch = 2; smallBatch <= 8; smallBatch++) {
             setenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE", "1", 1);
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE", "1", 1);
             std::vector<uint16_t> rowMajor =
                 RunNumasDeepSeekV4LargeMoeCase(
                     groupedDecodeWeights, smallBatch);
-            unsetenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
             std::vector<uint16_t> expertMajor =
                 RunNumasDeepSeekV4LargeMoeCase(
                     groupedDecodeWeights, smallBatch);
@@ -11135,17 +11135,17 @@ namespace {
                    "bits at batch " + std::to_string(smallBatch) + ".");
         }
         if (hadGroupedDecodeDisable) {
-            setenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE",
+            setenv("WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE",
                    savedGroupedDecodeDisableValue.c_str(), 1);
         } else {
-            unsetenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
+            unsetenv("WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE");
         }
 
         MoeWeights referenceWeights = makeWeights();
-        setenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST", "1", 1);
+        setenv("WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST", "1", 1);
         std::vector<uint16_t> expected =
             RunNumasDeepSeekV4LargeMoeCase(referenceWeights, batch);
-        unsetenv("FASTLLM_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST");
+        unsetenv("WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST");
 
         MoeWeights optimizedWeights = makeWeights();
         std::vector<uint16_t> actual =
@@ -11162,30 +11162,30 @@ namespace {
             FastllmMultiCudaSetDevice({0});
 
             MoeWeights cpuOnlyWeights = makeWeights();
-            fastllm::DataDevice mergeOutputDevice =
-                fastllm::DataDevice::CUDA;
+            weaveinfer::DataDevice mergeOutputDevice =
+                weaveinfer::DataDevice::CUDA;
             std::vector<uint16_t> cpuOnlyOutput =
                 RunNumasDeepSeekV4LargeMoeCase(
                     cpuOnlyWeights, 128, &mergeOutputDevice);
-            Expect(mergeOutputDevice == fastllm::DataDevice::CPU,
+            Expect(mergeOutputDevice == weaveinfer::DataDevice::CPU,
                    "CPU-only DeepSeek-V4 NUMA input was staged to a stale "
                    "MultiCUDA device.");
 
             MoeWeights mixedWeights = makeWeights();
-            fastllm::DataDevice mixedOutputDevice =
-                fastllm::DataDevice::CPU;
+            weaveinfer::DataDevice mixedOutputDevice =
+                weaveinfer::DataDevice::CPU;
             std::vector<uint16_t> mixedOutput =
                 RunNumasDeepSeekV4LargeMoeCase(
                     mixedWeights, 128, &mixedOutputDevice, true);
-            Expect(mixedOutputDevice == fastllm::DataDevice::CUDA,
+            Expect(mixedOutputDevice == weaveinfer::DataDevice::CUDA,
                    "DeepSeek-V4 mixed input with a valid CUDA mirror did not "
                    "use NUMA GPU-prefill.");
             std::vector<float> cpuOnlyFloat(cpuOnlyOutput.size());
             std::vector<float> mixedFloat(mixedOutput.size());
             for (size_t i = 0; i < cpuOnlyOutput.size(); i++) {
-                cpuOnlyFloat[i] = fastllm::BFloat16BitsToFloat32(
+                cpuOnlyFloat[i] = weaveinfer::BFloat16BitsToFloat32(
                     cpuOnlyOutput[i]);
-                mixedFloat[i] = fastllm::BFloat16BitsToFloat32(
+                mixedFloat[i] = weaveinfer::BFloat16BitsToFloat32(
                     mixedOutput[i]);
             }
             ExpectFloatNear(
@@ -11206,24 +11206,24 @@ namespace {
             0.25f, -1.5f, 3.0f, 0.0625f,
             -0.75f, 2.25f, 0.0f, -4.0f
         };
-        fastllm::Data source(
-            fastllm::DataType::BFLOAT16, {2, 4});
+        weaveinfer::Data source(
+            weaveinfer::DataType::BFLOAT16, {2, 4});
         source.Allocate();
         uint16_t *sourceBits = (uint16_t*)source.cpuData;
         std::vector<uint16_t> expected(values.size());
         for (size_t i = 0; i < values.size(); i++) {
-            expected[i] = fastllm::Float32ToBFloat16RNEBits(values[i]);
+            expected[i] = weaveinfer::Float32ToBFloat16RNEBits(values[i]);
             sourceBits[i] = expected[i];
         }
         source.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
         void *sourceCudaData = source.cudaData;
 
-        fastllm::Data destination;
-        Expect(fastllm::DeepSeekV4CopyCudaTensorToCpuForTest(
+        weaveinfer::Data destination;
+        Expect(weaveinfer::DeepSeekV4CopyCudaTensorToCpuForTest(
                    source, destination),
                "DeepSeek-V4 mixed-inference CUDA-to-CPU copy failed.");
-        Expect(destination.dataDevice == fastllm::DataDevice::CPU &&
+        Expect(destination.dataDevice == weaveinfer::DataDevice::CPU &&
                    destination.cpuData != nullptr,
                "DeepSeek-V4 mixed-inference copy did not produce CPU data.");
         Expect(destination.cudaData == sourceCudaData &&
@@ -11241,20 +11241,20 @@ namespace {
         for (int i = 0; i < quantizedElements; i++) {
             float value = ((i * 37) % 257 - 128) * 0.03125f;
             rawQuantizedInput[i] =
-                fastllm::Float32ToBFloat16RNEBits(value);
+                weaveinfer::Float32ToBFloat16RNEBits(value);
         }
-        fastllm::RunCpuDeepSeekV4ActivationQuantization(
+        weaveinfer::RunCpuDeepSeekV4ActivationQuantization(
             rawQuantizedInput.data(), quantizedExpected.data(),
             quantizedElements);
-        fastllm::Data quantizedActivation(
-            fastllm::DataType::BFLOAT16, {2, 128});
+        weaveinfer::Data quantizedActivation(
+            weaveinfer::DataType::BFLOAT16, {2, 128});
         quantizedActivation.Allocate(false);
         memcpy(quantizedActivation.cpuData, quantizedExpected.data(),
                quantizedActivation.GetBytes());
-        Expect(fastllm::DeepSeekV4AddQuantizedCudaReplicaForTest(
+        Expect(weaveinfer::DeepSeekV4AddQuantizedCudaReplicaForTest(
                    quantizedActivation, 0),
                "DeepSeek-V4 failed to add a quantized CUDA activation replica.");
-        Expect(quantizedActivation.dataDevice == fastllm::DataDevice::CPU &&
+        Expect(quantizedActivation.dataDevice == weaveinfer::DataDevice::CPU &&
                    quantizedActivation.cpuData != nullptr &&
                    quantizedActivation.cudaData != nullptr &&
                    !quantizedActivation.cudaDataBorrowed,
@@ -11277,29 +11277,29 @@ namespace {
                 float up =
                     (((d * 17 + row * 3) % 37) - 18) * 0.75f;
                 gateUpBits[((size_t)row * moeIntermediate + d) * 2] =
-                    fastllm::Float32ToBFloat16RNEBits(gate);
+                    weaveinfer::Float32ToBFloat16RNEBits(gate);
                 gateUpBits[((size_t)row * moeIntermediate + d) * 2 + 1] =
-                    fastllm::Float32ToBFloat16RNEBits(up);
+                    weaveinfer::Float32ToBFloat16RNEBits(up);
             }
         }
         // This pair lands on opposite sides of a BF16 tie if route, SiLU and
         // up are reassociated.  It locks the official (SiLU * up) * route
         // boundary used by the CPU expert path.
-        gateUpBits[0] = fastllm::Float32ToBFloat16RNEBits(-4.546875f);
-        gateUpBits[1] = fastllm::Float32ToBFloat16RNEBits(-1.453125f);
-        fastllm::Data gateUp(
-            fastllm::DataType::BFLOAT16,
+        gateUpBits[0] = weaveinfer::Float32ToBFloat16RNEBits(-4.546875f);
+        gateUpBits[1] = weaveinfer::Float32ToBFloat16RNEBits(-1.453125f);
+        weaveinfer::Data gateUp(
+            weaveinfer::DataType::BFLOAT16,
             {moeRows, moeIntermediate * 2});
         gateUp.Allocate(false);
         memcpy(gateUp.cpuData, gateUpBits.data(), gateUp.GetBytes());
         gateUp.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
         std::vector<float> routeScaleValues = {1.85298490524292f, 1.25f};
-        fastllm::Data routeScales(
-            fastllm::DataType::FLOAT32, {moeRows}, routeScaleValues);
+        weaveinfer::Data routeScales(
+            weaveinfer::DataType::FLOAT32, {moeRows}, routeScaleValues);
         routeScales.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{0}, true);
-        fastllm::Data cudaDownInput;
+            weaveinfer::DataDevice::CUDA, std::vector<int>{0}, true);
+        weaveinfer::Data cudaDownInput;
         Expect(FastllmCudaDeepSeekV4PrepareMoeDownInput(
                    gateUp, cudaDownInput,
                    (const float*)routeScales.cudaData, 10.0f, true),
@@ -11311,20 +11311,20 @@ namespace {
             for (int d = 0; d < moeIntermediate; d++) {
                 size_t gateUpOffset =
                     ((size_t)row * moeIntermediate + d) * 2;
-                float gate = fastllm::BFloat16BitsToFloat32(
+                float gate = weaveinfer::BFloat16BitsToFloat32(
                     gateUpBits[gateUpOffset]);
-                float up = fastllm::BFloat16BitsToFloat32(
+                float up = weaveinfer::BFloat16BitsToFloat32(
                     gateUpBits[gateUpOffset + 1]);
                 gate = std::min(gate, 10.0f);
                 up = std::max(-10.0f, std::min(up, 10.0f));
                 float h = (gate / (1.0f + std::exp(-gate))) * up;
                 float value = routeScaleValues[row] * h;
                 preQuantized[(size_t)row * moeIntermediate + d] =
-                    fastllm::Float32ToBFloat16RNEBits(value);
+                    weaveinfer::Float32ToBFloat16RNEBits(value);
             }
         }
         std::vector<uint16_t> expectedDownInput(preQuantized.size());
-        fastllm::RunCpuDeepSeekV4ActivationQuantization(
+        weaveinfer::RunCpuDeepSeekV4ActivationQuantization(
             preQuantized.data(), expectedDownInput.data(),
             expectedDownInput.size());
         std::vector<uint16_t> actualDownInput(expectedDownInput.size());
@@ -11354,13 +11354,13 @@ namespace {
         std::vector<float> expertValues(rows, 0.25f);
         std::vector<float> ordinaryValues(rows, 0.5f);
         model.weight.weight[expertName].CopyFrom(
-            fastllm::Data(fastllm::DataType::FLOAT32, {rows, 1}, expertValues));
+            weaveinfer::Data(weaveinfer::DataType::FLOAT32, {rows, 1}, expertValues));
         model.weight.weight[ordinaryName].CopyFrom(
-            fastllm::Data(fastllm::DataType::FLOAT32, {rows, 1}, ordinaryValues));
+            weaveinfer::Data(weaveinfer::DataType::FLOAT32, {rows, 1}, ordinaryValues));
         model.moeLinears.insert(gateName);
         model.moeLinears.insert(upName);
-        model.weightMergeRules.push_back(fastllm::WeightMergeRule({
-            fastllm::WeightMergeRuleSingle(
+        model.weightMergeRules.push_back(weaveinfer::WeightMergeRule({
+            weaveinfer::WeightMergeRuleSingle(
                 {gateName, upName}, expertName, "linearSwiglu")
         }));
         model.AddSpecialWeight(expertName, "linearSwiglu", 0);
@@ -11368,8 +11368,8 @@ namespace {
 
         model.WarmupNumaMoeWeights();
 
-        const fastllm::Data &expert = model.weight.weight[expertName];
-        const fastllm::Data &ordinary = model.weight.weight[ordinaryName];
+        const weaveinfer::Data &expert = model.weight.weight[expertName];
+        const weaveinfer::Data &ordinary = model.weight.weight[ordinaryName];
         Expect(!expert.numasData.empty() && expert.cpuData == nullptr,
                "AutoWarmup did not register the NUMA MoE expert weight.");
         Expect(ordinary.numasData.empty() && ordinary.cpuData != nullptr,
@@ -11390,9 +11390,9 @@ namespace {
         std::vector<float> actual = RunMergeMoeOnDevice("numa", numasWeights, 8);
         ExpectFloatNear(expected, actual, 1e-4f, 1e-5f,
                         "NUMA INT4_GROUP(32) MergeMOE output");
-        Expect(numasWeights.routedGate.dataType == fastllm::DataType::INT4_GROUP32,
+        Expect(numasWeights.routedGate.dataType == weaveinfer::DataType::INT4_GROUP32,
                "NUMA gate weight did not preserve INT4_GROUP32.");
-        Expect(numasWeights.routedDown.dataType == fastllm::DataType::INT4_GROUP32,
+        Expect(numasWeights.routedDown.dataType == weaveinfer::DataType::INT4_GROUP32,
                "NUMA down weight did not preserve INT4_GROUP32.");
         Expect(numasWeights.routedGate.cpuData == nullptr &&
                    numasWeights.routedDown.cpuData == nullptr,
@@ -11418,9 +11418,9 @@ namespace {
         // Prime NUMA registration with a small batch. INT4_GROUP(128) becomes the
         // internal INT4_GROUP128 format, which FLOAT32 CUDA Linear cannot consume.
         RunMergeMoeOnDevice("numa", numasWeights, 1);
-        Expect(numasWeights.routedGate.dataType == fastllm::DataType::INT4_GROUP128,
+        Expect(numasWeights.routedGate.dataType == weaveinfer::DataType::INT4_GROUP128,
                "NUMA gate weight was not converted to INT4_GROUP128.");
-        Expect(numasWeights.routedDown.dataType == fastllm::DataType::INT4_GROUP128,
+        Expect(numasWeights.routedDown.dataType == weaveinfer::DataType::INT4_GROUP128,
                "NUMA down weight was not converted to INT4_GROUP128.");
 
         // With no CUDA mirror, NUMA must use its CPU implementation. Repeating the
@@ -11500,14 +11500,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--numas-linear") {
-            Expect(fastllm::HasDeviceType("numa"),
+            Expect(weaveinfer::HasDeviceType("numa"),
                    "NUMA Linear regression requires a NUMA device.");
             RunNumasLinearRegression();
             std::cout << "NUMA Linear bitwise regression: PASS\n";
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--numas-dsv4-moe") {
-            Expect(fastllm::HasDeviceType("numa"),
+            Expect(weaveinfer::HasDeviceType("numa"),
                    "DeepSeek-V4 MoE regression requires a NUMA device.");
             RunNumasDeepSeekV4LargeMoeRegression();
             std::cout << "DeepSeek-V4 NUMA MoE bitwise regressions: PASS\n";
@@ -11526,7 +11526,7 @@ int main(int argc, char **argv) {
         }
 #endif
         const char *indexerBenchmark = std::getenv(
-            "FASTLLM_DSV4_CPU_INDEXER_BENCH_LENGTH");
+            "WEAVEINFER_DSV4_CPU_INDEXER_BENCH_LENGTH");
         if (indexerBenchmark != nullptr) {
             RunCpuDeepSeekV4IndexerBenchmark(std::atoi(indexerBenchmark));
             return 0;
@@ -11553,7 +11553,7 @@ int main(int argc, char **argv) {
         RunDeepSeekV4DsparkPrefixSelectionRegression();
         std::cout << "DeepSeek-V4 DSpark prefix selection regression: PASS\n";
 
-        if (fastllm::HasDeviceType("cpu")) {
+        if (weaveinfer::HasDeviceType("cpu")) {
             RunCpuDeepSeekV4HcPreRegression();
             std::cout << "DeepSeek-V4 CPU HcPre token-parallel regression: PASS\n";
             RunCpuDeepSeekV4WindowKVUpdateRegression();
@@ -11565,14 +11565,14 @@ int main(int argc, char **argv) {
         }
 
 #ifdef USE_CUDA
-        if (fastllm::HasDeviceType("cuda")) {
+        if (weaveinfer::HasDeviceType("cuda")) {
             RunDeepSeekV4CudaToCpuMirrorRegression();
             std::cout << "DeepSeek-V4 mixed CUDA/CPU mirror regression: PASS\n";
         }
 #endif
 
-        if (fastllm::HasDeviceType("numa") &&
-            !fastllm::GetFastllmEnv().activateNuma) {
+        if (weaveinfer::HasDeviceType("numa") &&
+            !weaveinfer::GetWeaveInferEnv().activateNuma) {
             RunNumasDeepSeekV4LargeMoeRegression();
             std::cout << "DeepSeek-V4 NUMA large-batch MergeMOE regression: PASS\n";
         }
@@ -11581,7 +11581,7 @@ int main(int argc, char **argv) {
         std::cout << "direct YaRN RoPE cached-reference regression: PASS\n";
 
 #ifdef USE_CUDA
-        if (fastllm::HasDeviceType("cuda")) {
+        if (weaveinfer::HasDeviceType("cuda")) {
             RunCudaLocalExpertRangeMaskRegression();
             std::cout << "cuda local expert range mask regression: PASS\n";
             RunCudaGreedyTieBreakRegression();
@@ -11591,7 +11591,7 @@ int main(int argc, char **argv) {
         }
 #endif
 
-        if (fastllm::HasDeviceType("cpu")) {
+        if (weaveinfer::HasDeviceType("cpu")) {
             RunBFloat16Q8KConversionRegression();
             std::cout << "BF16 to Q8_K/Q8_K32 bytewise regression: PASS\n";
             RunCpuInt4GroupAwqLinearRegression();
@@ -11607,13 +11607,13 @@ int main(int argc, char **argv) {
             ranAny = true;
         }
 
-        if (fastllm::HasDeviceType("disk")) {
+        if (weaveinfer::HasDeviceType("disk")) {
             RunDiskOperatorsRegression();
             std::cout << "disk Linear, Embedding and MergeMOE regression: PASS\n";
             ranAny = true;
         }
 
-        if (fastllm::HasDeviceType("cuda")) {
+        if (weaveinfer::HasDeviceType("cuda")) {
 #ifdef USE_CUDA
 #ifndef USE_ROCM
             RunCudaNVFP4MarlinRegression();
@@ -11689,7 +11689,7 @@ int main(int argc, char **argv) {
             std::cout << "cuda snapshot and paged-batch regressions: SKIP (cuda unavailable)\n";
         }
 
-        if (fastllm::HasDeviceType("numa") && !fastllm::GetFastllmEnv().activateNuma) {
+        if (weaveinfer::HasDeviceType("numa") && !weaveinfer::GetWeaveInferEnv().activateNuma) {
             RunNumasLinearRegression();
             std::cout << "numa Linear bitwise regression: PASS\n";
             RunNumaMoeWarmupRegistrationRegression();
@@ -11707,13 +11707,13 @@ int main(int argc, char **argv) {
 #endif
 #endif
 #ifdef USE_CUDA
-            if (fastllm::HasDeviceType("cuda")) {
+            if (weaveinfer::HasDeviceType("cuda")) {
                 RunNumasCudaPrefillFallbackRegression();
                 std::cout << "numa CUDA-prefill fallback regression: PASS\n";
             }
 #endif
             ranAny = true;
-        } else if (fastllm::HasDeviceType("numa")) {
+        } else if (weaveinfer::HasDeviceType("numa")) {
             std::cout << "numa MergeMOE regression: SKIP (legacy numa device is active)\n";
         } else {
             std::cout << "numa MergeMOE regression: SKIP (numa unavailable)\n";

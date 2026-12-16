@@ -2,8 +2,8 @@
 // Created by huangyuyang on 5/9/24.
 //
 
-#ifndef FASTLLM_GLM5_MOE_DSA_H
-#define FASTLLM_GLM5_MOE_DSA_H
+#ifndef WEAVEINFER_GLM5_MOE_DSA_H
+#define WEAVEINFER_GLM5_MOE_DSA_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Glm5MoeDsaModel: public basellm {
     public:
         Glm5MoeDsaModel (); // 构造函数
@@ -41,8 +41,8 @@ namespace fastllm {
                 const LastTokensManager &lastTokens = LastTokensManager(),
                 std::vector <std::vector <float>*> *logits = nullptr);
 
-        std::vector <int> ForwardBatchV2(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+        std::vector <int> ForwardBatchV2(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                 const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *retLogits);
 
@@ -108,4 +108,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_GLM5_MOE_DSA_H
+#endif //WEAVEINFER_GLM5_MOE_DSA_H

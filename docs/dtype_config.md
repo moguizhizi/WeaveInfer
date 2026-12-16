@@ -12,12 +12,12 @@
 
 下面这条命令会读会读取`UD-Q2_K_S.json`中的的规则来进行动态量化，并部署`api server`
 ```
-ftllm server Qwen3-Next-80B-A3B-Instruct --dtype_config UD-Q2_K_S.json
+weaveinfer server Qwen3-Next-80B-A3B-Instruct --dtype_config UD-Q2_K_S.json
 ```
 
 下面这条命令会读会读取`/root/dtype_config.json`中的的规则来进行动态量化，并导出模型
 ```
-ftllm export Qwen3-Next-80B-A3B-Instruct --dtype_config UD-Q2_K_S.json -o Qwen3-Next-80B-A3B-Instruct-UD-Q2_K_S
+weaveinfer export Qwen3-Next-80B-A3B-Instruct --dtype_config UD-Q2_K_S.json -o Qwen3-Next-80B-A3B-Instruct-UD-Q2_K_S
 ```
 
 # 如何编写配置文件

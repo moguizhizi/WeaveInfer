@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ftllm.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 def parse_args():
@@ -34,7 +34,7 @@ def main() -> None:
     args = parse_args()
     if args.steps <= 0:
         raise ValueError("--steps must be positive")
-    os.environ.setdefault("FASTLLM_SKIP_WARMUP", "1")
+    os.environ.setdefault("WEAVEINFER_SKIP_WARMUP", "1")
     if args.max_batch <= 0:
         args.max_batch = 1
     if args.tokens <= 0:
@@ -45,13 +45,13 @@ def main() -> None:
     input_ids = read_input_ids(args.input_ids)
     model = make_normal_llm_model(args)
     try:
-        from ftllm import llm
+        from weaveinfer import llm
 
         with (Path(args.path) / "config.json").open("r", encoding="utf-8") as handle:
             config = json.load(handle)
         vocab_size = int(config["vocab_size"])
         input_array = (ctypes.c_int * len(input_ids))(*input_ids)
-        handle = llm.fastllm_lib.launch_response_llm_model(
+        handle = llm.weaveinfer_lib.launch_response_llm_model(
             model.model,
             len(input_ids),
             input_array,
@@ -71,7 +71,7 @@ def main() -> None:
         logits: list[np.ndarray] = []
         logits_buffer = (ctypes.c_float * vocab_size)()
         while True:
-            token_id = llm.fastllm_lib.fetch_response_logits_llm_model(
+            token_id = llm.weaveinfer_lib.fetch_response_logits_llm_model(
                 model.model, handle, logits_buffer
             )
             if token_id < 0:

@@ -20,7 +20,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     namespace {
         std::atomic<int> activeResponseContextCount(0);
 
@@ -32,11 +32,11 @@ namespace fastllm {
          * 分页检查，并继续记录模型Forward和结果入队耗时。诊断不改变调度、
          * 分页、同步或后端选择语义。
          *
-         * @return 环境变量FASTLLM_RESPONSE_CPU_TRACE为真值时返回true。
+         * @return 环境变量WEAVEINFER_RESPONSE_CPU_TRACE为真值时返回true。
          */
         static bool ResponseCpuTraceEnabled() {
             static const bool enabled = []() {
-                const char *env = std::getenv("FASTLLM_RESPONSE_CPU_TRACE");
+                const char *env = std::getenv("WEAVEINFER_RESPONSE_CPU_TRACE");
                 if (env == nullptr) {
                     return false;
                 }
@@ -923,7 +923,7 @@ namespace fastllm {
     }
 
     std::string basellm::Response(const std::string &oriInput, RuntimeResult retCb,
-                                  const fastllm::GenerationConfig &generationConfig) {
+                                  const weaveinfer::GenerationConfig &generationConfig) {
         std::string input = oriInput;
         if (this->saveHistoryChat) {
             if (lastKeyValues != nullptr) {
@@ -1047,7 +1047,7 @@ namespace fastllm {
     }
 
     void basellm::ResponseBatch(const std::vector<std::string> &inputs, std::vector<std::string> &outputs,
-                                RuntimeResultBatch retCb, const fastllm::GenerationConfig &generationConfig) {
+                                RuntimeResultBatch retCb, const weaveinfer::GenerationConfig &generationConfig) {
 #ifdef USE_CUDA
         FastllmCudaClearBigBuffer();
 #endif
@@ -1206,32 +1206,32 @@ namespace fastllm {
 #endif
     }
 
-    int basellm::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                         const fastllm::Data &positionIds,
+    int basellm::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                         const weaveinfer::Data &positionIds,
                          std::vector<std::pair<Data, Data>> &pastKeyValues,
-                         const fastllm::GenerationConfig &generationConfig,
-                         const fastllm::LastTokensManager &lastTokens,
+                         const weaveinfer::GenerationConfig &generationConfig,
+                         const weaveinfer::LastTokensManager &lastTokens,
                          std::vector <float> *logits) {
         printf("Unsupport forward.\n");
         exit(0);
     }
 
-    std::vector<int> basellm::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                                           const fastllm::Data &positionIds,
+    std::vector<int> basellm::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                                           const weaveinfer::Data &positionIds,
                                            std::vector<std::pair<Data, Data>> &pastKeyValues,
-                                           const fastllm::GenerationConfig &generationConfig,
-                                           const fastllm::LastTokensManager &lastTokens,
+                                           const weaveinfer::GenerationConfig &generationConfig,
+                                           const weaveinfer::LastTokensManager &lastTokens,
                                            std::vector <std::vector <float>*> *retLogits) {
         printf("Unsupport forward batch.\n");
         exit(0);
     }
 
-    std::vector<int> basellm::ForwardBatch(int batch, const fastllm::Data &inputIds,
+    std::vector<int> basellm::ForwardBatch(int batch, const weaveinfer::Data &inputIds,
                                            const std::vector<Data *> &attentionMask,
                           const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
                           std::vector<std::pair<Data *, Data *>> &pastKeyValues,
                           const std::vector<GenerationConfig> &generationConfigs,
-                          const fastllm::LastTokensManager &lastTokens,
+                          const weaveinfer::LastTokensManager &lastTokens,
                           std::vector <std::vector <float>*> *logits) {
         std::vector <int> ret;
         int cur = 0;
@@ -1255,23 +1255,23 @@ namespace fastllm {
         return ret;
     }
 
-    std::vector<int> basellm::ForwardV2(int batch, const fastllm::Data &inputIds,
+    std::vector<int> basellm::ForwardV2(int batch, const weaveinfer::Data &inputIds,
                                            const std::vector<Data *> &attentionMask,
                           const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
                           std::vector<std::pair<Data *, Data *>> &pastKeyValues,
                           const std::vector<GenerationConfig> &generationConfigs,
-                          const fastllm::LastTokensManager &lastTokens,
+                          const weaveinfer::LastTokensManager &lastTokens,
                           std::vector <std::vector <float>*> *logits) {
         printf("Unsupport ForwardV2.\n");
         exit(0);
     }
 
-    std::vector<int> basellm::ForwardGPU(int batch, const fastllm::Data &inputIds,
+    std::vector<int> basellm::ForwardGPU(int batch, const weaveinfer::Data &inputIds,
                                            const std::vector<Data *> &attentionMask,
                           const std::vector<Data *> &positionIds, const std::vector<int> &seqLens,
                           std::vector<std::pair<Data *, Data *>> &pastKeyValues,
                           const std::vector<GenerationConfig> &generationConfigs,
-                          const fastllm::LastTokensManager &lastTokens,
+                          const weaveinfer::LastTokensManager &lastTokens,
                           std::vector <std::vector <float>*> *logits) {
         return ForwardV2(batch, inputIds, attentionMask, positionIds, seqLens,
                          pastKeyValues, generationConfigs, lastTokens, logits);
@@ -1303,7 +1303,7 @@ namespace fastllm {
         int maxTotalLens = 0;
         int totalPages = 0;
         int pagesLimit = 0; // 默认为totalPages的80%，Prefill不会让已用分页超过此限制
-        int pageLen = fastllm::GetPageLen();
+        int pageLen = weaveinfer::GetPageLen();
 
         int maxBatch = 512;
         if (model->maxBatch > 0) {
@@ -1331,7 +1331,7 @@ namespace fastllm {
             interleaveActivePrefill = true;
         }
         if (const char *limitEnv =
-                std::getenv("FASTLLM_ACTIVE_PREFILL_TOKEN_LIMIT")) {
+                std::getenv("WEAVEINFER_ACTIVE_PREFILL_TOKEN_LIMIT")) {
             int configuredLimit = std::atoi(limitEnv);
             if (configuredLimit <= 0) {
                 activePrefillTokenLimit = batchedPrefillTokenLimit;
@@ -1632,17 +1632,17 @@ namespace fastllm {
             model->model_type == "qwen3" ||
             model->model_type == "qwen3_moe" ||
             model->model_type == "qwen3_5";
-        const bool printProfile = GetFastllmEnv().printProfile;
+        const bool printProfile = GetWeaveInferEnv().printProfile;
         int idlePrefillBatchWaitUs =
             useGPUForward && maxBatch > 1 && model->model_type == "qwen3_5" ?
             50000 : 0;
         int idlePrefillBatchQuietUs = idlePrefillBatchWaitUs > 0 ? 20000 : 0;
         if (useGPUForward && maxBatch > 1) {
-            const char *waitEnv = std::getenv("FASTLLM_IDLE_PREFILL_BATCH_WAIT_US");
+            const char *waitEnv = std::getenv("WEAVEINFER_IDLE_PREFILL_BATCH_WAIT_US");
             if (waitEnv != nullptr) {
                 idlePrefillBatchWaitUs = std::max(0, std::atoi(waitEnv));
             }
-            const char *quietEnv = std::getenv("FASTLLM_IDLE_PREFILL_BATCH_QUIET_US");
+            const char *quietEnv = std::getenv("WEAVEINFER_IDLE_PREFILL_BATCH_QUIET_US");
             if (quietEnv != nullptr) {
                 idlePrefillBatchQuietUs = std::max(0, std::atoi(quietEnv));
             }
@@ -2749,7 +2749,7 @@ namespace fastllm {
     }
 
     int basellm::LaunchResponseTokens(const std::vector<int> &inputTokens,
-                                      const fastllm::GenerationConfig &generationConfig,
+                                      const weaveinfer::GenerationConfig &generationConfig,
                                       const std::map <std::string, std::vector <Data*> > &multimodalInput) {
         mainLoopLocker.lock();
         if (mainLoop == nullptr) {
@@ -2760,7 +2760,7 @@ namespace fastllm {
                     }, this);
                 } else {
                     bool useNewEngine = this->use_new_engine;
-                    const char *envVal = std::getenv("USE_OLD_ENGINE");
+                    const char *envVal = std::getenv("WEAVEINFER_USE_OLD_ENGINE");
                     if (envVal != nullptr) {
                         std::string val(envVal);
                         std::transform(val.begin(), val.end(), val.begin(), ::tolower);
@@ -2819,8 +2819,8 @@ namespace fastllm {
                     } else {
                         maxTotalLens = kvCacheLimit / 1024 / 1024;
                     }
-                    if (fastllm::GetMaxTokens() > 0) {
-                        maxTotalLens = fastllm::GetMaxTokens();
+                    if (weaveinfer::GetMaxTokens() > 0) {
+                        maxTotalLens = weaveinfer::GetMaxTokens();
                     }
                     if (model->tokensLimit > 0) {
                         maxTotalLens = model->tokensLimit;
@@ -2845,7 +2845,7 @@ namespace fastllm {
 
                     auto lastRecordTime = std::chrono::system_clock::now();
                     long long genTokens = 0;
-                    const bool printProfile = GetFastllmEnv().printProfile;
+                    const bool printProfile = GetWeaveInferEnv().printProfile;
                     while (true) {
                         if (model->isFree) {
                             break;
@@ -3488,8 +3488,8 @@ namespace fastllm {
 
     // 根据输入的tokens生成LLM推理的输入
     void basellm::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
-                                     const std::vector<std::map<std::string, int>> &params, fastllm::Data &inputIds,
-                                     fastllm::Data &attentionMask, fastllm::Data &positionIds) {
+                                     const std::vector<std::map<std::string, int>> &params, weaveinfer::Data &inputIds,
+                                     weaveinfer::Data &attentionMask, weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);
@@ -3686,7 +3686,7 @@ namespace fastllm {
     }
 
     JinjaVar ChatMessagesToJinjaVar(const ChatMessages &messages) {
-        JinjaVar ret = {{"messages", fastllm::JinjaArray {}}};
+        JinjaVar ret = {{"messages", weaveinfer::JinjaArray {}}};
         for (auto &message : messages) {
             auto msg = JinjaVar({
                 {"role", message.first},
@@ -3702,8 +3702,8 @@ namespace fastllm {
             }
             ret["messages"].arrayValue.push_back(msg);
         }
-        ret["add_generation_prompt"] = fastllm::JinjaVar{1};
-        ret["tools"] = fastllm::JinjaVar{std::vector <JinjaVar>()};
+        ret["add_generation_prompt"] = weaveinfer::JinjaVar{1};
+        ret["tools"] = weaveinfer::JinjaVar{std::vector <JinjaVar>()};
         return ret;
     }
 
@@ -3995,7 +3995,7 @@ namespace fastllm {
 
     void basellm::AutoWarmup() {
         ReportModelLoadProgress("warmup", 0, 1);
-        if (GetFastllmEnv().skipWarmup) {
+        if (GetWeaveInferEnv().skipWarmup) {
             ReportModelLoadProgress("warmup", 1, 1);
             return;
         }
@@ -4065,7 +4065,7 @@ namespace fastllm {
         Prepare();
         WarmupNumaMoeWeights();
 
-        int pageLen = fastllm::GetPageLen();
+        int pageLen = weaveinfer::GetPageLen();
         int len = this->GetChunkedPrefillSize();
         int cacheSizingLen = len;
         auto usesDiskDevice = [](const std::map<std::string, int> &deviceMap) {
@@ -4089,13 +4089,13 @@ namespace fastllm {
             }
             len = 1;
         }
-        bool autoCalcPages = (fastllm::GetMaxTokens() <= 0);
-        if (!autoCalcPages && fastllm::GetMaxTokens() > 0 && pageLen > 0) {
-            int maxWarmupLen = std::max(1, fastllm::GetMaxTokens() - pageLen);
+        bool autoCalcPages = (weaveinfer::GetMaxTokens() <= 0);
+        if (!autoCalcPages && weaveinfer::GetMaxTokens() > 0 && pageLen > 0) {
+            int maxWarmupLen = std::max(1, weaveinfer::GetMaxTokens() - pageLen);
             if (len > maxWarmupLen) {
                 if (this->verbose) {
                     printf("[Fastllm] AutoWarmup prefill length clamped from %d to %d by explicit KV cache token limit %d.\n",
-                           len, maxWarmupLen, fastllm::GetMaxTokens());
+                           len, maxWarmupLen, weaveinfer::GetMaxTokens());
                 }
                 len = maxWarmupLen;
             }
@@ -4146,7 +4146,7 @@ namespace fastllm {
             // Disk mode may shorten only the synthetic forward. Preserve the
             // normal KV-cache capacity derived from the configured chunk size.
             minPages = cacheSizingLen / pageLen + 2;
-            fastllm::SetMaxTokens(minPages * pageLen);
+            weaveinfer::SetMaxTokens(minPages * pageLen);
         }
 
 #ifdef USE_CUDA
@@ -4157,7 +4157,7 @@ namespace fastllm {
             // decode path and leaves decode-side CUDA state incompatible with the
             // later batch graph capture.
             const int weightWarmupLen =
-                (GetFastllmEnv().cudaGraph && this->model_type == "step3p5") ? 2 : 1;
+                (GetWeaveInferEnv().cudaGraph && this->model_type == "step3p5") ? 2 : 1;
             if (weightWarmupLen > 1) {
                 printf("[Fastllm] Step3.5 CUDA graph: use AutoWarmup weight prefill forward.\n");
             }
@@ -4477,8 +4477,8 @@ namespace fastllm {
         auto runSamplingPrefillWarmup = [&](int targetBatch, const char *label) {
             int warmLen = len;
             int budgetPages = 0;
-            if (pageLen > 0 && fastllm::GetMaxTokens() > 0) {
-                budgetPages = (fastllm::GetMaxTokens() + pageLen - 1) / pageLen;
+            if (pageLen > 0 && weaveinfer::GetMaxTokens() > 0) {
+                budgetPages = (weaveinfer::GetMaxTokens() + pageLen - 1) / pageLen;
                 warmLen = std::min(warmLen, budgetPages * pageLen);
             }
             if (warmLen <= 2 || targetBatch <= 1) {
@@ -4699,7 +4699,7 @@ namespace fastllm {
                 recordLimit(limit);
             };
             bool skipShortWarmupForward =
-                GetFastllmEnv().cudaGraph && this->model_type == "step3p5";
+                GetWeaveInferEnv().cudaGraph && this->model_type == "step3p5";
             if (skipShortWarmupForward) {
                 printf("[Fastllm] Step3.5 CUDA graph: skip AutoWarmup pre-page buffer warmup.\n");
             } else {
@@ -4812,7 +4812,7 @@ namespace fastllm {
                     int id = it.first;
                     long long perPageOnDevice = it.second;
                     if (id >= 0 && id < (int)freeSizes.size() && id < (int)totalSizes.size()) {
-                        long long reserved = (long long)(totalSizes[id] * (1.0 - fastllm::GetGpuMemRatio()));
+                        long long reserved = (long long)(totalSizes[id] * (1.0 - weaveinfer::GetGpuMemRatio()));
                         long long rawAvail = freeSizes[id] - reserved;
                         long long runtimeHeadroom = getCudaRuntimeHeadroom(id, rawAvail);
                         long long servingReserve = std::max(
@@ -4840,14 +4840,14 @@ namespace fastllm {
                     }
                 }
                 if (autoCalcPages && maxPages > 0 && maxPages < INT_MAX) {
-                    fastllm::SetMaxTokens(maxPages * pageLen);
+                    weaveinfer::SetMaxTokens(maxPages * pageLen);
                     updatedPages = true;
                     calculatedMaxPages = maxPages;
                     printf("Auto set cache pages (multi-gpu): %d (tokens: %d).\n",
                            maxPages, maxPages * pageLen);
                     for (int id : deviceIds) {
                         if (id < (int)freeSizes.size() && id < (int)totalSizes.size()) {
-                            long long rawAvail = freeSizes[id] - (long long)(totalSizes[id] * (1.0 - fastllm::GetGpuMemRatio()));
+                            long long rawAvail = freeSizes[id] - (long long)(totalSizes[id] * (1.0 - weaveinfer::GetGpuMemRatio()));
                             long long servingReserve = std::max(
                                 0LL, this->GetAutoWarmupCudaServingReserveBytes(id));
                             long long avail = rawAvail - getCudaRuntimeHeadroom(id, rawAvail) -
@@ -4869,7 +4869,7 @@ namespace fastllm {
                     cacheBytesPerPage = deviceBytesPerPage.begin()->second;
                     cacheDeviceId = deviceBytesPerPage.begin()->first;
                     if (cacheDeviceId < (int)freeSizes.size() && cacheDeviceId < (int)totalSizes.size()) {
-                        long long reserved = (long long)(totalSizes[cacheDeviceId] * (1.0 - fastllm::GetGpuMemRatio()));
+                        long long reserved = (long long)(totalSizes[cacheDeviceId] * (1.0 - weaveinfer::GetGpuMemRatio()));
                         long long rawAvail = freeSizes[cacheDeviceId] - reserved;
                         long long runtimeHeadroom = getCudaRuntimeHeadroom(cacheDeviceId, rawAvail);
                         long long servingReserve = std::max(
@@ -4887,7 +4887,7 @@ namespace fastllm {
                 if (autoCalcPages && cacheAvail > 0 && cacheBytesPerPage > 0) {
                     int maxPages = fitPagesWithLinearReserve(cacheDeviceId, cacheAvail, cacheBytesPerPage);
                     if (maxPages > 0) {
-                        fastllm::SetMaxTokens(maxPages * pageLen);
+                        weaveinfer::SetMaxTokens(maxPages * pageLen);
                         updatedPages = true;
                         calculatedMaxPages = maxPages;
                         printf("Auto set cache pages: %d (tokens: %d, avail: %.2f GB).\n",
@@ -4947,7 +4947,7 @@ namespace fastllm {
                 warmupMaxBatch = NormalizeMaxBatchByModelCapability(this, warmupMaxBatch);
                 const int configuredWarmupMaxBatch = warmupMaxBatch;
                 warmupMaxBatch = std::max(
-                    1, std::min(warmupMaxBatch, fastllm::GetMaxTokens() / 128));
+                    1, std::min(warmupMaxBatch, weaveinfer::GetMaxTokens() / 128));
                 if (warmupMaxBatch < configuredWarmupMaxBatch &&
                     this->ShouldEnforceAutoWarmupRuntimeBatchLimit()) {
                     // fitPagesWithLinearReserve() has already accounted for the
@@ -4965,7 +4965,7 @@ namespace fastllm {
                 }
                 printf("[Fastllm] AutoWarmup CUDA batch warmup up to %d.\n", warmupMaxBatch);
                 int warmupTotalPages = pageLen > 0 ?
-                    std::max(1, (fastllm::GetMaxTokens() + pageLen - 1) / pageLen) : 0;
+                    std::max(1, (weaveinfer::GetMaxTokens() + pageLen - 1) / pageLen) : 0;
                 int warmupAddPrefillBatch = warmupTotalPages > 0 ?
                     std::max(1, std::min(warmupMaxBatch, warmupTotalPages * 4 / 5)) : warmupMaxBatch;
 
@@ -5002,7 +5002,7 @@ namespace fastllm {
                     }
 
                     int currentPages = std::max(
-                        1, (fastllm::GetMaxTokens() + pageLen - 1) / pageLen);
+                        1, (weaveinfer::GetMaxTokens() + pageLen - 1) / pageLen);
                     int calibratedPages = currentPages;
                     auto freeBeforeRuntime = FastllmCudaGetFreeSizes();
                     auto totalBeforeRuntime = FastllmCudaGetTotalSizes();
@@ -5025,7 +5025,7 @@ namespace fastllm {
                             finalSafety, 512LL * 1024LL * 1024LL);
                         long long targetFree =
                             (long long)(totalBeforeRuntime[id] *
-                                        (1.0 - fastllm::GetGpuMemRatio())) +
+                                        (1.0 - weaveinfer::GetGpuMemRatio())) +
                             finalSafety +
                             std::max(
                                 0LL,
@@ -5078,7 +5078,7 @@ namespace fastllm {
 
                     autoWarmupPagedCacheManager = nullptr;
                     ClearAllPagedCacheManagers();
-                    fastllm::SetMaxTokens(calibratedPages * pageLen);
+                    weaveinfer::SetMaxTokens(calibratedPages * pageLen);
                     calculatedMaxPages = calibratedPages;
                     runUniformBatchWarmup(1, 1, false);
                     printCudaWarmupPoolStats(
@@ -5101,7 +5101,7 @@ namespace fastllm {
                     if (!updatedPages || pageLen <= 0 || deviceBytesPerPage.empty()) {
                         return false;
                     }
-                    int currentPages = std::max(1, (fastllm::GetMaxTokens() + pageLen - 1) / pageLen);
+                    int currentPages = std::max(1, (weaveinfer::GetMaxTokens() + pageLen - 1) / pageLen);
                     auto freeAfterWarmup = FastllmCudaGetFreeSizes();
                     auto totalAfterWarmup = FastllmCudaGetTotalSizes();
                     long long targetPages = LLONG_MAX;
@@ -5122,7 +5122,7 @@ namespace fastllm {
                             std::max(128LL * 1024LL * 1024LL, totalAfterWarmup[id] / 200);
                         finalSafety = std::min(finalSafety, 512LL * 1024LL * 1024LL);
                         long long targetFree =
-                            (long long)(totalAfterWarmup[id] * (1.0 - fastllm::GetGpuMemRatio())) +
+                            (long long)(totalAfterWarmup[id] * (1.0 - weaveinfer::GetGpuMemRatio())) +
                             finalSafety;
                         targetFree += std::max(
                             0LL,
@@ -5198,7 +5198,7 @@ namespace fastllm {
                     }
                     autoWarmupPagedCacheManager = nullptr;
                     ClearAllPagedCacheManagers();
-                    fastllm::SetMaxTokens(calibratedPages * pageLen);
+                    weaveinfer::SetMaxTokens(calibratedPages * pageLen);
                     calculatedMaxPages = calibratedPages;
                     runUniformBatchWarmup(1, 1, false);
                     printCudaWarmupPoolStats("calibrated paged cache allocation");
@@ -5256,8 +5256,8 @@ namespace fastllm {
                 printf("[Fastllm] AddPrefill Pages limit: %d pages (80%% of %d).\n", totalPages * 4 / 5, totalPages);
                 printf("[Fastllm] Batch limit: %d.\n", mBatch);
             }
-        } else if (fastllm::GetMaxTokens() > 0) {
-            int totalPages = (fastllm::GetMaxTokens() + pageLen - 1) / pageLen;
+        } else if (weaveinfer::GetMaxTokens() > 0) {
+            int totalPages = (weaveinfer::GetMaxTokens() + pageLen - 1) / pageLen;
             int cachePageLen = pageLen;
             this->tokensLimit = totalPages * cachePageLen;
             this->promptLimit = (totalPages * 4 / 5) * cachePageLen;

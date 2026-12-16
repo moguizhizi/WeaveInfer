@@ -3,7 +3,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     struct NumaDetector {
         bool canUseNuma = true;
 
@@ -227,8 +227,8 @@ namespace fastllm {
         if (coresPerNuma <= 0) {
             coresPerNuma = 1;
         }
-        // 读取环境变量 FT_NUMAS
-        const char* ftNumas = std::getenv("FT_NUMAS");
+        // 读取环境变量 WEAVEINFER_NUMA_NODES
+        const char* ftNumas = std::getenv("WEAVEINFER_NUMA_NODES");
         if (ftNumas != nullptr) {
             int envNumaCnt = std::atoi(ftNumas);
             if (envNumaCnt > 0 && envNumaCnt <= systemNumaNodes) {
@@ -239,8 +239,8 @@ namespace fastllm {
         } else {
             numaCnt = systemNumaNodes;
         }
-        // 读取环境变量 FT_THREADS
-        const char* ftThreads = std::getenv("FT_THREADS");
+        // 读取环境变量 WEAVEINFER_THREADS
+        const char* ftThreads = std::getenv("WEAVEINFER_THREADS");
         if (ftThreads != nullptr) {
             int envThreads = std::atoi(ftThreads);
             if (envThreads > 0) {
@@ -249,8 +249,8 @@ namespace fastllm {
                 threads = numaCnt * std::max(1, coresPerNuma / 2 - 2);
             }
         } else {
-            if (GetFastllmEnv().numaThreads > 0) {
-                threads = numaCnt * GetFastllmEnv().numaThreads;
+            if (GetWeaveInferEnv().numaThreads > 0) {
+                threads = numaCnt * GetWeaveInferEnv().numaThreads;
             } else {
                 threads = numaCnt * std::max(1, coresPerNuma / 2 - 2);
             }
@@ -310,7 +310,7 @@ namespace fastllm {
             }
         }
 
-        std::vector<fastllm::BindCPUOp*> ops;
+        std::vector<weaveinfer::BindCPUOp*> ops;
         ops.resize(this->threads);
         for (int i = 0; i < this->numaCnt; i++) {
             for (int j = 0; j < this->numaToCpuDict[i].size(); j++) {

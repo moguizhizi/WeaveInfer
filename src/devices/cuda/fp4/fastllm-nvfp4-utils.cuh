@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace fastllm_nvfp4 {
+namespace weaveinfer_nvfp4 {
 
 // Match vLLM's NVFP4 activation quantization policy: CUDA 12.9 added the
 // 256-bit PTX load used by PACK16; CUDA 12.8 uses PACK8 and 128-bit loads.
@@ -234,4 +234,4 @@ inline size_t SwizzledScaleBytes(int rows, int columns) {
     return (size_t)roundedRows * roundedScaleColumns;
 }
 
-} // namespace fastllm_nvfp4
+} // namespace weaveinfer_nvfp4

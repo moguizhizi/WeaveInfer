@@ -4,29 +4,29 @@ Qwen3是阿里巴巴出品的系列模型
 
 ### 安装 WeaveInfer
 
-在独立虚拟环境中按[线程后端安装说明](../README.md#线程后端)从源码构建。安装后使用 `ftllm` 命令。
+在独立虚拟环境中按[线程后端安装说明](../README.md#线程后端)从源码构建。安装后使用 `weaveinfer` 命令。
 
 ### 运行示例
 
 #### 命令行聊天：
 
 ```
-ftllm run fastllm/Qwen3-235B-A22B-INT4MIX
-ftllm run Qwen/Qwen3-30B-A3B
+weaveinfer run fastllm/Qwen3-235B-A22B-INT4MIX
+weaveinfer run Qwen/Qwen3-30B-A3B
 ```
 
 #### webui:
 
 ```
-ftllm webui fastllm/Qwen3-235B-A22B-INT4MIX
-ftllm webui Qwen/Qwen3-30B-A3B
+weaveinfer webui fastllm/Qwen3-235B-A22B-INT4MIX
+weaveinfer webui Qwen/Qwen3-30B-A3B
 ```
 
 #### api server (openai风格):
 
 ```
-ftllm server fastllm/Qwen3-235B-A22B-INT4MIX
-ftllm server Qwen/Qwen3-30B-A3B
+weaveinfer server fastllm/Qwen3-235B-A22B-INT4MIX
+weaveinfer server Qwen/Qwen3-30B-A3B
 ```
 
 #### 参数建议
@@ -36,7 +36,7 @@ ftllm server Qwen/Qwen3-30B-A3B
 - 硬思考模式: 千问3的独有模式，该模式默认打开，可以通过enable_thinking参数来关闭，关闭后模型将不生成思考。例如
 
 ```bash
-ftllm server Qwen/Qwen3-30B-A3B --enable_thinking false
+weaveinfer server Qwen/Qwen3-30B-A3B --enable_thinking false
 ```
 
 - 推理设备: 非MOE模型默认使用显卡推理，若显存容量不足希望使用纯CPU推理，可以设置`--device cpu`, 或`--device numa`使用多路numa加速
@@ -45,8 +45,8 @@ ftllm server Qwen/Qwen3-30B-A3B --enable_thinking false
 
 - MOE模型（Qwen3-30B-A3B, Qwen3-235B-A22B）默认使用cpu+gpu混合推理，若希望使用cuda推理需要指定device参数，例如
 ``` bash
-ftllm server Qwen/Qwen3-30B-A3B --device cuda --dtype int4g256
-ftllm server Qwen/Qwen3-30B-A3B --device cuda --dtype int8
+weaveinfer server Qwen/Qwen3-30B-A3B --device cuda --dtype int4g256
+weaveinfer server Qwen/Qwen3-30B-A3B --device cuda --dtype int8
 ```
 
 - 更多参数信息可参考 [常用参数](../README.md#常用参数)
@@ -58,8 +58,8 @@ ftllm server Qwen/Qwen3-30B-A3B --device cuda --dtype int8
 可以设定环境变量来激活多NUMA节点加速（PIP版本可直接激活，源码安装时需要在编译时加入-DUSE_NUMAS=ON选项）
 
 ```
-export FASTLLM_ACTIVATE_NUMA=ON
-# export FASTLLM_NUMA_THREADS=27 # 选用，这个变量用于设定每个numa节点开启的线程数
+export WEAVEINFER_ACTIVATE_NUMA=ON
+# export WEAVEINFER_NUMA_THREADS=27 # 选用，这个变量用于设定每个numa节点开启的线程数
 ```
 
 #### 本地模型
@@ -68,7 +68,7 @@ export FASTLLM_ACTIVATE_NUMA=ON
 则可以用如下命令启动（webui, server类似）
 
 ```
-ftllm run /mnt/Qwen/Qwen3-30B-A3B
+weaveinfer run /mnt/Qwen/Qwen3-30B-A3B
 ```
 
 ### 模型下载
@@ -76,5 +76,5 @@ ftllm run /mnt/Qwen/Qwen3-30B-A3B
 可以使用如下命令将模型下载到本地
 
 ```
-ftllm download Qwen/Qwen3-30B-A3B
+weaveinfer download Qwen/Qwen3-30B-A3B
 ```

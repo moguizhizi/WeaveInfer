@@ -18,7 +18,7 @@ import uuid
 
 import numpy as np
 
-from fastllm_pytools.pd.http import rpc
+from weaveinfer.pd.http import rpc
 from generation_alignment import compare_generation_top5
 from run_process_tp import ROOT, capture, save_report
 from run_qwen3_shards import partition, save_fixture
@@ -58,8 +58,8 @@ def trace_decode():
      * 仅在本测试的 D 服务启用原生 step 的 Top5 返回，原请求仍经正式 CLI、调度和采样。
      * @return CLI 退出值。候选取证失败时沿用正式会话的异常传播，不另跑一次生成。
      */"""
-    from fastllm_pytools.cli import main as cli
-    from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
+    from weaveinfer.cli import main as cli
+    from weaveinfer.qwen3_process_session import Qwen3ProcessSession
     original = Qwen3ProcessSession.pd_command
     path = Path(sys.argv[2])
     del sys.argv[1:3]
@@ -297,12 +297,12 @@ def start_router(stack, root, model, endpoints, direction, token, *, model_id=No
     folder.mkdir()
     port = local_port()
     url = f'http://127.0.0.1:{port}'
-    cmd = [sys.executable, '-m', 'fastllm_pytools.cli', 'router', str(model),
+    cmd = [sys.executable, '-m', 'weaveinfer.cli', 'router', str(model),
            '--prefill', endpoints['p'], '--decode', endpoints['d'], '--kv-mode', direction,
            '--host', '127.0.0.1', '--port', str(port), '--request-timeout', '120']
     if model_id:
         cmd.extend(['--pd-model-id', model_id])
-    env = dict(os.environ, FT_PD_TOKEN=token)
+    env = dict(os.environ, WEAVEINFER_PD_TOKEN=token)
     process = start_process(stack, folder, cmd, env)
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
@@ -402,10 +402,10 @@ def run_case(folder, build, devices, model, cfg, refs, row, baseline):
             path, mode = folder / role, row[role]
             prefix = ([sys.executable, str(Path(__file__).resolve()), '--trace-decode', str(path / 'steps.jsonl')]
                       if role == 'd' else None)
-            env = dict(FT_PD_TOKEN=token, FT_PD_CORE_LIBRARY=str(build / '_pd_core.so'),
-                       FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR=str(model.parent / f'tp{tp}'),
-                       FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sorted(refs[tp][0])),
-                       FASTLLM_PAGED_EXPERT_AUDIT='1')
+            env = dict(WEAVEINFER_PD_TOKEN=token, WEAVEINFER_PD_CORE_LIBRARY=str(build / '_pd_core.so'),
+                       WEAVEINFER_WEIGHT_OFFLOAD_REFERENCE_DIR=str(model.parent / f'tp{tp}'),
+                       WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sorted(refs[tp][0])),
+                       WEAVEINFER_PAGED_EXPERT_AUDIT='1')
             health = service(stack, folder, model, build, role, visible, tp, flags(mode), '', 180,
                              extra_env=env, prefix=prefix)
             endpoints[role] = (path / 'endpoint.txt').read_text()
@@ -520,7 +520,7 @@ def main():
     try:
         cache = (build / 'CMakeCache.txt').read_text()
         meta['arch'] = re.search(r'^CUDA_ARCH:[^=]+=(.+)$', cache, re.M)[1]
-        os.environ['FT_PD_CORE_LIBRARY'] = str(build / '_pd_core.so')
+        os.environ['WEAVEINFER_PD_CORE_LIBRARY'] = str(build / '_pd_core.so')
         os.environ['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tools'), os.environ.get('PYTHONPATH', '')])
         os.environ['TOKENIZERS_PARALLELISM'] = 'false'
         available = capture(['nvidia-smi', '--query-gpu=uuid', '--format=csv,noheader']).splitlines()

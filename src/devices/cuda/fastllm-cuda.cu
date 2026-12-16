@@ -5,7 +5,7 @@
 #include <thrust/copy.h>
 #include <thrust/functional.h> */
 
-#define FASTLLM_CUDA_NO_MALLOC_CHECK_MACRO
+#define WEAVEINFER_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
 #include "fastllm.h"
 #include "utils/utils.h"
@@ -35,11 +35,11 @@ extern "C" bool FastllmNcclGraphPeerCopy(int dstDevice, void *dst,
                                           int srcDevice, const void *src,
                                           size_t bytes);
 
-static bool FastllmCudaDataHasDenseStrides(const fastllm::Data &data);
-static bool FastllmCudaResolveDataDeviceId(const fastllm::Data &data,
+static bool FastllmCudaDataHasDenseStrides(const weaveinfer::Data &data);
+static bool FastllmCudaResolveDataDeviceId(const weaveinfer::Data &data,
                                            int &device);
-static bool FastllmCudaDataCanShareDevice(const fastllm::Data &reference,
-                                          const fastllm::Data &other);
+static bool FastllmCudaDataCanShareDevice(const weaveinfer::Data &reference,
+                                          const weaveinfer::Data &other);
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <execinfo.h>
@@ -131,9 +131,9 @@ static std::mutex fastllmCudaMallocCheckMutex;
 // whole-step capture. External allocator threads must not reuse those pointers
 // while capture finalization is deciding which idle blocks the graph owns.
 enum FastllmCudaGraphPoolPhase {
-    FASTLLM_CUDA_GRAPH_POOL_IDLE = 0,
-    FASTLLM_CUDA_GRAPH_POOL_CAPTURING = 1,
-    FASTLLM_CUDA_GRAPH_POOL_FINALIZING = 2,
+    WEAVEINFER_CUDA_GRAPH_POOL_IDLE = 0,
+    WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING = 1,
+    WEAVEINFER_CUDA_GRAPH_POOL_FINALIZING = 2,
 };
 
 struct FastllmCudaGraphCaptureIdentity {
@@ -144,7 +144,7 @@ struct FastllmCudaGraphCaptureIdentity {
 
 static std::mutex fastllmCudaGraphPoolMutex;
 static std::atomic<int> fastllmCudaGraphPoolPhase(
-    FASTLLM_CUDA_GRAPH_POOL_IDLE);
+    WEAVEINFER_CUDA_GRAPH_POOL_IDLE);
 static std::set<void*> fastllmCudaGraphPoolTouchedDuringCapture;
 static std::set<std::pair<int, unsigned long long>>
     fastllmCudaGraphPoolCaptureIds;
@@ -153,7 +153,7 @@ static FastllmCudaGraphCaptureIdentity
 FastllmCudaGraphCurrentCaptureIdentity() {
     FastllmCudaGraphCaptureIdentity identity;
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) !=
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
         return identity;
     }
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
@@ -184,7 +184,7 @@ static void FastllmCudaGraphRegisterCurrentCapture() {
     }
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) ==
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
         fastllmCudaGraphPoolCaptureIds.insert(
             std::make_pair(identity.device, identity.id));
     }
@@ -204,7 +204,7 @@ static bool FastllmCudaGraphCaptureIdentityRegisteredLocked(
 static bool FastllmCudaGraphPoolPointerReusableLocked(
         void *ptr, const FastllmCudaGraphCaptureIdentity &identity) {
     int phase = fastllmCudaGraphPoolPhase.load(std::memory_order_acquire);
-    if (phase == FASTLLM_CUDA_GRAPH_POOL_IDLE) {
+    if (phase == WEAVEINFER_CUDA_GRAPH_POOL_IDLE) {
         return true;
     }
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
@@ -213,14 +213,14 @@ static bool FastllmCudaGraphPoolPointerReusableLocked(
         return true;
     }
     return fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) ==
-               FASTLLM_CUDA_GRAPH_POOL_CAPTURING &&
+               WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING &&
            FastllmCudaGraphCaptureIdentityRegisteredLocked(identity);
 }
 
 static bool FastllmCudaGraphPoolPointerProtectedLocked(void *ptr) {
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     return fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) !=
-               FASTLLM_CUDA_GRAPH_POOL_IDLE &&
+               WEAVEINFER_CUDA_GRAPH_POOL_IDLE &&
            fastllmCudaGraphPoolTouchedDuringCapture.find(ptr) !=
                fastllmCudaGraphPoolTouchedDuringCapture.end();
 }
@@ -229,7 +229,7 @@ static bool FastllmCudaGraphPoolBeforeFreeLocked(
         void *ptr, const FastllmCudaGraphCaptureIdentity &identity) {
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) ==
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING &&
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING &&
         FastllmCudaGraphCaptureIdentityRegisteredLocked(identity)) {
         fastllmCudaGraphPoolTouchedDuringCapture.insert(ptr);
     }
@@ -239,12 +239,12 @@ static bool FastllmCudaGraphPoolBeforeFreeLocked(
 static void FastllmCudaGraphPoolAfterAllocLocked(
         void *ptr, const FastllmCudaGraphCaptureIdentity &identity) {
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) !=
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
         return;
     }
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) ==
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING &&
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING &&
         FastllmCudaGraphCaptureIdentityRegisteredLocked(identity)) {
         fastllmCudaGraphPoolTouchedDuringCapture.insert(ptr);
     }
@@ -274,7 +274,7 @@ bool FastllmCudaGetNcclForceSync() {
 static void FastllmCudaPrintMallocStack(size_t size, const char *file, int line, bool rejected) {
     std::lock_guard<std::mutex> lock(fastllmCudaMallocCheckMutex);
     fprintf(stderr,
-            "[FASTLLM_CUDA_MEM_CHECK] cudaMalloc %s size=%zu bytes (%.2f MB) at %s:%d\n",
+            "[WEAVEINFER_CUDA_MEM_CHECK] cudaMalloc %s size=%zu bytes (%.2f MB) at %s:%d\n",
             rejected ? "rejected" : "called",
             size,
             (double)size / (1024.0 * 1024.0),
@@ -307,12 +307,12 @@ cudaError_t FastllmCudaCheckedMalloc(void **ret, size_t size, const char *file, 
     // few call stacks even when the verbose startup allocation audit is off, so
     // a frozen server can identify the missing warmup path without flooding the
     // log after the first failure cascades through concurrent requests.
-    if (fastllm::GetFastllmEnv().cudaMemCheck ||
+    if (weaveinfer::GetWeaveInferEnv().cudaMemCheck ||
         (rejected && rejectLogIndex < 4)) {
         FastllmCudaPrintMallocStack(size, file, line, rejected);
     }
     // The serving frontend arms this freeze only when
-    // FASTLLM_CUDA_MEM_CHECK is enabled.
+    // WEAVEINFER_CUDA_MEM_CHECK is enabled.
     if (rejected) {
         if (ret != nullptr) {
             *ret = nullptr;
@@ -327,7 +327,7 @@ cudaError_t FastllmCudaCheckedMalloc(void **ret, size_t size, const char *file, 
 }
 
 void DisableCudaMalloc() {
-    if (!fastllm::GetFastllmEnv().cudaMemCheck) {
+    if (!weaveinfer::GetWeaveInferEnv().cudaMemCheck) {
         return;
     }
     bool wasDisabled = fastllmCudaMallocDisabled.exchange(
@@ -516,13 +516,13 @@ static bool FastllmCudaEnvFlagEnabled(const char *name) {
 
 bool FastllmCudaPagedDebugEnabled() {
     static const bool enabled =
-        FastllmCudaEnvFlagEnabled("FASTLLM_CUDA_PAGED_DEBUG");
+        FastllmCudaEnvFlagEnabled("WEAVEINFER_CUDA_PAGED_DEBUG");
     return enabled;
 }
 
 /** 输出分页诊断中的单个张量描述，不读取张量内容。 */
 static void FastllmCudaPrintPagedDebugTensor(
-        const char *name, const fastllm::Data *data) {
+        const char *name, const weaveinfer::Data *data) {
     if (data == nullptr) {
         fprintf(stderr, "[fastllm][paged-debug] %s=null\n", name);
         return;
@@ -541,14 +541,14 @@ static void FastllmCudaPrintPagedDebugTensor(
     fprintf(stderr,
             "[fastllm][paged-debug] %s dtype=%s shape=%s cuda=%p "
             "pointer_device=%d data_device=%d unit=%d\n",
-            name, fastllm::GetDataTypeName(data->dataType).c_str(),
+            name, weaveinfer::GetDataTypeName(data->dataType).c_str(),
             shape.c_str(), data->cudaData, pointerDevice,
             (int)data->dataDevice, data->unitSize);
 }
 
 bool FastllmCudaPagedDebugSynchronize(
-        const char *stage, int layer, const fastllm::Data *first,
-        const fastllm::Data *second) {
+        const char *stage, int layer, const weaveinfer::Data *first,
+        const weaveinfer::Data *second) {
     if (!FastllmCudaPagedDebugEnabled()) {
         return true;
     }
@@ -589,9 +589,9 @@ bool FastllmCudaFlashInferSupported() {
         supportedByDevice[dev] = false;
         return false;
     }
-    if (FastllmCudaEnvFlagEnabled("FASTLLM_FORCE_NATIVE_ATTN")) {
+    if (FastllmCudaEnvFlagEnabled("WEAVEINFER_FORCE_NATIVE_ATTN")) {
         if (forceNativeLoggedByDevice.find(dev) == forceNativeLoggedByDevice.end()) {
-            printf("[Fastllm] FlashInfer attention disabled by FASTLLM_FORCE_NATIVE_ATTN on GPU %d (CC %d.%d), using native attention.\n",
+            printf("[Fastllm] FlashInfer attention disabled by WEAVEINFER_FORCE_NATIVE_ATTN on GPU %d (CC %d.%d), using native attention.\n",
                    dev, major, minor);
             forceNativeLoggedByDevice[dev] = true;
         }
@@ -611,14 +611,14 @@ bool FastllmCudaFlashInferSupported() {
     return supported;
 }
 
-bool FastllmCudaFlashInferDataTypeSupported(fastllm::DataType dataType) {
+bool FastllmCudaFlashInferDataTypeSupported(weaveinfer::DataType dataType) {
     if (!FastllmCudaFlashInferSupported()) {
         return false;
     }
-    if (dataType == fastllm::DataType::FLOAT16) {
+    if (dataType == weaveinfer::DataType::FLOAT16) {
         return true;
     }
-    if (dataType != fastllm::DataType::BFLOAT16) {
+    if (dataType != weaveinfer::DataType::BFLOAT16) {
         return false;
     }
 
@@ -632,7 +632,7 @@ bool FastllmCudaFlashInferDataTypeSupported(fastllm::DataType dataType) {
 }
 
 void DeviceSync() {
-    if (fastllm::GetFastllmEnv().cudaSync) {
+    if (weaveinfer::GetWeaveInferEnv().cudaSync) {
         cudaDeviceSynchronize();
     }
 }
@@ -731,7 +731,7 @@ static bool FastllmCudaGraphSetError(const char *stage, cudaError_t err) {
 bool FastllmCudaGraphBeginCapture() {
     cudaError_t state = cudaSuccess;
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) ==
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
         // Allocate the process-lifetime failure address before capture; even a
         // tiny cudaMalloc is forbidden once stream capture has begun.
         state = FastllmCudaGraphPrepareAllocationFailurePlaceholder();
@@ -743,7 +743,7 @@ bool FastllmCudaGraphBeginCapture() {
     state = cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal);
     bool ok = FastllmCudaGraphSetError("cudaStreamBeginCapture", state);
     if (ok && fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) ==
-                  FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+                  WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
         FastllmCudaGraphRegisterCurrentCapture();
     }
     return ok;
@@ -784,7 +784,7 @@ bool FastllmCudaGraphGetAllocationFailurePlaceholder(void **ptr) {
     }
     *ptr = nullptr;
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) !=
-            FASTLLM_CUDA_GRAPH_POOL_CAPTURING ||
+            WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING ||
         !FastllmCudaGetThreadError() || !FastllmCudaGraphIsCapturing()) {
         return false;
     }
@@ -970,7 +970,7 @@ int FastllmCudaGraphOptimizeQwen35Moe(void *graph) {
         if (type == cudaGraphNodeTypeMemAlloc ||
             type == cudaGraphNodeTypeMemFree) {
             fastllmCudaGraphLastError.clear();
-            return FASTLLM_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS;
+            return WEAVEINFER_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS;
         }
 #endif
     }
@@ -1267,7 +1267,7 @@ static bool FastllmCudaGraphQwen35MoeAllocationFallbackSelfTest() {
     // The optimizer must reject it before mutating any dependencies.
     if (!capture(true, graph) ||
         FastllmCudaGraphOptimizeQwen35Moe(graph) !=
-            FASTLLM_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS) {
+            WEAVEINFER_CUDA_GRAPH_MOE_RECAPTURE_WITHOUT_MARKERS) {
         cleanup();
         return false;
     }
@@ -3898,9 +3898,9 @@ __global__ void FastllmCatBatchKernel(uint8_t **inputs, uint8_t *output, int out
     }
 }
 
-void *FastllmCudaPrepareInput(const fastllm::Data &input) {
+void *FastllmCudaPrepareInput(const weaveinfer::Data &input) {
     void *ret;
-    if (input.dataDevice == fastllm::DataDevice::CUDA) {
+    if (input.dataDevice == weaveinfer::DataDevice::CUDA) {
         ret = (void*)input.cudaData;
     } else {
         ret = FastllmCudaMalloc(input.expansionBytes);
@@ -3917,15 +3917,15 @@ void *FastllmCudaPrepareInput(const fastllm::Data &input) {
     return ret;
 }
 
-void FastllmCudaFinishInput(const fastllm::Data &input, void *data) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA) {
+void FastllmCudaFinishInput(const weaveinfer::Data &input, void *data) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA) {
         FastllmCudaFree(data);
     }
 }
 
-void *FastllmCudaPrepareOutput(fastllm::Data &output) {
+void *FastllmCudaPrepareOutput(weaveinfer::Data &output) {
     void *ret;
-    if (output.dataDevice == fastllm::DataDevice::CUDA) {
+    if (output.dataDevice == weaveinfer::DataDevice::CUDA) {
         ret = (float*)output.cudaData;
     } else {
         ret = (float*)FastllmCudaMalloc(output.expansionBytes);
@@ -3933,8 +3933,8 @@ void *FastllmCudaPrepareOutput(fastllm::Data &output) {
     return ret;
 }
 
-void FastllmCudaFinishOutput(fastllm::Data &output, void *data) {
-    if (output.dataDevice != fastllm::DataDevice::CUDA) {
+void FastllmCudaFinishOutput(weaveinfer::Data &output, void *data) {
+    if (output.dataDevice != weaveinfer::DataDevice::CUDA) {
         auto state = cudaMemcpy(output.cpuData, data, output.expansionBytes, cudaMemcpyDeviceToHost);
         checkCudaErrors("Error: CUDA error when copy from GPU to memory!", state);
         FastllmCudaFree(data);
@@ -4589,12 +4589,12 @@ static bool FastllmCudaCanReusePooledBigBuffer(size_t bufferSize, size_t request
 static void FastllmCudaPrintPoolRejectStateLocked(int id, size_t requestSize,
                                                   std::vector<CudaMemoryBuffer> *bigBuffersPtr,
                                                   std::vector<CudaMemoryBuffer> *smallBuffersPtr) {
-    if (!fastllm::GetFastllmEnv().cudaMemCheck &&
+    if (!weaveinfer::GetWeaveInferEnv().cudaMemCheck &&
         (!fastllmCudaMallocDisabled.load(std::memory_order_relaxed) ||
          fastllmCudaMallocRejectLogCount.load(std::memory_order_relaxed) >= 4)) {
         return;
     }
-    fprintf(stderr, "[FASTLLM_CUDA_MEM_CHECK] pooled buffers on device %d before rejecting %.2f MB:\n",
+    fprintf(stderr, "[WEAVEINFER_CUDA_MEM_CHECK] pooled buffers on device %d before rejecting %.2f MB:\n",
             id, requestSize / 1048576.0);
     if (bigBuffersPtr == nullptr || bigBuffersPtr->empty()) {
         fprintf(stderr, "  bigPool: empty\n");
@@ -4684,11 +4684,11 @@ static void FastllmCudaPrintOomPoolStateLocked(
     const PoolSummary big = summarize(bigBuffersPtr);
     const PoolSummary small = summarize(smallBuffersPtr);
     fprintf(stderr,
-            "[FASTLLM_CUDA_OOM] device=%d request_mb=%.2f active_response_contexts=%d\n",
+            "[WEAVEINFER_CUDA_OOM] device=%d request_mb=%.2f active_response_contexts=%d\n",
             id, requestSize / 1048576.0,
-            fastllm::GetActiveResponseContextCount());
+            weaveinfer::GetActiveResponseContextCount());
     fprintf(stderr,
-            "[FASTLLM_CUDA_OOM] big_pool busy_mb=%.2f busy_count=%d "
+            "[WEAVEINFER_CUDA_OOM] big_pool busy_mb=%.2f busy_count=%d "
             "free_mb=%.2f free_count=%d pinned_mb=%.2f pinned_count=%d "
             "pending_mb=%.2f pending_count=%d\n",
             big.busyBytes / 1048576.0, big.busyCount,
@@ -4696,7 +4696,7 @@ static void FastllmCudaPrintOomPoolStateLocked(
             big.pinnedBytes / 1048576.0, big.pinnedCount,
             big.pendingBytes / 1048576.0, big.pendingCount);
     fprintf(stderr,
-            "[FASTLLM_CUDA_OOM] small_pool busy_mb=%.2f busy_count=%d "
+            "[WEAVEINFER_CUDA_OOM] small_pool busy_mb=%.2f busy_count=%d "
             "free_mb=%.2f free_count=%d pinned_mb=%.2f pinned_count=%d "
             "pending_mb=%.2f pending_count=%d\n",
             small.busyBytes / 1048576.0, small.busyCount,
@@ -4713,8 +4713,8 @@ static void FastllmCudaPrintOomPoolStateLocked(
         if (metadata.owner == nullptr) {
             return std::string("data=none");
         }
-        std::string description = "dtype=" + fastllm::GetDataTypeName(
-            (fastllm::DataType)metadata.dataType) + " shape=[";
+        std::string description = "dtype=" + weaveinfer::GetDataTypeName(
+            (weaveinfer::DataType)metadata.dataType) + " shape=[";
         for (int i = 0; i < metadata.dimCount; i++) {
             if (i > 0) {
                 description += ",";
@@ -4761,7 +4761,7 @@ static void FastllmCudaPrintOomPoolStateLocked(
         const auto &key = rankedOwners[i].first;
         const auto &value = rankedOwners[i].second;
         fprintf(stderr,
-                "[FASTLLM_CUDA_OOM] busy_owner rank=%d source=%s:%d "
+                "[WEAVEINFER_CUDA_OOM] busy_owner rank=%d source=%s:%d "
                 "buffer_mb=%.2f requested_mb=%.2f total_mb=%.2f count=%d "
                 "owner=%p %s\n",
                 i + 1, std::get<0>(key).c_str(), std::get<1>(key),
@@ -4849,13 +4849,13 @@ bool FastllmCudaGraphMemoryPoolBegin() {
     FastllmCudaClearGraphError();
     std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) !=
-            FASTLLM_CUDA_GRAPH_POOL_IDLE) {
+            WEAVEINFER_CUDA_GRAPH_POOL_IDLE) {
         return false;
     }
     fastllmCudaGraphPoolTouchedDuringCapture.clear();
     fastllmCudaGraphPoolCaptureIds.clear();
     fastllmCudaGraphPoolPhase.store(
-        FASTLLM_CUDA_GRAPH_POOL_CAPTURING, std::memory_order_release);
+        WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING, std::memory_order_release);
     return true;
 }
 
@@ -4865,11 +4865,11 @@ bool FastllmCudaGraphMemoryPoolEnd(std::vector<void*> &reservedPointers) {
     {
         std::lock_guard<std::mutex> guard(fastllmCudaGraphPoolMutex);
         if (fastllmCudaGraphPoolPhase.load(std::memory_order_relaxed) !=
-                FASTLLM_CUDA_GRAPH_POOL_CAPTURING) {
+                WEAVEINFER_CUDA_GRAPH_POOL_CAPTURING) {
             return false;
         }
         fastllmCudaGraphPoolPhase.store(
-            FASTLLM_CUDA_GRAPH_POOL_FINALIZING, std::memory_order_release);
+            WEAVEINFER_CUDA_GRAPH_POOL_FINALIZING, std::memory_order_release);
         remaining = fastllmCudaGraphPoolTouchedDuringCapture;
     }
 
@@ -4915,7 +4915,7 @@ bool FastllmCudaGraphMemoryPoolEnd(std::vector<void*> &reservedPointers) {
         fastllmCudaGraphPoolTouchedDuringCapture.clear();
         fastllmCudaGraphPoolCaptureIds.clear();
         fastllmCudaGraphPoolPhase.store(
-            FASTLLM_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
+            WEAVEINFER_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
     }
     if (!ok) {
         std::vector<void*> rollback = reservedPointers;
@@ -4930,7 +4930,7 @@ void FastllmCudaGraphMemoryPoolAbort() {
     fastllmCudaGraphPoolTouchedDuringCapture.clear();
     fastllmCudaGraphPoolCaptureIds.clear();
     fastllmCudaGraphPoolPhase.store(
-        FASTLLM_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
+        WEAVEINFER_CUDA_GRAPH_POOL_IDLE, std::memory_order_release);
 }
 
 void FastllmCudaGraphMemoryPoolRelease(const std::vector<void*> &reservedPointers) {
@@ -5476,7 +5476,7 @@ void FastllmCudaFree(void *ret) {
         return;
     }
     if (fastllmCudaGraphPoolPhase.load(std::memory_order_acquire) !=
-            FASTLLM_CUDA_GRAPH_POOL_IDLE) {
+            WEAVEINFER_CUDA_GRAPH_POOL_IDLE) {
         // Whole-step capture only supports allocations owned by FastLLM's
         // tracked pool. Freeing an untracked pointer would invalidate a graph
         // that may retain it, so reject the capture instead.
@@ -5702,19 +5702,19 @@ bool FastllmCudaCopyFromDeviceToDeviceAsyncCurrentThread(
 }
 
 namespace {
-    constexpr int FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS = 128;
-    constexpr int FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT = 4;
+    constexpr int WEAVEINFER_CUDA_BATCH_COPY_MAX_SEGMENTS = 128;
+    constexpr int WEAVEINFER_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT = 4;
 
     struct FastllmCudaBatchCopyParams {
-        const uint8_t *srcs[FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS];
-        uint8_t *dsts[FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS];
-        size_t sizes[FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS];
+        const uint8_t *srcs[WEAVEINFER_CUDA_BATCH_COPY_MAX_SEGMENTS];
+        uint8_t *dsts[WEAVEINFER_CUDA_BATCH_COPY_MAX_SEGMENTS];
+        size_t sizes[WEAVEINFER_CUDA_BATCH_COPY_MAX_SEGMENTS];
         int count;
     };
 
     __global__ void FastllmCudaBatchCopyKernel(FastllmCudaBatchCopyParams params) {
-        int segment = blockIdx.x / FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
-        int segmentBlock = blockIdx.x % FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+        int segment = blockIdx.x / WEAVEINFER_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+        int segmentBlock = blockIdx.x % WEAVEINFER_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
         if (segment >= params.count) {
             return;
         }
@@ -5723,7 +5723,7 @@ namespace {
         uint8_t *dst = params.dsts[segment];
         size_t bytes = params.sizes[segment];
         size_t first = (size_t)segmentBlock * blockDim.x + threadIdx.x;
-        size_t stride = (size_t)FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT * blockDim.x;
+        size_t stride = (size_t)WEAVEINFER_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT * blockDim.x;
         bool vectorAligned = (((uintptr_t)src | (uintptr_t)dst | bytes) & 15) == 0;
         if (vectorAligned) {
             const uint4 *vectorSrc = reinterpret_cast<const uint4*>(src);
@@ -5742,7 +5742,7 @@ namespace {
 
 bool FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
         void *const *dsts, const void *const *srcs, const size_t *sizes, int count) {
-    if (count < 0 || count > FASTLLM_CUDA_BATCH_COPY_MAX_SEGMENTS ||
+    if (count < 0 || count > WEAVEINFER_CUDA_BATCH_COPY_MAX_SEGMENTS ||
         (count > 0 && (dsts == nullptr || srcs == nullptr || sizes == nullptr))) {
         return false;
     }
@@ -5765,7 +5765,7 @@ bool FastllmCudaBatchCopyFromDeviceToDeviceAsyncCurrentThread(
         return true;
     }
 
-    int blocks = params.count * FASTLLM_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
+    int blocks = params.count * WEAVEINFER_CUDA_BATCH_COPY_BLOCKS_PER_SEGMENT;
     FastllmCudaBatchCopyKernel<<<blocks, 256, 0, cudaStreamPerThread>>>(params);
     cudaError_t state = cudaGetLastError();
     checkCudaErrors("Error: CUDA error when launching batched device copy!", state);
@@ -5863,7 +5863,7 @@ void FastllmCudaMemcpyBetweenDevices(int dstId, void *dst, int srcId, void *src,
         snprintf(buffer, sizeof(buffer),
                  "Error: CUDA copy Between GPUs got null pointer. dstId = %d, srcId = %d, dst = %p, src = %p, size = %lu.\n",
                  dstId, srcId, dst, src, size);
-        fastllm::ErrorInFastLLM(std::string(buffer));
+        weaveinfer::ErrorInFastLLM(std::string(buffer));
         return;
     }
     int oriId = FastllmCudaGetDevice();
@@ -6073,14 +6073,14 @@ void FastllmCudaMemcpy2DDeviceToDeviceBatch(void ** 	dsts, size_t *	dpitchs, voi
     DeviceSync();
 }
 
-bool FastllmCudaExp(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaExp(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(256, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmExpKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmExpKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len);
     } else {
         printf("Exp datatype error.\n");
@@ -6091,12 +6091,12 @@ bool FastllmCudaExp(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaRelu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaRelu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(256, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmReluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
     } else {
         printf("Relu datatype error.\n");
@@ -6107,14 +6107,14 @@ bool FastllmCudaRelu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaGelu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaGelu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(256, len);
-    if (input.dataType == fastllm::DataType::FLOAT16) {
+    if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmGeluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len);
-    } else if (input.dataType == fastllm::DataType::FLOAT32) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmGeluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
     }
     FastllmCudaFinishInput(input, cudaInput);
@@ -6122,7 +6122,7 @@ bool FastllmCudaGelu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaGeluNew(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaGeluNew(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
@@ -6133,18 +6133,18 @@ bool FastllmCudaGeluNew(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaGeglu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaGeglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = output.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int spatial = input.Count(input.dims.size() - 1), mid = spatial / 2;
     int threadPerBlock = std::min(1024, len);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmGegluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmGegluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmGegluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaInput, (__nv_bfloat16*)cudaOutput, len, spatial, mid);
     }
 
@@ -6153,14 +6153,14 @@ bool FastllmCudaGeglu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaSilu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaSilu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(1024, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmSiluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSiluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len);
     }
     FastllmCudaFinishInput(input, cudaInput);
@@ -6168,16 +6168,16 @@ bool FastllmCudaSilu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaSigmoid(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaSigmoid(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(1024, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmSigmoidKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSigmoidKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmSigmoidKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaInput, (__nv_bfloat16*)cudaOutput, len);
     }
     FastllmCudaFinishInput(input, cudaInput);
@@ -6185,8 +6185,8 @@ bool FastllmCudaSigmoid(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
-                             const fastllm::Data &gate) {
+bool FastllmCudaSigmoidMulTo(weaveinfer::Data &input,
+                             const weaveinfer::Data &gate) {
     if (input.dataType != gate.dataType || input.dims != gate.dims ||
         input.Count(0) <= 0) {
         return false;
@@ -6196,13 +6196,13 @@ bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
     void *gateData = FastllmCudaPrepareInput(gate);
     int threads = std::min(256, len);
     int blocks = (len + threads - 1) / threads;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmSigmoidMulToKernel<<<blocks, threads>>>(
             (float*)inputData, (const float*)gateData, len);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSigmoidMulToKernel<<<blocks, threads>>>(
             (half*)inputData, (const half*)gateData, len);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmSigmoidMulToKernel<<<blocks, threads>>>(
             (__nv_bfloat16*)inputData,
             (const __nv_bfloat16*)gateData, len);
@@ -6216,7 +6216,7 @@ bool FastllmCudaSigmoidMulTo(fastllm::Data &input,
     return true;
 }
 
-bool FastllmCudaMambaSoftplus(const fastllm::Data &input, fastllm::Data &output, fastllm::Data &aLogData, fastllm::Data &dtBiasData, float outputScale) {
+bool FastllmCudaMambaSoftplus(const weaveinfer::Data &input, weaveinfer::Data &output, weaveinfer::Data &aLogData, weaveinfer::Data &dtBiasData, float outputScale) {
     int dimsLen = input.dims.size();
     int outer = input.Count(0) / input.Count(dimsLen - 1);
     int channels = input.dims[dimsLen - 1];
@@ -6227,9 +6227,9 @@ bool FastllmCudaMambaSoftplus(const fastllm::Data &input, fastllm::Data &output,
     float *dtBias = (float*) FastllmCudaPrepareInput(dtBiasData);
 
     int threadPerBlock = std::min(64, channels);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmMambaSoftplusKernel <<< outer, threadPerBlock >>> (cudaInput, cudaOutput, aLog, dtBias, channels, outputScale);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmMambaSoftplusKernel <<< outer, threadPerBlock >>> ((half*)cudaInput, (half*)cudaOutput, aLog, dtBias, channels, outputScale);
     }
     FastllmCudaFinishInput(input, cudaInput);
@@ -6239,13 +6239,13 @@ bool FastllmCudaMambaSoftplus(const fastllm::Data &input, fastllm::Data &output,
     return true;
 }
 
-bool FastllmCudaSigmoidMambaSoftplus(fastllm::Data &sigmoidInputOutput, const fastllm::Data &softplusInput,
-                                     fastllm::Data &softplusOutput, const fastllm::Data &aLogData, const fastllm::Data &dtBiasData) {
-    if (sigmoidInputOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        softplusInput.dataDevice != fastllm::DataDevice::CUDA ||
-        softplusOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        aLogData.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBiasData.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmCudaSigmoidMambaSoftplus(weaveinfer::Data &sigmoidInputOutput, const weaveinfer::Data &softplusInput,
+                                     weaveinfer::Data &softplusOutput, const weaveinfer::Data &aLogData, const weaveinfer::Data &dtBiasData) {
+    if (sigmoidInputOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        softplusInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        softplusOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLogData.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBiasData.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
 
@@ -6253,11 +6253,11 @@ bool FastllmCudaSigmoidMambaSoftplus(fastllm::Data &sigmoidInputOutput, const fa
     int outer = softplusInput.Count(0) / softplusInput.Count(dimsLen - 1);
     int channels = softplusInput.dims[dimsLen - 1];
     int threadPerBlock = std::min(64, channels);
-    if (sigmoidInputOutput.dataType == fastllm::DataType::FLOAT32) {
+    if (sigmoidInputOutput.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmSigmoidMambaSoftplusKernel<<<outer, threadPerBlock>>>(
             (float *) sigmoidInputOutput.cudaData, (const float *) softplusInput.cudaData,
             (float *) softplusOutput.cudaData, (const float *) aLogData.cudaData, (const float *) dtBiasData.cudaData, channels);
-    } else if (sigmoidInputOutput.dataType == fastllm::DataType::FLOAT16) {
+    } else if (sigmoidInputOutput.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSigmoidMambaSoftplusKernel<<<outer, threadPerBlock>>>(
             (half *) sigmoidInputOutput.cudaData, (const half *) softplusInput.cudaData,
             (half *) softplusOutput.cudaData, (const float *) aLogData.cudaData, (const float *) dtBiasData.cudaData, channels);
@@ -6269,14 +6269,14 @@ bool FastllmCudaSigmoidMambaSoftplus(fastllm::Data &sigmoidInputOutput, const fa
 }
 
 bool FastllmCudaSigmoidMambaSoftplusCombinedFloat16(
-        const fastllm::Data &input,
-        const fastllm::Data &aLogData,
-        const fastllm::Data &dtBiasData,
+        const weaveinfer::Data &input,
+        const weaveinfer::Data &aLogData,
+        const weaveinfer::Data &dtBiasData,
         int batch, int seqLen, int inputChannels,
         int baOffset, int channels,
-        fastllm::Data &sigmoidOutput,
-        fastllm::Data &softplusOutput) {
-    auto isDense = [](const fastllm::Data &data) {
+        weaveinfer::Data &sigmoidOutput,
+        weaveinfer::Data &softplusOutput) {
+    auto isDense = [](const weaveinfer::Data &data) {
         if (data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -6293,25 +6293,25 @@ bool FastllmCudaSigmoidMambaSoftplusCombinedFloat16(
     if (batch <= 0 || seqLen <= 0 || inputChannels <= 0 ||
         baOffset < 0 || channels <= 0 ||
         baOffset + channels * 2 > inputChannels ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
         input.cudaData == nullptr || !isDense(input) ||
         input.dims.back() != inputChannels ||
         input.Count(0) !=
             (uint64_t)batch * seqLen * inputChannels ||
-        aLogData.dataDevice != fastllm::DataDevice::CUDA ||
-        aLogData.dataType != fastllm::DataType::FLOAT32 ||
+        aLogData.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLogData.dataType != weaveinfer::DataType::FLOAT32 ||
         aLogData.cudaData == nullptr || !isDense(aLogData) ||
         aLogData.Count(0) != (uint64_t)channels ||
-        dtBiasData.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBiasData.dataType != fastllm::DataType::FLOAT32 ||
+        dtBiasData.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBiasData.dataType != weaveinfer::DataType::FLOAT32 ||
         dtBiasData.cudaData == nullptr || !isDense(dtBiasData) ||
         dtBiasData.Count(0) != (uint64_t)channels) {
         return false;
     }
 
-    auto prepareOutput = [&](fastllm::Data &output) {
-        output.dataType = fastllm::DataType::FLOAT16;
+    auto prepareOutput = [&](weaveinfer::Data &output) {
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.dataDevice = input.dataDevice;
         output.dataDeviceIds = input.dataDeviceIds;
         output.Resize({batch, seqLen, channels});
@@ -6340,18 +6340,18 @@ bool FastllmCudaSigmoidMambaSoftplusCombinedFloat16(
     return true;
 }
 
-bool FastllmCudaSwiglu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaSwiglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = output.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int spatial = input.Count(input.dims.size() - 1), mid = spatial / 2;
 
     int threadPerBlock = std::min(1024, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaInput, (__nv_bfloat16*)cudaOutput, len, spatial, mid);
     }
 
@@ -6360,18 +6360,18 @@ bool FastllmCudaSwiglu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaCrossSwiglu(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaCrossSwiglu(const weaveinfer::Data &input, weaveinfer::Data &output) {
     int len = output.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int spatial = input.Count(input.dims.size() - 1), mid = spatial / 2;
 
     int threadPerBlock = std::min(1024, len);
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmCrossSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmCrossSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, len, spatial, mid);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmCrossSwigluKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaInput, (__nv_bfloat16*)cudaOutput, len, spatial, mid);
     }
 
@@ -6380,13 +6380,13 @@ bool FastllmCudaCrossSwiglu(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaAdd(const fastllm::Data &input, float v, fastllm::Data &output) {
+bool FastllmCudaAdd(const weaveinfer::Data &input, float v, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(256, len);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmAddKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, v, len);
     } else {
         FastllmAddKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, __float2half_rn(v), len);
@@ -6397,7 +6397,7 @@ bool FastllmCudaAdd(const fastllm::Data &input, float v, fastllm::Data &output) 
     return true;
 }
 
-bool FastllmCudaCopy(const fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaCopy(const weaveinfer::Data &input, weaveinfer::Data &output) {
     uint64_t len = input.GetBytes();
     if (len == 0) {
         return true;
@@ -6413,13 +6413,13 @@ bool FastllmCudaCopy(const fastllm::Data &input, fastllm::Data &output) {
     return true;
 }
 
-bool FastllmCudaMul(const fastllm::Data &input, float v, fastllm::Data &output) {
+bool FastllmCudaMul(const weaveinfer::Data &input, float v, weaveinfer::Data &output) {
     int len = input.Count(0);
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareOutput(output);
     int threadPerBlock = std::min(256, len);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmMulKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaInput, cudaOutput, v, len);
     } else {
         FastllmMulKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaInput, (half*)cudaOutput, __float2half_rn(v), len);
@@ -6430,17 +6430,17 @@ bool FastllmCudaMul(const fastllm::Data &input, float v, fastllm::Data &output) 
     return true;
 }
 
-bool FastllmCudaAddTo(fastllm::Data &input0, const fastllm::Data &input1, float alpha) {
+bool FastllmCudaAddTo(weaveinfer::Data &input0, const weaveinfer::Data &input1, float alpha) {
     int len = input0.Count(0);
     float *cudaData = (float *) FastllmCudaPrepareInput(input0);
     float *input1Data = (float *) FastllmCudaPrepareInput(input1);
 
     int threadPerBlock = std::min(1024, len);
-    if (input0.dataType == fastllm::DataType::FLOAT32) {
+    if (input0.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaData, input1Data, alpha, len);
-    } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, __float2half_rn(alpha), len);
-    } else if (input0.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmAddToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaData, (__nv_bfloat16*)input1Data, __float2bfloat16_rn(alpha), len);
     }
 
@@ -6449,11 +6449,11 @@ bool FastllmCudaAddTo(fastllm::Data &input0, const fastllm::Data &input1, float 
     return true;
 }
 
-void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, fastllm::DataType dataType) {
+void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, weaveinfer::DataType dataType) {
     size_t bytes;
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         bytes = (size_t)len * sizeof(float);
-    } else if (dataType == fastllm::DataType::FLOAT16 || dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16 || dataType == weaveinfer::DataType::BFLOAT16) {
         bytes = (size_t)len * sizeof(uint16_t);
     } else {
         printf("FastllmCudaAddHostToDevice: unsupported dataType.\n");
@@ -6465,11 +6465,11 @@ void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, fastllm::Data
 
     int threadPerBlock = std::min(1024, len);
     int blocks = (len - 1) / threadPerBlock + 1;
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         FastllmAddToKernel<<<blocks, threadPerBlock>>>((float*)dst, (float*)tmpGpu, 1.0f, len);
-    } else if (dataType == fastllm::DataType::FLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16) {
         FastllmAddToKernel<<<blocks, threadPerBlock>>>((half*)dst, (half*)tmpGpu, __float2half_rn(1.0f), len);
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmAddToKernel<<<blocks, threadPerBlock>>>((__nv_bfloat16*)dst, (__nv_bfloat16*)tmpGpu, __float2bfloat16_rn(1.0f), len);
     }
 
@@ -6477,35 +6477,35 @@ void FastllmCudaAddHostToDevice(void *dst, void *hostSrc, int len, fastllm::Data
     DeviceSync();
 }
 
-bool FastllmCudaMulTo(fastllm::Data &input0, const fastllm::Data &input1, float alpha) {
+bool FastllmCudaMulTo(weaveinfer::Data &input0, const weaveinfer::Data &input1, float alpha) {
     int len = input0.Count(0);
     float *cudaData = (float *) FastllmCudaPrepareInput(input0);
     float *input1Data = (float *) FastllmCudaPrepareInput(input1);
 
     int threadPerBlock = std::min(256, len);
     if (input1.Count(0) == 1) {
-        if (input0.dataType == fastllm::DataType::FLOAT32) {
+        if (input0.dataType == weaveinfer::DataType::FLOAT32) {
             FastllmMulSingleToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaData, input1Data, alpha, len);
-        } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
             FastllmMulSingleToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, alpha, len);
-        } else if (input0.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::BFLOAT16) {
             FastllmMulSingleToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaData, (__nv_bfloat16*)input1Data, alpha, len);
         }
     } else if (input0.dims == input1.dims) {
-        if (input0.dataType == fastllm::DataType::FLOAT32) {
+        if (input0.dataType == weaveinfer::DataType::FLOAT32) {
             FastllmMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaData, input1Data, alpha, len);
-        } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
             FastllmMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, alpha, len);
-        } else if (input0.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::BFLOAT16) {
             FastllmMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaData, (__nv_bfloat16*)input1Data, alpha, len);
         }
     } else {
         int channelLen = input0.Count(0) / input1.Count(0);
-        if (input0.dataType == fastllm::DataType::FLOAT32) {
+        if (input0.dataType == weaveinfer::DataType::FLOAT32) {
             FastllmChannelMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>(cudaData, input1Data, alpha, len, channelLen);
-        } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
             FastllmChannelMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((half*)cudaData, (half*)input1Data, alpha, len, channelLen);
-        } else if (input0.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (input0.dataType == weaveinfer::DataType::BFLOAT16) {
             FastllmChannelMulToKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>>((__nv_bfloat16*)cudaData, (__nv_bfloat16*)input1Data, alpha, len, channelLen);
         }
     }
@@ -6573,8 +6573,8 @@ __global__ void FastllmMulCausalMaskKernel(
 }
 
 bool FastllmCudaMulToCausalMask(
-        fastllm::Data &input0,
-        const fastllm::Data &input1,
+        weaveinfer::Data &input0,
+        const weaveinfer::Data &input1,
         float alpha,
         int base,
         float maskValue) {
@@ -6582,9 +6582,9 @@ bool FastllmCudaMulToCausalMask(
         input0.dataType != input1.dataType) {
         return false;
     }
-    if (input0.dataType != fastllm::DataType::FLOAT32 &&
-        input0.dataType != fastllm::DataType::FLOAT16 &&
-        input0.dataType != fastllm::DataType::BFLOAT16) {
+    if (input0.dataType != weaveinfer::DataType::FLOAT32 &&
+        input0.dataType != weaveinfer::DataType::FLOAT16 &&
+        input0.dataType != weaveinfer::DataType::BFLOAT16) {
         return false;
     }
 
@@ -6600,11 +6600,11 @@ bool FastllmCudaMulToCausalMask(
     int blockSize = std::min(256, len);
     int gridSize = (len + blockSize - 1) / blockSize;
 
-    if (input0.dataType == fastllm::DataType::FLOAT32) {
+    if (input0.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmMulToCausalMaskKernel<float><<<gridSize, blockSize>>>(
             (float*)input0Data, (const float*)input1Data, alpha,
             len, n, m, base, maskValue);
-    } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmMulToCausalMaskKernel<half><<<gridSize, blockSize>>>(
             (half*)input0Data, (const half*)input1Data, alpha,
             len, n, m, base, __float2half(maskValue));
@@ -6623,9 +6623,9 @@ bool FastllmCudaMulToCausalMask(
 }
 
 bool FastllmCudaMulCausalMask(
-        const fastllm::Data &input0,
-        const fastllm::Data &input1,
-        fastllm::Data &output,
+        const weaveinfer::Data &input0,
+        const weaveinfer::Data &input1,
+        weaveinfer::Data &output,
         float alpha,
         int base,
         float maskValue) {
@@ -6633,16 +6633,16 @@ bool FastllmCudaMulCausalMask(
         output.dims != input0.dims ||
         input0.dataType != input1.dataType ||
         output.dataType != input0.dataType ||
-        input0.dataDevice != fastllm::DataDevice::CUDA ||
-        input1.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+        input0.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input1.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
         input0.cudaData == nullptr || input1.cudaData == nullptr ||
         output.cudaData == nullptr) {
         return false;
     }
-    if (input0.dataType != fastllm::DataType::FLOAT32 &&
-        input0.dataType != fastllm::DataType::FLOAT16 &&
-        input0.dataType != fastllm::DataType::BFLOAT16) {
+    if (input0.dataType != weaveinfer::DataType::FLOAT32 &&
+        input0.dataType != weaveinfer::DataType::FLOAT16 &&
+        input0.dataType != weaveinfer::DataType::BFLOAT16) {
         return false;
     }
 
@@ -6666,11 +6666,11 @@ bool FastllmCudaMulCausalMask(
     int blockSize = std::min(256, len);
     int gridSize = (len + blockSize - 1) / blockSize;
 
-    if (input0.dataType == fastllm::DataType::FLOAT32) {
+    if (input0.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmMulCausalMaskKernel<float><<<gridSize, blockSize>>>(
             (const float*)input0Data, (const float*)input1Data,
             (float*)outputData, alpha, len, n, m, base, maskValue);
-    } else if (input0.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmMulCausalMaskKernel<half><<<gridSize, blockSize>>>(
             (const half*)input0Data, (const half*)input1Data,
             (half*)outputData, alpha, len, n, m, base,
@@ -6692,21 +6692,21 @@ bool FastllmCudaMulCausalMask(
 }
 
 bool FastllmCudaQwen35FusedMoeJoin(
-        fastllm::Data &destination,
-        const fastllm::Data &routedOutput,
-        const fastllm::Data &sharedOutput,
-        const fastllm::Data *sharedGate,
+        weaveinfer::Data &destination,
+        const weaveinfer::Data &routedOutput,
+        const weaveinfer::Data &sharedOutput,
+        const weaveinfer::Data *sharedGate,
         bool addResidual,
         bool sharedGateAlreadySigmoid) {
     const int len = destination.Count(0);
     if (len <= 0 ||
-        destination.dataDevice != fastllm::DataDevice::CUDA ||
-        routedOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        sharedOutput.dataDevice != fastllm::DataDevice::CUDA ||
+        destination.dataDevice != weaveinfer::DataDevice::CUDA ||
+        routedOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        sharedOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
         destination.cudaData == nullptr ||
         routedOutput.cudaData == nullptr ||
         sharedOutput.cudaData == nullptr ||
-        destination.dataType != fastllm::DataType::FLOAT16 ||
+        destination.dataType != weaveinfer::DataType::FLOAT16 ||
         routedOutput.dataType != destination.dataType ||
         sharedOutput.dataType != destination.dataType ||
         routedOutput.Count(0) != len ||
@@ -6723,7 +6723,7 @@ bool FastllmCudaQwen35FusedMoeJoin(
     bool broadcastGate = false;
     const half *gateData = nullptr;
     if (sharedGate != nullptr) {
-        if (sharedGate->dataDevice != fastllm::DataDevice::CUDA ||
+        if (sharedGate->dataDevice != weaveinfer::DataDevice::CUDA ||
             sharedGate->cudaData == nullptr ||
             sharedGate->dataType != destination.dataType ||
             (sharedGate->Count(0) != rows && sharedGate->Count(0) != 1)) {
@@ -6763,7 +6763,7 @@ bool FastllmCudaQwen35FusedMoeJoin(
     return true;
 }
 
-bool FastllmCudaAlibiMask(fastllm::Data &input, const fastllm::Data &mask, float maskValue) {
+bool FastllmCudaAlibiMask(weaveinfer::Data &input, const weaveinfer::Data &mask, float maskValue) {
     int n = input.dims[0], m = input.dims[1];
     int spn = input.dims[2], spm = input.dims[3];
     int spatial = input.Count(2);
@@ -6828,11 +6828,11 @@ __global__ void FastllmClampKernel(T *data, int len, bool hasMin, float minValue
     data[idx] = FastllmCudaFloatToValue<T>(x);
 }
 
-bool FastllmCudaClamp(fastllm::Data &input, bool hasMin, float minValue, bool hasMax, float maxValue) {
+bool FastllmCudaClamp(weaveinfer::Data &input, bool hasMin, float minValue, bool hasMax, float maxValue) {
     if (!hasMin && !hasMax) {
         return true;
     }
-    if (input.dataDevice != fastllm::DataDevice::CUDA || input.cudaData == nullptr) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA || input.cudaData == nullptr) {
         return false;
     }
     int len = input.Count(0);
@@ -6841,13 +6841,13 @@ bool FastllmCudaClamp(fastllm::Data &input, bool hasMin, float minValue, bool ha
     }
     int threadPerBlock = std::min(1024, len);
     int blocks = (len - 1) / threadPerBlock + 1;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmClampKernel <<< blocks, threadPerBlock >>> (
             (float*)input.cudaData, len, hasMin, minValue, hasMax, maxValue);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmClampKernel <<< blocks, threadPerBlock >>> (
             (half*)input.cudaData, len, hasMin, minValue, hasMax, maxValue);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmClampKernel <<< blocks, threadPerBlock >>> (
             (__nv_bfloat16*)input.cudaData, len, hasMin, minValue, hasMax, maxValue);
     } else {
@@ -6939,7 +6939,7 @@ __global__ void AddIdentityKernel(T *data, int n, int m, int outer) {
     }
 }
 
-bool FastllmCudaTransferAttn(fastllm::Data &input) {
+bool FastllmCudaTransferAttn(weaveinfer::Data &input) {
     void *inputData = FastllmCudaPrepareInput(input);
 
     int dimsLen = input.dims.size();
@@ -6948,18 +6948,18 @@ bool FastllmCudaTransferAttn(fastllm::Data &input) {
     int outer = input.Count(0) / input.Count(dimsLen - 2);
 
     bool useFusedTransferAttn = (n == m && n <= 64 && m <= 64) &&
-                                fastllm::GetFastllmEnv().useFusedTransferAttn;
+                                weaveinfer::GetWeaveInferEnv().useFusedTransferAttn;
 
     if (useFusedTransferAttn) {
         int threadsPerBlock = 64;
         int sharedMemSize = (n * m + n) * sizeof(float);
-        if (input.dataType == fastllm::DataType::FLOAT32) {
+        if (input.dataType == weaveinfer::DataType::FLOAT32) {
             TransferAttnKernelFused<<<outer, threadsPerBlock, sharedMemSize>>>(
                 (float*)inputData, n, m, outer);
-        } else if (input.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
             TransferAttnKernelFused<<<outer, threadsPerBlock, sharedMemSize>>>(
                 (half*)inputData, n, m, outer);
-        } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
             TransferAttnKernelFused<<<outer, threadsPerBlock, sharedMemSize>>>(
                 (__nv_bfloat16*)inputData, n, m, outer);
         }
@@ -6973,13 +6973,13 @@ bool FastllmCudaTransferAttn(fastllm::Data &input) {
             dim3 threads(threadsPerBlock, 1, 1);
             int sharedMemSize = elementsToProcess * sizeof(float);
 
-            if (input.dataType == fastllm::DataType::FLOAT32) {
+            if (input.dataType == weaveinfer::DataType::FLOAT32) {
                 TransferAttnKernelRow<<<blocks, threads, sharedMemSize>>>(
                     (float*)inputData, n, m, outer, i);
-            } else if (input.dataType == fastllm::DataType::FLOAT16) {
+            } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
                 TransferAttnKernelRow<<<blocks, threads, sharedMemSize>>>(
                     (half*)inputData, n, m, outer, i);
-            } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+            } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
                 TransferAttnKernelRow<<<blocks, threads, sharedMemSize>>>(
                     (__nv_bfloat16*)inputData, n, m, outer, i);
             }
@@ -6989,11 +6989,11 @@ bool FastllmCudaTransferAttn(fastllm::Data &input) {
         int totalDiag = outer * n;
         int threadsPerBlock = 256;
         int blocksPerGrid = (totalDiag + threadsPerBlock - 1) / threadsPerBlock;
-        if (input.dataType == fastllm::DataType::FLOAT32) {
+        if (input.dataType == weaveinfer::DataType::FLOAT32) {
             AddIdentityKernel<<<blocksPerGrid, threadsPerBlock>>>((float*)inputData, n, m, outer);
-        } else if (input.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
             AddIdentityKernel<<<blocksPerGrid, threadsPerBlock>>>((half*)inputData, n, m, outer);
-        } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
             AddIdentityKernel<<<blocksPerGrid, threadsPerBlock>>>((__nv_bfloat16*)inputData, n, m, outer);
         }
     }
@@ -7019,7 +7019,7 @@ __global__ void CumSumLastDimKernel(T* data, int dim, int outer) {
     }
 }
 
-bool FastllmCudaCumSumLastDim(fastllm::Data &input) {
+bool FastllmCudaCumSumLastDim(weaveinfer::Data &input) {
     void *inputData = FastllmCudaPrepareInput(input);
     
     int dim = input.dims.back();
@@ -7030,13 +7030,13 @@ bool FastllmCudaCumSumLastDim(fastllm::Data &input) {
     int blocksPerGrid = (outer + threadsPerBlock - 1) / threadsPerBlock;
     
     // 根据数据类型调用相应的核函数
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         CumSumLastDimKernel<<<blocksPerGrid, threadsPerBlock>>>(
             (float*)inputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         CumSumLastDimKernel<<<blocksPerGrid, threadsPerBlock>>>(
             (half*)inputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         CumSumLastDimKernel<<<blocksPerGrid, threadsPerBlock>>>(
             (__nv_bfloat16*)inputData, dim, outer);
     }
@@ -7063,7 +7063,7 @@ __global__ void ApplyChunkDecayByLastLogGKernel(T *input, const T *g, int dim, i
     }
 }
 
-bool FastllmCudaApplyChunkDecayByLastLogG(fastllm::Data &input, const fastllm::Data &g) {
+bool FastllmCudaApplyChunkDecayByLastLogG(weaveinfer::Data &input, const weaveinfer::Data &g) {
     void *inputData = FastllmCudaPrepareInput(input);
     void *gData = FastllmCudaPrepareInput(g);
 
@@ -7074,13 +7074,13 @@ bool FastllmCudaApplyChunkDecayByLastLogG(fastllm::Data &input, const fastllm::D
     int blockSize = 256;
     int gridSize = (total + blockSize - 1) / blockSize;
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         ApplyChunkDecayByLastLogGKernel<float><<<gridSize, blockSize>>>(
             (float*)inputData, (float*)gData, dim, channels, outer);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         ApplyChunkDecayByLastLogGKernel<half><<<gridSize, blockSize>>>(
             (half*)inputData, (half*)gData, dim, channels, outer);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         ApplyChunkDecayByLastLogGKernel<__nv_bfloat16><<<gridSize, blockSize>>>(
             (__nv_bfloat16*)inputData, (__nv_bfloat16*)gData, dim, channels, outer);
     }
@@ -7109,7 +7109,7 @@ __global__ void CausalMaskKernel(T *data, int n, int m, int outer, int base, T m
     }
 }
 
-bool FastllmCudaCausalMask(fastllm::Data &input, int base, float maskValue) {
+bool FastllmCudaCausalMask(weaveinfer::Data &input, int base, float maskValue) {
     void *inputData = FastllmCudaPrepareInput(input);
     int dimsLen = input.dims.size();
     int n = input.dims[dimsLen - 2], m = input.dims[dimsLen - 1], outer = input.Count(0) / input.Count(dimsLen - 2);
@@ -7119,14 +7119,14 @@ bool FastllmCudaCausalMask(fastllm::Data &input, int base, float maskValue) {
     int gridSize = (total + blockSize - 1) / blockSize;
     
     // 根据数据类型调用相应的核函数
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         float *floatData = (float *)inputData;
         CausalMaskKernel<float><<<gridSize, blockSize>>>(floatData, n, m, outer, base, maskValue);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         __half *halfData = (__half *)inputData;
         __half halfMaskValue = __float2half(maskValue);
         CausalMaskKernel<__half><<<gridSize, blockSize>>>(halfData, n, m, outer, base, halfMaskValue);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         __nv_bfloat16 *bf16Data = (__nv_bfloat16 *)inputData;
         __nv_bfloat16 bf16MaskValue = __float2bfloat16_rn(maskValue);
         CausalMaskKernel<__nv_bfloat16><<<gridSize, blockSize>>>(bf16Data, n, m, outer, base, bf16MaskValue);
@@ -7161,7 +7161,7 @@ __global__ void MakeDecayMaskKernel(const T* input, T* output, int dim, int oute
     }
 }
 
-bool FastllmCudaMakeDecayMask(fastllm::Data &input, fastllm::Data &output) {
+bool FastllmCudaMakeDecayMask(weaveinfer::Data &input, weaveinfer::Data &output) {
     void *inputData = FastllmCudaPrepareInput(input);
     void *outputData = FastllmCudaPrepareInput(output);
 
@@ -7174,13 +7174,13 @@ bool FastllmCudaMakeDecayMask(fastllm::Data &input, fastllm::Data &output) {
     int gridSize = (total_elements + blockSize - 1) / blockSize;
     
     // 根据数据类型调用相应的核函数
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         MakeDecayMaskKernel<float><<<gridSize, blockSize>>>(
             (float*)inputData, (float*)outputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         MakeDecayMaskKernel<half><<<gridSize, blockSize>>>(
             (half*)inputData, (half*)outputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         MakeDecayMaskKernel<__nv_bfloat16><<<gridSize, blockSize>>>(
             (__nv_bfloat16*)inputData, (__nv_bfloat16*)outputData, dim, outer);
     }
@@ -7268,14 +7268,14 @@ __global__ void CumSumDecayMaskNegMulCausalKernel(
 }
 
 bool FastllmCudaCumSumLastDimMakeDecayMask(
-        fastllm::Data &input, fastllm::Data &output) {
+        weaveinfer::Data &input, weaveinfer::Data &output) {
     if (input.dataType != output.dataType ||
-        (input.dataType != fastllm::DataType::FLOAT32 &&
-         input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
+        (input.dataType != weaveinfer::DataType::FLOAT32 &&
+         input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
         input.dims.empty() || input.dims.back() <= 0 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr || output.cudaData == nullptr) {
         return false;
     }
@@ -7296,11 +7296,11 @@ bool FastllmCudaCumSumLastDimMakeDecayMask(
     }
 
     int blockSize = 256;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         CumSumLastDimMakeDecayMaskKernel<float>
             <<<outer, blockSize>>>(
                 (float*)inputData, (float*)outputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         CumSumLastDimMakeDecayMaskKernel<half>
             <<<outer, blockSize>>>(
                 (half*)inputData, (half*)outputData, dim, outer);
@@ -7318,19 +7318,19 @@ bool FastllmCudaCumSumLastDimMakeDecayMask(
 }
 
 bool FastllmCudaCumSumDecayMaskNegMulCausal(
-        fastllm::Data &input, const fastllm::Data &matrix,
-        fastllm::Data &decayMask, fastllm::Data &output) {
+        weaveinfer::Data &input, const weaveinfer::Data &matrix,
+        weaveinfer::Data &decayMask, weaveinfer::Data &output) {
     if (input.dataType != matrix.dataType ||
         input.dataType != decayMask.dataType ||
         input.dataType != output.dataType ||
-        (input.dataType != fastllm::DataType::FLOAT32 &&
-         input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
+        (input.dataType != weaveinfer::DataType::FLOAT32 &&
+         input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
         input.dims.empty() || input.dims.back() <= 0 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        matrix.dataDevice != fastllm::DataDevice::CUDA ||
-        decayMask.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        matrix.dataDevice != weaveinfer::DataDevice::CUDA ||
+        decayMask.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr || matrix.cudaData == nullptr ||
         decayMask.cudaData == nullptr || output.cudaData == nullptr) {
         return false;
@@ -7358,12 +7358,12 @@ bool FastllmCudaCumSumDecayMaskNegMulCausal(
     }
 
     int blockSize = 256;
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         CumSumDecayMaskNegMulCausalKernel<float>
             <<<outer, blockSize>>>(
                 (float*)inputData, (const float*)matrixData,
                 (float*)decayData, (float*)outputData, dim, outer);
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         CumSumDecayMaskNegMulCausalKernel<half>
             <<<outer, blockSize>>>(
                 (half*)inputData, (const half*)matrixData,
@@ -7417,11 +7417,11 @@ static bool LaunchFastllmRMSNormFloat16(
         return true;
     }
     const char *virtualThreadsEnv = std::getenv(
-        "FASTLLM_CUDA_RMSNORM_VIRTUAL_1024");
+        "WEAVEINFER_CUDA_RMSNORM_VIRTUAL_1024");
     bool useVirtualThreads =
         virtualThreadsEnv == nullptr || virtualThreadsEnv[0] == '\0' ||
         FastllmCudaEnvFlagEnabled(
-            "FASTLLM_CUDA_RMSNORM_VIRTUAL_1024");
+            "WEAVEINFER_CUDA_RMSNORM_VIRTUAL_1024");
     if (useVirtualThreads && channels == 5120 && outer >= 64) {
         FastllmRMSNormHalfVirtual1024Kernel<<<outer, 512>>>(
             (half*)input, (float*)weight, output, channels, eps);
@@ -7459,14 +7459,14 @@ static bool LaunchFastllmRMSNormBFloat16(
 }
 
 bool FastllmCudaRMSNormFloat16WithThreadCount(
-        const fastllm::Data &input, fastllm::Data &weight,
-        fastllm::Data &output, float eps, int threadCount) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
-        output.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        weaveinfer::Data &output, float eps, int threadCount) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
+        output.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         input.dims.empty() || input.dims != output.dims ||
         input.strides.empty() || output.strides.empty() ||
         input.strides.back() != 1 || output.strides.back() != 1 ||
@@ -7484,14 +7484,14 @@ bool FastllmCudaRMSNormFloat16WithThreadCount(
 }
 
 bool FastllmCudaRMSNormBFloat16WithThreadCount(
-        const fastllm::Data &input, fastllm::Data &weight,
-        fastllm::Data &output, float eps, int threadCount) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::BFLOAT16 ||
-        output.dataType != fastllm::DataType::BFLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        weaveinfer::Data &output, float eps, int threadCount) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        output.dataType != weaveinfer::DataType::BFLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         input.dims.empty() || input.dims != output.dims ||
         input.strides.empty() || output.strides.empty() ||
         input.strides.back() != 1 || output.strides.back() != 1 ||
@@ -7508,7 +7508,7 @@ bool FastllmCudaRMSNormBFloat16WithThreadCount(
         (__nv_bfloat16*)output.cudaData, outer, channels, eps, threadCount);
 }
 
-bool FastllmCudaRMSNorm(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float eps) {
+bool FastllmCudaRMSNorm(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float eps) {
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareInput(output);
 
@@ -7517,7 +7517,7 @@ bool FastllmCudaRMSNorm(const fastllm::Data &input, fastllm::Data &weight, fastl
     int outer = input.Count(0) / input.Count(axis);
     int channels = input.dims[axis];
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         if (channels < 64) {
             FastllmRMSNormKernelInner1<1> <<< outer, 1 >>>(cudaInput, (float *) weight.cudaData, cudaOutput, outer,
                                                            channels, eps);
@@ -7531,11 +7531,11 @@ bool FastllmCudaRMSNorm(const fastllm::Data &input, fastllm::Data &weight, fastl
             FastllmRMSNormKernelInner1<1024> <<< outer, 1024 >>>(cudaInput, (float *) weight.cudaData, cudaOutput, outer,
                                                                  channels, eps);
         }
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         LaunchFastllmRMSNormFloat16(
             (half*)cudaInput, (float*)weight.cudaData, (half*)cudaOutput,
             outer, channels, eps, channels == 128 ? 32 : 0);
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         int threadCount = 0;
 #ifndef USE_ROCM
         threadCount = channels == 3072 ? 256 : 0;
@@ -7551,11 +7551,11 @@ bool FastllmCudaRMSNorm(const fastllm::Data &input, fastllm::Data &weight, fastl
 }
 
 bool FastllmCudaRMSNormCombinedQKFloat16(
-        const fastllm::Data &qkvInput, const fastllm::Data &weight,
+        const weaveinfer::Data &qkvInput, const weaveinfer::Data &weight,
         int batch, int seqLen, int keyHeads, int valueHeads,
         int kDim, int vDim, float eps,
-        fastllm::Data &q, fastllm::Data &k) {
-    auto isDense = [](const fastllm::Data &data) {
+        weaveinfer::Data &q, weaveinfer::Data &k) {
+    auto isDense = [](const weaveinfer::Data &data) {
         if (data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -7573,21 +7573,21 @@ bool FastllmCudaRMSNormCombinedQKFloat16(
         keyHeads <= 0 || valueHeads < keyHeads ||
         kDim != 128 || vDim != 128 ||
         !std::isfinite(eps) || eps < 0.0f ||
-        qkvInput.dataDevice != fastllm::DataDevice::CUDA ||
-        qkvInput.dataType != fastllm::DataType::FLOAT16 ||
+        qkvInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        qkvInput.dataType != weaveinfer::DataType::FLOAT16 ||
         qkvInput.cudaData == nullptr || !isDense(qkvInput) ||
         qkvInput.Count(0) !=
             (uint64_t)batch * seqLen *
             (keyHeads * kDim * 2 + valueHeads * vDim) ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         weight.cudaData == nullptr || !isDense(weight) ||
         weight.Count(0) != (uint64_t)kDim) {
         return false;
     }
 
-    auto prepareOutput = [&](fastllm::Data &output) {
-        output.dataType = fastllm::DataType::FLOAT16;
+    auto prepareOutput = [&](weaveinfer::Data &output) {
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.dataDevice = qkvInput.dataDevice;
         output.dataDeviceIds = qkvInput.dataDeviceIds;
         output.Resize({batch, seqLen, keyHeads, kDim});
@@ -7611,17 +7611,17 @@ bool FastllmCudaRMSNormCombinedQKFloat16(
 }
 
 bool FastllmCudaQwen35GdnPostConvExactFloat16(
-        const fastllm::Data &qkvInput,
-        const fastllm::Data &normWeight,
-        const fastllm::Data &gInput,
-        const fastllm::Data &betaInput,
+        const weaveinfer::Data &qkvInput,
+        const weaveinfer::Data &normWeight,
+        const weaveinfer::Data &gInput,
+        const weaveinfer::Data &betaInput,
         int batch, int seqLen, int keyHeads, int valueHeads,
         int kDim, int vDim, float normEps, float qScale,
-        fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-        fastllm::Data &g, fastllm::Data &beta,
-        fastllm::Data &kBeta, fastllm::Data &vBeta) {
-    auto isDenseCuda = [](const fastllm::Data &data) {
-        if (data.dataDevice != fastllm::DataDevice::CUDA ||
+        weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+        weaveinfer::Data &g, weaveinfer::Data &beta,
+        weaveinfer::Data &kBeta, weaveinfer::Data &vBeta) {
+    auto isDenseCuda = [](const weaveinfer::Data &data) {
+        if (data.dataDevice != weaveinfer::DataDevice::CUDA ||
             data.cudaData == nullptr || data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -7641,10 +7641,10 @@ bool FastllmCudaQwen35GdnPostConvExactFloat16(
         kDim != 128 || vDim != 128 ||
         !std::isfinite(normEps) || normEps < 0.0f ||
         !std::isfinite(qScale) ||
-        qkvInput.dataType != fastllm::DataType::FLOAT16 ||
-        gInput.dataType != fastllm::DataType::FLOAT16 ||
-        betaInput.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
+        qkvInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        gInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        betaInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
         !isDenseCuda(qkvInput) || !isDenseCuda(gInput) ||
         !isDenseCuda(betaInput) || !isDenseCuda(normWeight) ||
         qkvInput.Count(0) !=
@@ -7659,9 +7659,9 @@ bool FastllmCudaQwen35GdnPostConvExactFloat16(
     }
 
     int paddedSeqLen = ((seqLen + 63) / 64) * 64;
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.dataDevice = qkvInput.dataDevice;
         output.dataDeviceIds = qkvInput.dataDeviceIds;
         output.Resize(dims);
@@ -7680,11 +7680,11 @@ bool FastllmCudaQwen35GdnPostConvExactFloat16(
 
     int rows = batch * paddedSeqLen;
     const char *skipDeadOutputsEnv = std::getenv(
-        "FASTLLM_CUDA_QWEN35_GDN_SKIP_DEAD_POSTCONV_OUTPUTS");
+        "WEAVEINFER_CUDA_QWEN35_GDN_SKIP_DEAD_POSTCONV_OUTPUTS");
     bool skipDeadOutputs =
         skipDeadOutputsEnv == nullptr || skipDeadOutputsEnv[0] == '\0' ||
         FastllmCudaEnvFlagEnabled(
-            "FASTLLM_CUDA_QWEN35_GDN_SKIP_DEAD_POSTCONV_OUTPUTS");
+            "WEAVEINFER_CUDA_QWEN35_GDN_SKIP_DEAD_POSTCONV_OUTPUTS");
     if (skipDeadOutputs) {
         FastllmQwen35GdnPostConvExactHalf128Kernel<false>
             <<<rows * keyHeads, 32>>>(
@@ -7720,19 +7720,19 @@ bool FastllmCudaQwen35GdnPostConvExactFloat16(
 }
 
 bool FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
-        const fastllm::Data &qkvInput,
-        const fastllm::Data &normWeight,
-        const fastllm::Data &combinedBaInput,
-        const fastllm::Data &aLog,
-        const fastllm::Data &dtBias,
+        const weaveinfer::Data &qkvInput,
+        const weaveinfer::Data &normWeight,
+        const weaveinfer::Data &combinedBaInput,
+        const weaveinfer::Data &aLog,
+        const weaveinfer::Data &dtBias,
         int baOffset, const std::vector<int> &seqLens,
         int chunkSize, int keyHeads, int valueHeads,
         int kDim, int vDim, float normEps, float qScale,
-        fastllm::Data &q, fastllm::Data &k,
-        fastllm::Data &g, fastllm::Data &kBeta,
-        fastllm::Data &vBeta) {
-    auto isDenseCuda = [](const fastllm::Data &data) {
-        if (data.dataDevice != fastllm::DataDevice::CUDA ||
+        weaveinfer::Data &q, weaveinfer::Data &k,
+        weaveinfer::Data &g, weaveinfer::Data &kBeta,
+        weaveinfer::Data &vBeta) {
+    auto isDenseCuda = [](const weaveinfer::Data &data) {
+        if (data.dataDevice != weaveinfer::DataDevice::CUDA ||
             data.cudaData == nullptr || data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -7751,11 +7751,11 @@ bool FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
         valueHeads % keyHeads != 0 || kDim != 128 || vDim != 128 ||
         baOffset < 0 || !std::isfinite(normEps) || normEps < 0.0f ||
         !std::isfinite(qScale) ||
-        qkvInput.dataType != fastllm::DataType::FLOAT16 ||
-        combinedBaInput.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
+        qkvInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        combinedBaInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
         !isDenseCuda(qkvInput) || !isDenseCuda(combinedBaInput) ||
         !isDenseCuda(normWeight) || !isDenseCuda(aLog) ||
         !isDenseCuda(dtBias) ||
@@ -7792,17 +7792,17 @@ bool FastllmCudaQwen35GdnPostConvRaggedExactFloat16(
         !FastllmCudaDataCanShareDevice(qkvInput, dtBias)) {
         return false;
     }
-    std::set<fastllm::Data*> outputs = {&q, &k, &g, &kBeta, &vBeta};
+    std::set<weaveinfer::Data*> outputs = {&q, &k, &g, &kBeta, &vBeta};
     if (outputs.size() != 5) {
         return false;
     }
     const int packedTokens = totalChunks * chunkSize;
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.Resize(dims);
         output.ToDevice(
-            fastllm::DataDevice::CUDA, std::vector<int>{device});
+            weaveinfer::DataDevice::CUDA, std::vector<int>{device});
         output.Allocate(false);
         output.isKVCache = false;
         output.isLinearAttention = false;
@@ -8262,9 +8262,9 @@ namespace {
         }
     }
 
-    bool KimiK3CudaDataReady(const fastllm::Data &data,
-                             fastllm::DataType type) {
-        return data.dataDevice == fastllm::DataDevice::CUDA &&
+    bool KimiK3CudaDataReady(const weaveinfer::Data &data,
+                             weaveinfer::DataType type) {
+        return data.dataDevice == weaveinfer::DataDevice::CUDA &&
                data.dataType == type && data.cudaData != nullptr;
     }
 
@@ -8276,11 +8276,11 @@ namespace {
 }
 
 bool FastllmCudaKimiK3RMSNorm(
-        const fastllm::Data &input, const fastllm::Data &weight,
-        fastllm::Data &output, float eps) {
-    if (!KimiK3CudaDataReady(input, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(weight, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &input, const weaveinfer::Data &weight,
+        weaveinfer::Data &output, float eps) {
+    if (!KimiK3CudaDataReady(input, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(weight, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         input.dims.empty() || input.dims != output.dims ||
         weight.Count(0) != (uint64_t)input.dims.back()) {
         return false;
@@ -8295,9 +8295,9 @@ bool FastllmCudaKimiK3RMSNorm(
 }
 
 bool FastllmCudaKimiK3L2Norm(
-        const fastllm::Data &input, fastllm::Data &output, float eps) {
-    if (!KimiK3CudaDataReady(input, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &input, weaveinfer::Data &output, float eps) {
+    if (!KimiK3CudaDataReady(input, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         input.dims.empty() || input.dims != output.dims) {
         return false;
     }
@@ -8310,12 +8310,12 @@ bool FastllmCudaKimiK3L2Norm(
 }
 
 bool FastllmCudaKimiK3RMSNormSigmoidGate(
-        const fastllm::Data &input, const fastllm::Data &gate,
-        const fastllm::Data &weight, fastllm::Data &output, float eps) {
-    if (!KimiK3CudaDataReady(input, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(gate, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(weight, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &input, const weaveinfer::Data &gate,
+        const weaveinfer::Data &weight, weaveinfer::Data &output, float eps) {
+    if (!KimiK3CudaDataReady(input, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(gate, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(weight, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         input.dims.empty() || input.dims != gate.dims ||
         input.dims != output.dims ||
         weight.Count(0) != (uint64_t)input.dims.back()) {
@@ -8333,11 +8333,11 @@ bool FastllmCudaKimiK3RMSNormSigmoidGate(
 }
 
 bool FastllmCudaKimiK3SiTUAndMul(
-        const fastllm::Data &gate, const fastllm::Data &up,
-        fastllm::Data &output, float beta, float linearBeta) {
-    if (!KimiK3CudaDataReady(gate, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(up, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &gate, const weaveinfer::Data &up,
+        weaveinfer::Data &output, float beta, float linearBeta) {
+    if (!KimiK3CudaDataReady(gate, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(up, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         gate.dims != up.dims || gate.dims != output.dims || beta <= 0.0f) {
         return false;
     }
@@ -8352,18 +8352,18 @@ bool FastllmCudaKimiK3SiTUAndMul(
 }
 
 bool FastllmCudaKimiK3CausalConv1D(
-        const fastllm::Data &input, const fastllm::Data &weight,
-        fastllm::Data *cache, fastllm::Data &output, int kernelSize,
+        const weaveinfer::Data &input, const weaveinfer::Data &weight,
+        weaveinfer::Data *cache, weaveinfer::Data &output, int kernelSize,
         bool initializeCache) {
-    if (!KimiK3CudaDataReady(input, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(weight, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+    if (!KimiK3CudaDataReady(input, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(weight, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         input.dims.size() != 3 || weight.dims.size() != 3 ||
         output.dims != input.dims || weight.dims[1] != 1 ||
         weight.dims[2] != kernelSize || weight.dims[0] != input.dims[2] ||
         kernelSize <= 0 ||
         (cache != nullptr &&
-         (!KimiK3CudaDataReady(*cache, fastllm::DataType::BFLOAT16) ||
+         (!KimiK3CudaDataReady(*cache, weaveinfer::DataType::BFLOAT16) ||
           cache->dims != std::vector<int>({input.dims[0], kernelSize - 1,
                                            input.dims[2]})))) {
         return false;
@@ -8395,13 +8395,13 @@ bool FastllmCudaKimiK3CausalConv1D(
 }
 
 bool FastllmCudaKimiK3UpdatePackedConvCache(
-        const fastllm::Data &q, const fastllm::Data &k,
-        const fastllm::Data &v, fastllm::Data &cache,
+        const weaveinfer::Data &q, const weaveinfer::Data &k,
+        const weaveinfer::Data &v, weaveinfer::Data &cache,
         int history, int tokens) {
-    if (!KimiK3CudaDataReady(q, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(k, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(v, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(cache, fastllm::DataType::BFLOAT16) ||
+    if (!KimiK3CudaDataReady(q, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(k, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(v, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(cache, weaveinfer::DataType::BFLOAT16) ||
         q.dims.size() != 3 || q.dims != k.dims || q.dims != v.dims ||
         history <= 0 || tokens <= 0 || tokens > q.dims[1]) {
         return false;
@@ -8431,21 +8431,21 @@ bool FastllmCudaKimiK3UpdatePackedConvCache(
 }
 
 bool FastllmCudaKimiK3RecurrentKDA(
-        const fastllm::Data &q, const fastllm::Data &k,
-        const fastllm::Data &v, const fastllm::Data &rawGate,
-        const fastllm::Data &rawBeta, const fastllm::Data &aLog,
-        const fastllm::Data &dtBias, fastllm::Data &state,
-        fastllm::Data &output, fastllm::Data &decay,
-        fastllm::Data &beta, float lowerBound, bool initializeState,
+        const weaveinfer::Data &q, const weaveinfer::Data &k,
+        const weaveinfer::Data &v, const weaveinfer::Data &rawGate,
+        const weaveinfer::Data &rawBeta, const weaveinfer::Data &aLog,
+        const weaveinfer::Data &dtBias, weaveinfer::Data &state,
+        weaveinfer::Data &output, weaveinfer::Data &decay,
+        weaveinfer::Data &beta, float lowerBound, bool initializeState,
         int tokenLimit, bool stateOnly, bool outputAux) {
-    if (!KimiK3CudaDataReady(q, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(k, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(v, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(rawGate, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(rawBeta, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(aLog, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(dtBias, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(state, fastllm::DataType::FLOAT32) ||
+    if (!KimiK3CudaDataReady(q, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(k, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(v, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(rawGate, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(rawBeta, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(aLog, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(dtBias, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(state, weaveinfer::DataType::FLOAT32) ||
         q.dims.size() != 4 || q.dims != k.dims || q.dims != v.dims ||
         q.dims != rawGate.dims ||
         q.dims[3] <= 0 || q.dims[3] > 256) {
@@ -8466,13 +8466,13 @@ bool FastllmCudaKimiK3RecurrentKDA(
         return false;
     }
     if (!stateOnly) {
-        if (!KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        if (!KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
             output.dims != q.dims) {
             return false;
         }
         if (outputAux &&
-            (!KimiK3CudaDataReady(decay, fastllm::DataType::FLOAT32) ||
-             !KimiK3CudaDataReady(beta, fastllm::DataType::FLOAT32) ||
+            (!KimiK3CudaDataReady(decay, weaveinfer::DataType::FLOAT32) ||
+             !KimiK3CudaDataReady(beta, weaveinfer::DataType::FLOAT32) ||
              decay.dims != q.dims ||
              beta.dims != std::vector<int>({batch, sequence, heads}))) {
             return false;
@@ -8503,15 +8503,15 @@ bool FastllmCudaKimiK3RecurrentKDA(
 }
 
 bool FastllmCudaKimiK3AttnRes(
-        const fastllm::Data &prefixSum,
-        const fastllm::Data &blockResidual,
-        const fastllm::Data &projection, const fastllm::Data &norm,
-        fastllm::Data &output, float eps) {
-    if (!KimiK3CudaDataReady(prefixSum, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(blockResidual, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(projection, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(norm, fastllm::DataType::FLOAT32) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &prefixSum,
+        const weaveinfer::Data &blockResidual,
+        const weaveinfer::Data &projection, const weaveinfer::Data &norm,
+        weaveinfer::Data &output, float eps) {
+    if (!KimiK3CudaDataReady(prefixSum, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(blockResidual, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(projection, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(norm, weaveinfer::DataType::FLOAT32) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         prefixSum.dims.empty() || prefixSum.dims != output.dims ||
         blockResidual.dims.size() != 3) {
         return false;
@@ -8649,12 +8649,12 @@ namespace {
 }
 
 bool FastllmCudaKimiK3CausalAttention(
-        const fastllm::Data &q, const fastllm::Data &k,
-        const fastllm::Data &v, fastllm::Data &output, float scale) {
-    if (!KimiK3CudaDataReady(q, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(k, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(v, fastllm::DataType::BFLOAT16) ||
-        !KimiK3CudaDataReady(output, fastllm::DataType::BFLOAT16) ||
+        const weaveinfer::Data &q, const weaveinfer::Data &k,
+        const weaveinfer::Data &v, weaveinfer::Data &output, float scale) {
+    if (!KimiK3CudaDataReady(q, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(k, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(v, weaveinfer::DataType::BFLOAT16) ||
+        !KimiK3CudaDataReady(output, weaveinfer::DataType::BFLOAT16) ||
         q.dims.size() != 4 || output.dims.size() != 4) {
         return false;
     }
@@ -9058,15 +9058,15 @@ static bool LaunchFastllmRMSNormSiluMulFloat16(
 }
 
 bool FastllmCudaRMSNormSiluMulFloat16WithThreadCount(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &gateInput, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &gateInput, weaveinfer::Data &output,
         float eps, int threadCount) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA || gateInput.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA || weight.dataDevice != fastllm::DataDevice::CUDA) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA || gateInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA || weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (input.dataType != fastllm::DataType::FLOAT16 || gateInput.dataType != fastllm::DataType::FLOAT16 ||
-        output.dataType != fastllm::DataType::FLOAT16 || weight.dataType != fastllm::DataType::FLOAT32) {
+    if (input.dataType != weaveinfer::DataType::FLOAT16 || gateInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        output.dataType != weaveinfer::DataType::FLOAT16 || weight.dataType != weaveinfer::DataType::FLOAT32) {
         return false;
     }
     if (input.dims.size() == 0 || input.dims != gateInput.dims || output.dims != input.dims ||
@@ -9093,19 +9093,19 @@ bool FastllmCudaRMSNormSiluMulFloat16WithThreadCount(
 }
 
 bool FastllmCudaRMSNormSiluMulFloat16(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &gateInput, fastllm::Data &output, float eps) {
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &gateInput, weaveinfer::Data &output, float eps) {
     return FastllmCudaRMSNormSiluMulFloat16WithThreadCount(
         input, weight, gateInput, output, eps,
         !input.dims.empty() && input.dims.back() == 128 ? 32 : 0);
 }
 
 bool FastllmCudaRMSNormSiluMulFloat16CombinedGate(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &combinedGateInput,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &combinedGateInput,
         int gateOffset, int gateHeads,
-        fastllm::Data &output, float eps) {
-    auto isDense = [](const fastllm::Data &data) {
+        weaveinfer::Data &output, float eps) {
+    auto isDense = [](const weaveinfer::Data &data) {
         if (data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -9119,14 +9119,14 @@ bool FastllmCudaRMSNormSiluMulFloat16CombinedGate(
         }
         return true;
     };
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        combinedGateInput.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        input.dataType != fastllm::DataType::FLOAT16 ||
-        combinedGateInput.dataType != fastllm::DataType::FLOAT16 ||
-        output.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        combinedGateInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input.dataType != weaveinfer::DataType::FLOAT16 ||
+        combinedGateInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        output.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         input.cudaData == nullptr || combinedGateInput.cudaData == nullptr ||
         output.cudaData == nullptr || weight.cudaData == nullptr ||
         !isDense(input) || !isDense(combinedGateInput) ||
@@ -9170,12 +9170,12 @@ bool FastllmCudaRMSNormSiluMulFloat16CombinedGate(
 }
 
 bool FastllmCudaRMSNormSiluMulFloat16HeadMajorCombinedGate(
-        const fastllm::Data &headMajorInput, fastllm::Data &weight,
-        const fastllm::Data &combinedGateInput,
+        const weaveinfer::Data &headMajorInput, weaveinfer::Data &weight,
+        const weaveinfer::Data &combinedGateInput,
         int batch, int seqLen,
         int gateOffset, int gateHeads,
-        fastllm::Data &output, float eps) {
-    auto isDense = [](const fastllm::Data &data) {
+        weaveinfer::Data &output, float eps) {
+    auto isDense = [](const weaveinfer::Data &data) {
         if (data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -9191,12 +9191,12 @@ bool FastllmCudaRMSNormSiluMulFloat16HeadMajorCombinedGate(
     };
     if (batch <= 0 || seqLen <= 0 || gateHeads <= 0 ||
         gateOffset < 0 || !std::isfinite(eps) || eps < 0.0f ||
-        headMajorInput.dataDevice != fastllm::DataDevice::CUDA ||
-        combinedGateInput.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
-        headMajorInput.dataType != fastllm::DataType::FLOAT16 ||
-        combinedGateInput.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        headMajorInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        combinedGateInput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        headMajorInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        combinedGateInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         headMajorInput.cudaData == nullptr ||
         combinedGateInput.cudaData == nullptr ||
         weight.cudaData == nullptr ||
@@ -9223,7 +9223,7 @@ bool FastllmCudaRMSNormSiluMulFloat16HeadMajorCombinedGate(
         return false;
     }
 
-    output.dataType = fastllm::DataType::FLOAT16;
+    output.dataType = weaveinfer::DataType::FLOAT16;
     output.dataDevice = headMajorInput.dataDevice;
     output.dataDeviceIds = headMajorInput.dataDeviceIds;
     output.Resize({batch, seqLen, gateHeads, 128});
@@ -9418,7 +9418,7 @@ __global__ void FastllmRMSNormPartKernel(__nv_bfloat16 *input, float *weight, __
     }
 }
 
-bool FastllmCudaRMSNormPart(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output, float eps, int start, int end) {
+bool FastllmCudaRMSNormPart(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output, float eps, int start, int end) {
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareInput(output);
 
@@ -9428,7 +9428,7 @@ bool FastllmCudaRMSNormPart(const fastllm::Data &input, fastllm::Data &weight, f
     int channels = input.dims[axis];
     int partChannels = end - start;
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         if (partChannels < 64) {
             FastllmRMSNormPartKernel<1> <<< outer, 1 >>>(cudaInput, (float *) weight.cudaData, cudaOutput, outer, channels, start, end, eps);
         } else if (partChannels < 512) {
@@ -9438,7 +9438,7 @@ bool FastllmCudaRMSNormPart(const fastllm::Data &input, fastllm::Data &weight, f
         } else {
             FastllmRMSNormPartKernel<1024> <<< outer, 1024 >>>(cudaInput, (float *) weight.cudaData, cudaOutput, outer, channels, start, end, eps);
         }
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         if (partChannels < 512) {
             FastllmRMSNormPartKernel<64> <<< outer, 64 >>>((half*)cudaInput, (float*) weight.cudaData, (half*)cudaOutput, outer, channels, start, end, eps);
         } else if (partChannels < 4096) {
@@ -9446,7 +9446,7 @@ bool FastllmCudaRMSNormPart(const fastllm::Data &input, fastllm::Data &weight, f
         } else {
             FastllmRMSNormPartKernel<1024> <<< outer, 1024 >>>((half*)cudaInput, (float*) weight.cudaData, (half*)cudaOutput, outer, channels, start, end, eps);
         }
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         if (partChannels < 512) {
             FastllmRMSNormPartKernel<64> <<< outer, 64 >>>((__nv_bfloat16*)cudaInput, (float*) weight.cudaData, (__nv_bfloat16*)cudaOutput, outer, channels, start, end, eps);
         } else if (partChannels < 4096) {
@@ -9545,7 +9545,7 @@ __global__ void FastllmRMSNormPartSum2Kernel<1, __nv_bfloat16>(const __nv_bfloat
     sumOut[o] = sum2;
 }
 
-bool FastllmCudaRMSNormPartSum2(const fastllm::Data &input, float *sumOut, int start, int end) {
+bool FastllmCudaRMSNormPartSum2(const weaveinfer::Data &input, float *sumOut, int start, int end) {
     int dimsLen = input.dims.size();
     int axis = dimsLen - 1;
     int outer = input.Count(0) / input.Count(axis);
@@ -9557,7 +9557,7 @@ bool FastllmCudaRMSNormPartSum2(const fastllm::Data &input, float *sumOut, int s
 
     void *cudaInput = (void*) FastllmCudaPrepareInput(input);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         const float *p = (const float*) cudaInput;
         if (partChannels < 64) {
             FastllmRMSNormPartSum2Kernel<1, float> <<< outer, 1 >>>(p, sumOut, outer, channels, start, end);
@@ -9568,7 +9568,7 @@ bool FastllmCudaRMSNormPartSum2(const fastllm::Data &input, float *sumOut, int s
         } else {
             FastllmRMSNormPartSum2Kernel<1024, float> <<< outer, 1024 >>>(p, sumOut, outer, channels, start, end);
         }
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         const half *p = (const half*) cudaInput;
         if (partChannels < 64) {
             FastllmRMSNormPartSum2Kernel<1, half> <<< outer, 1 >>>(p, sumOut, outer, channels, start, end);
@@ -9579,7 +9579,7 @@ bool FastllmCudaRMSNormPartSum2(const fastllm::Data &input, float *sumOut, int s
         } else {
             FastllmRMSNormPartSum2Kernel<1024, half> <<< outer, 1024 >>>(p, sumOut, outer, channels, start, end);
         }
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         const __nv_bfloat16 *p = (const __nv_bfloat16*) cudaInput;
         if (partChannels < 64) {
             FastllmRMSNormPartSum2Kernel<1, __nv_bfloat16> <<< outer, 1 >>>(p, sumOut, outer, channels, start, end);
@@ -9630,7 +9630,7 @@ __global__ void FastllmRMSNormPartApplyKernel(const T *input, const float *weigh
     }
 }
 
-bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output,
+bool FastllmCudaRMSNormPartApply(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output,
                                  const float *sumIn, float eps, int start, int end, int partChannelsGlobal) {
     int dimsLen = input.dims.size();
     int axis = dimsLen - 1;
@@ -9652,7 +9652,7 @@ bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weig
     };
     int threads = pickThreads(partChannels);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         const float *p = (const float*) cudaInput;
         float *o = (float*) cudaOutput;
         if (threads == 64) {
@@ -9662,7 +9662,7 @@ bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weig
         } else {
             FastllmRMSNormPartApplyKernel<1024, float> <<< outer, 1024 >>>(p, (const float*) weight.cudaData, o, sumIn, outer, channels, start, end, partChannelsGlobal, eps);
         }
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         const half *p = (const half*) cudaInput;
         half *o = (half*) cudaOutput;
         if (threads == 64) {
@@ -9672,7 +9672,7 @@ bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weig
         } else {
             FastllmRMSNormPartApplyKernel<1024, half> <<< outer, 1024 >>>(p, (const float*) weight.cudaData, o, sumIn, outer, channels, start, end, partChannelsGlobal, eps);
         }
-    } else if (input.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::BFLOAT16) {
         const __nv_bfloat16 *p = (const __nv_bfloat16*) cudaInput;
         __nv_bfloat16 *o = (__nv_bfloat16*) cudaOutput;
         if (threads == 64) {
@@ -9692,7 +9692,7 @@ bool FastllmCudaRMSNormPartApply(const fastllm::Data &input, fastllm::Data &weig
     return true;
 }
 
-bool FastllmCudaLayerNorm(const fastllm::Data &input, fastllm::Data &gamma, fastllm::Data &beta, fastllm::Data &output, int axis) {
+bool FastllmCudaLayerNorm(const weaveinfer::Data &input, weaveinfer::Data &gamma, weaveinfer::Data &beta, weaveinfer::Data &output, int axis) {
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareInput(output);
 
@@ -9703,10 +9703,10 @@ bool FastllmCudaLayerNorm(const fastllm::Data &input, fastllm::Data &gamma, fast
     int inner = input.strides[axis];
 
     if (inner == 1) {
-        if (gamma.dataType != fastllm::DataType::FLOAT32 || beta.dataType != fastllm::DataType::FLOAT32) {
+        if (gamma.dataType != weaveinfer::DataType::FLOAT32 || beta.dataType != weaveinfer::DataType::FLOAT32) {
             printf("layernorm datatype error.\n");
             exit(0);    
-        } else if (input.dataType == fastllm::DataType::FLOAT32) {
+        } else if (input.dataType == weaveinfer::DataType::FLOAT32) {
             if (channels < 64) {
                 FastllmLayerNormKernelInner1<1> <<< outer, 1 >>>(cudaInput, (float *) gamma.cudaData,
                                                                 (float *) beta.cudaData, cudaOutput,
@@ -9720,7 +9720,7 @@ bool FastllmCudaLayerNorm(const fastllm::Data &input, fastllm::Data &gamma, fast
                                                                     (float *) beta.cudaData, cudaOutput,
                                                                     outer, channels);
             }
-        } else if (input.dataType == fastllm::DataType::FLOAT16) {
+        } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
             if (channels < 64) {
                 FastllmLayerNormKernelInner1<1> <<< outer, 1 >>>((half*)cudaInput, (float *) gamma.cudaData,
                                                                 (float *) beta.cudaData, (half*)cudaOutput,
@@ -9807,7 +9807,7 @@ void topk_parallel_thrust(float* d_input, float* d_output, int outer, int channe
 }
 #endif */
 
-bool FastllmCudaTopK(const fastllm::Data &input, fastllm::Data &output, int topk) {
+bool FastllmCudaTopK(const weaveinfer::Data &input, weaveinfer::Data &output, int topk) {
     if (topk > 50) {
         printf("topk: unsupport topk > 50.");
         exit(0);
@@ -11043,8 +11043,8 @@ __global__ void FastllmFusedSelectExpert256Kernel(
 
 template <int ROUTER_TOPK, bool ROUTER_SIGMOID>
 static bool FastllmCudaFusedSelectExpert256(
-        const fastllm::Data &logits, const fastllm::Data *gateBias,
-        fastllm::Data &index, fastllm::Data &score,
+        const weaveinfer::Data &logits, const weaveinfer::Data *gateBias,
+        weaveinfer::Data &index, weaveinfer::Data &score,
         bool needNorm, float routeScale) {
     bool hasBias = gateBias != nullptr && !gateBias->dims.empty();
 
@@ -11061,16 +11061,16 @@ static bool FastllmCudaFusedSelectExpert256(
     }
 
     int tokens = logits.Count(0) / 256;
-    int biasType = !hasBias || gateBias->dataType == fastllm::DataType::FLOAT32 ? 0 :
-                   (gateBias->dataType == fastllm::DataType::FLOAT16 ? 1 : 2);
+    int biasType = !hasBias || gateBias->dataType == weaveinfer::DataType::FLOAT32 ? 0 :
+                   (gateBias->dataType == weaveinfer::DataType::FLOAT16 ? 1 : 2);
 #ifndef USE_ROCM
     if constexpr (ROUTER_SIGMOID) {
-        if (logits.dataType == fastllm::DataType::FLOAT16) {
+        if (logits.dataType == weaveinfer::DataType::FLOAT16) {
             FastllmFusedSigmoidSelectExpert256Top10Kernel<half><<<tokens, 32>>>(
                 (const half*)cudaLogits, cudaBias, cudaIndex, cudaScore,
                 tokens, hasBias ? 1 : 0, biasType,
                 needNorm ? 1 : 0, routeScale);
-        } else if (logits.dataType == fastllm::DataType::BFLOAT16) {
+        } else if (logits.dataType == weaveinfer::DataType::BFLOAT16) {
             FastllmFusedSigmoidSelectExpert256Top10Kernel<__nv_bfloat16>
                 <<<tokens, 32>>>(
                     (const __nv_bfloat16*)cudaLogits, cudaBias,
@@ -11087,7 +11087,7 @@ static bool FastllmCudaFusedSelectExpert256(
     {
     bool useSelectedLogitFastPath =
         !ROUTER_SIGMOID && ROUTER_TOPK == 8 && !hasBias && needNorm;
-    if (logits.dataType == fastllm::DataType::FLOAT16) {
+    if (logits.dataType == weaveinfer::DataType::FLOAT16) {
         if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpertFp16Packed256Top8Kernel
                 <<<tokens, 32>>>(
@@ -11100,7 +11100,7 @@ static bool FastllmCudaFusedSelectExpert256(
                     tokens, hasBias ? 1 : 0, biasType,
                     needNorm ? 1 : 0, routeScale);
         }
-    } else if (logits.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (logits.dataType == weaveinfer::DataType::BFLOAT16) {
         if (useSelectedLogitFastPath) {
             FastllmFusedSoftmaxSelectExpert256Top8Kernel<
                 __nv_bfloat16, 64, true><<<tokens, 64>>>(
@@ -11144,20 +11144,20 @@ static bool FastllmCudaFusedSelectExpert256(
 }
 
 bool FastllmCudaFusedSoftmaxSelectExpert(
-        const fastllm::Data &logits, const fastllm::Data *gateBias,
-        fastllm::Data &index, fastllm::Data &score,
+        const weaveinfer::Data &logits, const weaveinfer::Data *gateBias,
+        weaveinfer::Data &index, weaveinfer::Data &score,
         int topk, bool needNorm, float routeScale) {
     if (topk != 8 || logits.dims.empty() || logits.dims.back() != 256 || logits.Count(0) == 0 ||
-        (logits.dataType != fastllm::DataType::FLOAT16 &&
-         logits.dataType != fastllm::DataType::BFLOAT16 &&
-         logits.dataType != fastllm::DataType::FLOAT32)) {
+        (logits.dataType != weaveinfer::DataType::FLOAT16 &&
+         logits.dataType != weaveinfer::DataType::BFLOAT16 &&
+         logits.dataType != weaveinfer::DataType::FLOAT32)) {
         return false;
     }
     bool hasBias = gateBias != nullptr && !gateBias->dims.empty();
     if (hasBias && (gateBias->Count(0) != 256 ||
-                    (gateBias->dataType != fastllm::DataType::FLOAT32 &&
-                     gateBias->dataType != fastllm::DataType::FLOAT16 &&
-                     gateBias->dataType != fastllm::DataType::BFLOAT16))) {
+                    (gateBias->dataType != weaveinfer::DataType::FLOAT32 &&
+                     gateBias->dataType != weaveinfer::DataType::FLOAT16 &&
+                     gateBias->dataType != weaveinfer::DataType::BFLOAT16))) {
         return false;
     }
     return FastllmCudaFusedSelectExpert256<8, false>(
@@ -11165,20 +11165,20 @@ bool FastllmCudaFusedSoftmaxSelectExpert(
 }
 
 bool FastllmCudaFusedSigmoidSelectExpert(
-        const fastllm::Data &logits, const fastllm::Data *gateBias,
-        fastllm::Data &index, fastllm::Data &score,
+        const weaveinfer::Data &logits, const weaveinfer::Data *gateBias,
+        weaveinfer::Data &index, weaveinfer::Data &score,
         int topk, bool needNorm, float routeScale) {
     if (topk != 10 || logits.dims.empty() || logits.dims.back() != 256 || logits.Count(0) == 0 ||
-        (logits.dataType != fastllm::DataType::FLOAT16 &&
-         logits.dataType != fastllm::DataType::BFLOAT16 &&
-         logits.dataType != fastllm::DataType::FLOAT32)) {
+        (logits.dataType != weaveinfer::DataType::FLOAT16 &&
+         logits.dataType != weaveinfer::DataType::BFLOAT16 &&
+         logits.dataType != weaveinfer::DataType::FLOAT32)) {
         return false;
     }
     bool hasBias = gateBias != nullptr && !gateBias->dims.empty();
     if (hasBias && (gateBias->Count(0) != 256 ||
-                    (gateBias->dataType != fastllm::DataType::FLOAT32 &&
-                     gateBias->dataType != fastllm::DataType::FLOAT16 &&
-                     gateBias->dataType != fastllm::DataType::BFLOAT16))) {
+                    (gateBias->dataType != weaveinfer::DataType::FLOAT32 &&
+                     gateBias->dataType != weaveinfer::DataType::FLOAT16 &&
+                     gateBias->dataType != weaveinfer::DataType::BFLOAT16))) {
         return false;
     }
     return FastllmCudaFusedSelectExpert256<10, true>(
@@ -11297,9 +11297,9 @@ __global__ void FastllmSelectExpertKernel(float *logits, float *bias, int32_t *i
     }
 }
 
-bool FastllmCudaSelectExpert(const fastllm::Data &logits, const fastllm::Data *gateBias, 
-    fastllm::Data &index, fastllm::Data &score, int topk, bool needNorm, float routeScale) {
-    if (logits.dims.empty() || logits.dataType != fastllm::DataType::FLOAT32) {
+bool FastllmCudaSelectExpert(const weaveinfer::Data &logits, const weaveinfer::Data *gateBias,
+    weaveinfer::Data &index, weaveinfer::Data &score, int topk, bool needNorm, float routeScale) {
+    if (logits.dims.empty() || logits.dataType != weaveinfer::DataType::FLOAT32) {
         return false;
     }
     int dimsLen = logits.dims.size();
@@ -11365,13 +11365,13 @@ __global__ void FastllmCudaMaskAndRemapExpertsKernel(int32_t *index, float *scor
     }
 }
 
-bool FastllmCudaMaskAndRemapExpertsForLocalRange(fastllm::Data &index, fastllm::Data &score,
+bool FastllmCudaMaskAndRemapExpertsForLocalRange(weaveinfer::Data &index, weaveinfer::Data &score,
                                                  int expertStart, int expertEnd) {
     if (expertStart < 0 || expertStart >= expertEnd ||
-        index.dataDevice != fastllm::DataDevice::CUDA ||
-        score.dataDevice != fastllm::DataDevice::CUDA ||
-        index.dataType != fastllm::DataType::INT32 ||
-        score.dataType != fastllm::DataType::FLOAT32 ||
+        index.dataDevice != weaveinfer::DataDevice::CUDA ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA ||
+        index.dataType != weaveinfer::DataType::INT32 ||
+        score.dataType != weaveinfer::DataType::FLOAT32 ||
         index.cudaData == nullptr || score.cudaData == nullptr ||
         index.Count(0) != score.Count(0)) {
         return false;
@@ -11388,8 +11388,8 @@ bool FastllmCudaMaskAndRemapExpertsForLocalRange(fastllm::Data &index, fastllm::
     return true;
 }
 
-bool FastllmCudaPermute(fastllm::Data &input, const std::vector<int> &axis) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmCudaPermute(weaveinfer::Data &input, const std::vector<int> &axis) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA) {
         printf("permute: data should in cuda.\n");
         exit(0);
     }
@@ -11496,10 +11496,10 @@ bool FastllmCudaPermute(fastllm::Data &input, const std::vector<int> &axis) {
     return true;
 }
 
-bool FastllmCudaPermuteTo(const fastllm::Data &input, fastllm::Data &output,
+bool FastllmCudaPermuteTo(const weaveinfer::Data &input, weaveinfer::Data &output,
                           const std::vector<int> &axis) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
-        output.dataDevice != fastllm::DataDevice::CUDA ||
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        output.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr || output.cudaData == nullptr ||
         axis.size() != input.dims.size() ||
         input.dataType != output.dataType ||
@@ -11575,14 +11575,14 @@ bool FastllmHalfToBF16(void *a, void *b, int len) {
     return true;
 }
 
-bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weight,fastllm::Data &output) {
+bool FastllmCudaEmbedding(const weaveinfer::Data &input, const weaveinfer::Data &weight,weaveinfer::Data &output) {
     int vocabSize = weight.dims[0], embSize = weight.dims[1];
     uint64_t inputLen = input.Count(0);
 
     float *inputData = (float*)input.cudaData;
     float *dstOutputData = (float*)output.cudaData;
 
-    if (weight.dataType == fastllm::DataType::FLOAT32) {
+    if (weight.dataType == weaveinfer::DataType::FLOAT32) {
         float *outputData = (float *) dstOutputData;
         float *weightData = (float *) weight.cudaData;
         if (!FastllmLaunchFloatEmbeddingVector(
@@ -11590,7 +11590,7 @@ bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weigh
             FastllmCudaFloatEmbeddingKernel<128><<<inputLen, 128>>>(
                 inputData, weightData, outputData, embSize);
         }
-    } else if (weight.dataType == fastllm::DataType::FLOAT16) {
+    } else if (weight.dataType == weaveinfer::DataType::FLOAT16) {
         half *outputData = (half *) dstOutputData;
         half *weightData = (half *) weight.cudaData;
         if (!FastllmLaunchFloatEmbeddingVector(
@@ -11598,7 +11598,7 @@ bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weigh
             FastllmCudaFloatEmbeddingKernel<128><<<inputLen, 128>>>(
                 inputData, weightData, outputData, embSize);
         }
-    } else if (weight.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (weight.dataType == weaveinfer::DataType::BFLOAT16) {
         float *outputData = (float *) dstOutputData;
         __nv_bfloat16 *weightData = (__nv_bfloat16 *) weight.cudaData;
         FastllmCudaBFloat16EmbeddingToFloatKernel<128><<<inputLen, 128>>>(
@@ -11611,13 +11611,13 @@ bool FastllmCudaEmbedding(const fastllm::Data &input, const fastllm::Data &weigh
     return true;
 }
 
-bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data &weight, fastllm::Data &output) {
+bool FastllmCudaEmbeddingDirect(const weaveinfer::Data &input, const weaveinfer::Data &weight, weaveinfer::Data &output) {
     int vocabSize = weight.dims[0], embSize = weight.dims[1];
     uint64_t inputLen = input.Count(0);
 
     float *inputData = (float*)input.cudaData;
 
-    if (weight.dataType == fastllm::DataType::FLOAT32) {
+    if (weight.dataType == weaveinfer::DataType::FLOAT32) {
         float *outputData = (float *) output.cudaData;
         float *weightData = (float *) weight.cudaData;
         if (!FastllmLaunchFloatEmbeddingVector(
@@ -11625,7 +11625,7 @@ bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data 
             FastllmCudaFloatEmbeddingKernel<128><<<inputLen, 128>>>(
                 inputData, weightData, outputData, embSize);
         }
-    } else if (weight.dataType == fastllm::DataType::FLOAT16) {
+    } else if (weight.dataType == weaveinfer::DataType::FLOAT16) {
         half *outputData = (half *) output.cudaData;
         half *weightData = (half *) weight.cudaData;
         if (!FastllmLaunchFloatEmbeddingVector(
@@ -11633,7 +11633,7 @@ bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data 
             FastllmCudaFloatEmbeddingKernel<128><<<inputLen, 128>>>(
                 inputData, weightData, outputData, embSize);
         }
-    } else if (weight.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (weight.dataType == weaveinfer::DataType::BFLOAT16) {
         __nv_bfloat16 *outputData = (__nv_bfloat16 *) output.cudaData;
         __nv_bfloat16 *weightData = (__nv_bfloat16 *) weight.cudaData;
         if (!FastllmLaunchFloatEmbeddingVector(
@@ -11647,7 +11647,7 @@ bool FastllmCudaEmbeddingDirect(const fastllm::Data &input, const fastllm::Data 
     return true;
 }
 
-bool FastllmCudaBatchMatMul(const fastllm::Data &input0, const fastllm::Data &input1, fastllm::Data &output,
+bool FastllmCudaBatchMatMul(const weaveinfer::Data &input0, const weaveinfer::Data &input1, weaveinfer::Data &output,
                             int input0Spatial, int input1Spatial, int outputSpatial,
                             int input0Stride, int input1Stride,
                             int batch, int n, int m, int k, float alpha) {
@@ -11658,7 +11658,7 @@ bool FastllmCudaBatchMatMul(const fastllm::Data &input0, const fastllm::Data &in
     auto fastllmCublasHandle = getFastllmCublasHandle();
     cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
 
-    if (input0.dataType == fastllm::DataType::FLOAT32 && input1.dataType == fastllm::DataType::FLOAT32) {
+    if (input0.dataType == weaveinfer::DataType::FLOAT32 && input1.dataType == weaveinfer::DataType::FLOAT32) {
         status = cublasSgemmStridedBatched(fastllmCublasHandle,
                                         CUBLAS_OP_N, CUBLAS_OP_N,
                                         k, n, m, &alpha,
@@ -11666,7 +11666,7 @@ bool FastllmCudaBatchMatMul(const fastllm::Data &input0, const fastllm::Data &in
                                         cudaInput0, input0Stride, input0Spatial,
                                         &beta,
                                         cudaOutput, k, k * n, batch);
-    } else if (input0.dataType == fastllm::DataType::FLOAT16 && input1.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT16 && input1.dataType == weaveinfer::DataType::FLOAT16) {
         half h_alpha = __float2half(alpha), h_beta = __float2half(beta);
         status = cublasHgemmStridedBatched(fastllmCublasHandle,
                 CUBLAS_OP_N, CUBLAS_OP_N,
@@ -11675,8 +11675,8 @@ bool FastllmCudaBatchMatMul(const fastllm::Data &input0, const fastllm::Data &in
                 (half*)cudaInput0, input0Stride, input0Spatial,
                 &h_beta,
                 (half*)cudaOutput, k, k * n, batch);
-    } else if (input0.dataType == fastllm::DataType::BFLOAT16 &&
-               input1.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::BFLOAT16 &&
+               input1.dataType == weaveinfer::DataType::BFLOAT16) {
         status = cublasGemmStridedBatchedEx(
                 fastllmCublasHandle, CUBLAS_OP_N, CUBLAS_OP_N,
                 k, n, m, &alpha,
@@ -11684,7 +11684,7 @@ bool FastllmCudaBatchMatMul(const fastllm::Data &input0, const fastllm::Data &in
                 cudaInput0, CUDA_R_16BF, input0Stride, input0Spatial,
                 &beta, cudaOutput, CUDA_R_16BF, k, k * n, batch,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    } else if (input0.dataType == fastllm::DataType::FLOAT32 && input1.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT32 && input1.dataType == weaveinfer::DataType::FLOAT16) {
         auto runHalfGemm = [&]() {
             size_t tempInput0Bytes = input0.Count(0) * sizeof(half);
             size_t tempOutputBytes = output.Count(0) * sizeof(half);
@@ -11821,13 +11821,13 @@ static cublasStatus_t FastllmRunRepeatedHeadGdnKkt(
 }
 
 bool FastllmCudaBatchMatMulTransBHeadMapped(
-        const fastllm::Data &input0, const fastllm::Data &input1,
-        fastllm::Data &output, int headGroup, float alpha) {
+        const weaveinfer::Data &input0, const weaveinfer::Data &input1,
+        weaveinfer::Data &output, int headGroup, float alpha) {
     if (headGroup <= 1 || !std::isfinite(alpha) ||
-        input0.dataDevice != fastllm::DataDevice::CUDA ||
-        input1.dataDevice != fastllm::DataDevice::CUDA ||
-        input0.dataType != fastllm::DataType::FLOAT16 ||
-        input1.dataType != fastllm::DataType::FLOAT16 ||
+        input0.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input1.dataDevice != weaveinfer::DataDevice::CUDA ||
+        input0.dataType != weaveinfer::DataType::FLOAT16 ||
+        input1.dataType != weaveinfer::DataType::FLOAT16 ||
         input0.cudaData == nullptr || input1.cudaData == nullptr ||
         input0.dims.size() != 5 || input1.dims.size() != 5 ||
         input0.dims[0] != 1 || input1.dims[0] != 1 ||
@@ -11856,10 +11856,10 @@ bool FastllmCudaBatchMatMulTransBHeadMapped(
     if (batch <= 0) {
         return false;
     }
-    output.dataType = fastllm::DataType::FLOAT16;
+    output.dataType = weaveinfer::DataType::FLOAT16;
     output.Resize({1, valueHeads, totalChunks, rows, columns});
     output.ToDevice(
-        fastllm::DataDevice::CUDA, std::vector<int>{device});
+        weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     output.Allocate(false);
     if (output.cudaData == nullptr ||
         !FastllmCudaDataHasDenseStrides(output) ||
@@ -11892,10 +11892,10 @@ bool FastllmCudaBatchMatMulTransBHeadMapped(
     };
 
     const char *pointerMode =
-        std::getenv("FASTLLM_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS");
+        std::getenv("WEAVEINFER_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS");
     bool useMappedPointers = pointerMode == nullptr || pointerMode[0] == '\0' ||
         FastllmCudaEnvFlagEnabled(
-            "FASTLLM_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS");
+            "WEAVEINFER_CUDA_GDN_MAPPED_KKT_BATCHED_POINTERS");
     if (!useMappedPointers) {
         return runRepeatedHeadFallback(nullptr, 0);
     }
@@ -11966,7 +11966,7 @@ bool FastllmCudaBatchMatMulTransBHeadMapped(
     return true;
 }
 
-bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Data &input1, fastllm::Data &output,
+bool FastllmCudaBatchMatMulTransB(const weaveinfer::Data &input0, const weaveinfer::Data &input1, weaveinfer::Data &output,
                                   int input0Spatial, int input1Spatial, int outputSpatial,
                                   int input0Stride, int input1Stride,
                                   int batch, int n, int m, int k, float alpha) {
@@ -11977,7 +11977,7 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
     auto fastllmCublasHandle = getFastllmCublasHandle();
     cublasStatus_t status = CUBLAS_STATUS_NOT_SUPPORTED;
 
-    if (input0.dataType == fastllm::DataType::FLOAT32 && input1.dataType == fastllm::DataType::FLOAT32) {
+    if (input0.dataType == weaveinfer::DataType::FLOAT32 && input1.dataType == weaveinfer::DataType::FLOAT32) {
         status = cublasSgemmStridedBatched(fastllmCublasHandle,
                                        CUBLAS_OP_T, CUBLAS_OP_N,
                                        k, n, m, &alpha,
@@ -11985,7 +11985,7 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
                                        cudaInput0, input0Stride, input0Spatial,
                                        &beta,
                                        cudaOutput, k, k * n, batch);
-    } else if (input0.dataType == fastllm::DataType::FLOAT16 && input1.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT16 && input1.dataType == weaveinfer::DataType::FLOAT16) {
         half h_alpha = __float2half(alpha), h_beta = __float2half(beta);
         status = cublasHgemmStridedBatched(fastllmCublasHandle,
                                         CUBLAS_OP_T, CUBLAS_OP_N,
@@ -11994,8 +11994,8 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
                                         (half*)cudaInput0, input0Stride, input0Spatial,
                                         &h_beta,
                                         (half*)cudaOutput, k, k * n, batch);
-    } else if (input0.dataType == fastllm::DataType::BFLOAT16 &&
-               input1.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::BFLOAT16 &&
+               input1.dataType == weaveinfer::DataType::BFLOAT16) {
         status = cublasGemmStridedBatchedEx(
                 fastllmCublasHandle, CUBLAS_OP_T, CUBLAS_OP_N,
                 k, n, m, &alpha,
@@ -12003,7 +12003,7 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
                 cudaInput0, CUDA_R_16BF, input0Stride, input0Spatial,
                 &beta, cudaOutput, CUDA_R_16BF, k, k * n, batch,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    } else if (input0.dataType == fastllm::DataType::FLOAT32 && input1.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input0.dataType == weaveinfer::DataType::FLOAT32 && input1.dataType == weaveinfer::DataType::FLOAT16) {
         auto runHalfGemm = [&]() {
             size_t tempInput0Bytes = input0.Count(0) * sizeof(half);
             size_t tempOutputBytes = output.Count(0) * sizeof(half);
@@ -12084,8 +12084,8 @@ bool FastllmCudaBatchMatMulTransB(const fastllm::Data &input0, const fastllm::Da
     return true;
 }
 
-bool FastllmCudaRotatePosition2D(fastllm::Data &data, const fastllm::Data &positionIds,
-                                 const fastllm::Data &sinData, const fastllm::Data &cosData, int rotaryDim) {
+bool FastllmCudaRotatePosition2D(weaveinfer::Data &data, const weaveinfer::Data &positionIds,
+                                 const weaveinfer::Data &sinData, const weaveinfer::Data &cosData, int rotaryDim) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
     float *cudaPositionIds = (float *) FastllmCudaPrepareInput(positionIds);
     float *cudaSin = (float *) FastllmCudaPrepareInput(sinData);
@@ -12107,8 +12107,8 @@ bool FastllmCudaRotatePosition2D(fastllm::Data &data, const fastllm::Data &posit
     return true;
 }
 
-bool FastllmCudaNearlyRotatePosition2D(fastllm::Data &data, const fastllm::Data &positionIds,
-                                       const fastllm::Data &sinData, const fastllm::Data &cosData, int rotaryDim, int positionStride) {
+bool FastllmCudaNearlyRotatePosition2D(weaveinfer::Data &data, const weaveinfer::Data &positionIds,
+                                       const weaveinfer::Data &sinData, const weaveinfer::Data &cosData, int rotaryDim, int positionStride) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
     float *cudaPositionIds = (float *) FastllmCudaPrepareInput(positionIds);
     float *cudaSin = (float *) FastllmCudaPrepareInput(sinData);
@@ -12120,11 +12120,11 @@ bool FastllmCudaNearlyRotatePosition2D(fastllm::Data &data, const fastllm::Data 
     int n = data.dims[2], m = data.dims[3];
     positionStride = (int)positionIds.dims.back() * positionStride;
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmNearlyRotatePosition2DKernel <<< outer * n, std::min(rotaryDim, m / 2) >>> (cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                     len, bs, spatial, n, m,
                                                                                     positionStride, (int)sinData.dims[1], rotaryDim);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmNearlyRotatePosition2DKernel <<< outer * n, std::min(rotaryDim, m / 2) >>> ((half*)cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                     len, bs, spatial, n, m,
                                                                                     positionStride, (int)sinData.dims[1], rotaryDim);
@@ -12137,8 +12137,8 @@ bool FastllmCudaNearlyRotatePosition2D(fastllm::Data &data, const fastllm::Data 
     return true;
 }
 
-bool FastllmCudaLlamaRotatePosition2D(fastllm::Data &data, const fastllm::Data &positionIds,
-                                      const fastllm::Data &sinData, const fastllm::Data &cosData, int rotaryDim) {
+bool FastllmCudaLlamaRotatePosition2D(weaveinfer::Data &data, const weaveinfer::Data &positionIds,
+                                      const weaveinfer::Data &sinData, const weaveinfer::Data &cosData, int rotaryDim) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
     float *cudaPositionIds = (float *) FastllmCudaPrepareInput(positionIds);
     float *cudaSin = (float *) FastllmCudaPrepareInput(sinData);
@@ -12149,15 +12149,15 @@ bool FastllmCudaLlamaRotatePosition2D(fastllm::Data &data, const fastllm::Data &
     int bs = data.dims[0], len = data.dims[1];
     int n = data.dims[2], m = data.dims[3];
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmLlamaRotatePosition2DKernel <<< outer * n, std::min(rotaryDim, m / 2) >>> (cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), (int)sinData.dims[1], rotaryDim);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmLlamaRotatePosition2DKernel <<< outer * n, std::min(rotaryDim, m / 2) >>> ((half*)cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), (int)sinData.dims[1], rotaryDim);
-    } else if (data.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmLlamaRotatePosition2DKernel <<< outer * n, std::min(rotaryDim, m / 2) >>> ((__nv_bfloat16*)cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), (int)sinData.dims[1], rotaryDim);
@@ -12169,8 +12169,8 @@ bool FastllmCudaLlamaRotatePosition2D(fastllm::Data &data, const fastllm::Data &
     return true;
 }
 
-bool FastllmCudaLlamaRotatePosition2DPart(fastllm::Data &data, const fastllm::Data &positionIds,
-                                      const fastllm::Data &sinData, const fastllm::Data &cosData, int rotaryDim, int part) {
+bool FastllmCudaLlamaRotatePosition2DPart(weaveinfer::Data &data, const weaveinfer::Data &positionIds,
+                                      const weaveinfer::Data &sinData, const weaveinfer::Data &cosData, int rotaryDim, int part) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
     float *cudaPositionIds = (float *) FastllmCudaPrepareInput(positionIds);
     float *cudaSin = (float *) FastllmCudaPrepareInput(sinData);
@@ -12181,11 +12181,11 @@ bool FastllmCudaLlamaRotatePosition2DPart(fastllm::Data &data, const fastllm::Da
     int bs = data.dims[0], len = data.dims[1];
     int n = data.dims[2], m = data.dims[3];
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmLlamaRotatePosition2DPartKernel <<< outer * n, std::min(rotaryDim, part / 2) >>> (cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), (int)sinData.dims[1], part);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmLlamaRotatePosition2DPartKernel <<< outer * n, std::min(rotaryDim, part / 2) >>> ((half*)cudaData, cudaPositionIds, cudaSin, cudaCos,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), (int)sinData.dims[1], part);
@@ -12499,10 +12499,10 @@ __global__ void FastllmQKVRMSNormRopeKernel(
 }
 
 bool FastllmCudaQKVRMSNormRope(
-    fastllm::Data &qkv,
-    fastllm::Data &qNormWeight,
-    fastllm::Data &kNormWeight,
-    const fastllm::Data &positionIds,
+    weaveinfer::Data &qkv,
+    weaveinfer::Data &qNormWeight,
+    weaveinfer::Data &kNormWeight,
+    const weaveinfer::Data &positionIds,
     int q_heads, int k_heads, int head_dim,
     int rotateDim, float eps, float ropeTheta, float ropeScale
 ) {
@@ -12518,7 +12518,7 @@ bool FastllmCudaQKVRMSNormRope(
     int partStride = (int)positionIds.dims.back();
 
     // 选择 block 大小: head_dim 通常是 128
-    if (qkv.dataType == fastllm::DataType::FLOAT32) {
+    if (qkv.dataType == weaveinfer::DataType::FLOAT32) {
         if (head_dim <= 64) {
             FastllmQKVRMSNormRopeKernel<64> <<< grid_size, 64 >>>(
                 cudaQKV, (float*)qNormWeight.cudaData, (float*)kNormWeight.cudaData,
@@ -12535,7 +12535,7 @@ bool FastllmCudaQKVRMSNormRope(
                 cudaPositionIds, outer, total_dim, q_heads, k_heads, head_dim,
                 bs, seqlen, partStride, rotateDim, eps, ropeTheta, ropeScale);
         }
-    } else if (qkv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (qkv.dataType == weaveinfer::DataType::FLOAT16) {
         if (head_dim <= 64) {
             FastllmQKVRMSNormRopeKernel<64> <<< grid_size, 64 >>>(
                 (half*)cudaQKV, (float*)qNormWeight.cudaData, (float*)kNormWeight.cudaData,
@@ -12552,7 +12552,7 @@ bool FastllmCudaQKVRMSNormRope(
                 cudaPositionIds, outer, total_dim, q_heads, k_heads, head_dim,
                 bs, seqlen, partStride, rotateDim, eps, ropeTheta, ropeScale);
         }
-    } else if (qkv.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (qkv.dataType == weaveinfer::DataType::BFLOAT16) {
         if (head_dim <= 64) {
             FastllmQKVRMSNormRopeKernel<64> <<< grid_size, 64 >>>(
                 (__nv_bfloat16*)cudaQKV, (float*)qNormWeight.cudaData, (float*)kNormWeight.cudaData,
@@ -12793,11 +12793,11 @@ __global__ void FastllmQKVRMSNormRopeSplitAppendPagedCacheKernel(
 }
 
 bool FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
-    fastllm::Data &qkv,
-    fastllm::Data &qNormWeight,
-    fastllm::Data &kNormWeight,
-    const fastllm::Data &positionIds,
-    fastllm::Data &qOutput,
+    weaveinfer::Data &qkv,
+    weaveinfer::Data &qNormWeight,
+    weaveinfer::Data &kNormWeight,
+    const weaveinfer::Data &positionIds,
+    weaveinfer::Data &qOutput,
     uint8_t *pagedKData,
     uint8_t *pagedVData,
     int32_t *insertIndexs,
@@ -12805,7 +12805,7 @@ bool FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
     int32_t *lastPageLens,
     int q_heads, int k_heads, int head_dim,
     int rotateDim, float eps, float ropeTheta, float ropeScale,
-    int pageLen, int maxPages, fastllm::DataType pagedDataType, int batch,
+    int pageLen, int maxPages, weaveinfer::DataType pagedDataType, int batch,
     int doQKNorm,
     int useLlama3, float llama3Factor,
     float llama3OriginalMaxPosition,
@@ -12847,33 +12847,33 @@ bool FastllmCudaQKVRMSNormRopeSplitAppendPagedCache(
     };
 
     auto launchByPagedType = [&](auto TPB, auto *qkvPtr, auto *qOutputPtr) {
-        if (pagedDataType == fastllm::DataType::FLOAT32) {
+        if (pagedDataType == weaveinfer::DataType::FLOAT32) {
             launch(TPB, qkvPtr, qOutputPtr, (float*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::FLOAT16) {
+        } else if (pagedDataType == weaveinfer::DataType::FLOAT16) {
             launch(TPB, qkvPtr, qOutputPtr, (half*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::BFLOAT16) {
+        } else if (pagedDataType == weaveinfer::DataType::BFLOAT16) {
             launch(TPB, qkvPtr, qOutputPtr, (__nv_bfloat16*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::FP8_E4M3) {
+        } else if (pagedDataType == weaveinfer::DataType::FP8_E4M3) {
             launch(TPB, qkvPtr, qOutputPtr, (__nv_fp8_e4m3*)nullptr);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaQKVRMSNormRopeSplitAppendPagedCache: unsupported pagedDataType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaQKVRMSNormRopeSplitAppendPagedCache: unsupported pagedDataType.\n");
         }
     };
 
-    if (qkv.dataType == fastllm::DataType::FLOAT32) {
+    if (qkv.dataType == weaveinfer::DataType::FLOAT32) {
         if (head_dim <= 64) launchByPagedType(std::integral_constant<int, 64>{}, (float*)cudaQKV, (float*)cudaQOutput);
         else if (head_dim <= 128) launchByPagedType(std::integral_constant<int, 128>{}, (float*)cudaQKV, (float*)cudaQOutput);
         else launchByPagedType(std::integral_constant<int, 512>{}, (float*)cudaQKV, (float*)cudaQOutput);
-    } else if (qkv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (qkv.dataType == weaveinfer::DataType::FLOAT16) {
         if (head_dim <= 64) launchByPagedType(std::integral_constant<int, 64>{}, (half*)cudaQKV, (half*)cudaQOutput);
         else if (head_dim <= 128) launchByPagedType(std::integral_constant<int, 128>{}, (half*)cudaQKV, (half*)cudaQOutput);
         else launchByPagedType(std::integral_constant<int, 512>{}, (half*)cudaQKV, (half*)cudaQOutput);
-    } else if (qkv.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (qkv.dataType == weaveinfer::DataType::BFLOAT16) {
         if (head_dim <= 64) launchByPagedType(std::integral_constant<int, 64>{}, (__nv_bfloat16*)cudaQKV, (__nv_bfloat16*)cudaQOutput);
         else if (head_dim <= 128) launchByPagedType(std::integral_constant<int, 128>{}, (__nv_bfloat16*)cudaQKV, (__nv_bfloat16*)cudaQOutput);
         else launchByPagedType(std::integral_constant<int, 512>{}, (__nv_bfloat16*)cudaQKV, (__nv_bfloat16*)cudaQOutput);
     } else {
-        fastllm::ErrorInFastLLM("FastllmCudaQKVRMSNormRopeSplitAppendPagedCache: unsupported qkv dataType.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaQKVRMSNormRopeSplitAppendPagedCache: unsupported qkv dataType.\n");
     }
 
     FastllmCudaFinishInput(positionIds, cudaPositionIds);
@@ -13044,21 +13044,21 @@ __global__ void FastllmQwen35QGateKVPrefillHalfKernel(
 }
 
 bool FastllmCudaQwen35QGateKVPrefill(
-    const fastllm::Data &qgatekv,
-    const fastllm::Data &qNormWeight,
-    const fastllm::Data &kNormWeight,
-    const fastllm::Data &positionIds,
-    fastllm::Data &qOutput,
-    fastllm::Data &gateOutput,
-    fastllm::Data &kOutput,
-    fastllm::Data &vOutput,
+    const weaveinfer::Data &qgatekv,
+    const weaveinfer::Data &qNormWeight,
+    const weaveinfer::Data &kNormWeight,
+    const weaveinfer::Data &positionIds,
+    weaveinfer::Data &qOutput,
+    weaveinfer::Data &gateOutput,
+    weaveinfer::Data &kOutput,
+    weaveinfer::Data &vOutput,
     int qHeads, int kHeads, int headDim,
     int rotaryDim, int sectionT, int sectionH, int sectionW,
     float eps, float ropeTheta, float ropeScale) {
-    if (qgatekv.dataType != fastllm::DataType::FLOAT16 ||
-        qNormWeight.dataType != fastllm::DataType::FLOAT32 ||
-        kNormWeight.dataType != fastllm::DataType::FLOAT32 ||
-        positionIds.dataType != fastllm::DataType::FLOAT32 ||
+    if (qgatekv.dataType != weaveinfer::DataType::FLOAT16 ||
+        qNormWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        kNormWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        positionIds.dataType != weaveinfer::DataType::FLOAT32 ||
         qgatekv.dims.size() != 3 || qgatekv.dims[0] != 1 ||
         (headDim != 128 && headDim != 256) ||
         rotaryDim <= 0 || rotaryDim > headDim ||
@@ -13305,12 +13305,12 @@ __global__ void FastllmQwen35QGateKVRMSNormRopeSplitAppendPagedCacheKernel(
 }
 
 bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
-    fastllm::Data &qgatekv,
-    fastllm::Data &qNormWeight,
-    fastllm::Data &kNormWeight,
-    const fastllm::Data &positionIds,
-    fastllm::Data &qOutput,
-    fastllm::Data &gateOutput,
+    weaveinfer::Data &qgatekv,
+    weaveinfer::Data &qNormWeight,
+    weaveinfer::Data &kNormWeight,
+    const weaveinfer::Data &positionIds,
+    weaveinfer::Data &qOutput,
+    weaveinfer::Data &gateOutput,
     uint8_t *pagedKData,
     uint8_t *pagedVData,
     int32_t *insertIndexs,
@@ -13319,22 +13319,22 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
     int qHeads, int kHeads, int headDim,
     int rotaryDim, int sectionT, int sectionH, int sectionW,
     float eps, float ropeTheta, float ropeScale,
-    int pageLen, fastllm::DataType pagedDataType, int batch,
+    int pageLen, weaveinfer::DataType pagedDataType, int batch,
     int doQKNorm) {
-    fastllm::AssertInFastLLM(qgatekv.dims.size() == 3,
+    weaveinfer::AssertInFastLLM(qgatekv.dims.size() == 3,
                              "FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache expects [bs, seq, dim].\n");
     int bs = qgatekv.dims[0];
     int seqlen = qgatekv.dims[1];
     int totalDim = qgatekv.dims[2];
     int outer = bs * seqlen;
     int expectedDim = qHeads * headDim * 2 + kHeads * headDim * 2;
-    fastllm::AssertInFastLLM(totalDim == expectedDim,
+    weaveinfer::AssertInFastLLM(totalDim == expectedDim,
                              "FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache got invalid qgatekv dim.\n");
-    fastllm::AssertInFastLLM(outer == batch,
+    weaveinfer::AssertInFastLLM(outer == batch,
                              "FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache is decode-only.\n");
     int useInterleavedRope = positionIds.dims.size() == 2 && positionIds.dims[0] == 3;
     if (useInterleavedRope) {
-        fastllm::AssertInFastLLM(sectionT + sectionH + sectionW == rotaryDim / 2,
+        weaveinfer::AssertInFastLLM(sectionT + sectionH + sectionW == rotaryDim / 2,
                                  "Qwen3.5 fused decode RoPE section sizes must sum to rotary_dim / 2.\n");
     }
 
@@ -13363,20 +13363,20 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
     };
 
     auto launchByPagedType = [&](auto TPB, auto *qgatekvPtr, auto *qOutputPtr, auto *gateOutputPtr) {
-        if (pagedDataType == fastllm::DataType::FLOAT32) {
+        if (pagedDataType == weaveinfer::DataType::FLOAT32) {
             launch(TPB, qgatekvPtr, qOutputPtr, gateOutputPtr, (float*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::FLOAT16) {
+        } else if (pagedDataType == weaveinfer::DataType::FLOAT16) {
             launch(TPB, qgatekvPtr, qOutputPtr, gateOutputPtr, (half*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::BFLOAT16) {
+        } else if (pagedDataType == weaveinfer::DataType::BFLOAT16) {
             launch(TPB, qgatekvPtr, qOutputPtr, gateOutputPtr, (__nv_bfloat16*)nullptr);
-        } else if (pagedDataType == fastllm::DataType::FP8_E4M3) {
+        } else if (pagedDataType == weaveinfer::DataType::FP8_E4M3) {
             launch(TPB, qgatekvPtr, qOutputPtr, gateOutputPtr, (__nv_fp8_e4m3*)nullptr);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache: unsupported pagedDataType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache: unsupported pagedDataType.\n");
         }
     };
 
-    if (qgatekv.dataType == fastllm::DataType::FLOAT32) {
+    if (qgatekv.dataType == weaveinfer::DataType::FLOAT32) {
         if (headDim <= 64) {
             launchByPagedType(std::integral_constant<int, 64>{}, (float*)cudaQGateKV,
                               (float*)cudaQOutput, (float*)cudaGateOutput);
@@ -13387,7 +13387,7 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
             launchByPagedType(std::integral_constant<int, 512>{}, (float*)cudaQGateKV,
                               (float*)cudaQOutput, (float*)cudaGateOutput);
         }
-    } else if (qgatekv.dataType == fastllm::DataType::FLOAT16) {
+    } else if (qgatekv.dataType == weaveinfer::DataType::FLOAT16) {
         if (headDim <= 64) {
             launchByPagedType(std::integral_constant<int, 64>{}, (half*)cudaQGateKV,
                               (half*)cudaQOutput, (half*)cudaGateOutput);
@@ -13398,7 +13398,7 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
             launchByPagedType(std::integral_constant<int, 512>{}, (half*)cudaQGateKV,
                               (half*)cudaQOutput, (half*)cudaGateOutput);
         }
-    } else if (qgatekv.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (qgatekv.dataType == weaveinfer::DataType::BFLOAT16) {
         if (headDim <= 64) {
             launchByPagedType(std::integral_constant<int, 64>{}, (__nv_bfloat16*)cudaQGateKV,
                               (__nv_bfloat16*)cudaQOutput, (__nv_bfloat16*)cudaGateOutput);
@@ -13410,7 +13410,7 @@ bool FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache(
                               (__nv_bfloat16*)cudaQOutput, (__nv_bfloat16*)cudaGateOutput);
         }
     } else {
-        fastllm::ErrorInFastLLM("FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache: unsupported qgatekv dataType.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaQwen35QGateKVRMSNormRopeSplitAppendPagedCache: unsupported qgatekv dataType.\n");
     }
 
     FastllmCudaFinishInput(positionIds, cudaPositionIds);
@@ -13444,7 +13444,7 @@ bool FastllmCudaAdvanceDecodeMeta(
         return true;
     }
     if (insertPositions == nullptr || lastPageLens == nullptr) {
-        fastllm::ErrorInFastLLM("FastllmCudaAdvanceDecodeMeta: null metadata pointer.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaAdvanceDecodeMeta: null metadata pointer.\n");
         return false;
     }
     const int threads = 128;
@@ -13460,7 +13460,7 @@ bool FastllmCudaAdvanceDecodeMeta(
     return true;
 }
 
-bool FastllmCudaRopeEncoding(fastllm::Data &data, const fastllm::Data &positionIds, int rotaryDim, float ropeTheta, float ropeScale) {
+bool FastllmCudaRopeEncoding(weaveinfer::Data &data, const weaveinfer::Data &positionIds, int rotaryDim, float ropeTheta, float ropeScale) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
     float *cudaPositionIds = (float *) FastllmCudaPrepareInput(positionIds);
 
@@ -13470,15 +13470,15 @@ bool FastllmCudaRopeEncoding(fastllm::Data &data, const fastllm::Data &positionI
     int n = data.dims[2], m = data.dims[3];
 
     int halfDim = rotaryDim / 2;
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmRopeEncodingKernel <<< outer * n, halfDim >>> (cudaData, cudaPositionIds,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), rotaryDim, ropeTheta, ropeScale);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmRopeEncodingKernel <<< outer * n, halfDim >>> ((half*)cudaData, cudaPositionIds,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), rotaryDim, ropeTheta, ropeScale);
-    } else if (data.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmRopeEncodingKernel <<< outer * n, halfDim >>> ((__nv_bfloat16*)cudaData, cudaPositionIds,
                                                                                  len, bs, spatial, n, m,
                                                                                  (int)positionIds.dims.back(), rotaryDim, ropeTheta, ropeScale);
@@ -13488,19 +13488,19 @@ bool FastllmCudaRopeEncoding(fastllm::Data &data, const fastllm::Data &positionI
     return true;
 }
 
-bool FastllmCudaYarnRopeEncoding(fastllm::Data &data, const fastllm::Data &positionIds, int rotaryDim,
+bool FastllmCudaYarnRopeEncoding(weaveinfer::Data &data, const weaveinfer::Data &positionIds, int rotaryDim,
                                  float ropeTheta, float factor, float attentionFactor,
                                  float correctionLow, float correctionHigh) {
-    fastllm::AssertInFastLLM(data.dims.size() == 4,
+    weaveinfer::AssertInFastLLM(data.dims.size() == 4,
                              "YaRN RoPE expects [batch, seq, heads, dim] input.");
-    fastllm::AssertInFastLLM(positionIds.dataType == fastllm::DataType::FLOAT32,
+    weaveinfer::AssertInFastLLM(positionIds.dataType == weaveinfer::DataType::FLOAT32,
                              "YaRN RoPE expects FLOAT32 position ids.");
-    fastllm::AssertInFastLLM(rotaryDim > 0 && rotaryDim % 2 == 0 &&
+    weaveinfer::AssertInFastLLM(rotaryDim > 0 && rotaryDim % 2 == 0 &&
                              rotaryDim <= data.dims[3] && rotaryDim / 2 <= 1024,
                              "Invalid YaRN rotary_dim for CUDA input.");
-    fastllm::AssertInFastLLM(data.dataType == fastllm::DataType::FLOAT32 ||
-                             data.dataType == fastllm::DataType::FLOAT16 ||
-                             data.dataType == fastllm::DataType::BFLOAT16,
+    weaveinfer::AssertInFastLLM(data.dataType == weaveinfer::DataType::FLOAT32 ||
+                             data.dataType == weaveinfer::DataType::FLOAT16 ||
+                             data.dataType == weaveinfer::DataType::BFLOAT16,
                              "CUDA YaRN RoPE supports FLOAT32, FLOAT16 and BFLOAT16 input.");
 
     float *cudaData = (float *)FastllmCudaPrepareInput(data);
@@ -13511,11 +13511,11 @@ bool FastllmCudaYarnRopeEncoding(fastllm::Data &data, const fastllm::Data &posit
     int halfDim = rotaryDim / 2;
     int positionStride = (int)positionIds.dims.back();
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmYarnRopeEncodingKernel <<< outer, halfDim >>> (
             cudaData, cudaPositionIds, len, spatial, n, m, positionStride, rotaryDim,
             ropeTheta, factor, attentionFactor, correctionLow, correctionHigh);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmYarnRopeEncodingKernel <<< outer, halfDim >>> (
             (half*)cudaData, cudaPositionIds, len, spatial, n, m, positionStride, rotaryDim,
             ropeTheta, factor, attentionFactor, correctionLow, correctionHigh);
@@ -13529,7 +13529,7 @@ bool FastllmCudaYarnRopeEncoding(fastllm::Data &data, const fastllm::Data &posit
     return true;
 }
 
-bool FastllmCudaLlama3RopeEncoding(fastllm::Data &data, const fastllm::Data &positionIds, int rotaryDim,
+bool FastllmCudaLlama3RopeEncoding(weaveinfer::Data &data, const weaveinfer::Data &positionIds, int rotaryDim,
                                    float ropeTheta, float factor, float originalMaxPosition,
                                    float lowFreqFactor, float highFreqFactor) {
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
@@ -13541,17 +13541,17 @@ bool FastllmCudaLlama3RopeEncoding(fastllm::Data &data, const fastllm::Data &pos
     int n = data.dims[2], m = data.dims[3];
     int halfDim = rotaryDim / 2;
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmLlama3RopeEncodingKernel <<< outer * n, halfDim >>> (
             cudaData, cudaPositionIds, len, bs, spatial, n, m,
             (int)positionIds.dims.back(), rotaryDim, ropeTheta, factor,
             originalMaxPosition, lowFreqFactor, highFreqFactor);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmLlama3RopeEncodingKernel <<< outer * n, halfDim >>> (
             (half*)cudaData, cudaPositionIds, len, bs, spatial, n, m,
             (int)positionIds.dims.back(), rotaryDim, ropeTheta, factor,
             originalMaxPosition, lowFreqFactor, highFreqFactor);
-    } else if (data.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmLlama3RopeEncodingKernel <<< outer * n, halfDim >>> (
             (__nv_bfloat16*)cudaData, cudaPositionIds, len, bs, spatial, n, m,
             (int)positionIds.dims.back(), rotaryDim, ropeTheta, factor,
@@ -13562,14 +13562,14 @@ bool FastllmCudaLlama3RopeEncoding(fastllm::Data &data, const fastllm::Data &pos
     return true;
 }
 
-bool FastllmCudaQwen35InterleavedRope(fastllm::Data &data, const fastllm::Data &positionIds, int rotaryDim,
+bool FastllmCudaQwen35InterleavedRope(weaveinfer::Data &data, const weaveinfer::Data &positionIds, int rotaryDim,
                                       int sectionT, int sectionH, int sectionW,
                                       float ropeTheta, float ropeScale) {
-    fastllm::AssertInFastLLM(data.dims.size() == 4, "Qwen3.5 interleaved RoPE expects [batch, seq, heads, dim] input.");
-    fastllm::AssertInFastLLM(data.dims[0] == 1, "Qwen3.5 interleaved RoPE currently supports batch size 1 only.");
-    fastllm::AssertInFastLLM(positionIds.dims.size() == 2 && positionIds.dims[0] == 3,
+    weaveinfer::AssertInFastLLM(data.dims.size() == 4, "Qwen3.5 interleaved RoPE expects [batch, seq, heads, dim] input.");
+    weaveinfer::AssertInFastLLM(data.dims[0] == 1, "Qwen3.5 interleaved RoPE currently supports batch size 1 only.");
+    weaveinfer::AssertInFastLLM(positionIds.dims.size() == 2 && positionIds.dims[0] == 3,
                              "Qwen3.5 interleaved RoPE expects position ids with shape [3, seq].");
-    fastllm::AssertInFastLLM(sectionT + sectionH + sectionW == rotaryDim / 2,
+    weaveinfer::AssertInFastLLM(sectionT + sectionH + sectionW == rotaryDim / 2,
                              "Qwen3.5 interleaved RoPE section sizes must sum to rotary_dim / 2.");
 
     float *cudaData = (float *) FastllmCudaPrepareInput(data);
@@ -13582,15 +13582,15 @@ bool FastllmCudaQwen35InterleavedRope(fastllm::Data &data, const fastllm::Data &
     int halfDim = rotaryDim / 2;
     int positionStride = (int) positionIds.dims.back();
 
-    if (data.dataType == fastllm::DataType::FLOAT32) {
+    if (data.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmQwen35InterleavedRopeKernel <<< outer * n, halfDim >>> (
             cudaData, cudaPositionIds, len, spatial, n, m, positionStride,
             rotaryDim, sectionH, sectionW, ropeTheta, ropeScale);
-    } else if (data.dataType == fastllm::DataType::FLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmQwen35InterleavedRopeKernel <<< outer * n, halfDim >>> (
             (half*) cudaData, cudaPositionIds, len, spatial, n, m, positionStride,
             rotaryDim, sectionH, sectionW, ropeTheta, ropeScale);
-    } else if (data.dataType == fastllm::DataType::BFLOAT16) {
+    } else if (data.dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmQwen35InterleavedRopeKernel <<< outer * n, halfDim >>> (
             (__nv_bfloat16*) cudaData, cudaPositionIds, len, spatial, n, m, positionStride,
             rotaryDim, sectionH, sectionW, ropeTheta, ropeScale);
@@ -13600,7 +13600,7 @@ bool FastllmCudaQwen35InterleavedRope(fastllm::Data &data, const fastllm::Data &
     return true;
 }
 
-bool FastllmCudaApplyLognAttn (fastllm::Data &input, fastllm::Data &lognAttn, fastllm::Data &positionIds) {
+bool FastllmCudaApplyLognAttn (weaveinfer::Data &input, weaveinfer::Data &lognAttn, weaveinfer::Data &positionIds) {
     float *inputData = (float *) input.cudaData;
     float *lognData = (float *) lognAttn.cudaData;
     float *posData = (float *) positionIds.cudaData;
@@ -13612,7 +13612,7 @@ bool FastllmCudaApplyLognAttn (fastllm::Data &input, fastllm::Data &lognAttn, fa
     return true;
 }
 
-bool FastllmCudaRepeatPenalty (fastllm::Data &input, fastllm::Data &penalty, fastllm::Data &penaltyScale) {
+bool FastllmCudaRepeatPenalty (weaveinfer::Data &input, weaveinfer::Data &penalty, weaveinfer::Data &penaltyScale) {
     float *inputData = (float*)input.cudaData;
     float *penaltyData = (float*)penalty.cudaData;
     float *penaltyScaleData = (float*)penaltyScale.cudaData;
@@ -14124,7 +14124,7 @@ bool FastllmCudaGreedySampling(float *logits, int *output,
         return true;
     }
     if (logits == nullptr || output == nullptr || vocabSize <= 0) {
-        fastllm::ErrorInFastLLM("FastllmCudaGreedySampling: invalid input.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaGreedySampling: invalid input.\n");
         return false;
     }
     // Keep the public host-output path independent from the shared temporary
@@ -14149,7 +14149,7 @@ bool FastllmCudaGreedySamplingWithFloatOutput(float *logits, int *output,
     }
     if (logits == nullptr || output == nullptr || floatOutput == nullptr ||
         vocabSize <= 0) {
-        fastllm::ErrorInFastLLM(
+        weaveinfer::ErrorInFastLLM(
             "FastllmCudaGreedySamplingWithFloatOutput: invalid input.\n");
         return false;
     }
@@ -14228,7 +14228,7 @@ bool FastllmCudaGreedySamplingWithScores(float *logits, int *output,
     }
     if (logits == nullptr || output == nullptr || scores == nullptr ||
         vocabSize <= 0) {
-        fastllm::ErrorInFastLLM("FastllmCudaGreedySamplingWithScores: invalid input.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaGreedySamplingWithScores: invalid input.\n");
         return false;
     }
     FastllmGreedySamplingWithScoresKernel<256><<<batch, 256>>>(
@@ -14250,7 +14250,7 @@ bool FastllmCudaGreedySamplingPackedCandidateWithIdOffset(
     }
     if (logits == nullptr || packedCandidates == nullptr ||
         vocabSize <= 0 || idOffset < 0) {
-        fastllm::ErrorInFastLLM(
+        weaveinfer::ErrorInFastLLM(
             "FastllmCudaGreedySamplingPackedCandidateWithIdOffset: invalid input.\n");
         return false;
     }
@@ -14298,7 +14298,7 @@ bool FastllmCudaMergeShardedGreedyCandidates(
     }
     if (packedCandidates == nullptr ||
         output == nullptr || floatOutput == nullptr || ranks <= 0) {
-        fastllm::ErrorInFastLLM(
+        weaveinfer::ErrorInFastLLM(
             "FastllmCudaMergeShardedGreedyCandidates: invalid input.\n");
         return false;
     }
@@ -14378,7 +14378,7 @@ bool FastllmCudaSampleTopK(float *topk, float *temperatures,
     return true;
 }
 
-bool FastllmCudaSplitBatch(fastllm::Data &input, fastllm::Data **outputs, int axis) {
+bool FastllmCudaSplitBatch(weaveinfer::Data &input, weaveinfer::Data **outputs, int axis) {
     int part = input.dims[axis];
     int outer = input.Count(0) / input.Count(axis);
     int inputStride = input.Count(axis);
@@ -14401,7 +14401,7 @@ bool FastllmCudaSplitBatch(fastllm::Data &input, fastllm::Data **outputs, int ax
     return true;
 }
 
-bool FastllmCudaCatBatch(fastllm::Data **inputs, fastllm::Data &output, int axis) {
+bool FastllmCudaCatBatch(weaveinfer::Data **inputs, weaveinfer::Data &output, int axis) {
     int part = output.dims[axis];
     int outer = output.Count(0) / output.Count(axis);
     int inputStride = inputs[0]->Count(axis);
@@ -14440,7 +14440,7 @@ bool FastllmCudaCatBatch(fastllm::Data **inputs, fastllm::Data &output, int axis
     return true;
 }
 
-bool FastllmCudaMulBatch(fastllm::Data **inputs, float v, int batch, fastllm::Data **outputs) {
+bool FastllmCudaMulBatch(weaveinfer::Data **inputs, float v, int batch, weaveinfer::Data **outputs) {
     float ** pointers = (float**)FastllmCudaMalloc(sizeof(float*) * batch * 3);
     float ** cpuPointers = new float*[batch * 3];
     for (int i = 0; i < batch; i++) {
@@ -14577,15 +14577,15 @@ __global__ void Conv1DPerChannelKernel(
 
 // 主函数
 bool FastllmCudaConv1DPerChannelFloat32(
-    const fastllm::Data &input, 
-    fastllm::Data &weight, 
-    fastllm::Data &bias, 
+    const weaveinfer::Data &input,
+    weaveinfer::Data &weight,
+    weaveinfer::Data &bias,
     int inputChannels, 
     int outputChannels, 
     int kernelSize, 
     int stride, 
     int padding, 
-    fastllm::Data &output) {
+    weaveinfer::Data &output) {
     
     int groups = inputChannels;
     std::vector<int> dims = input.dims;
@@ -14607,14 +14607,14 @@ bool FastllmCudaConv1DPerChannelFloat32(
     int threadsPerBlock = 256;
     int blocksPerGrid = (totalElements + threadsPerBlock - 1) / threadsPerBlock;
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         Conv1DPerChannelKernel<float> <<<blocksPerGrid, threadsPerBlock>>>(
                 d_input, d_weight, d_bias, d_output,
                 batchSize, inputChannels, outputChannels,
                 inputLength, outputLength,
                 kernelSize, stride, padding, groups
         );
-    } else if (input.dataType == fastllm::DataType::FLOAT16) {
+    } else if (input.dataType == weaveinfer::DataType::FLOAT16) {
         Conv1DPerChannelKernel<half> <<<blocksPerGrid, threadsPerBlock>>>(
                 (half*)d_input, d_weight, d_bias, (half*)d_output,
                 batchSize, inputChannels, outputChannels,
@@ -14745,15 +14745,15 @@ __global__ void FastllmShiftAppendConv1DPerChannelSiluTwoTokenHalfKernel(
 #endif
 }
 
-static constexpr int FASTLLM_CUDA_MTP_FAST_SEQ_MAX = 6;
-static constexpr int FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX =
-    FASTLLM_CUDA_MTP_FAST_SEQ_MAX - 1;
+static constexpr int WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX = 6;
+static constexpr int WEAVEINFER_CUDA_MTP_PREFIX_SNAPSHOT_MAX =
+    WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX - 1;
 // Ordinary batched prefill does not materialize per-token MTP snapshots.  Its
 // conv cache update can therefore reuse the pointer kernel for a much longer
 // sequence without growing the fixed snapshot-pointer array.
-static constexpr int FASTLLM_CUDA_BATCH_PREFILL_SEQ_MAX = 4096;
+static constexpr int WEAVEINFER_CUDA_BATCH_PREFILL_SEQ_MAX = 4096;
 
-static bool FastllmCudaDataHasDenseStrides(const fastllm::Data &data) {
+static bool FastllmCudaDataHasDenseStrides(const weaveinfer::Data &data) {
     if (data.dims.empty() || data.strides.size() != data.dims.size()) {
         return false;
     }
@@ -14770,9 +14770,9 @@ static bool FastllmCudaDataHasDenseStrides(const fastllm::Data &data) {
     return true;
 }
 
-static bool FastllmCudaResolveDataDeviceId(const fastllm::Data &data,
+static bool FastllmCudaResolveDataDeviceId(const weaveinfer::Data &data,
                                             int &deviceId) {
-    if (data.dataDevice != fastllm::DataDevice::CUDA ||
+    if (data.dataDevice != weaveinfer::DataDevice::CUDA ||
         data.dataDeviceIds.size() > 1) {
         return false;
     }
@@ -14791,11 +14791,11 @@ static bool FastllmCudaResolveDataDeviceId(const fastllm::Data &data,
     return true;
 }
 
-static bool FastllmCudaDataCanShareDevice(const fastllm::Data &reference,
-                                          const fastllm::Data &other) {
+static bool FastllmCudaDataCanShareDevice(const weaveinfer::Data &reference,
+                                          const weaveinfer::Data &other) {
     if (reference.multiDeviceData || other.multiDeviceData ||
-        reference.dataDevice != fastllm::DataDevice::CUDA ||
-        other.dataDevice != fastllm::DataDevice::CUDA ||
+        reference.dataDevice != weaveinfer::DataDevice::CUDA ||
+        other.dataDevice != weaveinfer::DataDevice::CUDA ||
         reference.dataDeviceIds.size() > 1 || other.dataDeviceIds.size() > 1) {
         return false;
     }
@@ -15523,13 +15523,13 @@ __global__ void FastllmShiftAppendConv1DPerChannelSiluSingleTokenHalfSlotKernel(
 #endif
 }
 
-bool FastllmCudaConv1DPerChannelSiluSingleTokenFloat16(const fastllm::Data &input, fastllm::Data &weight,
-                                                       fastllm::Data &bias, fastllm::Data &output) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA || weight.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmCudaConv1DPerChannelSiluSingleTokenFloat16(const weaveinfer::Data &input, weaveinfer::Data &weight,
+                                                       weaveinfer::Data &bias, weaveinfer::Data &output) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA || weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (input.dataType != fastllm::DataType::FLOAT16 || weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (input.dataType != weaveinfer::DataType::FLOAT16 || weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     bool validWeightShape =
@@ -15561,15 +15561,15 @@ bool FastllmCudaConv1DPerChannelSiluSingleTokenFloat16(const fastllm::Data &inpu
     return true;
 }
 
-bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16(fastllm::Data &cache, const fastllm::Data &newToken,
-                                                                  fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output) {
-    if (cache.dataDevice != fastllm::DataDevice::CUDA || newToken.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16(weaveinfer::Data &cache, const weaveinfer::Data &newToken,
+                                                                  weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output) {
+    if (cache.dataDevice != weaveinfer::DataDevice::CUDA || newToken.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (cache.dataType != fastllm::DataType::FLOAT16 || newToken.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (cache.dataType != weaveinfer::DataType::FLOAT16 || newToken.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     bool validWeightShape =
@@ -15606,16 +15606,16 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16(fastllm::Data 
     return true;
 }
 
-bool FastllmCudaShiftAppendConv1DPerChannelSiluTwoTokenFloat16(fastllm::Data &cache, const fastllm::Data &newTokens,
-                                                               fastllm::Data &weight, fastllm::Data &bias,
-                                                               fastllm::Data &output, fastllm::Data *firstTokenCache) {
-    if (cache.dataDevice != fastllm::DataDevice::CUDA || newTokens.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmCudaShiftAppendConv1DPerChannelSiluTwoTokenFloat16(weaveinfer::Data &cache, const weaveinfer::Data &newTokens,
+                                                               weaveinfer::Data &weight, weaveinfer::Data &bias,
+                                                               weaveinfer::Data &output, weaveinfer::Data *firstTokenCache) {
+    if (cache.dataDevice != weaveinfer::DataDevice::CUDA || newTokens.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (cache.dataType != fastllm::DataType::FLOAT16 || newTokens.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (cache.dataType != weaveinfer::DataType::FLOAT16 || newTokens.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     bool validWeightShape =
@@ -15662,15 +15662,15 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluTwoTokenFloat16(fastllm::Data &ca
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
-    fastllm::Data &cache, const fastllm::Data &newTokens,
-    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
-    fastllm::Data **tokenCaches, int numTokenCaches) {
+    weaveinfer::Data &cache, const weaveinfer::Data &newTokens,
+    weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output,
+    weaveinfer::Data **tokenCaches, int numTokenCaches) {
     if (!FastllmCudaDataCanShareDevice(cache, newTokens) ||
         !FastllmCudaDataCanShareDevice(cache, weight) ||
         (bias.dims.size() > 0 && !FastllmCudaDataCanShareDevice(cache, bias)) ||
         output.isFake || output.cudaDataBorrowed || output.isPagedKVCache || output.multiDeviceData ||
         &output == &cache || &output == &weight || &output == &bias ||
-        static_cast<const fastllm::Data*>(&output) == &newTokens) {
+        static_cast<const weaveinfer::Data*>(&output) == &newTokens) {
         return false;
     }
     int cacheDevice = -1;
@@ -15678,16 +15678,16 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
         FastllmCudaGetDevice() != cacheDevice) {
         return false;
     }
-    if (cache.dataType != fastllm::DataType::FLOAT16 || newTokens.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (cache.dataType != weaveinfer::DataType::FLOAT16 || newTokens.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     if (cache.dims.size() != 3 || cache.dims[0] <= 0 || cache.dims[1] <= 0 || cache.dims[2] != 4 ||
         newTokens.dims.size() != 3 || newTokens.dims[0] != cache.dims[0] ||
         newTokens.dims[1] != cache.dims[1] ||
         newTokens.dims[2] < 1 ||
-        newTokens.dims[2] > FASTLLM_CUDA_MTP_FAST_SEQ_MAX ||
+        newTokens.dims[2] > WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX ||
         !FastllmCudaDataHasDenseStrides(cache) ||
         !FastllmCudaDataHasDenseStrides(newTokens) ||
         (bias.dims.size() > 0 && (bias.dims.size() != 1 || bias.dims[0] != cache.dims[1]))) {
@@ -15701,21 +15701,21 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
         cache.cudaData == nullptr || newTokens.cudaData == nullptr || weight.cudaData == nullptr ||
         (bias.dims.size() > 0 && bias.cudaData == nullptr) ||
         numTokenCaches < 0 ||
-        numTokenCaches > FASTLLM_CUDA_MTP_FAST_SEQ_MAX ||
+        numTokenCaches > WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX ||
         numTokenCaches > newTokens.dims[2] ||
         (numTokenCaches > 0 && tokenCaches == nullptr)) {
         return false;
     }
 
     for (int t = 0; t < numTokenCaches; t++) {
-        fastllm::Data *snap = tokenCaches[t];
+        weaveinfer::Data *snap = tokenCaches[t];
         if (snap == nullptr) {
             continue;
         }
         if (snap->isFake || snap->cudaDataBorrowed || snap->isPagedKVCache ||
             snap->multiDeviceData || snap == &cache || snap == &weight ||
             snap == &bias || snap == &output ||
-            static_cast<const fastllm::Data*>(snap) == &newTokens) {
+            static_cast<const weaveinfer::Data*>(snap) == &newTokens) {
             return false;
         }
         for (int other = 0; other < t; other++) {
@@ -15742,9 +15742,9 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
         return false;
     }
 
-    half *snaps[FASTLLM_CUDA_MTP_FAST_SEQ_MAX] = {};
+    half *snaps[WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX] = {};
     for (int t = 0; t < numTokenCaches; t++) {
-        fastllm::Data *snap = tokenCaches[t];
+        weaveinfer::Data *snap = tokenCaches[t];
         if (snap == nullptr) {
             continue;
         }
@@ -15786,34 +15786,34 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16(
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
-    const std::vector<fastllm::Data*> &caches,
-    const fastllm::Data &newTokens,
-    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output,
-    const std::vector<fastllm::Data*> &tokenCaches, int numTokenCaches,
+    const std::vector<weaveinfer::Data*> &caches,
+    const weaveinfer::Data &newTokens,
+    weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output,
+    const std::vector<weaveinfer::Data*> &tokenCaches, int numTokenCaches,
     int tokenMajorInputOffset) {
     if (caches.empty() || caches[0] == nullptr ||
         tokenMajorInputOffset < 0 || numTokenCaches < 0 ||
-        numTokenCaches > FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
+        numTokenCaches > WEAVEINFER_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
         tokenCaches.size() != caches.size() * (size_t)numTokenCaches ||
         output.isFake || output.cudaDataBorrowed || output.isPagedKVCache ||
         output.multiDeviceData) {
         return false;
     }
-    std::set<const fastllm::Data*> tensors = {
+    std::set<const weaveinfer::Data*> tensors = {
         &newTokens, &weight, &bias, &output
     };
     if (tensors.size() != 4) {
         return false;
     }
-    fastllm::Data &first = *caches[0];
+    weaveinfer::Data &first = *caches[0];
     int device = -1;
     if (!FastllmCudaResolveDataDeviceId(first, device) ||
         FastllmCudaGetDevice() != device ||
-        first.dataType != fastllm::DataType::FLOAT16 ||
+        first.dataType != weaveinfer::DataType::FLOAT16 ||
         first.dims.size() != 3 || first.dims[0] != 1 ||
         first.dims[1] <= 0 || first.dims[2] != 4 ||
         !FastllmCudaDataHasDenseStrides(first) ||
-        newTokens.dataType != fastllm::DataType::FLOAT16 ||
+        newTokens.dataType != weaveinfer::DataType::FLOAT16 ||
         newTokens.dims.size() != 3 ||
         newTokens.dims[0] != (int)caches.size() ||
         !FastllmCudaDataHasDenseStrides(newTokens) ||
@@ -15821,8 +15821,8 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
         !FastllmCudaDataCanShareDevice(first, weight) ||
         (bias.dims.size() > 0 &&
          !FastllmCudaDataCanShareDevice(first, bias)) ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && bias.dataType != fastllm::DataType::FLOAT32)) {
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && bias.dataType != weaveinfer::DataType::FLOAT32)) {
         return false;
     }
     int batch = (int)caches.size();
@@ -15831,14 +15831,14 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
         numTokenCaches == 0 &&
         tokenMajorInputOffset + channels <= newTokens.dims[2] &&
         newTokens.dims[1] > 1 &&
-        newTokens.dims[1] <= FASTLLM_CUDA_BATCH_PREFILL_SEQ_MAX;
+        newTokens.dims[1] <= WEAVEINFER_CUDA_BATCH_PREFILL_SEQ_MAX;
     bool channelMajor =
         tokenMajorInputOffset == 0 &&
         newTokens.dims[1] == channels &&
         newTokens.dims[2] > 1 &&
         newTokens.dims[2] <= (numTokenCaches == 0 ?
-            FASTLLM_CUDA_BATCH_PREFILL_SEQ_MAX :
-            FASTLLM_CUDA_MTP_FAST_SEQ_MAX);
+            WEAVEINFER_CUDA_BATCH_PREFILL_SEQ_MAX :
+            WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX);
     if (!tokenMajorPrefill && !channelMajor) {
         return false;
     }
@@ -15861,7 +15861,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
 
     std::vector<void*> pointers;
     pointers.reserve(batch * (1 + numTokenCaches));
-    for (fastllm::Data *cache : caches) {
+    for (weaveinfer::Data *cache : caches) {
         if (cache == nullptr || cache->dataType != first.dataType ||
             cache->dims != first.dims ||
             !FastllmCudaDataHasDenseStrides(*cache) ||
@@ -15873,7 +15873,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
     }
     for (int b = 0; b < batch; b++) {
         for (int token = 0; token < numTokenCaches; token++) {
-            fastllm::Data *snapshot =
+            weaveinfer::Data *snapshot =
                 tokenCaches[b * numTokenCaches + token];
             if (snapshot == nullptr || snapshot->isFake ||
                 snapshot->cudaDataBorrowed || snapshot->isPagedKVCache ||
@@ -15883,7 +15883,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
             }
             snapshot->dataType = first.dataType;
             snapshot->Resize(first.dims);
-            snapshot->ToDevice(fastllm::DataDevice::CUDA,
+            snapshot->ToDevice(weaveinfer::DataDevice::CUDA,
                                std::vector<int>{device});
             snapshot->Allocate();
             snapshot->isLinearAttentionTransposed = false;
@@ -15900,7 +15900,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
     output.Resize(tokenMajorPrefill ?
         std::vector<int>{batch, numTokens, channels} :
         std::vector<int>{batch, channels, numTokens});
-    output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+    output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     output.Allocate();
     output.isKVCache = false;
     output.isLinearAttention = false;
@@ -15919,25 +15919,25 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
         int cacheBlocks = (total + threads - 1) / threads;
         if (tokenMajorPrefill) {
             const char *token16Env = std::getenv(
-                "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN16");
+                "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN16");
             bool useToken16 =
                 (token16Env == nullptr || token16Env[0] == '\0' ||
                  FastllmCudaEnvFlagEnabled(
-                     "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN16")) &&
+                     "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN16")) &&
                 numTokens >= 16 && numTokens % 16 == 0;
             const char *token8Env = std::getenv(
-                "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN8");
+                "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN8");
             bool useToken8 =
                 (token8Env == nullptr || token8Env[0] == '\0' ||
                  FastllmCudaEnvFlagEnabled(
-                     "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN8")) &&
+                     "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN8")) &&
                 numTokens >= 8 && numTokens % 8 == 0;
             const char *token4Env = std::getenv(
-                "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN4");
+                "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN4");
             bool useToken4 =
                 (token4Env == nullptr || token4Env[0] == '\0' ||
                  FastllmCudaEnvFlagEnabled(
-                     "FASTLLM_CUDA_QWEN35_GDN_CONV_TOKEN4")) &&
+                     "WEAVEINFER_CUDA_QWEN35_GDN_CONV_TOKEN4")) &&
                 numTokens >= 4 && numTokens % 4 == 0;
             if (useToken16) {
                 size_t totalGroups = totalElements / 16;
@@ -16032,39 +16032,39 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluMultiTokenFloat16BatchPointers(
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers(
-    const std::vector<fastllm::Data*> &caches,
-    const fastllm::Data &newTokens, const std::vector<int> &seqLens,
-    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output) {
+    const std::vector<weaveinfer::Data*> &caches,
+    const weaveinfer::Data &newTokens, const std::vector<int> &seqLens,
+    weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output) {
     if (caches.empty() || caches.size() != seqLens.size() ||
         caches[0] == nullptr || output.isFake || output.cudaDataBorrowed ||
         output.isPagedKVCache || output.multiDeviceData) {
         return false;
     }
-    std::set<const fastllm::Data*> tensors = {
+    std::set<const weaveinfer::Data*> tensors = {
         &newTokens, &weight, &bias, &output
     };
     if (tensors.size() != 4) {
         return false;
     }
 
-    fastllm::Data &first = *caches[0];
+    weaveinfer::Data &first = *caches[0];
     int device = -1;
     if (!FastllmCudaResolveDataDeviceId(first, device) ||
         FastllmCudaGetDevice() != device ||
-        first.dataType != fastllm::DataType::FLOAT16 ||
+        first.dataType != weaveinfer::DataType::FLOAT16 ||
         first.dims.size() != 3 || first.dims[0] != 1 ||
         first.dims[1] <= 0 || first.dims[2] != 4 ||
         !FastllmCudaDataHasDenseStrides(first) ||
-        newTokens.dataType != fastllm::DataType::FLOAT16 ||
+        newTokens.dataType != weaveinfer::DataType::FLOAT16 ||
         newTokens.dims.size() != 3 || newTokens.dims[0] != 1 ||
         !FastllmCudaDataHasDenseStrides(newTokens) ||
         !FastllmCudaDataCanShareDevice(first, newTokens) ||
         !FastllmCudaDataCanShareDevice(first, weight) ||
         (bias.dims.size() > 0 &&
          !FastllmCudaDataCanShareDevice(first, bias)) ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
         (bias.dims.size() > 0 &&
-         bias.dataType != fastllm::DataType::FLOAT32)) {
+         bias.dataType != weaveinfer::DataType::FLOAT32)) {
         return false;
     }
 
@@ -16089,7 +16089,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers
     int maxSeqLen = 0;
     for (int b = 0; b < batch; b++) {
         if (seqLens[b] <= 0 ||
-            seqLens[b] > FASTLLM_CUDA_BATCH_PREFILL_SEQ_MAX) {
+            seqLens[b] > WEAVEINFER_CUDA_BATCH_PREFILL_SEQ_MAX) {
             return false;
         }
         tokenOffsets[b + 1] = tokenOffsets[b] + seqLens[b];
@@ -16101,7 +16101,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers
 
     std::vector<void*> pointers;
     pointers.reserve(batch);
-    for (fastllm::Data *cache : caches) {
+    for (weaveinfer::Data *cache : caches) {
         if (cache == nullptr || cache->dataType != first.dataType ||
             cache->dims != first.dims ||
             !FastllmCudaDataHasDenseStrides(*cache) ||
@@ -16114,7 +16114,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers
 
     output.dataType = first.dataType;
     output.Resize(newTokens.dims);
-    output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+    output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     output.Allocate();
     output.isKVCache = false;
     output.isLinearAttention = false;
@@ -16156,22 +16156,22 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluRaggedPrefillFloat16BatchPointers
 }
 
 bool FastllmCudaPackRaggedGdnPrefillFloat16(
-    const fastllm::Data &q, const fastllm::Data &k,
-    const fastllm::Data &v, const fastllm::Data &b,
-    const fastllm::Data &g, const std::vector<int> &seqLens,
+    const weaveinfer::Data &q, const weaveinfer::Data &k,
+    const weaveinfer::Data &v, const weaveinfer::Data &b,
+    const weaveinfer::Data &g, const std::vector<int> &seqLens,
     int paddedSeqLen, float qScale,
-    fastllm::Data &qPadded, fastllm::Data &kPadded,
-    fastllm::Data &vPadded, fastllm::Data &bPadded,
-    fastllm::Data &gPadded) {
-    std::set<const fastllm::Data*> inputs = {&q, &k, &v, &b, &g};
+    weaveinfer::Data &qPadded, weaveinfer::Data &kPadded,
+    weaveinfer::Data &vPadded, weaveinfer::Data &bPadded,
+    weaveinfer::Data &gPadded) {
+    std::set<const weaveinfer::Data*> inputs = {&q, &k, &v, &b, &g};
     if (seqLens.empty() || paddedSeqLen <= 0 ||
         inputs.size() != 5 ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        b.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        b.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
         q.dims.size() != 4 || q.dims[0] != 1 ||
         k.dims != q.dims || v.dims.size() != 4 || v.dims[0] != 1 ||
         b.dims.size() != 3 || b.dims[0] != 1 || g.dims != b.dims ||
@@ -16190,13 +16190,13 @@ bool FastllmCudaPackRaggedGdnPrefillFloat16(
         !FastllmCudaDataCanShareDevice(q, g)) {
         return false;
     }
-    std::set<fastllm::Data*> outputs = {
+    std::set<weaveinfer::Data*> outputs = {
         &qPadded, &kPadded, &vPadded, &bPadded, &gPadded
     };
     if (outputs.size() != 5) {
         return false;
     }
-    for (fastllm::Data *output : outputs) {
+    for (weaveinfer::Data *output : outputs) {
         if (inputs.count(output) != 0 || output->isFake ||
             output->cudaDataBorrowed ||
             output->isPagedKVCache || output->multiDeviceData) {
@@ -16224,11 +16224,11 @@ bool FastllmCudaPackRaggedGdnPrefillFloat16(
         return false;
     }
     int heads = q.dims[2];
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) -> bool {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.Resize(dims);
-        output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+        output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
         output.Allocate(false);
         output.isKVCache = false;
         output.isLinearAttention = false;
@@ -16252,8 +16252,8 @@ bool FastllmCudaPackRaggedGdnPrefillFloat16(
     }
     const int *deviceOffsets = metadata.tokenOffsets;
     int threads = 256;
-    auto launchPack = [&](const fastllm::Data &input,
-                          fastllm::Data &output, int dim, float scale) {
+    auto launchPack = [&](const weaveinfer::Data &input,
+                          weaveinfer::Data &output, int dim, float scale) {
         size_t requestElements = (size_t)heads * paddedSeqLen * dim;
         int blocks = (int)((requestElements + threads - 1) / threads);
         FastllmPackRaggedGdnHalfKernel<<<dim3(blocks, batch), threads>>>(
@@ -16276,10 +16276,10 @@ bool FastllmCudaPackRaggedGdnPrefillFloat16(
 }
 
 bool FastllmCudaUnpackRaggedGdnPrefillFloat16(
-    const fastllm::Data &padded, const std::vector<int> &seqLens,
-    fastllm::Data &ragged) {
-    if (seqLens.empty() || padded.dataDevice != fastllm::DataDevice::CUDA ||
-        padded.dataType != fastllm::DataType::FLOAT16 ||
+    const weaveinfer::Data &padded, const std::vector<int> &seqLens,
+    weaveinfer::Data &ragged) {
+    if (seqLens.empty() || padded.dataDevice != weaveinfer::DataDevice::CUDA ||
+        padded.dataType != weaveinfer::DataType::FLOAT16 ||
         padded.dims.size() != 4 || padded.dims[0] != (int)seqLens.size() ||
         padded.cudaData == nullptr || !FastllmCudaDataHasDenseStrides(padded) ||
         ragged.isFake || ragged.cudaDataBorrowed || ragged.isPagedKVCache ||
@@ -16305,9 +16305,9 @@ bool FastllmCudaUnpackRaggedGdnPrefillFloat16(
         FastllmCudaGetDevice() != device) {
         return false;
     }
-    ragged.dataType = fastllm::DataType::FLOAT16;
+    ragged.dataType = weaveinfer::DataType::FLOAT16;
     ragged.Resize({1, tokenOffsets.back(), heads, dim});
-    ragged.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+    ragged.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     ragged.Allocate(false);
     ragged.isKVCache = false;
     ragged.isLinearAttention = false;
@@ -16340,21 +16340,21 @@ bool FastllmCudaUnpackRaggedGdnPrefillFloat16(
 }
 
 bool FastllmCudaPackRaggedGdnPrefillChunksFloat16(
-    const fastllm::Data &q, const fastllm::Data &k,
-    const fastllm::Data &v, const fastllm::Data &b,
-    const fastllm::Data &g, const std::vector<int> &seqLens,
+    const weaveinfer::Data &q, const weaveinfer::Data &k,
+    const weaveinfer::Data &v, const weaveinfer::Data &b,
+    const weaveinfer::Data &g, const std::vector<int> &seqLens,
     int chunkSize, float qScale,
-    fastllm::Data &qPacked, fastllm::Data &kPacked,
-    fastllm::Data &vPacked, fastllm::Data &bPacked,
-    fastllm::Data &gPacked) {
-    std::set<const fastllm::Data*> inputs = {&q, &k, &v, &b, &g};
+    weaveinfer::Data &qPacked, weaveinfer::Data &kPacked,
+    weaveinfer::Data &vPacked, weaveinfer::Data &bPacked,
+    weaveinfer::Data &gPacked) {
+    std::set<const weaveinfer::Data*> inputs = {&q, &k, &v, &b, &g};
     if (seqLens.empty() || chunkSize <= 0 || inputs.size() != 5 ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        b.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        b.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
         q.dims.size() != 4 || q.dims[0] != 1 || k.dims != q.dims ||
         v.dims.size() != 4 || v.dims[0] != 1 ||
         b.dims.size() != 3 || b.dims[0] != 1 || g.dims != b.dims ||
@@ -16373,13 +16373,13 @@ bool FastllmCudaPackRaggedGdnPrefillChunksFloat16(
         !FastllmCudaDataCanShareDevice(q, g)) {
         return false;
     }
-    std::set<fastllm::Data*> outputs = {
+    std::set<weaveinfer::Data*> outputs = {
         &qPacked, &kPacked, &vPacked, &bPacked, &gPacked
     };
     if (outputs.size() != 5) {
         return false;
     }
-    for (fastllm::Data *output : outputs) {
+    for (weaveinfer::Data *output : outputs) {
         if (inputs.count(output) != 0 || output->isFake ||
             output->cudaDataBorrowed || output->isPagedKVCache ||
             output->multiDeviceData) {
@@ -16414,11 +16414,11 @@ bool FastllmCudaPackRaggedGdnPrefillChunksFloat16(
     }
     int heads = q.dims[2];
     int packedTokens = totalChunks * chunkSize;
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) -> bool {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.Resize(dims);
-        output.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+        output.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
         output.Allocate(false);
         output.isKVCache = false;
         output.isLinearAttention = false;
@@ -16445,8 +16445,8 @@ bool FastllmCudaPackRaggedGdnPrefillChunksFloat16(
     const int *deviceTokenOffsets = metadata.tokenOffsets;
     const int *deviceChunkOffsets = metadata.chunkOffsets;
     int threads = 256;
-    auto launchPack = [&](const fastllm::Data &input,
-                          fastllm::Data &output, int dim, float scale) {
+    auto launchPack = [&](const weaveinfer::Data &input,
+                          weaveinfer::Data &output, int dim, float scale) {
         size_t requestElements = (size_t)heads * maxPaddedTokens * dim;
         int blocks = (int)((requestElements + threads - 1) / threads);
         FastllmPackRaggedGdnChunksHalfKernel
@@ -16471,11 +16471,11 @@ bool FastllmCudaPackRaggedGdnPrefillChunksFloat16(
 }
 
 bool FastllmCudaUnpackRaggedGdnPrefillChunksFloat16(
-    const fastllm::Data &packed, const std::vector<int> &seqLens,
-    int chunkSize, fastllm::Data &ragged) {
+    const weaveinfer::Data &packed, const std::vector<int> &seqLens,
+    int chunkSize, weaveinfer::Data &ragged) {
     if (seqLens.empty() || chunkSize <= 0 ||
-        packed.dataDevice != fastllm::DataDevice::CUDA ||
-        packed.dataType != fastllm::DataType::FLOAT16 ||
+        packed.dataDevice != weaveinfer::DataDevice::CUDA ||
+        packed.dataType != weaveinfer::DataType::FLOAT16 ||
         packed.dims.size() != 4 || packed.dims[0] != 1 ||
         packed.cudaData == nullptr ||
         !FastllmCudaDataHasDenseStrides(packed) ||
@@ -16510,9 +16510,9 @@ bool FastllmCudaUnpackRaggedGdnPrefillChunksFloat16(
         return false;
     }
 
-    ragged.dataType = fastllm::DataType::FLOAT16;
+    ragged.dataType = weaveinfer::DataType::FLOAT16;
     ragged.Resize({1, tokenOffsets.back(), heads, dim});
-    ragged.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{device});
+    ragged.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     ragged.Allocate(false);
     ragged.isKVCache = false;
     ragged.isLinearAttention = false;
@@ -16551,21 +16551,21 @@ bool FastllmCudaUnpackRaggedGdnPrefillChunksFloat16(
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchPointers(
-    const std::vector<fastllm::Data*> &caches, const fastllm::Data &newToken,
-    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output) {
+    const std::vector<weaveinfer::Data*> &caches, const weaveinfer::Data &newToken,
+    weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output) {
     if (caches.empty() || caches[0] == nullptr) {
         return false;
     }
-    fastllm::Data *first = caches[0];
-    if (first->dataDevice != fastllm::DataDevice::CUDA ||
-        newToken.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA) {
+    weaveinfer::Data *first = caches[0];
+    if (first->dataDevice != weaveinfer::DataDevice::CUDA ||
+        newToken.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (first->dataType != fastllm::DataType::FLOAT16 ||
-        newToken.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (first->dataType != weaveinfer::DataType::FLOAT16 ||
+        newToken.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     if (first->dims.size() != 3 || first->dims[0] != 1 || first->dims[2] != 4 ||
@@ -16585,7 +16585,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchPointers(
         return false;
     }
     for (int i = 0; i < batch; i++) {
-        fastllm::Data *cur = caches[i];
+        weaveinfer::Data *cur = caches[i];
         if (cur == nullptr ||
             cur->dataDevice != first->dataDevice ||
             cur->dataType != first->dataType ||
@@ -16608,20 +16608,20 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchPointers(
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchDevicePointers(
-    void *cudaCachePointers, int batch, const fastllm::Data &firstCache, const fastllm::Data &newToken,
-    fastllm::Data &weight, fastllm::Data &bias, fastllm::Data &output) {
+    void *cudaCachePointers, int batch, const weaveinfer::Data &firstCache, const weaveinfer::Data &newToken,
+    weaveinfer::Data &weight, weaveinfer::Data &bias, weaveinfer::Data &output) {
     if (cudaCachePointers == nullptr || batch <= 0) {
         return false;
     }
-    if (firstCache.dataDevice != fastllm::DataDevice::CUDA ||
-        newToken.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA) {
+    if (firstCache.dataDevice != weaveinfer::DataDevice::CUDA ||
+        newToken.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (firstCache.dataType != fastllm::DataType::FLOAT16 ||
-        newToken.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (firstCache.dataType != weaveinfer::DataType::FLOAT16 ||
+        newToken.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     if (firstCache.dims.size() != 3 || firstCache.dims[0] != 1 || firstCache.dims[2] != 4 ||
@@ -16661,21 +16661,21 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchDevicePoin
 }
 
 bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchSlots(
-    void *cudaCachePool, void *cudaSlotIds, int batch, const fastllm::Data &firstCache,
-    const fastllm::Data &newToken, fastllm::Data &weight, fastllm::Data &bias,
-    fastllm::Data &output) {
+    void *cudaCachePool, void *cudaSlotIds, int batch, const weaveinfer::Data &firstCache,
+    const weaveinfer::Data &newToken, weaveinfer::Data &weight, weaveinfer::Data &bias,
+    weaveinfer::Data &output) {
     if (cudaCachePool == nullptr || cudaSlotIds == nullptr || batch <= 0) {
         return false;
     }
-    if (firstCache.dataDevice != fastllm::DataDevice::CUDA ||
-        newToken.dataDevice != fastllm::DataDevice::CUDA ||
-        weight.dataDevice != fastllm::DataDevice::CUDA) {
+    if (firstCache.dataDevice != weaveinfer::DataDevice::CUDA ||
+        newToken.dataDevice != weaveinfer::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (firstCache.dataType != fastllm::DataType::FLOAT16 ||
-        newToken.dataType != fastllm::DataType::FLOAT16 ||
-        weight.dataType != fastllm::DataType::FLOAT32 ||
-        (bias.dims.size() > 0 && (bias.dataDevice != fastllm::DataDevice::CUDA || bias.dataType != fastllm::DataType::FLOAT32))) {
+    if (firstCache.dataType != weaveinfer::DataType::FLOAT16 ||
+        newToken.dataType != weaveinfer::DataType::FLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FLOAT32 ||
+        (bias.dims.size() > 0 && (bias.dataDevice != weaveinfer::DataDevice::CUDA || bias.dataType != weaveinfer::DataType::FLOAT32))) {
         return false;
     }
     if (firstCache.dims.size() != 3 || firstCache.dims[0] != 1 || firstCache.dims[2] != 4 ||
@@ -16715,7 +16715,7 @@ bool FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchSlots(
     return true;
 }
 
-bool FastllmCudaConv2DFloat32(const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &bias, int inputChannels, int outputChannels, int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, fastllm::Data &output) {
+bool FastllmCudaConv2DFloat32(const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &bias, int inputChannels, int outputChannels, int kernelH, int kernelW, int strideH, int strideW, int padH, int padW, weaveinfer::Data &output) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaBiasData = (float *)FastllmCudaMalloc(outputChannels * sizeof(float));
@@ -16737,7 +16737,7 @@ bool FastllmCudaConv2DFloat32(const fastllm::Data &input, fastllm::Data &weight,
     int outputHeight = (inputHeight + padH + padH - kernelH) / strideH + 1;
     int outputWidth = (inputWidth + padW + padW - kernelW) / strideW + 1;
 
-    if (weight.dataType == fastllm::DataType::FLOAT16) {
+    if (weight.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmCudaNaiveConv2DHalfKernel <<< outputChannels, 256 >>> (
             cudaInput, (half*)weight.cudaData, cudaBiasData, 
             inputChannels, outputChannels, kernelH, kernelW, strideH, strideW, padH, padW, 
@@ -16757,13 +16757,13 @@ bool FastllmCudaConv2DFloat32(const fastllm::Data &input, fastllm::Data &weight,
     return true;
 }
 
-void FastllmReduce(uint8_t *output, uint8_t* partOutput, int len, int threadNum, fastllm::DataType dataType) {
+void FastllmReduce(uint8_t *output, uint8_t* partOutput, int len, int threadNum, weaveinfer::DataType dataType) {
     int threadPerBlock = std::min(256, len);
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         FastllmReduceKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>> ((float*)output, (float*)partOutput, len, threadNum);
-    } else if (dataType == fastllm::DataType::FLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16) {
         FastllmReduceKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>> ((half*)output, (half*)partOutput, len, threadNum);
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmReduceKernel <<< (len - 1) / threadPerBlock + 1, threadPerBlock>>> ((__nv_bfloat16*)output, (__nv_bfloat16*)partOutput, len, threadNum);
     }
 }
@@ -16822,7 +16822,7 @@ __global__ void FastllmCudaResetLogitsOfEOS(int batch, int stride, float *logits
     }
     return;
 }
-void FastllmResetLogitsOfEOS(int batch, fastllm::Data *logits, const std::vector<int> res_lens, 
+void FastllmResetLogitsOfEOS(int batch, weaveinfer::Data *logits, const std::vector<int> res_lens,
     const std::vector<int> eos_nums, const std::vector<int> eos_ids) {
     int originalDevice = FastllmCudaGetDevice();
     // Sampling logits may be a view whose dataDeviceIds is empty or stale.  The
@@ -16860,7 +16860,7 @@ __global__ void FastllmCudaResetLogitsOfEOSAll(int total, int eos_num, int strid
         logits[(size_t)stride * b + id] = -1.0e30f;
 }
 
-void FastllmResetLogitsOfEOSAll(int batch, fastllm::Data *logits, const std::vector<int> &eos_ids) {
+void FastllmResetLogitsOfEOSAll(int batch, weaveinfer::Data *logits, const std::vector<int> &eos_ids) {
     if (batch <= 0 || eos_ids.empty()) {
         return;
     }
@@ -17546,7 +17546,7 @@ __global__ void FastllmRecurrentGatedDeltaRuleBatchPointerHalfTileKernel(
     }
 }
 
-void FastllmRecurrentGatedDeltaRule(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out, float qScale) {
+void FastllmRecurrentGatedDeltaRule(weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &g, weaveinfer::Data &b, weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out, float qScale) {
     // Get dimensions
     int n0 = last_recurrent_state.dims[0];
     int n1 = last_recurrent_state.dims[1];
@@ -17572,12 +17572,12 @@ void FastllmRecurrentGatedDeltaRule(fastllm::Data &q, fastllm::Data &k, fastllm:
     size_t sharedMemSize = 2 * n3 * sizeof(float);  // for kv_mem and delta
     
     // Launch kernel
-    if (q.dataType == fastllm::DataType::FLOAT32) {
+    if (q.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmRecurrentGatedDeltaRuleKernel <float> <<<gridDim, threadsPerBlock, sharedMemSize>>>(
             d_last_state, d_g, d_k, d_v, d_b, d_q, d_out,
             n0, n1, n2, n3, group, qScale
         ); 
-    } else if (q.dataType == fastllm::DataType::FLOAT16) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
         constexpr int tileV = 8;
         size_t tileSharedMemSize = ((size_t)n2 * tileV + tileV) * sizeof(float);
         if (n2 > 0 && n3 > 0 && tileSharedMemSize <= 48 * 1024) {
@@ -17598,10 +17598,10 @@ void FastllmRecurrentGatedDeltaRule(fastllm::Data &q, fastllm::Data &k, fastllm:
     checkCudaErrors("Error: CUDA error in FastllmRecurrentGatedDeltaRule.", cudaGetLastError());
 }
 
-static bool FastllmLinearAttentionStateTransposeFloat16(fastllm::Data &last_recurrent_state, bool kvToVk) {
+static bool FastllmLinearAttentionStateTransposeFloat16(weaveinfer::Data &last_recurrent_state, bool kvToVk) {
     if (last_recurrent_state.isFake ||
-        last_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+        last_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         last_recurrent_state.cudaData == nullptr ||
         last_recurrent_state.dims.size() != 4 ||
         last_recurrent_state.dims[0] <= 0 ||
@@ -17664,31 +17664,31 @@ static bool FastllmLinearAttentionStateTransposeFloat16(fastllm::Data &last_recu
     return true;
 }
 
-bool FastllmLinearAttentionStateTransposeKVToVKFloat16(fastllm::Data &last_recurrent_state) {
+bool FastllmLinearAttentionStateTransposeKVToVKFloat16(weaveinfer::Data &last_recurrent_state) {
     return FastllmLinearAttentionStateTransposeFloat16(last_recurrent_state, true);
 }
 
-bool FastllmLinearAttentionStateTransposeVKToKVFloat16(fastllm::Data &last_recurrent_state) {
+bool FastllmLinearAttentionStateTransposeVKToKVFloat16(weaveinfer::Data &last_recurrent_state) {
     return FastllmLinearAttentionStateTransposeFloat16(last_recurrent_state, false);
 }
 
-bool FastllmRecurrentGatedDeltaRuleNormTransposedFloat16(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, fastllm::Data &normWeight, fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out, float eps, float qScale) {
-    if (q.dataDevice != fastllm::DataDevice::CUDA ||
-        k.dataDevice != fastllm::DataDevice::CUDA ||
-        v.dataDevice != fastllm::DataDevice::CUDA ||
-        g.dataDevice != fastllm::DataDevice::CUDA ||
-        b.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        last_recurrent_state.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmRecurrentGatedDeltaRuleNormTransposedFloat16(weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &g, weaveinfer::Data &b, weaveinfer::Data &normWeight, weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out, float eps, float qScale) {
+    if (q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        k.dataDevice != weaveinfer::DataDevice::CUDA ||
+        v.dataDevice != weaveinfer::DataDevice::CUDA ||
+        g.dataDevice != weaveinfer::DataDevice::CUDA ||
+        b.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        last_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
-        b.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
+        b.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16) {
         return false;
     }
     if (last_recurrent_state.dims.size() != 4 ||
@@ -17724,7 +17724,7 @@ bool FastllmRecurrentGatedDeltaRuleNormTransposedFloat16(fastllm::Data &q, fastl
     }
 
     core_attn_out.dataType = last_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = last_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({n0, n1, 1, n3});
     core_attn_out.Allocate(false);
@@ -17745,27 +17745,27 @@ bool FastllmRecurrentGatedDeltaRuleNormTransposedFloat16(fastllm::Data &q, fastl
     return true;
 }
 
-bool FastllmRecurrentGatedDeltaRuleNormBaTransposedFloat16(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &a, fastllm::Data &b, fastllm::Data &normWeight, fastllm::Data &aLog, fastllm::Data &dtBias, fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out, float eps, float qScale) {
-    if (q.dataDevice != fastllm::DataDevice::CUDA ||
-        k.dataDevice != fastllm::DataDevice::CUDA ||
-        v.dataDevice != fastllm::DataDevice::CUDA ||
-        a.dataDevice != fastllm::DataDevice::CUDA ||
-        b.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        aLog.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBias.dataDevice != fastllm::DataDevice::CUDA ||
-        last_recurrent_state.dataDevice != fastllm::DataDevice::CUDA) {
+bool FastllmRecurrentGatedDeltaRuleNormBaTransposedFloat16(weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &a, weaveinfer::Data &b, weaveinfer::Data &normWeight, weaveinfer::Data &aLog, weaveinfer::Data &dtBias, weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out, float eps, float qScale) {
+    if (q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        k.dataDevice != weaveinfer::DataDevice::CUDA ||
+        v.dataDevice != weaveinfer::DataDevice::CUDA ||
+        a.dataDevice != weaveinfer::DataDevice::CUDA ||
+        b.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLog.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        last_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA) {
         return false;
     }
-    if (q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        a.dataType != fastllm::DataType::FLOAT16 ||
-        b.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        a.dataType != weaveinfer::DataType::FLOAT16 ||
+        b.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16) {
         return false;
     }
     if (last_recurrent_state.dims.size() != 4 ||
@@ -17805,7 +17805,7 @@ bool FastllmRecurrentGatedDeltaRuleNormBaTransposedFloat16(fastllm::Data &q, fas
     }
 
     core_attn_out.dataType = last_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = last_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({n0, n1, 1, n3});
     core_attn_out.Allocate(false);
@@ -17829,12 +17829,12 @@ bool FastllmRecurrentGatedDeltaRuleNormBaTransposedFloat16(fastllm::Data &q, fas
 }
 
 bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b,
-    fastllm::Data &first_recurrent_state, void *cudaStatePointers, int batch,
-    fastllm::Data &core_attn_out, float qScale) {
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &g, weaveinfer::Data &b,
+    weaveinfer::Data &first_recurrent_state, void *cudaStatePointers, int batch,
+    weaveinfer::Data &core_attn_out, float qScale) {
     if (cudaStatePointers == nullptr || batch <= 0 ||
         first_recurrent_state.dims.size() != 4 ||
-        first_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
+        first_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA ||
         first_recurrent_state.cudaData == nullptr) {
         return false;
     }
@@ -17855,7 +17855,7 @@ bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     int group = v.dims[1] / q.dims[1];
 
     core_attn_out.dataType = first_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = first_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({batch, n1, 1, n3});
     core_attn_out.Allocate(false);
@@ -17864,13 +17864,13 @@ bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     int threadsPerBlock = min(256, CUDA_MAX(n2 * n3, n3));
     size_t sharedMemSize = 2 * n3 * sizeof(float);
 
-    if (q.dataType == fastllm::DataType::FLOAT32) {
+    if (q.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmRecurrentGatedDeltaRuleBatchPointerKernel<float><<<gridDim, threadsPerBlock, sharedMemSize>>>(
             (float**)cudaStatePointers, (float*)g.cudaData, (float*)k.cudaData, (float*)v.cudaData,
             (float*)b.cudaData, (float*)q.cudaData, (float*)core_attn_out.cudaData,
             batch, n1, n2, n3, group, qScale
         );
-    } else if (q.dataType == fastllm::DataType::FLOAT16) {
+    } else if (q.dataType == weaveinfer::DataType::FLOAT16) {
         constexpr int tileV = 8;
         size_t tileSharedMemSize = ((size_t)n2 * tileV + tileV) * sizeof(float);
         if (n2 > 0 && n3 > 0 && tileSharedMemSize <= 48 * 1024) {
@@ -17896,7 +17896,7 @@ bool FastllmRecurrentGatedDeltaRuleBatchDevicePointers(
     return true;
 }
 
-void FastllmRecurrentGatedDeltaRuleBatch(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v, fastllm::Data &g, fastllm::Data &b, std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out, float qScale) {
+void FastllmRecurrentGatedDeltaRuleBatch(weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v, weaveinfer::Data &g, weaveinfer::Data &b, std::vector<weaveinfer::Data*> &last_recurrent_states, weaveinfer::Data &core_attn_out, float qScale) {
     int batch = (int)last_recurrent_states.size();
     std::vector<void*> pointers(batch);
     for (int i = 0; i < batch; i++) {
@@ -18280,10 +18280,10 @@ static bool LaunchFastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWar
     constexpr int threads = 8 * 32;
     bool useTile32 = batch >= 8 &&
         !FastllmCudaEnvFlagEnabled(
-            "FASTLLM_QWEN35_DISABLE_RECURRENT_TILE32");
+            "WEAVEINFER_QWEN35_DISABLE_RECURRENT_TILE32");
     size_t sharedBytes = (2 * (size_t)headKDim + 8) * sizeof(float);
 
-#define FASTLLM_LAUNCH_RECURRENT_FROM_CONV_BA(TILE, EXACT) \
+#define WEAVEINFER_LAUNCH_RECURRENT_FROM_CONV_BA(TILE, EXACT) \
     FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWarpKernel<TILE, EXACT> \
         <<<grid, threads, sharedBytes>>>( \
             lastRecurrentStates, convOutput, ba, normWeight, aLog, dtBias, \
@@ -18292,15 +18292,15 @@ static bool LaunchFastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedHalfWar
 
     if (useTile32) {
         dim3 grid(batch, numVHeads, (headVDim + 31) / 32);
-        FASTLLM_LAUNCH_RECURRENT_FROM_CONV_BA(32, false);
+        WEAVEINFER_LAUNCH_RECURRENT_FROM_CONV_BA(32, false);
     } else if (exactNorm128) {
         dim3 grid(batch, numVHeads, (headVDim + 7) / 8);
-        FASTLLM_LAUNCH_RECURRENT_FROM_CONV_BA(8, true);
+        WEAVEINFER_LAUNCH_RECURRENT_FROM_CONV_BA(8, true);
     } else {
         dim3 grid(batch, numVHeads, (headVDim + 7) / 8);
-        FASTLLM_LAUNCH_RECURRENT_FROM_CONV_BA(8, false);
+        WEAVEINFER_LAUNCH_RECURRENT_FROM_CONV_BA(8, false);
     }
-#undef FASTLLM_LAUNCH_RECURRENT_FROM_CONV_BA
+#undef WEAVEINFER_LAUNCH_RECURRENT_FROM_CONV_BA
     return true;
 }
 
@@ -18467,25 +18467,25 @@ __global__ void FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedHalfWa
 }
 
 bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaDevicePointers(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &first_recurrent_state, void *cudaStatePointers, int batch,
-    fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &first_recurrent_state, void *cudaStatePointers, int batch,
+    weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     if (cudaStatePointers == nullptr || batch <= 0 ||
-        convOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        ba.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        aLog.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBias.dataDevice != fastllm::DataDevice::CUDA ||
-        first_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        first_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+        convOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ba.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLog.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        first_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        first_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         convOutput.cudaData == nullptr ||
         ba.cudaData == nullptr ||
         first_recurrent_state.cudaData == nullptr) {
@@ -18508,7 +18508,7 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaDevicePointers(
     }
 
     core_attn_out.dataType = first_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = first_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({batch, numVHeads, 1, headVDim});
     core_attn_out.Allocate(false);
@@ -18535,25 +18535,25 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaDevicePointers(
 }
 
 bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedDevicePointers(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &first_recurrent_state, void *cudaStatePointers, int batch,
-    fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &first_recurrent_state, void *cudaStatePointers, int batch,
+    weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     if (cudaStatePointers == nullptr || batch <= 0 ||
-        convOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        ba.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        aLog.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBias.dataDevice != fastllm::DataDevice::CUDA ||
-        first_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        first_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+        convOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ba.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLog.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        first_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        first_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         !first_recurrent_state.isLinearAttentionTransposed ||
         convOutput.cudaData == nullptr ||
         ba.cudaData == nullptr ||
@@ -18577,7 +18577,7 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedDevicePointers(
     }
 
     core_attn_out.dataType = first_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = first_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({batch, numVHeads, 1, headVDim});
     core_attn_out.Allocate(false);
@@ -18601,23 +18601,23 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedDevicePointers(
 }
 
 static bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16Impl(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale, int tileV, bool exactNorm128) {
-    if (convOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        ba.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        aLog.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBias.dataDevice != fastllm::DataDevice::CUDA ||
-        last_recurrent_state.dataDevice != fastllm::DataDevice::CUDA ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+    if (convOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ba.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLog.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        last_recurrent_state.dataDevice != weaveinfer::DataDevice::CUDA ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         !last_recurrent_state.isLinearAttentionTransposed ||
         convOutput.cudaData == nullptr ||
         ba.cudaData == nullptr ||
@@ -18641,7 +18641,7 @@ static bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16Impl(
     }
 
     core_attn_out.dataType = last_recurrent_state.dataType;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = last_recurrent_state.dataDeviceIds;
     core_attn_out.Resize({1, numVHeads, 1, headVDim});
     core_attn_out.Allocate(false);
@@ -18664,9 +18664,9 @@ static bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16Impl(
 }
 
 bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16WithConfig(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale, int tileV, bool exactNorm128) {
     return FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16Impl(
@@ -18677,9 +18677,9 @@ bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16WithConfig(
 }
 
 bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     return FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16Impl(
@@ -18692,9 +18692,9 @@ bool FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
 }
 
 bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     return FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
@@ -18705,10 +18705,10 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16(
 }
 
 bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out,
-    fastllm::Data **tokenStates, int numTokenStates,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out,
+    weaveinfer::Data **tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     if (!FastllmCudaDataCanShareDevice(last_recurrent_state, convOutput) ||
@@ -18721,12 +18721,12 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
         &core_attn_out == &convOutput || &core_attn_out == &ba ||
         &core_attn_out == &normWeight || &core_attn_out == &aLog ||
         &core_attn_out == &dtBias || &core_attn_out == &last_recurrent_state ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         !last_recurrent_state.isLinearAttentionTransposed ||
         convOutput.cudaData == nullptr ||
         ba.cudaData == nullptr ||
@@ -18750,7 +18750,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
         return false;
     }
     int seqLen = convOutput.dims[1];
-    if (seqLen <= 1 || seqLen > FASTLLM_CUDA_MTP_FAST_SEQ_MAX) {
+    if (seqLen <= 1 || seqLen > WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX) {
         return false;
     }
     long long qkvDim64 = 2LL * numKHeads * headKDim + 1LL * numVHeads * headVDim;
@@ -18789,13 +18789,13 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
     }
 
     if (numTokenStates < 0 ||
-        numTokenStates > FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
+        numTokenStates > WEAVEINFER_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
         numTokenStates > seqLen ||
         (numTokenStates > 0 && tokenStates == nullptr)) {
         return false;
     }
     for (int t = 0; t < numTokenStates; t++) {
-        fastllm::Data *snap = tokenStates[t];
+        weaveinfer::Data *snap = tokenStates[t];
         if (snap == nullptr) {
             continue;
         }
@@ -18813,7 +18813,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
     }
     core_attn_out.dataType = last_recurrent_state.dataType;
     core_attn_out.Resize({1, seqLen, numVHeads, headVDim});
-    core_attn_out.ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{stateDevice});
+    core_attn_out.ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{stateDevice});
     core_attn_out.Allocate(false);
     core_attn_out.isKVCache = false;
     core_attn_out.isLinearAttention = false;
@@ -18824,15 +18824,15 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
         return false;
     }
 
-    half *snaps[FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX] = {};
+    half *snaps[WEAVEINFER_CUDA_MTP_PREFIX_SNAPSHOT_MAX] = {};
     for (int t = 0; t < numTokenStates; t++) {
-        fastllm::Data *snap = tokenStates[t];
+        weaveinfer::Data *snap = tokenStates[t];
         if (snap == nullptr) {
             continue;
         }
         snap->dataType = last_recurrent_state.dataType;
         snap->Resize(last_recurrent_state.dims);
-        snap->ToDevice(fastllm::DataDevice::CUDA, std::vector<int>{stateDevice});
+        snap->ToDevice(weaveinfer::DataDevice::CUDA, std::vector<int>{stateDevice});
         snap->Allocate();
         snap->isLinearAttentionTransposed = true;
         if (snap->cudaData == nullptr || !FastllmCudaDataHasDenseStrides(*snap) ||
@@ -18874,44 +18874,44 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16Snapshots(
 }
 
 bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnapshots(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    const std::vector<fastllm::Data*> &lastRecurrentStates,
-    fastllm::Data &coreAttnOut,
-    const std::vector<fastllm::Data*> &tokenStates, int numTokenStates,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    const std::vector<weaveinfer::Data*> &lastRecurrentStates,
+    weaveinfer::Data &coreAttnOut,
+    const std::vector<weaveinfer::Data*> &tokenStates, int numTokenStates,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     if (lastRecurrentStates.empty() || lastRecurrentStates[0] == nullptr ||
         numTokenStates < 0 ||
-        numTokenStates > FASTLLM_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
+        numTokenStates > WEAVEINFER_CUDA_MTP_PREFIX_SNAPSHOT_MAX ||
         tokenStates.size() !=
             lastRecurrentStates.size() * (size_t)numTokenStates ||
         coreAttnOut.isFake || coreAttnOut.cudaDataBorrowed ||
         coreAttnOut.isPagedKVCache || coreAttnOut.multiDeviceData) {
         return false;
     }
-    std::set<const fastllm::Data*> tensors = {
+    std::set<const weaveinfer::Data*> tensors = {
         &convOutput, &ba, &normWeight, &aLog, &dtBias, &coreAttnOut
     };
     if (tensors.size() != 6) {
         return false;
     }
-    fastllm::Data &first = *lastRecurrentStates[0];
+    weaveinfer::Data &first = *lastRecurrentStates[0];
     int device = -1;
     int batch = (int)lastRecurrentStates.size();
     if (!FastllmCudaResolveDataDeviceId(first, device) ||
         FastllmCudaGetDevice() != device ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
-        first.dataType != fastllm::DataType::FLOAT16 ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
+        first.dataType != weaveinfer::DataType::FLOAT16 ||
         !first.isLinearAttentionTransposed ||
         convOutput.dims.size() != 3 || convOutput.dims[0] != batch ||
         ba.dims.size() != 3 || ba.dims[0] != batch ||
         convOutput.dims[1] <= 1 ||
-        convOutput.dims[1] > FASTLLM_CUDA_MTP_FAST_SEQ_MAX ||
+        convOutput.dims[1] > WEAVEINFER_CUDA_MTP_FAST_SEQ_MAX ||
         ba.dims[1] != convOutput.dims[1] ||
         numTokenStates > convOutput.dims[1] ||
         !FastllmCudaDataHasDenseStrides(convOutput) ||
@@ -18938,7 +18938,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
 
     std::vector<void*> pointers;
     pointers.reserve(batch * (1 + numTokenStates));
-    for (fastllm::Data *state : lastRecurrentStates) {
+    for (weaveinfer::Data *state : lastRecurrentStates) {
         if (state == nullptr || state->dims != first.dims ||
             state->dataType != first.dataType ||
             !state->isLinearAttentionTransposed ||
@@ -18951,7 +18951,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
     }
     for (int b = 0; b < batch; b++) {
         for (int token = 0; token < numTokenStates; token++) {
-            fastllm::Data *snapshot =
+            weaveinfer::Data *snapshot =
                 tokenStates[b * numTokenStates + token];
             if (snapshot == nullptr || snapshot->isFake ||
                 snapshot->cudaDataBorrowed || snapshot->isPagedKVCache ||
@@ -18961,7 +18961,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
             }
             snapshot->dataType = first.dataType;
             snapshot->Resize(first.dims);
-            snapshot->ToDevice(fastllm::DataDevice::CUDA,
+            snapshot->ToDevice(weaveinfer::DataDevice::CUDA,
                                std::vector<int>{device});
             snapshot->Allocate();
             snapshot->isLinearAttentionTransposed = true;
@@ -18977,7 +18977,7 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
 
     coreAttnOut.dataType = first.dataType;
     coreAttnOut.Resize({batch, seqLen, numVHeads, headVDim});
-    coreAttnOut.ToDevice(fastllm::DataDevice::CUDA,
+    coreAttnOut.ToDevice(weaveinfer::DataDevice::CUDA,
                          std::vector<int>{device});
     coreAttnOut.Allocate(false);
     coreAttnOut.isKVCache = false;
@@ -19015,23 +19015,23 @@ bool FastllmRecurrentGatedDeltaRuleSequenceFromConvBaTransposedFloat16BatchSnaps
 }
 
 bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
     void *cudaStatePool, void *cudaSlotIds, int batch,
-    fastllm::Data &core_attn_out,
+    weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     if (cudaStatePool == nullptr || cudaSlotIds == nullptr || batch <= 0 ||
-        convOutput.dataDevice != fastllm::DataDevice::CUDA ||
-        ba.dataDevice != fastllm::DataDevice::CUDA ||
-        normWeight.dataDevice != fastllm::DataDevice::CUDA ||
-        aLog.dataDevice != fastllm::DataDevice::CUDA ||
-        dtBias.dataDevice != fastllm::DataDevice::CUDA ||
-        convOutput.dataType != fastllm::DataType::FLOAT16 ||
-        ba.dataType != fastllm::DataType::FLOAT16 ||
-        normWeight.dataType != fastllm::DataType::FLOAT32 ||
-        aLog.dataType != fastllm::DataType::FLOAT32 ||
-        dtBias.dataType != fastllm::DataType::FLOAT32 ||
+        convOutput.dataDevice != weaveinfer::DataDevice::CUDA ||
+        ba.dataDevice != weaveinfer::DataDevice::CUDA ||
+        normWeight.dataDevice != weaveinfer::DataDevice::CUDA ||
+        aLog.dataDevice != weaveinfer::DataDevice::CUDA ||
+        dtBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        convOutput.dataType != weaveinfer::DataType::FLOAT16 ||
+        ba.dataType != weaveinfer::DataType::FLOAT16 ||
+        normWeight.dataType != weaveinfer::DataType::FLOAT32 ||
+        aLog.dataType != weaveinfer::DataType::FLOAT32 ||
+        dtBias.dataType != weaveinfer::DataType::FLOAT32 ||
         convOutput.cudaData == nullptr ||
         ba.cudaData == nullptr) {
         return false;
@@ -19047,8 +19047,8 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
         return false;
     }
 
-    core_attn_out.dataType = fastllm::DataType::FLOAT16;
-    core_attn_out.dataDevice = fastllm::DataDevice::CUDA;
+    core_attn_out.dataType = weaveinfer::DataType::FLOAT16;
+    core_attn_out.dataDevice = weaveinfer::DataDevice::CUDA;
     core_attn_out.dataDeviceIds = convOutput.dataDeviceIds;
     core_attn_out.Resize({batch, numVHeads, 1, headVDim});
     core_attn_out.Allocate(false);
@@ -19074,9 +19074,9 @@ bool FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
 }
 
 void FastllmRecurrentGatedDeltaRuleBatchFromConvBa(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    std::vector<weaveinfer::Data*> &last_recurrent_states, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     int batch = (int)last_recurrent_states.size();
@@ -19092,9 +19092,9 @@ void FastllmRecurrentGatedDeltaRuleBatchFromConvBa(
 }
 
 void FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposed(
-    fastllm::Data &convOutput, fastllm::Data &ba, fastllm::Data &normWeight,
-    fastllm::Data &aLog, fastllm::Data &dtBias,
-    std::vector<fastllm::Data*> &last_recurrent_states, fastllm::Data &core_attn_out,
+    weaveinfer::Data &convOutput, weaveinfer::Data &ba, weaveinfer::Data &normWeight,
+    weaveinfer::Data &aLog, weaveinfer::Data &dtBias,
+    std::vector<weaveinfer::Data*> &last_recurrent_states, weaveinfer::Data &core_attn_out,
     int numKHeads, int numVHeads, int headKDim, int headVDim,
     float eps, float qScale) {
     int batch = (int)last_recurrent_states.size();
@@ -19176,14 +19176,14 @@ __global__ void FastllmChunkGatedDeltaRuleBuildKScaledTransKernel(
 
 static void FastllmChunkGatedDeltaRuleBatchedMatMul(
     const void *input0, const void *input1, void *output,
-    fastllm::DataType dataType,
+    weaveinfer::DataType dataType,
     int batch, int n, int m, int k,
     long long stride0, long long stride1, long long strideOut,
     float alpha, float beta) {
     auto fastllmCublasHandle = getFastllmCublasHandle();
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         status = cublasSgemmStridedBatched(fastllmCublasHandle,
                                            CUBLAS_OP_N, CUBLAS_OP_N,
                                            k, n, m, &alpha,
@@ -19191,7 +19191,7 @@ static void FastllmChunkGatedDeltaRuleBatchedMatMul(
                                            (const float*)input0, m, stride0,
                                            &beta,
                                            (float*)output, k, strideOut, batch);
-    } else if (dataType == fastllm::DataType::FLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16) {
         half hAlpha = __float2half(alpha);
         half hBeta = __float2half(beta);
         status = cublasHgemmStridedBatched(fastllmCublasHandle,
@@ -19771,22 +19771,22 @@ static bool FastllmEnsureChunkGdnVarlenScratch(
 }
 
 bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn,
-    fastllm::Data &k_cumdecay, fastllm::Data &last_recurrent_state,
-    const std::vector<int> &seqLens, fastllm::Data &core_attn_out,
-    const fastllm::Data *decay_mask, bool apply_decay_mask) {
-    if (seqLens.empty() || q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
-        attn.dataType != fastllm::DataType::FLOAT16 ||
-        k_cumdecay.dataType != fastllm::DataType::FLOAT16 ||
-        last_recurrent_state.dataType != fastllm::DataType::FLOAT16 ||
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &g, weaveinfer::Data &attn,
+    weaveinfer::Data &k_cumdecay, weaveinfer::Data &last_recurrent_state,
+    const std::vector<int> &seqLens, weaveinfer::Data &core_attn_out,
+    const weaveinfer::Data *decay_mask, bool apply_decay_mask) {
+    if (seqLens.empty() || q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
+        attn.dataType != weaveinfer::DataType::FLOAT16 ||
+        k_cumdecay.dataType != weaveinfer::DataType::FLOAT16 ||
+        last_recurrent_state.dataType != weaveinfer::DataType::FLOAT16 ||
         (apply_decay_mask &&
          (decay_mask == nullptr ||
-          decay_mask->dataType != fastllm::DataType::FLOAT16 ||
+          decay_mask->dataType != weaveinfer::DataType::FLOAT16 ||
           decay_mask->cudaData == nullptr)) ||
         q.cudaData == nullptr || k.cudaData == nullptr ||
         v.cudaData == nullptr || g.cudaData == nullptr ||
@@ -19840,10 +19840,10 @@ bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
         return false;
     }
 
-    core_attn_out.dataType = fastllm::DataType::FLOAT16;
+    core_attn_out.dataType = weaveinfer::DataType::FLOAT16;
     core_attn_out.Resize({1, metadata.totalTokens, heads, vdim});
     core_attn_out.ToDevice(
-        fastllm::DataDevice::CUDA, std::vector<int>{device});
+        weaveinfer::DataDevice::CUDA, std::vector<int>{device});
     core_attn_out.Allocate(false);
     if (core_attn_out.cudaData == nullptr ||
         !FastllmCudaDataHasDenseStrides(core_attn_out)) {
@@ -19915,9 +19915,9 @@ bool FastllmChunkGatedDeltaRuleVarlenPrefillNative(
     return true;
 }
 
-void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn, fastllm::Data &k_cumdecay,
-    fastllm::Data &last_recurrent_state, fastllm::Data &core_attn_out) {
+void FastllmChunkGatedDeltaRulePrefill(weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &g, weaveinfer::Data &attn, weaveinfer::Data &k_cumdecay,
+    weaveinfer::Data &last_recurrent_state, weaveinfer::Data &core_attn_out) {
     int batch = q.dims[0];
     int heads = q.dims[1];
     int chunks = q.dims[2];
@@ -19937,8 +19937,8 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
     long long qChunkStride = (long long)chunk_size * kdim;
     long long vChunkStride = (long long)chunk_size * vdim;
     long long attnChunkStride = (long long)chunk_size * chunk_size;
-    bool useBatchedGemm = q.dataType == fastllm::DataType::FLOAT32 ||
-                          q.dataType == fastllm::DataType::FLOAT16;
+    bool useBatchedGemm = q.dataType == weaveinfer::DataType::FLOAT32 ||
+                          q.dataType == weaveinfer::DataType::FLOAT16;
 
     size_t hElems = (size_t)batch * heads * chunks * kdim * vdim;
     size_t vNewElems = useBatchedGemm ? (size_t)bhCount * vChunkStride
@@ -19980,7 +19980,7 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
             uint8_t *attnSlice = (uint8_t*)attnData + (size_t)ci * attnChunkStride * unitBytes;
             uint8_t *outSlice = (uint8_t*)outData + (size_t)ci * vChunkStride * unitBytes;
 
-            if (q.dataType == fastllm::DataType::FLOAT32) {
+            if (q.dataType == weaveinfer::DataType::FLOAT32) {
                 FastllmChunkGatedDeltaRuleBuildQScaledChunkKernel<float><<<qScaleBlocks, threads>>>(
                     (float*)qData, (float*)gData, (float*)qScaledData,
                     chunks, ci, chunk_size, kdim, qScaledElems);
@@ -20014,7 +20014,7 @@ void FastllmChunkGatedDeltaRulePrefill(fastllm::Data &q, fastllm::Data &k, fastl
                 (long long)chunks * attnChunkStride, vChunkStride, outStride,
                 1.0f, 1.0f);
 
-            if (q.dataType == fastllm::DataType::FLOAT32) {
+            if (q.dataType == weaveinfer::DataType::FLOAT32) {
                 FastllmChunkGatedDeltaRuleBuildChunkScaleKernel<float><<<chunkScaleBlocks, threads>>>(
                     (float*)gData, gScaleData, gLastExpData, (int)bhCount, chunks, chunk_size, ci);
                 FastllmChunkGatedDeltaRuleScaleStateKernel<float><<<stateScaleBlocks, threads>>>(
@@ -20264,7 +20264,7 @@ __global__ void FastllmPickOutputKernel(__nv_bfloat16 *partOutput, __nv_bfloat16
 }
 
 // Host 调用函数
-void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int cols, int *index, float *scales, fastllm::DataType dataType) {
+void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int cols, int *index, float *scales, weaveinfer::DataType dataType) {
     // 设定 Block 大小：使用 256 作为通用高性能值
     dim3 block(256);
     
@@ -20273,9 +20273,9 @@ void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int c
     // y 维度：覆盖所有行 (rows)
     dim3 grid((cols + 255) / 256, rows);
     // 启动 Kernel
-    if (dataType == fastllm::DataType::FLOAT32) {
+    if (dataType == weaveinfer::DataType::FLOAT32) {
         FastllmPickOutputKernel<<<grid, block>>>((float*)partOutput, (float*)output, rows, cols, index, scales);
-    } else if (dataType == fastllm::DataType::FLOAT16) {
+    } else if (dataType == weaveinfer::DataType::FLOAT16) {
         if ((cols & 1) == 0 &&
             (((uintptr_t)partOutput | (uintptr_t)output) & 3) == 0) {
             int cols2 = cols / 2;
@@ -20285,7 +20285,7 @@ void FastllmCudaPickOutput(uint8_t *partOutput, uint8_t *output, int rows, int c
             return;
         }
         FastllmPickOutputKernel<<<grid, block>>>((half*)partOutput, (half*)output, rows, cols, index, scales);
-    } else if (dataType == fastllm::DataType::BFLOAT16) {
+    } else if (dataType == weaveinfer::DataType::BFLOAT16) {
         FastllmPickOutputKernel<<<grid, block>>>((__nv_bfloat16*)partOutput, (__nv_bfloat16*)output, rows, cols, index, scales);
     } else {
         printf("FastllmCudaPickOutput Error: datatype error.\n");

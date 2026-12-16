@@ -2,12 +2,12 @@
 // Created by huangyuyang on 6/13/23.
 //
 
-#ifndef FASTLLM_EXECUTOR_H
-#define FASTLLM_EXECUTOR_H
+#ifndef WEAVEINFER_EXECUTOR_H
+#define WEAVEINFER_EXECUTOR_H
 
 #include "device.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class Executor {
     private:
         std::vector <BaseDevice*> devices;
@@ -30,20 +30,20 @@ namespace fastllm {
 
         bool HasDevice(const std::string &deviceType); // 判断devices中是否包含指定类型的device
 
-        bool CanRunOnFirstDevice(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                       const fastllm::IntDict &intParams);
+        bool CanRunOnFirstDevice(const std::string &opType, const weaveinfer::DataDict &datas, const weaveinfer::FloatDict &floatParams,
+                       const weaveinfer::IntDict &intParams);
                        
         // 运行一个op
-        void Run(const std::string &opType, const fastllm::DataDict &datas, const fastllm::FloatDict &floatParams,
-                 const fastllm::IntDict &intParams);
+        void Run(const std::string &opType, const weaveinfer::DataDict &datas, const weaveinfer::FloatDict &floatParams,
+                 const weaveinfer::IntDict &intParams);
 
         // 强制在指定 deviceType 的设备上运行一个 op (例如 "cpu")。
         // 如果存在多个匹配的设备，按 devices 列表中的注册顺序选择第一个能跑该 op 的设备。
         void RunOnDevice(const std::string &deviceType,
                          const std::string &opType,
-                         const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams,
-                         const fastllm::IntDict &intParams);
+                         const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams,
+                         const weaveinfer::IntDict &intParams);
 
         void ClearProfiler();
 
@@ -57,4 +57,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_EXECUTOR_H
+#endif //WEAVEINFER_EXECUTOR_H

@@ -2,13 +2,13 @@
 // Created by huangyuyang on 5/29/24.
 //
 
-#ifndef FASTLLM_TEMPLATE_H
-#define FASTLLM_TEMPLATE_H
+#ifndef WEAVEINFER_TEMPLATE_H
+#define WEAVEINFER_TEMPLATE_H
 
 #include "utils/utils.h"
 #include <functional>
 
-namespace fastllm {
+namespace weaveinfer {
     struct JinjaVar {
         enum JinjaVarType {
             JinjaNone = 0, JinjaInt = 1, JinjaFloat = 2, JinjaString = 3,
@@ -155,4 +155,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_TEMPLATE_H
+#endif //WEAVEINFER_TEMPLATE_H

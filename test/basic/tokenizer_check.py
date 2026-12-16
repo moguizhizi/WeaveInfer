@@ -4,7 +4,7 @@ import argparse
 import logging
 import os
 from transformers import AutoTokenizer
-from ftllm import llm
+from weaveinfer import llm
 
 def args_parser():
     parser = argparse.ArgumentParser(description = 'fastllm_test')

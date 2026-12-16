@@ -245,7 +245,7 @@ __global__ void FastllmLinearFp8GroupQuant128Kernel(
 }
 
 static bool LaunchFastllmLinearFp8NativeQuant128(
-    const void *input, fastllm::DataType inputType, uint8_t *output, float *scales,
+    const void *input, weaveinfer::DataType inputType, uint8_t *output, float *scales,
     int rows, int cols) {
     if (input == nullptr || output == nullptr || scales == nullptr || rows <= 0 ||
         cols <= 0 || (cols % 128) != 0) {
@@ -259,10 +259,10 @@ static bool LaunchFastllmLinearFp8NativeQuant128(
     cudaStream_t stream = cudaStreamPerThread;
     cudaError_t state = cudaGetLastError();
     (void)state;
-    if (inputType == fastllm::DataType::FLOAT16) {
+    if (inputType == weaveinfer::DataType::FLOAT16) {
         FastllmLinearFp8GroupQuant128Kernel<half><<<grid, block, 0, stream>>>(
             (const half*)input, output, scales, totalGroups, groupsPerRow);
-    } else if (inputType == fastllm::DataType::BFLOAT16) {
+    } else if (inputType == weaveinfer::DataType::BFLOAT16) {
         FastllmLinearFp8GroupQuant128Kernel<__nv_bfloat16><<<grid, block, 0, stream>>>(
             (const __nv_bfloat16*)input, output, scales, totalGroups, groupsPerRow);
     } else {
@@ -322,7 +322,7 @@ __global__ void FastllmDeepSeekV4WoAQuant128Kernel(
 }
 
 static bool LaunchFastllmDeepSeekV4WoAQuant128(
-    const void *input, fastllm::DataType inputType,
+    const void *input, weaveinfer::DataType inputType,
     uint8_t *output, float *scales, int elements) {
     if (input == nullptr || output == nullptr || scales == nullptr ||
         elements <= 0 || (elements % 128) != 0) {
@@ -333,10 +333,10 @@ static bool LaunchFastllmDeepSeekV4WoAQuant128(
     dim3 block(groupsPerBlock * 16);
     dim3 grid((totalGroups + groupsPerBlock - 1) / groupsPerBlock);
     cudaGetLastError();
-    if (inputType == fastllm::DataType::BFLOAT16) {
+    if (inputType == weaveinfer::DataType::BFLOAT16) {
         FastllmDeepSeekV4WoAQuant128Kernel<__nv_bfloat16><<<grid, block>>>(
             (const __nv_bfloat16*)input, output, scales, totalGroups);
-    } else if (inputType == fastllm::DataType::FLOAT16) {
+    } else if (inputType == weaveinfer::DataType::FLOAT16) {
         FastllmDeepSeekV4WoAQuant128Kernel<half><<<grid, block>>>(
             (const half*)input, output, scales, totalGroups);
     } else {
@@ -508,7 +508,7 @@ static void ReleaseOrRetainTritonScratchPtr(
     // Captured graphs keep the scratch addresses embedded in their kernel
     // nodes. Preserve old generations in graph mode; geometric growth keeps
     // their total size below the current generation's capacity.
-    if (fastllm::GetFastllmEnv().cudaGraph) {
+    if (weaveinfer::GetWeaveInferEnv().cudaGraph) {
         retiredPointers.push_back(ptr);
         ptr = nullptr;
     } else {
@@ -517,7 +517,7 @@ static void ReleaseOrRetainTritonScratchPtr(
 }
 
 static bool PreserveTritonScratchAddresses() {
-    return fastllm::GetFastllmEnv().cudaGraph;
+    return weaveinfer::GetWeaveInferEnv().cudaGraph;
 }
 
 static int NextTritonScratchCapacity(int current, int required) {
@@ -699,7 +699,7 @@ static void ReleaseTritonMoeFp8CudaPtr(void *ptr, std::vector<void*> &released) 
     FastllmCudaForceFree(ptr);
 }
 
-static void ReleaseTritonMoeFp8SourceWeight(fastllm::Data *weight) {
+static void ReleaseTritonMoeFp8SourceWeight(weaveinfer::Data *weight) {
     if (weight == nullptr || weight->isFake) {
         return;
     }
@@ -732,7 +732,7 @@ static void ReleaseTritonMoeFp8SourceWeight(fastllm::Data *weight) {
 }
 
 static void ReleaseTritonMoeFp8SourceWeights(
-    fastllm::Data **weights, int experts,
+    weaveinfer::Data **weights, int experts,
     TritonMoeFp8ExpertTable &cached) {
     if (cached.sourceWeightsReleased) {
         return;
@@ -881,7 +881,7 @@ static bool EnsureTritonMoeFp8Scratch(
 }
 
 static bool PackTritonMoeFp8ExpertTable(
-    fastllm::Data **weights, int experts, int hidden, int inter,
+    weaveinfer::Data **weights, int experts, int hidden, int inter,
     TritonMoeFp8ExpertTable &cached) {
     if (cached.packedInited) {
         return true;
@@ -906,8 +906,8 @@ static bool PackTritonMoeFp8ExpertTable(
 
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
-        fastllm::Data *gateup = weights[idx];
-        fastllm::Data *down = weights[idx + 1];
+        weaveinfer::Data *gateup = weights[idx];
+        weaveinfer::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
             gateup->cudaData == nullptr || down->cudaData == nullptr ||
             gateup->extraCudaData.empty() || down->extraCudaData.empty()) {
@@ -960,7 +960,7 @@ static bool PackTritonMoeFp8ExpertTable(
 }
 
 static bool GetTritonMoeFp8ExpertTable(
-    fastllm::Data **weights, int weightsBatch, int hidden, int inter, bool packWeights,
+    weaveinfer::Data **weights, int weightsBatch, int hidden, int inter, bool packWeights,
     TritonMoeFp8ExpertTable *&table) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1)) {
         return false;
@@ -988,18 +988,18 @@ static bool GetTritonMoeFp8ExpertTable(
         return true;
     }
 
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     std::vector<uint8_t*> hGateWeights(experts), hDownWeights(experts);
     std::vector<float*> hGateScales(experts), hDownScales(experts);
     int gateBlockM = -1, gateBlockK = -1, downBlockM = -1, downBlockK = -1;
 
     for (int e = 0; e < experts; e++) {
         int idx = (e + 1) * 2;
-        fastllm::Data *gateup = weights[idx];
-        fastllm::Data *down = weights[idx + 1];
+        weaveinfer::Data *gateup = weights[idx];
+        weaveinfer::Data *down = weights[idx + 1];
         if (gateup == nullptr || down == nullptr ||
-            gateup->dataType != fastllm::DataType::FP8_E4M3 ||
-            down->dataType != fastllm::DataType::FP8_E4M3 ||
+            gateup->dataType != weaveinfer::DataType::FP8_E4M3 ||
+            down->dataType != weaveinfer::DataType::FP8_E4M3 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[1] != hidden || gateup->dims[0] != inter * 2 ||
             down->dims[1] != inter || down->dims[0] != hidden ||
@@ -1091,7 +1091,7 @@ static bool GetTritonMoeFp8ExpertTable(
  * @return true表示缓存已存在或成功建立；false表示布局不受支持或复制失败。
  */
 static bool GetTritonMoeFp8Block128ExpertTable(
-    fastllm::Data **weights, int weightsBatch, int hidden, int inter,
+    weaveinfer::Data **weights, int weightsBatch, int hidden, int inter,
     TritonMoeFp8ExpertTable *&table) {
     table = nullptr;
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
@@ -1124,11 +1124,11 @@ static bool GetTritonMoeFp8Block128ExpertTable(
     const size_t downBytes = (size_t)hidden * downPerRow;
     for (int expert = 0; expert < experts; ++expert) {
         int index = (expert + 1) * 2;
-        fastllm::Data *gateup = weights[index];
-        fastllm::Data *down = weights[index + 1];
+        weaveinfer::Data *gateup = weights[index];
+        weaveinfer::Data *down = weights[index + 1];
         if (gateup == nullptr || down == nullptr ||
-            gateup->dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
-            down->dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 ||
+            gateup->dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
+            down->dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 ||
             gateup->dims.size() != 2 || down->dims.size() != 2 ||
             gateup->dims[0] != inter * 2 || gateup->dims[1] != hidden ||
             down->dims[0] != hidden || down->dims[1] != inter ||
@@ -1150,8 +1150,8 @@ static bool GetTritonMoeFp8Block128ExpertTable(
 
     for (int expert = 0; expert < experts; ++expert) {
         int index = (expert + 1) * 2;
-        fastllm::Data *gateup = weights[index];
-        fastllm::Data *down = weights[index + 1];
+        weaveinfer::Data *gateup = weights[index];
+        weaveinfer::Data *down = weights[index + 1];
 
         cudaError_t state = cudaMemcpyAsync(
             cached.packedGateWeights + (size_t)expert * gateBytes,
@@ -1210,21 +1210,21 @@ static bool GetTritonMoeFp8Block128ExpertTable(
  * @return true表示布局及形状有效；false表示应回退原CUDA实现。
  */
 static bool GetTritonMoeFp8FusedExpertTable(
-    fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
+    weaveinfer::Data &gate, weaveinfer::Data &up, weaveinfer::Data &down,
     int experts, int hidden, int inter, TritonMoeFp8ExpertTable *&table) {
     table = nullptr;
     bool packedBlock128 =
-        gate.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128 &&
-        up.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128 &&
-        down.dataType == fastllm::DataType::FP8_E4M3_BLOCK_128;
+        gate.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128 &&
+        up.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128 &&
+        down.dataType == weaveinfer::DataType::FP8_E4M3_BLOCK_128;
     bool separateScales =
-        gate.dataType == fastllm::DataType::FP8_E4M3 &&
-        up.dataType == fastllm::DataType::FP8_E4M3 &&
-        down.dataType == fastllm::DataType::FP8_E4M3;
+        gate.dataType == weaveinfer::DataType::FP8_E4M3 &&
+        up.dataType == weaveinfer::DataType::FP8_E4M3 &&
+        down.dataType == weaveinfer::DataType::FP8_E4M3;
     if (experts <= 0 || hidden <= 0 || inter <= 0 ||
-        gate.dataDevice != fastllm::DataDevice::CUDA ||
-        up.dataDevice != fastllm::DataDevice::CUDA ||
-        down.dataDevice != fastllm::DataDevice::CUDA ||
+        gate.dataDevice != weaveinfer::DataDevice::CUDA ||
+        up.dataDevice != weaveinfer::DataDevice::CUDA ||
+        down.dataDevice != weaveinfer::DataDevice::CUDA ||
         (!packedBlock128 && !separateScales) ||
         (packedBlock128 && ((hidden % 128) != 0 || (inter % 128) != 0)) ||
         gate.cudaData == nullptr || up.cudaData == nullptr || down.cudaData == nullptr ||
@@ -1281,7 +1281,7 @@ static bool GetTritonMoeFp8FusedExpertTable(
 }
 
 extern "C" bool FastllmCudaTritonMergeMOEFP8E4M3IndexedIsPacked(
-    fastllm::Data **weights, int weightsBatch, int hidden, int inter) {
+    weaveinfer::Data **weights, int weightsBatch, int hidden, int inter) {
     if (weights == nullptr || weightsBatch < 4 || (weightsBatch & 1) ||
         weights[2] == nullptr || hidden <= 0 || inter <= 0) {
         return false;
@@ -1326,7 +1326,7 @@ extern "C" bool FastllmCudaTritonLinearFP8E4M3Block128(
     const char *quantCubitPath, const char *quantKernelName, int quantNumWarps, int quantShared,
     const char *matmulCubitPath, const char *matmulKernelName, int matmulNumWarps, int matmulShared,
     int blockM, int blockN, int blockK, int groupSizeM, bool packedWeight, bool stridedMatmul,
-    const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output,
+    const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output,
     int n, int m, int k) {
     if (quantCubitPath == nullptr || quantKernelName == nullptr ||
         matmulCubitPath == nullptr || matmulKernelName == nullptr ||
@@ -1334,10 +1334,10 @@ extern "C" bool FastllmCudaTritonLinearFP8E4M3Block128(
         blockM <= 0 || blockN <= 0 || blockK != 128 || groupSizeM <= 0 ||
         n <= 0 || m <= 0 || k <= 0 ||
         input.cudaData == nullptr || weight.cudaData == nullptr ||
-        (packedWeight ? weight.dataType != fastllm::DataType::FP8_E4M3_BLOCK_128 :
-                        weight.dataType != fastllm::DataType::FP8_E4M3) ||
-        (input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
+        (packedWeight ? weight.dataType != weaveinfer::DataType::FP8_E4M3_BLOCK_128 :
+                        weight.dataType != weaveinfer::DataType::FP8_E4M3) ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
         output.dataType != input.dataType) {
         return false;
     }
@@ -1345,7 +1345,7 @@ extern "C" bool FastllmCudaTritonLinearFP8E4M3Block128(
         return false;
     }
     bool hasBias = bias.dims.size() > 0;
-    if (hasBias && (bias.cudaData == nullptr || bias.dataType != fastllm::DataType::FLOAT32)) {
+    if (hasBias && (bias.cudaData == nullptr || bias.dataType != weaveinfer::DataType::FLOAT32)) {
         return false;
     }
     if (stridedMatmul && (packedWeight || hasBias)) {
@@ -1367,7 +1367,7 @@ extern "C" bool FastllmCudaTritonLinearFP8E4M3Block128(
         weight.extraCudaData.push_back((void*)cudaScales);
     }
 
-    bool useNativeQuant = TritonEnvFlagDefaultEnabled("FASTLLM_CUDA_TRITON_LINEAR_FP8_NATIVE_QUANT", true);
+    bool useNativeQuant = TritonEnvFlagDefaultEnabled("WEAVEINFER_CUDA_TRITON_LINEAR_FP8_NATIVE_QUANT", true);
     LoadedTritonKernel *quantKernel = useNativeQuant ? nullptr :
         LoadTritonKernel(quantCubitPath, quantKernelName, quantShared);
     LoadedTritonKernel *matmulKernel = LoadTritonKernel(matmulCubitPath, matmulKernelName, matmulShared);
@@ -1494,16 +1494,16 @@ extern "C" bool FastllmCudaTritonLinearFP8E4M3Block128(
 extern "C" bool FastllmCudaTritonDeepSeekV4WoA(
     const char *cubinPath, const char *kernelName, int numWarps, int shared,
     int blockTokens, int blockOut, int blockHidden,
-    const fastllm::Data &input, fastllm::Data &weight, fastllm::Data &output,
+    const weaveinfer::Data &input, weaveinfer::Data &weight, weaveinfer::Data &output,
     int numTokens, int groups, int outRank, int hiddenSize) {
     if (cubinPath == nullptr || kernelName == nullptr || numWarps <= 0 ||
         blockTokens <= 0 || blockOut != 128 || blockHidden != 128 ||
         numTokens <= 0 || groups <= 0 || outRank <= 0 || hiddenSize <= 0 ||
         numTokens > blockTokens || (outRank % blockOut) != 0 ||
         (hiddenSize % blockHidden) != 0 ||
-        input.dataType != fastllm::DataType::BFLOAT16 ||
-        weight.dataType != fastllm::DataType::FP8_E4M3 ||
-        output.dataType != fastllm::DataType::BFLOAT16 ||
+        input.dataType != weaveinfer::DataType::BFLOAT16 ||
+        weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
+        output.dataType != weaveinfer::DataType::BFLOAT16 ||
         input.cudaData == nullptr || weight.cudaData == nullptr ||
         output.cudaData == nullptr || weight.blockK != 128 || weight.blockM != 128 ||
         weight.scales.size() !=
@@ -1511,7 +1511,7 @@ extern "C" bool FastllmCudaTritonDeepSeekV4WoA(
         return false;
     }
 
-    fastllm::Data emptyBias;
+    weaveinfer::Data emptyBias;
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, emptyBias, groups * outRank);
     if (weight.extraCudaData.empty() || weight.extraCudaData[0] == nullptr) {
         return false;
@@ -1581,9 +1581,9 @@ extern "C" bool FastllmCudaTritonDeepSeekV4SparseAttentionDecodeGraph(
     const char *mergeCubinPath, const char *mergeKernelName,
     int mergeNumWarps, int mergeShared,
     int compressedCapacity, int numSplits, int splitSize,
-    int splitHeadBlock, int blockD, int mergeBlockD, const fastllm::Data &q,
-    const fastllm::Data &windowKV, const fastllm::Data &compressedKV,
-    const fastllm::Data &attnSink, int windowSize, int compressRatio,
+    int splitHeadBlock, int blockD, int mergeBlockD, const weaveinfer::Data &q,
+    const weaveinfer::Data &windowKV, const weaveinfer::Data &compressedKV,
+    const weaveinfer::Data &attnSink, int windowSize, int compressRatio,
     const int32_t *decodeMeta, float softmaxScale, float *output) {
     if (splitCubinPath == nullptr || splitKernelName == nullptr ||
         mergeCubinPath == nullptr || mergeKernelName == nullptr ||
@@ -1597,19 +1597,19 @@ extern "C" bool FastllmCudaTritonDeepSeekV4SparseAttentionDecodeGraph(
          mergeBlockD != 64 && mergeBlockD != 128) ||
         windowSize <= 0 || compressRatio < 0 ||
         decodeMeta == nullptr || output == nullptr ||
-        q.dataDevice != fastllm::DataDevice::CUDA ||
-        q.dataType != fastllm::DataType::BFLOAT16 || q.cudaData == nullptr ||
+        q.dataDevice != weaveinfer::DataDevice::CUDA ||
+        q.dataType != weaveinfer::DataType::BFLOAT16 || q.cudaData == nullptr ||
         q.dims.size() != 4 || q.dims[0] != 1 || q.dims[1] != 1 ||
         q.dims[2] <= 0 || q.dims[3] <= 0 || blockD < q.dims[3] ||
-        windowKV.dataDevice != fastllm::DataDevice::CUDA ||
-        windowKV.dataType != fastllm::DataType::FLOAT32 ||
+        windowKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        windowKV.dataType != weaveinfer::DataType::FLOAT32 ||
         windowKV.cudaData == nullptr ||
-        compressedKV.dataDevice != fastllm::DataDevice::CUDA ||
-        compressedKV.dataType != fastllm::DataType::BFLOAT16 ||
+        compressedKV.dataDevice != weaveinfer::DataDevice::CUDA ||
+        compressedKV.dataType != weaveinfer::DataType::BFLOAT16 ||
         compressedKV.cudaData == nullptr || compressedKV.dims.size() != 3 ||
         compressedKV.dims[0] != 1 || compressedKV.dims[2] != q.dims[3] ||
-        attnSink.dataDevice != fastllm::DataDevice::CUDA ||
-        attnSink.dataType != fastllm::DataType::FLOAT32 ||
+        attnSink.dataDevice != weaveinfer::DataDevice::CUDA ||
+        attnSink.dataType != weaveinfer::DataType::FLOAT32 ||
         attnSink.cudaData == nullptr) {
         return false;
     }
@@ -1702,24 +1702,24 @@ extern "C" bool FastllmCudaTritonDeepSeekV4SparseAttentionDecodeGraph(
 extern "C" bool FastllmCudaTritonDeepSeekV4SqrtSoftplusRouter(
     const char *cubinPath, const char *kernelName,
     int numWarps, int shared, int numExperts, int topk, int blockN,
-    const fastllm::Data &logits, const fastllm::Data &gateBias,
-    float routeScale, fastllm::Data &expertIndex,
-    fastllm::Data &expertScore) {
+    const weaveinfer::Data &logits, const weaveinfer::Data &gateBias,
+    float routeScale, weaveinfer::Data &expertIndex,
+    weaveinfer::Data &expertScore) {
     if (cubinPath == nullptr || kernelName == nullptr ||
         numWarps != 1 || numExperts != 256 || topk != 6 || blockN != 256 ||
-        logits.dataDevice != fastllm::DataDevice::CUDA ||
-        logits.dataType != fastllm::DataType::FLOAT32 ||
+        logits.dataDevice != weaveinfer::DataDevice::CUDA ||
+        logits.dataType != weaveinfer::DataType::FLOAT32 ||
         logits.cudaData == nullptr || logits.dims.empty() ||
         logits.dims.back() != numExperts || logits.Count(0) == 0 ||
         logits.Count(0) % numExperts != 0 ||
-        gateBias.dataDevice != fastllm::DataDevice::CUDA ||
-        gateBias.dataType != fastllm::DataType::FLOAT32 ||
+        gateBias.dataDevice != weaveinfer::DataDevice::CUDA ||
+        gateBias.dataType != weaveinfer::DataType::FLOAT32 ||
         gateBias.cudaData == nullptr || gateBias.Count(0) != numExperts ||
-        expertIndex.dataDevice != fastllm::DataDevice::CUDA ||
-        expertIndex.dataType != fastllm::DataType::INT32 ||
+        expertIndex.dataDevice != weaveinfer::DataDevice::CUDA ||
+        expertIndex.dataType != weaveinfer::DataType::INT32 ||
         expertIndex.cudaData == nullptr ||
-        expertScore.dataDevice != fastllm::DataDevice::CUDA ||
-        expertScore.dataType != fastllm::DataType::FLOAT32 ||
+        expertScore.dataDevice != weaveinfer::DataDevice::CUDA ||
+        expertScore.dataType != weaveinfer::DataType::FLOAT32 ||
         expertScore.cudaData == nullptr || !isfinite(routeScale)) {
         return false;
     }
@@ -1779,7 +1779,7 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
     int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN, int groupBlockK, int groupSizeM,
-    const fastllm::Data &input, fastllm::Data &output,
+    const weaveinfer::Data &input, weaveinfer::Data &output,
     const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter,
     const std::vector<int> &outputDims, TritonMoeFp8ExpertTable *table) {
@@ -1788,8 +1788,8 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
         cubinPaths == nullptr || kernelNames == nullptr || numWarps == nullptr || shared == nullptr ||
         routeBlockT <= 0 || maxExperts <= 0 || groupBlockM <= 0 || groupBlockN <= 0 || groupBlockK <= 0 ||
         groupSizeM < 0 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
-        (input.dataType != fastllm::DataType::FLOAT16 && input.dataType != fastllm::DataType::BFLOAT16) ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 && input.dataType != weaveinfer::DataType::BFLOAT16) ||
         outputDims.empty() || table == nullptr) {
         return false;
     }
@@ -2019,9 +2019,9 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
     }
 
     int32_t launchBlocksArg = maxLaunchBlocksArg;
-    const char *hostBlocksEnv = std::getenv("FASTLLM_CUDA_TRITON_MERGE_MOE_HOST_BLOCKS");
+    const char *hostBlocksEnv = std::getenv("WEAVEINFER_CUDA_TRITON_MERGE_MOE_HOST_BLOCKS");
     bool useHostBlocks = hostBlocksEnv == nullptr || hostBlocksEnv[0] == '\0' ||
-                         TritonEnvFlagEnabled("FASTLLM_CUDA_TRITON_MERGE_MOE_HOST_BLOCKS");
+                         TritonEnvFlagEnabled("WEAVEINFER_CUDA_TRITON_MERGE_MOE_HOST_BLOCKS");
     // A synchronous device-to-host read invalidates CUDA stream capture.
     // During capture, launch the safe upper-bound grid and let device-side
     // routing metadata mask unused blocks.
@@ -2211,14 +2211,14 @@ static bool LaunchTritonMergeMOEFP8E4M3Table(
 extern "C" bool FastllmCudaTritonChunkGdnPostConv(
     const char *cubinPath, const char *kernelName,
     int numWarps, int shared, int blockT,
-    const fastllm::Data &qInput, const fastllm::Data &kInput,
-    const fastllm::Data &qkvInput, const fastllm::Data &gInput,
-    const fastllm::Data &betaInput,
+    const weaveinfer::Data &qInput, const weaveinfer::Data &kInput,
+    const weaveinfer::Data &qkvInput, const weaveinfer::Data &gInput,
+    const weaveinfer::Data &betaInput,
     int batch, int seqLen, int keyHeads, int valueHeads,
     int kDim, int vDim, float qScale,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &beta,
-    fastllm::Data &kBeta, fastllm::Data &vBeta) {
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &g, weaveinfer::Data &beta,
+    weaveinfer::Data &kBeta, weaveinfer::Data &vBeta) {
     int chunks = (seqLen + 63) / 64;
     if (cubinPath == nullptr || kernelName == nullptr ||
         numWarps <= 0 || shared < 0 || blockT != 16 ||
@@ -2226,11 +2226,11 @@ extern "C" bool FastllmCudaTritonChunkGdnPostConv(
         keyHeads <= 0 || valueHeads < keyHeads ||
         valueHeads % keyHeads != 0 ||
         kDim != 128 || vDim != 128 ||
-        qInput.dataType != fastllm::DataType::FLOAT16 ||
-        kInput.dataType != fastllm::DataType::FLOAT16 ||
-        qkvInput.dataType != fastllm::DataType::FLOAT16 ||
-        gInput.dataType != fastllm::DataType::FLOAT16 ||
-        betaInput.dataType != fastllm::DataType::FLOAT16 ||
+        qInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        kInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        qkvInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        gInput.dataType != weaveinfer::DataType::FLOAT16 ||
+        betaInput.dataType != weaveinfer::DataType::FLOAT16 ||
         qInput.cudaData == nullptr || kInput.cudaData == nullptr ||
         qkvInput.cudaData == nullptr || gInput.cudaData == nullptr ||
         betaInput.cudaData == nullptr ||
@@ -2254,9 +2254,9 @@ extern "C" bool FastllmCudaTritonChunkGdnPostConv(
         return false;
     }
 
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.dataDevice = qkvInput.dataDevice;
         output.dataDeviceIds = qkvInput.dataDeviceIds;
         output.Resize(dims);
@@ -2409,18 +2409,18 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
     const char *cubinPath, const char *kernelName,
     int numWarps, int shared,
     bool precomputeScale, bool internalExp, int blockD,
-    const fastllm::Data &attn, const fastllm::Data &vBeta,
-    const fastllm::Data &kBeta, const fastllm::Data &gExp,
-    const fastllm::Data &g,
-    fastllm::Data &vOutput, fastllm::Data &kOutput) {
+    const weaveinfer::Data &attn, const weaveinfer::Data &vBeta,
+    const weaveinfer::Data &kBeta, const weaveinfer::Data &gExp,
+    const weaveinfer::Data &g,
+    weaveinfer::Data &vOutput, weaveinfer::Data &kOutput) {
     if (cubinPath == nullptr || kernelName == nullptr ||
         numWarps <= 0 || shared < 0 || blockD != 64 ||
-        attn.dataType != fastllm::DataType::FLOAT16 ||
-        vBeta.dataType != fastllm::DataType::FLOAT16 ||
-        kBeta.dataType != fastllm::DataType::FLOAT16 ||
+        attn.dataType != weaveinfer::DataType::FLOAT16 ||
+        vBeta.dataType != weaveinfer::DataType::FLOAT16 ||
+        kBeta.dataType != weaveinfer::DataType::FLOAT16 ||
         (!internalExp &&
-         gExp.dataType != fastllm::DataType::FLOAT16) ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
+         gExp.dataType != weaveinfer::DataType::FLOAT16) ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
         attn.cudaData == nullptr || vBeta.cudaData == nullptr ||
         kBeta.cudaData == nullptr ||
         (!internalExp && gExp.cudaData == nullptr) ||
@@ -2458,9 +2458,9 @@ extern "C" bool FastllmCudaTritonChunkGdnRecompute(
         return false;
     }
 
-    auto prepareOutput = [&](fastllm::Data &output,
+    auto prepareOutput = [&](weaveinfer::Data &output,
                              const std::vector<int> &dims) {
-        output.dataType = fastllm::DataType::FLOAT16;
+        output.dataType = weaveinfer::DataType::FLOAT16;
         output.dataDevice = attn.dataDevice;
         output.dataDeviceIds = attn.dataDeviceIds;
         output.Resize(dims);
@@ -2629,10 +2629,10 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
     bool precomputeScale, bool fuseDecayMask,
     int chunks, int chunkSize, int kDim, int vDim,
     int hBlockV, int oBlockV,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn,
-    fastllm::Data &decayMask, fastllm::Data &kCumdecay,
-    fastllm::Data &lastRecurrentState, fastllm::Data &coreAttnOut) {
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &g, weaveinfer::Data &attn,
+    weaveinfer::Data &decayMask, weaveinfer::Data &kCumdecay,
+    weaveinfer::Data &lastRecurrentState, weaveinfer::Data &coreAttnOut) {
     if (hCubinPath == nullptr || hKernelName == nullptr ||
         oCubinPath == nullptr || oKernelName == nullptr ||
         oFusedDecayCubinPath == nullptr ||
@@ -2645,14 +2645,14 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
         chunks <= 0 || chunkSize != 64 || kDim != 128 || vDim != 128 ||
         (hBlockV != 32 && hBlockV != 64) ||
         (oBlockV != 32 && oBlockV != 64) ||
-        q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
-        attn.dataType != fastllm::DataType::FLOAT16 ||
-        decayMask.dataType != fastllm::DataType::FLOAT16 ||
-        kCumdecay.dataType != fastllm::DataType::FLOAT16 ||
-        lastRecurrentState.dataType != fastllm::DataType::FLOAT16 ||
+        q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
+        attn.dataType != weaveinfer::DataType::FLOAT16 ||
+        decayMask.dataType != weaveinfer::DataType::FLOAT16 ||
+        kCumdecay.dataType != weaveinfer::DataType::FLOAT16 ||
+        lastRecurrentState.dataType != weaveinfer::DataType::FLOAT16 ||
         q.cudaData == nullptr || k.cudaData == nullptr || v.cudaData == nullptr ||
         g.cudaData == nullptr || attn.cudaData == nullptr ||
         decayMask.cudaData == nullptr ||
@@ -2718,7 +2718,7 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRulePrefill(
         return false;
     }
 
-    coreAttnOut.dataType = fastllm::DataType::FLOAT16;
+    coreAttnOut.dataType = weaveinfer::DataType::FLOAT16;
     coreAttnOut.dataDevice = v.dataDevice;
     coreAttnOut.dataDeviceIds = v.dataDeviceIds;
     coreAttnOut.Resize({q.dims[0], q.dims[1], chunks, chunkSize, vDim});
@@ -2845,11 +2845,11 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
     bool precomputeScale, bool fuseDecayMask, bool directOutputQk,
     int maxChunks, int chunkSize, int kDim, int vDim,
     int hBlockV, int oBlockV, const std::vector<int> &seqLens,
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &g, fastllm::Data &attn,
-    fastllm::Data &decayMask, fastllm::Data &kCumdecay,
-    fastllm::Data &lastRecurrentState,
-    fastllm::Data &coreAttnOut) {
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &g, weaveinfer::Data &attn,
+    weaveinfer::Data &decayMask, weaveinfer::Data &kCumdecay,
+    weaveinfer::Data &lastRecurrentState,
+    weaveinfer::Data &coreAttnOut) {
     if (hCubinPath == nullptr || hKernelName == nullptr ||
         oCubinPath == nullptr || oKernelName == nullptr ||
         oFusedDecayCubinPath == nullptr ||
@@ -2865,16 +2865,16 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
         chunkSize != 64 || kDim != 128 || vDim != 128 ||
         (hBlockV != 32 && hBlockV != 64) ||
         (oBlockV != 32 && oBlockV != 64) || seqLens.empty() ||
-        q.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
-        v.dataType != fastllm::DataType::FLOAT16 ||
-        g.dataType != fastllm::DataType::FLOAT16 ||
+        q.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
+        v.dataType != weaveinfer::DataType::FLOAT16 ||
+        g.dataType != weaveinfer::DataType::FLOAT16 ||
         (!directOutputQk &&
-         attn.dataType != fastllm::DataType::FLOAT16) ||
+         attn.dataType != weaveinfer::DataType::FLOAT16) ||
         ((fuseDecayMask || directOutputQk) &&
-         decayMask.dataType != fastllm::DataType::FLOAT16) ||
-        kCumdecay.dataType != fastllm::DataType::FLOAT16 ||
-        lastRecurrentState.dataType != fastllm::DataType::FLOAT16 ||
+         decayMask.dataType != weaveinfer::DataType::FLOAT16) ||
+        kCumdecay.dataType != weaveinfer::DataType::FLOAT16 ||
+        lastRecurrentState.dataType != weaveinfer::DataType::FLOAT16 ||
         q.cudaData == nullptr || k.cudaData == nullptr ||
         v.cudaData == nullptr || g.cudaData == nullptr ||
         (!directOutputQk && attn.cudaData == nullptr) ||
@@ -2961,7 +2961,7 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
         return false;
     }
 
-    coreAttnOut.dataType = fastllm::DataType::FLOAT16;
+    coreAttnOut.dataType = weaveinfer::DataType::FLOAT16;
     coreAttnOut.dataDevice = v.dataDevice;
     coreAttnOut.dataDeviceIds = v.dataDeviceIds;
     coreAttnOut.Resize({1, metadata.totalTokens, heads, vDim});
@@ -3096,9 +3096,9 @@ extern "C" bool FastllmCudaTritonChunkGatedDeltaRuleVarlenPrefill(
 extern "C" bool FastllmCudaTritonChunkGdnKkt(
     const char *cubinPath, const char *kernelName,
     int numWarps, int shared,
-    const fastllm::Data &kBeta, const fastllm::Data &k,
-    int headGroup, fastllm::Data &output) {
-    auto isDense = [](const fastllm::Data &data) {
+    const weaveinfer::Data &kBeta, const weaveinfer::Data &k,
+    int headGroup, weaveinfer::Data &output) {
+    auto isDense = [](const weaveinfer::Data &data) {
         if (data.dims.empty() ||
             data.strides.size() != data.dims.size()) {
             return false;
@@ -3114,10 +3114,10 @@ extern "C" bool FastllmCudaTritonChunkGdnKkt(
     };
     if (cubinPath == nullptr || kernelName == nullptr ||
         numWarps <= 0 || headGroup <= 1 ||
-        kBeta.dataDevice != fastllm::DataDevice::CUDA ||
-        k.dataDevice != fastllm::DataDevice::CUDA ||
-        kBeta.dataType != fastllm::DataType::FLOAT16 ||
-        k.dataType != fastllm::DataType::FLOAT16 ||
+        kBeta.dataDevice != weaveinfer::DataDevice::CUDA ||
+        k.dataDevice != weaveinfer::DataDevice::CUDA ||
+        kBeta.dataType != weaveinfer::DataType::FLOAT16 ||
+        k.dataType != weaveinfer::DataType::FLOAT16 ||
         kBeta.cudaData == nullptr || k.cudaData == nullptr ||
         !isDense(kBeta) || !isDense(k) ||
         kBeta.dims.size() != 5 || k.dims.size() != 5 ||
@@ -3143,7 +3143,7 @@ extern "C" bool FastllmCudaTritonChunkGdnKkt(
     if (kernel == nullptr) {
         return false;
     }
-    output.dataType = fastllm::DataType::FLOAT16;
+    output.dataType = weaveinfer::DataType::FLOAT16;
     output.dataDevice = kBeta.dataDevice;
     output.dataDeviceIds = kBeta.dataDeviceIds;
     output.Resize({1, valueHeads, totalChunks, chunkSize, chunkSize});
@@ -3191,8 +3191,8 @@ extern "C" bool FastllmCudaTritonMergeMOEFP8E4M3Indexed(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
     int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN, int groupBlockK, int groupSizeM,
-    const fastllm::Data &input, fastllm::Data &w1, fastllm::Data &output,
-    fastllm::Data **weights, int weightsBatch, const int32_t *indices, const float *scores,
+    const weaveinfer::Data &input, weaveinfer::Data &w1, weaveinfer::Data &output,
+    weaveinfer::Data **weights, int weightsBatch, const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter) {
     (void)w1;
     TritonMoeFp8ExpertTable *table = nullptr;
@@ -3218,8 +3218,8 @@ extern "C" bool FastllmCudaTritonMergeMOEFP8E4M3Block128Indexed(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
     int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN,
-    int groupBlockK, int groupSizeM, const fastllm::Data &input,
-    fastllm::Data &w1, fastllm::Data &output, fastllm::Data **weights,
+    int groupBlockK, int groupSizeM, const weaveinfer::Data &input,
+    weaveinfer::Data &w1, weaveinfer::Data &output, weaveinfer::Data **weights,
     int weightsBatch, const int32_t *indices, const float *scores,
     int batch, int topk, int hidden, int inter) {
     (void)w1;
@@ -3239,14 +3239,14 @@ extern "C" bool FastllmCudaTritonFusedMOEFP8E4M3(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
     int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN, int groupBlockK, int groupSizeM,
-    const fastllm::Data &input, fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
-    const fastllm::Data &index, const fastllm::Data &score,
-    fastllm::Data &w1, fastllm::Data &output,
+    const weaveinfer::Data &input, weaveinfer::Data &gate, weaveinfer::Data &up, weaveinfer::Data &down,
+    const weaveinfer::Data &index, const weaveinfer::Data &score,
+    weaveinfer::Data &w1, weaveinfer::Data &output,
     int batch, int topk, int hidden, int inter, int experts) {
     (void)w1;
     if (batch <= 0 || topk <= 0 || hidden <= 0 || inter <= 0 || experts <= 0 ||
-        index.dataDevice != fastllm::DataDevice::CUDA || index.dataType != fastllm::DataType::INT32 ||
-        score.dataDevice != fastllm::DataDevice::CUDA || score.dataType != fastllm::DataType::FLOAT32 ||
+        index.dataDevice != weaveinfer::DataDevice::CUDA || index.dataType != weaveinfer::DataType::INT32 ||
+        score.dataDevice != weaveinfer::DataDevice::CUDA || score.dataType != weaveinfer::DataType::FLOAT32 ||
         index.cudaData == nullptr || score.cudaData == nullptr ||
         index.Count(0) != (uint64_t)batch * topk ||
         score.Count(0) != (uint64_t)batch * topk) {
@@ -3275,10 +3275,10 @@ extern "C" bool FastllmCudaTritonFusedMOEFP8E4M3Block128(
     const char *const *cubinPaths, const char *const *kernelNames,
     const int *numWarps, const int *shared,
     int routeBlockT, int maxExperts, int groupBlockM, int groupBlockN,
-    int groupBlockK, int groupSizeM, const fastllm::Data &input,
-    fastllm::Data &gate, fastllm::Data &up, fastllm::Data &down,
-    const fastllm::Data &index, const fastllm::Data &score,
-    fastllm::Data &w1, fastllm::Data &output,
+    int groupBlockK, int groupSizeM, const weaveinfer::Data &input,
+    weaveinfer::Data &gate, weaveinfer::Data &up, weaveinfer::Data &down,
+    const weaveinfer::Data &index, const weaveinfer::Data &score,
+    weaveinfer::Data &w1, weaveinfer::Data &output,
     int batch, int topk, int hidden, int inter, int experts) {
     return FastllmCudaTritonFusedMOEFP8E4M3(
         cubinPaths, kernelNames, numWarps, shared,

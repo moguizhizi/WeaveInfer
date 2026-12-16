@@ -15,7 +15,7 @@
 #include <tuple>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 namespace py = pybind11;
 using namespace pybind11::literals;
@@ -148,4 +148,4 @@ void BindService(Handlers &handlers);
 void BindRouter(Handlers &handlers);
 void BindCuda(py::module_ &module);
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

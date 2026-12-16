@@ -17,21 +17,21 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen3_entrypoint import verify_native
 from run_qwen3_http import call
 from run_qwen3_prefill import require
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
-from fastllm_pytools.qwen3_process_chat import prepare_request
-from fastllm_pytools.qwen3_process_session import BACKEND, GenerationCancelled, EMPTY
-from fastllm_pytools.qwen3_process_server import ChatHTTPServer, ChatService
-from fastllm_pytools import cli
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
+from weaveinfer.qwen3_process_chat import prepare_request
+from weaveinfer.qwen3_process_session import BACKEND, GenerationCancelled, EMPTY
+from weaveinfer.qwen3_process_server import ChatHTTPServer, ChatService
+from weaveinfer import cli
 
 
 def run_cli(flags, output, expected):
     """/** 通过当前源码的正式 CLI 生成文本，保留命令和原始输出用于复核。 */"""
-    command = [sys.executable, '-m', 'fastllm_pytools.cli', 'run', *flags,
+    command = [sys.executable, '-m', 'weaveinfer.cli', 'run', *flags,
                '--prompt', '请用一句话介绍你自己。', '--max-new-tokens', '4']
     (output / 'cli.command.txt').write_text(shlex.join(command) + '\n')
     previous = sys.argv
     try:
-        sys.argv = ['ftllm', *command[3:]]
+        sys.argv = ['weaveinfer', *command[3:]]
         with (output / 'cli.stdout.log').open('w') as stdout, (output / 'cli.stderr.log').open('w') as stderr:
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 result = cli.main()

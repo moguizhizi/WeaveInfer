@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM89)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_FP8) && defined(WEAVEINFER_CUTLASS_FP8_ENABLE_SM89)
 
 // CUTLASS 2.x headers are order-sensitive. Keep this order aligned with the
 // upstream scaled-mm implementation.
@@ -36,7 +36,7 @@
 #include "cutlass/epilogue/threadblock/fusion/visitors.hpp"
 #include "cutlass/gemm/kernel/default_gemm_universal_with_visitor.h"
 
-namespace fastllm_cuda_cutlass_fp8_sm89 {
+namespace weaveinfer_cuda_cutlass_fp8_sm89 {
 
 using namespace cute;
 
@@ -386,7 +386,7 @@ static bool FastllmRunSelectedSm89(
 }
 
 static constexpr uint32_t FastllmNextPowerOfTwo(uint32_t value) {
-    return fastllm::next_pow_2(value == 0 ? 1u : value);
+    return weaveinfer::next_pow_2(value == 0 ? 1u : value);
 }
 
 template <typename OutType>
@@ -533,30 +533,30 @@ static bool FastllmDispatchSm89(
         rows, outFeatures, inFeatures, stream);
 }
 
-} // namespace fastllm_cuda_cutlass_fp8_sm89
+} // namespace weaveinfer_cuda_cutlass_fp8_sm89
 
 #endif
 
 bool FastllmCudaCutlassLinearFP8E4M3PerChannel(
-    const fastllm::Data &input, fastllm::Data &weight,
-    const fastllm::Data &bias, fastllm::Data &output,
+    const weaveinfer::Data &input, weaveinfer::Data &weight,
+    const weaveinfer::Data &bias, weaveinfer::Data &output,
     int n, int m, int k) {
-#if defined(FASTLLM_ENABLE_CUTLASS_FP8) && defined(FASTLLM_CUTLASS_FP8_ENABLE_SM89)
-    using namespace fastllm_cuda_cutlass_fp8_sm89;
+#if defined(WEAVEINFER_ENABLE_CUTLASS_FP8) && defined(WEAVEINFER_CUTLASS_FP8_ENABLE_SM89)
+    using namespace weaveinfer_cuda_cutlass_fp8_sm89;
     if (n <= 0 || m <= 0 || k <= 0 || (m % 16) != 0 || (k % 4) != 0 ||
-        input.dataDevice != fastllm::DataDevice::CUDA ||
+        input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr ||
-        weight.dataDevice != fastllm::DataDevice::CUDA ||
+        weight.dataDevice != weaveinfer::DataDevice::CUDA ||
         weight.cudaData == nullptr ||
-        weight.dataType != fastllm::DataType::FP8_E4M3 ||
+        weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
         weight.dims.size() != 2 || weight.dims[0] != k ||
         weight.dims[1] != m || weight.blockK != 1 ||
         weight.blockM < m || weight.scales.size() != (size_t)k ||
-        (input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
         output.dataType != input.dataType ||
         (bias.dims.size() > 0 &&
-         (bias.dataType != fastllm::DataType::FLOAT32 ||
+         (bias.dataType != weaveinfer::DataType::FLOAT32 ||
           bias.cudaData == nullptr))) {
         return false;
     }
@@ -587,7 +587,7 @@ bool FastllmCudaCutlassLinearFP8E4M3PerChannel(
         FastllmCudaFinishOutput(output, outputData);
         return false;
     }
-    if (input.dataType == fastllm::DataType::FLOAT16) {
+    if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmSm89QuantPerRowKernel<<<n, 256, 0, stream>>>(
             (const half *)inputData, (uint8_t *)quantInput,
             inputScales, n, m);
@@ -601,7 +601,7 @@ bool FastllmCudaCutlassLinearFP8E4M3PerChannel(
         reinterpret_cast<const cutlass::float_e4m3_t *>(weight.cudaData);
     const float *weightScales =
         reinterpret_cast<const float *>(weight.extraCudaData[0]);
-    if (ok && input.dataType == fastllm::DataType::FLOAT16) {
+    if (ok && input.dataType == weaveinfer::DataType::FLOAT16) {
         ok = FastllmDispatchSm89(
             quantInput, cutlassWeight, inputScales, weightScales,
             (cutlass::half_t *)outputData, n, k, m, stream);
@@ -615,7 +615,7 @@ bool FastllmCudaCutlassLinearFP8E4M3PerChannel(
         int threads = 256;
         int blocks = (int)std::min<size_t>(
             4096, (elements + threads - 1) / threads);
-        if (input.dataType == fastllm::DataType::FLOAT16) {
+        if (input.dataType == weaveinfer::DataType::FLOAT16) {
             FastllmSm89AddFloatBiasKernel<<<blocks, threads, 0, stream>>>(
                 (cutlass::half_t *)outputData,
                 (const float *)bias.cudaData, elements, k);

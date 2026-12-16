@@ -2,15 +2,15 @@
 // Laguna text model support.
 //
 
-#ifndef FASTLLM_LAGUNA_H
-#define FASTLLM_LAGUNA_H
+#ifndef WEAVEINFER_LAGUNA_H
+#define WEAVEINFER_LAGUNA_H
 
 #include "step3p5.h"
 
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     class LagunaModel : public Step3p5Model {
     public:
         LagunaModel();

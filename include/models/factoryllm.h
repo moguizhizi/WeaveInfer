@@ -20,20 +20,20 @@ public:
 
     ~factoryllm() {};
 
-    fastllm::basellm *createllm(LLM_TYPE type) {
-        fastllm::basellm *pLLM = NULL;
+    weaveinfer::basellm *createllm(LLM_TYPE type) {
+        weaveinfer::basellm *pLLM = NULL;
         switch (type) {
             case LLM_TYPE_CHATGLM:
-                pLLM = new fastllm::ChatGLMModel();
+                pLLM = new weaveinfer::ChatGLMModel();
                 break;
             case LLM_TYPE_MOSS:
-                pLLM = new fastllm::MOSSModel();
+                pLLM = new weaveinfer::MOSSModel();
                 break;
             case LLM_TYPE_VICUNA:
-                pLLM = new fastllm::LlamaModel();
+                pLLM = new weaveinfer::LlamaModel();
                 break;
             default:
-                pLLM = new fastllm::QWenModel();
+                pLLM = new weaveinfer::QWenModel();
                 break;
         }
         return pLLM;

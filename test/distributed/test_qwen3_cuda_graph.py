@@ -6,8 +6,8 @@ import unittest
 
 import test_qwen3_session as session_fixture
 from qwen3_process_session import Qwen3ProcessSession
-from fastllm_pytools.tp_graph import validate_graph
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
+from weaveinfer.tp_graph import validate_graph
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
 import test_qwen3_decode_runner as decode_fixture
 from run_qwen3_decode import verify_graph
 

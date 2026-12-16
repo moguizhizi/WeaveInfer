@@ -8,7 +8,7 @@
 #include "basellm.h"
 #include "cmath"
 
-namespace fastllm {
+namespace weaveinfer {
     class MOSSModel: public basellm {
 	public:
         MOSSModel(); // 构造函数

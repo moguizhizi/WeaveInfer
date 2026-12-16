@@ -16,7 +16,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     
     MiniCpmModel::MiniCpmModel() {
         this->model_type = "minicpm";
@@ -75,8 +75,8 @@ namespace fastllm {
                 true, false, false, false};
     }
 
-    int MiniCpmModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int MiniCpmModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
 
@@ -128,8 +128,8 @@ namespace fastllm {
                 pastValue.ToDevice(k.dataDevice);
             }
 
-            fastllm::LlamaRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
-            fastllm::LlamaRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
 
             qkvSize = {bsz * seqlen, num_attention_heads, -1};
             q.Reshape(qkvSize);
@@ -231,8 +231,8 @@ namespace fastllm {
         return lastRet;
     }
 
-    std::vector <int> MiniCpmModel::ForwardBatch(int batch, const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    std::vector <int> MiniCpmModel::ForwardBatch(int batch, const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <std::vector <float>*> *retLogits) {
 
@@ -285,8 +285,8 @@ namespace fastllm {
                 pastValue.ToDevice(k.dataDevice);
             }
 
-            fastllm::LlamaRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
-            fastllm::LlamaRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
+            weaveinfer::LlamaRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
 
             PermuteSelf(q, {0, 2, 1, 3});
             PermuteSelf(k, {0, 2, 1, 3});
@@ -463,8 +463,8 @@ namespace fastllm {
                     pastValue.ToDevice(k.dataDevice);
                 }
 
-                fastllm::LlamaRotatePosition2D(q, *positionIds[b], sinData, cosData, rotary_dim);
-                fastllm::LlamaRotatePosition2D(k, *positionIds[b], sinData, cosData, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(q, *positionIds[b], sinData, cosData, rotary_dim);
+                weaveinfer::LlamaRotatePosition2D(k, *positionIds[b], sinData, cosData, rotary_dim);
 
                 PermuteSelf(q, {0, 2, 1, 3});
                 PermuteSelf(k, {0, 2, 1, 3});

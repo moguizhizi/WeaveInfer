@@ -1,5 +1,5 @@
-#ifndef FASTLLM_DISTRIBUTED_QWEN3_DEVICE_WEIGHTS_H
-#define FASTLLM_DISTRIBUTED_QWEN3_DEVICE_WEIGHTS_H
+#ifndef WEAVEINFER_DISTRIBUTED_QWEN3_DEVICE_WEIGHTS_H
+#define WEAVEINFER_DISTRIBUTED_QWEN3_DEVICE_WEIGHTS_H
 
 #include "distributed/qwen3_shard_loader.h"
 #include <cuda_runtime_api.h>
@@ -8,7 +8,7 @@
 #include "weight_offload.h"
 #include "paged_expert_weights.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 /** 本地 FP16 张量的名称和形状由模型持有；卸载参数的执行地址按模块取得。 */
@@ -88,5 +88,5 @@ private:
 };
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

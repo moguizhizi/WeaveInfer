@@ -24,7 +24,7 @@
 #include "fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     void ChatGLMModel::UpdateRotaryPosEmb(float rope_factor) {
         if (rope_factor == this->rope_factor) {
             return;
@@ -112,8 +112,8 @@ namespace fastllm {
         }
     }
 
-    int ChatGLMModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                              const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int ChatGLMModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                              const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                               const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                               std::vector <float> *logits) {
         std::vector <std::vector <float>*> batchLogits;
@@ -192,8 +192,8 @@ namespace fastllm {
                 Split(qkv, -1, 0, per, q);
                 Split(qkv, -1, per, per * 2, k);
                 Split(qkv, -1, per * 2, per * 3, v);
-                fastllm::RotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
-                fastllm::RotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
+                weaveinfer::RotatePosition2D(q, positionIds, sinData, cosData, rotary_dim);
+                weaveinfer::RotatePosition2D(k, positionIds, sinData, cosData, rotary_dim);
             } else if (version == 2) {
                 int qLen = embed_dim, kvLen = (qkv.dims.back() - embed_dim) / 2;
                 Split(qkv, -1, 0, qLen, q);
@@ -202,8 +202,8 @@ namespace fastllm {
                 q.Reshape({q.dims[0], q.dims[1], -1, embed_dim / num_attention_heads});
                 k.Reshape({k.dims[0], k.dims[1], -1, embed_dim / num_attention_heads});
                 v.Reshape({v.dims[0], v.dims[1], -1, embed_dim / num_attention_heads});
-                fastllm::NearlyRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim / 2, 2);
-                fastllm::NearlyRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim / 2, 2);
+                weaveinfer::NearlyRotatePosition2D(q, positionIds, sinData, cosData, rotary_dim / 2, 2);
+                weaveinfer::NearlyRotatePosition2D(k, positionIds, sinData, cosData, rotary_dim / 2, 2);
             }
 
             Data &pastKey = pastKeyValues[i].first, &pastValue = pastKeyValues[i].second;
@@ -495,11 +495,11 @@ namespace fastllm {
             }
 
             if (version == 1) {
-                fastllm::RotatePosition2D(q, *positionIds[0], sinData, cosData, rotary_dim);
-                fastllm::RotatePosition2D(k, *positionIds[0], sinData, cosData, rotary_dim);
+                weaveinfer::RotatePosition2D(q, *positionIds[0], sinData, cosData, rotary_dim);
+                weaveinfer::RotatePosition2D(k, *positionIds[0], sinData, cosData, rotary_dim);
             } else if (version == 2) {
-                fastllm::NearlyRotatePosition2D(q, *positionIds[0], sinData, cosData, rotary_dim / 2, 2);
-                fastllm::NearlyRotatePosition2D(k, *positionIds[0], sinData, cosData, rotary_dim / 2, 2);
+                weaveinfer::NearlyRotatePosition2D(q, *positionIds[0], sinData, cosData, rotary_dim / 2, 2);
+                weaveinfer::NearlyRotatePosition2D(k, *positionIds[0], sinData, cosData, rotary_dim / 2, 2);
             }
 
             k.Resize({k.dims[0], k.dims[1] * k.dims[2], k.dims[3]});
@@ -826,8 +826,8 @@ namespace fastllm {
 
     void ChatGLMModel::FillLLMInputsBatch(std::vector<std::vector<float>> &inputTokens,
                                           const std::vector<std::map<std::string, int>> &params,
-                                          fastllm::Data &inputIds, fastllm::Data &attentionMask,
-                                          fastllm::Data &positionIds) {
+                                          weaveinfer::Data &inputIds, weaveinfer::Data &attentionMask,
+                                          weaveinfer::Data &positionIds) {
         inputIds.ToDevice(DataDevice::CPU);
         attentionMask.ToDevice(DataDevice::CPU);
         positionIds.ToDevice(DataDevice::CPU);

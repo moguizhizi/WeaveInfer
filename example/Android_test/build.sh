@@ -4,7 +4,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-FASTLLM_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WEAVEINFER_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # === 配置 ===
 NDK_PATH=${ANDROID_NDK_HOME:-${ANDROID_NDK:-$HOME/android-ndk-r29}}

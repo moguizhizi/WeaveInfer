@@ -2,8 +2,8 @@
 // Created by huangyuyang on 4/29/25.
 //
 
-#ifndef FASTLLM_MINIMAX_M2_H
-#define FASTLLM_MINIMAX_M2_H
+#ifndef WEAVEINFER_MINIMAX_M2_H
+#define WEAVEINFER_MINIMAX_M2_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -17,7 +17,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace fastllm {
+namespace weaveinfer {
     class MinimaxM2Model : public basellm {
     public:
         MinimaxM2Model (); // 构造函数
@@ -133,4 +133,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_MINIMAX_M2_H
+#endif //WEAVEINFER_MINIMAX_M2_H

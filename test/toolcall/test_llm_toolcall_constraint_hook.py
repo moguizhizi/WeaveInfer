@@ -9,7 +9,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-_FASTLLM_PYTOOLS = REPO_ROOT / "tools" / "fastllm_pytools"
+_WEAVEINFER_PYTOOLS = REPO_ROOT / "tools" / "weaveinfer"
 _NATIVE_LIBRARY_NAMES = (
     "libweaveinfer_tools.so",
     "libweaveinfer_tools-cu11.so",
@@ -20,12 +20,12 @@ _NATIVE_LIBRARY_NAMES = (
 
 
 def _import_llm_or_skip():
-    if not any((_FASTLLM_PYTOOLS / name).exists()
+    if not any((_WEAVEINFER_PYTOOLS / name).exists()
                for name in _NATIVE_LIBRARY_NAMES):
         raise unittest.SkipTest(
             "fastllm native library is not available for llm.py hook tests")
     try:
-        from tools.fastllm_pytools import llm as llm_module
+        from tools.weaveinfer import llm as llm_module
     except SystemExit as exc:
         raise unittest.SkipTest(
             "fastllm native library could not be loaded for llm.py hook tests"
@@ -61,8 +61,8 @@ class LlmToolCallConstraintHookTest(unittest.TestCase):
 
     def test_native_tool_call_constraint_setter_receives_json(self):
         setter = _NativeSetter(result=True)
-        original_lib = self.llm_module.fastllm_lib
-        self.llm_module.fastllm_lib = _FakeNativeLib(setter)
+        original_lib = self.llm_module.weaveinfer_lib
+        self.llm_module.weaveinfer_lib = _FakeNativeLib(setter)
         constraint = {
             "name_constraint": {
                 "type": "tool_name_enum",
@@ -73,7 +73,7 @@ class LlmToolCallConstraintHookTest(unittest.TestCase):
             applied = self._model()._apply_tool_call_constraint_to_native(
                 constraint)
         finally:
-            self.llm_module.fastllm_lib = original_lib
+            self.llm_module.weaveinfer_lib = original_lib
 
         self.assertTrue(applied)
         self.assertEqual(len(setter.calls), 1)
@@ -83,12 +83,12 @@ class LlmToolCallConstraintHookTest(unittest.TestCase):
 
     def test_native_tool_call_constraint_setter_clears_on_none(self):
         setter = _NativeSetter(result=True)
-        original_lib = self.llm_module.fastllm_lib
-        self.llm_module.fastllm_lib = _FakeNativeLib(setter)
+        original_lib = self.llm_module.weaveinfer_lib
+        self.llm_module.weaveinfer_lib = _FakeNativeLib(setter)
         try:
             applied = self._model()._apply_tool_call_constraint_to_native(None)
         finally:
-            self.llm_module.fastllm_lib = original_lib
+            self.llm_module.weaveinfer_lib = original_lib
 
         self.assertTrue(applied)
         self.assertEqual(len(setter.calls), 1)
@@ -97,14 +97,14 @@ class LlmToolCallConstraintHookTest(unittest.TestCase):
         self.assertIsNone(json.loads(payload.decode()))
 
     def test_missing_native_setter_reports_not_applied(self):
-        original_lib = self.llm_module.fastllm_lib
-        self.llm_module.fastllm_lib = _FakeNativeLib()
+        original_lib = self.llm_module.weaveinfer_lib
+        self.llm_module.weaveinfer_lib = _FakeNativeLib()
         try:
             with self.assertLogs(level="DEBUG") as logs:
                 applied = self._model()._apply_tool_call_constraint_to_native(
                     {"name_constraint": {"allowed_names": ["get_weather"]}})
         finally:
-            self.llm_module.fastllm_lib = original_lib
+            self.llm_module.weaveinfer_lib = original_lib
 
         self.assertFalse(applied)
         self.assertIn("does not expose set_tool_call_constraint_llm_model",

@@ -178,7 +178,7 @@ class RunnerTests(unittest.TestCase):
             transformers = SimpleNamespace(AutoTokenizer=mock.Mock())
             with mock.patch('sys.argv', args), mock.patch.dict('sys.modules', transformers=transformers), \
                     mock.patch.object(runner, 'capture', return_value='CPU'), \
-                    mock.patch('fastllm_pytools.qwen3_process_chat.prepare_request', return_value={}), \
+                    mock.patch('weaveinfer.qwen3_process_chat.prepare_request', return_value={}), \
                     mock.patch.object(runner.Suite, 'generation_alignment', failed), redirect_stdout(io.StringIO()):
                 self.assertEqual(runner.main(), 1)
 

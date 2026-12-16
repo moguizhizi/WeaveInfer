@@ -1,9 +1,9 @@
 # FlashInfer v0.6.16.post1 的 CCCL 子模块版本。整个仓库按提交获取，禁止摘取头文件。
-set(FASTLLM_CCCL_VERSION "3.3.2")
-set(FASTLLM_CCCL_REVISION "876867684f7fac130e0f5911236e0a92a970d4fd")
-set(FASTLLM_CCCL_CUB_VERSION 300302)
-set(FASTLLM_CCCL_ROOT "" CACHE PATH "Existing clean checkout of the pinned NVIDIA CCCL revision")
-option(FASTLLM_FETCH_CCCL "Fetch pinned CCCL when CUDA Toolkit headers lack required APIs" ON)
+set(WEAVEINFER_CCCL_VERSION "3.3.2")
+set(WEAVEINFER_CCCL_REVISION "876867684f7fac130e0f5911236e0a92a970d4fd")
+set(WEAVEINFER_CCCL_CUB_VERSION 300302)
+set(WEAVEINFER_CCCL_ROOT "" CACHE PATH "Existing clean checkout of the pinned NVIDIA CCCL revision")
+option(WEAVEINFER_FETCH_CCCL "Fetch pinned CCCL when CUDA Toolkit headers lack required APIs" ON)
 
 # 从当前 NVCC 的 Toolkit 查找完整头文件入口，不以 GPU 架构推断库版本。
 set(_fastllm_toolkit_cccl_version "")
@@ -30,38 +30,38 @@ foreach(_fastllm_cuda_include IN LISTS CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES)
     endif()
 endforeach()
 
-if(NOT FASTLLM_CCCL_ROOT AND _fastllm_toolkit_cccl_ready)
-    message(STATUS "FastLLM CCCL: CUDA Toolkit headers (CUB ${_fastllm_toolkit_cccl_version})")
+if(NOT WEAVEINFER_CCCL_ROOT AND _fastllm_toolkit_cccl_ready)
+    message(STATUS "WeaveInfer CCCL: CUDA Toolkit headers (CUB ${_fastllm_toolkit_cccl_version})")
     return()
 endif()
 
 # 新版 CCCL 可以搭配受支持的旧 Toolkit；不允许用固定旧头文件覆盖更高版本。
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.0 OR
    CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 14.0)
-    message(FATAL_ERROR "Pinned CCCL ${FASTLLM_CCCL_VERSION} requires a CUDA 12.x or 13.x Toolkit")
+    message(FATAL_ERROR "Pinned CCCL ${WEAVEINFER_CCCL_VERSION} requires a CUDA 12.x or 13.x Toolkit")
 endif()
 if("${_fastllm_toolkit_cccl_version}" STREQUAL "")
     message(FATAL_ERROR "Cannot determine the CUDA Toolkit CUB version; check CUDA include paths")
 endif()
-if(_fastllm_toolkit_cccl_version GREATER FASTLLM_CCCL_CUB_VERSION)
+if(_fastllm_toolkit_cccl_version GREATER WEAVEINFER_CCCL_CUB_VERSION)
     message(FATAL_ERROR "Pinned CCCL would downgrade the CUDA Toolkit headers; use its complete newer CCCL installation")
 endif()
 
 find_package(Git REQUIRED)
-if(FASTLLM_CCCL_ROOT)
-    get_filename_component(_fastllm_cccl_source "${FASTLLM_CCCL_ROOT}" REALPATH)
+if(WEAVEINFER_CCCL_ROOT)
+    get_filename_component(_fastllm_cccl_source "${WEAVEINFER_CCCL_ROOT}" REALPATH)
 else()
-    if(NOT FASTLLM_FETCH_CCCL)
-        message(FATAL_ERROR "FlashInfer needs newer CCCL headers. Set FASTLLM_CCCL_ROOT to revision ${FASTLLM_CCCL_REVISION}, or enable FASTLLM_FETCH_CCCL")
+    if(NOT WEAVEINFER_FETCH_CCCL)
+        message(FATAL_ERROR "FlashInfer needs newer CCCL headers. Set WEAVEINFER_CCCL_ROOT to revision ${WEAVEINFER_CCCL_REVISION}, or enable WEAVEINFER_FETCH_CCCL")
     endif()
     if(CMAKE_VERSION VERSION_LESS 3.18)
-        message(FATAL_ERROR "Fetching header-only CCCL requires CMake 3.18 or newer, or set FASTLLM_CCCL_ROOT")
+        message(FATAL_ERROR "Fetching header-only CCCL requires CMake 3.18 or newer, or set WEAVEINFER_CCCL_ROOT")
     endif()
     include(FetchContent)
     # 只获取完整源码，不进入 CCCL 的构建、安装或测试子项目。
     FetchContent_Declare(fastllm_cccl
         GIT_REPOSITORY https://github.com/NVIDIA/cccl.git
-        GIT_TAG ${FASTLLM_CCCL_REVISION}
+        GIT_TAG ${WEAVEINFER_CCCL_REVISION}
         SOURCE_SUBDIR _fastllm_header_only)
     FetchContent_MakeAvailable(fastllm_cccl)
     set(_fastllm_cccl_source "${fastllm_cccl_SOURCE_DIR}")
@@ -72,8 +72,8 @@ execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${_fastllm_cccl_source}" rev-par
     RESULT_VARIABLE _fastllm_cccl_git_result OUTPUT_VARIABLE _fastllm_cccl_head
     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(NOT "${_fastllm_cccl_git_result}" STREQUAL "0" OR
-   NOT "${_fastllm_cccl_head}" STREQUAL "${FASTLLM_CCCL_REVISION}")
-    message(FATAL_ERROR "CCCL must be a complete Git checkout at ${FASTLLM_CCCL_REVISION}: ${_fastllm_cccl_source}")
+   NOT "${_fastllm_cccl_head}" STREQUAL "${WEAVEINFER_CCCL_REVISION}")
+    message(FATAL_ERROR "CCCL must be a complete Git checkout at ${WEAVEINFER_CCCL_REVISION}: ${_fastllm_cccl_source}")
 endif()
 execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${_fastllm_cccl_source}"
     status --porcelain --untracked-files=normal
@@ -98,4 +98,4 @@ include_directories(BEFORE
     "${_fastllm_cccl_source}/cub"
     "${_fastllm_cccl_source}/thrust"
     "${_fastllm_cccl_source}/libcudacxx/include")
-message(STATUS "FastLLM CCCL: ${FASTLLM_CCCL_VERSION} (${FASTLLM_CCCL_REVISION}) at ${_fastllm_cccl_source}")
+message(STATUS "WeaveInfer CCCL: ${WEAVEINFER_CCCL_VERSION} (${WEAVEINFER_CCCL_REVISION}) at ${_fastllm_cccl_source}")

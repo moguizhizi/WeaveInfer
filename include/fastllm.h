@@ -2,8 +2,8 @@
 // Created by huangyuyang on 5/11/23.
 //
 
-#ifndef TEST_FASTLLM_H
-#define TEST_FASTLLM_H
+#ifndef WEAVEINFER_CORE_H
+#define WEAVEINFER_CORE_H
 
 #define _USE_MATH_DEFINES
 #include <vector>
@@ -30,30 +30,34 @@
 #include <sentencepiece_processor.h>
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     class WeightOffload;
     class Data;
 
-    class FastllmEnv {
+    /**
+     * 保存原生库初始化时读取的运行环境，由进程持有，供各后端只读访问。
+     * 需要在原生库加载前设置环境变量，之后修改不会刷新这份快照。
+     */
+    class WeaveInferEnv {
     public:
-        FastllmEnv();
+        WeaveInferEnv();
 
-        bool activateNuma = false;
-        int numaThreads = -1;
-        int numas = -1;
-        bool cudaSync = false;
-        bool printLogits = false;
-        bool printProfile = false;
-        bool skipWarmup = false;
-        bool cudaGraph = false;
-        bool cudaMemCheck = false;
-        bool cudaTriton = false;
-        bool useFusedTransferAttn = true;
-        bool useFusedGdnPrefill = true;
-        std::string debugTokenId;
+        bool activateNuma = false;        ///< 是否启用 NUMA 调度。
+        int numaThreads = -1;             ///< 每个 NUMA 节点的线程数，负值表示未指定。
+        int numas = -1;                   ///< 引擎配置的 NUMA 数量，负值表示未指定。
+        bool cudaSync = false;            ///< 是否启用 CUDA 同步调试。
+        bool printLogits = false;         ///< 是否打印模型输出分数。
+        bool printProfile = false;        ///< 是否输出性能统计。
+        bool skipWarmup = false;          ///< 是否跳过预热。
+        bool cudaGraph = false;           ///< 是否允许 CUDA Graph。
+        bool cudaMemCheck = false;        ///< 构造时根据环境设置的显存检查开关。
+        bool cudaTriton = false;          ///< 是否允许 Triton 后端。
+        bool useFusedTransferAttn = true; ///< 是否允许融合数据搬运与注意力计算。
+        bool useFusedGdnPrefill = true;   ///< 是否允许融合 GDN 预填充。
+        std::string debugTokenId;         ///< 调试用的 token 编号配置，空串表示未指定。
     };
 
-    const FastllmEnv &GetFastllmEnv();
+    const WeaveInferEnv &GetWeaveInferEnv();
 
     struct ModelLoadProgress {
         std::string stage;
@@ -974,9 +978,9 @@ namespace fastllm {
 
         void AddAdapterDict(const std::string &name, const std::string &key, const std::string &value);
 
-        void AddEmptyWeight(const std::string &key, const std::vector<int> &dims, fastllm::DataType dataType);
+        void AddEmptyWeight(const std::string &key, const std::vector<int> &dims, weaveinfer::DataType dataType);
 
-        void AddEmptyGGMLWeight(const std::string &key, const std::vector<int> &dims, fastllm::DataType dataType, int ggmlType);
+        void AddEmptyGGMLWeight(const std::string &key, const std::vector<int> &dims, weaveinfer::DataType dataType, int ggmlType);
 
         void AddWeight(const std::string &key, const std::vector <int> &dims,
                        DataType dataType, WeightType weightType, DataType oriDataType, uint8_t *oriData,
@@ -1237,7 +1241,7 @@ namespace fastllm {
 
     void Softmax(const Data &input, Data &output, int axis);
 
-    void Silu(const fastllm::Data &input, fastllm::Data &output);
+    void Silu(const weaveinfer::Data &input, weaveinfer::Data &output);
 
     void TanH(const Data &input, Data &output);
 
@@ -1253,11 +1257,11 @@ namespace fastllm {
     
     void GeluNew(const Data &input, Data &output);
 
-    void Geglu(const fastllm::Data &input, fastllm::Data &output);
+    void Geglu(const weaveinfer::Data &input, weaveinfer::Data &output);
 
-    void Swiglu(const fastllm::Data &input, fastllm::Data &output);
+    void Swiglu(const weaveinfer::Data &input, weaveinfer::Data &output);
 
-    void SwigluGptOss(const fastllm::Data &input, fastllm::Data &output);
+    void SwigluGptOss(const weaveinfer::Data &input, weaveinfer::Data &output);
 
     void MambaSoftplus(const Data &input, Data &aLog, Data &dtBias, Data &output);
 
@@ -1461,4 +1465,4 @@ namespace fastllm {
         const std::vector<int> &seqLens = {}, bool lastPageLensOnDevice = false);
 }
 
-#endif //TEST_FASTLLM_H
+#endif //WEAVEINFER_CORE_H

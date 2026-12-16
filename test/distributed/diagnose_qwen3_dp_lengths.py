@@ -24,10 +24,10 @@ from benchmark_observer import gpu_sample
 from benchmark_qwen3_dp import percentile
 from run_qwen3_dp_service import ServiceRun, ZERO, exchange, payload, process_snapshot
 from run_qwen3_prefill import require
-from fastllm_pytools.qwen3_process_chat import prepare_request
-from fastllm_pytools.dp_baseline import PROFILES, model_flags
-from fastllm_pytools.qwen3_process_session import BACKEND, EMPTY
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from weaveinfer.qwen3_process_chat import prepare_request
+from weaveinfer.dp_baseline import PROFILES, model_flags
+from weaveinfer.qwen3_process_session import BACKEND, EMPTY
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 from qwen3_request_inputs import read_requests, prepare_inputs
 
 

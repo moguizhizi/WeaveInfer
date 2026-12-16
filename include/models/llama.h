@@ -2,15 +2,15 @@
 // Created by huangyuyang on 6/1/23.
 //
 
-#ifndef FASTLLM_LLAMA_H
-#define FASTLLM_LLAMA_H
+#ifndef WEAVEINFER_LLAMA_H
+#define WEAVEINFER_LLAMA_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class LlamaModel: public basellm {
     public:
         LlamaModel (); // 构造函数
@@ -122,4 +122,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_LLAMA_H
+#endif //WEAVEINFER_LLAMA_H

@@ -10,15 +10,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.fastllm_completion import (  # noqa: E402
-    FastLLmCompletion,
+from tools.weaveinfer.openai_server.weaveinfer_completion import (  # noqa: E402
+    WeaveInferCompletion,
 )
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
     ChatCompletionResponse,
     ExtractedToolCallInformation,
 )
-from tools.fastllm_pytools.openai_server.protocal.anthropic_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.anthropic_protocol import (  # noqa: E402
     AnthropicMessageRequest,
     AnthropicMessageResponse,
 )
@@ -68,7 +68,7 @@ def _search_code_dsml_call():
         "<｜DSML｜tool_calls>"
         "<｜DSML｜invoke name=\"search_code\">"
         "<｜DSML｜parameter name=\"query\" string=\"true\">FunctionCallParser</｜DSML｜parameter>"
-        "<｜DSML｜parameter name=\"path\" string=\"true\">tools/fastllm_pytools/openai_server</｜DSML｜parameter>"
+        "<｜DSML｜parameter name=\"path\" string=\"true\">tools/weaveinfer/openai_server</｜DSML｜parameter>"
         "</｜DSML｜invoke>"
         "</｜DSML｜tool_calls>"
     )
@@ -181,7 +181,7 @@ class _ConstraintUnsupportedModel(_BaseRecordingModel):
 
 
 def _completion(model):
-    completion = FastLLmCompletion.__new__(FastLLmCompletion)
+    completion = WeaveInferCompletion.__new__(WeaveInferCompletion)
     completion.model_name = "dummy"
     completion.model = model
     completion.think = False
@@ -224,7 +224,7 @@ class ToolCallGenerationConstraintTest(unittest.IsolatedAsyncioTestCase):
         constraint = model.received_constraint
         self.assertIsNotNone(constraint)
         self.assertEqual(constraint["backend"],
-                         "fastllm_toolcall_prototype")
+                         "weaveinfer_toolcall_prototype")
         self.assertEqual(constraint["structural_tag"]["format"],
                          "deepseek_v4_dsml")
         descriptor = constraint["descriptor"]
@@ -296,7 +296,7 @@ class ToolCallGenerationConstraintTest(unittest.IsolatedAsyncioTestCase):
         constraint = model.received_constraint
         self.assertIsNotNone(constraint)
         self.assertEqual(constraint["backend"],
-                         "fastllm_toolcall_prototype")
+                         "weaveinfer_toolcall_prototype")
         self.assertEqual(constraint["structural_tag"]["format"],
                          "deepseek_v4_dsml")
         descriptor = constraint["descriptor"]
@@ -354,7 +354,7 @@ class ToolCallGenerationConstraintTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(
             choice.message.tool_calls[0].function.arguments), {
                 "query": "FunctionCallParser",
-                "path": "tools/fastllm_pytools/openai_server",
+                "path": "tools/weaveinfer/openai_server",
             })
 
 

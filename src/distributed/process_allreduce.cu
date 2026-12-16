@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace fastllm { namespace distributed {
+namespace weaveinfer { namespace distributed {
 namespace {
 constexpr size_t kAllocation = 2 * 1024 * 1024; // IPC 独占 2 MiB，避免暴露相邻小分配。
 constexpr size_t kDataOffset = 4096;
@@ -223,4 +223,4 @@ void ProcessAllReduce::Close() {
     r.barrier = nullptr;
 }
 
-}} // namespace fastllm::distributed
+}} // namespace weaveinfer::distributed

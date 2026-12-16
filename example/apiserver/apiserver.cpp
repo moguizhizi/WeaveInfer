@@ -142,19 +142,19 @@ std::string GenerateRandomID() {
     return ss.str();
 }
 
-std::map <std::string, fastllm::DataType> dataTypeDict = {
-    {"float32", fastllm::DataType::FLOAT32},
-    {"half", fastllm::DataType::FLOAT16},
-    {"float16", fastllm::DataType::FLOAT16},
-    {"int8", fastllm::DataType::INT8},
-    {"int4", fastllm::DataType::INT4_NOZERO},
-    {"int4z", fastllm::DataType::INT4},
-    {"int4g", fastllm::DataType::INT4_GROUP}
+std::map <std::string, weaveinfer::DataType> dataTypeDict = {
+    {"float32", weaveinfer::DataType::FLOAT32},
+    {"half", weaveinfer::DataType::FLOAT16},
+    {"float16", weaveinfer::DataType::FLOAT16},
+    {"int8", weaveinfer::DataType::INT8},
+    {"int4", weaveinfer::DataType::INT4_NOZERO},
+    {"int4z", weaveinfer::DataType::INT4},
+    {"int4g", weaveinfer::DataType::INT4_GROUP}
 };
 
 struct APIConfig {
     std::string path = "chatglm-6b-int4.bin"; // 模型文件路径
-    std::string modelName = "fastllm";
+    std::string modelName = "weaveinfer";
 
     int threads = 4; // 使用的线程数
     bool lowMemMode = false; // 是否使用低内存模式
@@ -162,8 +162,8 @@ struct APIConfig {
     int port = 8080; // 端口号
     int tokens = -1; // token容量限制
     int batch = 256; // batch数限制
-    fastllm::DataType dtype = fastllm::DataType::FLOAT16;
-    fastllm::DataType atype = fastllm::DataType::FLOAT32;
+    weaveinfer::DataType dtype = weaveinfer::DataType::FLOAT16;
+    weaveinfer::DataType atype = weaveinfer::DataType::FLOAT32;
     int groupCnt = -1;
 
     std::map <std::string, int> devices;
@@ -267,7 +267,7 @@ struct WorkNode {
 };
 
 struct WorkQueue {
-    std::unique_ptr<fastllm::basellm> model;
+    std::unique_ptr<weaveinfer::basellm> model;
     int maxActivateQueryNumber = 256;
     int activateQueryNumber = 0;
     int totalQueryNumber = 0;
@@ -290,7 +290,7 @@ struct WorkQueue {
             while (true) {
                 std::unique_lock <std::mutex> lock(ts->locker);
                 if (ts->activateQueryNumber >= ts->maxActivateQueryNumber) {
-                    fastllm::MySleep(0);
+                    weaveinfer::MySleep(0);
                     continue;
                 }
                 if (ts->q.empty()) {
@@ -324,7 +324,7 @@ struct WorkQueue {
             std::string message = "";
             message += "HTTP/1.1 200 OK\r\n";
             message += "Content-Type:application/json\r\n";
-            message += "server:fastllm api server\r\n";
+            message += "server:weaveinfer api server\r\n";
             message += "\r\n";
 
             if (node->error == "") {
@@ -342,11 +342,11 @@ struct WorkQueue {
 
             std::string output = "";
             bool rawPrompt = node->config["raw_prompt"].is_bool() && node->config["raw_prompt"].bool_value();
-            fastllm::Data inputs;
+            weaveinfer::Data inputs;
             if (rawPrompt) {
                 inputs = model->weight.tokenizer.Encode(node->config["prompt"].string_value());
             } else {
-                fastllm::ChatMessages messages;
+                weaveinfer::ChatMessages messages;
                 messages.push_back({"user", node->config["prompt"].string_value()});
                 auto prompt = model->ApplyChatTemplate(messages);
                 inputs = model->weight.tokenizer.Encode(prompt);
@@ -355,7 +355,7 @@ struct WorkQueue {
             for (int i = 0; i < inputs.Count(0); i++) {
                 tokens.push_back(((float *) inputs.cpuData)[i]);
             }
-            fastllm::GenerationConfig config;
+            weaveinfer::GenerationConfig config;
             config.output_token_limit = node->config["max_tokens"].is_null() ? 200 : node->config["max_tokens"].int_value();
             int handleId = model->LaunchResponseTokens(tokens, config);
             std::vector<float> results;
@@ -366,7 +366,7 @@ struct WorkQueue {
                 } else {
                     results.clear();
                     results.push_back(result);
-                    output += model->weight.tokenizer.Decode(fastllm::Data (fastllm::DataType::FLOAT32, {(int)results.size()}, results));
+                    output += model->weight.tokenizer.Decode(weaveinfer::Data (weaveinfer::DataType::FLOAT32, {(int)results.size()}, results));
 
                     std::string cur = (message + output);
                     int ret = write(node->client, cur.c_str(), cur.length()); //返回message
@@ -381,10 +381,10 @@ struct WorkQueue {
             std::string message = "";
             message += "HTTP/1.1 200 OK\r\n";
             message += "Content-Type:application/json\r\n";
-            message += "server:fastllm api server\r\n";
+            message += "server:weaveinfer api server\r\n";
             message += "\r\n";
 
-            fastllm::ChatMessages chatMessages;
+            weaveinfer::ChatMessages chatMessages;
             if (node->config["messages"].is_array()) {
                 for (auto &it : node->config["messages"].array_items()) {
                     chatMessages.push_back({it["role"].string_value(), it["content"].string_value()});
@@ -407,7 +407,7 @@ struct WorkQueue {
             }
 
             bool rawPrompt = node->config["raw_prompt"].is_bool() && node->config["raw_prompt"].bool_value();
-            fastllm::Data inputs;
+            weaveinfer::Data inputs;
             if (rawPrompt) {
                 if (!node->config["prompt"].is_string()) {
                     node->error = "raw_prompt requires a string prompt.\n";
@@ -429,7 +429,7 @@ struct WorkQueue {
                 tokens.push_back(((float *) inputs.cpuData)[i]);
             }
 
-            fastllm::GenerationConfig config;
+            weaveinfer::GenerationConfig config;
             config.output_token_limit = !node->config["max_tokens"].is_number() ? 256 : node->config["max_tokens"].int_value();
             if (node->config["frequency_penalty"].is_number()) {
                 config.repeat_penalty = node->config["frequency_penalty"].number_value();
@@ -458,7 +458,7 @@ struct WorkQueue {
                 message = "";
                 message += "HTTP/1.1 200 OK\r\n";
                 message += "Content-Type:application/json\r\n";
-                message += "server:fastllm api server\r\n";
+                message += "server:weaveinfer api server\r\n";
                 message += "Transfer-Encoding: chunked\r\n";
                 message += "\r\n";
                 int ret = write(node->client, message.c_str(), message.length()); //返回初始信息
@@ -526,7 +526,7 @@ struct WorkQueue {
                         outputTokens++;
                         results.clear();
                         results.push_back(result);
-                        std::string now = model->weight.tokenizer.Decode(fastllm::Data (fastllm::DataType::FLOAT32, {(int)results.size()}, results));
+                        std::string now = model->weight.tokenizer.Decode(weaveinfer::Data (weaveinfer::DataType::FLOAT32, {(int)results.size()}, results));
                         json11::Json partResult = json11::Json::object {
                             {"id", curId},
                             {"object", "chat.completion.chunk"},
@@ -571,7 +571,7 @@ struct WorkQueue {
                     } else {
                         results.clear();
                         results.push_back(result);
-                        output += model->weight.tokenizer.Decode(fastllm::Data (fastllm::DataType::FLOAT32, {(int)results.size()}, results));
+                        output += model->weight.tokenizer.Decode(weaveinfer::Data (weaveinfer::DataType::FLOAT32, {(int)results.size()}, results));
                         outputTokens++;
                     }
                 }
@@ -653,7 +653,7 @@ void ParseArgs(int argc, char **argv, APIConfig &config) {
                 config.groupCnt = atoi(dtypeStr.substr(5).c_str());
                 dtypeStr = dtypeStr.substr(0, 5);
             }
-            fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
                                     "Unsupport data type: " + dtypeStr);
             config.dtype = dataTypeDict[dtypeStr];
         } else if (sargv[i] == "--tokens") {
@@ -662,7 +662,7 @@ void ParseArgs(int argc, char **argv, APIConfig &config) {
             config.batch = atoi(sargv[++i].c_str());
         } else if (sargv[i] == "--atype") {
             std::string atypeStr = sargv[++i];
-            fastllm::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
                                     "Unsupport act type: " + atypeStr);
             config.atype = dataTypeDict[atypeStr];
         } else if (sargv[i] == "--model_name") {
@@ -684,18 +684,18 @@ int main(int argc, char** argv) {
     ParseArgs(argc, argv, config);
 
     if (config.devices.size() != 0) {
-        fastllm::SetDeviceMap(config.devices);
+        weaveinfer::SetDeviceMap(config.devices);
     }
-    fastllm::SetThreads(config.threads);
-    fastllm::SetLowMemMode(config.lowMemMode);
-    fastllm::SetCudaEmbedding(config.cudaEmbedding);
-    if (!fastllm::FileExists(config.path)) {
+    weaveinfer::SetThreads(config.threads);
+    weaveinfer::SetLowMemMode(config.lowMemMode);
+    weaveinfer::SetCudaEmbedding(config.cudaEmbedding);
+    if (!weaveinfer::FileExists(config.path)) {
         printf("模型文件 %s 不存在！\n", config.path.c_str());
         exit(0);
     }
-    bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-    workQueue.model = isHFDir ? fastllm::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt)
-        : fastllm::CreateLLMModelFromFile(config.path);
+    bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+    workQueue.model = isHFDir ? weaveinfer::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt)
+        : weaveinfer::CreateLLMModelFromFile(config.path);
     workQueue.model->tokensLimit = config.tokens;
     workQueue.model->SetDataType(config.atype);
     workQueue.maxActivateQueryNumber = std::max(1, std::min(256, config.batch));
@@ -744,7 +744,7 @@ int main(int argc, char** argv) {
         buff[size] = 0;
 
         while (workQueue.q.size() > workQueue.maxActivateQueryNumber) {
-            fastllm::MySleep(0);
+            weaveinfer::MySleep(0);
         }
         workQueue.Push(buff, client);
     }

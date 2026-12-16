@@ -2,15 +2,15 @@
 // Created by huangyuyang on 2/19/26.
 //
 
-#ifndef FASTLLM_QWEN2_H
-#define FASTLLM_QWEN2_H
+#ifndef WEAVEINFER_QWEN2_H
+#define WEAVEINFER_QWEN2_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Qwen2Model: public basellm {
     public:
     Qwen2Model (); // 构造函数
@@ -65,4 +65,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_QWEN2_H
+#endif //WEAVEINFER_QWEN2_H

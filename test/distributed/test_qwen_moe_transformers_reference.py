@@ -134,7 +134,7 @@ class ReferenceFailureReportTests(unittest.TestCase):
                     mock.patch.object(runner, 'capture', return_value='unit test'), \
                     mock.patch.object(runner.Suite, 'session', return_value=nullcontext()), \
                     mock.patch.object(runner, 'batch', return_value=traces), \
-                    mock.patch('fastllm_pytools.qwen3_process_chat.prepare_request', return_value={}), \
+                    mock.patch('weaveinfer.qwen3_process_chat.prepare_request', return_value={}), \
                     mock.patch.object(runner, 'case_process', return_value=nullcontext()), \
                     mock.patch.object(runner, 'wait_case', return_value=7), \
                     redirect_stdout(io.StringIO()), redirect_stderr(stderr):

@@ -1,12 +1,12 @@
 
-#ifndef FASTLLM_XLMROBERTA_H
-#define FASTLLM_XLMROBERTA_H
+#ifndef WEAVEINFER_XLMROBERTA_H
+#define WEAVEINFER_XLMROBERTA_H
 
 #include "basellm.h"
 #include "bert.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class XlmRobertaModel : BertModel {
     public:
         XlmRobertaModel();
@@ -42,4 +42,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_XLMROBERTA_H
+#endif //WEAVEINFER_XLMROBERTA_H

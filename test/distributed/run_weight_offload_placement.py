@@ -13,8 +13,8 @@ import uuid
 from run_process_tp import ROOT, capture, case_process, parse_report, save_report, wait_case
 from run_qwen3_shards import fixture, reference
 from run_qwen3_device_weights import fp16_reference
-from fastllm_pytools.util import make_normal_parser
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.util import make_normal_parser
+from weaveinfer.weight_offload import worker_environment
 
 
 def verify_reads(log):
@@ -70,7 +70,7 @@ def main():
             options = ['--enable-cpu-weight-offload', *flags] if flags else []
             cli = make_normal_parser('test').parse_args([str(model), '--tp-backend', 'process', *options])
             env = worker_environment(cli)
-            env['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
+            env['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
             command = [str(build / 'weaveinfer_tp_model_check'), '--worker', str(build / 'weaveinfer_tp_worker'),
                        '--devices', args.devices, '--model', str(model), '--output', str(directory / 'data')]
             row['command'] = shlex.join(command)

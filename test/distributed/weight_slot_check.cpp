@@ -58,7 +58,7 @@ void Run(const std::string &config) {
     Check(cublasSetStream(blas, stream));
 
     std::vector<std::string> names;
-    std::vector<fastllm::OffloadParameter> params;
+    std::vector<weaveinfer::OffloadParameter> params;
     for (int layer = 0; layer < 8; ++layer) {
         names.push_back("model.layers." + std::to_string(layer) + ".mlp.gateup_proj.weight");
         params.push_back({names.back(), Bytes, "f16/196608/8192"});
@@ -70,7 +70,7 @@ void Run(const std::string &config) {
 
     std::vector<Pinned> snapshots;
     snapshots.reserve(Passes);
-    fastllm::WeightOffload store(config, params, names, 0, stream);
+    weaveinfer::WeightOffload store(config, params, names, 0, stream);
     for (int layer = 0; layer < 8; ++layer) {
         auto *base = static_cast<uint16_t *>(store.Host(names[layer]));
         bool selected = layer == 3 || layer == 7;
@@ -125,7 +125,7 @@ void Run(const std::string &config) {
 
 int main() {
     try {
-        const char *config = std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD");
+        const char *config = std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD");
         if (!config)
             throw std::runtime_error("missing offload configuration");
         Run(config);

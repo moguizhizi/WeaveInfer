@@ -42,7 +42,7 @@ typedef struct __tile_config {
 #define XFEATURE_XTILEDATA      18
 #include <sys/syscall.h>
 
-namespace fastllm {
+namespace weaveinfer {
     extern CPUInstructInfo cpuInstructInfo;
     extern void AddBiasAVX512(float *outputData, float *biasData, int n, int k, int st, int end);
 

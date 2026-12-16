@@ -1,7 +1,7 @@
 #include "baseblock.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     /*
     output += Linear(input, weight, bias)
     */

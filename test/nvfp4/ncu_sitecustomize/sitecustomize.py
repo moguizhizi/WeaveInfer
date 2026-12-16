@@ -20,7 +20,7 @@ def _load_cudart():
 
 
 def _install():
-    pid_dir = os.environ.get("FASTLLM_NCU_TARGET_PID_DIR")
+    pid_dir = os.environ.get("WEAVEINFER_NCU_TARGET_PID_DIR")
     if not pid_dir:
         return
 

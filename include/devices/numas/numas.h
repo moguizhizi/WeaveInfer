@@ -2,7 +2,7 @@
 #include "numaif.h"
 #include "fastllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     struct MachineNumaInfo {
         int numaCnt = 1;
         int threads = -1;

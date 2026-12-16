@@ -37,7 +37,7 @@ def write_sse(handler, payload):
 
 
 def make_handler(model):
-    from ftllm import llm
+    from weaveinfer import llm
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -65,7 +65,7 @@ def make_handler(model):
                 return
             try:
                 trace_cpu = os.environ.get(
-                    "FASTLLM_HTTP_CPU_TRACE", "").lower() in ("1", "true", "on")
+                    "WEAVEINFER_HTTP_CPU_TRACE", "").lower() in ("1", "true", "on")
                 request_begin_ns = time.perf_counter_ns() if trace_cpu else 0
                 launch_us = 0
                 can_fetch_us = 0
@@ -89,7 +89,7 @@ def make_handler(model):
                 # min_length与max_length相同，从logits中屏蔽EOS，保证双方都
                 # 严格生成指定数量的Token。
                 stage_begin_ns = time.perf_counter_ns() if trace_cpu else 0
-                handle = llm.fastllm_lib.launch_response_llm_model(
+                handle = llm.weaveinfer_lib.launch_response_llm_model(
                     model.model, len(input_tokens), token_buffer,
                     ctypes.c_int(output_tokens), ctypes.c_int(output_tokens),
                     ctypes.c_bool(False), ctypes.c_float(1.0), ctypes.c_int(1),
@@ -121,7 +121,7 @@ def make_handler(model):
                 statistics = {}
                 while True:
                     stage_begin_ns = time.perf_counter_ns() if trace_cpu else 0
-                    can_fetch = llm.fastllm_lib.can_fetch_response_llm_model(
+                    can_fetch = llm.weaveinfer_lib.can_fetch_response_llm_model(
                         model.model, handle)
                     if trace_cpu:
                         can_fetch_us += (time.perf_counter_ns() - stage_begin_ns) // 1000
@@ -139,7 +139,7 @@ def make_handler(model):
                     if trace_cpu:
                         statistics_us += (time.perf_counter_ns() - stage_begin_ns) // 1000
                     stage_begin_ns = time.perf_counter_ns() if trace_cpu else 0
-                    token = llm.fastllm_lib.fetch_response_llm_model(
+                    token = llm.weaveinfer_lib.fetch_response_llm_model(
                         model.model, handle)
                     if trace_cpu:
                         fetch_us += (time.perf_counter_ns() - stage_begin_ns) // 1000
@@ -203,7 +203,7 @@ def make_handler(model):
 
 def main():
     args = parse_args()
-    from ftllm import llm
+    from weaveinfer import llm
 
     llm.set_device_map(args.device)
     llm.set_device_map(args.device, True)

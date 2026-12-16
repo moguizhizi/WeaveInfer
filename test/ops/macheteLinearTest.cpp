@@ -48,21 +48,21 @@ int main(int argc, char **argv) {
             (bits == 8 && quantMode == "min")) {
             throw std::runtime_error("invalid test arguments");
         }
-        setenv("FASTLLM_LINEAR_BACKEND", backend.c_str(), 1);
-        setenv("FASTLLM_LINEAR_BACKEND_TRACE", "1", 1);
-        fastllm::SetDeviceMap({{"cuda:" + std::to_string(device), 1}});
+        setenv("WEAVEINFER_LINEAR_BACKEND", backend.c_str(), 1);
+        setenv("WEAVEINFER_LINEAR_BACKEND_TRACE", "1", 1);
+        weaveinfer::SetDeviceMap({{"cuda:" + std::to_string(device), 1}});
         FastllmCudaSetDevice(device);
-        using fastllm::Data;
-        using fastllm::DataType;
-        using fastllm::DataDevice;
+        using weaveinfer::Data;
+        using weaveinfer::DataType;
+        using weaveinfer::DataDevice;
         auto dtype = atype == "fp16" ? DataType::FLOAT16 : DataType::BFLOAT16;
         std::vector<float> values(size_t(m) * k), biases(n);
         for (size_t i = 0; i < values.size(); i++) values[i] = (int(Value(i) % 201) - 100) * 0.001f;
         for (int i = 0; i < n; i++) biases[i] = (int(Value(i + 123) % 21) - 10) * 0.001f;
         Data input(dtype, {m, k}, values);
-        fastllm::ToDataTypeForceCPU(input, DataType::FLOAT32);
+        weaveinfer::ToDataTypeForceCPU(input, DataType::FLOAT32);
         values.assign(reinterpret_cast<float*>(input.cpuData), reinterpret_cast<float*>(input.cpuData) + values.size());
-        fastllm::ToDataTypeForceCPU(input, dtype);
+        weaveinfer::ToDataTypeForceCPU(input, dtype);
         Data weight(bits == 8 ? DataType::INT8 : DataType::INT4_GROUP, {n, k});
         weight.name = "machete_compare.weight";
         weight.groupCnt = groupSize;
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
         }
         input.ToDevice(DataDevice::CUDA, {device});
         weight.ToDevice(DataDevice::CUDA, {device});
-        fastllm::Linear(input, weight, bias, output);
+        weaveinfer::Linear(input, weight, bias, output);
         Check(cudaDeviceSynchronize());
         if (backend == "machete") {
             // 正式Data生命周期：深拷贝、释放源GPU缓存、迁移回CPU再迁回GPU。
@@ -118,14 +118,14 @@ int main(int argc, char **argv) {
             weight.CopyFrom(replacement);
             weight.ToDevice(DataDevice::CPU);
             weight.ToDevice(DataDevice::CUDA, {device});
-            fastllm::Linear(input, weight, bias, output);
+            weaveinfer::Linear(input, weight, bias, output);
             Check(cudaDeviceSynchronize());
         }
-        setenv("FASTLLM_LINEAR_BACKEND_TRACE", "0", 1);
+        setenv("WEAVEINFER_LINEAR_BACKEND_TRACE", "0", 1);
         Data actual;
         actual.CopyFrom(output);
         actual.ToDevice(DataDevice::CPU);
-        fastllm::ToDataTypeForceCPU(actual, DataType::FLOAT32);
+        weaveinfer::ToDataTypeForceCPU(actual, DataType::FLOAT32);
         double maximum = 0, mean = 0;
         size_t failed = 0;
         const float *got = reinterpret_cast<float*>(actual.cpuData);
@@ -138,13 +138,13 @@ int main(int argc, char **argv) {
         mean /= reference.size();
         const double firstMaximum = maximum, firstMean = mean;
         const size_t firstFailed = failed;
-        for (int i = 0; i < 5; i++) fastllm::Linear(input, weight, bias, output);
+        for (int i = 0; i < 5; i++) weaveinfer::Linear(input, weight, bias, output);
         Check(cudaDeviceSynchronize());
         void *captured = nullptr;
         void *executable = nullptr;
         if (graph) {
             if (!FastllmCudaGraphBeginCapture()) throw std::runtime_error(FastllmCudaGraphLastError());
-            fastllm::Linear(input, weight, bias, output);
+            weaveinfer::Linear(input, weight, bias, output);
             if (!FastllmCudaGraphEndCapture(&captured) ||
                 !FastllmCudaGraphInstantiate(captured, &executable) ||
                 !FastllmCudaGraphLaunch(executable)) throw std::runtime_error(FastllmCudaGraphLastError());
@@ -159,7 +159,7 @@ int main(int argc, char **argv) {
             for (int i = 0; i < iterations; i++) {
                 if (graph) {
                     if (!FastllmCudaGraphLaunch(executable)) throw std::runtime_error(FastllmCudaGraphLastError());
-                } else fastllm::Linear(input, weight, bias, output);
+                } else weaveinfer::Linear(input, weight, bias, output);
             }
             Check(cudaEventRecord(stop, cudaStreamPerThread));
             Check(cudaEventSynchronize(stop));
@@ -172,7 +172,7 @@ int main(int argc, char **argv) {
         // 再检查计时后的输出，Graph replay也必须产出正确结果。
         actual.CopyFrom(output);
         actual.ToDevice(DataDevice::CPU);
-        fastllm::ToDataTypeForceCPU(actual, DataType::FLOAT32);
+        weaveinfer::ToDataTypeForceCPU(actual, DataType::FLOAT32);
         got = reinterpret_cast<float*>(actual.cpuData);
         maximum = 0; mean = 0; failed = 0;
         for (size_t i = 0; i < reference.size(); i++) {
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
         std::cout << std::setprecision(12) << "MACHETE_RESULT {\"backend\":\"" << backend
                   << "\",\"gpu\":\"" << prop.name << "\",\"cuda_runtime\":" << runtimeVersion
                   << ",\"cuda_toolkit\":" << CUDART_VERSION
-#ifdef FASTLLM_ENABLE_MACHETE
+#ifdef WEAVEINFER_ENABLE_MACHETE
                   << ",\"machete_build_arch\":\"sm_90a\""
 #else
                   << ",\"machete_build_arch\":\"not_built\""

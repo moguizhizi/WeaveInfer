@@ -12,7 +12,7 @@
 #include "devices/cpu/alivethreadpool.h"
 #include "json11.hpp"
 
-namespace fastllm {
+namespace weaveinfer {
     extern AliveThreadPool *GetAlivePool();
 
     enum ComputeTaskType {
@@ -137,7 +137,7 @@ namespace fastllm {
         this->Wait();
     }
 
-    void TfaccClient::RegisterFastllmData(fastllm::Data *data, const std::string &weightType) {
+    void TfaccClient::RegisterFastllmData(weaveinfer::Data *data, const std::string &weightType) {
         if (data->name == "" || this->registerDataNames.find(data->name) != this->registerDataNames.end()) {
             return;
         }
@@ -220,7 +220,7 @@ namespace fastllm {
     }
 
     void TfaccClient::RunTfaccLinearU(int n, int m, int k, int group, int groupCnt, 
-                                     fastllm::Data *weight, fastllm::Data *bias,
+                                     weaveinfer::Data *weight, weaveinfer::Data *bias,
                                      std::vector <LowBitConfig> *inputConfigs,
                                      uint8_t *uinput, float *output, 
                                      LinearExType exType, 
@@ -292,7 +292,7 @@ namespace fastllm {
         }
     }
 
-    void TfaccClient::RunTfaccLinearF(int n, int m, int k, fastllm::Data *weight, fastllm::Data *bias,
+    void TfaccClient::RunTfaccLinearF(int n, int m, int k, weaveinfer::Data *weight, weaveinfer::Data *bias,
                                     float *input, float *output, LinearExType exType, DataType dataType) {
         std::string linearType = "linear";
         if (exType == LinearExType::ExSwiglu) {
@@ -348,7 +348,7 @@ namespace fastllm {
     }
 
     void TfaccClient::RunTfaccMOEU(int n, int m, int k, int group, int groupCnt,
-                        std::vector <fastllm::Data*> weights, std::vector <float> factors,
+                        std::vector <weaveinfer::Data*> weights, std::vector <float> factors,
                         std::vector <LowBitConfig> *inputConfigs,
                         uint8_t *uinput, float *output, 
                         DataType outputType) {

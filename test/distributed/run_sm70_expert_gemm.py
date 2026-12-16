@@ -20,7 +20,7 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_full import request
 from probe_qwen_moe_block_batches import load_blocks
 from probe_qwen_moe_prefill_batches import file_hash, prefill
-from fastllm_pytools.moe_batch_invariant import BACKEND
+from weaveinfer.moe_batch_invariant import BACKEND
 
 
 def metrics(actual, expected, *, bitwise=False, atol=0.05, rtol=0.01):

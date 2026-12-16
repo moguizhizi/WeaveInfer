@@ -21,7 +21,7 @@
 
 进程 worker 需要 Linux CUDA 和构建选项 `BUILD_PROCESS_TP`。单卡稠密 Qwen3 可显式选择 `--tp-backend thread`，或在默认后端指定 `--max_batch` 大于 1 走线程合批。两个后端在各自整理好的推理参数名上应用筛选。选中的模块可以包含融合后的 QKV 或 Gate/Up 权重。只有卸载层或专家实际运行时才产生计算路径证据。
 
-服务器用例覆盖 [命令行](../../test/distributed/run_weight_offload_cli.py)、[初始化放置](../../test/distributed/run_weight_offload_placement.py)、[单卡、TP、EP 的 Eager 推理](../../test/distributed/run_weight_offload.py)、[DP 和 DP×TP 的独立副本](../../test/distributed/run_weight_offload_dp.py)、[P/D 启动配置隔离](../../test/distributed/run_weight_offload_pd.py) 和 [单卡批内权重复用](../../test/distributed/run_weight_offload_batch.py)。进程后端用例的 `--build` 指向服务器已编译的原生程序。批内复用用例的 `--model` 指向本地稠密 Qwen3 checkpoint，并使用已构建的线程推理库。打开 `FASTLLM_WEIGHT_OFFLOAD_TRACE=1` 可记录每个 rank 的参数、地址和字节数，以及分页的路由、补读和换入。各项验收状态见[项目主表](../../project/TODO.md#load-01)。
+服务器用例覆盖 [命令行](../../test/distributed/run_weight_offload_cli.py)、[初始化放置](../../test/distributed/run_weight_offload_placement.py)、[单卡、TP、EP 的 Eager 推理](../../test/distributed/run_weight_offload.py)、[DP 和 DP×TP 的独立副本](../../test/distributed/run_weight_offload_dp.py)、[P/D 启动配置隔离](../../test/distributed/run_weight_offload_pd.py) 和 [单卡批内权重复用](../../test/distributed/run_weight_offload_batch.py)。进程后端用例的 `--build` 指向服务器已编译的原生程序。批内复用用例的 `--model` 指向本地稠密 Qwen3 checkpoint，并使用已构建的线程推理库。打开 `WEAVEINFER_WEIGHT_OFFLOAD_TRACE=1` 可记录每个 rank 的参数、地址和字节数，以及分页的路由、补读和换入。各项验收状态见[项目主表](../../project/TODO.md#load-01)。
 
 | 编号 | 功能 | 适用场景 |
 | --- | --- | --- |

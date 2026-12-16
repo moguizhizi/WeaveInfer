@@ -1,7 +1,7 @@
 /* Apache-2.0: adapted from vLLM nvfp4_scaled_mm_sm120_kernels.cu. */
 #include "fastllm-cuda.cuh"
 
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -17,7 +17,7 @@ namespace {
 using namespace cute;
 
 bool TraceEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_TRACE");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_TRACE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
@@ -140,14 +140,14 @@ bool Dispatch(const uint8_t *a, const uint8_t *b, const uint8_t *scaleA,
 bool FastllmCudaNvfp4CutlassGemmSm120(
         const uint8_t *a, const uint8_t *b, const uint8_t *scaleA,
         const uint8_t *scaleB, const float *alpha, void *d,
-        fastllm::DataType outputType, int m, int n, int k, void *streamPtr) {
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+        weaveinfer::DataType outputType, int m, int n, int k, void *streamPtr) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
     if (a == nullptr || b == nullptr || scaleA == nullptr || scaleB == nullptr ||
         alpha == nullptr || d == nullptr || m <= 0 || n % 32 != 0 || k % 32 != 0) return false;
     cudaStream_t stream = streamPtr == nullptr ? 0 : static_cast<cudaStream_t>(streamPtr);
-    if (outputType == fastllm::DataType::FLOAT16)
+    if (outputType == weaveinfer::DataType::FLOAT16)
         return Dispatch(a, b, scaleA, scaleB, alpha, static_cast<cutlass::half_t *>(d), m, n, k, stream);
-    if (outputType == fastllm::DataType::BFLOAT16)
+    if (outputType == weaveinfer::DataType::BFLOAT16)
         return Dispatch(a, b, scaleA, scaleB, alpha, static_cast<cutlass::bfloat16_t *>(d), m, n, k, stream);
 #else
     (void)a; (void)b; (void)scaleA; (void)scaleB; (void)alpha; (void)d;

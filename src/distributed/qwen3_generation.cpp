@@ -9,7 +9,7 @@
 #include <random>
 #include <stdexcept>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace {
 /** 检查采样参数；不修改进程组或随机数状态。 */
@@ -141,4 +141,4 @@ Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint3
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

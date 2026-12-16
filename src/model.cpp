@@ -53,7 +53,7 @@
 #include "glm4_moe.h"
 #include "gpt_oss.h"
 
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #ifdef USE_TFACC
 #include "fastllm-tfacc.h"
@@ -63,9 +63,9 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 #if defined(USE_NUMAS)
-    void RegisterNumas(fastllm::Data *data, std::string weightType);
+    void RegisterNumas(weaveinfer::Data *data, std::string weightType);
 #endif
 
     std::string ReadAllFile(const std::string &fileName) {
@@ -323,10 +323,10 @@ namespace fastllm {
 
     static bool IsThreadTensorParallelLoadEnabled() {
         const char *envNames[] = {
-            "FASTLLM_TP",
-            "FASTLLM_QWEN3_MOE_TP",
-            "FASTLLM_QWEN3_THREAD_TP",
-            "FASTLLM_STEP3P5_TP"
+            "WEAVEINFER_TP",
+            "WEAVEINFER_QWEN3_MOE_TP",
+            "WEAVEINFER_QWEN3_THREAD_TP",
+            "WEAVEINFER_STEP3P5_TP"
         };
         for (auto envName : envNames) {
             const char *env = std::getenv(envName);
@@ -610,7 +610,7 @@ namespace fastllm {
             totalBytes += data.GetBytes();
         }
 
-        if (std::getenv("FASTLLM_PROFILE_NUMAS_MOE") != nullptr) {
+        if (std::getenv("WEAVEINFER_PROFILE_NUMAS_MOE") != nullptr) {
             printf("[fastllm-profile-numas-moe] warmup_scan special=%zu moe_special=%d numa_selected=%d found=%d already_registered=%d pending=%zu\n",
                    this->specialWeights.size(), moeSpecialCount, numaSelectedCount,
                    foundWeightCount, alreadyRegisteredCount, pending.size());
@@ -658,7 +658,7 @@ namespace fastllm {
     }
 
     bool basellm::ShouldRegisterSpecialWeightForDeviceTypes(const std::string &weightName, const std::vector<std::string> &deviceTypes) const {
-        if (!GetFastllmEnv().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
+        if (!GetWeaveInferEnv().activateNuma || this->specialWeights.find(weightName) == this->specialWeights.end()) {
             return false;
         }
         std::string selectedDevice = GetSpecialWeightSelectedDevice(this, weightName);
@@ -721,7 +721,7 @@ namespace fastllm {
         this->weight.SaveLowBitModel(fileName, 0);
     }
 
-    fastllm::basellm *CreateModelWithType(const std::string &modelType) {
+    weaveinfer::basellm *CreateModelWithType(const std::string &modelType) {
         basellm *model = nullptr;
         if (modelType == "chatglm") {
             model = (basellm*)(new ChatGLMModel());
@@ -827,7 +827,7 @@ namespace fastllm {
         BertModel *model = new BertModel();
         model->weight.tokenizer.type = Tokenizer::BERT;
         model->LoadFromFile(fileName);
-        return std::unique_ptr<fastllm::BertModel> (model);
+        return std::unique_ptr<weaveinfer::BertModel> (model);
     }
 
     bool IsGGUFFile(const std::string &fileName) {
@@ -842,7 +842,7 @@ namespace fastllm {
 
     std::unique_ptr<basellm> CreateEmptyLLMModel(const std::string &modelType) {
         basellm *model = CreateModelWithType(modelType);
-        return std::unique_ptr<fastllm::basellm> (model);
+        return std::unique_ptr<weaveinfer::basellm> (model);
     }
 
     template <typename T>
@@ -1442,7 +1442,7 @@ namespace fastllm {
             if (type == DataType::FLOAT32) {
                 float *temp = new float[len];
                 memcpy(temp, this->buffer, len * sizeof(float));
-                fastllm::Transpose((float*)this->buffer, temp, n, m, n, m);
+                weaveinfer::Transpose((float*)this->buffer, temp, n, m, n, m);
                 delete[] temp;
             } else if (type == DataType::FLOAT16 || type == DataType::BFLOAT16) {
                 uint16_t *temp = new uint16_t[len];
@@ -2264,7 +2264,7 @@ namespace fastllm {
 
     static uint64_t DiskEmbeddingMinBytes() {
         static uint64_t bytes = []() {
-            const char *env = std::getenv("FASTLLM_DISK_EMBEDDING_MIN_MB");
+            const char *env = std::getenv("WEAVEINFER_DISK_EMBEDDING_MIN_MB");
             unsigned long long mb = env == nullptr ? 64ULL : std::strtoull(env, nullptr, 10);
             return mb * 1024ULL * 1024ULL;
         }();
@@ -2866,7 +2866,7 @@ namespace fastllm {
     void DealLLMTokenizerFromHFToModel(const std::string &path, basellm *model) {
         std::string error;
         std::string tokenizerConfigFile = path + "tokenizer_config.json";
-        if (!fastllm::FileExists(tokenizerConfigFile)) {
+        if (!weaveinfer::FileExists(tokenizerConfigFile)) {
             return;
         }
         auto tokenizerConfig = json11::Json::parse(ReadAllFile(tokenizerConfigFile), error);
@@ -2895,10 +2895,10 @@ namespace fastllm {
             || tokenizerClass == "GemmaTokenizer" || tokenizerClass == "GemmaTokenizerFast") {
             // PreTrainedTokenizerFast
             std::string tokenizerFile = path + "tokenizer.json";
-            if (!fastllm::FileExists(tokenizerFile)) {
+            if (!weaveinfer::FileExists(tokenizerFile)) {
 #ifdef USE_SENTENCEPIECE
                 tokenizerFile = path + "tokenizer.model";
-                if (fastllm::FileExists(tokenizerFile)) {
+                if (weaveinfer::FileExists(tokenizerFile)) {
                     std::string&& tokenizerProto = ReadAllFile(tokenizerFile);
                     model->weight.tokenizer.spProcessor = std::make_unique<sentencepiece::SentencePieceProcessor>();
                     model->weight.tokenizer.spProcessor->LoadFromSerializedProto(tokenizerProto);
@@ -3002,7 +3002,7 @@ namespace fastllm {
         auto config = json11::Json::parse(ReadAllFile(configFile), error);
         basellm *model = CreateModelWithType(config["model_type"].string_value());
         LoadLLMTokenizerFromHFToModel(path, model);
-        return std::unique_ptr<fastllm::basellm> (model);
+        return std::unique_ptr<weaveinfer::basellm> (model);
     }
 
     // 将config中的内容递归地加入model->dict中
@@ -3762,10 +3762,10 @@ namespace fastllm {
         printf("\n");
         fflush(stdout);
 
-        return std::unique_ptr<fastllm::basellm> (model);
+        return std::unique_ptr<weaveinfer::basellm> (model);
     }
 
-    std::unique_ptr<fastllm::basellm> CreateLLMModelFromFile(const std::string &fileName) {
+    std::unique_ptr<weaveinfer::basellm> CreateLLMModelFromFile(const std::string &fileName) {
         std::string modelType = GetModelTypeFromFile(fileName);
         basellm *model = CreateModelWithType(modelType);
         if(modelType == "bert"){
@@ -3775,7 +3775,7 @@ namespace fastllm {
         }else{
             model->LoadFromFile(fileName);
         }
-        return std::unique_ptr<fastllm::basellm> (model);
+        return std::unique_ptr<weaveinfer::basellm> (model);
     }
 
     // 从hf文件夹读取，仅支持safetensor格式的模型
@@ -3819,7 +3819,7 @@ namespace fastllm {
         }
 
         std::string dsparkPath;
-        const char *dsparkPathEnv = std::getenv("FASTLLM_DSPARK_MODEL_PATH");
+        const char *dsparkPathEnv = std::getenv("WEAVEINFER_DSPARK_MODEL_PATH");
         if (dsparkPathEnv != nullptr && dsparkPathEnv[0] != '\0') {
             dsparkPath = dsparkPathEnv;
             if (dsparkPath.back() != '/' && dsparkPath.back() != '\\') {
@@ -4969,7 +4969,7 @@ namespace fastllm {
 
         delete loraTensors;
 
-        return std::unique_ptr<fastllm::basellm> (model);
+        return std::unique_ptr<weaveinfer::basellm> (model);
     }
 
     // 从hf文件夹读取，仅支持safetensor格式的模型，然后导出成safetensor格式

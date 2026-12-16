@@ -2,8 +2,8 @@
 // Step-3.5 text model support.
 //
 
-#ifndef FASTLLM_STEP3P5_H
-#define FASTLLM_STEP3P5_H
+#ifndef WEAVEINFER_STEP3P5_H
+#define WEAVEINFER_STEP3P5_H
 
 #include "basellm.h"
 #include "utils/persistent_worker_group.h"
@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
     void Step3p5MakeGateUpWeight(Data &dst, const Data &gate, const Data &up,
                                  const std::string &name);
 

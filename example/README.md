@@ -32,7 +32,7 @@ Win32Demo，是windows平台上运行FastLLM程序的一个Visual Studio工程�
 请尽量编译Release版本，速度快！
 
 除此之外提供了fastllm的.vcproj文件，带GPU支持，本项目最低可在Visual Studio 2015 Update 3 下编译通过。
-（但是**编译pyfastllm至少需要 MSVC 2017**）
+（但是**编译pyweaveinfer至少需要 MSVC 2017**）
 
 ### 编译
 

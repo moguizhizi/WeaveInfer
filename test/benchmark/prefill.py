@@ -12,7 +12,7 @@ import requests
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PYTOOLS_DIR = REPO_ROOT / "tools" / "fastllm_pytools"
+PYTOOLS_DIR = REPO_ROOT / "tools" / "weaveinfer"
 
 
 def sanitize_sys_path():
@@ -26,8 +26,8 @@ def sanitize_sys_path():
         sys.path.insert(0, repo_root)
 
 
-def bootstrap_local_ftllm():
-    if "ftllm" in sys.modules:
+def bootstrap_local_weaveinfer():
+    if "weaveinfer" in sys.modules:
         return
 
     local_runtime_libs = [
@@ -42,15 +42,15 @@ def bootstrap_local_ftllm():
 
     init_file = PYTOOLS_DIR / "__init__.py"
     spec = importlib.util.spec_from_file_location(
-        "ftllm",
+        "weaveinfer",
         init_file,
         submodule_search_locations=[str(PYTOOLS_DIR)],
     )
     if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load local ftllm package from {init_file}")
+        raise ImportError(f"Cannot load local weaveinfer package from {init_file}")
 
     module = importlib.util.module_from_spec(spec)
-    sys.modules["ftllm"] = module
+    sys.modules["weaveinfer"] = module
     spec.loader.exec_module(module)
 
 
@@ -58,8 +58,8 @@ sanitize_sys_path()
 
 
 def build_parser():
-    bootstrap_local_ftllm()
-    from ftllm.util import add_server_args, make_normal_parser
+    bootstrap_local_weaveinfer()
+    from weaveinfer.util import add_server_args, make_normal_parser
 
     parser = make_normal_parser("FastLLM Prefill benchmark")
     add_server_args(parser)
@@ -138,10 +138,10 @@ def build_parser():
 
 def server_entry(args, error_queue):
     try:
-        bootstrap_local_ftllm()
-        from ftllm.server import fastllm_server
+        bootstrap_local_weaveinfer()
+        from weaveinfer.server import weaveinfer_server
 
-        fastllm_server(args)
+        weaveinfer_server(args)
     except BaseException:
         error_queue.put(traceback.format_exc())
         raise

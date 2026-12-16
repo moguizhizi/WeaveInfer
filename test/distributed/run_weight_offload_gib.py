@@ -20,7 +20,7 @@ from run_weight_offload import ENABLE, args_for
 from run_weight_offload_capacity import (
     MIB, REQUEST, SEED, TARGET, check_pool, cuda_call, invoke, model_config, pressure, rank_records,
     rank_sizes, require, run_family)
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.weight_offload import worker_environment
 from tp_process_utils import isolated_process
 
 GIB = 1 << 30
@@ -106,9 +106,9 @@ def slot_case(folder, row, cuda, build, step, tight, overheads):
     flags = [ENABLE, '--offload-group-size', '4', '--offload-num-in-group', '1',
              '--offload-prefetch-step', str(step)]
     env = worker_environment(args_for(folder, flags, folder, [0]))
-    env['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
+    env['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
     row.update(flags=flags, environment={k: env.get(k) for k in (
-        'FASTLLM_WORKER_WEIGHT_OFFLOAD', 'FASTLLM_WEIGHT_OFFLOAD_TRACE', 'CUDA_VISIBLE_DEVICES',
+        'WEAVEINFER_WORKER_WEIGHT_OFFLOAD', 'WEAVEINFER_WEIGHT_OFFLOAD_TRACE', 'CUDA_VISIBLE_DEVICES',
         'CUDA_MODULE_LOADING')}, step=step, constrained=tight, slot_bytes=SLOT, weight_bytes=SLOT,
         target_free_bytes=FREE if tight else None, layout=[196608, 8192], dtype='FP16', forward_rounds=2)
     require(not tight or step in overheads, 'missing idle calibration')
@@ -185,7 +185,7 @@ def main():
     try:
         cache = (build / 'CMakeCache.txt').read_text()
         metadata['arch'] = re.search(r'^CUDA_ARCH:[^=]+=(.+)$', cache, re.M)[1]
-        os.environ.pop('FASTLLM_WEIGHT_OFFLOAD_REFERENCE_DIR', None)
+        os.environ.pop('WEAVEINFER_WEIGHT_OFFLOAD_REFERENCE_DIR', None)
         if 'cli' in families:
             for key, value in INVALID.items():
                 run_extra(output, rows, metadata, 'reject_' + key, 'TP CLI', reject_option, build, value)

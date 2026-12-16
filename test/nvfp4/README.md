@@ -19,13 +19,13 @@
 动态激活量化与 vLLM 保持一致：CUDA 12.8 使用 PACK8/128-bit load，CUDA
 12.9+ 使用 PACK16/256-bit load；两条路径均由编译器版本自动选择，无需手动宏。
 
-- `FASTLLM_CUDA_NVFP4_W4A4=0`：关闭 dense W4A4。
-- `FASTLLM_CUDA_NVFP4_W4A4_STRICT=1`：dense W4A4必须命中CUTLASS；预重排或
+- `WEAVEINFER_CUDA_NVFP4_W4A4=0`：关闭 dense W4A4。
+- `WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1`：dense W4A4必须命中CUTLASS；预重排或
   首次GEMM验证失败时直接报错，禁止Legacy/Marlin fallback。
-- `FASTLLM_CUDA_NVFP4_SWIGLU_QUANT=0`：关闭 Dense SwiGLU+FP4 量化融合。
-- `FASTLLM_CUDA_NVFP4_TRACE=1`：在 log 中打印命中或回退原因；该模式会
+- `WEAVEINFER_CUDA_NVFP4_SWIGLU_QUANT=0`：关闭 Dense SwiGLU+FP4 量化融合。
+- `WEAVEINFER_CUDA_NVFP4_TRACE=1`：在 log 中打印命中或回退原因；该模式会
   插入CUDA流同步，只用于功能诊断，不用于正式性能测试。
-- `FASTLLM_CUDA_MOE_NVFP4_W4A4=0`：关闭 grouped MoE W4A4。
+- `WEAVEINFER_CUDA_MOE_NVFP4_W4A4=0`：关闭 grouped MoE W4A4。
 - MoE grouped W4A4后端选择不使用batch/M门槛；首次选择后固定为CUTLASS
   或Legacy，正式推理期间不再切换；
   decode的batch=1仍保留专用路径，batch>1默认优先使用原生grouped W4A4。
@@ -183,7 +183,7 @@ Prefill吞吐为总Prompt Token数除以批次开始至最后一个首Token到�
 Cache；Cold的warmup及5轮正式测试使用开头不同的Prompt，避免命中已有缓存，
 Cache Hit则重复使用相同Prompt。每个Case默认测5轮并逐项取中位数。vLLM的Eager
 模式增加`--enforce-eager`，Best模式使用其默认CUDA Graph策略；FastLLM的Eager
-模式设置`FASTLLM_CUDA_GRAPH=0`，Best模式设置`FASTLLM_CUDA_GRAPH=1`。结果写入
+模式设置`WEAVEINFER_CUDA_GRAPH=0`，Best模式设置`WEAVEINFER_CUDA_GRAPH=1`。结果写入
 `model-performance-results/model-performance-compare.{md,csv,json}`，包含TTFT、
 TPOT、ITL、E2EL、Prefill/Output吞吐和FastLLM/vLLM比值：
 

@@ -2,15 +2,15 @@
 // Created for Gemma4 support in fastllm
 //
 
-#ifndef FASTLLM_GEMMA4_H
-#define FASTLLM_GEMMA4_H
+#ifndef WEAVEINFER_GEMMA4_H
+#define WEAVEINFER_GEMMA4_H
 
 #include "basellm.h"
 #include "cmath"
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Gemma4Model: public basellm {
     public:
     Gemma4Model ();
@@ -148,4 +148,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_GEMMA4_H
+#endif //WEAVEINFER_GEMMA4_H

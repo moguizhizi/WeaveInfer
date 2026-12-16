@@ -206,16 +206,16 @@ def test_codex_cli(base_url: str, model: str, api_key: str) -> bool:
         print("    △ 未找到 codex 命令，跳过 Codex CLI 测试")
         return True
     has_gpp = shutil.which("g++") is not None
-    expected_text = "FASTLLM_COMPILE_OK" if has_gpp else "FASTLLM_TOOL_LOOP_OK"
+    expected_text = "WEAVEINFER_COMPILE_OK" if has_gpp else "WEAVEINFER_TOOL_LOOP_OK"
     if has_gpp:
         prompt = (
-            "创建 main.cpp，内容为一个只打印 FASTLLM_COMPILE_OK 的 C++ 程序；"
+            "创建 main.cpp，内容为一个只打印 WEAVEINFER_COMPILE_OK 的 C++ 程序；"
             "用 g++ -std=c++17 main.cpp -o main 编译；运行 ./main 验证；"
             "最终只输出程序运行结果。"
         )
     else:
         prompt = (
-            "创建 result.txt，内容为 FASTLLM_TOOL_LOOP_OK；运行 cat result.txt 验证；"
+            "创建 result.txt，内容为 WEAVEINFER_TOOL_LOOP_OK；运行 cat result.txt 验证；"
             "最终只输出 cat 的结果。"
         )
 

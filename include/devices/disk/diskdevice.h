@@ -1,11 +1,11 @@
-#ifndef FASTLLM_DISKDEVICE_H
-#define FASTLLM_DISKDEVICE_H
+#ifndef WEAVEINFER_DISKDEVICE_H
+#define WEAVEINFER_DISKDEVICE_H
 
 #include "device.h"
 #include "devices/cpu/cpudevice.h"
 #include "devices/cpu/kimi_k3_ops.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class DiskDevice : BaseDevice {
     public:
         DiskDevice();

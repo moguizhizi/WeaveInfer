@@ -13,8 +13,8 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
-from fastllm_pytools.pd.http import rpc, dumps
-from fastllm_pytools.pd.protocol import Identity, Peer, new_id
+from weaveinfer.pd.http import rpc, dumps
+from weaveinfer.pd.protocol import Identity, Peer, new_id
 from report import run
 
 
@@ -162,10 +162,10 @@ def main():
     parser.add_argument("--prompt-token-ids", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    args.token = os.environ.get("FT_PD_TOKEN", "")
+    args.token = os.environ.get("WEAVEINFER_PD_TOKEN", "")
     args.ids = json.loads(args.prompt_token_ids.read_text())
     if not args.token or not isinstance(args.ids, list) or not args.ids or any(type(t) is not int or t < 0 for t in args.ids):
-        parser.error("FT_PD_TOKEN and a valid nonempty Token ID array are required")
+        parser.error("WEAVEINFER_PD_TOKEN and a valid nonempty Token ID array are required")
     args.output.mkdir(parents=True, exist_ok=True)
     cases = [(stage, lambda stage=stage: control_case(args, stage, stage)) for stage in
              ("old_boot", "expired", "announce_only", "source_ready", "target_ready", "transfer_ready")]

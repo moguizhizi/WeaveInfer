@@ -2,7 +2,7 @@
 #include "fastllm.h"
 #include "utils.h"
 
-namespace fastllm {
+namespace weaveinfer {
     static void ClearStaleReplicatedView(Data *output) {
         if (output == nullptr || !output->multiDeviceData || !output->IsTensorParallelReplicated()) {
             return;

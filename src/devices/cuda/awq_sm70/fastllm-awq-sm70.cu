@@ -26,7 +26,7 @@
 #include "src/turbomind/kernels/gemm/utils.h"
 #include "fastllm-cuda.cuh"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace awq_sm70 {
 
 namespace tm = turbomind::gemm;
@@ -59,7 +59,7 @@ std::set<std::tuple<int, int, int, int, int>> g_tunedShapes;
 
 int DenseTuneMaxM() {
     static int v = []() {
-        const char *raw = getenv("FASTLLM_SM70_AWQ_TUNE_MAX_M");
+        const char *raw = getenv("WEAVEINFER_SM70_AWQ_TUNE_MAX_M");
         return raw ? std::max(0, atoi(raw)) : 16;
     }();
     return v;
@@ -450,4 +450,4 @@ void Free(void *handlePtr) {
 }
 
 }  // namespace awq_sm70
-}  // namespace fastllm
+}  // namespace weaveinfer

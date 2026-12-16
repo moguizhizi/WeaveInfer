@@ -1,10 +1,10 @@
-#ifndef FASTLLM_BASEBLOCK_H
-#define FASTLLM_BASEBLOCK_H
+#ifndef WEAVEINFER_BASEBLOCK_H
+#define WEAVEINFER_BASEBLOCK_H
 
 #include "fastllm.h"
 #include "blocks/attentionexecutor.h"
 
-namespace fastllm {
+namespace weaveinfer {
     /*
     output += Linear(input, weight, bias)
     */
@@ -166,7 +166,7 @@ namespace fastllm {
      * 按诊断开关输出同一次正式采样的CUDA/CPU Top1与TopK。
      *
      * 本函数只读取已经完成EOS处理并参与正式采样的FLOAT32 logits，不发起
-     * 第二次模型请求，也不修改正式Token。未启用FASTLLM_SAMPLING_TOP1_TRACE
+     * 第二次模型请求，也不修改正式Token。未启用WEAVEINFER_SAMPLING_TOP1_TRACE
      * 时立即返回；启用后会把完整logits同步到CPU，因此只能用于正确性诊断。
      *
      * @param logits       正式采样使用的FLOAT32 logits，最后一维为词表。
@@ -178,4 +178,4 @@ namespace fastllm {
     );
 }
 
-#endif //FASTLLM_BASEBLOCK_H
+#endif //WEAVEINFER_BASEBLOCK_H

@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 TEST_ROOT = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TEST_ROOT, "..", ".."))
-FASTLLM_TOOLS_PATH = os.path.join(REPO_ROOT, "build", "tools")
+WEAVEINFER_TOOLS_PATH = os.path.join(REPO_ROOT, "build", "tools")
 
 
 @dataclass(frozen=True)

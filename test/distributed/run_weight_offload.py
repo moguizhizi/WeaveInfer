@@ -17,10 +17,10 @@ from run_qwen3_prefill import make_model
 from run_qwen3_shards import encode, reference, save_fixture
 from qwen_moe_reference import fixture as moe_fixture
 from generation_alignment import compare_generation_all
-from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession
-from fastllm_pytools.util import make_normal_parser
-from fastllm_pytools.weight_offload import configuration, worker_environment
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession
+from weaveinfer.util import make_normal_parser
+from weaveinfer.weight_offload import configuration, worker_environment
 
 ENABLE = '--enable-cpu-weight-offload'
 PAGE = '--enable-paged-experts'
@@ -63,7 +63,7 @@ def infer(build, model, directory, native_args, devices, prompts, moe, *, timeou
     session = QwenMoeProcessSession if moe else Qwen3ProcessSession
     binary = build / ('weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
     env = worker_environment(native_args)
-    env['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
+    env['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
     results = []
     with session(binary, build / 'weaveinfer_tp_worker', model, ','.join(map(str, devices)),
                  directory, environment=env, trace=True, timeout=timeout) as runtime:
@@ -283,7 +283,7 @@ def main():
                               (ids[2], [0], [0], [3]), (ids[3], [4], [4], [2]),
                               (ids[4], [], [], [])], proofs)
                 expected = int(label.endswith('restart'))
-                from fastllm_pytools.weight_offload import expert_cache_file
+                from weaveinfer.weight_offload import expert_cache_file
                 cache_path = Path(expert_cache_file(cfg, model, 'process-fp16-v1'))
                 if cache_path.read_bytes() != expected_expert_file(moe_config, moe_weights):
                     raise AssertionError('persistent expert bytes differ from the source checkpoint')

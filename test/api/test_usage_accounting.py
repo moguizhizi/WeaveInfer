@@ -14,12 +14,12 @@ TOOLS_DIR = os.path.abspath(
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
-from fastllm_pytools.openai_server.fastllm_completion import FastLLmCompletion
-from fastllm_pytools.openai_server.protocal.openai_protocol import (
+from weaveinfer.openai_server.weaveinfer_completion import WeaveInferCompletion
+from weaveinfer.openai_server.protocal.openai_protocol import (
     ChatCompletionRequest,
     ResponsesRequest,
 )
-from fastllm_pytools.openai_server.protocal.anthropic_protocol import (
+from weaveinfer.openai_server.protocal.anthropic_protocol import (
     AnthropicInputMessage,
     AnthropicMessageRequest,
 )
@@ -66,7 +66,7 @@ async def model_deltas():
 
 
 def make_completion():
-    completion = object.__new__(FastLLmCompletion)
+    completion = object.__new__(WeaveInferCompletion)
     completion.model = FakeModel()
     completion.model_name = "test-model"
     completion.conversation_handles = {}

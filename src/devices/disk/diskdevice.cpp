@@ -1,6 +1,6 @@
 #include "devices/disk/diskdevice.h"
 #include "blocks/baseblock.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 #include "utils.h"
 
 #include <algorithm>
@@ -29,7 +29,7 @@
 #include "devices/cuda/fastllm-cuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
 #ifdef USE_CUDA
     extern void DoCudaMergeMOEFromCPU(Data &input, Data &output, Data &index, Data &score,
                                       Data &w1, Data &w2, Data &w3,
@@ -100,15 +100,15 @@ namespace fastllm {
 
     static bool DiskMoeGpuPrefillEnabled() {
         static bool enabled = []() {
-            bool ret = ParseEnvFlag(std::getenv("FT_GPU_PREFILL"), true);
-            return ParseEnvFlag(std::getenv("FASTLLM_DISK_MOE_GPU_PREFILL"), ret);
+            bool ret = ParseEnvFlag(std::getenv("WEAVEINFER_GPU_PREFILL"), true);
+            return ParseEnvFlag(std::getenv("WEAVEINFER_DISK_MOE_GPU_PREFILL"), ret);
         }();
         return enabled;
     }
 
     static int DiskMoeGpuPrefillMinTokens() {
         static int minTokens = []() {
-            const char *env = std::getenv("FASTLLM_DISK_MOE_GPU_PREFILL_MIN_TOKENS");
+            const char *env = std::getenv("WEAVEINFER_DISK_MOE_GPU_PREFILL_MIN_TOKENS");
             int v = env == nullptr ? 32 : atoi(env);
             return std::max(1, v);
         }();
@@ -120,8 +120,8 @@ namespace fastllm {
 #ifndef O_DIRECT
             return false;
 #else
-            bool ret = ParseEnvFlag(std::getenv("FASTLLM_DISK_DIRECT_IO"), false);
-            return ParseEnvFlag(std::getenv("FASTLLM_DISK_NO_CACHE"), ret);
+            bool ret = ParseEnvFlag(std::getenv("WEAVEINFER_DISK_DIRECT_IO"), false);
+            return ParseEnvFlag(std::getenv("WEAVEINFER_DISK_NO_CACHE"), ret);
 #endif
         }();
         return enabled;
@@ -129,7 +129,7 @@ namespace fastllm {
 
     static int DiskMoeLoadThreads() {
         static int threads = []() {
-            const char *env = std::getenv("FASTLLM_DISK_MOE_LOAD_THREADS");
+            const char *env = std::getenv("WEAVEINFER_DISK_MOE_LOAD_THREADS");
             int v = env == nullptr ? (DiskDirectIoEnabled() ? 2 : 4) : atoi(env);
             return std::max(1, v);
         }();
@@ -547,7 +547,7 @@ namespace fastllm {
 
     static size_t DiskLinearChunkBytes() {
         static size_t bytes = []() {
-            const char *env = std::getenv("FASTLLM_DISK_LINEAR_CHUNK_MB");
+            const char *env = std::getenv("WEAVEINFER_DISK_LINEAR_CHUNK_MB");
             unsigned long long mb = env == nullptr ? 64ULL : std::strtoull(env, nullptr, 10);
             mb = std::max(1ULL, std::min(1024ULL, mb));
             return (size_t)mb * 1024 * 1024;

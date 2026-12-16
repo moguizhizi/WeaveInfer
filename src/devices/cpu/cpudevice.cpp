@@ -30,9 +30,9 @@
 #endif
 
 #include "utils.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void Float32ToBFloat16(float *float32, uint16_t *bfloat16, int len);
     extern bool Float32ToBFloat16_AVX512BF16_RNE(float *float32, uint16_t *bfloat16, int len);
     extern bool FastllmGemmBFloat16NVFP4Block16_AVX512BF16(
@@ -787,8 +787,8 @@ namespace fastllm {
         }
     }
 
-    void CpuToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT16) {
             return;
@@ -822,8 +822,8 @@ namespace fastllm {
         InvalidateCudaMirror(data);
     }
 
-    void CpuToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToFloat32::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::FLOAT32) {
             return;
@@ -865,8 +865,8 @@ namespace fastllm {
         InvalidateCudaMirror(data);
     }
 
-    void CpuConvertToFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat16::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT16;
@@ -876,8 +876,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -894,8 +894,8 @@ namespace fastllm {
         }
     }
 
-    void CpuConvertToFloat32::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat32::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::FLOAT32;
@@ -905,8 +905,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToFloat32::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToFloat32::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -929,8 +929,8 @@ namespace fastllm {
         }
     }
 
-    void CpuToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuToBFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         if (data.dataType == DataType::BFLOAT16) {
             return;
@@ -962,8 +962,8 @@ namespace fastllm {
         InvalidateCudaMirror(data);
     }
 
-    void CpuConvertToBFloat16::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToBFloat16::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data *input = (datas.find("input")->second);
         Data *output = (datas.find("output")->second);
         output->dataType = DataType::BFLOAT16;
@@ -973,8 +973,8 @@ namespace fastllm {
             output->Expansion(input->expansionDims);
     }
 
-    void CpuConvertToBFloat16::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConvertToBFloat16::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -991,8 +991,8 @@ namespace fastllm {
         }
     }
 
-    void CpuAttention::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttention::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -1129,8 +1129,8 @@ namespace fastllm {
         }
     };
 
-    void CpuAttention::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttention::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -1154,7 +1154,7 @@ namespace fastllm {
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadSingleAttentionOp*> ops;
+            std::vector<weaveinfer::MultiThreadSingleAttentionOp*> ops;
             for (int o = 0; o < q0; o++) {
                 ops.push_back(new MultiThreadSingleAttentionOp(qd + o * q.strides[0], kd + (o / group) * k.strides[0], vd + (o / group) * v.strides[0],
                                 maskd + (o / (q0 / batch)) * maskStride, od + o * output.strides[0], scale,
@@ -1181,7 +1181,7 @@ namespace fastllm {
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadSingleAttentionFloat16Op*> ops;
+            std::vector<weaveinfer::MultiThreadSingleAttentionFloat16Op*> ops;
             for (int o = 0; o < q0; o++) {
                 ops.push_back(new MultiThreadSingleAttentionFloat16Op(qd + o * q.strides[0], kd + (o / group) * k.strides[0], vd + (o / group) * v.strides[0],
                                 maskd + (o / (q0 / batch)) * maskStride, od + o * output.strides[0], scale,
@@ -1217,7 +1217,7 @@ namespace fastllm {
             int threadNum = pool->threads.size();
             int per = n / pool->threads.size();
             int cur = 0;
-            std::vector<fastllm::MultiThreadOnlineQuantizationOp*> ops;
+            std::vector<weaveinfer::MultiThreadOnlineQuantizationOp*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
                 ops.push_back(new MultiThreadOnlineQuantizationOp(
@@ -2052,7 +2052,7 @@ namespace fastllm {
             DataType::FLOAT32 : weight.dataType;
         int per = k / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGemmOp*> ops;
+        std::vector<weaveinfer::MultiThreadGemmOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = cur + per + (cur + per * (threadNum - i) < k);
             if (i == threadNum - 1) {
@@ -2273,7 +2273,7 @@ namespace fastllm {
             }
         }
         
-        std::vector<fastllm::MultiThreadReduceBatchOp*> ops;
+        std::vector<weaveinfer::MultiThreadReduceBatchOp*> ops;
         ops.reserve(threadNum);
         
         int batch_per = bsz / batch_blocks;
@@ -2821,9 +2821,9 @@ namespace fastllm {
         }
     }
 
-    void CpuMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
-        fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new CpuLinearOp());
+    void CpuMergeMOE::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
+        weaveinfer::BaseOperator *op = (weaveinfer::BaseOperator*)(new CpuLinearOp());
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
         Data &input = *(datas.find("input")->second);
@@ -2859,11 +2859,11 @@ namespace fastllm {
         ToDataType(score, DataType::FLOAT32);
         int32_t *indexData = (int32_t*)index.cpuData;
         float *scoreData = (float*)score.cpuData;
-        bool profileDetail = std::getenv("FASTLLM_PROFILE_DETAIL") != nullptr &&
-                             (std::getenv("FASTLLM_PROFILE") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_DEEPSEEKV4") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_CPU_MOE") != nullptr);
-        if (profileDetail && std::getenv("FASTLLM_PROFILE_CPU_MOE_BRANCH") != nullptr) {
+        bool profileDetail = std::getenv("WEAVEINFER_PROFILE_DETAIL") != nullptr &&
+                             (std::getenv("WEAVEINFER_PROFILE") != nullptr ||
+                              std::getenv("WEAVEINFER_PROFILE_DEEPSEEKV4") != nullptr ||
+                              std::getenv("WEAVEINFER_PROFILE_CPU_MOE") != nullptr);
+        if (profileDetail && std::getenv("WEAVEINFER_PROFILE_CPU_MOE_BRANCH") != nullptr) {
             printf("[fastllm-profile-cpu-moe] branch input=%s weight=%s bs=%d topk=%d weights_batch=%d\n",
                    GetDataTypeName(input.dataType).c_str(), GetDataTypeName(weights[2]->dataType).c_str(),
                    input.dims.empty() ? -1 : input.dims[0], topk, weightsBatch);
@@ -2902,7 +2902,7 @@ namespace fastllm {
                 int threadNum = std::min((int)pool->threads.size(), len);
                 int per = len / threadNum;
                 int cur = 0;
-                std::vector<fastllm::MultiThreadRepackWeightsOp*> ops;
+                std::vector<weaveinfer::MultiThreadRepackWeightsOp*> ops;
                 for (int i = 0; i < threadNum; i++) {
                     int end = cur + per;
                     if (i == threadNum - 1) {
@@ -2995,7 +2995,7 @@ namespace fastllm {
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
                 profileExpertCalls += (int)v.size();
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<weaveinfer::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -3069,10 +3069,10 @@ namespace fastllm {
                         int spatial = weights[idx * 2]->dims[0], mid = spatial / 2;
                         float *outputData = middles[l].data();
                         int curK = weights[idx * 2]->dims[0];
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ops[l - st] = new weaveinfer::MultiThreadMultiOps();
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
                         Data *weightDown = weights[idx * 2 + 1];
                         int groupDown = weightDown->group, groupCntDown = weightDown->groupCnt;
                         if (weightDown->dataType != DataType::INT4_GROUP) {
@@ -3090,7 +3090,7 @@ namespace fastllm {
                         iscales.resize(n * groupDown);
                         izeros.resize(n * groupDown);
 
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
                                     middles[l].data(), uinputDown.data(), inputConfigs.data(),
                                     1, mid, groupDown, groupCntDown,
                                     inputSums.data(), iscales.data(), izeros.data(), permuteType));
@@ -3255,7 +3255,7 @@ namespace fastllm {
                     middles[j].resize(weights[idx * 2]->dims[0]);
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<weaveinfer::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -3337,12 +3337,12 @@ namespace fastllm {
                         int rowCount = mid / QK_K; // 每行有多少个block
                         uinputDown.resize(ggml_row_size(ggml_type_vec_dot_type((ggml_type)weights[idx * 2 + 1]->ggmlType), mid));
 
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial)); 
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new fastllm::MultiThreadFloat32ToQ8KOp(middles[l].data(), (uint8_t*)uinputDown.data(), mid, (ggml_type)weights[idx * 2 + 1]->ggmlType));
-                        /* ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
+                        ops[l - st] = new weaveinfer::MultiThreadMultiOps();
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new weaveinfer::MultiThreadFloat32ToQ8KOp(middles[l].data(), (uint8_t*)uinputDown.data(), mid, (ggml_type)weights[idx * 2 + 1]->ggmlType));
+                        /* ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new MultiThreadOnlineQuantizationOp(
                                     middles[l].data(), uinputDown.data(), inputConfigs.data(),
                                     1, mid, groupDown, groupCntDown,
                                     inputSums.data(), iscales.data(), izeros.data(), permuteType)); */
@@ -3488,7 +3488,7 @@ namespace fastllm {
                 }
                 fp16ExpertCalls += (int)v.size();
                 profileLap(fp16PrepareMs);
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<weaveinfer::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->threads.size();
                 ops.resize(threads);
@@ -3551,10 +3551,10 @@ namespace fastllm {
                         int spatial = weights[idx * 2]->dims[0], mid = spatial / 2;
                         float *outputData = middles[l].data();
                         int curK = weights[idx * 2]->dims[0];
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
+                        ops[l - st] = new weaveinfer::MultiThreadMultiOps();
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadGegluOp(outputData, mid, mid, outputData, 1, spatial, spatial)
+                                     : (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadSwigluOp(outputData, mid, mid, outputData, 1, spatial, spatial));
                         pool->PushOp(l - st, ops[l - st]);
                     }
                     for (int l = st; l <= end; l++) {
@@ -3707,7 +3707,7 @@ namespace fastllm {
                     results[j].resize(weights[idx * 2 + 1]->dims[0]);
                 }
                 profileLap(profilePrepareMs);
-                std::vector<fastllm::MultiThreadBaseOp*> ops;
+                std::vector<weaveinfer::MultiThreadBaseOp*> ops;
                 auto *pool = GetAlivePool();
                 int threads = pool->curActivateThreadInterval.second -
                               pool->curActivateThreadInterval.first;
@@ -3715,7 +3715,7 @@ namespace fastllm {
 
                 bool useDeepSeekV4MoeFast =
                     deepSeekV4Mode && !useGeglu && cpuInstructInfo.hasAVX512BF16 &&
-                    std::getenv("FASTLLM_DSV4_DISABLE_CPU_MOE_FAST") == nullptr;
+                    std::getenv("WEAVEINFER_DSV4_DISABLE_CPU_MOE_FAST") == nullptr;
                 if (useDeepSeekV4MoeFast) {
                     constexpr int gateRowsPerTask = 128;
                     constexpr int downRowsPerTask = 256;
@@ -3904,14 +3904,14 @@ namespace fastllm {
                             continue;
                         }
 
-                        ops[l - st] = new fastllm::MultiThreadMultiOps();
-                        ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
-                            useGeglu ? (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadGegluOp(outputData, mid, mid, swigluData, 1, spatial, spatial)
-                                     : (fastllm::MultiThreadBaseOp*)new fastllm::MultiThreadSwigluOp(outputData, mid, mid, swigluData, 1, spatial, spatial));
+                        ops[l - st] = new weaveinfer::MultiThreadMultiOps();
+                        ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(
+                            useGeglu ? (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadGegluOp(outputData, mid, mid, swigluData, 1, spatial, spatial)
+                                     : (weaveinfer::MultiThreadBaseOp*)new weaveinfer::MultiThreadSwigluOp(outputData, mid, mid, swigluData, 1, spatial, spatial));
                         if (weightDown->dataType == DataType::FP8_E4M3 ||
                             (weightDown->dataType == DataType::NVFP4 && cpuInstructInfo.hasAVX512BF16) ||
                             weightDown->dataType == DataType::BFLOAT16) {
-                            ((fastllm::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new fastllm::MultiThreadFloat32ToBFloat16Op(swigluData, (uint16_t*)middles[l].data(), mid));
+                            ((weaveinfer::MultiThreadMultiOps*)ops[l - st])->ops.push_back(new weaveinfer::MultiThreadFloat32ToBFloat16Op(swigluData, (uint16_t*)middles[l].data(), mid));
                         }
                         pool->PushOp(l - st, ops[l - st]);
                     }
@@ -4503,8 +4503,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMergeMLA::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMergeMLA::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &output = *(datas.find("output")->second);
         // int b = qNope.dims[0], s = q_nope.dims[1], h = q_nope.dims[2], d = q_nope.dims[3], c = qNope.dims.back();
@@ -4512,8 +4512,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(qNope.dims);
     }
 
-    void CpuMergeMLA::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMergeMLA::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &qPe = *(datas.find("qPe")->second);
         Data &kvCache = *(datas.find("kvCache")->second);
@@ -4593,16 +4593,16 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMergeMLAPaged::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMergeMLAPaged::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &output = *(datas.find("output")->second);
         output.dataType = qNope.dataType;
         output.Resize(qNope.dims);
     }
 
-    void CpuMergeMLAPaged::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMergeMLAPaged::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qNope = *(datas.find("qNope")->second);
         Data &qPe = *(datas.find("qPe")->second);
         Data &kvCachePaged = *(datas.find("kvCachePaged")->second);
@@ -4819,13 +4819,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCopyKVCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCopyKVCacheOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                   const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return;
     }
 
-    void CpuCopyKVCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCopyKVCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &oldCache = *(datas.find("oldCache")->second);
         Data &newCache = *(datas.find("newCache")->second);
 
@@ -4843,8 +4843,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuEmbedding::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbedding::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -4869,8 +4869,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuEmbedding::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbedding::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5009,8 +5009,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuEmbeddingDirect::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbeddingDirect::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5032,8 +5032,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuEmbeddingDirect::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuEmbeddingDirect::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);;
@@ -5081,8 +5081,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLayerNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLayerNormOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &gamma = *(datas.find("gamma")->second);
@@ -5261,7 +5261,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = outer / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadRMSNormFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadRMSNormFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? outer : cur + per + (cur + per * (threadNum - i) < outer));
             ops.push_back(new MultiThreadRMSNormFloatOp(output + cur * channels, input + cur * channels, weight, end - cur, channels, eps));
@@ -5276,8 +5276,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRMSNormOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRMSNormOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -5344,8 +5344,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRMSNormPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRMSNormPartOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -5439,13 +5439,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    bool CpuConv1DPerChannel::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CpuConv1DPerChannel::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
-    void CpuConv1DPerChannel::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConv1DPerChannel::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5471,8 +5471,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuConv1DPerChannel::Run(const std::string &opType, const fastllm::DataDict &datas,
-                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConv1DPerChannel::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5560,13 +5560,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    bool CpuConv2DOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CpuConv2DOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         return true;
     }
 
-    void CpuConv2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConv2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5619,8 +5619,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuConv2DOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuConv2DOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -5660,8 +5660,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuLinearOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLinearOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -6058,7 +6058,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                          weightSums + cur, weightZeros + cur, scales + cur,
                          (bias == nullptr ? (float*)nullptr : bias + cur), configs.data(), inputSums.data()).Run();
         } else {
-            std::vector<fastllm::MultiThreadLinearInt4Op*> ops;
+            std::vector<weaveinfer::MultiThreadLinearInt4Op*> ops;
             for (int i = 0; i < threadNum; i++) {
                 int end = (i == threadNum - 1 ? k : cur + per + (cur + per * (threadNum - i) < k));
                 ops.push_back(new MultiThreadLinearInt4Op(a, b + cur * m / 2, c + cur, n, m, end - cur, k,
@@ -6082,7 +6082,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                                  int *weightSums, float *weightMins, float *scales, float *bias,
                                  std::vector <float> &inputSums, std::vector <float> &iscales, std::vector <float> &izeros,
                                  std::vector <LowBitConfig> &configs, int startTid, int threadNum, int group, int groupCnt,
-                                 std::vector<fastllm::MultiThreadBaseOp*> &ops, 
+                                 std::vector<weaveinfer::MultiThreadBaseOp*> &ops,
                                  AliveThreadPool *pool) {
         int per = k / threadNum;
         int cur = 0;
@@ -6361,8 +6361,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    bool CpuLinearOp::CanRun(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    bool CpuLinearOp::CanRun(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         if (intParams.find("exType") != intParams.end()) {
             return false;
         }
@@ -6430,7 +6430,7 @@ ops += (long long)lines * inputDim * interDim * 2;
                 int threadNum = pool->threads.size();
                 int per = k / threadNum;
                 int cur = 0;
-                std::vector<fastllm::MultiThreadBase3GroupLinearOp*> ops;
+                std::vector<weaveinfer::MultiThreadBase3GroupLinearOp*> ops;
                 for (int i = 0; i < threadNum; i++) {
                     int end = cur + per + (cur + per * (threadNum - i) < k);
                     if (i == threadNum - 1) {
@@ -6560,8 +6560,8 @@ ops += (long long)lines * inputDim * interDim * 2;
 //printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
     }
 
-    void CpuLinearOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLinearOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -6570,8 +6570,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         DoCpuLinear(input, weight, bias, output);
     }
 
-    void CpuSplitOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSplitOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -6612,7 +6612,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = outer / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadSliceOp*> ops;
+        std::vector<weaveinfer::MultiThreadSliceOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? outer : cur + per + (cur + per * (threadNum - i) < outer));
             ops.push_back(new MultiThreadSliceOp(output + cur * outputStride, input + cur * inputStride, end - cur, outputStride, inputStride, copyLen));
@@ -6627,8 +6627,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSplitOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSplitOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -6654,8 +6654,8 @@ ops += (long long)lines * inputDim * interDim * 2;
             inputStride * unitSize, outputStride * unitSize, (end - start) * inner * unitSize, GetAlivePool());
     }
 
-    void CpuRepeatOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRepeatOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -6671,8 +6671,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuRepeatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRepeatOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -6711,8 +6711,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuCopyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCopyOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         if (&input == &output) {
@@ -6753,8 +6753,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCatOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6792,8 +6792,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuCatOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -6830,8 +6830,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPadOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPadOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -6852,8 +6852,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuPadOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPadOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -6928,8 +6928,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCatDirectOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCatDirectOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
 
@@ -7121,8 +7121,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuMatMulOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7151,8 +7151,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMatMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7185,7 +7185,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         if (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulSingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulSingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulSingleOp(
                     (float *) input0.cpuData, (float *) input1.cpuData, (float *) output.cpuData,
@@ -7210,7 +7210,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulFloat16SingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulFloat16SingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulFloat16SingleOp(
                     (uint16_t *) fp16InputData.data(), (uint16_t *) input1.cpuData, (uint16_t *) fp16OutputData.data(),
@@ -7230,7 +7230,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         } else if (input0.dataType == DataType::FLOAT16) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulFloat16SingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulFloat16SingleOp*> ops;
             if (batch0 == 1) {
                 int partn = std::max(1, n / threads);
                 for (int o = 0; o < n; o += partn) {
@@ -7263,8 +7263,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMatMulTransBOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulTransBOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7292,8 +7292,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMatMulTransBOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMatMulTransBOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         Data &output = *(datas.find("output")->second);
@@ -7326,7 +7326,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         if (input0.dataType == DataType::FLOAT32 && input1.dataType == DataType::FLOAT32) {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBSingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulTransBSingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulTransBSingleOp(
                     (float *) input0.cpuData, (float *) input1.cpuData, (float *) output.cpuData,
@@ -7350,7 +7350,7 @@ ops += (long long)lines * inputDim * interDim * 2;
 
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBFloat16SingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulTransBFloat16SingleOp*> ops;
             for (int o = 0; o < batch0; o++) {
                 ops.push_back(new MultiThreadMatMulTransBFloat16SingleOp(
                     (uint16_t *) fp16InputData.data(), (uint16_t *) input1.cpuData, (uint16_t *) fp16OutputData.data(),
@@ -7370,7 +7370,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         } else {
             auto *pool = GetAlivePool();
             int threads = pool->threads.size();
-            std::vector<fastllm::MultiThreadMatMulTransBFloat16SingleOp*> ops;
+            std::vector<weaveinfer::MultiThreadMatMulTransBFloat16SingleOp*> ops;
             if (batch0 == 1) {
                 int partn = std::max(1, n / threads);
                 for (int o = 0; o < n; o += partn) {
@@ -7403,8 +7403,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuNormalizeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuNormalizeOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7482,8 +7482,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSoftMaxOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSoftMaxOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7622,8 +7622,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     } fp16SigmoidManager;
 
-    void CpuSiluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSiluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7658,8 +7658,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuTanHOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTanHOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);                    
         output.Allocate();
@@ -7708,8 +7708,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         return r;
     }
 
-    void CpuReluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuReluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7725,8 +7725,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSigmoidOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSigmoidOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7761,8 +7761,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuExpOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuExpOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7793,8 +7793,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGeluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7826,8 +7826,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGeluNewOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeluNewOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -7920,8 +7920,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         DoCpuSwigluReshape(input, output);
     }
 
-    void CpuGegluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGegluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         DoCpuGegluReshape(input, output);
@@ -7950,8 +7950,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGegluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGegluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
@@ -7974,8 +7974,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -8008,8 +8008,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
@@ -8036,8 +8036,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         return;
     }
 
-    void CpuCrossSwigluOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCrossSwigluOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -8047,8 +8047,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuCrossSwigluOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCrossSwigluOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
@@ -8068,8 +8068,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         return;
     }
 
-    void CpuSwigluGptOssOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluGptOssOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -8079,8 +8079,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuSwigluGptOssOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSwigluGptOssOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         
@@ -8110,8 +8110,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         return  x > 20.0f ? x : std::log1p(std::exp(x));
     }
 
-    void CpuMambaSoftplusOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMambaSoftplusOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &aLogData = *(datas.find("aLog")->second);
@@ -8151,8 +8151,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMulOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMulOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -8178,8 +8178,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAddOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                       const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAddOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                       const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -8205,8 +8205,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMulToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMulToOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         int input0Len = input0.Count(0);
@@ -8315,7 +8315,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadAddToFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadAddToFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
             ops.push_back(new MultiThreadAddToFloatOp(output + cur, input + cur, alpha, end - cur));
@@ -8330,8 +8330,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAddToOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAddToOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input0 = *(datas.find("input0")->second);
         Data &input1 = *(datas.find("input1")->second);
         float alpha = floatParams.find("alpha") != floatParams.end() ? floatParams.find("alpha")->second : 1.0;
@@ -8384,8 +8384,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRecurrentGatedDeltaRuleOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRecurrentGatedDeltaRuleOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &last_recurrent_state = *(datas.find("last_recurrent_state")->second);
         Data &core_attn_out = *(datas.find("core_attn_out")->second);
         
@@ -8448,8 +8448,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRecurrentGatedDeltaRuleOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -8507,7 +8507,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = n / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadRecurrentGatedDeltaRuleOp*> ops;
+        std::vector<weaveinfer::MultiThreadRecurrentGatedDeltaRuleOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
             ops.push_back(new MultiThreadRecurrentGatedDeltaRuleOp(n0, n1, n2, n3, group, flast, fgt, fkt, fvt, fbt, fqt, fatv, cur, end));
@@ -8526,8 +8526,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuTransferAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTransferAttnOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         float *inputData = (float*)input.cpuData;
         int dimsLen = input.dims.size();
@@ -8578,8 +8578,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuApplyChunkDecayByLastLogGOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &g = *(datas.find("g")->second);
         AssertInFastLLM((input.dataType == DataType::FLOAT32 && g.dataType == DataType::FLOAT32) ||
@@ -8634,8 +8634,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCausalMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCausalMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         int base = intParams.find("base") != intParams.end() ? intParams.find("base")->second : 0;
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
@@ -8664,8 +8664,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAttentionMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &mask = *(datas.find("mask")->second);
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
@@ -8721,8 +8721,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAttentionExtendedMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionExtendedMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &mask = *(datas.find("mask")->second);
         int spatial = input.dims[3], n = input.dims[0], m = input.dims[1] * input.dims[2];
@@ -8744,8 +8744,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAlibiMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAlibiMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &mask = *(datas.find("mask")->second);
         float maskValue = floatParams.find("maskValue") != floatParams.end() ? floatParams.find("maskValue")->second : -10000.0;
@@ -8772,8 +8772,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuTopKOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                            const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTopKOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                            const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int topk = intParams.find("topk") != intParams.end() ? intParams.find("topk")->second : 1;
@@ -8788,8 +8788,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuTopKOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuTopKOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -8860,8 +8860,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuSelectExpertOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSelectExpertOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -8882,8 +8882,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         score.Resize({n, topk});
     }
 
-    void CpuSelectExpertOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuSelectExpertOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &logits = *(datas.find("logits")->second);
         Data &index = *(datas.find("index")->second);
         Data &score = *(datas.find("score")->second);
@@ -8954,8 +8954,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPermuteOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &axisData = *(datas.find("axis")->second);
@@ -9046,8 +9046,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuPermuteOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                           const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                           const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &axisData = *(datas.find("axis")->second);
@@ -9219,7 +9219,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             input.Resize(new_dims);
         } else {
             auto tmp = new Data();
-            fastllm::Permute(input, axis, *tmp);
+            weaveinfer::Permute(input, axis, *tmp);
 
             memcpy(input.cpuData, tmp->cpuData, input.unitSize * input.Count(0));
             input.Resize(tmp->dims);
@@ -9227,8 +9227,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuPermuteSelfOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                               const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuPermuteSelfOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                               const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &axisData = *(datas.find("axis")->second);
         std::vector <int> axis;
@@ -9244,8 +9244,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         DoCpuPermuteSelf(input, axis);
     }
 
-    void CpuRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -9277,8 +9277,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuNearlyRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuNearlyRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -9444,7 +9444,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadLlamaRotatePosition2DFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadLlamaRotatePosition2DFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadLlamaRotatePosition2DFloatOp(
@@ -9460,8 +9460,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLlamaRotatePosition2DOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLlamaRotatePosition2DOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -9487,7 +9487,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadLlamaRotatePosition2DPartFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadLlamaRotatePosition2DPartFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadLlamaRotatePosition2DPartFloatOp(
@@ -9503,8 +9503,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLlamaRotatePosition2DPartOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLlamaRotatePosition2DPartOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         Data &sinData = *(datas.find("sin")->second);
@@ -9593,7 +9593,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadRopeEncodingFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadRopeEncodingFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadRopeEncodingFloatOp(
@@ -9609,8 +9609,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-	                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+	                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -9656,8 +9656,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuYarnRopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuYarnRopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -9708,8 +9708,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuLlama3RopeEncodingOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuLlama3RopeEncodingOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -9828,7 +9828,7 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = (bs * len) / pool->threads.size();
         int cur = 0;
-        std::vector<fastllm::MultiThreadQwen35InterleavedRopeFloatOp*> ops;
+        std::vector<weaveinfer::MultiThreadQwen35InterleavedRopeFloatOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? (bs * len) : cur + per + (cur + per * (threadNum - i) < (bs * len)));
             ops.push_back(new MultiThreadQwen35InterleavedRopeFloatOp(
@@ -9845,8 +9845,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuQwen35InterleavedRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuQwen35InterleavedRopeOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &data = *(datas.find("input")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
         int rotaryDim = intParams.find("rotaryDim") != intParams.end() ? intParams.find("rotaryDim")->second : 128;
@@ -9872,8 +9872,8 @@ ops += (long long)lines * inputDim * interDim * 2;
             rotaryDim, sectionH, sectionW, ropeTheta, ropeScale, GetAlivePool());
     }
 
-    void CpuQKVRMSNormRopeOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuQKVRMSNormRopeOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         // CPU fallback: 使用原有的 RMSNorm + RopeEncoding 分步实现
         Data &qkv = *(datas.find("qkv")->second);
         Data &qNormWeight = *(datas.find("qNormWeight")->second);
@@ -9923,8 +9923,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuQKVRMSNormRopeSplitAppendPagedCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &qkv = *(datas.find("qkv")->second);
         Data &qNormWeight = *(datas.find("qNormWeight")->second);
         Data &kNormWeight = *(datas.find("kNormWeight")->second);
@@ -10013,8 +10013,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuRepeatPenaltyOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuRepeatPenaltyOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &penalty = *(datas.find("penalty")->second);
         Data &penaltyScale = *(datas.find("penaltyScale")->second);
@@ -10038,8 +10038,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuApplyLognAttnOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuApplyLognAttnOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &lognAttn = *(datas.find("lognAttn")->second);
         Data &positionIds = *(datas.find("positionIds")->second);
@@ -10063,8 +10063,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuCumSumLastDimOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuCumSumLastDimOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
 
         float *inputData = (float *) input.cpuData;
@@ -10089,8 +10089,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuMakeDecayMaskOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMakeDecayMaskOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
 
@@ -10104,8 +10104,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuMakeDecayMaskOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuMakeDecayMaskOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         output.Allocate();
@@ -10147,10 +10147,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSiluOp*> ops;
+        std::vector<weaveinfer::MultiThreadSiluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSiluOp(input + cur, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadSiluOp(input + cur, end - cur, output + cur,
                                                          n, inputStride, outputStride));
             cur = end;
         }
@@ -10168,10 +10168,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGeluOp*> ops;
+        std::vector<weaveinfer::MultiThreadGeluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGeluOp(input + cur, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadGeluOp(input + cur, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10189,10 +10189,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluOp*> ops;
+        std::vector<weaveinfer::MultiThreadGegluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadGegluOp(input + cur, mid, end - cur, output + cur,
                                                           n, inputStride, outputStride));
             cur = end;
         }
@@ -10210,10 +10210,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluGptOssOp*> ops;
+        std::vector<weaveinfer::MultiThreadSwigluGptOssOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluGptOssOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadSwigluGptOssOp(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10231,10 +10231,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluOp*> ops;
+        std::vector<weaveinfer::MultiThreadSwigluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluOp(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadSwigluOp(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10252,10 +10252,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadCrossSwigluOp*> ops;
+        std::vector<weaveinfer::MultiThreadCrossSwigluOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadCrossSwigluOp(input + cur * 2, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadCrossSwigluOp(input + cur * 2, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10273,10 +10273,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadSwigluFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadSwigluFloat16Op(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10294,10 +10294,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadGegluFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadGegluFloat16Op(input + cur, mid, end - cur, output + cur,
                                                                  n, inputStride, outputStride));
             cur = end;
         }
@@ -10315,10 +10315,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSwigluBFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadSwigluBFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadSwigluBFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadSwigluBFloat16Op(input + cur, mid, end - cur, output + cur,
                                                            n, inputStride, outputStride));
             cur = end;
         }
@@ -10336,10 +10336,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = len / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadGegluBFloat16Op*> ops;
+        std::vector<weaveinfer::MultiThreadGegluBFloat16Op*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? len : cur + per + (cur + per * (threadNum - i) < len));
-            ops.push_back(new fastllm::MultiThreadGegluBFloat16Op(input + cur, mid, end - cur, output + cur,
+            ops.push_back(new weaveinfer::MultiThreadGegluBFloat16Op(input + cur, mid, end - cur, output + cur,
                                                                   n, inputStride, outputStride));
             cur = end;
         }
@@ -10360,10 +10360,10 @@ ops += (long long)lines * inputDim * interDim * 2;
         int threadNum = pool->threads.size();
         int per = n / threadNum;
         int cur = 0;
-        std::vector<fastllm::MultiThreadSoftmaxOp*> ops;
+        std::vector<weaveinfer::MultiThreadSoftmaxOp*> ops;
         for (int i = 0; i < threadNum; i++) {
             int end = (i == threadNum - 1 ? n : cur + per + (cur + per * (threadNum - i) < n));
-            ops.push_back(new fastllm::MultiThreadSoftmaxOp(input + cur * m, end - cur, m, lastlen + cur));
+            ops.push_back(new weaveinfer::MultiThreadSoftmaxOp(input + cur * m, end - cur, m, lastlen + cur));
             cur = end;
         }
         for (int i = 0; i < threadNum; i++) {
@@ -10484,8 +10484,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         delete[] temp;
     }
 
-    void CpuAppendPagedCacheOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         PagedCacheManager &pagedCacheManager = *((PagedCacheManager*)datas.find("pagedCacheManager")->second);
@@ -10554,8 +10554,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAppendPagedCacheOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &cache = *(datas.find("cache")->second);
         Data &input = *(datas.find("input")->second);
         
@@ -11074,8 +11074,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     };
 
-    void CpuAttentionPagedOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -11087,8 +11087,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuAttentionPagedOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &k = *(datas.find("k")->second);
         Data &v = *(datas.find("v")->second);
@@ -11256,8 +11256,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAppendPagedCacheBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data **currentCaches = (Data**)(datas.find("currentCaches")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
@@ -11289,8 +11289,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAppendPagedCacheBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAppendPagedCacheBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second); // batch, num_heads, head_dim
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
@@ -11316,8 +11316,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuGenerateAppendPagedCacheBatchParamsOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGenerateAppendPagedCacheBatchParamsOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
         int batch = intParams.find("pastKeys___batch") != intParams.end() ? intParams.find("pastKeys___batch")->second : 1;
@@ -11330,8 +11330,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         insertPositions.Resize({batch});
     }
 
-    void CpuGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGenerateAppendPagedCacheBatchParamsOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data **pastValues = (Data**)(datas.find("pastValues")->second);
@@ -11388,8 +11388,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
     }
 
-    void CpuAttentionPagedBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
         Data &output = *(datas.find("output")->second);
@@ -11399,8 +11399,8 @@ ops += (long long)lines * inputDim * interDim * 2;
         output.Resize(dims);
     }
 
-    void CpuAttentionPagedBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuAttentionPagedBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data &kCaches = *(datas.find("kCaches")->second);
         Data &vCaches = *(datas.find("vCaches")->second);
@@ -11469,11 +11469,11 @@ ops += (long long)lines * inputDim * interDim * 2;
             batchOutput.dataType = output.dataType;
             batchOutput.Resize({numHeads, qLen, vHeadDim});
 
-            fastllm::DataDict tempDatas = {
+            weaveinfer::DataDict tempDatas = {
                 {"q", &batchQ}, {"k", &batchK}, {"v", &batchV}, {"output", &batchOutput}
             };
-            fastllm::FloatDict tempFloatParams = {{"scale", scale}};
-            fastllm::IntDict tempIntParams = {{"group", group}, {"attentionType", attentionType}};
+            weaveinfer::FloatDict tempFloatParams = {{"scale", scale}};
+            weaveinfer::IntDict tempIntParams = {{"group", group}, {"attentionType", attentionType}};
 
             pagedOp.Reshape("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
             pagedOp.Run("AttentionPaged", tempDatas, tempFloatParams, tempIntParams);
@@ -11486,13 +11486,13 @@ ops += (long long)lines * inputDim * interDim * 2;
         }
 
 
-// ((fastllm::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
-DoCpuPermuteSelf(*((fastllm::Data*)&output), {1, 0, 2});
-((fastllm::Data*)&output)->Resize({1, output.dims[0], output.dims[1] * output.dims[2]});
+// ((weaveinfer::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
+DoCpuPermuteSelf(*((weaveinfer::Data*)&output), {1, 0, 2});
+((weaveinfer::Data*)&output)->Resize({1, output.dims[0], output.dims[1] * output.dims[2]});
     }
 
-    void CpuGeneratePagedBatchParamsOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeneratePagedBatchParamsOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);
@@ -11524,8 +11524,8 @@ DoCpuPermuteSelf(*((fastllm::Data*)&output), {1, 0, 2});
         pageIndexs.Resize({totalPages});
     }
 
-    void CpuGeneratePagedBatchParamsOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-        const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CpuGeneratePagedBatchParamsOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+        const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &q = *(datas.find("q")->second);
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
         Data &qSizes = *(datas.find("qSizes")->second);

@@ -28,7 +28,7 @@
 
 extern char **environ;
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace protocol {
 namespace {
@@ -1002,7 +1002,7 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
             const auto expectedConfig = MoeBatchInvariantConfig();
             const size_t expectedSize = impl->options.batchInvariant ? 24 + 4 * expectedConfig.size() : 20;
             if (reply.payload.size() != expectedSize || !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
-                (!std::getenv("FASTLLM_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
+                (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
                 throw std::runtime_error("invalid Qwen3 loading result");
             }
             results.push_back({Get32(reply.payload, 0), Get64(reply.payload, 4), Get64(reply.payload, 12)});
@@ -1432,4 +1432,4 @@ std::vector<ProcessWorkerInfo> ProcessGroup::Workers() const {
 }
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

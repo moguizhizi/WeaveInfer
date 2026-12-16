@@ -1,6 +1,6 @@
 #include "graphllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class Minicpm3GraphModelConfig : GraphLLMModelConfig {
     public:
         void InitParams(GraphLLMModel *model) {

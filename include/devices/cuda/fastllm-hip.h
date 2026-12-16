@@ -62,7 +62,7 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     return c;
 }
 
-namespace fastllm_hip {
+namespace weaveinfer_hip {
 
     inline const hipblasHalf* ToHipblasHalfConst(const half* x) {
         return reinterpret_cast<const hipblasHalf*>(x);
@@ -145,9 +145,9 @@ namespace fastllm_hip {
         return
         ::hipblasHgemm(handle, transA, transB, m, n, k, ToHipblasHalfConst(alpha), ToHipblasHalfConst(AP), lda, ToHipblasHalfConst(BP), ldb, ToHipblasHalfConst(beta), ToHipblasHalf(CP), ldc);
         }
-} // namespace fastllm_hip
+} // namespace weaveinfer_hip
 
-using fastllm_hip::hipblasGemmEx;
-using fastllm_hip::hipblasHgemmStridedBatched;
-using fastllm_hip::hipblasHgemm;
+using weaveinfer_hip::hipblasGemmEx;
+using weaveinfer_hip::hipblasHgemmStridedBatched;
+using weaveinfer_hip::hipblasHgemm;
 #endif

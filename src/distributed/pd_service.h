@@ -1,6 +1,6 @@
 #pragma once
 #include "pd_bindings.h"
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 inline bool flag(O o, const char *key) {
     return truth(get(o, key));
@@ -37,4 +37,4 @@ void BindServiceOutput(Handlers &h);
 void BindPairing(Handlers &h);
 void ValidatePairManifest(O record, O manifest, const char *side);
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

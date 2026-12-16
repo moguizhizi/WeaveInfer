@@ -1,6 +1,6 @@
 #include "pd_bindings.h"
 
-namespace fastllm {
+namespace weaveinfer {
 namespace pd {
 static O state(const char *name) {
     return cls("tasks", "State").attr(name);
@@ -270,4 +270,4 @@ void BindTasks(Handlers &h) {
     };
 }
 } // namespace pd
-} // namespace fastllm
+} // namespace weaveinfer

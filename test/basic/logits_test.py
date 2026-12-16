@@ -7,14 +7,14 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PYTOOLS_DIR = REPO_ROOT / "tools" / "fastllm_pytools"
+PYTOOLS_DIR = REPO_ROOT / "tools" / "weaveinfer"
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
 DEFAULT_PROMPT = "北京有什么景点？"
 
 
-def bootstrap_local_ftllm():
-    if "ftllm" in sys.modules:
+def bootstrap_local_weaveinfer():
+    if "weaveinfer" in sys.modules:
         return
 
     local_runtime_libs = [
@@ -29,21 +29,21 @@ def bootstrap_local_ftllm():
 
     init_file = PYTOOLS_DIR / "__init__.py"
     spec = importlib.util.spec_from_file_location(
-        "ftllm",
+        "weaveinfer",
         init_file,
         submodule_search_locations=[str(PYTOOLS_DIR)],
     )
     if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load local ftllm package from {init_file}")
+        raise ImportError(f"Cannot load local weaveinfer package from {init_file}")
 
     module = importlib.util.module_from_spec(spec)
-    sys.modules["ftllm"] = module
+    sys.modules["weaveinfer"] = module
     spec.loader.exec_module(module)
 
 
 def args_parser():
-    bootstrap_local_ftllm()
-    from ftllm.util import make_normal_parser
+    bootstrap_local_weaveinfer()
+    from weaveinfer.util import make_normal_parser
 
     parser = make_normal_parser("fastllm_logits_test")
     parser.add_argument(
@@ -137,7 +137,7 @@ def args_parser():
         "--warmup",
         dest="skip_warmup",
         action="store_false",
-        help="启用模型 warmup，默认跳过以避免 FASTLLM_PRINT_LOGITS=1 时混入 warmup 输出",
+        help="启用模型 warmup，默认跳过以避免 WEAVEINFER_PRINT_LOGITS=1 时混入 warmup 输出",
     )
     return parser.parse_args()
 
@@ -257,11 +257,11 @@ if __name__ == "__main__":
     logger = logging.getLogger()
 
     if args.skip_warmup:
-        os.environ["FASTLLM_SKIP_WARMUP"] = "1"
+        os.environ["WEAVEINFER_SKIP_WARMUP"] = "1"
     else:
-        os.environ["FASTLLM_SKIP_WARMUP"] = "0"
+        os.environ["WEAVEINFER_SKIP_WARMUP"] = "0"
 
-    from ftllm.util import make_normal_llm_model
+    from weaveinfer.util import make_normal_llm_model
 
     model = None
     try:

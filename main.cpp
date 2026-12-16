@@ -3,19 +3,19 @@
 #include <stdlib.h>
 #endif
 
-std::map <std::string, fastllm::DataType> dataTypeDict = {
-    {"float32", fastllm::DataType::FLOAT32},
-    {"half", fastllm::DataType::FLOAT16},
-    {"float16", fastllm::DataType::FLOAT16},
-    {"int8", fastllm::DataType::INT8},
-    {"int4", fastllm::DataType::INT4_NOZERO},
-    {"int4z", fastllm::DataType::INT4},
-    {"int4g", fastllm::DataType::INT4_GROUP},
-    {"bfloat16", fastllm::DataType::BFLOAT16},
-    {"bf16", fastllm::DataType::BFLOAT16},
-    {"fp8", fastllm::DataType::FP8_E4M3},
-    {"float8", fastllm::DataType::FP8_E4M3},
-    {"fp8_e4m3", fastllm::DataType::FP8_E4M3}
+std::map <std::string, weaveinfer::DataType> dataTypeDict = {
+    {"float32", weaveinfer::DataType::FLOAT32},
+    {"half", weaveinfer::DataType::FLOAT16},
+    {"float16", weaveinfer::DataType::FLOAT16},
+    {"int8", weaveinfer::DataType::INT8},
+    {"int4", weaveinfer::DataType::INT4_NOZERO},
+    {"int4z", weaveinfer::DataType::INT4},
+    {"int4g", weaveinfer::DataType::INT4_GROUP},
+    {"bfloat16", weaveinfer::DataType::BFLOAT16},
+    {"bf16", weaveinfer::DataType::BFLOAT16},
+    {"fp8", weaveinfer::DataType::FP8_E4M3},
+    {"float8", weaveinfer::DataType::FP8_E4M3},
+    {"fp8_e4m3", weaveinfer::DataType::FP8_E4M3}
 };
 
 struct RunConfig {
@@ -25,9 +25,9 @@ struct RunConfig {
     int threads = 4; // 使用的线程数
     bool lowMemMode = false; // 是否使用低内存模式
 
-    fastllm::DataType dtype = fastllm::DataType::FLOAT16;
-    fastllm::DataType moeDtype = fastllm::DataType::FLOAT32;
-    fastllm::DataType atype = fastllm::DataType::FLOAT32;
+    weaveinfer::DataType dtype = weaveinfer::DataType::FLOAT16;
+    weaveinfer::DataType moeDtype = weaveinfer::DataType::FLOAT32;
+    weaveinfer::DataType atype = weaveinfer::DataType::FLOAT32;
     int groupCnt = -1;
     int moeGroupCnt = -1;
     bool useMoeDtype = false;
@@ -50,7 +50,7 @@ void Usage() {
     std::cout << "<--repeat_penalty> <args>:    采样参数重复惩罚" << std::endl;
 }
 
-void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConfig &generationConfig) {
+void ParseArgs(int argc, char **argv, RunConfig &config, weaveinfer::GenerationConfig &generationConfig) {
     std::vector <std::string> sargv;
     for (int i = 0; i < argc; i++) {
         sargv.push_back(std::string(argv[i]));
@@ -85,7 +85,7 @@ void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConf
                 config.groupCnt = atoi(dtypeStr.substr(5).c_str());
                 dtypeStr = dtypeStr.substr(0, 5);
             }
-            fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
                                     "Unsupport data type: " + dtypeStr);
             config.dtype = dataTypeDict[dtypeStr];
         } else if (sargv[i] == "--moe_dtype") {
@@ -94,13 +94,13 @@ void ParseArgs(int argc, char **argv, RunConfig &config, fastllm::GenerationConf
                 config.moeGroupCnt = atoi(dtypeStr.substr(5).c_str());
                 dtypeStr = dtypeStr.substr(0, 5);
             }
-            fastllm::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(dtypeStr) != dataTypeDict.end(),
                                     "Unsupport moe data type: " + dtypeStr);
             config.moeDtype = dataTypeDict[dtypeStr];
             config.useMoeDtype = true;
         } else if (sargv[i] == "--atype") {
             std::string atypeStr = sargv[++i];
-            fastllm::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
+            weaveinfer::AssertInFastLLM(dataTypeDict.find(atypeStr) != dataTypeDict.end(),
                                     "Unsupport act type: " + atypeStr);
             config.atype = dataTypeDict[atypeStr];
         } else {
@@ -115,22 +115,22 @@ int main(int argc, char **argv) {
     system("chcp 65001");
 #endif
     RunConfig config;
-    fastllm::GenerationConfig generationConfig;
+    weaveinfer::GenerationConfig generationConfig;
     ParseArgs(argc, argv, config, generationConfig);
 
-    fastllm::PrintInstructionInfo();
-    fastllm::SetThreads(config.threads);
-    fastllm::SetLowMemMode(config.lowMemMode);
-    if (!fastllm::FileExists(config.path)) {
+    weaveinfer::PrintInstructionInfo();
+    weaveinfer::SetThreads(config.threads);
+    weaveinfer::SetLowMemMode(config.lowMemMode);
+    if (!weaveinfer::FileExists(config.path)) {
         printf(u8"模型文件 %s 不存在！\n", config.path.c_str());
         exit(0);
     }
-    bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-    auto model = !isHFDir ? fastllm::CreateLLMModelFromFile(config.path) :
-                 fastllm::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt,
+    bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+    auto model = !isHFDir ? weaveinfer::CreateLLMModelFromFile(config.path) :
+                 weaveinfer::CreateLLMModelFromHF(config.path, config.dtype, config.groupCnt,
                                                false, "", "", false,
                                                config.useMoeDtype, config.moeDtype, config.moeGroupCnt);
-    if (config.atype != fastllm::DataType::FLOAT32) {
+    if (config.atype != weaveinfer::DataType::FLOAT32) {
         model->SetDataType(config.atype);
     }
     model->SetSaveHistoryChat(true);
@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
         generationConfig.stop_token_ids.insert(model->weight.tokenizer.GetTokenId(it));
     }
     std::string systemConfig = config.systemPrompt;
-    fastllm::ChatMessages messages = config.systemPrompt.empty() ? fastllm::ChatMessages() : fastllm::ChatMessages({{"system", systemConfig}});
+    weaveinfer::ChatMessages messages = config.systemPrompt.empty() ? weaveinfer::ChatMessages() : weaveinfer::ChatMessages({{"system", systemConfig}});
 
     static std::string modelType = model->model_type;
     printf(u8"欢迎使用 %s 模型. 输入内容对话，reset清空历史记录，stop退出程序.\n", model->model_type.c_str());
@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
         std::string input;
         std::getline(std::cin, input);
         if (input == "reset") {
-            messages = config.systemPrompt.empty() ? fastllm::ChatMessages() : fastllm::ChatMessages({{"system", config.systemPrompt}});
+            messages = config.systemPrompt.empty() ? weaveinfer::ChatMessages() : weaveinfer::ChatMessages({{"system", config.systemPrompt}});
             continue;
         }
         if (input == "stop") {

@@ -24,12 +24,12 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen3_entrypoint import verify_native
 from run_qwen3_http import call, read_event, verify_stream_error, wait_for
 from run_qwen3_prefill import require
-from fastllm_pytools import cli
-from fastllm_pytools.dp_baseline import server_flags
-from fastllm_pytools.qwen3_process_chat import prepare_request
-from fastllm_pytools.qwen3_process_session import BACKEND, EMPTY
-from fastllm_pytools.tp_graph import validate_graph, validate_allreduce, validate_prefix
-from fastllm_pytools.util import make_normal_llm_model, make_normal_parser
+from weaveinfer import cli
+from weaveinfer.dp_baseline import server_flags
+from weaveinfer.qwen3_process_chat import prepare_request
+from weaveinfer.qwen3_process_session import BACKEND, EMPTY
+from weaveinfer.tp_graph import validate_graph, validate_allreduce, validate_prefix
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 
 PROMPT = '请从1开始按顺序列出1000种常见物品，每行一种，写出编号、名称并解释它的用途，不要省略。'
@@ -87,7 +87,7 @@ def exchange(address, data, request_id, on_content=None, timeout=180):
 def launch_cli(flags, output):
     """/** 在独立Linux子进程执行正式CLI；继承环境，SIGTERM由正式服务处理。 */"""
     os.setsid()
-    sys.argv = ['ftllm', 'serve', *flags]
+    sys.argv = ['weaveinfer', 'serve', *flags]
     with (output / 'server.stdout.log').open('w') as stdout, (output / 'server.stderr.log').open('w') as stderr:
         with redirect_stdout(stdout), redirect_stderr(stderr):
             try:
@@ -146,7 +146,7 @@ class ServiceRun:
                                  '--tp-output', str(self.output / 'server'), '--host', '127.0.0.1', '--port', '0',
                                  '--model_name', 'qwen3', '--tp-queue-size', str(2*self.args.dp),
                                  '--tp-request-timeout', str(self.args.timeout)]
-        (self.output / 'server.command.txt').write_text(shlex.join([sys.executable, '-m', 'fastllm_pytools.cli', 'serve', *flags]))
+        (self.output / 'server.command.txt').write_text(shlex.join([sys.executable, '-m', 'weaveinfer.cli', 'serve', *flags]))
         self.process = multiprocessing.get_context('fork').Process(target=launch_cli, args=(flags, self.output))
         self.process.start()
 

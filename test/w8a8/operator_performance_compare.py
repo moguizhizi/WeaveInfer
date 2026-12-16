@@ -169,9 +169,9 @@ def run_fastllm(args, log_dir):
     rows = []
     env = os.environ.copy()
     env.update({
-        "FASTLLM_CUDA_W8A8": "1",
-        "FASTLLM_CUDA_W8A8_STRICT": "1",
-        "FASTLLM_CUDA_W8A8_TRACE": "0",
+        "WEAVEINFER_CUDA_W8A8": "1",
+        "WEAVEINFER_CUDA_W8A8_STRICT": "1",
+        "WEAVEINFER_CUDA_W8A8_TRACE": "0",
     })
     if args.quantization.startswith("int8-"):
         weight_layout = None

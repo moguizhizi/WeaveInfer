@@ -17,7 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace {
 namespace fs = std::filesystem;
 void Cuda(cudaError_t err, const char *what) {
@@ -193,10 +193,10 @@ PagedExpertWeights::PagedExpertWeights(const std::string &config, const std::vec
     if (!error.empty() || cfg["mode"].string_value() != "paged" || !cfg["disk"].is_bool())
         throw std::invalid_argument("invalid paged expert configuration");
     s.disk = cfg["disk"].bool_value();
-    s.trace = std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE") &&
-              std::string(std::getenv("FASTLLM_WEIGHT_OFFLOAD_TRACE")) == "1";
-    s.audit = s.trace && std::getenv("FASTLLM_PAGED_EXPERT_AUDIT") &&
-              std::string(std::getenv("FASTLLM_PAGED_EXPERT_AUDIT")) == "1";
+    s.trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE") &&
+              std::string(std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE")) == "1";
+    s.audit = s.trace && std::getenv("WEAVEINFER_PAGED_EXPERT_AUDIT") &&
+              std::string(std::getenv("WEAVEINFER_PAGED_EXPERT_AUDIT")) == "1";
     uint64_t nonpaged = 0;
     // 先按专家内参数名排序，磁盘布局独立于 checkpoint 和装载线程顺序。
     std::vector<std::map<int, std::map<std::string, OffloadParameter>>> parts(layers);
@@ -477,4 +477,4 @@ void PagedExpertWeights::Read(const std::string &name, size_t offset, void *dst,
     else
         Transfer(s.fd, false, l.diskBase + p.expert * l.rowBytes + p.offset + offset, dst, bytes);
 }
-} // namespace fastllm
+} // namespace weaveinfer

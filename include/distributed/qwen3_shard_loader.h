@@ -1,5 +1,5 @@
-#ifndef FASTLLM_DISTRIBUTED_QWEN3_SHARD_LOADER_H
-#define FASTLLM_DISTRIBUTED_QWEN3_SHARD_LOADER_H
+#ifndef WEAVEINFER_DISTRIBUTED_QWEN3_SHARD_LOADER_H
+#define WEAVEINFER_DISTRIBUTED_QWEN3_SHARD_LOADER_H
 
 #include <cstddef>
 #include <cstdint>
@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 struct ShardSlice {
@@ -107,5 +107,5 @@ private:
 };
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

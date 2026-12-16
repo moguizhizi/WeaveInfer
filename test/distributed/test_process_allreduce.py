@@ -5,9 +5,9 @@ from pathlib import Path
 import unittest
 
 import test_qwen3_session as fixture
-from fastllm_pytools.qwen3_process_session import Qwen3ProcessSession
-from fastllm_pytools.tp_graph import validate_allreduce
-from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+from weaveinfer.tp_graph import validate_allreduce
+from weaveinfer.util import make_normal_parser, make_normal_llm_model
 from run_qwen3_decode import verify_allreduce
 
 

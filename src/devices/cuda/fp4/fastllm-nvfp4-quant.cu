@@ -20,17 +20,17 @@ namespace {
 #if defined(__CUDA_ARCH__) && \
     (__CUDA_ARCH__ == 1010 || __CUDA_ARCH__ == 1100 || \
      __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
-#define FASTLLM_NVFP4_MAX_THREADS_PER_SM 1536
+#define WEAVEINFER_NVFP4_MAX_THREADS_PER_SM 1536
 #else
-#define FASTLLM_NVFP4_MAX_THREADS_PER_SM 2048
+#define WEAVEINFER_NVFP4_MAX_THREADS_PER_SM 2048
 #endif
-#define FASTLLM_NVFP4_BLOCKS_PER_SM \
-    (((FASTLLM_NVFP4_MAX_THREADS_PER_SM / 512) < 4) \
-         ? (FASTLLM_NVFP4_MAX_THREADS_PER_SM / 512) : 4)
+#define WEAVEINFER_NVFP4_BLOCKS_PER_SM \
+    (((WEAVEINFER_NVFP4_MAX_THREADS_PER_SM / 512) < 4) \
+         ? (WEAVEINFER_NVFP4_MAX_THREADS_PER_SM / 512) : 4)
 
 static int Nvfp4BlocksPerSm(int blockThreads) {
     int device = 0;
-    int maxThreadsPerSm = FASTLLM_NVFP4_MAX_THREADS_PER_SM;
+    int maxThreadsPerSm = WEAVEINFER_NVFP4_MAX_THREADS_PER_SM;
     if (cudaGetDevice(&device) == cudaSuccess) {
         cudaDeviceGetAttribute(&maxThreadsPerSm,
                                cudaDevAttrMaxThreadsPerMultiProcessor, device);
@@ -57,7 +57,7 @@ struct Nvfp4CachedLaunchProperties {
     int device = -1;
     int arch = 0;
     int multiprocessorCount = 1;
-    int maxThreadsPerSm = FASTLLM_NVFP4_MAX_THREADS_PER_SM;
+    int maxThreadsPerSm = WEAVEINFER_NVFP4_MAX_THREADS_PER_SM;
 };
 
 /**
@@ -80,7 +80,7 @@ static bool GetCachedNvfp4LaunchProperties(
     if (cached.device != device) {
         // GPU发生变化时一次性读取所有启动属性；只有全部成功才发布缓存。
         int major = 0, minor = 0, multiprocessorCount = 1;
-        int maxThreadsPerSm = FASTLLM_NVFP4_MAX_THREADS_PER_SM;
+        int maxThreadsPerSm = WEAVEINFER_NVFP4_MAX_THREADS_PER_SM;
         if (cudaDeviceGetAttribute(
                 &major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
             cudaDeviceGetAttribute(
@@ -102,26 +102,26 @@ static bool GetCachedNvfp4LaunchProperties(
 }
 
 template <typename T>
-__global__ void __launch_bounds__(512, FASTLLM_NVFP4_BLOCKS_PER_SM)
+__global__ void __launch_bounds__(512, WEAVEINFER_NVFP4_BLOCKS_PER_SM)
 FastllmNvfp4QuantKernel(
         const T *__restrict__ input, uint8_t *__restrict__ output,
         uint8_t *__restrict__ outputScales, int rows, int columns,
         int paddedColumns,
         int roundedRows, int kTiles, float globalScale) {
     const int pack = blockIdx.y * blockDim.x + threadIdx.x;
-    const int packs = paddedColumns / fastllm_nvfp4::kElementsPerThread;
+    const int packs = paddedColumns / weaveinfer_nvfp4::kElementsPerThread;
     if (pack >= packs) return;
     for (int row = blockIdx.x; row < roundedRows; row += gridDim.x) {
-        fastllm_nvfp4::PackedVec<T> values;
-        const int element = pack * fastllm_nvfp4::kElementsPerThread;
+        weaveinfer_nvfp4::PackedVec<T> values;
+        const int element = pack * weaveinfer_nvfp4::kElementsPerThread;
         const bool valid = row < rows && element < columns;
         const T *source = valid ? input + (size_t)row * columns + element : input;
-        fastllm_nvfp4::LoadOrZero(values, source, valid);
-        uint8_t *scale = fastllm_nvfp4::QuantScaleAddress(
+        weaveinfer_nvfp4::LoadOrZero(values, source, valid);
+        uint8_t *scale = weaveinfer_nvfp4::QuantScaleAddress(
             row, pack, kTiles, outputScales);
-        const auto packed = fastllm_nvfp4::Quantize(values, globalScale, scale);
+        const auto packed = weaveinfer_nvfp4::Quantize(values, globalScale, scale);
         if (row < rows) {
-            fastllm_nvfp4::StoreFp4(
+            weaveinfer_nvfp4::StoreFp4(
                 output + (size_t)row * (paddedColumns / 2) + element / 2, packed);
         }
     }
@@ -148,29 +148,29 @@ FastllmNvfp4QuantKernel(
  * @param globalScale FP32全局scale；与局部scale共同还原量化值。
  */
 template <typename T>
-__global__ void __launch_bounds__(512, FASTLLM_NVFP4_BLOCKS_PER_SM)
+__global__ void __launch_bounds__(512, WEAVEINFER_NVFP4_BLOCKS_PER_SM)
 FastllmSiluMulNvfp4QuantOptimizedKernel(
         const T *__restrict__ input, uint8_t *__restrict__ output,
         uint8_t *__restrict__ outputScales, int rows, int hidden,
         int paddedHidden, int kTiles, float globalScale) {
     const int pack = blockIdx.y * blockDim.x + threadIdx.x;
-    const int packs = paddedHidden / fastllm_nvfp4::kElementsPerThread;
+    const int packs = paddedHidden / weaveinfer_nvfp4::kElementsPerThread;
     if (pack >= packs) return;
     // scale缓冲区仍按128行分块分配，但融合量化只处理真实输入行。
     // CUTLASS GEMM的逻辑M就是rows，不会读取M维补齐区域。
     for (int row = blockIdx.x; row < rows; row += gridDim.x) {
-        fastllm_nvfp4::PackedVec<T> gate, up;
-        const int element = pack * fastllm_nvfp4::kElementsPerThread;
+        weaveinfer_nvfp4::PackedVec<T> gate, up;
+        const int element = pack * weaveinfer_nvfp4::kElementsPerThread;
         const bool valid = row < rows && element < hidden;
         const T *rowInput = valid ? input + (size_t)row * hidden * 2 : input;
-        fastllm_nvfp4::LoadOrZero(gate, rowInput + element, valid);
-        fastllm_nvfp4::LoadOrZero(up, rowInput + hidden + element, valid);
-        auto activated = fastllm_nvfp4::SiluMul(gate, up);
-        uint8_t *scale = fastllm_nvfp4::QuantScaleAddress(
+        weaveinfer_nvfp4::LoadOrZero(gate, rowInput + element, valid);
+        weaveinfer_nvfp4::LoadOrZero(up, rowInput + hidden + element, valid);
+        auto activated = weaveinfer_nvfp4::SiluMul(gate, up);
+        uint8_t *scale = weaveinfer_nvfp4::QuantScaleAddress(
             row, pack, kTiles, outputScales);
-        const auto packed = fastllm_nvfp4::Quantize(activated, globalScale, scale);
+        const auto packed = weaveinfer_nvfp4::Quantize(activated, globalScale, scale);
         if (row < rows) {
-            fastllm_nvfp4::StoreFp4(
+            weaveinfer_nvfp4::StoreFp4(
                 output + (size_t)row * (paddedHidden / 2) + element / 2, packed);
         }
     }
@@ -187,21 +187,21 @@ __global__ void FastllmSiluMulNvfp4QuantBaselineKernel(
         uint8_t *__restrict__ outputScales, int rows, int hidden,
         int paddedHidden, int roundedRows, int kTiles, float globalScale) {
     const int pack = blockIdx.y * blockDim.x + threadIdx.x;
-    const int packs = paddedHidden / fastllm_nvfp4::kElementsPerThread;
+    const int packs = paddedHidden / weaveinfer_nvfp4::kElementsPerThread;
     if (pack >= packs) return;
     for (int row = blockIdx.x; row < roundedRows; row += gridDim.x) {
-        fastllm_nvfp4::PackedVec<T> gate, up;
-        const int element = pack * fastllm_nvfp4::kElementsPerThread;
+        weaveinfer_nvfp4::PackedVec<T> gate, up;
+        const int element = pack * weaveinfer_nvfp4::kElementsPerThread;
         const bool valid = row < rows && element < hidden;
         const T *rowInput = valid ? input + (size_t)row * hidden * 2 : input;
-        fastllm_nvfp4::LoadOrZero(gate, rowInput + element, valid);
-        fastllm_nvfp4::LoadOrZero(up, rowInput + hidden + element, valid);
-        auto activated = fastllm_nvfp4::SiluMul(gate, up);
-        uint8_t *scale = fastllm_nvfp4::QuantScaleAddress(
+        weaveinfer_nvfp4::LoadOrZero(gate, rowInput + element, valid);
+        weaveinfer_nvfp4::LoadOrZero(up, rowInput + hidden + element, valid);
+        auto activated = weaveinfer_nvfp4::SiluMul(gate, up);
+        uint8_t *scale = weaveinfer_nvfp4::QuantScaleAddress(
             row, pack, kTiles, outputScales);
-        const auto packed = fastllm_nvfp4::Quantize(activated, globalScale, scale);
+        const auto packed = weaveinfer_nvfp4::Quantize(activated, globalScale, scale);
         if (row < rows) {
-            fastllm_nvfp4::StoreFp4(
+            weaveinfer_nvfp4::StoreFp4(
                 output + (size_t)row * (paddedHidden / 2) + element / 2, packed);
         }
     }
@@ -242,7 +242,7 @@ __global__ void FastllmNvfp4Block16ToCutlassKernel(
             reinterpret_cast<uint64_t *>(
                 packedWeight + (size_t)row * (paddedColumns / 2))[group] = packed;
         }
-        *fastllm_nvfp4::SwizzledScaleAddress(row, group, kTiles, weightScales) = scaleByte;
+        *weaveinfer_nvfp4::SwizzledScaleAddress(row, group, kTiles, weightScales) = scaleByte;
     }
 }
 
@@ -261,8 +261,8 @@ template <typename T>
 static bool LaunchQuant(const void *input, uint8_t *output, uint8_t *scales,
                         int rows, int columns, int paddedColumns, float globalScale,
                         cudaStream_t stream) {
-    const int packs = paddedColumns / fastllm_nvfp4::kElementsPerThread;
-    const int realPacks = std::max(1, columns / fastllm_nvfp4::kElementsPerThread);
+    const int packs = paddedColumns / weaveinfer_nvfp4::kElementsPerThread;
+    const int realPacks = std::max(1, columns / weaveinfer_nvfp4::kElementsPerThread);
     const int threads = std::min(512, realPacks);
     const int roundedRows = (rows + 127) / 128 * 128;
     const int kTiles = (paddedColumns + 63) / 64;
@@ -303,9 +303,9 @@ static bool LaunchQuantCached(
         int rows, int columns, int paddedColumns, float globalScale,
         const Nvfp4CachedLaunchProperties &properties,
         cudaStream_t stream) {
-    const int packs = paddedColumns / fastllm_nvfp4::kElementsPerThread;
+    const int packs = paddedColumns / weaveinfer_nvfp4::kElementsPerThread;
     const int realPacks = std::max(
-        1, columns / fastllm_nvfp4::kElementsPerThread);
+        1, columns / weaveinfer_nvfp4::kElementsPerThread);
     const int threads = std::min(512, realPacks);
     const int roundedRows = (rows + 127) / 128 * 128;
     const int kTiles = (paddedColumns + 63) / 64;
@@ -333,8 +333,8 @@ static bool LaunchSiluMulQuantOptimized(
         const void *input, uint8_t *output, uint8_t *scales,
         int rows, int hidden, int paddedHidden, float globalScale,
         cudaStream_t stream) {
-    const int packs = paddedHidden / fastllm_nvfp4::kElementsPerThread;
-    const int realPacks = std::max(1, hidden / fastllm_nvfp4::kElementsPerThread);
+    const int packs = paddedHidden / weaveinfer_nvfp4::kElementsPerThread;
+    const int realPacks = std::max(1, hidden / weaveinfer_nvfp4::kElementsPerThread);
     const int threads = std::min(512, realPacks);
     const int kTiles = (paddedHidden + 63) / 64;
     const int gridY = (packs + threads - 1) / threads;
@@ -376,8 +376,8 @@ static bool LaunchSiluMulQuantCached(
         int rows, int hidden, int paddedHidden, float globalScale,
         const Nvfp4CachedLaunchProperties &properties,
         cudaStream_t stream) {
-    const int packs = paddedHidden / fastllm_nvfp4::kElementsPerThread;
-    const int realPacks = std::max(1, hidden / fastllm_nvfp4::kElementsPerThread);
+    const int packs = paddedHidden / weaveinfer_nvfp4::kElementsPerThread;
+    const int realPacks = std::max(1, hidden / weaveinfer_nvfp4::kElementsPerThread);
     const int threads = std::min(512, realPacks);
     const int kTiles = (paddedHidden + 63) / 64;
     const int gridY = (packs + threads - 1) / threads;
@@ -408,7 +408,7 @@ static bool LaunchSiluMulQuantBaseline(
         const void *input, uint8_t *output, uint8_t *scales,
         int rows, int hidden, int paddedHidden, float globalScale,
         cudaStream_t stream) {
-    const int packs = paddedHidden / fastllm_nvfp4::kElementsPerThread;
+    const int packs = paddedHidden / weaveinfer_nvfp4::kElementsPerThread;
     const int threads = std::min(256, packs);
     const int roundedRows = (rows + 127) / 128 * 128;
     const int kTiles = (paddedHidden + 63) / 64;
@@ -420,18 +420,18 @@ static bool LaunchSiluMulQuantBaseline(
     return cudaGetLastError() == cudaSuccess;
 }
 
-#undef FASTLLM_NVFP4_BLOCKS_PER_SM
-#undef FASTLLM_NVFP4_MAX_THREADS_PER_SM
+#undef WEAVEINFER_NVFP4_BLOCKS_PER_SM
+#undef WEAVEINFER_NVFP4_MAX_THREADS_PER_SM
 
 } // namespace
 
 size_t FastllmCudaNvfp4SwizzledScaleBytes(int rows, int columns) {
     return rows > 0 && columns > 0 && columns % 16 == 0
-        ? fastllm_nvfp4::SwizzledScaleBytes(rows, columns) : 0;
+        ? weaveinfer_nvfp4::SwizzledScaleBytes(rows, columns) : 0;
 }
 
 bool FastllmCudaNvfp4QuantizeActivation(
-        const void *input, fastllm::DataType inputType,
+        const void *input, weaveinfer::DataType inputType,
         uint8_t *output, uint8_t *outputScales,
         int rows, int columns, float globalScale, void *streamPtr) {
     return FastllmCudaNvfp4QuantizeActivationPadded(
@@ -440,7 +440,7 @@ bool FastllmCudaNvfp4QuantizeActivation(
 }
 
 bool FastllmCudaNvfp4QuantizeActivationPadded(
-        const void *input, fastllm::DataType inputType,
+        const void *input, weaveinfer::DataType inputType,
         uint8_t *output, uint8_t *outputScales,
         int rows, int columns, int paddedColumns,
         float globalScale, void *streamPtr) {
@@ -453,12 +453,12 @@ bool FastllmCudaNvfp4QuantizeActivationPadded(
         return false;
     }
     cudaStream_t stream = streamPtr == nullptr ? 0 : static_cast<cudaStream_t>(streamPtr);
-    if (inputType == fastllm::DataType::FLOAT16) {
+    if (inputType == weaveinfer::DataType::FLOAT16) {
         return LaunchQuantCached<half>(
             input, output, outputScales, rows, columns, paddedColumns,
             globalScale, properties, stream);
     }
-    if (inputType == fastllm::DataType::BFLOAT16) {
+    if (inputType == weaveinfer::DataType::BFLOAT16) {
         return LaunchQuantCached<__nv_bfloat16>(
             input, output, outputScales, rows, columns, paddedColumns,
             globalScale, properties, stream);
@@ -467,7 +467,7 @@ bool FastllmCudaNvfp4QuantizeActivationPadded(
 }
 
 bool FastllmCudaSiluMulNvfp4Quantize(
-        const void *input, fastllm::DataType inputType,
+        const void *input, weaveinfer::DataType inputType,
         uint8_t *output, uint8_t *outputScales,
         int rows, int hidden, float globalScale, void *streamPtr) {
     return FastllmCudaSiluMulNvfp4QuantizePadded(
@@ -500,7 +500,7 @@ bool FastllmCudaSiluMulNvfp4Quantize(
  *         false，异步执行错误需由调用方同步后取得。
  */
 bool FastllmCudaSiluMulNvfp4QuantizeVersion(
-        const void *input, fastllm::DataType inputType,
+        const void *input, weaveinfer::DataType inputType,
         uint8_t *output, uint8_t *outputScales,
         int rows, int hidden, float globalScale,
         FastllmCudaNvfp4SiluMulVersion version, void *streamPtr) {
@@ -513,12 +513,12 @@ bool FastllmCudaSiluMulNvfp4QuantizeVersion(
     if (version == FastllmCudaNvfp4SiluMulVersion::Cached) {
         Nvfp4CachedLaunchProperties properties;
         if (!GetCachedNvfp4LaunchProperties(properties)) return false;
-        if (inputType == fastllm::DataType::FLOAT16) {
+        if (inputType == weaveinfer::DataType::FLOAT16) {
             return LaunchSiluMulQuantCached<half>(
                 input, output, outputScales, rows, hidden, hidden,
                 globalScale, properties, stream);
         }
-        if (inputType == fastllm::DataType::BFLOAT16) {
+        if (inputType == weaveinfer::DataType::BFLOAT16) {
             return LaunchSiluMulQuantCached<__nv_bfloat16>(
                 input, output, outputScales, rows, hidden, hidden,
                 globalScale, properties, stream);
@@ -527,7 +527,7 @@ bool FastllmCudaSiluMulNvfp4QuantizeVersion(
     }
     // 保留旧版本原有的逐次能力检查，使多版本benchmark只比较指定改动。
     if (!FastllmNvfp4RuntimeSupported()) return false;
-    if (inputType == fastllm::DataType::FLOAT16) {
+    if (inputType == weaveinfer::DataType::FLOAT16) {
         return version == FastllmCudaNvfp4SiluMulVersion::Baseline
             ? LaunchSiluMulQuantBaseline<half>(
                   input, output, outputScales, rows, hidden, hidden,
@@ -536,7 +536,7 @@ bool FastllmCudaSiluMulNvfp4QuantizeVersion(
                   input, output, outputScales, rows, hidden, hidden,
                   globalScale, stream);
     }
-    if (inputType == fastllm::DataType::BFLOAT16) {
+    if (inputType == weaveinfer::DataType::BFLOAT16) {
         return version == FastllmCudaNvfp4SiluMulVersion::Baseline
             ? LaunchSiluMulQuantBaseline<__nv_bfloat16>(
                   input, output, outputScales, rows, hidden, hidden,
@@ -573,7 +573,7 @@ bool FastllmCudaSiluMulNvfp4QuantizeVersion(
  * @return 参数、GPU架构和kernel启动均成功时返回true，否则返回false。
  */
 bool FastllmCudaSiluMulNvfp4QuantizePadded(
-        const void *input, fastllm::DataType inputType,
+        const void *input, weaveinfer::DataType inputType,
         uint8_t *output, uint8_t *outputScales,
         int rows, int hidden, int paddedHidden,
         float globalScale, void *streamPtr) {
@@ -586,12 +586,12 @@ bool FastllmCudaSiluMulNvfp4QuantizePadded(
     Nvfp4CachedLaunchProperties properties;
     if (!GetCachedNvfp4LaunchProperties(properties)) return false;
     cudaStream_t stream = streamPtr == nullptr ? 0 : static_cast<cudaStream_t>(streamPtr);
-    if (inputType == fastllm::DataType::FLOAT16) {
+    if (inputType == weaveinfer::DataType::FLOAT16) {
         return LaunchSiluMulQuantCached<half>(
             input, output, outputScales, rows, hidden,
             paddedHidden, globalScale, properties, stream);
     }
-    if (inputType == fastllm::DataType::BFLOAT16) {
+    if (inputType == weaveinfer::DataType::BFLOAT16) {
         return LaunchSiluMulQuantCached<__nv_bfloat16>(
             input, output, outputScales, rows, hidden,
             paddedHidden, globalScale, properties, stream);

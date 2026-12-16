@@ -91,7 +91,7 @@ EP 单独验证 `--cpu-offload-params experts.0`。只有持有 E0 的 rank 卸�
 
 实际使用磁盘分层的层还受 CPU 专家缓存行数限制。手动指定的有效槽位数超过磁盘层容量时启动报错。[SGLang 容量规则](https://docs.sglang.io/docs/advanced_features/paged_experts#choosing-k) · [按层确定有效 K，method.py:475](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/method.py#L475) · [磁盘层容量校验，disk_tier.py:209](https://github.com/sgl-project/sglang/blob/dd93fc66f723949afb5fb2c8b06446f200a14568/python/sglang/srt/layers/moe/paged_experts/disk_tier.py#L209)
 
-`auto` 模式复用 FastLLM 的两个现有参数。显式设置 `--tokens T` 时，按 T 个 token 折算总 KV 页数。未指定总量时，默认按一个请求的上下文长度规划 KV；服务端可用 `--max-context-length L`（别名 `--max_context_length`）限制单请求输入和输出合计长度，缺省参考模型上下文。两个参数同时指定时，T 管共享池，L 管单请求。[上下文参数，util.py:585](../../tools/fastllm_pytools/util.py#L585) · [总 token 参数，util.py:535](../../tools/fastllm_pytools/util.py#L535) · [页数换算，basellm.cpp:5249](../../src/models/basellm.cpp#L5249)
+`auto` 模式复用 FastLLM 的两个现有参数。显式设置 `--tokens T` 时，按 T 个 token 折算总 KV 页数。未指定总量时，默认按一个请求的上下文长度规划 KV；服务端可用 `--max-context-length L`（别名 `--max_context_length`）限制单请求输入和输出合计长度，缺省参考模型上下文。两个参数同时指定时，T 管共享池，L 管单请求。[上下文参数，util.py:585](../../tools/weaveinfer/util.py#L585) · [总 token 参数，util.py:535](../../tools/weaveinfer/util.py#L535) · [页数换算，basellm.cpp:5249](../../src/models/basellm.cpp#L5249)
 
 **验收示例**　每层有 4 个专家、`top_k=2`。比较省略参数与显式 `auto` 在相同预算下的结果，并覆盖每层能放 2 个和 4 个专家的显存边界。在足够放下全部专家时，手动设 2 仍只建两个槽，设 4 或 5 均驻留全部四个。设 1 低于 `top_k`，应报错；0、负数和非 `auto` 的非整数值也应报错。逐层核对实际槽位数。
 

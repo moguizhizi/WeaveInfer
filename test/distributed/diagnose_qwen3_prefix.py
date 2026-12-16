@@ -12,9 +12,9 @@ import sys
 import uuid
 
 from run_process_tp import ROOT, capture, save_report
-from fastllm_pytools.qwen3_process_chat import validate_request
-from fastllm_pytools.qwen3_process_session import BACKEND, EMPTY, Qwen3ProcessSession
-from fastllm_pytools.tp_graph import validate_graph, validate_prefix
+from weaveinfer.qwen3_process_chat import validate_request
+from weaveinfer.qwen3_process_session import BACKEND, EMPTY, Qwen3ProcessSession
+from weaveinfer.tp_graph import validate_graph, validate_prefix
 
 
 def validate_trace(report, request, vocab, graph, reused):

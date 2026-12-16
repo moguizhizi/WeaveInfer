@@ -54,18 +54,18 @@ static bool Fp8MarlinDeviceSupported() {
     }
     int arch = major * 10 + minor;
     bool defaultEnabled = true;
-#if defined(FASTLLM_CUTLASS_FP8_ENABLE_SM120)
+#if defined(WEAVEINFER_CUTLASS_FP8_ENABLE_SM120)
     defaultEnabled = defaultEnabled && arch != 120;
 #endif
-#if defined(FASTLLM_CUTLASS_FP8_ENABLE_SM121)
+#if defined(WEAVEINFER_CUTLASS_FP8_ENABLE_SM121)
     defaultEnabled = defaultEnabled && arch != 121;
 #endif
     return arch >= 75 &&
-           Fp8MarlinEnvFlagDefaultEnabled("FASTLLM_CUDA_FP8_MARLIN", defaultEnabled);
+           Fp8MarlinEnvFlagDefaultEnabled("WEAVEINFER_CUDA_FP8_MARLIN", defaultEnabled);
 #endif
 }
 
-static bool HasFp8MarlinOnDevice(const fastllm::Data &weight) {
+static bool HasFp8MarlinOnDevice(const weaveinfer::Data &weight) {
     return (int)weight.extraCudaData.size() > FP8_MARLIN_WORKSPACE_IDX &&
            weight.cudaData != nullptr &&
            weight.extraCudaData[FP8_MARLIN_WORKSPACE_IDX] != nullptr &&
@@ -169,7 +169,7 @@ __global__ void FastllmFp8MarlinLayoutGemvKernel(
     }
 }
 
-static void BuildFp8MarlinPermutedScales(const fastllm::Data &weight, int m, int k,
+static void BuildFp8MarlinPermutedScales(const weaveinfer::Data &weight, int m, int k,
                                          std::vector<half> &outScales) {
     const int blockM = weight.blockM;
     const int blockK = weight.blockK;
@@ -204,7 +204,7 @@ static void BuildFp8MarlinPermutedScales(const fastllm::Data &weight, int m, int
     }
 }
 
-static bool EnsureFp8MarlinOnDevice(fastllm::Data &weight, int m, int k) {
+static bool EnsureFp8MarlinOnDevice(weaveinfer::Data &weight, int m, int k) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
     if (HasFp8MarlinOnDevice(weight)) return true;
@@ -293,15 +293,15 @@ static bool EnsureFp8MarlinOnDevice(fastllm::Data &weight, int m, int k) {
 }  // namespace
 
 extern "C" bool FastllmCudaHasFp8MarlinLayout(
-        const fastllm::Data &weight) {
+        const weaveinfer::Data &weight) {
     return HasFp8MarlinOnDevice(weight);
 }
 
 extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatFP8E4M3(
-        const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias,
-        fastllm::Data &output, int n, int m, int k) {
+        const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias,
+        weaveinfer::Data &output, int n, int m, int k) {
     if (!Fp8MarlinDeviceSupported() || n < 1 ||
-        weight.dataType != fastllm::DataType::FP8_E4M3 ||
+        weight.dataType != weaveinfer::DataType::FP8_E4M3 ||
         weight.blockM != FP8_GROUP_SIZE || weight.blockK != FP8_GROUP_SIZE ||
         m % 64 != 0 || k % 64 != 0 || m % FP8_GROUP_SIZE != 0) {
         return false;

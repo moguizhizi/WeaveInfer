@@ -15,8 +15,8 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_full import request
-from fastllm_pytools.qwen_moe_process_session import QwenMoeProcessSession
-from fastllm_pytools.moe_batch_invariant import BACKEND
+from weaveinfer.qwen_moe_process_session import QwenMoeProcessSession
+from weaveinfer.moe_batch_invariant import BACKEND
 
 
 def compare_tokens(actual, expected):

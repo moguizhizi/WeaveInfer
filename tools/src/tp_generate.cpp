@@ -22,7 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-using namespace fastllm::distributed;
+using namespace weaveinfer::distributed;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {

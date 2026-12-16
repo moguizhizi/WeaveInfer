@@ -182,21 +182,21 @@ def server_spec(args, backend, max_batch):
         if args.flm_attention_backend_strict:
             command.append("--attention-backend-strict")
         env = os.environ.copy()
-        env["FASTLLM_CUDA_GRAPH"] = "1"
-        env.pop("FASTLLM_CUDA_GRAPH_TRACE", None)
-        env.pop("FASTLLM_CUDA_NVFP4_TRACE", None)
+        env["WEAVEINFER_CUDA_GRAPH"] = "1"
+        env.pop("WEAVEINFER_CUDA_GRAPH_TRACE", None)
+        env.pop("WEAVEINFER_CUDA_NVFP4_TRACE", None)
         if args.quantization == "w8a8":
-            env["FASTLLM_CUDA_W8A8"] = "1"
-            env["FASTLLM_CUDA_W8A8_STRICT"] = "1"
+            env["WEAVEINFER_CUDA_W8A8"] = "1"
+            env["WEAVEINFER_CUDA_W8A8_STRICT"] = "1"
         elif args.quantization == "nvfp4":
-            env["FASTLLM_CUDA_NVFP4_W4A4"] = "1"
-            env["FASTLLM_CUDA_NVFP4_W4A4_STRICT"] = "1"
-            env["FASTLLM_CUDA_MOE_NVFP4_W4A4"] = "1"
-            env["FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT"] = "1"
+            env["WEAVEINFER_CUDA_NVFP4_W4A4"] = "1"
+            env["WEAVEINFER_CUDA_NVFP4_W4A4_STRICT"] = "1"
+            env["WEAVEINFER_CUDA_MOE_NVFP4_W4A4"] = "1"
+            env["WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT"] = "1"
         elif args.quantization == "a16":
-            for key in ("FASTLLM_CUDA_NVFP4_W4A4", "FASTLLM_CUDA_NVFP4_W4A4_STRICT",
-                        "FASTLLM_CUDA_MOE_NVFP4_W4A4", "FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT",
-                        "FASTLLM_CUDA_W8A8", "FASTLLM_CUDA_W8A8_STRICT"):
+            for key in ("WEAVEINFER_CUDA_NVFP4_W4A4", "WEAVEINFER_CUDA_NVFP4_W4A4_STRICT",
+                        "WEAVEINFER_CUDA_MOE_NVFP4_W4A4", "WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT",
+                        "WEAVEINFER_CUDA_W8A8", "WEAVEINFER_CUDA_W8A8_STRICT"):
                 env.pop(key, None)
         return command, env, "nvfp4-performance"
 
@@ -576,7 +576,7 @@ def ordered_categories(categories):
 
 def kernel_match_signature(name):
     """生成跨FastLLM/vLLM名称空间的保守Kernel匹配签名。"""
-    is_fastllm_cutlass = "fastllm_w8a8_dense_detail::DenseKernel" in name
+    is_fastllm_cutlass = "weaveinfer_w8a8_dense_detail::DenseKernel" in name
     is_vllm_cutlass = "vllm::cutlass_3x_gemm" in name
     if is_fastllm_cutlass or is_vllm_cutlass:
         shapes = re.findall(r"cute::C<\(int\)(\d+)>", name)

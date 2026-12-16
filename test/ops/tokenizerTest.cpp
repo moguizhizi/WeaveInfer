@@ -78,20 +78,20 @@ void ParseArgs(int argc, char **argv, RunConfig &config) {
 
 int main(int argc, char **argv) {
     RunConfig config;
-    fastllm::GenerationConfig generationConfig;
+    weaveinfer::GenerationConfig generationConfig;
     ParseArgs(argc, argv, config);
 
-    if (!fastllm::FileExists(config.path)) {
+    if (!weaveinfer::FileExists(config.path)) {
         printf("模型文件 %s 不存在！\n", config.path.c_str());
         exit(0);
     }
-    bool isHFDir = fastllm::FileExists(config.path + "/config.json") || fastllm::FileExists(config.path + "config.json");
-    auto model = !isHFDir ? fastllm::CreateLLMModelFromFile(config.path) : fastllm::CreateLLMTokenizerFromHF(config.path);
+    bool isHFDir = weaveinfer::FileExists(config.path + "/config.json") || weaveinfer::FileExists(config.path + "config.json");
+    auto model = !isHFDir ? weaveinfer::CreateLLMModelFromFile(config.path) : weaveinfer::CreateLLMTokenizerFromHF(config.path);
     for (auto &it : config.eosToken) {
         generationConfig.stop_token_ids.insert(model->weight.tokenizer.GetTokenId(it));
     }
     std::string systemConfig = config.systemPrompt;
-    fastllm::ChatMessages *messages = systemConfig.empty() ? new fastllm::ChatMessages() : new fastllm::ChatMessages({{"system", systemConfig}});
+    weaveinfer::ChatMessages *messages = systemConfig.empty() ? new weaveinfer::ChatMessages() : new weaveinfer::ChatMessages({{"system", systemConfig}});
 
     modelType = model->model_type;
     printf("欢迎使用 %s 模型. 输入内容对话，reset清空历史记录，stop退出程序.\n", modelType.c_str());
@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
 #else
         printf("%s\n", prompt.c_str());
 #endif
-        fastllm::Data inputTokenData = model->weight.tokenizer.Encode(prompt);
+        weaveinfer::Data inputTokenData = model->weight.tokenizer.Encode(prompt);
         std::vector<int> inputTokens;
         inputTokens.resize(1);
         for (int i = 0; i < inputTokenData.Count(0); i++) {

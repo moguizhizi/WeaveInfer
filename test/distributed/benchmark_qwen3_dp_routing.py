@@ -16,7 +16,7 @@ import benchmark_qwen3_dp as bench
 from run_process_tp import save_report
 from run_qwen3_entrypoint import verify_native
 from run_qwen3_prefill import require
-from fastllm_pytools.qwen3_process_session import GenerationCancelled
+from weaveinfer.qwen3_process_session import GenerationCancelled
 
 
 def workload(seed, vocab):

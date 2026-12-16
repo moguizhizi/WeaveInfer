@@ -23,7 +23,7 @@ import numpy as np
 from run_process_tp import ROOT, capture, case_process, parse_report, save_report, wait_case
 from run_qwen3_shards import tensor_shapes
 from run_weight_offload import ENABLE, args_for
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.weight_offload import worker_environment
 from generation_alignment import compare_generation_all
 
 MIB = 1 << 20
@@ -161,7 +161,7 @@ def flags_for(mode, step, *, budget_gib=1):
 def invoke(build, model, folder, devices, row, sizes):
     flags = flags_for(row['mode'], row['step'], budget_gib=math.ceil(sizes[TARGET] / (1 << 30)))
     env = worker_environment(args_for(model, flags + ['--threads', '1'], folder, devices))
-    env.update(FASTLLM_WEIGHT_OFFLOAD_TRACE='1', FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
+    env.update(WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1', WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS=','.join(sizes))
     request = folder / 'request.json'
     request.write_text(json.dumps(REQUEST))
     command = [str(build / 'weaveinfer_tp_generate'), '--worker', str(build / 'weaveinfer_tp_worker'),
@@ -169,8 +169,8 @@ def invoke(build, model, folder, devices, row, sizes):
                '--trace-logits', '1', '--page-size', '128', '--tokens', '256']
     if row.get('max_tensor_bytes') is not None:
         command.extend(['--max-tensor-bytes', str(row['max_tensor_bytes'])])
-    keys = ('FASTLLM_WORKER_WEIGHT_OFFLOAD', 'FASTLLM_WEIGHT_OFFLOAD_TRACE', 'FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS',
-            'CUDA_VISIBLE_DEVICES', 'FASTLLM_CUDA_GRAPH', 'CUDA_MODULE_LOADING')
+    keys = ('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', 'WEAVEINFER_WEIGHT_OFFLOAD_TRACE', 'WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS',
+            'CUDA_VISIBLE_DEVICES', 'WEAVEINFER_CUDA_GRAPH', 'CUDA_MODULE_LOADING')
     row.update(flags=flags, command=shlex.join(command), environment={k: env.get(k) for k in keys})
     (folder / 'command.json').write_text(json.dumps(row, indent=2))
     stdout, stderr = folder / 'stdout.log', folder / 'stderr.log'

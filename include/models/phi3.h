@@ -2,8 +2,8 @@
 // Created by tylunasli on 9/13/24.
 //
 
-#ifndef FASTLLM_PHI3_H
-#define FASTLLM_PHI3_H
+#ifndef WEAVEINFER_PHI3_H
+#define WEAVEINFER_PHI3_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -11,7 +11,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Phi3Model : public LlamaModel {
     public:
         Phi3Model(); // 构造函数
@@ -54,4 +54,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_PHI3_H
+#endif //WEAVEINFER_PHI3_H

@@ -2,11 +2,11 @@
 // Created by huangyuyang on 4/29/25.
 //
 
-#ifndef FASTLLM_QWEN3_H
-#define FASTLLM_QWEN3_H
+#ifndef WEAVEINFER_QWEN3_H
+#define WEAVEINFER_QWEN3_H
 
 #include "basellm.h"
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
 #include "thread_weight_offload.h"
 #endif
 #include "cmath"
@@ -18,13 +18,13 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace fastllm {
+namespace weaveinfer {
     class Qwen3Model: public basellm {
     public:
         Qwen3Model (); // 构造函数
 
         virtual ~Qwen3Model() override;
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         /** HF 权重整理及计算类型确定后，在第一次 warmup 前安装单卡 Eager 卸载器。 */
         void ConfigureWeightOffload(const std::string &config, int device);
 #endif
@@ -114,7 +114,7 @@ namespace fastllm {
         std::pair<std::vector<float>, std::vector<float>> UpdateRotaryPosEmb(float base, float factor, int seqLen = 0); // 更新位置编码
 
     protected:
-#ifdef FASTLLM_CUDA_WEIGHT_OFFLOAD
+#ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
         std::unique_ptr<ThreadWeightOffload> threadOffload; // 在调度线程停止后、模型参数销毁前释放。
 #endif
         bool IsThreadTensorParallelEnabled() const;
@@ -192,4 +192,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_QWEN3_H
+#endif //WEAVEINFER_QWEN3_H

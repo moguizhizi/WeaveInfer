@@ -2349,16 +2349,16 @@ if triton is not None:
         tl.store(output + offs, acc.to(COMPUTE_TYPE), mask=mask)
 
 def default_cache_dir():
-    value = os.environ.get("FASTLLM_CUDA_TRITON_CACHE_DIR")
+    value = os.environ.get("WEAVEINFER_CUDA_TRITON_CACHE_DIR")
     if value:
         return Path(value).expanduser()
     value = os.environ.get("XDG_CACHE_HOME")
     if value:
-        return Path(value).expanduser() / "fastllm" / "triton"
+        return Path(value).expanduser() / "weaveinfer" / "triton"
     value = os.environ.get("HOME")
     if value:
-        return Path(value).expanduser() / ".cache" / "fastllm" / "triton"
-    return Path("/tmp") / "fastllm-triton"
+        return Path(value).expanduser() / ".cache" / "weaveinfer" / "triton"
+    return Path("/tmp") / "weaveinfer-triton"
 
 
 def require_int(payload, name, fallback=None):

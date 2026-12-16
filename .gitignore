@@ -5,8 +5,8 @@ __pycache__/
 token
 /cmake-build-debug/
 /build*
-/pyfastllm/build/
-/pyfastllm/dist/
+/pyweaveinfer/build/
+/pyweaveinfer/dist/
 /.idea/
 /.vscode/
 /example/Win32Demo/bin/*.*

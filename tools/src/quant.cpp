@@ -46,7 +46,7 @@ void ParseArgs(int argc, char **argv, QuantConfig &config) {
 int main(int argc, char **argv) {
     QuantConfig config;
     ParseArgs(argc, argv, config);
-    auto model = fastllm::CreateLLMModelFromFile(config.path);
+    auto model = weaveinfer::CreateLLMModelFromFile(config.path);
     model->SaveLowBitModel(config.output, config.bits);
     return 0;
 }

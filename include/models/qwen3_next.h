@@ -2,8 +2,8 @@
 // Created by huangyuyang on 9/12/25.
 //
 
-#ifndef FASTLLM_QWEN3NEXT_H
-#define FASTLLM_QWEN3NEXT_H
+#ifndef WEAVEINFER_QWEN3NEXT_H
+#define WEAVEINFER_QWEN3NEXT_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class Qwen3NextModel : public basellm {
     public:
         Qwen3NextModel (); // 构造函数
@@ -89,4 +89,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_QWEN3NEXT_H
+#endif //WEAVEINFER_QWEN3NEXT_H

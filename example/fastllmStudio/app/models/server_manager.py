@@ -48,7 +48,7 @@ class ServerManager:
         port = lc.port if lc.port > 0 else _find_free_port()
         model_name = lc.model_name if lc.model_name else item.name
 
-        cmd = [sys.executable, "-m", "ftllm.cli", "serve", item.path, "--port", str(port)]
+        cmd = [sys.executable, "-m", "weaveinfer.cli", "serve", item.path, "--port", str(port)]
 
         if lc.device:
             cmd.extend(["--device", lc.device])

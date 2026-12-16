@@ -13,7 +13,7 @@ RUN apt-get update && \
 
 # bind mount 避免将安装包和 venv 压缩包另存一份到最终镜像层。
 RUN --mount=type=bind,target=/fastllm-export \
-    DEBIAN_FRONTEND=noninteractive FASTLLM_IMAGE_BUILD=1 /usr/bin/python3 /fastllm-export/export_env.py \
+    DEBIAN_FRONTEND=noninteractive WEAVEINFER_IMAGE_BUILD=1 /usr/bin/python3 /fastllm-export/export_env.py \
         restore --context /fastllm-export
 
 COPY manifest.json packages.lock system-packages.txt /opt/fastllm-image/

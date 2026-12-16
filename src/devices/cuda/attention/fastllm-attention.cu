@@ -7,11 +7,11 @@
 // host pass 与 sm_70+ 的 device pass 中启用 FlashInfer；sm_70 以下的 device pass 完全
 // 排除 FlashInfer 代码，运行期由原生分页注意力兜底。
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 700)
-#define FASTLLM_ENABLE_FLASHINFER
+#define WEAVEINFER_ENABLE_FLASHINFER
 #endif
 
 // FlashInfer includes
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
 #include "attention_impl.cuh"
 #include "attention/default_prefill_params.cuh"
 #include "attention/variants.cuh"
@@ -861,7 +861,7 @@ __global__ void FastllmSoftmaxKernelBatchInner1(uint8_t** pointer, int outer) {
         channels, nullptr, nullptr);
 }
 
-bool FastllmCudaSoftmax(const fastllm::Data &input, fastllm::Data &output, int axis) {
+bool FastllmCudaSoftmax(const weaveinfer::Data &input, weaveinfer::Data &output, int axis) {
     float *cudaInput = (float *) FastllmCudaPrepareInput(input);
     float *cudaOutput = (float *) FastllmCudaPrepareInput(output);
 
@@ -871,7 +871,7 @@ bool FastllmCudaSoftmax(const fastllm::Data &input, fastllm::Data &output, int a
     int channels = input.dims[axis];
     int inner = input.Count(axis + 1);
     if (inner == 1) {
-        if (input.dataType == fastllm::DataType::FLOAT32) {
+        if (input.dataType == weaveinfer::DataType::FLOAT32) {
             if (channels < 8) {
                 FastllmSoftmaxKernelInner1 <1> <<< outer, 1 >>> (cudaInput, cudaOutput, outer, channels);
             } else if (channels < 64) {
@@ -906,7 +906,7 @@ bool FastllmCudaSoftmax(const fastllm::Data &input, fastllm::Data &output, int a
     return true;
 }
 
-bool FastllmCudaSoftmaxBatch(fastllm::Data **inputs, fastllm::Data **outputs, int axis, int batch) {
+bool FastllmCudaSoftmaxBatch(weaveinfer::Data **inputs, weaveinfer::Data **outputs, int axis, int batch) {
     int total = 0;
     for (int b = 0; b < batch; b++) {
         auto &input = *inputs[b];
@@ -953,13 +953,13 @@ bool FastllmCudaSoftmaxBatch(fastllm::Data **inputs, fastllm::Data **outputs, in
     return true;
 }
 
-extern bool FastllmCudaPermute(fastllm::Data &input, const std::vector<int> &axis);
+extern bool FastllmCudaPermute(weaveinfer::Data &input, const std::vector<int> &axis);
 
 bool FastllmCudaHalfAttention(
-    const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
-    const fastllm::Data &mask, const fastllm::Data &output,
+    const weaveinfer::Data &q, const weaveinfer::Data &k, const weaveinfer::Data &v,
+    const weaveinfer::Data &mask, const weaveinfer::Data &output,
     int group, float scale, int maskType) {
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
     using namespace flashinfer;
 #endif
     
@@ -1011,7 +1011,7 @@ bool FastllmCudaHalfAttention(
     // 确定 mask mode - FlashInfer 的 custom mask 需要 bit-packed 格式，暂时不支持
     const bool use_custom_mask = (maskd != nullptr);
 // printf("maskType = %d, use_custom_mask = %d, batch = %d\n", maskType, use_custom_mask, batch);
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
     MaskMode mask_mode = MaskMode::kNone;
     if (maskType == 0 && !use_custom_mask && batch == 1) {
         mask_mode = MaskMode::kCausal;
@@ -1029,7 +1029,7 @@ mask_mode = MaskMode::kCausal;
     // 对于 HND 布局：
     // - stride_n (token 之间的 stride) = head_dim
     // - stride_h (head 之间的 stride) = seq_len * head_dim
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
     bool use_flashinfer = (head_dim_qk == 128 && head_dim_vo == 128 && !use_custom_mask) &&
                           FastllmCudaFlashInferSupported();
 #else
@@ -1042,7 +1042,7 @@ mask_mode = MaskMode::kCausal;
         // printf("  num_kv_heads=%u, num_qo_heads=%u, actual_batch=%u, qo_len=%u, kv_len=%u\n", num_kv_heads, num_qo_heads, actual_batch, qo_len, kv_len);
     }
     
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
     if (use_flashinfer) {
         // 为每个 batch item 调用 FlashInfer
         // q0 = batch * num_qo_heads，所以需要按 batch 循环
@@ -1141,8 +1141,8 @@ mask_mode = MaskMode::kCausal;
                 use_flashinfer = false;
                 break;
             }
-((fastllm::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
-FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
+((weaveinfer::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
+FastllmCudaPermute(*((weaveinfer::Data*)&output), {1, 0, 2});
         }
         
         if (use_flashinfer) {
@@ -1363,8 +1363,8 @@ printf("n = %d, m = %d, k = %d, spend %f s, gops = %f\n", n, m, k, spend, gops);
 }
 
 bool FastllmCudaAttention(
-    const fastllm::Data &q, const fastllm::Data &k, const fastllm::Data &v,
-    const fastllm::Data &mask, const fastllm::Data &output,
+    const weaveinfer::Data &q, const weaveinfer::Data &k, const weaveinfer::Data &v,
+    const weaveinfer::Data &mask, const weaveinfer::Data &output,
     int group, float scale, int maskType) {
     int q0 = q.dims[0], q1 = q.dims[1], q2 = q.dims[2], k0 = k.dims[0], k1 = k.dims[1], v2 = v.dims[2];
     float *qd = (float*)q.cudaData;
@@ -1505,8 +1505,8 @@ bool FastllmCudaAttention(
 
 template <typename T>
 bool DoFastllmCudaAttentionBatch(
-    fastllm::Data **q, fastllm::Data **k, fastllm::Data **v,
-    fastllm::Data **mask, fastllm::Data **output,
+    weaveinfer::Data **q, weaveinfer::Data **k, weaveinfer::Data **v,
+    weaveinfer::Data **mask, weaveinfer::Data **output,
     int group, float scale, int batch) {
     if (false) {
         half beta = __float2half_rn(0.0f), one = __float2half_rn(1.0f), hscale = __float2half_rn(scale);
@@ -1699,12 +1699,12 @@ bool DoFastllmCudaAttentionBatch(
 }
 
 bool FastllmCudaAttentionBatch(
-    fastllm::Data **q, fastllm::Data **k, fastllm::Data **v,
-    fastllm::Data **mask, fastllm::Data **output,
+    weaveinfer::Data **q, weaveinfer::Data **k, weaveinfer::Data **v,
+    weaveinfer::Data **mask, weaveinfer::Data **output,
     int group, float scale, int batch) {
-    if (q[0]->dataType == fastllm::DataType::FLOAT32) {
+    if (q[0]->dataType == weaveinfer::DataType::FLOAT32) {
         return DoFastllmCudaAttentionBatch <float> (q, k, v, mask, output, group, scale, batch);
-    } else if (q[0]->dataType == fastllm::DataType::FLOAT16) {
+    } else if (q[0]->dataType == weaveinfer::DataType::FLOAT16) {
         return DoFastllmCudaAttentionBatch <half> (q, k, v, mask, output, group, scale, batch);
     } else {
         printf("Error: attention datatype error.\n");
@@ -1713,12 +1713,12 @@ bool FastllmCudaAttentionBatch(
     }
 }
 
-bool FastllmCudaAttentionMask(fastllm::Data &input, const fastllm::Data &mask, float maskValue) {
+bool FastllmCudaAttentionMask(weaveinfer::Data &input, const weaveinfer::Data &mask, float maskValue) {
     int spatial = input.Count(2), n = input.dims[0], m = input.dims[1];
     float *cudaData = (float *) FastllmCudaPrepareInput(input);
     float *maskData = (float *) FastllmCudaPrepareInput(mask);
 
-    if (input.dataType == fastllm::DataType::FLOAT32) {
+    if (input.dataType == weaveinfer::DataType::FLOAT32) {
         FastllmAttentionMaskKernel <256> <<< n * m, 256>>>(cudaData, maskData, maskValue,
                                                        n, m, spatial);
     } else {
@@ -1732,15 +1732,15 @@ bool FastllmCudaAttentionMask(fastllm::Data &input, const fastllm::Data &mask, f
 }
 
 bool FastllmCudaMLA(
-    const fastllm::Data &qNope, const fastllm::Data &qPe,
-    const fastllm::Data &kvCache, const fastllm::Data &peCache,
-    fastllm::Data &ss, fastllm::Data &output,
+    const weaveinfer::Data &qNope, const weaveinfer::Data &qPe,
+    const weaveinfer::Data &kvCache, const weaveinfer::Data &peCache,
+    weaveinfer::Data &ss, weaveinfer::Data &output,
     float softmaxScale) {
     int b = qPe.dims[0], s = qPe.dims[1], h = qPe.dims[2], c = qNope.dims.back(), t = kvCache.dims[1], r = qPe.dims[3];
     auto fastllmCublasHandle = getFastllmCublasHandle();
     cublasStatus_t status;
 
-    if (qNope.dataType == fastllm::DataType::FLOAT32) {
+    if (qNope.dataType == weaveinfer::DataType::FLOAT32) {
         float *score = (float*)FastllmCudaMalloc(b * s * h * t * sizeof(float));
         float alpha = softmaxScale, beta0 = 0.0f, beta1 = 1.0f;
         status = cublasSgemmStridedBatched(fastllmCublasHandle,
@@ -1767,7 +1767,7 @@ bool FastllmCudaMLA(
                     &beta0,
                     (float*)output.cudaData, c, c * b * s * h, 1);
         FastllmCudaFree(score);
-    } else if (qNope.dataType == fastllm::DataType::FLOAT16) {
+    } else if (qNope.dataType == weaveinfer::DataType::FLOAT16) {
         half *score = (half*)FastllmCudaMalloc(b * s * h * t * sizeof(half));
         half alpha = __float2half_rn(softmaxScale), beta0 = __float2half_rn(0.0f), beta1 = __float2half_rn(1.0f);
         status = cublasHgemmStridedBatched(fastllmCublasHandle,
@@ -1933,72 +1933,72 @@ void FastllmCudaPagedCacheCopy(
     int pageLen,
     int numHeads,
     int headDim,
-    fastllm::DataType dstType,
+    weaveinfer::DataType dstType,
     uint8_t *inputData,
-    fastllm::DataType srcType,
+    weaveinfer::DataType srcType,
     int seqLen,
     int inputOffset,
     int copyLen,
     int pageOffset) {
-    if (srcType == fastllm::DataType::FLOAT32) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    if (srcType == weaveinfer::DataType::FLOAT32) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyTyped<float, float>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                          inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyTyped<float, half>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                         inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyTyped<float, __nv_bfloat16>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                  inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyTyped<float, __nv_fp8_e4m3>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                  inputData, seqLen, inputOffset, copyLen, pageOffset);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::FLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    } else if (srcType == weaveinfer::DataType::FLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyTyped<half, float>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                         inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyTyped<half, half>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                        inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyTyped<half, __nv_bfloat16>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                 inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyTyped<half, __nv_fp8_e4m3>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                 inputData, seqLen, inputOffset, copyLen, pageOffset);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::BFLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    } else if (srcType == weaveinfer::DataType::BFLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyTyped<__nv_bfloat16, float>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                  inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyTyped<__nv_bfloat16, half>(pagedData, pageIdx, pageLen, numHeads, headDim,
                                                                 inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyTyped<__nv_bfloat16, __nv_bfloat16>(
                 pagedData, pageIdx, pageLen, numHeads, headDim,
                 inputData, seqLen, inputOffset, copyLen, pageOffset);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyTyped<__nv_bfloat16, __nv_fp8_e4m3>(
                 pagedData, pageIdx, pageLen, numHeads, headDim,
                 inputData, seqLen, inputOffset, copyLen, pageOffset);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported dstType.\n");
         }
     } else {
-        fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported srcType.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopy: unsupported srcType.\n");
     }
 }
 
-static constexpr int FASTLLM_PAGED_CACHE_COPY_MULTI_MAX_PAGES = 256;
+static constexpr int WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES = 256;
 
 struct FastllmPagedCacheCopyPageList {
-    int pageIdx[FASTLLM_PAGED_CACHE_COPY_MULTI_MAX_PAGES];
+    int pageIdx[WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES];
 };
 
 // Copy a head-major sequence into multiple (possibly non-contiguous) cache
@@ -2085,12 +2085,12 @@ bool FastllmCudaPagedCacheCopyMultiPage(
     int pageLen,
     int numHeads,
     int headDim,
-    fastllm::DataType dstType,
+    weaveinfer::DataType dstType,
     uint8_t *inputData,
-    fastllm::DataType srcType,
+    weaveinfer::DataType srcType,
     int seqLen) {
     if (pageIdxHost == nullptr || pageCount <= 0 ||
-        pageCount > FASTLLM_PAGED_CACHE_COPY_MULTI_MAX_PAGES ||
+        pageCount > WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES ||
         firstPageOffset < 0 || firstPageOffset >= pageLen) {
         return false;
     }
@@ -2100,52 +2100,52 @@ bool FastllmCudaPagedCacheCopyMultiPage(
         pageList.pageIdx[i] = pageIdxHost[i];
     }
 
-#define FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(SRC_T, DST_T) \
+#define WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(SRC_T, DST_T) \
     FastllmCudaPagedCacheCopyMultiPageTyped<SRC_T, DST_T>( \
         pagedData, pageList, pageCount, firstPageOffset, pageLen, \
         numHeads, headDim, inputData, seqLen)
 
-    if (srcType == fastllm::DataType::FLOAT32) {
-        if (dstType == fastllm::DataType::FLOAT32) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(float, float);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(float, half);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(float, __nv_bfloat16);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(float, __nv_fp8_e4m3);
+    if (srcType == weaveinfer::DataType::FLOAT32) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(float, float);
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(float, half);
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(float, __nv_bfloat16);
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(float, __nv_fp8_e4m3);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::FLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(half, float);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(half, half);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(half, __nv_bfloat16);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(half, __nv_fp8_e4m3);
+    } else if (srcType == weaveinfer::DataType::FLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(half, float);
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(half, half);
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(half, __nv_bfloat16);
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(half, __nv_fp8_e4m3);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::BFLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, float);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, half);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, __nv_bfloat16);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
-            FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, __nv_fp8_e4m3);
+    } else if (srcType == weaveinfer::DataType::BFLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, float);
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, half);
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, __nv_bfloat16);
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
+            WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH(__nv_bfloat16, __nv_fp8_e4m3);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported dstType.\n");
         }
     } else {
-        fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported srcType.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyMultiPage: unsupported srcType.\n");
     }
 
-#undef FASTLLM_PAGED_CACHE_COPY_MULTI_DISPATCH
+#undef WEAVEINFER_PAGED_CACHE_COPY_MULTI_DISPATCH
     return true;
 }
 
@@ -2185,7 +2185,7 @@ bool FastllmCudaPreparePagedBatchParamsSingle(
     if (qSizes == nullptr || pageSizes == nullptr || pageIndexs == nullptr ||
         lastPageLens == nullptr || pageIdxHost == nullptr ||
         pageIndexCount <= 0 ||
-        pageIndexCount > FASTLLM_PAGED_CACHE_COPY_MULTI_MAX_PAGES) {
+        pageIndexCount > WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES) {
         return false;
     }
 
@@ -2285,62 +2285,62 @@ void FastllmCudaPagedCacheCopyBatch(
     int batch,
     int numHeads,
     int headDim,
-    fastllm::DataType dstType,
+    weaveinfer::DataType dstType,
     uint8_t *inputData,
-    fastllm::DataType srcType,
+    weaveinfer::DataType srcType,
     bool sync) {
-    if (srcType == fastllm::DataType::FLOAT32) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    if (srcType == weaveinfer::DataType::FLOAT32) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyBatchTyped<float, float>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<float, half>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<float, __nv_bfloat16>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyBatchTyped<float, __nv_fp8_e4m3>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::FLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    } else if (srcType == weaveinfer::DataType::FLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyBatchTyped<half, float>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<half, half>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<half, __nv_bfloat16>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyBatchTyped<half, __nv_fp8_e4m3>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
         }
-    } else if (srcType == fastllm::DataType::BFLOAT16) {
-        if (dstType == fastllm::DataType::FLOAT32) {
+    } else if (srcType == weaveinfer::DataType::BFLOAT16) {
+        if (dstType == weaveinfer::DataType::FLOAT32) {
             FastllmCudaPagedCacheCopyBatchTyped<__nv_bfloat16, float>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FLOAT16) {
+        } else if (dstType == weaveinfer::DataType::FLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<__nv_bfloat16, half>(pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::BFLOAT16) {
+        } else if (dstType == weaveinfer::DataType::BFLOAT16) {
             FastllmCudaPagedCacheCopyBatchTyped<__nv_bfloat16, __nv_bfloat16>(
                 pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
-        } else if (dstType == fastllm::DataType::FP8_E4M3) {
+        } else if (dstType == weaveinfer::DataType::FP8_E4M3) {
             FastllmCudaPagedCacheCopyBatchTyped<__nv_bfloat16, __nv_fp8_e4m3>(
                 pagedData, pageIdxArray, pageOffsetArray,
                 pageLen, batch, numHeads, headDim, inputData, sync);
         } else {
-            fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
+            weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported dstType.\n");
         }
     } else {
-        fastllm::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported srcType.\n");
+        weaveinfer::ErrorInFastLLM("FastllmCudaPagedCacheCopyBatch: unsupported srcType.\n");
     }
 }
 
@@ -2366,7 +2366,7 @@ static size_t ParseSizeFromEnv(const char* env_name, size_t default_size) {
 }
 
 struct FlashInferWorkSpaceManager {
-    const size_t float_workspace_size = ParseSizeFromEnv("FT_FLOAT_WORKSPACE_SIZE", 256 * 1024 * 1024);
+    const size_t float_workspace_size = ParseSizeFromEnv("WEAVEINFER_FLOAT_WORKSPACE_SIZE", 256 * 1024 * 1024);
     const size_t int_workspace_size = 64 * 1024 * 1024;     // 64 MB
 
     std::mutex plan_mutex;
@@ -2543,7 +2543,7 @@ void FastllmReleaseDequantScratch(void *ptr, bool own) {
     FastllmReleaseCudaTempBuffer(ptr, own);
 }
 
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
 template <uint32_t CTA_TILE_Q, uint32_t HEAD_DIM, typename DType, typename Params>
 static cudaError_t FastllmDispatchPagedPrefillKernel(
     Params &prefill_params, DType *tmp_v, float *tmp_s,
@@ -2612,10 +2612,10 @@ static cudaError_t FastllmDispatchPagedPrefillByHeadDim(
 #endif
 
 bool FastllmCudaHalfPagedAttention(
-    fastllm::Data &q, fastllm::Data &k, fastllm::Data &v,
-    fastllm::Data &output,
+    weaveinfer::Data &q, weaveinfer::Data &k, weaveinfer::Data &v,
+    weaveinfer::Data &output,
     int group, float scale, bool inited) {
-#ifndef FASTLLM_ENABLE_FLASHINFER
+#ifndef WEAVEINFER_ENABLE_FLASHINFER
     return FastllmCudaHalfPagedAttentionFastllmFallback(q, k, v, output, group, scale);
 #else
     if (!FastllmCudaFlashInferSupported()) {
@@ -2646,8 +2646,8 @@ bool FastllmCudaHalfPagedAttention(
     uint32_t batch_size = q0 / num_qo_heads_per_batch;
     
     // 获取 paged KV cache 信息（k 和 v 各自有独立的 cache）
-    fastllm::Data *pagedKVCacheK = k.pagedKVCacheData;
-    fastllm::Data *pagedKVCacheV = v.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheK = k.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheV = v.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("DoCudaAttentionPaged: pagedKVCacheData is nullptr\n");
         exit(0);
@@ -2659,7 +2659,7 @@ bool FastllmCudaHalfPagedAttention(
     int valueHeadDim = pagedKVCacheV->dims[3];
 
     // 检查数据类型
-    if (q.dataType != fastllm::DataType::FLOAT16 && q.dataType != fastllm::DataType::BFLOAT16) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16 && q.dataType != weaveinfer::DataType::BFLOAT16) {
         printf("DoCudaAttentionPaged: Only FLOAT16 and BFLOAT16 are supported for paged attention, got q.dataType=%d\n", (int)q.dataType);
         return true;
     }
@@ -2671,7 +2671,7 @@ bool FastllmCudaHalfPagedAttention(
         printf("DoCudaAttentionPaged: paged KV cache dataType mismatch\n");
         return true;
     }
-    if (pagedKVCacheK->dataType != q.dataType && pagedKVCacheK->dataType != fastllm::DataType::FP8_E4M3) {
+    if (pagedKVCacheK->dataType != q.dataType && pagedKVCacheK->dataType != weaveinfer::DataType::FP8_E4M3) {
         printf("DoCudaAttentionPaged: unsupported KV cache dataType=%d\n", (int)pagedKVCacheK->dataType);
         return true;
     }
@@ -2838,18 +2838,18 @@ bool FastllmCudaHalfPagedAttention(
             "DoCudaAttentionPaged");
         
         FastllmCudaFree(q_indptr_gpu);
-        ((fastllm::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
-        FastllmCudaPermute(*((fastllm::Data*)&output), {1, 0, 2});
+        ((weaveinfer::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
+        FastllmCudaPermute(*((weaveinfer::Data*)&output), {1, 0, 2});
     };
 
-    if (q.dataType == fastllm::DataType::BFLOAT16) {
-        if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+    if (q.dataType == weaveinfer::DataType::BFLOAT16) {
+        if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
             runPrefill.template operator()<__nv_bfloat16, __nv_fp8_e4m3>();
         } else {
             runPrefill.template operator()<__nv_bfloat16, __nv_bfloat16>();
         }
     } else {
-        if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+        if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
             runPrefill.template operator()<half, __nv_fp8_e4m3>();
         } else {
             runPrefill.template operator()<half, half>();
@@ -2882,7 +2882,7 @@ bool FastllmCudaHalfPagedAttention(
 #endif
 }
 
-#ifdef FASTLLM_ENABLE_FLASHINFER
+#ifdef WEAVEINFER_ENABLE_FLASHINFER
 namespace {
 
 // FlashInfer's host PrefillPlan builds these arrays from qo_indptr and
@@ -3165,14 +3165,14 @@ void FastllmFlashInferAppendPointerKey(std::vector<uint32_t> &key,
  *         仍会打印日志后exit(0)，窗口回退限制通过断言报错，并非统一返回false。
  */
 bool FastllmCudaHalfPagedAttentionBatch(
-    fastllm::Data &q, fastllm::Data &kCaches, fastllm::Data &vCaches,
-    fastllm::Data &qSizes, fastllm::Data &pageSizes, fastllm::Data &pageIndexs, fastllm::Data &lastPageLens,
-    fastllm::Data &output,
+    weaveinfer::Data &q, weaveinfer::Data &kCaches, weaveinfer::Data &vCaches,
+    weaveinfer::Data &qSizes, weaveinfer::Data &pageSizes, weaveinfer::Data &pageIndexs, weaveinfer::Data &lastPageLens,
+    weaveinfer::Data &output,
     int group, float scale, int attentionType,
     bool inited, bool sync, bool enableCudaGraph, int flashInferCudaGraph,
     int windowLeft, const void *graphResourceOwner) {
-#ifndef FASTLLM_ENABLE_FLASHINFER
-    fastllm::AssertInFastLLM(windowLeft < 0,
+#ifndef WEAVEINFER_ENABLE_FLASHINFER
+    weaveinfer::AssertInFastLLM(windowLeft < 0,
                              "Sliding-window paged attention requires FlashInfer.\n");
     bool ok = FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale);
@@ -3182,7 +3182,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     return ok;
 #else
     if (!FastllmCudaFlashInferSupported()) {
-        fastllm::AssertInFastLLM(windowLeft < 0,
+        weaveinfer::AssertInFastLLM(windowLeft < 0,
                                  "Sliding-window paged attention requires FlashInfer support on this GPU.\n");
         bool ok = FastllmCudaHalfPagedAttentionBatchFastllmFallback(
             q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens, output, group, scale);
@@ -3229,8 +3229,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
     }
     
     // 获取 paged KV cache 信息
-    fastllm::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
-    fastllm::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheK = kCaches.pagedKVCacheData;
+    weaveinfer::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pagedKVCacheData is nullptr\n");
         exit(0);
@@ -3243,7 +3243,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     bool useFlashInferCudaGraph = flashInferCudaGraph < 0 ? enableCudaGraph : (flashInferCudaGraph != 0);
     
     // 检查数据类型
-    if (q.dataType != fastllm::DataType::FLOAT16 && q.dataType != fastllm::DataType::BFLOAT16) {
+    if (q.dataType != weaveinfer::DataType::FLOAT16 && q.dataType != weaveinfer::DataType::BFLOAT16) {
         printf("FastllmCudaHalfPagedAttentionBatch: Only FLOAT16 and BFLOAT16 are supported for paged attention, got q.dataType=%d\n", (int)q.dataType);
         return false;
     }
@@ -3255,7 +3255,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
         printf("FastllmCudaHalfPagedAttentionBatch: paged KV cache dataType mismatch\n");
         return false;
     }
-    if (pagedKVCacheK->dataType != q.dataType && pagedKVCacheK->dataType != fastllm::DataType::FP8_E4M3) {
+    if (pagedKVCacheK->dataType != q.dataType && pagedKVCacheK->dataType != weaveinfer::DataType::FP8_E4M3) {
         printf("FastllmCudaHalfPagedAttentionBatch: unsupported KV cache dataType=%d\n", (int)pagedKVCacheK->dataType);
         return false;
     }
@@ -3571,7 +3571,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
                 auto inserted = device_cache.emplace(plan_key, created);
                 entry = inserted.first->second;
                 if (inserted.second && graphResourceOwner) {
-                    fastllm::RegisterCudaAttentionGraphCleanup(graphResourceOwner,
+                    weaveinfer::RegisterCudaAttentionGraphCleanup(graphResourceOwner,
                         [current_device_id, plan_key]() {
                             std::lock_guard<std::mutex> guard(plan_cache_mutex);
                             auto device = graph_plan_cache.find(current_device_id);
@@ -3737,14 +3737,14 @@ bool FastllmCudaHalfPagedAttentionBatch(
             "FastllmCudaHalfPagedAttentionBatch");
     };
 
-    if (q.dataType == fastllm::DataType::BFLOAT16) {
-        if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+    if (q.dataType == weaveinfer::DataType::BFLOAT16) {
+        if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
             runBatchPrefill.template operator()<__nv_bfloat16, __nv_fp8_e4m3>();
         } else {
             runBatchPrefill.template operator()<__nv_bfloat16, __nv_bfloat16>();
         }
     } else {
-        if (pagedKVCacheK->dataType == fastllm::DataType::FP8_E4M3) {
+        if (pagedKVCacheK->dataType == weaveinfer::DataType::FP8_E4M3) {
             runBatchPrefill.template operator()<half, __nv_fp8_e4m3>();
         } else {
             runBatchPrefill.template operator()<half, half>();
@@ -3758,7 +3758,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     
 // 仅更新 output 的 shape 为 [seqlen, num_heads_total, head_dim]，与 FlashInfer 输出布局一致，
 // 避免在 CUDA 侧再做 Permute，由调用方按需做一次 Reshape + Permute 即可得到 [bsz, seqlen, embed_dim]
-((fastllm::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
+((weaveinfer::Data*)&output)->Resize({output.dims[1], output.dims[0], output.dims[2]});
     
     if (sync) {
         DeviceSync();
@@ -3768,19 +3768,19 @@ bool FastllmCudaHalfPagedAttentionBatch(
 }
 
 bool FastllmCudaMLAPaged(
-    const fastllm::Data &qNope, const fastllm::Data &qPe,
-    const fastllm::Data &kvCachePaged, const fastllm::Data &peCachePaged,
-    fastllm::Data &output,
+    const weaveinfer::Data &qNope, const weaveinfer::Data &qPe,
+    const weaveinfer::Data &kvCachePaged, const weaveinfer::Data &peCachePaged,
+    weaveinfer::Data &output,
     float softmaxScale, int requestedKvLen) {
-#ifndef FASTLLM_ENABLE_FLASHINFER
+#ifndef WEAVEINFER_ENABLE_FLASHINFER
     // FlashInfer 不可用（sm_70 以下），分页 MLA 暂无原生实现。
     return false;
 #else
     using namespace flashinfer;
     FlashInferWorkSpaceManager& workspace = getFastllmFlashInferWorkSpace();
     if (!kvCachePaged.isPagedKVCache || !peCachePaged.isPagedKVCache) return false;
-    if (qNope.dataType != fastllm::DataType::FLOAT16 &&
-        qNope.dataType != fastllm::DataType::BFLOAT16) return false;
+    if (qNope.dataType != weaveinfer::DataType::FLOAT16 &&
+        qNope.dataType != weaveinfer::DataType::BFLOAT16) return false;
     if (qPe.dataType != qNope.dataType || output.dataType != qNope.dataType ||
         kvCachePaged.dataType != qNope.dataType ||
         peCachePaged.dataType != qNope.dataType) return false;
@@ -3869,7 +3869,7 @@ bool FastllmCudaMLAPaged(
         return cudaErrorNotSupported;
     };
 
-    cudaError_t status = qNope.dataType == fastllm::DataType::BFLOAT16 ?
+    cudaError_t status = qNope.dataType == weaveinfer::DataType::BFLOAT16 ?
         runAttention(__nv_bfloat16()) : runAttention(half());
 
     FastllmCudaFree(d_kv_indices);

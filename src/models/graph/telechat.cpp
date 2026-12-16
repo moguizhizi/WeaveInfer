@@ -1,6 +1,6 @@
 #include "graphllm.h"
 
-namespace fastllm {
+namespace weaveinfer {
     class TeleChatGraphModelConfig : GraphLLMModelConfig {
     public:
         enum TeleChatModelType {

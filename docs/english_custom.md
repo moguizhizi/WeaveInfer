@@ -6,24 +6,24 @@ A custom Python model requires only a Python file to describe the model structur
 
 ### Using Python Custom Models
 
-When using `ftllm.chat`, `ftllm.webui`, or `ftllm.server`, you can add the `--custom` parameter to specify the custom model file.
+When using `weaveinfer.chat`, `weaveinfer.webui`, or `weaveinfer.server`, you can add the `--custom` parameter to specify the custom model file.
 
 Assuming our model is located in the `~/Qwen2-7B-Instruct/` directory and the custom model is located in `~/qwen2.py`, you can use the command:
 
 ```sh
-python3 -m ftllm.chat -t 16 -p ~/Qwen2-7B-Instruct/ --custom ~/qwen2.py
+python3 -m weaveinfer.chat -t 16 -p ~/Qwen2-7B-Instruct/ --custom ~/qwen2.py
 ```
 
 to load the Qwen2 model using the custom model file. The usage for `server` and `webui` is similar.
 
 ### Writing Python Custom Models
 
-When creating a custom model, you need to implement a model description class that inherits from `ftllm.llm.ComputeGraph`.
+When creating a custom model, you need to implement a model description class that inherits from `weaveinfer.llm.ComputeGraph`.
 
 Refer to the code in [QWEN](../example/python/qwen2.py):
 
 ```python
-from ftllm.llm import ComputeGraph
+from weaveinfer.llm import ComputeGraph
 class Qwen2Model(ComputeGraph):
 ```
 

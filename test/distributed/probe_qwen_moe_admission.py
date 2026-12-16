@@ -15,8 +15,8 @@ import uuid
 from probe_qwen_moe_concurrency import file_hash, compare_requests, validate_report
 from run_process_tp import ROOT, capture, save_report
 from run_qwen_moe_full import request
-from fastllm_pytools.qwen3_process_chat import MAX_CONTEXT_TOKENS, validate_request
-from fastllm_pytools.qwen_moe_process_session import RoundTransport
+from weaveinfer.qwen3_process_chat import MAX_CONTEXT_TOKENS, validate_request
+from weaveinfer.qwen_moe_process_session import RoundTransport
 
 
 def collect_schedule(transport, job, first_wave, graph, positions, vocab_size, output, previous):

@@ -78,24 +78,24 @@ run_build() {
 run_ops_functional() {
     if [[ "${gpu_profile}" == sm100 || "${gpu_profile}" == sm120 ]]; then
         run_logged op_dense_marlin_w4a16_explicit env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=8 --param in=1024 --param out=1024 \
             --param bias=0 --param input_type=fp16 \
             --param quant_scheme=w4a16 \
             --warmup 0 --iters 1 --atol 0.05 --rtol 0.05
         run_logged op_dense_w4a4_marlin_fallback env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=0 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=0 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=8 --param in=1024 --param out=1024 \
             --param bias=0 --param input_type=fp16 \
             --param quant_scheme=w4a4 --param check_marlin_fallback=1 \
             --warmup 0 --iters 1 --atol 0.05 --rtol 0.05
         run_logged op_dense_w4a4_decode_padding_bias env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=1 --param in=1008 --param out=1000 \
             --param bias=1 --param input_type=bf16 \
@@ -103,42 +103,42 @@ run_ops_functional() {
             --param check_fusion_separation=1 \
             --warmup 0 --iters 1 --atol 0.20 --rtol 0.20
         run_logged op_dense_w4a4_warmup_fallback env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=1 --param in=1008 --param out=1000 \
             --param bias=1 --param input_type=bf16 \
             --param check_warmup_fallback=1 \
             --warmup 0 --iters 1 --atol 0.20 --rtol 0.20
         run_logged op_dense_w4a4_aligned_fp16 env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=128 --param in=1024 --param out=1024 \
             --param bias=0 --param input_type=fp16 \
             --warmup 0 --iters 1 --atol 0.20 --rtol 0.20
         run_logged op_dense_w4a4_padding_n_only env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=128 --param in=1024 --param out=1000 \
             --param bias=0 --param input_type=bf16 \
             --warmup 0 --iters 1 --atol 0.20 --rtol 0.20
         run_logged op_dense_w4a4_padding_k_only env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=128 --param in=1008 --param out=1024 \
             --param bias=0 --param input_type=bf16 \
             --warmup 0 --iters 1 --atol 0.20 --rtol 0.20
         if [[ $(nvidia-smi -L 2>/dev/null | wc -l) -ge 2 ]]; then
             run_logged op_dense_w4a4_device_move env \
-                FASTLLM_CUDA_NVFP4_TRACE=1 \
-                FASTLLM_CUDA_NVFP4_W4A4=1 \
-                FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+                WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
                 "${optest}" --op linear_nvfp4 --device cuda:0 \
                 --param batch=1 --param in=1024 --param out=1024 \
                 --param bias=0 --param input_type=bf16 \
@@ -161,9 +161,9 @@ run_ops_functional() {
             for moe_topk in 1 8; do
                 for moe_experts in 40 64; do
                     run_logged "op_grouped_moe_w4a4_check_m${moe_m}_k${moe_topk}_e${moe_experts}" env \
-                        FASTLLM_CUDA_NVFP4_TRACE=1 \
-                        FASTLLM_CUDA_MOE_NVFP4_W4A4=1 \
-                        FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
+                        WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+                        WEAVEINFER_CUDA_MOE_NVFP4_W4A4=1 \
+                        WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
                         "${optest}" --op mergemoe_fp8 --device cuda:0 \
                         --param weight_type=nvfp4 --param path=check_nvfp4 \
                         --param batch="${moe_m}" --param topk="${moe_topk}" \
@@ -174,27 +174,27 @@ run_ops_functional() {
             done
         done
         run_logged "op_grouped_moe_w4a4_check_geglu_m1_k1_e40" env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op mergemoe_fp8 --device cuda:0 \
             --param weight_type=nvfp4 --param path=check_nvfp4 \
             --param gate_type=geglu --param batch=1 --param topk=1 \
             --param experts=40 --param hidden=256 --param inter=256 \
             --param input_type=bf16 --warmup 0 --iters 1
         run_logged "op_grouped_moe_w4a4_check_shared_m2_k1_e40" env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op mergemoe_fp8 --device cuda:0 \
             --param weight_type=nvfp4 --param path=check_nvfp4 \
             --param shared_expert=1 --param batch=2 --param topk=1 \
             --param experts=40 --param hidden=256 --param inter=256 \
             --param input_type=bf16 --warmup 0 --iters 1
         run_logged "op_grouped_moe_w4a4_lifecycle_m2_k1_e40" env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT=0 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT=0 \
             "${optest}" --op mergemoe_fp8 --device cuda:0 \
             --param weight_type=nvfp4 --param path=check_nvfp4_lifecycle \
             --param batch=2 --param topk=1 --param experts=40 \
@@ -202,14 +202,14 @@ run_ops_functional() {
             --warmup 0 --iters 1
     else
         run_logged op_dense_marlin_w4a16_check env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=8 --param in=1024 --param out=1024 \
             --param bias=0 --param input_type=fp16 \
             --param quant_scheme=w4a16 --warmup 0 --iters 1 \
             --atol 0.05 --rtol 0.05
         run_logged op_dense_marlin_w4a16_decode env \
-            FASTLLM_CUDA_NVFP4_TRACE=1 \
+            WEAVEINFER_CUDA_NVFP4_TRACE=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=1 --param in=1024 --param out=1024 \
             --param bias=0 --param input_type=fp16 \
@@ -224,8 +224,8 @@ run_ops_performance() {
         # 覆盖激活scale的128行边界，以及SM120在M=256处的tile分派边界。
         for dense_m in 1 16 64 127 128 129 255 256 257 512 1024; do
             run_logged "op_dense_w4a4_perf_m${dense_m}" env \
-                FASTLLM_CUDA_NVFP4_W4A4=1 \
-                FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
                 "${optest}" --op linear_nvfp4 --device cuda:0 \
                 --param batch="${dense_m}" --param in=4096 --param out=4096 \
                 --param bias=0 --param input_type=bf16 --param check_release=1 \
@@ -233,8 +233,8 @@ run_ops_performance() {
                 --warmup 5 --iters 20 --atol 0.20 --rtol 0.20
         done
         run_logged op_dense_w4a4_perf_fp16_m128 env \
-            FASTLLM_CUDA_NVFP4_W4A4=1 \
-            FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+            WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
             "${optest}" --op linear_nvfp4 --device cuda:0 \
             --param batch=128 --param in=4096 --param out=4096 \
             --param bias=0 --param input_type=fp16 --param performance_only=1 \
@@ -244,8 +244,8 @@ run_ops_performance() {
             local dense_k=${dense_shape%%:*}
             local dense_n=${dense_shape#*:}
             run_logged "op_dense_w4a4_perf_m128_k${dense_k}_n${dense_n}" env \
-                FASTLLM_CUDA_NVFP4_W4A4=1 \
-                FASTLLM_CUDA_NVFP4_W4A4_STRICT=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4=1 \
+                WEAVEINFER_CUDA_NVFP4_W4A4_STRICT=1 \
                 "${optest}" --op linear_nvfp4 --device cuda:0 \
                 --param batch=128 --param in="${dense_k}" --param out="${dense_n}" \
                 --param bias=0 --param input_type=bf16 --param performance_only=1 \
@@ -261,8 +261,8 @@ run_ops_performance() {
             for moe_topk in 1 8; do
                 for moe_experts in 40 64; do
                     run_logged "op_grouped_moe_w4a4_perf_m${moe_m}_k${moe_topk}_e${moe_experts}" env \
-                        FASTLLM_CUDA_MOE_NVFP4_W4A4=1 \
-                        FASTLLM_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
+                        WEAVEINFER_CUDA_MOE_NVFP4_W4A4=1 \
+                        WEAVEINFER_CUDA_MOE_NVFP4_W4A4_STRICT=1 \
                         "${optest}" --op mergemoe_fp8 --device cuda:0 \
                         --param weight_type=nvfp4 --param path=operator \
                         --param batch="${moe_m}" --param topk="${moe_topk}" \
@@ -313,7 +313,7 @@ require_model() {
 
 run_forward() {
     require_model
-    run_logged forward_check_vllm env FASTLLM_CUDA_NVFP4_TRACE=1 \
+    run_logged forward_check_vllm env WEAVEINFER_CUDA_NVFP4_TRACE=1 \
         python test/nvfp4/forward_check_vllm.py --model "${model_path}" \
         --tokens 8 --flm-dtype auto --flm-atype bfloat16 \
         --flm-device cuda "${attention_backend_args[@]}" \
@@ -324,7 +324,7 @@ run_model() {
     require_model
     # 独立脚本只生成一次固定token ID；两个框架分时加载模型并直接消费
     # 同一组token，避免Chat Template差异和同时占用显存。
-    run_logged model_performance_compare env -u FASTLLM_CUDA_NVFP4_TRACE \
+    run_logged model_performance_compare env -u WEAVEINFER_CUDA_NVFP4_TRACE \
         python test/nvfp4/model_performance_compare.py \
         --model "${model_path}" \
         --result-dir "${log_dir}/model-performance-results" \

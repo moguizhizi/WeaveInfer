@@ -85,13 +85,13 @@ __global__ void FastllmQuantizeLinearWeightFP8E4M3Block128Kernel(
 }
 
 bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
-        const fastllm::Data &input, fastllm::Data &output) {
-    if (input.dataDevice != fastllm::DataDevice::CUDA ||
+        const weaveinfer::Data &input, weaveinfer::Data &output) {
+    if (input.dataDevice != weaveinfer::DataDevice::CUDA ||
         input.cudaData == nullptr || input.dims.size() != 2 ||
         input.dims[0] <= 0 || input.dims[1] <= 0 ||
         input.dims[1] % 128 != 0 ||
-        (input.dataType != fastllm::DataType::FLOAT16 &&
-         input.dataType != fastllm::DataType::BFLOAT16) ||
+        (input.dataType != weaveinfer::DataType::FLOAT16 &&
+         input.dataType != weaveinfer::DataType::BFLOAT16) ||
         input.dataDeviceIds.empty()) {
         return false;
     }
@@ -99,9 +99,9 @@ bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     int device = input.dataDeviceIds[0];
     cudaSetDevice(device);
     output.FreeSpace();
-    output.dataType = fastllm::DataType::FP8_E4M3_BLOCK_128;
+    output.dataType = weaveinfer::DataType::FP8_E4M3_BLOCK_128;
     output.UpdateUnitSize();
-    output.dataDevice = fastllm::DataDevice::CUDA;
+    output.dataDevice = weaveinfer::DataDevice::CUDA;
     output.dataDeviceIds = {device};
     output.Resize(input.dims);
     output.Allocate(false);
@@ -122,7 +122,7 @@ bool FastllmCudaQuantizeLinearWeightFP8E4M3Block128(
     }
     int grid = std::max(1, std::min(totalBlocks,
                                     properties.multiProcessorCount * 8));
-    if (input.dataType == fastllm::DataType::FLOAT16) {
+    if (input.dataType == weaveinfer::DataType::FLOAT16) {
         FastllmQuantizeLinearWeightFP8E4M3Block128Kernel<<<grid, 256>>>(
             (const half*)input.cudaData, (uint8_t*)output.cudaData,
             rows, columns, packedRowBytes, blocksPerRow, totalBlocks);
@@ -592,7 +592,7 @@ void LaunchFastllmGemmFp16FP8E4M3(half *input, uint8_t *weight, half *output, ha
         return;
     }
 
-#define FASTLLM_FP8_WARP_LAUNCH(PARTVAL, AOFF, COFF) do { \
+#define WEAVEINFER_FP8_WARP_LAUNCH(PARTVAL, AOFF, COFF) do { \
     if (useBlock128) { \
         FastllmGemvHalfFP8E4M3KernelWarpMultiRowBlock128<W, PARTVAL, ROWS> <<< grid, W * 32 >>>( \
             input + (AOFF) * m, weight, output + (COFF) * k, bias, scales, m, k); \
@@ -603,31 +603,31 @@ void LaunchFastllmGemmFp16FP8E4M3(half *input, uint8_t *weight, half *output, ha
 } while (0)
 
     switch (n) {
-        case 1:  FASTLLM_FP8_WARP_LAUNCH(1, 0, 0);  return;
-        case 2:  FASTLLM_FP8_WARP_LAUNCH(2, 0, 0);  return;
-        case 3:  FASTLLM_FP8_WARP_LAUNCH(3, 0, 0);  return;
-        case 4:  FASTLLM_FP8_WARP_LAUNCH(4, 0, 0);  return;
-        case 5:  FASTLLM_FP8_WARP_LAUNCH(5, 0, 0);  return;
-        case 6:  FASTLLM_FP8_WARP_LAUNCH(6, 0, 0);  return;
-        case 7:  FASTLLM_FP8_WARP_LAUNCH(7, 0, 0);  return;
-        case 8:  FASTLLM_FP8_WARP_LAUNCH(8, 0, 0);  return;
+        case 1:  WEAVEINFER_FP8_WARP_LAUNCH(1, 0, 0);  return;
+        case 2:  WEAVEINFER_FP8_WARP_LAUNCH(2, 0, 0);  return;
+        case 3:  WEAVEINFER_FP8_WARP_LAUNCH(3, 0, 0);  return;
+        case 4:  WEAVEINFER_FP8_WARP_LAUNCH(4, 0, 0);  return;
+        case 5:  WEAVEINFER_FP8_WARP_LAUNCH(5, 0, 0);  return;
+        case 6:  WEAVEINFER_FP8_WARP_LAUNCH(6, 0, 0);  return;
+        case 7:  WEAVEINFER_FP8_WARP_LAUNCH(7, 0, 0);  return;
+        case 8:  WEAVEINFER_FP8_WARP_LAUNCH(8, 0, 0);  return;
         default: break;
     }
 
     int i = 0;
     for (; i + 7 < n; i += 8) {
-        FASTLLM_FP8_WARP_LAUNCH(8, i, i);
+        WEAVEINFER_FP8_WARP_LAUNCH(8, i, i);
     }
     for (; i + 3 < n; i += 4) {
-        FASTLLM_FP8_WARP_LAUNCH(4, i, i);
+        WEAVEINFER_FP8_WARP_LAUNCH(4, i, i);
     }
     for (; i + 1 < n; i += 2) {
-        FASTLLM_FP8_WARP_LAUNCH(2, i, i);
+        WEAVEINFER_FP8_WARP_LAUNCH(2, i, i);
     }
     for (; i < n; i++) {
-        FASTLLM_FP8_WARP_LAUNCH(1, i, i);
+        WEAVEINFER_FP8_WARP_LAUNCH(1, i, i);
     }
-#undef FASTLLM_FP8_WARP_LAUNCH
+#undef WEAVEINFER_FP8_WARP_LAUNCH
 }
 
 template <int THREAD_PER_BLOCK, int PART>
@@ -800,42 +800,42 @@ __global__ void FastllmGemvHalfFP8E4M3Block128KernelWarpMultiRow(
 void LaunchFastllmGemmFp16FP8E4M3Block128(half *input, uint8_t *weight, half *output, half *bias, int n, int m, int k, int perRow) {
     constexpr int W = 8; // 每个 block 8 个 warp (256 线程)
     const int grid = (k + W - 1) / W;
-#define FASTLLM_FP8_B128_WARP_LAUNCH(PARTVAL, AOFF, COFF) \
+#define WEAVEINFER_FP8_B128_WARP_LAUNCH(PARTVAL, AOFF, COFF) \
     FastllmGemvHalfFP8E4M3Block128KernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
         input + (AOFF) * m, weight, output + (COFF) * k, bias, m, k, perRow)
 
     switch (n) {
-        case 1:  FASTLLM_FP8_B128_WARP_LAUNCH(1, 0, 0);  return;
-        case 2:  FASTLLM_FP8_B128_WARP_LAUNCH(2, 0, 0);  return;
-        case 3:  FASTLLM_FP8_B128_WARP_LAUNCH(3, 0, 0);  return;
-        case 4:  FASTLLM_FP8_B128_WARP_LAUNCH(4, 0, 0);  return;
-        case 5:  FASTLLM_FP8_B128_WARP_LAUNCH(5, 0, 0);  return;
-        case 6:  FASTLLM_FP8_B128_WARP_LAUNCH(6, 0, 0);  return;
-        case 7:  FASTLLM_FP8_B128_WARP_LAUNCH(7, 0, 0);  return;
-        case 8:  FASTLLM_FP8_B128_WARP_LAUNCH(8, 0, 0);  return;
+        case 1:  WEAVEINFER_FP8_B128_WARP_LAUNCH(1, 0, 0);  return;
+        case 2:  WEAVEINFER_FP8_B128_WARP_LAUNCH(2, 0, 0);  return;
+        case 3:  WEAVEINFER_FP8_B128_WARP_LAUNCH(3, 0, 0);  return;
+        case 4:  WEAVEINFER_FP8_B128_WARP_LAUNCH(4, 0, 0);  return;
+        case 5:  WEAVEINFER_FP8_B128_WARP_LAUNCH(5, 0, 0);  return;
+        case 6:  WEAVEINFER_FP8_B128_WARP_LAUNCH(6, 0, 0);  return;
+        case 7:  WEAVEINFER_FP8_B128_WARP_LAUNCH(7, 0, 0);  return;
+        case 8:  WEAVEINFER_FP8_B128_WARP_LAUNCH(8, 0, 0);  return;
         default: break;
     }
 
     {
         int i = 0;
         for (; i + 7 < n; i += 8) {
-            FASTLLM_FP8_B128_WARP_LAUNCH(8, i, i);
+            WEAVEINFER_FP8_B128_WARP_LAUNCH(8, i, i);
         }
         for (; i + 3 < n; i += 4) {
-            FASTLLM_FP8_B128_WARP_LAUNCH(4, i, i);
+            WEAVEINFER_FP8_B128_WARP_LAUNCH(4, i, i);
         }
         for (; i + 1 < n; i += 2) {
-            FASTLLM_FP8_B128_WARP_LAUNCH(2, i, i);
+            WEAVEINFER_FP8_B128_WARP_LAUNCH(2, i, i);
         }
         for (; i < n; i++) {
-            FASTLLM_FP8_B128_WARP_LAUNCH(1, i, i);
+            WEAVEINFER_FP8_B128_WARP_LAUNCH(1, i, i);
         }
         return;
     }
-#undef FASTLLM_FP8_B128_WARP_LAUNCH
+#undef WEAVEINFER_FP8_B128_WARP_LAUNCH
 }
 
-static void FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr ||
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         half *cudaBiasData;
@@ -856,7 +856,7 @@ static void FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(fastllm::Data &weig
     }
 }
 
-static void FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr ||
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         __nv_bfloat16 *cudaBiasData;
@@ -877,7 +877,7 @@ static void FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(fastllm::Data &
     }
 }
 
-static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr || weight.extraCudaData.size() == 0) {
         cudaError_t state = cudaSuccess;
         float *cudaBiasData;
@@ -892,7 +892,7 @@ static void FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(fastllm::Data &weight, 
     }
 }
 
-bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatFP8E4M3Block128(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
 
     float *cudaBiasData = (float*)weight.extraCudaData[0];
@@ -963,7 +963,7 @@ bool FastllmCudaMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::
     return true;
 }
 
-bool FastllmCudaMatMulFloatFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatFP8E4M3PerChannel(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
 
     float *cudaBiasData = (float*)weight.extraCudaData[0];
@@ -1025,7 +1025,7 @@ bool FastllmCudaMatMulFloatFP8E4M3PerChannel(const fastllm::Data &input, fastllm
     return true;
 }
 
-void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     // After FP8 Marlin converts cudaData in place, scales/bias remain in
     // extraCudaData. Do not use the weight layout as the cache-init signal.
     if (weight.extraCudaData.size() == 0) {
@@ -1047,7 +1047,7 @@ void FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(fastllm::Data &weight, const 
     }
 }
 
-static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0) {
         half *cudaBiasData;
         cudaError_t state = cudaSuccess;
@@ -1067,7 +1067,7 @@ static void FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(fastllm::Data &weight, cons
     }
 }
 
-bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatFP8E4M3(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
 
     float *cudaScales = (float*)weight.extraCudaData[0];
@@ -1151,7 +1151,7 @@ bool FastllmCudaMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &we
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
     FastllmCudaFP8E4M3EnsureHalfBiasOnDevice(weight, bias, k);
 
@@ -1372,7 +1372,7 @@ void LaunchFastllmGemmBF16FP8E4M3(__nv_bfloat16 *input, uint8_t *weight, __nv_bf
     }
 }
 
-static void FastllmCudaFP8E4M3EnsureBFloat16BiasOnDevice(fastllm::Data &weight, const fastllm::Data &bias, int k) {
+static void FastllmCudaFP8E4M3EnsureBFloat16BiasOnDevice(weaveinfer::Data &weight, const weaveinfer::Data &bias, int k) {
     if (weight.cudaData == nullptr ||
         (weight.extraCudaHalfData.size() == 0 && bias.dims.size() > 0)) {
         __nv_bfloat16 *cudaBiasData;
@@ -1393,7 +1393,7 @@ static void FastllmCudaFP8E4M3EnsureBFloat16BiasOnDevice(fastllm::Data &weight, 
     }
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3EnsureScalesAndBiasOnDevice(weight, bias, k);
     FastllmCudaFP8E4M3EnsureBFloat16BiasOnDevice(weight, bias, k);
 
@@ -1463,7 +1463,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3(const fastllm::Data &input, fastllm::Data 
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
@@ -1525,7 +1525,7 @@ bool FastllmCudaHalfMatMulFloatFP8E4M3Block128(const fastllm::Data &input, fastl
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatFP8E4M3PerChannel(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
@@ -1778,39 +1778,39 @@ __global__ void FastllmGemvBF16FP8E4M3Block128KernelWarpMultiRow(
 void LaunchFastllmGemmBF16FP8E4M3Block128(__nv_bfloat16 *input, uint8_t *weight, __nv_bfloat16 *output, __nv_bfloat16 *bias, int n, int m, int k, int perRow) {
     constexpr int W = 8; // 每个 block 8 个 warp (256 线程)
     const int grid = (k + W - 1) / W;
-#define FASTLLM_BF16_FP8_B128_WARP_LAUNCH(PARTVAL, AOFF, COFF) \
+#define WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(PARTVAL, AOFF, COFF) \
     FastllmGemvBF16FP8E4M3Block128KernelWarpMultiRow<W, PARTVAL> <<< grid, W * 32 >>>( \
         input + (AOFF) * m, weight, output + (COFF) * k, bias, m, k, perRow)
 
     switch (n) {
-        case 1:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(1, 0, 0);  return;
-        case 2:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(2, 0, 0);  return;
-        case 3:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(3, 0, 0);  return;
-        case 4:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(4, 0, 0);  return;
-        case 5:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(5, 0, 0);  return;
-        case 6:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(6, 0, 0);  return;
-        case 7:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(7, 0, 0);  return;
-        case 8:  FASTLLM_BF16_FP8_B128_WARP_LAUNCH(8, 0, 0);  return;
+        case 1:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(1, 0, 0);  return;
+        case 2:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(2, 0, 0);  return;
+        case 3:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(3, 0, 0);  return;
+        case 4:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(4, 0, 0);  return;
+        case 5:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(5, 0, 0);  return;
+        case 6:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(6, 0, 0);  return;
+        case 7:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(7, 0, 0);  return;
+        case 8:  WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(8, 0, 0);  return;
         default: break;
     }
 
     int i = 0;
     for (; i + 7 < n; i += 8) {
-        FASTLLM_BF16_FP8_B128_WARP_LAUNCH(8, i, i);
+        WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(8, i, i);
     }
     for (; i + 3 < n; i += 4) {
-        FASTLLM_BF16_FP8_B128_WARP_LAUNCH(4, i, i);
+        WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(4, i, i);
     }
     for (; i + 1 < n; i += 2) {
-        FASTLLM_BF16_FP8_B128_WARP_LAUNCH(2, i, i);
+        WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(2, i, i);
     }
     for (; i < n; i++) {
-        FASTLLM_BF16_FP8_B128_WARP_LAUNCH(1, i, i);
+        WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH(1, i, i);
     }
-#undef FASTLLM_BF16_FP8_B128_WARP_LAUNCH
+#undef WEAVEINFER_BF16_FP8_B128_WARP_LAUNCH
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3Block128(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3Block128(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBF16Bias = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
@@ -1872,7 +1872,7 @@ bool FastllmCudaBFloat16MatMulFP8E4M3Block128(const fastllm::Data &input, fastll
     return true;
 }
 
-bool FastllmCudaBFloat16MatMulFP8E4M3PerChannel(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulFP8E4M3PerChannel(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBF16Bias = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
@@ -2233,7 +2233,7 @@ __global__ void FastllmGemvNVFP4Block16Kernel1Coalesced(
 
 static inline int FastllmCudaNVFP4Block16ThreadsPerRow(int m) {
     static const int overrideThreads = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_NVFP4_BLOCK16_THREADS");
+        const char *env = std::getenv("WEAVEINFER_CUDA_NVFP4_BLOCK16_THREADS");
         if (env == nullptr) return 0;
         return std::atoi(env) >= 96 ? 128 : 64;
     }();
@@ -2243,7 +2243,7 @@ static inline int FastllmCudaNVFP4Block16ThreadsPerRow(int m) {
 
 static inline bool FastllmCudaNVFP4Block16CoalescedEnabled() {
     static const bool enabled = []() {
-        const char *env = std::getenv("FASTLLM_CUDA_NVFP4_BLOCK16_COALESCED");
+        const char *env = std::getenv("WEAVEINFER_CUDA_NVFP4_BLOCK16_COALESCED");
         return env == nullptr || std::atoi(env) != 0;
     }();
     return enabled;
@@ -2254,54 +2254,54 @@ static void LaunchFastllmGemmNVFP4(InputT *input, uint8_t *packedWeight, uint8_t
                                    OutputT *output, BiasT *bias,
                                    int n, int m, int k, int blockK, int blockM,
                                    int packedM, int scaleMs) {
-#define FASTLLM_LAUNCH_NVFP4_GEMV(PART, IN, OUT) \
+#define WEAVEINFER_LAUNCH_NVFP4_GEMV(PART, IN, OUT) \
     FastllmGemvNVFP4Kernel1MultiRow<64, PART> <<< k, 64 >>>(IN, packedWeight, scaleBytes, OUT, bias, m, k, blockK, blockM, packedM, scaleMs)
     if (n == 1) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(1, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(1, input, output);
     } else if (n == 2) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(2, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(2, input, output);
     } else if (n == 3) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(3, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(3, input, output);
     } else if (n == 4) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(4, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(4, input, output);
     } else if (n == 5) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(5, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(5, input, output);
     } else if (n == 6) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(6, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(6, input, output);
     } else if (n == 7) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(7, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(7, input, output);
     } else if (n == 8) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(8, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(8, input, output);
     } else if (n == 9) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(9, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(9, input, output);
     } else if (n == 10) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(10, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(10, input, output);
     } else if (n == 11) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(11, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(11, input, output);
     } else if (n == 12) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(12, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(12, input, output);
     } else if (n == 13) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(13, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(13, input, output);
     } else if (n == 14) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(14, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(14, input, output);
     } else if (n == 15) {
-        FASTLLM_LAUNCH_NVFP4_GEMV(15, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_GEMV(15, input, output);
     } else {
         int i = 0;
         for (; i + 15 < n; i += 16) {
-            FASTLLM_LAUNCH_NVFP4_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i + 7 < n; i += 8) {
-            FASTLLM_LAUNCH_NVFP4_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i + 3 < n; i += 4) {
-            FASTLLM_LAUNCH_NVFP4_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i < n; i++) {
-            FASTLLM_LAUNCH_NVFP4_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
         }
     }
-#undef FASTLLM_LAUNCH_NVFP4_GEMV
+#undef WEAVEINFER_LAUNCH_NVFP4_GEMV
 }
 
 template <bool SCALE_E8M0, bool BLOCK32 = false,
@@ -2324,52 +2324,52 @@ static void LaunchFastllmGemmNVFP4Block16(InputT *input, uint8_t *weight, Output
                 input, weight, output, bias, m, k, perRow);
         return;
     }
-#define FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(PART, IN, OUT) \
+#define WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(PART, IN, OUT) \
     FastllmGemvNVFP4Block16Kernel1MultiRow<64, PART, SCALE_E8M0, BLOCK32> <<< k, 64 >>>(IN, weight, OUT, bias, m, k, perRow)
     if (n == 2) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(2, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(2, input, output);
     } else if (n == 3) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(3, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(3, input, output);
     } else if (n == 4) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(4, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(4, input, output);
     } else if (n == 5) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(5, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(5, input, output);
     } else if (n == 6) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(6, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(6, input, output);
     } else if (n == 7) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(7, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(7, input, output);
     } else if (n == 8) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(8, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(8, input, output);
     } else if (n == 9) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(9, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(9, input, output);
     } else if (n == 10) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(10, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(10, input, output);
     } else if (n == 11) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(11, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(11, input, output);
     } else if (n == 12) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(12, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(12, input, output);
     } else if (n == 13) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(13, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(13, input, output);
     } else if (n == 14) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(14, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(14, input, output);
     } else if (n == 15) {
-        FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(15, input, output);
+        WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(15, input, output);
     } else {
         int i = 0;
         for (; i + 15 < n; i += 16) {
-            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(16, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i + 7 < n; i += 8) {
-            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(8, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i + 3 < n; i += 4) {
-            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(4, input + (size_t)i * m, output + (size_t)i * k);
         }
         for (; i < n; i++) {
-            FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
+            WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV(1, input + (size_t)i * m, output + (size_t)i * k);
         }
     }
-#undef FASTLLM_LAUNCH_NVFP4_BLOCK16_GEMV
+#undef WEAVEINFER_LAUNCH_NVFP4_BLOCK16_GEMV
 }
 
 __global__ void FastllmCudaNVFP42HalfKernel(uint8_t *packedWeight, uint8_t *scaleBytes,
@@ -2406,12 +2406,12 @@ __global__ void FastllmCudaNVFP42BFloat16Kernel(uint8_t *packedWeight, uint8_t *
     }
 }
 
-static inline bool FastllmCudaNVFP4CheckCompact(const fastllm::Data &weight, int m, int k) {
+static inline bool FastllmCudaNVFP4CheckCompact(const weaveinfer::Data &weight, int m, int k) {
     if (!weight.scales.empty() || weight.blockK <= 0 || weight.blockM <= 0 || weight.dims.size() != 2) {
         printf("Error: compact NVFP4 weight metadata is invalid.\n");
         return false;
     }
-    size_t expectBytes = fastllm::GetNVFP4StorageBytes(k, m, weight.blockK, weight.blockM);
+    size_t expectBytes = weaveinfer::GetNVFP4StorageBytes(k, m, weight.blockK, weight.blockM);
     if (weight.expansionBytes < expectBytes) {
         printf("Error: compact NVFP4 weight bytes mismatch.\n");
         return false;
@@ -2419,7 +2419,7 @@ static inline bool FastllmCudaNVFP4CheckCompact(const fastllm::Data &weight, int
     return true;
 }
 
-bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatNVFP4(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
         throw("compact nvfp4 error");
         exit(0);
@@ -2433,7 +2433,7 @@ bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weig
     int packedM = (m + 1) / 2;
     int scaleMs = (m - 1) / weight.blockM + 1;
     uint8_t *packedWeight = (uint8_t*)weight.cudaData;
-    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    uint8_t *scaleBytes = packedWeight + weaveinfer::GetNVFP4WeightBytes(k, m);
     if (FastllmCudaNVFP4UseGemv(n)) {
         float *cudaBias = bias.dims.size() == 0 ? nullptr : cudaBiasData;
         LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBias,
@@ -2499,7 +2499,7 @@ bool FastllmCudaMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weig
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatNVFP4(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
         throw("compact nvfp4 error");
         exit(0);
@@ -2513,7 +2513,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &
     int packedM = (m + 1) / 2;
     int scaleMs = (m - 1) / weight.blockM + 1;
     uint8_t *packedWeight = (uint8_t*)weight.cudaData;
-    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    uint8_t *scaleBytes = packedWeight + weaveinfer::GetNVFP4WeightBytes(k, m);
     if (FastllmCudaNVFP4UseGemv(n)) {
         LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBiasData,
                                n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
@@ -2566,7 +2566,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4(const fastllm::Data &input, fastllm::Data &
     return true;
 }
 
-bool FastllmCudaBFloat16MatMulNVFP4(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulNVFP4(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     if (!FastllmCudaNVFP4CheckCompact(weight, m, k)) {
         throw("compact nvfp4 error");
         exit(0);
@@ -2580,7 +2580,7 @@ bool FastllmCudaBFloat16MatMulNVFP4(const fastllm::Data &input, fastllm::Data &w
     int packedM = (m + 1) / 2;
     int scaleMs = (m - 1) / weight.blockM + 1;
     uint8_t *packedWeight = (uint8_t*)weight.cudaData;
-    uint8_t *scaleBytes = packedWeight + fastllm::GetNVFP4WeightBytes(k, m);
+    uint8_t *scaleBytes = packedWeight + weaveinfer::GetNVFP4WeightBytes(k, m);
     if (FastllmCudaNVFP4UseGemv(n)) {
         LaunchFastllmGemmNVFP4(cudaInput, packedWeight, scaleBytes, cudaOutput, cudaBiasData,
                                n, m, k, weight.blockK, weight.blockM, packedM, scaleMs);
@@ -2720,7 +2720,7 @@ static inline size_t FastllmCudaNVFP4Block16E8M0BytesPerRow(
         (size_t)((m - 1) / 16 + 1) * 9;
 }
 
-bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatNVFP4Block16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
 
     float *cudaBiasData = (float*)weight.extraCudaData[0];
@@ -2793,7 +2793,7 @@ bool FastllmCudaMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Dat
     return true;
 }
 
-bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBiasOnDevice(weight, bias, k);
 
     float *cudaBiasData = (float*)weight.extraCudaData[0];
@@ -2801,7 +2801,7 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     float *cudaOutput = (float*)FastllmCudaPrepareOutput(output);
 
     const bool block32 =
-        weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0;
+        weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_32_E8M0;
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
     if (FastllmCudaNVFP4UseGemv(n)) {
@@ -2876,7 +2876,7 @@ bool FastllmCudaMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm:
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatNVFP4Block16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
     if (FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
@@ -2941,7 +2941,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16(const fastllm::Data &input, fastllm:
     return true;
 }
 
-bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureHalfBiasOnDevice(weight, bias, k);
 
     half *cudaBiasData = bias.dims.size() == 0 ? nullptr : (half *) weight.extraCudaHalfData[0];
@@ -2949,7 +2949,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fast
     half *cudaOutput = (half*)FastllmCudaPrepareOutput(output);
 
     const bool block32 =
-        weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0;
+        weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_32_E8M0;
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
     if (FastllmCudaNVFP4UseGemv(n)) {
@@ -3011,7 +3011,7 @@ bool FastllmCudaHalfMatMulFloatNVFP4Block16E8M0(const fastllm::Data &input, fast
     return true;
 }
 
-bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulNVFP4Block16(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
@@ -3070,7 +3070,7 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16(const fastllm::Data &input, fastllm::
     return true;
 }
 
-bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastllm::Data &weight, const fastllm::Data &bias, fastllm::Data &output, int n, int m, int k) {
+bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const weaveinfer::Data &input, weaveinfer::Data &weight, const weaveinfer::Data &bias, weaveinfer::Data &output, int n, int m, int k) {
     FastllmCudaFP8E4M3Block128EnsureBFloat16BiasOnDevice(weight, bias, k);
 
     __nv_bfloat16 *cudaBiasData = bias.dims.size() == 0 ? nullptr : (__nv_bfloat16 *) weight.extraCudaHalfData[0];
@@ -3078,7 +3078,7 @@ bool FastllmCudaBFloat16MatMulNVFP4Block16E8M0(const fastllm::Data &input, fastl
     __nv_bfloat16 *cudaOutput = (__nv_bfloat16*)FastllmCudaPrepareOutput(output);
 
     const bool block32 =
-        weight.dataType == fastllm::DataType::NVFP4_BLOCK_32_E8M0;
+        weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_32_E8M0;
     const size_t packedBytesPerRow =
         FastllmCudaNVFP4Block16E8M0BytesPerRow(m, block32);
     if (FastllmCudaNVFP4UseGemv(n)) {

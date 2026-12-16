@@ -9,7 +9,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace detail {
 
@@ -180,4 +180,4 @@ public:
 
 } // namespace detail
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer

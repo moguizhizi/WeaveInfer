@@ -12,10 +12,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.fastllm_pytools.openai_server.protocal.openai_protocol import (  # noqa: E402
+from tools.weaveinfer.openai_server.protocal.openai_protocol import (  # noqa: E402
     ChatCompletionRequest,
 )
-from tools.fastllm_pytools.openai_server.toolcall_parser import (  # noqa: E402
+from tools.weaveinfer.openai_server.toolcall_parser import (  # noqa: E402
     FunctionCallParser,
 )
 
@@ -598,7 +598,7 @@ class FunctionCallParserTest(unittest.TestCase):
         self.assertIsNone(result.diagnostics[0].closest_tool_name)
 
     def test_compat_mode_records_closest_match_diagnostics(self):
-        with patch.dict("os.environ", {"FT_TOOLCALL_COMPAT_MODE": "ON"}):
+        with patch.dict("os.environ", {"WEAVEINFER_TOOLCALL_COMPAT_MODE": "ON"}):
             parser = FunctionCallParser.from_request(
                 _request(tools=[_weather_tool()]))
 
@@ -626,7 +626,7 @@ class FunctionCallParserTest(unittest.TestCase):
 
     def test_forward_unknown_tools_preserves_raw_unknown_name(self):
         with patch.dict("os.environ",
-                        {"FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
+                        {"WEAVEINFER_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
             parser = FunctionCallParser.from_request(
                 _request(tools=[_weather_tool()]))
 
@@ -738,7 +738,7 @@ class FunctionCallParserTest(unittest.TestCase):
 
     def test_stream_forward_unknown_tools_preserves_raw_unknown_name(self):
         with patch.dict("os.environ",
-                        {"FT_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
+                        {"WEAVEINFER_TOOLCALL_FORWARD_UNKNOWN_TOOLS": "ON"}):
             parser = FunctionCallParser.from_request(
                 _request(tools=[_weather_tool()]))
 

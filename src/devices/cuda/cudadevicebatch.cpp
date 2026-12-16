@@ -11,9 +11,9 @@
 #endif
 #include "utils.h"
 
-namespace fastllm {
-    void CudaSplitBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+namespace weaveinfer {
+    void CudaSplitBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data **outputs = (Data**)(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -31,8 +31,8 @@ namespace fastllm {
         }
     }
 
-    void CudaSplitBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                              const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSplitBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                              const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data **outputs = (Data**)(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -48,8 +48,8 @@ namespace fastllm {
         FastllmCudaSplitBatch(input, outputs, axis);
     }
 
-    void CudaCatBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data **inputs = (Data**)(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -62,8 +62,8 @@ namespace fastllm {
         output.Resize(dims);
     }
 
-    void CudaCatBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data **inputs = (Data**)(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
@@ -74,8 +74,8 @@ namespace fastllm {
         FastllmCudaCatBatch(inputs, output, axis);
     }
 
-    void CudaMulBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                             const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMulBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                             const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data **inputs = (Data**)(datas.find("input")->second);
         Data **outputs = (Data**)(datas.find("output")->second);
 
@@ -92,8 +92,8 @@ namespace fastllm {
         FastllmCudaMulBatch(inputs, v, batch, outputs);
     }
 
-    void CudaMatMulBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                         const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("input0___batch")->second;
         Data** input0s = ((Data**)datas.find("input0")->second);
         Data** input1s = ((Data**)datas.find("input1")->second);
@@ -110,7 +110,7 @@ namespace fastllm {
                 outputs[i]->Resize({input0s[i]->dims[0], input0s[i]->dims[1], input1s[i]->dims[2]});
             }
         } else {
-            fastllm::BaseOperator *op = (fastllm::BaseOperator*)(new CudaMatMulOp());
+            weaveinfer::BaseOperator *op = (weaveinfer::BaseOperator*)(new CudaMatMulOp());
             DataDict tempDatas = datas;
             for (int i = 0; i < batch; i++) {
                 tempDatas["input0"] = ((Data **) datas.find("input0")->second)[i];
@@ -122,8 +122,8 @@ namespace fastllm {
         }
     }
 
-    void CudaMatMulBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                     const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                     const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("input0___batch")->second;
         Data **input0s = (Data**)(datas.find("input0")->second);
         Data **input1s = (Data**)(datas.find("input1")->second);
@@ -166,8 +166,8 @@ namespace fastllm {
                                     i0Strides.data(), i1Strides.data(), alpha, (int)i0s.size());
     }
 
-    void CudaMatMulTransBBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                          const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                          const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("input0___batch")->second;
         Data **input0s = ((Data **) datas.find("input0")->second);
         Data **input1s = ((Data **) datas.find("input1")->second);
@@ -184,7 +184,7 @@ namespace fastllm {
                 outputs[i]->Resize({input0s[i]->dims[0], input0s[i]->dims[1], input1s[i]->dims[1]});
             }
         } else {
-            fastllm::BaseOperator *op = (fastllm::BaseOperator *) (new CudaMatMulTransBOp());
+            weaveinfer::BaseOperator *op = (weaveinfer::BaseOperator *) (new CudaMatMulTransBOp());
             DataDict tempDatas = datas;
             for (int i = 0; i < batch; i++) {
                 tempDatas["input0"] = ((Data **) datas.find("input0")->second)[i];
@@ -196,8 +196,8 @@ namespace fastllm {
         }
     }
 
-    void CudaMatMulTransBBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaMatMulTransBBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("input0___batch")->second;
         Data **input0s = (Data**)(datas.find("input0")->second);
         Data **input1s = (Data**)(datas.find("input1")->second);
@@ -239,8 +239,8 @@ namespace fastllm {
                                          i0Strides.data(), i1Strides.data(), alpha, (int)i0s.size());
     }
 
-    void CudaSoftmaxBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                 const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaSoftmaxBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                 const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int axis = intParams.find("axis") != intParams.end() ? intParams.find("axis")->second : -1;
         int batch = intParams.find("input___batch")->second;
         Data **inputs = (Data**)(datas.find("input")->second);
@@ -306,8 +306,8 @@ namespace fastllm {
                                                spitchs.data(), widths.data(), heights.data(), dsts.size());
     }
 
-    void CudaCatDirectBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                   const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaCatDirectBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                   const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data **input0s = (Data**)(datas.find("input0")->second);
         Data **input1s = (Data**)(datas.find("input1")->second);
         int batch = intParams.find("input0___batch")->second;
@@ -331,8 +331,8 @@ namespace fastllm {
         DoCudaCatDirectBatch(input0s, input1s, batch, axis);
     }
 
-    void CudaAppendKVCacheBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAppendKVCacheBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("caches___batch")->second;
         Data **caches = (Data**)(datas.find("caches")->second);
         Data &input = *(datas.find("input")->second);
@@ -365,8 +365,8 @@ namespace fastllm {
         }
     }
 
-    void CudaAttentionBatchOp::Reshape(const std::string &opType, const fastllm::DataDict &datas,
-                                      const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionBatchOp::Reshape(const std::string &opType, const weaveinfer::DataDict &datas,
+                                      const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         Data **qs = (Data**)(datas.find("q")->second);
         Data **ks = (Data**)(datas.find("k")->second);
         Data **vs = (Data**)(datas.find("v")->second);
@@ -531,8 +531,8 @@ namespace fastllm {
     }
 #endif
 
-    void CudaAttentionBatchOp::Run(const std::string &opType, const fastllm::DataDict &datas,
-                                  const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void CudaAttentionBatchOp::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                                  const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         int batch = intParams.find("q___batch")->second;
         Data **qs = (Data**)(datas.find("q")->second);
         Data **ks = (Data**)(datas.find("k")->second);

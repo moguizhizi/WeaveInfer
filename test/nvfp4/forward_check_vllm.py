@@ -21,8 +21,8 @@ from config import default_messages_list  # noqa: E402
 from xlsx_report import write_xlsx  # noqa: E402
 
 
-FASTLLM_PRODUCTION_TRACE_BEGIN = "FASTLLM_PRODUCTION_TRACE_BEGIN"
-FASTLLM_PRODUCTION_TRACE_END = "FASTLLM_PRODUCTION_TRACE_END"
+WEAVEINFER_PRODUCTION_TRACE_BEGIN = "WEAVEINFER_PRODUCTION_TRACE_BEGIN"
+WEAVEINFER_PRODUCTION_TRACE_END = "WEAVEINFER_PRODUCTION_TRACE_END"
 
 
 def parse_args():
@@ -144,21 +144,21 @@ def run_vllm(args):
 
 def generate_fastllm_token_ids(model, tokenizer, prompt, max_tokens):
     """使用正式生产配置执行FastLLM贪心生成。"""
-    from ftllm import llm
+    from weaveinfer import llm
 
     input_ids = llm.encode_hf_prompt(tokenizer, prompt)
     input_array = (ctypes.c_int * len(input_ids))(*input_ids)
     stop_count, stop_tokens = model.stop_token_ctypes(None)
-    handle = llm.fastllm_lib.launch_response_llm_model(
+    handle = llm.weaveinfer_lib.launch_response_llm_model(
         model.model, len(input_ids), input_array,
         max_tokens, 0, False, 1.0, 1, 1.0, 1.0, False,
         stop_count, stop_tokens)
 
     output = []
     while True:
-        if not llm.fastllm_lib.can_fetch_response_llm_model(model.model, handle):
+        if not llm.weaveinfer_lib.can_fetch_response_llm_model(model.model, handle):
             continue
-        token_id = llm.fastllm_lib.fetch_response_llm_model(model.model, handle)
+        token_id = llm.weaveinfer_lib.fetch_response_llm_model(model.model, handle)
         if token_id <= -1:
             break
         output.append(token_id)
@@ -166,14 +166,14 @@ def generate_fastllm_token_ids(model, tokenizer, prompt, max_tokens):
 
 
 def run_fastllm(args):
-    os.environ.pop("FASTLLM_SAMPLING_TOP1_TRACE", None)
-    os.environ.pop("FASTLLM_SAMPLING_TOPK_TRACE", None)
+    os.environ.pop("WEAVEINFER_SAMPLING_TOP1_TRACE", None)
+    os.environ.pop("WEAVEINFER_SAMPLING_TOPK_TRACE", None)
     from transformers import AutoTokenizer
 
     # 在加载FastLLM动态库前取得同一份HF tokenizer，避免FastLLM内部
     # tokenizer探测失败后丢失具体异常，导致forward check无法继续。
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
-    from ftllm import llm
+    from weaveinfer import llm
 
     llm.set_device_map(args.flm_device)
     llm.set_kv_cache_layout(args.flm_kv_cache_layout)
@@ -189,16 +189,16 @@ def run_fastllm(args):
 
     # 诊断开关在模型加载后、正式请求前启用。底层从同一次正式采样的
     # logits副本输出Top1和TopK，不会再发起独立的诊断请求。
-    os.environ["FASTLLM_SAMPLING_TOP1_TRACE"] = "1"
-    os.environ["FASTLLM_SAMPLING_TOPK_TRACE"] = str(args.top_logprobs)
-    print(FASTLLM_PRODUCTION_TRACE_BEGIN, flush=True)
+    os.environ["WEAVEINFER_SAMPLING_TOP1_TRACE"] = "1"
+    os.environ["WEAVEINFER_SAMPLING_TOPK_TRACE"] = str(args.top_logprobs)
+    print(WEAVEINFER_PRODUCTION_TRACE_BEGIN, flush=True)
     try:
         input_ids, generated_ids = generate_fastllm_token_ids(
             model, tokenizer, prompt, args.tokens)
     finally:
-        print(FASTLLM_PRODUCTION_TRACE_END, flush=True)
-        os.environ.pop("FASTLLM_SAMPLING_TOP1_TRACE", None)
-        os.environ.pop("FASTLLM_SAMPLING_TOPK_TRACE", None)
+        print(WEAVEINFER_PRODUCTION_TRACE_END, flush=True)
+        os.environ.pop("WEAVEINFER_SAMPLING_TOP1_TRACE", None)
+        os.environ.pop("WEAVEINFER_SAMPLING_TOPK_TRACE", None)
 
     write_json(args.output, {
         "backend": "fastllm",
@@ -543,11 +543,11 @@ def child_command(args, stage, output, python):
 
 def production_trace(output):
     """截取FastLLM正式生成请求期间的原生日志。"""
-    begin = output.find(FASTLLM_PRODUCTION_TRACE_BEGIN)
+    begin = output.find(WEAVEINFER_PRODUCTION_TRACE_BEGIN)
     if begin < 0:
         return "", False
-    begin += len(FASTLLM_PRODUCTION_TRACE_BEGIN)
-    end = output.find(FASTLLM_PRODUCTION_TRACE_END, begin)
+    begin += len(WEAVEINFER_PRODUCTION_TRACE_BEGIN)
+    end = output.find(WEAVEINFER_PRODUCTION_TRACE_END, begin)
     if end < 0:
         return "", False
     return output[begin:end], True

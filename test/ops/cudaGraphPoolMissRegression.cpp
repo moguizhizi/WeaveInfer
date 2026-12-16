@@ -86,8 +86,8 @@ int main() {
 
     std::vector<int> capturePassed(participants, 0);
     std::vector<std::string> captureErrors(participants);
-    std::vector<std::unique_ptr<fastllm::Data> > capturedData(participants);
-    std::vector<std::unique_ptr<fastllm::Data> > capturedDirectData(participants);
+    std::vector<std::unique_ptr<weaveinfer::Data> > capturedData(participants);
+    std::vector<std::unique_ptr<weaveinfer::Data> > capturedDirectData(participants);
     std::vector<std::thread> workers;
     workers.reserve(participants);
     for (int device = 0; device < participants; device++) {
@@ -101,10 +101,10 @@ int main() {
             // A fresh process has no reusable FastLLM pool entries on any
             // device. Every rank therefore takes the same deterministic
             // capture-time pool-miss path.
-            capturedData[device] = std::make_unique<fastllm::Data>(
-                fastllm::DataType::FLOAT32, std::vector<int>{1024});
-            fastllm::Data &data = *capturedData[device];
-            data.dataDevice = fastllm::DataDevice::CUDA;
+            capturedData[device] = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::FLOAT32, std::vector<int>{1024});
+            weaveinfer::Data &data = *capturedData[device];
+            data.dataDevice = weaveinfer::DataDevice::CUDA;
             data.dataDeviceIds = {device};
             data.Allocate(false);
             if (data.cudaData == nullptr || !data.cudaDataBorrowed ||
@@ -113,10 +113,10 @@ int main() {
                     "capture pool miss did not produce a retryable placeholder";
                 return;
             }
-            capturedDirectData[device] = std::make_unique<fastllm::Data>(
-                fastllm::DataType::FLOAT32, std::vector<int>{1024});
-            fastllm::Data &directData = *capturedDirectData[device];
-            directData.dataDevice = fastllm::DataDevice::CUDA;
+            capturedDirectData[device] = std::make_unique<weaveinfer::Data>(
+                weaveinfer::DataType::FLOAT32, std::vector<int>{1024});
+            weaveinfer::Data &directData = *capturedDirectData[device];
+            directData.dataDevice = weaveinfer::DataDevice::CUDA;
             directData.dataDeviceIds = {device};
             directData.directMemory = true;
             directData.Allocate(false);
@@ -161,8 +161,8 @@ int main() {
     for (int device = 0; device < participants; device++) {
         FastllmCudaSetDevice(device);
         FastllmCudaClearThreadError();
-        fastllm::Data &data = *capturedData[device];
-        fastllm::Data &directData = *capturedDirectData[device];
+        weaveinfer::Data &data = *capturedData[device];
+        weaveinfer::Data &directData = *capturedDirectData[device];
         data.Allocate(false);
         if (data.cudaData == nullptr || data.cudaDataBorrowed ||
             data.expansionSize < data.Count(0) ||
@@ -221,7 +221,7 @@ int main() {
     }
     // The API server requests an allocation freeze after warmup. The request
     // must be ignored by default and enforced only with
-    // FASTLLM_CUDA_MEM_CHECK enabled.
+    // WEAVEINFER_CUDA_MEM_CHECK enabled.
     FastllmCudaSetDevice(0);
     constexpr size_t warmedBytes = 2ULL * 1024ULL * 1024ULL;
     constexpr size_t missBytes = 64ULL * 1024ULL * 1024ULL;
@@ -233,12 +233,12 @@ int main() {
     FastllmCudaFree(warmed);
     DisableCudaMalloc();
 
-    if (!fastllm::GetFastllmEnv().cudaMemCheck) {
+    if (!weaveinfer::GetWeaveInferEnv().cudaMemCheck) {
         FastllmCudaClearThreadError();
         void *miss = FastllmCudaMalloc(missBytes);
         if (miss == nullptr || FastllmCudaGetThreadError()) {
             std::cerr << "allocator freeze was enabled without "
-                         "FASTLLM_CUDA_MEM_CHECK\n";
+                         "WEAVEINFER_CUDA_MEM_CHECK\n";
             return 10;
         }
         FastllmCudaFree(miss);
@@ -246,13 +246,13 @@ int main() {
         void *direct = FastllmCudaDirectMalloc(1);
         if (direct == nullptr || FastllmCudaGetThreadError()) {
             std::cerr << "direct allocator freeze was enabled without "
-                         "FASTLLM_CUDA_MEM_CHECK\n";
+                         "WEAVEINFER_CUDA_MEM_CHECK\n";
             return 10;
         }
         FastllmCudaDirectFree(direct);
 
         std::cout << "CUDA graph pool-miss regression: PASS; allocation "
-                     "freeze disabled by FASTLLM_CUDA_MEM_CHECK ("
+                     "freeze disabled by WEAVEINFER_CUDA_MEM_CHECK ("
                   << participants << " GPU" << (participants == 1 ? "" : "s")
                   << ")\n";
         return 0;
@@ -306,7 +306,7 @@ int main() {
 
     std::cout << "CUDA graph pool-miss, deferred-clear, and allocation-freeze "
                  "regression: PASS; allocation freeze enabled by "
-                 "FASTLLM_CUDA_MEM_CHECK ("
+                 "WEAVEINFER_CUDA_MEM_CHECK ("
               << participants << " GPU" << (participants == 1 ? "" : "s")
               << ")\n";
     return 0;

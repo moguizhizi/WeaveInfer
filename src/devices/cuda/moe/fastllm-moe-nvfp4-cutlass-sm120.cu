@@ -1,7 +1,7 @@
 /* Apache-2.0: 忠实移植自 vLLM nvfp4_blockwise_moe_kernel.cu 的 SM120 路径。 */
 #include "fastllm-cuda.cuh"
 
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
 #include "cute/tensor.hpp"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -18,7 +18,7 @@
 
 // NVCC 12.8会为__global__模板生成host stub。这里必须使用具名namespace，
 // 否则stub中的匿名namespace名称可能与CUTE头文件内部的匿名namespace冲突。
-namespace fastllm_nvfp4_moe_sm120 {
+namespace weaveinfer_nvfp4_moe_sm120 {
 using namespace cute;
 
 struct GroupedConfigSm120 {
@@ -437,22 +437,22 @@ bool RunGroupedDeviceRoutesSm120(
     }
     return ok;
 }
-} // namespace fastllm_nvfp4_moe_sm120
+} // namespace weaveinfer_nvfp4_moe_sm120
 #endif
 
 bool FastllmCudaNvfp4GroupedGemmSm120(
         const uint8_t *const *a, const uint8_t *const *b,
         const uint8_t *const *scaleA, const uint8_t *const *scaleB,
         const float *const *alpha, void *const *d, const int *rows,
-        int groups, int n, int k, fastllm::DataType outputType,
+        int groups, int n, int k, weaveinfer::DataType outputType,
         void *streamPtr) {
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
     if (!a || !b || !scaleA || !scaleB || !alpha || !d || !rows ||
         groups <= 0 || groups > 256 || n <= 0 || k <= 0 ||
         n % 32 != 0 || k % 32 != 0 ||
-        outputType != fastllm::DataType::BFLOAT16) return false;
+        outputType != weaveinfer::DataType::BFLOAT16) return false;
     cudaStream_t stream = streamPtr ? static_cast<cudaStream_t>(streamPtr) : 0;
-    return fastllm_nvfp4_moe_sm120::RunGroupedSm120(
+    return weaveinfer_nvfp4_moe_sm120::RunGroupedSm120(
         a, b, scaleA, scaleB, alpha, d, rows, groups, n, k, stream);
 #else
     (void)a; (void)b; (void)scaleA; (void)scaleB; (void)alpha; (void)d;
@@ -497,14 +497,14 @@ bool FastllmCudaNvfp4GroupedGemmSm120DeviceRoutes(
         const uint8_t *const *b, const uint8_t *const *scaleB,
         const float *const *alpha, const int *expertOffsets,
         const int *blockscaleOffsets, int groups, int n, int k,
-        fastllm::DataType outputType, void *streamPtr) {
-#if defined(FASTLLM_ENABLE_CUTLASS_NVFP4_SM120)
+        weaveinfer::DataType outputType, void *streamPtr) {
+#if defined(WEAVEINFER_ENABLE_CUTLASS_NVFP4_SM120)
     if (!aBase || !scaleABase || !dBase || !b || !scaleB || !alpha ||
         !expertOffsets || !blockscaleOffsets || groups <= 0 || groups > 256 ||
         n <= 0 || k <= 0 || n % 32 != 0 || k % 32 != 0 ||
-        outputType != fastllm::DataType::BFLOAT16) return false;
+        outputType != weaveinfer::DataType::BFLOAT16) return false;
     cudaStream_t stream = streamPtr ? static_cast<cudaStream_t>(streamPtr) : 0;
-    return fastllm_nvfp4_moe_sm120::RunGroupedDeviceRoutesSm120(
+    return weaveinfer_nvfp4_moe_sm120::RunGroupedDeviceRoutesSm120(
         aBase, scaleABase, dBase, b, scaleB, alpha,
         expertOffsets, blockscaleOffsets, groups, n, k, stream);
 #else

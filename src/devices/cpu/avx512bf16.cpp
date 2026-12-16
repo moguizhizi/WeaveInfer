@@ -17,7 +17,7 @@
 #include <cstring>
 #include <algorithm>
 
-namespace fastllm {
+namespace weaveinfer {
     extern void AddBiasAVX512(float *outputData, float *biasData, int n, int k, int st, int end);
 
     bool Float32ToBFloat16_AVX512BF16_RNE(float *float32, uint16_t *bfloat16, int len) {
@@ -815,7 +815,7 @@ namespace fastllm {
     ) {
         static const bool useLookup =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
             FastllmGemmBFloat16NVFP4Block16_AVX512BF16_Run<true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
@@ -897,7 +897,7 @@ namespace fastllm {
     ) {
         static const bool useLookup =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
             FastllmGemmFloat32NVFP4Block16_AVX512BF16_Run<true>(
                 A, lda, B, ldb, C, ldc, n, m, k, st, end) :
@@ -1087,7 +1087,7 @@ namespace fastllm {
     ) {
         static const bool useLookup =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
             FastllmGemmBFloat16NVFP4Block16E8M0_AVX512BF16_Run<
                 true>(
@@ -1180,21 +1180,21 @@ namespace fastllm {
         void *C, long ldc,
         int n, int m, int k, int st, int end
     ) {
-#define FASTLLM_RUN_NVFP4_BLOCK32(ROWS) \
+#define WEAVEINFER_RUN_NVFP4_BLOCK32(ROWS) \
         return FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<ROWS, true>( \
                 A, lda, B, ldb, C, ldc, m, st, end)
         switch (n) {
-            case 1: FASTLLM_RUN_NVFP4_BLOCK32(1);
-            case 2: FASTLLM_RUN_NVFP4_BLOCK32(2);
-            case 3: FASTLLM_RUN_NVFP4_BLOCK32(3);
-            case 4: FASTLLM_RUN_NVFP4_BLOCK32(4);
-            case 5: FASTLLM_RUN_NVFP4_BLOCK32(5);
-            case 6: FASTLLM_RUN_NVFP4_BLOCK32(6);
-            case 7: FASTLLM_RUN_NVFP4_BLOCK32(7);
-            case 8: FASTLLM_RUN_NVFP4_BLOCK32(8);
+            case 1: WEAVEINFER_RUN_NVFP4_BLOCK32(1);
+            case 2: WEAVEINFER_RUN_NVFP4_BLOCK32(2);
+            case 3: WEAVEINFER_RUN_NVFP4_BLOCK32(3);
+            case 4: WEAVEINFER_RUN_NVFP4_BLOCK32(4);
+            case 5: WEAVEINFER_RUN_NVFP4_BLOCK32(5);
+            case 6: WEAVEINFER_RUN_NVFP4_BLOCK32(6);
+            case 7: WEAVEINFER_RUN_NVFP4_BLOCK32(7);
+            case 8: WEAVEINFER_RUN_NVFP4_BLOCK32(8);
             default: break;
         }
-#undef FASTLLM_RUN_NVFP4_BLOCK32
+#undef WEAVEINFER_RUN_NVFP4_BLOCK32
         for (int row = 0; row < n; row++) {
             bool ok =
                 FastllmGemmBFloat16NVFP4Block32E8M0_AVX512BF16_Run<1, true>(
@@ -1281,7 +1281,7 @@ namespace fastllm {
     ) {
         static const bool useLookup =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         return useLookup ?
             FastllmGemmFloat32NVFP4Block16E8M0_AVX512BF16_Run<
                 true>(
@@ -1300,7 +1300,7 @@ namespace fastllm {
             return false;
         }
         static const bool useLookup =
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            std::getenv("WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (useLookup) {
             return LinearBFloat16NVFP4_AVX512BF16_Run<true>(
                 inputData, weightData, biasData, outputData,
@@ -1371,7 +1371,7 @@ namespace fastllm {
             return false;
         }
         static const bool useLookup =
-            std::getenv("FASTLLM_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
+            std::getenv("WEAVEINFER_DSV4_DISABLE_CPU_NVFP4_LUT") == nullptr;
         if (useLookup) {
             return LinearBFloat16NVFP4_AVX512BF16_Run<true>(
                 inputData, weightData, biasData, outputData,

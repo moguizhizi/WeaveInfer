@@ -38,7 +38,7 @@
 #include "utils.h"
 #include "computeutils.h"
 #include "numas.h"
-#include "gguf.h"
+#include "weaveinfer_gguf.h"
 
 #ifdef USE_CUDA
 #include "devices/cuda/fastllm-cuda.cuh"
@@ -46,7 +46,7 @@
 #include "devices/multicuda/fastllm-multicuda.cuh"
 #endif
 
-namespace fastllm {
+namespace weaveinfer {
     extern CPUInstructInfo *GetCPUInstructInfo();
     extern bool LinearBFloat16Float16Decode_AVX512F_Kernel(
         uint16_t *inputData, uint16_t *weightData,
@@ -155,13 +155,13 @@ namespace fastllm {
             gpuPrefill = true;
             pinnedWeight = true;
 
-            const char *expertLimitEnv = std::getenv("FT_EXPERT_LIMIT");
+            const char *expertLimitEnv = std::getenv("WEAVEINFER_EXPERT_LIMIT");
             if (expertLimitEnv != nullptr) {
                 expertLimit = std::atoi(expertLimitEnv);
                 hasExpertLimitOverride = true;
             }
 
-            const char *gpuPrefillEnv = std::getenv("FT_GPU_PREFILL");
+            const char *gpuPrefillEnv = std::getenv("WEAVEINFER_GPU_PREFILL");
             if (gpuPrefillEnv != nullptr) {
                 std::string val(gpuPrefillEnv);
                 std::transform(val.begin(), val.end(), val.begin(), ::tolower);
@@ -170,7 +170,7 @@ namespace fastllm {
                 }
             }
 
-            const char *pinnedWeightEnv = std::getenv("FT_PINNED_WEIGHT");
+            const char *pinnedWeightEnv = std::getenv("WEAVEINFER_PINNED_WEIGHT");
             if (pinnedWeightEnv != nullptr) {
                 std::string val(pinnedWeightEnv);
                 std::transform(val.begin(), val.end(), val.begin(), ::tolower);
@@ -575,7 +575,7 @@ namespace fastllm {
         static thread_local DeepSeekV4NumasSchedulerWorkspace workspace;
         bool reuseWorkspace =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
             nullptr;
         auto &activeWorkspace =
             reuseWorkspace ? workspace : localWorkspace;
@@ -738,7 +738,7 @@ namespace fastllm {
             workspace;
         bool reuseWorkspace =
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
             nullptr;
         auto &activeWorkspace =
             reuseWorkspace ? workspace : localWorkspace;
@@ -1281,7 +1281,7 @@ namespace fastllm {
         }
     }
 
-    static void RegisterNumasImpl(fastllm::Data *data,
+    static void RegisterNumasImpl(weaveinfer::Data *data,
                                   const std::string &weightType,
                                   bool allowPinned) {
         auto *numaConfig = GetNumaConfig();
@@ -1503,7 +1503,7 @@ namespace fastllm {
         data->cpuData = nullptr;
     }
 
-    void RegisterNumas(fastllm::Data *data, std::string weightType) {
+    void RegisterNumas(weaveinfer::Data *data, std::string weightType) {
         RegisterNumasImpl(data, weightType, true);
     }
 
@@ -1736,9 +1736,9 @@ namespace fastllm {
 
     void NumasDeepSeekV4WoAOp::Run(
             const std::string &opType,
-            const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &weight = *(datas.find("weight")->second);
         Data &output = *(datas.find("output")->second);
@@ -1755,7 +1755,7 @@ namespace fastllm {
             return;
         }
 
-        const bool profile = GetFastllmEnv().printProfile;
+        const bool profile = GetWeaveInferEnv().printProfile;
         const auto begin = profile ? std::chrono::steady_clock::now() :
             std::chrono::steady_clock::time_point();
         const int bsz = input.dims[0];
@@ -2241,9 +2241,9 @@ namespace fastllm {
     }
 
     void NumasLinearOp::Run(
-            const std::string &opType, const fastllm::DataDict &datas,
-            const fastllm::FloatDict &floatParams,
-            const fastllm::IntDict &intParams) {
+            const std::string &opType, const weaveinfer::DataDict &datas,
+            const weaveinfer::FloatDict &floatParams,
+            const weaveinfer::IntDict &intParams) {
         Data &input = *(datas.find("input")->second);
         Data &output = *(datas.find("output")->second);
         Data &weight = *(datas.find("weight")->second);
@@ -2258,7 +2258,7 @@ namespace fastllm {
             bias.dataType == DataType::FLOAT32,
             "Linear's bias' type should be float32.\n");
 
-        const bool profile = GetFastllmEnv().printProfile;
+        const bool profile = GetWeaveInferEnv().printProfile;
         const auto begin = profile ? std::chrono::steady_clock::now() :
             std::chrono::steady_clock::time_point();
         EnsureNumasLinearWeightRegistered(weight);
@@ -4864,11 +4864,11 @@ namespace fastllm {
             deepSeekV4Mode &&
             GetCPUInstructInfo()->hasAVX512BF16 &&
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_LARGE_FAST") == nullptr;
         const bool useDeepSeekV4GroupedDecodeFast =
             useDeepSeekV4LargeFast && bs > 1 && bs <= 8 &&
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") ==
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") ==
                 nullptr;
         if (useDeepSeekV4GroupedDecodeFast) {
             // Match the tuned small-batch queue granularity.  The generic
@@ -4891,7 +4891,7 @@ namespace fastllm {
         const bool useDirectBFloat16Prepare =
             useParallelDeepSeekV4Prepare;
 
-        std::vector<std::vector <fastllm::MultiThreadBaseOp*> > ops;
+        std::vector<std::vector <weaveinfer::MultiThreadBaseOp*> > ops;
         ops.resize(numaConfig->numaCnt);
         for (int e = 0; e < (int)expertTasks.size(); e++) {
             if (weights[e * 2] != nullptr && expertTasks[e].size() > 0 && cpuExperts.count(e)) {
@@ -5109,12 +5109,12 @@ namespace fastllm {
             }
         }
 
-        // debug: 输出指定token关联的所有专家计算结果（通过环境变量 FASTLLM_DEBUG_TOKEN_ID 指定token id，逗号分隔）
+        // debug: 输出指定token关联的所有专家计算结果（通过环境变量 WEAVEINFER_DEBUG_TOKEN_ID 指定token id，逗号分隔）
         /* {
             static std::set<int> debugTokenIds;
             static bool debugTokenIdInited = false;
             if (!debugTokenIdInited) {
-                const char *env = getenv("FASTLLM_DEBUG_TOKEN_ID");
+                const char *env = getenv("WEAVEINFER_DEBUG_TOKEN_ID");
                 if (env) {
                     std::string s(env);
                     size_t pos = 0;
@@ -5531,8 +5531,8 @@ namespace fastllm {
         );
     }
 
-    void NumasMergeMOE::Run(const std::string &opType, const fastllm::DataDict &datas,
-                    const fastllm::FloatDict &floatParams, const fastllm::IntDict &intParams) {
+    void NumasMergeMOE::Run(const std::string &opType, const weaveinfer::DataDict &datas,
+                    const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
  // auto ttt = std::chrono::system_clock::now();
  // std::vector <std::pair <std::string, float> > record;
   auto st = std::chrono::system_clock::now();
@@ -5575,10 +5575,10 @@ namespace fastllm {
         int32_t *indexData = (int32_t*)index.cpuData;
         float *scoreData = (float*)score.cpuData;
 
-        bool profileDetail = std::getenv("FASTLLM_PROFILE_DETAIL") != nullptr &&
-                             (std::getenv("FASTLLM_PROFILE") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_DEEPSEEKV4") != nullptr ||
-                              std::getenv("FASTLLM_PROFILE_NUMAS_MOE") != nullptr);
+        bool profileDetail = std::getenv("WEAVEINFER_PROFILE_DETAIL") != nullptr &&
+                             (std::getenv("WEAVEINFER_PROFILE") != nullptr ||
+                              std::getenv("WEAVEINFER_PROFILE_DEEPSEEKV4") != nullptr ||
+                              std::getenv("WEAVEINFER_PROFILE_NUMAS_MOE") != nullptr);
         double profileLast = NumasProfileNowMs();
         double profileRegisterMs = 0.0, profileResizeMs = 0.0, profileInputMs = 0.0;
         double profileGatePrepMs = 0.0, profileGateMs = 0.0, profileSwigluConvertMs = 0.0;
@@ -5635,7 +5635,7 @@ namespace fastllm {
             }
         }
 #ifdef USE_CUDA
-        if (std::getenv("FASTLLM_NUMAS_MOE_GPU_TRACE") != nullptr) {
+        if (std::getenv("WEAVEINFER_NUMAS_MOE_GPU_TRACE") != nullptr) {
             std::vector<NumasMoeCudaInputReplica> traceReplicas =
                 GetNumasMoeCudaInputReplicas(input);
             printf(
@@ -5671,7 +5671,7 @@ namespace fastllm {
         // dedicated scheduling and correctness coverage.
         const bool useGroupedDecode = deepSeekV4Mode && n > 1 && n <= 8 &&
             std::getenv(
-                "FASTLLM_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
+                "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_GROUPED_DECODE") == nullptr;
         if (useGroupedDecode) {
             std::unordered_set<int> activeExperts(
                 activeExpertList.begin(), activeExpertList.end());
@@ -5823,16 +5823,16 @@ namespace fastllm {
                         deepSeekV4Mode &&
                         GetCPUInstructInfo()->hasAVX512BF16 &&
                         std::getenv(
-                            "FASTLLM_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
+                            "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_FAST") == nullptr;
                     bool reuseMoeTaskStorage =
                         useDeepSeekV4MoeFast &&
                         std::getenv(
-                            "FASTLLM_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
+                            "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_TASK_CACHE") ==
                             nullptr;
                     bool useDirectGemmQueue =
                         useDeepSeekV4MoeFast &&
                         std::getenv(
-                            "FASTLLM_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") ==
+                            "WEAVEINFER_DSV4_DISABLE_NUMAS_MOE_DIRECT_GEMM") ==
                             nullptr;
                     bool useBFloat16SiluLookup =
                         useDeepSeekV4MoeFast;
@@ -6630,7 +6630,7 @@ namespace fastllm {
                 gpuPrefill = false;
             }
 
-            if (std::getenv("FASTLLM_NUMAS_MOE_GPU_TRACE") != nullptr) {
+            if (std::getenv("WEAVEINFER_NUMAS_MOE_GPU_TRACE") != nullptr) {
                 printf(
                     "[Fastllm] NUMA MoE decision layer=%d gpu_prefill=%d "
                     "replicas=%zu\n",
@@ -6660,7 +6660,7 @@ namespace fastllm {
                 }
             }
 // printf("prepare 0 spend %f s.\n", GetSpan(st, std::chrono::system_clock::now()));
-            // Respect an explicit FT_EXPERT_LIMIT override and skip the dynamic
+            // Respect an explicit WEAVEINFER_EXPERT_LIMIT override and skip the dynamic
             // CPU/GPU expert split benchmark in that case.
             if (gpuPrefill && !hasExpertLimitOverride) {
 #ifdef USE_CUDA
@@ -6777,7 +6777,7 @@ namespace fastllm {
                     }
                 }
 
-                if (std::getenv("FASTLLM_NUMAS_MOE_GPU_TRACE") != nullptr) {
+                if (std::getenv("WEAVEINFER_NUMAS_MOE_GPU_TRACE") != nullptr) {
                     size_t cpuRoutes = 0;
                     for (int expert : cpuExperts) {
                         cpuRoutes += expertTasks[expert].size();

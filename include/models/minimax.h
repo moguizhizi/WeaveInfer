@@ -2,8 +2,8 @@
 // Created by huangyuyang on 6/17/25.
 //
 
-#ifndef FASTLLM_MINIMAX_H
-#define FASTLLM_MINIMAX_H
+#ifndef WEAVEINFER_MINIMAX_H
+#define WEAVEINFER_MINIMAX_H
 
 #include "basellm.h"
 #include "llama.h"
@@ -12,7 +12,7 @@
 
 #include <iostream>
 
-namespace fastllm {
+namespace weaveinfer {
     class MinimaxModel : public basellm {
     public:
         MinimaxModel (); // 构造函数
@@ -94,4 +94,4 @@ namespace fastllm {
     };
 }
 
-#endif //FASTLLM_MINIMAX_H
+#endif //WEAVEINFER_MINIMAX_H

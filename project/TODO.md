@@ -708,7 +708,7 @@ copy 和分组预取共 68 步均选中本步最高分，但缺少有效的全�
 - `p_paging`、`d_paging_tp2` 的 P 以退出码 1 结束，报 `invalid FT paged prefix cache resources/backend`。
   普通 TP 的专家分页会预建 KV 页池，旧会话把首次就绪当成卸载，要求预留容量也为零。新检查仍要求首次就绪时无页面占用和历史计数，卸载后容量归零。
 - `d_group`、`independent_modes`、`d_missing_switch` 的 P 均已生成原生就绪记录。健康探测未带认证，旧脚本把 HTTP 错误一律重试，180 秒超时后服务退出码为 143。
-  [正式接口 service.py:204](../tools/fastllm_pytools/pd/service.py#L204) 对未认证请求返回 401。已改为[带认证的健康探测 run_weight_offload_pd.py:49](../test/distributed/run_weight_offload_pd.py#L49)。
+  [正式接口 service.py:204](../tools/weaveinfer/pd/service.py#L204) 对未认证请求返回 401。已改为[带认证的健康探测 run_weight_offload_pd.py:49](../test/distributed/run_weight_offload_pd.py#L49)。
 
 本地 `test/distributed/results/20261212T144506Z_offload_pd_static_43a60898/` 共 38 项 Python 检查通过。
 使用正式 HTTP 处理器和模拟健康状态复现 401，分别核对 P、D 带认证请求。页池证据使用合成数据。
@@ -776,6 +776,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [REPO-07E](#repo-07e) | 进程后端原生产物构建 | 已更新配置 | 待服务器编译 | 未验收 | 核对进程专用包实际产物 |
 | [REPO-07F](#repo-07f) | 发行包构建 | 已更新脚本 | 待服务器打包 | 未验收 | 核对 wheel 内容和发行元数据 |
 | [REPO-07G](#repo-07g) | 安装后的原生库加载 | 已更新入口 | 待服务器安装验证 | 未验收 | 在隔离环境核对实际加载路径 |
+| [REPO-08A](#repo-08a) | C++ / CUDA C++ 命名空间 | 已迁移 | 命名空间及 3 个构建入口静态核对通过 | 验收成功 | 原生构建见 REPO-07D、07E |
+| [REPO-08B](#repo-08b) | Python 包与打包清单 | 已迁移 | 导入路径、安装清单及同名包隔离检查通过 | 验收成功 | 实际打包和加载见 REPO-07F、07G |
+| [REPO-08C](#repo-08c) | CLI 命令与参数解析 | 已迁移 | 帮助、版本、示例参数及模拟设备配置检查通过 | 验收成功 | 实际安装命令见 REPO-08E |
+| [REPO-08D](#repo-08d) | 环境变量迁移与配置读取 | 已迁移 | 前缀映射、缓存配置及 PD 认证信息过滤通过 | 验收成功 | 按迁移说明更新外部部署配置 |
+| [REPO-08E](#repo-08e) | 安装后的 CLI 入口 | 已更新 | 待服务器安装验证 | 未验收 | 核对可执行文件和导入包来源 |
+| [REPO-08F](#repo-08f) | GGUF 模型加载 | 已适配 | 待服务器验证 | 未验收 | 使用现有 GGUF 样本验证加载与输出 |
+| [REPO-08G](#repo-08g) | 可选 Pybind11 扩展导入 | 已更新 | 待服务器验证 | 未验收 | 验证新模块和转换命令 |
 
 ### 已完成事项
 
@@ -6664,7 +6671,7 @@ Router 的两个公开生成接口，在分词和路由前检查显式 `model`�
 不涉及多模型加载或路由。当前状态只在 [PD 分离主表](#pd-分离) 维护。
 
 Python 实现既有 HTTP 适配层的字段校验和结构化错误响应，见
-[router.py:68](../tools/fastllm_pytools/pd/router.py#L68)。名称必须等于当前模型标识，
+[router.py:68](../tools/weaveinfer/pd/router.py#L68)。名称必须等于当前模型标识，
 否则返回 HTTP 404；空字符串或非字符串返回 400；省略或 `null` 使用当前模型。
 拒绝路径不得进入分词或生成，流式请求不得提前返回 200/SSE。
 部署标识与语言边界见 [功能说明](../docs/pd_disaggregation/README.md#router-request-model)。
@@ -6783,6 +6790,8 @@ V100 验收入口从脚本所在仓库定位默认构建目录，仍允许显式
 <details>
 <summary>REPO-07B｜原生库与 Python 安装清单</summary>
 
+以下记录对应第 7 步，当前包名和命令见 [REPO-08B](#repo-08b) 与[接口迁移说明](../docs/migration.md)。
+
 线程库按平台生成 `libweaveinfer_tools.so`、`libweaveinfer_tools.dylib` 或 `weaveinfer_tools.dll`。
 CMake 将库放到构建目录的 `tools/ftllm` 下。Python 负责查找本地库、进程程序和版本信息，
 Setuptools 打包 `weaveinfer`、`weaveinfer-nightly` 和 `weaveinfer-rocm`。可选 Pybind11
@@ -6840,6 +6849,69 @@ Android JNI 加载端、Windows 工程、Docker 和 CI 产物引用。保留旧�
 
 在干净的虚拟环境中安装对应构建产物，确认版本、命令入口与实际加载的共享库来自同一份构建。
 单独验证库缺失时能明确报告失败。此项不包含模型生成和性能测试。
+
+</details>
+
+<a id="repo-08a"></a>
+
+<details>
+<summary>REPO-08A｜C++ / CUDA C++ 命名空间</summary>
+
+项目代码统一使用 `weaveinfer::`。第三方 GGUF 的声明由头文件适配，定义仅对 5 个编译单元设置宏。核对 13 个包含点和桌面、Android 两套 JNI 入口，未修改第三方代码。此项只检查源码及构建配置。
+
+</details>
+
+<a id="repo-08b"></a>
+
+<details>
+<summary>REPO-08B｜Python 包与打包清单</summary>
+
+源包和安装包统一为 `weaveinfer`。可选 Pybind11 扩展使用 `pyweaveinfer`，封装包使用 `weaveinfer_pybind`。验收脚本临时导入指定目录中的包，遇到异常时恢复原有模块。覆盖 399 个 Python 文件的语法检查。
+
+</details>
+
+<a id="repo-08c"></a>
+
+<details>
+<summary>REPO-08C｜CLI 命令与参数解析</summary>
+
+命令和模块入口改为 `weaveinfer` 和 `python -m weaveinfer.cli`。检查 55 个 Shell 文件的语法、中英文首页共 10 条推理或导出命令的参数，使用模拟设备验证 TP 和 Attention DP/EP 配置。未执行模型推理。
+
+</details>
+
+<a id="repo-08d"></a>
+
+<details>
+<summary>REPO-08D｜环境变量迁移与配置读取</summary>
+
+Python、C++ 和 CUDA C++ 使用 `WEAVEINFER_` 前缀。分开保留引擎与 NUMA 设备的数量配置，检查 CLI 读取内部认证令牌时环境报告不输出令牌。旧模型文件格式和第三方环境变量保持原样。
+
+</details>
+
+<a id="repo-08e"></a>
+
+<details>
+<summary>REPO-08E｜安装后的 CLI 入口</summary>
+
+在独立虚拟环境中安装新 wheel，确认命令路径、包目录、版本一致，卸载后无旧入口残留。
+
+</details>
+
+<a id="repo-08f"></a>
+
+<details>
+<summary>REPO-08F｜GGUF 模型加载</summary>
+
+以新命名空间构建后，使用已有 GGUF 权重执行加载和固定输入推理，检查结果。静态检查不覆盖链接和实际推理。
+
+</details>
+
+<a id="repo-08g"></a>
+
+<details>
+<summary>REPO-08G｜可选 Pybind11 扩展导入</summary>
+
+构建可选绑定，安装后分别导入扩展与封装包，检查转换命令的入口。
 
 </details>
 

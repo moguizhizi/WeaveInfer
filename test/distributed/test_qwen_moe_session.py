@@ -13,7 +13,7 @@ from unittest.mock import patch
 from unittest.mock import Mock
 
 import test_parallel_config  # 设置 tools 导入路径。
-from fastllm_pytools import qwen_moe_process_session as moe
+from weaveinfer import qwen_moe_process_session as moe
 
 
 class FakeTransport:
@@ -289,11 +289,11 @@ class MoeSessionTests(unittest.TestCase):
             self.assertEqual(session.generate(request())['status'], 'PASS')
 
     def test_factory_text_and_service_use_joint_session(self):
-        from fastllm_pytools.util import make_normal_parser, make_normal_llm_model
-        from fastllm_pytools.qwen3_process_server import ChatHTTPServer, ChatService
+        from weaveinfer.util import make_normal_parser, make_normal_llm_model
+        from weaveinfer.qwen3_process_server import ChatHTTPServer, ChatService
         from run_qwen3_http import stream_call
         # 在 sys.modules 快照前导入，避免恢复快照后包属性仍引用已移除的模块。
-        from fastllm_pytools.process_moe import ProcessMoeModel
+        from weaveinfer.process_moe import ProcessMoeModel
         from test_parallel_config import inventory
 
         (self.root / 'config.json').write_text(json.dumps(dict(model_type='qwen2_moe', vocab_size=13)))
@@ -306,8 +306,8 @@ class MoeSessionTests(unittest.TestCase):
             '--attention-dp', '4', '--ep', '4', '--tp', '1', '--tp-output', str(self.root / 'output'),
             '--tp-timeout', '3', '--tp-request-timeout', '2', '--tp-queue-size', '1', '--tp-request-log', 'off'])
         with patch.dict(sys.modules, {'transformers': transformers}), \
-                patch('fastllm_pytools.parallel_config.cuda_inventory', return_value=inventory()), \
-                patch('fastllm_pytools.process_tp.native_binary', return_value=Path(sys.executable)), \
+                patch('weaveinfer.parallel_config.cuda_inventory', return_value=inventory()), \
+                patch('weaveinfer.process_tp.native_binary', return_value=Path(sys.executable)), \
                 patch.dict('os.environ', {'CUDA_VISIBLE_DEVICES': '0,1,2,3'}):
             with make_normal_llm_model(args) as model, ThreadPoolExecutor(4) as pool:
                 self.assertIsInstance(model, ProcessMoeModel)

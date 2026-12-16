@@ -7,7 +7,7 @@
 #include <sstream>
 #include <cstring>
 
-namespace fastllm {
+namespace weaveinfer {
     void BertModel::LoadFromFile(const std::string &fileName) {
         this->weight.LoadFromFile(fileName);
         InitParams();
@@ -163,14 +163,14 @@ namespace fastllm {
                 position_ids[i * len + j] = j;
             }
         }
-        inputIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, ids));
-        attentionMask.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, attention_mask));
-        tokenTypeIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, token_type_ids));
-        positionIds.CopyFrom(fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, position_ids));
+        inputIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, ids));
+        attentionMask.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, attention_mask));
+        tokenTypeIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, token_type_ids));
+        positionIds.CopyFrom(weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, position_ids));
     }
 
     std::vector <float> BertModel::ComputeScore(std::vector <std::vector <int> > tokens) {
-        fastllm::Data inputIds, attentionMask, tokenTypeIds, positionIds;
+        weaveinfer::Data inputIds, attentionMask, tokenTypeIds, positionIds;
         FillBertInputsBatch(tokens, inputIds, attentionMask, tokenTypeIds, positionIds);
         auto ret = ForwardAll(inputIds, attentionMask, tokenTypeIds, positionIds, false);
         std::vector <float> lastRet;
@@ -187,7 +187,7 @@ namespace fastllm {
     }
 
     std::vector <std::vector <float> > BertModel::EmbeddingSentenceBatch(const std::vector <std::vector <int> > &tokens, bool normalize) {
-        fastllm::Data inputIds, attentionMask, tokenTypeIds, positionIds;
+        weaveinfer::Data inputIds, attentionMask, tokenTypeIds, positionIds;
         FillBertInputsBatch(tokens, inputIds, attentionMask, tokenTypeIds, positionIds);
         int batch = tokens.size(), len = 0;
         for (int i = 0; i < batch; i++) {
@@ -213,7 +213,7 @@ namespace fastllm {
             }
             len = std::max(len, (int)tokens[i].size());
         }
-        fastllm::Data inputIds, attentionMask, tokenTypeIds, positionIds;
+        weaveinfer::Data inputIds, attentionMask, tokenTypeIds, positionIds;
         FillBertInputsBatch(tokens, inputIds, attentionMask, tokenTypeIds, positionIds);
         return ForwardAll(inputIds, attentionMask, tokenTypeIds, positionIds, normalize);
     }
@@ -226,16 +226,16 @@ namespace fastllm {
         std::vector <float> token_type_ids = std::vector <float> (batch * len, 0.0f);
         std::vector <float> attention_mask = std::vector <float> (batch * len, -1e10f);
         std::vector <float> position_ids = std::vector <float> (batch * len, 0.0f);
-        fastllm::Data inputIds = fastllm::Data(fastllm::DataType::FLOAT32, {batch, len}, ids);
-        fastllm::Data attentionMask = fastllm::Data(this->dataType, {batch, len}, attention_mask);
-        fastllm::Data tokenTypeIds = fastllm::Data(this->dataType, {batch, len}, token_type_ids);
-        fastllm::Data positionIds = fastllm::Data(this->dataType, {batch, len}, position_ids);
+        weaveinfer::Data inputIds = weaveinfer::Data(weaveinfer::DataType::FLOAT32, {batch, len}, ids);
+        weaveinfer::Data attentionMask = weaveinfer::Data(this->dataType, {batch, len}, attention_mask);
+        weaveinfer::Data tokenTypeIds = weaveinfer::Data(this->dataType, {batch, len}, token_type_ids);
+        weaveinfer::Data positionIds = weaveinfer::Data(this->dataType, {batch, len}, position_ids);
         ForwardAll(inputIds, attentionMask, tokenTypeIds, positionIds, true);
 	    printf("finish.\n");
     }
 
-    int BertModel::Forward(const fastllm::Data &inputIds, const fastllm::Data &attentionMask,
-                            const fastllm::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
+    int BertModel::Forward(const weaveinfer::Data &inputIds, const weaveinfer::Data &attentionMask,
+                            const weaveinfer::Data &positionIds, std::vector<std::pair<Data, Data>> &pastKeyValues,
                             const GenerationConfig &generationConfig, const LastTokensManager &lastTokens,
                             std::vector <float> *retLogits) {
         return -1;

@@ -32,7 +32,7 @@ CUDA Graph必须先在相同工作线程预热目标形状；捕获期禁止首�
 ## 编译（在GPU服务器执行）
 
 沿用已有构建目录和配置，确保USE_CUDA、UNIT_TEST启用，CUDA_ARCH包含90a，
-FASTLLM_ENABLE_MACHETE_BUILD=ON，CUDA工具链>=12.0且CUTLASS依赖已安装。
+WEAVEINFER_ENABLE_MACHETE_BUILD=ON，CUDA工具链>=12.0且CUTLASS依赖已安装。
 构建日志应出现`Machete W4A16/W8A16: ON`。
 新增测试目标为`macheteLinearTest`；Machete核心使用独立sm_90a对象目标。
 本次代码变更包含C++/CUDA，必须重新编译安装，不能仅更新Python脚本。
@@ -41,8 +41,8 @@ FASTLLM_ENABLE_MACHETE_BUILD=ON，CUDA工具链>=12.0且CUTLASS依赖已安装�
 
 CLI新增`--linear-backend native|machete|auto`和`--linear-backend-trace`。
 Python在加载模型前调用`llm.set_linear_backend("machete")`。
-非CLI调用可在进程启动前设置`FASTLLM_LINEAR_BACKEND=machete`。
-`FASTLLM_LINEAR_BACKEND_TRACE=1`开启首次路径/舍入日志，默认关闭。
+非CLI调用可在进程启动前设置`WEAVEINFER_LINEAR_BACKEND=machete`。
+`WEAVEINFER_LINEAR_BACKEND_TRACE=1`开启首次路径/舍入日志，默认关闭。
 模型存活期间不要切换后端；对比测试使用独立模型进程。
 
 ## 算子正确性、性能及Nsight

@@ -19,7 +19,7 @@ import uuid
 
 import numpy as np
 
-from fastllm_pytools.weight_offload import worker_environment
+from weaveinfer.weight_offload import worker_environment
 from generation_alignment import compare_generation_all
 from run_process_tp import ROOT, capture, case_process, save_report, wait_case
 from run_qwen3_shards import save_fixture
@@ -481,7 +481,7 @@ def run_group(build, out, family, cases, rows, meta):
                     raise AssertionError('accepted invalid options')
             else:
                 env = worker_environment(args)
-                row['config'] = json.loads(env.get('FASTLLM_WORKER_WEIGHT_OFFLOAD', '{}'))
+                row['config'] = json.loads(env.get('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', '{}'))
                 overhead = None
                 if case.get('tight'):
                     require(calibration is not None, 'missing idle calibration')
@@ -545,7 +545,7 @@ def main():
     out.mkdir(parents=True)
     print(out, flush=True)
     build = args.build.resolve()
-    os.environ.update(FASTLLM_PAGED_EXPERT_AUDIT='1', FASTLLM_WEIGHT_OFFLOAD_TRACE='1')
+    os.environ.update(WEAVEINFER_PAGED_EXPERT_AUDIT='1', WEAVEINFER_WEIGHT_OFFLOAD_TRACE='1')
     meta = dict(expected_case_count=len(names), command=shlex.join([sys.executable, *sys.argv]),
                 git=capture(['git', 'rev-parse', 'HEAD']), warmup=0, iterations=1, repeats=1,
                 report_title='第四轮单卡 MoE 专家分页', models={}, execution_complete=False,

@@ -35,7 +35,7 @@ struct Cache {
 };
 
 std::mutex cacheMutex;
-std::map<std::pair<const fastllm::Data *, int>, Cache> caches;
+std::map<std::pair<const weaveinfer::Data *, int>, Cache> caches;
 
 enum class BackendState : uint8_t {
     Uninitialized,
@@ -44,30 +44,30 @@ enum class BackendState : uint8_t {
 };
 
 std::mutex stateMutex;
-std::map<std::pair<const fastllm::Data *, int>, BackendState> backendStates;
+std::map<std::pair<const weaveinfer::Data *, int>, BackendState> backendStates;
 
 static bool TraceEnabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_TRACE");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_TRACE");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 static bool StrictW4A4Enabled() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_W4A4_STRICT");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_W4A4_STRICT");
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
-static BackendState GetBackendState(const fastllm::Data &weight, int device) {
+static BackendState GetBackendState(const weaveinfer::Data &weight, int device) {
     std::lock_guard<std::mutex> guard(stateMutex);
     auto it = backendStates.find({&weight, device});
     return it == backendStates.end() ? BackendState::Uninitialized : it->second;
 }
 
-static void SetBackendState(const fastllm::Data &weight, int device, BackendState state) {
+static void SetBackendState(const weaveinfer::Data &weight, int device, BackendState state) {
     std::lock_guard<std::mutex> guard(stateMutex);
     backendStates[{&weight, device}] = state;
 }
 
-static void FixLegacyBackend(const fastllm::Data &weight, int device,
+static void FixLegacyBackend(const weaveinfer::Data &weight, int device,
                              const char *reason) {
     SetBackendState(weight, device, BackendState::Legacy);
     if (TraceEnabled()) {
@@ -135,11 +135,11 @@ static void Release(Cache &cache) {
     cache = Cache();
 }
 
-static Cache *GetCache(fastllm::Data &weight, int inFeatures, int outFeatures) {
+static Cache *GetCache(weaveinfer::Data &weight, int inFeatures, int outFeatures) {
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) return nullptr;
     std::lock_guard<std::mutex> guard(cacheMutex);
-    auto key = std::make_pair((const fastllm::Data *)&weight, device);
+    auto key = std::make_pair((const weaveinfer::Data *)&weight, device);
     Cache &cache = caches[key];
     if (cache.inFeatures == inFeatures && cache.outFeatures == outFeatures &&
         cache.weight != nullptr &&
@@ -200,10 +200,10 @@ static Cache *GetCache(fastllm::Data &weight, int inFeatures, int outFeatures) {
 } // namespace
 
 bool FastllmCudaTryMarlinHalfMatMulNVFP4(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
-    if (weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+    if (weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
         weight.blockM != 16) return false;
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) return false;
@@ -212,9 +212,9 @@ bool FastllmCudaTryMarlinHalfMatMulNVFP4(
     const bool warmup = state == BackendState::Uninitialized;
     const int arch = RuntimeArch();
     const bool canRun = arch >= 75 &&
-        input.dataType == fastllm::DataType::FLOAT16 &&
-        output.dataType == fastllm::DataType::FLOAT16 &&
-        weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 &&
+        input.dataType == weaveinfer::DataType::FLOAT16 &&
+        output.dataType == weaveinfer::DataType::FLOAT16 &&
+        weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16 &&
         weight.blockM == 16 && bias.dims.empty() && n > 0 &&
         m > 0 && k > 0 && m % 64 == 0 && k % 64 == 0 &&
         (weight.cudaData == nullptr ||
@@ -288,7 +288,7 @@ constexpr std::array<Nvfp4BackendCandidate, 3> nvfp4W4A4Candidates = {{
     {Nvfp4BackendState::NativeW4A16Fallback, true, "native-w4a16-fallback"},
 }};
 
-static void TraceSelectedBackend(const fastllm::Data &weight, int device,
+static void TraceSelectedBackend(const weaveinfer::Data &weight, int device,
                                  const Nvfp4BackendCandidate &candidate) {
     if (!TraceEnabled()) return;
     std::fprintf(stderr,
@@ -323,10 +323,10 @@ static void TraceSelectedBackend(const fastllm::Data &weight, int device,
  *         W4A16兼容路径，调用方应进入普通NVFP4_BLOCK_16 Linear。
  */
 bool FastllmCudaTryNvfp4W4A4Linear(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
-    if (weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+    if (weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
         weight.blockM != 16) return false;
 
     int device = 0;
@@ -379,12 +379,12 @@ bool FastllmCudaTryNvfp4W4A4Linear(
     return false;
 }
 
-void FastllmCudaReleaseNvfp4MarlinCache(const fastllm::Data *weight) {
+void FastllmCudaReleaseNvfp4MarlinCache(const weaveinfer::Data *weight) {
     // Marlin cache只会以NVFP4_BLOCK_16权重为键。通用Data生命周期也会
     // 调用本接口，因此先按类型拒绝普通临时张量，避免每次Decode为
     // input、position、embedding和logits获取无关的全局互斥锁。
     if (weight == nullptr ||
-        weight->dataType != fastllm::DataType::NVFP4_BLOCK_16) {
+        weight->dataType != weaveinfer::DataType::NVFP4_BLOCK_16) {
         return;
     }
     {
@@ -443,7 +443,7 @@ static bool Nvfp4MarlinEnvFlag(const char *name, bool defaultValue) {
 }
 
 static Nvfp4MarlinMode Nvfp4MarlinModeFromEnv() {
-    const char *value = std::getenv("FASTLLM_CUDA_NVFP4_MARLIN");
+    const char *value = std::getenv("WEAVEINFER_CUDA_NVFP4_MARLIN");
     if (value == nullptr || value[0] == '\0' ||
         std::strcmp(value, "auto") == 0 ||
         std::strcmp(value, "AUTO") == 0) {
@@ -494,9 +494,9 @@ static bool Nvfp4MarlinDeviceSupported() {
 #endif
 }
 
-static bool HasNvfp4MarlinOnDevice(const fastllm::Data &weight) {
+static bool HasNvfp4MarlinOnDevice(const weaveinfer::Data &weight) {
     return weight.cudaData != nullptr &&
-           weight.dataType == fastllm::DataType::NVFP4_BLOCK_16 &&
+           weight.dataType == weaveinfer::DataType::NVFP4_BLOCK_16 &&
            weight.blockM == NVFP4_GROUP_SIZE && weight.blockK == 1 &&
            weight.IsRepacked;
 }
@@ -518,7 +518,7 @@ static bool Nvfp4MarlinShapeSupported(int sizeN, int sizeK) {
 // redundant allocations, this matters for hybrid-attention models where
 // batch-sized recurrent state already leaves very little free VRAM.
 static bool GetNvfp4MarlinTailPointers(
-        fastllm::Data &weight, int sizeK, int sizeN, int sms, int sizeM,
+        weaveinfer::Data &weight, int sizeK, int sizeN, int sms, int sizeM,
         int *&workspace, float *&globalScale, float *&cTmp) {
     workspace = nullptr;
     globalScale = nullptr;
@@ -613,7 +613,7 @@ __global__ void FastllmNvfp4BuildMarlinInputsKernel(
     }
 }
 
-static bool EnsureNvfp4MarlinOnDevice(fastllm::Data &weight,
+static bool EnsureNvfp4MarlinOnDevice(weaveinfer::Data &weight,
                                        int sizeK, int sizeN) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -718,7 +718,7 @@ static bool EnsureNvfp4MarlinOnDevice(fastllm::Data &weight,
     weight.IsRepacked = true;
 
     if (Nvfp4MarlinEnvFlag(
-            "FASTLLM_CUDA_NVFP4_MARLIN_TRACE", false)) {
+            "WEAVEINFER_CUDA_NVFP4_MARLIN_TRACE", false)) {
         int device = 0, major = 0, minor = 0;
         cudaGetDevice(&device);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
@@ -737,13 +737,13 @@ static bool EnsureNvfp4MarlinOnDevice(fastllm::Data &weight,
 }  // namespace
 
 extern "C" bool FastllmCudaHasNVFP4MarlinLayout(
-        const fastllm::Data &weight) {
+        const weaveinfer::Data &weight) {
     return HasNvfp4MarlinOnDevice(weight);
 }
 
 extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
-        const fastllm::Data &input, fastllm::Data &weight,
-        const fastllm::Data &bias, fastllm::Data &output,
+        const weaveinfer::Data &input, weaveinfer::Data &weight,
+        const weaveinfer::Data &bias, weaveinfer::Data &output,
         int n, int m, int k) {
     if (HasNvfp4MarlinOnDevice(weight)) {
         // Once converted in place, the original-layout fallback is no longer
@@ -751,7 +751,7 @@ extern "C" bool FastllmCudaTryMarlinHalfMatMulFloatNVFP4Block16(
         // is changed later in the process.
     } else {
         if (!Nvfp4MarlinDeviceSupported() || n < 1 ||
-            weight.dataType != fastllm::DataType::NVFP4_BLOCK_16 ||
+            weight.dataType != weaveinfer::DataType::NVFP4_BLOCK_16 ||
             weight.blockM != NVFP4_GROUP_SIZE || weight.blockK != 1 ||
             !Nvfp4MarlinShapeSupported(k, m) || weight.scales.empty()) {
             return false;

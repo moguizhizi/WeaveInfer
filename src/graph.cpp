@@ -2,7 +2,7 @@
 #include "graph.h"
 #include "executor.h"
 
-namespace fastllm {
+namespace weaveinfer {
     void OptimizeComputeGraph(ComputeGraph &graph, WeightMap &weight) {
         auto ops = graph.ops;
         graph.ops.clear();

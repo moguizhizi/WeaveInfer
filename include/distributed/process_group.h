@@ -1,5 +1,5 @@
-#ifndef FASTLLM_DISTRIBUTED_PROCESS_GROUP_H
-#define FASTLLM_DISTRIBUTED_PROCESS_GROUP_H
+#ifndef WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
+#define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
 
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 
 enum class ProcessGroupState { Stopped, Starting, Ready, Failed, Stopping };
@@ -319,5 +319,5 @@ private:
 };
 
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 #endif

@@ -116,7 +116,7 @@
 | meta-llama/Meta-Llama-3-8B-Instruct |  | [✔](tools/scripts/llama3_to_flm.py) | ✔ |
 | meta-llama/Meta-Llama-3-70B-Instruct |  | [✔](tools/scripts/llama3_to_flm.py) | ✔ |
 
-> 注4： Python ftllm用AutoTokenizer而不使用Fastllm Tokenizer可以实现加载，C++程序需要安装`libsentencepiece.so`，并在编译时打开`USE_SENTENCEPIECE`选项才能加载Tokenizer。
+> 注4： Python weaveinfer用AutoTokenizer而不使用Fastllm Tokenizer可以实现加载，C++程序需要安装`libsentencepiece.so`，并在编译时打开`USE_SENTENCEPIECE`选项才能加载Tokenizer。
 
 
 ### 其它模型
@@ -178,7 +178,7 @@ model = AutoModel.from_pretrained("THUDM/chatglm2-6b", trust_remote_code = True)
 
 # 加入下面这两行，将huggingface模型转换成fastllm模型
 # 目前from_hf接口只能接受原始模型，或者ChatGLM的int4, int8量化模型，暂时不能转换其它量化模型
-from ftllm import llm
+from weaveinfer import llm
 model = llm.from_hf(model, tokenizer, dtype = "float16") # dtype支持 "float16", "int8", "int4"
 model = model.eval()
 ```
@@ -195,10 +195,10 @@ model = AutoModelForCausalLM.from_pretrained(model_name_or_path, trust_remote_co
 
 # 加入下面这两行，将huggingface模型转换成fastllm模型
 # 目前from_hf接口只能接受原始模型，或者ChatGLM的int4, int8量化模型，暂时不能转换其它量化模型
-from ftllm import llm
+from weaveinfer import llm
 model = llm.from_hf(model, tokenizer, dtype = "float16") # dtype支持 "float16", "int8", "int4"
 ```
-ftllm实现了兼容Transformers的`generate()`方法。
+weaveinfer实现了兼容Transformers的`generate()`方法。
 
 
 转好的模型也可以导出到本地文件，之后可以直接读取，也可以使用fastllm cpp接口读取

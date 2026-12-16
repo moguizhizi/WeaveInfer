@@ -1,5 +1,5 @@
-#ifndef FASTLLM_DISTRIBUTED_QWEN_MOE_QKV_CUH
-#define FASTLLM_DISTRIBUTED_QWEN_MOE_QKV_CUH
+#ifndef WEAVEINFER_DISTRIBUTED_QWEN_MOE_QKV_CUH
+#define WEAVEINFER_DISTRIBUTED_QWEN_MOE_QKV_CUH
 
 #include <cublasLt.h>
 #include <cuda_fp16.h>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace fastllm {
+namespace weaveinfer {
 namespace distributed {
 namespace detail {
 
@@ -171,6 +171,6 @@ private:
 
 } // namespace detail
 } // namespace distributed
-} // namespace fastllm
+} // namespace weaveinfer
 
 #endif

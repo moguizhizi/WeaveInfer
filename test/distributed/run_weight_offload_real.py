@@ -222,7 +222,7 @@ def run_case(build, model, folder, devices, tokenizer, requests, row, meta, base
     row['environment'] = {key: env.get(key) for key in ('FASTLLM_WORKER_WEIGHT_OFFLOAD', 'FASTLLM_WEIGHT_OFFLOAD_TRACE',
                                                         'FASTLLM_WEIGHT_OFFLOAD_CHECK_WEIGHTS', 'CUDA_VISIBLE_DEVICES')}
     outputs = []
-    with Qwen3ProcessSession(build / 'fastllm_tp_generate', build / 'fastllm_tp_worker', model,
+    with Qwen3ProcessSession(build / 'weaveinfer_tp_generate', build / 'weaveinfer_tp_worker', model,
                              ','.join(map(str, devices)), folder, environment=env, timeout=420,
                              page_size=128, cache_tokens=256) as session:
         require(session.ready['execution'] == 'eager', 'unexpected execution mode')

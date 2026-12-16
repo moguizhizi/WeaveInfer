@@ -2,15 +2,9 @@
 
 DeepSeek是深度求索公司出品的模型，目前主要产品为DeepSeek-V3和DeepSeek-R1。
 
-### 安装Fastllm
+### 安装 WeaveInfer
 
-- PIP安装
-
-Linux系统可尝试直接pip安装，命令如下：
-```
-pip install ftllm -U
-```
-若安装失败则参考[源码安装](../README.md#安装)
+在独立虚拟环境中按[线程后端安装说明](../README.md#线程后端)从源码构建。安装后使用 `ftllm` 命令。
 
 ### 运行示例
 

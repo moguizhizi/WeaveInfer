@@ -45,10 +45,10 @@ for TP_MONITOR_ATTEMPT in 1 2; do
 done
 
 # 同时更新正式入口及打包目录，避免测试产物已更新但推理入口仍链接旧进程底座。
-cmake --build "$TP_MONITOR_BUILD" --target fastllm_process_tp_package fastllm_tp_check -j 4
+cmake --build "$TP_MONITOR_BUILD" --target weaveinfer_process_tp_package weaveinfer_tp_check -j 4
 
-TP_MONITOR_ARGS=(--worker "$TP_MONITOR_BUILD/fastllm_tp_worker"
-                 --check "$TP_MONITOR_BUILD/fastllm_tp_check" --devices 0,1 --cuda
+TP_MONITOR_ARGS=(--worker "$TP_MONITOR_BUILD/weaveinfer_tp_worker"
+                 --check "$TP_MONITOR_BUILD/weaveinfer_tp_check" --devices 0,1 --cuda
                  --build-cache "$TP_MONITOR_BUILD/CMakeCache.txt")
 "$TP_MONITOR_PYTHON" test/distributed/run_process_tp.py "${TP_MONITOR_ARGS[@]}"
 if [[ "$TP_MONITOR_CUSTOM" == 1 ]]; then

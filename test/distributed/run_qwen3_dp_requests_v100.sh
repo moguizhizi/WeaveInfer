@@ -16,7 +16,7 @@ export CUDA_HOME=/usr/local/cuda-12.6
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
 export NCCL_DEBUG=WARN
-for dp_request_binary in build-process-tp-cu126/fastllm_tp_generate build-process-tp-cu126/fastllm_tp_worker; do
+for dp_request_binary in build-process-tp-cu126/weaveinfer_tp_generate build-process-tp-cu126/weaveinfer_tp_worker; do
     if [[ ! -x "$dp_request_binary" ]]; then
         echo "缺少已验收原生产物：$dp_request_binary" >&2
         exit 1
@@ -26,6 +26,6 @@ python3 test/distributed/run_parallel_config.py --execution-tests --benchmark-te
 for dp_request_profile in dp4_tp1 dp2_tp2; do
     echo "RUN PROFILE: $dp_request_profile; requests: $DP_REQUEST_INPUT"
     python3 test/distributed/diagnose_qwen3_dp_lengths.py --model "$DP_REQUEST_MODEL" \
-        --generate build-process-tp-cu126/fastllm_tp_generate --worker build-process-tp-cu126/fastllm_tp_worker \
+        --generate build-process-tp-cu126/weaveinfer_tp_generate --worker build-process-tp-cu126/weaveinfer_tp_worker \
         --build-cache build-process-tp-cu126/CMakeCache.txt --profile "$dp_request_profile" --requests "$DP_REQUEST_INPUT"
 done

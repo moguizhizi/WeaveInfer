@@ -1,4 +1,4 @@
-// 独立存储功能验证。真实模型生成另由 fastllm_tp_generate 执行。
+// 独立存储功能验证。真实模型生成另由 weaveinfer_tp_generate 执行。
 #include "weight_offload.h"
 
 #include <cublas_v2.h>

@@ -1,7 +1,7 @@
 package com.fastllm.chat;
 
 public class FastllmJNI {
-    static { System.loadLibrary("fastllm"); }
+    static { System.loadLibrary("weaveinfer"); }
 
     public interface ChatCallback {
         void onToken(int index, String content);

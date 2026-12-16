@@ -51,12 +51,12 @@ rank 异常退出与失联租约恢复、完整服务原路径回归，以及真
 
 ```bash
 cmake -S . -B build-process-tp -DUSE_CUDA=ON -DBUILD_PROCESS_TP=ON -DCUDA_ARCH=native
-cmake --build build-process-tp --target fastllm_pd_core fastllm_tp_generate fastllm_moe_generate fastllm_tp_worker -j 4
+cmake --build build-process-tp --target weaveinfer_pd_core weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_tp_worker -j 4
 ```
 
 构建还需要 CMake ≥ 3.18、与运行服务相同 Python 的开发头文件，以及 pybind11 头文件；
 优先使用已有子模块，也可使用所选 Python 环境中安装的 pybind11。
-`fastllm_pd_core` 生成 `build-process-tp/_pd_core.so`，源码入口会自动查找该产物。
+`weaveinfer_pd_core` 生成 `build-process-tp/_pd_core.so`，源码入口会自动查找该产物。
 其他构建目录通过 `FT_PD_CORE_LIBRARY=/绝对路径/_pd_core.so` 指定。
 原生模块缺失时明确报错，不会运行旧 Python 核心实现。
 
@@ -80,16 +80,16 @@ mkdir -p "$PD_RUN_DIR"
 
 nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
   --tp_backend process --tp 0 --role p --instance p0 --port 8100 \
-  --tp-binary "$PWD/build-process-tp/fastllm_tp_generate" \
-  --tp-worker "$PWD/build-process-tp/fastllm_tp_worker" \
+  --tp-binary "$PWD/build-process-tp/weaveinfer_tp_generate" \
+  --tp-worker "$PWD/build-process-tp/weaveinfer_tp_worker" \
   --tp-output "$PD_RUN_DIR/p0" --prefix-cache true \
   >"$PD_RUN_DIR/p0.stdout.log" 2>"$PD_RUN_DIR/p0.stderr.log" </dev/null &
 echo "$!" >"$PD_RUN_DIR/p0.pid"
 
 nohup python3 -m fastllm_pytools.cli serve "$MODEL_PATH" \
   --tp_backend process --tp 1,2 --role d --instance d0 --port 8200 \
-  --tp-binary "$PWD/build-process-tp/fastllm_tp_generate" \
-  --tp-worker "$PWD/build-process-tp/fastllm_tp_worker" \
+  --tp-binary "$PWD/build-process-tp/weaveinfer_tp_generate" \
+  --tp-worker "$PWD/build-process-tp/weaveinfer_tp_worker" \
   --tp-output "$PD_RUN_DIR/d0" --prefix-cache true \
   >"$PD_RUN_DIR/d0.stdout.log" 2>"$PD_RUN_DIR/d0.stderr.log" </dev/null &
 echo "$!" >"$PD_RUN_DIR/d0.pid"
@@ -137,14 +137,14 @@ P/D 服务无需重启，传输模式随交接身份指定。需要同时保留�
 ## 并行模式与部署矩阵
 
 Qwen2 MoE 普通 DP×TP 显式使用 `--moe-parallel-mode tp`，协调器为
-`fastllm_tp_generate`。Attention DP/EP 使用 `--moe-parallel-mode ep --attention-dp N --ep N --tp 1`，
-协调器为 `fastllm_moe_generate`。`auto` 保留原有 Qwen2 MoE 自动选择 EP 的行为。
+`weaveinfer_tp_generate`。Attention DP/EP 使用 `--moe-parallel-mode ep --attention-dp N --ep N --tp 1`，
+协调器为 `weaveinfer_moe_generate`。`auto` 保留原有 Qwen2 MoE 自动选择 EP 的行为。
 普通 DP 的 `--dp >1` 时，`--tp` 表示每个副本的卡数；Attention DP/EP 中 N 支持 1、2、4。
 
 例如同一台四卡机器的 Qwen2 MoE 混合验证配置：P 使用原可见顺序的
 `--moe-parallel-mode tp --tp 0,1`；D 使用
 `CUDA_VISIBLE_DEVICES=2,3,0,1` 与 `--moe-parallel-mode ep --attention-dp 2 --ep 2 --tp 1`。
-D 的 `--tp-binary` 改为 `fastllm_moe_generate`，其余角色、令牌、实例和日志参数与上例相同。
+D 的 `--tp-binary` 改为 `weaveinfer_moe_generate`，其余角色、令牌、实例和日志参数与上例相同。
 两个服务都保留对方 GPU 可见；不能给 D 只暴露 2、3 两张卡。
 
 以下每行分别验证 pull/push、Eager/Graph、Prefix off/on，并使用同一 Qwen2 MoE 权重。

@@ -21,7 +21,7 @@ def saved_probe(root):
         directory.mkdir()
     (model / 'config.json').write_text(json.dumps(dict(model_type='qwen2_moe', hidden_size=2,
         num_hidden_layers=1, vocab_size=2)))
-    for name in ('CMakeCache.txt', 'fastllm_moe_generate', 'fastllm_tp_worker'):
+    for name in ('CMakeCache.txt', 'weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
         (build / name).write_text('CPU fixture; never executable')
     replay = [struct.unpack('<f', struct.pack('<f', v))[0] for v in (.1, .3)]
     wire = [float(format(v, '.12f')) for v in replay]

@@ -14,7 +14,7 @@
 仓库提供了一个不需要GPU的最小示例：
 
 ```bash
-cd /path/to/vllm_fastllm
+cd /path/to/WeaveInfer
 
 python3 test/benchmark/operator_compare/operator_benchmark.py \
   --config test/benchmark/operator_compare/example.json \

@@ -148,7 +148,7 @@ class GpuReplay:
         if torch.cuda.device_count() != 4:
             raise ValueError('expose the original four GPUs in rank order')
         self.torch, self.safe_open, self.args, self.config = torch, safe_open, args, config
-        self.library = linked_cublas(args.build/'fastllm_tp_worker')
+        self.library = linked_cublas(args.build/'weaveinfer_tp_worker')
         self.flag, header = reduction_flag(args.cuda_home)
         self.mapping = json.loads((args.model/'model.safetensors.index.json').read_text())['weight_map']
         self.metadata = metadata
@@ -319,8 +319,9 @@ def main():
             metadata[key] = file_hash(args.model/filename)
             if metadata[key] != old[key]:
                 raise ValueError(f'model provenance mismatch: {filename}')
-        worker_hash = file_hash(args.build/'fastllm_tp_worker')
-        if worker_hash != old['binary_sha256']['fastllm_tp_worker']:
+        worker_hash = file_hash(args.build/'weaveinfer_tp_worker')
+        hashes = old['binary_sha256']
+        if worker_hash != hashes.get('weaveinfer_tp_worker', hashes.get('fastllm_tp_worker')):
             raise ValueError('worker changed since baseline; use the original build without rebuilding')
         metadata.update(worker_sha256=worker_hash, build_cache=(args.build/'CMakeCache.txt').read_text(),
                         baseline_git=old['git'], baseline_summary_sha256=file_hash(args.baseline/'summary.json'))

@@ -760,12 +760,30 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [QA-01](#qa-01) | 全项目准确性判定与 WARNING 迁移 | 部分实现（2026-11-28 三级接受；生成不再 numeric） | 共享比较器、HF 及 PD Token-only 适配的 CPU 范围已通过，见 QA-02；其余入口与 GPU 待验 | 部分验收 | 补齐 PD 同请求候选证据，继续核对其他入口；历史报告保留 |
 | [QA-02](#qa-02) | 三级生成判定、汇总及退出码的 CPU 回归 | 已实现（Python） | 已通过（5 份后台脚本共 45 个测试方法，退出码均 0） | 验收成功 | 范围仅限纯 Python 判定/编排；不替代 GPU、全项目迁移或 PD 候选采集 |
 
+### WeaveInfer 本地迁移
+
+| 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
+| --- | --- | --- | --- | --- | --- |
+| [REPO-04](#repo-04) | 本地主目录更名 | 已迁移 | 新旧入口均定位到同一工作区 | 验收成功 | 新会话使用新路径 |
+| [REPO-05A](#repo-05a) | Git 工作树关联 | 已修复 | 3 个工作树双向关联、分支和提交核对通过 | 验收成功 | 保持关联工作树原位置 |
+| [REPO-05B](#repo-05b) | 历史测试文件和软链接 | 已迁移 | 57 个链接目标、5,707 个普通文件核对通过 | 验收成功 | 保留原始记录 |
+| [REPO-05C](#repo-05c) | 本地编辑器路径 | 已更新 | 278 条编译数据库记录路径均有效 | 验收成功 | 从新目录打开工程 |
+| [REPO-05D](#repo-05d) | 启动脚本及操作示例路径 | 已更新 | Shell 语法和路径静态核对通过 | 验收成功 | 服务器运行前核实实际目录 |
+| [REPO-07A](#repo-07a) | 原生构建目标名称 | 已更名 | 4 份 CMake 配置的目标引用与结构静态核对通过 | 验收成功 | 服务器编译见 REPO-07D、07E |
+| [REPO-07B](#repo-07b) | 原生库与 Python 安装清单 | 已更新 | 三平台库名、发行名、包目录及进程文件清单静态核对通过 | 验收成功 | 实际安装见 REPO-07F、07G |
+| [REPO-07C](#repo-07c) | 编译安装脚本与启动示例 | 已更新 | 31 个 Shell、58 个 Python 文件语法及中英文首页引用静态核对通过 | 验收成功 | 按新名称重新构建 |
+| [REPO-07D](#repo-07d) | 线程后端原生库编译 | 已更新配置 | 待服务器编译 | 未验收 | 核对新库的文件名及依赖 |
+| [REPO-07E](#repo-07e) | 进程后端原生产物构建 | 已更新配置 | 待服务器编译 | 未验收 | 核对进程专用包实际产物 |
+| [REPO-07F](#repo-07f) | 发行包构建 | 已更新脚本 | 待服务器打包 | 未验收 | 核对 wheel 内容和发行元数据 |
+| [REPO-07G](#repo-07g) | 安装后的原生库加载 | 已更新入口 | 待服务器安装验证 | 未验收 | 在隔离环境核对实际加载路径 |
+
 ### 已完成事项
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
 | [DOC-01](#doc-01) | PD 设计、功能清单与框架图整理 | 已实现 | 已通过（文档检查） | 验收成功 | 保留说明；功能验收单独跟踪 |
 | [DOC-02](#doc-02) | TP 框架图与配套 README | 已实现（SVG、Markdown） | 已通过（2026-11-30 图文与源码核对、链接及 SVG 结构静态检查） | 验收成功 | 保留可编辑图与实现定位；范围仅限文档交付 |
+| [DOC-03](#doc-03) | WeaveInfer 中英文首页与架构说明 | 已更新 | 已通过（链接、示例参数、模拟设备分组静态核对） | 验收成功 | 仅限文档，后续更改构建目标和命令名时同步示例 |
 
 ## 需求与验证详情
 
@@ -6694,6 +6712,152 @@ Python 实现既有 HTTP 适配层的字段校验和结构化错误响应，见
 讨论边界（2026-11-25 已确认）：KV 重分片算法、meta/API 字段、内部结果流协议、
 逐层传输与 CUDA Graph 的配合不再作为架构讨论待定项，具体细节留到编码阶段落实。
 相关条目中的“后续补充”指实现阶段细化；保留既定功能要求及实际实现、验收状态。
+
+<a id="repo-04"></a>
+
+<details>
+<summary>REPO-04｜本地仓库目录更名（2026-12-16）</summary>
+
+主工作区原地更名为 `/home/project/WeaveInfer`，目录 inode 未变。旧路径
+`/home/project/vllm_fastllm` 为指向该目录的相对软链接，供既有终端和工具过渡使用。
+独立备份仍在 `/home/project/vllm_fastllm_backup`。本次仅迁移本机。
+
+</details>
+
+<a id="repo-05a"></a>
+
+<details>
+<summary>REPO-05A｜Git 工作树关联</summary>
+
+主工作树为 sk（`e2a0a716`），两个关联工作树分别为 master（`168960af`）和分离 HEAD
+（`4e3a0857`）。迁移前后核对了引用、远端地址、工作树注册信息和反向指针。
+
+</details>
+
+<a id="repo-05b"></a>
+
+<details>
+<summary>REPO-05B｜测试目录迁移</summary>
+
+将本地历史结果中的 57 个绝对软链接改为相对链接，逐项比对目标路径和 inode。
+按相对路径比对 5,707 个普通文件的 inode、长度和数据区摘要。保留原始日志、
+报告及已执行的 PD 命令，不改写历史服务器位置。
+
+</details>
+
+<a id="repo-05c"></a>
+
+<details>
+<summary>REPO-05C｜编辑器索引</summary>
+
+本机编译数据库仅转换根路径，核对全部 278 条源文件与工作目录。
+VS Code 已按工作区定位索引。未运行构建或重新生成编译命令。
+
+</details>
+
+<a id="repo-05d"></a>
+
+<details>
+<summary>REPO-05D｜启动脚本和文档示例</summary>
+
+V100 验收入口从脚本所在仓库定位默认构建目录，仍允许显式指定构建目录。
+操作示例允许指定服务器仓库位置。仅检查路径和脚本语法，未执行 PD 启动命令、
+服务器部署、模型推理或 GPU 测试。
+
+</details>
+
+<a id="repo-07a"></a>
+
+<details>
+<summary>REPO-07A｜原生构建目标名称</summary>
+
+2026-12-16，迁移第 7 步。根项目改为 WeaveInfer。对照改名前的 39 个不同目标，28 个改名，
+其余保留，新增 Python 安装目录准备目标。CMake 管理共享库、进程 TP、MoE、PD 与测试程序，
+保留 C++ 与 CUDA 源文件列表、编译宏及 Python 扩展导出名。核对两套 Android JNI 工程和
+独立 AllReduce 适配器。可选 Studio C++ CLI 默认关闭，当前仓库缺少其两个源文件，开启时明确报错。
+
+</details>
+
+<a id="repo-07b"></a>
+
+<details>
+<summary>REPO-07B｜原生库与 Python 安装清单</summary>
+
+线程库按平台生成 `libweaveinfer_tools.so`、`libweaveinfer_tools.dylib` 或 `weaveinfer_tools.dll`。
+CMake 将库放到构建目录的 `tools/ftllm` 下。Python 负责查找本地库、进程程序和版本信息，
+Setuptools 打包 `weaveinfer`、`weaveinfer-nightly` 和 `weaveinfer-rocm`。可选 Pybind11
+发行名为 `weaveinfer-pybind`。保留 `ftllm` 导入名和命令、`pyfastllm` 与 `_pd_core` 模块，
+分别使用独立虚拟环境。仅兼容历史诊断记录中的旧 worker 哈希键，不放宽哈希比较。
+
+</details>
+
+<a id="repo-07c"></a>
+
+<details>
+<summary>REPO-07C｜编译安装脚本与启动示例</summary>
+
+Bash 编译安装脚本从所在目录定位源码，默认输出目录为 `build-weaveinfer`。CUDA 稳定版、
+预览版及 ROCm wheel 使用独立目录，各自的 CPU 库也单独构建。同步更新分布式运行和测试脚本、
+Android JNI 加载端、Windows 工程、Docker 和 CI 产物引用。保留旧构建目录与历史测试证据。
+使用 Python AST、`bash -n`、YAML/XML 解析和 Git 差异检查，不执行构建脚本。
+
+</details>
+
+<a id="repo-07d"></a>
+
+<details>
+<summary>REPO-07D｜线程后端原生库编译</summary>
+
+在服务器的新构建目录配置目标平台，构建 `weaveinfer_tools`，核对实际库路径及依赖解析。
+构建结果与安装后加载分别验收。
+
+</details>
+
+<a id="repo-07e"></a>
+
+<details>
+<summary>REPO-07E｜进程后端原生产物构建</summary>
+
+在 Linux 服务器启用进程后端并构建 `weaveinfer_process_tp_package`，
+核对 TP、MoE 协调器、worker 和 PD 扩展的位置与执行权限。模型生成验证另计。
+
+</details>
+
+<a id="repo-07f"></a>
+
+<details>
+<summary>REPO-07F｜发行包构建</summary>
+
+在适用的服务器环境分别检查稳定版、预览版、ROCm 和可选绑定的 wheel 名称、包元数据与文件清单。
+按实际启用的后端核对原生库和进程程序。
+
+</details>
+
+<a id="repo-07g"></a>
+
+<details>
+<summary>REPO-07G｜安装后的原生库加载</summary>
+
+在干净的虚拟环境中安装对应构建产物，确认版本、命令入口与实际加载的共享库来自同一份构建。
+单独验证库缺失时能明确报告失败。此项不包含模型生成和性能测试。
+
+</details>
+
+<a id="doc-03"></a>
+
+<details>
+<summary>DOC-03｜WeaveInfer 中英文首页与架构说明</summary>
+
+2026-12-16，迁移第 6 步。[中文首页](../README.md)与[英文首页](../README_EN.md)
+介绍项目定位、进程和线程后端的适用范围、双卡 Qwen3 启动、HTTP 请求及量化路径。
+四卡示例区分完整副本、张量切分和专家分片，并说明预填充与解码之间的 KV 交接。
+保留 FastLLM 来源、原参考资料和 Apache 2.0 许可链接。
+
+核对每版 52 个本地链接、6 段 Bash 语法、5 条 CLI 调用和聊天请求体，
+检查其他文档的 7 处首页锚点引用。用模拟设备清单核对双卡预览和 4 种四卡分组。
+范围仅限文档，未编译、启动服务或执行 GPU 推理。
+
+</details>
 
 <a id="doc-02"></a>
 

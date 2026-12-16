@@ -58,7 +58,7 @@ pyfastllm是基于fastllm的python api接口实现，通过pyfastllm可以更加
 
 ## 编译安装
 
-本地编译安装fastllm的python接口，以两种方式编译运行：
+WeaveInfer 的可选 Pybind11 绑定发行名为 `weaveinfer-pybind`，扩展模块保留 `pyfastllm`。有两种构建方式。
 1. 动态库方式：编译为动态库，需放在python运行加载目录下
 2. wheel包方式：编译为wheel包，安装在python的site-packages下，但暂不支持cuda
 
@@ -79,8 +79,8 @@ Cpp手动编译：
 mkdir build-py
 cd build-py
 cmake .. -DUSE_CUDA=ON -DPY_API=ON
-make -j
-cp fastllm*.so pyfastllm/examples/  # 或放置在$PYTHONPATH环境变量包含的的目录中
+cmake --build . --target weaveinfer_python -j 4
+export PYTHONPATH="$PWD:$PWD/../pyfastllm"
 cd ../pyfastllm/examples/
 python3 cli_simple.py -p chatglm-6b-int8.flm  # 与cpp编译的运行结果保持一致
 ```

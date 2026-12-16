@@ -162,16 +162,16 @@ def run_session(build, model, folder, row, tokenizer, outputs):
      */"""
     dp, world = TOPOLOGIES[row['topology']]
     ep = row['topology'] == 'ep4'
-    worker = build / 'fastllm_tp_worker'
+    worker = build / 'weaveinfer_tp_worker'
     if ep:
         flags = [*row['flags'], '--tp', '1', '--attention-dp', '4', '--ep', '4']
         opts = args_for(model, flags, folder, [0, 1, 2, 3])
-        runtime = QwenMoeProcessSession(build / 'fastllm_moe_generate', worker, model, '0,1,2,3',
+        runtime = QwenMoeProcessSession(build / 'weaveinfer_moe_generate', worker, model, '0,1,2,3',
                                         folder / 'session', environment=worker_environment(opts),
                                         trace=True, timeout=360, routing='load')
     else:
         flags = [str(model), '--dp', str(dp), '--tp', str(world), '--tp-backend', 'process',
-                 '--dp-routing', 'round_robin', '--tp-binary', str(build / 'fastllm_tp_generate'),
+                 '--dp-routing', 'round_robin', '--tp-binary', str(build / 'weaveinfer_tp_generate'),
                  '--tp-worker', str(worker), '--tp-output', str(folder), '--tp-timeout', '360',
                  '--tokens', '256', *row['flags']]
         opts = make_normal_parser(row['case']).parse_args(flags)
@@ -220,7 +220,7 @@ def verify_oom(row, error, outputs, log, ready):
                 else 'prefetch GPU slots: out of memory for step=2')
     require(error is not None and not outputs and ready == copy, f'unexpected failure phase ready={ready}')
     require(not isinstance(error, TimeoutError) and 'timeout' not in str(error).lower(), repr(error))
-    found = re.search(r'fastllm_tp_worker: rank=0 pid=(\d+) .*?phase=execute .*?' + re.escape(expected), log)
+    found = re.search(r'weaveinfer_tp_worker: rank=0 pid=(\d+) .*?phase=execute .*?' + re.escape(expected), log)
     require(found and not re.search(r'(?i)timed? out|timeout exceeded', log), f'expected {expected}, got {error}')
     row.update(fault_pid=int(found[1]), failure_phase='module' if copy else 'pool', observed_error=found[0])
 

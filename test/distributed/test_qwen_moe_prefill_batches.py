@@ -130,7 +130,7 @@ class PrefillBatchTests(unittest.TestCase):
                 directory.mkdir()
             (model / 'config.json').write_text('{"vocab_size":8,"hidden_size":2,"num_hidden_layers":1}')
             (model / 'model.safetensors.index.json').write_text('{}')
-            for name in ('CMakeCache.txt', 'fastllm_moe_generate', 'fastllm_tp_worker'):
+            for name in ('CMakeCache.txt', 'weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
                 (build / name).write_text('mock only; never execute')
             job = request([1, 2], 4)
             old = dict(scope='controlled_admission_diagnostic', prefix_cache=False, first_waves=[4, 2],

@@ -17,16 +17,16 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_generate fastllm_tp_decode_check fastllm_tp_sampling_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_generate weaveinfer_tp_decode_check weaveinfer_tp_sampling_check -j 4
 
-TP_SESSION_ARGS=(--generate build-process-tp-cu126/fastllm_tp_generate
-                 --decode-check build-process-tp-cu126/fastllm_tp_decode_check
-                 --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1
+TP_SESSION_ARGS=(--generate build-process-tp-cu126/weaveinfer_tp_generate
+                 --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check
+                 --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1
                  --build-cache build-process-tp-cu126/CMakeCache.txt)
 python3 test/distributed/run_qwen3_generation.py "${TP_SESSION_ARGS[@]}" \
-  --sampling-check build-process-tp-cu126/fastllm_tp_sampling_check
+  --sampling-check build-process-tp-cu126/weaveinfer_tp_sampling_check
 python3 test/distributed/run_qwen3_generation.py "${TP_SESSION_ARGS[@]}" \
-  --sampling-check build-process-tp-cu126/fastllm_tp_sampling_check --model "$TP_SESSION_MODEL_DIR"
+  --sampling-check build-process-tp-cu126/weaveinfer_tp_sampling_check --model "$TP_SESSION_MODEL_DIR"
 python3 test/distributed/run_qwen3_session.py "${TP_SESSION_ARGS[@]}"
 python3 test/distributed/run_qwen3_session.py "${TP_SESSION_ARGS[@]}" --model "$TP_SESSION_MODEL_DIR"
 

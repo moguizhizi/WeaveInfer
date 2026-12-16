@@ -4,8 +4,8 @@
 
 ### Available skills
 
-- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: /home/tf/codexworkspace/fastllm3/fastllm/.codex/skills/git-commit-zh-split/SKILL.md)
-- fastllm-triton-ops: 当需要在 FastLLM CUDA 后端添加、扩展、调试、验证或测速 Triton 生成的算子时使用，覆盖 Python 编译服务、cubin 缓存、C++ fallback 接入和验证流程。 (file: /root/github/newgit2/fastllm/.codex/skills/fastllm-triton-ops/SKILL.md)
+- git-commit-zh-split: 当用户要求提交代码、整理提交、准备 commit、拆分 commit、push，或指定提交与推送规范时使用。默认使用中文提交信息，将差异较大的改动拆分为多个提交；推送前先执行 fetch、stash、rebase、stash pop，再 push。 (file: .codex/skills/git-commit-zh-split/SKILL.md)
+- fastllm-triton-ops: 当需要在 FastLLM CUDA 后端添加、扩展、调试、验证或测速 Triton 生成的算子时使用，覆盖 Python 编译服务、cubin 缓存、C++ fallback 接入和验证流程。 (file: .codex/skills/fastllm-triton-ops/SKILL.md)
 
 ### How to use skills
 
@@ -245,8 +245,8 @@ work will resume automatically unless that mechanism has been verified.
 
 - 测试输入应固定随机种子或保存输入文件，每个 case 应有稳定且唯一的名称。
 - 测试 case 的日志、诊断证据和汇总报告统一保存到仓库的
-  `test/distributed/results/`；当前服务器绝对路径为
-  `/home/project/vllm_fastllm/test/distributed/results`。提供服务器测试命令时，
+  `test/distributed/results/`。本地路径为 `/home/project/WeaveInfer/test/distributed/results`。
+  服务器按实际仓库根目录定位，可用 `WEAVEINFER_ROOT` 指定。提供服务器测试命令时，
   额外采集的终端日志也应放入该目录下的本次运行子目录。
 - 每次运行新建独立目录，沿用现有 MoE 测试的命名格式：
   `YYYYMMDDTHHMMSSZ_<测试阶段>_<8位随机十六进制ID>`。时间使用 UTC，

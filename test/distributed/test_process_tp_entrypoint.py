@@ -232,7 +232,7 @@ class ProcessEntryTests(unittest.TestCase):
 
         package = self.root / 'package'
         shutil.copytree(Path(process_tp.__file__).parent, package / 'ftllm', ignore=shutil.ignore_patterns('__pycache__'))
-        for name in ('fastllm_tp_generate', 'fastllm_tp_worker'):
+        for name in ('weaveinfer_tp_generate', 'weaveinfer_tp_worker'):
             shutil.copy2(self.fixture.binary, package / 'ftllm' / name)
         # 只有原生协调器与 tokenizer 是测试替身，正式 CLI/工厂/HTTP/清理逻辑全部照常执行。
         (package / 'transformers.py').write_text('''class Tokenizer:

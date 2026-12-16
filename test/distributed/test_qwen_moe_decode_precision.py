@@ -110,7 +110,7 @@ class DecodePrecisionTests(unittest.TestCase):
             with self.subTest(reference_exit=reference_exit), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
                 (root / 'CMakeCache.txt').write_text('CUDA_ARCH:STRING=70')
-                for name in ('fastllm_moe_generate', 'fastllm_tp_worker'):
+                for name in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker'):
                     (root / name).write_bytes(b'CPU mock, never executed')
                 report, reference = source()
                 (root / 'request.json').write_text(json.dumps(report))

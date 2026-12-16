@@ -15,23 +15,23 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_process_tp_package fastllm_tp_decode_check fastllm_tp_check -j 4
-TP_GRAPH_COMMON=(--worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1
+  --target weaveinfer_process_tp_package weaveinfer_tp_decode_check weaveinfer_tp_check -j 4
+TP_GRAPH_COMMON=(--worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1
                  --build-cache build-process-tp-cu126/CMakeCache.txt)
-TP_GRAPH_SESSION=(--generate build-process-tp-cu126/fastllm_tp_generate
-                  --decode-check build-process-tp-cu126/fastllm_tp_decode_check)
+TP_GRAPH_SESSION=(--generate build-process-tp-cu126/weaveinfer_tp_generate
+                  --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check)
 
 python3 test/distributed/run_process_tp.py "${TP_GRAPH_COMMON[@]}" --cuda \
-  --check build-process-tp-cu126/fastllm_tp_check
+  --check build-process-tp-cu126/weaveinfer_tp_check
 python3 test/distributed/run_qwen3_session.py "${TP_GRAPH_COMMON[@]}" "${TP_GRAPH_SESSION[@]}"
 python3 test/distributed/run_qwen3_decode.py "${TP_GRAPH_COMMON[@]}" --cuda-graph \
-  --check build-process-tp-cu126/fastllm_tp_decode_check
+  --check build-process-tp-cu126/weaveinfer_tp_decode_check
 python3 test/distributed/run_qwen3_decode.py "${TP_GRAPH_COMMON[@]}" --cuda-graph \
-  --check build-process-tp-cu126/fastllm_tp_decode_check --model "$TP_GRAPH_MODEL"
+  --check build-process-tp-cu126/weaveinfer_tp_decode_check --model "$TP_GRAPH_MODEL"
 python3 test/distributed/run_qwen3_session.py "${TP_GRAPH_COMMON[@]}" "${TP_GRAPH_SESSION[@]}" --cuda-graph
 python3 test/distributed/run_qwen3_session.py "${TP_GRAPH_COMMON[@]}" "${TP_GRAPH_SESSION[@]}" --cuda-graph \
   --model "$TP_GRAPH_MODEL"
 python3 test/distributed/run_qwen3_entrypoint.py "${TP_GRAPH_COMMON[@]}" --cuda-graph \
-  --generate build-process-tp-cu126/fastllm_tp_generate \
+  --generate build-process-tp-cu126/weaveinfer_tp_generate \
   --package-root build-process-tp-cu126/process-tp-python --model "$TP_GRAPH_MODEL"
 echo "七组完成：通信底座；Eager 84；Graph Decode 30/1；Graph Session 96/16；正式入口 12。报告目录见 PASS 输出。"

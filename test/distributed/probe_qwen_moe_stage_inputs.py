@@ -213,8 +213,10 @@ def main():
         hf = hf_trajectory(reference, source_meta['source_rank'], len(ids), hidden, layers)
         saved_tasks = {task['name']: task for task in reference['layers']}
         metadata['binary_sha256'] = {name: digest(args.build / name) for name in
-                                    ('fastllm_moe_layer_check', 'fastllm_tp_worker')}
-        if metadata['binary_sha256']['fastllm_tp_worker'] != source_meta['binary_sha256']['fastllm_tp_worker']:
+                                    ('weaveinfer_moe_layer_check', 'weaveinfer_tp_worker')}
+        hashes = source_meta['binary_sha256']
+        expected_worker_hash = hashes.get('weaveinfer_tp_worker', hashes.get('fastllm_tp_worker'))
+        if metadata['binary_sha256']['weaveinfer_tp_worker'] != expected_worker_hash:
             raise ValueError('worker changed since saved trace; collect a new forward probe first')
         metadata['build_cache'] = (args.build / 'CMakeCache.txt').read_text()
         metadata['layer_attribution_valid'], metadata['reference_environments'] = {}, {}
@@ -230,8 +232,8 @@ def main():
                 path = output / f'layer{layer}-tasks-{index}.json'
                 path.write_text(json.dumps(chunk, allow_nan=False))
                 directory = output / f'layer{layer}-native-{index}'
-                command = [str(args.build / 'fastllm_moe_layer_check'), '--worker',
-                    str(args.build / 'fastllm_tp_worker'), '--model', str(args.model), '--tasks', str(path),
+                command = [str(args.build / 'weaveinfer_moe_layer_check'), '--worker',
+                    str(args.build / 'weaveinfer_tp_worker'), '--model', str(args.model), '--tasks', str(path),
                     '--devices', '0,1,2,3', '--output', str(directory / 'weights'), '--dump-weights', '0']
                 code = run_logged(command, directory, args.timeout)
                 report = parse_report((directory / 'stdout.log').read_text())

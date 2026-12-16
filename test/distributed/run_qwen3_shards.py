@@ -402,7 +402,7 @@ def main():
     if not __debug__:
         raise RuntimeError("Do not run this correctness checker with python -O/PYTHONOPTIMIZE")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", type=Path, required=True, help="已有 fastllm_tp_shard_check 可执行文件")
+    parser.add_argument("--check", type=Path, required=True, help="已有 weaveinfer_tp_shard_check 可执行文件")
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results")
     parser.add_argument("--build-cache", type=Path)
     args = parser.parse_args()

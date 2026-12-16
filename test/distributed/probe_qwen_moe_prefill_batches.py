@@ -116,7 +116,7 @@ def prefill(args, output, job, active_ranks, vocab, *, block_trace=False):
     for key in (TRACE_ENV, LIMIT_ENV, BLOCK_ENV):
         environment.pop(key, None)
     environment.update({BLOCK_ENV: str(traces)} if block_trace else {TRACE_ENV: str(traces), LIMIT_ENV: '256'})
-    with RoundTransport(args.build / 'fastllm_moe_generate', args.build / 'fastllm_tp_worker',
+    with RoundTransport(args.build / 'weaveinfer_moe_generate', args.build / 'weaveinfer_tp_worker',
             args.model, '0,1,2,3', output / 'native', timeout=args.timeout,
             cuda_graph=False, prefix_cache=False, environment=environment,
             batch_invariant=getattr(args, 'batch_invariant', False)) as session:
@@ -204,7 +204,7 @@ def main():
                 raise ValueError(f'model provenance mismatch: {filename}')
         metadata['build_cache'] = (args.build / 'CMakeCache.txt').read_text()
         metadata['binary_sha256'] = {n: file_hash(args.build / n)
-                                    for n in ('fastllm_moe_generate', 'fastllm_tp_worker')}
+                                    for n in ('weaveinfer_moe_generate', 'weaveinfer_tp_worker')}
         metadata['baseline_binary_sha256'] = old['binary_sha256']
         saved = {}
         for wave in (4, 2):

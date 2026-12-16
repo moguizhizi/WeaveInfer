@@ -18,11 +18,11 @@ def bootstrap_local_ftllm():
         return
 
     local_runtime_libs = [
-        PYTOOLS_DIR / "libfastllm_tools.so",
-        PYTOOLS_DIR / "libfastllm_tools-cu11.so",
-        PYTOOLS_DIR / "libfastllm_tools-cpu.so",
-        PYTOOLS_DIR / "fastllm_tools.dll",
-        PYTOOLS_DIR / "libfastllm_tools.dylib",
+        PYTOOLS_DIR / "libweaveinfer_tools.so",
+        PYTOOLS_DIR / "libweaveinfer_tools-cu11.so",
+        PYTOOLS_DIR / "libweaveinfer_tools-cpu.so",
+        PYTOOLS_DIR / "weaveinfer_tools.dll",
+        PYTOOLS_DIR / "libweaveinfer_tools.dylib",
     ]
     if not any(path.exists() for path in local_runtime_libs):
         return

@@ -16,14 +16,14 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_generate fastllm_tp_decode_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_generate weaveinfer_tp_decode_check -j 4
 
-TP_HTTP_ARGS=(--generate build-process-tp-cu126/fastllm_tp_generate
-              --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1
+TP_HTTP_ARGS=(--generate build-process-tp-cu126/weaveinfer_tp_generate
+              --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1
               --build-cache build-process-tp-cu126/CMakeCache.txt)
 python3 test/distributed/run_qwen3_session.py "${TP_HTTP_ARGS[@]}" \
-  --decode-check build-process-tp-cu126/fastllm_tp_decode_check
+  --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check
 python3 test/distributed/run_qwen3_session.py "${TP_HTTP_ARGS[@]}" \
-  --decode-check build-process-tp-cu126/fastllm_tp_decode_check --model "$TP_HTTP_MODEL_DIR"
+  --decode-check build-process-tp-cu126/weaveinfer_tp_decode_check --model "$TP_HTTP_MODEL_DIR"
 python3 test/distributed/run_qwen3_http.py "${TP_HTTP_ARGS[@]}" --model "$TP_HTTP_MODEL_DIR"
 echo "三组验收完成：合成/真实模型常驻与取消/流式对照、HTTP/SSE 服务。报告目录见 PASS 输出。"

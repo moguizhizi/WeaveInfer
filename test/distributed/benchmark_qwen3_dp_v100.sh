@@ -14,6 +14,6 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:/usr/local/nvidia/lib:/usr/local/nvidia
 export NCCL_DEBUG=WARN
 python3 test/distributed/benchmark_qwen3_dp.py \
   --model "$DP_MODEL_PATH" \
-  --generate build-process-tp-cu126/fastllm_tp_generate \
-  --worker build-process-tp-cu126/fastllm_tp_worker \
+  --generate build-process-tp-cu126/weaveinfer_tp_generate \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker \
   --build-cache build-process-tp-cu126/CMakeCache.txt "$@"

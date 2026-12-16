@@ -251,7 +251,7 @@ def reject_worker(build, model, folder, env, row, error, *, after_load=False):
             (folder / 'native.stderr.log').open('wb') as err:
         parent, child = socket.socketpair()
         with parent, child:
-            cmd = [str(build / 'fastllm_moe_generate'), '--worker', str(build / 'fastllm_tp_worker'),
+            cmd = [str(build / 'weaveinfer_moe_generate'), '--worker', str(build / 'weaveinfer_tp_worker'),
                    '--model', str(model), '--devices', '0,1' if error == MULTI_ERROR else '0',
                    '--session-fd', str(child.fileno()), '--cuda-graph', '0', '--prefix-cache', '0',
                    '--timeout-ms', '90000']
@@ -262,7 +262,7 @@ def reject_worker(build, model, folder, env, row, error, *, after_load=False):
                 require(not parent.recv(1), 'unexpected native readiness')
                 row['exit_code'] = wait_case(process, 100)
     log = (folder / 'native.stderr.log').read_text(errors='replace')
-    diagnostics = [s for s in log.splitlines() if 'fastllm_tp_worker: rank=' in s and error in s]
+    diagnostics = [s for s in log.splitlines() if 'weaveinfer_tp_worker: rank=' in s and error in s]
     require(row['exit_code'] == 1 and diagnostics and 'MoE coordinator failed:' in log, log[-1200:])
     require(('[weight-read]' in log) == after_load and ('[paged-experts] ready' in log) == after_load,
             'wrong worker rejection phase')

@@ -543,10 +543,10 @@ PD-V62/V63 使用已验收的 **Attention DP2/EP2 Eager / Prefix 关闭离线基
 
 ## 只读恢复进度
 
-重新 SSH 后临时环境变量可能不存在，按目录发现结果。下面命令只查看报告，不发生成请求，不改服务；在用户服务器执行：
+重新 SSH 后先确认服务器仓库位置。下例默认使用上文部署快照的目录，若仓库已迁移，请将 `WEAVEINFER_ROOT` 设为服务器上的实际路径。下面命令只查看报告，不发生成请求，不改服务。
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/vllm_fastllm}"
 python3 - <<'PY'
 import json
 from pathlib import Path

@@ -167,8 +167,8 @@ def main():
             tasks = output / f'tasks-{number:03d}.json'
             tasks.write_text(json.dumps([{k: v for k, v in row.items() if k != 'reference'} for row in chunk],
                                        allow_nan=False))
-            command = [str((args.build / 'fastllm_moe_layer_check').resolve()),
-                '--worker', str((args.build / 'fastllm_tp_worker').resolve()), '--model', str(args.model.resolve()),
+            command = [str((args.build / 'weaveinfer_moe_layer_check').resolve()),
+                '--worker', str((args.build / 'weaveinfer_tp_worker').resolve()), '--model', str(args.model.resolve()),
                 '--tasks', str(tasks), '--devices', '0,1,2,3', '--output', str(directory / 'weights'),
                 '--dump-weights', '0']
             code = run_logged(command, directory, args.timeout)

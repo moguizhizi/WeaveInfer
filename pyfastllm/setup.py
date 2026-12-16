@@ -131,20 +131,20 @@ VERSION = re.search(r'__version__ = "(.*?)"', (HERE / "fastllm/__init__.py").rea
 
 
 setup(
-    name='fastllm',  
+    name='weaveinfer-pybind',
     version=VERSION,
-    description='python api for fastllm',
+    description='Python bindings for WeaveInfer',
     author='wildkid1024',
     author_email='wildkid1024@outlook.com',
     maintainer='',
     maintainer_email='',
-    url='',
+    url='https://github.com/moguizhizi/WeaveInfer',
     long_description='',
-    ext_modules=[CMakeExtension(name="pyfasltllm", sourcedir="..")],
+    ext_modules=[CMakeExtension(name="pyfastllm", sourcedir="..")],
     cmdclass={"build_ext": CMakeBuild},
     packages = find_packages(), 
-    setup_requires=[""],
-    install_requires=[""],
+    setup_requires=[],
+    install_requires=[],
     python_requires='>=3.6',
     include_package_data=True,
     entry_points={

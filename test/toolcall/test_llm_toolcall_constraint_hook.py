@@ -11,11 +11,11 @@ if str(REPO_ROOT) not in sys.path:
 
 _FASTLLM_PYTOOLS = REPO_ROOT / "tools" / "fastllm_pytools"
 _NATIVE_LIBRARY_NAMES = (
-    "libfastllm_tools.so",
-    "libfastllm_tools-cu11.so",
-    "libfastllm_tools-cpu.so",
-    "fastllm_tools.dll",
-    "libfastllm_tools.dylib",
+    "libweaveinfer_tools.so",
+    "libweaveinfer_tools-cu11.so",
+    "libweaveinfer_tools-cpu.so",
+    "weaveinfer_tools.dll",
+    "libweaveinfer_tools.dylib",
 )
 
 

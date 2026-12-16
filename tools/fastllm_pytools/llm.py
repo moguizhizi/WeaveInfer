@@ -198,9 +198,9 @@ def _preload_cuda_runtime_dependencies() -> Dict[str, Any]:
     return diagnostics
 
 if platform.system() == 'Windows':
-    fastllm_lib = ctypes.CDLL(os.path.join(os.path.split(os.path.realpath(__file__))[0], "fastllm_tools.dll"), winmode=0)
+    fastllm_lib = ctypes.CDLL(os.path.join(os.path.split(os.path.realpath(__file__))[0], "weaveinfer_tools.dll"), winmode=0)
 elif platform.system() == 'Darwin':
-    fastllm_lib = ctypes.cdll.LoadLibrary(os.path.join(os.path.split(os.path.realpath(__file__))[0], "libfastllm_tools.dylib"))
+    fastllm_lib = ctypes.cdll.LoadLibrary(os.path.join(os.path.split(os.path.realpath(__file__))[0], "libweaveinfer_tools.dylib"))
 else:
     succ = False
     for extraLibName in ["libnuma.so.1"]:
@@ -211,7 +211,7 @@ else:
             continue
     preload_diagnostics = _preload_cuda_runtime_dependencies()
     load_errors = []
-    for libname in ["libfastllm_tools.so", "libfastllm_tools-cu11.so", "libfastllm_tools-cpu.so"]:
+    for libname in ["libweaveinfer_tools.so", "libweaveinfer_tools-cu11.so", "libweaveinfer_tools-cpu.so"]:
         try:
             fastllm_lib = _load_library(os.path.join(os.path.split(os.path.realpath(__file__))[0], libname))
             print("Load", libname)
@@ -221,17 +221,17 @@ else:
             load_errors.append(f"{libname}: {e}")
             continue
         except Exception as e:
-            # e.g. Error loading libfastllm_tools.so: /root/anaconda3/envs/ftllm/bin/../lib/libstdc++.so.6: version `GLIBCXX_3.4.32' not found (required by /root/anaconda3/envs/ftllm/lib/python3.12/site-packages/ftllm/libfastllm_tools.so)
+            # e.g. Error loading libweaveinfer_tools.so: /root/anaconda3/envs/ftllm/bin/../lib/libstdc++.so.6: version `GLIBCXX_3.4.32' not found (required by /root/anaconda3/envs/ftllm/lib/python3.12/site-packages/ftllm/libweaveinfer_tools.so)
             print(f"Error loading {libname}: {e}")
             load_errors.append(f"{libname}: {e}")
             continue
     if (not(succ)):
         if len(load_errors) > 0:
-            print("FastLLM load errors:")
+            print("WeaveInfer load errors:")
             for err in load_errors:
                 print(" -", err)
             # Debug logs for CUDA/NCCL runtime probing (enable when troubleshooting).
-            # print("FastLLM loader debug:")
+            # print("WeaveInfer loader debug:")
             # lib_dirs = preload_diagnostics.get("lib_dirs", [])
             # if len(lib_dirs) > 0:
             #     print(" - discovered nvidia lib dirs:")
@@ -254,8 +254,7 @@ else:
             #         print("   *", err)
             print("If CUDA/NCCL runtime is missing, try:")
             print("pip install -U nvidia-cuda-runtime-cu12 nvidia-cublas-cu12 nvidia-nccl-cu12")
-        print("Load fastllm failed. (Try update glibc)")
-        exit(0)
+        raise ImportError("Load WeaveInfer failed. Check the native library and its dependencies.")
 
 _MODEL_LOAD_PROGRESS_CALLBACK_TYPE = ctypes.CFUNCTYPE(
     None,

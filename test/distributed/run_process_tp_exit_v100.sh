@@ -27,21 +27,21 @@ nvidia-smi
 git log -1 --oneline
 cmake -S . -B "$TP_EXIT_BUILD" -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
     -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
-cmake --build "$TP_EXIT_BUILD" --target fastllm_process_tp_package fastllm_tp_check fastllm_tp_decode_check -j 4
+cmake --build "$TP_EXIT_BUILD" --target weaveinfer_process_tp_package weaveinfer_tp_check weaveinfer_tp_decode_check -j 4
 
-TP_EXIT_COMMON=(--worker "$TP_EXIT_BUILD/fastllm_tp_worker" --devices 0,1
+TP_EXIT_COMMON=(--worker "$TP_EXIT_BUILD/weaveinfer_tp_worker" --devices 0,1
                 --build-cache "$TP_EXIT_BUILD/CMakeCache.txt")
 # 默认走 NCCL，覆盖 11 个控制面退出用例及真实 GPU 通信/生命周期检查。
 python3 test/distributed/run_process_tp.py "${TP_EXIT_COMMON[@]}" --cuda \
-    --check "$TP_EXIT_BUILD/fastllm_tp_check"
+    --check "$TP_EXIT_BUILD/weaveinfer_tp_check"
 
 # 合法输出、非法输入错误文本及生命周期回归。
-python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/fastllm_tp_decode_check"
-python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/fastllm_tp_decode_check" \
+python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/weaveinfer_tp_decode_check"
+python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/weaveinfer_tp_decode_check" \
     --cuda-graph
 
 # 真实模型从正式入口验证两种执行配置，检查输出及服务/进程清理。
-TP_EXIT_ENTRY=(--generate "$TP_EXIT_BUILD/fastllm_tp_generate" --model "$TP_EXIT_MODEL"
+TP_EXIT_ENTRY=(--generate "$TP_EXIT_BUILD/weaveinfer_tp_generate" --model "$TP_EXIT_MODEL"
                --package-root "$TP_EXIT_BUILD/process-tp-python")
 python3 test/distributed/run_qwen3_entrypoint.py "${TP_EXIT_COMMON[@]}" "${TP_EXIT_ENTRY[@]}"
 python3 test/distributed/run_qwen3_entrypoint.py "${TP_EXIT_COMMON[@]}" "${TP_EXIT_ENTRY[@]}" \
@@ -50,8 +50,8 @@ python3 test/distributed/run_qwen3_entrypoint.py "${TP_EXIT_COMMON[@]}" "${TP_EX
 if [[ "$TP_EXIT_CUSTOM_ALLREDUCE" == 1 ]]; then
     # 显式开启后仍严格验证能力与实际通信路径；失败直接退出，不降级为 NCCL。
     python3 test/distributed/run_process_tp.py "${TP_EXIT_COMMON[@]}" --cuda --custom-allreduce \
-        --check "$TP_EXIT_BUILD/fastllm_tp_check"
-    python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/fastllm_tp_decode_check" \
+        --check "$TP_EXIT_BUILD/weaveinfer_tp_check"
+    python3 test/distributed/run_qwen3_decode.py "${TP_EXIT_COMMON[@]}" --check "$TP_EXIT_BUILD/weaveinfer_tp_decode_check" \
         --cuda-graph --custom-allreduce
     python3 test/distributed/run_qwen3_entrypoint.py "${TP_EXIT_COMMON[@]}" "${TP_EXIT_ENTRY[@]}" \
         --cuda-graph --custom-allreduce --prefix-cache

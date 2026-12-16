@@ -13,9 +13,9 @@ hash -r
 
 # 先回归已经通过的五组验收，同时重编译更新后的 worker。
 bash test/distributed/run_qwen3_prefill_v100.sh "$TP_DECODE_MODEL_DIR"
-cmake --build build-process-tp-cu126 --target fastllm_tp_decode_check -j 4
-TP_DECODE_COMMON_ARGS=(--check build-process-tp-cu126/fastllm_tp_decode_check
-                      --worker build-process-tp-cu126/fastllm_tp_worker
+cmake --build build-process-tp-cu126 --target weaveinfer_tp_decode_check -j 4
+TP_DECODE_COMMON_ARGS=(--check build-process-tp-cu126/weaveinfer_tp_decode_check
+                      --worker build-process-tp-cu126/weaveinfer_tp_worker
                       --devices 0,1 --build-cache build-process-tp-cu126/CMakeCache.txt)
 python3 test/distributed/run_qwen3_decode.py "${TP_DECODE_COMMON_ARGS[@]}"
 python3 test/distributed/run_qwen3_decode.py "${TP_DECODE_COMMON_ARGS[@]}" --model "$TP_DECODE_MODEL_DIR"

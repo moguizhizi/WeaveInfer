@@ -20,7 +20,7 @@ def parser():
     p.add_argument("--vllm-root", default="/home/project/vllm")
     p.add_argument("--timeout", type=float, default=180)
     p.add_argument("--pair", default="0,1")
-    p.add_argument("--native", default="build-allreduce-cu126/libfastllm_allreduce_adapter.so")
+    p.add_argument("--native", default="build-allreduce-cu126/libweaveinfer_allreduce_adapter.so")
     p.add_argument("--stress-iterations", type=int, default=10000)
     p.add_argument("--correctness", help="同一产物和卡对的准确性报告目录")
     p.add_argument("--warmup", type=int, default=100)

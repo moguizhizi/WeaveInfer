@@ -40,7 +40,7 @@ def generate(args):
         tools = args.build.resolve() / 'tools'
         sys.path.insert(0, str(tools))
         from ftllm.llm import fastllm_lib
-        if Path(fastllm_lib._name).resolve() != (tools / 'ftllm/libfastllm_tools.so').resolve():
+        if Path(fastllm_lib._name).resolve() != (tools / 'ftllm/libweaveinfer_tools.so').resolve():
             raise RuntimeError(f'unexpected thread library {fastllm_lib._name}')
         print('thread library', fastllm_lib._name, flush=True)
     else:

@@ -1,5 +1,5 @@
 #!/bin/bash
-# 纯命令行构建 Fastllm Chat APK（无需 Android Studio）
+# 纯命令行构建 WeaveInfer Chat APK（无需 Android Studio）
 # 依赖：Android NDK, Android SDK (build-tools, platform), JDK
 set -e
 
@@ -16,7 +16,7 @@ API_LEVEL=26
 TOOLCHAIN="$NDK_PATH/build/cmake/android.toolchain.cmake"
 
 BUILD_DIR="$SCRIPT_DIR/build"
-APK_NAME="fastllm-chat.apk"
+APK_NAME="weaveinfer-chat.apk"
 
 # === 检查工具 ===
 check() { [ -e "$1" ] || { echo "Error: $2 not found at $1"; exit 1; }; }
@@ -28,7 +28,7 @@ check "$BUILD_TOOLS/zipalign" "zipalign"
 check "$BUILD_TOOLS/apksigner" "apksigner"
 check "$PLATFORM_JAR" "android.jar"
 
-echo "=== Fastllm Chat APK Builder ==="
+echo "=== WeaveInfer Chat APK Builder ==="
 echo "NDK:  $NDK_PATH"
 echo "SDK:  $SDK_PATH"
 echo ""
@@ -41,7 +41,7 @@ fi
 
 mkdir -p "$BUILD_DIR"/{native,classes,apk_staging/lib/$ABI,gen,dex}
 
-# === Step 1: NDK 编译 libfastllm.so (增量) ===
+# === Step 1: NDK 编译 libweaveinfer.so (增量) ===
 echo "[1/6] Compiling native library..."
 NATIVE_BUILD="$BUILD_DIR/native"
 cmake -S "$SCRIPT_DIR/jni" -B "$NATIVE_BUILD" \
@@ -54,7 +54,7 @@ cmake -S "$SCRIPT_DIR/jni" -B "$NATIVE_BUILD" \
 
 cmake --build "$NATIVE_BUILD" -j$(nproc)
 
-cp "$NATIVE_BUILD/libfastllm.so" "$BUILD_DIR/apk_staging/lib/$ABI/"
+cp "$NATIVE_BUILD/libweaveinfer.so" "$BUILD_DIR/apk_staging/lib/$ABI/"
 
 
 # === Step 2: 编译资源 ===
@@ -120,7 +120,7 @@ cp "$BUILD_DIR/res.apk" "$BUILD_DIR/unsigned.apk"
 cd "$BUILD_DIR/dex" && zip -u "$BUILD_DIR/unsigned.apk" classes.dex && cd "$SCRIPT_DIR"
 
 # 添加 native libs
-cd "$BUILD_DIR/apk_staging" && zip -r -u "$BUILD_DIR/unsigned.apk" lib/ && cd "$SCRIPT_DIR"
+cd "$BUILD_DIR/apk_staging" && zip -u "$BUILD_DIR/unsigned.apk" "lib/$ABI/libweaveinfer.so" && cd "$SCRIPT_DIR"
 
 # zipalign
 "$BUILD_TOOLS/zipalign" -f 4 "$BUILD_DIR/unsigned.apk" "$BUILD_DIR/aligned.apk"

@@ -38,7 +38,7 @@ def main():
         if args.configuration and args.configuration != name:
             continue
         command = [sys.executable, str(ROOT / 'test/distributed/run_qwen3_dp.py'), '--model', str(model),
-                   '--generate', str(args.build / 'fastllm_tp_generate'), '--worker', str(args.build / 'fastllm_tp_worker'),
+                   '--generate', str(args.build / 'weaveinfer_tp_generate'), '--worker', str(args.build / 'weaveinfer_tp_worker'),
                    '--build-cache', str(args.build / 'CMakeCache.txt'), '--dp', str(dp), '--tp', str(tp),
                    '--dp-routing', 'load', '--output', str(directory)]
         if graph:

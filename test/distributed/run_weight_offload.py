@@ -61,11 +61,11 @@ def args_for(model, flags, output, devices):
 
 def infer(build, model, directory, native_args, devices, prompts, moe, *, timeout=180):
     session = QwenMoeProcessSession if moe else Qwen3ProcessSession
-    binary = build / ('fastllm_moe_generate' if moe else 'fastllm_tp_generate')
+    binary = build / ('weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
     env = worker_environment(native_args)
     env['FASTLLM_WEIGHT_OFFLOAD_TRACE'] = '1'
     results = []
-    with session(binary, build / 'fastllm_tp_worker', model, ','.join(map(str, devices)),
+    with session(binary, build / 'weaveinfer_tp_worker', model, ','.join(map(str, devices)),
                  directory, environment=env, trace=True, timeout=timeout) as runtime:
         log = directory / 'native.stderr.log'
         for ids in prompts:

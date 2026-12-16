@@ -284,7 +284,7 @@ class Qwen3ProcessSession:
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
             if cancel_event is not None and self.ready.get("cancellation") != "request_id_datagram":
-                raise RuntimeError("native session does not support cancellation; rebuild fastllm_tp_generate")
+                raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
             if on_token is not None and (not callable(on_token) or self.ready.get("token_events") is not True or
                                         self.ready.get("cancellation") != "request_id_datagram"):
                 raise ValueError("token callback requires native token events and cancellation support")

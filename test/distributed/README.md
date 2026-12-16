@@ -30,11 +30,11 @@ NCCL 初始化和标量 SUM 自检、心跳、超时、退出与故障回收。
 
 ```bash
 cmake -S . -B build-process-tp -DUSE_CUDA=ON -DBUILD_PROCESS_TP=ON -DCUDA_ARCH=native
-cmake --build build-process-tp --target fastllm_tp_worker fastllm_tp_check -j 4
+cmake --build build-process-tp --target weaveinfer_tp_worker weaveinfer_tp_check -j 4
 
 python3 test/distributed/run_process_tp.py \
-  --check build-process-tp/fastllm_tp_check \
-  --worker build-process-tp/fastllm_tp_worker \
+  --check build-process-tp/weaveinfer_tp_check \
+  --worker build-process-tp/weaveinfer_tp_worker \
   --devices 0,1 --cuda \
   --build-cache build-process-tp/CMakeCache.txt
 ```
@@ -48,10 +48,10 @@ python3 test/distributed/run_process_tp.py \
 
 ```bash
 cmake -S . -B build-process-tp-cpu -DUSE_CUDA=OFF -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON
-cmake --build build-process-tp-cpu --target fastllm_tp_worker fastllm_tp_check -j 4
+cmake --build build-process-tp-cpu --target weaveinfer_tp_worker weaveinfer_tp_check -j 4
 python3 test/distributed/run_process_tp.py \
-  --check build-process-tp-cpu/fastllm_tp_check \
-  --worker build-process-tp-cpu/fastllm_tp_worker \
+  --check build-process-tp-cpu/weaveinfer_tp_check \
+  --worker build-process-tp-cpu/weaveinfer_tp_worker \
   --devices 0,1 --build-cache build-process-tp-cpu/CMakeCache.txt
 ```
 
@@ -191,9 +191,9 @@ CUDA 编译器可能导致 CMake 清空缓存并恢复默认选项；检测到�
 ```bash
 cmake -S . -B build-process-tp-04d4599f \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON -DCUDA_ARCH=native
-cmake --build build-process-tp-04d4599f --target fastllm_tp_shard_check -j 4
+cmake --build build-process-tp-04d4599f --target weaveinfer_tp_shard_check -j 4
 python3 test/distributed/run_qwen3_shards.py \
-  --check build-process-tp-04d4599f/fastllm_tp_shard_check \
+  --check build-process-tp-04d4599f/weaveinfer_tp_shard_check \
   --build-cache build-process-tp-04d4599f/CMakeCache.txt
 ```
 
@@ -224,7 +224,7 @@ TP=1/2/3/4/8、MHA/GQA、不均匀 KV 分组、共享权重、偏置、多文件
 仅检查真实模型元数据，不读取权重 payload：
 
 ```bash
-build-process-tp-04d4599f/fastllm_tp_shard_check \
+build-process-tp-04d4599f/weaveinfer_tp_shard_check \
   --model /path/to/Qwen3 --rank 0 --world-size 2
 ```
 
@@ -273,18 +273,18 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_check fastllm_tp_model_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_model_check -j 4
 
 # 先确认原通信/生命周期行为未回归。
 python3 test/distributed/run_process_tp.py \
-  --check build-process-tp-cu126/fastllm_tp_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 --cuda \
+  --check build-process-tp-cu126/weaveinfer_tp_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 --cuda \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 
 # 真实 worker 加载小型确定性权重；独立 Python 参考验证全部 GPU 读回字节。
 python3 test/distributed/run_qwen3_device_weights.py \
-  --check build-process-tp-cu126/fastllm_tp_model_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 \
+  --check build-process-tp-cu126/weaveinfer_tp_model_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 ```
 
@@ -302,8 +302,8 @@ GPU 读回文件。逐元素报告最大/平均绝对误差、失败元素数；
 
 ```bash
 TP_DEVICE_RUN=$(mktemp -d "$PWD/test/distributed/results/qwen3-device-real-XXXXXX")
-build-process-tp-cu126/fastllm_tp_model_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker \
+build-process-tp-cu126/weaveinfer_tp_model_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker \
   --model /home/models/Qwen3-1.7B --devices 0,1 \
   --output "$TP_DEVICE_RUN/weights" \
   >"$TP_DEVICE_RUN/report.json" 2>"$TP_DEVICE_RUN/stderr.log"
@@ -351,19 +351,19 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_check fastllm_tp_model_check fastllm_tp_layer_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_model_check weaveinfer_tp_layer_check -j 4
 
 python3 test/distributed/run_process_tp.py \
-  --check build-process-tp-cu126/fastllm_tp_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 --cuda \
+  --check build-process-tp-cu126/weaveinfer_tp_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 --cuda \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 python3 test/distributed/run_qwen3_device_weights.py \
-  --check build-process-tp-cu126/fastllm_tp_model_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 \
+  --check build-process-tp-cu126/weaveinfer_tp_model_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 python3 test/distributed/run_qwen3_layer.py \
-  --check build-process-tp-cu126/fastllm_tp_layer_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 \
+  --check build-process-tp-cu126/weaveinfer_tp_layer_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 ```
 
@@ -436,17 +436,17 @@ cmake -S . -B build-process-tp-cu126 \
   -DUSE_CUDA=ON -DUSE_NUMAS=OFF -DBUILD_PROCESS_TP=ON \
   -DCMAKE_CUDA_COMPILER="$CUDACXX" -DCUDA_ARCH=70
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_check fastllm_tp_model_check \
-           fastllm_tp_layer_check fastllm_tp_prefill_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_model_check \
+           weaveinfer_tp_layer_check weaveinfer_tp_prefill_check -j 4
 
 python3 test/distributed/run_qwen3_prefill.py \
-  --check build-process-tp-cu126/fastllm_tp_prefill_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 \
+  --check build-process-tp-cu126/weaveinfer_tp_prefill_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 \
   --build-cache build-process-tp-cu126/CMakeCache.txt
 
 python3 test/distributed/run_qwen3_prefill.py \
-  --check build-process-tp-cu126/fastllm_tp_prefill_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker --devices 0,1 \
+  --check build-process-tp-cu126/weaveinfer_tp_prefill_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker --devices 0,1 \
   --build-cache build-process-tp-cu126/CMakeCache.txt \
   --model /home/models/Qwen3-1.7B
 ```
@@ -549,16 +549,16 @@ bash test/distributed/run_qwen3_decode_v100.sh /home/models/Qwen3-1.7B
 
 ```bash
 cmake --build build-process-tp-cu126 \
-  --target fastllm_tp_worker fastllm_tp_decode_check -j 4
+  --target weaveinfer_tp_worker weaveinfer_tp_decode_check -j 4
 
 python3 test/distributed/run_qwen3_decode.py \
-  --check build-process-tp-cu126/fastllm_tp_decode_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker \
+  --check build-process-tp-cu126/weaveinfer_tp_decode_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker \
   --devices 0,1 --build-cache build-process-tp-cu126/CMakeCache.txt
 
 python3 test/distributed/run_qwen3_decode.py \
-  --check build-process-tp-cu126/fastllm_tp_decode_check \
-  --worker build-process-tp-cu126/fastllm_tp_worker \
+  --check build-process-tp-cu126/weaveinfer_tp_decode_check \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker \
   --devices 0,1 --build-cache build-process-tp-cu126/CMakeCache.txt \
   --model /home/models/Qwen3-1.7B
 ```
@@ -571,7 +571,7 @@ python3 test/distributed/run_qwen3_decode.py \
 `text-generation/20261106T110219Z_c6a8caac` 正常生成 17 token，以 EOS 结束。
 这些是服务器回传结果，本地未重新执行 GPU 验收。
 
-本轮新增独立 `fastllm_tp_generate` 程序和 `tools/qwen3_process_chat.py` 文本前端。
+本轮新增独立 `weaveinfer_tp_generate` 程序和 `tools/qwen3_process_chat.py` 文本前端。
 正式公开接口为 `GenerateQwen3`，直接复用 `BeginQwen3Request`、`DecodeQwen3` 和
 `EndQwen3Request`；没有第二套前向或 KV 实现。文本前端仅用本地 Transformers
 AutoTokenizer 分词和解码，不加载 PyTorch 模型；worker 各自加载权重。
@@ -623,7 +623,7 @@ bash test/distributed/run_qwen3_generation_v100.sh /home/models/Qwen3-1.7B
 共九个 `PASS` 目录；文本结果另在 `test/distributed/results/text-generation/` 的唯一子目录。
 本地只允许 Python/文本检查，不能执行该编译脚本。
 
-只运行问答时（服务器已构建 `fastllm_tp_generate` 和更新后的 worker）：
+只运行问答时（服务器已构建 `weaveinfer_tp_generate` 和更新后的 worker）：
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
@@ -648,7 +648,7 @@ python3 tools/qwen3_process_chat.py \
 
 ## 常驻模型与连续请求（基础已服务器验收，取消扩展待验收）
 
-`fastllm_tp_generate --session-fd FD` 接受父进程传入的独立 stream socket；
+`weaveinfer_tp_generate --session-fd FD` 接受父进程传入的独立 stream socket；
 Python 公开客户端为 `tools/qwen3_process_session.py` 中的 `Qwen3ProcessSession`。
 模型和 NCCL 组只初始化一次，各请求串行调用与单次入口共用的 `GenerateQwen3`。
 每次请求都新建并释放独立 KV；不保留前一请求的上下文，不实现 prefix cache。
@@ -834,7 +834,7 @@ curl -N -sS http://127.0.0.1:8000/v1/chat/completions \
   不支持的显式选项（如 `--api_key`、量化、paged KV、LoRA）明确拒绝。
 - 默认从 Python 包目录或 PATH 查找原生程序，也可传 `--tp-binary` / `--tp-worker`。
   不自动编译或下载模型。标准 wheel 也包含进程公共模块，并在开启构建时打包生成协调器。
-- `fastllm_process_tp_package` 仅构建进程产物并生成 `build-process-tp-cu126/process-tp-python/ftllm`，
+- `weaveinfer_process_tp_package` 仅构建进程产物并生成 `build-process-tp-cu126/process-tp-python/ftllm`，
   不要求编译完整旧线程后端。该目录是用于服务器验收的进程专用包，不含线程后端共享库。
 
 服务器（双 V100，CUDA 12.6，master 已合并 sk）执行：
@@ -884,7 +884,7 @@ python3 -m ftllm.cli server /home/models/Qwen3-1.7B \
   模型权重及 worker 保留。新请求重新捕获；本阶段不跨请求复用图或 KV。
 - 所有 rank 使用统一开关。捕获、实例化、重放或 NCCL 失败均报错并终止整组，不静默回退。
   `controlOnly + cudaGraph` 拒绝。该阶段协议为 v2；后续自定义规约升级为 v3，协调器/worker 必须一起重建。
-- 原生 `fastllm_tp_generate` / `fastllm_tp_decode_check` 使用 `--cuda-graph 0|1`；
+- 原生 `weaveinfer_tp_generate` / `weaveinfer_tp_decode_check` 使用 `--cuda-graph 0|1`；
   Python 正式入口为无值开关。线程后端的 `FASTLLM_CUDA_GRAPH` 环境变量不控制此进程实现，
   开启该环境变量时正式进程入口明确拒绝，避免两套设置混用。
 - `ready.json`、每请求原生报告包含 `execution` 与各 rank `graph`；后者记录
@@ -946,7 +946,7 @@ NCCL 模式保留原来的卡数范围。此处未扩展为多机或 4/8 卡自�
 - IPC 属于通信组：请求结束释放 KV/Graph，卸载模型保留 IPC；组关闭先完成所有 stream，
   关闭对端映射，再经过集体屏障释放所有者分配。失败不做单 rank 重试，沿用整组终止/回收。
   模型重载、交错无状态 Prefill 和新请求共用该生命周期。
-- 原生 `fastllm_tp_generate`、`fastllm_tp_decode_check`、`fastllm_tp_check` 接受 `--custom-allreduce 0|1`。
+- 原生 `weaveinfer_tp_generate`、`weaveinfer_tp_decode_check`、`weaveinfer_tp_check` 接受 `--custom-allreduce 0|1`。
   正式 Python CLI 为无值开关。旧线程环境变量 `FASTLLM_CUDA_CUSTOM_ALLREDUCE` 不控制本实现。
   该阶段控制协议 v3；前缀缓存阶段升级为 v4。新旧 worker/协调器混用明确拒绝，脚本一起重建所需产物。
 - 每个 rank 的 `graph` 诊断新增 `allreduce`：enabled、active、custom_calls、nccl_calls、workspace_bytes。
@@ -1003,7 +1003,7 @@ Dense Qwen3使用FT正式页管理器、分页追加算子与分页Attention后�
 
 ### 验收入口
 
-`run_ft_paged_cache.py`调用已有的`fastllm_tp_paged_cache_check`，验证真正的公共页管理器：完整页与实际数据、位置隔离、成员命中不同、活动引用清理、页池淘汰。加`--cuda`后还通过原FT公开分页追加、恢复和Attention入口，比较FP16/BF16输出与独立CPU均值。它不编译。
+`run_ft_paged_cache.py`调用已有的`weaveinfer_tp_paged_cache_check`，验证真正的公共页管理器：完整页与实际数据、位置隔离、成员命中不同、活动引用清理、页池淘汰。加`--cuda`后还通过原FT公开分页追加、恢复和Attention入口，比较FP16/BF16输出与独立CPU均值。它不编译。
 
 `run_qwen3_prefix_cache.py`通过正式worker验证F16/BF16/F32源权重、有无bias、共享embedding、MHA/GQA、KV复制、页边界、页池压力、重载、活动请求清理和无状态Prefill交错。`uneven_hits`经原生选择性清理接口清除rank 1的一层索引，再验证共同命中降为零、重新建立缓存及后续命中，实际执行跨rank协商。
 
@@ -1115,14 +1115,14 @@ export USE_TORCH=0
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
 CUDA_VISIBLE_DEVICES=0,1 python3 -m fastllm_pytools.cli run /home/models/Qwen3-1.7B \
   --tp-backend process --dp 2 \
-  --tp-binary build-process-tp-cu126/fastllm_tp_generate \
-  --tp-worker build-process-tp-cu126/fastllm_tp_worker \
+  --tp-binary build-process-tp-cu126/weaveinfer_tp_generate \
+  --tp-worker build-process-tp-cu126/weaveinfer_tp_worker \
   --prompt '请用一句话介绍你自己。' --max-new-tokens 32
 
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m fastllm_pytools.cli serve /home/models/Qwen3-1.7B \
   --tp-backend process --dp 2 --tp 2 \
-  --tp-binary build-process-tp-cu126/fastllm_tp_generate \
-  --tp-worker build-process-tp-cu126/fastllm_tp_worker \
+  --tp-binary build-process-tp-cu126/weaveinfer_tp_generate \
+  --tp-worker build-process-tp-cu126/weaveinfer_tp_worker \
   --host 127.0.0.1 --port 8000
 ```
 
@@ -1251,8 +1251,8 @@ Prompt/输出长度至少为 2，完整 trace 不得超过原生 8M logits 上�
 # 在已配置 CUDA/Python 环境的服务器上运行；替换为实际失败报告目录。
 python3 test/distributed/diagnose_qwen3_prefix.py \
   --model /home/models/Qwen3-1.7B \
-  --generate build-process-tp-cu126/fastllm_tp_generate \
-  --worker build-process-tp-cu126/fastllm_tp_worker \
+  --generate build-process-tp-cu126/weaveinfer_tp_generate \
+  --worker build-process-tp-cu126/weaveinfer_tp_worker \
   --build-cache build-process-tp-cu126/CMakeCache.txt \
   --request-file test/distributed/results/实际失败报告目录/request.json
 ```
@@ -1356,7 +1356,7 @@ TP2 使用已验收 GPU 对的自定义 AllReduce。
 ```bash
 (
 set -euo pipefail
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 export CUDA_VISIBLE_DEVICES="GPU-a88c9669-989e-a8dd-22a0-94a45b467c49,GPU-0310107f-031e-6fcd-eb65-6dfa45981711,GPU-f0a99453-777f-8b16-89a3-bab78019f23d,GPU-081484a6-9730-453b-59a2-32bd75ab6c2c"
@@ -1411,7 +1411,7 @@ SSE 截断、验收器 SIGTERM 的失败报告和进程清理，不能替代 GPU
 ```bash
 (
 set -euo pipefail
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 export CUDA_VISIBLE_DEVICES="GPU-a88c9669-989e-a8dd-22a0-94a45b467c49,GPU-0310107f-031e-6fcd-eb65-6dfa45981711,GPU-f0a99453-777f-8b16-89a3-bab78019f23d,GPU-081484a6-9730-453b-59a2-32bd75ab6c2c"
@@ -1471,7 +1471,7 @@ sk 合入 master 后，在现有四卡 V100 服务器执行（无需下载模型
 ```bash
 (
 set -euo pipefail
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 export CUDA_VISIBLE_DEVICES="GPU-a88c9669-989e-a8dd-22a0-94a45b467c49,GPU-0310107f-031e-6fcd-eb65-6dfa45981711,GPU-f0a99453-777f-8b16-89a3-bab78019f23d,GPU-081484a6-9730-453b-59a2-32bd75ab6c2c"
@@ -1502,7 +1502,7 @@ bash test/distributed/diagnose_qwen3_dp_lengths_v100.sh /home/models/Qwen3-1.7B
 ```bash
 (
 set -euo pipefail
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 export CUDA_VISIBLE_DEVICES="GPU-a88c9669-989e-a8dd-22a0-94a45b467c49,GPU-0310107f-031e-6fcd-eb65-6dfa45981711,GPU-f0a99453-777f-8b16-89a3-bab78019f23d,GPU-081484a6-9730-453b-59a2-32bd75ab6c2c"
@@ -1548,7 +1548,7 @@ HTTP/SSE 各四条；没有实际业务数据。sk 合入 master 后，在之前
 ```bash
 (
 set -euo pipefail
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 export CUDA_VISIBLE_DEVICES="GPU-a88c9669-989e-a8dd-22a0-94a45b467c49,GPU-0310107f-031e-6fcd-eb65-6dfa45981711,GPU-f0a99453-777f-8b16-89a3-bab78019f23d,GPU-081484a6-9730-453b-59a2-32bd75ab6c2c"
@@ -1646,7 +1646,7 @@ python3 test/distributed/run_parallel_config.py --execution-tests --benchmark-te
 先验收 4/4、2/2，再反转四卡可见顺序验收 4/4，任一失败立即非零退出：
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 bash test/distributed/run_attention_ep_config_v100.sh
 ```
 
@@ -1699,7 +1699,7 @@ bash test/distributed/run_attention_ep_config_v100.sh
 环境中执行；**脚本会编译 C++/CUDA，仅供服务器运行**：
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 git switch master
 git pull --ff-only origin master
 # 沿用已确认的四卡顺序；未设置时脚本默认 0,1,2,3。
@@ -1736,8 +1736,8 @@ GPU 上传、单层计算，最后执行 MoE
 
 ```bash
 "${ATTENTION_EP_PYTHON:-python3}" test/distributed/run_qwen_moe_layer.py \
-  --check "${ATTENTION_EP_BUILD:-build-process-tp-cu126}/fastllm_moe_layer_check" \
-  --worker "${ATTENTION_EP_BUILD:-build-process-tp-cu126}/fastllm_tp_worker" \
+  --check "${ATTENTION_EP_BUILD:-build-process-tp-cu126}/weaveinfer_moe_layer_check" \
+  --worker "${ATTENTION_EP_BUILD:-build-process-tp-cu126}/weaveinfer_tp_worker" \
   --devices 0,1,2,3 --build-cache "${ATTENTION_EP_BUILD:-build-process-tp-cu126}/CMakeCache.txt"
 ```
 
@@ -1800,7 +1800,7 @@ python3 test/distributed/run_parallel_config.py --execution-tests
 服务器完整验收（会编译；不要在禁止编译的本地工作区运行）：
 
 ```bash
-cd /home/project/vllm_fastllm
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
 bash test/distributed/run_qwen3_dp_load_server.sh
 ```
 

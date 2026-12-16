@@ -164,13 +164,13 @@ class GemmReductionTests(unittest.TestCase):
                 path.mkdir()
             (model/'config.json').write_text(json.dumps(CONFIG))
             (model/'model.safetensors.index.json').write_text('{}')
-            (build/'fastllm_tp_worker').write_text('mock, never execute')
+            (build/'weaveinfer_tp_worker').write_text('mock, never execute')
             (build/'CMakeCache.txt').write_text('mock architecture')
             job = request([1, 2], 4)
             old = dict(scope='formal_moe_block_batch_trace_diagnostic', trace_attribution_valid=True,
                 expert_pairing_valid=True, layer=0, cuda_graph=False, prefix_cache=False,
                 request=job, git='native-build', traces={}, expert_first_difference={'2': 'gateup'},
-                binary_sha256={'fastllm_tp_worker': probe.file_hash(build/'fastllm_tp_worker')},
+                binary_sha256={'weaveinfer_tp_worker': probe.file_hash(build/'weaveinfer_tp_worker')},
                 model_config_sha256=probe.file_hash(model/'config.json'),
                 model_index_sha256=probe.file_hash(model/'model.safetensors.index.json'))
             for wave in (4, 2):
@@ -181,7 +181,7 @@ class GemmReductionTests(unittest.TestCase):
             if fault == 'provenance':
                 old['model_config_sha256'] = 'wrong'
             if fault == 'worker':
-                old['binary_sha256']['fastllm_tp_worker'] = 'wrong'
+                old['binary_sha256']['weaveinfer_tp_worker'] = 'wrong'
             if fault == 'trace':
                 old['traces']['2']['0']['binary_sha256'] = 'wrong'
             (baseline/'summary.json').write_text(json.dumps(dict(status='FAIL', complete=True, metadata=old)))

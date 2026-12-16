@@ -741,6 +741,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-07](#kv-07) | [KV 分层缓存传输后端选择](../docs/kv_hierarchical_cache.md#io-backend) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-io-backend`，默认 `auto`，支持指定 `direct` 或 `kernel` |
 | [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 待实现 | 待验证 | 未验收 | 第一阶段 `--hicache-host-memory-mode` 默认且仅支持 `cache`，拒绝 `buffer_only` |
 | [KV-09](#kv-09) | [主机内存中转模式](../docs/kv_hierarchical_cache.md#host-memory-mode) | 后续阶段（依赖 L3） | 待验证 | 未验收 | 接入 L3 后支持 `buffer_only`，核对传输完成后缓冲区复用及 L3 回载 |
+| [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache.md#write-scope) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-write-scope`，默认 `prompt`，选择 `all` 后允许写入 Decode KV |
+| [KV-11](#kv-11) | [CPU KV 缓存布局](../docs/kv_hierarchical_cache.md#mem-layout) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-mem-layout`，默认且仅支持 `layer_first` |
+| [KV-12](#kv-12) | [CPU KV 缓存淘汰策略选择](../docs/kv_hierarchical_cache.md#eviction-policy) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-eviction-policy`，对齐 vLLM 内置策略，默认 `lru`，可选 `arc` |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -8834,7 +8837,7 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 
 ## KV 分层缓存
 
-见 [FT KV Cache 分层存储设计](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入时机和前缀回载流程。
+见 [FT KV Cache 分层存储设计](../docs/kv_hierarchical_cache.md)，包含启动示例、主机内存预算、写入范围、写入时机、CPU 淘汰策略和前缀回载流程。
 
 <a id="kv-03"></a>
 
@@ -8898,6 +8901,30 @@ paged_lru_oldest_suffix、paged_lru_reuse_and_observation、paged_lru_protected_
 2026-12-15 用户确认接入 L3 后再支持 `--hicache-host-memory-mode buffer_only`。L3 后端另行选型。
 
 验收时验证未配置 L3 时拒绝中转模式。配置 L3 后，待 KV 写入完成，复用 CPU 中转缓冲区并淘汰 GPU 副本，再用相同前缀请求验证 KV 能从 L3 正确回载，且没有命中本机 L2 副本。
+
+<a id="kv-10"></a>
+
+**KV-10｜KV 分层缓存写入范围**
+
+2026-12-16 用户要求借鉴 vLLM 的 `offload_prompt_only`。FT 采用 `--hicache-write-scope`，默认 `prompt` 仅允许备份本轮输入范围内的完整页，`all` 还允许备份含本轮生成 Token 的完整页。详见[写入范围与分页示例](../docs/kv_hierarchical_cache.md#write-scope)。
+
+验收时核对省略参数与显式 `prompt` 等效，拒绝非法值，单独指定范围不会开启分层缓存。固定写入策略，分别用页对齐和未对齐的 Prompt 核对实际写入的页，确保 `prompt` 排除跨界页和纯 Decode 页，`all` 允许两类页按策略写入。
+
+<a id="kv-11"></a>
+
+**KV-11｜CPU KV 缓存布局**
+
+2026-12-16 用户确认沿用 SGLang 的 `--hicache-mem-layout` 参数名，FT 默认且仅支持 `layer_first`。CPU 按层组织 KV，每层内部分页。[传输后端](#kv-07)的选择不改变[缓存布局](../docs/kv_hierarchical_cache.md#mem-layout)。
+
+本项验收布局配置。省略参数与显式指定 `layer_first` 时，`auto`、`direct` 和 `kernel` 均应收到同一布局。指定 `page_first`、`page_first_direct` 或其他非法值时应拒绝启动并提示 `layer_first`。单独指定布局不会开启分层缓存。
+
+<a id="kv-12"></a>
+
+**KV-12｜CPU KV 缓存淘汰策略选择**
+
+2026-12-16 用户要求 CPU KV 缓存淘汰策略与 vLLM 对齐。FT 参数命名为 [`--hicache-eviction-policy`](../docs/kv_hierarchical_cache.md#eviction-policy)，默认 `lru`，可选 `arc`。该参数只控制 CPU 副本的淘汰，不改变 GPU 淘汰策略和[写入时机](#kv-05)。
+
+验收时核对省略参数与显式 `lru` 等效，指定 `arc` 时选择 ARC，非法值应报错。单独指定该参数不会开启分层缓存。
 
 ## 实例内部请求路由统一
 

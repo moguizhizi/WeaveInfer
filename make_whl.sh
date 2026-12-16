@@ -1,23 +1,15 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -eo pipefail
 
-NIGHTLY=0
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+build_dir="$root/build-weaveinfer-wheel"
+export FASTLLM_NIGHTLY=0
 for arg in "$@"; do
-    case $arg in
-        --nightly)
-            NIGHTLY=1
-            shift
-            ;;
-    esac
+    if [[ "$arg" == --nightly ]]; then
+        export FASTLLM_NIGHTLY=1
+        build_dir="$root/build-weaveinfer-nightly"
+    fi
 done
-
-export FASTLLM_NIGHTLY=$NIGHTLY
-
-folder="build-fastllm"
-
-# 创建工作文件夹
-rm -rf "$folder"
-mkdir "$folder"
-cd $folder
 
 pick_cxx_compiler() {
     if [ -n "${CXX:-}" ] && command -v "$CXX" >/dev/null 2>&1; then
@@ -35,33 +27,17 @@ pick_cxx_compiler() {
     return 1
 }
 
-CXX_COMPILER="$(pick_cxx_compiler)"
-if [ -z "$CXX_COMPILER" ]; then
-    echo "C++ compiler not found. Please install g++ or set CXX to a valid compiler path."
-    exit -1
+if ! CXX_COMPILER="$(pick_cxx_compiler)"; then
+    echo "C++ compiler not found. Please install g++ or set CXX to a valid compiler path." >&2
+    exit 1
 fi
-echo "Using C++ compiler: ${CXX_COMPILER}"
+echo "Using C++ compiler: $CXX_COMPILER"
 
-# cpu
-rm -rf CMakeCache.txt CMakeFiles
-cmake .. -DMAKE_WHL_X86=ON -DUSE_CUDA=OFF -DUSE_NUMAS=ON -DCMAKE_CXX_COMPILER="${CXX_COMPILER}"
-make fastllm_tools -j30
-if [ $? != 0 ]; then
-    exit -1
-fi
-cp tools/ftllm/libfastllm_tools.so tools/ftllm/libfastllm_tools-cpu.so
+# CPU 和 CUDA 使用独立缓存，防止切换配置时复用错误的库。
+cmake -S "$root" -B "$build_dir/cpu" -DMAKE_WHL_X86=ON -DUSE_CUDA=OFF -DUSE_NUMAS=ON \
+    -DCMAKE_CXX_COMPILER="$CXX_COMPILER"
+cmake --build "$build_dir/cpu" --target weaveinfer_tools --parallel 30
 
-# cuda-10
-#rm -rf CMakeCache.txt CMakeFiles
-#cmake .. -DMAKE_WHL_X86=ON -DUSE_CUDA=ON -DCUDA_ARCH=70 -D CMAKE_CUDA_COMPILER=/usr/local/cuda-10.1/bin/nvcc
-#make fastllm_tools -j30
-#if [ $? != 0 ]; then
-#    exit -1
-#fi
-#cp tools/ftllm/libfastllm_tools.so tools/ftllm/libfastllm_tools-cu10.so
-
-# cuda-12
-rm -rf CMakeCache.txt CMakeFiles
 CUDA_ARCH_LIST="60-real;70-real;75-real;80-real;89-real;90-real;100-real;120"
 if [ -x /usr/local/cuda/bin/nvcc ]; then
     CUDA_COMPILER=/usr/local/cuda/bin/nvcc
@@ -71,10 +47,10 @@ elif [ -x /usr/local/cuda-12.1/bin/nvcc ]; then
     CUDA_COMPILER=/usr/local/cuda-12.1/bin/nvcc
 else
     echo "nvcc not found in /usr/local/cuda*/bin"
-    exit -1
+    exit 1
 fi
 
-cmake .. \
+cmake -S "$root" -B "$build_dir" \
     -DMAKE_WHL_X86=ON \
     -DUSE_CUDA=ON \
     -DUSE_NUMAS=ON \
@@ -84,13 +60,10 @@ cmake .. \
     -DCMAKE_CUDA_HOST_COMPILER="${CXX_COMPILER}" \
     -DCMAKE_CUDA_COMPILER="${CUDA_COMPILER}" \
     -DCMAKE_CUDA_FLAGS="--split-compile=16"
-make fastllm_tools -j30
-if [ $? != 0 ]; then
-    exit -1
-fi
+cmake --build "$build_dir" --target weaveinfer_tools --parallel 30
 
-cd tools
-ldd ftllm/libfastllm_tools.so | grep '=>' | awk '{print $3}' | grep 'libnuma' | xargs -I {} cp -n {} ftllm/.
+cd "$build_dir/tools"
+cp "$build_dir/cpu/tools/ftllm/libweaveinfer_tools.so" ftllm/libweaveinfer_tools-cpu.so
+ldd ftllm/libweaveinfer_tools.so | awk '/libnuma.* => \// {print $3}' | xargs -r -I {} cp -L {} ftllm/
 python3 setup.py sdist build
-python3 setup.py bdist_wheel --plat-name manylinux2014_$(uname -m)
-#python3 setup.py install --all
+python3 setup.py bdist_wheel --plat-name "manylinux2014_$(uname -m)"

@@ -104,8 +104,8 @@ def run_service(args):
     assignments = [[device["logical_id"] for device in replica["devices"]] for replica in plan["replicas"]]
     directory = Path(getattr(args, "tp_output", "process-tp-results")) / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_pd_" + new_id()[:8])
-    binary = native_binary(getattr(args, "tp_binary", ""), "fastllm_moe_generate" if attention_ep else "fastllm_tp_generate")
-    worker = native_binary(getattr(args, "tp_worker", ""), "fastllm_tp_worker")
+    binary = native_binary(getattr(args, "tp_binary", ""), "weaveinfer_moe_generate" if attention_ep else "weaveinfer_tp_generate")
+    worker = native_binary(getattr(args, "tp_worker", ""), "weaveinfer_tp_worker")
     termination = None
     with process_termination_scope(), ExitStack() as stack:
         replicas = []

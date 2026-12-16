@@ -1,6 +1,6 @@
 import email
 import os
-from setuptools import setup, find_packages
+from setuptools import setup
 
 server_require = ['fastapi', 'pydantic', 'openai', 'shortuuid', 'uvicorn']
 webui_require = ['streamlit-chat']
@@ -10,16 +10,16 @@ video_require = ['imageio', 'imageio-ffmpeg']
 all_require = server_require + webui_require + download_require + tokenizer_require + video_require
 
 PACKAGE_INFO = {
-    "release": {"name": "ftllm", "version": "0.1.7.1"},
-    "nightly": {"name": "ftllm-nightly", "version": "0.0.0.3"},
+    "release": {"name": "weaveinfer", "version": "0.1.7.1"},
+    "nightly": {"name": "weaveinfer-nightly", "version": "0.0.0.3"},
 }
 
 
 def load_package_info_from_metadata():
     metadata_paths = [
         "PKG-INFO",
-        "ftllm.egg-info/PKG-INFO",
-        "ftllm_nightly.egg-info/PKG-INFO",
+        "weaveinfer.egg-info/PKG-INFO",
+        "weaveinfer_nightly.egg-info/PKG-INFO",
     ]
     for metadata_path in metadata_paths:
         if not os.path.exists(metadata_path):
@@ -28,7 +28,7 @@ def load_package_info_from_metadata():
             metadata = email.message_from_file(metadata_file)
         name = metadata.get("Name")
         version = metadata.get("Version")
-        if name and version:
+        if version and name in {info["name"] for info in PACKAGE_INFO.values()}:
             return {
                 "name": name,
                 "version": version,
@@ -54,17 +54,20 @@ setup (
     version = package_version,
     author = "huangyuyang",
     author_email = "ztxz16@foxmail.com",
-    description = "Fastllm",
-    url = "https://github.com/ztxz16/fastllm",
+    description = "WeaveInfer inference engine",
+    url = "https://github.com/moguizhizi/WeaveInfer",
     entry_points = {
         'console_scripts' : [
             'ftllm=ftllm.cli:main'
         ]
     },
-    packages = ['ftllm', 'ftllm/openai_server', 'ftllm/openai_server/protocal', 'ftllm/openai_server/tool_parsers', 'ftllm.pd'],
+    packages = ['ftllm', 'ftllm.openai_server', 'ftllm.openai_server.protocal',
+                'ftllm.openai_server.tool_parsers', 'ftllm.pd'],
     package_data = {
-        '': ['*.dll', '*.so', '*.dylib', '*.so.*', 'build_info.json',
-             'fastllm_tp_worker', 'fastllm_tp_check', 'fastllm_tp_generate', 'fastllm_moe_generate']
+        'ftllm': ['libweaveinfer_tools*.so', 'libweaveinfer_tools.dylib', 'weaveinfer_tools.dll',
+                  'libnuma.so.*', 'build_info.json', 'weaveinfer_tp_worker', 'weaveinfer_tp_check',
+                  'weaveinfer_tp_generate', 'weaveinfer_moe_generate'],
+        'ftllm.pd': ['_pd_core*.so'],
     },
     install_requires=[
         'pyreadline3',

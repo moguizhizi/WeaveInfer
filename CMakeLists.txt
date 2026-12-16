@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.5)
 
-project(fastllm LANGUAGES CXX)
+project(WeaveInfer LANGUAGES CXX)
 
 option(USE_NUMAS "use numas" ON)
 
@@ -244,15 +244,15 @@ endif()
 
 if (USE_CUDA)
     enable_language(CUDA)
-    add_library(fastllm_weight_offload STATIC src/weight_offload.cpp)
-    set_target_properties(fastllm_weight_offload PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(fastllm_weight_offload PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    add_library(weaveinfer_weight_offload STATIC src/weight_offload.cpp)
+    set_target_properties(weaveinfer_weight_offload PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(weaveinfer_weight_offload PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     if (NOT USE_ROCM)
         add_compile_definitions(FASTLLM_CUDA_WEIGHT_OFFLOAD)
         list(APPEND FASTLLM_CXX_SOURCES src/thread_weight_offload.cpp)
         set_property(SOURCE src/thread_weight_offload.cpp APPEND PROPERTY
             INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
-        list(APPEND FASTLLM_LINKED_LIBS fastllm_weight_offload)
+        list(APPEND FASTLLM_LINKED_LIBS weaveinfer_weight_offload)
     endif()
     include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fastllm_cccl.cmake")
     if (CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CUDA_FLAGS_RELEASE STREQUAL "")
@@ -476,15 +476,15 @@ if (USE_CUDA)
     option(FASTLLM_ENABLE_MACHETE_BUILD "Build Hopper Machete W4A16/W8A16 backend" ON)
     if(FASTLLM_ENABLE_MACHETE_BUILD AND FASTLLM_CUTLASS_W4A8_ENABLED)
         # 独立目标强制90a，不能仅设置无效的逐源文件CUDA_ARCHITECTURES属性。
-        add_library(fastllm_machete_kernels OBJECT
+        add_library(weaveinfer_machete_kernels OBJECT
             src/devices/cuda/linear/machete/fastllm-machete-kernel.cu)
-        set_target_properties(fastllm_machete_kernels PROPERTIES
+        set_target_properties(weaveinfer_machete_kernels PROPERTIES
             CUDA_ARCHITECTURES "90a" CUDA_STANDARD 17
             POSITION_INDEPENDENT_CODE ON)
-        target_compile_options(fastllm_machete_kernels PRIVATE
+        target_compile_options(weaveinfer_machete_kernels PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
         add_compile_definitions(FASTLLM_ENABLE_MACHETE)
-        list(APPEND FASTLLM_CUDA_SOURCES $<TARGET_OBJECTS:fastllm_machete_kernels>)
+        list(APPEND FASTLLM_CUDA_SOURCES $<TARGET_OBJECTS:weaveinfer_machete_kernels>)
         message(STATUS "Machete W4A16/W8A16: ON (sm_90a; runtime opt-in)")
     else()
         message(STATUS "Machete W4A16/W8A16: OFF")
@@ -519,7 +519,7 @@ if (USE_CUDA)
 
     # FlashInfer's DeepSeek-V4 sparse MLA decode kernel uses SM120-only
     # block-scaled FP8 MMA instructions.  Compile it as a separate fatbin so a
-    # multi-architecture FastLLM build keeps the generic sparse-attention path
+    # multi-architecture WeaveInfer build keeps the generic sparse-attention path
     # for older GPUs instead of embedding unsupported PTX in their code.
     if (FASTLLM_CUTLASS_FP8_SM120_ENABLED AND
         CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.9)
@@ -723,7 +723,7 @@ if (BUILD_PROCESS_TP)
             message(FATAL_ERROR "PD requires pybind11 headers from the existing submodule or selected Python environment")
         endif()
     endif()
-    add_library(fastllm_pd_core MODULE
+    add_library(weaveinfer_pd_core MODULE
         src/distributed/pd_bindings.cpp src/distributed/pd_metadata.cpp
         src/distributed/pd_routing.cpp src/distributed/pd_resources.cpp
         src/distributed/pd_tasks.cpp src/distributed/pd_cuda.cpp
@@ -731,119 +731,119 @@ if (BUILD_PROCESS_TP)
         src/distributed/pd_service.cpp src/distributed/pd_service_transfer.cpp
         src/distributed/pd_service_output.cpp src/distributed/pd_router.cpp
         src/distributed/pd_pairing.cpp)
-    target_include_directories(fastllm_pd_core PRIVATE ${FASTLLM_PD_PYBIND_INCLUDE})
-    target_link_libraries(fastllm_pd_core PRIVATE Python3::Module Threads::Threads)
-    target_compile_features(fastllm_pd_core PRIVATE cxx_std_17)
-    set_target_properties(fastllm_pd_core PROPERTIES PREFIX "" OUTPUT_NAME "_pd_core"
+    target_include_directories(weaveinfer_pd_core PRIVATE ${FASTLLM_PD_PYBIND_INCLUDE})
+    target_link_libraries(weaveinfer_pd_core PRIVATE Python3::Module Threads::Threads)
+    target_compile_features(weaveinfer_pd_core PRIVATE cxx_std_17)
+    set_target_properties(weaveinfer_pd_core PROPERTIES PREFIX "" OUTPUT_NAME "_pd_core"
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    install(TARGETS fastllm_pd_core LIBRARY DESTINATION ftllm/pd)
-    add_library(fastllm_process_tp STATIC src/distributed/process_group.cpp
+    install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION ftllm/pd)
+    add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
         src/distributed/qwen3_generation.cpp)
-    set_target_properties(fastllm_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(fastllm_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
-    target_link_libraries(fastllm_process_tp PUBLIC Threads::Threads)
-    add_executable(fastllm_tp_generate tools/src/tp_generate.cpp third_party/json11/json11.cpp)
-    target_include_directories(fastllm_tp_generate PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-    target_link_libraries(fastllm_tp_generate PRIVATE fastllm_process_tp)
-    add_executable(fastllm_moe_generate tools/src/moe_generate.cpp third_party/json11/json11.cpp)
-    target_include_directories(fastllm_moe_generate PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-    target_link_libraries(fastllm_moe_generate PRIVATE fastllm_process_tp)
-    add_executable(fastllm_tp_sampling_check tools/src/tp_sampling_check.cpp third_party/json11/json11.cpp)
-    target_include_directories(fastllm_tp_sampling_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-    target_link_libraries(fastllm_tp_sampling_check PRIVATE fastllm_process_tp)
+    set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)
+    add_executable(weaveinfer_tp_generate tools/src/tp_generate.cpp third_party/json11/json11.cpp)
+    target_include_directories(weaveinfer_tp_generate PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+    target_link_libraries(weaveinfer_tp_generate PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_moe_generate tools/src/moe_generate.cpp third_party/json11/json11.cpp)
+    target_include_directories(weaveinfer_moe_generate PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+    target_link_libraries(weaveinfer_moe_generate PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_tp_sampling_check tools/src/tp_sampling_check.cpp third_party/json11/json11.cpp)
+    target_include_directories(weaveinfer_tp_sampling_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+    target_link_libraries(weaveinfer_tp_sampling_check PRIVATE weaveinfer_process_tp)
 
-    add_executable(fastllm_tp_worker tools/src/tp_worker.cpp)
-    target_include_directories(fastllm_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(fastllm_tp_worker PRIVATE fastllm_process_tp)
+    add_executable(weaveinfer_tp_worker tools/src/tp_worker.cpp)
+    target_include_directories(weaveinfer_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_process_tp)
     if(USE_CUDA)
         find_library(FASTLLM_PROCESS_CUDART cudart HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
         if(NOT FASTLLM_PROCESS_CUDART)
             message(FATAL_ERROR "Process TP worker requires the CUDA runtime library (cudart)")
         endif()
-        set_target_properties(fastllm_pd_core PROPERTIES
+        set_target_properties(weaveinfer_pd_core PROPERTIES
             INSTALL_RPATH "$ORIGIN/../../nvidia/cuda_runtime/lib")
-        target_compile_definitions(fastllm_pd_core PRIVATE FASTLLM_PD_CUDA)
-        target_include_directories(fastllm_pd_core PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_link_libraries(fastllm_pd_core PRIVATE ${FASTLLM_PROCESS_CUDART})
-        target_compile_definitions(fastllm_tp_worker PRIVATE FASTLLM_PROCESS_TP_CUDA)
-        target_include_directories(fastllm_tp_worker PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_link_libraries(fastllm_tp_worker PRIVATE ${FASTLLM_PROCESS_CUDART} nccl)
-        set_target_properties(fastllm_tp_worker PROPERTIES
+        target_compile_definitions(weaveinfer_pd_core PRIVATE FASTLLM_PD_CUDA)
+        target_include_directories(weaveinfer_pd_core PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_pd_core PRIVATE ${FASTLLM_PROCESS_CUDART})
+        target_compile_definitions(weaveinfer_tp_worker PRIVATE FASTLLM_PROCESS_TP_CUDA)
+        target_include_directories(weaveinfer_tp_worker PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_tp_worker PRIVATE ${FASTLLM_PROCESS_CUDART} nccl)
+        set_target_properties(weaveinfer_tp_worker PROPERTIES
             BUILD_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib"
             INSTALL_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib")
     endif()
 
-    add_executable(fastllm_tp_check tools/src/tp_check.cpp third_party/json11/json11.cpp)
-    target_link_libraries(fastllm_tp_check PRIVATE fastllm_process_tp)
+    add_executable(weaveinfer_tp_check tools/src/tp_check.cpp third_party/json11/json11.cpp)
+    target_link_libraries(weaveinfer_tp_check PRIVATE weaveinfer_process_tp)
 
     # 独立的 rank-local 权重加载组件；不链接 CUDA，也不启用模型 process 后端。
-    add_library(fastllm_tp_weights STATIC
+    add_library(weaveinfer_tp_weights STATIC
         src/distributed/qwen3_shard_loader.cpp third_party/json11/json11.cpp)
-    set_target_properties(fastllm_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(fastllm_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
+    set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-    target_compile_features(fastllm_tp_weights PUBLIC cxx_std_17)
-    add_executable(fastllm_tp_shard_check tools/src/tp_shard_check.cpp)
-    target_link_libraries(fastllm_tp_shard_check PRIVATE fastllm_tp_weights)
+    target_compile_features(weaveinfer_tp_weights PUBLIC cxx_std_17)
+    add_executable(weaveinfer_tp_shard_check tools/src/tp_shard_check.cpp)
+    target_link_libraries(weaveinfer_tp_shard_check PRIVATE weaveinfer_tp_weights)
     if(USE_CUDA)
-        add_executable(fastllm_paged_budget_check EXCLUDE_FROM_ALL test/distributed/paged_expert_budget_check.cpp)
-        target_include_directories(fastllm_paged_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
-        target_compile_features(fastllm_paged_budget_check PRIVATE cxx_std_17)
-        add_library(fastllm_tp_device_weights STATIC src/distributed/qwen3_device_weights.cpp src/paged_expert_weights.cpp)
-        target_include_directories(fastllm_tp_device_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
+        add_executable(weaveinfer_paged_budget_check EXCLUDE_FROM_ALL test/distributed/paged_expert_budget_check.cpp)
+        target_include_directories(weaveinfer_paged_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
+        target_compile_features(weaveinfer_paged_budget_check PRIVATE cxx_std_17)
+        add_library(weaveinfer_tp_device_weights STATIC src/distributed/qwen3_device_weights.cpp src/paged_expert_weights.cpp)
+        target_include_directories(weaveinfer_tp_device_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_compile_features(fastllm_tp_device_weights PUBLIC cxx_std_17)
-        target_link_libraries(fastllm_tp_device_weights PUBLIC fastllm_weight_offload fastllm_tp_weights ${FASTLLM_PROCESS_CUDART})
+        target_compile_features(weaveinfer_tp_device_weights PUBLIC cxx_std_17)
+        target_link_libraries(weaveinfer_tp_device_weights PUBLIC weaveinfer_weight_offload weaveinfer_tp_weights ${FASTLLM_PROCESS_CUDART})
         find_library(FASTLLM_PROCESS_CUBLAS cublas HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
         find_library(FASTLLM_PROCESS_CUBLASLT cublasLt HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
         if(NOT FASTLLM_PROCESS_CUBLAS OR NOT FASTLLM_PROCESS_CUBLASLT)
             message(FATAL_ERROR "Process TP layer execution requires cuBLAS and cuBLASLt")
         endif()
-        add_executable(fastllm_weight_slot_check EXCLUDE_FROM_ALL test/distributed/weight_slot_check.cpp)
-        target_include_directories(fastllm_weight_slot_check PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-        target_link_libraries(fastllm_weight_slot_check PRIVATE fastllm_weight_offload fastllm_tp_weights
+        add_executable(weaveinfer_weight_slot_check EXCLUDE_FROM_ALL test/distributed/weight_slot_check.cpp)
+        target_include_directories(weaveinfer_weight_slot_check PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
             ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
-        add_library(fastllm_tp_layer STATIC src/distributed/qwen3_layer.cu
+        add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
-        target_include_directories(fastllm_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)
-        set_target_properties(fastllm_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-        target_link_libraries(fastllm_tp_layer PUBLIC fastllm_tp_device_weights
+        target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)
+        set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
             ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUBLASLT} nccl)
-        target_link_libraries(fastllm_tp_worker PRIVATE fastllm_tp_layer)
-        add_executable(fastllm_sm70_expert_gemm_check tools/src/sm70_expert_gemm_check.cu
+        target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_sm70_expert_gemm_check tools/src/sm70_expert_gemm_check.cu
             src/distributed/sm70_expert_gemm.cu third_party/json11/json11.cpp)
-        target_include_directories(fastllm_sm70_expert_gemm_check PRIVATE
+        target_include_directories(weaveinfer_sm70_expert_gemm_check PRIVATE
             ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${PROJECT_SOURCE_DIR}/third_party/json11)
-        set_target_properties(fastllm_sm70_expert_gemm_check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-        target_link_libraries(fastllm_sm70_expert_gemm_check PRIVATE ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
-        add_executable(fastllm_tp_model_check tools/src/tp_model_check.cpp)
-        target_include_directories(fastllm_tp_model_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_tp_model_check PRIVATE fastllm_process_tp fastllm_tp_weights)
-        add_executable(fastllm_moe_layer_check tools/src/moe_layer_check.cpp)
-        target_include_directories(fastllm_moe_layer_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_moe_layer_check PRIVATE fastllm_process_tp fastllm_tp_weights)
-        add_executable(fastllm_tp_layer_check tools/src/tp_layer_check.cpp third_party/json11/json11.cpp)
-        target_include_directories(fastllm_tp_layer_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_tp_layer_check PRIVATE fastllm_process_tp)
-        add_executable(fastllm_tp_prefill_check tools/src/tp_prefill_check.cpp third_party/json11/json11.cpp)
-        target_include_directories(fastllm_tp_prefill_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_tp_prefill_check PRIVATE fastllm_process_tp)
-        add_executable(fastllm_tp_decode_check tools/src/tp_decode_check.cpp third_party/json11/json11.cpp)
-        target_include_directories(fastllm_tp_decode_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_tp_decode_check PRIVATE fastllm_process_tp)
+        set_target_properties(weaveinfer_sm70_expert_gemm_check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+        target_link_libraries(weaveinfer_sm70_expert_gemm_check PRIVATE ${FASTLLM_PROCESS_CUBLAS} ${FASTLLM_PROCESS_CUDART})
+        add_executable(weaveinfer_tp_model_check tools/src/tp_model_check.cpp)
+        target_include_directories(weaveinfer_tp_model_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_tp_model_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
+        add_executable(weaveinfer_moe_layer_check tools/src/moe_layer_check.cpp)
+        target_include_directories(weaveinfer_moe_layer_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_moe_layer_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
+        add_executable(weaveinfer_tp_layer_check tools/src/tp_layer_check.cpp third_party/json11/json11.cpp)
+        target_include_directories(weaveinfer_tp_layer_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_tp_layer_check PRIVATE weaveinfer_process_tp)
+        add_executable(weaveinfer_tp_prefill_check tools/src/tp_prefill_check.cpp third_party/json11/json11.cpp)
+        target_include_directories(weaveinfer_tp_prefill_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_tp_prefill_check PRIVATE weaveinfer_process_tp)
+        add_executable(weaveinfer_tp_decode_check tools/src/tp_decode_check.cpp third_party/json11/json11.cpp)
+        target_include_directories(weaveinfer_tp_decode_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_tp_decode_check PRIVATE weaveinfer_process_tp)
     endif()
-    install(TARGETS fastllm_tp_worker fastllm_tp_check fastllm_tp_generate fastllm_moe_generate RUNTIME DESTINATION bin)
+    install(TARGETS weaveinfer_tp_worker weaveinfer_tp_check weaveinfer_tp_generate weaveinfer_moe_generate RUNTIME DESTINATION bin)
     # 独立打包进程后端，不要求构建旧线程后端的完整共享库。
-    add_custom_target(fastllm_process_tp_package
+    add_custom_target(weaveinfer_process_tp_package
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/tools/fastllm_pytools
             ${CMAKE_BINARY_DIR}/process-tp-python/ftllm
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_tp_generate> $<TARGET_FILE:fastllm_moe_generate>
-            $<TARGET_FILE:fastllm_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_pd_core>
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_tp_generate> $<TARGET_FILE:weaveinfer_moe_generate>
+            $<TARGET_FILE:weaveinfer_tp_worker> ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:weaveinfer_pd_core>
             ${CMAKE_BINARY_DIR}/process-tp-python/ftllm/pd/
-        DEPENDS fastllm_tp_generate fastllm_moe_generate fastllm_tp_worker fastllm_pd_core
+        DEPENDS weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_tp_worker weaveinfer_pd_core
         VERBATIM
         COMMENT "Stage the process TP Python package and native executables")
 endif()
@@ -863,73 +863,74 @@ if (PY_API)
     file(GLOB FASTLLM_CXX_HEADERS include/**/*.h)
     if (BUILD_PROCESS_TP AND USE_CUDA)
         # Python模块与进程worker共享同一份FT核心对象，缓存与CUDA实现只编译一次。
-        add_library(fastllm_process_core OBJECT ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
-        set_target_properties(fastllm_process_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
-        target_link_libraries(fastllm_process_core PUBLIC ${FASTLLM_LINKED_LIBS} pybind11::embed)
-        add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_CXX_HEADERS})
-        target_link_libraries(pyfastllm PUBLIC fastllm_process_core)
-        target_link_libraries(fastllm_tp_layer PUBLIC fastllm_process_core)
-        add_executable(fastllm_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
-        target_include_directories(fastllm_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-        target_link_libraries(fastllm_tp_paged_cache_check PRIVATE fastllm_process_core)
+        add_library(weaveinfer_process_core OBJECT ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+        set_target_properties(weaveinfer_process_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        target_link_libraries(weaveinfer_process_core PUBLIC ${FASTLLM_LINKED_LIBS} pybind11::embed)
+        add_library(weaveinfer_python MODULE src/pybinding.cpp ${FASTLLM_CXX_HEADERS})
+        target_link_libraries(weaveinfer_python PUBLIC weaveinfer_process_core)
+        target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_process_core)
+        add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
+        target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+        target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer_process_core)
     else()
-        add_library(pyfastllm MODULE src/pybinding.cpp ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
+        add_library(weaveinfer_python MODULE src/pybinding.cpp ${FASTLLM_CXX_SOURCES} ${FASTLLM_CXX_HEADERS} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES})
     endif()
-    target_link_libraries(pyfastllm PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
-    pybind11_extension(pyfastllm)
+    target_link_libraries(weaveinfer_python PUBLIC pybind11::module ${FASTLLM_LINKED_LIBS})
+    pybind11_extension(weaveinfer_python)
+    set_target_properties(weaveinfer_python PROPERTIES OUTPUT_NAME pyfastllm)
 else()
-add_library(fastllm OBJECT
+add_library(weaveinfer OBJECT
             ${FASTLLM_CXX_SOURCES}
             ${FASTLLM_CUDA_SOURCES}
             ${FASTLLM_TFACC_SOURCES}
             ${FASTLLM_TOPS_SOURCES}
             )
-target_link_libraries(fastllm PUBLIC ${FASTLLM_LINKED_LIBS})
+target_link_libraries(weaveinfer PUBLIC ${FASTLLM_LINKED_LIBS})
 if (BUILD_PROCESS_TP AND USE_CUDA)
-    target_link_libraries(fastllm_tp_layer PUBLIC fastllm)
-    add_executable(fastllm_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
-    target_include_directories(fastllm_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
-    target_link_libraries(fastllm_tp_paged_cache_check PRIVATE fastllm)
+    target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer)
+    add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
+    target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
+    target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer)
 endif()
 
 add_executable(main main.cpp)
-target_link_libraries(main fastllm)
+target_link_libraries(main weaveinfer)
 
 add_executable(quant tools/src/quant.cpp)
-target_link_libraries(quant fastllm)
+target_link_libraries(quant weaveinfer)
 
 if (UNIT_TEST)
     add_executable(optest test/ops/cppOps.cpp)
-    target_link_libraries(optest fastllm)
+    target_link_libraries(optest weaveinfer)
     set_target_properties(optest PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}
     )
 
     add_executable(testTokenizer test/ops/tokenizerTest.cpp)
-    target_link_libraries(testTokenizer fastllm)
+    target_link_libraries(testTokenizer weaveinfer)
 
     add_executable(regressionOps test/ops/regressionOps.cpp)
-    target_link_libraries(regressionOps fastllm)
+    target_link_libraries(regressionOps weaveinfer)
     if (USE_CUDA AND NOT USE_ROCM)
         target_include_directories(regressionOps PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     endif()
 
     if (USE_CUDA AND NOT USE_ROCM)
         add_executable(macheteLinearTest test/ops/macheteLinearTest.cpp)
-        target_link_libraries(macheteLinearTest fastllm)
+        target_link_libraries(macheteLinearTest weaveinfer)
         target_include_directories(macheteLinearTest PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         add_executable(cudaGraphPoolMissRegression test/ops/cudaGraphPoolMissRegression.cpp)
-        target_link_libraries(cudaGraphPoolMissRegression fastllm)
+        target_link_libraries(cudaGraphPoolMissRegression weaveinfer)
         target_include_directories(cudaGraphPoolMissRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 
         add_executable(customAllReduceRegression test/ops/customAllReduceRegression.cpp)
-        target_link_libraries(customAllReduceRegression fastllm)
+        target_link_libraries(customAllReduceRegression weaveinfer)
         target_include_directories(customAllReduceRegression PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     endif()
 endif()
 
 add_executable(webui example/webui/webui.cpp)
-target_link_libraries(webui fastllm)
+target_link_libraries(webui weaveinfer)
 add_custom_command(
         TARGET webui
         POST_BUILD
@@ -938,29 +939,22 @@ add_custom_command(
 )
 
 add_executable(benchmark example/benchmark/benchmark.cpp)
-target_link_libraries(benchmark fastllm)
+target_link_libraries(benchmark weaveinfer)
 
 add_executable(apiserver example/apiserver/apiserver.cpp)
-target_link_libraries(apiserver fastllm)
+target_link_libraries(apiserver weaveinfer)
 
 if (BUILD_CLI)
-    add_executable(FastllmStudio_cli example/FastllmStudio/cli/cli.cpp example/FastllmStudio/cli/ui.cpp)
-    target_link_libraries(FastllmStudio_cli fastllm)
+    if (NOT EXISTS "${PROJECT_SOURCE_DIR}/example/FastllmStudio/cli/cli.cpp" OR
+        NOT EXISTS "${PROJECT_SOURCE_DIR}/example/FastllmStudio/cli/ui.cpp")
+        message(FATAL_ERROR "BUILD_CLI requires the optional Studio C++ sources in example/FastllmStudio/cli. Use -DBUILD_CLI=OFF for the standard build.")
+    endif()
+    add_executable(WeaveInferStudio_cli example/FastllmStudio/cli/cli.cpp example/FastllmStudio/cli/ui.cpp)
+    target_link_libraries(WeaveInferStudio_cli weaveinfer)
 endif()
 
-add_library(fastllm_tools SHARED ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES} tools/src/pytools.cpp)
-target_link_libraries(fastllm_tools PUBLIC ${FASTLLM_LINKED_LIBS})
-
-if (BUILD_PROCESS_TP)
-    add_dependencies(fastllm_tools fastllm_tp_worker fastllm_tp_check fastllm_tp_generate fastllm_moe_generate fastllm_pd_core)
-    add_custom_command(TARGET fastllm_tools POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tools/ftllm
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_tp_worker> ${CMAKE_BINARY_DIR}/tools/ftllm/
-        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tools/ftllm/pd
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_pd_core> ${CMAKE_BINARY_DIR}/tools/ftllm/pd/
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_tp_check> ${CMAKE_BINARY_DIR}/tools/ftllm/
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:fastllm_tp_generate> $<TARGET_FILE:fastllm_moe_generate> ${CMAKE_BINARY_DIR}/tools/ftllm/)
-endif()
+add_library(weaveinfer_tools SHARED ${FASTLLM_CXX_SOURCES} ${FASTLLM_CUDA_SOURCES} ${FASTLLM_TFACC_SOURCES} ${FASTLLM_TOPS_SOURCES} tools/src/pytools.cpp)
+target_link_libraries(weaveinfer_tools PUBLIC ${FASTLLM_LINKED_LIBS})
 
 set(BUILD_INFO_USE_CUDA "false")
 set(BUILD_INFO_USE_ROCM "false")
@@ -986,33 +980,42 @@ endif()
 if (USE_IVCOREX)
     set(BUILD_INFO_USE_IVCOREX "true")
 endif()
-file(WRITE ${CMAKE_BINARY_DIR}/build_info.json
+file(WRITE "${CMAKE_BINARY_DIR}/build_info.json"
 "{\n  \"USE_CUDA\": ${BUILD_INFO_USE_CUDA},\n  \"USE_ROCM\": ${BUILD_INFO_USE_ROCM},\n  \"USE_NUMAS\": ${BUILD_INFO_USE_NUMAS},\n  \"USE_TFACC\": ${BUILD_INFO_USE_TFACC},\n  \"USE_TOPS\": ${BUILD_INFO_USE_TOPS},\n  \"USE_IVCOREX\": ${BUILD_INFO_USE_IVCOREX}\n}\n")
 
-if (${CMAKE_HOST_WIN32})
-    add_custom_command(
-            TARGET fastllm_tools
-            POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory tools
-            COMMAND ${CMAKE_COMMAND} -E make_directory tools/ftllm
-            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools ${CMAKE_BINARY_DIR}/tools/ftllm/.
-            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts ${CMAKE_BINARY_DIR}/tools/.
-            COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/$(Configuration)/fastllm_tools.dll ${CMAKE_BINARY_DIR}/tools/ftllm/.
-            COMMAND ${CMAKE_COMMAND} -E remove ${CMAKE_BINARY_DIR}/$(Configuration)/fastllm_tools.dll
-            COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/build_info.json ${CMAKE_BINARY_DIR}/tools/ftllm/.
-    )
-else()
-    add_custom_command(
-            TARGET fastllm_tools
-            POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E make_directory tools
-            COMMAND ${CMAKE_COMMAND} -E make_directory tools/ftllm
-            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools ${CMAKE_BINARY_DIR}/tools/ftllm/.
-            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts ${CMAKE_BINARY_DIR}/tools/.
-            COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/libfastllm_tools.* ${CMAKE_BINARY_DIR}/tools/ftllm/.
-            COMMAND ${CMAKE_COMMAND} -E remove ${CMAKE_BINARY_DIR}/libfastllm_tools.*
-            COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_BINARY_DIR}/build_info.json ${CMAKE_BINARY_DIR}/tools/ftllm/.
-    )
+# 直接把共享库写到加载器所在目录，多配置生成器也不追加 Debug/Release 子目录。
+set(WEAVEINFER_PACKAGE_DIR "${CMAKE_BINARY_DIR}/tools/ftllm")
+set_target_properties(weaveinfer_tools PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>"
+    RUNTIME_OUTPUT_DIRECTORY "${WEAVEINFER_PACKAGE_DIR}/$<0:>")
+if (WIN32)
+    set_target_properties(weaveinfer_tools PROPERTIES PREFIX "")
 endif()
+
+# Python 脚本或进程程序单独更新时也刷新安装目录，不依赖共享库重新链接。
+if (USE_ROCM)
+    set(WEAVEINFER_SETUP_SCRIPT setup_rocm.py)
+else()
+    set(WEAVEINFER_SETUP_SCRIPT setup.py)
+endif()
+add_custom_target(weaveinfer_stage_python
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${WEAVEINFER_PACKAGE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/fastllm_pytools" "${WEAVEINFER_PACKAGE_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts" "${CMAKE_BINARY_DIR}/tools"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/tools/scripts/${WEAVEINFER_SETUP_SCRIPT}" "${CMAKE_BINARY_DIR}/tools/setup.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_BINARY_DIR}/build_info.json" "${WEAVEINFER_PACKAGE_DIR}/"
+    VERBATIM)
+if (BUILD_PROCESS_TP)
+    add_dependencies(weaveinfer_stage_python weaveinfer_tp_worker weaveinfer_tp_check
+        weaveinfer_tp_generate weaveinfer_moe_generate weaveinfer_pd_core)
+    add_custom_command(TARGET weaveinfer_stage_python POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:weaveinfer_tp_worker>" "$<TARGET_FILE:weaveinfer_tp_check>"
+            "$<TARGET_FILE:weaveinfer_tp_generate>" "$<TARGET_FILE:weaveinfer_moe_generate>"
+            "${WEAVEINFER_PACKAGE_DIR}/"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:weaveinfer_pd_core>" "${WEAVEINFER_PACKAGE_DIR}/pd/"
+        VERBATIM)
+endif()
+add_dependencies(weaveinfer_tools weaveinfer_stage_python)
 
 endif()

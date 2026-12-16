@@ -35,7 +35,7 @@ def _load_native():
         path = next((p for p in paths if p.is_file()), None)
         if path is None:
             raise RuntimeError(
-                "PD requires the C++ _pd_core module. Build target fastllm_pd_core on the server "
+                "PD requires the C++ _pd_core module. Build target weaveinfer_pd_core on the server "
                 "or set FT_PD_CORE_LIBRARY; Python core fallback is disabled."
             ) from error
         spec = importlib.util.spec_from_file_location(__package__ + "._pd_core", path)
@@ -47,7 +47,7 @@ def _load_native():
             sys.modules.pop(spec.name, None)
             raise
     if candidate.abi_version != 1:
-        raise RuntimeError("incompatible native PD ABI; rebuild fastllm_pd_core")
+        raise RuntimeError("incompatible native PD ABI; rebuild weaveinfer_pd_core")
     candidate.configure(__package__)
     _module = candidate
     return candidate

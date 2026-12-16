@@ -145,9 +145,9 @@ class ChatService:
                 not math.isfinite(request_timeout) or request_timeout <= 0):
             raise ValueError("queue_size and request_timeout must be positive")
         if session.ready.get("cancellation") not in ("request_id_datagram", "round_boundary"):
-            raise ValueError("native cancellation support required; rebuild fastllm_tp_generate")
+            raise ValueError("native cancellation support required; rebuild weaveinfer_tp_generate")
         if session.ready.get("token_events") is not True:
-            raise ValueError("native token events required; rebuild fastllm_tp_generate")
+            raise ValueError("native token events required; rebuild weaveinfer_tp_generate")
         self.session, self.tokenizer = session, tokenizer
         self.model, self.model_name, self.output = Path(model), model_name, Path(output)
         self.queue_size, self.request_timeout = queue_size, request_timeout
@@ -687,8 +687,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--model-name", default="qwen3")
-    parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/fastllm_tp_generate")
-    parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/fastllm_tp_worker")
+    parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
+    parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
     parser.add_argument("--devices", default="0,1")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)

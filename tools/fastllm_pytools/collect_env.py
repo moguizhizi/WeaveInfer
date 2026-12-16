@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Collect FastLLM, PyTorch, CUDA, and host environment information.
+"""Collect WeaveInfer, PyTorch, CUDA, and host environment information.
 
 Adapted from vLLM's ``vllm/collect_env.py``.  Keep this module importable even
 when optional runtime dependencies or accelerator tools are unavailable so it
@@ -39,6 +39,7 @@ ENV_PREFIXES = (
     "NUMA",
 )
 PACKAGE_PATTERNS = (
+    "weaveinfer",
     "ftllm",
     "fastllm",
     "torch",
@@ -81,7 +82,7 @@ def command_output(command: str | list[str], fallback: str = "Could not collect"
 
 
 def package_version() -> str:
-    for name in ("ftllm", "ftllm-nightly", "ftllm-rocm"):
+    for name in ("weaveinfer", "weaveinfer-nightly", "weaveinfer-rocm"):
         try:
             return f"{name} {importlib.metadata.version(name)}"
         except importlib.metadata.PackageNotFoundError:
@@ -130,7 +131,7 @@ def build_info() -> str:
     repo_root = Path(__file__).resolve().parents[2]
     candidates.extend(
         (
-            repo_root / "build-fastllm" / "build_info.json",
+            repo_root / "build-weaveinfer" / "build_info.json",
             repo_root / "tools" / "fastllm_pytools" / "build_info.json",
         )
     )
@@ -186,13 +187,13 @@ def fastllm_info() -> str:
     revision, status = git_info()
     return """\
 ==============================
-        FastLLM Info
+        WeaveInfer Info
 ==============================
-FastLLM package               : {version}
-FastLLM package location      : {location}
-FastLLM git revision          : {revision}
-FastLLM git status            : {status}
-FastLLM build flags           : {build}
+WeaveInfer package            : {version}
+WeaveInfer package location   : {location}
+WeaveInfer git revision       : {revision}
+WeaveInfer git status         : {status}
+WeaveInfer build flags        : {build}
 Python executable             : {python}
 Platform                      : {platform}
 GCC version                   : {gcc}

@@ -185,8 +185,8 @@ class ProcessTPModel:
         if self.config.get('model_type') not in expected_types or self.config.get('quantization_config'):
             raise ValueError('process backend requires unquantized Qwen2 MoE' if moe else
                              'process TP requires unquantized Qwen3 or Qwen2 MoE')
-        binary = native_binary(getattr(args, 'tp_binary', ''), 'fastllm_moe_generate' if moe else 'fastllm_tp_generate')
-        worker = native_binary(getattr(args, 'tp_worker', ''), 'fastllm_tp_worker')
+        binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
+        worker = native_binary(getattr(args, 'tp_worker', ''), 'weaveinfer_tp_worker')
         os.environ.setdefault('USE_TORCH', '0')
         from transformers import AutoTokenizer
         self.hf_tokenizer = AutoTokenizer.from_pretrained(str(self.model_path), local_files_only=True,

@@ -628,7 +628,7 @@ int main(int argc, char **argv) {
                     // 单次短写避免多 worker 日志交错；不依赖可能被主线程占用的 iostream 锁。
                     char message[256];
                     int length = snprintf(message, sizeof(message),
-                        "fastllm_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
+                        "weaveinfer_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
                         "observed_parent=%d poll_revents=0x%x\n", rank, int(getpid()), int(parentPid),
                         int(observedParent), static_cast<unsigned>(item.revents));
                     if (length > 0) {
@@ -839,7 +839,7 @@ int main(int argc, char **argv) {
         }
     } catch (const std::exception &e) {
         // 先保存本地原因；协调器收到错误帧后可能立即终止其余 worker。
-        std::string diagnostic = "fastllm_tp_worker: rank=" + std::to_string(rank) +
+        std::string diagnostic = "weaveinfer_tp_worker: rank=" + std::to_string(rank) +
             " pid=" + std::to_string(getpid()) + " sequence=" + std::to_string(sequence) +
             " phase=" + phase + " command=" + std::to_string(command) + ": " + e.what() + "\n";
         (void)write(STDERR_FILENO, diagnostic.data(), diagnostic.size());

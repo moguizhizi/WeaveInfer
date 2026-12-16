@@ -1,22 +1,8 @@
-#!/bin/bash
-folder="build-fastllm"
+#!/usr/bin/env bash
+set -euo pipefail
 
-# 创建工作文件夹
-if [ ! -d "$folder" ]; then
-    mkdir "$folder"
-fi
-
-cd $folder
-cmake .. "$@"
-make -j16
-
-#编译失败停止执行
-if [ $? != 0 ]; then
-    exit -1
-fi
-
-cd tools
-pip install .[all]
-#python3 setup.py sdist build
-#python3 setup.py bdist_wheel
-#python3 setup.py install --all
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+build_dir="$root/build-weaveinfer"
+cmake -S "$root" -B "$build_dir" "$@"
+cmake --build "$build_dir" --parallel 16
+python3 -m pip install "$build_dir/tools[all]"

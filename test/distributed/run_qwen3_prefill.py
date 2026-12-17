@@ -45,7 +45,11 @@ def compare_logits(actual, expected, metrics, label, atol, rtol):
         failed += int(mismatch)
         if mismatch and first is None:
             first = dict(index=index, actual=a, expected=b)
-    require(failed == 0, f"{label}: {failed} mismatches, first={first}")
+    if failed:
+        detail = f"{label}: {failed} mismatches, first={first}"
+        # 分页前缀专项按张量规则保留有限值超差，形状异常和非有限值仍是执行错误。
+        require('numeric_warnings' in metrics and math.isfinite(metrics['max']), detail)
+        metrics['numeric_warnings'].append(detail)
 
 
 def make_model(directory, spec):

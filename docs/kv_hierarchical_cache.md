@@ -2,7 +2,7 @@
 
 **第一阶段规划 GPU 显存（L1）↔ 本机 CPU 内存（L2）两级缓存。** 设计借鉴 SGLang 和 vLLM。GPU 淘汰前缀后，后续请求可以从 CPU 回载仍然有效的 KV，减少重复 Prefill 计算。
 
-**分层缓存仍处于设计阶段。** 第 1 节中的 `--page_size` 已有，其余参数尚未接入。第 5 节另列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../project/TODO.md#推理服务可观测性与性能监控)。
+**分层缓存仍处于设计阶段。** 第 1 节中的 `--page_size` 和按页设置快照间隔的参数已有，其余参数尚未接入。第 5 节另列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../project/TODO.md#推理服务可观测性与性能监控)。
 
 <a id="cli"></a>
 
@@ -13,8 +13,10 @@
 | [KV-03](../project/TODO.md#kv-03) | `--enable-hierarchical-cache` | `false` | 分层缓存总开关，别名 `--enable-hicache` |
 | [KV-04](../project/TODO.md#kv-04) | [`--hicache-host-memory-fraction`](#capacity) | `0.8` | 自动分配时，先预留 10 GiB，再按剩余可用内存的比例限制本机合计预算，范围为 `(0, 1]` |
 | [KV-08](../project/TODO.md#kv-08) | [`--hicache-host-memory-mode`](#host-memory-mode) | `cache` | 第一阶段仅支持在 CPU 保留可复用副本 |
-| [KV-10](../project/TODO.md#kv-10) | [`--hicache-write-scope`](#write-scope) | `prompt` | 选择允许卸载的 KV 页，可选 `prompt`、`all` |
-| [KV-05](../project/TODO.md#kv-05) | [`--hicache-write-policy`](#write-policy) | `write_through` | 决定何时将 GPU 上的 KV 写入 CPU |
+| [KV-14](../project/TODO.md#kv-14) | [`--prefix-cache-snapshot-interval-tokens`](#snapshot-interval) | 省略时沿用页数配置 | 每处理多少个 Token 生成一次线性注意力状态快照 |
+| 已有 | [`--prefix-cache-snapshot-interval-pages`](#snapshot-interval) | Qwen3.5 CUDA 默认 16 页 | 按页设置间隔，与 Token 参数互斥 |
+| [KV-10](../project/TODO.md#kv-10) | [`--hicache-write-scope`](#write-scope) | `prompt` | 选择允许卸载的 KV 页和快照，可选 `prompt`、`all` |
+| [KV-05](../project/TODO.md#kv-05) | [`--hicache-write-policy`](#write-policy) | `write_through` | 决定符合范围的 KV 页和快照何时进入卸载队列 |
 | [KV-12](../project/TODO.md#kv-12) | [`--hicache-eviction-policy`](#eviction-policy) | `lru` | CPU 空间不足时选择淘汰对象，可选 `lru`、`arc` |
 | [KV-07](../project/TODO.md#kv-07) | [`--hicache-io-backend`](#io-backend) | `auto` | 选择 GPU ↔ CPU 搬运方式，可选 `auto`、`direct`、`kernel` |
 | [KV-11](../project/TODO.md#kv-11) | [`--hicache-mem-layout`](#mem-layout) | `layer_first` | CPU 缓存布局，第一阶段仅支持按层组织、层内分页 |
@@ -23,11 +25,23 @@
 
 分层缓存和指标采集是两个独立开关，默认都关闭，使用时无需附加参数值。省略分层缓存总开关时，保留现有 KV 缓存行为。单独指定 `--hicache-*` 子参数不会开启分层缓存。
 
+<a id="snapshot-interval"></a>
+
+### 线性注意力快照间隔（已确认设计）
+
+**快照生成和卸载独立控制。** 快照间隔决定在哪些位置保留状态，[写入范围](#write-scope)筛选允许卸载的对象，[写入策略](#write-policy)决定何时入队。框架[自动合并任务](#batch-transfer)，由[传输后端](#io-backend)执行拷贝。单独指定间隔不会启用前缀缓存或分层缓存。
+
+- 显式指定 `--prefix-cache-snapshot-interval-tokens N` 时，`N` 为正整数。按请求中已计算的前缀长度，在 `N`、`2N`、`3N` 等位置保存各线性层的状态。Prefill 分块、切换到 Decode 或从前缀恢复时不重新计数。跨过多个边界时须在对应位置取到真实状态，不能用末尾状态补写。
+- 混合模型需要与普通 KV 页共同恢复，`N` 必须是实际页长的整数倍，否则启动报错。纯线性模型无需对齐普通 KV 页。普通 KV 页大小和满页规则保持不变。
+- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [util.py:542](../tools/weaveinfer/util.py#L542)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7033](../src/models/qwen3_5.cpp#L7033)。
+
+例如 `N=256`，Prompt 600 个 Token，之后再计算 200 个 Decode Token。生成快照的位置为 256、512、768。`prompt` 只允许前两份进入卸载策略判断，`all` 允许三份。切换范围不改变快照生成位置。
+
 <a id="write-scope"></a>
 
 ## 2. 卸载范围
 
-[`--hicache-write-scope`](../project/TODO.md#kv-10) 决定哪些 KV 页可以写入 CPU，[`--hicache-write-policy`](#write-policy) 决定何时写入。三种写入策略都遵守范围限制。
+[`--hicache-write-scope`](../project/TODO.md#kv-10) 决定哪些 KV 页和快照可以写入 CPU。快照按对应的前缀长度判断，`prompt` 只允许长度不超过本轮输入长度的快照，`all` 也允许 Decode 快照。三种写入策略都遵守范围限制。
 
 | FT 参数值 | 对应 vLLM 的 `offload_prompt_only` | 可写入 CPU 的完整 KV 页 |
 | --- | --- | --- |
@@ -48,6 +62,10 @@
 | `write_through_selective`（选择性直写） | 建议同一前缀首次缓存计 1，另一个请求复用时计 2，达到 2 再提交备份 | 减少一次性写入。若第二次使用前 GPU 已淘汰该前缀，CPU 也没有副本 |
 | `write_back`（写回） | GPU 选中要淘汰的 KV 且 CPU 尚无有效副本时才提交备份 | 留在 GPU 的 KV 不必提前传输，回收显存时可能需要等拷贝完成 |
 
+**状态快照也按上表判断入队时机。** 现有 Qwen3.5 在复制快照时转到 CPU，见 [qwen3_5.cpp:3750](../src/models/qwen3_5.cpp#L3750)。新分层路径先在 GPU 保留独立快照，包含恢复所需的递归状态和卷积历史（如有）。直写在首次符合条件时入队，选择性直写在复用达标时入队，写回在快照被选中淘汰时入队。
+
+等待期间要计入 GPU 占用，不能引用下一步会覆盖的运行状态。旧路径和新队列不得重复备份同一份快照。混合模型只能从普通 KV 和各层快照都能恢复的同一前缀继续计算。
+
 <details>
 <summary>同一个前缀在三种策略下的表现</summary>
 
@@ -63,6 +81,33 @@
 如果跳过请求 2，选择性直写会在 GPU 淘汰时直接丢弃该前缀，下一次使用需要重算。写回仍会尝试备份，即使前缀只用过一次。
 
 </details>
+
+<a id="hybrid-offload"></a>
+
+### Hybrid Attention 卸载流程（GPU → CPU）
+
+混合模型按实际层类型生成卸载任务。Full 和 SWA 都按完整 KV 页卸载，SWA 沿用模型已有的滑动窗口逻辑确定所需页。Linear 按[快照间隔](#snapshot-interval)保存状态。
+
+```mermaid
+flowchart TD
+    Hybrid["Hybrid Attention"] --> Full["Full Attention"]
+    Hybrid --> SWA["SWA"]
+    Hybrid --> Linear["Linear Attention"]
+
+    Full --> Pages["完整 KV Page"]
+    SWA --> Window["窗口所需 KV Page"]
+    Linear --> Snapshot["状态快照"]
+
+    Pages --> Policy["统一卸载范围及策略判断"]
+    Window --> Policy
+    Snapshot --> Policy
+
+    Policy --> Queue["统一卸载队列"]
+    Queue --> Batch["自动合批传输"]
+    Batch --> CPU["CPU Cache"]
+```
+
+各页和快照独立判断[卸载范围](#write-scope)和[写入时机](#write-policy)，符合条件就进入同一 Rank 的卸载队列，无需等待其他分支。每轮 Forward 后，框架[自动合批](#batch-transfer)，由 [DMA 或 Kernel](#io-backend) 异步传输。每个对象的全部拷贝完成并成功后，其 CPU 副本才可用。
 
 <a id="io-backend"></a>
 
@@ -84,11 +129,11 @@
 | --- | --- |
 | CPU 容量 | 自动分配，同一实例在本机只扣除一次 10 GiB 系统预留，所有本地 Rank 共用预算上限 |
 | 缓存模式与布局 | 仅支持 `cache` 和 `layer_first`，DMA 与 Kernel 共用布局 |
-| 卸载粒度 | 沿用 GPU Page，只卸载完整页，未满页暂不卸载 |
-| 批量传输 | 内部将多个符合条件的页组成一批提交。各页仍独立管理，允许分多次拷贝 |
-| 重复写入 | CPU 已有有效副本或同一页正在备份时，跳过重复写入 |
+| 卸载粒度 | 普通 KV 按完整 GPU Page 卸载，线性注意力按完整快照卸载 |
+| 批量传输 | [自动合并兼容的卸载任务](#batch-transfer)，各页和快照独立管理 |
+| 重复写入 | CPU 已有有效副本或相同对象已排队、正在传输时，跳过重复写入 |
 | 前缀查找 | 先复用 GPU 命中的前缀，再查 CPU 上连续匹配的后续页，剩余部分重新计算 |
-| 传输保护 | 拷贝完成前，源页和目标页不得被回收或覆盖。目标页在拷贝成功后才能用于命中或计算 |
+| 传输保护 | 从入队起保护源页或快照，分配后保护目标空间。所有相关拷贝成功后才能发布该对象，失败或取消时等在途访问结束再释放 |
 | CPU 淘汰 | CPU 空间不足时按 `lru` 或 `arc` 选择可淘汰的副本，GPU 仍沿用原有策略 |
 
 <a id="eviction-policy"></a>
@@ -137,6 +182,18 @@
 `--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:539](../tools/weaveinfer/util.py#L539)，默认值处理见 [util.py:309–317](../tools/weaveinfer/util.py#L309-L317)、[util.py:1093–1095](../tools/weaveinfer/util.py#L1093-L1095) 和 [fastllm.cpp:308](../src/fastllm.cpp#L308)。
 
 例如指定 `--page_size 128`，300 个 Prompt Token 占两页完整 KV 和一页 44 个 Token 的尾页。若前两页都满足写入条件，可以一起提交，尾页暂留 GPU。第一阶段不新增卸载块大小或每批页数参数。
+
+<a id="batch-transfer"></a>
+
+#### 自动合并卸载任务（已确认设计）
+
+**第一阶段由框架自动合批，不增加命令行参数。** 一个调度周期通常对应一个 Batch 的一次前向计算（Forward）。每轮 Forward 后，更新 KV 页和快照，再由各 Rank 将本轮已就绪的卸载任务异步提交。
+
+- 按设备、传输方向和后端合并兼容任务，允许跨请求。源和目标地址都连续且布局兼容时可合成一次拷贝，离散区段可以同批分段搬运。
+- 队列为空时跳过，只有一项也在本轮提交，不跨轮等待凑批。达到内部批量上限或回收显存前可提前提交。
+- 提交后继续调度。每个对象的拷贝成功完成后，才能使用对应的 CPU 副本。
+
+例如同一步两个请求各有一份快照，同时有 4 个 KV 页待卸载。条件兼容时可一次提交 6 个对象，各自保留前缀标识和完成状态。合批可以减少提交次数，传输字节总量不变。增大间隔能减少周期快照数量，但可恢复的位置也会减少。
 
 <a id="mem-layout"></a>
 
@@ -248,10 +305,11 @@ weaveinfer server /path/to/model \
     --hicache-eviction-policy lru \
     --hicache-io-backend auto \
     --hicache-mem-layout layer_first \
+    --prefix-cache-snapshot-interval-tokens 256 \
     --page_size 128
 ```
 
-本例显式设置每页 128 个 Token，并开启指标采集。只需分层缓存时，省略 `--enable-metrics` 这一行。
+本例为混合模型设置每页 128 个 Token，每 256 个 Token 生成一次快照，并开启指标采集。只需分层缓存时，省略 `--enable-metrics` 这一行。
 
 <details>
 <summary>设计依据与参考实现</summary>

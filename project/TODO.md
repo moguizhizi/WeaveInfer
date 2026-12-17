@@ -735,7 +735,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-01](#kv-01) | PD / 非 PD 共用淘汰、抢占与重算 | 部分实现（PD已接入；公共分页LRU已修复） | 公共页池CPU回归KV-01A及P侧压力LRU模型S11-06已通过；其余跨路径待验 | 部分验收 | 公共页管理器由C++实现LRU和引用保护，Python仅编排/报告；S11-06修复后PASS/exact，原FAIL保留；07输出FAIL，不扩大为完整抢占恢复或非PD模型验收 |
 | [KV-01A](#kv-01a) | 公共分页管理器CPU回归（原5项＋3项LRU） | 已实现（正式C++页管理器；Python编排/报告） | 已通过（2026-11-30用户回传132543Z页池退出码0、8/8 PASS；非代理运行） | 验收成功 | 覆盖完整页/内容、位置隔离、多池前缀、活动清理、淘汰及LRU冷尾页/复用观测/受保护后代；不替代GPU、S11-06～08或完整跨路径验收 |
 | [KV-02](#kv-02) | Attention DP/EP 复用普通进程 TP 的分页 Attention | 已接入 | 2026-12-17 用户回传 C.66392519 专项 45/45 PASS，退出码 0 | 验收成功 | EP 1/2/4 的 Prefill、Decode 分页路径已核对。普通 TP 回归见 KV-02J，真实模型生成见 KV-02A |
-| [KV-02A](#kv-02a) | Attention DP/EP 分页 KV 生成准确性 | 已适配 | 待 GPU 生成 | 未验收 | 正式入口直接对照 Hugging Face Eager，逐请求记录接受等级 |
+| [KV-02A](#kv-02a) | Attention DP/EP 分页 KV 生成准确性 | 已适配 | 2026-12-17 用户回传四卡实模 38/38 PASS，退出码 0 | 验收成功 | 34 次生成与 HF Eager 逐 Token 一致，4 项执行检查通过，限本轮 4 条输入 |
+| [KV-02A1](#kv-02a1) | C.66392519 的 Qwen1.5-MoE-A2.7B-Chat 模型文件 | 已下载 | 2026-12-17 用户回传 MOE MODEL PASS 15/15，退出码 0 | 验收成功 | 8 个权重分片和 7 个配置、分词器及索引文件，分片集合一致 |
+| [KV-02A2](#kv-02a2) | 四卡 Hugging Face Eager 独立生成参考 | 已有入口 | 2026-12-17 用户回传 KV-02A 完整对照通过，退出码 0 | 验收成功 | 4 条 FP16 参考生成和四卡放置为对照前置检查，不重复计入 38 项 |
 | [KV-02B](#kv-02b) | 分页迁移的 Python 入口与协议模拟回归 | 已实现 | 本地 8 组 95/95 PASS | 验收成功 | 2026-12-17 代理运行，限 Python 模拟和报告逻辑 |
 | [KV-02C](#kv-02c) | 进程后端服务器构建 | 已构建 | 2026-12-17 用户回传 C.66392519 增量构建 BUILD PASS，退出码 0 | 验收成功 | 原目录保留 SM70 产物，GPU 分页路径及生成另验 |
 | [KV-02C1](#kv-02c1) | C.66392519 四卡 V100 拓扑与 P2P 能力 | 已采集 | 2026-12-17 用户回传 12 个有向组合读、写均 OK | 验收成功 | 仅覆盖设备与拓扑快照，实际传输另验 |
@@ -749,13 +751,23 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-02G](#kv-02g) | 副本轮转与前缀路由 | 已适配 | 2026-12-17 用户回传专项通过 | 验收成功 | 轮转覆盖全部副本，分叉请求回到持有整页的副本 |
 | [KV-02G1](#kv-02g1) | 分页后的负载评分路由 | 已适配 | 待多卡验证 | 未验收 | 验证负载同分轮转和不同页池压力下的选择 |
 | [KV-02H](#kv-02h) | PD 在途页引用 | 已接入 | 2026-12-17 用户回传 PD 持有用例 PASS | 验收成功 | 结束请求后仍保护 8 个 K/V 页区间，重复解锁后无残留。跨设备传输另验 |
-| [KV-02I](#kv-02i) | PD 跨设备 KV 传输 | 已接入 | 待 GPU 传输验证 | 未验收 | 普通 TP 和 Attention DP/EP 双向传输及 EP 间传输，核对实际内容 |
-| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 普通 TP2 前缀复验 26/26 PASS | 部分验收 | 继续验证 TP4 和普通 MoE TP |
+| [KV-02I](#kv-02i) | PD 跨设备 KV 传输 | 已接入 | 2026-12-17 用户回传 IPC 24/24、真实模型 P→D 6/6、D→P 复测 3/3 PASS，三轮退出码均为 0 | 验收成功 | 合计 33 项，包含不同页长、非满尾页、历史补算及页池回收。生成准确性见 KV-02I4 |
+| [KV-02I1](#kv-02i1) | C.66392519 跨进程 CUDA IPC 传输基础检查 | 已有入口 | 2026-12-17 用户回传 PD IPC PASS 24/24，退出码 0 | 验收成功 | 合成数据传输 12 项、拒绝 8 项、取消 4 项。真实模型分页交接另验 |
+| [KV-02I2](#kv-02i2) | 真实 MoE 的 P→D 分页 KV 跨设备内容核对 | 已有原生入口 | 2026-12-17 用户回传 PD KV BYTES PASS 6/6，退出码 0 | 验收成功 | TP2→EP2、EP2→TP2、EP2 副本间分别 pull、push，每项 25362432 字节完全一致 |
+| [KV-02I3](#kv-02i3) | 真实 MoE 的 D→P 历史 KV 回传 | 已修正测试断言 | 2026-12-17 用户回传 PD HISTORY PASS 3/3，退出码 0 | 验收成功 | 三组均完成历史关闭，D 剩余导出为 0，P 补算保留原前缀，双方页池均已回收 |
+| [KV-02I3A](#kv-02i3a) | D→P 回传后、P 续算前的 129 Token KV 内容 | 已执行逐字节核对 | 2026-12-17 用户回传首轮与复测均通过三组字节检查 | 验收成功 | 每组 25362432 字节，包含在 KV-02I3 中，不重复计数 |
+| [KV-02I4](#kv-02i4) | 分页 PD 原生 Eager 生成与 Hugging Face 对照 | 已有原生入口 | 2026-12-17 用户回传 PD HF PASS 24/24，全部 exact，退出码 0 | 验收成功 | TP2→EP2、EP2→TP2、EP2 副本间，pull、push 各 4 条。前缀缓存关闭，合计 192 个输出 Token 一致 |
+| [KV-02I5](#kv-02i5) | 分页 PD 原生 CUDA Graph 生成与 Hugging Face 对照 | 已有原生入口 | 2026-12-17 用户回传 PD GRAPH HF PASS 24/24，全部 exact，192 步，退出码 0 | 验收成功 | 前缀缓存关闭。TP2→EP2、EP2→TP2、EP2 副本间各 8 条，D 端两卡回放增量及分页后端均通过检查 |
+| [KV-02I6](#kv-02i6) | PD 的 P 端整页前缀复用与 D 端 Graph 生成 | 已有原生入口 | 待服务器回传 | 未验收 | 8 条填充请求、24 条重复请求。检查 P 端复用长度、完整 KV 交接、D 端实际回放及 HF 生成对照 |
+| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 2026-12-17 用户回传稠密 TP2、TP4 各 26/26，普通 MoE TP 12/12，合计 64/64 PASS | 验收成功 | 功能范围。普通 MoE TP4 跨页 logits 告警见 KV-02J3A |
 | [KV-02J1](#kv-02j1) | 普通 TP2 分页前缀与单卡对照 | 已有用例 | 2026-12-17 用户回传 Eager、CUDA Graph 复验各 13/13 PASS，退出码 0 | 验收成功 | 含单 rank 单层清理后重新建立共同前缀 |
 | [KV-02J1A](#kv-02j1a) | TP2 常规前缀、跨页、淘汰和拒绝路径 | 已实现 | 2026-12-17 用户回传，除 uneven_hits 外 24/24 PASS | 验收成功 | 限 KV-02J1 首轮两种模式各 12 项 |
 | [KV-02J1B](#kv-02j1b) | TP2 单 rank 单层清理及共同命中 | 已修正 worker 命令检查 | 2026-12-17 用户回传 uneven_hits 两种模式复验通过 | 验收成功 | 清理后共同复用 0 Token，重建后复用 4 Token |
-| [KV-02J2](#kv-02j2) | 普通 TP4 分页前缀与单卡对照 | 扩展既有用例 | 待四卡 GPU 回归 | 未验收 | Eager 和 CUDA Graph 各 13 项，核对四个 rank 的页池和共同命中 |
+| [KV-02J2](#kv-02j2) | 普通 TP4 分页前缀与单卡对照 | 已扩展 | 2026-12-17 用户回传 Eager、CUDA Graph 各 13/13 PASS，退出码 0 | 验收成功 | 覆盖四个 rank 的页池、单层清理、共同命中与跨页边界 |
 | [KV-02J2A](#kv-02j2a) | 扩展 TP4 后的 Python 测试入口与报告回归 | 已适配 | 2026-12-17 本地四组 51/51 PASS | 验收成功 | 仅限 Python 及模拟证据，TP4 原生执行另验 |
+| [KV-02J3](#kv-02j3) | Qwen1.5-MoE 普通 TP2、TP4 分页前缀回归 | 已有进程入口 | 2026-12-17 用户回传 MOE TP PASS 12/12，退出码 0 | 验收成功 | 单 rank 单层清理、共同命中、跨页 Decode 和释放。TP4 Graph 张量比对有 WARNING |
+| [KV-02J3A](#kv-02j3a) | 普通 MoE TP 跨页 logits 差异复核 | 已复核原始输出 | 2026-12-17 用户回传 12 组对照及总退出码 0 | 验收成功 | 限复核工作。前缀开启时 Graph 与 Eager 四组均无超差，TP4 前缀开关有一处 Top-1 分歧，见 KV-02J3B |
+| [KV-02J3B](#kv-02j3b) | 普通 MoE TP4 复用 128 Token 后的 Top-1 分歧 | 已定位到固定输入步骤 | 用户回传 Eager 和 Graph 命中时均为 64，关闭前缀时为 698 | 待排查 | 保留 8 组前缀开关数值 WARNING，区分固定 Decode 输入与自由生成，根因未定 |
 | [KV-02K](#kv-02k) | 专家卸载与页池显存预算 | 已适配 | 待服务器验证 | 未验收 | 按整页计费，覆盖自动预算与手动槽装载后显存不足 |
 | [KV-02L](#kv-02l) | 分页压力与回收 | 已接入 | 待压力验证 | 未验收 | 满池、抢占重算、取消和反复请求无泄漏 |
 | [KV-02M](#kv-02m) | 分页执行性能 | 已适配 | 待服务器测量 | 未验收 | 相同请求下分别记录 Eager/Graph、缓存开关与冷热状态 |
@@ -774,6 +786,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-13A](#kv-13a) | Dense TP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 登记包含生成 Token 的完整页，核对各 Rank 在下一轮共同复用的长度 |
 | [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 核对同一副本跨轮复用生成内容，其他副本独立判断本地命中 |
 | [KV-13C](#kv-13c) | Attention DP/EP 的 Decode KV 前缀缓存 | 待实现 | 待验证 | 未验收 | 扩展本地分页前缀索引，核对各 Attention 副本按自身历史复用生成内容 |
+| [KV-14](#kv-14) | [按 Token 配置前缀快照间隔](../docs/kv_hierarchical_cache.md#snapshot-interval) | 待实现 | 待验证 | 未验收 | 核对新参数解析、与页数配置互斥及缺省兼容性 |
+| [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 待实现 | 待验证 | 未验收 | 核对跨分块、续算及 Prefill 转 Decode 时的快照位置和状态内容 |
+| [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache.md#write-policy) | 待实现 | 待验证 | 未验收 | 写入范围和策略只改变哪些快照何时入队，保留对应位置的独立状态 |
+| [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache.md#batch-transfer) | 待实现 | 待验证 | 未验收 | 每轮 Forward 后自动合并并异步提交兼容任务，单项不跨轮等待，不新增合批参数 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -9564,6 +9580,35 @@ PD 交接需保护在途页，结束请求时只解除该请求的引用。
 
 [run_qwen_moe_full.py:256](../test/distributed/run_qwen_moe_full.py#L256) 使用相同 Prompt、停止条件及采样参数。
 短 Prompt 的热缓存测试显式选择小页，记录实际页长。单项未过保留 WARNING，后续未执行项记 SKIP。
+本轮选取 [qwen_moe_requests.jsonl:1](../test/distributed/data/qwen_moe_requests.jsonl#L1) 起的前 4 条。
+Eager 和 CUDA Graph 各开关前缀缓存，每组首次和重复请求各 4 条，另有 2 次前缀路由生成及 4 项执行检查。
+合计 34 项生成对照与 4 项执行检查，根汇总不重复计入通过数。
+
+2026-12-17 用户回传 C.66392519 的 `EP4 HF PASS 38/38`、`ACCEPT {'exact': 34}` 和退出码 0。
+四卡 V100、真实 Qwen1.5-MoE-A2.7B-Chat、Attention DP=4 / EP=4，34 次生成均在 exact 通过，
+后两级均为 SKIP。证据目录为
+`test/distributed/results/20261217T104729Z_kv02_ep4_hf_45e0d60d/20261217T104920Z_moe_full_426bbc42/generation/`。
+本轮只覆盖上述短请求，未复测历史长输出分歧、普通 MoE TP 或跨设备 PD。
+
+<a id="kv-02a1"></a>
+
+**KV-02A1｜真实 MoE 模型文件**。本轮 C.66392519 使用与 [REPO-09N](#repo-09n) 相同的官方版本
+`Qwen/Qwen1.5-MoE-A2.7B-Chat@ec052fda178e241c7c443468d2fa1db6618996be`。
+核对 8 个权重分片的长度及 LFS SHA-256，配置、分词器及索引文件的长度及 Git blob ID，
+并检查索引引用的分片集合。历史主机的校验结果只作为版本依据。
+
+2026-12-17 用户回传全部 15 个文件的逐项 OK、`MOE MODEL PASS 15/15` 和退出码 0。
+模型目录为 `/home/models/Qwen1.5-MoE-A2.7B-Chat`。本次回传未含 Python 依赖版本。
+
+<a id="kv-02a2"></a>
+
+**KV-02A2｜四卡参考生成**。沿用 [REPO-09O](#repo-09o) 的参考版本和输入。
+[qwen_moe_transformers_reference.py:268](../test/distributed/qwen_moe_transformers_reference.py#L268)
+核对四卡权重和执行位置，不允许 CPU 或磁盘卸载。独立贪心生成 8、6、10、8 个 Token，
+禁用 EOS 提前结束，保留逐步 logits。参考进程退出后再启动四卡 Attention DP/EP。
+
+2026-12-17 用户回传 [KV-02A](#kv-02a) 同轮汇总。四卡放置校验、完整生成及 4 条参考报告检查
+均为进入对照的必要条件。根据完整对照结果登记，回传片段未单独列出每层设备映射。
 
 <a id="kv-02b"></a>
 
@@ -9656,6 +9701,103 @@ NCCL 2.28.3。输出 `V100 ENV PASS`、退出码 0，磁盘剩余 77 GiB。此�
 
 **KV-02I｜传输**。分别验证 TP→EP、EP→TP、EP→EP 的层、头、页偏移与实际数据，覆盖不同页长、非满尾页及回传。仅验证描述符不能证明数据正确。
 
+<a id="kv-02i1"></a>
+
+**KV-02I1｜跨进程 CUDA IPC 基础检查**。在 C.66392519 上复用进程构建的 PD 核心库。
+[check_ipc.py:213](../test/distributed/pd/check_ipc.py#L213) 包含 6 种逻辑分片组合的 pull、push，
+以及两个方向各 6 项拒绝与取消检查。[check_ipc.py:184](../test/distributed/pd/check_ipc.py#L184)
+读回目标显存，核对数据和保护区。使用合成 K/V 与逻辑分片，模型交接另见 [KV-02I](#kv-02i)。
+
+2026-12-17 用户回传 C.66392519 的 `test/distributed/results/20261217T113411Z_kv02_ipc_b4b6ae13/ipc/`。
+1→1、1→2、2→1、2→2、2→4、4→2 的 pull、push 全部通过。请求、启动标识、摘要、重叠区域
+拒绝以及传输前、首层后取消在两种模式下也均通过。合计 24/24 PASS，总退出码 0。
+
+<a id="kv-02i2"></a>
+
+**KV-02I2｜真实模型分页 KV 交接**。使用本机已校验的 Qwen1.5-MoE-A2.7B-Chat 权重。
+普通 TP2 与 Attention DP2/EP2 间分别作源和目标，另验两个 Attention 副本间的复制。
+每组覆盖 pull、push，使用 129 Token 和非满尾页，混合组使用不同页长。
+按层、K/V、Token、全局 KV 头、头内元素对齐有效区域，逐字节核对接收内容和复制量。
+范围为 P→D 存储交接，D→P 历史回传及端到端生成另验。
+
+2026-12-17 用户回传 C.66392519 的 6 条 MATCH 和对应 PASS，总退出码 0。
+GPU 0、1 组成普通 TP2，每页 128 Token。GPU 2、3 组成 Attention DP2/EP2，每页 64 Token。
+每种模式均比较源端传输前和目标端提交前的 25362432 个有效字节，并核对传输计数。
+6 项合计 152174592 字节，未出现差异。回传片段未包含本轮目录名。
+EP2→EP2 使用同组的两个 Attention 副本。交换 TP、EP 的角色仍然执行 P→D。
+
+<a id="kv-02i3"></a>
+
+**KV-02I3｜D→P 历史回传**。复用 [KV-02I2](#kv-02i2) 的权重、设备和页长。
+首轮输入 127 Token，D 生成 3 个 Token。
+[pd_service_output.cpp:52](../src/distributed/pd_service_output.cpp#L52) 保留输入和前 2 个输出的 KV，
+末次采样得到的 Token 尚未写入 KV。D 结束首轮请求后，下一轮 P 通过
+[pd_service_transfer.cpp:8](../src/distributed/pd_service_transfer.cpp#L8) 所用的 D→P pull 协议恢复历史。
+按层、K/V、Token 和 KV 头核对 129 Token 的有效字节，补算后缀后再核对历史区间和引用释放。
+测试范围限原生副本、历史保留和传输接口，HTTP 路由及生成准确性另验。
+
+2026-12-17 用户回传 C.66392519、提交 `14ba9af0`、PID 58096 的首轮结果。
+保留 `test/distributed/results/20261217T115042Z_kv02_pd_history_64d6ef26/`，
+三项均报 `ValueError: retained D pages`，退出码 1。代理提供的服务器命令误用了
+`if hist.close() or q.exports:`。[pd_resources.cpp:265](../src/distributed/pd_resources.cpp#L265)
+关闭并清理历史，记录为空时返回真。[check_protocol.py:240](../test/distributed/pd/check_protocol.py#L240)
+与 [check_protocol.py:244](../test/distributed/pd/check_protocol.py#L244) 分别检查有读者和读者排空后的返回值。
+原判断在成功时短路，不能从异常确定导出表及页池状态。复测分别记录关闭返回值和剩余导出数，
+仅在返回真且导出表为空时继续，保留补算、历史字节和最终空闲页检查。无需修改原生实现。
+
+2026-12-17 用户回传同机同提交复测，PID 1140，目录
+`test/distributed/results/20261217T122129Z_kv02_pd_history_retry_a40ea475/`。
+D EP→P TP、D TP→P EP、D EP→P EP 均为 `closed=True`、`exports=0`，每组回传 25362432 字节。
+P 补算 2 个 Token 后，原 129 Token 区间逐字节不变，新增区间全为有限值且非全零。
+请求清理后两端导出表均为空，各参与 worker 的可用页数等于总页数。
+终端汇总 `PD HISTORY PASS 3/3`，退出码 0。三组首轮生成分别为
+`[198,90,1009]`、`[72,271,1688]`、`[220,16,15]`，输入不同，不据此判定生成准确性。
+
+<a id="kv-02i3a"></a>
+
+**KV-02I3A｜回传字节证据**。上述首轮 D EP→P TP、D TP→P EP、D EP→P EP 三项均执行到同一关闭断言。
+按该命令执行顺序，每项均已检查 3 个输出 Token、D 结束请求后保留的 129 Token 内容、
+传输完成状态和字节计数、P 接收区与 D 原始 KV 的逐字节一致性。首轮没有执行 P 补算和最终页池检查，
+原始 3 项 FAIL 保持不变。
+
+<a id="kv-02i4"></a>
+
+**KV-02I4｜分页 PD 原生生成对照**。沿用 [KV-02I2](#kv-02i2) 的三种组合、设备和页长，
+使用 [KV-02A2](#kv-02a2) 的 4 条 HF 参考及原请求，双方均为 FP16、Eager、关闭前缀缓存、
+贪心、禁用 EOS 提前结束。每种组合各跑 pull、push，合计 24 次生成。按请求核对交接字节数、
+生成长度、结束原因、输出 Token 和最终页池。先比 exact，分歧时按 Top-5、Top-5 加 0.1 逐级接受。
+TP2 解码保留原生候选。EP2 解码只返回 Token ID，分歧时保留首次差异并按缺证据失败。
+本项仅覆盖原生交接至生成，不含 HTTP 路由，也不重启已暂停的 PD-V62、PD-V63。
+
+2026-12-17 用户回传 C.66392519 的 `HF READY 4/4`、24 条逐项 PASS、
+`ACCEPT {'exact': 24}`、`PD HF PASS 24/24` 和 `exit=0`。TP2→EP2、EP2→TP2 和同组 EP2
+副本间的 pull、push 各完成 4 条请求。每组分别生成 8、6、10、8 个 Token，共 192 个输出 Token
+与独立 HF 参考一致。所有请求均在 exact 级接受，Top-5 和近似并列检查均为 SKIP。
+回传片段没有附运行目录、PID 或提交号。普通 MoE TP4 前缀分歧仍见 [KV-02J3B](#kv-02j3b)。
+
+<a id="kv-02i5"></a>
+
+**KV-02I5｜分页 PD 的 Decode Graph**。从 [KV-02I4](#kv-02i4) 已完成的运行中复用命令和
+HF 参考，另建目录，开启两个进程组的 CUDA Graph。保持相同页长、输入、采样、传输方式和逐请求接受规则。
+在 D 端生成前后读取两卡计数，保留原始快照。PD 将 Prompt 最后一个 Token 交给 D 计算，
+每次生成 N 个 Token，两卡各应新增 N 次回放，Eager Decode 计数不增加。检查活跃副本使用分页后端，
+EP 的另一副本以 Hold 参加联合回放。每个请求只按一份输出计算，预期 24 个请求合计 192 步。
+仅比较生成准确性并核实执行路径，不用 HF Eager 计时推算 Graph 加速比。
+
+2026-12-17 用户回传 C.66392519 的 `HF READY 4/4`、24 条逐项 PASS、`ACCEPT {'exact': 24}`、
+`PD GRAPH HF PASS 24/24 STEPS 192` 和 `exit=0`。三种组合的 pull、push 均各有 4 条请求，
+全部在 exact 级接受，后两级均为 SKIP。D 端两卡的回放增量与逐请求输出长度相符，
+Eager Decode 计数没有增加。按请求合计 192 步，未对两卡重复计数。回传片段未附目录、PID 或提交号。
+
+<a id="kv-02i6"></a>
+
+**KV-02I6｜PD 前缀复用与 Graph 生成**。沿用 [KV-02I5](#kv-02i5) 的 4 条短输入与独立 HF 参考。
+双端开启前缀缓存，TP2 每页 16 Token、EP2 每页 8 Token。TP2 和 EP2 的第一个 Attention 副本分别
+作为 P 端先跑 4 条填充请求，这些请求可以共享已有的公共前缀。随后三种组合分别以 pull、push 重跑
+4 条输入，逐请求核对 P 端查询、命中和复用计数增量。重复请求应复用所有可用整页，至少留末 Token
+重算。传输完整 Prompt KV，D 端沿用 Graph 回放和输出检查。32 条都对照 HF，预期共 256 步。
+本项验证 P 端复用，不据此认定 D 端本地命中、传输量下降或 HTTP 路由通过。
+
 <a id="kv-02j"></a>
 
 **KV-02J｜普通 TP**。覆盖稠密和普通 MoE TP，检查单 rank 淘汰后的共同命中、跨页生成和释放，复用普通 TP 的分页回归。
@@ -9699,6 +9841,12 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 [run_qwen3_prefix_cache.py:156](../test/distributed/run_qwen3_prefix_cache.py#L156) 新增各卡缓存页数与清理计数核对，
 避免误清全组也通过。TP2 上述历史结果适用当时的检查范围。
 
+2026-12-17 用户回传 C.66392519 四卡 V100 的
+`test/distributed/results/20261217T102823Z_kv02_tp4_1c2c3954/`，合计 26/26 PASS，退出码 0。
+Graph 子目录 `graph/20261217T102945Z_prefix_0824732d/` 中，`uneven_hits` 复用 4 Token，
+`paged_boundaries` 累计复用 640 Token。两项分别对照 408 和 2448 个 logits 元素，超差数均为 0。
+本轮使用生成的稠密小模型，普通 MoE TP 与真实权重生成另验。
+
 <a id="kv-02j2a"></a>
 
 **KV-02J2A｜Python 入口回归**。2026-12-17 代理在本地运行四组纯 Python 测试，目录为
@@ -9706,6 +9854,46 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 分页协议 13 项、Prefill 13 项、Decode 17 项、前缀会话 8 项，四组退出码均为 0。
 新增覆盖设备选择、单层清理、四卡页数不符、缺少 NCCL 调用证据、张量误差告警与非法输出拒绝。
 未编译，未调用 GPU。
+
+<a id="kv-02j3"></a>
+
+**KV-02J3｜普通 MoE TP 分页前缀**。使用 [KV-02A1](#kv-02a1) 的同一份真实权重。
+普通 TP2 和 TP4 分别执行关闭前缀的 Eager、开启前缀的 Eager 和开启前缀的 CUDA Graph。
+每页 128 Token，显式设定每卡 2048 Token 的池容量。同一 TP 规模使用相同输入和固定 Decode Token，
+逐步核对 logits、各卡页池、NCCL 和 Graph 证据、结束引用及卸载。
+单独清理 rank 1 第 0 层后，共同复用量应为 0，重建后为 128 Token。
+页边界覆盖 127、128、129、255、256、257 Token。有限值超差保留 WARNING，功能或证据错误判 FAIL。
+
+2026-12-17 用户回传 C.66392519 的 `MOE TP PASS 12/12`，退出码 0。每种 TP 规模覆盖
+两类输入、三种配置，包含关闭前缀的对照。后续复核确认原目录为
+`test/distributed/results/20261217T112013Z_kv02_moe_tp_f99e5521/`。
+8 个启用前缀的配置对照各自关闭前缀的 Eager 均有张量数值 WARNING。4 个基线与 8 个被测配置的功能结论保留。
+
+<a id="kv-02j3a"></a>
+
+**KV-02J3A｜普通 MoE TP 张量告警**。2026-12-17 用户回传 `tp4_paged_boundaries_graph`
+对照同 TP 关闭前缀的 Eager，功能 PASS、数值 WARNING。最大绝对误差 0.505，平均绝对误差 0.009，
+按 [run_qwen3_prefill.py:34](../test/distributed/run_qwen3_prefill.py#L34) 的绝对与相对容差
+0.05 和 0.01，5469696 个 logits 中 176195 个超差（3.221%）。累计复用 640 Token，NCCL 调用 1152 次。
+129 Token 命中的 Prefill、两次 Decode 分别超差 12、36803、48407 个元素，
+256 Token 命中的两次 Decode 分别超差 58089、32884 个元素。
+[run_qwen3_prefix_cache.py:32](../test/distributed/run_qwen3_prefix_cache.py#L32) 给 Decode 指定下一步输入。
+
+2026-12-17 用户回传 `test/distributed/results/20261217T113411Z_kv02_ipc_b4b6ae13/audit/` 的 12 组离线对照。
+开启前缀后，Eager 和 Graph 分别与同规模关闭前缀的 Eager 对照，两种模式各自得到下列结果。
+TP2 单卡清理及跨页分别超差 31462 和 194342 个元素，最大绝对误差分别为 0.249 和 0.933，
+Top-1 分别变化 0/6 和 0/36。TP4 两项分别超差 36815 和 176195 个元素，最大绝对误差
+分别为 0.378 和 0.505，Top-1 分别变化 0/6 和 1/36。
+另外四组只切换 Graph、保持前缀开启，终端最大绝对误差均显示为 0.000000，超差元素为 0，
+Top-1 均无分歧。复核读取相同的原始输出，不重复计入功能用例数。
+
+<a id="kv-02j3b"></a>
+
+**KV-02J3B｜TP4 命中后的 Top-1 分歧**。用户回传的两组 TP4 跨页分歧均为
+`boundary-129-hit-decode-1`。[run_qwen3_prefix_cache.py:38](../test/distributed/run_qwen3_prefix_cache.py#L38)
+使用 129 个 ID 1，命中复用 128 个 Token，补算末 Token。随后两次 Decode 依次输入 ID 2 和 3，
+第二次输出的 Top-1 在关闭前缀时为 698、开启时为 64。两种执行模式在同一步复现，不能归因于 Graph。
+该测试未走 PD，也未沿模型自主生成的历史继续采样。保留差异，后续区分前缀恢复内容与重新计算路径的影响。
 
 <a id="kv-02k"></a>
 
@@ -9846,6 +10034,34 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 **KV-13C｜Attention DP/EP**
 
 在现有分页前缀索引中登记有效的生成部分。让不同 Attention 副本处理不同历史，分别核对下一轮命中长度和输出，避免不同副本之间误用 KV。
+
+## 线性注意力快照与分层卸载
+
+<a id="kv-14"></a>
+
+**KV-14｜按 Token 配置前缀快照间隔**
+
+2026-12-17 用户确认新增 [`--prefix-cache-snapshot-interval-tokens N`](../docs/kv_hierarchical_cache.md#snapshot-interval)，按 Token 设定快照生成间隔，独立控制生成和卸载。通过正式入口核对正整数传递、混合模型按最终页长校验、同时显式指定页数与 Token 数时报错。省略新参数时沿用既有页数配置。指定间隔不自动开启分层缓存。
+
+<a id="kv-14a"></a>
+
+**KV-14A｜按指定位置生成快照**
+
+设间隔为 256，分别检查 255、256、257 个已计算 Token 和单次跨多个间隔的 Prefill。覆盖命中前缀后续算、切换到 Decode 的情况。对照在对应位置单独停止的计算结果，核对每个快照中各线性层的递归状态和卷积历史（如有）。
+
+<a id="kv-14b"></a>
+
+**KV-14B｜快照生成与卸载入队解耦**
+
+固定间隔 256、输入 600 个 Token、再计算 200 个 Decode Token。切换写入范围和三种策略时，快照位置均为 256、512、768。核对 `prompt` 排除第三份，`all` 允许第三份，分别在首次缓存、复用达标或淘汰时入队。检查延迟入队时原状态未被后续计算覆盖，已有副本和在途任务不重复写入。
+
+<a id="kv-15"></a>
+
+**KV-15｜KV 页与快照自动合批卸载**
+
+2026-12-17 用户确认由框架[自动合批](../docs/kv_hierarchical_cache.md#batch-transfer)，第一阶段不新增合批参数。每轮 Forward 后，各 Rank 将已就绪的兼容任务合并并异步提交。
+
+核对空队列跳过、同轮跨请求合批、单项与尾批不跨轮等待、不兼容任务分开提交。分别比对连续及离散地址下每个 CPU 副本的内容和前缀标识。传输失败或取消时验证未完成副本不可命中，源和目标在访问结束后才可复用。
 
 ## 实例内部请求路由统一
 

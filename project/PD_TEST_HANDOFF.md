@@ -1,5 +1,19 @@
 # PD 测试跨会话交接
 
+## 2026-12-17 KV-02 分页交接
+
+C.66392519，四卡 V100，提交 `14ba9af0`。用户已回传 [跨设备传输](TODO.md#kv-02i)
+的三轮结果。D→P 首轮测试误判历史关闭返回值，原日志保留。修正测试断言后 PID 1140
+已退出，复测目录为 `test/distributed/results/20261217T122129Z_kv02_pd_history_retry_a40ea475/`。
+本轮使用原生会话，GPU 0、1 为 TP2，GPU 2、3 为 Attention DP2/EP2，无需重启 HTTP 服务。
+
+用户回传 [原生 Eager 生成](TODO.md#kv-02i4) 和 [原生 Decode Graph 生成](TODO.md#kv-02i5)
+各 24/24 exact，退出码均为 0，Graph 核实 192 步。两轮均未附目录。
+接续 [P 端前缀复用与 Graph 生成](TODO.md#kv-02i6) 前，先查服务器已有的 `*_kv02_pd_prefix_*`
+目录、退出码、`kv02_gpu.lock` 和 GPU 占用。从 `*_kv02_pd_graph_*` 中定位 24 条 exact 的成功归档，
+复用 [进程构建](TODO.md#kv-02c) 和 [HF 参考](TODO.md#kv-02a)，保留两轮原始证据。
+不重跑已完成的传输，也不恢复暂停的 TP1→EP2 旧矩阵。
+
 ## 2026-12-16 WeaveInfer 更名后的四卡 V100 回归
 
 用户在 C.66170193 使用 `d3aa910d`。本轮 PD 任务均已返回，总退出码均为 0。

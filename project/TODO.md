@@ -735,7 +735,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-01](#kv-01) | PD / 非 PD 共用淘汰、抢占与重算 | 部分实现（PD已接入；公共分页LRU已修复） | 公共页池CPU回归KV-01A及P侧压力LRU模型S11-06已通过；其余跨路径待验 | 部分验收 | 公共页管理器由C++实现LRU和引用保护，Python仅编排/报告；S11-06修复后PASS/exact，原FAIL保留；07输出FAIL，不扩大为完整抢占恢复或非PD模型验收 |
 | [KV-01A](#kv-01a) | 公共分页管理器CPU回归（原5项＋3项LRU） | 已实现（正式C++页管理器；Python编排/报告） | 已通过（2026-11-30用户回传132543Z页池退出码0、8/8 PASS；非代理运行） | 验收成功 | 覆盖完整页/内容、位置隔离、多池前缀、活动清理、淘汰及LRU冷尾页/复用观测/受保护后代；不替代GPU、S11-06～08或完整跨路径验收 |
 | [KV-02](#kv-02) | Attention DP/EP 复用普通进程 TP 的分页 Attention | 已接入 | 2026-12-17 用户回传 C.66392519 专项 45/45 PASS，退出码 0 | 验收成功 | EP 1/2/4 的 Prefill、Decode 分页路径已核对。普通 TP 回归见 KV-02J，真实模型生成见 KV-02A |
-| [KV-02A](#kv-02a) | Attention DP/EP 分页 KV 生成准确性 | 已适配 | 待 GPU 生成 | 未验收 | 正式入口直接对照 Hugging Face Eager，逐请求记录接受等级 |
+| [KV-02A](#kv-02a) | Attention DP/EP 分页 KV 生成准确性 | 已适配 | 2026-12-17 用户回传四卡实模 38/38 PASS，退出码 0 | 验收成功 | 34 次生成与 HF Eager 逐 Token 一致，4 项执行检查通过，限本轮 4 条输入 |
+| [KV-02A1](#kv-02a1) | C.66392519 的 Qwen1.5-MoE-A2.7B-Chat 模型文件 | 已下载 | 2026-12-17 用户回传 MOE MODEL PASS 15/15，退出码 0 | 验收成功 | 8 个权重分片和 7 个配置、分词器及索引文件，分片集合一致 |
+| [KV-02A2](#kv-02a2) | 四卡 Hugging Face Eager 独立生成参考 | 已有入口 | 2026-12-17 用户回传 KV-02A 完整对照通过，退出码 0 | 验收成功 | 4 条 FP16 参考生成和四卡放置为对照前置检查，不重复计入 38 项 |
 | [KV-02B](#kv-02b) | 分页迁移的 Python 入口与协议模拟回归 | 已实现 | 本地 8 组 95/95 PASS | 验收成功 | 2026-12-17 代理运行，限 Python 模拟和报告逻辑 |
 | [KV-02C](#kv-02c) | 进程后端服务器构建 | 已构建 | 2026-12-17 用户回传 C.66392519 增量构建 BUILD PASS，退出码 0 | 验收成功 | 原目录保留 SM70 产物，GPU 分页路径及生成另验 |
 | [KV-02C1](#kv-02c1) | C.66392519 四卡 V100 拓扑与 P2P 能力 | 已采集 | 2026-12-17 用户回传 12 个有向组合读、写均 OK | 验收成功 | 仅覆盖设备与拓扑快照，实际传输另验 |
@@ -750,12 +752,15 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-02G1](#kv-02g1) | 分页后的负载评分路由 | 已适配 | 待多卡验证 | 未验收 | 验证负载同分轮转和不同页池压力下的选择 |
 | [KV-02H](#kv-02h) | PD 在途页引用 | 已接入 | 2026-12-17 用户回传 PD 持有用例 PASS | 验收成功 | 结束请求后仍保护 8 个 K/V 页区间，重复解锁后无残留。跨设备传输另验 |
 | [KV-02I](#kv-02i) | PD 跨设备 KV 传输 | 已接入 | 待 GPU 传输验证 | 未验收 | 普通 TP 和 Attention DP/EP 双向传输及 EP 间传输，核对实际内容 |
-| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 普通 TP2 前缀复验 26/26 PASS | 部分验收 | 继续验证 TP4 和普通 MoE TP |
+| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 2026-12-17 用户回传稠密 TP2、TP4 各 26/26，普通 MoE TP 12/12，合计 64/64 PASS | 验收成功 | 功能范围。普通 MoE TP4 跨页 logits 告警见 KV-02J3A |
 | [KV-02J1](#kv-02j1) | 普通 TP2 分页前缀与单卡对照 | 已有用例 | 2026-12-17 用户回传 Eager、CUDA Graph 复验各 13/13 PASS，退出码 0 | 验收成功 | 含单 rank 单层清理后重新建立共同前缀 |
 | [KV-02J1A](#kv-02j1a) | TP2 常规前缀、跨页、淘汰和拒绝路径 | 已实现 | 2026-12-17 用户回传，除 uneven_hits 外 24/24 PASS | 验收成功 | 限 KV-02J1 首轮两种模式各 12 项 |
 | [KV-02J1B](#kv-02j1b) | TP2 单 rank 单层清理及共同命中 | 已修正 worker 命令检查 | 2026-12-17 用户回传 uneven_hits 两种模式复验通过 | 验收成功 | 清理后共同复用 0 Token，重建后复用 4 Token |
-| [KV-02J2](#kv-02j2) | 普通 TP4 分页前缀与单卡对照 | 扩展既有用例 | 待四卡 GPU 回归 | 未验收 | Eager 和 CUDA Graph 各 13 项，核对四个 rank 的页池和共同命中 |
+| [KV-02J2](#kv-02j2) | 普通 TP4 分页前缀与单卡对照 | 已扩展 | 2026-12-17 用户回传 Eager、CUDA Graph 各 13/13 PASS，退出码 0 | 验收成功 | 覆盖四个 rank 的页池、单层清理、共同命中与跨页边界 |
 | [KV-02J2A](#kv-02j2a) | 扩展 TP4 后的 Python 测试入口与报告回归 | 已适配 | 2026-12-17 本地四组 51/51 PASS | 验收成功 | 仅限 Python 及模拟证据，TP4 原生执行另验 |
+| [KV-02J3](#kv-02j3) | Qwen1.5-MoE 普通 TP2、TP4 分页前缀回归 | 已有进程入口 | 2026-12-17 用户回传 MOE TP PASS 12/12，退出码 0 | 验收成功 | 单 rank 单层清理、共同命中、跨页 Decode 和释放。TP4 Graph 张量比对有 WARNING |
+| [KV-02J3A](#kv-02j3a) | 普通 MoE TP 跨页 logits 差异复核 | 已复核原始输出 | 2026-12-17 用户回传 12 组对照及总退出码 0 | 验收成功 | 限复核工作。前缀开启时 Graph 与 Eager 四组均无超差，TP4 前缀开关有一处 Top-1 分歧，见 KV-02J3B |
+| [KV-02J3B](#kv-02j3b) | 普通 MoE TP4 复用 128 Token 后的 Top-1 分歧 | 已定位到固定输入步骤 | 用户回传 Eager 和 Graph 命中时均为 64，关闭前缀时为 698 | 待排查 | 保留 8 组前缀开关数值 WARNING，区分固定 Decode 输入与自由生成，根因未定 |
 | [KV-02K](#kv-02k) | 专家卸载与页池显存预算 | 已适配 | 待服务器验证 | 未验收 | 按整页计费，覆盖自动预算与手动槽装载后显存不足 |
 | [KV-02L](#kv-02l) | 分页压力与回收 | 已接入 | 待压力验证 | 未验收 | 满池、抢占重算、取消和反复请求无泄漏 |
 | [KV-02M](#kv-02m) | 分页执行性能 | 已适配 | 待服务器测量 | 未验收 | 相同请求下分别记录 Eager/Graph、缓存开关与冷热状态 |
@@ -9564,6 +9569,35 @@ PD 交接需保护在途页，结束请求时只解除该请求的引用。
 
 [run_qwen_moe_full.py:256](../test/distributed/run_qwen_moe_full.py#L256) 使用相同 Prompt、停止条件及采样参数。
 短 Prompt 的热缓存测试显式选择小页，记录实际页长。单项未过保留 WARNING，后续未执行项记 SKIP。
+本轮选取 [qwen_moe_requests.jsonl:1](../test/distributed/data/qwen_moe_requests.jsonl#L1) 起的前 4 条。
+Eager 和 CUDA Graph 各开关前缀缓存，每组首次和重复请求各 4 条，另有 2 次前缀路由生成及 4 项执行检查。
+合计 34 项生成对照与 4 项执行检查，根汇总不重复计入通过数。
+
+2026-12-17 用户回传 C.66392519 的 `EP4 HF PASS 38/38`、`ACCEPT {'exact': 34}` 和退出码 0。
+四卡 V100、真实 Qwen1.5-MoE-A2.7B-Chat、Attention DP=4 / EP=4，34 次生成均在 exact 通过，
+后两级均为 SKIP。证据目录为
+`test/distributed/results/20261217T104729Z_kv02_ep4_hf_45e0d60d/20261217T104920Z_moe_full_426bbc42/generation/`。
+本轮只覆盖上述短请求，未复测历史长输出分歧、普通 MoE TP 或跨设备 PD。
+
+<a id="kv-02a1"></a>
+
+**KV-02A1｜真实 MoE 模型文件**。本轮 C.66392519 使用与 [REPO-09N](#repo-09n) 相同的官方版本
+`Qwen/Qwen1.5-MoE-A2.7B-Chat@ec052fda178e241c7c443468d2fa1db6618996be`。
+核对 8 个权重分片的长度及 LFS SHA-256，配置、分词器及索引文件的长度及 Git blob ID，
+并检查索引引用的分片集合。历史主机的校验结果只作为版本依据。
+
+2026-12-17 用户回传全部 15 个文件的逐项 OK、`MOE MODEL PASS 15/15` 和退出码 0。
+模型目录为 `/home/models/Qwen1.5-MoE-A2.7B-Chat`。本次回传未含 Python 依赖版本。
+
+<a id="kv-02a2"></a>
+
+**KV-02A2｜四卡参考生成**。沿用 [REPO-09O](#repo-09o) 的参考版本和输入。
+[qwen_moe_transformers_reference.py:268](../test/distributed/qwen_moe_transformers_reference.py#L268)
+核对四卡权重和执行位置，不允许 CPU 或磁盘卸载。独立贪心生成 8、6、10、8 个 Token，
+禁用 EOS 提前结束，保留逐步 logits。参考进程退出后再启动四卡 Attention DP/EP。
+
+2026-12-17 用户回传 [KV-02A](#kv-02a) 同轮汇总。四卡放置校验、完整生成及 4 条参考报告检查
+均为进入对照的必要条件。根据完整对照结果登记，回传片段未单独列出每层设备映射。
 
 <a id="kv-02b"></a>
 
@@ -9699,6 +9733,12 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 [run_qwen3_prefix_cache.py:156](../test/distributed/run_qwen3_prefix_cache.py#L156) 新增各卡缓存页数与清理计数核对，
 避免误清全组也通过。TP2 上述历史结果适用当时的检查范围。
 
+2026-12-17 用户回传 C.66392519 四卡 V100 的
+`test/distributed/results/20261217T102823Z_kv02_tp4_1c2c3954/`，合计 26/26 PASS，退出码 0。
+Graph 子目录 `graph/20261217T102945Z_prefix_0824732d/` 中，`uneven_hits` 复用 4 Token，
+`paged_boundaries` 累计复用 640 Token。两项分别对照 408 和 2448 个 logits 元素，超差数均为 0。
+本轮使用生成的稠密小模型，普通 MoE TP 与真实权重生成另验。
+
 <a id="kv-02j2a"></a>
 
 **KV-02J2A｜Python 入口回归**。2026-12-17 代理在本地运行四组纯 Python 测试，目录为
@@ -9706,6 +9746,46 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 分页协议 13 项、Prefill 13 项、Decode 17 项、前缀会话 8 项，四组退出码均为 0。
 新增覆盖设备选择、单层清理、四卡页数不符、缺少 NCCL 调用证据、张量误差告警与非法输出拒绝。
 未编译，未调用 GPU。
+
+<a id="kv-02j3"></a>
+
+**KV-02J3｜普通 MoE TP 分页前缀**。使用 [KV-02A1](#kv-02a1) 的同一份真实权重。
+普通 TP2 和 TP4 分别执行关闭前缀的 Eager、开启前缀的 Eager 和开启前缀的 CUDA Graph。
+每页 128 Token，显式设定每卡 2048 Token 的池容量。同一 TP 规模使用相同输入和固定 Decode Token，
+逐步核对 logits、各卡页池、NCCL 和 Graph 证据、结束引用及卸载。
+单独清理 rank 1 第 0 层后，共同复用量应为 0，重建后为 128 Token。
+页边界覆盖 127、128、129、255、256、257 Token。有限值超差保留 WARNING，功能或证据错误判 FAIL。
+
+2026-12-17 用户回传 C.66392519 的 `MOE TP PASS 12/12`，退出码 0。每种 TP 规模覆盖
+两类输入、三种配置，包含关闭前缀的对照。后续复核确认原目录为
+`test/distributed/results/20261217T112013Z_kv02_moe_tp_f99e5521/`。
+8 个启用前缀的配置对照各自关闭前缀的 Eager 均有张量数值 WARNING。4 个基线与 8 个被测配置的功能结论保留。
+
+<a id="kv-02j3a"></a>
+
+**KV-02J3A｜普通 MoE TP 张量告警**。2026-12-17 用户回传 `tp4_paged_boundaries_graph`
+对照同 TP 关闭前缀的 Eager，功能 PASS、数值 WARNING。最大绝对误差 0.505，平均绝对误差 0.009，
+按 [run_qwen3_prefill.py:34](../test/distributed/run_qwen3_prefill.py#L34) 的绝对与相对容差
+0.05 和 0.01，5469696 个 logits 中 176195 个超差（3.221%）。累计复用 640 Token，NCCL 调用 1152 次。
+129 Token 命中的 Prefill、两次 Decode 分别超差 12、36803、48407 个元素，
+256 Token 命中的两次 Decode 分别超差 58089、32884 个元素。
+[run_qwen3_prefix_cache.py:32](../test/distributed/run_qwen3_prefix_cache.py#L32) 给 Decode 指定下一步输入。
+
+2026-12-17 用户回传 `test/distributed/results/20261217T113411Z_kv02_ipc_b4b6ae13/audit/` 的 12 组离线对照。
+开启前缀后，Eager 和 Graph 分别与同规模关闭前缀的 Eager 对照，两种模式各自得到下列结果。
+TP2 单卡清理及跨页分别超差 31462 和 194342 个元素，最大绝对误差分别为 0.249 和 0.933，
+Top-1 分别变化 0/6 和 0/36。TP4 两项分别超差 36815 和 176195 个元素，最大绝对误差
+分别为 0.378 和 0.505，Top-1 分别变化 0/6 和 1/36。
+另外四组只切换 Graph、保持前缀开启，终端最大绝对误差均显示为 0.000000，超差元素为 0，
+Top-1 均无分歧。复核读取相同的原始输出，不重复计入功能用例数。
+
+<a id="kv-02j3b"></a>
+
+**KV-02J3B｜TP4 命中后的 Top-1 分歧**。用户回传的两组 TP4 跨页分歧均为
+`boundary-129-hit-decode-1`。[run_qwen3_prefix_cache.py:38](../test/distributed/run_qwen3_prefix_cache.py#L38)
+使用 129 个 ID 1，命中复用 128 个 Token，补算末 Token。随后两次 Decode 依次输入 ID 2 和 3，
+第二次输出的 Top-1 在关闭前缀时为 698、开启时为 64。两种执行模式在同一步复现，不能归因于 Graph。
+该测试未走 PD，也未沿模型自主生成的历史继续采样。保留差异，后续区分前缀恢复内容与重新计算路径的影响。
 
 <a id="kv-02k"></a>
 

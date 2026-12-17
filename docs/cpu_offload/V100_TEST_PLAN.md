@@ -100,7 +100,7 @@ echo "$!" > "$run_dir/pid"
 用零尾构建逻辑大小约 1.5 GiB 的稠密权重，正式加载器读取完整矩阵。
 [C++ 行摘要 paged_expert_weights.cpp:136](../../src/paged_expert_weights.cpp#L136)
 仅在权重跟踪和 `WEAVEINFER_PAGED_EXPERT_AUDIT=1` 同时开启时读回。
-[CUDA C++ 专家计算 qwen3_layer.cu:796](../../src/distributed/qwen3_layer.cu#L796)
+[CUDA C++ 专家计算 qwen3_layer.cu:621](../../src/distributed/qwen3_layer.cu#L621)
 提供实际权重指针和路由索引。
 [Python 初始检查 run_weight_offload_paging.py:277](../../test/distributed/run_weight_offload_paging.py#L277)
 与[逐请求检查 run_weight_offload_paging.py:347](../../test/distributed/run_weight_offload_paging.py#L347)
@@ -126,8 +126,8 @@ echo "$!" > "$run_dir/pid"
 [自动预算 paged_expert_budget.h:91](../../src/paged_expert_budget.h#L91) 与[逐层行数 paged_expert_budget.h:118](../../src/paged_expert_budget.h#L118)
 由推理进程和[独立预算程序 paged_expert_budget_check.cpp:10](../../test/distributed/paged_expert_budget_check.cpp#L10) 共用。
 后者读取 Python 生成的隔离文件快照，不分配权重。推理进程始终读取实际系统路径。
-[CUDA C++ 连续 KV 预留 qwen3_layer.cu:1003](../../src/distributed/qwen3_layer.cu#L1003)
-失败时报告申请字节数和 CUDA 错误。[Python 检查 run_weight_offload_limits.py:198](../../test/distributed/run_weight_offload_limits.py#L198)
+[C++ 分页 KV 容量检查 qwen3_device_weights.cpp:218](../../src/distributed/qwen3_device_weights.cpp#L218)
+在专家槽装载后核对整页预留，失败时报告所需字节数和空闲字节数。[Python 检查 run_weight_offload_limits.py:198](../../test/distributed/run_weight_offload_limits.py#L198)
 要求两个手动槽已装入正确权重，且可用显存不足以再容纳 384 MiB KV。
 [Python 显存校准 run_weight_offload_limits.py:289](../../test/distributed/run_weight_offload_limits.py#L289)
 用空闲卡建槽前到专家计算时的显存差减去全部权重与 KV，向上取整到 16 MiB 再加 32 MiB。
@@ -262,7 +262,7 @@ copy 负例要求 HTTP 503、故障服务不健康且占用请求数归零、服
 ## 判定与报告
 
 - PD 通过 [Python 控制客户端 http.py:14](../../tools/weaveinfer/pd/http.py#L14) 携带本次服务的凭据访问健康接口。[启动检查 run_weight_offload_pd.py:49](../../test/distributed/run_weight_offload_pd.py#L49) 允许连接尚未建立、超时或 HTTP 503 时重试，认证失败直接报告状态码。先确认 P 就绪，再启动 D。D 端两个负例必须在加载权重前按预期拒绝。
-- 开启专家分页时，[C++ worker tp_worker.cpp:185](../../tools/src/tp_worker.cpp#L185) 在加载阶段创建执行器，普通 TP 的 [CUDA 页池 qwen3_layer.cu:1137](../../src/distributed/qwen3_layer.cu#L1137) 可提前预留容量。[Python 会话 qwen3_process_session.py:152](../../tools/weaveinfer/qwen3_process_session.py#L152) 区分首次就绪与卸载。[资源检查 tp_graph.py:120](../../tools/weaveinfer/tp_graph.py#L120) 要求首次就绪时活动页、缓存页和历史计数均为零，卸载后还要求页池容量为零。
+- 开启专家分页时，[C++ worker tp_worker.cpp:185](../../tools/src/tp_worker.cpp#L185) 在加载阶段创建执行器，普通 TP 的 [CUDA 页池 qwen3_layer.cu:931](../../src/distributed/qwen3_layer.cu#L931) 可提前预留容量。[Python 会话 qwen3_process_session.py:152](../../tools/weaveinfer/qwen3_process_session.py#L152) 区分首次就绪与卸载。[资源检查 tp_graph.py:120](../../tools/weaveinfer/tp_graph.py#L120) 要求首次就绪时活动页、缓存页和历史计数均为零，卸载后还要求页池容量为零。
 - 单卡线程用例请求完整 logits。[全显存路径 qwen3.cpp:3081](../../src/models/qwen3.cpp#L3081) 调用 [C++ 全词表采样 fastllm.cpp:3612](../../src/fastllm.cpp#L3612)，温度为 0 时直接选取允许范围内的最大值，同分取较小 token ID。[卸载路径 qwen3.cpp:3254](../../src/models/qwen3.cpp#L3254) 走 [C++ 采样块 llmsamplingblock.cpp:935](../../src/blocks/llmsamplingblock.cpp#L935) 的 Top-1 分支。两条路径均用实际返回的 token 参加比较。
 - [Python 检查器 run_weight_offload_batch.py:260](../../test/distributed/run_weight_offload_batch.py#L260) 分别记录目标权重搬运量和生成结果。只有通过自身校验的全显存输出才能用作同形状对照。基线无效时仍核对卸载输出和搬运证据，依赖该基线的用例判 FAIL。修复后重跑原 12 项，保留旧报告。
 - 正向生成按同模型、同拓扑、同后端的全显存 Eager 对照。固定输入 token、输出长度、EOS、采样、KV 类型、前缀缓存和 Graph 关闭状态。逐请求按 `exact → top5 → top5_near_tie` 比较，保留已失败等级的 WARNING，首次通过后的等级记 SKIP。[IMPLEMENTATION_CHECKLIST.md:111](IMPLEMENTATION_CHECKLIST.md#L111)

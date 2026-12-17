@@ -18,7 +18,7 @@ public:
      * @param comm 已初始化的 TP 通信组。
      * @param allReduce 与执行器共享 stream 的规约器；须晚于全部请求图释放。
      * @param cudaGraph true 时单 token Decode 使用严格 CUDA Graph；Prefill 保持 Eager。
-     * @param prefixCache 是否保留跨请求Prompt前缀；Qwen3使用FT共享页面，MoE保持连续快照。
+     * @param prefixCache 是否保留跨请求Prompt前缀；TP 和 EP 复用 FT 完整页，EP 按副本独立查询。
      * @param batchInvariant 固定 SM70 专家 GEMM；加载时验证支持条件，失败不回退。
      */
     Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false);
@@ -78,7 +78,7 @@ public:
      * 建立单请求各层FP16 KV页表，绑定全TP组共同的完整前缀页后计算后缀。
      * 成功后登记完整Prompt页；至少重算一个token，Decode不改写共享前缀页，失败终止worker。
      * @param tokenIds 1..2048 个合法 ID。
-     * @param capacity 1..2048，覆盖 Prompt 和后续 token；每 rank KV 总上限 256 MiB。
+     * @param capacity 1..2048，覆盖 Prompt 和后续 token；同时受页池可用容量限制。
      * @param positionBegin 起点，容量末位置不得超过 1048576。
      * @return 本 rank 末 token 的 FP32 词表分片。
      */
@@ -88,7 +88,7 @@ public:
     /** @param tokenId 追加的单个 ID；必须已有请求且尚有容量。@return 本 rank FP32 logits；失败终止 worker。 */
     std::vector<float> Decode(uint32_t tokenId);
 
-    /** 同步销毁请求 Graph 并释放固定工作区及 KV；保留累计执行计数，允许重复调用。 */
+    /** 同步解除请求页引用，普通 TP 销毁请求图，EP 保留跨请求图和工作区。 */
     void EndRequest();
 
     /** 准备、导出、提交或解除 KV 占用；调用者必须先验证交接身份，并等待在途访问结束。 */

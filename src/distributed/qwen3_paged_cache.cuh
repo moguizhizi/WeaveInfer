@@ -30,16 +30,17 @@ __global__ void ProcessUnpackQkv(const half *input, half *q, half *k, half *v,
 }
 
 /**
- * 适配进程TP与FT正式分页算子；页分配、前缀索引和引用计数完全由FT页管理器持有。
+ * 适配进程 TP、Attention DP/EP 与 FT 正式分页算子；页分配、前缀索引和引用计数完全由FT页管理器持有。
  * FP16页池为[pages,pageLen,localKVHeads,headDim]，请求描述符为[heads,tokens,dim]。
  * Graph前在CPU准备页引用与固定地址元数据，捕获时只执行已准备的CUDA操作。
  */
 class ProcessPagedKV {
+    /** 每层持有独立的 K/V 页池、活动请求描述符和图回放使用的固定地址页表。 */
     struct Layer {
-        std::unique_ptr<PagedCacheManager> km, vm;
-        Data k{DataType::FLOAT16}, v{DataType::FLOAT16};
-        Data qs{DataType::INT32}, ps{DataType::INT32}, pi{DataType::INT32}, last{DataType::INT32};
-        Data insert{DataType::INT32}, offset{DataType::INT32};
+        std::unique_ptr<PagedCacheManager> km, vm; // 物理页由本层持有，生命周期长于请求。
+        Data k{DataType::FLOAT16}, v{DataType::FLOAT16}; // 仅持有当前请求的页引用。
+        Data qs{DataType::INT32}, ps{DataType::INT32}, pi{DataType::INT32}, last{DataType::INT32}; // 查询及页偏移、页号和尾页长度。
+        Data insert{DataType::INT32}, offset{DataType::INT32}; // 追加页号及页内位置，页号 -1 禁写。
     };
     struct Scratch {
         Data q{DataType::FLOAT16}, k{DataType::FLOAT16}, v{DataType::FLOAT16};
@@ -51,8 +52,8 @@ class ProcessPagedKV {
     CudaAppendPagedCacheOp append;
     CudaAppendPagedCacheBatchOp appendBatch;
     std::string backend;
-    std::map<uint64_t, std::vector<std::vector<int>>> pdPins;
-    bool pdPrepared = false;
+    std::map<uint64_t, std::vector<std::vector<int>>> pdPins; // 交接 key 独立持有各层 K/V 页，传输结束后释放。
+    bool pdPrepared = false; // 已导出的预分配页只能原地填充，禁止再次追加。
 
     /** 在当前设备分配持久张量；不得在Graph捕获期间调用。 */
     void Allocate(Data &data, const std::vector<int> &shape) {
@@ -88,7 +89,7 @@ class ProcessPagedKV {
     }
 
     /** 上传页表；K/V使用相同分配顺序，必须保持物理页编号配对。 */
-    void Metadata(Layer &layer, int tokens) {
+    void Metadata(Layer &layer, int tokens, bool active = true) {
         if (layer.k.pageIndex != layer.v.pageIndex || layer.k.lastPageLen != layer.v.lastPageLen)
             throw std::runtime_error("FT paged K/V allocation diverged");
         auto copy = [](Data &to, const std::vector<int> &values) {
@@ -96,6 +97,16 @@ class ProcessPagedKV {
             CheckPagedCuda(cudaMemcpyAsync(to.cudaData, to.cpuIntDatas.data(), values.size() * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
         };
         copy(layer.qs, {0, tokens});
+        if (!active) {
+            // 空闲或 Hold 不访问真实页，尤其不能访问仍在接收的 PD 页面。
+            copy(layer.ps, {0, 0});
+            copy(layer.pi, {0});
+            copy(layer.last, {0});
+            copy(layer.insert, {-1});
+            copy(layer.offset, {0});
+            return;
+        }
+        if (layer.k.pageIndex.empty()) throw std::runtime_error("missing active KV page");
         copy(layer.ps, {0, int(layer.k.pageIndex.size())});
         copy(layer.pi, layer.k.pageIndex);
         copy(layer.last, {layer.k.lastPageLen});
@@ -240,7 +251,7 @@ public:
         return QueryPagedCachePrefix(caches, ids, position);
     }
 
-    /** 绑定跨rank协商后的页数；不进行GPU KV拷贝。 */
+    /** 绑定本副本或 TP 组共同可用的完整页，不进行 GPU KV 拷贝。 */
     void Restore(const std::vector<int> &ids, uint32_t position, uint32_t tokens) {
         for (auto &layer : layers) {
             std::vector<int> kp, vp;
@@ -287,11 +298,18 @@ public:
         graph.capacity = 0;
     }
 
-    /** 释放请求引用而保留页池和有效前缀；调用方先同步并销毁请求Graph。 */
+    /** 仅统计本请求持有的物理页，已结束请求的 PD 导出引用另计。 */
+    uint64_t RequestBytes() const {
+        uint64_t pages = 0;
+        for (const auto &layer : layers) pages += layer->k.pageIndex.size() + layer->v.pageIndex.size();
+        return pages * PageLen() * kvHeads * dim * sizeof(half);
+    }
+
+    /** 同步后重置请求描述符，保留有效的空形状供 EP 空闲副本捕获图。 */
     void End() {
         for (auto &layer : layers) {
-            ReleasePagedCacheReferences(layer->k, true);
-            ReleasePagedCacheReferences(layer->v, true);
+            RestorePagedCachePages(layer->k, *layer->km, {}, 0);
+            RestorePagedCachePages(layer->v, *layer->vm, {}, 0);
         }
     }
 
@@ -303,10 +321,20 @@ public:
         }
     }
 
-    /** 在Graph外执行正式追加算子的形状/页面准备，每次Decode仅推进一次元数据。 */
-    void PrepareDecode(int past) {
+    /**
+     * 在图外准备固定地址页表，每次 Decode 仅推进一次请求元数据。
+     * @param past 已写入的 Token 数，活跃副本跨页前必须有可用页。
+     * @param active 空闲或 Hold 为 false，此时加载空页表和禁写掩码。
+     */
+    void PrepareDecode(int past, bool active = true) {
         PrepareScratch(graph, 1);
+        if (active && past % PageLen() == 0 && !Usage().freePages)
+            throw std::runtime_error("paged Decode requires a free KV page");
         for (auto &layer : layers) {
+            if (!active) {
+                Metadata(*layer, 1, false);
+                continue;
+            }
             for (bool key : {true, false}) {
                 Data input(DataType::FLOAT16, {1, kvHeads, dim}, DataDevice::CUDA, key ? graph.k.cudaData : graph.v.cudaData);
                 Data *cache = key ? &layer->k : &layer->v;
@@ -336,6 +364,12 @@ public:
         Layer &layer = cached ? *layers.at(index) : *temporary;
         Scratch &scratch = prepared ? graph : eager;
         if (!prepared) PrepareScratch(scratch, tokens);
+        if (!prepared && !pdPrepared && cached) {
+            const int available = layer.k.pageIndex.empty() ? 0 : PageLen() - layer.k.lastPageLen;
+            const int needed = tokens > available ? 1 + (tokens - available - 1) / PageLen() : 0;
+            if (needed > layer.km->FreePageCount() || needed > layer.vm->FreePageCount())
+                throw std::runtime_error("paged append exceeds available KV pages");
+        }
         int count = tokens * (qHeads + 2 * kvHeads) * dim;
         ProcessUnpackQkv<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(qkv,
             static_cast<half*>(scratch.q.cudaData), static_cast<half*>(scratch.k.cudaData),
@@ -389,6 +423,8 @@ public:
         call.lastPageLens = &layer.last; call.output = &result;
         std::string error;
         if (!RunCudaAttentionBackend(call, backend, error)) throw std::runtime_error("FT paged attention: " + error);
+        if (backend != "native_paged" && backend != "flashinfer_paged")
+            throw std::runtime_error("unexpected process paged Attention backend: " + backend);
         CheckPagedCuda(cudaGetLastError());
         if (temporary) CheckPagedCuda(cudaStreamSynchronize(cudaStreamPerThread));
     }

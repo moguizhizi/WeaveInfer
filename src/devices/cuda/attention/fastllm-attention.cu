@@ -2231,6 +2231,8 @@ __global__ void FastllmPagedCacheCopyBatchKernel(
     
     // Get page index and offset for this batch
     int pageIdx = pageIdxArray[b];
+    // Attention DP 的空闲 Graph 行使用 -1 掩码，不写活动请求或在途传输的页。
+    if (pageIdx == -1) return;
     int pageOffset = pageOffsetArray[b];
     
     // Calculate source address: input[b, h, d]

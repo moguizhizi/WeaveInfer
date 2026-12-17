@@ -81,14 +81,22 @@ public:
 /**
  * 返回真实请求及设备状态，额外报告持久 KV 预留，不能把预留冒充活动请求。
  * @param group 已就绪的进程组。
- * @return 每个 Attention rank 的 KV、Graph 和前缀快照证据。
+ * @return 每个 Attention rank 的 KV、Graph 和分页目录证据。
  */
 Json::array States(ProcessGroup &group) {
     auto states = group.Qwen3Requests();
     auto graph = GraphState(states);
     for (size_t i = 0; i < states.size(); ++i) {
         auto item = graph[i].object_items();
+        if (!states[i].prefix.poolBytes) {
+            // 卸载后没有页池，旧版空目录的版本号不能当成连续 KV 执行证据。
+            auto prefix = item.at("prefix_cache").object_items();
+            prefix["cache_layout"] = "unallocated";
+            item["prefix_cache"] = prefix;
+        }
         item["request_active"] = states[i].active;
+        item["free_pages"] = static_cast<long long>(states[i].freePages);
+        item["context_limit"] = static_cast<long long>(states[i].contextLimit);
         item["request_tokens"] = static_cast<long long>(states[i].tokens);
         item["request_capacity"] = static_cast<long long>(states[i].capacity);
         item["request_kv_bytes"] = static_cast<long long>(states[i].deviceBytes);
@@ -197,7 +205,7 @@ int main(int argc, char **argv) {
     ProcessGroup group;
     try {
         std::map<std::string, std::string> args;
-        const std::set<std::string> allowed{"--model", "--worker", "--devices", "--session-fd", "--cuda-graph", "--prefix-cache", "--timeout-ms", "--batch-invariant"};
+        const std::set<std::string> allowed{"--model", "--worker", "--devices", "--session-fd", "--cuda-graph", "--prefix-cache", "--timeout-ms", "--batch-invariant", "--page-size", "--tokens"};
         for (int i = 1; i < argc; i += 2) {
             if (i + 1 >= argc || !allowed.count(argv[i]) || !args.emplace(argv[i], argv[i+1]).second) throw std::runtime_error("invalid MoE argument");
         }
@@ -216,6 +224,9 @@ int main(int argc, char **argv) {
             if (mode > 1) throw std::runtime_error("batch-invariant must be 0 or 1");
             options.batchInvariant = mode != 0;
         }
+        options.pageSize = ParsePagedSize(args, "--page-size");
+        options.cacheTokens = ParsePagedSize(args, "--tokens");
+
         const int timeout = parse("--timeout-ms");
         if (timeout <= 0) throw std::runtime_error("invalid MoE timeout");
         options.operationTimeoutMs = timeout;

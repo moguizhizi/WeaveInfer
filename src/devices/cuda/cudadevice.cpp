@@ -9846,6 +9846,11 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 invocation.dataType != DataType::BFLOAT16) {
                 return {false, "requires float16 or bfloat16"};
             }
+            // 与 FastllmDispatchPagedPrefillByHeadDim 实例化的维度一致。
+            // 小模型须在选型时排除未编译的维度，不能进入 FlashInfer 后才报错。
+            if (invocation.headDim != 128 && invocation.headDim != 256) {
+                return {false, "FlashInfer paged attention requires head_dim 128 or 256"};
+            }
             if (!FastllmCudaFlashInferSupported()) {
                 return {false, "FlashInfer is unavailable on the current GPU"};
             }

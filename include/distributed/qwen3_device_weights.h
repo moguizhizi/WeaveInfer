@@ -31,12 +31,13 @@ public:
      * @param loader 已验证的本 rank 分片读取器，构造完成后可释放。
      * @param stream worker 的非空 CUDA stream，不取得其所有权。
      * @param pageLen 实际 KV 页长，单卡专家分页据此计算与正式页池相同的容量。
+     * @param cacheTokens 显式页池容量，非正值让 Attention 副本按上下文上限建池。
      * @param maxTensorBytes 单个源张量 CPU 分配上限，必须为正。
      * @param maxDeviceBytes FP16 权重总字节上限，必须为正；UINT64_MAX 表示不另设固定配额。
      *                       始终另查本卡空闲显存，不含上下文、KV、分配器开销预算。
      */
     Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStream_t stream,
-                      uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen);
+                      uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen, int cacheTokens = -1);
     // 正常退出调用 Clear；异常析构由卸载管理器释放自有原件和固定槽。
     ~Qwen3DeviceWeights() = default;
     Qwen3DeviceWeights(const Qwen3DeviceWeights&) = delete;
@@ -52,7 +53,6 @@ public:
     void FinishLayer(int layer) const { if (offload) offload->Finish(layer); }
     uint32_t ContextLimit() const { return contextLimit; }
     int PagedKVPages() const { return kvPages; }
-    uint32_t ContinuousKVTokens() const { return kvTokens; }
     bool Offloaded() const { return offload != nullptr || paging != nullptr; }
     PagedExpertWeights *Paging() const { return paging.get(); }
     const Qwen3ShardPlan &Plan() const { return plan; }
@@ -76,8 +76,7 @@ private:
     /** 检查当前设备与构造时一致；拒绝隐式设备迁移。 */
     void CheckDevice() const;
     uint32_t contextLimit = kQwen3MaxContextTokens; // 每个请求最多可访问的 KV token 数。
-    uint32_t kvTokens = kQwen3MaxContextTokens;    // 单卡连续 KV 的实际预留 token 数。
-    int kvPages = -1; // 正式页池的显式页数。-1 沿用默认计算。
+    int kvPages = -1; // 各层每个 K/V 池的页数。普通 TP 的 -1 沿用 FT 默认值。
     int device = -1;
     cudaStream_t stream;
     uint64_t deviceBytes = 0, sourceBytesRead = 0;

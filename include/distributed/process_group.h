@@ -26,9 +26,9 @@ struct ProcessGroupOptions {
     // 组内全部 worker 使用相同 Decode Graph 模式；不支持与 controlOnly 组合。
     bool cudaGraph = false;
     bool customAllReduce = false; // 严格要求双卡 P2P；大消息显式走 NCCL。
-    bool prefixCache = false; // Dense复用FT分页前缀；MoE保留原有快照。
+    bool prefixCache = false; // TP 组或独立 Attention 副本复用 FT 完整页。
     bool batchInvariant = false; // 固定 SM70 专家 GEMM，组生命周期内不可切换。
-    uint32_t pageSize = 0, cacheTokens = 0; // 0沿用FT默认页大小/页池容量。
+    uint32_t pageSize = 0, cacheTokens = 0; // 0 沿用默认页长和容量，EP 默认按上下文上限建池。
 };
 
 struct ProcessWorkerInfo {
@@ -78,6 +78,7 @@ struct Qwen3PrefixInfo {
     std::string backend;
 };
 
+/** worker 返回的请求及资源状态，物理页和导出引用仍由 worker 持有。 */
 struct Qwen3RequestInfo {
     bool active = false;
     uint32_t tokens = 0, capacity = 0, positionBegin = 0;
@@ -85,8 +86,10 @@ struct Qwen3RequestInfo {
     Qwen3GraphInfo graph;
     ProcessAllReduceInfo allReduce;
     Qwen3PrefixInfo prefix;
-    // MoE 固定地址 KV 预留；与活动请求逻辑字节分开统计，模型卸载时释放。
+    // 兼容原有 EP 监控字段，等于物理页池字节数，不重复计费。
     uint64_t reservedKVBytes = 0;
+    uint32_t freePages = 0; // EP 最紧张的单层 K/V 池可用页，含可淘汰前缀。
+    uint32_t contextLimit = 0; // EP 单请求实际 Token 上限，未加载时为零。
     uint64_t expertGemmSubmissions = 0; // 主机实际提交数，包含Graph捕获，不冒充回放次数。
 };
 
@@ -256,9 +259,9 @@ public:
     /**
      * 开始唯一活动请求，执行 Prefill 并保留各层 rank-local FP16 K/V。
      *
-     * 可选跨请求前缀快照，复制命中 KV 后仅计算后缀；至少重算末 token 以取得 logits。
-     * 无分页或并发调度；请求结束必须调用 EndQwen3Request，卸载也会释放。
-     * 每 rank KV 上限 256 MiB，独立于临时工作区；任一 worker 失败终止整组。
+     * 绑定各 rank 共同命中的完整页，仅计算后缀。至少重算末 Token 以取得 logits。
+     * 请求结束调用 EndQwen3Request 解除引用，模型卸载后释放物理页池。
+     * 每 rank 的页池独立于临时工作区，任一 worker 失败终止整组。
      * @param tokenIds Prompt ID，长度 1..2048，不能超过 capacity。
      * @param capacity Prompt 加后续输入 token 的总容量，范围 1..2048。
      * @param positionBegin RoPE 起点，整个容量的位置必须不超过 1048576。
@@ -291,7 +294,7 @@ public:
      */
     void ClearQwen3PrefixCache(int rank = -1, int layer = -1);
 
-    /** @return 各 rank 的请求 KV、Graph、规约和前缀快照证据；无活动请求时仅请求 KV 为零。失败终止整组。 */
+    /** @return 各 rank 的请求 KV、Graph、规约和分页前缀证据；无活动请求时仅请求 KV 为零。失败终止整组。 */
     std::vector<Qwen3RequestInfo> Qwen3Requests();
 
     /** 查询各worker的真实页池压力；仅读CPU计数，不同步GPU或枚举前缀目录。 */

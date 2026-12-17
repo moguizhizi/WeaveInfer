@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import shlex
@@ -17,9 +18,29 @@ from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_session import (Qwen3ProcessSession, GenerationCancelled,
                                     GenerationObserverError)
 from .tp_process_utils import isolated_process, wait_case
+from .tp_graph import validate_prefix_directory
 from .moe_batch_invariant import validate_ready as validate_batch_invariant_ready
 
 BACKEND = 'qwen_moe_attention_dp_ep'
+
+
+def validate_paged_state(state, *, active=False, check_directory=True):
+    """/** 校验单个副本的页池及实际后端。只接受有完整分页证据的原生进程。 */"""
+    cache = state.get('prefix_cache', {})
+    if cache.get('directory_version') != 2 or cache.get('cache_layout') != 'paged':
+        raise RuntimeError('Attention DP/EP requires paged KV; rebuild worker and MoE coordinator')
+    if check_directory:
+        validate_prefix_directory(cache, required=True)
+    pages = cache.get('max_pages')
+    if (type(cache.get('page_len')) is not int or cache['page_len'] <= 0 or
+            type(pages) is not int or pages <= 0 or type(state.get('free_pages')) is not int or
+            not 0 <= state['free_pages'] <= pages or type(state.get('context_limit')) is not int or
+            not 0 < state['context_limit'] <= min(MAX_CONTEXT_TOKENS, pages * cache['page_len']) or
+            type(cache.get('pool_bytes')) is not int or cache['pool_bytes'] <= 0 or
+            state.get('reserved_kv_bytes') != cache['pool_bytes']):
+        raise RuntimeError('invalid Attention DP/EP paged KV capacity')
+    if active and cache.get('attention_backend') not in ('native_paged', 'flashinfer_paged'):
+        raise RuntimeError('missing paged Attention execution evidence')
 
 
 class RoundTransport(Qwen3ProcessSession):
@@ -31,6 +52,11 @@ class RoundTransport(Qwen3ProcessSession):
             raise ValueError('batch_invariant must be boolean')
         super().__init__(*args, **kwargs)
         self.batch_invariant = batch_invariant
+        # 直接构造卸载会话时，显式页池容量也可能只存在于 worker 私有环境中。
+        env = os.environ if self.environment is None else self.environment
+        config = json.loads(env.get('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', '{}'))
+        if self.cache_tokens == -1 and config.get('mode') == 'paged' and config.get('tokens', -1) > 0:
+            self.cache_tokens = config['tokens']
 
     def _send_cancel(self):
         pass
@@ -47,6 +73,10 @@ class RoundTransport(Qwen3ProcessSession):
                        '--devices', ','.join(map(str, self.devices)), '--session-fd', str(child.fileno()),
                        '--cuda-graph', str(int(self.cuda_graph)), '--prefix-cache', str(int(self.prefix_cache)),
                        '--timeout-ms', str(max(1, int(self.timeout * 1000)))]
+            if self.page_size > 0:
+                command += ['--page-size', str(self.page_size)]
+            if self.cache_tokens > 0:
+                command += ['--tokens', str(self.cache_tokens)]
             if self.batch_invariant:
                 command += ['--batch-invariant', '1']
             (self.output / 'command.txt').write_text(shlex.join(command) + '\n')
@@ -65,6 +95,17 @@ class RoundTransport(Qwen3ProcessSession):
                     len({w['pid'] for w in workers}) != len(workers)):
                 raise RuntimeError('invalid Attention DP/EP startup response')
             validate_batch_invariant_ready(self.ready, self.batch_invariant)
+            states = self.ready.get('states')
+            if not isinstance(states, list) or len(states) != len(workers):
+                raise RuntimeError('missing Attention DP/EP paged KV state')
+            for state in states:
+                validate_paged_state(state)
+                cache = state['prefix_cache']
+                page = self.page_size if self.page_size > 0 else 128
+                tokens = self.cache_tokens if self.cache_tokens > 0 else state['context_limit']
+                if (cache['page_len'] != page or cache['max_pages'] != (tokens + page - 1) // page or
+                        state['free_pages'] != cache['max_pages'] or state['request_active']):
+                    raise RuntimeError('Attention DP/EP startup KV configuration mismatch')
             (self.output / 'ready.json').write_text(json.dumps(self.ready, indent=2))
             self.state = 'ready'
             return self
@@ -77,6 +118,18 @@ class RoundTransport(Qwen3ProcessSession):
         result = self._exchange(dict(id=self._next_id, op=op, **fields))
         if result.get('status') != 'PASS':
             raise RuntimeError(f'MoE round failed: {result}')
+        if op == 'step':
+            states = result.get('states', [])
+            if len(states) != len(self.devices):
+                raise RuntimeError('missing Attention DP/EP replica evidence')
+            for state, step in zip(states, fields['steps']):
+                validate_paged_state(state, active=step['action'] in (1, 2), check_directory=step['action'] == 1)
+                # 非 PD 会话没有独立的在途引用，各层 K/V 的占用必须与实际历史长度一致。
+                cache = state['prefix_cache']
+                occupied = (state['request_tokens'] + cache['page_len'] - 1) // cache['page_len']
+                if (state['free_pages'] + occupied != cache['max_pages'] or
+                        state['request_kv_bytes'] * cache['max_pages'] != cache['pool_bytes'] * occupied):
+                    raise RuntimeError('paged KV length, allocation and reference counts disagree')
         return result
 
     def close(self):
@@ -85,7 +138,8 @@ class RoundTransport(Qwen3ProcessSession):
             self.shutdown = self.exchange('shutdown')
             if self.shutdown.get('shutdown_complete') is not True or any(
                     s['request_active'] or s['reserved_kv_bytes'] or s['workspace_bytes'] or
-                    s['prefix_cache']['device_bytes'] for s in self.shutdown['states']):
+                    s['prefix_cache']['device_bytes'] or s['prefix_cache']['pool_bytes'] or
+                    s['prefix_cache']['active_pages'] for s in self.shutdown['states']):
                 raise RuntimeError('MoE shutdown leaked device resources')
             if wait_case(self._process, self.timeout) != 0:
                 raise RuntimeError('MoE coordinator exited with failure')
@@ -101,7 +155,8 @@ class QwenMoeProcessSession:
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False,
                  cuda_graph=False, prefix_cache=False, routing='load', queue_size=8,
-                 request_log=True, environment=None, trace_token_positions=None, batch_invariant=False):
+                 request_log=True, environment=None, trace_token_positions=None, batch_invariant=False,
+                 page_size=-1, cache_tokens=-1):
         if trace_token_positions is not None:
             if (not trace or not isinstance(trace_token_positions, (list, tuple)) or
                     not trace_token_positions or any(type(x) is not int or x < 1 for x in trace_token_positions) or
@@ -114,7 +169,7 @@ class QwenMoeProcessSession:
             raise ValueError('queue_size must be positive')
         self._transport = RoundTransport(binary, worker, model, devices, output, timeout=timeout,
             cuda_graph=cuda_graph, prefix_cache=prefix_cache, request_log=request_log, environment=environment,
-            batch_invariant=batch_invariant)
+            batch_invariant=batch_invariant, page_size=page_size, cache_tokens=cache_tokens)
         self.batch_invariant = batch_invariant
         self.concurrency = len(self._transport.devices)
         if self.concurrency not in (1, 2, 4):
@@ -172,6 +227,9 @@ class QwenMoeProcessSession:
         with self._condition:
             if self.state != 'ready' or self._stopping:
                 raise RuntimeError(f'MoE session is {self.state}: {self.failure}')
+            capacity = len(request['token_ids']) + request['max_new_tokens'] - 1
+            if capacity > self._states[0]['context_limit']:
+                raise ValueError('request exceeds Attention DP/EP KV context limit')
             if len(self._pending) + sum(j is not None for j in self._slots) >= self.queue_size + self.concurrency:
                 raise ValueError('Attention DP/EP request queue is full')
             self._job_id += 1
@@ -181,8 +239,8 @@ class QwenMoeProcessSession:
                 def score(rank):
                     waiting = sum(item.get('assigned_rank') == rank for item in self._pending)
                     active = self._slots[rank]
-                    used = len(active['request']['token_ids']) + max(0, len(active['tokens']) - 1) if active else 0
-                    usage = used / float(MAX_CONTEXT_TOKENS)
+                    state = self._states[rank]
+                    usage = 1.0 - state['free_pages'] / state['prefix_cache']['max_pages']
                     return waiting + int(active is not None) + waiting * 6 * max(0.0, usage - 0.5)
                 job['assigned_rank'] = min(order, key=score)
                 self._cursor = (job['assigned_rank'] + 1) % self.concurrency
@@ -245,7 +303,8 @@ class QwenMoeProcessSession:
         order = sorted(free, key=lambda rank: (rank - self._cursor) % self.concurrency)
         def score(rank):
             best = 0
-            for entry in self._states[rank]['prefix_cache']['snapshots']:
+            cache = self._states[rank]['prefix_cache']
+            for entry in cache['snapshots']:
                 if entry['position_begin'] != 0:
                     continue
                 same = 0
@@ -254,7 +313,7 @@ class QwenMoeProcessSession:
                         break
                     same += 1
                 best = max(best, same)
-            return best
+            return best // cache['page_len'] * cache['page_len']
         rank = max(order, key=score) if self.routing == 'prefix' else order[0]
         self._cursor = (rank + 1) % self.concurrency
         return rank
@@ -333,6 +392,7 @@ class QwenMoeProcessSession:
                 elif active:
                     job['tokens'].append(token)
                     item = dict(token_id=token, round_ms=result['round_ms'], execution=result['execution'],
+                                attention_backend=state['prefix_cache']['attention_backend'],
                                 elapsed_ms=(time.monotonic() - job['start']) * 1000)
                     if round_trace and (self.trace_token_positions is None or len(job['tokens']) in self.trace_token_positions):
                         values = result['logits'][rank]

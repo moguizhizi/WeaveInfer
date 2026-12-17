@@ -1,6 +1,7 @@
 """三级接受调度的纯Python检查；替换GPU/子进程，不编译或加载模型。"""
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import copy
 import io
 import json
 from pathlib import Path
@@ -25,6 +26,9 @@ class AllAlignmentTests(unittest.TestCase):
             argv = ['runner', '--binary', '/unused', '--worker', '/unused', '--model', str(root),
                     '--build-cache', str(cache), '--requests', str(requests), '--output', str(root / 'out'),
                     '--alignment-policy', 'all']
+            # 热请求需要一个完整页和至少一个待重算的 Token。
+            actual, expected = copy.deepcopy(actual), copy.deepcopy(expected)
+            actual['request']['token_ids'] = expected['request']['token_ids'] = [0, 0]
             calls, stages, snapshots = [], [], []
             tokenizer = SimpleNamespace(decode=lambda tokens, **kw: str(tokens))
             transformers = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
@@ -50,7 +54,7 @@ class AllAlignmentTests(unittest.TestCase):
                     mock.patch('weaveinfer.qwen3_process_chat.prepare_request', return_value=actual['request']), \
                     mock.patch.object(runner, 'case_process', side_effect=reference_process), \
                     mock.patch.object(runner, 'wait_case', side_effect=generation_error, return_value=0), \
-                    mock.patch.object(runner.Suite, 'session', side_effect=lambda *a: nullcontext(
+                    mock.patch.object(runner.Suite, 'session', side_effect=lambda *a, page_size: nullcontext(
                         Session(actual, calls, prefix_reused))), \
                     mock.patch.object(runner, 'run_numeric_reference', side_effect=AssertionError('numeric must not run')) as numeric, \
                     mock.patch.object(runner, 'save_report', side_effect=save), \

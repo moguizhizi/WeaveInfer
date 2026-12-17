@@ -1,6 +1,7 @@
 """联合调度的协议模拟测试：不加载 CUDA、不编译；GPU 数值另由服务器验收。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import copy
 import json
 from pathlib import Path
@@ -17,13 +18,21 @@ from weaveinfer import qwen_moe_process_session as moe
 
 
 class FakeTransport:
+    """模拟每个 Attention 副本的独立分页目录与图状态，随测试会话创建和释放。"""
     def __init__(self, binary, worker, model, devices, output, **options):
         self.devices = list(map(int, devices.split(',')))
         self.graph = options['cuda_graph']
+        self.page_size = options['page_size'] if options['page_size'] > 0 else 128
+        self.cache_tokens = options['cache_tokens'] if options['cache_tokens'] > 0 else 2048
+        pages = (self.cache_tokens + self.page_size - 1) // self.page_size
         self.history, self.trace_flags, self.fail, self.delay = [], [], False, 0.003
         self.states = [dict(request_active=False, request_tokens=0, request_capacity=0, request_kv_bytes=0,
-                            reserved_kv_bytes=0, workspace_bytes=0, captures=0, replays=0,
-                            prefix_cache=dict(snapshots=[], entries=0, device_bytes=0)) for _ in self.devices]
+                            reserved_kv_bytes=pages * 4, workspace_bytes=0, captures=0, replays=0,
+                            context_limit=min(self.cache_tokens, 2048), free_pages=pages,
+                            prefix_cache=dict(snapshots=[], entries=0, device_bytes=0, max_pages=pages,
+                                              page_len=self.page_size, directory_version=2, pool_bytes=pages * 4,
+                                              cache_layout='paged', attention_backend='native_paged'))
+                       for _ in self.devices]
         self.ready = dict(backend=moe.BACKEND, states=self.states, workers=[],
                           cancellation='round_boundary', token_events=True)
         self.current = [0] * len(self.devices)
@@ -38,7 +47,7 @@ class FakeTransport:
         if op == 'clear_prefix_cache':
             assert not any(s['request_active'] for s in self.states)
             for s in self.states:
-                s['prefix_cache'] = dict(snapshots=[], entries=0, device_bytes=0)
+                s['prefix_cache'].update(snapshots=[], entries=0, device_bytes=0)
             return dict(states=copy.deepcopy(self.states))
         steps = fields['steps']
         self.history.append(copy.deepcopy(steps))
@@ -52,7 +61,10 @@ class FakeTransport:
                 self.current[i] = step['token_ids'][0]
                 state.update(request_active=True, request_tokens=len(step['token_ids']),
                              request_capacity=step['capacity'], request_kv_bytes=step['capacity'] * 4)
-                state['prefix_cache']['snapshots'] = [dict(position_begin=0, token_ids=step['token_ids'])]
+                length = len(step['token_ids']) // self.page_size * self.page_size
+                if length:
+                    state['prefix_cache'].update(entries=1, snapshots=[
+                        dict(position_begin=0, token_ids=step['token_ids'][:length])])
             elif action == 2:
                 assert state['request_active']
                 state['request_tokens'] += 1
@@ -60,6 +72,8 @@ class FakeTransport:
                 state.update(request_active=False, request_tokens=0, request_capacity=0, request_kv_bytes=0)
             else:
                 assert not state['request_active']
+            state['free_pages'] = state['prefix_cache']['max_pages'] - (
+                state['request_tokens'] + self.page_size - 1) // self.page_size
             if graph:
                 state['replays'] += 1
                 state['captures'] = 1
@@ -79,6 +93,36 @@ class FakeTransport:
 def request(token=1, length=4):
     return dict(token_ids=[token, 2, 3], max_new_tokens=length, top_k=0, top_p=1.0,
                 temperature=0.0, seed=0, eos_token_ids=[])
+
+
+class PagedTransportTests(unittest.TestCase):
+    """沿用真实命令组装和证据校验，仅替代子进程与套接字收发。"""
+
+    def test_native_page_options_and_allocations(self):
+        state = FakeTransport('', '', '', '0', '', cuda_graph=False, page_size=64, cache_tokens=129).states[0]
+        ready = dict(status='PASS', event='ready', backend=moe.BACKEND, protocol=1, model_load_count=1,
+                     workers=[dict(rank=0, device=0, pid=123)], states=[state])
+        with tempfile.TemporaryDirectory() as root, patch.object(
+                moe, 'isolated_process', return_value=nullcontext(Mock(returncode=0))) as launch:
+            transport = moe.RoundTransport('binary', 'worker', 'model', '0', Path(root) / 'out',
+                                           page_size=64, cache_tokens=129)
+            with patch.object(transport, '_read', return_value=ready):
+                transport.__enter__()
+            try:
+                self.assertEqual(launch.call_args.args[0][-4:], ['--page-size', '64', '--tokens', '129'])
+                active = dict(state, request_tokens=65, request_active=True, request_kv_bytes=8, free_pages=1)
+                with patch.object(transport, '_exchange', return_value=dict(status='PASS', states=[active])):
+                    transport.exchange('step', steps=[dict(action=1)])
+                    active['free_pages'] = 0
+                    with self.assertRaisesRegex(RuntimeError, 'reference counts'):
+                        transport.exchange('step', steps=[dict(action=2)])
+            finally:
+                transport._dispose('closed')
+
+    def test_private_offload_capacity(self):
+        env = dict(WEAVEINFER_WORKER_WEIGHT_OFFLOAD=json.dumps(dict(mode='paged', tokens=4096)))
+        transport = moe.RoundTransport('binary', 'worker', 'model', '0', 'out', environment=env)
+        self.assertEqual(transport.cache_tokens, 4096)
 
 
 class MoeSessionTests(unittest.TestCase):
@@ -117,7 +161,7 @@ class MoeSessionTests(unittest.TestCase):
 
     def test_joint_round_trace_is_optional_and_keeps_begin_counts(self):
         """/** 记录提交给原生的Token数而非推测Prefix命中后的行数；非trace请求不增加诊断输出。 */"""
-        with self.session(trace=True, prefix_cache=True, routing='prefix') as session:
+        with self.session(trace=True, prefix_cache=True, routing='prefix', page_size=2) as session:
             session.generate(request())
             result = session.generate(request())
             self.assertEqual(result['steps'][0]['joint_round']['submitted_token_counts'], [3, 0, 0, 0])
@@ -236,7 +280,7 @@ class MoeSessionTests(unittest.TestCase):
             self.assertFalse(session._transport.history)
 
     def test_prefix_route_and_drain_clear(self):
-        with self.session(prefix_cache=True, routing='prefix') as session:
+        with self.session(prefix_cache=True, routing='prefix', page_size=2) as session:
             a = session.generate(request(3))
             b = session.generate(request(3))
             self.assertEqual(a['dp_rank'], b['dp_rank'])
@@ -246,6 +290,36 @@ class MoeSessionTests(unittest.TestCase):
                 future.result(5)
             session.clear_prefix_cache()
             self.assertTrue(all(not s['prefix_cache']['snapshots'] for s in session._states))
+
+    def test_prefix_route_counts_only_complete_pages_and_excludes_final_token(self):
+        with self.session(prefix_cache=True, routing='prefix') as session:
+            for rank, length in enumerate((128, 150, 256)):
+                ids = [1] * length + [2] * (256 - length)
+                session._states[rank]['prefix_cache']['snapshots'] = [dict(position_begin=0, token_ids=ids)]
+            for length, winner in ((127, 3), (128, 3), (129, 0), (255, 0), (256, 0), (257, 2)):
+                session._cursor = 3
+                self.assertEqual(session._rank([0, 1, 2, 3], dict(token_ids=[1] * length)), winner)
+
+    def test_rounded_pool_does_not_extend_context(self):
+        with self.session(page_size=128, cache_tokens=129) as session:
+            self.assertEqual(session._states[0]['free_pages'], 2)
+            with self.assertRaisesRegex(ValueError, 'context limit'):
+                session.generate(request(length=128))
+            self.assertFalse(session._transport.history)
+            self.assertEqual(session.generate(request())['status'], 'PASS')
+
+    def test_paged_evidence_rejects_fallback_and_bad_counts(self):
+        with self.session() as session:
+            state = session._states[0]
+            moe.validate_paged_state(state, active=True)
+            for key, value in (('cache_layout', 'continuous'), ('directory_version', 1),
+                               ('attention_backend', ''), ('max_pages', 0), ('pool_bytes', 0)):
+                invalid = copy.deepcopy(state)
+                invalid['prefix_cache'][key] = value
+                with self.assertRaises(RuntimeError):
+                    moe.validate_paged_state(invalid, active=True)
+            with self.assertRaises(RuntimeError):
+                moe.validate_paged_state(dict(state, free_pages=17))
 
     def test_group_failure_unblocks_all_and_forbids_reuse(self):
         session = self.session().__enter__()
@@ -304,14 +378,21 @@ class MoeSessionTests(unittest.TestCase):
         transformers.AutoTokenizer.from_pretrained.return_value = tokenizer
         args = make_normal_parser('moe factory').parse_args([str(self.root), '--tp-backend', 'process',
             '--attention-dp', '4', '--ep', '4', '--tp', '1', '--tp-output', str(self.root / 'output'),
+            '--page_size', '64', '--tokens', '4096', '--kv-cache-layout', 'paged',
             '--tp-timeout', '3', '--tp-request-timeout', '2', '--tp-queue-size', '1', '--tp-request-log', 'off'])
         with patch.dict(sys.modules, {'transformers': transformers}), \
                 patch('weaveinfer.parallel_config.cuda_inventory', return_value=inventory()), \
                 patch('weaveinfer.process_tp.native_binary', return_value=Path(sys.executable)), \
                 patch.dict('os.environ', {'CUDA_VISIBLE_DEVICES': '0,1,2,3'}):
+            invalid = copy.deepcopy(args)
+            invalid.kv_cache_layout = 'continuous'
+            with self.assertRaisesRegex(ValueError, 'continuous KV'):
+                make_normal_llm_model(invalid)
             with make_normal_llm_model(args) as model, ThreadPoolExecutor(4) as pool:
                 self.assertIsInstance(model, ProcessMoeModel)
                 self.assertEqual(model.concurrency, 4)
+                self.assertEqual(model.session._transport.page_size, 64)
+                self.assertEqual(model.session._transport.cache_tokens, 4096)
                 results = list(pool.map(lambda _: model.response('你好', max_length=6), range(4)))
                 self.assertEqual(results, ['答'*6]*4)
                 self.assertEqual(''.join(model.stream_response('你好', max_length=4)), '答'*4)

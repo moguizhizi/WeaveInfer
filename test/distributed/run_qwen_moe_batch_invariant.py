@@ -69,10 +69,12 @@ def verify_paths(session, reports, graph, cache):
     for result in reports:
         if result.get('status') != 'PASS' or len(result['token_ids']) != result['request']['max_new_tokens']:
             raise AssertionError('request did not complete the fixed output workload')
-        reuse = result['states'][result['dp_rank']]['prefix_cache']['last_reused_tokens']
+        directory = result['states'][result['dp_rank']]['prefix_cache']
+        reuse = directory['last_reused_tokens']
         if cache == 'off' and reuse:
             raise AssertionError('disabled prefix cache reused tokens')
-        if cache == 'hot' and reuse != len(result['request']['token_ids']) - 1:
+        if cache == 'hot' and (not reuse or reuse != (
+                len(result['request']['token_ids']) - 1) // directory['page_len'] * directory['page_len']):
             raise AssertionError('hot prefix cache did not reuse the expected prefix for this request')
 
 

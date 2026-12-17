@@ -37,7 +37,7 @@ class PerformanceTests(unittest.TestCase):
             sessions, snapshots = [], []
             original_save = runner.save_report
 
-            def session(model, world, graph, prefix, trace, routing):
+            def session(model, world, graph, prefix, trace, routing, page_size):
                 """/** 提供正式输出结构并注入路径/输出错误，验证原有测速检查仍会拒绝。 */"""
                 if fault == 'interrupt' and len(sessions) == 1:
                     raise KeyboardInterrupt()
@@ -60,7 +60,7 @@ class PerformanceTests(unittest.TestCase):
                     self.assertIn(length, lengths)
                     expected_prompt = [index % 4 + 1 for index in range(length)]
                     self.assertEqual(request, runner.request(expected_prompt, generated))
-                    reused = length - 1 if prefix else 0
+                    reused = (length - 1) // page_size * page_size if prefix else 0
                     if graph and fault == 'cache':
                         reused = 1
                     count = generated - 1 if fault == 'length' else generated

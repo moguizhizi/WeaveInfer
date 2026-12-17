@@ -49,6 +49,11 @@ def require(value, message):
         raise AssertionError(message)
 
 
+def page_length_for_prompt(prompt_length):
+    """/** 长输入使用生产默认页长，短输入显式使用小页，确保热缓存测试能复用整页。 */"""
+    return 128 if prompt_length > 128 else 16 if prompt_length > 16 else 1
+
+
 def request(ids, length=8):
     """/** 固定贪心、禁用EOS，便于不同执行模式使用相同工作量和完整Token历史。 */"""
     return dict(token_ids=ids, max_new_tokens=length, eos_token_ids=[], temperature=0.0,
@@ -239,14 +244,14 @@ class Suite:
         return dict(summary=summary, comparison=result, actual=report,
                     reference_file=str(reference_path), reference_request=index)
 
-    def session(self, model, world, graph=False, prefix=False, trace=True, routing='round_robin'):
+    def session(self, model, world, graph=False, prefix=False, trace=True, routing='round_robin', page_size=-1):
         """/** 新建独立权重生命周期，不复用旧结果目录；不自动编译或下载。 */"""
         self.counter += 1
         mode = {'batch_invariant': True} if getattr(self.args, 'batch_invariant', False) else {}
         return QwenMoeProcessSession(self.args.binary, self.args.worker, model,
             ','.join(map(str, range(world))), self.output / f'session-{self.counter:04d}',
             cuda_graph=graph, prefix_cache=prefix, routing=routing, timeout=self.args.timeout,
-            trace=trace, request_log=trace, queue_size=16, **mode)
+            trace=trace, request_log=trace, queue_size=16, page_size=page_size, **mode)
 
     def generation_alignment(self, model, requests, tokenizer):
         """/**
@@ -260,6 +265,8 @@ class Suite:
          * @return 无；任一请求或执行路径失败均保留FAIL行，并由main返回非零。
          */"""
         require(requests, 'empty generation request set')
+        page = page_length_for_prompt(len(requests[0]['token_ids']))
+        self.metadata.update(kv_layout='paged', page_size=page)
         require(self.args.alignment_topk == 5 and self.args.near_tie_tol == 0.1,
                 'generation cascade requires Top-5 and near-tie tolerance 0.1')
         # 四种模式各两轮请求、四次执行检查、两次Prefix路由。
@@ -308,7 +315,7 @@ class Suite:
 
                 def run(_):
                     """/** 运行同一公开会话的首次、重复及前缀命中请求，并核对执行路径。 */"""
-                    with self.session(model, 4, graph, prefix) as session:
+                    with self.session(model, 4, graph, prefix, page_size=page) as session:
                         self.metadata['workers'] = session.ready['workers']
                         for phase in ('cold', 'warm'):
                             reports = ([session.generate(r) for r in requests] if not graph and not prefix
@@ -320,7 +327,8 @@ class Suite:
                         if prefix:
                             session.routing = 'prefix'
                             hot = session.generate(requests[0])
-                            require(hot['states'][hot['dp_rank']]['prefix_cache']['last_reused_tokens'] > 0,
+                            reused = hot['states'][hot['dp_rank']]['prefix_cache']['last_reused_tokens']
+                            require(reused > 0 and reused == (len(requests[0]['token_ids']) - 1) // page * page,
                                     'prefix route request did not reuse cached tokens')
                             # 再次生成也不使用教师强制；候选验收仍使用相同HF独立参考。
                             def hot_check(_):
@@ -345,7 +353,8 @@ class Suite:
                 name = f'{model.name}_ep{world}_graph{int(graph)}_prefix{int(prefix)}{case_suffix}'
                 def run(metrics):
                     nonlocal baseline
-                    with self.session(model, world, graph, prefix) as session:
+                    page = page_length_for_prompt(len(requests[0]['token_ids']))
+                    with self.session(model, world, graph, prefix, page_size=page) as session:
                         self.metadata['workers'] = session.ready['workers']
                         reports = batch(session, requests, baseline)
                         if baseline is None:
@@ -441,11 +450,13 @@ class Suite:
                 require(len(boundary['token_ids']) == 1, '2048 boundary failed')
                 session.routing = 'prefix'
                 session.clear_prefix_cache()
-                session.generate(request([4, 5, 6], 3))
-                partial = session.generate(request([4, 5, 7, 8], 3))
-                require(partial['states'][partial['dp_rank']]['prefix_cache']['last_reused_tokens'] == 2, 'partial prefix not reused')
+                shared = [4, 5] * 75
+                session.generate(request(shared + [6], 3))
+                partial = session.generate(request(shared + [7, 8], 3))
+                require(partial['states'][partial['dp_rank']]['prefix_cache']['last_reused_tokens'] == 128,
+                        'expected 128 reused tokens for 150 common tokens')
                 session.clear_prefix_cache()
-                cold = session.generate(request([4, 5, 7, 8], 3), teacher_forced_tokens=partial['token_ids'][:-1])
+                cold = session.generate(request(shared + [7, 8], 3), teacher_forced_tokens=partial['token_ids'][:-1])
                 for index, (a, b) in enumerate(zip(partial['steps'], cold['steps'])):
                     for x, y in zip(a['logits'], b['logits']):
                         error = abs(x-y)
@@ -455,8 +466,8 @@ class Suite:
                         metrics['failed'] += int(error > .008 + .008*abs(y))
                 require(not metrics['failed'], 'partial prefix changed actual logits')
                 for i in range(12):
-                    session.generate(request([4, 5, i], 2))
-                require(all(s['prefix_cache']['entries'] <= 8 for s in session._states) and
+                    session.generate(request([i] * 1024, 2))
+                require(all(s['prefix_cache']['entries'] <= s['prefix_cache']['max_pages'] for s in session._states) and
                         any(s['prefix_cache']['evictions'] > 0 for s in session._states), 'prefix LRU not exercised')
                 session.clear_prefix_cache()
             return dict(shutdown=session.shutdown)
@@ -573,7 +584,8 @@ class Suite:
         for prompt_length, graph, cache, concurrency in cases:
             prefix = 'perf' if lengths == [32] and output_tokens == 16 else f'perf_prompt{prompt_length}_output{output_tokens}'
             name = f'{prefix}_graph{int(graph)}_cache_{cache}_concurrency{concurrency}'
-            record = dict(samples_ms=[], responses=[], warmup=1, iterations=1, repeats=5,
+            page = page_length_for_prompt(prompt_length)
+            record = dict(samples_ms=[], responses=[], warmup=1, iterations=1, repeats=5, page_size=page,
                           prompt_length=prompt_length, output_tokens=output_tokens, concurrency=concurrency,
                           cuda_graph=graph, cache_state=cache)
             if graph:
@@ -584,7 +596,8 @@ class Suite:
                 jobs = [request(prompts[prompt_length], output_tokens) for _ in range(concurrency)]
                 raw, responses = record['samples_ms'], record['responses']
                 record['requests'] = jobs
-                with self.session(model, 4, graph, cache != 'off', trace=False, routing='prefix' if cache != 'off' else 'round_robin') as session:
+                with self.session(model, 4, graph, cache != 'off', trace=False, page_size=page,
+                                  routing='prefix' if cache != 'off' else 'round_robin') as session:
                     record['session_output'] = str(session.output)
                     batch(session, jobs)  # 一次相同工作量warmup。
                     if cache == 'hot':
@@ -622,7 +635,9 @@ class Suite:
                 reuse = [sorted(r['states'][r['dp_rank']]['prefix_cache']['last_reused_tokens'] for r in run) for run in responses]
                 record['reused_tokens'] = reuse
                 if cache == 'hot':
-                    require(all(value == len(jobs[0]['token_ids'])-1 for run in reuse for value in run), 'hot benchmark did not hit warm cache')
+                    expected_reuse = (prompt_length - 1) // page * page
+                    require(expected_reuse > 0 and all(value == expected_reuse for run in reuse for value in run),
+                            'hot benchmark did not hit warm cache')
                 if cache == 'off':
                     require(not any(value for run in reuse for value in run), 'disabled cache reused tokens')
                 if graph:

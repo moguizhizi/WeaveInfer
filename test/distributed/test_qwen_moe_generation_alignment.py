@@ -49,14 +49,17 @@ class RunnerTests(unittest.TestCase):
                                          alignment_policy=policy, alignment_topk=5, near_tie_tol=tolerance,
                                          performance=performance)
             reference_path = root / 'transformers-generation.json'
-            reference_path.write_text(json.dumps(dict(reports=[expected], metadata={})))
             calls = []
+            # 两个输入 Token 配一 Token 页，末 Token 留给重算。
+            actual, expected = copy.deepcopy(actual), copy.deepcopy(expected)
+            actual['request']['token_ids'] = expected['request']['token_ids'] = [0, 0]
+            reference_path.write_text(json.dumps(dict(reports=[expected], metadata={})))
             session = Session(actual, calls, prefix_reused)
             tokenizer = SimpleNamespace(decode=lambda tokens, **kwargs: str(tokens))
             console = io.StringIO()
             with mock.patch.object(runner, 'case_process', return_value=nullcontext()) as reference_process, \
                     mock.patch.object(runner, 'wait_case', return_value=reference_exit), \
-                    mock.patch.object(suite, 'session', side_effect=lambda *a: nullcontext(session)), \
+                    mock.patch.object(suite, 'session', side_effect=lambda *a, **kw: nullcontext(session)), \
                     redirect_stdout(console):
                 suite.generation_alignment(root, [actual['request']], tokenizer)
             summary = json.loads((root / 'summary.json').read_text())

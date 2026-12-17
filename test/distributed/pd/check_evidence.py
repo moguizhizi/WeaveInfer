@@ -22,9 +22,9 @@ def fixture(size, rank=None, *, cold=False, page_len=128):
     ready = dict(backend="qwen_moe_attention_dp_ep" if attention else "qwen3_process_generate_cublas_nccl",
                  workers=workers)
     session = SimpleNamespace(ready=ready, devices=[2 * rank] if attention else [2 * i for i in range(size)],
-                              rank=rank, storage="continuous" if attention else "paged")
+                              rank=rank, storage="paged", page_size=page_len)
     states = [dict(enabled=False, allreduce=dict(enabled=False),
-                   prefix_cache=dict(enabled=False, page_len=0 if attention or cold else page_len))
+                   prefix_cache=dict(enabled=False, page_len=0 if cold else page_len))
               for _ in range(1 if attention else size)]
     calls = []
 
@@ -50,6 +50,8 @@ def snapshot(size, rank=None):
     replica = result["replicas"][0]
     expected = size if rank is None else 1
     assert len(replica["workers"]) == len(replica["states"]) == len(replica["devices"]) == expected
+    assert replica["storage"] == "paged"
+    assert all(state["prefix_cache"]["page_len"] == 128 for state in replica["states"])
     assert calls == ["usage", "cache"]
     assert service.replicas[0].session.ready == original, "shared ready metadata was modified"
     if rank is None:

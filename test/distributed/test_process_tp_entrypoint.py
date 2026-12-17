@@ -188,7 +188,8 @@ class ProcessEntryTests(unittest.TestCase):
 
     def test_cli_config_file_selects_same_backend_and_model(self):
         config = self.root / 'options.json'
-        config.write_text(json.dumps(vars(self.args())))
+        # 配置文件只传公开选项，不能把解析器内部的后端标记写回 JSON。
+        config.write_text(json.dumps({k: v for k, v in vars(self.args()).items() if not k.startswith('_')}))
         with mock.patch('sys.argv', ['weaveinfer', 'run', str(config), '--prompt', '你好', '--max-new-tokens', '1']), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             cli.main()

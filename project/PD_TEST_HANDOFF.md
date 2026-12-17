@@ -9,10 +9,55 @@ C.66392519，四卡 V100，提交 `14ba9af0`。用户已回传 [跨设备传输]
 
 用户回传 [原生 Eager 生成](TODO.md#kv-02i4) 和 [原生 Decode Graph 生成](TODO.md#kv-02i5)
 各 24/24 exact，退出码均为 0，Graph 核实 192 步。两轮均未附目录。
-接续 [P 端前缀复用与 Graph 生成](TODO.md#kv-02i6) 前，先查服务器已有的 `*_kv02_pd_prefix_*`
-目录、退出码、`kv02_gpu.lock` 和 GPU 占用。从 `*_kv02_pd_graph_*` 中定位 24 条 exact 的成功归档，
-复用 [进程构建](TODO.md#kv-02c) 和 [HF 参考](TODO.md#kv-02a)，保留两轮原始证据。
-不重跑已完成的传输，也不恢复暂停的 TP1→EP2 旧矩阵。
+用户回传 [P 端前缀复用与 Graph 生成](TODO.md#kv-02i6) 和 [前缀复用与 Eager 生成](TODO.md#kv-02i7)
+各 32/32 exact、24/24 重复请求命中、256 步，退出码均为 0，未附目录。两轮均传完整 Prompt KV，
+[D 端免重复传输](TODO.md#pd-36) 独立跟踪。七轮共 145 项，其中传输 33 项，生成 112 条，
+与 HF 对照的 896 个输出 Token 全部一致。范围限本轮原生会话，不含 HTTP 路由。
+
+不重跑上述七轮，也不恢复暂停的 TP1→EP2 旧矩阵。用户另回传 [位置隔离](TODO.md#kv-02e1)
+16/16、[LRU 淘汰](TODO.md#kv-02e2) 32/32，共 48 条与 CPU 参考逐 Token 一致，退出码 0。
+用户回传 [Idle 与 Hold 期间的页内容检查](TODO.md#kv-02f1) 12/12 PASS，12 条生成均为 exact，
+48 次回放，PID 13492 已退出，退出码 0。目录为 `test/distributed/results/20261217T130524Z_kv02_graph_guard_aa2e88c8/`。
+用户回传 [负载评分路由](TODO.md#kv-02g1) 48/48 exact，EP2、EP4 的 Eager 和 Decode Graph
+选择一致，PID 13739 已退出，退出码 0。目录为 `test/distributed/results/20261217T130959Z_kv02_load_route_cf2b0a53/`。
+用户回传 [专家卸载与页池显存预算](TODO.md#kv-02k) 12/12 PASS，11 项生成 exact，手动两槽后
+KV 预留不足按预期拒绝，退出码 0。14149 为负例 worker PID，回传未附运行目录。
+用户回传 [分页压力与回收](TODO.md#kv-02l) 48/48 PASS，32 次抢占、32 次取消，
+448 个输出 Token 与 CPU 参考一致，退出码 0。回传未附运行目录。等待期间取消的 16 项计入两类。
+
+第 18 轮 [分页执行性能](TODO.md#kv-02m) PID 17339 已结束。用户回传 16/18 PASS，退出码 1。
+目录为 `test/distributed/results/20261217T133021Z_kv02_perf_1b5f6b37/20261217T133021Z_moe_full_ec07c372/`。
+用户已只读复核其中的 `perf_prompt512_output128_graph{0,1}_cache_hot_concurrency{4,8}.json` 四份报告。
+并发 4 第 3、4、5 批各 1 对不同，并发 8 第 2、5 批各 2 对不同。七对均为 rank 0，
+第 19 个生成 Token 首次不同，Graph 为 1，Eager 为 3。两项都通过了每条复用 384 Token 的检查。
+同配置 Eager 和 Graph 内部都出现多种完整输出，详见 [并发 4](TODO.md#kv-02m4) 和 [并发 8](TODO.md#kv-02m5)。
+用户已回传 [rank 0 准入复核](TODO.md#kv-02m6)。30 条记录按前六步耗时和结束快照推断，
+1+3 的 21 条均为 V1，2+2 的 8 条均为 V2，3+1 仅 1 条为 V3。第 2 步全部为 Eager。
+上述对应关系只限热缓存。用户已回传[按实际命中长度复核](TODO.md#kv-02m8)，rank 0 未命中
+50 条均为 V3，命中 384 的 40 条为 V1 29 条、V2 8 条、V3 3 条。同为推断的 2+2 且命中 384，
+热缓存 8 条均为 V2，冷启动批内命中 6 条均为 V1。相对 V3，V1、V2 分别在第 19、86 个 Token 首次不同。
+原测速未记录完整调度轨迹或 logits，不据耗时推定因果。
+
+用户已回传[固定准入复核](TODO.md#kv-02m7)，PID 36439 已结束，目录为
+`test/distributed/results/20261217T143958Z_kv02_fixed22_41635d1a/`。12 批共 48 条，
+相对各 rank 首批 Eager 冷启动 20 条不同，退出码 1。rank 0 两种首次写入均为 V3，首步分数摘要已不同。
+固定 2+2 读取，1+3 写入后两次均为 V2，2+2 写入后两次均为 V1。用户已只读核对 12 份逐批 JSON
+和 48 份 rank 0 FP32 文件。[模式对照](TODO.md#kv-02m7a) 24/24 对、[重复读取](TODO.md#kv-02m7b)
+16/16 对、[不同写入组合冷启动](TODO.md#kv-02m7c) 8/8 对输出一致。[不同写入后命中](TODO.md#kv-02m7d)
+16 对全部不同。相应 rank 0 同历史分数逐字节相同的对数依次为 24/24、16/16、0/8、0/12。
+无需重复 FIXED22。
+
+用户回传 `test/distributed/results/20261217T145404Z_kv02_page_bytes_15fad096/`，
+PID 39315 已结束，10 项中 9 项通过，退出码 1。rank 0 [复用前后](TODO.md#kv-02m9) 6/6 对、
+[重复 1+3 写入](TODO.md#kv-02m10a) 2/2 对均逐字节相同。[默认路径 1+3 对 2+2](TODO.md#kv-02m10)
+首次写入已有 32,303,814 个 FP16 元素不同，最早见层索引 1 的 K，最大绝对误差 0.708。
+[SM70 专家 GEMM](TODO.md#kv-02m10b) 下同一对照零差异。范围限 Eager、rank 0、前 384 个 Token。
+用户已回传 SM70 专家 GEMM 的热缓存定向复测，PID 40427 已结束，提交 `14ba9af0`，4/4 PASS，退出码 0。
+报告目录为 `test/distributed/results/20261217T145900Z_kv02_sm70_hot_61cbc3b8/20261217T145900Z_moe_full_b740af35/`。
+[并发 4](TODO.md#kv-02m11) 的 20 对和 [并发 8](TODO.md#kv-02m12) 的 40 对 Eager/Graph 输出均一致。
+120 条计时请求只有一种完整的 128 Token 输出。此轮显式启用了批次不变模式，默认路径的两项 FAIL
+继续单列。上述任务均已结束，不重复启动页检查或这四项复测。
+如需复测，先查任务、退出码、`kv02_gpu.lock` 和 GPU 占用，同配置保留 Eager 基线。
 
 ## 2026-12-16 WeaveInfer 更名后的四卡 V100 回归
 

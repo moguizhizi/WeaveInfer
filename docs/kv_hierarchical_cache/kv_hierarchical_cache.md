@@ -2,7 +2,7 @@
 
 第一阶段在 GPU 显存（L1）和本机 CPU 内存（L2）之间缓存 KV 页和线性注意力状态快照，设计借鉴 SGLang 和 vLLM。GPU 淘汰前缀后，后续请求可以复用仍然有效的 CPU 副本，减少 Prefill 重算。
 
-**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../project/TODO.md#推理服务可观测性与性能监控)。
+**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
 
 [1. 命令行参数](#cli) · [2. 卸载全过程](#offload-flow) · [3. 卸载范围及策略](#write-scope) · [4. 数据搬运方式](#io-backend) · [5. 内存管理](#memory-management)
 
@@ -14,18 +14,18 @@
 
 | 编号 | 参数 | 默认值 | 功能 |
 | --- | --- | --- | --- |
-| [KV-03](../project/TODO.md#kv-03) | `--enable-hierarchical-cache` | `false` | 分层缓存总开关，别名 `--enable-hicache` |
-| [KV-04](../project/TODO.md#kv-04) | [`--hicache-host-memory-fraction`](#capacity) | `0.8` | 自动分配时，先预留 10 GiB，再按剩余可用内存的比例限制本机合计预算，范围为 `(0, 1]` |
-| [KV-08](../project/TODO.md#kv-08) | [`--hicache-host-memory-mode`](#host-memory-mode) | `cache` | 第一阶段仅支持在 CPU 保留可复用副本 |
-| [KV-14](../project/TODO.md#kv-14) | [`--prefix-cache-snapshot-interval-tokens`](#snapshot-interval) | 省略时沿用页数配置 | 每处理多少个 Token 生成一次线性注意力状态快照 |
+| [KV-03](../../project/TODO.md#kv-03) | `--enable-hierarchical-cache` | `false` | 分层缓存总开关，别名 `--enable-hicache` |
+| [KV-04](../../project/TODO.md#kv-04) | [`--hicache-host-memory-fraction`](#capacity) | `0.8` | 自动分配时，先预留 10 GiB，再按剩余可用内存的比例限制本机合计预算，范围为 `(0, 1]` |
+| [KV-08](../../project/TODO.md#kv-08) | [`--hicache-host-memory-mode`](#host-memory-mode) | `cache` | 第一阶段仅支持在 CPU 保留可复用副本 |
+| [KV-14](../../project/TODO.md#kv-14) | [`--prefix-cache-snapshot-interval-tokens`](#snapshot-interval) | 省略时沿用页数配置 | 每处理多少个 Token 生成一次线性注意力状态快照 |
 | 已有 | [`--prefix-cache-snapshot-interval-pages`](#snapshot-interval) | Qwen3.5 CUDA 默认 16 页 | 按页设置间隔，与 Token 参数互斥 |
-| [KV-10](../project/TODO.md#kv-10) | [`--hicache-write-scope`](#write-scope) | `prompt` | 选择允许卸载的 KV 页和快照，可选 `prompt`、`all` |
-| [KV-05](../project/TODO.md#kv-05) | [`--hicache-write-policy`](#write-policy) | `write_through` | 决定符合范围的 KV 页和快照何时进入卸载队列 |
-| [KV-12](../project/TODO.md#kv-12) | [`--hicache-eviction-policy`](#eviction-policy) | `lru` | CPU 空间不足时选择淘汰对象，可选 `lru`、`arc` |
-| [KV-07](../project/TODO.md#kv-07) | [`--hicache-io-backend`](#io-backend) | `auto` | 选择 GPU ↔ CPU 搬运方式，可选 `auto`、`direct`、`kernel` |
-| [KV-11](../project/TODO.md#kv-11) | [`--hicache-mem-layout`](#mem-layout) | `layer_first` | CPU 缓存布局，第一阶段仅支持按层组织、层内分页 |
+| [KV-10](../../project/TODO.md#kv-10) | [`--hicache-write-scope`](#write-scope) | `prompt` | 选择允许卸载的 KV 页和快照，可选 `prompt`、`all` |
+| [KV-05](../../project/TODO.md#kv-05) | [`--hicache-write-policy`](#write-policy) | `write_through` | 决定符合范围的 KV 页和快照何时进入卸载队列 |
+| [KV-12](../../project/TODO.md#kv-12) | [`--hicache-eviction-policy`](#eviction-policy) | `lru` | CPU 空间不足时选择淘汰对象，可选 `lru`、`arc` |
+| [KV-07](../../project/TODO.md#kv-07) | [`--hicache-io-backend`](#io-backend) | `auto` | 选择 GPU ↔ CPU 搬运方式，可选 `auto`、`direct`、`kernel` |
+| [KV-11](../../project/TODO.md#kv-11) | [`--hicache-mem-layout`](#mem-layout) | `layer_first` | CPU 缓存布局，第一阶段仅支持按层组织、层内分页 |
 | 已有 | [`--page_size`](#page-size) | `-1`（自动） | 每页 Token 数，卸载复用现有分页粒度 |
-| [OBS-05](../project/TODO.md#obs-05) | [`--enable-metrics`](#metrics) | `false` | 独立开启服务指标采集 |
+| [OBS-05](../../project/TODO.md#obs-05) | [`--enable-metrics`](#metrics) | `false` | 独立开启服务指标采集 |
 
 分层缓存和指标采集是两个独立开关，默认都关闭，使用时无需附加参数值。省略分层缓存总开关时，保留现有 KV 缓存行为。单独指定 `--hicache-*` 子参数不会开启分层缓存。
 
@@ -109,7 +109,7 @@ flowchart TD
 
 ### 3.1 卸载范围
 
-[`--hicache-write-scope`](../project/TODO.md#kv-10) 决定哪些 KV 页和快照可以写入 CPU。快照按对应的前缀长度判断，`prompt` 只允许长度不超过本轮输入长度的快照，`all` 也允许 Decode 快照。三种写入策略都遵守范围限制。
+[`--hicache-write-scope`](../../project/TODO.md#kv-10) 决定哪些 KV 页和快照可以写入 CPU。快照按对应的前缀长度判断，`prompt` 只允许长度不超过本轮输入长度的快照，`all` 也允许 Decode 快照。三种写入策略都遵守范围限制。
 
 | FT 参数值 | 对应 vLLM 的 `offload_prompt_only` | 可写入 CPU 的完整 KV 页 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ flowchart TD
 | `write_through_selective`（选择性直写） | 建议同一前缀首次缓存计 1，另一个请求复用时计 2，达到 2 再提交备份 | 减少一次性写入。若第二次使用前 GPU 已淘汰该前缀，CPU 也没有副本 |
 | `write_back`（写回） | GPU 选中要淘汰的 KV 且 CPU 尚无有效副本时才提交备份 | 留在 GPU 的 KV 不必提前传输，回收显存时可能需要等拷贝完成 |
 
-**状态快照也按上表判断入队时机。** 现有 Qwen3.5 在复制快照时转到 CPU，见 [qwen3_5.cpp:3750](../src/models/qwen3_5.cpp#L3750)。新分层路径先在 GPU 保留独立快照，包含恢复所需的递归状态和卷积历史（如有）。直写在首次符合条件时入队，选择性直写在复用达标时入队，写回在快照被选中淘汰时入队。
+**状态快照也按上表判断入队时机。** 现有 Qwen3.5 在复制快照时转到 CPU，见 [qwen3_5.cpp:3750](../../src/models/qwen3_5.cpp#L3750)。新分层路径先在 GPU 保留独立快照，包含恢复所需的递归状态和卷积历史（如有）。直写在首次符合条件时入队，选择性直写在复用达标时入队，写回在快照被选中淘汰时入队。
 
 等待期间要计入 GPU 占用，不能引用下一步会覆盖的运行状态。旧路径和新队列不得重复备份同一份快照。混合模型复用前缀时的约束见[第 6 章](#reload-flow)。
 
@@ -158,7 +158,7 @@ flowchart TD
 
 - 显式指定 `--prefix-cache-snapshot-interval-tokens N` 时，`N` 为正整数。按请求中已计算的前缀长度，在 `N`、`2N`、`3N` 等位置保存各线性层的状态。Prefill 分块、切换到 Decode 或从前缀恢复时不重新计数。跨过多个边界时须在对应位置取到真实状态，不能用末尾状态补写。
 - 混合模型需要与普通 KV 页共同恢复，`N` 必须是实际页长的整数倍，否则启动报错。纯线性模型无需对齐普通 KV 页。普通 KV 页大小和满页规则保持不变。
-- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [util.py:542](../tools/weaveinfer/util.py#L542)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7033](../src/models/qwen3_5.cpp#L7033)。
+- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [util.py:542](../../tools/weaveinfer/util.py#L542)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7033](../../src/models/qwen3_5.cpp#L7033)。
 
 例如 `N=256`，Prompt 600 个 Token，之后再计算 200 个 Decode Token。生成快照的位置为 256、512、768。`prompt` 只允许前两份进入卸载策略判断，`all` 允许三份。切换范围不改变快照生成位置。
 
@@ -188,7 +188,7 @@ flowchart TD
 
 框架将[同批](#batch-transfer)的源页和目标页按对提交。GPU 线程块（Block）按映射并行搬运各层的 K、V 数据，地址对齐时用向量化读写，将数据写入 GPU 可访问的 CPU 锁页内存。一次 Kernel 启动可以处理多个离散页。
 
-线程块如何分工、每次读写多少字节、每批处理多少页，留到[目标 GPU 性能测试](../project/TODO.md#kv-07b)时确定，不新增命令行参数。
+线程块如何分工、每次读写多少字节、每批处理多少页，留到[目标 GPU 性能测试](../../project/TODO.md#kv-07b)时确定，不新增命令行参数。
 
 <a id="memory-management"></a>
 
@@ -216,15 +216,15 @@ flowchart TD
 
 ### 主机内存模式
 
-**第一阶段只支持 [`cache`](../project/TODO.md#kv-08)。** 开启分层缓存后，省略此参数与显式指定 `--hicache-host-memory-mode cache` 等效。CPU 内存作为二级缓存，GPU 淘汰前缀后仍可从 CPU 回载有效副本，无需硬盘或其他存储后端。此阶段指定 `buffer_only` 时，启动应报错并提示该模式需要 L3 支持。
+**第一阶段只支持 [`cache`](../../project/TODO.md#kv-08)。** 开启分层缓存后，省略此参数与显式指定 `--hicache-host-memory-mode cache` 等效。CPU 内存作为二级缓存，GPU 淘汰前缀后仍可从 CPU 回载有效副本，无需硬盘或其他存储后端。此阶段指定 `buffer_only` 时，启动应报错并提示该模式需要 L3 支持。
 
-**接入 L3 后再支持 [`buffer_only`](../project/TODO.md#kv-09)。** KV 在 GPU 与 L3 之间传输时，CPU 内存只做临时中转。传输完成后即可复用缓冲区，后续请求在 GPU 未命中时从 L3 查找。L3 可使用文件存储或分布式内存池，具体后端另行选型。
+**接入 L3 后再支持 [`buffer_only`](../../project/TODO.md#kv-09)。** KV 在 GPU 与 L3 之间传输时，CPU 内存只做临时中转。传输完成后即可复用缓冲区，后续请求在 GPU 未命中时从 L3 查找。L3 可使用文件存储或分布式内存池，具体后端另行选型。
 
 <a id="mem-layout"></a>
 
 ### CPU KV 缓存布局
 
-FT 的 [`--hicache-mem-layout`](../project/TODO.md#kv-11) 默认且仅支持 `layer_first`。省略参数与显式指定 `--hicache-mem-layout layer_first` 等效。传入 `page_first`、`page_first_direct` 或其他值时，启动应报错并提示唯一可用值。
+FT 的 [`--hicache-mem-layout`](../../project/TODO.md#kv-11) 默认且仅支持 `layer_first`。省略参数与显式指定 `--hicache-mem-layout layer_first` 等效。传入 `page_first`、`page_first_direct` 或其他值时，启动应报错并提示唯一可用值。
 
 CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页配置。[`auto`、`direct` 和 `kernel`](#io-backend) 共用同一份 CPU 缓存。例如 `auto` 用 DMA 写入一页后，满足回载条件时，GPU 搬运算子可以直接读取该页，无需重排。
 
@@ -247,7 +247,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ### 分页与卸载粒度
 
-`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:539](../tools/weaveinfer/util.py#L539)，默认值处理见 [util.py:309–317](../tools/weaveinfer/util.py#L309-L317)、[util.py:1093–1095](../tools/weaveinfer/util.py#L1093-L1095) 和 [fastllm.cpp:308](../src/fastllm.cpp#L308)。
+`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:539](../../tools/weaveinfer/util.py#L539)，默认值处理见 [util.py:309–317](../../tools/weaveinfer/util.py#L309-L317)、[util.py:1093–1095](../../tools/weaveinfer/util.py#L1093-L1095) 和 [fastllm.cpp:308](../../src/fastllm.cpp#L308)。
 
 例如指定 `--page_size 128`，300 个 Prompt Token 占两页完整 KV 和一页 44 个 Token 的尾页。若前两页都满足写入条件，可以一起提交，尾页暂留 GPU。第一阶段不新增卸载块大小或每批页数参数。
 
@@ -255,7 +255,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ### CPU 副本去重
 
-**先识别同一份 KV，再检查 CPU 副本状态。** 同一模型、同一 Rank 的同一缓存池内，复用 FT 的前缀树匹配规则。按位置起点从根逐页查到当前页，用哈希定位，再核对 Token 序列。无需比较 KV 张量。现有前缀树和查询逻辑见 [fastllm.h:755](../include/fastllm.h#L755) 和 [fastllm.cpp:6230](../src/fastllm.cpp#L6230)。
+**先识别同一份 KV，再检查 CPU 副本状态。** 同一模型、同一 Rank 的同一缓存池内，复用 FT 的前缀树匹配规则。按位置起点从根逐页查到当前页，用哈希定位，再核对 Token 序列。无需比较 KV 张量。现有前缀树和查询逻辑见 [fastllm.h:755](../../include/fastllm.h#L755) 和 [fastllm.cpp:6230](../../src/fastllm.cpp#L6230)。
 
 例如每页 4 个 Token，`[1 2 3 4] [5 6 7 8]` 和 `[9 9 9 9] [5 6 7 8]` 的第二页内容受前一页影响，必须分别备份。相同前缀换了 GPU 物理页号，仍可复用有效的 CPU 副本。GPU 页回收后，CPU 索引保留该前缀的身份。相同前缀的 KV 页和状态快照分别管理。
 
@@ -318,13 +318,13 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 | B | 7、8 | 15、16 | 1 |
 | C | 20 | 25 | 1 |
 
-这 6 页可组成 **1 批、3 个拷贝区段**。若 B 的目标页改为 15、17，则仍可同批，共 4 个区段。一次批量提交可以包含多次底层拷贝。单批任务数和字节数上限由[目标 GPU 性能测试](../project/TODO.md#kv-07b)确定，独立于卸载队列总容量。
+这 6 页可组成 **1 批、3 个拷贝区段**。若 B 的目标页改为 15、17，则仍可同批，共 4 个区段。一次批量提交可以包含多次底层拷贝。单批任务数和字节数上限由[目标 GPU 性能测试](../../project/TODO.md#kv-07b)确定，独立于卸载队列总容量。
 
 <a id="eviction-policy"></a>
 
 ### CPU KV 缓存淘汰策略
 
-[`--hicache-eviction-policy`](../project/TODO.md#kv-12) 的取值和默认值对齐 vLLM 的内置淘汰策略。传输中的页不参与淘汰。
+[`--hicache-eviction-policy`](../../project/TODO.md#kv-12) 的取值和默认值对齐 vLLM 的内置淘汰策略。传输中的页不参与淘汰。
 
 | 参数值 | 如何选择淘汰对象 |
 | --- | --- |
@@ -582,15 +582,15 @@ flowchart TD
 | `--pd-return-kv` | `false` | Router、P、D 三端均需指定，开启 D → P 历史 KV 回传 |
 | `--pd-retention` | 480 秒 | 在 D 端设置历史 KV 的保留时间 |
 
-关闭多轮回传仍保留本轮 P → D 交接。开启本地分层缓存也不会自动开启多轮回传。现有配置见 [RUNNING.md:110](pd_disaggregation/RUNNING.md#L110)、[cli.py:23–24](../tools/weaveinfer/pd/cli.py#L23-L24) 和 [cli.py:52](../tools/weaveinfer/pd/cli.py#L52)。
+关闭多轮回传仍保留本轮 P → D 交接。开启本地分层缓存也不会自动开启多轮回传。现有配置见 [RUNNING.md:110](../pd_disaggregation/RUNNING.md#L110)、[cli.py:23–24](../../tools/weaveinfer/pd/cli.py#L23-L24) 和 [cli.py:52](../../tools/weaveinfer/pd/cli.py#L52)。
 
 ### 已确认的分层缓存设计（待实现）
 
 | 编号 | 功能 | 设计 |
 | --- | --- | --- |
-| [KV-06](../project/TODO.md#kv-06) | P、D 独立配置 | 复用同一套分层缓存参数，可仅 P 开启、仅 D 开启、两端都开启或都关闭 |
-| [KV-06A](../project/TODO.md#kv-06a) | D 命中前缀免重复传输 | 在 [PD-36](../project/TODO.md#pd-36) 基础上，D 复用本地 GPU 页并从本地 CPU 回载有效前缀。push 和 pull 均只传缺失部分，所需 KV 全部就绪后才开始生成 |
-| [KV-06B](../project/TODO.md#kv-06b) | 传输保护 | P → D 交接和本地回载期间保护源页、目标页及复用页。即使请求取消或传输失败，也要等对应的在途访问结束后才能解除保护 |
+| [KV-06](../../project/TODO.md#kv-06) | P、D 独立配置 | 复用同一套分层缓存参数，可仅 P 开启、仅 D 开启、两端都开启或都关闭 |
+| [KV-06A](../../project/TODO.md#kv-06a) | D 命中前缀免重复传输 | 在 [PD-36](../../project/TODO.md#pd-36) 基础上，D 复用本地 GPU 页并从本地 CPU 回载有效前缀。push 和 pull 均只传缺失部分，所需 KV 全部就绪后才开始生成 |
+| [KV-06B](../../project/TODO.md#kv-06b) | 传输保护 | P → D 交接和本地回载期间保护源页、目标页及复用页。即使请求取消或传输失败，也要等对应的在途访问结束后才能解除保护 |
 
 例如 D 需要 5 页 Prompt KV。第 1、2 页已在 D 的 GPU 上，第 3、4 页可从 D 的 CPU 回载，只有第 5 页需要从 P 接收。此时 **D 本地回载 2 页，P → D 跨实例传输 1 页**。
 
@@ -598,15 +598,15 @@ flowchart TD
 
 ## 8. 可观测性
 
-**服务指标默认关闭，显式指定 [`--enable-metrics`](../project/TODO.md#obs-05) 后开启。** 关闭时，跳过只用于监控的计时、计数和汇总，保留调度、选择性写入及淘汰策略所需的状态。
+**服务指标默认关闭，显式指定 [`--enable-metrics`](../../project/TODO.md#obs-05) 后开启。** 关闭时，跳过只用于监控的计时、计数和汇总，保留调度、选择性写入及淘汰策略所需的状态。
 
 | 采集方 | 指标 | 采集条件 |
 | --- | --- | --- |
 | FT 分层缓存 | GPU → CPU 卸载字节数、CPU → GPU 回载字节数 | 同时开启分层缓存和服务指标 |
-| [FT 缓存监控](../project/TODO.md#obs-03) | CPU KV 使用率、CPU 命中率、从 CPU 复用的 Token 数 | 同时开启分层缓存和服务指标 |
-| [FT 推理服务](../project/TODO.md#obs-01) | 首 Token 延迟（TTFT）、相邻 Token 间隔（ITL）、输出吞吐量 | 开启服务指标 |
-| [FT 调度器](../project/TODO.md#obs-04) | 排队时间、并发请求数、抢占次数 | 开启服务指标 |
-| [外部 GPU 监控](../project/TODO.md#obs-02) | GPU 利用率、整卡显存占用 | 独立运行 nvidia-smi 或 DCGM |
+| [FT 缓存监控](../../project/TODO.md#obs-03) | CPU KV 使用率、CPU 命中率、从 CPU 复用的 Token 数 | 同时开启分层缓存和服务指标 |
+| [FT 推理服务](../../project/TODO.md#obs-01) | 首 Token 延迟（TTFT）、相邻 Token 间隔（ITL）、输出吞吐量 | 开启服务指标 |
+| [FT 调度器](../../project/TODO.md#obs-04) | 排队时间、并发请求数、抢占次数 | 开启服务指标 |
+| [外部 GPU 监控](../../project/TODO.md#obs-02) | GPU 利用率、整卡显存占用 | 独立运行 nvidia-smi 或 DCGM |
 | 外部硬件分析 | 实际显存带宽 | 按需使用 Nsight Compute，估算值标为 `estimated` |
 
 GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请求序列，同时核对双向传输量、CPU 复用 Token 数和 TTFT。命中率需注明统计对象和分母，避免把 GPU 与 CPU 的合计命中率当作 CPU 命中率。
@@ -624,7 +624,7 @@ GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请�
 | 每步卸载及回载总量上限 | 建议第一阶段暂不新增参数，保留讨论 |
 | 每步同步回载预算 | 待讨论。vLLM 的 `sync_load_budget_bytes` 只限制每张 GPU 当步同步回载的字节数，超出剩余预算的命中请求仍可异步回载。见 [kv_offloading_usage.md:188](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/docs/features/kv_offloading_usage.md#L188) |
 | CPU 缓存异步初始化 | 待讨论，评估启动期间在后台准备 CPU 缓存的收益 |
-| [`buffer_only` 中转模式（KV-09）](../project/TODO.md#kv-09) | 接入 L3 后实现 |
+| [`buffer_only` 中转模式（KV-09）](../../project/TODO.md#kv-09) | 接入 L3 后实现 |
 | L3 硬盘或分布式缓存 | 后续阶段选型 |
 | `--page-size` 连字符别名 | 待讨论，现有参数沿用 `--page_size` |
 
@@ -634,7 +634,7 @@ GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请�
 
 ## 10. 启动命令示例
 
-**以下为设计示例，当前版本尚未接入新增参数。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../tools/weaveinfer/cli.py#L88-L89)。
+**以下为设计示例，当前版本尚未接入新增参数。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../../tools/weaveinfer/cli.py#L88-L89)。
 
 ```bash
 weaveinfer server /path/to/model \

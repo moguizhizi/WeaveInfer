@@ -115,6 +115,7 @@ def run_service(args):
                 ",".join(map(str, assignments[0])), directory / "ep",
                 timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=worker_environment(args),
                 prefix_cache=getattr(args, "prefix_cache", "false") == "true",
+                page_size=getattr(args, "page_size", -1), cache_tokens=getattr(args, "tokens", -1),
                 batch_invariant=getattr(args, "batch_invariant", False)))
             replicas = [NativeReplica(view, peer, config, model_id, growth=args.pd_growth_budget)
                         for view in group.views]

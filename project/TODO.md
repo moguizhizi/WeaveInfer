@@ -734,17 +734,26 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | --- | --- | --- | --- | --- | --- |
 | [KV-01](#kv-01) | PD / 非 PD 共用淘汰、抢占与重算 | 部分实现（PD已接入；公共分页LRU已修复） | 公共页池CPU回归KV-01A及P侧压力LRU模型S11-06已通过；其余跨路径待验 | 部分验收 | 公共页管理器由C++实现LRU和引用保护，Python仅编排/报告；S11-06修复后PASS/exact，原FAIL保留；07输出FAIL，不扩大为完整抢占恢复或非PD模型验收 |
 | [KV-01A](#kv-01a) | 公共分页管理器CPU回归（原5项＋3项LRU） | 已实现（正式C++页管理器；Python编排/报告） | 已通过（2026-11-30用户回传132543Z页池退出码0、8/8 PASS；非代理运行） | 验收成功 | 覆盖完整页/内容、位置隔离、多池前缀、活动清理、淘汰及LRU冷尾页/复用观测/受保护后代；不替代GPU、S11-06～08或完整跨路径验收 |
-| [KV-02](#kv-02) | Attention DP/EP 与普通进程 TP 共用分页 Attention | 已接入 | 待 GPU 路径验证 | 未验收 | Prefill 和 Decode 逐副本核对实际分页后端，禁止回退连续 KV |
+| [KV-02](#kv-02) | Attention DP/EP 复用普通进程 TP 的分页 Attention | 已接入 | 2026-12-17 用户回传 C.66392519 专项 45/45 PASS，退出码 0 | 验收成功 | EP 1/2/4 的 Prefill、Decode 分页路径已核对。普通 TP 回归见 KV-02J，真实模型生成见 KV-02A |
 | [KV-02A](#kv-02a) | Attention DP/EP 分页 KV 生成准确性 | 已适配 | 待 GPU 生成 | 未验收 | 正式入口直接对照 Hugging Face Eager，逐请求记录接受等级 |
 | [KV-02B](#kv-02b) | 分页迁移的 Python 入口与协议模拟回归 | 已实现 | 本地 8 组 95/95 PASS | 验收成功 | 2026-12-17 代理运行，限 Python 模拟和报告逻辑 |
-| [KV-02C](#kv-02c) | 进程后端服务器构建 | 已改源码 | 待编译 | 未验收 | 配套编译协调器、worker、PD 核心库 |
-| [KV-02D](#kv-02d) | 副本页池容量与生命周期 | 已接入 | 待 GPU 验证 | 未验收 | 默认 16 页、显式容量、超长拒绝、结束和卸载 |
-| [KV-02E](#kv-02e) | 各副本独立复用整页 | 已接入 | 待 GPU 验证 | 未验收 | 跨页、末 Token 重算、冷/热、清理和 LRU |
-| [KV-02F](#kv-02f) | 跨请求 Decode Graph | 已接入 | 待 GPU 验证 | 未验收 | 空闲、活跃和 Hold 切换时更新页表，空闲不写 KV |
-| [KV-02G](#kv-02g) | 分页后的副本路由 | 已适配 | 待多卡验证 | 未验收 | 轮转、按可复用整页选副本、按实际页池压力评分 |
-| [KV-02H](#kv-02h) | PD 在途页引用 | 已接入 | 待 GPU 验证 | 未验收 | 结束请求后继续保护导出页，重复解除不多释放 |
+| [KV-02C](#kv-02c) | 进程后端服务器构建 | 已构建 | 2026-12-17 用户回传 C.66392519 增量构建 BUILD PASS，退出码 0 | 验收成功 | 原目录保留 SM70 产物，GPU 分页路径及生成另验 |
+| [KV-02C1](#kv-02c1) | C.66392519 四卡 V100 拓扑与 P2P 能力 | 已采集 | 2026-12-17 用户回传 12 个有向组合读、写均 OK | 验收成功 | 仅覆盖设备与拓扑快照，实际传输另验 |
+| [KV-02C2](#kv-02c2) | C.66392519 的 SM70 构建环境 | 已配置独立 CUDA 12.6、NCCL cu12 和 pybind11 | 2026-12-17 用户回传 V100 ENV PASS，退出码 0 | 验收成功 | nvcc 12.6.85 支持 sm_70，运行库从独立目录加载。进程后端构建另见 KV-02C |
+| [KV-02D](#kv-02d) | 副本页池容量与生命周期 | 已接入 | 2026-12-17 用户回传专项通过 | 验收成功 | 默认 16 页，显式 2/32 页，超长拒绝、继续生成、结束和卸载 |
+| [KV-02E](#kv-02e) | 各副本独立复用整页 | 已接入 | 2026-12-17 用户回传前缀场景 42/42 PASS | 验收成功 | 页边界、末 Token 重算、冷/热和清理，分叉共享 150 Token 时复用 128 |
+| [KV-02E1](#kv-02e1) | 副本前缀位置隔离 | 已接入 | 待 GPU 验证 | 未验收 | 相同 Token 更换 RoPE 起点后不应复用旧页 |
+| [KV-02E2](#kv-02e2) | 副本前缀 LRU 淘汰 | 已接入 | 待 GPU 验证 | 未验收 | 验证满池淘汰顺序和活动页保护 |
+| [KV-02F](#kv-02f) | 跨请求 Decode Graph | 已接入 | 2026-12-17 用户回传专项通过 | 验收成功 | 空闲转活跃、跨页回放和 Hold 期间接收状态保持 |
+| [KV-02F1](#kv-02f1) | 空闲与 Hold 期间 KV 内容保护 | 已接入 | 待 GPU 内容验证 | 未验收 | 对比回放前后页表及实际 KV 内容 |
+| [KV-02G](#kv-02g) | 副本轮转与前缀路由 | 已适配 | 2026-12-17 用户回传专项通过 | 验收成功 | 轮转覆盖全部副本，分叉请求回到持有整页的副本 |
+| [KV-02G1](#kv-02g1) | 分页后的负载评分路由 | 已适配 | 待多卡验证 | 未验收 | 验证负载同分轮转和不同页池压力下的选择 |
+| [KV-02H](#kv-02h) | PD 在途页引用 | 已接入 | 2026-12-17 用户回传 PD 持有用例 PASS | 验收成功 | 结束请求后仍保护 8 个 K/V 页区间，重复解锁后无残留。跨设备传输另验 |
 | [KV-02I](#kv-02i) | PD 跨设备 KV 传输 | 已接入 | 待 GPU 传输验证 | 未验收 | 普通 TP 和 Attention DP/EP 双向传输及 EP 间传输，核对实际内容 |
-| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 待 GPU 回归 | 未验收 | 维持原容量、跨 rank 最小命中及生成行为 |
+| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 普通 TP2 前缀首轮 24/26 PASS | 部分验收 | 先复验单 rank 单层清理，再验 TP4 和普通 MoE TP |
+| [KV-02J1](#kv-02j1) | 普通 TP2 分页前缀与单卡对照 | 已有用例 | 2026-12-17 用户回传 Eager、CUDA Graph 各 12/13 PASS，退出码 1 | 部分验收 | 两种模式均在选择性清理时失败，待复验 |
+| [KV-02J1A](#kv-02j1a) | TP2 常规前缀、跨页、淘汰和拒绝路径 | 已实现 | 2026-12-17 用户回传，除 uneven_hits 外 24/24 PASS | 验收成功 | 限 KV-02J1 首轮两种模式各 12 项 |
+| [KV-02J1B](#kv-02j1b) | TP2 单 rank 单层清理及共同命中 | 已修正 worker 命令检查 | 2026-12-17 用户回传 uneven_hits 两项 FAIL，修正后待服务器复验 | 未验收 | 验证清理后共同复用 0 Token，重建后复用 4 Token |
 | [KV-02K](#kv-02k) | 专家卸载与页池显存预算 | 已适配 | 待服务器验证 | 未验收 | 按整页计费，覆盖自动预算与手动槽装载后显存不足 |
 | [KV-02L](#kv-02l) | 分页压力与回收 | 已接入 | 待压力验证 | 未验收 | 满池、抢占重算、取消和反复请求无泄漏 |
 | [KV-02M](#kv-02m) | 分页执行性能 | 已适配 | 待服务器测量 | 未验收 | 相同请求下分别记录 Eager/Graph、缓存开关与冷热状态 |
@@ -9531,6 +9540,12 @@ PD 交接需保护在途页，结束请求时只解除该请求的引用。
 [run_qwen_moe_paged.py:130](../test/distributed/run_qwen_moe_paged.py#L130) 的 45 项服务器用例由
 三种副本数 × 两种执行模式 × 七种前缀场景、两项显式容量和一项 PD 持有测试组成。
 
+**2026-12-17 服务器专项**。用户在 C.66392519 使用 [KV-02C](#kv-02c) 的构建产物，
+回传 `KV-02 PASS 45/45` 和 `exit=0`。本次未回传结果目录名或完整报告。
+[run_qwen_moe_paged.py:16](../test/distributed/run_qwen_moe_paged.py#L16) 逐步检查执行模式、实际分页后端、
+贪心 Token 与本步 logits 最大值、请求结束后的引用和可用页。下列各项引用同一批用例，不重复计数。
+测试使用固定种子的两层小模型，未对照真实模型或传输跨设备 KV。
+
 **2026-11-21 原始需求**。普通 Qwen3 TP 使用分页 KV，Attention DP/EP 使用连续 KV。
 当时仅记录统一存储布局与管理方式的目标，未指定目标布局。两条路径各自的历史结果不能代替迁移验收。
 
@@ -9559,29 +9574,81 @@ PD 交接需保护在途页，结束请求时只解除该请求的引用。
 
 <a id="kv-02c"></a>
 
-**KV-02C｜构建**。同一版本重建两个进程协调器、worker 和 PD 核心库。旧版 EP 状态缺少页池证据时应明确拒绝。
+**KV-02C｜构建**。同一版本重建两个进程协调器、worker 和 PD 核心库。
+旧版 EP 状态缺少页池证据时的拒绝行为属于 [KV-02B](#kv-02b) 协议验证。
+
+2026-12-17 用户回传 C.66392519 的 `test/distributed/results/20261217T094145Z_kv02_build_4bfd3f12/` 构建末段。
+四个 CUDA 编译单元均在 [fastllm-cuda.cuh:45](../include/devices/cuda/fastllm-cuda.cuh#L45)
+找不到 `cuda_profiler_api.h`，Ninja 停止，退出码 1。原环境检查未覆盖该头文件。
+静态复查发现 [fastllm-cuda.cu:32](../src/devices/cuda/fastllm-cuda.cu#L32) 还通过
+[sampling.cuh:20](../third_party/flashinfer/sampling.cuh#L20) 引入 cuRAND 头文件，首轮日志未报告此项错误。
+保留首次失败日志。
+
+2026-12-17 同机补齐 CUDA Profiler API 与 cuRAND 头文件后复用原构建目录和 CCCL。
+用户回传 `BUILD PASS /home/project/WeaveInfer/test/distributed/results/20261217T094145Z_kv02_build_4bfd3f12/build`，
+退出码 0。续编命令检查了两个协调器、worker、两个检查程序和 PD 核心库的产物，
+以及 worker 与 PD 核心库的动态库解析。此轮未运行 GPU 推理。
+
+<a id="kv-02c1"></a>
+
+**KV-02C1｜设备与拓扑**。2026-12-17 用户回传 C.66392519 的设备信息。四张 Tesla V100-SXM2-32GB
+位于 NUMA 0，六对 GPU 均为 NV2，全部 12 个有向组合的 P2P 读写能力均为 OK。采集时 GPU 上无进程。
+此范围不含 NCCL 通信、CUDA IPC 拷贝及模型生成。
+
+<a id="kv-02c2"></a>
+
+**KV-02C2｜工具链**。同机用户回传 Ubuntu 24.04.5、驱动 580.159.03、系统 NCCL 2.28.3+cuda13.0、
+G++ 13.3、CMake 3.28.3、Ninja 1.11.1 和 Python 3.12.16。系统 nvcc 13.0.88 缺少 sm_70。
+
+2026-12-17 用户回传 `test/distributed/results/20261217T093722Z_kv02_env_e948d609/` 末段日志。
+独立环境 `/home/project/weaveinfer-env/cu126` 中 nvcc 12.6.85 列出 sm_70，Python 开发头文件与
+pybind11 2.13.6 检查通过。实际加载该目录的 CUDA runtime 12.6.77、cuBLAS 和 cuBLASLt 12.6.4.1、
+NCCL 2.28.3。输出 `V100 ENV PASS`、退出码 0，磁盘剩余 77 GiB。此项未执行项目构建或多卡通信。
 
 <a id="kv-02d"></a>
 
 **KV-02D｜生命周期**。默认 16 页。显式 129 Token 分配两页，4096 Token 分配 32 页，分别检查准入上限 129 和 2048。
-拒绝后同一会话可继续生成。结束请求解除引用，卸载释放页池和图资源。
+2026-12-17 专项中 [run_qwen_moe_paged.py:78](../test/distributed/run_qwen_moe_paged.py#L78) 检查超长拒绝后同一会话
+可继续生成。[qwen_moe_process_session.py:135](../tools/weaveinfer/qwen_moe_process_session.py#L135) 检查原生关闭确认、
+卸载后页池和工作区计数归零及进程退出。
 
 <a id="kv-02e"></a>
 
-**KV-02E｜前缀**。检查 127、128、129、255、256、257 Token 的冷、热请求和共享 150 Token 的分叉请求。
-不同副本同时冷、热时独立命中。按 RoPE 起点隔离，显式清理后无残留，淘汰仅选择可回收页。
+**KV-02E｜前缀**。2026-12-17 专项的 [run_qwen_moe_paged.py:40](../test/distributed/run_qwen_moe_paged.py#L40)
+在三种副本数及两种执行模式下检查清理、冷请求和热请求。127、128、129、255、256、257 Token 的热请求
+分别复用 0、0、128、128、128、256 Token。另有共享 150 Token 的分叉请求，仅持有前缀的副本复用 128 Token。
+
+<a id="kv-02e1"></a>
+
+**KV-02E1｜前缀位置隔离**。在同一副本上改变 RoPE 起点，检查同一组 Token 仅复用相同起点的页。
+
+<a id="kv-02e2"></a>
+
+**KV-02E2｜副本前缀淘汰**。在副本满池时验证 LRU 顺序、重新访问和活动引用保护。
 
 <a id="kv-02f"></a>
 
-**KV-02F｜Graph**。核对首次空闲捕获后转活跃、跨页增长及结束后复用。空闲与 Hold 不推进页表、不改写在途内容，专家通信完整。
+**KV-02F｜Graph**。2026-12-17 专项覆盖首次空闲捕获后转活跃、跨页增长及请求结束后复用。
+各副本只捕获一次，后续有回放。Hold 时另一副本生成 4 个 Token，接收方回放增加，Token 数和请求 KV 字节保持不变。
+
+<a id="kv-02f1"></a>
+
+**KV-02F1｜空闲与 Hold 期间的页内容**。核对回放前后页表、有效 KV 内容及未写入区域，排查误写。
 
 <a id="kv-02g"></a>
 
-**KV-02G｜路由**。同分按轮转处理。前缀评分按实际可复用页长取整，负载评分使用最紧张的本地 K/V 池，分别核对副本选择。
+**KV-02G｜轮转与前缀路由**。2026-12-17 专项检查顺序轮转覆盖各副本，热请求回到原副本。
+[run_qwen_moe_paged.py:64](../test/distributed/run_qwen_moe_paged.py#L64) 用分叉请求检查前缀路由选中持有整页的副本。
+
+<a id="kv-02g1"></a>
+
+**KV-02G1｜负载评分路由**。按最紧张的本地 K/V 池计算压力，分别检查同分轮转和负载变化时的副本选择。
 
 <a id="kv-02h"></a>
 
-**KV-02H｜在途引用**。两层模型接收 129 Token，核对八个 K/V 页区间。请求结束后导出引用仍在，传输结束后解除，重复解除应幂等。
+**KV-02H｜在途引用**。2026-12-17 专项中 [run_qwen_moe_paged.py:98](../test/distributed/run_qwen_moe_paged.py#L98)
+为两层模型预留 129 Token 的接收空间，核对八个 K/V 页区间。请求结束后导出引用仍在，可用页数为零。
+连续解除两次后可用页数恢复为 2，活动引用归零。该用例未执行跨设备复制。
 
 <a id="kv-02i"></a>
 
@@ -9590,6 +9657,32 @@ PD 交接需保护在途页，结束请求时只解除该请求的引用。
 <a id="kv-02j"></a>
 
 **KV-02J｜普通 TP**。覆盖稠密和普通 MoE TP，检查单 rank 淘汰后的共同命中、跨页生成和释放，复用普通 TP 的分页回归。
+
+<a id="kv-02j1"></a>
+
+**KV-02J1｜TP2 前缀与单卡对照**。[run_qwen3_prefix_cache.py:242](../test/distributed/run_qwen3_prefix_cache.py#L242)
+使用合成稠密模型，Eager、CUDA Graph 各 13 项。分别检查前缀、页池容量、淘汰、非法输入和跨页行为。
+[run_qwen3_prefix_cache.py:43](../test/distributed/run_qwen3_prefix_cache.py#L43) 只清理 rank 1 的第 0 层，
+检验下次请求的共同未命中及重建后的共同命中。成功生成的用例对照关闭前缀的双卡和单卡结果。
+
+2026-12-17 用户回传 C.66392519 上 `4c876e08` 的首轮结果。目录为
+`test/distributed/results/20261217T100321Z_kv02_tp12_b8f86675/`，PID 18202，退出码 1。
+Eager 子目录为 `eager/20261217T100324Z_prefix_95a31b69/`，Graph 子目录为
+`graph/20261217T100420Z_prefix_48a91828/`。两组均跑完 13 项，每组仅报告 `uneven_hits` 失败。
+
+<a id="kv-02j1a"></a>
+
+**KV-02J1A｜常规前缀**。上述首轮两组通过的用例均为 F16、BF16、F32、mha、bias、tied、kv_replication、
+pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组共 24 项，包含预期拒绝的用例。
+
+<a id="kv-02j1b"></a>
+
+**KV-02J1B｜选择性清理**。上述首轮两组均在 `clear-one-rank-layer` 收到
+`rank 0: process TP worker: unexpected worker command payload`。进程组已回收，未执行清理后的共同命中检查。
+[process_group.cpp:524](../src/distributed/process_group.cpp#L524) 由 C++ 协调器广播两个 32 位参数，分别指定 rank 和层。
+修正 [tp_worker.cpp:704](../tools/src/tp_worker.cpp#L704) 的 C++ 命令检查，使该消息可进入
+[tp_worker.cpp:738](../tools/src/tp_worker.cpp#L738) 的长度、rank 和层号校验。全量清理仍使用空消息体。
+复验沿用相同的 Eager 和 CUDA Graph 用例及预期值，保留首轮日志。
 
 <a id="kv-02k"></a>
 

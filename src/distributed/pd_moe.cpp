@@ -133,6 +133,9 @@ void BindMoe(Handlers &h) {
         put(s, "devices", devices);
         put(s, "timeout", get(transport, "timeout"));
         put(s, "ready", get(transport, "ready"));
+        O state = item(at(get(transport, "ready"), "states"), at(a, "rank"));
+        put(s, "page_size", at(at(state, "prefix_cache"), "page_len"));
+        put(s, "context_limit", at(state, "context_limit"));
         return none();
     };
 
@@ -150,6 +153,8 @@ void BindMoe(Handlers &h) {
         O s = self(a), request = at(a, "request"), context = uuid(), cancel = at(a, "cancel_event"),
           callback = at(a, "on_token");
         cls("moe", "validate_request")(request, at(get(get(s, "owner"), "config"), "vocab_size"));
+        const I capacity = I(py::len(at(request, "token_ids"))) + num(at(request, "max_new_tokens")) - 1;
+        require(capacity <= num(get(s, "context_limit")), "request exceeds Attention DP/EP KV context limit");
         D sampling;
         for (auto pair : D("temperature"_a = 0.0, "top_k"_a = 0, "top_p"_a = 1.0, "seed"_a = 0))
             sampling[pair.first] = request.attr("get")(pair.first, pair.second);

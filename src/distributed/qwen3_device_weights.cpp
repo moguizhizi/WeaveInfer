@@ -52,7 +52,7 @@ float Decode(const uint8_t *data, const std::string &dtype) {
 } // namespace
 
 Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStream_t stream,
-        uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen) : stream(stream) {
+        uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen, int cacheTokens) : stream(stream) {
     if (!stream || !maxTensorBytes || !maxDeviceBytes) {
         throw std::invalid_argument("invalid Qwen3 device loading limits/stream");
     }
@@ -63,6 +63,22 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         throw std::runtime_error("invalid Qwen3 tensor count");
     }
 
+    // 页池可容纳多条历史前缀。扩大页池不会放宽单请求上限。
+    if (pageLen <= 0) throw std::invalid_argument("invalid KV page length");
+    auto configurePool = [&](int requestedTokens) {
+        const uint64_t tokens = requestedTokens > 0 ? uint32_t(requestedTokens) : contextLimit;
+        contextLimit = std::min<uint64_t>(contextLimit, tokens);
+        kvPages = int((tokens + pageLen - 1) / pageLen);
+        const uint64_t capacity = uint64_t(kvPages) * pageLen;
+        // 批量追加算子的元素下标使用 int，分配之前检查物理容量和字节乘法。
+        if (!plan.kvHeadCount || !plan.headDim || !plan.layerCount ||
+            capacity > uint64_t(std::numeric_limits<int>::max()) / plan.kvHeadCount / plan.headDim)
+            throw std::overflow_error("paged KV index overflow");
+        const uint64_t layerBytes = 4 * capacity * plan.kvHeadCount * plan.headDim;
+        if (plan.layerCount > UINT64_MAX / layerBytes) throw std::overflow_error("paged KV byte size");
+        return layerBytes * plan.layerCount;
+    };
+    uint64_t poolBytes = 0;
     int readerCount = 1;
     if (const char *config = std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")) {
         std::vector<OffloadParameter> params;
@@ -81,30 +97,25 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         if (cfg["mode"].string_value() == "paged") {
             if (plan.worldSize != 1 || plan.model == ShardModel::DenseQwen3)
                 throw std::invalid_argument("--enable-paged-experts requires a single-GPU MoE model");
-            if (pageLen <= 0) throw std::invalid_argument("invalid KV page length");
             if (plan.modelContext) contextLimit = std::min<uint64_t>(contextLimit, plan.modelContext);
             int requested = cfg["context"].int_value();
             if (requested > 0) contextLimit = std::min(contextLimit, uint32_t(requested));
             int tokens = cfg["tokens"].int_value();
-            kvTokens = tokens > 0 ? uint32_t(tokens) : contextLimit;
-            contextLimit = std::min(contextLimit, kvTokens);
-            uint64_t capacity = kvTokens;
-            if (plan.model != ShardModel::Qwen2Moe) {
-                kvPages = (capacity + pageLen - 1) / pageLen;
-                capacity = uint64_t(kvPages) * pageLen;
-            }
-            uint64_t kv = 4 * capacity;
-            for (auto dim : {plan.kvHeadCount, plan.headDim, plan.layerCount}) {
-                if (!dim || kv > UINT64_MAX / dim) throw std::overflow_error("expert paging KV size");
-                kv *= dim;
-            }
+            if (tokens > 0 && cacheTokens > 0 && tokens != cacheTokens)
+                throw std::invalid_argument("conflicting paged KV capacities");
+            poolBytes = configurePool(tokens > 0 ? tokens : cacheTokens);
             paging.reset(new PagedExpertWeights(config, params, plan.layerCount, plan.expertCount,
-                                                plan.expertsPerToken, kv, stream));
+                                                plan.expertsPerToken, poolBytes, stream));
             deviceBytes = paging->DeviceBytes();
         } else {
             offload.reset(new WeightOffload(config, params, names, plan.rank, stream));
             deviceBytes = offload->PoolBytes();
         }
+    }
+
+    if (!paging && plan.model == ShardModel::Qwen2Moe) {
+        if (plan.modelContext) contextLimit = std::min<uint64_t>(contextLimit, plan.modelContext);
+        poolBytes = configurePool(cacheTokens);
     }
 
     const uint64_t allocatedPool = deviceBytes;
@@ -202,6 +213,14 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         for (auto &reader : readers) sourceBytesRead += reader.get();
         if (offload) offload->Start();
         if (paging) paging->Start();
+
+        // 手动指定专家槽位时也必须在真实权重常驻后核对整池容量。
+        if (poolBytes) {
+            CheckCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
+            if (poolBytes > freeBytes)
+                throw std::runtime_error("paged KV pool exceeds free GPU memory: required_bytes=" +
+                    std::to_string(poolBytes) + "; free_bytes=" + std::to_string(freeBytes));
+        }
 
         // PD 的不同服务可能在不同拓扑上启动。仅对显式点名的张量读回实际存储取证。
         if (const char *selected = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_CHECK_WEIGHTS")) {

@@ -15,7 +15,7 @@ Attention 按请求分工，MoE 按专家分工，两者使用同一组 GPU。
   worker 返回各自请求的 logits，协调器在 CPU 采样，再将 Token 返回调用方。
 - **每张卡复制的部分**：Embedding、归一化、完整 Attention、路由网络、共享专家和词表投影。
   当前拓扑的 TP=1，Attention 权重没有按 Tensor Parallel 切分。
-- **每张卡独有的部分**：本卡请求的活动 KV、前缀快照，以及分配给本卡的路由专家权重。
+- **每张卡独有的部分**：本卡请求的活动页、分页前缀索引，以及分配给本卡的路由专家权重。
   专家按 `expert_id % ep_size` 分配；例如 rank 0 持有专家 0、4、8……。
 - **两种路由职责不同**：请求路由决定哪个 rank 接收请求；模型内的 MoE 路由决定每个 Token 使用哪些专家。
   请求绑定的 rank 不会因为选中了别卡专家而迁移。
@@ -28,7 +28,7 @@ Attention 按请求分工，MoE 按专家分工，两者使用同一组 GPU。
 代码定位：拓扑见 [parallel_config.py:245](../../tools/weaveinfer/parallel_config.py#L245)，
 权重分配见 [qwen3_shard_loader.cpp:319](../../src/distributed/qwen3_shard_loader.cpp#L319)、
 [qwen3_shard_loader.cpp:429](../../src/distributed/qwen3_shard_loader.cpp#L429)，
-采样与返回见 [moe_generate.cpp:173](../../tools/src/moe_generate.cpp#L173)。
+采样与返回见 [moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)。
 模型与设备验收范围见 [ATTENTION_EP.md:3](../../test/distributed/ATTENTION_EP.md#L3)。
 
 ## 2. 单层数据流：本地 Attention，再联合计算专家
@@ -48,10 +48,10 @@ EP 通信传递隐藏状态、路由信息及专家贡献；该路径的 Attenti
 图中的共享专家分支表示数据依赖，不表示已经与路由专家分支并行执行。
 这里的通信实现采用 NCCL AllGather/ReduceScatter。
 
-代码定位：逐层入口见 [qwen3_layer.cu:942](../../src/distributed/qwen3_layer.cu#L942)，
-路由与汇集见 [qwen3_layer.cu:732](../../src/distributed/qwen3_layer.cu#L732)，
-专家计算见 [qwen3_layer.cu:774](../../src/distributed/qwen3_layer.cu#L774)，
-返回与共享专家见 [qwen3_layer.cu:817](../../src/distributed/qwen3_layer.cu#L817)，
+代码定位：逐层入口见 [qwen3_layer.cu:781](../../src/distributed/qwen3_layer.cu#L781)，
+路由与汇集见 [qwen3_layer.cu:565](../../src/distributed/qwen3_layer.cu#L565)，
+专家计算见 [qwen3_layer.cu:615](../../src/distributed/qwen3_layer.cu#L615)，
+返回与共享专家见 [qwen3_layer.cu:667](../../src/distributed/qwen3_layer.cu#L667)，
 有序求和及舍入语义见 [qwen_moe_kernels.cuh:234](../../src/distributed/qwen_moe_kernels.cuh#L234)。
 
 ## 3. 运行机制：联合轮次、缓存与 CUDA Graph
@@ -70,26 +70,40 @@ A 在第 4 轮 End，槽位在该轮完成后释放，E 在第 5 轮 Begin。
 这是一个调度示例，不能用来推断所有请求的实际到达顺序。
 
 请求路由有轮转、前缀匹配和负载评分分支。当前代码已接入 `load`，
-依据排队数、活动请求和上下文占用评分；默认配置解析也选择 `load`。
+依据排队数、活动请求和本地页池占用率评分；默认配置解析也选择 `load`。
 图中仍标注“已接入、待验证”，表示接入状态与服务器验收结论需要分开记录。
 
-代码定位：负载评分见 [qwen_moe_process_session.py:179](../../tools/weaveinfer/qwen_moe_process_session.py#L179)，
+代码定位：负载评分见 [qwen_moe_process_session.py:237](../../tools/weaveinfer/qwen_moe_process_session.py#L237)，
 默认策略见 [parallel_config.py:50](../../tools/weaveinfer/parallel_config.py#L50)，
-联合轮次见 [qwen_moe_process_session.py:262](../../tools/weaveinfer/qwen_moe_process_session.py#L262)，
-释放槽位见 [qwen_moe_process_session.py:328](../../tools/weaveinfer/qwen_moe_process_session.py#L328)。
+联合轮次见 [qwen_moe_process_session.py:321](../../tools/weaveinfer/qwen_moe_process_session.py#L321)，
+释放槽位见 [qwen_moe_process_session.py:391](../../tools/weaveinfer/qwen_moe_process_session.py#L391)。
 
 ### KV 与前缀缓存
 
-请求在所属 rank 查找前缀，命中后恢复 KV，再计算剩余 Prompt。
-End 结束活动请求，前缀快照可以继续保留；活动请求结束不等于清空全部缓存或释放模型预留显存。
-显式清理前缀缓存时暂停新请求准入，等待活动请求排空后执行清理。
+普通进程 TP 和 Attention DP/EP 共用 FT 的 FP16 K/V 页池与分页 Attention。
+每层分别存放 K 和 V，页内按 Token、KV Head、Head Dim 排列。每个 Attention 副本独立建池。
+默认每页 128 Token，按有效上下文上限建池，2048 Token 对应 16 页。普通 TP 默认仍为 300 页。
+Python 入口用 `--page_size` 和 `--tokens` 配置，支持 `--kv-cache-layout auto` 或 `paged`。
+显式指定 129 Token 时分配两页，单请求上限为 129。指定 4096 时分配 32 页，
+单请求仍受 2048 和模型上限约束。配置与容量计算见
+[process_tp.py:95](../../tools/weaveinfer/process_tp.py#L95)、
+[process_tp.py:200](../../tools/weaveinfer/process_tp.py#L200) 和
+[qwen3_device_weights.cpp:68](../../src/distributed/qwen3_device_weights.cpp#L68)。
 
-因此，“冷缓存”只描述测试开始时的状态；缓存启用时，先准入请求的 Prefill 可以建立前缀快照，
-后续准入请求仍可能命中同一轮测试中新建的前缀。
+每个副本按本地请求的 RoPE 起点及 Token ID 查询各层 K/V 共同拥有的完整页。
+普通 TP 还需对同一请求跨 rank 取最短长度。至少重算末 Token 以取得 logits。
+按默认页长，两个请求共享 150 个 Token 后分叉，复用 128 个，剩余 22 个与新后缀一起计算。
+对完全相同的 128 Token 输入，可复用长度为零。前缀路由按相同规则计分。
+见 [qwen3_layer.cu:336](../../src/distributed/qwen3_layer.cu#L336) 和
+[qwen_moe_process_session.py:301](../../tools/weaveinfer/qwen_moe_process_session.py#L301)。
 
-代码定位：前缀恢复见 [qwen3_layer.cu:1452](../../src/distributed/qwen3_layer.cu#L1452)，
-快照保存与活动请求结束见 [qwen3_layer.cu:1564](../../src/distributed/qwen3_layer.cu#L1564)，
-清理入口见 [qwen_moe_process_session.py:400](../../tools/weaveinfer/qwen_moe_process_session.py#L400)。
+普通命中直接引用历史页。Prefill 完成后登记完整 Prompt 页，Decode 新生成内容暂不登记。
+End 解除请求引用，仍在索引中的页可被淘汰。显式清理等待活动请求排空，模型卸载释放页池。
+PD 逐页导出并持有额外引用，已导出接收地址时把本地命中的整页复制到目标位置。
+见 [qwen3_layer.cu:1385](../../src/distributed/qwen3_layer.cu#L1385)、
+[qwen_moe_process_session.py:460](../../tools/weaveinfer/qwen_moe_process_session.py#L460)、
+[qwen3_paged_cache.cuh:180](../../src/distributed/qwen3_paged_cache.cuh#L180) 和
+[qwen3_paged_cache.cuh:265](../../src/distributed/qwen3_paged_cache.cuh#L265)。
 
 ### CUDA Graph
 
@@ -97,30 +111,41 @@ End 结束活动请求，前缀快照可以继续保留；活动请求结束不�
 整组走 Decode Graph。End/Idle 可以与其他 rank 的 Decode 同轮出现。
 
 各 rank 首次准备固定地址的缓冲区、预热并捕获，后续更新 Token、历史长度、位置与活动标记后重放。
-缓冲区及捕获结果可以跨请求复用。可选专家 GEMM 接入现有捕获与回放流程。
+每轮在图外更新页表和插入位置。空闲和 PD Hold 副本使用空页表、禁写页号和零输出，
+继续参与专家通信。见 [qwen3_paged_cache.cuh:92](../../src/distributed/qwen3_paged_cache.cuh#L92)、
+[fastllm-attention.cu:2235](../../src/devices/cuda/attention/fastllm-attention.cu#L2235) 和
+[qwen3_layer.cu:159](../../src/distributed/qwen3_layer.cu#L159)。缓冲区及捕获结果可以跨请求复用。
 
-代码定位：路径选择见 [moe_generate.cpp:146](../../tools/src/moe_generate.cpp#L146)，
-固定缓冲与元数据更新见 [qwen3_layer.cu:1495](../../src/distributed/qwen3_layer.cu#L1495)，
-捕获与回放见 [qwen3_layer.cu:1514](../../src/distributed/qwen3_layer.cu#L1514)。
+代码定位：路径选择见 [moe_generate.cpp:155](../../tools/src/moe_generate.cpp#L155)，
+固定缓冲与元数据更新见 [qwen3_layer.cu:1315](../../src/distributed/qwen3_layer.cu#L1315)，
+捕获与回放见 [qwen3_layer.cu:1338](../../src/distributed/qwen3_layer.cu#L1338)、
+[qwen3_layer.cu:1350](../../src/distributed/qwen3_layer.cu#L1350)。
 
 ## 4. 模块职责与实现语言
 
 | 模块 | 实现语言 / 技术 | 职责及调用边界 |
 | --- | --- | --- |
 | 配置与拓扑 | Python | 解析并校验并行参数，构造 rank 与通信组计划；[parallel_config.py:148](../../tools/weaveinfer/parallel_config.py#L148)。 |
-| 会话与请求调度 | Python | 管理队列、请求路由、活动槽位、取消和流式结果，构造联合轮次后调用原生协调器；[qwen_moe_process_session.py:262](../../tools/weaveinfer/qwen_moe_process_session.py#L262)。 |
-| 原生协调器与采样 | C++ | 校验联合动作、选择执行方式、调用进程组，并在 CPU 采样返回 Token；[moe_generate.cpp:143](../../tools/src/moe_generate.cpp#L143)。 |
-| 进程通信与 worker | C++ | 编解码轮次协议、下发工作并收集结果，worker 转交执行器；[process_group.cpp:1199](../../src/distributed/process_group.cpp#L1199)、[tp_worker.cpp:712](../../tools/src/tp_worker.cpp#L712)。 |
+| 会话与请求调度 | Python | 管理队列、请求路由、活动槽位、取消和流式结果，构造联合轮次后调用原生协调器；[qwen_moe_process_session.py:321](../../tools/weaveinfer/qwen_moe_process_session.py#L321)。 |
+| 原生协调器与采样 | C++ | 校验联合动作、选择执行方式、调用进程组，并在 CPU 采样返回 Token；[moe_generate.cpp:154](../../tools/src/moe_generate.cpp#L154)。 |
+| 进程通信与 worker | C++ | 编解码轮次协议、下发工作并收集结果，worker 转交执行器；[process_group.cpp:1215](../../src/distributed/process_group.cpp#L1215)、[tp_worker.cpp:718](../../tools/src/tp_worker.cpp#L718)。 |
 | 权重加载与专家分配 | C++ | 加载复制权重及本 rank 拥有的专家；[qwen3_shard_loader.cpp:429](../../src/distributed/qwen3_shard_loader.cpp#L429)。 |
-| Attention、路由与 MoE | CUDA C++、cuBLAS；可选 CUTLASS SM70 | CUDA kernel 负责算子及打包/合并，线性计算调用相应 GEMM；可选 CUTLASS 只替换路由专家 Gate/Up、Down；[qwen3_layer.cu:774](../../src/distributed/qwen3_layer.cu#L774)、[sm70_expert_gemm.cu:15](../../src/distributed/sm70_expert_gemm.cu#L15)。 |
-| EP 通信 | CUDA C++ 主机代码调用 NCCL | 在执行流中提交 AllGather、ReduceScatter，参与层间数据依赖；[qwen3_layer.cu:743](../../src/distributed/qwen3_layer.cu#L743)、[qwen3_layer.cu:819](../../src/distributed/qwen3_layer.cu#L819)。 |
-| KV 与 Graph 执行资源 | CUDA C++ 主机代码、CUDA Runtime | 管理设备缓存、前缀恢复、固定缓冲区及捕获/回放；[qwen3_layer.cu:1452](../../src/distributed/qwen3_layer.cu#L1452)、[qwen3_layer.cu:1495](../../src/distributed/qwen3_layer.cu#L1495)。 |
+| Attention、路由与 MoE | CUDA C++、cuBLAS；可选 CUTLASS SM70 | CUDA kernel 负责算子及打包/合并，线性计算调用相应 GEMM；可选 CUTLASS 只替换路由专家 Gate/Up、Down；[qwen3_layer.cu:615](../../src/distributed/qwen3_layer.cu#L615)、[sm70_expert_gemm.cu:15](../../src/distributed/sm70_expert_gemm.cu#L15)。 |
+| EP 通信 | CUDA C++ 主机代码调用 NCCL | 在执行流中提交 AllGather、ReduceScatter，参与层间数据依赖；[qwen3_layer.cu:576](../../src/distributed/qwen3_layer.cu#L576)、[qwen3_layer.cu:667](../../src/distributed/qwen3_layer.cu#L667)。 |
+| 页池与状态协议 | C++ | 按上下文和显式容量计算页数，校验每个副本的目录、容量和引用证据。见 [qwen3_device_weights.cpp:68](../../src/distributed/qwen3_device_weights.cpp#L68)、[process_group.cpp:579](../../src/distributed/process_group.cpp#L579)。 |
+| 分页 Attention | CUDA C++ | 追加和读取实际 K/V 页，调用正式分页算子。见 [qwen3_paged_cache.cuh:361](../../src/distributed/qwen3_paged_cache.cuh#L361)。 |
+| KV 与 Graph 执行资源 | CUDA C++ 主机代码、CUDA Runtime | 管理设备缓存、前缀恢复、固定缓冲区及捕获/回放；[qwen3_layer.cu:336](../../src/distributed/qwen3_layer.cu#L336)、[qwen3_layer.cu:1315](../../src/distributed/qwen3_layer.cu#L1315)。 |
 
 当前会话层的请求调度确实在 Python 中，复用现有服务的请求队列、取消和流式结果接口，
 再通过联合轮次协议驱动 C++ 执行端。这里区分其现有职责，不将其描述为已经迁移到 C++；
 新增核心逻辑仍遵守项目优先采用 C++ 的规则。
 
 ## 5. 实现与验收边界
+
+[KV-02 验收表](../../project/TODO.md#kv-02) 分开记录构建、路径、生成、PD、压力和性能。
+[run_qwen_moe_paged.py:130](../../test/distributed/run_qwen_moe_paged.py#L130) 使用已构建的进程入口检查 45 项分页场景。
+[run_qwen_moe_full.py:256](../../test/distributed/run_qwen_moe_full.py#L256) 直接对照 Hugging Face Eager。
+短输入的热缓存测试显式选小页并记录页长。前缀一致性与全链路批次不变性仍单独验收。
 
 功能模块与具体实现范围见 [Attention DP/EP 功能实现清单](IMPLEMENTATION_CHECKLIST.md)。
 按专家目标 rank 按需分发见 [EP-10](IMPLEMENTATION_CHECKLIST.md#ep-10)，

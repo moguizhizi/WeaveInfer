@@ -52,8 +52,7 @@ class MoePDGroup:
 class MoePDView:
     """/** 一个 Attention 副本的接口视图；内部始终经组协调器，不能独立进入 EP 通信。 */"""
 
-    storage = "continuous"
-    page_size = 0
+    storage = "paged"  # 页长由原生 worker 的就绪状态逐副本提供。
 
     def __init__(self, owner, rank):
         return _core.invoke('moe.MoePDView.__init__', locals())

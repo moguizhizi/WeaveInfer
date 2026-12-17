@@ -92,7 +92,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         allowed.update({'role', 'router_managed', 'instance', 'pd_token', 'pd_growth_budget', 'pd_long_threshold',
                         'pd_model_id', 'pd_return_kv', 'pd_retention'})
     compatible = {'dtype': ('auto', 'float16'), 'atype': ('auto', 'float16'),
-                  'kv_cache_dtype': ('auto', 'float16'), 'kv_cache_layout': ('auto', 'continuous') if is_attention_ep(args) else ('auto', 'paged'),
+                  'kv_cache_dtype': ('auto', 'float16'), 'kv_cache_layout': ('auto', 'paged'),
                   'device': (None, ''), 'WEAVEINFER_ACTIVATE_NUMA': ('OFF',), 'WEAVEINFER_NUMA_THREADS': (27,),
                   'max_batch': (-1, 1), 'enable_thinking': ('', 'false'),
                   'prefix_cache': ('', 'false', 'true'), 'cache_history': ('', 'false'), 'cache_fast': ('', 'false')}
@@ -105,8 +105,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         else:
             valid = key in defaults and value == defaults[key]
         if not valid:
-            if key == 'kv_cache_layout' and not is_attention_ep(args):
-                raise ValueError('Qwen3 process TP does not support continuous KV; use --kv-cache-layout paged or auto')
+            if key == 'kv_cache_layout':
+                raise ValueError('process backend does not support continuous KV, use --kv-cache-layout paged or auto')
             raise ValueError(f'process TP does not support {key}={value!r}; no thread fallback')
     for key in ('WEAVEINFER_PREFIX_CACHE', 'WEAVEINFER_CUDA_GRAPH', 'WEAVEINFER_CUDA_CUSTOM_ALLREDUCE',
                 'WEAVEINFER_CUDA_TP2_P2P_ALLREDUCE'):
@@ -118,9 +118,6 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
             if key == 'WEAVEINFER_CUDA_CUSTOM_ALLREDUCE':
                 raise ValueError('process TP rejects WEAVEINFER_CUDA_CUSTOM_ALLREDUCE; use --custom-allreduce')
             raise ValueError(f'process TP does not support {key} yet')
-    if is_attention_ep(args) and (getattr(args, 'page_size', -1) != -1 or
-                                  (offload.get('mode') != 'paged' and getattr(args, 'tokens', -1) != -1)):
-        raise ValueError('MoE does not support dense paged cache configuration')
     for name in ('page_size', 'tokens'):
         value = getattr(args, name, -1)
         if type(value) is not int or (value != -1 and not 1 <= value <= 2147483647):
@@ -153,7 +150,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
 
 
 class ProcessTPModel:
-    """模型工厂的进程后端：常驻权重、串行请求、可选前缀快照；提供显式清理与上下文管理。"""
+    """模型工厂的进程后端：常驻权重、串行请求、可选分页前缀；提供显式清理与上下文管理。"""
 
     tp_backend = 'process'
     backend = BACKEND
@@ -184,7 +181,7 @@ class ProcessTPModel:
         expected_types = ('qwen2_moe',) if moe else ('qwen3', 'qwen2_moe')
         if self.config.get('model_type') not in expected_types or self.config.get('quantization_config'):
             raise ValueError('process backend requires unquantized Qwen2 MoE' if moe else
-                             'process TP requires unquantized Qwen3 or Qwen2 MoE')
+                             'process TP requires unquantized dense Qwen3 or Qwen2 MoE')
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
         worker = native_binary(getattr(args, 'tp_worker', ''), 'weaveinfer_tp_worker')
         os.environ.setdefault('USE_TORCH', '0')
@@ -200,16 +197,17 @@ class ProcessTPModel:
         self._pending_cancels = []
         self._closing = False
         session_class = Qwen3ProcessSession
-        session_options = dict(custom_allreduce=getattr(args, 'custom_allreduce', False))
-        session_options.update(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
+        session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if moe:
             from contextlib import nullcontext
             from .qwen_moe_process_session import QwenMoeProcessSession
             session_class = QwenMoeProcessSession
-            session_options = dict(routing=getattr(args, 'dp_routing', None) or 'load',
+            session_options.update(routing=getattr(args, 'dp_routing', None) or 'load',
                                    queue_size=getattr(args, 'tp_queue_size', 8),
                                    batch_invariant=getattr(args, 'batch_invariant', False))
             self._stream_lock = nullcontext()
+        else:
+            session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment
         self.session = session_class(binary, worker, self.model_path, self.devices,
                                           self.output / 'session', timeout=getattr(args, 'tp_timeout', 180),

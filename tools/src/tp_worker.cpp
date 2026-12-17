@@ -177,12 +177,12 @@ struct DeviceRuntime {
         weaveinfer::distributed::Qwen3ShardLoader loader(directory, rank, world,
             moe ? weaveinfer::distributed::ShardModel::Qwen2Moe : weaveinfer::distributed::ShardModel::DenseQwen3);
         weights = std::make_unique<weaveinfer::distributed::Qwen3DeviceWeights>(
-            loader, stream, Get64(payload, 0), Get64(payload, 8), weaveinfer::GetPageLen());
+            loader, stream, Get64(payload, 0), Get64(payload, 8), weaveinfer::GetPageLen(), weaveinfer::GetMaxTokens());
         std::vector<uint8_t> result;
         Put32(result, weights->TensorCount());
         Put64(result, weights->DeviceBytes());
         Put64(result, weights->SourceBytesRead());
-        if (batchInvariant || weights->Paging()) {
+        if (moe || weights->Paging()) {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
         }
@@ -554,6 +554,10 @@ struct DeviceRuntime {
             Put64(result, info.prefix.poolBytes); Put64(result, info.prefix.activePages); Put64(result, info.prefix.cachedPages);
             Put32(result, info.prefix.backend.size());
             result.insert(result.end(), info.prefix.backend.begin(), info.prefix.backend.end());
+            if (weights->Plan().model == weaveinfer::distributed::ShardModel::Qwen2Moe) {
+                Put32(result, info.freePages);
+                Put32(result, info.contextLimit);
+            }
         }
         if (batchInvariant) Put64(result, info.expertGemmSubmissions);
         return result;

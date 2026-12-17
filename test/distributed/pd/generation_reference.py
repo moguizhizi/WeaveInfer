@@ -30,6 +30,9 @@ def deployment(router, token, role):
             states, ranks = replica["states"], replica["workers"]
             if not states or len(states) != len(ranks):
                 raise ValueError(f"incomplete native rank evidence: {url}")
+            if replica["storage"] != "paged" or any(
+                    not state["prefix_cache"].get("page_len") for state in states):
+                raise ValueError(f"missing paged KV evidence: {url}")
             config = dict(model_type=replica["model_type"], storage=replica["storage"],
                 tp=len(ranks), ranks=[dict(graph=state["enabled"],
                     prefix_cache=state["prefix_cache"]["enabled"],

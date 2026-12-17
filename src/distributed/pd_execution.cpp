@@ -226,6 +226,10 @@ void BindNative(Handlers &h) {
         I page = num(get(get(s, "session"), "page_size"));
         if (page <= 0)
             page = 128;
+        auto session = get(s, "session");
+        const I capacity = num(at(a, "prompt")) + (truth(at(a, "decode")) ? num(at(a, "remaining")) : 0);
+        if (py::hasattr(session, "context_limit"))
+            require(capacity <= num(get(session, "context_limit")), "request exceeds Attention DP/EP KV context limit");
         I reserve = truth(at(a, "decode")) ? std::min(num(get(s, "growth")), num(at(a, "remaining"))) : 0;
         I needed = (num(at(a, "prompt")) + reserve + page - 1) / page;
         while (true) {

@@ -222,10 +222,18 @@ void BindService(Handlers &h) {
                 continue;
             O replica = item(replicas, py::int_(ix));
             double score = 0;
-            if (policy == "prefix")
-                score = -real(cls("routing", "Registry")
-                                  .attr("_prefix")(at(get(r, "request"), "token_ids"),
-                                                   get(replica, "cached").attr("values")()));
+            if (policy == "prefix") {
+                auto tokens = at(get(r, "request"), "token_ids");
+                I matched = num(cls("routing", "Registry").attr("_prefix")(
+                    tokens, get(replica, "cached").attr("values")()));
+                // 真实分页副本只恢复完整页，末 Token 始终留给 logits。
+                if (py::hasattr(replica, "session")) {
+                    auto session = get(replica, "session");
+                    const I page = num(py::getattr(session, "page_size", py::int_(0)));
+                    if (page > 0) matched = std::min(matched, I(py::len(tokens)) - 1) / page * page;
+                }
+                score = -double(matched);
+            }
             if (policy == "load") {
                 I waiting = 0;
                 for (auto pending : get(s, "records").attr("values")())

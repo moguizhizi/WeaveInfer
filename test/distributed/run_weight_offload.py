@@ -66,7 +66,9 @@ def infer(build, model, directory, native_args, devices, prompts, moe, *, timeou
     env['WEAVEINFER_WEIGHT_OFFLOAD_TRACE'] = '1'
     results = []
     with session(binary, build / 'weaveinfer_tp_worker', model, ','.join(map(str, devices)),
-                 directory, environment=env, trace=True, timeout=timeout) as runtime:
+                 directory, environment=env, trace=True, timeout=timeout,
+                 page_size=getattr(native_args, 'page_size', -1),
+                 cache_tokens=getattr(native_args, 'tokens', -1)) as runtime:
         log = directory / 'native.stderr.log'
         for ids in prompts:
             request = dict(token_ids=ids, max_new_tokens=1 if moe else 3, eos_token_ids=[],

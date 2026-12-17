@@ -73,8 +73,8 @@ class BatchInvariantTests(unittest.TestCase):
 
     def test_hot_cache_checks_active_request_not_idle_rank_hits(self):
         states = [dict(request_active=False, expert_gemm_backend=BACKEND, expert_gemm_submissions=2,
-                       prefix_cache=dict(hits=0, last_reused_tokens=0)) for _ in range(4)]
-        states[0]['prefix_cache'].update(hits=1, last_reused_tokens=3)
+                       prefix_cache=dict(hits=0, last_reused_tokens=0, page_len=2)) for _ in range(4)]
+        states[0]['prefix_cache'].update(hits=1, last_reused_tokens=2)
         report = dict(status='PASS', dp_rank=0, token_ids=[1, 2, 3], states=states,
                       request=dict(token_ids=[1, 2, 3, 4], max_new_tokens=3))
         session = mock.Mock(_states=states)
@@ -145,7 +145,7 @@ class BatchInvariantTests(unittest.TestCase):
                         self.shutdown = dict(shutdown_complete=True)
                         self._states = [dict(request_active=False, expert_gemm_backend=BACKEND,
                             expert_gemm_submissions=2, captures=int(self.graph), replays=int(self.graph),
-                            prefix_cache=dict(hits=0, last_reused_tokens=0)) for _ in range(4)]
+                            prefix_cache=dict(hits=0, last_reused_tokens=0, page_len=2)) for _ in range(4)]
                         sessions.append(self)
 
                     def __enter__(self):

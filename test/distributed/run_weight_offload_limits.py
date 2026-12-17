@@ -32,7 +32,7 @@ GIB = 1024 * MIB
 HIDDEN, INTERMEDIATE = 5464, 32752
 EXPERT = 6 * HIDDEN * INTERMEDIATE
 KV = 384 * MIB
-KV_OOM = f'MoE KV allocation bytes={KV}: out of memory'
+KV_OOM = f'paged KV pool exceeds free GPU memory: required_bytes={KV}'
 MISSING = 'set --paged-experts-host-memory-gb: missing '
 HOST_CASES = [(False, 16, None), (False, 10, HOST_ERROR), (False, 8, HOST_ERROR), (False, 4, HOST_ERROR),
               (True, 16, None), (True, 10, None), (True, 8, None), (True, 4, SLOT_ERROR)]

@@ -483,7 +483,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--atype', type = str, default = "auto", help = '推理类型，可使用float32或float16')
     parser.add_argument('--kv_cache_dtype', type = str, default = "auto", help = 'KV Cache类型，可使用auto、float16、bfloat16或fp8_e4m3')
     parser.add_argument('--kv-cache-layout', choices = ('auto', 'continuous', 'paged'), default = 'auto',
-                        help = '支持双KV布局模型的Cache布局；auto保留模型默认布局')
+                        help = '进程 TP 和 Attention DP/EP 仅支持 auto、paged，线程后端按模型选择')
     parser.add_argument('--attention-backend', type = str, default = "auto",
                         help = 'Attention实现，可使用auto、legacy_contiguous、native_paged或flashinfer_paged')
     parser.add_argument('--linear-backend', choices=('native', 'machete', 'auto'),
@@ -538,7 +538,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--tokens", type = int, default = -1, help = "设置总的token数量（用于计算paged cache的最大页数）")
     parser.add_argument("--page_size", type = int, default = -1, help = "设置paged cache每页的大小（token数），默认multicuda为16，其它设备使用后端默认值")
     parser.add_argument("--prefix_cache", "--prefix-cache", dest = "prefix_cache", type = str, default = "",
-                        help = "是否启用前缀缓存（true/false）；进程 TP 使用有界 Prompt KV 快照，线程后端对应 WEAVEINFER_PREFIX_CACHE")
+                        help = "是否启用前缀缓存（true/false）；进程 TP 和 Attention DP/EP 复用完整 Prompt 页，线程后端对应 WEAVEINFER_PREFIX_CACHE")
     parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
                         dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
                         help = "前缀缓存快照间隔页数，对应 WEAVEINFER_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES")

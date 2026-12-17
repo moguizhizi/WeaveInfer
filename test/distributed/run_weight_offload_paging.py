@@ -316,7 +316,8 @@ def check_start(folder, cfg, case, family, hashes, payload, row):
 
     cap = row['capacity'] = one(events, 'capacity')
     tokens = case.get('tokens', TOKENS if family == 'pressure' else 2048)
-    kv = 4 * tokens * cfg['num_key_value_heads'] * cfg['head_dim'] * layers
+    page = 128
+    kv = 4 * ((tokens + page - 1) // page) * page * cfg['num_key_value_heads'] * cfg['head_dim'] * layers
     require(cap['minimum'] == layers * cfg['num_experts_per_tok'] * size and cap['kv'] == kv, cap)
     if case.get('tight'):
         spare = cap['free'] - cap['nonpaged']

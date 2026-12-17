@@ -545,6 +545,8 @@ struct ProcessGroup::Impl {
                     Get64(bytes, 152), Get64(bytes, 160), Get64(bytes, 168)};
                 info.prefix.directoryVersion = Get32(bytes, 176);
                 const bool paged = info.prefix.directoryVersion == 2;
+                if (moeModel && !paged)
+                    throw std::runtime_error("Attention DP/EP requires paged workers; rebuild worker and coordinator");
                 const uint32_t entries = Get32(bytes, 180);
                 if ((!paged && entries > 8) || entries > (bytes.size() - 184) / 12 || entries != info.prefix.entries) {
                     throw std::runtime_error("invalid Qwen3 prefix directory count");
@@ -574,6 +576,17 @@ struct ProcessGroup::Impl {
                     auto length = Get32(bytes, offset + 32); offset += 36;
                     if (length > bytes.size() - offset) throw std::runtime_error("invalid paged backend name");
                     info.prefix.backend.assign(bytes.begin() + offset, bytes.begin() + offset + length); offset += length;
+                    if (moeModel) {
+                        info.freePages = Get32(bytes, offset);
+                        info.contextLimit = Get32(bytes, offset + 4);
+                        offset += 8;
+                        if (info.freePages > info.prefix.maxPages || !info.contextLimit ||
+                            info.contextLimit > kQwen3MaxContextTokens ||
+                            info.contextLimit > uint64_t(info.prefix.maxPages) * info.prefix.pageLen ||
+                            info.capacity > info.contextLimit || !info.prefix.poolBytes ||
+                            info.reservedKVBytes != info.prefix.poolBytes)
+                            throw std::runtime_error("invalid Attention DP paged capacity");
+                    }
                     if (!info.prefix.pageLen || !info.prefix.maxPages || info.prefix.deviceBytes > info.prefix.poolBytes ||
                         info.deviceBytes > info.prefix.poolBytes) throw std::runtime_error("invalid FT paged resources");
                 }
@@ -597,8 +610,7 @@ struct ProcessGroup::Impl {
                     g.active != (g.workspaceBytes != 0) || g.workspaceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024 ||
                     (g.active && ((!moeModel && !info.active) || !g.captures)) ||
                     (g.enabled ? (!moeModel && g.eagerDecodes != 0) : (g.active || g.captures || g.replays || g.warmups)) ||
-                    info.reservedKVBytes > 512ULL * 1024 * 1024 || (!moeModel && info.reservedKVBytes) ||
-                    (moeModel && info.deviceBytes > info.reservedKVBytes);
+                    (!moeModel && info.reservedKVBytes);
                 invalid = invalid || prefix.enabled != options.prefixCache || (!paged && (prefix.entries > 8 ||
                     prefix.deviceBytes > (moeModel ? 512ULL : 64ULL) * 1024 * 1024 || bool(prefix.entries) != bool(prefix.deviceBytes))) ||
                     prefix.hits > prefix.lookups || prefix.reusedTokens < prefix.hits ||
@@ -610,6 +622,9 @@ struct ProcessGroup::Impl {
                         prefix.reusedTokens || prefix.lastReusedTokens || prefix.lastComputedTokens || prefix.evictions || prefix.clears));
                 if (moeModel && !result.empty()) {
                     const auto &first = result.front().graph;
+                    invalid = invalid || prefix.pageLen != result.front().prefix.pageLen ||
+                              prefix.maxPages != result.front().prefix.maxPages ||
+                              info.contextLimit != result.front().contextLimit;
                     invalid = invalid || g.active != first.active || g.captures != first.captures ||
                         g.replays != first.replays || g.warmups != first.warmups;
                 }
@@ -1354,7 +1369,7 @@ std::vector<Qwen3RequestInfo> ProcessGroup::Qwen3Requests() {
 std::vector<Qwen3KVUsage> ProcessGroup::Qwen3KVUsages() {
     std::lock_guard<std::mutex> lock(impl->mutex);
     if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly)
-        throw std::runtime_error("KV pressure requires a ready dense CUDA group");
+        throw std::runtime_error("KV pressure requires a ready CUDA group");
     try {
         auto replies = impl->Exchange(Kind::QueryQwen3KVUsage, Kind::Qwen3KVUsageState, {},
             Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));

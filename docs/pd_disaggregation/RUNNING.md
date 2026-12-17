@@ -15,7 +15,7 @@ Python 保留 CLI、HTTP/Tokenizer、数据对象和原生接口适配。详细�
 | 请求角色 | 未量化 Qwen3 与 Qwen2 MoE；`full`、`p`、`d`；P 不采样，D 重算 Prompt 末 Token 后生成全部输出 |
 | 并行 | 普通 DP×TP；Qwen2 MoE 支持普通 TP 与 Attention DP/EP 两条入口；EP 统一协调联合轮次；普通 TP 沿用单请求串行计算 |
 | 交接 | JSON 身份/布局握手、逐请求源/目标描述、逻辑 Token/head 映射；CUDA IPC 和异步 GPU 拷贝 |
-| 存储 | 普通 TP 从原生分页池导出；Attention DP/EP 使用 GPU 交接缓冲适配连续 KV，计算与 Graph 继续使用原有固定地址 |
+| 存储 | 普通 TP 与 Attention DP/EP 均从原生分页池导出各层 K/V，传输持有独立页引用 |
 | 推送与拉取 | 两条控制路径；长 Prompt 提前登记位置，按源层就绪提交，完整完成后进入 D 计算 |
 | Router | 八种策略、P/D 分开配置、完整服务模式、健康状态、注册/注销、有条件请求级重试、统一结果流 |
 | 容量 | 基于原生空闲/可淘汰页检查增长预算；副本排队；D 页不足时本地重算，保留输出进度与独立 RNG |
@@ -32,8 +32,12 @@ rank 异常退出与失联租约恢复、完整服务原路径回归，以及真
 数值/前缀缓存问题也不会因普通 TP 的 PD 用例通过而改变结论。
 
 当前原生执行器沿用 FP16、总上下文最多 2048 Token 等既有限制；不接受量化模型、PP、
-跨机或 CPU 数据兜底。连续 KV 交接有独立的 512 MiB 缓冲预算，额外占用显存；
-可选的 Decode 结束回传快照若无法分配，则不提供该轮缓存票据，下一轮走本地命中或重算。
+跨机或 CPU 数据兜底。每个 Attention 副本默认按上下文上限建池，2048 Token 对应 16 页。
+C++ 从 worker 读取各副本页长与上限，见 [pd_moe.cpp:137](../../src/distributed/pd_moe.cpp#L137)。
+CUDA C++ 导出实际页地址并额外持有引用，传输结束时解除。见
+[qwen3_paged_cache.cuh:180](../../src/distributed/qwen3_paged_cache.cuh#L180) 和
+[qwen3_paged_cache.cuh:219](../../src/distributed/qwen3_paged_cache.cuh#L219)。
+保留的回传票据会占用可分配页，容量规划需同时计入活动请求和在途页。
 持续运行的请求不会因 480 秒保留期而释放 KV，该期限从生成结束后计算。
 
 权重加载由 C++ 协调器和 worker 管理，CUDA Runtime 查询各 rank 的实际空闲显存。
@@ -159,8 +163,8 @@ D 的 `--tp-binary` 改为 `weaveinfer_moe_generate`，其余角色、令牌、�
 | DP1×TP2 | DP1×TP4 | 更多目标分片 |
 | DP1×TP4 | DP1×TP2 | 更多来源分片 |
 | DP2×TP1 | DP1×TP2 | DP 副本选择与 TP 映射分离 |
-| 普通 DP1×TP2 | Attention DP2/EP2 | 分页→连续 |
-| Attention DP2/EP2 | 普通 DP1×TP2 | 连续→分页 |
+| 普通 DP1×TP2 | Attention DP2/EP2 | 分页→分页，合并分片 |
+| Attention DP2/EP2 | 普通 DP1×TP2 | 分页→分页，拆分分片 |
 | Attention DP2/EP2 | Attention DP2/EP2 | 独立 EP 组、不同请求联合轮次 |
 
 TP4 组合要求足够的独立 GPU；`check_ipc.py` 的逻辑分片测试不能替代模型 TP4 部署。

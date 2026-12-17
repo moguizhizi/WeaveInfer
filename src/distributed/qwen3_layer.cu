@@ -16,7 +16,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "qwen3_paged_cache.cuh"
-#include "pd_contiguous.cuh"
 
 namespace weaveinfer {
 namespace distributed {
@@ -152,97 +151,14 @@ __global__ void Rope(half *qkv, int qHeads, int kvHeads, int dim, int stride,
 }
 
 /**
- * 将当前层旋转后的 K 与原始 V 追加到请求缓存，不写历史 token。
- * @param qkv FP16 [tokens,(qHeads+2*kvHeads)*dim]，K 已执行 Norm/RoPE。
- * @param cache FP16 [capacity,2,kvHeads,dim]，第二维依次 K、V。
- * @param count tokens*2*kvHeads*dim，调用方已检查边界。
- * @param width 2*kvHeads*dim。
- * @param qWidth qHeads*dim。
- * @param past 已缓存 token 数；写入 [past,past+tokens)。
- * @param decodeMeta 可空的 GPU uint32[2]；非空时以第零项覆盖 past。
+ * 清零空闲 Attention 副本的输出，避免空页表留下的工作区数据进入专家路由。
+ * @param output 当前层单行 FP16 Attention 输出。
+ * @param count 输出元素数。
+ * @param meta EP 图的设备端元数据，第三项为本轮有效 Token 数。
  */
-__global__ void AppendKV(const half *qkv, half *cache, int count, int width, int qWidth, int past,
-                         const uint32_t *decodeMeta = nullptr, bool attentionDP = false) {
-    if (attentionDP && decodeMeta && !decodeMeta[2]) return;
-    if (decodeMeta) past = decodeMeta[0];
+__global__ void MaskIdleAttention(half *output, int count, const uint32_t *meta) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        cache[size_t(past) * width + i] = qkv[(i / width) * (qWidth + width) + qWidth + i % width];
-    }
-}
-
-/**
- * 计算一个 token/head 的 causal attention，支持请求内 KV 与无缓存重算。
- *
- * QK 点积、softmax、加权 V 均 FP32 累加，输出 FP16。MoE 另保留 HF Eager 的
- * 点积、缩放和概率 FP16 舍入边界，避免更高精度的中间值改变后续专家路由。
- * 按全局 Q 头编号映射 KV，
- * 支持 KV 头复制及不均匀 Q 分片。共享内存只存 <=2048 个概率，不创建 T*T*H 张量。
- * @param qkv FP16 [T,(qHeads+2*kvHeads)*dim]，Q/K 已归一化并旋转。
- * @param context FP16 [T,qHeads*dim] 输出。
- * @param qHeads 本 rank 的 Q 头数。
- * @param kvHeads 本 rank 的 KV 头数。
- * @param dim 头维度。
- * @param qBegin 本 rank 首个 Q 头的全局编号。
- * @param kvBegin 本 rank 首个 KV 头的全局编号。
- * @param groupSize 全局 Q 头数除以全局 KV 头数。
- * @param cache 可空的 FP16 [capacity,2,kvHeads,dim]；非空时当前 token 的 KV 已追加。
- * @param past 当前输入之前已缓存的长度；无缓存时为零。
- * @param fp16Attention true 对齐 Qwen2 MoE Eager 的 FP16 中间张量；false 保留 dense 路径。
- * @param decodeMeta 可空的 GPU uint32[2]；Graph 重放时读取实际历史长度。
- */
-__global__ void Attention(const half *qkv, half *context, int qHeads, int kvHeads, int dim,
-                          int qBegin, int kvBegin, int groupSize, const half *cache, int past,
-                          bool fp16Attention, const uint32_t *decodeMeta = nullptr) {
-    if (decodeMeta) past = decodeMeta[0];
-    __shared__ float probabilities[kQwen3MaxContextTokens];
-    int head = blockIdx.x % qHeads, token = blockIdx.x / qHeads;
-    if (fp16Attention && decodeMeta && !decodeMeta[2]) {
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) context[(token * qHeads + head) * dim + i] = __float2half(0);
-        return;
-    }
-    int kv = (qBegin + head) / groupSize - kvBegin;
-    int stride = (qHeads + 2 * kvHeads) * dim;
-    const half *keys = cache ? cache : qkv + qHeads * dim;
-    int kvStride = cache ? 2 * kvHeads * dim : stride;
-    int last = past + token;
-    for (int key = threadIdx.x; key <= last; key += blockDim.x) {
-        float dot = 0;
-        for (int d = 0; d < dim; ++d) {
-            dot += __half2float(qkv[token * stride + head * dim + d]) *
-                   __half2float(keys[key * kvStride + kv * dim + d]);
-        }
-        if (fp16Attention) {
-            // HF 先得到 FP16 matmul 结果，再执行独立缩放；不能合并两次舍入。
-            dot = __half2float(__float2half_rn(dot));
-            probabilities[key] = __half2float(__float2half_rn(dot * rsqrtf(float(dim))));
-        } else {
-            probabilities[key] = dot * rsqrtf(float(dim));
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float maximum = probabilities[0], total = 0;
-        for (int i = 1; i <= last; ++i) {
-            maximum = fmaxf(maximum, probabilities[i]);
-        }
-        for (int i = 0; i <= last; ++i) {
-            probabilities[i] = expf(probabilities[i] - maximum);
-            total += probabilities[i];
-        }
-        for (int i = 0; i <= last; ++i) {
-            probabilities[i] /= total;
-            if (fp16Attention) probabilities[i] = __half2float(__float2half_rn(probabilities[i]));
-        }
-    }
-    __syncthreads();
-    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-        float value = 0;
-        for (int key = 0; key <= last; ++key) {
-            value += probabilities[key] * __half2float(keys[key * kvStride + (kvHeads + kv) * dim + d]);
-        }
-        context[(token * qHeads + head) * dim + d] = __float2half_rn(value);
-    }
+    if (i < count && !meta[2]) output[i] = __float2half(0.0f);
 }
 
 template<class T>
@@ -292,6 +208,7 @@ __global__ void Swiglu(const half *gateup, half *output, int count, int width) {
 #include "qwen_moe_kernels.cuh"
 } // namespace
 
+/** 单个进程 worker 的执行状态。借用权重和通信组，独占页池、请求引用及捕获资源。 */
 struct Qwen3LayerExecutor::Impl {
     const Qwen3DeviceWeights &weights;
     cudaStream_t stream;
@@ -310,18 +227,11 @@ struct Qwen3LayerExecutor::Impl {
     uint64_t blockTraceRound = 0;
     std::vector<void*> buffers;
     size_t allocated = 0;
-    std::vector<half*> kvCache; // MoE保留原有连续缓存。
+    // 执行器独占本 rank 所有层的物理页与目录。EP 结束请求后保留图和页池。
     std::unique_ptr<detail::ProcessPagedKV> paged;
-    std::unique_ptr<detail::PDContiguous> pdContinuous;
     Qwen3RequestInfo request;
     Qwen3GraphInfo graphInfo;
     Qwen3PrefixInfo prefixInfo;
-    struct PrefixEntry {
-        std::vector<uint32_t> ids;
-        uint32_t position = 0;
-        std::vector<half*> layers;
-    };
-    std::vector<PrefixEntry> prefixes; // 最久未使用在前；快照永不被 Decode 写入。
     std::vector<void*> graphBuffers;
     size_t graphAllocated = 0;
     cudaGraph_t graph = nullptr;
@@ -329,9 +239,8 @@ struct Qwen3LayerExecutor::Impl {
     uint32_t *graphIds = nullptr, *graphMeta = nullptr;
     half *graphX = nullptr;
     float *graphLogits = nullptr;
-    uint64_t reservedKVBytes = 0;
-    uint64_t pdReceiveKey = 0;
-    uint32_t pdReceiveTokens = 0;
+    uint64_t pdReceiveKey = 0; // 当前未提交的接收操作标识，跨请求导出引用由页池单独持有。
+    uint32_t pdReceiveTokens = 0; // 已预分配的完整 Prompt 长度，单位为 Token。
     int pdNotifyFd = -1;
     sockaddr_un pdNotifyAddress{};
     uint64_t pdPrefillKey = 0;
@@ -418,88 +327,44 @@ struct Qwen3LayerExecutor::Impl {
     };
     Workspace graphWorkspace;
 
-    /** @return 每层每 token 的 rank-local FP16 [2,kvHeads,headDim] 字节数。 */
-    uint64_t KVTokenBytes() const {
-        const auto &p = weights.Plan();
-        return 2 * p.kvHeadCount * p.headDim * sizeof(half);
-    }
-
     /**
-     * 同步释放一条快照；调用方须确保拷贝和前向已经完成。
-     * @param index LRU 容器中的有效下标；只改变快照资源，不改变活动请求。
+     * 按相同 RoPE 起点查询全部层的完整公共页。只有分片执行同一请求的 TP 才能协商长度。
+     * @param tokens 完整 Prompt，含必须重算的末 Token。
+     * @param position Prompt 的 RoPE 起点。
+     * @return 可复用的 Token 数，Attention DP 不在不同请求之间发起集合通信。
      */
-    void ErasePrefix(size_t index) {
-        auto &entry = prefixes.at(index);
-        for (auto &layer : entry.layers) {
-            Cuda(cudaFree(layer));
-            layer = nullptr;
-        }
-        prefixInfo.deviceBytes -= entry.ids.size() * KVTokenBytes() * weights.Plan().layerCount;
-        prefixes.erase(prefixes.begin() + index);
-        prefixInfo.entries = prefixes.size();
-    }
+    uint32_t PrefixLength(const std::vector<int> &tokens, uint32_t position) {
+        const uint32_t local = paged->Query(tokens, position);
+        if (weights.Plan().model == ShardModel::Qwen2Moe) return local;
 
-    /**
-     * 恢复最长公共前缀，至少留下一个 token 重算末位置 logits。
-     *
-     * dense TP 用 NCCL 核对复用长度；Attention DP 的目录与命中长度彼此独立。
-     * 模型/布局由执行器生命周期隔离，键另外包含完整 ID 前缀和 RoPE 起点。
-     * @param ids 已验证的 1..2048 个 Prompt ID。
-     * @param position 当前 Prompt 的 RoPE 起点。
-     * @return 实际复用的token数；dense绑定完整只读页，MoE沿用独立请求KV的快照复制。
-     */
-    uint32_t RestorePrefix(const std::vector<uint32_t> &ids, uint32_t position) {
-        if (!prefixInfo.enabled) return 0;
-        if (paged) {
-            std::vector<int> tokens(ids.begin(), ids.end());
-            uint32_t local = paged->Query(tokens, position), reused = 0;
-            auto values = static_cast<uint32_t*>(Allocate(2 * sizeof(uint32_t)));
-            Cuda(cudaMemcpyAsync(values, &local, sizeof(local), cudaMemcpyHostToDevice, stream));
-            Nccl(ncclAllReduce(values, values + 1, 1, ncclUint32, ncclMin, comm, stream));
-            Cuda(cudaMemcpyAsync(&reused, values + 1, sizeof(reused), cudaMemcpyDeviceToHost, stream));
-            Synchronize();
-            ReleaseBuffers();
-            paged->Restore(tokens, position, reused);
-            ++prefixInfo.lookups;
-            prefixInfo.hits += reused != 0;
-            prefixInfo.reusedTokens += reused;
-            prefixInfo.lastReusedTokens = reused;
-            prefixInfo.lastComputedTokens = ids.size() - reused;
-            return reused;
-        }
         uint32_t reused = 0;
-        size_t selected = 0;
-        for (size_t i = 0; i < prefixes.size(); ++i) {
-            const auto &entry = prefixes[i];
-            if (entry.position != position) continue;
-            uint32_t common = 0;
-            const size_t limit = std::min(entry.ids.size(), ids.size() - 1);
-            while (common < limit && entry.ids[common] == ids[common]) ++common;
-            if (common > reused) { reused = common; selected = i; }
-        }
+        auto values = static_cast<uint32_t*>(Allocate(2 * sizeof(uint32_t)));
+        Cuda(cudaMemcpyAsync(values, &local, sizeof(local), cudaMemcpyHostToDevice, stream));
+        Nccl(ncclAllReduce(values, values + 1, 1, ncclUint32, ncclMin, comm, stream));
+        Cuda(cudaMemcpyAsync(&reused, values + 1, sizeof(reused), cudaMemcpyDeviceToHost, stream));
+        Synchronize();
+        ReleaseBuffers();
+        return reused;
+    }
 
-        const auto &p = weights.Plan();
-        if (p.model == ShardModel::DenseQwen3) {
-            auto local = static_cast<uint32_t*>(Allocate(sizeof(uint32_t)));
-            auto peers = static_cast<uint32_t*>(Allocate(p.worldSize * sizeof(uint32_t)));
-            Cuda(cudaMemcpyAsync(local, &reused, sizeof(reused), cudaMemcpyHostToDevice, stream));
-            Nccl(ncclAllGather(local, peers, 1, ncclUint32, comm, stream));
-            std::vector<uint32_t> decisions(p.worldSize);
-            Cuda(cudaMemcpyAsync(decisions.data(), peers, decisions.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+    /**
+     * 恢复完整前缀并统计实际复用量。已导出接收页时必须保持 IPC 地址不变。
+     * @param ids 完整 Prompt ID。
+     * @param position Prompt 的 RoPE 起点。
+     * @param prepared 已存在固定的 PD 接收页，需在发布就绪前完成本地复制。
+     * @return 复用的 Token 数，关闭缓存时为零。
+     */
+    uint32_t RestorePrefix(const std::vector<uint32_t> &ids, uint32_t position, bool prepared = false) {
+        if (!prefixInfo.enabled) return 0;
+        std::vector<int> tokens(ids.begin(), ids.end());
+        uint32_t reused = PrefixLength(tokens, position);
+        if (prepared) {
+            paged->RestorePrepared(tokens, position, reused);
             Synchronize();
-            ReleaseBuffers();
-            for (auto decision : decisions) {
-                if (decision != reused) throw std::runtime_error("inconsistent Qwen3 prefix cache ranks");
-            }
+        } else {
+            paged->Restore(tokens, position, reused);
         }
 
-        if (reused) {
-            auto &entry = prefixes[selected];
-            for (size_t layer = 0; layer < kvCache.size(); ++layer) {
-                Cuda(cudaMemcpyAsync(kvCache[layer], entry.layers[layer], reused * KVTokenBytes(), cudaMemcpyDeviceToDevice, stream));
-            }
-            std::rotate(prefixes.begin() + selected, prefixes.begin() + selected + 1, prefixes.end());
-        }
         ++prefixInfo.lookups;
         prefixInfo.hits += reused != 0;
         prefixInfo.reusedTokens += reused;
@@ -508,49 +373,9 @@ struct Qwen3LayerExecutor::Impl {
         return reused;
     }
 
-    /**
-     * 在成功Prefill后登记有效Prompt前缀，后续生成取消仍可复用已计算的部分。
-     *
-     * Dense仅向FT索引登记完整页面，容量和淘汰沿用FT页池。
-     * MoE保留FP16 [promptTokens,2,localKVHeads,headDim]快照及原有条数/字节预算。
-     * 分配、登记或复制错误终止worker。
-     * @param ids 已完成前向的原始 Prompt ID，不包含 Decode token。
-     * @param position Prompt 的 RoPE 起点。
-     */
+    /** Prefill 成功后登记完整 Prompt 页，Decode 不扩展目录。 */
     void SavePrefix(const std::vector<uint32_t> &ids, uint32_t position) {
-        if (!prefixInfo.enabled) return;
-        if (paged) {
-            paged->Record(std::vector<int>(ids.begin(), ids.end()), position);
-            return;
-        }
-        for (size_t i = 0; i < prefixes.size(); ++i) {
-            if (prefixes[i].position == position && prefixes[i].ids == ids) {
-                std::rotate(prefixes.begin() + i, prefixes.begin() + i + 1, prefixes.end());
-                return;
-            }
-        }
-        const auto &p = weights.Plan();
-        const uint64_t budget = (p.model == ShardModel::Qwen2Moe ? 512ULL : 64ULL) * 1024 * 1024;
-        const uint64_t charge = 2 * p.kvHeads * p.headDim * sizeof(half) * p.layerCount;
-        if (ids.size() > budget / charge) return;
-        uint64_t tokens = ids.size();
-        for (const auto &entry : prefixes) tokens += entry.ids.size();
-        while (!prefixes.empty() && (prefixes.size() >= 8 || tokens > budget / charge)) {
-            tokens -= prefixes.front().ids.size();
-            ErasePrefix(0);
-            ++prefixInfo.evictions;
-        }
-
-        prefixes.push_back({ids, position, std::vector<half*>(p.layerCount, nullptr)});
-        auto &entry = prefixes.back();
-        const uint64_t bytes = ids.size() * KVTokenBytes();
-        for (size_t layer = 0; layer < entry.layers.size(); ++layer) {
-            Cuda(cudaMalloc(reinterpret_cast<void**>(&entry.layers[layer]), bytes));
-            Cuda(cudaMemcpyAsync(entry.layers[layer], kvCache[layer], bytes, cudaMemcpyDeviceToDevice, stream));
-        }
-        Synchronize();
-        prefixInfo.deviceBytes += bytes * p.layerCount;
-        prefixInfo.entries = prefixes.size();
+        if (prefixInfo.enabled) paged->Record(std::vector<int>(ids.begin(), ids.end()), position);
     }
 
     /** 在分配和算子执行前检查单层与完整 prefill 共用的布局约束。 */
@@ -877,7 +702,7 @@ struct Qwen3LayerExecutor::Impl {
      * @param x FP16 [tokens,hidden] 行主序输入/输出，不读回 CPU。
      * @param w 当前请求的 GPU 工作区，同 stream 顺序复用。
      * @param cached true 表示写入当前层 KV，并在 Attention 中读取有效历史。
-     * @param decodeMeta Graph 的 GPU uint32[2] 动态位置；为空时沿用 Eager 的值参数。
+     * @param decodeMeta Graph 的 GPU 动态位置，EP 另含第三项活动掩码；为空时沿用 Eager 的值参数。
      */
     void RunLayer(uint32_t layer, uint32_t tokens, uint32_t positionBegin, Qwen3LayerStage stage,
                   half *x, const Workspace &w, bool cached = false, const uint32_t *decodeMeta = nullptr,
@@ -908,19 +733,9 @@ struct Qwen3LayerExecutor::Impl {
                 Norm<<<t*kh,256,0,r.stream>>>(qkv, r.Weight(prefix + "self_attn.k_norm.weight", {uint64_t(d)}), qkv, d, qkvWidth, kh, qw, p.rmsNormEps);
             }
             Rope<<<t*(qh+kh),256,0,r.stream>>>(qkv, qh, kh, d, qkvWidth, positionBegin, p.ropeTheta, decodeMeta);
-            if (paged) {
-                paged->Run(layer, t, qkv, context, cached, decodeMeta != nullptr);
-            } else {
-                half *cache = cached ? kvCache.at(layer) : nullptr;
-                const int past = cached ? request.tokens : 0;
-                if (cached) {
-                    AppendKV<<<(t*2*kw+255)/256,256,0,r.stream>>>(qkv, cache, t*2*kw, 2*kw, qw, past, decodeMeta,
-                        p.model == ShardModel::Qwen2Moe);
-                }
-                Attention<<<t*qh,256,0,r.stream>>>(qkv, context, qh, kh, d, p.queryHeadBegin, p.kvHeadBegin,
-                                                  p.queryHeads / p.kvHeads, cache, past,
-                                                  p.model == ShardModel::Qwen2Moe, decodeMeta);
-            }
+            paged->Run(layer, t, qkv, context, cached, decodeMeta != nullptr);
+            if (decodeMeta && p.model == ShardModel::Qwen2Moe)
+                MaskIdleAttention<<<(qw+255)/256,256,0,r.stream>>>(context, qw, decodeMeta);
             r.Linear(context, r.Weight(prefix + "self_attn.o_proj.weight", {hidden, uint64_t(qw)}), partial, t, h, qw, true);
             if (auto bias = r.Weight(prefix + "self_attn.o_proj.bias", {hidden}, true)) {
                 Bias<<<(t*h+255)/256,256,0,r.stream>>>(partial, bias, t*h, h);
@@ -981,7 +796,6 @@ struct Qwen3LayerExecutor::Impl {
             weights.FinishLayer(layer);
             if (trace) trace->Capture(x, size_t(t)*h, stream);
             if (pdNotifyFd >= 0 && t) {
-                pdContinuous->Copy(pdPrefillKey, layer, kvCache.at(layer), pdReceiveTokens, true, stream);
                 // 一个 Attention 副本在交接协议中为 TP1，通知使用局部 rank 0。
                 auto notice = new PDLayerNotice{pdNotifyFd, pdNotifyAddress, pdPrefillKey, 0, layer};
                 auto error = cudaLaunchHostFunc(stream, PDNotify, notice);
@@ -997,25 +811,6 @@ struct Qwen3LayerExecutor::Impl {
         }
         weights.FinishLayer(-1);
         Cuda(cudaGetLastError());
-    }
-
-    /** 固定地址 KV 按模型预留，供 Graph 跨请求复用；分配失败由 worker 退出回收。 */
-    void ReserveMoeKV() {
-        if (!kvCache.empty()) return;
-        const auto &p = weights.Plan();
-        const uint64_t bytes = weights.ContinuousKVTokens() * KVTokenBytes();
-        if (!bytes || bytes > 512ULL*1024*1024 || p.layerCount > (512ULL*1024*1024)/bytes) {
-            throw std::runtime_error("MoE reserved KV exceeds 512 MiB");
-        }
-        kvCache.resize(p.layerCount, nullptr);
-        for (auto &cache : kvCache) {
-            auto status = cudaMalloc(reinterpret_cast<void**>(&cache), bytes);
-            if (status != cudaSuccess)
-                throw std::runtime_error("MoE KV allocation bytes=" + std::to_string(bytes) +
-                                         ": " + cudaGetErrorString(status));
-            Cuda(cudaMemsetAsync(cache, 0, bytes, stream));
-            reservedKVBytes += bytes;
-        }
     }
 
     /**
@@ -1131,16 +926,11 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
     }
     impl->graphInfo.enabled = cudaGraph;
     impl->prefixInfo.enabled = prefixCache;
-    if (weights.Plan().model != ShardModel::Qwen2Moe) {
-        if (stream != cudaStreamPerThread) throw std::runtime_error("FT paged TP requires the worker thread default CUDA stream");
-        const auto &p = weights.Plan();
-        impl->paged.reset(new detail::ProcessPagedKV(p.layerCount, p.queryHeadCount, p.kvHeadCount, p.headDim, weights.PagedKVPages()));
-        impl->prefixInfo.directoryVersion = 2;
-    } else {
-        const auto &p = weights.Plan();
-        if (weights.Paging()) impl->ReserveMoeKV();
-        impl->pdContinuous.reset(new detail::PDContiguous(p.layerCount, p.kvHeadCount, p.headDim));
-    }
+    if (stream != cudaStreamPerThread) throw std::runtime_error("FT paged KV requires the worker thread default CUDA stream");
+    const auto &p = weights.Plan();
+    impl->paged.reset(new detail::ProcessPagedKV(p.layerCount, p.queryHeadCount, p.kvHeadCount,
+                                                 p.headDim, weights.PagedKVPages()));
+    impl->prefixInfo.directoryVersion = 2;
     if (const char *trace = std::getenv("WEAVEINFER_MOE_TRACE_DIR")) {
         if (*trace) {
             if (weights.Plan().model != ShardModel::Qwen2Moe || cudaGraph || prefixCache) {
@@ -1360,22 +1150,9 @@ std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> 
             throw std::runtime_error("Qwen3 prefill token ID outside vocabulary");
         }
     }
-    if (r.paged) {
-        if (capacity > uint64_t(r.paged->PageLen()) * r.paged->MaxPages()) {
-            throw std::runtime_error("Qwen3 request exceeds FT paged pool capacity");
-        }
-        r.paged->End();
-    } else {
-        const uint64_t layerBytes = uint64_t(capacity) * 2 * p.kvHeadCount * p.headDim * sizeof(half);
-        if (!layerBytes || layerBytes > 256ULL * 1024 * 1024 || p.layerCount > (256ULL * 1024 * 1024) / layerBytes) {
-            throw std::runtime_error("Qwen3 request KV exceeds 256 MiB");
-        }
-        r.kvCache.resize(p.layerCount, nullptr);
-        for (auto &cache : r.kvCache) {
-            Cuda(cudaMalloc(reinterpret_cast<void**>(&cache), layerBytes));
-            r.request.deviceBytes += layerBytes;
-        }
-    }
+    if (capacity > uint64_t(r.paged->PageLen()) * r.paged->MaxPages())
+        throw std::runtime_error("Qwen3 request exceeds FT paged pool capacity");
+    r.paged->End();
     r.request.active = true;
     r.request.capacity = capacity;
     r.request.positionBegin = positionBegin;
@@ -1408,7 +1185,7 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
     const uint32_t meta[] = {r.request.tokens, r.request.positionBegin + r.request.tokens};
-    if (r.paged) r.paged->PrepareDecode(r.request.tokens);
+    r.paged->PrepareDecode(r.request.tokens);
     r.Validate(0, 1, p.hiddenSize, meta[1], Qwen3LayerStage::Full);
     r.ValidateWeight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
 
@@ -1490,11 +1267,11 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
             step.positionBegin > 1048576 || step.capacity - 1 > 1048576 - step.positionBegin) {
             throw std::runtime_error("invalid MoE request admission");
         }
-        r.ReserveMoeKV();
+        if (step.capacity > uint64_t(r.paged->PageLen()) * r.paged->MaxPages())
+            throw std::runtime_error("MoE request exceeds FT paged pool capacity");
         r.request.active = true;
         r.request.capacity = step.capacity;
         r.request.positionBegin = step.positionBegin;
-        r.request.deviceBytes = uint64_t(step.capacity) * r.KVTokenBytes() * p.layerCount;
         r.request.tokens = r.RestorePrefix(ids, step.positionBegin);
         ids.erase(ids.begin(), ids.begin() + r.request.tokens);
     }
@@ -1509,6 +1286,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
         r.pdNotifyFd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (r.pdNotifyFd < 0) throw std::runtime_error("cannot create MoE PD layer notification socket");
         r.pdPrefillKey = step.transferKey;
+        r.paged->SetPreparedPrefill(true);
         ids.erase(ids.begin(), ids.begin() + r.request.tokens);
     }
     if (decode && (!r.request.active || r.pdReceiveKey || r.request.tokens >= r.request.capacity)) {
@@ -1529,11 +1307,12 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
     if (capacity > kQwen3MaxPromptTokens || (graph && capacity != 1)) {
         throw std::runtime_error("invalid joint MoE capacity");
     }
-    r.ReserveMoeKV();
     const uint32_t position = local ? r.request.positionBegin + r.request.tokens : 0;
     std::vector<float> result(local ? p.vocabSize : 0);
 
     if (graph) {
+        // 捕获、预热及首次回放共用一次分配。Hold 可能持有在途接收页，不能推进。
+        r.paged->PrepareDecode(r.request.tokens, local != 0);
         const uint32_t token = local ? ids[0] : 0;
         const uint32_t meta[] = {local ? r.request.tokens : 0, position, local};
         if (!r.graphExec) {
@@ -1598,6 +1377,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
     for (float value : result) if (!std::isfinite(value)) throw std::runtime_error("nonfinite MoE logits");
     r.request.tokens += local;
     if (prepared) {
+        r.paged->SetPreparedPrefill(false);
         close(r.pdNotifyFd);
         r.pdNotifyFd = -1;
         r.pdReceiveKey = 0;
@@ -1609,20 +1389,11 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
 void Qwen3LayerExecutor::EndRequest() {
     auto &r = *impl;
     r.Synchronize();
-    if (r.weights.Plan().model == ShardModel::Qwen2Moe) {
-        r.request = {};
-        r.pdReceiveKey = 0;
-        return;
-    }
-    r.ReleaseGraph();
+    if (r.weights.Plan().model != ShardModel::Qwen2Moe) r.ReleaseGraph();
     if (r.paged) r.paged->End();
-    for (auto &cache : r.kvCache) {
-        Cuda(cudaFree(cache));
-        cache = nullptr;
-    }
-    r.kvCache.clear();
     r.request = {};
     r.pdReceiveKey = 0;
+    r.pdReceiveTokens = 0;
 }
 
 std::vector<PDRegion> Qwen3LayerExecutor::PDStorage(const PDCommand &command) {
@@ -1633,73 +1404,9 @@ std::vector<PDRegion> Qwen3LayerExecutor::PDStorage(const PDCommand &command) {
     if (command.action == PDAction::RestoreLocal) {
         if (!r.request.active || r.pdReceiveKey != command.key || command.tokenIds.size() != r.pdReceiveTokens)
             throw std::runtime_error("invalid local PD prefix restore");
-        uint32_t reused = 0;
-        if (r.prefixInfo.enabled && r.paged) {
-            std::vector<int> ids(command.tokenIds.begin(), command.tokenIds.end());
-            const uint32_t local = r.paged->Query(ids, r.request.positionBegin);
-            auto counts = static_cast<uint32_t*>(r.Allocate(2 * sizeof(uint32_t)));
-            Cuda(cudaMemcpyAsync(counts, &local, sizeof(local), cudaMemcpyHostToDevice, r.stream));
-            Nccl(ncclAllReduce(counts, counts + 1, 1, ncclUint32, ncclMin, r.comm, r.stream));
-            Cuda(cudaMemcpyAsync(&reused, counts + 1, sizeof(reused), cudaMemcpyDeviceToHost, r.stream));
-            r.Synchronize();
-            r.paged->RestorePrepared(ids, r.request.positionBegin, reused);
-            r.Synchronize();
-            r.ReleaseBuffers();
-        } else if (r.prefixInfo.enabled && r.pdContinuous) {
-            reused = r.RestorePrefix(command.tokenIds, r.request.positionBegin);
-            for (uint32_t layer = 0; layer < p.layerCount; ++layer)
-                r.pdContinuous->Copy(command.key, layer, r.kvCache.at(layer), reused, true, r.stream);
-            r.Synchronize();
-        }
-        r.request.tokens = reused;
+        r.request.tokens = r.RestorePrefix(command.tokenIds, r.request.positionBegin, true);
         return {};
     }
-    if (r.pdContinuous) {
-        if (command.action == PDAction::Release) {
-            r.Synchronize();
-            r.pdContinuous->Release(command.key);
-            return {};
-        }
-        if (command.action == PDAction::Prepare) {
-            if (r.request.active || !command.tokens || command.tokens > command.capacity ||
-                command.capacity > r.weights.ContextLimit() || command.position > 1048576 ||
-                command.capacity - 1 > 1048576 - command.position)
-                throw std::runtime_error("invalid contiguous PD admission");
-            r.ReserveMoeKV();
-            auto regions = r.pdContinuous->Prepare(command.key, command.tokens);
-            if (regions.empty()) return {};
-            r.request.active = true;
-            r.request.capacity = command.capacity;
-            r.request.positionBegin = command.position;
-            r.request.deviceBytes = uint64_t(command.capacity) * r.KVTokenBytes() * p.layerCount;
-            r.pdReceiveKey = command.key;
-            r.pdReceiveTokens = command.tokens;
-            return regions;
-        }
-        if (command.action == PDAction::Export) {
-            if (!r.request.active || !command.tokens || command.tokens > r.request.tokens)
-                throw std::runtime_error("invalid contiguous PD export");
-            auto regions = r.pdContinuous->Prepare(command.key, command.tokens);
-            if (regions.empty()) return {};
-            for (uint32_t layer = 0; layer < p.layerCount; ++layer)
-                r.pdContinuous->Copy(command.key, layer, r.kvCache.at(layer), command.tokens, true, r.stream);
-            r.Synchronize();
-            return regions;
-        }
-        if (!r.request.active || r.pdReceiveKey != command.key || command.tokens > r.pdReceiveTokens)
-            throw std::runtime_error("contiguous PD commit identity/range mismatch");
-        if (command.action != PDAction::Commit && command.action != PDAction::RestorePrefix)
-            throw std::runtime_error("unknown contiguous PD operation");
-        if (command.action == PDAction::RestorePrefix && command.tokens >= r.pdReceiveTokens)
-            throw std::runtime_error("restored prefix must leave a token to compute");
-        for (uint32_t layer = 0; layer < p.layerCount; ++layer)
-            r.pdContinuous->Copy(command.key, layer, r.kvCache.at(layer), command.tokens, false, r.stream);
-        r.Synchronize();
-        r.request.tokens = command.tokens;
-        if (command.action == PDAction::Commit) r.pdReceiveKey = 0;
-        return {};
-    }
-    if (!r.paged) throw std::runtime_error("PD storage backend unavailable");
     switch (command.action) {
         case PDAction::Prepare:
             if (r.request.active || !command.tokens || command.tokens > command.capacity ||
@@ -1760,8 +1467,7 @@ void Qwen3LayerExecutor::PDPrefill(const std::vector<uint32_t> &tokens, uint64_t
 }
 
 Qwen3KVUsage Qwen3LayerExecutor::KVUsage() const {
-    if (impl->pdContinuous) return {impl->pdContinuous->Total(), impl->pdContinuous->Free()};
-    if (!impl->paged) throw std::runtime_error("KV pressure requires dense paged cache");
+    if (!impl->paged) throw std::runtime_error("KV pressure requires paged cache");
     return impl->paged->Usage();
 }
 
@@ -1769,16 +1475,16 @@ Qwen3RequestInfo Qwen3LayerExecutor::RequestInfo() const {
     auto info = impl->request;
     info.graph = impl->graphInfo;
     info.graph.active = impl->graphExec != nullptr;
-    info.graph.workspaceBytes = impl->graphAllocated + (impl->paged ? impl->paged->GraphBytes() : 0);
-    info.prefix = impl->paged ? impl->paged->Info(impl->prefixInfo) : impl->prefixInfo;
-    if (impl->paged && info.active) {
-        info.deviceBytes = info.prefix.activePages * info.prefix.pageLen * impl->weights.Plan().kvHeadCount * impl->weights.Plan().headDim * sizeof(half);
+    if (!impl->paged) return info;
+    info.graph.workspaceBytes = impl->graphAllocated + impl->paged->GraphBytes();
+    info.prefix = impl->paged->Info(impl->prefixInfo);
+    if (info.active) info.deviceBytes = impl->paged->RequestBytes();
+    if (impl->weights.Plan().model == ShardModel::Qwen2Moe) {
+        info.reservedKVBytes = info.prefix.poolBytes;
+        info.freePages = impl->paged->Usage().freePages;
+        info.contextLimit = impl->weights.ContextLimit();
     }
-    info.reservedKVBytes = impl->reservedKVBytes;
     info.expertGemmSubmissions = impl->expertGemmSubmissions;
-    for (const auto &entry : impl->prefixes) {
-        info.prefix.snapshots.emplace_back(entry.position, entry.ids);
-    }
     return info;
 }
 
@@ -1788,21 +1494,16 @@ void Qwen3LayerExecutor::ClearPrefixCache(int layer) {
         throw std::runtime_error("cannot clear MoE prefix cache during an active request");
     }
     r.Synchronize();
-    if (layer >= 0 && !r.paged) throw std::runtime_error("selective prefix clear requires dense paged TP");
     if (r.paged) r.paged->ClearPrefix(layer);
-    while (!r.prefixes.empty()) r.ErasePrefix(0);
     if (r.prefixInfo.enabled) ++r.prefixInfo.clears;
 }
 
 void Qwen3LayerExecutor::Clear() {
-    if (impl->pdContinuous && !impl->pdContinuous->Empty())
-        throw std::runtime_error("cannot unload MoE with live PD exports");
+    if (impl->paged && impl->paged->HasExports())
+        throw std::runtime_error("cannot unload model with live PD exports");
     EndRequest();
     ClearPrefixCache();
     impl->ReleaseGraph();
-    for (auto cache : impl->kvCache) Cuda(cudaFree(cache));
-    impl->kvCache.clear();
-    impl->reservedKVBytes = 0;
     impl->paged.reset();
     impl->ReleaseBuffers();
     if (impl->qkvLt) {

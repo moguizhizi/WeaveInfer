@@ -821,6 +821,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-16](#kv-16) | [CPU 副本的前缀识别](../docs/kv_hierarchical_cache.md#write-dedup) | 待实现 | 待验证 | 未验收 | 复用前缀树匹配规则，核对历史、位置和对象类型隔离，以及 GPU 物理页复用 |
 | [KV-16A](#kv-16a) | CPU 副本并发写入去重 | 待实现 | 待验证 | 未验收 | 同一对象只入队一次，已排队、传输中或已有有效副本时跳过 |
 | [KV-16B](#kv-16b) | CPU 副本失效与重试 | 待实现 | 待验证 | 未验收 | 核对入队失败、传输失败、取消和 CPU 淘汰后的状态与重试时机 |
+| [KV-17](#kv-17) | [按需回载与连续前缀匹配](../docs/kv_hierarchical_cache.md#reload-prefix) | 待实现 | 待验证 | 未验收 | 核对新请求和抢占后重调度的复用、回载及重算范围 |
+| [KV-17A](#kv-17a) | [混合模型共同恢复位置](../docs/kv_hierarchical_cache.md#reload-boundary) | 待实现 | 待验证 | 未验收 | 核对各层和协作 Rank 在同一位置所需的页与快照 |
+| [KV-17B](#kv-17b) | [回载时的 GPU 空间分配](../docs/kv_hierarchical_cache.md#reload-space) | 待实现 | 待验证 | 未验收 | 核对页面回收、暂缓准入和再次调度时的副本复核 |
+| [KV-18](#kv-18) | [回载队列调度](../docs/kv_hierarchical_cache.md#reload-queue) | 待实现 | 待验证 | 未验收 | 每个 Rank 独立限长，优先即将计算的层，同层 FIFO |
+| [KV-18A](#kv-18a) | [并发回载去重](../docs/kv_hierarchical_cache.md#reload-queue) | 待实现 | 待验证 | 未验收 | 核对只读目标共用在途任务，隔离各请求可写状态 |
+| [KV-18B](#kv-18b) | [按层合批回载](../docs/kv_hierarchical_cache.md#reload-batch) | 待实现 | 待验证 | 未验收 | 核对跨请求组批、区段合并、拆批和尾批提交 |
+| [KV-18C](#kv-18c) | [CPU → GPU 数据回载正确性](../docs/kv_hierarchical_cache.md#io-backend) | 待实现 | 待验证 | 未验收 | 对照 CPU 源副本核对 DMA 和 Kernel 实际回载内容 |
+| [KV-19](#kv-19) | [逐层同步与完整对象发布](../docs/kv_hierarchical_cache.md#reload-sync) | 待实现 | 待验证 | 未验收 | 区分当前层可读和整个对象可复用的时点 |
+| [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 只重传失败页或快照分量，成功后从受阻层续算 |
+| [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 核对失败隔离、从有效前缀重算和不可恢复错误上报 |
+| [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 共享任务按请求解除引用，在途访问结束后再回收 |
+| [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache.md#reload-sync) | 待实现 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -10230,7 +10242,7 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 ## KV 分层缓存
 
-见 [FT KV 分层缓存设计方案](../docs/kv_hierarchical_cache.md)。[第 2 章](../docs/kv_hierarchical_cache.md#offload-flow)包含 GPU → CPU 卸载流程图、各阶段处理和设计汇总。另见[回载流程](../docs/kv_hierarchical_cache.md#reload-flow)、[PD 分离场景](../docs/kv_hierarchical_cache.md#pd-handoff)、[可观测性](../docs/kv_hierarchical_cache.md#metrics)和[启动命令示例](../docs/kv_hierarchical_cache.md#launch-example)。
+见 [FT KV 分层缓存设计方案](../docs/kv_hierarchical_cache.md)。[第 2 章](../docs/kv_hierarchical_cache.md#offload-flow)说明 GPU → CPU 卸载，[第 6 章](../docs/kv_hierarchical_cache.md#reload-flow)说明 CPU → GPU 回载、逐层同步和局部重试。另见[PD 分离场景](../docs/kv_hierarchical_cache.md#pd-handoff)、[可观测性](../docs/kv_hierarchical_cache.md#metrics)和[启动命令示例](../docs/kv_hierarchical_cache.md#launch-example)。
 
 <a id="kv-03"></a>
 
@@ -10459,6 +10471,82 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 **KV-16B｜CPU 副本失效与重试**
 
 核对入队失败时撤销占用，传输失败或任务取消时未完成的副本不可命中，且在途访问结束前不能重新写入。清理完成或有效副本被 CPU 淘汰后，状态恢复为 `ABSENT`，再次满足写入条件时可重新备份。
+
+## KV 分层缓存回载
+
+范围为[本实例 CPU → GPU 回载](../docs/kv_hierarchical_cache.md#reload-flow)。跨实例交接另见 [KV-06A](#kv-06a) 和 [KV-06B](#kv-06b)。
+
+<a id="kv-17"></a>
+
+**KV-17｜按需回载与连续前缀匹配**
+
+以 5 页 Full KV 为例，GPU 命中前 2 页、CPU 可补第 3、4 页时，只回载这两页并计算第 5 页。移除 CPU 第 3 页后，应从第 3 页开始重算。覆盖 GPU 全命中、仅 CPU 命中、两级均未命中、CPU 尚未写完及抢占后重新匹配。正常连续 Decode 不应反复回载。
+
+<a id="kv-17a"></a>
+
+**KV-17A｜混合模型共同恢复位置**
+
+Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，核对仅恢复到 512。分别移除该位置的窗口内页、窗口外旧页、一个线性层的快照或一个协作 Rank 的必要分片，验证只有缺少必需数据时才退回更早的共同位置。无共同位置时从头计算。
+
+<a id="kv-17b"></a>
+
+**KV-17B｜回载时的 GPU 空间分配**
+
+分别覆盖空闲空间充足、可立即回收、依赖加急卸载和暂时无空间的场景。等待期间淘汰候选 CPU 副本，再次调度须重新匹配。核对已复用页受保护，未成功准入的请求不遗留临时占用。
+
+<a id="kv-18"></a>
+
+**KV-18｜回载队列调度**
+
+在同一 Rank 交错加入不同层和不同请求的任务，核对即将读取的层优先，同层就绪任务保持 FIFO。队列满时先提交就绪任务，检查无越界、无丢失，其他 Rank 的队列独立。
+
+<a id="kv-18a"></a>
+
+**KV-18A｜并发回载去重**
+
+两个请求同时命中相同只读前缀且能共用 GPU 目标时，核对同一对象只提交一份任务，两者都能看到完成结果。目标不兼容时分别搬运。让两个请求从同一快照继续不同输入，确认各自更新的线性状态互不覆盖。
+
+<a id="kv-18b"></a>
+
+**KV-18B｜按层合批回载**
+
+核对同层兼容任务跨请求合批，不同层分批。分别打断 CPU 源地址和 GPU 目标地址的连续性，检查区段边界。触发内部任务数或字节数上限时，核对拆批前后映射、字节总量一致，单项和尾批不跨轮等待。
+
+<a id="kv-18c"></a>
+
+**KV-18C｜CPU → GPU 数据回载正确性**
+
+分别走 `direct`、`kernel` 和 `auto`，记录实际后端，逐层对照连续和离散区段的 K、V、递归状态及卷积历史（如有）。核对回载后 CPU 源仍为有效副本，GPU 再次回收后仍可复用。
+
+<a id="kv-19"></a>
+
+**KV-19｜逐层同步与完整对象发布**
+
+延迟第 3 层最后一个回载区段，核对前两层可先算，第 3 层只在所有依赖成功后读取。并发查询时，完整对象发布前不得当作 GPU 命中。对照全量就绪后计算的结果，确认逐层等待未改变推理输出。
+
+<a id="kv-19a"></a>
+
+**KV-19A｜单层回载失败的局部重试**
+
+在第 1、2 层已算完、第 4 层数据已就绪时，让第 3 层一页发生可定位、可恢复的拷贝失败。核对仅重传该页，等待新事件成功后从第 3 层继续，不重算前两层或重传第 4 层。对快照分量和共享页分别复验，检查共享任务没有重复重试。
+
+<a id="kv-19b"></a>
+
+**KV-19B｜回载无法局部恢复时的处理**
+
+覆盖失败范围不明、局部重试仍失败及设备无法继续执行。核对无效对象不可命中，相关访问结束后清理占用。可继续执行时从有效前缀重新调度或重算，不能反复提交同一失败传输。不可恢复时应明确报错。
+
+<a id="kv-19c"></a>
+
+**KV-19C｜回载期间的引用保护与取消**
+
+在排队、传输、单层就绪时分别取消请求，核对 CPU 源、GPU 目标和已复用页的引用。共享任务取消一个依赖方后，其余请求仍可正常完成。最后一个依赖方离开后，仍须等在途读写结束才可复用目标空间。
+
+<a id="kv-19d"></a>
+
+**KV-19D｜逐层回载与计算重叠性能**
+
+固定输入、命中范围和搬运后端，对比全部回载后再计算与逐层等待。通过正式推理路径记录回载流、计算流时间线和 TTFT，分别报告实际重叠情况和端到端收益。
 
 ## 实例内部请求路由统一
 

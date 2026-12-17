@@ -1005,9 +1005,13 @@ Dense Qwen3使用FT正式页管理器、分页追加算子与分页Attention后�
 
 `run_ft_paged_cache.py`调用已有的`weaveinfer_tp_paged_cache_check`，验证真正的公共页管理器：完整页与实际数据、位置隔离、成员命中不同、活动引用清理、页池淘汰。加`--cuda`后还通过原FT公开分页追加、恢复和Attention入口，比较FP16/BF16输出与独立CPU均值。它不编译。
 
-`run_qwen3_prefix_cache.py`通过正式worker验证F16/BF16/F32源权重、有无bias、共享embedding、MHA/GQA、KV复制、页边界、页池压力、重载、活动请求清理和无状态Prefill交错。`uneven_hits`经原生选择性清理接口清除rank 1的一层索引，再验证共同命中降为零、重新建立缓存及后续命中，实际执行跨rank协商。
+[run_qwen3_prefix_cache.py:259](run_qwen3_prefix_cache.py#L259) 使用 Python 编排普通 TP2 或 TP4 测试，支持 F16/BF16/F32 源权重、bias、共享 embedding、MHA/GQA、KV 复制、页池压力、重载和活动请求清理。默认设备为 `0,1`。传入 `--devices 0,1,2,3` 时四个 rank 共同计算一个请求，使用 NCCL。自定义 AllReduce 仅支持 TP2。每种模式的合成模型矩阵有 13 项，添加 `--cuda-graph` 可验证 Decode 回放。
 
-所有数值输出与禁用前缀的TP、单卡和独立CPU参考比较；Graph开关×自定义AllReduce开关四种组合由`run_qwen3_prefix_cache_v100.sh`运行。该服务器脚本还运行原FT分页数值检查、会话、公开工厂、HTTP、DP前缀路由以及MoE的Eager/Graph前缀回归。默认DP2×TP1使用两张卡；四卡验收设置`CUDA_VISIBLE_DEVICES=0,1,2,3 TP_PREFIX_DP_TP=2`，覆盖DP2×TP2与自定义AllReduce。
+[tp_decode_check.cpp:117](../../tools/src/tp_decode_check.cpp#L117) 通过 C++ 进程组驱动正式 worker，CUDA C++ 完成分页 Attention 和规约。页边界用例省略页长和容量参数，各卡均应使用每页 128 Token、每池 300 页。[run_qwen3_prefix_cache.py:156](run_qwen3_prefix_cache.py#L156) 检查选择性清理。两层模型每卡缓存 4 个 K/V 页，清理 rank 1 的第 0 层后仅该卡减至 2 页。所有卡下一次共同复用 0 Token，重建后共同复用 4 Token。
+
+正常请求与关闭前缀的同规模 Eager TP 和单卡比较，常规合成模型还对照独立 CPU 参考。此专项比较固定输入下的 logits。有限值超差记 WARNING，保留最大和平均绝对误差、超差元素数及首次差异。非有限值、形状错误、执行路径或资源错误记 FAIL。
+
+原有 V100 综合流程覆盖 TP2 的 Graph 和自定义 AllReduce 开关组合，以及会话、公开工厂、HTTP、DP 前缀路由和 MoE 回归。默认 DP2×TP1 使用两张卡。设置 `CUDA_VISIBLE_DEVICES=0,1,2,3 TP_PREFIX_DP_TP=2` 时运行两个 TP2 副本，普通 TP4 使用上面的四设备参数单独验收。
 
 报告输出XLSX、Markdown、CSV、JSON及原始日志，保留误差、失败元素、GPU/CUDA、编译架构、Git与完整执行命令。任一用例失败返回非零。
 

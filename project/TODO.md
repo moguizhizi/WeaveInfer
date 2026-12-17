@@ -750,10 +750,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-02G1](#kv-02g1) | 分页后的负载评分路由 | 已适配 | 待多卡验证 | 未验收 | 验证负载同分轮转和不同页池压力下的选择 |
 | [KV-02H](#kv-02h) | PD 在途页引用 | 已接入 | 2026-12-17 用户回传 PD 持有用例 PASS | 验收成功 | 结束请求后仍保护 8 个 K/V 页区间，重复解锁后无残留。跨设备传输另验 |
 | [KV-02I](#kv-02i) | PD 跨设备 KV 传输 | 已接入 | 待 GPU 传输验证 | 未验收 | 普通 TP 和 Attention DP/EP 双向传输及 EP 间传输，核对实际内容 |
-| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 普通 TP2 前缀首轮 24/26 PASS | 部分验收 | 先复验单 rank 单层清理，再验 TP4 和普通 MoE TP |
-| [KV-02J1](#kv-02j1) | 普通 TP2 分页前缀与单卡对照 | 已有用例 | 2026-12-17 用户回传 Eager、CUDA Graph 各 12/13 PASS，退出码 1 | 部分验收 | 两种模式均在选择性清理时失败，待复验 |
+| [KV-02J](#kv-02j) | 普通进程 TP 分页回归 | 沿用共用路径 | 普通 TP2 前缀复验 26/26 PASS | 部分验收 | 继续验证 TP4 和普通 MoE TP |
+| [KV-02J1](#kv-02j1) | 普通 TP2 分页前缀与单卡对照 | 已有用例 | 2026-12-17 用户回传 Eager、CUDA Graph 复验各 13/13 PASS，退出码 0 | 验收成功 | 含单 rank 单层清理后重新建立共同前缀 |
 | [KV-02J1A](#kv-02j1a) | TP2 常规前缀、跨页、淘汰和拒绝路径 | 已实现 | 2026-12-17 用户回传，除 uneven_hits 外 24/24 PASS | 验收成功 | 限 KV-02J1 首轮两种模式各 12 项 |
-| [KV-02J1B](#kv-02j1b) | TP2 单 rank 单层清理及共同命中 | 已修正 worker 命令检查 | 2026-12-17 用户回传 uneven_hits 两项 FAIL，修正后待服务器复验 | 未验收 | 验证清理后共同复用 0 Token，重建后复用 4 Token |
+| [KV-02J1B](#kv-02j1b) | TP2 单 rank 单层清理及共同命中 | 已修正 worker 命令检查 | 2026-12-17 用户回传 uneven_hits 两种模式复验通过 | 验收成功 | 清理后共同复用 0 Token，重建后复用 4 Token |
+| [KV-02J2](#kv-02j2) | 普通 TP4 分页前缀与单卡对照 | 扩展既有用例 | 待四卡 GPU 回归 | 未验收 | Eager 和 CUDA Graph 各 13 项，核对四个 rank 的页池和共同命中 |
+| [KV-02J2A](#kv-02j2a) | 扩展 TP4 后的 Python 测试入口与报告回归 | 已适配 | 2026-12-17 本地四组 51/51 PASS | 验收成功 | 仅限 Python 及模拟证据，TP4 原生执行另验 |
 | [KV-02K](#kv-02k) | 专家卸载与页池显存预算 | 已适配 | 待服务器验证 | 未验收 | 按整页计费，覆盖自动预算与手动槽装载后显存不足 |
 | [KV-02L](#kv-02l) | 分页压力与回收 | 已接入 | 待压力验证 | 未验收 | 满池、抢占重算、取消和反复请求无泄漏 |
 | [KV-02M](#kv-02m) | 分页执行性能 | 已适配 | 待服务器测量 | 未验收 | 相同请求下分别记录 Eager/Graph、缓存开关与冷热状态 |
@@ -9660,15 +9662,19 @@ NCCL 2.28.3。输出 `V100 ENV PASS`、退出码 0，磁盘剩余 77 GiB。此�
 
 <a id="kv-02j1"></a>
 
-**KV-02J1｜TP2 前缀与单卡对照**。[run_qwen3_prefix_cache.py:242](../test/distributed/run_qwen3_prefix_cache.py#L242)
+**KV-02J1｜TP2 前缀与单卡对照**。[run_qwen3_prefix_cache.py:294](../test/distributed/run_qwen3_prefix_cache.py#L294)
 使用合成稠密模型，Eager、CUDA Graph 各 13 项。分别检查前缀、页池容量、淘汰、非法输入和跨页行为。
-[run_qwen3_prefix_cache.py:43](../test/distributed/run_qwen3_prefix_cache.py#L43) 只清理 rank 1 的第 0 层，
+[run_qwen3_prefix_cache.py:44](../test/distributed/run_qwen3_prefix_cache.py#L44) 只清理 rank 1 的第 0 层，
 检验下次请求的共同未命中及重建后的共同命中。成功生成的用例对照关闭前缀的双卡和单卡结果。
 
 2026-12-17 用户回传 C.66392519 上 `4c876e08` 的首轮结果。目录为
 `test/distributed/results/20261217T100321Z_kv02_tp12_b8f86675/`，PID 18202，退出码 1。
 Eager 子目录为 `eager/20261217T100324Z_prefix_95a31b69/`，Graph 子目录为
 `graph/20261217T100420Z_prefix_48a91828/`。两组均跑完 13 项，每组仅报告 `uneven_hits` 失败。
+
+2026-12-17 用户回传同机复验目录 `test/distributed/results/20261217T101150Z_kv02_tp12_retry_19bca0b8/`。
+终端汇总为 `TP2 PREFIX PASS 26/26`、`exit=0`。Eager 和 CUDA Graph 每组各 13 项。
+本次回传含 Graph 子目录 `graph/20261217T101254Z_prefix_b38c1169/`，未提供 Eager 子目录名和复验提交号。
 
 <a id="kv-02j1a"></a>
 
@@ -9682,7 +9688,24 @@ pool_eviction、pool_capacity、paged_boundaries、wide 和 bad_suffix。两组�
 [process_group.cpp:524](../src/distributed/process_group.cpp#L524) 由 C++ 协调器广播两个 32 位参数，分别指定 rank 和层。
 修正 [tp_worker.cpp:704](../tools/src/tp_worker.cpp#L704) 的 C++ 命令检查，使该消息可进入
 [tp_worker.cpp:738](../tools/src/tp_worker.cpp#L738) 的长度、rank 和层号校验。全量清理仍使用空消息体。
-复验沿用相同的 Eager 和 CUDA Graph 用例及预期值，保留首轮日志。
+复验沿用相同的 Eager 和 CUDA Graph 用例及预期值，保留首轮日志。用户回传的 Graph 单项报告中，
+`uneven_hits` 命中 1 次，复用 4 Token，超阈值元素为 0。Eager 依据上述 26 项汇总确认。
+
+<a id="kv-02j2"></a>
+
+**KV-02J2｜TP4 前缀与单卡对照**。普通稠密模型按四个 rank 分片，使用 NCCL。
+分别运行 Eager 和 CUDA Graph，逐步核对分页后端、默认页池、跨页、局部清理后的共同命中及卸载。
+对照关闭前缀的四卡 Eager 和单卡输出，保留原有 CPU 参考及拒绝用例。
+[run_qwen3_prefix_cache.py:156](../test/distributed/run_qwen3_prefix_cache.py#L156) 新增各卡缓存页数与清理计数核对，
+避免误清全组也通过。TP2 上述历史结果适用当时的检查范围。
+
+<a id="kv-02j2a"></a>
+
+**KV-02J2A｜Python 入口回归**。2026-12-17 代理在本地运行四组纯 Python 测试，目录为
+`test/distributed/results/20261217T102133Z_kv02_tp4_python_6ef4add0/`。
+分页协议 13 项、Prefill 13 项、Decode 17 项、前缀会话 8 项，四组退出码均为 0。
+新增覆盖设备选择、单层清理、四卡页数不符、缺少 NCCL 调用证据、张量误差告警与非法输出拒绝。
+未编译，未调用 GPU。
 
 <a id="kv-02k"></a>
 

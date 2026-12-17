@@ -14,9 +14,10 @@ import uuid
 
 from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import make_model, require, report_error, compare_logits
-from run_qwen3_decode import invoke, verify, verify_graph, verify_allreduce, compare_results, expected_cache, expectations, verify_failure
+from run_qwen3_decode import (invoke, verify, verify_graph, verify_allreduce, compare_results,
+                              expected_cache, expectations, verify_failure, verify_paged_pool)
 from run_qwen3_shards import decode, encode, save_fixture
-from weaveinfer.tp_graph import validate_prefix
+from weaveinfer.tp_graph import validate_allreduce, validate_prefix
 from qwen3_layer_reference import prefill
 
 
@@ -152,6 +153,17 @@ def verify_paged_prefix(report, tasks, config, world, *, unloaded=True):
             require(not p['entries'], task['name'] + ': common prefix survived clear')
             if 'rank' not in task and 'layer' not in task:
                 require(not p['cached_pages'] and not p['device_bytes'], task['name'] + ': prefix pages survived clear')
+            elif task['name'] == 'clear-one-rank-layer':
+                # 此时每层只有一页 K 和一页 V。共同目录为空也可能是误清全组，须核对各卡本地页数。
+                for rank, state in enumerate(states):
+                    before = previous[rank]['prefix_cache']
+                    after = state['prefix_cache']
+                    selected = int(rank == task['rank'])
+                    require(before['cached_pages'] == 2 * config['num_hidden_layers'] and
+                            after['cached_pages'] == before['cached_pages'] - 2 * selected and
+                            after['clears'] == before['clears'] + selected,
+                            f"selective clear rank={rank}: pages {before['cached_pages']} -> {after['cached_pages']}, "
+                            f"clears {before['clears']} -> {after['clears']}")
         if task['op'] == 'end':
             require(all(not s['prefix_cache']['active_pages'] for s in states), task['name'] + ': page reference leaked')
         for entry in p['snapshots']:
@@ -221,7 +233,35 @@ def verify_prefix(report, tasks, config, world, *, unloaded=True):
         validate_prefix(report['graph_after_unload'], world, True, reset=True)
 
 
-def main():
+def verify_tp_execution(report, tasks, config, world, graph, custom, page_size, pool_pages):
+    """/**
+     * 校验普通 TP 前缀测试的页池和实际规约路径。
+     * @param report 包含各步、各 rank 状态的原生报告。
+     * @param tasks 请求操作序列。
+     * @param config 模型配置，用于核对每层的操作次数。
+     * @param world 参与同一请求的 GPU 数。
+     * @param graph 是否启用 Decode Graph。
+     * @param custom 是否启用双卡自定义规约。
+     * @param page_size 每页 Token 数。
+     * @param pool_pages 每层每个 K/V 池的页数。
+     * @return 最后一个计算步骤结束时的规约计数，证据缺失或路径不符时抛出异常。
+     */"""
+    active = [r for r in report['results'] if r['op'] in ('begin', 'decode')]
+    verify_paged_pool(dict(results=active), dict(page_size=page_size, pool_pages=pool_pages), world)
+    verify_prefix(report, tasks, config, world)
+    if custom:
+        verify_allreduce(report, tasks, config, graph)
+    ar = validate_allreduce(active[-1]['graph'], world, custom)[0]
+    require(custom or ar['nccl_calls'] > 0, 'missing NCCL AllReduce calls')
+    return ar
+
+
+def parse_args(argv=None):
+    """/**
+     * 校验普通 TP 前缀测试的设备拓扑，拒绝四卡使用双卡专用通信。
+     * @param argv 命令行参数，默认取当前进程参数。
+     * @return 含有序逻辑设备列表的配置，非法参数由 argparse 拒绝。
+     */"""
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('check', 'worker', 'build-cache'):
         parser.add_argument('--'+name, type=Path, required=True)
@@ -231,12 +271,24 @@ def main():
     parser.add_argument('--cuda-graph', action='store_true')
     parser.add_argument('--custom-allreduce', action='store_true')
     parser.add_argument('--output', type=Path, default=ROOT/'test/distributed/results')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.long_context and args.model:
         parser.error('--long-context uses generated models for independent CPU verification')
-    devices = [int(v) for v in args.devices.split(',')]
-    if len(devices) != 2 or len(set(devices)) != 2 or min(devices) < 0:
-        parser.error('requires two distinct GPUs')
+    try:
+        args.devices = [int(v) for v in args.devices.split(',')]
+    except ValueError:
+        parser.error('--devices requires comma-separated GPU indices')
+    if len(args.devices) not in (2, 4) or len(set(args.devices)) != len(args.devices) or min(args.devices) < 0:
+        parser.error('requires two or four distinct GPUs')
+    if args.custom_allreduce and len(args.devices) != 2:
+        parser.error('--custom-allreduce requires TP2')
+    return args
+
+
+def main():
+    args = parse_args()
+    devices = args.devices
+    world = len(devices)
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'_prefix_'+uuid.uuid4().hex[:8])
     output.mkdir(parents=True)
     specs = [('real', {})] if args.model else [(d, dict(dtype=d)) for d in ('F16', 'BF16', 'F32')]+[
@@ -248,15 +300,16 @@ def main():
         ('wide', dict(hidden=1024, layers=1, kind='wide', gpu_reference=True)),
         ('bad_suffix', dict(kind='bad_suffix'))]
     if args.long_context:
-        specs = [('long_prefix', dict(kind='long', layers=1, hidden=4, head_dim=2, heads=2, kv=1))]
+        specs = [('long_prefix', dict(kind='long', layers=1, hidden=2 * world, head_dim=2, heads=world, kv=1))]
     metadata = dict(command=shlex.join([sys.executable, *sys.argv]), git=capture(['git', 'rev-parse', 'HEAD']),
         git_status=capture(['git', 'status', '--short']), seed=0, warmup=0, iterations=1, repeats=1,
         gpu=capture(['nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader']),
         cuda=capture(['nvcc', '--version']), cuda_visible_devices=os.environ.get('CUDA_VISIBLE_DEVICES'), devices=devices,
         execution='decode_cuda_graph' if args.cuda_graph else 'eager', custom_allreduce=args.custom_allreduce,
         prefix_cache=True, kv_cache='FT FP16 paged KV with shared prefix pages',
-        expected_case_count=len(specs), report_title='Qwen3 cross-request prefix cache correctness',
-        report_description='同一公开 Begin/Decode/Clear/End 路径；逐元素对照无前缀 NCCL Eager TP、单卡和合成模型 CPU；非性能测试。')
+        tp_size=world, expected_case_count=len(specs), execution_complete=False,
+        report_title=f'Qwen3 TP{world} cross-request prefix cache correctness',
+        report_description='固定输入逐步比较 logits，有限值超差记 WARNING，形状、非有限值、路径及资源错误记 FAIL。')
     rows = []
     try:
         metadata['build_cache'] = args.build_cache.read_text()
@@ -267,7 +320,7 @@ def main():
             directory.mkdir()
             row = dict(case=name, status='FAIL', reason='', backend='qwen3_process/prefix/'+metadata['execution'],
                        max_abs_error=None, mean_abs_error=None, failed_elements=None)
-            metrics = dict(max=0.0, sum=0.0, count=0, failed=0)
+            metrics = dict(max=0.0, sum=0.0, count=0, failed=0, numeric_warnings=[])
             try:
                 model = args.model.resolve() if args.model else directory/'model'
                 config, tensors = (json.loads((model/'config.json').read_text()), None) if args.model else make_model(model, spec)
@@ -285,7 +338,10 @@ def main():
                 row.update(dtype=spec.get('dtype', 'model'), task_count=len(tasks), hidden=config['hidden_size'],
                            layers=config['num_hidden_layers'], input_tasks='tasks.json')
                 flags = ['--prefix-cache', '1', '--cuda-graph', str(int(args.cuda_graph)), '--custom-allreduce', str(int(args.custom_allreduce))]
-                flags += ['--page-size', str(page_size), '--tokens', str(page_size * spec.get('pool_pages', 300))]
+                # 页边界用例不传容量或页长，由 worker 自行建池，再核对生产默认值。
+                pool_pages = spec.get('pool_pages', 300)
+                if spec.get('kind') != 'paged_boundaries':
+                    flags += ['--page-size', str(page_size), '--tokens', str(page_size * pool_pages)]
                 code, tp = invoke(args.check.resolve(), args.worker.resolve(), model, directory, devices, 'prefix', reload_model=reload_model, extra_args=flags)
                 if spec.get('kind') in ('bad_suffix', 'pool_capacity'):
                     reason = 'token ID outside vocabulary' if spec['kind'] == 'bad_suffix' else 'FT paged pool capacity'
@@ -293,7 +349,9 @@ def main():
                     completed = tp.get('results', [])
                     require(len(completed) == len(tasks)-1, 'failed before invalid suffix')
                     # 失败组已经被回收，没有卸载后响应；仅核对失败前实际收到的状态。
-                    verify_prefix(tp, tasks[:-1], config, 2, unloaded=False)
+                    require(len(tp['workers']) == world, 'wrong worker count before rejection')
+                    verify_paged_pool(dict(results=completed[-1:]), dict(page_size=page_size, pool_pages=pool_pages), world)
+                    verify_paged_prefix(tp, tasks[:-1], config, world, unloaded=False)
                     for result, state in zip(completed, expectations(tasks[:-1])):
                         if 'logits' in result:
                             compare_logits(result['logits'], prefill(config, tensors, state['ids'], state['rope_position']),
@@ -303,10 +361,10 @@ def main():
                 require(code == 0, report_error(tp))
                 row['workers'] = tp['workers']
                 verify(tp, devices, tasks, config)
-                verify_graph(tp, tasks, len(devices), args.cuda_graph)
-                verify_prefix(tp, tasks, config, len(devices))
-                if args.custom_allreduce:
-                    verify_allreduce(tp, tasks, config, args.cuda_graph)
+                verify_graph(tp, tasks, world, args.cuda_graph)
+                ar = verify_tp_execution(tp, tasks, config, world, args.cuda_graph, args.custom_allreduce,
+                                         page_size, pool_pages)
+                row.update(nccl_calls=ar['nccl_calls'], custom_calls=ar['custom_calls'])
                 atol, rtol = (0.05, 0.01) if args.model else (0.008, 0.008)
                 # 无前缀/单卡参照保留相同计算输入，只将选择性清理扩展为整组清理。
                 reference_tasks = [{k: v for k, v in task.items() if k not in ('rank', 'layer')} for task in tasks]
@@ -337,14 +395,22 @@ def main():
                            prefix_bytes=max(p['device_bytes'] for p in prefix_states),
                            reference='NCCL Eager TP + single GPU' if spec.get('gpu_reference') or args.model else 'CPU + NCCL Eager TP + single GPU')
             except Exception as error:
-                row['reason'] = f'{type(error).__name__}: {error}'
+                row.update(status='FAIL', reason=f'{type(error).__name__}: {error}')
             finally:
                 if metrics['count']:
                     row.update(max_abs_error=metrics['max'] if math.isfinite(metrics['max']) else 'inf',
                                mean_abs_error=metrics['sum']/metrics['count'] if math.isfinite(metrics['sum']) else 'inf',
-                               failed_elements=metrics['failed'], compared_elements=metrics['count'])
+                               failed_elements=metrics['failed'], compared_elements=metrics['count'],
+                               numeric_status='FAIL' if not math.isfinite(metrics['max']) else
+                                              'WARNING' if metrics['failed'] else 'PASS')
+                if metrics['numeric_warnings']:
+                    row['numeric_warnings'] = metrics['numeric_warnings']
+                    detail = metrics['numeric_warnings'][0]
+                    row['reason'] = (row['reason'] + ' ' + detail).strip()
+                    print(f'WARNING: {name} {detail}', flush=True)
                 rows.append(row)
                 save_report(output, rows, metadata)
+        metadata['execution_complete'] = True
     except Exception as error:
         rows.append(dict(case='runner', backend='python', status='FAIL', reason=f'{type(error).__name__}: {error}'))
     finally:

@@ -833,6 +833,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 核对失败隔离、从有效前缀重算和不可恢复错误上报 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 共享任务按请求解除引用，在途访问结束后再回收 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 待实现 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
+| [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#future-work) | 待讨论 | 未验证 | 未验收 | 结合分层缓存性能瓶颈，讨论如何判断回载能否降低首 Token 延迟 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -10547,6 +10548,12 @@ Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，�
 **KV-19D｜逐层回载与计算重叠性能**
 
 固定输入、命中范围和搬运后端，对比全部回载后再计算与逐层等待。通过正式推理路径记录回载流、计算流时间线和 TTFT，分别报告实际重叠情况和端到端收益。
+
+<a id="kv-19e"></a>
+
+**KV-19E｜CPU 命中后回载与重算的选择**
+
+2026-12-18 讨论 KV 分层缓存性能瓶颈。以 8192 个输入 Token 中 CPU 命中 8064 个、剩余 128 个需计算为例，比较回载与直接重算的首 Token 延迟。结合 [KV-19D](#kv-19d) 区分传输总耗时和计算实际等待时间，再看有效带宽、无效卸载及 GPU 页回收等待的影响。瓶颈排序和回载阈值均待实测。
 
 ## 实例内部请求路由统一
 

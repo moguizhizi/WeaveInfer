@@ -834,7 +834,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 核对失败隔离、从有效前缀重算和不可恢复错误上报 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 待实现 | 待验证 | 未验收 | 共享任务按请求解除引用，在途访问结束后再回收 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 待实现 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
-| [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#future-work) | 待讨论 | 未验证 | 未验收 | 结合分层缓存性能瓶颈，讨论如何判断回载能否降低首 Token 延迟 |
+| [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision) | 待实现 | 待验证 | 未验收 | 按预计首 Token 延迟选择全部回载、部分回载或直接重算，核对实际恢复位置 |
+| [KV-19F](#kv-19f) | [跨批次预取与共享传输预算](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 待实现 | 待验证 | 未验收 | 核对当前批次剩余计算时间、同一链路排队量和共享任务去重 |
+| [KV-19G](#kv-19g) | [动态回载策略性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-decision) | 待实现 | 待服务器测量 | 未验收 | 对照全部回载与直接重算，检查预测误差、实际等待和首 Token 延迟 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
 
@@ -10288,7 +10290,7 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 [WP-02](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#wp-02) 分为 GPU 历史驻留和历史淘汰两条独立序列。六类场景共 7 条序列，每条对比保留 GPU 前缀缓存的基线与三种分层写入策略。常规和高负载各 28 个用例，共 56 个，按负载拆分脚本。
 
-先按[模块级统计方法](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#metrics)比较双向传输量、未复用率、页面回收等待、回载等待和需重算的 Token 数。后续端到端对照再比较 P95 TTFT、P95 ITL 和 Goodput，业务时延目标另定。保留[回载与重算](#kv-19e)的独立讨论。
+先按[模块级统计方法](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#metrics)比较双向传输量、未复用率、页面回收等待、回载等待和需重算的 Token 数。后续端到端对照再比较 P95 TTFT、P95 ITL 和 Goodput，业务时延目标另定。[回载与重算决策](#kv-19e)单独验收。
 
 <a id="kv-06"></a>
 
@@ -10492,13 +10494,13 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 **KV-17｜按需回载与连续前缀匹配**
 
-以 5 页 Full KV 为例，GPU 命中前 2 页、CPU 可补第 3、4 页时，只回载这两页并计算第 5 页。移除 CPU 第 3 页后，应从第 3 页开始重算。覆盖 GPU 全命中、仅 CPU 命中、两级均未命中、CPU 尚未写完及抢占后重新匹配。正常连续 Decode 不应反复回载。
+以 5 页 Full KV 为例，GPU 命中前 2 页、CPU 可补第 3、4 页时，最长可恢复位置为第 4 页末。若[回载决策](#kv-19e)选择全部回载，只搬这两页并计算第 5 页。移除 CPU 第 3 页后，应从第 3 页开始重算。覆盖 GPU 全命中、仅 CPU 命中、两级均未命中、CPU 尚未写完及抢占后重新匹配。正常连续 Decode 不应反复回载。
 
 <a id="kv-17a"></a>
 
 **KV-17A｜混合模型共同恢复位置**
 
-Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，核对仅恢复到 512。分别移除该位置的窗口内页、窗口外旧页、一个线性层的快照或一个协作 Rank 的必要分片，验证只有缺少必需数据时才退回更早的共同位置。无共同位置时从头计算。
+Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，核对最长可恢复位置为 512。分别移除该位置的窗口内页、窗口外旧页、一个线性层的快照或一个协作 Rank 的必要分片，验证只有缺少必需数据时才退回更早的共同位置。无共同位置时从头计算。
 
 <a id="kv-17b"></a>
 
@@ -10564,7 +10566,21 @@ Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，�
 
 **KV-19E｜CPU 命中后回载与重算的选择**
 
-2026-12-18 讨论 KV 分层缓存性能瓶颈。以 8192 个输入 Token 中 CPU 命中 8064 个、剩余 128 个需计算为例，比较回载与直接重算的首 Token 延迟。结合 [KV-19D](#kv-19d) 区分传输总耗时和计算实际等待时间，再看有效带宽、无效卸载及 GPU 页回收等待的影响。瓶颈排序和回载阈值均待实测。
+2026-12-18 用户确认 FT 采用[动态回载策略](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision)。用当前批次剩余计算时间和有效带宽估算下一批能提前回载的量，再比较全部回载、部分回载和直接重算的预计首 Token 延迟。
+
+按[回载决策用例](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-decision)核对选择结果、完整页与快照边界、各 Rank 的共同恢复位置和标定不足时的行为。确认 GPU 已复用的部分没有重复搬运，需重算的历史计入 Prefill 预算。分别记录 CPU 可补齐量与实际复用量。
+
+<a id="kv-19f"></a>
+
+**KV-19F｜跨批次预取与共享传输预算**
+
+当前批次执行期间，为下一批已取得目标空间的请求提交[预取任务](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch)。核对同一链路的在途字节、共享前缀和新增传输只各计一次。当前批次依赖的回载优先。下一批开始时复用已完成和在途的任务，改批、取消或重新准入时复核依赖和保护引用。
+
+<a id="kv-19g"></a>
+
+**KV-19G｜动态回载策略性能对照**
+
+以 8192 个输入 Token 中 CPU 命中 8064 个、剩余 128 个需计算为例，按[服务器性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-decision)比较动态选择、全部回载和直接重算。结合 [KV-19D](#kv-19d) 区分传输总耗时和计算实际等待时间，核对预测误差与实测 TTFT，记录有效带宽、GPU 页回收等待和不同负载下的收益或退化。
 
 ## 实例内部请求路由统一
 

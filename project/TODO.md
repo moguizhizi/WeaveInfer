@@ -793,6 +793,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-03](#kv-03) | [KV 分层缓存命令行总开关](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#cli) | 待实现 | 待验证 | 未验收 | 对齐 SGLang 的 `--enable-hierarchical-cache`，核对默认关闭和显式开启行为 |
 | [KV-04](#kv-04) | [KV 分层缓存自动分配的主机内存占比上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#capacity) | 待实现 | 待验证 | 未验收 | 本机先预留 10 GiB，再按 `--hicache-host-memory-fraction`（默认 `0.8`）计算同一实例所有本地 Rank 的合计上限 |
 | [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 待实现 | 待验证 | 未验收 | 接入 `--hicache-write-policy`，默认 `write_through`，可选 `write_through_selective`、`write_back` |
+| [KV-05A](#kv-05a) | [写入策略业务对照用例与判优规则评审](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md) | 已整理场景，待评审 | 未验证 | 未验收 | 确认两档负载参数、链路压力判据和判优口径 |
 | [KV-06](#kv-06) | [P、D 独立配置分层缓存](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 核对 P、D 分别启停的四种组合 |
 | [KV-06A](#kv-06a) | [D 端 CPU 前缀命中免重复传输](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 在 PD-36 基础上核对 D 本地回载范围和 P → D 实际传输范围 |
 | [KV-06B](#kv-06b) | [P → D 交接与本地回载期间的页保护](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 待实现 | 待验证 | 未验收 | 核对在途页不会被提前回收或覆盖，结束后解除相应占用 |
@@ -10278,6 +10279,16 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 2026-12-15 讨论引入 SGLang 的 `--hicache-write-policy`。2026-12-16 用户确认默认采用直写 `write_through`。另外两种可选策略为选择性直写 `write_through_selective` 和淘汰时写回 `write_back`。三种策略的触发条件与示例见[写入策略说明](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy)。
 
 本项验收命令行策略选择。核对省略参数与显式指定 `write_through` 等效、三个合法值的解析与传递、非法值的拒绝行为，以及单独指定策略时总开关保持关闭。实际 KV 传输与前缀复用需独立验证。
+
+<a id="kv-05a"></a>
+
+**KV-05A｜写入策略业务对照用例与判优规则评审**
+
+2026-12-18 按用户要求将 WP-01 至 WP-06 写入[独立测试场景设计](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md)。本项只评审用例和评价口径，实际测量另行验收。核对每个场景的请求序列、GPU 命中与淘汰证据、预期 CPU 回载范围及重算量。
+
+[WP-02](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#wp-02) 分为 GPU 历史驻留和历史淘汰两条独立序列。六类场景共 7 条序列，每条对比保留 GPU 前缀缓存的基线与三种分层写入策略。常规和高负载各 28 个用例，共 56 个，按负载拆分脚本。
+
+先按[模块级统计方法](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#metrics)比较双向传输量、未复用率、页面回收等待、回载等待和需重算的 Token 数。后续端到端对照再比较 P95 TTFT、P95 ITL 和 Goodput，业务时延目标另定。保留[回载与重算](#kv-19e)的独立讨论。
 
 <a id="kv-06"></a>
 

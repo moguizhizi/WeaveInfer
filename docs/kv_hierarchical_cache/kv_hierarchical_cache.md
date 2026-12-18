@@ -124,6 +124,8 @@ flowchart TD
 
 **开启分层缓存后，默认采用直写（`write_through`）。** 省略写入策略与显式指定 `--hicache-write-policy write_through` 等效。直写完成后，GPU 上的 KV 仍可继续使用。写回则把备份推迟到 GPU 需要回收该页时。写入策略决定入队时机，[队列优先级](#offload-queue)由 GPU 页面回收是否在等待该任务决定。
 
+三种策略的业务对照见[测试场景设计（WP-01 至 WP-06）](TEST_SCENARIOS.md)，包括各场景的 GPU 淘汰条件、预期行为和[统计方法](TEST_SCENARIOS.md#metrics)。
+
 | 参数值 | 什么时候写入 CPU | 对推理的影响 |
 | --- | --- | --- |
 | `write_through`（直写，默认） | 首次缓存符合写入范围的完整 KV 页时就提交备份 | 首次使用后即可留下 CPU 副本，一次性前缀也占用传输带宽 |

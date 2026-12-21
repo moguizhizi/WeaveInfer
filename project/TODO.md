@@ -10273,7 +10273,7 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 - 按主机可用内存和容器剩余额度确定可用量。同一实例在本机只扣除一次 10 GiB，所有本地 Rank 的合计上限为 `max(0, 可用量 − 10 GiB) × 内存占比`。
 - 例如预留前可用量为 100 GiB，默认比例下本机合计上限为 72 GiB，4 个 Rank 均分时每个 Rank 的预算为 18 GiB。
 - 验收时核对省略参数、显式传入 `0.5` 和 `1` 的结果，检查拒绝零、负数和大于 1 的比例。核对可用量不超过 10 GiB 时预算为零，同机多 Rank 时只扣一次预留。
-- 多个独立实例之间如何协调预算以避免超分，留待单独讨论。
+- 同机运行多个独立实例时，由部署方分别规划各实例的内存预算，避免合计超分。
 
 参数定义及自动分配条件见 SGLang [memory.py:133–136](https://github.com/sgl-project/sglang/blob/e64bd2a5ffefaef081d5736e72bb7e14446261cd/python/sglang/srt/arg_groups/fields/memory.py#L133-L136) 和 [hicache_hook.py:167–176](https://github.com/sgl-project/sglang/blob/e64bd2a5ffefaef081d5736e72bb7e14446261cd/python/sglang/srt/arg_groups/hicache_hook.py#L167-L176)。
 

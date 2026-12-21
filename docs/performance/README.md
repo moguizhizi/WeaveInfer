@@ -6,7 +6,9 @@
 
 - [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
-  - TP1 Eager 连续回放时，最长回载为 51.919 tok/s，动态回载为 33.169 tok/s。动态策略在正式测量中遇到 35 次 CPU 命中，全部选择重算。
+  - 第四轮 TP1 Eager 连续回放时，最长回载为 51.919 tok/s，原版动态回载为 33.169 tok/s。
+  - [单卡估时诊断](kv_hierarchical_cache.md#tp1-cost)中，第六轮独立副本改用整组采样后，动态全量回载从 0/35 增至 35/35，命中请求 TTFT 中位数从 161.334 ms 降到 20.310 ms。第七轮排除单 Token 速率样本后，预计重算从 637.351 ms 降至 159.974 ms，决策未变。
+  - [第八轮跨配置复验](kv_hierarchical_cache.md#tp-cost)通过 25/25。五组 E3 的 CPU 命中均全量回载，吞吐较同组 E1 高 13.470% 至 44.964%。
 
 - [Attention DP/EP：旧路径与批次不变模式](attention_dp_ep_batch_invariant.md)
   - 模型：Qwen1.5-MoE-A2.7B-Chat，FP16。

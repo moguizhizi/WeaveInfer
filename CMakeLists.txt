@@ -233,6 +233,15 @@ include_directories(third_party/json11)
 include_directories(third_party/gguf)
 include_directories(third_party/flashinfer)
 
+# 独立的 HiCache 启动配置和主机池验收，不依赖 CUDA 或模型权重。
+add_executable(weaveinfer_hicache_check EXCLUDE_FROM_ALL
+        test/distributed/hicache_check.cpp src/hicache.cpp third_party/json11/json11.cpp)
+target_compile_features(weaveinfer_hicache_check PRIVATE cxx_std_17)
+add_executable(weaveinfer_hicache_store_check EXCLUDE_FROM_ALL
+        test/distributed/hicache_store_check.cpp src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
+target_compile_definitions(weaveinfer_hicache_store_check PRIVATE WEAVEINFER_HICACHE_HOST_TEST)
+target_compile_features(weaveinfer_hicache_store_check PRIVATE cxx_std_17)
+
 if (USE_MMAP)
     add_compile_definitions(USE_MMAP)
 endif()
@@ -300,6 +309,12 @@ if (USE_CUDA)
     endif()
     message(STATUS "Effective CUDA architectures: ${WEAVEINFER_CUDA_ARCHITECTURES}")
     add_compile_definitions(USE_CUDA)
+    add_executable(weaveinfer_hicache_cuda_check EXCLUDE_FROM_ALL
+        test/distributed/hicache_cuda_check.cu src/devices/cuda/hicache_transfer.cu
+        src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
+    target_compile_features(weaveinfer_hicache_cuda_check PRIVATE cxx_std_17)
+    set_target_properties(weaveinfer_hicache_cuda_check PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+        CUDA_ARCHITECTURES "${WEAVEINFER_CUDA_ARCHITECTURES}")
     if (CUDA_NO_TENSOR_CORE)
         add_compile_definitions(CUDA_NO_TENSOR_CORE)
     endif()
@@ -874,6 +889,9 @@ if (PY_API)
         add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
         target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
         target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer_process_core)
+        add_executable(weaveinfer_hicache_replay EXCLUDE_FROM_ALL test/distributed/hicache_replay.cpp)
+        target_include_directories(weaveinfer_hicache_replay PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_hicache_replay PRIVATE weaveinfer_process_core)
     else()
         add_library(weaveinfer_python MODULE src/pybinding.cpp ${WEAVEINFER_CXX_SOURCES} ${WEAVEINFER_CXX_HEADERS} ${WEAVEINFER_CUDA_SOURCES} ${WEAVEINFER_TFACC_SOURCES} ${WEAVEINFER_TOPS_SOURCES})
     endif()
@@ -888,6 +906,11 @@ add_library(weaveinfer OBJECT
             ${WEAVEINFER_TOPS_SOURCES}
             )
 target_link_libraries(weaveinfer PUBLIC ${WEAVEINFER_LINKED_LIBS})
+if (USE_CUDA AND NOT USE_ROCM)
+    add_executable(weaveinfer_hicache_replay EXCLUDE_FROM_ALL test/distributed/hicache_replay.cpp)
+    target_include_directories(weaveinfer_hicache_replay PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(weaveinfer_hicache_replay PRIVATE weaveinfer)
+endif()
 if (BUILD_PROCESS_TP AND USE_CUDA)
     target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer)
     add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)

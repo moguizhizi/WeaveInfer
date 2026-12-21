@@ -101,6 +101,8 @@ def run_service(args):
     if attention_ep and config.get("model_type") != "qwen2_moe":
         raise ValueError("Attention DP/EP requires Qwen2 MoE")
     plan = build_parallel_plan(args)
+    from .. import hicache
+    environment = hicache.worker_environment(worker_environment(args), hicache.startup_config(args, plan["total_gpus"]))
     assignments = [[device["logical_id"] for device in replica["devices"]] for replica in plan["replicas"]]
     directory = Path(getattr(args, "tp_output", "process-tp-results")) / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_pd_" + new_id()[:8])
@@ -113,8 +115,9 @@ def run_service(args):
             from .moe import MoePDGroup
             group = stack.enter_context(MoePDGroup(binary, worker, path,
                 ",".join(map(str, assignments[0])), directory / "ep",
-                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=worker_environment(args),
-                prefix_cache=getattr(args, "prefix_cache", "false") == "true",
+                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=dict(environment),
+                prefix_cache=(getattr(args, "prefix_cache", "") == "true" or
+                              getattr(args, "enable_hierarchical_cache", False)),
                 page_size=getattr(args, "page_size", -1), cache_tokens=getattr(args, "tokens", -1),
                 batch_invariant=getattr(args, "batch_invariant", False)))
             replicas = [NativeReplica(view, peer, config, model_id, growth=args.pd_growth_budget)
@@ -124,14 +127,17 @@ def run_service(args):
                 break
             session = stack.enter_context(Qwen3ProcessSession(binary, worker, path,
                 ",".join(map(str, devices)), directory / str(rank),
-                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=worker_environment(args),
+                timeout=args.tp_timeout, cuda_graph=args.cuda_graph, environment=dict(environment),
                 custom_allreduce=args.custom_allreduce,
-                prefix_cache=getattr(args, "prefix_cache", "false") == "true",
+                prefix_cache=(getattr(args, "prefix_cache", "") == "true" or
+                              getattr(args, "enable_hierarchical_cache", False)),
                 page_size=args.page_size if args.page_size > 0 else 128,
                 cache_tokens=getattr(args, "tokens", -1)))
             if session.ready.get("pd_storage_protocol") != 1:
                 raise RuntimeError("native binaries need the PD storage protocol; build on the server first")
             replicas.append(NativeReplica(session, peer, config, model_id, growth=args.pd_growth_budget))
+        for replica in replicas:
+            replica.hierarchical_cache = getattr(args, "enable_hierarchical_cache", False)
         service = Service(args.role, peer, replicas, token=args.pd_token, timeout=args.tp_timeout,
                           long_threshold=args.pd_long_threshold, return_kv=args.pd_return_kv, retention=args.pd_retention,
                           routing=plan['dp_routing'])

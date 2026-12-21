@@ -2,15 +2,42 @@
 
 第一阶段在 GPU 显存（L1）和本机 CPU 内存（L2）之间缓存 KV 页和线性注意力状态快照，设计借鉴 SGLang 和 vLLM。GPU 淘汰前缀后，后续请求可以复用仍然有效的 CPU 副本，减少 Prefill 重算。
 
-**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
+代码覆盖线程模型、Qwen3 进程执行器及 PD 的本地前缀交接。具体适用范围见[实现边界](#runtime-scope)，交付依赖见[实施计划](IMPLEMENTATION_PLAN.md)，验收方法见[测试方案](TEST_SCENARIOS.md)。当前状态见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
 
 [1. 命令行参数](#cli) · [2. 卸载全过程](#offload-flow) · [3. 卸载范围及策略](#write-scope) · [4. 数据搬运方式](#io-backend) · [5. 内存管理](#memory-management)
 
-[6. 回载全过程](#reload-flow) · [7. PD 分离场景](#pd-handoff) · [8. 可观测性](#metrics) · [9. 待讨论功能](#future-work) · [10. 启动命令示例](#launch-example)
+[6. 回载全过程](#reload-flow) · [7. PD 分离场景](#pd-handoff) · [8. 可观测性](#metrics) · [9. 启动命令示例](#launch-example)
 
 <a id="cli"></a>
 
 ## 1. 命令行参数
+
+<a id="runtime-scope"></a>
+
+### 实现边界
+
+| 模块 | 实现语言与职责 | 入口 |
+| --- | --- | --- |
+| 启动配置 | Python 解析参数并采样主机和 cgroup 容量。仅开启分层时采样，显式关闭前缀缓存时拒绝这组参数 | [hicache.py:41](../../tools/weaveinfer/hicache.py#L41)、[hicache.py:98](../../tools/weaveinfer/hicache.py#L98)、[hicache.py:141](../../tools/weaveinfer/hicache.py#L141) |
+| 线程模型 | Python 经 ctypes 将配置交给 C++ 模型，同一模型的设备共用预算 | [llm.py:2752](../../tools/weaveinfer/llm.py#L2752)、[pytools.cpp:235](../../tools/src/pytools.cpp#L235) |
+| 进程模型 | Python 在父进程采样一次，将本机进程数和容量传给各 C++ worker。P、D 独立配置 | [process_dp.py:62](../../tools/weaveinfer/process_dp.py#L62)、[process_tp.py:218](../../tools/weaveinfer/process_tp.py#L218)、[cli.py:105](../../tools/weaveinfer/pd/cli.py#L105)、[tp_worker.cpp:661](../../tools/src/tp_worker.cpp#L661) |
+| CPU 存储 | C++ 计算预算，按需分配锁页槽位。单个槽位按层排列 K、V，淘汰时复用同形状槽位。不同对象不要求物理连续 | [hicache.cpp:36](../../src/hicache.cpp#L36)、[hicache.cpp:99](../../src/hicache.cpp#L99) |
+| 目录和淘汰 | C++ 按模型、Rank、位置、完整前缀和类型识别对象。目录保存写入中状态和完成事件，LRU 或 ARC 仅淘汰可用且未被持有的项 | [hicache_store.cpp:67](../../src/hicache_store.cpp#L67)、[hicache_store.cpp:241](../../src/hicache_store.cpp#L241)、[hicache_store.cpp:462](../../src/hicache_store.cpp#L462) |
+| 卸载 | C++ 过滤未满页和越界页，分别实现直写、选择性直写、写回。即将覆盖物理页时优先处理阻塞回收的任务 | [hicache_paged.cpp:34](../../src/hicache_paged.cpp#L34)、[hicache_store.cpp:481](../../src/hicache_store.cpp#L481)、[hicache_store.cpp:306](../../src/hicache_store.cpp#L306)、[fastllm.cpp:5899](../../src/fastllm.cpp#L5899) |
+| 设备传输 | CUDA C++ 用异步 DMA 或访问映射主机内存的 CUDA Kernel 搬运，通过流和事件保护源与目标。CPU 构建可用主机内存执行目录测试 | [hicache_transfer.cu:28](../../src/devices/cuda/hicache_transfer.cu#L28)、[hicache_transfer.cu:76](../../src/devices/cuda/hicache_transfer.cu#L76) |
+| 回载与调度 | C++ 计算连续前缀、估计传输与重算耗时，保留候选页引用。回载按层提交，同一源和相同只读目标可共用在途事件。单批失败最多重试一次 | [hicache_paged.cpp:136](../../src/hicache_paged.cpp#L136)、[hicache_paged.cpp:190](../../src/hicache_paged.cpp#L190)、[hicache_paged.cpp:261](../../src/hicache_paged.cpp#L261)、[hicache_store.cpp:565](../../src/hicache_store.cpp#L565)、[hicache_store.cpp:629](../../src/hicache_store.cpp#L629) |
+| 线程调度 | C++ 在准入时等待所需页全部就绪，在本批前向前最多预取下一条请求。对压缩过的 SWA 沿用模型窗口快照，通用索引只登记从首 Token 开始的完整页 | [basellm.cpp:592](../../src/models/basellm.cpp#L592)、[basellm.cpp:629](../../src/models/basellm.cpp#L629)、[basellm.cpp:2558](../../src/models/basellm.cpp#L2558) |
+| 混合注意力 | Qwen3.5 CUDA 路径的 C++ 代码按配置生成独立的状态快照。L1 移出时保留 L2 快照形状和分片信息，恢复后深拷贝给可写请求 | [qwen3_5.cpp:3836](../../src/models/qwen3_5.cpp#L3836)、[qwen3_5.cpp:3857](../../src/models/qwen3_5.cpp#L3857)、[qwen3_5.cpp:3894](../../src/models/qwen3_5.cpp#L3894)、[qwen3_5.cpp:7173](../../src/models/qwen3_5.cpp#L7173) |
+| 进程并行 | Qwen3 执行器中的 C++ 调度逻辑用 NCCL 协商 TP 共同长度。Attention DP/EP 按本地副本恢复。分层开启后登记已计算的 Decode 完整页，读取每层 KV 前等待本层事件 | [qwen3_layer.cu:343](../../src/distributed/qwen3_layer.cu#L343)、[qwen3_layer.cu:425](../../src/distributed/qwen3_layer.cu#L425)、[qwen3_layer.cu:789](../../src/distributed/qwen3_layer.cu#L789) |
+| PD 交接 | C++ 复用已预留的 D 端目标页，按已完成的本地恢复长度裁剪双方传输清单，沿用原有导出引用与传输协议 | [pd_service.cpp:314](../../src/distributed/pd_service.cpp#L314)、[pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250) |
+| 可观测性 | C++ 汇总传输、容量和调度计数，Python 聚合本地 Rank 并在开启指标的服务上输出 Prometheus 文本 | [hicache_store.cpp:740](../../src/hicache_store.cpp#L740)、[server.py:318](../../tools/weaveinfer/server.py#L318)、[qwen3_process_server.py:552](../../tools/weaveinfer/qwen3_process_server.py#L552) |
+
+**实现参数与验证范围**
+
+- 调度器初值为连续 4 个紧急批次后给就绪普通任务一次机会。队列容量为 128，卸载为紧急任务预留 1 个位置。常规批次最多 32 项、32 MiB，单个超大对象独立提交。见 [hicache_store.cpp:18](../../src/hicache_store.cpp#L18)。
+- `auto` 卸载走 DMA。回载的初始条件为同设备至少 8 个分量，每个不超过 64 KiB，源、目标和长度均按 16 字节对齐，且设备可访问映射地址。运行时传输与 Prefill 各累计至少 5 个样本后使用平滑速率，否则选择最长可恢复前缀。见 [hicache_transfer.cu:103](../../src/devices/cuda/hicache_transfer.cu#L103)、[hicache_store.cpp:722](../../src/hicache_store.cpp#L722)。这些初值需要目标 GPU 标定。
+- 线程路径仅对文本分页请求开启本级缓存。逐层等待接在进程执行器，跨批次预取接在线程调度器。带宽预算按模型或进程估算，独立实例各自规划。写入队列在登记后提交当前尾批，跨请求合并受实际到达时间限制。回载重试粒度为后端能独立确认的提交批次。
+- 以下章节说明完整设计和验收标准。逐层等待可否实际隐藏传输、动态决策是否优于固定策略，以及多卡、PD 和压力下的行为均须由对应测试确认。
 
 | 编号 | 参数 | 默认值 | 功能 |
 | --- | --- | --- | --- |
@@ -58,18 +85,18 @@ flowchart TD
     State -->|WRITING| Pending["沿用在途传输<br/>不重复提交"]
     State -->|QUEUED| Reuse["复用已排队任务<br/>必要时提升优先级"]
     State -->|ABSENT| Queue["保护 GPU 源数据<br/>原子标记 QUEUED 并入队"]
-    Reuse --> Schedule["每个 Rank 的统一卸载队列<br/>紧急优先，同级 FIFO"]
+    Reuse --> Schedule["每个 Rank 的统一卸载队列<br/>同级 FIFO，限制连续紧急批次"]
     Queue --> Schedule
-    Schedule --> Batch["就绪任务按兼容性合批"]
+    Schedule --> Batch["选择本批优先级<br/>同级就绪任务按兼容性合批"]
     Batch --> Space{"CPU 空间充足？"}
     Space -->|否| Evict["按 LRU 或 ARC 选择可淘汰副本"]
     Evict -->|能够腾出足够空间| Reserve["分配并保护 CPU 目标空间"]
-    Evict -->|候选不足| NoSpace["本批暂不提交<br/>保护现有副本"]
+    Evict -->|候选不足| NoSpace["本批暂不提交，保持计数<br/>保护现有副本，检查另一优先级"]
     Space -->|是| Reserve
     Reserve --> Plan["构造源和目标映射<br/>合并两端连续的区段"]
     Plan -->|auto 或 direct| DMA["异步提交 DMA 拷贝"]
     Plan -->|kernel| Kernel["异步启动 GPU 搬运算子"]
-    DMA --> Flight["标记 WRITING<br/>跟踪每个对象的完成事件"]
+    DMA --> Flight["成功提交后更新连续紧急批次计数<br/>标记 WRITING，跟踪各对象的完成事件"]
     Kernel --> Flight
     Flight --> Result{"该对象的全部区段<br/>都已成功且任务未取消？"}
     Result -->|是| Valid["发布 CPU 副本<br/>标记 VALID"]
@@ -86,7 +113,7 @@ flowchart TD
 | 2. 生成对象 | Full 和 SWA 复用现有[分页粒度](#page-size)，跳过未满页。线性层在[快照边界](#snapshot-interval)保存独立状态，快照生成与卸载分开控制。 |
 | 3. 筛选对象 | 先用[卸载范围](#write-scope)判断本轮是否允许写入，再用[写入策略](#write-policy)判断何时发起备份。 |
 | 4. 去重和入队 | 按前缀和对象类型查[副本状态](#write-dedup)。只有 `ABSENT` 可新建任务。入队时保护源页或快照，队列中只存任务描述和引用。 |
-| 5. 调度与合批 | [优先调度](#offload-queue)阻塞 GPU 回收的任务，其余就绪任务在本轮 Forward 结束后提交。允许[跨请求合批](#batch-transfer)，不跨轮等候凑批。 |
+| 5. 调度与合批 | 优先调度阻塞 GPU 回收的任务。达到[连续紧急批次上限](#offload-fairness)后，若普通批次可提交，先提交一批普通任务。同级允许[跨请求合批](#batch-transfer)，不跨轮等候凑批。 |
 | 6. 准备 CPU 空间 | 空间不足时按[淘汰策略](#eviction-policy)腾出槽位，跳过在途、被引用或受保护的项。取得目标空间后立即保护，避免其他任务覆盖。 |
 | 7. 异步传输 | 确定源、目标和字节数后合并兼容区段，交给 [DMA 或 Kernel](#io-backend)。提交后跟踪各对象的完成情况，批内各页和快照独立生效。 |
 | 8. 完成或清理 | 检查该对象的全部拷贝结果，按[传输保护规则](#transfer-protection)发布有效副本或清理失败任务。只有 `VALID` 才可用于后续回载。 |
@@ -98,7 +125,7 @@ flowchart TD
 | 启用与容量 | [总开关](#cli)默认关闭。开启后使用本机 CPU 二级缓存，预留 10 GiB，再按剩余可用量的 80% 计算本机合计上限。 |
 | 卸载对象 | 完整 KV 页或完整状态快照。同一前缀的两类对象独立去重，满足条件时可以合批。 |
 | 范围与时机 | 默认 `prompt` + `write_through`。范围可选 `all`，写入时机可独立切换为选择性直写或写回。 |
-| 队列与批量 | 每个 Rank 一条有界队列，紧急优先、同级 FIFO。框架自动合批，批量上限待性能测试确定。 |
+| 队列与批量 | 每个 Rank 一条有界卸载队列，紧急优先、同级 FIFO，采用[连续紧急批次上限](#offload-fairness)防止普通任务长期等待。框架自动合批。 |
 | 搬运与存储 | `auto` 卸载走 DMA，也可显式选择 `direct` 或 `kernel`。CPU 只支持 [`cache`](#host-memory-mode) 和 `layer_first`。 |
 | CPU 淘汰 | 默认 `lru`，可选 [`arc`](#cpu-arc)。GPU 页仍由原有页管理器回收。 |
 | 部署与监控 | [P、D](#pd-handoff) 独立启用本地卸载。[指标采集](#metrics)默认关闭，可单独开启。 |
@@ -124,6 +151,8 @@ flowchart TD
 
 **开启分层缓存后，默认采用直写（`write_through`）。** 省略写入策略与显式指定 `--hicache-write-policy write_through` 等效。直写完成后，GPU 上的 KV 仍可继续使用。写回则把备份推迟到 GPU 需要回收该页时。写入策略决定入队时机，[队列优先级](#offload-queue)由 GPU 页面回收是否在等待该任务决定。
 
+三种策略的业务对照见[测试场景设计（WP-01 至 WP-06）](TEST_SCENARIOS.md#write-policy)，包括各场景的 GPU 淘汰条件、预期行为和[统计方法](TEST_SCENARIOS.md#metrics)。
+
 | 参数值 | 什么时候写入 CPU | 对推理的影响 |
 | --- | --- | --- |
 | `write_through`（直写，默认） | 首次缓存符合写入范围的完整 KV 页时就提交备份 | 首次使用后即可留下 CPU 副本，一次性前缀也占用传输带宽 |
@@ -137,7 +166,7 @@ flowchart TD
 <details>
 <summary>同一个前缀在三种策略下的表现</summary>
 
-假设三个请求有相同的完整前缀，第二个请求抵达时该前缀还在 GPU。CPU 容量充足，每次传输都在下一事件前完成。
+假设三个请求有相同的完整前缀，第二个请求抵达时该前缀还在 GPU。CPU 容量充足，每次传输都在下一事件前完成，第三个请求的[回载决策](#reload-decision)选中全部可用前缀。
 
 | 事件 | 直写 | 选择性直写 | 写回 |
 | --- | --- | --- | --- |
@@ -158,7 +187,7 @@ flowchart TD
 
 - 显式指定 `--prefix-cache-snapshot-interval-tokens N` 时，`N` 为正整数。按请求中已计算的前缀长度，在 `N`、`2N`、`3N` 等位置保存各线性层的状态。Prefill 分块、切换到 Decode 或从前缀恢复时不重新计数。跨过多个边界时须在对应位置取到真实状态，不能用末尾状态补写。
 - 混合模型需要与普通 KV 页共同恢复，`N` 必须是实际页长的整数倍，否则启动报错。纯线性模型无需对齐普通 KV 页。普通 KV 页大小和满页规则保持不变。
-- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [util.py:542](../../tools/weaveinfer/util.py#L542)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7033](../../src/models/qwen3_5.cpp#L7033)。
+- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [hicache.py:54](../../tools/weaveinfer/hicache.py#L54)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7056](../../src/models/qwen3_5.cpp#L7056)。
 
 例如 `N=256`，Prompt 600 个 Token，之后再计算 200 个 Decode Token。生成快照的位置为 256、512、768。`prompt` 只允许前两份进入卸载策略判断，`all` 允许三份。切换范围不改变快照生成位置。
 
@@ -210,7 +239,7 @@ flowchart TD
 | `0.5` | 45 GiB | 11.25 GiB |
 | `1` | 90 GiB | 22.5 GiB |
 
-**同机多实例要分别核算。** 上表的 4 个 Rank 属于同一个实例。若同机独立启动 P、D 两个实例，两者都读到预留前可用内存 100 GiB，且都按默认比例计算，各自的预算上限就是 72 GiB，合计 144 GiB，可能超分。若手动将两端的比例各设为 `0.4`，在相同条件下各自上限为 36 GiB。该配置仅作示例，跨实例预算协调方案仍待讨论。
+**同机多实例由部署方分别规划预算。** 上表的 4 个 Rank 属于同一个实例。若同机独立启动 P、D 两个实例，两者都读到预留前可用内存 100 GiB，且都按默认比例计算，各自的预算上限就是 72 GiB，合计 144 GiB，可能超分。若手动将两端的比例各设为 `0.4`，在相同条件下各自上限为 36 GiB。
 
 <a id="host-memory-mode"></a>
 
@@ -247,7 +276,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ### 分页与卸载粒度
 
-`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:539](../../tools/weaveinfer/util.py#L539)，默认值处理见 [util.py:309–317](../../tools/weaveinfer/util.py#L309-L317)、[util.py:1093–1095](../../tools/weaveinfer/util.py#L1093-L1095) 和 [fastllm.cpp:308](../../src/fastllm.cpp#L308)。
+`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:541](../../tools/weaveinfer/util.py#L541)，默认值处理见 [util.py:309–317](../../tools/weaveinfer/util.py#L309-L317)、[util.py:1099–1101](../../tools/weaveinfer/util.py#L1099-L1101) 和 [fastllm.cpp:308](../../src/fastllm.cpp#L308)。
 
 例如指定 `--page_size 128`，300 个 Prompt Token 占两页完整 KV 和一页 44 个 Token 的尾页。若前两页都满足写入条件，可以一起提交，尾页暂留 GPU。第一阶段不新增卸载块大小或每批页数参数。
 
@@ -272,7 +301,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ### 统一卸载队列与优先级
 
-**写入策略决定何时入队，GPU 页面回收需求决定谁先提交。** 每个 Rank 用一条有容量上限的队列管理 KV 页和状态快照。队列只保存任务描述和源数据引用，数据仍在 GPU 上。框架在已就绪的任务中先选紧急任务，同级按进入该优先级的先后顺序提交（FIFO）。
+**写入策略决定何时入队，GPU 页面回收需求决定任务优先级。** 每个 Rank 用一条有容量上限的卸载队列管理 KV 页和状态快照。队列只保存任务描述和源数据引用，数据仍在 GPU 上。每批提交前按[防饥饿规则](#offload-fairness)选择优先级。同级就绪任务按进入该优先级的先后顺序提交（FIFO）。
 
 一项任务对应一个逻辑 KV 页或一份状态快照。建议按以下字段组织任务描述，具体数据结构留到实现阶段确定。
 
@@ -290,11 +319,36 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 三种写入策略共用上述判断。`write_back` 不自动获得高优先级。回收需求出现时，已排队的任务直接提升优先级，保留原任务和源页保护。已提交的拷贝继续执行，不抢占、不重复提交。提升优先级不会绕过[卸载范围](#write-scope)、写入条件或[副本去重](#write-dedup)。
 
-申请 GPU 页时，按同一页池计算 `页面缺口 = max(0, 申请页数 − 空闲页数 − 可立即回收页数)`，空闲页和可立即回收页分开计数。有缺口时，优先提交搬运完成后即可释放所需页的任务。仍被推理占用的页无法立即填补缺口。
+申请 GPU 页时，按同一页池计算 `页面缺口 = max(0, 申请页数 − 空闲页数 − 可立即回收页数)`，空闲页和可立即回收页分开计数。有缺口时，将搬运完成后即可释放所需页的任务标为紧急。仍被推理占用的页无法立即填补缺口。
 
-例如请求 A、B、C 的直写任务依次入队，均已就绪。新请求需要 5 页，当前空闲 3 页，无其他可立即回收的页。A、B 的源页仍在推理，C 的 2 页只等卸载完成。此时将 C 的两个任务合为紧急批立即提交，A、B 随后可合批。若 A 已在传输，保持原传输，下一批先提交 C。
+例如请求 A、B、C 的直写任务依次入队，均已就绪，连续紧急批次计数为 0。新请求需要 5 页，当前空闲 3 页，无其他可立即回收的页。A、B 的源页仍在推理，C 的 2 页只等卸载完成。此时将 C 的两个任务合为紧急批先提交，A、B 随后可合批。若 A 已在传输，保持原传输，下一批先提交 C。
 
 队列容量由框架管理，为紧急任务预留位置。队列满时先提交已就绪任务，腾出位置后再接收新任务。紧急任务无需等到下一轮 Forward 或凑满一批。第一阶段不新增队列参数。
+
+<a id="future-work"></a>
+<a id="offload-fairness"></a>
+
+#### 卸载队列防饥饿机制
+
+**采用连续紧急批次上限。** 当紧急和普通任务都持续可提交时，每连续提交 `N` 个紧急批次，下一批必须提交一个普通批次，随后恢复紧急优先。该规则只用于 GPU → CPU 卸载，三种写入策略以及 DMA、Kernel 共用同一套规则。回载队列仍按计算层的依赖调度。
+
+每个 Rank 为自己的卸载队列维护一个计数器，初始为 0，跨 Forward 保留。以调度器成功提交给搬运后端的**非空批次**为单位。同一批包含多页、多个区段或多次底层拷贝时只计一次。因容量或布局拆成多批时，每提交一批就重新选择下一批的优先级。
+
+| 当前可提交的任务 | 本次选择 | 成功提交后的计数 |
+| --- | --- | --- |
+| 两类都有，计数小于 `N` | 紧急批次 | 加 1 |
+| 两类都有，计数已达 `N` | 普通批次 | 清零 |
+| 只有紧急任务 | 继续提交紧急批次，不等待普通任务 | 加 1，最多记到 `N` |
+| 只有普通任务 | 立即提交普通批次 | 清零 |
+| 两类都无法提交 | 等待就绪或资源可用 | 保持不变 |
+
+普通任务尚未就绪或无法取得 CPU 目标空间时，继续处理可提交的紧急批次。计数已达上限时，普通批次一旦具备提交条件，下一次调度就先选它。入队、提升优先级、提交前取消或提交失败均不更新计数。已提交的批次不被抢占，传输完成或失败时不再调整计数。
+
+例如 `N = 4`，紧急批次 A 至 H 和普通批次 P、Q 均持续可提交，计数从 0 开始。提交顺序为 **A → B → C → D → P → E → F → G → H → Q**。若 D 提交后 P、Q 尚未就绪，则继续提交 E，计数保持为 4。此时 P 就绪，下一批先提交 P。
+
+普通批次和紧急批次都受[单批任务数与字节数上限](#batch-transfer)约束，避免一次普通批次占用过多传输时间。该机制保障普通任务获得提交机会，实际带宽占比和每项任务的等待时间还取决于批次大小、排队深度及后端进度。
+
+`N` 为框架内部正整数，不新增命令行参数。示例和功能测试使用 `N = 4`，本方案未指定生产默认值。防饥饿机制仅按 [OQ-05A 至 OQ-07F](TEST_SCENARIOS.md#offload-fairness-cases) 的 13 个功能场景验收，进度见 [KV-15D](../../project/TODO.md#kv-15d)。
 
 <a id="batch-transfer"></a>
 
@@ -304,7 +358,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 | 步骤 | 处理规则 |
 | --- | --- |
-| 选任务 | 按[队列优先级](#offload-queue)先紧急后普通，同级 FIFO。紧急任务就绪后立即提交，不等普通任务或下一轮 Forward |
+| 选任务 | 按[连续紧急批次上限](#offload-fairness)选择本批优先级，同级 FIFO。紧急任务就绪时即可触发调度，无需等下一轮 Forward 或凑批 |
 | 组批 | 沿出队顺序，仅将同优先级、同设备、同传输方向、同搬运后端且布局兼容的任务放入同一批。遇到不兼容任务就另起一批 |
 | 控制批量 | 单批任务数或累计字节数达到内部上限即提交。加入下一项会超限时先提交当前批。队列为空时跳过，只有一项或尾批未满也在本轮提交 |
 | 合并区段 | 仅当相邻区段的 GPU 源地址和 CPU 目标地址都按相同顺序连续、布局兼容时，才能合成一次连续拷贝。任一端不连续就保留独立区段 |
@@ -382,7 +436,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ## 6. KV Cache 回载全过程（CPU → GPU）
 
-**请求需要复用前缀时，按需回载 GPU 缺少的 KV 页或状态快照。** 调度器先查索引，确定能跳过多少 Token 的计算。取得 GPU 目标空间后再按层异步搬运。当前层数据就绪即可计算，后续层可同时回载。成功后保留 CPU 副本。
+**CPU 命中后，调度器按预计首 Token 延迟（TTFT）选择全部回载、部分回载或直接重算。** 保留 GPU 已能复用的前缀，只为选中的恢复位置搬运缺少的 KV 页和快照。当前批次计算期间可以预取下一批的数据。下一批开始后，当前层就绪即可计算，后续层可继续回载。成功后保留 CPU 副本。
 
 ### 6.1 整体流程图
 
@@ -396,8 +450,11 @@ flowchart TD
     Enough -->|否| CPU["查询 CPU 有效副本<br/>检查各层所需的 KV 页和快照"]
     CPU --> Match{"能延长可恢复前缀？"}
     Match -->|否| Local
-    Match -->|是| Plan["确定共同恢复位置<br/>列出 GPU 缺少的对象"]
-    Plan --> Space{"空闲及可回收空间足够？"}
+    Match -->|是| Plan["列出各层和协作 Rank 共同可恢复的位置<br/>估算当前批次计算期间能回载多少数据"]
+    Plan --> Choice{"哪种方案预计最早产生首 Token？"}
+    Choice -->|直接重算| Local
+    Choice -->|部分或全部回载| Select["确定恢复位置和待搬运对象<br/>将重算量计入批次预算"]
+    Select --> Space{"空闲及可回收空间足够？"}
     Space -->|否| Defer["暂缓准入，按需加急卸载<br/>资源可用后重新匹配"]
     Space -->|是| Reserve["复核并保护 CPU 源数据<br/>复用在途任务或分配并保护 GPU 目标"]
     Reserve -->|新增任务| Queue["每个 Rank 的回载队列<br/>按层合批，允许跨请求"]
@@ -421,11 +478,11 @@ flowchart TD
 | 调度场景 | 处理方式 |
 | --- | --- |
 | 新请求，GPU 已命中全部可复用前缀 | 直接复用，无需回载 |
-| GPU 部分命中，CPU 可补齐后续前缀 | 只回载缺失部分 |
-| GPU 未命中，CPU 可从起点恢复前缀 | 从 CPU 回载该前缀 |
+| GPU 部分命中，CPU 可补齐后续前缀 | 保留 GPU 前缀，评估从 CPU 补多少 |
+| GPU 未命中，CPU 可从起点恢复前缀 | 比较从头计算、部分回载与全部回载 |
 | 两级均未命中，或 CPU 无法延长可恢复前缀 | 从 GPU 已能恢复的位置继续计算，无可用前缀时从头计算 |
 | 正常连续 Decode | 沿用当前请求在 GPU 上的 KV 和状态，无需逐 Token 回查 CPU |
-| 请求被抢占后重新调度 | 重新匹配仍有效的前缀。被回收的 GPU 页有可用 CPU 副本时才回载，其余重算 |
+| 请求被抢占后重新调度 | 重新匹配仍有效的前缀，按当前可用带宽和计算时间重新决策 |
 
 显存紧张可能触发回收或卸载。抢占本身不保证已经备份 KV。回载由请求的复用需求触发，无需再次判断[写入范围和时机](#write-scope)。
 
@@ -435,7 +492,7 @@ flowchart TD
 
 **先查 GPU，再查 CPU，最后计算缺失部分。** 沿用[前缀识别规则](#write-dedup)，只接受同一缓存池内前缀和对象类型匹配的 `VALID` 副本。`QUEUED`、`WRITING` 均不可读。匹配阶段只查索引，不拷贝数据。
 
-例如 Full Attention 请求有 5 页输入，每页 128 个 Token。
+例如 Full Attention 请求有 5 页输入，每页 128 个 Token，假设[回载决策](#reload-decision)选中全部可恢复的前缀。
 
 | 页号 | GPU | CPU | 本次操作 |
 | --- | --- | --- | --- |
@@ -456,9 +513,55 @@ flowchart TD
 | Linear Attention | 该位置各线性层的状态快照，包含递归状态和卷积历史（如有） |
 | Hybrid Attention | 模型实际包含的各类层在同一位置所需的全部数据 |
 
-**卸载时各对象独立，恢复时各层必须对齐。** 混合模型从长到短检查完整页边界。含线性层时，只检查与页边界对齐的[快照位置](#snapshot-interval)。选择各层和参与同一请求的协作 Rank 都能恢复的最长前缀。各 Rank 只搬运本地 GPU 缺少的部分。没有共同恢复位置时从头计算。
+**卸载时各对象独立，恢复时各层必须对齐。** 混合模型从长到短检查完整页边界。含线性层时，只检查与页边界对齐的[快照位置](#snapshot-interval)。各层和参与同一请求的协作 Rank 都能恢复的最长前缀给出复用上限。调度器从共同可恢复的位置中选一个，各 Rank 只搬运本地 GPU 缺少的部分。没有共同恢复位置时从头计算。
 
-例如 Full KV 可覆盖 768 个 Token，各线性层最近的完整快照在 512。若第 512 个 Token 处的其他层数据也齐全，就从 512 继续，跳过后面 256 个 Token 的 KV 回载，改为重算这段输入。
+例如 Full KV 可覆盖 768 个 Token，各线性层最近的完整快照在 512。若第 512 个 Token 处的其他层数据也齐全，最多恢复到 512，后面 256 个 Token 需要重算。
+
+<a id="reload-decision"></a>
+
+#### 6.4.1 CPU 命中后如何决定回载量
+
+**先估算能与当前批次计算重叠的回载量，再比较三种方案的剩余耗时。** FT 借鉴 [CacheSched 第 3.3 节](https://kyleshu.github.io/assets/pdf/atc26_CacheSched_paper.pdf#page=6) 的批次预取方法，允许在继续回载比重算更快时超出这个估计量。该决策只用于本实例内可以执行 Prefill 的请求。
+
+**第一步，估算预取量。** 为下一批选定候选请求时，按当前批次**剩余**的 GPU 计算时间估算还能搬多少数据。单个 Rank、没有其他传输占用、每个 Token 的 KV 大小固定时，计算公式为
+
+$$
+N_{\mathrm{overlap}} =
+\left\lfloor \frac{T_{\mathrm{remaining}}\times BW_{\mathrm{effective}}}
+{B_{\mathrm{KV/token}}} \right\rfloor
+$$
+
+| 符号 | 含义 |
+| --- | --- |
+| $T_{\mathrm{remaining}}$ | 从可提交预取到当前批次预计算完的剩余时间，单位为秒 |
+| $BW_{\mathrm{effective}}$ | 当前搬运后端与计算并行时实测的 CPU → GPU 有效带宽，单位为字节/秒 |
+| $B_{\mathrm{KV/token}}$ | 本 Rank 每个 Token 在全部相关层的 KV 字节数 |
+| $N_{\mathrm{overlap}}$ | 预计可提前搬完的 Token 数，向下取整。没有当前批次时取零，仍需比较回载和重算 |
+
+同一链路上的请求共享这段时间。先从预计可传的字节数中扣除排在前面的剩余传输量，再按调度顺序扣除已分配的预取量，余额最低为零。共享的只读传输只计一次。SWA 和快照按候选位置实际缺少的页及状态字节数计算。多个 Rank 协作时，部分回载选各 Rank 都能在剩余预算内完成的最远共同位置。
+
+**第二步，比较可行方案。** 从 GPU 已能恢复的位置向后检查，保持前缀连续。部分回载只选完整页和所需快照都齐全的边界，不能跳过中间缺页。合并相同的候选位置。
+
+| 方案 | 选择的恢复位置 | 后续计算 |
+| --- | --- | --- |
+| 直接重算 | GPU 自身可恢复的最远位置 | 重算 GPU 缺少的历史，再计算新输入 |
+| 部分回载 | 预计可提前搬完的最远合法位置 | 重算未选中的历史后缀，再计算新输入 |
+| 全部回载 | GPU 与 CPU 共同可恢复的最远位置 | 仅计算该位置之后的输入 |
+
+在同一调度时点，比较各方案的**预计剩余计算时间 + 预计无法被计算覆盖的等待时间**，选择预计首 Token 最早的方案。
+
+- 根据目标设备、模型、批量和上下文长度标定 Prefill 耗时，计入重算历史和处理新输入的时间。
+- 估算排队、申请页面和逐层等数据造成的额外等待。各层以最慢的协作 Rank 就绪为准，同一段等待只计一次。已被当前批次计算或下一批逐层计算覆盖的传输时间不再累加。
+- 标定数据不足时，沿用最长可恢复前缀，暂不凭固定 Token 数截断。
+
+**示例。** 假设 CPU 能额外补齐 8192 个历史 Token，每页 128 个 Token，当前批次还要算 30 ms，有效带宽为 25 GiB/s，每个 Token 占 128 KiB。预计可提前搬完 768 MiB，即 6144 个 Token（48 页）。全部回载需 40 ms。假设余下 10 ms 都会阻塞计算，且直接重算全部历史更慢。
+
+| 重算最后 2048 个 Token 增加的时间 | 选择 | 原因 |
+| --- | --- | --- |
+| 6 ms | 回载前 6144 个，重算后 2048 个 | 重算比等待少用 4 ms |
+| 15 ms | 回载全部 8192 个 | 等待比重算少用 5 ms |
+
+以上为示例，实际等待还受[逐层重叠](#reload-sync)影响。三种方案都保留原有前缀复用和末尾 Token 计算约束。选定后只为需要搬运的对象申请回载目标，重算部分按正常 Prefill 分配空间。调度器须将重算量计入批次计算预算，准入或批次变化时重新核对计划。验证方法见[回载策略测试场景](TEST_SCENARIOS.md#reload-decision)。
 
 <a id="reload-space"></a>
 
@@ -488,7 +591,7 @@ flowchart TD
 
 ### 6.7 自动合批传输
 
-Prefill 批次确定后，在前向计算开始前收集本轮回载任务。框架按层组批，允许跨请求，不等下一轮凑批。
+下一批请求确定恢复位置并取得受保护的目标空间后，即可在当前批次计算期间提交预取。当前批次仍依赖的回载任务优先。没有提前预取机会时，在本批前向计算前提交。框架按层组批，允许跨请求，不等下一轮凑批。开始前向计算时复用已完成或在途的预取，批次变更或取消时按[传输保护规则](#reload-protection)处理。
 
 | 步骤 | 处理规则 |
 | --- | --- |
@@ -556,12 +659,13 @@ flowchart TD
 
 | 设计项 | 第一阶段方案 |
 | --- | --- |
-| 触发与范围 | 新请求或抢占后按需恢复，复用 GPU 命中，只回载 CPU 能补齐的部分 |
+| 触发与范围 | 新请求或抢占后重新匹配，保留 GPU 已命中的前缀 |
+| [回载量选择](#reload-decision) | 用当前批次剩余计算时间估算预取量，按预计 TTFT 选择全部回载、部分回载或直接重算 |
 | 对象与位置 | 完整 KV 页、窗口所需页和状态快照，混合模型取共同恢复位置 |
 | 调度与传输 | 每 Rank 独立有界队列，按计算层优先，同层 FIFO，兼容任务跨请求合批 |
 | 搬运与同步 | `auto` / `direct` / `kernel`，异步搬运、逐层同步，保留 CPU 副本 |
 | 失败与取消 | 优先安全地局部重试，保护共享任务，在途访问结束后清理 |
-| 参数 | 暂不新增回载专属参数。[最小回载阈值和每步预算](#future-work)留待讨论 |
+| 参数 | 框架自动决定回载量，第一阶段不新增回载专属参数 |
 
 <a id="pd-handoff"></a>
 
@@ -584,7 +688,7 @@ flowchart TD
 
 关闭多轮回传仍保留本轮 P → D 交接。开启本地分层缓存也不会自动开启多轮回传。现有配置见 [RUNNING.md:110](../pd_disaggregation/RUNNING.md#L110)、[cli.py:23–24](../../tools/weaveinfer/pd/cli.py#L23-L24) 和 [cli.py:52](../../tools/weaveinfer/pd/cli.py#L52)。
 
-### 已确认的分层缓存设计（待实现）
+### P、D 配置与缓存交接设计
 
 | 编号 | 功能 | 设计 |
 | --- | --- | --- |
@@ -611,30 +715,11 @@ flowchart TD
 
 GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请求序列，同时核对双向传输量、CPU 复用 Token 数和 TTFT。命中率需注明统计对象和分母，避免把 GPU 与 CPU 的合计命中率当作 CPU 命中率。
 
-<a id="future-work"></a>
-
-## 9. 后续待讨论功能
-
-| 功能 | 当前安排 |
-| --- | --- |
-| `--hicache-size` 手动指定容量 | 待讨论，参考 SGLang 按 Rank 指定容量，单位为 GB |
-| `--hicache-ratio` 按 GPU 容量比例分配 | 待讨论，参考每个 Rank 的 GPU KV Token 容量设置倍数 |
-| 同机多实例的内存预算协调 | 待讨论，需考虑多个实例同时按相同可用内存计算预算时的超分风险 |
-| 最小回载阈值 | 待讨论，比较短前缀回载与直接重算的开销，暂不固定 Token 数 |
-| 每步卸载及回载总量上限 | 建议第一阶段暂不新增参数，保留讨论 |
-| 每步同步回载预算 | 待讨论。vLLM 的 `sync_load_budget_bytes` 只限制每张 GPU 当步同步回载的字节数，超出剩余预算的命中请求仍可异步回载。见 [kv_offloading_usage.md:188](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/docs/features/kv_offloading_usage.md#L188) |
-| CPU 缓存异步初始化 | 待讨论，评估启动期间在后台准备 CPU 缓存的收益 |
-| [`buffer_only` 中转模式（KV-09）](../../project/TODO.md#kv-09) | 接入 L3 后实现 |
-| L3 硬盘或分布式缓存 | 后续阶段选型 |
-| `--page-size` 连字符别名 | 待讨论，现有参数沿用 `--page_size` |
-
-容量选型参考 SGLang 的优先级。正值 `size` 优先于 `ratio`，仅当 `size` 为 0 且未传 `ratio` 时自动分配。显式传入 `ratio=0` 也会关闭自动分配。FT 第一阶段仅规划自动分配。
-
 <a id="launch-example"></a>
 
-## 10. 启动命令示例
+## 9. 启动命令示例
 
-**以下为设计示例，当前版本尚未接入新增参数。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../../tools/weaveinfer/cli.py#L88-L89)。
+**以下示例用于服务器构建后的功能验证。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../../tools/weaveinfer/cli.py#L88-L89)。
 
 ```bash
 weaveinfer server /path/to/model \
@@ -651,7 +736,7 @@ weaveinfer server /path/to/model \
     --page_size 128
 ```
 
-本例为混合模型设置每页 128 个 Token，每 256 个 Token 生成一次快照，并开启指标采集。只需分层缓存时，省略 `--enable-metrics` 这一行。
+本例为混合模型设置每页 128 个 Token，快照间隔为 256 个 Token，并指定指标开关。快照需要模型支持且已启用前缀缓存。只需分层缓存时，省略 `--enable-metrics` 这一行。
 
 <details>
 <summary>设计依据与参考实现</summary>

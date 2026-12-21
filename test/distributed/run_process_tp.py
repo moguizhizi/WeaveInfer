@@ -90,6 +90,8 @@ def save_report(output, rows, metadata):
                 'heartbeat_interval_ms', 'stop_return_ms', 'restarts', 'fd_count_before', 'fd_count_after',
                 'workers_reaped', 'observed_error', 'median_ms', 'p95_ms', 'cv', 'tokens_per_second',
                 'speedup', 'prompt_length', 'output_tokens', 'concurrency', 'repeats', 'ttft_median_ms', 'itl_median_ms', 'queue_median_ms',
+                'ttft_p95_ms', 'ttft_p99_ms', 'itl_p95_ms', 'itl_p99_ms', 'goodput_requests_s',
+                'offload_bytes', 'reload_bytes', 'gpu_evictions', 'peak_used_bytes', 'd2h_gb_s', 'h2d_gb_s',
                 'reserved_kv_bytes', 'graph_workspace_bytes', 'effective_tops', 'baseline_median_ms',
                 'baseline_p95_ms', 'baseline_cv', 'baseline_tokens_per_second', 'elapsed_change_percent', 'comparison_eligible'):
         if any(key in row for row in rows):

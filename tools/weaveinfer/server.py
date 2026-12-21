@@ -311,6 +311,17 @@ def _weaveinfer_server(args, startup_progress):
     os.environ["WEAVEINFER_CUDA_SERVING_WARMUP"] = "1"
     from .util import make_normal_llm_model
     model = make_normal_llm_model(args, startup_progress = startup_progress)
+    if getattr(args, "enable_metrics", False):
+        metrics_start = time.monotonic()
+
+        @app.get("/metrics", response_class=fastapi.responses.PlainTextResponse)
+        def hierarchical_cache_metrics():
+            """导出当前实例累计计数和即时占用，分母为零时省略相应比率。"""
+            from .hicache import metrics_text
+            stats = model.hierarchical_cache_stats()
+            stats["uptime_seconds"] = time.monotonic() - metrics_start
+            return metrics_text(stats)
+
     apply_default_generation_config_overrides(model, args)
     model.set_verbose(True)
     if (args.model_name is None or args.model_name == ''):

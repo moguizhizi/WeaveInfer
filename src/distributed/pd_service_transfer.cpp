@@ -246,11 +246,14 @@ void BindServiceTransfer(Handlers &h) {
         O s = self(a), r = at(a, "record");
         ValidatePairManifest(r, at(a, "source"), "source");
         ValidatePairManifest(r, at(a, "target"), "target");
+        O source = at(a, "source"), target = at(a, "target");
+        if (num(get(target, "token_begin")) > num(get(source, "token_begin")))
+            source = cls("protocol", "suffix_manifest")(source, get(target, "token_begin"));
         py::set expected;
-        for (auto c : plan(at(a, "source"), at(a, "target")))
+        for (auto c : plan(source, target))
             expected.add(py::make_tuple(get(get(c, "source"), "rank"), get(get(c, "source"), "layer")));
         put(r, "expected_layers", expected);
-        get(s, "transfers").attr("register")(at(a, "source"), at(a, "target"), py::cpp_function([] {}));
+        get(s, "transfers").attr("register")(source, target, py::cpp_function([] {}));
         put(r, "started", true);
         s.attr("_publish")(r);
         return none();

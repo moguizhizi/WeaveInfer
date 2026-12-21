@@ -589,6 +589,43 @@ namespace weaveinfer {
         responseContextDict.RemoveHandle(handleId);
     }
 
+    std::unique_ptr<hicache::Reload> basellm::ReloadHostPrefix(ResponseContext *ctx,
+            size_t concurrentTokens, size_t reserve) {
+        if (!hostCache || !ctx->cacheRequest || ctx->currentTokens.empty()) return nullptr;
+        std::vector<PagedCacheManager*> layers;
+        for (int i = 0; i < block_cnt; ++i) {
+            for (bool key : {true, false}) {
+                for (auto &ref : GetPagedKVCacheManagers(i, key)) {
+                    auto *manager = ref.second;
+                    if (!manager || manager->hierarchy.lock() != hostCache) continue;
+                    if (manager->hierarchyIndex > size_t(block_cnt) * 1024) return nullptr;
+                    if (layers.size() <= manager->hierarchyIndex) layers.resize(manager->hierarchyIndex + 1);
+                    layers[manager->hierarchyIndex] = manager;
+                }
+            }
+        }
+        if (layers.empty() || std::find(layers.begin(), layers.end(), nullptr) != layers.end()) return nullptr;
+        std::unique_ptr<hicache::Reload> load(new hicache::Reload());
+        try {
+            int limit = load->Plan(hostCache, ctx->cacheRequest, layers, ctx->currentTokens, 0,
+                              int(ctx->currentTokens.size()) - 1, concurrentTokens);
+            if (limit <= 0) return nullptr;
+            int length = QueryPagedPrefixCacheExtra(ctx, limit);
+            if (length <= 0 || length > limit || length % layers[0]->pageLen) return nullptr;
+            load->Start(length, {}, reserve);
+            if (concurrentTokens) return load;
+            load->Publish();
+        } catch (const std::length_error &) {
+            // 本轮资源不足，解除临时引用后交给原调度器重新查找和准入。
+            hostCache->Count("reload_deferred");
+        } catch (const std::exception &error) {
+            // 未发布的目标仍由 load 持有，析构排空在途传输后再让请求走现有 GPU 路径。
+            fprintf(stderr, "HiCache prefix reload failed, recomputing: %s\n", error.what());
+            hostCache->Count("reload_aborted");
+        }
+        return nullptr;
+    }
+
     void ResponseContext::TryRecordPagedCache(basellm *model) {
         bool hasLinearAttentionCache = false;
         bool hasBoundedAttentionCache = false;
@@ -605,7 +642,7 @@ namespace weaveinfer {
         }
         bool recordedPrefixExtra =
             model != nullptr && model->TryRecordPagedPrefixCacheExtra(this);
-        if ((hasLinearAttentionCache || hasBoundedAttentionCache) &&
+        if ((hasBoundedAttentionCache || (hasLinearAttentionCache && !cacheRequest)) &&
             !recordedPrefixExtra) {
             return;
         }
@@ -661,6 +698,8 @@ namespace weaveinfer {
             reusablePrefixLen = 0;
         }
 
+        std::vector<Data*> hostLayers;
+        bool boundedLayer = false;
         std::function<void(Data&)> recordPagedCache = [&](Data &cache) {
             if (cache.multiDeviceData && !cache.multiDeviceDatas.empty()) {
                 bool recordedLocal = false;
@@ -676,13 +715,17 @@ namespace weaveinfer {
             }
             if (cache.pagedKVCacheData != nullptr && !cache.pageIndex.empty() &&
                 cache.pagedKVCacheData->type == PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE) {
-                RecordPagedCachePrefix(cache, this->allTokens);
+                if (!hasLinearAttentionCache || recordedPrefixExtra)
+                    RecordPagedCachePrefix(cache, this->allTokens);
+                // 窗口压缩会改变物理页与逻辑前缀的对应关系，窗口状态由模型快照恢复。
+                if (cacheRequest && !boundedLayer) hostLayers.push_back(&cache);
             }
         };
         for (int i = 0; i < (int)this->pastKeyValues.size(); i++) {
             auto &kvFirst = this->pastKeyValues[i].first;
             auto &kvSecond = this->pastKeyValues[i].second;
-            if (model != nullptr && model->GetKVCacheRetainedTokens(i) >= 0 &&
+            boundedLayer = model && model->GetKVCacheRetainedTokens(i) >= 0;
+            if (boundedLayer &&
                 (reusablePrefixLen <= 0 ||
                  pagedCacheTokenLen(kvFirst) < reusablePrefixLen ||
                  pagedCacheTokenLen(kvSecond) < reusablePrefixLen)) {
@@ -690,6 +733,15 @@ namespace weaveinfer {
             }
             recordPagedCache(kvFirst);
             recordPagedCache(kvSecond);
+        }
+        if (cacheRequest && model && !hostLayers.empty()) {
+            try {
+                hicache::SavePages(model->HostCache(), cacheRequest, hostLayers, allTokens, 0,
+                                   inputTokens, savedPages);
+            } catch (const std::exception &error) {
+                fprintf(stderr, "HiCache offload failed: %s\n", error.what());
+                model->HostCache()->Count("offload_aborted");
+            }
         }
     }
 
@@ -1352,6 +1404,8 @@ namespace weaveinfer {
                 ReleasePagedCachePages(kvSecond, true);
             }
             ctx->currentTokens = ctx->allTokens;
+            ctx->savedPages = 0;
+            if (hostCache && hostCache->config.metrics) hostCache->Count("preemptions");
             ctx->preTokens = 0;
             ctx->cacheLen = 0;
             ctx->intParams.clear();
@@ -1748,6 +1802,8 @@ namespace weaveinfer {
             for (auto &it : abortHandles) {
                 model->RemoveResponseContext(it);
             }
+            if (hostCache && hostCache->config.metrics)
+                hostCache->QueueDepth(currentActivate, orders.size() - currentActivate);
             sort(orders.begin(), orders.end(), [](const DecodeOrder &a, const DecodeOrder &b) {
                 if (a.sortKey != b.sortKey) {
                     return a.sortKey < b.sortKey;
@@ -1854,6 +1910,8 @@ namespace weaveinfer {
             int currentPrefillTokenLimit =
                 isActiveAddPrefill && !hasIdleBurstPrefill ?
                 activePrefillTokenLimit : batchedPrefillTokenLimit;
+            int snapshotBase = 0;
+            bool splitForSnapshot = false;
 
             for (int isPrompt = 1; isPrompt >= 0; isPrompt--) {
                 if (isPrompt == 1 && forceDecodeThisIteration) {
@@ -1919,6 +1977,7 @@ namespace weaveinfer {
                         if (ctx->cacheLen == 0 &&
                             ctx->intParams.find("paged_prefix_restore_disabled") ==
                                 ctx->intParams.end()) {
+                            if (ctx->cacheRequest) model->ReloadHostPrefix(ctx);
                             PagedCacheManager *probeManager = nullptr;
                             bool queryUnboundedLayersOnly = false;
                             for (int li = 0; li < model->block_cnt && probeManager == nullptr; li++) {
@@ -2235,9 +2294,14 @@ namespace weaveinfer {
                             }
                         }
 
-                        if (thisLen > prefillChunkSize) {
+                        const int chunkLimit = hicache::ChunkLimit(ctx->cacheLen, prefillChunkSize, snapshotIntervalTokens);
+                        if (thisLen > chunkLimit) {
                             if (seqLens.size() > 0) {
                                 continue;
+                            }
+                            if (snapshotIntervalTokens > 0) {
+                                snapshotBase = ctx->cacheLen;
+                                splitForSnapshot = true;
                             }
                         } else {
                             if (prefillTokenCount + thisLen > currentPrefillTokenLimit && seqLens.size() > 0) {
@@ -2253,6 +2317,11 @@ namespace weaveinfer {
                         // Decode阶段：不在这里限制分页，由后续驱逐逻辑统一处理
                     }
 
+                    if (hostCache && hostCache->config.metrics && !ctx->preTokens &&
+                        ctx->lastOutput == std::chrono::steady_clock::time_point{}) {
+                        hostCache->Count("queue_ns", std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - ctx->requestBegin).count());
+                    }
                     generationConfigs.push_back(ctx->generationConfig);
                     model->PrepareToolCallConstraint(ctx, generationConfigs.back());
                     bool ctxNeedRepeatPenalty = NeedRepeatPenalty(generationConfigs.back());
@@ -2326,7 +2395,7 @@ namespace weaveinfer {
                                                                &ctx->pastKeyValues[i].second));
                     }
 
-                    if (selectedMultimodal) {
+                    if (selectedMultimodal || splitForSnapshot) {
                         break;
                     }
                     if (seqLens.size() >= maxBatch || (totalPages > 0 && curBusyPages >= totalPages)) {
@@ -2484,11 +2553,37 @@ namespace weaveinfer {
                         isSingleMultimodal = !singleContext->multimodalInput.empty();
                     }
                 }
+                // 为当前批的全部层保留追加空间后，提前提交下一个候选的只读前缀。
+                // 单调度线程只提前一个请求，其余共享前缀在下次查询时直接复用已登记页。
+                std::unique_ptr<hicache::Reload> ahead;
+                int aheadHandle = -1;
+                std::weak_ptr<hicache::Request> aheadRequest;
+                size_t computeTokens = 0, reserved = 0;
+                if (hostCache && hostCache->config.enabled && !isSingleMultimodal) {
+                    for (int n : seqLens) {
+                        computeTokens += n;
+                        reserved += (size_t(n) + pageLen - 1) / pageLen + 1;
+                    }
+                    for (auto &item : orders) {
+                        auto *next = item.context;
+                        if (!next->cacheRequest || next->isEnding || next->isAbort || next->preTokens ||
+                            next->cacheLen || next->intParams.count("paged_prefix_restore_disabled") ||
+                            std::find(tokenContexts.begin(), tokenContexts.end(), next) != tokenContexts.end()) continue;
+                        ahead = model->ReloadHostPrefix(next, computeTokens, reserved);
+                        if (ahead) {
+                            aheadHandle = item.handle;
+                            aheadRequest = next->cacheRequest;
+                            break;
+                        }
+                    }
+                }
                 dictLocker.unlock();
                 const auto forwardLockBegin = responseCpuTrace ?
                     std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point();
                 forwardLocker.lock();
+                auto computeBegin = computeTokens ? std::chrono::steady_clock::now() :
+                    std::chrono::steady_clock::time_point{};
                 const auto forwardBegin = responseCpuTrace ?
                     std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point();
@@ -2513,7 +2608,7 @@ namespace weaveinfer {
                         tokensManager,
                         &logits
                     );
-                } else if (seqLens.size() == 1 && seqLens[0] > prefillChunkSize) {
+                } else if (seqLens.size() == 1 && (seqLens[0] > prefillChunkSize || splitForSnapshot)) {
                     int len = seqLens[0];
                     std::vector <std::pair <Data, Data> > *pastKeyValue1;
                     dictLocker.lock();
@@ -2521,7 +2616,8 @@ namespace weaveinfer {
                     dictLocker.unlock();
                     auto prefillStartTime = std::chrono::system_clock::now();
                     for (int st = 0; st < len; ) {
-                        int curLen = std::min(prefillChunkSize, len - st);
+                        const int limit = hicache::ChunkLimit(snapshotBase + st, prefillChunkSize, snapshotIntervalTokens);
+                        int curLen = std::min(limit, len - st);
                         auto chunkStartTime = std::chrono::system_clock::now();
                         Data curInput, curPositionIds;
                         Split(inputIds, 1, st, st + curLen, curInput);
@@ -2623,14 +2719,36 @@ namespace weaveinfer {
                     std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point();
 
+                if (computeTokens > seqLens.size()) hostCache->Observe(computeTokens,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - computeBegin).count());
                 forwardLocker.unlock();
                 dictLocker.lock();
+                if (ahead) {
+                    // 前向期间可能取消请求或复用句柄。仅原请求仍在等待时发布本次预取。
+                    auto &contexts = model->responseContextDict.dicts;
+                    auto it = contexts.find(aheadHandle);
+                    if (it != contexts.end() && !it->second->isAbort && !it->second->isEnding &&
+                        it->second->cacheRequest == aheadRequest.lock()) {
+                        try {
+                            ahead->Publish();
+                        } catch (const std::exception &error) {
+                            fprintf(stderr, "HiCache prefetch failed: %s\n", error.what());
+                            hostCache->Count("prefetch_aborted");
+                        }
+                    } else {
+                        hostCache->Count("prefetch_cancelled");
+                    }
+                    ahead.reset();
+                }
 
-                // Prefill完成后立即Record，使其他请求可以尽早命中Prefix Cache
+                // 采样结果尚未加入 allTokens，此时单 Token 请求的长度正好对应刚算完的 KV。
                 for (int i = 0; i < (int)handles.size(); i++) {
-                    if (seqLens[i] > 1) {
+                    if (seqLens[i] > 1 || snapshotIntervalTokens > 0 ||
+                        (hostCache && hostCache->config.enabled && hostCache->config.writeScope == "all")) {
                         auto &ctx = *model->responseContextDict.dicts[handles[i]];
-                        if ((int)ctx.allTokens.size() >= pageLen) {
+                        if ((int)ctx.allTokens.size() >= pageLen &&
+                            (seqLens[i] > 1 || ctx.allTokens.size() % (ctx.cacheRequest ? pageLen :
+                                (snapshotIntervalTokens > 0 ? snapshotIntervalTokens : pageLen)) == 0)) {
                             ctx.TryRecordPagedCache(model);
                         }
                     }
@@ -2673,6 +2791,15 @@ namespace weaveinfer {
                             ctx->currentTokens[0] = curRet;
                         } else {
                             ctx->currentTokens.assign(1, curRet);
+                        }
+                        if (hostCache && hostCache->config.metrics) {
+                            auto now = std::chrono::steady_clock::now();
+                            bool first = ctx->lastOutput == std::chrono::steady_clock::time_point{};
+                            auto elapsed = now - (first ? ctx->requestBegin : ctx->lastOutput);
+                            hostCache->Count(first ? "ttft_ns" : "itl_ns",
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+                            hostCache->Count(first ? "ttft_count" : "itl_count");
+                            ctx->lastOutput = now;
                         }
                         ctx->resultTokenQueue.push(curRet);
                         QueueGeneratedResultLogits(ctx, logits, i);
@@ -3227,6 +3354,12 @@ namespace weaveinfer {
         ResponseContext *context = responseContextDict.GetHandle(handleId);
         context->Init(this->block_cnt, this->dataType, this->kvCacheDataType);
         context->inputTokens = (int)inputTokens.size();
+        if (hostCache && hostCache->config.metrics) {
+            context->requestBegin = std::chrono::steady_clock::now();
+            hostCache->Count("requests");
+        }
+        if (hostCache && hostCache->config.enabled && multimodalInput.empty())
+            context->cacheRequest = hostCache->Begin();
         context->currentTokens = inputTokens;
         context->allTokens = inputTokens;
         context->generationConfig = generationConfig;

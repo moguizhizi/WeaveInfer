@@ -3,6 +3,7 @@
 #define WEAVEINFER_BASELLM_H
 
 #include "fastllm.h"
+#include "hicache_store.h"
 #include "baseblock.h"
 #include "template.h"
 
@@ -10,6 +11,7 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <chrono>
 
 #ifdef PY_API
 #include "Python.h"
@@ -30,7 +32,11 @@ namespace weaveinfer {
 
     class basellm;
 
+    /** 单请求的推理与缓存引用，抢占重排时保留本轮输入长度和请求身份。 */
     struct ResponseContext {
+        std::shared_ptr<hicache::Request> cacheRequest; // 实例内仅一个访问代号，移除请求时结算。
+        std::chrono::steady_clock::time_point requestBegin, lastOutput; // 仅开启指标时记录入队和上次输出时间。
+        size_t savedPages = 0; // 已检查写入资格的连续完整页数。
         bool isEnding = false; // 代表这个请求已经处理完成了，不需要再forward了，但生成的token可能还没有被fetch
         bool isAbort = false; // 代表这个请求被中断了，也就是说不会再有人来fetch它了，那么推理完之后就可以删除这个请求了
         
@@ -168,14 +174,36 @@ namespace weaveinfer {
         std::map<std::string, std::vector<Data*>> dataPtrVectorMap;
     };
 
-    /** 模型实例持有权重和生成配置，供各请求共享。特殊 Token 编号在模型加载时确定。 */
+    /**
+     * 模型实例持有权重、生成配置和启动时绑定的缓存配置，供各请求共享。
+     * 特殊 Token 编号在模型加载时确定。请求结束不销毁共享池。
+     */
     class basellm {
     public:
         basellm() {};
 
         virtual ~basellm();
 
+        /**
+         * 在权重加载完成且服务启动前接收本模型的分层缓存配置。
+         * @param config 已通过原生启动校验的配置，仅含本机可用量快照对应的预算。
+         */
+        virtual void ConfigureHierarchicalCache(const hicache::Config &config) {
+            hierarchicalCache = std::make_shared<hicache::Runtime>(config);
+            hostCache = std::make_shared<hicache::Cache>(*hierarchicalCache);
+        }
+
+        /** 获取该模型独立的副本目录。关闭且不采集时可为空。 */
+        const std::shared_ptr<hicache::Cache>& HostCache() const { return hostCache; }
+
     protected:
+        /** 在正式前缀查询之前补齐所有共用层的连续 CPU 命中。 */
+        std::unique_ptr<hicache::Reload> ReloadHostPrefix(ResponseContext *ctx,
+            size_t concurrentTokens = 0, size_t reserve = 0);
+        std::shared_ptr<hicache::Cache> hostCache; // 引用与预算隔离到模型生命周期。
+        std::shared_ptr<hicache::Runtime> hierarchicalCache; // 本实例独有，未配置时为空。
+        int snapshotIntervalTokens = 0; // 有真实状态快照的模型启用，零保留原分块与生成规则。
+
         // Stop the scheduler and release every request context.  The operation
         // is idempotent so a derived destructor can drop model-specific cache
         // managers only after no request Data object still references them.

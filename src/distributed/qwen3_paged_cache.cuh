@@ -244,6 +244,16 @@ public:
         return result;
     }
 
+    /** 返回按层 K/V 排列的非拥有视图，生命周期止于执行器清空页池。 */
+    std::vector<Data*> Views() {
+        std::vector<Data*> result;
+        for (auto &layer : layers) {
+            result.push_back(&layer->k);
+            result.push_back(&layer->v);
+        }
+        return result;
+    }
+
     /** 查询所有层K/V的共同完整前缀；至少留一个输入token重算输出。 */
     uint32_t Query(const std::vector<int> &ids, uint32_t position) {
         std::vector<Data*> caches;
@@ -278,7 +288,7 @@ public:
         }
     }
 
-    /** Prefill成功后仅记录完整Prompt页，Decode不向前缀索引登记生成内容。 */
+    /** 登记已经计算完成的整页，调用方决定是否扩展到 Decode。 */
     void Record(const std::vector<int> &ids, uint32_t position) {
         for (auto &layer : layers) {
             RecordPagedCachePrefix(layer->k, ids, position);

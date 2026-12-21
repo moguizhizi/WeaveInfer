@@ -286,6 +286,8 @@ def prepare_parallel_entry(args, *, allow_preview=False):
      * @param allow_preview 仅 CLI 允许返回预览；模型工厂不得把计划当模型返回。
      * @return 预览时返回分配字典；正常执行返回 None，模型工厂负责分配和启动。
      */"""
+    from .hicache import configuration
+    cache = configuration(args)
     validate_parallel_options(args)
     if type(getattr(args, 'batch_invariant', False)) is not bool:
         raise ValueError('batch_invariant must be boolean')
@@ -294,5 +296,8 @@ def prepare_parallel_entry(args, *, allow_preview=False):
     if getattr(args, 'parallel_plan', False):
         if not allow_preview:
             raise ValueError('--parallel-plan is a CLI preview; use build_parallel_plan for a programmatic plan')
-        return build_parallel_plan(args)
+        plan = build_parallel_plan(args)
+        if cache["enable_hierarchical_cache"] or cache["enable_metrics"] or "prefix_cache_snapshot_interval_tokens" in cache:
+            plan["hicache"] = cache
+        return plan
     return None

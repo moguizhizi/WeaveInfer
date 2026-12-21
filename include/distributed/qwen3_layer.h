@@ -5,10 +5,12 @@
 #include "distributed/process_allreduce.h"
 #include "distributed/qwen3_device_weights.h"
 #include <nccl.h>
+#include "hicache_store.h"
 
 namespace weaveinfer {
 namespace distributed {
 
+/** 进程 Rank 上的逐层执行器，独占页目录及当前请求的回载引用。 */
 class Qwen3LayerExecutor {
 public:
     /**
@@ -20,8 +22,11 @@ public:
      * @param cudaGraph true 时单 token Decode 使用严格 CUDA Graph；Prefill 保持 Eager。
      * @param prefixCache 是否保留跨请求Prompt前缀；TP 和 EP 复用 FT 完整页，EP 按副本独立查询。
      * @param batchInvariant 固定 SM70 专家 GEMM；加载时验证支持条件，失败不回退。
+     * @param cache 本进程的分层缓存配置，执行器不接管启动上下文。
      */
-    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false);
+    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false, const hicache::Runtime *cache = nullptr);
+    /** 返回本 Rank 的分层缓存统计，未开启指标时为空。 */
+    std::map<std::string, uint64_t> CacheStats() const;
     ~Qwen3LayerExecutor();
     Qwen3LayerExecutor(const Qwen3LayerExecutor&) = delete;
     Qwen3LayerExecutor &operator=(const Qwen3LayerExecutor&) = delete;

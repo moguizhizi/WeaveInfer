@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <fstream>
 #include <map>
 #include <poll.h>
 #include <stdexcept>
@@ -20,6 +22,7 @@
 #include "distributed/qwen3_device_weights.h"
 #include "distributed/qwen3_layer.h"
 #include "fastllm.h"
+#include "hicache.h"
 #include "distributed/process_allreduce.h"
 #endif
 
@@ -56,6 +59,7 @@ struct DeviceRuntime {
     cudaStream_t stream = nullptr;
     ncclComm_t comm = nullptr;
     std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce;
+    std::unique_ptr<weaveinfer::hicache::Runtime> hierarchicalCache; // 本 Rank 预算，生命周期覆盖执行器与权重。
     std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights;
     std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor;
 #endif
@@ -184,7 +188,7 @@ struct DeviceRuntime {
         Put64(result, weights->SourceBytesRead());
         if (moe || weights->Paging()) {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
-                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (batchInvariant) {
             Put32(result, 1);
@@ -351,7 +355,7 @@ struct DeviceRuntime {
         }
         if (offset != payload.size()) throw std::runtime_error("trailing joint MoE payload");
         if (!layerExecutor) layerExecutor = std::make_unique<Qwen3LayerExecutor>(
-            *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         auto logits = layerExecutor->StepMoe(local, graph);
         std::vector<uint8_t> result;
         Put32(result, logits.size());
@@ -386,7 +390,7 @@ struct DeviceRuntime {
             memcpy(&input[i], &bits, sizeof(bits));
         }
         if (!layerExecutor) {
-            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         auto output = layerExecutor->Forward(Get32(payload, 0), Get32(payload, 4), Get32(payload, 8),
             Get32(payload, 12), static_cast<weaveinfer::distributed::Qwen3LayerStage>(Get32(payload, 16)), input);
@@ -425,7 +429,7 @@ struct DeviceRuntime {
             ids.push_back(Get32(payload, offset));
         }
         if (!layerExecutor) {
-            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         auto logits = decode ? layerExecutor->Decode(Get32(payload, 0)) :
             begin ? layerExecutor->BeginRequest(ids, Get32(payload, 8), Get32(payload, 0)) :
@@ -454,7 +458,7 @@ struct DeviceRuntime {
             throw std::runtime_error("invalid PD target rank");
         if (command.targetRank >= 0 && command.targetRank != weights->Plan().rank) return EncodePDRegions({});
         if (!layerExecutor) layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
-            *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+            *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         return EncodePDRegions(layerExecutor->PDStorage(command));
 #else
         throw std::runtime_error("PD storage requires CUDA");
@@ -503,7 +507,7 @@ struct DeviceRuntime {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         if ((clearPrefix || preparePrefix) && prefixCache && weights && !layerExecutor) {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
-                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant);
+                *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (end && layerExecutor) {
             layerExecutor->EndRequest();
@@ -654,6 +658,11 @@ int main(int argc, char **argv) {
         }
         if (args.count("--page-size")) weaveinfer::SetPageLen(args.at("--page-size"));
         if (args.count("--tokens")) weaveinfer::SetMaxTokens(args.at("--tokens"));
+        if (const char *config = std::getenv("WEAVEINFER_WORKER_HICACHE")) {
+            phase = "hicache_config";
+            runtime.hierarchicalCache = std::make_unique<weaveinfer::hicache::Runtime>(
+                weaveinfer::hicache::ParseConfig(config, world));
+        }
 #endif
         phase = "device_bind";
         runtime.Bind(device);
@@ -839,6 +848,23 @@ int main(int argc, char **argv) {
                 (message.kind == Kind::PrefillQwen3 || message.kind == Kind::BeginQwen3Request || message.kind == Kind::DecodeQwen3) ?
                 std::chrono::milliseconds(Get32(message.payload, 4)) :
                 std::chrono::milliseconds(10000);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            // 每个 Rank 使用会话独占目录。原子替换避免服务读取部分计数。
+            if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.metrics &&
+                runtime.layerExecutor && (message.kind == Kind::EndQwen3Request ||
+                message.kind == Kind::ClearQwen3Prefix || message.kind == Kind::StepMoe ||
+                message.kind == Kind::PDStorage)) {
+                if (auto directory = std::getenv("WEAVEINFER_HICACHE_METRICS_DIR")) {
+                    std::string path = std::string(directory) + "/hicache-" + std::to_string(rank) + ".txt";
+                    std::ofstream file(path + ".tmp");
+                    for (const auto &metric : runtime.layerExecutor->CacheStats())
+                        file << metric.first << " " << metric.second << "\n";
+                    file.close();
+                    if (!file || std::rename((path + ".tmp").c_str(), path.c_str()) != 0)
+                        std::cerr << "cannot publish HiCache metrics for rank " << rank << std::endl;
+                }
+            }
+#endif
             phase = "reply";
             Send(kWorkerFd, {response, session, sequence, payload}, Clock::now() + responseTimeout);
         }

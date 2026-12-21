@@ -15,6 +15,7 @@ import threading
 import uuid
 
 from .qwen3_process_chat import prepare_request, validate_request
+from . import hicache
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
 
@@ -84,6 +85,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
     allowed.update(OPTIONS)
+    allowed.update(hicache.OPTIONS)
     if offload:
         allowed.add('threads')
     if offload.get('mode') == 'paged':
@@ -150,16 +152,20 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
 
 
 class ProcessTPModel:
-    """模型工厂的进程后端：常驻权重、串行请求、可选分页前缀；提供显式清理与上下文管理。"""
+    """进程推理会话。独立启动时采样本机容量，普通 DP 副本使用父进程传入的共享读数。
+
+    各 worker 持有自己的权重和缓存分片，模型对象负责启动、关闭及异常清理。
+    """
 
     tp_backend = 'process'
     backend = BACKEND
 
-    def __init__(self, args, *, _device_ids=None, _environment=None, _defer_startup=False):
+    def __init__(self, args, *, _device_ids=None, _environment=None, _defer_startup=False, _cache_config=None):
         from .util import load_model_args
         from .parallel_config import is_attention_ep
 
         load_model_args(args)
+        self.enable_metrics = getattr(args, "enable_metrics", False)
         validate_options(args)
         moe = self.backend == 'qwen_moe_attention_dp_ep'
         if is_attention_ep(args) != moe:
@@ -209,12 +215,15 @@ class ProcessTPModel:
         else:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment
+        cache_config = _cache_config if _defer_startup else hicache.startup_config(args, len(self.devices.split(",")))
+        environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
         self.session = session_class(binary, worker, self.model_path, self.devices,
                                           self.output / 'session', timeout=getattr(args, 'tp_timeout', 180),
                                           cuda_graph=getattr(args, 'cuda_graph', False),
-                                          prefix_cache=getattr(args, 'prefix_cache', '') == 'true',
+                                          prefix_cache=(getattr(args, 'prefix_cache', '') == 'true' or
+                                                        getattr(args, 'enable_hierarchical_cache', False)),
                                           request_log=getattr(args, 'tp_request_log', 'on') == 'on',
-                                          environment=worker_environment(args, _environment), **session_options)
+                                          environment=environment, **session_options)
         # 普通 DP 先登记副本的资源所有权，再显式启动和等待；单副本仍同步加载。
         if not _defer_startup:
             self.session.__enter__()
@@ -319,6 +328,18 @@ class ProcessTPModel:
                 # 不能将取消时的协议/回收失败吞掉；正常协作取消允许复用模型。
                 if errors and not isinstance(errors[0], GenerationCancelled) and self.state != 'ready':
                     raise errors[0]
+
+    def hierarchical_cache_stats(self):
+        """汇总各分片的物理字节。逻辑 Token 在 TP 内只统计一次，各 Attention 副本独立统计。"""
+        values = {}
+        for path in (self.output / 'session').glob('hicache-*.txt'):
+            for line in path.read_text().splitlines():
+                key, number = line.split()
+                if ((key.endswith('_tokens') or key.startswith('decisions_')) and
+                        not hasattr(self.session, '_transport') and path.stem != 'hicache-0'):
+                    continue
+                values[key] = values.get(key, 0) + int(number)
+        return values
 
     def clear_prefix_cache(self):
         """清空跨请求前缀快照；等待当前生成完成，不卸载权重。"""

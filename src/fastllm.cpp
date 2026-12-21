@@ -5,6 +5,7 @@
 #include "utils.h"
 
 #include "fastllm.h"
+#include "hicache_store.h"
 #ifdef WEAVEINFER_CUDA_WEIGHT_OFFLOAD
 #include "weight_offload.h"
 #endif
@@ -5895,9 +5896,19 @@ namespace weaveinfer {
         return int(count * pageLen);
     }
 
+    void PagedCacheManager::RetireTransfer(int page) {
+        auto it = transfers.find(page);
+        if (it == transfers.end()) return;
+        it->second->Retire();
+        transfers.erase(it);
+    }
+
     /** 清除全部索引节点；活动页面仍由请求持有，后续释放时才回到空闲池。 */
     void PagedCacheManager::ClearPrefix() {
         std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (auto cache = hierarchy.lock()) cache->Clear();
+        hierarchy.reset();
+        transfers.clear();
         const auto oldEvictions = evictedPages;
         if (trieRoot) EvictTrieSubtree(trieRoot);
         for (auto &root : positionRoots) EvictTrieSubtree(root.second);
@@ -5911,7 +5922,12 @@ namespace weaveinfer {
 
     /** 销毁索引节点；GPU存储由Data析构释放。 */
     PagedCacheManager::~PagedCacheManager() {
-        ClearPrefix();
+        try { ClearPrefix(); }
+        catch (...) {
+            // 强制排空失败批次后再销毁页池，析构不能传播设备异常。
+            hierarchy.reset();
+            ClearPrefix();
+        }
     }
 
     /** 导出有效索引的叶路径；页面被覆盖或上级前缀失效时不导出。 */
@@ -5941,6 +5957,9 @@ namespace weaveinfer {
 
     void PagedCacheManager::SetMaxPages(int maxPages) {
         std::lock_guard<std::mutex> guard(this->pageIndexLocker);
+        if (auto cache = hierarchy.lock()) cache->Clear();
+        hierarchy.reset();
+        transfers.clear();
         this->maxPages = maxPages;
         this->freePages.clear();
         this->triePages.clear();
@@ -6020,6 +6039,7 @@ namespace weaveinfer {
         if (!this->freePages.empty()) {
             int pageIndex = this->freePages.back();
             if (pick) {
+                if (!transfers.empty()) RetireTransfer(pageIndex);
                 this->freePages.pop_back();
                 this->freePagesSet.erase(pageIndex);
                 this->pageRefCount[pageIndex] = 1;
@@ -6050,6 +6070,7 @@ namespace weaveinfer {
         const int pageIndex = this->triePages[selected];
         if (!pick) return pageIndex;
 
+        if (!transfers.empty()) RetireTransfer(pageIndex);
         this->triePages[selected] = this->triePages.back();
         this->triePages.pop_back();
         this->triePagesSet.erase(pageIndex);

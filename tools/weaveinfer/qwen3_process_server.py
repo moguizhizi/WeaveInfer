@@ -154,6 +154,9 @@ class ChatService:
         self._condition = threading.Condition()
         self._queue, self._jobs = deque(), {}
         self._active = {}
+        # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
+        self._metrics = {} if getattr(session, "enable_metrics", False) else None
+        self._created = time.monotonic() if self._metrics is not None else None
         self._tokenizer_lock = threading.Lock()
         self._stopping = False
         self.failure = None
@@ -295,7 +298,25 @@ class ChatService:
                                 args=(job.id, 504, "request deadline exceeded"), kwargs=dict(expected_job=job))
         decoder = IncrementalTextDecoder(self.tokenizer) if payload.get("stream") else None
 
+        submitted = job.deadline - self.request_timeout
+        last_token = None
+        if self._metrics is not None:
+            with self._condition:
+                self._metrics["requests"] = self._metrics.get("requests", 0) + 1
+                self._metrics["queue_ns"] = self._metrics.get("queue_ns", 0) + int((time.monotonic() - submitted) * 1e9)
+
         def on_token(token):
+            nonlocal last_token
+            if self._metrics is not None:
+                now = time.monotonic()
+                key = "ttft" if last_token is None else "itl"
+                elapsed = now - (submitted if last_token is None else last_token)
+                with self._condition:
+                    for suffix, delta in (("_ns", int(elapsed * 1e9)), ("_count", 1)):
+                        self._metrics[key + suffix] = self._metrics.get(key + suffix, 0) + delta
+                last_token = now
+            if decoder is None:
+                return
             with self._tokenizer_lock:
                 text = decoder.push(token)
             self._emit(job, text)
@@ -305,10 +326,10 @@ class ChatService:
         try:
             if job.reservation is not None:
                 report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
-                    on_token=on_token if decoder else None)
+                    on_token=on_token if decoder or self._metrics is not None else None)
             else:
                 report = self.session.generate(request, cancel_event=job.cancel,
-                    on_token=on_token if decoder else None)
+                    on_token=on_token if decoder or self._metrics is not None else None)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
         except (GenerationRejected, GenerationObserverError) as error:
@@ -526,6 +547,19 @@ class ChatHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         service = self.server.service
+        if self.command == "GET" and self.path == "/metrics" and service._metrics is not None:
+            from .hicache import metrics_text
+            stats = service.session.hierarchical_cache_stats()
+            with service._condition:
+                stats.update(service._metrics, active_requests=len(service._active),
+                             queued_requests=len(service._queue), uptime_seconds=time.monotonic()-service._created)
+            data = metrics_text(stats).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.command == "GET" and self.path == "/health":
             body = service.health()
             return self._reply(200 if body["status"] == "ready" else 503, body)

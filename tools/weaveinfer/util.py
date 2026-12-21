@@ -318,6 +318,8 @@ def apply_page_size_default(args):
 
 def apply_prefix_cache_env(args):
     prefix_cache = getattr(args, "prefix_cache", "")
+    if not prefix_cache and getattr(args, "enable_hierarchical_cache", False):
+        prefix_cache = "true"
     if (prefix_cache != ""):
         os.environ["WEAVEINFER_PREFIX_CACHE"] = str(prefix_cache)
 
@@ -473,6 +475,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description = des, add_help = add_help)
     from .weight_offload import add_arguments
     add_arguments(parser)
+    from . import hicache
+    hicache.add_arguments(parser)
     parser.add_argument('model', nargs='?', help = '模型路径，weaveinfer模型文件或HF模型文件夹或配置文件')
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，weaveinfer模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
@@ -539,9 +543,6 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--page_size", type = int, default = -1, help = "设置paged cache每页的大小（token数），默认multicuda为16，其它设备使用后端默认值")
     parser.add_argument("--prefix_cache", "--prefix-cache", dest = "prefix_cache", type = str, default = "",
                         help = "是否启用前缀缓存（true/false）；进程 TP 和 Attention DP/EP 复用完整 Prompt 页，线程后端对应 WEAVEINFER_PREFIX_CACHE")
-    parser.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
-                        dest = "prefix_cache_snapshot_interval_pages", type = int, default = -1,
-                        help = "前缀缓存快照间隔页数，对应 WEAVEINFER_PREFIX_CACHE_SNAPSHOT_INTERVAL_PAGES")
     parser.add_argument("--prefix_cache_snapshot_max_per_request", "--prefix-cache-snapshot-max-per-request",
                         dest = "prefix_cache_snapshot_max_per_request", type = int, default = -1,
                         help = "单请求最多保留的前缀缓存快照数，对应 WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST")
@@ -633,7 +634,14 @@ def load_model_args(args):
                 if set(args_config) & {'command', 'version'}:
                     raise ValueError('model options cannot override the CLI command or version flag')
                 from .weight_offload import OPTIONS
-                for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in OPTIONS)):
+                from . import hicache
+                for alias in ("enable-hicache", "enable_hicache"):
+                    if alias in args_config:
+                        if "enable_hierarchical_cache" in args_config:
+                            raise ValueError("duplicate hierarchical cache switch")
+                        args_config["enable_hierarchical_cache"] = args_config.pop(alias)
+                aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages")
+                for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
                         if canonical in args_config:
@@ -1129,6 +1137,14 @@ def make_normal_llm_model(args, startup_progress = None):
                             moe_dtype = args.moe_dtype, graph = graph, tokenizer_type = "auto", lora = args.lora,
                             dtype_config = args.dtype_config, ori_model_path = args.ori, chat_template = args.chat_template, tool_call_parser = args.tool_call_parser)
         llm.report_model_load_progress("weights_finalize", 0, 1)
+        from . import hicache
+        try:
+            cache_config = hicache.startup_config(args)
+            if cache_config is not None:
+                model.configure_hierarchical_cache(cache_config)
+        except Exception:
+            model.release_memory()
+            raise
         if (args.enable_thinking.lower() in ["", "false", "0", "off"]):
             model.enable_thinking = False
         model.set_atype(args.atype)

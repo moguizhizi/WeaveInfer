@@ -2,14 +2,13 @@
 """在真实 GPU 页池上交叉验证三种写入策略与三种搬运方式。"""
 
 import argparse
-import json
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import traceback
 
-from run_process_tp import capture, save_report
+from run_process_tp import capture, parse_report, save_report
 
 
 def main():
@@ -41,7 +40,7 @@ def main():
             (out / f"{name}.stderr").write_text(proc.stderr)
             row["exit_code"] = proc.returncode
             if proc.stdout.strip():
-                evidence = json.loads(proc.stdout.splitlines()[-1])
+                evidence = parse_report(proc.stdout)
                 meta.update(gpu=evidence["gpu"], cuda=evidence["cuda"])
                 for key in ("max_abs_error", "mean_abs_error", "failed_elements", "verified_bytes"):
                     row[key] = evidence[key]

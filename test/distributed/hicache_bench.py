@@ -1,7 +1,6 @@
 """统一运行已构建的分层缓存检查程序。每个独立入口限制为一组不超过 50 个用例。"""
 
 import argparse
-import json
 import math
 from pathlib import Path
 import random
@@ -11,7 +10,7 @@ import subprocess
 import sys
 import traceback
 
-from run_process_tp import capture, save_report
+from run_process_tp import capture, parse_report, save_report
 
 
 def traces(load):
@@ -98,7 +97,7 @@ def run(cases, label):
             (output / f"{name}.stderr").write_text(proc.stderr)
             row["exit_code"] = proc.returncode
             proc.check_returncode()
-            data = json.loads(proc.stdout.splitlines()[-1])
+            data = parse_report(proc.stdout)
             meta.update(gpu=data["gpu"], cuda=data["cuda"])
             row["raw"] = data
             if trace is None:

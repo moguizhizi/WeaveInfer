@@ -4,6 +4,10 @@
 
 ## 已有对比
 
+- [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
+  - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
+  - TP1 Eager 连续回放时，最长回载为 51.919 tok/s，动态回载为 33.169 tok/s。动态策略在正式测量中遇到 35 次 CPU 命中，全部选择重算。
+
 - [Attention DP/EP：旧路径与批次不变模式](attention_dp_ep_batch_invariant.md)
   - 模型：Qwen1.5-MoE-A2.7B-Chat，FP16。
   - 硬件与并行：4 × V100-SXM2-32GB，Attention DP=4 / EP=4。
@@ -31,4 +35,4 @@
 
 尚未取得的字段标明“未提供”，区分用户粘贴的结果、配置推断与原始日志证据。需要分析性能变化来源时，再补充首 Token 延迟、逐 Token 延迟、显存占用及 Prefill/Decode 分段耗时。
 
-原始测试日志与诊断证据仍保存在 `test/distributed/results/`；本目录保存可持续维护的对比汇总。按用户本次要求，移除刚生成的 Excel，本次汇总保留 Markdown、JSON 和 CSV。
+KV 分层缓存主题固定维护一份 Markdown 汇总和一份 XLSX 工作簿。每次运行的原始报告、日志与诊断证据保存在测试端的 `test/distributed/results/`。Attention DP/EP 的历史汇总保留 Markdown、JSON 和 CSV。

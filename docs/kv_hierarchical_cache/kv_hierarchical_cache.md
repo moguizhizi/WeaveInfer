@@ -66,7 +66,26 @@
 
 ### 2.1 整体流程图
 
-启用分层缓存后，服务先按[本机预算](#capacity)初始化 CPU 缓存。下图从一次推理产生缓存对象开始。混合模型按实际层类型走相应分支，各页和快照独立判断，无需等待其他分支。
+启用分层缓存后，服务先按[本机预算](#capacity)初始化 CPU 缓存。混合模型按实际层类型走相应分支，各页和快照独立判断，无需等待其他分支。
+
+#### 卸载流程（简化版）
+
+卸载范围决定哪些对象可以备份，写入策略决定何时入队。框架自动去重，避免重复备份同一对象。
+
+```mermaid
+flowchart TD
+    Compute["GPU 推理<br/>Prefill / Decode"]
+    Compute --> Page["Full / SWA Attention<br/>完整 KV Page"]
+    Compute --> Snapshot["Linear Attention<br/>状态快照"]
+    Page --> Check["卸载条件判断<br/>卸载范围、写入策略、去重"]
+    Snapshot --> Check
+    Check -->|满足条件| Queue["统一卸载队列<br/>优先级调度、自动合批"]
+    Queue --> Space["CPU 缓存空间分配<br/>空间不足时 LRU / ARC 淘汰"]
+    Space --> Transfer["异步数据搬运<br/>DMA / Kernel"]
+    Transfer --> Cache["CPU KV Cache<br/>传输成功后副本生效"]
+```
+
+#### 卸载流程（详细版）
 
 ```mermaid
 flowchart TD

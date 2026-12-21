@@ -1106,6 +1106,8 @@ def try_load_hf_tokenizer(path):
     return ret
 
 class model:
+    """持有原生模型句柄的 Python 入口。缓存配置绑定到该模型，内存由原生模型管理。"""
+
     def __init__ (self, path : str,
                   id : int = -99999,
                   dtype : str = "float16",
@@ -2737,6 +2739,25 @@ class model:
     def disable_adapter(self):
         weaveinfer_lib.disable_adapter(self.model)
     
+    def hierarchical_cache_stats(self):
+        """返回该模型的原生计数器，整数字节数经字符串传递以保留精度。"""
+        function = weaveinfer_lib.hierarchical_cache_stats
+        function.argtypes = [ctypes.c_int]
+        function.restype = ctypes.c_char_p
+        value = function(self.model)
+        if not value:
+            raise RuntimeError("cannot query HiCache metrics")
+        return {name: int(number) for name, number in json.loads(value).items()}
+
+    def configure_hierarchical_cache(self, config):
+        """在预热前将本实例的配置交给原生模型，错误由调用者负责清理模型后上报。"""
+        function = weaveinfer_lib.configure_hierarchical_cache
+        function.argtypes = [ctypes.c_int, ctypes.c_char_p]
+        function.restype = ctypes.c_char_p
+        error = function(self.model, json.dumps(config, allow_nan=False).encode())
+        if error:
+            raise ValueError(error.decode("utf-8", errors="replace"))
+
     def configure_weight_offload(self, config, device):
         function = weaveinfer_lib.configure_cpu_weight_offload
         function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]

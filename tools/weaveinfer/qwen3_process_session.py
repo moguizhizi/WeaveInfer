@@ -53,6 +53,11 @@ class Qwen3ProcessSession:
         self.devices = device_ids
         self.environment = dict(environment) if environment is not None else None
         self.output = Path(output).resolve()
+        if self.environment is not None:
+            from .hicache import WORKER_CONFIG
+            self.environment.pop("WEAVEINFER_HICACHE_METRICS_DIR", None)
+            if json.loads(self.environment.get(WORKER_CONFIG, "{}")).get("enable_metrics"):
+                self.environment["WEAVEINFER_HICACHE_METRICS_DIR"] = str(self.output)
         if type(request_log) is not bool:
             raise ValueError('request_log must be boolean')
         self.request_log = request_log

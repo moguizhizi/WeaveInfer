@@ -226,6 +226,47 @@ extern "C" {
 
     static ModelManager models;
 
+    /**
+     * 将服务启动参数绑定到单个模型，不改变其他模型的预算和快照间隔。
+     * @param modelId 当前进程内的模型句柄。
+     * @param config UTF-8 JSON 启动快照。
+     * @return 成功返回空指针。失败时返回线程内保存至下次调用的错误文本。
+     */
+    DLL_EXPORT const char *configure_hierarchical_cache(int modelId, const char *config) {
+        static thread_local std::string error;
+        try {
+            auto model = models.GetModel(modelId);
+            if (!model || !config) {
+                return "invalid HiCache model or configuration";
+            }
+            model->ConfigureHierarchicalCache(weaveinfer::hicache::ParseConfig(config));
+            return nullptr;
+        } catch (const std::exception &exception) {
+            error = exception.what();
+            return error.c_str();
+        }
+    }
+
+    /**
+     * 获取线程后端单实例指标的只读快照，不触发等待或额外的数据搬运。
+     * @param modelId 已初始化模型的进程内句柄。
+     * @return 同一线程的下次查询前有效的 JSON 文本，失败时返回空指针。
+     */
+    DLL_EXPORT const char *hierarchical_cache_stats(int modelId) {
+        static thread_local std::string result;
+        try {
+            auto model = models.GetModel(modelId);
+            if (!model || !model->HostCache()) return "{}";
+            json11::Json::object values;
+            for (const auto &entry : model->HostCache()->Stats())
+                values[entry.first] = std::to_string(entry.second);
+            result = json11::Json(values).dump();
+            return result.c_str();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
     DLL_EXPORT char *string_to_chars(const std::string &s) {
         char *svalue = new char[s.size() + 1];
         memcpy(svalue, s.data(), s.size());

@@ -10,6 +10,7 @@
 #include <cublas_v2.h>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdlib>
 #include <stdexcept>
 #include <sys/socket.h>
@@ -232,6 +233,13 @@ struct Qwen3LayerExecutor::Impl {
     Qwen3RequestInfo request;
     Qwen3GraphInfo graphInfo;
     Qwen3PrefixInfo prefixInfo;
+    std::shared_ptr<hicache::Cache> host; // 单 Rank 目录，跨请求保留。
+    std::shared_ptr<hicache::Request> access; // 仅在本地活跃请求内有效。
+    std::unique_ptr<hicache::Reload> reload; // 所有分量就绪且发布后解除临时引用。
+    std::vector<int> history; // 含已计算的 Prompt 与已实际写入的 Decode Token。
+    size_t promptSize = 0; // 本轮 Prompt 边界。
+    size_t recorded = 0; // 已检查卸载资格的完整页数。
+    std::chrono::steady_clock::time_point prefillBegin; // 仅用于标定 Prefill 耗时。
     std::vector<void*> graphBuffers;
     size_t graphAllocated = 0;
     cudaGraph_t graph = nullptr;
@@ -328,13 +336,11 @@ struct Qwen3LayerExecutor::Impl {
     Workspace graphWorkspace;
 
     /**
-     * 按相同 RoPE 起点查询全部层的完整公共页。只有分片执行同一请求的 TP 才能协商长度。
-     * @param tokens 完整 Prompt，含必须重算的末 Token。
-     * @param position Prompt 的 RoPE 起点。
+     * 仅对协作执行同一请求的 TP 分片协商本轮共同恢复长度。
+     * @param local 本 Rank 在相同 RoPE 起点可复用的连续完整前缀 Token 数。
      * @return 可复用的 Token 数，Attention DP 不在不同请求之间发起集合通信。
      */
-    uint32_t PrefixLength(const std::vector<int> &tokens, uint32_t position) {
-        const uint32_t local = paged->Query(tokens, position);
+    uint32_t PrefixLength(uint32_t local) {
         if (weights.Plan().model == ShardModel::Qwen2Moe) return local;
 
         uint32_t reused = 0;
@@ -357,13 +363,38 @@ struct Qwen3LayerExecutor::Impl {
     uint32_t RestorePrefix(const std::vector<uint32_t> &ids, uint32_t position, bool prepared = false) {
         if (!prefixInfo.enabled) return 0;
         std::vector<int> tokens(ids.begin(), ids.end());
-        uint32_t reused = PrefixLength(tokens, position);
+        const uint32_t gpu = paged->Query(tokens, position);
+        uint32_t local = gpu;
+        auto views = paged->Views();
+        if (host && host->config.enabled) {
+            access = host->Begin();
+            history = tokens;
+            promptSize = tokens.size();
+            recorded = 0;
+            reload.reset(new hicache::Reload());
+            std::vector<PagedCacheManager*> managers;
+            for (auto *view : views) managers.push_back(view->pagedKVCacheData);
+            auto length = reload->Plan(host, access, managers, tokens, position, int(tokens.size())-1);
+            local = std::max(local, uint32_t(length));
+        }
+        // TP 在分配页前协商最短可恢复位置，Attention DP 的请求彼此独立。
+        uint32_t reused = PrefixLength(local);
         if (prepared) {
-            paged->RestorePrepared(tokens, position, reused);
+            paged->RestorePrepared(tokens, position, std::min(gpu, reused));
             Synchronize();
+            if (reused > gpu) {
+                reload->Start(reused, views);
+                reload->Publish();
+            }
+            reload.reset();
+        } else if (reused > gpu) {
+            reload->Start(reused);
+            reload->Bind(views);
         } else {
+            reload.reset();
             paged->Restore(tokens, position, reused);
         }
+        if (access) prefillBegin = std::chrono::steady_clock::now();
 
         ++prefixInfo.lookups;
         prefixInfo.hits += reused != 0;
@@ -373,9 +404,30 @@ struct Qwen3LayerExecutor::Impl {
         return reused;
     }
 
-    /** Prefill 成功后登记完整 Prompt 页，Decode 不扩展目录。 */
+    /** Prefill 完成后发布公共前缀，登记本 Rank 完整可搬运页。 */
     void SavePrefix(const std::vector<uint32_t> &ids, uint32_t position) {
-        if (prefixInfo.enabled) paged->Record(std::vector<int>(ids.begin(), ids.end()), position);
+        if (!prefixInfo.enabled) return;
+        if (reload) {
+            reload->Publish();
+            reload.reset();
+        }
+        if (!access) {
+            paged->Record(std::vector<int>(ids.begin(), ids.end()), position);
+            return;
+        }
+        host->Observe(prefixInfo.lastComputedTokens, std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now()-prefillBegin).count());
+        paged->Record(history, position);
+        hicache::SavePages(host, access, paged->Views(), history, position, promptSize, recorded);
+    }
+
+    /** 只追加本次已经过模型计算的输入，预测但尚未写入 KV 的 Token 留到下一步。 */
+    void RecordDecode(uint32_t id) {
+        if (!access || history.size()+1 != request.tokens) return;
+        history.push_back(id);
+        if (history.size() % paged->PageLen()) return;
+        paged->Record(history, request.positionBegin);
+        hicache::SavePages(host, access, paged->Views(), history, request.positionBegin, promptSize, recorded);
     }
 
     /** 在分配和算子执行前检查单层与完整 prefill 共用的布局约束。 */
@@ -733,6 +785,10 @@ struct Qwen3LayerExecutor::Impl {
                 Norm<<<t*kh,256,0,r.stream>>>(qkv, r.Weight(prefix + "self_attn.k_norm.weight", {uint64_t(d)}), qkv, d, qkvWidth, kh, qw, p.rmsNormEps);
             }
             Rope<<<t*(qh+kh),256,0,r.stream>>>(qkv, qh, kh, d, qkvWidth, positionBegin, p.ropeTheta, decodeMeta);
+            if (reload && cached) {
+                reload->Wait(2 * layer);
+                reload->Wait(2 * layer + 1);
+            }
             paged->Run(layer, t, qkv, context, cached, decodeMeta != nullptr);
             if (decodeMeta && p.model == ShardModel::Qwen2Moe)
                 MaskIdleAttention<<<(qw+255)/256,256,0,r.stream>>>(context, qw, decodeMeta);
@@ -902,7 +958,7 @@ struct Qwen3LayerExecutor::Impl {
     }
 };
 
-Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph, bool prefixCache, bool batchInvariant)
+Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph, bool prefixCache, bool batchInvariant, const hicache::Runtime *cache)
     : impl(new Impl{weights, stream, comm, allReduce}) {
     if (!stream || !comm) {
         throw std::runtime_error("Qwen3 layer requires initialized stream/NCCL");
@@ -926,6 +982,7 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
     }
     impl->graphInfo.enabled = cudaGraph;
     impl->prefixInfo.enabled = prefixCache;
+    if (cache) impl->host = std::make_shared<hicache::Cache>(*cache);
     if (stream != cudaStreamPerThread) throw std::runtime_error("FT paged KV requires the worker thread default CUDA stream");
     const auto &p = weights.Plan();
     impl->paged.reset(new detail::ProcessPagedKV(p.layerCount, p.queryHeadCount, p.kvHeadCount,
@@ -1175,8 +1232,13 @@ std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId) {
     if (tokenId >= impl->weights.Plan().vocabSize) {
         throw std::runtime_error("Qwen3 prefill token ID outside vocabulary");
     }
-    if (impl->graphInfo.enabled) return DecodeGraph(tokenId);
+    if (impl->graphInfo.enabled) {
+        auto result = DecodeGraph(tokenId);
+        impl->RecordDecode(tokenId);
+        return result;
+    }
     auto result = RunTokens({tokenId}, request.positionBegin + request.tokens, true);
+    impl->RecordDecode(tokenId);
     ++impl->graphInfo.eagerDecodes;
     return result;
 }
@@ -1383,13 +1445,21 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
         r.pdReceiveKey = 0;
     }
     if (begin || prepared) r.SavePrefix(step.tokenIds, r.request.positionBegin);
+    if (decode) r.RecordDecode(step.tokenIds.front());
     return result;
+}
+
+std::map<std::string, uint64_t> Qwen3LayerExecutor::CacheStats() const {
+    return impl->host ? impl->host->Stats() : std::map<std::string, uint64_t>{};
 }
 
 void Qwen3LayerExecutor::EndRequest() {
     auto &r = *impl;
     r.Synchronize();
     if (r.weights.Plan().model != ShardModel::Qwen2Moe) r.ReleaseGraph();
+    r.reload.reset();
+    r.access.reset();
+    r.history.clear();
     if (r.paged) r.paged->End();
     r.request = {};
     r.pdReceiveKey = 0;
@@ -1430,6 +1500,13 @@ std::vector<PDRegion> Qwen3LayerExecutor::PDStorage(const PDCommand &command) {
                 throw std::runtime_error("PD commit identity/range mismatch");
             r.paged->CommitReceive(command.tokens);
             r.request.tokens = command.tokens;
+            if (r.access && r.history.size() >= command.tokens) {
+                // D 端将重新计算末 Token。只登记已经提交的前缀，避免下一步重复追加。
+                r.history.resize(command.tokens);
+                r.paged->Record(r.history, r.request.positionBegin);
+                hicache::SavePages(r.host, r.access, r.paged->Views(), r.history, r.request.positionBegin,
+                                   r.promptSize, r.recorded);
+            }
             r.pdReceiveKey = 0;
             return {};
         case PDAction::Release:

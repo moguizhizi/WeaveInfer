@@ -307,9 +307,16 @@ void BindService(Handlers &h) {
                 for (auto region : get(manifest, "regions"))
                     layers.add(py::make_tuple(get(region, "rank"), get(region, "layer")));
                 put(r, "ready_layers", layers);
-            } else
+            } else {
                 manifest = replica.attr("prepare")(id, tokens, output, "deadline"_a = until,
                                                    "cancelled"_a = get(r, "cancelled"));
+                // D 先在已导出的独占目标中恢复。保留原始导出与租约，仅公布待传输的后缀。
+                if (py::hasattr(replica, "hierarchical_cache") && flag(replica, "hierarchical_cache")) {
+                    O reused = replica.attr("restore_local")(id, tokens);
+                    put(r, "local_reused", reused);
+                    if (num(reused) > 0) manifest = cls("protocol", "suffix_manifest")(manifest, reused);
+                }
+            }
             {
                 Lock lock(get(s, "lock"));
                 put(r, "manifest", manifest);

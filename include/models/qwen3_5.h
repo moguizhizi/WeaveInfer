@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace weaveinfer {
+    /** Qwen3.5 推理模型。根据实际层类型配置前缀恢复边界，按请求保存线性层和卷积状态。 */
     class Qwen3_5Model: public basellm {
     public:
     Qwen3_5Model (); // 构造函数
@@ -97,6 +98,9 @@ namespace weaveinfer {
         virtual bool CanUseGPUForward() const override;
 
         virtual void OnAutoWarmupFinished() override;
+
+        /** 在真实层类型与实际页长确定后校验混合模型的恢复边界。 */
+        void ConfigureHierarchicalCache(const hicache::Config &config) override;
 
         virtual PagedCacheManager* GetPagedKVCacheManager(int layerIndex, bool isKey) const override;
         virtual std::vector<std::pair<int, PagedCacheManager*> > GetPagedKVCacheManagers(int layerIndex, bool isKey) const override;

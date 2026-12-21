@@ -3603,6 +3603,7 @@ namespace weaveinfer {
             Qwen35LinearPrefixSnapshotCache second;
         };
 
+        /** 各线性层的独立前缀状态。L1 淘汰时只将形状、设备和分片说明随 L2 槽位保留。 */
         struct Qwen35LinearPrefixSnapshot {
             int cachedLen = 0;
             int requestId = 0;
@@ -3613,6 +3614,13 @@ namespace weaveinfer {
             int mtpTokens = 0;
             Data mtpKey;
             Data mtpValue;
+            std::shared_ptr<hicache::Fence> transfer; // L1 释放之前必须完成对所有分量的读访问。
+            std::vector<uint64_t> capacities; // L2 恢复时按原扩容尺寸重建临时张量。
+            ~Qwen35LinearPrefixSnapshot() {
+                if (transfer) {
+                    try { transfer->Retire(); } catch (...) {}
+                }
+            }
         };
 
         static std::mutex &Qwen35LinearPrefixSnapshotsMutex() {
@@ -3726,7 +3734,17 @@ namespace weaveinfer {
             return 0;
         }
 
-        static bool Qwen35SnapshotCopyTensor(const Data &src, Data &dst) {
+        /** 在源分片的设备上深拷贝快照，返回或异常时还原调度线程的设备。 */
+        struct SnapshotDevice {
+            int previous = FastllmCudaGetDevice(); // 调用方设备，不能被下一个分片继承。
+            explicit SnapshotDevice(const Data &data) {
+                if (data.dataDevice == DataDevice::CUDA && !data.dataDeviceIds.empty())
+                    FastllmCudaSetDevice(data.dataDeviceIds.front());
+            }
+            ~SnapshotDevice() { FastllmCudaSetDevice(previous); }
+        };
+
+        static bool Qwen35SnapshotCopyTensor(const Data &src, Data &dst, bool keepDevice = false) {
             if (src.dims.empty()) {
                 return false;
             }
@@ -3736,6 +3754,7 @@ namespace weaveinfer {
             if (src.dataDevice == DataDevice::CPU && src.cpuData == nullptr) {
                 return false;
             }
+            SnapshotDevice device(src);
             dst.CopyFrom(src);
             dst.isKVCache = true;
             dst.isLinearAttention = src.isLinearAttention;
@@ -3747,13 +3766,17 @@ namespace weaveinfer {
             dst.multiDeviceData = false;
             dst.multiDeviceDatas.clear();
             dst.ClearTensorParallelLayout();
+            if (keepDevice && dst.dataDevice == DataDevice::CUDA) {
+                dst.dataDeviceIds = {FastllmCudaGetDevice()};
+                return dst.cudaData != nullptr;
+            }
             dst.ToDevice(DataDevice::CPU, true);
             return dst.cpuData != nullptr;
         }
 
         static bool Qwen35SnapshotCopyCache(
                 const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
+                Qwen35LinearPrefixSnapshotCache &dst, bool keepDevice = false) {
             dst.valid = false;
             dst.multiDevice = src.multiDeviceData && !src.multiDeviceDatas.empty();
             dst.dataDeviceIds = src.dataDeviceIds;
@@ -3770,16 +3793,140 @@ namespace weaveinfer {
                         continue;
                     }
                     Data &copied = dst.locals[it.first];
-                    if (!Qwen35SnapshotCopyTensor(*it.second, copied)) {
+                    if (!Qwen35SnapshotCopyTensor(*it.second, copied, keepDevice)) {
                         return false;
                     }
                 }
                 dst.valid = !dst.locals.empty();
                 return dst.valid;
             }
-            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single);
+            dst.valid = Qwen35SnapshotCopyTensor(src, dst.single, keepDevice);
             return dst.valid;
         }
+
+        /** 按层、状态分量、设备号的固定顺序列出快照，避免恢复时跨 Rank 串位。 */
+        static std::vector<Data*> SnapshotTensors(Qwen35LinearPrefixSnapshot &snapshot) {
+            std::vector<Data*> tensors;
+            for (auto &layer : snapshot.layers) {
+                if (!layer.linear) continue;
+                for (auto *cache : {&layer.first, &layer.second}) {
+                    if (cache->multiDevice) {
+                        for (auto &local : cache->locals) tensors.push_back(&local.second);
+                    } else {
+                        tensors.push_back(&cache->single);
+                    }
+                }
+            }
+            if (snapshot.mtpValid) {
+                tensors.push_back(&snapshot.mtpKey);
+                tensors.push_back(&snapshot.mtpValue);
+            }
+            return tensors;
+        }
+
+        /** 使用状态独立身份，MTP 的额外分量不能被普通快照替代。 */
+        static hicache::Key SnapshotKey(const Qwen35LinearPrefixSnapshot &snapshot) {
+            auto key = hicache::Keys(snapshot.tokens, 0, snapshot.cachedLen, snapshot.cachedLen).back();
+            key.snapshot = true;
+            if (snapshot.mtpValid) key.hash ^= 0x9e3779b97f4a7c15ULL;
+            return key;
+        }
+
+        /** 从不可变设备快照登记备份，策略决定何时提交。 */
+        static void SaveSnapshot(const std::shared_ptr<hicache::Cache> &cache,
+                                 ResponseContext *ctx, Qwen35LinearPrefixSnapshot &snapshot) {
+            if (!ctx->cacheRequest || !cache) return;
+            auto key = SnapshotKey(snapshot);
+            if (!cache->Eligible(key, ctx->inputTokens, ctx->cacheRequest)) return;
+            std::vector<hicache::Part> parts;
+            for (auto *data : SnapshotTensors(snapshot)) {
+                bool gpu = data->dataDevice == DataDevice::CUDA;
+                parts.push_back({gpu ? static_cast<uint8_t*>(data->cudaData) : data->cpuData,
+                                 size_t(data->GetBytes()), gpu ? data->dataDeviceIds.at(0) : -1});
+            }
+            try {
+                snapshot.transfer = cache->Save(key, std::move(parts), ctx->cacheRequest);
+                cache->Flush();
+            } catch (const std::exception &error) {
+                fprintf(stderr, "HiCache snapshot offload failed: %s\n", error.what());
+                cache->Count("offload_aborted");
+            }
+        }
+
+        /** 最老的 L1 状态淘汰时兑现写回。L2 保存空张量说明，随目录一起淘汰。 */
+        static void RetireSnapshot(const std::shared_ptr<hicache::Cache> &cache,
+                                   std::unique_ptr<Qwen35LinearPrefixSnapshot> &record) {
+            if (!cache || !record || !record->transfer) return;
+            auto key = SnapshotKey(*record);
+            hicache::Hit hit;
+            try {
+                record->transfer->Retire();
+                record->transfer.reset();
+                hit = cache->Lookup(key);
+            } catch (const std::exception &error) {
+                fprintf(stderr, "HiCache snapshot eviction failed: %s\n", error.what());
+                return;
+            }
+            if (!hit.slot) return;
+            for (auto *data : SnapshotTensors(*record)) {
+                record->capacities.push_back(data->expansionSize);
+                SnapshotDevice device(*data);
+                data->FreeSpace();
+            }
+            cache->Attach(key, std::shared_ptr<Qwen35LinearPrefixSnapshot>(std::move(record)));
+        }
+
+        /** 可恢复的最长状态，限定与普通 KV 相同的页边界。 */
+        static hicache::Hit FindHostSnapshot(const std::shared_ptr<hicache::Cache> &cache,
+                                             ResponseContext *ctx, int length, int lower, bool mtp) {
+            if (!ctx->cacheRequest || !cache || length <= lower) return {};
+            auto keys = hicache::Keys(ctx->currentTokens, 0, length, weaveinfer::GetPageLen());
+            for (auto it = keys.rbegin(); it != keys.rend() && int(it->end) > lower; ++it) {
+                it->snapshot = true;
+                if (mtp) it->hash ^= 0x9e3779b97f4a7c15ULL;
+                auto hit = cache->Lookup(*it);
+                if (hit.layout) return hit;
+            }
+            return {};
+        }
+
+        /** 只在当前恢复期间重建设备张量。请求从该只读状态深拷贝出可写副本。 */
+        struct SnapshotRestore {
+            hicache::Hit hit; // 防止 CPU 槽位被淘汰。
+            std::vector<Data*> tensors; // 受快照全局锁保护，退出本次恢复时释放。
+            int device = FastllmCudaGetDevice(); // 恢复调用者设备。
+
+            ~SnapshotRestore() {
+                for (auto *data : tensors) {
+                    SnapshotDevice guard(*data);
+                    data->FreeSpace();
+                }
+                FastllmCudaSetDevice(device);
+            }
+
+            Qwen35LinearPrefixSnapshot *Load(const std::shared_ptr<hicache::Cache> &cache) {
+                auto *record = static_cast<Qwen35LinearPrefixSnapshot*>(hit.layout.get());
+                if (!record) return nullptr;
+                tensors = SnapshotTensors(*record);
+                if (tensors.size() != hit.sizes.size() || tensors.size() != record->capacities.size())
+                    throw std::runtime_error("invalid HiCache snapshot layout");
+
+                std::vector<hicache::Copy> copies;
+                for (size_t i = 0; i < tensors.size(); ++i) {
+                    auto &data = *tensors[i];
+                    int gpu = data.dataDevice == DataDevice::CUDA ? data.dataDeviceIds.at(0) : -1;
+                    if (gpu >= 0) FastllmCudaSetDevice(gpu);
+                    data.MallocSpace(record->capacities[i], false);
+                    if (data.GetBytes() != hit.sizes[i] || data.expansionBytes < hit.sizes[i])
+                        throw std::runtime_error("invalid HiCache snapshot size");
+                    copies.push_back({gpu >= 0 ? static_cast<uint8_t*>(data.cudaData) : data.cpuData,
+                                      hit.slot->Data(i), hit.sizes[i], gpu});
+                }
+                FastllmCudaSetDevice(device);
+                cache->Load(std::move(copies))(true);
+                return record;
+            }
+        };
 
         static void Qwen35ReleasePagedReferencesNoDuplicate(
                 Data &cache,
@@ -3836,7 +3983,9 @@ namespace weaveinfer {
 
         static bool Qwen35RestoreSnapshotTensor(const Data &snapshot, Data &dst, int device) {
             Qwen35ClearCacheForSnapshotRestore(dst);
+            SnapshotDevice guard(snapshot);
             dst.CopyFrom(snapshot);
+            if (snapshot.dataDevice == DataDevice::CUDA) dst.dataDeviceIds = snapshot.dataDeviceIds;
             dst.isKVCache = true;
             dst.isLinearAttention = true;
             dst.isLinearAttentionTransposed = snapshot.isLinearAttentionTransposed;
@@ -3896,7 +4045,9 @@ namespace weaveinfer {
                 Data &dst,
                 int device) {
             dst.FreeSpace();
+            SnapshotDevice guard(snapshot);
             dst.CopyFrom(snapshot);
+            if (snapshot.dataDevice == DataDevice::CUDA) dst.dataDeviceIds = snapshot.dataDeviceIds;
             dst.isPagedKVCache = false;
             dst.pagedKVCacheData = nullptr;
             dst.pageIndex.clear();
@@ -5794,9 +5945,10 @@ namespace weaveinfer {
 
         static bool Qwen35SnapshotCopyCache(
                 const Data &src,
-                Qwen35LinearPrefixSnapshotCache &dst) {
+                Qwen35LinearPrefixSnapshotCache &dst, bool keepDevice = false) {
             (void)src;
             (void)dst;
+            (void)keepDevice;
             return false;
         }
 
@@ -7014,6 +7166,29 @@ namespace weaveinfer {
                Qwen35MtpSupportsGenerationConfig(context->generationConfig);
     }
 
+    /**
+     * 校验显式快照间隔，沿用实际权重对应的层类型。
+     * @param config 当前模型实例的启动参数。未指定 Token 间隔时沿用原按页设置。
+     */
+    void Qwen3_5Model::ConfigureHierarchicalCache(const hicache::Config &config) {
+        bool linear = false, paged = false;
+        if (config.snapshotTokens > 0) {
+            for (int i = 0; i < this->block_cnt; ++i) {
+                if (Qwen35LayerIsLinearAttention(this, i)) {
+                    linear = true;
+                } else {
+                    paged = true;
+                }
+            }
+            const int pageLen = weaveinfer::GetPageLen();
+            if (linear && paged && (pageLen <= 0 || config.snapshotTokens % pageLen != 0)) {
+                throw std::invalid_argument("--prefix-cache-snapshot-interval-tokens must align to the KV page size");
+            }
+        }
+        basellm::ConfigureHierarchicalCache(config);
+        snapshotIntervalTokens = linear && paged && Qwen35LinearPrefixCacheEnabled() ? config.snapshotTokens : 0;
+    }
+
     bool Qwen3_5Model::TryRecordPagedPrefixCacheExtra(ResponseContext *context) {
         if (context == nullptr || !Qwen35LinearPrefixCacheEnabled() ||
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
@@ -7030,8 +7205,8 @@ namespace weaveinfer {
         if (currentLen <= lastSnapshotLen) {
             return false;
         }
-        int interval = Qwen35LinearPrefixSnapshotIntervalTokens();
-        if (snapshotCount > 0 && currentLen % interval != 0) {
+        const int interval = snapshotIntervalTokens > 0 ? snapshotIntervalTokens : Qwen35LinearPrefixSnapshotIntervalTokens();
+        if ((snapshotIntervalTokens > 0 || snapshotCount > 0) && currentLen % interval != 0) {
             return false;
         }
         int requestId = context->intParams["qwen35_linear_prefix_request_id"];
@@ -7049,14 +7224,15 @@ namespace weaveinfer {
         snapshot->requestId = requestId;
         snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
         snapshot->layers.resize(this->block_cnt);
+        const bool tiered = context->cacheRequest != nullptr;
         for (int i = 0; i < this->block_cnt; i++) {
             if (!Qwen35LayerIsLinearAttention(this, i)) {
                 continue;
             }
             snapshot->layers[i].linear = true;
             if (i >= (int)context->pastKeyValues.size() ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first) ||
-                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second)) {
+                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].first, snapshot->layers[i].first, tiered) ||
+                !Qwen35SnapshotCopyCache(context->pastKeyValues[i].second, snapshot->layers[i].second, tiered)) {
                 return false;
             }
         }
@@ -7072,8 +7248,8 @@ namespace weaveinfer {
                 mtpIt->second.value.dims.size() < 2 ||
                 mtpIt->second.key.dims[1] != currentLen ||
                 mtpIt->second.value.dims[1] != currentLen ||
-                !Qwen35SnapshotCopyTensor(mtpIt->second.key, snapshot->mtpKey) ||
-                !Qwen35SnapshotCopyTensor(mtpIt->second.value, snapshot->mtpValue)) {
+                !Qwen35SnapshotCopyTensor(mtpIt->second.key, snapshot->mtpKey, tiered) ||
+                !Qwen35SnapshotCopyTensor(mtpIt->second.value, snapshot->mtpValue, tiered)) {
                 return false;
             }
             snapshot->mtpValid = true;
@@ -7101,6 +7277,9 @@ namespace weaveinfer {
             }
             snapshot->requestId = requestId;
             snapshot->timestamp = ++Qwen35LinearPrefixSnapshotTimestamp();
+#ifdef USE_CUDA
+            SaveSnapshot(HostCache(), context, *snapshot);
+#endif
             items.push_back(std::move(snapshot));
             int maxPerRequest = Qwen35LinearPrefixSnapshotMaxPerRequest();
             int requestRecords = 0;
@@ -7124,11 +7303,17 @@ namespace weaveinfer {
                 if (oldest == items.end()) {
                     break;
                 }
+#ifdef USE_CUDA
+                RetireSnapshot(HostCache(), *oldest);
+#endif
                 items.erase(oldest);
                 requestRecords--;
             }
             int maxRecords = Qwen35LinearPrefixSnapshotMaxRecords();
             while ((int)items.size() > maxRecords) {
+#ifdef USE_CUDA
+                RetireSnapshot(HostCache(), items.front());
+#endif
                 items.erase(items.begin());
             }
         }
@@ -7150,7 +7335,12 @@ namespace weaveinfer {
         const Qwen35LinearPrefixSnapshot *snapshot =
             Qwen35FindLinearPrefixSnapshotLocked(
                 this, context->currentTokens, maxCachedLen, -1, requireMtp);
-        return snapshot == nullptr ? 0 : snapshot->cachedLen;
+        int length = snapshot == nullptr ? 0 : snapshot->cachedLen;
+#ifdef USE_CUDA
+        auto hit = FindHostSnapshot(HostCache(), context, maxCachedLen, length, requireMtp);
+        if (hit.layout) return static_cast<Qwen35LinearPrefixSnapshot*>(hit.layout.get())->cachedLen;
+#endif
+        return length;
     }
 
     bool Qwen3_5Model::RestorePagedPrefixCacheExtra(ResponseContext *context, int cachedLen) const {
@@ -7164,6 +7354,20 @@ namespace weaveinfer {
             std::lock_guard<std::mutex> guard(Qwen35LinearPrefixSnapshotsMutex());
             snapshot = Qwen35FindLinearPrefixSnapshotLocked(
                 this, context->currentTokens, cachedLen, cachedLen, requireMtp);
+#ifdef USE_CUDA
+            SnapshotRestore restore;
+            if (!snapshot && context->cacheRequest) {
+                restore.hit = FindHostSnapshot(HostCache(), context, cachedLen, cachedLen - 1, requireMtp);
+                try {
+                    snapshot = restore.Load(HostCache());
+                } catch (const std::exception &error) {
+                    fprintf(stderr, "HiCache snapshot reload failed: %s\n", error.what());
+                    return false;
+                }
+            } else if (snapshot && context->cacheRequest) {
+                SaveSnapshot(HostCache(), context, *const_cast<Qwen35LinearPrefixSnapshot*>(snapshot));
+            }
+#endif
             if (snapshot == nullptr || (int)snapshot->layers.size() < this->block_cnt) {
                 return false;
             }
@@ -7213,6 +7417,9 @@ namespace weaveinfer {
                 return false;
 #endif
             }
+#ifdef USE_CUDA
+            if (restore.hit.slot) HostCache()->Used(restore.hit, context->cacheRequest);
+#endif
         }
         return true;
     }
@@ -7223,7 +7430,7 @@ namespace weaveinfer {
             !Qwen35HasLinearAttentionLayers(this, this->block_cnt)) {
             return base;
         }
-        int interval = Qwen35LinearPrefixSnapshotIntervalTokens();
+        int interval = snapshotIntervalTokens > 0 ? snapshotIntervalTokens : Qwen35LinearPrefixSnapshotIntervalTokens();
         int pageLen = weaveinfer::GetPageLen();
         interval = std::max(pageLen, interval / pageLen * pageLen);
         return std::max(pageLen, std::min(base, interval));
@@ -16415,6 +16622,10 @@ namespace weaveinfer {
             if (useMtpBatchScheduling && ctx->preTokens > 0 && tokens > 1) {
                 tokens = std::min(tokens, mtpBatchDecodeTokens);
             }
+            // 最后一个已接受 Token 仍待计算。限制本次验证长度，避免越过快照位置。
+            if (snapshotIntervalTokens > 0 && ctx->preTokens > 0 && !ctx->allTokens.empty()) {
+                tokens = hicache::ChunkLimit((int)ctx->allTokens.size() - 1, tokens, snapshotIntervalTokens);
+            }
             return tokens;
         };
 
@@ -16683,6 +16894,7 @@ namespace weaveinfer {
             if (ctx == nullptr || ctx->cacheLen != 0 || ctx->currentTokens.empty()) {
                 return 0;
             }
+            if (ctx->cacheRequest) model->ReloadHostPrefix(ctx);
             auto probeRefs = model->GetPagedKVCacheManagers(model->kvCacheId, true);
             PagedCacheManager *probeManager = nullptr;
             for (auto &ref : probeRefs) {
@@ -17004,6 +17216,10 @@ namespace weaveinfer {
 
         auto canPrelaunchGpuToken = [&](ResponseContext *ctx) {
             if (!gpuTokenHandoffConfigured || ctx == nullptr) {
+                return false;
+            }
+            // 在本次快照复制前不能让下一次计算覆盖递归状态。
+            if (snapshotIntervalTokens > 0 && ctx->allTokens.size() % snapshotIntervalTokens == 0) {
                 return false;
             }
             if (ctx->isAbort || ctx->isEnding || ctx->preTokens <= 0) {
@@ -17459,9 +17675,10 @@ namespace weaveinfer {
 
                     int scheduledTokens = isPrompt ?
                         (int)ctx->currentTokens.size() : scheduledDecodeTokens(ctx);
+                    const int chunkLimit = hicache::ChunkLimit(ctx->cacheLen, prefillChunkSize, snapshotIntervalTokens);
                     if (isPrompt && gpuTokenHandoffConfigured &&
                         !seqLens.empty() &&
-                        (scheduledTokens > prefillChunkSize ||
+                        (scheduledTokens > chunkLimit ||
                          selectedPrefillTokens + scheduledTokens >
                              batchedPrefillTokenLimit)) {
                         continue;
@@ -17612,7 +17829,7 @@ namespace weaveinfer {
                     bool canKeepBatchingPrompt =
                         isPrompt && gpuTokenHandoffConfigured &&
                         !selectedMultimodal &&
-                        scheduledTokens <= prefillChunkSize &&
+                        scheduledTokens <= chunkLimit &&
                         selectedPrefillTokens <= batchedPrefillTokenLimit;
                     if ((isPrompt && !canKeepBatchingPrompt) ||
                         selectedMultimodal ||
@@ -17734,7 +17951,8 @@ namespace weaveinfer {
                         tokensManager,
                         &logits);
                 } else if (seqLens.size() == 1 && selectedIsPrompt &&
-                           seqLens[0] > prefillChunkSize && singleContext != nullptr) {
+                           singleContext != nullptr &&
+                           seqLens[0] > hicache::ChunkLimit(singleContext->cacheLen, prefillChunkSize, snapshotIntervalTokens)) {
                     int len = seqLens[0];
                     std::vector<std::pair<Data, Data> > *pastKeyValue1 = nullptr;
                     dictLocker.lock();
@@ -17830,7 +18048,9 @@ namespace weaveinfer {
                         bool longPrefillMtpSeeded = false;
                         auto prefillStartTime = std::chrono::system_clock::now();
                         for (int st = 0; st < len; ) {
-                            int curLen = std::min(prefillChunkSize, len - st);
+                            const int limit = hicache::ChunkLimit(longPrefillMtpBaseTokens + st,
+                                                                  prefillChunkSize, snapshotIntervalTokens);
+                            int curLen = std::min(limit, len - st);
                             bool isLastChunk = st + curLen == len;
                             auto chunkStartTime = std::chrono::system_clock::now();
                             Data curInput, curPositionIds;
@@ -18144,7 +18364,7 @@ namespace weaveinfer {
                         if (contextIt == model->responseContextDict.dicts.end()) {
                             continue;
                         }
-                        if (i < (int)seqLens.size() && seqLens[i] > 1 &&
+                        if (i < (int)seqLens.size() && (seqLens[i] > 1 || snapshotIntervalTokens > 0) &&
                             (int)contextIt->second->allTokens.size() >= pageLen) {
                             contextIt->second->TryRecordPagedCache(model);
                         }
@@ -18235,6 +18455,11 @@ namespace weaveinfer {
                         }
                     }
                     if (!ctx->isEnding && !curAcceptedTokens.empty()) {
+                        // allTokens 已追加采样结果，最后一个 Token 尚未写入 KV。
+                        if (snapshotIntervalTokens > 0 && !selectedIsPrompt && !skipPagedCacheRecord &&
+                            (ctx->allTokens.size() - 1) % snapshotIntervalTokens == 0) {
+                            ctx->TryRecordPagedCache(model);
+                        }
                         if (i < (int)nextInputTokenLists.size() &&
                             !nextInputTokenLists[i].empty()) {
                             ctx->currentTokens = nextInputTokenLists[i];

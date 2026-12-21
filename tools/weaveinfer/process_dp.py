@@ -33,6 +33,7 @@ class ProcessDPModel:
         from .util import load_model_args
 
         load_model_args(args)
+        self.enable_metrics = getattr(args, "enable_metrics", False)
         validate_options(args, allow_dp=True)
         if getattr(args, 'dp', 1) <= 1:
             raise ValueError('ProcessDPModel requires DP>1; use the model factory for DP=1')
@@ -58,6 +59,8 @@ class ProcessDPModel:
         self._loads = [None for _ in range(self.dp_size)]
         environment = dict(os.environ)
         environment.setdefault('USE_TORCH', '0')
+        from .hicache import startup_config
+        cache_config = startup_config(args, self.plan["total_gpus"])
 
         try:
             for assignment in self.plan['replicas']:
@@ -67,7 +70,7 @@ class ProcessDPModel:
                 replica_args.tp_output = str(self.output / f"replica-{assignment['dp_rank']}")
                 devices = [device['logical_id'] for device in assignment['devices']]
                 replica = ProcessTPModel(replica_args, _device_ids=devices, _environment=environment,
-                                         _defer_startup=True)
+                                         _defer_startup=True, _cache_config=cache_config)
                 self.replicas.append(replica)
                 replica.session.start()
 
@@ -393,6 +396,14 @@ class ProcessDPModel:
                 yield from stream
             finally:
                 stream.close()
+
+    def hierarchical_cache_stats(self):
+        """独立 DP 副本的容量、计数与实际复用量均按本机合计。"""
+        totals = {}
+        for replica in self.replicas:
+            for key, value in replica.hierarchical_cache_stats().items():
+                totals[key] = totals.get(key, 0) + value
+        return totals
 
     def clear_prefix_cache(self):
         """/** 暂停新分配并等待现有调用释放副本后清空全部快照；等待有超时。 */"""

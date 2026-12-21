@@ -673,6 +673,7 @@ GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请�
 | `--hicache-ratio` 按 GPU 容量比例分配 | 待讨论，参考每个 Rank 的 GPU KV Token 容量设置倍数 |
 | 同机多实例的内存预算协调 | 待讨论，需考虑多个实例同时按相同可用内存计算预算时的超分风险 |
 | 每步卸载及回载总量上限 | 建议第一阶段暂不新增参数，保留讨论 |
+| [卸载队列是否需要防饥饿机制（KV-15D）](../../project/TODO.md#kv-15d) | 紧急任务持续到达时，评估已就绪的普通任务能否获得提交机会，以及保障其提交对 GPU 页面回收等待时间的影响 |
 | 每步同步回载预算 | 待讨论。vLLM 的 `sync_load_budget_bytes` 只限制每张 GPU 当步同步回载的字节数，超出剩余预算的命中请求仍可异步回载。见 [kv_offloading_usage.md:188](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/docs/features/kv_offloading_usage.md#L188) |
 | CPU 缓存异步初始化 | 待讨论，评估启动期间在后台准备 CPU 缓存的收益 |
 | [`buffer_only` 中转模式（KV-09）](../../project/TODO.md#kv-09) | 接入 L3 后实现 |

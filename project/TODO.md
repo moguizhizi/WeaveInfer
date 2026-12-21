@@ -818,10 +818,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 待实现 | 待验证 | 未验收 | 核对跨分块、续算及 Prefill 转 Decode 时的快照位置和状态内容 |
 | [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 待实现 | 待验证 | 未验收 | 写入范围和策略只改变哪些快照何时入队，保留对应位置的独立状态 |
 | [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 待实现 | 待验证 | 未验收 | 各 Rank 独立组批，同级兼容任务可跨请求合批，单项与尾批当轮提交 |
-| [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 待实现 | 待验证 | 未验收 | 优先提交阻塞 GPU 页面回收的就绪任务，同级 FIFO，提升优先级不重复入队 |
+| [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 待实现 | 待验证 | 未验收 | 按 GPU 页面回收需求确定优先级，同级 FIFO，提升优先级不重复入队 |
 | [KV-15B](#kv-15b) | [卸载队列满载调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 待实现 | 待验证 | 未验收 | 验证容量上限、紧急任务预留位置和队列满时的提交行为 |
 | [KV-15C](#kv-15c) | [卸载批次的任务数与字节数上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 待实现 | 待验证 | 未验收 | 任一上限触发即提交，核对拆批边界和传输总量，具体上限由性能测试确定 |
-| [KV-15D](#kv-15d) | [卸载队列是否需要防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#future-work) | 待讨论 | 未验证 | 未验收 | 评估紧急任务持续到达时普通任务的等待时间及对 GPU 页面回收的影响 |
+| [KV-15D](#kv-15d) | [卸载队列防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness) | 待实现 | 待验证 | 未验收 | 各 Rank 独立统计连续成功提交的紧急批次，达到上限后优先提交一批可提交的普通任务 |
+| [KV-15E](#kv-15e) | [连续紧急批次上限性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-perf) | 待实现 | 待服务器测量 | 未验收 | 对照严格紧急优先，结合普通任务等待、GPU 页面回收、卸载吞吐和推理延迟确定内部上限 |
 | [KV-16](#kv-16) | [CPU 副本的前缀识别](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-dedup) | 待实现 | 待验证 | 未验收 | 复用前缀树匹配规则，核对历史、位置和对象类型隔离，以及 GPU 物理页复用 |
 | [KV-16A](#kv-16a) | CPU 副本并发写入去重 | 待实现 | 待验证 | 未验收 | 同一对象只入队一次，已排队、传输中或已有有效副本时跳过 |
 | [KV-16B](#kv-16b) | CPU 副本失效与重试 | 待实现 | 待验证 | 未验收 | 核对入队失败、传输失败、取消和 CPU 淘汰后的状态与重试时机 |
@@ -10447,7 +10448,7 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 **KV-15｜KV 页与快照自动合批卸载**
 
-2026-12-17 用户确认由框架[自动合批](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer)，第一阶段不新增合批参数。每轮 Forward 后，各 Rank 独立收集就绪任务。同优先级、同设备、同传输方向、同搬运后端且布局兼容的任务可跨请求合批。紧急任务就绪即提交，与普通任务分批。
+2026-12-17 用户确认由框架[自动合批](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer)，第一阶段不新增合批参数。每轮 Forward 后，各 Rank 独立收集就绪任务。同优先级、同设备、同传输方向、同搬运后端且布局兼容的任务可跨请求合批。紧急任务就绪即可触发调度，与普通任务分批，提交顺序遵循 [KV-15D](#kv-15d)。
 
 核对空队列跳过、同轮跨请求合批、单项与尾批不跨轮等待、不兼容任务分开提交。按设计示例检查 6 页合为 1 批、3 个区段，仅将 B 的目标页改为不连续时应为 1 批、4 个区段。交换源端和目标端的连续条件复验。分别检查 DMA 与 Kernel 的实际提交、各副本内容及前缀标识。失败或取消时，未完成副本不可命中，源和目标在访问结束后才可复用。
 
@@ -10457,7 +10458,7 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 2026-12-17 用户确认[卸载优先级](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue)按 GPU 页面回收是否等待该任务判断。分别用三种写入策略验证相同回收条件下的优先级一致。写回无回收等待时按普通任务处理，直写和选择性直写也可因回收等待提升优先级。
 
-请求 A、B、C 的同级就绪任务依次入队。申请 5 页、空闲 3 页、无可立即回收页时，若仅 C 能在卸载后释放 2 页，应将 C 的两个兼容任务合为紧急批先提交，再按 FIFO 处理 A、B。若另有 2 页可立即回收，则无缺口，C 保持普通优先级。若 A 已提交，保持原传输。结合 [KV-16A](#kv-16a) 核对重复通知只更新原任务，任务数和传输字节数不增加，传输结束前源页仍受保护。
+请求 A、B、C 的同级就绪任务依次入队，连续紧急批次计数从 0 开始。申请 5 页、空闲 3 页、无可立即回收页时，若仅 C 能在卸载后释放 2 页，应将 C 的两个兼容任务合为紧急批先提交，再按 FIFO 处理 A、B。若另有 2 页可立即回收，则无缺口，C 保持普通优先级。若 A 已提交，保持原传输。结合 [KV-16A](#kv-16a) 核对重复通知只更新原任务，任务数和传输字节数不增加，传输结束前源页仍受保护。
 
 <a id="kv-15b"></a>
 
@@ -10473,11 +10474,17 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 <a id="kv-15d"></a>
 
-**KV-15D｜卸载队列是否需要防饥饿机制**
+**KV-15D｜卸载队列防饥饿机制**
 
-按[现有优先级规则](#kv-15a)，调度器优先提交紧急任务，同级按 FIFO 提交。如果每轮都有足够的紧急任务占用全部提交机会，已就绪的普通任务可能一直等待。即使队列未满，也可能出现这种情况。
+2026-12-21 用户确认采用[连续紧急批次上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness)。每个 Rank 独立计数，连续成功提交 `N` 个紧急批次后，下一批优先提交可用的普通任务，成功提交普通批次后清零。普通任务暂不可提交时继续处理紧急任务，计数保持在上限，待普通任务可提交后优先处理一批。
 
-讨论时需明确如何判定普通任务等待过久，是否需要保障其提交机会，以及这样做会让紧急任务对应的 GPU 页面回收多等多久。
+按 [OQ-05 至 OQ-07](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-queue-cases) 核对同级 FIFO、跨 Forward 保留计数、各 Rank 互不干扰。合批后按成功提交的非空批次计数，提交前取消、提交失败或异步完成均不改变计数。
+
+<a id="kv-15e"></a>
+
+**KV-15E｜连续紧急批次上限性能对照**
+
+按 [QP 对照方案](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-perf) 固定单批大小限制，比较严格紧急优先和不同连续紧急批次上限。记录普通任务 P99 及最大等待时间、GPU 页面回收等待、受保护页数峰值和卸载吞吐量，端到端复核 TTFT、ITL。根据目标 GPU 实测结果确定内部上限，不新增命令行参数。
 
 <a id="kv-16"></a>
 

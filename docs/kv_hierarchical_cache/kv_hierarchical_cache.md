@@ -2,7 +2,7 @@
 
 第一阶段在 GPU 显存（L1）和本机 CPU 内存（L2）之间缓存 KV 页和线性注意力状态快照，设计借鉴 SGLang 和 vLLM。GPU 淘汰前缀后，后续请求可以复用仍然有效的 CPU 副本，减少 Prefill 重算。
 
-**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。实现与验收进度见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
+**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。测试条件和验收方法见[分层缓存测试方案](TEST_SCENARIOS.md)。实现与验收进度见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
 
 [1. 命令行参数](#cli) · [2. 卸载全过程](#offload-flow) · [3. 卸载范围及策略](#write-scope) · [4. 数据搬运方式](#io-backend) · [5. 内存管理](#memory-management)
 
@@ -124,7 +124,7 @@ flowchart TD
 
 **开启分层缓存后，默认采用直写（`write_through`）。** 省略写入策略与显式指定 `--hicache-write-policy write_through` 等效。直写完成后，GPU 上的 KV 仍可继续使用。写回则把备份推迟到 GPU 需要回收该页时。写入策略决定入队时机，[队列优先级](#offload-queue)由 GPU 页面回收是否在等待该任务决定。
 
-三种策略的业务对照见[测试场景设计（WP-01 至 WP-06）](TEST_SCENARIOS.md)，包括各场景的 GPU 淘汰条件、预期行为和[统计方法](TEST_SCENARIOS.md#metrics)。
+三种策略的业务对照见[测试场景设计（WP-01 至 WP-06）](TEST_SCENARIOS.md#write-policy)，包括各场景的 GPU 淘汰条件、预期行为和[统计方法](TEST_SCENARIOS.md#metrics)。
 
 | 参数值 | 什么时候写入 CPU | 对推理的影响 |
 | --- | --- | --- |

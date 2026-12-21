@@ -2,7 +2,7 @@
 
 第一阶段在 GPU 显存（L1）和本机 CPU 内存（L2）之间缓存 KV 页和线性注意力状态快照，设计借鉴 SGLang 和 vLLM。GPU 淘汰前缀后，后续请求可以复用仍然有效的 CPU 副本，减少 Prefill 重算。
 
-**通用分层缓存尚处于设计阶段。** [第 1 章](#cli)中，现有入口已支持 `--page_size` 和按页设置快照间隔，其余参数尚未接入。[第 7 章](#pd-handoff)单列已有的 PD 多轮回传参数。测试条件和验收方法见[分层缓存测试方案](TEST_SCENARIOS.md)。实现与验收进度见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
+代码覆盖线程模型、Qwen3 进程执行器及 PD 的本地前缀交接。具体适用范围见[实现边界](#runtime-scope)，交付依赖见[实施计划](IMPLEMENTATION_PLAN.md)，验收方法见[测试方案](TEST_SCENARIOS.md)。当前状态见[分层缓存主表](../../project/TODO.md#通用-kv-与实例路由)和[可观测性主表](../../project/TODO.md#推理服务可观测性与性能监控)。
 
 [1. 命令行参数](#cli) · [2. 卸载全过程](#offload-flow) · [3. 卸载范围及策略](#write-scope) · [4. 数据搬运方式](#io-backend) · [5. 内存管理](#memory-management)
 
@@ -11,6 +11,33 @@
 <a id="cli"></a>
 
 ## 1. 命令行参数
+
+<a id="runtime-scope"></a>
+
+### 实现边界
+
+| 模块 | 实现语言与职责 | 入口 |
+| --- | --- | --- |
+| 启动配置 | Python 解析参数并采样主机和 cgroup 容量。仅开启分层时采样，显式关闭前缀缓存时拒绝这组参数 | [hicache.py:41](../../tools/weaveinfer/hicache.py#L41)、[hicache.py:98](../../tools/weaveinfer/hicache.py#L98)、[hicache.py:141](../../tools/weaveinfer/hicache.py#L141) |
+| 线程模型 | Python 经 ctypes 将配置交给 C++ 模型，同一模型的设备共用预算 | [llm.py:2752](../../tools/weaveinfer/llm.py#L2752)、[pytools.cpp:235](../../tools/src/pytools.cpp#L235) |
+| 进程模型 | Python 在父进程采样一次，将本机进程数和容量传给各 C++ worker。P、D 独立配置 | [process_dp.py:62](../../tools/weaveinfer/process_dp.py#L62)、[process_tp.py:218](../../tools/weaveinfer/process_tp.py#L218)、[cli.py:105](../../tools/weaveinfer/pd/cli.py#L105)、[tp_worker.cpp:661](../../tools/src/tp_worker.cpp#L661) |
+| CPU 存储 | C++ 计算预算，按需分配锁页槽位。单个槽位按层排列 K、V，淘汰时复用同形状槽位。不同对象不要求物理连续 | [hicache.cpp:36](../../src/hicache.cpp#L36)、[hicache.cpp:99](../../src/hicache.cpp#L99) |
+| 目录和淘汰 | C++ 按模型、Rank、位置、完整前缀和类型识别对象。目录保存写入中状态和完成事件，LRU 或 ARC 仅淘汰可用且未被持有的项 | [hicache_store.cpp:67](../../src/hicache_store.cpp#L67)、[hicache_store.cpp:241](../../src/hicache_store.cpp#L241)、[hicache_store.cpp:462](../../src/hicache_store.cpp#L462) |
+| 卸载 | C++ 过滤未满页和越界页，分别实现直写、选择性直写、写回。即将覆盖物理页时优先处理阻塞回收的任务 | [hicache_paged.cpp:34](../../src/hicache_paged.cpp#L34)、[hicache_store.cpp:481](../../src/hicache_store.cpp#L481)、[hicache_store.cpp:306](../../src/hicache_store.cpp#L306)、[fastllm.cpp:5899](../../src/fastllm.cpp#L5899) |
+| 设备传输 | CUDA C++ 用异步 DMA 或访问映射主机内存的 CUDA Kernel 搬运，通过流和事件保护源与目标。CPU 构建可用主机内存执行目录测试 | [hicache_transfer.cu:28](../../src/devices/cuda/hicache_transfer.cu#L28)、[hicache_transfer.cu:76](../../src/devices/cuda/hicache_transfer.cu#L76) |
+| 回载与调度 | C++ 计算连续前缀、估计传输与重算耗时，保留候选页引用。回载按层提交，同一源和相同只读目标可共用在途事件。单批失败最多重试一次 | [hicache_paged.cpp:136](../../src/hicache_paged.cpp#L136)、[hicache_paged.cpp:190](../../src/hicache_paged.cpp#L190)、[hicache_paged.cpp:261](../../src/hicache_paged.cpp#L261)、[hicache_store.cpp:565](../../src/hicache_store.cpp#L565)、[hicache_store.cpp:629](../../src/hicache_store.cpp#L629) |
+| 线程调度 | C++ 在准入时等待所需页全部就绪，在本批前向前最多预取下一条请求。对压缩过的 SWA 沿用模型窗口快照，通用索引只登记从首 Token 开始的完整页 | [basellm.cpp:592](../../src/models/basellm.cpp#L592)、[basellm.cpp:629](../../src/models/basellm.cpp#L629)、[basellm.cpp:2558](../../src/models/basellm.cpp#L2558) |
+| 混合注意力 | Qwen3.5 CUDA 路径的 C++ 代码按配置生成独立的状态快照。L1 移出时保留 L2 快照形状和分片信息，恢复后深拷贝给可写请求 | [qwen3_5.cpp:3836](../../src/models/qwen3_5.cpp#L3836)、[qwen3_5.cpp:3857](../../src/models/qwen3_5.cpp#L3857)、[qwen3_5.cpp:3894](../../src/models/qwen3_5.cpp#L3894)、[qwen3_5.cpp:7173](../../src/models/qwen3_5.cpp#L7173) |
+| 进程并行 | Qwen3 执行器中的 C++ 调度逻辑用 NCCL 协商 TP 共同长度。Attention DP/EP 按本地副本恢复。分层开启后登记已计算的 Decode 完整页，读取每层 KV 前等待本层事件 | [qwen3_layer.cu:343](../../src/distributed/qwen3_layer.cu#L343)、[qwen3_layer.cu:425](../../src/distributed/qwen3_layer.cu#L425)、[qwen3_layer.cu:789](../../src/distributed/qwen3_layer.cu#L789) |
+| PD 交接 | C++ 复用已预留的 D 端目标页，按已完成的本地恢复长度裁剪双方传输清单，沿用原有导出引用与传输协议 | [pd_service.cpp:314](../../src/distributed/pd_service.cpp#L314)、[pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250) |
+| 可观测性 | C++ 汇总传输、容量和调度计数，Python 聚合本地 Rank 并在开启指标的服务上输出 Prometheus 文本 | [hicache_store.cpp:740](../../src/hicache_store.cpp#L740)、[server.py:318](../../tools/weaveinfer/server.py#L318)、[qwen3_process_server.py:552](../../tools/weaveinfer/qwen3_process_server.py#L552) |
+
+**实现参数与验证范围**
+
+- 调度器初值为连续 4 个紧急批次后给就绪普通任务一次机会。队列容量为 128，卸载为紧急任务预留 1 个位置。常规批次最多 32 项、32 MiB，单个超大对象独立提交。见 [hicache_store.cpp:18](../../src/hicache_store.cpp#L18)。
+- `auto` 卸载走 DMA。回载的初始条件为同设备至少 8 个分量，每个不超过 64 KiB，源、目标和长度均按 16 字节对齐，且设备可访问映射地址。运行时传输与 Prefill 各累计至少 5 个样本后使用平滑速率，否则选择最长可恢复前缀。见 [hicache_transfer.cu:103](../../src/devices/cuda/hicache_transfer.cu#L103)、[hicache_store.cpp:722](../../src/hicache_store.cpp#L722)。这些初值需要目标 GPU 标定。
+- 线程路径仅对文本分页请求开启本级缓存。逐层等待接在进程执行器，跨批次预取接在线程调度器。带宽预算按模型或进程估算，独立实例各自规划。写入队列在登记后提交当前尾批，跨请求合并受实际到达时间限制。回载重试粒度为后端能独立确认的提交批次。
+- 以下章节说明完整设计和验收标准。逐层等待可否实际隐藏传输、动态决策是否优于固定策略，以及多卡、PD 和压力下的行为均须由对应测试确认。
 
 | 编号 | 参数 | 默认值 | 功能 |
 | --- | --- | --- | --- |
@@ -160,7 +187,7 @@ flowchart TD
 
 - 显式指定 `--prefix-cache-snapshot-interval-tokens N` 时，`N` 为正整数。按请求中已计算的前缀长度，在 `N`、`2N`、`3N` 等位置保存各线性层的状态。Prefill 分块、切换到 Decode 或从前缀恢复时不重新计数。跨过多个边界时须在对应位置取到真实状态，不能用末尾状态补写。
 - 混合模型需要与普通 KV 页共同恢复，`N` 必须是实际页长的整数倍，否则启动报错。纯线性模型无需对齐普通 KV 页。普通 KV 页大小和满页规则保持不变。
-- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [util.py:542](../../tools/weaveinfer/util.py#L542)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7033](../../src/models/qwen3_5.cpp#L7033)。
+- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [hicache.py:54](../../tools/weaveinfer/hicache.py#L54)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7056](../../src/models/qwen3_5.cpp#L7056)。
 
 例如 `N=256`，Prompt 600 个 Token，之后再计算 200 个 Decode Token。生成快照的位置为 256、512、768。`prompt` 只允许前两份进入卸载策略判断，`all` 允许三份。切换范围不改变快照生成位置。
 
@@ -249,7 +276,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 ### 分页与卸载粒度
 
-`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:539](../../tools/weaveinfer/util.py#L539)，默认值处理见 [util.py:309–317](../../tools/weaveinfer/util.py#L309-L317)、[util.py:1093–1095](../../tools/weaveinfer/util.py#L1093-L1095) 和 [fastllm.cpp:308](../../src/fastllm.cpp#L308)。
+`--page_size` 的单位是 Token。省略时，`multicuda` 默认每页 16 个 Token，可由环境配置调整。其他设备沿用后端设置，通用 C++ 页长初始值为 128。参数定义见 [util.py:541](../../tools/weaveinfer/util.py#L541)，默认值处理见 [util.py:309–317](../../tools/weaveinfer/util.py#L309-L317)、[util.py:1099–1101](../../tools/weaveinfer/util.py#L1099-L1101) 和 [fastllm.cpp:308](../../src/fastllm.cpp#L308)。
 
 例如指定 `--page_size 128`，300 个 Prompt Token 占两页完整 KV 和一页 44 个 Token 的尾页。若前两页都满足写入条件，可以一起提交，尾页暂留 GPU。第一阶段不新增卸载块大小或每批页数参数。
 
@@ -661,7 +688,7 @@ flowchart TD
 
 关闭多轮回传仍保留本轮 P → D 交接。开启本地分层缓存也不会自动开启多轮回传。现有配置见 [RUNNING.md:110](../pd_disaggregation/RUNNING.md#L110)、[cli.py:23–24](../../tools/weaveinfer/pd/cli.py#L23-L24) 和 [cli.py:52](../../tools/weaveinfer/pd/cli.py#L52)。
 
-### 已确认的分层缓存设计（待实现）
+### P、D 配置与缓存交接设计
 
 | 编号 | 功能 | 设计 |
 | --- | --- | --- |
@@ -692,7 +719,7 @@ GPU 硬件采集独立于两个开关。比较写入策略时，使用相同请�
 
 ## 9. 启动命令示例
 
-**以下为设计示例，当前版本尚未接入新增参数。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../../tools/weaveinfer/cli.py#L88-L89)。
+**以下示例用于服务器构建后的功能验证。** 示例使用仓库现行入口 `weaveinfer server`，见 [setup.py:61](../../tools/scripts/setup.py#L61) 和 [cli.py:88–89](../../tools/weaveinfer/cli.py#L88-L89)。
 
 ```bash
 weaveinfer server /path/to/model \
@@ -709,7 +736,7 @@ weaveinfer server /path/to/model \
     --page_size 128
 ```
 
-本例为混合模型设置每页 128 个 Token，每 256 个 Token 生成一次快照，并开启指标采集。只需分层缓存时，省略 `--enable-metrics` 这一行。
+本例为混合模型设置每页 128 个 Token，快照间隔为 256 个 Token，并指定指标开关。快照需要模型支持且已启用前缀缓存。只需分层缓存时，省略 `--enable-metrics` 这一行。
 
 <details>
 <summary>设计依据与参考实现</summary>

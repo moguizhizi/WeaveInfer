@@ -31,6 +31,7 @@
 #endif
 
 namespace weaveinfer {
+    namespace hicache { class Fence; class Cache; }
     class WeightOffload;
     class Data;
 
@@ -761,7 +762,7 @@ namespace weaveinfer {
         std::vector<int> tokenIds;
     };
 
-    // 一个带PageCache功能的Data，可以管理多个PageCache
+    /** 持有同一层分量的物理池。分层传输保护在页再次获分配前解除。 */
     class PagedCacheManager : public Data {
         public:
             enum PagedCacheManagerType {
@@ -803,6 +804,11 @@ namespace weaveinfer {
             std::map<uint32_t, CacheTrieNode*> positionRoots;
             std::unordered_map<int, CacheTrieNode*> pageToTrieNode;
             uint64_t evictedPages = 0;
+            std::weak_ptr<hicache::Cache> hierarchy; // 首次登记时绑定所属模型或进程，不延长模型寿命。
+            size_t hierarchyIndex = 0; // 当前层在该模型主机布局中的固定分量号。
+            std::unordered_map<int, std::shared_ptr<hicache::Fence>> transfers; // 页被覆盖或清空前兑现。
+            /** 分配器持锁调用，等待本物理页的旧内容不再被读取。 */
+            void RetireTransfer(int page);
 
             ~PagedCacheManager();
 

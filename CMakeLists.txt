@@ -209,6 +209,7 @@ file(GLOB BLOCK_FILES "src/blocks/*.cpp")
 file(GLOB CPU_DEVICE_FILES "src/devices/cpu/*.cpp")
 include(cmake/WeaveInferGGUF.cmake)
 set(WEAVEINFER_CXX_SOURCES src/fastllm.cpp src/device.cpp src/model.cpp src/executor.cpp src/template.cpp src/graph.cpp src/tokenizer.cpp
+        src/hicache.cpp src/hicache_store.cpp src/hicache_paged.cpp
         src/devices/disk/diskdevice.cpp
         src/models/graphllm.cpp src/models/chatglm.cpp src/models/moss.cpp src/models/llama.cpp src/models/qwen.cpp src/models/basellm.cpp
         src/models/glm.cpp src/models/minicpm.cpp src/models/minicpm3.cpp src/models/internlm2.cpp src/models/bert.cpp src/models/moe.cpp src/models/deepseekv2.cpp src/models/deepseekv4.cpp
@@ -447,7 +448,8 @@ if (USE_CUDA)
 
     #message(${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
     set(WEAVEINFER_CUDA_SOURCES src/devices/cuda/cudadevice.cpp src/devices/cuda/cudadevicebatch.cpp
-        src/devices/cuda/fastllm-cuda.cu 
+        src/devices/cuda/hicache_transfer.cu
+        src/devices/cuda/fastllm-cuda.cu
         src/devices/cuda/fastllm-triton-cuda.cu
         src/devices/cuda/fastllm-ggml-cuda.cu
         src/devices/cuda/attention/fastllm-attention-backend.cpp

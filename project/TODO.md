@@ -821,8 +821,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 待实现 | 待验证 | 未验收 | 按 GPU 页面回收需求确定优先级，同级 FIFO，提升优先级不重复入队 |
 | [KV-15B](#kv-15b) | [卸载队列满载调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 待实现 | 待验证 | 未验收 | 验证容量上限、紧急任务预留位置和队列满时的提交行为 |
 | [KV-15C](#kv-15c) | [卸载批次的任务数与字节数上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 待实现 | 待验证 | 未验收 | 任一上限触发即提交，核对拆批边界和传输总量，具体上限由性能测试确定 |
-| [KV-15D](#kv-15d) | [卸载队列防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness) | 待实现 | 待验证 | 未验收 | 各 Rank 独立统计连续成功提交的紧急批次，达到上限后优先提交一批可提交的普通任务 |
-| [KV-15E](#kv-15e) | [连续紧急批次上限性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-perf) | 待实现 | 待服务器测量 | 未验收 | 对照严格紧急优先，结合普通任务等待、GPU 页面回收、卸载吞吐和推理延迟确定内部上限 |
+| [KV-15D](#kv-15d) | [卸载队列防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness) | 待实现 | 待功能验证 | 未验收 | 仅按 [OQ-05A 至 OQ-07F](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-cases) 的 13 个场景核对各 Rank 的批次提交顺序和计数 |
+| [KV-15E](#kv-15e) | 连续紧急批次上限性能对照 | 未实施 | 用户确认仅做功能测试 | 已取消（未验收） | 功能验收见 [KV-15D](#kv-15d) |
 | [KV-16](#kv-16) | [CPU 副本的前缀识别](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-dedup) | 待实现 | 待验证 | 未验收 | 复用前缀树匹配规则，核对历史、位置和对象类型隔离，以及 GPU 物理页复用 |
 | [KV-16A](#kv-16a) | CPU 副本并发写入去重 | 待实现 | 待验证 | 未验收 | 同一对象只入队一次，已排队、传输中或已有有效副本时跳过 |
 | [KV-16B](#kv-16b) | CPU 副本失效与重试 | 待实现 | 待验证 | 未验收 | 核对入队失败、传输失败、取消和 CPU 淘汰后的状态与重试时机 |
@@ -10478,13 +10478,13 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 2026-12-21 用户确认采用[连续紧急批次上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness)。每个 Rank 独立计数，连续成功提交 `N` 个紧急批次后，下一批优先提交可用的普通任务，成功提交普通批次后清零。普通任务暂不可提交时继续处理紧急任务，计数保持在上限，待普通任务可提交后优先处理一批。
 
-按 [OQ-05 至 OQ-07](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-queue-cases) 核对同级 FIFO、跨 Forward 保留计数、各 Rank 互不干扰。合批后按成功提交的非空批次计数，提交前取消、提交失败或异步完成均不改变计数。
+按 [OQ-05A 至 OQ-07F](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-cases) 的 13 个功能场景逐批核对提交顺序与计数变化。用 `N = 4` 验证同级 FIFO、达到上限后的选择、跨 Forward 保留计数及各 Rank 互不干扰。仅对成功提交的非空批次更新计数，提交前取消、提交失败或异步完成均不改变计数。核对无任务丢失、无重复提交。
 
 <a id="kv-15e"></a>
 
 **KV-15E｜连续紧急批次上限性能对照**
 
-按 [QP 对照方案](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-perf) 固定单批大小限制，比较严格紧急优先和不同连续紧急批次上限。记录普通任务 P99 及最大等待时间、GPU 页面回收等待、受保护页数峰值和卸载吞吐量，端到端复核 TTFT、ITL。根据目标 GPU 实测结果确定内部上限，不新增命令行参数。
+2026-12-21 用户确认卸载队列防饥饿机制仅做[功能测试](#kv-15d)，取消原定的上限性能对照和端到端复核，不为该机制单独安排压力和稳定性测试。
 
 <a id="kv-16"></a>
 

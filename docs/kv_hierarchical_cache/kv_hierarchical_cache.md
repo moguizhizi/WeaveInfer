@@ -321,7 +321,7 @@ CPU 按层组织 KV，每层内部分页。每页的 Token 数沿用现有分页
 
 普通批次和紧急批次都受[单批任务数与字节数上限](#batch-transfer)约束，避免一次普通批次占用过多传输时间。该机制保障普通任务获得提交机会，实际带宽占比和每项任务的等待时间还取决于批次大小、排队深度及后端进度。
 
-`N` 为框架内部正整数，不新增命令行参数。示例中的 4 仅用于说明调度顺序。功能验收见 [KV-15D](../../project/TODO.md#kv-15d)，最终取值由[目标 GPU 性能对照](TEST_SCENARIOS.md#offload-fairness-perf)确定。
+`N` 为框架内部正整数，不新增命令行参数。示例和功能测试使用 `N = 4`，本方案未指定生产默认值。防饥饿机制仅按 [OQ-05A 至 OQ-07F](TEST_SCENARIOS.md#offload-fairness-cases) 的 13 个功能场景验收，进度见 [KV-15D](../../project/TODO.md#kv-15d)。
 
 <a id="batch-transfer"></a>
 

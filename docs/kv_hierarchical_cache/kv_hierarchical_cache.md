@@ -594,6 +594,7 @@ $$
 - C++ 在同一缓存的在途回载由零变为非零时[开始计时](../../src/hicache_store.cpp#L659)，归零后按不同物理批次的总有效字节数除以主机跨度[更新一次带宽](../../src/hicache_store.cpp#L191)。共享等待和重试不重复计费，任一批最终失败就舍弃该区间。该速率为 estimated，可能包含排队、逐层计算和主机确认延迟。持续有请求在途时，直到归零才产生新样本。
 - Qwen3 进程执行器的 CUDA C++ 主机逻辑只上报[无前缀复用的完整 Prefill](../../src/distributed/qwen3_layer.cu#L420)。C++ [过滤单 Token 及无效耗时](../../src/hicache_store.cpp#L743)。独立的 128 Token 输入仍可参与标定，命中后只剩 128 Token 的后缀不参与。原有 CUDA C++ 传输流、事件和逐层等候顺序保持不变。
 - 两种速率分别积累 [5 个有效样本](../../src/hicache_store.cpp#L752) 后参与决策，后续各按旧值 80%、新值 20% 平滑。大量命中且缺少完整 Prefill 时可能持续选择最长前缀。C++ [分页决策计数](../../src/hicache_paged.cpp#L184)将成本比较 `calibrated_choices` 和缺少标定 `fallback_choices` 分开，强制对照不计入两者。以上按本地候选统计，实际复用量以协商和发布后的计数为准。
+- Python [服务](../../tools/weaveinfer/process_tp.py#L338)和[端到端测试](../../test/distributed/run_hicache_e2e.py#L29)共用[逻辑计数规则](../../tools/weaveinfer/hicache.py#L184)。普通 TP 按 Rank 0 统计逻辑 Token、方案及估时与回退次数，独立 Attention 副本逐个累计。物理传输字节和标定样本逐分片统计。核对多卡一致性时还需分别查看各 Rank 的原始值。
 - [Qwen3 串行入口](../../src/distributed/qwen3_layer.cu#L377)没有提供上一批剩余计算量。等大 Full KV 页在此路径上通常只能比较全量和重算。Python 测试入口编排三种决策，C++ 用构造的计算成本和真实设备页验证[恢复边界](TEST_SCENARIOS.md#reload-decision)，模型端到端性能另测。
 
 **示例。** 假设 CPU 能额外补齐 8192 个历史 Token，每页 128 个 Token，当前批次还要算 30 ms，有效带宽为 25 GiB/s，每个 Token 占 128 KiB。预计可提前搬完 768 MiB，即 6144 个 Token（48 页）。全部回载需 40 ms。假设余下 10 ms 都会阻塞计算，且直接重算全部历史更慢。

@@ -508,8 +508,8 @@ EP-05 固定容量观察相同页被反复淘汰和写入的次数。EP-06 固�
 
 | 入口 | 展开数量 | 检查范围与前置条件 |
 | --- | ---: | --- |
-| [run_hicache_config.py:124](../../test/distributed/run_hicache_config.py#L124) | 45 | 正式参数、模型配置与预览、开关互斥、主机和 cgroup 采样、进程配置、指标聚合。DP 模拟设备与会话，Rank 计数使用构造文件 |
-| [run_hicache_config.py:242](../../test/distributed/run_hicache_config.py#L242) | 13 | `--native-check` 指向 `weaveinfer_hicache_check`。C++ 核对预算、池布局、生命周期、申请失败与快照分块 |
+| [run_hicache_config.py:130](../../test/distributed/run_hicache_config.py#L130) | 45 | 正式参数、模型配置与预览、开关互斥、主机和 cgroup 采样、进程配置、指标聚合。DP 模拟设备与会话，Rank 计数使用构造文件 |
+| [run_hicache_config.py:248](../../test/distributed/run_hicache_config.py#L248) | 13 | `--native-check` 指向 `weaveinfer_hicache_check`。C++ 核对预算、池布局、生命周期、申请失败与快照分块 |
 | [run_hicache_store.py:11](../../test/distributed/run_hicache_store.py#L11) | 48 | `--native-check` 指向 `weaveinfer_hicache_store_check`。正式 C++ 目录、策略、饥饿保护、队列压力、取消清理、回载与重试、成本标定。搬运器使用主机内存和注入事件 |
 | [run_hicache_roundtrip.py:14](../../test/distributed/run_hicache_roundtrip.py#L14) | 9 | [hicache_replay.cpp:53](../../test/distributed/hicache_replay.cpp#L53) 用两层各一个 K/V 页，交叉三种写入策略与三种搬运方式。强制覆盖原页后逐字节核对回载、发布与回收 |
 | [run_hicache_roundtrip.py:27](../../test/distributed/run_hicache_roundtrip.py#L27) | 3 | `roundtrip --decisions` 单独执行 [GPU 三种回载边界](../../test/distributed/hicache_replay.cpp#L307)，使用真实页和构造的计算成本 |

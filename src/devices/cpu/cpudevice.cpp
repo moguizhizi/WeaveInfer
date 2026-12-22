@@ -11334,7 +11334,6 @@ ops += (long long)lines * inputDim * interDim * 2;
         const weaveinfer::FloatDict &floatParams, const weaveinfer::IntDict &intParams) {
         PagedCacheManager &manager = *(PagedCacheManager*)datas.find("pagedCacheManager")->second;
         Data **pastKeys = (Data**)(datas.find("pastKeys")->second);
-        Data **pastValues = (Data**)(datas.find("pastValues")->second);
         Data &insertIndexs = *(datas.find("insertIndexs")->second);
         Data &insertPositions = *(datas.find("insertPositions")->second);
         int batch = intParams.find("pastKeys___batch") != intParams.end() ? intParams.find("pastKeys___batch")->second : 1;
@@ -11356,18 +11355,7 @@ ops += (long long)lines * inputDim * interDim * 2;
             }
         }
 
-        std::vector<int> previewNewPages;
-        previewNewPages.reserve(newPageCount);
-        if (newPageCount > 0) {
-            std::lock_guard<std::mutex> guard(manager.pageIndexLocker);
-            for (int i = 0; i < newPageCount && i < (int)manager.freePages.size(); i++) {
-                previewNewPages.push_back(manager.freePages[(int)manager.freePages.size() - 1 - i]);
-            }
-            int trieOffset = newPageCount - (int)previewNewPages.size();
-            for (int i = 0; i < trieOffset && i < (int)manager.triePages.size(); i++) {
-                previewNewPages.push_back(manager.triePages[(int)manager.triePages.size() - 1 - i]);
-            }
-        }
+        const auto previewNewPages = manager.PrepareAppendPages(newPageCount);
         AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
                         "CpuGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
 

@@ -27,7 +27,7 @@
 | 设备传输 | CUDA C++ 用异步 DMA 或访问映射主机内存的 CUDA Kernel 搬运，通过流和事件保护源与目标。CPU 构建可用主机内存执行目录测试 | [hicache_transfer.cu:28](../../src/devices/cuda/hicache_transfer.cu#L28)、[hicache_transfer.cu:76](../../src/devices/cuda/hicache_transfer.cu#L76) |
 | 回载与调度 | C++ 计算连续前缀、估计传输与重算耗时，保留候选页引用。回载按层提交，同一源和相同只读目标可共用在途事件。单批失败最多重试一次 | [hicache_paged.cpp:136](../../src/hicache_paged.cpp#L136)、[hicache_paged.cpp:194](../../src/hicache_paged.cpp#L194)、[hicache_paged.cpp:265](../../src/hicache_paged.cpp#L265)、[hicache_store.cpp:588](../../src/hicache_store.cpp#L588)、[hicache_store.cpp:652](../../src/hicache_store.cpp#L652) |
 | 线程调度 | C++ 在准入时等待所需页全部就绪，在本批前向前最多预取下一条请求。对压缩过的 SWA 沿用模型窗口快照，通用索引只登记从首 Token 开始的完整页 | [basellm.cpp:592](../../src/models/basellm.cpp#L592)、[basellm.cpp:629](../../src/models/basellm.cpp#L629)、[basellm.cpp:2558](../../src/models/basellm.cpp#L2558) |
-| 混合注意力 | Qwen3.5 CUDA 路径的 C++ 代码按配置生成独立的状态快照。L1 移出时保留 L2 快照形状和分片信息，恢复后深拷贝给可写请求 | [qwen3_5.cpp:3836](../../src/models/qwen3_5.cpp#L3836)、[qwen3_5.cpp:3857](../../src/models/qwen3_5.cpp#L3857)、[qwen3_5.cpp:3894](../../src/models/qwen3_5.cpp#L3894)、[qwen3_5.cpp:7173](../../src/models/qwen3_5.cpp#L7173) |
+| 混合注意力 | Qwen3.5 CUDA 路径的 C++ 代码按配置生成独立的状态快照。L1 移出时保留 L2 快照形状和分片信息，恢复后深拷贝给可写请求 | [qwen3_5.cpp:3837](../../src/models/qwen3_5.cpp#L3837)、[qwen3_5.cpp:3858](../../src/models/qwen3_5.cpp#L3858)、[qwen3_5.cpp:3898](../../src/models/qwen3_5.cpp#L3898)、[qwen3_5.cpp:7178](../../src/models/qwen3_5.cpp#L7178) |
 | 进程并行 | Qwen3 执行器中的 C++ 调度逻辑用 NCCL 协商 TP 共同长度。Attention DP/EP 按本地副本恢复。分层开启后登记已计算的 Decode 完整页，读取每层 KV 前等待本层事件 | [qwen3_layer.cu:343](../../src/distributed/qwen3_layer.cu#L343)、[qwen3_layer.cu:429](../../src/distributed/qwen3_layer.cu#L429)、[qwen3_layer.cu:793](../../src/distributed/qwen3_layer.cu#L793) |
 | PD 交接 | C++ 复用已预留的 D 端目标页，按已完成的本地恢复长度裁剪双方传输清单，沿用原有导出引用与传输协议 | [pd_service.cpp:314](../../src/distributed/pd_service.cpp#L314)、[pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250) |
 | 可观测性 | C++ 汇总传输、容量和调度计数，Python 聚合本地 Rank 并在开启指标的服务上输出 Prometheus 文本 | [hicache_store.cpp:770](../../src/hicache_store.cpp#L770)、[server.py:318](../../tools/weaveinfer/server.py#L318)、[qwen3_process_server.py:552](../../tools/weaveinfer/qwen3_process_server.py#L552) |
@@ -178,7 +178,7 @@ flowchart TD
 | `write_through_selective`（选择性直写） | 建议同一前缀首次缓存计 1，另一个请求复用时计 2，达到 2 再提交备份 | 减少一次性写入。若第二次使用前 GPU 已淘汰该前缀，CPU 也没有副本 |
 | `write_back`（写回） | GPU 选中要淘汰的 KV 且 CPU 尚无有效副本时才提交备份 | 留在 GPU 的 KV 不必提前传输，回收显存时可能需要等拷贝完成 |
 
-**状态快照也按上表判断入队时机。** 现有 Qwen3.5 在复制快照时转到 CPU，见 [qwen3_5.cpp:3750](../../src/models/qwen3_5.cpp#L3750)。新分层路径先在 GPU 保留独立快照，包含恢复所需的递归状态和卷积历史（如有）。直写在首次符合条件时入队，选择性直写在复用达标时入队，写回在快照被选中淘汰时入队。
+**状态快照也按上表判断入队时机。** 现有 Qwen3.5 在复制快照时转到 CPU，见 [qwen3_5.cpp:3747](../../src/models/qwen3_5.cpp#L3747)。新分层路径先在 GPU 保留独立快照，包含恢复所需的递归状态和卷积历史（如有）。直写在首次符合条件时入队，选择性直写在复用达标时入队，写回在快照被选中淘汰时入队。
 
 等待期间要计入 GPU 占用，不能引用下一步会覆盖的运行状态。旧路径和新队列不得重复备份同一份快照。混合模型复用前缀时的约束见[第 6 章](#reload-flow)。
 
@@ -206,9 +206,11 @@ flowchart TD
 
 - 显式指定 `--prefix-cache-snapshot-interval-tokens N` 时，`N` 为正整数。按请求中已计算的前缀长度，在 `N`、`2N`、`3N` 等位置保存各线性层的状态。Prefill 分块、切换到 Decode 或从前缀恢复时不重新计数。跨过多个边界时须在对应位置取到真实状态，不能用末尾状态补写。
 - 混合模型需要与普通 KV 页共同恢复，`N` 必须是实际页长的整数倍，否则启动报错。纯线性模型无需对齐普通 KV 页。普通 KV 页大小和满页规则保持不变。
-- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [hicache.py:54](../../tools/weaveinfer/hicache.py#L54)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3658](../../src/models/qwen3_5.cpp#L3658) 和 [qwen3_5.cpp:7056](../../src/models/qwen3_5.cpp#L7056)。
+- 两个间隔参数在命令行同时指定时报错。显式 Token 参数优先于页数环境变量。省略 Token 参数时沿用原页数配置和模型的首次快照规则。现有入口见 [hicache.py:54](../../tools/weaveinfer/hicache.py#L54)，Qwen3.5 CUDA 默认间隔及首次例外见 [qwen3_5.cpp:3666](../../src/models/qwen3_5.cpp#L3666) 和 [qwen3_5.cpp:7217](../../src/models/qwen3_5.cpp#L7217)。
 
 例如 `N=256`，Prompt 600 个 Token，之后再计算 200 个 Decode Token。生成快照的位置为 256、512、768。`prompt` 只允许前两份进入卸载策略判断，`all` 允许三份。切换范围不改变快照生成位置。
+
+**单草稿 MTP 的快照需要匹配后继 Token。** 主模型在位置 N 的状态取决于前 N 个 Token。MTP 的输入向右移动一位，末行还取决于第 N+1 个 Token。[C++ 登记](../../src/models/qwen3_5.cpp#L7197)在提示刚好结束时等采样结果写入，按前 N+1 项去重。[GPU 查找](../../src/models/qwen3_5.cpp#L4092)核对相同输入，[CPU 登记](../../src/models/qwen3_5.cpp#L3828)与[回查](../../src/models/qwen3_5.cpp#L3884)将后继标识纳入草稿快照键。后继不同时可以回退到更早的共同位置。普通 KV 页仍按 N 项匹配。CUDA C++ 负责原有状态复制与回载，Python 仅用于组织测试、比对生成及快照证据。
 
 <a id="io-backend"></a>
 
@@ -610,7 +612,7 @@ $$
 
 - C++ 在同一缓存的在途回载由零变为非零时[开始计时](../../src/hicache_store.cpp#L659)，归零后按不同物理批次的总有效字节数除以主机跨度[更新一次带宽](../../src/hicache_store.cpp#L191)。共享等待和重试不重复计费，任一批最终失败就舍弃该区间。该速率为 estimated，可能包含排队、逐层计算和主机确认延迟。持续有请求在途时，直到归零才产生新样本。
 - Qwen3 进程执行器的 CUDA C++ 主机逻辑只上报[无前缀复用的完整 Prefill](../../src/distributed/qwen3_layer.cu#L420)。C++ [过滤单 Token 及无效耗时](../../src/hicache_store.cpp#L743)。独立的 128 Token 输入仍可参与标定，命中后只剩 128 Token 的后缀不参与。原有 CUDA C++ 传输流、事件和逐层等候顺序保持不变。
-- Qwen3.5 专用调度器使用 C++ [筛选整批无复用的文本预填充](../../src/models/qwen3_5.cpp#L17853)，仅在整批返回有效 Token 后[上报一次实际计算量与耗时](../../src/models/qwen3_5.cpp#L18351)。不计入草稿验证、单 Token、已复用的后缀或多模态批次。CUDA C++ 搬运与模型计算保持原有执行顺序。Python 测试读取调度和回载计数，不参与实际决策。
+- Qwen3.5 专用调度器使用 C++ [筛选整批无复用的文本预填充](../../src/models/qwen3_5.cpp#L17862)，仅在整批返回有效 Token 后[上报一次实际计算量与耗时](../../src/models/qwen3_5.cpp#L18360)。不计入草稿验证、单 Token、已复用的后缀或多模态批次。CUDA C++ 搬运与模型计算保持原有执行顺序。Python 测试读取调度和回载计数，不参与实际决策。
 - 两种速率分别积累 [5 个有效样本](../../src/hicache_store.cpp#L752) 后参与决策，后续各按旧值 80%、新值 20% 平滑。大量命中且缺少完整 Prefill 时可能持续选择最长前缀。C++ [分页决策计数](../../src/hicache_paged.cpp#L184)将成本比较 `calibrated_choices` 和缺少标定 `fallback_choices` 分开，强制对照不计入两者。以上按本地候选统计，实际复用量以协商和发布后的计数为准。
 - Python [服务](../../tools/weaveinfer/process_tp.py#L338)和[端到端测试](../../test/distributed/run_hicache_e2e.py#L29)共用[逻辑计数规则](../../tools/weaveinfer/hicache.py#L184)。普通 TP 按 Rank 0 统计逻辑 Token、方案及估时与回退次数，独立 Attention 副本逐个累计。物理传输字节和标定样本逐分片统计。核对多卡一致性时还需分别查看各 Rank 的原始值。
 - [Qwen3 串行入口](../../src/distributed/qwen3_layer.cu#L377)没有提供上一批剩余计算量。等大 Full KV 页在此路径上通常只能比较全量和重算。Python 测试入口编排三种决策，C++ 用构造的计算成本和真实设备页验证[恢复边界](TEST_SCENARIOS.md#reload-decision)，模型端到端性能另测。
@@ -632,6 +634,8 @@ $$
 2. 空间不足时，沿用 GPU 页管理器回收可释放的页。若所需页正在等待卸载，按[卸载队列优先级](#offload-queue)加急原任务。
 3. 仍无法满足本次分配时，撤销本次临时预留，暂缓请求准入。资源可用后重新匹配，避免使用已被淘汰的副本。
 4. 提交前复核 CPU 副本并取得保护引用，分配并保护 GPU 目标空间。若副本已失效或入队失败，撤销本次未提交的预留，重新调度。已提交的任务仍按[传输保护规则](#reload-protection)处理。
+
+**追加写入前先确定本批物理页。** [CPU](../../src/devices/cpu/cpudevice.cpp#L11358)与 [CUDA 后端](../../src/devices/cuda/cudadevice.cpp#L9728)的 C++ 参数生成都调用[同一选页逻辑](../../src/fastllm.cpp#L6057)。先从空闲池取页，不足时按[正式分配规则](../../src/fastllm.cpp#L6028)模拟逐个移除无引用叶子。若子节点已全部预选，父节点才可成为后续候选。最近使用次序相同时按页号升序选择。预选不提前修改索引、淘汰计数或引用，覆盖之前先兑现旧页传输保护。CUDA C++ 按提交的页号和偏移写入设备 KV。单调度线程保证这次追加与正式领页之间没有其他分配者。Python 仅汇总页号、偏移和推理结果。
 
 <a id="reload-queue"></a>
 

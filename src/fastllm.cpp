@@ -6019,6 +6019,71 @@ namespace weaveinfer {
     }
 
     /**
+     * 在持有页池锁时选择可覆盖的前缀叶子，预选和实际分配共用相同规则。
+     * @param pool 当前层的物理页池。
+     * @param pages 尚可选择的候选页，预选多页时按真实移除顺序更新副本。
+     * @param removed 已模拟移除的子节点数，实际分配时传空指针。
+     * @return 候选下标，负数表示没有安全页。
+     */
+    static int SelectPrefixLeaf(const PagedCacheManager &pool, const std::vector<int> &pages,
+                                const std::unordered_map<CacheTrieNode*, size_t> *removed = nullptr) {
+        int best = -1;
+        for (int i = 0; i < (int)pages.size(); ++i) {
+            int page = pages[i];
+            if (pool.pageRefCount[page] != 0) continue;
+            auto it = pool.pageToTrieNode.find(page);
+            if (it == pool.pageToTrieNode.end()) return i;
+            auto *node = it->second;
+            if (!node->children.empty()) {
+                if (!removed) continue;
+                auto n = removed->find(node);
+                if (n == removed->end() || n->second != node->children.size()) continue;
+            }
+            if (best < 0 || pool.pageLastUsed[page] < pool.pageLastUsed[pages[best]] ||
+                (pool.pageLastUsed[page] == pool.pageLastUsed[pages[best]] && page < pages[best])) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 为批量 Decode 生成即将写入的物理页号，按顺序模拟叶子淘汰。
+     * 调度器串行执行预选、写入与领页。只兑现旧内容的搬运保护，不提前修改索引、
+     * 引用或淘汰计数。候选不足时在首次写入前报错。
+     * @param count 本批需要新页的请求数，零表示全部追加到已有页。
+     * @return 按请求顺序排列的物理页号。
+     */
+    std::vector<int> PagedCacheManager::PrepareAppendPages(int count) {
+        if (count < 0) throw std::invalid_argument("negative append page count");
+        if (!count) return {};
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (count > FreePageCount()) throw std::runtime_error("insufficient append pages");
+
+        std::vector<int> result;
+        result.reserve(count);
+        for (auto it = freePages.rbegin(); it != freePages.rend() && (int)result.size() < count; ++it)
+            result.push_back(*it);
+
+        if ((int)result.size() < count) {
+            auto pages = triePages;
+            std::unordered_map<CacheTrieNode*, size_t> removed;
+            while ((int)result.size() < count) {
+                int idx = SelectPrefixLeaf(*this, pages, &removed);
+                if (idx < 0) throw std::runtime_error("no unreferenced prefix leaf for append");
+                int page = pages[idx];
+                result.push_back(page);
+                auto it = pageToTrieNode.find(page);
+                if (it != pageToTrieNode.end() && it->second->parent) ++removed[it->second->parent];
+                pages[idx] = pages.back();
+                pages.pop_back();
+            }
+        }
+        for (int page : result) RetireTransfer(page);
+        return result;
+    }
+
+    /**
      * 优先分配空闲页，耗尽时按LRU回收无引用的前缀叶子页。
      *
      * 只读预览与实际分配采用相同选择规则，预览不修改引用、索引或使用顺序。
@@ -6048,22 +6113,7 @@ namespace weaveinfer {
         }
 
         // 无索引的页先复用；有效叶子按实际使用顺序选择，不能按容器尾部顺序淘汰。
-        int selected = -1;
-        for (int i = 0; i < (int)this->triePages.size(); ++i) {
-            int candidate = this->triePages[i];
-            if (this->pageRefCount[candidate] != 0) continue;
-            auto it = this->pageToTrieNode.find(candidate);
-            if (it == this->pageToTrieNode.end()) {
-                selected = i;
-                break;
-            }
-            if (it->second->children.empty() &&
-                (selected < 0 || this->pageLastUsed[candidate] < this->pageLastUsed[this->triePages[selected]] ||
-                 (this->pageLastUsed[candidate] == this->pageLastUsed[this->triePages[selected]] &&
-                  candidate < this->triePages[selected]))) {
-                selected = i;
-            }
-        }
+        int selected = SelectPrefixLeaf(*this, triePages);
         if (selected < 0) {
             throw std::runtime_error("PagedCacheManager::GetUnusedPageIndex: no unreferenced prefix leaf");
         }

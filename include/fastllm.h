@@ -814,6 +814,8 @@ namespace weaveinfer {
 
             void SetMaxPages(int maxPages);
             int GetUnusedPageIndex(bool pick);
+            /** 批量追加前按分配顺序预选页面并等待旧内容的传输结束。 */
+            std::vector<int> PrepareAppendPages(int count);
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);

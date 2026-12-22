@@ -381,7 +381,9 @@ void BindServiceTransfer(Handlers &h) {
                 get(s, "transfers").attr("cancel")(id);
             else
                 s.attr(str(get(s, "role")) == "p" ? "_release_source" : "_release_target")(r);
-            drained = flag(r, "complete") || flag(r, "released") || !flag(r, "started");
+            // push 的任务登记在 P 端。D 本地没有任务，仍要等 P 确认排空才能归还目标页。
+            const bool remotePush = str(get(s, "role")) == "d" && str(get(id, "mode")) == "push";
+            drained = flag(r, "complete") || flag(r, "released") || (!remotePush && !flag(r, "started"));
         }
         if (str(get(s, "role")) == "d" && str(get(id, "mode")) == "push" && !flag(r, "complete")) {
             O result = rpc(s, get(r, "peer_url"), "/internal/cancel", D("identity"_a = asdict(id)),

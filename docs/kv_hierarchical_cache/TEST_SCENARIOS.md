@@ -602,6 +602,17 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 
 结果见[第五批](../../project/TODO.md#kv-20b6)和[第六批](../../project/TODO.md#kv-20b7)。范围限进程内独立队列，不覆盖 TP 进程间协议、不同请求的自动合批或上层按计算依赖排序。
 
+<a id="kv-visibility"></a>
+
+### 第七、八批在途写入、发布与局部重试
+
+[Python 驱动](../../test/distributed/run_hicache_visibility.py#L132)接收 `--build`、`--model`、`--output`，按 Eager 与 Decode CUDA Graph 分组。TP1 每组 11 项，共 22 项。单独复测用 `--backend`、`--only`，自动包含对应无缓存基准。每项按 A、B、A、C、A 连续推理。A 为 129 Token，B、C 各 641 Token，池容量 768，页长 128，固定贪心输出 8 Token。每次请求均与同后端基准逐级比较，核对第三、五个请求的前缀和计数差。
+
+- 第七批每种执行模式各含无缓存基准、已完成写入和待确认写入。[C++ 测试进程](../../test/distributed/hicache_visibility.cpp#L68)把 A 的原始 KV 复制到独立 GPU 缓冲区，再通过正式缓存提交 Direct 卸载。待确认组只延迟非阻塞完成通知，直至正式目录查询返回。检查未完成副本不可命中、重算长度和后续复访。
+- 第八批每种执行模式各含整批预等待、逐层等待，以及分量 0、5、55 分别在提交前、完成后失败一次。使用[独立线程](../../test/distributed/hicache_visibility.cpp#L54)在第 3 层 V 确认前、发布前后查询 56 个 GPU 页索引。前两个边界均不应命中，发布后全部可见。对照[调用与重试轨迹](../../test/distributed/run_hicache_visibility.py#L58)，要求重试源与目的地址保持不变，其他分量不重传，有效字节不重复计数。
+
+独立 worker 使用链接包装记录 C++ 调用，实际数据由正式 CUDA C++ Direct 搬运。只在第三次请求构造条件。这里测量的是功能与调用顺序，不用于判断 GPU 各层实际算完的时间、设备硬故障或性能收益。
+
 <a id="startup-checks"></a>
 
 ### 可执行检查入口

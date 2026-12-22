@@ -141,8 +141,8 @@ def check_path(sample, policy, scenario):
     require(delta["matched_tokens"] == PREFIX and prefix["last_reused_tokens"] == reused == sample["planned"]
             and prefix["last_computed_tokens"] == LENGTH - reused and 0 <= reused <= PREFIX and reused % PAGE == 0,
             "CPU hit, plan or actual reuse mismatch")
-    require(delta["reload_bytes"] == reused * sample["bytes_per_token"] and
-            bool(delta["reload_batches"]) == bool(reused), "physical H2D mismatch")
+    require(sample["bytes_per_token"] > 0 and delta["reload_bytes"] == reused * sample["bytes_per_token"] and
+            (delta["reload_batches"] > 0 if reused else delta["reload_batches"] == 0), "physical H2D mismatch")
     require(delta["calibrated_choices"] == int(policy == "dynamic") and not delta["fallback_choices"],
             "missing calibrated decision or unexpected fallback")
     if policy == "dynamic":
@@ -154,6 +154,8 @@ def check_path(sample, policy, scenario):
     require(all(delta["decisions_" + key] == int(key == actual) for key in choices), "decision counter mismatch")
     expected = dict(longest="full", dynamic=scenario, recompute="recompute")[policy]
     require(actual == expected, f"未触发目标分支，期望 {expected}，实际 {actual}，复用 {reused}/{PREFIX}")
+    # 零回载可能从未创建该计数器。保留原始稀疏 delta，只在物理字节和决策核对后取值。
+    return delta["reload_bytes"]
 
 
 def run_trial(args, worker, tokenizer, queries, ref, row, sample):
@@ -198,7 +200,10 @@ def conclude(rows):
     for row in rows:
         samples = row["samples"]
         if len(samples) != REPEATS or any(s["status"] != "PASS" for s in samples):
+            row["status"] = "FAIL"
+            print(row["case"], "FAIL", row.get("reason", "样本不完整"))
             continue
+        transferred = sum(check_path(s, row["policy"], row["scenario"]) for s in samples)
         times = [s["ttft_ms"] for s in samples]
         backend = {s["backend"] for s in samples}
         if len(backend) != 1:
@@ -207,7 +212,7 @@ def conclude(rows):
         row.update(status="PASS", backend="TP1 Eager " + next(iter(backend)), decision=samples[0]["decision"],
                    ttft_median_ms=statistics.median(times), ttft_p95_ms=max(times),
                    matched_tokens=PREFIX * REPEATS, reused_tokens=sum(s["planned"] for s in samples),
-                   reload_bytes=sum(s["delta"]["reload_bytes"] for s in samples),
+                   reload_bytes=transferred,
                    calibrated_choices=sum(s["delta"].get("calibrated_choices", 0) for s in samples),
                    fallback_choices=0, tokens_per_second=1000 / statistics.median(times))
         timing = stats(times, row["ttft_median_ms"])
@@ -241,18 +246,69 @@ def conclude(rows):
                   (speedup, statistics.median(diffs), wins, REPEATS), verdict)
 
 
+def recover(source, out):
+    """/** 从汇总异常前已保存的样本重建报告，保留原始失败记录，不调用编译器、模型或 GPU。
+     * @param source 原始专项运行目录，只读。
+     * @param out 本次恢复的独立目录。
+     * @return 两组各三种策略均有五次有效记录时返回零，否则返回非零。
+     */"""
+    original = json.loads((source / "summary.json").read_text())
+    rows, meta = original["cases"], original["metadata"]
+    error = meta.get("error", "")
+    require(error.rstrip().endswith("KeyError: 'reload_bytes'") and "in conclude" in error,
+            "原报告并非零回载汇总异常，保留原失败状态")
+    meta.update(source_run=str(source), source_exit_code=(source / "exit_code").read_text().strip(),
+                source_error=meta.pop("error"), recovery_git=os.getenv("KV_BENEFIT_REV"),
+                recovery_command=shlex.join([sys.executable, *sys.argv]), execution_complete=False)
+    expected = {(s, p) for s in SCENARIOS for p in POLICIES}
+    try:
+        require(len(rows) == len(expected) == meta["expected_case_count"] and
+                {(r["scenario"], r["policy"]) for r in rows} == expected, "用例不完整或重复")
+        for row in rows:
+            scenario, policy = row["scenario"], row["policy"]
+            name = f"{scenario}_{policy}"
+            require(row["case"] == name and row["concurrent_tokens"] == SCENARIOS[scenario],
+                    f"{name} 配置不匹配")
+            row["status"] = "FAIL"
+            for i, sample in enumerate(row["samples"], 1):
+                key = f"{name}_{i}"
+                require(sample["directory"] == key, f"{key} 样本位置不匹配")
+                if sample["status"] != "PASS":
+                    continue
+                checks = sample["comparisons"]
+                names = {"primary", "companion"} if SCENARIOS[scenario] else {"primary"}
+                require(set(checks) == names and all(c["status"] == "PASS" and c["accepted_by"] in
+                        ("exact", "top5", "top5_near_tie") for c in checks.values()), f"{key} 输出未通过")
+                require(sample["backend"] == sample["prefix"]["attention_backend"] and
+                        math.isfinite(sample["ttft_ms"]) and sample["ttft_ms"] > 0, f"{key} 计时或后端异常")
+        conclude(rows)
+        meta["execution_complete"] = all(len(r["samples"]) == REPEATS for r in rows)
+    except Exception:
+        meta["error"] = traceback.format_exc()
+        print(meta["error"], file=sys.stderr)
+    status = save_report(out, rows, meta)
+    print("恢复汇总", sum(row["status"] == "PASS" for row in rows), "/6", status)
+    return int(status != "PASS")
+
+
 def main():
     """/** 同一命令完成六个用例，独立失败保留证据，失败或缺测一律非零退出。 */"""
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("build", "model", "output"):
-        parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--architecture", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--recover", type=Path, help="只重建既有零回载汇总异常的报告")
+    parser.add_argument("--build", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--architecture")
     args = parser.parse_args()
-    args.build, args.output, args.model = (p.resolve() for p in (args.build, args.output, args.model))
-    out = args.output
+    out = args.output = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     require(not any((out / name).exists() for name in ("worker", "benefit.o", "summary.json", "reference")),
             "fresh run directory required")
+    if args.recover:
+        return recover(args.recover.resolve(), out)
+    if not (args.build and args.model and args.architecture):
+        parser.error("measurement requires --build, --model and --architecture")
+    args.build, args.model = args.build.resolve(), args.model.resolve()
     queries = list(prompts())
     meta = dict(report_title="动态回载首 Token 收益专项", expected_case_count=6,
                 report_description="PASS 仅表示实测路径和输出通过。首 Token 加速比为同场景最长回载中位数除以当前中位数。"

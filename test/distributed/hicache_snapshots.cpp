@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -178,10 +180,80 @@ void Run(const std::string &name) {
     cache->Clear();
     Check(!cache->Stats()["used_bytes"] && !errors && compared, "snapshot mismatch or host leak");
 }
+/** 读入独立停算留存的 24 层原始状态，改变源和目标间隙，经正式回载队列逐字节校验。 */
+void Layout(const std::string &name) {
+    constexpr size_t guard = 4096, count = 48, unit = 65536, bytes = 24*17*unit;
+    auto file = std::getenv("WEAVEINFER_TEST_STATE");
+    Check(file && *file, "missing state input");
+    std::ifstream input(file, std::ios::binary);
+    std::vector<uint8_t> raw(bytes);
+    input.read(reinterpret_cast<char*>(raw.data()), raw.size());
+    Check(input && input.peek() == std::ifstream::traits_type::eof(), "wrong input length");
+    size_t hostGap = name.at(7) == '1' ? guard : 0;
+    size_t deviceGap = name.at(8) == '1' ? guard : 0;
+    backend = name.substr(name.rfind('_')+1);
+    size_t hostSize = bytes+guard*2+(count-1)*hostGap;
+    size_t deviceSize = bytes+guard*2+(count-1)*deviceGap;
+    Cuda(cudaSetDevice(0));
+    auto host = hc::Pinned(hostSize);
+    std::memset(host.get(), 0x3c, hostSize);
+    uint8_t *ptr = nullptr;
+    Cuda(cudaMalloc(reinterpret_cast<void**>(&ptr), deviceSize));
+    std::shared_ptr<uint8_t> device(ptr, [](uint8_t *p){ cudaFree(p); });
+    std::vector<uint8_t> expected(deviceSize, 0xa5), actual(deviceSize);
+    Cuda(cudaMemcpy(ptr, expected.data(), deviceSize, cudaMemcpyHostToDevice));
+    Cuda(cudaDeviceSynchronize());
+
+    std::vector<hc::Copy> copies;
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t n = (i%2 ? 16 : 1)*unit;
+        size_t dst = guard+offset+i*deviceGap, src = guard+offset+i*hostGap;
+        std::memcpy(host.get()+src, raw.data()+offset, n);
+        std::memcpy(expected.data()+dst, raw.data()+offset, n);
+        copies.push_back({ptr+dst, host.get()+src, n, 0});
+        offset += n;
+    }
+    std::vector<uint8_t> source(host.get(), host.get()+hostSize);
+    hc::Config config;
+    config.enabled = config.metrics = true;
+    config.ioBackend = backend;
+    config.processBytes = hostSize;
+    auto cache = std::make_shared<hc::Cache>(hc::Runtime(config));
+    Check(cache->Load(copies)(true), "incomplete reload");
+    auto counters = cache->Stats();
+    Check(counters["reload_batches"] == 2 && counters["reload_bytes"] == bytes &&
+          !counters["reload_retries"] && !counters["reload_failures"], "unexpected reload accounting");
+    Cuda(cudaMemcpy(actual.data(), ptr, deviceSize, cudaMemcpyDeviceToHost));
+    auto compare = [](const uint8_t *a, const uint8_t *b, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            double delta = std::abs(int(a[i])-int(b[i]));
+            errors += delta != 0;
+            total += delta;
+            maximum = std::max(maximum, delta);
+        }
+        compared += n;
+    };
+    compare(actual.data(), expected.data(), deviceSize);
+    compare(host.get(), source.data(), hostSize);
+    evidence["reload_bytes"] = double(bytes);
+    evidence["host_gap"] = int(hostGap);
+    evidence["device_gap"] = int(deviceGap);
+    Check(paths.size() == 2 && !errors, "payload, guard or path mismatch");
+}
 } // namespace
 
 hc::Completion TestTransfer(const std::vector<hc::Copy> &copies, bool read, const std::string &choice,
                             std::string *selected) {
+    if (copies.size() == 32 || copies.size() == 16) {
+        Check(read && choice == backend && copies.size() == (paths.empty() ? 32u : 16u), "unexpected split");
+        std::string path;
+        auto event = RealTransfer(copies, read, choice, &path);
+        paths.emplace_back("H2D/"+path);
+        if (selected) *selected = path;
+        Check(path == (choice == "auto" ? "direct" : choice), "unexpected layout backend");
+        return event;
+    }
     Check(copies.size() == layers*2 && choice == backend, "unexpected snapshot transfer");
     for (int i = 0; i < layers*2; ++i)
         Check(copies[i].gpu == 0 && copies[i].bytes == (i%2 ? 512 : 192)*sizeof(float), "component layout");
@@ -209,7 +281,11 @@ hc::Completion TestTransfer(const std::vector<hc::Copy> &copies, bool read, cons
 int main(int argc, char **argv) {
     if (argc != 3 || std::string(argv[1]) != "snapshots") return 2;
     int code = 0;
-    try { Run(argv[2]); }
+    bool layout = std::string(argv[2]).find("layout_") == 0;
+    try {
+        if (layout) Layout(argv[2]);
+        else Run(argv[2]);
+    }
     catch (const std::exception &e) {
         evidence["error"] = e.what();
         std::cerr << argv[2] << ": " << e.what() << '\n';
@@ -217,7 +293,7 @@ int main(int argc, char **argv) {
     }
     evidence["case"] = argv[2];
     evidence["paths"] = paths;
-    evidence["verified_bytes"] = double(compared*sizeof(float));
+    evidence["verified_bytes"] = double(compared*(layout ? 1 : sizeof(float)));
     evidence["compared_elements"] = double(compared);
     evidence["max_abs_error"] = maximum;
     evidence["mean_abs_error"] = compared ? total/compared : 0;

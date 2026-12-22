@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""第九批 Qwen3.5 快照接口测试。输入为指定 GPU 状态，无模型权重或生成。"""
+"""第九批构造状态，或第十五批用第十三批的真实 Qwen3.5 快照测试地址布局。"""
 
 import argparse
 import hashlib
@@ -21,11 +21,14 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
     parser.add_argument("--only", nargs="+")
+    parser.add_argument("--states-from", type=Path, help="第十三批通过的报告目录")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.build = args.build.resolve()
     cases = [f"{p}_{scope}_{io}" for p in POLICIES for scope in ("prompt", "all") for io in BACKENDS]
     cases += ["alignment", "legacy", "submit", "done"]
+    if args.states_from:
+        cases = [f"layout_{h}{d}_{io}" for h in (0,1) for d in (0,1) for io in BACKENDS]
     require(len(set(cases)) == len(cases) <= 50, "用例数量或名称错误")
     if args.only:
         require(set(args.only) <= set(cases), "未知场景")
@@ -45,6 +48,21 @@ def main():
     rows = [dict(case=name, group="snapshots", backend="未执行", status="SKIP") for name in cases]
     save_report(args.output, rows, meta)
     try:
+        if args.states_from:
+            origin = args.states_from.resolve()
+            meta.update(report_title="KV 第十五批 真实状态地址布局",
+                        report_description="卷积历史和递归状态共 48 个分量，逐字节检查源、目标与保护区。")
+            report = json.loads((origin/"summary.json").read_text())
+            require(report["complete"] and report["status"] == "PASS" and
+                    (origin/"exit_code").read_text().strip() == "0", "独立停算未通过")
+            row = next(x for x in report["cases"] if x["case"] == "stop_800_256")
+            state = next(x for x in row["state_checks"] if x["position"] == 768)
+            file = origin/row["case"]/"state_768.bin"
+            digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            require(row["status"] == state["comparison"] == "PASS" and digest == state["sha256"]
+                    and [x["bytes"] for x in state["layout"]] == [65536,1048576]*24, "输入校验失败")
+            meta.update(state_file=str(file), state_sha256=digest, layout=state["layout"])
+            os.environ["WEAVEINFER_TEST_STATE"] = str(file)
         build(args, meta, False, "hicache_snapshots.cpp", trace_transfer=True)
     except Exception:
         meta.update(build_error=traceback.format_exc(), execution_complete=False)
@@ -56,6 +74,12 @@ def main():
         try:
             execute(args, row, None)
             require(row["paths"] and row["compared_elements"] > 0, "缺少实际路径或张量")
+            if args.states_from:
+                host, device = (int(x)*4096 for x in row["case"].split("_")[1])
+                require(row["host_gap"] == host and row["device_gap"] == device
+                        and row["verified_bytes"] == 2*state["bytes"] + 4*4096 + 47*(host+device),
+                        "地址间隙或保护区校验量错误")
+                row["command"] = f"WEAVEINFER_TEST_STATE={shlex.quote(str(file))} " + row["command"]
             row["backend"] = " ".join(dict.fromkeys(row["paths"]))
             row["status"] = "PASS"
         except Exception:
@@ -64,7 +88,7 @@ def main():
         print(f"[{i}/{len(rows)}]", row["case"], row["status"], row.get("backend"), flush=True)
         (args.output/(row["case"]+".json")).write_text(json.dumps(row, ensure_ascii=False, indent=2))
         status = save_report(args.output, rows, meta)
-    print("KV 第九批", sum(r["status"] == "PASS" for r in rows), "/", len(rows), status)
+    print(meta["report_title"], sum(r["status"] == "PASS" for r in rows), "/", len(rows), status)
     return int(status != "PASS")
 
 

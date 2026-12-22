@@ -21,12 +21,16 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
     parser.add_argument("--only", nargs="+")
-    parser.add_argument("--order", action="store_true")
+    select = parser.add_mutually_exclusive_group()
+    select.add_argument("--order", action="store_true")
+    select.add_argument("--append", action="store_true")
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.build = args.build.resolve()
     scenes = ("fifo", "gap2", "snapshot") if args.order else SCENES
     cases = [s+"_"+p for s in scenes for p in POLICIES]
+    if args.append:
+        cases = [d+"_"+s for d in ("cpu","cuda") for s in ("mixed","lru","chain","tie")]
     require(len(set(cases)) == len(cases) <= 50, "用例数量或名称错误")
     if args.only:
         require(set(args.only) <= set(cases), "未知场景")
@@ -46,7 +50,11 @@ def main():
     if args.order:
         meta.update(report_title="KV 第二十九批 三种策略的写入顺序",
                     report_description="同卡无缺口、先回收两页、同前缀页与等形状快照。每个对象有两个 32 KiB 分量。")
-    rows = [dict(case=name, group="writes", backend="CUDA D2H direct", status="SKIP") for name in cases]
+    if args.append:
+        meta.update(report_title="KV 第三十批 追加写入页号与实际领页一致性",
+                    report_description="混合页池、独立叶子、父子链及同龄页。每批追加到一个半满页并新领三页。")
+    rows = [dict(case=name, group="writes", backend=name.split("_")[0] if args.append else "CUDA D2H direct",
+                 status="SKIP") for name in cases]
     save_report(args.output, rows, meta)
     try:
         build(args, meta, False, "hicache_writes.cpp")

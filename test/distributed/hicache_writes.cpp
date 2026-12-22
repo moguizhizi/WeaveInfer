@@ -1,5 +1,6 @@
 // KV-15A、KV-16 系列专用检查。真实 GPU 页、目录、锁页预算和 D2H；只在指定场景控制完成可见性或分配失败。
 #include "fastllm.h"
+#include "executor.h"
 #include "hicache_store.h"
 #include "json11.hpp"
 #include <cuda_runtime_api.h>
@@ -26,6 +27,75 @@ void Check(bool ok, const char *reason) {
 
 void Cuda(cudaError_t result) {
     if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
+}
+
+/**
+ * 对照追加参数里的页号、旧内容保护兑现顺序及真实领页结果。
+ * @param name CPU 或 CUDA 后端与空闲池、叶子、父子链或同龄页场景。
+ */
+void Append(const std::string &name) {
+    const auto split = name.find('_');
+    const auto device = name.substr(0, split), scene = name.substr(split+1);
+    std::vector<int> retired, ids, expected;
+    PagedCacheManager pool;
+    pool.pageLen = page;
+    pool.SetMaxPages(4);
+    for (int i = 0; i < 4; ++i) ids.push_back(pool.GetUnusedPageIndex(true));
+    if (scene == "chain") {
+        pool.Record(std::vector<int>(page*3,7), {ids[0],ids[1],ids[2]});
+        pool.ReleasePageIndices({ids[2],ids[1],ids[0]});
+        expected = {ids[2],ids[1],ids[0]};
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            if (i || scene != "mixed") pool.Record(std::vector<int>(page,10+i), {ids[i]});
+        }
+        if (scene == "tie") {
+            pool.ReleasePageIndices({ids[2],ids[1],ids[0]});
+            expected = {ids[2],ids[1],ids[0]};
+        } else {
+            for (int i = 0; i < 3; ++i) pool.ReleasePageIndex(ids[i]);
+            expected = {ids[0],ids[1],ids[2]};
+        }
+    }
+    for (int id : expected) {
+        pool.transfers[id] = std::make_shared<hc::Fence>([&, id]() { retired.push_back(id); });
+    }
+
+    Data partial, empty, index, position;
+    partial.pageLen = empty.pageLen = page;
+    partial.pageIndex = {ids[3]};
+    partial.lastPageLen = 17;
+    Data *inputs[] = {&empty,&partial,&empty,&empty};
+    auto *executor = static_cast<Executor*>(GetExecutor());
+    executor->RunOnDevice(device, "GenerateAppendPagedCacheBatchParams",
+        {{"pagedCacheManager",&pool},{"pastKeys",reinterpret_cast<Data*>(inputs)},
+         {"insertIndexs",&index},{"insertPositions",&position}}, {}, {{"batch",4},{"pastKeys___batch",4}});
+    paths.emplace_back(device+"/append");
+    int got[4], offsets[4];
+    auto read = [&](Data &data, int *out) {
+        if (device == "cuda") {
+            Check(data.cudaData && data.dataDevice == DataDevice::CUDA, "expected device output");
+            Cuda(cudaMemcpy(out,data.cudaData,4*sizeof(int),cudaMemcpyDeviceToHost));
+        } else {
+            Check(data.cpuData && data.dataDevice == DataDevice::CPU, "expected host output");
+            std::memcpy(out,data.cpuData,4*sizeof(int));
+        }
+    };
+    read(index,got);
+    read(position,offsets);
+    evidence["preview"] = std::vector<int>(got,got+4);
+    evidence["offsets"] = std::vector<int>(offsets,offsets+4);
+    evidence["retired"] = retired;
+    Check(retired == expected && !pool.evictedPages && pool.FreePageCount()==3, "unsafe preview");
+    Check(got[1]==ids[3] && offsets[1]==17 && !offsets[0] && !offsets[2] && !offsets[3], "bad offset");
+    for (int k : {0,2,3}) {
+        int id = pool.GetUnusedPageIndex(true);
+        submitted.emplace_back(id);
+        Check(got[k]==id && id==expected[k ? k-1 : 0], "append page mismatch");
+    }
+    Check(retired==expected && !pool.FreePageCount(), "duplicate retirement");
+    pool.ReleasePageIndices(ids);
+    verified = sizeof(got)+sizeof(offsets);
 }
 
 /** 同一物理槽位含独立 K、V 页。写入前持有 GPU 页号，回收保护解除后才允许覆盖。 */
@@ -251,7 +321,11 @@ void Run(const std::string &name) {
 int main(int argc, char **argv) {
     if (argc != 3 || std::string(argv[1]) != "writes") return 2;
     int code = 0;
-    try { Run(argv[2]); }
+    try {
+        std::string name = argv[2];
+        if (name.rfind("cpu_",0)==0 || name.rfind("cuda_",0)==0) Append(name);
+        else Run(name);
+    }
     catch (const std::exception &e) {
         evidence["error"] = e.what();
         std::cerr << argv[2] << ": " << e.what() << '\n';

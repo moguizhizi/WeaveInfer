@@ -851,7 +851,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入失败提交批次的一次重试 | [TP2 单页](#kv-20h4a)、共享任务和[单卡多页](#kv-20b2)一次重试通过 | 部分通过 | 待核快照和逐层续算轨迹 |
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | [TP2 整组报错](#kv-20h4b)、共享错误传播和[后缀失败](#kv-20b4)后保护前缀、释放目标通过 | 部分通过 | 待核从有效前缀重算、故障范围不明和设备不可用 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | [TP2 取消](#kv-20h5a)、[首批](#kv-20b2)未就绪取消和[第二批](#kv-20b4)保留前缀及共享依赖通过 | 验收成功 | 首个依赖离开不阻塞其余读者，最后一个依赖释放前等设备事件完成 |
-| [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 已提供进程逐层等待及端到端对照 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
+| [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/performance/kv_hierarchical_cache.md#kv-overlap) | TP1 Eager，Direct，CPU 恢复 1792 Token | 第三批去重 5/5，计时与 CUPTI 分开采集 | 验收成功 | 限该负载。逐层等待 4/5 轮更快，时间线交集 0.204 ms |
+| [KV-19D1](#kv-19d1) | 首 Token 延迟对照 | 同输入、同缓存状态，交替组序 | 两种等待方式各 5 轮，TTFT 中位数 93.519 → 84.732 ms | 验收成功 | 降低 9.395%，两组 CV 均约 9% |
+| [KV-19D2](#kv-19d2) | 回载流与计算流时间线 | CUPTI 12.6.80 记录实际 GPU 活动 | 两组各 784 个 H2D 区段，交集 0.000 → 0.204 ms | 验收成功 | 各采一次，逐层组重叠占搬运时间的 1.064% |
 | [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision) | 整组回载采样与完整 Prefill 标定 | 整组估时及 TP1/2/4 两种长度通过，[页组](#kv-20b2)暂缓后重试通过 | 部分通过 | 待核混合快照与重新准入时的成本选择 |
 | [KV-19E1](#kv-19e1) | CPU 决策与标定回归 | 原 40 例加 8 例 | 2026-12-22 用户回传第十三轮 48/48 PASS，总退出码 0 | 验收成功 | 8192 Token 选择、GPU 已命中、页对齐及共享、失败、关闭指标 |
 | [KV-19E2](#kv-19e2) | GPU 分页回载范围 | 3 例构造计算成本，保留 GPU 首张页 | 2026-12-22 用户回传第十三轮 3/3 PASS，总退出码 0 | 验收成功 | 全量、部分、重算实际搬 3、2、0 页，逐字节核对和检查释放 |
@@ -10873,6 +10875,14 @@ Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，�
 **KV-19D｜逐层回载与计算重叠性能**
 
 固定输入、命中范围和搬运后端，对比全部回载后再计算与逐层等待。通过正式推理路径记录回载流、计算流时间线和 TTFT，分别报告实际重叠情况和端到端收益。
+
+<a id="kv-19d1"></a>
+
+**KV-19D1**　2026-12-22 第三批在 C.67127049 的 GPU 0 执行。基线 `15ebff0f` 加隔离测试程序。首轮 `20261222T134355Z_kv_overlap_684ebb4e`，PID 169032。无缓存基准和两项计时通过，Nsight 未生成两个时间线数据库，保留原报错和退出码 1。两组计时均在采集关闭时执行，未重复测量。[工作负载与原始结果](../docs/performance/kv_hierarchical_cache.md#kv-overlap)。
+
+<a id="kv-19d2"></a>
+
+**KV-19D2**　两项采集失败共用一次修复。13:44:55 UTC 开始排查，改用 CUPTI 直接记录目标 Prefill 的设备活动。补测 `20261222T134752Z_kv_cupti_1972b16c`，PID 170944，13:48:50 已输出 3/3 PASS，最终退出码 0。含 1 个重复基准。逐层组实际重叠量限于这一条时间线，不能用它解释全部 TTFT 差异。
 
 <a id="kv-19e"></a>
 

@@ -6,6 +6,7 @@
 
 - [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
+  - [逐层回载](kv_hierarchical_cache.md#kv-overlap)在 TP1 Eager、CPU 命中 1792 Token 时，首 Token 延迟中位数从 93.519 降至 84.732 ms，5 轮有 4 轮更快。
   - [GPU 与 CPU 双向搬运](kv_hierarchical_cache.md#transfer-io)复测 24/24 通过。每批 16 个区段，Kernel 在 8 组对照中的往返中位耗时均最低，相对 Direct 加速 1.043× 至 1.847×。
   - [四卡长稳复验](kv_hierarchical_cache.md#kv-soak229) **4/4 通过**。NCCL 2.29.7 cu12，四路独立 TP1，1802 秒共 24470 个请求（含预热）。首末段 RSS 中位数增加 0.012 至 0.027 MiB，显存中位数持平。[2.28.3 首轮](kv_hierarchical_cache.md#kv-soak)通过 2/4，保留两组 Eager 失败记录。
   - [单卡堆内存对照](kv_hierarchical_cache.md#kv-heap)确认 NCCL 2.28.3 是本次 TP1 Eager 线性增长的主因。换用 2.29.7 后，300 个请求的回收后 RSS 净增从 11.391 降至 0.000 MiB。

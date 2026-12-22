@@ -9725,18 +9725,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
             }
         }
 
-        std::vector<int> previewNewPages;
-        previewNewPages.reserve(newPageCount);
-        if (newPageCount > 0) {
-            std::lock_guard<std::mutex> guard(manager.pageIndexLocker);
-            for (int i = 0; i < newPageCount && i < (int)manager.freePages.size(); i++) {
-                previewNewPages.push_back(manager.freePages[(int)manager.freePages.size() - 1 - i]);
-            }
-            int trieOffset = newPageCount - (int)previewNewPages.size();
-            for (int i = 0; i < trieOffset && i < (int)manager.triePages.size(); i++) {
-                previewNewPages.push_back(manager.triePages[(int)manager.triePages.size() - 1 - i]);
-            }
-        }
+        const auto previewNewPages = manager.PrepareAppendPages(newPageCount);
         AssertInFastLLM((int)previewNewPages.size() >= newPageCount,
                         "CudaGenerateAppendPagedCacheBatchParamsOp: no enough pages for batch append.\n");
 

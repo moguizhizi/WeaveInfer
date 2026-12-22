@@ -135,6 +135,15 @@ def build(args, meta, use_arc, source_name="hicache_edges.cpp", *, trace_transfe
         opts.append(f'-DTRANSFER_SYMBOL="{symbol}"')
         link.insert(1, "-Wl,--wrap="+symbol)
 
+    if source_name == "hicache_stream.cpp":
+        obj = args.build/"CMakeFiles/weaveinfer.dir/src/models/basellm.cpp.o"
+        refs = subprocess.check_output(["nm", "-u", obj], text=True)
+        names = {line.split()[-1] for line in refs.splitlines() if "hicache6Reload4PlanE" in line}
+        require(len(names) == 1, "预取观测点不唯一")
+        symbol = names.pop()
+        opts.append(f'-DPLAN_SYMBOL="{symbol}"')
+        link.insert(1, "-Wl,--wrap="+symbol)
+
     print("编译独立页检查程序", flush=True)
     swap("/test/distributed/hicache_pages_check.cpp.o", Path(__file__).with_name(source_name).resolve())
     swap("/src/hicache.cpp.o", ROOT/"src/hicache.cpp")

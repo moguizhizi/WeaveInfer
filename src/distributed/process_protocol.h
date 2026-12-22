@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@ using Deadline = Clock::time_point;
 constexpr int kWorkerFd = 3;
 constexpr uint32_t kVersion = 7;
 constexpr uint32_t kMaxPayload = 1024 * 1024;
+/** 控制帧类型。取消帧复用所属 Begin 的会话和序号，不单独推进命令序列。 */
 enum class Kind : uint32_t {
     Hello = 1, CreateId, UniqueId, Initialize, Ready,
     Ping, Pong, Shutdown, Bye, Error, AllReduce, AllReduceResult,
@@ -25,7 +27,10 @@ enum class Kind : uint32_t {
     BeginQwen3Request, DecodeQwen3, EndQwen3Request, Qwen3RequestEnded,
     QueryQwen3Request, Qwen3RequestState, ClearQwen3Prefix, Qwen3PrefixCleared,
     LoadQwenMoe, ForwardMoeLayer, MoeLayerOutput, StepMoe, MoeLogits,
-    QueryQwen3KVUsage, Qwen3KVUsageState, PDStorage, PDStorageResult, PDPrefill, PDPrefillDone
+    QueryQwen3KVUsage, Qwen3KVUsageState, PDStorage, PDStorageResult, PDPrefill, PDPrefillDone,
+    BeginCancellable, // 与普通 Begin 负载一致，允许协调器追加一次 CancelReload。
+    CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
+    ReloadCancelled   // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
 };
 struct Message {
     Kind kind;
@@ -44,9 +49,11 @@ struct WorkerWatch {
 
 /** 单次控制事务的退出监控上下文；session/sequence 用于识别退出前留下的错误回复。 */
 struct WaitContext {
-    std::vector<WorkerWatch> workers;
-    uint64_t session = 0;
-    uint64_t sequence = 0;
+    std::vector<WorkerWatch> workers; // 借用各 Rank 的控制连接和进程退出句柄。
+    uint64_t session = 0; // 当前进程组会话，重启时更换。
+    uint64_t sequence = 0; // 当前整组命令序号。
+    int cancelFd = -1; // 仅在接收可取消 Begin 的回复时借用，转发后恢复为 -1。
+    std::function<void()> onCancel; // 同线程消费可读数据报，由会话按请求 ID 过滤。
 };
 
 /** 携带实际故障 rank 的退出异常；上层不得改写成当前正在收发的 rank。 */

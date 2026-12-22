@@ -80,7 +80,7 @@ uint32_t SampleQwen3(const std::vector<float> &logits,
 Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint32_t> &prompt,
     const Qwen3GenerationOptions &options,
     const std::function<void(uint32_t, const std::vector<float>&)> &observer,
-    const std::function<bool()> &cancelled) {
+    const std::function<bool()> &cancelled, int cancelFd) {
     ValidateSampling(options);
     if (prompt.empty() || prompt.size() > kQwen3MaxPromptTokens || options.maxNewTokens == 0 ||
         uint64_t(prompt.size()) + options.maxNewTokens - 1 > kQwen3MaxContextTokens) {
@@ -97,8 +97,11 @@ Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint3
     bool ownsRequest = false;
     try {
         if (cancelled && cancelled()) throw Qwen3GenerationCancelled();
-        auto logits = group.BeginQwen3Request(prompt, uint32_t(prompt.size() + options.maxNewTokens - 1));
+        auto logits = group.BeginQwen3Request(prompt, uint32_t(prompt.size() + options.maxNewTokens - 1),
+                                              0, 300000, cancelFd, cancelled);
         ownsRequest = true;
+        // 空结果仅来自协调器确认的取消，仍走统一 End，不能进入采样。
+        if (logits.empty()) throw Qwen3GenerationCancelled();
         for (auto eos : options.eosTokenIds) {
             if (eos >= logits.size()) {
                 throw std::runtime_error("Qwen3 EOS token outside vocabulary");

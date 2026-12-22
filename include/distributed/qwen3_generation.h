@@ -52,14 +52,15 @@ uint32_t SampleQwen3(const std::vector<float> &logits,
  * @param options 长度必须为正；EOS ID 必须落在模型词表内。
  * @param observer 可选同步观察回调，收到实际选中的 ID 和对应完整 logits；
  *                 引用仅在调用期间有效，异常将中止生成并尝试释放请求。
- * @param cancelled 可选非阻塞取消探针；在 Prefill 前和逐 token 边界检查，
- *                  不打断执行中的 CUDA/NCCL 操作；取消抛 Qwen3GenerationCancelled。
+ * @param cancelled 可选非阻塞取消探针，在 Prefill 前、可取消回载和逐 token 边界检查。
+ *                  不打断已提交的 CUDA/NCCL 操作，取消抛 Qwen3GenerationCancelled。
+ * @param cancelFd 会话独占的可读通知句柄，由 cancelled 消费，-1 表示仅在生成边界检查。
  * @return 输出 ID 和 eos/length 原因；失败抛异常，worker 失败沿用整组失败语义。
  */
 Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint32_t> &prompt,
     const Qwen3GenerationOptions &options,
     const std::function<void(uint32_t, const std::vector<float>&)> &observer = {},
-    const std::function<bool()> &cancelled = {});
+    const std::function<bool()> &cancelled = {}, int cancelFd = -1);
 
 } // namespace distributed
 } // namespace weaveinfer

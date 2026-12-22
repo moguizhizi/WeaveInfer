@@ -3,6 +3,7 @@
 #include "distributed/pd_native.h"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -266,10 +267,13 @@ public:
      * @param capacity Prompt 加后续输入 token 的总容量，范围 1..2048。
      * @param positionBegin RoPE 起点，整个容量的位置必须不超过 1048576。
      * @param timeoutMs 整组截止时间，必须为正。
-     * @return Prompt 末 token 的完整 FP32 logits；不采样。
+     * @param cancelFd 借用会话取消通道，仅在本次等待期间监听，-1 表示禁用。
+     * @param cancelled 通道可读时消费数据报，只在当前请求命中时返回 true。
+     * @return Prompt 末 token 的完整 FP32 logits。已转发取消时返回空，仍须调用 End。
      */
     std::vector<float> BeginQwen3Request(const std::vector<uint32_t> &tokenIds,
-        uint32_t capacity = 2048, uint32_t positionBegin = 0, int timeoutMs = 300000);
+        uint32_t capacity = 2048, uint32_t positionBegin = 0, int timeoutMs = 300000,
+        int cancelFd = -1, const std::function<bool()> &cancelled = {});
 
     /**
      * 向唯一活动请求追加一个 token，读取历史 K/V 并返回下一 token 的 logits。

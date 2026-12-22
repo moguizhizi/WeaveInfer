@@ -1,4 +1,5 @@
 #include "distributed/qwen3_limits.h"
+#include "distributed/qwen3_generation.h"
 #include "distributed/qwen3_layer.h"
 #include "distributed/sm70_expert_gemm.h"
 #include "process_protocol.h"
@@ -233,6 +234,7 @@ struct Qwen3LayerExecutor::Impl {
     Qwen3RequestInfo request;
     Qwen3GraphInfo graphInfo;
     Qwen3PrefixInfo prefixInfo;
+    uint32_t *prefixVote = nullptr; // Dense TP 最多两个输入和两个输出，首次协商时分配，模型卸载时释放。
     std::shared_ptr<hicache::Cache> host; // 单 Rank 目录，跨请求保留。
     std::shared_ptr<hicache::Request> access; // 仅在本地活跃请求内有效。
     std::unique_ptr<hicache::Reload> reload; // 所有分量就绪且发布后解除临时引用。
@@ -336,21 +338,24 @@ struct Qwen3LayerExecutor::Impl {
     Workspace graphWorkspace;
 
     /**
-     * 仅对协作执行同一请求的 TP 分片协商本轮共同恢复长度。
-     * @param local 本 Rank 在相同 RoPE 起点可复用的连续完整前缀 Token 数。
-     * @return 可复用的 Token 数，Attention DP 不在不同请求之间发起集合通信。
+     * 对协作执行同一请求的 TP 分片取最小值，两次协商复用设备缓冲，避免在回载中途分配或释放显存。
+     * @param local 本 Rank 连续前缀长度，或提交结束后是否允许继续计算的 0/1 标记。
+     * @param gpu 可选输入输出，返回全组在 GPU 上共同命中的长度，供每个 Rank 判断是否需要回载表决。
+     * @return 全组最短前缀或全组是否继续。Attention DP 不在不同请求之间发起集合通信。
      */
-    uint32_t PrefixLength(uint32_t local) {
+    uint32_t PrefixMinimum(uint32_t local, uint32_t *gpu = nullptr) {
         if (weights.Plan().model == ShardModel::Qwen2Moe) return local;
 
-        uint32_t reused = 0;
-        auto values = static_cast<uint32_t*>(Allocate(2 * sizeof(uint32_t)));
-        Cuda(cudaMemcpyAsync(values, &local, sizeof(local), cudaMemcpyHostToDevice, stream));
-        Nccl(ncclAllReduce(values, values + 1, 1, ncclUint32, ncclMin, comm, stream));
-        Cuda(cudaMemcpyAsync(&reused, values + 1, sizeof(reused), cudaMemcpyDeviceToHost, stream));
+        uint32_t lengths[2] = {local, gpu ? *gpu : 0};
+        const size_t count = gpu ? 2 : 1;
+        const size_t bytes = count * sizeof(uint32_t);
+        if (!prefixVote) Cuda(cudaMalloc(reinterpret_cast<void**>(&prefixVote), 4 * sizeof(uint32_t)));
+        Cuda(cudaMemcpyAsync(prefixVote, lengths, bytes, cudaMemcpyHostToDevice, stream));
+        Nccl(ncclAllReduce(prefixVote, prefixVote + 2, count, ncclUint32, ncclMin, comm, stream));
+        Cuda(cudaMemcpyAsync(lengths, prefixVote + 2, bytes, cudaMemcpyDeviceToHost, stream));
         Synchronize();
-        ReleaseBuffers();
-        return reused;
+        if (gpu) *gpu = lengths[1];
+        return lengths[0];
     }
 
     /**
@@ -358,9 +363,11 @@ struct Qwen3LayerExecutor::Impl {
      * @param ids 完整 Prompt ID。
      * @param position Prompt 的 RoPE 起点。
      * @param prepared 已存在固定的 PD 接收页，需在发布就绪前完成本地复制。
+     * @param cancelled 普通 Dense 会话提交回载期间的同步探针，PD 和独立副本留空。
      * @return 复用的 Token 数，关闭缓存时为零。
      */
-    uint32_t RestorePrefix(const std::vector<uint32_t> &ids, uint32_t position, bool prepared = false) {
+    uint32_t RestorePrefix(const std::vector<uint32_t> &ids, uint32_t position, bool prepared = false,
+                           const std::function<bool()> &cancelled = {}) {
         if (!prefixInfo.enabled) return 0;
         std::vector<int> tokens(ids.begin(), ids.end());
         const uint32_t gpu = paged->Query(tokens, position);
@@ -378,7 +385,8 @@ struct Qwen3LayerExecutor::Impl {
             local = std::max(local, uint32_t(length));
         }
         // TP 在分配页前协商最短可恢复位置，Attention DP 的请求彼此独立。
-        uint32_t reused = PrefixLength(local);
+        uint32_t commonGpu = gpu;
+        uint32_t reused = PrefixMinimum(local, cancelled ? &commonGpu : nullptr);
         if (prepared) {
             paged->RestorePrepared(tokens, position, std::min(gpu, reused));
             Synchronize();
@@ -387,12 +395,27 @@ struct Qwen3LayerExecutor::Impl {
                 reload->Publish();
             }
             reload.reset();
-        } else if (reused > gpu) {
-            reload->Start(reused);
-            reload->Bind(views);
         } else {
-            reload.reset();
-            paged->Restore(tokens, position, reused);
+            const bool load = reused > gpu;
+            const bool submitted = !load || reload->Start(reused, {}, 0, cancelled);
+
+            // 只要有一个 Rank 需要回载，纯 GPU 命中的 Rank 也须参加同一次表决。
+            // 在此之前没有绑定目标，取消时不会让部分 Rank 提前进入模型集合通信。
+            if (cancelled && reused > commonGpu) {
+                const uint32_t proceed = submitted && !cancelled() ? 1 : 0;
+                if (!PrefixMinimum(proceed)) {
+                    if (load) reload->Cancel();
+                    reload.reset();
+                    if (host) host->Count("cancelled_reloads");
+                    throw Qwen3GenerationCancelled();
+                }
+            }
+            if (load) {
+                reload->Bind(views);
+            } else {
+                reload.reset();
+                paged->Restore(tokens, position, reused);
+            }
         }
         if (access) prefillBegin = std::chrono::steady_clock::now();
 
@@ -1194,7 +1217,8 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
 }
 
 std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> &tokenIds,
-                                                  uint32_t capacity, uint32_t positionBegin) {
+                                                  uint32_t capacity, uint32_t positionBegin,
+                                                  const std::function<bool()> &cancelled) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
     if (r.request.active) {
@@ -1217,7 +1241,7 @@ std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> 
     r.request.active = true;
     r.request.capacity = capacity;
     r.request.positionBegin = positionBegin;
-    r.request.tokens = r.RestorePrefix(tokenIds, positionBegin);
+    r.request.tokens = r.RestorePrefix(tokenIds, positionBegin, false, cancelled);
     std::vector<uint32_t> suffix(tokenIds.begin() + r.request.tokens, tokenIds.end());
     auto result = RunTokens(suffix, positionBegin + r.request.tokens, true);
     r.SavePrefix(tokenIds, positionBegin);
@@ -1587,6 +1611,10 @@ void Qwen3LayerExecutor::Clear() {
     impl->ReleaseGraph();
     impl->paged.reset();
     impl->ReleaseBuffers();
+    if (impl->prefixVote) {
+        Cuda(cudaFree(impl->prefixVote));
+        impl->prefixVote = nullptr;
+    }
     if (impl->qkvLt) {
         Blas(cublasLtDestroy(impl->qkvLt));
         impl->qkvLt = nullptr;

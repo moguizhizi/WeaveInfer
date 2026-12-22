@@ -18,7 +18,9 @@ def store_cases(binary):
 
     for name in ("WS01", "WS02", "WF01", "WF02", "WF03", "DD01", "DD02", "OQ01", "SY01",
                  "EV01", "EV02", "EV03", "EX01", "EX03", "EX04", "EX08", "OB01", "RQ01",
-                 "OQ02", "EX05", "EX06", "RQ_batch", "RD01", "RD02", "RD03", "RD05", "RD06"):
+                 "OQ02", "EX05", "EX06", "RQ_batch", "RD01", "RD02", "RD03", "RD05", "RD06",
+                 "RD01_8192", "RD02_8192", "RD03_keep", "RD03_load", "RD04_pages",
+                 "RD_group", "RD_failed", "RD_quiet"):
         yield name, partial(run, name)
     for number, variants in (("05", "ABCD"), ("06", "ABC"), ("07", "ABCDEF")):
         for variant in variants:

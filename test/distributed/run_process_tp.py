@@ -77,6 +77,7 @@ def save_report(output, rows, metadata):
     fields = ["case", "backend", "status", "max_abs_error", "mean_abs_error", "failed_elements", "reason"]
     for key in ('model', 'dtype', 'attention_dp', 'ep', 'cuda_graph', 'cache_state', 'legacy_backend',
                 'custom_calls', 'nccl_calls', 'prefix_hits', 'reused_tokens', 'evictions', 'prefix_bytes',
+                'decision', 'matched_tokens', 'restored_tokens', 'concurrent_tokens', 'calibrated_choices', 'fallback_choices',
                 'consumed_h2d_bytes', 'weight_bytes', 'slot_bytes', 'held_bytes', 'free_bytes', 'recovered_bytes',
                 'numeric_status', 'compared_elements', 'verified_bytes', 'pool_bytes', 'max_tensor_bytes',
                 'token_mismatches', 'compared_steps', 'first_divergence_token_1based',

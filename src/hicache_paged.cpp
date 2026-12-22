@@ -181,6 +181,10 @@ int Reload::Plan(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Requ
     size_t chosen = cost.Choose(options);
     if (cache->config.reloadExperiment == "longest") chosen = s.hits.size() * s.page;
     if (cache->config.reloadExperiment == "recompute") chosen = 0;
+    if (!options.empty() && cache->config.reloadExperiment.empty()) {
+        // 标定不足时同样可能全量回载，单独区分真正经过成本比较的选择。
+        cache->Count(cost.tokensPerMs > 0 && cost.bytesPerMs > 0 ? "calibrated_choices" : "fallback_choices");
+    }
     if (!options.empty()) cache->Count(chosen == 0 ? "decisions_recompute" :
         (chosen == options.back().first ? "decisions_full" : "decisions_partial"));
     s.hits.resize(chosen / s.page);

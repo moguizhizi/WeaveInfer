@@ -6,7 +6,14 @@
 
 - [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
-  - TP1 Eager 连续回放时，最长回载为 51.919 tok/s，动态回载为 33.169 tok/s。动态策略在正式测量中遇到 35 次 CPU 命中，全部选择重算。
+  - 第四轮 TP1 Eager 连续回放时，最长回载为 51.919 tok/s，原版动态回载为 33.169 tok/s。
+  - [单卡估时诊断](kv_hierarchical_cache.md#tp1-cost)中，第六轮独立副本改用整组采样后，动态全量回载从 0/35 增至 35/35，命中请求 TTFT 中位数从 161.334 ms 降到 20.310 ms。第七轮排除单 Token 速率样本后，预计重算从 637.351 ms 降至 159.974 ms，决策未变。
+  - [第八轮跨配置复验](kv_hierarchical_cache.md#tp-cost)通过 25/25。五组 E3 的 CPU 命中均全量回载，吞吐较同组 E1 高 13.470% 至 44.964%。
+  - [第九轮 1920 Token 对照](kv_hierarchical_cache.md#tp1-1920)通过 5/5。TP1 Eager 诊断副本实际复用 62720 Token，E3 吞吐较 E1 高 61.580%。[逐请求复核](kv_hierarchical_cache.md#tp1-1920-pairs)显示，35 对同序号请求的首 Token 延迟节省中位数为 384.375 ms。
+  - [第十轮排除 128 Token 速率样本](kv_hierarchical_cache.md#tp1-skip128)通过 5/5。E3 预计重算中位数从 693.029 ms 降到 425.772 ms，仍全量回载 35/35。吞吐下降 5.714%。[整轮耗时拆解](kv_hierarchical_cache.md#tp1-replay-timing)显示增加的 221.938 ms 中有 56.354% 发生在首 Token 回调之后。
+  - [第十一轮 ABBA 交错复测](kv_hierarchical_cache.md#tp1-abba)通过 20/20。排除短样本后两对预计重算时间都缩短，E3 吞吐分别变化 +4.307% 和 −1.595%。四组 E3 均全量回载。
+  - [第十一轮 GPU 监控复核](kv_hierarchical_cache.md#tp1-abba-gpu)覆盖 E3 的 20 次回放。采样最低频率相同的窗口中，收尾耗时仍有较大差异。秒级采样无法确认毫秒级波动原因。
+  - [五种策略收尾耗时](kv_hierarchical_cache.md#tp1-abba-tail)覆盖第十一轮全部 100 次回放。四组 E1 相对 E0 的收尾中位数增加 63.083 至 65.426 ms。E2、E3 的组间差异更大。
 
 - [Attention DP/EP：旧路径与批次不变模式](attention_dp_ep_batch_invariant.md)
   - 模型：Qwen1.5-MoE-A2.7B-Chat，FP16。

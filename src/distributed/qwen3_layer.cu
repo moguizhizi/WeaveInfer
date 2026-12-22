@@ -415,8 +415,12 @@ struct Qwen3LayerExecutor::Impl {
             paged->Record(std::vector<int>(ids.begin(), ids.end()), position);
             return;
         }
-        host->Observe(prefixInfo.lastComputedTokens, std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now()-prefillBegin).count());
+        // 复用后的计时只涵盖后缀，还可能包含逐层等候回载的时间。
+        // 仅用实际执行完整 Prompt 的 Prefill 标定重算速率，保留独立的 128 Token 输入。
+        if (prefixInfo.lastReusedTokens == 0) {
+            host->Observe(prefixInfo.lastComputedTokens, std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now()-prefillBegin).count());
+        }
         paged->Record(history, position);
         hicache::SavePages(host, access, paged->Views(), history, position, promptSize, recorded);
     }

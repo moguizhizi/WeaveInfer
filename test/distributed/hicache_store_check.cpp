@@ -1,7 +1,9 @@
 #include "hicache_store.h"
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace weaveinfer::hicache;
@@ -218,8 +220,98 @@ void Store(const std::string &name) {
     Require(runtime.budget->Used() == 0, "slot leaked");
 }
 
-/** 用确定的传输量和剩余计算时间校验三个候选恢复位置。 */
+/**
+ * 用真实目录的共享提交和独立完成事件检查回载估时。
+ * @param name RD_group 验证标定和计费，RD_failed 验证部分失败，RD_quiet 关闭指标。
+ */
+void Calibration(const std::string &name) {
+    Config config;
+    config.enabled = true;
+    config.metrics = name != "RD_quiet";
+    config.processBytes = 128;
+    bool fail = name == "RD_failed";
+    uint8_t src[] = {11, 22, 33, 44}, dst[4] = {};
+    Submit submit = [&](const std::vector<Copy> &copies, bool, const std::string &) -> Completion {
+        const auto part = copies.at(0);
+        return [&, part](bool wait) {
+            if (!wait) return false;
+            if (fail && part.device == dst) throw std::runtime_error("injected read failure");
+            std::memcpy(part.device, part.host, part.bytes);
+            return true;
+        };
+    };
+    auto cache = std::make_shared<Cache>(Runtime(config), HostPool::Allocator{}, submit);
+    cache->Observe(1, 20);
+    cache->Observe(128, std::numeric_limits<double>::infinity());
+    for (int i = 0; i < 5; ++i) cache->Observe(128, 2);
+
+    auto first = [&] { return cache->Load({{dst, src, 1, -1}}, true); };
+    auto second = [&] { return cache->Load({{dst + 1, src + 1, 3, -1}}); };
+    if (fail) {
+        auto bad = first();
+        auto good = second();
+        bool rejected = false;
+        try { bad(true); } catch (const std::runtime_error &) { rejected = true; }
+        Require(rejected && good(true) && cache->Stats().at("reload_samples") == 0,
+                "failed interval contributed bandwidth");
+        fail = false;
+    }
+
+    uint64_t span = 0;
+    double expected = 0;
+    for (int i = 0; i < 5; ++i) {
+        auto a = first(), shared = first(), b = second();
+        Require(!b(false) && a(true) && shared(true), "shared completion");
+        Require(cache->Estimate().bytesPerMs == 0, "calibrated before five complete intervals");
+        Require(b(true) && !std::memcmp(src, dst, 4), "group payload mismatch");
+        if (config.metrics) {
+            const auto stats = cache->Stats();
+            const auto end = stats.at("reload_span_ns");
+            Require(end > span && stats.at("reload_samples") == uint64_t(i + 1) &&
+                    stats.at("prefill_samples") == 5, "wrong calibration sample count");
+            const double rate = 4.0e6 / (end - span);
+            expected = i ? .8 * expected + .2 * rate : rate;
+            span = end;
+        }
+    }
+    const auto cost = cache->Estimate();
+    Require(cost.tokensPerMs == 64 && cost.bytesPerMs > 0 && !cost.pending, "calibration missing");
+    if (config.metrics)
+        Require(std::abs(cost.bytesPerMs - expected) <= expected * 1e-6, "incorrect interval byte rate");
+    else Require(cache->Stats().empty(), "metrics unexpectedly enabled");
+    auto pending = second();
+    Require(cache->Estimate().pending == 3 && pending(true) && !cache->Estimate().pending, "pending leak");
+}
+
+/**
+ * 按完整页边界检查动态回载决策。给定耗时只用于逻辑验证，不代表设备性能。
+ * @param name 用例编号，未知编号拒绝执行。
+ */
 void Decide(const std::string &name) {
+    if (name == "RD_group" || name == "RD_failed" || name == "RD_quiet") return Calibration(name);
+    if (name == "RD01_8192" || name == "RD02_8192" || name == "RD04_pages") {
+        constexpr uint64_t perToken = 128u << 10;
+        Cost c;
+        c.bytesPerMs = 25.0 * (1ull << 30) / 1000;
+        c.overlapMs = name == "RD04_pages" ? 500 * perToken / c.bytesPerMs : 30;
+        c.tokensPerMs = 2048.0 / (name == "RD02_8192" ? 15 : 6);
+        std::vector<std::pair<size_t, uint64_t>> options;
+        for (size_t n = 128; n <= 8192; n += 128) options.emplace_back(n, n * perToken);
+        const size_t expected = name == "RD01_8192" ? 6144 : name == "RD02_8192" ? 8192 : 384;
+        const auto actual = c.Choose(options);
+        std::cout << name << " reusable=" << actual << " recompute=" << 8192 - actual << '\n';
+        Require(actual == expected, "wrong Full KV boundary");
+        return;
+    }
+    if (name == "RD03_keep" || name == "RD03_load") {
+        Cost c;
+        const bool load = name == "RD03_load";
+        c.bytesPerMs = (128u << 17) / (load ? 1.0 : 2.0);
+        c.tokensPerMs = 128 / (load ? 2.0 : 1.0);
+        const size_t extra = c.Choose({{128, 128u << 17}});
+        Require(256 + extra == (load ? 384 : 256), "wrong boundary after GPU hit");
+        return;
+    }
     Cost cost;
     cost.overlapMs = 3;
     cost.bytesPerMs = 10;
@@ -229,6 +321,8 @@ void Decide(const std::string &name) {
     if (name == "RD03") { cost.overlapMs = 0; expected = 0; }
     if (name == "RD05") { cost.pending = 10; expected = 16; }
     if (name == "RD06") { cost.bytesPerMs = 0; expected = 32; }
+    if (name != "RD01" && name != "RD02" && name != "RD03" && name != "RD05" && name != "RD06")
+        throw std::invalid_argument(name);
     Require(cost.Choose({{8,10}, {16,20}, {24,30}, {32,60}}) == expected, "wrong recovery boundary");
 }
 

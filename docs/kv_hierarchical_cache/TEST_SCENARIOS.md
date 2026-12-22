@@ -241,6 +241,10 @@
 
 RD-06 的两个条件分别执行，另保留先缺少标定、再等待期间失效的组合。决策逻辑、预取调度和[端到端收益](#reload-benchmark)分别验收，见 [KV-19E](../../project/TODO.md#kv-19e)、[KV-19F](../../project/TODO.md#kv-19f)、[KV-19G](../../project/TODO.md#kv-19g)。
 
+CPU 组新增 5 个[决策边界用例](../../test/distributed/hicache_store_check.cpp#L290)和 3 个[采样用例](../../test/distributed/hicache_store_check.cpp#L227)。覆盖 RD-01、RD-02、RD-03 双向、RD-04 的 Full 页取整，以及共享、失败、关闭指标时的速率更新。混合快照和多 Rank 协商另验。
+
+GPU 组通过 [C++ 标定](../../test/distributed/hicache_replay.cpp#L27)执行五次真实单分量 H2D，按其主机跨度构造每页计算成本。每页含等大的两层 K/V 共四个分量。全量场景用八倍单分量时间，部分与重算用一倍，仅部分场景提供相当于 1152 Token 的并行计算量。三组均保留第一张 128 Token 的 GPU 页，CPU 可补 384 Token。全量、部分、重算应分别搬回 3、2、0 页，恢复到 512、384、128 Token。逐字节核对保留页、回载页及未选中页的覆盖值，验证发布前后可见范围、实际传输量和引用释放。每例须有一次标定后选择，默认最长或强制覆盖不能算通过。这里检验决策及物理回载，未执行模型后缀计算。
+
 <a id="exceptions"></a>
 
 ### 2.7 异常处理（EX）
@@ -506,15 +510,16 @@ EP-05 固定容量观察相同页被反复淘汰和写入的次数。EP-06 固�
 | --- | ---: | --- |
 | [run_hicache_config.py:124](../../test/distributed/run_hicache_config.py#L124) | 45 | 正式参数、模型配置与预览、开关互斥、主机和 cgroup 采样、进程配置、指标聚合。DP 模拟设备与会话，Rank 计数使用构造文件 |
 | [run_hicache_config.py:242](../../test/distributed/run_hicache_config.py#L242) | 13 | `--native-check` 指向 `weaveinfer_hicache_check`。C++ 核对预算、池布局、生命周期、申请失败与快照分块 |
-| [run_hicache_store.py:11](../../test/distributed/run_hicache_store.py#L11) | 40 | `--native-check` 指向 `weaveinfer_hicache_store_check`。正式 C++ 目录、策略、饥饿保护、队列压力、取消清理、回载与重试。搬运器使用主机内存和注入事件，防饥饿用例验证决策组件 |
-| [run_hicache_roundtrip.py:15](../../test/distributed/run_hicache_roundtrip.py#L15) | 9 | [hicache_replay.cpp:20](../../test/distributed/hicache_replay.cpp#L20) 用两层各一个 K/V 页，交叉三种写入策略与三种搬运方式。强制覆盖原页后逐字节核对回载、发布与回收 |
+| [run_hicache_store.py:11](../../test/distributed/run_hicache_store.py#L11) | 48 | `--native-check` 指向 `weaveinfer_hicache_store_check`。正式 C++ 目录、策略、饥饿保护、队列压力、取消清理、回载与重试、成本标定。搬运器使用主机内存和注入事件 |
+| [run_hicache_roundtrip.py:14](../../test/distributed/run_hicache_roundtrip.py#L14) | 9 | [hicache_replay.cpp:53](../../test/distributed/hicache_replay.cpp#L53) 用两层各一个 K/V 页，交叉三种写入策略与三种搬运方式。强制覆盖原页后逐字节核对回载、发布与回收 |
+| [run_hicache_roundtrip.py:27](../../test/distributed/run_hicache_roundtrip.py#L27) | 3 | `roundtrip --decisions` 单独执行 [GPU 三种回载边界](../../test/distributed/hicache_replay.cpp#L307)，使用真实页和构造的计算成本 |
 | [run_hicache_io.py:9](../../test/distributed/run_hicache_io.py#L9) | 24 | `--binary` 指向 `weaveinfer_hicache_cuda_check`。CUDA C++ 双向 DMA、Kernel、Auto 路径，连续与离散地址的逐字节检查和边界哨兵 |
 | [run_hicache_wp.py:9](../../test/distributed/run_hicache_wp.py#L9)、[run_hicache_wp_high.py:9](../../test/distributed/run_hicache_wp_high.py#L9) | 各 28 | 常规与高负载分开。WP-02 分为驻留与淘汰两组，七组序列各比较四种配置 |
 | [run_hicache_ep.py:9](../../test/distributed/run_hicache_ep.py#L9) | 22 | EP-01 至 EP-05 及 EP-06 六档容量，逐项对照 LRU、ARC |
 | [run_hicache_stress.py:16](../../test/distributed/run_hicache_stress.py#L16) | 6 | GPU 页池与 CPU 容量压力、高频往返，逐项检查两种淘汰策略。要求发生 GPU 和 CPU 淘汰及回载，不得超出缓存预算 |
 | [run_hicache_e2e.py:54](../../test/distributed/run_hicache_e2e.py#L54) | 5 | `--binary`、`--worker`、`--model`、`--devices` 指向 Qwen3 进程生成器、worker、模型和设备。固定输入与输出，使用 E0、E1、E2、E3 和强制重算，核对实际传输与生成三级比对。`--graph` 切换执行路径，`--iterations` 调整每轮持续回放次数 |
 
-往返、WP、EP 和压力入口用 `--binary` 指向 `weaveinfer_hicache_replay`。GPU 入口均显式记录 `--architecture`。[hicache_bench.py:73](../../test/distributed/hicache_bench.py#L73) 负责用例编排、重复测量与原始报告。回放由 [hicache_replay.cpp:121](../../test/distributed/hicache_replay.cpp#L121) 在真实设备页和正式缓存管理器上执行。预制数据只用于产生搬运负载，内容正确性另由 [hicache_cuda_check.cu:18](../../test/distributed/hicache_cuda_check.cu#L18) 和正式生成对照验证。
+往返、WP、EP 和压力入口用 `--binary` 指向 `weaveinfer_hicache_replay`。GPU 入口均显式记录 `--architecture`。[hicache_bench.py:73](../../test/distributed/hicache_bench.py#L73) 负责用例编排、重复测量与原始报告。回放由 [hicache_replay.cpp:202](../../test/distributed/hicache_replay.cpp#L202) 在真实设备页和正式缓存管理器上执行。预制数据只用于产生搬运负载，内容正确性另由 [hicache_cuda_check.cu:18](../../test/distributed/hicache_cuda_check.cu#L18) 和正式生成对照验证。
 
 端到端脚本只在同时指定 `--ttft-slo-ms` 与 `--itl-slo-ms` 后计算 Goodput。单请求首 Token 时延和该请求的最大 Token 间隔均不超过阈值才计入。默认不设业务时延标准。以上脚本覆盖基础矩阵，后文的业务长度、并发、跨实例故障注入和长稳验收仍按各自条件检查。
 

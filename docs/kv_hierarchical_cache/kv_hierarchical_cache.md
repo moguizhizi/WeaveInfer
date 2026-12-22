@@ -22,20 +22,20 @@
 | 线程模型 | Python 经 ctypes 将配置交给 C++ 模型，同一模型的设备共用预算 | [llm.py:2752](../../tools/weaveinfer/llm.py#L2752)、[pytools.cpp:235](../../tools/src/pytools.cpp#L235) |
 | 进程模型 | Python 在父进程采样一次，将本机进程数和容量传给各 C++ worker。P、D 独立配置 | [process_dp.py:62](../../tools/weaveinfer/process_dp.py#L62)、[process_tp.py:218](../../tools/weaveinfer/process_tp.py#L218)、[cli.py:105](../../tools/weaveinfer/pd/cli.py#L105)、[tp_worker.cpp:661](../../tools/src/tp_worker.cpp#L661) |
 | CPU 存储 | C++ 计算预算，按需分配锁页槽位。单个槽位按层排列 K、V，淘汰时复用同形状槽位。不同对象不要求物理连续 | [hicache.cpp:36](../../src/hicache.cpp#L36)、[hicache.cpp:99](../../src/hicache.cpp#L99) |
-| 目录和淘汰 | C++ 按模型、Rank、位置、完整前缀和类型识别对象。目录保存写入中状态和完成事件，LRU 或 ARC 仅淘汰可用且未被持有的项 | [hicache_store.cpp:67](../../src/hicache_store.cpp#L67)、[hicache_store.cpp:241](../../src/hicache_store.cpp#L241)、[hicache_store.cpp:462](../../src/hicache_store.cpp#L462) |
-| 卸载 | C++ 过滤未满页和越界页，分别实现直写、选择性直写、写回。即将覆盖物理页时优先处理阻塞回收的任务 | [hicache_paged.cpp:34](../../src/hicache_paged.cpp#L34)、[hicache_store.cpp:481](../../src/hicache_store.cpp#L481)、[hicache_store.cpp:306](../../src/hicache_store.cpp#L306)、[fastllm.cpp:5899](../../src/fastllm.cpp#L5899) |
+| 目录和淘汰 | C++ 按模型、Rank、位置、完整前缀和类型识别对象。目录保存写入中状态和完成事件，LRU 或 ARC 仅淘汰可用且未被持有的项 | [hicache_store.cpp:68](../../src/hicache_store.cpp#L68)、[hicache_store.cpp:264](../../src/hicache_store.cpp#L264)、[hicache_store.cpp:485](../../src/hicache_store.cpp#L485) |
+| 卸载 | C++ 过滤未满页和越界页，分别实现直写、选择性直写、写回。即将覆盖物理页时优先处理阻塞回收的任务 | [hicache_paged.cpp:34](../../src/hicache_paged.cpp#L34)、[hicache_store.cpp:504](../../src/hicache_store.cpp#L504)、[hicache_store.cpp:329](../../src/hicache_store.cpp#L329)、[fastllm.cpp:5899](../../src/fastllm.cpp#L5899) |
 | 设备传输 | CUDA C++ 用异步 DMA 或访问映射主机内存的 CUDA Kernel 搬运，通过流和事件保护源与目标。CPU 构建可用主机内存执行目录测试 | [hicache_transfer.cu:28](../../src/devices/cuda/hicache_transfer.cu#L28)、[hicache_transfer.cu:76](../../src/devices/cuda/hicache_transfer.cu#L76) |
-| 回载与调度 | C++ 计算连续前缀、估计传输与重算耗时，保留候选页引用。回载按层提交，同一源和相同只读目标可共用在途事件。单批失败最多重试一次 | [hicache_paged.cpp:136](../../src/hicache_paged.cpp#L136)、[hicache_paged.cpp:190](../../src/hicache_paged.cpp#L190)、[hicache_paged.cpp:261](../../src/hicache_paged.cpp#L261)、[hicache_store.cpp:565](../../src/hicache_store.cpp#L565)、[hicache_store.cpp:629](../../src/hicache_store.cpp#L629) |
+| 回载与调度 | C++ 计算连续前缀、估计传输与重算耗时，保留候选页引用。回载按层提交，同一源和相同只读目标可共用在途事件。单批失败最多重试一次 | [hicache_paged.cpp:136](../../src/hicache_paged.cpp#L136)、[hicache_paged.cpp:194](../../src/hicache_paged.cpp#L194)、[hicache_paged.cpp:265](../../src/hicache_paged.cpp#L265)、[hicache_store.cpp:588](../../src/hicache_store.cpp#L588)、[hicache_store.cpp:652](../../src/hicache_store.cpp#L652) |
 | 线程调度 | C++ 在准入时等待所需页全部就绪，在本批前向前最多预取下一条请求。对压缩过的 SWA 沿用模型窗口快照，通用索引只登记从首 Token 开始的完整页 | [basellm.cpp:592](../../src/models/basellm.cpp#L592)、[basellm.cpp:629](../../src/models/basellm.cpp#L629)、[basellm.cpp:2558](../../src/models/basellm.cpp#L2558) |
 | 混合注意力 | Qwen3.5 CUDA 路径的 C++ 代码按配置生成独立的状态快照。L1 移出时保留 L2 快照形状和分片信息，恢复后深拷贝给可写请求 | [qwen3_5.cpp:3836](../../src/models/qwen3_5.cpp#L3836)、[qwen3_5.cpp:3857](../../src/models/qwen3_5.cpp#L3857)、[qwen3_5.cpp:3894](../../src/models/qwen3_5.cpp#L3894)、[qwen3_5.cpp:7173](../../src/models/qwen3_5.cpp#L7173) |
-| 进程并行 | Qwen3 执行器中的 C++ 调度逻辑用 NCCL 协商 TP 共同长度。Attention DP/EP 按本地副本恢复。分层开启后登记已计算的 Decode 完整页，读取每层 KV 前等待本层事件 | [qwen3_layer.cu:343](../../src/distributed/qwen3_layer.cu#L343)、[qwen3_layer.cu:425](../../src/distributed/qwen3_layer.cu#L425)、[qwen3_layer.cu:789](../../src/distributed/qwen3_layer.cu#L789) |
+| 进程并行 | Qwen3 执行器中的 C++ 调度逻辑用 NCCL 协商 TP 共同长度。Attention DP/EP 按本地副本恢复。分层开启后登记已计算的 Decode 完整页，读取每层 KV 前等待本层事件 | [qwen3_layer.cu:343](../../src/distributed/qwen3_layer.cu#L343)、[qwen3_layer.cu:429](../../src/distributed/qwen3_layer.cu#L429)、[qwen3_layer.cu:793](../../src/distributed/qwen3_layer.cu#L793) |
 | PD 交接 | C++ 复用已预留的 D 端目标页，按已完成的本地恢复长度裁剪双方传输清单，沿用原有导出引用与传输协议 | [pd_service.cpp:314](../../src/distributed/pd_service.cpp#L314)、[pd_service_transfer.cpp:250](../../src/distributed/pd_service_transfer.cpp#L250) |
-| 可观测性 | C++ 汇总传输、容量和调度计数，Python 聚合本地 Rank 并在开启指标的服务上输出 Prometheus 文本 | [hicache_store.cpp:740](../../src/hicache_store.cpp#L740)、[server.py:318](../../tools/weaveinfer/server.py#L318)、[qwen3_process_server.py:552](../../tools/weaveinfer/qwen3_process_server.py#L552) |
+| 可观测性 | C++ 汇总传输、容量和调度计数，Python 聚合本地 Rank 并在开启指标的服务上输出 Prometheus 文本 | [hicache_store.cpp:770](../../src/hicache_store.cpp#L770)、[server.py:318](../../tools/weaveinfer/server.py#L318)、[qwen3_process_server.py:552](../../tools/weaveinfer/qwen3_process_server.py#L552) |
 
 **实现参数与验证范围**
 
-- 调度器初值为连续 4 个紧急批次后给就绪普通任务一次机会。队列容量为 128，卸载为紧急任务预留 1 个位置。常规批次最多 32 项、32 MiB，单个超大对象独立提交。见 [hicache_store.cpp:18](../../src/hicache_store.cpp#L18)。
-- `auto` 卸载走 DMA。回载的初始条件为同设备至少 8 个分量，每个不超过 64 KiB，源、目标和长度均按 16 字节对齐，且设备可访问映射地址。运行时传输与 Prefill 各累计至少 5 个样本后使用平滑速率，否则选择最长可恢复前缀。见 [hicache_transfer.cu:103](../../src/devices/cuda/hicache_transfer.cu#L103)、[hicache_store.cpp:722](../../src/hicache_store.cpp#L722)。这些初值需要目标 GPU 标定。
+- 调度器初值为连续 4 个紧急批次后给就绪普通任务一次机会。队列容量为 128，卸载为紧急任务预留 1 个位置。常规批次最多 32 项、32 MiB，单个超大对象独立提交。见 [hicache_store.cpp:19](../../src/hicache_store.cpp#L19)。
+- `auto` 卸载走 DMA。回载的初始条件为同设备至少 8 个分量，每个不超过 64 KiB，源、目标和长度均按 16 字节对齐，且设备可访问映射地址。运行时传输与 Prefill 各累计至少 5 个样本后使用平滑速率，否则选择最长可恢复前缀。见 [hicache_transfer.cu:103](../../src/devices/cuda/hicache_transfer.cu#L103)、[hicache_store.cpp:752](../../src/hicache_store.cpp#L752)。这些初值需要目标 GPU 标定。
 - 线程路径仅对文本分页请求开启本级缓存。逐层等待接在进程执行器，跨批次预取接在线程调度器。带宽预算按模型或进程估算，独立实例各自规划。写入队列在登记后提交当前尾批，跨请求合并受实际到达时间限制。回载重试粒度为后端能独立确认的提交批次。
 - 以下章节说明完整设计和验收标准。逐层等待可否实际隐藏传输、动态决策是否优于固定策略，以及多卡、PD 和压力下的行为均须由对应测试确认。
 
@@ -588,6 +588,13 @@ $$
 - 根据目标设备、模型、批量和上下文长度标定 Prefill 耗时，计入重算历史和处理新输入的时间。
 - 估算排队、申请页面和逐层等数据造成的额外等待。各层以最慢的协作 Rank 就绪为准，同一段等待只计一次。已被当前批次计算或下一批逐层计算覆盖的传输时间不再累加。
 - 标定数据不足时，沿用最长可恢复前缀，暂不凭固定 Token 数截断。
+
+**当前实现的估时范围**
+
+- C++ 在同一缓存的在途回载由零变为非零时[开始计时](../../src/hicache_store.cpp#L659)，归零后按不同物理批次的总有效字节数除以主机跨度[更新一次带宽](../../src/hicache_store.cpp#L191)。共享等待和重试不重复计费，任一批最终失败就舍弃该区间。该速率为 estimated，可能包含排队、逐层计算和主机确认延迟。持续有请求在途时，直到归零才产生新样本。
+- Qwen3 进程执行器的 CUDA C++ 主机逻辑只上报[无前缀复用的完整 Prefill](../../src/distributed/qwen3_layer.cu#L420)。C++ [过滤单 Token 及无效耗时](../../src/hicache_store.cpp#L743)。独立的 128 Token 输入仍可参与标定，命中后只剩 128 Token 的后缀不参与。原有 CUDA C++ 传输流、事件和逐层等候顺序保持不变。
+- 两种速率分别积累 [5 个有效样本](../../src/hicache_store.cpp#L752) 后参与决策，后续各按旧值 80%、新值 20% 平滑。大量命中且缺少完整 Prefill 时可能持续选择最长前缀。C++ [分页决策计数](../../src/hicache_paged.cpp#L184)将成本比较 `calibrated_choices` 和缺少标定 `fallback_choices` 分开，强制对照不计入两者。以上按本地候选统计，实际复用量以协商和发布后的计数为准。
+- [Qwen3 串行入口](../../src/distributed/qwen3_layer.cu#L377)没有提供上一批剩余计算量。等大 Full KV 页在此路径上通常只能比较全量和重算。Python 测试入口编排三种决策，C++ 用构造的计算成本和真实设备页验证[恢复边界](TEST_SCENARIOS.md#reload-decision)，模型端到端性能另测。
 
 **示例。** 假设 CPU 能额外补齐 8192 个历史 Token，每页 128 个 Token，当前批次还要算 30 ms，有效带宽为 25 GiB/s，每个 Token 占 128 KiB。预计可提前搬完 768 MiB，即 6144 个 Token（48 页）。全部回载需 40 ms。假设余下 10 ms 都会阻塞计算，且直接重算全部历史更慢。
 

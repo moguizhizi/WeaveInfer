@@ -60,6 +60,14 @@ def transfers():
                 yield f"IO_{size}_{scattered}", backend, [backend, size, 16, scattered, 10], None
 
 
+def page_transfers(shapes):
+    """按每页 128 个位置、8 个头、每头 128 维 FP16 构造独立双向搬运微基准。"""
+    for pages, count, layout in shapes:
+        size = 128 * 8 * 128 * 2 * pages
+        for backend in ("direct", "kernel", "auto"):
+            yield f"IOP_{pages}_{count}_{layout}", backend, [backend, size, count, layout, 10], None
+
+
 def stats(samples, base):
     """汇总五次独立测量的延迟、P95、变异系数和基准比值。"""
     if len(samples) < 5 or not all(math.isfinite(x) and x > 0 for x in samples):
@@ -101,6 +109,15 @@ def run(cases, label):
             meta.update(gpu=data["gpu"], cuda=data["cuda"])
             row["raw"] = data
             if trace is None:
+                if group.startswith("IOP_"):
+                    _, size, count, layout, _ = params
+                    expected = "direct" if policy == "auto" else policy
+                    if (data["d2h"] != expected or data["h2d"] != expected or
+                            data["segments"] != count or data["layout"] != layout or
+                            data["bytes"] != size*count or data["gpu_stride"] != size + 32*(layout in (1,3))
+                            or data["host_stride"] != size + 32*(layout in (1,2))):
+                        raise ValueError("区段、布局或实际后端错误")
+                    row.update(segment_bytes=size, segment_count=count, layout=layout)
                 row.update(verified_bytes=int(data["bytes"]) * 2, max_abs_error=0, mean_abs_error=0,
                            failed_elements=0, backend=f"D2H {data['d2h']} / H2D {data['h2d']}")
                 for direction in ("d2h", "h2d"):
@@ -143,5 +160,7 @@ def run(cases, label):
             row["reason"] = traceback.format_exc()
             print(name, row["reason"], file=sys.stderr)
         results.append(row)
+        if group.startswith("IOP_"):
+            print(f"[{len(results)}/{len(cases)}] {name} {row['status']}", flush=True)
         save_report(output, results, {**meta, "execution_complete": False})
     return int(save_report(output, results, meta) != "PASS")

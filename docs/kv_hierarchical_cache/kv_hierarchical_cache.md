@@ -556,7 +556,22 @@ flowchart TD
 
 #### 6.4.1 CPU 命中后如何决定回载量
 
-**先估算能与当前批次计算重叠的回载量，再比较三种方案的剩余耗时。** FT 借鉴 [CacheSched 第 3.3 节](https://kyleshu.github.io/assets/pdf/atc26_CacheSched_paper.pdf#page=6) 的批次预取方法，允许在继续回载比重算更快时超出这个估计量。该决策只用于本实例内可以执行 Prefill 的请求。
+**先估算当前批次计算期间能提前回载多少 KV，再判断剩余部分继续回载还是重算更快。** FT 借鉴 [CacheSched 第 3.3 节](https://kyleshu.github.io/assets/pdf/atc26_CacheSched_paper.pdf#page=6) 的批次预取方法。该决策只用于本实例内可以执行 Prefill 的请求。
+
+**动态回载决策流程图（简化版）**
+
+```mermaid
+flowchart TD
+    A["CPU 前缀缓存命中"] --> B["估算可提前回载的 Token 数<br/>GPU 剩余计算时间 × 有效带宽 ÷ 每 Token KV 字节数"]
+    B --> C{"能否全部提前回载？"}
+    C -->|是| D["全部回载"]
+    C -->|否| E["针对剩余 Token<br/>比较继续回载与重算耗时"]
+    E --> F{"继续回载耗时 ≤ 重算耗时？"}
+    F -->|是| D
+    F -->|否| G["提前回载可覆盖的部分<br/>剩余 Token 重新计算"]
+```
+
+图中的“剩余 Token”指 CPU 已命中、但预计来不及在当前批次计算结束前搬完的部分。如果能提前回载的 Token 数为 0，且重算更快，就直接重算。调度器先完成估算和选择，再提交回载任务。
 
 **第一步，估算预取量。** 为下一批选定候选请求时，按当前批次**剩余**的 GPU 计算时间估算还能搬多少数据。单个 Rank、没有其他传输占用、每个 Token 的 KV 大小固定时，计算公式为
 

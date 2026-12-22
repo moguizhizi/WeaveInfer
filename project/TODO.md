@@ -794,12 +794,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-02M10B](#kv-02m10b) | SM70 专家 GEMM 下不同准入组合首次写入的 rank 0 前缀 K/V 一致性 | 已逐字节核对 | 用户回传 1+3 与 2+2 的全部受检页一致 | 验收成功 | 仅限 rank 0 各层前三页，未验证完整生成 |
 | [KV-02M11](#kv-02m11) | SM70 专家 GEMM 热缓存并发 4 性能对照 | 已复测 | 2026-12-17 用户回传 2/2 PASS，20/20 对输出一致 | 验收成功 | Eager 57.355、Graph 66.554 Token/s。两种模式共 40 条计时请求只有一种输出 |
 | [KV-02M12](#kv-02m12) | SM70 专家 GEMM 热缓存并发 8 性能对照 | 已复测 | 2026-12-17 用户回传 2/2 PASS，40/40 对输出一致 | 验收成功 | Eager 57.212、Graph 55.944 Token/s。两种模式共 80 条计时请求只有一种输出 |
-| [KV-03](#kv-03) | [KV 分层缓存命令行总开关](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#cli) | 已接入线程模型及进程执行器 | Python 已通过，待原生验证 | 未验收 | 在服务器核对线程模型和进程 worker 收到的开关值，验证关闭时保持原推理行为 |
+| [KV-03](#kv-03) | [KV 分层缓存命令行总开关](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#cli) | 已接入线程模型及进程执行器 | [第一批](#kv-batch1)线程和进程均已验证 | 验收成功 | 总开关省略、主参数、别名分别为关、开、开。关闭时核对零预算和进程基准 |
 | [KV-03A](#kv-03a) | 分层缓存 Python 启动配置、内存采样与指标聚合回归 | 加入估时与默认回载计数去重 | 2026-12-22 本地后台 45/45 PASS，退出码 0 | 验收成功 | 限 Python 入口和模拟环境，原生与模型验证单列 |
 | [KV-04](#kv-04) | [KV 分层缓存自动分配的主机内存占比上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#capacity) | 已接入采样与预算计算 | 参数边界、原生预算及多 Rank 实测通过 | 验收成功 | 同一实例只预留一次 10 GiB，实际预算与占用见 [KV-04B](#kv-04b) |
 | [KV-04A](#kv-04a) | CPU 槽位池分配、引用和回收 | 已接入按需分配与同形状槽位复用 | 用户回传 native 组中槽位池 5/5 | 验收成功 | 限主机分配、布局、复用、引用释放、溢出及失败回滚 |
 | [KV-04B](#kv-04b) | 普通 DP 同实例主机总预算 | DP2 × TP1/2，默认占比、0.5 和 1 | 2026-12-22 用户回传 [KV-20H](#kv-20h) 中 6/6 组通过 | 验收成功 | 逐 Rank 容量和服务汇总一致，每组槽位合计采样峰值 448.000 MiB，清理后归零 |
-| [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入三种写入策略 | 用户回传 9/9 往返用例覆盖三种写入时机 | 部分通过 | 写入触发已验证，服务启动参数传递另核 |
+| [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入三种写入策略 | [配置回归](#kv-03a)、9/9 往返及[第一批](#kv-batch1)原生启动通过 | 验收成功 | 默认值、非法值及子参数独立性由解析器验证，三种策略已核对线程配置、进程传参和写入时机 |
 | [KV-05A](#kv-05a) | [写入策略业务对照用例与判优规则评审](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#write-policy) | 已提供两档策略回放，待业务评审 | 待评审 | 未验收 | 确认两档负载参数、链路压力判据和判优口径 |
 | [KV-05B](#kv-05b) | 开启分层缓存后是否将默认写入策略改为选择性直写 | 待讨论 | 待端到端对照 | 未验收 | 结合业务请求分布，比较减少卸载的收益与首次复访时额外重算的代价 |
 | [KV-06](#kv-06) | [P、D 独立配置分层缓存](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 已接入双端独立配置 | 待服务器验证 | 未验收 | 核对 P、D 分别启停的四种组合和服务内各进程的预算 |
@@ -813,43 +813,43 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-07D](#kv-07d) | DMA 连续区段合并（DMA Merged） | 待实现 | 待双向搬运验证 | 未验收 | 按[卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer)和[回载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch)规则核对实际拷贝次数、数据内容和边界 |
 | [KV-07D1](#kv-07d1) | DMA 合并前后与 Kernel 的性能对照 | 待补充对照用例 | 待目标 GPU 实测 | 未验收 | 复用[搬运测试矩阵](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer)，比较 GPU 空闲和计算繁忙时的提交次数、延迟及有效带宽 |
 | [KV-07D2](#kv-07d2) | DMA 区段合并后是否调整 Auto 后端选择策略 | 待讨论 | 待 [KV-07D1](#kv-07d1) 实测结果 | 未验收 | 分别评估卸载和回载，明确保留或调整现有规则的依据 |
-| [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#host-memory-mode) | 已限制为 cache | Python 配置已核对 | 未验收 | 核对原生拒绝 buffer_only 及 cache 模式的副本驻留与复用 |
+| [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#host-memory-mode) | 已限制为 cache | [第一批](#kv-batch1)原生拒绝 buffer_only，默认 cache 驻留及复用通过 | 部分通过 | 待核显式 cache 与缺省等价、模式单独指定及拒绝提示 |
 | [KV-09](#kv-09) | [主机内存中转模式](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#host-memory-mode) | 后续阶段（依赖 L3） | 待验证 | 未验收 | 接入 L3 后支持 `buffer_only`，核对传输完成后缓冲区复用及 L3 回载 |
-| [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-scope) | 已接入页与快照范围过滤 | 待服务器验证 | 未验收 | 验证 prompt 与 all 对未满页、混合页、Decode 页及快照的筛选 |
+| [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-scope) | 已接入页与快照范围过滤 | [第一批](#kv-batch1) all 模式复用含生成内容的满页 | 部分通过 | 待补 prompt 边界、纯 Decode 页和混合模型快照 |
 | [KV-11](#kv-11) | [CPU KV 缓存布局](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#mem-layout) | 已按对象分配层优先槽位 | 待服务器验证 | 未验收 | 按实际各层分片确定槽位大小，核对 layer_first 在两种搬运路径中的布局 |
-| [KV-12](#kv-12) | [CPU KV 缓存淘汰策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#eviction-policy) | 已接入 LRU 和 ARC | 待服务器验证 | 未验收 | 实现并核对默认 lru 和 arc 的真实淘汰顺序及引用保护 |
-| [KV-12A](#kv-12a) | [ARC 请求级复用与队列更新](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#cpu-arc) | 已接入按请求结算复用 | 待服务器验证 | 未验收 | 对齐 vLLM，核对新写入进 T1、跨请求复用、请求结束时晋升和排序 |
-| [KV-12B](#kv-12b) | ARC 淘汰历史与目标容量 | 已接入有界历史和目标容量调整 | 待服务器验证 | 未验收 | 核对 B1、B2 命中调整、同一请求重试去重、历史上限和重置 |
-| [KV-12C](#kv-12c) | ARC 批量淘汰 | 已接入候选预选与统一淘汰 | 待服务器验证 | 未验收 | 核对选择边界、受保护项、队列回退及候选不足时不做部分淘汰 |
-| [KV-12D](#kv-12d) | ARC 未结束请求的前缀保留顺序 | 已接入活动分支后缀优先 | 待服务器验证 | 未验收 | 核对 T1 中先选可淘汰的后缀，再考虑共享前缀 |
-| [KV-13A](#kv-13a) | Dense TP 的 Decode KV 前缀缓存 | 分层路径已登记 Decode 满页 | 待服务器验证 | 未验收 | 登记包含生成 Token 的完整页，核对各 Rank 在下一轮共同复用的长度 |
-| [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 分层路径复用各副本本地登记 | 待服务器验证 | 未验收 | 核对同一副本跨轮复用生成内容，其他副本独立判断本地命中 |
+| [KV-12](#kv-12) | [CPU KV 缓存淘汰策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#eviction-policy) | 已接入 LRU 和 ARC | [第一批](#kv-20b1) LRU 和 ARC 淘汰对象符合预期 | 部分通过 | 待核显式 LRU 与默认等价、独立开关及逐步队列状态 |
+| [KV-12A](#kv-12a) | [ARC 请求级复用与队列更新](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#cpu-arc) | 已接入按请求结算复用 | 单请求重复复用只结算一次，跨请求晋升通过 | 部分通过 | 待核多项逆序结算及查询、未完成写入的晋升边界 |
+| [KV-12B](#kv-12b) | ARC 淘汰历史与目标容量 | 已接入有界历史和目标容量调整 | B1、B2 再入、历史上限、重试去重与清空通过 | 部分通过 | 待核目标容量的小数、上下限和清空值 |
+| [KV-12C](#kv-12c) | ARC 批量淘汰 | 已接入候选预选与统一淘汰 | 引用保护、队列回退和候选不足时不淘汰通过 | 部分通过 | 待核目标容量边界和失败写入的历史记录 |
+| [KV-12D](#kv-12d) | ARC 未结束请求的前缀保留顺序 | 已接入活动分支后缀优先 | 单请求尾页受保护时淘汰前一页通过 | 部分通过 | 待核多请求共享前缀及结束、重置后的关联清理 |
+| [KV-13A](#kv-13a) | Dense TP 的 Decode KV 前缀缓存 | 分层路径已登记 Decode 满页 | [第一批](#kv-20e1) TP2 混合满页恢复 128 Token | 部分通过 | 待核纯 Decode 满页及仅采样未计算的 Token 边界 |
+| [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 分层路径复用各副本本地登记 | [第一批](#kv-20e1) DP2 × TP2，Eager 和 Graph 均通过 | 验收成功 | 原副本复用含生成内容的满页，交叉请求在无历史的副本上重算 |
 | [KV-13C](#kv-13c) | Attention DP/EP 的 Decode KV 前缀缓存 | 分层路径已接入本地 Decode 登记 | 待服务器验证 | 未验收 | 扩展本地分页前缀索引，核对各 Attention 副本按自身历史复用生成内容 |
 | [KV-14](#kv-14) | [按 Token 配置前缀快照间隔](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#snapshot-interval) | 已接入 Token 间隔及混合模型校验 | Python 互斥通过，待原生验证 | 未验收 | 核对 Qwen3.5 实际页长、环境变量优先级及缺省首次快照行为 |
 | [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 已接入 Qwen3.5 文本调度边界 | 待模型验证 | 未验收 | 核对跨分块、前缀恢复、Decode 和 MTP 的位置与快照内容，补齐其他适用路径 |
 | [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入 Qwen3.5 快照写入和恢复 | 待服务器验证 | 未验收 | 写入范围和策略只改变哪些快照何时入队，保留对应位置的独立状态 |
-| [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入同批任务合并及尾批提交 | 待服务器验证 | 未验收 | 各 Rank 独立组批，同级兼容任务可跨请求合批，单项与尾批当轮提交 |
-| [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入受阻任务提升与同级 FIFO | 待服务器验证 | 未验收 | 按 GPU 页面回收需求确定优先级，同级 FIFO，提升优先级不重复入队 |
-| [KV-15B](#kv-15b) | [卸载队列满载调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入容量限制和紧急预留 | 待服务器验证 | 未验收 | 验证容量上限、紧急任务预留位置和队列满时的提交行为 |
-| [KV-15C](#kv-15c) | [卸载批次的任务数与字节数上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入按数目及字节拆批 | 待服务器验证 | 未验收 | 任一上限触发即提交，核对拆批边界和传输总量，具体上限由性能测试确定 |
-| [KV-15D](#kv-15d) | [卸载队列防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness) | 已接入连续紧急批次上限 | 待服务器验证 | 未验收 | 仅按 [OQ-05A 至 OQ-07F](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#offload-fairness-cases) 的 13 个场景核对各 Rank 的批次提交顺序和计数 |
+| [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入同批任务合并及尾批提交 | [第一批](#kv-20b1)跨请求主机合批和尾批通过 | 部分通过 | 待核不兼容任务隔离、实际搬运区段及快照 |
+| [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入受阻任务提升与同级 FIFO | 紧急提升、普通 FIFO 和去重通过 | 部分通过 | 待对照三种写入策略下相同的回收条件 |
+| [KV-15B](#kv-15b) | [卸载队列满载调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入容量限制和紧急预留 | 第 128 项触发首批，保留紧急位置，核对内容和次序 | 部分通过 | 待核不同 Rank 及总容量边界的独立调度 |
+| [KV-15C](#kv-15c) | [卸载批次的任务数与字节数上限](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入按数目及字节拆批 | [第一批](#kv-20b1)按数目、字节和两者同时触发均通过 | 验收成功 | 逐对象核对顺序、内容和总字节数，性能调参另计 |
+| [KV-15D](#kv-15d) | [卸载队列防饥饿机制](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-fairness) | 已接入连续紧急批次上限 | 第十三轮 13 个计数场景及第一批实际队列提升通过 | 部分通过 | 待逐场景核对各 Rank 实际队列提交记录 |
 | [KV-15E](#kv-15e) | 连续紧急批次上限性能对照 | 未实施 | 用户确认仅做功能测试 | 已取消（未验收） | 功能验收见 [KV-15D](#kv-15d) |
-| [KV-16](#kv-16) | [CPU 副本的前缀识别](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-dedup) | 已接入完整前缀核对 | 待服务器验证 | 未验收 | 复用前缀树匹配规则，核对历史、位置和对象类型隔离，以及 GPU 物理页复用 |
-| [KV-16A](#kv-16a) | CPU 副本并发写入去重 | 已接入排队与传输去重 | 待服务器验证 | 未验收 | 同一对象只入队一次，已排队、传输中或已有有效副本时跳过 |
-| [KV-16B](#kv-16b) | CPU 副本失效与重试 | 已接入失效清理与重新登记 | 待服务器验证 | 未验收 | 核对入队失败、传输失败、取消和 CPU 淘汰后的状态与重试时机 |
+| [KV-16](#kv-16) | [CPU 副本的前缀识别](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-dedup) | 已接入完整前缀核对 | 相同哈希时核对完整历史、位置和对象类型通过 | 部分通过 | 待核物理页换号和覆盖后的识别 |
+| [KV-16A](#kv-16a) | CPU 副本并发写入去重 | 已接入排队与传输去重 | 主机直写排队、在途及已有副本去重通过 | 部分通过 | 待核其余策略并发触发 |
+| [KV-16B](#kv-16b) | CPU 副本失效与重试 | 已接入失效清理与重新登记 | 清空、淘汰、提交和完成失败后重新登记通过 | 部分通过 | 待核入队失败、取消和在途写入时机 |
 | [KV-17](#kv-17) | [按需回载与连续前缀匹配](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-prefix) | 已接入 GPU 后连续匹配 | 待服务器验证 | 未验收 | 核对新请求和抢占后重调度的复用、回载及重算范围 |
 | [KV-17A](#kv-17a) | [混合模型共同恢复位置](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-boundary) | 已接入 Qwen3.5 状态约束，压缩窗口沿用模型快照 | 待服务器验证 | 未验收 | 核对各层和协作 Rank 在同一位置所需的页与快照 |
 | [KV-17B](#kv-17b) | [回载时的 GPU 空间分配](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-space) | 已接入页预留、释放和空间不足处理 | 待服务器验证 | 未验收 | 核对页面回收、暂缓准入和再次调度时的副本复核 |
-| [KV-18](#kv-18) | [回载队列调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-queue) | 已接入按层提交及在途上限 | 待服务器验证 | 未验收 | 每个 Rank 独立限长，优先即将计算的层，同层 FIFO |
-| [KV-18A](#kv-18a) | [并发回载去重](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-queue) | 已接入相同物理目标的共享等待 | 待服务器验证 | 未验收 | 核对只读目标共用在途任务，隔离各请求可写状态 |
-| [KV-18B](#kv-18b) | [按层合批回载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入同层多页拆批 | 待服务器验证 | 未验收 | 核对跨请求组批、区段合并、拆批和尾批提交 |
+| [KV-18](#kv-18) | [回载队列调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-queue) | 已接入按层提交及在途上限 | 第 129 次读取等待最早提交，按序排空通过 | 部分通过 | 待核交错层优先级和 Rank 独立性 |
+| [KV-18A](#kv-18a) | [并发回载去重](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-queue) | 已接入相同物理目标的共享等待 | 同一只读目标共用事件，私有目标独立提交通过 | 部分通过 | 待核混合快照分支的可写状态隔离 |
+| [KV-18B](#kv-18b) | [按层合批回载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入同层多页拆批 | 按字节拆批、尾批映射与总量通过 | 部分通过 | 待核跨请求合批、层隔离及双端连续性 |
 | [KV-18C](#kv-18c) | [CPU → GPU 数据回载正确性](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#io-backend) | 三种写入与三种搬运交叉验证 | 2026-12-22 用户回传第十三轮回归 9/9 PASS，总退出码 0 | 验收成功 | 两层 FP16 K/V 物理页覆盖后逐字节回载，核对发布与回收 |
 | [KV-18C1](#kv-18c1) | 再次淘汰后复用同一 CPU 副本 | 首次回载已覆盖 | 待验证 | 未验收 | 二次淘汰后不重新写入，核对源副本及再次恢复内容 |
 | [KV-18C2](#kv-18c2) | 混合模型状态回载内容 | 递归状态和卷积历史 | 待模型验证 | 未验收 | 逐层核实实际搬运路径和状态内容 |
 | [KV-19](#kv-19) | [逐层同步与完整对象发布](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 进程执行器逐层等待，线程准入整批等待 | 待服务器验证 | 未验收 | 区分当前层可读和整个对象可复用的时点 |
-| [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入失败提交批次的一次重试 | [TP2 单页 K 分量](#kv-20h4a) 8/8 通过 | 部分通过 | 待验快照、共享页及逐层续算轨迹 |
-| [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | [TP2 连续提交失败](#kv-20h4b) 4/4 通过 | 部分通过 | 待验故障范围不明、有效前缀重算和设备不可用 |
-| [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | [TP2 延迟取消](#kv-20h5)的 4 个取消场景均通过安全清理检查 | 部分通过 | [提前停止提交](#kv-20h5a)复验通过，排队取消、真实在途访问和共享依赖仍待验证 |
+| [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入失败提交批次的一次重试 | [TP2 单页](#kv-20h4a)及共享任务一次重试通过 | 部分通过 | 待验快照、多页逐层续算轨迹 |
+| [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | [TP2 整组报错](#kv-20h4b)及共享任务错误传播通过 | 部分通过 | 待验线程回退、故障范围不明和设备不可用 |
+| [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | [延迟](#kv-20h5)和[提前](#kv-20h5a)取消、主机提交前与拆批间取消、共享依赖通过 | 部分通过 | 待核设备事件未就绪时取消及失效清理 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 已提供进程逐层等待及端到端对照 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
 | [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision) | 整组回载采样与完整 Prefill 标定 | 三种物理恢复边界及正式 TP1/2/4 Eager、Graph 两种长度通过 | 部分通过 | 待混合快照与重新准入 |
 | [KV-19E1](#kv-19e1) | CPU 决策与标定回归 | 原 40 例加 8 例 | 2026-12-22 用户回传第十三轮 48/48 PASS，总退出码 0 | 验收成功 | 8192 Token 选择、GPU 已命中、页对齐及共享、失败、关闭指标 |
@@ -859,7 +859,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19E4A](#kv-19e4a) | TP1 Graph 正式决策 | 513 与 1920 Token | 2026-12-22 用户回传两份汇总均为 PASS，合计 10/10 | 验收成功 | 仅计这两组，首轮任务随后在 TP2 失败 |
 | [KV-19E4B](#kv-19e4b) | TP2 Eager 正式决策 | 513 Token | 2026-12-22 用户回传 CUDA 12 版 NCCL 复测 5/5 PASS，退出码 0 | 验收成功 | E3 全量回载 35/35，估时 31 次、默认 4 次，复用 17920 Token |
 | [KV-19E4C](#kv-19e4c) | 正式多卡决策续跑 | TP2 Eager 1920、TP2 Graph 和 TP4 Eager、Graph 两种长度 | 2026-12-22 用户回传 35/35 PASS，退出码 0 | 验收成功 | 七组 E3 各全量回载 35 次，其中估时 31 次、默认 4 次 |
-| [KV-19F](#kv-19f) | [跨批次预取与共享传输预算](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入线程单候选预取及模型内在途预算 | 待服务器验证 | 未验收 | 核对当前批次剩余计算时间、同一链路排队量和共享任务去重 |
+| [KV-19F](#kv-19f) | [跨批次预取与共享传输预算](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入线程单候选预取及模型内在途预算 | 主机在途字节去重及排空归零通过 | 部分通过 | 待核预取放弃、实际剩余计算时间及同链路竞争 |
 | [KV-19G](#kv-19g) | [动态回载策略性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-benchmark) | TP1/2/4 Eager、Graph 及 TP1 两种复用比例的同卡 H2D 对照 | [本阶段收尾](../docs/performance/kv_hierarchical_cache.md#reload-final)，第十四至十七轮 80/80，E3 全量回载 560/560 | 部分通过 | 513、1920 Token 串行对照已完成。独立调度实验见 KV-19H1，8192 Token 与正式跨批次预取仍未覆盖 |
 | [KV-19G1](#kv-19g1) | Qwen3-1.7B 短前缀动态回载决策核查 | 核对六组 14 个 Rank 及 TP1 连续回放 | 2026-12-21 用户回传 5/5 PASS，总退出码 0 | 验收成功 | 已确认正式测量的 35 次 CPU 命中均选择重算，仅验收行为核查 |
 | [KV-19G2](#kv-19g2) | Qwen3 动态回载成本估算偏差定位 | 单卡只改带宽采样后，E3 全量回载从 0/35 变为 35/35 | 2026-12-21 用户回传第六轮 5/5 PASS，总退出码 0 | 验收成功 | 限原负载偏差定位，独立诊断副本未合入正式代码 |
@@ -881,13 +881,17 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19G16](#kv-19g16) | 降低前缀复用比例后的动态决策 | TP1 Eager，1024 Token 可复用、896 Token 新输入 | 2026-12-22 用户回传第十七轮 10/10 PASS，退出码 0 | 验收成功 | 两组均全量回载 35/35，加压后 E3 命中 TTFT 中位数较强制重算降低 39.178% |
 | [KV-19H1](#kv-19h1) | 部分回载能否降低首 Token 时延 | 独立 TP1 调度实验，CPU 命中 512 Token，伴随 640 Token 真实预填充 | 用户回传恢复汇总 3/3，五次均部分回载 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 16.800% |
 | [KV-19H2](#kv-19h2) | 主动重算能否降低首 Token 时延 | 串行 TP1，CPU 命中 512 Token，无伴随计算 | 用户回传恢复汇总 3/3，五次均主动重算 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 21.043% |
-| [KV-20A](#kv-20a) | 分层缓存原生构建 | 已接入 CMake | 用户回传四个独立检查目标和进程生成器、worker 均已运行 | 部分通过 | 待验证线程库 |
+| [KV-20A](#kv-20a) | 分层缓存原生构建 | 已接入 CMake | 原四个独立目标、进程生成器与 worker 已运行，[第一批](#kv-20a3)补齐线程库 | 验收成功 | 限原定构建范围，新增页检查目标另见 [KV-20B2](#kv-20b2) |
 | [KV-20A1](#kv-20a1) | 原生启动配置、预算、槽位池及分块检查 | 独立 C++ 检查 | 用户回传 native 13/13 PASS | 验收成功 | 限主机原生检查 |
 | [KV-20A2](#kv-20a2) | 分层缓存原生报告的 Python 解析 | 复用完整 JSON 报告解析器 | 本地后台合成输入 21/21 PASS，退出码 0 | 验收成功 | 限 IO、策略回放及页回载的报告读取与失败判定 |
+| [KV-20A3](#kv-20a3) | 线程共享库配置 | 空 Qwen3 模型 | 用户回传第一批 5/5 PASS | 验收成功 | 限启动配置、预算和非法模式拒绝 |
 | [KV-20B](#kv-20b) | 缓存目录与队列功能 | 原 40 个原生用例 | 2026-12-22 用户回传第十三轮 CPU 组 48/48 PASS，含原 40 例 | 验收成功 | 限 CPU 上的真实目录、调度决策和注入事件，新增 8 例见 KV-19E1 |
+| [KV-20B1](#kv-20b1) | 第一批目录与队列 | 主机数据及注入事件 | 用户回传 25/25 PASS | 验收成功 | 6 项淘汰、5 项目录、5 项卸载、9 项回载 |
+| [KV-20B2](#kv-20b2) | 第一批 GPU 页内容和生命周期 | 单卡 12 例 | 首次构建失败，12 项均未执行 | 未验收 | 修正测试类型名冲突，待单独补跑 |
 | [KV-20C](#kv-20c) | 写入策略模块性能 | 两档负载，四种配置 | 2026-12-21 用户回传 wp 和 wp_high 各 28/28 PASS | 验收成功 | 限固定页序列回放，业务判优见 KV-05A |
 | [KV-20D](#kv-20d) | 淘汰策略模块性能 | 11 组 LRU 与 ARC 对照 | 2026-12-21 用户回传 ep 22/22 PASS | 验收成功 | 限固定流量及容量扫描 |
 | [KV-20E](#kv-20e) | Qwen3 正式生成一致性 | Qwen3-1.7B，TP1/2/4 × Eager/Graph × 5 种配置 | 2026-12-21 用户回传 30/30 PASS，120 次 exact，总退出码 0 | 验收成功 | 限同一 TP 和执行模式内的 513 Token 对照，性能见 KV-19G |
+| [KV-20E1](#kv-20e1) | 混合满页复用与生成对照 | TP2 和 DP2 × TP2 | 用户回传第一批 8/8 PASS | 验收成功 | 含两组无缓存基准，未回传逐请求接受等级 |
 | [KV-20F](#kv-20f) | 容量及传输压力 | 三组压力序列，LRU 与 ARC | 2026-12-21 用户回传 stress 6/6 PASS | 验收成功 | 限反复淘汰、回载、容量及传输错误检查，长稳另见 KV-20G |
 | [KV-20G](#kv-20g) | ST-10 分层缓存长稳 | [四卡独立 TP1，30 分钟](../test/distributed/start_hicache_soak.sh) | 2026-12-22 用户回传 [NCCL 2.29.7 复验](#kv-20g7) 4/4，退出码 0 | 验收成功 | 仅限四个独立会话。2.28.3 首轮通过 2/4，保留两项失败 |
 | [KV-20G1](#kv-20g1) | Graph 长稳 | LRU、ARC 各 1 个会话 | NCCL 2.29.7 复验 2/2 PASS | 验收成功 | 首末段 RSS 中位数分别增加 0.027、0.020 MiB，显存持平 |
@@ -10329,11 +10333,31 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 
 2026-12-22 用户确认后续集中批量验证。验收状态只更新[主表](#通用-kv-与实例路由)。启动前核对已有任务和报告，避免重复提交。
 
-**下一批优先复用四卡 V100 和 Qwen3-1.7B。** 以下三组共用一条后台启动命令，统一检查环境、按需构建、前台显示进度，最后汇总。先核对历史证据，只补尚未覆盖或受修复影响的路径。
+**第一批使用四卡 V100 和 Qwen3-1.7B。** 以下三组共用一条后台启动命令，统一检查环境、按需构建、前台显示进度，最后汇总。先核对历史证据，只补尚未覆盖或受修复影响的路径。
 
 1. 启动与缓存配置。KV-20A、KV-03、KV-05、KV-08，核对线程库、线程和进程的开关与策略传递、主机缓存模式及拒绝路径。
 2. 目录与队列。KV-12、KV-12A、KV-12B、KV-12C、KV-12D、KV-15、KV-15A、KV-15B、KV-15C、KV-15D、KV-16、KV-16A、KV-16B，覆盖淘汰顺序、引用保护、合批边界、优先级、去重和失败恢复。区分策略计数检查与真实队列提交。
 3. Dense 生成与回载。KV-07、KV-07A、KV-10、KV-11、KV-13A、KV-13B、KV-17、KV-17B、KV-18、KV-18A、KV-18B、KV-18C1、KV-19、KV-19A、KV-19B、KV-19C、KV-19E、KV-19F，核对搬运内容、跨轮复用、重调度、同步、共享依赖和取消。涉及混合模型快照的子场景随对应模型验证。
+
+<a id="kv-batch1"></a>
+
+**2026-12-22 第一批记录**　用户回传 `test/distributed/results/20261222T124847Z_kv_batch1_19a1a5cd/` 汇总和编译错误。首轮运行 38 项，全部通过，12 项跳过，整批退出码 1。按[第一批用例范围](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-batch1)分组保留证据。
+
+<a id="kv-20a3"></a>
+
+- **KV-20A3**　线程库经正式解析入口配置空模型，核对总开关、三种写入策略、主机容量和拒绝中转模式。未运行线程模型生成。
+
+<a id="kv-20b1"></a>
+
+- **KV-20B1**　目录和调度器使用主机内存及可控完成事件，核对选中的淘汰对象、批次顺序、逐字节内容、重试和共享依赖。真实设备事件由页组单独验证。
+
+<a id="kv-20b2"></a>
+
+- **KV-20B2**　首轮 GPU 页检查程序中传输描述类型与同名函数冲突，导致回调参数无法实例化。补测沿用原 12 个用例、输入和判据，独立生成报告，保留首轮失败记录。
+
+<a id="kv-20e1"></a>
+
+- **KV-20E1**　125 个输入 Token 和 3 个已计算生成 Token 填满一页。Eager、Graph 均核对跨轮命中、淘汰后回载及双副本隔离。Eager 另含选择性直写和写回。未覆盖纯 Decode 满页。
 
 **其余工作按依赖分批。**
 
@@ -10346,6 +10370,8 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 2026-12-22 [第一批脚本](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-batch1)将上述三个范围按构建依赖分为目录队列 25、GPU 页 12、正式生成 8、线程配置 5，共 50 个用例，关联 35 个验收项。线程库最后构建，按用例逐项保存报告。验收时根据具体用例和原始证据核对各项剩余范围。
 
 本地静态及模拟检查均在后台执行，未编译或使用 GPU。批量启动器 `20261222T124514Z_kv_batch_launch_22c4e825` 5/5，原双卡入口兼容 `20261222T124616Z_kv_cancel_compat_fc261e0a` 5/5，矩阵和报告解析 `20261222T124555Z_kv_batch_static_47dfbfd4` 18/18，合成会话与失败隔离 `20261222T124704Z_kv_batch_mock_0fca9f5f` 10/10。模拟中的构建、设备和进程由测试替身提供，不计入服务器验收。
+
+补测入口的本地后台检查采用相同限制。单卡启动模拟 `20261222T130117Z_kv_pages_launch_60846e50` 5/5，页组成功、构建受阻、单项失败和缺少校验字节的报告模拟 `20261222T130137Z_kv_pages_mock_8b18e812` 4/4。原批量与双卡启动模拟各 5/5，矩阵与解析复查 `20261222T130417Z_kv_batch_static_32b6062c` 18/18。
 
 <a id="kv-03"></a>
 

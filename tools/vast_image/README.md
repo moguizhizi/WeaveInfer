@@ -6,7 +6,7 @@ Docker Desktop 的 Linux 引擎上构建。导出和构建均不编译 FastLLM�
 ## 范围
 
 - 基础镜像固定为 `vastai/base-image:cuda-13.0.3-auto`，Ubuntu 24.04 x86_64。
-- 从原实例锁定 CUDA 12.6、NCCL `2.28.3-1+cuda12.9`、系统 Python 和已有构建工具。
+- 从原实例锁定 CUDA 12.6、NCCL `2.29.7-1+cuda12.9`、系统 Python 和已有构建工具。
 - 使用原实例的 `/venv/main` Conda/venv 归档，保留绝对安装位置；不重新下载 Python 包。
 - 构建时检查 Python 版本、ABI、基础解释器路径和全部包版本。
 - editable 包和旧式 egg-link 指向环境外的代码，导出时拒绝，需单独处理。
@@ -15,6 +15,45 @@ Docker Desktop 的 Linux 引擎上构建。导出和构建均不编译 FastLLM�
   不能将新实例的宿主机驱动要求仅按 CUDA 12.6 判断。
 - venv 一般不可随意迁移。本工具只针对同一基础镜像、同一绝对路径；环境检查
   不能替代在新 GPU 实例上重跑功能验收。
+
+## 新实例先固定 NCCL
+
+旧标签 `cu126-nccl2283` 和旧导出目录仍包含旧库。请从更新后的仓库重新导出。
+V100 单卡 TP1 Eager 实测 300 个请求，换库后回收后的 RSS 增量由 11.391 MiB
+降到 0.000 MiB。四卡长稳和多卡通信要分别复验。
+
+以下命令仅用于空闲的 Ubuntu 24.04 x86_64 专用实例，需 root 和 NVIDIA APT 源。
+会替换并锁定系统 NCCL 运行库与开发包。已有 CUDA 12.6 工具链可保留。
+使用仓库的 V100 DP 环境准备脚本时已包含安装步骤。
+
+```bash
+(
+set -eu
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
+apt-get update
+if ! command -v aria2c >/dev/null; then
+    echo '缺少 aria2c，先用 APT 引导安装 aria2。'
+    apt-get install -y --no-install-recommends aria2
+fi
+/usr/bin/python3 -B tools/vast_image/export_env.py install-nccl
+)
+```
+
+手动启动 Qwen3 进程会话时，在同一终端或任务脚本里启用检查。镜像和 V100 DP 入口已启用。
+
+```bash
+cd "${WEAVEINFER_ROOT:-/home/project/WeaveInfer}"
+export WEAVEINFER_V100_NCCL_CHECK=1
+python3 -B tools/vast_image/export_env.py verify-nccl
+```
+
+- Python 安装工具通过 APT 解析两个精确版本，用 aria2 下载并校验，再由 dpkg 安装、apt-mark 锁定。
+- Python 预检核对当前进程。常驻 Qwen3 会话收到 C++ worker 的运行时版本后，检查每个进程的库映射和 SHA256。
+  V100 开启检查后，如加载旧版本、同版本其他构建或多个库，会在首个请求前终止会话。通过时在就绪记录中保存路径。
+  未开启检查时，V100 TP1 加载 2.28.3 会发出告警。
+- KV 四卡长稳入口独立检查基准及四路 worker。旧任务可能在环境脚本中重新指定了库路径。
+  检查失败时先查 `LD_PRELOAD` 和 `LD_LIBRARY_PATH`，去掉旧 NCCL 路径再启动新进程。
+  不要向全局 shell 配置写入指向历史结果目录的预加载路径。
 
 ## 原 Vast 服务器：导出
 
@@ -35,7 +74,7 @@ export PYTHONNOUSERSITE=1
 源中已无法获取某个锁定版本时会报错，不替换成其他版本。仅在缺少软件源索引时
 先执行 `apt-get update`，再重试导出。
 
-APT 只用于解析地址。安装包优先从 `/tmp/nccl-cu12-download` 和
+APT 只用于解析地址。安装包优先从上面的 NCCL 安装缓存、`/tmp/nccl-cu12-download` 和
 `/var/cache/apt/archives` 校验后复用，缺少的文件通过 aria2 下载。
 导出阶段预下载 CUDA/NCCL 包；Python 和构建工具的系统包只记录版本锁，
 由同一基础镜像复用，构建时仅补齐有差异的包，避免无故重新下载旧版系统包。
@@ -103,9 +142,9 @@ Windows 尚无 aria2 时，先用 `winget install --id aria2.aria2 --exact --sou
 
 ```powershell
 Set-Location C:\fastllm-cu126-image
-docker build --platform linux/amd64 --progress=plain -t moguizhiz1313/fastllm-cu126:cu126-nccl2283 .
+docker build --platform linux/amd64 --progress=plain -t moguizhiz1313/fastllm-cu126:cu126-nccl2297 .
 if ($LASTEXITCODE -ne 0) { throw "镜像构建失败，请保留日志。" }
-docker run --rm --entrypoint /venv/main/bin/python3 moguizhiz1313/fastllm-cu126:cu126-nccl2283 /opt/fastllm-image/export_env.py verify --context /opt/fastllm-image
+docker run --rm --entrypoint /venv/main/bin/python3 moguizhiz1313/fastllm-cu126:cu126-nccl2297 /opt/fastllm-image/export_env.py verify --context /opt/fastllm-image
 if ($LASTEXITCODE -ne 0) { throw "镜像内环境版本检查失败。" }
 ```
 
@@ -121,10 +160,10 @@ if ($LASTEXITCODE -ne 0) { throw "镜像内环境版本检查失败。" }
 ```powershell
 docker login --username moguizhiz1313
 if ($LASTEXITCODE -ne 0) { throw "Docker Hub 登录失败。" }
-docker push moguizhiz1313/fastllm-cu126:cu126-nccl2283
+docker push moguizhiz1313/fastllm-cu126:cu126-nccl2297
 if ($LASTEXITCODE -ne 0) { throw "镜像推送失败。" }
 ```
 
 确认推送成功后，Vast 模板的 Image Path:Tag 填
-`moguizhiz1313/fastllm-cu126:cu126-nccl2283`，Launch Mode 选择 Jupyter + SSH，
+`moguizhiz1313/fastllm-cu126:cu126-nccl2297`，Launch Mode 选择 Jupyter + SSH，
 配置私有仓库拉取凭据。新实例迁移代码和模型后重新验收，通过后再处理旧实例。

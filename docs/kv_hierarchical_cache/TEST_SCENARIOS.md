@@ -538,10 +538,14 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 启动器保留命令、PID、日志、退出码和四种报告。Python [按组构建和汇总](../../test/distributed/run_hicache_batch.py#L283)，
 独立组在其他组失败后继续。构建失败或基准缺失时，依赖用例标为 SKIP，整批返回非零。
 
+只补测 GPU 页时，将同一启动命令的 `--batch` 换成 [`--pages`](../../test/distributed/start_hicache_cancel.sh#L96)。
+复用第一批已配置的构建目录，仅检查 GPU 0，构建页检查目标并运行下表中的 12 项。
+补测使用独立目录和报告，原 50 项报告保留。成功要求 12 项均通过且每项核验字节数大于零、内容完全相同。
+
 | 顺序 | 数量 | 用例与证据 |
 | --- | ---: | --- |
 | 目录和队列 | 25 | C++ 使用正式目录和调度器，注入主机内存、完成事件和失败。检查[淘汰](../../test/distributed/hicache_queue_check.cpp#L83)、[副本身份](../../test/distributed/hicache_queue_check.cpp#L165)、[卸载队列](../../test/distributed/hicache_queue_check.cpp#L229)与[共享回载](../../test/distributed/hicache_queue_check.cpp#L272)。按实际提交顺序核对批次和内容。 |
-| GPU 页 | 12 | [C++ 页池和线程模型准入](../../test/distributed/hicache_pages_check.cpp#L88)使用两层 FP16 K/V 和正式 CUDA C++ 搬运，按每分量 128 Token × 1 头 × 128 维分别核对主机和显存字节。涵盖二次回载、缺页截断、暂缓准入、取消、清空、注入传输失败和预取放弃。取消时用源事件制造未就绪窗口，检查有未完成依赖，不推断硬件 DMA 已开始。 |
+| GPU 页 | 12 | [C++ 页池和线程模型准入](../../test/distributed/hicache_pages_check.cpp#L87)使用两层 FP16 K/V 和正式 CUDA C++ 搬运，按每分量 128 Token × 1 头 × 128 维分别核对主机和显存字节。涵盖二次回载、缺页截断、暂缓准入、取消、清空、注入传输失败和预取放弃。取消时用源事件制造未就绪窗口，检查有未完成依赖，不推断硬件 DMA 已开始。 |
 | Qwen3-1.7B 生成 | 8 | [Python 进程模型工厂](../../test/distributed/run_hicache_batch.py#L179)调用正式 TP2 和 DP2 × TP2。Eager 和 Graph 各有无缓存基准、直写、双副本，Eager 另测选择性直写和写回。125 个输入 Token 与 3 个已计算的生成 Token 构成满页，检查热读、挤出、跨副本冷查、CPU 复用和清理。共 12 条基准、44 条生成对照。 |
 | 线程配置 | 5 | [Python 调用线程共享库](../../test/distributed/run_hicache_batch.py#L80)，用空 Qwen3 模型核对总开关、别名、策略参数、容量和原生拒绝 `buffer_only`。首次构建可能需要单独编译共享库。此组不加载权重。 |
 

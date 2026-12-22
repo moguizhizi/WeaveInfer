@@ -14,20 +14,24 @@ import subprocess
 import sys
 import traceback
 
-from generation_alignment import compare_generation_top5
+from generation_alignment import compare_generation_top5, compare_token_ids
 from run_hicache_edges import build, capture, require, save_report
 
 STOPS = (255, 256, 257, 512, 768, 800)
 SHAPES = [(end, 256) for end in STOPS] + [(800, 128), (800, 512)]
 
 
-def read_tensor(folder, position):
+def read_tensor(folder, position, mtp):
     file = folder / f"state_{position}"
     parts = json.loads(file.with_suffix(".json").read_text())
     data = file.with_suffix(".bin").read_bytes()
-    require(len(parts) == 48 and len({(p["layer"], p["part"]) for p in parts}) == 48
+    count = 50 if mtp else 48
+    require(len(parts) == count and len({(p["layer"], p["part"]) for p in parts}) == count
             and all(p["dims"] and p["bytes"] > 0 for p in parts)
             and sum(p["bytes"] for p in parts) == len(data), "分量或张量尺寸异常")
+    if mtp:
+        require([(p["part"],p["dims"][1]) for p in parts if p["layer"] == -1] == [(0,position),(1,position)],
+                "缺少 MTP K/V 或长度不符")
     return parts, data
 
 
@@ -35,8 +39,10 @@ def compare_states(root, row, positions):
     size = total = errors = maximum = 0
     row["state_checks"] = []
     for end in positions:
-        parts, actual = read_tensor(root / row["case"], end)
-        baseline = f"stop_{end}_256"
+        parts, actual = read_tensor(root / row["case"], end, row["mtp"])
+        # MTP 末行的输入右移了一位。提示内部用包含同一后继的独立请求做对照。
+        successor = int(row["mtp"] and end < min(600,row["stop"]))
+        baseline = f"stop_{end+successor}_256"
         item = dict(position=end, layout=parts, sha256=hashlib.sha256(actual).hexdigest(),
                     baseline=baseline, bytes=len(actual))
         row["state_checks"].append(item)
@@ -44,7 +50,12 @@ def compare_states(root, row, positions):
             # 各分块大小的计算路径可能有浮点差异，只有同分块才要求原始状态完全一致。
             item["comparison"] = "SKIP"
             continue
-        reference, expected = read_tensor(root / baseline, end)
+        if row["mtp"]:
+            base = json.loads((root / baseline / "first.json").read_text())
+            current = json.loads((root / row["case"] / "first.json").read_text())
+            require((base["input"]+base["token_ids"])[:end+1] ==
+                    (current["input"]+current["token_ids"])[:end+1], "MTP 实际输入不一致")
+        reference, expected = read_tensor(root / baseline, end, row["mtp"])
         require(parts == reference and len(actual) == len(expected), f"位置 {end} 布局不一致")
         size += len(actual)
         item["comparison"] = "PASS" if actual == expected else "FAIL"
@@ -73,10 +84,15 @@ def validate_generation(path, name, end, tokenizer, row, reference):
     data["request"] = dict(token_ids=ids, max_new_tokens=length, top_k=0, top_p=1.0,
                            temperature=0.0, eos_token_ids=[], seed=0)
     row["steps"][name] = data
-    check = compare_generation_top5(data, data if reference is None else reference)
+    expected_output = data if reference is None else reference
+    if row["mtp"]:
+        require(length < 3 or data["validations"]>0, "未实际验证草稿")
+        check = compare_token_ids(data["token_ids"],expected_output["token_ids"],length)
+    else:
+        check = compare_generation_top5(data, expected_output)
     if reference is not None:
         data["comparison"] = check
-        row["warning_count"] += check["warning_count"]
+        row["warning_count"] += len(check["warnings"]) if row["mtp"] else check["warning_count"]
     require(check["status"] == "PASS", f"{name} 输出错误")
     if reference is not None:
         row["accepted_by"][check["accepted_by"]] += 1
@@ -106,7 +122,8 @@ def run_case(args, row, devices, tokenizer, previous):
         refs[name] = base["steps"]["first"] if base else None
     if mode != "reference" and chunk == 256:
         for pos in range(256, end+1, 256):
-            needed = f"stop_{pos}_256"
+            successor = int(args.mtp and pos < min(600,end))
+            needed = f"stop_{pos+successor}_256"
             if needed != row["case"] and previous.get(needed, {}).get("status") != "PASS":
                 row["reason"] = f"依赖未通过 {needed}"
                 return row
@@ -115,7 +132,7 @@ def run_case(args, row, devices, tokenizer, previous):
     try:
         path.mkdir()
         cmd = [str(args.output / "edges"), mode, str(args.model), str(path),
-               "boundary", str(end), str(chunk), kind]
+               "mtp_boundary" if args.mtp else "boundary", str(end), str(chunk), kind]
         row.update(gpu=gpu, command=f"CUDA_VISIBLE_DEVICES={gpu} " + shlex.join(cmd))
         with (path/"stdout.log").open("x") as out, (path/"stderr.log").open("x") as err:
             proc = subprocess.run(cmd, stdout=out, stderr=err, timeout=360,
@@ -139,6 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for k in ("model", "output", "build"):
         parser.add_argument("--"+k, required=True, type=lambda p: Path(p).resolve())
+    parser.add_argument("--mtp", action="store_true")
     args = parser.parse_args()
     require(args.output.is_dir() and not any((args.output/x).exists() for x in ("summary.json","edges")),
             "需要独立结果目录")
@@ -148,11 +166,13 @@ def main():
     for gpu in gpus:
         devices.put(gpu)
 
-    plan = [("reference", *shape) for shape in SHAPES]
-    plan.extend(("stop", *shape) for shape in SHAPES)
+    shapes = SHAPES + ([(513,256)] if args.mtp else [])
+    plan = [("reference", *shape) for shape in shapes]
+    plan.extend(("stop", *shape) for shape in shapes)
     plan.append(("resume", 800, 256))
     rows = [dict(case=f"{kind}_{end}_{chunk}", kind=kind, stop=end, chunk=chunk, status="SKIP",
-                 backend="Qwen3.5 thread FP16", warning_count=0) for kind,end,chunk in plan]
+                 backend="Qwen3.5 thread FP16"+(" MTP" if args.mtp else ""), mtp=args.mtp,
+                 warning_count=0) for kind,end,chunk in plan]
     here = Path(__file__).resolve()
     meta = dict(report_title="KV 第十三批 独立停算与续算", expected_case_count=len(rows),
                 command=shlex.join([sys.executable,*sys.argv]), git=capture(["git","rev-parse","HEAD"]),
@@ -162,6 +182,9 @@ def main():
                 source_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest()
                                for p in (here, here.with_name("hicache_qwen35.cpp"), args.model/"config.json")},
                 report_description="固定输入及贪心生成，禁用 MTP，位置以实算 Token 数计。同分块检查原始字节。")
+    if args.mtp:
+        meta.update(report_title="KV 第二十六批 MTP 停算与续算",
+                    report_description="单草稿，逐位置导出 48 个线性状态分量和 MTP K/V，核对同分块原始字节。")
     save_report(args.output, rows, meta)
     try:
         from tokenizers import Tokenizer
@@ -173,7 +196,8 @@ def main():
         return 1
 
     # 阶段间只传已校验的完整证据。同阶段的请求各自使用新进程和独立页池。
-    groups = [list(range(8)), [8,9,14,15], [10,11], [12], [13,16]]
+    groups = ([list(range(9)), [9,10,11,15,16], [12,17], [13], [14,18]] if args.mtp else
+              [list(range(8)), [8,9,14,15], [10,11], [12], [13,16]])
     require(sorted(sum(groups, [])) == list(range(len(rows))), "执行计划有遗漏或重复")
     completed = 0
     with ThreadPoolExecutor(max_workers=len(gpus)) as pool:

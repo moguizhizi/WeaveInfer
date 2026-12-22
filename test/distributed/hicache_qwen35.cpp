@@ -44,11 +44,36 @@ namespace {
 using Json = json11::Json;
 using namespace weaveinfer;
 
-/** 只读访问正式模型的验证计数，不创建派生实例，不持有请求、权重或其他状态。 */
+/** 读取正式模型的验证计数和诊断上下文恢复出的 MTP 状态。只清理该临时上下文。 */
 struct MtpEvidence : Qwen3_5Model {
     static long long Count(const Qwen3_5Model &model) {
         auto counter = &MtpEvidence::mtpValidationCount;
         return (model.*counter).load();
+    }
+
+    /** 在模型锁内导出独立恢复的草稿 K/V，按当前逻辑尺寸读取，不包含扩容空间。 */
+    static void Export(Qwen3_5Model &model, ResponseContext &ctx, int position,
+                       std::ofstream &raw, Json::array &parts) {
+        auto lock = &MtpEvidence::mtpCacheMutex;
+        auto cache = &MtpEvidence::mtpCaches;
+        std::lock_guard<std::mutex> guard(model.*lock);
+        auto &states = model.*cache;
+        auto &kv = states.at(&ctx);
+        if (kv.tokens != position) throw std::runtime_error("wrong MTP position");
+        for (int i = 0; i < 2; ++i) {
+            auto &data = i ? kv.value : kv.key;
+            if (data.dataDevice != DataDevice::CUDA || !data.cudaData || !data.GetBytes() ||
+                data.dims.size() < 2 || data.dims[data.dims.size()-2] != position) {
+                throw std::runtime_error("invalid MTP dimensions");
+            }
+            std::vector<char> bytes(data.GetBytes());
+            if (cudaMemcpy(bytes.data(), data.cudaData, bytes.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+                throw std::runtime_error("cannot read MTP tensor");
+            raw.write(bytes.data(), bytes.size());
+            parts.emplace_back(Json::object{{"layer",-1}, {"part",i}, {"dtype",int(data.dataType)},
+                {"dims",data.dims}, {"bytes",int(bytes.size())}});
+        }
+        states.erase(&ctx);
     }
 };
 
@@ -123,10 +148,17 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     Json::array positions, host;
     const int valid = int(ctx.currentTokens.size())-1;
     for (int end = GetPageLen(); end <= valid; end += GetPageLen()) {
-        if (model.QueryPagedPrefixCacheExtra(&ctx, end) == end) positions.emplace_back(end);
+        if (model.QueryPagedPrefixCacheExtra(&ctx, end) == end) {
+            positions.emplace_back(end);
+            if (mtp) {
+                ctx.currentTokens[end] ^= 1;
+                Check(model.QueryPagedPrefixCacheExtra(&ctx, end) < end, "MTP GPU accepted wrong successor");
+                ctx.currentTokens[end] ^= 1;
+            }
+        }
         auto key = hicache::Keys(ctx.currentTokens, 0, end, end).back();
         key.snapshot = true;
-        if (mtp) key.hash ^= 0x9e3779b97f4a7c15ULL;
+        if (mtp) key.hash ^= 0x9e3779b97f4a7c15ULL + uint32_t(ctx.currentTokens[end]);
         if (cache->Lookup(key).slot) host.emplace_back(end);
     }
     std::ofstream out;
@@ -240,10 +272,12 @@ void VerifyStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 #endif
 
 /** 导出独立请求保留在 GPU 上的线性状态，按层、卷积历史、递归状态顺序拼接，另存布局。 */
-void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std::string &output) {
+void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std::string &output, bool mtp) {
     ResponseContext ctx;
     ctx.Init(model.block_cnt, DataType::FLOAT16, DataType::FLOAT16);
     ctx.currentTokens = ctx.allTokens = tokens;
+    ctx.generationConfig.output_logits = !mtp;
+    ctx.generationConfig.do_sample = false;
     // 不持有 CPU 恢复请求，避免 CPU 副本掩盖 GPU 记录缺失。
     for (int end = 256; end < int(tokens.size()); end += 256) {
         Check(model.RestorePagedPrefixCacheExtra(&ctx, end), "GPU state missing");
@@ -269,6 +303,7 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
             }
         }
         Check(parts.size() == 48, "invalid linear layer count");
+        if (mtp) MtpEvidence::Export(model, ctx, end, raw, parts);
         raw.close();
         metadata.open(file+".json");
         metadata << Json(parts).dump();
@@ -278,9 +313,10 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 } // namespace
 
 int main(int argc, char **argv) {
-    const bool boundary = argc == 8 && std::string(argv[4]) == "boundary";
+    const bool mtpBoundary = argc == 8 && std::string(argv[4]) == "mtp_boundary";
+    const bool boundary = mtpBoundary || (argc == 8 && std::string(argv[4]) == "boundary");
     const bool repeated = argc == 5 && std::string(argv[4]) == "mtp_repeat";
-    const bool mtp = repeated || (argc == 5 && std::string(argv[4]) == "mtp");
+    const bool mtp = repeated || mtpBoundary || (argc == 5 && std::string(argv[4]) == "mtp");
     if (argc != 4 && argc != 6 && !boundary && !mtp) return 2;
     try {
         const std::string mode = argv[1], output = argv[3];
@@ -324,14 +360,26 @@ int main(int argc, char **argv) {
             int stop = std::stoi(argv[5]);
             Check(stop >= 255 && stop <= 800, "invalid stop position");
             if (std::string(argv[7]) == "resume") {
-                Generate(*q, std::vector<int>(a.begin(), a.begin()+257), 1, output+"/seed.json", true);
+                Generate(*q, std::vector<int>(a.begin(), a.begin()+257), 1, output+"/seed.json", true, mtp);
             }
             a.resize(std::min(600, stop));
-            auto tokens = Generate(*q, a, stop-int(a.size())+1, output+"/first.json", true);
-            if (enabled) ExportStates(*q, tokens, output);
+            auto tokens = Generate(*q, a, stop-int(a.size())+1, output+"/first.json", true, mtp);
+            if (enabled) ExportStates(*q, tokens, output, mtp);
         } else if (mtp) {
-            Generate(*q, a, 201, output+"/first.json", true, true);
+            auto original = Generate(*q, a, 201, output+"/first.json", true, true);
             Generate(*q, b, 2, output+"/evict.json", true, true);
+            if (enabled) {
+                ResponseContext probe;
+                probe.Init(q->block_cnt, DataType::FLOAT16, DataType::FLOAT16);
+                probe.generationConfig.do_sample = false;
+                probe.generationConfig.output_logits = false;
+                probe.currentTokens = original;
+                Check(q->QueryPagedPrefixCacheExtra(&probe,512) < 512, "expected evicted GPU state");
+                probe.cacheRequest = q->HostCache()->Begin();
+                Check(q->QueryPagedPrefixCacheExtra(&probe,512) == 512, "expected MTP host state");
+                probe.currentTokens[512] ^= 1;
+                Check(q->QueryPagedPrefixCacheExtra(&probe,512) == 256, "wrong MTP host predecessor");
+            }
             Generate(*q, a, 8, output+"/return.json", true, true);
             if (repeated) {
                 // 使用不同的长输入挤出 A，每次保留估时历史，避免 B 自行命中。

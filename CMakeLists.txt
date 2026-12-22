@@ -241,6 +241,10 @@ add_executable(weaveinfer_hicache_store_check EXCLUDE_FROM_ALL
         test/distributed/hicache_store_check.cpp src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
 target_compile_definitions(weaveinfer_hicache_store_check PRIVATE WEAVEINFER_HICACHE_HOST_TEST)
 target_compile_features(weaveinfer_hicache_store_check PRIVATE cxx_std_17)
+add_executable(weaveinfer_hicache_queue_check EXCLUDE_FROM_ALL
+        test/distributed/hicache_queue_check.cpp src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
+target_compile_definitions(weaveinfer_hicache_queue_check PRIVATE WEAVEINFER_HICACHE_HOST_TEST)
+target_compile_features(weaveinfer_hicache_queue_check PRIVATE cxx_std_17)
 
 if (USE_MMAP)
     add_compile_definitions(USE_MMAP)
@@ -1043,4 +1047,14 @@ if (BUILD_PROCESS_TP)
 endif()
 add_dependencies(weaveinfer_tools weaveinfer_stage_python)
 
+endif()
+
+if (TARGET weaveinfer_hicache_replay AND NOT USE_ROCM)
+    add_executable(weaveinfer_hicache_pages_check EXCLUDE_FROM_ALL test/distributed/hicache_pages_check.cpp)
+    target_include_directories(weaveinfer_hicache_pages_check PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    if (TARGET weaveinfer_process_core)
+        target_link_libraries(weaveinfer_hicache_pages_check PRIVATE weaveinfer_process_core)
+    else()
+        target_link_libraries(weaveinfer_hicache_pages_check PRIVATE weaveinfer)
+    endif()
 endif()

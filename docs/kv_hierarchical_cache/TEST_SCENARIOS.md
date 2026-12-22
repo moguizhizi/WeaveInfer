@@ -639,11 +639,21 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 
 ### 第十一批 Qwen3.5-4B 整模回载
 
-[Python 驱动](../../test/distributed/run_hicache_qwen35.py#L21)传入 `--build`、`--output` 和 `--model`。加载本地 Qwen3.5-4B 真实权重，固定 Token ID，关闭 MTP 和 EOS 截断。[C++ 生成器](../../test/distributed/hicache_qwen35.cpp#L47)走正式线程入口，单卡 FP16，页长 128，最多 9 页，快照间隔 256。CUDA C++ 执行 Direct 搬运。单独运行无缓存基准及两种写入范围，共 3 例。
+[Python 驱动](../../test/distributed/run_hicache_qwen35.py#L64)传入 `--build`、`--output` 和 `--model`。加载本地 Qwen3.5-4B 真实权重，固定 Token ID，关闭 MTP 和 EOS 截断。[C++ 生成器](../../test/distributed/hicache_qwen35.cpp#L76)走正式线程入口，单卡 FP16，页长 128，最多 9 页，快照间隔 256。CUDA C++ 执行 Direct 搬运。单独运行无缓存基准及两种写入范围，共 3 例。
 
 1. 输入 A 共 600 Token，生成 201 Token，已计算 800 个位置。检查 GPU 的 256、512、768 三份状态。立即写入模式下，`prompt` 只备份前两份，`all` 备份三份。
 2. 输入 B 共 897 Token，生成 2 Token。确认新前缀的三个快照位置，再重访 A 生成 8 Token。按计数差检查 CPU 实际复用和回载字节均非零，清理后已用容量归零。
 3. 每次生成保留真实词表 Top-5、选中 Token 和文本，按三级规则与同位置的无缓存请求对照。比较器用零温度、无截断表示贪心语义，原生生成关闭采样。此项只验收功能。
+
+<a id="kv-real-states"></a>
+
+### 第十二批 Qwen3.5-4B 逐层状态回读
+
+沿用第十一批入口，增加 `--states`。[Python 校验](../../test/distributed/run_hicache_qwen35.py#L26)覆盖三种写入策略、两种写入范围、三种搬运配置及一个无缓存基准，共 19 例。每张可见 GPU 独立执行单卡任务，按实际设备号记录。可用 `--only` 指定补测组合，自动附带基准。
+
+- [C++ 状态检查](../../test/distributed/hicache_qwen35.cpp#L145)用实际生成的 A，分别从 256、512、768 恢复可写副本。首次生成、独立恢复、切换到 B 淘汰后分别检查 CPU 可见位置。对照立即写入、首次复用触发和淘汰触发，逐份检查备份次数。
+- 每个位置包含 24 个线性层，每层一份卷积历史和一份递归状态。淘汰后通过 CPU 恢复允许写入的状态，逐层检查形状、类型、转置标志和原始字节。误差统计单位为字节，非零差异属于传输完整性故障。两个生成请求另行核对三级准确性。
+- [C++ 观测入口](../../test/distributed/hicache_qwen35.cpp#L26)记录 CUDA C++ 实际搬运路径并原样返回完成回调。每份快照卸载 48 个分量，回载按 32、16 两批核对。此规格的递归状态超过 64 KiB，Auto 预期双向均走 Direct。复用通过独立恢复接口触发，整模端到端重访另见第十一批。
 
 <a id="startup-checks"></a>
 

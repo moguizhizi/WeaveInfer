@@ -386,6 +386,18 @@ EP-05 固定容量观察相同页被反复淘汰和写入的次数。EP-06 固�
 
 回放 WP 各类业务，同一输入和时延目标下比较三种写入策略。动态回载、写入策略及 CPU 淘汰策略分批单独切换。
 
+<a id="reload-overlap"></a>
+
+#### 逐层等待与整批等待对照（KV-19D）
+
+固定 V100 单卡、Qwen3-1.7B FP16、进程 TP1 Eager、Direct、最长回载。输入 1920 Token，页长 128，GPU 池 2048。先写入 1792 个相同前缀和 128 个不同后缀，再用 2048 个无关 Token 挤出 GPU 前缀。复访时只更换最后一页，要求 CPU 恢复前 14 页，实际计算 128 个位置。每个请求只生成一个 Token。
+
+- [Python 驱动](../../test/distributed/run_hicache_overlap.py#L64)通过正式进程会话复用同一组输入和采样配置。每个独立样本重新创建 worker，先做一次有候选证据的预热，清空缓存，再执行相同序列。只计最后一次复访从提交到首 Token 回调的延迟。两组交替先后，各测五轮。准确性与无缓存基准比较，另核计时输出与预热输出一致。
+- [C++ 对照](../../test/distributed/hicache_overlap.cpp#L130)在独立测试程序中复用正式绑定、传输和推理逻辑。串行组在绑定后立即等待 56 个 K/V 分量，逐层组保留原来的按需等待。两组均核对实际绑定、提前等待数、回载字节、重试和复用量。
+- [C++ 采集](../../test/distributed/hicache_overlap.cpp#L57)仅在时间线程序中链接 CUDA 12.6 的 CUPTI，单独记录各组第三次 Prefill。每次应包含 784 个 256 KiB 的 KV H2D 区段，合计 196 MiB。[Python 分析](../../test/distributed/run_hicache_overlap.py#L140)对同一 GPU 上同一上下文的搬运和计算区间分别取并集，再求交集。报告交集时长及其占搬运时间的比例，独立计时结果用于判断首 Token 收益。
+
+共 5 个用例，含无缓存基准、两组时间线、两组计时。使用生成器和 worker 的同版本 Makefiles 构建目录，传入 `--build`、`--model`、`--output`。在独立后台任务中运行，`CUPTI_HOME` 指向含 `include/cupti.h` 和 `lib/libcupti.so` 的目录。可用 `--group trace` 或 `--group timing` 分组补测。无采集结果不得据累计等待推断重叠。
+
 <a id="reload-benchmark"></a>
 
 #### 动态回载实测对照

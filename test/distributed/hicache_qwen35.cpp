@@ -44,6 +44,14 @@ namespace {
 using Json = json11::Json;
 using namespace weaveinfer;
 
+/** 只读访问正式模型的验证计数，不创建派生实例，不持有请求、权重或其他状态。 */
+struct MtpEvidence : Qwen3_5Model {
+    static long long Count(const Qwen3_5Model &model) {
+        auto counter = &MtpEvidence::mtpValidationCount;
+        return (model.*counter).load();
+    }
+};
+
 void Check(bool value, const char *why) {
     if (!value) throw std::runtime_error(why);
 }
@@ -74,10 +82,12 @@ Json Candidates(const std::vector<float> &scores, int token) {
 
 /** 以相同的输入和贪心参数运行，每步获取真实 logits，结束后才读取 CPU 副本及快照位置。 */
 std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, int length, const std::string &path,
-                          bool statistics = false) {
+                          bool statistics = false, bool mtp = false) {
+    auto validations = MtpEvidence::Count(model);
     GenerationConfig cfg;
     cfg.output_token_limit = length;
-    cfg.output_logits = true;
+    // 正式 MTP 入口不支持输出 logits，使用 Token 接口，缺少候选时严格保留分歧。
+    cfg.output_logits = !mtp;
     cfg.add_special_tokens = false;
     cfg.do_sample = false;
     const int id = model.LaunchResponseTokens(input, cfg);
@@ -87,7 +97,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     int cached = -1, missed = -1, emitted = 0;
     while (true) {
         std::vector<float> scores;
-        int token = model.FetchResponseLogits(id, scores);
+        int token = mtp ? model.FetchResponseTokens(id) : model.FetchResponseLogits(id, scores);
         if (token < 0) {
             Check(token == -1 && int(generated.size()) == length, "short or failed generation");
             break;
@@ -97,7 +107,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
             Check(model.GetResponseStatistics(id, cached, missed, emitted), "missing response statistics");
             Check(cached + missed == int(input.size()), "invalid response statistics");
         }
-        steps.emplace_back(Json::object{{"token_id",token}, {"top5", Candidates(scores, token)}});
+        if (!mtp) steps.emplace_back(Json::object{{"token_id",token}, {"top5", Candidates(scores, token)}});
         generated.push_back(token);
     }
 
@@ -107,6 +117,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     for (auto &entry : cache->Stats()) counters[entry.first] = double(entry.second);
     ResponseContext ctx;
     ctx.Init(model.block_cnt, DataType::FLOAT16, DataType::FLOAT16);
+    if (mtp) ctx.generationConfig = cfg;
     ctx.currentTokens = input;
     ctx.currentTokens.insert(ctx.currentTokens.end(), generated.begin(), generated.end());
     Json::array positions, host;
@@ -115,6 +126,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
         if (model.QueryPagedPrefixCacheExtra(&ctx, end) == end) positions.emplace_back(end);
         auto key = hicache::Keys(ctx.currentTokens, 0, end, end).back();
         key.snapshot = true;
+        if (mtp) key.hash ^= 0x9e3779b97f4a7c15ULL;
         if (cache->Lookup(key).slot) host.emplace_back(end);
     }
     std::ofstream out;
@@ -123,6 +135,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     out << Json(Json::object{{"input",input}, {"token_ids",generated}, {"steps", steps},
                              {"status","PASS"}, {"finish_reason","length"}, {"page_len", GetPageLen()},
                              {"positions",positions}, {"host_positions",host}, {"counters",counters},
+                             {"validations",double(MtpEvidence::Count(model)-validations)},
                              {"cached",cached}, {"missed",missed}}).dump();
     out.close();
     std::cout << "生成 " << input.size() << "+" << length << " 快照 " << Json(positions).dump()
@@ -266,13 +279,14 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 
 int main(int argc, char **argv) {
     const bool boundary = argc == 8 && std::string(argv[4]) == "boundary";
-    if (argc != 4 && argc != 6 && !boundary) return 2;
+    const bool mtp = argc == 5 && std::string(argv[4]) == "mtp";
+    if (argc != 4 && argc != 6 && !boundary && !mtp) return 2;
     try {
         const std::string mode = argv[1], output = argv[3];
         const bool enabled = mode != "reference";
         Check(!enabled || mode == "prompt" || mode == "all", "unknown configuration");
         setenv("WEAVEINFER_PREFIX_CACHE", enabled ? "1" : "0", 1);
-        setenv("WEAVEINFER_QWEN35_ENABLE_MTP", "0", 1);
+        setenv("WEAVEINFER_QWEN35_ENABLE_MTP", mtp ? "1" : "0", 1);
         setenv("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_PER_REQUEST", "4", 1);
         setenv("WEAVEINFER_PREFIX_CACHE_SNAPSHOT_MAX_RECORDS", "3", 1);
         SetThreads(4);
@@ -314,6 +328,10 @@ int main(int argc, char **argv) {
             a.resize(std::min(600, stop));
             auto tokens = Generate(*q, a, stop-int(a.size())+1, output+"/first.json", true);
             if (enabled) ExportStates(*q, tokens, output);
+        } else if (mtp) {
+            Generate(*q, a, 201, output+"/first.json", true, true);
+            Generate(*q, b, 2, output+"/evict.json", true, true);
+            Generate(*q, a, 8, output+"/return.json", true, true);
         } else if (argc == 6 && enabled) {
 #ifdef TRANSFER_SYMBOL
             auto first = Generate(*q, a, 201, output+"/first.json");

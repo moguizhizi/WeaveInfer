@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qwen3.5-4B 整模验收。默认运行第十一批，--states 运行第十二批真实快照逐层回读。"""
+"""Qwen3.5-4B 整模验收。默认运行第十一批，--states 运行第十二批真实快照逐层回读，--mtp 运行第二十批。"""
 
 import argparse
 from collections import Counter
@@ -14,7 +14,7 @@ import subprocess
 import sys
 import traceback
 
-from generation_alignment import compare_generation_top5
+from generation_alignment import compare_generation_top5, compare_token_ids
 from run_hicache_edges import build, capture, require, save_report
 
 CASES = ("reference", "prompt", "all")
@@ -67,6 +67,9 @@ def run_case(args, row, tokenizer, references, gpu):
     path = args.output/case
     path.mkdir()
     command = [str(args.output/"edges"), mode, str(args.model), str(path)]
+    if args.mtp:
+        command.append("mtp")
+        row["backend"] = "Qwen3.5 MTP 单草稿 FP16"
     if args.states:
         command.extend((policy, backend))
     row["gpu"] = gpu
@@ -88,13 +91,20 @@ def run_case(args, row, tokenizer, references, gpu):
                                temperature=0.0, eos_token_ids=[], seed=0)
         data["text"] = tokenizer.decode(data["token_ids"], skip_special_tokens=False)
         row["steps"][name] = data
+        if args.mtp:
+            require(data["cached"]+data["missed"] == size, "输入统计不全")
+            require(length == 2 or data["validations"] > 0, f"{name} 没有实际验证 MTP 草稿")
         if mode == "reference":
-            require(compare_generation_top5(data, data)["status"] == "PASS", "基准输出不完整")
+            result = (compare_token_ids(data["token_ids"], data["token_ids"], length) if args.mtp
+                      else compare_generation_top5(data, data))
+            require(result["status"] == "PASS", "基准输出不完整")
             require(not data["positions"] and not data["host_positions"], "基准意外生成快照")
             references[name] = data
         else:
-            check = data["comparison"] = compare_generation_top5(data, references[name])
-            row["warning_count"] += check["warning_count"]
+            check = data["comparison"] = (compare_token_ids(data["token_ids"], references[name]["token_ids"],
+                                                           length) if args.mtp
+                                          else compare_generation_top5(data, references[name]))
+            row["warning_count"] += len(check["warnings"]) if args.mtp else check["warning_count"]
             require(check["status"] == "PASS", f"{name} 生成不一致")
             row["accepted_by"][check["accepted_by"]] += 1
         row["requests"] += 1
@@ -114,6 +124,8 @@ def run_case(args, row, tokenizer, references, gpu):
         revisit = row["steps"]["return"]
         delta = row["delta"] = {k: revisit["counters"].get(k, 0) - evict["counters"].get(k, 0)
                                 for k in evict["counters"].keys() | revisit["counters"].keys()}
+        if args.mtp:
+            require(revisit["cached"] == 512 and delta.get("reused_tokens") == 512, "未恢复到 512")
         require(delta.get("reused_tokens", 0) > 0 and delta.get("reload_bytes", 0) > 0,
                 f"第三次请求未实际回载 {delta}")
         require(not any(revisit["counters"].get(k, 0) for k in
@@ -123,7 +135,9 @@ def run_case(args, row, tokenizer, references, gpu):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--states", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--states", action="store_true")
+    modes.add_argument("--mtp", action="store_true")
     parser.add_argument("--only", nargs="+", choices=tuple(STATES))
     for name in ("build", "output", "model"):
         parser.add_argument("--"+name, required=True, type=Path)
@@ -151,6 +165,9 @@ def main():
     if args.states:
         meta.update(report_title="KV 第十二批 Qwen3.5-4B 真实快照",
                     report_description="逐个比较淘汰前与 CPU 回载后的字节，记录每个线性层的卷积历史和递归状态。")
+    if args.mtp:
+        meta.update(report_title="KV 第二十批 Qwen3.5-4B MTP 快照",
+                    report_description="单草稿，正式输出 Token ID。无法输出候选，分歧按证据不足记录。")
     save_report(args.output, rows, meta)
     try:
         from tokenizers import Tokenizer

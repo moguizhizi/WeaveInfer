@@ -843,11 +843,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | 待服务器验证 | 未验收 | 核对失败隔离、从有效前缀重算和不可恢复错误上报 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | 待服务器验证 | 未验收 | 共享任务按请求解除引用，在途访问结束后再回收 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 已提供进程逐层等待及端到端对照 | 待服务器测量 | 未验收 | 在目标 GPU 对照传输时间线和首 Token 延迟 |
-| [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision) | 整组回载采样与完整 Prefill 标定 | 三种物理恢复边界及正式单卡两种长度通过 | 部分通过 | 待多卡共同恢复、混合快照与重新准入 |
+| [KV-19E](#kv-19e) | [CPU 命中后回载与重算的选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-decision) | 整组回载采样与完整 Prefill 标定 | 三种物理恢复边界、正式单卡两种长度和 TP2 Eager 513 通过 | 部分通过 | 待其余多卡配置、混合快照与重新准入 |
 | [KV-19E1](#kv-19e1) | CPU 决策与标定回归 | 原 40 例加 8 例 | 2026-12-22 用户回传第十三轮 48/48 PASS，总退出码 0 | 验收成功 | 8192 Token 选择、GPU 已命中、页对齐及共享、失败、关闭指标 |
 | [KV-19E2](#kv-19e2) | GPU 分页回载范围 | 3 例构造计算成本，保留 GPU 首张页 | 2026-12-22 用户回传第十三轮 3/3 PASS，总退出码 0 | 验收成功 | 全量、部分、重算实际搬 3、2、0 页，逐字节核对和检查释放 |
 | [KV-19E3](#kv-19e3) | Qwen3 进程正式实现的单卡决策 | TP1 Eager，513 与 1920 Token | 2026-12-22 用户回传第十四轮 10/10 PASS，总退出码 0 | 验收成功 | 两组均全量回载 35/35，各含 31 次估时和 4 次默认选择 |
-| [KV-19E4](#kv-19e4) | 正式实现 TP1 Graph 与 TP2/4 Eager、Graph 决策 | 单机 V100，513 与 1920 Token，五种策略 | 待服务器复验 | 未验收 | 分 Rank 核对估时和回退、共同恢复量与输出，逻辑次数只计一次 |
+| [KV-19E4](#kv-19e4) | 正式实现 TP1 Graph 与 TP2/4 Eager、Graph 决策 | 单机 V100，513 与 1920 Token，五种策略 | 第十五轮含复测，按配置去重已通过 15/50 | 部分通过 | 剩余 35 例覆盖 TP2 Eager 1920、TP2 Graph 和 TP4 Eager、Graph 两种长度 |
+| [KV-19E4A](#kv-19e4a) | TP1 Graph 正式决策 | 513 与 1920 Token | 2026-12-22 用户回传两份汇总均为 PASS，合计 10/10 | 验收成功 | 仅计这两组，首轮任务随后在 TP2 失败 |
+| [KV-19E4B](#kv-19e4b) | TP2 Eager 正式决策 | 513 Token | 2026-12-22 用户回传 CUDA 12 版 NCCL 复测 5/5 PASS，退出码 0 | 验收成功 | E3 全量回载 35/35，估时 31 次、默认 4 次，复用 17920 Token |
 | [KV-19F](#kv-19f) | [跨批次预取与共享传输预算](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入线程单候选预取及模型内在途预算 | 待服务器验证 | 未验收 | 核对当前批次剩余计算时间、同一链路排队量和共享任务去重 |
 | [KV-19G](#kv-19g) | [动态回载策略性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-benchmark) | 已完成正式单卡和独立副本对照 | 513、1920 Token 正式单卡通过 | 部分通过 | 8192 Token、拥塞和计算重叠负载待测 |
 | [KV-19G1](#kv-19g1) | Qwen3-1.7B 短前缀动态回载决策核查 | 核对六组 14 个 Rank 及 TP1 连续回放 | 2026-12-21 用户回传 5/5 PASS，总退出码 0 | 验收成功 | 已确认正式测量的 35 次 CPU 命中均选择重算，仅验收行为核查 |
@@ -10726,6 +10728,22 @@ Python [独立入口](../test/distributed/run_hicache_roundtrip.py#L27)调用 [C
 **KV-19E4｜正式实现多配置决策复验**
 
 沿用第十四轮输入与五种策略。TP1 Graph、TP2 和 TP4 的 Eager 与 Graph 各覆盖两种长度。按 Rank 保留各自 35 次 CPU 命中的匹配、决策、标定状态和实际复用量，跨 Rank 核对同一请求的共同恢复位置。逻辑请求按 Rank 0 计数，区分本地候选与最终恢复。第八轮独立程序结果另存。
+
+<a id="kv-19e4a"></a>
+
+**KV-19E4A｜TP1 Graph 两种输入**
+
+2026-12-22 用户回传第十五轮 `test/distributed/results/20261222T033141Z_kv_tp_formal_56e7feef/` 的 `1G/513` 和 `1G/1920` 两份汇总，顶层状态均为 PASS，每组五种策略。该任务随后在 TP2 Eager 513 Token 组退出，总退出码 1。
+
+<a id="kv-19e4b"></a>
+
+**KV-19E4B｜TP2 Eager 513 Token**
+
+第十五轮初次执行时，五种策略均在计时前的生成校验阶段失败。关闭前缀缓存和分层缓存的 E0 在进程 AllReduce 报错，其余四组在 Qwen3 层报错，均为 Rank 0 报告 NCCL `unhandled cuda error`。本次失败没有有效的动态决策或性能样本。
+
+2026-12-22 用户回传复测 `test/distributed/results/20261222T034610Z_kv_nccl_694e9498/`，PID 63465，提交 `10c97d4a`。原环境下 worker 解析到系统库 `/lib/x86_64-linux-gnu/libnccl.so.2`，软件包版本 `2.28.3-1+cuda13.0`。校验并解压已有的 CUDA 12 版安装包后，两个 Rank 的日志均显示 NCCL `2.28.3+cuda12.9`，5/5 PASS，退出码 0。
+
+E2 和 E3 各全量回载 35 次、复用 17920 Token。E3 按估时选择 31 次、默认选择 4 次。强制重算组重算 35 次、复用 0 Token。E3 和强制重算的命中 TTFT 中位数分别为 21.128 和 99.281 ms。复测开启 NCCL INFO 日志，E3 吞吐 CV 为 7.062%，本次用于功能验收。
 
 <a id="kv-19f"></a>
 

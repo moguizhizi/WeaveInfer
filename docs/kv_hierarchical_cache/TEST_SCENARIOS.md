@@ -553,6 +553,22 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 单个用例可核对多项行为。GPU 页检查使用构造的页内容和调度条件，线程组只验证配置。
 跨模型状态、真实设备失效、生产调度下的跨批次重叠及性能仍需对应证据。
 
+<a id="kv-batch2"></a>
+
+### 第二批集中验证
+
+这批验证功能和生成结果。两个 Python 入口分别展开 50 和 18 例，含 4 个独立生成基准。使用同版本的 V100 构建目录、Qwen3-1.7B 和独立输出目录，分别传入 `--build`、`--model`、`--output`。每次后台启动保存命令、PID、双路日志、退出码和四种格式的汇总报告。补跑可用 `--only` 按名称选择，生成脚本自动带上相同模式和长度的基准。
+
+| 组别 | 用例数 | 检查方法 |
+|---|---:|---|
+| 启动配置 | 25 | [Python](../../test/distributed/run_hicache_edges.py#L53)从正式命令行生成启动快照，[C++](../../test/distributed/hicache_edges.cpp#L52)解析快照。核对显式与默认值、子参数独立性、非法值和 L3 依赖提示。 |
+| 双向搬运 | 7 | [C++](../../test/distributed/hicache_edges.cpp#L62)构造连续区段与两端哨兵，调用正式 CUDA C++ 实现，核对双向字节和实际路径。包含强制 Kernel 拒绝纯主机拷贝、65 个非对齐区段，以及 Auto 在数量、大小、起始地址上的边界。 |
+| 页管理 | 9 | [C++ 线程模型准入](../../test/distributed/hicache_edges.cpp#L195)使用四层 FP16 K/V，每页 128 Token，每头 128 维。验证页被覆盖后的重新匹配、加急写回、取消、后缀失败、预取和逐层等待。[共享回载](../../test/distributed/hicache_edges.cpp#L136)在 CUDA 源事件未就绪时撤销依赖。 |
+| ARC | 9 | [C++](../../test/distributed/hicache_edges.cpp#L401)通过写入、查询和请求结束驱动目录。[Python](../../test/distributed/run_hicache_edges.py#L107)在独立构建副本中增加只读统计，核对目标容量、队列、引用和淘汰对象。其他组不链接观测副本。 |
+| Dense TP2 生成 | 18 | [Python](../../test/distributed/run_hicache_decode_pages.py#L28)调用正式进程模型，C++ worker 在 Eager 和 Decode CUDA Graph 下分别生成。128 Token 输入后采样 128 或 129 次，分别得到 255 或 256 个已计算位置。按 Rank 核对 GPU 热读、CPU 回载字节数、写入范围、清空和进程回收。另改动第二页第 64 个 Token，确认两种来源均只能复用第一页。 |
+
+在途与逐层等待用例人为延迟 CUDA 源事件，检查依赖完成、页面内容和发布时点。真实调度器的跨批次竞争、计算重叠和性能需另测。回归与补测不重复计入[第二批汇总](../../project/TODO.md#kv-batch2)。
+
 <a id="startup-checks"></a>
 
 ### 可执行检查入口

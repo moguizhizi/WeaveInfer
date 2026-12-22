@@ -16,7 +16,15 @@ namespace {
 std::string Choice(const json11::Json &root, const char *key, std::initializer_list<const char *> options) {
     const auto &value = root[key].string_value();
     if (std::find(options.begin(), options.end(), value) == options.end()) {
-        throw std::invalid_argument(std::string("invalid HiCache option: ") + key);
+        std::string message = std::string("invalid HiCache option: ") + key;
+        if (std::string(key) == "hicache_host_memory_mode" && value == "buffer_only") {
+            message += " ('buffer_only' requires L3 support)";
+        }
+        for (auto it = options.begin(); it != options.end(); ++it) {
+            message += it == options.begin() ? ", choose from " : ", ";
+            message += *it;
+        }
+        throw std::invalid_argument(message);
     }
     return value;
 }

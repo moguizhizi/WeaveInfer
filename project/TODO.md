@@ -806,6 +806,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-07B](#kv-07b) | [Kernel 卸载性能对比](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer) | [16 区段微基准](#kv-07b1)已完成 | 待实际页、多批量及并发推理对照 | 未验收 | 按实际单页大小和连续页数构造区段，与 DMA 对照，按实测结果确定线程块分工、向量宽度和批量大小 |
 | [KV-07B1](#kv-07b1) | 单卡固定 16 区段双向搬运性能 | [Direct、Kernel、Auto 复测](../docs/performance/kv_hierarchical_cache.md#transfer-io) | 用户回传 24/24 PASS，双向带宽和往返统计齐全 | 验收成功 | 8 组均以 Kernel 往返中位耗时最低，相对 Direct 加速 1.043× 至 1.847× |
 | [KV-07C](#kv-07c) | CUDA 双向搬运与边界哨兵 | 独立 CUDA 检查目标构建成功 | 用户回传复测 24/24 PASS、退出码 0 | 验收成功 | 限双向搬运及边界内容检查，首次解析失败保留，性能见 KV-07B1 |
+| [KV-07D](#kv-07d) | DMA 连续区段合并（DMA Merged） | 待实现 | 待双向搬运验证 | 未验收 | 按[卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer)和[回载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch)规则核对实际拷贝次数、数据内容和边界 |
+| [KV-07D1](#kv-07d1) | DMA 合并前后与 Kernel 的性能对照 | 待补充对照用例 | 待目标 GPU 实测 | 未验收 | 复用[搬运测试矩阵](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer)，比较 GPU 空闲和计算繁忙时的提交次数、延迟及有效带宽 |
+| [KV-07D2](#kv-07d2) | DMA 区段合并后是否调整 Auto 后端选择策略 | 待讨论 | 待 [KV-07D1](#kv-07d1) 实测结果 | 未验收 | 分别评估卸载和回载，明确保留或调整现有规则的依据 |
 | [KV-08](#kv-08) | [主机内存缓存模式](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#host-memory-mode) | 已限制为 cache | Python 配置已核对 | 未验收 | 核对原生拒绝 buffer_only 及 cache 模式的副本驻留与复用 |
 | [KV-09](#kv-09) | [主机内存中转模式](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#host-memory-mode) | 后续阶段（依赖 L3） | 待验证 | 未验收 | 接入 L3 后支持 `buffer_only`，核对传输完成后缓冲区复用及 L3 回载 |
 | [KV-10](#kv-10) | [KV 分层缓存写入范围](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-scope) | 已接入页与快照范围过滤 | 待服务器验证 | 未验收 | 验证 prompt 与 all 对未满页、混合页、Decode 页及快照的筛选 |
@@ -10438,6 +10441,29 @@ Kernel 的往返中位耗时在 8 组中均最低。Auto 卸载全部走 Direct�
 同日用户回传修正后的串行复测末段和总退出码 0。脚本等 io 完成并检查退出码为 0 后
 才构建和运行 [roundtrip](#kv-18c)。2026-12-22 用户补充的[复测 CSV](#kv-07b1)逐项确认 24 项 PASS，
 错误元素数、最大及平均绝对误差均为零。首次失败目录未计作复测证据。
+
+<a id="kv-07d"></a>
+
+**KV-07D｜DMA 连续区段合并（DMA Merged）**
+
+2026-12-22 用户确认采用 DMA 连续区段合并。沿用现有后端选择规则，在 `direct` 路径内合并拷贝，覆盖显式选择和 `auto` 选中 DMA 的情况，不新增命令行参数。
+在[卸载组批](#kv-15)或[按层回载组批](#kv-18b)后，按原顺序合并同批、同设备、同层同分量且布局兼容的相邻区段。源和目标地址都须同向连续，合并范围须在两端各自有效的分配范围内。遇到断点就分开提交。
+
+双向验证时，16 个符合条件的 64 KiB 区段应合为 1 次 1 MiB 拷贝。仅一端连续且另一端处处断开时仍应提交 16 次。部分连续时按连续段分别提交。核对总字节数、目标内容和边界哨兵，保留逐对象完成状态、逐层就绪条件及在途页面保护。
+
+<a id="kv-07d1"></a>
+
+**KV-07D1｜DMA 合并前后与 Kernel 的性能对照**
+
+保留 [KV-07B1](#kv-07b1) 的原始结果。按[搬运测试矩阵](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer)，在相同输入、总字节数和计时条件下，分别对照逐段 DMA、合并 DMA 和 Kernel。覆盖卸载和回载、连续与离散地址、GPU 空闲与计算繁忙两种负载。
+记录实际后端、输入区段数、实际拷贝或 Kernel 启动次数、延迟中位数、P95、CV 和有效带宽。区分连续区段的收益与无法合并时的额外开销。真实模型并发推理的影响另见 [KV-07B](#kv-07b)。
+
+<a id="kv-07d2"></a>
+
+**KV-07D2｜DMA 区段合并后是否调整 Auto 后端选择策略**
+
+结合 [DMA 连续区段合并](#kv-07d)后的[性能对照](#kv-07d1)，分别讨论卸载和回载是否需要调整 Auto 的选择规则。
+重点比较不同地址布局和 GPU 负载下，合并后的实际区段数、区段大小对 DMA 与 Kernel 延迟和有效带宽的影响。讨论结论确定前沿用现有规则。
 
 <a id="kv-08"></a>
 

@@ -104,7 +104,7 @@ def config_case(args, row, spec):
     row["expected"] = dict({**DEFAULT, **config}, enabled=enabled, capacity=capacity)
 
 
-def build(args, meta, use_arc):
+def build(args, meta, use_arc, source_name="hicache_edges.cpp"):
     """/** 从已有页测试目标读取编译、链接参数。仅 ARC 专用程序替换带观测计数的目录对象。 */"""
     out = args.output
     flags = args.build/"CMakeFiles/weaveinfer_hicache_pages_check.dir"
@@ -127,7 +127,7 @@ def build(args, meta, use_arc):
         link[matches[0]] = str(obj)
 
     print("编译独立页检查程序", flush=True)
-    swap("/test/distributed/hicache_pages_check.cpp.o", Path(__file__).with_name("hicache_edges.cpp").resolve())
+    swap("/test/distributed/hicache_pages_check.cpp.o", Path(__file__).with_name(source_name).resolve())
     swap("/src/hicache.cpp.o", ROOT/"src/hicache.cpp")
     link[link.index("-o")+1] = str(out/"edges")
     run(link)
@@ -184,7 +184,7 @@ def execute(args, row, spec):
     else:
         require(row["verified_bytes"] > 0 and row["failed_elements"] == 0, "缺少内容或页不一致")
         row["numeric_status"] = "PASS"
-        if group in ("pages","io") and row["paths"]:
+        if group in ("pages", "io", "writes") and row["paths"]:
             row["backend"] = " ".join(dict.fromkeys(row["paths"]))
 
 

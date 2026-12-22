@@ -279,7 +279,8 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 
 int main(int argc, char **argv) {
     const bool boundary = argc == 8 && std::string(argv[4]) == "boundary";
-    const bool mtp = argc == 5 && std::string(argv[4]) == "mtp";
+    const bool repeated = argc == 5 && std::string(argv[4]) == "mtp_repeat";
+    const bool mtp = repeated || (argc == 5 && std::string(argv[4]) == "mtp");
     if (argc != 4 && argc != 6 && !boundary && !mtp) return 2;
     try {
         const std::string mode = argv[1], output = argv[3];
@@ -332,6 +333,15 @@ int main(int argc, char **argv) {
             Generate(*q, a, 201, output+"/first.json", true, true);
             Generate(*q, b, 2, output+"/evict.json", true, true);
             Generate(*q, a, 8, output+"/return.json", true, true);
+            if (repeated) {
+                // 使用不同的长输入挤出 A，每次保留估时历史，避免 B 自行命中。
+                for (int i = 1; i <= 5; ++i) {
+                    std::iota(b.begin(), b.end(), 2010+1000*i);
+                    const std::string suffix = std::to_string(i)+".json";
+                    Generate(*q, b, 2, output+"/evict"+suffix, true, true);
+                    Generate(*q, a, 8, output+"/return"+suffix, true, true);
+                }
+            }
         } else if (argc == 6 && enabled) {
 #ifdef TRANSFER_SYMBOL
             auto first = Generate(*q, a, 201, output+"/first.json");

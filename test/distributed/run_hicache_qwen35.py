@@ -68,7 +68,7 @@ def run_case(args, row, tokenizer, references, gpu):
     path.mkdir()
     command = [str(args.output/"edges"), mode, str(args.model), str(path)]
     if args.mtp:
-        command.append("mtp")
+        command.append("mtp_repeat" if args.repeat_mtp else "mtp")
         row["backend"] = "Qwen3.5 MTP 单草稿 FP16"
     if args.states:
         command.extend((policy, backend))
@@ -83,6 +83,9 @@ def run_case(args, row, tokenizer, references, gpu):
     requests = [("first", 1010, 600, 201), ("evict", 2010, 897, 2)]
     if not args.states:
         requests.append(("return", 1010, 600, 8))
+    if args.repeat_mtp:
+        for i in range(1, 6):
+            requests += [(f"evict{i}", 2010+1000*i, 897, 2), (f"return{i}", 1010, 600, 8)]
     for name, start, size, length in requests:
         data = json.loads((path/f"{name}.json").read_text())
         ids = list(range(start, start+size))
@@ -132,16 +135,39 @@ def run_case(args, row, tokenizer, references, gpu):
                         ("reload_failures", "offload_failures", "reload_aborted", "offload_aborted")),
                 "发生缓存故障")
 
+        if args.repeat_mtp:
+            history = row["decisions"] = []
+            for suffix in ("", "1", "2", "3", "4", "5"):
+                before = row["steps"]["evict"+suffix]["counters"]
+                hit = row["steps"]["return"+suffix]
+                after = hit["counters"]
+                d = {k: after.get(k, 0)-before.get(k, 0) for k in
+                     ("matched_tokens","reused_tokens","reload_bytes","decisions_full","decisions_partial",
+                      "decisions_recompute","calibrated_choices","fallback_choices")}
+                history.append(dict(d, cached=hit["cached"], prefill=before.get("prefill_samples",0),
+                                    reads=before.get("reload_samples",0)))
+                require(d["matched_tokens"] == 512 and hit["cached"] == d["reused_tokens"] == 512 and
+                        d["reload_bytes"] == delta["reload_bytes"] and d["decisions_full"] == 1,
+                        f"重访 {suffix} 非完整恢复 {d}")
+                calibrated = int(before.get("prefill_samples",0) >= 5 and before.get("reload_samples",0) >= 5)
+                require(d["calibrated_choices"] == calibrated and d["fallback_choices"] == 1-calibrated,
+                        f"标定门槛异常 {d}")
+                require(not any(after.get(k, 0) for k in ("reload_failures","offload_failures",
+                                                          "reload_aborted","offload_aborted")), "重访发生缓存错误")
+            require(history[-1]["calibrated_choices"] == 1, f"末次仍未标定 {history[-1]}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--states", action="store_true")
     modes.add_argument("--mtp", action="store_true")
+    modes.add_argument("--repeat-mtp", action="store_true")
     parser.add_argument("--only", nargs="+", choices=tuple(STATES))
     for name in ("build", "output", "model"):
         parser.add_argument("--"+name, required=True, type=Path)
     args = parser.parse_args()
+    args.mtp = args.mtp or args.repeat_mtp
     args.build, args.output, args.model = args.build.resolve(), args.output.resolve(), args.model.resolve()
     require(args.output.is_dir() and not any((args.output/x).exists() for x in ("summary.json", "edges")),
             "需要独立结果目录")
@@ -168,6 +194,9 @@ def main():
     if args.mtp:
         meta.update(report_title="KV 第二十批 Qwen3.5-4B MTP 快照",
                     report_description="单草稿，正式输出 Token ID。无法输出候选，分歧按证据不足记录。")
+    if args.repeat_mtp:
+        meta.update(report_title="KV 第二十一批 MTP 混合快照连续重访",
+                    report_description="单草稿，每次更换挤出请求。六次重访检查实际前缀、生成与标定。")
     save_report(args.output, rows, meta)
     try:
         from tokenizers import Tokenizer

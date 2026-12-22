@@ -114,11 +114,17 @@ def rank_metrics(independent):
         folder = Path(root) / "session"
         folder.mkdir()
         for rank in (0, 1):
-            (folder / f"hicache-{rank}.txt").write_text("reload_bytes 40\nreused_tokens 8\ndecisions_full 1\n")
+            (folder / f"hicache-{rank}.txt").write_text(
+                "reload_bytes 40\nreused_tokens 8\ndecisions_full 1\nreload_samples 1\n"
+                f"calibrated_choices {1-rank}\nfallback_choices {rank}\n")
         obj = SimpleNamespace(output=Path(root), session=SimpleNamespace(_transport=True) if independent else object())
         count = 2 if independent else 1
-        check_equal(process_tp.ProcessTPModel.hierarchical_cache_stats(obj),
-                    dict(reload_bytes=80, reused_tokens=count * 8, decisions_full=count))
+        expected = dict(reload_bytes=80, reused_tokens=count * 8, decisions_full=count, reload_samples=2,
+                        calibrated_choices=1, fallback_choices=int(independent))
+        check_equal(process_tp.ProcessTPModel.hierarchical_cache_stats(obj), expected)
+        if not independent:
+            from run_hicache_e2e import counters
+            check_equal(counters(folder), expected)
 
 
 def python_cases():

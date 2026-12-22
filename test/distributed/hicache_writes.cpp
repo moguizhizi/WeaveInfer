@@ -35,6 +35,7 @@ void Run(const std::string &name) {
     auto policy = name.substr(split + 1);
     const bool deferred = policy == "write_back";
     const bool selective = policy == "write_through_selective";
+    const bool queued = scene == "fifo" || scene == "gap2" || scene == "snapshot";
     Check(deferred || selective || policy == "write_through", "unknown policy");
     evidence["policy"] = policy;
 
@@ -57,7 +58,7 @@ void Run(const std::string &name) {
         for (int i = 0; i < 2; ++i) Cuda(cudaMemset(gpu(i,p), signature+i, bytes));
         Cuda(cudaDeviceSynchronize());
     };
-    for (int p = 0; p < slots; ++p) fill(p, scene == "priority" ? 31 + p*2 : 31);
+    for (int p = 0; p < slots; ++p) fill(p, scene == "priority" || queued ? 31 + p*2 : 31);
 
     bool fail = scene == "allocation", hold = false;
     int waits = 0;
@@ -75,16 +76,19 @@ void Run(const std::string &name) {
     };
     std::vector<int> order;
     auto submit = [&](const std::vector<hc::Copy> &copies, bool read, const std::string &backend) {
-        Check(!read && copies.size() == 2 && backend == "direct", "unexpected write shape");
-        int slot = 0;
-        while (slot < slots && gpu(0,slot) != copies[0].device) ++slot;
-        Check(slot < slots && copies[1].device == gpu(1,slot), "mixed KV source");
+        Check(!read && !copies.empty() && copies.size()%2 == 0 && backend == "direct", "unexpected write shape");
+        for (size_t j = 0; j < copies.size(); j+=2) {
+            int slot = 0;
+            while (slot < slots && gpu(0,slot) != copies[j].device) ++slot;
+            Check(slot < slots && copies[j+1].device == gpu(1,slot), "mixed KV source");
+            Check(copies[j].bytes == bytes && copies[j+1].bytes == bytes, "wrong segment shape");
+            order.push_back(slot);
+            submitted.emplace_back(slot);
+        }
         std::string path;
         auto event = hc::Transfer(copies, false, backend, &path);
         Check(path == "direct", "D2H fallback");
-        order.push_back(slot);
         paths.emplace_back("D2H/" + path);
-        submitted.emplace_back(slot);
         return [&, event](bool wait) {
             if (!wait && hold) return false;
             if (wait) ++waits;
@@ -92,7 +96,11 @@ void Run(const std::string &name) {
         };
     };
     auto cache = std::make_shared<hc::Cache>(hc::Runtime(cfg), allocate, submit);
-    auto key = [](int n) { return hc::Keys(std::vector<int>(page, 8+n), 0, page, page).front(); };
+    auto key = [&](int n) {
+        auto k = hc::Keys(std::vector<int>(page, 8+(scene=="snapshot" && n==1 ? 0 : n)), 0, page, page).front();
+        k.snapshot = scene=="snapshot" && n==1;
+        return k;
+    };
     auto prime = [&](int n) {
         auto req = cache->Begin();
         Check(cache->Eligible(key(n), page, req) == !selective, "wrong first eligibility");
@@ -120,7 +128,32 @@ void Run(const std::string &name) {
 
     prime(0);
     size_t expected = 1;
-    if (scene == "parallel") {
+    if (queued) {
+        prime(1);
+        prime(2);
+        auto a = save(0,0), b = save(1,1), c = save(2,2);
+        Check(order.empty(), "early write");
+        const bool gap = scene == "gap2";
+        if (gap) {
+            c->Retire();
+            b->Retire();
+            Check(order == std::vector<int>{2,1}, "urgent order");
+        }
+        cache->Drain();
+        if (deferred) {
+            Check(order.size() == (gap ? 2u : 0u), "write-back before reclaim");
+            a->Retire();
+            if (!gap) {
+                b->Retire();
+                c->Retire();
+            }
+        }
+        const auto stats = cache->Stats();
+        Check(order == (gap ? std::vector<int>{2,1,0} : std::vector<int>{0,1,2}), "FIFO or promotion");
+        Check(stats.at("offload_objects") == 3 && paths.size() == (deferred || gap ? 3u : 1u), "batch count");
+        for (int p = 0; p < slots; ++p) verify(p,31+p*2);
+        expected = 3;
+    } else if (scene == "parallel") {
         // 八个不同请求竞争同一前缀。写回策略在页回收时竞争，直写策略在登记时竞争。
         std::promise<void> release;
         auto start = release.get_future().share();

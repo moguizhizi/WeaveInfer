@@ -798,6 +798,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-04A](#kv-04a) | CPU 槽位池分配、引用和回收 | 已接入按需分配与同形状槽位复用 | 用户回传 native 组中槽位池 5/5 | 验收成功 | 限主机分配、布局、复用、引用释放、溢出及失败回滚 |
 | [KV-05](#kv-05) | [KV 分层缓存写入策略选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入三种写入策略 | 用户回传 9/9 往返用例覆盖三种写入时机 | 部分通过 | 写入触发已验证，服务启动参数传递另核 |
 | [KV-05A](#kv-05a) | [写入策略业务对照用例与判优规则评审](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#write-policy) | 已提供两档策略回放，待业务评审 | 待评审 | 未验收 | 确认两档负载参数、链路压力判据和判优口径 |
+| [KV-05B](#kv-05b) | 开启分层缓存后是否将默认写入策略改为选择性直写 | 待讨论 | 待端到端对照 | 未验收 | 结合业务请求分布，比较减少卸载的收益与首次复访时额外重算的代价 |
 | [KV-06](#kv-06) | [P、D 独立配置分层缓存](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 已接入双端独立配置 | 待服务器验证 | 未验收 | 核对 P、D 分别启停的四种组合和服务内各进程的预算 |
 | [KV-06A](#kv-06a) | [D 端 CPU 前缀命中免重复传输](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 已接入 D 端本地恢复和后缀交接 | 待服务器验证 | 未验收 | 在 PD-36 基础上核对 D 本地回载范围和 P → D 实际传输范围 |
 | [KV-06B](#kv-06b) | [P → D 交接与本地回载期间的页保护](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 已接入独占目标和导出引用保护 | 待服务器验证 | 未验收 | 核对在途页不会被提前回收或覆盖，结束后解除相应占用 |
@@ -10375,6 +10376,13 @@ MM_lifetime 和 EX08_rollback 五项。使用主机测试分配器，真实 GPU 
 [WP-02](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#wp-02) 分为 GPU 历史驻留和历史淘汰两条独立序列。六类场景共 7 条序列，每条对比保留 GPU 前缀缓存的基线与三种分层写入策略。常规和高负载各 28 个用例，共 56 个，按负载拆分脚本。
 
 先按[模块级统计方法](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#metrics)比较双向传输量、未复用率、页面回收等待、回载等待和需重算的 Token 数。后续端到端对照再比较 P95 TTFT、P95 ITL 和 Goodput，业务时延目标另定。[回载与重算决策](#kv-19e)单独验收。
+
+<a id="kv-05b"></a>
+
+**KV-05B｜是否将默认写入策略改为选择性直写**
+
+[写入策略模块回放](#kv-20c)中，选择性直写在 14 组对照中有 10 组耗时最低。回放未执行模型重算，无法据此确定端到端收益。
+按[业务判优口径](#kv-05a)对照三种策略，重点核对一次性请求节省的卸载量，以及长间隔复访时因首次未备份而增加的重算量和首 Token 延迟。结合实际业务占比评估是否调整[默认直写配置](#kv-05)。
 
 <a id="kv-06"></a>
 

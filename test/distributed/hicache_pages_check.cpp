@@ -14,7 +14,6 @@
 
 using namespace weaveinfer;
 namespace {
-using namespace weaveinfer::hicache;
 constexpr int page = 128, dim = 128, components = 4;
 constexpr size_t bytes = page * dim * sizeof(uint16_t);
 
@@ -31,7 +30,7 @@ class ThreadProbe final : public Qwen3Model {
 public:
     using basellm::ReloadHostPrefix;
 
-    ThreadProbe(const std::vector<PagedCacheManager*> &pools, const std::shared_ptr<Cache> &cache)
+    ThreadProbe(const std::vector<PagedCacheManager*> &pools, const std::shared_ptr<hicache::Cache> &cache)
         : managers(pools) {
         block_cnt = components / 2;
         hostCache = cache;
@@ -93,7 +92,7 @@ void Run(const std::string &name) {
     const int written = name == "prompt" ? 1 : pages;
     const int expected = name == "hole" ? 1 : written;
     const int rounds = name == "direct_repeat" ? 2 : 1;
-    Config config;
+    hicache::Config config;
     config.enabled = config.metrics = true;
     config.ioBackend = name == "auto8" ? "auto" : name.find("kernel") == 0 ? "kernel" : "direct";
     config.writeScope = name == "prompt" ? "prompt" : "all";
@@ -102,12 +101,13 @@ void Run(const std::string &name) {
     bool unready = false;
     Gate gate;
     std::vector<std::string> paths;
-    auto submit = [&](const std::vector<Copy> &copies, bool read, const std::string &backend) -> Completion {
+    auto submit = [&](const std::vector<hicache::Copy> &copies, bool read,
+                      const std::string &backend) -> hicache::Completion {
         if (read) ++reads;
         if (name == "cancel" && read && reads == 1)
             Cuda(cudaLaunchHostFunc(cudaStreamPerThread, Gate::Pause, &gate));
         std::string path;
-        auto done = Transfer(copies, read, backend, &path);
+        auto done = hicache::Transfer(copies, read, backend, &path);
         paths.push_back((read ? "H2D/" : "D2H/") + path + "/" + std::to_string(copies.size()));
         std::string want = backend == "auto" ? (read ? "kernel" : "direct") : backend;
         Ensure(path == want && backend == config.ioBackend, "unexpected transfer " + paths.back());
@@ -118,7 +118,8 @@ void Run(const std::string &name) {
         }
         return done;
     };
-    auto cache = std::make_shared<Cache>(Runtime(config), HostPool::Allocator{}, submit);
+    auto cache = std::make_shared<hicache::Cache>(hicache::Runtime(config),
+                                                  hicache::HostPool::Allocator{}, submit);
     Data desc(DataType::FLOAT16, {1, 0, dim});
     desc.dataDevice = DataDevice::CUDA;
     desc.dataDeviceIds = {0};
@@ -128,7 +129,7 @@ void Run(const std::string &name) {
     std::vector<PagedCacheManager*> managers;
     std::vector<int> tokens(pages * page + 1);
     std::iota(tokens.begin(), tokens.end(), 17);
-    const auto keys = Keys(tokens, 0, tokens.size(), page);
+    const auto keys = hicache::Keys(tokens, 0, tokens.size(), page);
     std::vector<std::vector<uint8_t>> original(components, std::vector<uint8_t>(pages * bytes));
     auto source = [&](int i, int p) { return original[i].data() + p * bytes; };
     auto device = [&](int i, int id) {
@@ -158,7 +159,7 @@ void Run(const std::string &name) {
     }
     size_t recorded = 0;
     auto writer = cache->Begin();
-    SavePages(cache, writer, views, tokens, 0, page + 7, recorded);
+    hicache::SavePages(cache, writer, views, tokens, 0, page + 7, recorded);
     cache->Drain();
     writer.reset();
     Errors errors;
@@ -176,9 +177,9 @@ void Run(const std::string &name) {
     if (name == "hole") {
         // 保留第 1、3 页的引用，让目录只能淘汰第 2 页。
         auto a = cache->Lookup(keys[0]), b = cache->Lookup(keys[2]);
-        std::vector<Part> parts;
+        std::vector<hicache::Part> parts;
         for (int i = 0; i < components; ++i) parts.push_back({device(i, layers[i].pageIndex[1]), bytes, 0});
-        cache->Save(Keys({999}, 0, 1, 1)[0], parts, cache->Begin());
+        cache->Save(hicache::Keys({999}, 0, 1, 1)[0], parts, cache->Begin());
         cache->Drain();
         Ensure(!cache->Lookup(keys[1]).slot && cache->Lookup(keys[2]).slot, "hole not constructed");
     }
@@ -218,7 +219,7 @@ void Run(const std::string &name) {
         }
 
         if (name == "cancel" || name == "stale") {
-            Reload abandoned;
+            hicache::Reload abandoned;
             int limit = abandoned.Plan(cache, ctx.cacheRequest, managers, tokens, 0, pages * page);
             Ensure(limit == pages * page, "missing candidate");
             if (name == "cancel") {

@@ -8,8 +8,9 @@ mkdir -p "$R"
 exec 9>>"$R/kv_v100.lock"
 flock -n 9 || { echo "已有 KV 任务"; exit 1; }
 stage=kv_cancel_fix
-if [[ ${2:-} == --batch ]]; then
+if [[ ${2:-} == --batch || ${2:-} == --pages ]]; then
     stage=kv_batch1
+    if [[ $2 == --pages ]]; then stage=kv_pages; fi
     previous=$(python3 -B - "$R" <<'PY'
 from pathlib import Path
 import json, sys
@@ -28,7 +29,7 @@ else:
 PY
 )
 else
-    previous=$(realpath "${2:?需要已通过的 KV-20H5 目录或 --batch}")
+    previous=$(realpath "${2:?需要已通过的 KV-20H5 目录、--batch 或 --pages}")
 fi
 [[ $(cat "$previous/exit_code") == 0 && -s "$previous/env.sh" && -s "$previous/summary.json" ]] ||
     { echo "缺少成功的取消对照环境"; exit 1; }
@@ -54,6 +55,9 @@ cards=2
 if [[ $STAGE == kv_batch1 ]]; then
     export CUDA_VISIBLE_DEVICES=0,1,2,3
     cards=4
+elif [[ $STAGE == kv_pages ]]; then
+    export CUDA_VISIBLE_DEVICES=0
+    cards=1
 fi
 export PYTHONPATH="$PWD/test/distributed:$PWD/tools:${PYTHONPATH:-}"
 export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false PYTHONDONTWRITEBYTECODE=1
@@ -67,7 +71,7 @@ import json, sys
 from pathlib import Path
 prior, output = map(Path, sys.argv[1:3])
 r = json.loads((prior / "summary.json").read_text())
-if not r["complete"] or r["status"] != "PASS" or len(r["cases"]) != (10 if sys.argv[3] == "kv_batch1" else 8):
+if not r["complete"] or r["status"] != "PASS" or len(r["cases"]) != (8 if sys.argv[3] == "kv_cancel_fix" else 10):
     sys.exit("上轮报告不完整")
 model, lib = Path(r["cases"][0]["model"]), Path(r["metadata"]["nccl"])
 if not (model / "config.json").is_file() or not lib.is_file():
@@ -88,7 +92,12 @@ echo "推理和复验提交 $REV"
 B=$(realpath "$B")
 grep -q 'sm_70' "$B/CMakeFiles/weaveinfer_tp_layer.dir/flags.make" ||
     { echo "缺少 V100 sm_70 构建配置"; exit 1; }
-if [[ $STAGE == kv_batch1 ]]; then
+extra=()
+if [[ $STAGE == kv_pages ]]; then
+    echo "GPU 0 仅补测第一批的 12 项 GPU 页用例"
+    runner=test/distributed/run_hicache_batch.py
+    extra=(--pages-only)
+elif [[ $STAGE == kv_batch1 ]]; then
     echo "复用环境 $PRIOR，更新测试目标"
     # CMake 重新配置 PD 模块时需要能导入原构建使用的 pybind11。
     binding=$(python3 -B - "$B/CMakeFiles/weaveinfer_pd_core.dir/flags.make" <<'PY'
@@ -113,14 +122,19 @@ else
     runner=test/distributed/run_hicache_cancel.py
 fi
 python3 -u -B "$runner" --build "$B" --output "$D" \
-    --model "$(cat "$D/model")" --nccl "$(cat "$D/nccl")"
+    --model "$(cat "$D/model")" --nccl "$(cat "$D/nccl")" "${extra[@]}"
 python3 -B - "$D" "$STAGE" <<'PY'
 import json, sys
 from pathlib import Path
 d = Path(sys.argv[1])
 r = json.loads((d / "summary.json").read_text())
-batch = sys.argv[2] == "kv_batch1"
-expected = 50 if batch else 10
+batch = sys.argv[2] != "kv_cancel_fix"
+expected = {"kv_cancel_fix": 10, "kv_batch1": 50, "kv_pages": 12}[sys.argv[2]]
+if sys.argv[2] == "kv_pages" and not (
+        len({x["case"] for x in r["cases"]}) == expected
+        and all(x["group"] == "pages" and x["verified_bytes"] > 0 and x["failed_elements"] == 0
+                for x in r["cases"])):
+    sys.exit("GPU 页补测内容不完整")
 if not (r["complete"] and r["status"] == "PASS" and len(r["cases"]) == r["expected_case_count"] == expected
         and all(x["status"] == "PASS" and ((batch and x["group"] != "model") or x["workers_reaped"])
                 for x in r["cases"])
@@ -139,6 +153,10 @@ echo "PID=$pid $D"
 tail --pid="$pid" -s 0.5 -n +1 -qF "$D/stdout.log" "$D/stderr.log" || true
 rc=0
 wait "$pid" || rc=$?
+if ((rc)); then
+    grep -ihm 6 -E 'error:|undefined reference|No rule to make|cannot find|Killed' \
+        "$D/stderr.log" "$D/stdout.log" || true
+fi
 echo "总退出码 $rc"
 [[ -s "$D/exit_code" ]] || { echo "$rc" >"$D/exit_code"; exit 1; }
 [[ $(cat "$D/exit_code") == "$rc" ]] || exit 1

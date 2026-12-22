@@ -282,7 +282,10 @@ def build(args, group):
 
 def batch(args, meta):
     """/** 逐例落盘。构建或基准失败时只阻塞有依赖的用例，保留整批非零退出状态。 */"""
-    plans = list(matrix())
+    plans = [p for p in matrix() if not args.pages_only or p[0] == "pages"]
+    title = "GPU 页补测" if args.pages_only else "KV 第一批"
+    if args.pages_only:
+        require(len(plans) == 12 and {p[1] for p in plans} == set(PAGES), "GPU 页用例集不完整")
     require(0 < len(plans) <= 50 and len({p[1] for p in plans}) == len(plans), "用例数或名称错误")
     meta.update(expected_case_count=len(plans), builds={}, coverage={})
     rows, references = [], {}
@@ -323,14 +326,14 @@ def batch(args, meta):
         meta["execution_complete"] = not any(item["status"] == "SKIP" for item in rows)
         status = save_report(args.output, rows, meta)
 
-    print("========== KV 第一批汇总 ==========")
-    for group in BUILDS:
+    print(f"========== {title}汇总 ==========")
+    for group in meta["builds"]:
         counts = Counter(r["status"] for r in rows if r["group"] == group)
         print(group, "通过", counts["PASS"], "失败", counts["FAIL"], "未执行", counts["SKIP"])
     for level in ("FAIL", "SKIP"):
         print(level, [r["case"] for r in rows if r["status"] == level])
     print("证据目录", args.output)
-    print("KV 第一批", sum(r["status"] == "PASS" for r in rows), "/", len(plans), status)
+    print(title, sum(r["status"] == "PASS" for r in rows), "/", len(plans), status)
     return int(status != "PASS")
 
 
@@ -338,13 +341,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("build", "output", "model", "nccl"):
         parser.add_argument("--"+key, type=Path, required=True)
-    parser.add_argument("--thread", choices=["off", "main", "alias", "back", "reject"])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--thread", choices=["off", "main", "alias", "back", "reject"])
+    mode.add_argument("--pages-only", action="store_true", help="仅构建并复验第一批中的 12 项 GPU 页用例")
     args = parser.parse_args()
     if args.thread:
         thread_check(args)
         return 0
     require(not (args.output / "summary.json").exists(), "结果目录必须为空")
-    meta = dict(report_title="KV 第一批功能验证", architecture="sm_70", warmup=0, repeats=1,
+    meta = dict(report_title="KV 第一批 GPU 页补测" if args.pages_only else "KV 第一批功能验证",
+                architecture="sm_70", warmup=0, repeats=1,
                 iterations=1, seed=0, command=shlex.join([sys.executable, *sys.argv]),
                 gpu=capture(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv,noheader"]),
                 cuda=capture([os.environ["CUDA_HOME"]+"/bin/nvcc", "--version"]),

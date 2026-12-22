@@ -6,6 +6,14 @@
 
 - [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
+  - [GPU 与 CPU 双向搬运](kv_hierarchical_cache.md#transfer-io)复测 24/24 通过。每批 16 个区段，Kernel 在 8 组对照中的往返中位耗时均最低，相对 Direct 加速 1.043× 至 1.847×。
+  - [四卡长稳首轮](kv_hierarchical_cache.md#kv-soak)通过 2/4。两组 Eager 的主机常驻内存（RSS）持续越界。两组 Graph 也有增长。四组显存稳定，未观察到持续时延衰减。
+  - [四卡 RSS 短测](kv_hierarchical_cache.md#kv-rss)完成 4/4。每组 600 个请求，匿名内存均增长约 23 MiB，关闭前缀缓存也能复现。具体分配来源待查。
+  - [512 Token 命中专项](kv_hierarchical_cache.md#reload-benefit)通过 6/6。主动重算、部分回载相对同场景最长回载均为 0/5 胜，首 Token 时延中位数分别高 21.043% 和 16.800%。部分回载使用独立调度实验。
+  - [动态回载正式验证汇总](kv_hierarchical_cache.md#reload-final)覆盖第十四至十七轮，80/80 通过。E3 全量回载 560/560 次，496 次依据估时，64 次使用默认选择。这 16 组串行负载未触发动态部分回载或重算。
+  - [第十七轮降低前缀复用比例](kv_hierarchical_cache.md#tp1-prefix1024)通过 10/10。1920 Token 中可复用 1024 Token，加压时 E3 命中 TTFT 中位数较强制重算降低 39.178%。
+  - [第十六轮同卡 H2D 竞争](kv_hierarchical_cache.md#tp1-h2d)通过 10/10。加压后 E2 回载跨度为原先的 1.355 倍，E3 仍全量回载 35/35，命中 TTFT 中位数为 109.279 ms，同负载强制重算为 484.992 ms。
+  - [第十五轮正式跨配置复验](kv_hierarchical_cache.md#tp-formal)通过 50/50。10 组 E3 共全量回载 350 次，命中 TTFT 中位数较强制重算降低 68.223% 至 86.859%。与最长回载 E2 相比，吞吐在 3 组较高、7 组较低。
   - [第十四轮正式实现](kv_hierarchical_cache.md#tp1-formal)单卡复验通过 10/10。513 和 1920 Token 各全量回载 35 次，其中 31 次依据估时，4 次默认回载。相对强制重算，命中 TTFT 中位数分别降低 87.692% 和 82.044%。
   - 第四轮 TP1 Eager 连续回放时，最长回载为 51.919 tok/s，原版动态回载为 33.169 tok/s。
   - [单卡估时诊断](kv_hierarchical_cache.md#tp1-cost)中，第六轮独立副本改用整组采样后，动态全量回载从 0/35 增至 35/35，命中请求 TTFT 中位数从 161.334 ms 降到 20.310 ms。第七轮排除单 Token 速率样本后，预计重算从 637.351 ms 降至 159.974 ms，决策未变。

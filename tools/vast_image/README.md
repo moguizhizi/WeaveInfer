@@ -20,7 +20,9 @@ Docker Desktop 的 Linux 引擎上构建。导出和构建均不编译 FastLLM�
 
 旧标签 `cu126-nccl2283` 和旧导出目录仍包含旧库。请从更新后的仓库重新导出。
 V100 单卡 TP1 Eager 实测 300 个请求，换库后回收后的 RSS 增量由 11.391 MiB
-降到 0.000 MiB。四卡长稳和多卡通信要分别复验。
+降到 0.000 MiB。[四路独立 TP1 长稳复验](../../docs/performance/kv_hierarchical_cache.md#kv-soak229)
+已通过 4/4。[TP2、TP4 通信复验](../../project/TODO.md#kv-20g11)覆盖 Eager 和 CUDA Graph，
+16 个请求的输出均与旧版同配置基线逐 Token 一致。上述复验均按进程换库，新实例安装和镜像恢复仍待验证。
 
 以下命令仅用于空闲的 Ubuntu 24.04 x86_64 专用实例，需 root 和 NVIDIA APT 源。
 会替换并锁定系统 NCCL 运行库与开发包。已有 CUDA 12.6 工具链可保留。

@@ -437,6 +437,34 @@ EP-05 固定容量观察相同页被反复淘汰和写入的次数。EP-06 固�
 2. **PD 交接范围。** D 需要 5 页，本地 GPU 有第 1、2 页，本地 CPU 有第 3、4 页。预期回载 2 页，仅从 P 接收第 5 页。再覆盖仅 GPU、仅 CPU、均未命中。分别验证 Push 和 Pull，确认传输记录与实际数据一致。
 3. **PD 页面保护。** P 端同一 GPU 源页既在本地卸载又向 D 传输，任一路先完成都不能提前覆盖。D 端的本地回载目标和接收目标不得冲突，复用页持续受保护。所需 KV 全部就绪后才能进入 Decode。
 
+<a id="dp-isolation"></a>
+
+### DT-03、DT-04 双副本专项
+
+[Python 测试](../../test/distributed/run_hicache_dp.py#L183)通过正式模型工厂启动独立会话，
+使用生产轮询路由，读取每个 Rank 的指标，并按生成三级规则与同 TP、同执行模式的无缓存结果对照。
+原生 C++ worker 管理分层存储及页生命周期，CUDA C++ 执行前向和 KV 搬运，TP 组内通过 NCCL 协商恢复位置。
+
+共 10 组。TP1 和 TP2 的 Eager、Decode CUDA Graph 各有 1 组无缓存基准和 1 组双副本分层配置。
+DP2 × TP2 Eager 另测主机占比 0.5 和 1。每组基准生成 4 条，分层配置各生成 14 条，
+共 100 条请求，其中 84 条与基准比对。固定每页 128 Token，GPU 池 6 页，输入 513、输出 8 Token。
+
+两副本依次收到 `A A C D B A` 和 `B B C D A B`。A 至 D 从首 Token 开始不同。
+第二次立即访问从 GPU 复用 512 Token。C、D 使原前缀离开 GPU，交换 A、B 时不得命中对方缓存，
+回到原副本时须从 CPU 回载 512 Token。清空两级缓存后各自重访一次，必须冷算。
+每个请求结束后检查空闲副本计数、各分片容量、物理回载字节和服务合计。验收范围见
+[主机预算](../../project/TODO.md#kv-04b)、[副本隔离](../../project/TODO.md#kv-20h1)和
+[组内回载](../../project/TODO.md#kv-20h2)。
+
+在四张空闲 V100 上执行[后台启动器](../../test/distributed/start_hicache_dp.sh#L3)。
+从仓库根目录传入测试版本、可信的本机 TP 续跑环境脚本、NCCL 2.29.7 cu12 动态库和模型目录。
+环境已就绪时第二个参数可传 `-`，需预先导出构建目录 `B`、`CUDA_HOME`、分词器和运行库搜索路径。
+启动器只读取指定提交中的测试与校验工具，保留工作树和原二进制。终端只跟随日志，断开后任务继续。
+
+```bash
+bash test/distributed/start_hicache_dp.sh HEAD - "$NCCL_LIB" /home/models/Qwen3-1.7B
+```
+
 <a id="stress"></a>
 
 ## 6. 压力测试

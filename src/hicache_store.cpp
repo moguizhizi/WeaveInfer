@@ -1,6 +1,7 @@
 #include "hicache_store.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <deque>
@@ -171,11 +172,33 @@ struct Cache::State {
     size_t capacity = 0; // 以首个完整对象估算的 ARC 条目目标，实际受字节预算限制。
     double target = 0; // T1 目标容量，选择时才向下取整。
     Fairness fairness; // 跨 Forward 保留。
-    Cost cost; // 滑动估计。
-    size_t reads = 0, samples = 0; // 各方向样本不足时使用最长可恢复位置。
+    Cost cost; // 目录锁保护速率和当前仍在途的真实搬运字节数。
+    size_t reads = 0, samples = 0; // 成功回载区间数和有效 Prefill 次数，分别达到标定门槛后启用估时。
+    Clock::time_point readBegin; // 在途字节数从零变为非零时记录首批提交起点。
+    uint64_t readBytes = 0; // 本区间不同物理提交的有效字节总量，包含已完成的批次。
+    bool readFailed = false; // 任一批最终失败时丢弃整个区间的速率样本，下一区间重新开始。
 
     void Count(const std::string &name, uint64_t value = 1) {
         if (config.metrics) counters[name] += value;
+    }
+
+    /**
+     * 在目录锁内结算一次物理回载。最后一个在途批次完成时才更新速率，
+     * 避免将各层并行等待的同一段时间分别用作带宽样本。
+     * @param bytes 本次完成的批次字节数，共享等待者和内部重试不重复结算。
+     * @param success 最终是否成功，失败也必须解除在途占用。
+     */
+    void FinishRead(uint64_t bytes, bool success) {
+        cost.pending -= bytes;
+        if (!success) readFailed = true;
+        if (cost.pending || readFailed) return;
+
+        const auto span = Clock::now() - readBegin;
+        const double ms = std::chrono::duration<double, std::milli>(span).count();
+        if (ms <= 0) return;
+        const double rate = readBytes / ms;
+        cost.bytesPerMs = reads++ ? cost.bytesPerMs * .8 + rate * .2 : rate;
+        Count("reload_span_ns", std::chrono::duration_cast<std::chrono::nanoseconds>(span).count());
     }
 
     /** 等待或查询已提交批次。清理失败的所有目标，避免半写入对象命中。 */
@@ -630,62 +653,68 @@ Completion Cache::StartRead(std::vector<Copy> copies) {
     auto cache = shared_from_this();
     uint64_t bytes = 0;
     for (auto &copy : copies) bytes += copy.bytes;
-    auto start = Clock::now();
-    Completion pending;
-    bool retried = false;
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (!state->cost.pending) {
+            state->readBegin = Clock::now();
+            state->readBytes = 0;
+            state->readFailed = false;
+        }
+        state->readBytes += bytes;
+        state->cost.pending += bytes;
+    }
+
     try {
-        pending = state->submit(copies, true, config.ioBackend);
-    } catch (...) {
-        retried = true;
-        Count("reload_retries");
+        Completion pending;
+        bool retried = false;
         try {
             pending = state->submit(copies, true, config.ioBackend);
         } catch (...) {
-            Count("reload_failures");
-            throw;
+            retried = true;
+            Count("reload_retries");
+            pending = state->submit(copies, true, config.ioBackend);
         }
-    }
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->cost.pending += bytes;
-    }
-    return [cache, pending = std::move(pending), copies = std::move(copies), bytes, start, retried,
-            finished = false, failure = std::exception_ptr{}](bool wait) mutable {
-        if (failure) std::rethrow_exception(failure);
-        if (finished) return true;
-        auto &s = *cache->state;
-        try {
+
+        return [cache, pending = std::move(pending), copies = std::move(copies), bytes, retried,
+                finished = false, failure = std::exception_ptr{}](bool wait) mutable {
+            if (failure) std::rethrow_exception(failure);
+            if (finished) return true;
+            auto &s = *cache->state;
             try {
-                if (!pending(wait)) return false;
+                try {
+                    if (!pending(wait)) return false;
+                } catch (...) {
+                    if (retried) throw;
+                    retried = true;
+                    pending = {};
+                    cache->Count("reload_retries");
+                    pending = s.submit(copies, true, cache->config.ioBackend);
+                    if (!pending(wait)) return false;
+                }
             } catch (...) {
-                if (retried) throw;
-                retried = true;
                 pending = {};
-                cache->Count("reload_retries");
-                pending = s.submit(copies, true, cache->config.ioBackend);
-                if (!pending(wait)) return false;
+                failure = std::current_exception();
+                finished = true;
+                std::lock_guard<std::mutex> lock(s.mutex);
+                s.FinishRead(bytes, false);
+                s.Count("reload_failures");
+                throw;
             }
-        } catch (...) {
-            pending = {};
-            failure = std::current_exception();
+
             finished = true;
             std::lock_guard<std::mutex> lock(s.mutex);
-            s.cost.pending -= bytes;
-            s.Count("reload_failures");
-            throw;
-        }
-        finished = true;
-        double elapsed = std::chrono::duration<double, std::milli>(Clock::now()-start).count();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        s.cost.pending -= bytes;
-        if (elapsed > 0 && bytes) {
-            double rate = bytes / elapsed;
-            s.cost.bytesPerMs = s.reads++ ? s.cost.bytesPerMs * .8 + rate * .2 : rate;
-        }
-        s.Count("reload_bytes", bytes);
-        s.Count("reload_batches");
-        return true;
-    };
+            s.FinishRead(bytes, true);
+            s.Count("reload_bytes", bytes);
+            s.Count("reload_batches");
+            return true;
+        };
+    } catch (...) {
+        // 提交或构造完成回调失败，后续没有等待者接管在途计数。
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->FinishRead(bytes, false);
+        state->Count("reload_failures");
+        throw;
+    }
 }
 
 uint64_t Cache::Generation() {
@@ -712,9 +741,10 @@ void Cache::Clear() {
 }
 
 void Cache::Observe(size_t tokens, double ms) {
-    if (!tokens || !(ms > 0)) return;
+    if (tokens <= 1 || !(ms > 0) || !std::isfinite(ms)) return;
+    const double rate = tokens / ms;
+    if (!std::isfinite(rate)) return;
     std::lock_guard<std::mutex> lock(state->mutex);
-    double rate = tokens / ms;
     auto &cost = state->cost;
     cost.tokensPerMs = state->samples++ ? cost.tokensPerMs * .8 + rate * .2 : rate;
 }
@@ -742,6 +772,8 @@ std::map<std::string, uint64_t> Cache::Stats() {
     if (!config.metrics) return {};
     state->Poll(false);
     auto result = state->counters;
+    result["reload_samples"] = state->reads;
+    result["prefill_samples"] = state->samples;
     result["capacity_bytes"] = config.processBytes;
     result["used_bytes"] = state->budget ? state->budget->Used() : 0;
     result["objects"] = state->entries.size();

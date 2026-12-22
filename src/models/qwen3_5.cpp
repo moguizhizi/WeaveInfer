@@ -3605,15 +3605,15 @@ namespace weaveinfer {
 
         /** 各线性层的独立前缀状态。L1 淘汰时只将形状、设备和分片说明随 L2 槽位保留。 */
         struct Qwen35LinearPrefixSnapshot {
-            int cachedLen = 0;
-            int requestId = 0;
-            long long timestamp = 0;
-            std::vector<int> tokens;
-            std::vector<Qwen35LinearPrefixSnapshotLayer> layers;
-            bool mtpValid = false;
-            int mtpTokens = 0;
-            Data mtpKey;
-            Data mtpValue;
+            int cachedLen = 0; // 主模型已算完的前缀长度，单位为 Token。
+            int requestId = 0; // 当前模型内的登记请求号，用于限制单请求保留数。
+            long long timestamp = 0; // 最近登记次序，淘汰时优先移除较早的记录。
+            std::vector<int> tokens; // 前 cachedLen 项标识主模型，MTP 状态额外保存右移输入的末 Token。
+            std::vector<Qwen35LinearPrefixSnapshotLayer> layers; // 按层号保存独立的线性状态。
+            bool mtpValid = false; // 两个草稿分量均复制成功后置位。
+            int mtpTokens = 0; // 恢复草稿时应与 cachedLen 相同。
+            Data mtpKey; // 快照持有的草稿 K，回载时按保存的布局重建。
+            Data mtpValue; // 同一边界的草稿 V。
             std::shared_ptr<hicache::Fence> transfer; // L1 释放之前必须完成对所有分量的读访问。
             std::vector<uint64_t> capacities; // L2 恢复时按原扩容尺寸重建临时张量。
             ~Qwen35LinearPrefixSnapshot() {
@@ -3828,7 +3828,8 @@ namespace weaveinfer {
         static hicache::Key SnapshotKey(const Qwen35LinearPrefixSnapshot &snapshot) {
             auto key = hicache::Keys(snapshot.tokens, 0, snapshot.cachedLen, snapshot.cachedLen).back();
             key.snapshot = true;
-            if (snapshot.mtpValid) key.hash ^= 0x9e3779b97f4a7c15ULL;
+            if (snapshot.mtpValid)
+                key.hash ^= 0x9e3779b97f4a7c15ULL + uint32_t(snapshot.tokens.at(snapshot.cachedLen));
             return key;
         }
 
@@ -3883,7 +3884,10 @@ namespace weaveinfer {
             auto keys = hicache::Keys(ctx->currentTokens, 0, length, weaveinfer::GetPageLen());
             for (auto it = keys.rbegin(); it != keys.rend() && int(it->end) > lower; ++it) {
                 it->snapshot = true;
-                if (mtp) it->hash ^= 0x9e3779b97f4a7c15ULL;
+                if (mtp) {
+                    if (it->end >= ctx->currentTokens.size()) continue;
+                    it->hash ^= 0x9e3779b97f4a7c15ULL + uint32_t(ctx->currentTokens[it->end]);
+                }
                 auto hit = cache->Lookup(*it);
                 if (hit.layout) return hit;
             }
@@ -4085,8 +4089,9 @@ namespace weaveinfer {
                 if (exactLen >= 0 && snapshot->cachedLen != exactLen) {
                     continue;
                 }
-                if ((int)snapshot->tokens.size() != snapshot->cachedLen ||
-                    !std::equal(snapshot->tokens.begin(), snapshot->tokens.end(), tokens.begin())) {
+                const int required = snapshot->cachedLen + int(requireMtp);
+                if ((int)snapshot->tokens.size() < required || (int)tokens.size() < required ||
+                    !std::equal(snapshot->tokens.begin(), snapshot->tokens.begin()+required, tokens.begin())) {
                     continue;
                 }
                 if (requireMtp &&
@@ -7200,6 +7205,10 @@ namespace weaveinfer {
             currentLen % pageLen != 0) {
             return false;
         }
+        // 主模型的第 N 行只依赖前 N 个 Token，MTP 的第 N 行还使用第 N+1 个 Token。
+        // 恰好在提示末尾时，等采样结果进入 allTokens 后才登记，不能用猜测的后继键。
+        const bool requireMtp = RequiresMtpPrefixSnapshot(context);
+        if (requireMtp && currentLen == (int)context->allTokens.size()) return false;
         int lastSnapshotLen = context->intParams["qwen35_linear_prefix_last_len"];
         int snapshotCount = context->intParams["qwen35_linear_prefix_count"];
         if (currentLen <= lastSnapshotLen) {
@@ -7222,7 +7231,7 @@ namespace weaveinfer {
         std::unique_ptr<Qwen35LinearPrefixSnapshot> snapshot(new Qwen35LinearPrefixSnapshot());
         snapshot->cachedLen = currentLen;
         snapshot->requestId = requestId;
-        snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen);
+        snapshot->tokens.assign(context->allTokens.begin(), context->allTokens.begin() + currentLen + int(requireMtp));
         snapshot->layers.resize(this->block_cnt);
         const bool tiered = context->cacheRequest != nullptr;
         for (int i = 0; i < this->block_cnt; i++) {
@@ -7237,7 +7246,6 @@ namespace weaveinfer {
             }
         }
 
-        bool requireMtp = RequiresMtpPrefixSnapshot(context);
         if (requireMtp) {
 #ifdef USE_CUDA
             std::lock_guard<std::mutex> guard(mtpCacheMutex);
@@ -7265,7 +7273,8 @@ namespace weaveinfer {
             for (auto it = items.begin(); it != items.end(); ) {
                 Qwen35LinearPrefixSnapshot *old = it->get();
                 if (old != nullptr && old->cachedLen == snapshot->cachedLen &&
-                    old->tokens == snapshot->tokens) {
+                    std::equal(old->tokens.begin(), old->tokens.begin()+currentLen, snapshot->tokens.begin()) &&
+                    (!old->mtpValid || !snapshot->mtpValid || old->tokens.back() == snapshot->tokens.back())) {
                     // MTP snapshots also contain everything needed by non-MTP requests.
                     if (old->mtpValid && !snapshot->mtpValid) {
                         snapshot = std::move(*it);
@@ -18472,8 +18481,11 @@ namespace weaveinfer {
                     }
                     if (!ctx->isEnding && !curAcceptedTokens.empty()) {
                         // allTokens 已追加采样结果，最后一个 Token 尚未写入 KV。
-                        if (snapshotIntervalTokens > 0 && !selectedIsPrompt && !skipPagedCacheRecord &&
-                            (ctx->allTokens.size() - 1) % snapshotIntervalTokens == 0) {
+                        const bool delayedMtpPrompt = selectedIsPrompt && model->RequiresMtpPrefixSnapshot(ctx) &&
+                            (ctx->allTokens.size() - 1) % pageLen == 0;
+                        if (!skipPagedCacheRecord && (delayedMtpPrompt ||
+                            (snapshotIntervalTokens > 0 && !selectedIsPrompt &&
+                             (ctx->allTokens.size() - 1) % snapshotIntervalTokens == 0))) {
                             ctx->TryRecordPagedCache(model);
                         }
                         if (i < (int)nextInputTokenLists.size() &&

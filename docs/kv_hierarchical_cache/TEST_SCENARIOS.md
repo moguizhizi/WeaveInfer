@@ -710,7 +710,11 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 
 ### 第二十三批 · PD 双端与缺失后缀
 
-[Python 驱动](../../test/distributed/run_hicache_pd.py#L37)使用 TP1 无缓存基准和 8 个独立配置。两端各一张卡，按启停四组合分别运行 push 和 pull。每组依次执行 A、A、B、C、D、A，输入 513、输出 8，页长 128。在实际 C++ 服务与 CUDA IPC 交接中检查本地复用、双方主机计数、传输字节、生成输出、导出清理及进程退出。D 命中 512 时只能传末尾 1 个 Token。
+[Python 驱动](../../test/distributed/run_hicache_pd.py#L38)使用 TP1 无缓存基准和 8 个独立配置。两端各一张卡，按启停四组合分别运行 push 和 pull。每组依次执行 A、A、B、C、D、A，输入 513、输出 8，页长 128。在实际 C++ 服务与 CUDA IPC 交接中检查本地复用、双方主机计数、传输字节、生成输出、导出清理及进程退出。D 命中 512 时只能传末尾 1 个 Token。
+
+### 第二十五批 · PD 异常交接
+
+[Python 驱动](../../test/distributed/run_hicache_pd.py#L81)增加 `--leases`，共 5 例。共享无缓存基准。推送和拉取分别在 D 从 CPU 恢复前 512 个 Token 后，延迟 CUDA IPC 完成查询或让第二批提交失败。核对未确认期间的源、目标、就绪标志，排空后的归还数、重复取消、后续正常请求和进程回收。保留真实 CUDA 查询和释放路径。
 
 <a id="startup-checks"></a>
 

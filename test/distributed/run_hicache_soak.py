@@ -21,6 +21,12 @@ from types import SimpleNamespace
 from run_hicache_e2e import (Qwen3ProcessSession, capture, compare_generation_top5, counters,
                              generate, hicache, save_report, stats)
 
+# 独立启动脚本可在旧推理工作树上运行，使用随测试版本一起提取的校验器。
+if os.environ.get("KV_SOAK_REV"):
+    from v100_nccl import verify_local, verify_process
+else:
+    from weaveinfer.v100_nccl import verify_local, verify_process
+
 PAGE, POOL, HOST_PAGES = 128, 1024, 24
 LENGTHS = dict(A=513, B=897, C=257, D=769, E=385, F=641, G=897)
 TRACE = "AABACDEFGA"
@@ -119,6 +125,8 @@ def reference(args, tokenizer):
     """/** 用原版无缓存 worker 保存七种完整输入和独立自由生成的逐步 Top5。 */"""
     ref = {}
     with open_session(args, args.build / "weaveinfer_tp_worker", 0, "reference") as session:
+        worker, = session.ready["workers"]
+        print("基准 NCCL", verify_process(worker["pid"], worker["nccl_version"]))
         for i, (name, length) in enumerate(LENGTHS.items()):
             query = dict(token_ids=[8 + i] * (length - 1) + [3], max_new_tokens=OUTPUT, seed=0,
                          eos_token_ids=[], top_k=0, top_p=1.0, temperature=0.0, trace_top5=True)
@@ -238,6 +246,7 @@ def summarize(row):
 
 def run(args, meta, rows):
     """/** 测量前完成加载、独立基准和预热。四个会话贯穿整个阶段，退出后检查进程回收。 */"""
+    verify_local()
     print("========== 构建独立采样 worker ==========")
     worker = build_worker(args.build, args.output)
     from transformers import AutoTokenizer
@@ -256,6 +265,9 @@ def run(args, meta, rows):
             rows.append(row)
             print("加载", name)
             session = stack.enter_context(open_session(args, worker, gpu, name, cfg, graph))
+            process, = session.ready["workers"]
+            row["nccl_library"] = verify_process(process["pid"], process["nccl_version"])
+            print(name, "NCCL", row["nccl_library"])
             log = stack.enter_context(gzip.open(session.output / "requests.jsonl.gz", "wt", compresslevel=1))
             lanes.append((session, row, log))
 

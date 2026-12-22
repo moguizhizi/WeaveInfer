@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import copy
 import json
 import math
+import os
 from pathlib import Path
 import select
 import shlex
@@ -11,6 +12,7 @@ import socket
 import struct
 import threading
 import time
+import warnings
 
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
@@ -263,6 +265,16 @@ class Qwen3ProcessSession:
                         for rank, (w, device) in enumerate(zip(workers, self.devices))) or
                     len({w["pid"] for w in workers}) != len(workers)):
                     raise RuntimeError("invalid session workers")
+                environment = self.environment if self.environment is not None else os.environ
+                v100 = any("V100" in str(w.get("gpu", "")) for w in workers)
+                if v100 and environment.get("WEAVEINFER_V100_NCCL_CHECK") == "1":
+                    from .v100_nccl import verify_process
+                    self.ready["nccl_libraries"] = [
+                        verify_process(w["pid"], w.get("nccl_version")) for w in workers]
+                elif v100 and len(workers) == 1 and workers[0].get("nccl_version") == 22803:
+                    warnings.warn("V100 TP1 加载了 NCCL 2.28.3，长时间运行可能导致主机内存持续增长。"
+                                  "建议切换到 NCCL 2.29.7 cu12。", RuntimeWarning, stacklevel=2)
+
                 self._workers = copy.deepcopy(workers)
                 self._empty(self.ready.get("cache"))
                 self._check_graph(self.ready)

@@ -10,6 +10,8 @@ export CUDA_HOME=/usr/local/cuda-12.6
 export CUDACXX="$CUDA_HOME/bin/nvcc"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export WEAVEINFER_V100_NCCL_CHECK=1
+python3 -B tools/vast_image/export_env.py verify-nccl
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3}"
 export USE_TORCH=0
 "$CUDACXX" --version

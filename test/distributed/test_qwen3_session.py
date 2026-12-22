@@ -46,6 +46,10 @@ def fixture():
     atexit.register(close_peer)
     workers = [dict(rank=i, device=device, pid=pid)
                for i, (device, pid) in enumerate(zip(devices, [os.getpid()] + [p.pid for p in peers]))]
+    if mode in ("nccl_mixed", "nccl_old", "nccl_current"):
+        for w in workers:
+            previous = mode == "nccl_old" or (mode == "nccl_mixed" and w["rank"] == 1)
+            w.update(gpu="Tesla V100-SXM2-32GB", nccl_version=22803 if previous else 22907)
     cache = [EMPTY.copy() for _ in devices]
     graph_enabled = args.get("--cuda-graph") == "1"
     graph = dict(enabled=graph_enabled, active=False, captures=0, replays=0, warmups=0, eager_decodes=0, workspace_bytes=0)
@@ -347,6 +351,30 @@ class SessionTests(unittest.TestCase):
     def session(self, mode="normal", timeout=5):
         return Qwen3ProcessSession(self.binary, self.binary, self.root / mode, "0,1",
                                    self.root / (mode + "-logs"), timeout=timeout)
+
+    def test_v100_wrong_runtime_reaps_all_workers(self):
+        session = self.session("nccl_mixed")
+        session.environment = dict(os.environ, WEAVEINFER_V100_NCCL_CHECK="1")
+        with mock.patch("weaveinfer.v100_nccl.verify_process", side_effect=["libnccl.so.2", RuntimeError("wrong NCCL")]) as check:
+            with self.assertRaisesRegex(RuntimeError, "wrong NCCL"):
+                session.start().wait_ready()
+        self.assertEqual([call.args[1] for call in check.call_args_list], [22907, 22803])
+        self.assertTrue(session.process_group_reaped)
+        self.assertEqual(session.state, "failed")
+
+    def test_unmanaged_v100_warns_on_22803(self):
+        with self.assertWarnsRegex(RuntimeWarning, "2.28.3"):
+            with Qwen3ProcessSession(self.binary, self.binary, self.root / "nccl_old", "0", self.root / "old",
+                                     environment=dict(os.environ, WEAVEINFER_V100_NCCL_CHECK="0")) as session:
+                self.assertEqual(session.state, "ready")
+
+    def test_v100_verified_library_saved_at_startup(self):
+        session = self.session("nccl_current")
+        paths = ["/opt/nccl/libnccl.so.2"] * 2
+        with mock.patch.dict(os.environ, WEAVEINFER_V100_NCCL_CHECK="1"), \
+                mock.patch("weaveinfer.v100_nccl.verify_process", side_effect=paths):
+            with session:
+                self.assertEqual(json.loads((session.output / "ready.json").read_text())["nccl_libraries"], paths)
 
     def test_reuse_and_rejection_preserve_same_workers(self):
         with self.session() as session:

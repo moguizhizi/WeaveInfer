@@ -104,7 +104,7 @@ def config_case(args, row, spec):
     row["expected"] = dict({**DEFAULT, **config}, enabled=enabled, capacity=capacity)
 
 
-def build(args, meta, use_arc, source_name="hicache_edges.cpp"):
+def build(args, meta, use_arc, source_name="hicache_edges.cpp", *, trace_transfer=False):
     """/** 从已有页测试目标读取编译、链接参数。仅 ARC 专用程序替换带观测计数的目录对象。 */"""
     out = args.output
     flags = args.build/"CMakeFiles/weaveinfer_hicache_pages_check.dir"
@@ -125,6 +125,15 @@ def build(args, meta, use_arc, source_name="hicache_edges.cpp"):
         require(len(matches) == 1, f"链接目标不唯一 {tail}")
         run([link[0], *opts, "-c", str(source), "-o", str(obj)])
         link[matches[0]] = str(obj)
+
+    if trace_transfer:
+        obj = args.build/"CMakeFiles/weaveinfer.dir/src/hicache_store.cpp.o"
+        refs = subprocess.check_output(["nm", "-u", obj], text=True)
+        names = {line.split()[-1] for line in refs.splitlines() if "hicache8TransferE" in line}
+        require(len(names) == 1, "搬运观测点不唯一")
+        symbol = names.pop()
+        opts.append(f'-DTRANSFER_SYMBOL="{symbol}"')
+        link.insert(1, "-Wl,--wrap="+symbol)
 
     print("编译独立页检查程序", flush=True)
     swap("/test/distributed/hicache_pages_check.cpp.o", Path(__file__).with_name(source_name).resolve())

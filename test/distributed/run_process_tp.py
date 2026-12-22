@@ -68,11 +68,12 @@ def capture(command, timeout=10):
 
 def save_report(output, rows, metadata):
     expected = metadata.get("expected_case_count")
-    complete = metadata.get("execution_complete", True) and (expected is None or len(rows) == expected)
+    completed = sum(row["status"] != "SKIP" for row in rows)
+    complete = metadata.get("execution_complete", True) and (expected is None or completed == len(rows) == expected)
     status = "PASS" if complete and rows and all(row["status"] == "PASS" for row in rows) else "FAIL"
     summary = {"status": status, "metadata": metadata, "cases": rows}
     if expected is not None:
-        summary.update(complete=complete, completed_case_count=len(rows), expected_case_count=expected)
+        summary.update(complete=complete, completed_case_count=completed, expected_case_count=expected)
     (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     fields = ["case", "backend", "status", "max_abs_error", "mean_abs_error", "failed_elements", "reason"]
     for key in ('model', 'dtype', 'attention_dp', 'ep', 'cuda_graph', 'cache_state', 'legacy_backend',
@@ -111,7 +112,7 @@ def save_report(output, rows, metadata):
     title = metadata.get("report_title", "Process TP infrastructure")
     description = metadata.get("report_description", "无数值输出的生命周期检查，误差字段为 n/a。所有原始结果见 summary.json。")
     if expected is not None:
-        description += f" 已完成 {len(rows)}/{expected} 个用例。"
+        description += f" 已完成 {completed}/{expected} 个用例。"
     scope = ("功能与性能结果；性能比较仅适用于报告所列相同输入、计时边界和缓存配置。" if
              any('median_ms' in row for row in rows) else
              "功能检查；通过范围仅限本报告实际执行的配置与用例，不代表性能结果。")

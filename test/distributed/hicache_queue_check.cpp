@@ -226,6 +226,116 @@ void Directory(const std::string &name, Trace &t) {
     } else throw std::invalid_argument(name);
 }
 
+/** 经实际目录观察第四个紧急批次失败前后的顺序。每个首字节是一项唯一的提交标记。 */
+void Interrupt(const std::string &name, Trace &t) {
+    const bool done = name == "done";
+    const bool submit = name == "submit";
+    const bool stale = name == "stale";
+    const bool invalid = name == "empty";
+    Check(done || submit || stale || invalid, "unknown interruption");
+    t.hold = true;
+    std::vector<uint8_t> src{0,1,2,3,4,5,6,7,8};
+    auto cache = Make(t, 64);
+    auto req = cache->Begin();
+    auto save = [&](int i, size_t bytes = 1) {
+        return cache->Save(Id(i), {{&src.at(i),bytes,-1}}, req);
+    };
+    auto old = save(8);
+    cache->Clear();
+    auto ordinary = save(0);
+    for (int i = 1; i <= 3; ++i) save(i)->Retire();
+    Check(t.order == std::vector<int>({1,2,3}), "unexpected initial order");
+    t.failSubmit = submit;
+    t.failDone = done;
+    bool caught = false;
+    try {
+        if (stale) old->Retire();
+        else save(4, invalid ? 0 : 1)->Retire();
+    } catch (const std::runtime_error &e) {
+        if (!submit || std::string(e.what()) != "injected submit") throw;
+        caught = true;
+    }
+    auto counters = cache->Stats();
+    Check(caught == submit && counters["urgent_batches"] == (done ? 4u : 3u) &&
+          counters["offload_failures"] == unsigned(done || submit), "wrong failure accounting");
+    Check(!cache->Lookup(Id(4)).slot && counters["used_bytes"] == 3, "failed object retained");
+    save(5)->Retire();
+    save(6)->Retire();
+    cache->Drain();
+    std::vector<int> expected{1,2,3};
+    if (submit || done) expected.push_back(4);
+    if (done) expected.insert(expected.end(), {0,5,6});
+    else expected.insert(expected.end(), {5,0,6});
+    Check(t.order == expected, "fairness advanced on discard or failed submission");
+
+    auto retry = save(4);
+    retry->Retire();
+    ordinary->Retire();
+    cache->Drain();
+    expected.push_back(4);
+    Check(t.order == expected, "unexpected duplicate after retry");
+    for (int i = 0; i <= 6; ++i) {
+        auto hit = cache->Lookup(Id(i));
+        Check(hit.slot && *hit.slot->Data(0) == i, "bad retry payload");
+    }
+    cache->Clear();
+    Check(!cache->Stats()["used_bytes"], "retry leaked a slot");
+}
+
+/** 保留另一请求的完成引用，检查队列满载出错后未入队对象可以独立重新登记。 */
+void Saturated(const std::string &name, Trace &t) {
+    const bool failure = name == "saturated_submit";
+    const bool retained = name == "saturated_release";
+    Check(failure || retained || name == "saturated_promote", "unknown saturated case");
+    t.hold = true;
+    std::vector<uint8_t> src(129);
+    std::iota(src.begin(), src.end(), 0);
+    auto cache = Make(t, 256);
+    auto request = cache->Begin();
+    auto owner = cache->Begin();
+    auto save = [&](int i) { return cache->Save(Id(i), {{&src.at(i),1,-1}}, request); };
+    auto anchor = cache->Save(Id(128), {{&src[128],1,-1}}, owner);
+    anchor->Retire();
+    auto keep = cache->Lookup(Id(128));
+    Check(bool(keep.slot), "missing independent reference");
+    std::vector<std::shared_ptr<Fence>> pending;
+    for (int i = 0; i < 127; ++i) pending.push_back(save(i));
+    Check(t.order.size() == 1 && cache->Stats()["used_bytes"] == 1, "premature submit");
+    if (failure) {
+        t.failSubmit = 1;
+        bool failed = false;
+        try { save(127); }
+        catch (const std::runtime_error &e) { failed = std::string(e.what()) == "injected submit"; }
+        Check(failed && cache->Stats()["used_bytes"] == 1, "failed queue admission retained slots");
+        Check(!cache->Lookup(Id(127)).slot && !cache->Lookup(Id(0)).slot, "failed registration visible");
+        for (int i = 0; i < 32; ++i) pending[i] = save(i);
+    } else if (!retained) {
+        pending[65]->Retire();
+        Check(t.order == std::vector<int>({128,65}), "promotion dispatched unrelated objects");
+    }
+    pending.push_back(save(127));
+    if (retained) {
+        Check(!cache->Lookup(Id(0)).slot, "in-flight task visible");
+        request.reset();
+        Check(!cache->Lookup(Id(0)).slot, "request release published pending data");
+        pending[0]->Retire();
+        Check(t.waited.back() == 1 && t.order.size() == 33, "page released before its event");
+    }
+    cache->Drain();
+    for (auto &f : pending) f->Retire();
+    for (int i = 0; i <= 128; ++i) {
+        auto hit = cache->Lookup(Id(i));
+        Check(hit.slot && *hit.slot->Data(0) == i, "lost object or wrong content");
+        Check(std::count(t.order.begin(), t.order.end(), i) == 1 + int(failure && i < 32), "duplicate");
+    }
+    Check(keep.serial == cache->Lookup(Id(128)).serial && cache->Stats()["offload_objects"] == 129,
+          "independent reference replaced");
+    cache->Clear();
+    Check(*keep.slot->Data(0) == 128 && cache->Stats()["used_bytes"] == 1, "released live reference");
+    keep = {};
+    Check(!cache->Stats()["used_bytes"], "retained budget after last reference");
+}
+
 void Dispatch(const std::string &name, Trace &t) {
     const bool full = name == "queue_full";
     const bool fair = name == "promotion";
@@ -345,6 +455,8 @@ int main(int argc, char **argv) {
         if (group == "evict") Eviction(argv[2], trace);
         else if (group == "directory") Directory(argv[2], trace);
         else if (group == "dispatch") Dispatch(argv[2], trace);
+        else if (group == "interrupt") Interrupt(argv[2], trace);
+        else if (group == "saturated") Saturated(argv[2], trace);
         else if (group == "read") Reads(argv[2], trace);
         else throw std::invalid_argument(group);
     } catch (const std::exception &e) {

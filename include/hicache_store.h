@@ -126,8 +126,15 @@ public:
     Hit Lookup(const Key &key);
     /** 仅为仍然驻留的快照保留恢复所需的模型元数据。 */
     void Attach(const Key &key, std::shared_ptr<void> layout);
-    /** 提交同层回载。失败区段可独立重试一次，成功后再允许本层参与计算。 */
-    Completion Load(std::vector<Copy> copies, bool shareReadOnly = false);
+    /**
+     * 按物理批次提交同层回载，已提交区段仍沿用原完成检查和局部重试。
+     * @param copies 由调用方保护的主机和设备区段。
+     * @param shareReadOnly 只读目标可复用完全相同的在途任务。
+     * @param cancelled 可选同步探针，仅在本次调用期间检查，不交给共享任务持有。
+     * @return 完成回调。提交中取消时排空本分量已提交批次并返回空回调，传输失败仍抛异常。
+     */
+    Completion Load(std::vector<Copy> copies, bool shareReadOnly = false,
+                    const std::function<bool()> &cancelled = {});
     void Used(const Hit &hit, const std::shared_ptr<Request> &request);
     /** 取得当前目录版本。清空后不得发布旧目录中已经发起的回载。 */
     uint64_t Generation();
@@ -164,8 +171,18 @@ public:
     int Plan(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Request> &request,
              const std::vector<PagedCacheManager*> &layers, const std::vector<int> &tokens,
              uint32_t position, int maximum, size_t concurrentTokens = 0);
-    /** 在所有 Rank 选定共同位置之后预留物理页并提交回载。 */
-    void Start(int length, const std::vector<Data*> &prepared = {}, size_t reserve = 0);
+    /**
+     * 在 Rank 选定共同位置后预留物理页并按层提交。
+     * @param length 完整页对齐的目标 Token 数，包含 GPU 命中部分。
+     * @param prepared PD 预留目标，普通生成留空。
+     * @param reserve 额外保留的空闲页数。
+     * @param cancelled 可选的本请求取消探针，不影响其他请求的依赖。
+     * @return false 表示已停止提交，调用方须协商整组取消并排空，禁止绑定或发布。
+     */
+    bool Start(int length, const std::vector<Data*> &prepared = {}, size_t reserve = 0,
+               const std::function<bool()> &cancelled = {});
+    /** 放弃绑定前的回载，等待已提交的分量并传播搬运错误，保持引用直到排空结束。 */
+    void Cancel();
     /** 将尚未登记到公共索引的目标绑定给当前请求。 */
     void Bind(const std::vector<Data*> &layers);
     /** 计算只等待当前层的 K/V。 */

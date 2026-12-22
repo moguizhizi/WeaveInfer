@@ -96,7 +96,9 @@ class Qwen3ProcessSession:
             if remaining <= 0:
                 raise TimeoutError("session response deadline exceeded")
             self._send_cancel()
-            if not select.select([self._socket], [], [], min(0.05, remaining))[0]:
+            # 有外部取消事件时及时转发，避免一次 50 ms 等待跨过整个回载阶段。
+            interval = 0.001 if self._cancel_event is not None and not self._cancel_sent else 0.05
+            if not select.select([self._socket], [], [], min(interval, remaining))[0]:
                 continue
             self._socket.settimeout(remaining)
             chunk = self._socket.recv(min(65536, size - len(chunks)))

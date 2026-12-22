@@ -585,7 +585,7 @@ void Cache::Used(const Hit &hit, const std::shared_ptr<Request> &request) {
     }
 }
 
-Completion Cache::Load(std::vector<Copy> copies, bool shareReadOnly) {
+Completion Cache::Load(std::vector<Copy> copies, bool shareReadOnly, const std::function<bool()> &cancelled) {
     if (copies.empty()) throw std::invalid_argument("empty HiCache reload");
     std::vector<Completion> batches;
     size_t begin = 0;
@@ -600,6 +600,10 @@ Completion Cache::Load(std::vector<Copy> copies, bool shareReadOnly) {
             total += copy.bytes;
             ++i;
         } while (i < copies.size() && i - begin < maxBatchItems);
+        if (cancelled && cancelled()) {
+            for (auto &batch : batches) batch(true);
+            return {};
+        }
         if (!begin && i == copies.size()) return QueueRead(std::move(copies), shareReadOnly);
         batches.push_back(QueueRead(std::vector<Copy>(copies.begin() + begin, copies.begin() + i), shareReadOnly));
     }

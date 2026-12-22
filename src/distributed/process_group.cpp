@@ -116,11 +116,12 @@ void Transfer(int fd, uint8_t *bytes, size_t size, bool sending, Deadline deadli
     pollfd item{fd, static_cast<short>(sending ? POLLOUT : POLLIN), 0};
     std::vector<pollfd> items;
     if (context) {
-        items.reserve(context->workers.size() + 1);
+        items.reserve(context->workers.size() + 2);
         items.push_back(item);
         for (const auto &worker : context->workers) {
             items.push_back({worker.pidfd, POLLIN, 0});
         }
+        if (context->cancelFd >= 0) items.push_back({context->cancelFd, POLLIN, 0});
     }
 
     size_t done = 0;
@@ -153,6 +154,12 @@ void Transfer(int fd, uint8_t *bytes, size_t size, bool sending, Deadline deadli
                         ThrowWorkerExited(worker, *context);
                     }
                 }
+            }
+            if (context->cancelFd >= 0 && items.back().revents) {
+                if (items.back().revents & (POLLERR | POLLHUP | POLLNVAL))
+                    throw std::runtime_error("process TP cancellation channel failed");
+                context->onCancel();
+                items.back().fd = context->cancelFd;
             }
         }
 
@@ -433,10 +440,14 @@ struct ProcessGroup::Impl {
      * @param reply 预期响应类型。
      * @param payload 不含进程指针的序列化数据。
      * @param deadline 整组操作的截止时间。
+     * @param cancelFd 可取消 Begin 借用的数据报描述符，其他命令为 -1。
+     * @param cancelled 由会话过滤过期 ID，命中本请求才转发给全组。
+     * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
-                                  Deadline deadline) {
+                                  Deadline deadline, int cancelFd = -1,
+                                  const std::function<bool()> &cancelled = {}, bool *forwarded = nullptr) {
         ++sequence;
         auto context = WatchWorkers();
         // Shutdown 的 Bye 后退出是预期行为，由 Stop 验证回复并回收。
@@ -450,11 +461,31 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("rank " + std::to_string(child.info.rank) + ": " + e.what());
             }
         }
+        // 必须先发完所有 Begin，再允许同序号的取消帧进入各 Rank 控制连接。
+        if (kind == Kind::BeginCancellable) {
+            if (!forwarded || cancelFd < 0 || !cancelled)
+                throw std::logic_error("missing process TP cancellation context");
+            context.cancelFd = cancelFd;
+            context.onCancel = [&]() {
+                if (!cancelled()) return;
+                context.cancelFd = -1;
+                *forwarded = true;
+                for (const auto &child : children)
+                    Send(child.fd, {Kind::CancelReload, session, sequence, {}}, deadline, &context);
+            };
+        }
         std::vector<Message> results;
         for (auto &child : children) {
             try {
                 auto message = Receive(child.fd, deadline, watch);
-                Validate(message, reply, session, sequence);
+                if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
+                    Validate(message, Kind::ReloadCancelled, session, sequence);
+                    if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
+                } else {
+                    Validate(message, reply, session, sequence);
+                }
+                if (!results.empty() && message.kind != results.front().kind)
+                    throw std::runtime_error("inconsistent process TP replies");
                 results.push_back(std::move(message));
             } catch (const WorkerExited &) {
                 throw;
@@ -469,14 +500,20 @@ struct ProcessGroup::Impl {
     }
 
     /** 串行执行 Prefill/Begin/Decode，复用分片连续性和有限值验证；错误终止整组。 */
-    std::vector<float> Logits(Kind kind, const std::vector<uint8_t> &payload, int timeoutMs) {
+    std::vector<float> Logits(Kind kind, const std::vector<uint8_t> &payload, int timeoutMs,
+                              int cancelFd = -1, const std::function<bool()> &cancelled = {}) {
         std::lock_guard<std::mutex> lock(mutex);
         if (state != ProcessGroupState::Ready || options.controlOnly) {
             throw std::runtime_error("Qwen3 prefill requires a ready CUDA process TP group");
         }
         try {
+            bool forwarded = false;
+            if (kind == Kind::BeginQwen3Request && options.prefixCache && !moeModel &&
+                cancelFd >= 0 && cancelled) kind = Kind::BeginCancellable;
             auto replies = Exchange(kind, Kind::PrefillLogits, payload,
-                                    Clock::now() + std::chrono::milliseconds(timeoutMs));
+                                    Clock::now() + std::chrono::milliseconds(timeoutMs),
+                                    cancelFd, cancelled, &forwarded);
+            if (!replies.empty() && replies.front().kind == Kind::ReloadCancelled) return {};
             std::vector<float> logits;
             uint64_t vocabulary = 0;
             for (const auto &reply : replies) {
@@ -504,6 +541,8 @@ struct ProcessGroup::Impl {
             if (!vocabulary || logits.size() != vocabulary) {
                 throw std::runtime_error("incomplete Qwen3 prefill vocabulary");
             }
+            // 取消可能晚于全组提交决议。完整校验普通回复后仍须阻止采样。
+            if (forwarded) return {};
             return logits;
         } catch (const std::exception &failure) {
             Fail(failure.what());
@@ -1287,7 +1326,8 @@ std::vector<float> ProcessGroup::PrefillQwen3(const std::vector<uint32_t> &token
 }
 
 std::vector<float> ProcessGroup::BeginQwen3Request(const std::vector<uint32_t> &tokenIds,
-                                                 uint32_t capacity, uint32_t positionBegin, int timeoutMs) {
+                                                 uint32_t capacity, uint32_t positionBegin, int timeoutMs,
+                                                 int cancelFd, const std::function<bool()> &cancelled) {
     if (tokenIds.empty() || tokenIds.size() > kQwen3MaxPromptTokens || !capacity || capacity > kQwen3MaxContextTokens ||
         tokenIds.size() > capacity || positionBegin > 1048576 ||
         capacity - 1 > 1048576 - positionBegin || timeoutMs <= 0) {
@@ -1300,7 +1340,7 @@ std::vector<float> ProcessGroup::BeginQwen3Request(const std::vector<uint32_t> &
     for (auto id : tokenIds) {
         Put32(payload, id);
     }
-    return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs);
+    return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
 }
 
 std::vector<float> ProcessGroup::DecodeQwen3(uint32_t tokenId, int timeoutMs) {

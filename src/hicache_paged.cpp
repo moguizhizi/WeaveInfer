@@ -117,6 +117,7 @@ struct Reload::State {
     std::vector<Completion> done; // 按层分量索引，成功后置空。
     bool prepared = false; // PD 目标已被外部引用，不能换页。
     bool published = false; // 防止重复登记。
+    bool cancelled = false; // 终止提交或组内放弃后置位，后续只允许等待和释放。
 
     ~State() {
         for (auto &event : done) {
@@ -191,12 +192,13 @@ int Reload::Plan(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Requ
     return int(s.base * s.page + chosen);
 }
 
-void Reload::Start(int length, const std::vector<Data*> &prepared, size_t reserve) {
+bool Reload::Start(int length, const std::vector<Data*> &prepared, size_t reserve,
+                   const std::function<bool()> &cancelled) {
     auto &s = *state;
-    if (length < 0 || !s.page || length % s.page || !s.held.empty())
+    if (s.cancelled || length < 0 || !s.page || length % s.page || !s.held.empty())
         throw std::invalid_argument("invalid HiCache reload boundary");
     s.count = length / s.page;
-    if (s.count <= s.base) return;
+    if (s.count <= s.base) return true;
     if (s.generation != s.cache->Generation()) throw std::length_error("HiCache cache cleared before admission");
     if (s.count > s.base + s.hits.size()) throw std::runtime_error("HiCache prefix lost before reload");
     s.prepared = !prepared.empty();
@@ -240,13 +242,26 @@ void Reload::Start(int length, const std::vector<Data*> &prepared, size_t reserv
             auto part = Page(*s.layers[i], s.pages[i][p]);
             copies.push_back({part.address, s.hits[p-s.base].slot->Data(i), part.bytes, part.gpu});
         }
-        if (!copies.empty()) s.done[i] = s.cache->Load(std::move(copies), !s.prepared);
+        if (copies.empty()) continue;
+        s.done[i] = s.cache->Load(std::move(copies), !s.prepared, cancelled);
+        if (!s.done[i]) {
+            s.cancelled = true;
+            return false;
+        }
     }
+    return true;
+}
+
+void Reload::Cancel() {
+    auto &s = *state;
+    if (s.published) throw std::logic_error("HiCache cannot cancel a published reload");
+    s.cancelled = true;
+    for (size_t i = 0; i < s.done.size(); ++i) Wait(i);
 }
 
 void Reload::Bind(const std::vector<Data*> &layers) {
     auto &s = *state;
-    if (s.prepared || layers.size() != s.layers.size() || s.count <= s.base)
+    if (s.cancelled || s.prepared || layers.size() != s.layers.size() || s.count <= s.base)
         throw std::runtime_error("invalid HiCache bind");
     for (size_t i = 0; i < layers.size(); ++i)
         RestorePagedCachePages(*layers[i], *s.layers[i], s.pages[i], int(s.count));
@@ -264,6 +279,7 @@ void Reload::Wait(size_t component) {
 
 void Reload::Publish() {
     auto &s = *state;
+    if (s.cancelled) throw std::logic_error("HiCache cannot publish a cancelled reload");
     if (s.published || s.count <= s.base) return;
     for (size_t i = 0; i < s.done.size(); ++i) Wait(i);
     if (s.generation != s.cache->Generation()) throw std::length_error("HiCache cache cleared during reload");

@@ -128,11 +128,12 @@ Json::array EmptyCache(ProcessGroup &group) {
  * @param report 写入实际输出和缓存状态，失败时保留已完成步骤。
  * @param cancelled 可选取消探针，沿用正式生成接口的同步边界和 KV 清理。
  * @param onToken 可选同步 Token 通知，仅发送已采样的 ID；异常沿用 KV 清理路径。
+ * @param cancelFd 独立的请求取消通道，-1 表示只在生成边界检查。
  * @return 正常返回表示生成及 KV 释放成功；非法输入或执行失败抛异常。
  */
 void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object &report,
               const std::function<bool()> &cancelled = {},
-              const std::function<void(uint32_t)> &onToken = {}) {
+              const std::function<void(uint32_t)> &onToken = {}, int cancelFd = -1) {
     if (!request.is_object()) throw std::runtime_error("generation request must be object");
     const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids", "trace_top5"};
     for (const auto &item : request.object_items()) {
@@ -169,7 +170,7 @@ void Generate(ProcessGroup &group, const Json &request, bool trace, Json::object
             }
             steps.push_back(std::move(step));
             if (onToken) onToken(token);
-        }, cancelled);
+        }, cancelled, cancelFd);
         Json::array ids;
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
@@ -271,8 +272,8 @@ public:
  * 旧请求的迟到取消直接丢弃，不能取消下一请求；消息格式错误使整组失败。
  */
 class SessionCancellation {
-    int fd = -1;
-    bool valid = true;
+    int fd = -1; // 协调器独占，等待 worker 回复时只借给本次控制事务。
+    bool valid = true; // 协议损坏后置为 false，禁止后续请求复用该会话。
 public:
     /** 接管父进程传入的 datagram socket，禁止 worker 继承。 */
     explicit SessionCancellation(const std::string &value) {
@@ -288,6 +289,9 @@ public:
         fd = candidate;
     }
     ~SessionCancellation() { if (fd >= 0) close(fd); }
+
+    /** 仅供同线程等待可读事件，数据报仍统一由 Requested 校验并消费。 */
+    int Descriptor() const { return fd; }
 
     /** 协议损坏后不可继续复用会话。 */
     bool Valid() const { return valid; }
@@ -513,7 +517,7 @@ void Serve(ProcessGroup &group, SessionSocket &socket, bool trace, Json::object 
                     socket.Write(Json::object{{"event", "token"}, {"id", static_cast<long long>(id)},
                         {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}});
                 }
-            });
+            }, cancellation ? cancellation->Descriptor() : -1);
             result["status"] = "PASS";
             result["reusable"] = true;
         } catch (const std::exception &error) {

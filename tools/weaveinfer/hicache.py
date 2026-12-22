@@ -188,4 +188,5 @@ def is_logical_counter(key):
      * @param key worker 输出的原始计数器名称。
      * @return 普通 TP 汇总时应只取 Rank 0 的指标返回 True。
      */"""
-    return key.endswith("_tokens") or key.startswith("decisions_") or key in ("calibrated_choices", "fallback_choices")
+    return (key.endswith("_tokens") or key.startswith("decisions_") or
+            key in ("calibrated_choices", "fallback_choices", "cancelled_reloads"))

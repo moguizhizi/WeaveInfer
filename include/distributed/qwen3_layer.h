@@ -85,10 +85,11 @@ public:
      * @param tokenIds 1..2048 个合法 ID。
      * @param capacity 1..2048，覆盖 Prompt 和后续 token；同时受页池可用容量限制。
      * @param positionBegin 起点，容量末位置不得超过 1048576。
+     * @param cancelled 可选的同步探针，提交期间取消须在 TP 组内达成一致后抛出 Qwen3GenerationCancelled。
      * @return 本 rank 末 token 的 FP32 词表分片。
      */
     std::vector<float> BeginRequest(const std::vector<uint32_t> &tokenIds,
-        uint32_t capacity, uint32_t positionBegin);
+        uint32_t capacity, uint32_t positionBegin, const std::function<bool()> &cancelled = {});
 
     /** @param tokenId 追加的单个 ID；必须已有请求且尚有容量。@return 本 rank FP32 logits；失败终止 worker。 */
     std::vector<float> Decode(uint32_t tokenId);

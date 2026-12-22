@@ -1,9 +1,11 @@
 #include "distributed/qwen3_limits.h"
+#include "distributed/qwen3_generation.h"
 #include "distributed/batch_invariant.h"
 #include "distributed/process_protocol.h"
 #include "distributed/pd_protocol.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -410,9 +412,11 @@ struct DeviceRuntime {
      * 解码无状态 Prefill、请求初始化或单 token Decode，统一打包词表分片。
      * @param payload 前两项为 position/token、timeout；Begin 另有 capacity，之后为 Prompt ID。
      * @param kind PrefillQwen3、BeginQwen3Request 或 DecodeQwen3。
+     * @param cancelled 仅可取消的 Begin 提供，借用本次控制事务的收帧回调。
      * @return 三个 uint64（词表起点、长度、总长）及 FP32 logits；失败由 worker 终止整组。
      */
-    std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind) {
+    std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind,
+                                 const std::function<bool()> &cancelled = {}) {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
         const bool valid = decode ? payload.size() == 8 :
@@ -432,7 +436,7 @@ struct DeviceRuntime {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         auto logits = decode ? layerExecutor->Decode(Get32(payload, 0)) :
-            begin ? layerExecutor->BeginRequest(ids, Get32(payload, 8), Get32(payload, 0)) :
+            begin ? layerExecutor->BeginRequest(ids, Get32(payload, 8), Get32(payload, 0), cancelled) :
                     layerExecutor->Prefill(ids, Get32(payload, 0));
         std::vector<uint8_t> result;
         Put64(result, weights->Plan().vocabBegin);
@@ -694,9 +698,19 @@ int main(int argc, char **argv) {
 
         bool initialized = false;
         bool idCreated = false;
+        // 同一 Begin 最多追加一帧，仅在下一条普通命令前接受相同序号的迟到取消。
+        bool acceptCancel = false;
         while (true) {
             phase = "receive";
             auto message = Receive(kWorkerFd, Deadline::max());
+            if (acceptCancel && message.kind == Kind::CancelReload) {
+                Validate(message, Kind::CancelReload, session, sequence);
+                if (!message.payload.empty()) throw std::runtime_error("invalid late cancellation payload");
+                acceptCancel = false;
+                continue;
+            }
+            acceptCancel = message.kind == Kind::BeginCancellable;
+            if (acceptCancel) message.kind = Kind::BeginQwen3Request;
             if (message.session != session || message.sequence <= sequence) {
                 throw std::runtime_error("worker session/sequence mismatch");
             }
@@ -760,13 +774,36 @@ int main(int argc, char **argv) {
                     break;
                 case Kind::BeginQwen3Request:
                 case Kind::DecodeQwen3:
-                case Kind::PrefillQwen3:
+                case Kind::PrefillQwen3: {
                     if (!initialized) {
                         throw std::runtime_error("PrefillQwen3 before Initialize");
                     }
-                    payload = runtime.Prefill(message.payload, message.kind);
-                    response = Kind::PrefillLogits;
+                    std::function<bool()> cancelled;
+                    if (acceptCancel) {
+                        const auto deadline = Clock::now() + std::chrono::milliseconds(Get32(message.payload, 4));
+                        cancelled = [&, deadline]() {
+                            if (!acceptCancel) return true;
+                            pollfd item{kWorkerFd, POLLIN, 0};
+                            int ready;
+                            do { ready = poll(&item, 1, 0); } while (ready < 0 && errno == EINTR);
+                            if (ready < 0) throw std::runtime_error("reload cancellation poll failed");
+                            if (!ready) return false;
+                            auto notice = Receive(kWorkerFd, deadline);
+                            Validate(notice, Kind::CancelReload, session, sequence);
+                            if (!notice.payload.empty()) throw std::runtime_error("invalid cancellation payload");
+                            acceptCancel = false;
+                            return true;
+                        };
+                    }
+                    try {
+                        payload = runtime.Prefill(message.payload, message.kind, cancelled);
+                        response = Kind::PrefillLogits;
+                    } catch (const weaveinfer::distributed::Qwen3GenerationCancelled &) {
+                        if (!cancelled) throw;
+                        response = Kind::ReloadCancelled;
+                    }
                     break;
+                }
                 case Kind::ForwardLayer:
                     if (!initialized) {
                         throw std::runtime_error("ForwardLayer before Initialize");

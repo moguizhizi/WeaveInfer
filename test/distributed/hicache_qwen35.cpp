@@ -73,7 +73,8 @@ Json Candidates(const std::vector<float> &scores, int token) {
 }
 
 /** 以相同的输入和贪心参数运行，每步获取真实 logits，结束后才读取 CPU 副本及快照位置。 */
-std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, int length, const std::string &path) {
+std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, int length, const std::string &path,
+                          bool statistics = false) {
     GenerationConfig cfg;
     cfg.output_token_limit = length;
     cfg.output_logits = true;
@@ -83,6 +84,7 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     Check(id >= 0, "request rejected");
     std::vector<int> generated;
     Json::array steps;
+    int cached = -1, missed = -1, emitted = 0;
     while (true) {
         std::vector<float> scores;
         int token = model.FetchResponseLogits(id, scores);
@@ -91,6 +93,10 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
             break;
         }
         Check(int(generated.size()) < length, "too many tokens");
+        if (statistics && generated.empty()) {
+            Check(model.GetResponseStatistics(id, cached, missed, emitted), "missing response statistics");
+            Check(cached + missed == int(input.size()), "invalid response statistics");
+        }
         steps.emplace_back(Json::object{{"token_id",token}, {"top5", Candidates(scores, token)}});
         generated.push_back(token);
     }
@@ -116,7 +122,8 @@ std::vector<int> Generate(Qwen3_5Model &model, const std::vector<int> &input, in
     out.open(path);
     out << Json(Json::object{{"input",input}, {"token_ids",generated}, {"steps", steps},
                              {"status","PASS"}, {"finish_reason","length"}, {"page_len", GetPageLen()},
-                             {"positions",positions}, {"host_positions",host}, {"counters",counters}}).dump();
+                             {"positions",positions}, {"host_positions",host}, {"counters",counters},
+                             {"cached",cached}, {"missed",missed}}).dump();
     out.close();
     std::cout << "生成 " << input.size() << "+" << length << " 快照 " << Json(positions).dump()
               << " CPU " << Json(host).dump() << std::endl;
@@ -218,10 +225,48 @@ void VerifyStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
     Check(!failures, "changed state bytes");
 }
 #endif
+
+/** 导出独立请求保留在 GPU 上的线性状态，按层、卷积历史、递归状态顺序拼接，另存布局。 */
+void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std::string &output) {
+    ResponseContext ctx;
+    ctx.Init(model.block_cnt, DataType::FLOAT16, DataType::FLOAT16);
+    ctx.currentTokens = ctx.allTokens = tokens;
+    // 不持有 CPU 恢复请求，避免 CPU 副本掩盖 GPU 记录缺失。
+    for (int end = 256; end < int(tokens.size()); end += 256) {
+        Check(model.RestorePagedPrefixCacheExtra(&ctx, end), "GPU state missing");
+        std::string file = output+"/state_"+std::to_string(end);
+        std::ofstream raw, metadata;
+        raw.exceptions(std::ios::failbit | std::ios::badbit);
+        metadata.exceptions(std::ios::failbit | std::ios::badbit);
+        raw.open(file+".bin", std::ios::binary);
+        Json::array parts;
+        for (int layer = 0; layer < model.block_cnt; ++layer) {
+            auto &kv = ctx.pastKeyValues[layer];
+            if (!kv.first.isLinearAttention && !kv.second.isLinearAttention) continue;
+            for (int i = 0; i < 2; ++i) {
+                auto &data = i ? kv.second : kv.first;
+                Check(data.isLinearAttention && data.dataDevice == DataDevice::CUDA &&
+                      data.cudaData && data.GetBytes(), "invalid linear tensor");
+                std::vector<char> bytes(data.GetBytes());
+                Check(cudaMemcpy(bytes.data(), data.cudaData, bytes.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "failed to read linear tensor");
+                raw.write(bytes.data(), bytes.size());
+                parts.emplace_back(Json::object{{"layer",layer}, {"part",i}, {"dtype",int(data.dataType)},
+                    {"dims",data.dims}, {"transposed",data.isLinearAttentionTransposed}, {"bytes",int(bytes.size())}});
+            }
+        }
+        Check(parts.size() == 48, "invalid linear layer count");
+        raw.close();
+        metadata.open(file+".json");
+        metadata << Json(parts).dump();
+        metadata.close();
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 4 && argc != 6) return 2;
+    const bool boundary = argc == 8 && std::string(argv[4]) == "boundary";
+    if (argc != 4 && argc != 6 && !boundary) return 2;
     try {
         const std::string mode = argv[1], output = argv[3];
         const bool enabled = mode != "reference";
@@ -241,7 +286,7 @@ int main(int argc, char **argv) {
         model->SetDataType(DataType::FLOAT16);
         model->SetKVCacheDataType(DataType::FLOAT16);
         model->maxBatch = 1;
-        model->chunkedPrefillSize = 256;
+        model->chunkedPrefillSize = boundary ? std::stoi(argv[6]) : 256;
         model->eos_token_id = -1;
         model->eos_token_ids.clear();
         hicache::Config config;
@@ -260,14 +305,24 @@ int main(int argc, char **argv) {
         std::vector<int> a(600), b(897);
         std::iota(a.begin(), a.end(), 1010);
         std::iota(b.begin(), b.end(), 2010);
-        auto first = Generate(*q, a, 201, output+"/first.json");
-        if (argc == 6 && enabled) {
+        if (boundary) {
+            int stop = std::stoi(argv[5]);
+            Check(stop >= 255 && stop <= 800, "invalid stop position");
+            if (std::string(argv[7]) == "resume") {
+                Generate(*q, std::vector<int>(a.begin(), a.begin()+257), 1, output+"/seed.json", true);
+            }
+            a.resize(std::min(600, stop));
+            auto tokens = Generate(*q, a, stop-int(a.size())+1, output+"/first.json", true);
+            if (enabled) ExportStates(*q, tokens, output);
+        } else if (argc == 6 && enabled) {
 #ifdef TRANSFER_SYMBOL
+            auto first = Generate(*q, a, 201, output+"/first.json");
             VerifyStates(*q, first, b, output, mode == "prompt");
 #else
             throw std::runtime_error("transfer observer required");
 #endif
         } else {
+            Generate(*q, a, 201, output+"/first.json");
             Generate(*q, b, 2, output+"/evict.json");
             if (argc == 4) Generate(*q, a, 8, output+"/return.json");
         }

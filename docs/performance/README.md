@@ -8,7 +8,8 @@
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
   - [GPU 与 CPU 双向搬运](kv_hierarchical_cache.md#transfer-io)复测 24/24 通过。每批 16 个区段，Kernel 在 8 组对照中的往返中位耗时均最低，相对 Direct 加速 1.043× 至 1.847×。
   - [四卡长稳首轮](kv_hierarchical_cache.md#kv-soak)通过 2/4。两组 Eager 的主机常驻内存（RSS）持续越界。两组 Graph 也有增长。四组显存稳定，未观察到持续时延衰减。
-  - [四卡 RSS 短测](kv_hierarchical_cache.md#kv-rss)完成 4/4。每组 600 个请求，匿名内存均增长约 23 MiB，关闭前缀缓存也能复现。具体分配来源待查。
+  - [单卡堆内存对照](kv_hierarchical_cache.md#kv-heap)确认 NCCL 2.28.3 是本次 TP1 Eager 线性增长的主因。换用 2.29.7 后，300 个请求的回收后 RSS 净增从 11.391 降至 0.000 MiB。
+  - [四卡 RSS 短测](kv_hierarchical_cache.md#kv-rss)完成 4/4。每组 600 个请求，匿名内存均增长约 23 MiB，关闭前缀缓存也能复现。四组均使用旧版 NCCL。
   - [512 Token 命中专项](kv_hierarchical_cache.md#reload-benefit)通过 6/6。主动重算、部分回载相对同场景最长回载均为 0/5 胜，首 Token 时延中位数分别高 21.043% 和 16.800%。部分回载使用独立调度实验。
   - [动态回载正式验证汇总](kv_hierarchical_cache.md#reload-final)覆盖第十四至十七轮，80/80 通过。E3 全量回载 560/560 次，496 次依据估时，64 次使用默认选择。这 16 组串行负载未触发动态部分回载或重算。
   - [第十七轮降低前缀复用比例](kv_hierarchical_cache.md#tp1-prefix1024)通过 10/10。1920 Token 中可复用 1024 Token，加压时 E3 命中 TTFT 中位数较强制重算降低 39.178%。

@@ -21,6 +21,7 @@ mkdir "$D"
 for file in hicache_soak_probe.h run_hicache_soak.py start_hicache_soak.sh; do
     git show "$revision:test/distributed/$file" >"$D/$file"
 done
+git show "$revision:tools/weaveinfer/v100_nccl.py" >"$D/v100_nccl.py"
 {
     printf 'set -eo pipefail\ncd %q\nexport D=%q KV_SOAK_REV=%q\n' "$PWD" "$D" "$revision"
     echo "trap 'echo \$? >\"\$D/exit_code\"' EXIT"

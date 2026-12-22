@@ -17,15 +17,17 @@ RUN --mount=type=bind,target=/fastllm-export \
         restore --context /fastllm-export
 
 COPY manifest.json packages.lock system-packages.txt /opt/fastllm-image/
-COPY export_env.py /opt/fastllm-image/export_env.py
+COPY export_env.py v100_nccl.py /opt/fastllm-image/
 
 ENV CUDA_HOME=/usr/local/cuda-12.6 \
     CUDACXX=/usr/local/cuda-12.6/bin/nvcc \
     ATTENTION_EP_CUDA_HOME=/usr/local/cuda-12.6 \
     ATTENTION_EP_PYTHON=/venv/main/bin/python3 \
+    WEAVEINFER_V100_NCCL_CHECK=1 \
     PYTHONNOUSERSITE=1
 ENV PATH="/venv/main/bin:/usr/local/cuda-12.6/bin:${PATH}" \
     LD_LIBRARY_PATH="/usr/local/cuda-12.6/lib64:${LD_LIBRARY_PATH}"
+RUN /venv/main/bin/python3 /opt/fastllm-image/export_env.py verify-nccl
 
 # Vast 基础镜像用此摘要识别向工作卷同步的 Python/Conda 环境。
 RUN if command -v env-hash >/dev/null; then env-hash > /.env_hash; fi

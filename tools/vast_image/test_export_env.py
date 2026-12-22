@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """纯 Python 校验迁移工具的下载完整性和拒绝路径；不安装软件、不编译。"""
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import export_env as env
+from weaveinfer import v100_nccl as pin
 
 
 class ExportTests(unittest.TestCase):
@@ -19,7 +21,7 @@ class ExportTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.data = b"fixed package fixture"
         self.digest = hashlib.sha256(self.data).hexdigest()
-        self.name = "libnccl2_2.28.3-1+cuda12.9_amd64.deb"
+        self.name = f"libnccl2_{env.NCCL_VERSION}_amd64.deb"
         self.plan = (f"'https://example.invalid/{self.name}' {self.name} "
                      f"{len(self.data)} SHA256:{self.digest}\n")
 
@@ -43,7 +45,7 @@ class ExportTests(unittest.TestCase):
         cache.mkdir()
         (cache / self.name).write_bytes(self.data)
         with patch.object(env, "capture", return_value=self.plan), patch.object(env, "run") as run:
-            env.fetch_debs(["libnccl2=2.28.3-1+cuda12.9"], self.root / "out", [cache])
+            env.fetch_debs([f"libnccl2={env.NCCL_VERSION}"], self.root / "out", [cache])
         run.assert_not_called()
         self.assertEqual((self.root / "out" / self.name).read_bytes(), self.data)
 
@@ -54,7 +56,7 @@ class ExportTests(unittest.TestCase):
         (cache / self.name).write_bytes(b"x" * len(self.data))
         with patch.object(env, "capture", return_value=self.plan), \
                 patch.object(env.shutil, "which", return_value=None), self.assertRaises(RuntimeError):
-            env.fetch_debs(["libnccl2=2.28.3-1+cuda12.9"], self.root / "out", [cache])
+            env.fetch_debs([f"libnccl2={env.NCCL_VERSION}"], self.root / "out", [cache])
         self.assertEqual((cache / self.name).read_bytes(), b"x" * len(self.data))
 
     def test_download_output_is_verified(self):
@@ -71,7 +73,7 @@ class ExportTests(unittest.TestCase):
         with patch.object(env, "capture", return_value=self.plan), \
                 patch.object(env.shutil, "which", return_value="aria2c"), \
                 patch.object(env, "run", side_effect=incomplete_download), self.assertRaises(RuntimeError):
-            env.fetch_debs(["libnccl2=2.28.3-1+cuda12.9"], output, [])
+            env.fetch_debs([f"libnccl2={env.NCCL_VERSION}"], output, [])
 
     def test_resolve_uses_separate_planning_cache(self):
         """/** 构建依赖计划不因全局 APT 缓存已有包而省略这些包。 */"""
@@ -110,6 +112,59 @@ class ExportTests(unittest.TestCase):
                 self.assertRaises(RuntimeError):
             env.restore(self.root)
         run.assert_not_called()
+
+    def test_reject_previous_image(self):
+        versions = dict.fromkeys(env.REQUIRED, env.NCCL_VERSION)
+        versions["libnccl2"] = "2.28.3-1+cuda12.9"
+        with patch.object(env, "installed_packages", return_value=(versions, "")), \
+                self.assertRaisesRegex(RuntimeError, "install-nccl"):
+            env.selected_packages()
+
+    def test_install_and_repeat(self):
+        packages = dict.fromkeys(env.NCCL_PACKAGES, env.NCCL_VERSION)
+        records = [dict(name=f"{name}_{version}_amd64.deb") for name, version in packages.items()]
+        with patch.object(env.platform, "freedesktop_os_release", return_value=dict(ID="ubuntu", VERSION_ID="24.04")), \
+                patch.object(env.platform, "machine", return_value="x86_64"), patch.object(os, "geteuid", return_value=0), \
+                patch.object(env, "installed_packages", side_effect=[({}, ""), (packages, ""), (packages, "")]), \
+                patch.object(env, "fetch_debs", return_value=records) as fetch, \
+                patch.object(env, "run") as run, patch.object(env, "verify_local") as verify:
+            env.install_nccl([])
+            env.install_nccl([])
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(fetch.call_args.args[0], [f"{name}={env.NCCL_VERSION}" for name in packages])
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[0] for cmd in commands], ["dpkg", "ldconfig", "apt-mark", "apt-mark"])
+        self.assertEqual(commands[-1], ["apt-mark", "hold", *packages])
+        self.assertEqual(verify.call_count, 2)
+
+    def test_incomplete_install_stops_before_dpkg(self):
+        with patch.object(env.platform, "freedesktop_os_release", return_value=dict(ID="ubuntu", VERSION_ID="24.04")), \
+                patch.object(env.platform, "machine", return_value="x86_64"), patch.object(os, "geteuid", return_value=0), \
+                patch.object(env, "installed_packages", return_value=({}, "")), \
+                patch.object(env, "fetch_debs", return_value=[dict(name=self.name)]), \
+                patch.object(env, "run") as run, self.assertRaisesRegex(RuntimeError, "安装包集合"):
+            env.install_nccl([])
+        run.assert_not_called()
+
+    def test_runtime_mapping_and_digest(self):
+        path = self.root / "libnccl.so.2"
+        path.write_bytes(self.data)
+        info = path.stat()
+        device = f"{os.major(info.st_dev):x}:{os.minor(info.st_dev):x}"
+        row = f"0-8 r-xp 0 {device} {info.st_ino} {path}\n"
+        with patch.object(Path, "read_text", return_value=row * 2), patch.object(pin, "NCCL_SHA256", self.digest):
+            self.assertEqual(pin.verify_process(123, 22907), str(path))
+            with self.assertRaises(RuntimeError):
+                pin.verify_process(123, 22803)
+            path.write_bytes(b"wrong library")
+            with self.assertRaises(RuntimeError):
+                pin.verify_process(123, 22907)
+
+    def test_missing_or_mixed_libraries(self):
+        row = "0-8 r-xp 0 00:01 13 /a/libnccl.so.2"
+        for listing in ("", row + "\n" + row.replace("/a/", "/b/"), row + " (deleted)"):
+            with patch.object(Path, "read_text", return_value=listing), self.assertRaises(RuntimeError):
+                pin.verify_process(123, 22907)
 
 
 if __name__ == "__main__":

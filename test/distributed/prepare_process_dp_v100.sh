@@ -6,15 +6,16 @@ if [[ "${EUID}" != 0 ]]; then
     exit 1
 fi
 export DEBIAN_FRONTEND=noninteractive
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 apt-get update
+if ! command -v aria2c >/dev/null; then
+    echo '缺少 aria2c，先用 APT 引导安装 aria2。'
+    apt-get install -y --no-install-recommends aria2
+fi
 # 只装进程后端所需的 CUDA 12.6 编译器、运行时和 cuBLAS 开发文件。
 apt-get install -y git cmake g++ python3-venv \
     cuda-nvcc-12-6 cuda-cudart-dev-12-6 libcublas-dev-12-6
-apt-mark unhold libnccl2 libnccl-dev
-apt-get install -y --allow-downgrades \
-    libnccl2=2.22.3-1+cuda12.6 libnccl-dev=2.22.3-1+cuda12.6
-apt-mark hold libnccl2 libnccl-dev
-ldconfig
+/usr/bin/python3 -B tools/vast_image/export_env.py install-nccl
 
 python3 -m venv /home/venvs/fastllm-dp
 source /home/venvs/fastllm-dp/bin/activate

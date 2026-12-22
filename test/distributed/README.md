@@ -1144,6 +1144,10 @@ python3 test/distributed/run_parallel_config.py --execution-tests
 
 新的 Ubuntu 24.04 / 四卡 V100 服务器（Vast 镜像已配置 NVIDIA apt 仓库）执行：
 
+V100 安装和镜像统一锁定 NCCL 2.29.7 cu12。若已有 CUDA 12.6 或只想确认当前
+动态库，见[单独安装与检查](../../tools/vast_image/README.md#新实例先固定-nccl)。
+DP 启动脚本会检查实际加载的库，手动启动时可使用同一检查。
+
 ```bash
 # 首次准备：并行安装 CUDA 12.6 工具链，切换并固定配套 NCCL，创建 Python venv，下载模型。
 # 此步骤会安装系统依赖并下载文件；不会编译项目。已有完整环境可跳过。

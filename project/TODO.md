@@ -826,9 +826,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-13A](#kv-13a) | Dense TP 的 Decode KV 前缀缓存 | 分层路径已登记 Decode 满页 | [混合满页](#kv-20e1)和[纯 Decode 满页](#kv-20e2)均通过 | 验收成功 | TP2 两种执行模式排除仅采样的末 Token，修改第二页后 GPU 和 CPU 仅复用首张页 |
 | [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 分层路径复用各副本本地登记 | [第一批](#kv-20e1) DP2 × TP2，Eager 和 Graph 均通过 | 验收成功 | 原副本复用含生成内容的满页，交叉请求在无历史的副本上重算 |
 | [KV-13C](#kv-13c) | Attention DP/EP 的 Decode KV 前缀缓存 | 分层路径已接入本地 Decode 登记 | 待服务器验证 | 未验收 | 扩展本地分页前缀索引，核对各 Attention 副本按自身历史复用生成内容 |
-| [KV-14](#kv-14) | [按 Token 配置前缀快照间隔](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#snapshot-interval) | 已接入 Token 间隔及混合模型校验 | Python 互斥通过，[第九批](#kv-20b8)原生混合布局校验通过 | 部分通过 | 已核页长 128、Token 优先级及缺省首次行为，待整模入口核对最终页长 |
-| [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 已接入 Qwen3.5 文本调度边界 | [第九批](#kv-20b8)构造状态在指定边界记录并恢复 | 部分通过 | 待整模跨分块、前缀续算、Decode 和 MTP |
-| [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入 Qwen3.5 快照写入和恢复 | [第九批](#kv-20b8)18 种组合的记录位置和备份时机通过 | 部分通过 | 待整模实算 Prompt 600 加 Decode 200 的快照对照 |
+| [KV-14](#kv-14) | [按 Token 配置前缀快照间隔](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#snapshot-interval) | 已接入 Token 间隔及混合模型校验 | Python 互斥、[混合布局](#kv-20b8)与[整模最终页长](#kv-20e6)通过 | 验收成功 | 页长 128，间隔 256，核对非对齐拒绝、Token 优先级与缺省行为 |
+| [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 已接入 Qwen3.5 文本调度边界 | [第九批](#kv-20b8)构造状态和[第十一批](#kv-20e6)整模跨分块、Decode 位置及重访通过 | 部分通过 | 待逐位置独立停算的状态对照、前缀续算新快照及 MTP |
+| [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入 Qwen3.5 快照写入和恢复 | [第九批](#kv-20b8)构造状态 18 组和[第十一批](#kv-20e6)整模立即写入通过 | 部分通过 | 待整模选择性写入、淘汰写回及原始内容对照 |
 | [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入同批任务合并及尾批提交 | [第一批](#kv-20b1)跨请求主机合批和尾批通过 | 部分通过 | 待核不兼容任务隔离、实际搬运区段及快照 |
 | [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入受阻任务提升与同级 FIFO | [第四批](#kv-20b5)三种策略先回收 C 时均先写 C | 部分通过 | 待核两页缺口下的合批及无缺口时的调度 |
 | [KV-15B](#kv-15b) | [卸载队列满载调度](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入容量限制和紧急预留 | [第五批](#kv-20b6)双卡 127 项、溢出与原位提升通过 | 部分通过 | 待核普通队列已满时另有新紧急任务占据保留位 |
@@ -907,6 +907,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-20E3](#kv-20e3) | 第七批在途写入与正式生成 | TP1 Eager、Graph，分别含无缓存基准 | 6/6 PASS，20/20 exact | 验收成功 | 延迟完成确认，首次重访重算，后续恢复 |
 | [KV-20E4](#kv-20e4) | 第八批逐层等待与索引发布 | 两种模式，整批预等待和逐层等待 | 4/4 PASS，20/20 exact | 验收成功 | 逐层检查 56 个分量，另起读者检查可见性 |
 | [KV-20E5](#kv-20e5) | 第八批单页分量重试 | 两种模式，3 个分量各 2 种失败 | 12/12 PASS，60/60 exact | 验收成功 | 仅指定分量多尝试一次，重访无故障 |
+| [KV-20E6](#kv-20e6) | 第十一批 Qwen3.5-4B 整模快照与重访 | 单卡 FP16，无缓存、仅 Prompt、含 Decode | 3/3 PASS，6/6 exact | 验收成功 | 最终页长 128，重访时两组均从 CPU 复用 384 Token |
 | [KV-20F](#kv-20f) | 容量及传输压力 | 三组压力序列，LRU 与 ARC | 2026-12-21 用户回传 stress 6/6 PASS | 验收成功 | 限反复淘汰、回载、容量及传输错误检查，长稳另见 KV-20G |
 | [KV-20G](#kv-20g) | ST-10 分层缓存长稳 | [四卡独立 TP1，30 分钟](../test/distributed/start_hicache_soak.sh) | 2026-12-22 用户回传 [NCCL 2.29.7 复验](#kv-20g7) 4/4，退出码 0 | 验收成功 | 仅限四个独立会话。2.28.3 首轮通过 2/4，保留两项失败 |
 | [KV-20G1](#kv-20g1) | Graph 长稳 | LRU、ARC 各 1 个会话 | NCCL 2.29.7 复验 2/2 PASS | 验收成功 | 首末段 RSS 中位数分别增加 0.027、0.020 MiB，显存持平 |
@@ -10453,6 +10454,12 @@ rank 0 前三页内容的差异在切换专家 GEMM 后消失。该检查未比�
 **2026-12-22 第十批记录**　[共同恢复位置](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-joint)在 C.67127049 的 GPU 0、1 上执行，基线 `15ebff0f` 加 `6567671e` 中的测试程序。目录 `20261222T142311Z_kv_joint_f4c60a0c`，PID 175182，13/13 PASS，退出码 0。断线重连后按任务锁和 PID 核对，未重复启动。
 
 CPU KV 均覆盖 768 Token 时，最近的共同快照在 512 则恢复至 512，末份缺一个状态则退至 256，两份均不完整则不恢复。第 1 至第 6 页逐一缺失时，恢复位置依次为 0、0、256、256、512、512。第三页四个分片分别缺失时均退至 256。两张卡的四个页池索引与实际内容一致，包含零恢复时的未写区域检查。使用构造的混合层数据，未加载模型权重。
+
+<a id="kv-20e6"></a>
+
+**2026-12-22 第十一批记录**　[Qwen3.5-4B 整模回载](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-qwen35)在 C.67127049 的 GPU 0 执行，基线 `15ebff0f`。官方模型 `Qwen/Qwen3.5-4B` 版本 `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`，下载和校验记录 `20261222T143250Z_kv_download35_9359f6ce`。测试目录 `20261222T143545Z_kv_qwen35_6d13ec24`，PID 175407，3/3 PASS，退出码 0。
+
+32 层，预热后页长 128，三组各 3 个请求。首个请求实算 600 个 Prompt 和 200 个 Decode 位置，两组 GPU 快照均位于 256、512、768。CPU 仅写 Prompt 时保留 256、512，含 Decode 时另有 768。切换前缀后重访，两组分别记录 384 个 CPU 复用 Token 和 39,321,600 字节回载。对照无缓存生成共 6 次 exact，零告警。未启用 MTP。
 
 **其余工作按依赖分批。**
 

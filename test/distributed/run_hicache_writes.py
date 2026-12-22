@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""第四批 KV 目录与写入。三种策略各五个独立场景，传输走真实 V100 D2H。"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import traceback
+
+from run_hicache_edges import ROOT, build, capture, execute, require, save_report
+
+POLICIES = ("write_through", "write_through_selective", "write_back")
+SCENES = ("rebind", "parallel", "priority", "allocation", "clear")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--build", required=True, type=Path)
+    parser.add_argument("--only", nargs="+")
+    args = parser.parse_args()
+    args.output = args.output.resolve()
+    args.build = args.build.resolve()
+    cases = [s+"_"+p for s in SCENES for p in POLICIES]
+    require(len(set(cases)) == len(cases) <= 50, "用例数量或名称错误")
+    if args.only:
+        require(set(args.only) <= set(cases), "未知场景")
+        cases = [x for x in cases if x in args.only]
+    require(args.output.is_dir() and not any((args.output/x).exists() for x in ("summary.json","edges")),
+            "需要独立结果目录")
+
+    sources = [Path(__file__), Path(__file__).with_name("hicache_writes.cpp"),
+               Path(__file__).with_name("run_hicache_edges.py"), ROOT/"src/hicache.cpp"]
+    meta = dict(report_title="KV 第四批 CPU 副本识别与写入", expected_case_count=len(cases),
+                command=shlex.join([sys.executable,*sys.argv]), git=capture(["git","rev-parse","HEAD"]),
+                gpu=capture(["nvidia-smi","--query-gpu=name,uuid,driver_version","--format=csv,noheader"]),
+                cuda=capture([os.environ["CUDA_HOME"]+"/bin/nvcc","--version"]),
+                source_sha256={x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in sources},
+                seed=0, warmup=0, iterations=1, repeats=1, architecture="sm_70", build_commands=[],
+                report_description="每页 128 Token，单层 K/V 各 32 KiB，三槽。并发场景八个请求。")
+    rows = [dict(case=name, group="writes", backend="CUDA D2H direct", status="SKIP") for name in cases]
+    save_report(args.output, rows, meta)
+    try:
+        build(args, meta, False, "hicache_writes.cpp")
+    except Exception:
+        meta.update(build_error=traceback.format_exc(), execution_complete=False)
+        traceback.print_exc()
+        save_report(args.output, rows, meta)
+        return 1
+
+    for i, row in enumerate(rows, 1):
+        try:
+            execute(args, row, None)
+            row["status"] = "PASS"
+        except Exception:
+            row.update(status="FAIL", reason=traceback.format_exc())
+            traceback.print_exc()
+        print(f"[{i}/{len(rows)}]", row["case"], row["status"], row.get("submitted_slots"), flush=True)
+        (args.output/(row["case"]+".json")).write_text(json.dumps(row, ensure_ascii=False, indent=2))
+        status = save_report(args.output, rows, meta)
+    print("KV 第四批", sum(r["status"] == "PASS" for r in rows), "/", len(rows), status)
+    return int(status != "PASS")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

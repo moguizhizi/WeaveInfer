@@ -264,7 +264,9 @@ flowchart TD
 
 ### 主机内存模式
 
-**第一阶段只支持 [`cache`](../../project/TODO.md#kv-08)。** 开启分层缓存后，省略此参数与显式指定 `--hicache-host-memory-mode cache` 等效。CPU 内存作为二级缓存，GPU 淘汰前缀后仍可从 CPU 回载有效副本，无需硬盘或其他存储后端。此阶段指定 `buffer_only` 时，启动应报错并提示该模式需要 L3 支持。
+**第一阶段只支持 [`cache`](../../project/TODO.md#kv-08)。** 开启分层缓存后，省略此参数与显式指定 `--hicache-host-memory-mode cache` 等效。CPU 内存作为二级缓存，GPU 淘汰前缀后仍可从 CPU 回载有效副本，无需硬盘或其他存储后端。
+
+[Python 命令行](../../tools/weaveinfer/hicache.py#L42)和[程序化配置](../../tools/weaveinfer/hicache.py#L68)在构造启动快照前拒绝 `buffer_only`。[C++ 原生解析](../../src/hicache.cpp#L16)独立检查传入的配置。三处均提示该模式需要 L3 支持，并列出当前可选值 `cache`。
 
 **接入 L3 后再支持 [`buffer_only`](../../project/TODO.md#kv-09)。** KV 在 GPU 与 L3 之间传输时，CPU 内存只做临时中转。传输完成后即可复用缓冲区，后续请求在 GPU 未命中时从 L3 查找。L3 可使用文件存储或分布式内存池，具体后端另行选型。
 

@@ -386,6 +386,18 @@ EP-05 固定容量观察相同页被反复淘汰和写入的次数。EP-06 固�
 
 回放 WP 各类业务，同一输入和时延目标下比较三种写入策略。动态回载、写入策略及 CPU 淘汰策略分批单独切换。
 
+<a id="reload-overlap"></a>
+
+#### 逐层等待与整批等待对照（KV-19D）
+
+固定 V100 单卡、Qwen3-1.7B FP16、进程 TP1 Eager、Direct、最长回载。输入 1920 Token，页长 128，GPU 池 2048。先写入 1792 个相同前缀和 128 个不同后缀，再用 2048 个无关 Token 挤出 GPU 前缀。复访时只更换最后一页，要求 CPU 恢复前 14 页，实际计算 128 个位置。每个请求只生成一个 Token。
+
+- [Python 驱动](../../test/distributed/run_hicache_overlap.py#L64)通过正式进程会话复用同一组输入和采样配置。每个独立样本重新创建 worker，先做一次有候选证据的预热，清空缓存，再执行相同序列。只计最后一次复访从提交到首 Token 回调的延迟。两组交替先后，各测五轮。准确性与无缓存基准比较，另核计时输出与预热输出一致。
+- [C++ 对照](../../test/distributed/hicache_overlap.cpp#L130)在独立测试程序中复用正式绑定、传输和推理逻辑。串行组在绑定后立即等待 56 个 K/V 分量，逐层组保留原来的按需等待。两组均核对实际绑定、提前等待数、回载字节、重试和复用量。
+- [C++ 采集](../../test/distributed/hicache_overlap.cpp#L57)仅在时间线程序中链接 CUDA 12.6 的 CUPTI，单独记录各组第三次 Prefill。每次应包含 784 个 256 KiB 的 KV H2D 区段，合计 196 MiB。[Python 分析](../../test/distributed/run_hicache_overlap.py#L140)对同一 GPU 上同一上下文的搬运和计算区间分别取并集，再求交集。报告交集时长及其占搬运时间的比例，独立计时结果用于判断首 Token 收益。
+
+共 5 个用例，含无缓存基准、两组时间线、两组计时。使用生成器和 worker 的同版本 Makefiles 构建目录，传入 `--build`、`--model`、`--output`。在独立后台任务中运行，`CUPTI_HOME` 指向含 `include/cupti.h` 和 `lib/libcupti.so` 的目录。可用 `--group trace` 或 `--group timing` 分组补测。无采集结果不得据累计等待推断重叠。
+
 <a id="reload-benchmark"></a>
 
 #### 动态回载实测对照
@@ -552,6 +564,30 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 合计 50 个功能用例，含两组生成基准。按 JSON 的 `metadata.coverage` 查找[项目验收项](../../project/TODO.md#kv-batch-plan)对应的证据。
 单个用例可核对多项行为。GPU 页检查使用构造的页内容和调度条件，线程组只验证配置。
 跨模型状态、真实设备失效、生产调度下的跨批次重叠及性能仍需对应证据。
+
+<a id="kv-batch2"></a>
+
+### 第二批集中验证
+
+这批验证功能和生成结果。两个 Python 入口分别展开 50 和 18 例，含 4 个独立生成基准。使用同版本的 V100 构建目录、Qwen3-1.7B 和独立输出目录，分别传入 `--build`、`--model`、`--output`。每次后台启动保存命令、PID、双路日志、退出码和四种格式的汇总报告。补跑可用 `--only` 按名称选择，生成脚本自动带上相同模式和长度的基准。
+
+| 组别 | 用例数 | 检查方法 |
+|---|---:|---|
+| 启动配置 | 25 | [Python](../../test/distributed/run_hicache_edges.py#L53)从正式命令行生成启动快照，[C++](../../test/distributed/hicache_edges.cpp#L52)解析快照。核对显式与默认值、子参数独立性、非法值和 L3 依赖提示。 |
+| 双向搬运 | 7 | [C++](../../test/distributed/hicache_edges.cpp#L62)构造连续区段与两端哨兵，调用正式 CUDA C++ 实现，核对双向字节和实际路径。包含强制 Kernel 拒绝纯主机拷贝、65 个非对齐区段，以及 Auto 在数量、大小、起始地址上的边界。 |
+| 页管理 | 9 | [C++ 线程模型准入](../../test/distributed/hicache_edges.cpp#L195)使用四层 FP16 K/V，每页 128 Token，每头 128 维。验证页被覆盖后的重新匹配、加急写回、取消、后缀失败、预取和逐层等待。[共享回载](../../test/distributed/hicache_edges.cpp#L136)在 CUDA 源事件未就绪时撤销依赖。 |
+| ARC | 9 | [C++](../../test/distributed/hicache_edges.cpp#L401)通过写入、查询和请求结束驱动目录。[Python](../../test/distributed/run_hicache_edges.py#L107)在独立构建副本中增加只读统计，核对目标容量、队列、引用和淘汰对象。其他组不链接观测副本。 |
+| Dense TP2 生成 | 18 | [Python](../../test/distributed/run_hicache_decode_pages.py#L28)调用正式进程模型，C++ worker 在 Eager 和 Decode CUDA Graph 下分别生成。128 Token 输入后采样 128 或 129 次，分别得到 255 或 256 个已计算位置。按 Rank 核对 GPU 热读、CPU 回载字节数、写入范围、清空和进程回收。另改动第二页第 64 个 Token，确认两种来源均只能复用第一页。 |
+
+在途与逐层等待用例人为延迟 CUDA 源事件，检查依赖完成、页面内容和发布时点。真实调度器的跨批次竞争、计算重叠和性能需另测。回归与补测不重复计入[第二批汇总](../../project/TODO.md#kv-batch2)。
+
+<a id="kv-writes"></a>
+
+### 第四批写入与副本识别
+
+[Python 驱动](../../test/distributed/run_hicache_writes.py#L19)展开直写、选择性直写、写回各 5 项，传入同版本的 `--build` 和独立 `--output`。用 `--only` 指定需要补测的名称。复用 V100 的 GPU 页测试构建参数，独立链接检查程序。每个用例在单独进程运行。
+
+[C++ 用例](../../test/distributed/hicache_writes.cpp#L32)使用正式 GPU 页池、目录与锁页预算，调用 CUDA C++ 的 Direct 搬运。每页 128 个位置，K、V 各 32 KiB。对照同一前缀换页号和原地址覆盖、8 个请求竞争同一前缀、指定一页先回收、首次锁页分配失败、清空后拒绝旧回调。按实际提交的源槽位和物理字节数核对是否重复，逐字节校验 CPU 内容。未就绪窗口通过延迟完成确认构造，分配故障通过测试分配器注入。结果见 [KV-20B5](../../project/TODO.md#kv-20b5)。
 
 <a id="startup-checks"></a>
 

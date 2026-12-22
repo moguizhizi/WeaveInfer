@@ -19,6 +19,7 @@ _CHOICES = {
 _SWITCHES = ("enable_hierarchical_cache", "enable_metrics")
 _FRACTION = "hicache_host_memory_fraction"
 _INTERVAL = "prefix_cache_snapshot_interval_tokens"
+_BUFFER_ONLY_ERROR = "invalid choice: 'buffer_only' requires L3 support (choose 'cache')"
 OPTIONS = (*_SWITCHES, _FRACTION, _INTERVAL, *_CHOICES)
 
 
@@ -38,6 +39,13 @@ def _interval(value):
     return number
 
 
+def _host_mode(value):
+    """/** 说明中转模式对 L3 的依赖，其余取值仍由正式选项列表校验。 */"""
+    if value == "buffer_only":
+        raise argparse.ArgumentTypeError(_BUFFER_ONLY_ERROR)
+    return value
+
+
 def add_arguments(parser):
     """注册正式模型及服务入口共用的分层缓存参数，保留原有按页间隔入口。"""
     group = parser.add_argument_group("KV 分层缓存", "按完整 KV 页或线性状态快照复用本机 CPU 缓存")
@@ -48,6 +56,7 @@ def add_arguments(parser):
                        help="预留 10 GiB 后的本机合计预算占比，默认 0.8")
     for key, choices in _CHOICES.items():
         group.add_argument("--" + key.replace("_", "-"), choices=choices, default=choices[0],
+                           type=_host_mode if key == "hicache_host_memory_mode" else None,
                            help="默认 %(default)s")
     intervals = group.add_mutually_exclusive_group()
     intervals.add_argument("--prefix_cache_snapshot_interval_pages", "--prefix-cache-snapshot-interval-pages",
@@ -74,6 +83,8 @@ def configuration(args):
     for key, choices in _CHOICES.items():
         value = getattr(args, key, choices[0])
         if value not in choices:
+            if key == "hicache_host_memory_mode" and value == "buffer_only":
+                raise ValueError(f"--hicache-host-memory-mode: {_BUFFER_ONLY_ERROR}")
             raise ValueError(f"--{key.replace('_', '-')} must be one of {choices}")
         result[key] = value
 

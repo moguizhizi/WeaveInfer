@@ -16,11 +16,19 @@ import sysconfig
 import tempfile
 from urllib.parse import unquote, urlsplit
 
+# 导出目录与镜像中携带同一份锁文件，仓库内直接复用推理会话的检查。
+if Path(__file__).with_name("v100_nccl.py").is_file():
+    from v100_nccl import NCCL_VERSION, verify_local
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from weaveinfer.v100_nccl import NCCL_VERSION, verify_local
+
 BASE_IMAGE = "vastai/base-image:cuda-13.0.3-auto"
 VENV = Path("/venv/main")
-NCCL_VERSION = "2.28.3-1+cuda12.9"
+NCCL_PACKAGES = ("libnccl2", "libnccl-dev")
+NCCL_CACHE = Path("/var/cache/weaveinfer/nccl") / NCCL_VERSION
 REQUIRED = {"cuda-nvcc-12-6", "cuda-cudart-dev-12-6", "libcublas-dev-12-6",
-            "libnccl2", "libnccl-dev"}
+            *NCCL_PACKAGES}
 EXTRA = {"aria2", "build-essential", "cmake", "ninja-build", "make", "gcc", "g++",
          "git", "libnuma-dev", "pkg-config", "ca-certificates"}
 CUDA_PACKAGE = re.compile(r"(?:cuda-.+-12-6|cuda-toolkit(?:-12(?:-6)?)?-config-common|libcublas(?:-dev)?-12-6|libnccl(?:2|-dev))")
@@ -139,18 +147,50 @@ def python_state():
                 packages=packages)
 
 
-def selected_packages():
-    """/** 锁定已安装的 CUDA 12.6、NCCL、系统 Python 和现有构建工具版本。 */"""
+def installed_packages():
+    """/** 仅统计已安装的本机架构和通用包，保留原始清单供导出。 */"""
     output = capture(["dpkg-query", "-W", "-f=${Package}\t${Version}\t${Architecture}\t${Status}\n"])
     installed = {}
     for line in output.splitlines():
         name, version, architecture, status = line.split("\t", 3)
         if status.endswith(" ok installed") and architecture in ("amd64", "all"):
             installed[name] = version
+    return installed, output
+
+
+def install_nccl(caches):
+    """/** 在新的 Vast 实例安装并锁定运行库和开发包，不重装其他 CUDA 组件。
+     * 用 APT 解析精确版本，校验两个包后交给 dpkg。末尾核对实际加载的库。
+     * @param caches 已下载的包目录，复用前按 APT 索引校验。
+     * @return 无返回值；安装、锁定或加载校验失败时抛出异常。
+     */"""
+    release = platform.freedesktop_os_release()
+    if (os.geteuid() or platform.machine() != "x86_64" or release.get("ID") != "ubuntu"
+            or release.get("VERSION_ID") != "24.04"):
+        raise RuntimeError("仅支持在 Ubuntu 24.04 x86_64 新实例上以 root 安装 NCCL")
+    installed, _ = installed_packages()
+    if any(installed.get(name) != NCCL_VERSION for name in NCCL_PACKAGES):
+        specs = [name + "=" + NCCL_VERSION for name in NCCL_PACKAGES]
+        records = fetch_debs(specs, NCCL_CACHE, caches)
+        expected = {f"{name}_{NCCL_VERSION}_amd64.deb" for name in NCCL_PACKAGES}
+        if len(records) != 2 or {unquote(row["name"]) for row in records} != expected:
+            raise RuntimeError("NCCL 安装包集合与锁定版本不一致")
+        run(["dpkg", "-i", *(str(NCCL_CACHE / row["name"]) for row in records)])
+        run(["ldconfig"])
+        installed, _ = installed_packages()
+        if any(installed.get(name) != NCCL_VERSION for name in NCCL_PACKAGES):
+            raise RuntimeError("NCCL 运行库或开发包安装失败")
+    run(["apt-mark", "hold", *NCCL_PACKAGES])
+    verify_local()
+
+
+def selected_packages():
+    """/** 锁定已安装的 CUDA 12.6、NCCL、系统 Python 和现有构建工具版本。 */"""
+    installed, output = installed_packages()
     if not REQUIRED <= installed.keys():
         raise RuntimeError("尚未完整安装 CUDA 12.6 / NCCL 开发包")
-    if any(installed[name] != NCCL_VERSION for name in ("libnccl2", "libnccl-dev")):
-        raise RuntimeError("NCCL 尚未切换到已验收的 " + NCCL_VERSION)
+    if any(installed[name] != NCCL_VERSION for name in NCCL_PACKAGES):
+        raise RuntimeError(f"需要 NCCL {NCCL_VERSION}，先执行 install-nccl")
     selected = {name: version for name, version in installed.items()
                 if name in EXTRA or CUDA_PACKAGE.fullmatch(name)
                 or re.fullmatch(r"(?:lib)?python3(?:\.12)?(?:-.*)?", name)}
@@ -178,6 +218,7 @@ def export(args):
     if list(VENV.glob("lib/python*/site-packages/*.egg-link")):
         raise RuntimeError("虚拟环境含外部 egg-link，请先单独处理这些依赖")
     packages, system_listing = selected_packages()
+    verify_local()
     specs = [name + "=" + version for name, version in sorted(packages.items())]
     state = python_state()
     context = args.output.resolve() if args.output else Path(tempfile.mkdtemp(
@@ -195,7 +236,7 @@ def export(args):
     # 这些版本仍在锁中，构建时只在确有差异或缺失时解析并补齐。
     deb_specs = [name + "=" + version for name, version in sorted(packages.items())
                  if CUDA_PACKAGE.fullmatch(name)]
-    records = fetch_debs(deb_specs, context / "debs", args.cache_dir)
+    records = fetch_debs(deb_specs, context / "debs", [NCCL_CACHE, *args.cache_dir])
     archive = context / "python-env.tar.gz"
     print("打包 /venv/main（保留 Linux 权限、软链接和绝对安装位置）", flush=True)
     run(["tar", "-C", "/", "-czf", str(archive) + ".partial", "venv/main"])
@@ -205,12 +246,13 @@ def export(args):
     source = Path(__file__).resolve().parent
     for name in ("Dockerfile", "export_env.py", "README.md"):
         shutil.copyfile(source / name, context / name)
+    shutil.copyfile(source.parent / "weaveinfer/v100_nccl.py", context / "v100_nccl.py")
     repository = source.parent.parent
     commit = capture(["git", "-C", str(repository), "rev-parse", "HEAD"]).strip()
     manifest = dict(base_image=BASE_IMAGE, git_commit=commit, python=state,
                     packages=packages, debs=records)
     (context / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
-    names = ["Dockerfile", "export_env.py", "README.md", "manifest.json", "packages.lock",
+    names = ["Dockerfile", "export_env.py", "v100_nccl.py", "README.md", "manifest.json", "packages.lock",
              "system-packages.txt", "python-env.tar.gz", ".dockerignore"]
     (context / ".dockerignore").write_text("**\n" + "".join("!" + name + "\n" for name in names)
                                           + "!SHA256SUMS\n!debs/\n!debs/*.deb\n")
@@ -236,6 +278,8 @@ def restore(context):
     expected = [name + "=" + version for name, version in sorted(manifest["packages"].items())]
     if specs != expected or manifest["base_image"] != BASE_IMAGE:
         raise RuntimeError("版本锁与环境清单不一致")
+    if any(manifest["packages"].get(name) != NCCL_VERSION for name in NCCL_PACKAGES):
+        raise RuntimeError(f"旧导出包不符合 NCCL {NCCL_VERSION} 要求，请重新导出")
 
     with tempfile.TemporaryDirectory(prefix="fastllm-local-debs.") as temporary:
         destination = Path(temporary)
@@ -264,7 +308,7 @@ def restore(context):
 
 
 def verify(context):
-    """/** 检查当前 Python ABI、安装包及系统包是否符合导出清单。
+    """/** 检查当前 Python ABI、安装包、系统包和实际加载的 NCCL。
      * 不启动 GPU 或编译器，也不加载第三方 Python 模块。版本一致性检查
      * 不能代替新实例上的 GPU 功能验收；发现差异立即报错。
      * @param context 包含 manifest.json 的导出目录或镜像内元数据目录。
@@ -278,21 +322,26 @@ def verify(context):
     installed, _ = selected_packages()
     if any(installed.get(name) != version for name, version in manifest["packages"].items()):
         raise RuntimeError("恢复后的系统包版本不符合锁定清单")
+    verify_local()
     print("环境版本检查通过；GPU 功能仍需在新 Vast 实例验收。", flush=True)
 
 
 def main():
     """/** 分离原实例导出与镜像内恢复入口；发生错误返回非零状态。 */"""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("export", "restore", "verify"))
+    parser.add_argument("action", choices=("install-nccl", "verify-nccl", "export", "restore", "verify"))
     parser.add_argument("--output", type=Path, help="导出目录；省略时在 /home/models 下新建")
     parser.add_argument("--context", type=Path, help="restore/verify 使用的构建目录")
     parser.add_argument("--cache-dir", type=Path, action="append",
                         default=[Path("/tmp/nccl-cu12-download"), Path("/var/cache/apt/archives")])
     args = parser.parse_args()
-    if args.action != "export" and args.context is None:
+    if args.action in ("restore", "verify") and args.context is None:
         parser.error("restore/verify 需要 --context")
-    if args.action == "export":
+    if args.action == "install-nccl":
+        install_nccl(args.cache_dir)
+    elif args.action == "verify-nccl":
+        verify_local()
+    elif args.action == "export":
         export(args)
     elif args.action == "restore":
         restore(args.context.resolve())

@@ -680,6 +680,26 @@ Bash 在取得任务锁后查找最近一次通过的 10 组双卡取消复验�
 
 [Python 驱动](../../test/distributed/run_hicache_snapshots.py#L51)在第九批入口增加 `--states-from`，传入第十三批已通过的目录，读取实算 800 时保留的 768 位置快照。先核对原始字节的 SHA256、独立停算结论和 48 个分量的大小。[C++ 布局检查](../../test/distributed/hicache_snapshots.cpp#L184)分别把 CPU 源和 GPU 目标排成连续地址或每个分量间隔 4096 字节。四种布局各走 Direct、Kernel 和 Auto。CUDA C++ 按实际策略提交 32 和 16 个分量，核对全部源、目标、首尾及间隙字节。原始字节误差包含保护区，实际回载量只计有效数据。此组不计时。
 
+<a id="kv-long8192"></a>
+
+### 第十六批 · 长前缀重访
+
+[Python 编排与输出比较](../../test/distributed/run_hicache_long.py#L62)调用 [C++ 正式线程推理](../../test/distributed/hicache_long.cpp#L38)。无缓存、强制重算、最长回载、动态各一例。每例 6 组三请求，预热一组，计 5 次重访。长输入 8192，GPU 64 页，CPU 共享前缀 8064，重访更换最后 128 Token。核对逐次生成、复用、剩余计算、实际回载字节和 CUDA C++ Direct 路径。进程入口的[上限](../../include/distributed/qwen3_limits.h#L8)单独记录。
+
+<a id="kv-page-matrix"></a>
+
+### 第十七至十九批 · 页大小、批量与并发卸载
+
+[Python 页形状](../../test/distributed/hicache_bench.py#L63)按单卡 Qwen3-1.7B 的 256 KiB 页生成 Direct、Kernel、Auto 三种配置。[连续页](../../test/distributed/run_hicache_io_span.py#L9)取 1、2、4、8、16、32 页，16 段，双端连续或双端离散反序，36 例。[批量](../../test/distributed/run_hicache_io_count.py#L9)取 1 段连续，16 段补两种单端离散，4、64、256 段各四种布局，45 例。离散间隔 32 字节。[CUDA C++ 双向传输](../../test/distributed/hicache_cuda_check.cu#L18)逐方向检查源、目标映射及保护区，按实际选择记录路径。
+
+[并发 Python 驱动](../../test/distributed/run_hicache_busy.py#L22)共 10 例，含无卸载基准和 16、64、256 段三档各三个后端。[C++ 双线程](../../test/distributed/hicache_busy.cpp#L28)在同一进程同步发起正式推理和 CUDA C++ D2H，固定 1 GiB，要求主机窗口相交、Token 对照通过、区段内容与尾部哨兵正确。时间口径和局限见[性能报告](../performance/kv_hierarchical_cache.md#kv-busy)。
+
+<a id="kv-mtp"></a>
+
+### 第二十批 · MTP 快照
+
+[Python 入口](../../test/distributed/run_hicache_qwen35.py#L64)传入 `--mtp`。每组三例，无缓存、仅输入、含生成。固定单草稿，600 输入生成 201，897 输入挤出后重访生成 8。[C++ 生成器](../../test/distributed/hicache_qwen35.cpp#L84)用正式 Token 入口，独立读取草稿验证次数和 MTP 专属快照键。核对位置、实际 CPU 回载、逐请求生成和清理。MTP 不支持导出 logits，按项目规则 exact 成功即接受，分歧缺候选时保留证据并报失败。
+
 <a id="startup-checks"></a>
 
 ### 可执行检查入口

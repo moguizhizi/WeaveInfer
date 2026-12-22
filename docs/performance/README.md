@@ -6,6 +6,8 @@
 
 - [KV 分层缓存性能对照](kv_hierarchical_cache.md) · [Excel 明细](kv_hierarchical_cache.xlsx)
   - Qwen3-1.7B，V100，TP1/2/4，Eager 与 CUDA Graph。另含写入、淘汰及压力回放。
+  - [8192 Token 线程推理](kv_hierarchical_cache.md#kv-long8192)复用 8064 Token，首 Token 中位数从强制重算的 934.202 ms 降至动态回载的 152.926 ms。进程入口仍限制为 2048 Token。
+  - [实际页大小搬运](kv_hierarchical_cache.md#kv-real-pages) 81/81 通过，27 组中 Kernel 往返中位数有 20 组较低。[同卡并发卸载](kv_hierarchical_cache.md#kv-busy) 10/10 通过，三档批量均为 Direct 的首 Token 中位数更低。
   - [逐层回载](kv_hierarchical_cache.md#kv-overlap)在 TP1 Eager、CPU 命中 1792 Token 时，首 Token 延迟中位数从 93.519 降至 84.732 ms，5 轮有 4 轮更快。
   - [GPU 与 CPU 双向搬运](kv_hierarchical_cache.md#transfer-io)复测 24/24 通过。每批 16 个区段，Kernel 在 8 组对照中的往返中位耗时均最低，相对 Direct 加速 1.043× 至 1.847×。
   - [四卡长稳复验](kv_hierarchical_cache.md#kv-soak229) **4/4 通过**。NCCL 2.29.7 cu12，四路独立 TP1，1802 秒共 24470 个请求（含预热）。首末段 RSS 中位数增加 0.012 至 0.027 MiB，显存中位数持平。[2.28.3 首轮](kv_hierarchical_cache.md#kv-soak)通过 2/4，保留两组 Eager 失败记录。

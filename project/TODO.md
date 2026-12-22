@@ -807,8 +807,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-06B](#kv-06b) | [P → D 交接与本地回载期间的页保护](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#pd-handoff) | 已接入独占目标和导出引用保护 | 待服务器验证 | 未验收 | 核对在途页不会被提前回收或覆盖，结束后解除相应占用 |
 | [KV-07](#kv-07) | [KV 分层缓存传输后端选择](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#io-backend) | 已接入双向 DMA、Kernel、Auto | [配置组](#kv-20a4)核对默认值、三种合法值、独立传参和非法值 | 验收成功 | 双向实际路径和强制后端拒绝见 [KV-07E](#kv-07e) |
 | [KV-07A](#kv-07a) | [Kernel 批量卸载 KV 页](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#kernel-offload) | 已实现 CUDA 分段搬运算子 | [第一批](#kv-20b2)单页和离散页，[第二批](#kv-07e)连续区段及前后哨兵均一致 | 验收成功 | 限 Kernel 搬运内容，调度合批与性能单列 |
-| [KV-07B](#kv-07b) | [Kernel 卸载性能对比](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer) | [16 区段微基准](#kv-07b1)已完成 | 待实际页、多批量及并发推理对照 | 未验收 | 按实际单页大小和连续页数构造区段，与 DMA 对照，按实测结果确定线程块分工、向量宽度和批量大小 |
+| [KV-07B](#kv-07b) | [Kernel 卸载性能对比](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer) | [固定 16 段](#kv-07b1)、[页数](#kv-07b2)、[批量](#kv-07b3)、[并发推理](#kv-07b4) | 115/115 PASS | 验收成功 | V100 现有后端对照。保留 Auto 卸载使用 Direct。合并和调优另计 |
 | [KV-07B1](#kv-07b1) | 单卡固定 16 区段双向搬运性能 | [Direct、Kernel、Auto 复测](../docs/performance/kv_hierarchical_cache.md#transfer-io) | 用户回传 24/24 PASS，双向带宽和往返统计齐全 | 验收成功 | 8 组均以 Kernel 往返中位耗时最低，相对 Direct 加速 1.043× 至 1.847× |
+| [KV-07B2](#kv-07b2) | 第十七批实际页大小下连续页数 | 每批 16 段，每段 1 至 32 页 | 36/36 PASS | 验收成功 | Kernel 往返中位数在 8/12 组低于 Direct |
+| [KV-07B3](#kv-07b3) | 第十八批实际页大小下批量与布局 | 单页区段，补单端离散等布局 | 45/45 PASS | 验收成功 | Kernel 往返中位数在 12/15 组低于 Direct |
+| [KV-07B4](#kv-07b4) | 第十九批并发推理与同卡卸载 | 1024 输入，单轮 1 GiB 背景 D2H | 10/10 PASS，54/54 exact | 验收成功 | 三档批量均为 Direct 的首 Token 和卸载中位延迟较低 |
 | [KV-07C](#kv-07c) | CUDA 双向搬运与边界哨兵 | 独立 CUDA 检查目标构建成功 | 用户回传复测 24/24 PASS、退出码 0 | 验收成功 | 限双向搬运及边界内容检查，首次解析失败保留，性能见 KV-07B1 |
 | [KV-07D](#kv-07d) | DMA 连续区段合并（DMA Merged） | 待实现 | 待双向搬运验证 | 未验收 | 按[卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer)和[回载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch)规则核对实际拷贝次数、数据内容和边界 |
 | [KV-07D1](#kv-07d1) | DMA 合并前后与 Kernel 的性能对照 | 待补充对照用例 | 待目标 GPU 实测 | 未验收 | 复用[搬运测试矩阵](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#transfer)，比较 GPU 空闲和计算繁忙时的提交次数、延迟及有效带宽 |
@@ -827,7 +830,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-13B](#kv-13b) | 普通 DP 的 Decode KV 前缀缓存 | 分层路径复用各副本本地登记 | [第一批](#kv-20e1) DP2 × TP2，Eager 和 Graph 均通过 | 验收成功 | 原副本复用含生成内容的满页，交叉请求在无历史的副本上重算 |
 | [KV-13C](#kv-13c) | Attention DP/EP 的 Decode KV 前缀缓存 | 分层路径已接入本地 Decode 登记 | 待服务器验证 | 未验收 | 扩展本地分页前缀索引，核对各 Attention 副本按自身历史复用生成内容 |
 | [KV-14](#kv-14) | [按 Token 配置前缀快照间隔](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#snapshot-interval) | 已接入 Token 间隔及混合模型校验 | Python 互斥、[混合布局](#kv-20b8)与[整模最终页长](#kv-20e6)通过 | 验收成功 | 页长 128，间隔 256，核对非对齐拒绝、Token 优先级与缺省行为 |
-| [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 已接入 Qwen3.5 文本调度边界 | [整模重访](#kv-20e6)及[独立停算与前缀续算](#kv-20e8)通过 | 部分通过 | 非 MTP 路径见 KV-20E8，MTP 尚未验证 |
+| [KV-14A](#kv-14a) | 线性注意力按指定位置生成快照 | 已接入 Qwen3.5 文本调度边界 | [整模重访](#kv-20e6)及[独立停算与前缀续算](#kv-20e8)通过 | 部分通过 | [MTP 重访](#kv-20e9)已验证 256、512、768 边界，独立停算点的 MTP 分量对照待核 |
 | [KV-14B](#kv-14b) | [快照生成与卸载入队解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#write-policy) | 已接入 Qwen3.5 快照写入和恢复 | [构造状态](#kv-20b8)、[整模生成](#kv-20e6)与[真实快照回读](#kv-20e7)通过 | 验收成功 | 三策略、两范围、三后端均核对生成位置、备份触发与回读内容 |
 | [KV-15](#kv-15) | [KV 页与快照自动合批卸载](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#batch-transfer) | 已接入同批任务合并及尾批提交 | [第一批](#kv-20b1)跨请求主机合批和尾批通过 | 部分通过 | 待核不兼容任务隔离、实际搬运区段及快照 |
 | [KV-15A](#kv-15a) | [卸载队列优先级与写入策略解耦](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#offload-queue) | 已接入受阻任务提升与同级 FIFO | [第四批](#kv-20b5)三种策略先回收 C 时均先写 C | 部分通过 | 待核两页缺口下的合批及无缺口时的调度 |
@@ -863,7 +866,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19E4B](#kv-19e4b) | TP2 Eager 正式决策 | 513 Token | 2026-12-22 用户回传 CUDA 12 版 NCCL 复测 5/5 PASS，退出码 0 | 验收成功 | E3 全量回载 35/35，估时 31 次、默认 4 次，复用 17920 Token |
 | [KV-19E4C](#kv-19e4c) | 正式多卡决策续跑 | TP2 Eager 1920、TP2 Graph 和 TP4 Eager、Graph 两种长度 | 2026-12-22 用户回传 35/35 PASS，退出码 0 | 验收成功 | 七组 E3 各全量回载 35 次，其中估时 31 次、默认 4 次 |
 | [KV-19F](#kv-19f) | [跨批次预取与共享传输预算](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-batch) | 已接入线程单候选预取及模型内在途预算 | [预取放弃](#kv-20b2)、[已完成及在途任务](#kv-20b4)复用通过，先提交的当前读取可先完成 | 部分通过 | 待核正式调度器跨批次的时间预算、优先级及同链路竞争 |
-| [KV-19G](#kv-19g) | [动态回载策略性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-benchmark) | TP1/2/4 Eager、Graph 及 TP1 两种复用比例的同卡 H2D 对照 | [本阶段收尾](../docs/performance/kv_hierarchical_cache.md#reload-final)，第十四至十七轮 80/80，E3 全量回载 560/560 | 部分通过 | 513、1920 Token 串行对照已完成。独立调度实验见 KV-19H1，8192 Token 与正式跨批次预取仍未覆盖 |
+| [KV-19G](#kv-19g) | [动态回载策略性能对照](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#reload-benchmark) | TP1/2/4 Eager、Graph 及 TP1 两种复用比例的同卡 H2D 对照 | [本阶段收尾](../docs/performance/kv_hierarchical_cache.md#reload-final)，第十四至十七轮 80/80，E3 全量回载 560/560 | 部分通过 | 513、1920 Token 串行对照已完成。独立调度实验见 KV-19H1，8192 [线程组](#kv-19g18)通过，[进程组](#kv-19g17)受限，正式跨批次预取待测 |
 | [KV-19G1](#kv-19g1) | Qwen3-1.7B 短前缀动态回载决策核查 | 核对六组 14 个 Rank 及 TP1 连续回放 | 2026-12-21 用户回传 5/5 PASS，总退出码 0 | 验收成功 | 已确认正式测量的 35 次 CPU 命中均选择重算，仅验收行为核查 |
 | [KV-19G2](#kv-19g2) | Qwen3 动态回载成本估算偏差定位 | 单卡只改带宽采样后，E3 全量回载从 0/35 变为 35/35 | 2026-12-21 用户回传第六轮 5/5 PASS，总退出码 0 | 验收成功 | 限原负载偏差定位，独立诊断副本未合入正式代码 |
 | [KV-19G2A](#kv-19g2a) | TP1 Eager 回载估时与等待采集 | 独立诊断程序，区分预热和正式命中 | 2026-12-21 用户回传第五轮 5/5 PASS，总退出码 0 | 验收成功 | 限决策与主机计时采集，未测设备侧传输时间 |
@@ -882,6 +885,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19G14](#kv-19g14) | 正式 TP1 Graph 对照数据归档 | 513 和 1920 Token | 2026-12-22 用户回传第十五轮首次运行的 10 个用例明细 | 验收成功 | E3 全量回载 70/70，命中 TTFT 中位数较强制重算降低 86.859% 和 81.986% |
 | [KV-19G15](#kv-19g15) | 同卡 H2D 竞争下的动态回载 | TP1 Eager，1920 Token，无背景流量和持续 H2D 各 5 种策略 | 2026-12-22 用户回传第十六轮 10/10 PASS，退出码 0 | 验收成功 | E2 回载跨度增至 1.355 倍，E3 两组均全量回载 35/35，未触发重算 |
 | [KV-19G16](#kv-19g16) | 降低前缀复用比例后的动态决策 | TP1 Eager，1024 Token 可复用、896 Token 新输入 | 2026-12-22 用户回传第十七轮 10/10 PASS，退出码 0 | 验收成功 | 两组均全量回载 35/35，加压后 E3 命中 TTFT 中位数较强制重算降低 39.178% |
+| [KV-19G17](#kv-19g17) | 第十六批进程版 8192 Token 重访 | 输入超出进程上限 | 1 FAIL、3 SKIP，退出码 1 | 未通过 | 依赖 [EP-14](#ep-14) 上下文长度方案 |
+| [KV-19G18](#kv-19g18) | 第十六批线程版 8192 Token 重访 | 8064 Token 可复用 | 4/4 PASS，54/54 exact | 验收成功 | 5 次均全量，估时 1、默认 4，首 Token 中位数 152.926 ms |
 | [KV-19H1](#kv-19h1) | 部分回载能否降低首 Token 时延 | 独立 TP1 调度实验，CPU 命中 512 Token，伴随 640 Token 真实预填充 | 用户回传恢复汇总 3/3，五次均部分回载 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 16.800% |
 | [KV-19H2](#kv-19h2) | 主动重算能否降低首 Token 时延 | 串行 TP1，CPU 命中 512 Token，无伴随计算 | 用户回传恢复汇总 3/3，五次均主动重算 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 21.043% |
 | [KV-20A](#kv-20a) | 分层缓存原生构建 | 已接入 CMake | 原四个独立目标、进程生成器与 worker 已运行，[第一批](#kv-20a3)补齐线程库 | 验收成功 | 限原定构建范围，新增页检查目标另见 [KV-20B2](#kv-20b2) |
@@ -912,6 +917,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-20E6](#kv-20e6) | 第十一批 Qwen3.5-4B 整模快照与重访 | 单卡 FP16，无缓存、仅 Prompt、含 Decode | 3/3 PASS，6/6 exact | 验收成功 | 最终页长 128，重访时两组均从 CPU 复用 384 Token |
 | [KV-20E7](#kv-20e7) | 第十二批 Qwen3.5-4B 快照备份时机及内容 | 18 组策略组合及无缓存基准 | 复测 19/19 PASS，36/36 exact | 验收成功 | 45 份快照共 1,203,240,960 字节零差异 |
 | [KV-20E8](#kv-20e8) | 第十三批 Qwen3.5-4B 独立停算与前缀续算 | 非 MTP，分块配置 128、256、512 | 17/17 PASS，10/10 exact | 验收成功 | 同分块 10 份快照 267,386,880 字节零差异，续算实际命中 256 |
+| [KV-20E9](#kv-20e9) | 第二十批 Qwen3.5-4B 单草稿快照重访 | 仅输入和含生成两种写入范围 | 3/3 PASS，6/6 exact | 验收成功 | 实际执行 MTP 验证，换入 512 后继续生成 |
 | [KV-20F](#kv-20f) | 容量及传输压力 | 三组压力序列，LRU 与 ARC | 2026-12-21 用户回传 stress 6/6 PASS | 验收成功 | 限反复淘汰、回载、容量及传输错误检查，长稳另见 KV-20G |
 | [KV-20G](#kv-20g) | ST-10 分层缓存长稳 | [四卡独立 TP1，30 分钟](../test/distributed/start_hicache_soak.sh) | 2026-12-22 用户回传 [NCCL 2.29.7 复验](#kv-20g7) 4/4，退出码 0 | 验收成功 | 仅限四个独立会话。2.28.3 首轮通过 2/4，保留两项失败 |
 | [KV-20G1](#kv-20g1) | Graph 长稳 | LRU、ARC 各 1 个会话 | NCCL 2.29.7 复验 2/2 PASS | 验收成功 | 首末段 RSS 中位数分别增加 0.027、0.020 MiB，显存持平 |
@@ -934,8 +940,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-20H4B](#kv-20h4b) | DT-02 同一分量连续两次提交失败 | 两卡交替注入 | 4/4 PASS | 验收成功 | 每个目标请求尝试 2 次后整组报错，输出 0 Token，会话失效，进程均已回收 |
 | [KV-20H5](#kv-20h5) | TP2 回载期间发出取消后的安全清理 | Dense TP2，Eager、Graph | 2026-12-22 用户回传 8/8 PASS，32/32 生成对照 exact，退出码 0 | 验收成功 | 4 次取消均零输出，引用检查、活动页释放、同会话热读、清空后冷读及进程回收通过 |
 | [KV-20H5A](#kv-20h5a) | 最后一个依赖请求取消后停止多余提交 | Dense TP2，已接入分批检查与全组表决 | 2026-12-22 用户回传 V100 10/10 PASS，50/50 exact，退出码 0 | 验收成功 | Eager、Graph 各两组提前取消均新增 0 批，重访各卡均重新回载 56 批。迟到取消按已完成页处理 |
-| [KV-20I](#kv-20i) | 清理 C.67127049 上的 Qwen3-1.7B | 用户已授权在最后一次使用后删除 | [纯 Decode 满页](#kv-13a)已结束，仍用于[逐层回载性能对照](#kv-19d) | 未验收 | 无任务占用且后续不再使用时清理，仅限本次下载的模型文件 |
-| [KV-20J](#kv-20j) | KV 分层缓存性能结果独立归档 | [Markdown 汇总](../docs/performance/kv_hierarchical_cache.md)及 [XLSX 明细](../docs/performance/kv_hierarchical_cache.xlsx) | 已核对 36 个测量目录、47 组结果及 27 张工作表 | 验收成功 | 322 个用例含两轮长稳 8 项，保留首轮 2 项失败。第十三轮功能检查另计 |
+| [KV-20I](#kv-20i) | 清理 C.67127049 上的 Qwen3-1.7B | 用户已授权在最后一次使用后删除 | [纯 Decode 满页](#kv-13a)已结束，仍用于线程调度及写入策略验证 | 未验收 | 无任务占用且后续不再使用时清理，仅限本次下载的模型文件 |
+| [KV-20J](#kv-20j) | KV 分层缓存性能结果独立归档 | [Markdown 汇总](../docs/performance/kv_hierarchical_cache.md)及 [XLSX 明细](../docs/performance/kv_hierarchical_cache.xlsx) | 已核对 32 张工作表 | 验收成功 | 历史 322 项保留首轮长稳两项失败，另含逐层回载 5、线程长前缀 4、实际页搬运 81 和并发卸载 10 项 |
 | [KV-20K](#kv-20k) | 整个 KV 测试结束后停止 Vast.ai 实例 | C.67127049 | 2026-12-22 用户授权 | 待执行 | 全部批次结束并核对剩余项、证据和推送后停机，保留磁盘 |
 | [RT-01](#rt-01) | 实例内路由统一与默认 load | 部分实现（PD/配置已接入） | 待验证 | 未验收 | 核对完整服务共用与默认/显式策略 |
 | [RT-02](#rt-02) | 健康副本轮询与忙碌目标排队 | 待核对 | 待核对 | 未验收 | 核对两类后端与完整服务的覆盖 |
@@ -10487,6 +10493,30 @@ CPU KV 均覆盖 768 Token 时，最近的共同快照在 512 则恢复至 512�
 <a id="kv-20b11"></a>
 
 **2026-12-22 第十五批记录**　[快照地址布局](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-state-layout)在 C.67127049 的 GPU 0 上执行，推理基线 `15ebff0f`，目录 `20261222T150742Z_kv_layout35_efeee09b`，PID 176639，12/12 PASS，退出码 0。第十三批 Qwen3.5-4B 真实状态每层为 65,536 和 1,048,576 字节两份。三种配置分别命中 Direct、Kernel 和 Direct。累计检查 644,235,264 字节，含源和保护区，最大、平均字节绝对误差均为 0.000，差异数 0。
+
+<a id="kv-19g17"></a>
+
+**KV-19G17｜第十六批进程版长前缀**　C.67127049 目录 `20261222T151051Z_kv_long_a0b997e6`，PID 176752。无缓存输入 8192 被 [2048 Token 上限](../include/distributed/qwen3_limits.h#L8)拒绝，3 个依赖组未运行。未修改进程限制，长前缀线程组单列。
+
+<a id="kv-19g18"></a>
+
+**KV-19G18｜第十六批线程版长前缀**　`20261222T151520Z_kv_long_thread_f7e4e3c2`，PID 176914，退出码 0。Qwen3-1.7B FP16 共 72 请求，含 18 个无缓存基准。每轮计算 128 个新位置，最长、动态每次均回载 924844032 字节。三种策略中位数与五轮样本见[长前缀](../docs/performance/kv_hierarchical_cache.md#kv-long8192)及工作簿 Long8192。
+
+<a id="kv-07b2"></a>
+
+**KV-07B2｜第十七批连续页数**　`20261222T152023Z_kv_iospan_a55568d2`，PID 177100。预制每段 1、2、4、8、16、32 页，256 KiB/页，双端连续和双端离散反序。36 例双向内容与后端均符合预期，退出码 0。
+
+<a id="kv-07b3"></a>
+
+**KV-07B3｜第十八批区段数量**　`20261222T152250Z_kv_iocount_691ae594`，PID 177298。与第十七批互补的 15 组单页形状，三后端 45 例，退出码 0。两批均为 [V100 双向微基准](../docs/performance/kv_hierarchical_cache.md#kv-real-pages)，预先连续的区段不代表 DMA 已自动合并。
+
+<a id="kv-07b4"></a>
+
+**KV-07B4｜第十九批并发卸载**　首次 `20261222T152526Z_kv_busy_45a8691e` 因 CUDA 分配指针类型不匹配未进入测试。修正测试程序后 `20261222T152557Z_kv_busy_retry_c7a082e2`，PID 177589，退出码 0。无背景及每批 16、64、256 段的三种后端同卡并发，核对主机窗口、实际后端、输出和保护区。结论仅适用于[给定背景流量](../docs/performance/kv_hierarchical_cache.md#kv-busy)。
+
+<a id="kv-20e9"></a>
+
+**KV-20E9｜第二十批 MTP 整模快照重访**　`20261222T152733Z_kv_mtp_6db8c5f5`，PID 177860，退出码 0。Qwen3.5-4B 真实权重，[单草稿模式](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#kv-mtp)。两组首个请求各有 104 次草稿验证，CPU 侧仅输入留 256 和 512，含生成再留 768。重访均从 CPU 恢复 512，搬运 45613056 字节、18 批，继续验证 7 次，8 个输出与无缓存基准一致。此次均用默认最长决策。
 
 **其余工作按依赖分批。**
 

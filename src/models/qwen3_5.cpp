@@ -17848,9 +17848,18 @@ namespace weaveinfer {
 
             if (!seqLens.empty()) {
                 ResponseContext *singleContext = tokenContexts.empty() ? nullptr : tokenContexts[0];
+                // 整批都从头预填充时才标定重算速率。命中后缀、草稿验证和多模态耗时不混入。
+                const auto &tiered = model->HostCache();
+                const bool measurePrefill = selectedIsPrompt && !selectedMultimodal &&
+                    tiered && tiered->config.enabled && tokenContexts.size() == seqLens.size() &&
+                    std::all_of(tokenContexts.begin(), tokenContexts.end(), [](const ResponseContext *ctx) {
+                        return ctx && ctx->cacheLen == 0;
+                    }) && std::all_of(seqLens.begin(), seqLens.end(), [](int len) { return len > 1; });
                 dictLocker.unlock();
                 forwardLocker.lock();
 
+                const auto computeBegin = measurePrefill ? std::chrono::steady_clock::now() :
+                    std::chrono::steady_clock::time_point{};
                 Data inputIds(DataType::FLOAT32, {1, (int)ids.size()}, ids);
                 std::vector<int> ret;
                 std::vector<std::vector<int> > acceptedTokenLists;
@@ -18338,6 +18347,13 @@ namespace weaveinfer {
                     }
                 }
 
+                // 分块只上报整次计算，跳过请求消失时产生的结束标记。
+                if (measurePrefill && acceptedTokenLists.size() == seqLens.size() &&
+                    std::all_of(acceptedTokenLists.begin(), acceptedTokenLists.end(),
+                                [](const std::vector<int> &tokens) { return !tokens.empty() && tokens.front() >= 0; })) {
+                    tiered->Observe(ids.size(), std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - computeBegin).count());
+                }
                 forwardLocker.unlock();
                 dictLocker.lock();
 

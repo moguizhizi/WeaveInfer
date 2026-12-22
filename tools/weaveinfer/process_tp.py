@@ -335,7 +335,7 @@ class ProcessTPModel:
         for path in (self.output / 'session').glob('hicache-*.txt'):
             for line in path.read_text().splitlines():
                 key, number = line.split()
-                if ((key.endswith('_tokens') or key.startswith('decisions_')) and
+                if (hicache.is_logical_counter(key) and
                         not hasattr(self.session, '_transport') and path.stem != 'hicache-0'):
                     continue
                 values[key] = values.get(key, 0) + int(number)

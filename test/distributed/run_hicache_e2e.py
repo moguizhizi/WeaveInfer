@@ -26,7 +26,7 @@ def counters(path):
     for f in path.glob("hicache-*.txt"):
         for line in f.read_text().splitlines():
             key, value = line.split()
-            if (key.endswith("_tokens") or key.startswith("decisions_")) and f.stem != "hicache-0":
+            if hicache.is_logical_counter(key) and f.stem != "hicache-0":
                 continue
             values[key] = values.get(key, 0) + int(value)
     return values

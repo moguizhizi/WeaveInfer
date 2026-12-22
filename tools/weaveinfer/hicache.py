@@ -179,3 +179,13 @@ def metrics_text(stats):
         if values.get(denominator, 0):
             values[name] = values.get(numerator, 0) / values[denominator]
     return "".join(f"weaveinfer_hicache_{key} {values[key]}\n" for key in sorted(values))
+
+
+def is_logical_counter(key):
+    """/**
+     * 判断一个指标是否和请求决策一样只取普通 TP 的 Rank 0。
+     * 独立 Attention 副本分别计数，传输字节、等待时间和标定样本按物理分片统计。
+     * @param key worker 输出的原始计数器名称。
+     * @return 普通 TP 汇总时应只取 Rank 0 的指标返回 True。
+     */"""
+    return key.endswith("_tokens") or key.startswith("decisions_") or key in ("calibrated_choices", "fallback_choices")

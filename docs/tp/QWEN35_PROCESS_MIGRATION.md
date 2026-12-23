@@ -6,6 +6,8 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。请求采用[外部 ID 和内部 UUID](#request-id)，按[四个维度记录状态](#request-state)。[只有请求生命周期管理模块可以修改公共请求状态](#request-state-authority)，主状态按[已确认的七条规则](#request-state-transitions)转换。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[其余生命周期规则](#request-lifecycle-design)待讨论。
 
+**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions)
+
 ## 首轮目标
 
 **第一步，让同一个常驻 GPU 工作进程用 Qwen3.5-4B 依次处理短请求 A、长请求 B、原短请求 A。** 复用现有进程协调器，单卡每次处理一个请求，采用 FP16、Eager 和贪心采样。关闭前缀复用、分层缓存、MTP 和 CUDA Graph，保留单次请求内的 KV、卷积和递归状态。先用固定 Token ID 验证计算，再走聊天模板核对输入和输出。
@@ -36,7 +38,30 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 **2026-12-23 用户确认 Qwen3.5 采用一卡一进程。** 每个 TP 副本内，每张参与推理的 GPU 对应一个独立的 C++ 工作进程，TP1 也沿用这一规则。单副本 HTTP 服务使用 N 张 GPU 时，共有 N + 2 个主要进程，包括 1 个 Python 服务进程、1 个 C++ 推理协调进程和 N 个 GPU 工作进程。TP1、TP2、TP4 分别对应 3、4、6 个主要进程。
 
-下表列出目标架构的模块分工。后文的生成示例沿用普通 TP 当前的做法。协调器是否参与每一步 Decode 仍待讨论。
+<a id="fig-processes"></a>
+
+**图 1　单副本 TP4 的六个主要进程**
+
+三个公共模块共用中间的一个 C++ 进程。每张 GPU 对应一个独立的工作进程。切换到 TP1 时保留上面两层，底层只需一个工作进程。
+
+```mermaid
+flowchart TD
+    API["Python 服务进程<br/>接收请求、返回结果"]
+    subgraph Engine["C++ 推理协调进程"]
+        Life["请求生命周期管理"] -->|提供请求状态| Scheduler["请求调度器"]
+        Scheduler -->|执行计划| Coordinator["推理协调器"]
+        Coordinator -->|执行反馈| Life
+    end
+    API <-->|请求、取消与结果| Engine
+    Coordinator <--> W0["工作进程 0<br/>GPU 0"]
+    Coordinator <--> W1["工作进程 1<br/>GPU 1"]
+    Coordinator <--> W2["工作进程 2<br/>GPU 2"]
+    Coordinator <--> W3["工作进程 3<br/>GPU 3"]
+    classDef worker fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class W0,W1,W2,W3 worker
+```
+
+下表列出目标架构的模块分工。图中的连线表示通信关系。协调器是否参与每一步 Decode、采样在哪个进程执行以及进程内的线程分工仍待讨论。
 
 | 模块 | 实现与职责 | 迁移边界 |
 | --- | --- | --- |
@@ -83,6 +108,26 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 ### GPU 工作进程的创建、管理与销毁
 
 **2026-12-23 用户确认全项目复用普通 TP 现有的 GPU 工作进程管理机制。** Qwen3.5 沿用以下流程，新增模型无需在进程创建、监控和回收逻辑中增加模型分支。
+
+<a id="fig-worker-lifecycle"></a>
+
+**图 2　协调进程怎样启动、监控和回收工作进程**
+
+下图以常驻服务为例。工作进程组就绪后才加载模型。一次请求结束后，服务可以继续用同一组进程和权重处理下一次请求。
+
+```mermaid
+flowchart TD
+    Start["协调进程<br/>每卡创建一个工作进程"] --> Init["工作进程绑定 GPU<br/>初始化进程组通信"]
+    Init -->|全组就绪| Load["各卡加载本地权重"]
+    Load -->|模型就绪| Serve["常驻处理推理请求<br/>监控心跳与父进程连接"]
+    Serve -->|正常停服| Stop["请求收尾，卸载模型<br/>协调进程通知全组关闭"]
+    Stop --> Exit["工作进程清理资源并退出<br/>协调进程回收子进程"]
+    Serve -->|工作进程异常或心跳失败| Fail["协调进程标记整组失败<br/>尝试终止并限时回收整组"]
+    Serve -->|父进程消失或连接断开| Lost["检测到异常的工作进程<br/>自行退出"]
+    style Serve fill:#e5efff,stroke:#4172ae,color:#173a65
+    classDef fault fill:#fff1d6,stroke:#a96818,color:#603b09
+    class Fail,Lost fault
+```
 
 | 环节 | 复用的现有实现 |
 | --- | --- |
@@ -149,7 +194,28 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 **2026-12-23 用户确认采用统一模型执行接口。** Qwen3、Qwen3.5 及后续模型分别实现下表的七项操作。GPU 工作进程在加载时选择对应的执行器，此后通过公共接口调用。各模型的层计算、权重布局和缓存差异由各自的执行器处理。
 
-执行器是 GPU 工作进程内的 C++ 对象。以生成两个 Token 为例，执行器先处理完整输入，公共采样模块根据末位置的词表分数选出第一个 Token。各卡使用这个 Token 和已有请求状态计算下一轮分数，公共采样模块再选出第二个 Token。分数和 Token 的传递方式取决于[采样执行位置](#sampling-placement)。
+<a id="fig-executor"></a>
+
+**图 3　从公共指令到下一个 Token**
+
+执行器是 GPU 工作进程内的 C++ 对象。每个工作进程在加载时选择一个模型执行器，图中两条分支表示可选实现。公共采样模块按同一套规则处理模型输出，图中只展示数据依赖，[采样执行位置](#sampling-placement)仍待讨论。
+
+```mermaid
+flowchart TD
+    Coordinator["公共推理协调器"] -->|跨进程指令| Worker["GPU 工作进程"]
+    Worker -->|进程内调用| Interface["统一模型执行接口"]
+    Interface -->|加载 Qwen3 时| Q3["Qwen3 执行器"]
+    Interface -->|加载 Qwen3.5 时| Q35["Qwen3.5 执行器"]
+    Q3 --> Scores["本轮词表分数"]
+    Q35 --> Scores
+    Scores --> Sampling["公共采样模块"]
+    Params["请求采样参数<br/>随机数状态"] --> Sampling
+    Sampling --> Token["下一个 Token ID"]
+    classDef shared fill:#e5efff,stroke:#4172ae,color:#173a65
+    class Interface,Sampling shared
+```
+
+以生成两个 Token 为例，执行器先处理完整输入，公共采样模块根据末位置的词表分数选出第一个 Token。各卡使用这个 Token 和已有请求状态计算下一轮分数，公共采样模块再选出第二个 Token。
 
 下表按普通 TP 文本推理说明各项职责。执行器返回本卡词表分片时，分片是否传回协调进程取决于采样方案。具体 C++ 参数类型和返回值在实现时细化。工作进程内部的接口与跨进程消息分别定义，首次接入可复用[现有协议 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)中语义相同的操作。新增模型标识或能力字段时同步更新两端版本与校验。
 
@@ -182,11 +248,34 @@ Python 服务进程负责客户端连接、请求提交、取消转发和结果�
 | 外部请求 ID（字符串） | 保留现有 HTTP 机制。客户端可通过 [X-Request-ID 指定 qwen3_process_server.py:599](../../tools/weaveinfer/qwen3_process_server.py#L599)，未提供时由[服务入口生成 qwen3_process_server.py:186](../../tools/weaveinfer/qwen3_process_server.py#L186) | 供客户端关联请求、响应和查询。请求排队或执行期间，服务入口[拒绝重复的外部 ID qwen3_process_server.py:194](../../tools/weaveinfer/qwen3_process_server.py#L194)。请求结束后允许复用 |
 | 内部请求 ID（128 位 UUID v4） | 服务入口在请求通过校验后、选择副本和入队之前独立生成一次，客户端不能指定 | 从接收请求到资源回收完成，同一请求跨进程、跨副本沿用同一个 UUID。每次新提交都生成新 UUID，C++ 内部用固定 16 字节的二进制表示 |
 
-入口记录两个 ID 的对应关系。调度器、协调器和各 GPU 工作进程沿用内部 UUID，关联排队、Prefill、每轮 Decode、取消、异常、资源回收和日志。各卡无需重新编号。
+<a id="fig-request-id"></a>
+
+**图 4　复用外部 ID 时如何区分两次提交**
+
+请求 A 结束后，客户端可以再次使用 `chat-001`。图中用 A、B 简写两个不同的内部 UUID。每次提交只在入口生成一次 UUID，协调进程和各卡沿用同一个值。
+
+```mermaid
+sequenceDiagram
+    participant Client as 客户端
+    participant API as Python 服务入口
+    participant C as C++ 协调进程
+    participant W as 各 GPU 工作进程
+    Client->>API: 提交 chat-001
+    API->>API: 校验后生成 UUID A
+    API->>C: 提交请求，携带 UUID A
+    C->>W: 各卡沿用 UUID A
+    Note over Client,W: 请求 A 结束，外部 ID 可再次使用
+    Client->>API: 再次提交 chat-001
+    API->>API: 校验后生成 UUID B
+    API->>C: 提交请求，携带 UUID B
+    C->>W: 各卡沿用 UUID B
+```
+
+入口记录两个 ID 的对应关系。调度器、协调器和各 GPU 工作进程沿用内部 UUID，关联排队、Prefill、每轮 Decode、取消、异常、资源回收和日志。
 
 同一请求可以执行多轮 Decode，每轮的指令序号会变化，请求 UUID 保持不变。[会话 ID 和指令序号 process_protocol.h:53](../../src/distributed/process_protocol.h#L53)继续分别标识进程组会话和单次指令。GPU 资源槽位可复用，单独管理。两条通信链路如何编码 UUID 留给[协议设计](#ipc-design)讨论。
 
-**取消必须定位到一次具体提交。** 例如请求 A 结束后，请求 B 复用了外部 ID `chat-001`。A 的迟到取消消息只能匹配 A 的内部 UUID，不能取消 B。[现有 HTTP 取消入口 qwen3_process_server.py:568](../../tools/weaveinfer/qwen3_process_server.py#L568)仅按外部 ID 查找请求。外部 ID 复用后，仅凭这个值无法区分两次提交。如何让客户端精确指定目标并兼容现有接口，留在[取消处理](#request-lifecycle-design)中讨论。
+**取消必须定位到一次具体提交。** 图 4 中，A 的迟到取消消息只能匹配 UUID A，不能取消 B。[现有 HTTP 取消入口 qwen3_process_server.py:568](../../tools/weaveinfer/qwen3_process_server.py#L568)仅按外部 ID 查找请求。外部 ID 复用后，仅凭这个值无法区分两次提交。如何让客户端精确指定目标并兼容现有接口，留在[取消处理](#request-lifecycle-design)中讨论。
 
 <a id="request-state"></a>
 
@@ -210,7 +299,7 @@ Python 服务进程负责客户端连接、请求提交、取消转发和结果�
 | `RELEASED` | 已归还 | 已归还该请求持有的资源或解除相应引用，共享缓存可以继续保留 |
 | `UNKNOWN` | 状态未知 | 因进程或通信故障无法确认资源安全性，禁止直接复用 |
 
-例如，TP2 请求在解码期间确认取消，主状态可为 `FINISHING`，执行阶段仍为 `DECODE`，结束原因为 `CANCELLED`。若 Worker 0 已确认停止访问但尚未归还资源，Worker 1 的异步拷贝仍在访问该请求的缓存，则分别记录 `QUIESCENT` 和 `DRAINING`。等待范围仅覆盖可能访问该请求待回收资源的任务，无需等整张 GPU 空闲。
+等待范围仅覆盖可能访问该请求待回收资源的任务，无需等整张 GPU 空闲。各卡回收进度不同的例子见[图 5](#fig-state-authority)。
 
 <a id="request-state-authority"></a>
 
@@ -220,13 +309,56 @@ Python 服务进程负责客户端连接、请求提交、取消转发和结果�
 
 其他模块通过事件或执行结果提供更新依据。调度器读取请求状态、报告调度决定，推理协调器汇总各卡的执行结果和异常。GPU Worker 和模型执行器维护本卡计算状态并报告资源使用和回收进度。即使与生命周期管理模块处于同一进程，调度器和协调器也不能直接改写公共请求对象中的状态。
 
-例如，客户端发起取消时，Python 服务转发取消请求。请求生命周期管理模块依据该请求的内部 UUID 处理取消事件，并根据各卡反馈更新资源回收状态。收到取消请求本身不能证明 GPU 已停止访问或资源已归还。多个事件的处理顺序与各卡资源回收状态的判定见[待讨论事项](#request-lifecycle-design)，[线程分工与同步方式](#batching-and-threads)另行讨论。
+<a id="fig-state-authority"></a>
+
+**图 5　谁能修改公共请求状态**
+
+以 TP2 请求在解码期间确认取消为例。上半部分展示各模块提供的信息，下半部分展示同一时刻的四个状态维度。图中只有请求生命周期管理模块写入公共请求对象。
+
+```mermaid
+flowchart TD
+    API["Python 服务"] -->|转发取消请求| Life["请求生命周期管理模块"]
+    Scheduler["请求调度器"] -->|报告调度决定| Life
+    Coordinator["推理协调器"] -->|汇总各卡反馈| Life
+    Life -->|更新四个维度的状态| Request["公共请求对象<br/>按内部 UUID 定位"]
+    Request --- Main["请求主状态<br/>FINISHING"]
+    Request --- Phase["执行阶段<br/>DECODE"]
+    Request --- Reason["结束原因<br/>CANCELLED"]
+    Request --- Resources["资源回收状态<br/>按卡记录"]
+    Resources --- W0["Worker 0<br/>QUIESCENT"]
+    Resources --- W1["Worker 1<br/>DRAINING"]
+    style Life fill:#e5efff,stroke:#4172ae,color:#173a65
+    style W0 fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style W1 fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+Worker 0 已停止访问，但仍持有资源。Worker 1 的异步拷贝仍在访问该请求的缓存。两张卡都尚未归还资源。多个事件的处理顺序与各卡资源回收状态的判定见[待讨论事项](#request-lifecycle-design)，[线程分工与同步方式](#batching-and-threads)另行讨论。
 
 <a id="request-state-transitions"></a>
 
 ### 2.2 请求主状态转换
 
 **2026-12-23 用户确认只允许下表中的七种主状态转换，未列出的转换一律禁止。** 请求对象创建时的初始状态为 `CREATED`。只有[请求生命周期管理模块](#request-state-authority)可以依据触发条件更新主状态，见 [TP-04Y](../../project/TODO.md#tp-04y)。
+
+<a id="fig-transitions"></a>
+
+**图 6　五种主状态与七条允许的转换**
+
+正式抢占让请求回到等待队列，重新准入后可以继续运行。取消和异常都进入收尾流程。图中每条箭头对应下表的一条规则。
+
+```mermaid
+flowchart TD
+    CREATED["CREATED<br/>已创建"] -->|正常入队| WAITING["WAITING<br/>等待调度"]
+    WAITING -->|首次或再次准入| RUNNING["RUNNING<br/>执行中"]
+    RUNNING -->|正式抢占| WAITING
+    CREATED -->|入队前取消或异常| FINISHING["FINISHING<br/>收尾中"]
+    WAITING -->|排队时取消、超时或异常| FINISHING
+    RUNNING -->|结束、取消、超时或异常| FINISHING
+    FINISHING -->|清理与资源回收完成| FINISHED["FINISHED<br/>已结束"]
+    style WAITING fill:#e5efff,stroke:#4172ae,color:#173a65
+    style RUNNING fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style FINISHING fill:#fff1d6,stroke:#a96818,color:#603b09
+```
 
 | 当前状态 | 目标状态 | 触发条件 |
 | --- | --- | --- |

@@ -313,8 +313,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O](#tp-04o) | [采样执行位置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 待讨论 | 待确定评估方案 | 未验收 | 比较协调进程 CPU 采样与工作进程 GPU 采样的结果一致性、通信成本和延迟 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，待实现 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论公共指令与消息格式、能力扩展、两条链路的编码和 GPU 集合通信管理边界 |
-| [TP-04R](#tp-04r) | 全项目共用一套请求生命周期管理框架 | 已确认[公共框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)，待实现 | 待验证 | 未验收 | 核对各模型的正式推理入口是否复用同一框架 |
-| [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论请求标识和状态定义、状态转换、取消与超时及异常处理、请求结束与资源回收、模型特有资源分工 |
+| [TP-04R](#tp-04r) | 全项目共用一套请求生命周期管理框架 | 已确认[请求生命周期管理与调度器、协调器同进程部署](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)，待实现 | 待验证 | 未验收 | 核对各模型是否复用公共框架，且每个副本的三个模块均在其 C++ 推理协调进程中运行 |
+| [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | [1.1 请求 ID](#tp-04t)、[1.2 请求状态定义](#tp-04u)、[2.1 状态修改权限](#tp-04v)、[2.2 主状态转换](#tp-04y) 已确认 | 待确定验证方案 | 未验收 | 从 2.3 执行阶段转换继续讨论，后续包括结束原因、资源回收状态、各维度一致性、取消与异常处理、请求结束及模型特有资源分工 |
+| [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已确认保留外部 ID，内部统一使用 UUID v4，待实现 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
+| [TP-04U](#tp-04u) | [全项目统一请求状态定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state) | 已确认四个维度独立记录，资源回收状态按 GPU Worker 跟踪，待实现 | 待验证 | 未验收 | 核对同一请求的主状态、执行阶段、结束原因及各卡资源回收状态能否同时准确表达 |
+| [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，待实现 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
+| [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已确认允许 `RUNNING → WAITING → RUNNING`，待实现 | 待验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
+| [TP-04X](#tp-04x) | [抢占策略与状态恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy) | 待讨论 | 待确定验证方案 | 未验收 | 讨论抢占时机和对象、重算与换出换入的选择，以及分层缓存与混合状态恢复如何配合 |
+| [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已确认只允许七种转换，其余禁止，待实现 | 待验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
 
 ### Attention DP/EP
 
@@ -1173,11 +1179,35 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04r"></a>
 
-**TP-04R｜公共请求生命周期管理框架**　2026-12-23 用户确认全项目共用一套[请求生命周期管理框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)。沿各模型正式推理入口核对从创建到结束的请求管理流程是否复用同一框架。
+**TP-04R｜公共请求生命周期管理框架**　2026-12-23 用户确认全项目共用一套[请求生命周期管理框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)。每个副本将请求生命周期管理模块、[请求调度器](#tp-04k)和[推理协调器](#tp-04m)部署在现有的 C++ 推理协调进程内。沿各模型正式推理入口核对框架复用情况，按副本比对三个模块所在进程的 PID。线程分工见 [TP-04L](#tp-04l)，具体生命周期规则见 [TP-04S](#tp-04s)。
 
 <a id="tp-04s"></a>
 
-**TP-04S｜请求生命周期管理的具体设计**　2026-12-23 用户要求将[五个问题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design)合并为一个待讨论事项。讨论资源回收时，重点区分请求已取消、GPU 已停止访问、资源已归还三个时点。[TP-04R](#tp-04r) 确认的范围仅为全项目共用框架。
+**TP-04S｜请求生命周期管理的具体设计**　2026-12-23 用户要求将[五个问题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design)合并为一个讨论事项。[TP-04R](#tp-04r) 记录框架复用和同进程部署，[TP-04T](#tp-04t) 和 [TP-04U](#tp-04u) 分别记录请求标识和状态定义。第 2.1 项的状态修改权限见 [TP-04V](#tp-04v)，第 2.2 项的完整主状态转换规则见 [TP-04Y](#tp-04y)。第 2.3 至 2.6 项讨论其他维度的转换规则和一致性约束。第 3 项需讨论外部 ID 复用时取消接口如何精确指定原请求，以及多个事件的处理顺序。第 4 项讨论多卡资源回收规则，区分请求已取消、GPU 已停止访问、资源已归还三个时点。第 5 项讨论模型特有资源的管理分工。
+
+<a id="tp-04t"></a>
+
+**TP-04T｜全项目统一请求 ID**　2026-12-23 用户确认采用[双层请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id)。保留客户端可指定的外部 ID。入口在校验后、选择副本和入队前独立生成一次 128 位 UUID v4，C++ 内部以 16 字节二进制保存。沿正式入口对照调度、推理、取消、异常和清理日志，核对各进程对同一请求使用相同 UUID，且与会话 ID、指令序号和资源槽位分开管理。复用已结束请求的外部 ID 再次提交，核对新 UUID 与原 UUID 不同，迟到的取消消息不会影响新请求。跨进程编码见 [TP-04Q](#tp-04q)。
+
+<a id="tp-04u"></a>
+
+**TP-04U｜全项目统一请求状态定义**　2026-12-23 用户确认由 C++ 请求生命周期管理模块[独立记录四个维度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state)。按同一内部 UUID 核对主状态、执行阶段、结束原因及每个参与执行的 GPU Worker 的资源回收状态。用解码取消且各卡进度不同的场景检查，确认能分别表达等待在途任务完成（`DRAINING`）、已停止访问（`QUIESCENT`）和已归还（`RELEASED`），并能识别状态未知（`UNKNOWN`）。状态转换与多卡回收规则由 [TP-04S](#tp-04s) 跟踪。
+
+<a id="tp-04v"></a>
+
+**TP-04V｜公共请求状态修改权限**　2026-12-23 用户确认[只有请求生命周期管理模块可以修改公共请求状态](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority)。沿正式推理入口核对调度、执行反馈、取消、异常和回收路径，确认四个维度的公共状态均由该模块更新。区分 Worker 维护的本卡计算状态与公共对象记录的各卡资源回收状态。线程分工另见 [TP-04L](#tp-04l)。
+
+<a id="tp-04w"></a>
+
+**TP-04W｜正式抢占与重新准入的主状态转换**　2026-12-23 用户确认[正式抢占后允许请求重新排队](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption)。按同一内部 UUID 对照两种场景。仅跳过一轮的请求留在运行集合并保持 `RUNNING`。正式抢占的请求退回 `WAITING`，重新准入后回到 `RUNNING`。核对原请求 ID 和已生成 Token 保留，恢复后输出无重复、无遗漏。主状态由[请求生命周期管理模块](#tp-04v)更新。
+
+<a id="tp-04x"></a>
+
+**TP-04X｜抢占策略与状态恢复**　[调度和缓存设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy)需明确触发条件、请求选择、重算或换出换入的适用范围，以及如何借助分层缓存恢复同一位置的 KV Cache、卷积历史和递归状态。[TP-04W](#tp-04w) 的确认范围仅覆盖抢占与重新准入的主状态转换及请求连续性。
+
+<a id="tp-04y"></a>
+
+**TP-04Y｜请求主状态转换规则**　2026-12-23 用户整体确认[第 2.2 项的七种主状态转换及触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions)，未列出的转换一律禁止。核对正常入队、准入、正式抢占、各阶段进入收尾及清理完成的路径。验证进入 `FINISHING` 后只能转到 `FINISHED`，且终态没有后续转换。抢占前后的请求连续性见 [TP-04W](#tp-04w)，抢占策略和状态恢复方案另见 [TP-04X](#tp-04x)。
 
 </details>
 

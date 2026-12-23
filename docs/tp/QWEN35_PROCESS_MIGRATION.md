@@ -2,7 +2,7 @@
 
 Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明如何复用现有进程框架，接入 Qwen3.5 的模型计算和混合注意力状态管理。首轮配置和实施顺序为建议。当前验收状态统一见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
-已确认保留 [Python 服务进程](#python-service)和 [C++ 推理协调进程](#cpp-coordinator)，GPU 采用[一卡一进程](#one-worker-per-gpu)。调度器与协调器在同一 C++ 进程中运行。
+已确认保留 [Python 服务进程](#python-service)和 [C++ 推理协调进程](#cpp-coordinator)，GPU 采用[一卡一进程](#one-worker-per-gpu)，复用[现有工作进程管理机制](#gpu-worker-lifecycle)。调度器与协调器在同一 C++ 进程中运行。
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[请求生命周期管理的具体设计](#request-lifecycle-design)待讨论。
 
@@ -78,7 +78,20 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 **2026-12-23 用户确认将推理协调器与具体模型解耦，全项目共用一套 C++ 协调流程。** 每个副本在已有协调进程中运行自己的协调器实例，独立管理本组 GPU 工作进程。该设计沿用[调度器与协调器同进程](#request-scheduler)的决定。
 
-当前普通 TP 已有可复用的[工作进程创建 process_group.cpp:726](../../src/distributed/process_group.cpp#L726)和[存活监控 process_group.cpp:809](../../src/distributed/process_group.cpp#L809)。协调入口仍直接调用 [Qwen3 加载流程 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)和[生成循环 tp_generate.cpp:158](../../tools/src/tp_generate.cpp#L158)，工作进程也直接创建[具体执行器 tp_worker.cpp:192](../../tools/src/tp_worker.cpp#L192)。
+<a id="gpu-worker-lifecycle"></a>
+
+### GPU 工作进程的创建、管理与销毁
+
+**2026-12-23 用户确认全项目复用普通 TP 现有的 GPU 工作进程管理机制。** Qwen3.5 沿用以下流程，新增模型无需在进程创建、监控和回收逻辑中增加模型分支。
+
+| 环节 | 复用的现有实现 |
+| --- | --- |
+| 创建与初始化 | C++ 协调进程[按设备遍历 process_group.cpp:929](../../src/distributed/process_group.cpp#L929)，通过 [posix_spawn 创建工作进程 process_group.cpp:781](../../src/distributed/process_group.cpp#L781)。各工作进程[绑定 GPU tp_worker.cpp:74](../../tools/src/tp_worker.cpp#L74)，协调进程[等待全组初始化完成 process_group.cpp:962](../../src/distributed/process_group.cpp#L962) |
+| 运行监控 | 协调进程[检查工作进程退出和心跳 process_group.cpp:858](../../src/distributed/process_group.cpp#L858)。工作进程[监控父进程及控制连接 tp_worker.cpp:633](../../tools/src/tp_worker.cpp#L633)，父进程消失或连接断开时自行退出 |
+| 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1432](../../src/distributed/process_group.cpp#L1432)。工作进程[清理资源、应答并退出 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871) |
+| 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:411](../../src/distributed/process_group.cpp#L411)，[尝试终止并限时回收整组工作进程 process_group.cpp:361](../../src/distributed/process_group.cpp#L361) |
+
+进程组就绪后才开始加载模型。现有协调入口仍直接调用 [Qwen3 加载流程 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)和[生成循环 tp_generate.cpp:158](../../tools/src/tp_generate.cpp#L158)，工作进程也直接创建[具体执行器 tp_worker.cpp:192](../../tools/src/tp_worker.cpp#L192)。迁移时，模型执行器选择、权重加载与卸载按[统一模型执行接口](#model-executor)接入，相关控制指令纳入[公共进程通信协议](#ipc-protocol)。单次请求的取消与资源回收留在[请求生命周期管理](#request-lifecycle-design)中讨论。
 
 ### 解耦后的职责边界
 

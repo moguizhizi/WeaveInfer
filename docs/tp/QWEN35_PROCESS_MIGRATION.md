@@ -1,6 +1,6 @@
 # Qwen3.5 进程后端迁移设计方案
 
-Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明如何复用现有进程框架，接入 Qwen3.5 的模型计算和混合注意力状态管理。已确认的设计包括[保留 Python 服务进程](#python-service)和[统一模型执行接口](#model-executor)，首轮配置和实施顺序为建议。当前验收状态统一见 [TP 主表](../../project/TODO.md#tp-checklist)。
+Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明如何复用现有进程框架，接入 Qwen3.5 的模型计算和混合注意力状态管理。已确认的设计包括[保留 Python 服务进程](#python-service)、[保留现有 C++ 推理协调进程](#cpp-coordinator)、[一卡一进程](#one-worker-per-gpu)、[全项目共用一套请求调度框架，调度器与协调器同进程部署](#request-scheduler)和[统一模型执行接口](#model-executor)。首轮配置和实施顺序为建议。当前验收状态统一见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
 ## 首轮目标
 
@@ -22,17 +22,48 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 <a id="python-service"></a>
 
-**2026-12-23 用户确认保留现有 Python 服务进程。** Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。请求排队和推理调度在 Python 与 C++ 之间如何分工，留到调度设计时讨论。
+**2026-12-23 用户确认保留现有 Python 服务进程。** Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。推理调度由 C++ 进程内的公共调度器负责，HTTP 入口的排队、限流与取消如何衔接仍待讨论。
+
+<a id="cpp-coordinator"></a>
+
+**2026-12-23 用户确认保留现有独立的 C++ 推理协调进程。** Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 qwen3_process_session.py:238](../../tools/weaveinfer/qwen3_process_session.py#L238)，协调器[启动进程组 tp_generate.cpp:651](../../tools/src/tp_generate.cpp#L651)，由进程组[按设备创建 GPU 工作进程 process_group.cpp:929](../../src/distributed/process_group.cpp#L929)。
+
+<a id="one-worker-per-gpu"></a>
+
+**2026-12-23 用户确认 Qwen3.5 采用一卡一进程。** 每个 TP 副本内，每张参与推理的 GPU 对应一个独立的 C++ 工作进程，TP1 也沿用这一规则。单副本 HTTP 服务使用 N 张 GPU 时，共有 N + 2 个主要进程，包括 1 个 Python 服务进程、1 个 C++ 推理协调进程和 N 个 GPU 工作进程。TP1、TP2、TP4 分别对应 3、4、6 个主要进程。
+
+下表列出目标架构的模块分工。后文的生成示例沿用普通 TP 当前的做法。Qwen3.5 的采样位置和协调器是否参与每一步 Decode 仍待讨论。
 
 | 模块 | 实现与职责 | 迁移边界 |
 | --- | --- | --- |
 | 命令行、Python 接口和 HTTP | Python 解析配置、套用模板、分词、提交请求、转发取消和流式结果 | 统一识别模型与能力，避免命令行和模型工厂各自选择后端。现有分支见 [cli.py:119](../../tools/weaveinfer/cli.py#L119)、[util.py:659](../../tools/weaveinfer/util.py#L659) |
-| 每个副本的协调器 | C++ 管理进程组、请求顺序、采样、结束和异常回收 | 沿用[生成循环 qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80)和[异常清理 qwen3_generation.cpp:130](../../src/distributed/qwen3_generation.cpp#L130)。TP1 也有一个独立 GPU 工作进程 |
+| 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，复用[公共请求调度框架](#request-scheduler) |
+| 每个副本的协调器 | C++ 管理进程组、下发执行计划、汇总结果并处理异常 | 参考现有[生成循环 qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80)和[异常清理 qwen3_generation.cpp:130](../../src/distributed/qwen3_generation.cpp#L130) |
 | 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 从[加载 tp_worker.cpp:183](../../tools/src/tp_worker.cpp#L183)和[执行 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)分离模型选择。传请求数据与分片结果，进程间不传 C++ 对象地址 |
-| 模型执行器 | C++ 组织本卡权重、层计划、请求状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。模型返回末位置的本地 FP32 词表分片，采样由协调器执行一次 |
+| 模型执行器 | C++ 组织本卡权重、层计划、请求状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
 | 构建和发布 | CMake 划分共用核心、各模型计算、进程程序和兼容接口，Python 负责装包 | 现有进程层会链接核心对象，见 [CMakeLists.txt:885](../../CMakeLists.txt#L885)、[CMakeLists.txt:918](../../CMakeLists.txt#L918)。先拆清依赖，再删除专用调度与打包项，保留共用组件 |
 
 取消的是旧的推理调度方式。CPU 算子线程池、异步 I/O、服务并发等可以继续使用线程。判断是否迁移成功，要查实际运行的请求循环和资源所有者。若工作进程调用旧的[请求入口 basellm.cpp:2878](../../src/models/basellm.cpp#L2878)，仍会启动旧调度循环。
+
+<a id="request-scheduler"></a>
+
+## 公共请求调度框架
+
+**2026-12-23 用户确认全项目共用一套请求调度框架，调度器与协调器部署在同一个 C++ 推理协调进程中。** 每个副本沿用现有协调进程，无需新增调度进程。各模型复用公共调度流程，不同副本可以各自维护请求队列和运行状态。
+
+两个模块保持独立职责。调度器根据请求状态和资源预算决定本轮执行哪些请求、每个请求处理多少 Token。协调器将计划下发给 GPU 工作进程，汇总执行结果并反馈给调度器。
+
+当前普通 TP 的 HTTP 服务仍在 Python 中[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:364](../../tools/weaveinfer/qwen3_process_server.py#L364)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。
+
+<a id="batching-and-threads"></a>
+
+### Continuous Batching（连续批处理）、线程设计与预期收益（待讨论）
+
+本项由 [TP-04L](../../project/TODO.md#tp-04l) 跟踪。进程归属已确定，以下问题留待讨论。
+
+1. **是否采用连续批处理？** 当请求 A 正在解码、请求 B 刚到达时，是否允许 B 在 A 结束前加入后续轮次？如何根据 KV 页、卷积和递归状态槽的余量决定准入，并平衡新请求的 Prefill 与已有请求的 Decode？
+2. **如何安排进程内的线程？** 调度器与协调器共用一个事件循环，还是分别使用线程？如果并行准备下一轮计划，谁负责更新请求状态，如何处理取消、资源回收和过期计划？
+3. **如何衡量预期收益与代价？** 同进程可直接交换执行计划和资源状态，省去两个模块之间的跨进程通信。连续批处理可能缩短排队时间、提高吞吐量，分线程可能让调度与 GPU 执行重叠，也会增加同步开销。后续应在相同负载下分别比较各项选择对排队时间、首 Token 延迟、逐 Token 延迟和吞吐量的影响。实际收益尚未测量。
 
 <a id="model-executor"></a>
 

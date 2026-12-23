@@ -313,6 +313,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O](#tp-04o) | [采样执行位置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 待讨论 | 待确定评估方案 | 未验收 | 比较协调进程 CPU 采样与工作进程 GPU 采样的结果一致性、通信成本和延迟 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，待实现 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论公共指令与消息格式、能力扩展、两条链路的编码和 GPU 集合通信管理边界 |
+| [TP-04R](#tp-04r) | 全项目共用一套请求生命周期管理框架 | 已确认[公共框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)，待实现 | 待验证 | 未验收 | 核对各模型的正式推理入口是否复用同一框架 |
+| [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论请求标识和状态定义、状态转换、取消与超时及异常处理、请求结束与资源回收、模型特有资源分工 |
 
 ### Attention DP/EP
 
@@ -1166,6 +1168,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q"></a>
 
 **TP-04Q｜进程通信协议的具体设计**　2026-12-23 用户要求将公共指令集与消息格式、模型特殊能力扩展、两条通信链路的编码格式、GPU 集合通信是否独立管理合并为[一个待讨论事项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design)。[TP-04P](#tp-04p) 确认的范围仅为协议解耦与全项目复用。
+
+<a id="tp-04r"></a>
+
+**TP-04R｜公共请求生命周期管理框架**　2026-12-23 用户确认全项目共用一套[请求生命周期管理框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)。沿各模型正式推理入口核对从创建到结束的请求管理流程是否复用同一框架。
+
+<a id="tp-04s"></a>
+
+**TP-04S｜请求生命周期管理的具体设计**　2026-12-23 用户要求将[五个问题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design)合并为一个待讨论事项。讨论资源回收时，重点区分请求已取消、GPU 已停止访问、资源已归还三个时点。[TP-04R](#tp-04r) 确认的范围仅为全项目共用框架。
 
 </details>
 

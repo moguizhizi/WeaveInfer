@@ -6,7 +6,23 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。请求采用[外部 ID 和内部 UUID](#request-id)，按[四个维度记录状态](#request-state)。[只有请求生命周期管理模块可以修改公共请求状态](#request-state-authority)，分别按已确认的规则更新[请求主状态](#request-state-transitions)和[执行阶段](#execution-phase-transitions)。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[其余生命周期规则](#request-lifecycle-design)待讨论。
 
-**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination) · [19. 重新准入后的共同前缀恢复](#fig-common-restore)
+**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination) · [19. 重新准入后的共同前缀恢复](#fig-common-restore) · [20. 请求收尾与其他任务并行](#fig-request-cleanup) · [21. 跨卡等待的范围](#fig-minimal-sync) · [22. 断连与主动取消](#fig-cancel-target) · [23. 故障影响范围](#fig-fault-scope) · [24. 事件传递与中止协调](#fig-stop-coordination) · [25. 独占资源归还与共享引用解除](#fig-resource-ownership) · [26. 归还确认丢失后的重试](#fig-release-retry) · [27. 请求对象销毁与回收记录清理](#fig-request-retention)
+
+<a id="minimal-sync"></a>
+
+## GPU Worker 独立执行与最小必要同步（顶层设计原则）
+
+**2026-12-24 用户确认，以下七条原则适用于全项目的进程推理架构，覆盖从启动加载、请求执行到资源回收、故障处理和停服的整个生命周期。** 见 [TP-04AC](../../project/TODO.md#tp-04ac)。
+
+1. **各卡独立管理资源并执行本地计算。** 每个 GPU Worker 按执行计划准备、使用和回收本卡资源，自行推进本卡计算。
+2. **各卡独立判断执行条件。** Worker 检查本卡所需资源、输入和依赖。条件未满足时，暂停依赖这些条件的操作，其他已就绪的独立任务可以继续。
+3. **禁止额外引入无数据依赖的全局同步屏障。** 本卡独立准备权重或分配请求资源时，无需等待所有卡完成同一步骤。
+4. **协调器不得阻塞 Worker 可以独立完成的计算。** 协调器按任务下发计划，仅在使用结果时等待相关 Worker，禁止逐层要求全组上报后再放行。
+5. **请求生命周期管理模块等待状态确认期间，不得阻塞无关请求及独立任务。** 例如，A 的资源回收确认尚未收齐时，已准入的 B 可以使用独立可用的资源继续计算。
+6. **仅在必要场景同步。** 跨卡数据依赖、集合通信、全组一致性确认和故障协调只涉及相关参与方。各卡须遵守集合通信顺序，禁止使用未经确认的共同状态或提前复用资源。
+7. **每处跨卡等待都必须明确等待对象、等待原因和解除条件。** 写清哪项操作在等哪些卡的什么结果、缺少结果会影响什么，以及收到哪些确认后才能继续。无法确认时，按故障规则处理。
+
+跨卡等待的具体例子见[图 21 和对照表](#fig-minimal-sync)。发生取消、超时或故障时，按[故障影响范围最小化原则](#lifecycle-stop-scope)确定哪些任务必须停、哪些任务可以继续。现有进程后端的[五处等待](#batching-waits)仍留到连续批处理与线程设计时逐项评审。
 
 ## 首轮目标
 
@@ -16,7 +32,11 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 <a id="development-and-validation"></a>
 
-## 分阶段编码，分项验收
+## 设计讨论与开发安排
+
+**2026-12-24 用户确认，架构、模块职责和资源安全问题逐项讨论，已确认的原则直接沿用。** 接口参数、返回值、错误码等实现细节集中整理成一份建议，一次性确认。
+
+### 分阶段编码，分项验收
 
 2026-12-23 用户明确要求按代码依赖连续开发，后续阶段无需等待上一阶段验收完毕。开发与服务器验证可以并行，具备条件的多项改动可以合并送测，逐项记录结果。
 
@@ -28,7 +48,7 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 <a id="python-service"></a>
 
-**2026-12-23 用户确认保留现有 Python 服务进程。** Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。推理调度由 C++ 进程内的公共调度器负责，HTTP 入口的排队、限流与取消如何衔接仍待讨论。
+**2026-12-23 用户确认保留现有 Python 服务进程。** Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。推理调度由 C++ 进程内的公共调度器负责，Python 服务入口[转发取消事件](#stop-coordination)，排队和限流如何与调度器衔接仍待讨论。
 
 <a id="cpp-coordinator"></a>
 
@@ -96,6 +116,22 @@ flowchart TD
 1. **是否采用连续批处理？** 当请求 A 正在解码、请求 B 刚到达时，是否允许 B 在 A 结束前加入后续轮次？如何根据 KV 页、卷积和递归状态槽的余量决定准入，并平衡新请求的 Prefill 与已有请求的 Decode？
 2. **如何安排进程内的线程？** 请求生命周期管理模块、调度器和协调器共用一个事件循环，还是由多个线程分工？如果并行准备下一轮计划，如何同步状态读取与更新，处理取消、资源回收和过期计划？
 3. **如何衡量预期收益与代价？** 三个模块可以在进程内直接交换请求状态、执行计划和执行结果。连续批处理可能缩短排队时间、提高吞吐量，分线程可能让调度与 GPU 执行重叠，也会增加同步开销。后续应在相同负载下分别比较各项选择对排队时间、首 Token 延迟、逐 Token 延迟和吞吐量的影响。实际收益尚未测量。
+
+<a id="batching-waits"></a>
+
+#### 连续批处理下的五处等待（待讨论）
+
+**2026-12-24 用户确认将以下五处等待留到第 5 项连续批处理与线程设计时一并讨论。** [TP-04L3](../../project/TODO.md#tp-04l3) 跟踪这次评审。下表列出当前 Qwen3 普通 TP 进程后端的行为，Qwen3.5 迁移时的具体处理方式尚未确定。
+
+| 环节 | 当前行为 | 待讨论的问题 |
+| --- | --- | --- |
+| 请求准入 | [开始生成前查询所有 Worker 的请求状态 qwen3_generation.cpp:89](../../src/distributed/qwen3_generation.cpp#L89)，存在活动请求就拒绝启动 | A 正在解码时，依据哪些资源和调度信息决定 B 能否加入下一轮？ |
+| Worker 应答 | 协调器[先向各卡发指令 process_group.cpp:455](../../src/distributed/process_group.cpp#L455)，再[按顺序接收应答 process_group.cpp:478](../../src/distributed/process_group.cpp#L478) | 一张卡回复较慢时，能否先处理其他卡已到达的应答？哪些结果必须收齐才能继续？ |
+| 进程组加锁 | Prefill、Decode 在[持有进程组锁 process_group.cpp:505](../../src/distributed/process_group.cpp#L505)期间[发送指令并等待应答 process_group.cpp:513](../../src/distributed/process_group.cpp#L513) | 哪些操作必须串行？能否缩小锁的范围，同时保证各卡的指令顺序一致？ |
+| 请求收尾 | [生成完成后 tp_generate.cpp:178](../../tools/src/tp_generate.cpp#L178)再次[查询全组并检查请求 KV 是否清空 tp_generate.cpp:112](../../tools/src/tp_generate.cpp#L112) | A 结束时，如何逐请求确认 A 的资源已归还，同时允许 B 继续持有自己的 KV？ |
+| 常驻会话 | C++ 协调进程[读取命令 tp_generate.cpp:459](../../tools/src/tp_generate.cpp#L459)后[同步执行生成 tp_generate.cpp:511](../../tools/src/tp_generate.cpp#L511)，返回后才读取下一条命令 | A 生成期间如何继续接收 B，并将接收请求与调度执行分开？ |
+
+评审时按[最小必要同步原则](#minimal-sync)逐项说明等待对象、原因和解除条件，并核对[协调器与 Worker 的执行约定](#coordinator-execution-scope)和[请求收尾期间继续处理独立任务的约定](#nonblocking-cleanup)。
 
 <a id="chunked-prefill"></a>
 
@@ -188,11 +224,11 @@ flowchart TD
 | --- | --- | --- |
 | 加载与就绪 | 提供各卡加载信息，核对各卡能力、分片范围及通信状态，全组就绪后再接单 | 识别模型配置，选择本卡执行器，按[本卡加载条件](#worker-local-load)独立读取和准备权重，报告加载结果、能力和分片信息 |
 | 执行与反馈 | 接收调度器的执行计划，[按任务下发指令](#coordinator-execution-scope)，仅在需要结果时等待相关 Worker，向调度器反馈进度和资源状态 | 通过[统一模型执行接口](#model-executor)推进本卡各层计算，直接参与必要的集合通信，管理模型特有状态 |
-| 取消与故障 | 协调各卡停止和清理，禁止使用部分结果推进请求。组状态不可信时回收进程组 | 等待在途访问结束，归还本地资源，报告清理结果或失败原因 |
+| 取消与故障 | 按[影响范围](#lifecycle-stop-scope)协调相关卡停止受影响的任务并清理，禁止使用部分结果推进请求。组状态不可信时回收进程组 | 等待在途访问结束，归还本地资源，报告清理结果或失败原因 |
 
 例如恢复前缀时，Qwen3.5 执行器负责判断本卡哪些位置同时具备 KV、卷积历史和递归快照。协调器只根据各卡报告的可恢复位置求交集，无需按模型名称判断缓存结构。
 
-**验收边界**　见 [TP-04M](../../project/TODO.md#tp-04m)。在现有能力范围内，接入新模型只需提供模型适配和执行器，公共协调流程无需新增按模型名称选择的分支。旧消息的兼容转换可放在通信适配层。上表中取消与故障处理的具体分工留待[请求生命周期管理设计](#request-lifecycle-design)讨论。
+**验收边界**　见 [TP-04M](../../project/TODO.md#tp-04m)。在现有能力范围内，接入新模型只需提供模型适配和执行器，公共协调流程无需新增按模型名称选择的分支。旧消息的兼容转换可放在通信适配层。取消与故障处理的分工见[事件传递与中止协调](#stop-coordination)。
 
 <a id="coordinator-execution-scope"></a>
 
@@ -240,7 +276,7 @@ flowchart TD
 
 以下四个问题合并为一个待讨论事项 [TP-04Q](../../project/TODO.md#tp-04q)，具体方案均未确定。
 
-1. **公共指令集与消息格式。** 哪些指令和消息字段需要统一？如何传递已确定的[内部请求 ID](#request-id)，关联请求、应答与错误？
+1. **公共指令集与消息格式。** 哪些指令和消息字段需要统一？如何传递已确定的[内部请求 ID](#request-id)，关联请求、应答与错误？归还指令如何超时和重试，各 Worker 应据此保留[已完成的回收记录](#request-retention)多久？
 2. **模型特殊能力的扩展方式。** MTP、多模态等能力通过扩展字段还是扩展指令支持？如何处理不支持某项能力的接收端？
 3. **两条通信链路的编码格式。** Python 服务与 C++ 协调进程之间、C++ 协调进程与 GPU 工作进程之间，是否分别选择适合各自场景的编码格式？是否沿用前者使用 JSON、后者使用二进制消息的方式？
 4. **GPU 集合通信的管理边界。** NCCL、Custom AllReduce 等是否独立于进程控制协议管理？两者在初始化、同步和故障处理时如何配合？
@@ -279,9 +315,9 @@ flowchart TD
 | 操作 | 输入 | 每卡执行器负责 |
 | --- | --- | --- |
 | 加载模型 `LoadModel` | 模型目录、资源上限及运行选项 | 核对模型与选项，建立本地权重和工作区。各卡模型类型、层计划和词表总长一致，分片范围互相匹配后才对外就绪 |
-| 开始请求 `BeginRequest` | 完整输入 Token、位置起点及容量 | 检查没有活动请求，创建本卡计算所需的请求状态，执行预填充，返回最后位置的词表分片与范围 |
+| 开始请求 `BeginRequest` | 完整输入 Token、位置起点及容量 | 首轮单请求模式下检查没有活动请求。为已准入的请求创建本卡计算状态，执行预填充，返回最后位置的词表分片与范围 |
 | 解码一步 `Decode` | 公共采样模块选定的 Token，传递方式待定 | 使用当前状态执行一次前向，成功后推进位置并返回新分片。任何卡失败时禁止用部分结果采样 |
-| 结束请求 `EndRequest` | 正常结束或取消的原因 | 停止提交，等待已提交的设备访问完成，撤销未提交的缓存记录，归还请求资源。清理失败则整组退出 |
+| 结束请求 `EndRequest` | 请求结束原因 | 停止为该请求提交新计算，确认相关设备访问结束后撤销未提交的缓存记录、归还资源并报告结果。清理失败时上报故障，隔离安全性不明的资源，按[影响范围](#lifecycle-stop-scope)处理。[无关任务可继续执行](#nonblocking-cleanup) |
 | 查询状态 `QueryState` | 查询范围 | 只读报告请求有效长度、缓存占用及资源使用情况 |
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
 | 卸载模型 `UnloadModel` | 关闭当前模型的指令 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
@@ -332,7 +368,7 @@ sequenceDiagram
 
 同一请求可以执行多轮 Decode，每轮的指令序号会变化，请求 UUID 保持不变。[会话 ID 和指令序号 process_protocol.h:53](../../src/distributed/process_protocol.h#L53)继续分别标识进程组会话和单次指令。同一请求的不同资源分配周期用[资源代次](#resource-generation)区分。GPU 资源槽位可复用，单独管理。两条通信链路如何编码 UUID 留给[协议设计](#ipc-design)讨论。
 
-**取消必须定位到一次具体提交。** 图 4 中，A 的迟到取消消息只能匹配 UUID A，不能取消 B。[现有 HTTP 取消入口 qwen3_process_server.py:568](../../tools/weaveinfer/qwen3_process_server.py#L568)仅按外部 ID 查找请求。外部 ID 复用后，仅凭这个值无法区分两次提交。如何让客户端精确指定目标并兼容现有接口，留在[取消处理](#request-lifecycle-design)中讨论。
+**取消必须定位到一次具体提交。** 图 4 中，A 的迟到取消消息只能匹配 UUID A，不能取消 B。断连时核对原请求对象，主动取消存在复用歧义时须提供额外标识，详见[第 3.1 项](#cancel-interface)。
 
 <a id="request-state"></a>
 
@@ -646,7 +682,7 @@ flowchart TD
     style Isolate fill:#fff1d6,stroke:#a96818,color:#603b09
 ```
 
-例如，归还指令发出后通信中断，不能仅凭超时或通信恢复就判定资源已归还。若核实 Worker 已完成归还、只是确认消息丢失，可以直接记录 `RELEASED`，无需重复归还。若只确认访问已停止、请求仍持有资源，则先记录 `QUIESCENT`，再按[正常回收流程](#fig-resource-transitions)完成归还。
+例如，归还指令发出后通信中断，不能仅凭超时或通信恢复就判定资源已归还。若核实 Worker 已完成归还、只是确认消息丢失，可以直接记录 `RELEASED`，无需重复归还，见[图 26](#fig-release-retry)。若只确认访问已停止、请求仍持有资源，则先记录 `QUIESCENT`，再按[正常回收流程](#fig-resource-transitions)完成归还。
 
 <a id="resource-generation"></a>
 
@@ -767,7 +803,7 @@ flowchart TD
 
 1. **抢占后可保留资源。** 创建和首次排队时尚未分配 GPU 请求资源。[正式抢占](#request-preemption)后，请求回到 `WAITING`。保留原资源时可处于 `IN_USE`，确认能安全恢复后才可重新准入。若决定归还，允许在队列中经历 `DRAINING` 和 `QUIESCENT`，完成归还后才可重新准入。
 2. **允许先准入、后分配。** 首次准入或归还后重新准入时，可短暂处于 `RUNNING / UNALLOCATED`。分配成功前禁止提交依赖这些资源的计算。归还后重新分配须使用新的[资源代次](#resource-generation)。
-3. **收尾进度按卡记录。** 进入 `FINISHING` 后，协调器立即停止提交新计算。在 Worker 完成停止提交的操作前，允许短暂保留 `IN_USE`。各卡按[正常回收规则](#fig-resource-transitions)或[异常转换规则](#resource-state-unknown)分别推进。若请求在排队时被取消，从未为它分配资源的卡保持 `UNALLOCATED`。
+3. **收尾进度按卡记录。** 进入 `FINISHING` 后，协调器立即停止为该请求提交新计算。在 Worker 完成停止提交的操作前，允许短暂保留 `IN_USE`。各卡按[正常回收规则](#fig-resource-transitions)或[异常转换规则](#resource-state-unknown)分别推进。若请求在排队时被取消，从未为它分配资源的卡保持 `UNALLOCATED`。
 4. **资源状态未知时停止推理并隔离资源。** 任一参与卡的资源状态变为 `UNKNOWN` 时，受影响的请求进入或保持 `FINISHING`，禁止复用相关资源。恢复通信后只继续核实和清理，已进入收尾的请求不能恢复推理。
 5. **所有参与卡满足条件后才能结束。** 每张卡都须为 `UNALLOCATED`（未占用请求资源）或 `RELEASED`（已归还资源或解除引用），且其余请求清理工作全部完成，才允许 `FINISHING → FINISHED`。若因通信故障等原因无法确认分配结果，须按 `UNKNOWN` 处理，不能当作未分配。
 
@@ -860,8 +896,11 @@ flowchart TD
 
 | 时点 | Worker 0 | Worker 1 | Worker 2 | Worker 3 | 请求主状态 |
 | --- | --- | --- | --- | --- | --- |
+| Worker 2 仍有在途访问 | `RELEASED` | `RELEASED` | `DRAINING` | `RELEASED` | `FINISHING` |
 | Worker 2 已停止访问，尚未归还 | `RELEASED` | `RELEASED` | `QUIESCENT` | `RELEASED` | `FINISHING` |
 | Worker 2 确认归还 | `RELEASED` | `RELEASED` | `RELEASED` | `RELEASED` | `FINISHED` |
+
+这项检查只决定该请求何时结束。各卡可以继续执行已满足条件的其他任务，见[图 20](#fig-request-cleanup)。
 
 <a id="phase-resource-consistency"></a>
 
@@ -940,17 +979,137 @@ sequenceDiagram
 
 图中两卡的本地计算可以重叠，返回顺序也可不同。假设模型有 32 层，每张卡收到一次 Decode 任务即可推进全部 32 层。即使多层都需要集合通信，协调器也无需逐层下发指令。详见[协调器与 Worker 的六条执行约定](#coordinator-execution-scope)。
 
+<a id="cancel-interface"></a>
+
+### 3.1 取消接口与目标定位
+
+**2026-12-24 用户确认保留[双层请求 ID](#request-id)，引擎内部始终按本次提交的 UUID 取消。** 客户端可指定外部 ID，省略时由 Python 服务入口自动生成。排队和执行期间拒绝重复的外部 ID，请求结束后仍可复用。每次提交由服务端独立生成内部 UUID，客户端无需自行生成 UUID。
+
+| 取消入口 | 已确认的目标定位规则 | 现有普通 TP 服务行为 |
+| --- | --- | --- |
+| [普通聊天断连取消](../../project/TODO.md#tp-04s2) | 优先通过中断本次 HTTP 请求取消。Python 服务入口核对该 HTTP 请求绑定的原请求对象，使用该对象绑定的内部 UUID。即使外部 ID 已被新请求复用，也不得改用新请求的 UUID | [流式断连 qwen3_process_server.py:508](../../tools/weaveinfer/qwen3_process_server.py#L508)和[非流式断连 qwen3_process_server.py:605](../../tools/weaveinfer/qwen3_process_server.py#L605)均传入原请求对象，取消前[校验对象身份 qwen3_process_server.py:250](../../tools/weaveinfer/qwen3_process_server.py#L250) |
+| [客户端主动取消](../../project/TODO.md#tp-04s3) | 必须唯一确定本次提交。外部 ID 存在复用歧义时，须额外提供能区分两次提交的标识。缺失、失配或无法确认目标时，不向引擎发送取消指令 | [现有 DELETE 接口 qwen3_process_server.py:568](../../tools/weaveinfer/qwen3_process_server.py#L568)仅按外部 ID 查找当前请求，无法据此区分旧请求和复用该 ID 的新请求 |
+
+确认目标后，Python 服务入口将取消事件与该 UUID 绑定。C++ 请求生命周期管理模块按[状态修改权限](#request-state-authority)和[结束原因裁决规则](#finish-reason-priority)处理。取消不代表 GPU 已停止访问或资源已归还，仍须遵循[请求收尾规则](#nonblocking-cleanup)。两条路径见[图 22](#fig-cancel-target)。
+
+<a id="cancel-interface-details"></a>
+
+#### 取消接口细节（集中确认）
+
+1. **主动取消与旧接口兼容。** 额外标识由谁生成，客户端如何在排队或生成期间取得并传回？服务端如何判断仅凭外部 ID 能否唯一定位提交？旧客户端缺少额外标识且目标有歧义时如何反馈？
+2. **重复和迟到的取消。** 同一提交已收到取消或已经结束时，接口分别返回什么？已确定的结束原因保持不变。
+3. **取消结果反馈。** 接口何时返回，如何让调用方区分已收到取消指令、请求已停止生成和资源已归还？
+
+<a id="lifecycle-stop-scope"></a>
+
+### 故障影响范围最小化（已确认）
+
+**2026-12-24 用户确认，取消、超时和异常只应中止受影响的工作。** 按计算、通信和资源的实际依赖判断范围。下列六条原则与[最小必要同步原则](#minimal-sync)共同适用，见[图 23](#fig-fault-scope)。
+
+1. **请求级故障只处理该请求。** 停止为它安排新计算，其他请求在执行条件满足时继续。
+2. **批次级故障只处理受影响的批次。** 仅该批次结果不可信且共享资源、通信组和设备状态仍可靠时，停止使用该批次的结果，其他批次可以继续。
+3. **进程组级故障只停止受影响的组。** 组状态不可信时停止接单和提交新计算，禁止用部分卡的结果继续推理。
+4. **健康的独立副本继续服务。** 一个 TP 组出错，无需让不依赖故障资源或通信组的副本停机或等待恢复。
+5. **禁止为取消普通请求而终止 GPU Worker。** 已提交的共享计算和集合通信必须遵守原有依赖与通信顺序。
+6. **资源安全性无法确认时必须隔离。** 将受影响的资源标为 [`UNKNOWN`](#resource-state-unknown)，禁止复用。若无法确认共享资源或通信组仍然安全，隔离范围须覆盖依赖它们的任务。
+
+| 场景 | 已确认的处理方式 | 其他任务如何处理 |
+| --- | --- | --- |
+| 用户主动取消 A | 按[内部 UUID](#cancel-interface)停止 A 的后续调度 | B、C 继续 |
+| 客户端断开 A 的连接 | 核对原请求对象，只取消 A | 复用同一外部 ID 的新请求不受影响 |
+| A 超过请求时限 | A 进入收尾，停止为 A 提交新计算 | 请求超时本身不触发整组退出 |
+| A 的参数非法 | 拒绝 A | 已接收的有效请求继续 |
+| A 独占的资源分配明确失败 | 视资源条件等待或终止 A，已获准执行的请求重新排队须遵守[正式抢占规则](#request-preemption) | 确认故障局限于 A 时，其他请求继续。分配结果不明时先隔离 |
+| A、B、C 同批执行时 A 被取消 | 组健康时，按约定顺序安全完成在途批次，丢弃 A 的迟到生成结果，后续批次移除 A | B、C 继续使用有效结果。任何卡都不能单方面跳过本轮集合通信 |
+| 单个 GPU Worker 崩溃 | 停止该 Worker 所属的受影响 TP 组，按[进程组故障流程](#gpu-worker-lifecycle)回收 | 其他健康的独立副本继续服务 |
+| NCCL 集合通信故障 | 协调中止受影响通信组的通信，停止使用不完整的结果 | 停止依赖故障通信组的任务，独立副本继续 |
+| CUDA 上下文发生不可恢复的错误 | 隔离并重建受影响的进程组，重新[确认就绪](#worker-local-load)后才可接单 | 不重启其他健康的独立副本 |
+
+取消 A 后，仍要处理 A 的资源回收确认。若随后发生独立的组级故障，应按组级范围处置，保留 A [已确定的结束原因](#finish-reason-update)，单独上报故障。每个请求仍须满足[请求结束条件](#resource-finish-gate)。
+
+<a id="stop-coordination"></a>
+
+### 3.2 事件传递与中止协调（已确认）
+
+**2026-12-24 用户确认，请求生命周期管理模块统一裁决请求是否结束，推理协调器负责协调相关 GPU Worker 安全停止任务。** 各模块按[故障影响范围](#lifecycle-stop-scope)处理，见[图 24](#fig-stop-coordination)和 [TP-04S11](../../project/TODO.md#tp-04s11)。
+
+| 事件 | 谁发现、向谁报告 |
+| --- | --- |
+| 用户主动取消或客户端断连 | Python 服务入口按[取消目标定位规则](#cancel-interface)核对原请求，向 C++ 请求生命周期管理模块转发带内部 UUID 的取消事件 |
+| 请求超过时限 | 超时检测模块向请求生命周期管理模块报告目标请求超时 |
+| GPU 计算、集合通信或本卡清理失败 | 仍能通信的 Worker 向推理协调器报告故障，协调器将故障及受影响的请求报告给生命周期管理模块 |
+| GPU Worker 崩溃或失联 | 推理协调器通过[进程组监控](#gpu-worker-lifecycle)发现故障，直接报告给生命周期管理模块，无需等待失效 Worker 自行上报 |
+
+**普通取消或请求超时。** 生命周期管理模块按[结束原因优先级](#finish-reason-priority)裁决。确认结束时，将请求转入 `FINISHING` 并写入原因，通知调度器和协调器。调度器不再选取该请求，协调器停止下发该请求的新计算，通知持有其资源或仍有在途任务的 Worker 收尾。
+
+各 Worker 按本卡依赖安全完成已提交的工作，确认相关访问结束后独立归还资源并异步报告进度。普通取消无需强制中断每个 CUDA 算子，也不得额外设置全局同步屏障。若 A 和 B 共用健康的在途批次，各卡按原顺序完成必要的集合通信，保留 B 的有效结果，丢弃 A 的迟到生成结果。无关任务遵循[收尾期间继续执行的规则](#nonblocking-cleanup)。
+
+**通信或进程组故障。** 协调器停止下发受影响的任务，协调仍可响应的参与方中止故障通信。生命周期管理模块逐请求裁决，已确定结束原因的请求保留原值，另行记录故障。各 Worker 报告实际清理结果，协调器逐卡异步转交。生命周期管理模块按请求、Worker 和[资源代次](#resource-generation)核对反馈，无法确认安全的资源按 [`UNKNOWN` 规则](#resource-state-unknown)隔离。
+
+收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。具体消息格式和通信中止机制留给[通信协议设计](#ipc-design)，接口字段、返回值和错误码留待[集中确认](#cancel-interface-details)。
+
+<a id="resource-ownership"></a>
+
+### 4.1 资源所有权（已确认）
+
+**2026-12-24 用户确认以下七条资源所有权原则。** 回收时要区分请求持有的使用权、共享引用和底层物理资源。以[图 25](#fig-resource-ownership)为例，请求 A 结束后，B 仍可使用同一份前缀缓存。
+
+1. **每项资源有且只有一个最终回收责任主体。** 持有者负责交还使用权或解除引用，资源所有者负责判断何时可以复用或销毁底层资源。
+2. **资源所有权与使用权分离。** 请求取得某个 KV 页的独占使用权后，其他请求不得覆盖该页。请求不能自行释放内存池的物理显存。
+3. **请求结束时归还独占资源使用权，解除共享资源引用。** 只解除本次请求持有的引用，保留其他请求的引用。最后一个请求解除引用后，缓存管理器仍可按缓存策略保留该页。
+4. **模型常驻资源不得随普通请求结束而销毁。** 例如，模型权重随模型卸载释放。同一常驻模型可继续处理后续请求。
+5. **公共资源由公共管理器管理，模型特有资源由模型执行器管理。** 例如，公共缓存管理器管理 KV 页池，Qwen3.5 执行器管理卷积历史和递归状态。执行器使用公共池提供的存储时，只归还相应使用权。
+6. **各 GPU Worker 独立管理本卡物理资源。** 本卡的管理器和执行器执行回收操作。[请求生命周期管理模块](#request-state-authority)按卡核对反馈、更新公共状态，无需各卡同时归还。
+7. **归还前确认相关设备访问已结束、引用关系有效，并防止重复归还。** 按[请求 UUID、Worker 和资源代次](#resource-generation)核对本次分配及其持有的具体资源。同一份使用权或引用只归还一次。迟到或重复的消息不得让同一页重复入池、重复扣减引用或影响新一代分配。
+
+**归还确认的含义。** 只有 A 在本卡本次分配中的所有独占使用权都已交还、共享引用都已解除，才能将其资源状态记为 [`RELEASED`](#resource-state-transitions)。其他请求或缓存管理器仍可持有同一物理页。无法确认安全时按 [`UNKNOWN`](#resource-state-unknown) 处理。
+
+<a id="release-idempotency"></a>
+
+### 4.2 资源归还确认与重复回收防护（已确认）
+
+**2026-12-24 用户确认全项目统一采用幂等资源回收机制。** 同一份独占使用权或共享引用只能归还一次。指令可以重试，确认可以重发，重试不能导致页面重复入池或共享引用重复扣减。见 [TP-04S15](../../project/TODO.md#tp-04s15)。
+
+**各 GPU Worker 独立维护本卡回收记录。** 按内部请求 UUID、Worker、[资源代次](#resource-generation)和具体使用权或引用识别归还对象。指令序号用于匹配指令和应答，即使重试使用新的指令序号，仍须核对同一份回收记录。下表描述本卡处理方式，沿用已有的[六种资源状态](#request-state)。
+
+| 本卡核对结果 | 收到归还指令时的处理 |
+| --- | --- |
+| 确认仍由该请求持有，尚未回收 | 只启动一次回收。按[正常回收流程](#resource-state-transitions)确认相关设备访问结束，再归还独占使用权或解除共享引用 |
+| 正在回收 | 继续原回收操作，不重复启动，也不提前报告成功。完成后反馈结果 |
+| 已经归还，记录可核实 | 直接返回本次分配的已归还确认，不再操作资源 |
+| 指令对应旧代次 | 不触碰新代次的资源。旧代次的应答不能用于确认新代次已归还 |
+| 记录缺失或结果无法核实 | 无法确认时上报不确定结果，按 [`UNKNOWN` 规则](#resource-state-unknown)隔离相关资源，禁止盲目重做或推定成功 |
+
+**协调器异步跟踪各卡确认。** 协调器核对应答与指令的对应关系，逐卡转交结果。[请求生命周期管理模块](#request-state-authority)核对请求、Worker 和代次，只有该卡本次分配的全部使用权和引用都已归还，才记录 `RELEASED`。同一卡的重复确认只算一次，不能代替其他卡的确认。无需额外设置跨卡同步屏障，[其他独立任务可以继续](#nonblocking-cleanup)。
+
+若确认丢失导致归还结果不明，生命周期管理模块将对应卡的资源状态记为 `UNKNOWN`。待核实本卡已完成归还，可按[异常转换规则](#resource-state-unknown)转入 `RELEASED`。请求仍须满足[结束条件](#resource-finish-gate)才能进入 `FINISHED`。重试时序见[图 26](#fig-release-retry)。
+
+<a id="request-retention"></a>
+
+### 4.3 请求对象销毁与回收记录保留（已确认）
+
+**2026-12-24 用户确认请求对象和资源回收记录分别管理。** 请求对象可以先销毁，Worker 仍能凭本卡的轻量级记录处理重复归还指令，见[图 27](#fig-request-retention)。
+
+| 对象 | 谁负责 | 何时清理 |
+| --- | --- | --- |
+| [公共请求对象](../../project/TODO.md#tp-04s16) | C++ 请求生命周期管理模块 | 请求已进入 [`FINISHED`](#resource-finish-gate)，结果或结束通知已移交，其他模块及在途回调均不再持有或访问该对象。三个条件同时满足后及时销毁，无需等回收记录过期 |
+| [本卡已完成的回收记录](../../project/TODO.md#tp-04s17) | 各 GPU Worker 独立管理 | 有限期保留。保留期届满且记录不再用于处理在途归还或重试时，在后台异步清理，不阻塞推理，也不等待其他卡 |
+
+回收记录只需保存核对归还操作所需的信息，包括内部请求 UUID、Worker、资源代次、具体使用权或引用、归还结果和时间。记录不持有完整请求对象，也不继续占用已归还的 KV 页。具体保留时长随[通信协议的超时和重试机制](#ipc-design)确定。
+
+**记录清理后仍须防止误回收。** Worker 收到迟到指令时，核对请求 UUID、资源代次和本卡当前持有关系。能确认指令已失效时拒绝执行，保留新使用者的资源。无法核实归还结果时，沿用[第 4.2 项](#release-idempotency)的不确定结果处理规则，禁止盲目归还或推定成功。保留期限只适用于已完成的记录，不能靠超时解除 [`UNKNOWN` 资源的隔离](#resource-state-unknown)。
+
 <a id="request-lifecycle-design"></a>
 
 ### 请求生命周期管理的具体设计
 
-以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项（含[四个维度之间的一致性约束](#state-consistency)）已确认。接下来讨论第 3 项。前文执行接口和下文迁移方案中涉及请求清理与资源分工的描述均供讨论参考。
+以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项已确认。第 3 项已确认取消目标、故障影响范围及事件传递与中止协调的职责。第 4 项已确认请求结束和资源回收的原则。接下来讨论第 5 项模型特有资源的管理。
 
 1. **请求标识和状态定义。** 已确认 [1.1 请求 ID](#request-id) 和 [1.2 请求状态定义](#request-state)。
 2. **请求状态转换规则。** 已确认 [2.1 公共请求状态修改权限](#request-state-authority)、[2.2 请求主状态转换](#request-state-transitions)和 [2.3 执行阶段转换](#execution-phase-transitions)。[2.4 结束原因](#finish-reason)按[统一优先级](#finish-reason-priority)选定，在进入 `FINISHING` 时写入，[一经确定不可修改](#finish-reason-update)。[2.5 资源回收状态转换](#resource-state-transitions)已确认正常路径、[异常转换规则](#resource-state-unknown)和[抢占后重新分配与资源代次](#resource-generation)。[2.6.1 主状态与执行阶段](#phase-validity)、[2.6.2 主状态与结束原因](#finish-reason-consistency)、[2.6.3 主状态与资源回收状态](#state-resource-consistency)和 [2.6.4 执行阶段与资源回收状态](#phase-resource-consistency)均已确认。
-3. **取消、超时和异常处理。** 如何兼容现有取消接口？各模块如何传递取消、超时和异常事件，如何处理迟到的反馈并上报清理故障？各卡如何协调中止受影响的集合通信？同一次裁决中的结束原因选择见[图 9](#fig-finish-reason)。
-4. **请求结束和资源回收。** [请求进入 `FINISHED` 的条件](#resource-finish-gate)已确认。后续讨论如何汇总各卡的回收确认、核对共享资源的引用及安排其余清理工作。
-5. **模型特有资源的管理。** 是否交由各模型执行器管理？以 Qwen3.5 的卷积历史和递归状态为例，公共框架与执行器如何分工？
+3. **取消、超时和异常处理。** 已确认[断连与主动取消的目标定位](#cancel-interface)、[故障影响范围最小化原则](#lifecycle-stop-scope)和[事件传递与中止协调的分工](#stop-coordination)。[接口兼容与反馈](#cancel-interface-details)留待集中确认。同一次裁决中的结束原因选择见[图 9](#fig-finish-reason)。
+4. **请求结束和资源回收。** 已确认[请求进入 `FINISHED` 的条件](#resource-finish-gate)、[收尾期间继续处理独立任务](#nonblocking-cleanup)、[七条资源所有权原则](#resource-ownership)、[归还确认与重复回收防护](#release-idempotency)以及[请求对象销毁与回收记录保留](#request-retention)。
+5. **模型特有资源的管理。** 已确认由各模型执行器管理模型特有资源。后续讨论 Qwen3.5 的资源分配、回收与缓存管理。
 
 ### 请求、模型和工作进程的生命周期
 
@@ -979,7 +1138,7 @@ sequenceDiagram
 
 ## 请求状态如何迁移
 
-**同一请求内**，全注意力层逐步追加分页 KV，线性注意力层更新[卷积历史 qwen3_5.cpp:10133](../../src/models/qwen3_5.cpp#L10133)和[递归状态 qwen3_5.cpp:10981](../../src/models/qwen3_5.cpp#L10981)。每次成功执行后共同推进有效位置。正常结束、取消或失败都要处理这三类状态。等待在途访问结束，再解除页引用和归还状态槽。进程或通信故障使状态不可信时，使整组失效并回收，禁止带着部分状态继续接单。
+**同一请求内**，全注意力层逐步追加分页 KV，线性注意力层更新[卷积历史 qwen3_5.cpp:10133](../../src/models/qwen3_5.cpp#L10133)和[递归状态 qwen3_5.cpp:10981](../../src/models/qwen3_5.cpp#L10981)。每次成功执行后共同推进有效位置。正常结束、取消或失败都要处理这三类状态。等待在途访问结束，再解除页引用和归还状态槽。按[故障影响范围](#lifecycle-stop-scope)隔离安全性不明的资源。进程或通信故障使整个 TP 组状态不可信时，回收受影响的组，禁止带着部分状态继续接单。
 
 **跨请求复用**按单卡快照和多卡共同恢复分别验收。每个 rank 只报告本地 KV 连续覆盖、全部线性层快照有效且输入匹配的位置。取所有 rank 可恢复位置的交集，选取其中满足请求边界的最大位置，预留并确认各卡准备成功后一起启用。没有共同位置时从头计算。回载执行失败另见[回载无法局部恢复时的处理](../../project/TODO.md#kv-19b)。
 
@@ -1014,6 +1173,245 @@ flowchart TD
 ```
 
 第一个确认点决定各卡恢复到哪里，第二个确认点决定依赖这份状态的计算何时可以开始。两个确认点之间，各卡独立回载 KV Cache、卷积历史与递归状态。完整规则见[第 2.6.3 项](#readmission-sync)。
+
+<a id="nonblocking-cleanup"></a>
+
+### 请求收尾期间继续处理独立任务（已确认）
+
+**2026-12-24 用户确认，请求 A 等待资源归还期间，调度器、协调器和 GPU Worker 应继续处理已满足执行条件的其他任务。** 只有 A 的结束判定需要收齐 A 的回收确认，见 [TP-04S1](../../project/TODO.md#tp-04s1)。
+
+- **请求生命周期管理模块**异步接收各 Worker 的回收确认，按[内部请求 ID](#request-id)、Worker 和[资源代次](#resource-generation)核对并更新对应卡的资源状态。确认尚未收齐时，A 保持 `FINISHING`，模块继续处理其他事件。仅当所有参与卡均为 `UNALLOCATED` 或 `RELEASED` 且其余清理完成，才将 A 转为 `FINISHED`。
+- **调度器和协调器**继续按资源预算和任务依赖调度、下发其他请求。不得把 A 进入 `FINISHED` 设为无关任务的启动条件。
+- **GPU Worker**可以为已准入的请求 B 使用独立可用的资源，执行输入已就绪的本地计算。即使本卡仍在回收 A 的资源，只要没有资源冲突或数据依赖，也可以推进 B。禁止将 A 尚未安全归还的资源重新分配给 B。
+
+<a id="fig-request-cleanup"></a>
+
+**图 20　TP4 中请求 A 等待最后一张卡归还资源时，请求 B 可以继续执行**
+
+```mermaid
+flowchart TD
+    A["请求 A 进入 FINISHING<br/>停止为 A 提交新计算"]
+    A --> Free["Worker 0、1、3<br/>A 的资源已归还"]
+    A --> Busy["Worker 2<br/>DRAINING，仍有在途访问"]
+    Free -.->|上报 RELEASED| Track["生命周期管理模块<br/>异步记录 A 的回收进度"]
+    Busy -->|确认访问结束| Quiet["Worker 2<br/>QUIESCENT，尚未归还"]
+    Quiet -->|完成归还| Released["Worker 2<br/>RELEASED"]
+    Released -.->|上报最后一张卡的确认| Track
+    Track -->|各卡均已归还且其他清理完成| Done["请求 A 进入 FINISHED"]
+    Free --> Work["Worker 0、1、3<br/>各自为 B 准备资源并执行本地计算"]
+    Busy -->|有独立资源且无依赖冲突时| Other["Worker 2<br/>也可并行处理 B 的本地任务"]
+    style Busy fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Track fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Work fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Other fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中假设 B 已获准执行，虚线表示 A 的回收确认。若 B 随后需要四卡 AllReduce，仍须遵守[集合通信顺序与数据依赖](#phase-resource-consistency)。若发生故障，则遵守[资源隔离及故障处理规则](#fig-unknown-finishing)。具体线程分工与连续批处理策略留给[调度设计](#batching-and-threads)讨论。
+
+<a id="fig-minimal-sync"></a>
+
+## 如何判断跨卡等待的范围
+
+**图 21　TP2 中，只有依赖归约结果的计算需要等待该结果**
+
+假设 Worker 0 先完成本卡分片计算。它可以按约定顺序提交 AllReduce，同时推进已就绪且不依赖归约结果的本地任务。具体能否重叠执行取决于可用资源和执行顺序。
+
+```mermaid
+flowchart TD
+    Plan["协调器下发本轮执行计划"] --> W0["Worker 0<br/>先完成本卡分片计算"]
+    Plan --> W1["Worker 1<br/>继续计算本卡分片"]
+    W0 --> Local["Worker 0 可推进独立任务<br/>输入就绪且资源无冲突"]
+    W0 --> Submit0["Worker 0 提交 AllReduce"]
+    W1 --> Submit1["Worker 1 完成分片计算<br/>提交同一次 AllReduce"]
+    Submit0 --> Result["本次归约结果在使用方就绪"]
+    Submit1 --> Result
+    Result --> Use["使用方继续依赖归约结果的计算"]
+    style Local fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Result fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+按[第 7 条原则](#minimal-sync)，设计跨卡等待时要写清等待对象、等待原因和解除条件。下表列出五个已确认的场景。
+
+| 需要等待的操作 | 等待对象 | 等待原因 | 解除条件 |
+| --- | --- | --- | --- |
+| [启动后对外接单](#worker-local-load) | 本 TP 组各卡的加载和通信就绪报告 | 一个副本需要完整且匹配的分片 | 全组加载成功、分片匹配、所需通信可用。单卡读取本地权重无需等到此时 |
+| [使用 AllReduce 结果](#coordinator-execution-scope) | 本次集合通信的归约结果 | 缺少任一参与卡的贡献，结果就不完整 | 使用方所需结果已就绪，无需协调器额外放行 |
+| [确定共同恢复位置](#readmission-sync) | 各参与卡可恢复的位置集合 | 单卡可恢复的位置可能在其他卡上无效 | 收齐有效位置并确定共同位置。没有共同位置时从头计算 |
+| [启用共同恢复的状态](#fig-common-restore) | 各参与卡在约定位置的恢复确认 | 混用不同位置的状态会破坏推理一致性 | 所有参与卡在同一位置恢复并校验成功 |
+| [将请求 A 标为已结束](#nonblocking-cleanup) | A 在各参与卡上的资源状态和其余清理结果 | 仍有卡可能访问或持有 A 的资源 | 各卡均为 `UNALLOCATED` 或 `RELEASED`，且其余清理完成。独立任务无需等待 A 结束 |
+
+上述解除条件适用于正常路径。通信中断或状态无法核实时，禁止将超时视为成功确认。资源安全性不明时按[异常回收规则](#resource-state-unknown)隔离，由[推理协调器](#stop-coordination)协调中止受影响的集合通信。
+
+<a id="fig-cancel-target"></a>
+
+## 外部 ID 复用后如何避免误取消
+
+**图 22　断连与主动取消如何定位原请求**
+
+沿用[图 4](#fig-request-id)的例子，A 已结束，B 正在使用同一个外部 ID `chat-001`。即使当前只有 B 在运行，服务端也不能据此断定迟到的取消指令指向 B。
+
+```mermaid
+flowchart TD
+    Late["A 的断连回调迟到"] --> Check["核对原请求对象<br/>原对象绑定 UUID A"]
+    Check -->|A 已结束| Skip["不取消 B"]
+    Explicit["主动取消 chat-001<br/>该 ID 已复用"] --> Match["核对本次提交的额外标识"]
+    Match -->|缺失或无法匹配| Skip
+    Match -->|指向已结束的 A| Skip
+    Match -->|明确指向 B| Cancel["向引擎提交取消事件<br/>目标为 UUID B"]
+    Live["B 的连接中断"] --> Bound["核对 B 的原请求对象"]
+    Bound -->|仍是 B| Cancel
+    style Skip fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Cancel fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中各条路径是独立示例。[第 3.1 项](#cancel-interface)仅确定取消目标的匹配规则，额外标识的形式及接口返回值仍待讨论。
+
+<a id="fig-fault-scope"></a>
+
+## 同批取消、批次故障和进程组故障的区别
+
+**图 23　同一 TP 组处理 A、B、C 时，哪些任务可以继续**
+
+假设三个请求共用一轮计算。下图展示三种独立场景，另一健康副本与该组没有共享故障依赖。
+
+```mermaid
+flowchart TD
+    Batch["TP 组正在执行 A、B、C"] --> A["仅 A 被取消<br/>批次和进程组健康"]
+    Batch --> B["本批次结果不可信<br/>已确认故障局限于本批次"]
+    Batch --> G["Worker 崩溃<br/>该 TP 组无法继续计算"]
+    A --> Finish["安全完成在途批次<br/>停止 A 的后续计算"]
+    Finish --> Continue["B、C 继续生成"]
+    B --> Discard["丢弃本批次的不可信结果<br/>处理受影响的请求"]
+    Discard --> Next["其他独立批次可以继续"]
+    G --> Stop["停止该组接单和计算<br/>隔离不明资源并回收该组"]
+    G --> Healthy["其他健康独立副本继续服务<br/>无需等待故障组恢复"]
+    classDef ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class Continue,Next,Healthy ready
+    style Stop fill:#fde8e6,stroke:#b84a44,color:#702822
+```
+
+单个请求取消时，其他卡仍须完成当前批次所需的通信。若通信本身失败，则按[受影响通信组的规则](#lifecycle-stop-scope)中止，不能继续等待失效的 Worker 返回正常结果。资源回收仍按[各卡确认进度](#nonblocking-cleanup)独立跟踪。
+
+<a id="fig-stop-coordination"></a>
+
+## 从收到事件到安全停止
+
+**图 24　普通取消与通信故障的处理路径**
+
+图中调度器、生命周期管理模块和协调器同处一个 C++ 进程。两条路径分别以取消 A 和集合通信失败为例。Worker 一列代表各相关工作进程，各卡独立报告进度。
+
+```mermaid
+sequenceDiagram
+    participant API as Python 服务入口
+    participant L as 生命周期管理
+    participant S as 调度器
+    participant C as 推理协调器
+    participant W as 相关 Worker
+    alt 请求 A 被取消，通信组健康
+        API->>L: 转发 A 的取消事件和 UUID
+        L->>L: 确认取消，写入 FINISHING 和 CANCELLED
+        L->>S: 停止调度 A
+        L->>C: 停止为 A 下发新计算
+        C->>W: 通知相关卡收尾
+        W->>W: 安全完成在途批次和必要通信
+        Note over S,W: 其他已就绪的独立任务继续
+    else 集合通信故障
+        W-->>C: 报告通信失败
+        C->>L: 报告故障和受影响的请求
+        L->>L: 逐请求裁决，进入或保持 FINISHING
+        L->>S: 停止调度受影响的请求
+        C->>W: 停止相关提交，协调中止故障通信
+        Note over C,W: 不等待失效的卡返回正常计算结果
+    end
+    W-->>C: 各卡异步报告停止访问、资源归还或清理失败
+    C-->>L: 逐卡转交反馈
+    L->>L: 核对资源状态，无法确认时保持隔离
+    opt 各参与卡均未占用或已归还资源，其他清理也已完成
+        L->>L: 将对应请求转为 FINISHED
+    end
+```
+
+图中的通知表示[职责与信息流向](#stop-coordination)，具体线程分工仍待讨论。若某个 Worker 已崩溃，协调器直接报告监控结果，缺失的反馈不能视为资源已归还。
+
+<a id="fig-resource-ownership"></a>
+
+## 请求结束后，哪些资源可以复用
+
+**图 25　A 归还独占 KV 页并解除共享前缀引用，B 继续使用共享页**
+
+假设 A 在本卡只持有独占页 P 和共享前缀页 S。S 的请求引用数为 2，分别来自 A 和 B。下图只统计请求引用，缓存管理器自身的保留策略另行判断。
+
+```mermaid
+flowchart TD
+    A["A 进入收尾，停止为 A 提交新计算"] --> Check["确认 A 的相关设备访问已结束<br/>核对本次分配及持有关系"]
+    Check -->|独占页 P| Private["归还 A 的独占使用权<br/>P 回到本卡空闲页池"]
+    Check -->|共享页 S| Shared["仅解除 A 的引用<br/>S 的请求引用数从 2 降为 1"]
+    Private --> Done["本卡已完成 A 的全部归还<br/>上报回收结果"]
+    Shared --> Done
+    Done --> Released["生命周期管理模块核对后<br/>将 A 在本卡的资源状态记为 RELEASED"]
+    B["B 持有 S 的引用"] --> Keep["B 继续读取 S<br/>无需等待 A 收尾"]
+    style Private fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Shared fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Keep fill:#e5efff,stroke:#4172ae,color:#173a65
+```
+
+若随后再次收到 A 的同一条归还消息，P 不得再次入池，S 的请求引用数仍为 1。即使 P 已分给 C，旧消息也不能撤销 C 的使用权。各卡按[资源所有权原则](#resource-ownership)独立处理，请求 A 何时进入 `FINISHED` 仍按[请求结束条件](#resource-finish-gate)判断。
+
+<a id="fig-release-retry"></a>
+
+## 确认消息丢失后如何避免重复归还
+
+**图 26　Worker 2 重发归还确认，B 的共享引用保持不变**
+
+沿用[图 25](#fig-resource-ownership)的例子。假设 TP4 中其余三卡已确认，Worker 2 只剩 A 对共享页 S 的一份引用需要解除。第一次确认丢失，但 Worker 2 仍保留本次分配的回收记录。
+
+```mermaid
+sequenceDiagram
+    participant L as 请求生命周期管理
+    participant C as 推理协调器
+    participant W as Worker 2
+    participant M as 本卡缓存管理器
+    C->>W: 归还 A 第 1 代资源
+    W->>W: 核对持有关系，确认 A 的设备访问已结束
+    W->>M: 解除 A 对 S 的引用
+    M-->>W: 请求引用数从 2 降为 1
+    W->>W: 记录 A 第 1 代已归还
+    W--xC: 归还确认丢失
+    C-->>L: 无法确认 Worker 2 的归还结果
+    L->>L: 该卡记录为 UNKNOWN，A 保持 FINISHING
+    C->>W: 重试同一次归还
+    W->>W: 核对记录，确认已完成
+    Note over W,M: 不再扣减引用，B 仍持有 S
+    W-->>C: 重发 A 第 1 代的归还确认
+    C-->>L: 转交已核对的 Worker 2 应答
+    L->>L: 核对 UUID、Worker 和代次，记录 RELEASED
+```
+
+图中 `UNKNOWN` 表示生命周期管理模块当时无法确认 A 在 Worker 2 上的归还结果。若重试时仍无法核实，继续隔离相关资源，不能将超时或记录缺失当作已归还。重试间隔、次数及应答编码留给[通信协议设计](#ipc-design)讨论。
+
+<a id="fig-request-retention"></a>
+
+## 请求对象销毁后如何处理迟到的归还指令
+
+**图 27　请求对象和本卡回收记录各自按条件清理**
+
+沿用[图 25](#fig-resource-ownership)的独占页 P。协调进程核对所有参与卡的归还情况，各卡独立保留本次归还的记录。即使 A 的请求对象已销毁，本卡仍能判断迟到的指令能否操作 P。
+
+```mermaid
+flowchart TD
+    Done["Worker 完成 A 在本卡的归还<br/>记录结果并上报"] -->|各卡均未分配或已归还，其他清理完成| Finished["协调进程中的请求 A 进入 FINISHED"]
+    Finished --> Handoff["确认结果或结束通知已移交<br/>其他模块和回调均不再引用 A"]
+    Handoff --> Destroy["销毁 A 的请求对象"]
+    Done --> Keep["Worker 有限期保留本卡回收记录"]
+    Keep -->|期间收到同一次归还指令| Replay["核对记录，只重发确认"]
+    Keep -->|保留期届满且记录不再被使用| Cleanup["本卡后台清理已完成的记录"]
+    Cleanup -->|此后收到 A 的旧指令| Check["核对 UUID、资源代次和当前归属"]
+    Check -->|确认 P 已分给 C| Reject["拒绝旧指令，C 继续使用 P"]
+    Check -->|无法核实归还结果| Unknown["上报不确定结果，禁止盲目归还"]
+    style Destroy fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Cleanup fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Reject fill:#e5efff,stroke:#4172ae,color:#173a65
+```
 
 ## Qwen3.5 验收与扩展
 

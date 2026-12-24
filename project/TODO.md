@@ -308,19 +308,73 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04J](#tp-04j) | 全项目默认入口切换至进程后端 | 待实现 | 待验证 | 未验收 | 按依赖清单分批验证保留能力，各入口不再默认使用线程后端 |
 | [TP-04K](#tp-04k) | 全项目共用一套请求调度框架 | 已确认[调度器与协调器同处一个 C++ 进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-scheduler)，待实现 | 待验证 | 未验收 | 核对各模型是否复用公共调度流程，以及每个副本内两个模块的进程身份 |
 | [TP-04L](#tp-04l) | [连续批处理、线程设计与预期收益](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads) | 待讨论 | 待确定评估方案 | 未验收 | 讨论动态准入、线程协作及延迟与吞吐量的权衡 |
+| [TP-04L1](#tp-04l1) | [Qwen3.5 分块 Prefill 的执行阶段](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill) | 已确认块间保持 `PREFILL`，进程后端待实现 | 待验证 | 未验收 | 核对中间块完成后不切回 `NONE`，最后一块完成且需要继续生成时才转入 `DECODE` |
+| [TP-04L2](#tp-04l2) | [分块调度与跨轮续算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill-policy) | 待讨论 | 待确定验证方案 | 未验收 | 讨论分块大小与每轮 Token 预算、块间能否调度其他请求的 Decode，以及跨轮续算时的进度与状态管理 |
+| [TP-04L3](#tp-04l3) | [连续批处理下的五处等待](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-waits) | 待讨论 | 待确定评估方案 | 未验收 | 结合连续批处理评审请求准入、Worker 应答顺序、进程组锁、收尾时的全组 KV 查询和常驻会话串行接收 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，模型解耦待实现 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
+| [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | 已确认具备本地加载条件即可开始，待实现 | 待验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
+| [TP-04M2](#tp-04m2) | [协调器按任务下发计划，Worker 自行推进各层计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope) | 已确认六条执行约定，待实现 | 待验证 | 未验收 | 核对一次前向中的指令与通信顺序。各卡直接执行必要的集合通信，协调器按需等待相关结果，不得在层间增加全组确认或逐层发令 |
 | [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已确认[全项目共用采样模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling)，待抽取 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
 | [TP-04O](#tp-04o) | [采样执行位置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 待讨论 | 待确定评估方案 | 未验收 | 比较协调进程 CPU 采样与工作进程 GPU 采样的结果一致性、通信成本和延迟 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，待实现 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
-| [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论公共指令与消息格式、能力扩展、两条链路的编码和 GPU 集合通信管理边界 |
+| [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 待讨论 | 待确定验证方案 | 未验收 | 一并讨论公共指令与消息格式、能力扩展、两条链路的编码和 GPU 集合通信管理边界。结合归还指令的超时和重试机制确定[回收记录保留时长](#tp-04s17) |
 | [TP-04R](#tp-04r) | 全项目共用一套请求生命周期管理框架 | 已确认[请求生命周期管理与调度器、协调器同进程部署](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)，待实现 | 待验证 | 未验收 | 核对各模型是否复用公共框架，且每个副本的三个模块均在其 C++ 推理协调进程中运行 |
-| [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | [1.1 请求 ID](#tp-04t)、[1.2 请求状态定义](#tp-04u)、[2.1 状态修改权限](#tp-04v)、[2.2 主状态转换](#tp-04y) 已确认 | 待确定验证方案 | 未验收 | 从 2.3 执行阶段转换继续讨论，后续包括结束原因、资源回收状态、各维度一致性、取消与异常处理、请求结束及模型特有资源分工 |
+| [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | [1.1 请求 ID](#tp-04t)、[1.2 请求状态定义](#tp-04u)、[2.1 状态修改权限](#tp-04v)、[2.2 主状态转换](#tp-04y)、[2.3 执行阶段转换](#tp-04z) 已确认。2.4 已确认[写入时机](#tp-04aa)、[不可修改规则](#tp-04aa1)和[事件优先级](#tp-04aa2)。2.5 已确认[正常转换](#tp-04ab)、[异常转换](#tp-04ab1)和[资源代次](#tp-04ab2)。2.6 已确认[主状态与执行阶段](#tp-04z1)、[主状态与结束原因](#tp-04z2)、[主状态与资源回收状态](#tp-04z3)和[执行阶段与资源回收状态](#tp-04z4)。3.1 已确认[断连取消](#tp-04s2)和[主动取消的目标匹配规则](#tp-04s3)。已确认[故障影响范围最小化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope)和[事件传递与中止协调的职责](#tp-04s11)。第 4 项已确认[收尾期间继续处理独立任务](#tp-04s1)、[七条资源所有权原则](#tp-04s12)、[幂等回收机制](#tp-04s15)、[请求对象销毁条件](#tp-04s16)和[回收记录保留原则](#tp-04s17)。5.1 已确认[模型特有资源分配](#tp-04s18)和[分配失败回滚](#tp-04s19)。5.2.1 已确认[回收通知机制](#tp-04s20)。5.2.2 已确认[回收结果反馈](#tp-04s21)和[未完成回收的跟踪方式](#tp-04s22)。5.2.3 已确认[请求结束与快照保留](#tp-04s23)、[共享快照只读](#tp-04s24)和[存储回收条件](#tp-04s25)。5.3 已确认[六项缓存讨论范围和优先复用原则](#tp-04s26)、[5.3.1 缓存管理职责](#tp-04s26a)和[5.3.2 缓存保存方式](#tp-04s26b) | 待确定验证方案 | 未验收 | 下一步讨论 [5.3.3 缓存保存时机](#tp-04s26c)。接口细节集中确认，回收记录具体保留时长随[通信重试机制](#tp-04q)确定 |
+| [TP-04S1](#tp-04s1) | [请求收尾期间继续处理独立任务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#nonblocking-cleanup) | 已确认异步跟踪回收进度，无关任务可继续，待实现 | 待验证 | 未验收 | 延迟一张卡归还 A 的资源，核对 A 保持 `FINISHING` 时 B 可使用独立资源执行，不得提前复用 A 的资源或跳过集合通信依赖 |
+| [TP-04S2](#tp-04s2) | [普通聊天断连取消](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | 已确认按原请求对象定位，已有对象校验，内部 UUID 关联待接入 | 待验证 | 未验收 | 流式和非流式请求断连仅取消原提交，旧回调不得取消复用同一外部 ID 的新请求 |
+| [TP-04S3](#tp-04s3) | [主动取消的目标匹配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | 已确认有歧义时须额外标识，兼容细节待讨论，待实现 | 待验证 | 未验收 | 核对有效标识只取消目标 UUID，存在歧义且标识缺失或失配时不发出取消指令 |
+| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
+| [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对 A 退出后续调度，B、C 继续生成，各卡保持本轮通信顺序 |
+| [TP-04S6](#tp-04s6) | [批次级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 仅本批次结果不可信时，其他独立批次仍可执行 |
+| [TP-04S7](#tp-04s7) | [Worker 崩溃时停止受影响 TP 组](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 停止故障组接单、提交和使用不完整的分片结果 |
+| [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对受影响的通信组协调中止，依赖该通信的任务停止 |
+| [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
+| [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
+| [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 已确认模块职责，待落实 | 待验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
+| [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
+| [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
+| [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
+| [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已确认全项目采用幂等回收，待落实 | 待验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
+| [TP-04S16](#tp-04s16) | [公共请求对象销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention) | 已确认销毁条件，待落实 | 待验证 | 未验收 | 仅在请求已进入 `FINISHED`、结果或结束通知已移交且无其他引用时销毁，不等待本卡回收记录过期 |
+| [TP-04S17](#tp-04s17) | [本卡回收记录保留与清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-retention) | 已确认有限期保留和异步清理，具体时长随[通信重试机制](#tp-04q)确定，待落实 | 待验证 | 未验收 | 各卡独立清理已完成的记录。清理后迟到的归还指令不得影响新使用者，无法核实时禁止盲目归还 |
+| [TP-04S18](#tp-04s18) | [模型特有资源的分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation) | 已确认分配职责，待落实 | 待验证 | 未验收 | 执行器优先复用本卡专用池，可直接申请本卡显存。公共资源由对应管理器分配，各卡独立推进，不新增全组同步屏障 |
+| [TP-04S19](#tp-04s19) | [模型特有资源分配失败时的回滚](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation) | 已确认回滚和上报原则，待落实 | 待验证 | 未验收 | 部分分配失败时只回滚本次新增的分配并反馈结果。无法确认安全时隔离相关资源，保护其他请求及既有分配 |
+| [TP-04S20](#tp-04s20) | [模型特有资源的回收通知](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-release-notification) | 已确认进程内直接调用 `EndRequest`，待落实 | 待验证 | 未验收 | 核对 Worker 向本卡执行器传入内部请求 UUID、资源代次和结束原因。通知不提前触发资源复用，重复或迟到的通知不影响新分配 |
+| [TP-04S21](#tp-04s21) | [模型执行器的回收结果反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-release-feedback) | 已确认立即返回三种结果，待落实 | 待验证 | 未验收 | 核对回收完成、进行中和失败三条路径，失败时提供原因。仅模型特有资源已回收时不得提前确认本卡全部归还 |
+| [TP-04S22](#tp-04s22) | [GPU Worker 跟踪未完成的回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-release-feedback) | 已确认异步跟踪，不新增专用回收线程，待落实 | 待验证 | 未验收 | Worker 后续检查原回收任务，既不重复归还也不阻塞独立任务。无新请求时仍能取得最终结果 |
+| [TP-04S23](#tp-04s23) | [请求结束与前缀快照保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已确认生命周期独立，待落实 | 待验证 | 未验收 | A 仅归还自身使用权和引用，满足结束条件后无需等待缓存淘汰。缓存管理器和 B 的引用仍有效 |
+| [TP-04S24](#tp-04s24) | [共享前缀快照只读](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已确认共享快照只读，待落实 | 待验证 | 未验收 | 不同请求从同一前缀继续生成时，各自的写入不得改变共享快照中的 KV、卷积历史和递归状态 |
+| [TP-04S25](#tp-04s25) | [前缀快照底层存储回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefix-cache-ownership) | 已确认三项回收条件，待落实 | 待验证 | 未验收 | 只有条目已淘汰、全部引用已解除且相关设备访问已结束，本卡才能回收快照存储 |
+| [TP-04S26](#tp-04s26) | [模型特有资源的缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-state-caching) | 已确认讨论范围、优先复用原则、[缓存管理职责](#tp-04s26a)和[缓存保存方式](#tp-04s26b) | 待确定验证方案 | 未验收 | 下一步讨论[缓存保存时机](#tp-04s26c)。单卡和跨进程恢复分别见 [TP-04H](#tp-04h)、[TP-04I](#tp-04i) |
+| [TP-04S26A](#tp-04s26a) | [5.3.1 缓存管理职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles) | 已确认三个模块的职责，待落实 | 待验证 | 未验收 | 核对公共缓存管理器管理索引、引用和淘汰，执行器生成并解释快照，协调器确定多卡共同可恢复位置 |
+| [TP-04S26B](#tp-04s26b) | [5.3.2 缓存保存方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-storage) | 已确认沿用线程后端的保存方式，待落实 | 待验证 | 未验收 | 命中本卡已有完整 KV 页时共享引用。卷积历史和递归状态分别复制快照，恢复到请求独立的可写状态 |
+| [TP-04S26B1](#tp-04s26b1) | [线性状态的写时复制优化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-cow) | 后续待讨论 | 待确定验证方案 | 未验收 | 评估卷积历史和递归状态是否适合写时复制。当前迁移沿用独立复制快照 |
+| [TP-04S26C](#tp-04s26c) | [5.3.3 缓存保存时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing) | 待讨论 | 待确定验证方案 | 未验收 | 确定预填充、解码期间可保存快照的有效位置 |
+| [TP-04S26D](#tp-04s26d) | 5.3.4 缓存一致性 | 待讨论 | 待确定验证方案 | 未验收 | 确定各类状态匹配同一输入前缀和位置的校验规则 |
+| [TP-04S26E](#tp-04s26e) | 5.3.5 缓存恢复机制 | 待讨论 | 待确定验证方案 | 未验收 | 明确命中恢复、状态缺失和恢复失败的处理方式 |
+| [TP-04S26F](#tp-04s26f) | 5.3.6 缓存淘汰机制 | 待讨论 | 待确定验证方案 | 未验收 | 明确页或快照淘汰后可恢复位置的更新与安全回收 |
 | [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已确认保留外部 ID，内部统一使用 UUID v4，待实现 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
 | [TP-04U](#tp-04u) | [全项目统一请求状态定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state) | 已确认四个维度独立记录，资源回收状态按 GPU Worker 跟踪，待实现 | 待验证 | 未验收 | 核对同一请求的主状态、执行阶段、结束原因及各卡资源回收状态能否同时准确表达 |
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，待实现 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已确认允许 `RUNNING → WAITING → RUNNING`，待实现 | 待验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
-| [TP-04X](#tp-04x) | [抢占策略与状态恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy) | 待讨论 | 待确定验证方案 | 未验收 | 讨论抢占时机和对象、重算与换出换入的选择，以及分层缓存与混合状态恢复如何配合 |
+| [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已确认按本卡依赖推进，待实现 | 待验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
+| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
+| [TP-04X](#tp-04x) | [抢占时机与请求选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy) | 待讨论 | 待确定验证方案 | 未验收 | 确定正式抢占的触发条件和被抢占请求的选择规则 |
+| [TP-04X1](#tp-04x1) | [抢占后重新执行策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 待讨论 | 待确定验证方案 | 未验收 | 比较重算（Recompute）和换出换入（Swap），讨论适用条件、各卡状态完整性检查和部分恢复时的处理 |
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已确认只允许七种转换，其余禁止，待实现 | 待验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
+| [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已确认 `RUNNING` 内的阶段转换，待实现 | 待验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
+| [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已确认仅 `RUNNING` 时执行阶段有效，待实现 | 待验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
+| [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | 已确认五条约束，待实现 | 待验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
+| [TP-04Z3](#tp-04z3) | [主状态与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency) | 已确认 30 种组合和五条约束，待实现 | 待验证 | 未验收 | 逐卡核对组合和准入条件。任一卡为 `UNKNOWN` 时请求进入或保持 `FINISHING` 并隔离相关资源。所有参与卡均未分配或已归还资源，且其他清理完成后才可结束 |
+| [TP-04Z4](#tp-04z4) | [执行阶段与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-resource-consistency) | 已确认各卡独立准备和计算，待实现 | 待验证 | 未验收 | 核对请求阶段与本卡资源状态的六种组合。延迟一张卡的分配，其他卡可先执行独立计算，未就绪卡不得提前访问资源。核对计算前无额外全局屏障、集合通信顺序一致 |
+| [TP-04AA](#tp-04aa) | [结束原因的确定时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason) | 已确认进入 `FINISHING` 时确定，待实现 | 待验证 | 未验收 | 核对从创建、等待和运行进入收尾的三条路径，进入 `FINISHED` 时保留原因，正式抢占不设置结束原因 |
+| [TP-04AA1](#tp-04aa1) | [结束原因一经确定不可修改](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update) | 已确认只写一次，待实现 | 待验证 | 未验收 | 核对迟到事件及清理故障均无法覆盖或重置原结束原因，清理故障单独记录并上报 |
+| [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | 已确认全项目统一裁决，待实现 | 待验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
+| [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已确认五种允许的转换和三种禁止的直接转换，待实现 | 待验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
+| [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已确认七种场景的处理规则，待实现 | 待验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
+| [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已确认全项目统一使用资源代次，待实现 | 待验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
+| [TP-04AC](#tp-04ac) | [GPU Worker 独立执行与最小必要同步](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync) | 已确认全项目进程推理架构的七条顶层原则，待落实 | 待验证 | 未验收 | 逐项核对跨卡等待的对象、原因和解除条件，确认仅限制有依赖的操作，独立任务可以继续 |
+| [TP-04AD](#tp-04ad) | [是否建立全项目统一的显存管理器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 待讨论 | 待确定验证方案 | 未验收 | 独立评估统一管理的必要性、适用范围及与现有专用池的关系。当前 Qwen3.5 进程化复用现有显存管理机制 |
 
 ### Attention DP/EP
 
@@ -345,7 +399,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-11](#ep-11) | 按需分发的 CUDA Graph 与缓冲区生命周期 | 待实现 | 待验证 | 未验收 | 复用现有捕获/回放，验证动态路由、固定地址与资源复用 |
 | [EP-12](#ep-12) | 按需分发的正式模型生成对照 | 待实现（验收入口待接入新后端） | 待验证 | 未验收 | 对照现有通信路径，按三级规则验证 Eager/Graph 和并发场景 |
 | [EP-13](#ep-13) | 按需分发的通信量与端到端性能对比 | 待实现（测量入口待接入新后端） | 待验证 | 未验收 | 确认实际后端，分别测量传输量、打包/回收开销与整体收益 |
-| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 讨论目标长度、改造范围与验收标准；本次仅记录 |
+| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 结合 [KV-19G17 进程版 8192 Token 动态回载测试](#kv-19g17) 讨论目标长度、改造范围与验收标准 |
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 待实现（方案待定） | 待验证 | 未验收 | 确定长度适配、捕获范围、回退策略及验收方案；本次仅记录 |
 | [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商差异 | 待改进（方案待定） | 已核对当前策略及上游代码；改进待验证 | 未验收 | 结合 EP-15 讨论整组能力协商及回退条件；差异见独立功能清单，本次仅记录 |
 
@@ -755,6 +809,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 ### 通用 KV 与实例路由
 
+<a id="kv-discussion"></a>
+
+**KV 分层缓存待讨论事项**
+
+- [KV-05B 默认写入策略](#kv-05b) · [KV-07D2 DMA 区段合并后的 Auto 选择策略](#kv-07d2) · [KV-19B1 多进程 TP 回载重试失败后整组回退重算](#kv-19b1)
+- 跨模块关联 [EP-14 进程推理的 2048 Token 上限](#ep-14)。讨论如何支持 [KV-19G17 进程版 8192 Token 长前缀动态回载](#kv-19g17)，长度限制的修改方案与验收仍由 Attention DP/EP 主表跟踪。
+
 [KV 分层缓存批量验证顺序](#kv-batch-plan)
 
 [设计方案](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md) · [分层缓存实施计划](../docs/kv_hierarchical_cache/IMPLEMENTATION_PLAN.md) · [KV 分层缓存测试方案](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md) · [功能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#functional) · [模块性能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#module) · [端到端性能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#e2e) · [分布式兼容性](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#distributed) · [压力](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#stress) · [稳定性](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#stability)
@@ -881,6 +942,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19](#kv-19) | [逐层同步与完整对象发布](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 进程执行器逐层等待，线程准入整批等待 | [页组](#kv-20b4)延迟第 3 层 V，[第八批](#kv-20e4)实测生成与独立读者查询 | 验收成功 | 发布前 0/56、发布后 56/56，逐层和全部等待的输出均与基准一致 |
 | [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入失败提交批次的一次重试 | [TP2 单页](#kv-20h4a)、共享任务和[单卡多页](#kv-20b2)一次重试通过 | 部分通过 | [第八批](#kv-20e5)确认逐层等待无重复，[第九批](#kv-20b8)快照整批重试通过，待核各层计算执行次数及快照分量粒度 |
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | [TP2 整组报错](#kv-20h4b)、共享错误传播和[后缀失败](#kv-20b4)后保护前缀、释放目标通过 | 部分通过 | [线程重试耗尽重算](#kv-20e13)通过。有效前缀后故障、范围不明和设备不可用待核 |
+| [KV-19B1](#kv-19b1) | 多进程 TP 回载重试失败后整组回退重算 | 待讨论 | 待验证整组回退及生成结果 | 未验收 | 单个 Rank 局部重试仍失败时，如何让所有 Rank 从共同有效前缀继续推理，哪些故障必须上报 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | [TP2 取消](#kv-20h5a)、[首批](#kv-20b2)未就绪取消和[第二批](#kv-20b4)保留前缀及共享依赖通过 | 验收成功 | 首个依赖离开不阻塞其余读者，最后一个依赖释放前等设备事件完成 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/performance/kv_hierarchical_cache.md#kv-overlap) | TP1 Eager，Direct，CPU 恢复 1792 Token | 第三批去重 5/5，计时与 CUPTI 分开采集 | 验收成功 | 限该负载。逐层等待 4/5 轮更快，时间线交集 0.204 ms |
 | [KV-19D1](#kv-19d1) | 首 Token 延迟对照 | 同输入、同缓存状态，交替组序 | 两种等待方式各 5 轮，TTFT 中位数 93.519 → 84.732 ms | 验收成功 | 降低 9.395%，两组 CV 均约 9% |
@@ -913,7 +975,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19G14](#kv-19g14) | 正式 TP1 Graph 对照数据归档 | 513 和 1920 Token | 2026-12-22 用户回传第十五轮首次运行的 10 个用例明细 | 验收成功 | E3 全量回载 70/70，命中 TTFT 中位数较强制重算降低 86.859% 和 81.986% |
 | [KV-19G15](#kv-19g15) | 同卡 H2D 竞争下的动态回载 | TP1 Eager，1920 Token，无背景流量和持续 H2D 各 5 种策略 | 2026-12-22 用户回传第十六轮 10/10 PASS，退出码 0 | 验收成功 | E2 回载跨度增至 1.355 倍，E3 两组均全量回载 35/35，未触发重算 |
 | [KV-19G16](#kv-19g16) | 降低前缀复用比例后的动态决策 | TP1 Eager，1024 Token 可复用、896 Token 新输入 | 2026-12-22 用户回传第十七轮 10/10 PASS，退出码 0 | 验收成功 | 两组均全量回载 35/35，加压后 E3 命中 TTFT 中位数较强制重算降低 39.178% |
-| [KV-19G17](#kv-19g17) | 第十六批进程版 8192 Token 重访 | 输入超出进程上限 | 1 FAIL、3 SKIP，退出码 1 | 未通过 | 依赖 [EP-14](#ep-14) 上下文长度方案 |
+| [KV-19G17](#kv-19g17) | 第十六批进程版 8192 Token 重访 | 输入超出进程上限 | 1 FAIL、3 SKIP，退出码 1 | 未通过 | 待讨论如何放宽 [EP-14 的 2048 Token 上限](#ep-14)。进程版支持 8192 Token 后，复测无缓存基准、强制重算、最长前缀回载和动态回载 |
 | [KV-19G18](#kv-19g18) | 第十六批线程版 8192 Token 重访 | 8064 Token 可复用 | 4/4 PASS，54/54 exact | 验收成功 | 5 次均全量，估时 1、默认 4，首 Token 中位数 152.926 ms |
 | [KV-19G19](#kv-19g19) | 第二十七批线程预取与写入策略 | Qwen3-1.7B，三种写入策略 | 9/9 PASS，336 次 exact | 验收成功 | 写回动态有 7 次部分选择，整轮中位数比最长回载多 29.114 ms |
 | [KV-19H1](#kv-19h1) | 部分回载能否降低首 Token 时延 | 独立 TP1 调度实验，CPU 命中 512 Token，伴随 640 Token 真实预填充 | 用户回传恢复汇总 3/3，五次均部分回载 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 16.800% |
@@ -1155,11 +1217,31 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04L｜连续批处理、线程设计与预期收益**　2026-12-23 用户要求将三者合为[一项设计讨论](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads)。讨论是否采用 Continuous Batching、同进程内的线程分工，以及如何分别评估通信、同步、延迟和吞吐量的变化。
 
+<a id="tp-04l1"></a>
+
+**TP-04L1｜分块 Prefill 的执行阶段**　2026-12-24 用户确认[第 2.3 项图 8](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-chunked-prefill)中的阶段保持规则。按同一请求 ID 核对各轮进度和阶段。以 8192 个输入 Token、每轮处理 2048 个为例，前四轮及普通块间等待期间保持 `PREFILL`，需要继续生成时第 5 轮进入 `DECODE`。若发生[正式抢占](#tp-04w)，核对请求回到 `WAITING` 时[执行阶段立即失效](#tp-04z1)。
+
+<a id="tp-04l2"></a>
+
+**TP-04L2｜分块调度与跨轮续算**　[分块调度方案](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill-policy)结合[连续批处理](#tp-04l)讨论。比较一次调度内连续计算与块间重新调度，讨论每轮 Token 预算、分块大小和各卡续算位置的记录方式。[TP-04L1](#tp-04l1) 中的 2048 个 Token 仅为示例。
+
+<a id="tp-04l3"></a>
+
+**TP-04L3｜连续批处理下的五处等待**　2026-12-24 用户确认在第 5 项[连续批处理与线程设计](#tp-04l)中统一评审[现有普通 TP 进程后端的五处等待](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-waits)。以请求 A 运行或收尾时请求 B 到达为例，逐项分析 B 在接收、准入和执行时需要等待哪些结果。评审遵循[协调器与 Worker 的执行约定](#tp-04m2)及[收尾期间继续处理独立任务的约定](#tp-04s1)。
+
 <a id="tp-04m"></a>
 
 **TP-04M｜公共推理协调器**　2026-12-23 用户确认推理协调器与具体模型解耦。每个副本沿用现有 C++ 协调进程，调度器负责决定执行计划，公共协调器负责组织各卡执行。沿 Qwen3 与 Qwen3.5 正式入口核对加载、计划下发、结果汇总及异常回收是否共用协调逻辑。检查模型选择、权重布局和模型特有状态处理是否留在适配层及工作进程内，公共协调流程不得依赖具体模型类型。与[统一模型执行接口](#tp-04b)分项验收。
 
 2026-12-23 用户确认复用普通 TP 现有的 [GPU 工作进程创建、管理与销毁流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，包括按卡创建、设备初始化、心跳与父进程监控、正常关闭及异常回收。模型加载与卸载沿用[统一执行接口设计](#tp-04b)，控制指令由[公共通信协议](#tp-04p)跟踪。单次请求的取消与资源回收另见 [TP-04S](#tp-04s)。
+
+<a id="tp-04m1"></a>
+
+**TP-04M1｜GPU Worker 启动时独立准备本卡权重**　2026-12-24 用户确认[各卡具备本地加载条件后独立读取和准备权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load)。对照[图 2](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-lifecycle)，在 TP4 启动时延迟 Worker 2 初始化，核对其余已具备条件的 Worker 可以在它完成初始化前开始读取本卡权重。检查通信组初始化和跨卡传输的依赖，确认在所有参与卡加载成功、分片匹配且通信可用后才对外接单。任一卡启动失败时不得将该 TP 组报告为就绪。此项只核对启动时序，常驻服务的请求执行见 [TP-04Z4](#tp-04z4)。
+
+<a id="tp-04m2"></a>
+
+**TP-04M2｜协调器与 GPU Worker 的执行边界**　2026-12-24 用户确认[协调器下发任务与 Worker 执行模型的六条约定](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope)。沿正式推理入口对照[图 18](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-decode-coordination)，关联同一轮计划、协调器与各卡之间的指令、各卡本地前向和集合通信记录。核对调度器生成计划，协调器按 Prefill 或 Decode 任务下发，Worker 自行推进各层计算。检查模型层间没有等待协调器收齐各卡完成通知并逐层放行的过程。各卡须直接按约定顺序参与必要通信，协调器只等待本轮所需结果。采样位置另见 [TP-04O](#tp-04o)。
 
 <a id="tp-04n"></a>
 
@@ -1175,7 +1257,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04q"></a>
 
-**TP-04Q｜进程通信协议的具体设计**　2026-12-23 用户要求将公共指令集与消息格式、模型特殊能力扩展、两条通信链路的编码格式、GPU 集合通信是否独立管理合并为[一个待讨论事项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design)。[TP-04P](#tp-04p) 确认的范围仅为协议解耦与全项目复用。
+**TP-04Q｜进程通信协议的具体设计**　2026-12-23 用户要求将公共指令集与消息格式、模型特殊能力扩展、两条通信链路的编码格式、GPU 集合通信是否独立管理合并为[一个待讨论事项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design)。[TP-04P](#tp-04p) 确认的范围仅为协议解耦与全项目复用。讨论归还指令与应答时，结合超时和重试规则确定[各卡已完成回收记录的保留时长](#tp-04s17)。
 
 <a id="tp-04r"></a>
 
@@ -1183,7 +1265,139 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s"></a>
 
-**TP-04S｜请求生命周期管理的具体设计**　2026-12-23 用户要求将[五个问题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design)合并为一个讨论事项。[TP-04R](#tp-04r) 记录框架复用和同进程部署，[TP-04T](#tp-04t) 和 [TP-04U](#tp-04u) 分别记录请求标识和状态定义。第 2.1 项的状态修改权限见 [TP-04V](#tp-04v)，第 2.2 项的完整主状态转换规则见 [TP-04Y](#tp-04y)。第 2.3 至 2.6 项讨论其他维度的转换规则和一致性约束。第 3 项需讨论外部 ID 复用时取消接口如何精确指定原请求，以及多个事件的处理顺序。第 4 项讨论多卡资源回收规则，区分请求已取消、GPU 已停止访问、资源已归还三个时点。第 5 项讨论模型特有资源的管理分工。
+**TP-04S｜请求生命周期管理的具体设计**　2026-12-23 用户要求将[五个问题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design)合并为一个讨论事项。[TP-04R](#tp-04r) 记录框架复用和同进程部署，[TP-04T](#tp-04t) 和 [TP-04U](#tp-04u) 分别记录请求标识和状态定义。第 2.1 项的状态修改权限见 [TP-04V](#tp-04v)，第 2.2 项的主状态转换见 [TP-04Y](#tp-04y)，第 2.3 项的执行阶段转换见 [TP-04Z](#tp-04z)。第 2.4 项的[结束原因确定时机](#tp-04aa)、[不可修改规则](#tp-04aa1)和[首次写入前的事件优先级](#tp-04aa2)已确认。第 2.5 项已确认[正常回收规则](#tp-04ab)、[异常转换规则](#tp-04ab1)和[抢占后重新分配与资源代次](#tp-04ab2)。第 2.6.1 项的主状态与执行阶段约束见 [TP-04Z1](#tp-04z1)，第 2.6.2 项的主状态与结束原因约束见 [TP-04Z2](#tp-04z2)，第 2.6.3 项的主状态与资源回收状态约束见 [TP-04Z3](#tp-04z3)，第 2.6.4 项的执行阶段与资源回收状态约束见 [TP-04Z4](#tp-04z4)。第 3.1 项分为[断连取消](#tp-04s2)和[主动取消](#tp-04s3)，[接口细节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)集中整理后一次确认。2026-12-24 用户确认[故障影响范围最小化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope)，按[请求](#tp-04s4)、[同批取消](#tp-04s5)、[批次故障](#tp-04s6)、[Worker 崩溃](#tp-04s7)、[集合通信](#tp-04s8)、[CUDA 上下文](#tp-04s9)和[独立副本](#tp-04s10)分别核对。[事件传递与中止协调](#tp-04s11)明确各模块的职责，具体通信机制见 [TP-04Q](#tp-04q)。第 4 项沿用[请求结束条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-finish-gate)和[异步回收约定](#tp-04s1)，按[资源所有权](#tp-04s12)分别核对[独占资源归还](#tp-04s13)和[共享引用解除](#tp-04s14)。[幂等回收机制](#tp-04s15)覆盖归还确认和重复回收防护。[请求对象销毁](#tp-04s16)和[本卡回收记录清理](#tp-04s17)分开管理。第 5.1 项分别核对[各卡分配职责](#tp-04s18)和[分配失败时的回滚](#tp-04s19)。第 5.2.1 项的[回收通知](#tp-04s20)复用[统一模型执行接口](#tp-04b)。第 5.2.2 项分别核对[执行器的回收反馈](#tp-04s21)和[Worker 对未完成回收的跟踪](#tp-04s22)。第 5.2.3 项分别核对[请求与快照的生命周期](#tp-04s23)、[共享快照只读约束](#tp-04s24)和[底层存储回收条件](#tp-04s25)。[第 5.3 项](#tp-04s26)先核对线程后端的缓存路径，再逐项讨论进程后端的复用范围。后续还有 5.4 工作区并发复用和 5.5 CUDA Graph 固定缓冲区管理。[是否建立全项目统一的显存管理器](#tp-04ad)单独讨论。
+
+<a id="tp-04s1"></a>
+
+**TP-04S1｜请求收尾期间继续处理独立任务**　2026-12-24 用户确认[请求 A 等待回收确认时，无关任务可继续执行](../docs/tp/QWEN35_PROCESS_MIGRATION.md#nonblocking-cleanup)。对照[图 20](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-cleanup)，在 TP4 中延迟 Worker 2 对 A 的归还，记录各卡回收确认、A 的主状态和 B 的任务下发与执行时点。核对生命周期管理模块异步处理确认，A 保持 `FINISHING` 期间调度器和协调器仍可推进 B。Worker 0、1、3 能先执行已就绪的本地任务，Worker 2 有独立资源且无依赖冲突时也可推进 B。核对 B 未提前复用 A 的资源，集合通信顺序不变。最后一张卡确认归还且其他清理完成后，A 才能进入 `FINISHED`。
+
+<a id="tp-04s2"></a>
+
+**TP-04S2｜普通聊天断连取消**　2026-12-24 用户确认普通聊天优先通过中断本次请求取消，沿用[双层 ID](#tp-04t)。按[图 22](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cancel-target)核对流式和非流式请求，Python 服务入口核对原请求对象，C++ 引擎按其内部 UUID 处理。A 结束后 B 复用外部 ID，延迟触发 A 的断连回调，确认 B 仍可继续生成。
+
+<a id="tp-04s3"></a>
+
+**TP-04S3｜主动取消的目标匹配**　2026-12-24 用户确认[主动取消须定位一次具体提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface)。A、B 先后使用同一外部 ID 时，分别核对缺少额外标识、无效标识、A 的旧标识和 B 的有效标识，只有明确指向 B 的取消才能影响 B。额外标识的提供方式、旧客户端兼容、重复及迟到取消和结果反馈见[第 3.1 项待讨论细节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)。
+
+<a id="tp-04s4"></a>
+
+**TP-04S4｜请求级故障隔离**　按内部 UUID 对照 A 和其他请求的调度记录。取消、断连、请求超时后停止 A 的新计算，参数非法时仅拒绝 A。独占资源明确分配失败时核对等待或终止路径，结果不明时遵循[资源隔离规则](#tp-04ab1)。普通取消不得终止 Worker。
+
+<a id="tp-04s5"></a>
+
+**TP-04S5｜在途批次中取消单个请求**　以[图 23](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-fault-scope)为例，在 A、B、C 的批次已经提交后取消 A。核对各卡安全完成本轮共享计算与集合通信，丢弃 A 的迟到生成结果，仍处理 A 的回收确认，检查 B、C 输出及后续调度。
+
+<a id="tp-04s6"></a>
+
+**TP-04S6｜批次级故障隔离**　在共享资源、通信和设备均可靠时，核对故障批次的不可信结果没有用于采样，其他独立批次仍正常生成。若故障影响共享状态，应按实际依赖扩大隔离范围。
+
+<a id="tp-04s7"></a>
+
+**TP-04S7｜Worker 崩溃时停止受影响 TP 组**　对照[工作进程管理](#tp-04m)检查任一卡进程退出后，受影响的 TP 组停止接单及新计算，未使用部分卡的返回结果继续推理，故障组进入回收流程。
+
+<a id="tp-04s8"></a>
+
+**TP-04S8｜NCCL 故障时中止受影响的通信**　在集合通信失败时检查参与卡的中止记录，确认没有使用未完成的归约结果或继续等待失效的参与卡。资源无法核实时按[异常回收规则](#tp-04ab1)隔离。
+
+<a id="tp-04s9"></a>
+
+**TP-04S9｜不可恢复的 CUDA 上下文故障**　核对失效上下文不再用于新任务，隔离并重建受影响的组。按[全组就绪条件](#tp-04m1)核对恢复服务的时点。
+
+<a id="tp-04s10"></a>
+
+**TP-04S10｜健康独立副本持续服务**　使用没有共享故障依赖的两个副本。一个副本因组级故障停止时，核对另一副本的进程身份、接单和生成结果，确认它无需重启或等待故障组恢复。
+
+<a id="tp-04s11"></a>
+
+**TP-04S11｜事件传递与中止协调**　2026-12-24 用户确认[事件传递与中止协调的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination)。按[图 24](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-stop-coordination)追踪同一请求。Python 服务入口转发取消和断连，超时检测模块报告请求超时，推理协调器报告 Worker 故障。核对只有生命周期管理模块裁决并修改公共状态，调度器停止选取相关请求，协调器停止下发相应的新计算并通知相关 Worker。Worker 独立安全停止、回收资源并异步反馈。普通取消不增加全局同步屏障，无需强制中断每个 CUDA 算子。通信故障时由协调器组织受影响的参与方中止通信。分别按[同批取消](#tp-04s5)、[进程崩溃](#tp-04s7)、[通信故障](#tp-04s8)及[资源状态未知](#tp-04ab1)的范围验证处理结果。
+
+<a id="tp-04s12"></a>
+
+**TP-04S12｜资源所有权与最终回收责任**　2026-12-24 用户确认[七条资源所有权原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership)。按资源逐项核对最终回收主体和使用者。公共管理器管理公共资源，模型执行器管理模型特有资源，各 GPU Worker 独立管理本卡物理资源，生命周期管理模块核对回收反馈。连续处理两个请求时，核对首个请求结束后模型权重仍可供下一个请求使用。
+
+<a id="tp-04s13"></a>
+
+**TP-04S13｜请求独占资源归还**　按[图 25](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership)跟踪 A 的独占页 P。确认最后一次相关设备访问结束后才归还，核对同一次分配只入池一次。P 已供 C 使用时再次收到 A 的归还消息，C 的使用权应保持不变。抢占后同一请求重新分配的情况另见[资源代次](#tp-04ab2)。
+
+<a id="tp-04s14"></a>
+
+**TP-04S14｜请求共享引用解除**　按[图 25](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership)跟踪 A、B 共同使用的前缀页 S。A 解除引用后，页 S 的请求引用数由 2 降为 1。重复处理 A 的归还消息后引用数仍为 1，B 的读取和生成结果应保持正确。全部请求解除引用后，缓存管理器可按缓存策略继续持有该页。
+
+<a id="tp-04s15"></a>
+
+**TP-04S15｜资源归还确认与重复回收防护**　2026-12-24 用户确认[全项目统一采用幂等资源回收机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency)。按[图 26](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-release-retry)核对同一请求 UUID、Worker、资源代次下的具体使用权或引用。回收中重试不重复启动，已归还后重试只补发确认。检查[独占页](#tp-04s13)只入池一次、[共享引用](#tp-04s14)只扣减一次。重复确认不得代替其他卡的确认，[旧代次](#tp-04ab2)的消息不得改变新分配。无法核实时按[异常回收规则](#tp-04ab1)隔离。其他卡仍可推进[独立任务](#tp-04s1)，不得增加跨卡同步屏障。
+
+<a id="tp-04s16"></a>
+
+**TP-04S16｜公共请求对象销毁**　2026-12-24 用户确认[请求对象和回收记录分别管理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention)。分别延迟最后一张卡的归还确认、结果移交和最后一个回调解除引用，核对任一条件未满足时对象仍有效。条件全部满足后及时销毁，即使 Worker 仍保留回收记录也不延长请求对象的生命周期。
+
+<a id="tp-04s17"></a>
+
+**TP-04S17｜本卡回收记录保留与清理**　2026-12-24 用户确认各 Worker 有限期保留已完成的轻量级记录，后台异步清理。按[图 27](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-retention)核对 A 的请求对象销毁后，保留期内重试只重发确认。记录清理后，若独占页 P 已分给 C，核对 A 的迟到指令不能归还 C 的页。无法确认时按[异常回收规则](#tp-04ab1)处理，不能因记录过期解除隔离。核对清理期间无关推理任务和其他卡可独立推进。
+
+<a id="tp-04s18"></a>
+
+**TP-04S18｜模型特有资源的分配**　2026-12-24 用户确认[第 5.1 项的六条分配原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation)。按[图 28](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation)核对各卡公共缓存管理器分配 KV 页、Qwen3.5 执行器从专用池取得卷积历史和递归状态槽位。执行器可直接申请本卡显存。公共框架只需了解需求、可用容量和分配结果。延迟一张卡分配时，核对其他卡仍能推进满足依赖的本地计算，遵守[最小必要同步原则](#tp-04ac)。
+
+<a id="tp-04s19"></a>
+
+**TP-04S19｜模型特有资源分配失败时的回滚**　2026-12-24 用户确认执行器负责安全回滚本次部分分配并上报。按[图 28 的失败场景](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation)，在取得卷积历史槽位后使递归状态槽位申请失败。核对失败通知和回滚结果，确认停止访问后只归还本次新增的槽位，既有分配和其他请求的资源保持不变。若结果无法核实，按[异常回收规则](#tp-04ab1)隔离，禁止重复归还。
+
+<a id="tp-04s20"></a>
+
+**TP-04S20｜模型特有资源的回收通知**　2026-12-24 用户确认 [GPU Worker 直接调用本卡 C++ 执行器的 `EndRequest`](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-release-notification)。对照[图 29](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-release-notification)，核对协调器通过跨进程指令通知相关 Worker，随后 Worker 在同一进程内传入内部请求 UUID、资源代次和结束原因，无需为本卡通知新增进程通信、队列或线程。取消时若设备仍在访问递归状态，核对通知发出后槽位仍受保护。重复通知和旧代次通知沿用[幂等回收规则](#tp-04s15)。本项只核对通知路径，结果反馈见 [TP-04S21](#tp-04s21)。
+
+<a id="tp-04s21"></a>
+
+**TP-04S21｜模型执行器的回收结果反馈**　2026-12-24 用户确认[执行器立即返回当前回收结果](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-release-feedback)。分别核对当场完成、仍有在途访问、清理异常三个场景。失败时核对上报原因，安全性无法确认时按[异常回收规则](#tp-04ab1)隔离。执行器已归还槽位但请求仍持有 KV 页引用时，Worker 不得报告本卡回收完成。三种反馈沿用[已有资源状态](#tp-04u)，由生命周期管理模块核对本卡全部归还情况后更新公共状态。
+
+<a id="tp-04s22"></a>
+
+**TP-04S22｜GPU Worker 跟踪未完成的回收**　2026-12-24 用户确认由 Worker 后续检查进行中的回收，不新增专用回收线程。按[图 30](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-release-feedback)延迟 A 的递归状态访问结束，核对 A 的槽位仍受保护，已具备执行条件的独立请求 B 可以推进。对照同一请求 UUID、Worker 和资源代次核实后续检查沿用[原回收记录](#tp-04s15)，没有重复启动回收。另核对无新请求到达时仍能跟踪到完成或失败。
+
+<a id="tp-04s23"></a>
+
+**TP-04S23｜请求结束与前缀快照保留**　2026-12-24 用户确认[请求与缓存的生命周期独立](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership)。按[图 31](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefix-cache-ownership)核对 A 归还自己的使用权并解除自己的引用后，B 和缓存管理器仍能持有已保存的快照。各参与卡均满足[请求结束条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-finish-gate)且其他清理完成时，A 可进入 `FINISHED`，无需等待 B 结束或缓存淘汰。
+
+<a id="tp-04s24"></a>
+
+**TP-04S24｜共享前缀快照只读**　2026-12-24 用户确认[共享前缀快照保持只读](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership)。从同一快照恢复两个请求并使用不同后缀，核对各自继续生成后，原前缀位置的 KV、卷积历史和递归状态不受任一请求的写入影响。具体存储方式见 [TP-04S26](#tp-04s26)。
+
+<a id="tp-04s25"></a>
+
+**TP-04S25｜前缀快照底层存储回收**　2026-12-24 用户确认[淘汰、解除全部引用和设备访问结束三个条件须同时满足](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership)。分别核对缓存管理器仍持有快照、条目已淘汰但 B 仍持有引用、所有引用已解除但仍有设备访问三种情形，均禁止提前复用存储。条件全部满足后按[本卡幂等回收规则](#tp-04s15)核对回收。
+
+<a id="tp-04s26"></a>
+
+**TP-04S26｜模型特有资源的缓存**　2026-12-24 用户确认[六项讨论范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-state-caching)，先梳理 Qwen3.5 线程后端，再优先复用已有机制。[现状对照表](../docs/tp/QWEN35_PROCESS_MIGRATION.md#thread-prefix-cache-review)和[图 32](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-prefix-cache)依据代码静态检查整理。既有[整模快照重访](#kv-20e6)和[独立停算与前缀续算](#kv-20e8)记录可供对照，进程后端仍需独立验证。
+
+<a id="tp-04s26a"></a>
+
+**TP-04S26A｜缓存管理职责**　2026-12-24 用户确认[第 5.3.1 项职责划分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles)。对照[图 33](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cache-roles)核对本卡公共缓存管理器管理前缀索引、KV 页、引用、快照持有和淘汰，模型执行器生成、保存、校验和恢复模型特有状态，推理协调器按各卡报告的有效位置确定[共同恢复位置](#tp-04i)。沿用[资源所有权原则](#tp-04s12)。
+
+<a id="tp-04s26b"></a>
+
+**TP-04S26B｜缓存保存方式**　2026-12-24 用户确认[第 5.3.2 项沿用线程后端的前缀缓存保存方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-storage)。按[图 34](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-cache-storage)核对 B 命中 A 保存的前缀时，已有完整 KV 页增加引用，未写满的尾页不参与共享。卷积历史和递归状态在保存与恢复时分别复制，B 继续生成时应遵守[共享快照只读约束](#tp-04s24)。分层回载的数据搬运与本卡驻留页的共享分开核对。
+
+<a id="tp-04s26b1"></a>
+
+**TP-04S26B1｜线性状态的写时复制优化**　2026-12-24 用户同意把[写时复制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-cow)列为后续性能优化候选方案。可对照[独立复制快照](#tp-04s26b)，分别考察卷积历史与递归状态在首次写入前能节省多少复制、额外占用多少显存，以及多请求写入时能否保持隔离。
+
+<a id="tp-04s26c"></a>
+
+**TP-04S26C｜缓存保存时机**　对照[已有快照生成边界](#kv-14a)，讨论分块预填充和解码期间的记录时点、页对齐和快照间隔。
+
+<a id="tp-04s26d"></a>
+
+**TP-04S26D｜缓存一致性**　结合[共同恢复位置](#tp-04i)，讨论如何校验各层 KV、卷积历史和递归状态对应同一输入前缀与位置，以及启用 MTP 时额外需要的信息。
+
+<a id="tp-04s26e"></a>
+
+**TP-04S26E｜缓存恢复机制**　对照[图 32](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-prefix-cache)，区分可用前缀较短、无完整状态和已开始恢复后失败三种情况，讨论回退、清理与重算。跨卡恢复沿用[共同启用约定](#tp-04w2)。
+
+<a id="tp-04s26f"></a>
+
+**TP-04S26F｜缓存淘汰机制**　分别考虑 KV 页和模型快照先被淘汰的情况，讨论如何使失效位置退出后续查询，以及如何遵守[底层存储回收条件](#tp-04s25)。
 
 <a id="tp-04t"></a>
 
@@ -1201,13 +1415,79 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04W｜正式抢占与重新准入的主状态转换**　2026-12-23 用户确认[正式抢占后允许请求重新排队](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption)。按同一内部 UUID 对照两种场景。仅跳过一轮的请求留在运行集合并保持 `RUNNING`。正式抢占的请求退回 `WAITING`，重新准入后回到 `RUNNING`。核对原请求 ID 和已生成 Token 保留，恢复后输出无重复、无遗漏。主状态由[请求生命周期管理模块](#tp-04v)更新。
 
+<a id="tp-04w1"></a>
+
+**TP-04W1｜抢占后重新准入时各卡独立准备与计算**　2026-12-24 用户确认[重新准入后的跨卡等待规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync)。对照[图 14](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-resources)检查原资源的保留或归还条件。重新准入后，在 TP4 中延迟 Worker 2 的资源准备，核对其余卡可独立申请显存、分配 KV Cache 和执行无跨卡依赖的回载。若已选定从头重算，核对本地输入和资源就绪的卡可先计算，直到遇到必要的数据依赖。恢复策略选择仍由 [TP-04X1](#tp-04x1) 跟踪。
+
+<a id="tp-04w2"></a>
+
+**TP-04W2｜重新准入后多卡恢复状态的共同启用**　2026-12-24 用户确认[共同恢复的两个确认点](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore)。共同位置的选择见 [TP-04I](#tp-04i)。按图 19 的 TP4 示例，四张卡选定位置 512 后分别回载和校验 KV Cache、卷积历史及递归状态。延迟一张卡的成功确认，核对其余卡可以推进无关计算，但不能使用该共同前缀。全部确认成功后，核对从第 513 个 Token 继续计算。任一卡恢复失败时，不得使用部分恢复结果。
+
 <a id="tp-04x"></a>
 
-**TP-04X｜抢占策略与状态恢复**　[调度和缓存设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy)需明确触发条件、请求选择、重算或换出换入的适用范围，以及如何借助分层缓存恢复同一位置的 KV Cache、卷积历史和递归状态。[TP-04W](#tp-04w) 的确认范围仅覆盖抢占与重新准入的主状态转换及请求连续性。
+**TP-04X｜抢占时机与请求选择**　[公共调度器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy)何时触发正式抢占，如何选择被抢占的请求？主状态转换和请求连续性见 [TP-04W](#tp-04w)，重新执行策略见 [TP-04X1](#tp-04x1)。
+
+<a id="tp-04x1"></a>
+
+**TP-04X1｜抢占后重新执行策略**　2026-12-24 用户要求单独讨论[请求被抢占后如何继续生成](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume)。抢占后排队期间执行阶段不适用。对照[执行阶段转换规则](#tp-04z)，比较重新准入后重算（`NONE → PREFILL → DECODE`）和换出换入后直接解码（`NONE → DECODE`）两条候选路径。讨论如何借助分层缓存核对 Qwen3.5 各卡的 KV Cache、卷积历史、递归状态及下一步解码所需的 Token 和位置，并保证已返回的 Token 不重复、不遗漏。
 
 <a id="tp-04y"></a>
 
-**TP-04Y｜请求主状态转换规则**　2026-12-23 用户整体确认[第 2.2 项的七种主状态转换及触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions)，未列出的转换一律禁止。核对正常入队、准入、正式抢占、各阶段进入收尾及清理完成的路径。验证进入 `FINISHING` 后只能转到 `FINISHED`，且终态没有后续转换。抢占前后的请求连续性见 [TP-04W](#tp-04w)，抢占策略和状态恢复方案另见 [TP-04X](#tp-04x)。
+**TP-04Y｜请求主状态转换规则**　2026-12-23 用户整体确认[第 2.2 项的七种主状态转换及触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions)，未列出的转换一律禁止。核对正常入队、准入、正式抢占、各阶段进入收尾及清理完成的路径。验证进入 `FINISHING` 后只能转到 `FINISHED`，且终态没有后续转换。抢占前后的请求连续性见 [TP-04W](#tp-04w)，抢占时机与请求选择见 [TP-04X](#tp-04x)，重新执行策略见 [TP-04X1](#tp-04x1)。
+
+<a id="tp-04z"></a>
+
+**TP-04Z｜执行阶段转换规则**　2026-12-23 用户确认[第 2.3 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions)的初版规则。2026-12-24 用户采纳[阶段有效性约束](#tp-04z1)，取代初版中退出运行后等待计算停止再转到 `NONE` 的处理。按[图 7](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-phase-transitions)核对同一次 `RUNNING` 内的转换。首次执行或重算从 `NONE` 进入 `PREFILL`，预填充完成且需继续生成时进入 `DECODE`。完整恢复且可直接解码时允许 `NONE → DECODE`。禁止 `DECODE → PREFILL`。具体恢复策略见 [TP-04X1](#tp-04x1)。
+
+<a id="tp-04z1"></a>
+
+**TP-04Z1｜主状态与执行阶段的约束**　2026-12-24 用户采纳[第 2.6.1 项的执行阶段有效性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity)。只有 `RUNNING` 下的执行阶段可取 `NONE`、`PREFILL` 或 `DECODE`。其余主状态下均不适用。对照本轮未选中、正式抢占和解码时取消三个场景，检查运行中的请求能保留原阶段，转入 `WAITING` 或 `FINISHING` 时阶段立即失效。用[图 5 的多卡示例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-state-authority)核对取消后禁止提交新计算，各卡仍独立报告在途访问和资源归还进度。
+
+<a id="tp-04z2"></a>
+
+**TP-04Z2｜主状态与结束原因的一致性约束**　2026-12-24 用户确认[第 2.6.2 项的五条约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency)。核对从 `CREATED`、`WAITING`、`RUNNING` 进入 `FINISHING` 的三条路径。对同一请求同时读取两个字段时，收尾前结束原因须为 `NONE`，进入收尾后须为具体原因。以[图 13](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-finish-reason-consistency)为例，确认取消时不得读到 `RUNNING / CANCELLED` 或 `FINISHING / NONE`。收尾异常须单独记录并上报，直至进入 `FINISHED` 及之后都保留原原因。具体同步方式见[线程设计议题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads)。
+
+<a id="tp-04z3"></a>
+
+**TP-04Z3｜主状态与资源回收状态的一致性约束**　2026-12-24 用户确认[第 2.6.3 项的 30 种组合和五条约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency)。按请求逐卡核对五种主状态与六种资源状态。对照[图 14](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-resources)验证抢占后保留资源与归还后重新分配两条路径，核对处于 `DRAINING` 或 `QUIESCENT` 时不能重新准入。对照[图 15](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-admission-resources)验证准入后分配资源的场景，分配成功前不得提交依赖该资源的计算。
+
+收尾时，`IN_USE` 只允许短暂存在。按[图 16](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-unknown-finishing)核对任一卡资源状态未知时隔离相关资源，恢复通信后不得继续推理或覆盖已确定的结束原因。按[TP4 示例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-finish-gate)核对只剩 Worker 2 处于 `QUIESCENT` 时仍为 `FINISHING`，最后一张卡归还且其他清理完成后才能进入 `FINISHED`。另核对从未分配资源的请求可在清理完成后以 `UNALLOCATED` 结束。
+
+<a id="tp-04z4"></a>
+
+**TP-04Z4｜执行阶段与资源回收状态的一致性约束**　2026-12-24 用户确认[第 2.6.4 项的修订方案](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-resource-consistency)。按请求核对公共执行阶段，按 Worker 核对本卡资源状态和实际访问时机。对照[图 17](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-overlap)，在 TP4 预填充时延迟 Worker 2 的资源分配，核对 Worker 0、1、3 可先执行无跨卡依赖的本地计算，Worker 2 在所需资源就绪后才访问这些资源。核对各卡按相同顺序参与集合通信，依赖归约结果的操作等结果就绪后再执行。分配失败时的协调中止流程由 [TP-04S 第 3 项](#tp-04s) 跟踪。
+
+<a id="tp-04aa"></a>
+
+**TP-04AA｜结束原因的确定时机**　2026-12-24 用户确认[进入收尾时确定结束原因](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason)。沿同一请求 ID 核对入队前取消、排队超时、运行中正常结束等路径。生命周期管理模块进入 `FINISHING` 时同步写入具体原因，清理完成进入 `FINISHED` 时保留该值。遇到[正式抢占](#tp-04w)时仍为 `NONE`。
+
+<a id="tp-04aa1"></a>
+
+**TP-04AA1｜结束原因一经确定不可修改**　2026-12-24 用户确认[结束原因只写一次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update)。对同一请求核对进入 `FINISHING` 时写入的具体原因在收尾期间和 `FINISHED` 后均不可覆盖或重置。若 GPU 异常直接终止生成，记录 `ERROR`。若已确认取消后清理失败，保留 `CANCELLED` 并单独上报故障。首次写入前的事件优先级见 [TP-04AA2](#tp-04aa2)。
+
+<a id="tp-04aa2"></a>
+
+**TP-04AA2｜首次写入前的结束事件优先级**　2026-12-24 用户确认由公共请求生命周期管理模块按[统一优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority)裁决，顺序为 `ERROR` > `CANCELLED` > `TIMEOUT` > `EOS` > `STOP` > `LENGTH`。对照[图 9](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-finish-reason)核对同一请求同一次裁决中的已知候选。`NONE` 不参与排序，单一候选立即采用。区分独立推理故障与取消导致的正常中止。核对同一 Token 同时触发 EOS 和长度上限时选择 `EOS`，写入 `CANCELLED` 后迟到的故障单独上报，原值[不可修改](#tp-04aa1)。
+
+<a id="tp-04ab"></a>
+
+**TP-04AB｜正常情况下的资源回收状态转换**　2026-12-24 用户确认[第 2.5 项的八条正常转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions)。按同一请求在同一 Worker 上的一次资源分配，对照[图 10](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-transitions)核对两条路径。成功分配后从 `UNALLOCATED` 进入 `IN_USE`。停止提交新计算后，仍有在途访问时先进入 `DRAINING`，已确认无在途访问时可直接进入 `QUIESCENT`。相关访问全部结束、资源仍由请求持有时为 `QUIESCENT`，完成归还或解除引用后才进入 `RELEASED`。核对 `IN_USE` 和 `DRAINING` 均不能直接转到 `RELEASED`，同一分配周期内 `RELEASED` 不能转回 `IN_USE`。
+
+<a id="tp-04ab1"></a>
+
+**TP-04AB1｜异常情况下的资源回收状态转换**　2026-12-24 用户确认[第 2.5 项的七种异常处理场景](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown)。对照[图 11](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-unknown)核对 Worker 故障或通信中断、分配结果未知、归还确认缺失时，受影响请求在该卡进入 `UNKNOWN`。停止新提交后仍有在途访问时转入 `DRAINING`，已停止访问且仍持有资源时转入 `QUIESCENT`，确认已归还时转入 `RELEASED`。无法恢复通信或确认安全时保持 `UNKNOWN`，隔离资源并交由进程故障恢复机制处理。
+
+<a id="tp-04ab2"></a>
+
+**TP-04AB2｜抢占后重新分配与资源代次**　2026-12-24 用户确认[全项目统一使用资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation)。同一请求的内部 UUID 保持不变，分块 Prefill、连续 Decode、跳过一轮调度或抢占后保留原资源时沿用原代次。对照[图 12](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-generation)核对归还后重新分配的场景。第 1 代已归还且第 2 代正在使用时，重复收到第 1 代的归还确认，第 2 代仍应保持 `IN_USE`，不得重复归还。代次递增不能替代停止访问和归还确认，也不能解除对 `UNKNOWN` 资源的隔离。抢占后的恢复策略另见 [TP-04X1](#tp-04x1)。
+
+<a id="tp-04ac"></a>
+
+**TP-04AC｜GPU Worker 独立执行与最小必要同步**　2026-12-24 用户确认[七条顶层设计原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync)覆盖整个进程推理生命周期。按[图 21 和对照表](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-minimal-sync)核对每处跨卡等待的对象、原因和解除条件。验证时延迟一张卡的准备或确认，对照任务依赖与实际执行顺序，检查独立任务能否推进，以及必要的通信、全组一致性和资源安全确认是否保留。具体场景见[启动加载](#tp-04m1)、[本卡执行条件](#tp-04z4)、[协调器与 Worker 分工](#tp-04m2)、[重新准入](#tp-04w1)、[共同恢复](#tp-04w2)及[请求收尾](#tp-04s1)。现有代码的[五处等待](#tp-04l3)由连续批处理设计单独评审。
+
+<a id="tp-04ad"></a>
+
+**TP-04AD｜是否建立全项目统一的显存管理器**　2026-12-24 用户要求将此问题列为[后续独立讨论事项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager)。评估显存预算、碎片和复用情况，讨论各卡是否需要采用统一的本地显存管理机制，以及与 KV 页池和模型专用资源池的职责边界。当前[模型特有资源的分配](#tp-04s18)沿用本卡现有机制，不以引入统一管理器为前提。
 
 </details>
 
@@ -10645,7 +10925,7 @@ CPU KV 均覆盖 768 Token 时，最近的共同快照在 512 则恢复至 512�
 
 <a id="kv-19g17"></a>
 
-**KV-19G17｜第十六批进程版长前缀**　C.67127049 目录 `20261222T151051Z_kv_long_a0b997e6`，PID 176752。无缓存输入 8192 被 [2048 Token 上限](../include/distributed/qwen3_limits.h#L8)拒绝，3 个依赖组未运行。未修改进程限制，长前缀线程组单列。
+**KV-19G17｜第十六批进程版长前缀**　C.67127049 目录 `20261222T151051Z_kv_long_a0b997e6`，PID 176752。无缓存输入 8192 被 [2048 Token 上限](../include/distributed/qwen3_limits.h#L8)拒绝，3 个依赖组未运行。长度限制见 [EP-14](#ep-14)，[线程版 KV-19G18](#kv-19g18) 单独验收。
 
 <a id="kv-19g18"></a>
 
@@ -11181,6 +11461,19 @@ Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，�
 2026-12-22 用户回传的 [TP2 试验](#kv-20h4b)覆盖进程执行器在同一分量重试耗尽后的错误上报和进程回收。
 
 覆盖失败范围不明、局部重试仍失败及设备无法继续执行。核对无效对象不可命中，相关访问结束后清理占用。可继续执行时从有效前缀重新调度或重算，不能反复提交同一失败传输。不可恢复时应明确报错。
+
+<a id="kv-19b1"></a>
+
+**KV-19B1｜多进程 TP 回载重试失败后整组回退重算**
+
+2026-12-23 用户提出讨论多进程 TP 的回退方案。[DT-02 连续两次提交失败](#kv-20h4b)已验证整组报错、无 Token 输出及进程回收，未覆盖回退后完成原请求。
+
+单个 Rank 的同一分量首次回载和一次局部重试均失败后，结合[回载失败处理规则](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection)讨论两个问题。
+
+1. 如何判断设备和组内通信仍可用，哪些故障必须整组上报？
+2. 可继续执行时，各 Rank 如何同步故障、等在途访问结束后清理无效目标，并绕过失败的回载路径，从共同有效前缀重算剩余 Token？没有共同有效前缀时，整组从头重算。
+
+回退场景按 [EX-04](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#exceptions) 核对各 Rank 的恢复位置一致、失败数据未被使用、原请求完成且生成结果通过同模式无缓存基准对照。
 
 <a id="kv-19c"></a>
 
@@ -12209,6 +12502,8 @@ GPU 硬件指标由外部工具独立采集，不受 [`--enable-metrics`](#obs-0
 限制现状、代码依据和待讨论边界见
 [独立功能清单：EP-14](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-14)。
 2026-11-29 用户要求记录问题，修改方案待定；当前状态见上方 Attention DP/EP 汇总表。
+
+2026-12-23 用户要求将本项纳入 [KV 分层缓存待讨论事项](#kv-discussion)。[KV-19G17](#kv-19g17) 的进程版 8192 Token 输入在无缓存基准阶段即被拒绝。讨论时需明确改造是否覆盖普通 TP 进程路径，以及如何复测该组长前缀动态回载。
 
 </details>
 

@@ -323,6 +323,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04U](#tp-04u) | [全项目统一请求状态定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state) | 已确认四个维度独立记录，资源回收状态按 GPU Worker 跟踪，待实现 | 待验证 | 未验收 | 核对同一请求的主状态、执行阶段、结束原因及各卡资源回收状态能否同时准确表达 |
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，待实现 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已确认允许 `RUNNING → WAITING → RUNNING`，待实现 | 待验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
+| [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已确认按本卡依赖推进，待实现 | 待验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
+| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
 | [TP-04X](#tp-04x) | [抢占时机与请求选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-policy) | 待讨论 | 待确定验证方案 | 未验收 | 确定正式抢占的触发条件和被抢占请求的选择规则 |
 | [TP-04X1](#tp-04x1) | [抢占后重新执行策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 待讨论 | 待确定验证方案 | 未验收 | 比较重算（Recompute）和换出换入（Swap），讨论适用条件、各卡状态完整性检查和部分恢复时的处理 |
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已确认只允许七种转换，其余禁止，待实现 | 待验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
@@ -1232,6 +1234,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04w"></a>
 
 **TP-04W｜正式抢占与重新准入的主状态转换**　2026-12-23 用户确认[正式抢占后允许请求重新排队](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption)。按同一内部 UUID 对照两种场景。仅跳过一轮的请求留在运行集合并保持 `RUNNING`。正式抢占的请求退回 `WAITING`，重新准入后回到 `RUNNING`。核对原请求 ID 和已生成 Token 保留，恢复后输出无重复、无遗漏。主状态由[请求生命周期管理模块](#tp-04v)更新。
+
+<a id="tp-04w1"></a>
+
+**TP-04W1｜抢占后重新准入时各卡独立准备与计算**　2026-12-24 用户确认[重新准入后的跨卡等待规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync)。对照[图 14](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-resources)检查原资源的保留或归还条件。重新准入后，在 TP4 中延迟 Worker 2 的资源准备，核对其余卡可独立申请显存、分配 KV Cache 和执行无跨卡依赖的回载。若已选定从头重算，核对本地输入和资源就绪的卡可先计算，直到遇到必要的数据依赖。恢复策略选择仍由 [TP-04X1](#tp-04x1) 跟踪。
+
+<a id="tp-04w2"></a>
+
+**TP-04W2｜重新准入后多卡恢复状态的共同启用**　2026-12-24 用户确认[共同恢复的两个确认点](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore)。共同位置的选择见 [TP-04I](#tp-04i)。按图 19 的 TP4 示例，四张卡选定位置 512 后分别回载和校验 KV Cache、卷积历史及递归状态。延迟一张卡的成功确认，核对其余卡可以推进无关计算，但不能使用该共同前缀。全部确认成功后，核对从第 513 个 Token 继续计算。任一卡恢复失败时，不得使用部分恢复结果。
 
 <a id="tp-04x"></a>
 

@@ -6,7 +6,7 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。请求采用[外部 ID 和内部 UUID](#request-id)，按[四个维度记录状态](#request-state)。[只有请求生命周期管理模块可以修改公共请求状态](#request-state-authority)，分别按已确认的规则更新[请求主状态](#request-state-transitions)和[执行阶段](#execution-phase-transitions)。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[其余生命周期规则](#request-lifecycle-design)待讨论。
 
-**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination)
+**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination) · [19. 重新准入后的共同前缀恢复](#fig-common-restore)
 
 ## 首轮目标
 
@@ -433,7 +433,7 @@ flowchart TD
 
 #### 正式抢占与重新准入
 
-调度器报告抢占或重新准入的决定，请求生命周期管理模块按上表更新主状态。抢占前后的请求连续性由 [TP-04W](../../project/TODO.md#tp-04w) 跟踪。
+调度器报告抢占或重新准入的决定，请求生命周期管理模块按上表更新主状态。抢占前后的请求连续性由 [TP-04W](../../project/TODO.md#tp-04w) 跟踪。 重新准入时各卡的准备和等待条件见[第 2.6.3 项](#readmission-sync)。
 
 | 场景 | 主状态 | 请求如何处理 |
 | --- | --- | --- |
@@ -484,7 +484,7 @@ flowchart TD
 
 #### 抢占后重新执行策略（待讨论）
 
-2026-12-24 用户要求将此项单独列入 [TP-04X1](../../project/TODO.md#tp-04x1)。[图 7](#fig-phase-transitions)已确定允许的执行阶段转换。具体支持哪些恢复方式、何时选择哪一种，仍待讨论。
+2026-12-24 用户要求将此项单独列入 [TP-04X1](../../project/TODO.md#tp-04x1)。[图 7](#fig-phase-transitions)已确定允许的执行阶段转换。[重新准入后的跨卡等待规则](#readmission-sync)已确认。具体支持哪些恢复方式、何时选择哪一种，仍待讨论。
 
 沿用[解码时已返回 200 个 Token 的例子](#request-preemption)，抢占前为 `RUNNING / DECODE`，重新排队后为 `WAITING / —`。下表只列再次进入 `RUNNING` 后的阶段。两种候选方案都应从第 201 个 Token 继续输出。
 
@@ -790,6 +790,31 @@ flowchart TD
     style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
 ```
 
+图 14 展示单卡的资源变化。多卡重新准入时，保留原资源的卡须确认可安全继续使用，归还原资源的卡须完成上一代回收。满足这些条件后，请求可以回到 `RUNNING`，无需等所有卡完成新一轮资源分配和状态恢复。
+
+<a id="readmission-sync"></a>
+
+**抢占后重新准入的跨卡等待规则（已确认）**
+
+**2026-12-24 用户确认，重新准入后，各 Worker 独立准备本卡资源，按实际数据依赖推进计算。** 协调器不得在本地计算前额外要求所有卡报告准备完成。需要恢复共同前缀时，先确定各卡都能恢复的位置，再由各卡独立恢复，最后确认全部成功后共同启用。见 [TP-04W1](../../project/TODO.md#tp-04w1) 和 [TP-04W2](../../project/TODO.md#tp-04w2)。
+
+| 操作 | 是否需要等待其他卡 | 执行条件 |
+| --- | --- | --- |
+| 本卡申请显存 | 无需等待 | 本卡满足分配条件即可申请 |
+| 本卡分配 KV Cache | 无需等待 | 按本卡资源预算分配，遵守[资源代次规则](#resource-generation) |
+| 本卡回载缓存 | 无跨卡依赖时无需等待 | 恢复范围已确定，本卡可独立读取缓存 |
+| 本卡恢复卷积历史和递归状态 | 无跨卡依赖时无需等待 | 各卡独立恢复到约定位置，并校验本卡状态 |
+| 确定多卡共同恢复位置 | 需要 | 协调器收齐参与卡的有效位置，取满足请求边界的最大共同位置 |
+| 执行已满足依赖的本地计算 | 无需等待 | 本卡资源和输入已就绪，计算不依赖尚未启用的共同状态 |
+| 启用共同恢复的状态 | 需要 | 所有参与卡确认在同一位置恢复成功后，才允许使用这份状态 |
+| 执行依赖其他卡结果的计算 | 需要 | 等所需数据或集合通信结果就绪，其他独立任务可继续 |
+
+**从头重算的例子。** 假设 TP4 已选定从头重算，四张卡同时开始准备资源，本地输入均已就绪。Worker 0、3 在第 10 毫秒就能开始本地计算，Worker 1 在第 15 毫秒开始。即使 Worker 2 到第 50 毫秒才准备好，前三张卡也只需在依赖它的结果时等待，见[图 17](#fig-worker-overlap)。时间仅用于说明执行顺序。
+
+**恢复共同前缀的例子。** [图 19](#fig-common-restore)展示多卡位置协商与共同启用。某张卡提前完成回载，可以继续处理不依赖该前缀的工作。若有卡未确认成功，任何卡都不得使用这份共同状态。资源状态无法确认时，按[异常回收规则](#fig-unknown-finishing)处理。直接进入 `DECODE` 仍须满足[完整恢复条件](#execution-phase-transitions)。
+
+上述规则只约定何时需要跨卡等待。具体采用重算（Recompute）还是换出换入（Swap），仍由[抢占后重新执行策略](#preemption-resume)单独讨论。
+
 <a id="fig-admission-resources"></a>
 
 **图 15　单卡首次准入后分配资源，再开始预填充的示例**
@@ -959,6 +984,36 @@ sequenceDiagram
 **跨请求复用**按单卡快照和多卡共同恢复分别验收。每个 rank 只报告本地 KV 连续覆盖、全部线性层快照有效且输入匹配的位置。取所有 rank 可恢复位置的交集，选取其中满足请求边界的最大位置，预留并确认各卡准备成功后一起启用。没有共同位置时从头计算。回载执行失败另见[回载无法局部恢复时的处理](../../project/TODO.md#kv-19b)。
 
 例如两卡的 KV 均覆盖 768，第一张卡只有 256、768 两份完整快照，第二张卡只有 256、512。各卡最长值取最小会得到 512，但第一张卡没有这份状态。共同位置是 **256**。当前[普通 TP 的长度协商 qwen3_layer.cu:346](../../src/distributed/qwen3_layer.cu#L346)可以处理连续覆盖，离散快照还需要验证共同位置。MTP 另需校验[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)，保留[原有分块 512 的差异记录](../../project/TODO.md#kv-20e12)。
+
+<a id="fig-common-restore"></a>
+
+**图 19　TP4 重新准入后恢复共同前缀的两个确认点**
+
+假设四张卡报告的有效快照位置如下，输入匹配且请求允许复用前 512 个 Token。每个位置表示快照覆盖的前缀长度，单位为 Token。
+
+```mermaid
+flowchart TD
+    W0["Worker 0<br/>256、512、768"] --> Pick["协调器取交集 256、512<br/>确定共同位置 512"]
+    W1["Worker 1<br/>256、512"] --> Pick
+    W2["Worker 2<br/>256、512、768、1024"] --> Pick
+    W3["Worker 3<br/>256、512、768"] --> Pick
+    Pick --> R0["Worker 0<br/>本卡恢复与校验"]
+    Pick --> R1["Worker 1<br/>本卡恢复与校验"]
+    Pick --> R2["Worker 2<br/>本卡恢复与校验"]
+    Pick --> R3["Worker 3<br/>本卡恢复与校验"]
+    R0 --> Check["核对四张卡在位置 512 的恢复结果"]
+    R1 --> Check
+    R2 --> Check
+    R3 --> Check
+    Check -->|全部成功| Use["共同启用前 512 个 Token 的状态<br/>从第 513 个 Token 继续计算"]
+    Check -->|有卡未确认成功| Hold["禁止使用这份共同状态"]
+    classDef confirm fill:#fff1d6,stroke:#a96818,color:#603b09
+    class Pick,Check confirm
+    style Use fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Hold fill:#fde8e6,stroke:#b84a44,color:#702822
+```
+
+第一个确认点决定各卡恢复到哪里，第二个确认点决定依赖这份状态的计算何时可以开始。两个确认点之间，各卡独立回载 KV Cache、卷积历史与递归状态。完整规则见[第 2.6.3 项](#readmission-sync)。
 
 ## Qwen3.5 验收与扩展
 

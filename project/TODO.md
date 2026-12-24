@@ -363,7 +363,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [EP-11](#ep-11) | 按需分发的 CUDA Graph 与缓冲区生命周期 | 待实现 | 待验证 | 未验收 | 复用现有捕获/回放，验证动态路由、固定地址与资源复用 |
 | [EP-12](#ep-12) | 按需分发的正式模型生成对照 | 待实现（验收入口待接入新后端） | 待验证 | 未验收 | 对照现有通信路径，按三级规则验证 Eager/Graph 和并发场景 |
 | [EP-13](#ep-13) | 按需分发的通信量与端到端性能对比 | 待实现（测量入口待接入新后端） | 待验证 | 未验收 | 确认实际后端，分别测量传输量、打包/回收开销与整体收益 |
-| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 讨论目标长度、改造范围与验收标准；本次仅记录 |
+| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 待处理（修改方案待定） | 已静态确认现有限制；修改未验证 | 未验收 | 结合 [KV-19G17 进程版 8192 Token 动态回载测试](#kv-19g17) 讨论目标长度、改造范围与验收标准 |
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 待实现（方案待定） | 待验证 | 未验收 | 确定长度适配、捕获范围、回退策略及验收方案；本次仅记录 |
 | [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商差异 | 待改进（方案待定） | 已核对当前策略及上游代码；改进待验证 | 未验收 | 结合 EP-15 讨论整组能力协商及回退条件；差异见独立功能清单，本次仅记录 |
 
@@ -773,6 +773,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 ### 通用 KV 与实例路由
 
+<a id="kv-discussion"></a>
+
+**KV 分层缓存待讨论事项**
+
+- [KV-05B 默认写入策略](#kv-05b) · [KV-07D2 DMA 区段合并后的 Auto 选择策略](#kv-07d2) · [KV-19B1 多进程 TP 回载重试失败后整组回退重算](#kv-19b1)
+- 跨模块关联 [EP-14 进程推理的 2048 Token 上限](#ep-14)。讨论如何支持 [KV-19G17 进程版 8192 Token 长前缀动态回载](#kv-19g17)，长度限制的修改方案与验收仍由 Attention DP/EP 主表跟踪。
+
 [KV 分层缓存批量验证顺序](#kv-batch-plan)
 
 [设计方案](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md) · [分层缓存实施计划](../docs/kv_hierarchical_cache/IMPLEMENTATION_PLAN.md) · [KV 分层缓存测试方案](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md) · [功能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#functional) · [模块性能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#module) · [端到端性能](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#e2e) · [分布式兼容性](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#distributed) · [压力](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#stress) · [稳定性](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#stability)
@@ -899,6 +906,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19](#kv-19) | [逐层同步与完整对象发布](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-sync) | 进程执行器逐层等待，线程准入整批等待 | [页组](#kv-20b4)延迟第 3 层 V，[第八批](#kv-20e4)实测生成与独立读者查询 | 验收成功 | 发布前 0/56、发布后 56/56，逐层和全部等待的输出均与基准一致 |
 | [KV-19A](#kv-19a) | [单层回载失败的局部重试](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入失败提交批次的一次重试 | [TP2 单页](#kv-20h4a)、共享任务和[单卡多页](#kv-20b2)一次重试通过 | 部分通过 | [第八批](#kv-20e5)确认逐层等待无重复，[第九批](#kv-20b8)快照整批重试通过，待核各层计算执行次数及快照分量粒度 |
 | [KV-19B](#kv-19b) | [回载无法局部恢复时的处理](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入线程重算和进程异常上报 | [TP2 整组报错](#kv-20h4b)、共享错误传播和[后缀失败](#kv-20b4)后保护前缀、释放目标通过 | 部分通过 | [线程重试耗尽重算](#kv-20e13)通过。有效前缀后故障、范围不明和设备不可用待核 |
+| [KV-19B1](#kv-19b1) | 多进程 TP 回载重试失败后整组回退重算 | 待讨论 | 待验证整组回退及生成结果 | 未验收 | 单个 Rank 局部重试仍失败时，如何让所有 Rank 从共同有效前缀继续推理，哪些故障必须上报 |
 | [KV-19C](#kv-19c) | [回载期间的引用保护与取消](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection) | 已接入共享任务与目标的引用保护 | [TP2 取消](#kv-20h5a)、[首批](#kv-20b2)未就绪取消和[第二批](#kv-20b4)保留前缀及共享依赖通过 | 验收成功 | 首个依赖离开不阻塞其余读者，最后一个依赖释放前等设备事件完成 |
 | [KV-19D](#kv-19d) | [逐层回载与计算重叠性能](../docs/performance/kv_hierarchical_cache.md#kv-overlap) | TP1 Eager，Direct，CPU 恢复 1792 Token | 第三批去重 5/5，计时与 CUPTI 分开采集 | 验收成功 | 限该负载。逐层等待 4/5 轮更快，时间线交集 0.204 ms |
 | [KV-19D1](#kv-19d1) | 首 Token 延迟对照 | 同输入、同缓存状态，交替组序 | 两种等待方式各 5 轮，TTFT 中位数 93.519 → 84.732 ms | 验收成功 | 降低 9.395%，两组 CV 均约 9% |
@@ -931,7 +939,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 | [KV-19G14](#kv-19g14) | 正式 TP1 Graph 对照数据归档 | 513 和 1920 Token | 2026-12-22 用户回传第十五轮首次运行的 10 个用例明细 | 验收成功 | E3 全量回载 70/70，命中 TTFT 中位数较强制重算降低 86.859% 和 81.986% |
 | [KV-19G15](#kv-19g15) | 同卡 H2D 竞争下的动态回载 | TP1 Eager，1920 Token，无背景流量和持续 H2D 各 5 种策略 | 2026-12-22 用户回传第十六轮 10/10 PASS，退出码 0 | 验收成功 | E2 回载跨度增至 1.355 倍，E3 两组均全量回载 35/35，未触发重算 |
 | [KV-19G16](#kv-19g16) | 降低前缀复用比例后的动态决策 | TP1 Eager，1024 Token 可复用、896 Token 新输入 | 2026-12-22 用户回传第十七轮 10/10 PASS，退出码 0 | 验收成功 | 两组均全量回载 35/35，加压后 E3 命中 TTFT 中位数较强制重算降低 39.178% |
-| [KV-19G17](#kv-19g17) | 第十六批进程版 8192 Token 重访 | 输入超出进程上限 | 1 FAIL、3 SKIP，退出码 1 | 未通过 | 依赖 [EP-14](#ep-14) 上下文长度方案 |
+| [KV-19G17](#kv-19g17) | 第十六批进程版 8192 Token 重访 | 输入超出进程上限 | 1 FAIL、3 SKIP，退出码 1 | 未通过 | 待讨论如何放宽 [EP-14 的 2048 Token 上限](#ep-14)。进程版支持 8192 Token 后，复测无缓存基准、强制重算、最长前缀回载和动态回载 |
 | [KV-19G18](#kv-19g18) | 第十六批线程版 8192 Token 重访 | 8064 Token 可复用 | 4/4 PASS，54/54 exact | 验收成功 | 5 次均全量，估时 1、默认 4，首 Token 中位数 152.926 ms |
 | [KV-19G19](#kv-19g19) | 第二十七批线程预取与写入策略 | Qwen3-1.7B，三种写入策略 | 9/9 PASS，336 次 exact | 验收成功 | 写回动态有 7 次部分选择，整轮中位数比最长回载多 29.114 ms |
 | [KV-19H1](#kv-19h1) | 部分回载能否降低首 Token 时延 | 独立 TP1 调度实验，CPU 命中 512 Token，伴随 640 Token 真实预填充 | 用户回传恢复汇总 3/3，五次均部分回载 | 验收成功 | [测量完成](../docs/performance/kv_hierarchical_cache.md#reload-benefit)，相对最长回载 0/5 胜，TTFT 中位数高 16.800% |
@@ -10737,7 +10745,7 @@ CPU KV 均覆盖 768 Token 时，最近的共同快照在 512 则恢复至 512�
 
 <a id="kv-19g17"></a>
 
-**KV-19G17｜第十六批进程版长前缀**　C.67127049 目录 `20261222T151051Z_kv_long_a0b997e6`，PID 176752。无缓存输入 8192 被 [2048 Token 上限](../include/distributed/qwen3_limits.h#L8)拒绝，3 个依赖组未运行。未修改进程限制，长前缀线程组单列。
+**KV-19G17｜第十六批进程版长前缀**　C.67127049 目录 `20261222T151051Z_kv_long_a0b997e6`，PID 176752。无缓存输入 8192 被 [2048 Token 上限](../include/distributed/qwen3_limits.h#L8)拒绝，3 个依赖组未运行。长度限制见 [EP-14](#ep-14)，[线程版 KV-19G18](#kv-19g18) 单独验收。
 
 <a id="kv-19g18"></a>
 
@@ -11273,6 +11281,19 @@ Full KV 覆盖 768 个 Token、各线性层最近的共同快照在 512 时，�
 2026-12-22 用户回传的 [TP2 试验](#kv-20h4b)覆盖进程执行器在同一分量重试耗尽后的错误上报和进程回收。
 
 覆盖失败范围不明、局部重试仍失败及设备无法继续执行。核对无效对象不可命中，相关访问结束后清理占用。可继续执行时从有效前缀重新调度或重算，不能反复提交同一失败传输。不可恢复时应明确报错。
+
+<a id="kv-19b1"></a>
+
+**KV-19B1｜多进程 TP 回载重试失败后整组回退重算**
+
+2026-12-23 用户提出讨论多进程 TP 的回退方案。[DT-02 连续两次提交失败](#kv-20h4b)已验证整组报错、无 Token 输出及进程回收，未覆盖回退后完成原请求。
+
+单个 Rank 的同一分量首次回载和一次局部重试均失败后，结合[回载失败处理规则](../docs/kv_hierarchical_cache/kv_hierarchical_cache.md#reload-protection)讨论两个问题。
+
+1. 如何判断设备和组内通信仍可用，哪些故障必须整组上报？
+2. 可继续执行时，各 Rank 如何同步故障、等在途访问结束后清理无效目标，并绕过失败的回载路径，从共同有效前缀重算剩余 Token？没有共同有效前缀时，整组从头重算。
+
+回退场景按 [EX-04](../docs/kv_hierarchical_cache/TEST_SCENARIOS.md#exceptions) 核对各 Rank 的恢复位置一致、失败数据未被使用、原请求完成且生成结果通过同模式无缓存基准对照。
 
 <a id="kv-19c"></a>
 
@@ -12301,6 +12322,8 @@ GPU 硬件指标由外部工具独立采集，不受 [`--enable-metrics`](#obs-0
 限制现状、代码依据和待讨论边界见
 [独立功能清单：EP-14](../docs/attention_dp_ep/IMPLEMENTATION_CHECKLIST.md#ep-14)。
 2026-11-29 用户要求记录问题，修改方案待定；当前状态见上方 Attention DP/EP 汇总表。
+
+2026-12-23 用户要求将本项纳入 [KV 分层缓存待讨论事项](#kv-discussion)。[KV-19G17](#kv-19g17) 的进程版 8192 Token 输入在无缓存基准阶段即被拒绝。讨论时需明确改造是否覆盖普通 TP 进程路径，以及如何复测该组长前缀动态回载。
 
 </details>
 

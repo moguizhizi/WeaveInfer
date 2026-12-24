@@ -6,7 +6,7 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。请求采用[外部 ID 和内部 UUID](#request-id)，按[四个维度记录状态](#request-state)。[只有请求生命周期管理模块可以修改公共请求状态](#request-state-authority)，分别按已确认的规则更新[请求主状态](#request-state-transitions)和[执行阶段](#execution-phase-transitions)。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[其余生命周期规则](#request-lifecycle-design)待讨论。
 
-**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination) · [19. 重新准入后的共同前缀恢复](#fig-common-restore) · [20. 请求收尾与其他任务并行](#fig-request-cleanup) · [21. 跨卡等待的范围](#fig-minimal-sync) · [22. 断连与主动取消](#fig-cancel-target) · [23. 故障影响范围](#fig-fault-scope) · [24. 事件传递与中止协调](#fig-stop-coordination) · [25. 独占资源归还与共享引用解除](#fig-resource-ownership) · [26. 归还确认丢失后的重试](#fig-release-retry) · [27. 请求对象销毁与回收记录清理](#fig-request-retention)
+**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination) · [19. 重新准入后的共同前缀恢复](#fig-common-restore) · [20. 请求收尾与其他任务并行](#fig-request-cleanup) · [21. 跨卡等待的范围](#fig-minimal-sync) · [22. 断连与主动取消](#fig-cancel-target) · [23. 故障影响范围](#fig-fault-scope) · [24. 事件传递与中止协调](#fig-stop-coordination) · [25. 独占资源归还与共享引用解除](#fig-resource-ownership) · [26. 归还确认丢失后的重试](#fig-release-retry) · [27. 请求对象销毁与回收记录清理](#fig-request-retention) · [28. 各卡分配模型特有资源](#fig-model-resource-allocation) · [29. 模型特有资源回收通知](#fig-model-release-notification) · [30. 回收结果反馈与进度跟踪](#fig-model-release-feedback) · [31. 请求结束与前缀快照保留](#fig-prefix-cache-ownership) · [32. 线程后端的前缀命中与恢复](#fig-thread-prefix-cache) · [33. 进程后端缓存管理职责](#fig-cache-roles) · [34. 前缀缓存保存与恢复](#fig-model-cache-storage)
 
 <a id="minimal-sync"></a>
 
@@ -317,7 +317,7 @@ flowchart TD
 | 加载模型 `LoadModel` | 模型目录、资源上限及运行选项 | 核对模型与选项，建立本地权重和工作区。各卡模型类型、层计划和词表总长一致，分片范围互相匹配后才对外就绪 |
 | 开始请求 `BeginRequest` | 完整输入 Token、位置起点及容量 | 首轮单请求模式下检查没有活动请求。为已准入的请求创建本卡计算状态，执行预填充，返回最后位置的词表分片与范围 |
 | 解码一步 `Decode` | 公共采样模块选定的 Token，传递方式待定 | 使用当前状态执行一次前向，成功后推进位置并返回新分片。任何卡失败时禁止用部分结果采样 |
-| 结束请求 `EndRequest` | 请求结束原因 | 停止为该请求提交新计算，确认相关设备访问结束后撤销未提交的缓存记录、归还资源并报告结果。清理失败时上报故障，隔离安全性不明的资源，按[影响范围](#lifecycle-stop-scope)处理。[无关任务可继续执行](#nonblocking-cleanup) |
+| [结束请求 `EndRequest`](#model-release-notification) | 内部请求 UUID、资源代次、请求结束原因 | 停止为该请求提交新计算，立即[反馈回收完成、进行中或失败](#model-release-feedback)。确认相关设备访问结束后才能撤销未提交的缓存记录、归还资源。未完成时由 Worker 后续检查，失败时报告原因并按[影响范围](#lifecycle-stop-scope)处理 |
 | 查询状态 `QueryState` | 查询范围 | 只读报告请求有效长度、缓存占用及资源使用情况 |
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
 | 卸载模型 `UnloadModel` | 关闭当前模型的指令 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
@@ -1099,17 +1099,158 @@ sequenceDiagram
 
 **记录清理后仍须防止误回收。** Worker 收到迟到指令时，核对请求 UUID、资源代次和本卡当前持有关系。能确认指令已失效时拒绝执行，保留新使用者的资源。无法核实归还结果时，沿用[第 4.2 项](#release-idempotency)的不确定结果处理规则，禁止盲目归还或推定成功。保留期限只适用于已完成的记录，不能靠超时解除 [`UNKNOWN` 资源的隔离](#resource-state-unknown)。
 
+<a id="model-resource-allocation"></a>
+
+### 5.1 模型特有资源的分配（已确认）
+
+**2026-12-24 用户确认以下六条分配原则。** 本节对应整体设计第 4 大项「请求生命周期管理」下的 4.5.1。Qwen3.5 进程化优先复用现有显存管理机制，暂不引入统一显存池。职责划分见[图 28](#fig-model-resource-allocation)，分配和失败回滚分别由 [TP-04S18](../../project/TODO.md#tp-04s18) 和 [TP-04S19](../../project/TODO.md#tp-04s19) 跟踪。
+
+1. **模型执行器负责模型特有资源的分配。** 各 GPU Worker 内的执行器根据本卡模型分片和请求需要，确定资源类型、大小及布局。
+2. **公共资源由对应的公共管理器分配。** 例如，公共缓存管理器分配 KV 页，执行器按[资源所有权约定](#resource-ownership)取得使用权。
+3. **执行器可以直接申请本卡显存，优先复用现有专用资源池。** 请求需要卷积历史或递归状态时，优先从本卡对应的状态池取得可用槽位。
+4. **各卡独立分配并判断本卡执行条件。** 本卡资源就绪后即可推进满足依赖的计算，不增加分配完成后的全组同步屏障。跨卡数据依赖、集合通信和故障协调遵循[最小必要同步原则](#minimal-sync)。
+5. **公共框架只需了解资源需求、可用容量和分配结果。** 模型执行器负责解释具体状态的形状和存储布局，调度器和协调器无需解析这些细节。
+6. **分配失败时，执行器负责安全回滚并报告结果。** 执行器及时报告失败，只撤销本次新增的分配，按[幂等回收规则](#release-idempotency)确认设备访问已结束后再归还，并反馈回滚结果。无法核实时按 [`UNKNOWN` 规则](#resource-state-unknown)隔离，协调器按[故障影响范围](#lifecycle-stop-scope)组织处理。
+
+| 资源 | 本卡分配责任主体 | 分配方式 |
+| --- | --- | --- |
+| 模型权重 | 模型执行器 | 加载模型时分配，常驻期间保留 |
+| KV Cache | 公共缓存管理器 | 复用现有分页管理机制 |
+| 卷积历史 | Qwen3.5 执行器 | 从卷积历史专用池分配槽位 |
+| 递归状态 | Qwen3.5 执行器 | 从递归状态专用池分配槽位 |
+| 模型计算工作区 | 模型执行器 | 按需分配，尽量复用。并发复用条件留到第 5.4 项讨论 |
+| CUDA Graph 固定缓冲区 | 模型执行器 | 按捕获需求分配，保持回放所需地址稳定。释放和重新分配条件留到第 5.5 项讨论 |
+
+<a id="unified-gpu-memory-manager"></a>
+
+#### 是否建立全项目统一的显存管理器（后续独立讨论）
+
+2026-12-24 用户要求将此问题单独列入 [TP-04AD](../../project/TODO.md#tp-04ad)。后续评估各 GPU Worker 是否需要共用一套本卡显存管理机制，结合显存预算、碎片和复用情况讨论适用范围，以及如何与现有 KV 页池和模型专用池配合。当前不预设采用方案，Qwen3.5 进程化无需等待这项决定。
+
+### 5.2 模型特有资源的回收
+
+<a id="model-release-notification"></a>
+
+#### 5.2.1 回收通知机制（已确认）
+
+**2026-12-24 用户确认 GPU Worker 通过统一模型执行接口 `EndRequest` 通知本卡执行器回收模型特有资源。** 本节对应整体设计的 4.5.2.1，见[图 29](#fig-model-release-notification)和 [TP-04S20](../../project/TODO.md#tp-04s20)。
+
+1. **协调器通知相关 Worker。** 请求进入 `FINISHING` 后，推理协调器按[中止协调约定](#stop-coordination)向持有该请求资源或仍有在途任务的 Worker 发送结束请求指令。
+2. **Worker 在进程内直接调用执行器。** Worker 调用本卡 C++ 模型执行器的 [`EndRequest`](#model-executor)，传入[内部请求 UUID](#request-id)、[资源代次](#resource-generation)和已确定的结束原因。这一步无需额外引入进程通信、消息队列或独立线程。
+3. **执行器按本次分配处理。** 执行器核对请求及资源代次，按[幂等回收规则](#release-idempotency)处理本卡模型特有资源。重复通知不得重复归还，旧代次通知不得影响新分配。
+
+发出通知只表示已要求执行器收尾。相关设备访问结束后才能归还资源，不能仅凭调用 `EndRequest` 将本卡状态记为 `RELEASED`。回收结果见[第 5.2.2 项](#model-release-feedback)。
+
+<a id="model-release-feedback"></a>
+
+#### 5.2.2 回收结果反馈机制（已确认）
+
+**2026-12-24 用户确认执行器立即返回当前结果，尚未完成的回收异步推进。** 本节对应整体设计的 4.5.2.2。Worker 调用 [`EndRequest`](#model-release-notification) 时，执行器无需等待在途 GPU 任务结束。以下三种结果描述本次回收操作的进展，公共请求仍沿用[六种资源状态](#request-state)。见 [TP-04S21](../../project/TODO.md#tp-04s21)。
+
+| 执行器返回的结果 | 判断依据 | GPU Worker 如何处理 |
+| --- | --- | --- |
+| 回收完成 | 已确认该请求的相关设备访问结束，执行器已归还该请求的使用权、解除其引用 | 记录该请求的模型特有资源已回收，再核对本卡其他资源的归还情况 |
+| 回收进行中 | 仍有设备访问，或访问已结束但归还操作尚未完成 | 保留本次回收记录，后续检查进度。继续保护尚未归还的资源，不重复启动回收 |
+| 回收失败 | 检测到清理异常，执行器同时返回失败原因 | 向协调器报告原因，按[故障影响范围](#lifecycle-stop-scope)处理。无法核实资源安全时按 [`UNKNOWN` 规则](#resource-state-unknown)隔离 |
+
+**Worker 负责跟踪本卡未完成的回收。** 按内部请求 UUID、Worker 和资源代次关联[原回收记录](#release-idempotency)，在处理其他任务的同时继续检查，直至获得完成或失败结果。无需新增专用回收线程，也不能阻塞[已满足执行条件的独立任务](#nonblocking-cleanup)。见[图 30](#fig-model-release-feedback)和 [TP-04S22](../../project/TODO.md#tp-04s22)。
+
+**执行器完成回收后，Worker 还要核对公共资源。** 例如，卷积历史和递归状态槽位均已归还，但请求仍持有 KV 页引用，此时本卡尚未完成回收。只有该请求在本卡本次分配中的全部使用权均已归还、引用均已解除，Worker 才能报告该请求在本卡回收完成。协调器异步转交结果，由[请求生命周期管理模块](#request-state-authority)核对并更新公共状态。
+
+<a id="prefix-cache-ownership"></a>
+
+#### 5.2.3 缓存资源的使用权与引用（已确认）
+
+**2026-12-24 用户确认请求结束时只解除自身对缓存资源的占用，已保存的前缀快照可以继续供后续请求复用。** 本节对应整体设计的 4.5.2.3，沿用[资源所有权原则](#resource-ownership)。[图 31](#fig-prefix-cache-ownership)展示请求 A 结束后，请求 B 仍可读取同一份快照的过程。
+
+1. **请求和缓存分别管理生命周期。** 请求进入收尾时，无需同时淘汰它创建或命中的前缀快照。
+2. **缓存管理器独立持有已保存的快照。** 快照的保留不依赖原请求对象继续存在。尚未提交的缓存记录按[结束请求接口](#model-executor)处理。
+3. **请求只归还自己的使用权、解除自己的引用。** 本卡确认该请求的相关设备访问结束后，按[幂等回收规则](#release-idempotency)处理。缓存管理器和其他请求的引用保持有效。
+4. **共享前缀快照保持只读。** Qwen3.5 在同一前缀位置保存的 KV、卷积历史和递归状态应保持一致。任何请求继续生成时，只能更新自己的可写状态，不能覆盖共享快照。
+5. **请求结束无需等待快照淘汰。** 各参与卡上该请求的资源均为 `UNALLOCATED` 或 `RELEASED`，且其余清理已完成后，请求可按[结束条件](#resource-finish-gate)进入 `FINISHED`。其他持有者仍可继续使用快照。
+6. **底层存储须满足三个条件才能回收。** 缓存条目已淘汰、所有持有者均已解除引用、相关设备访问已全部结束。三个条件缺一不可。各 Worker 独立核对本卡存储，无法确认安全时按[异常回收规则](#resource-state-unknown)隔离。
+
+分别核对[请求结束与快照保留](../../project/TODO.md#tp-04s23)、[共享快照只读](../../project/TODO.md#tp-04s24)和[底层存储回收条件](../../project/TODO.md#tp-04s25)。
+
+<a id="model-state-caching"></a>
+
+### 5.3 模型特有资源的缓存（讨论范围已确认）
+
+**2026-12-24 用户确认先梳理 Qwen3.5 线程后端的缓存机制，优先复用已有设计，再依次讨论以下六项。** 本节对应整体设计的 4.5.3，由 [TP-04S26](../../project/TODO.md#tp-04s26) 跟踪。沿用[第 5.2.3 项](#prefix-cache-ownership)的独立持有、共享快照只读和安全回收原则。缓存管理职责和保存方式已确认，后四项待讨论。
+
+| 整体编号 | 讨论顺序 | 进程后端的设计决定与待讨论问题 |
+| --- | --- | --- |
+| [4.5.3.1](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 已确认由公共缓存管理器管理缓存，模型执行器解释快照内容，推理协调器确定多卡共同恢复位置 |
+| [4.5.3.2](../../project/TODO.md#tp-04s26b) | [缓存保存方式](#model-cache-storage) | 已确认完整 KV 页共享引用，卷积历史和递归状态分别复制快照 |
+| [4.5.3.3](../../project/TODO.md#tp-04s26c) | [缓存保存时机](#model-cache-timing) | 预填充和解码期间，在哪些已完成的 Token 位置保存快照？ |
+| [4.5.3.4](../../project/TODO.md#tp-04s26d) | 缓存一致性 | 如何验证 KV、卷积历史和递归状态对应同一输入前缀及同一位置？ |
+| [4.5.3.5](../../project/TODO.md#tp-04s26e) | 缓存恢复机制 | 命中后如何恢复？缺少部分状态或恢复失败时，如何回退和重算？ |
+| [4.5.3.6](../../project/TODO.md#tp-04s26f) | 缓存淘汰机制 | KV 页或线性状态快照被淘汰后，如何更新可恢复位置并安全回收存储？ |
+
+<a id="thread-prefix-cache-review"></a>
+
+#### Qwen3.5 线程后端现状
+
+下表依据现有 C++ 代码静态梳理。全注意力层复用完整 KV 页，线性注意力层在特定位置复制卷积历史和递归状态。两类数据的保存、恢复和淘汰方式不同，见[图 32](#fig-thread-prefix-cache)。
+
+| 环节 | 当前线程后端的处理 |
+| --- | --- |
+| 管理职责 | 公共请求上下文调用模型的[额外状态保存入口 basellm.cpp:643](../../src/models/basellm.cpp#L643)，再按条件[登记 KV 前缀 basellm.cpp:716](../../src/models/basellm.cpp#L716)。Qwen3.5 在[按模型实例索引的快照表 qwen3_5.cpp:7272](../../src/models/qwen3_5.cpp#L7272)中管理线性状态，启用分层缓存时可[提交备份 qwen3_5.cpp:3837](../../src/models/qwen3_5.cpp#L3837) |
+| 保存方式 | KV 只[登记完整页 fastllm.cpp:5876](../../src/fastllm.cpp#L5876)，命中时[取得页引用 fastllm.cpp:5857](../../src/fastllm.cpp#L5857)。Qwen3.5 [逐层保存两份状态 qwen3_5.cpp:7237](../../src/models/qwen3_5.cpp#L7237)，[保存时复制张量 qwen3_5.cpp:3747](../../src/models/qwen3_5.cpp#L3747)，[恢复时复制到请求 qwen3_5.cpp:3988](../../src/models/qwen3_5.cpp#L3988) |
+| 保存时机 | [公共循环 basellm.cpp:2746](../../src/models/basellm.cpp#L2746)和模型专用循环的[长输入分块 qwen3_5.cpp:18158](../../src/models/qwen3_5.cpp#L18158)、[采样后处理 qwen3_5.cpp:18483](../../src/models/qwen3_5.cpp#L18483)均有记录入口。实际保存前还需校验[有效长度、页对齐、是否重复及快照间隔 qwen3_5.cpp:7202](../../src/models/qwen3_5.cpp#L7202) |
+| 一致性 | 公共循环先算[各 KV 层的共同覆盖范围 basellm.cpp:2018](../../src/models/basellm.cpp#L2018)，再用[模型查询结果缩短命中长度 basellm.cpp:2047](../../src/models/basellm.cpp#L2047)。模型核对[前缀内容、位置和 MTP 所需的后继 Token qwen3_5.cpp:4082](../../src/models/qwen3_5.cpp#L4082)，还可[查询分层快照 qwen3_5.cpp:7348](../../src/models/qwen3_5.cpp#L7348) |
+| 恢复 | 模型[按指定位置查找 qwen3_5.cpp:7364](../../src/models/qwen3_5.cpp#L7364)，[逐层校验并恢复两份状态 qwen3_5.cpp:7380](../../src/models/qwen3_5.cpp#L7380)。公共循环[全部恢复成功后才跳过已命中的输入，失败则清理并重新预填充 basellm.cpp:2222](../../src/models/basellm.cpp#L2222)。模型专用循环也有[独立的恢复调用 qwen3_5.cpp:16961](../../src/models/qwen3_5.cpp#L16961)和[失败后重新初始化 qwen3_5.cpp:17668](../../src/models/qwen3_5.cpp#L17668) |
+| 淘汰 | 公共页管理器在需要空闲页时[选择无引用的前缀叶子页 fastllm.cpp:6115](../../src/fastllm.cpp#L6115)。Qwen3.5 分别限制[单请求快照数 qwen3_5.cpp:7293](../../src/models/qwen3_5.cpp#L7293)和[模型快照总数 qwen3_5.cpp:7321](../../src/models/qwen3_5.cpp#L7321)，[淘汰时处理分层写回 qwen3_5.cpp:3858](../../src/models/qwen3_5.cpp#L3858) |
+
+<a id="model-cache-roles"></a>
+
+#### 5.3.1 缓存管理职责（已确认）
+
+**2026-12-24 用户确认公共缓存管理器负责管理缓存，模型执行器负责解释缓存内容，推理协调器负责确定多卡共同可恢复的前缀位置。** 本节对应整体设计的 4.5.3.1，见[图 33](#fig-cache-roles)和 [TP-04S26A](../../project/TODO.md#tp-04s26a)。
+
+| 模块 | 已确认的职责 |
+| --- | --- |
+| 本卡公共缓存管理器 | 管理前缀索引、KV 页、存储引用和缓存生命周期，独立持有已保存的快照，负责淘汰管理 |
+| 本卡 Qwen3.5 模型执行器 | 生成、保存、校验和恢复卷积历史与递归状态。结合本卡 KV 覆盖范围和模型状态完整性，判断哪些位置可恢复。按需校验 MTP 状态 |
+| C++ 推理协调器 | 按[多卡共同恢复位置的规则](#fig-common-restore)汇总各卡报告的有效位置，选出满足请求边界的最大共同位置。模型状态留在各 Worker |
+
+例如，某卡的公共缓存管理器查到 KV 覆盖前 4096 个 Token，执行器确认对应输入最近一份完整的线性状态快照在 3072。本卡最多可复用前 3072 个 Token。多卡推理时，协调器还要核对其他卡是否也能从这一位置恢复。
+
+<a id="model-cache-storage"></a>
+
+#### 5.3.2 缓存保存方式（已确认）
+
+**2026-12-24 用户确认 Qwen3.5 进程后端沿用[线程后端的保存与恢复方式](#thread-prefix-cache-review)。** 本节对应整体设计的 4.5.3.2。完整 KV 页可直接共享，卷积历史和递归状态会随生成更新，因此保存时复制快照，恢复时复制到请求自己的可写状态。见[图 34](#fig-model-cache-storage)和 [TP-04S26B](../../project/TODO.md#tp-04s26b)。
+
+| 缓存类型 | 保存前缀时 | 后续请求命中时 |
+| --- | --- | --- |
+| KV Cache 完整页 | 公共缓存管理器只登记完整页，排除末尾尚未写满的页 | 本卡 GPU 上已有的完整页通过增加引用计数复用，保留页内容不变 |
+| 卷积历史 | 模型执行器将各线性层在该前缀位置的卷积历史复制到独立快照 | 将快照中的卷积历史复制到新请求，由新请求独立更新 |
+| 递归状态 | 模型执行器将各线性层在同一位置的递归状态复制到独立快照 | 将快照中的递归状态复制到新请求，后续递推不修改原快照 |
+
+公共缓存管理器按[职责划分](#model-cache-roles)持有已保存的快照。共享引用适用于 GPU 上已驻留的完整 KV 页，从其他缓存层回载时仍可能需要搬运数据。请求结束时沿用[使用权与引用规则](#prefix-cache-ownership)。
+
+<a id="model-cache-cow"></a>
+
+**后续优化议题（待讨论）。** 是否对卷积历史或递归状态采用写时复制（Copy-on-Write），由 [TP-04S26B1](../../project/TODO.md#tp-04s26b1) 单独跟踪。当前迁移沿用独立复制快照的方式。
+
+<a id="model-cache-timing"></a>
+
+#### 5.3.3 缓存保存时机（待讨论）
+
+预填充和解码期间，哪些已完成的 Token 位置需要保存快照？如何结合 KV 页边界、预填充分块和快照间隔确定记录时点？见 [TP-04S26C](../../project/TODO.md#tp-04s26c)。
+
 <a id="request-lifecycle-design"></a>
 
 ### 请求生命周期管理的具体设计
 
-以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项已确认。第 3 项已确认取消目标、故障影响范围及事件传递与中止协调的职责。第 4 项已确认请求结束和资源回收的原则。接下来讨论第 5 项模型特有资源的管理。
+以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项已确认。第 3 项已确认取消目标、故障影响范围及事件传递与中止协调的职责。第 4 项已确认请求结束和资源回收的原则。第 5 项已确认模型特有资源的分配、回收规则、[缓存管理职责](#model-cache-roles)和[缓存保存方式](#model-cache-storage)，下一步讨论[第 5.3.3 项缓存保存时机](#model-cache-timing)。
 
 1. **请求标识和状态定义。** 已确认 [1.1 请求 ID](#request-id) 和 [1.2 请求状态定义](#request-state)。
 2. **请求状态转换规则。** 已确认 [2.1 公共请求状态修改权限](#request-state-authority)、[2.2 请求主状态转换](#request-state-transitions)和 [2.3 执行阶段转换](#execution-phase-transitions)。[2.4 结束原因](#finish-reason)按[统一优先级](#finish-reason-priority)选定，在进入 `FINISHING` 时写入，[一经确定不可修改](#finish-reason-update)。[2.5 资源回收状态转换](#resource-state-transitions)已确认正常路径、[异常转换规则](#resource-state-unknown)和[抢占后重新分配与资源代次](#resource-generation)。[2.6.1 主状态与执行阶段](#phase-validity)、[2.6.2 主状态与结束原因](#finish-reason-consistency)、[2.6.3 主状态与资源回收状态](#state-resource-consistency)和 [2.6.4 执行阶段与资源回收状态](#phase-resource-consistency)均已确认。
 3. **取消、超时和异常处理。** 已确认[断连与主动取消的目标定位](#cancel-interface)、[故障影响范围最小化原则](#lifecycle-stop-scope)和[事件传递与中止协调的分工](#stop-coordination)。[接口兼容与反馈](#cancel-interface-details)留待集中确认。同一次裁决中的结束原因选择见[图 9](#fig-finish-reason)。
 4. **请求结束和资源回收。** 已确认[请求进入 `FINISHED` 的条件](#resource-finish-gate)、[收尾期间继续处理独立任务](#nonblocking-cleanup)、[七条资源所有权原则](#resource-ownership)、[归还确认与重复回收防护](#release-idempotency)以及[请求对象销毁与回收记录保留](#request-retention)。
-5. **模型特有资源的管理。** 已确认由各模型执行器管理模型特有资源。后续讨论 Qwen3.5 的资源分配、回收与缓存管理。
+5. **模型特有资源的管理。** 已确认[5.1 分配职责和失败回滚](#model-resource-allocation)、[5.2.1 回收通知机制](#model-release-notification)、[5.2.2 回收结果反馈](#model-release-feedback)和[5.2.3 缓存资源的使用权与引用](#prefix-cache-ownership)。[5.3 模型特有资源的缓存](#model-state-caching)已确认[5.3.1 缓存管理职责](#model-cache-roles)和[5.3.2 缓存保存方式](#model-cache-storage)，其余四项待讨论。后续还有 5.4 工作区并发复用和 5.5 CUDA Graph 固定缓冲区的生命周期。[是否建立全项目统一的显存管理器](#unified-gpu-memory-manager)单独讨论。
 
 ### 请求、模型和工作进程的生命周期
 
@@ -1411,6 +1552,181 @@ flowchart TD
     style Destroy fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Cleanup fill:#fff1d6,stroke:#a96818,color:#603b09
     style Reject fill:#e5efff,stroke:#4172ae,color:#173a65
+```
+
+<a id="fig-model-resource-allocation"></a>
+
+## 各卡如何分配 Qwen3.5 请求资源
+
+**图 28　TP2 中公共缓存管理器和模型执行器分别在本卡分配资源**
+
+```mermaid
+flowchart TD
+    Scheduler["请求调度器"] --> Coordinator["推理协调器"]
+    Coordinator --> W0
+    Coordinator --> W1
+    subgraph GPU0["GPU Worker 0"]
+        W0["接收本卡任务"] --> Cache0["公共缓存管理器"]
+        W0 --> Executor0["Qwen3.5 执行器"]
+        Cache0 --> KV0["GPU 0 的 KV 页池"]
+        Executor0 --> State0["GPU 0 的卷积历史池和递归状态池"]
+        Executor0 --> Work0["GPU 0 的计算工作区"]
+    end
+    subgraph GPU1["GPU Worker 1"]
+        W1["接收本卡任务"] --> Cache1["公共缓存管理器"]
+        W1 --> Executor1["Qwen3.5 执行器"]
+        Cache1 --> KV1["GPU 1 的 KV 页池"]
+        Executor1 --> State1["GPU 1 的卷积历史池和递归状态池"]
+        Executor1 --> Work1["GPU 1 的计算工作区"]
+    end
+    style Executor0 fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Executor1 fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+例如，Worker 1 为请求 A 新取得了卷积历史槽位，随后申请递归状态槽位失败。它应报告失败，确认访问安全后归还刚取得的槽位，保留其他请求的资源。Worker 0 可继续推进无关任务，涉及 A 的跨卡计算按[故障协调规则](#fig-worker-overlap)处理。
+
+<a id="fig-model-release-notification"></a>
+
+## GPU Worker 如何通知本卡执行器收尾
+
+**图 29　请求 A 的结束指令与进程内回收通知**
+
+```mermaid
+flowchart TD
+    subgraph Control["C++ 推理协调进程"]
+        Life["请求生命周期管理模块<br/>A 进入 FINISHING，确定结束原因"] --> Coordinator["推理协调器"]
+    end
+    subgraph GPU["一个参与请求 A 的 GPU Worker 进程"]
+        Worker["Worker 公共逻辑"] -->|进程内直接调用 EndRequest| Executor["Qwen3.5 执行器<br/>核对 A 的内部 UUID 和资源代次"]
+        Executor -->|匹配本次分配| Cleanup["按设备访问情况处理 A 的卷积历史和递归状态"]
+        Executor -->|旧代次通知| Protect["保留新代次的资源"]
+    end
+    Coordinator -->|跨进程发送结束请求指令| Worker
+    style Worker fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Executor fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+例如，用户取消 A 时，GPU 可能仍在读取 A 的递归状态。Worker 可以先调用 `EndRequest` 通知执行器收尾。执行器须等相关访问结束后才能归还该槽位，其他独立任务可继续执行。
+
+<a id="fig-model-release-feedback"></a>
+
+## Worker 如何跟踪未完成的回收
+
+**图 30　执行器立即反馈，Worker 继续处理独立任务并检查回收进度**
+
+```mermaid
+flowchart TD
+    Call["Worker 调用 EndRequest"] --> Result["执行器立即反馈当前结果"]
+    Result -->|回收完成| Check["Worker 核对本卡其他资源"]
+    Result -->|回收进行中| Track["保留 A 的回收记录<br/>不提前复用槽位"]
+    Result -->|回收失败| Fault["上报失败原因<br/>隔离安全性不明的资源"]
+    Track -->|有独立任务时| Work["继续执行请求 B 的就绪任务"]
+    Track -->|后续检查原回收任务| Result
+    Check -->|全部归还或解除引用| Report["报告本卡回收完成"]
+    Check -->|其他资源尚在回收| Pending["继续跟踪其他资源的归还情况"]
+    Pending -->|进度更新| Check
+    style Track fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Work fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Report fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Fault fill:#fde8e6,stroke:#b84a44,color:#702822
+```
+
+沿用[图 29](#fig-model-release-notification)的例子。A 的递归状态仍在被读取时，执行器立即返回「回收进行中」。若 B 使用独立槽位且已满足执行条件，Worker 可继续处理 B。即使没有新请求到达，Worker 也要继续检查 A 的回收进度。
+
+<a id="fig-prefix-cache-ownership"></a>
+
+## 请求结束后，前缀快照还能保留多久
+
+**图 31　请求 A 结束、请求 B 继续读取和快照存储回收**
+
+假设 A 和 B 的前 4096 个 Token 相同。缓存管理器已保存这一位置的快照，A 和 B 都持有引用。图中展示一次可能的先后顺序，4096 仅为示例。
+
+```mermaid
+flowchart TD
+    Shared["只读前缀快照<br/>缓存管理器、A 和 B 分别持有引用"] --> Release["A 的相关设备访问结束<br/>只解除 A 的引用"]
+    Release -->|各卡均满足结束条件，其他清理完成| Finished["A 进入 FINISHED"]
+    Release --> Keep["缓存管理器和 B 仍持有快照<br/>B 继续读取，写入自己的状态"]
+    Keep --> Evict["缓存管理器淘汰条目并解除自身引用<br/>B 仍持有引用，存储继续保留"]
+    Evict --> Check["本卡检查快照存储的回收条件"]
+    Check -->|仍有引用或设备访问| Hold["保护底层存储，禁止复用"]
+    Hold -->|引用或访问情况变化| Check
+    Check -->|已淘汰、无引用且设备访问结束| Free["允许回收本卡的快照存储"]
+    style Finished fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Keep fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Hold fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+如果 B 先解除引用，缓存管理器仍可保留快照，供后续请求命中。即使所有请求都已结束，也不能据此回收仍由缓存管理器持有的存储。
+
+<a id="fig-thread-prefix-cache"></a>
+
+## 为什么 KV 命中长度还要经过模型校验
+
+**图 32　现有线程后端公共循环如何确定 Qwen3.5 的可复用前缀**
+
+以下示例假设不启用 MTP，输入超过 4096 个 Token。流程依据[线程后端的命中与恢复逻辑](#thread-prefix-cache-review)，数字仅用于说明。
+
+```mermaid
+flowchart TD
+    Input["新请求进入预填充"] --> Pages["公共循环查询完整 KV 页<br/>各层共同覆盖 4096 个 Token"]
+    Pages --> Match["Qwen3.5 在覆盖范围内查找<br/>输入前缀匹配的线性状态快照"]
+    Match -->|最长有效快照在 3072| Restore["恢复 3072 处的卷积历史与递归状态"]
+    Restore -->|模型状态恢复成功| Bind["挂接同一前缀的 KV 页引用"]
+    Bind -->|全部恢复成功| Continue["跳过前 3072 个 Token<br/>从第 3073 个 Token 继续预填充"]
+    Match -->|没有匹配的快照| Prefill["从头预填充"]
+    Restore -->|恢复失败| Reset["清理本次已恢复的部分状态"]
+    Bind -->|挂接失败| Reset
+    Reset --> Prefill
+    style Continue fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Reset fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+<a id="fig-cache-roles"></a>
+
+## 进程后端如何划分缓存管理职责
+
+**图 33　公共缓存管理器、Qwen3.5 模型执行器和推理协调器的分工**
+
+```mermaid
+flowchart TD
+    Coordinator["C++ 推理协调器<br/>确定多卡共同恢复位置"] --> Worker["GPU Worker"]
+    Worker --> Cache["本卡公共缓存管理器"]
+    Worker --> Executor["Qwen3.5 模型执行器"]
+    Cache --> Index["前缀索引管理"]
+    Cache --> Pages["KV 页管理"]
+    Cache --> Refs["引用与淘汰管理"]
+    Cache --> Snapshot["持有已保存的快照"]
+    Executor --> Conv["卷积历史保存与恢复"]
+    Executor --> Recurrent["递归状态保存与恢复"]
+    Executor --> Validate["模型状态完整性校验"]
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Executor fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+图中展示一张卡的分工。每个 Worker 都在本卡完成查询和校验，再向协调器报告可恢复的位置。保存时，执行器生成与前缀对应的快照，公共缓存管理器登记并持有快照。命中时，执行器校验快照内容并恢复模型状态。
+
+<a id="fig-model-cache-storage"></a>
+
+## 请求 B 如何复用请求 A 保存的前缀
+
+**图 34　完整 KV 页共享引用，卷积历史和递归状态分别复制**
+
+假设 B 命中 A 保存的前缀，前缀对应的完整 KV 页仍在本卡 GPU 上。图中两份线性状态是同一前缀快照的两个组成部分。
+
+```mermaid
+flowchart TD
+    A["请求 A 完成前缀计算"] -->|登记完整页| Pages["公共缓存管理器持有 KV 页"]
+    A -->|复制卷积历史| Conv["前缀快照中的只读卷积历史"]
+    A -->|复制递归状态| State["前缀快照中的只读递归状态"]
+    Pages -->|增加页引用计数| Refs["B 引用已有完整 KV 页"]
+    Conv -->|复制恢复| LocalConv["B 的可写卷积历史"]
+    State -->|复制恢复| LocalState["B 的可写递归状态"]
+    Refs --> B["请求 B 从匹配位置继续计算"]
+    LocalConv --> B
+    LocalState --> B
+    style Pages fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Conv fill:#fff1d6,stroke:#a96818,color:#603b09
+    style State fill:#fff1d6,stroke:#a96818,color:#603b09
 ```
 
 ## Qwen3.5 验收与扩展

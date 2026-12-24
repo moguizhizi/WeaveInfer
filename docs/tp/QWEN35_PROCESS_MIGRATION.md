@@ -6,7 +6,7 @@ Qwen3.5 是全项目取消线程推理后端的首个迁移模型。本文说明
 
 全项目共用[请求调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。请求采用[外部 ID 和内部 UUID](#request-id)，按[四个维度记录状态](#request-state)。[只有请求生命周期管理模块可以修改公共请求状态](#request-state-authority)，分别按已确认的规则更新[请求主状态](#request-state-transitions)和[执行阶段](#execution-phase-transitions)。[采样的执行位置](#sampling-placement)、[通信协议的具体设计](#ipc-design)和[其余生命周期规则](#request-lifecycle-design)待讨论。
 
-**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap)
+**按图阅读**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason) · [10. 正常资源回收](#fig-resource-transitions) · [11. 资源状态未知时的处理](#fig-resource-unknown) · [12. 资源代次与迟到确认](#fig-resource-generation) · [13. 主状态与结束原因同步更新](#fig-finish-reason-consistency) · [14. 抢占后的资源处理](#fig-preemption-resources) · [15. 准入与资源分配](#fig-admission-resources) · [16. 资源状态未知时的请求收尾](#fig-unknown-finishing) · [17. TP4 各卡独立准备与计算](#fig-worker-overlap) · [18. 一轮 Decode 的任务下发与执行](#fig-decode-coordination)
 
 ## 首轮目标
 
@@ -83,7 +83,7 @@ flowchart TD
 
 **2026-12-23 用户确认全项目共用一套请求调度框架，调度器与协调器部署在同一个 C++ 推理协调进程中。** 每个副本沿用现有协调进程，无需新增调度进程。各模型复用公共调度流程，不同副本可以各自维护请求队列和运行状态。
 
-三个模块各有职责。[请求生命周期管理模块](#request-lifecycle)管理请求状态和执行进度。调度器根据请求状态和资源预算决定本轮执行哪些请求、每个请求处理多少 Token。请求仅跳过本轮时仍留在运行集合，发生[正式抢占](#request-preemption)时才退回等待队列。协调器将计划下发给 GPU 工作进程，汇总并反馈执行结果。
+三个模块各有职责。[请求生命周期管理模块](#request-lifecycle)管理请求状态和执行进度。调度器根据请求状态和资源预算决定本轮执行哪些请求、每个请求处理多少 Token。请求仅跳过本轮时仍留在运行集合，发生[正式抢占](#request-preemption)时才退回等待队列。协调器[按本轮任务下发计划](#coordinator-execution-scope)，按需汇总并反馈执行结果。
 
 当前普通 TP 的 HTTP 服务仍在 Python 中[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:364](../../tools/weaveinfer/qwen3_process_server.py#L364)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。
 
@@ -125,48 +125,87 @@ Qwen3.5 线程后端已能在一次调度内分块处理长输入，见[公共�
 
 ### GPU 工作进程的创建、管理与销毁
 
-**2026-12-23 用户确认全项目复用普通 TP 现有的 GPU 工作进程管理机制。** Qwen3.5 沿用以下流程，新增模型无需在进程创建、监控和回收逻辑中增加模型分支。
+**2026-12-23 用户确认全项目复用普通 TP 现有的 GPU 工作进程管理机制。** Qwen3.5 沿用按卡创建、运行监控和进程回收机制，新增模型无需在这些环节增加模型分支。
+
+<a id="worker-local-load"></a>
+
+**2026-12-24 用户确认，各卡具备本地加载条件后即可独立读取和准备权重，无需等待全部 Worker 初始化完成。** 例如，Worker 已取得读取本卡分片所需的配置和位置信息，就可以在其他卡仍在初始化时读取权重并校验布局，见 [TP-04M1](../../project/TODO.md#tp-04m1)。
+
+通信组初始化仍须满足参与卡的通信依赖。若需要跨卡传输权重，须等相关通信通道及收发两端的资源就绪。协调进程在确认本 TP 组所有 Worker 加载成功、分片相互匹配、所需通信可用后，才对外提供推理服务。任何一张卡启动失败时，该组不得接单。
 
 <a id="fig-worker-lifecycle"></a>
 
-**图 2　协调进程怎样启动、监控和回收工作进程**
+**图 2　TP4 各卡独立准备权重，协调进程确认全组就绪后接单**
 
-下图以常驻服务为例。工作进程组就绪后才加载模型。一次请求结束后，服务可以继续用同一组进程和权重处理下一次请求。
+例如，Worker 2 尚在初始化时，已具备本地加载条件的 Worker 0、1、3 可以先读取各自的权重。图中通信分支只约束依赖通信的操作。常驻服务启动后，后续请求复用同一组进程和已加载的权重。
 
 ```mermaid
 flowchart TD
-    Start["协调进程<br/>每卡创建一个工作进程"] --> Init["工作进程绑定 GPU<br/>初始化进程组通信"]
-    Init -->|全组就绪| Load["各卡加载本地权重"]
-    Load -->|模型就绪| Serve["常驻处理推理请求<br/>监控心跳与父进程连接"]
+    Start["协调进程按卡创建 Worker<br/>各卡独立初始化"]
+    Start --> W0["Worker 0<br/>具备本地加载条件"]
+    Start --> W1["Worker 1<br/>具备本地加载条件"]
+    Start --> W2["Worker 2<br/>具备本地加载条件"]
+    Start --> W3["Worker 3<br/>具备本地加载条件"]
+    W0 --> L0["读取并准备<br/>本卡权重"]
+    W1 --> L1["读取并准备<br/>本卡权重"]
+    W2 --> L2["读取并准备<br/>本卡权重"]
+    W3 --> L3["读取并准备<br/>本卡权重"]
+    Start --> Comm["满足通信依赖后<br/>初始化通信组"]
+    Comm -->|需要跨卡传输| Transfer["收发两端就绪后<br/>传输跨卡权重"]
+    L0 --> Check["协调进程核对全组加载结果<br/>分片匹配且通信可用"]
+    L1 --> Check
+    L2 --> Check
+    L3 --> Check
+    Comm -->|无跨卡传输| Check
+    Transfer --> Check
+    Check -->|全组就绪| Serve["常驻处理推理请求<br/>监控心跳与父进程连接"]
     Serve -->|正常停服| Stop["请求收尾，卸载模型<br/>协调进程通知全组关闭"]
     Stop --> Exit["工作进程清理资源并退出<br/>协调进程回收子进程"]
     Serve -->|工作进程异常或心跳失败| Fail["协调进程标记整组失败<br/>尝试终止并限时回收整组"]
+    Check -->|启动失败，禁止接单| Fail
     Serve -->|父进程消失或连接断开| Lost["检测到异常的工作进程<br/>自行退出"]
+    classDef localLoad fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class L0,L1,L2,L3 localLoad
     style Serve fill:#e5efff,stroke:#4172ae,color:#173a65
     classDef fault fill:#fff1d6,stroke:#a96818,color:#603b09
     class Fail,Lost fault
 ```
 
-| 环节 | 复用的现有实现 |
+**现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:651](../../tools/src/tp_generate.cpp#L651)，等待全组初始化后才发起 [Qwen3 权重加载 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)。图 2 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
+
+| 环节 | 现有实现 |
 | --- | --- |
 | 创建与初始化 | C++ 协调进程[按设备遍历 process_group.cpp:929](../../src/distributed/process_group.cpp#L929)，通过 [posix_spawn 创建工作进程 process_group.cpp:781](../../src/distributed/process_group.cpp#L781)。各工作进程[绑定 GPU tp_worker.cpp:74](../../tools/src/tp_worker.cpp#L74)，协调进程[等待全组初始化完成 process_group.cpp:962](../../src/distributed/process_group.cpp#L962) |
 | 运行监控 | 协调进程[检查工作进程退出和心跳 process_group.cpp:858](../../src/distributed/process_group.cpp#L858)。工作进程[监控父进程及控制连接 tp_worker.cpp:633](../../tools/src/tp_worker.cpp#L633)，父进程消失或连接断开时自行退出 |
 | 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1432](../../src/distributed/process_group.cpp#L1432)。工作进程[清理资源、应答并退出 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871) |
 | 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:411](../../src/distributed/process_group.cpp#L411)，[尝试终止并限时回收整组工作进程 process_group.cpp:361](../../src/distributed/process_group.cpp#L361) |
 
-进程组就绪后才开始加载模型。现有协调入口仍直接调用 [Qwen3 加载流程 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)和[生成循环 tp_generate.cpp:158](../../tools/src/tp_generate.cpp#L158)，工作进程也直接创建[具体执行器 tp_worker.cpp:192](../../tools/src/tp_worker.cpp#L192)。迁移时，模型执行器选择、权重加载与卸载按[统一模型执行接口](#model-executor)接入，相关控制指令纳入[公共进程通信协议](#ipc-protocol)。单次请求的取消与资源回收留在[请求生命周期管理](#request-lifecycle-design)中讨论。
+现有协调入口仍直接调用 [Qwen3 生成循环 tp_generate.cpp:158](../../tools/src/tp_generate.cpp#L158)，工作进程也直接创建[具体执行器 tp_worker.cpp:192](../../tools/src/tp_worker.cpp#L192)。迁移时，模型执行器选择、权重加载与卸载按[统一模型执行接口](#model-executor)接入，相关控制指令纳入[公共进程通信协议](#ipc-protocol)。单次请求的取消与资源回收留在[请求生命周期管理](#request-lifecycle-design)中讨论。
 
 ### 解耦后的职责边界
 
 | 环节 | 公共协调器负责 | 适配层与工作进程负责 |
 | --- | --- | --- |
-| 加载与就绪 | 向各卡发起加载，确认各卡能力满足请求、分片范围相互匹配且全组就绪后再接单 | 识别模型配置，选择本卡执行器，校验并加载权重，报告能力和分片信息 |
-| 执行与反馈 | 接收调度器的执行计划，向各卡下发同一轮任务，核对并汇总结果，向调度器反馈进度和资源状态 | 将任务交给[统一模型执行接口](#model-executor)，完成本卡计算，管理模型特有状态 |
+| 加载与就绪 | 提供各卡加载信息，核对各卡能力、分片范围及通信状态，全组就绪后再接单 | 识别模型配置，选择本卡执行器，按[本卡加载条件](#worker-local-load)独立读取和准备权重，报告加载结果、能力和分片信息 |
+| 执行与反馈 | 接收调度器的执行计划，[按任务下发指令](#coordinator-execution-scope)，仅在需要结果时等待相关 Worker，向调度器反馈进度和资源状态 | 通过[统一模型执行接口](#model-executor)推进本卡各层计算，直接参与必要的集合通信，管理模型特有状态 |
 | 取消与故障 | 协调各卡停止和清理，禁止使用部分结果推进请求。组状态不可信时回收进程组 | 等待在途访问结束，归还本地资源，报告清理结果或失败原因 |
 
 例如恢复前缀时，Qwen3.5 执行器负责判断本卡哪些位置同时具备 KV、卷积历史和递归快照。协调器只根据各卡报告的可恢复位置求交集，无需按模型名称判断缓存结构。
 
 **验收边界**　见 [TP-04M](../../project/TODO.md#tp-04m)。在现有能力范围内，接入新模型只需提供模型适配和执行器，公共协调流程无需新增按模型名称选择的分支。旧消息的兼容转换可放在通信适配层。上表中取消与故障处理的具体分工留待[请求生命周期管理设计](#request-lifecycle-design)讨论。
+
+<a id="coordinator-execution-scope"></a>
+
+### 协调器下发任务与 Worker 执行模型的边界（已确认）
+
+**2026-12-24 用户确认，协调器按本轮推理任务下发计划，Worker 在进程内自行推进模型各层的计算。** 以一次 Decode 为例，每个参与的 Worker 收到本轮任务后，调用本卡模型执行器完成一次前向计算。交互过程见[图 18](#fig-decode-coordination)，验收范围见 [TP-04M2](../../project/TODO.md#tp-04m2)。
+
+1. **协调器下发执行计划。** [调度器](#request-scheduler)决定本轮处理哪些请求和 Token，协调器向参与的 Worker 下发相应的 Prefill 或 Decode 任务。
+2. **Worker 独立执行本卡任务。** 各卡按[本地资源和输入的就绪情况](#phase-resource-consistency)推进可以独立完成的计算。
+3. **本卡模型执行器推进各层计算。** Worker 通过[统一模型执行接口](#model-executor)调用执行器，由执行器安排层内算子和层间依赖。进入下一层无需协调器再次发令。
+4. **Worker 之间直接执行必要的集合通信。** 参与卡按约定顺序执行 AllReduce 等操作。模型中间张量无需经协调器转发，依赖通信结果的计算须等结果就绪。
+5. **协调器按需等待相关 Worker 的结果。** 例如，若由协调进程使用完整词表分数采样，它须收齐所需分片才能交给采样模块。各卡可以继续执行不依赖该结果的本地计算。[采样位置](#sampling-placement)仍待讨论。
+6. **禁止协调器在模型层之间额外设置同步屏障。** 禁止要求各卡每完成一层就上报并等待全组确认后才启动下一层。必要的数据依赖、取消和故障协调仍按对应流程处理。
 
 <a id="sampling"></a>
 
@@ -844,6 +883,37 @@ flowchart TD
 图中 Worker 0、1、3 的本地输入已就绪，可以先算各自的分片。Worker 2 完成本卡准备后再计算自己的分片。四张卡必须按相同顺序参与约定的集合通信，任何依赖本轮归约结果的操作都须等结果就绪。
 
 若 Worker 2 分配失败，它须向协调器报告故障。协调器组织各卡中止受影响的任务，避免其他卡一直等待 Worker 2 参与集合通信。若无法确认分配结果，按[资源状态未知时的收尾规则](#fig-unknown-finishing)隔离资源。请求结束时仍须[逐卡确认资源回收](#resource-finish-gate)。
+
+<a id="fig-decode-coordination"></a>
+
+**图 18　TP2 的一次 Decode 任务如何跨越多个模型层**
+
+```mermaid
+sequenceDiagram
+    participant S as 请求调度器
+    participant C as 推理协调器
+    participant A as Worker 0
+    participant B as Worker 1
+    S->>C: 提交本轮执行计划
+    C->>A: 下发本轮 Decode 任务
+    C->>B: 下发本轮 Decode 任务
+    loop 由各卡执行器按模型顺序推进
+        par Worker 0 本地计算
+            A->>A: 执行本层已就绪的算子
+        and Worker 1 本地计算
+            B->>B: 执行本层已就绪的算子
+        end
+        opt 本层需要集合通信
+            Note over A,B: 两卡直接执行集合通信，按依赖使用结果
+        end
+        Note over A,B: 无需向协调器申请进入下一层
+    end
+    A-->>C: 返回本轮所需结果
+    B-->>C: 返回本轮所需结果
+    C-->>S: 核对必要结果，反馈本轮进度
+```
+
+图中两卡的本地计算可以重叠，返回顺序也可不同。假设模型有 32 层，每张卡收到一次 Decode 任务即可推进全部 32 层。即使多层都需要集合通信，协调器也无需逐层下发指令。详见[协调器与 Worker 的六条执行约定](#coordinator-execution-scope)。
 
 <a id="request-lifecycle-design"></a>
 

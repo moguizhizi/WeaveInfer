@@ -295,7 +295,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | <a id="tp-01"></a>[TP-01](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-01) | Embedding 词表分片、查表与合并 | [Qwen3.5 普通进程 TP 布局已确认](#tp-04ag)，待实现 | 待验证 | 未验收 | 验证局部查表、非本卡填零及 AllReduce SUM。覆盖不均分和对齐填充，确保查表只访问有效行 |
 | <a id="tp-02"></a>[TP-02](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-02) | 分片 Embedding 正式生成与 Graph 兼容 | 待实现 | 待验证 | 未验收 | TP-01 接入后，按后端对照完整词表路径验证生成与生命周期 |
 | <a id="tp-03"></a>[TP-03](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-03) | 分片 Embedding 显存与性能 | 待测量 | 待验证 | 未验收 | 功能通过后，对比显存、查表加通信及端到端性能 |
-| [TP-04](#tp-04) | 全项目移除旧线程推理后端（thread） | 已有[Qwen3.5 迁移设计总览](../docs/tp/QWEN35_PROCESS_MIGRATION.md#design-overview)，待实现 | 待验证 | 未验收 | 用户确认从 Qwen3.5 开始。完成保留能力迁移及默认切换后，移除旧调度和专用构建项 |
+| [TP-04](#tp-04) | [12.5 全项目移除旧线程推理后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 架构设计已确认，待实现 | 待验证 | 未验收 | 从 Qwen3.5 开始迁移。全部保留能力验证通过并完成[默认切换](#tp-04j)后，保留[回滚版本](#tp-04au1)再移除。验收见 [TP-04AU1](#tp-04au1)～[TP-04AU14](#tp-04au14) |
 | [TP-04A](#tp-04a) | 线程后端依赖清单 | 待梳理 | 待核对 | 未验收 | 按模型、格式、平台、设备与入口登记进程替代路径，保留范围待确认 |
 | [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 第 8 项设计已确认，待实现。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[8.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | 待回归 | 未验收 | 用现有 Qwen3 核对七项操作及异常处理，回归期间可继续接入 Qwen3.5 |
 | [TP-04B1](#tp-04b1) | [8.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已确认缩小 `BeginRequest` 的职责，待实现 | 待验证 | 未验收 | 核对缓存未命中和部分命中时的实际恢复进度，初始化期间不执行模型前向或采样 |
@@ -360,7 +360,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04G2](#tp-04g2) | [10.5 TP 请求的公共计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-multi-gpu) | 已确认收齐所需结果后每段只计一次，待实现 | 待验证 | 未验收 | 核对所需结果未齐时不确认该段，乱序或重复反馈不重复累计 Token 数 |
 | [TP-04H](#tp-04h) | Qwen3.5 单卡进程前缀恢复 | 待实现 | 待验证 | 未验收 | 校验完整的混合状态与无复用基准 |
 | [TP-04I](#tp-04i) | [10.5 Qwen3.5 跨进程共同恢复位置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已确认选取请求边界内的最大共同有效位置，待实现 | 待验证 | 未验收 | 核对 TP2 离散快照交集和无共同位置时的重算，关联 [KV-17A](#kv-17a) |
-| [TP-04J](#tp-04j) | 全项目默认入口切换至进程后端 | 待实现 | 待验证 | 未验收 | 按依赖清单分批验证保留能力，各入口不再默认使用线程后端 |
+| [TP-04J](#tp-04j) | [12.4 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
+| [TP-04J1](#tp-04j1) | [12.4 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
+| [TP-04J2](#tp-04j2) | [12.4 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
+| [TP-04J3](#tp-04j3) | [12.4 多卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，普通多卡 TP 由副本内的协调进程管理每卡一个 GPU Worker |
+| [TP-04J4](#tp-04j4) | [12.4 进程后端失败时禁止自动回退到线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 显式选择不支持的进程组合时说明原因，进程启动或运行故障时明确上报，均不自动改用线程后端 |
+| [TP-04J5](#tp-04j5) | [12.4 迁移期间保留线程后端对照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 旧线程后端可独立对照，不影响已切换组合的默认选择 |
 | [TP-04K](#tp-04k) | 全项目共用一套请求调度框架 | 已确认[调度器与协调器同处一个 C++ 进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-scheduler)，待实现 | 待验证 | 未验收 | 核对各模型是否复用公共调度流程，以及每个副本内两个模块的进程身份 |
 | [TP-04L](#tp-04l) | [连续批处理、线程设计与预期收益](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads) | 已确认[连续批处理](#tp-04l4)、[队列与准入顺序](#tp-04l6)、[动态分块](#tp-04l2d)、[按需分配](#tp-04l16)、[入队前容量检查](#tp-04l24)、[资源准入六项原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#admission-proposal)、[同批混排](#tp-04l26)、[Decode 优先分配预算](#tp-04l26a)和[跨轮公平性四条规则](#tp-04l26b)，待实现 | 待确定评估方案 | 未验收 | 已确认[启动预算下限](#tp-04l26c)与[协调进程三线程分工](#tp-04l27)。已确认[五处等待](#tp-04l3)的处理方案及[调度与 GPU 计算重叠](#tp-04l28)的复核规则。性能见 [TP-04L28d](#tp-04l28d) |
 | [TP-04L1](#tp-04l1) | [Qwen3.5 分块 Prefill 的执行阶段](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill) | 已确认块间保持 `PREFILL`，进程后端待实现 | 待验证 | 未验收 | 核对中间块完成后不切回 `NONE`，最后一块完成且需要继续生成时才转入 `DECODE` |
@@ -667,6 +672,43 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ8](#tp-04aq8) | [11.8 MTP 变长验证图评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估同一批次各请求验证长度不同时的图回放 |
 | [TP-04AQ9](#tp-04aq9) | [11.8 MTP 验证图的填充隔离评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估 Padding 对候选、采样及缓存状态的影响 |
 | [TP-04AQ10](#tp-04aq10) | [11.8 MTP 验证图的捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 按请求数和验证长度评估预热成本、显存占用、覆盖率与实际性能 |
+| [TP-04AR1](#tp-04ar1) | [12.1 故障组回收与资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 旧组未全部回收或资源安全性不明时，阻止重建并上报 |
+| [TP-04AR2](#tp-04ar2) | [12.1 受影响 TP 组的自动重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 由存活的 C++ 协调进程重建整组 Worker，隔离新旧会话 |
+| [TP-04AR3](#tp-04ar3) | [12.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
+| [TP-04AR4](#tp-04ar4) | [12.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
+| [TP-04AS1](#tp-04as1) | [12.2 未执行请求保留原队列](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 首次排队的请求保留顺序和已等待时间，新组就绪后再检查准入 |
+| [TP-04AS2](#tp-04as2) | [12.2 未对外输出的 Prefill 重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认输入完整且尚未输出后才可从头重算，旧代次收尾与重算资格的衔接待细化 |
+| [TP-04AS3](#tp-04as3) | [12.2 Decode 中断反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 终止受影响的生成并明确报错，不重复发送已返回内容 |
+| [TP-04AS4](#tp-04as4) | [12.2 收尾请求的故障清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 保留原结束原因，按卡核实回收结果，清理失败独立记录 |
+| [TP-04AS5](#tp-04as5) | [12.2 故障期间的新请求路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 优先选择健康副本，无可用副本时明确返回服务不可用 |
+| [TP-04AS6](#tp-04as6) | [12.2 恢复期间的取消和超时](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 沿用原请求的取消关系及超时时限，已经终止的请求不再调度 |
+| [TP-04AS7](#tp-04as7) | [12.2 重建最终失败时结束等待](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 向仍依赖故障组的保留请求报告失败，继续隔离未核实的资源 |
+| [TP-04AS8](#tp-04as8) | [12.2 运行中请求的透明恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论如何从中断位置继续生成，首版不承诺恢复 Decode |
+| [TP-04AS9](#tp-04as9) | [12.2 已接收请求的跨副本迁移](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论故障组已有请求能否转交健康副本 |
+| [TP-04AT1](#tp-04at1) | [12.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 现有 Python 服务监督协调进程，失联副本立即停止接单 |
+| [TP-04AT2](#tp-04at2) | [12.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 旧协调进程及 Worker 全部退出且所需资源安全后才允许重建 |
+| [TP-04AT3](#tp-04at3) | [12.3 新会话与副本重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | Python 服务创建新会话和协调进程，新协调进程按原配置创建全部 Worker |
+| [TP-04AT4](#tp-04at4) | [12.3 副本就绪后恢复路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 新协调进程确认全组就绪，Python 服务核对新会话应答后恢复路由 |
+| [TP-04AT5](#tp-04at5) | [12.3 协调进程自动重启上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 每次失败先清理，达到上限后停止重启、保持隔离并上报 |
+| [TP-04AT6](#tp-04at6) | [12.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
+| [TP-04AT7](#tp-04at7) | [12.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 原队列、Prefill、Decode 和发送中断时结果不明的请求明确报错，禁止自动重发 |
+| [TP-04AT8](#tp-04at8) | [12.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
+| [TP-04AT9](#tp-04at9) | [12.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
+| [TP-04AT10](#tp-04at10) | [12.3 协调进程热备](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估备用协调进程接管故障副本的条件 |
+| [TP-04AU1](#tp-04au1) | [12.5 删除前保留可回滚的 Git 版本](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 保留删除前的提交及匹配的构建和部署配置 |
+| [TP-04AU2](#tp-04au2) | [12.5 旧线程调度与线程级 TP 移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 删除旧后端专属实现和调用路径 |
+| [TP-04AU3](#tp-04au3) | [12.5 后端选择参数与旧配置退出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 取消后端选择参数，显式指定旧线程后端时明确报错 |
+| [TP-04AU4](#tp-04au4) | [12.5 旧后端专属构建和打包项移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 移除专属构建选项、源文件引用及打包项 |
+| [TP-04AU5](#tp-04au5) | [12.5 共用组件与进程内部线程保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 保留公共算子、基础组件和协调进程内部必要的线程 |
+| [TP-04AU6](#tp-04au6) | [12.5 移除后的干净构建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 在空构建目录中重新构建，不依赖旧后端产物 |
+| [TP-04AU7](#tp-04au7) | [12.5 移除后的发行包安装](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 安装新构建生成的发行包，核对实际加载的组件 |
+| [TP-04AU8](#tp-04au8) | [12.5 移除后的正式入口验证](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 核对保留入口实际走进程路径并返回有效结果 |
+| [TP-04AU9](#tp-04au9) | [12.5 移除后的 Qwen3.5 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测已迁移的 Qwen3.5 模型及保留功能 |
+| [TP-04AU10](#tp-04au10) | [12.5 移除后的 Qwen3 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen3 进程推理路径 |
+| [TP-04AU11](#tp-04au11) | [12.5 移除后的 Qwen2 MoE 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen2 MoE 进程推理路径 |
+| [TP-04AU12](#tp-04au12) | [12.5 移除后的普通 DP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测保留的多副本路由和生成 |
+| [TP-04AU13](#tp-04au13) | [12.5 移除后的 Attention DP/EP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测注意力副本与专家并行路径 |
+| [TP-04AU14](#tp-04au14) | [12.5 移除后的 PD 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测保留的 Prefill 与 Decode 分离路径 |
 
 ### Attention DP/EP
 
@@ -1457,6 +1499,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 2026-12-23 用户确认最终全项目取消线程后端，从 Qwen3.5 开始迁移。见[Qwen3.5 进程后端迁移设计方案](../docs/tp/QWEN35_PROCESS_MIGRATION.md)。
 用户明确要求[分阶段编码，分项验收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#development-and-validation)。按代码依赖连续推进，后续开发无需逐阶段等待验收，可以合并送测并按各项证据独立判定。
 2026-12-25 用户确认按[四部分总览](../docs/tp/QWEN35_PROCESS_MIGRATION.md#design-overview)组织讨论，保留原有编号与结论。架构共同讨论，关键策略提供完整建议供决策，接口细节集中审阅。
+2026-12-26 用户确认[第 12.5 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement)，第 1～12 项架构设计讨论完成。[图 124](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement)说明移除条件和验证顺序。先按[依赖清单](#tp-04a)确认保留能力全部迁移并通过验证，完成[各入口默认切换](#tp-04j)。删除前保留可回滚的 Git 版本，删除后分别核对干净构建、发行包安装、各入口和全项目回归证据。
+
 首轮建议选 Qwen3.5-4B 文本单卡，具体配置与顺序为设计建议。旧版[整模重访](#kv-20e6)、
 [独立停算](#kv-20e8)及 [MTP 记录](#kv-20e11)保留原适用范围。进程版独立验收。
 
@@ -1722,7 +1766,27 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04j"></a>
 
-**TP-04J｜默认切换**　根据保留能力清单逐入口核对未指定后端时的实际进程路径。最后由 [TP-04](#tp-04) 核对旧调度、配置及专属构建项移除后的干净构建和发行包。
+**TP-04J｜全项目默认入口切换至进程后端**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend)。按[依赖清单](#tp-04a)逐项核对 CLI、HTTP、WebUI、Python、C/C++ 等保留入口。调用参数和配置均未指定后端时，记录实际执行进程和生成结果。全项目切换要求全部保留能力完成迁移并验证通过，单项结果只覆盖对应组合。由 [TP-04](#tp-04) 单独核对移除旧调度、配置及专属构建项后的干净构建和发行包。
+
+<a id="tp-04j1"></a>
+
+**TP-04J1｜默认后端分批切换**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend)。对照同一入口已切换和未切换的组合，按模型、格式、设备、平台及功能核对适配证据和实际选择。验证某一组合切换后不会改变其他组合原有的选择规则。
+
+<a id="tp-04j2"></a>
+
+**TP-04J2｜单卡默认进程路径**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend)。在已切换的单卡组合上分别省略后端和显式选择进程，核对两次均由 C++ 协调进程与一个独立 GPU Worker 执行。使用相同输入和采样配置，核对实际生成结果。
+
+<a id="tp-04j3"></a>
+
+**TP-04J3｜多卡默认进程路径**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend)。在已切换的普通多卡 TP 组合上，对照省略后端与显式选择进程时的设备映射、Worker 身份及生成结果。以 TP4 为例，核对一个 C++ 协调进程管理四个不同的 GPU Worker，且每个 Worker 绑定一张参与卡。
+
+<a id="tp-04j4"></a>
+
+**TP-04J4｜进程后端失败时禁止自动回退到线程**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend)。显式选择未支持的进程组合时检查拒绝原因。在已切换组合中分别触发启动失败和运行故障，核对错误报告和实际执行路径。允许按[进程组恢复](#tp-04ar2)或[副本重建](#tp-04at3)处理，不得自动启动线程后端继续推理。
+
+<a id="tp-04j5"></a>
+
+**TP-04J5｜迁移期间保留线程后端对照**　2026-12-26 用户确认[第 12.4 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend)。在迁移期间对同一受支持组合分别运行旧线程对照和进程默认入口，保留实际后端、配置与输出证据。核对对照结束后，未指定后端的正式入口仍使用进程后端。
 
 <a id="tp-04k"></a>
 
@@ -2474,7 +2538,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s10"></a>
 
-**TP-04S10｜健康独立副本持续服务**　使用没有共享故障依赖的两个副本。一个副本因组级故障停止时，核对另一副本的进程身份、接单和生成结果，确认它无需重启或等待故障组恢复。
+**TP-04S10｜健康独立副本持续服务**　使用没有共享故障依赖的两个副本。分别在一个副本发生 [Worker 组故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery)和[协调进程崩溃](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)时，核对另一副本的进程身份、接单和生成结果，确认它无需重启或等待故障副本恢复。
 
 <a id="tp-04s11"></a>
 
@@ -2969,6 +3033,154 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq10"></a>
 
 **TP-04AQ10｜MTP 验证图的捕获规格评估**　2026-12-26 用户确认[第 11.8 项的后续评估方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。在相同模型、请求、预测配置及缓存条件下，对照 Eager 与不同预热规格的实际执行路径，分别记录预热时间、显存占用、验证图命中率、端到端延迟及有效输出吞吐量。图 119 的选图条件与具体规格列表分别核对。
+
+<a id="tp-04ar1"></a>
+
+**TP-04AR1｜故障组回收与资源隔离**　2026-12-26 用户确认[第 12.1 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery)。从正式进程入口触发[组级故障](#tp-04s7)，分别覆盖旧 Worker 未全部退出、超时仍未收齐退出状态和进程已回收但资源安全性不明。核对协调器未创建替代组，未将[隔离资源](#tp-04ab1)计入可用容量，并报告失败原因。
+
+<a id="tp-04ar2"></a>
+
+**TP-04AR2｜受影响 TP 组的自动重建**　2026-12-26 用户确认[第 12.1 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery)。以 TP4 的 Worker 2 异常退出为例。确认旧组已回收且重建所需资源可安全使用后，核对原协调进程自动创建完整的四个 Worker，按原配置建立新会话。检查[旧会话迟到应答](#tp-04l3f)不会改变新组状态。恢复期间[健康独立副本继续服务](#tp-04s10)。
+
+<a id="tp-04ar3"></a>
+
+**TP-04AR3｜进程组自动重建次数限制**　2026-12-26 用户确认[第 12.1 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery)。分别模拟部分 Worker 创建失败、权重加载失败和通信初始化失败。记录每次重建的起止时间、进程身份、清理结果和故障报告，核对每次尝试前均已完成[上一组的安全回收](#tp-04ar1)。达到上限后仍清理最后一次创建的资源，停止自动重建。具体次数和间隔与[指令重试](#tp-04q9)分开配置。
+
+<a id="tp-04ar4"></a>
+
+**TP-04AR4｜重建后恢复接单**　2026-12-26 用户确认[第 12.1 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery)。延迟一张卡完成初始化，检查故障组未提前接单。对照[全组启动条件](#tp-04m1)，核对新组分片匹配、通信可用、缓存池初始化完成，启用 CUDA Graph 时按配置重新预热。恢复接单后从正式入口提交新请求，核对新组的实际生成结果。
+
+<a id="tp-04as1"></a>
+
+**TP-04AS1｜未执行请求保留原队列**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery)。在故障组已有排队请求 D、E 时触发 Worker 异常退出，核对恢复期间未将它们下发给故障组，队列顺序、等待时间及请求 UUID 均保留。新组就绪后核对实际准入和生成结果。另检查已被抢占的请求不会仅凭排队状态丢失执行历史。
+
+<a id="tp-04as2"></a>
+
+**TP-04AS2｜未对外输出的 Prefill 重算**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery)。在 C 已预填充 4096 个 Token 时触发组故障，核对新组从完整输入重新计算，结果与无故障对照一致。分别检查输入缺失、已输出或输出情况不明时明确报错。细化[旧资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-unknown-finishing)与重算资格的衔接，验证同一次提交仍可取消，旧批次不重发、已收尾对象不重新激活、[旧会话迟到反馈](#tp-04l3f)不影响新执行。
+
+<a id="tp-04as3"></a>
+
+**TP-04AS3｜Decode 中断反馈**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery)。让 A、B 在不同生成步遭遇同一 TP 组故障，分别检查流式和非流式输出。核对客户端收到明确错误，已发出的 Token 不重复，部分结果不作为正常完成返回。重建成功后不自动恢复这两个请求。
+
+<a id="tp-04as4"></a>
+
+**TP-04AS4｜收尾请求的故障清理**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery)。在请求已因正常停止或取消进入收尾后触发组故障。核对原结束原因不变，旧资源未确认安全时持续隔离，迟到反馈不会导致[重复归还](#tp-04s15)。确认所有参与卡完成清理后再结束请求。
+
+<a id="tp-04as5"></a>
+
+**TP-04AS5｜故障期间的新请求路由**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery)，[第 12.3 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)沿用同一规则。分别在 Worker 组故障和协调进程崩溃时发送新请求。有健康副本时核对实际路由和生成结果，无可用副本时核对客户端收到服务不可用。故障副本恢复接单前不参与新请求分配。[健康副本已有请求的持续服务](#tp-04s10)独立验收。
+
+<a id="tp-04as6"></a>
+
+**TP-04AS6｜恢复期间的取消和超时**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery)。在等待原组恢复期间，对首次排队和允许重算的请求分别触发取消与超时。核对取消只命中目标 UUID，等待恢复不会重置期限，新组就绪与取消或超时同时发生时遵守[结束事件裁决规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority)。
+
+<a id="tp-04as7"></a>
+
+**TP-04AS7｜重建最终失败时结束等待**　2026-12-26 用户确认[第 12.2 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery)。分别覆盖[旧组无法安全回收](#tp-04ar1)和[重建次数耗尽](#tp-04ar3)。核对等待准入及等待重算的请求均能收到明确错误，不无限等待，不重复通知已结束的请求。资源安全性未确认时，不能因客户端已收到错误就恢复可用额度。
+
+<a id="tp-04as8"></a>
+
+**TP-04AS8｜运行中请求的透明恢复**　2026-12-26 用户确认[第 12.2 项的后续讨论方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery)。后续评估如何核对已对外输出的位置，恢复模型缓存和采样进度，避免生成内容重复或缺失。与首版未输出 Prefill 的从头重算分开评估。
+
+<a id="tp-04as9"></a>
+
+**TP-04AS9｜已接收请求的跨副本迁移**　2026-12-26 用户确认[第 12.2 项的后续讨论方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery)。后续评估已接收请求切换副本时的执行归属、输入与状态转移、取消及结果去重。首版新到达请求的[健康副本路由](#tp-04as5)单独验收。
+
+<a id="tp-04at1"></a>
+
+**TP-04AT1｜协调进程故障检测与副本隔离**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。从正式进程入口分别触发协调进程异常退出、连接中断但进程仍在运行和正常停服。核对 Python 服务停止向失联副本提交新请求，未将断连直接视为进程已退出，正常停服不触发重启。确认未新增守护进程。
+
+<a id="tp-04at2"></a>
+
+**TP-04AT2｜协调进程故障后的整组回收**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。以 TP4 为例，记录故障前的进程组和四个 Worker 身份。覆盖 Worker 自行退出、残留 Worker 被回收、回收超时和资源安全性不明。核对 Python 服务只处理所属进程组，无法安全回收时停止重建并上报。客户端收到错误不能代替回收确认。
+
+<a id="tp-04at3"></a>
+
+**TP-04AT3｜新会话与副本重建**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。核对新旧会话、协调进程和 Worker 的身份及设备、Rank、模型与并行配置。检查重建期间未复用失效连接，旧消息无法改变新会话的请求、结果和资源记录。
+
+<a id="tp-04at4"></a>
+
+**TP-04AT4｜副本就绪后恢复路由**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。延迟一张卡初始化，分别模拟权重校验失败、通信不可用和必要预热未完成。核对上述阶段均未向新副本提交请求，旧会话的就绪应答无效。新会话就绪后从正式入口验证实际路由与生成结果。
+
+<a id="tp-04at5"></a>
+
+**TP-04AT5｜协调进程自动重启上限**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。连续触发协调进程创建失败和部分 Worker 加载失败，核对每次尝试及对应的清理记录。达到上限后检查最后一次创建的进程均被处理，故障副本保持隔离并报告失败。具体上限和间隔留待配置设计。
+
+<a id="tp-04at6"></a>
+
+**TP-04AT6｜确定未提交的请求保留**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。在 Python 已接收但尚未提交时触发协调进程故障。分别验证使用健康副本、等待原副本恢复和恢复最终失败的结果。核对原请求 UUID、取消关系和时限仍有效，取消或超时后不会再次提交。
+
+<a id="tp-04at7"></a>
+
+**TP-04AT7｜已提交或提交情况不明的请求**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。在发送中断、已进入 C++ 队列、Prefill 尚未输出、Decode 已流式输出时分别触发协调进程故障。核对客户端收到中断信息，已有内容不重复发送，任何副本都未自动重放原请求。与[协调进程存活时可重算的 Prefill](#tp-04as2)对照。
+
+<a id="tp-04at8"></a>
+
+**TP-04AT8｜已完成响应的保护**　2026-12-26 用户确认[第 12.3 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。在最终响应已经发出但旧进程仍有清理工作时触发协调进程故障。核对原结果不变，客户端只收到一次终止通知，后续故障仅按副本恢复流程处理。
+
+<a id="tp-04at9"></a>
+
+**TP-04AT9｜请求状态持久化**　2026-12-26 用户确认[第 12.3 项的后续讨论方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。后续评估需要保留的请求输入、调度进度及对外输出记录，核对持久化时机、恢复一致性与运行开销。与[请求透明恢复](#tp-04as8)分开讨论。
+
+<a id="tp-04at10"></a>
+
+**TP-04AT10｜协调进程热备**　2026-12-26 用户确认[第 12.3 项的后续讨论方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。后续评估故障时如何确认原协调进程已停止控制本副本，以及备用进程如何取得一致的请求与资源记录。首版继续由现有 Python 服务按需创建新会话。
+
+<a id="tp-04au1"></a>
+
+**TP-04AU1｜删除前保留可回滚的 Git 版本**　在删除前记录可回滚的 Git 提交、构建及部署配置。核对可以定位并检出保留版本，区分重新部署旧版本和[运行中禁止自动回退](#tp-04j4)的要求。
+
+<a id="tp-04au2"></a>
+
+**TP-04AU2｜旧线程调度与线程级 TP 移除**　依据[依赖清单](#tp-04a)逐项核对旧请求调度、线程级 TP 及其调用方，确认不再有入口可创建旧后端。与进程后端复用的部分按[公共组件保留范围](#tp-04au5)单独核对。
+
+<a id="tp-04au3"></a>
+
+**TP-04AU3｜后端选择参数与旧配置退出**　核对命令行帮助、生成的配置和各入口不再提供后端选择。覆盖连字符和下划线两种旧参数及配置文件中的旧线程选项，检查有明确错误，未静默忽略。仍能正常设置 TP 卡数和设备。
+
+<a id="tp-04au4"></a>
+
+**TP-04AU4｜旧后端专属构建和打包项移除**　核对构建目标、编译源文件列表、安装规则和发行包清单，确认没有旧线程后端专属依赖。保留公共算子及基础组件的构建和安装规则。
+
+<a id="tp-04au5"></a>
+
+**TP-04AU5｜共用组件与进程内部线程保留**　从进程推理入口核对公共计算路径和生成结果。依据[协调进程的线程分工](#tp-04l27)，核对服务通信、调度与控制、GPU Worker 通信仍能正常完成各自职责。
+
+<a id="tp-04au6"></a>
+
+**TP-04AU6｜移除后的干净构建**　记录删除后的提交、构建配置、命令和退出码。在干净目录中核对编译与链接结果，确认不依赖旧对象文件、旧库或历史构建缓存。
+
+<a id="tp-04au7"></a>
+
+**TP-04AU7｜移除后的发行包安装**　使用[干净构建](#tp-04au6)的产物生成发行包，在没有旧版包和本地源码覆盖的环境中安装。记录包版本、安装结果及实际加载的原生库和进程程序路径。
+
+<a id="tp-04au8"></a>
+
+**TP-04AU8｜移除后的正式入口验证**　按[依赖清单](#tp-04a)从已安装发行包逐入口核对 CLI、HTTP、WebUI、工具调用、Python 和 C/C++ 接口。逐入口保留进程身份、请求、输出及异常证据，不以单个入口通过推断其他入口通过。
+
+<a id="tp-04au9"></a>
+
+**TP-04AU9｜移除后的 Qwen3.5 回归**　按[单卡、生命周期和扩展范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-validation)复测清单内的 Qwen3.5 组合。各模型类型、并行配置与功能保留独立结果，迁移期间的旧版对照仅作参考。
+
+<a id="tp-04au10"></a>
+
+**TP-04AU10｜移除后的 Qwen3 回归**　通过新发行包复测清单内的 Qwen3 组合，核对实际生成结果、连续请求及资源回收。保留原基线、配置和本次输出。
+
+<a id="tp-04au11"></a>
+
+**TP-04AU11｜移除后的 Qwen2 MoE 回归**　通过新发行包复测清单内的 Qwen2 MoE 组合，记录模型执行路径、实际生成结果及请求结束后的资源清理情况。
+
+<a id="tp-04au12"></a>
+
+**TP-04AU12｜移除后的普通 DP 回归**　通过正式入口提交多副本请求，按已保留的路由配置核对副本选择、逐请求输出和完成后的资源归还。
+
+<a id="tp-04au13"></a>
+
+**TP-04AU13｜移除后的 Attention DP/EP 回归**　在保留的 Attention DP/EP 配置下核对实际参与计算的副本和专家组、逐请求生成结果及清理记录。保留各组合的独立证据。
+
+<a id="tp-04au14"></a>
+
+**TP-04AU14｜移除后的 PD 回归**　按已保留的 PD 部署组合核对请求分配、缓存传递、生成结果和资源归还。本次结果关联删除后的发行版本，历史测试记录保留原适用范围。
 
 </details>
 

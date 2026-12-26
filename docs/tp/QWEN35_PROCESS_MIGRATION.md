@@ -4,9 +4,11 @@
 
 ## 架构总览
 
-**目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
+**第 1～12 项架构设计讨论已完成。** 从 Qwen3.5 开始接入公共进程推理框架，逐项迁移并验证需要保留的能力，最终全项目只维护进程推理架构。首轮配置与实施顺序见[首轮开发建议](#model-integration)，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
 **[公共框架统一复用，模型按架构版本和类型独立实现](#model-version-isolation)。** 同一版本的稠密模型和 MoE 模型各自维护专用适配器和执行器。
+
+**第 12 项 [异常恢复与线程后端退出方案](#recovery-and-retirement)的设计已确认。** [12.1 GPU Worker 进程组故障恢复](#worker-group-recovery)、[12.2 故障期间的请求处理](#requests-during-recovery)和 [12.3 C++ 推理协调进程自身的故障恢复](#coordinator-recovery)明确两类故障的处理边界。[12.4 默认入口切换到进程后端](#default-backend)和 [12.5 移除旧线程后端](#backend-retirement)分阶段实施、分别验收。
 
 **第 11 项 [CUDA Graph、MTP 等高级功能](#advanced-features)的架构设计讨论已完成，11.1～11.8 均已确认。**
 
@@ -57,7 +59,7 @@
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
 | 5～8 | 公共推理与调度框架 | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)、[进程通信协议](#ipc-design)、[执行接口职责](#executor-roles)、[执行器选择](#executor-selection)、[批次输入、输出及异常反馈](#executor-batch-io)和[第 8.4 项接口方案](#executor-signatures)已确认 |
 | **9～10** | **Qwen3.5 模型接入** | 普通 TP 的[输入 Embedding](#embedding-layout)与[输出 LM Head](#vocab-layout)均按词表行切分。[普通 DP](#fig-dp-weights) 在每个副本内应用该规则，[Attention DP/EP](#fig-ep-weights) 在 TP=1 时每卡持有完整词表。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
-| 11～12 | 高级功能与后端切换 | [CUDA Graph 和 MTP](#advanced-features) 的设计已确认。后续讨论异常恢复和[旧线程后端退出方案](#backend-retirement) |
+| 11～12 | 高级功能与后端切换 | [CUDA Graph 和 MTP](#advanced-features)、[异常恢复](#recovery-and-retirement)、[分批切换默认后端](#default-backend)和[移除旧线程后端](#backend-retirement)的设计已确认。移除前须完成保留能力迁移、验证及默认切换，并保留可回滚的 Git 版本 |
 
 <a id="fig-processes"></a>
 
@@ -86,7 +88,7 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 119 张图</summary>
+<summary>按主题查阅全部 124 张图</summary>
 
 **进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion) · [101. 公共框架与各版本稠密、MoE 模型的实现边界](#fig-model-isolation)
 
@@ -121,6 +123,10 @@ flowchart TD
 **混合注意力**　[104. 加载时生成逐层执行计划，推理时按层执行](#fig-hybrid-attention-execution) · [105. 按请求和层号定位本卡活动缓存](#fig-hybrid-cache-layout) · [106. 第二个 Prefill 分块何时计入有效进度](#fig-hybrid-cache-progress) · [107. 批次换序与请求替换时的状态归属](#fig-hybrid-request-isolation) · [108. TP2 从离散快照中选择共同恢复位置](#fig-hybrid-common-position)
 
 **高级功能**　[109. GPU Worker 在预热时捕获，在执行前选择回放或 Eager](#fig-graph-capture-replay) · [110. 普通 Decode 的精确匹配、向上补齐与 Eager 回退](#fig-graph-batch-selection) · [111. TP4 统一选择执行模式，各卡独立推进](#fig-graph-tp-execution) · [112. 公共 MTP 框架与模型执行器的职责划分](#fig-mtp-architecture) · [113. 一次主模型前向验证四个候选 Token](#fig-mtp-verification) · [114. 拒绝候选 C 后，三类缓存统一恢复到 B](#fig-mtp-cache-rollback) · [115. 主模型按 K + 1 计数，预测资源独立管理](#fig-mtp-budget) · [116. 同一请求按轮切换 MTP 与普通 Decode](#fig-mtp-round-fallback) · [117. 启动预算下限与本轮 MTP 验证用量](#fig-mtp-startup-budget) · [118. TP4 验证同一候选序列，各卡保留同一前缀](#fig-mtp-tp-verify) · [119. TP 组为主模型验证选择 CUDA Graph 或 Eager](#fig-mtp-graph-selection)
+
+**异常恢复**　[120. 故障 TP 组的有限自动重建与恢复接单](#fig-worker-group-recovery) · [121. TP4 故障时按请求进度处理](#fig-requests-during-recovery) · [122. 协调进程崩溃后由 Python 服务重建故障副本](#fig-coordinator-recovery)
+
+**后端切换**　[123. 分批切换期间，启动时如何选择默认后端](#fig-default-backend) · [124. 旧线程推理后端的移除条件与验收流程](#fig-backend-retirement)
 
 **多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
 
@@ -179,7 +185,7 @@ flowchart TD
 
 **第一步，让同一个常驻 GPU 工作进程用 Qwen3.5-4B 依次处理短请求 A、长请求 B、原短请求 A。** 复用现有进程协调器。首轮单卡验证每次提交一个请求，沿用[多请求管理框架](#multi-request-admission)，采用 FP16、Eager 和贪心采样。[默认连续批处理](#continuous-batching)的多请求调度单独验证。关闭前缀复用、分层缓存、MTP 和 CUDA Graph，保留单次请求内的 KV、卷积和递归状态。先用固定 Token ID 验证计算，再走聊天模板核对输入和输出。
 
-这一阶段保留旧入口作独立对照。显式选择进程时，遇到未支持的组合应报告具体原因，禁止自动改用线程。全项目切换默认值和删除旧实现分别验收。
+这一阶段保留旧入口作独立对照。显式选择进程时，遇到未支持的组合应报告具体原因，禁止自动改用线程。[全项目切换默认值](#default-backend)和[删除旧实现](#backend-retirement)分别验收。
 
 <a id="development-and-validation"></a>
 
@@ -1088,6 +1094,8 @@ flowchart TD
     classDef fault fill:#fff1d6,stroke:#a96818,color:#603b09
     class Fail,Lost fault
 ```
+
+常驻服务发生组级故障且协调进程仍在运行时，由协调进程按[第 12.1 项](#fig-worker-group-recovery)重建 Worker 组。若协调进程自身崩溃，由 Python 服务按[第 12.3 项](#fig-coordinator-recovery)重建整个故障副本。
 
 **现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:651](../../tools/src/tp_generate.cpp#L651)，等待全组初始化后才发起 [Qwen3 权重加载 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)。图 2 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
 
@@ -2383,7 +2391,8 @@ sequenceDiagram
 | A 的参数非法 | 拒绝 A | 已接收的有效请求继续 |
 | A 独占的资源分配明确失败 | 视资源条件等待或终止 A，已获准执行的请求重新排队须遵守[正式抢占规则](#request-preemption) | 确认故障局限于 A 时，其他请求继续。分配结果不明时先隔离 |
 | A、B、C 同批执行时 A 被取消 | 组健康时，按约定顺序安全完成在途批次，丢弃 A 的迟到生成结果，后续批次移除 A | B、C 继续使用有效结果。任何卡都不能单方面跳过本轮集合通信 |
-| 单个 GPU Worker 崩溃 | 停止该 Worker 所属的受影响 TP 组，按[进程组故障流程](#gpu-worker-lifecycle)回收 | 其他健康的独立副本继续服务 |
+| 单个 GPU Worker 崩溃 | 停止该 Worker 所属的受影响 TP 组，由存活的协调进程按[第 12.1 项](#worker-group-recovery)回收并尝试重建整组 | 其他健康的独立副本继续服务 |
+| C++ 推理协调进程崩溃 | Python 服务按[第 12.3 项](#coordinator-recovery)隔离该副本，回收旧进程组并尝试重建整个副本 | 其他健康独立副本继续服务，不重发执行结果不明的请求 |
 | NCCL 集合通信故障 | 协调中止受影响通信组的通信，停止使用不完整的结果 | 停止依赖故障通信组的任务，独立副本继续 |
 | CUDA 上下文发生不可恢复的错误 | 隔离并重建受影响的进程组，重新[确认就绪](#worker-local-load)后才可接单 | 不重启其他健康的独立副本 |
 
@@ -3574,6 +3583,231 @@ flowchart TD
 计划下发后，发现图失效的 Worker 须上报协调器，禁止单卡自行切换。只有确认全组尚未提交验证前向时，才能统一回退到 Eager。若任一卡已提交或提交状态不明，按[故障中止规则](#stop-coordination)处理，禁止直接重发或重复写入缓存。见 [TP-04AQ6](../../project/TODO.md#tp-04aq6)。
 
 **后续评估。** 分别评估[候选预测等阶段的捕获](../../project/TODO.md#tp-04aq7)、[变长验证图](../../project/TODO.md#tp-04aq8)和[填充位置隔离](../../project/TODO.md#tp-04aq9)。[实际捕获规格](../../project/TODO.md#tp-04aq10)结合显存占用、预热时间、回放覆盖率及端到端性能确定。
+
+<a id="recovery-and-retirement"></a>
+
+## 第 12 项　异常恢复与线程后端退出方案
+
+协调进程仍在运行时，由它[重建故障 Worker 组（12.1）](#worker-group-recovery)并[按进度处理请求（12.2）](#requests-during-recovery)。协调进程自身崩溃时，由[存活的 Python 服务重建故障副本（12.3）](#coordinator-recovery)。[默认入口切换到进程后端（12.4）](#default-backend)与[移除旧线程后端（12.5）](#backend-retirement)分别验收。
+
+<a id="worker-group-recovery"></a>
+
+### 12.1 GPU Worker 进程组故障恢复（已确认）
+
+**2026-12-26 用户确认，C++ 推理协调进程仍在运行时，由它对失效的 GPU Worker 进程组执行有限次数的自动重建。** 该机制由 WeaveInfer 进程后端的[公共推理协调器](#inference-coordinator)统一实现，各模型复用同一套恢复流程。
+
+1. **隔离故障组。** 例如 TP4 的 Worker 2 崩溃导致整组失效，协调器立即停止向该组分配新请求和提交计算，禁止用其余三卡的部分结果续算。按[故障影响范围](#lifecycle-stop-scope)隔离受影响的通信和资源。见 [TP-04S7](../../project/TODO.md#tp-04s7)。
+2. **回收旧组并核实资源安全。** 协调器组织[中止受影响的通信](#ipc-collectives)，终止并限时回收整组 Worker。只有旧组全部回收且重建所需资源已确认可安全使用，才允许开始下一次创建。回收超时或无法确认安全时，保持隔离并上报故障，禁止复用[状态未知的资源](#resource-state-unknown)。见 [TP-04AR1](../../project/TODO.md#tp-04ar1)。
+3. **重建完整的 TP 组。** 协调器按原组的并行配置重新创建所有 Worker，启用新会话。按[应答关联规则](#ipc-reply-correlation)隔离旧会话的迟到消息。各卡按[原启动流程](#worker-local-load)独立准备本卡权重，满足依赖后初始化通信、完成权重加载和分片校验，重建缓存池及必要资源。启用 CUDA Graph 时按配置重新预热和捕获本卡图。见 [TP-04AR2](../../project/TODO.md#tp-04ar2)。
+4. **限制自动重建次数。** 若本次创建、加载或初始化失败，先清理本次已创建的进程和资源，再检查能否重试。达到上限后停止自动重建，保持故障组隔离并上报失败。重建次数上限和尝试间隔留到配置设计阶段确定，独立于[单条指令的重试策略](#ipc-timeout-retry)。见 [TP-04AR3](../../project/TODO.md#tp-04ar3)。
+5. **全组就绪后恢复接单。** 协调器确认新组所有 Worker 初始化成功、[权重分片匹配](#weight-validation)、所需通信可用且必要资源就绪后，才恢复该组的调度。任何单卡的成功应答都不能代替全组就绪确认。见 [TP-04AR4](../../project/TODO.md#tp-04ar4)。
+6. **健康独立副本持续服务。** 在故障组回收、重建或保持隔离期间，不依赖故障资源和通信组的副本继续接单和计算，无需重启或等待。见 [TP-04S10](../../project/TODO.md#tp-04s10)。
+
+<a id="fig-worker-group-recovery"></a>
+
+**图 120　故障 TP 组的有限自动重建与恢复接单**
+
+```mermaid
+flowchart TD
+    Fault["Worker 2 崩溃，所在 TP4 组失效<br/>C++ 推理协调进程仍在运行"] --> Stop["故障组停止接单和新计算<br/>中止受影响的通信"]
+    Fault -.-> Healthy["健康独立副本继续服务<br/>无需等待故障组恢复"]
+    Stop --> Cleanup["终止并限时回收该组全部 Worker<br/>清理本次占用的资源"]
+    Cleanup --> Safe{"进程已全部回收<br/>且所需资源可安全使用？"}
+    Safe -->|否| Isolate["保持隔离并上报故障"]
+    Safe -->|是| Limit{"本次故障的重建次数<br/>已达上限？"}
+    Limit -->|是| Isolate
+    Limit -->|否| Rebuild["计入一次尝试，启用新会话<br/>重新创建完整 TP 组"]
+    Rebuild -->|创建成功| Init["初始化通信，重新加载和校验权重<br/>重建缓存池，按配置预热"]
+    Rebuild -->|创建失败| Cleanup
+    Init -->|初始化或校验失败| Cleanup
+    Init -->|全组就绪| Serve["故障组恢复接单"]
+    style Healthy fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Serve fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Isolate fill:#ffe6e6,stroke:#b84a4a,color:#662222
+```
+
+**恢复范围。** 新组就绪后可以接收新任务。故障前的请求按[第 12.2 项](#requests-during-recovery)分别处理。不得因重建成功而[直接重发执行结果不明的批次](#ipc-timeout-retry)。
+
+<a id="requests-during-recovery"></a>
+
+### 12.2 故障期间的请求处理（已确认）
+
+**2026-12-26 用户确认，GPU Worker 进程组失效、C++ 推理协调进程仍在运行时，按请求的执行进度和对外输出情况决定如何处理。** 协调器隔离故障组，[请求生命周期管理模块](#request-state-authority)逐个处理受影响的请求。若恢复期间协调进程也崩溃，转按[第 12.3 项](#coordinator-recovery)处理。
+
+| 故障发生时的请求 | 首版处理方式 | 验收对象 |
+| --- | --- | --- |
+| 首次排队、尚未执行 | 留在原[等待队列](#request-queues)，保留原顺序和已等待时间。新组就绪后按原调度规则重新检查准入条件 | [TP-04AS1](../../project/TODO.md#tp-04as1) |
+| 正在 Prefill | 原始输入完整且确认尚未对外输出时，允许在新组就绪后从头重算。输入不完整、已输出或无法确认是否输出时，终止并明确报错 | [TP-04AS2](../../project/TODO.md#tp-04as2) |
+| 正在 Decode | 终止生成，向客户端明确报告中断。已返回的 Token 不重发，不把部分输出当作正常完成 | [TP-04AS3](../../project/TODO.md#tp-04as3) |
+| 已进入收尾 | 保留[原结束原因](#finish-reason-update)，继续核实和清理各卡资源。清理故障单独上报，满足[结束条件](#resource-finish-gate)后才能进入 `FINISHED` | [TP-04AS4](../../project/TODO.md#tp-04as4) |
+| 故障期间到达的新请求 | 优先路由至可用的健康副本。没有可用副本时，明确返回服务不可用 | [TP-04AS5](../../project/TODO.md#tp-04as5) |
+| 健康独立副本上的请求 | 继续调度和执行，无需等待故障组恢复 | [TP-04S10](../../project/TODO.md#tp-04s10) |
+
+**保留请求的等待期限。** 恢复期间继续按[原请求 UUID](#request-id)处理取消和超时，不重置时限。已取消或超时的请求按原规则收尾，新组就绪后不再执行。若旧组无法安全回收或自动重建最终失败，向仍在等待该组的请求明确返回失败，停止等待。通知客户端后仍须跟踪未清理的资源。见 [TP-04AS6](../../project/TODO.md#tp-04as6)、[TP-04AS7](../../project/TODO.md#tp-04as7)。
+
+<a id="fig-requests-during-recovery"></a>
+
+**图 121　TP4 故障时按请求进度处理**
+
+假设 Worker 2 崩溃。A、B 正在 Decode，C 的原始输入完整，尚未对外输出。D、E 仍在首次排队。图中仅展示这五个请求。
+
+```mermaid
+flowchart TD
+    Fault["Worker 2 崩溃，TP4 组失效<br/>协调进程仍在运行"] --> Decode["A、B 正在 Decode<br/>分别已生成 100、50 个 Token"]
+    Fault --> Prefill["C 正在 Prefill<br/>已处理 4096 个输入 Token"]
+    Fault --> Queue["D、E 尚未执行<br/>留在原等待队列"]
+    Decode --> Error["A、B 终止生成<br/>向客户端报告中断"]
+    Prefill --> Retain["保留 C 的完整原始输入<br/>丢弃失效的计算进度"]
+    Retain --> Wait["等待第 12.1 项恢复结果<br/>原取消和超时规则持续生效"]
+    Queue --> Wait
+    Wait -->|单个请求取消或超时| Stop["仅该请求按原规则收尾"]
+    Wait -->|恢复最终失败| Fail["仍在等待的请求收到错误"]
+    Wait -->|新组就绪，C 仍有效| Recompute["为 C 新建执行上下文<br/>从输入起点重新计算"]
+    Wait -->|新组就绪，D、E 仍有效| Admit["按原顺序重新评估 D、E 的准入条件"]
+    classDef ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class Recompute,Admit ready
+    classDef failed fill:#ffe6e6,stroke:#b84a4a,color:#662222
+    class Error,Fail failed
+```
+
+**重算与收尾的边界。** C 已处理的 4096 个 Token 不能作为新组的续算位置。重算须使用新会话和新的[资源代次](#resource-generation)，按实际重算量消耗预算，隔离旧会话的迟到结果。[抢占后重新排队](#request-preemption)的请求已有执行历史，不能仅凭 `WAITING` 将它当作 D、E 处理。
+
+按[第 2.6.3 项](#state-resource-consistency)，资源为 `UNKNOWN` 时必须隔离并收尾，[进入收尾的请求不能重新激活](#request-state-transitions)。实现时需明确生命周期模块如何保留同一次提交的重算资格，同时按旧代次独立核实清理进度。该衔接细节随 [TP-04AS2](../../project/TODO.md#tp-04as2) 跟踪。
+
+**后续扩展。** [运行中请求从中断位置透明恢复](../../project/TODO.md#tp-04as8)和[已接收请求跨副本迁移](../../project/TODO.md#tp-04as9)留待后续讨论。首版只对新到达的请求选择健康副本，不将故障组中的请求自动迁往其他副本。
+
+<a id="coordinator-recovery"></a>
+
+### 12.3 C++ 推理协调进程自身的故障恢复（已确认）
+
+**2026-12-26 用户确认，由现有 [Python 服务进程](#python-service)监督各副本的 C++ 推理协调进程。协调进程崩溃后，Python 服务有限次尝试重建该副本，无需新增守护进程。** 本节以 Python 服务仍在运行为前提。
+
+每个副本的[等待队列、运行集合和请求生命周期记录](#coordinator-threads)由同一个 C++ 进程维护。这个进程崩溃后，Python 服务无法仅凭客户端连接判断一个已提交请求是否仍在排队、已开始计算或已产生结果。**首版按能否确认请求尚未提交来决定是否允许调度。**
+
+| Python 服务能够确认的情况 | 首版处理方式 | 验收对象 |
+| --- | --- | --- |
+| 已接收，确定尚未向协调进程提交 | 保留请求及原时限、取消关系，优先交给健康副本。若需等待重建，取消、超时或重建最终失败时结束等待 | [TP-04AT6](../../project/TODO.md#tp-04at6) |
+| 已提交且结果不明，或发送中断、无法确认是否提交 | 向客户端明确报错，不自动重发。原 C++ 等待队列、Prefill、Decode 中尚无最终结果的请求都适用。流式输出已开始时报告中断，已发内容不重复返回 | [TP-04AT7](../../project/TODO.md#tp-04at7) |
+| 已完成对外响应 | 保留原结果，不追加错误或再次响应 | [TP-04AT8](../../project/TODO.md#tp-04at8) |
+| 故障后新到达 | 优先选择健康副本，无可用副本时返回服务不可用 | [TP-04AS5](../../project/TODO.md#tp-04as5) |
+| 其他健康独立副本上的请求 | 照常调度和生成，无需等待故障副本重启 | [TP-04S10](../../project/TODO.md#tp-04s10) |
+
+例如，[图 121](#fig-requests-during-recovery) 中的 C、D、E 都已提交给协调进程。仅 Worker 2 崩溃时，存活的协调进程可以保留 D、E 并安排 C 重算。若协调进程也崩溃，原队列和执行进度随之丢失，三个请求都要报告中断。Python 服务不能根据“尚未收到 Token”推断请求尚未提交。
+
+<a id="fig-coordinator-recovery"></a>
+
+**图 122　协调进程崩溃后由 Python 服务重建故障副本**
+
+```mermaid
+flowchart TD
+    Fault["副本 A 的 C++ 协调进程崩溃"] --> Detect["Python 服务检测故障<br/>停止向 A 提交请求"]
+    Fault --> Exit["旧 GPU Worker 检测到父进程消失<br/>自行退出"]
+    Detect --> Requests["按提交情况处理客户端请求<br/>不重发结果不明的请求"]
+    Detect -.-> Healthy["健康独立副本 B 继续服务"]
+    Detect --> Cleanup["Python 服务限时回收 A 的旧进程组<br/>包括残留的 GPU Worker"]
+    Exit -.-> Cleanup
+    Cleanup --> Safe{"旧组已全部回收<br/>且所需资源可安全使用？"}
+    Safe -->|否| Isolate["保持 A 隔离并上报故障"]
+    Safe -->|是| Limit{"已达自动重启上限？"}
+    Limit -->|是| Isolate
+    Limit -->|否| Start["计入一次尝试，创建新会话<br/>启动新的 C++ 协调进程"]
+    Start -->|启动成功| Workers["新协调进程创建全组 Worker<br/>加载权重、初始化通信和缓存、按配置预热"]
+    Start -->|启动失败| Cleanup
+    Workers -->|初始化或校验失败| Cleanup
+    Workers -->|新副本就绪并通过校验| Serve["Python 服务恢复向 A 提交请求"]
+    classDef ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class Healthy,Serve ready
+    style Isolate fill:#ffe6e6,stroke:#b84a4a,color:#662222
+```
+
+**恢复流程与职责**
+
+1. **发现故障并隔离副本。** Python 服务监测协调进程退出和会话连接异常，先停止向失联副本提交请求。连接中断时仍须核实旧进程是否存活。正常停服不触发自动重启。见 [TP-04AT1](../../project/TODO.md#tp-04at1)。
+2. **回收整个旧进程组。** Worker 按[父进程监控规则](#gpu-worker-lifecycle)自行退出。Python 服务负责限时清理残留进程并核实回收结果。旧组未全部退出或资源安全性不明时，保持隔离并上报，禁止启动替代副本。见 [TP-04AT2](../../project/TODO.md#tp-04at2)。
+3. **按原配置重建副本。** Python 服务创建新会话并启动新的 C++ 协调进程。新协调进程负责创建全部 Worker，重新建立调度及请求管理所需的状态。旧连接的迟到消息不能影响新会话。见 [TP-04AT3](../../project/TODO.md#tp-04at3)。
+4. **就绪后恢复接单。** 新协调进程按[原启动流程](#worker-local-load)校验权重分片、通信、缓存及必要的预热结果，确认全组就绪。Python 服务核对新会话的就绪应答后，才恢复该副本的路由。见 [TP-04AT4](../../project/TODO.md#tp-04at4)。
+5. **限制自动重启次数。** 每次失败都先回收本次创建的进程及资源，再判断能否继续。达到上限后停止重启、隔离该副本并上报。具体次数和间隔留待配置设计。见 [TP-04AT5](../../project/TODO.md#tp-04at5)。
+
+Python 服务只负责进程监督、路由和客户端响应，重建后的请求状态仍由 [C++ 请求生命周期管理模块](#request-state-authority)维护。向客户端报告中断不能作为旧 GPU 资源已归还的依据。
+
+**后续扩展。** [请求状态持久化](../../project/TODO.md#tp-04at9)、[协调进程热备](../../project/TODO.md#tp-04at10)和[请求透明恢复](../../project/TODO.md#tp-04as8)留待后续讨论。
+
+<a id="default-backend"></a>
+
+### 12.4 默认入口切换到进程后端（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 全项目最终默认使用进程后端。按模型、设备和功能的适配及验证结果分批切换，单卡和多卡沿用同一套进程架构。** 实施和验收进度见 [TP-04J](../../project/TODO.md#tp-04j)。
+
+**切换后的使用方式。** 以 Qwen3.5-4B 的 TP4 HTTP 服务为例。该组合完成验证并切换默认值后，在配置文件也未指定后端的情况下，执行 `weaveinfer serve /models/Qwen3.5-4B --tp 4` 即可使用进程后端，无需附加 `--tp-backend process`。这是目标行为，当前命令行参数的[默认值仍为 thread，见 util.py:522](../../tools/weaveinfer/util.py#L522)。
+
+| 场景 | 处理规则 | 验收对象 |
+| --- | --- | --- |
+| 分批切换 | 依据[依赖清单](../../project/TODO.md#tp-04a)逐入口核对模型、格式、设备、平台和功能。仅切换已完成适配并通过验证的组合，其他组合暂时沿用原有选择规则 | [TP-04J1](../../project/TODO.md#tp-04j1) |
+| 单卡默认启动 | TP1 保留 C++ 推理协调进程和一个 GPU Worker | [TP-04J2](../../project/TODO.md#tp-04j2) |
+| 多卡默认启动 | 普通 TP 副本沿用[一卡一进程](#one-worker-per-gpu)，TP4 由一个 C++ 协调进程管理四个 GPU Worker | [TP-04J3](../../project/TODO.md#tp-04j3) |
+| 进程路径不受支持或执行失败 | 显式选择进程时，不支持的组合直接说明原因。默认或显式选中进程后，启动和运行异常按进程故障规则处理并上报，禁止自动改用线程后端 | [TP-04J4](../../project/TODO.md#tp-04j4) |
+| 迁移期间的对照验证 | 保留旧线程后端用于独立对照。需要回滚时可部署保留的旧版本，运行中的推理服务不得自行切换后端 | [TP-04J5](../../project/TODO.md#tp-04j5) |
+
+<a id="fig-default-backend"></a>
+
+**图 123　分批切换期间，启动时如何选择默认后端**
+
+```mermaid
+flowchart TD
+    Entry["启动推理服务或创建模型<br/>调用参数和配置均未指定后端"] --> Switched{"该入口的模型、设备和功能组合<br/>已通过验证并完成默认切换？"}
+    Switched -->|尚未切换| Previous["沿用该组合原有的选择规则<br/>继续适配和验证"]
+    Switched -->|已切换| Process["默认选择进程后端"]
+    Process --> Single["TP1<br/>协调进程与一个 GPU Worker"]
+    Process --> Multi["普通多卡 TP<br/>协调进程与每卡一个 GPU Worker"]
+    Single --> Execute["按进程架构启动并执行推理"]
+    Multi --> Execute
+    Execute -->|成功| Result["返回推理结果"]
+    Execute -->|发生故障| Fault["按故障范围上报和处理<br/>禁止自动改用线程后端"]
+    style Process fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Previous fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Fault fill:#ffe6e6,stroke:#b84a4a,color:#662222
+```
+
+**切换完成的判断。** 逐项核对 CLI、HTTP、WebUI、Python 和 C/C++ 等保留入口在未指定后端时的实际执行进程与生成结果。单个入口或单卡验证通过只覆盖对应组合。全部保留能力迁移并验证通过、各入口完成默认切换后，再按[第 12.5 项](#backend-retirement)统一移除旧线程后端。
+
+<a id="backend-retirement"></a>
+
+### 12.5 移除旧线程推理后端（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 最终只维护一套进程推理架构。** 在[第 12.4 项](#default-backend)迁移期间保留旧线程后端作对照。只有全部保留的模型和功能完成迁移并通过验证、各入口完成默认切换后，才允许删除旧实现。整体验收见 [TP-04](../../project/TODO.md#tp-04)。
+
+**删除前先核对范围并保留回滚版本。** 逐项检查[依赖清单](../../project/TODO.md#tp-04a)和[默认切换记录](../../project/TODO.md#tp-04j)。未明确放弃的能力仍在迁移范围内。删除前保留可回滚的 Git 版本，记录对应提交及适用的构建和部署配置。需要回滚时重新部署该版本，禁止在运行中自动改用线程后端。见 [TP-04AU1](../../project/TODO.md#tp-04au1)。
+
+| 对象 | 移除后的要求 | 验收对象 |
+| --- | --- | --- |
+| 旧请求调度器和线程级 TP 实现 | 删除旧后端专属实现及调用路径，保留进程后端的公共调度框架 | [TP-04AU2](../../project/TODO.md#tp-04au2) |
+| 后端选择参数和配置 | 取消 `--tp-backend` 和 `--tp_backend` 两种写法，见 [util.py:522](../../tools/weaveinfer/util.py#L522)。同步清理配置中的选择项，见 [util.py:644](../../tools/weaveinfer/util.py#L644)。显式要求旧线程后端时明确报错，不能静默忽略 | [TP-04AU3](../../project/TODO.md#tp-04au3) |
+| 构建与打包 | 移除旧线程后端专属的源文件引用、构建选项和打包项 | [TP-04AU4](../../project/TODO.md#tp-04au4) |
+| 共用算子、基础组件及必要线程 | 保留公共 CUDA 算子和通用数据结构。C++ 协调进程内的[服务通信、调度与控制、GPU Worker 通信三个工作线程](#coordinator-threads)继续按原职责运行 | [TP-04AU5](../../project/TODO.md#tp-04au5) |
+
+<a id="fig-backend-retirement"></a>
+
+**图 124　旧线程推理后端的移除条件与验收流程**
+
+```mermaid
+flowchart TD
+    Inventory["清点模型、功能、平台和入口<br/>核对每项进程替代路径"] --> Ready{"全部保留能力已迁移并验证通过<br/>且默认入口已完成切换？"}
+    Ready -->|否| Keep["保留旧线程后端作对照<br/>继续完成缺失的迁移与验证"]
+    Keep --> Ready
+    Ready -->|是| Save["保留可回滚的 Git 版本"]
+    Save --> Remove["删除旧后端专属代码、配置和构建项<br/>保留公共组件及进程内部必要线程"]
+    Remove --> Build["从干净构建目录重新构建<br/>生成并安装发行包"]
+    Build --> Verify["逐入口验证执行路径、旧配置报错和实际输出<br/>运行全项目回归"]
+    Verify --> Pass{"各项验收均通过？"}
+    Pass -->|否| Fix["保留失败证据并修复<br/>必要时部署已保留的旧版本"]
+    Fix --> Build
+    Pass -->|是| Done["完成旧后端移除验收<br/>全项目只维护进程推理架构"]
+    style Keep fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Fix fill:#ffe6e6,stroke:#b84a4a,color:#662222
+    style Done fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+**删除后分别验收。** 从[干净构建](../../project/TODO.md#tp-04au6)生成[发行包并安装](../../project/TODO.md#tp-04au7)，通过[各正式入口](../../project/TODO.md#tp-04au8)验证实际执行路径和输出，确认运行时不依赖旧版产物。全项目回归覆盖[保留能力清单](#backend-inventory)，包括 [Qwen3.5](../../project/TODO.md#tp-04au9)、[Qwen3](../../project/TODO.md#tp-04au10)、[Qwen2 MoE](../../project/TODO.md#tp-04au11)、[普通 DP](../../project/TODO.md#tp-04au12)、[Attention DP/EP](../../project/TODO.md#tp-04au13) 和 [PD](../../project/TODO.md#tp-04au14)。各项保留独立证据。
 
 <a id="model-integration"></a>
 
@@ -5570,9 +5804,9 @@ flowchart TD
 - **生命周期**。验证连续请求、预填充或解码取消、异常退出、重新加载。核对进程身份、活动请求、引用计数、状态槽和卸载后资源。常驻权重和空闲页池与活动请求占用分开统计。断开工作进程时确认整组退出且无残留。
 - **扩展 Qwen3.5**。TP2 先分别核对全注意力头和线性注意力头分片，保证所有 rank 的集合通信次序一致，再测生成。后续按独立范围验证前缀快照、分层回载、MTP、CUDA Graph、并发、MoE、多模态、量化和性能。每次扩展保留相同配置的对照，性能单独报告。
 
-<a id="backend-retirement"></a>
+<a id="backend-inventory"></a>
 
 ## 后续目标与全项目切换
 
 - **全项目清点**。从[模型工厂 model.cpp:724](../../src/model.cpp#L724)、[Python 直连入口 llm.py:1196](../../tools/weaveinfer/llm.py#L1196)、[原生库 CMakeLists.txt:985](../../CMakeLists.txt#L985)向外查 CLI、HTTP、WebUI、工具调用、C/C++ 接口和发行包。逐项记录模型、格式、设备、平台、使用入口、进程替代路径与验证证据。CPU、CPU/GPU 混合、其他加速器和平台需要单独设计进程支持，未确认放弃的能力保留在迁移清单中。
-- **分批切换与删除**。先对验证过的组合切换默认入口，保留旧版本用于回滚，运行时失败须明确上报。保留能力都完成迁移或经用户明确取舍后，统一切换，拒绝旧线程配置，删除旧调度、线程 TP 专用代码和专属构建项。最后从干净构建安装发布包，逐入口验证无旧路径依赖，并复测既有 Qwen3、Qwen2 MoE、DP/EP 和 PD。
+- **按清单实施**。将清点结果记入 [TP-04A](../../project/TODO.md#tp-04a)，逐项用于[分批切换默认后端](#default-backend)和[最终移除旧线程后端](#backend-retirement)的验收。

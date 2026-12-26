@@ -8,6 +8,14 @@
 
 **[公共框架统一复用，模型按架构版本和类型独立实现](#model-version-isolation)。** 同一版本的稠密模型和 MoE 模型各自维护专用适配器和执行器。
 
+**第 10 项 [Qwen3.5 混合注意力与缓存管理](#hybrid-attention)的设计讨论已完成，10.1～10.5 均已确认。**
+
+- **10.1 [混合注意力层执行流程](#hybrid-attention-execution)。** 加载时生成逐层执行计划，Prefill 和 Decode 沿用相同层序。
+- **10.2 [三类缓存的显存布局](#hybrid-cache-layout)。** KV 按页管理，卷积历史和递归状态分别使用本卡窗口和矩阵。
+- **10.3 [缓存更新与执行进度](#hybrid-cache-progress)。** 按三类状态共同覆盖的有效前缀确认计算进度。
+- **10.4 [多请求并发与状态隔离](#hybrid-request-isolation)。** 每轮按请求 UUID 和资源代次映射本卡上下文，批次换序不改变状态归属。
+- **10.5 [多卡缓存与状态管理](#hybrid-multi-gpu)。** 各卡独立管理本卡分片，协调器核对进度并确定最大共同恢复位置，生命周期管理模块异步跟踪各卡回收结果。
+
 **第 9 项 Qwen3.5 权重加载与多卡切分的设计讨论已完成，9.1～9.10 均已确认。**
 
 - **9.1 [输入 Embedding](#embedding-layout)。** 普通 TP 采用方案 B，按词表行切分。
@@ -73,7 +81,7 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 103 张图</summary>
+<summary>按主题查阅全部 108 张图</summary>
 
 **进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion) · [101. 公共框架与各版本稠密、MoE 模型的实现边界](#fig-model-isolation)
 
@@ -104,6 +112,8 @@ flowchart TD
 **异步调度**　[76. CPU 提前提交一轮，Worker 满足依赖后执行](#fig-scheduling-overlap) · [77. 批次重排后按请求映射组装 Decode 输入](#fig-decode-mapping) · [78. 提前提交后 A 的续算失效，B 继续执行](#fig-sampling-invalidated)
 
 **权重加载与切分**　[93. 从模型配置到本卡权重加载计划](#fig-model-config-parsing) · [99. 各 GPU Worker 按本卡计划独立加载权重](#fig-weight-loading) · [100. Qwen3.5 多卡权重校验与失败清理](#fig-weight-validation) · [92. 普通 TP4 的输入 Embedding 查表](#fig-embedding-layout) · [94. TP2 全注意力头分工与输出合并](#fig-full-attention-layout) · [95. TP2 线性注意力按 K 头分组与输出合并](#fig-linear-attention-layout) · [96. TP2 稠密 MLP 按中间通道切分与输出合并](#fig-mlp-layout) · [97. TP2 两张卡独立执行 MLP 前的归一化](#fig-normalization-layout) · [79. 普通 TP4 按词表切分 LM Head](#fig-vocab-layout) · [98. TP2 输入与输出共用本卡词表分片](#fig-tied-vocab) · [102. 普通 DP2 × TP2 的副本内切分](#fig-dp-weights) · [103. Attention DP4/EP4 的专家分配与结果回传](#fig-ep-weights)
+
+**混合注意力**　[104. 加载时生成逐层执行计划，推理时按层执行](#fig-hybrid-attention-execution) · [105. 按请求和层号定位本卡活动缓存](#fig-hybrid-cache-layout) · [106. 第二个 Prefill 分块何时计入有效进度](#fig-hybrid-cache-progress) · [107. 批次换序与请求替换时的状态归属](#fig-hybrid-request-isolation) · [108. TP2 从离散快照中选择共同恢复位置](#fig-hybrid-common-position)
 
 **多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
 
@@ -1010,7 +1020,7 @@ Qwen3.5 线程后端已能在一次调度内分块处理长输入，见[公共�
 | 默认行为 | 长输入超过单轮上限时自动分块，无需用户额外开启。能一次完成的短输入可直接计算 | [TP-04L2a](../../project/TODO.md#tp-04l2a) |
 | 分块大小 | 复用现有 [`--chunked_prefill_size`（util.py:506）](../../tools/weaveinfer/util.py#L506)。该参数指定单块上限，实际长度按[动态分块规则](#dynamic-prefill)确定 | [TP-04L2b](../../project/TODO.md#tp-04l2b) |
 | 块间调度 | 一个分块完成后，调度器可以继续安排该请求，也可以先安排其他请求的 Decode。具体顺序由调度策略决定 | [TP-04L2](../../project/TODO.md#tp-04l2) |
-| 跨轮续算 | 未被正式抢占的请求保留已完成的进度和 `PREFILL` 阶段。各 GPU Worker 从与该进度对应的 KV Cache、卷积历史和递归状态继续计算 | [TP-04L2c](../../project/TODO.md#tp-04l2c) |
+| 跨轮续算 | 未被正式抢占的请求保留[已确认的计算进度](#hybrid-cache-progress)和 `PREFILL` 阶段。各 GPU Worker 从与该进度对应的 KV Cache、卷积历史和递归状态继续计算 | [TP-04L2c](../../project/TODO.md#tp-04l2c) |
 
 [最小合法分块的确定方式](#dynamic-prefill)和多卡续算进度的记录方式仍待细化。块间调度允许不同轮次执行不同阶段。[第 5.3.7 项方案 B](#mixed-batch)也允许一个请求的 Prefill 分块与其他请求的 Decode 同批执行。
 
@@ -2454,7 +2464,7 @@ sequenceDiagram
 2. **公共资源由对应的公共管理器分配。** 例如，公共缓存管理器分配 KV 页，执行器按[资源所有权约定](#resource-ownership)取得使用权。
 3. **执行器可以直接申请本卡显存，优先复用现有专用资源池。** 请求需要卷积历史或递归状态时，优先从本卡对应的状态池取得可用槽位。
 4. **各卡独立分配并判断本卡执行条件。** 本卡资源就绪后即可推进满足依赖的计算，不增加分配完成后的全组同步屏障。跨卡数据依赖、集合通信和故障协调遵循[最小必要同步原则](#minimal-sync)。
-5. **公共框架只需了解资源需求、可用容量和分配结果。** 模型执行器负责解释具体状态的形状和存储布局，调度器和协调器无需解析这些细节。
+5. **公共框架只需了解资源需求、可用容量和分配结果。** 模型执行器负责解释具体状态的形状和存储布局，调度器和协调器无需解析这些细节。Qwen3.5 的[三类缓存布局](#hybrid-cache-layout)见第 10.2 项。
 6. **分配失败时，执行器负责安全回滚并报告结果。** 执行器及时报告失败，只撤销本次新增的分配，按[幂等回收规则](#release-idempotency)确认设备访问已结束后再归还，并反馈回滚结果。无法核实时按 [`UNKNOWN` 规则](#resource-state-unknown)隔离，协调器按[故障影响范围](#lifecycle-stop-scope)组织处理。
 
 | 资源 | 本卡分配责任主体 | 分配方式 |
@@ -2722,7 +2732,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 | 本卡模型执行器（C++） | 按层类型核对权重名称、形状和精度，结合 TP 规模和本卡 Rank 生成加载计划，确定本卡需要读取的张量及范围 |
 | 公共推理协调器（C++） | 下发公共加载信息，核对各卡返回的能力、分片范围和就绪状态，按[既有规则](#worker-local-load)决定何时接单 |
 
-**解析结果如何使用。** 同一模型可以包含全注意力层和线性注意力层。执行器根据每层的类型选择对应的权重清单，防止把线性注意力层按全注意力层加载。配置与实际权重不匹配时，Worker 报告加载错误，该组不得接单。Python 服务沿用相同的文本词表和 EOS 规则校验请求。实际权重加载由 [TP-04C](../../project/TODO.md#tp-04c) 单独验收。
+**解析结果如何使用。** 同一模型可以包含全注意力层和线性注意力层。解析出的层类型和顺序也用于生成[第 10.1 项的逐层执行计划](#hybrid-attention-execution)。执行器根据每层的类型选择对应的权重清单，防止把线性注意力层按全注意力层加载。配置与实际权重不匹配时，Worker 报告加载错误，该组不得接单。Python 服务沿用相同的文本词表和 EOS 规则校验请求。实际权重加载由 [TP-04C](../../project/TODO.md#tp-04c) 单独验收。
 
 <a id="full-attention-layout"></a>
 
@@ -2942,13 +2952,204 @@ flowchart TD
 
 箭头仅表示该 Token 的数据依赖。请求 A 及其缓存始终保留在 GPU 0。采用集合通信时，组内各卡仍按[约定顺序](#ipc-collectives)参与必要的通信，遵守[最小必要同步原则](#minimal-sync)。
 
+<a id="hybrid-attention"></a>
+
+## 第 10 项　Qwen3.5 混合注意力与缓存管理
+
+<a id="hybrid-attention-execution"></a>
+
+### 10.1 混合注意力层执行流程（已确认）
+
+**2026-12-26 用户确认，Qwen3.5 进程后端在模型加载时生成完整的逐层执行计划，后续各轮推理直接复用。** 逐层执行计划决定模型各层按什么顺序、用哪种注意力计算。协调器下发的[本轮批次计划](#executor-batch-io)决定本轮处理哪些请求、哪些 Token 及哪些位置需要采样。见[图 104](#fig-hybrid-attention-execution)。
+
+1. **加载时确定每层类型。** 模型适配器按[第 9.2 项](#model-config-parsing)解析配置，执行器按[第 9.9 项](#weight-validation)逐层校验对应权重。配置与权重不匹配时报告加载失败。
+2. **每个模型实例生成一次逐层执行计划。** 各 GPU Worker 内的 C++ 模型执行器按层记录注意力类型及对应的本卡权重。后续请求和批次复用该计划，无需在每轮前向时查找权重名称来判断层类型。见 [TP-04D1](../../project/TODO.md#tp-04d1)。
+3. **严格按配置顺序执行。** 本层输出交给下一层。执行器不硬编码全注意力层出现的间隔，也不按注意力类型重排模型层。
+4. **Prefill 和 Decode 沿用相同层序。** 每个 Prefill 分块和每个 Decode 步都按同一计划执行。两阶段可分别选用适合输入形状的优化算子。见 [TP-04D2](../../project/TODO.md#tp-04d2)。
+5. **各卡自行推进。** Worker 收到批次计划后，由本卡执行器安排层内算子和层间依赖。各卡直接完成必要的集合通信，协调器不逐层发令或增加层间屏障。沿用[协调器与 Worker 的职责划分](#coordinator-execution-scope)。
+6. **稠密模型和 MoE 模型独立实现。** 两套执行器分别优先移植适用的 Qwen3.5 线程后端计算逻辑，复用通用 GPU 算子，各自维护层计划和前向流程。见[模型实现边界](#model-version-isolation)。
+
+<a id="fig-hybrid-attention-execution"></a>
+
+**图 104　加载时生成逐层执行计划，推理时按层执行**
+
+```mermaid
+flowchart TD
+    Config["加载模型<br/>解析各层类型并校验权重"] -->|校验通过| Plan["本卡模型执行器保存逐层执行计划"]
+    Batch["协调器下发本轮批次计划"] --> Input["Worker 准备本轮输入"]
+    Input --> Embed["模型执行器执行 Embedding"]
+    Embed --> Layer["按层序读取当前层的注意力类型"]
+    Plan -->|跨批次复用| Layer
+    Layer -->|全注意力层| Full["全注意力计算<br/>追加本层 KV"]
+    Layer -->|线性注意力层| Linear["线性注意力计算<br/>更新本层卷积历史和递归状态"]
+    Full --> Rest["完成本层剩余计算"]
+    Linear --> Rest
+    Rest -->|还有下一层| Layer
+    Rest -->|已完成最后一层| Output["按批次要求反馈进度<br/>仅为需要采样的位置提供词表分数"]
+    style Plan fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Full fill:#dbeafe,stroke:#366dbe,color:#163a67
+    style Linear fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+例如，若配置的前四层依次为线性、线性、线性、全注意力，处理首个 Prefill 分块、后续分块和单步 Decode 时都依次执行这四层，再继续后面的层。图中省略了归一化、残差连接、前馈网络和输出投影等细节。
+
+**移植参考。** 现有线程后端在[逐层循环 qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)中[查找权重名称 qwen3_5.cpp:9614](../../src/models/qwen3_5.cpp#L9614-L9615)，分别进入[全注意力计算 qwen3_5.cpp:9621](../../src/models/qwen3_5.cpp#L9621)和[线性注意力计算 qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678)。进程后端将层类型的判定提前到加载阶段。
+
+<a id="hybrid-cache-layout"></a>
+
+### 10.2 三类缓存的显存布局（已确认）
+
+**2026-12-26 用户确认，Qwen3.5 进程后端优先沿用现有存储布局和缓存管理机制。** 本节描述单个请求在本卡计算时使用的活动缓存。前缀复用沿用[完整 KV 页只读共享、线性状态复制快照](#model-cache-storage)的规则。
+
+| 层类型 | 活动缓存 | 本卡存储布局 | 验证项 |
+| --- | --- | --- | --- |
+| 全注意力 | KV Cache | 沿用现有进程后端的分页布局。公共缓存管理器分配各层的 K、V 页，按本轮要追加的 Token 数和[尾页可写余量](#kv-page-demand)增配页面 | [TP-04D3](../../project/TODO.md#tp-04d3) |
+| 线性注意力 | 卷积历史 | 优先沿用 Qwen3.5 线程后端的布局。每层在本卡卷积历史池中保留该请求最近一段卷积输入，按固定窗口滚动更新 | [TP-04D4](../../project/TODO.md#tp-04d4) |
+| 线性注意力 | 递归状态 | 优先采用现有 CUDA 算子可直接读写的矩阵布局。执行器记录实际维度顺序，只有算子要求与当前布局不兼容时才转换，避免重复转置 | [TP-04D5](../../project/TODO.md#tp-04d5) |
+
+- **每个请求独立维护索引。** Worker 核对请求 UUID 和[资源代次](#resource-generation)，取得本卡请求上下文。执行器按[逐层执行计划](#hybrid-attention-execution)中的层号和类型，查找该请求的 KV 页映射，或分别查找卷积历史和递归状态的槽位索引。批次换序不改变缓存归属。见[图 105](#fig-hybrid-cache-layout)和 [TP-04D6](../../project/TODO.md#tp-04d6)。
+- **模型执行器管理具体布局。** 本卡执行器根据模型配置、本卡分片和算子要求确定张量形状、维度顺序和数据类型。公共调度器只需掌握资源需求、可用容量和分配结果，无需解析模型内部张量。沿用[资源分配职责](#model-resource-allocation)。
+
+<a id="fig-hybrid-cache-layout"></a>
+
+**图 105　按请求和层号定位本卡活动缓存**
+
+```mermaid
+flowchart TD
+    Key["请求 UUID 与资源代次"] --> Context["本卡请求上下文"]
+    Context --> Lookup["执行器查找该请求在当前层的缓存"]
+    Plan["逐层执行计划<br/>当前层号与注意力类型"] --> Lookup
+    Lookup -->|全注意力| Pages["该层的 KV 页映射"]
+    Pages --> KV["本卡 K、V 页池中的对应页"]
+    Lookup -->|线性注意力| Conv["该层的卷积历史槽位索引"]
+    Lookup -->|线性注意力| Rec["该层的递归状态槽位索引"]
+    Conv --> Window["卷积历史池中的可写窗口"]
+    Rec --> Matrix["递归状态池中的可写矩阵"]
+    style KV fill:#dbeafe,stroke:#366dbe,color:#163a67
+    style Window fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Matrix fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+例如，每页容纳 128 个 Token 时，已处理 4096 个 Token 的请求在每个全注意力层的 K、V 页池中各映射 32 页。各线性注意力层仍只需各自的固定大小卷积窗口和递归矩阵，活动状态的大小不随序列长度增长。另存的前缀快照单独占用空间。
+
+**移植参考。** 现有进程端的[分页布局 qwen3_paged_cache.cuh:34](../../src/distributed/qwen3_paged_cache.cuh#L34-L43)按页、页内 Token、本卡 KV 头、头维度排列。Qwen3.5 线程后端的[卷积窗口更新 qwen3_5.cpp:10133](../../src/models/qwen3_5.cpp#L10133-L10147)和[递归矩阵布局转换 qwen3_5.cpp:6203](../../src/models/qwen3_5.cpp#L6203-L6221)供进程端适配时核对。
+
+<a id="hybrid-cache-progress"></a>
+
+### 10.3 缓存更新与执行进度（已确认）
+
+**2026-12-26 用户确认，Qwen3.5 进程后端按请求记录三类缓存共同覆盖的有效前缀长度。** 例如，已确认 2048 个 Token 表示位置 `[0, 2048)` 已计算完成，下一段从位置 2048 开始。卷积历史和递归状态对应这个前缀，存储大小仍由[各层布局](#hybrid-cache-layout)决定。
+
+1. **逐请求记录进度。** 每个 Worker 维护本卡各请求的计算状态，按请求 UUID 和[资源代次](#resource-generation)匹配完成结果。协调器汇总相关执行结果，由[请求生命周期管理模块](#request-state-authority)统一更新公共请求进度。
+2. **按层更新三类缓存。** 执行器按[逐层计划](#hybrid-attention-execution)执行。全注意力层追加本段 K、V，线性注意力层在已有状态上滚动更新卷积窗口并递推状态矩阵。分块之间保留这三类状态。
+3. **按实际完成的输入位置计数。** 普通 Prefill、分块 Prefill 和普通 Decode 使用同一规则。从已确认的位置开始，连续完成多少个有效输入位置，进度就增加多少。跳过一轮时保持原进度。已恢复的有效前缀只作为续算起点，重复反馈不重复计数。见 [TP-04L2c](../../project/TODO.md#tp-04l2c)。
+4. **三类缓存均有效后才确认进度。** 本段所需的模型层计算成功，且各层 KV、卷积历史和递归状态都对应同一段末位置时，才确认该段完成。仅分配了页、提交了任务或写完部分层时，已确认进度保持不变。见[图 106](#fig-hybrid-cache-progress)和 [TP-04D7](../../project/TODO.md#tp-04d7)。
+5. **分开记录计划范围、有效计算进度和已生成 Token 数。** 调度计划记录预期处理范围，[前向完成结果](#executor-batch-example)确认有效计算进度，有效采样结果确认生成进度。新采样的 Token 在后续作为输入完成前向计算时才计入缓存进度。见 [TP-04D8](../../project/TODO.md#tp-04d8)。
+6. **失败时隔离受损状态。** 计算失败或状态不一致时，不确认受影响的范围，禁止用受损状态续算或发布前缀快照。按[故障影响范围](#lifecycle-stop-scope)处理，若允许恢复，沿用[安全清理、恢复或重算规则](#model-cache-restore)。见 [TP-04D9](../../project/TODO.md#tp-04d9)。
+
+**多卡执行。** 各 Worker 独立更新本卡缓存并[异步反馈](#ipc-batch-reply)。同一请求的同一段只计一次。确认公共进度时，协调器核对该段所需的执行结果。GPU 端可按[已满足的执行依赖](#scheduling-overlap)继续计算，无需等待 CPU 回传进度，也不额外增加逐层或逐轮全组屏障。
+
+<a id="fig-hybrid-cache-progress"></a>
+
+**图 106　第二个 Prefill 分块何时计入有效进度**
+
+```mermaid
+flowchart TD
+    Start["请求 A 已确认 2048 个 Token"] --> Plan["提交第二块 2048 个 Token<br/>已确认进度仍为 2048"]
+    Plan --> Run["按层序执行本块前向计算<br/>追加 KV、滚动更新卷积历史、更新递归状态"]
+    Run --> Check{"前向成功且三类状态<br/>均对应前 4096 个 Token？"}
+    Check -->|是| Valid["确认本块完成<br/>有效计算进度增至 4096"]
+    Check -->|失败或状态不一致| Invalid["不确认本块，隔离受损状态<br/>按故障范围处理"]
+    style Valid fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Invalid fill:#ffe0df,stroke:#be4646,color:#642323
+```
+
+例如，第二块失败时，KV 和卷积历史可能已更新到 4096，递归状态仍停留在 2048。此时保留上一条 2048 的完成记录，但可写缓存可能已被覆盖。若要续算，必须先取得三类状态都有效的共同起点。
+
+**从分块 Prefill 到 Decode。** 假设请求 A 输入 8192 个 Token，每块 2048 个 Token，无前缀命中，使用普通自回归生成。下表按前向与采样分别列出结果。
+
+| 已完成的操作 | 有效计算进度（Token） | 已生成 Token 数 |
+| --- | ---: | ---: |
+| 第 1 块 Prefill | 2048 | 0 |
+| 第 2 块 Prefill | 4096 | 0 |
+| 第 3 块 Prefill | 6144 | 0 |
+| 第 4 块 Prefill，尚未采样 | 8192 | 0 |
+| 首次采样，得到第 1 个输出 Token | 8192 | 1 |
+| 第 1 次 Decode，输入第 1 个输出 Token | 8193 | 1 |
+| 第 2 次采样，得到第 2 个输出 Token | 8193 | 2 |
+
+<a id="hybrid-request-isolation"></a>
+
+### 10.4 多请求并发与状态隔离（已确认）
+
+**2026-12-26 用户确认，Qwen3.5 进程后端按请求维护跨轮状态，批次位置只在本轮有效。** 沿用公共请求生命周期和缓存管理机制，无需另建状态隔离框架。
+
+1. **每个 GPU Worker 支持多请求并发。** 在调度器准入和本卡资源允许的范围内，同一 Worker 可同时保留多个请求上下文，执行包含不同请求的 Prefill、Decode 或混合批次。
+2. **同一模型实例的请求可共享权重和执行器。** 各请求共用本卡已加载的模型权重及[对应的执行器](#executor-selection)。临时计算空间沿用[工作区并发复用规则](#model-workspace)。
+3. **每个请求独立维护缓存和进度。** Worker 为每个请求分别记录[各层 KV 页映射、卷积历史和递归状态](#hybrid-cache-layout)，按该请求[实际完成的范围](#hybrid-cache-progress)推进计算进度。
+4. **每轮建立批次位置与请求上下文的映射。** Worker 按请求 UUID 和[资源代次](#resource-generation)定位本卡上下文。异步结果按提交时的批次映射核对归属，防止用新一轮的位置解释上一轮的结果。
+5. **共享前缀只读，后续写入相互独立。** 命中[同一前缀](#model-cache-storage)时，多个请求可只读引用相同的完整 KV 页。各请求向自己的可写页追加 KV，并将卷积历史和递归状态从快照复制到各自的可写空间后再更新。
+6. **结束、取消或请求级故障只清理相关请求。** 停止该请求的后续计算，确认设备访问结束后归还其独占资源、解除其共享引用。其他有效请求满足执行条件即可继续。若故障涉及共享资源或通信组，按[实际影响范围](#lifecycle-stop-scope)处理。见 [TP-04E2](../../project/TODO.md#tp-04e2)。
+7. **批次换序、缩小或扩大时保持状态归属。** 留在批次中的请求按各自进度续算，新加入的请求按自身输入初始化或恢复。复用批次位置不代表原请求的物理槽位已可复用。见[图 107](#fig-hybrid-request-isolation)和 [TP-04E1](../../project/TODO.md#tp-04e1)。
+
+<a id="fig-hybrid-request-isolation"></a>
+
+**图 107　批次换序与请求替换时的状态归属**
+
+```mermaid
+flowchart TD
+    Round1["第 1 轮<br/>位置 0 为 A，位置 1 为 B，位置 2 为 C"]
+    Round1 -->|批次换序| Round2["第 2 轮<br/>位置 0 为 B，位置 1 为 C，位置 2 为 A"]
+    Round2 -->|A 结束，D 加入| Round3["第 3 轮<br/>位置 0 为 B，位置 1 为 D，位置 2 为 C"]
+    Round3 -->|位置 0| B["B 的原有上下文<br/>从 B 的进度续算"]
+    Round3 -->|位置 1| D["D 的独立上下文<br/>按 D 的输入初始化或恢复"]
+    Round3 -->|位置 2| C["C 的原有上下文<br/>从 C 的进度续算"]
+    style B fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style D fill:#fff1d6,stroke:#a96818,color:#603b09
+    style C fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+三轮中，位置 1 依次对应 B、C、D。即使第 2 轮位置 1 的结果在第 3 轮组批后才返回，Worker 和协调器仍按第 2 轮的映射核对 C 的身份与资源代次。该结果不能写入 D 的上下文。
+
+<a id="hybrid-multi-gpu"></a>
+
+### 10.5 多卡缓存与状态管理（已确认）
+
+**2026-12-26 用户确认，Qwen3.5 进程后端的各 GPU Worker 独立管理本卡状态，同一请求的各参与卡从同一有效前缀续算。** 以下规则适用于同一副本内的 TP 组。普通 DP 各副本独立管理缓存，Attention DP/EP 在 TP=1 时请求和缓存留在归属卡，沿用[第 9.10 项](#parallel-weight-layout)。
+
+1. **缓存跟随计算分片。** 全注意力层按[本卡负责的 KV 头](#full-attention-layout)保存 K、V，按需复制的 KV 头在各使用卡上分别维护。线性注意力层按[本卡 Q、K、V 通道](#linear-attention-layout)保存卷积历史，按本卡 V 头保存递归矩阵。见 [TP-04G1](../../project/TODO.md#tp-04g1)。
+2. **各卡独立分配和更新。** Worker 按[本卡请求上下文](#hybrid-request-isolation)分配 KV 页和线性状态槽位，输入、资源和计算依赖就绪后即可更新。保留必要的集合通信及其顺序，遵循[最小必要同步原则](#minimal-sync)，不额外增加逐层或逐轮全组屏障。
+3. **本卡记录进度，同一段只计一次。** 各卡按[第 10.3 项](#hybrid-cache-progress)确认本卡计算范围并异步上报。协调器核对同一请求、资源代次和输入区间所需的各卡结果，收齐有效结果后由[请求生命周期管理模块](#request-state-authority)更新公共进度。TP2 两张卡各完成同一段 4096 个 Token，请求进度增加 4096。见 [TP-04G2](../../project/TODO.md#tp-04g2)。
+4. **选择最大共同恢复位置。** 各卡仅报告输入匹配、KV 连续覆盖且所有线性层卷积历史和递归状态均可恢复的位置。协调器取各卡有效位置的交集，选择满足请求边界的最大位置，见[图 108](#fig-hybrid-common-position)。各卡独立恢复，全部确认同一位置恢复成功后才[共同启用](#fig-common-restore)。无共同位置时从头计算。部分恢复失败时先[安全清理本次恢复产生的状态](#model-cache-restore)，再尝试更短的共同前缀或重算。见 [TP-04I](../../project/TODO.md#tp-04i)。
+5. **各卡独立回收，隔离不可信状态。** 确认本卡相关设备访问结束后，Worker 解除请求的页引用、归还私有槽位并异步反馈。无法确认安全的资源[保持隔离](#resource-state-unknown)。所有参与卡均未分配或已归还该请求的资源，且其余清理完成后，请求才能结束。等待期间[无关任务可继续](#nonblocking-cleanup)。见 [TP-04Z3](../../project/TODO.md#tp-04z3) 和 [TP-04S1](../../project/TODO.md#tp-04s1)。
+
+<a id="fig-hybrid-common-position"></a>
+
+**图 108　TP2 从离散快照中选择共同恢复位置**
+
+两卡的 KV 都连续覆盖前 768 个 Token，输入匹配且请求允许复用这段前缀。两卡保存的完整线性状态快照位置不同。
+
+```mermaid
+flowchart TD
+    W0["GPU 0 可恢复的前缀长度<br/>256、768"] --> Common["协调器取两卡有效位置的交集<br/>共同位置只有 256"]
+    W1["GPU 1 可恢复的前缀长度<br/>256、512"] --> Common
+    Common --> R0["GPU 0 恢复并校验<br/>前 256 个 Token 的本卡状态"]
+    Common --> R1["GPU 1 恢复并校验<br/>前 256 个 Token 的本卡状态"]
+    R0 -->|确认成功| Ready["两卡均已确认位置 256<br/>从第 257 个 Token 继续计算"]
+    R1 -->|确认成功| Ready
+    style Common fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+只比较两卡最长的可恢复前缀会选到 512。GPU 0 缺少位置 512 的线性状态快照，即使该位置的 KV 完整，也只能和 GPU 1 共同恢复到 256。
+
 <a id="model-integration"></a>
 
 ## 首轮开发建议
 
 1. **先固定对照。** 用同一模型版本保存两条不同长度的输入、模板、EOS、采样参数、逐步候选和输出 Token。短请求后接长请求，再重复短请求，检查状态隔离。沿用[旧版整模测试 hicache_qwen35.cpp:109](../../test/distributed/hicache_qwen35.cpp#L109)的生成证据格式。冻结基线后可离线复查，切换期间保留独立旧版构建。
 2. **抽取公共推理协调器，让现有 Qwen3 接入统一接口。** 将加载、执行计划下发、结果汇总和异常处理移入[公共协调流程](#inference-coordinator)。普通 TP 工作进程将[七项公共操作](#model-executor)委托给 Qwen3 执行器。保持现有通信格式、采样及取消语义。验证 Qwen3 生成、状态查询、缓存清理和资源回收，回归 Qwen2 MoE，暂保留后者的专用操作。
-3. **增加 Qwen3.5 稠密模型的加载准备。** C++ 按模型配置读取文本参数、位置编码、层类型、词表、权重前缀和绑定关系，校验每层权重，再生成本卡计划。Python 用相同的文本词表和 EOS 规则校验请求。拒绝未支持的 MoE、量化与图像输入，允许带视觉配置的目标模型执行纯文本。见下表。
+3. **增加 Qwen3.5 稠密模型的加载准备。** C++ 按模型配置读取文本参数、位置编码、层类型、词表、权重前缀和绑定关系，校验每层权重，建立[本卡逐层执行计划](#hybrid-attention-execution)。Python 用相同的文本词表和 EOS 规则校验请求。拒绝未支持的 MoE、量化与图像输入，允许带视觉配置的目标模型执行纯文本。见下表。
 4. **抽取单卡前向。** 从现有[单卡入口 qwen3_5.cpp:9413](../../src/models/qwen3_5.cpp#L9413)提取接受本卡权重、流和请求状态的计算。逐步去除对[多卡对象查找 qwen3_5.cpp:9476](../../src/models/qwen3_5.cpp#L9476)和[线程组 qwen3_5.cpp:12536](../../src/models/qwen3_5.cpp#L12536)的依赖。首轮先验证完整预填充的首个输出，再验证携带状态的连续解码。无需同时重写 CUDA 算子或实现多卡通信。
 5. **接通正式入口。** Python 只开放已实现的组合。启动回执和生成结果都要校验模型、执行后端与工作进程身份。现有会话会校验固定后端标识，见 [qwen3_process_session.py:260](../../tools/weaveinfer/qwen3_process_session.py#L260)、[qwen3_process_session.py:365](../../tools/weaveinfer/qwen3_process_session.py#L365)。保留对旧模型的校验，协议变化时明确版本，错配直接拒绝。
 
@@ -2961,11 +3162,11 @@ flowchart TD
 
 ## 请求状态如何迁移
 
-**同一请求内**，全注意力层逐步追加分页 KV，线性注意力层更新[卷积历史 qwen3_5.cpp:10133](../../src/models/qwen3_5.cpp#L10133)和[递归状态 qwen3_5.cpp:10981](../../src/models/qwen3_5.cpp#L10981)。每次成功执行后共同推进有效位置。正常结束、取消或失败都要处理这三类状态。等待在途访问结束，再解除页引用和归还状态槽。按[故障影响范围](#lifecycle-stop-scope)隔离安全性不明的资源。进程或通信故障使整个 TP 组状态不可信时，回收受影响的组，禁止带着部分状态继续接单。
+**同一请求内**，全注意力层逐步追加分页 KV，线性注意力层更新[卷积历史 qwen3_5.cpp:10133](../../src/models/qwen3_5.cpp#L10133)和[递归状态 qwen3_5.cpp:10981](../../src/models/qwen3_5.cpp#L10981)。按[第 10.3 项](#hybrid-cache-progress)确认三类状态共同覆盖的有效位置。正常结束、取消或失败都要处理这三类状态。等待在途访问结束，再解除页引用和归还状态槽。按[故障影响范围](#lifecycle-stop-scope)隔离安全性不明的资源。进程或通信故障使整个 TP 组状态不可信时，回收受影响的组，禁止带着部分状态继续接单。
 
-**跨请求复用**按单卡快照和多卡共同恢复分别验收。每个 rank 只报告本地 KV 连续覆盖、全部线性层快照有效且输入匹配的位置。取所有 rank 可恢复位置的交集，选取其中满足请求边界的最大位置，预留并确认各卡准备成功后一起启用。没有共同位置时从头计算。回载执行失败另见[回载无法局部恢复时的处理](../../project/TODO.md#kv-19b)。
+**跨请求复用**按[单卡快照](../../project/TODO.md#tp-04h)和[多卡共同恢复](../../project/TODO.md#tp-04i)分别验收。按[第 10.5 项](#hybrid-multi-gpu)选定共同位置，各卡预留资源并恢复，确认所有参与卡准备成功后一起启用。回载执行失败另见[回载无法局部恢复时的处理](../../project/TODO.md#kv-19b)。
 
-例如两卡的 KV 均覆盖 768，第一张卡只有 256、768 两份完整快照，第二张卡只有 256、512。各卡最长值取最小会得到 512，但第一张卡没有这份状态。共同位置是 **256**。当前[普通 TP 的长度协商 qwen3_layer.cu:346](../../src/distributed/qwen3_layer.cu#L346)可以处理连续覆盖，离散快照还需要验证共同位置。MTP 另需校验[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)，保留[原有分块 512 的差异记录](../../project/TODO.md#kv-20e12)。
+当前[普通 TP 的长度协商 qwen3_layer.cu:346](../../src/distributed/qwen3_layer.cu#L346)可以处理连续覆盖，离散快照还需按[图 108](#fig-hybrid-common-position)验证共同位置。MTP 另需校验[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)，保留[原有分块 512 的差异记录](../../project/TODO.md#kv-20e12)。
 
 <a id="fig-common-restore"></a>
 

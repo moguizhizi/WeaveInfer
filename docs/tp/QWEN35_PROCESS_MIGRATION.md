@@ -8,6 +8,11 @@
 
 **[公共框架统一复用，模型按架构版本和类型独立实现](#model-version-isolation)。** 同一版本的稠密模型和 MoE 模型各自维护专用适配器和执行器。
 
+**第 11 项 [CUDA Graph、MTP 等高级功能](#advanced-features)的架构设计讨论已完成，11.1～11.8 均已确认。**
+
+- **CUDA Graph。** 已确认 [11.1 捕获与回放](#graph-capture-replay)、[11.2 动态批次适配](#graph-batch-selection)和 [11.3 多卡执行](#graph-tp-execution)。
+- **MTP。** 已确认 [11.4 架构与职责划分](#mtp-architecture)、[11.5 预测与验证流程](#mtp-verification)、[11.6 缓存管理与回退](#mtp-cache-rollback)、[11.7 调度预算](#mtp-budget)和 [11.8 多卡执行与 CUDA Graph 适配](#mtp-tp-graph)。[随机采样算法](../../project/TODO.md#tp-04an8)及具体捕获规格仍需评估。
+
 **第 10 项 [Qwen3.5 混合注意力与缓存管理](#hybrid-attention)的设计讨论已完成，10.1～10.5 均已确认。**
 
 - **10.1 [混合注意力层执行流程](#hybrid-attention-execution)。** 加载时生成逐层执行计划，Prefill 和 Decode 沿用相同层序。
@@ -52,7 +57,7 @@
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
 | 5～8 | 公共推理与调度框架 | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)、[进程通信协议](#ipc-design)、[执行接口职责](#executor-roles)、[执行器选择](#executor-selection)、[批次输入、输出及异常反馈](#executor-batch-io)和[第 8.4 项接口方案](#executor-signatures)已确认 |
 | **9～10** | **Qwen3.5 模型接入** | 普通 TP 的[输入 Embedding](#embedding-layout)与[输出 LM Head](#vocab-layout)均按词表行切分。[普通 DP](#fig-dp-weights) 在每个副本内应用该规则，[Attention DP/EP](#fig-ep-weights) 在 TP=1 时每卡持有完整词表。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
-| 11～12 | 高级功能与后端切换 | 后续设计 [CUDA Graph、MTP 等扩展](#model-validation)和故障恢复，分开验收[默认切换与旧后端移除](#backend-retirement) |
+| 11～12 | 高级功能与后端切换 | [CUDA Graph 和 MTP](#advanced-features) 的设计已确认。后续讨论异常恢复和[旧线程后端退出方案](#backend-retirement) |
 
 <a id="fig-processes"></a>
 
@@ -81,7 +86,7 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 108 张图</summary>
+<summary>按主题查阅全部 119 张图</summary>
 
 **进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion) · [101. 公共框架与各版本稠密、MoE 模型的实现边界](#fig-model-isolation)
 
@@ -115,6 +120,8 @@ flowchart TD
 
 **混合注意力**　[104. 加载时生成逐层执行计划，推理时按层执行](#fig-hybrid-attention-execution) · [105. 按请求和层号定位本卡活动缓存](#fig-hybrid-cache-layout) · [106. 第二个 Prefill 分块何时计入有效进度](#fig-hybrid-cache-progress) · [107. 批次换序与请求替换时的状态归属](#fig-hybrid-request-isolation) · [108. TP2 从离散快照中选择共同恢复位置](#fig-hybrid-common-position)
 
+**高级功能**　[109. GPU Worker 在预热时捕获，在执行前选择回放或 Eager](#fig-graph-capture-replay) · [110. 普通 Decode 的精确匹配、向上补齐与 Eager 回退](#fig-graph-batch-selection) · [111. TP4 统一选择执行模式，各卡独立推进](#fig-graph-tp-execution) · [112. 公共 MTP 框架与模型执行器的职责划分](#fig-mtp-architecture) · [113. 一次主模型前向验证四个候选 Token](#fig-mtp-verification) · [114. 拒绝候选 C 后，三类缓存统一恢复到 B](#fig-mtp-cache-rollback) · [115. 主模型按 K + 1 计数，预测资源独立管理](#fig-mtp-budget) · [116. 同一请求按轮切换 MTP 与普通 Decode](#fig-mtp-round-fallback) · [117. 启动预算下限与本轮 MTP 验证用量](#fig-mtp-startup-budget) · [118. TP4 验证同一候选序列，各卡保留同一前缀](#fig-mtp-tp-verify) · [119. TP 组为主模型验证选择 CUDA Graph 或 Eager](#fig-mtp-graph-selection)
+
 **多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
 
 **进程通信**　[81. 一条指令安排两个请求](#fig-ipc-execute-batch) · [82. 公共消息头与请求记录](#fig-ipc-header) · [83. 按需查询指定 Worker 上的请求](#fig-ipc-query-state) · [84. 普通 TP 的批次执行反馈](#fig-ipc-batch-reply) · [85. 乱序应答如何匹配原指令和请求](#fig-ipc-reply-correlation) · [86. 模型特殊能力如何接入公共协议](#fig-ipc-extensions) · [87. 两条通信链路的编码格式](#fig-ipc-encoding) · [88. 通信组管理与卡间集合通信](#fig-ipc-collectives)
@@ -129,7 +136,7 @@ flowchart TD
 
 - **不同架构版本独立实现。** Qwen3 与 Qwen3.5 分别维护各自的模型代码。见 [TP-04B13](../../project/TODO.md#tp-04b13)。
 - **同一版本的稠密模型和 MoE 模型也独立实现。** 例如，Qwen3.5 稠密模型和 Qwen3.5 MoE 各有一套适配器、执行器和注册入口。即使注意力层相同，两者也各自维护模型层的组织与调用逻辑。见 [TP-04B15](../../project/TODO.md#tp-04b15)。
-- **公共框架**统一提供请求调度、推理协调、生命周期管理、采样、进程通信、集合通信和[模型执行接口](#model-executor)。各版本可直接使用通用文件读取、权重加载、KV 页管理和 GPU 算子。
+- **公共框架**统一提供请求调度、推理协调、生命周期管理、采样、进程通信、集合通信和[模型执行接口](#model-executor)。各版本可直接使用通用文件读取、权重加载、KV 页管理、[CUDA Graph 捕获与回放机制](#graph-capture-replay)和 GPU 算子。支持多 Token 预测的模型共用 [MTP 执行流程](#mtp-architecture)。
 - **各模型的专有代码**独立解释模型配置，制定权重映射、切分、布局转换和校验规则，组织各层前向计算，管理模型特有的状态与缓存。允许移植代码后独立维护，禁止跨版本或跨类型继承、包装、调用对方的专有实现，也禁止在同一执行器或公共基类中按版本或模型类型切换专有逻辑。
 - **同版本、同类型的模型**仅参数规模不同时，可以通过配置使用同一套实现。例如，若 4B 和 9B 仅层数、隐藏维度等规模参数不同，加载时按配置确定这些值。每次加载独立创建实例，分别持有权重和运行状态。见 [TP-04B14](../../project/TODO.md#tp-04b14)。
 
@@ -445,7 +452,7 @@ C++ 公共调度器按[运行集合](#request-queues)统计已占用的名额。
 | 1 | 预算约束 | 已确认[默认启用，每个副本独立维护](#round-token-constraints)。未用额度不结转，TP 组内同一次计算只计一次 |
 | 2 | 配置入口 | 已确认[新增独立参数 `--max_batched_tokens`](#round-token-option) |
 | 3 | 默认值与自动计算 | 已确认 `-1` 自动计算、正整数指定上限。具体算法留到[启动显存规划](#startup-memory-plan)讨论，8192 仅为候选示例 |
-| 4 | Prefill 与 Decode | 已确认[共用一份预算及六类计数规则](#round-token-counting)。MTP 计数细节后续确定 |
+| 4 | Prefill 与 Decode | 已确认[共用一份预算及六类计数规则](#round-token-counting)。[MTP 按主模型验证位置计数，预测资源独立管理](#mtp-budget) |
 | 5 | 预算不足 | 已确认[长输入默认分块、块间可重新调度、跨轮续算](#round-token-overflow)。采用[方案 A 动态缩小 Prefill 分块](#dynamic-prefill)，本轮无法安排合法分块时延后 |
 
 <a id="round-token-counting"></a>
@@ -459,7 +466,7 @@ C++ 公共调度器按[运行集合](#request-queues)统计已占用的名额。
 | 普通 Decode | 通常每个请求每步计 1 个 Token | [TP-04L12d](../../project/TODO.md#tp-04l12d) |
 | Prefix Cache 命中 | 完整复用且无需重算的 Token 不计入。仅计本轮仍需计算的部分 | [TP-04L12e](../../project/TODO.md#tp-04l12e) |
 | 抢占后重算 | 本轮实际安排重算的 Token 计入，即使此前已计算过 | [TP-04L12f](../../project/TODO.md#tp-04l12f) |
-| MTP | 按本轮实际安排的计算和验证位置计入，具体计数规则后续确定 | [TP-04L12g](../../project/TODO.md#tp-04l12g) |
+| MTP | [按主模型实际验证的 K 个候选加 1 个基本解码位置计入](#mtp-budget)，预测网络的计算单独管理 | [TP-04L12g](../../project/TODO.md#tp-04l12g) |
 
 前缀复用和抢占后重算决定本轮有哪些位置需要计算。同一位置已计入本轮 Prefill 时，无需再按重算重复扣减。
 
@@ -849,7 +856,7 @@ max_batched_tokens >= max_batch - 1 + L
 
 例如最大并发数为 8，`L = 2`。当 7 个请求都需要解码时，每轮上限为 8 只剩 1 个 Token，无法容纳第 8 个请求的最小分块。启动时要求上限至少为 9。若本轮只有 3 个普通 Decode 请求，上限为 9 时，Prefill 最多可使用剩余的 6 个 Token。
 
-**运行时不固定预留 Token。** 继续按[Decode 优先和动态分块](#mixed-batch-budget)分配，多个续算请求按[轮转规则](#fig-prefill-rotation)使用余量，暂不增加额外的公平调度机制。该下限只保证 Token 预算，实际执行仍须满足[其他资源约束](#round-token-constraints)。MTP 等多 Token 执行模式的预算规则另行讨论。验证范围见 [TP-04L26c](../../project/TODO.md#tp-04l26c) 和 [TP-04L26f](../../project/TODO.md#tp-04l26f)。
+**运行时不固定预留 Token。** 继续按[Decode 优先和动态分块](#mixed-batch-budget)分配，多个续算请求按[轮转规则](#fig-prefill-rotation)使用余量，暂不增加额外的公平调度机制。该下限只保证 Token 预算，实际执行仍须满足[其他资源约束](#round-token-constraints)。[启用 MTP 时沿用同一下限](#mtp-startup-budget)，额外候选只使用保障基本解码和运行中 Prefill 续算后的余量。验证范围见 [TP-04L26c](../../project/TODO.md#tp-04l26c) 和 [TP-04L26f](../../project/TODO.md#tp-04l26f)。
 
 **现有实现边界。** 普通 TP 进程路径在[启动 Qwen3 生成时检查活动请求 qwen3_generation.cpp:89](../../src/distributed/qwen3_generation.cpp#L89)，分别提交[请求开始 process_group.cpp:1328](../../src/distributed/process_group.cpp#L1328)和[单步解码 process_group.cpp:1346](../../src/distributed/process_group.cpp#L1346)。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
 
@@ -1403,7 +1410,7 @@ flowchart TD
 
 例如，图文请求可在 `BeginRequest` 中附带图片引用及其在输入中的位置，纯文本请求沿用原消息体。Qwen3.5 执行器能在本卡完成的混合注意力计算、卷积历史和递归状态更新，继续由执行器处理。扩展边界见 [TP-04Q10](../../project/TODO.md#tp-04q10)。
 
-本项只确定协议扩展原则。多模态和 MTP 的具体计算流程、字段及是否需要独立指令留到各自功能设计时确定，本次未新增指令。
+多模态的具体流程和协议扩展留到对应功能设计时确定。[第 11.4 项](#mtp-architecture)确认 MTP 优先扩展现有 `ExecuteBatch`，按[第 11.5 项](#mtp-verification)区分计划预测数量、实际验证位置和有效输出。具体字段留到协议实现时确定。
 
 <a id="ipc-encoding"></a>
 
@@ -2667,7 +2674,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 5. 需要重新分配时，先停止提交依赖旧地址的新回放，确认相关在途访问结束，使依赖旧地址的图失效，再重新分配缓冲区并捕获新图。
 6. 销毁图或卸载模型时，只有确认缓冲区已无其他使用者且相关在途访问全部结束，执行器才能释放该缓冲区。
 
-捕获策略、批次规格和回放优化留到第 11 大项讨论。
+捕获和回放条件见[第 11.1 项](#graph-capture-replay)，动态批次匹配与填充位置的隔离见[第 11.2 项](#graph-batch-selection)。同一 TP 组按[第 11.3 项](#graph-tp-execution)统一选择执行模式。
 
 <a id="request-lifecycle-design"></a>
 
@@ -3142,6 +3149,431 @@ flowchart TD
 ```
 
 只比较两卡最长的可恢复前缀会选到 512。GPU 0 缺少位置 512 的线性状态快照，即使该位置的 KV 完整，也只能和 GPU 1 共同恢复到 256。
+
+<a id="advanced-features"></a>
+
+## 第 11 项　CUDA Graph、MTP 等高级功能
+
+<a id="graph-capture-replay"></a>
+
+### 11.1 CUDA Graph 捕获与回放（已确认）
+
+**WeaveInfer 进程后端全项目共用 CUDA Graph 机制，各 GPU Worker 内的模型执行器分别持有本卡模型实例的计算图和固定缓冲区。** 沿用[公共框架与模型专有代码的分工](#model-version-isolation)。例如，Qwen3.5 稠密模型和 MoE 模型可以调用同一套捕获、实例化和回放接口，各自提供前向计算流程，分别生成可执行图。见 [TP-04AJ1](../../project/TODO.md#tp-04aj1)。
+
+| 职责 | 进程后端公共机制 | 本卡模型执行器 |
+| --- | --- | --- |
+| 启用与捕获 | 统一处理运行选项和能力检查，提供预热、捕获、实例化流程 | 声明支持范围，准备本卡权重、示例输入和固定缓冲区，提供要捕获的模型计算 |
+| 选择与执行 | 根据能力、图的有效性和匹配结果选择回放或 Eager，统一反馈执行结果 | 核对模型特有的输入和缓存约束，填入本轮数据，调用公共接口执行本卡计算 |
+| 失效与释放 | 提供图失效与销毁操作，沿用公共故障处理规则 | 跟踪本卡图依赖的地址及在途访问，按[固定缓冲区生命周期](#graph-buffers)决定何时停用、重建和释放 |
+
+**2026-12-26 用户确认以下六条规则。** 首轮基础推理验证仍关闭 CUDA Graph。以下安排适用于启用该功能后的 Qwen3.5 进程后端，流程见[图 109](#fig-graph-capture-replay)。
+
+1. **由各 Worker 内的模型执行器负责本卡捕获与回放。** 协调器沿用[批次执行计划](#executor-roles)，计算图及其引用的设备缓冲区留在本卡进程。
+2. **首版优先捕获普通 Decode 的模型前向计算。** 每个请求本轮输入一个 Token。前向产生的分数交给[公共采样模块](#sampling-placement)处理。
+3. **首版 Prefill 使用 Eager。** 整段和分块 Prefill 均按常规方式提交算子，后续单独[评估 Prefill 捕获收益](../../project/TODO.md#tp-04aj5)。
+4. **模型加载后在预热阶段提前捕获。** 执行器以示例输入完成预热，调用公共捕获接口记录前向操作及依赖，再实例化为可执行图。预热使用的临时请求状态与正式请求隔离。见 [TP-04AJ2](../../project/TODO.md#tp-04aj2)。
+5. **每轮执行前检查回放条件。** 普通 Decode 按[第 11.2 项](#graph-batch-selection)优先精确匹配，必要时按配置向上补齐。多卡时按[第 11.3 项](#graph-tp-execution)执行全组共同计划。确认图有效、输入布局和设备地址兼容且缓冲区可写后，更新本轮 Token、位置和缓存映射，输入就绪后回放。相同的图可以处理不同的输入值。见 [TP-04AJ3](../../project/TODO.md#tp-04aj3)。
+6. **执行前没有可安全回放的图时回退。** 允许使用 Eager 且本轮前向尚未提交时，直接在同一进程后端执行一次 Eager 前向。若图已提交且执行结果不明，按[公共错误处置规则](#executor-errors)处理，禁止盲目重算导致重复写入缓存。见 [TP-04AJ4](../../project/TODO.md#tp-04aj4)。
+
+<a id="fig-graph-capture-replay"></a>
+
+**图 109　GPU Worker 在预热时捕获，在执行前选择回放或 Eager**
+
+以下示例假设已启用 CUDA Graph，且允许执行前回退到 Eager。
+
+```mermaid
+flowchart TD
+    Load["本卡模型加载完成"] --> Warm["执行器准备固定缓冲区<br/>用示例输入预热普通 Decode"]
+    Warm --> Capture["调用公共机制捕获前向计算<br/>实例化并保存本卡可执行图"]
+    Batch["Worker 收到本轮执行计划"] --> Check{"本轮是普通 Decode<br/>且能按图 110 选到兼容图？"}
+    Capture -.->|提供已捕获的图| Check
+    Check -->|是| Update["缓冲区可写后更新本轮<br/>Token、位置和缓存映射"]
+    Update --> Replay["输入就绪后回放本卡图"]
+    Check -->|否| Eager["按 Eager 执行本轮前向"]
+    Replay --> Done["前向完成后按请求反馈进度<br/>需要采样时交给公共采样模块"]
+    Eager --> Done
+    style Capture fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Replay fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+**移植参考。** 优先复用 CUDA 后端的[捕获 fastllm-cuda.cu:731](../../src/devices/cuda/fastllm-cuda.cu#L731)、[实例化 fastllm-cuda.cu:1309](../../src/devices/cuda/fastllm-cuda.cu#L1309)和[回放 fastllm-cuda.cu:1402](../../src/devices/cuda/fastllm-cuda.cu#L1402)接口。Qwen3.5 线程后端的[预热准备 qwen3_5.cpp:7725](../../src/models/qwen3_5.cpp#L7725)、[普通 Decode 条件 qwen3_5.cpp:7995](../../src/models/qwen3_5.cpp#L7995)、[更新本轮输入 qwen3_5.cpp:8415](../../src/models/qwen3_5.cpp#L8415)和[捕获前向计算 qwen3_5.cpp:9286](../../src/models/qwen3_5.cpp#L9286)供进程端移植时核对。
+
+<a id="graph-batch-selection"></a>
+
+### 11.2 CUDA Graph 动态批次适配（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端全项目共用方案 B + 方案 C，优先精确匹配，允许向上补齐，无法安全回放时在执行前回退到 Eager。** 首版沿用[第 11.1 项](#graph-capture-replay)的普通 Decode 范围。公共框架按本轮实际参与 Decode 的请求数选择规格，模型执行器核对本卡计算图和缓存是否兼容。
+
+1. **按预设规格捕获。** 模型加载后的预热阶段按预设批次大小生成计算图。下文的 Graph 4 表示按 4 个请求位置捕获的一张图，可供不同轮次、不同请求复用。见 [TP-04AJ2](../../project/TODO.md#tp-04aj2)。
+2. **优先精确匹配。** 有与本轮实际请求数相同的兼容图时直接选用，无需填充。请求换序或替换时，仍按[本轮请求映射](#hybrid-request-isolation)更新输入和缓存位置。
+3. **向上选择最小兼容规格。** 没有精确匹配且允许 Padding 时，从较大规格中选择能安全容纳本批次的最小有效图，只补齐空余位置。见[图 110](#fig-graph-batch-selection)和 [TP-04AK1](../../project/TODO.md#tp-04ak1)。
+4. **隔离填充位置。** 填充位置不绑定真实请求，不得改写真实请求的 KV Cache、卷积历史、递归状态或采样状态。只对真实位置采样、输出和更新进度。执行器无法保证隔离时，该图不可用于补齐。见 [TP-04AK2](../../project/TODO.md#tp-04ak2)。
+5. **执行前安全回退。** 超出最大捕获规格、找不到兼容图或不满足回放条件时，按[第 11.1 项的回退规则](#graph-capture-replay)用原始批次执行 Eager。已经提交且结果不明的任务禁止直接重发。见 [TP-04AJ4](../../project/TODO.md#tp-04aj4)。
+6. **支持关闭 Padding。** 关闭后只选择精确匹配的兼容图，缺少该规格时走 Eager，已匹配的图仍可回放。见 [TP-04AK3](../../project/TODO.md#tp-04ak3)。
+
+<a id="fig-graph-batch-selection"></a>
+
+**图 110　普通 Decode 的精确匹配、向上补齐与 Eager 回退**
+
+以下流程假设已启用 CUDA Graph，且允许在提交前回退到 Eager。
+
+```mermaid
+flowchart TD
+    Batch["本轮普通 Decode 的真实请求"] --> Exact{"有精确匹配的兼容图？"}
+    Exact -->|有| Direct["按实际请求数回放"]
+    Exact -->|无| Padding{"允许 Padding？"}
+    Padding -->|是| Larger{"有可安全补齐的更大规格？"}
+    Larger -->|有| Pad["选最小兼容规格<br/>隔离填充位置后回放"]
+    Padding -->|否| Eager["用原始批次执行 Eager"]
+    Larger -->|无| Eager
+    Direct --> Done["仅处理真实请求的结果和进度"]
+    Pad --> Done
+    Eager --> Done
+    style Direct fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Pad fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Eager fill:#dbeafe,stroke:#366dbe,color:#163a67
+```
+
+**示例。** 假设已捕获 1、2、4、8 四种规格，且均满足其余回放条件。上一轮 A、B、C、D 使用 Graph 4。D 退出后，本轮只剩 A、B、C。启用 Padding 时仍可使用 Graph 4，第四个位置必须清除对 D 的关联。关闭 Padding 时用 Eager 处理这三个请求。若有 9 个请求，两种配置都走 Eager。
+
+**规格列表待实测确定。** 示例数字不作为默认值。后续结合显存占用、预热时间、回放覆盖率及实际延迟和吞吐量选择预设规格，见 [TP-04AK4](../../project/TODO.md#tp-04ak4)。普通 TP 从[全组共同可用的规格](#graph-tp-execution)中选图。
+
+<a id="graph-tp-execution"></a>
+
+### 11.3 CUDA Graph 多卡执行（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端首版在普通 TP 组内统一选择本轮前向的执行模式。** 以 TP4 为例，四个 Rank 要么各自回放本卡对应的图，要么全部执行 Eager。各卡可在本地依赖满足后分别开始计算，无需同时起步。
+
+1. **预热时确认共同规格。** 各 GPU Worker 的模型执行器分别捕获、持有和管理本卡图及固定缓冲区。涉及跨卡通信时，参与卡按相同顺序配合捕获。C++ 推理协调器收到参与卡的确认后，才将对应规格列为该组可用。捕获异常按[公共故障规则](#executor-errors)处理，未经确认的规格不得使用。见 [TP-04AL1](../../project/TODO.md#tp-04al1)。
+2. **执行前统一选择。** 协调器依据已确认的共同规格和[动态批次规则](#graph-batch-selection)，随执行计划下发统一的模式、批次规格、请求顺序和填充位置。各卡独立准备输入、核对本卡资源并推进计算。沿用[最小必要同步原则](#minimal-sync)，正常推理不逐轮查询全部 Worker，不额外设置逐层或逐轮的全组屏障。见 [TP-04AL2](../../project/TODO.md#tp-04al2)。
+3. **按通信依赖回放。** 支持把满足捕获条件的 AllReduce 等操作纳入图。对于同一次 NCCL 集合通信，参与卡必须一致地选择是否捕获。回放时，各卡使用由同一次集合捕获得到的本卡图。依赖通信结果的计算等结果就绪后继续，独立任务照常推进。见 [NVIDIA NCCL 的捕获与回放约束](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/cudagraph.html)、[第 7.4 项](#ipc-collectives)和 [TP-04AL3](../../project/TODO.md#tp-04al3)。
+4. **区分安全回退与执行故障。** 没有共同兼容图时，若允许回退且全组尚未提交本轮前向，统一用原始批次执行一次 Eager。若计划下发后某卡发现图失效，须上报，禁止自行切换模式。其他卡可能已提交时，按[故障中止规则](#stop-coordination)处理，禁止直接重发或重复写入缓存。见 [TP-04AL4](../../project/TODO.md#tp-04al4)、[TP-04AL5](../../project/TODO.md#tp-04al5)。
+
+<a id="fig-graph-tp-execution"></a>
+
+**图 111　TP4 统一选择执行模式，各卡独立推进**
+
+假设本轮 A、B、C 三个请求执行普通 Decode，允许 Padding 和提交前回退。以全组最小兼容规格为 4 或没有兼容图为例。
+
+```mermaid
+flowchart TD
+    Warm["预热阶段<br/>各卡捕获本卡图，协调器确认共同规格"] -.->|已确认的规格| Select
+    Batch["本轮 Decode<br/>请求 A、B、C"] --> Select{"协调器按图 110 选图"}
+    Select -->|最小兼容规格为 4| Graph["全组选择 Graph 4<br/>前三个位置为 A、B、C，第四个位置隔离"]
+    Select -->|无兼容图| Eager["全组选择 Eager<br/>只处理 A、B、C"]
+    Graph --> Plan["下发同一执行计划"]
+    Eager --> Plan
+    Plan --> R0["Rank 0<br/>准备输入并执行"]
+    Plan --> R1["Rank 1<br/>准备输入并执行"]
+    Plan --> R2["Rank 2<br/>准备输入并执行"]
+    Plan --> R3["Rank 3<br/>准备输入并执行"]
+    style Graph fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Eager fill:#dbeafe,stroke:#366dbe,color:#163a67
+```
+
+**后续评估分段 CUDA Graph。** 首版将模式统一到本轮前向。以后若将集合通信放在图外，再评估各卡能否为纯本地计算独立选择 Graph 或 Eager，见 [TP-04AL6](../../project/TODO.md#tp-04al6)。
+
+<a id="mtp-architecture"></a>
+
+### 11.4 MTP 架构与职责划分（已确认）
+
+**2026-12-26 用户确认，MTP（多 Token 预测）是 WeaveInfer 进程后端的公共能力。** 调度器决定本轮给每个请求多少计算资源，GPU Worker 内的公共 MTP 框架组织预测与验证，模型执行器负责具体的前向计算和状态管理。
+
+1. **全项目共用 MTP 框架。** 公共层统一管理开关、参数、候选 Token、接受规则和结果提交。各模型声明自身能力，公共流程不按模型名称分支。见 [TP-04AM1](../../project/TODO.md#tp-04am1)。
+2. **在 GPU Worker 内推进预测与验证。** 公共 MTP 框架调用本卡执行器生成候选并执行主模型验证，依据验证结果确定可接受的前缀。公共层协调缓存提交或回退，逐请求报告实际计算进度与有效输出。公共请求状态仍由[生命周期管理模块](#request-state-authority)更新。见 [TP-04AM2](../../project/TODO.md#tp-04am2)。
+3. **C++ 请求调度器统一安排预算。** 调度器结合配置、模型能力和可用资源，决定本轮参与 MTP 的请求及各自的预测数量。按[第 11.7 项](#mtp-budget)将主模型的验证位置计入[每轮 Token 预算](#round-token-counting)，单独管理预测资源，记录实际接受数量。见 [TP-04AM3](../../project/TODO.md#tp-04am3)。
+4. **复用公共机制。** 采样、CUDA Graph、缓存管理、进程通信和多卡协调沿用公共模块。各卡遵循[最小必要同步原则](#minimal-sync)。MTP 批次的图捕获范围与回放条件见[第 11.8 项](#mtp-tp-graph)。
+5. **优先扩展现有批次接口。** C++ 推理协调器通过 [`ExecuteBatch` 批次计划](#ipc-execute-batch)传递本轮任务。按[协议扩展约定](#ipc-extensions)优先使用可选字段，Worker 通过[统一模型执行接口](#executor-batch-io)调用执行器，避免每个候选 Token 都往返协调进程。见 [TP-04AM4](../../project/TODO.md#tp-04am4)。
+6. **模型执行器管理专有计算和状态。** 各执行器负责 MTP 网络、权重加载与切分、候选预测及主模型验证所需的前向计算。公共框架指定需保留的有效范围，执行器负责实际保存和恢复模型特有状态，例如 Qwen3.5 的卷积历史和递归状态。见[缓存管理分工](#model-cache-roles)。
+7. **按架构版本和模型类型独立实现。** Qwen3.5 稠密模型与 MoE 模型分别维护自己的 MTP 网络和专有代码，遵循[模型实现边界](#model-version-isolation)。见 [TP-04AM5](../../project/TODO.md#tp-04am5)。
+8. **按能力启用。** 加载时，Worker 根据执行器、权重和运行配置上报可用能力。协调器核对所需能力，显式要求 MTP 而无法支持时按[第 7.2 项](#ipc-extensions)明确报错。未启用 MTP 的请求沿用普通 Decode。见 [TP-04AM6](../../project/TODO.md#tp-04am6)、[TP-04AM7](../../project/TODO.md#tp-04am7)。
+
+<a id="fig-mtp-architecture"></a>
+
+**图 112　公共 MTP 框架与模型执行器的职责划分**
+
+```mermaid
+flowchart TD
+    subgraph Host["C++ 推理协调进程"]
+        S["请求调度器<br/>选择请求、预测数量与资源预算"] --> C["推理协调器<br/>下发计划并接收结果"]
+    end
+    subgraph Worker["每个 GPU Worker"]
+        M["公共 MTP 框架<br/>管理候选、组织验证、决定接受范围"]
+        M --> Shared["公共采样、缓存管理<br/>CUDA Graph 与集合通信"]
+        M --> I["统一模型执行接口<br/>调用加载时选定的执行器"]
+        I --> Dense["Qwen3.5 稠密执行器<br/>专有网络、权重和状态"]
+        I --> MoE["Qwen3.5 MoE 执行器<br/>专有网络、权重和状态"]
+        I --> Other["其他支持 MTP 的模型执行器"]
+    end
+    C -->|ExecuteBatch| M
+    M -.->|按请求反馈进度与有效结果| C
+    style M fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style I fill:#dbeafe,stroke:#366dbe,color:#163a67
+```
+
+图中三个执行器是可选实现，每个模型实例只使用加载时选定的执行器。调度器按[第 11.5 项](#mtp-verification)区分候选数量和最终输出数量。
+
+<a id="mtp-verification"></a>
+
+### 11.5 MTP 预测与验证流程（已确认）
+
+**2026-12-26 用户确认，将现有线程后端的 MTP 基本执行流程移植到[进程后端公共 MTP 框架](#mtp-architecture)。** 每轮先预测候选，再由主模型一次前向验证这些候选，最后按请求提交有效输出。一次前向指主模型的验证步骤，候选预测仍需单独计算。
+
+**每个请求本轮预测多少个 Token**
+
+- 复用 [`--mtp` 配置入口 util.py:554](../../tools/weaveinfer/util.py#L554)。默认值 0 表示关闭，正整数表示每个请求每轮的候选数量上限。见 [TP-04AN1](../../project/TODO.md#tp-04an1)。
+- 执行器上报当前执行路径实际支持的最大预测数量。现有 Qwen3.5 线程后端允许配置至 8，批量验证快速路径最多支持 5 个候选，见 [qwen3_5.cpp:127](../../src/models/qwen3_5.cpp#L127-L132) 和 [qwen3_5.cpp:15492](../../src/models/qwen3_5.cpp#L15492-L15497)。这两个数值仅适用于相应实现。见 [TP-04AN2](../../project/TODO.md#tp-04an2)。
+- C++ 请求调度器取配置上限与执行器上限的较小值，再根据本轮可用资源按请求缩小预测数量。例如配置上限为 8，执行器最多支持 5，本轮资源只够预测 4 个，就安排 4 个。见 [TP-04AN3](../../project/TODO.md#tp-04an3)。
+
+**预测、验证与接受**
+
+1. **预测候选。** Qwen3.5 执行器从已确认的最后一个 Token 和相关隐藏状态开始，依次预测后续候选，每一步都使用上一步的预测结果。其他模型由各自执行器决定预测方式。见[线程后端的链式预测 qwen3_5.cpp:14119](../../src/models/qwen3_5.cpp#L14119-L14146) 和 [TP-04AN4](../../project/TODO.md#tp-04an4)。
+2. **一次前向验证。** 将上轮已输出、尚未写入主模型缓存的 Token `X` 与本轮的 K 个候选按顺序送入主模型。由于候选已经给出，主模型可以并行计算 K+1 个位置的词表分数。因果约束保证每个位置只使用截至该位置的前缀。前 K 行分别验证下一个候选，最后一行供全部接受时生成额外 Token。见[输入组织 qwen3_5.cpp:14113](../../src/models/qwen3_5.cpp#L14113-L14118)、[批量验证 qwen3_5.cpp:16009](../../src/models/qwen3_5.cpp#L16009-L16020) 和 [TP-04AN5](../../project/TODO.md#tp-04an5)。
+3. **只接受连续前缀。** 贪心采样逐个比较候选与主模型选出的 Token，严格相同才接受。首个不匹配位置采用主模型的结果，丢弃其余候选及基于错误前缀的后续结果。全部匹配时追加最后一行选出的 Token。见 [qwen3_5.cpp:14035](../../src/models/qwen3_5.cpp#L14035-L14063) 和 [TP-04AN6](../../project/TODO.md#tp-04an6)。
+4. **逐个检查停止条件。** 按顺序处理每个待提交 Token，遇到 EOS、指定停止 Token、输出长度或上下文长度限制时，沿用普通生成的停止规则，不再提交后续 Token。`X` 已在上一轮输出，本轮不重复提交。见 [qwen3_5.cpp:18435](../../src/models/qwen3_5.cpp#L18435-L18483) 和 [TP-04AN7](../../project/TODO.md#tp-04an7)。
+
+**随机采样单独处理。** 候选接受规则与拒绝后的补采样算法须共同保证输出符合主模型在相同采样参数下的目标分布。现有线程后端对非贪心采样使用 Typical Acceptance，见 [qwen3_5.cpp:16068](../../src/models/qwen3_5.cpp#L16068-L16080)。具体算法及其分布验证方法仍需评估，见 [TP-04AN8](../../project/TODO.md#tp-04an8)。
+
+<a id="fig-mtp-verification"></a>
+
+**图 113　一次主模型前向验证四个候选 Token**
+
+```mermaid
+flowchart TD
+    X["上轮已输出 X"] --> Draft["Qwen3.5 链式预测<br/>A → B → C → D"]
+    Draft --> Verify["主模型一次验证前向<br/>输入 X、A、B、C、D"]
+    Verify --> Rows["得到 5 行词表分数<br/>按顺序核对 4 个候选"]
+    Rows -->|全部匹配| All["接受 A、B、C、D<br/>用第 5 行生成 E"]
+    Rows -->|第 3 个首次不匹配| Some["接受 A、B<br/>用第 3 行的 F 替换 C"]
+    Rows -->|第 1 个就不匹配| NoneAccepted["不接受候选<br/>用第 1 行的 F 替换 A"]
+    All -->|A、B、C、D、E| Commit["逐个检查停止条件<br/>只提交有效输出"]
+    Some -->|A、B、F| Commit
+    NoneAccepted -->|F| Commit
+    style Verify fill:#dbeafe,stroke:#366dbe,color:#163a67
+    style Commit fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中采用贪心采样。以第三个候选被拒绝为例，主模型根据 `X、A、B` 选出 `F`。第 4、5 行都依赖已被拒绝的 `C`，即使其中某一行恰好匹配，也不能继续接受。这样，**4 个候选对应 5 个验证位置，本轮新增输出为 3 个 Token**。一般情况下，若连续接受 k 个候选且未触发停止条件，本轮新增 k+1 个 Token。
+
+输出进度与[主模型缓存进度](#hybrid-cache-progress)分别记录。上例的有效输入截至 `B`，新输出的 `F` 尚未写入主模型缓存。如何恢复到这个位置见[第 11.6 项](#mtp-cache-rollback)。
+
+<a id="mtp-cache-rollback"></a>
+
+### 11.6 MTP 缓存管理与回退（已确认）
+
+**2026-12-26 用户确认，进程后端完成 MTP 验证和缓存处理后，主模型的缓存状态必须与普通 Decode 处理完同一有效输入前缀时一致。** 验证期间写入的候选状态只能暂存，未通过验证的后缀不得用于下一轮计算或发布到前缀缓存。
+
+**如何确定保留位置。** 沿用[图 113](#fig-mtp-verification)，上轮已输出 `X`，主模型本轮验证输入为 `X、A、B、C、D`。GPU Worker 内的公共 MTP 框架按请求确定保留范围。若连续接受 k 个候选且未触发停止条件，主模型缓存就在原有历史上新增 `X` 和前 k 个候选。最后新生成的 Token 留作下一轮输入。见 [TP-04AO1](../../project/TODO.md#tp-04ao1)。
+
+| 验证结果 | 本轮新增输出 | 历史缓存之后保留的输入 | 下一轮输入 |
+| --- | --- | --- | --- |
+| 第一个候选 A 被拒绝 | F | X | F |
+| 接受 A、B，拒绝 C | A、B、F | X、A、B | F |
+| 四个候选全部接受 | A、B、C、D、E | X、A、B、C、D | E |
+
+全部接受时直接保留验证完成后的状态，无需回退或重算，见 [TP-04AO2](../../project/TODO.md#tp-04ao2)。若中途触发[停止条件](#mtp-verification)，只保留实际有效的输入前缀，不再安排该请求的下一轮计算。
+
+<a id="fig-mtp-cache-rollback"></a>
+
+**图 114　拒绝候选 C 后，三类缓存统一恢复到 B**
+
+```mermaid
+flowchart TD
+    Verify["主模型验证 X、A、B、C、D<br/>已临时计算到 D"] --> Decide["公共 MTP 框架确认 A、B 有效<br/>拒绝 C，丢弃后续候选 D"]
+    Decide --> KV["公共缓存管理器<br/>将 KV 有效长度截到 B"]
+    Decide --> Conv["模型执行器<br/>恢复处理完 B 的卷积窗口"]
+    Decide --> Rec["模型执行器<br/>恢复处理完 B 的递归矩阵"]
+    KV --> Ready["本请求三类状态均对应 X、A、B"]
+    Conv --> Ready
+    Rec --> Ready
+    Decide --> Output["本轮输出 A、B、F<br/>F 尚未作为输入计算"]
+    Ready --> Next["下一轮从 B 之后输入 F"]
+    Output --> Next
+    style Decide fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+**各卡如何恢复本地状态**
+
+- **KV Cache。** 公共缓存管理器按保留位置更新页表和尾页有效长度。若 B、C 在同一页，保留该页并使 B 之后的位置失效。仅含无效后缀的页按[资源归还规则](#resource-ownership)解除引用或归还，避免提前复用。见 [TP-04AO3](../../project/TODO.md#tp-04ao3)。
+- **卷积历史和递归状态。** Qwen3.5 执行器在验证期间为可能的回退位置保存临时快照，包括处理完 X 的位置。发生拒绝时，逐层恢复同一位置的卷积窗口和递归矩阵。两者都可能已被后续计算覆盖，单独缩短 KV 长度无法恢复它们。见 [TP-04AO4](../../project/TODO.md#tp-04ao4)、[TP-04AO5](../../project/TODO.md#tp-04ao5)。
+- **快照容量。** 复用线程后端的状态快照机制。执行器结合显存开销和自身能力确定可保留的快照数量，按[第 11.5 项](#mtp-verification)上报可支持的预测上限。临时快照服务于本轮回退，与[跨请求复用的前缀快照](#model-cache-timing)分开管理。见 [TP-04AO6](../../project/TODO.md#tp-04ao6)。
+- **进度确认。** 按[第 10.3 项](#hybrid-cache-progress)核对同一请求、同一资源代次的三类缓存。只有它们都对应目标前缀，才能确认该位置的计算进度。恢复不完整时隔离受影响的状态，按[已有恢复规则](#model-cache-restore)处理。见 [TP-04AO7](../../project/TODO.md#tp-04ao7)。
+
+**线程后端移植参考。** [有效输入长度 qwen3_5.cpp:16081](../../src/models/qwen3_5.cpp#L16081-L16090)、[KV 页与尾页长度 qwen3_5.cpp:15650](../../src/models/qwen3_5.cpp#L15650-L15693)、[快照空间安排 qwen3_5.cpp:15799](../../src/models/qwen3_5.cpp#L15799-L15809)、[按请求选择快照和恢复本卡状态 qwen3_5.cpp:16169](../../src/models/qwen3_5.cpp#L16169-L16216)。
+
+预测和验证所需的计算量由[公共调度器统一安排](#mtp-budget)，各卡按[第 11.8 项](#mtp-tp-graph)保持接受结果和有效前缀一致。
+
+<a id="mtp-budget"></a>
+
+### 11.7 MTP 调度预算（已确认）
+
+**2026-12-26 用户确认采用方案 C。主模型按每个请求实际参与验证的候选数 K 加 1 个基本解码位置计入本轮 Token 预算，预测网络的资源独立管理。** WeaveInfer 进程后端由每个副本的 C++ 公共请求调度器统一分配预算，所有模型共用这一规则。
+
+1. **先保障基本解码。** 在本轮资源允许的范围内，先为每个可执行的解码请求安排 1 个基本位置。额外候选不得挤占其他请求的基本解码机会。该位置已包含在验证输入中，无需再单独执行一次普通 Decode。见 [TP-04AP1](../../project/TODO.md#tp-04ap1)。
+2. **用余量安排验证。** 每多验证 1 个候选，就从[副本的每轮预算](#round-token-counting)中再扣 1 个位置。若已为该请求计入基本位置，只需追加 K 个位置，合计 `K + 1`。余量不足时缩小参与验证的候选数。混排时仍遵守[运行中 Prefill 的跨轮公平性规则](#running-fairness)。见 [TP-04L12g](../../project/TODO.md#tp-04l12g)。
+3. **单独管理预测资源。** 调度器结合[配置和执行器上限](#mtp-verification)、[可用 KV 页](#kv-page-capacity)、[临时快照容量](#mtp-cache-rollback)及工作区容量调整预测数量。预测网络消耗的计算和存储资源仍需核算，预测位置不再从主模型 Token 预算中扣减。见 [TP-04AN3](../../project/TODO.md#tp-04an3)、[TP-04AP4](../../project/TODO.md#tp-04ap4)。
+4. **按实际验证范围计数。** K 取送入主模型验证的候选数量。配置上限、预测数量、最终接受数量和新增输出数量分别记录。验证完成后，即使部分候选被拒绝，[缓存回退](#mtp-cache-rollback)也不会返还已消耗的计算预算。
+
+<a id="fig-mtp-budget"></a>
+
+**图 115　主模型按 K + 1 计数，预测资源独立管理**
+
+```mermaid
+flowchart TD
+    Scheduler["C++ 公共请求调度器"] --> Base["先保障基本解码<br/>本请求的 X 计 1 个位置"]
+    Scheduler --> Draft["独立检查预测资源<br/>执行器上限、KV 页、快照和工作区"]
+    Base --> Extra["本轮可用于额外验证的余量"]
+    Extra --> Select["确定送入主模型验证的候选数 K"]
+    Draft --> Select
+    Select --> Verify["验证 A、B、C、D 时 K = 4<br/>主模型处理 X、A、B、C、D"]
+    Verify --> Total["主模型预算合计 1 + 4 = 5"]
+    style Draft fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Total fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+以[图 113](#fig-mtp-verification)为例，预测网络给出 4 个候选。下表假设未触发停止条件。
+
+| 本轮安排与验证结果 | 参与验证的候选数 K | 主模型预算 | 新增输出 |
+| --- | ---: | ---: | --- |
+| 验证前受余量限制，只验证 A、B，均接受 | 2 | 3 | A、B 和 1 个额外 Token |
+| 验证 A、B、C、D，拒绝 C | 4 | 5 | A、B、F |
+| 验证 A、B、C、D，全部接受 | 4 | 5 | A、B、C、D、E |
+
+前两种情况都输出 3 个 Token。第一种在验证前缩短了输入，节省 2 个主模型位置。第二种在验证后才知道 C 不匹配，主模型已经算完全部 5 个位置。
+
+**后续优化。** 参考 DeepInfer 公开离线版的[耗时统计 mtp_varlen.hpp:146](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/csrc/engine/mtp_varlen.hpp#L146-L158)和[验证规模选择 mtp_varlen.hpp:251](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/csrc/engine/mtp_varlen.hpp#L251-L279)，后续结合候选接受概率和实测耗时动态选择 K。选定后仍按 `K + 1` 计数，见 [TP-04AP5](../../project/TODO.md#tp-04ap5)。
+
+<a id="mtp-round-fallback"></a>
+
+**按轮切换 MTP 与普通 Decode（已确认）**
+
+**2026-12-26 用户确认，已启用且支持 MTP 的请求，由进程后端的 C++ 公共请求调度器在每轮执行前选择解码方式。** 资源不足时先缩小预测数量，只够基本解码时临时执行一步普通 Decode。用户配置的预测上限保持不变。显式要求 MTP 但模型不支持时，仍按[能力校验规则](#mtp-architecture)报错。
+
+| 本轮该请求可用的资源 | 调度决定 | 主模型计入的 Token 数 |
+| --- | --- | ---: |
+| 可完成基本解码和全部计划候选的验证，预测状态就绪 | 按计划执行 MTP | `K + 1` |
+| 只能支持部分候选，预测状态就绪 | 缩小预测数量，按实际验证的候选数 K 执行 MTP | `K + 1` |
+| 可以基本解码，但无法再安排 1 个候选，或预测状态尚未就绪 | 普通 Decode，`K = 0` | 1 |
+| 连基本解码所需的预算或资源都不足 | [暂缓本轮调度](#kv-running-delay)，保留进度 | 0 |
+
+**恢复条件。** 每轮重新评估。只要可以额外验证至少 1 个候选，且预测资源充足、MTP 状态已与当前请求的有效前缀和下一轮输入对齐，就自动恢复 MTP。见 [TP-04AP2](../../project/TODO.md#tp-04ap2)、[TP-04AP2a](../../project/TODO.md#tp-04ap2a)。
+
+<a id="fig-mtp-round-fallback"></a>
+
+**图 116　同一请求按轮切换 MTP 与普通 Decode**
+
+假设预测上限为 4，请求持续生成，其他执行条件均满足。图中每轮的可用位置包含该请求的 1 个基本解码位置，K 表示送入主模型验证的候选数。
+
+```mermaid
+flowchart TD
+    First["第 1 轮 · 可用 5 个位置<br/>MTP，K = 4"] --> Shrink["第 2 轮 · 可用 3 个位置<br/>缩小预测数量，K = 2"]
+    Shrink --> Normal["第 3 轮 · 可用 1 个位置<br/>普通 Decode，K = 0"]
+    Normal --> Resume["第 4 轮 · 可用 5 个位置，预测状态已就绪<br/>自动恢复 MTP，K = 4"]
+    Resume --> Next["第 5 轮 · 可用 5 个位置<br/>继续 MTP，K = 4"]
+    style Normal fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Resume fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+**切换时保持生成连续。** 图中请求始终保持 `RUNNING + DECODE`，无需重新排队或重复 Prefill。若第 3 轮普通 Decode 处理 `X` 并生成 `Y`，主模型缓存推进到 `X`，第 4 轮以 `Y` 为输入继续计算。按[已确认的缓存进度](#hybrid-cache-progress)衔接预测状态，丢弃失效候选，保留请求的采样状态和停止条件，避免重复或遗漏 Token。验证后若拒绝候选，仍按[第 11.6 项](#mtp-cache-rollback)恢复缓存。见 [TP-04AP2b](../../project/TODO.md#tp-04ap2b)。
+
+<a id="mtp-budget-open"></a>
+<a id="mtp-startup-budget"></a>
+
+**启动预算下限（已确认）。** 2026-12-26 用户确认，启用 MTP 后，每个推理副本仍按[第 5.3.7 项](#running-prefill-gap)校验 `max_batched_tokens >= max_batch - 1 + L`。自动计算和用户指定的上限都按[有效配置](#fig-round-token-limit)校验。每个解码请求按 1 个基本位置计算，预测数量上限不计入启动门槛。见 [TP-04AP3](../../project/TODO.md#tp-04ap3)。
+
+**运行时按余量验证候选。** 调度器先保障基本解码和[运行中 Prefill 的续算机会](#running-fairness)，再按剩余预算和预测资源确定各请求的 K。余量不足时[缩小预测数量或回退到普通 Decode](#mtp-round-fallback)。启动校验通过只说明每轮 Token 上限满足基本推进需求，实际可验证的候选数还受 KV 页、快照和工作区等资源限制。
+
+<a id="fig-mtp-startup-budget"></a>
+
+**图 117　启动预算下限与本轮 MTP 验证用量**
+
+沿用最大并发数为 8、`L = 2` 的例子。假设 7 个解码请求各最多预测 4 个候选，另 1 个运行中的 Prefill 请求本轮处理 2 个 Token，其他资源充足。
+
+```mermaid
+flowchart TD
+    Base["7 个请求各解码一步<br/>另 1 个请求续算 2 个 Prefill Token"] --> Limit["启动预算下限<br/>7 × 1 + 2 = 9"]
+    Limit --> Small["每轮上限为 9<br/>本轮无额外验证位置"]
+    Limit --> Large["每轮上限为 37<br/>本轮可额外验证 28 个候选"]
+    Small --> Decode["7 个请求执行普通 Decode<br/>本轮合计 9 个位置"]
+    Large --> Verify["7 个请求各验证 4 个候选<br/>本轮合计 7 × 5 + 2 = 37 个位置"]
+    style Limit fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Decode fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Verify fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+两种配置都满足启动下限。若每轮上限为 9，下一轮只有 1 个解码请求且预测状态就绪，验证 4 个候选只需 5 个位置，同样可以恢复 MTP。
+
+<a id="mtp-tp-graph"></a>
+
+### 11.8 MTP 多卡执行与 CUDA Graph 适配（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端的 MTP 复用公共 TP 通信、采样和 CUDA Graph 机制。** 同一 TP 组对同一请求使用相同的候选序列、接受结果和有效前缀。每个 GPU Worker 独立管理本卡缓存、计算图和固定缓冲区。普通 DP 的各副本独立执行，Attention DP/EP 在 TP=1 时沿用[请求归属规则](#parallel-weight-layout)。
+
+**同一 TP 组如何验证和续算**
+
+1. **统一验证输入。** C++ 请求调度器按[本轮预算](#mtp-budget)逐请求确定候选数 K，协调器下发一致的请求顺序和各请求的 K。模型执行器决定预测网络的权重切分与计算方式。参与卡通过[公共通信模块](#ipc-collectives)交换必要的数据，按同一顺序用上轮输出 X 和 K 个候选执行本卡的主模型分片。见 [TP-04AQ1](../../project/TODO.md#tp-04aq1)。
+2. **统一接受结果。** 沿用[普通 TP 的两条采样路径](#tp-sampling)。通过 MTP 一致性验证的路径允许各卡独立计算。未经验证或无法保证一致时，由组内 Rank 0 决定并广播后续计算所需的候选和接受结果。各卡按请求使用相同的接受长度、有效输出和停止决定。仅 Rank 0 向协调器异步回报有效输出，各卡分别报告进度、资源变化和故障。见 [TP-04AQ2](../../project/TODO.md#tp-04aq2)。
+3. **各卡独立处理缓存。** 各卡按[第 11.6 项](#mtp-cache-rollback)将本卡 KV、卷积历史和递归状态保留或恢复至同一有效前缀。协调器按[第 10.5 项](#hybrid-multi-gpu)确认公共进度。同一请求的结果出现分歧时停止受影响的续算并上报。正常推理不逐轮查询全组，不增加逐层或逐轮的全组屏障。见 [TP-04AQ3](../../project/TODO.md#tp-04aq3)。
+
+<a id="fig-mtp-tp-verify"></a>
+
+**图 118　TP4 验证同一候选序列，各卡保留同一前缀**
+
+沿用[图 113](#fig-mtp-verification)的贪心采样示例，假设未触发停止条件。四张卡协作验证同一请求，主模型预算合计 5 个位置。
+
+```mermaid
+flowchart TD
+    Input["上轮输出 X，候选 A、B、C、D<br/>全组验证输入相同"] --> R0["Rank 0<br/>本卡前向"]
+    Input --> R1["Rank 1<br/>本卡前向"]
+    Input --> R2["Rank 2<br/>本卡前向"]
+    Input --> R3["Rank 3<br/>本卡前向"]
+    R0 --> Result["各卡得到相同决定<br/>接受 A、B，拒绝 C，丢弃 D，补充 F"]
+    R1 --> Result
+    R2 --> Result
+    R3 --> Result
+    Result --> Cache["各卡独立处理本卡缓存<br/>本轮保留 X、A、B"]
+    Cache --> Next["本卡依赖满足后从 F 续算"]
+    Result -.-> Report["仅 Rank 0 异步回报<br/>本轮输出 A、B、F"]
+    style Result fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+**主模型验证如何使用 CUDA Graph**
+
+先用 Eager 验证 MTP 的预测、验证、接受和缓存回退流程。接入 CUDA Graph 后，首版仅捕获主模型批量验证前向。候选预测使用 Eager，接受判断、缓存提交与回退、结果回报均在图外执行。各执行器通过[公共捕获接口](#graph-capture-replay)预热并持有本卡的验证图，单独管理 MTP 验证规格。见 [TP-04AQ4](../../project/TODO.md#tp-04aq4)。
+
+**选图同时检查请求数和每请求验证长度。** 例如，4 个请求各验证 4 个候选时，需要能处理 4 个请求、每请求 5 个位置的验证图。普通 Decode 的 Graph 4 每请求只有 1 个位置，不能直接复用。首版按同批等长的验证输入匹配全组共同支持的规格，同时检查布局、缓存映射、设备地址、[固定缓冲区](#graph-buffers)及集合通信依赖。各卡按[第 11.3 项](#graph-tp-execution)统一执行模式和通信顺序。见 [TP-04AQ5](../../project/TODO.md#tp-04aq5)。
+
+<a id="fig-mtp-graph-selection"></a>
+
+**图 119　TP 组为主模型验证选择 CUDA Graph 或 Eager**
+
+以下流程假设全组尚未提交主模型验证前向，且允许使用 Eager。
+
+```mermaid
+flowchart TD
+    Plan["本轮 MTP 验证计划<br/>请求顺序与各请求的 K"] --> Length{"各请求的验证长度 K + 1 相同？"}
+    Length -->|是| Match{"全组有匹配请求数与验证长度的图<br/>且满足回放条件？"}
+    Length -->|否| Eager["全组执行 Eager 验证<br/>保留各请求实际候选"]
+    Match -->|否| Eager
+    Match -->|是| Graph["各卡更新输入与映射<br/>回放本卡验证图"]
+    Graph --> Commit["按请求判断接受范围<br/>处理本卡缓存并提交有效输出"]
+    Eager --> Commit
+    style Graph fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Eager fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+**两种回退的区别**
+
+| 触发条件 | 本轮处理 | 主模型计数 |
+| --- | --- | --- |
+| 已安排候选，验证长度不同或无共同兼容图 | 提交前全组统一改用 Eager，保留原候选及验证范围 | 每请求仍为 `K + 1` |
+| [本轮资源只够基本解码](#mtp-round-fallback) | 该请求执行普通 Decode，K 为 0 | 1 |
+
+计划下发后，发现图失效的 Worker 须上报协调器，禁止单卡自行切换。只有确认全组尚未提交验证前向时，才能统一回退到 Eager。若任一卡已提交或提交状态不明，按[故障中止规则](#stop-coordination)处理，禁止直接重发或重复写入缓存。见 [TP-04AQ6](../../project/TODO.md#tp-04aq6)。
+
+**后续评估。** 分别评估[候选预测等阶段的捕获](../../project/TODO.md#tp-04aq7)、[变长验证图](../../project/TODO.md#tp-04aq8)和[填充位置隔离](../../project/TODO.md#tp-04aq9)。[实际捕获规格](../../project/TODO.md#tp-04aq10)结合显存占用、预热时间、回放覆盖率及端到端性能确定。
 
 <a id="model-integration"></a>
 
@@ -3831,7 +4263,7 @@ flowchart TD
 
 **图 45　启动时确定上限与运行时逐轮分配**
 
-[第 5.3.2 项](#round-token-limit)区分启动时确定的上限和每轮实际安排的 Token 数量。校验[普通 Decode 的预算下限](#running-prefill-gap)时，图中的 L 取该副本支持的各类请求所需最小合法 Prefill 块长的最大值。自动计算算法和配置冲突处理方式留待[统一讨论](#startup-memory-plan)。
+[第 5.3.2 项](#round-token-limit)区分启动时确定的上限和每轮实际安排的 Token 数量。[普通 Decode](#running-prefill-gap) 和 [MTP](#mtp-startup-budget) 共用图中的启动校验。L 取该副本支持的各类请求所需最小合法 Prefill 块长的最大值。自动计算算法和配置冲突处理方式留待[统一讨论](#startup-memory-plan)。
 
 ```mermaid
 flowchart TD
@@ -3841,7 +4273,7 @@ flowchart TD
     Manual --> Limit
     Limit --> Check{"每轮 Token 上限是否达到<br/>最大并发数 − 1 + L？"}
     Check -->|否| Conflict["配置不满足预算下限"]
-    Check -->|是| Plan["按实际需求优先安排普通 Decode<br/>Prefill 动态使用余量"]
+    Check -->|是| Plan["优先保障基本解码和运行中 Prefill 续算<br/>按余量安排额外候选验证等任务"]
     Plan --> Execute["执行本轮计划"]
     Execute -->|下一轮沿用上限| Plan
     style Limit fill:#e5efff,stroke:#4172ae,color:#173a65

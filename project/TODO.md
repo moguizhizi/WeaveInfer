@@ -414,7 +414,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L12d](#tp-04l12d) | [5.3.2 第 4 项 普通 Decode 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认，待实现 | 待验证 | 未验收 | 普通解码每个请求每步通常计 1 个 Token |
 | [TP-04L12e](#tp-04l12e) | [5.3.2 第 4 项 Prefix Cache 命中计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认，待实现 | 待验证 | 未验收 | 排除完整复用且无需重算的位置 |
 | [TP-04L12f](#tp-04l12f) | [5.3.2 第 4 项 抢占后重算计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认，待实现 | 待验证 | 未验收 | 重算位置在重新计算的轮次计入一次 |
-| [TP-04L12g](#tp-04l12g) | [5.3.2 第 4 项 MTP 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认原则，细节待讨论 | 待确定验证方案 | 未验收 | 按计划安排的计算和验证位置计入 |
+| [TP-04L12g](#tp-04l12g) | [5.3.2 第 4 项 MTP 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认[方案 C](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)，待实现 | 待验证 | 未验收 | 主模型按实际参与验证的候选数 K 加 1 计数。核对基本位置只计一次，验证后拒绝候选不退还预算 |
 | [TP-04L13a](#tp-04l13a) | [5.3.2 第 1 项 每副本独立预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已确认默认启用，待实现 | 待验证 | 未验收 | 核对各副本独立扣减本轮额度，互不借用 |
 | [TP-04L13b](#tp-04l13b) | [5.3.2 第 1 项 跨轮额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已确认，待实现 | 待验证 | 未验收 | 核对本轮未用额度不累积到下一轮 |
 | [TP-04L13c](#tp-04l13c) | [5.3.2 第 1 项 TP 组内计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已确认，待实现 | 待验证 | 未验收 | 核对同一次计算只按请求安排的 Token 数扣减一次 |
@@ -613,6 +613,60 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AH](#tp-04ah) | [9.10 Qwen3.5 普通 DP 副本权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-dp-weights) | 已确认副本独立加载、内部沿用 TP 规则，待实现 | 待验证 | 未验收 | 核对每个副本独立覆盖完整模型，输入 Embedding 与 LM Head 按本副本的 TP 规模切分 |
 | [TP-04AH1](#tp-04ah1) | [9.10 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认 TP=1 时各卡完整复制路由专家以外的权重，待实现 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
+| [TP-04AJ1](#tp-04aj1) | [11.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 沿用公共框架分工，待接入进程后端 | 待验证 | 未验收 | 核对公共流程与模型专有前向分离，图和固定缓冲区归属本卡模型实例 |
+| [TP-04AJ2](#tp-04aj2) | [11.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认加载后在预热阶段捕获，待实现 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
+| [TP-04AJ3](#tp-04aj3) | [11.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认更新本轮输入后回放，待实现 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
+| [TP-04AJ4](#tp-04aj4) | [11.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已确认首版 Prefill 使用 Eager，Decode 无兼容图时安全回退，待实现 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
+| [TP-04AJ5](#tp-04aj5) | [Prefill 的 CUDA Graph 适用性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 后续优化，待讨论 | 待确定验证方案 | 未验收 | 分析整段与分块 Prefill 的可复用性、捕获成本及实际收益，独立于首版 Decode 回放验收 |
+| [TP-04AK1](#tp-04ak1) | [11.2 普通 Decode 动态批次选图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection) | 已确认精确匹配优先，允许补齐时向上选最小兼容规格，待实现 | 待验证 | 未验收 | 核对实际请求数、可用规格与选中的图，跳过不兼容的规格 |
+| [TP-04AK2](#tp-04ak2) | [11.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认填充位置与真实请求隔离，待实现 | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
+| [TP-04AK3](#tp-04ak3) | [11.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认支持仅精确匹配模式，待实现 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
+| [TP-04AK4](#tp-04ak4) | [11.2 捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 具体规格待实测确定 | 待验证 | 未验收 | 比较候选规格的显存占用、预热时间、回放覆盖率、延迟和吞吐量 |
+| [TP-04AL1](#tp-04al1) | [11.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认各卡持有本卡图，预热时确认共同规格，待实现 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
+| [TP-04AL2](#tp-04al2) | [11.3 TP 组统一执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 已确认执行前统一选择模式，各卡独立推进，待实现 | 待验证 | 未验收 | 核对各卡模式、批次规格和请求排列一致，无逐轮全组查询或额外同步屏障 |
+| [TP-04AL3](#tp-04al3) | [11.3 图内集合通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认支持捕获满足条件的集合通信，待实现 | 待验证 | 未验收 | 核对各卡回放对应同一次集合捕获，通信顺序及归约结果正确 |
+| [TP-04AL4](#tp-04al4) | [11.3 TP 组执行前回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 已确认安全回退时全组使用 Eager，待实现 | 待验证 | 未验收 | 无共同兼容图且允许回退时，核对全组尚未提交前向，各卡用原始批次执行一次 |
+| [TP-04AL5](#tp-04al5) | [11.3 执行计划下发后图失效](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认禁止单卡切换和盲目重发，待实现 | 待验证 | 未验收 | 模拟其他卡可能已提交的情况，核对故障上报、中止及防止重复写入 |
+| [TP-04AL6](#tp-04al6) | [分段 CUDA Graph 的本地模式选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 后续评估，待讨论 | 待确定验证方案 | 未验收 | 集合通信放在图外时，评估各卡独立选择本地计算模式的可行性 |
+| [TP-04AM1](#tp-04am1) | [11.4 公共 MTP 框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认全项目共用，待实现 | 待验证 | 未验收 | 核对候选管理、接受规则和结果提交共用同一流程，公共层无模型专有分支 |
+| [TP-04AM2](#tp-04am2) | [11.4 GPU Worker 内的 MTP 流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已确认由 Worker 组织预测与验证，待实现 | 待验证 | 未验收 | 跟踪候选生成、主模型验证和结果反馈，核对未接受的候选不会推进生成进度 |
+| [TP-04AM3](#tp-04am3) | [11.4 MTP 调度与预算分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认由 C++ 请求调度器统一安排，待实现 | 待验证 | 未验收 | 核对请求选择、预测数量及预算均来自调度计划，计数细节见 [TP-04L12g](#tp-04l12g) |
+| [TP-04AM4](#tp-04am4) | [11.4 MTP 批次计划传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已确认优先扩展 ExecuteBatch，待实现 | 待验证 | 未验收 | 核对一轮计划可以驱动多个候选的计算，无需逐候选往返协调进程 |
+| [TP-04AM5](#tp-04am5) | [11.4 MTP 专有代码隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认按模型架构版本和类型独立实现，待实现 | 待验证 | 未验收 | 核对稠密和 MoE 执行器各自维护网络、权重、前向和专有状态，无交叉依赖 |
+| [TP-04AM6](#tp-04am6) | [11.4 MTP 能力校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认依据加载时上报的能力启用，待实现 | 待验证 | 未验收 | 核对实际可用能力，显式要求 MTP 而无法支持时须明确报错 |
+| [TP-04AM7](#tp-04am7) | [11.4 未启用 MTP 的普通 Decode](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认沿用原流程，待实现 | 待验证 | 未验收 | 关闭 MTP 时核对普通 Decode 的实际路径、生成结果和请求进度 |
+| [TP-04AN1](#tp-04an1) | [11.5 MTP 预测数量配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认复用现有参数，待实现 | 待验证 | 未验收 | 默认关闭，正整数为每请求每轮的候选数量上限 |
+| [TP-04AN2](#tp-04an2) | [11.5 执行器预测数量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认按执行路径上报，待实现 | 待验证 | 未验收 | 核对各执行器的实际预测上限，公共框架不固定具体模型的上限 |
+| [TP-04AN3](#tp-04an3) | [11.5 按资源调整预测数量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认可逐请求动态缩小，待实现 | 待验证 | 未验收 | 按[第 11.7 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)核对 Token 余量、KV 页、临时快照容量及执行器上限 |
+| [TP-04AN4](#tp-04an4) | [11.5 Qwen3.5 链式预测](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认由执行器按顺序预测，待实现 | 待验证 | 未验收 | 核对后续候选使用前一步的预测结果和相应隐藏状态 |
+| [TP-04AN5](#tp-04an5) | [11.5 主模型批量验证](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认一次验证前向，待实现 | 待验证 | 未验收 | 核对每个请求的 K 个候选与 K+1 个验证位置逐一对应 |
+| [TP-04AN6](#tp-04an6) | [11.5 贪心采样的接受与输出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认严格匹配连续前缀，待实现 | 待验证 | 未验收 | 覆盖首个拒绝、中途拒绝和全部接受，核对替换或额外输出 |
+| [TP-04AN7](#tp-04an7) | [11.5 MTP 逐 Token 停止](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认沿用普通生成的停止规则，待实现 | 待验证 | 未验收 | 核对 EOS、指定停止 Token、输出及上下文长度限制 |
+| [TP-04AN8](#tp-04an8) | [11.5 MTP 随机采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认保持目标分布，具体算法待评估 | 待确定验证方案 | 未验收 | 评估接受和拒绝后的补采样对主模型目标分布的影响 |
+| [TP-04AO1](#tp-04ao1) | [11.6 MTP 有效输入前缀](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 首个或中途拒绝时，缓存止于最后一个有效输入 |
+| [TP-04AO2](#tp-04ao2) | [11.6 全部接受时保留缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 无需回退或重算，额外输出留作下一轮输入 |
+| [TP-04AO3](#tp-04ao3) | [11.6 MTP 的 KV 页回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 保留含有效输入的尾页，安全归还多余页 |
+| [TP-04AO4](#tp-04ao4) | [11.6 MTP 卷积历史恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 逐层对照普通 Decode 在相同位置的卷积历史 |
+| [TP-04AO5](#tp-04ao5) | [11.6 MTP 递归状态恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 逐层对照普通 Decode 在相同位置的递归状态 |
+| [TP-04AO6](#tp-04ao6) | [11.6 MTP 临时快照容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 核对预测上限内的各个回退位置都有可用快照 |
+| [TP-04AO7](#tp-04ao7) | [11.6 MTP 回退后的缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 三类缓存对应同一前缀后才确认进度 |
+| [TP-04AP1](#tp-04ap1) | [11.7 基本解码优先](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget) | 已确认，待实现 | 待验证 | 未验收 | 多个请求竞争预算时，MTP 额外预测不得挤占其他请求的基本解码额度 |
+| [TP-04AP2](#tp-04ap2) | [11.7 本轮预算不足时的普通 Decode 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 已确认，待实现 | 待验证 | 未验收 | 先缩小预测数量，只够基本解码时执行一步普通 Decode，基本解码也无法执行时暂缓 |
+| [TP-04AP2a](#tp-04ap2a) | [11.7 普通 Decode 后自动恢复 MTP](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 已确认，待实现 | 待验证 | 未验收 | 每轮重新评估资源，预测状态与当前请求进度对齐后才能恢复 MTP |
+| [TP-04AP2b](#tp-04ap2b) | [11.7 解码方式切换时的生成连续性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 已确认，待实现 | 待验证 | 未验收 | 核对输入、缓存进度和采样状态连续，切换不改变请求阶段或用户配置 |
+| [TP-04AP3](#tp-04ap3) | [11.7 MTP 启动预算下限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-startup-budget) | 已确认，待实现 | 待验证 | 未验收 | 启用 MTP 后沿用每轮 Token 上限 ≥ 最大并发数 − 1 + L，预测数量上限不提高启动门槛 |
+| [TP-04AP4](#tp-04ap4) | [11.7 MTP 预测资源独立管理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget) | 已确认，待实现 | 待验证 | 未验收 | 单独核对预测计算、KV 页、临时快照和工作区，预测位置不再扣减主模型预算 |
+| [TP-04AP5](#tp-04ap5) | [11.7 按接受概率和耗时调整验证规模](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget) | 已确认后续优化方向，待实现 | 待确定验证方案 | 未验收 | 保障基本解码后按可用资源动态选择验证数量 K，主模型仍按 `K + 1` 计数 |
+| [TP-04AQ1](#tp-04aq1) | [11.8 TP 组的 MTP 验证输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认，待实现 | 待验证 | 未验收 | 核对同一请求各卡的候选数量、Token ID 和验证顺序 |
+| [TP-04AQ2](#tp-04aq2) | [11.8 TP 组的 MTP 接受结果](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify) | 已确认，待实现 | 待验证 | 未验收 | 核对各卡接受长度、最终输出和停止决定一致，仅 Rank 0 回报有效输出 |
+| [TP-04AQ3](#tp-04aq3) | [11.8 TP 组的 MTP 有效缓存进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify) | 已确认，待实现 | 待验证 | 未验收 | 各卡独立恢复到同一有效输入前缀，按同一 Token 续算 |
+| [TP-04AQ4](#tp-04aq4) | [11.8 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认，待实现 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
+| [TP-04AQ5](#tp-04aq5) | [11.8 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已确认，待实现 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
+| [TP-04AQ6](#tp-04aq6) | [11.8 MTP 验证前的 Eager 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已确认，待实现 | 待验证 | 未验收 | 无共同兼容图或验证长度不同时，全组在提交前保留原候选执行 Eager |
+| [TP-04AQ7](#tp-04aq7) | [11.8 MTP 预测阶段的图捕获评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估候选预测等阶段进一步捕获的可行性和收益 |
+| [TP-04AQ8](#tp-04aq8) | [11.8 MTP 变长验证图评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估同一批次各请求验证长度不同时的图回放 |
+| [TP-04AQ9](#tp-04aq9) | [11.8 MTP 验证图的填充隔离评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估 Padding 对候选、采样及缓存状态的影响 |
+| [TP-04AQ10](#tp-04aq10) | [11.8 MTP 验证图的捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 按请求数和验证长度评估预热成本、显存占用、覆盖率与实际性能 |
 
 ### Attention DP/EP
 
@@ -1902,7 +1956,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l12g"></a>
 
-**TP-04L12g｜MTP 计数**　后续结合 MTP 设计确定各计算和验证位置的计数细节及多 Token 执行时的预算下限，核对调度计划与预算记录，区分实际安排的位置和最终接受的 Token 数。
+**TP-04L12g｜MTP 计数**　2026-12-26 用户在[第 11.7 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)确认方案 C。按[图 115](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-budget)核对每个请求主模型预算为 `K + 1`，已计入基本位置时只追加 K。预测 4 个候选，验证前缩至 2 个时计 3。全部送入验证时计 5，即使第 3 个被拒绝、最终只输出 3 个 Token，仍计 5。对照调度计划和实际验证输入，核对同一批次各请求的用量合计。预测资源见 [TP-04AP4](#tp-04ap4)，启动预算下限见 [TP-04AP3](#tp-04ap3)。
 
 <a id="tp-04l13a"></a>
 
@@ -2186,7 +2240,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l26f"></a>
 
-**TP-04L26f｜普通 Decode 后的 Prefill 可用预算**　2026-12-25 用户确认通过[启动校验](#tp-04l26c)处理余量持续不足的问题，运行时不固定预留 Token，暂不增加额外公平调度机制。设最大并发数为 8、L 为 2、预算为 9，其他资源充足。7 个普通 Decode 请求各执行一步后，核对最小分块为 2 的 Prefill 请求可继续计算。只有 3 个普通 Decode 请求时余量为 6，没有 Prefill 时 8 个普通 Decode 请求均可执行。MTP 等多 Token 执行模式另行讨论。
+**TP-04L26f｜普通 Decode 后的 Prefill 可用预算**　2026-12-25 用户确认通过[启动校验](#tp-04l26c)处理余量持续不足的问题，运行时不固定预留 Token，暂不增加额外公平调度机制。设最大并发数为 8、L 为 2、预算为 9，其他资源充足。7 个普通 Decode 请求各执行一步后，核对最小分块为 2 的 Prefill 请求可继续计算。只有 3 个普通 Decode 请求时余量为 6，没有 Prefill 时 8 个普通 Decode 请求均可执行。启用 MTP 后的预算下限见 [TP-04AP3](#tp-04ap3)。
 
 <a id="tp-04l27"></a>
 
@@ -2536,7 +2590,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s28"></a>
 
-**TP-04S28｜CUDA Graph 固定缓冲区的生命周期**　2026-12-24 用户确认[固定缓冲区的六条管理原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers)。按[图 38](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-buffers)核对同一张图连续服务请求 A、B 时地址保持稳定，输入更新后输出正确，并发回放不会相互覆盖。重新分配时，核对停止相关回放、确认在途访问结束、旧图失效和重新捕获的顺序。销毁图或卸载模型时，核对仍有其他使用者或在途访问的缓冲区不会提前释放。捕获策略、批次规格和回放优化留到第 11 大项讨论。
+**TP-04S28｜CUDA Graph 固定缓冲区的生命周期**　2026-12-24 用户确认[固定缓冲区的六条管理原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers)。按[图 38](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-buffers)核对同一张图连续服务请求 A、B 时地址保持稳定，输入更新后输出正确，并发回放不会相互覆盖。重新分配时，核对停止相关回放、确认在途访问结束、旧图失效和重新捕获的顺序。销毁图或卸载模型时，核对仍有其他使用者或在途访问的缓冲区不会提前释放。捕获与回放见[第 11.1 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay)，动态批次适配见[第 11.2 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)。
 
 <a id="tp-04t"></a>
 
@@ -2699,6 +2753,222 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ai"></a>
 
 **TP-04AI｜模型休眠与唤醒**　2026-12-26 将[模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep)保留为独立讨论事项。后续评估需要临时释放哪些显存、保留哪些恢复信息以及何时可以恢复接单。首轮 [TP-04Q3](#tp-04q3) 仅覆盖卸载当前模型。
+
+<a id="tp-04aj1"></a>
+
+**TP-04AJ1｜CUDA Graph 公共机制与执行器分工**　根据 2026-12-26 确认的[第 11.1 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay)和[模型实现边界](#tp-04b13)，核对公共框架提供捕获、实例化、回放和销毁流程，执行器提供本模型前向及匹配条件。检查各 Worker 只使用本卡模型实例的图和缓冲区。稠密与 MoE 执行器独立性见 [TP-04B15](#tp-04b15)，固定缓冲区生命周期见 [TP-04S28](#tp-04s28)。
+
+<a id="tp-04aj2"></a>
+
+**TP-04AJ2｜普通 Decode 预热捕获**　2026-12-26 用户确认[预热阶段提前捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay)。从正式进程入口启用 CUDA Graph，核对模型加载、示例输入预热、普通 Decode 前向捕获及实例化的顺序。检查首个正式请求的计算起点和输出与相同条件的 Eager 对照相符，预热用的 KV、卷积历史和递归状态未混入请求。
+
+<a id="tp-04aj3"></a>
+
+**TP-04AJ3｜匹配的 Decode 批次回放**　2026-12-26 用户确认[匹配后回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay)。选择满足同一图规格的连续两轮普通 Decode，记录实际回放、每个请求的输入 Token、位置、缓存映射和完成进度。分别核对两轮读取本轮输入，逐请求与相同条件的 Eager 生成结果比对。计算进度见 [TP-04D7](#tp-04d7)，输入归属见 [TP-04B7](#tp-04b7)。
+
+<a id="tp-04aj4"></a>
+
+**TP-04AJ4｜执行前选择 Eager**　2026-12-26 用户确认[首版执行范围和安全回退条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay)。在允许使用 Eager 的进程配置下分别安排整段 Prefill、分块 Prefill 和[按第 11.2 项仍无兼容图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)的普通 Decode。覆盖超出最大捕获规格和无法安全回放的情况。检查每段只执行一次 Eager 前向，输出、三类缓存和进度与直接使用 Eager 的对照相符。已提交且结果不明的操作沿用[公共错误处置](#tp-04b12)，禁止直接重发。
+
+<a id="tp-04aj5"></a>
+
+**TP-04AJ5｜Prefill 的 CUDA Graph 适用性**　[第 11.1 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay)规定首版 Prefill 采用 Eager。后续评估不同输入长度、分块大小下可重复使用的计算范围，对照 Eager 比较额外显存占用、预热时间和首个 Token 延迟，再决定是否扩展捕获范围。
+
+<a id="tp-04ak1"></a>
+
+**TP-04AK1｜普通 Decode 动态批次选图**　2026-12-26 用户确认[第 11.2 项的公共选图规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection)。沿用[预热捕获](#tp-04aj2)，以 1、2、4、8 为示例规格。启用 Padding 且各规格兼容时，实际请求数为 4、3、5 的批次应分别选择规格 4、4、8。若规格 4 不兼容而规格 8 可用，3 个请求应选择规格 8。无兼容图时按[执行前回退](#tp-04aj4)核对。
+
+<a id="tp-04ak2"></a>
+
+**TP-04AK2｜填充位置的状态隔离**　2026-12-26 用户确认[填充位置必须与真实请求隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)。连续用同一张规格 4 的图处理 A、B、C、D，随后 D 退出，本轮只处理 A、B、C，下一轮 E 加入。与相同输入及采样参数的无填充对照逐请求比较 KV Cache、卷积历史、递归状态、采样状态和输出。核对填充位置不消耗真实请求的随机数、不产生输出或推进进度，E 不继承 D 的状态。
+
+<a id="tp-04ak3"></a>
+
+**TP-04AK3｜关闭 Padding**　2026-12-26 用户确认[保留仅精确匹配模式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)。在允许回退到 Eager 的配置下，保持捕获规格 1、2、4、8 不变，关闭 Padding。核对 4 个请求仍回放规格 4 的图，3 个请求直接执行 Eager，恢复 Padding 后 3 个请求可使用兼容的规格 4。
+
+<a id="tp-04ak4"></a>
+
+**TP-04AK4｜捕获规格评估**　2026-12-26 用户确认[根据实测选择预设规格](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)。固定模型、设备、输入和请求到达顺序，对比 Eager、仅精确匹配及允许补齐时各候选规格组合的表现。记录额外显存、预热时间、实际回放覆盖率、延迟和吞吐量，保留各轮真实请求数、选用规格和执行路径。示例规格仅用于说明选图规则。
+
+<a id="tp-04al1"></a>
+
+**TP-04AL1｜TP 组预热捕获**　2026-12-26 用户确认[普通 TP 预热阶段的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution)。在[本卡预热捕获](#tp-04aj2)基础上，核对各卡分别持有图和固定缓冲区。对照各 Rank 的捕获记录与协调器保存的共同规格，检查缺少任一卡确认的规格不会进入执行计划。捕获异常按[公共错误处置](#tp-04b12)核对。
+
+<a id="tp-04al2"></a>
+
+**TP-04AL2｜TP 组统一执行计划**　2026-12-26 用户确认[图 111](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution)的首版策略。在 TP4 下分别安排精确匹配和向上补齐，核对各卡实际执行模式、规格、请求顺序和填充位置。延迟一张卡的输入准备，检查其他卡仍可推进独立计算，正常选图无逐轮全组查询或逐层、逐轮额外屏障。沿用[最小必要同步原则](#tp-04ac)。
+
+<a id="tp-04al3"></a>
+
+**TP-04AL3｜图内集合通信**　2026-12-26 用户确认[图内通信约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution)。以 NCCL AllReduce 为例，核对参与卡、捕获顺序和回放所用的本卡图相互对应。记录各卡的通信顺序和张量形状，使用相同输入与 Eager 对照归约结果，确认依赖结果的计算在结果就绪后继续。
+
+<a id="tp-04al4"></a>
+
+**TP-04AL4｜TP 组执行前回退**　2026-12-26 用户确认[全组安全回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution)。在允许回退且全组尚未提交前向的前提下，安排超过共同捕获范围的批次，以及关闭 Padding 后缺少共同精确规格的批次。逐卡核对原始批次只执行一次 Eager，按[执行前回退](#tp-04aj4)对照输出、缓存和进度。
+
+<a id="tp-04al5"></a>
+
+**TP-04AL5｜执行计划下发后图失效**　2026-12-26 用户确认[多卡故障处理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution)。模拟某个 Rank 在收到计划后发现本卡图失效，其余 Rank 的提交情况无法确认。核对该卡上报故障、协调器[中止受影响的任务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination)，禁止单卡改用 Eager、整组盲目重发或采用不完整的结果，检查缓存和进度没有重复更新。
+
+<a id="tp-04al6"></a>
+
+**TP-04AL6｜分段 CUDA Graph 的本地模式选择**　2026-12-26 用户确认将此项留到后续评估。若引入分段 CUDA Graph 且集合通信在图外执行，再评估各卡独立选择纯本地计算模式时，能否保持数据形状、通信顺序与计算语义一致。此项独立于[首版普通 TP 统一选图](#tp-04al2)的验收。
+
+<a id="tp-04am1"></a>
+
+**TP-04AM1｜公共 MTP 框架**　2026-12-26 用户确认[第 11.4 项的公共职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture)。核对开关、参数、候选管理、接受规则与结果提交由公共层提供，模型专有计算通过执行器调用。检查公共层复用既有的采样、缓存管理、CUDA Graph 和通信机制。MTP 的捕获范围和回放条件见[第 11.8 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。
+
+<a id="tp-04am2"></a>
+
+**TP-04AM2｜GPU Worker 内的 MTP 流程**　2026-12-26 用户确认[图 112](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture)的进程分工。跟踪同一请求在 Worker 内的候选生成、主模型验证和缓存提交或回退。对照实际完成的计算与最终输出，检查未接受的候选不会作为有效 Token 回报，公共请求进度仍由[生命周期管理模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority)维护。
+
+<a id="tp-04am3"></a>
+
+**TP-04AM3｜MTP 调度与预算分工**　2026-12-26 用户确认[调度器决定参与请求及预测数量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture)。对照调度计划、资源预算和各 Worker 执行记录，核对执行器遵守分配的计算范围，最终接受数量单独记录。主模型计数见 [TP-04L12g](#tp-04l12g)，预测资源管理见 [TP-04AP4](#tp-04ap4)。
+
+<a id="tp-04am4"></a>
+
+**TP-04AM4｜MTP 批次计划传递**　2026-12-26 用户确认优先通过[现有批次指令](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-execute-batch)下发 MTP 计划。核对一轮多候选任务的进程消息与本卡执行记录，确认 Worker 可按批次计划推进预测与验证，候选之间无需协调器逐个发令。可选字段遵循[公共协议扩展约定](#tp-04q10)。
+
+<a id="tp-04am5"></a>
+
+**TP-04AM5｜MTP 专有代码隔离**　2026-12-26 用户确认 MTP 沿用[各架构版本独立实现](#tp-04b13)及[同版本稠密与 MoE 独立实现](#tp-04b15)的原则。核对各自的 MTP 网络、权重映射与切分、预测和验证前向、专有状态保存与恢复均由对应模型执行器负责。公共层只协调有效范围，不解析模型专有缓存布局。
+
+<a id="tp-04am6"></a>
+
+**TP-04AM6｜MTP 能力校验**　2026-12-26 用户确认[按能力启用 MTP](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture)。分别核对执行器支持且权重齐备、缺少所需权重和运行配置不支持时的[能力上报](#tp-04q11)。对明确要求 MTP 的请求，检查必要能力缺失时返回[明确错误](#tp-04q12)。
+
+<a id="tp-04am7"></a>
+
+**TP-04AM7｜未启用 MTP 的普通 Decode**　2026-12-26 用户确认[未启用 MTP 时保留普通 Decode](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture)。在支持 MTP 的模型上关闭该功能，从正式进程入口核对实际走普通 Decode，无候选预测和验证操作。在相同输入、采样和缓存条件下，与普通 Decode 基线逐请求对照生成结果和进度。
+
+<a id="tp-04an1"></a>
+
+**TP-04AN1｜MTP 预测数量配置**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认沿用现有 MTP 配置语义。复用现有 [MTP 配置入口 util.py:554](../tools/weaveinfer/util.py#L554)。核对省略参数和显式设为 0 时均关闭 MTP，正整数限制本轮候选数量。普通 Decode 路径另见 [TP-04AM7](#tp-04am7)。
+
+<a id="tp-04an2"></a>
+
+**TP-04AN2｜执行器预测数量上限**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认执行器上报实际预测上限。在[可用能力校验](#tp-04am6)基础上，检查执行器上报的最大预测数量与当前模型、权重和执行路径一致。用不同上限的执行器核对公共框架按上报值限制候选数量。
+
+<a id="tp-04an3"></a>
+
+**TP-04AN3｜按资源调整预测数量**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认调度器可按资源缩小预测数量。按[第 11.7 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)分别改变基本解码后的 Token 余量、可用 KV 页和临时快照容量，核对调度计划与各请求实际预测的数量。例如配置上限为 8、执行器上限为 5、本轮资源只够 4 个时，计划安排 4 个候选。具体预算计数见 [TP-04L12g](#tp-04l12g)。
+
+<a id="tp-04an4"></a>
+
+**TP-04AN4｜Qwen3.5 链式预测**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认Qwen3.5 采用链式预测。记录首个候选和后续各步的输入、位置及输出，核对首步从已确认的上下文开始，后续步骤沿同一请求的候选链推进。其他架构的预测方式由其执行器决定。
+
+<a id="tp-04an5"></a>
+
+**TP-04AN5｜主模型批量验证**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认主模型一次前向验证多个候选。按[图 113](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-verification)检查上轮最后一个 Token 与候选的输入顺序。跟踪主模型验证前向的调用次数，逐行对照相同前缀下的下一 Token 分数，核对同批不同候选数量的请求之间无位置错配。
+
+<a id="tp-04an6"></a>
+
+**TP-04AN6｜贪心采样的接受与输出**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认贪心采样只接受严格匹配的连续前缀。使用[图 113](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-verification)中的四个候选，在未触发停止条件时分别核对输出 F、A B F 和 A B C D E。首次不匹配后不得再采用依赖错误前缀的结果，已输出的 X 不重复提交。
+
+<a id="tp-04an7"></a>
+
+**TP-04AN7｜MTP 逐 Token 停止**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认逐个 Token 检查停止条件。分别在已接受前缀、替换 Token 和全部接受后的额外 Token 处触发停止条件。按普通生成规则核对有效输出、生成进度和结束原因，停止位置之后的结果不得提交。
+
+<a id="tp-04an8"></a>
+
+**TP-04AN8｜MTP 随机采样**　2026-12-26 用户在[第 11.5 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认随机采样须保持主模型目标分布。以相同采样参数下主模型普通随机采样的分布为对照，评估候选接受、拒绝后补采样和全部接受时的额外采样。单独审查[现有非贪心路径 qwen3_5.cpp:16068](../src/models/qwen3_5.cpp#L16068-L16080)的 Typical Acceptance，确定算法与分布验证方法。
+
+<a id="tp-04ao1"></a>
+
+**TP-04AO1｜MTP 有效输入前缀**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认公共 MTP 框架逐请求确定保留位置。在同一批次安排接受长度不同的请求。按[图 114](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-cache-rollback)核对首个候选被拒绝时保留 X，拒绝 C 时保留 X、A、B。替换输出 F 在下一轮完成前向后才计入缓存进度。
+
+<a id="tp-04ao2"></a>
+
+**TP-04AO2｜全部接受时保留缓存**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认全部接受时直接保留验证完成后的状态。四个候选全部接受且未触发停止条件时，核对主模型已缓存 X、A、B、C、D，无多余的状态恢复或重复前向。额外生成的 E 只作为下一轮输入。
+
+<a id="tp-04ao3"></a>
+
+**TP-04AO3｜MTP 的 KV 页回退**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认按有效前缀调整 KV 长度和页面引用。覆盖同页截断、刚好到页边界和跨页回退。核对保留页映射、尾页长度和后续写入位置。按[资源所有权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership)检查无效后缀独占页的归还时机及共享引用，避免提前复用或重复回收。
+
+<a id="tp-04ao4"></a>
+
+**TP-04AO4｜MTP 卷积历史恢复**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认由 Qwen3.5 执行器恢复卷积窗口快照。覆盖首个候选被拒绝和接受部分候选后被拒绝的情况。用同一输入前缀核对卷积窗口内容与顺序，后续候选滚动写入的值不得残留。
+
+<a id="tp-04ao5"></a>
+
+**TP-04AO5｜MTP 递归状态恢复**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认由 Qwen3.5 执行器恢复递归矩阵快照。核对各线性注意力层恢复的矩阵与有效前缀对应，覆盖处理完 X 和接受部分候选后的回退位置。验证批次换序时不会选取其他请求的快照。
+
+<a id="tp-04ao6"></a>
+
+**TP-04AO6｜MTP 临时快照容量**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认复用线程后端快照机制，容量由执行器结合显存开销确定。记录执行器上报的[预测上限](#tp-04an2)、本轮候选数、快照数量和显存占用。核对可回退位置均有对应状态，未确认的候选快照不会进入跨请求前缀缓存。
+
+<a id="tp-04ao7"></a>
+
+**TP-04AO7｜MTP 回退后的缓存一致性**　2026-12-26 用户在[第 11.6 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认以普通 Decode 处理同一有效输入前缀后的状态为准。从正式进程入口对照同一有效前缀下的 KV、卷积历史和递归状态，核对后续输入及续算结果。模拟部分状态未恢复的情况，检查[进度确认规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)能阻止错误续算和发布不一致的前缀缓存。
+
+<a id="tp-04ap1"></a>
+
+**TP-04AP1｜基本解码优先**　2026-12-26 用户确认[先保障基本解码，再按余量安排 MTP](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)。按[图 115](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-budget)核对同批多个请求都能推进一步、但余量不足以满足所有预测上限的情况。检查基本解码机会得到保留，MTP 请求没有为同一个输入额外执行一次普通 Decode。
+
+<a id="tp-04ap2"></a>
+
+**TP-04AP2｜本轮预算不足时的普通 Decode 回退**　2026-12-26 用户确认[按轮选择解码方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback)。设预测上限为 4，其他条件满足时，分别给同一请求 5、4、3、2、1、0 个主模型位置。前四种情况分别验证 4、3、2、1 个候选。只给 1 个位置时执行普通 Decode 并计 1，给 0 个位置时跳过本轮，计 0 且进度不变。与加载时[缺少必要能力](#tp-04am6)和[未启用 MTP](#tp-04am7)的情形分开核对。
+
+<a id="tp-04ap2a"></a>
+
+**TP-04AP2a｜普通 Decode 后自动恢复 MTP**　2026-12-26 用户确认[每轮重新检查恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback)。按[图 116](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-round-fallback)验证资源恢复且状态就绪时自动启用预测。另覆盖主模型预算已恢复、预测资源仍不足或预测状态落后于有效前缀的情况。只要基本解码可执行，就继续普通 Decode，直到满足恢复条件。
+
+<a id="tp-04ap2b"></a>
+
+**TP-04AP2b｜解码方式切换时的生成连续性**　2026-12-26 用户确认[切换期间保留请求进度与采样语义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback)。从正式进程入口连续切换解码方式，核对请求保持 `RUNNING + DECODE`、用户配置不变，无重复 Prefill。普通 Decode 处理 X 并输出 Y 后，按[缓存进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)核对主模型已处理到 X，下一轮从 Y 续算。检查失效候选不会提交，采样状态连续，输出无重复提交或遗漏，触发停止条件后不再续算。
+
+<a id="tp-04ap3"></a>
+
+**TP-04AP3｜MTP 启动预算下限**　2026-12-26 用户在[第 11.7 项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-startup-budget)确认启用 MTP 后沿用[普通 Decode 的启动校验公式](#tp-04l26c)。按[图 117](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-startup-budget)设置最大并发数为 8、L 为 2、每请求预测上限为 4。分别核对显式和自动配置的有效值。每轮上限为 8 时不满足下限，为 9、10、37 时均满足该项校验。保持并发上限和 L 不变，在执行器支持范围内改变预测上限，核对启动门槛始终为 9。运行时的[基本解码优先](#tp-04ap1)、[按轮回退](#tp-04ap2)和[自动恢复](#tp-04ap2a)分别验证。
+
+<a id="tp-04ap4"></a>
+
+**TP-04AP4｜MTP 预测资源独立管理**　2026-12-26 用户确认[预测资源独立管理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)。在主模型验证数量相同的情况下，对照预测计算记录、KV 页、临时快照和工作区占用，检查预测位置不重复扣减[主模型预算](#tp-04l12g)。主模型预算充足但预测资源受限时，核对[候选数动态缩减](#tp-04an3)仍然生效。
+
+<a id="tp-04ap5"></a>
+
+**TP-04AP5｜按接受概率和耗时调整验证规模**　2026-12-26 用户确认[第 11.7 项的后续优化方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)。参考 DeepInfer 的变长验证机制，在[基本解码优先](#tp-04ap1)和资源上限内，结合候选接受概率与实测耗时选择每个请求参与验证的候选数 K。与仅按可用资源决定验证规模的方案对照，记录 K、接受数量、实际耗时与有效输出吞吐量，核对[计数规则](#tp-04l12g)保持一致。
+
+<a id="tp-04aq1"></a>
+
+**TP-04AQ1｜TP 组的 MTP 验证输入**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。从正式进程入口以 Eager 运行 TP2、TP4。改变批次顺序和每请求的预测数量，按请求 UUID、资源代次及生成步对照各卡的上轮输出和候选序列。核对主模型输入逐位置相同，单个请求验证 4 个候选时，整个副本按 5 个位置[计入预算](#tp-04l12g)。
+
+<a id="tp-04aq2"></a>
+
+**TP-04AQ2｜TP 组的 MTP 接受结果**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify)。覆盖首个拒绝、中途拒绝、全部接受和中途停止。分别核对通过一致性验证的各卡独立计算路径和[Rank 0 广播路径](#tp-04ob3)。同次执行各卡使用的候选与有效输出 ID 必须完全相同。检查分歧时停止受影响的续算，正常时[只回报一次](#tp-04o2a)。随机采样的分布验证见 [TP-04AN8](#tp-04an8)。
+
+<a id="tp-04aq3"></a>
+
+**TP-04AQ3｜TP 组的 MTP 有效缓存进度**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify)。按图 118 拒绝 C，逐卡核对本卡 KV、卷积历史和递归状态与普通 Decode 处理完 X、A、B 时的对应分片一致，下一轮都从 F 续算。改变各卡进度反馈顺序，核对[公共进度只更新一次](#tp-04g2)，无额外逐层或逐轮屏障。
+
+<a id="tp-04aq4"></a>
+
+**TP-04AQ4｜MTP 验证图的捕获范围**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。先用 Eager 记录有效输出和缓存进度，再核对预热时各卡捕获的操作及固定地址。检查预测使用 Eager，接受判断、缓存提交与回退、结果回报留在图外。MTP 验证规格与普通 Decode 规格分别管理，预热状态不进入正式请求。
+
+<a id="tp-04aq5"></a>
+
+**TP-04AQ5｜MTP 验证图的匹配与回放**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection)。保持请求数为 4，分别使用每请求 5 个和 3 个验证位置。核对全组选择对应的验证图，普通 Decode 的 Graph 4 不参与匹配。批次换序后更新本卡映射，检查各卡确实回放并遵循[集合通信顺序](#tp-04al3)，逐请求与相同输入的 Eager 验证结果对照。
+
+<a id="tp-04aq6"></a>
+
+**TP-04AQ6｜MTP 验证前的 Eager 回退**　2026-12-26 用户确认[第 11.8 项设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection)。覆盖不同请求的 K 分别为 4 和 2、某卡无兼容图及缓冲区不满足回放条件。允许回退且全组均未提交验证时，核对原候选及验证位置，确认只执行一次，避免误走[普通 Decode](#tp-04ap2)。已有卡可能提交时，沿用[图失效处理](#tp-04al5)，核对没有单卡切换或重复提交。
+
+<a id="tp-04aq7"></a>
+
+**TP-04AQ7｜MTP 预测阶段的图捕获评估**　2026-12-26 用户确认[第 11.8 项的后续评估方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。以只捕获主模型验证前向为对照，分析候选间的依赖、图外状态更新和额外显存开销。按同一生成配置评估扩大捕获范围的收益。
+
+<a id="tp-04aq8"></a>
+
+**TP-04AQ8｜MTP 变长验证图评估**　2026-12-26 用户确认[第 11.8 项的后续评估方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。以各请求按实际候选数量执行 Eager 为对照，核对变长输入的请求边界、验证结果和有效缓存进度，评估可复用规格及收益。
+
+<a id="tp-04aq9"></a>
+
+**TP-04AQ9｜MTP 验证图的填充隔离评估**　2026-12-26 用户确认[第 11.8 项的后续评估方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。对照未填充的 Eager 批次，检查填充位置不参与真实请求的候选接受、随机数消耗、缓存提交和输出。普通 Decode 的[填充隔离](#tp-04ak2)单独验收。
+
+<a id="tp-04aq10"></a>
+
+**TP-04AQ10｜MTP 验证图的捕获规格评估**　2026-12-26 用户确认[第 11.8 项的后续评估方向](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。在相同模型、请求、预测配置及缓存条件下，对照 Eager 与不同预热规格的实际执行路径，分别记录预热时间、显存占用、验证图命中率、端到端延迟及有效输出吞吐量。图 119 的选图条件与具体规格列表分别核对。
 
 </details>
 

@@ -6,6 +6,8 @@
 
 **目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
+**第 7.1 项已确认[七条公共指令](#ipc-commands)、[公共消息头](#ipc-message-format)和[模型卸载指令的空消息体](#ipc-unload)。** 接下来讨论[其余六条指令的消息体](#ipc-payload)。
+
 **第 6.1～6.4 项及[普通 TP 多卡采样方式](#tp-sampling)已确认。** 进程后端默认采用 [GPU 采样](#sampling-placement)，保留 CPU 参考路径。通过一致性验证的普通 TP 路径由各卡分别采样，未经验证或无法保证一致时由组内 Rank 0 采样并广播。两条路径都支持[提前提交一轮任务](#sampling-async)，失效任务按[第 6.4 项](#sampling-invalidated)处理。
 
 **第 5 项的主要调度原则已确认。** [现有进程后端的五处等待](#batching-waits)均已完成设计评审，涵盖[多请求准入](#multi-request-admission)、[乱序接收 Worker 应答](#worker-replies)、[进程组加锁范围](#worker-connection-ownership)、[按请求确认资源归还](#request-kv-cleanup)和[常驻会话并发收发](#session-concurrency)。[调度与 GPU 计算重叠](#scheduling-overlap)时，协调器在提交前复核计划，Worker 在执行前检查实际依赖。
@@ -146,7 +148,7 @@ flowchart TD
 | 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，复用[公共请求调度框架](#request-scheduler) |
 | [请求生命周期管理框架](#request-lifecycle) | C++ 根据各模块报告的事件和结果更新公共请求状态，管理执行进度 | 与调度器、协调器同进程，独享[公共请求状态修改权限](#request-state-authority) |
 | [公共推理协调器](#inference-coordinator) | C++ 管理本副本进程组、下发执行计划、汇总结果并处理异常 | 各模型共用协调流程。模型适配层和工作进程负责选择具体执行器 |
-| [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，具体设计见[协议待讨论事项](#ipc-design) |
+| [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，[七条公共指令](#ipc-commands)和[公共消息头](#ipc-message-format)已确认，[消息体](#ipc-payload)已确定模型卸载部分 |
 | [公共采样模块](#sampling) | C++ 协调器管理采样参数并接收结果，GPU Worker 根据词表分数、参数和请求的随机数状态选出下一个 Token | 全项目共用。[默认在 GPU 上采样](#sampling-placement)，GPU 算子可采用 CUDA C++ 或 Triton，保留 C++ CPU 采样作参考验证 |
 | 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 从[加载 tp_worker.cpp:183](../../tools/src/tp_worker.cpp#L183)和[执行 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)分离模型选择。传请求数据与分片结果，进程间不传 C++ 对象地址 |
 | 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
@@ -994,7 +996,9 @@ flowchart TD
     Comm -->|无跨卡传输| Check
     Transfer --> Check
     Check -->|全组就绪| Serve["常驻处理推理请求<br/>监控心跳与父进程连接"]
-    Serve -->|正常停服| Stop["请求收尾，卸载模型<br/>协调进程通知全组关闭"]
+    Serve -->|正常停服| Drain["停止接单，完成请求收尾<br/>确认相关设备访问结束"]
+    Drain --> Unload["UnloadModel 卸载当前模型<br/>Worker 保留进程并回报结果"]
+    Unload -->|卸载成功后继续停服| Stop["Shutdown<br/>协调进程通知全组关闭"]
     Stop --> Exit["工作进程清理资源并退出<br/>协调进程回收子进程"]
     Serve -->|工作进程异常或心跳失败| Fail["协调进程标记整组失败<br/>尝试终止并限时回收整组"]
     Check -->|启动失败，禁止接单| Fail
@@ -1129,14 +1133,78 @@ flowchart TD
 
 <a id="ipc-design"></a>
 
-### 进程通信协议的具体设计（待讨论）
+### 第 7 项　进程通信协议的具体设计
 
-以下四个问题合并为一个待讨论事项 [TP-04Q](../../project/TODO.md#tp-04q)，具体方案均未确定。
+第 7.1～7.4 项由 [TP-04Q](../../project/TODO.md#tp-04q) 统一跟踪。
 
-1. **公共指令集与消息格式。** 哪些指令和消息字段需要统一？如何传递已确定的[内部请求 ID](#request-id)，关联请求、应答与错误？归还指令如何超时和重试，各 Worker 应据此保留[已完成的回收记录](#request-retention)多久？
-2. **模型特殊能力的扩展方式。** MTP、多模态等能力通过扩展字段还是扩展指令支持？如何处理不支持某项能力的接收端？
-3. **两条通信链路的编码格式。** Python 服务与 C++ 协调进程之间、C++ 协调进程与 GPU 工作进程之间，是否分别选择适合各自场景的编码格式？是否沿用前者使用 JSON、后者使用二进制消息的方式？
-4. **GPU 集合通信的管理边界。** NCCL、Custom AllReduce 等是否独立于进程控制协议管理？两者在初始化、同步和故障处理时如何配合？
+<a id="ipc-commands"></a>
+
+#### 7.1 公共指令集与消息格式
+
+**2026-12-26 用户确认，WeaveInfer 进程后端由 C++ 推理协调器通过以下七条公共指令向 GPU Worker 下发模型和请求操作。** 各模型共用指令名和操作含义。左栏列出[现有 Qwen3 指令 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)，中栏为迁移目标，见 [TP-04Q1](../../project/TODO.md#tp-04q1)。
+
+| 现有指令 | 公共指令 | GPU Worker 收到后执行的操作 |
+| --- | --- | --- |
+| `LoadQwen3` | `LoadModel` | 加载本卡模型权重，准备执行环境 |
+| `BeginQwen3Request` | `BeginRequest` | 为已准入的请求创建独立的执行上下文 |
+| `PrefillQwen3`、`DecodeQwen3` | `ExecuteBatch` | 执行本轮批次计划，可包含多个请求的 Prefill 分块和 Decode 步 |
+| `EndQwen3Request` | `EndRequest` | 停止该请求的后续提交，按[回收规则](#model-release-feedback)清理本卡资源并反馈进度 |
+| `QueryQwen3Request` | `QueryState` | 按需查询请求与资源状态 |
+| `ClearQwen3Prefix` | `ClearCache` | 清理指定范围的缓存，保护仍在使用的资源 |
+| `UnloadQwen3` | [`UnloadModel`](#ipc-unload) | 确认相关访问结束后卸载当前模型，保留 Worker 进程 |
+
+**指令与函数分开定义。** 第 7 项约定跨进程传递的操作。Worker 收到指令后，在本进程内通过[第 8 项统一模型执行接口](#model-executor)调用相应函数。两者可以同名，也可以由一条指令调用多个函数。请求上下文由 `BeginRequest` 建立，首次及后续 Prefill 的计算范围均由 `ExecuteBatch` 指定，避免重复执行首块。
+
+沿用[第 5.3.7 项的混排示例](#mixed-batch)，协调器在同一条 `ExecuteBatch` 中安排 A 解码一步、B 预填充 512 个 Token。各卡按同一请求顺序和分块范围执行，分别维护 A、B 的进度。见[图 81](#fig-ipc-execute-batch)。
+
+<a id="ipc-message-format"></a>
+
+##### 公共消息头（已确认）
+
+**2026-12-26 用户确认，C++ 协调器与 GPU Worker 之间的消息采用统一的六字段消息头，全项目所有模型共用。** 沿用[现有发送格式 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)中的字段含义，迁移验证见 [TP-04Q2](../../project/TODO.md#tp-04q2)。字段类型、字节长度和内存布局按[详细设计安排](#development-and-validation)集中确定。
+
+| 公共字段 | 含义 |
+| --- | --- |
+| 协议标识（Magic） | 识别本协议的消息 |
+| 协议版本（Version） | 检查收发双方的协议兼容性 |
+| 消息类型（Kind） | 区分具体指令、应答和错误等消息 |
+| 消息体长度（Payload Length） | 确定本条消息头之后需要读取的消息体字节数 |
+| 会话 ID（Session ID） | 标识本次进程组会话，区分重启前后的消息 |
+| 指令序号（Sequence） | 在会话内标识一次指令，关联相应的应答 |
+
+**请求信息按条目放入消息体。** 同一批次的各请求共用指令序号，各自的记录携带[内部请求 UUID](#request-id)，涉及生成时记录生成步，涉及资源时记录[资源代次](#resource-generation)。例如 A 解码一步、B 继续预填充时，两者的进度可以不同，见[图 82](#fig-ipc-header)。
+
+**协调器通过已校验的独立连接识别 Worker。** 沿用[启动时的身份校验 process_group.cpp:935](../../src/distributed/process_group.cpp#L935)，按当前会话中接收消息的连接确定来源 Rank，公共消息头不另设 Worker 编号。处理[乱序应答](#worker-replies)时仍须核对来源。
+
+<a id="ipc-payload"></a>
+
+##### 消息体内容
+
+<a id="ipc-unload"></a>
+
+**2026-12-26 用户确认保留独立的模型卸载指令 `UnloadModel`，全项目共用。** 首轮每个 Worker 同时只服务一个模型，卸载目标就是当前模型。见 [TP-04Q3](../../project/TODO.md#tp-04q3)。
+
+| 消息 | 内容 |
+| --- | --- |
+| 协调器下发卸载指令 | 只发[公共消息头](#ipc-message-format)，消息体长度为 0，省略目标模型和卸载要求 |
+| Worker 卸载成功 | 返回成功应答，保留 Worker 进程 |
+| Worker 卸载失败 | 返回失败应答并附带原因 |
+
+协调器停止为当前模型接单，完成请求收尾。各 Worker 确认相关计算、通信和缓冲区访问结束后，清理本卡执行器、模型工作区和权重。正常停服时，协调器再单独发送 `Shutdown` 关闭进程组，见[图 2](#fig-worker-lifecycle)。[模型休眠与唤醒](#model-sleep)留作独立扩展。
+
+现有 Qwen3 进程后端已采用[空消息体卸载请求 process_group.cpp:1119](../../src/distributed/process_group.cpp#L1119)，Worker 分别处理[卸载模型 tp_worker.cpp:834](../../tools/src/tp_worker.cpp#L834)和[关闭进程 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871)。迁移时沿用这一分工，将卸载操作接入公共协议。
+
+##### 7.1 后续讨论
+
+1. **其余六条指令的消息体。** 在已确定的请求标识和进度信息之外，各指令和应答需要携带哪些业务数据？混合批次如何描述每个请求的计算范围和输入来源？
+2. **应答关联。** 如何按[指令序号、Worker 和请求](#worker-replies)匹配乱序应答与错误？
+3. **超时与重试。** 资源归还指令如何处理超时和重试，各 Worker 应据此保留[已完成的回收记录](#request-retention)多久？
+
+#### 第 7 项其余待讨论内容
+
+- **7.2 模型特殊能力的扩展方式。** MTP、多模态等能力通过扩展字段还是扩展指令支持？如何处理不支持某项能力的接收端？
+- **7.3 两条通信链路的编码格式。** Python 服务与 C++ 协调进程之间、C++ 协调进程与 GPU 工作进程之间，是否分别选择适合各自场景的编码格式？是否沿用前者使用 JSON、后者使用二进制消息的方式？
+- **7.4 GPU 集合通信的管理边界。** NCCL、Custom AllReduce 等是否独立于进程控制协议管理？两者在初始化、同步和故障处理时如何配合？
 
 <a id="model-executor"></a>
 
@@ -1182,7 +1250,7 @@ flowchart TD
 | [结束请求 `EndRequest`](#model-release-notification) | 内部请求 UUID、资源代次、请求结束原因 | 停止为该请求提交新计算，立即[反馈回收完成、进行中或失败](#model-release-feedback)。确认相关设备访问结束后才能撤销未提交的缓存记录、归还资源。未完成时由 Worker 后续检查，失败时报告原因并按[影响范围](#lifecycle-stop-scope)处理 |
 | 查询状态 `QueryState` | 查询范围 | 按需只读报告请求有效长度、缓存占用及资源使用情况，用于[异常恢复、状态核对和运行诊断](#multi-request-admission) |
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
-| 卸载模型 `UnloadModel` | 关闭当前模型的指令 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
+| [卸载模型 `UnloadModel`](#ipc-unload) | 当前执行器已绑定的模型，无需额外参数 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
 
 <a id="request-lifecycle"></a>
 
@@ -2198,7 +2266,11 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 | 模型 | 常驻会话关闭，或一次性推理任务完成 | 先清理执行器，再释放权重。现有流程见 [tp_generate.cpp:544](../../tools/src/tp_generate.cpp#L544)、[tp_generate.cpp:666](../../tools/src/tp_generate.cpp#L666) 和 [tp_worker.cpp:230](../../tools/src/tp_worker.cpp#L230) |
 | 工作进程 | 协调器关闭进程组 | 确认模型已卸载，销毁通信资源并退出。参考 [tp_worker.cpp:140](../../tools/src/tp_worker.cpp#L140) |
 
-正常停服依次结束请求、卸载模型、关闭进程组。强制终止时无法保证执行清理逻辑，验收需另查进程残留。首轮每个工作进程只服务一个模型，休眠唤醒、在线更新权重以及保留工作进程跨架构切换模型均留作可选扩展。
+正常停服依次结束请求、[卸载模型](#ipc-unload)、关闭进程组。强制终止时无法保证执行清理逻辑，验收需另查进程残留。首轮每个工作进程只服务一个模型，在线更新权重以及保留工作进程跨架构切换模型均留作可选扩展。
+
+<a id="model-sleep"></a>
+
+**模型休眠与唤醒（后续可选扩展）。** 是否支持临时释放显存、保留恢复所需的状态并唤醒同一模型，留给 [TP-04AI](../../project/TODO.md#tp-04ai) 单独讨论。首轮卸载协议不增加休眠参数。
 
 <a id="vocab-layout"></a>
 
@@ -3740,6 +3812,46 @@ flowchart TD
 ```
 
 实线表示下一步计算的数据依赖，虚线表示结果回报。默认路径省去采样后的广播，各卡会重复执行采样。两条路径的实际开销由[采样性能评估](../../project/TODO.md#tp-04oc)分别测量。
+
+<a id="fig-ipc-execute-batch"></a>
+
+**图 81　一条 ExecuteBatch 指令如何安排两个请求**
+
+```mermaid
+flowchart TD
+    subgraph Coordinator["C++ 推理协调进程"]
+        A["请求 A<br/>Decode 1 步"] --> Plan["调度器组批<br/>本轮共计 513 个 Token"]
+        B["请求 B<br/>Prefill 512 个 Token"] --> Plan
+        Plan --> Command["协调器下发 ExecuteBatch<br/>同一条指令包含 A 和 B"]
+    end
+    subgraph Worker["GPU Worker，以其中一卡为例"]
+        Receive["解析本轮批次计划"] --> Execute["通过本卡模型执行器执行混合批次"]
+        Execute --> ResultA["A 解码推进 1 步"]
+        Execute --> ResultB["B 已处理的输入 Token<br/>从 1536 增至 2048"]
+    end
+    Command -->|进程间通信| Receive
+    style Command fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Execute fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中 A、B 均已有执行上下文。橙色框是[公共指令](#ipc-commands)，绿色框是 Worker 内部的执行过程。两个结果框表示同一批次中各请求的进度变化。消息头与请求记录的关系见[图 82](#fig-ipc-header)。
+
+<a id="fig-ipc-header"></a>
+
+**图 82　一条批次指令共用一个消息头，每个请求各有一条记录**
+
+```mermaid
+flowchart TD
+    Message["发给一张卡的 ExecuteBatch 消息"]
+    Message --> Header["公共消息头<br/>协议标识、协议版本、消息类型 ExecuteBatch<br/>消息体长度、会话 ID、指令序号 100"]
+    Message --> Body["消息体"]
+    Body --> A["请求 A 的 UUID<br/>Decode 1 步<br/>A 的生成步和资源代次"]
+    Body --> B["请求 B 的 UUID<br/>Prefill 512 个 Token<br/>B 的资源代次"]
+    style Header fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Body fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+沿用[图 81](#fig-ipc-execute-batch)的例子。100 标识这次批次指令。下一轮即使仍有 A 和 B，指令序号也会变化，两个请求各自的 UUID 保持不变。图中只示意[信息归属](#ipc-message-format)，消息体的完整字段和编码留待后续确定。
 
 <a id="model-validation"></a>
 

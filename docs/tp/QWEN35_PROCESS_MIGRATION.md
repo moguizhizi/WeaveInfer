@@ -6,13 +6,15 @@
 
 **目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
-**第 5 项的主要调度原则已确认。** [现有进程后端的五处等待](#batching-waits)均已完成设计评审，涵盖[多请求准入](#multi-request-admission)、[乱序接收 Worker 应答](#worker-replies)、[进程组加锁范围](#worker-connection-ownership)、[按请求确认资源归还](#request-kv-cleanup)和[常驻会话并发收发](#session-concurrency)。
+**第 6.1～6.4 项及[普通 TP 多卡采样方式](#tp-sampling)已确认。** 进程后端默认采用 [GPU 采样](#sampling-placement)，保留 CPU 参考路径。通过一致性验证的普通 TP 路径由各卡分别采样，未经验证或无法保证一致时由组内 Rank 0 采样并广播。两条路径都支持[提前提交一轮任务](#sampling-async)，失效任务按[第 6.4 项](#sampling-invalidated)处理。
+
+**第 5 项的主要调度原则已确认。** [现有进程后端的五处等待](#batching-waits)均已完成设计评审，涵盖[多请求准入](#multi-request-admission)、[乱序接收 Worker 应答](#worker-replies)、[进程组加锁范围](#worker-connection-ownership)、[按请求确认资源归还](#request-kv-cleanup)和[常驻会话并发收发](#session-concurrency)。[调度与 GPU 计算重叠](#scheduling-overlap)时，协调器在提交前复核计划，Worker 在执行前检查实际依赖。
 
 | 原编号 | 设计范围 | 已确定的方向与后续工作 |
 | --- | --- | --- |
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
-| **5～8** | **公共推理与调度框架** | [请求调度](#scheduling-decisions)已确认。后续讨论[通信协议细节](#ipc-design)和[统一执行接口](#model-executor)的具体约定 |
-| 9～10 | Qwen3.5 模型接入 | 输入 Embedding 布局留到第 9 项讨论，DP/EP 单独确定。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
+| **5～8** | **公共推理与调度框架** | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)和[任务失效处理](#sampling-invalidated)已确认。后续讨论[通信协议细节](#ipc-design)和[统一执行接口](#model-executor)的具体约定 |
+| 9～10 | Qwen3.5 模型接入 | [普通 TP 的 LM Head 按词表切分](#vocab-layout)已确认。输入 Embedding 布局留到第 9 项讨论，DP/EP 单独确定。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
 | 11～12 | 高级功能与后端切换 | 后续设计 [CUDA Graph、MTP 等扩展](#model-validation)和故障恢复，分开验收[默认切换与旧后端移除](#backend-retirement) |
 
 <a id="fig-processes"></a>
@@ -69,6 +71,12 @@ flowchart TD
 **批次组织**　[66. 方案 B 同批混排与分轮执行对照](#fig-mixed-batch) · [67. Decode 优先分配预算，Prefill 动态使用余量](#fig-mixed-batch-budget) · [68. 运行中的 Prefill 请求轮转使用剩余预算](#fig-prefill-rotation)
 
 **协调进程**　[69. C++ 推理协调进程的三个核心工作线程](#fig-coordinator-threads) · [70. GPU 计算期间接收新请求和取消事件](#fig-thread-events) · [71. A 正在解码时，同一副本如何准入 B](#fig-multi-request-admission) · [72. Worker 应答乱序接收与按需汇总](#fig-worker-replies) · [73. GPU Worker 控制连接与同步保护范围](#fig-worker-connection-ownership) · [74. A 收尾时保留 B 的 KV 和共享前缀](#fig-request-kv-cleanup) · [75. 同一常驻会话中提交 B 并分别返回 A、B 的结果](#fig-session-concurrency)
+
+**异步调度**　[76. CPU 提前提交一轮，Worker 满足依赖后执行](#fig-scheduling-overlap) · [77. 批次重排后按请求映射组装 Decode 输入](#fig-decode-mapping) · [78. 提前提交后 A 的续算失效，B 继续执行](#fig-sampling-invalidated)
+
+**权重切分**　[79. 普通 TP4 按词表切分 LM Head](#fig-vocab-layout)
+
+**多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
 
 </details>
 
@@ -130,7 +138,7 @@ flowchart TD
 
 **2026-12-23 用户确认 Qwen3.5 采用一卡一进程。** 每个 TP 副本内，每张参与推理的 GPU 对应一个独立的 C++ 工作进程，TP1 也沿用这一规则。单副本 HTTP 服务使用 N 张 GPU 时，共有 N + 2 个主要进程，包括 1 个 Python 服务进程、1 个 C++ 推理协调进程和 N 个 GPU 工作进程。TP1、TP2、TP4 分别对应 3、4、6 个主要进程。
 
-[图 1](#fig-processes)的连线表示通信关系。全项目共用[调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。每个副本的协调进程采用[三个核心工作线程](#coordinator-threads)。
+[图 1](#fig-processes)的连线表示通信关系。全项目共用[调度框架](#request-scheduler)、[推理协调器](#inference-coordinator)、[采样模块](#sampling)、[进程通信协议](#ipc-protocol)和[请求生命周期管理框架](#request-lifecycle)，各模型通过[统一执行接口](#model-executor)接入。每个副本的协调进程采用[三个核心工作线程](#coordinator-threads)。协调器逐轮下发计划，[GPU Worker 在设备端采样](#sampling-placement)并[按请求映射准备下一轮输入](#sampling-async)。
 
 | 模块 | 实现与职责 | 迁移边界 |
 | --- | --- | --- |
@@ -139,7 +147,7 @@ flowchart TD
 | [请求生命周期管理框架](#request-lifecycle) | C++ 根据各模块报告的事件和结果更新公共请求状态，管理执行进度 | 与调度器、协调器同进程，独享[公共请求状态修改权限](#request-state-authority) |
 | [公共推理协调器](#inference-coordinator) | C++ 管理本副本进程组、下发执行计划、汇总结果并处理异常 | 各模型共用协调流程。模型适配层和工作进程负责选择具体执行器 |
 | [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，具体设计见[协议待讨论事项](#ipc-design) |
-| [公共采样模块](#sampling) | 根据词表分数和每个请求的采样参数、随机数状态选择下一个 Token | 全项目统一采样语义。CPU 上的 C++ 实现和 GPU 上的 CUDA C++ 实现均为[待讨论方案](#sampling-placement) |
+| [公共采样模块](#sampling) | C++ 协调器管理采样参数并接收结果，GPU Worker 根据词表分数、参数和请求的随机数状态选出下一个 Token | 全项目共用。[默认在 GPU 上采样](#sampling-placement)，GPU 算子可采用 CUDA C++ 或 Triton，保留 C++ CPU 采样作参考验证 |
 | 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 从[加载 tp_worker.cpp:183](../../tools/src/tp_worker.cpp#L183)和[执行 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)分离模型选择。传请求数据与分片结果，进程间不传 C++ 对象地址 |
 | 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
 | 构建和发布 | CMake 划分共用核心、各模型计算、进程程序和兼容接口，Python 负责装包 | 现有进程层会链接核心对象，见 [CMakeLists.txt:885](../../CMakeLists.txt#L885)、[CMakeLists.txt:918](../../CMakeLists.txt#L918)。先拆清依赖，再删除专用调度与打包项，保留共用组件 |
@@ -172,6 +180,7 @@ flowchart TD
 | [5.3.7 批次组织与混排](#mixed-batch) | 已确认混排、预算分配和[跨轮公平性规则](#running-fairness) | [方案 B 允许混排](#fig-mixed-batch)，[方案 A 优先安排普通 Decode](#mixed-batch-budget)。启动时[校验预算下限](#running-prefill-gap)，运行中的 Prefill 请求[轮转使用余量](#fig-prefill-rotation) |
 | [进程内线程分工](#coordinator-threads) | 已确认三个核心工作线程 | [服务通信线程接收 B](#fig-thread-events)，调度与控制线程评估准入，GPU Worker 通信线程下发计划并异步接收各卡反馈 |
 | [现有进程后端的五处等待](#batching-waits) | 五处处理方案均已确认 | A 生成期间[同一会话可提交 B](#session-concurrency)。调度器按[已有状态和预算准入](#multi-request-admission)。通信线程[独占 Worker 连接](#worker-connection-ownership)，[按就绪顺序接收应答](#worker-replies)。正常收尾时[逐卡确认该请求的资源归还](#request-kv-cleanup) |
+| [调度与 GPU 计算的重叠](#scheduling-overlap) | 已确认可提前提交一轮 | GPU 为 A 解码时，CPU 可核算 A 续算和 B 首块的预算，复核后[提前提交计划](#fig-scheduling-overlap)。Worker 在执行 A 的下一步前确认真实 Token 和其他依赖已就绪 |
 
 [请求拒绝后的错误反馈](#kv-rejection-next)随接口细节集中确认。[启动时如何确定资源上限](#startup-memory-plan)仍单独讨论。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
@@ -851,7 +860,7 @@ max_batched_tokens >= max_batch - 1 + L
 | 操作 | 可立即处理的部分 | 何时可以继续 |
 | --- | --- | --- |
 | 资源归还 | 按请求、Worker 和代次记录本卡确认 | 本卡已安全归还的额度可按规则恢复。请求最终结束仍须满足[全部相关卡的收尾条件](#resource-finish-gate) |
-| CPU 参考采样 | 逐片核对范围和归属 | 所需词表分片全部有效且覆盖完整后，才能使用完整分数。 |
+| CPU 参考采样 | 逐片核对范围和归属 | 所需词表分片全部有效且覆盖完整后，才能使用完整分数。[默认 GPU 采样](#sampling-placement)由 Worker 在设备端处理分数 |
 | Worker 故障 | 立即上报并处理受影响的任务 | 缺少确认的资源按[未知状态](#resource-state-unknown)隔离，无依赖的任务可继续 |
 
 <a id="worker-connection-ownership"></a>
@@ -895,6 +904,26 @@ max_batched_tokens >= max_batch - 1 + L
 4. **分开处理接收、调度和执行。** 线程 2 负责[入队检查](#kv-rejection-timing)、准入和组批，线程 3 向 GPU Worker 下发执行计划并接收结果。接收 B 不会打断 A 的在途计算。见 [TP-04L27b](../../project/TODO.md#tp-04l27b) 和 [TP-04L27c](../../project/TODO.md#tp-04l27c)。
 5. **按请求返回结果。** 用[内部请求 UUID](#request-id)关联流式 Token、最终结果和错误。Python 将事件转给对应的调用方。不同请求的事件可以交错到达，每个请求内部保持 Token 顺序。具体编码留给[协议设计](#ipc-design)。见 [TP-04L3s](../../project/TODO.md#tp-04l3s)。
 6. **同一副本允许多个运行中请求。** 调度器按[并发名额和资源预算](#admission-proposal)决定 B 何时加入[运行集合](#request-queues)。有名额且资源充足时，A 尚未结束即可安排 B。名额已满时，B 留在等待队列。见 [TP-04L4](../../project/TODO.md#tp-04l4)。
+
+<a id="scheduling-overlap"></a>
+
+#### 调度与 GPU 计算的重叠（已确认）
+
+**2026-12-26 用户确认[方案 B](#sampling-async)，允许提前提交一轮。** 沿用 2026-12-25 确认的候选计划准备和提交前复核，将真实 Token 的就绪检查放到 Worker 执行前。C++ 协调进程复用[三个核心工作线程](#coordinator-threads)。流程见[图 76](#fig-scheduling-overlap)，验证范围见 [TP-04L28](../../project/TODO.md#tp-04l28)。
+
+| 时机 | 可以做什么 | 必须遵守的条件 |
+| --- | --- | --- |
+| 第 N 轮计算期间 | 线程 1 接收新请求和取消事件。线程 2 组织第 N+1 轮候选批次，标明各续算请求的输入来源。线程 3 异步收发 Worker 消息 | 计划只记录预期工作量和依赖。提前排队不推进请求的实际计算进度 |
+| 提交第 N+1 轮前 | 线程 2 按最新已知事件复核请求资格、[输入映射](#fig-decode-mapping)和[并发、Token、KV 页及模型特有资源预算](#admission-proposal)。复核通过后，由线程 3 向 Worker 提交计划 | 可引用尚在生成的设备端结果。已知失效的任务先移除，重排或调整分块后重新核算。没有可执行任务时沿用[重新调度规则](#kv-reschedule) |
+| 执行第 N+1 轮前 | Worker 检查任务仍有效、输入属于目标请求和对应生成步、真实 Token 已就绪、本卡资源可用。按映射组装实际输入，满足相应依赖后启动计算 | 仅等待有依赖的操作。保持[集合通信顺序与本卡安全检查](#coordinator-execution-scope)，不额外等待协调器收到本轮 Token 或再次发令 |
+
+**计划和执行条件发生变化时**
+
+- **请求结束或取消。** 提交前已知 A 结束或取消时，从候选计划移除 A。提交后才发现任务失效时，按[第 6.4 项](#sampling-invalidated)处理已排队的任务、在途计算和迟到结果。见 [TP-04L28a](../../project/TODO.md#tp-04l28a)。
+- **资源变化。** A 退出运行集合后可以腾出并发名额，仍在回收的 KV 页须等到[对应卡确认归还](#release-idempotency)后才能复用。若 B 的首块装不下，按既定规则[缩小分块](#kv-prefill-shrink)或暂缓准入。见 [TP-04L28b](../../project/TODO.md#tp-04l28b)。
+- **Worker 故障。** 停止下发依赖故障进程组的计划，隔离状态未知的资源，按[故障影响范围](#lifecycle-stop-scope)处理。独立健康副本仍可推进。见 [TP-04L28c](../../project/TODO.md#tp-04l28c)。
+
+**性能评估。** 后续在相同负载下对照串行准备、仅提前准备和提前提交一轮，比较 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量，计入复核、重排及通信成本。实际收益尚未测量，见 [TP-04L28d](../../project/TODO.md#tp-04l28d)。
 
 是否提供关闭连续批处理的开关留待接口设计时确认。[调度策略参数](#request-priority)决定等待请求的准入顺序，也决定满足抢占条件后[选择抢占对象的顺序](#kv-preemption-selection)。
 
@@ -1010,7 +1039,7 @@ flowchart TD
 2. **Worker 独立执行本卡任务。** 各卡按[本地资源和输入的就绪情况](#phase-resource-consistency)推进可以独立完成的计算。
 3. **本卡模型执行器推进各层计算。** Worker 通过[统一模型执行接口](#model-executor)调用执行器，由执行器安排层内算子和层间依赖。进入下一层无需协调器再次发令。
 4. **Worker 之间直接执行必要的集合通信。** 参与卡按约定顺序执行 AllReduce 等操作。模型中间张量无需经协调器转发，依赖通信结果的计算须等结果就绪。
-5. **协调器按需等待相关 Worker 的结果。** 例如，若由协调进程使用完整词表分数采样，它须收齐所需分片才能交给采样模块。各卡可以继续执行不依赖该结果的本地计算。[采样位置](#sampling-placement)仍待讨论。
+5. **协调器按需等待相关 Worker 的结果。** 例如，[默认 GPU 采样](#sampling-placement)时，协调器仅在需要选出的 Token 时等待相应结果。使用完整分数做 CPU 参考验证时，协调器须收齐所需词表分片。各卡可以继续执行不依赖该结果的本地计算。
 6. **禁止协调器在模型层之间额外设置同步屏障。** 禁止要求各卡每完成一层就上报并等待全组确认后才启动下一层。必要的数据依赖、取消和故障协调仍按对应流程处理。
 
 <a id="sampling"></a>
@@ -1019,20 +1048,78 @@ flowchart TD
 
 **2026-12-23 用户确认采样与具体模型解耦，全项目共用一套采样模块。** 模型执行器提供词表分数（Logits），公共采样模块按统一规则选出下一个 Token ID。贪心选择、温度、Top-K 和 Top-P 的语义由公共模块定义。各请求独立维护采样参数和随机数状态，模型特有的候选限制由适配层提供。见 [TP-04N](../../project/TODO.md#tp-04n)。
 
-现有[普通 TP 生成流程 qwen3_generation.cpp:114](../../src/distributed/qwen3_generation.cpp#L114)和 [MoE 生成流程 moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)已调用[同一采样函数 qwen3_generation.cpp:24](../../src/distributed/qwen3_generation.cpp#L24)。两条路径分别生成随机数，抽取公共模块时需明确随机数输入和状态更新规则。
+现有[普通 TP 生成流程 qwen3_generation.cpp:114](../../src/distributed/qwen3_generation.cpp#L114)和 [MoE 生成流程 moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)已调用[同一采样函数 qwen3_generation.cpp:24](../../src/distributed/qwen3_generation.cpp#L24)。两条路径目前分别生成随机数。公共模块将按[请求级随机数规则](#tp-sampling)管理抽样状态。
 
 <a id="sampling-placement"></a>
 
-### 采样执行位置（待讨论）
+### 6.1 采样执行位置（已确认）
 
-由 [TP-04O](../../project/TODO.md#tp-04o) 单独跟踪。以下两种方案均使用公共采样模块，执行位置尚未选定。
+**2026-12-25 用户确认，WeaveInfer 进程后端默认在 GPU Worker 内执行 GPU 采样。** 各模型共用同一套采样模块。C++ 协调器管理每个请求的采样参数，接收采样结果。GPU Worker 在设备端根据模型输出选出下一个 Token，见[图 3](#fig-executor)和 [TP-04O](../../project/TODO.md#tp-04o)。保留 [CPU 采样](../../project/TODO.md#tp-04oa)作为参考验证路径。
 
-| 候选方案 | 数据流 | 需要讨论的问题 |
+<a id="tp-sampling"></a>
+
+#### 普通 TP 多卡采样与结果同步（已确认）
+
+**2026-12-26 用户确认，同一请求、同一普通生成步，所有参与卡用于续算的 Token ID 必须完全相同。** 普通 TP 默认采用各卡一致性采样，保留 Rank 0 采样并广播的备选路径。Rank 0 指当前 TP 组内的第 0 号 Worker。路径选择见[图 80](#fig-tp-sampling)，一致性验证见 [TP-04Ob](../../project/TODO.md#tp-04ob)。
+
+1. **各卡分别执行 GPU 采样。** 已验证能保证一致的路径中，每张卡为同一请求选出相同的 Token，采样后无需再广播 Token 或增加全组确认。
+2. **按全词表计算。** [LM Head 按词表切分](#vocab-layout)。默认路径通过 AllGather 收齐本步各卡的 Logits，按全局 Token ID 排列，排除填充项。各卡基于相同的完整分数执行 Top-K、Top-P 等操作。见 [TP-04Ob1](../../project/TODO.md#tp-04ob1)。
+3. **全项目共用确定性采样规则。** 同一请求的温度、候选限制、已生成历史和重复惩罚等保持一致。各卡使用相同的计算、候选排序和同分处理规则。
+4. **每个请求独立维护随机数状态。** 各卡按相同的请求级种子、生成步和步内抽样序号取得相同随机数。批次中的行号、其他请求的加入或退出不改变抽样序列，暂缓调度和提前排队不消耗抽样次数。见 [TP-04Ob2](../../project/TODO.md#tp-04ob2)。
+5. **仅 Rank 0 异步回报采样结果。** 两条 GPU 路径均由 Rank 0 按请求和生成步向 C++ 协调器回报一次。各卡仍独立报告故障和资源回收进度。见 [TP-04O2a](../../project/TODO.md#tp-04o2a)。
+6. **各卡直接使用设备端 Token。** 本卡取得有效 Token 且[执行依赖](#scheduling-overlap)满足后，通过[请求映射](#fig-decode-mapping)组装下一轮 Decode 输入，无需等待协调器接收或回传 Token。
+7. **备选路径由 Rank 0 采样并广播。** Rank 0 取得完整词表分数后在 GPU 上采样一次，通过组内集合通信广播 Token ID。其他卡使用收到的结果，不再自行抽样。依赖该 Token 的计算须等本卡结果就绪。见 [TP-04Ob3](../../project/TODO.md#tp-04ob3)。
+8. **执行前统一选择路径。** 未经一致性验证或无法保证各卡一致时，整个 TP 组采用备选路径。各卡按一致的顺序参与集合通信，不允许单卡自行切换路径。
+
+**一致性与生成准确性分别核对。** 同一次 TP 执行中，各卡 Token ID 有差异就不能用分歧结果继续解码，按[故障影响范围](#lifecycle-stop-scope)处理。跨卡一致性检查只接受完全相同的 ID。与外部基准的生成准确性对照仍沿用[项目三级规则](#model-validation)。
+
+<a id="sampling-payload"></a>
+
+#### 每轮回传给协调器的数据量示例
+
+现有普通 TP 路径中，[Worker 将本卡分片编码为 FP32 分数 tp_worker.cpp:442](../../tools/src/tp_worker.cpp#L442)，[协调器汇总完整词表 process_group.cpp:517](../../src/distributed/process_group.cpp#L517)后在 CPU 上采样。默认 GPU 采样方案让分数留在设备端，普通生成只需向协调器报告选中的 Token 和必要的控制信息。
+
+假设词表有 150,000 项，每个请求本轮采样一次。下表只统计 Worker 到协调器的结果数据。CPU 路径按每个词表分数 4 字节计算，GPU 路径假设每个请求只回报一次 32 位 Token ID。采用十进制单位，1 KB 为 1,000 B，1 MB 为 1,000,000 B。
+
+| 本轮采样请求数 | CPU 采样，回传完整 FP32 分数 | GPU 采样，仅回传选中的 Token ID |
 | --- | --- | --- |
-| C++ 协调进程在 CPU 上采样 | 沿用普通 TP [汇总词表分片 process_group.cpp:517](../../src/distributed/process_group.cpp#L517)的做法，由协调器选出 Token 并下发 | 词表和批次增大时，逐步传回完整分数的通信量和延迟是多少？ |
-| GPU 工作进程在 GPU 上采样 | 由 CUDA C++ 在设备端处理分数，各卡取得同一个 Token ID，再向协调器报告结果 | 如何合并各卡候选、保证全词表 Top-P 语义并同步采样结果？请求需要返回候选分数时还需传输哪些数据？ |
+| 1 | 150,000 × 4 B = 600,000 B = 600 KB | 1 × 4 B = 4 B |
+| 32 | 32 × 600,000 B = 19,200,000 B = 19.2 MB | 32 × 4 B = 128 B |
 
-讨论时使用相同输入、采样参数与随机数条件，核对单卡及多卡的选择结果，比较每步通信量、逐 Token 延迟和吞吐量。是否同时保留两条执行路径也留待讨论。
+示例词表大小和批量仅用于估算。TP 各卡的不同词表分片合计一份完整词表。两条 GPU 路径均只计 Rank 0 的一次回报。表中未计入协议头、请求标识、额外候选分数或组内的 Logits 汇总与 Token 广播。实际通信量、延迟与吞吐量由 [TP-04Oc](../../project/TODO.md#tp-04oc) 单独评估。
+
+<a id="sampling-async"></a>
+
+### 6.2 与 6.3 Token 占位符和下一轮任务提前提交（已确认方案 B）
+
+**2026-12-26 用户确认，WeaveInfer 全项目的进程后端采用方案 B。** 第 N 轮仍在计算或采样时，CPU 可将第 N+1 轮计划提交给 GPU Worker 排队。Worker 在设备端取得真实 Token 并满足执行条件后即可继续 Decode。结果同时异步回传，下一步计算无需等待 Token 经 CPU 往返。见[图 76](#fig-scheduling-overlap)。
+
+1. **CPU 组织批次。** C++ 调度器选择请求、核算预算、确定批次顺序和各请求的输入来源。
+2. **GPU Worker 准备实际输入。** Worker 管理本卡请求状态，在设备端组装模型所需的输入张量，再调用模型执行器完成前向计算。
+3. **GPU 保留采样结果。** 公共采样模块将每个请求选中的 Token 保留在设备端，直到依赖它的读取和回传安全结束。
+4. **通过请求映射取得上一轮 Token。** [第 6.2 项](../../project/TODO.md#tp-04o1)用结果位置表示待定输入。Worker 按请求及生成步核对映射，禁止将占位值当作真实 Token 或沿用其他请求的结果。见[图 77](#fig-decode-mapping)。
+5. **最多提前提交一轮。** [第 6.3 项](../../project/TODO.md#tp-04o2)允许第 N 轮执行期间提交第 N+1 轮。待第 N+1 轮开始执行，才可提前提交第 N+2 轮。
+6. **满足依赖后执行。** 协调器和 Worker 分别按[提交前与执行前的规则](#scheduling-overlap)复核。Worker 只执行已下发且仍有效的任务，不能自行增加解码步数。
+7. **异步回传采样结果。** C++ 协调器按请求和生成步接收结果，交由[生命周期管理模块](#request-state-authority)更新公共状态。执行计划、实际计算进度和已返回的输出分别跟踪。见 [TP-04O2a](../../project/TODO.md#tp-04o2a)。
+8. **遵循[最小必要同步原则](#minimal-sync)。** 各参与卡使用同一采样结果，按既定顺序参与必要的集合通信。独立任务无需等待其他卡或 CPU 收到结果。
+
+请求映射的传输格式随[通信协议](#ipc-design)细化。普通 TP 按[第 6.1 项](#tp-sampling)取得设备端 Token 并由 Rank 0 异步回报。
+
+<a id="sampling-invalidated"></a>
+
+### 6.4 失效任务及结果处理（已确认）
+
+**2026-12-26 用户确认，提前提交的任务沿用公共请求生命周期管理框架。** Worker 在执行前检查任务有效性，协调器在接收结果时复核，不新增请求状态。第 N 轮生成 EOS、命中停止条件或达到长度上限时，保留第 N 轮的有效结果，该请求第 N+1 轮及后续的续算任务均失效。取消、超时和故障沿用[事件传递与中止协调](#stop-coordination)和[故障影响范围](#lifecycle-stop-scope)。
+
+请求生命周期管理模块统一裁决结束事件，进入 `FINISHING` 时[一次写入结束原因](#finish-reason-update)。调度器停止选择该请求，协调器停止下发其后续计算，并通知仍持有该请求资源或有相关排队、在途任务的 Worker。按[内部请求 UUID](#request-id)和生成步识别失效任务，涉及资源时另核对[资源代次](#resource-generation)。
+
+| 发现任务失效时 | 进程后端的处理规则 | 验证范围 |
+| --- | --- | --- |
+| 已提交，尚可安全撤销 | Worker 撤销或跳过该请求的续算，保留同批有效请求及其输入映射。TP 各卡不得单方面改变批次布局或集合通信顺序 | [TP-04O3](../../project/TODO.md#tp-04o3) |
+| 计算或通信已在进行，或共享批次已无法单独撤销 | 进程组健康时，按原顺序安全完成必要的在途计算和通信，保留其他请求的有效结果。通信组故障时协调中止受影响的工作 | [TP-04O3a](../../project/TODO.md#tp-04o3a) |
+| 计算已完成，结果待处理或迟到 | 丢弃失效的生成结果，不返回客户端、不推进生成进度、不作为后续 Decode 输入、不覆盖结束原因。仍处理故障报告和资源归还确认 | [TP-04O3b](../../project/TODO.md#tp-04o3b) |
+
+**资源回收独立确认。** 各卡确认排队任务不会再访问相关资源、在途计算与通信及缓冲区读写均已结束后，按[幂等回收规则](#release-idempotency)归还使用权或解除引用。无法确认安全的资源按 [`UNKNOWN`](#resource-state-unknown) 隔离。无关任务无需等待该请求收尾。见[图 78](#fig-sampling-invalidated)。
 
 <a id="ipc-protocol"></a>
 
@@ -1061,34 +1148,39 @@ flowchart TD
 
 **图 3　从公共指令到下一个 Token**
 
-执行器是 GPU 工作进程内的 C++ 对象。每个工作进程在加载时选择一个模型执行器，图中两条分支表示可选实现。公共采样模块按同一套规则处理模型输出，图中只展示数据依赖，[采样执行位置](#sampling-placement)仍待讨论。
+执行器是 GPU 工作进程内的 C++ 对象。加载模型时选择图中的一条执行器分支，两条分支共用[同一个 GPU 采样模块](#sampling-placement)。图中以负责回报的 Worker 为例，普通 TP 的跨卡数据流见[图 80](#fig-tp-sampling)。
 
 ```mermaid
 flowchart TD
-    Coordinator["公共推理协调器"] -->|跨进程指令| Worker["GPU 工作进程"]
-    Worker -->|进程内调用| Interface["统一模型执行接口"]
-    Interface -->|加载 Qwen3 时| Q3["Qwen3 执行器"]
-    Interface -->|加载 Qwen3.5 时| Q35["Qwen3.5 执行器"]
-    Q3 --> Scores["本轮词表分数"]
-    Q35 --> Scores
-    Scores --> Sampling["公共采样模块"]
-    Params["请求采样参数<br/>随机数状态"] --> Sampling
-    Sampling --> Token["下一个 Token ID"]
+    Coordinator["C++ 推理协调器<br/>管理每个请求的采样参数"]
+    subgraph Worker["GPU 工作进程"]
+        Interface["统一模型执行接口"]
+        Interface -->|加载 Qwen3 时| Q3["Qwen3 执行器"]
+        Interface -->|加载 Qwen3.5 时| Q35["Qwen3.5 执行器"]
+        Q3 --> Scores["设备端词表分数"]
+        Q35 --> Scores
+        Scores --> Sampling["公共 GPU 采样模块"]
+        Params["请求采样参数与随机数状态"] --> Sampling
+        Sampling --> Token["下一个 Token ID"]
+    end
+    Coordinator -->|执行计划| Interface
+    Coordinator -->|采样参数| Params
+    Token -.->|Rank 0 异步回报| Report["C++ 推理协调器接收结果"]
     classDef shared fill:#e5efff,stroke:#4172ae,color:#173a65
     class Interface,Sampling shared
 ```
 
 以生成两个 Token 为例，执行器先处理完整输入，公共采样模块根据末位置的词表分数选出第一个 Token。各卡使用这个 Token 和已有请求状态计算下一轮分数，公共采样模块再选出第二个 Token。
 
-下表按普通 TP 文本推理说明各项职责。执行器返回本卡词表分片时，分片是否传回协调进程取决于采样方案。具体 C++ 参数类型和返回值在实现时细化。工作进程内部的接口与跨进程消息分别定义，首次接入可复用[现有协议 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)中语义相同的操作。新增模型标识或能力字段时同步更新两端版本与校验。
+下表按普通 TP 文本推理说明各项职责。默认路径中，执行器将本卡词表分片交给设备端采样模块。CPU 参考路径沿用完整分数回传。具体 C++ 参数类型和返回值在实现时细化。工作进程内部的接口与跨进程消息分别定义，首次接入可复用[现有协议 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)中语义相同的操作。新增模型标识或能力字段时同步更新两端版本与校验。
 
 | 操作 | 输入 | 每卡执行器负责 |
 | --- | --- | --- |
 | 加载模型 `LoadModel` | 模型目录、资源上限及运行选项 | 核对模型与选项，建立本地权重和工作区。各卡模型类型、层计划和词表总长一致，分片范围互相匹配后才对外就绪 |
-| 开始请求 `BeginRequest` | 完整输入 Token、位置起点及容量 | 首轮单请求模式下检查没有活动请求。为已准入的请求创建本卡计算状态，执行预填充，返回最后位置的词表分片与范围 |
-| 解码一步 `Decode` | 公共采样模块选定的 Token，传递方式待定 | 使用当前状态执行一次前向，成功后推进位置并返回新分片。任何卡失败时禁止用部分结果采样 |
+| 开始请求 `BeginRequest` | 请求标识、输入 Token、位置起点及容量 | [检查目标请求是否重复及本卡资源是否安全](#multi-request-admission)，为已准入的请求创建独立上下文，按计划执行预填充，完成后返回最后位置的词表分片与范围 |
+| 解码一步 `Decode` | 目标请求标识、Worker 按[请求映射](#sampling-async)准备的真实 Token 等输入张量 | 使用对应请求的上下文执行一次前向，成功后推进该请求的位置并返回新分片。任何卡失败时禁止用部分结果采样 |
 | [结束请求 `EndRequest`](#model-release-notification) | 内部请求 UUID、资源代次、请求结束原因 | 停止为该请求提交新计算，立即[反馈回收完成、进行中或失败](#model-release-feedback)。确认相关设备访问结束后才能撤销未提交的缓存记录、归还资源。未完成时由 Worker 后续检查，失败时报告原因并按[影响范围](#lifecycle-stop-scope)处理 |
-| 查询状态 `QueryState` | 查询范围 | 只读报告请求有效长度、缓存占用及资源使用情况 |
+| 查询状态 `QueryState` | 查询范围 | 按需只读报告请求有效长度、缓存占用及资源使用情况，用于[异常恢复、状态核对和运行诊断](#multi-request-admission) |
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
 | 卸载模型 `UnloadModel` | 关闭当前模型的指令 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
 
@@ -1812,7 +1904,7 @@ sequenceDiagram
 
 **普通取消或请求超时。** 生命周期管理模块按[结束原因优先级](#finish-reason-priority)裁决。确认结束时，将请求转入 `FINISHING` 并写入原因，通知调度器和协调器。调度器不再选取该请求，协调器停止下发该请求的新计算，通知仍持有该请求资源或有相关排队、在途任务的 Worker 收尾。
 
-各 Worker 按本卡依赖安全完成已提交的工作，确认相关访问结束后独立归还资源并异步报告进度。普通取消无需强制中断每个 CUDA 算子，也不得额外设置全局同步屏障。若 A 和 B 共用健康的在途批次，各卡按原顺序完成必要的集合通信，保留 B 的有效结果，丢弃 A 的迟到生成结果。无关任务遵循[收尾期间继续执行的规则](#nonblocking-cleanup)。
+各 Worker 按[第 6.4 项](#sampling-invalidated)撤销可安全跳过的排队任务，按本卡依赖安全完成在途工作，确认相关访问结束后独立归还资源并异步报告进度。普通取消无需强制中断每个 CUDA 算子，也不得额外设置全局同步屏障。若 A 和 B 共用健康的在途批次，各卡按原顺序完成必要的集合通信，保留 B 的有效结果，丢弃 A 的迟到生成结果。无关任务遵循[收尾期间继续执行的规则](#nonblocking-cleanup)。
 
 **通信或进程组故障。** 协调器停止下发受影响的任务，协调仍可响应的参与方中止故障通信。生命周期管理模块逐请求裁决，已确定结束原因的请求保留原值，另行记录故障。各 Worker 报告实际清理结果，协调器逐卡异步转交。生命周期管理模块按请求、Worker 和[资源代次](#resource-generation)核对反馈，无法确认安全的资源按 [`UNKNOWN` 规则](#resource-state-unknown)隔离。
 
@@ -2107,6 +2199,21 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 | 工作进程 | 协调器关闭进程组 | 确认模型已卸载，销毁通信资源并退出。参考 [tp_worker.cpp:140](../../tools/src/tp_worker.cpp#L140) |
 
 正常停服依次结束请求、卸载模型、关闭进程组。强制终止时无法保证执行清理逻辑，验收需另查进程残留。首轮每个工作进程只服务一个模型，休眠唤醒、在线更新权重以及保留工作进程跨架构切换模型均留作可选扩展。
+
+<a id="vocab-layout"></a>
+
+## 第 9 项　权重加载与多卡切分
+
+**2026-12-26 用户确认，WeaveInfer 进程后端的普通 TP 继续沿词表维度切分输出层 LM Head。** 权重矩阵每一行对应一个候选 Token。各卡保留所负责行的全部隐藏维度，使用相同的末位置隐藏向量计算各自范围的 Logits。各卡的有效行合起来完整覆盖词表，同一行只分配一次。见[图 79](#fig-vocab-layout)和 [TP-04AF](../../project/TODO.md#tp-04af)。
+
+现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:317](../../src/distributed/qwen3_shard_loader.cpp#L317) 确定词表范围，在 [qwen3_shard_loader.cpp:396](../../src/distributed/qwen3_shard_loader.cpp#L396) 加载对应的输出层权重行，在 [qwen3_layer.cu:930](../../src/distributed/qwen3_layer.cu#L930-L933) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 6 项](#sampling-placement)确定。
+
+| 待讨论范围 | 需要确定的问题 |
+| --- | --- |
+| [普通 TP 的输入 Embedding](../../project/TODO.md#tp-04ag) | 第 9 项讨论是否沿用现有 Qwen3 的[各卡完整复制方式 qwen3_shard_loader.cpp:391](../../src/distributed/qwen3_shard_loader.cpp#L391)，或按词表切分。比较显存占用、查表后的通信和输入输出权重绑定的影响 |
+| [DP/EP 的词表权重布局](../../project/TODO.md#tp-04ah) | 根据实际并行分组和各卡处理的请求，单独确定输入 Embedding 与 LM Head 的复制或切分方式 |
+
+<a id="model-integration"></a>
 
 ## 首轮开发建议
 
@@ -3394,7 +3501,7 @@ sequenceDiagram
     W-->>D: 转交 A 的结果
 ```
 
-本例中 C 已持有资源。图中只画到发出收尾指令，各卡后续分别上报回收进度，见[图 20](#fig-request-cleanup)。B 的准入只能使用已确认可用的资源。图中时序用于说明[三个线程的职责](#coordinator-threads)。
+本例中 C 已持有资源。图中只画到发出收尾指令，各卡后续分别上报回收进度，见[图 20](#fig-request-cleanup)。B 的准入只能使用已确认可用的资源。图中时序用于说明[三个线程的职责](#coordinator-threads)。提前提交后，Worker 按[图 76](#fig-scheduling-overlap)检查执行条件，无需等待线程 2 收到 A 的结果。
 
 <a id="fig-multi-request-admission"></a>
 
@@ -3515,7 +3622,124 @@ sequenceDiagram
     P-->>A: 继续返回 A 的 Token
 ```
 
-若只有一个并发名额且 A 仍占用它，B 也可在 A 生成期间提交并通过入队检查，但须等到有可用名额才能获准执行。B 的提交和接收见[常驻会话并发收发](#session-concurrency)。
+若只有一个并发名额且 A 仍占用它，B 也可在 A 生成期间提交并通过入队检查，但须等到有可用名额才能获准执行。B 的提交和接收见[常驻会话并发收发](#session-concurrency)，候选计划的准备与复核见[图 76](#fig-scheduling-overlap)。
+
+<a id="fig-scheduling-overlap"></a>
+
+**图 76　CPU 提前提交一轮，Worker 满足依赖后执行**
+
+以请求 A 连续解码为例。第 N+1 轮计划可以先到达 Worker，真实输入由第 N 轮采样提供。
+
+```mermaid
+flowchart TD
+    Start["第 N 轮开始"] --> GPU["Worker 执行 A 的 Decode"]
+    Start --> Prep["CPU 组织第 N+1 轮批次<br/>准备 A 的输入映射"]
+    Prep --> Review{"请求、映射和预算<br/>通过提交前复核？"}
+    Review -->|是| Send["提前提交一轮<br/>第 N+1 轮计划在 Worker 排队"]
+    Review -->|否| Revise["撤销失效安排，重新核算"]
+    Revise -->|有可执行任务| Review
+    Revise -->|暂无可执行任务| Wait["按重新调度规则处理"]
+    GPU --> Result["GPU 采样<br/>保留第 N 轮真实 Token"]
+    Result -.->|异步回传| Report["协调器接收第 N 轮结果"]
+    Result --> Check["Worker 核对任务有效性和输入来源<br/>检查本卡资源及跨卡依赖"]
+    Send --> Check
+    Check -->|依赖满足| Run["在设备端组装输入<br/>执行第 N+1 轮 Decode"]
+    Check -->|任务失效| Stop["按第 6.4 项处理"]
+    style GPU fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Send fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Run fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Check fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+虚线表示异步回传。Worker 等待实际依赖期间，其他独立任务可继续推进。若提交前已知 A 结束，可移除 A 并重新评估 B 的首块，仍在回收的页不得提前复用。若提交后才发现任务失效，处理细节见[第 6.4 项](#sampling-invalidated)。
+
+<a id="fig-decode-mapping"></a>
+
+**图 77　批次重排后按请求映射组装 Decode 输入**
+
+第 N 轮请求顺序为 A、B、C，第 N+1 轮暂缓 B，按 C、A 排列。协调器可以在采样完成前确定映射 `[2, 0]`。示例中的 0、1、2 是本轮设备端结果的位置。
+
+```mermaid
+flowchart TD
+    CPU["CPU 确定下一轮顺序<br/>C、A"] --> Map["提交输入映射<br/>C 取位置 2，A 取位置 0"]
+    GPU["第 N 轮 GPU 采样"] --> Buffer["设备端结果缓冲区<br/>位置 0 存 A 的 101，位置 1 存 B 的 205，位置 2 存 C 的 308"]
+    Map --> Read["Worker 按请求和生成步核对来源<br/>结果就绪后按映射读取"]
+    Buffer --> Read
+    Read --> Input["第 N+1 轮 Decode 输入<br/>C 使用 308，A 使用 101"]
+    style Map fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Input fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+映射 `[2, 0]` 只描述读取位置。送入模型的是 `[308, 101]`。B 本轮未被选中，仍按[暂缓调度规则](#kv-running-delay)保留进度及续算所需的 Token。
+
+<a id="fig-sampling-invalidated"></a>
+
+**图 78　提前提交后 A 的续算失效，B 继续执行**
+
+假设 A 和 B 所在的 TP 组健康。第 10 轮仍在执行时，协调器已经提交两者的第 11 轮计划。随后 A 被取消，B 仍需继续生成。
+
+```mermaid
+flowchart TD
+    Plan["已提交第 11 轮计划<br/>包含 A 和 B"] --> Cancel["确认取消 A<br/>停止为 A 下发新计算"]
+    Cancel --> Check{"第 11 轮进行到哪一步？"}
+    Check -->|仍可安全撤销| Skip["跳过 A 的续算<br/>保留 B 的输入映射"]
+    Check -->|已无法单独撤销| InFlight["各卡按原顺序完成<br/>必要的计算和集合通信"]
+    Check -->|结果已产生| Filter["丢弃 A 的失效结果<br/>保留 B 的有效结果"]
+    InFlight --> Filter
+    Skip --> Continue["B 继续生成"]
+    Filter --> Continue
+    Skip --> Cleanup["各卡确认 A 的相关访问结束<br/>独立归还资源并上报"]
+    Filter --> Cleanup
+    style Cancel fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Continue fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+B 继续生成与 A 的资源回收可以并行。若 A 在第 10 轮正常生成 EOS，则保留该步的结束判定，失效的是第 11 轮续算。进程组故障时按[图 23](#fig-fault-scope)确定中止范围。
+
+<a id="fig-vocab-layout"></a>
+
+**图 79　普通 TP4 按词表切分 LM Head**
+
+假设词表有 12 个候选 Token。各卡拿到相同的末位置隐藏向量，分别计算 3 个候选的分数。
+
+```mermaid
+flowchart TD
+    H["各卡相同的末位置隐藏向量"] --> W0["GPU 0<br/>权重行 0～2"]
+    H --> W1["GPU 1<br/>权重行 3～5"]
+    H --> W2["GPU 2<br/>权重行 6～8"]
+    H --> W3["GPU 3<br/>权重行 9～11"]
+    W0 --> L0["Token 0～2 的分数"]
+    W1 --> L1["Token 3～5 的分数"]
+    W2 --> L2["Token 6～8 的分数"]
+    W3 --> L3["Token 9～11 的分数"]
+```
+
+图中分配的是输出词表的候选范围，输入序列长度和注意力头数均不决定这些行号。各卡如何利用分数选出同一个 Token，见[图 80](#fig-tp-sampling)。
+
+<a id="fig-tp-sampling"></a>
+
+**图 80　普通 TP 的各卡一致性采样与 Rank 0 广播**
+
+沿用[图 79](#fig-vocab-layout)的 TP4 示例，假设本步选中 Token 7。下图的判断表示按执行路径已有的验证结论选择方案，无需每步跨卡比对 Token。
+
+```mermaid
+flowchart TD
+    Plan{"当前执行路径已验证<br/>且能保证各卡一致？"}
+    Plan -->|是，默认路径| Gather["AllGather 汇总分片<br/>各卡取得相同的完整 Logits"]
+    Gather --> Local["各卡按相同参数、历史和随机数采样<br/>各自得到 Token 7"]
+    Plan -->|否，备选路径| Full["Rank 0 取得完整 Logits"]
+    Full --> Single["仅 Rank 0 在 GPU 上采样<br/>选出 Token 7"]
+    Single --> Broadcast["Rank 0 向组内广播 Token 7"]
+    Local --> Next["各卡使用本卡设备端 Token 7<br/>依赖满足后继续 Decode"]
+    Broadcast --> Next
+    Local -.->|仅 Rank 0| Report["异步回报 C++ 协调器"]
+    Single -.-> Report
+    style Local fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Single fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Report fill:#e5efff,stroke:#4172ae,color:#173a65
+```
+
+实线表示下一步计算的数据依赖，虚线表示结果回报。默认路径省去采样后的广播，各卡会重复执行采样。两条路径的实际开销由[采样性能评估](../../project/TODO.md#tp-04oc)分别测量。
 
 <a id="model-validation"></a>
 

@@ -6,6 +6,13 @@
 
 **目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
+**第 8 项统一模型执行接口的设计讨论已完成，8.1～8.4 均已确认。**
+
+- **8.1 [统一模型执行接口的七项职责](#executor-roles)。** `BeginRequest` 只初始化请求上下文并按需恢复缓存，`ExecuteBatch` 统一执行 Prefill、Decode 和混合批次。
+- **8.2 [模型执行器的创建、注册与选择](#executor-selection)。** 各模型注册 C++ 创建函数。每个 GPU Worker 在加载时按模型类型创建本卡执行器，跨请求复用，卸载时销毁。
+- **8.3 [批次执行的输入、输出及异常反馈](#executor-batch-io)。** Worker 准备本卡输入，执行器逐请求反馈实际进度，按需向公共采样模块提供 GPU 端 Logits，并报告异常原因和影响范围。
+- **8.4 [七个接口的参数、返回值和错误码](#executor-signatures)。** 各模型共用 C++17 接口、[输入输出结构](#executor-data)和[公共错误码](#executor-errors)。[异步执行](#fig-executor-completion)分别确认批次提交、前向完成和缓冲区可复用的时点。
+
 **第 7 项进程通信协议的设计讨论已完成。**
 
 - **7.1 公共指令集与消息格式。** 已确认[七条公共指令](#ipc-commands)、[公共消息头](#ipc-message-format)、[消息体设计原则](#ipc-payload)、[各指令的下发与应答职责](#ipc-payload-roles)、[应答关联](#ipc-reply-correlation)和[超时与重试](#ipc-timeout-retry)。[首版候选参数](#ipc-retry-candidates)留待实施和测试时验证。
@@ -20,7 +27,7 @@
 | 原编号 | 设计范围 | 已确定的方向与后续工作 |
 | --- | --- | --- |
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
-| **5～8** | **公共推理与调度框架** | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)和[进程通信协议](#ipc-design)已确认。后续讨论[统一执行接口](#model-executor)的具体约定 |
+| 5～8 | 公共推理与调度框架 | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)、[进程通信协议](#ipc-design)、[执行接口职责](#executor-roles)、[执行器选择](#executor-selection)、[批次输入、输出及异常反馈](#executor-batch-io)和[第 8.4 项接口方案](#executor-signatures)已确认 |
 | 9～10 | Qwen3.5 模型接入 | [普通 TP 的 LM Head 按词表切分](#vocab-layout)已确认。输入 Embedding 布局留到第 9 项讨论，DP/EP 单独确定。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
 | 11～12 | 高级功能与后端切换 | 后续设计 [CUDA Graph、MTP 等扩展](#model-validation)和故障恢复，分开验收[默认切换与旧后端移除](#backend-retirement) |
 
@@ -51,9 +58,9 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 88 张图</summary>
+<summary>按主题查阅全部 91 张图</summary>
 
-**进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor)
+**进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion)
 
 **请求状态**　[4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason)
 
@@ -158,7 +165,7 @@ flowchart TD
 | [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，已确认[公共指令集与消息格式](#ipc-commands)、[模型特殊能力的扩展方式](#ipc-extensions)和[两条链路的编码格式](#ipc-encoding) |
 | [公共 GPU 集合通信模块](#ipc-collectives) | 各 GPU Worker 内的 C++ 通信模块管理本卡通信资源，通过 NCCL、Custom AllReduce 等执行卡间通信 | 全项目共用，独立于进程控制协议。模型执行器按计算依赖调用，协调器组织通信组的生命周期管理 |
 | [公共采样模块](#sampling) | C++ 协调器管理采样参数并接收结果，GPU Worker 根据词表分数、参数和请求的随机数状态选出下一个 Token | 全项目共用。[默认在 GPU 上采样](#sampling-placement)，GPU 算子可采用 CUDA C++ 或 Triton，保留 C++ CPU 采样作参考验证 |
-| 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 从[加载 tp_worker.cpp:183](../../tools/src/tp_worker.cpp#L183)和[执行 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)分离模型选择。传请求数据与分片结果，进程间不传 C++ 对象地址 |
+| 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 通过[公共注册表和工厂](#executor-selection)按模型类型创建本卡实例。进程间传递模型类型和请求数据，不传 C++ 对象地址 |
 | 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
 | 构建和发布 | CMake 划分共用核心、各模型计算、进程程序和兼容接口，Python 负责装包 | 现有进程层会链接核心对象，见 [CMakeLists.txt:885](../../CMakeLists.txt#L885)、[CMakeLists.txt:918](../../CMakeLists.txt#L918)。先拆清依赖，再删除专用调度与打包项，保留共用组件 |
 
@@ -1379,47 +1386,239 @@ flowchart TD
 
 ## 统一模型执行接口
 
-**2026-12-23 用户确认采用统一模型执行接口。** Qwen3、Qwen3.5 及后续模型分别实现下表的七项操作。GPU 工作进程在加载时选择对应的执行器，此后通过公共接口调用。各模型的层计算、权重布局和缓存差异由各自的执行器处理。
+**2026-12-23 用户确认采用统一模型执行接口。** GPU 工作进程在加载时选择对应的 C++ 执行器，此后通过公共接口调用。Qwen3、Qwen3.5 及后续模型分别实现各自的层计算、权重布局和缓存管理逻辑。
+
+<a id="executor-roles"></a>
+
+### 8.1 统一模型执行接口的操作与职责（已确认）
+
+**2026-12-26 用户确认保留七个公共接口，调整其中两个。** `BeginRequest` 只初始化请求上下文并按需恢复缓存。`ExecuteBatch` 取代原来的单步 `Decode` 接口，统一执行首次及后续 Prefill 分块、Decode 和[混合批次](#mixed-batch)。其余五个接口职责不变。见 [TP-04B](../../project/TODO.md#tp-04b)。
+
+[第 7.1 项](#ipc-commands)规定协调器发给 Worker 的跨进程指令。本节规定 Worker 在本进程内调用的 C++ 接口。Worker 解析批次指令并[准备本卡输入](#sampling-async)，执行器按计划完成前向计算。模型内部可以分别实现 Prefill 和 Decode，也可以融合计算。
 
 <a id="fig-executor"></a>
 
 **图 3　从公共指令到下一个 Token**
 
-执行器是 GPU 工作进程内的 C++ 对象。加载模型时选择图中的一条执行器分支，两条分支共用[同一个 GPU 采样模块](#sampling-placement)。图中以负责回报的 Worker 为例，普通 TP 的跨卡数据流见[图 80](#fig-tp-sampling)。
+图中以负责回报的 Worker 为例。两种模型共用[同一个 GPU 采样模块](#sampling-placement)，加载时选定其中一个执行器。普通 TP 的跨卡数据流见[图 80](#fig-tp-sampling)。
 
 ```mermaid
 flowchart TD
     Coordinator["C++ 推理协调器<br/>管理每个请求的采样参数"]
     subgraph Worker["GPU 工作进程"]
-        Interface["统一模型执行接口"]
-        Interface -->|加载 Qwen3 时| Q3["Qwen3 执行器"]
-        Interface -->|加载 Qwen3.5 时| Q35["Qwen3.5 执行器"]
-        Q3 --> Scores["设备端词表分数"]
+        Begin["BeginRequest<br/>初始化请求上下文，按需恢复缓存"]
+        Begin --> Context["本卡请求上下文与已恢复进度"]
+        Prepare["按本轮计划准备实际输入"]
+        Context -->|复用已有状态| Prepare
+        Prepare --> Batch["ExecuteBatch<br/>Prefill、Decode 或混合批次"]
+        Batch -->|已加载 Qwen3| Q3["Qwen3 执行器"]
+        Batch -->|已加载 Qwen3.5| Q35["Qwen3.5 执行器"]
+        Q3 --> Scores["需要采样的位置对应的设备端词表分数"]
         Q35 --> Scores
         Scores --> Sampling["公共 GPU 采样模块"]
         Params["请求采样参数与随机数状态"] --> Sampling
         Sampling --> Token["下一个 Token ID"]
     end
-    Coordinator -->|执行计划| Interface
-    Coordinator -->|采样参数| Params
+    Coordinator -->|请求初始化指令| Begin
+    Coordinator -->|每轮批次指令| Prepare
+    Coordinator -->|初始化时传入采样参数| Params
     Token -.->|Rank 0 异步回报| Report["C++ 推理协调器接收结果"]
     classDef shared fill:#e5efff,stroke:#4172ae,color:#173a65
-    class Interface,Sampling shared
+    class Begin,Batch,Sampling shared
 ```
 
-以生成两个 Token 为例，执行器先处理完整输入，公共采样模块根据末位置的词表分数选出第一个 Token。各卡使用这个 Token 和已有请求状态计算下一轮分数，公共采样模块再选出第二个 Token。
+以分块 Prefill 为例，`BeginRequest` 初始化一次，后续各轮复用同一请求上下文。每轮 `ExecuteBatch` 只计算计划指定的范围。中间分块只推进输入进度，最后一块完成且需要生成时，公共采样模块选出第一个 Token。下一轮 `ExecuteBatch` 可用这个 Token 执行 Decode，也可同时处理其他请求的 Prefill 分块。见[图 81](#fig-ipc-execute-batch)。
 
-下表按普通 TP 文本推理说明各项职责。默认路径中，执行器将本卡词表分片交给设备端采样模块。CPU 参考路径沿用完整分数回传。具体 C++ 参数类型和返回值在实现时细化。工作进程内部的接口与跨进程消息分别定义，首次接入可复用[现有协议 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)中语义相同的操作。新增模型标识或能力字段时同步更新两端版本与校验。
+下表按普通 TP 文本推理说明各项职责。默认路径中，执行器将本卡词表分片交给设备端采样模块。CPU 参考路径沿用完整分数回传。首次接入可复用[现有协议 process_protocol.h:25](../../src/distributed/process_protocol.h#L25)中语义相同的操作。新增模型标识或能力字段时同步更新两端版本与校验。
 
 | 操作 | 输入 | 每卡执行器负责 |
 | --- | --- | --- |
 | 加载模型 `LoadModel` | 模型目录、资源上限及运行选项 | 核对模型与选项，建立本地权重和工作区。各卡模型类型、层计划和词表总长一致，分片范围互相匹配后才对外就绪 |
-| 开始请求 `BeginRequest` | 请求标识、输入 Token、位置起点及容量 | [检查目标请求是否重复及本卡资源是否安全](#multi-request-admission)，为已准入的请求创建独立上下文，按计划执行预填充，完成后返回最后位置的词表分片与范围 |
-| 解码一步 `Decode` | 目标请求标识、Worker 按[请求映射](#sampling-async)准备的真实 Token 等输入张量 | 使用对应请求的上下文执行一次前向，成功后推进该请求的位置并返回新分片。任何卡失败时禁止用部分结果采样 |
+| 初始化请求 `BeginRequest` | 请求标识、资源代次、输入 Token 或其引用、位置起点、容量及缓存恢复信息 | [检查重复请求与本卡资源安全](#multi-request-admission)，创建独立上下文，按需[恢复缓存](#model-cache-restore)并报告实际恢复进度。此处不执行 Prefill、Decode 或采样。见 [TP-04B1](../../project/TODO.md#tp-04b1) |
+| 执行批次 `ExecuteBatch` | [本轮计划](#ipc-execute-batch)中各请求的执行阶段、计算范围及 Worker 准备的本卡输入张量 | 按计划执行纯 Prefill、纯 Decode 或混合批次，逐请求推进实际计算进度，仅对需要采样的位置提供词表分片。任何卡失败时禁止用不完整的结果采样。见 [TP-04B2](../../project/TODO.md#tp-04b2) |
 | [结束请求 `EndRequest`](#model-release-notification) | 内部请求 UUID、资源代次、请求结束原因 | 停止为该请求提交新计算，立即[反馈回收完成、进行中或失败](#model-release-feedback)。确认相关设备访问结束后才能撤销未提交的缓存记录、归还资源。未完成时由 Worker 后续检查，失败时报告原因并按[影响范围](#lifecycle-stop-scope)处理 |
-| 查询状态 `QueryState` | 查询范围 | 按需只读报告请求有效长度、缓存占用及资源使用情况，用于[异常恢复、状态核对和运行诊断](#multi-request-admission) |
+| [查询状态 `QueryState`](#ipc-query-state) | 查询范围 | 按需只读报告请求有效长度、缓存占用及资源使用情况，用于[异常恢复、状态核对和运行诊断](#multi-request-admission) |
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
 | [卸载模型 `UnloadModel`](#ipc-unload) | 当前执行器已绑定的模型，无需额外参数 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
+
+**迁移时避免重复计算首块。** 现有 Qwen3 进程执行器在[恢复前缀后直接计算剩余输入 qwen3_layer.cu:1244](../../src/distributed/qwen3_layer.cu#L1244)，再通过[单步解码 qwen3_layer.cu:1251](../../src/distributed/qwen3_layer.cu#L1251)继续生成。接入统一接口时，初始化只报告已恢复的位置，未恢复的输入由后续批次计划安排。
+
+<a id="executor-selection"></a>
+
+### 8.2 模型执行器的创建、注册与选择（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端采用 C++ 注册表与工厂模式。** 注册表记录每种模型对应的创建函数。工厂按类型查表并调用该函数，返回实现[七项公共操作](#executor-roles)的本卡执行器。见[图 89](#fig-executor-selection)。
+
+1. **全项目共用一套注册机制。** 各 Worker 在本进程内查询注册表，进程之间只需传递模型类型等加载信息。
+2. **各模型独立注册。** 接入模型时，由开发者在模型适配代码中登记该模型的执行器创建函数。部署者无需逐次手动注册。见 [TP-04B3](../../project/TODO.md#tp-04b3)。
+3. **加载时按类型选择。** GPU Worker 根据 [`LoadModel` 指令](#ipc-payload-roles)中的模型类型选择对应的创建函数。后续批次直接使用已选定的执行器。
+4. **每卡独立创建实例。** 例如，普通 TP4 加载 Qwen3.5 时，四个 Worker 选择同一种执行器，各自创建一个实例，管理本卡权重分片和模型状态。见 [TP-04B4](../../project/TODO.md#tp-04b4)。
+5. **实例随模型加载和卸载。** Worker 在加载时创建执行器，在请求与在途访问安全结束后执行[模型卸载](#ipc-unload)，释放模型资源并销毁实例。Worker 进程保留。见 [TP-04B5](../../project/TODO.md#tp-04b5)。
+6. **请求复用实例，执行上下文相互独立。** 同一 Worker 上的请求 A 和 B 共用执行器，各自维护位置、缓存引用和模型特有状态。结束 A 时保留执行器和 B 的上下文。见 [TP-04L3b](../../project/TODO.md#tp-04l3b)。
+7. **未注册的模型明确报错。** 找不到创建函数时，Worker 报告加载失败及对应模型类型，该组不得报告就绪或接受请求。见 [TP-04B6](../../project/TODO.md#tp-04b6)。
+8. **公共流程保持模型无关。** 在已有公共能力范围内，新增模型只需提供适配、执行器和注册信息，调度器、协调器及 Worker 主流程无需新增模型专属判断。见 [TP-04M](../../project/TODO.md#tp-04m)。
+
+**当前实现与迁移目标。** 普通 TP 的 Worker 仍[直接持有 Qwen3 执行器 tp_worker.cpp:66](../../tools/src/tp_worker.cpp#L66)，可在[加载阶段 tp_worker.cpp:191](../../tools/src/tp_worker.cpp#L191)创建，也可在[计算时按需创建 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)。迁移后统一在加载时通过工厂创建。已有的[卸载清理 tp_worker.cpp:230](../../tools/src/tp_worker.cpp#L230)按公共接口接入。
+
+<a id="executor-registry-comparison"></a>
+
+<details>
+<summary>对照 vLLM V1、SGLang 和 DeepInfer 的公开实现</summary>
+
+下表对照模型加载路径。三者的注册表都能按架构名查找 Python 模型类，运行器持有加载后的模型。WeaveInfer 注册的是 C++ 执行器的创建函数，执行器还承担本卡请求上下文管理和资源回收职责。
+
+| 引擎 | 如何注册和选择 | 如何创建和复用 |
+| --- | --- | --- |
+| vLLM V1 | 内置架构映射到模块和类，支持外部注册及延迟导入。见 [registry.py:204](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/models/registry.py#L204-L207)、[registry.py:1317](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/models/registry.py#L1317-L1330)、[registry.py:1689](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/models/registry.py#L1689-L1697) | 按配置解析模型类并构造实例，GPU 运行器保存模型供后续前向调用。见 [utils.py:304](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/model_loader/utils.py#L304-L310)、[utils.py:86](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/model_loader/utils.py#L86-L105)、[model_runner.py:428](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/v1/worker/gpu/model_runner.py#L428-L431)、[model_runner.py:2226](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/v1/worker/gpu/model_runner.py#L2226) |
+| SGLang | 扫描模型包，收集模型模块声明的 `EntryClass`，按架构名解析。见 [registry.py:130](https://github.com/sgl-project/sglang/blob/8690b269f23fa9c1b4689d534b17920ce8894053/python/sglang/srt/models/registry.py#L130-L171)、[registry.py:105](https://github.com/sgl-project/sglang/blob/8690b269f23fa9c1b4689d534b17920ce8894053/python/sglang/srt/models/registry.py#L105-L126) | 加载器实例化选中的类，运行器持有加载后的模型。见 [loader.py:385](https://github.com/sgl-project/sglang/blob/8690b269f23fa9c1b4689d534b17920ce8894053/python/sglang/srt/model_loader/loader.py#L385-L401)、[model_runner.py:1808](https://github.com/sgl-project/sglang/blob/8690b269f23fa9c1b4689d534b17920ce8894053/python/sglang/srt/model_executor/model_runner.py#L1808-L1823) |
+| DeepInfer（公开离线版，见 [README.md:3](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/README.md#L3)） | 显式维护架构名到模块和类的映射，按需导入，未命中时报错。见 [`__init__.py:14`](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/model_executor/models/__init__.py#L14-L28)、[model_loader.py:48](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/model_executor/model_loader.py#L48-L55) | 调用选中模型类的加载方法，运行器保存并调用该模型。见 [model_loader.py:76](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/model_executor/model_loader.py#L76-L91)、[model_runner.py:103](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/worker/model_runner.py#L103-L105)、[model_runner.py:339](https://github.com/deepseek-ai/DeepInfer/blob/cdd32f0ce5827ccdb817745d961d27c5353ec61e/deepinfer/worker/model_runner.py#L339) |
+| WeaveInfer（第 8.2 项设计） | 各模型登记 C++ 创建函数，Worker 按加载指令中的模型类型查询，未注册时明确报错 | [每卡创建一个执行器](#fig-executor-selection)，跨请求复用，卸载时销毁。跨进程指令与 Worker 内的公共接口分别定义 |
+
+未匹配到原生模型时，vLLM 的自动模式和 SGLang 在满足条件时还可以尝试 Transformers 实现，见 [registry.py:1599](https://github.com/vllm-project/vllm/blob/bf95372cc25937dc9767d09f104cd04059b47579/vllm/model_executor/models/registry.py#L1599-L1615) 和 [utils.py:238](https://github.com/sgl-project/sglang/blob/8690b269f23fa9c1b4689d534b17920ce8894053/python/sglang/srt/model_loader/utils.py#L238-L246)。WeaveInfer 本次确认的处理方式是明确返回未注册错误。
+
+</details>
+
+<a id="executor-batch-io"></a>
+
+### 8.3 批次执行的输入、输出及异常反馈（已确认）
+
+**2026-12-26 用户确认以下七条约定。** 第 7.1 项规定[协调器如何下发批次计划](#ipc-execute-batch)。本节规定 GPU Worker 收到计划后，在本进程内如何调用 C++ 模型执行器。见[图 90](#fig-executor-batch-io)。
+
+1. **全项目共用批次输入与输出接口。** 各模型通过 `ExecuteBatch` 接收本轮任务，每项输入、进度和结果都能对应到原请求及其[资源代次](#resource-generation)。
+2. **同一入口支持三类批次。** 纯 Prefill、纯 Decode 和[混合批次](#mixed-batch)沿用相同的逐请求描述。执行阶段、起始位置、计算长度及是否需要采样分别指定。见 [TP-04B2](../../project/TODO.md#tp-04b2)。
+3. **Worker 准备本卡输入，执行器负责前向计算。** Worker 按计划顺序核对请求 UUID、资源代次和输入来源，准备实际 Token 张量、位置、KV 页映射、请求上下文引用和需要输出 Logits 的位置。[提前提交](#sampling-async)的 Decode 任务须等本卡真实 Token 就绪后再使用。见 [TP-04B7](../../project/TODO.md#tp-04b7)。
+4. **执行器管理模型特有状态。** 例如，Qwen3.5 执行器按请求维护卷积历史和递归状态。公共接口引用对应的上下文，Worker 无需解析这些状态的内部布局。
+5. **默认在 GPU 上交接 Logits。** 执行器只为需要采样的位置提供本卡词表分片。[公共 GPU 采样模块](#tp-sampling)按既定 TP 路径取得完整有效的分数后选出 Token。中间 Prefill 分块只推进输入进度，最后一块需要开始生成时才提供相应分数。见 [TP-04B8](../../project/TODO.md#tp-04b8)。
+6. **逐请求反馈实际进度。** 执行器向 Worker 报告已确认完成的计算范围、必要的资源变化及执行结果。任务提交时不能把计划长度记为已完成。Worker 按[批次反馈规则](#ipc-batch-reply)分别上报进度和采样结果。见 [TP-04B9](../../project/TODO.md#tp-04b9)。
+7. **按实际影响范围报告异常。** 执行器说明失败原因、受影响的请求、批次或通信组，以及哪些结果仍可信。Worker 将异常交给公共框架[协调处理](#stop-coordination)，禁止用缺失分片或不可信的结果采样。见 [TP-04B10](../../project/TODO.md#tp-04b10)。
+
+**混合批次示例。** 在[图 81](#fig-ipc-execute-batch)的 A、B 基础上增加请求 C。本轮共计算 514 个 Token，只有 A 和 C 各需要一次采样。
+
+| 请求 | Worker 提供的本轮输入（位置从 0 开始） | 执行器成功完成后反馈的进度 | 交给公共采样模块的输出 |
+| --- | --- | --- | --- |
+| A · Decode | 位置 1024，输入 A 的第 9 个输出 Token | 完成 1 个 Token 的前向计算 | A 的本卡词表分片，用于生成第 10 个 Token |
+| B · Prefill | 原始输入位置 1536～2047，共 512 个 Token | 已处理输入从 1536 增至 2048，全部输入共 8192 个 Token | 本块无需采样 |
+| C · Decode | 位置 2048，输入 C 上一轮采样的 Token | 完成 1 个 Token 的前向计算 | C 的本卡词表分片，用于生成下一个 Token |
+
+**异常示例。** 若 B 的递归状态缺失且确认只影响 B，执行器报告 B 的故障，A、C 已确认有效的结果可以保留。若共享计算失败导致整批结果不可信，整批结果都不得使用。若集合通信失败，协调器组织受影响的组中止相关任务。各卡遵守[原有通信顺序和故障隔离规则](#lifecycle-stop-scope)，不得自行跳过集合通信。
+
+<a id="executor-signatures"></a>
+
+### 8.4 统一模型执行接口的参数、返回值和错误码（已确认）
+
+**2026-12-26 用户整体确认第 8.4 项方案。** WeaveInfer 进程后端各模型共用 C++17 抽象基类和七个公共接口，每项操作采用独立的参数与结果结构。统一请求标识、资源代次和 17 个公共错误码。请求初始化、批次执行和请求回收支持异步完成，GPU 数据优先通过引用和位置映射交接。模型执行器管理模型特有状态，公共框架负责协调与请求生命周期。实现和验收见 [TP-04B](../../project/TODO.md#tp-04b)。
+
+[工厂](#executor-selection)按模型类型创建本卡执行器，GPU Worker 独占该实例。创建时绑定本卡设备、流、公共缓存管理器与通信模块，执行器借用这些对象，使用期不超过 Worker 的相应服务。每次调用都在本进程内完成。跨进程字段由[第 7 项](#ipc-design)单独编码，严禁传输本地指针、对象或完成句柄。
+
+#### 七个接口与返回约定
+
+```cpp
+/** GPU Worker 持有的本卡模型执行器。各请求分别保存上下文，模型卸载后销毁实例。 */
+class IModelExecutor {
+public:
+    virtual ~IModelExecutor() = default;
+
+    virtual Result<ModelInfo> LoadModel(const LoadParams& params) = 0;
+    virtual Completion<BeginInfo> BeginRequest(BeginParams params) = 0;
+    virtual Result<BatchSubmission> ExecuteBatch(BatchInput input) = 0;
+    virtual Completion<ReleaseInfo> EndRequest(EndParams params) = 0;
+    virtual Result<StateSnapshot> QueryState(const StateQuery& query) const = 0;
+    virtual Result<ClearInfo> ClearCache(const ClearParams& params) = 0;
+    virtual Result<Done> UnloadModel() = 0;
+};
+```
+
+- **直接返回 `Result<T>`。** 用 `std::variant<T, ExecutorError>` 表达成功值或错误。成功且没有数据时使用空类型 `Done`。调用方只读取当前分支。同步调用仅确定本卡该项操作的结果。
+- **允许异步完成 `Completion<T>`。** Worker 持有本次操作的完成句柄，调用句柄的 `TryTake()` 非阻塞取得 `std::optional<Result<T>>`。空值表示仍在进行，成功值或错误表示操作结束。立即完成或失败时，第一次检查即可取到结果。最终结果只消费一次，随后移除该句柄。Worker 在本卡事件循环中跟踪未完成项，没有新请求时也检查本地完成事件，无需新增线程或反复下发指令。
+- **批次分两步返回。** `ExecuteBatch` 先返回提交结果。接受时得到 `BatchSubmission`，其中的 `completion` 单独报告前向计算结果。提交前拒绝才直接返回错误。只要已有任务在途，就要保留跟踪记录，通过完成句柄反馈后续故障，直到相关访问结束或资源已被隔离。见[批次示例](#executor-batch-example)、[图 91](#fig-executor-completion)和 [TP-04B11](../../project/TODO.md#tp-04b11)。
+- **参数生命周期。** 同步参数按只读引用传入。异步参数按值移交描述信息和资源引用，可移动，避免复制整段 Token 或 KV。调用后仍需读取的内容由接收方持有有效引用，禁止保留对调用方临时对象的借用。释放句柄、收到取消或调用返回均不能证明设备访问已停止。
+
+<a id="executor-data"></a>
+
+#### 参数和结果
+
+以下按普通 TP 文本生成定义公共字段。每项都使用具名结构，按[能力扩展规则](#ipc-extensions)添加可选数据。错误统一见[错误表](#executor-errors)。
+
+| 接口 | 输入结构与主要字段 | 成功时返回的内容 |
+| --- | --- | --- |
+| `LoadModel` | `LoadParams` 含模型目录、模型类型、并行配置、资源上限、运行选项和必需能力。核对本卡 Rank、模型类型与工厂选择一致 | `ModelInfo` 含实际模型类型、层计划标识、全局词表长度、本卡词表范围、各资源池容量和已启用能力。协调器核对全组就绪后接单 |
+| `BeginRequest` | `BeginParams` 含请求键、输入 Token 引用、位置起点、逻辑容量及可选前缀恢复计划。固定采样参数由 Worker 留给公共采样模块 | `BeginInfo` 含请求键、本地上下文引用、实际恢复的 Token 数和资源占用。未命中返回 0。初始化不运行前向或采样 |
+| `ExecuteBatch` | `BatchInput` 含有序任务列表、设备端输入和位置、页映射及就绪依赖，字段见下表 | `BatchSubmission` 含可选的本卡分数引用和 `Completion<BatchReport>`。最终按请求报告进度、资源变化与错误 |
+| `EndRequest` | `EndParams` 含请求键和[已确定的结束原因](#finish-reason)。[正式抢占](#request-preemption)保留请求，不以结束请求代替释放某次分配 | `ReleaseInfo` 含请求键、已归还的模型独占使用权和已解除的共享引用。Worker 另核对公共资源，再报告整卡回收结果 |
+| `QueryState` | `StateQuery` 指定模型、请求或资源范围。查请求携带 UUID，核对某次分配时再指定代次 | `StateSnapshot` 仅含所查范围内的本卡运行状态、已确认进度与资源占用。读取快照不改变状态，不用于正常路径轮询 |
+| `ClearCache` | `ClearParams` 含缓存类型和目标前缀范围，显式指定全部或所选范围 | `ClearInfo` 分别报告失效条目数、实际回收页数和仍受保护页数。关联的 KV 与模型快照一起失效，正在使用的页继续受保护 |
+| `UnloadModel` | 无参数，卸载当前绑定模型。仍有请求、在途访问或未解除的资源依赖时返回 `BUSY`，保留实例 | `Done` 表示本卡卸载成功。Worker 随后销毁实例，保留进程、公共通信组和设备服务 |
+
+**请求键与关联。** `RequestKey` 由 `std::array<uint8_t, 16> uuid` 和 `uint64_t generation` 组成。前者沿用[内部 UUID](#request-id)，后者标识[本次资源分配](#resource-generation)。Worker 在提交记录中保留会话、指令序号和本卡 Rank，按[应答关联规则](#ipc-reply-correlation)映射回原指令。请求键、批内行号和 GPU 槽位各有用途，禁止互相替代。
+
+**恢复与回收。** 初始化只报告本卡验证过的恢复位置。多卡依赖共同恢复点时沿用[共同恢复规则](#model-cache-restore)。部分失败须确认回滚后再用更短的前缀或重算。结束请求时，Worker 按[幂等回收记录](#release-idempotency)合并重复通知，进行中跟踪原操作，已完成则重发记录的结果。找不到记录不能推定已回收。资源归还期间的故障单独报告，保留原结束原因。
+
+<details>
+<summary>展开查看非批次接口的 C++ 字段定义</summary>
+
+| 结构 | 字段 | 含义与约束 |
+| --- | --- | --- |
+| `LoadParams` | `std::string modelDir, modelType`、`ParallelConfig parallel`、`ResourceLimits limits`、`RuntimeOptions options`、`FeatureSet required` | 并行配置描述本卡 Rank 和组大小。资源上限按池区分页数、槽位数和字节数。运行选项描述精度、缓存及执行模式，必需能力缺失时报错 |
+| `ModelInfo` | `std::string modelType, layerPlanId`、`uint32_t vocabSize, vocabBegin, vocabCount`、`ResourceLimits capacity`、`FeatureSet enabled` | 本卡有效词表范围为 `[vocabBegin, vocabBegin + vocabCount)`。上报实际可用容量与已启用能力 |
+| `BeginParams` | `RequestKey key`、`TokenBufferRef input`、`uint32_t positionBegin, capacityTokens`、`std::optional<RestorePlan> restore` | 输入引用保留有效 Token 数与存储使用权。逻辑容量以 Token 计，按轮分配物理页。恢复计划指定目标前缀长度和缓存引用 |
+| `BeginInfo` | `RequestKey key`、`ContextRef context`、`uint32_t restoredTokens`、`ResourceUsage usage` | 本地上下文由执行器管理，实际恢复长度不超过目标和输入长度 |
+| `EndParams` | `RequestKey key`、`FinishReason reason` | 只接受生命周期模块已确定的非 `NONE` 原因 |
+| `ReleaseInfo` | `RequestKey key`、`std::vector<ResourceRef> returned, detached` | 分别对应本次归还的独占使用权和解除的共享引用。引用按所属池及分配记录识别，不能只看物理地址 |
+| `StateQuery` | `QueryScope scope`、`std::optional<RequestId> uuid`、`std::optional<uint64_t> generation` | `RequestId` 沿用 16 字节 UUID。查本卡概况可省略请求，指定代次须同时指定 UUID |
+| `StateSnapshot` | `ModelStatus model`、`std::optional<RequestProgress> request`、`std::optional<ResourceUsage> usage` | 请求快照携带实际请求键和本卡已确认的 Token 数，未查询的部分留空 |
+| `ClearParams` | `CacheKind kind`、`std::variant<AllPrefixes, PrefixRange> scope` | 前缀选择明确给出缓存命名空间及目标前缀。空的选择范围不能隐式扩大成全部 |
+| `ClearInfo` | `uint64_t invalidatedEntries, reclaimedPages, protectedPages` | 失效条目与实际回收页分别计数，物理页去重。执行器只报自己管理的部分，Worker 与公共缓存管理器核对后再反馈 |
+
+</details>
+
+<a id="executor-batch-example"></a>
+
+#### 同一批输入如何对应到每个请求
+
+| 结构 | 字段与类型 | 约束 |
+| --- | --- | --- |
+| `BatchInput` | 有序 `std::vector<BatchItem> items`，设备端 `uint32_t` 数组 `tokens[T]`、`positions[T]`，就绪事件 | `T` 等于各项计算长度之和。位置按请求独立计算。Worker 在使用前核对设备端输入已就绪，不传占位 Token |
+| `BatchItem` | `RequestKey key`、上下文引用、KV 页映射引用、阶段、`uint32_t offset, count, start`、可选 `uint64_t sampleStep` | 阶段取 Prefill 或 Decode。`offset` 是批内偏移，`start` 是请求内起始位置。`count > 0`，分段不重叠且覆盖全部输入。普通生成时有 `sampleStep` 表示取本段末位置分数，生成步从 1 开始 |
+| `BatchSubmission` | `std::optional<LogitsView> logits`、`Completion<BatchReport> completion` | 全批无需采样时省略分数。接收提交后可建立 GPU 依赖，实际进度只依据完成结果更新 |
+| `LogitsView` | 本卡设备缓冲区引用、数据类型、形状 `[S, V_local]`、行跨度、有效词表起点及长度、逐行请求键与生成步、就绪事件 | `S` 是需要采样的位置数，`V_local` 是本卡分片物理宽度。首版采用 FP32，排除填充列。分数留在 GPU，按[普通 TP 采样路径](#tp-sampling)交给公共采样模块 |
+| `BatchReport` | 按原任务顺序返回每项的请求键及 `Result<ItemProgress>` | `ItemProgress` 含实际完成的起点、长度、必要的资源变化和可选分数行号。请求级失败保留对应错误，整批不可用时完成句柄返回批次或组级错误 |
+
+Token 位置从 0 开始，范围使用左闭右开区间。偏移与长度相加先用 64 位检查越界，再转换为本卡支持的类型。资源用量按资源池记录页数、槽位数或字节数，变化只计已确认的分配或归还。上下文引用只在本卡当前模型实例及对应请求代次内有效。
+
+**沿用[图 90](#fig-executor-batch-io)的三个请求。** 一次提交 514 个输入位置，只生成两行本卡分数。
+
+| 任务 | 批内输入范围 | 请求内位置 | 提交成功时 | 前向完成且结果有效时 |
+| --- | --- | --- | --- | --- |
+| A · Decode | `[0, 1)` | 1024 | 进度不变 | 完成 1 个位置，分数第 0 行用于生成 A 的第 10 个 Token |
+| B · Prefill | `[1, 513)` | 1536～2047 | 进度不变 | 输入进度从 1536 增至 2048，无分数行 |
+| C · Decode | `[513, 514)` | 2048 | 进度不变 | 完成 1 个位置，分数第 1 行用于生成 C 的下一个 Token |
+
+C 是批内第 3 个请求，对应第 2 行分数。采样模块按行映射核对请求键及生成步。GPU 可按流或事件依赖衔接前向、采样和下一轮输入。就绪事件只表示写入结束，使用分数前还须确认所需分片完整、有效。无法保证有效性时，暂停依赖该结果的采样，禁止单卡自行删行。无需等待协调器回传 Token，亦不为每轮新增全组屏障。**前向完成只确认计算进度，生成进度另按有效采样结果确认。**
+
+Worker 跟踪输入、分数及其所有消费者的最后一次访问。前向结束后，采样或通信仍可能读取分数，相关缓冲区须继续保留。若 A 在提交后取消，按[失效任务规则](#sampling-invalidated)丢弃 A 的无效输出，保留 B、C 的有效结果和必要的清理记录。确认访问结束后才允许复用。
+
+<a id="executor-errors"></a>
+
+#### 公共错误码与处置
+
+各模型共用 `ExecutorError`。用 `code` 区分原因，`scope` 表示影响范围（本次操作、请求、批次、Worker 或通信组），`message` 提供诊断说明。涉及请求时附请求键，涉及设备或通信时保留底层错误码及能确认的资源变化。Worker 补充调用来源。处理逻辑依据错误码和范围，禁止解析错误文本做决策。以下名称用于本地接口，跨进程数值编码由通信层映射。 见 [TP-04B12](../../project/TODO.md#tp-04b12)。
+
+| 错误码 | 典型条件 | Worker 与公共框架的处理 |
+| --- | --- | --- |
+| `INVALID_ARGUMENT`、`UNSUPPORTED` | 范围越界、必要能力缺失 | 拒绝无效操作，指出字段或能力，不静默降级 |
+| `MODEL_NOT_REGISTERED`、`LOAD_FAILED`、`NOT_READY` | 工厂未找到类型、加载出错、模型尚未就绪 | 失败的组不接单。加载失败时清理本次新增资源 |
+| `REQUEST_EXISTS`、`REQUEST_NOT_FOUND`、`GENERATION_MISMATCH` | 重复初始化、找不到请求、旧代次操作 | 不覆盖上下文，不触碰新代次。回收记录能证明旧操作已完成时按原记录应答 |
+| `BUSY`、`RESOURCE_EXHAUSTED` | 卸载条件未满足、当前页或工作区不足 | 保留仍在使用的资源。对确认未执行的任务重新评估资源，实际已提交的任务不得盲目重发 |
+| `RESTORE_FAILED`、`INVALID_STATE` | 恢复失败或模型状态与计划位置不符 | 停用错误状态，报告可确认的恢复进度，安全回滚后再决定如何恢复 |
+| `COMPUTE_FAILED`、`COLLECTIVE_FAILED` | 算子或集合通信失败 | 按实际范围停用相关输出。不能确认可独立恢复时扩大到受影响的批次、Worker 或通信组，禁止单卡擅自改变通信顺序 |
+| `RELEASE_FAILED`、`RESOURCE_UNKNOWN` | 清理明确失败或无法确定资源归属 | 不确认归还。无法核实安全性的资源按 [`UNKNOWN`](#resource-state-unknown) 隔离 |
+| `INTERNAL_ERROR` | 未分类的内部异常 | 在执行器边界记录并转换错误，状态不可信时停止相关工作并交由故障恢复处理 |
+
+**返回示例。** 请求 A 因取消进入收尾。Worker 调用 `EndRequest` 后第一次检查为空，表示仍在回收，独立请求 B 可以继续。随后取到 `ReleaseInfo`，Worker 再核对 A 的公共资源。若取到 `RELEASE_FAILED`，则上报清理异常，A 原来的结束原因仍是 `CANCELLED`。等待完成、普通取消与指令超时各有对应语义，不合并为执行错误。
+
+**与前面各项的边界。** 仅当故障已隔离且其他结果可独立验证时保留这些结果。若 TP 各卡不能安全执行同一布局，沿用[中止协调](#stop-coordination)，不使用残缺分片。超时按[第 7.1 项](#ipc-timeout-retry)处理，不能凭错误码自动重放批次。公共请求状态仍由[生命周期管理模块](#request-state-authority)更新。
+
+**迁移参考。** 现有 Qwen3 执行器把后缀计算放在[请求初始化 qwen3_layer.h:82](../../include/distributed/qwen3_layer.h#L82)，另有[单步解码 qwen3_layer.h:94](../../include/distributed/qwen3_layer.h#L94)和[同步收尾 qwen3_layer.h:97](../../include/distributed/qwen3_layer.h#L97)。迁移时先按[第 8.1 项](#executor-roles)分开初始化和计算，再核对实际完成时点与资源生命周期。
 
 <a id="request-lifecycle"></a>
 
@@ -3994,7 +4193,7 @@ flowchart TD
         Plan --> Command["协调器下发 ExecuteBatch<br/>同一条指令包含 A 和 B"]
     end
     subgraph Worker["GPU Worker，以其中一卡为例"]
-        Receive["解析本轮批次计划"] --> Execute["通过本卡模型执行器执行混合批次"]
+        Receive["解析本轮批次计划，准备本卡输入"] --> Execute["调用本卡执行器的 ExecuteBatch 接口<br/>执行混合批次"]
         Execute --> ResultA["A 解码推进 1 步"]
         Execute --> ResultB["B 已处理的输入 Token<br/>从 1536 增至 2048"]
     end
@@ -4143,6 +4342,93 @@ flowchart TD
 ```
 
 以 TP2 为例，两个绿色框表示同一公共通信模块在各 Worker 内的实例。协调器通过控制消息组织通信组，两张卡直接完成归约。若归约失败，Worker 向协调器报告故障，受影响的任务按[图 24](#fig-stop-coordination)中止。
+
+<a id="fig-executor-selection"></a>
+
+**图 89　执行器的选择、创建与复用**
+
+```mermaid
+flowchart TD
+    Load["协调器下发 LoadModel<br/>携带模型类型和加载配置"]
+    subgraph Worker["一个 GPU Worker 内部"]
+        Lookup["C++ 工厂按模型类型查询注册表"]
+        Lookup -->|已注册| Create["调用对应创建函数<br/>创建本卡执行器并加载模型"]
+        Lookup -->|未注册| Error["返回加载错误<br/>说明不支持的模型类型"]
+        Create -->|加载成功| Instance["当前模型的执行器实例"]
+        Instance -->|请求 A| A["A 的独立执行上下文"]
+        Instance -->|请求 B| B["B 的独立执行上下文"]
+        Instance -->|卸载模型且在途访问已结束| Release["释放模型资源并销毁实例<br/>保留 Worker 进程"]
+    end
+    Load --> Lookup
+    style Lookup fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Instance fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中展示[单个 Worker 对执行器和请求上下文的管理](#executor-selection)。TP4 的四个 Worker 各自执行相同的选择和创建流程。请求结束时仅回收该请求持有的资源，其他请求继续使用同一个本卡实例。
+
+<a id="fig-executor-batch-io"></a>
+
+**图 90　批次输入、输出及异常反馈**
+
+```mermaid
+flowchart TD
+    Plan["协调器下发一轮计划<br/>A、C 解码，B 分块预填充"]
+    subgraph Local["GPU Worker 进程内"]
+        Input["Worker 核对请求和资源代次<br/>准备 Token、位置、页映射与上下文"]
+        Input --> Forward["调用 ExecuteBatch<br/>模型执行器完成本卡前向计算"]
+        Forward --> Progress["逐请求确认计算进度和资源变化<br/>A、C 各 1 个 Token，B 处理 512 个"]
+        Forward --> Scores["只提供 A、C 的本卡 Logits"]
+        Scores -->|按 TP 路径取得完整有效的分数| Sample["公共 GPU 采样模块<br/>分别为 A、C 选出 Token"]
+        Forward -->|发生异常| Failure["报告失败原因及影响范围<br/>停用不可信的结果"]
+    end
+    Plan --> Input
+    Progress -->|各卡独立反馈| Report["C++ 协调器按请求处理反馈"]
+    Sample -->|普通 TP 仅由 Rank 0 异步回报| Report
+    Failure -->|受影响的 Worker 上报| Report
+    style Forward fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Sample fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Failure fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+```
+
+图中进度和采样分支展示[三个请求执行成功的情况](#executor-batch-io)。异常分支只上报受影响的工作，禁止将提交记录当作完成凭据。跨进程反馈见[图 84](#fig-ipc-batch-reply)。
+
+<a id="fig-executor-completion"></a>
+
+**图 91　批次提交、前向完成与缓冲区复用**
+
+```mermaid
+sequenceDiagram
+    participant C as C++ 协调器
+    participant W as GPU Worker
+    participant E as 本卡模型执行器
+    participant G as GPU
+    C->>W: 下发第 N 轮计划
+    W->>E: ExecuteBatch
+    E->>G: 提交本轮前向计算
+    E-->>W: 提交成功，交付分数引用与完成句柄
+    Note over W,G: 提交成功时，实际计算进度不变
+    par 第 N 轮计算
+        G->>G: 执行本卡前向及必要的集合通信
+    and 准备下一轮
+        C->>C: 组织第 N+1 轮候选计划并复核
+        C->>W: 提前提交一轮，等待本卡执行条件满足
+    end
+    Note over W,G: 前向完成，采样和通信仍可能读取分数
+    par GPU 按设备端依赖继续执行
+        G->>G: 按既定 TP 路径使用完整有效的分数采样
+        Note over G: 分数最后一次访问结束后，分数缓冲区可复用
+        G->>G: 真实 Token 就绪且任务有效后执行下一轮
+    and Worker 异步处理结果
+        G-->>W: 前向完成事件
+        W->>W: 通过完成句柄核对逐请求结果
+        W-->>C: 各卡分别回报实际进度
+        G-->>W: 采样结果就绪
+        W-->>C: 仅 Rank 0 回报有效的采样结果
+    end
+    Note over W,G: 下一轮读取和回传都完成后，本轮 Token 缓冲区可复用
+```
+
+图中展示[成功提交的混合批次](#executor-batch-example)。各缓冲区按自己的最后一次访问决定复用时机。例如，前向已完成时，采样仍可能读取 Logits。采样完成后，下一轮输入和异步回传还可能读取生成的 Token。Worker 分别跟踪这些访问，无需等待无关请求或整张卡空闲。故障时按[错误影响范围](#executor-errors)处理，禁止使用无效结果。
 
 <a id="model-validation"></a>
 

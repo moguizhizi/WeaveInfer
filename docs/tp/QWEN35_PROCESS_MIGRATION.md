@@ -6,7 +6,9 @@
 
 **目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
-**第 9 项 Qwen3.5 权重加载与多卡切分。** 共 10 项，9.1～9.8 的首版设计已确认。下一步讨论[9.9 权重完整性校验与加载异常处理](#weight-validation)。
+**[公共框架统一复用，模型按架构版本和类型独立实现](#model-version-isolation)。** 同一版本的稠密模型和 MoE 模型各自维护专用适配器和执行器。
+
+**第 9 项 Qwen3.5 权重加载与多卡切分的设计讨论已完成，9.1～9.10 均已确认。**
 
 - **9.1 [输入 Embedding](#embedding-layout)。** 普通 TP 采用方案 B，按词表行切分。
 - **9.2 [模型配置解析](#model-config-parsing)。** C++ 公共模块读取配置，模型适配器解析模型结构，执行器生成本卡加载计划。
@@ -16,13 +18,13 @@
 - **9.6 [归一化层的权重布局](#normalization-layout)。** 各卡完整复制归一化权重，独立计算。按头归一化时只处理本卡负责的头，归一化本身不增加跨卡通信或同步屏障。
 - **9.7 [输入 Embedding 与 LM Head 的权重绑定和词表边界](#lm-head-layout)。** 两者按相同的有效词表范围切分。权重绑定且布局兼容时共用本卡分片。支持不均分，按需填充，填充位置不参与查表和采样。
 - **9.8 [权重文件读取与加载流程](#weight-loading)。** 采用方案 B。模型执行器制定本卡加载计划，各 GPU Worker 通过公共权重加载模块独立读取所需分片并加载到显存。协调器核对整组就绪后接单。
-- **9.9 [权重完整性校验与加载异常处理](#weight-validation)。** 待讨论。
-- **9.10 [DP/EP 场景下的权重布局](#parallel-weight-layout)。** 按实际并行分组单独讨论。
+- **9.9 [权重完整性校验与加载异常处理](#weight-validation)。** 各卡独立校验，协调器在接单前核对分片。任一卡加载失败或分片不一致，整个 TP 组停止本次加载、报告原因并安全清理新增资源。
+- **9.10 [DP/EP 场景下的权重布局](#parallel-weight-layout)。** 普通 DP 各副本独立加载，副本内沿用 TP 规则。Attention DP/EP 在 TP=1 时按编号分配路由专家，其余权重各卡完整复制，请求和缓存留在归属卡。
 
 **第 8 项统一模型执行接口的设计讨论已完成，8.1～8.4 均已确认。**
 
 - **8.1 [统一模型执行接口的七项职责](#executor-roles)。** `BeginRequest` 只初始化请求上下文并按需恢复缓存，`ExecuteBatch` 统一执行 Prefill、Decode 和混合批次。
-- **8.2 [模型执行器的创建、注册与选择](#executor-selection)。** 各模型注册 C++ 创建函数。每个 GPU Worker 在加载时按模型类型创建本卡执行器，跨请求复用，卸载时销毁。
+- **8.2 [模型执行器的创建、注册与选择](#executor-selection)。** 各架构版本的稠密模型和 MoE 模型分别注册 C++ 创建函数。每个 GPU Worker 在加载时按模型类型创建本卡执行器，跨请求复用，卸载时销毁。
 - **8.3 [批次执行的输入、输出及异常反馈](#executor-batch-io)。** Worker 准备本卡输入，执行器逐请求反馈实际进度，按需向公共采样模块提供 GPU 端 Logits，并报告异常原因和影响范围。
 - **8.4 [七个接口的参数、返回值和错误码](#executor-signatures)。** 各模型共用 C++17 接口、[输入输出结构](#executor-data)和[公共错误码](#executor-errors)。[异步执行](#fig-executor-completion)分别确认批次提交、前向完成和缓冲区可复用的时点。
 
@@ -41,7 +43,7 @@
 | --- | --- | --- |
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
 | 5～8 | 公共推理与调度框架 | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)、[进程通信协议](#ipc-design)、[执行接口职责](#executor-roles)、[执行器选择](#executor-selection)、[批次输入、输出及异常反馈](#executor-batch-io)和[第 8.4 项接口方案](#executor-signatures)已确认 |
-| **9～10** | **Qwen3.5 模型接入** | 普通 TP 的[输入 Embedding](#embedding-layout)与[输出 LM Head](#vocab-layout)均已确认按词表行切分，DP/EP 单独确定。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
+| **9～10** | **Qwen3.5 模型接入** | 普通 TP 的[输入 Embedding](#embedding-layout)与[输出 LM Head](#vocab-layout)均按词表行切分。[普通 DP](#fig-dp-weights) 在每个副本内应用该规则，[Attention DP/EP](#fig-ep-weights) 在 TP=1 时每卡持有完整词表。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
 | 11～12 | 高级功能与后端切换 | 后续设计 [CUDA Graph、MTP 等扩展](#model-validation)和故障恢复，分开验收[默认切换与旧后端移除](#backend-retirement) |
 
 <a id="fig-processes"></a>
@@ -71,9 +73,9 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 99 张图</summary>
+<summary>按主题查阅全部 103 张图</summary>
 
-**进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion)
+**进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor) · [89. 执行器的选择、创建与复用](#fig-executor-selection) · [90. 批次输入、输出及异常反馈](#fig-executor-batch-io) · [91. 批次提交、前向完成与缓冲区复用](#fig-executor-completion) · [101. 公共框架与各版本稠密、MoE 模型的实现边界](#fig-model-isolation)
 
 **请求状态**　[4. 请求 ID](#fig-request-id) · [5. 状态修改权限](#fig-state-authority) · [6. 主状态转换与抢占](#fig-transitions) · [7. 执行阶段转换](#fig-phase-transitions) · [8. 分块预填充](#fig-chunked-prefill) · [9. 结束原因裁决](#fig-finish-reason)
 
@@ -101,13 +103,44 @@ flowchart TD
 
 **异步调度**　[76. CPU 提前提交一轮，Worker 满足依赖后执行](#fig-scheduling-overlap) · [77. 批次重排后按请求映射组装 Decode 输入](#fig-decode-mapping) · [78. 提前提交后 A 的续算失效，B 继续执行](#fig-sampling-invalidated)
 
-**权重加载与切分**　[93. 从模型配置到本卡权重加载计划](#fig-model-config-parsing) · [99. 各 GPU Worker 按本卡计划独立加载权重](#fig-weight-loading) · [92. 普通 TP4 的输入 Embedding 查表](#fig-embedding-layout) · [94. TP2 全注意力头分工与输出合并](#fig-full-attention-layout) · [95. TP2 线性注意力按 K 头分组与输出合并](#fig-linear-attention-layout) · [96. TP2 稠密 MLP 按中间通道切分与输出合并](#fig-mlp-layout) · [97. TP2 两张卡独立执行 MLP 前的归一化](#fig-normalization-layout) · [79. 普通 TP4 按词表切分 LM Head](#fig-vocab-layout) · [98. TP2 输入与输出共用本卡词表分片](#fig-tied-vocab)
+**权重加载与切分**　[93. 从模型配置到本卡权重加载计划](#fig-model-config-parsing) · [99. 各 GPU Worker 按本卡计划独立加载权重](#fig-weight-loading) · [100. Qwen3.5 多卡权重校验与失败清理](#fig-weight-validation) · [92. 普通 TP4 的输入 Embedding 查表](#fig-embedding-layout) · [94. TP2 全注意力头分工与输出合并](#fig-full-attention-layout) · [95. TP2 线性注意力按 K 头分组与输出合并](#fig-linear-attention-layout) · [96. TP2 稠密 MLP 按中间通道切分与输出合并](#fig-mlp-layout) · [97. TP2 两张卡独立执行 MLP 前的归一化](#fig-normalization-layout) · [79. 普通 TP4 按词表切分 LM Head](#fig-vocab-layout) · [98. TP2 输入与输出共用本卡词表分片](#fig-tied-vocab) · [102. 普通 DP2 × TP2 的副本内切分](#fig-dp-weights) · [103. Attention DP4/EP4 的专家分配与结果回传](#fig-ep-weights)
 
 **多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
 
 **进程通信**　[81. 一条指令安排两个请求](#fig-ipc-execute-batch) · [82. 公共消息头与请求记录](#fig-ipc-header) · [83. 按需查询指定 Worker 上的请求](#fig-ipc-query-state) · [84. 普通 TP 的批次执行反馈](#fig-ipc-batch-reply) · [85. 乱序应答如何匹配原指令和请求](#fig-ipc-reply-correlation) · [86. 模型特殊能力如何接入公共协议](#fig-ipc-extensions) · [87. 两条通信链路的编码格式](#fig-ipc-encoding) · [88. 通信组管理与卡间集合通信](#fig-ipc-collectives)
 
 </details>
+
+<a id="model-version-isolation"></a>
+
+## 公共框架统一复用，模型按架构版本和类型独立实现（顶层设计原则）
+
+**2026-12-26 用户确认，进程后端按架构版本和模型类型划分专有代码。**
+
+- **不同架构版本独立实现。** Qwen3 与 Qwen3.5 分别维护各自的模型代码。见 [TP-04B13](../../project/TODO.md#tp-04b13)。
+- **同一版本的稠密模型和 MoE 模型也独立实现。** 例如，Qwen3.5 稠密模型和 Qwen3.5 MoE 各有一套适配器、执行器和注册入口。即使注意力层相同，两者也各自维护模型层的组织与调用逻辑。见 [TP-04B15](../../project/TODO.md#tp-04b15)。
+- **公共框架**统一提供请求调度、推理协调、生命周期管理、采样、进程通信、集合通信和[模型执行接口](#model-executor)。各版本可直接使用通用文件读取、权重加载、KV 页管理和 GPU 算子。
+- **各模型的专有代码**独立解释模型配置，制定权重映射、切分、布局转换和校验规则，组织各层前向计算，管理模型特有的状态与缓存。允许移植代码后独立维护，禁止跨版本或跨类型继承、包装、调用对方的专有实现，也禁止在同一执行器或公共基类中按版本或模型类型切换专有逻辑。
+- **同版本、同类型的模型**仅参数规模不同时，可以通过配置使用同一套实现。例如，若 4B 和 9B 仅层数、隐藏维度等规模参数不同，加载时按配置确定这些值。每次加载独立创建实例，分别持有权重和运行状态。见 [TP-04B14](../../project/TODO.md#tp-04b14)。
+
+<a id="fig-model-isolation"></a>
+
+**图 101　公共框架与各版本稠密、MoE 模型的实现边界**
+
+```mermaid
+flowchart TD
+    W["GPU Worker<br/>加载时按模型类型选择执行器"] --> I["统一模型执行接口"]
+    I --> A["Qwen3 稠密模型<br/>专用适配器与执行器"]
+    I --> B["Qwen3 MoE<br/>专用适配器与执行器"]
+    I --> D["Qwen3.5 稠密模型<br/>专用适配器与执行器"]
+    I --> E["Qwen3.5 MoE<br/>专用适配器与执行器"]
+    A --> C["公共权重加载、KV 页管理、集合通信<br/>CUDA Graph 机制与通用算子"]
+    B --> C
+    D --> C
+    E --> C
+```
+
+图中展示设计分工。每次加载只选择对应的一套实现。以[权重加载](#weight-loading)为例，Qwen3.5 稠密执行器制定稠密 MLP 的分片计划，Qwen3.5 MoE 执行器制定专家权重的加载计划。两者都调用公共加载模块读取权重并复制到显存。
 
 <a id="minimal-sync"></a>
 
@@ -180,7 +213,7 @@ flowchart TD
 | [公共采样模块](#sampling) | C++ 协调器管理采样参数并接收结果，GPU Worker 根据词表分数、参数和请求的随机数状态选出下一个 Token | 全项目共用。[默认在 GPU 上采样](#sampling-placement)，GPU 算子可采用 CUDA C++ 或 Triton，保留 C++ CPU 采样作参考验证 |
 | 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 通过[公共注册表和工厂](#executor-selection)按模型类型创建本卡实例。进程间传递模型类型和请求数据，不传 C++ 对象地址 |
 | [公共权重加载模块](#weight-loading) | 在每个 Worker 内用 C++ 解析文件索引、按计划读取和整理权重，调用 CUDA 运行时将数据复制到本卡显存 | 全项目共用同一套加载逻辑。各模型执行器分别决定权重切分范围、目标布局和转换规则 |
-| 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
+| 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | 各版本的稠密模型和 MoE 模型[分别实现本卡前向](#model-version-isolation)，共用通用算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
 | 构建和发布 | CMake 划分共用核心、各模型计算、进程程序和兼容接口，Python 负责装包 | 现有进程层会链接核心对象，见 [CMakeLists.txt:885](../../CMakeLists.txt#L885)、[CMakeLists.txt:918](../../CMakeLists.txt#L918)。先拆清依赖，再删除专用调度与打包项，保留共用组件 |
 
 取消的是旧的推理调度方式。CPU 算子线程池、异步 I/O、服务并发等可以继续使用线程。判断是否迁移成功，要查实际运行的请求循环和资源所有者。若工作进程调用旧的[请求入口 basellm.cpp:2878](../../src/models/basellm.cpp#L2878)，仍会启动旧调度循环。
@@ -1400,7 +1433,7 @@ flowchart TD
 
 ## 统一模型执行接口
 
-**2026-12-23 用户确认采用统一模型执行接口。** GPU 工作进程在加载时选择对应的 C++ 执行器，此后通过公共接口调用。Qwen3、Qwen3.5 及后续模型分别实现各自的层计算、权重布局和缓存管理逻辑。
+**2026-12-23 用户确认采用统一模型执行接口。** GPU 工作进程在加载时选择对应的 C++ 执行器，此后通过公共接口调用。各架构版本的稠密模型和 MoE 模型按[模型实现边界](#model-version-isolation)独立维护层计算、权重布局和缓存管理逻辑。
 
 <a id="executor-roles"></a>
 
@@ -1414,7 +1447,7 @@ flowchart TD
 
 **图 3　从公共指令到下一个 Token**
 
-图中以负责回报的 Worker 为例。两种模型共用[同一个 GPU 采样模块](#sampling-placement)，加载时选定其中一个执行器。普通 TP 的跨卡数据流见[图 80](#fig-tp-sampling)。
+图中以两个版本的稠密模型和负责回报的 Worker 为例。两种模型共用[同一个 GPU 采样模块](#sampling-placement)，加载时选定其中一个执行器。普通 TP 的跨卡数据流见[图 80](#fig-tp-sampling)。
 
 ```mermaid
 flowchart TD
@@ -1464,7 +1497,7 @@ flowchart TD
 **2026-12-26 用户确认，WeaveInfer 进程后端采用 C++ 注册表与工厂模式。** 注册表记录每种模型对应的创建函数。工厂按类型查表并调用该函数，返回实现[七项公共操作](#executor-roles)的本卡执行器。见[图 89](#fig-executor-selection)。
 
 1. **全项目共用一套注册机制。** 各 Worker 在本进程内查询注册表，进程之间只需传递模型类型等加载信息。
-2. **各模型独立注册。** 接入模型时，由开发者在模型适配代码中登记该模型的执行器创建函数。部署者无需逐次手动注册。见 [TP-04B3](../../project/TODO.md#tp-04b3)。
+2. **按架构版本和模型类型独立注册。** 同一版本的稠密模型和 MoE 模型在各自的适配代码中分别登记专用执行器的创建函数。同版本、同类型且仅参数规模不同的模型可共用该函数，见[图 101](#fig-model-isolation)。部署者无需逐次手动注册。见 [TP-04B3](../../project/TODO.md#tp-04b3)。
 3. **加载时按类型选择。** GPU Worker 根据 [`LoadModel` 指令](#ipc-payload-roles)中的模型类型选择对应的创建函数。后续批次直接使用已选定的执行器。
 4. **每卡独立创建实例。** 例如，普通 TP4 加载 Qwen3.5 时，四个 Worker 选择同一种执行器，各自创建一个实例，管理本卡权重分片和模型状态。见 [TP-04B4](../../project/TODO.md#tp-04b4)。
 5. **实例随模型加载和卸载。** Worker 在加载时创建执行器，在请求与在途访问安全结束后执行[模型卸载](#ipc-unload)，释放模型资源并销毁实例。Worker 进程保留。见 [TP-04B5](../../project/TODO.md#tp-04b5)。
@@ -2658,6 +2691,8 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 ## 第 9 项　权重加载与多卡切分
 
+本章的设计与验收对象是 **Qwen3.5 进程后端**。现有 Qwen3 进程后端和 Qwen3.5 线程后端的代码仅供迁移对照。按[模型独立实现原则](#model-version-isolation)，通用能力由公共模块提供，Qwen3.5 稠密模型和 MoE 模型分别维护各自的专有逻辑。Qwen3.5 进程后端的实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
+
 **2026-12-26 用户确认，WeaveInfer 进程后端的普通 TP 继续沿词表维度切分输出层 LM Head。** 权重矩阵每一行对应一个候选 Token。各卡保留所负责行的全部隐藏维度，使用相同的末位置隐藏向量计算各自范围的 Logits。各卡的有效行合起来完整覆盖词表，同一行只分配一次。见[图 79](#fig-vocab-layout)和 [TP-04AF](../../project/TODO.md#tp-04af)。
 
 现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:317](../../src/distributed/qwen3_shard_loader.cpp#L317) 确定词表范围，在 [qwen3_shard_loader.cpp:396](../../src/distributed/qwen3_shard_loader.cpp#L396) 加载对应的输出层权重行，在 [qwen3_layer.cu:930](../../src/distributed/qwen3_layer.cu#L930-L933) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 6 项](#sampling-placement)确定。
@@ -2672,7 +2707,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 **显存与通信。** 词表均分且忽略填充时，TP4 每张卡持有原输入表四分之一的权重。实际峰值显存还受缓冲区和权重共享方式影响。查表后的通信开销及端到端性能由 [TP-03](../../project/TODO.md#tp-03) 单独测量。
 
-**适用范围。** 现有 Qwen3 进程后端仍[在各卡完整加载输入表 qwen3_shard_loader.cpp:391](../../src/distributed/qwen3_shard_loader.cpp#L391)，可用作布局对照。普通 TP 的权重绑定、不均分和填充规则见[第 9.7 项](#lm-head-layout)。[DP/EP 的词表权重布局](#parallel-weight-layout)按实际并行分组单独讨论。
+**适用范围。** 现有 Qwen3 进程后端仍[在各卡完整加载输入表 qwen3_shard_loader.cpp:391](../../src/distributed/qwen3_shard_loader.cpp#L391)，可用作布局对照。普通 TP 的权重绑定、不均分和填充规则见[第 9.7 项](#lm-head-layout)。普通 DP 按副本内的 TP 规模切分词表，Attention DP/EP 在 TP=1 时各卡完整加载词表，见[第 9.10 项](#parallel-weight-layout)。
 
 <a id="model-config-parsing"></a>
 
@@ -2683,7 +2718,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 | 模块 | 加载时的职责 |
 | --- | --- |
 | 公共配置加载模块（C++） | 读取模型目录中的 `config.json`，检查文件格式和通用参数，向模型适配器提供配置内容 |
-| Qwen3.5 模型适配器（C++） | 解析外层配置与嵌套的文本配置，提取词表大小、隐藏维度、层数、注意力头数、逐层注意力类型和 RoPE 参数，识别权重名称前缀及输入输出权重绑定关系 |
+| Qwen3.5 模型适配器（C++） | 独立解析外层配置与嵌套的文本配置，提取词表大小、隐藏维度、层数、注意力头数、逐层注意力类型和 RoPE 参数，识别权重名称前缀及输入输出权重绑定关系 |
 | 本卡模型执行器（C++） | 按层类型核对权重名称、形状和精度，结合 TP 规模和本卡 Rank 生成加载计划，确定本卡需要读取的张量及范围 |
 | 公共推理协调器（C++） | 下发公共加载信息，核对各卡返回的能力、分片范围和就绪状态，按[既有规则](#worker-local-load)决定何时接单 |
 
@@ -2693,7 +2728,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 ### 9.3 全注意力层的权重切分（已确认）
 
-**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 按注意力头分工，优先复用现有切分逻辑。** 各卡输入相同的隐藏向量，独立计算本卡负责的注意力头，再合并输出投影的结果。见[图 94](#fig-full-attention-layout)。
+**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 按注意力头分工，由 Qwen3.5 执行器独立维护切分规则。** 各卡输入相同的隐藏向量，独立计算本卡负责的注意力头，再合并输出投影的结果。见[图 94](#fig-full-attention-layout)。
 
 **本卡加载计划。** [模型执行器](#model-config-parsing)按下表确定各卡的权重范围。矩阵形状按 `[输出维度, 输入维度]` 表示。分片验证见 [TP-04C2](../../project/TODO.md#tp-04c2)。
 
@@ -2708,13 +2743,13 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 **输出合并。** 每张卡用本地注意力结果和 O 分片算出完整隐藏维度的部分和。TP 组直接执行 AllReduce SUM，依赖完整输出的计算在组内各卡的贡献合并完成后继续。遵循[最小必要同步原则](#minimal-sync)，协调器不额外设置逐层屏障。合并结果由 [TP-04C2a](../../project/TODO.md#tp-04c2a) 单独验收。
 
-**复用依据。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:324](../../src/distributed/qwen3_shard_loader.cpp#L324)、[QKV 行切分 qwen3_shard_loader.cpp:420](../../src/distributed/qwen3_shard_loader.cpp#L420)、[O 列切分 qwen3_shard_loader.cpp:433](../../src/distributed/qwen3_shard_loader.cpp#L433)和[输出求和 qwen3_layer.cu:822](../../src/distributed/qwen3_layer.cu#L822)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
+**移植参考。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:324](../../src/distributed/qwen3_shard_loader.cpp#L324)、[QKV 行切分 qwen3_shard_loader.cpp:420](../../src/distributed/qwen3_shard_loader.cpp#L420)、[O 列切分 qwen3_shard_loader.cpp:433](../../src/distributed/qwen3_shard_loader.cpp#L433)和[输出求和 qwen3_layer.cu:822](../../src/distributed/qwen3_layer.cu#L822)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
 
 <a id="linear-attention-layout"></a>
 
 ### 9.4 线性注意力层的权重切分（已确认）
 
-**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 以线性注意力的 K 头为单位分工。** 当组内 GPU 数量不超过 K 头数时，优先复用线程后端的切分逻辑，由各 GPU Worker 内的 C++ 模型执行器生成本卡加载计划。一个 K 头及其关联的 Q、V 头由同一张卡负责。见[图 95](#fig-linear-attention-layout)。
+**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 以线性注意力的 K 头为单位分工。** 当组内 GPU 数量不超过 K 头数时，优先沿用 Qwen3.5 线程后端的切分规则，由各 GPU Worker 内的 C++ 模型执行器生成本卡加载计划。一个 K 头及其关联的 Q、V 头由同一张卡负责。见[图 95](#fig-linear-attention-layout)。
 
 **本卡加载计划。** 矩阵按 `[输出维度, 输入维度]` 表示。每张卡从同一份头分配结果推导各类权重的范围，分片验证见 [TP-04C3](../../project/TODO.md#tp-04c3)。
 
@@ -2745,7 +2780,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 ### 9.5 稠密 MLP 层的权重切分（已确认）
 
-**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 按 MLP 中间通道分工。** 各 GPU Worker 内的 C++ 模型执行器优先复用现有切分逻辑。每个中间通道只分给一张卡，所有卡合计覆盖全部通道。通道 i 对应的 Gate 第 i 行、Up 第 i 行和 Down 第 i 列必须放在同一卡，并保持相同的本地通道顺序。见[图 96](#fig-mlp-layout)和 [TP-04C4](../../project/TODO.md#tp-04c4)。
+**2026-12-26 用户确认，Qwen3.5 进程后端的普通 TP 按 MLP 中间通道分工。** 各 GPU Worker 内的 Qwen3.5 执行器独立制定本卡切分计划。每个中间通道只分给一张卡，所有卡合计覆盖全部通道。通道 i 对应的 Gate 第 i 行、Up 第 i 行和 Down 第 i 列必须放在同一卡，并保持相同的本地通道顺序。见[图 96](#fig-mlp-layout)和 [TP-04C4](../../project/TODO.md#tp-04c4)。
 
 **本卡加载计划。** 矩阵按 `[输出维度, 输入维度]` 表示。以 [Qwen3.5-4B 配置 config.json:16–18](https://huggingface.co/Qwen/Qwen3.5-4B/blob/main/config.json#L16-L18)为例，隐藏维度为 2560，中间维度为 9216，TP2 均分时每卡负责 4608 个中间通道。
 
@@ -2759,9 +2794,9 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 **输出合并。** 每张卡的部分和都覆盖完整隐藏维度。TP 组通过一次 AllReduce SUM 将各卡的部分和逐元素相加，依赖完整输出的计算在求和完成后继续。各卡无需交换中间激活，协调器遵循[最小必要同步原则](#minimal-sync)，不增加逐层屏障。见 [TP-04C4b](../../project/TODO.md#tp-04c4b)。
 
-**复用依据。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:469](../../src/distributed/qwen3_shard_loader.cpp#L469-L477)和[本地计算与求和 qwen3_layer.cu:838](../../src/distributed/qwen3_layer.cu#L838-L846)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12190](../../src/models/qwen3_5.cpp#L12190-L12209)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
+**移植参考。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:469](../../src/distributed/qwen3_shard_loader.cpp#L469-L477)和[本地计算与求和 qwen3_layer.cu:838](../../src/distributed/qwen3_layer.cu#L838-L846)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12190](../../src/models/qwen3_5.cpp#L12190-L12209)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
 
-**适用范围。** 本项仅覆盖稠密 MLP。Qwen3.5 MoE 的专家分配与 Token 路由留到对应的并行架构设计中单独讨论，见 [TP-04C4c](../../project/TODO.md#tp-04c4c)。
+**适用范围。** 本项仅覆盖稠密 MLP。Qwen3.5 MoE 在 Attention DP/EP 下的专家分配与 Token 路由见[第 9.10 项](#parallel-weight-layout)。
 
 <a id="normalization-layout"></a>
 
@@ -2779,7 +2814,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 **同步边界。** 当输入依赖上游投影的跨卡求和时，先满足该数据依赖。输入就绪后，各卡直接使用本地权重计算，归一化本身不增加跨卡通信或同步屏障。见[最小必要同步原则](#minimal-sync)、[本卡计算验证](../../project/TODO.md#tp-04c5a)和[同步边界验证](../../project/TODO.md#tp-04c5b)。
 
-**复用依据。** C++ 模型执行器优先复用现有权重加载逻辑，参考 Qwen3.5 线程后端对[层内两组权重 qwen3_5.cpp:12075](../../src/models/qwen3_5.cpp#L12075-L12076)、[Q、K 权重 qwen3_5.cpp:12089](../../src/models/qwen3_5.cpp#L12089-L12090)、[线性注意力输出权重 qwen3_5.cpp:12127](../../src/models/qwen3_5.cpp#L12127)和[最终归一化权重 qwen3_5.cpp:12059](../../src/models/qwen3_5.cpp#L12059)的复制方式。GPU 端优先复用符合 Qwen3.5 数值语义的 CUDA C++ 算子，参考 Qwen3 进程后端的[隐藏向量归一化 qwen3_layer.cu:837](../../src/distributed/qwen3_layer.cu#L837)和[逐头归一化 qwen3_layer.cu:811](../../src/distributed/qwen3_layer.cu#L811-L812)。
+**复用与移植。** Qwen3.5 执行器确定各组权重的布局，调用公共加载模块。布局参考 Qwen3.5 线程后端对[层内两组权重 qwen3_5.cpp:12075](../../src/models/qwen3_5.cpp#L12075-L12076)、[Q、K 权重 qwen3_5.cpp:12089](../../src/models/qwen3_5.cpp#L12089-L12090)、[线性注意力输出权重 qwen3_5.cpp:12127](../../src/models/qwen3_5.cpp#L12127)和[最终归一化权重 qwen3_5.cpp:12059](../../src/models/qwen3_5.cpp#L12059)的复制方式。GPU 端优先复用符合 Qwen3.5 数值语义的 CUDA C++ 算子，参考 Qwen3 进程后端的[隐藏向量归一化 qwen3_layer.cu:837](../../src/distributed/qwen3_layer.cu#L837)和[逐头归一化 qwen3_layer.cu:811](../../src/distributed/qwen3_layer.cu#L811-L812)。
 
 <a id="lm-head-layout"></a>
 
@@ -2824,25 +2859,88 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 各卡按[第 9.6 项](#normalization-layout)完整读取归一化权重，按[第 9.7 项](#lm-head-layout)处理绑定的词表分片。分片读取范围由 [TP-04C7a](../../project/TODO.md#tp-04c7a) 验证。
 
-**启动与接单。** 各卡具备本地加载条件后立即独立推进，读取、转换和复制过程中不增加全组屏障。涉及跨卡传输时遵守实际通信依赖。协调器确认所有参与卡加载成功、分片匹配且所需通信可用后，该 TP 组才接单。启动时序沿用[图 2](#fig-worker-lifecycle)和 [TP-04M1](../../project/TODO.md#tp-04m1)。完整性检查和失败处理细节留给[第 9.9 项](#weight-validation)。
+**启动与接单。** 各卡具备本地加载条件后立即独立推进，读取、转换和复制过程中不增加全组屏障。涉及跨卡传输时遵守实际通信依赖。协调器确认所有参与卡加载成功、分片匹配且所需通信可用后，该 TP 组才接单。启动时序沿用[图 2](#fig-worker-lifecycle)和 [TP-04M1](../../project/TODO.md#tp-04m1)。完整性校验与加载失败处理见[第 9.9 项](#weight-validation)。
 
-**复用与适配。** 优先复用现有 Qwen3 进程后端的以下能力，将模型特有的分片和布局决策留在执行器内。
+**复用与适配。** 将下列已有实现中与模型无关的能力提取到公共权重加载模块。Qwen3.5 执行器只依赖公共加载接口，独立制定分片和布局规则。
 
-- 文件读取复用[索引解析 qwen3_shard_loader.cpp:203](../../src/distributed/qwen3_shard_loader.cpp#L203-L226)和[行列区间读取 qwen3_shard_loader.cpp:553](../../src/distributed/qwen3_shard_loader.cpp#L553-L565)。加载到显存时复用[容量检查 qwen3_device_weights.cpp:141](../../src/distributed/qwen3_device_weights.cpp#L141-L147)和[分块复制 qwen3_device_weights.cpp:192](../../src/distributed/qwen3_device_weights.cpp#L192-L194)。
-- 优先复用[多线程读取 qwen3_device_weights.cpp:207](../../src/distributed/qwen3_device_weights.cpp#L207-L213)。已有 [LOAD-01](../../project/TODO.md#load-01) 仅覆盖单卡进程后端，Qwen3.5 各卡的并发读取正确性由 [TP-04C7b](../../project/TODO.md#tp-04c7b) 单独验证。
+- 公共模块可沿用[索引解析 qwen3_shard_loader.cpp:203](../../src/distributed/qwen3_shard_loader.cpp#L203-L226)和[行列区间读取 qwen3_shard_loader.cpp:553](../../src/distributed/qwen3_shard_loader.cpp#L553-L565)。加载到显存时复用[容量检查 qwen3_device_weights.cpp:141](../../src/distributed/qwen3_device_weights.cpp#L141-L147)和[分块复制 qwen3_device_weights.cpp:192](../../src/distributed/qwen3_device_weights.cpp#L192-L194)。
+- 公共模块优先沿用[多线程读取 qwen3_device_weights.cpp:207](../../src/distributed/qwen3_device_weights.cpp#L207-L213)。已有 [LOAD-01](../../project/TODO.md#load-01) 仅覆盖单卡进程后端，Qwen3.5 各卡的并发读取正确性由 [TP-04C7b](../../project/TODO.md#tp-04c7b) 单独验证。
 - 现有文件头解析[仅接受一维或二维权重 qwen3_shard_loader.cpp:173](../../src/distributed/qwen3_shard_loader.cpp#L173-L174)。Qwen3.5 的[线性注意力卷积权重为三维 qwen3_5.cpp:2725](../../src/models/qwen3_5.cpp#L2725-L2726)。公共模块需支持按计划读取三维分片，执行器按[第 9.4 项](#linear-attention-layout)指定本卡通道并保留完整卷积核。见 [TP-04C7c](../../project/TODO.md#tp-04c7c)。
 
 <a id="weight-validation"></a>
 
-### 9.9 权重完整性校验与加载异常处理（待讨论）
+### 9.9 权重完整性校验与加载异常处理（已确认）
 
-讨论如何检查权重缺失、形状或精度不兼容、分片范围错误，以及某卡加载失败时如何通过[公共错误接口](#executor-errors)报告原因并清理已分配的资源。见 [TP-04C8](../../project/TODO.md#tp-04c8)。
+**2026-12-26 用户确认，Qwen3.5 进程后端优先复用现有进程框架的通用校验和异常处理逻辑。** 各 GPU Worker 在[本卡加载流程](#weight-loading)中独立校验，不增加逐层同步。协调器在接单前核对整组分片。禁止使用缺失、错误或未经确认的权重执行推理。见[图 100](#fig-weight-validation)。
+
+| 责任模块 | 检查时机与范围 | 验证项 |
+| --- | --- | --- |
+| 公共权重加载模块（C++） | 读取时检查文件是否缺失或截断、索引和数据区间是否有效、数据类型是否受支持。分配前核对本卡可用显存，分配及复制时检查实际结果 | [TP-04C8](../../project/TODO.md#tp-04c8) |
+| Qwen3.5 模型执行器（C++） | 根据模型配置和层类型核对必需权重的名称、形状、精度、切分范围和目标布局。线性注意力还要核对三维卷积核及其通道与本卡头分配的对应关系 | [TP-04C8a](../../project/TODO.md#tp-04c8a) |
+| 推理协调器（C++） | 将各卡上报的实际分片范围与计划对照，检查遗漏、越界和非预期重复。允许计划内的[全注意力 KV 头复制](#full-attention-layout)和[归一化权重复制](#normalization-layout) | [TP-04C8b](../../project/TODO.md#tp-04c8b) |
+
+例如，[TP2 稠密 MLP](#mlp-layout) 的 Gate 权重有 9216 行。即使两卡都成功加载了 4608 行，若两卡读取的都是第 0～4607 行，第 4608～9215 行就会缺失。协调器必须判定整组加载失败。
+
+**加载失败时的处理**
+
+1. **阻止接单。** 任一卡校验或加载失败，或协调器发现分片不一致，本次 TP 组加载即告失败。已成功加载的卡也不得用这次的权重提供服务。
+2. **报告原始错误。** 通过[公共错误接口](#executor-errors)报告失败原因和影响范围，按场景附上 GPU 编号、权重名称、预期值与实际值。显存不足时报告所需和可用字节数，分片错误时报告预期与实际区间。见 [TP-04C8c](../../project/TODO.md#tp-04c8c)。
+3. **安全清理。** 协调器通知组内各 Worker 停止提交新的加载任务。各卡确认相关读取、复制和设备访问已结束后，释放本次加载新增的资源。共享存储只释放一次，无法确认安全的资源按[异常回收规则](#resource-state-unknown)隔离。见 [TP-04C8d](../../project/TODO.md#tp-04c8d)。
 
 <a id="parallel-weight-layout"></a>
 
-### 9.10 DP/EP 场景下的权重布局（待单独讨论）
+### 9.10 DP/EP 场景下的权重布局（已确认）
 
-根据请求分布与实际并行分组，分别讨论[输入与输出词表布局](../../project/TODO.md#tp-04ah)及[MoE 专家分配与 Token 路由](../../project/TODO.md#tp-04c4c)。第 9.7 项的确认范围限于普通 TP。
+**2026-12-26 用户确认以下四条规则，适用于 Qwen3.5 进程后端。** 稠密模型和 MoE 模型继续使用[各自的适配器和执行器](#model-version-isolation)，共用[权重加载模块](#weight-loading)。
+
+1. **普通 DP 各副本独立加载。** 每个副本合计持有完整模型，副本内部沿用已确认的 TP 切分与复制规则。TP=1 时每个副本加载完整权重。TP>1 时输入 Embedding 与 LM Head 按[第 9.7 项](#lm-head-layout)在副本内切分，每个副本独立覆盖全部有效词表行。见[图 102](#fig-dp-weights)和 [TP-04AH](../../project/TODO.md#tp-04ah)。
+2. **Attention DP/EP 在 TP=1 时，每张卡完整复制除路由专家以外的所有权重。** 包括输入 Embedding、全注意力、线性注意力、归一化、路由器、LM Head，以及模型配置中存在的稠密 MLP、共享专家和共享专家门控。输入查表和输出投影在请求归属卡完成。见 [TP-04AH1](../../project/TODO.md#tp-04ah1)。
+3. **路由专家按编号取余分配。** 沿用现有分配策略，每层路由专家的归属为 `ep_rank = expert_id % ep_size`。编号从 0 开始，结果是 EP 组内的 Rank。每个路由专家由一个 Rank 持有完整权重。共享专家不参与取余。见[图 103](#fig-ep-weights)和 [TP-04C4c](../../project/TODO.md#tp-04c4c)。
+4. **请求和缓存保持本卡归属。** 模型路由器为每个 Token 选择专家，按专家归属执行计算。仅在专家计算需要时交换 Token 隐藏状态、路由信息和计算结果，归属卡接收并合并所需结果后继续执行。请求上下文、KV Cache、卷积历史和递归状态均留在归属卡。见 [TP-04C4d](../../project/TODO.md#tp-04c4d) 和 [TP-04C4e](../../project/TODO.md#tp-04c4e)。
+
+<a id="fig-dp-weights"></a>
+
+**图 102　普通 DP2 × TP2 的副本内切分**
+
+以 8 行词表为例。每个副本的两张卡共同处理一个请求，分别加载输入和输出权重的对应行。不同副本可以同时使用相同的行范围。
+
+```mermaid
+flowchart TD
+    A["副本 0 处理请求 A"] --> A0["GPU 0 · TP Rank 0<br/>词表行 0～3"]
+    A --> A1["GPU 1 · TP Rank 1<br/>词表行 4～7"]
+    B["副本 1 处理请求 B"] --> B0["GPU 2 · TP Rank 0<br/>词表行 0～3"]
+    B --> B1["GPU 3 · TP Rank 1<br/>词表行 4～7"]
+    classDef first fill:#dbeafe,stroke:#366dbe,color:#163a67
+    classDef second fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class A0,B0 first
+    class A1,B1 second
+```
+
+<a id="fig-ep-weights"></a>
+
+**图 103　Attention DP4/EP4 的专家分配与结果回传**
+
+TP=1 时，这四张卡各自处理本卡请求，同时组成一个 EP 组。假设某层有 8 个路由专家，组内 Rank 与 GPU 编号一致。请求 A 在 GPU 0 上，其中一个 Token 选中了专家 1 和 6。
+
+```mermaid
+flowchart TD
+    A["GPU 0 · 请求 A<br/>本卡注意力和模型路由"] --> T["该 Token 选中专家 1、6"]
+    subgraph EP["EP 组内的路由专家归属"]
+        G0["GPU 0<br/>专家 0、4"]
+        G1["GPU 1<br/>专家 1、5"]
+        G2["GPU 2<br/>专家 2、6"]
+        G3["GPU 3<br/>专家 3、7"]
+    end
+    T -->|隐藏状态与路由信息| G1
+    T -->|隐藏状态与路由信息| G2
+    G1 -->|专家 1 的结果| R["GPU 0 合并结果<br/>继续处理请求 A"]
+    G2 -->|专家 6 的结果| R
+    classDef selected fill:#fff1d6,stroke:#a96818,color:#603b09
+    class G1,G2 selected
+    style R fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+箭头仅表示该 Token 的数据依赖。请求 A 及其缓存始终保留在 GPU 0。采用集合通信时，组内各卡仍按[约定顺序](#ipc-collectives)参与必要的通信，遵守[最小必要同步原则](#minimal-sync)。
 
 <a id="model-integration"></a>
 
@@ -2850,7 +2948,7 @@ KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更�
 
 1. **先固定对照。** 用同一模型版本保存两条不同长度的输入、模板、EOS、采样参数、逐步候选和输出 Token。短请求后接长请求，再重复短请求，检查状态隔离。沿用[旧版整模测试 hicache_qwen35.cpp:109](../../test/distributed/hicache_qwen35.cpp#L109)的生成证据格式。冻结基线后可离线复查，切换期间保留独立旧版构建。
 2. **抽取公共推理协调器，让现有 Qwen3 接入统一接口。** 将加载、执行计划下发、结果汇总和异常处理移入[公共协调流程](#inference-coordinator)。普通 TP 工作进程将[七项公共操作](#model-executor)委托给 Qwen3 执行器。保持现有通信格式、采样及取消语义。验证 Qwen3 生成、状态查询、缓存清理和资源回收，回归 Qwen2 MoE，暂保留后者的专用操作。
-3. **增加 Qwen3.5 的模型准备。** C++ 按模型配置读取文本参数、位置编码、层类型、词表、权重前缀和绑定关系，校验每层权重，再生成本卡计划。Python 用相同的文本词表和 EOS 规则校验请求。拒绝未支持的 MoE、量化与图像输入，允许带视觉配置的目标模型执行纯文本。见下表。
+3. **增加 Qwen3.5 稠密模型的加载准备。** C++ 按模型配置读取文本参数、位置编码、层类型、词表、权重前缀和绑定关系，校验每层权重，再生成本卡计划。Python 用相同的文本词表和 EOS 规则校验请求。拒绝未支持的 MoE、量化与图像输入，允许带视觉配置的目标模型执行纯文本。见下表。
 4. **抽取单卡前向。** 从现有[单卡入口 qwen3_5.cpp:9413](../../src/models/qwen3_5.cpp#L9413)提取接受本卡权重、流和请求状态的计算。逐步去除对[多卡对象查找 qwen3_5.cpp:9476](../../src/models/qwen3_5.cpp#L9476)和[线程组 qwen3_5.cpp:12536](../../src/models/qwen3_5.cpp#L12536)的依赖。首轮先验证完整预填充的首个输出，再验证携带状态的连续解码。无需同时重写 CUDA 算子或实现多卡通信。
 5. **接通正式入口。** Python 只开放已实现的组合。启动回执和生成结果都要校验模型、执行后端与工作进程身份。现有会话会校验固定后端标识，见 [qwen3_process_session.py:260](../../tools/weaveinfer/qwen3_process_session.py#L260)、[qwen3_process_session.py:365](../../tools/weaveinfer/qwen3_process_session.py#L365)。保留对旧模型的校验，协议变化时明确版本，错配直接拒绝。
 
@@ -4810,6 +4908,26 @@ flowchart TD
 ```
 
 [图 93](#fig-model-config-parsing)说明如何生成本卡加载计划，[图 2](#fig-worker-lifecycle)说明各卡初始化和通信组就绪的时序。任一卡加载失败时，该组不得接单。见[第 9.8 项](#weight-loading)。
+
+<a id="fig-weight-validation"></a>
+
+**图 100　Qwen3.5 多卡权重校验与失败清理**
+
+```mermaid
+flowchart TD
+    Local["各 GPU Worker 独立校验并加载本卡权重"] -->|任一卡失败| Fail
+    Local -->|各卡均成功| Group{"协调器核对各卡分片<br/>与加载计划一致？"}
+    Group -->|是| Ready["确认通信可用、整组就绪后接单"]
+    Group -->|否| Fail["本次 TP 组加载失败<br/>禁止接单并报告原因"]
+    Fail --> Stop["组内各卡停止提交新的加载任务"]
+    Stop --> Safe{"本卡已确认相关访问结束？"}
+    Safe -->|是| Free["释放本次加载新增的资源"]
+    Safe -->|无法确认| Isolate["隔离相关资源，交由故障恢复处理"]
+    style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Fail fill:#ffe0df,stroke:#be4646,color:#642323
+```
+
+例如 TP4 中 Worker 2 因显存不足报告失败，协调器即可判定本次加载失败。其余三张卡各自安全清理，无需等其他卡清理完成才能释放本卡资源。见[第 9.9 项](#weight-validation)。
 
 <a id="model-validation"></a>
 

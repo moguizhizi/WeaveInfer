@@ -44,6 +44,16 @@
 **现状**：已核对的 Qwen3 线程与普通进程 TP 路径复制完整 Embedding 表。
 普通进程路径的 LM Head 已按词表分片，本项针对输入 Embedding，不重复立项输出投影。
 
+**2026-12-26 用户确认 Qwen3.5 普通进程 TP 采用方案 B，按词表行切分输入 Embedding。**
+见[第 9.1 项与 TP4 查表示例](QWEN35_PROCESS_MIGRATION.md#embedding-layout)。
+权重加载布局由 [TP-04AG](../../project/TODO.md#tp-04ag) 跟踪，DP/EP 布局单独讨论。
+
+**2026-12-26 用户确认[第 9.7 项](QWEN35_PROCESS_MIGRATION.md#lm-head-layout)。**
+Qwen3.5 普通进程 TP 的输入 Embedding 与 LM Head 在每张卡使用相同的有效词表范围。
+模型明确绑定且布局兼容时，两者共用本卡的权重分片。未绑定时分别加载和管理。
+允许各卡有效行数不同，计算或通信需要对齐时可填充。查表只访问有效行，采样排除填充位置。
+本卡存储见 [TP-04C6](../../project/TODO.md#tp-04c6)，分片边界见 [TP-04C6a](../../project/TODO.md#tp-04c6a)。
+
 **目标语义**：按词表行划分各 rank 的权重，向量维度保持完整。各 rank 处理相同 Token ID：
 
 - 属于本 rank 的 Token，转换为本地行号并复制完整词向量。
@@ -52,8 +62,7 @@
   使每卡得到完整 Embedding。查表 kernel 内不执行跨卡规约。
 
 **职责**：C++ 管理词表区间、加载、布局与通信调用；CUDA C++ 或 Triton 执行查表和填零；
-Python 仅负责必要配置与测试编排。是否采用融合 kernel、首批模型与后端、数据类型、
-不均分及 padding 规则、共享 Embedding/LM Head 权重的处理方案待设计确认。
+Python 仅负责必要配置与测试编排。是否采用融合 kernel、其他模型与后端的覆盖范围及支持的数据类型待设计确认。
 扩展词表如纳入支持，需明确其区间与偏移；不因参考 vLLM 就默认已有 LoRA 支持。
 
 **独立验收对象**：分片加载和查表加合并的张量正确性。与完整词表查表对照，覆盖 TP=1、

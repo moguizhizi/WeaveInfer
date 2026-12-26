@@ -117,7 +117,8 @@ TP 数超过 KV 头数时，多个 rank 可以共享同一个 KV 头的副本，
 [TP 功能实现清单](IMPLEMENTATION_CHECKLIST.md)；当前状态见
 [项目 TODO](../../project/TODO.md#tp-checklist)。
 
-[Qwen3.5 进程后端迁移设计方案](QWEN35_PROCESS_MIGRATION.md)介绍已确认的[统一模型执行接口](QWEN35_PROCESS_MIGRATION.md#model-executor)、混合注意力状态管理和[分阶段编码、分项验收的安排](QWEN35_PROCESS_MIGRATION.md#development-and-validation)。
+[Qwen3.5 进程后端迁移设计方案](QWEN35_PROCESS_MIGRATION.md)从[部署架构](QWEN35_PROCESS_MIGRATION.md#process-topology)和[一次推理的完整流程](QWEN35_PROCESS_MIGRATION.md#inference-flow)讲起。
+按需查阅[统一模型执行接口](QWEN35_PROCESS_MIGRATION.md#model-executor)、[混合状态管理](QWEN35_PROCESS_MIGRATION.md#hybrid-state)、[迁移与验收](QWEN35_PROCESS_MIGRATION.md#rollout)及[原讨论编号对照](QWEN35_PROCESS_MIGRATION.md#topic-map)。
 
 ```text
 docs/tp/

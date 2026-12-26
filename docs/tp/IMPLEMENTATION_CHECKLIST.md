@@ -45,10 +45,10 @@
 普通进程路径的 LM Head 已按词表分片，本项针对输入 Embedding，不重复立项输出投影。
 
 **2026-12-26 用户确认 Qwen3.5 普通进程 TP 采用方案 B，按词表行切分输入 Embedding。**
-见[第 9.1 项与 TP4 查表示例](QWEN35_PROCESS_MIGRATION.md#embedding-layout)。
-权重加载布局由 [TP-04AG](../../project/TODO.md#tp-04ag) 跟踪，DP/EP 布局单独讨论。
+见[第 15.1 节与 TP4 查表示例](QWEN35_PROCESS_MIGRATION.md#embedding-layout)。
+权重加载布局由 [TP-04AG](../../project/TODO.md#tp-04ag) 跟踪，DP/EP 见[第 15.9 节](QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout)。
 
-**2026-12-26 用户确认[第 9.7 项](QWEN35_PROCESS_MIGRATION.md#lm-head-layout)。**
+**2026-12-26 用户确认[第 15.6 节](QWEN35_PROCESS_MIGRATION.md#lm-head-layout)。**
 Qwen3.5 普通进程 TP 的输入 Embedding 与 LM Head 在每张卡使用相同的有效词表范围。
 模型明确绑定且布局兼容时，两者共用本卡的权重分片。未绑定时分别加载和管理。
 允许各卡有效行数不同，计算或通信需要对齐时可填充。查表只访问有效行，采样排除填充位置。

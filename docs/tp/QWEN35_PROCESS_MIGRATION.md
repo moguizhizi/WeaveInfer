@@ -6,7 +6,12 @@
 
 **目标是让 Qwen3.5 先接入公共进程推理框架，待保留能力完成迁移和验证后，再移除旧线程推理后端。** 当前处于设计阶段。首轮配置与实施顺序为建议，实际实现和验收进度见 [TP 主表](../../project/TODO.md#tp-checklist)。
 
-**第 7.1 项已确认[七条公共指令](#ipc-commands)、[公共消息头](#ipc-message-format)和[模型卸载指令的空消息体](#ipc-unload)。** 接下来讨论[其余六条指令的消息体](#ipc-payload)。
+**第 7 项进程通信协议的设计讨论已完成。**
+
+- **7.1 公共指令集与消息格式。** 已确认[七条公共指令](#ipc-commands)、[公共消息头](#ipc-message-format)、[消息体设计原则](#ipc-payload)、[各指令的下发与应答职责](#ipc-payload-roles)、[应答关联](#ipc-reply-correlation)和[超时与重试](#ipc-timeout-retry)。[首版候选参数](#ipc-retry-candidates)留待实施和测试时验证。
+- **7.2 [模型特殊能力的扩展方式](#ipc-extensions)。** 优先扩展现有指令的消息体。只有需要独立执行流程和生命周期的操作才考虑新增公共指令。模型执行器能独立完成的计算留在本地。
+- **7.3 [两条通信链路的编码格式](#ipc-encoding)。** Python 服务与 C++ 推理协调器之间的请求和结果沿用 JSON，协调器与 GPU Worker 之间的指令和应答沿用二进制编码。
+- **7.4 [GPU 集合通信的管理边界](#ipc-collectives)。** 协调器组织通信组的创建、销毁和故障处理。模型执行器按计算依赖调用公共通信模块，各 GPU Worker 直接完成集合通信。
 
 **第 6.1～6.4 项及[普通 TP 多卡采样方式](#tp-sampling)已确认。** 进程后端默认采用 [GPU 采样](#sampling-placement)，保留 CPU 参考路径。通过一致性验证的普通 TP 路径由各卡分别采样，未经验证或无法保证一致时由组内 Rank 0 采样并广播。两条路径都支持[提前提交一轮任务](#sampling-async)，失效任务按[第 6.4 项](#sampling-invalidated)处理。
 
@@ -15,7 +20,7 @@
 | 原编号 | 设计范围 | 已确定的方向与后续工作 |
 | --- | --- | --- |
 | 1～4 | 整体架构与生命周期 | 保留 [Python 服务](#python-service)和 [C++ 协调进程](#cpp-coordinator)，[一卡一进程](#one-worker-per-gpu)。复用[工作进程管理](#gpu-worker-lifecycle)，[生命周期模块](#request-lifecycle)统一更新请求状态 |
-| **5～8** | **公共推理与调度框架** | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)和[任务失效处理](#sampling-invalidated)已确认。后续讨论[通信协议细节](#ipc-design)和[统一执行接口](#model-executor)的具体约定 |
+| **5～8** | **公共推理与调度框架** | [请求调度](#scheduling-decisions)、[普通 TP 多卡采样](#tp-sampling)、[提前提交一轮](#sampling-async)、[任务失效处理](#sampling-invalidated)和[进程通信协议](#ipc-design)已确认。后续讨论[统一执行接口](#model-executor)的具体约定 |
 | 9～10 | Qwen3.5 模型接入 | [普通 TP 的 LM Head 按词表切分](#vocab-layout)已确认。输入 Embedding 布局留到第 9 项讨论，DP/EP 单独确定。全注意力 KV 与线性注意力的卷积历史、递归状态按[同一前缀恢复](#model-cache-restore) |
 | 11～12 | 高级功能与后端切换 | 后续设计 [CUDA Graph、MTP 等扩展](#model-validation)和故障恢复，分开验收[默认切换与旧后端移除](#backend-retirement) |
 
@@ -46,7 +51,7 @@ flowchart TD
 [查看各模块职责](#process-responsibilities) · [查看一轮调度](#fig-request-queues) · [查看讨论方式](#development-and-validation)
 
 <details>
-<summary>按主题查阅全部 80 张图</summary>
+<summary>按主题查阅全部 88 张图</summary>
 
 **进程与执行器**　[1. 进程部署](#fig-processes) · [2. 工作进程生命周期](#fig-worker-lifecycle) · [3. 模型执行与采样](#fig-executor)
 
@@ -79,6 +84,8 @@ flowchart TD
 **权重切分**　[79. 普通 TP4 按词表切分 LM Head](#fig-vocab-layout)
 
 **多卡采样**　[80. 普通 TP 的各卡一致性采样与 Rank 0 广播](#fig-tp-sampling)
+
+**进程通信**　[81. 一条指令安排两个请求](#fig-ipc-execute-batch) · [82. 公共消息头与请求记录](#fig-ipc-header) · [83. 按需查询指定 Worker 上的请求](#fig-ipc-query-state) · [84. 普通 TP 的批次执行反馈](#fig-ipc-batch-reply) · [85. 乱序应答如何匹配原指令和请求](#fig-ipc-reply-correlation) · [86. 模型特殊能力如何接入公共协议](#fig-ipc-extensions) · [87. 两条通信链路的编码格式](#fig-ipc-encoding) · [88. 通信组管理与卡间集合通信](#fig-ipc-collectives)
 
 </details>
 
@@ -148,7 +155,8 @@ flowchart TD
 | 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，复用[公共请求调度框架](#request-scheduler) |
 | [请求生命周期管理框架](#request-lifecycle) | C++ 根据各模块报告的事件和结果更新公共请求状态，管理执行进度 | 与调度器、协调器同进程，独享[公共请求状态修改权限](#request-state-authority) |
 | [公共推理协调器](#inference-coordinator) | C++ 管理本副本进程组、下发执行计划、汇总结果并处理异常 | 各模型共用协调流程。模型适配层和工作进程负责选择具体执行器 |
-| [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，[七条公共指令](#ipc-commands)和[公共消息头](#ipc-message-format)已确认，[消息体](#ipc-payload)已确定模型卸载部分 |
+| [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，已确认[公共指令集与消息格式](#ipc-commands)、[模型特殊能力的扩展方式](#ipc-extensions)和[两条链路的编码格式](#ipc-encoding) |
+| [公共 GPU 集合通信模块](#ipc-collectives) | 各 GPU Worker 内的 C++ 通信模块管理本卡通信资源，通过 NCCL、Custom AllReduce 等执行卡间通信 | 全项目共用，独立于进程控制协议。模型执行器按计算依赖调用，协调器组织通信组的生命周期管理 |
 | [公共采样模块](#sampling) | C++ 协调器管理采样参数并接收结果，GPU Worker 根据词表分数、参数和请求的随机数状态选出下一个 Token | 全项目共用。[默认在 GPU 上采样](#sampling-placement)，GPU 算子可采用 CUDA C++ 或 Triton，保留 C++ CPU 采样作参考验证 |
 | 每卡工作进程 | C++ 持有设备、流、通信资源和一个本地模型执行器 | 从[加载 tp_worker.cpp:183](../../tools/src/tp_worker.cpp#L183)和[执行 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)分离模型选择。传请求数据与分片结果，进程间不传 C++ 对象地址 |
 | 模型执行器 | C++ 组织本卡权重、层计划、请求的本地计算状态和工作区，CUDA C++ 执行各层计算 | Qwen3 与 Qwen3.5 分别实现本卡前向，共享可复用的算子、页管理与通信。当前普通 TP 返回末位置的本地 FP32 词表分片，由协调器采样一次 |
@@ -854,7 +862,7 @@ max_batched_tokens >= max_batch - 1 + L
 1. **取消按 Worker 编号依次接收的限制。** Worker 0 尚未回复时，协调器可以先读取 Worker 1 已到达的应答。
 2. **由独立的 GPU Worker 通信线程统一管理连接。** 每个副本沿用[线程 3](#coordinator-threads)，负责与本副本所有 Worker 收发消息。见 [TP-04L27c](../../project/TODO.md#tp-04l27c)。
 3. **采用非阻塞 I/O。** 某条连接只收到部分消息时，继续处理其他就绪连接。收到完整消息并校验后再交付。见 [TP-04L3e](../../project/TODO.md#tp-04l3e)。
-4. **按标识匹配应答。** 结合指令序号和 Worker 标识核对来源与所属操作，涉及请求时关联[内部请求 UUID](#request-id)，涉及资源时核对[资源代次](#resource-generation)。迟到或重复的消息不能替代尚未收到的应答。具体编码留给[协议设计](#ipc-design)。见 [TP-04L3f](../../project/TODO.md#tp-04l3f)。
+4. **按标识匹配应答。** 按[第 7.1 项应答关联规则](#ipc-reply-correlation)核对来源、所属指令和请求。迟到或重复的消息不能替代尚未收到的应答。见 [TP-04L3f](../../project/TODO.md#tp-04l3f)。
 5. **独立应答立即转交。** 通信线程将本卡资源确认、状态报告和异常通知及时交给调度与控制线程。公共请求状态仍由[生命周期管理模块](#request-state-authority)更新。见 [TP-04L3g](../../project/TODO.md#tp-04l3g)。
 6. **存在跨卡依赖时，收齐该操作所需的有效应答后再汇总。** 等待仅限依赖这些结果的操作。缺失或失败的分片不得当作有效结果，故障按[影响范围](#lifecycle-stop-scope)处理。见 [TP-04L3h](../../project/TODO.md#tp-04l3h)。
 7. **保持计算语义、集合通信顺序和结果拼接顺序。** 各卡继续遵守[执行计划与集合通信顺序](#coordinator-execution-scope)。例如需要完整词表时，按分片对应的词表位置拼接，禁止按到达顺序追加。见 [TP-04L3i](../../project/TODO.md#tp-04l3i)。
@@ -890,7 +898,7 @@ max_batched_tokens >= max_batch - 1 + L
 1. **按请求独立回收。** 各 Worker 确认相关设备访问结束后，归还 A 的独占资源使用权，解除 A 对[共享前缀](#prefix-cache-ownership)的引用。B 的引用和独占页保持有效。见 [TP-04L3o](../../project/TODO.md#tp-04l3o)。
 2. **逐卡异步确认。** 通信线程转交回收事件，生命周期管理模块按[请求 UUID、Worker 和资源代次](#release-idempotency)核对。只有 A 的所有参与卡均为 `UNALLOCATED` 或 `RELEASED` 且其余清理完成，A 才能[进入 `FINISHED`](#resource-finish-gate)。
 3. **其他请求独立推进。** 等待确认期间 A 保持 `FINISHING`。B 的资源和计算依赖满足时[继续执行](#nonblocking-cleanup)，不得复用 A 尚未安全归还的资源。见 [TP-04S1](../../project/TODO.md#tp-04s1)。
-4. **保留按需查询。** 异常恢复、运行诊断和内存泄漏检查时，可查询相关 Worker，必要时查询全组。归还结果[无法确认](#resource-state-unknown)时隔离对应资源，禁止凭超时认定已归还。见 [TP-04L3d](../../project/TODO.md#tp-04l3d) 和 [TP-04L3p](../../project/TODO.md#tp-04l3p)。
+4. **保留[按需只读查询](#ipc-query-state)。** 异常恢复、运行诊断和内存泄漏检查时，可查询相关 Worker。需要核对全组时，各卡独立应答。归还结果[无法确认](#resource-state-unknown)时隔离对应资源，禁止凭超时认定已归还。见 [TP-04L3d](../../project/TODO.md#tp-04l3d) 和 [TP-04L3p](../../project/TODO.md#tp-04l3p)。
 
 <a id="session-concurrency"></a>
 
@@ -904,7 +912,7 @@ max_batched_tokens >= max_batch - 1 + L
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。
 3. **C++ 服务通信线程持续接收。** [线程 1](#coordinator-threads)接收 B 后将事件交给线程 2，继续收发其他请求和响应，无需等待 A 结束。见 [TP-04L27a](../../project/TODO.md#tp-04l27a)。
 4. **分开处理接收、调度和执行。** 线程 2 负责[入队检查](#kv-rejection-timing)、准入和组批，线程 3 向 GPU Worker 下发执行计划并接收结果。接收 B 不会打断 A 的在途计算。见 [TP-04L27b](../../project/TODO.md#tp-04l27b) 和 [TP-04L27c](../../project/TODO.md#tp-04l27c)。
-5. **按请求返回结果。** 用[内部请求 UUID](#request-id)关联流式 Token、最终结果和错误。Python 将事件转给对应的调用方。不同请求的事件可以交错到达，每个请求内部保持 Token 顺序。具体编码留给[协议设计](#ipc-design)。见 [TP-04L3s](../../project/TODO.md#tp-04l3s)。
+5. **按请求返回结果。** 用[内部请求 UUID](#request-id)关联流式 Token、最终结果和错误。Python 将事件转给对应的调用方。不同请求的事件可以交错到达，每个请求内部保持 Token 顺序。结果消息沿用 [JSON 编码](#ipc-encoding)。见 [TP-04L3s](../../project/TODO.md#tp-04l3s)。
 6. **同一副本允许多个运行中请求。** 调度器按[并发名额和资源预算](#admission-proposal)决定 B 何时加入[运行集合](#request-queues)。有名额且资源充足时，A 尚未结束即可安排 B。名额已满时，B 留在等待队列。见 [TP-04L4](../../project/TODO.md#tp-04l4)。
 
 <a id="scheduling-overlap"></a>
@@ -1107,7 +1115,7 @@ flowchart TD
 7. **异步回传采样结果。** C++ 协调器按请求和生成步接收结果，交由[生命周期管理模块](#request-state-authority)更新公共状态。执行计划、实际计算进度和已返回的输出分别跟踪。见 [TP-04O2a](../../project/TODO.md#tp-04o2a)。
 8. **遵循[最小必要同步原则](#minimal-sync)。** 各参与卡使用同一采样结果，按既定顺序参与必要的集合通信。独立任务无需等待其他卡或 CPU 收到结果。
 
-请求映射的传输格式随[通信协议](#ipc-design)细化。普通 TP 按[第 6.1 项](#tp-sampling)取得设备端 Token 并由 Rank 0 异步回报。
+协调器通过[二进制批次指令](#ipc-encoding)下发请求映射，具体字段布局留到[详细设计](#development-and-validation)集中确定。普通 TP 按[第 6.1 项](#tp-sampling)取得设备端 Token 并由 Rank 0 异步回报。
 
 <a id="sampling-invalidated"></a>
 
@@ -1147,9 +1155,9 @@ flowchart TD
 | --- | --- | --- |
 | `LoadQwen3` | `LoadModel` | 加载本卡模型权重，准备执行环境 |
 | `BeginQwen3Request` | `BeginRequest` | 为已准入的请求创建独立的执行上下文 |
-| `PrefillQwen3`、`DecodeQwen3` | `ExecuteBatch` | 执行本轮批次计划，可包含多个请求的 Prefill 分块和 Decode 步 |
+| `PrefillQwen3`、`DecodeQwen3` | [`ExecuteBatch`](#ipc-execute-batch) | 执行本轮批次计划，可包含多个请求的 Prefill 分块和 Decode 步 |
 | `EndQwen3Request` | `EndRequest` | 停止该请求的后续提交，按[回收规则](#model-release-feedback)清理本卡资源并反馈进度 |
-| `QueryQwen3Request` | `QueryState` | 按需查询请求与资源状态 |
+| `QueryQwen3Request` | [`QueryState`](#ipc-query-state) | 按指定范围只读报告本卡运行情况、请求进度或资源占用 |
 | `ClearQwen3Prefix` | `ClearCache` | 清理指定范围的缓存，保护仍在使用的资源 |
 | `UnloadQwen3` | [`UnloadModel`](#ipc-unload) | 确认相关访问结束后卸载当前模型，保留 Worker 进程 |
 
@@ -1178,7 +1186,67 @@ flowchart TD
 
 <a id="ipc-payload"></a>
 
-##### 消息体内容
+##### 消息体设计原则（已确认）
+
+**2026-12-26 用户确认以下六条原则及七条公共指令的消息体职责。** 本节适用于 WeaveInfer 进程后端的 C++ 推理协调器与 GPU Worker。具体字段名称、数据类型、可省略条件和字节布局留到[详细设计阶段](#development-and-validation)集中确定。
+
+1. **各模型共用消息体定义。** 公共协议描述操作和数据含义，模型特有的计算与状态由[模型执行器](#model-executor)处理。
+2. **每条指令单独定义消息体。** 各指令共用[消息头](#ipc-message-format)，分别约定需要下发和返回的内容。允许指令使用空消息体。
+3. **请求初始化时传递固定参数。** 协调器在 `BeginRequest` 中传递本次请求的固定采样参数等信息，后续批次复用已建立的上下文，避免逐轮重发。
+4. **一条批次指令支持多请求混排。** [`ExecuteBatch`](#ipc-execute-batch) 可同时安排不同请求的 Prefill 分块和 Decode 步，每个请求独立描述计算任务。
+5. **优先引用 GPU 已持有的数据。** 通过标识或[位置映射](#fig-decode-mapping)引用设备端数据。Worker 核对归属和可用性后读取，避免将采样 Token 传回 CPU 再下发。
+6. **各 Worker 独立反馈必要信息。** 各卡分别报告执行进度、必要的资源变化和异常。[普通 TP](#tp-sampling) 的 GPU 采样结果仅由组内 Rank 0 按请求和生成步异步回报一次。
+
+<a id="ipc-payload-roles"></a>
+
+##### 七条公共指令的下发与应答职责（已确认）
+
+| 公共指令 | C++ 推理协调器下发 | GPU Worker 反馈 |
+| --- | --- | --- |
+| `LoadModel` | 模型路径、模型类型、并行配置、资源限制和运行参数 | 加载结果、本卡资源容量和[当前支持的模型能力](#ipc-extensions) |
+| `BeginRequest` | 内部请求 UUID、资源代次、输入 Token 或其引用、固定采样参数及[缓存恢复信息](#model-cache-restore) | 请求上下文创建结果、实际恢复进度和资源使用情况 |
+| [`ExecuteBatch`](#ipc-execute-batch) | 本轮请求列表，以及各请求的执行阶段、计算范围、输入来源、生成步和资源代次 | [逐请求执行进度、采样结果、必要的资源变化和异常](#ipc-batch-reply) |
+| `EndRequest` | 内部请求 UUID、资源代次和已确定的结束原因 | 本卡[回收完成、进行中或失败](#model-release-feedback)。未完成时异步反馈后续进度，失败时说明原因 |
+| [`QueryState`](#ipc-query-state) | 选定 Worker 后指定查询对象和范围 | 按范围只读报告本卡运行情况、请求进度和资源占用 |
+| `ClearCache` | 缓存类型和清理范围 | 清理结果和实际回收情况，保护仍在使用的资源 |
+| [`UnloadModel`](#ipc-unload) | 空消息体，卸载当前模型 | 返回卸载结果，失败时说明原因。卸载成功后保留 Worker 进程 |
+
+表中列出各指令需要表达的信息。执行进度、资源变化和采样结果可按[已有的应答处理规则](#worker-replies)独立反馈，无需为凑齐一条应答而等待其他卡。协议核对见 [TP-04Q6](../../project/TODO.md#tp-04q6)。
+
+<a id="ipc-execute-batch"></a>
+
+**2026-12-26 用户确认，WeaveInfer 进程后端各模型共用 `ExecuteBatch`，由 C++ 推理协调器在一条指令中下发本轮批次计划。** 消息体按执行顺序列出请求，每条请求记录独立描述本轮任务。下表沿用[图 81](#fig-ipc-execute-batch)的混合批次，消息结构见[图 82](#fig-ipc-header)，验证范围见 [TP-04Q5](../../project/TODO.md#tp-04q5)。
+
+| 下发信息 | 含义 | 请求 A | 请求 B |
+| --- | --- | --- | --- |
+| 本轮请求列表 | 按顺序列出参与本轮计算的[内部请求 UUID](#request-id) | 第 1 项，UUID-A | 第 2 项，UUID-B |
+| 执行阶段 | 本轮对该请求执行的计算 | `DECODE` | `PREFILL` |
+| 计算范围 | 本轮输入的起始位置和 Token 数量，示例从 0 编号 | 从位置 1024 开始，计算 1 个 Token | 从位置 1536 开始，计算 512 个 Token |
+| 输入来源 | Worker 从哪里取得本轮计算所需的 Token | GPU 上保留的 A 的第 9 个输出 Token | B 的原始输入中位置 1536 至 2047 的 Token |
+| 生成步 | 涉及生成时，标明本次要产生该请求的第几个输出 Token | 生成第 10 个输出 Token | 本块只处理输入，不生成输出 |
+| 资源代次 | 标识该请求[本次资源分配周期](#resource-generation)，防止旧任务访问重新分配的资源 | 第 2 代 | 第 1 代 |
+
+示例中 A 的提示词有 1016 个 Token，已生成 9 个。第 9 个输出 Token 位于 1024，Worker 用它计算第 10 个输出 Token。B 已处理 8192 个输入 Token 中的 1536 个，本轮处理后进度达到 2048。两项合计占用 513 个 Token 的预算。
+
+[提前提交](#sampling-async)时，协调器可以先标明输入来源。Worker 按请求和生成步找到对应的 GPU 采样结果，确认真实 Token 已就绪、资源代次仍匹配后再执行。
+
+<a id="ipc-batch-reply"></a>
+
+**批次执行反馈。** 沿用上表的普通 TP 示例，各 Worker 独立反馈 A、B 的实际执行进度及本卡必要的资源变化和异常。A 成功生成第 10 个输出 Token 时，仅 Rank 0 向协调器异步回报该结果。B 的输入进度从 1536 增至 2048，本块没有采样结果。见[图 84](#fig-ipc-batch-reply)和 [TP-04Q7](../../project/TODO.md#tp-04q7)。
+
+两条[普通 TP 采样路径](#tp-sampling)沿用相同的回报分工。收到 Rank 0 的 Token 不能代替其他卡的资源归还确认。任务失效时，按[第 6.4 项](#sampling-invalidated)丢弃失效的生成结果，仍处理资源确认和故障报告。
+
+<a id="ipc-query-state"></a>
+
+**2026-12-26 用户确认保留 `QueryState`，仅在异常恢复、状态核对和运行诊断时按需查询。** [正常准入](#multi-request-admission)、批次执行和[请求收尾](#request-kv-cleanup)沿用协调器已维护的状态和 Worker 异步反馈，无需主动查询。见 [TP-04Q4](../../project/TODO.md#tp-04q4)。
+
+| 操作 | 查询范围与约束 |
+| --- | --- |
+| 协调器选择查询对象 | 通过[已校验的连接](#ipc-message-format)向指定 Worker 发送查询。消息体说明查询范围，查询指定请求时携带内部请求 UUID，核对资源时携带对应的资源代次 |
+| Worker 返回本卡信息 | 只报告所查范围内的运行情况、请求执行进度或资源占用。查询不修改请求状态、不推进计算、不解除资源引用 |
+| 协调器核对应答 | [逐卡处理应答](#worker-replies)，不额外引入全组同步等待。公共请求状态仍由[请求生命周期管理模块](#request-state-authority)统一更新 |
+
+例如，TP4 中只有 Worker 2 对请求 A 的资源归还结果存疑时，协调器只向 Worker 2 查询 A。若仍无法确认归还，[隔离状态未知的资源](#resource-state-unknown)，其他满足执行条件的请求继续推进。见[图 83](#fig-ipc-query-state)。
 
 <a id="ipc-unload"></a>
 
@@ -1194,17 +1262,118 @@ flowchart TD
 
 现有 Qwen3 进程后端已采用[空消息体卸载请求 process_group.cpp:1119](../../src/distributed/process_group.cpp#L1119)，Worker 分别处理[卸载模型 tp_worker.cpp:834](../../tools/src/tp_worker.cpp#L834)和[关闭进程 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871)。迁移时沿用这一分工，将卸载操作接入公共协议。
 
-##### 7.1 后续讨论
+<a id="ipc-reply-correlation"></a>
 
-1. **其余六条指令的消息体。** 在已确定的请求标识和进度信息之外，各指令和应答需要携带哪些业务数据？混合批次如何描述每个请求的计算范围和输入来源？
-2. **应答关联。** 如何按[指令序号、Worker 和请求](#worker-replies)匹配乱序应答与错误？
-3. **超时与重试。** 资源归还指令如何处理超时和重试，各 Worker 应据此保留[已完成的回收记录](#request-retention)多久？
+##### 应答关联机制（已确认）
 
-#### 第 7 项其余待讨论内容
+**2026-12-26 用户确认，C++ 推理协调器复用已有的六种关联信息，按以下八条规则处理 GPU Worker 的应答。** 同一条指令可以收到多张卡、多个请求的反馈。协调器按反馈内容逐项核对，无需新增标识或全组同步等待。见[图 85](#fig-ipc-reply-correlation)和 [TP-04L3f](../../project/TODO.md#tp-04l3f)。
 
-- **7.2 模型特殊能力的扩展方式。** MTP、多模态等能力通过扩展字段还是扩展指令支持？如何处理不支持某项能力的接收端？
-- **7.3 两条通信链路的编码格式。** Python 服务与 C++ 协调进程之间、C++ 协调进程与 GPU 工作进程之间，是否分别选择适合各自场景的编码格式？是否沿用前者使用 JSON、后者使用二进制消息的方式？
-- **7.4 GPU 集合通信的管理边界。** NCCL、Custom AllReduce 等是否独立于进程控制协议管理？两者在初始化、同步和故障处理时如何配合？
+1. **定位原指令。** 应答的[公共消息头](#ipc-message-format)携带原指令的会话 ID 和指令序号。即使序号相同，旧会话的应答也不能用于当前会话。
+2. **核对来源 Worker。** 通过已校验的通信连接识别来源 Rank，确认该 Worker 参与了对应操作。
+3. **核对请求。** 涉及具体请求时，按[内部请求 UUID](#request-id)匹配原指令中的请求记录。同批次内的请求共用指令序号，批次重排后仍按 UUID 识别。
+4. **核对生成步。** 涉及生成结果时，核对该请求对应的生成步。普通 TP 的采样结果沿用[仅由 Rank 0 回报](#ipc-batch-reply)的约定。
+5. **核对资源代次。** 涉及资源操作时，按请求、Worker 和[资源代次](#resource-generation)核对分配记录。旧代次的回收确认不能释放新代次的资源。
+6. **允许乱序接收。** [独立反馈及时转交](#worker-replies)，有数据依赖的操作只等待所需的有效结果。接收顺序不改变计算和集合通信顺序。
+7. **防止重复生效。** 同一结果只处理一次。迟到但仍有效的反馈按原操作处理，[失效的生成结果](#sampling-invalidated)不得推进请求。仍须独立核对资源确认和故障报告。
+8. **记录无法匹配的应答。** 协调器记录异常，不得据此更新请求状态、确认资源已归还或补足其他 Worker 缺失的应答。公共请求状态仍由[请求生命周期管理模块](#request-state-authority)统一更新。
+
+例如，指令 100 同时安排 A 解码和 B 预填充。即使先收到指令 102 的查询结果，随后到达的 A 第 10 步采样结果仍可有效。若该结果重复送达，不能再次输出 Token。同属指令 100 的 B 的预填充进度仍须单独处理。
+
+<a id="ipc-follow-up"></a>
+<a id="ipc-timeout-retry"></a>
+
+##### 超时与重试机制（已确认）
+
+**2026-12-26 用户确认以下八条原则。** 指令超时只表示协调器在规定时间内未收到有效应答，不能据此断定 Worker 未执行指令、执行失败或已释放资源。用户请求本身的时限由[请求生命周期管理模块](#stop-coordination)处理，收尾期间的通信超时不得改写[已确定的结束原因](#finish-reason-update)。
+
+1. **全项目共用。** C++ 推理协调器统一跟踪各 Worker 的指令发送、应答和截止时间，各模型复用相同规则。
+2. **按指令类型配置超时。** 模型加载、批次计算和资源回收等操作可分别设置等待时限。
+3. **仅在安全时自动重试。** 按下表判断能否重发。结果不明且不能安全重发时，优先按需核实状态。见 [TP-04Q8](../../project/TODO.md#tp-04q8)。
+4. **只重试缺少确认的 Worker。** 原会话和连接仍可用时，为重试分配新的指令序号，保持原操作对象不变。已经确认的卡无需再次参与。
+5. **同时限制次数和总等待时间。** 从首次发送起计时。重发或收到进度反馈均不延长总时限。确认完成后立即停止重试。见 [TP-04Q9](../../project/TODO.md#tp-04q9)。
+6. **保留足够长的回收记录。** 各卡[已完成的回收记录](#request-retention)须覆盖整个重试窗口及在途消息处理时间。保留期届满且记录不再被使用时，才可在本卡后台清理。
+7. **不增加全组同步等待。** 协调器异步跟踪缺失的确认，其余满足依赖的请求和本卡独立任务继续推进。
+8. **按实际影响范围恢复。** 达到总等待上限，或最后一次重试也超时，按[故障影响范围](#lifecycle-stop-scope)处置。发现 Worker 崩溃或连接损坏时立即进入故障恢复。无法核实安全性的资源保持 [`UNKNOWN` 并隔离](#resource-state-unknown)，独立健康副本继续服务。
+
+| 公共指令 | 超时后自动重试 | 处理依据 |
+| --- | --- | --- |
+| `LoadModel` | 默认禁止 | 先核实加载状态，避免重复加载权重和分配显存 |
+| `BeginRequest` | 默认禁止 | 先核实上下文是否已建立，避免重复创建 |
+| `ExecuteBatch` | 禁止盲目重发 | 批次可能已推进，重复执行可能重复写入 KV 或破坏集合通信顺序，禁止只向缺少应答的卡补发计算 |
+| `EndRequest` | 允许幂等重试 | 沿用[同一次资源归还记录](#release-idempotency)，不重复释放资源或扣减引用 |
+| `QueryState` | 允许有限重试 | [查询只读](#ipc-query-state)，仅向仍需核实的 Worker 重发 |
+| `ClearCache` | 默认禁止 | 缓存内容和引用可能已经变化，先核对实际清理范围 |
+| `UnloadModel` | 默认禁止 | 先核实模型是否已卸载，避免重复释放模型资源 |
+
+**资源归还示例。** TP4 中仅 Worker 2 的归还确认缺失时，若结果无法核实，生命周期管理模块将该卡对应资源记为 `UNKNOWN`，请求 A 保持 `FINISHING`。协调器只向 Worker 2 重发 `EndRequest`。新旧指令按[应答关联规则](#ipc-reply-correlation)分别匹配，按同一请求 UUID、Worker、资源代次和具体使用权或引用核对同一次归还。先后收到两次有效确认也只记一次。见[图 26](#fig-release-retry)。
+
+若 Worker 明确反馈[回收进行中](#model-release-feedback)，协调器继续异步跟踪，不重复下发。Worker 已完成回收且记录可核实时，只补发确认。只有所有参与卡都满足[请求结束条件](#resource-finish-gate)且其他清理完成后，A 才能进入 `FINISHED`。
+
+<a id="ipc-retry-candidates"></a>
+
+**资源归还的首版候选参数。** 下表仅用于实施和测试评估，尚未确定为默认值。其他指令的时限独立配置。
+
+| 参数 | 候选值 |
+| --- | ---: |
+| 首次应答超时 | 10 秒 |
+| 最大重试次数（不含首次发送） | 2 次 |
+| 两次重试之间的间隔 | 10 秒 |
+| 从首次发送起的总等待上限 | 30 秒 |
+| 本卡已完成回收记录的保留时间 | 60 秒 |
+
+按这组候选值，若连接正常且始终无有效应答，第 0 秒首次发送，第 10 秒和第 20 秒分别重试，第 30 秒停止等待并进入故障恢复。[记录清理](#fig-request-retention)仍须满足第 6 条，不能单凭时间到期解除资源隔离。
+
+<a id="ipc-extensions"></a>
+
+#### 7.2 模型特殊能力的扩展方式（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端优先采用方案 A，在现有消息体中增加可选字段。保留方案 B，允许为独立操作新增公共指令。** 具体选择见[图 86](#fig-ipc-extensions)。
+
+1. **保持[七条公共指令](#ipc-commands)的基本职责稳定。** 支持新功能时，已有请求继续沿用原有操作语义。
+2. **额外参数优先用可选字段传递。** 在负责该操作的指令中携带扩展信息，未使用该功能的请求无需携带这些字段。
+3. **独立操作才考虑新增公共指令。** 只有功能具有独立执行流程和生命周期、需要协调器单独下发和跟踪时，才评估新增指令。
+4. **按功能定义扩展。** 多模态、MTP 等功能由支持它们的模型共用，避免为每个模型分别定义同一功能的字段或指令。
+5. **加载时报告能力。** 各 GPU Worker 在 [`LoadModel` 应答](#ipc-payload-roles)中向 C++ 推理协调器报告当前模型和运行配置支持的能力。见 [TP-04Q11](../../project/TODO.md#tp-04q11)。
+6. **缺少必要能力时明确报错。** 协调器依据上报信息核对请求要求。接收端若不支持必要能力，须明确返回错误，禁止静默忽略。例如，不能丢弃图片后仅按文字生成回答。见 [TP-04Q12](../../project/TODO.md#tp-04q12)。
+7. **模型内部计算留在执行器中。** [模型执行器](#model-executor)能独立完成的计算和状态维护无需增加协议字段或指令。
+
+例如，图文请求可在 `BeginRequest` 中附带图片引用及其在输入中的位置，纯文本请求沿用原消息体。Qwen3.5 执行器能在本卡完成的混合注意力计算、卷积历史和递归状态更新，继续由执行器处理。扩展边界见 [TP-04Q10](../../project/TODO.md#tp-04q10)。
+
+本项只确定协议扩展原则。多模态和 MTP 的具体计算流程、字段及是否需要独立指令留到各自功能设计时确定，本次未新增指令。
+
+<a id="ipc-encoding"></a>
+
+#### 7.3 两条通信链路的编码格式（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端优先沿用现有编码方案。** 一次生成请求可能跨越多轮计算。协调器每轮都要向各卡下发 Prefill、Decode 执行计划并接收反馈，因此第二条链路对编解码开销更敏感。见[图 87](#fig-ipc-encoding)。
+
+| 通信链路 | 编码格式 | 传递的内容 | 验证范围 |
+| --- | --- | --- | --- |
+| Python 服务 ↔ C++ 推理协调器 | JSON | 生成请求、流式结果、最终结果和错误 | [TP-04Q13](../../project/TODO.md#tp-04q13) |
+| C++ 推理协调器 ↔ GPU Worker | 二进制 | [公共消息头](#ipc-message-format)、各指令的[消息体和应答](#ipc-payload-roles) | [TP-04Q14](../../project/TODO.md#tp-04q14) |
+
+1. **按链路选择编码。** 两条链路可以分别调整编码方式，互不要求采用相同格式。
+2. **编码与模型解耦。** 各模型复用所在链路的编解码逻辑，特殊能力遵循[第 7.2 项](#ipc-extensions)的扩展规则。
+3. **消息语义与编码分离。** 协议定义操作含义、请求归属和应答规则，编解码层负责在消息与字节之间转换。跨链路传递同一请求时保持[内部 UUID](#request-id)一致。
+4. **大规模数据优先传引用。** 可通过共享内存、数据引用或[位置映射](#fig-decode-mapping)访问已有数据时，避免逐轮重复序列化。例如，下一轮 Decode 可引用 GPU 已持有的采样结果。见 [TP-04Q15](../../project/TODO.md#tp-04q15)。
+5. **保留第一条链路改用二进制编码的能力。** 后续可根据性能测试评估是否替换 JSON，保持请求和结果的业务语义不变。
+
+现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，取消接口兼容细节见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
+
+<a id="ipc-collectives"></a>
+
+#### 7.4 GPU 集合通信的管理边界（已确认）
+
+**2026-12-26 用户确认，WeaveInfer 进程后端的 GPU 集合通信模块独立于进程控制协议，全项目共用。** 协调器负责组织通信组的创建、销毁和故障处理。模型执行器决定何时需要通信，各 GPU Worker 调用本卡的公共通信模块完成数据交换。见[图 88](#fig-ipc-collectives)。
+
+| 管理事项 | 职责与边界 | 验证范围 |
+| --- | --- | --- |
+| 公共通信模块 | 各模型共用 Worker 内的通信模块，由该模块调用 NCCL、Custom AllReduce 等。模型层间的中间张量在参与卡之间直接传递，无需通过[进程控制协议](#ipc-encoding)交给协调器转发 | [TP-04Q16](../../project/TODO.md#tp-04q16) |
+| 通信组初始化与销毁 | C++ 推理协调器确定参与成员并组织建组，各 Worker 分别初始化本卡通信资源。正常销毁时，协调器停止下发依赖该组的新任务，各 Worker 确认相关在途访问结束后释放本卡通信资源 | [初始化](../../project/TODO.md#tp-04q17)、[正常销毁](../../project/TODO.md#tp-04q18) |
+| 模型计算期间的集合通信 | 模型执行器按各层计算依赖调用公共通信模块。各参与卡按约定顺序执行集合通信，使用结果前确认数据就绪。协调器按批次下发计划，禁止逐层发令或额外设置全组同步屏障 | [TP-04M2](../../project/TODO.md#tp-04m2) |
+| 集合通信异常 | 仍可通信的 Worker 上报故障，协调器组织受影响的参与方中止故障通信，停止依赖该组的任务并通知请求生命周期管理模块。禁止使用不完整的结果，健康的独立副本继续服务 | [故障中止](../../project/TODO.md#tp-04s8)、[事件传递](../../project/TODO.md#tp-04s11) |
+
+**同步只限于实际依赖。** 按[启动约定](#worker-local-load)，建组期间各卡可先准备本地权重，所需通信可用且全组加载就绪后再接单。按[图 18](#fig-decode-coordination)，一次 Decode 中即使多层需要 AllReduce，依赖归约结果的计算只等该结果就绪，无需等待协调器放行。发生故障时按[中止协调规则](#stop-coordination)处理，无法确认安全的资源继续隔离。
 
 <a id="model-executor"></a>
 
@@ -1296,7 +1465,7 @@ sequenceDiagram
 
 入口记录两个 ID 的对应关系。调度器、协调器和各 GPU 工作进程沿用内部 UUID，关联排队、Prefill、每轮 Decode、取消、异常、资源回收和日志。
 
-同一请求可以执行多轮 Decode，每轮的指令序号会变化，请求 UUID 保持不变。[会话 ID 和指令序号 process_protocol.h:53](../../src/distributed/process_protocol.h#L53)继续分别标识进程组会话和单次指令。同一请求的不同资源分配周期用[资源代次](#resource-generation)区分。GPU 资源槽位可复用，单独管理。两条通信链路如何编码 UUID 留给[协议设计](#ipc-design)讨论。
+同一请求可以执行多轮 Decode，每轮的指令序号会变化，请求 UUID 保持不变。[会话 ID 和指令序号 process_protocol.h:53](../../src/distributed/process_protocol.h#L53)继续分别标识进程组会话和单次指令。同一请求的不同资源分配周期用[资源代次](#resource-generation)区分。GPU 资源槽位可复用，单独管理。两条链路按[第 7.3 项](#ipc-encoding)分别采用 JSON 和二进制编码，UUID 的具体字段表示留到[详细设计](#development-and-validation)集中确定。
 
 **取消必须定位到一次具体提交。** 图 4 中，A 的迟到取消消息只能匹配 UUID A，不能取消 B。断连时核对原请求对象，主动取消存在复用歧义时须提供额外标识，详见[第 3.1 项](#cancel-interface)。
 
@@ -1976,7 +2145,7 @@ sequenceDiagram
 
 **通信或进程组故障。** 协调器停止下发受影响的任务，协调仍可响应的参与方中止故障通信。生命周期管理模块逐请求裁决，已确定结束原因的请求保留原值，另行记录故障。各 Worker 报告实际清理结果，协调器逐卡异步转交。生命周期管理模块按请求、Worker 和[资源代次](#resource-generation)核对反馈，无法确认安全的资源按 [`UNKNOWN` 规则](#resource-state-unknown)隔离。
 
-收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。具体消息格式和通信中止机制留给[通信协议设计](#ipc-design)，接口字段、返回值和错误码留待[集中确认](#cancel-interface-details)。
+收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。消息格式见[第 7.1 项](#ipc-message-format)，集合通信故障分工见[第 7.4 项](#ipc-collectives)，接口字段、返回值和错误码留待[集中确认](#cancel-interface-details)。
 
 <a id="resource-ownership"></a>
 
@@ -2000,7 +2169,7 @@ sequenceDiagram
 
 **2026-12-24 用户确认全项目统一采用幂等资源回收机制。** 同一份独占使用权或共享引用只能归还一次。指令可以重试，确认可以重发，重试不能导致页面重复入池或共享引用重复扣减。见 [TP-04S15](../../project/TODO.md#tp-04s15)。
 
-**各 GPU Worker 独立维护本卡回收记录。** 按内部请求 UUID、Worker、[资源代次](#resource-generation)和具体使用权或引用识别归还对象。指令序号用于匹配指令和应答，即使重试使用新的指令序号，仍须核对同一份回收记录。下表描述本卡处理方式，沿用已有的[六种资源状态](#request-state)。
+**各 GPU Worker 独立维护本卡回收记录。** 按内部请求 UUID、Worker、[资源代次](#resource-generation)和具体使用权或引用识别归还对象。[重试](#ipc-timeout-retry)使用新的指令序号匹配应答，仍须核对同一份回收记录。下表描述本卡处理方式，沿用已有的[六种资源状态](#request-state)。
 
 | 本卡核对结果 | 收到归还指令时的处理 |
 | --- | --- |
@@ -2025,7 +2194,7 @@ sequenceDiagram
 | [公共请求对象](../../project/TODO.md#tp-04s16) | C++ 请求生命周期管理模块 | 请求已进入 [`FINISHED`](#resource-finish-gate)，结果或结束通知已移交，其他模块及在途回调均不再持有或访问该对象。三个条件同时满足后及时销毁，无需等回收记录过期 |
 | [本卡已完成的回收记录](../../project/TODO.md#tp-04s17) | 各 GPU Worker 独立管理 | 有限期保留。保留期届满且记录不再用于处理在途归还或重试时，在后台异步清理，不阻塞推理，也不等待其他卡 |
 
-回收记录只需保存核对归还操作所需的信息，包括内部请求 UUID、Worker、资源代次、具体使用权或引用、归还结果和时间。记录不持有完整请求对象，也不继续占用已归还的 KV 页。具体保留时长随[通信协议的超时和重试机制](#ipc-design)确定。
+回收记录只需保存核对归还操作所需的信息，包括内部请求 UUID、Worker、资源代次、具体使用权或引用、归还结果和时间。记录不持有完整请求对象，也不继续占用已归还的 KV 页。按[第 7.1 项](#ipc-timeout-retry)，保留期须覆盖整个重试窗口及在途消息处理时间，具体时长按[首版候选参数](#ipc-retry-candidates)验证。
 
 **记录清理后仍须防止误回收。** Worker 收到迟到指令时，核对请求 UUID、资源代次和本卡当前持有关系。能确认指令已失效时拒绝执行，保留新使用者的资源。无法核实归还结果时，沿用[第 4.2 项](#release-idempotency)的不确定结果处理规则，禁止盲目归还或推定成功。保留期限只适用于已完成的记录，不能靠超时解除 [`UNKNOWN` 资源的隔离](#resource-state-unknown)。
 
@@ -2540,23 +2709,23 @@ sequenceDiagram
     participant C as 推理协调器
     participant W as Worker 2
     participant M as 本卡缓存管理器
-    C->>W: 归还 A 第 1 代资源
+    C->>W: 指令 100，归还 A 第 1 代资源
     W->>W: 核对持有关系，确认 A 的设备访问已结束
     W->>M: 解除 A 对 S 的引用
     M-->>W: 请求引用数从 2 降为 1
     W->>W: 记录 A 第 1 代已归还
     W--xC: 归还确认丢失
-    C-->>L: 无法确认 Worker 2 的归还结果
+    C-->>L: 等待超时，无法确认 Worker 2 的归还结果
     L->>L: 该卡记录为 UNKNOWN，A 保持 FINISHING
-    C->>W: 重试同一次归还
+    C->>W: 指令 101，仅向 Worker 2 重试 A 第 1 代的归还
     W->>W: 核对记录，确认已完成
     Note over W,M: 不再扣减引用，B 仍持有 S
-    W-->>C: 重发 A 第 1 代的归还确认
+    W-->>C: 应答 101，补发 A 第 1 代的归还确认
     C-->>L: 转交已核对的 Worker 2 应答
     L->>L: 核对 UUID、Worker 和代次，记录 RELEASED
 ```
 
-图中 `UNKNOWN` 表示生命周期管理模块当时无法确认 A 在 Worker 2 上的归还结果。若重试时仍无法核实，继续隔离相关资源，不能将超时或记录缺失当作已归还。重试间隔、次数及应答编码留给[通信协议设计](#ipc-design)讨论。
+图中 `UNKNOWN` 表示生命周期管理模块当时无法确认 A 在 Worker 2 上的归还结果。若重试时仍无法核实，继续隔离相关资源，不能将超时或记录缺失当作已归还。若原指令 100 的有效确认迟到，按[第 7.1 项](#ipc-timeout-retry)核对同一份归还记录，不能重复恢复可用额度。
 
 <a id="fig-request-retention"></a>
 
@@ -2571,7 +2740,7 @@ flowchart TD
     Done["Worker 完成 A 在本卡的归还<br/>记录结果并上报"] -->|各卡均未分配或已归还，其他清理完成| Finished["协调进程中的请求 A 进入 FINISHED"]
     Finished --> Handoff["确认结果或结束通知已移交<br/>其他模块和回调均不再引用 A"]
     Handoff --> Destroy["销毁 A 的请求对象"]
-    Done --> Keep["Worker 有限期保留本卡回收记录"]
+    Done --> Keep["Worker 保留本卡回收记录<br/>覆盖重试窗口和在途消息处理时间"]
     Keep -->|期间收到同一次归还指令| Replay["核对记录，只重发确认"]
     Keep -->|保留期届满且记录不再被使用| Cleanup["本卡后台清理已完成的记录"]
     Cleanup -->|此后收到 A 的旧指令| Check["核对 UUID、资源代次和当前归属"]
@@ -3844,14 +4013,136 @@ flowchart TD
 flowchart TD
     Message["发给一张卡的 ExecuteBatch 消息"]
     Message --> Header["公共消息头<br/>协议标识、协议版本、消息类型 ExecuteBatch<br/>消息体长度、会话 ID、指令序号 100"]
-    Message --> Body["消息体"]
-    Body --> A["请求 A 的 UUID<br/>Decode 1 步<br/>A 的生成步和资源代次"]
-    Body --> B["请求 B 的 UUID<br/>Prefill 512 个 Token<br/>B 的资源代次"]
+    Message --> Body["消息体<br/>本轮请求列表，依次为 A、B"]
+    Body --> A["UUID-A · DECODE · 资源代次 2<br/>位置 1024，计算 1 个 Token<br/>读取 GPU 上第 9 个输出 Token<br/>生成第 10 个输出 Token"]
+    Body --> B["UUID-B · PREFILL · 资源代次 1<br/>位置 1536，计算 512 个 Token<br/>读取原始输入分块<br/>本块不生成输出"]
     style Header fill:#fff1d6,stroke:#a96818,color:#603b09
     style Body fill:#e1f3ef,stroke:#28776a,color:#133e38
 ```
 
-沿用[图 81](#fig-ipc-execute-batch)的例子。100 标识这次批次指令。下一轮即使仍有 A 和 B，指令序号也会变化，两个请求各自的 UUID 保持不变。图中只示意[信息归属](#ipc-message-format)，消息体的完整字段和编码留待后续确定。
+沿用[图 81](#fig-ipc-execute-batch)的例子。100 标识这次批次指令。下一轮即使仍有 A 和 B，指令序号也会变化，两个请求各自的 UUID 保持不变。[六项下发信息](#ipc-execute-batch)属于消息体，两个请求共用一个[公共消息头](#ipc-message-format)。
+
+<a id="fig-ipc-query-state"></a>
+
+**图 83　TP4 中按需查询 Worker 2 上的请求 A**
+
+```mermaid
+flowchart TD
+    Ack["A 正在收尾<br/>Worker 0、1、3 已确认归还"]
+    Ack --> Check["仅 Worker 2 的归还结果需要核实"]
+    Check --> Query["协调器只向 Worker 2 发送 QueryState<br/>指定 A 的 UUID 和资源代次"]
+    Query --> Read["Worker 2 只读报告本卡记录"]
+    Read --> Verify["生命周期管理模块核对 A 的回收进度"]
+    Ack --> B["B 的资源和依赖已满足<br/>继续计算，无需等待查询结果"]
+    style Query fill:#fff1d6,stroke:#a96818,color:#603b09
+    style B fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+只有需要核实时才发起[查询](#ipc-query-state)。A 仍须满足[请求结束条件](#resource-finish-gate)，查询超时或缺少记录都不能证明资源已归还。
+
+<a id="fig-ipc-batch-reply"></a>
+
+**图 84　普通 TP 混合批次中各卡独立反馈，Rank 0 异步回报采样结果**
+
+```mermaid
+flowchart TD
+    Plan["ExecuteBatch<br/>A 解码一步，B 预填充 512 个 Token"]
+    Plan --> R0["Rank 0 执行本卡任务"]
+    Plan --> Others["其余 Rank 分别执行本卡任务"]
+    R0 --> Token["仅 Rank 0 异步回报<br/>A 的第 10 个输出 Token"]
+    R0 --> Local["Rank 0 的执行进度<br/>必要的资源变化和异常"]
+    Others --> Reports["其余各卡独立报告执行进度<br/>必要的资源变化和异常"]
+    Token --> Coordinator["C++ 协调器逐条接收<br/>按请求和数据依赖处理"]
+    Local --> Coordinator
+    Reports --> Coordinator
+    style Token fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Coordinator fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中箭头表示[信息来源](#ipc-batch-reply)。协调器可先处理已经到达的独立反馈。B 本轮只推进输入进度，协调器无需等待 B 的采样结果。
+
+<a id="fig-ipc-reply-correlation"></a>
+
+**图 85　同一会话内，乱序应答按原指令和请求分别处理**
+
+```mermaid
+sequenceDiagram
+    participant C as C++ 推理协调器
+    participant W0 as Worker 0
+    participant W2 as Worker 2
+    C->>W0: 100 执行批次 A、B
+    C->>W2: 100 执行批次 A、B
+    C->>W2: 101 结束请求 C
+    C->>W2: 102 按需查询请求 D
+    W2-->>C: 102 D 的本卡状态
+    W2-->>C: 101 C 在本卡的回收确认
+    W0-->>C: 100 A 第 10 步的采样结果
+    W0-->>C: 100 A 第 10 步的相同结果再次到达
+    Note over C: 已处理该结果，不重复输出
+    W2-->>C: 100 B 的预填充进度达到 2048
+    Note over C: B 的进度独立处理
+```
+
+图中只展示部分连接和消息。协调器按[应答关联规则](#ipc-reply-correlation)核对各条反馈。Worker 2 对 C 的确认只覆盖本卡对应的资源代次，其他参与卡仍须分别确认。
+
+<a id="fig-ipc-extensions"></a>
+
+**图 86　模型特殊能力如何接入公共协议**
+
+```mermaid
+flowchart TD
+    Feature["模型新增一项能力"] --> Local{"执行器能否利用已有输入<br/>在本地独立完成？"}
+    Local -->|能| Internal["执行器内部处理<br/>公共协议保持不变"]
+    Local -->|不能| Independent{"是否有独立的执行流程和生命周期<br/>需要协调器单独下发和跟踪？"}
+    Independent -->|否| Fields["方案 A · 优先采用<br/>在现有指令中增加可选字段"]
+    Independent -->|是| Command["方案 B · 按需评估<br/>新增按功能定义的公共指令"]
+    style Fields fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Command fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+图中展示[协议设计时的选择](#ipc-extensions)。运行时，字段可选表示不使用该能力的请求可以省略字段。若请求依赖该能力，接收端必须支持它或明确报错。
+
+<a id="fig-ipc-encoding"></a>
+
+**图 87　两条通信链路的编码格式**
+
+```mermaid
+flowchart TD
+    Service["Python 服务进程"]
+    Coordinator["C++ 推理协调进程<br/>按轮组织批次，按请求返回结果"]
+    Worker["GPU Worker<br/>执行本卡任务"]
+    Service -->|JSON · 生成请求| Coordinator
+    Coordinator -->|JSON · 流式结果、最终结果或错误| Service
+    Coordinator -->|二进制 · 每轮批次计划| Worker
+    Worker -->|二进制 · 执行进度、结果或异常| Coordinator
+    style Service fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Coordinator fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+图中以一个 Worker 为例。Python 提交一次生成请求后，协调器可以连续下发多轮[批次计划](#ipc-execute-batch)。各卡按[批次反馈规则](#fig-ipc-batch-reply)回报，协调器将结果按请求交给 Python 服务。
+
+<a id="fig-ipc-collectives"></a>
+
+**图 88　通信组管理与卡间集合通信**
+
+```mermaid
+flowchart TD
+    C["C++ 推理协调器<br/>组织建组、销毁与故障处理"]
+    subgraph W0["GPU Worker 0"]
+        E0["模型执行器 0"] -->|按计算依赖调用| G0["本卡公共通信模块"]
+    end
+    subgraph W1["GPU Worker 1"]
+        E1["模型执行器 1"] -->|按计算依赖调用| G1["本卡公共通信模块"]
+    end
+    C <-->|控制指令与状态反馈| W0
+    C <-->|控制指令与状态反馈| W1
+    G0 <-->|AllReduce · 卡间直接交换数据| G1
+    style C fill:#fff1d6,stroke:#a96818,color:#603b09
+    classDef comm fill:#e1f3ef,stroke:#28776a,color:#133e38
+    class G0,G1 comm
+```
+
+以 TP2 为例，两个绿色框表示同一公共通信模块在各 Worker 内的实例。协调器通过控制消息组织通信组，两张卡直接完成归约。若归约失败，Worker 向协调器报告故障，受影响的任务按[图 24](#fig-stop-coordination)中止。
 
 <a id="model-validation"></a>
 

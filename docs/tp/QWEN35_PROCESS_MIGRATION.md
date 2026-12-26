@@ -1174,18 +1174,18 @@ sequenceDiagram
 
 <a id="model-state-caching"></a>
 
-### 5.3 模型特有资源的缓存（讨论范围已确认）
+### 5.3 模型特有资源的缓存（六项设计已确认）
 
-**2026-12-24 用户确认先梳理 Qwen3.5 线程后端的缓存机制，优先复用已有设计，再依次讨论以下六项。** 本节对应整体设计的 4.5.3，由 [TP-04S26](../../project/TODO.md#tp-04s26) 跟踪。沿用[第 5.2.3 项](#prefix-cache-ownership)的独立持有、共享快照只读和安全回收原则。缓存管理职责和保存方式已确认，后四项待讨论。
+**2026-12-24 用户确认先梳理 Qwen3.5 线程后端的缓存机制，优先复用已有设计，再依次讨论以下六项。** 本节对应整体设计的 4.5.3，由 [TP-04S26](../../project/TODO.md#tp-04s26) 跟踪。沿用[第 5.2.3 项](#prefix-cache-ownership)的独立持有、共享快照只读和安全回收原则。以下六项设计均已确认。[写时复制](#model-cache-cow)仍作为后续优化单独讨论。
 
-| 整体编号 | 讨论顺序 | 进程后端的设计决定与待讨论问题 |
+| 整体编号 | 设计内容 | 进程后端的设计决定 |
 | --- | --- | --- |
 | [4.5.3.1](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 已确认由公共缓存管理器管理缓存，模型执行器解释快照内容，推理协调器确定多卡共同恢复位置 |
 | [4.5.3.2](../../project/TODO.md#tp-04s26b) | [缓存保存方式](#model-cache-storage) | 已确认完整 KV 页共享引用，卷积历史和递归状态分别复制快照 |
-| [4.5.3.3](../../project/TODO.md#tp-04s26c) | [缓存保存时机](#model-cache-timing) | 预填充和解码期间，在哪些已完成的 Token 位置保存快照？ |
-| [4.5.3.4](../../project/TODO.md#tp-04s26d) | 缓存一致性 | 如何验证 KV、卷积历史和递归状态对应同一输入前缀及同一位置？ |
-| [4.5.3.5](../../project/TODO.md#tp-04s26e) | 缓存恢复机制 | 命中后如何恢复？缺少部分状态或恢复失败时，如何回退和重算？ |
-| [4.5.3.6](../../project/TODO.md#tp-04s26f) | 缓存淘汰机制 | KV 页或线性状态快照被淘汰后，如何更新可恢复位置并安全回收存储？ |
+| [4.5.3.3](../../project/TODO.md#tp-04s26c) | [缓存保存时机](#model-cache-timing) | 已确认显式按 Token 配置时，预填充和解码沿用同一间隔，预填充结束时不补存。新部署推荐 2048 个 Token，兼容按页配置 |
+| [4.5.3.4](../../project/TODO.md#tp-04s26d) | [缓存一致性](#model-cache-consistency) | 已确认只复用所有参与卡都能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
+| [4.5.3.5](../../project/TODO.md#tp-04s26e) | [缓存恢复机制](#model-cache-restore) | 已确认部分恢复失败时，先安全清理本次恢复产生的状态，再回退或重算 |
+| [4.5.3.6](../../project/TODO.md#tp-04s26f) | [缓存淘汰机制](#model-cache-eviction) | 已确认各卡独立淘汰并更新本卡索引。仍可完整恢复的位置允许命中，失效位置禁止命中 |
 
 <a id="thread-prefix-cache-review"></a>
 
@@ -1236,21 +1236,95 @@ sequenceDiagram
 
 <a id="model-cache-timing"></a>
 
-#### 5.3.3 缓存保存时机（待讨论）
+#### 5.3.3 缓存保存时机（已确认）
 
-预填充和解码期间，哪些已完成的 Token 位置需要保存快照？如何结合 KV 页边界、预填充分块和快照间隔确定记录时点？见 [TP-04S26C](../../project/TODO.md#tp-04s26c)。
+**2026-12-24 用户确认优先按已计算的 Token 数描述和配置快照间隔，保留按 KV 页数配置的兼容入口。Qwen3.5 混合注意力模型按实际 KV 页长校验，间隔必须为整页。** 本节对应整体设计的 4.5.3.3，见[图 35](#fig-snapshot-interval)和 [TP-04S26C](../../project/TODO.md#tp-04s26c)。
+
+间隔沿输入和生成的 Token 序列计数。模型层数决定一份快照包含哪些状态。每到一个保存位置，模型执行器复制[各线性注意力层的卷积历史和递归状态](#model-cache-storage)，并与同一位置的完整 KV 页配合使用。正常计算仍持续更新 KV。是否把快照备份到 CPU 由[分层缓存的写入范围和策略](../kv_hierarchical_cache/kv_hierarchical_cache.md#write-scope)单独决定。
+
+**线程后端的两种现有行为。** [间隔参数互斥 hicache.py:61](../../tools/weaveinfer/hicache.py#L61)。显式指定 Token 数时，[按实际页长校验 qwen3_5.cpp:7188](../../src/models/qwen3_5.cpp#L7188)，从第一份快照起就检查间隔倍数。省略 Token 参数时，沿用[页数配置，默认 16 页 qwen3_5.cpp:3666](../../src/models/qwen3_5.cpp#L3666)。此时[第一份快照可不在间隔倍数上 qwen3_5.cpp:7217](../../src/models/qwen3_5.cpp#L7217)，仍须满足[完整页和状态有效性要求 qwen3_5.cpp:7202](../../src/models/qwen3_5.cpp#L7202)。
+
+<a id="model-cache-timing-rules"></a>
+
+**2026-12-24 用户确认以下四项规则。** 前三项适用于已启用前缀缓存且显式指定间隔为 `N` 个 Token 的请求，沿用[现有快照生成规则](../kv_hierarchical_cache/kv_hierarchical_cache.md#snapshot-interval)。
+
+| 整体编号 | 设计内容 | 已确认的规则 |
+| --- | --- | --- |
+| [4.5.3.3.1](../../project/TODO.md#tp-04s26c1) | Prefill 定期保存 | 在已计算前缀长度达到 `N`、`2N`、`3N` 等位置时保存。分块和命中前缀后继续按原序列位置计数。若一块会跨过保存位置，沿用[分块上限 hicache.h:48](../../include/hicache.h#L48)，在该位置取得真实状态后继续计算 |
+| [4.5.3.3.2](../../project/TODO.md#tp-04s26c2) | Prefill 结束 | 默认不额外保存。输入长度恰好为间隔的整数倍时只保存一次。短于一个间隔的输入可能没有可复用快照，长输入末段可能需要重算 |
+| [4.5.3.3.3](../../project/TODO.md#tp-04s26c3) | Decode 定期保存 | 延续 Prefill 的累计计数，按相同间隔保存，方便下一轮对话复用生成内容。只计入[已完成 KV 计算的 Token qwen3_5.cpp:18483](../../src/models/qwen3_5.cpp#L18483)。启用 MTP 时还需核对[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)和[对应的 MTP 状态 qwen3_5.cpp:7249](../../src/models/qwen3_5.cpp#L7249) |
+| [4.5.3.3.4](../../project/TODO.md#tp-04s26c4) | 间隔配置与默认值 | 新部署推荐显式设置 `--prefix-cache-snapshot-interval-tokens 2048`。未指定 Token 间隔时沿用[按页配置和首次快照规则](../../project/TODO.md#kv-14)，页数也未指定时默认 16 页。2048 是初始推荐值，进程后端的性能仍需验证 |
+
+以[图 36](#fig-snapshot-timing)为例，每页 128 个 Token，显式间隔为 2048 个 Token。Prefill 结束时已算完 4608 个 Token，虽然写满了 36 页，但距离上次保存仅过了 512 个 Token。Decode 再算 1536 个 Token 就到达下一个保存位置 6144。
+
+<a id="model-cache-consistency"></a>
+
+#### 5.3.4 缓存一致性（已确认）
+
+**2026-12-24 用户确认，宁可重新计算，也不使用不一致的缓存。** 本节对应整体设计的 4.5.3.4，见 [TP-04S26D](../../project/TODO.md#tp-04s26d)。
+
+各 GPU Worker 独立核对模型、影响缓存内容的配置和输入 Token 前缀。只有快照保存完成、所有相关层的状态完整有效，且 KV Cache、卷积历史和递归状态能恢复到同一 Token 位置，才允许复用该位置的缓存。
+
+多卡时，推理协调器从各卡上报的有效位置中选取满足请求边界的最大共同位置，按[图 19](#fig-common-restore)确认各卡恢复成功后共同启用。遵循[最小必要同步原则](#minimal-sync)，不额外引入全局同步屏障。校验失败时回退到更短的共同有效前缀。没有可用前缀时从头计算。
+
+<a id="model-cache-restore"></a>
+
+#### 5.3.5 缓存恢复机制（已确认）
+
+**2026-12-24 用户确认，部分恢复失败时，禁止使用部分恢复的状态继续推理。必须先安全清理本次恢复产生的状态，再回退或重算。** 本节对应整体设计的 4.5.3.5，见 [TP-04S26E](../../project/TODO.md#tp-04s26e)。
+
+命中前缀后，按[图 34](#fig-model-cache-storage)复用完整 KV 页，将卷积历史和递归状态复制到请求自己的可写空间。多卡按[图 19](#fig-common-restore)共同启用。任一卡恢复失败，各卡按[资源使用权与引用规则](#prefix-cache-ownership)安全解除本次新增的引用，清理本次恢复的请求私有状态，保留原有共享缓存。清理完成后，按[一致性原则](#model-cache-consistency)尝试更短的有效前缀，无可用前缀则从头计算。
+
+<a id="model-cache-eviction"></a>
+
+#### 5.3.6 缓存淘汰机制（已确认）
+
+**2026-12-24 用户确认沿用现有缓存淘汰机制。各 GPU Worker 独立淘汰本卡缓存，无需跨卡同步淘汰。** 本节对应整体设计的 4.5.3.6，见 [TP-04S26F](../../project/TODO.md#tp-04s26f)。
+
+KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更新索引，模型执行器按[一致性原则](#model-cache-consistency)核对受影响的前缀位置。若仍有有效副本可供完整恢复，该位置仍可命中。若缺少必要的 KV 页、卷积历史或递归状态，后续查询不得命中该位置。多卡恢复时，协调器按[图 19](#fig-common-restore)选取各卡共同可恢复的位置。
+
+[图 31](#fig-prefix-cache-ownership)展示淘汰对新查询和已有引用的影响。已持有的引用继续有效。只有条目已淘汰、所有引用均已解除且相关设备访问已结束，本卡才能[回收底层存储](#prefix-cache-ownership)。
+
+<a id="model-workspace"></a>
+
+### 5.4 模型计算工作区的并发复用（已确认）
+
+**2026-12-24 用户确认以下七条原则。** 本节对应整体设计的 4.5.4，见[图 37](#fig-model-workspace)和 [TP-04S27](../../project/TODO.md#tp-04s27)。工作区用于存放一次计算的临时数据。连续批处理（Continuous Batching）中，同一批次的多个请求可以共用该次批量计算的工作区，各请求需要跨轮保留的状态仍独立管理。
+
+1. 各 GPU Worker 独立管理本卡工作区。
+2. 本卡模型执行器负责申请、复用和释放工作区。
+3. 串行执行的任务可以复用同一块存储。
+4. 并发任务若可能读写冲突，必须使用互不重叠的存储区域。
+5. 只有确认此前对相应区域的 GPU 访问全部结束，后续任务才能覆盖该区域。仅提交完计算或收到取消通知都不足以确认访问结束。
+6. 执行器按实际并发计算需求扩展工作区，无需为每个请求永久预留一份。
+7. 工作区复用遵循[最小必要同步原则](#minimal-sync)，不额外引入跨卡同步屏障。
+
+<a id="graph-buffers"></a>
+
+### 5.5 CUDA Graph 固定缓冲区的生命周期（已确认）
+
+**2026-12-24 用户确认以下六条原则。** 本节对应整体设计的 4.5.5，见[图 38](#fig-graph-buffers)和 [TP-04S28](../../project/TODO.md#tp-04s28)。固定缓冲区用于存放回放所需的输入、位置和中间计算结果等数据。固定的是图依赖的显存地址，每轮回放可以更新数据内容。
+
+1. 各 GPU Worker 内的模型执行器独立管理本卡固定缓冲区。
+2. 普通请求结束时，保留仍供后续回放使用的缓冲区，按[资源所有权规则](#resource-ownership)只解除本次请求的占用。
+3. 图有效期间，保持其依赖的显存地址稳定。覆盖同一区域前，确认此前的相关 GPU 访问已结束。
+4. 并发回放若存在读写冲突，按[工作区复用规则](#model-workspace)使用互不重叠的存储区域。
+5. 需要重新分配时，先停止提交依赖旧地址的新回放，确认相关在途访问结束，使依赖旧地址的图失效，再重新分配缓冲区并捕获新图。
+6. 销毁图或卸载模型时，只有确认缓冲区已无其他使用者且相关在途访问全部结束，执行器才能释放该缓冲区。
+
+捕获策略、批次规格和回放优化留到第 11 大项讨论。
 
 <a id="request-lifecycle-design"></a>
 
 ### 请求生命周期管理的具体设计
 
-以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项已确认。第 3 项已确认取消目标、故障影响范围及事件传递与中止协调的职责。第 4 项已确认请求结束和资源回收的原则。第 5 项已确认模型特有资源的分配、回收规则、[缓存管理职责](#model-cache-roles)和[缓存保存方式](#model-cache-storage)，下一步讨论[第 5.3.3 项缓存保存时机](#model-cache-timing)。
+以下五项由 [TP-04S](../../project/TODO.md#tp-04s) 统一跟踪。第 1 项和第 2 项已确认。第 3 项已确认取消目标、故障影响范围及事件传递与中止协调的职责。第 4 项已确认请求结束和资源回收的原则。第 5 项已确认模型特有资源的分配、回收规则、[六项缓存设计](#model-state-caching)、[模型计算工作区的并发复用](#model-workspace)和[CUDA Graph 固定缓冲区的生命周期](#graph-buffers)。
 
 1. **请求标识和状态定义。** 已确认 [1.1 请求 ID](#request-id) 和 [1.2 请求状态定义](#request-state)。
 2. **请求状态转换规则。** 已确认 [2.1 公共请求状态修改权限](#request-state-authority)、[2.2 请求主状态转换](#request-state-transitions)和 [2.3 执行阶段转换](#execution-phase-transitions)。[2.4 结束原因](#finish-reason)按[统一优先级](#finish-reason-priority)选定，在进入 `FINISHING` 时写入，[一经确定不可修改](#finish-reason-update)。[2.5 资源回收状态转换](#resource-state-transitions)已确认正常路径、[异常转换规则](#resource-state-unknown)和[抢占后重新分配与资源代次](#resource-generation)。[2.6.1 主状态与执行阶段](#phase-validity)、[2.6.2 主状态与结束原因](#finish-reason-consistency)、[2.6.3 主状态与资源回收状态](#state-resource-consistency)和 [2.6.4 执行阶段与资源回收状态](#phase-resource-consistency)均已确认。
 3. **取消、超时和异常处理。** 已确认[断连与主动取消的目标定位](#cancel-interface)、[故障影响范围最小化原则](#lifecycle-stop-scope)和[事件传递与中止协调的分工](#stop-coordination)。[接口兼容与反馈](#cancel-interface-details)留待集中确认。同一次裁决中的结束原因选择见[图 9](#fig-finish-reason)。
 4. **请求结束和资源回收。** 已确认[请求进入 `FINISHED` 的条件](#resource-finish-gate)、[收尾期间继续处理独立任务](#nonblocking-cleanup)、[七条资源所有权原则](#resource-ownership)、[归还确认与重复回收防护](#release-idempotency)以及[请求对象销毁与回收记录保留](#request-retention)。
-5. **模型特有资源的管理。** 已确认[5.1 分配职责和失败回滚](#model-resource-allocation)、[5.2.1 回收通知机制](#model-release-notification)、[5.2.2 回收结果反馈](#model-release-feedback)和[5.2.3 缓存资源的使用权与引用](#prefix-cache-ownership)。[5.3 模型特有资源的缓存](#model-state-caching)已确认[5.3.1 缓存管理职责](#model-cache-roles)和[5.3.2 缓存保存方式](#model-cache-storage)，其余四项待讨论。后续还有 5.4 工作区并发复用和 5.5 CUDA Graph 固定缓冲区的生命周期。[是否建立全项目统一的显存管理器](#unified-gpu-memory-manager)单独讨论。
+5. **模型特有资源的管理。** 已确认[5.1 分配职责和失败回滚](#model-resource-allocation)、[5.2.1 回收通知机制](#model-release-notification)、[5.2.2 回收结果反馈](#model-release-feedback)和[5.2.3 缓存资源的使用权与引用](#prefix-cache-ownership)。[5.3 模型特有资源的缓存](#model-state-caching)已确认[5.3.1 缓存管理职责](#model-cache-roles)、[5.3.2 缓存保存方式](#model-cache-storage)、[5.3.3 缓存保存时机](#model-cache-timing)、[5.3.4 缓存一致性](#model-cache-consistency)、[5.3.5 缓存恢复机制](#model-cache-restore)和[5.3.6 缓存淘汰机制](#model-cache-eviction)。[5.4 模型计算工作区的并发复用](#model-workspace)和 [5.5 CUDA Graph 固定缓冲区的生命周期](#graph-buffers)已确认。[是否建立全项目统一的显存管理器](#unified-gpu-memory-manager)单独讨论。
 
 ### 请求、模型和工作进程的生命周期
 
@@ -1727,6 +1801,85 @@ flowchart TD
     style Pages fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Conv fill:#fff1d6,stroke:#a96818,color:#603b09
     style State fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+<a id="fig-snapshot-interval"></a>
+
+**图 35　相同 Token 间隔在不同 KV 页长下对应的页数**
+
+[第 5.3.3 项](#model-cache-timing)推荐新部署显式配置 2048 个 Token。若沿用默认的 16 页，页长为 128 时对应 2048 个 Token，页长为 16 时对应 256 个 Token。
+
+```mermaid
+flowchart TD
+    N["显式设置间隔为 2048 个 Token"] --> A["每页 128 个 Token"]
+    N --> B["每页 16 个 Token"]
+    A --> C["2048 ÷ 128 = 16 页"]
+    B --> D["2048 ÷ 16 = 128 页"]
+    C --> E["覆盖相同长度的前缀<br/>各线性层保存同一位置的状态"]
+    D --> E
+    style E fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+<a id="fig-snapshot-timing"></a>
+
+**图 36　从 Prefill 到 Decode 按累计已计算的 Token 数保存快照**
+
+按[四项保存规则](#model-cache-timing-rules)，假设请求从头计算，间隔为 2048 个 Token，各保存位置的状态均完整。图中数字表示已完成 KV 计算的前缀长度。
+
+```mermaid
+flowchart TD
+    Start["Prefill 开始"] --> First["累计 2048<br/>保存第一份快照"]
+    First --> Second["累计 4096<br/>保存第二份快照"]
+    Second -->|再计算 512 个 Token| Prompt["累计 4608，Prefill 结束<br/>不额外保存"]
+    Prompt -->|Decode 再计算 1536 个 Token| Third["累计 6144<br/>保存第三份快照"]
+    style First fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Second fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Prompt fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Third fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+<a id="fig-model-workspace"></a>
+
+**图 37　同一张 GPU 上的批内共享、并发隔离和串行复用**
+
+按[第 5.4 项](#model-workspace)，请求 A、B 合成一个批次，任务 C 与该批次并发执行。两项计算都要写入临时数据，执行器为它们分配互不重叠的区域。图中的两个区域仅为示例。
+
+```mermaid
+flowchart TD
+    Executor["本卡模型执行器"] --> Batch["请求 A、B 合批计算"]
+    Executor --> Other["并发任务 C"]
+    Batch --> AB["本批次共用区域 0"]
+    Other --> C["使用独立区域 1"]
+    AB --> Done["确认该批次对区域 0 的 GPU 访问已结束"]
+    Done --> D["后续任务 D 可复用区域 0"]
+    style AB fill:#e5efff,stroke:#4172ae,color:#173a65
+    style C fill:#fff1d6,stroke:#a96818,color:#603b09
+    style D fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+如果 D 与 C 没有其他依赖，即使 C 仍在访问区域 1，D 也可以开始使用区域 0。
+
+<a id="fig-graph-buffers"></a>
+
+**图 38　CUDA Graph 固定缓冲区的保留、重新分配与释放**
+
+按[第 5.5 项](#graph-buffers)，请求 A 结束后，若请求 B 可复用同一张图，执行器在 A 对缓冲区的访问结束后写入 B 的数据，继续使用原地址回放。销毁一张图时，其他图仍在使用的缓冲区必须保留。
+
+```mermaid
+flowchart TD
+    Allocate["本卡执行器分配固定缓冲区<br/>捕获使用这些地址的图"] --> Replay["使用固定地址回放"]
+    Replay -->|普通请求结束| Keep["保留图和缓冲区"]
+    Keep -->|此前访问结束，更新输入| Replay
+    Replay -->|需要换址、销毁图或卸载模型| Stop["停止提交相关图的新回放"]
+    Stop --> Drain["确认相关图的在途回放结束<br/>使这些图失效"]
+    Drain -->|需要重新分配| Allocate
+    Drain --> Check["检查旧缓冲区的使用者和在途访问"]
+    Check -->|仍有使用者或在途访问| Hold["保留旧缓冲区"]
+    Hold -->|占用情况变化| Check
+    Check -->|无使用者且访问已结束| Free["释放旧缓冲区"]
+    style Keep fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Hold fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Free fill:#e5efff,stroke:#4172ae,color:#173a65
 ```
 
 ## Qwen3.5 验收与扩展

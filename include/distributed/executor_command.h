@@ -1,6 +1,8 @@
 #pragma once
 #include "distributed/model_executor.h"
 
+#include <stdexcept>
+
 namespace weaveinfer::distributed {
 
 /** 当前 TP1 控制协议的请求数上限。本卡共 16 页，每个可执行请求至少占一页。 */
@@ -26,6 +28,16 @@ struct ExecutorCommand {
     bool trace{};                       ///< 只有显式诊断才回传 FP32 分数。
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。
+};
+
+/**
+ * 协调进程提交前发现的单请求计划错误。持有值拷贝，脱离原批次后仍能定位故障代次。
+ * 仅当整个批次尚未发送且身份唯一时使用。不能据此重试已提交的工作。
+ */
+struct RequestPlanError final : std::invalid_argument {
+    const RequestKey key;  ///< 本次计划中的 UUID 和资源代次，收尾时须与活动请求匹配。
+    explicit RequestPlanError(RequestKey request)
+        : std::invalid_argument("invalid request computation range or phase"), key(request) {}
 };
 
 /** 已确认的单卡结果或适配层汇总结果。公共帧核对请求键与步号，旧帧核对会话、指令序号和各卡分片。 */

@@ -249,18 +249,26 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 }
 
 /**
- * 核对一个执行批次的成员，禁止重复 UUID。多项应答仅回传采样 ID，避免整行词表超过帧上限。
- * @param plans 按本轮执行顺序排列的计算指令。校验失败在提交设备操作前抛出异常。
+ * 先检查整批身份、指令及诊断模式，再定位请求自身的非法计算参数。
+ * 身份有歧义时拒绝整批，不能因首项参数错误而误报可隔离的单请求故障。
+ * @param plans 按本轮执行顺序排列的计算指令。多项应答仅回传采样 ID，避免整行词表超过帧上限。
  */
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->key.uuid == RequestId{} || !it->key.generation ||
-            it->phase > Phase::Decode || !it->count || uint64_t(it->start) + it->count > 2048 ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
             throw std::invalid_argument("invalid or duplicate batch item");
     }
+    const ExecutorCommand *invalid = nullptr;
+    for (const auto &item : plans) {
+        if (item.phase > Phase::Decode || !item.count || uint64_t(item.start) + item.count > 2048) {
+            if (invalid) throw std::invalid_argument("multiple invalid request plans");
+            invalid = &item;
+        }
+    }
+    if (invalid) throw RequestPlanError(invalid->key);
 }
 
 /** 按批内顺序编码，单项时与原有 ExecuteBatch 完全相同。 */

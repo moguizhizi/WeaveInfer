@@ -23,15 +23,15 @@ public:
     };
 
     /** 按参与卡数建立空记录，UUID 属于整个请求，代次属于一次分配。 */
-    RequestLifecycle(RequestId id, size_t ranks) : key{id, 1}, resources(ranks, Resource::Unallocated) {
+    RequestLifecycle(RequestId id, size_t ranks) : key{id, 1}, resources(ranks) {
         if (!ranks || id == RequestId{}) throw std::invalid_argument("missing participant or UUID");
     }
 
-    const RequestKey &Key() const { return key; }
+    RequestKey Key() const { return key; }
     State Status() const { return state; }
     FinishReason Reason() const { return reason; }
     std::optional<Phase> CurrentPhase() const { return phase; }
-    Resource ResourceAt(size_t rank) const { return resources.at(rank); }
+    Resource ResourceAt(size_t rank) const { return resources.at(rank).status; }
     /** 返回当前代次的只读进度副本，不查询设备。 */
     Progress Counts() const { return progress; }
 
@@ -47,18 +47,37 @@ public:
         state = State::Running;
     }
 
-    /** 只记录对应 Worker 的分配应答，不等待其他卡。 */
-    void Allocated(const RequestKey &ack, size_t rank) {
+    /**
+     * 将一次可能分配资源的提交登记到本卡。收尾须等到确认结果，禁止把尚未应答当作未占用。
+     * @param command 即将提交的初始化或合并首批指令所属请求身份。
+     * @param rank 参与本次分配的 Worker 编号，不等待其他卡。
+     */
+    void AllocationSubmitted(const RequestKey &command, size_t rank) {
         Require(State::Running);
-        auto &entry = Match(ack, rank);
-        if (entry != Resource::Unallocated) throw std::logic_error("duplicate allocation");
-        entry = Resource::InUse;
+        auto &entry = Match(command, rank);
+        if (entry.status != Resource::Unallocated || entry.pending)
+            throw std::logic_error("duplicate allocation submission");
+        entry.pending = true;
+    }
+
+    /** 已发出的分配在取消后才成功时，仍要登记占用并完成归还，不能恢复执行。 */
+    void Allocated(const RequestKey &ack, size_t rank) {
+        auto &entry = Pending(ack, rank);
+        entry.pending = false;
+        entry.status = Resource::InUse;
+    }
+
+    /** 只接受本次分配明确未占用资源的应答。超时、断连及部分分配必须走隔离路径。 */
+    void AllocationRejected(const RequestKey &ack, size_t rank) {
+        Pending(ack, rank).pending = false;
+        CompleteIfReleased();
     }
 
     /** 继续当前阶段或进入 Decode。暂缓的请求不调用本方法，保留原阶段。 */
     void Execute(size_t rank, Phase next) {
         Require(State::Running);
-        if (resources.at(rank) != Resource::InUse || (phase == Phase::Decode && next == Phase::Prefill))
+        if (ResourceAt(rank) != Resource::InUse || (next != Phase::Prefill && next != Phase::Decode) ||
+            (phase == Phase::Decode && next == Phase::Prefill))
             throw std::logic_error("execution not ready");
         phase = next;
     }
@@ -154,8 +173,7 @@ public:
         phase.reset();
         current.reset();
         ahead.reset();
-        for (auto &entry : resources)
-            if (entry == Resource::InUse) entry = Resource::Draining;
+        // 已停止安排新计算，仍须由各卡确认是否有在途访问。
         CompleteIfReleased();
         return true;
     }
@@ -166,33 +184,59 @@ public:
         FinishIfNeeded({why});
     }
 
-    /** 访问已停止且资源仍由请求持有，暂不恢复预算。 */
+    /** 本卡确认已停止新提交且仍有在途访问。核实未知状态时也要求相同证据。 */
+    void Draining(const RequestKey &ack, size_t rank) {
+        Require(State::Finishing);
+        auto &entry = Match(ack, rank).status;
+        if (entry == Resource::Draining) return;
+        if (entry != Resource::InUse && entry != Resource::Unknown)
+            throw std::logic_error("unexpected draining confirmation");
+        entry = Resource::Draining;
+    }
+
+    /** 本卡已确认停止访问。无在途访问时可直接从使用中转入，尚不能恢复预算。 */
     void Quiescent(const RequestKey &ack, size_t rank) {
         Require(State::Finishing);
-        auto &entry = Match(ack, rank);
-        if (entry != Resource::Draining && entry != Resource::Unknown)
+        auto &entry = Match(ack, rank).status;
+        if (entry == Resource::Quiescent) return;
+        if (entry != Resource::InUse && entry != Resource::Draining && entry != Resource::Unknown)
             throw std::logic_error("unexpected device completion");
         entry = Resource::Quiescent;
     }
 
-    /** 同一回执可重复消费，只有所有参与卡都不再持有该代次时才能终结。 */
-    void Released(const RequestKey &ack, size_t rank) {
-        auto &entry = Match(ack, rank);
-        if (entry == Resource::Released) return;
-        Require(State::Finishing);
-        if (entry != Resource::Quiescent) throw std::logic_error("unconfirmed device completion");
-        entry = Resource::Released;
-        CompleteIfReleased();
+    /**
+     * 正常归还只能紧接停止访问的确认。相同回执可重复消费。
+     * @param ack 本次归还的请求 UUID 和资源代次。
+     * @param rank 实际解除占用的 Worker 编号。
+     * @return 仅首次确认归还时返回 true，供调用方防止重复恢复预算。
+     */
+    bool Released(const RequestKey &ack, size_t rank) {
+        return ConfirmRelease(ack, rank, Resource::Quiescent);
     }
 
-    /** 在途指令结果不明，保留隔离状态直至可信的回收证据到达。 */
-    void Lost(size_t rank) {
-        auto &entry = resources.at(rank);
-        if (state != State::Finished && entry != Resource::Released) entry = Resource::Unknown;
+    /** 仅在核实本代资源已经归还后使用。通信恢复或超时本身不构成证据。 */
+    bool VerifiedReleased(const RequestKey &ack, size_t rank) {
+        return ConfirmRelease(ack, rank, Resource::Unknown);
+    }
+
+    /** 仅隔离已提交分配或仍有占用的本代资源。故障不撤销已核实的归还。 */
+    void Lost(const RequestKey &command, size_t rank) {
+        auto &entry = Match(command, rank);
+        if (entry.status == Resource::Released || (entry.status == Resource::Unallocated && !entry.pending))
+            return;
+
+        entry.pending = false;
+        entry.status = Resource::Unknown;
         Finish(FinishReason::ERROR);
     }
 
 private:
+    /** 协调器按当前代次跟踪本卡的分配应答和回收进度，不持有 Worker 的物理资源。 */
+    struct WorkerResource {
+        Resource status{Resource::Unallocated}; ///< 已确认的状态，故障后需核实才能离开 Unknown。
+        bool pending{}; ///< 发出初始化前置位，收到分配结果或隔离时清除。期间禁止结束请求。
+    };
+
     /** 优先级与协议枚举值独立，只有同一次裁决的事件才比较大小。 */
     static int Priority(FinishReason event) {
         switch (event) {
@@ -221,7 +265,7 @@ private:
     State state{State::Created};           ///< 调度归属与收尾进度。
     std::optional<Phase> phase;           ///< 空表示当前无计算阶段。
     FinishReason reason{FinishReason::NONE}; ///< 在首次进入收尾时确定。
-    std::vector<Resource> resources;      ///< 按副本内的 Worker 编号索引。
+    std::vector<WorkerResource> resources;      ///< 按副本内的 Worker 编号索引。
 
     void Require(State expected) const {
         if (state != expected) throw std::logic_error("invalid lifecycle transition");
@@ -241,13 +285,34 @@ private:
         if (!(ack == key)) throw std::invalid_argument("stale request acknowledgement");
     }
 
-    Resource &Match(const RequestKey &ack, size_t rank) {
+    WorkerResource &Match(const RequestKey &ack, size_t rank) {
         CheckKey(ack);
         return resources.at(rank);
     }
+
+    /** 拒绝未发出的分配应答和重复应答。已隔离的分配只能通过资源核实路径处理。 */
+    WorkerResource &Pending(const RequestKey &ack, size_t rank) {
+        auto &entry = Match(ack, rank);
+        if (!entry.pending) throw std::logic_error("unexpected allocation response");
+        return entry;
+    }
+
+    /** 区分正常归还和故障后的独立核实，二者共用同一个幂等写入点。 */
+    bool ConfirmRelease(const RequestKey &ack, size_t rank, Resource expected) {
+        auto &entry = Match(ack, rank).status;
+        if (entry == Resource::Released) return false;
+        Require(State::Finishing);
+        if (entry != expected) throw std::logic_error("unconfirmed device completion");
+        entry = Resource::Released;
+        CompleteIfReleased();
+        return true;
+    }
+
+    /** 仅收尾中的请求可结束。尚未确认的分配、在途访问和未知状态都不能通过。 */
     void CompleteIfReleased() {
-        if (std::all_of(resources.begin(), resources.end(), [](Resource r) {
-                return r == Resource::Unallocated || r == Resource::Released;
+        if (state != State::Finishing) return;
+        if (std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return !entry.pending && (entry.status == Resource::Unallocated || entry.status == Resource::Released);
             })) state = State::Finished;
     }
 };

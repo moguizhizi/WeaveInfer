@@ -151,6 +151,11 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         last->Submitted(cmd);
         TraceCounts("submit", *last, cmd);
     }
+    // 分离初始化与旧协议合并首批都可能建立上下文。只有返回明确应答才能解除待确认标记。
+    if (cmd.op == ExecutorOp::BeginRequest || (batch && backend.fusedPrefill && !cmd.start)) {
+        for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationSubmitted(cmd.key, rank);
+    }
+
     uncertain = true;
     auto reply = backend.submit(cmd, input);
     if (!reply) {
@@ -184,9 +189,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     return true;
 }
 
-void ProcessGeneration::Isolate() {
+void ProcessGeneration::Isolate(const RequestKey &key) {
     uncertain = true;
-    for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(rank);
+    for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(key, rank);
 }
 
 std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() const {
@@ -304,11 +309,11 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
             if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
         }
     } catch (const GenerationCancelled &) {
-        if (uncertain) Isolate();
+        if (uncertain) Isolate(key);
         else request.Finish(FinishReason::CANCELLED);
         error = std::current_exception();
     } catch (...) {
-        if (uncertain) Isolate();
+        if (uncertain) Isolate(key);
         else request.Finish(FinishReason::ERROR);
         error = std::current_exception();
     }
@@ -325,7 +330,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
             }
         } catch (...) {
             cleanupError = std::current_exception();
-            Isolate();
+            Isolate(key);
             if (!error) throw;
         }
     }

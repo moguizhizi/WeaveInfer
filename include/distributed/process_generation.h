@@ -105,6 +105,6 @@ private:
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
-    void Isolate();
+    void Isolate(const RequestKey &key);
 };
 }

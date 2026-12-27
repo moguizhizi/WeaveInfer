@@ -4094,7 +4094,7 @@ Worker 跟踪输入、分数及其所有消费者的最后一次访问。前向�
 
 普通 TP 需要统一下一步的输入 Token。通过一致性验证时，各卡可分别采样。无法保证一致时，由 Rank 0 采样并广播。两种方式都允许下一轮直接使用设备端的结果。
 
-[C++ 公共采样模块](../../src/distributed/process_sampling.cpp)负责参数检查与 CPU 参考计算。Qwen3 普通 TP、MoE 和两条 PD 路径共用分数处理规则。普通 TP 的主机采样和稠密 PD 已接入[请求级抽样序列](IMPLEMENTATION_PLAN.md#sampling-request-stream)。各兼容入口保留原有随机流，相同种子在不同随机数引擎下可能产生不同样本。Qwen3.5 稠密 TP1 正常生成直接使用 Worker 的 GPU 贪心结果，只有显式启用本卡采样诊断时才用相同分数做 CPU 对照。见[实现与验收范围](IMPLEMENTATION_PLAN.md#sampling-cpu-reference)。
+[C++ 公共采样模块](../../src/distributed/process_sampling.cpp)负责参数检查与 CPU 参考计算。Qwen3 普通 TP、MoE 和两条 PD 路径共用分数处理规则。普通 TP 的主机采样和稠密 PD 已接入[请求级抽样序列](IMPLEMENTATION_PLAN.md#sampling-request-stream)。各兼容入口保留原有随机流，相同种子在不同随机数引擎下可能产生不同样本。Qwen3.5 稠密 TP1 由 [Worker 在 GPU 上完成贪心或随机采样](IMPLEMENTATION_PLAN.md#sampling-device-random)。正温度请求的抽样序列在 Worker 内按请求维护，设备根据本步随机数选择 Token。只有显式开启采样诊断才用相同分数和抽样值做 [CPU 对照](IMPLEMENTATION_PLAN.md#sampling-cpu-reference)。
 
 <a id="sampling-placement"></a>
 

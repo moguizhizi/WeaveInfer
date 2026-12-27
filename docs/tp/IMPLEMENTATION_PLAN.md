@@ -1096,7 +1096,7 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | --- | --- |
 | [单卡 Worker](../../src/distributed/executor_worker.cpp)，C++ | 加载时按最大并发数申请每槽 4 字节。多槽另预留并发数 × 词表大小 × 4 字节的 FP32 分数矩阵。前者由本卡显存管理器持有至卸载，后者由执行器按批次使用 |
 | [请求映射](../../src/distributed/executor_batch.h)，C++ | 每次新分配绑定空槽。生成步、UUID、代次、起点和上下文须与本地记录一致。已确认归还才解除占用。重新准入只继承已接受的步数，必须完成重算采样后才可读槽，Token ID 为零也有效 |
-| [采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 整批前向完成后，由单行贪心归约写回对应请求的槽。当前上限 250000 个词表项，所有整数 ID 都能用 FP32 精确表示。主机回执仍为无符号整数，非有限分数使该批失败 |
+| [采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 整批前向完成后，由单行贪心归约或[随机采样](#sampling-device-random)写回对应请求的槽。当前上限 250000 个词表项，所有整数 ID 都能用 FP32 精确表示。主机回执仍为无符号整数，非有限分数使该批失败 |
 | [稠密执行器](../../src/distributed/qwen35_executor.cpp)与[模型前向](../../src/models/qwen3_5.cpp)，C++ 和 CUDA C++ | C++ 按项区分主机 Prefill 输入和 Decode 只读设备视图。CUDA 嵌入算子直接读取该位置。低显存 CPU 嵌入模式在加载时拒绝。设备地址只在本卡进程内有效。旧模型入口保持各自的输入约定 |
 | [检查器](../../test/distributed/qwen35_index_check.cpp)和[证据核对](../../test/distributed/run_decode_mapping.py)，C++、Python、Bash | [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--decode-mapping-only`。合成模式校验记录判定，主机模式调用正式映射函数，设备模式复用正式进程组混排与独立执行对照。诊断记录读写槽号和前向实际读取位置的 ID，逐步对照独立采样、回执和缓存证据 |
 
@@ -1198,7 +1198,7 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [设备贪心](../../src/distributed/executor_sampling.cu)，CUDA C++ 和 [Worker 诊断](../../src/distributed/executor_worker.cpp)，C++ | GPU 继续写入本卡结果槽。仅设置 `WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR` 时，Worker 用已回读的有效分数进行 CPU 贪心复核。每次在同一目录保存设备样本、输入分数、槽号及参考 ID，后者按本卡上下文、代次和步号命名，含请求 UUID。结果不一致时保留证据并报错，禁止用参考结果继续生成 |
 | [主机检查](../../tools/src/tp_sampling_check.cpp)，C++ 和[设备证据检查](../../test/distributed/run_decode_mapping.py)，Python | 主机 24 项覆盖边界和拒绝。设备端沿用[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--decode-mapping-only`，对混排和独立执行的每个采样步核对相同输入下的 CPU 与 GPU ID、实际回执和下一步输入。单次采样实现的对照须完全一致，独立生成仍按项目三级规则验收 |
 
-合成记录、主机黄金用例和设备实测分别见 [TP-04Oa1](../../project/TODO.md#tp-04oa1)、[TP-04Oa2](../../project/TODO.md#tp-04oa2)、[TP-04Oa3](../../project/TODO.md#tp-04oa3)。普通单卡生成无需额外传回完整词表。随机 GPU 采样和普通 TP 跨卡一致性仍须独立验证。
+合成记录、主机黄金用例和设备实测分别见 [TP-04Oa1](../../project/TODO.md#tp-04oa1)、[TP-04Oa2](../../project/TODO.md#tp-04oa2)、[TP-04Oa3](../../project/TODO.md#tp-04oa3)。普通单卡生成无需额外传回完整词表。[单卡 GPU 随机采样](#sampling-device-random)和普通 TP 跨卡一致性分别验证。
 
 <a id="sampling-request-stream"></a>
 
@@ -1213,7 +1213,7 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [稠密 PD](../../tools/src/tp_generate.cpp)，C++ | 以交接上下文隔离各条随机流，在实际 Decode 返回后取数，结束时移除。原协议不传独立生成步号，按该上下文下一步取数。MoE 的 32 位兼容路径保持不变 |
 | [原生检查器](../../tools/src/tp_sampling_check.cpp)，C++ 和[逐项核对](../../test/distributed/run_process_sampling.py)，Python | 原无参数入口保留 24 个采样用例。按项运行时另有 10 个随机流用例，记录 53 位整数及步号。对照原 MT19937-64 顺序，覆盖种子边界、交错调用、分开取数、恢复及拒绝后继续取数 |
 
-[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-only`。合成检查仅核对样本报告，见 [TP-04Ob2a](../../project/TODO.md#tp-04ob2a)。主机模式直接使用已有产物，不加载模型，分别见 [TP-04Oa2](../../project/TODO.md#tp-04oa2) 和 [TP-04Ob2b](../../project/TODO.md#tp-04ob2b)。请求重入的随机流重建目前仅有主机用例，真实 GPU 随机采样、多卡及 MTP 尚待接入。
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-only`。合成检查仅核对样本报告，见 [TP-04Ob2a](../../project/TODO.md#tp-04ob2a)。主机模式直接使用已有产物，不加载模型，分别见 [TP-04Oa2](../../project/TODO.md#tp-04oa2) 和 [TP-04Ob2b](../../project/TODO.md#tp-04ob2b)。请求重入的随机流按已接受步数重建。单卡 Worker 接入见[第 6.23 节](#sampling-device-random)，多卡及 MTP 另行验收。
 
 <a id="sampling-begin-frame"></a>
 
@@ -1225,7 +1225,7 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | --- | --- |
 | [公共参数](../../include/distributed/sampling_parameters.h)、[生成计划](../../src/distributed/process_generation.cpp)和[逐轮准入](../../src/distributed/generation_round.cpp)，C++ | 单次请求和常驻批次使用相同的初始化计划。温度、Top-K、Top-P 和种子按值复制，停止条件和已接受进度继续由原字段表达 |
 | [内部协议](../../src/distributed/executor_protocol.h)，C++ | 默认值为温度零、Top-K 零、Top-P 一、种子零，沿用原帧。非默认配置在输入之后携带已接受步数、可选停止条件和固定采样段。遇到未识别或重复的段、截断、非法参数、非法顺序或尾部数据时拒绝消息。单项和批量计算指令都不允许重发采样参数 |
-| [本卡请求表](../../src/distributed/executor_batch.h)和 [Worker](../../src/distributed/executor_worker.cpp)，C++ | 绑定当前资源代次，归还后销毁。按本批请求查找各自的参数，用于[同输入诊断](#sampling-cpu-reference)。协议可表达正温度，当前单卡协调器和 Worker 仍明确拒绝正温度生成。模型专有代码无需解析此段 |
+| [本卡请求表](../../src/distributed/executor_batch.h)和 [Worker](../../src/distributed/executor_worker.cpp)，C++ | 绑定当前资源代次，归还后销毁。按本批请求查找各自的参数，用于[同输入诊断](#sampling-cpu-reference)。单卡 Worker 已按请求参数选择[贪心或随机采样](#sampling-device-random)。模型专有代码无需解析此段 |
 | [主机检查器](../../test/distributed/sampling_protocol.cpp)，C++ 和 [Python 对照](../../test/distributed/run_sampling_protocol.py) | C++ 调用正式初始化计划和编解码接口。Python 独立构造期望字节，逐项验证正常帧或拒绝原因。Bash 后台入口使用 `--sampling-protocol-only`，主机模式依赖已有的 `weaveinfer_sampling_protocol_check` 产物 |
 
 固定采样段以四字节 `SMP1` 开头，依次为 FP64 温度、uint32 Top-K、FP64 Top-P 和 uint32 种子，均为小端，共 28 字节。计算停止 ID 列表的可用长度时计入该段。新 Worker 支持旧初始化消息，使用扩展时须配套更新 Worker。没有更改兼容模型的专有消息、GPU 算子或默认入口。合成报告、主机协议和设备参数归属分别验收，见 [TP-04Q6a](../../project/TODO.md#tp-04q6a)、[TP-04Q6b](../../project/TODO.md#tp-04q6b) 和 [TP-04Q6c](../../project/TODO.md#tp-04q6c)。
@@ -1243,3 +1243,24 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [参数对照](../../test/distributed/sampling_evidence.py)、[混排](../../test/distributed/qwen35_batch.py) 和[重入](../../test/distributed/run_qwen35_index.py)，Python | 从预定的请求顺序和采样步推导期望值。先核对文件名集合与每份原始字节，完整保留逐行参数。重入时检查略大于 0.5 的 FP64 阈值没有被舍入，禁止为中间重算段多生成一条记录 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--decode-mapping-only` 和 `--index-only` 分别覆盖混排和抢占。合成检查见 [TP-04Q6d](../../project/TODO.md#tp-04q6d)，[TP-04Q6c](../../project/TODO.md#tp-04q6c) 须以已有构建和真实设备核对。两组用例均检查贪心采样，不能据此判断 GPU 随机采样的分布或性能。
+
+<a id="sampling-device-random"></a>
+
+### 6.23 稠密单卡逐请求 GPU 随机采样
+
+Qwen3.5 稠密 TP1、FP16、Eager 的显式进程入口支持零温度贪心和正温度随机采样。两类请求可以同批执行。默认温度仍为零，其他模型的执行入口和采样方式保持原样。
+
+| 模块与语言 | 职责与约束 |
+| --- | --- |
+| [聊天入口](../../tools/weaveinfer/qwen3_process_chat.py)、[模型适配](../../tools/weaveinfer/process_tp.py)和 [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 接收有限非负温度、Top-K、Top-P 和种子。拒绝布尔值冒充数值。单次和常驻请求均由 [C++ 协调器](../../src/distributed/process_generation.cpp)校验并下发固定参数 |
+| [Worker](../../src/distributed/executor_worker.cpp)和[请求表](../../src/distributed/executor_batch.h)，C++ | 正温度请求独占一条主机 MT19937-64 流。验证本批采样行和步号后取高 53 位，按步传给设备。中间 Prefill、暂缓以及执行前撤销的行不取数。重入按原种子和已接受输出数重建。执行后失效的结果沿用丢弃和归还规则 |
+| [公共采样器](../../src/distributed/executor_sampling.cu)，CUDA C++ | 有效输入为完整 FP32 分数行。零温度直接归约。正温度用 CUB 按分数降序、同分 ID 升序排列，正负零并列。先做 Top-K，再减去最大分数、按温度计算 FP64 权重，保留首次达到 Top-P 的前缀。按保留总权重抽样，写入原请求独占的设备槽。非有限分数导致本批失败 |
+| [模型预热](../../src/distributed/qwen35_executor.cpp)和[显存预算](../../src/distributed/worker_budget.h)，C++ | 模型报告有效词表长度，公共采样器查询本卡 CUB 临时区。加载时为任意温度请求预留一行排序空间，所有行依次复用。按两段分别对齐至 256 字节的 64 位键数组加临时区计费。排序后输入键空间改存 FP64 权重。另计每槽 4 字节结果和多槽分数矩阵，后者由模型执行器使用。预算不足不发布实例，卸载时归还托管分配 |
+
+正常采样只回读 ID，下一轮直接读取本卡设备槽。当前仍按行同步，未测量性能。显式诊断时另存每步分数、设备和 CPU 参考 ID、实际参数与槽位。随机请求另存 `draw_上下文_代次_步号.bin`，依次是 16 字节 UUID 和四个小端 uint64，分别表示代次、上下文、生成步和 53 位抽样整数。CPU 参考和设备使用同一行与同一随机数，出现差异时保留证据并报错。临界概率附近的 CPU 与 GPU 指数计算舍入差异仍须实测。
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash，按模式分别验收。
+
+- `--device-sampling-only --fixtures-only` 由 [Python 检查器](../../test/distributed/run_device_sampling.py)核对入口和合成记录。见 [TP-04O4a](../../project/TODO.md#tp-04o4a)。
+- `--peak-only --build <已有构建目录>` 由 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)覆盖额外预留、释放和越界。见 [TP-04O4b](../../project/TODO.md#tp-04o4b)。
+- `--device-sampling-only --build <已有构建目录> --model <本地模型目录> --architecture <编译架构>` 通过正式常驻入口先独立再混排，逐步核对随机数、原始分数和实际输出，并用项目三级规则比较两次自由生成。另按 [Python 预算检查](../../test/distributed/run_qwen35_memory.py)复算实际启动余额。见 [TP-04O4c](../../project/TODO.md#tp-04o4c)、[TP-04O4d](../../project/TODO.md#tp-04o4d) 和 [TP-04O4e](../../project/TODO.md#tp-04o4e)。

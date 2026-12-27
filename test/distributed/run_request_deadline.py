@@ -20,7 +20,7 @@ FAULTS = ("capability", "mismatch", "early", "missing", "conflict", "unallocated
 FIXTURES = tuple("mux_round_deadline_" + mode for mode in ("http", "legacy", "cancel", "partial",
                  *FAULTS, *("invalid_" + name for name in BAD_INPUTS)))
 HOST = ("deadline_wait", "deadline_running", "deadline_expired", "deadline_cancel", "deadline_index",
-        "deadline_wire", "deadline_trace", "deadline_cleanup")
+        "deadline_wire", "deadline_trace", "deadline_cleanup", "deadline_running_cancel", "deadline_trace_cancel")
 
 
 def http_case(directory, mode, session, row):

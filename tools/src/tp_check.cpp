@@ -666,10 +666,11 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
         return;
     }
 
-    const bool waiting = mode == "deadline_wait", trace = mode == "deadline_trace";
+    const bool interrupted = mode == "deadline_running_cancel" || mode == "deadline_trace_cancel";
+    const bool waiting = mode == "deadline_wait", trace = mode == "deadline_trace" || mode == "deadline_trace_cancel";
     const bool cancelled = mode == "deadline_cancel", cleanup = mode == "deadline_cleanup";
     const bool expired = mode == "deadline_expired" || cancelled;
-    Require(waiting || trace || expired || cleanup || mode == "deadline_running", "unknown deadline case");
+    Require(waiting || trace || expired || cleanup || interrupted || mode == "deadline_running", "unknown deadline case");
     SessionPair stream(SOCK_STREAM);
     ServiceIO io(stream.fds[0], -1);
     std::set<uint32_t> held;
@@ -691,8 +692,9 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
             Require(!expired && held.insert(id).second, "unexpected allocation");
             reply.usage.slots = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
-            Require(confirmed && held.count(id) && cmd.reason == (id == target ?
-                    FinishReason::TIMEOUT : FinishReason::LENGTH), "wrong or premature end");
+            const auto reason = interrupted ? FinishReason::CANCELLED : FinishReason::TIMEOUT;
+            Require(confirmed && held.count(id) && cmd.reason == (id == target ? reason : FinishReason::LENGTH),
+                    "wrong or premature end");
             if (cleanup) throw std::runtime_error("deadline release failed");
             held.erase(id);
         } else Require(cmd.op == ExecutorOp::UnloadModel && held.empty(), "unexpected command");
@@ -723,14 +725,15 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
                            RequestPriority{}, deadline);
     };
     const auto far = Clock::now() + 60s;
-    auto due = Clock::now() + (expired ? -1s : 200ms);
+    auto due = Clock::now() + (expired ? -1s : interrupted ? 30s : 200ms);
     enqueue(1, target == 1 ? due : far);
     if (!expired && !waiting && !cleanup) enqueue(2, target == 2 ? due : far);
 
     GenerationEvents events;
     events.wake = io.Signal();
     events.trace = [&](uint32_t) { return trace; };
-    events.cancelled = [&](uint32_t id) { return cancelled && id == target; };
+    bool receivedCancel = cancelled;
+    events.cancelled = [&](uint32_t id) { return receivedCancel && id == target; };
     events.token = [&](uint32_t id, uint32_t token, const auto &) {
         Require(confirmed && id != target && token == id + 1, "delivered obsolete token");
         tokens.push_back(id);
@@ -738,8 +741,8 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Require(!held.count(id) && result.admitted == !(id == target && (waiting || expired)), "wrong release");
         if (id == target) {
-            Require(Clock::now() >= due && result.tokenIds.empty() && result.finishReason ==
-                    (cancelled ? "cancelled" : "timeout") && !error.empty(), "wrong expiry");
+            Require((Clock::now() < due) == interrupted && result.tokenIds.empty() && result.finishReason ==
+                    (receivedCancel ? "cancelled" : "timeout") && !error.empty(), "wrong expiry");
             if (waiting) Require(!confirmed, "waiting item blocked on compute");
         } else Require(error.empty() && result.finishReason == "length" &&
                        result.tokenIds == std::vector<uint32_t>{id + 1}, "peer result lost");
@@ -760,6 +763,10 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
         }
         if (waits == (waiting ? 2 : 1)) {
             Require(deadline == due, "nearest deadline skipped");
+            if (interrupted) {
+                receivedCancel = true;
+                return false;
+            }
             auto unrelated = std::async(std::launch::async, [&] {
                 for (int i = 0; i < 3; ++i) {
                     std::this_thread::sleep_for(3ms);
@@ -771,6 +778,8 @@ void CheckDeadline(const std::string &mode, json11::Json::object &report) {
             return false;
         }
         Require(deadline == (cleanup ? Clock::time_point::max() : far), "stale deadline");
+        if (interrupted)
+            Require(held.count(target) && delivered.empty() && tokens.empty(), "cancel treated as acknowledgement");
         response.set_value(std::move(replies));
         submission->Publish();
         confirmed = io.WaitWorker(receipt, Clock::now());

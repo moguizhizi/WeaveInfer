@@ -1138,3 +1138,18 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 1. [C++ 通信线程](../../src/distributed/executor_window.h)发送多请求续算后，在原时限内等首字节至多 1 秒，到达后暂缓读取至多 20 毫秒。等待只在显式压力诊断中生效。
 2. Worker 已提前收到多请求续算时，将本测试连接的发送缓冲请求值设为 4096 字节，逐字节发送同一帧。系统返回 `EAGAIN` 或 `EWOULDBLOCK` 时才记录 `saturated N`，余下字节沿用正式排空路径。没有添加填充数据或更改消息格式。
 3. Python 对照同一连接中的 `queued N+1`、`saturated N`、`pending N`、`completed N+1` 和 `drain N`。没有实际受阻证据时，压力用例失败。关联的主机小帧检查见 [TP-04O2a4](../../project/TODO.md#tp-04o2a4)，记录判定见 [TP-04O2a5](../../project/TODO.md#tp-04o2a5)。压力注入改变连接时序，仅用于功能验证。
+
+<a id="ahead-stop"></a>
+
+### 6.16 提前提交后单个请求命中 EOS
+
+以 Qwen3.5 稠密单卡常驻会话为例。A 的最后一段 Prefill 和 B、C 的本轮计算均已提交。下一轮已给三者各安排一个 Decode 位置。A 的首个采样结果命中 EOS 后，Worker 跳过 A 的第二步，B、C 继续读取各自的设备结果。排队时为三行核算预算，真实续算只执行两行。
+
+| 模块 | 实现与职责 |
+| --- | --- |
+| [C++ 协调器](../../src/distributed/generation_round.cpp) | 进度诊断下，逐行核对 Worker 回执和停止原因后记录 `skip`。已执行但在交付前失效的结果记录 `discard`。两者都不输出新 Token，资源归还仍需独立确认 |
+| [Python 常驻会话对照](../../test/distributed/run_generation_rounds.py) | 用 A 的相同输入单独生成一个 Token，作为 A 的唯一 EOS。正式独立与并发请求均为 A 保留六步上限，B、C 各生成十二步。A 的 35 个输入 Token 跨越多个 Prefill 分块，以便同伴加入 |
+| [Python 记录判定](../../test/distributed/run_generation_stops.py) | 按请求编号、UUID、代次和步号关联控制端提交、Worker 跳过掩码及逐步回执。核对三行设备槽独立、两行继续 Decode、A 没有第二次采样。未观察到三请求共同续算时，本项失败 |
+| [Python 生成比对](../../test/distributed/generation_alignment.py) | 仅在首步停止专项中要求单个明确的 EOS、输出长度为一、停止原因为 EOS、无额外采样行。沿用完整词表证据和逐请求三级接受规则。其他对照继续要求固定长度和禁用 EOS |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--ahead-stop-only`。合成模式只验证判定逻辑。设备模式沿用已有常驻程序与 CUDA C++ 前向、采样及资源回收，保留原始证据。设备验收见 [TP-04O3c](../../project/TODO.md#tp-04o3c)，记录检查与生成比对分别见 [TP-04O3d](../../project/TODO.md#tp-04o3d)、[TP-04O3e](../../project/TODO.md#tp-04o3e)。迟到结果、在途取消及多卡通信另行验收。

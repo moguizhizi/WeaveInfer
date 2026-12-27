@@ -602,6 +602,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O3](#tp-04o3) | [12.4 失效任务及结果处理，排队任务撤销](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 稠密单卡已接初始撤销、增量通知和本卡停止判断，多卡待接入 | 待验证 | 未验收 | 核对结束或取消后，可安全撤销的续算被移除或跳过，同批有效请求的输入映射正确 |
 | [TP-04O3a](#tp-04o3a) | [12.4 在途任务安全收尾](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-sampling-invalidated) | 已确认按计算和通信依赖处理，待实现 | 待验证 | 未验收 | 在健康 TP 组的共享批次中取消 A，核对各卡保持必要的通信顺序，B 可继续执行，无需等待 A 的资源归还确认 |
 | [TP-04O3b](#tp-04o3b) | [12.4 失效生成结果过滤](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 单卡已接迟到回执过滤，多卡待接入 | 待验证 | 未验收 | 核对失效 Token 不输出、不推进生成、不供续算，已确定的结束原因保持不变，仍处理资源确认和故障报告 |
+| [TP-04O3c](#tp-04o3c) | 稠密单卡提前续算中的单行 EOS | 已接[常驻设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-stop) | 待编译及 GPU 验证 | 未验收 | 复核 A 首步停止后不再执行，B、C 同轮继续，逐请求核对全部输出 |
+| [TP-04O3d](#tp-04o3d) | 单行 EOS、同伴及设备槽的证据判定 | Python 合成记录 | 30/30 通过 | 验收成功 | 仅验证回执、进度、掩码、预算、槽位及校准记录的检查逻辑 |
+| [TP-04O3e](#tp-04o3e) | 首步 EOS 专项与定长生成比对兼容性 | Python 比对回归 | 18/18 通过 | 验收成功 | 检查首步停止专项和原定长比对的证据要求与三级接受规则 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，已接单卡执行指令，存量链路待迁移 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -2949,6 +2952,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o3b"></a>
 
 **TP-04O3b｜失效生成结果过滤**　延迟第 11 轮结果的回传，在 A 已进入收尾后交付。按请求 UUID 和生成步核对客户端输出、生成进度和下一轮输入，确保 A 的失效 Token 不被采用，B 的有效结果不丢失。核对 A 的[结束原因](#tp-04aa1)保持不变，迟到的故障报告和对应资源代次的归还确认仍按原规则处理。
+
+<a id="tp-04o3c"></a>
+
+**TP-04O3c｜稠密单卡提前续算中的单行 EOS**　按[第 6.16 节](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-stop)检查真实的三请求提前批次。须观察到原行号对应的跳过位、按代次核实的进度、其余两行的设备结果来源和完整输出。未出现提前批次、只观察到迟到结果被丢弃或仅有单请求停止均不能通过。
+
+<a id="tp-04o3d"></a>
+
+**TP-04O3d｜单行 EOS、同伴及设备槽的证据判定**　2026-12-27 [Python 合成检查](../test/distributed/run_generation_stops.py)后台 `20261227T170135Z_generation_stops_83ef67ac` 退出码 0。覆盖首行、中间行和末行跳过，错代、错步、迟到、额外采样、同伴错槽、校准不一致与证据缺失。未执行真实生成。
+
+<a id="tp-04o3e"></a>
+
+**TP-04O3e｜首步 EOS 专项与定长生成比对兼容性**　2026-12-27 [Python 回归](../test/distributed/test_generation_alignment.py)后台 `20261227T170051Z_alignment_9b38ae01` 退出码 0。原有 14 项和新增 4 项均通过，首步停止必须显式选择，拒绝没有余量、未命中 EOS 或多出采样的报告。
 
 <a id="tp-04p"></a>
 

@@ -4,6 +4,9 @@
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
 #include <iostream>
+#include <random>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 namespace {
 using namespace weaveinfer::distributed;
@@ -223,8 +226,155 @@ void CheckQwen3(const std::string &name) {
     throw std::runtime_error("invalid Qwen3 execution result accepted");
 }
 
+/** 通过公共编解码器核对分块计划，仅最后一个 Prefill 分块和 Decode 交付设备采样结果。 */
+void CheckGenerationChunks() {
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &prompt, const GenerationOptions &options, uint32_t vocab) {
+        Require(prompt.size() == 3 && options.maxNewTokens == 2 && vocab == 4);
+    };
+    std::vector<ExecutorOp> calls;
+    std::vector<uint32_t> starts;
+    backend.submit = [&](const ExecutorCommand &command, const GenerationInput &input) {
+        const auto cmd = DecodeCommand(EncodeCommand(command));
+        calls.push_back(cmd.op);
+        Require(!input.previous);
+        ExecutorReply reply{4};
+        if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(cmd.capacity == 4 && cmd.prompt == std::vector<uint32_t>({3, 1, 2}));
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            starts.push_back(cmd.start);
+            Require(cmd.count == (cmd.start == 0 ? 2u : 1u) && cmd.step == starts.size() - 1);
+            Require(cmd.phase == (cmd.start < 3 ? Phase::Prefill : Phase::Decode));
+            reply.computed = cmd.start + cmd.count;
+            reply.token = uint32_t(cmd.step);
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Require(cmd.reason == FinishReason::LENGTH);
+        }
+        return DecodeReply(cmd, EncodeReply(cmd, reply));
+    };
+
+    ProcessGeneration session(std::move(backend), "fixture", "test", 2);
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    const auto output = session.Generate({3, 1, 2}, options, "", false, {}, {});
+    session.Unload();
+    Require(output.tokenIds == std::vector<uint32_t>({1, 2}) && output.finishReason == "length");
+    Require(starts == std::vector<uint32_t>({0, 2, 3}));
+    Require(calls == std::vector<ExecutorOp>({ExecutorOp::LoadModel, ExecutorOp::BeginRequest,
+        ExecutorOp::ExecuteBatch, ExecutorOp::ExecuteBatch, ExecutorOp::ExecuteBatch,
+        ExecutorOp::EndRequest, ExecutorOp::UnloadModel}));
+}
+
+/**
+ * 用两个协议对端驱动正式进程组和 Qwen3 协调入口。仅检查主机端计划、结果和资源归属。
+ * @param name 固定的注入场景，与两个对端使用相同名称。
+ * @param worker 测试目录中可执行的协议夹具，传递固定 FP32 分片，不加载 CUDA。
+ */
+void CheckGeneration(const std::string &name, const std::string &worker) {
+    ProcessGroup group;
+    ProcessGroupOptions config;
+    config.workerPath = worker;
+    config.devices = {0, 1};
+    config.prefixCache = name == "generation_reload";
+    group.Start(config);
+    Qwen3GenerationAdapter adapter(group, 4096);
+    ProcessGeneration session(adapter.Bind(), "fixture", "qwen3");
+
+    GenerationOptions options;
+    options.maxNewTokens = 3;
+    if (name == "generation_seeded") {
+        options.seed = 42;
+        options.temperature = 1;
+        options.topK = 3;
+        options.topP = 0.8;
+    }
+    if (name == "generation_eos") options.eosTokenIds = {1};
+
+    const std::vector<uint32_t> prompt{3, 1};
+    std::vector<uint32_t> observed;
+    std::mt19937_64 random(options.seed);
+    auto observe = [&](uint32_t token, const std::vector<float> &scores) {
+        const float previous = observed.empty() ? 0.0f : float(observed.back());
+        Require(scores == std::vector<float>({previous, 2, 2, 1}));
+        const double uniform = double(random() >> 11) * (1.0 / 9007199254740992.0);
+        Require(token == SampleQwen3(scores, options, uniform));
+        observed.push_back(token);
+        if (name == "generation_observer") throw std::runtime_error("observer stopped");
+    };
+
+    if (name == "generation_borrowed") {
+        group.BeginQwen3Request(prompt, 4);
+        try {
+            GenerateQwen3(group, prompt, options, observe);
+            throw std::runtime_error("foreign context accepted");
+        } catch (const std::runtime_error &error) {
+            Require(std::string(error.what()).find("requires no active request") != std::string::npos);
+        }
+        Require(group.Qwen3Requests().at(0).active && observed.empty());
+        group.EndQwen3Request();
+        Require(GenerateQwen3(group, prompt, options, observe).tokenIds == std::vector<uint32_t>({1, 1, 1}));
+    } else if (name == "generation_cancel" || name == "generation_reload") {
+        const bool reload = name == "generation_reload";
+        const int fd = reload ? eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK) : -1;
+        Require(!reload || fd >= 0);
+        size_t probes = 0;
+        auto cancel = [&] { return reload ? ++probes > 1 : !observed.empty(); };
+        try {
+            session.Generate(prompt, options, "", false, observe, cancel, fd);
+            throw std::runtime_error("cancellation ignored");
+        } catch (const GenerationCancelled &) {}
+        if (reload) close(fd);
+        Require(observed.size() == (reload ? 0u : 1u));
+        session.RequireIdle();
+        Require(session.Generate(prompt, options, "", false, {}, {}).tokenIds == std::vector<uint32_t>({1, 1, 1}));
+    } else if (name == "generation_stale" || name == "generation_cleanup" || name == "generation_observer") {
+        const bool stale = name == "generation_stale";
+        const bool cleanup = name == "generation_cleanup";
+        const char *reason = stale ? "session/sequence mismatch" :
+                             cleanup ? "invalid/inconsistent Qwen3 request state" : "observer stopped";
+        try {
+            session.Generate(prompt, options, "", false, observe, {});
+            throw std::runtime_error("injected failure ignored");
+        } catch (const std::runtime_error &error) {
+            Require(std::string(error.what()).find(reason) != std::string::npos);
+        }
+        Require(observed.size() == (cleanup ? 3u : 1u));
+        if (stale || cleanup) {
+            Require(group.State() == ProcessGroupState::Failed);
+            Reject([&] { session.RequireIdle(); });
+            Reject([&] { session.Generate(prompt, options, "", false, {}, {}); });
+            group.Stop();
+            Require(group.Workers().empty());
+            return;
+        }
+        session.RequireIdle();
+        Require(session.Generate(prompt, options, "", false, {}, {}).tokenIds == std::vector<uint32_t>({1, 1, 1}));
+    } else {
+        const auto output = session.Generate(prompt, options, "", false, observe, {});
+        Require(output.tokenIds == observed);
+        if (name == "generation_eos") {
+            Require(output.finishReason == "eos" && observed == std::vector<uint32_t>({1}));
+        } else {
+            Require(name == "generation_seeded" && output.finishReason == "length" && observed.size() == 3);
+            Require(session.Generate(prompt, options, "", false, {}, {}).tokenIds == observed);
+        }
+    }
+
+    session.RequireIdle();
+    const auto &states = adapter.States();
+    Require(states.size() == 2 && !states[0].active && !states[1].active);
+    session.Clear();
+    session.Unload();
+    group.Stop();
+    Require(group.LastError().empty() && group.Workers().empty());
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name == "generation_chunks") return CheckGenerationChunks();
     if (name.rfind("qwen3_", 0) == 0) return CheckQwen3(name);
     const RequestKey key{{1}, 1};
     ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
@@ -318,7 +468,8 @@ void Run(const std::string &name) {
 int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
     try {
-        if (argc == 3) CheckCheckpoint(argv[1], argv[2]);
+        if (argc == 3 && std::string(argv[1]).rfind("generation_", 0) == 0) CheckGeneration(argv[1], argv[2]);
+        else if (argc == 3) CheckCheckpoint(argv[1], argv[2]);
         else Run(argv[1]);
         std::cout << "{\"status\":\"PASS\",\"backend\":\"process/contract\"}\n";
         return 0;

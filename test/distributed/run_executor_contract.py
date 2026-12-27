@@ -80,14 +80,16 @@ def main():
                  "stale_step", "bad_progress", "stale_cleanup", "single_consumer", "unregistered_model",
                  "duplicate_registration", "cancel_before_admit", "worker_isolation",
                  "qwen3_lifecycle", "qwen3_stateless", "qwen3_cancel_reuse", "qwen3_failed_batch", "qwen3_stale_batch",
-                 "qwen3_wrong_shard", "qwen3_stale_sample", "qwen3_stale_release")
+                 "qwen3_wrong_shard", "qwen3_stale_sample", "qwen3_stale_release", "generation_chunks")
+    generation = ("generation_seeded", "generation_eos", "generation_observer", "generation_cancel",
+                  "generation_reload", "generation_stale", "generation_cleanup", "generation_borrowed")
     weights = ("weights_single", "weights_sharded", "weights_truncated", "weights_index", "weights_dtype",
                "weights_conv", "weights_missing", "weights_duplicate")
     controls = ("out_of_order_error", "wait_peer_exit", "partial_header_peer_exit", "partial_payload_peer_exit",
                 "buffered_error_exit", "current_error_exit", "partial_error_exit", "stale_error_exit",
                 "nonzero_exit", "signal_exit", "reply_then_exit", "stall", "shutdown_order")
     rows = []
-    meta = dict(report_title="进程执行器与通信契约", expected_case_count=len(contracts) + len(controls) + len(weights),
+    meta = dict(report_title="进程执行器与通信契约", expected_case_count=len(contracts) + len(controls) + len(weights) + len(generation),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
                 gpu="n/a", cuda="n/a", architecture="control-only", warmup=0, iterations=1, repeats=1)
     try:
@@ -97,9 +99,16 @@ def main():
             directory = out / (name + "_fixture")
             write_checkpoint(directory, name)
             rows.append(run_case(name, [str(build / "weaveinfer_executor_check"), name, str(directory)], out, 10))
-        fixture = out / "control_worker"
+        fixture = out / "control_exit_worker.py"
         fixture.write_bytes(Path(__file__).with_name("control_exit_worker.py").read_bytes())
         fixture.chmod(0o700)
+        peer = out / "generation_contract_worker.py"
+        peer.write_bytes(Path(__file__).with_name(peer.name).read_bytes())
+        peer.chmod(0o700)
+        for name in generation:
+            command = [str(build / "weaveinfer_executor_check"), name, str(peer)]
+            env = dict(os.environ, WEAVEINFER_TEST_GENERATION=name)
+            rows.append(run_case(name, command, out, 30, environment=env))
         for mode in controls:
             barrier = out / mode
             barrier.mkdir()

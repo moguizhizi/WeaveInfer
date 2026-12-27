@@ -11,6 +11,7 @@
 #include "startup_cache.h"
 #include "vocabulary_embedding.h"
 #include "weight_transfer.h"
+#include "worker_collective.h"
 
 #include <algorithm>
 #include <charconv>
@@ -45,7 +46,7 @@ void WriteRequestId(std::ostream &record, const RequestId &id) {
 }
 
 /**
- * 单卡稠密执行器加载时确定的线性注意力状态规格，所有线性层共用。
+ * 本卡稠密执行器加载时确定的线性注意力状态规格，所有线性层共用。
  * 请求持有实际矩阵。设备内存由算子按 KV 或 VK 顺序读写，Data 的逻辑维度和步长不变。
  */
 struct RecurrentLayout {
@@ -188,7 +189,7 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
 
             {
                 std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-                // 当前 TP1 不留固定保留页。预热结束后每个页号都应可分配。
+                // 当前稠密执行器不留固定保留页。预热结束后每个页号都应可分配。
                 minimum.CheckPool(name, pool->maxPages, 0, pool->expansionBytes);
                 if (pool->maxPages != int(pages) || pool->expansionBytes != pages * minimum.pageBytes ||
                     pool->pageRefCount.size() != size_t(pool->maxPages) ||
@@ -210,7 +211,7 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
 }
 
 /**
- * 预热后在单模型、无活动请求的 TP1 Worker 内确定最终共享页池。
+ * 预热后在单模型、无活动请求的本卡 Worker 内确定最终共享页池。
  * 先保留预热工作区的实测占用。替换页池时先解除旧地址依赖，再释放并整池重建。
  * @param model 已同步的稠密 Eager 模型，禁止用于已有回放图的实例。
  * @param layout 本卡每个 K/V 池的页布局。
@@ -284,7 +285,7 @@ Qwen3_5Model::ProcessEmbedding BindEmbedding(std::shared_ptr<VocabularyEmbedding
     };
 }
 
-/** GPU Worker 的稠密单卡实例。权重常驻，每个活动请求独立持有逐层状态。 */
+/** GPU Worker 的本卡稠密实例。权重分片常驻，每个活动请求独立持有本卡逐层状态。 */
 class DenseExecutor final : public IModelExecutor {
     /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
     struct Request {
@@ -302,7 +303,7 @@ class DenseExecutor final : public IModelExecutor {
     std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
-    qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
+    qwen35::KVLayout kvLayout;            ///< 来自本次加载配置与本卡 KV 头数的全注意力页布局。
     std::string indexTraceDir;            ///< 显式开启后记录本次访问的请求、页表及描述符编号。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
@@ -491,17 +492,22 @@ public:
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
         if (GetLowMemMode())
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "process decode requires CUDA embedding"};
-        if (p.parallel.rank || p.parallel.world != 1 || p.modelType != "qwen3_5" ||
+        if (!p.parallel.world || p.parallel.rank >= p.parallel.world || (p.parallel.world > 1 && !comm) ||
+            p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph || p.options.prefixCache ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
             !p.limits.slots || p.limits.slots > p.limits.pages || p.options.prefillLimit > kServicePositions ||
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
-            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires TP1 FP16 eager and 2048 positions"};
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires valid TP group, FP16 eager and 2048 positions"};
         std::unique_ptr<Qwen3_5Model> loaded;
         try {
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
+            for (const auto &feature : p.required)
+                if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
+                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
+
             const auto &config = next.config;
             const auto &local = next.partition;
             const auto cache = next.PlanCache(kServicePositions, p.options.pageSize);
@@ -518,6 +524,13 @@ public:
             // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
             const auto scratch = info.capacity.slots > 1 ?
                 CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), info.capacity.slots) : 0;
+            const auto slotFailure = [&](uint32_t first) {
+                isolated = true;
+                std::string message = "insufficient Qwen3.5 state slots";
+                if (next.world > 1) message += " first_insufficient_rank=" + std::to_string(first);
+                return ExecutorError{Code::SLOT_CAPACITY, Scope::Worker, std::move(message)};
+            };
+            if (cudaSetDevice(p.parallel.device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
             if (info.capacity.slots > 1) {
                 uint64_t weights = 0;
                 for (const auto &target : next.targets) {
@@ -527,24 +540,22 @@ public:
                 }
                 const auto single = info.convolution.perSlot + info.recurrent.perSlot;
                 if (weights <= afterKV && single <= afterKV - weights &&
-                    (stateBytes > afterKV - weights || scratch > afterKV - weights - stateBytes))
-                    return ExecutorError{Code::SLOT_CAPACITY, Scope::Worker, "insufficient Qwen3.5 state slots"};
+                    (stateBytes > afterKV - weights || scratch > afterKV - weights - stateBytes)) {
+                    // 本卡不再加载权重，直接参加其余卡在首次联合预热前执行的同一次裁决。
+                    if (next.world == 1) return slotFailure(0);
+                    return slotFailure(FirstInsufficientSlotRank(p.parallel.device, next.rank, next.world, comm, true));
+                }
             }
             if (stateBytes >= afterKV)
                 throw std::runtime_error("Qwen3.5 startup state budget exceeded: slots=" +
                     std::to_string(info.capacity.slots) + " state_bytes=" + std::to_string(stateBytes) +
                     " available_after_kv=" + std::to_string(afterKV));
 
-            for (const auto &feature : p.required)
-                if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
-                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
-
             // Worker 独立进程不继承旧线程 TP 拓扑和可选生成路径。
             unsetenv("WEAVEINFER_TP");
             unsetenv("WEAVEINFER_QWEN35_THREAD_TP");
             setenv("WEAVEINFER_PREFIX_CACHE", "0", 1);
             setenv("WEAVEINFER_QWEN35_ENABLE_MTP", "0", 1);
-            if (cudaSetDevice(p.parallel.device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
             SetDeviceMap({{"cuda:" + std::to_string(p.parallel.device), 1}});
             SetCudaEmbedding(true);
             SetPageLen(128);
@@ -574,6 +585,11 @@ public:
             q->maxBatch = 1;
             const auto limit = p.options.prefillLimit ? int(p.options.prefillLimit) : kServicePositions;
             q->chunkedPrefillSize = limit;
+            if (info.capacity.slots > 1 && next.world > 1) {
+                const auto first = FirstInsufficientSlotRank(p.parallel.device, next.rank, next.world, comm, false);
+                if (first != next.world) return slotFailure(first);
+            }
+
             std::optional<CudaWarmupProbe> probe;
             if (p.options.recordWarmup) probe.emplace(p.parallel.device);
             q->AutoWarmupForPrefill(limit);

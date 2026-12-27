@@ -151,6 +151,49 @@ void PageOwnership(const std::string &name) {
 }
 
 /**
+ * 调用 Worker 正式回执处理，核对归还身份和活动表的修改范围。
+ * @param name 每次仅检查一种归还或拒绝场景。两个请求分别持有独立的采样 ID 和上下文。
+ */
+void Receipt(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 2}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}, false, "model"}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {1, 1, 0}, false, "model"}, 32, 7});
+    ReleaseInfo result{a, {{"model", 11}}, {}};
+
+    if (name == "receipt_repeat") {
+        result.detached.push_back({"prefix", 11});
+        Check(ConfirmRelease(active, a, result) && !ConfirmRelease(active, a, result), "non-idempotent release");
+        Check(active.size() == 1 && !active.count(a.uuid), "released request still active");
+    } else {
+        if (name == "receipt_old") {
+            result.key.generation = 1;
+            result.returned.front().id = 9;
+            Check(!ConfirmRelease(active, result.key, result), "late receipt consumed current allocation");
+        } else {
+            if (name == "receipt_wrong_key") result.key = b;
+            else if (name == "receipt_future") ++result.key.generation;
+            else if (name == "receipt_missing") result.returned.clear();
+            else if (name == "receipt_pool") result.returned.front().pool = "prefix";
+            else if (name == "receipt_peer") result.returned.front().id = 12;
+            else if (name == "receipt_duplicate") result.returned.push_back({"model", 11});
+            else if (name == "receipt_extra") result.returned.push_back({"model", 12});
+            else if (name == "receipt_shared") result.detached.push_back({"model", 11});
+            else throw std::invalid_argument("unknown release receipt case");
+            const auto expected = name == "receipt_future" ? result.key : a;
+            Reject([&] { ConfirmRelease(active, expected, result); });
+        }
+        const auto &left = active.at(a.uuid);
+        Check(active.size() == 2 && left.begin.key == a && left.begin.context == 11 &&
+              left.computed == 128 && left.sample == 0u, "invalid receipt changed request");
+    }
+    const auto &peer = active.at(b.uuid);
+    Check(peer.begin.key == b && peer.begin.context == 12 && peer.computed == 32 &&
+          peer.sample == 7u, "release changed peer");
+}
+
+/**
  * 通过正式提交与回填函数模拟迟到完成、换序及末项失败。主机采样替身只返回固定 ID。
  * @param name 单一检查场景，不创建 CUDA 上下文。
  */
@@ -527,6 +570,11 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--receipt") {
+            Receipt(argv[2]);
+            std::cout << "QWEN35_RECEIPT_PASS " << argv[2] << '\n';
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--protocol") Protocol();

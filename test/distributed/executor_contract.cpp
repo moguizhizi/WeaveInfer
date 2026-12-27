@@ -197,7 +197,7 @@ public:
         cancelled = p.cancelled && p.cancelled();
         progress = cancelled ? 0 : 4;
         calls.push_back("begin");
-        return Completion<BeginInfo>(BeginInfo{key, 42, progress, {}, cancelled});
+        return Completion<BeginInfo>(BeginInfo{key, 42, progress, {}, cancelled, "test.context"});
     }
 
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
@@ -242,7 +242,7 @@ public:
         calls.push_back(cancelled ? "cancel" : "end");
         live = false;
         if (test == "qwen3_stale_release") ++p.key.generation;
-        return Completion<ReleaseInfo>(ReleaseInfo{p.key, {}, {}});
+        return Completion<ReleaseInfo>(ReleaseInfo{p.key, {{"test.context", 42}}, {}});
     }
 
     Result<StateSnapshot> QueryState(const StateQuery &q) const override {

@@ -18,6 +18,8 @@ REQUESTS = {1: (1, 1, 127), 2: (2, 1, 128), 3: (1, 2, 127)}
 BATCHES = (((1, 0, 127), (2, 0, 64)), ((2, 64, 64), (1, 127, 1)),
            ((1, 128, 1), (2, 128, 1)), ((2, 129, 1), (3, 0, 127)), ((3, 127, 1),))
 LAYERS = "LLFLF"
+RECEIPTS = ("receipt_repeat", "receipt_old", "receipt_wrong_key", "receipt_future", "receipt_missing",
+            "receipt_pool", "receipt_peer", "receipt_duplicate", "receipt_extra", "receipt_shared")
 
 
 def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
@@ -160,6 +162,7 @@ def native(args, directory, row):
     """仅运行指定目录内已有的协议检查器或正式进程组，不触发构建。"""
     build = args.build.resolve()
     cmd = [str(build / "weaveinfer_qwen35_index_check")]
+    marker = "QWEN35_INDEX_PASS"
     env = os.environ.copy()
     if args.model:
         config = json.loads((args.model / "config.json").read_text())
@@ -174,13 +177,16 @@ def native(args, directory, row):
         env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory), WEAVEINFER_SKIP_WARMUP="0",
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
         cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(directory / "results.txt")])
+    elif row["case"] in RECEIPTS:
+        cmd.extend(["--receipt", row["case"]])
+        marker = "QWEN35_RECEIPT_PASS " + row["case"]
     else:
         cmd.append("--protocol")
 
     row["command"] = shlex.join(cmd)
     with (directory / "stdout.log").open("x") as stdout, (directory / "stderr.log").open("x") as stderr:
         row["exit_code"] = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=env, timeout=900).returncode
-    if row["exit_code"] or "QWEN35_INDEX_PASS" not in (directory / "stdout.log").read_text().splitlines():
+    if row["exit_code"] or marker not in (directory / "stdout.log").read_text().splitlines():
         raise RuntimeError("native check failed, inspect case stdout.log and stderr.log")
     if args.model:
         row["compared_steps"] = audit(directory, layers, text["vocab_size"])
@@ -210,6 +216,8 @@ def main():
                      early_sample="intermediate prefill", kv="invalid KV", duplicate="invalid KV",
                      inconsistent="inconsistent layer", missing_layer="wrong layer count", layer="wrong layer",
                      missing="missing or extra", truncated="wrong reply count")
+    elif not args.model:
+        cases.update(dict.fromkeys(RECEIPTS, ""))
     backend = "python/fixture" if args.fixtures_only else ("process/TP1" if args.model else "C++/protocol")
     meta = dict(report_title="Qwen3.5 请求级缓存索引", expected_case_count=len(cases),
                 report_description=f"{backend} 请求归属与缓存索引检查。", git=capture(["git", "rev-parse", "HEAD"]),

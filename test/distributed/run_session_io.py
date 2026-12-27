@@ -20,7 +20,8 @@ BROKEN = dict(mux_wrong_id="ID or UUID mismatch", mux_wrong_uuid="ID or UUID mis
               mux_disconnect="session disconnected")
 REJECTED = dict(mux_cancel=GenerationCancelled, mux_observer=GenerationObserverError, mux_reject=GenerationRejected)
 FIXTURES = (*BROKEN, *REJECTED, "mux_reorder", "mux_slow", "mux_duplicate", "mux_bad_capability")
-HOST = ("session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
+QUEUE = ("queue_fcfs", "queue_wait_cancel", "queue_active_cancel", "queue_malformed", "queue_invalid", "queue_clear")
+HOST = (*QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
         "session_truncated", "session_bad_id", "session_pressure")
 
 
@@ -120,8 +121,15 @@ def probe(args, directory, row, *, peer=False):
     command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
     result = run_case(name, command, directory, 20)
     row["result"] = result
+    if name in QUEUE:
+        started = [1, 2] if name == "queue_clear" else (
+            [1, 3] if name in ("queue_wait_cancel", "queue_invalid", "queue_malformed") else [1, 2, 3])
+        if (result.get("started") != started or result.get("ended") != len(started)
+                or result.get("steps") != 2 * len(started) - int(name == "queue_active_cancel")):
+            raise AssertionError(f"incorrect queue execution: {result}")
+    verified = "queue_verified" if name in QUEUE else "session_verified"
     if (result.get("status") != "PASS" or result.get("case") != name or result.get("reaped") is not True
-            or result.get("backend") != "process/control-only" or result.get("session_verified") is not True):
+            or result.get("backend") != "process/control-only" or result.get(verified) is not True):
         raise AssertionError(f"missing service I/O evidence: {result}")
 
 

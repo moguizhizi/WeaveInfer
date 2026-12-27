@@ -1,7 +1,7 @@
 #include "distributed/process_group.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
-#include "tp_service_io.h"
+#include "tp_generation_queue.h"
 
 #include <algorithm>
 #include <chrono>
@@ -615,12 +615,180 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 通过正式服务收发、等待队列与生成会话验证步间交接。仅用主机应答代替设备执行。
+ * @param mode 验证队首顺序、等待或活动取消、参数拒绝、管理命令边界。
+ * @param report 记录实际提交给模拟 Worker 的请求顺序与执行步数。
+ */
+void RunQueueCase(const std::string &mode, json11::Json::object &report) {
+    using Json = json11::Json;
+    const bool invalid = mode == "queue_invalid";
+    const bool malformed = mode == "queue_malformed";
+    const bool activeCancel = mode == "queue_active_cancel";
+    const bool waitingCancel = mode == "queue_wait_cancel";
+    const bool clear = mode == "queue_clear";
+    Require(invalid || malformed || activeCancel || waitingCancel || clear || mode == "queue_fcfs",
+            "unknown queue case");
+
+    const int baseline = OpenFdCount();
+    Json::array started;
+    int steps = 0, ended = 0;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &prompt, const auto &options, uint32_t vocab) {
+        if (vocab != 8 || prompt.size() != 1 || prompt.front() >= vocab || options.maxNewTokens != 2)
+            throw std::invalid_argument("invalid queue input");
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(started.size() == size_t(ended), "overlapping request allocations");
+            started.emplace_back(int(cmd.prompt.at(0)));
+        } else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            ++steps;
+            reply.computed = cmd.start + cmd.count;
+            reply.token = 5;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            const auto expected = activeCancel && !ended ? FinishReason::CANCELLED : FinishReason::LENGTH;
+            Require(cmd.reason == expected, "wrong queue finish reason");
+            ++ended;
+        } else {
+            Require(cmd.op == ExecutorOp::LoadModel || cmd.op == ExecutorOp::ClearCache ||
+                    cmd.op == ExecutorOp::UnloadModel, "unexpected queue command");
+        }
+        return reply;
+    };
+
+    {
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        ProcessGeneration executor(std::move(backend), "host", "queue");
+        const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+        session::WaitingSubmissions pending(io, executor, metadata);
+        auto uuid = [](int id) { return std::to_string(id) + "0112233445546778899aabbccddeeff"; };
+        auto generate = [&](int id) {
+            const int input = id == 2 && invalid ? 8 : id;
+            const Json ids = id == 2 && malformed ? Json(false) : Json(Json::array{input});
+            stream.Put(SessionPair::Frame(Json::object{{"id", id}, {"uuid", uuid(id)}, {"op", "generate"},
+                {"request", Json::object{{"token_ids", ids}, {"max_new_tokens", 2}}}}));
+        };
+        auto cancel = [&](int id) {
+            stream.Put(SessionPair::Frame(Json::object{{"id", id}, {"uuid", uuid(id)}, {"op", "cancel"}}));
+            pollfd event{io.Interrupt(), POLLIN, 0};
+            Require(poll(&event, 1, 3000) == 1 && (event.revents & POLLIN), "queue cancellation timeout");
+        };
+        auto expectRejected = [&](int id, const std::string &error, bool cancelled) {
+            stream.Expect(Json::object{{"event", "result"}, {"id", id}, {"uuid", uuid(id)},
+                {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"},
+                {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
+                {"steps", Json::array{}}, {"cache_after_error", Json::array{Json::object{{"active", false},
+                    {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}}}, {"error", error}});
+        };
+
+        generate(1);
+        Json message;
+        Require(pending.Read(message) && message["id"].int_value() == 1, "missing A");
+        int boundary = 0;
+        auto collect = [&] {
+            if (++boundary == 1) {
+                generate(2);
+                if (clear) stream.Put(SessionPair::Frame(Json::object{{"id", 3}, {"op", "clear_prefix_cache"}}));
+                else generate(3);
+                generate(4);
+                cancel(4);
+                pending.Collect();
+                if (invalid || malformed)
+                    expectRejected(2, invalid ? "invalid queue input" : "generation IDs must be array", false);
+                if (!clear) expectRejected(4, "generation cancelled", true);
+                Require(executor.NextWaiting() == (invalid || malformed ? 3u : 2u), "wrong queue head");
+                Require(started.size() == 1 && !steps && !ended, "request allocated during enqueue");
+            } else if (waitingCancel || activeCancel) {
+                cancel(activeCancel ? 1 : 2);
+                pending.Collect();
+                if (waitingCancel) expectRejected(2, "generation cancelled", true);
+            }
+        };
+        auto run = [&](int id) {
+            const auto result = executor.GenerateNext(id, false, {}, [&] { return io.Cancelled(id); },
+                io.Interrupt(), [&] { if (id == 1) collect(); else pending.Collect(); });
+            Require(result.tokenIds == std::vector<uint32_t>{5, 5} && result.finishReason == "length",
+                    "wrong queue result");
+        };
+        bool cancelled = false;
+        try {
+            run(1);
+        } catch (const GenerationCancelled &) {
+            cancelled = true;
+        }
+        Require(boundary == 2 && cancelled == activeCancel && ended == 1, "wrong A completion");
+        Require(!executor.CancelWaiting(1) && !executor.CancelWaiting(4), "late cancellation accepted");
+        auto complete = [&](int id) {
+            const Json result = Json::object{{"event", "result"}, {"id", id}, {"uuid", uuid(id)}};
+            io.Write(result);
+            stream.Expect(result);
+        };
+        complete(1);
+
+        for (int op = 0; op < 3; ++op) {
+            bool refused = false;
+            try {
+                if (op == 0) executor.Clear();
+                if (op == 1) executor.Unload();
+                if (op == 2) run(4);
+            } catch (const std::logic_error &) {
+                refused = true;
+            }
+            Require(refused && ended == 1, "bypassed queue");
+        }
+        Json::array expected{1};
+        if (!waitingCancel && !invalid && !malformed) expected.emplace_back(2);
+        if (!clear) expected.emplace_back(3);
+        for (size_t i = 1; i < expected.size(); ++i) {
+            const auto id = expected[i].int_value();
+            Require(pending.Read(message) && message["id"].int_value() == id, "FCFS order changed");
+            run(id);
+            complete(id);
+        }
+        if (clear) {
+            Require(pending.Read(message) && message["op"].string_value() == "clear_prefix_cache",
+                    "missing clear boundary");
+            executor.Clear();
+        }
+        stream.Put(SessionPair::Frame(Json::object{{"id", 5}, {"op", "shutdown"}}));
+        Require(pending.Read(message) && message["id"].int_value() == 5, "wrong shutdown sequence");
+        if (clear) expectRejected(4, "generation cancelled", true);
+        Require(!executor.NextWaiting() && started == expected && ended == int(expected.size()) &&
+                steps == ended * 2 - int(activeCancel), "lost or repeated computation");
+        io.Finish();
+
+        // 用不连续的通信序号检查副本内序号。管理命令和校验拒绝没有入队，取消保留原计数。
+        GenerationOptions options;
+        options.maxNewTokens = 2;
+        const uint64_t next = clear || malformed || invalid ? 4 : 5;
+        Require(executor.Enqueue(17, uuid(6), {6}, options) == next && executor.NextWaiting() == 17,
+                "replica order coupled to connection sequence");
+        Require(executor.CancelWaiting(17) && !executor.NextWaiting(), "order probe not cancelled");
+        executor.Unload();
+    }
+    Require(OpenFdCount() == baseline, "queue leaked descriptors");
+    report["started"] = std::move(started);
+    report["steps"] = steps;
+    report["ended"] = ended;
+    report["queue_verified"] = true;
+    report["reaped"] = true;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("queue_", 0) == 0) {
+        Require(options.controlOnly, "queue checks require control-only");
+        RunQueueCase(caseName, report);
+        return;
+    }
     if (caseName.rfind("session_", 0) == 0) {
         Require(options.controlOnly, "session checks require control-only");
         RunSessionCase(caseName, report);

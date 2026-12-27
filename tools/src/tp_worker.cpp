@@ -664,6 +664,7 @@ int main(int argc, char **argv) {
     uint32_t command = 0;
     const char *phase = "arguments";
     bool canReport = false;
+    PendingReply previous;
     try {
         std::map<std::string, uint64_t> args;
         for (int i = 1; i < argc; i += 2) {
@@ -1037,7 +1038,30 @@ int main(int argc, char **argv) {
             }
 #endif
             phase = "reply";
-            Send(kWorkerFd, {response, session, sequence, payload}, Clock::now() + responseTimeout);
+            const auto deadline = Clock::now() + responseTimeout;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (allowAhead) {
+                previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);
+                if (previous.Pending() && !queued) {
+                    Message next{};
+                    if (previous.ReceiveOrDrain(next)) {
+                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
+                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected queued reply dependency");
+                        queued = std::move(next);
+                    }
+                }
+                if (traceAhead && previous.Pending())
+                    std::fprintf(stderr, "WEAVEINFER_REPLY pending %llu\n", static_cast<unsigned long long>(sequence));
+                continue;
+            }
+            if (previous.Pending()) {
+                if (!ahead) throw std::logic_error("lost reply dependency");
+                previous.Drain();
+                if (traceAhead) std::fprintf(stderr, "WEAVEINFER_REPLY drain %llu\n",
+                                             static_cast<unsigned long long>(sequence - 1));
+            }
+#endif
+            Send(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);
         }
     } catch (const std::exception &e) {
         // 先保存本地原因；协调器收到错误帧后可能立即终止其余 worker。
@@ -1045,7 +1069,8 @@ int main(int argc, char **argv) {
             " pid=" + std::to_string(getpid()) + " sequence=" + std::to_string(sequence) +
             " phase=" + phase + " command=" + std::to_string(command) + ": " + e.what() + "\n";
         (void)write(STDERR_FILENO, diagnostic.data(), diagnostic.size());
-        if (canReport) {
+        // 旧帧尚未写完时，禁止把错误帧追加到半帧中。连接退出仍由协调器检测并隔离。
+        if (canReport && !previous.Pending()) {
             try {
                 std::string reason = e.what();
                 reason.resize(std::min<size_t>(reason.size(), 4096));

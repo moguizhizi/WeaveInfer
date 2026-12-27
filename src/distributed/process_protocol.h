@@ -81,6 +81,33 @@ inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
         throw std::runtime_error("missing worker GPU memory capacity");
     return Get64(payload, 44);
 }
+
+/**
+ * TP1 Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
+ * 工作线程独占，归还资源、发送下一轮应答或更换会话前必须写完。失败后禁止重放。
+ */
+class PendingReply {
+    std::vector<uint8_t> bytes; ///< 控制头和应答体的独立副本，整帧写完后清空。
+    size_t sent{}; ///< 已交给本机套接字的字节数，短写时只续写剩余部分。
+    Deadline deadline{}; ///< 首次发送前确定，执行续算不会重置该时限。
+    int fd = -1; ///< 仅在帧未完成期间借用 Worker 的控制连接，不负责关闭。
+
+    /** 尝试一次非阻塞写入，未就绪时保留原偏移。 */
+    void Progress();
+
+public:
+    PendingReply() = default;
+    PendingReply(const PendingReply &) = delete;
+    PendingReply &operator=(const PendingReply &) = delete;
+    bool Pending() const { return !bytes.empty(); }
+    /** 将完整结果复制到独立缓冲并尝试发送，不等待对端读取。 */
+    void Start(int connection, const Message &reply, Deadline until);
+    /** 仅在没有已排队的续算时调用，接收先到达的下一帧或写完上一轮结果。 */
+    bool ReceiveOrDrain(Message &incoming);
+    /** 发送下一个应答之前按原时限写完上一帧，禁止交错两个消息体。 */
+    void Drain();
+};
+
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
 /** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */
 bool TryReceive(int fd, Message &message);

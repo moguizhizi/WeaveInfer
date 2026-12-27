@@ -216,7 +216,8 @@ uint64_t Get64(const std::vector<uint8_t> &bytes, size_t offset) {
     return uint64_t(Get32(bytes, offset)) | (uint64_t(Get32(bytes, offset + 4)) << 32);
 }
 
-void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context) {
+/** 构造统一小端控制头。普通发送和可延后写完的结果共用格式和长度检查。 */
+static std::vector<uint8_t> Header(const Message &message) {
     if (message.payload.size() > kMaxPayload) {
         throw std::runtime_error("process TP payload exceeds limit");
     }
@@ -227,6 +228,11 @@ void Send(int fd, const Message &message, Deadline deadline, const WaitContext *
                           static_cast<uint32_t>(message.sequence), static_cast<uint32_t>(message.sequence >> 32)}) {
         Put32(header, value);
     }
+    return header;
+}
+
+void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context) {
+    auto header = Header(message);
     Transfer(fd, header.data(), header.size(), true, deadline, context);
     // send 不会修改输入；统一传输函数的接收方向需要可写缓冲。
     Transfer(fd, const_cast<uint8_t*>(message.payload.data()), message.payload.size(), true, deadline, context);
@@ -411,6 +417,61 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
     return messages;
 }
 } // namespace
+
+/**
+ * 提交一帧本卡计算结果，快路径一次写完头和消息体。禁止覆盖尚在回传的前序结果。
+ * @param connection 当前 Worker 的流式控制连接，生命周期长于本次发送。
+ * @param reply 仅接受公共执行应答，调用后原消息可立即销毁。
+ * @param until 单调时钟下的绝对写入时限，超时沿用 Worker 会话隔离。
+ */
+void PendingReply::Start(int connection, const Message &reply, Deadline until) {
+    if (Pending() || connection < 0 || reply.kind != Kind::ExecutorReply || reply.payload.empty())
+        throw std::logic_error("invalid pending worker reply");
+    auto frame = Header(reply);
+    frame.insert(frame.end(), reply.payload.begin(), reply.payload.end());
+    bytes = std::move(frame);
+    sent = 0;
+    fd = connection;
+    deadline = until;
+    Progress();
+}
+
+void PendingReply::Progress() {
+    if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
+    const auto n = send(fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+    if (n <= 0) throw std::runtime_error("process TP worker reply failed");
+    sent += size_t(n);
+    if (sent == bytes.size()) bytes.clear();
+}
+
+void PendingReply::Drain() {
+    if (!Pending()) return;
+    Transfer(fd, bytes.data() + sent, bytes.size() - sent, true, deadline, nullptr);
+    bytes.clear();
+}
+
+/**
+ * 写端暂不可用时同时等待反向计划。一旦读入半帧，即使原回执已写完也要收齐同一帧。
+ * @param incoming 成功接收时交付的下一条控制消息，调用者负责核对会话及指令序号。
+ * @return 已收到下一帧时为真。仅排空原应答时为假。超时、关闭和帧损坏均抛异常。
+ */
+bool PendingReply::ReceiveOrDrain(Message &incoming) {
+    PendingFrame reader;
+    while (Pending() || reader.received || reader.header.empty()) {
+        const auto now = Clock::now();
+        if (now >= deadline) throw std::runtime_error("process TP control timeout");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd item{fd, short(POLLIN | (Pending() ? POLLOUT : 0)), 0};
+        const int ready = poll(&item, 1, int(std::clamp<int64_t>(ms, 1, INT_MAX)));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (item.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            throw std::runtime_error("process TP reply channel failed");
+        if ((item.revents & POLLIN) && reader.Read(fd, incoming)) return true;
+        if (item.revents & POLLOUT) Progress();
+    }
+    return false;
+}
 } // namespace protocol
 
 using namespace protocol;

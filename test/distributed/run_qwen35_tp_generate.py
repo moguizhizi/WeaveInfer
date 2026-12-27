@@ -95,6 +95,32 @@ def simulate(name, folder, row):
         raise RuntimeError("unexpected simulated generation")
 
 
+def resident_generation(model, build, target, selected, request, row):
+    """经模型工厂加载一次，检查两个独立请求的流式结果、进程身份与退出确认。"""
+    from weaveinfer.util import make_normal_llm_model, make_normal_parser
+    config = make_normal_parser("process").parse_args([
+        str(model), "--tp-backend", "process", "--tp", ",".join(map(str, selected)),
+        "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
+        "--tp-output", str(target), "--tp-timeout", "600", "--max_batch", "2", "--max_batched_tokens", "128"])
+    with make_normal_llm_model(config) as runner:
+        row["ready"] = runner.ready
+        if runner.backend != qwen35_backend(selected) or runner.ready.get("continuous_batching") != 1:
+            raise RuntimeError("unexpected resident backend")
+        for key in ("result", "reuse"):
+            streamed = []
+            result = runner.generate(request, on_token=streamed.append)
+            row[key] = result
+            if (result["token_ids"] != streamed or result["workers"] != runner.ready["workers"]
+                    or result.get("trace_logits") is not False):
+                raise RuntimeError("stream, execution path or worker mismatch")
+            result["text"] = runner.hf_tokenizer.decode(streamed, skip_special_tokens=False)
+        if row["result"]["uuid"] == row["reuse"]["uuid"]:
+            raise RuntimeError("duplicate resident request UUID")
+    row["shutdown"] = runner.session.shutdown
+    if runner.state != "closed" or not runner.session.process_group_reaped:
+        raise RuntimeError("resident group still active")
+
+
 def compare(args, folder, row, devices, long_prompt):
     """按实际模型配置构造一次输入，顺序启动两个独立副本，保留双方生成与完整三级结论。"""
     os.environ.update(WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
@@ -111,6 +137,9 @@ def compare(args, folder, row, devices, long_prompt):
     for label, selected in (("reference", devices[:1]), ("result", devices)):
         target = folder / label
         target.mkdir()
+        if args.resident and label == "result":
+            resident_generation(model, build, target, selected, request, row)
+            continue
         data = run_native(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model, request,
                           ",".join(map(str, selected)), target, max_batched_tokens=128)
         row[label] = data
@@ -118,6 +147,10 @@ def compare(args, folder, row, devices, long_prompt):
         if data["backend"] != qwen35_backend(selected) or data.get("trace_logits") is not False:
             raise RuntimeError("incorrect execution path")
     row.update(compare_generation_top5(row["result"], row["reference"]))
+    if args.resident:
+        row["reuse_check"] = compare_generation_top5(row["reuse"], row["reference"])
+        if row["reuse_check"]["status"] != "PASS":
+            row.update(status="FAIL", reason="reused group failed generation comparison")
 
 
 def main():
@@ -129,13 +162,14 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--architecture")
     parser.add_argument("--devices")
+    parser.add_argument("--resident", action="store_true", help="使用常驻模型工厂，逐次核对两次生成")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要新的独立运行目录")
     if args.fixtures_only:
-        if args.devices or args.model or args.architecture:
+        if args.devices or args.model or args.architecture or args.resident:
             parser.error("模拟不需要设备或模型配置")
         cases = {name: [] for name in ("tp2", "tp4", "tp_missing_release", "tp_bool_release", *FAULTS)}
     else:
@@ -148,7 +182,8 @@ def main():
         cases = {f"tp{size}_{kind}": devices[:size] for size in (2, 4) if size <= len(devices)
                  for kind in ("short", "chunked")}
 
-    meta = dict(report_title="Qwen3.5 显式多卡单次生成", expected_case_count=len(cases),
+    meta = dict(report_title="Qwen3.5 多卡常驻生成" if args.resident else "Qwen3.5 显式多卡单次生成",
+                expected_case_count=len(cases),
                 report_description="仅模拟入口应答" if args.fixtures_only else "TP1 对照，FP16 Eager，贪心 16 步，128 Token 预算",
                 model=str(args.model), git=capture(["git", "rev-parse", "HEAD"]),
                 command=shlex.join([sys.executable, *sys.argv]), seed=0,

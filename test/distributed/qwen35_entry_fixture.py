@@ -156,7 +156,7 @@ def concurrent(channel, model, report, cache):
     ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                  token_events=True, cancellation="request_id_datagram",
                  session_multiplex=True if case == "mux_bad_capability" else 1)
-    if case.startswith("mux_round_") and case != "mux_round_no_kv":
+    if (case.startswith("mux_round_") or len(cache) > 1) and case != "mux_round_no_kv":
         ready["kv_capacity"] = dict(page_tokens=128, max_available_pages=16)
     if case == "mux_round_no_mux":
         ready["session_multiplex"] = 0
@@ -231,6 +231,15 @@ def serve(args, report):
             return concurrent(channel, Path(args["--model"]), report, cache)
         case = Path(args["--model"]).name
         capability = {}
+        if case.startswith("resident_"):
+            capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
+                              request_deadline="monotonic_ns")
+            if case == "resident_no_batch":
+                report.pop("continuous_batching")
+            elif case == "resident_no_capacity":
+                capability.pop("kv_capacity")
+            elif case == "resident_bad_idle":
+                cache.pop()
         if case.startswith("kv_http_") and case != "kv_http_legacy":
             pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
@@ -240,11 +249,21 @@ def serve(args, report):
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "resident_bad_close":
+                        cache[-1]["active"] = True
+                    if case == "resident_switched":
+                        report["workers"][-1]["gpu"] = "changed"
                     if Path(args["--model"]).name == "switched_worker":
                         report["workers"][0]["pid"] += 10000000
                     send(channel, dict(report, event="shutdown", id=data["id"], cache_after_unload=cache,
                                        shutdown_complete=True))
                     return
+                if case.startswith("resident_"):
+                    (Path(args["--model"]) / f'frame-{data["id"]}.json').write_text(json.dumps(data))
+                    if case == "resident_bad_result":
+                        report["workers"][-1]["rank"] = True
+                    if case == "resident_short_result":
+                        cache.pop()
                 if case.startswith("kv_http_") and data["id"] == 1 and case not in ("kv_http_equal", "kv_http_legacy"):
                     result = dict(report, event="result", id=data["id"], uuid=data["uuid"], status="FAIL",
                                   reusable=True, steps=[], cancelled=False, admitted=False, cache_after_error=cache,
@@ -323,7 +342,7 @@ def main():
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
-        if len(devices) > 1:
+        if len(devices) > 1 or model.name.startswith("resident_"):
             for w in workers:
                 w.update(device_total_bytes=str((80 if w["rank"] == 0 else 24) << 30),
                          gpu="H100" if w["rank"] == 0 else "fixture")
@@ -335,6 +354,10 @@ def main():
                 dict(max_batch=min(16 if session else 1, batch), max_batched_tokens=tokens,
                      prefill_limit=min(2048, tokens, report["chunked_prefill_size"]), worker_pid=child.pid,
                      worker_pids=[w["pid"] for w in workers], status="ready")]
+            if session:
+                report["admission_policy"] = dict(policy=args.get("--scheduling-policy", "fcfs"),
+                    lookahead=int(args.get("--admission-lookahead", 8)),
+                    protection_ms=int(args.get("--waiting-protection-ms", 5000)))
         if model.name.startswith("mux_round_"):
             report["continuous_batching"] = 1
             report["chunked_prefill_size"] = 2048

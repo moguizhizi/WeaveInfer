@@ -63,7 +63,7 @@ def fixture(directory, name, row):
                                        slots, tokens, session=True)
         except ValueError as error:
             reason = {"slot_17": "capacity", "slot_floor": "cover", "slot_zero": "positive int32",
-                      "slot_legacy": "Qwen3.5 TP1"}.get(name)
+                      "slot_legacy": "Qwen3.5 process backend"}.get(name)
             if not reason or reason not in str(error):
                 raise
             row["rejected"] = str(error)

@@ -81,6 +81,8 @@ inline ExecutorCommand ReadPlan(BodyReader &in) {
 
 /** 空计算列表只允许携带完整的独立释放记录，普通批次及其应答均不带此标记。 */
 inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
+/** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
+inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
@@ -104,6 +106,8 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
+    if (cmd.memoryStats && (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{})))
+        throw std::invalid_argument("memory statistics require a worker query");
     if (cmd.release) {
         if (cmd.op != ExecutorOp::ExecuteBatch || !cmd.key.generation || cmd.key.uuid == RequestId{} ||
             cmd.start || cmd.count || cmd.step || cmd.trace || cmd.phase != Phase::Prefill ||
@@ -149,7 +153,10 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             PutKey(out, cmd.key);
             Put32(out, uint32_t(cmd.reason));
             break;
-        case ExecutorOp::QueryState: PutKey(out, cmd.key); break;
+        case ExecutorOp::QueryState:
+            PutKey(out, cmd.key);
+            if (cmd.memoryStats) Put32(out, kMemoryStats);
+            break;
         case ExecutorOp::ClearCache:
         case ExecutorOp::UnloadModel: break;
         default: throw std::invalid_argument("unknown executor operation");
@@ -201,7 +208,14 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             if (cmd.reason == FinishReason::NONE || cmd.reason > FinishReason::ERROR)
                 throw std::runtime_error("invalid finish reason");
             break;
-        case ExecutorOp::QueryState: cmd.key = in.Key(); break;
+        case ExecutorOp::QueryState:
+            cmd.key = in.Key();
+            if (!in.Empty()) {
+                if (!(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
+                    throw std::runtime_error("invalid worker query extension");
+                cmd.memoryStats = true;
+            }
+            break;
         case ExecutorOp::ClearCache:
         case ExecutorOp::UnloadModel: break;
         default: throw std::runtime_error("unknown executor command");
@@ -251,6 +265,16 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
+    if (cmd.memoryStats != reply.memory.has_value())
+        throw std::invalid_argument("unexpected memory statistics");
+    if (reply.memory) {
+        const auto &m = *reply.memory;
+        if (!m.Valid()) throw std::invalid_argument("invalid memory statistics");
+        Put32(out, kMemoryStats);
+        for (auto bytes : {m.deviceTotal, m.deviceFree, m.managed, m.remaining, m.storage.kvPool,
+                           m.storage.convolution, m.storage.recurrent})
+            Put64(out, bytes);
+    }
     return out;
 }
 
@@ -294,6 +318,13 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
+    if (cmd.memoryStats) {
+        if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
+            throw std::runtime_error("missing memory statistics");
+        WorkerMemoryStats m{in.U64(), in.U64(), in.U64(), in.U64(), {in.U64(), in.U64(), in.U64()}};
+        if (!m.Valid()) throw std::runtime_error("invalid worker memory statistics");
+        reply.memory = m;
+    }
     in.Finish();
     return reply;
 }
@@ -306,7 +337,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->key.uuid == RequestId{} || !it->key.generation ||
+        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->memoryStats ||
+            it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
             throw std::invalid_argument("invalid or duplicate batch item");

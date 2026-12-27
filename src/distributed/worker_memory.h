@@ -1,5 +1,6 @@
 #pragma once
 
+#include "distributed/executor_command.h"
 #include <cuda_runtime_api.h>
 #include <cstdint>
 #include <cstddef>
@@ -47,6 +48,20 @@ public:
 
     size_t AllocatedBytes() const { return used; }
     size_t RemainingBytes() const { return isolated ? 0 : limit - used; }
+
+    /**
+     * 合并本卡三种独立口径，只读查询不改变托管预算或专用池生命周期。
+     * @param storage 由资源所有者统计的专用缓存，不含托管分配。
+     * @return 按字节记录的本卡快照。设备错误或容量冲突时抛异常，禁止用零代替未知值。
+     */
+    WorkerMemoryStats Snapshot(const CacheStorage &storage) const {
+        CheckDevice();
+        size_t free = 0, total = 0;
+        Check(cudaMemGetInfo(&free, &total));
+        WorkerMemoryStats stats{total, free, AllocatedBytes(), RemainingBytes(), storage};
+        if (!stats.Valid()) throw std::runtime_error("invalid local GPU memory statistics");
+        return stats;
+    }
 
     /**
      * 申请一段本卡常驻存储，返回不复用的登记编号。

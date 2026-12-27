@@ -274,6 +274,43 @@ class DenseExecutor final : public IModelExecutor {
         return true;
     }
 
+    /**
+     * 读取当前单卡实例所持有的设备缓存，按底层分配地址核对独占关系。
+     * 逐层统计常驻页池，不遍历请求的页表累加物理字节。线性状态仅在首次前向后持有。
+     * @return 各类存储的分配字节数。布局、指针归属或容量不明时返回空值。
+     */
+    std::optional<CacheStorage> Storage() const {
+        if (!model || !CheckOwnership(false)) return std::nullopt;
+        CacheStorage storage;
+        std::unordered_set<const void *> seen;
+        auto add = [&](const Data &buffer, uint64_t &bytes) {
+            if (buffer.dataDevice != DataDevice::CUDA || !buffer.cudaData ||
+                buffer.cudaDataBorrowed || buffer.isFake || !buffer.expansionBytes ||
+                buffer.expansionBytes > UINT64_MAX - bytes || !seen.insert(buffer.cudaData).second)
+                return false;
+            bytes += buffer.expansionBytes;
+            return true;
+        };
+
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (!model->IsLinearAttentionLayer(int(i))) {
+                for (bool key : {true, false}) {
+                    const auto *pool = model->GetPagedKVCacheManager(int(i), key);
+                    // 没有活动页时允许延迟建池。已存在的池即使空闲也要统计。
+                    if (pool && !add(*pool, storage.kvPool)) return std::nullopt;
+                }
+                continue;
+            }
+            for (const auto &entry : active) {
+                const auto &request = *entry.second;
+                if (!request.position.Confirmed()) continue;
+                const auto &[history, state] = request.cache.pastKeyValues[i];
+                if (!add(history, storage.convolution) || !add(state, storage.recurrent)) return std::nullopt;
+            }
+        }
+        return storage;
+    }
+
     /** 按请求身份查找当前分配。旧代次不能访问复用同一 UUID 的新上下文。 */
     Result<Request *> Lookup(const RequestKey &key) {
         const auto found = active.find(key.uuid);
@@ -822,6 +859,8 @@ public:
     Result<StateSnapshot> QueryState(const StateQuery &p) const override {
         if (isolated) return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache"};
         StateSnapshot snapshot{model != nullptr, std::nullopt, std::nullopt};
+        if (p.cacheStorage && p.scope != QueryScope::Resources)
+            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "expected worker storage query"};
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
             const auto found = active.find(*p.uuid);
@@ -836,6 +875,11 @@ public:
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "unexpected request key"};
         }
         if (p.scope == QueryScope::Resources) snapshot.usage = Usage();
+        if (p.cacheStorage) {
+            snapshot.storage = Storage();
+            if (!snapshot.storage)
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed cache storage"};
+        }
         return snapshot;
     }
 

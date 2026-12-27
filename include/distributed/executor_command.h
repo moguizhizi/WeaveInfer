@@ -1,6 +1,7 @@
 #pragma once
 #include "distributed/model_executor.h"
 
+#include <initializer_list>
 #include <stdexcept>
 
 namespace weaveinfer::distributed {
@@ -29,6 +30,7 @@ struct ExecutorCommand {
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。
     std::optional<ReleasePoint> release{}; ///< 仅 ExecuteBatch 可单独归还本代分配，不携带计算或结束原因。
+    bool memoryStats{};                   ///< 仅 QueryState 的本卡资源查询可请求显存统计，默认沿用原帧。
 };
 
 /**
@@ -41,6 +43,27 @@ struct RequestPlanError final : std::invalid_argument {
         : std::invalid_argument("invalid request computation range or phase"), key(request) {}
 };
 
+/** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */
+struct WorkerMemoryStats {
+    uint64_t deviceTotal{}; ///< 本次 CUDA 查询取得的设备总量。
+    uint64_t deviceFree{};  ///< 同次查询的设备可用量，不代表本实例的预算。
+    uint64_t managed{};     ///< 已登记且底层尚未归还的托管分配。
+    uint64_t remaining{};   ///< 本卡托管分配上限扣除在用量后的余额，不叠加设备可用量。
+    CacheStorage storage;   ///< 模型持有的专用存储，不含驱动及其他分配器的额外保留。
+
+    /** 按独立来源逐项扣除，避免损坏的长度相加溢出。 */
+    bool Valid() const {
+        if (!deviceTotal || deviceFree > deviceTotal || managed > deviceTotal ||
+            remaining > deviceTotal - managed) return false;
+        auto left = deviceTotal - managed;
+        for (auto bytes : {storage.kvPool, storage.convolution, storage.recurrent}) {
+            if (bytes > left) return false;
+            left -= bytes;
+        }
+        return true;
+    }
+};
+
 /** 已确认的单卡结果或适配层汇总结果。公共帧核对请求键与步号，旧帧核对会话、指令序号和各卡分片。 */
 struct ExecutorReply {
     uint32_t vocab{};             ///< 实际词表大小，旧协议在首次计算前未知，取零。
@@ -49,5 +72,6 @@ struct ExecutorReply {
     ResourceUsage usage{};        ///< 该卡已确认的请求占用。
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
+    std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
 };
 }

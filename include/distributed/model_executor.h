@@ -246,6 +246,13 @@ struct StateQuery {
     QueryScope scope;                    ///< 查询对象。
     std::optional<RequestId> uuid{};      ///< 查请求时必填。
     std::optional<uint64_t> generation{}; ///< 需要限定代次时指定。
+    bool cacheStorage{};                 ///< 仅查询本卡资源时按需统计缓存存储，不在前向过程中采集。
+};
+/** 当前执行器独立持有的设备存储字节数。池容量不随槽位借还变化，不包含公共管理器已登记的分配。 */
+struct CacheStorage {
+    uint64_t kvPool{};    ///< 所有本地物理 K/V 页池的底层容量，含池内空闲页。
+    uint64_t convolution{}; ///< 当前持有的卷积历史存储。
+    uint64_t recurrent{};   ///< 当前持有的递归矩阵存储。
 };
 /** 只读的已完成位置，禁止据此覆盖协调器状态。 */
 struct RequestProgress {
@@ -257,6 +264,7 @@ struct StateSnapshot {
     bool loaded{};                           ///< 实例是否已就绪。
     std::optional<RequestProgress> request;   ///< 指定请求的进度。
     std::optional<ResourceUsage> usage;       ///< 所查询的占用。
+    std::optional<CacheStorage> storage{};    ///< 仅显式查询时返回，未采集和零占用分别表示。
 };
 /** 明确选择整库。 */
 struct AllPrefixes {};

@@ -201,6 +201,8 @@ public:
 
     /** 返回已确认的请求进度或本卡最紧张的页池占用，不为查询建立页池。 */
     Result<StateSnapshot> QueryState(const StateQuery &p) const override {
+        if (p.cacheStorage)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "legacy storage statistics unavailable"};
         StateSnapshot state{io.weights && !isolated, std::nullopt, std::nullopt};
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};

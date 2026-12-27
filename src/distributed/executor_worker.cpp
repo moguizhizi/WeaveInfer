@@ -135,6 +135,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             break;
         case ExecutorOp::QueryState: {
             StateQuery query{QueryScope::Resources};
+            query.cacheStorage = cmd.memoryStats;
             if (cmd.key.uuid != RequestId{}) {
                 query = StateQuery{QueryScope::Request, cmd.key.uuid};
                 if (cmd.key.generation) query.generation = cmd.key.generation;
@@ -142,6 +143,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             auto state = Require(executor->QueryState(query));
             if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
             reply.usage = *state.usage;
+            if (cmd.memoryStats) {
+                if (!state.storage) throw std::runtime_error("missing executor storage statistics");
+                reply.memory = memory.Snapshot(*state.storage);
+            }
             if (state.request) reply.computed = state.request->tokens;
             else if (active.size() == 1) reply.computed = active.begin()->second.computed;
             return protocol::EncodeReply(cmd, reply);

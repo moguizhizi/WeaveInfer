@@ -119,6 +119,36 @@ void CacheFailure(const std::string &fault) {
     Check(fresh.UsableAt(128) && !position.UsableAt(128), "recomputation changed old context");
 }
 
+/**
+ * 用本卡单层 K 或 V 的引用表验证正式回收检查，覆盖同页误归还和空闲列表损坏。
+ * @param name 选择一种页池状态。仅检查主机侧归属，不分配显存。
+ */
+void PageOwnership(const std::string &name) {
+    std::vector<int> owned{0, 2}, refs{1, 0, 1, 0}, free{1}, cached{3};
+    const bool valid = name == "active" || name == "returned" || name == "idle";
+    if (name == "returned" || name == "idle") {
+        owned.pop_back();
+        refs[2] = 0;
+        free.push_back(2);
+        if (name == "idle") {
+            owned.clear();
+            refs[0] = 0;
+            free.push_back(0);
+        }
+    } else if (name == "duplicate_owner") owned[1] = 0;
+    else if (name == "free_in_use") free[0] = 2;
+    else if (name == "duplicate_free") cached[0] = 1;
+    else if (name == "missing_page") cached.clear();
+    else if (name == "dangling_ref") refs[1] = 1;
+    else if (name == "missing_ref") refs[0] = 0;
+    else if (name == "extra_ref") refs[2] = 2;
+    else if (name == "negative_page") owned[0] = -1;
+    else if (name == "outside_pool") free[0] = int(refs.size());
+    else Check(name == "active", "unknown page ownership case");
+
+    Check(qwen35::ExclusivePagesMatch(owned, refs, free, cached) == valid, "incorrect page ownership result");
+}
+
 /** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
 void Protocol() {
     using namespace weaveinfer::distributed::protocol;
@@ -242,6 +272,11 @@ void Exercise(const char *worker, const char *model, const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--page-ownership") {
+            PageOwnership(argv[2]);
+            std::cout << "QWEN35_OWNERSHIP_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--cache-failure") {
             CacheFailure(argv[2]);
             std::cout << "QWEN35_CACHE_FAILURE_PASS " << argv[2] << '\n';

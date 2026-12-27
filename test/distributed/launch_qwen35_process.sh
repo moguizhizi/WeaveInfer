@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --release-only ]]; then
+    shift
+    name=qwen35_release
+    runner=run_qwen35_release.py
 elif [[ ${1:-} == --cache-failure-only ]]; then
     shift
     name=qwen35_cache_failure

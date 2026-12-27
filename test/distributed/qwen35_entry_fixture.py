@@ -33,6 +33,33 @@ def serve(args, report):
                     return
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
+                case = Path(args["--model"]).name
+                if case.startswith("cleanup_"):
+                    info = dict(uuid=data["uuid"], generation="1", finish_reason="cancelled", error="release rejected")
+                    result = dict(report, event="result", id=data["id"], uuid=data["uuid"], status="FAIL",
+                                  cancelled=True, error="generation cancelled", request_cleanup=info, reusable=False)
+                    if case == "cleanup_after_eos":
+                        info["finish_reason"] = "eos"
+                        result.update(cancelled=False, error=info["error"])
+                    elif case == "cleanup_after_error":
+                        info["finish_reason"] = "error"
+                        result.update(cancelled=False, error="observer stopped")
+                    elif case == "cleanup_wrong_uuid":
+                        info["uuid"] = "11112233445546778899aabbccddeeff"
+                    elif case == "cleanup_zero":
+                        info["generation"] = "0"
+                    elif case == "cleanup_overflow":
+                        info["generation"] = str(1 << 64)
+                    elif case == "cleanup_missing_error":
+                        del info["error"]
+                    elif case == "cleanup_reason":
+                        info["finish_reason"] = "none"
+                    elif case == "cleanup_reusable":
+                        result["reusable"] = True
+                    elif case == "cleanup_conflict":
+                        result["cancelled"] = False
+                    send(channel, result)
+                    return
                 send(channel, dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
                                    token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache))
 

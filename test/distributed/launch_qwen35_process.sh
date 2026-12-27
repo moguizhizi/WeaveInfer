@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --lifecycle-only ]]; then
+    shift
+    name=request_lifecycle
+    runner=run_request_lifecycle.py
 elif [[ ${1:-} == --entry-only ]]; then
     shift
     name=qwen35_entry

@@ -597,8 +597,141 @@ void CheckGeneration(const std::string &name, const std::string &worker) {
     Require(group.LastError().empty() && group.Workers().empty());
 }
 
+/**
+ * 核对同一裁决内的优先级，以及不同裁决之间的不可覆盖约束。
+ * @param name 每次只投递一个指定场景，不引入真实设备依赖。
+ */
+void CheckFinish(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Reason = FinishReason;
+    RequestLifecycle request({1}, 1);
+    const auto key = request.Key();
+    Require(request.Status() == State::Created && request.Reason() == Reason::NONE);
+    if (name == "finish_created") {
+        request.Finish(Reason::CANCELLED);
+        Require(request.Status() == State::Finished && request.Reason() == Reason::CANCELLED);
+        return;
+    }
+
+    request.Enqueue();
+    Require(request.Status() == State::Waiting && request.Reason() == Reason::NONE);
+    if (name == "finish_waiting") {
+        request.Finish(Reason::TIMEOUT);
+        Require(request.Status() == State::Finished && request.Reason() == Reason::TIMEOUT);
+        return;
+    }
+
+    request.Admit();
+    request.Allocated(key, 0);
+    request.Execute(0, Phase::Prefill);
+    if (name == "finish_empty") {
+        Require(!request.FinishIfNeeded({}) && !request.FinishIfNeeded({Reason::NONE}));
+        Reject([&] { request.Finish(Reason::NONE); });
+        Reject([&] { request.FinishIfNeeded({Reason::ERROR, static_cast<Reason>(99)}); });
+        Require(request.Status() == State::Running && request.Reason() == Reason::NONE &&
+                request.CurrentPhase() == Phase::Prefill &&
+                request.ResourceAt(0) == RequestLifecycle::Resource::InUse);
+        return;
+    }
+
+    const std::map<std::string, Reason> expected{
+        {"finish_error", Reason::ERROR}, {"finish_cancel", Reason::CANCELLED},
+        {"finish_timeout", Reason::TIMEOUT}, {"finish_eos", Reason::EOS},
+        {"finish_stop", Reason::STOP}, {"finish_length", Reason::LENGTH}};
+    const auto selected = expected.at(name);
+    bool changed = false;
+    if (name == "finish_error")
+        changed = request.FinishIfNeeded({Reason::CANCELLED, Reason::ERROR, Reason::TIMEOUT});
+    if (name == "finish_cancel")
+        changed = request.FinishIfNeeded({Reason::TIMEOUT, Reason::CANCELLED, Reason::CANCELLED});
+    if (name == "finish_timeout")
+        changed = request.FinishIfNeeded({Reason::TIMEOUT, Reason::EOS});
+    if (name == "finish_eos")
+        changed = request.FinishIfNeeded({Reason::LENGTH, Reason::STOP, Reason::EOS});
+    if (name == "finish_stop")
+        changed = request.FinishIfNeeded({Reason::STOP, Reason::LENGTH});
+    if (name == "finish_length")
+        changed = request.FinishIfNeeded({Reason::NONE, Reason::LENGTH});
+
+    Require(changed && request.Status() == State::Finishing && request.Reason() == selected);
+    Require(!request.CurrentPhase() && !request.FinishIfNeeded({Reason::ERROR}));
+    request.Quiescent(key, 0);
+    request.Released(key, 0);
+    request.Finish(Reason::CANCELLED);
+    Require(request.Status() == State::Finished && request.Reason() == selected);
+}
+
+/**
+ * 通过正式生成会话核对采样后同时出现的结束事件，以及归还失败时的双重证据。
+ * @param name 决定观察回调和归还确认的故障点，不改变执行器指令的公共编解码。
+ */
+void CheckFinishSession(const std::string &name) {
+    const std::string uuid = "00112233445546778899aabbccddeeff";
+    const bool cancel = name == "session_cancel_eos" || name == "session_cancel_cleanup";
+    const bool failure = name == "session_observer_cleanup";
+    const bool cleanup = name == "session_eos_cleanup" || name == "session_cancel_cleanup" || failure;
+    Require(cleanup || cancel || name == "session_eos_length");
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    FinishReason sent = FinishReason::NONE;
+    unsigned ends = 0;
+    backend.submit = [&](const ExecutorCommand &command, const GenerationInput &) {
+        const auto cmd = DecodeCommand(EncodeCommand(command));
+        ExecutorReply reply{4};
+        if (cmd.op == ExecutorOp::ExecuteBatch) {
+            reply.computed = cmd.start + cmd.count;
+            reply.token = 2;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            sent = cmd.reason;
+            ++ends;
+            if (cleanup) throw std::runtime_error("release rejected");
+        }
+        return reply;
+    };
+    ProcessGeneration session(std::move(backend));
+    GenerationOptions options;
+    options.maxNewTokens = 1;
+    options.eosTokenIds = {2};
+    bool observed = false;
+    auto observe = [&](uint32_t token, const auto &) {
+        Require(token == 2 && !observed);
+        observed = true;
+        if (failure) throw std::runtime_error("observer stopped");
+    };
+
+    std::string error;
+    bool cancelled = false;
+    try {
+        const auto result = session.Generate({1}, options, uuid, false, observe, [&] { return observed && cancel; });
+        Require(result.finishReason == "eos" && result.tokenIds == std::vector<uint32_t>{2});
+    } catch (const GenerationCancelled &) {
+        cancelled = true;
+    } catch (const std::runtime_error &e) {
+        error = e.what();
+    }
+    Require(observed && ends == 1 && cancelled == cancel);
+    Require(error == (failure ? "observer stopped" : cleanup && !cancel ? "release rejected" : ""));
+    Require(sent == (failure ? FinishReason::ERROR : cancel ? FinishReason::CANCELLED : FinishReason::EOS));
+    const auto fault = session.CleanupFailure();
+    if (!cleanup) {
+        Require(!fault);
+        session.RequireIdle();
+        return;
+    }
+
+    Require(fault && fault->uuid == uuid && fault->generation == 1 && fault->error == "release rejected");
+    Require(fault->finishReason == (failure ? "error" : cancel ? "cancelled" : "eos"));
+    Reject([&] { session.RequireIdle(); });
+    Reject([&] { session.Generate({1}, options, uuid, false, {}, {}); });
+    Require(ends == 1);
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("finish_", 0) == 0) return CheckFinish(name);
+    if (name.rfind("session_", 0) == 0) return CheckFinishSession(name);
     if (name.rfind("counts_", 0) == 0) return CheckCounts(name);
     if (name == "generation_chunks") return CheckGenerationChunks();
     if (name.rfind("qwen3_", 0) == 0) return CheckQwen3(name);

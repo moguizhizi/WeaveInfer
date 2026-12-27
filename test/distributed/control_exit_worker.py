@@ -11,7 +11,7 @@ import time
 
 
 MAGIC = 0x46545031
-VERSION = 5
+VERSION = 7
 HEADER = struct.Struct("<IIIIQQ")
 HELLO, INITIALIZE, READY, PING, PONG, SHUTDOWN, BYE, ERROR = 1, 4, 5, 6, 7, 8, 9, 10
 ERROR_TEXT = b"injected worker failure before exit"
@@ -117,7 +117,7 @@ def main():
                 if rank == 0:
                     return
             elif rank == 0:
-                if mode == "partial_header_peer_exit":
+                if mode in ("partial_header_peer_exit", "out_of_order_error"):
                     connection.sendall(frame(PONG, session, sequence)[:8])
                 elif mode == "partial_payload_peer_exit":
                     connection.sendall(frame(PONG, session, sequence, b"12345678")[:-4])
@@ -127,6 +127,10 @@ def main():
                 connection.sendall(frame(PONG, session, sequence))
             else:
                 wait_for(marker.exists)
+                if mode == "out_of_order_error":
+                    # 第一张卡永远只有半个头，第二张卡报告完整错误后保持存活。
+                    connection.sendall(frame(ERROR, session, sequence, b"independent worker error"))
+                    continue
                 if mode == "nonzero_exit":
                     os._exit(23)
                 if mode == "signal_exit":

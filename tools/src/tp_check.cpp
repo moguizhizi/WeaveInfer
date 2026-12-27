@@ -105,6 +105,10 @@ void RunWatchCase(ProcessGroupOptions options, const std::string &caseName, json
                         error.find("; sequence=" + std::to_string(startup ? 0 : 2)) != std::string::npos,
                         "lost worker identity or transaction: " + error);
             }
+            if (mode == "out_of_order_error") {
+                Require(error.find("independent worker error") != std::string::npos,
+                        "complete error blocked by another worker's partial frame: " + error);
+            }
             if (mode == "buffered_error_exit" || mode == "current_error_exit") {
                 Require(error.find("injected worker failure before exit") != std::string::npos,
                         "lost complete worker error: " + error);

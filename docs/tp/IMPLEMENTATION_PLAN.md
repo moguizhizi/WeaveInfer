@@ -1199,3 +1199,18 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [主机检查](../../tools/src/tp_sampling_check.cpp)，C++ 和[设备证据检查](../../test/distributed/run_decode_mapping.py)，Python | 主机 24 项覆盖边界和拒绝。设备端沿用[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--decode-mapping-only`，对混排和独立执行的每个采样步核对相同输入下的 CPU 与 GPU ID、实际回执和下一步输入。单次采样实现的对照须完全一致，独立生成仍按项目三级规则验收 |
 
 合成记录、主机黄金用例和设备实测分别见 [TP-04Oa1](../../project/TODO.md#tp-04oa1)、[TP-04Oa2](../../project/TODO.md#tp-04oa2)、[TP-04Oa3](../../project/TODO.md#tp-04oa3)。普通单卡生成无需额外传回完整词表。随机 GPU 采样和普通 TP 跨卡一致性仍须独立验证。
+
+<a id="sampling-request-stream"></a>
+
+### 6.20 按请求和生成步推进抽样序列
+
+[普通 TP 抽样规则](QWEN35_PROCESS_MIGRATION.md#tp-sampling)先在兼容主机路径接入。假设 A、B 都在生成第二个 Token，B 暂缓两轮后恢复。A 取第三、四个随机数不会改变 B 的下一次取数。若 B 的第二个结果已被接受，使用同一种子重建时跳过两次，下一次仍取第三个随机数。
+
+| 模块与实现语言 | 取数和恢复边界 |
+| --- | --- |
+| [请求随机流](../../include/distributed/process_sampling.h)和[取数实现](../../src/distributed/process_sampling.cpp)，C++ | 每个请求按步内抽样序号分别持有 MT19937-64。低 32 位为原种子，高 32 位为抽样序号。普通单次采样序号为零，保留原高 53 位归一化规则。按已接受的生成步数重建，重复和跨步调用在取数前拒绝 |
+| [普通生成](../../src/distributed/process_generation.cpp)，C++ | 只为使用主机采样的请求创建随机流。前向回执有效且未取消后，按生成步号取数。中间 Prefill 块不取数。单卡设备贪心不创建随机流 |
+| [稠密 PD](../../tools/src/tp_generate.cpp)，C++ | 以交接上下文隔离各条随机流，在实际 Decode 返回后取数，结束时移除。原协议不传独立生成步号，按该上下文下一步取数。MoE 的 32 位兼容路径保持不变 |
+| [原生检查器](../../tools/src/tp_sampling_check.cpp)，C++ 和[逐项核对](../../test/distributed/run_process_sampling.py)，Python | 原无参数入口保留 24 个采样用例。按项运行时另有 10 个随机流用例，记录 53 位整数及步号。对照原 MT19937-64 顺序，覆盖种子边界、交错调用、分开取数、恢复及拒绝后继续取数 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-only`。合成检查仅核对样本报告，见 [TP-04Ob2a](../../project/TODO.md#tp-04ob2a)。主机模式直接使用已有产物，不加载模型，分别见 [TP-04Oa2](../../project/TODO.md#tp-04oa2) 和 [TP-04Ob2b](../../project/TODO.md#tp-04ob2b)。请求重入的随机流重建目前仅有主机用例，真实 GPU 随机采样、多卡及 MTP 尚待接入。

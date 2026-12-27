@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --logits-only ]]; then
+    shift
+    name=vocabulary_logits
+    runner=run_vocabulary_logits.py
 elif [[ ${1:-} == --projection-only ]]; then
     shift
     name=qwen35_projection

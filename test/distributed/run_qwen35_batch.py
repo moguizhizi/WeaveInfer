@@ -236,6 +236,8 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要独立输出目录")
+    if args.model and not device:
+        parser.error("本组没有设备用例")
     if args.model and (not args.architecture or not args.build):
         parser.error("设备检查需要 --build 和 --architecture")
 

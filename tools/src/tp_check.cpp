@@ -924,7 +924,11 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         CheckRoundStartup(mode);
         return;
     }
-    const bool preempt = mode == "round_recompute" || mode == "round_requeue_cancel";
+    const bool priority = mode == "policy_preempt" || mode == "policy_tie";
+    const bool earlier = mode == "policy_preempt";
+    const bool preempt = priority || mode == "round_recompute" || mode == "round_requeue_cancel";
+    const uint32_t pageTokens = earlier ? 3 : 2;
+    const uint32_t victim = earlier ? 1 : 2;
     const bool growth = mode == "round_growth";
     const bool shrink = mode == "round_overflow";
     const bool longInputs = mode == "round_chunk" || mode == "round_rotation";
@@ -943,7 +947,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
 
     GenerationBackend backend;
     backend.ranks = 1;
-    backend.residentPageTokens = 2;
+    backend.residentPageTokens = pageTokens;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
         ExecutorReply reply{32};
@@ -954,8 +958,10 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Require(active.emplace(id, cmd.key.generation).second, "duplicate begin");
             if (cmd.key.generation != 1) {
-                Require(preempt && id == 2 && cmd.key.generation == 2 && cmd.step == 2 &&
-                        cmd.prompt == std::vector<uint32_t>{2, 17, 18}, "lost preempted history");
+                const std::vector<uint32_t> history = earlier ? std::vector<uint32_t>{1, 9, 10, 11} :
+                                                               std::vector<uint32_t>{2, 17, 18};
+                Require(preempt && id == victim && cmd.key.generation == 2 && cmd.step == pageTokens &&
+                        cmd.prompt == history, "lost preempted history");
                 ++restarts;
             }
             reply.usage.slots = 1;
@@ -964,8 +970,9 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         } else {
             Require(active.at(id) == cmd.key.generation, "stale cleanup");
             if (cmd.release) {
-                Require(preempt && id == 2 && cmd.op == ExecutorOp::ExecuteBatch &&
-                        cmd.release->computed == 2 && cmd.release->accepted == 2, "wrong victim or release point");
+                Require(preempt && id == victim && cmd.op == ExecutorOp::ExecuteBatch &&
+                        cmd.release->computed == pageTokens && cmd.release->accepted == pageTokens,
+                        "wrong victim or release point");
                 ++releases;
             } else {
                 Require(cmd.op == ExecutorOp::EndRequest, "unexpected command");
@@ -986,7 +993,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
             remaining -= cmd.count;
             ExecutorReply reply{32};
             reply.computed = cmd.start + cmd.count;
-            reply.usage.pages = (reply.computed + 1) / 2;
+            reply.usage.pages = (reply.computed + pageTokens - 1) / pageTokens;
             reply.usage.slots = 1;
             if (cmd.step) reply.token = uint32_t(id * 8 + cmd.step);
             if (cmd.trace) reply.logits.resize(32, float(id));
@@ -999,7 +1006,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         return replies;
     };
 
-    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget});
+    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget}, {priority});
     GenerationEvents events;
     events.cancelled = [&](uint32_t id) { return id == 2 && cancelled; };
     events.trace = [&](uint32_t id) { return id == 2 && mode == "round_trace"; };
@@ -1020,14 +1027,15 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         GenerationOptions options;
         options.maxNewTokens = count;
         if (id == 2 && mode == "round_eos") options.eosTokenIds = {17};
+        const auto rank = priority ? (earlier && id == 2 ? "-10" : "5") : "0";
         session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
-                        std::vector<uint32_t>(length, id), options);
+                        std::vector<uint32_t>(length, id), options, RequestPriority(rank));
     };
-    enqueue(1, longInputs ? 5 : 1, endFailure || shrink ? 1 : 3);
-    const bool join = mode == "round_join" || growth;
+    enqueue(1, longInputs ? 5 : 1, endFailure || shrink ? 1 : pageTokens + 1);
+    const bool join = mode == "round_join" || growth || earlier;
     if (join) session.Advance(events);
-    if (!endFailure) enqueue(2, longInputs ? 5 : shrink || mode == "round_mix" ? 3 : join && !growth ? 2 : 1,
-                             shrink ? 2 : 3);
+    if (!endFailure) enqueue(2, longInputs ? 5 : shrink || mode == "round_mix" ? 3 : mode == "round_join" ? 2 : 1,
+                             shrink ? 2 : pageTokens + 1);
 
     if (corrupt || endFailure) {
         std::string detail;
@@ -1063,10 +1071,10 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
     const bool abort = cancelled || mode == "round_requeue_cancel";
     const bool observer = mode == "round_observer";
     Require(finished.size() == 2 && errors.size() == size_t(abort || observer) &&
-            releases == int(preempt) && restarts == int(mode == "round_recompute"), "wrong completion count");
+            releases == int(preempt) && restarts == int(priority || mode == "round_recompute"), "wrong completion count");
     for (uint32_t id : {1u, 2u}) {
         const bool early = id == 2 && (observer || abort || mode == "round_eos");
-        const uint32_t count = id == 1 ? (shrink ? 1 : 3) : mode == "round_sample_cancel" ? 0 :
+        const uint32_t count = earlier ? 4 : id == 1 ? (shrink ? 1 : 3) : mode == "round_sample_cancel" ? 0 :
             (mode == "round_requeue_cancel" || shrink) ? 2 : early ? 1 : 3;
         std::vector<uint32_t> expected;
         for (uint32_t step = 1; step <= count; ++step) expected.push_back(8 * id + step);
@@ -1076,7 +1084,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         if (observer && id == 2) Require(errors.at(id) == "observer failed", "wrong observer error");
         else Require(streamed[id] == expected, "duplicate or misdirected stream");
     }
-    if (mode == "round_mix" || mode == "round_join")
+    if (mode == "round_mix" || mode == "round_join" || earlier)
         Require(frames.at(1).size() == 2 && frames[1][0].phase == Phase::Decode &&
                 frames[1][1].phase == Phase::Prefill && number(frames[1][1]) == 2, "no mixed batch");
     if (longInputs) {
@@ -1095,12 +1103,138 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 用可控单调时钟和不同首块需求验证正式等待队列，避免依赖真实线程唤醒时间。
+ * @param mode 检查场景。抢占相关场景另由生成会话执行。
+ * @param report 保存实际准入次序与每轮搜索范围。
+ */
+void CheckAdmission(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Millis = std::chrono::milliseconds;
+    using Orders = std::vector<uint64_t>;
+    const auto epoch = Clock::time_point{} + Millis(10000);
+    AdmissionPolicy policy;
+    policy.priority = mode != "policy_fcfs" && mode != "policy_unblocked";
+    if (mode == "policy_disabled" || mode == "policy_bypass") policy.lookahead = 0;
+    if (mode == "policy_no_reset" || mode == "policy_reset") policy.lookahead = 2;
+    if (mode == "policy_resume") policy.protectionMs = 30;
+    AdmissionQueue queue(policy);
+    std::map<uint64_t, AdmissionTicket> tickets;
+    std::map<uint64_t, AdmissionRoom> needs;
+    Orders admitted, inspected;
+    auto add = [&](uint64_t id, const std::string &rank, uint64_t pages, int ms = 0) {
+        auto &ticket = tickets[id];
+        ticket.order = id;
+        ticket.priority = RequestPriority(rank);
+        needs[id] = {1, 1, pages};
+        queue.Insert(ticket, epoch + Millis(ms));
+    };
+    auto scan = [&](int ms, uint32_t slots, uint64_t pages) {
+        AdmissionRoom room{slots, slots, pages};
+        const auto now = epoch + Millis(ms);
+        inspected.clear();
+        queue.Scan(now, [&] { return room; }, [&](uint64_t id) {
+            inspected.push_back(id);
+            return needs.at(id);
+        }, [&](uint64_t id, AdmissionRoom available) {
+            const auto need = needs.at(id);
+            Require(available.Fits(need) && room.Fits(available), "overcommitted admission");
+            room.Withhold(need);
+            queue.Remove(tickets.at(id), now);
+            admitted.push_back(id);
+            return true;
+        });
+    };
+
+    if (mode == "policy_fcfs" || mode == "policy_invalid") {
+        bool rejected = false;
+        try {
+            add(1, mode == "policy_fcfs" ? "1" : "-01", 1);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        Require(rejected && !queue.First(), "bad priority entered queue");
+    } else if (mode == "policy_stable" || mode == "policy_signed" || mode == "policy_large") {
+        add(1, "0", 1);
+        add(2, mode == "policy_large" ? "9007199254740993" : "-10", 1);
+        add(3, mode == "policy_large" ? "9007199254740992" : mode == "policy_stable" ? "-10" : "-11", 1);
+        add(4, "5", 1);
+        for (int ms = 0; ms < 4; ++ms) scan(ms, 1, 1);
+        const Orders expected = mode == "policy_large" ? Orders{1, 4, 3, 2} :
+                                mode == "policy_stable" ? Orders{2, 3, 1, 4} : Orders{3, 2, 1, 4};
+        Require(admitted == expected && !queue.First(), "incorrect integer or tie order");
+    } else if (mode == "policy_reset" || mode == "policy_no_reset") {
+        add(1, "0", 9);
+        for (int i = 2; i <= 4; ++i) add(i, "0", 1);
+        scan(0, 4, 4);
+        Require(admitted == Orders{2, 3} && inspected == Orders{1, 2, 3} && queue.First() == 1,
+                "successful admission reset lookahead or changed order");
+        if (mode == "policy_reset") {
+            scan(1, 1, 1);
+            Require(admitted == Orders{2, 3, 4} && inspected == Orders{1, 4}, "lookahead not restored");
+            scan(2, 1, 9);
+            Require(admitted.back() == 1 && !queue.First(), "missed original head");
+        }
+    } else if (mode == "policy_skip" || mode == "policy_cutoff" || mode == "policy_disabled" ||
+               mode == "policy_unblocked") {
+        const bool all = mode == "policy_unblocked";
+        const int first = mode == "policy_cutoff" ? 10 : mode == "policy_disabled" ? 2 : 9;
+        for (int i = 1; i <= 10; ++i) add(i, "0", all || i >= first ? 1 : 11);
+        scan(0, 10, 10);
+        Require(inspected.size() == (all ? 10 : first == 2 ? 1 : 9), "wrong search count");
+        if (all) Require(admitted.size() == 10, "unblocked FCFS unexpectedly capped");
+        else Require(admitted == (first == 9 ? Orders{9} : Orders{}) && queue.First() == 1, "wrong skip limit");
+    } else if (mode == "policy_resume") {
+        add(1, "5", 1);
+        queue.Remove(tickets.at(1), epoch + Millis(20));
+        add(1, "5", 1, 200);
+        add(2, "0", 1, 200);
+        add(3, "0", 1, 200);
+        scan(209, 1, 1);
+        scan(210, 1, 1);
+        Require(admitted == Orders{2, 1}, "counted runtime or lost accumulated wait");
+    } else if (mode == "policy_surplus" || mode == "policy_cancel") {
+        add(1, "5", 4);
+        add(2, "0", 0, 1000);
+        add(3, "0", 0, 1000);
+        add(4, "0", 1, 1000);
+        scan(5001, 2, 2);
+        Require(admitted == Orders{2}, "did not withhold one slot or allow independent work");
+        scan(5002, 3, 2);
+        Require(admitted == Orders{2, 3}, "reserved pages reused");
+        if (mode == "policy_cancel") queue.Remove(tickets.at(1), epoch + Millis(5003));
+        scan(5004, 2, mode == "policy_cancel" ? 1 : 5);
+        Require(admitted == (mode == "policy_cancel" ? Orders{2, 3, 4} : Orders{2, 3, 1, 4}) &&
+                !queue.First(), "stale protection or reservation counted twice");
+    } else {
+        Require(mode == "policy_before" || mode == "policy_exact" || mode == "policy_longest" ||
+                mode == "policy_bypass", "unknown admission case");
+        add(1, "5", 1);
+        for (int i = 2; i <= 12; ++i) add(i, "0", mode == "policy_bypass" ? 2 : 1, 1);
+        scan(mode == "policy_before" ? 4999 : mode == "policy_longest" ? 5002 : 5000, 1, 1);
+        Require(admitted == (mode == "policy_before" ? Orders{2} : Orders{1}), "waiting threshold or age ignored");
+    }
+    json11::Json::array selected, checked;
+    for (auto id : admitted) selected.emplace_back(int(id));
+    for (auto id : inspected) checked.emplace_back(int(id));
+    report["admitted"] = selected;
+    report["last_inspected"] = checked;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("policy_", 0) == 0) {
+        Require(options.controlOnly, "admission checks require control-only");
+        if (caseName == "policy_preempt" || caseName == "policy_tie") RunRoundCase(caseName, report);
+        else CheckAdmission(caseName, report);
+        report["policy_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("round_", 0) == 0) {
         Require(options.controlOnly, "round checks require control-only");
         RunRoundCase(caseName, report);

@@ -39,6 +39,11 @@ def concurrent(channel, model, report, cache):
             raise ValueError("expected two distinct requests")
         if case == "mux_disconnect":
             return
+        if case.startswith("mux_round_policy"):
+            if any("priority" in data["request"] for data in (a, b)):
+                raise ValueError("priority must stay outside model inputs")
+            values = {data["request"]["token_ids"][0]: data.get("priority") for data in (a, b)}
+            (model / "priorities.json").write_text(json.dumps(values))
 
         def token(data):
             return dict(id=data["id"], uuid=data["uuid"], event="token", index=0,
@@ -73,6 +78,8 @@ def concurrent(channel, model, report, cache):
             raise ValueError("shutdown sequence or unexpected cancel")
         if case == "mux_round_changed":
             report.pop("continuous_batching")
+        if case == "mux_round_policy_changed":
+            report["admission_policy"]["lookahead"] += 1
         send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
@@ -177,6 +184,16 @@ def main():
             report["startup_attempts"] = [
                 dict(max_batch=min(16, batch), max_batched_tokens=tokens, prefill_limit=min(2048, tokens),
                      worker_pid=child.pid, status="ready")]
+        if model.name.startswith("mux_round_policy"):
+            if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+                raise ValueError("unexpected service credential in child")
+            if model.name != "mux_round_policy_missing":
+                report["admission_policy"] = dict(policy=args["--scheduling-policy"],
+                    lookahead=int(args["--admission-lookahead"]), protection_ms=int(args["--waiting-protection-ms"]))
+                if model.name == "mux_round_policy_bool":
+                    report["admission_policy"]["lookahead"] = False
+                if model.name == "mux_round_policy_fcfs":
+                    report["admission_policy"]["policy"] = "fcfs"
         if model.name == "adjust_session":
             report["chunked_prefill_size"] = 2048
             report["startup_attempts"] = [

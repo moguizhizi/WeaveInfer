@@ -32,13 +32,13 @@ def payload(text="A", stream=False):
     return dict(model="fixture", messages=[dict(role="user", content=text)], max_tokens=1, stream=stream)
 
 
-def call(server, name, body=None, method="POST"):
+def call(server, name, body=None, method="POST", *, headers=None):
     """/** 从本机 HTTP 入口读取完整 JSON 或 SSE 输出，保留实际状态码。 */"""
     conn = http.client.HTTPConnection(*server.server_address, timeout=10)
     try:
         path = {"GET": "/health", "DELETE": f"/v1/requests/{name}", "POST": "/v1/chat/completions"}[method]
         conn.request(method, path, json.dumps(body) if body is not None else None,
-                     {"Content-Type": "application/json", "X-Request-ID": name})
+                     {"Content-Type": "application/json", "X-Request-ID": name, **(headers or {})})
         response = conn.getresponse()
         data = response.read().decode()
         if response.getheader("Content-Type", "").startswith("text/event-stream"):

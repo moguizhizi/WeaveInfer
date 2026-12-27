@@ -79,10 +79,41 @@ inline ExecutorCommand ReadPlan(BodyReader &in) {
     return cmd;
 }
 
+/** 空计算列表只允许携带完整的独立释放记录，普通批次及其应答均不带此标记。 */
+inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
+
+/** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
+inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
+    if (point.computed > 2048 || point.accepted > 2048)
+        throw std::invalid_argument("invalid allocation release progress");
+    Put32(out, kReleaseAllocation);
+    Put32(out, point.computed);
+    Put64(out, point.accepted);
+}
+
+/** 校验标记及单卡位置范围。重建历史期间两类进度互相独立。 */
+inline ReleasePoint ReadReleasePoint(BodyReader &in) {
+    if (in.U32() != kReleaseAllocation) throw std::runtime_error("missing allocation release marker");
+    const ReleasePoint point{in.U32(), in.U64()};
+    if (point.computed > 2048 || point.accepted > 2048)
+        throw std::runtime_error("invalid allocation release progress");
+    return point;
+}
+
 /** 仅传输当前命令需要的数据，不在 Decode 重发输入序列或设备地址。 */
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
+    if (cmd.release) {
+        if (cmd.op != ExecutorOp::ExecuteBatch || !cmd.key.generation || cmd.key.uuid == RequestId{} ||
+            cmd.start || cmd.count || cmd.step || cmd.trace || cmd.phase != Phase::Prefill ||
+            !cmd.prompt.empty() || cmd.capacity || cmd.reason != FinishReason::NONE)
+            throw std::invalid_argument("invalid standalone allocation release");
+        Put32(out, 0);
+        PutKey(out, cmd.key);
+        PutReleasePoint(out, *cmd.release);
+        return out;
+    }
     switch (cmd.op) {
         case ExecutorOp::LoadModel:
             for (const auto *text : {&cmd.modelType, &cmd.modelDir}) {
@@ -154,8 +185,14 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             break;
         }
         case ExecutorOp::ExecuteBatch: {
-            if (in.U32() != 1) throw std::runtime_error("unsupported batch size");
-            cmd = ReadPlan(in);
+            const auto count = in.U32();
+            if (!count) {
+                cmd.key = in.Key();
+                cmd.release = ReadReleasePoint(in);
+            } else {
+                if (count != 1) throw std::runtime_error("unsupported batch size");
+                cmd = ReadPlan(in);
+            }
             break;
         }
         case ExecutorOp::EndRequest:
@@ -213,6 +250,7 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
     } else if (!reply.weights.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
     }
+    if (cmd.release) PutReleasePoint(out, *cmd.release);
     return out;
 }
 
@@ -231,10 +269,11 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                            cmd.op == ExecutorOp::ClearCache;
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) || reply.usage.pages > 16 ||
-        (cmd.op == ExecutorOp::ExecuteBatch && (reply.computed != uint64_t(cmd.start) + cmd.count ||
+        (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
          reply.usage.slots != 1 || (cmd.step ? reply.token >= reply.vocab : reply.token != 0))) ||
+        (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed || reply.usage.slots != 1)) ||
-        ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
+        ((cmd.release || cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
           cmd.op == ExecutorOp::LoadModel) && (reply.computed || reply.usage.pages ||
           reply.usage.slots || reply.usage.bytes)))
         throw std::runtime_error("invalid executor progress or usage");
@@ -253,6 +292,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         for (uint32_t i = 0; i < slices; ++i)
             reply.weights.push_back({in.Text(), in.U64(), in.U64(), in.U64(), in.U64()});
     }
+    if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
+        throw std::runtime_error("allocation release progress mismatch");
     in.Finish();
     return reply;
 }
@@ -265,7 +306,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
-        if (it->op != ExecutorOp::ExecuteBatch || it->key.uuid == RequestId{} || !it->key.generation ||
+        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
             throw std::invalid_argument("invalid or duplicate batch item");

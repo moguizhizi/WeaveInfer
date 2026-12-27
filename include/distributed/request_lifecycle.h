@@ -108,6 +108,21 @@ public:
     }
 
     /**
+     * 为单卡重算路径构造已正式抢占的本代释放指令。仅协调线程在同步提交前调用。
+     * @return 带已确认进度的独立计划。未分配、已确认保留、已释放或多卡请求均拒绝。
+     */
+    ExecutorCommand PlanPreemptRelease() const {
+        Require(State::Waiting);
+        if (resources.size() != 1 || resources.front().status != Resource::InUse ||
+            resources.front().resumeReady || HasPendingStep() || progress.planned != progress.computed)
+            throw std::logic_error("no preempted TP1 allocation to release");
+
+        ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
+        cmd.release = ReleasePoint{progress.computed, progress.generated};
+        return cmd;
+    }
+
+    /**
      * 登记本卡原资源可继续使用的确认，仅供保留本次分配时使用。
      * @param ack 已按指令序号关联的本次暂停确认，含请求 UUID 和资源代次。
      * @param rank 已核实缓存、下一步输入与位置均有效的 Worker。
@@ -182,7 +197,7 @@ public:
     void Submitted(const ExecutorCommand &cmd, bool opening = false) {
         Require(State::Running);
         CheckKey(cmd.key);
-        if (cmd.op != ExecutorOp::ExecuteBatch || ahead || cmd.start != progress.planned || !cmd.count ||
+        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || ahead || cmd.start != progress.planned || !cmd.count ||
             cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
             throw std::logic_error("invalid generation range");
 
@@ -214,7 +229,7 @@ public:
      */
     bool ForwardCompleted(const ExecutorCommand &cmd, uint32_t end) {
         CheckKey(cmd.key);
-        if (cmd.op != ExecutorOp::ExecuteBatch || !cmd.count || uint64_t(cmd.start) + cmd.count != end)
+        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || !cmd.count || uint64_t(cmd.start) + cmd.count != end)
             throw std::logic_error("invalid completed range");
         if (state != State::Running || end <= progress.computed) return false;
         if (!current || current->start != cmd.start || current->end != end ||

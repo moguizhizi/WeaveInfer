@@ -128,6 +128,19 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     Run(load);
 }
 
+void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
+    const auto cmd = request.PlanPreemptRelease();
+    try {
+        // 通信层已逐项核对释放标记、原代次、进度和零占用。没有应答时绝不恢复预算。
+        group.ExecuteModel(cmd);
+        request.Quiescent(cmd.key, 0);
+        request.Released(cmd.key, 0);
+    } catch (...) {
+        request.Lost(cmd.key, 0);
+        throw;
+    }
+}
+
 ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
                                     const std::vector<uint32_t> &accepted, uint32_t capacity) {
     if (!request.CanInitialize()) throw std::logic_error("request is not awaiting a new allocation");

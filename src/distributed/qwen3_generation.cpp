@@ -121,6 +121,7 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
             checkActive = false;
             break;
         case ExecutorOp::ExecuteBatch:
+            if (cmd.release) throw std::logic_error("legacy protocol cannot release a preempted allocation");
             if (cmd.phase == Phase::Prefill) {
                 if (cmd.start || cmd.count != cmd.prompt.size() || cmd.step != 1 || input.previous)
                     throw std::logic_error("invalid Qwen3 initial batch");

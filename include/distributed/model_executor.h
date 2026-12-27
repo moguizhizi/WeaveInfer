@@ -172,6 +172,21 @@ struct DeviceBuffer {
     uint64_t bytes{};                 ///< 有效字节长度。
     std::function<void()> wait;       ///< 读取前建立依赖，已就绪时可省略。
 };
+/** 正式抢占时的已确认边界。重算途中已接受的输出可能多于本代已处理的输入。 */
+struct ReleasePoint {
+    uint32_t computed{}; ///< 当前代已确认的连续输入长度，不计下一步待送入的 Token。
+    uint64_t accepted{}; ///< 请求所有代次累计接受的采样步数，重算历史不递增。
+
+    /** 同一代的重复回收只接受相同的进度。 */
+    bool operator==(const ReleasePoint &other) const {
+        return computed == other.computed && accepted == other.accepted;
+    }
+};
+/** 调度器已保留历史后，Worker 仅归还指定的一次分配，不结束逻辑请求。 */
+struct AllocationRelease {
+    RequestKey key;     ///< 本次抢占涉及的 UUID 和分配代次。
+    ReleasePoint point; ///< 执行器释放前必须核对的进度副本。
+};
 /** 有序执行计划。显式设备输入为空时由执行器从本卡请求记录组装。 */
 struct BatchInput {
     std::vector<BatchItem> items; ///< 覆盖批内所有输入位置。
@@ -179,6 +194,7 @@ struct BatchInput {
     DeviceBuffer tokens{};        ///< 可选 uint32[T]。
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
+    std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -202,9 +218,16 @@ struct ItemProgress {
     ResourceUsage released;            ///< 已归还资源。
     std::optional<uint32_t> logitsRow; ///< 在分数矩阵内的行号。
 };
+/** 本卡实际完成的归还与解除引用。 */
+struct ReleaseInfo {
+    RequestKey key;                     ///< 已完成的代次。
+    std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
+    std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
+};
 /** 原任务顺序下的结果，允许独立报告单项故障。 */
 struct BatchReport {
     std::vector<std::pair<RequestKey, Result<ItemProgress>>> items; ///< 逐项已确认进度。
+    std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {
@@ -215,12 +238,6 @@ struct BatchSubmission {
 struct EndParams {
     RequestKey key;       ///< 待释放分配。
     FinishReason reason;  ///< 已确定的结束原因。
-};
-/** 本卡实际完成的归还与解除引用。 */
-struct ReleaseInfo {
-    RequestKey key;                     ///< 已完成的代次。
-    std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
-    std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
 };
 /** 明确指定查询范围，避免正常执行隐式查询全组。 */
 enum class QueryScope { Model, Request, Resources };

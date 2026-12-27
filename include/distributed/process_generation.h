@@ -30,6 +30,13 @@ struct GenerationCleanupFailure {
 };
 
 /**
+ * 在正式抢占后同步归还单卡当前分配，保留逻辑请求及其输出进度。
+ * @param group 具备独立释放能力的 TP1 进程组。
+ * @param request 已在等待队列中的原请求。通信或回执异常时隔离本代占用并向上抛错。
+ */
+void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
+
+/**
  * 为独立初始化协议构造本代唯一一次历史输入。复用原分配时禁止再次创建上下文。
  * @param request 已准入且尚未提交分配的请求。
  * @param prompt 首次接收的提示词 ID。

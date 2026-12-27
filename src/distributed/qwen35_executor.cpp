@@ -155,7 +155,12 @@ class DenseExecutor final : public IModelExecutor {
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
     using ReceiptKey = std::pair<RequestId, uint64_t>;
     using Clock = std::chrono::steady_clock;
-    std::map<ReceiptKey, ReleaseInfo> released;  ///< 最近已确认的各代次回执，不持有设备资源。
+    /** 实例内按 UUID 和资源代次短期保存一次释放结果，拒绝冲突的抢占重放。 */
+    struct Receipt {
+        ReleaseInfo info;                     ///< 本代已归还的上下文标识，不再引用设备存储。
+        std::optional<ReleasePoint> preempt;  ///< 仅抢占时保存暂停边界，空值表示正常收尾。
+    };
+    std::map<ReceiptKey, Receipt> released;  ///< 最近已确认的各代次回执，不持有设备资源。
     std::deque<std::pair<Clock::time_point, ReceiptKey>> expiry;  ///< 回执按到期时刻排列，卸载后清空。
     bool isolated{};                      ///< 故障后锁定本实例，拒绝续算及按旧页表核销资源，等待进程组回收。
 
@@ -292,6 +297,7 @@ public:
         try {
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
+            info.enabled.push_back("preempt_release");
             const auto &config = next.config;
             const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
             const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
@@ -661,14 +667,87 @@ private:
         return progress;
     }
 
+    /**
+     * 核对本代最后一次访问和实际页归属，统一归还请求独占的本卡上下文。
+     * @param request 本次要归还的请求身份和资源代次。
+     * @param reason 用于收尾诊断。独立抢占计划没有终止原因。
+     * @param preempt 抢占时核对已完成输入和采样边界，普通收尾不携带。
+     * @return 首次完成或历史回执。设备访问和页归属存疑时隔离本实例。
+     */
+    Result<ReleaseInfo> ReleaseAllocation(const RequestKey &request, FinishReason reason,
+                                          std::optional<ReleasePoint> preempt) {
+        RetireReceipts();
+        const ReceiptKey key{request.uuid, request.generation};
+        if (auto found = released.find(key); found != released.end()) {
+            if (preempt && !(preempt == found->second.preempt))
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "conflicting release boundary", request};
+            return found->second.info;
+        }
+        if (isolated)
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache", request};
+        auto result = Lookup(request);
+        if (auto *error = std::get_if<ExecutorError>(&result)) return *error;
+        auto *current = std::get<Request *>(result);
+        if (preempt && (current->position.Confirmed() != preempt->computed || current->nextStep - 1 != preempt->accepted))
+            return ExecutorError{Code::INVALID_STATE, Scope::Request, "unconfirmed preemption progress", request};
+
+        auto status = cudaDeviceSynchronize();
+        if (status != cudaSuccess) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                 cudaGetErrorString(status), request, int(status)};
+        }
+        if (!CheckOwnership(false)) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                 "invalid cache ownership before release", request};
+        }
+
+        const auto handle = current->handle;
+        const auto confirmed = current->position.Confirmed();
+        const auto pages = current->pages.size();
+        active.erase(request.uuid);
+        if (pages && !CheckOwnership(true)) {
+            isolated = true;
+            return ExecutorError{Code::RELEASE_FAILED, Scope::Worker,
+                                 "unconfirmed per-request KV release", request};
+        }
+
+        ReleaseInfo info{request, {{kContextPool, handle}}, {}};
+        released.emplace(key, Receipt{info, preempt});
+        expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
+        if (!releaseTraceDir.empty()) {
+            const auto remaining = Usage();
+            std::ostringstream record;
+            WriteRequestId(record, request.uuid);
+            record << ' ' << request.generation << ' ' << handle << ' ' << uint32_t(reason)
+                   << ' ' << confirmed << ' ' << pages << ' ' << remaining.slots << ' ' << remaining.pages;
+            std::fprintf(stderr, "%s %s\n", preempt ? "QWEN35_PREEMPT_RELEASE" : "QWEN35_RELEASE",
+                         record.str().c_str());
+        }
+        return info;
+    }
+
 public:
     /**
      * 先完成整批资源与身份检查，再逐项调用单请求前向，结果行按需要采样的请求紧凑排列。
-     * @param input 有序计算区间。Prefill 从请求本地输入读取，Decode 按出现顺序消费本卡 ID。
+     * @param input 独立的抢占释放计划或有序计算区间。Prefill 读取本地输入，Decode 使用本卡 ID。
      * @return 校验不通过时不触碰任何缓存。执行故障由完成句柄反馈，整批禁止重放。
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+        if (input.release) {
+            if (!input.items.empty() || input.localTokens || input.uncachedPosition ||
+                input.tokens.data || input.tokens.bytes || input.tokens.wait ||
+                input.positions.data || input.positions.bytes || input.positions.wait)
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "mixed allocation release"};
+
+            auto result = ReleaseAllocation(input.release->key, FinishReason::NONE, input.release->point);
+            if (auto *error = std::get_if<ExecutorError>(&result)) return *error;
+            BatchReport report;
+            report.release = std::move(std::get<ReleaseInfo>(result));
+            return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
+        }
         if (input.items.empty() || input.items.size() > plan.capacity.slots ||
             input.tokens.data || input.positions.data || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected local batch items"};
@@ -732,54 +811,11 @@ public:
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }
 
-    /** 同步确认本卡最后一次访问，再销毁请求缓存。重复通知只返回原回执。 */
+    /** 正常收尾必须携带结束原因。抢占经独立执行计划归还分配。 */
     Completion<ReleaseInfo> EndRequest(EndParams p) override {
         if (p.reason == FinishReason::NONE)
             return Completion<ReleaseInfo>(ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing reason", p.key});
-        RetireReceipts();
-        const ReceiptKey key{p.key.uuid, p.key.generation};
-        if (auto found = released.find(key); found != released.end()) return Completion<ReleaseInfo>(found->second);
-        // 已有回执仍可幂等返回。隔离后不能用最后一次确认的页表证明本轮写入已归还。
-        if (isolated)
-            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
-                                            "isolated Qwen3.5 cache", p.key});
-        auto result = Lookup(p.key);
-        if (auto *error = std::get_if<ExecutorError>(&result)) return Completion<ReleaseInfo>(*error);
-        auto *current = std::get<Request *>(result);
-        auto status = cudaDeviceSynchronize();
-        if (status != cudaSuccess) {
-            isolated = true;
-            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
-                                            cudaGetErrorString(status), p.key, int(status)});
-        }
-        if (!CheckOwnership(false)) {
-            isolated = true;
-            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
-                                            "invalid cache ownership before release", p.key});
-        }
-
-        const auto handle = current->handle;
-        const auto confirmed = current->position.Confirmed();
-        const auto pages = current->pages.size();
-        active.erase(p.key.uuid);
-        if (pages && !CheckOwnership(true)) {
-            isolated = true;
-            return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker,
-                                            "unconfirmed per-request KV release", p.key});
-        }
-
-        ReleaseInfo info{p.key, {{kContextPool, handle}}, {}};
-        released.emplace(key, info);
-        expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
-        if (!releaseTraceDir.empty()) {
-            const auto remaining = Usage();
-            std::ostringstream record;
-            WriteRequestId(record, p.key.uuid);
-            record << ' ' << p.key.generation << ' ' << handle << ' ' << uint32_t(p.reason)
-                   << ' ' << confirmed << ' ' << pages << ' ' << remaining.slots << ' ' << remaining.pages;
-            std::fprintf(stderr, "QWEN35_RELEASE %s\n", record.str().c_str());
-        }
-        return Completion<ReleaseInfo>(std::move(info));
+        return Completion<ReleaseInfo>(ReleaseAllocation(p.key, p.reason, std::nullopt));
     }
 
     /** 查询本卡已确认的位置和占用，不触发计算。 */

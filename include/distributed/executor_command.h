@@ -28,6 +28,7 @@ struct ExecutorCommand {
     bool trace{};                       ///< 只有显式诊断才回传 FP32 分数。
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。
+    std::optional<ReleasePoint> release{}; ///< 仅 ExecuteBatch 可单独归还本代分配，不携带计算或结束原因。
 };
 
 /**

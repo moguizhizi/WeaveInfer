@@ -58,7 +58,7 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCom
 }
 
 std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
-    if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch)) {
+    if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw std::runtime_error("no model loaded");
         const auto plans = protocol::DecodePlans(payload);
         return protocol::EncodePlanReplies(plans, Execute(plans));
@@ -111,11 +111,15 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt});
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step});
             break;
         }
         case ExecutorOp::ExecuteBatch:
-            throw std::logic_error("unexpected batch dispatch");
+            if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
+                                          "preempt_release") == model.enabled.end())
+                throw std::logic_error("unsupported allocation release");
+            sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release});
+            break;
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             sync_worker::ConfirmRelease(active, cmd.key, Completed(end));

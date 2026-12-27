@@ -13,6 +13,7 @@ struct ActiveRequest {
     BeginInfo begin;                ///< 本次分配的身份、上下文和已确认占用，不随批次换序移动。
     uint32_t computed{};            ///< 已确认的连续输入长度，提交计算时不提前推进。
     std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
+    uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -38,6 +39,31 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
 }
 
 /**
+ * 独立提交一次抢占释放。旧代或已移除的请求只能由执行器的历史回执证明已释放。
+ * @param active 本卡活动上下文，核对成功前不撤销本代引用。
+ * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
+ * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
+ */
+inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
+    const auto found = active.find(release.key.uuid);
+    if (found != active.end()) {
+        const auto &req = found->second;
+        if (req.begin.key.generation < release.key.generation ||
+            (req.begin.key == release.key &&
+             (req.computed != release.point.computed || req.accepted != release.point.accepted)))
+            throw std::runtime_error("unexpected preemption boundary");
+    }
+
+    BatchInput input;
+    input.release = release;
+    auto submission = Require(executor.ExecuteBatch(std::move(input)));
+    auto report = Completed(submission.completion);
+    if (submission.logits || !report.items.empty() || !report.release)
+        throw std::runtime_error("missing or mixed preemption receipt");
+    ConfirmRelease(active, release.key, *report.release);
+}
+
+/**
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
  * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
  * @param active 控制线程当前持有的请求与本卡上下文。
@@ -50,7 +76,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
-        if (found == active.end() || !(found->second.begin.key == cmd.key) ||
+        if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
             !found->second.begin.context || cmd.start != found->second.computed)
             throw std::runtime_error("invalid worker execution key or position");
 
@@ -86,7 +112,8 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
         return item.sampleStep.has_value();
     }));
-    if (items.empty() || items.size() > kMaxLocalRequests || report.items.size() != items.size() ||
+    if (submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
+        report.items.size() != items.size() ||
         bool(logits) != bool(rows))
         throw std::runtime_error("unexpected completed batch");
     if (logits && (!vocab || logits->rows.size() != rows || logits->vocabBegin || logits->vocabCount != vocab ||
@@ -143,7 +170,10 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         auto &req = *targets[i];
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
-        if (items[i].sampleStep) req.sample = replies[i].token;
+        if (items[i].sampleStep) {
+            req.sample = replies[i].token;
+            req.accepted = *items[i].sampleStep;
+        }
     }
     return replies;
 }

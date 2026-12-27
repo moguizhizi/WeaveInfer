@@ -529,6 +529,97 @@ struct BudgetDriver {
 };
 
 /**
+ * 通过正式预算和编解码路径验证整页容量、预热开销及单请求与整卡的不同上限。
+ * @param name 独立主机用例名，使用可控读数，不触发设备加载。
+ */
+void KVBudget(const std::string &name) {
+    const auto kv = FullHistoryKV::Plan(2048, 128, 1, 2);
+    BudgetDevice d;
+    d.reading = {10000, 10000};
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{d}};
+    const auto plan = memory.BeginLoad(4);
+    // 预热使用 5000 字节，其中已有 4096 字节 KV，实际权重至少占 800 字节。
+    d.reading.free = 5000;
+    auto available = [&] { return memory.KVBytes(plan, 800, 256, 4096); };
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    ExecutorReply reply;
+    reply.vocab = 42;
+    reply.kvPages = 30;
+    auto roundtrip = [&](const ExecutorCommand &cmd) {
+        return protocol::DecodeReply(cmd, protocol::EncodeReply(cmd, reply));
+    };
+
+    if (name == "kv_growth") {
+        Check(available() == 7836 && kv.PagesWithin(available(), 128) == 30, "bad page budget");
+    } else if (name == "kv_driver") {
+        d.reading.free = 500;
+        Check(available() == 3336, "external allocation ignored");
+        Reject([&] { kv.PagesWithin(available(), 128); });
+    } else if (name == "kv_free") {
+        d.reading.free = 128;
+        auto restricted = plan;
+        restricted.before.free = 6000;
+        restricted.modelStorageLimit = 5996;
+        Check(memory.KVBytes(restricted, 800, 256, 4096) == 3964, "free limit ignored");
+    } else if (name == "kv_weight_floor") {
+        d.reading.free = 5800;
+        Check(available() == 7940, "weight undercounted");
+    } else if (name == "kv_stable") {
+        d.reading.free = 5000 + 4096 - 7680;
+        Check(memory.KVBytes(plan, 800, 256, 7680) == 7836, "pool counted twice");
+        memory.PlanRemaining(plan, 800, {7680, 0, 0}, {128, 128});
+        Check(memory.RemainingBytes() == 160, "invalid final balance");
+        Reject(available);
+    } else if (name == "kv_rounding") {
+        d.reading.free = 5000 + 4096 - 7680 - 200;
+        Check(kv.PagesWithin(memory.KVBytes(plan, 800, 256, 7680), 128) == 29, "overhead ignored");
+    } else if (name == "kv_no_state_room") {
+        Check(memory.KVBytes(plan, 800, UINT64_MAX, 4096) == 0, "state reserve wrapped");
+    } else if (name == "kv_bad_total") {
+        ++d.reading.total;
+        Reject(available);
+    } else if (name == "kv_bad_capacity") {
+        d.reading.free = 6000;
+        Reject(available);
+    } else if (name == "kv_min") {
+        Check(kv.PagesWithin(4096, 128) == 16, "minimum rejected");
+    } else if (name == "kv_partial") {
+        Check(kv.PagesWithin(4351, 128) == 16, "partial page counted");
+    } else if (name == "kv_page_limit") {
+        Reject([&] { kv.PagesWithin(UINT64_MAX, 128); });
+    } else if (name == "kv_legacy") {
+        reply.kvPages = 0;
+        Check(!roundtrip(load).kvPages, "invented load capacity");
+    } else if (name == "kv_receipt") {
+        reply.weights.push_back({"q", 0, 1, 0, 2});
+        const auto result = roundtrip(load);
+        Check(result.kvPages == 30 && result.weights.size() == 1, "missing capacity or weight receipt");
+    } else if (name == "kv_corrupt") {
+        auto frame = protocol::EncodeReply(load, reply);
+        frame[frame.size() - 12] ^= 1;
+        Reject([&] { protocol::DecodeReply(load, frame); });
+    } else if (name == "kv_too_small") {
+        auto frame = protocol::EncodeReply(load, reply);
+        frame[frame.size() - 8] = 15;
+        Reject([&] { protocol::DecodeReply(load, frame); });
+    } else if (name == "kv_wrong_op") {
+        Reject([&] { roundtrip({ExecutorOp::QueryState}); });
+    } else if (name == "kv_combined") {
+        reply.kvPages = 0;
+        reply.usage = {18, 2, 0};
+        Check(roundtrip({ExecutorOp::QueryState}).usage.pages == 18, "limited to one request");
+    } else if (name == "kv_combined_max") {
+        reply.kvPages = 0;
+        reply.usage = {33, 2, 0};
+        Reject([&] { roundtrip({ExecutorOp::ClearCache}); });
+    } else if (name == "kv_single_max") {
+        reply.kvPages = 0;
+        reply.usage = {17, 1, 0};
+        Reject([&] { roundtrip({ExecutorOp::QueryState, {{1}, 1}}); });
+    } else throw std::invalid_argument("unknown KV budget case");
+}
+
+/**
  * 复用正式的状态池计划和加载预算，分别核对槽位需求、各池缺口和临时空间。
  * @param name 独立主机用例名，以字节为单位构造边界，不分配设备内存。
  */
@@ -876,7 +967,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     load.modelDir = model;
     load.modelType = "qwen3_5";
     load.requestSlots = 2;
-    const auto vocab = group.ExecuteModel(load).vocab;
+    const auto loaded = group.ExecuteModel(load);
+    const auto vocab = loaded.vocab;
     Check(vocab > 3500, "test prompt exceeds vocabulary");
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
@@ -897,10 +989,10 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
     auto begin = [&](RequestKey key, uint32_t first, size_t length) {
         ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
-        cmd.capacity = 132;
+        cmd.capacity = exitMode == "kv_budget" ? 1025 : 132;
         cmd.prompt.resize(length);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
-        if (!exitMode.empty() && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         const auto reply = group.ExecuteModel(cmd);
         Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
     };
@@ -929,6 +1021,27 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         out.flush();
     };
 
+    if (exitMode == "kv_budget") {
+        Check(loaded.kvPages >= 18, "device test needs at least 18 pages per pool");
+        const RequestKey a{{1}, 1}, b{{2}, 1};
+        begin(a, 1000, 1024);
+        begin(b, 2000, 1024);
+        batch({Item(a, Phase::Prefill, 0, 512, 0), Item(b, Phase::Prefill, 0, 512, 0)});
+        usage(2, 8);
+        batch({Item(b, Phase::Prefill, 512, 512, 1), Item(a, Phase::Prefill, 512, 512, 1)});
+        usage(2, 16);
+        batch({Item(a, Phase::Decode, 1024, 1, 2), Item(b, Phase::Decode, 1024, 1, 2)});
+        usage(2, 18);
+        end(a);
+        usage(1, 9);
+        end(b);
+        usage(0, 0);
+        std::cout << "QWEN35_KV_PAGES " << loaded.kvPages << '\n';
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (!exitMode.empty()) {
         // A、B 的首个完整页输入相同。当前 TP1 关闭前缀复用，两份物理页均应独占。
         const RequestKey a{{1}, 1}, b{{2}, 1}, solo{{3}, 1};
@@ -1031,6 +1144,16 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--kv-budget") {
+            KVBudget(argv[2]);
+            std::cout << "QWEN35_KV_BUDGET_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--kv-budget-device") {
+            Exercise(argv[2], argv[3], argv[4], false, "kv_budget");
+            std::cout << "QWEN35_KV_BUDGET_PASS tp1_kv_budget\n";
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {
             RejectedPlan(argv[2]);
             std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';

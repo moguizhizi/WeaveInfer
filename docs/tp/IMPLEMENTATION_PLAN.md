@@ -886,7 +886,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 **协议兼容。** 就绪帧含整数 `session_multiplex=1` 时采用并发协议。连接序号从 1 连续递增。生成请求携带内部 UUID，Token、负载、最终应答都回显该标识。取消使用原序号与 UUID，不占新序号。收到最终应答后迟到的取消不再生效。未协商并发能力时仍按原协议逐次收发，旧客户端可以继续使用四字节取消数据报。独立命令行和默认推理入口保持原选择逻辑。
 
-**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 12 项 Python 用例。加 `--build` 并指定已有产物目录执行 8 项 C++ 主机用例。两类检查分别记录在主表，均不覆盖真实 GPU 调度。
+**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 12 项 Python 用例。加 `--build` 并指定已有产物目录执行本节 8 项收发用例及[等待队列的 6 项主机用例](#generation-queue)。两类检查分别记录在主表，均不覆盖真实 GPU 调度。
 
 <a id="http-admission"></a>
 
@@ -905,3 +905,20 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 **兼容范围。** 旧会话和未迁移的副本池继续使用原队列或预约机制，另受原队列容量限制。并发路径的 `--tp-queue-size` 仅供连接读入保护，已转发的请求不再占用读入名额。默认不限制未结束请求数时，连接、线程和内存仍受系统可用资源约束。C++ 副本内准入及多请求执行另行验证。
 
 [后台检查](../../test/distributed/launch_qwen35_process.sh)使用 `--http-admission-only --fixtures-only`。用例范围见[入口模拟](../../project/TODO.md#tp-04l5a3)。
+
+<a id="generation-queue"></a>
+
+### 6.4 单卡副本的等待队列与步间取消
+
+Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在生成时，B 可以在计算步之间完成校验、入队或取消。B 取得运行名额时沿用入队时创建的生命周期记录。兼容协议仍逐次执行，单次命令行调用不经过服务队列。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [服务线程](../../tools/src/tp_service_io.h)，C++ | 在交接锁内移交完整生成消息及取消序号，遇到管理命令停止取新请求。活动取消标记保留到最终应答 |
+| [会话入口](../../tools/src/tp_generate.cpp)和[消息交接](../../tools/src/tp_generation_queue.h)，C++ | 控制线程解析固定输入，保存响应上下文。非法输入和等待取消单独返回未分配回执，不读取其他请求的 KV 状态 |
+| [公共生成会话](../../src/distributed/process_generation.cpp)，C++ | 按副本分配首次入队序号，按序取出队首。连接序号用于取消查找与应答，UUID 用于请求身份。运行请求继续通过原有计算、采样和归还流程结束 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++，及[测试入口](../../test/distributed/run_session_io.py)，Python | 检查器用套接字驱动正式队列，仅模拟设备回执。Python 按用例核对开始顺序、步数及结束次数并记录结果 |
+
+**边界。** 等待取消不向 Worker 发送初始化或回收指令。已取出队首的请求在初始化前再次检查取消，设备分配后按实际资源归还。控制线程在确认前一笔通信后处理已到达事件，不在等待设备回执时改动生命周期。清缓存和卸载不能越过已有等待请求。现有单卡长度与采样能力校验保持不变，后续仍需接入容量准入、运行集合、多请求组批与抢占重排。
+
+**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only --build` 并指定已有产物目录。第 6.2 节的 8 项收发检查与[新增 6 项队列检查](../../project/TODO.md#tp-04l5b1)分别判定。仅运行 Python 模拟用例无法验证 C++ 队列。

@@ -513,3 +513,30 @@ test/distributed/launch_qwen35_process.sh --batch-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --batch-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --batch-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-peer-exit"></a>
+
+### 4.17 同批请求退出后其他请求续算
+
+[TP-04E2](../../project/TODO.md#tp-04e2) 先验证独占页路径。A、B 的前 128 个 Token 相同，后缀分别有 1、2 个 Token。当前稠密 TP1 关闭前缀复用，两个请求各持有两个物理页。实际共享的只读前缀需要另做[共享引用验收](../../project/TODO.md#tp-04e2c)。
+
+| 执行顺序 | 验收条件 |
+| --- | --- |
+| A、B 分块 Prefill，第二轮交换位置 | 两条输入都完成预填充，各取得第一个采样结果 |
+| A 达到长度上限、被取消或提交前发现单项参数错误 | 三个场景独立运行。错误场景把 B 排在 A 之前，令 A 的计算长度为零，检查整批没有执行 |
+| 两次通知结束 A | 只产生一次实际回收记录。A 释放两页，B 仍有一个活动槽、两个原有页，已计算位置为 130 |
+| B 继续两步 Decode，随后独立重放 B | 每次结束后活动槽和页数都归零。按相同分块比较 B 的三个生成 Token，以及四段同输入历史的有效缓存 |
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [计划校验](../../src/distributed/executor_protocol.h)与[进程组](../../include/distributed/process_group.h) | C++ 在发送前先检查整批身份、指令和诊断模式。只有身份唯一且仅一个成员的阶段值、计算长度或范围非法时，才向调用方返回带 UUID 和资源代次的异常。调用方须确认当前代次后收尾，并重新安排其他请求。身份冲突、多项错误均拒绝整批，不单独归责 |
+| [正式进程组检查器](../../test/distributed/qwen35_index_check.cpp) | C++ 在两次提交间触发退出，查询状态仅用于验收。Worker 沿用现有 C++ 本卡资源归属检查、CUDA C++ 混合前向和贪心采样。发送后发生的设备写入失败仍按[故障隔离](#qwen35-cache-failure)处理。在途取消见 [TP-04S5](../../project/TODO.md#tp-04s5) |
+| [后台启动](../../test/distributed/launch_qwen35_process.sh)与[证据检查](../../test/distributed/run_qwen35_peer.py) | Bash 启动，Python 核对前向与回收顺序、索引、实际输入及采样归属。复用[批次对照](#qwen35-batch-ownership)的三级生成判定及 NumPy 张量对照。改写历史 KV、串用页、进度或归还错误直接失败 |
+
+三条命令依次运行合成证据检查、已有 C++ 主机程序、已有稠密 TP1 进程组程序。主机用例不启动 Worker。
+
+```bash
+test/distributed/launch_qwen35_process.sh --peer-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

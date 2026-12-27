@@ -22,7 +22,7 @@ PLAN = re.compile(r"WORKER_KV_BUDGET gpu=(\d+) current=(\d+) page_bytes=(\d+) av
 BATCHES = (((1, 0, 512), (2, 0, 512)), ((2, 512, 512), (1, 512, 512)), ((1, 1024, 1), (2, 1024, 1)))
 
 
-def audit(log, stdout, layout, row, vocab):
+def audit(log, stdout, layout, row, vocab, *, legacy_fixture=False):
     """/**
      * 将各次整页预算、最终物理占用与协调器收到的可用页数对照。
      * @param log 正式检查器的 Worker 诊断文件。
@@ -30,8 +30,9 @@ def audit(log, stdout, layout, row, vocab):
      * @param layout 配置推导的逻辑页及两种活动状态的字节数。
      * @param row 保存每次容量变化及预热后余额。
      * @param vocab 有效词表大小，用于核对额外的多行分数矩阵。
+     * @param legacy_fixture 仅原合成样例省略排序空间，真实设备必须逐项核对。
      */"""
-    audit_budget(log, layout, 2, row, vocab=vocab)
+    audit_budget(log, layout, 2, row, vocab=vocab, legacy_fixture=legacy_fixture)
     data = row["startup"]
     page = layout[0]
     history = row["plans"] = []
@@ -106,7 +107,7 @@ def check_fixture(directory, name, row):
     copies = 0 if name == "no_reply" else 2 if name == "dup_reply" else 1
     stdout.write_text(f"QWEN35_KV_PAGES {pages + int(name == 'wrong_reply')}\n" * copies)
     try:
-        audit(log, stdout, (1024, 128, 256), row, 4)
+        audit(log, stdout, (1024, 128, 256), row, 4, legacy_fixture=True)
     except ValueError as exc:
         if not FIXTURES[name] or FIXTURES[name] not in str(exc):
             raise

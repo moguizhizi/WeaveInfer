@@ -55,7 +55,7 @@ def audit(directory, layout, row):
             raise ValueError(f"logical usage at {i}")
         if not total or total != samples[0][2] or free > total:
             raise ValueError(f"device readings at {i}")
-        if managed != 8 or remaining != samples[0][5] or managed + remaining > total:
+        if managed < 8 or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
             raise ValueError(f"managed allocation at {i}")
         if managed + kv + conv + state > total:
             raise ValueError(f"storage exceeds device at {i}")
@@ -116,7 +116,22 @@ def peak_balance(lines, data, layout, row, scratch):
     return cap - data["kv"]
 
 
-def audit_budget(log, layout, slots, row, *, require_peak=False, vocab=None):
+def sampling_bytes(lines, vocab):
+    """/** 按有效词表独立计算两段 256 字节对齐的 64 位键数组，计入设备报告的排序临时空间。 */"""
+    records = [line for line in lines if line.startswith("WORKER_SAMPLING_MEMORY")]
+    if len(records) != 1:
+        raise ValueError("missing or duplicate sampling workspace")
+    match = re.fullmatch(r"WORKER_SAMPLING_MEMORY vocab=(\d+) stride=(\d+) temporary=(\d+) bytes=(\d+)", records[0])
+    if not match:
+        raise ValueError("malformed sampling workspace")
+    columns, stride, temporary, total = map(int, match.groups())
+    if (columns != vocab or not 1 <= columns <= 250000 or stride != (columns * 8 + 255) // 256 * 256 or
+            not temporary or total != 2 * stride + temporary or total >= 2**64):
+        raise ValueError("invalid sampling workspace")
+    return total
+
+
+def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_fixture=False):
     """/**
      * 从本卡启动日志独立核对权重、各池预算及托管余额。仅用于默认比例的 TP1 Eager 普通推理。
      * @param log 包含实际 Worker 记录的文件。
@@ -124,9 +139,13 @@ def audit_budget(log, layout, slots, row, *, require_peak=False, vocab=None):
      * @param slots 本次加载指定的请求槽位数。
      * @param row 保存原始读数和独立核算结果。
      * @param require_peak 要求预热采样证据，历史合成记录可省略。
-     * @param vocab 多槽时从模型配置读取的有效词表大小，单槽无需额外的分数矩阵。
+     * @param vocab 从模型配置读取的有效词表大小，单槽同样需要排序空间。
+     * @param legacy_fixture 只用于原有不含排序工作区的合成预算样例。
      */"""
     lines = log.read_text().splitlines()
+    if legacy_fixture and row["backend"] != "python/fixture":
+        raise ValueError("cannot omit device sampling evidence")
+    sampler = row["sampling_bytes"] = 0 if legacy_fixture else sampling_bytes(lines, vocab)
     records = [line.split()[1:] for line in lines if line.startswith("WORKER_MEMORY ")]
     fields = ("gpu", "total", "before", "after", "engine", "weights", "kv", "conv", "recurrent", "managed", "remaining",
               "slots", "conv_slot", "recurrent_slot", "conv_temp", "recurrent_temp", "reserved")
@@ -155,15 +174,16 @@ def audit_budget(log, layout, slots, row, *, require_peak=False, vocab=None):
     remaining = engine - resident - reserve - data["managed"] - scratch
     if require_peak or any(line.startswith("WORKER_WARMUP_MEMORY") for line in lines):
         remaining = min(remaining, peak_balance(lines, data, layout, row, scratch))
-    if (not data["weights"] or data["managed"] != 4 * slots or
+    if (not data["weights"] or data["managed"] != 4 * slots + sampler or
             known + reserve + data["managed"] + scratch > min(engine, data["before"]) or
             data["remaining"] != remaining):
         raise ValueError("startup balance")
 
 
-def audit_startup(directory, row, vocab):
+def audit_startup(directory, row, vocab, *, legacy_fixture=False):
     """核对双槽 Worker 的启动日志并与首次请求前向之前的实际快照逐项比较。"""
-    audit_budget(directory / (row["case"] + ".stderr.log"), row["layout_bytes"], 2, row, vocab=vocab)
+    audit_budget(directory / (row["case"] + ".stderr.log"), row["layout_bytes"], 2, row, vocab=vocab,
+                 legacy_fixture=legacy_fixture)
     data = row["startup"]
     first = row["snapshots"][0]
     if [first[i] for i in (2, 4, 5, 6, 7, 8)] != [data[k] for k in (
@@ -212,7 +232,7 @@ def check_fixture(directory, name, row):
                        f"kv=16384 conv=0 recurrent=0 managed=8 remaining={remaining} "
                        "slots=2 conv_slot=128 recurrent_slot=256 conv_temp=0 recurrent_temp=0 reserved=768\n")
                 (directory / f"{name}.stderr.log").write_text(log)
-                audit_startup(directory, row, 4)
+                audit_startup(directory, row, 4, legacy_fixture=True)
     except ValueError as error:
         if not FIXTURES[name] or FIXTURES[name] not in str(error):
             raise

@@ -601,6 +601,28 @@ void WarmupMemoryBudget(const std::string &name) {
     WarmupMemory sample{3, 10000, 2000, 800, 4096, 128, 256};
     d.reading.free = 5000;
 
+    if (name == "sampler_exact" || name == "sampler_batch") {
+        // 峰值后可用 1000 字节，减去额外状态 128 和结果 4，批次与采样合计至多 868。
+        sample.batchScratch = name == "sampler_batch" ? 100 : 0;
+        const size_t sampler = 868 - sample.batchScratch;
+        plan.RecordWarmup(sample, sampler);
+        Check(memory.KVBytes(plan, 800, 256, 4096) == 4096, "sampling reservation leaked into KV");
+        memory.PlanRemaining(plan, 800, {4096, 0, 0}, {128, 128});
+        const auto result = memory.Allocate(4);
+        const auto scratch = memory.Allocate(sampler);
+        Check(!memory.RemainingBytes() && memory.AllocatedBytes() == sampler + 4, "wrong sampling balance");
+        memory.Release(scratch);
+        memory.Release(result);
+        Check(!memory.AllocatedBytes() && memory.RemainingBytes() == sampler + 4, "sampling refund failed");
+        return;
+    }
+    if (name == "sampler_short" || name == "sampler_overflow") {
+        sample.batchScratch = 100;
+        Reject([&] { plan.RecordWarmup(sample, name == "sampler_short" ? 769 : SIZE_MAX); });
+        Check(!plan.warmupKVLimit && plan.pending == 4 && !d.allocations, "published invalid sampling plan");
+        return;
+    }
+
     if (name == "driver") sample.minFree = 500;
     else if (name == "exact") sample.minFree = 1132;
     else if (name == "floor") sample.minFree = 9000;

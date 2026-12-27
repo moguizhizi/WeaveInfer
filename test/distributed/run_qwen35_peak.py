@@ -10,7 +10,8 @@ from run_qwen35_memory import audit_budget, storage_layout
 from run_qwen35_warmup import audit as audit_generation, probe as generate
 
 HOST = ("driver", "exact", "floor", "single", "short", "total", "invalid_reading", "few", "bad_state",
-        "overflow", "above_limit", "duplicate", "resize", "overrun", "managed", "steady", "exhausted")
+        "overflow", "above_limit", "duplicate", "resize", "overrun", "managed", "steady", "exhausted",
+        "sampler_exact", "sampler_short", "sampler_overflow", "sampler_batch")
 DEVICE = ("auto_full", "one", "small_chunk")
 FIXTURES = {
     "peak": "", "driver": "", "floor": "", "steady": "", "exact": "",
@@ -79,7 +80,7 @@ def fixture(directory, name, row):
     log.write_text("\n".join(lines) + "\n")
     expected = FIXTURES[name]
     try:
-        audit_budget(log, (1024, 128, 256), 2, row, require_peak=True, vocab=4)
+        audit_budget(log, (1024, 128, 256), 2, row, require_peak=True, vocab=4, legacy_fixture=True)
     except ValueError as error:
         if not expected or expected not in str(error):
             raise
@@ -105,7 +106,8 @@ def probe(args, directory, row, *, peer=False):
 def audit(directory, length, config, row):
     """/** 核对启动预算、每次扩容、实际块长和生成证据。 */"""
     root, = directory.glob("logs/*/session")
-    audit_budget(root / "native.stderr.log", storage_layout(config), 1, row, require_peak=True)
+    audit_budget(root / "native.stderr.log", storage_layout(config), 1, row, require_peak=True,
+                 vocab=config["vocab_size"])
     audit_generation(directory, length, row)
 
 

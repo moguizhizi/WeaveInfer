@@ -84,7 +84,7 @@ def audit(directory, config, log, token, row):
         common = pages[:16]
     row["decode_pages"] = common
     if row["case"] == "tp1_capacity":
-        audit_budget(log, storage_layout(config), 1, row)
+        audit_budget(log, storage_layout(config), 1, row, vocab=config["vocab_size"])
 
 
 def check_state_fixture(directory, name, row):
@@ -104,7 +104,7 @@ def check_state_fixture(directory, name, row):
                    f"recurrent_slot={255 if name == 'pool_recurrent' else 256} "
                    f"conv_temp={int(name == 'pool_temp')} recurrent_temp=0 reserved={reserve}\n")
     try:
-        audit_budget(log, (1024, 128, 256), slots, row, vocab=4)
+        audit_budget(log, (1024, 128, 256), slots, row, vocab=4, legacy_fixture=True)
     except ValueError as exc:
         if not FIXTURES[name] or FIXTURES[name] not in str(exc):
             raise

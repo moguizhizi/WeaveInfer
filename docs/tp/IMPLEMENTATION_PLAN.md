@@ -1370,3 +1370,18 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 - `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 使用 [C++ 设备检查器](../../test/distributed/vocabulary_logits_check.cpp) 直接从汇总进入正式采样。逐卡核对分数位模式和固定抽样结果，并验证短行与工作区不足时拒绝。见 [TP-04Ob1b](../../project/TODO.md#tp-04ob1b)。
 
 此处验证分数传输与候选选择。正式多卡生成还依赖组内采样路径选择、结果同步、缓存容量协调和进程入口接入，保持现有入口限制。
+
+<a id="tp-sampling-group"></a>
+
+### 7.6 组内选择采样卡和广播结果
+
+按[设计第 12.2 节](QWEN35_PROCESS_MIGRATION.md#tp-sampling)，一致性未经验证的普通 TP 组使用 Rank 0 采样并广播。例：同一请求在 Rank 0 使用槽 2，在 Rank 1 使用槽 0。两卡均按计划中的采样行顺序汇总分数。Rank 0 将选出的 ID 写到槽 2，广播直接写入 Rank 1 的槽 0。下一步各卡继续按本地请求映射读取。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [采样组](../../src/distributed/sampling_group.h)，C++、NCCL | 构造时检查设备和组身份，固定本卡是否计算、是否广播。单卡无需通信。独立采样路径只在检查器中显式验证，正式多卡路径没有通过验证前统一选择广播 |
+| [公共 Worker](../../src/distributed/executor_worker.cpp)，C++ | 仅实际采样的卡预留、申请、归还排序区，正温度时用请求原种子和已接受步数初始化随机流。接收卡不创建随机流。中间 Prefill 和本轮未执行的请求都不抽样。各卡保留本地结果槽和已接受步号 |
+| [采样器](../../src/distributed/executor_sampling.cu)，CUDA C++、CUDA Runtime | 只在选定卡提交贪心或随机采样。广播模式在同一线程默认流上将一个 FP32 结果从组内 Rank 0 传至各卡，随后逐卡回读校验。非法分数产生的无效 ID 也按同一顺序传递并拒绝。通信错误交给组故障处理 |
+| [设备检查器](../../test/distributed/vocabulary_logits_check.cpp)，C++ 与 [Python 对照](../../test/distributed/run_sampling_group.py) | 使用不同槽号、连续三步、均分及不均分词表。检查执行卡、排序空间、每步 53 位抽样整数、原始分数与 ID。恢复用例从第 8 步继续。各卡结果必须严格一致 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 提供 `--sampling-group-only`。用 `--fixtures-only` 验证[证据判定](../../project/TODO.md#tp-04ob3a)。用 `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 验证[设备采样与广播](../../project/TODO.md#tp-04ob3b)。两卡 8 例，四卡累计 16 例。逐卡检查器不涉及多进程启动、异步回报或真实模型续算。正式多卡生成仍需协调本卡容量和批次回执，保留入口限制。

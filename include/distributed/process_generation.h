@@ -1,4 +1,5 @@
 #pragma once
+#include "distributed/admission_queue.h"
 #include "distributed/process_group.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/startup_schedule.h"
@@ -133,11 +134,13 @@ public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
-                      ScheduleCandidate budget = ScheduleCandidate{1, 2048});
+                      ScheduleCandidate budget = ScheduleCandidate{1, 2048},
+                      AdmissionPolicy policy = AdmissionPolicy{});
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
-                      ScheduleCandidate budget = ScheduleCandidate{1, 2048});
+                      ScheduleCandidate budget = ScheduleCandidate{1, 2048},
+                      AdmissionPolicy policy = AdmissionPolicy{});
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -163,11 +166,13 @@ public:
      * @param uuid 在服务端分配的请求标识。通信层已排除同时活动的重复 UUID。
      * @param prompt 全局词表 Token ID，成功接收后由队列持有。
      * @param options 本次提交的固定生成参数。
+     * @param priority 服务已验证的优先级，FCFS 只接受零。
      * @return 副本内首次入队序号，从 1 开始。入队前拒绝不消耗序号。
      */
-    uint64_t Enqueue(uint32_t sequence, const std::string &uuid, std::vector<uint32_t> prompt, GenerationOptions options);
-    /** 取最早等待请求的通信序号。空队列返回 0，不转移记录所有权。 */
-    uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.begin()->second.sequence; }
+    uint64_t Enqueue(uint32_t sequence, const std::string &uuid, std::vector<uint32_t> prompt, GenerationOptions options,
+                     RequestPriority priority = RequestPriority{});
+    /** 取普通排序队首的通信序号。空队列返回 0，等待保护只在整轮规划中判定。 */
+    uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.at(queue.First()).sequence; }
     /** 仅取消尚未准入的提交。返回 false 表示当前不在等待队列，不能据此判定运行中的请求已结束。 */
     bool CancelWaiting(uint32_t sequence, const GenerationEvents *events = nullptr);
     /** 一次调度只推进一轮。仅在等待或运行集合非空时调用，失败时隔离未确认的资源。 */
@@ -209,11 +214,13 @@ private:
         RequestLifecycle request;     ///< 入队时建立的 UUID、代次和进度，排队期间无设备分配。
         std::vector<uint32_t> prompt; ///< 尚未传给 Worker 的输入 Token。
         GenerationOptions options;    ///< 校验通过的固定采样参数，取消时随记录销毁。
+        AdmissionTicket ticket{};     ///< 保留初始优先级、首次顺序和已等待时间，进入运行集合后暂停计时。
         GenerationResult result{};    ///< 已确认的输出历史。重算时作为输入，不产生重复输出。
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
         std::string error{};          ///< 取消或输出交付异常的原因，归还成功后随结果交付。
     };
-    std::map<uint64_t, Waiting> waiting; ///< 本副本唯一等待队列，按首次入队序号执行 FCFS。
+    AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
+    std::map<uint64_t, Waiting> waiting; ///< 按副本首次入队号查找唯一请求记录。
     std::map<uint32_t, uint64_t> positions; ///< 通信序号到排队序号的反查索引，取消或准入时移除。
     uint64_t lastOrder{}; ///< 本副本最近一次分配的入队序号，取消或取出后不回退。
     std::map<uint64_t, Waiting> running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。

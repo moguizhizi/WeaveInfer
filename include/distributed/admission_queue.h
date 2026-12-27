@@ -1,0 +1,155 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace weaveinfer::distributed {
+
+/** 一个推理副本的准入配置。启动后固定，不随请求携带给 GPU Worker。 */
+struct AdmissionPolicy {
+    bool priority{};                   ///< 默认 FCFS。开启后仅对等待请求排序和抢占对象选择生效。
+    uint32_t lookahead = 8;             ///< 首个受阻请求之后每轮最多再检查的请求数，零表示停止向后检查。
+    uint32_t protectionMs = 5000;       ///< 累计排队达到此毫秒数时获得保护资格，必须为正。
+};
+
+/**
+ * 协调器内部使用的有符号整数。JSON 通道用规范十进制文本传送，避免经 double 丢失相邻整数的顺序。
+ * 数值越小越优先。默认值零不需要服务层的额外授权。
+ */
+class RequestPriority {
+    std::string digits; ///< 含可选负号，除零本身外没有前导零。生命周期与逻辑请求相同。
+
+public:
+    explicit RequestPriority(std::string text = "0") : digits(std::move(text)) {
+        const std::size_t start = !digits.empty() && digits.front() == '-' ? 1 : 0;
+        if (digits.size() == start || digits.find_first_not_of("0123456789", start) != std::string::npos ||
+            (digits[start] == '0' && digits.size() != 1))
+            throw std::invalid_argument("invalid request priority");
+    }
+    bool Zero() const { return digits == "0"; }
+    bool operator<(const RequestPriority &other) const {
+        const bool negative = digits.front() == '-';
+        if (negative != (other.digits.front() == '-')) return negative;
+        if (digits.size() != other.digits.size())
+            return negative ? digits.size() > other.digits.size() : digits.size() < other.digits.size();
+        return negative ? digits > other.digits : digits < other.digits;
+    }
+};
+
+/** 请求记录持有的排队信息。抢占后继续累计各次等待时间，运行和资源归还时间不参与排序。 */
+struct AdmissionTicket {
+    using Clock = std::chrono::steady_clock;
+    RequestPriority priority{};        ///< 来自可信服务的初始优先级，抢占和等待保护均不改写。
+    uint64_t order{};                  ///< 副本内首次登记序号，非零，跨资源代次固定。
+    Clock::duration elapsed{};         ///< 离开等待队列时累计的排队时间。
+    Clock::time_point since{};         ///< 在队列中有效，等于本次入队时刻减去之前累计的等待时间。
+};
+
+/** 副本某次准入的资源快照。各维度独立保留，不修改物理占用或下一轮预算。 */
+struct AdmissionRoom {
+    uint32_t slots{}; ///< 本轮仍可分配的运行名额，已受可用状态槽约束。
+    uint32_t tokens{}; ///< 剩余计算位置。
+    uint64_t pages{}; ///< 扣除在运行请求占用与增长后，必需的同规格页池各自可用的页数。
+
+    bool Fits(const AdmissionRoom &need) const {
+        return slots >= need.slots && tokens >= need.tokens && pages >= need.pages;
+    }
+    /** 只保留当前实际可用的部分。下一候选按最新剩余量重新取交集。 */
+    void Withhold(const AdmissionRoom &need) {
+        slots -= std::min(slots, need.slots);
+        tokens -= std::min(tokens, need.tokens);
+        pages -= std::min(pages, need.pages);
+    }
+};
+
+/**
+ * C++ 控制线程独占的等待队列索引。按策略和累计等待时间分别索引同一请求，
+ * 只保存排序键。请求正文、生命周期及物理资源均归生成会话管理。
+ */
+class AdmissionQueue {
+    using Clock = AdmissionTicket::Clock;
+    AdmissionPolicy policy; ///< 本副本启动配置，首轮和重算使用同一策略。
+    std::set<std::pair<RequestPriority, uint64_t>> ranked; ///< 普通搜索，优先级相同以首次登记序号判定。
+    std::set<std::pair<Clock::time_point, uint64_t>> ages; ///< 按有效入队时刻取等待最久者，同值按首次序号。
+    uint64_t protectedOrder{}; ///< 零表示空闲。保护对象准入或取消前不被其他候选替换。
+
+public:
+    explicit AdmissionQueue(AdmissionPolicy config = AdmissionPolicy{}) : policy(config) {
+        if (!policy.protectionMs) throw std::invalid_argument("waiting protection must be positive");
+    }
+
+    uint64_t First() const { return ranked.empty() ? 0 : ranked.begin()->second; }
+
+    /** 登记初次排队或抢占退回。第二个索引分配失败时回滚第一个索引。 */
+    void Insert(AdmissionTicket &ticket, Clock::time_point now) {
+        if (!ticket.order || (!policy.priority && !ticket.priority.Zero()))
+            throw std::invalid_argument("nonzero priority requires priority scheduling");
+        ticket.since = now - ticket.elapsed;
+        auto entry = ranked.emplace(ticket.priority, ticket.order);
+        if (!entry.second) throw std::logic_error("duplicate admission ticket");
+        try {
+            if (!ages.emplace(ticket.since, ticket.order).second) throw std::logic_error("duplicate waiting time key");
+        } catch (...) {
+            ranked.erase(entry.first);
+            throw;
+        }
+    }
+
+    /** 准入或撤销时同步移除两个索引，保护至此解除。 */
+    void Remove(AdmissionTicket &ticket, Clock::time_point now) {
+        const auto rank = ranked.find({ticket.priority, ticket.order});
+        const auto age = ages.find({ticket.since, ticket.order});
+        if (now < ticket.since || rank == ranked.end() || age == ages.end())
+            throw std::logic_error("missing or inconsistent admission ticket");
+        ranked.erase(rank);
+        ages.erase(age);
+        ticket.elapsed = now - ticket.since;
+        if (protectedOrder == ticket.order) protectedOrder = 0;
+    }
+
+    /**
+     * 执行本轮唯一一次等待保护与有限搜索。命中保护的请求不计入普通搜索额度。
+     * @param now 取自单调时钟的本轮准入时刻。
+     * @param remaining 返回扣除已规划用量和运行中请求增长后的当前可用量。
+     * @param minimum 根据请求计算首个合法块的最低需求，不含本轮之后的输出。
+     * @param admit 在给定余量内扣账并移除本请求。返回 false 表示遇到取消等事件，本轮停止接纳。
+     */
+    template<class Remaining, class Minimum, class Admit>
+    void Scan(Clock::time_point now, Remaining remaining, Minimum minimum, Admit admit) {
+        if (ages.empty()) return;
+        if (!protectedOrder && now - ages.begin()->first >= std::chrono::milliseconds(policy.protectionMs))
+            protectedOrder = ages.begin()->second;
+
+        AdmissionRoom held{};
+        if (protectedOrder) {
+            const auto need = minimum(protectedOrder);
+            const auto room = remaining();
+            if (!room.Fits(need)) held = need;
+            else if (!admit(protectedOrder, room)) return;
+        }
+
+        bool blocked = false;
+        uint32_t left = policy.lookahead;
+        for (auto it = ranked.begin(); it != ranked.end() && (!blocked || left);) {
+            const auto order = (it++)->second;
+            if (order == protectedOrder) continue;
+            if (blocked) --left;
+            auto room = remaining();
+            room.Withhold(held);
+            if (!room.slots || !room.tokens) break;
+            if (!room.Fits(minimum(order))) {
+                blocked = true;
+                continue;
+            }
+            if (!admit(order, room)) break;
+        }
+    }
+};
+
+} // namespace weaveinfer::distributed

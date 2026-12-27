@@ -5,6 +5,7 @@
 #include "tp_generation_queue.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <chrono>
 #include <cerrno>
@@ -522,6 +523,7 @@ int main(int argc, char **argv) {
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
+                key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
@@ -584,6 +586,27 @@ int main(int argc, char **argv) {
             throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
         if (batch > int32_t(kMaxLocalRequests))
             throw std::invalid_argument("--max_batch exceeds TP1 request slot capacity");
+
+        AdmissionPolicy admission;
+        if (args.count("--scheduling-policy") || args.count("--admission-lookahead") || args.count("--waiting-protection-ms")) {
+            if (!session || !args.count("--model-type"))
+                throw std::invalid_argument("admission policy requires a resident model executor");
+            if (args.count("--scheduling-policy")) {
+                const auto &name = args.at("--scheduling-policy");
+                if (name != "fcfs" && name != "priority") throw std::invalid_argument("invalid --scheduling-policy");
+                admission.priority = name == "priority";
+            }
+            auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
+                if (!args.count(key)) return;
+                const auto &value = args.at(key);
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, target);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
+                    throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
+            };
+            readLimit("--admission-lookahead", 0, admission.lookahead);
+            readLimit("--waiting-protection-ms", 1, admission.protectionMs);
+        }
 
         auto scheduleMode = ScheduleMode::Offline;
         if (args.count("--schedule-mode")) {
@@ -665,7 +688,7 @@ int main(int argc, char **argv) {
                                      {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan);
+                                                                   chunkLimit, utilization, plan, admission);
                 } catch (const WarmupCapacityError &error) {
                     attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
                     attempt["reason"] = error.what();
@@ -688,7 +711,11 @@ int main(int argc, char **argv) {
                     throw std::runtime_error("changed TP1 GPU during warmup retry");
             };
             SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
-            if (session && resident->ResidentLimit().pages) report["continuous_batching"] = 1;
+            if (session && resident->ResidentLimit().pages) {
+                report["continuous_batching"] = 1;
+                report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},
+                    {"lookahead", int(admission.lookahead)}, {"protection_ms", int(admission.protectionMs)}};
+            }
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
             // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。

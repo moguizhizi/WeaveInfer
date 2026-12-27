@@ -87,6 +87,7 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
         std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
         op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
     if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
+        if (!legacy) fields.insert("priority");
         fields.insert("uuid");
         if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
             throw std::invalid_argument("missing internal UUID");
@@ -168,7 +169,9 @@ public:
             GenerationOptions options;
             TraceTop5(request);
             ParseGeneration(request, prompt, options);
-            executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options));
+            // 仅服务侧已校验的有符号十进制整数，不能经 JSON 浮点数中转或进入模型输入。
+            RequestPriority priority(message.object_items().count("priority") ? message["priority"].string_value() : "0");
+            executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options), std::move(priority));
         } catch (const KVCapacityExceeded &error) {
             Reject(message, error.what(), false, &error);
             return;

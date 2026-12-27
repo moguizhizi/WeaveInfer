@@ -117,8 +117,8 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
-                                     ScheduleCandidate schedule)
-    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization, schedule) {}
+                                     ScheduleCandidate schedule, AdmissionPolicy policy)
+    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization, schedule, policy) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -128,7 +128,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
                                      const std::string &type, uint32_t chunk, double utilization,
-                                     ScheduleCandidate schedule)
+                                     ScheduleCandidate schedule, AdmissionPolicy policy)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
@@ -136,6 +136,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         schedule.maxBatch > schedule.maxBatchedTokens ||
         (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample || backend.ranks != 1)))
         throw std::invalid_argument("invalid generation batch capacity");
+    queue = AdmissionQueue(policy);
     budget = schedule;
     chunkSize = backend.batch ? std::min(chunk, budget.maxBatchedTokens) : chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
@@ -323,7 +324,8 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 }
 
 uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
-                                    std::vector<uint32_t> prompt, GenerationOptions options) {
+                                    std::vector<uint32_t> prompt, GenerationOptions options,
+                                    RequestPriority priority) {
     if (!sequence || uuid.empty() || positions.count(sequence) ||
         std::any_of(running.begin(), running.end(), [sequence](const auto &e) { return e.second.sequence == sequence; }))
         throw std::invalid_argument("invalid generation submission");
@@ -332,10 +334,13 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
     if (lastOrder == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("queue order exhausted");
 
     const auto order = lastOrder + 1;
-    auto entry = waiting.emplace(order, Waiting{sequence, std::move(request), std::move(prompt), std::move(options)});
+    auto entry = waiting.emplace(order, Waiting{sequence, std::move(request), std::move(prompt),
+                                                std::move(options), {std::move(priority), order}});
     try {
         positions.emplace(sequence, order);
+        queue.Insert(entry.first->second.ticket, AdmissionTicket::Clock::now());
     } catch (...) {
+        positions.erase(sequence);
         waiting.erase(entry.first);
         throw;
     }
@@ -356,6 +361,7 @@ bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents 
         item.result.finishReason = "cancelled";
         events->done(sequence, item.result, GenerationCancelled().what());
     }
+    queue.Remove(item.ticket, AdmissionTicket::Clock::now());
     waiting.erase(position->second);
     positions.erase(position);
     return true;
@@ -367,7 +373,8 @@ GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
     RequireIdle();
     if (!sequence || NextWaiting() != sequence) throw std::logic_error("unexpected generation head");
     positions.erase(sequence);
-    auto head = waiting.extract(waiting.begin());
+    auto head = waiting.extract(queue.First());
+    queue.Remove(head.mapped().ticket, AdmissionTicket::Clock::now());
     auto &item = head.mapped();
     return Execute(std::move(item.request), item.prompt, item.options, trace, observer, cancelled, cancelFd, collect);
 }

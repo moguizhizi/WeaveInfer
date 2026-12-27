@@ -49,12 +49,16 @@ void Control(GenerationBackend &backend, const ExecutorCommand &cmd, uint32_t vo
 } // namespace
 
 /**
- * 仅在本轮没有任何可计算位置时释放最晚准入者。这里没有共享页和待清理分配，
+ * 仅在本轮没有任何可计算位置时按优先级和实际准入顺序选择释放对象。这里没有共享页和待清理分配，
  * 所有请求的最小下一步都是一个位置。非空满页归还后，至少一个同伴可继续计算。
  */
 void ProcessGeneration::PreemptLatest() {
     if (running.size() < 2) throw std::runtime_error("no viable generation under confirmed KV capacity");
     const auto victim = std::max_element(running.begin(), running.end(), [](const auto &a, const auto &b) {
+        const auto &left = a.second.ticket.priority;
+        const auto &right = b.second.ticket.priority;
+        if (left < right) return true;
+        if (right < left) return false;
         return a.second.admission < b.second.admission;
     });
     auto &item = victim->second;
@@ -67,6 +71,7 @@ void ProcessGeneration::PreemptLatest() {
     Control(backend, request.PlanPreemptRelease(), confirmed.vocab);
     request.Quiescent(key, 0);
     request.Released(key, 0);
+    queue.Insert(item.ticket, AdmissionTicket::Clock::now());
     positions.emplace(item.sequence, victim->first);
     waiting.insert(running.extract(victim));
 }
@@ -80,11 +85,11 @@ void ProcessGeneration::PreemptLatest() {
 std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &events,
                                                       std::vector<ExecutorCommand> &commands) {
     std::vector<uint64_t> selected;
-    auto plan = [&](RoundBudget &room, uint64_t order, bool newcomer) {
+    auto plan = [&](RoundBudget &room, uint64_t order, bool newcomer, uint32_t maximum = UINT32_MAX) {
         auto &item = running.at(order);
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-        const auto size = room.Allowance(start, newcomer);
+        const auto size = std::min(maximum, room.Allowance(start, newcomer));
         if (!size) {
             room.Debit(start, 0, capacity);
             return;
@@ -122,11 +127,19 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         }
 
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
-        while (!attempt && running.size() < budget.maxBatch && !waiting.empty() && room.Allowance(0, true)) {
+        if (attempt || waiting.empty() || running.size() == budget.maxBatch) return selected;
+        const auto now = AdmissionTicket::Clock::now();
+        auto remaining = [&] {
+            return AdmissionRoom{budget.maxBatch - uint32_t(running.size()), room.tokens,
+                                 room.free - std::min(room.free, room.reserved)};
+        };
+        // 本路径普通文本首块至少一个位置。新分配和整代重算都需要一个独占首段页。
+        auto minimum = [](uint64_t) { return AdmissionRoom{1, 1, 1}; };
+        queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
-            auto it = waiting.begin();
-            if (events.cancelled && events.cancelled(it->second.sequence)) break;
-            const auto order = it->first;
+            auto it = waiting.find(order);
+            if (events.cancelled && events.cancelled(it->second.sequence)) return false;
+            queue.Remove(it->second.ticket, now);
             auto &item = running.insert(waiting.extract(it)).position->second;
             positions.erase(item.sequence);
             item.admission = ++lastAdmission;
@@ -137,8 +150,11 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             request.AllocationSubmitted(begin.key, 0);
             Control(backend, begin, confirmed.vocab);
             request.Allocated(begin.key, 0);
-            plan(room, order, true);
-        }
+            const auto count = std::min(available.tokens, chunkSize);
+            const auto maximum = available.pages >= limit.Required(count) ? count : uint32_t(available.pages * limit.pageTokens);
+            plan(room, order, true, maximum);
+            return true;
+        });
         return selected;
     }
     throw std::logic_error("unreachable generation retry");

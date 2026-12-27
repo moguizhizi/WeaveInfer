@@ -238,6 +238,63 @@ void Receipt(const std::string &name) {
 }
 
 /**
+ * 用主机数组替代设备地址，检查实际 Worker 的结果位置分配和输入映射，不启动设备计算。
+ * @param name 单一换序、代次复用或非法来源用例。
+ */
+void DeviceMapping(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1};
+    ActiveRequests active;
+    float slots[] = {0, 205, 308};
+    for (const auto &key : {a, b, c}) {
+        const auto slot = FirstFreeSlot(active, 3);
+        Check(slot == active.size(), "unexpected first free slot");
+        active.emplace(key.uuid, ActiveRequest{{key, 11u + slot, 0, {1, 1, 0}, false, "model"},
+                                               128, uint32_t(slots[slot]), 1, slot});
+    }
+    Check(FirstFreeSlot(active, 3) == 3, "full allocation has room");
+    auto left = Item(c, Phase::Decode, 128, 1, 2);
+    const auto right = Item(a, Phase::Decode, 128, 1, 2);
+    if (name == "slot_order") {
+        const auto batch = PrepareBatch({left, right}, active, slots, 3);
+        Check(!batch.localTokens && batch.items.size() == 2 && batch.items[0].decodeToken == slots + 2 &&
+              batch.items[1].decodeToken == slots && *batch.items[1].decodeToken == 0, "batch position used as slot");
+    } else if (name == "slot_resume") {
+        PrepareBatch({left, right}, active, slots, 3);
+        slots[0] = 100;
+        slots[2] = 400;
+        const auto batch = PrepareBatch({Item(b, Phase::Decode, 128, 1, 2)}, active, slots, 3);
+        Check(batch.items.at(0).decodeToken == slots + 1 && *batch.items.at(0).decodeToken == 205,
+              "unscheduled request lost token");
+    } else if (name == "slot_reentry") {
+        ReleaseInfo receipt{a, {{"model", 11}}, {}};
+        Check(ConfirmRelease(active, a, receipt), "release failed");
+        const RequestKey next{a.uuid, 2};
+        const auto slot = FirstFreeSlot(active, 3);
+        Check(slot == 0, "released slot not reusable");
+        active.emplace(a.uuid, ActiveRequest{{next, 14, 0, {0, 1, 0}, false, "model"}, 0, std::nullopt, 1, slot});
+        Check(!ConfirmRelease(active, a, receipt), "old release unbound new slot");
+        Reject([&] { PrepareBatch({Item(next, Phase::Decode, 0, 1, 2)}, active, slots, 3); });
+        const auto batch = PrepareBatch({Item(next, Phase::Prefill, 0, 4, 2)}, active, slots, 3);
+        Check(!batch.items.at(0).decodeToken, "recompute read stale token");
+    } else {
+        auto &owner = active.at(c.uuid);
+        const float *base = slots;
+        if (name == "slot_alias") active.at(b.uuid).resultSlot = 2;
+        else if (name == "slot_overflow") owner.resultSlot = 3;
+        else if (name == "slot_storage") base = nullptr;
+        else if (name == "slot_stale") ++left.key.generation;
+        else if (name == "slot_repeat") --left.step;
+        else if (name == "slot_skip") ++left.step;
+        else if (name == "slot_zero") left.step = 0;
+        else if (name == "slot_unready") owner.sample.reset();
+        else if (name == "slot_count") ++left.count;
+        else throw std::invalid_argument("unknown device mapping case");
+        Reject([&] { PrepareBatch({left}, active, base, 3); });
+    }
+}
+
+/**
  * 通过正式提交与回填函数模拟迟到完成、换序及末项失败。主机采样替身只返回固定 ID。
  * @param name 单一检查场景，不创建 CUDA 上下文。
  */
@@ -245,13 +302,14 @@ void Mapping(const std::string &name) {
     using namespace sync_worker;
     const RequestKey a{{1}, 1}, b{{2}, 1};
     ActiveRequests active;
-    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
-    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt});
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0, 1, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt, 0, 1});
+    float slots[] = {0, -1};
     auto first = Item(b, Phase::Prefill, 0, 64, name == "compact" ? 0 : 1);
     auto last = Item(a, Phase::Decode, 128, 1, 2);
     if (name == "no_sample") {
         first.step = 0;
-        const auto segment = PrepareBatch({first}, active);
+        const auto segment = PrepareBatch({first}, active, slots, 2);
         BatchReport partial;
         partial.items.emplace_back(b, ItemProgress{0, 64, {1, 0, 0}, {}, std::nullopt});
         const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, 8,
@@ -265,14 +323,14 @@ void Mapping(const std::string &name) {
         if (name == "missing_token") active.at(a.uuid).sample.reset();
         if (name == "bad_start") ++last.start;
         if (name == "bad_key") ++last.key.generation;
-        Reject([&] { PrepareBatch({first, last}, active); });
+        Reject([&] { PrepareBatch({first, last}, active, slots, 2); });
         return;
     }
 
-    const auto submitted = PrepareBatch({first, last}, active);
+    const auto submitted = PrepareBatch({first, last}, active, slots, 2);
     Check(submitted.items[0].context == 12 && submitted.items[1].context == 11 &&
-          submitted.items[1].offset == 64 && submitted.localTokens &&
-          *submitted.localTokens == std::vector<uint32_t>{0}, "wrong submitted context or zero ID");
+          submitted.items[1].offset == 64 && !submitted.localTokens && !submitted.items[0].decodeToken &&
+          submitted.items[1].decodeToken == slots, "wrong submitted context or zero ID");
     BatchReport report;
     std::optional<LogitsView> view(std::in_place);
     auto scores = std::make_shared<std::array<float, 16>>();
@@ -1547,7 +1605,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--mapping") {
-            Mapping(argv[2]);
+            if (std::string(argv[2]).find("slot_") == 0) DeviceMapping(argv[2]);
+            else Mapping(argv[2]);
             std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';
             return 0;
         }

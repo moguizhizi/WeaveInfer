@@ -5,6 +5,7 @@
 #ifndef WEAVEINFER_QWEN3_5_H
 #define WEAVEINFER_QWEN3_5_H
 #include "basellm.h"
+#include "qwen3_5_progress.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 
@@ -104,8 +105,10 @@ namespace weaveinfer {
             Unchanged = 6     ///< 可选转置未执行，保留原矩阵供普通单步算子使用。
         };
 
-        /** 本卡执行器为单次前向提供的可选诊断，模型不持有回调或跨轮保存张量。 */
+        /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
         struct ProcessTrace {
+            Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
+            bool recordLayers = true;  ///< 执行器仅在请求层序诊断时打开，避免常规推理逐层拼接字符串。
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
             // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
             std::function<void(int, const Data &, const Data &)> beforeAppend;
@@ -122,7 +125,7 @@ namespace weaveinfer {
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
-         * @param trace 可选的本轮层序和三类缓存诊断，失败时不得使用其结果。
+         * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,

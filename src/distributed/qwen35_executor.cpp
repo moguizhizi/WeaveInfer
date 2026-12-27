@@ -128,6 +128,7 @@ class DenseExecutor final : public IModelExecutor {
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
     std::string indexTraceDir;            ///< 显式开启后记录本次访问的请求、页表及描述符编号。
+    std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
     qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
@@ -300,6 +301,7 @@ public:
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
+            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
             recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
@@ -398,6 +400,65 @@ private:
     }
 
     /**
+     * 仅在验收模式下导出已同步且已校验的本卡状态，不读取尾页中无效的 Token。
+     * K、V 按 [位置,头,通道] 输出，卷积为 [通道,窗口]，递归矩阵保留实际 KV 或 VK 顺序。
+     * @param path 当前上下文和区间独占的文件，设备读取或落盘失败时中止本次计算。
+     * @param req 仍持有所有页面和线性状态的请求，computed 是本段起点。
+     * @param ids 本段实际前向输入，不包含本轮新采样的 Token。
+     */
+    void TraceProgress(const std::string &path, const Request &req, const std::vector<uint32_t> &ids) const {
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+        if (!file) throw std::runtime_error("cannot create Qwen3.5 progress trace");
+        auto write = [&](const void *data, size_t bytes) {
+            if (std::fwrite(data, 1, bytes, file.get()) != bytes)
+                throw std::runtime_error("cannot write Qwen3.5 progress trace");
+        };
+        std::vector<uint16_t> buffer;
+        auto copy = [&](const void *src, size_t elements) {
+            buffer.resize(elements);
+            const size_t bytes = elements * sizeof(uint16_t);
+            if (cudaMemcpy(buffer.data(), src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                throw std::runtime_error("cannot read Qwen3.5 cache contents");
+            write(buffer.data(), bytes);
+        };
+
+        const uint64_t end = req.computed + ids.size();
+        const auto &key = req.params.key;
+        write(key.uuid.data(), key.uuid.size());
+        const uint64_t range[] = {req.handle, key.generation, req.computed, end};
+        write(range, sizeof(range));
+        write(ids.data(), ids.size() * sizeof(uint32_t));
+
+        for (size_t i = 0; i < req.cache.pastKeyValues.size(); ++i) {
+            const auto &[k, v] = req.cache.pastKeyValues[i];
+            if (k.isLinearAttention) {
+                const uint64_t conv[] = {i, end, uint64_t(convLayout.channels), uint64_t(convLayout.window)};
+                write(conv, sizeof(conv));
+                copy(k.cudaData, k.expansionSize);
+                const uint64_t matrix[] = {i, end, uint64_t(recurrentLayout.heads), uint64_t(recurrentLayout.keyDim),
+                                           uint64_t(recurrentLayout.valueDim), uint64_t(v.isLinearAttentionTransposed)};
+                write(matrix, sizeof(matrix));
+                copy(v.cudaData, v.expansionSize);
+                continue;
+            }
+
+            const size_t width = size_t(kvLayout.heads) * kvLayout.width;
+            for (const Data *data : {&k, &v}) {
+                const uint64_t header[] = {i, end, uint64_t(data == &v), uint64_t(kvLayout.heads), uint64_t(kvLayout.width)};
+                write(header, sizeof(header));
+                const auto *pool = static_cast<const uint16_t *>(data->pagedKVCacheData->cudaData);
+                size_t left = end;
+                for (int page : data->pageIndex) {
+                    const auto rows = std::min(left, size_t(kvLayout.pageLen));
+                    copy(pool + size_t(page) * kvLayout.pageLen * width, rows * width);
+                    left -= rows;
+                }
+            }
+        }
+        if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close Qwen3.5 progress trace");
+    }
+
+    /**
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
@@ -423,7 +484,10 @@ private:
         std::unique_ptr<qwen35::KVProbe> probe;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
         std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
+        Qwen35CacheProgress updates(plan.layerPlanId, item.count);
         Qwen3_5Model::ProcessTrace trace;
+        trace.progress = &updates;
+        trace.recordLayers = traceLayers;
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
                 return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +
@@ -455,8 +519,7 @@ private:
                 };
             }
 
-            model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample,
-                                        (traceLayers || probe || convFile || recurrentFile) ? &trace : nullptr);
+            model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace);
             if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                            logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
                 throw std::runtime_error("invalid CUDA logits");
@@ -476,12 +539,14 @@ private:
             if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
                 throw std::runtime_error("CUDA forward failure");
 
-            if (!CacheReady(req, end)) {
+            // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
+            if (!updates.Complete() || !CacheReady(req, end)) {
                 isolated = true;
                 return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
                                      "inconsistent hybrid cache layout or progress", item.key};
             }
             if (!indexTraceDir.empty()) TraceIndex(req, item, token);
+            if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
             if (probe) {
                 for (int i = 0; i < model->block_cnt; ++i) {
                     if (model->IsLinearAttentionLayer(i)) continue;
@@ -655,6 +720,7 @@ public:
         plan = {};
         kvLayout = {};
         indexTraceDir.clear();
+        progressTraceDir.clear();
         kvTraceDir.clear();
         convLayout = {};
         convTraceDir.clear();

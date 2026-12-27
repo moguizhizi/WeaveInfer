@@ -6222,7 +6222,8 @@ namespace weaveinfer {
     struct Qwen35ProcessRecurrentStep {
         using Event = Qwen3_5Model::RecurrentEvent;
         int layer;  ///< 本轮正在执行的线性层号。
-        const Qwen3_5Model::ProcessTrace *trace;  ///< 本轮借用的诊断入口，空指针表示关闭。
+        const Qwen3_5Model::ProcessTrace *trace;  ///< 本轮借用的进度及诊断入口，空指针表示关闭。
+        int tokens;  ///< 分块实际输入长度，排除算子内部对齐填充。
         bool unavailable = false;  ///< 可选转置失败后本层本步不再重试，下一步重新判断。
 
         /**
@@ -6234,6 +6235,11 @@ namespace weaveinfer {
             if ((event == Event::Fused && !state.isLinearAttentionTransposed) ||
                 ((event == Event::Single || event == Event::Chunk) && state.isLinearAttentionTransposed)) {
                 throw std::runtime_error("unexpected Qwen3.5 recurrent layout at layer " + std::to_string(layer));
+            }
+            if (trace && trace->progress &&
+                (event == Event::Chunk || event == Event::Single || event == Event::Fused)) {
+                trace->progress->Record(layer, Qwen35CacheProgress::Write::Recurrent,
+                                        event == Event::Chunk ? tokens : 1);
             }
             if (trace && trace->recurrent) trace->recurrent(layer, event, state);
         }
@@ -9697,7 +9703,7 @@ namespace weaveinfer {
             int bsz = hiddenStates.dims[0];
             int seqlen = hiddenStates.dims[1];
 
-            if (trace) {
+            if (trace && trace->recordLayers) {
                 if (!trace->visited.empty()) trace->visited += ',';
                 trace->visited += std::to_string(i) + (isAttentionLayer ? "F" : "L");
             }
@@ -9747,6 +9753,8 @@ namespace weaveinfer {
                         pagedCacheLayerOffset,
                         true, false, false, -1,
                         &inputRmsWeight, trace);
+                    if (trace && trace->progress)
+                        trace->progress->Record(i, Qwen35CacheProgress::Write::KV, seqlen);
                     Qwen3CudaLinearResidualReduce(
                         cudaRunner, attenOutput,
                         *requireLocal(bound ? *bound->output : weight[oWeightName], oWeightName),
@@ -10377,6 +10385,8 @@ namespace weaveinfer {
                     Qwen35CudaSilu(cudaRunner, convOutput, convOutput);
                 }
 
+                if (trace && trace->progress)
+                    trace->progress->Record(i, Qwen35CacheProgress::Write::Conv, seqlen);
                 if (trace && trace->convHistory) {
                     trace->convHistory(i, gdnMerged, pastKey, singleFusedConvPrefill);
                 }
@@ -10559,7 +10569,7 @@ namespace weaveinfer {
                 }
 #endif
 
-                Qwen35ProcessRecurrentStep processStep{i, trace};
+                Qwen35ProcessRecurrentStep processStep{i, trace, seqlen};
                 auto *recurrentStep = bound ? &processStep : nullptr;
                 bool isSingleTokenLinearDecode = bsz == 1 && seqlen == 1 &&
                                                  !firstProcessWindow && !pastKey.dims.empty();

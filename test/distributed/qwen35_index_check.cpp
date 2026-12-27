@@ -1,0 +1,541 @@
+// 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/executor_batch.h"
+#include "distributed/executor_protocol.h"
+#include "distributed/process_group.h"
+#include "distributed/qwen35_cache_state.h"
+#include "models/qwen3_5_progress.h"
+
+#include <fstream>
+#include <iostream>
+#include <numeric>
+
+namespace {
+using namespace weaveinfer::distributed;
+
+void Check(bool ok, const char *why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+/** 为可复现的执行序列指定 UUID 首字节及资源代次。 */
+ExecutorCommand Item(RequestKey key, Phase phase, uint32_t start, uint32_t count, uint64_t step) {
+    ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
+    cmd.phase = phase;
+    cmd.start = start;
+    cmd.count = count;
+    cmd.step = step;
+    return cmd;
+}
+
+/** 验证正式协议拒绝无效帧，不能把未拒绝的输入记为成功。 */
+template<class F>
+void Reject(F run) {
+    try {
+        run();
+    } catch (const std::exception &) {
+        return;
+    }
+    throw std::runtime_error("invalid batch accepted");
+}
+
+/** 用实际的单段更新检查器验证长度、层序和不完整的线性状态。无需加载模型或使用 GPU。 */
+void Progress() {
+    using Updates = weaveinfer::Qwen35CacheProgress;
+    using Write = Updates::Write;
+    Reject([] { Updates("L", 0); });
+    Reject([] { Updates("", 1); });
+    for (int n : {1, 65}) {
+        Updates segment("LFL", n);
+        Check(!segment.Complete(), "empty segment confirmed");
+        Reject([&] { segment.Record(-1, Write::Conv, n); });
+        Reject([&] { segment.Record(0, Write::KV, n); });
+        Reject([&] { segment.Record(0, Write::Recurrent, n); });
+        Reject([&] { segment.Record(0, Write::Conv, n + 1); });
+        segment.Record(0, Write::Conv, n);
+        Reject([&] { segment.Record(0, Write::Conv, n); });
+        Reject([&] { segment.Record(1, Write::KV, n); });
+        Reject([&] { segment.Record(0, Write::Recurrent, n - 1); });
+        segment.Record(0, Write::Recurrent, n);
+        Reject([&] { segment.Record(1, Write::KV, n + 1); });
+        Reject([&] { segment.Record(1, Write::Conv, n); });
+        segment.Record(1, Write::KV, n);
+        segment.Record(2, Write::Conv, n);
+        Check(!segment.Complete(), "missing last recurrent update");
+        segment.Record(2, Write::Recurrent, n);
+        Check(segment.Complete(), "complete segment rejected");
+        Reject([&] { segment.Record(3, Write::KV, n); });
+    }
+}
+
+/**
+ * 用正式请求位置记录模拟同一上下文在不同写入点中断，不运行 CUDA。
+ * @param fault 指定部分更新、设备完成失败或提交前拒绝场景。
+ */
+void CacheFailure(const std::string &fault) {
+    using Write = weaveinfer::Qwen35CacheProgress::Write;
+    qwen35::CachePosition position;
+    auto complete = [](auto &updates) {
+        updates.Record(0, Write::KV, 128);
+        updates.Record(1, Write::Conv, 128);
+        updates.Record(1, Write::Recurrent, 128);
+    };
+    position.Update(0, 128, "FL", complete);
+    Check(position.UsableAt(128), "initial segment not confirmed");
+    if (fault == "preflight") {
+        Reject([&] { position.Update(127, 128, "FL", complete); });
+        Reject([&] { position.Update(128, 0, "FL", complete); });
+        Reject([&] { position.Update(128, UINT32_MAX, "FL", complete); });
+        position.Update(128, 128, "FL", complete);
+        Check(position.UsableAt(256), "preflight rejection invalidated valid data");
+        return;
+    }
+
+    Check(fault == "kv" || fault == "window" || fault == "incomplete" || fault == "device",
+          "unknown cache failure case");
+    bool entered = false, reached = false;
+    Reject([&] {
+        position.Update(128, 1, "FL", [&](auto &updates) {
+            entered = !position.UsableAt(128);
+            updates.Record(0, Write::KV, 1);
+            if (fault == "kv") {
+                reached = true;
+                throw std::runtime_error("after KV");
+            }
+            updates.Record(1, Write::Conv, 1);
+            reached = fault == "window" || fault == "incomplete";
+            if (fault == "window") throw std::runtime_error("after window");
+            if (fault == "incomplete") return;
+            updates.Record(1, Write::Recurrent, 1);
+            reached = updates.Complete();
+            throw std::runtime_error("device completion failed");
+        });
+    });
+    Check(entered && reached, "failed before the designated write");
+    Check(position.Confirmed() == 128 && !position.UsableAt(128) && !position.UsableAt(129),
+          "damaged cache visible at old or new position");
+    bool retried = false;
+    Reject([&] { position.Update(128, 128, "FL", [&](auto &updates) { retried = true; complete(updates); }); });
+    Check(!retried, "reused damaged context");
+    qwen35::CachePosition fresh;
+    fresh.Update(0, 128, "FL", complete);
+    Check(fresh.UsableAt(128) && !position.UsableAt(128), "recomputation changed old context");
+}
+
+/**
+ * 用本卡单层 K 或 V 的引用表验证正式回收检查，覆盖同页误归还和空闲列表损坏。
+ * @param name 选择一种页池状态。仅检查主机侧归属，不分配显存。
+ */
+void PageOwnership(const std::string &name) {
+    std::vector<int> owned{0, 2}, refs{1, 0, 1, 0}, free{1}, cached{3};
+    const bool valid = name == "active" || name == "returned" || name == "idle";
+    if (name == "returned" || name == "idle") {
+        owned.pop_back();
+        refs[2] = 0;
+        free.push_back(2);
+        if (name == "idle") {
+            owned.clear();
+            refs[0] = 0;
+            free.push_back(0);
+        }
+    } else if (name == "duplicate_owner") owned[1] = 0;
+    else if (name == "free_in_use") free[0] = 2;
+    else if (name == "duplicate_free") cached[0] = 1;
+    else if (name == "missing_page") cached.clear();
+    else if (name == "dangling_ref") refs[1] = 1;
+    else if (name == "missing_ref") refs[0] = 0;
+    else if (name == "extra_ref") refs[2] = 2;
+    else if (name == "negative_page") owned[0] = -1;
+    else if (name == "outside_pool") free[0] = int(refs.size());
+    else Check(name == "active", "unknown page ownership case");
+
+    Check(qwen35::ExclusivePagesMatch(owned, refs, free, cached) == valid, "incorrect page ownership result");
+}
+
+/**
+ * 通过正式提交与回填函数模拟迟到完成、换序及末项失败。主机采样替身只返回固定 ID。
+ * @param name 单一检查场景，不创建 CUDA 上下文。
+ */
+void Mapping(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 1}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt});
+    auto first = Item(b, Phase::Prefill, 0, 64, name == "compact" ? 0 : 1);
+    auto last = Item(a, Phase::Decode, 128, 1, 2);
+    if (name == "no_sample") {
+        first.step = 0;
+        const auto segment = PrepareBatch({first}, active);
+        BatchReport partial;
+        partial.items.emplace_back(b, ItemProgress{0, 64, {1, 0, 0}, {}, std::nullopt});
+        const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, 8,
+            [](size_t, size_t, ExecutorReply &) -> uint32_t { throw std::runtime_error("unexpected sample"); });
+        Check(!segment.localTokens && replies.size() == 1 && !replies[0].token &&
+              active.at(b.uuid).computed == 64 && !active.at(b.uuid).sample &&
+              active.at(a.uuid).computed == 128 && active.at(a.uuid).sample == 0u, "invalid intermediate result");
+        return;
+    }
+    if (name == "missing_token" || name == "bad_start" || name == "bad_key") {
+        if (name == "missing_token") active.at(a.uuid).sample.reset();
+        if (name == "bad_start") ++last.start;
+        if (name == "bad_key") ++last.key.generation;
+        Reject([&] { PrepareBatch({first, last}, active); });
+        return;
+    }
+
+    const auto submitted = PrepareBatch({first, last}, active);
+    Check(submitted.items[0].context == 12 && submitted.items[1].context == 11 &&
+          submitted.items[1].offset == 64 && submitted.localTokens &&
+          *submitted.localTokens == std::vector<uint32_t>{0}, "wrong submitted context or zero ID");
+    BatchReport report;
+    std::optional<LogitsView> view(std::in_place);
+    auto scores = std::make_shared<std::array<float, 16>>();
+    view->buffer = {std::shared_ptr<const void>(scores, scores->data()), sizeof(*scores), {}};
+    view->stride = view->vocabCount = 8;
+    for (const auto &item : submitted.items) {
+        ItemProgress progress{item.start, item.count, {1, 0, 0}, {}, std::nullopt};
+        if (item.sampleStep) {
+            progress.logitsRow = uint32_t(view->rows.size());
+            view->rows.push_back({item.key, *item.sampleStep});
+        }
+        report.items.emplace_back(item.key, progress);
+    }
+
+    auto &end = report.items.back();
+    if (name == "late_generation") ++active.at(a.uuid).begin.key.generation;
+    else if (name == "late_context") ++active.at(a.uuid).begin.context;
+    else if (name == "advanced") ++active.at(a.uuid).computed;
+    else if (name == "removed") active.erase(a.uuid);
+    else if (name == "executor_error")
+        end.second = ExecutorError{ExecutorCode::COMPUTE_FAILED, ErrorScope::Batch, "last item failed", a};
+    else if (name == "wrong_key") end.first = b;
+    else if (name == "wrong_position") ++std::get<ItemProgress>(end.second).start;
+    else if (name == "wrong_row") std::get<ItemProgress>(end.second).logitsRow = 0;
+    else if (name == "wrong_step") ++view->rows.back().step;
+    else if (name == "wrong_owner") view->rows.back().key = b;
+    else if (name == "truncated") report.items.pop_back();
+    else if (name == "short_scores") --view->buffer.bytes;
+    else Check(name == "reorder" || name == "compact" || name == "sample_error" ||
+               name == "bad_id" || name == "replace_during_sample", "unknown mapping case");
+
+    size_t calls = 0;
+    auto finish = [&] {
+        return FinishBatch(active, submitted, report, view, 8, [&](size_t index, size_t row, ExecutorReply &) {
+            ++calls;
+            if (index == 1 && name == "sample_error") throw std::runtime_error("last sample failed");
+            if (index == 1 && name == "bad_id") return 8u;
+            if (index == 1 && name == "replace_during_sample") ++active.at(a.uuid).begin.key.generation;
+            return uint32_t(row + 3);
+        });
+    };
+    if (name == "reorder" || name == "compact") {
+        const auto replies = finish();
+        const auto &left = active.at(b.uuid);
+        const auto &right = active.at(a.uuid);
+        Check(replies.size() == 2 && left.computed == 64 && right.computed == 129 &&
+              left.begin.usage.pages == 1 && right.begin.usage.pages == 2 &&
+              replies[0].computed == 64 && replies[1].computed == 129 &&
+              left.sample == (first.step ? std::optional<uint32_t>(3) : std::nullopt) &&
+              right.sample == (first.step ? 4u : 3u) && right.sample == replies[1].token, "wrong result mapping");
+        Reject(finish);
+        Check(calls == view->rows.size() && active.at(a.uuid).computed == 129, "duplicate commit");
+        return;
+    }
+
+    Reject(finish);
+    const bool attempted = name == "sample_error" || name == "bad_id" || name == "replace_during_sample";
+    const auto &left = active.at(b.uuid);
+    Check(calls == (attempted ? 2u : 0u) && !left.computed && !left.sample && !left.begin.usage.pages,
+          "partial update of first request");
+    if (name == "removed") Check(!active.count(a.uuid), "removed request recreated");
+    else {
+        const auto &right = active.at(a.uuid);
+        Check(right.computed == (name == "advanced" ? 129u : 128u) && right.sample == 0u &&
+              right.begin.usage.pages == 1, "updated stale request");
+    }
+}
+
+/**
+ * 从正式进程组入口验证本地拒绝的错误作用域。组保持未启动，意外进入发送路径即失败。
+ * @param name 单个无效参数、同批身份冲突或不兼容的诊断模式。
+ */
+void RejectedPlan(const std::string &name) {
+    auto a = Item({{1}, 7}, Phase::Decode, 129, 1, 2);
+    auto b = Item({{2}, 3}, Phase::Decode, 130, 1, 2);
+    bool local = true;
+    if (name == "zero") a.count = 0;
+    else if (name == "overflow") a.count = UINT32_MAX;
+    else if (name == "limit") a.start = 2048;
+    else if (name == "phase") a.phase = static_cast<Phase>(2);
+    else {
+        local = false;
+        b.count = 0;
+        if (name == "duplicate") a.key.uuid = b.key.uuid;
+        else if (name == "no_key") a.key.uuid = {};
+        else if (name == "no_generation") a.key.generation = 0;
+        else if (name == "trace") a.trace = true;
+        else if (name == "op") a.op = ExecutorOp::EndRequest;
+        else if (name == "multiple") a.count = 0;
+        else throw std::invalid_argument("unknown rejection case");
+    }
+
+    ProcessGroup group;
+    try {
+        group.ExecuteModelBatch({b, a});
+    } catch (const RequestPlanError &error) {
+        Check(local && error.key == a.key, "misattributed local failure");
+        return;
+    } catch (const std::invalid_argument &) {
+        Check(!local, "lost invalid request identity");
+        return;
+    }
+    throw std::runtime_error("accepted invalid plan");
+}
+
+/** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
+void Protocol() {
+    using namespace weaveinfer::distributed::protocol;
+    auto a = Item({{1}, 1}, Phase::Decode, 128, 1, 2);
+    auto b = Item({{2}, 1}, Phase::Prefill, 0, 64, 0);
+    Check(EncodePlans({a}) == EncodeCommand(a), "single frame layout changed");
+    const auto plans = DecodePlans(EncodePlans({b, a}));
+    Check(plans.size() == 2 && plans[0].key == b.key && plans[1].key == a.key, "wrong batch order");
+    ExecutorReply ra{256, 129, 42, {2, 1, 0}}, rb{256, 64, 0, {1, 1, 0}};
+    auto bytes = EncodePlanReplies(plans, {rb, ra});
+    auto decoded = DecodePlanReplies(plans, bytes);
+    Check(decoded.size() == 2 && decoded[0].computed == 64 && decoded[1].token == 42, "reply mismatch");
+    Reject([&] { DecodePlanReplies({a, b}, bytes); });
+    rb.token = 1;
+    Reject([&] { DecodePlanReplies(plans, EncodePlanReplies(plans, {rb, ra})); });
+    rb.token = 0;
+    rb.vocab = 255;
+    Reject([&] { DecodePlanReplies(plans, EncodePlanReplies(plans, {rb, ra})); });
+    ++a.key.generation;
+    Reject([&] { DecodePlanReplies({b, a}, bytes); });
+    Reject([&] { EncodePlans({plans[1], a}); });
+    bytes.pop_back();
+    Reject([&] { DecodePlanReplies(plans, bytes); });
+    auto frames = EncodePlans(plans);
+    frames.push_back(0);
+    Reject([&] { DecodePlans(frames); });
+    frames.resize(frames.size() - 2);
+    Reject([&] { DecodePlans(frames); });
+
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelType = "qwen3_5";
+    load.modelDir = "model";
+    Check(DecodeCommand(EncodeCommand(load)).requestSlots == 1, "legacy slot limit");
+    load.requestSlots = 2;
+    Check(DecodeCommand(EncodeCommand(load)).requestSlots == 2, "missing slot limit");
+    load.requestSlots = kMaxLocalRequests + 1;
+    Reject([&] { EncodeCommand(load); });
+}
+
+/**
+ * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
+ * @param worker 已有正式 Worker 的路径。
+ * @param model 稠密单卡 FP16 模型目录。
+ * @param path 由检查器独占的逐项进度和采样 ID 文件。
+ * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
+ * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
+ */
+void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
+              const std::string &exitMode = "") {
+    ProcessGroup group;
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.devices = {0};
+    options.pageSize = 128;
+    options.cacheTokens = 2048;
+    options.operationTimeoutMs = 300000;
+    group.Start(options);
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = model;
+    load.modelType = "qwen3_5";
+    load.requestSlots = 2;
+    const auto vocab = group.ExecuteModel(load).vocab;
+    Check(vocab > 3500, "test prompt exceeds vocabulary");
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(path);
+
+    auto begin = [&](RequestKey key, uint32_t first, size_t length) {
+        ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
+        cmd.capacity = 132;
+        cmd.prompt.resize(length);
+        std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
+        if (!exitMode.empty() && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        const auto reply = group.ExecuteModel(cmd);
+        Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
+    };
+    auto end = [&](RequestKey key) {
+        ExecutorCommand cmd{ExecutorOp::EndRequest, key};
+        cmd.reason = (compare || !exitMode.empty()) ? FinishReason::LENGTH : FinishReason::CANCELLED;
+        group.ExecuteModel(cmd);
+    };
+    auto usage = [&](uint32_t slots, uint32_t pages) {
+        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
+        Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+    };
+    auto batch = [&](const std::vector<ExecutorCommand> &plan) {
+        const auto replies = group.ExecuteModelBatch(plan);
+        Check(replies.size() == plan.size(), "wrong reply count");
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const auto &item = plan[i];
+            const auto &reply = replies[i];
+            const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
+            Check(state.computed == item.start + item.count && reply.computed == state.computed &&
+                  state.usage.pages == (state.computed + 127) / 128 && state.usage.pages == reply.usage.pages &&
+                  state.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            out << int(item.key.uuid.front()) << ' ' << item.key.generation << ' ' << reply.computed
+                << ' ' << reply.token << '\n';
+        }
+        out.flush();
+    };
+
+    if (!exitMode.empty()) {
+        // A、B 的首个完整页输入相同。当前 TP1 关闭前缀复用，两份物理页均应独占。
+        const RequestKey a{{1}, 1}, b{{2}, 1}, solo{{3}, 1};
+        Check(exitMode == "length" || exitMode == "cancel" || exitMode == "error", "invalid peer exit");
+        const auto reason = exitMode == "length" ? FinishReason::LENGTH :
+                            exitMode == "cancel" ? FinishReason::CANCELLED : FinishReason::ERROR;
+        begin(a, 1000, 129);
+        begin(b, 1000, 130);
+        batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
+        batch({Item(b, Phase::Prefill, 128, 2, 1), Item(a, Phase::Prefill, 128, 1, 1)});
+        usage(2, 4);
+
+        if (reason == FinishReason::ERROR) {
+            try {
+                group.ExecuteModelBatch({Item(b, Phase::Decode, 130, 1, 2), Item(a, Phase::Decode, 129, 0, 2)});
+                throw std::runtime_error("accepted invalid peer plan");
+            } catch (const RequestPlanError &error) {
+                Check(error.key == a, "wrong failed request");
+                std::cout << "QWEN35_PEER_REJECTED 1 1\n";
+            }
+            Check(group.ExecuteModel({ExecutorOp::QueryState, a}).computed == 129, "invalid plan advanced A");
+        }
+        ExecutorCommand finish{ExecutorOp::EndRequest, a};
+        finish.reason = reason;
+        group.ExecuteModel(finish);
+        group.ExecuteModel(finish);
+        usage(1, 2);
+        const auto peer = group.ExecuteModel({ExecutorOp::QueryState, b});
+        Check(peer.computed == 130 && peer.usage.pages == 2 && peer.usage.slots == 1, "peer state changed");
+
+        batch({Item(b, Phase::Decode, 130, 1, 2)});
+        batch({Item(b, Phase::Decode, 131, 1, 3)});
+        end(b);
+        usage(0, 0);
+
+        begin(solo, 1000, 130);
+        batch({Item(solo, Phase::Prefill, 0, 128, 0)});
+        batch({Item(solo, Phase::Prefill, 128, 2, 1)});
+        batch({Item(solo, Phase::Decode, 130, 1, 2)});
+        batch({Item(solo, Phase::Decode, 131, 1, 3)});
+        end(solo);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
+
+    const RequestKey a{{1}, 1}, b{{2}, 1}, again{{1}, 2};
+    begin(a, 1000, 127);
+    if (compare) {
+        batch({Item(a, Phase::Prefill, 0, 127, 1)});
+        begin(b, 2000, 128);
+        batch({Item(b, Phase::Prefill, 0, 64, 0), Item(a, Phase::Decode, 127, 1, 2)});
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Prefill, 64, 64, 1)});
+        usage(2, 3);
+        end(a);
+        usage(1, 1);
+        batch({Item(b, Phase::Decode, 128, 1, 2)});
+    } else {
+        begin(b, 2000, 128);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 64, 0)});
+        batch({Item(b, Phase::Prefill, 64, 64, 1), Item(a, Phase::Decode, 127, 1, 2)});
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 128, 1, 2)});
+        usage(2, 4);
+        end(a);
+    }
+    usage(1, 2);
+    begin(again, 3000, 127);
+    end(a);
+    usage(2, 2);
+    batch({Item(b, Phase::Decode, 129, 1, 3), Item(again, Phase::Prefill, 0, 127, 1)});
+    end(b);
+    usage(1, 1);
+    batch({Item(again, Phase::Decode, 127, 1, 2)});
+    end(again);
+    usage(0, 0);
+    if (compare) {
+        for (uint8_t tag : {4, 5, 6}) {
+            const RequestKey solo{{tag}, 1};
+            const uint32_t length = tag == 5 ? 128 : 127;
+            begin(solo, (tag - 3) * 1000, length);
+            if (tag == 5) {
+                batch({Item(solo, Phase::Prefill, 0, 64, 0)});
+                batch({Item(solo, Phase::Prefill, 64, 64, 1)});
+            } else {
+                batch({Item(solo, Phase::Prefill, 0, length, 1)});
+            }
+            batch({Item(solo, Phase::Decode, length, 1, 2)});
+            if (tag != 6) batch({Item(solo, Phase::Decode, length + 1, 1, 3)});
+            end(solo);
+            usage(0, 0);
+        }
+    }
+    group.ExecuteModel({ExecutorOp::UnloadModel});
+    group.Stop();
+    out.close();
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {
+            RejectedPlan(argv[2]);
+            std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--peer-exit") {
+            Exercise(argv[3], argv[4], argv[5], false, argv[2]);
+            std::cout << "QWEN35_PEER_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--mapping") {
+            Mapping(argv[2]);
+            std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--batch-isolation") {
+            Exercise(argv[2], argv[3], argv[4], true);
+            std::cout << "QWEN35_BATCH_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--page-ownership") {
+            PageOwnership(argv[2]);
+            std::cout << "QWEN35_OWNERSHIP_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--cache-failure") {
+            CacheFailure(argv[2]);
+            std::cout << "QWEN35_CACHE_FAILURE_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--progress") {
+            Progress();
+            std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--protocol") Protocol();
+        else if (argc == 4) Exercise(argv[1], argv[2], argv[3]);
+        else return 2;
+        std::cout << "QWEN35_INDEX_PASS\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

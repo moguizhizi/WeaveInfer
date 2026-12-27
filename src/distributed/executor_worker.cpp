@@ -1,8 +1,9 @@
 #include "executor_worker.h"
-#include "executor_result.h"
 #include "executor_protocol.h"
 #include "qwen35_executor.h"
 #include <cuda_runtime_api.h>
+#include <cstdio>
+#include <cstdlib>
 
 namespace weaveinfer::distributed {
 using sync_worker::Completed;
@@ -10,22 +11,72 @@ using sync_worker::Require;
 
 ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
     RegisterQwen35Dense(registry);
+    if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+}
+
+/**
+ * 仅在显式采样诊断时在本地记录实际贪心输入，避免多行词表超出进程通信帧上限。
+ * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
+ * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
+ * @param token 本行实际采样结果。
+ * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
+ */
+static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
+                        const std::vector<float> &scores) {
+    const auto path = dir + "/sample_" + std::to_string(item.context) + "_" +
+                      std::to_string(item.key.generation) + "_" + std::to_string(*item.sampleStep) + ".bin";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+    if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
+        std::fwrite(&token, sizeof(token), 1, file.get()) != 1 ||
+        std::fwrite(scores.data(), sizeof(float), scores.size(), file.get()) != scores.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record worker sample");
+}
+
+/**
+ * 将命令里的请求身份解析为本卡上下文，按本轮顺序组织输入并回填独立的进度和采样 ID。
+ * @param plans 协议已校验的非重复请求列表，允许纯 Prefill、纯 Decode 或两者混排。
+ * @return 逐项应答。键、上下文或结果行不一致时抛出异常，由进程组隔离该 Worker。
+ */
+std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCommand> &plans) {
+    const auto submitted = sync_worker::PrepareBatch(plans, active);
+    auto submission = Require(executor->ExecuteBatch(submitted));
+    auto report = Completed(submission.completion);
+    return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, model.vocabSize,
+        [&](size_t index, size_t row, ExecutorReply &reply) {
+            // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
+            const auto &view = *submission.logits;
+            const auto *scores = static_cast<const float *>(view.buffer.data.get()) + row * view.stride;
+            DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * view.stride, {}};
+            LogitsView single{std::move(buffer), view.stride, 0, view.vocabCount, {view.rows[row]}};
+            std::vector<float> local;
+            auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
+            const auto token = SampleGreedy(single, static_cast<uint32_t *>(memory.Address(output)), trace);
+            if (!sampleTraceDir.empty()) TraceSample(sampleTraceDir, submitted.items[index], token, *trace);
+            return token;
+        });
 }
 
 std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
+    if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch)) {
+        if (!executor) throw std::runtime_error("no model loaded");
+        const auto plans = protocol::DecodePlans(payload);
+        return protocol::EncodePlanReplies(plans, Execute(plans));
+    }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("no model loaded");
     ExecutorReply reply;
     reply.vocab = model.vocabSize;
     switch (cmd.op) {
         case ExecutorOp::LoadModel: {
-            if (executor || active) throw std::runtime_error("model already loaded");
+            if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
-            LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, 1, 0}, {}, {"text", "greedy"}};
+            LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             auto next = Require(candidate->LoadModel(params));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
-                    !next.vocabSize || next.layerPlanId.empty() || next.weights.empty())
+                    !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
+                    next.capacity.slots != params.limits.slots || next.capacity.pages != params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
                 memory.PlanRemaining();
                 output = memory.Allocate(sizeof(uint32_t));
@@ -49,56 +100,34 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (active) throw std::runtime_error("busy TP1 request slot");
+            if (active.count(cmd.key.uuid) || active.size() >= model.capacity.slots)
+                throw std::runtime_error("busy TP1 request slot");
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
             auto begin = executor->BeginRequest({cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt});
-            active = Completed(begin);
-            if (!(active->key == cmd.key) || !active->context || active->restoredTokens || active->cancelled)
+            auto info = Completed(begin);
+            if (!(info.key == cmd.key) || !info.context || info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
-            computed = 0;
-            sample.reset();
+            reply.usage = info.usage;
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt});
             break;
         }
-        case ExecutorOp::ExecuteBatch: {
-            if (!active || !(cmd.key == active->key) || cmd.start != computed)
-                throw std::runtime_error("invalid worker execution key or position");
-            BatchItem item{cmd.key, active->context, cmd.phase, 0, cmd.count, cmd.start, std::nullopt};
-            if (cmd.step) item.sampleStep = cmd.step;
-            BatchInput batch{{item}, sample};
-            auto submission = Require(executor->ExecuteBatch(std::move(batch)));
-            auto report = Completed(submission.completion);
-            if (report.items.size() != 1 || !(report.items[0].first == cmd.key))
-                throw std::runtime_error("unexpected completed batch");
-            const auto progress = Require(std::move(report.items[0].second));
-            if (progress.count != cmd.count || progress.start != cmd.start ||
-                progress.logitsRow.has_value() != bool(cmd.step) || bool(submission.logits) != bool(cmd.step))
-                throw std::runtime_error("unexpected executor progress");
-            computed += progress.count;
-            active->usage.pages += progress.allocated.pages;
-            if (cmd.step) {
-                const auto &view = *submission.logits;
-                if (*progress.logitsRow || view.rows.size() != 1 || !(view.rows[0].key == cmd.key) ||
-                    view.rows[0].step != cmd.step || view.vocabCount != model.vocabSize)
-                    throw std::runtime_error("sample row mismatch");
-                reply.token = SampleGreedy(view, static_cast<uint32_t*>(memory.Address(output)),
-                                           cmd.trace ? &reply.logits : nullptr);
-                sample = std::make_shared<const std::vector<uint32_t>>(1, reply.token);
-            }
-            break;
-        }
+        case ExecutorOp::ExecuteBatch:
+            throw std::logic_error("unexpected batch dispatch");
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             auto result = Completed(end);
             if (!(result.key == cmd.key)) throw std::runtime_error("release key mismatch");
-            if (active && active->key == cmd.key) {
-                active.reset();
-                sample.reset();
-                computed = 0;
-            }
+            const auto found = active.find(cmd.key.uuid);
+            if (found != active.end() && found->second.begin.key == cmd.key) active.erase(found);
             break;
         }
         case ExecutorOp::ClearCache:
             Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));
+            if (active.size() == 1) reply.computed = active.begin()->second.computed;
+            for (const auto &entry : active) {
+                reply.usage.pages += entry.second.begin.usage.pages;
+                reply.usage.slots += entry.second.begin.usage.slots;
+            }
             break;
         case ExecutorOp::QueryState: {
             StateQuery query{QueryScope::Resources};
@@ -109,7 +138,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             auto state = Require(executor->QueryState(query));
             if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
             reply.usage = *state.usage;
-            reply.computed = state.request ? state.request->tokens : computed;
+            if (state.request) reply.computed = state.request->tokens;
+            else if (active.size() == 1) reply.computed = active.begin()->second.computed;
             return protocol::EncodeReply(cmd, reply);
         }
         case ExecutorOp::UnloadModel: {
@@ -122,8 +152,6 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             break;
         }
     }
-    reply.computed = computed;
-    if (active) reply.usage = active->usage;
     return protocol::EncodeReply(cmd, reply);
 }
 }

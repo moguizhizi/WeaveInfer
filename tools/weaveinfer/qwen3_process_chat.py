@@ -48,6 +48,39 @@ def model_backend(model):
     return BACKEND
 
 
+def check_qwen35_process(report, devices, coordinator_pid, *, live):
+    """/**
+     * 核对稠密 TP1 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
+     * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
+     * @param devices 调用方指定的逻辑设备编号列表。
+     * @param coordinator_pid 本次启动的原生子进程 PID，不能使用应答值代替。
+     * @param live 仅在常驻会话启动时核对 Worker 所属的进程组。收尾后不再查询已回收的 PID。
+     * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
+     */"""
+    if (report.get("backend") != QWEN35_BACKEND or report.get("model_type") != "qwen3_5"
+            or report.get("execution") != "eager"):
+        raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
+    pid = report.get("coordinator_pid")
+    if type(pid) is not int or pid <= 0 or pid != coordinator_pid or pid == os.getpid():
+        raise RuntimeError("invalid Qwen3.5 coordinator identity")
+
+    workers = report.get("workers")
+    if len(devices) != 1 or not isinstance(workers, list) or len(workers) != 1 or not isinstance(workers[0], dict):
+        raise RuntimeError("expected one Qwen3.5 TP1 worker")
+    worker = workers[0]
+    if (any(type(worker.get(key)) is not int for key in ("rank", "device", "pid"))
+            or worker["rank"] != 0 or worker["device"] != devices[0] or worker["device"] < 0
+            or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in (pid, os.getpid())):
+        raise RuntimeError("invalid Qwen3.5 worker identity")
+    if live:
+        try:
+            group = os.getpgid(worker["pid"])
+        except OSError as error:
+            raise RuntimeError("Qwen3.5 worker process unavailable") from error
+        if group != pid:
+            raise RuntimeError("Qwen3.5 worker outside coordinator process group")
+
+
 def validate_request(request, vocab):
     """拒绝越界输入；不截断 Prompt，不改变 EOS 或采样参数。"""
     for name in ("max_new_tokens", "top_k", "seed"):
@@ -140,6 +173,8 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800):
     report = parse_report((output / "native.stdout.log").read_text())
     if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
+    if expected == QWEN35_BACKEND:
+        check_qwen35_process(report, list(map(int, devices.split(","))), process.pid, live=False)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
     return report

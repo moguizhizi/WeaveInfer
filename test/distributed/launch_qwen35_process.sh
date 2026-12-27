@@ -9,6 +9,54 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --entry-only ]]; then
+    shift
+    name=qwen35_entry
+    runner=run_qwen35_entry.py
+elif [[ ${1:-} == --peer-only ]]; then
+    shift
+    name=qwen35_peer
+    runner=run_qwen35_peer.py
+elif [[ ${1:-} == --batch-only ]]; then
+    shift
+    name=qwen35_batch
+    runner=run_qwen35_batch.py
+elif [[ ${1:-} == --release-only ]]; then
+    shift
+    name=qwen35_release
+    runner=run_qwen35_release.py
+elif [[ ${1:-} == --cache-failure-only ]]; then
+    shift
+    name=qwen35_cache_failure
+    runner=run_qwen35_cache_failure.py
+elif [[ ${1:-} == --counts-only ]]; then
+    shift
+    name=qwen35_counts
+    runner=run_qwen35_counts.py
+elif [[ ${1:-} == --progress-only ]]; then
+    shift
+    name=qwen35_progress
+    runner=run_qwen35_progress.py
+elif [[ ${1:-} == --index-only ]]; then
+    shift
+    name=qwen35_index
+    runner=run_qwen35_index.py
+elif [[ ${1:-} == --recurrent-only ]]; then
+    shift
+    name=qwen35_recurrent
+    runner=run_qwen35_recurrent.py
+elif [[ ${1:-} == --conv-only ]]; then
+    shift
+    name=qwen35_conv
+    runner=run_qwen35_conv.py
+elif [[ ${1:-} == --kv-only ]]; then
+    shift
+    name=qwen35_kv
+    runner=run_qwen35_kv.py
+elif [[ ${1:-} == --layer-fixtures-only ]]; then
+    shift
+    name=qwen35_layer_fixtures
+    runner=qwen35_layer_trace.py
 elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation

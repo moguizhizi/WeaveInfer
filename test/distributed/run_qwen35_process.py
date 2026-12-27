@@ -13,7 +13,10 @@ import traceback
 import uuid
 
 from generation_alignment import compare_generation_top5
+from qwen35_layer_trace import check_layer_trace
+from qwen35_release import check_initial, check_releases
 from run_process_tp import capture, save_report
+from weaveinfer.qwen3_limits import MAX_CONTEXT_TOKENS
 from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, prepare_request
 from weaveinfer.qwen3_process_session import GenerationCancelled
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
@@ -23,6 +26,22 @@ def require(condition, message):
     """拒绝缺失或不一致的正式路径证据。"""
     if not condition:
         raise RuntimeError(message)
+
+
+def start_worker(model, build, out, chunk_size):
+    """/**
+     * 通过正式模型工厂启动一个 Qwen3.5 稠密 TP1 进程会话。
+     * @param model 模型目录。
+     * @param build 已有的协调进程和 Worker 产物目录。
+     * @param out 本次独立运行目录。
+     * @param chunk_size 本次请求的 Prefill 分块上限，单位为 Token。
+     * @return 由调用者关闭的常驻模型实例。
+     */"""
+    config = make_normal_parser("process_tp1").parse_args([
+        str(model), "--tp-backend", "process", "--tp", "1", "--tp-timeout", "600", "--chunked_prefill_size", str(chunk_size),
+        "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
+        "--tp-output", str(out / "session"), "--dtype", "float16", "--kv_cache_dtype", "float16"])
+    return make_normal_llm_model(config)
 
 
 def main():
@@ -35,7 +54,8 @@ def main():
     out, build, model = (item.resolve() for item in (args.output, args.build, args.model))
     require(out.is_dir() and not (out / "summary.json").exists(), "需要新的独立结果目录")
     names = ("short_a", "long_b", "short_a_again")
-    cases = ("reference", "startup", *names, "cancel", "stream_cancel", "reuse_after_cancel", "eos", "invalid_token", "unload")
+    requests_to_run = (*names, "layer_order", "cancel", "stream_cancel", "reuse_after_cancel", "eos", "invalid_token")
+    cases = ("reference", "startup", *requests_to_run, "unload", "release", "initial_state")
     rows = {name: dict(case=name, status="SKIP", backend=QWEN35_BACKEND) for name in cases}
     rows["reference"]["backend"] = "Qwen3.5 thread FP16"
     meta = dict(report_title="Qwen3.5-4B 单卡进程接口", expected_case_count=len(rows),
@@ -49,7 +69,10 @@ def main():
     runner = None
     try:
         from transformers import AutoTokenizer
-        for name in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP"):
+        for name in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV",
+                     "WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", "WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR",
+                     "WEAVEINFER_QWEN35_INDEX_TRACE_DIR", "WEAVEINFER_QWEN35_KV_TRACE_DIR",
+                     "WEAVEINFER_QWEN35_CONV_TRACE_DIR", "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR"):
             os.environ.pop(name, None)
         os.environ.update(WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
                           WEAVEINFER_QWEN35_ENABLE_MTP="0", WEAVEINFER_SKIP_WARMUP="0")
@@ -84,22 +107,28 @@ def main():
         row["status"] = "PASS"
 
         row = rows["startup"]
-        config = make_normal_parser("process_tp1").parse_args([
-            str(model), "--tp-backend", "process", "--tp", "1", "--tp-timeout", "600", "--chunked_prefill_size", "128",
-            "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
-            "--tp-output", str(out / "session"), "--dtype", "float16", "--kv_cache_dtype", "float16"])
-        runner = make_normal_llm_model(config)
+        config = json.loads((model / "config.json").read_text())
+        release = out / "release"
+        release.mkdir()
+        os.environ["WEAVEINFER_QWEN35_RELEASE_TRACE_DIR"] = str(release)
+        os.environ["WEAVEINFER_QWEN35_LAYER_TRACE"] = "1"
+        runner = start_worker(model, build, out, 128)
+        log = runner.session.output / "native.stderr.log"
         ready = runner.ready
         row["ready"] = ready
         require(ready["backend"] == runner.backend == QWEN35_BACKEND and ready["execution"] == "eager" and
                 ready["chunked_prefill_size"] == 128 and len(ready["workers"]) == 1 and ready["model_load_count"] == 1, "实际后端不符")
         row["status"] = "PASS"
         seen = set()
-        for name in (*names, "cancel", "stream_cancel", "reuse_after_cancel", "eos", "invalid_token"):
+        for name in requests_to_run:
             row = rows[name]
             source = name if name in requests else names[0]
             request = requests[source]
-            if name == "cancel":
+            if name == "layer_order":
+                lengths = [(len(requests[n]["token_ids"]), len(rows[n]["result"]["token_ids"])) for n in names]
+                row.update(log=str(log), lengths=lengths)
+                row.update(check_layer_trace(config, log.read_text(errors="replace"), lengths, ready["chunked_prefill_size"]))
+            elif name == "cancel":
                 cancel = threading.Event()
                 cancel.set()
                 try:
@@ -112,16 +141,18 @@ def main():
             elif name == "stream_cancel":
                 cancel = threading.Event()
                 partial = []
+                limit = min(256, MAX_CONTEXT_TOKENS - len(requests["long_b"]["token_ids"]) + 1)
+
                 def stop(token):
                     partial.append(token)
                     cancel.set()
 
                 try:
-                    runner.generate(dict(request, max_new_tokens=256, trace_top5=False),
+                    runner.generate(dict(requests["long_b"], max_new_tokens=limit, trace_top5=False),
                                     cancel_event=cancel, on_token=stop)
                 except GenerationCancelled as error:
                     row.update(result=error.report, tokens_received=partial)
-                    require(error.report["reusable"] and error.report["cancelled"] and 0 < len(partial) < 256,
+                    require(error.report["reusable"] and error.report["cancelled"] and 0 < len(partial) < limit,
                             "运行中取消未中止计算或未确认归还")
                 else:
                     raise RuntimeError("未响应生成期间的取消")
@@ -158,6 +189,13 @@ def main():
         runner.close()
         row["shutdown"] = runner.session.shutdown
         require(row["shutdown"]["shutdown_complete"] and runner.state == "closed", "常驻进程未正常退出")
+        row["status"] = "PASS"
+
+        row = rows["release"]
+        row.update(check_releases(config, rows, log.read_text(errors="replace")))
+        row["status"] = "PASS"
+        row = rows["initial_state"]
+        row.update(check_initial(release, config, rows, rows["release"]["layer_order"]))
         row["status"] = "PASS"
     except Exception:
         row.update(status="FAIL", reason=traceback.format_exc())

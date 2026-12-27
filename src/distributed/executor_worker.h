@@ -1,5 +1,5 @@
 #pragma once
-#include "distributed/executor_command.h"
+#include "executor_batch.h"
 #include "worker_memory.h"
 
 namespace weaveinfer::distributed {
@@ -21,11 +21,11 @@ private:
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     ModelInfo model;                             ///< 实际词表和容量。
-    std::optional<BeginInfo> active;              ///< 当前请求的上下文与已确认占用。
-    TokenBufferRef sample;                       ///< 本卡上一轮采样 ID，避免协调器再次回传。
+    sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
+    std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t output{};                           ///< 加载后持有的登记编号，成功卸载后归零。
-    uint32_t computed{};                         ///< 本请求最近确认的计算位置。
+    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans);
 };
 
 /** 选择一行有效 FP32 词表的最大分数，平分时取最小 ID，拒绝非有限分数。 */

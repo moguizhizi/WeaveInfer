@@ -5,11 +5,13 @@
 #ifndef WEAVEINFER_QWEN3_5_H
 #define WEAVEINFER_QWEN3_5_H
 #include "basellm.h"
+#include "qwen3_5_progress.h"
 #include "cmath"
 #include "utils/persistent_worker_group.h"
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -81,15 +83,53 @@ namespace weaveinfer {
                 std::vector <std::vector <float>*> *logits = nullptr) override;
 
         /**
+         * 在稠密进程实例预热前，按配置顺序一次性绑定本卡已加载的注意力投影。
+         * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
+         */
+        void BindProcessLayerPlan(const std::string &order);
+
+        /**
+         * 查询本层的注意力类型，进程实例直接读取加载计划，线程实例沿用权重判定。
+         * @param layer 从零开始的模型层号。
+         * @return 线性注意力返回 true，全注意力返回 false。
+         */
+        bool IsLinearAttentionLayer(int layer) const;
+
+        /** 稠密进程本卡递归矩阵的诊断时机。取值仅用于本地记录，不跨进程传输。 */
+        enum class RecurrentEvent : uint32_t {
+            Before = 1,       ///< 即将实际转置，尚未更换设备指针。
+            Converted = 2,    ///< 设备转置已提交，布局标记已经更新。
+            Chunk = 3,        ///< 分块算子已按 [K,V] 更新状态，包括首次单 Token 输入。
+            Single = 4,       ///< 普通单步算子已按 [K,V] 更新状态。
+            Fused = 5,        ///< 融合单步算子已按 [V,K] 更新状态。
+            Unchanged = 6     ///< 可选转置未执行，保留原矩阵供普通单步算子使用。
+        };
+
+        /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
+        struct ProcessTrace {
+            Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
+            bool recordLayers = true;  ///< 执行器仅在请求层序诊断时打开，避免常规推理逐层拼接字符串。
+            std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
+            // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
+            std::function<void(int, const Data &, const Data &)> beforeAppend;
+            // 线性层完成卷积后借用原始合并投影和活动窗口，末参标记是否实际走融合 Prefill。
+            std::function<void(int, const Data &, const Data &, bool)> convHistory;
+            // 回调仅在当前层内借用矩阵，物理顺序以数据的转置标记为准，禁止保留指针。
+            std::function<void(int, RecurrentEvent, const Data &)> recurrent;
+        };
+
+        /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
          * @param tokens 连续输入 ID，位置由 start 和长度确定。
          * @param start 已确认的请求内计算进度。
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
+         * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
-                                  ResponseContext &context, Data &logits, bool intermediate);
+                                  ResponseContext &context, Data &logits, bool intermediate,
+                                  ProcessTrace *trace = nullptr);
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -155,6 +195,16 @@ namespace weaveinfer {
         static const std::string language_prefix;
         static const std::string visual_prefix;
 
+    private:
+        /** 稠密进程实例的一层。本卡权重由模型持有，计划只借用张量对象，直至实例卸载。 */
+        struct ProcessLayer {
+            std::string prefix;  ///< 归一化后的本层权重前缀，按配置层号构造。
+            bool linear;         ///< 由配置确定，预热及各轮前向不再重新推断。
+            Data *input;         ///< 全注意力的合并 QKV 或线性注意力的合并 QKVZBA 投影。
+            Data *output;        ///< 本层注意力输出投影，不缓存可能迁移的显存地址。
+        };
+        std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
+
     protected:
         bool IsThreadTensorParallelEnabled() const;
 
@@ -168,7 +218,8 @@ namespace weaveinfer {
                 const std::vector <GenerationConfig> &generationConfigs,
                 const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *logits,
-                Data *precomputedHiddenStates, Data *processLogits = nullptr);
+                Data *precomputedHiddenStates, Data *processLogits = nullptr,
+                ProcessTrace *trace = nullptr);
 
         std::vector <int> ForwardV2ThreadTensorParallel(
                 int batch,
@@ -195,7 +246,7 @@ namespace weaveinfer {
                 bool firstTensorParallelRank,
                 int pagedCacheLayerOffset,
                 Data &logits,
-                Data *precomputedHiddenStates = nullptr);
+                Data *precomputedHiddenStates = nullptr, ProcessTrace *trace = nullptr);
 
         bool ForwardSingleGPUDecodeGraph(
                 int gpuId,

@@ -33,6 +33,15 @@ public:
         key.generation = U64();
         return key;
     }
+    bool Empty() const { return offset == data.size(); }
+    /** 提取一份有长度前缀的单项应答，禁止越界或空帧。 */
+    std::vector<uint8_t> ReplyFrame() {
+        const auto size = U32();
+        if (!size || size > data.size() - offset) throw std::runtime_error("truncated batch reply");
+        const auto begin = data.begin() + offset;
+        offset += size;
+        return {begin, begin + size};
+    }
     void Finish() const {
         if (offset != data.size()) throw std::runtime_error("unexpected executor message suffix");
     }
@@ -42,6 +51,32 @@ public:
 inline void PutKey(std::vector<uint8_t> &out, const RequestKey &key) {
     out.insert(out.end(), key.uuid.begin(), key.uuid.end());
     Put64(out, key.generation);
+}
+
+/** 单项和多项批次复用同一字段顺序，不传入 Worker 的本地槽位编号。 */
+inline void PutPlan(std::vector<uint8_t> &out, const ExecutorCommand &cmd) {
+    PutKey(out, cmd.key);
+    Put32(out, uint32_t(cmd.phase));
+    Put32(out, cmd.start);
+    Put32(out, cmd.count);
+    Put64(out, cmd.step);
+    Put32(out, cmd.trace);
+}
+
+/** 读取一条有明确请求代次的执行计划。 */
+inline ExecutorCommand ReadPlan(BodyReader &in) {
+    ExecutorCommand cmd{ExecutorOp::ExecuteBatch};
+    cmd.key = in.Key();
+    cmd.phase = Phase(in.U32());
+    cmd.start = in.U32();
+    cmd.count = in.U32();
+    cmd.step = in.U64();
+    auto trace = in.U32();
+    if (cmd.phase > Phase::Decode || !cmd.count || uint64_t(cmd.start) + cmd.count > 2048 ||
+        trace > 1 || (trace && !cmd.step)) throw std::runtime_error("invalid executor plan");
+    cmd.trace = trace != 0;
+    if (!cmd.key.generation || cmd.key.uuid == RequestId{}) throw std::runtime_error("missing batch identity");
+    return cmd;
 }
 
 /** 仅传输当前命令需要的数据，不在 Decode 重发输入序列或设备地址。 */
@@ -57,6 +92,12 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 Put32(out, uint32_t(text->size()));
                 out.insert(out.end(), text->begin(), text->end());
             }
+            if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
+                throw std::invalid_argument("invalid request slots");
+            if (cmd.requestSlots > 1) {
+                if (out.size() + 4 > kMaxPayload) throw std::invalid_argument("oversized load command");
+                Put32(out, cmd.requestSlots);
+            }
             break;
         case ExecutorOp::BeginRequest:
             PutKey(out, cmd.key);
@@ -67,12 +108,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             break;
         case ExecutorOp::ExecuteBatch:
             Put32(out, 1);
-            PutKey(out, cmd.key);
-            Put32(out, uint32_t(cmd.phase));
-            Put32(out, cmd.start);
-            Put32(out, cmd.count);
-            Put64(out, cmd.step);
-            Put32(out, cmd.trace);
+            PutPlan(out, cmd);
             break;
         case ExecutorOp::EndRequest:
             PutKey(out, cmd.key);
@@ -94,6 +130,11 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
         case ExecutorOp::LoadModel:
             cmd.modelType = in.Text();
             cmd.modelDir = in.Text();
+            if (!in.Empty()) {
+                cmd.requestSlots = in.U32();
+                if (cmd.requestSlots < 2 || cmd.requestSlots > kMaxLocalRequests)
+                    throw std::runtime_error("invalid request slots");
+            }
             break;
         case ExecutorOp::BeginRequest: {
             cmd.key = in.Key();
@@ -105,15 +146,7 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
         }
         case ExecutorOp::ExecuteBatch: {
             if (in.U32() != 1) throw std::runtime_error("unsupported batch size");
-            cmd.key = in.Key();
-            cmd.phase = Phase(in.U32());
-            cmd.start = in.U32();
-            cmd.count = in.U32();
-            cmd.step = in.U64();
-            auto trace = in.U32();
-            if (cmd.phase > Phase::Decode || !cmd.count || uint64_t(cmd.start) + cmd.count > 2048 ||
-                trace > 1 || (trace && !cmd.step)) throw std::runtime_error("invalid executor plan");
-            cmd.trace = trace != 0;
+            cmd = ReadPlan(in);
             break;
         }
         case ExecutorOp::EndRequest:
@@ -185,10 +218,12 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     auto count = in.U32();
+    const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
+                           cmd.op == ExecutorOp::ClearCache;
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
-        reply.computed > 2048 || reply.usage.slots > 1 || reply.usage.pages > 16 ||
+        reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) || reply.usage.pages > 16 ||
         (cmd.op == ExecutorOp::ExecuteBatch && (reply.computed != uint64_t(cmd.start) + cmd.count ||
-         reply.usage.slots != 1 || (cmd.step && reply.token >= reply.vocab))) ||
+         reply.usage.slots != 1 || (cmd.step ? reply.token >= reply.vocab : reply.token != 0))) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed || reply.usage.slots != 1)) ||
         ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
           cmd.op == ExecutorOp::LoadModel) && (reply.computed || reply.usage.pages ||
@@ -211,5 +246,85 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     in.Finish();
     return reply;
+}
+
+/**
+ * 先检查整批身份、指令及诊断模式，再定位请求自身的非法计算参数。
+ * 身份有歧义时拒绝整批，不能因首项参数错误而误报可隔离的单请求故障。
+ * @param plans 按本轮执行顺序排列的计算指令。多项应答仅回传采样 ID，避免整行词表超过帧上限。
+ */
+inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
+    if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
+    for (auto it = plans.begin(); it != plans.end(); ++it) {
+        if (it->op != ExecutorOp::ExecuteBatch || it->key.uuid == RequestId{} || !it->key.generation ||
+            (it->trace && (plans.size() != 1 || !it->step)) ||
+            std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
+            throw std::invalid_argument("invalid or duplicate batch item");
+    }
+    const ExecutorCommand *invalid = nullptr;
+    for (const auto &item : plans) {
+        if (item.phase > Phase::Decode || !item.count || uint64_t(item.start) + item.count > 2048) {
+            if (invalid) throw std::invalid_argument("multiple invalid request plans");
+            invalid = &item;
+        }
+    }
+    if (invalid) throw RequestPlanError(invalid->key);
+}
+
+/** 按批内顺序编码，单项时与原有 ExecuteBatch 完全相同。 */
+inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plans) {
+    ValidatePlans(plans);
+    std::vector<uint8_t> out;
+    Put32(out, uint32_t(ExecutorOp::ExecuteBatch));
+    Put32(out, uint32_t(plans.size()));
+    for (const auto &cmd : plans) PutPlan(out, cmd);
+    return out;
+}
+
+/** 完整读取并检查执行批次，任意成员非法时不提交整批。 */
+inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payload) {
+    BodyReader in(payload);
+    if (in.U32() != uint32_t(ExecutorOp::ExecuteBatch)) throw std::runtime_error("expected execution plan");
+    const auto count = in.U32();
+    if (!count || count > kMaxLocalRequests) throw std::runtime_error("invalid batch size");
+    std::vector<ExecutorCommand> plans;
+    plans.reserve(count);
+    while (plans.size() < count) plans.push_back(ReadPlan(in));
+    in.Finish();
+    ValidatePlans(plans);
+    return plans;
+}
+
+/** 多项应答按提交顺序逐项封装，单项沿用原帧。 */
+inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand> &plans,
+                                             const std::vector<ExecutorReply> &replies) {
+    if (plans.empty() || replies.size() != plans.size()) throw std::invalid_argument("invalid batch results");
+    if (plans.size() == 1) return EncodeReply(plans.front(), replies.front());
+    std::vector<uint8_t> out;
+    Put32(out, uint32_t(plans.size()));
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto frame = EncodeReply(plans[i], replies[i]);
+        if (out.size() + 4 + frame.size() > kMaxPayload) throw std::invalid_argument("oversized batch reply");
+        Put32(out, uint32_t(frame.size()));
+        out.insert(out.end(), frame.begin(), frame.end());
+    }
+    return out;
+}
+
+/** 按原计划逐项检查 UUID、代次、步号和已计算位置，拒绝缺失、重排和多余应答。 */
+inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCommand> &plans,
+                                                    const std::vector<uint8_t> &payload) {
+    if (plans.size() == 1) return {DecodeReply(plans.front(), payload)};
+    BodyReader in(payload);
+    if (plans.empty() || in.U32() != plans.size()) throw std::runtime_error("batch reply count mismatch");
+    std::vector<ExecutorReply> replies;
+    for (const auto &cmd : plans) {
+        auto reply = DecodeReply(cmd, in.ReplyFrame());
+        if (!replies.empty() && reply.vocab != replies.front().vocab)
+            throw std::runtime_error("inconsistent batch vocabulary");
+        replies.push_back(std::move(reply));
+    }
+    in.Finish();
+    return replies;
 }
 }

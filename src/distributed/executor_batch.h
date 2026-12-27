@@ -1,0 +1,130 @@
+#pragma once
+
+#include "distributed/executor_command.h"
+#include "executor_result.h"
+
+#include <algorithm>
+#include <array>
+
+namespace weaveinfer::distributed::sync_worker {
+
+/** 本卡按 UUID 持有的活动请求。仅 Worker 控制线程更新，原代次收尾后移除。 */
+struct ActiveRequest {
+    BeginInfo begin;                ///< 本次分配的身份、上下文和已确认占用，不随批次换序移动。
+    uint32_t computed{};            ///< 已确认的连续输入长度，提交计算时不提前推进。
+    std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
+};
+using ActiveRequests = std::map<RequestId, ActiveRequest>;
+
+/**
+ * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
+ * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
+ * @param active 控制线程当前持有的请求与本卡上下文。
+ * @return 保留到完成时的提交快照。仅 Decode 项按出现顺序携带上轮采样 ID。
+ */
+inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active) {
+    BatchInput batch;
+    batch.items.reserve(plans.size());
+    std::vector<uint32_t> tokens;
+    uint32_t offset = 0;
+    for (const auto &cmd : plans) {
+        const auto found = active.find(cmd.key.uuid);
+        if (found == active.end() || !(found->second.begin.key == cmd.key) ||
+            !found->second.begin.context || cmd.start != found->second.computed)
+            throw std::runtime_error("invalid worker execution key or position");
+
+        const auto &req = found->second;
+        BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
+        if (cmd.step) item.sampleStep = cmd.step;
+        if (cmd.phase == Phase::Decode) {
+            if (!req.sample) throw std::runtime_error("missing per-request decode token");
+            tokens.push_back(*req.sample);
+        }
+        batch.items.push_back(std::move(item));
+        offset += cmd.count;
+    }
+    if (!tokens.empty()) batch.localTokens = std::make_shared<const std::vector<uint32_t>>(std::move(tokens));
+    return batch;
+}
+
+/**
+ * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
+ * 只保护主机记录。前向已写入的设备状态不在此回滚，异常沿用 Worker 隔离流程。
+ * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
+ * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
+ * @param report 按提交顺序返回的完成记录，整批消费一次。
+ * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，词表从零开始。
+ * @param vocab 本卡完整词表大小。
+ * @param sample 接收批内序号、紧凑采样行号和暂存应答，返回实际采样 ID。
+ * @return 按原计划排列的应答。异常时本次调用不提交任何主机进度。
+ */
+template<class Sample>
+std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
+                                       const std::optional<LogitsView> &logits, uint32_t vocab, Sample sample) {
+    const auto &items = submitted.items;
+    const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
+        return item.sampleStep.has_value();
+    }));
+    if (items.empty() || items.size() > kMaxLocalRequests || report.items.size() != items.size() ||
+        bool(logits) != bool(rows))
+        throw std::runtime_error("unexpected completed batch");
+    if (logits && (!vocab || logits->rows.size() != rows || logits->vocabBegin || logits->vocabCount != vocab ||
+                   logits->stride < vocab || !logits->buffer.data ||
+                   logits->buffer.bytes < uint64_t(rows) * logits->stride * sizeof(float)))
+        throw std::runtime_error("invalid batch logits");
+
+    const auto resolve = [&](const BatchItem &item) {
+        const auto found = active.find(item.key.uuid);
+        if (found == active.end() || !(found->second.begin.key == item.key) ||
+            found->second.begin.context != item.context || found->second.computed != item.start)
+            throw std::runtime_error("stale worker batch result");
+        return &found->second;
+    };
+    std::vector<ExecutorReply> replies(items.size());
+    size_t row = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &item = items[i];
+        resolve(item);
+        const auto progress = Require(std::move(report.items[i].second));
+        if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
+            progress.logitsRow.has_value() != item.sampleStep.has_value())
+            throw std::runtime_error("unexpected executor progress");
+        if (item.sampleStep) {
+            if (*progress.logitsRow != row || !(logits->rows[row].key == item.key) ||
+                logits->rows[row].step != *item.sampleStep)
+                throw std::runtime_error("sample row mismatch");
+            ++row;
+        }
+        replies[i].computed = item.start + item.count;
+        replies[i].usage.pages = progress.allocated.pages;
+        replies[i].vocab = vocab;
+    }
+
+    if (logits && logits->buffer.wait) logits->buffer.wait();
+    row = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!items[i].sampleStep) continue;
+        replies[i].token = sample(i, row++, replies[i]);
+        if (replies[i].token >= vocab) throw std::runtime_error("invalid sampled token");
+    }
+
+    // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。
+    std::array<ActiveRequest *, kMaxLocalRequests> targets{};
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &item = items[i];
+        targets[i] = resolve(item);
+        const auto pages = replies[i].usage.pages;
+        replies[i].usage = targets[i]->begin.usage;
+        if (pages > UINT64_MAX - replies[i].usage.pages) throw std::runtime_error("invalid page increment");
+        replies[i].usage.pages += pages;
+    }
+    for (size_t i = 0; i < items.size(); ++i) {
+        auto &req = *targets[i];
+        req.computed = replies[i].computed;
+        req.begin.usage = replies[i].usage;
+        if (items[i].sampleStep) req.sample = replies[i].token;
+    }
+    return replies;
+}
+
+} // namespace weaveinfer::distributed::sync_worker

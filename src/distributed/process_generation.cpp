@@ -1,12 +1,43 @@
 #include "distributed/process_generation.h"
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <random>
 #include <sys/random.h>
 
 namespace weaveinfer::distributed {
 namespace {
+/**
+ * 仅在显式诊断时记录协调器的三个计数边界，不增加 Worker 通信。
+ * @param event 提交、汇总前向完成或有效采样事件。
+ * @param request 当前请求，快照取自生命周期记录。
+ * @param cmd 该事件所属的输入区间与采样步号。
+ * @param token 仅采样事件记录输出 ID，其他事件为 -1。
+ */
+void TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd, int64_t token = -1) {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        return value && value[0] == '1' && !value[1];
+    }();
+    if (!enabled) return;
+
+    constexpr char hex[] = "0123456789abcdef";
+    const auto &key = request.Key();
+    char id[33]{};
+    for (size_t i = 0; i < key.uuid.size(); ++i) {
+        id[2 * i] = hex[key.uuid[i] >> 4];
+        id[2 * i + 1] = hex[key.uuid[i] & 15];
+    }
+    const auto counts = request.Counts();
+    std::fprintf(stderr, "WEAVEINFER_GENERATION_PROGRESS %s %llu %s %s %u %u %llu %u %u %llu %lld\n",
+                 id, static_cast<unsigned long long>(key.generation), event,
+                 cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
+                 static_cast<unsigned long long>(cmd.step), counts.planned, counts.computed,
+                 static_cast<unsigned long long>(counts.generated), static_cast<long long>(token));
+}
+
 /** 还原可信入口生成的 UUID v4。独立命令行直接从系统随机源生成。 */
 RequestId RequestUuid(const std::string &input) {
     RequestId id{};
@@ -76,15 +107,15 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     Run(load);
 }
 
-ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity,
-                                        size_t emitted, bool trace) const {
+ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
     ExecutorCommand compute{ExecutorOp::ExecuteBatch, last->Key()};
-    compute.start = confirmed.computed;
+    const auto counts = last->Counts();
+    compute.start = counts.computed;
     const bool prefill = compute.start < prompt.size();
     compute.phase = prefill ? Phase::Prefill : Phase::Decode;
     compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
     if (compute.start + compute.count >= prompt.size()) {
-        compute.step = emitted + 1;
+        compute.step = counts.generated + 1;
         compute.trace = trace;
     }
     if (backend.fusedPrefill && !compute.start) {
@@ -95,9 +126,13 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
 }
 
 bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input) {
+    const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
+    if (batch) {
+        last->Submitted(cmd);
+        TraceCounts("submit", *last, cmd);
+    }
     uncertain = true;
     auto reply = backend.submit(cmd, input);
-    const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
     if (!reply) {
         if (!batch || !backend.fusedPrefill || cmd.phase != Phase::Prefill)
             throw std::runtime_error("missing generation response");
@@ -110,12 +145,17 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
         throw std::runtime_error("changed worker vocabulary");
     if (batch) {
-        if (!reply->vocab || reply->computed != uint64_t(cmd.start) + cmd.count ||
+        if (!reply->vocab ||
             (cmd.step && !backend.sample && reply->token >= reply->vocab) ||
             ((cmd.trace || (cmd.step && backend.sample)) && reply->logits.size() != reply->vocab))
             throw std::runtime_error("invalid generation progress or result");
-    } else if (cmd.op != ExecutorOp::BeginRequest &&
-               (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes)) {
+        if (!last->ForwardCompleted(cmd, reply->computed))
+            throw std::runtime_error("obsolete generation response");
+        TraceCounts("forward", *last, cmd);
+    } else if (cmd.op == ExecutorOp::BeginRequest) {
+        if (reply->computed >= cmd.prompt.size()) throw std::runtime_error("invalid restored prefix");
+        if (reply->computed) last->Restored(cmd.key, reply->computed);
+    } else if (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes) {
         throw std::runtime_error("unreleased generation resources");
     }
 
@@ -186,7 +226,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
         }
 
         while (request.Status() == RequestLifecycle::State::Running) {
-            const auto compute = Plan(prompt, capacity, result.tokenIds.size(), trace);
+            const auto compute = Plan(prompt, capacity, trace);
             const bool opening = backend.fusedPrefill && !compute.start;
             // 合并启动帧只有一次通信。收到确认后才能认领各卡上下文，回载取消也必须收尾。
             if (opening) {
@@ -214,13 +254,15 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
                 if (token >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
                 input.previous = token;
             }
+            if (!request.Sampled(key, compute.step)) throw std::logic_error("obsolete generation sample");
+            TraceCounts("sample", request, compute, token);
             result.tokenIds.push_back(token);
             if (observer) observer(token, confirmed.logits);
             // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
             if (!backend.sample) check();
             if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end())
                 request.Finish(FinishReason::EOS);
-            else if (result.tokenIds.size() == options.maxNewTokens)
+            else if (request.Counts().generated == options.maxNewTokens)
                 request.Finish(FinishReason::LENGTH);
         }
     } catch (const GenerationCancelled &) {

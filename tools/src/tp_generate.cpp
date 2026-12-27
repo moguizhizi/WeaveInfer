@@ -697,6 +697,9 @@ int main(int argc, char **argv) {
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
             resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048);
+            // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
+            report["model_type"] = args.at("--model-type");
+            report["coordinator_pid"] = static_cast<int>(getpid());
         } else {
             compatibility = std::make_unique<Qwen3GenerationAdapter>(group, maxTensorBytes);
             resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");

@@ -1147,6 +1147,21 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
     }
 }
 
+std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {
+    const auto payload = protocol::EncodePlans(plans);
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
+        throw std::logic_error("executor requires a ready TP1 GPU group");
+    try {
+        const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
+            Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
+        return protocol::DecodePlanReplies(plans, messages.at(0).payload);
+    } catch (const std::exception &error) {
+        impl->Fail(error.what());
+        throw std::runtime_error(impl->error);
+    }
+}
+
 std::vector<ProcessModelInfo> ProcessGroup::LoadQwen3(const std::string &directory,
         uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int timeoutMs) {
     return LoadModel(directory, maxTensorBytes, maxDeviceBytes, timeoutMs, false);

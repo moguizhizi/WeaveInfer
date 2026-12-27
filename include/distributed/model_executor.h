@@ -173,7 +173,7 @@ struct DeviceBuffer {
 /** 有序执行计划。显式设备输入为空时由执行器从本卡请求记录组装。 */
 struct BatchInput {
     std::vector<BatchItem> items; ///< 覆盖批内所有输入位置。
-    TokenBufferRef localTokens{}; ///< 本卡已采样的输入 ID，单卡同步路径使用。
+    TokenBufferRef localTokens{}; ///< 本卡上一步采样 ID，按批内 Decode 项顺序紧凑排列，Prefill 不占位。
     DeviceBuffer tokens{};        ///< 可选 uint32[T]。
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。

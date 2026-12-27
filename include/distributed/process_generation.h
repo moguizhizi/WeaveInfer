@@ -26,25 +26,55 @@ public:
     GenerationCancelled() : std::runtime_error("generation cancelled") {}
 };
 
-/** C++ 协调器内的单卡常驻模型会话。只持有已确认的进度，模型、页表和分数留在 Worker。 */
+/** 仅在一次同步提交期间借用的输入，不改变公共执行指令的线上格式。 */
+struct GenerationInput {
+    std::optional<uint32_t> previous; ///< 主机采样路径上一步选中的 ID，首轮为空。
+    int cancelFd = -1;               ///< 当前会话的取消通知句柄，负值禁用回载中断。
+    std::function<bool()> cancelled; ///< 借用本次请求的取消探针，适配层不得跨提交保存。
+};
+
+/**
+ * 加载前绑定的进程通信和采样能力。回调借用对应的进程组，调用方保证其长于会话。
+ * 下层负责校验应答身份及各卡分片，只有全组确认的结果才能交付协调器。
+ */
+struct GenerationBackend {
+    size_t ranks{};                    ///< 参与同一生成计划的 Worker 数，加载后不变。
+    bool fusedPrefill{};               ///< 首批执行同时创建请求，要求整段提示词一次提交。
+    /** 空值仅表示首批回载已确认取消，仍需收尾。无法确认的通信错误必须抛异常。 */
+    std::function<std::optional<ExecutorReply>(const ExecutorCommand &, const GenerationInput &)> submit;
+    /** 提交前检查长度、采样参数及可用的词表信息。旧协议首次计算前词表大小为零。 */
+    std::function<void(const std::vector<uint32_t> &, const GenerationOptions &, uint32_t)> validate;
+    /** 可选的主机采样函数，接收完整 FP32 词表和本步均匀随机数。空时沿用 Worker 采样 ID。 */
+    std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
+};
+
+/** 协调进程内的常驻生成会话。独占一次请求的计划、已确认进度和各参与卡回收记录。 */
 class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type, uint32_t chunkSize = 2048);
+    /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
+    ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
+                      uint32_t chunkSize = 2048);
+    /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
+    explicit ProcessGeneration(GenerationBackend backend);
+    ProcessGeneration(const ProcessGeneration &) = delete;
+    ProcessGeneration &operator=(const ProcessGeneration &) = delete;
     /**
      * 执行一次独立生成，按实际位置推进请求。
      * @param prompt 全局词表 ID，初始化时只传输一次。
-     * @param options 请求固定参数，暂只允许贪心。
+     * @param options 固定参数，按所选采样能力校验。
      * @param uuid 服务生成的内部 UUID 十六进制串，独立 CLI 为空时在本地生成。
-     * @param trace 仅诊断请求完整分数。
+     * @param trace 设备采样时仅诊断要求返回完整分数。
      * @param observer 有效采样结果的同步通知。
      * @param cancelled 每次提交前和处理结果前检查。
+     * @param cancelFd 可选独立取消通道，交由支持中途取消的通信适配层监听。
      * @return 已确认释放后的输出。取消或异常保留原错误，禁止重试已执行计算。
      */
     GenerationResult Generate(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
                               const std::string &uuid, bool trace,
                               const std::function<void(uint32_t, const std::vector<float>&)> &observer,
-                              const std::function<bool()> &cancelled);
+                              const std::function<bool()> &cancelled, int cancelFd = -1);
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -52,13 +82,17 @@ public:
     /** 核对最近一次确认的请求占用，无需追加同步状态查询。 */
     void RequireIdle() const;
 private:
-    ProcessGroup &group;           ///< 借用上层常驻进程组，生命周期长于本对象。
+    GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
-    /** 发送后保留在途状态，直到成功验证返回值。 */
-    void Run(const ExecutorCommand &cmd);
+    /** 根据已确认进度生成本轮计划，只有末块和 Decode 才携带采样步号。 */
+    ExecutorCommand Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, size_t emitted, bool trace) const;
+    /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
+    bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
+    /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
+    void Isolate();
 };
 }

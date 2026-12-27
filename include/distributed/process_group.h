@@ -293,6 +293,8 @@ public:
 
     /** 同步释放活动请求的全部 KV，允许重复调用；失败终止整组。 */
     void EndQwen3Request();
+    /** 同步收尾并返回按 Rank 排列的已校验状态，供协调器直接生成报告。 */
+    std::vector<Qwen3RequestInfo> EndQwen3RequestWithState();
 
     /** 同组调用已授权的 PD 本地存储接口；返回每个 rank 的真实 IPC 描述，失败终止整组。 */
     std::vector<std::vector<PDRegion>> PDStorage(const PDCommand &command);

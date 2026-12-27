@@ -8,13 +8,13 @@ enum class ExecutorOp : uint32_t {
     LoadModel = 1, BeginRequest, ExecuteBatch, EndRequest, QueryState, ClearCache, UnloadModel
 };
 
-/** TP1 文本命令。线上按操作只发送适用字段，批次输入引用本卡已有 Token。 */
+/** 协调进程的文本命令。公共 TP1 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
 struct ExecutorCommand {
     ExecutorOp op;                      ///< 指令名。
     RequestKey key{};                   ///< 初始化、执行、结束时指定，查询时可选。
     std::string modelDir;               ///< 仅加载时提供本机目录。
     std::string modelType;              ///< 精确注册键。
-    std::vector<uint32_t> prompt;       ///< 仅初始化传输一次。
+    std::vector<uint32_t> prompt;       ///< 初始化传输一次，兼容协议合并到首批计划。
     uint32_t capacity{};                ///< 请求逻辑位置上限。
     uint32_t start{};                   ///< 本次执行的请求内起点。
     uint32_t count{};                   ///< 单项批次执行长度。
@@ -24,12 +24,12 @@ struct ExecutorCommand {
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
 };
 
-/** 单卡确认。会话和指令序号由控制帧校验，请求键和步号在消息体再次核对。 */
+/** 已确认的单卡结果或适配层汇总结果。公共帧核对请求键与步号，旧帧核对会话、指令序号和各卡分片。 */
 struct ExecutorReply {
-    uint32_t vocab{};             ///< 加载后实际词表大小。
+    uint32_t vocab{};             ///< 实际词表大小，旧协议在首次计算前未知，取零。
     uint32_t computed{};          ///< 已确认位置，结束时归零。
     uint32_t token{};             ///< 有采样任务时的全局 ID。
     ResourceUsage usage{};        ///< 该卡已确认的请求占用。
-    std::vector<float> logits;    ///< 仅诊断模式返回的有效词表行。
+    std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
 };
 }

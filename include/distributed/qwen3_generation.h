@@ -32,7 +32,32 @@ uint32_t SampleQwen3(const std::vector<float> &logits,
     const Qwen3GenerationOptions &options, double uniform);
 
 /**
- * 用现有请求 KV 接口完成一次有界生成，采样只在协调进程执行。
+ * 普通 TP 兼容协议适配层。借用同一进程组，保留最近一次全组确认的诊断快照。
+ * 只在协调线程使用，须长于由 Bind 创建的公共生成会话。PD 操作后必须丢弃快照。
+ */
+class Qwen3GenerationAdapter {
+public:
+    /** 绑定进程组和单张量读取上限，零表示使用进程组默认限制。 */
+    explicit Qwen3GenerationAdapter(ProcessGroup &group, uint64_t maxTensorBytes = 0)
+        : group(group), maxTensorBytes(maxTensorBytes) {}
+    /** 绑定旧控制帧、主机采样及参数校验，生成调度由公共会话完成。 */
+    GenerationBackend Bind() &;
+    /** 返回最近一次收尾证据。首次诊断或外部操作后按需向各卡查询。 */
+    const std::vector<Qwen3RequestInfo> &States();
+    /** 外部调用可能绕过公共会话建立请求，下次准入前需要重新核对。 */
+    void Invalidate();
+private:
+    ProcessGroup &group;             ///< 进程组由入口持有，适配层不负责启动或停止。
+    uint64_t maxTensorBytes;         ///< 每卡读取单张量的主机字节上限，仅用于加载。
+    std::vector<Qwen3RequestInfo> states; ///< 按 Rank 排列的已确认状态，空表示无快照。
+    bool checkActive = true;        ///< 借用已加载组或 PD 改动后为真，避免结束其他调用的请求。
+
+    /** 将完整首批和后续单步计划映射到原协议，空值仅表示已确认的回载取消。 */
+    std::optional<ExecutorReply> Submit(const ExecutorCommand &cmd, const GenerationInput &input);
+};
+
+/**
+ * 借用已加载进程组，通过公共生成会话完成一次有界生成，采样只在协调进程执行。
  *
  * 已加载的 group 必须没有活动请求；不管理权重和 worker 的启动/停止。
  * Begin 后统一广播每个采样 ID；EOS 或长度上限结束时释放请求 KV。

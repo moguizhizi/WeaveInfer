@@ -435,6 +435,13 @@ namespace weaveinfer {
 
         void AutoWarmup(); // 自动预热：use_new_engine 时使用新引擎预热，否则调用 WarmUp
 
+        /**
+         * 对进程后端已确认的单请求 Prefill 最大形状执行预热。
+         * @param exactTokens 正数要求完整执行该长度，不能因保留额外页而缩短。
+         *                    零仅供原有自动预热入口沿用通用裁剪策略。
+         */
+        void AutoWarmupForPrefill(int exactTokens);
+
         virtual void AddPromptCache(const std::vector <int> &inputTokens);
 
         // 模型可覆盖这三个 hook 来管理不兼容通用 pair<Data, Data> 的历史缓存。

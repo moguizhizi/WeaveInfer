@@ -83,6 +83,8 @@ inline ExecutorCommand ReadPlan(BodyReader &in) {
 inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
 /** 加载时在请求槽位数后携带自定义显存比例，默认配置不追加此扩展。 */
 inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
+/** 单请求 Prefill 块长扩展位于可选显存比例之后，不能跟随计算指令。 */
+inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
@@ -111,6 +113,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
+    if (cmd.prefillLimit && (cmd.op != ExecutorOp::LoadModel || cmd.prefillLimit > 2048))
+        throw std::invalid_argument("invalid load Prefill limit");
     if (customMemory && (cmd.op != ExecutorOp::LoadModel || !ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization)))
         throw std::invalid_argument("invalid GPU memory utilization command");
     if (cmd.memoryStats && (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{})))
@@ -136,8 +140,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1 || customMemory) {
-                if (out.size() + (customMemory ? 16 : 4) > kMaxPayload)
+            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit) {
+                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) > kMaxPayload)
                     throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
             }
@@ -147,6 +151,10 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 std::memcpy(&bits, &cmd.gpuMemoryUtilization, sizeof(bits));
                 Put32(out, kGpuMemoryUtilization);
                 Put64(out, bits);
+            }
+            if (cmd.prefillLimit) {
+                Put32(out, kPrefillLimit);
+                Put32(out, cmd.prefillLimit);
             }
             break;
         case ExecutorOp::BeginRequest:
@@ -191,13 +199,22 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                 cmd.requestSlots = in.U32();
                 if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests || (cmd.requestSlots == 1 && in.Empty()))
                     throw std::runtime_error("invalid request slots");
-                if (!in.Empty()) {
-                    if (in.U32() != kGpuMemoryUtilization) throw std::runtime_error("invalid load extension");
-                    const auto bits = in.U64();
-                    std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
-                    if (!ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization) ||
-                        cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization)
-                        throw std::runtime_error("invalid GPU memory utilization");
+                while (!in.Empty()) {
+                    const auto tag = in.U32();
+                    if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
+                        cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization) {
+                        const auto bits = in.U64();
+                        std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
+                        if (!ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization) ||
+                            cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization)
+                            throw std::runtime_error("invalid GPU memory utilization");
+                    } else if (tag == kPrefillLimit && !cmd.prefillLimit) {
+                        cmd.prefillLimit = in.U32();
+                        if (!cmd.prefillLimit || cmd.prefillLimit > 2048)
+                            throw std::runtime_error("invalid load Prefill limit");
+                    } else {
+                        throw std::runtime_error("invalid load extension");
+                    }
                 }
             }
             break;
@@ -373,7 +390,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->memoryStats ||
+        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->memoryStats || it->prefillLimit ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||

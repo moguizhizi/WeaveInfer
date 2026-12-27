@@ -74,6 +74,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             const auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
+            params.options.prefillLimit = cmd.prefillLimit;
             params.options.kvBudget = [&](uint64_t weights, uint64_t states, uint64_t existing) {
                 return memory.KVBytes(startup, weights, states, existing);
             };

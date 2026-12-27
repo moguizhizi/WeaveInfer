@@ -106,6 +106,7 @@ struct RuntimeOptions {
     /// 本地同步加载期间借用，参数为权重、未建状态池和已建 KV 的字节数。返回含已建部分的 KV 总预算。
     /// 不跨进程传递或由执行器保存。独立检查器未提供回调时只建最低保障页数。
     std::function<uint64_t(uint64_t, uint64_t, uint64_t)> kvBudget{};
+    uint32_t prefillLimit{}; ///< 当前部署单请求的预热和运行块长上限，单位 Token。零使用执行器默认值。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

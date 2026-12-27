@@ -4127,6 +4127,13 @@ namespace weaveinfer {
     }
 
     void basellm::AutoWarmup() {
+        AutoWarmupForPrefill(0);
+    }
+
+    void basellm::AutoWarmupForPrefill(int exactTokens) {
+        if (exactTokens < 0 || (exactTokens && (!use_new_engine || GetWeaveInferEnv().skipWarmup))) {
+            throw std::invalid_argument("exact Prefill warmup requires the active forward engine");
+        }
         ReportModelLoadProgress("warmup", 0, 1);
         if (GetWeaveInferEnv().skipWarmup) {
             ReportModelLoadProgress("warmup", 1, 1);
@@ -4223,7 +4230,12 @@ namespace weaveinfer {
             len = 1;
         }
         bool autoCalcPages = (weaveinfer::GetMaxTokens() <= 0);
-        if (!autoCalcPages && weaveinfer::GetMaxTokens() > 0 && pageLen > 0) {
+        if (exactTokens) {
+            // 进程入口使用独立的预热上下文。整段完成即销毁，不会在其后追加一个 Decode。
+            if (pageLen <= 0 || exactTokens != len || exactTokens > weaveinfer::GetMaxTokens()) {
+                throw std::invalid_argument("Prefill warmup does not fit the planned context");
+            }
+        } else if (!autoCalcPages && weaveinfer::GetMaxTokens() > 0 && pageLen > 0) {
             int maxWarmupLen = std::max(1, weaveinfer::GetMaxTokens() - pageLen);
             if (len > maxWarmupLen) {
                 if (this->verbose) {
@@ -4360,6 +4372,10 @@ namespace weaveinfer {
         std::vector <GenerationConfig> generationConfigs = {generationConfig};
         LastTokensManager lastTokens;
         runWarmupForward(1, inputIds, attentionMasks, positionIdsVec, seqLens, pastKeyValues, generationConfigs, lastTokens);
+        if (exactTokens) {
+            fprintf(stderr, "WORKER_WARMUP_PREFILL tokens=%d context=%d page_size=%d\n",
+                    len, weaveinfer::GetMaxTokens(), pageLen);
+        }
         // 无 CUDA weight warmup（或模型仍有延迟权重）时在这里兜底，
         // 确保后续 batch/decode warmup 不再触发专家首次注册。
         WarmupNumaMoeWeights();

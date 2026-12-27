@@ -40,6 +40,7 @@ struct ExecutorCommand {
     std::optional<ReleasePoint> release{}; ///< 仅 ExecuteBatch 可单独归还本代分配，不携带计算或结束原因。
     bool memoryStats{};                   ///< 仅 QueryState 的本卡资源查询可请求显存统计，默认沿用原帧。
     double gpuMemoryUtilization{kDefaultGpuMemoryUtilization}; ///< 仅加载时传递，每卡总显存中允许引擎使用的比例。
+    uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
 };
 
 /**

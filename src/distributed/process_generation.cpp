@@ -127,6 +127,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     load.modelDir = directory;
     load.modelType = type;
     load.gpuMemoryUtilization = utilization;
+    // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
+    if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
 }
 

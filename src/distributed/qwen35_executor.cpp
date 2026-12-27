@@ -432,7 +432,7 @@ public:
         if (p.parallel.rank || p.parallel.world != 1 || p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph || p.options.prefixCache ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
-            !p.limits.slots || p.limits.slots > p.limits.pages ||
+            !p.limits.slots || p.limits.slots > p.limits.pages || p.options.prefillLimit > kServicePositions ||
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires TP1 FP16 eager and 2048 positions"};
         std::unique_ptr<Qwen3_5Model> loaded;
@@ -498,9 +498,11 @@ public:
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);
             q->maxBatch = 1;
-            q->chunkedPrefillSize = kServicePositions;
-            q->AutoWarmup();
-            if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
+            const auto limit = p.options.prefillLimit ? int(p.options.prefillLimit) : kServicePositions;
+            q->chunkedPrefillSize = limit;
+            q->AutoWarmupForPrefill(limit);
+            if (cudaDeviceSynchronize() != cudaSuccess || q->chunkedPrefillSize != limit ||
+                GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
@@ -931,7 +933,8 @@ public:
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || end > req.params.capacityTokens ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-                (prefill && end > length) || (!prefill && item.count != 1) ||
+                (prefill && (end > length || item.count > uint32_t(model->chunkedPrefillSize))) ||
+                (!prefill && item.count != 1) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
             if (!prefill) {

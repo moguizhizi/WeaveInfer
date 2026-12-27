@@ -581,3 +581,21 @@ test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model 
 test/distributed/launch_qwen35_process.sh --lifecycle-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"
 ```
+
+<a id="lifecycle-resources"></a>
+
+### 5.2 逐卡分配与归还确认
+
+[请求生命周期模块](../../include/distributed/request_lifecycle.h)用 C++ 按请求、代次和 Worker 记录资源状态。分配提交后仍保留待确认标记。此时即使尚未收到分配成功应答，取消也不能让请求提前结束。未参与分配的卡不需要补发回收指令。
+
+| 收到的证据 | 协调器处理 |
+| --- | --- |
+| 收尾期间才确认分配成功 | 登记为使用中，完成归还后再结束。禁止重新计算 |
+| 明确未占用任何资源 | 清除待确认标记，检查其他参与卡 |
+| 已停止提交，仍有访问 | 记录等待访问结束。必须确认已停止访问后才可归还 |
+| 已确认无在途访问 | 可直接记为已停止访问。正常归还回执只有首次生效 |
+| 分配、访问或归还情况不明 | 隔离该代资源。核实后可分别记录仍有访问、已停止访问或已经归还。超时和恢复通信均不构成归还证据 |
+
+[公共生成会话](../../src/distributed/process_generation.cpp)在 C++ 适配层提交分离初始化或合并首批前登记各卡分配。当前同步收尾只在收到完整有效应答后确认停止访问及归还。组级通信失败时保守隔离本次组内结果不明的资源，不重发。异步分卡上报、故障恢复查询和预算恢复由后续通信与资源管理任务接入。
+
+沿用第 5.1 节的后台检查入口。Python 主机模式新增 8 项 [C++ 契约](../../test/distributed/executor_contract.cpp)，覆盖两张卡进度不一致、取消后才收到分配确认、重复归还、故障核实和两种初始化路径的回执丢失。模拟应答模式只检查服务侧行为。

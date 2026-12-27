@@ -1,4 +1,5 @@
-#include "distributed/qwen3_generation.h"
+#include "distributed/process_group.h"
+#include "distributed/process_sampling.h"
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
 #include <arpa/inet.h>
@@ -119,7 +120,7 @@ Json::array States(ProcessGroup &group) {
  * @param timeout 每轮包含全部 worker 的截止毫秒数。
  */
 void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int timeout) {
-    std::vector<Qwen3GenerationOptions> sampling(world);
+    std::vector<GenerationOptions> sampling(world);
     std::vector<std::mt19937> random(world);
     std::map<std::string, std::mt19937> pdRandom;
     Json message;
@@ -170,7 +171,7 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
                 if (!params["temperature"].is_number() || !params["top_p"].is_number()) throw std::runtime_error("invalid sampling types");
                 s.temperature = params["temperature"].number_value();
                 s.topP = params["top_p"].number_value();
-                if (!std::isfinite(s.temperature) || s.temperature < 0 || !std::isfinite(s.topP) || s.topP <= 0 || s.topP > 1) {
+                if (!ValidSamplingParameters(s)) {
                     throw std::runtime_error("invalid MoE sampling");
                 }
                 random[rank].seed(s.seed);
@@ -185,7 +186,7 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         for (size_t rank = 0; rank < world; ++rank) {
             if (logits[rank].empty()) { tokens.push_back(Json()); traces.push_back(Json::array{}); continue; }
             const double uniform = double(random[rank]()) / 4294967296.0;
-            tokens.push_back(static_cast<long long>(SampleQwen3(logits[rank], sampling[rank], uniform)));
+            tokens.push_back(static_cast<long long>(SampleCpuReference(logits[rank], sampling[rank], uniform)));
             Json::array values;
             if (message["trace"].bool_value()) for (float x : logits[rank]) values.push_back(x);
             traces.push_back(values);

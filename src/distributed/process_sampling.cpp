@@ -1,0 +1,71 @@
+#include "distributed/process_sampling.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+
+namespace weaveinfer::distributed {
+
+bool ValidSamplingParameters(const GenerationOptions &options) {
+    return std::isfinite(options.temperature) && options.temperature >= 0 &&
+           options.topP > 0 && options.topP <= 1 && std::isfinite(options.topP);
+}
+
+uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOptions &options, double uniform) {
+    if (!ValidSamplingParameters(options)) throw std::runtime_error("invalid sampling parameters");
+    if (logits.empty() || logits.size() > std::numeric_limits<uint32_t>::max() ||
+        !std::isfinite(uniform) || uniform < 0 || uniform >= 1) {
+        throw std::runtime_error("invalid sampling input");
+    }
+    for (float value : logits) {
+        if (!std::isfinite(value)) {
+            throw std::runtime_error("nonfinite logits");
+        }
+    }
+    if (options.temperature == 0) {
+        return uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+
+    std::vector<uint32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), uint32_t{0});
+    auto compare = [&](uint32_t a, uint32_t b) {
+        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    };
+    size_t count = options.topK ? std::min<size_t>(options.topK, order.size()) : order.size();
+    std::partial_sort(order.begin(), order.begin() + count, order.end(), compare);
+    order.resize(count);
+
+    // 先减最大值再除温度，避免极低温度使正数溢出；负无穷的 exp 合法地变成零。
+    std::vector<double> weights(count);
+    double total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        weights[i] = std::exp((double(logits[order[i]]) - logits[order[0]]) / options.temperature);
+        total += weights[i];
+    }
+    if (options.topP < 1) {
+        double cumulative = 0;
+        size_t kept = 0;
+        do {
+            cumulative += weights[kept++];
+        } while (kept < count && cumulative < options.topP * total);
+        count = kept;
+        total = cumulative;
+    }
+
+    double target = uniform * total, cumulative = 0;
+    uint32_t lastPositive = order[0];
+    for (size_t i = 0; i < count; ++i) {
+        if (weights[i] > 0) {
+            lastPositive = order[i];
+        }
+        cumulative += weights[i];
+        if (target < cumulative) {
+            return order[i];
+        }
+    }
+    return lastPositive; // 浮点累加舍入的尾部保护，不能选到零概率 token。
+}
+
+} // namespace weaveinfer::distributed

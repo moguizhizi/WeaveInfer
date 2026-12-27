@@ -1,78 +1,14 @@
 #include "distributed/qwen3_limits.h"
 #include "distributed/qwen3_generation.h"
 
-#include <algorithm>
-#include <cmath>
-#include <limits>
-#include <numeric>
 #include <stdexcept>
 
 namespace weaveinfer {
 namespace distributed {
-namespace {
-/** 检查采样参数；不修改进程组或随机数状态。 */
-void ValidateSampling(const Qwen3GenerationOptions &options) {
-    if (!std::isfinite(options.temperature) || options.temperature < 0 ||
-        !std::isfinite(options.topP) || options.topP <= 0 || options.topP > 1) {
-        throw std::runtime_error("invalid Qwen3 sampling parameters");
-    }
-}
-}
 
 uint32_t SampleQwen3(const std::vector<float> &logits,
     const Qwen3GenerationOptions &options, double uniform) {
-    ValidateSampling(options);
-    if (logits.empty() || logits.size() > std::numeric_limits<uint32_t>::max() ||
-        !std::isfinite(uniform) || uniform < 0 || uniform >= 1) {
-        throw std::runtime_error("invalid Qwen3 sampling input");
-    }
-    for (float value : logits) {
-        if (!std::isfinite(value)) {
-            throw std::runtime_error("nonfinite Qwen3 logits");
-        }
-    }
-    if (options.temperature == 0) {
-        return uint32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
-    }
-
-    std::vector<uint32_t> order(logits.size());
-    std::iota(order.begin(), order.end(), uint32_t{0});
-    auto compare = [&](uint32_t a, uint32_t b) {
-        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
-    };
-    size_t count = options.topK ? std::min<size_t>(options.topK, order.size()) : order.size();
-    std::partial_sort(order.begin(), order.begin() + count, order.end(), compare);
-    order.resize(count);
-
-    // 先减最大值再除温度，避免极低温度使正数溢出；负无穷的 exp 合法地变成零。
-    std::vector<double> weights(count);
-    double total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        weights[i] = std::exp((double(logits[order[i]]) - logits[order[0]]) / options.temperature);
-        total += weights[i];
-    }
-    if (options.topP < 1) {
-        double cumulative = 0;
-        size_t kept = 0;
-        do {
-            cumulative += weights[kept++];
-        } while (kept < count && cumulative < options.topP * total);
-        count = kept;
-        total = cumulative;
-    }
-
-    double target = uniform * total, cumulative = 0;
-    uint32_t lastPositive = order[0];
-    for (size_t i = 0; i < count; ++i) {
-        if (weights[i] > 0) {
-            lastPositive = order[i];
-        }
-        cumulative += weights[i];
-        if (target < cumulative) {
-            return order[i];
-        }
-    }
-    return lastPositive; // 浮点累加舍入的尾部保护，不能选到零概率 token。
+    return SampleCpuReference(logits, options, uniform);
 }
 
 GenerationBackend Qwen3GenerationAdapter::Bind() & {
@@ -83,7 +19,7 @@ GenerationBackend Qwen3GenerationAdapter::Bind() & {
         return Submit(cmd, input);
     };
     backend.validate = [this](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t) {
-        ValidateSampling(options);
+        if (!ValidSamplingParameters(options)) throw std::runtime_error("invalid Qwen3 sampling parameters");
         if (prompt.empty() || prompt.size() > kQwen3MaxPromptTokens || !options.maxNewTokens ||
             uint64_t(prompt.size()) + options.maxNewTokens - 1 > kQwen3MaxContextTokens)
             throw std::runtime_error("invalid Qwen3 generation length (prompt 1..2048, capacity <=2048)");
@@ -95,7 +31,7 @@ GenerationBackend Qwen3GenerationAdapter::Bind() & {
             checkActive = false;
         }
     };
-    backend.sample = SampleQwen3;
+    backend.sample = SampleCpuReference;
     return backend;
 }
 

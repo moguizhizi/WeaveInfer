@@ -249,10 +249,11 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         }
         const bool traceTop5 = TraceTop5(request);
         const auto &options = request["sampling"];
-        Qwen3GenerationOptions sampling;
+        GenerationOptions sampling;
         sampling.temperature = Number(options["temperature"]);
         sampling.topK = Integer(options["top_k"]);
         sampling.topP = Number(options["top_p"]);
+        if (!ValidSamplingParameters(sampling)) throw std::runtime_error("invalid Qwen3 sampling parameters");
         if (!request["first"].is_bool()) throw std::runtime_error("PD first must be boolean");
         if (request["first"].bool_value()) {
             if (generators.count(context)) throw std::runtime_error("PD sampling context already started");
@@ -262,7 +263,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         if (found == generators.end()) throw std::runtime_error("PD sampling context is missing");
         auto logits = group.DecodeQwen3(Integer(request["input"]));
         const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
-        const auto token = SampleQwen3(logits, sampling, uniform);
+        const auto token = SampleCpuReference(logits, sampling, uniform);
         Json::object result{{"token", static_cast<long long>(token)}};
         if (traceTop5) result["top5"] = Top5Evidence(logits, token);
         return result;

@@ -1,22 +1,13 @@
 #pragma once
 #include "distributed/generation_budget.h"
 #include "distributed/process_group.h"
+#include "distributed/process_sampling.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/startup_schedule.h"
 #include <exception>
 #include <map>
 
 namespace weaveinfer::distributed {
-
-/** 服务或 CLI 提交的固定生成参数，协调器在请求开始前校验。 */
-struct GenerationOptions {
-    uint32_t maxNewTokens = 32;        ///< 最大输出数，包含命中的 EOS。
-    double temperature = 0.0;          ///< 零表示贪心选择。
-    uint32_t topK = 0;                 ///< 零表示不截断。
-    double topP = 1.0;                 ///< 累计概率阈值。
-    uint32_t seed = 0;                 ///< 请求级随机种子。
-    std::vector<uint32_t> eosTokenIds; ///< 实际词表中的停止 ID。
-};
 
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {

@@ -98,7 +98,7 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
-        if (options.temperature != 0 || !(options.topP > 0 && options.topP <= 1))
+        if (options.temperature != 0 || !ValidSamplingParameters(options))
             throw std::invalid_argument("TP1 executor requires greedy sampling");
         if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
             prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)

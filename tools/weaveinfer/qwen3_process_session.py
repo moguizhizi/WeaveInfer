@@ -21,7 +21,8 @@ from .tp_graph import validate_graph, validate_allreduce, validate_prefix, valid
 from .tp_load import validate_load
 from .tp_session_io import SessionResponses
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
-                                 check_qwen35_process, gpu_memory_utilization, model_backend, schedule_arguments)
+                                 check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
+                                 schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -168,25 +169,27 @@ class Qwen3ProcessSession:
             raise ValueError("devices must be distinct nonnegative indices")
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
-        self.backend = model_backend(self.model)  # 调用与应答都必须命中同一后端。
-        self.utilization = gpu_memory_utilization(self.backend, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
+        family = model_backend(self.model)
+        self._dense_qwen35 = family == QWEN35_BACKEND  # 模型配置决定协议能力，不能按返回的后端名放宽检查。
+        self.backend = qwen35_backend(device_ids) if self._dense_qwen35 else family  # 绑定预期的卡数与执行路径。
+        self.utilization = gpu_memory_utilization(family, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
         if type(online) is not bool:
             raise ValueError("online must be boolean")
         self.online = online  # 仅服务入口置真。离线聊天也可使用常驻会话，不能用是否常驻推断场景。
         self.max_batch = max_batch  # 本次启动指定的并发上限，-1 让协调器根据硬件计算候选值。
         self.max_batched_tokens = max_batched_tokens  # 本次启动的每轮 Token 上限，启动和收尾核对同一值。
-        self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens, session=True)
+        self._schedule_flags = schedule_arguments(family, max_batch, max_batched_tokens, session=True)
         # 启动期固定的策略。非默认值必须由原生协调器确认，不能仅在服务端记账。
         self._admission = process_admission.settings(scheduling_policy, admission_lookahead, waiting_protection_ms)
         if self._admission != process_admission.DEFAULT_POLICY:
-            if self.backend != QWEN35_BACKEND:
-                raise ValueError("admission policy requires the Qwen3.5 TP1 process backend")
+            if not self._dense_qwen35:
+                raise ValueError("admission policy requires the Qwen3.5 process backend")
             self._schedule_flags += ["--scheduling-policy", scheduling_policy,
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
-        if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
+        if self._dense_qwen35 and (cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
-            raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
+            raise ValueError("Qwen3.5 process requires FP16 Eager without prefix cache, page=128, tokens=2048")
         if (type(chunked_prefill_size) is not int or
                 (chunked_prefill_size != -1 and not 1 <= chunked_prefill_size <= 2147483647)):
             raise ValueError("chunked_prefill_size must be -1 or positive int32")
@@ -397,7 +400,7 @@ class Qwen3ProcessSession:
                 command = [str(self.binary), "--worker", str(self.worker), "--model", str(self.model),
                            "--devices", ",".join(map(str, self.devices)), "--session-fd", str(child.fileno()),
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
-                if self.backend == QWEN35_BACKEND:
+                if self._dense_qwen35:
                     command += ["--model-type", "qwen3_5"]
                     command += self._schedule_flags
                     if self.online:
@@ -446,16 +449,18 @@ class Qwen3ProcessSession:
                     self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
+                if self._dense_qwen35 and len(self.devices) > 1 and not self.ready.get("continuous_batching"):
+                    raise RuntimeError("missing Qwen3.5 multi-worker batching capability")
                 process_admission.check_receipt(self.ready, self._admission)
                 if "kv_capacity" in self.ready:
                     capacity = self.ready["kv_capacity"]
-                    if (self.backend != QWEN35_BACKEND or not isinstance(capacity, dict)
+                    if (not self._dense_qwen35 or not isinstance(capacity, dict)
                             or type(capacity.get("max_available_pages")) is not int
                             or not 16 <= capacity["max_available_pages"] <= (2**31 - 1) // 128
                             or type(capacity.get("page_tokens")) is not int or capacity["page_tokens"] != 128):
-                        raise RuntimeError("invalid TP1 KV capacity")
+                        raise RuntimeError(f"invalid TP{len(self.devices)} KV capacity")
                 workers = self.ready.get("workers", [])
-                if self.backend == QWEN35_BACKEND:
+                if self._dense_qwen35:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,
@@ -490,7 +495,7 @@ class Qwen3ProcessSession:
                     raise RuntimeError("continuous batching requires multiplex and KV capacity")
                 if "request_deadline" in self.ready and (
                         self.ready["request_deadline"] != "monotonic_ns" or not multiplex
-                        or self.backend != QWEN35_BACKEND or "kv_capacity" not in self.ready):
+                        or not self._dense_qwen35 or "kv_capacity" not in self.ready):
                     raise RuntimeError("invalid request deadline capability")
                 if multiplex:
                     self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
@@ -535,7 +540,7 @@ class Qwen3ProcessSession:
             if priority:
                 message["priority"] = str(priority)
             responses = self._responses
-            if self.backend == QWEN35_BACKEND or responses is not None:
+            if self._dense_qwen35 or responses is not None:
                 key = uuid.uuid4().hex if _uuid is None else _uuid
                 parsed = uuid.UUID(key) if isinstance(key, str) else None
                 if parsed is None or parsed.hex != key or parsed.version != 4:
@@ -615,10 +620,13 @@ class Qwen3ProcessSession:
                     result['load_samples'] = loads
                 if self.request_log:
                     path.with_suffix(".response.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
-                if self.backend == QWEN35_BACKEND and result.get("uuid") != message["uuid"]:
+                if self._dense_qwen35 and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                        result.get("workers") != self._workers):
+                        result.get("workers") != self._workers or
+                        (self._dense_qwen35 and len(self.devices) > 1 and (
+                            result.get("execution") != "eager" or any(
+                                type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
                 if "request_cleanup" in result:
@@ -735,7 +743,7 @@ class Qwen3ProcessSession:
                 if (self.shutdown.get("event") != "shutdown" or self.shutdown.get("status") != "PASS" or
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
-                if self.backend == QWEN35_BACKEND:
+                if self._dense_qwen35:
                     process_admission.check_receipt(self.shutdown, self._admission)
                     if self.shutdown.get("admission_policy") != self.ready.get("admission_policy"):
                         raise RuntimeError("admission policy changed during session")

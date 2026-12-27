@@ -61,7 +61,7 @@ def gpu_memory_utilization(backend, value):
     if type(value) not in (float, int) or not 0 < value <= 1:
         raise ValueError("--gpu-memory-utilization must be in (0, 1]")
     if backend != QWEN35_BACKEND and value != DEFAULT_GPU_MEMORY_UTILIZATION:
-        raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 TP1 process backend")
+        raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 process backend")
     return float(value)
 
 
@@ -83,9 +83,9 @@ def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False)
     if not session and max_batch > 1:
         raise ValueError("single-request generation requires --max_batch=1 or -1")
     if flags and backend != QWEN35_BACKEND:
-        raise ValueError("schedule limits require the Qwen3.5 TP1 process backend")
+        raise ValueError("schedule limits require the Qwen3.5 process backend")
     if max_batch > 16:
-        raise ValueError("--max_batch exceeds TP1 request slot capacity (16)")
+        raise ValueError("--max_batch exceeds replica request slot capacity (16)")
     if max_batched_tokens != -1 and max_batch > max_batched_tokens:
         raise ValueError("--max_batched_tokens must cover all requested slots")
     return flags

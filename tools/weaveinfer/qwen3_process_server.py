@@ -24,7 +24,7 @@ import uuid
 
 from . import process_admission
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
                                     GenerationTimedOut, Qwen3ProcessSession)
 
@@ -841,7 +841,7 @@ def main():
     parser.add_argument("--model-name", default="qwen3")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
-    parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
@@ -854,6 +854,10 @@ def main():
     parser.add_argument("--session-timeout", type=float, default=180)
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
+    if args.devices is None:
+        if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+            parser.error("Qwen3.5 requires explicit --devices")
+        args.devices = "0,1"
     if (not 0 <= args.port <= 65535 or args.queue_size < 1 or not args.model_name or
             (args.max_inflight_requests is not None and args.max_inflight_requests < 1) or
             not math.isfinite(args.request_timeout) or not math.isfinite(args.session_timeout) or

@@ -1,0 +1,169 @@
+// 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/executor_protocol.h"
+#include "distributed/process_group.h"
+
+#include <fstream>
+#include <iostream>
+#include <numeric>
+
+namespace {
+using namespace weaveinfer::distributed;
+
+void Check(bool ok, const char *why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+/** 为可复现的执行序列指定 UUID 首字节及资源代次。 */
+ExecutorCommand Item(RequestKey key, Phase phase, uint32_t start, uint32_t count, uint64_t step) {
+    ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
+    cmd.phase = phase;
+    cmd.start = start;
+    cmd.count = count;
+    cmd.step = step;
+    return cmd;
+}
+
+/** 验证正式协议拒绝无效帧，不能把未拒绝的输入记为成功。 */
+template<class F>
+void Reject(F run) {
+    try {
+        run();
+    } catch (const std::exception &) {
+        return;
+    }
+    throw std::runtime_error("invalid batch accepted");
+}
+
+/** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
+void Protocol() {
+    using namespace weaveinfer::distributed::protocol;
+    auto a = Item({{1}, 1}, Phase::Decode, 128, 1, 2);
+    auto b = Item({{2}, 1}, Phase::Prefill, 0, 64, 0);
+    Check(EncodePlans({a}) == EncodeCommand(a), "single frame layout changed");
+    const auto plans = DecodePlans(EncodePlans({b, a}));
+    Check(plans.size() == 2 && plans[0].key == b.key && plans[1].key == a.key, "wrong batch order");
+    ExecutorReply ra{256, 129, 42, {2, 1, 0}}, rb{256, 64, 0, {1, 1, 0}};
+    auto bytes = EncodePlanReplies(plans, {rb, ra});
+    auto decoded = DecodePlanReplies(plans, bytes);
+    Check(decoded.size() == 2 && decoded[0].computed == 64 && decoded[1].token == 42, "reply mismatch");
+    Reject([&] { DecodePlanReplies({a, b}, bytes); });
+    rb.token = 1;
+    Reject([&] { DecodePlanReplies(plans, EncodePlanReplies(plans, {rb, ra})); });
+    rb.token = 0;
+    rb.vocab = 255;
+    Reject([&] { DecodePlanReplies(plans, EncodePlanReplies(plans, {rb, ra})); });
+    ++a.key.generation;
+    Reject([&] { DecodePlanReplies({b, a}, bytes); });
+    Reject([&] { EncodePlans({plans[1], a}); });
+    bytes.pop_back();
+    Reject([&] { DecodePlanReplies(plans, bytes); });
+    auto frames = EncodePlans(plans);
+    frames.push_back(0);
+    Reject([&] { DecodePlans(frames); });
+    frames.resize(frames.size() - 2);
+    Reject([&] { DecodePlans(frames); });
+
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelType = "qwen3_5";
+    load.modelDir = "model";
+    Check(DecodeCommand(EncodeCommand(load)).requestSlots == 1, "legacy slot limit");
+    load.requestSlots = 2;
+    Check(DecodeCommand(EncodeCommand(load)).requestSlots == 2, "missing slot limit");
+    load.requestSlots = kMaxLocalRequests + 1;
+    Reject([&] { EncodeCommand(load); });
+}
+
+/**
+ * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
+ * @param worker 已有正式 Worker 的路径。
+ * @param model 稠密单卡 FP16 模型目录。
+ * @param path 由检查器独占的逐项进度和采样 ID 文件。
+ */
+void Exercise(const char *worker, const char *model, const char *path) {
+    ProcessGroup group;
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.devices = {0};
+    options.pageSize = 128;
+    options.cacheTokens = 2048;
+    options.operationTimeoutMs = 300000;
+    group.Start(options);
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = model;
+    load.modelType = "qwen3_5";
+    load.requestSlots = 2;
+    const auto vocab = group.ExecuteModel(load).vocab;
+    Check(vocab > 3500, "test prompt exceeds vocabulary");
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(path);
+
+    auto begin = [&](RequestKey key, uint32_t first, size_t length) {
+        ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
+        cmd.capacity = 132;
+        cmd.prompt.resize(length);
+        std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
+        const auto reply = group.ExecuteModel(cmd);
+        Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
+    };
+    auto end = [&](RequestKey key) {
+        ExecutorCommand cmd{ExecutorOp::EndRequest, key};
+        cmd.reason = FinishReason::CANCELLED;
+        group.ExecuteModel(cmd);
+    };
+    auto usage = [&](uint32_t slots, uint32_t pages) {
+        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
+        Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+    };
+    auto batch = [&](const std::vector<ExecutorCommand> &plan) {
+        const auto replies = group.ExecuteModelBatch(plan);
+        Check(replies.size() == plan.size(), "wrong reply count");
+        for (size_t i = 0; i < plan.size(); ++i) {
+            const auto &item = plan[i];
+            const auto &reply = replies[i];
+            const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
+            Check(state.computed == item.start + item.count && reply.computed == state.computed &&
+                  state.usage.pages == (state.computed + 127) / 128 && state.usage.pages == reply.usage.pages &&
+                  state.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            out << int(item.key.uuid.front()) << ' ' << item.key.generation << ' ' << reply.computed
+                << ' ' << reply.token << '\n';
+        }
+        out.flush();
+    };
+
+    const RequestKey a{{1}, 1}, b{{2}, 1}, again{{1}, 2};
+    begin(a, 1000, 127);
+    begin(b, 2000, 128);
+    batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 64, 0)});
+    batch({Item(b, Phase::Prefill, 64, 64, 1), Item(a, Phase::Decode, 127, 1, 2)});
+    batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 128, 1, 2)});
+    usage(2, 4);
+    end(a);
+    usage(1, 2);
+    begin(again, 3000, 127);
+    end(a);
+    usage(2, 2);
+    batch({Item(b, Phase::Decode, 129, 1, 3), Item(again, Phase::Prefill, 0, 127, 1)});
+    end(b);
+    usage(1, 1);
+    batch({Item(again, Phase::Decode, 127, 1, 2)});
+    end(again);
+    usage(0, 0);
+    group.ExecuteModel({ExecutorOp::UnloadModel});
+    group.Stop();
+    out.close();
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        if (argc == 2 && std::string(argv[1]) == "--protocol") Protocol();
+        else if (argc == 4) Exercise(argv[1], argv[2], argv[3]);
+        else return 2;
+        std::cout << "QWEN35_INDEX_PASS\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

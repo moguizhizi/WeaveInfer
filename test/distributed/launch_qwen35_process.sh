@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --tp-generate-only ]]; then
+    shift
+    name=qwen35_tp_generate
+    runner=run_qwen35_tp_generate.py
 elif [[ ${1:-} == --model-group-only ]]; then
     shift
     name=qwen35_group

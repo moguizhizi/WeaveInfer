@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """只为进程入口测试模拟原生应答，协调器和工作进程使用独立的真实 PID。"""
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -224,7 +225,7 @@ def concurrent(channel, model, report, cache):
 
 def serve(args, report):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
-    cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0)]
+    cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
         if Path(args["--model"]).name.startswith("mux_"):
             return concurrent(channel, Path(args["--model"]), report, cache)
@@ -305,18 +306,35 @@ def serve(args, report):
 def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-    if args.get("--model-type") != "qwen3_5" or args["--devices"] != "0":
+    devices = [int(d) for d in args["--devices"].split(",")]
+    if args.get("--model-type") != "qwen3_5" or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
     model = Path(args["--model"])
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE) as child:
-        report = dict(status="PASS", backend="qwen35_process_tp1_eager", execution="eager", model_type="qwen3_5",
+    with ExitStack() as stack:
+        children = [stack.enter_context(subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE)) for _ in devices]
+        child = children[0]
+        workers = [dict(rank=i, device=d, pid=children[i].pid, gpu="fixture") for i, d in enumerate(devices)]
+        report = dict(status="PASS", backend=f"qwen35_process_tp{len(devices)}_eager", execution="eager", model_type="qwen3_5",
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
-                      coordinator_pid=os.getpid(), workers=[dict(rank=0, device=0, pid=child.pid, gpu="fixture")])
+                      coordinator_pid=os.getpid(), workers=workers)
         mode = args.get("--schedule-mode", "offline")
         tokens = int(args.get("--max-batched-tokens", 2048 if mode == "online" else 8192))
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
+        if len(devices) > 1:
+            for w in workers:
+                w.update(device_total_bytes=str((80 if w["rank"] == 0 else 24) << 30),
+                         gpu="H100" if w["rank"] == 0 else "fixture")
+            session = "--session-fd" in args
+            if session:
+                report["continuous_batching"] = 1
+            report["chunked_prefill_size"] = int(args.get("--chunked-prefill-size", 2048))
+            report["startup_attempts"] = [
+                dict(max_batch=min(16 if session else 1, batch), max_batched_tokens=tokens,
+                     prefill_limit=min(2048, tokens, report["chunked_prefill_size"]), worker_pid=child.pid,
+                     worker_pids=[w["pid"] for w in workers], status="ready")]
         if model.name.startswith("mux_round_"):
             report["continuous_batching"] = 1
             report["chunked_prefill_size"] = 2048
@@ -350,6 +368,14 @@ def main():
             serve(args, report)
         else:
             request = json.loads(Path(args["--request"]).read_text())
+            if len(devices) > 1:
+                report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
+                                                  for _ in devices]
+                report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+                if model.name == "tp_missing_release":
+                    report["cache_after_generate"].pop()
+                if model.name == "tp_bool_release":
+                    report["cache_after_unload"][-1]["tokens"] = False
             print(json.dumps(dict(report, request=request, token_ids=[3], finish_reason="length",
                                   shutdown_complete=True)))
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "distributed/admission_queue.h"
+#include "distributed/generation_budget.h"
 #include "distributed/process_group.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/startup_schedule.h"
@@ -34,6 +34,8 @@ struct GenerationEvents {
     std::function<void(uint32_t, const GenerationResult &, const std::string &)> done;
     /** 归还失败时单独通知原请求，错误字符串仅表示归还前的异常。通知后会话必须退出。 */
     std::function<void(uint32_t, const std::string &)> cleanupFailed;
+    /** 可选的同步预算观察器。按阶段、会话内通信序号交付只读快照，零号表示整批提交前的最终复核。 */
+    std::function<void(BudgetPoint, uint32_t, AdmissionRoom)> budget;
 };
 
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
@@ -70,21 +72,6 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
  * @return 单段执行计划，不修改请求状态。未准入或仍有待确认计划时抛异常。
  */
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
-
-/**
- * 完整历史常驻的页池上限。协调器只在加载确认后保存，不随分配、归还和临时预留改变。
- * 同一组页池规格一致且均已确认时，保存各池共同可用的上限，不汇总不同层的页数。
- */
-struct ResidentKVLimit {
-    uint64_t pages{};      ///< 单个必需页池扣除固定保留后的页数，零表示未确认。
-    uint32_t pageTokens{}; ///< 每页可容纳的 Token 数，零表示当前路径不按完整历史检查。
-
-    /** 计算完整输入最低驻留页数，避免向上取整时加法溢出。 */
-    uint64_t Required(uint64_t tokens) const {
-        if (!pageTokens) throw std::logic_error("missing KV page size");
-        return tokens / pageTokens + (tokens % pageTokens != 0);
-    }
-};
 
 /** 入队前已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
 struct KVCapacityExceeded final : std::invalid_argument {
@@ -249,8 +236,13 @@ private:
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
-    /** 在已确认的边界选取运行请求和新请求，扣减本轮 Token 和页预算。 */
-    std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands);
+    /** 单卡加载时已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
+    GenerationBudget NewBudget() const {
+        return {limit, budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
+    }
+    /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
+    std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
+                                      GenerationBudget &room);
     /** 只在运行集合整体缺页时，用已确认的归还恢复页容量并保留请求历史。 */
     void PreemptLatest();
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */

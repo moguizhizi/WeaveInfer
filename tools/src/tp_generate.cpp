@@ -8,6 +8,8 @@
 #include <charconv>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cerrno>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -337,6 +339,21 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         GenerationEvents events;
         events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
+        const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        if (diagnostics && std::string(diagnostics) == "1") {
+            events.budget = [](BudgetPoint point, uint32_t id, AdmissionRoom free) {
+                const char *stage = "submit";
+                switch (point) {
+                    case BudgetPoint::Candidate: stage = "candidate"; break;
+                    case BudgetPoint::Admitted: stage = "admitted"; break;
+                    case BudgetPoint::Planned: stage = "planned"; break;
+                    case BudgetPoint::Withdrawn: stage = "withdrawn"; break;
+                    case BudgetPoint::Submit: break;
+                }
+                std::fprintf(stderr, "WEAVEINFER_GENERATION_BUDGET %s %u %u %u %llu %u\n", stage, id,
+                             free.slots, free.tokens, static_cast<unsigned long long>(free.pages), free.stateSlots);
+            };
+        }
         events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
             const auto &frame = waiting.Message(id);
             auto &output = outputs[id];

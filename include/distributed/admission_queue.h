@@ -53,18 +53,20 @@ struct AdmissionTicket {
 
 /** 副本某次准入的资源快照。各维度独立保留，不修改物理占用或下一轮预算。 */
 struct AdmissionRoom {
-    uint32_t slots{}; ///< 本轮仍可分配的运行名额，已受可用状态槽约束。
+    uint32_t slots{}; ///< 本轮仍可分配的运行名额，独立于模型状态槽。
     uint32_t tokens{}; ///< 剩余计算位置。
     uint64_t pages{}; ///< 扣除在运行请求占用与增长后，必需的同规格页池各自可用的页数。
+    uint32_t stateSlots{}; ///< 本卡剩余模型状态槽。一个槽同时保证卷积历史与递归状态。
 
     bool Fits(const AdmissionRoom &need) const {
-        return slots >= need.slots && tokens >= need.tokens && pages >= need.pages;
+        return slots >= need.slots && tokens >= need.tokens && pages >= need.pages && stateSlots >= need.stateSlots;
     }
     /** 只保留当前实际可用的部分。下一候选按最新剩余量重新取交集。 */
     void Withhold(const AdmissionRoom &need) {
         slots -= std::min(slots, need.slots);
         tokens -= std::min(tokens, need.tokens);
         pages -= std::min(pages, need.pages);
+        stateSlots -= std::min(stateSlots, need.stateSlots);
     }
 };
 

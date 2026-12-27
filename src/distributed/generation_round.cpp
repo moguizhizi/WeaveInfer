@@ -8,36 +8,6 @@
 namespace weaveinfer::distributed {
 
 namespace {
-/** 本轮共享预算，仅用于无共享前缀、同页长的 TP1 路径。每个池的上限和请求位置均已逐项核对。 */
-struct RoundBudget {
-    ResidentKVLimit pool; ///< 单个必需页池的实际容量，同规格的 K、V 和各层不能叠加。
-    uint64_t free;         ///< 已扣除活动请求占用和本轮新增量的页数，未包含任何待回收页。
-    uint32_t tokens;       ///< 本轮剩余计算位置，轮末作废。
-    uint32_t chunk;        ///< 单请求预热通过的最大块长，末块可更短。
-    uint64_t reserved{};   ///< 只限制新准入，下一轮从已确认进度重新计算。
-
-    /** 返回能容纳的连续位置数。尾页为本请求独占，满页后才需要新的物理页。 */
-    uint32_t Allowance(uint32_t start, bool newcomer) const {
-        const auto pages = newcomer && reserved >= free ? 0 : free - (newcomer ? reserved : 0);
-        const auto tail = (pool.pageTokens - start % pool.pageTokens) % pool.pageTokens;
-        const auto maximum = std::min(chunk, tokens);
-        if (pages >= pool.Required(maximum)) return maximum;
-        return uint32_t(std::min<uint64_t>(maximum, tail + pages * pool.pageTokens));
-    }
-
-    /** 以本轮实际安排的范围扣账。未安排的请求仍参与下一步增长预留。 */
-    void Debit(uint32_t start, uint32_t count, uint32_t capacity) {
-        if (start > capacity || count > capacity - start || count > tokens)
-            throw std::logic_error("invalid scheduled generation range");
-        const auto end = start + count;
-        const auto pages = pool.Required(end) - pool.Required(start);
-        if (pages > free) throw std::logic_error("generation page budget exceeded");
-        free -= pages;
-        tokens -= count;
-        if (end < capacity && end % pool.pageTokens == 0) ++reserved;
-    }
-};
-
 /** 严格核实单卡初始化或归还的资源证据。提交失败或回执不完整时隔离会话。 */
 void Control(GenerationBackend &backend, const ExecutorCommand &cmd, uint32_t vocab) {
     const auto reply = backend.submit(cmd, GenerationInput{});
@@ -80,61 +50,62 @@ void ProcessGeneration::PreemptLatest() {
  * 按续算、预留、准入的顺序组织一个副本的实际计算批次。
  * @param events 只在控制线程查询请求的取消及诊断要求。
  * @param commands 追加按执行顺序排列的指令，与返回的请求序号一一对应。
+ * @param room 本轮唯一预算。只在完成抢占归还后重建，选完继续用于提交前复核。
  * @return 本轮入选的原入队序号，跨轮不使用可变化的批内下标定位。
  */
 std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &events,
-                                                      std::vector<ExecutorCommand> &commands) {
+                                                      std::vector<ExecutorCommand> &commands,
+                                                      GenerationBudget &room) {
     std::vector<uint64_t> selected;
-    auto plan = [&](RoundBudget &room, uint64_t order, bool newcomer, uint32_t maximum = UINT32_MAX) {
+    auto plan = [&](uint64_t order, const AdmissionRoom *available) {
         auto &item = running.at(order);
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-        const auto size = std::min(maximum, room.Allowance(start, newcomer));
+        const auto size = available ? room.Allowance(start, *available) : room.Continuation(start);
         if (!size) {
-            room.Debit(start, 0, capacity);
+            room.Debit(start, 0, capacity, available != nullptr);
             return;
         }
         auto cmd = PlanGenerationStep(item.request, size, events.trace && events.trace(item.sequence));
-        room.Debit(start, cmd.count, capacity);
+        room.Debit(start, cmd.count, capacity, available != nullptr);
+        if (available && events.budget) events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
         selected.push_back(order);
         commands.push_back(std::move(cmd));
+        if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, room.Available());
     };
 
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        RoundBudget room{limit, limit.pages, budget.maxBatchedTokens, chunkSize};
         std::vector<uint64_t> prefills;
         for (const auto &entry : running) {
             const auto &request = entry.second.request;
-            const auto used = limit.Required(request.Counts().computed);
-            if (used > room.free) throw std::runtime_error("inconsistent active KV usage");
-            room.free -= used;
+            room.Hold(request.Counts().computed);
             if (request.Counts().computed < request.PrefillEnd()) prefills.push_back(entry.first);
         }
 
         for (const auto &entry : running) {
             const auto &request = entry.second.request;
-            if (request.Counts().computed >= request.PrefillEnd()) plan(room, entry.first, false);
+            if (request.Counts().computed >= request.PrefillEnd()) plan(entry.first, nullptr);
         }
         std::rotate(prefills.begin(), std::upper_bound(prefills.begin(), prefills.end(), prefillCursor), prefills.end());
         const auto decodes = selected.size();
-        for (auto order : prefills) plan(room, order, false);
+        for (auto order : prefills) plan(order, nullptr);
         if (selected.size() > decodes) prefillCursor = selected[decodes];
 
         if (!running.empty() && selected.empty()) {
             if (attempt) throw std::runtime_error("no progress after KV reclamation");
             PreemptLatest();
+            room = NewBudget();
             continue;
         }
 
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
         if (attempt || waiting.empty() || running.size() == budget.maxBatch) return selected;
         const auto now = AdmissionTicket::Clock::now();
-        auto remaining = [&] {
-            return AdmissionRoom{budget.maxBatch - uint32_t(running.size()), room.tokens,
-                                 room.free - std::min(room.free, room.reserved)};
+        auto remaining = [&] { return room.Available(); };
+        auto minimum = [&](uint64_t order) {
+            if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, room.Available());
+            return room.Minimum();
         };
-        // 本路径普通文本首块至少一个位置。新分配和整代重算都需要一个独占首段页。
-        auto minimum = [](uint64_t) { return AdmissionRoom{1, 1, 1}; };
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
             auto it = waiting.find(order);
@@ -150,9 +121,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             request.AllocationSubmitted(begin.key, 0);
             Control(backend, begin, confirmed.vocab);
             request.Allocated(begin.key, 0);
-            const auto count = std::min(available.tokens, chunkSize);
-            const auto maximum = available.pages >= limit.Required(count) ? count : uint32_t(available.pages * limit.pageTokens);
-            plan(room, order, true, maximum);
+            plan(order, &available);
             return true;
         });
         return selected;
@@ -207,16 +176,19 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
     try {
         FinishRound(events);
         std::vector<ExecutorCommand> commands;
-        const auto selected = SelectRound(events, commands);
+        auto room = NewBudget();
+        const auto selected = SelectRound(events, commands, room);
         std::vector<ExecutorCommand> plans;
         std::vector<uint64_t> orders;
         for (size_t i = 0; i < selected.size(); ++i) {
             auto &item = running.at(selected[i]);
+            const auto &cmd = commands[i];
             if (events.cancelled && events.cancelled(item.sequence)) {
                 item.request.Finish(FinishReason::CANCELLED);
+                room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1);
+                if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }
-            const auto &cmd = commands[i];
             item.request.Execute(cmd.key, 0, cmd.phase);
             item.request.Submitted(cmd);
             TraceCounts("submit", item.request, cmd);
@@ -224,6 +196,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             orders.push_back(selected[i]);
         }
 
+        if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
         std::vector<ExecutorReply> replies;
         if (!plans.empty()) {
             // 普通批次只提交一次。诊断词表帧有独立大小限制，含诊断行时按原顺序使用单项帧。

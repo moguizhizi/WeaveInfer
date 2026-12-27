@@ -2,6 +2,7 @@
 #include "distributed/process_group.h"
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
+#include "executor_protocol.h"
 #include "pd_protocol.h"
 
 #include <algorithm>
@@ -225,9 +226,8 @@ void Send(int fd, const Message &message, Deadline deadline, const WaitContext *
     Transfer(fd, const_cast<uint8_t*>(message.payload.data()), message.payload.size(), true, deadline, context);
 }
 
-Message Receive(int fd, Deadline deadline, const WaitContext *context) {
-    std::vector<uint8_t> header(32);
-    Transfer(fd, header.data(), header.size(), false, deadline, context);
+/** 两种接收方式共用帧头检查，先限制长度再分配消息体。 */
+static Message ParseHeader(const std::vector<uint8_t> &header) {
     if (Get32(header, 0) != kMagic || Get32(header, 4) != kVersion) {
         throw std::runtime_error("process TP protocol magic/version mismatch");
     }
@@ -239,6 +239,13 @@ Message Receive(int fd, Deadline deadline, const WaitContext *context) {
                     Get32(header, 16) | (uint64_t(Get32(header, 20)) << 32),
                     Get32(header, 24) | (uint64_t(Get32(header, 28)) << 32), {}};
     message.payload.resize(length);
+    return message;
+}
+
+Message Receive(int fd, Deadline deadline, const WaitContext *context) {
+    std::vector<uint8_t> header(32);
+    Transfer(fd, header.data(), header.size(), false, deadline, context);
+    auto message = ParseHeader(header);
     Transfer(fd, message.payload.data(), message.payload.size(), false, deadline, context);
     return message;
 }
@@ -285,6 +292,95 @@ void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequ
         throw std::runtime_error("unexpected process TP response payload");
     }
 }
+
+namespace {
+/** 当前控制事务每条连接各自保存未收齐的帧，已完成的连接仍由 pidfd 监视。 */
+struct PendingFrame {
+    std::vector<uint8_t> header = std::vector<uint8_t>(32); ///< 定长控制头，解析后清空。
+    size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
+
+    /** 每次至多读取一个头和一段消息体，短读时立即让其他连接继续。 */
+    bool Read(int fd, Message &result) {
+        for (;;) {
+            auto &part = header.empty() ? result.payload : header;
+            auto n = recv(fd, part.data() + received, part.size() - received, MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+            if (n <= 0) throw std::runtime_error(n == 0 ? "process TP worker disconnected" :
+                                               std::string("process TP socket: ") + strerror(errno));
+            received += size_t(n);
+            if (received < part.size()) return false;
+            if (header.empty()) return true;
+            result = ParseHeader(header);
+            header.clear();
+            received = 0;
+            if (result.payload.empty()) return true;
+        }
+    }
+};
+
+/**
+ * 多卡同一指令按连接就绪顺序读取和校验，输出保持原有 Rank 布局。
+ * @param context 当前指令借用的连接、退出监听及可选取消通知。
+ * @param deadline 包含发送和接收时间的统一截止时间。
+ * @param validate 一帧收齐即检查序号与响应类型，错误不等待慢卡。
+ * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
+ */
+std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
+                                  const std::function<void(const Message&)> &validate) {
+    const size_t size = context.workers.size();
+    std::vector<PendingFrame> pending(size);
+    std::vector<Message> messages(size);
+    std::vector<pollfd> fds;
+    fds.reserve(2 * size + 1);
+    for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
+    for (const auto &w : context.workers) fds.push_back({w.pidfd, POLLIN, 0});
+    fds.push_back({context.cancelFd, POLLIN, 0});
+
+    size_t remaining = size;
+    while (remaining) {
+        const auto now = Clock::now();
+        if (now >= deadline) throw std::runtime_error("process TP control timeout");
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        auto ready = poll(fds.data(), fds.size(), int(std::clamp<int64_t>(ms, 1, INT_MAX)));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0) throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
+        if (!ready) continue;
+        if (fds.back().revents) {
+            if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
+                throw std::runtime_error("process TP cancellation channel failed");
+            context.onCancel();
+            fds.back().fd = context.cancelFd;
+        }
+
+        for (size_t i = 0; i < size; ++i) {
+            const auto &worker = context.workers[i];
+            bool exited = HasExited(worker, fds[size + i].revents);
+            if (fds[i].revents) {
+                try {
+                    if (pending[i].Read(worker.fd, messages[i])) {
+                        validate(messages[i]);
+                        fds[i].fd = -1;
+                        --remaining;
+                    }
+                } catch (const std::exception &error) {
+                    // 子进程退出时 socket 可比 pidfd 先就绪，保留真实退出码。
+                    if (fds[i].revents & POLLHUP) {
+                        if (!exited) {
+                            pollfd process{worker.pidfd, POLLIN, 0};
+                            if (poll(&process, 1, 10) > 0) exited = HasExited(worker, process.revents);
+                        }
+                        if (exited && !pending[i].header.empty()) ThrowWorkerExited(worker, context);
+                    }
+                    throw std::runtime_error("rank " + std::to_string(worker.rank) + ": " + error.what());
+                }
+            }
+            if (exited) ThrowWorkerExited(worker, context);
+        }
+    }
+    CheckWorkerExits(context);
+    return messages;
+}
+} // namespace
 } // namespace protocol
 
 using namespace protocol;
@@ -433,7 +529,7 @@ struct ProcessGroup::Impl {
     }
 
     /**
-     * 向整组发送相同命令并按 rank 收集响应。
+     * 向整组发送相同命令，按就绪顺序读取，按 rank 返回结果。
      *
      * 先发送全部请求再接收，允许 worker 同时进入 NCCL；整个批次共用截止时间。
      * @param kind 请求类型。
@@ -474,18 +570,26 @@ struct ProcessGroup::Impl {
                     Send(child.fd, {Kind::CancelReload, session, sequence, {}}, deadline, &context);
             };
         }
+        std::optional<Kind> received;
+        auto validate = [&](const Message &message) {
+            if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
+                Validate(message, Kind::ReloadCancelled, session, sequence);
+                if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
+            } else {
+                Validate(message, reply, session, sequence);
+            }
+            if (received && message.kind != *received)
+                throw std::runtime_error("inconsistent process TP replies");
+            received = message.kind;
+        };
+        if (watch && children.size() > 1) return ReceiveGroup(context, deadline, validate);
+
+        // 单连接与正常关闭沿用原有流程。已回复 Bye 的子进程可直接退出。
         std::vector<Message> results;
         for (auto &child : children) {
             try {
                 auto message = Receive(child.fd, deadline, watch);
-                if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
-                    Validate(message, Kind::ReloadCancelled, session, sequence);
-                    if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
-                } else {
-                    Validate(message, reply, session, sequence);
-                }
-                if (!results.empty() && message.kind != results.front().kind)
-                    throw std::runtime_error("inconsistent process TP replies");
+                validate(message);
                 results.push_back(std::move(message));
             } catch (const WorkerExited &) {
                 throw;
@@ -1010,6 +1114,22 @@ std::vector<float> ProcessGroup::CheckAllReduce(uint32_t count, uint32_t salt) {
         return values;
     } catch (const std::exception &e) {
         impl->Fail(e.what());
+        throw std::runtime_error(impl->error);
+    }
+}
+
+ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
+    auto payload = protocol::EncodeCommand(command);
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
+        throw std::logic_error("executor requires a ready TP1 GPU group");
+    try {
+        const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
+        auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
+                                       Clock::now() + std::chrono::milliseconds(timeout));
+        return protocol::DecodeReply(command, messages.at(0).payload);
+    } catch (const std::exception &error) {
+        impl->Fail(error.what());
         throw std::runtime_error(impl->error);
     }
 }

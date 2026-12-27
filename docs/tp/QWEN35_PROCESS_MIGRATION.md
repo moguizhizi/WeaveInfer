@@ -15,7 +15,7 @@ WeaveInfer 以 Qwen3.5 为首个迁移对象，把请求管理、调度和进程
 | 高级功能 | [17 CUDA Graph 捕获与回放](#advanced-features) · [18 多 Token 预测（MTP）](#mtp) |
 | 故障与迁移 | [19 异常处理与故障恢复](#recovery-and-retirement) · [20 开发、迁移与验收](#rollout) |
 
-[术语速查](#terms) · [原讨论编号对照](#topic-map) · [待细化问题](#open-decisions) · [图示索引](#figure-index) · [实施与验收进度](../../project/TODO.md#tp-checklist)
+[术语速查](#terms) · [原讨论编号对照](#topic-map) · [待细化问题](#open-decisions) · [图示索引](#figure-index) · [实施计划](IMPLEMENTATION_PLAN.md) · [实施与验收进度](../../project/TODO.md#tp-checklist)
 
 <a id="design-overview"></a>
 
@@ -87,9 +87,9 @@ WeaveInfer 以 Qwen3.5 为首个迁移对象，把请求管理、调度和进程
 
 ```mermaid
 flowchart TD
-    API["Python 服务进程<br/>接收请求、返回结果"]
+    API["Python 服务进程<br/>校验、限流、转发请求与结果"]
     subgraph Engine["C++ 推理协调进程"]
-        Life["请求生命周期管理"] -->|提供请求状态| Scheduler["请求调度器"]
+        Life["请求生命周期管理"] -->|提供请求状态| Scheduler["请求调度器<br/>本副本的等待队列与运行集合"]
         Scheduler -->|执行计划| Coordinator["推理协调器"]
         Coordinator -->|执行反馈| Life
     end
@@ -133,11 +133,11 @@ flowchart TD
 
 <a id="python-service"></a>
 
-**Python 服务进程。** 保留现有 HTTP 入口。服务接收客户端请求、转发[取消事件](#stop-coordination)并返回生成结果。入口排队、限流与推理调度如何衔接仍待讨论。
+**Python 服务进程。** 保留现有 HTTP 入口，负责接口校验、入口限流、请求转发和结果返回。通过入口检查的请求直接提交给目标副本。Python 维护客户端连接和[取消事件](#stop-coordination)的对应关系，不再维护推理等待队列。
 
 <a id="cpp-coordinator"></a>
 
-**C++ 推理协调进程。** 保留独立的协调进程，在同一进程内运行请求调度器、生命周期管理模块和推理协调器。协调器负责启动本副本的 GPU 工作进程。
+**C++ 推理协调进程。** 保留独立的协调进程，在同一进程内运行请求调度器、生命周期管理模块和推理协调器。调度器管理[本副本唯一的推理等待队列](#entry-queue-boundary)，协调器负责启动本副本的 GPU 工作进程。
 
 <details>
 <summary>迁移对照：现有服务入口与工作进程的启动关系</summary>
@@ -164,11 +164,12 @@ Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 q
 
 | 所在位置 | 模块 | 负责的决定或数据 |
 | --- | --- | --- |
-| Python 服务 | 服务入口 | 解析配置、套用模板、分词，向引擎提交或取消请求，返回流式结果 |
+| Python 服务 | 服务入口 | 解析配置、[校验请求优先级和客户端权限](#priority-validation)、[入口限流](#entry-queue-boundary)、套用模板、分词，向引擎提交或取消请求，返回流式结果 |
 | C++ 协调进程 | [生命周期管理](#request-lifecycle) | 统一修改请求状态，确认进度、结束原因和资源回收情况 |
-| C++ 协调进程 | [请求调度器](#request-scheduler) | 根据队列和资源预算选择本轮请求及每个请求的计算范围 |
+| C++ 协调进程 | [请求调度器](#request-scheduler) | 维护本副本的等待队列和运行集合，根据资源预算决定准入顺序、本轮请求及计算范围 |
 | C++ 协调进程 | [推理协调器](#inference-coordinator) | 管理工作进程组，下发执行计划，汇总结果，协调故障处理 |
-| GPU Worker | [公共资源与缓存管理](#resource-management) | 管理本卡 KV 页、前缀索引和引用，按使用情况回收资源 |
+| GPU Worker | [公共显存管理器](#unified-gpu-memory-manager) | 每个 Worker 独立管理本卡显存，提供 C++ 申请、释放、统计和预算接口 |
+| GPU Worker | [公共缓存管理器](#model-cache-roles) | 管理本卡 KV 页、前缀索引和引用，持有并按策略淘汰只读快照 |
 | GPU Worker | [模型执行器](#model-executor) | 加载本卡权重，安排模型层计算，维护模型特有状态 |
 | GPU Worker | [公共采样模块](#sampling) | 根据模型输出与采样参数选出下一个 Token，供后续计算使用 |
 
@@ -234,9 +235,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Boot["启动副本并加载模型<br/>组内必要条件就绪后接单"] --> In["Python 服务接收输入并分词"]
-    In --> Init["创建请求并检查容量上限"]
-    Init --> Q["进入等待队列"]
+    Boot["启动副本并加载模型<br/>组内必要条件就绪后接单"] --> In["Python 服务<br/>校验、限流并准备输入"]
+    In -->|通过后转发| Init["目标副本的 C++ 协调进程<br/>创建请求并由调度器检查 KV 容量上限"]
+    Init -->|通过| Q["进入本副本的等待队列"]
     Q --> Admit["满足准入条件后进入运行集合"]
     Admit --> Plan["调度器选出本轮请求与计算范围"]
     Plan --> Send["协调器下发执行计划"]
@@ -615,7 +616,7 @@ flowchart TD
 | 场景 | 主状态 | 请求如何处理 |
 | --- | --- | --- |
 | [仅跳过本轮](#kv-running-delay) | 保持 `RUNNING` | 请求留在运行集合中，保留原执行阶段和继续推理所需的资源，本轮不参与计算 |
-| 正式抢占 | `RUNNING → WAITING` | 退出运行集合并重新排队，执行阶段随即失效。保留原请求 ID、输入和已生成的 Token，抢占本身不结束请求 |
+| 正式抢占 | `RUNNING → WAITING` | 退出运行集合，按[首次入队序号](#preemption-requeue)回到原副本的等待队列，执行阶段随即失效。保留原请求 ID、输入和已生成的 Token，抢占本身不结束请求 |
 | 抢占后重新准入 | `WAITING → RUNNING` | 执行阶段重新生效。根据恢复情况重算或继续解码，已经返回给客户端的 Token 不重复发送 |
 
 例如，请求已生成并返回 200 个 Token 后被抢占。即使恢复时需要重新计算这 200 个 Token，客户端接下来收到的仍应是第 201 个 Token。若抢占涉及归还资源，须先确认相关[在途任务已停止访问](#request-state)，仅凭 `WAITING` 无法判断资源是否可以复用。
@@ -659,18 +660,36 @@ flowchart TD
 
 <a id="preemption-resume"></a>
 
-#### 7.5.1 抢占后的恢复策略（待讨论）
+#### 7.5.1 抢占后默认重算（Recompute）
 
-恢复方式单独跟踪，见 [TP-04X1](../../project/TODO.md#tp-04x1)。[图 9](#fig-phase-transitions)已确定允许的执行阶段转换。[重新准入后的跨卡等待规则](#readmission-sync)已确认。具体支持哪些恢复方式、何时选择哪一种，仍待讨论。
+**WeaveInfer 进程后端首版默认采用重算。** 保留原请求和已经确定的 Token，重新准入时优先复用有效前缀，只对缺失的部分执行前向计算。重建历史时不重新采样、不重复发送已有输出。见 [TP-04X1](../../project/TODO.md#tp-04x1)。
 
-沿用[解码时已返回 200 个 Token 的例子](#request-preemption)，抢占前为 `RUNNING / DECODE`，重新排队后为 `WAITING / —`。下表只列再次进入 `RUNNING` 后的阶段。两种候选方案都应从第 201 个 Token 继续输出。
+1. **正式抢占。** 请求从 `RUNNING` 回到 `WAITING`，执行阶段失效。保留原 UUID、输入 Token、已确认的输出 Token、生成与发送进度、采样和停止状态。各 Worker 停止为该请求提交新计算，确认在途访问结束后归还本次抢占要释放的 GPU 资源。共享缓存保留其他有效引用。重新分配时按[资源代次规则](#resource-generation)区分新旧分配。
+2. **重新匹配前缀。** 用原输入和已确认的输出组成历史序列。对 Qwen3.5，只有各参与卡的 KV Cache、卷积历史和递归状态都能恢复到同一位置，才可[共同启用](#readmission-sync)。选择满足请求边界的最长共同有效前缀。若恢复失败，先[安全清理](#model-cache-restore)，再尝试更短的有效前缀。没有可用前缀时从头计算。
+3. **恢复计算。** 重新准入后从 `NONE` 进入 `PREFILL`，按[每轮预算](#round-token-counting)分块处理剩余位置，需要继续生成时再进入 `DECODE`。沿用[图 9](#fig-phase-transitions)的直接解码条件，只有推理状态完整、下一步输入 Token 和位置均正确时，才允许 `NONE → DECODE`。
 
-| 候选方案 | 重新准入后的执行阶段 | 如何继续生成 |
-| --- | --- | --- |
-| A. 重算（Recompute） | `NONE → PREFILL → DECODE` | 用原输入和已生成的 Token 重建缺失的推理状态，再继续解码。已返回的 Token 不重复发送 |
-| B. 换出换入（Swap） | `NONE → DECODE` | 抢占时将推理状态换出到 CPU 内存，重新准入时换回 GPU。完整恢复并具备直接解码条件后继续生成 |
+<a id="fig-preemption-recompute"></a>
 
-Qwen3.5 直接恢复解码需要各卡的 KV Cache、卷积历史和递归状态对齐到同一有效位置，下一步解码所需的 Token 和位置也必须正确。后续需讨论如何结合分层缓存验证这些条件、如何权衡重算与换出换入的开销，以及状态只能部分恢复时如何处理。
+**图 9a　复用的前缀越长，恢复时需要计算的位置越少**
+
+沿用[已返回 200 个 Token 的例子](#request-preemption)。假设原输入为 4096 个 Token，历史序列共 4296 个 Token。下图统计生成第 201 个输出前要处理的输入位置，包含最后一个已生成的 Token。[历史序列长度和缓存有效长度分别记录](#hybrid-cache-progress)。
+
+```mermaid
+flowchart TD
+    History["重新准入同一请求<br/>保留 4096 个输入和 200 个输出"] --> Match["核对各卡共同有效的前缀"]
+    Match -->|复用 4096 个位置| Full["处理 200 个位置"]
+    Match -->|复用 2048 个位置| Partial["处理 2248 个位置"]
+    Match -->|无可用前缀| Cold["处理 4296 个位置"]
+    Full --> Next["继续采样并返回第 201 个输出 Token"]
+    Partial --> Next
+    Cold --> Next
+    style Match fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Next fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+<a id="preemption-swap"></a>
+
+**整请求换出换入（Swap）留作后续扩展。** 首版不要求在抢占时将整份推理状态备份到 CPU。重新匹配时仍可按[分层缓存规则](#kv-prefix-budget)回载已有前缀。是否增加整请求换出换入由 [TP-04X1a](../../project/TODO.md#tp-04x1a) 单独评估。抢占后按[首次入队序号](#preemption-requeue)重新排队。
 
 <a id="fig-chunked-prefill"></a>
 
@@ -866,7 +885,7 @@ sequenceDiagram
 
 [请求生命周期管理模块](#request-state-authority)按内部请求 ID、GPU Worker 和资源代次核对反馈。若是指令应答，还需核对对应的指令序号。旧代次的迟到消息不能修改当前代次的资源状态，也不能触发重复归还。
 
-**代次只用于识别分配周期。** 仍须按[正常回收规则](#fig-resource-transitions)确认相关访问已经结束。资源状态为 [`UNKNOWN`](#resource-state-unknown) 时，禁止通过增加代次复用尚未确认安全的资源。抢占后选择重算还是换出再换入，留给[抢占后重新执行策略](#preemption-resume)单独讨论。
+**代次只用于识别分配周期。** 仍须按[正常回收规则](#fig-resource-transitions)确认相关访问已经结束。资源状态为 [`UNKNOWN`](#resource-state-unknown) 时，禁止通过增加代次复用尚未确认安全的资源。[抢占后重算](#preemption-resume)也遵守这项约束。
 
 <a id="state-consistency"></a>
 
@@ -991,8 +1010,6 @@ flowchart TD
 **从头重算的例子。** 假设 TP4 已选定从头重算，四张卡同时开始准备资源，本地输入均已就绪。Worker 0、3 在第 10 毫秒就能开始本地计算，Worker 1 在第 15 毫秒开始。即使 Worker 2 到第 50 毫秒才准备好，前三张卡也只需在依赖它的结果时等待，见[图 19](#fig-worker-overlap)。时间仅用于说明执行顺序。
 
 **恢复共同前缀的例子。** [图 109](#fig-common-restore)展示多卡位置协商与共同启用。某张卡提前完成回载，可以继续处理不依赖该前缀的工作。若有卡未确认成功，任何卡都不得使用这份共同状态。资源状态无法确认时，按[异常回收规则](#fig-unknown-finishing)处理。直接进入 `DECODE` 仍须满足[完整恢复条件](#execution-phase-transitions)。
-
-上述规则只约定何时需要跨卡等待。具体采用重算（Recompute）还是换出换入（Swap），仍由[抢占后重新执行策略](#preemption-resume)单独讨论。
 
 <a id="fig-admission-resources"></a>
 
@@ -1137,11 +1154,22 @@ sequenceDiagram
 
 <a id="cancel-interface-details"></a>
 
-#### 7.9.1 取消接口的兼容与反馈（待细化）
+#### 7.9.1 取消接口的兼容与反馈
 
-1. **主动取消与旧接口兼容。** 额外标识由谁生成，客户端如何在排队或生成期间取得并传回？服务端如何判断仅凭外部 ID 能否唯一定位提交？旧客户端缺少额外标识且目标有歧义时如何反馈？
-2. **重复和迟到的取消。** 同一提交已收到取消或已经结束时，接口分别返回什么？已确定的结束原因保持不变。
-3. **取消结果反馈。** 接口何时返回，如何让调用方区分已收到取消指令、请求已停止生成和资源已归还？
+**保留 `DELETE /v1/requests/{request_id}`，按单次提交异步取消。** Python 服务先核对目标，再将取消事件绑定到该次提交的内部 UUID。接口受理后返回 HTTP 202，无需等待 GPU 完成在途计算或归还资源。
+
+- **旧客户端只传外部 ID。** 能唯一确定提交时沿用原入口。若外部 ID 已复用且无法区分目标，返回 409，提示补充本次提交的唯一标识。即使当前只有一个同名请求在运行，也不能据此认定它就是目标。见 [TP-04S3a](../../project/TODO.md#tp-04s3a)。
+- **客户端携带唯一标识。** 服务入口核对该标识与外部 ID 是否指向同一次提交。查不到匹配记录时，禁止退回到只按外部 ID 查找当前请求。标识的具体字段及排队、生成期间的交付方式在接口实现时细化。见 [TP-04S3](../../project/TODO.md#tp-04s3)。
+
+| 主动取消时的情况 | HTTP 响应 | 服务端处理 |
+| --- | --- | --- |
+| 已定位到排队中或执行中的请求，首次受理取消 | 202 已受理 | 向引擎提交一次取消事件，后台继续收尾。见 [TP-04S3b](../../project/TODO.md#tp-04s3b) |
+| 同一提交的取消已受理，请求尚未结束 | 202 已受理 | 返回原受理结果，不重复中止或回收。见 [TP-04S3c](../../project/TODO.md#tp-04s3c) |
+| 已定位到 `FINISHED` 的请求，仍有结束记录 | 200 已结束 | 保留原结束原因，不再提交取消。见 [TP-04S3d](../../project/TODO.md#tp-04s3d) |
+| 找不到该次提交的记录 | 404 未找到 | 不发送取消事件。见 [TP-04S3e](../../project/TODO.md#tp-04s3e) |
+| 仅凭外部 ID 无法区分多次提交 | 409 目标有歧义 | 要求提供唯一标识，不取消任何请求。见[图 21](#fig-cancel-target) |
+
+**202 只确认服务已受理取消。** C++ 请求生命周期管理模块按[结束事件优先级](#finish-reason-priority)裁决。进入 `FINISHING` 后停止安排新计算，迟到的取消不得改写[已确定的结束原因](#finish-reason-update)。各 Worker 独立完成[在途任务和资源回收](#nonblocking-cleanup)，满足[结束条件](#resource-finish-gate)后才进入 `FINISHED`。
 
 <a id="fig-cancel-target"></a>
 
@@ -1155,17 +1183,23 @@ sequenceDiagram
 flowchart TD
     Late["A 的断连回调迟到"] --> Check["核对原请求对象<br/>原对象绑定 UUID A"]
     Check -->|A 已结束| Skip["不取消 B"]
-    Explicit["主动取消 chat-001<br/>该 ID 已复用"] --> Match["核对本次提交的额外标识"]
-    Match -->|缺失或无法匹配| Skip
-    Match -->|指向已结束的 A| Skip
-    Match -->|明确指向 B| Cancel["向引擎提交取消事件<br/>目标为 UUID B"]
+    Explicit["主动取消 chat-001<br/>该 ID 已复用"] --> Match["核对本次提交的唯一标识"]
+    Match -->|缺失且有歧义| Conflict["409 请提供唯一标识"]
+    Match -->|无匹配记录| Missing["404 未找到该次提交"]
+    Match -->|匹配 A 的结束记录| Done["200 A 已结束"]
+    Conflict --> Skip
+    Missing --> Skip
+    Done --> Skip
+    Match -->|明确指向 B| Accepted["首次受理 B 的取消"]
+    Accepted --> Reply["202 已受理"]
+    Accepted --> Cancel["向引擎提交取消事件<br/>目标为 UUID B"]
     Live["B 的连接中断"] --> Bound["核对 B 的原请求对象"]
     Bound -->|仍是 B| Cancel
     style Skip fill:#fff1d6,stroke:#a96818,color:#603b09
     style Cancel fill:#e1f3ef,stroke:#28776a,color:#133e38
 ```
 
-图中各条路径是独立示例。[第 7.9 节](#cancel-interface)仅确定取消目标的匹配规则，额外标识的形式及接口返回值仍待讨论。
+图中各条路径是独立示例。HTTP 响应仅针对主动取消。断连时直接核对原请求对象，无需客户端再发一次取消。即使 A 的结束记录已清理，携带 A 的标识也不能取消 B。
 
 <a id="lifecycle-stop-scope"></a>
 
@@ -1240,7 +1274,7 @@ flowchart TD
 
 **通信或进程组故障。** 协调器停止下发受影响的任务，协调仍可响应的参与方中止故障通信。生命周期管理模块逐请求裁决，已确定结束原因的请求保留原值，另行记录故障。各 Worker 报告实际清理结果，协调器逐卡异步转交。生命周期管理模块按请求、Worker 和[资源代次](#resource-generation)核对反馈，无法确认安全的资源按 [`UNKNOWN` 规则](#resource-state-unknown)隔离。
 
-收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。消息格式见[第 10.1.1 节](#ipc-message-format)，集合通信故障分工见[第 10.4 节](#ipc-collectives)，接口字段、返回值和错误码留待[集中确认](#cancel-interface-details)。
+收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。取消接口的 HTTP 响应见[第 7.9.1 节](#cancel-interface-details)，消息格式见[第 10.1.1 节](#ipc-message-format)，集合通信故障分工见[第 10.4 节](#ipc-collectives)。
 
 <a id="fig-stop-coordination"></a>
 
@@ -1376,15 +1410,16 @@ flowchart TD
 
 | 关键决策 | 设计结论 | 以 A 正在解码、长请求 B 到达为例 |
 | --- | --- | --- |
+| [启动显存规划](#startup-memory-plan) | 已确认默认启用，启动时联合评估并预热 | A 和 B 共享本副本已验证的并发、Token 和缓存上限，调度器按本轮余量安排计算 |
 | 资源准入 | 已确认 | [方案 C](#admission-proposal)先核算 A 本轮用量，再预留下一步增长所需的 KV 页，按 B 的首个实际分块评估准入。见[图 31](#fig-resource-admission) |
 | [批次组织与混排](#mixed-batch) | 已确认混排、预算分配和[跨轮公平性规则](#running-fairness) | [方案 B 允许混排](#fig-mixed-batch)，[方案 A 优先安排普通 Decode](#mixed-batch-budget)。启动时[校验预算下限](#running-prefill-gap)，运行中的 Prefill 请求[轮转使用余量](#fig-prefill-rotation) |
 | [进程内线程分工](#coordinator-threads) | 已确认三个核心工作线程 | [服务通信线程接收 B](#fig-thread-events)，调度与控制线程评估准入，GPU Worker 通信线程下发计划并异步接收各卡反馈 |
 | [现有进程后端的五处等待](#batching-waits) | 五处处理方案均已确认 | A 生成期间[同一会话可提交 B](#session-concurrency)。调度器按[已有状态和预算准入](#multi-request-admission)。通信线程[独占 Worker 连接](#worker-connection-ownership)，[按就绪顺序接收应答](#worker-replies)。正常收尾时[逐卡确认该请求的资源归还](#request-kv-cleanup) |
 | [调度与 GPU 计算的重叠](#scheduling-overlap) | 已确认可提前提交一轮 | GPU 为 A 解码时，CPU 可核算 A 续算和 B 首块的预算，复核后[提前提交计划](#fig-scheduling-overlap)。Worker 在执行 A 的下一步前确认真实 Token 和其他依赖已就绪 |
 
-[请求拒绝后的错误反馈](#kv-rejection-next)随接口细节集中确认。[启动时如何确定资源上限](#startup-memory-plan)仍单独讨论。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
+确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 当前普通 TP 的 HTTP 服务仍在 Python 中[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:364](../../tools/weaveinfer/qwen3_process_server.py#L364)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。
+**迁移对照。** 当前普通 TP 的 HTTP 服务通过 [`--tp-queue-size` 控制等待数，默认 8，见 util.py:533](../../tools/weaveinfer/util.py#L533)，[队列满时返回 HTTP 429，见 qwen3_process_server.py:196](../../tools/weaveinfer/qwen3_process_server.py#L196-L198)。Python 仍负责[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:373](../../tools/weaveinfer/qwen3_process_server.py#L373)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。迁移后按[未结束请求总数限流](#entry-request-limit)，推理排队交给各副本的 C++ 调度器。
 
 <a id="continuous-batching"></a>
 
@@ -1422,7 +1457,28 @@ flowchart TD
 
 #### 8.2.1 请求队列设计
 
-**全项目共用一套请求队列管理框架。每个推理副本独立维护一个等待队列和一个运行集合，调度器每轮从运行集合中选出本轮计算批次。** 见[图 27](#fig-request-queues)和 [TP-04L5](../../project/TODO.md#tp-04l5)。
+**每个推理副本只设一条推理等待队列，由该副本的 C++ 请求调度器维护。** 各模型共用调度框架。调度器独立维护本副本的运行集合，每轮从中选出计算批次。见[图 27](#fig-request-queues)和 [TP-04L5](../../project/TODO.md#tp-04l5)。
+
+<a id="entry-queue-boundary"></a>
+
+**入口限流与推理排队的分工**
+
+1. **Python 服务决定是否接收新请求。** 校验接口参数和权限，执行入口限流。未通过时直接向客户端反馈，不提交给调度器。通过后准备输入并转发，无需等先前请求生成完毕。连接记录和通信缓冲仅供收发、取消及结果关联使用，不参与推理排序。见 [TP-04L5a](../../project/TODO.md#tp-04l5a)。
+2. **C++ 调度器决定何时执行。** 新请求通过[副本容量检查](#kv-rejection-timing)后进入本副本的等待队列，由调度器分配[首次入队序号](#preemption-requeue)。若本轮并发名额已满或资源暂时不足，请求留在该队列。正式抢占后也直接回到该队列，无需再次通过 Python 入口。见 [TP-04L5b](../../project/TODO.md#tp-04l5b)。
+
+例如 A 正在生成且占用最后一个运行名额。B 通过入口检查后，Python 立即向同一副本提交 B。只要容量检查通过，B 就可以在 A 结束前进入 C++ 等待队列。此时 B 的[取消或超时](#stop-coordination)仍按原请求 UUID 处理。协调进程故障时，已接收但尚未提交的请求沿用[故障恢复规则](#coordinator-recovery)。
+
+<a id="entry-request-limit"></a>
+
+**入口按已接收且尚未结束的推理请求总数限流。** 上限可配置，默认不限。每个 Python 服务进程统一统计发往其所有副本的请求，每次提交按[内部 UUID](#request-id)计一次。各副本仍独立检查[运行名额](#max-batch)、[每轮 Token 预算](#round-token-option)和资源容量。
+
+- **接收新请求。** 校验通过后，入口将检查上限和占用名额作为一次原子操作，避免并发超额。达到上限时直接返回 HTTP 503，客户端可稍后重试。被拦截的请求不占名额，不提交给 C++。已有请求的取消等控制操作照常受理。见 [TP-04L5a1](../../project/TODO.md#tp-04l5a1)。
+- **跟踪至结束。** 从准备输入、等待、运行到收尾，同一请求一直占一个名额。抢占后重新入队不重复计数。[取消获受理](#cancel-interface-details)时仍保留名额，确认[请求结束](#resource-finish-gate)后只归还一次。若提交前已确定失败，直接归还名额。协调进程故障时按[恢复规则](#coordinator-recovery)处理。见 [TP-04L5a2](../../project/TODO.md#tp-04l5a2)。
+- **其他限制。** 客户端配额和每秒请求数（QPS）限流交给服务网关，超限返回 HTTP 429。入口按 Token 总量限流留作后续扩展。[单个请求超出 KV 容量上限](#kv-rejection-next)仍返回 HTTP 400。
+
+例如，单副本最多同时运行 4 个请求，入口上限设为 12。已有 4 个运行、8 个等待时，第 13 个请求收到 HTTP 503。若其中一个请求进入收尾，副本可以让排队请求补位，入口总数仍为 12。待收尾完成，总数降至 11，入口才可再接收一个请求。
+
+**副本内的调度对象**
 
 | 调度器维护的对象 | 包含哪些请求 | 成员如何变化 |
 | --- | --- | --- |
@@ -1438,11 +1494,13 @@ Prefill 和 Decode 通过[执行阶段](#execution-phase-transitions)区分，�
 
 **图 27　等待队列、运行集合与本轮计算批次**
 
-按[第 8.2.1 节](#request-queues)和[暂缓调度原则](#kv-running-delay)，假设同一副本的 A、B、C 都处于普通解码阶段，D、E 尚未准入。A、B 可利用尾页继续计算，C、D、E 都因缺少新页而暂缓。图中实线表示队列与集合之间允许的转换，虚线表示本轮选择。
+按[第 8.2.1 节](#request-queues)和[暂缓调度原则](#kv-running-delay)，假设同一副本的 A、B、C 都处于普通解码阶段，D、E 尚未准入。A、B 可利用尾页继续计算，C、D、E 都因缺少新页而暂缓。图中实线表示入口处理和调度对象之间的转换，虚线表示本轮选择。
 
 ```mermaid
 flowchart TD
-    New["新请求"] -->|入队| Wait["等待队列 WAITING<br/>D、E"]
+    New["Python 服务<br/>校验后检查未结束请求总数"] -->|达到配置上限| Busy["HTTP 503<br/>不提交给调度器"]
+    New -->|接收并计数后转发| Capacity["目标副本的 C++ 调度器<br/>检查 KV 容量上限"]
+    Capacity -->|通过后入队| Wait["本副本唯一的推理等待队列 WAITING<br/>D、E"]
     Wait -->|首次或再次准入| Run["运行集合 RUNNING<br/>A、B、C"]
     Run -->|正式抢占后重新排队| Wait
     Wait -.->|本轮未准入| Queued["D、E 仍在等待队列<br/>不占并发名额"]
@@ -1450,6 +1508,7 @@ flowchart TD
     Run -.->|本轮跳过| Skip["C 仍占 1 个并发名额<br/>保留 DECODE 阶段和已有 KV 页"]
     Queued -.-> NoCharge["本轮未选中，不扣计算 Token 预算"]
     Skip -.-> NoCharge
+    style Busy fill:#fde8e8,stroke:#b94a48,color:#752626
     style Wait fill:#fff1d6,stroke:#a96818,color:#603b09
     style Run fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Batch fill:#e5efff,stroke:#4172ae,color:#173a65
@@ -1461,11 +1520,35 @@ flowchart TD
 
 #### 8.2.2 默认按 FCFS 准入
 
-**WeaveInfer 默认采用先到先服务（FCFS，First Come, First Served）。** 同一推理副本内，多个等待请求都满足准入条件时，调度器优先准入先到达该副本等待队列的请求。若有请求已获得[等待保护](#request-starvation)，先满足其准入或预留需求。见 [TP-04L6](../../project/TODO.md#tp-04l6)。
+**WeaveInfer 默认采用先到先服务（FCFS，First Come, First Served）。** 同一推理副本内，多个普通等待请求都满足准入条件时，调度器优先准入首次入队序号较小的请求。若有请求已获得[等待保护](#request-starvation)，先满足其准入或预留需求。见 [TP-04L6](../../project/TODO.md#tp-04l6)。
 
 沿用[图 27](#fig-request-queues)的例子，假设 D 先于 E 入队，二者都能单独满足本轮资源预算，但只剩一个名额。即使 E 的输入更短，也先准入 D。下一轮有名额时，E 可以在 D 仍运行时加入批次。FCFS 约束准入顺序，允许请求按不同顺序完成。
 
-排队序号如何生成、[正式抢占](#request-preemption)后重新入队的位置仍待讨论。
+<a id="preemption-requeue"></a>
+
+**正式抢占后保留首次入队序号（方案 C）。** 每个推理副本的 C++ 请求调度器独立维护单调递增的排队序号。新请求通过[入队前检查](#kv-rejection-timing)、首次进入该副本的等待队列时分配一次。即使同一请求多次被抢占，调度器也沿用原序号，将它与当前等待请求一起排序。序号只在本副本内比较，请求身份仍由[内部 UUID](#request-id)确定。见 [TP-04L6a](../../project/TODO.md#tp-04l6a)。
+
+默认 FCFS 按首次入队序号从小到大排列。[优先级模式](#request-priority)先比较优先级，优先级相同时再比较首次入队序号。两种模式均沿用[有限跳过](#head-of-line)、[等待保护](#request-starvation)和[重新准入的资源条件](#readmission-sync)。排在前面的请求仍须满足准入条件才能恢复执行。
+
+<a id="fig-preemption-requeue"></a>
+
+**图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间**
+
+假设同一副本采用 FCFS，A 正在运行，C、D、E 依次入队，尚未触发等待保护。C 暂时缺页，调度器先准入 D。后来 A 和 D 都无法推进，且满足[正式抢占条件](#kv-preemption-trigger)，抢占 D 可让 A 继续运行。
+
+```mermaid
+flowchart TD
+    Initial["首次入队序号<br/>C(3) → D(4) → E(5)"] --> Skip["跳过 C，准入 D"]
+    Skip --> Waiting["等待队列<br/>C → E"]
+    Skip --> Running["运行集合<br/>A、D"]
+    Running --> Preempt["正式抢占 D<br/>沿用序号 4"]
+    Waiting --> Requeue["D 重新入队后<br/>C → D → E"]
+    Preempt --> Requeue
+    style Preempt fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Requeue fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中 D 比 C 先获得执行资格，C 的首次入队序号仍小于 D。若 C 仍缺页，调度器可以按有限跳过规则继续检查 D、E。[选择抢占对象](#kv-preemption-selection)时，FCFS 模式或优先级相同的候选请求仍按实际进入运行集合的先后比较，优先抢占最晚准入者。
 
 <a id="request-priority"></a>
 
@@ -1475,18 +1558,31 @@ flowchart TD
 
 | 服务启动参数（设计目标，尚未实现） | 同一副本内满足准入条件的普通等待请求的排序 |
 | --- | --- |
-| 省略参数或指定 `--scheduling-policy fcfs` | 按入队顺序准入 |
-| `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按 FCFS 准入 |
+| 省略参数或指定 `--scheduling-policy fcfs` | 按[首次入队序号](#preemption-requeue)升序准入 |
+| `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按首次入队序号升序准入 |
 
-启用优先级调度后，服务端允许经过授权的客户端在请求中指定整数 `priority`，未指定时取 `0`。例如，`-10` 优先于 `0`，`0` 优先于 `5`。见[图 28](#fig-request-priority)。启动参数、请求字段与授权、准入顺序分别由 [TP-04L7a](../../project/TODO.md#tp-04l7a)、[TP-04L7b](../../project/TODO.md#tp-04l7b)、[TP-04L7c](../../project/TODO.md#tp-04l7c) 跟踪。
+启用优先级调度后，`-10` 优先于 `0`，`0` 优先于 `5`。高优先级请求到达时默认不触发抢占。只有满足[正式抢占的触发条件](#kv-preemption-trigger)后，调度器才按运行中请求的优先级[选择抢占对象](#kv-preemption-selection)。启动参数和准入顺序分别见 [TP-04L7a](../../project/TODO.md#tp-04l7a) 和 [TP-04L7c](../../project/TODO.md#tp-04l7c)。
 
-优先级决定等待请求的准入顺序。高优先级请求到达时默认不触发抢占。只有满足[正式抢占的触发条件](#kv-preemption-trigger)后，优先级模式才按运行中请求的优先级[选择抢占对象](#kv-preemption-selection)。授权方式、未授权客户端或 FCFS 模式下提交 `priority` 时的接口响应仍待确定。
+<a id="priority-validation"></a>
+
+**请求字段、授权与 HTTP 响应。** Python 服务层负责核验客户端身份、权限和请求参数。只有在 `priority` 模式下，获得授权的客户端才能指定非零整数优先级。省略字段和显式传入整数 `0` 等效，均无需额外的优先级权限。下表假设请求已通过服务的一般访问检查。
+
+| 请求中的 `priority` | 调度模式 | 指定非零优先级的权限 | Python 服务层处理 |
+| --- | --- | --- | --- |
+| 省略 | 两种模式 | 无需 | 按普通请求处理，取 `0` |
+| 整数 `0` | 两种模式 | 无需 | 按普通请求处理，保留 `0` |
+| 类型非法，如字符串 `"-10"` | 两种模式 | 无关 | 返回 HTTP 400，说明字段必须为整数 |
+| 非零整数 | `fcfs` | 无关 | 返回 HTTP 400，说明当前调度模式不支持非零优先级 |
+| 非零整数 | `priority` | 无 | 返回 HTTP 403，说明客户端无权指定非零优先级 |
+| 非零整数 | `priority` | 有 | 按客户端传入的整数提交请求 |
+
+校验失败时，Python 服务直接返回错误，请求不进入 C++ 等待队列。校验通过后，C++ 请求调度器只使用已校验的整数和当前调度策略决定准入顺序。GPU Worker 无需感知客户端权限。字段传递、参数错误和权限不足分别见 [TP-04L7b](../../project/TODO.md#tp-04l7b)、[TP-04L7b1](../../project/TODO.md#tp-04l7b1) 和 [TP-04L7b2](../../project/TODO.md#tp-04l7b2)。
 
 <a id="fig-request-priority"></a>
 
 **图 28　FCFS 与优先级调度的准入顺序**
 
-按[第 8.2.3 节](#request-priority)，D、E、F 依次进入同一副本的等待队列。假设三个请求均满足准入条件且尚未触发等待保护，每轮只有一个新名额。两种配置下的准入顺序如下。
+按[第 8.2.3 节](#request-priority)，D、E、F 依次进入同一副本的等待队列。FCFS 示例中三个请求均省略 `priority`。优先级示例中 D 省略该字段，E 和 F 均获授权并指定 `-10`。假设三个请求均满足准入条件且尚未触发等待保护，每轮只有一个新名额。
 
 ```mermaid
 flowchart TD
@@ -1508,31 +1604,32 @@ flowchart TD
 
 #### 8.2.4 队首阻塞处理
 
-**队首请求因可用资源暂时不足而无法准入时，允许调度器在本轮向后检查有限数量的等待请求，优先准入其中满足条件的请求。** [FCFS](#default-scheduling-policy) 和[优先级调度](#request-priority)均适用。见[图 29](#fig-head-of-line)。
+**队首请求因资源暂时不足而无法准入时，每个副本的 C++ 请求调度器每轮默认最多向后检查 8 个等待请求。** 上限可配置，设为 `0` 时关闭有限跳过。该规则适用于 [FCFS](#default-scheduling-policy) 和[优先级调度](#request-priority)。见[图 29](#fig-head-of-line)。
 
-1. **按当前策略检查。** 先扣除[等待保护](#request-starvation)需要预留的预算，再检查普通等待请求。默认按入队顺序检查。启用优先级时先按优先级排序，同优先级按 FCFS 检查。每准入一个请求，调度器用剩余资源和预算判断下一个请求能否准入。
+1. **按当前策略检查。** 先扣除[等待保护](#request-starvation)需要预留的预算，再按[当前调度策略](#request-priority)检查普通等待请求。新请求与被抢占的请求共用同一排序规则。每准入一个请求，调度器用剩余资源和预算判断下一个请求能否准入。
 2. **保留排队顺序。** 被跳过的请求保持 `WAITING`，不移到队尾。[下一轮调度时](#kv-reschedule)按原有排序规则重新检查。只有符合[准入条件](#state-resource-consistency)后才进入运行集合。
-3. **限制本轮搜索范围。** 达到每轮向后检查的请求数上限后，停止继续向后搜索。上限的具体数值待定。队首阻塞只影响等待请求的准入，已在运行集合中且满足执行条件的任务可以继续推进。
+3. **按实际检查的请求数计数。** 从本轮首个因资源不足而受阻的请求之后开始计数。每检查一个后续请求计一次，无论是否准入。本轮中途准入请求不会重置计数。达到上限就停止向后检查，下一轮重新计数。队首未阻塞时，正常准入数量不受该上限限制。
+4. **设为 `0` 时严格按队首准入。** 普通等待队列遇到资源不足的队首请求就停止本轮准入。已在运行集合中且满足执行条件的请求继续推进。[跨轮等待保护](#request-starvation)仍独立生效，保护对象的选择不受普通搜索范围限制。
 
-[TP-04L8a](../../project/TODO.md#tp-04l8a) 跟踪跳过和下一轮复查，[TP-04L8b](../../project/TODO.md#tp-04l8b) 跟踪每轮搜索上限。
+[TP-04L8a](../../project/TODO.md#tp-04l8a) 跟踪跳过和下一轮复查，[TP-04L8b](../../project/TODO.md#tp-04l8b) 跟踪默认值及计数边界。首版默认值 8 的性能收益尚待实测，后续对比 [0、8、16、32 四种配置](../../project/TODO.md#tp-04l8c)。
 
 <a id="fig-head-of-line"></a>
 
 **图 29　队首资源不足时的有限跳过**
 
-按[第 8.2.4 节](#head-of-line)，假设 A 尚未触发等待保护。本轮按 A、B、C 的顺序检查，三者分别至少需要 8、2、2 个 KV 页。假设当前只有 4 个可分配页，没有可安全回收的缓存页，其他准入条件都已满足。A 按[新请求延迟执行规则](#kv-new-request-delay)留在原队列。下图用两个不同的搜索范围说明上限的作用。
+假设等待队列依次为 A、B、C，三者分别至少需要 8、2、2 个 KV 页。本轮只有 4 个可分配页，没有可安全回收的缓存页，其他准入条件均已满足。A 尚未触发等待保护，按[新请求延迟执行规则](#kv-new-request-delay)留在队首，保留累计等待时间，不占并发名额、计算 Token 预算或 KV 页。
 
 ```mermaid
 flowchart TD
-    Head["队首 A 需要 8 页<br/>当前可用 4 页"] --> Skip["A 保持 WAITING，保留排队顺序和累计等待时间<br/>不占并发名额，不扣 Token 预算，不预分配 KV 页"]
-    Skip --> AdmitB["准入 B，用掉 2 页<br/>剩余 2 页"]
-    AdmitB -->|已达本轮搜索上限| Stop["停止向后搜索<br/>A、C 继续等待"]
-    AdmitB -->|本轮还可检查 C| AdmitC["准入 C，用掉 2 页<br/>A 继续等待"]
-    Stop --> Next["下一轮按调度策略重新检查 A"]
-    AdmitC --> Next
-    style Skip fill:#fff1d6,stroke:#a96818,color:#603b09
-    style AdmitB fill:#e1f3ef,stroke:#28776a,color:#133e38
-    style AdmitC fill:#e1f3ef,stroke:#28776a,color:#133e38
+    Head["队首 A 需要 8 页<br/>当前可用 4 页"] --> Limit["A 留在队首<br/>按配置向后检查"]
+    Limit -->|上限 0| Stop["不检查 B 和 C<br/>剩余 4 页"]
+    Limit -->|上限 1| One["只检查并准入 B<br/>剩余 2 页"]
+    Limit -->|默认上限 8| Both["依次准入 B 和 C<br/>剩余 0 页"]
+    Stop --> Next["下一轮重新计数<br/>按原顺序复查 A"]
+    One --> Next
+    Both --> Next
+    style Limit fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Both fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Next fill:#e5efff,stroke:#4172ae,color:#173a65
 ```
 
@@ -1540,12 +1637,12 @@ flowchart TD
 
 #### 8.2.5 防止请求饥饿
 
-**默认启用等待时间保护，配合逻辑预留和[有限跳过](#head-of-line)。** 各副本的 C++ 公共调度器独立执行这套规则，适用于 FCFS 和优先级调度。每轮搜索上限控制普通调度向后检查的请求数量，等待保护解决同一请求跨轮反复被跳过的问题。见[图 30](#fig-request-starvation)。
+**默认启用等待保护，阈值为 5 秒，可配置。** 各副本的 C++ 公共调度器独立执行这套规则，适用于 FCFS 和优先级调度。[有限跳过](#head-of-line)限制每轮向后检查的请求数，等待保护通过逻辑预留防止同一请求跨轮反复被跳过。见[图 30](#fig-request-starvation)。
 
 | 调度环节 | 已确认规则 |
 | --- | --- |
 | [容量检查](../../project/TODO.md#tp-04l9e) | 若已确定请求的最低资源需求超过该[副本最大可用容量](#kv-maximum-pages)，提前拒绝。若只是当前余量不足，允许继续排队。KV 页按[完成 Prefill 所需的最低驻留量](#kv-minimum-pages)核算 |
-| [触发保护](../../project/TODO.md#tp-04l9a) | 等待时间达到可配置阈值后，进入保护候选范围。跳过本轮不重置等待时间。默认阈值待定，累计跳过次数不作为触发条件 |
+| [触发保护](../../project/TODO.md#tp-04l9a) | 请求累计等待时间达到阈值（默认 5 秒）时，进入保护候选范围。跳过本轮不重置计时，累计跳过次数不作为触发条件 |
 | [选择保护对象](../../project/TODO.md#tp-04l9b) | 每个副本同时最多保护一个请求。保护名额空闲时，从达到阈值的等待请求中选择等待最久者，即使其原始优先级较低或位于普通搜索范围之外 |
 | [逻辑预留](../../project/TODO.md#tp-04l9c) | 先保证运行中请求正常推进所需的资源及必要增长，再从可用预算中为受保护请求保留准入所需的额度。只限制竞争这部分额度的新请求，其他请求仍可使用独立资源和超出预留需求的余量 |
 | [解除保护](../../project/TODO.md#tp-04l9d) | 满足准入条件后，受保护请求优先于普通等待请求获准执行，随即解除预留，避免重复计入预算。确认取消、超时或异常结束时立即解除保护和预留 |
@@ -1556,17 +1653,18 @@ flowchart TD
 
 **图 30　等待保护与逻辑预留**
 
-沿用[图 29](#fig-head-of-line)的请求 A。假设副本容量足以容纳 A，A 准入需要 8 个 KV 页。下图中的可用页数已扣除运行中请求的必要开销，其他准入条件均满足。**5 秒仅为示例，默认阈值待定。**
+沿用[图 29](#fig-head-of-line)的请求 A，采用默认阈值 5 秒。假设 A 达到阈值时，本副本的保护名额空闲，且 A 等待最久。A 准入需要 8 个 KV 页。下图中的可用页数已扣除运行中请求的必要开销，其他准入条件均满足。
 
 ```mermaid
 flowchart TD
-    Wait["A 等待不足 5 秒<br/>按普通策略允许有限跳过"] --> Protect["A 已等待 5 秒，等待时间最长<br/>本副本选中 A，仍为 WAITING"]
-    Protect --> Reserve["可用 4 页，逻辑预留 4 页<br/>其他新请求不能占用这 4 页"]
-    Reserve --> More["运行中的请求继续推进并归还资源<br/>可用 6 页，逻辑预留 6 页"]
-    More --> Ready["可用 8 页，满足准入条件"]
-    Ready --> Admit["A 优先准入<br/>解除预留，按正常准入记账"]
-    Protect -.->|保护期间确认取消、超时或异常结束| Stop["立即解除保护和预留<br/>A 进入收尾流程"]
-    Admit --> Next["本副本可选择下一个保护对象"]
+    Wait["A 等待不足 5 秒<br/>允许有限跳过"] --> Candidate["达到默认阈值 5 秒<br/>进入保护候选范围"]
+    Candidate --> Protect["保护名额空闲<br/>A 等待最久，获选<br/>仍为 WAITING"]
+    Protect --> Reserve["可用 4 页<br/>为 A 逻辑预留 4 页"]
+    Reserve --> More["又有 2 页归还<br/>为 A 逻辑预留 6 页"]
+    More --> Ready["可用页数达到 8 页<br/>满足准入条件"]
+    Ready --> Admit["A 优先准入<br/>预留转为正常占用"]
+    Protect -.->|取消、超时或异常结束| Stop["解除保护和预留<br/>A 进入收尾流程"]
+    Admit --> Next["本副本可选出<br/>下一个保护对象"]
     Stop --> Next
     style Protect fill:#fff1d6,stroke:#a96818,color:#603b09
     style Reserve fill:#e5efff,stroke:#4172ae,color:#173a65
@@ -1648,7 +1746,7 @@ GPU 2 可供 B 使用的 12 页限制了共同块长。B 本轮先处理 **1536 
 
 | 参数取值 | 进程后端的设计目标 |
 | --- | --- |
-| 省略参数或指定 `--max_batch -1` | 根据副本可用资源自动计算并发上限。具体算法与每轮 Token 上限一起纳入[启动显存规划](#startup-memory-plan)，见 [TP-04L10a](../../project/TODO.md#tp-04l10a) |
+| 省略参数或指定 `--max_batch -1` | 根据副本可用资源自动计算并发上限。与每轮 Token 上限、缓存容量一起[评估并预热](#startup-memory-plan)，见 [TP-04L10a](../../project/TODO.md#tp-04l10a) |
 | 指定正整数 N | 每个副本最多同时运行 N 个请求。实际准入数量还受显存及其他资源预算限制，见 [TP-04L10b](../../project/TODO.md#tp-04l10b) |
 
 C++ 公共调度器按[运行集合](#request-queues)统计已占用的名额。已获准执行但本轮未参与计算的请求仍然计入。`WAITING` 请求即使已获得[等待保护](#request-starvation)，也不计入运行数量。请求进入收尾后腾出并发名额，仍被占用的资源须按[回收规则](#resource-finish-gate)确认可用后才能复用。计数边界见 [TP-04L10c](../../project/TODO.md#tp-04l10c)。
@@ -1725,13 +1823,13 @@ flowchart TD
 
 **取值与计算时机。** 省略参数或指定 `--max_batched_tokens -1` 时，引擎启动时根据资源自动确定每轮 Token 上限。用户指定正整数时，该值作为上限。运行期间，调度器每轮在已确定的上限内重新分配预算，无需每轮重新评估整个模型的显存需求。见[图 34](#fig-round-token-limit)和 [TP-04L11](../../project/TODO.md#tp-04l11)。
 
-每个副本启动时都要按[第 8.8 节](#running-prefill-gap)校验普通 Decode 与最小合法 Prefill 分块所需的预算下限。自动配置先求出实际值，再与显式配置一样按有效值校验。[启动显存规划](#startup-memory-plan)仍需确定自动计算方法和配置冲突的处理方式。
+每个副本启动时都要按[第 8.8 节](#running-prefill-gap)校验普通 Decode 与最小合法 Prefill 分块所需的预算下限。自动配置先求出实际值，再与显式配置一样按有效值校验。显式上限保持不变，无法满足时按[第 8.9 节](#startup-memory-options)报告配置冲突。
 
 | 序号 | 讨论内容 | 结论或待确定的问题 |
 | --- | --- | --- |
 | 1 | 预算约束 | 已确认[默认启用，每个副本独立维护](#round-token-constraints)。未用额度不结转，TP 组内同一次计算只计一次 |
 | 2 | 配置入口 | 已确认[新增独立参数 `--max_batched_tokens`](#round-token-option) |
-| 3 | 默认值与自动计算 | 已确认 `-1` 自动计算、正整数指定上限。具体算法留到[启动显存规划](#startup-memory-plan)讨论，8192 仅为候选示例 |
+| 3 | 默认值与自动计算 | 已确认 `-1` 自动计算、正整数指定上限。自动项按[硬件和使用场景选初值](#startup-batch-defaults)，经[资源校验和预热](#fig-startup-memory-plan)后生效 |
 | 4 | Prefill 与 Decode | 已确认[共用一份预算及六类计数规则](#round-token-counting)。[MTP 按主模型验证位置计数，预测资源独立管理](#mtp-budget) |
 | 5 | 预算不足 | 已确认[长输入默认分块、块间可重新调度、跨轮续算](#round-token-overflow)。采用[方案 A 动态缩小 Prefill 分块](#dynamic-prefill)，本轮无法安排合法分块时延后 |
 
@@ -1739,7 +1837,7 @@ flowchart TD
 
 **图 34　启动时确定上限与运行时逐轮分配**
 
-[第 8.3.2 节](#round-token-limit)区分启动时确定的上限和每轮实际安排的 Token 数量。[普通 Decode](#running-prefill-gap) 和 [MTP](#mtp-startup-budget) 共用图中的启动校验。L 取该副本支持的各类请求所需最小合法 Prefill 块长的最大值。自动计算算法和配置冲突处理方式留待[统一讨论](#startup-memory-plan)。
+[第 8.3.2 节](#round-token-limit)区分启动时确定的上限和每轮实际安排的 Token 数量。[普通 Decode](#running-prefill-gap) 和 [MTP](#mtp-startup-budget) 共用图中的启动校验。L 取该副本支持的各类请求所需最小合法 Prefill 块长的最大值。下图仅展示 Token 预算校验，完整的资源检查和预热流程见[图 55a](#fig-startup-memory-plan)。
 
 ```mermaid
 flowchart TD
@@ -1819,7 +1917,7 @@ Qwen3.5 线程后端已能在一次调度内分块处理长输入，见[公共�
 | 块间调度 | 一个分块完成后，调度器可以继续安排该请求，也可以先安排其他请求的 Decode。具体顺序由调度策略决定 | [TP-04L2](../../project/TODO.md#tp-04l2) |
 | 跨轮续算 | 未被正式抢占的请求保留[已确认的计算进度](#hybrid-cache-progress)和 `PREFILL` 阶段。各 GPU Worker 从与该进度对应的 KV Cache、卷积历史和递归状态继续计算 | [TP-04L2c](../../project/TODO.md#tp-04l2c) |
 
-[最小合法分块的确定方式](#dynamic-prefill)和多卡续算进度的记录方式仍待细化。块间调度允许不同轮次执行不同阶段。[第 8.8 节方案 B](#mixed-batch)也允许一个请求的 Prefill 分块与其他请求的 Decode 同批执行。
+块长按[最小合法分块与尾块规则](#prefill-chunk-limits)确定，多卡续算进度的记录方式仍待细化。块间调度允许不同轮次执行不同阶段。[第 8.8 节方案 B](#mixed-batch)也允许一个请求的 Prefill 分块与其他请求的 Decode 同批执行。
 
 <a id="fig-chunked-prefill-scheduling"></a>
 
@@ -1847,12 +1945,10 @@ flowchart TD
 **按本轮剩余预算动态调整 Prefill 分块（方案 A）。** 全项目共用这一调度规则。模型执行器提供本模型的执行限制，C++ 公共请求调度器确定实际块长。配置的分块大小是单块上限，临时缩小分块不改变配置或副本的每轮 Token 上限。见[图 37](#fig-dynamic-prefill)。
 
 1. **确定候选块长。** 取该请求剩余待计算的 Token 数、单块上限和副本本轮剩余 Token 预算中的最小值。
-2. **安排可执行的分块。** 在候选长度内，结合可用资源、模型限制和[前缀快照边界](#model-cache-timing-rules)选择合法块长。按实际安排的长度扣减预算，分块完成后按实际完成量推进请求进度。见 [TP-04L2d](../../project/TODO.md#tp-04l2d)。
+2. **安排可执行的分块。** 在候选长度内，结合可用资源、模型限制和[前缀快照边界](#model-cache-timing-rules)选择[最大合法块长](#prefill-chunk-limits)。按实际安排的长度扣减预算，分块完成后按实际完成量推进请求进度。见 [TP-04L2d](../../project/TODO.md#tp-04l2d)。
 3. **本轮余量不足时延后。** 若预算已经用完，或剩余额度容不下当前请求的最小合法分块，本轮不为该请求扣减额度或推进进度，下一轮重新评估。普通轮次间等待沿用[原执行阶段](#fig-chunked-prefill)，尚未准入的请求保持 `WAITING`。见 [TP-04L2e](../../project/TODO.md#tp-04l2e)。
 
 当 Token 预算允许执行最小合法分块，但 KV 页不足时，按[第 8.6.1 节](#kv-prefill-shrink)处理。
-
-**待细化**　最小合法分块长度的确定方式和尾块处理规则，见 [TP-04L2f](../../project/TODO.md#tp-04l2f)。两者与[启动时的 Token 预算下限校验](#running-prefill-gap)一并设计。
 
 <a id="fig-dynamic-prefill"></a>
 
@@ -1871,6 +1967,45 @@ flowchart TD
 ```
 
 若本轮额度连最小合法分块也容纳不了，请求按[方案 A](#dynamic-prefill)延后，本轮仍有 8192 个 Token 待计算。图中的 512 仅表示示例中的剩余额度。
+
+<a id="prefill-chunk-limits"></a>
+
+#### 最小合法分块与尾块
+
+**进程后端不设全项目统一的固定最小块长。普通文本在没有额外限制时，最小可执行 1 个 Token。** 模型执行器根据执行后端、缓存和并行方式确定最小长度、对齐边界及尾块限制，由 GPU Worker 在[加载时上报](#ipc-extensions)。C++ 公共请求调度器结合已完成位置和剩余输入选择块长。
+
+- **中间块**执行后仍有输入待处理。调度器在候选长度内选择满足约束的最大块长，避免留下执行器无法处理的尾块。若仅要求结束位置对齐，按已完成位置加上本次块长检查。例如要求每 128 个位置对齐，已完成 96 个位置时，再处理 32 个即可到达边界。见 [TP-04L2f](../../project/TODO.md#tp-04l2f)。
+- **尾块**一次处理完全部剩余输入。允许短于常规中间块的最小长度，仍须满足执行器对尾块的要求和本轮预算。只有 20 个有效 Token 时，按 20 个推进进度。若尾块暂时放不下，仍可尝试合法的中间块。见 [TP-04L2g](../../project/TODO.md#tp-04l2g)。
+- **启动校验**取副本支持的各类请求中最小合法块长的最大值 `L`，用于检查[每轮 Token 预算下限](#running-prefill-gap)。运行时每个请求按自身限制选块，即使块长小于 `L` 也可执行。
+
+<a id="fig-prefill-chunk-selection"></a>
+
+**图 37a　按剩余输入和执行限制选择 Prefill 分块**
+
+下图假设 KV 页及其他资源充足。若 KV 页不足，沿用[缩块与缓存淘汰规则](#kv-prefill-shrink)。
+
+```mermaid
+flowchart TD
+    Budget["剩余输入、单块上限、本轮余量<br/>取三者最小值"] --> Select["C++ 调度器核对当前请求的合法块长"]
+    Limits["模型执行器上报<br/>最小长度、对齐边界和尾块限制"] --> Select
+    Select --> Tail{"能合法处理完全部剩余输入？"}
+    Tail -->|能| Finish["执行尾块<br/>完成本次 Prefill"]
+    Tail -->|不能| Middle{"候选长度内有合法中间块？"}
+    Middle -->|有| Run["执行最大合法中间块<br/>保留进度，后续轮次续算"]
+    Middle -->|本轮余量不足| Wait["本轮暂缓<br/>不扣预算，不推进进度"]
+    style Finish fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Run fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Wait fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+以下示例的单块上限均为 2048，起点已对齐，尾块允许按实际长度执行。表中的 128 仅用于演示一种执行限制。
+
+| 剩余输入（Token） | 本轮余量（Token） | 中间块要求 | 本轮安排 |
+| ---: | ---: | --- | --- |
+| 1024 | 32 | 无额外限制 | 处理 32 个 |
+| 1024 | 32 | 结束位置对齐到 128 的倍数 | 暂缓，本轮余量仍为 32 |
+| 1024 | 300 | 结束位置对齐到 128 的倍数 | 处理 256 个，其他请求还可用 44 个 Token |
+| 20 | 32 | 结束位置对齐到 128 的倍数 | 处理最后 20 个，完成 Prefill |
 
 <a id="kv-page-budget"></a>
 
@@ -1958,7 +2093,7 @@ flowchart TD
 | 预留对象 | 目的和范围 |
 | --- | --- |
 | 运行中的普通 Decode 请求 | 若仍需解码，按下一步追加 1 个 Token 核算。尾页可写时预留 0 页，须跨页时预留 1 页 |
-| 仍需分块 Prefill 的请求 | 按下一次[最小合法分块](#dynamic-prefill)计算缺口，计入可用尾页余量。尾块长度受实际剩余输入限制，具体合法性规则仍待细化 |
+| 仍需分块 Prefill 的请求 | 按下一次[最小合法分块](#prefill-chunk-limits)计算缺口，计入可用尾页余量。只剩合法短尾块时按实际剩余输入核算 |
 | 受等待保护的请求 | 从保障运行中请求后的余量中留出准入额度，防止普通新请求反复抢先使用。准入或结束时按[图 30](#fig-request-starvation)解除预留 |
 
 例如每页容纳 128 个 Token。A 的尾页已写入 127 个，本轮再写 1 个，**本轮新增 0 页，下一步预留 1 页**。下一轮实际跨页时，这 1 页从预留转为占用。新尾页仍可写，再下一步预留 0 页。
@@ -2070,7 +2205,7 @@ flowchart TD
 2. **同时检查各项约束。** 沿用[动态分块](#dynamic-prefill)的候选块长，考虑剩余输入、本轮剩余 Token 预算、单块上限和模型执行限制。扣除该请求无权使用的[预留额度](#kv-growth-reservation)后，逐卡逐池核对 KV 页容量。
 3. **选取最大的合法分块。** 在候选长度以内，选取所有相关页池均能容纳且满足执行限制的最大块长。可淘汰但尚未回收的缓存页不计入本次可用页数。见 [TP-04L19a](../../project/TODO.md#tp-04l19a)。
 4. **按新块长重算两项预算。** 只扣本轮实际安排计算的 Token，按[独占尾页余量和追加量](#kv-page-demand)重算新增页数。恢复位置不变时，[前缀回载所需的目标页](#kv-prefix-budget)仍须完整计入一次。缩小分块不会释放已占用的页。见 [TP-04L19b](../../project/TODO.md#tp-04l19b)。
-5. **区分 KV 页不足与 Token 预算不足。** 当其他条件满足，但可用页连最小合法分块也容纳不了时，才进入[缓存淘汰评估](#kv-demand-eviction)。若本轮 Token 预算本身已不足，沿用[延后规则](#dynamic-prefill)。最小合法块长和尾块规则仍待细化。见 [TP-04L19c](../../project/TODO.md#tp-04l19c)。
+5. **区分 KV 页不足与 Token 预算不足。** 当其他条件满足，但可用页连[当前请求的最小合法分块或短尾块](#prefill-chunk-limits)也容纳不了时，才进入[缓存淘汰评估](#kv-demand-eviction)。若本轮 Token 预算本身已不足，沿用[延后规则](#dynamic-prefill)。见 [TP-04L19c](../../project/TODO.md#tp-04l19c)。
 6. **仅对 Prefill 缩块。** 普通 Decode 按[本步追加量](#kv-page-allocation)判断是否需要新页。若需要且页不足，跳过缩块步骤。见 [TP-04L19d](../../project/TODO.md#tp-04l19d)。
 
 <a id="fig-kv-prefill-shrink"></a>
@@ -2194,12 +2329,20 @@ Worker 1 和 Worker 3 分别处理本卡的缺口。Worker 0 和 Worker 2 无需
 | --- | --- |
 | [正常调度](../../project/TODO.md#tp-04l21f) | 每轮构建计算批次时，根据最新资源和本轮预算复查暂缓请求。等待队列仍按既定顺序和[有限跳过范围](#head-of-line)检查，运行集合中的请求可直接参与本轮选择 |
 | [没有可执行任务](../../project/TODO.md#tp-04l21g) | 副本空闲时等待事件，避免 CPU 反复扫描。若运行集合非空且所有请求均因缺页无法推进，先[检查是否有任务能释放所需资源](#kv-progress) |
-| [资源归还、新请求到达或请求取消](../../project/TODO.md#tp-04l21h) | 触发重新评估，调度器空闲时将其唤醒。按[生命周期规则](#stop-coordination)处理取消，只有[已确认归还的页](#kv-page-capacity)才重新计入空闲容量 |
+| [新请求、取消、计算完成或资源归还](../../project/TODO.md#tp-04l21h) | 通知调度器重新评估。按[生命周期规则](#stop-coordination)处理取消，计算完成时更新执行进度，只有[已确认归还的页](#kv-page-capacity)才重新计入空闲容量 |
+| [请求时限到达](../../project/TODO.md#tp-04l21i1) | 即使没有通信事件也要处理超时，由[生命周期管理模块](#stop-coordination)裁决该请求的结束原因，其他请求继续调度 |
 | [等待保护计时到期](../../project/TODO.md#tp-04l21i) | 即使没有新请求或资源归还，也唤醒空闲调度器，按[第 8.2.5 节](#request-starvation)更新保护候选资格、选择保护对象并核对逻辑预留 |
 
 **重新调度决定何时复查，防饥饿机制决定谁获得等待保护。** 例如[图 30](#fig-request-starvation)中的 A 需要 8 页。计时到期时若只有 4 页，A 即使获选保护也仍在等待。资源归还后再次评估，满足全部准入条件时才能执行。
 
-[服务通信线程](#coordinator-threads)接收新请求和取消事件，GPU Worker 通信线程接收资源归还确认。两者通过消息通知调度与控制线程。具体唤醒方式待讨论。
+<a id="scheduler-wakeup"></a>
+
+**每个副本独立使用 C++ 条件变量（`std::condition_variable`），结合事件通知和定时唤醒。** 只有[线程 2（调度与控制）](#coordinator-threads)在此条件变量上等待。两个通信线程仍可收发消息，GPU Worker 继续执行在途任务，无需新增跨卡同步屏障。
+
+1. **先记录事件，再通知。** 线程 1 转交新请求和取消事件，线程 3 转交计算完成和资源归还确认。两者在同一把互斥锁保护下写入本副本的待处理事件，释放锁后通知线程 2。事件记录只用于线程间交接，推理排队仍由[本副本唯一的等待队列](#entry-queue-boundary)管理。
+2. **等待前再次检查。** 没有可执行任务且允许等待时，线程 2 持同一把锁检查待处理事件和到期事项。若已有事件或计时已到，取出后解锁处理。否则通过条件变量原子地释放锁并进入等待。这样即使通知早于等待，线程 2 仍能看到已记录的事件。组批和下发计划时不持有这把锁。
+3. **只等到最近的期限。** 从请求时限、[等待保护](#request-starvation)触发时间和[资源归还等待上限](#kv-progress)中选取最近的有效截止时间。没有期限时等待事件通知。新事件可提前唤醒线程，处理后重新计算截止时间。无关通知不能推迟原有期限。
+4. **唤醒后复查。** 线程 2 重新持锁检查等待条件。若没有待处理事件且未到期，继续等待。否则处理事件和到期事项，按最新进度、可用资源和预算决定本轮能否执行。等待超时不能代替资源归还确认。
 
 <a id="fig-kv-reschedule"></a>
 
@@ -2209,15 +2352,15 @@ Worker 1 和 Worker 3 分别处理本卡的缺口。Worker 0 和 Worker 2 无需
 
 ```mermaid
 flowchart TD
-    Round["进入正常调度轮次"] --> Check["按最新资源和预算复查<br/>沿用排队顺序与等待保护规则"]
+    Round["线程 2 处理待办事件和到期事项"] --> Check["按最新资源和预算复查<br/>沿用排队顺序与等待保护规则"]
     Check -->|有可执行任务| Plan["构建并提交本轮计算批次"]
     Plan -->|下一轮| Round
-    Check -->|副本空闲| Idle["调度器空闲等待<br/>停止反复扫描"]
-    Check -->|运行集合非空且全部缺页| Blocked["先检查能否恢复执行<br/>见图 45"]
-    Idle -->|资源归还、新请求到达或请求取消| Wake["处理事件，更新调度信息"]
-    Idle -->|等待保护计时到期| Protect["按防饥饿规则检查保护资格和预留"]
-    Wake --> Check
-    Protect --> Check
+    Check -->|副本空闲| Ready{"持锁检查<br/>有事件或已到期？"}
+    Check -->|运行中请求全部缺页| Blocked["按图 45 检查能否恢复执行"]
+    Blocked -->|可限时等待归还| Ready
+    Ready -->|是| Round
+    Ready -->|否| Idle["线程 2 在条件变量上等待<br/>有期限时只等到最近的截止时间"]
+    Idle -->|事件通知、计时到期或虚假唤醒| Ready
     style Check fill:#e5efff,stroke:#4172ae,color:#173a65
     style Idle fill:#fff1d6,stroke:#a96818,color:#603b09
     style Plan fill:#e1f3ef,stroke:#28776a,color:#133e38
@@ -2285,11 +2428,11 @@ flowchart TD
 2. **所有运行中请求均因 KV 页不足而无法推进。** 逐请求检查最小合法 Prefill 分块或下一步 Decode 所需的新增页。仅因本轮 Token 预算耗尽或并发名额已满，不触发抢占。
 3. **常规手段无法恢复执行。** 对 Prefill 请求先尝试[缩小分块](#kv-prefill-shrink)。若[正常归还](#kv-progress)和[安全淘汰缓存](#kv-demand-eviction)仍无法让任何请求继续执行，才进入抢占评估。没有足够的归还来源时，跳过等待，直接检查可淘汰缓存。
 4. **抢占能让至少一个其他运行中请求继续执行。** 按受限卡和页池核算预计可归还的物理页，逐一核对保留在运行集合中的请求。至少一个请求所需的所有页池都能补足缺口，抢占才有效。预计归还量须排除仍被其他请求引用的共享页。见 [TP-04X2](../../project/TODO.md#tp-04x2)。
-5. **被抢占的请求能够安全暂停并在以后恢复。** 能够停止提交新计算，保留恢复所需的信息，并在相关访问结束后安全回收资源。具体采用重算还是换出换入，留到[抢占后重新执行策略](#preemption-resume)讨论。见 [TP-04X2a](../../project/TODO.md#tp-04x2a)。
+5. **被抢占的请求能够安全暂停并在以后恢复。** 能够停止提交新计算，保留[重算所需的请求历史和采样进度](#preemption-resume)，并在相关访问结束后安全回收资源。即使原前缀已被淘汰，也能从头重建推理状态。见 [TP-04X2a](../../project/TODO.md#tp-04x2a)。
 
 不设置固定的显存使用率阈值。新请求到达、排队或暂时无法准入均不触发抢占。即使启用[优先级调度](#request-priority)，高优先级请求到达时默认也只能按准入规则排队。见 [TP-04X2b](../../project/TODO.md#tp-04x2b)。
 
-[进入评估](#kv-progress)时保持请求状态和资源不变。正式抢占后，由[请求生命周期管理模块](#request-preemption)将被抢占的请求从运行集合移回等待队列。各 Worker 独立回收本卡资源，只有[确认归还](#kv-page-capacity)的页才能重新分配。若没有安全且有效的抢占方案，检查副本容量及资源、Worker 或通信异常。
+[进入评估](#kv-progress)时保持请求状态和资源不变。正式抢占后，[请求生命周期管理模块](#request-preemption)将主状态从 `RUNNING` 改为 `WAITING`，调度器将请求移出运行集合，按[原序号和当前调度策略](#preemption-requeue)排回原副本的等待队列。各 Worker 独立回收本卡资源，只有[确认归还](#kv-page-capacity)的页才能重新分配。若没有安全且有效的抢占方案，检查副本容量及资源、Worker 或通信异常。
 
 <a id="fig-kv-preemption-trigger"></a>
 
@@ -2463,7 +2606,7 @@ flowchart TD
 ```
 
 1. **分开记录三种容量。** [立即可用容量和回收后可用容量](#kv-page-capacity)随请求和缓存占用变化。最大可用容量独立记录，不能直接用于本轮分配。见[图 50](#fig-kv-maximum-pages)和 [TP-04L23](../../project/TODO.md#tp-04l23)。
-2. **固定不可用页只扣一次。** 若初始化时已排除固定保留页，直接使用扣除后的页数。CPU 或磁盘上的缓存不增加 GPU 页池上限。实际划给 KV 页池的显存大小留到[启动显存规划](#startup-memory-plan)讨论。见 [TP-04L23a](../../project/TODO.md#tp-04l23a)。
+2. **固定不可用页只扣一次。** 若初始化时已排除固定保留页，直接使用扣除后的页数。CPU 或磁盘上的缓存不增加 GPU 页池上限。各卡按[启动时的缓存容量保障标准](#startup-cache-capacity)确定实际划给 KV 页池的容量。见 [TP-04L23a](../../project/TODO.md#tp-04l23a)。
 3. **临时占用和逻辑预留不降低上限。** 运行中请求占用、可淘汰的前缀缓存、回收中的页，以及[增长和等待保护预留](#kv-growth-reservation)均不从上限中扣除。回收中的页须确认归还后才能复用。[状态未知](#resource-state-unknown)或故障涉及的页先隔离，不能据此认定请求永久超出容量。见 [TP-04L23b](../../project/TODO.md#tp-04l23b)。
 4. **各卡独立上报。** 各 GPU Worker 在本卡模型加载和 KV 页池初始化后，按层分别计算 K、V 页池上限，上报给所在副本的 C++ 推理协调进程。见[图 51](#fig-kv-capacity-report)和 [TP-04L23c](../../project/TODO.md#tp-04l23c)。
 5. **公共调度器逐池比较。** C++ 公共请求调度器保存各卡上报的容量，逐卡、逐层、逐池检查。不同页池之间不能抵扣。检查容量时直接使用已保存的有效上限，遵循[最小必要同步原则](#minimal-sync)，无需逐请求查询全部 Worker 或增加全局同步屏障。见 [TP-04L23d](../../project/TODO.md#tp-04l23d)。
@@ -2553,9 +2696,29 @@ flowchart TD
 
 <a id="kv-rejection-next"></a>
 
-#### 8.7.4 请求拒绝后的错误反馈（待讨论）
+#### 8.7.4 请求拒绝后的错误反馈
 
-按[接口细节集中确认](#decision-history)的方式整理，见 [TP-04L25](../../project/TODO.md#tp-04l25)。建议复用现有错误通道，说明超限原因、请求需求与容量上限，并提示如何调整输入。具体反馈内容尚未确认。暂时缺页仍按[缺页策略](#kv-page-shortage)处理。
+**只有确认某个必需页池的最低驻留需求超过该池上限时，才返回 HTTP 400 和统一错误码 `kv_cache_capacity_exceeded`。** [首次入队前检查和排队期间复查](#fig-kv-rejection-timing)使用同一错误格式。C++ 公共请求调度器提供拒绝原因、实际输入长度和本次检查的容量数据，Python 服务通过现有错误通道返回 JSON。见 [TP-04L25](../../project/TODO.md#tp-04l25)。
+
+以[图 49](#fig-kv-minimum-pages)的完整历史常驻场景为例。每页容纳 128 个 Token，实际输入 8192 个 Token，完成 Prefill 至少需要同时驻留 64 页。若限制该请求的页池最多可供单个请求使用 48 页，其他限制均更宽松，则输入上限为 48 × 128 = 6144 个 Token。
+
+```json
+{
+  "error": {
+    "code": "kv_cache_capacity_exceeded",
+    "message": "输入长度超过当前推理副本的 KV Cache 容量上限，请将输入缩短至 6144 个 Token 以内。",
+    "input_tokens": 8192,
+    "required_pages": 64,
+    "max_available_pages": 48,
+    "max_supported_input_tokens": 6144,
+    "retryable": false
+  }
+}
+```
+
+- `input_tokens` 取套用模板并分词后的实际输入长度。`required_pages` 和 `max_available_pages` 分别取同一限制页池的[最低驻留需求](#kv-minimum-pages)和[单请求容量上限](#kv-maximum-pages)。各卡、各池的页数不能相加，当前空闲页数也不能替代上限。
+- `max_supported_input_tokens` 按当前执行路径及各必需页池的限制确定。模型上下文长度仍单独校验。`retryable` 为 `false` 表示输入和部署配置不变时无需自动重试，客户端可缩短输入后重新提交。
+- 最低需求等于上限时通过容量检查。若同一请求需要 64 页，页池上限为 100 页，即使当前仅空闲 20 页，也应按[缺页策略](#kv-page-shortage)分块执行或等待。暂时缺页、容量尚未确认或 Worker 故障均不得误报为此错误。
 
 模型特有资源预算、多卡准入和分配失败后的额度恢复遵循[已确认的资源准入原则](#admission-proposal)。
 
@@ -2673,20 +2836,108 @@ flowchart TD
 
 <a id="startup-memory-plan"></a>
 
-### 8.9 启动显存规划与资源参数自动计算（待讨论）
+### 8.9 启动显存规划与资源参数自动计算
 
-**将[最大并发请求数](#max-batch)和[每轮 Token 上限](#round-token-limit)的自动计算算法合并讨论。** 两者与 KV Cache 容量、模型工作区共享显存预算。以下问题由 [TP-04AE](../../project/TODO.md#tp-04ae) 跟踪，沿用[各卡独立执行与最小必要同步原则](#minimal-sync)。
+**进程后端默认启用启动显存规划。** 各模型共用 C++ 规划流程。启动时，公共框架为每个推理副本联合确定并发上限、每轮 Token 上限和缓存容量。预热通过后，调度器按[本轮实际需求与资源余量](#admission-proposal)动态组批。见 [TP-04AE](../../project/TODO.md#tp-04ae)。
 
-1. 各 GPU Worker 如何评估本卡可用显存？
-2. 如何估算模型常驻资源和工作区的显存需求？
-3. 如何为 KV Cache 和模型特有状态分配显存？
-4. 如何据此计算每个副本的最大并发请求数？
-5. 如何确定支持范围内的[最小合法分块长度及尾块规则](#dynamic-prefill)，结合并发上限、执行模式和工作区需求计算每轮 Token 上限，并校验[已确认的预算下限](#running-prefill-gap)？
-6. 同一 TP 组内各卡支持的规模不同时，如何协调评估结果？
-7. 用户显式指定的上限与可用资源冲突时如何处理？
-8. 如何通过预热验证并发上限、Token 上限和缓存容量可以同时满足？
+<a id="startup-memory-utilization"></a>
 
-[是否建立全项目统一的显存管理器](#unified-gpu-memory-manager)仍是独立议题。
+**每卡显存预算与安全预留。** 首版进程后端采用可手动调整的启动参数 `--gpu-memory-utilization`，默认值为 `0.90`。每个 GPU Worker 独立按本卡总显存计算引擎预算。权重、工作区、CUDA Graph 固定缓冲区、模型状态池和 KV 页池都计入同一预算。见 [TP-04AE6](../../project/TODO.md#tp-04ae6)。
+
+```text
+每卡引擎预算上限 = 本卡总显存 × 显存使用比例
+预算外安全余量   = 本卡总显存 − 每卡引擎预算上限
+```
+
+以 24 GiB 显卡为例，默认预算上限为 21.6 GiB，预算外留出 2.4 GiB。若权重和其他常驻资源已占用 14 GiB，引擎预算还剩 7.6 GiB。安全余量已在计算上限时留出，后续不再扣减。该余量不会被引擎锁定，其他进程仍可能占用显存，因此还要核对本卡实际空闲量。
+
+**当前实现。** 现有 Python 入口定义了 [`--gpu_mem_ratio`，默认值为 0.9，见 util.py:552](../../tools/weaveinfer/util.py#L552)。进程 TP 的[参数校验 process_tp.py:85](../../tools/weaveinfer/process_tp.py#L85-L112)仅接受该项的默认值。新参数和逐卡预算校验仍待接入进程后端。
+
+<a id="startup-batch-defaults"></a>
+
+**并发数与每轮 Token 预算的初始档位。** 首版进程后端对齐 vLLM V1 的在线服务和离线推理初始值。C++ 公共框架按 GPU 型号、单卡总显存和使用场景选档。仅为省略或设为 `-1` 的参数取表中初值，用户[显式指定的上限](#startup-memory-options)保持不变。
+
+| 单卡总显存及设备条件 | 典型设备 | 并发上限初值（在线与离线） | 在线每轮 Token 初值 | 离线每轮 Token 初值 |
+| --- | --- | ---: | ---: | ---: |
+| ≥ 160 GiB | B200、B300 | 1024 | 16384 | 16384 |
+| ≥ 70 GiB 且 < 160 GiB，排除 A100 和 GB10 | H100 80GB、H200 | 1024 | 8192 | 16384 |
+| 其余设备 | 普通 24 GiB GPU、A100 80GB、GB10 | 256 | 2048 | 8192 |
+
+选档使用扣除安全余量前的单卡总显存，TP 组内各卡的显存不相加。例如，4 张 24 GiB 卡组成的在线副本从 256 个请求、每轮 2048 个 Token 开始评估。硬件分档与入口取值依据见 vLLM V1 [arg_utils.py:3151](https://github.com/vllm-project/vllm/blob/424e88f0f5a071e36713381c4f0addf935f0bdf5/vllm/engine/arg_utils.py#L3151-L3199)，验收范围见 [TP-04AE8](../../project/TODO.md#tp-04ae8)。
+
+**最终上限允许落在档位之间。** 例如，该副本按实际资源只能支持 100 个并发请求时，若每轮 2048 个 Token 仍可行，组合通过预热后即可采用 100 和 2048。运行时按本轮资源余量准入。单个请求的 [Prefill 分块上限](#round-token-option)仍独立配置。后续依据 WeaveInfer 自身的[性能实测](../../project/TODO.md#tp-04ae10)调整初始档位。
+
+<a id="startup-cache-capacity"></a>
+
+**启动时的缓存容量保障标准。** 每个推理副本的缓存至少要能容纳一个达到最大服务上下文长度的请求。该长度是本次部署承诺支持的输入和已生成 Token 的总长度上限，可以小于模型理论上限。模型执行器上报各池的布局约束和资源需求，C++ 公共框架按以下规则评估每组候选参数。
+
+| 核算对象 | 启动时的处理 | 验收范围 |
+| --- | --- | --- |
+| KV 页池下限 | 各卡按实际执行路径，逐池计算一个请求达到最大服务上下文长度时所需的峰值驻留页数。用扣除固定不可用页后的[可用上限](#kv-maximum-pages)比较。无需按并发数倍增，也不提前为某个请求锁定页面 | [TP-04AE5a](../../project/TODO.md#tp-04ae5a) |
+| 模型状态池 | 按候选并发上限和执行器上报的单请求需求核算各池，再计入必要的临时状态。以 Qwen3.5 为例，分别核算卷积历史和递归状态，计入实际执行路径需要的验证或回滚空间 | [TP-04AE5b](../../project/TODO.md#tp-04ae5b) |
+| KV 页池实际容量 | 在本卡预算和实际空闲显存允许的范围内，扣除权重、工作区、Graph 缓冲区和模型状态等占用后，将剩余可用空间按整页分配给 KV 页池。首版不再把可用 KV 容量乘以 80% | [TP-04AE5c](../../project/TODO.md#tp-04ae5c) |
+
+启动时核对副本能支持的最长上下文。运行时按[请求实际输入的最低驻留需求](#kv-minimum-pages)检查能否完成 Prefill 并得到首个输出，后续 Decode 按需追加。多个请求能否同时运行取决于[本轮准入条件](#admission-proposal)，无需为所有并发请求同时留足最大长度的 KV 页。
+
+<a id="startup-parameter-selection"></a>
+
+**每个副本采用首个满足全部约束且通过预热的参数组合。** C++ 推理协调器从[初始档位](#startup-batch-defaults)和用户指定的上限开始评估。初始组合通过就原样采用。容量不足时，按下文的顺序只调整自动项。一旦当前组合通过，立即结束选择，不再为比较性能而枚举、预热或评分其他组合。见 [TP-04AE5](../../project/TODO.md#tp-04ae5)。
+
+<a id="fig-startup-memory-plan"></a>
+
+**图 55a　从各卡显存评估到副本预热**
+
+```mermaid
+flowchart TD
+    Device["GPU 型号与总显存<br/>在线或离线"] --> Initial["自动项按档取初值<br/>保留显式上限"]
+    Initial --> Estimate["逐卡核算工作区<br/>图缓冲区和状态池"]
+    Budget["每卡预算默认 90%<br/>核对实际空闲显存"] --> Estimate
+    Estimate --> KV["余量分配给 KV<br/>逐池核对容量下限"]
+    KV --> Select{"各卡均满足<br/>缓存和计算约束？"}
+    Select -->|否| Retry{"能否只调整<br/>自动项再试？"}
+    Select -->|是| Warm["各卡预热当前组合<br/>测量显存峰值"]
+    Warm -->|通过| Ready["采用当前组合<br/>停止尝试其他组合"]
+    Warm -->|确认容量不足| Retry
+    Retry -->|能| Adjust["先调低每轮预算<br/>必要时降低并发"]
+    Adjust --> Estimate
+    Retry -->|不能| Fail["启动失败<br/>报告原因和建议"]
+    Warm -->|其他故障| Fail
+    style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Fail fill:#fff1d6,stroke:#a96818,color:#603b09
+```
+
+**如何评估同一组参数**
+
+1. **各卡独立核算。** GPU Worker 通过[本卡显存管理器](#unified-gpu-memory-manager)核对引擎已用预算和实际空闲显存。新增分配必须同时满足剩余预算和实际空闲量。模型执行器提供本卡工作区、CUDA Graph 固定缓冲区和模型特有状态的需求，公共框架复用同一套规划流程。
+2. **联合评估候选组合。** 同时检查[缓存容量下限](#startup-cache-capacity)和[启动预算下限](#running-prefill-gap) `max_batched_tokens >= max_batch - 1 + L`，其中 `L` 取副本支持的各类请求所需[最小合法分块长度](#prefill-chunk-limits)的最大值。显存不足时，优先调低自动计算的每轮 Token 上限，缩小计算工作区。若仍不足，或降低每轮计算量无法缓解状态池等资源短缺，再调低自动计算的并发上限。跳过显式指定的项，每次调整后重新核算两项下限。见 [TP-04AE9](../../project/TODO.md#tp-04ae9)。
+3. **按副本核对。** C++ 推理协调器核对同一 TP 组内所有参与卡能否支持当前组合。逐卡、逐池校验[缓存容量](#kv-maximum-pages)，保留各卡实际容量。各副本独立规划，正常推理无需为此逐轮查询全组，沿用[最小必要同步原则](#minimal-sync)。
+4. **实际预热。** 按选定的执行模式实测模型和计算资源的显存占用峰值，检查峰值时能否在预算内保留计划中的缓存容量。已计入峰值的资源只算一次。只有确认容量不足且还有更小的自动配置可选时，才调整自动项，重新评估并预热。其他故障按原始原因报告。预热通过后才启用该组合，运行时仍逐轮检查可用资源。
+
+以同一张 24 GiB 显卡运行**离线推理**为例。假设用户指定并发上限为 32，每轮 Token 上限自动计算，实际空闲显存充足。下表用 7.6 GiB 的剩余预算对比初值和调低计算量后的候选值，显存用量均为示例。
+
+| 最大并发数 | 每轮 Token 上限 | 工作区及 Graph 缓冲区 | 模型状态池 | 剩余可供 KV 页池使用 |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 8192 | 3 GiB | 2 GiB | 2.6 GiB |
+| 32 | 4096 | 2 GiB | 2 GiB | 3.6 GiB |
+
+假设最大服务上下文长度为 32768 个 Token，全注意力层保留完整历史，每页容纳 128 个 Token。每个必需页池至少要有 `32768 ÷ 128 = 256` 个可用页。若本卡所有全注意力层的 K、V 页池各增加一页合计占 12 MiB，且无固定不可用页，则本卡 KV 下限为 `256 × 12 MiB = 3 GiB`。分块 Prefill 降低了单轮工作区需求，完整历史的驻留页数保持不变。
+
+第一组仅剩 2.6 GiB，容量不足。第二组剩余 3.6 GiB，若各项检查和预热均通过，副本就采用并发 32、每轮 4096 个 Token。即使每轮 2048 个 Token 也能满足约束，启动时也无需再试。超过 3 GiB 的可用整页仍可供其他请求使用。
+
+<a id="startup-memory-options"></a>
+
+**并发上限和每轮 Token 上限的自动计算与显式配置**
+
+| 用户配置 | 启动时的处理 |
+| --- | --- |
+| 两项均省略或为 `-1` | 联合计算并发上限和每轮 Token 上限 |
+| 仅指定 `--max_batch` 为正整数 | 保持并发上限，计算每轮 Token 上限 |
+| 仅指定 `--max_batched_tokens` 为正整数 | 保持每轮 Token 上限，计算并发上限 |
+| 两项均指定正整数 | 保持两个上限，核对资源容量与预算下限并预热 |
+
+显式配置无法满足时，启动报错，指出冲突参数、资源限制和建议调整值，禁止静默下调。例如并发上限为 8、`L = 2` 时，若用户同时指定每轮上限为 8，应提示该配置至少需要 9 个 Token。实际可用上限还受显存限制。
+
+**后续独立优化。** 首版预热用于验证资源预算。后续可分别评估[按实测峰值调整安全余量](../../project/TODO.md#tp-04ae7)和[根据吞吐量、首 Token 延迟及逐 Token 延迟自动选择参数组合](../../project/TODO.md#tp-04ae11)。
 
 [返回目录](#contents) · [下一章：协调进程内部的线程设计](#coordinator-threading)
 
@@ -2710,7 +2961,7 @@ flowchart TD
 | 2. [调度与控制线程](../../project/TODO.md#tp-04l27b) | 请求生命周期管理模块、调度器和协调器控制逻辑共用此线程。维护等待队列与运行集合，核算资源预算，组织批次，汇总反馈并处理异常 | 接收线程 1 和 3 的事件，向线程 3 提交执行计划和收尾指令，向线程 1 提交响应 |
 | 3. [GPU Worker 通信线程](../../project/TODO.md#tp-04l27c) | [独占本副本所有 Worker 控制连接](#worker-connection-ownership)，通过非阻塞 I/O 收发心跳、状态查询和计算指令，接收资源分配与归还确认，监测 Worker 异常 | 将各卡反馈交给线程 2。单卡应答较慢时，继续处理其他连接上已到达的消息 |
 
-**线程间通过消息传递交互。** 只有线程 2 中的[请求生命周期管理模块](#request-state-authority)可以修改公共请求状态。调度器和协调器控制逻辑即使与它共用线程，也须通过该模块处理状态变更。两个通信线程只传递事件和结果。各卡仍独立管理本卡资源，跨卡依赖遵循[最小必要同步原则](#minimal-sync)。
+**线程间通过消息传递交互。** 只有线程 2 中的[请求生命周期管理模块](#request-state-authority)可以修改公共请求状态。调度器和协调器控制逻辑即使与它共用线程，也须通过该模块处理状态变更。两个通信线程只传递事件和结果，按[条件变量唤醒机制](#scheduler-wakeup)通知线程 2。各卡仍独立管理本卡资源，跨卡依赖遵循[最小必要同步原则](#minimal-sync)。
 
 例如[图 57](#fig-thread-events)，GPU 正在为 A 解码时，线程 1 可以接收新请求 B 和取消 C 的指令。线程 2 对 B 做入队检查，并按[中止协调规则](#stop-coordination)处理 C。收到取消事件、设备停止访问和资源归还仍须分别确认。B 何时参与计算由[准入条件](#admission-proposal)决定。
 
@@ -3398,7 +3649,7 @@ flowchart TD
 4. **大规模数据优先传引用。** 可通过共享内存、数据引用或[位置映射](#fig-decode-mapping)访问已有数据时，避免逐轮重复序列化。例如，下一轮 Decode 可引用 GPU 已持有的采样结果。见 [TP-04Q15](../../project/TODO.md#tp-04q15)。
 5. **保留第一条链路改用二进制编码的能力。** 后续可根据性能测试评估是否替换 JSON，保持请求和结果的业务语义不变。
 
-现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，取消接口兼容细节见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
+现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
 
 <a id="fig-ipc-encoding"></a>
 
@@ -3947,7 +4198,7 @@ B 继续生成与 A 的资源回收可以并行。若 A 在第 10 轮正常生�
 
 先确定谁持有资源，再决定何时允许复用。请求结束时归还独占资源的使用权、解除共享引用。缓存管理器可以继续持有可复用的前缀，模型实例也可以保留权重和工作区。物理资源由各 Worker 在本卡确认安全后回收。
 
-[所有权](#resource-ownership) · [归还确认](#release-idempotency) · [分配](#model-resource-allocation) · [回收](#model-resource-release) · [前缀缓存](#model-state-caching) · [工作区](#model-workspace) · [固定缓冲区](#graph-buffers)
+[所有权](#resource-ownership) · [归还确认](#release-idempotency) · [分配](#model-resource-allocation) · [公共显存管理器](#unified-gpu-memory-manager) · [回收](#model-resource-release) · [前缀缓存](#model-state-caching) · [工作区](#model-workspace) · [固定缓冲区](#graph-buffers)
 
 <a id="resource-ownership"></a>
 
@@ -4045,7 +4296,7 @@ sequenceDiagram
 
 ### 13.3 模型特有资源的分配与失败回滚
 
-Qwen3.5 进程化优先复用现有显存管理机制，暂不引入统一显存池。职责划分见[图 81](#fig-model-resource-allocation)，分配和失败回滚分别由 [TP-04S18](../../project/TODO.md#tp-04s18) 和 [TP-04S19](../../project/TODO.md#tp-04s19) 跟踪。
+Qwen3.5 进程后端保留各专用资源池，按需接入[本卡公共显存管理器](#unified-gpu-memory-manager)。职责划分见[图 81](#fig-model-resource-allocation)，分配和失败回滚分别由 [TP-04S18](../../project/TODO.md#tp-04s18) 和 [TP-04S19](../../project/TODO.md#tp-04s19) 跟踪。
 
 1. **模型执行器负责模型特有资源的分配。** 各 GPU Worker 内的执行器根据本卡模型分片和请求需要，确定资源类型、大小及布局。
 2. **公共资源由对应的公共管理器分配。** 例如，公共缓存管理器分配 KV 页，执行器按[资源所有权约定](#resource-ownership)取得使用权。
@@ -4096,9 +4347,38 @@ flowchart TD
 
 <a id="unified-gpu-memory-manager"></a>
 
-#### 是否建立全项目统一的显存管理器（后续独立讨论）
+#### 13.3.1 公共显存管理器与专用资源池
 
-此问题单独跟踪，见 [TP-04AD](../../project/TODO.md#tp-04ad)。后续评估各 GPU Worker 是否需要共用一套本卡显存管理机制，结合显存预算、碎片和复用情况讨论适用范围，以及如何与现有 KV 页池和模型专用池配合。当前不预设采用方案，Qwen3.5 进程化无需等待这项决定。
+**全项目共用一套 C++ 显存管理模块，每个 GPU Worker 独立持有本卡实例。** 管理器提供显存申请、释放、用量统计和预算管理接口。各卡独立处理本卡分配，无需等待其他卡。首版保留现有直接分配路径，暂不强制所有分配经过同一分配器，也不建立覆盖全部资源的统一物理显存池。见 [TP-04AD](../../project/TODO.md#tp-04ad)。
+
+<a id="fig-worker-memory-manager"></a>
+
+**图 81a　本卡显存管理器与资源所有者的分工**
+
+```mermaid
+flowchart TD
+    Worker["GPU Worker"] --> Cache["公共缓存管理器"]
+    Worker --> Model["Qwen3.5 执行器"]
+    Cache --> Pages["KV Cache 页池"]
+    Cache --> Index["前缀索引<br/>只读快照引用"]
+    Model --> States["卷积历史池<br/>递归状态池"]
+    Model --> Buffers["权重与工作区<br/>CUDA Graph<br/>固定缓冲区"]
+    Pages -.-> Manager["公共显存管理器<br/>申请与释放<br/>统计与预算"]
+    States -.-> Manager
+    Buffers -.-> Manager
+    Manager --> Memory["本卡 GPU 显存"]
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Model fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Manager fill:#e5efff,stroke:#4172ae,color:#173a65
+```
+
+虚线表示各类资源可按需使用公共显存接口。**资源所有者仍决定何时可以复用或释放存储。** 公共缓存管理器分配 KV 页，管理前缀索引、只读快照引用和淘汰。模型执行器负责本卡模型特有资源的布局与生命周期，包括更新请求的可写卷积历史和递归状态，以及[生成、校验和恢复前缀快照](#model-cache-roles)。
+
+例如，请求结束时，执行器将递归状态槽位归还给本卡专用池。若池仍保留这块显存，空闲槽位会增加，本卡已分配的物理显存量保持不变。只有池实际释放底层存储后，才相应扣减显存用量。这些统计用于[启动时联合评估并发上限、每轮 Token 预算与缓存容量](#startup-memory-plan)。
+
+<a id="hybrid-cache-pool"></a>
+
+**混合注意力统一缓存池留作后续独立优化。** 参考 SGLang 的思路，评估能否让全注意力 KV 页和线性注意力状态按负载动态共享缓存容量。评估范围限于这两类缓存，首版继续使用独立的 KV 页池、卷积历史池和递归状态池。见 [TP-04AD4](../../project/TODO.md#tp-04ad4)。
 
 <a id="model-resource-release"></a>
 
@@ -6210,6 +6490,22 @@ flowchart TD
 | 2026-12-24 | 明确资源归还、模型状态保存与最小必要同步原则。默认连续批处理，采用 FCFS、每轮 Token 预算和分块预填充 |
 | 2026-12-25 | 按整体架构、公共框架、模型接入、高级功能与切换四部分组织讨论。明确按需分配、增长预留、混排与协调进程的线程分工 |
 | 2026-12-26 | 确定 GPU 采样、提前提交、通信与模型接口，明确版本和稠密、MoE 实现隔离。确认权重切分、混合状态、CUDA Graph、MTP、异常恢复与后端切换方案。原 12 项架构讨论完成 |
+| 2026-12-27 | 确认[公共显存管理器](#unified-gpu-memory-manager)按卡独立实例化，保留专用池和直接分配路径。[混合注意力统一缓存池](#hybrid-cache-pool)单独评估 |
+| 2026-12-27 | 确认[抢占后默认重算](#preemption-resume)，优先复用有效前缀，保持输出连续。重新入队时[保留首次入队序号](#preemption-requeue)。整请求 Swap 留作后续扩展 |
+| 2026-12-27 | 确认[请求优先级字段、授权与 HTTP 响应](#priority-validation)。Python 服务校验权限及参数，C++ 调度器使用校验通过的优先级 |
+| 2026-12-27 | 确认[KV 容量超限的错误反馈](#kv-rejection-next)。返回 HTTP 400、最低需求、容量上限及缩短输入的建议 |
+| 2026-12-27 | 确认[取消接口的兼容与反馈](#cancel-interface-details)。保留 DELETE 入口，唯一定位后异步受理，重复取消按同一提交幂等处理 |
+| 2026-12-27 | 确认[入口限流与推理排队的分工](#entry-queue-boundary)。Python 服务校验、限流并转发，每个副本只保留 C++ 调度器的推理等待队列 |
+| 2026-12-27 | 确认[空闲调度器的唤醒机制](#scheduler-wakeup)。各副本独立使用 C++ 条件变量，收到事件通知或到达最近期限时复查 |
+| 2026-12-27 | 确认[入口按未结束请求总数限流](#entry-request-limit)。默认不限，可配置上限，满额返回 HTTP 503。网关处理客户端配额和 QPS 限制 |
+| 2026-12-27 | 确认[最小合法分块与尾块](#prefill-chunk-limits)。普通文本无额外限制时最小为 1 个 Token，执行器上报限制，调度器选取最大合法中间块，允许合法短尾块 |
+| 2026-12-27 | 确认[默认启用启动显存规划](#startup-memory-plan)。各卡独立评估，按副本联合选择并发数、每轮 Token 预算和缓存容量，预热验证后生效 |
+| 2026-12-27 | 确认[每卡显存预算与安全预留](#startup-memory-utilization)。首版默认按本卡总显存的 90% 规划，支持手动调整，启动时核对实际空闲显存和预热峰值 |
+| 2026-12-27 | 确认[并发数和每轮 Token 预算的初始档位](#startup-batch-defaults)对齐 vLLM V1，区分在线与离线。自动项按实际资源调整，允许档位之间的值，预热通过后生效 |
+| 2026-12-27 | 确认[启动时的缓存容量保障标准](#startup-cache-capacity)。逐池保障单请求最大服务上下文，按并发数核算模型状态，剩余可用空间分配给 KV。容量不足时按占用来源调整自动项，优先降低每轮 Token 上限 |
+| 2026-12-27 | 确认[启动参数选择规则](#startup-parameter-selection)。各副本采用首个满足全部约束且通过预热的组合，首版启动时不比较多组参数的性能 |
+| 2026-12-27 | 确认[队首阻塞时的搜索上限](#head-of-line)。每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过，保留跨轮等待保护 |
+| 2026-12-27 | 确认[等待保护](#request-starvation)的首版默认阈值为 5 秒，允许配置。达到阈值时获得保护候选资格 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6257,6 +6553,19 @@ flowchart TD
 - 异常处理与故障恢复　[19.1](#worker-group-recovery) · [19.2](#requests-during-recovery) · [19.3](#coordinator-recovery)
 - 开发、迁移与验收　[20.5](#default-backend) · [20.6](#backend-retirement)
 
+**2026-12-27**
+
+- 公共显存管理器与专用资源池　[13.3.1](#unified-gpu-memory-manager) · [混合注意力统一缓存池的评估范围](#hybrid-cache-pool)
+- 抢占后的恢复策略　[7.5.1](#preemption-resume) · [重算示例](#fig-preemption-recompute) · [Swap 扩展范围](#preemption-swap)
+- 抢占后的排队顺序　[8.2.2](#preemption-requeue) · [按原序号重新入队示例](#fig-preemption-requeue)
+- 请求优先级　[8.2.3 字段、授权与 HTTP 响应](#priority-validation) · [准入顺序示例](#fig-request-priority)
+- KV 容量超限　[8.7.4 请求拒绝后的错误反馈](#kv-rejection-next) · [检查时机](#fig-kv-rejection-timing)
+- 主动取消　[7.9.1 旧客户端兼容与 HTTP 响应](#cancel-interface-details) · [外部 ID 复用示例](#fig-cancel-target)
+- 入口与排队　[8.2.1 入口限流与推理排队的分工](#entry-queue-boundary) · [总数上限与 HTTP 503](#entry-request-limit) · [副本等待队列示例](#fig-request-queues)
+- 调度器空闲等待　[8.6.3 条件变量、事件通知与定时唤醒](#scheduler-wakeup) · [逐轮复查与空闲唤醒](#fig-kv-reschedule)
+- 分块 Prefill　[8.4 最小合法分块与尾块](#prefill-chunk-limits) · [分块选择示例](#fig-prefill-chunk-selection) · [启动预算下限](#running-prefill-gap)
+- 启动显存规划　[8.9 每卡预算与安全预留](#startup-memory-utilization) · [在线与离线初始档位](#startup-batch-defaults) · [缓存容量保障标准](#startup-cache-capacity) · [参数选择规则](#startup-parameter-selection) · [各卡评估与副本预热](#fig-startup-memory-plan) · [自动计算与显式配置](#startup-memory-options)
+
 </details>
 
 **讨论与实施约定。** 架构、模块职责和资源安全问题逐项讨论，已确认的原则直接沿用。每次聚焦一个影响架构或行为的决定，记录结论与后续工作。实现细节按接口集中整理。
@@ -6273,10 +6582,12 @@ flowchart TD
 
 | 范围 | 已确定的行为 | 仍需细化或验证 |
 | --- | --- | --- |
-| [入口与排队](#python-service) | 服务转发请求，调度器决定准入 | 限流衔接、[排队序号与抢占后的入队位置](#default-scheduling-policy)、[空闲唤醒方式](#kv-reschedule) |
-| [错误与取消](#cancel-interface-details) | 取消定位到单次请求，且入队前检查副本上限 | 取消接口兼容与返回、[容量超限的错误反馈](#kv-rejection-next) |
-| [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段 | 最小合法分块、尾块处理、[抢占后重算或恢复的选择](#preemption-resume) |
-| [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证、[统一显存管理器的必要性](#unified-gpu-memory-manager) |
+| [入口与排队](#entry-queue-boundary) | Python 服务[校验优先级与权限](#priority-validation)，按[未结束请求总数](#entry-request-limit)限流并转发。各副本独立排队和准入，抢占后[保留首次入队序号](#preemption-requeue)，空闲时[通过条件变量等待事件或到期](#scheduler-wakeup) | 验证并发限流、名额归还、等待前后事件不遗漏及定时唤醒。入口 Token 总量限流留作扩展 |
+| [队首阻塞与等待保护](#head-of-line) | 每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过。[等待保护](#request-starvation)独立生效，默认阈值为 5 秒，可配置 | 验证[等待保护的触发边界](../../project/TODO.md#tp-04l9a)和搜索边界，并[对比四种搜索上限](../../project/TODO.md#tp-04l8c) |
+| [错误与取消](#cancel-interface-details) | 按单次提交异步取消，兼容旧入口，重复取消幂等处理。[确认 KV 容量超限时返回 HTTP 400](#kv-rejection-next) | 唯一标识的字段与交付方式，验证[外部 ID 复用后的取消响应](#fig-cancel-target) |
+| [分块与抢占](#dynamic-prefill) | 按执行器上报的限制选择[合法中间块和尾块](#prefill-chunk-limits)，保留未抢占请求的执行阶段，正式抢占后[默认重算缺失部分](#preemption-resume) | 验证对齐边界、短尾块与跨轮续算。单独评估[整请求 Swap 的适用条件与开销](#preemption-swap) |
+| [启动显存规划](#startup-memory-plan) | 默认按[每卡总显存的 90%](#startup-memory-utilization)规划。按[在线与离线档位](#startup-batch-defaults)选初值，[保障单请求最大服务上下文](#startup-cache-capacity)，采用[首个满足约束且通过预热的组合](#startup-parameter-selection)，显式上限冲突时报错 | 验证实际预热峰值、调整顺序和停止条件。动态安全余量、默认档位优化及多组参数自动调优单独评估 |
+| [公共显存管理](#unified-gpu-memory-manager) | 每卡独立管理，保留各专用池和直接分配路径 | 单独评估[混合注意力统一缓存池](#hybrid-cache-pool) |
 | [通信与回收](#ipc-retry-candidates) | 按操作语义重试并保证归还幂等 | 超时与重试参数、[回收记录保留期](#request-retention) |
 | [可选扩展](#model-cache-cow) | 完整 KV 页共享引用，线性状态复制快照 | 写时复制、[休眠与唤醒](#model-sleep)、[大规模 TP 的线性注意力布局](#linear-attention-large-tp) |
 | [高级功能](#graph-batch-selection) | 按可用规格回放，条件不满足时安全回退 | 捕获规格、预热代价、[MTP 与图适配](#mtp-tp-graph)的性能验证 |
@@ -6285,7 +6596,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 125 张图。原有 124 张图保留原锚点，新增一张[请求全流程图](#fig-request-journey)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 130 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6301,7 +6612,7 @@ flowchart TD
 </details>
 
 <details>
-<summary>请求生命周期（20 张）</summary>
+<summary>请求生命周期（21 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
@@ -6309,6 +6620,7 @@ flowchart TD
 | [图 7　谁能修改公共请求状态](#fig-state-authority) | 原图 5 |
 | [图 8　五种主状态与七条允许的转换](#fig-transitions) | 原图 6 |
 | [图 9　同一次 `RUNNING` 期间允许的执行阶段转换](#fig-phase-transitions) | 原图 7 |
+| [图 9a　复用的前缀越长，恢复时需要计算的位置越少](#fig-preemption-recompute) | 新增 |
 | [图 10　四轮预填充只发生一次从 `PREFILL` 到 `DECODE` 的转换](#fig-chunked-prefill) | 原图 8 |
 | [图 11　请求生命周期管理模块如何确定唯一的结束原因](#fig-finish-reason) | 原图 9 |
 | [图 12　单个 GPU Worker 正常回收请求资源的两条路径](#fig-resource-transitions) | 原图 10 |
@@ -6329,12 +6641,13 @@ flowchart TD
 </details>
 
 <details>
-<summary>调度与准入（30 张）</summary>
+<summary>调度与准入（33 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
 | [图 26　连续批处理中的请求加入与退出](#fig-continuous-batching) | 原图 39 |
 | [图 27　等待队列、运行集合与本轮计算批次](#fig-request-queues) | 原图 40 |
+| [图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间](#fig-preemption-requeue) | 新增 |
 | [图 28　FCFS 与优先级调度的准入顺序](#fig-request-priority) | 原图 41 |
 | [图 29　队首资源不足时的有限跳过](#fig-head-of-line) | 原图 42 |
 | [图 30　等待保护与逻辑预留](#fig-request-starvation) | 原图 43 |
@@ -6345,6 +6658,7 @@ flowchart TD
 | [图 35　Prefill 与 Decode 的共享预算计数示例](#fig-round-token-counting) | 原图 46 |
 | [图 36　分块之间重新调度与跨轮续算](#fig-chunked-prefill-scheduling) | 原图 48 |
 | [图 37　根据剩余预算动态调整 Prefill 分块](#fig-dynamic-prefill) | 原图 49 |
+| [图 37a　按剩余输入和执行限制选择 Prefill 分块](#fig-prefill-chunk-selection) | 新增 |
 | [图 38　尾页余量与新增 KV 页数](#fig-kv-page-demand) | 原图 50 |
 | [图 39　进程后端按需逐轮分配 KV 页](#fig-kv-page-allocation) | 原图 51 |
 | [图 40　KV 页的立即可用容量与回收后可用容量](#fig-kv-page-capacity) | 原图 52 |
@@ -6363,6 +6677,7 @@ flowchart TD
 | [图 53　方案 B 同批混排与分轮执行对照](#fig-mixed-batch) | 原图 66 |
 | [图 54　Decode 优先分配预算，Prefill 动态使用余量](#fig-mixed-batch-budget) | 原图 67 |
 | [图 55　运行中的 Prefill 请求轮转使用剩余预算](#fig-prefill-rotation) | 原图 68 |
+| [图 55a　从各卡显存评估到副本预热](#fig-startup-memory-plan) | 新增 |
 
 </details>
 
@@ -6398,13 +6713,14 @@ flowchart TD
 </details>
 
 <details>
-<summary>资源与缓存（13 张）</summary>
+<summary>资源与缓存（14 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
 | [图 79　A 归还独占 KV 页并解除共享前缀引用，B 继续使用共享页](#fig-resource-ownership) | 原图 25 |
 | [图 80　Worker 2 重发归还确认，B 的共享引用保持不变](#fig-release-retry) | 原图 26 |
 | [图 81　TP2 中公共缓存管理器和模型执行器分别在本卡分配资源](#fig-model-resource-allocation) | 原图 28 |
+| [图 81a　本卡显存管理器与资源所有者的分工](#fig-worker-memory-manager) | 新增 |
 | [图 82　请求 A 的结束指令与进程内回收通知](#fig-model-release-notification) | 原图 29 |
 | [图 83　执行器立即反馈，Worker 继续处理独立任务并检查回收进度](#fig-model-release-feedback) | 原图 30 |
 | [图 84　请求 A 结束、请求 B 继续读取和快照存储回收](#fig-prefix-cache-ownership) | 原图 31 |

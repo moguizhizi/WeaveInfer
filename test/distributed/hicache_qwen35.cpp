@@ -313,11 +313,13 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 } // namespace
 
 int main(int argc, char **argv) {
+    const bool processReference = argc == 5 && std::string(argv[1]) == "reference" &&
+                                  std::string(argv[4]) == "process_tp1";
     const bool mtpBoundary = argc == 8 && std::string(argv[4]) == "mtp_boundary";
     const bool boundary = mtpBoundary || (argc == 8 && std::string(argv[4]) == "boundary");
     const bool repeated = argc == 5 && std::string(argv[4]) == "mtp_repeat";
     const bool mtp = repeated || mtpBoundary || (argc == 5 && std::string(argv[4]) == "mtp");
-    if (argc != 4 && argc != 6 && !boundary && !mtp) return 2;
+    if (argc != 4 && argc != 6 && !boundary && !mtp && !processReference) return 2;
     try {
         const std::string mode = argv[1], output = argv[3];
         const bool enabled = mode != "reference";
@@ -329,7 +331,11 @@ int main(int argc, char **argv) {
         SetThreads(4);
         SetDeviceMap({{"cuda:0", 1}});
         SetPageLen(128);
-        SetMaxTokens(1152);
+        SetMaxTokens(processReference ? 2048 : 1152);
+        if (processReference) {
+            Check(!GetWeaveInferEnv().cudaGraph && !GetWeaveInferEnv().skipWarmup, "requires Eager warmup");
+            SetCudaEmbedding(true);
+        }
         Check(cudaSetDevice(0) == cudaSuccess, "cannot select GPU");
         auto model = CreateLLMModelFromHF(argv[2], DataType::FLOAT16, -1, true);
         auto *q = dynamic_cast<Qwen3_5Model*>(model.get());
@@ -337,7 +343,7 @@ int main(int argc, char **argv) {
         model->SetDataType(DataType::FLOAT16);
         model->SetKVCacheDataType(DataType::FLOAT16);
         model->maxBatch = 1;
-        model->chunkedPrefillSize = boundary ? std::stoi(argv[6]) : 256;
+        model->chunkedPrefillSize = processReference ? 2048 : boundary ? std::stoi(argv[6]) : 256;
         model->eos_token_id = -1;
         model->eos_token_ids.clear();
         hicache::Config config;
@@ -356,7 +362,22 @@ int main(int argc, char **argv) {
         std::vector<int> a(600), b(897);
         std::iota(a.begin(), a.end(), 1010);
         std::iota(b.begin(), b.end(), 2010);
-        if (boundary) {
+        if (processReference) {
+            // 输入由正式聊天模板生成。三个请求分别执行，绝不复用其他版本的采样证据。
+            for (const auto *name : {"short_a", "long_b", "short_a_again"}) {
+                std::string path = output + "/" + name;
+                std::ifstream source(path + ".ids");
+                Check(bool(source), "reference input unavailable");
+                std::vector<int> ids;
+                int token;
+                while (source >> token) {
+                    Check(token >= 0 && ids.size() < 2033, "invalid reference input");
+                    ids.push_back(token);
+                }
+                Check(source.eof() && !ids.empty(), "bad reference token file");
+                Generate(*q, ids, 16, path + ".json");
+            }
+        } else if (boundary) {
             int stop = std::stoi(argv[5]);
             Check(stop >= 255 && stop <= 800, "invalid stop position");
             if (std::string(argv[7]) == "resume") {

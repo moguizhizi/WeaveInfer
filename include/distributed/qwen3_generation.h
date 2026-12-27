@@ -1,28 +1,18 @@
 #ifndef WEAVEINFER_DISTRIBUTED_QWEN3_GENERATION_H
 #define WEAVEINFER_DISTRIBUTED_QWEN3_GENERATION_H
 
-#include "distributed/process_group.h"
+#include "distributed/process_generation.h"
 #include <functional>
 #include <stdexcept>
 
 namespace weaveinfer {
 namespace distributed {
 
-struct Qwen3GenerationOptions {
-    uint32_t maxNewTokens = 32;
-    double temperature = 0.0;
-    uint32_t topK = 0;
-    double topP = 1.0;
-    uint32_t seed = 0;
-    std::vector<uint32_t> eosTokenIds;
-};
+// 保留已有调用点使用的名称，公共会话无需依赖 Qwen3 的采样实现。
+using Qwen3GenerationOptions = GenerationOptions;
+using Qwen3GenerationResult = GenerationResult;
 
-struct Qwen3GenerationResult {
-    // 包含实际采样出的 EOS；最后一个输出 token 不再送入 Decode。
-    std::vector<uint32_t> tokenIds;
-    std::string finishReason;
-};
-
+/** 原有 Qwen3 调用点及 Worker 保留独立的取消类型和诊断消息。 */
 class Qwen3GenerationCancelled : public std::runtime_error {
 public:
     Qwen3GenerationCancelled() : std::runtime_error("Qwen3 generation cancelled") {}

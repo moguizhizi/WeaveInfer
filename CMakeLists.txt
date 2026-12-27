@@ -760,7 +760,7 @@ if (BUILD_PROCESS_TP)
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
-        src/distributed/qwen3_generation.cpp)
+        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)
@@ -795,16 +795,20 @@ if (BUILD_PROCESS_TP)
             INSTALL_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib")
     endif()
 
+    target_compile_features(weaveinfer_process_tp PUBLIC cxx_std_17)
+    add_executable(weaveinfer_executor_check EXCLUDE_FROM_ALL test/distributed/executor_contract.cpp)
+    target_include_directories(weaveinfer_executor_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_executable(weaveinfer_tp_check tools/src/tp_check.cpp third_party/json11/json11.cpp)
     target_link_libraries(weaveinfer_tp_check PRIVATE weaveinfer_process_tp)
 
     # 独立的 rank-local 权重加载组件；不链接 CUDA，也不启用模型 process 后端。
     add_library(weaveinfer_tp_weights STATIC
-        src/distributed/qwen3_shard_loader.cpp third_party/json11/json11.cpp)
+        src/distributed/qwen3_shard_loader.cpp src/distributed/qwen35_checkpoint.cpp third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_compile_features(weaveinfer_tp_weights PUBLIC cxx_std_17)
+    target_link_libraries(weaveinfer_executor_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
     add_executable(weaveinfer_tp_shard_check tools/src/tp_shard_check.cpp)
     target_link_libraries(weaveinfer_tp_shard_check PRIVATE weaveinfer_tp_weights)
     if(USE_CUDA)
@@ -826,12 +830,18 @@ if (BUILD_PROCESS_TP)
         target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
+            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu
+            src/distributed/qwen35_executor.cpp
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
-        target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)
+        target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)
         target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
+        # 单独生成线程路径对照证据，不加入进程推理发行包。
+        add_executable(weaveinfer_qwen35_reference EXCLUDE_FROM_ALL test/distributed/hicache_qwen35.cpp)
+        target_include_directories(weaveinfer_qwen35_reference PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_reference PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_sm70_expert_gemm_check tools/src/sm70_expert_gemm_check.cu
             src/distributed/sm70_expert_gemm.cu third_party/json11/json11.cpp)
         target_include_directories(weaveinfer_sm70_expert_gemm_check PRIVATE

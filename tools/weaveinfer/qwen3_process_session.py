@@ -13,12 +13,13 @@ import struct
 import threading
 import time
 import warnings
+import uuid
 
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
+from .qwen3_process_chat import BACKEND, QWEN35_BACKEND, model_backend
 
-BACKEND = "qwen3_process_generate_cublas_nccl"
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
 
@@ -45,7 +46,7 @@ class GenerationObserverError(RuntimeError):
 class Qwen3ProcessSession:
     """/** 同步会话独占原生进程组和套接字。串行发单，异常时回收整组，不自动重试。 */"""
 
-    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False, custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1, cache_tokens=-1):
+    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False, custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1, cache_tokens=-1, chunked_prefill_size=-1):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -53,6 +54,14 @@ class Qwen3ProcessSession:
             raise ValueError("devices must be distinct nonnegative indices")
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
+        self.backend = model_backend(self.model)  # 调用与应答都必须命中同一后端。
+        if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
+                prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
+            raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
+        if (type(chunked_prefill_size) is not int or
+                (chunked_prefill_size != -1 and not 1 <= chunked_prefill_size <= 2147483647)):
+            raise ValueError("chunked_prefill_size must be -1 or positive int32")
+        self.chunked_prefill_size = chunked_prefill_size  # 单次 Prefill 的上限，-1 沿用协调器默认值。
         self.environment = dict(environment) if environment is not None else None
         self.output = Path(output).resolve()
         if self.environment is not None:
@@ -222,6 +231,10 @@ class Qwen3ProcessSession:
                 command = [str(self.binary), "--worker", str(self.worker), "--model", str(self.model),
                            "--devices", ",".join(map(str, self.devices)), "--session-fd", str(child.fileno()),
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
+                if self.backend == QWEN35_BACKEND:
+                    command += ["--model-type", "qwen3_5"]
+                    if self.chunked_prefill_size > 0:
+                        command += ["--chunked-prefill-size", str(self.chunked_prefill_size)]
                 if self.page_size > 0:
                     command += ["--page-size", str(self.page_size)]
                 if self.cache_tokens > 0:
@@ -257,7 +270,7 @@ class Qwen3ProcessSession:
             try:
                 self.ready = self._read(time.monotonic() + self.timeout)
                 if (self.ready.get("event") != "ready" or self.ready.get("status") != "PASS" or
-                    self.ready.get("protocol") != 1 or self.ready.get("backend") != BACKEND or
+                    self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
                 workers = self.ready.get("workers", [])
@@ -295,7 +308,7 @@ class Qwen3ProcessSession:
         self.start()
         return self.wait_ready()
 
-    def generate(self, request, *, cancel_event=None, on_token=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
         """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
@@ -310,6 +323,8 @@ class Qwen3ProcessSession:
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
+            if self.backend == QWEN35_BACKEND:
+                message["uuid"] = _uuid or uuid.uuid4().hex
             observer = self.load_observer
             if observer is not None:
                 message['stream_load'] = True
@@ -362,7 +377,9 @@ class Qwen3ProcessSession:
                     result['load_samples'] = loads
                 if self.request_log:
                     path.with_suffix(".response.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
-                if (result.get("event") != "result" or result.get("backend") != BACKEND or
+                if self.backend == QWEN35_BACKEND and result.get("uuid") != message["uuid"]:
+                    raise RuntimeError("executor response UUID mismatch")
+                if (result.get("event") != "result" or result.get("backend") != self.backend or
                     result.get("workers") != self._workers or result.get("reusable") is not True):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":

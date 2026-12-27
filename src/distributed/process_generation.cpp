@@ -1,0 +1,155 @@
+#include "distributed/process_generation.h"
+#include <algorithm>
+#include <cerrno>
+#include <exception>
+#include <sys/random.h>
+
+namespace weaveinfer::distributed {
+namespace {
+/** 还原可信入口生成的 UUID v4。独立命令行直接从系统随机源生成。 */
+RequestId RequestUuid(const std::string &input) {
+    RequestId id{};
+    if (input.empty()) {
+        size_t n = 0;
+        while (n < id.size()) {
+            auto got = getrandom(id.data() + n, id.size() - n, 0);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) throw std::runtime_error("request UUID unavailable");
+            n += size_t(got);
+        }
+        id[6] = (id[6] & 15) | 64;
+        id[8] = (id[8] & 63) | 128;
+        return id;
+    }
+    if (input.size() != 32) throw std::invalid_argument("invalid UUID length");
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+        throw std::invalid_argument("invalid UUID digit");
+    };
+    for (size_t i = 0; i < id.size(); ++i) id[i] = uint8_t(16 * digit(input[i*2]) + digit(input[i*2+1]));
+    if ((id[6] >> 4) != 4 || (id[8] >> 6) != 2) throw std::invalid_argument("expected UUID v4");
+    return id;
+}
+}
+
+ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
+                                     const std::string &type, uint32_t chunkSize)
+    : group(group), chunkSize(chunkSize) {
+    if (!chunkSize) throw std::invalid_argument("prefill chunk size must be positive");
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = directory;
+    load.modelType = type;
+    Run(load);
+    loaded = true;
+}
+
+void ProcessGeneration::Run(const ExecutorCommand &cmd) {
+    uncertain = true;
+    auto result = group.ExecuteModel(cmd);
+    if (loaded && confirmed.vocab != result.vocab) throw std::runtime_error("changed worker vocabulary");
+    confirmed = std::move(result);
+    uncertain = false;
+}
+
+void ProcessGeneration::RequireIdle() const {
+    if (uncertain || (last && last->Status() != RequestLifecycle::State::Finished) ||
+        confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
+        throw std::runtime_error("unconfirmed or active request resources");
+}
+
+void ProcessGeneration::Clear() {
+    RequireIdle();
+    Run({ExecutorOp::ClearCache});
+}
+
+void ProcessGeneration::Unload() {
+    RequireIdle();
+    Run({ExecutorOp::UnloadModel});
+    loaded = false;
+}
+
+GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
+        const std::string &uuid, bool trace,
+        const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+        const std::function<bool()> &cancelled) {
+    RequireIdle();
+    if (!loaded) throw std::logic_error("no loaded model");
+    if (options.temperature != 0 || !(options.topP > 0 && options.topP <= 1))
+        throw std::invalid_argument("TP1 executor requires greedy sampling");
+    if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
+        prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
+        throw std::invalid_argument("invalid request length");
+    auto outside = [&](uint32_t id) { return id >= confirmed.vocab; };
+    if (std::any_of(prompt.begin(), prompt.end(), outside) ||
+        std::any_of(options.eosTokenIds.begin(), options.eosTokenIds.end(), outside))
+        throw std::invalid_argument("token outside vocabulary");
+
+    auto &request = last.emplace(RequestUuid(uuid), 1);
+    request.Enqueue();
+    const auto key = request.Key();
+    auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
+    GenerationResult result;
+    std::exception_ptr error;
+    try {
+        check();
+        request.Admit();
+        ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+        begin.prompt = prompt;
+        begin.capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
+        Run(begin);
+        request.Allocated(key, 0);
+
+        while (request.Status() == RequestLifecycle::State::Running) {
+            check();
+            ExecutorCommand compute{ExecutorOp::ExecuteBatch, key};
+            compute.start = confirmed.computed;
+            const bool prefill = compute.start < prompt.size();
+            compute.phase = prefill ? Phase::Prefill : Phase::Decode;
+            compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
+            if (compute.start + compute.count >= prompt.size()) {
+                compute.step = result.tokenIds.size() + 1;
+                compute.trace = trace;
+            }
+            request.Execute(0, compute.phase);
+            Run(compute);
+            check();
+            if (!compute.step) continue;
+
+            auto token = confirmed.token;
+            result.tokenIds.push_back(token);
+            if (observer) observer(token, confirmed.logits);
+            check();
+            if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end())
+                request.Finish(FinishReason::EOS);
+            else if (result.tokenIds.size() == options.maxNewTokens)
+                request.Finish(FinishReason::LENGTH);
+        }
+    } catch (const GenerationCancelled &) {
+        request.Finish(FinishReason::CANCELLED);
+        error = std::current_exception();
+    } catch (...) {
+        if (uncertain) request.Lost(0);
+        else request.Finish(FinishReason::ERROR);
+        error = std::current_exception();
+    }
+
+    // 结束应答同时证明本卡访问停止和引用解除。断连或回执不明时禁止重发。
+    if (request.ResourceAt(0) == RequestLifecycle::Resource::Draining) {
+        ExecutorCommand end{ExecutorOp::EndRequest, key};
+        end.reason = request.Reason();
+        try {
+            Run(end);
+            request.Quiescent(key, 0);
+            request.Released(key, 0);
+        } catch (...) {
+            request.Lost(0);
+            throw;
+        }
+    }
+    if (error) std::rethrow_exception(error);
+    RequireIdle();
+    result.finishReason = request.Reason() == FinishReason::EOS ? "eos" : "length";
+    return result;
+}
+}

@@ -14,7 +14,7 @@ import sys
 import threading
 import uuid
 
-from .qwen3_process_chat import prepare_request, validate_request
+from .qwen3_process_chat import QWEN35_BACKEND, model_backend, prepare_request, text_config, validate_request
 from . import hicache
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
@@ -84,6 +84,10 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
+    if getattr(args, 'chunked_prefill_size', -1) != -1:
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
+            allowed.add('chunked_prefill_size')
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:
@@ -182,12 +186,20 @@ class ProcessTPModel:
             self.devices = ','.join(map(str, _device_ids))
         self.model_path = Path(getattr(args, 'path', '') or args.model or '').expanduser().resolve()
         if not self.model_path.is_dir() or not (self.model_path / 'config.json').is_file():
-            raise ValueError('process TP requires a local HF Qwen3 model directory; no automatic download')
+            raise ValueError('process TP requires a local HF model directory; no automatic download')
         self.config = json.loads((self.model_path / 'config.json').read_text())
-        expected_types = ('qwen2_moe',) if moe else ('qwen3', 'qwen2_moe')
+        expected_types = ('qwen2_moe',) if moe else ('qwen3', 'qwen2_moe', 'qwen3_5')
         if self.config.get('model_type') not in expected_types or self.config.get('quantization_config'):
             raise ValueError('process backend requires unquantized Qwen2 MoE' if moe else
-                             'process TP requires unquantized dense Qwen3 or Qwen2 MoE')
+                             'process TP requires unquantized dense Qwen3, Qwen3.5 or Qwen2 MoE')
+        if self.config['model_type'] == 'qwen3_5':
+            from .weight_offload import configuration
+            if (_device_ids is not None or _defer_startup or getattr(args, 'dp', 1) > 1 or
+                    getattr(args, 'enable_hierarchical_cache', False) or
+                    getattr(args, 'enable_cpu_weight_offload', False) or configuration(args)):
+                raise ValueError('Qwen3.5 process TP1 does not support DP, hierarchical cache or weight offload')
+            self.backend = QWEN35_BACKEND
+        self._text_config = text_config(self.config)  # 嵌套文本词表与视觉配置分开校验。
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
         worker = native_binary(getattr(args, 'tp_worker', ''), 'weaveinfer_tp_worker')
         os.environ.setdefault('USE_TORCH', '0')
@@ -204,6 +216,8 @@ class ProcessTPModel:
         self._closing = False
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
+        if self.backend == QWEN35_BACKEND:
+            session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
         if moe:
             from contextlib import nullcontext
             from .qwen_moe_process_session import QwenMoeProcessSession
@@ -241,15 +255,19 @@ class ProcessTPModel:
     def timeout(self):
         return self.session.timeout
 
-    def generate(self, request, *, cancel_event=None, on_token=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
         """提交已编码请求；采样和循环留在 C++，on_token 不得重入生成或关闭模型。"""
-        validate_request(request, self.config['vocab_size'])
+        validate_request(request, self._text_config['vocab_size'])
+        if self.backend == QWEN35_BACKEND and request['temperature'] != 0:
+            raise ValueError('Qwen3.5 process TP1 requires temperature=0')
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         with self._lifecycle_lock:
             if self._closing:
                 raise RuntimeError('process TP model is closed')
             self._pending_cancels.append(cancel_event)
         try:
+            if self.backend == QWEN35_BACKEND:
+                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
             return self.session.generate(request, cancel_event=cancel_event, on_token=on_token)
         finally:
             with self._lifecycle_lock:

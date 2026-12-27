@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <signal.h>
 #include <sstream>
@@ -386,12 +387,116 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
 }
 
 /**
+ * 使用正式进程组接口检查通信线程的交接与退出。夹具只控制应答顺序，不访问 GPU。
+ * @param options 仅允许 control-only TP2，禁止在真实模型进程上注入故障。
+ * @param mode 队列、关闭、故障或并发提交场景名。
+ * @param report 记录在途、完成、撤销和重启结果，任何不匹配直接失败。
+ */
+void RunIoCase(ProcessGroupOptions options, const std::string &mode, json11::Json::object &report) {
+    using namespace std::chrono_literals;
+    Require(options.controlOnly && options.devices.size() == 2, "I/O checks require control-only TP2");
+    Require(mode == "io_queue" || mode == "io_stop" || mode == "io_error" || mode == "io_concurrent",
+            "unknown I/O check");
+    options.heartbeatIntervalMs = 60000;
+    options.operationTimeoutMs = 5000;
+    const auto baseline = OpenFdCount();
+    ProcessGroup group;
+    group.Start(options);
+    const auto workers = group.Workers();
+    Require(workers.size() == 2, "missing workers");
+    report["shape"] = "control-only TP2; no GPU";
+    if (mode == "io_concurrent") {
+        // 真实控制 Worker，四个调用方各交替提交同步和异步心跳。
+        std::vector<std::future<void>> producers;
+        for (int i = 0; i < 4; ++i) {
+            producers.push_back(std::async(std::launch::async, [&group] {
+                for (int n = 0; n < 4; ++n) {
+                    auto ping = group.PingAsync();
+                    group.Ping();
+                    ping.get();
+                }
+            }));
+        }
+        for (auto &producer : producers) producer.get();
+        report["completed"] = 32;
+    } else {
+        const char *directory = std::getenv("WEAVEINFER_TEST_EXIT_DIR");
+        Require(directory && *directory, "missing I/O fixture directory");
+        const auto root = std::filesystem::path(directory);
+        auto first = group.PingAsync();
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (!std::filesystem::exists(root / "ping.1.0") || !std::filesystem::exists(root / "ping.1.1")) {
+            Require(std::chrono::steady_clock::now() < deadline, "first ping did not reach both ranks");
+            std::this_thread::sleep_for(5ms);
+        }
+
+        auto second = group.PingAsync();
+        Require(group.State() == ProcessGroupState::Ready && group.LastError().empty() &&
+                group.Workers().at(0).pid == workers.front().pid, "snapshot blocked or changed during ping");
+        Require(first.wait_for(0ms) == std::future_status::timeout &&
+                second.wait_for(0ms) == std::future_status::timeout, "premature completion");
+        report["snapshot_during_ping"] = true;
+        std::future<void> stop;
+        if (mode == "io_stop") {
+            stop = std::async(std::launch::async, [&group] { group.Stop(); });
+            Require(second.wait_for(2s) == std::future_status::ready &&
+                    group.State() == ProcessGroupState::Stopping, "Stop did not cancel pending work");
+            bool refused = false;
+            try { group.PingAsync(); } catch (const std::runtime_error &) { refused = true; }
+            Require(refused, "queued new work after Stop");
+        }
+
+        std::filesystem::create_directory(root / "release");
+        std::string firstError, secondError;
+        try { first.get(); } catch (const std::runtime_error &e) { firstError = e.what(); }
+        try { second.get(); } catch (const std::runtime_error &e) { secondError = e.what(); }
+        if (stop.valid()) stop.get();
+        report["first_error"] = firstError;
+        report["second_error"] = secondError;
+        if (mode == "io_error") {
+            Require(firstError.find("queued worker failure") != std::string::npos &&
+                    group.State() == ProcessGroupState::Failed && group.Workers().empty(),
+                    "lost worker failure or leaked group");
+        } else {
+            Require(firstError.empty(), "first ping failed: " + firstError);
+        }
+        Require(mode == "io_queue" ? secondError.empty() :
+                secondError == "process TP group closed before dispatch", "wrong queued result: " + secondError);
+        for (int rank = 0; rank < 2; ++rank) {
+            Require(std::filesystem::exists(root / ("ping.2." + std::to_string(rank))) == (mode == "io_queue"),
+                    "unexpected second dispatch");
+        }
+        report["completed"] = mode == "io_queue" ? 2 : mode == "io_stop" ? 1 : 0;
+    }
+
+    group.Stop();
+    RequireReaped(workers);
+    Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(), "incomplete stop");
+    Require(mode == "io_error" || group.LastError().empty(), "shutdown failed: " + group.LastError());
+    if (mode == "io_concurrent") {
+        group.Start(options);
+        auto restarted = group.Workers();
+        group.Ping();
+        group.Stop();
+        RequireReaped(restarted);
+        Require(group.LastError().empty(), "restart failure");
+        report["restart"] = true;
+    }
+    Require(OpenFdCount() == baseline, "worker I/O leaked descriptors");
+    report["reaped"] = true;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("io_", 0) == 0) {
+        RunIoCase(options, caseName, report);
+        return;
+    }
     if (caseName.rfind("monitor_", 0) == 0) {
         RunMonitorCase(options, caseName, report);
         return;

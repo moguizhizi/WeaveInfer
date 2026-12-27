@@ -98,7 +98,18 @@ def main():
             return
         elif kind == PING:
             ping_count += 1
-            if mode in ("heartbeat_healthy", "stop_heartbeat"):
+            if mode in ("io_queue", "io_stop", "io_error"):
+                if sequence != ping_count + 1:
+                    raise ValueError("out-of-order control command")
+                (root / f"ping.{ping_count}.{rank}").touch()
+                if ping_count == 1 and rank == 0:
+                    # 仅阻塞第一张卡，让第二张卡的响应先就绪。测试方完成排队检查后放行。
+                    wait_for((root / "release").exists)
+                    if mode == "io_error":
+                        connection.sendall(frame(ERROR, session, sequence, b"queued worker failure"))
+                        continue
+                connection.sendall(frame(PONG, session, sequence))
+            elif mode in ("heartbeat_healthy", "stop_heartbeat"):
                 (root / f"heartbeat.{ping_count}.{rank}").touch()
                 if mode == "heartbeat_healthy":
                     connection.sendall(frame(PONG, session, sequence))

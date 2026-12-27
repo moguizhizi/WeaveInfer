@@ -1385,3 +1385,18 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [设备检查器](../../test/distributed/vocabulary_logits_check.cpp)，C++ 与 [Python 对照](../../test/distributed/run_sampling_group.py) | 使用不同槽号、连续三步、均分及不均分词表。检查执行卡、排序空间、每步 53 位抽样整数、原始分数与 ID。恢复用例从第 8 步继续。各卡结果必须严格一致 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 提供 `--sampling-group-only`。用 `--fixtures-only` 验证[证据判定](../../project/TODO.md#tp-04ob3a)。用 `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 验证[设备采样与广播](../../project/TODO.md#tp-04ob3b)。两卡 8 例，四卡累计 16 例。逐卡检查器不涉及多进程启动、异步回报或真实模型续算。正式多卡生成仍需协调本卡容量和批次回执，保留入口限制。
+
+<a id="tp-group-replies"></a>
+
+### 7.7 普通 TP 的批次回执
+
+沿用[两条采样路径的同一回报规则](QWEN35_PROCESS_MIGRATION.md#tp-sampling)。以 TP4 下三个请求的混排为例，末块 Prefill、Decode 和中间 Prefill 依次占三行。每卡报告三行进度，协调器只从 Rank 0 取得前两行的采样 ID。中间块没有输出，按计划中的生成步区分，合法 ID 零不能当成缺失。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [公共 Worker](../../src/distributed/executor_worker.cpp)，C++ | 先在本卡更新结果槽和请求状态。只在根卡准备通信诊断行，按本卡组内编号编码回执，非根卡保留设备结果供后续 Decode |
+| [回执协议](../../src/distributed/executor_protocol.h)，C++ | 单卡和 Rank 0 沿用原帧。普通执行一行无诊断时根卡为 76 字节，其他卡为 68 字节，省去 ID、分数数量及所有分数。各卡均按原顺序保留身份、代次、步号、词表、已计算位置及占用。控制指令和独立释放帧保持原格式 |
+| [通信线程](../../src/distributed/process_group.cpp)及[结果](../../include/distributed/executor_command.h)，C++ | 按就绪顺序接收，按连接确定组内编号。单项和批量均检查完整性和各卡逻辑进度，失败时隔离组。逻辑页和槽位按请求计一次，各卡工作区字节数分别保留。不额外查询 Worker 或下发采样结果 |
+| [Python 帧构造](../../test/distributed/run_group_replies.py)及[C++ 主机检查器](../../test/distributed/group_replies_check.cpp) | 独立构造逐卡小端帧，检查器通过正式解码和汇总入口验证，合法帧逐字节对照编码结果，异常帧核对具体拒绝原因 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 使用 `--group-replies-only`。加 `--fixtures-only` 检查[合成帧](../../project/TODO.md#tp-04o2a6)，加 `--build <已有构建目录>` 运行[主机协议检查](../../project/TODO.md#tp-04o2a7)。本项仅覆盖普通执行回执。启动容量与请求控制回执仍需跨卡协调，保留正式多卡入口限制；提前续算只允许单卡，避免组内各卡根据独立时钟产生不一致的撤销掩码。

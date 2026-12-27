@@ -991,3 +991,31 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 单卡独占页首块可缩到 1 个计算位置，最低需求均为 1 个运行槽、1 个计算位置和每个必需池 1 页。不同页需求下的跳过及预留由[主机检查器](../../tools/src/tp_check.cpp)构造资源条件。共享前缀、跨卡协商与搜索上限性能仍需分别验证。
 
 [后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--policy-only` 调用[策略回归](../../test/distributed/run_admission_policy.py)。`--fixtures-only` 验证 [30 项 Python 配置、HTTP 与会话模拟](../../project/TODO.md#tp-04l7d)。`--build` 指向已有原生产物，执行 [20 项 C++ 主机检查](../../project/TODO.md#tp-04l7e)。两组均不作 GPU 验收。
+
+<a id="generation-budget"></a>
+
+### 6.8 单卡副本的准入与组批共享预算
+
+[共享预算规则](QWEN35_PROCESS_MIGRATION.md#scheduler-shared-budget)在 Qwen3.5 稠密单卡常驻路径的调度控制线程执行。每轮重建预算，先登记所有活动请求的实际占用，再为续算和首块安排计算。试算只查看余量。首块准入时扣账，加入批次时沿用同一笔记录。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [准入余量](../../include/distributed/admission_queue.h)和[单轮预算](../../include/distributed/generation_budget.h)，C++ | 分别核算运行名额、计算位置、每个必需池的可用页和模型状态槽。卷积历史和递归状态组成一个完整状态槽，不能用空闲 KV 页抵扣 |
+| [GPU Worker](../../src/distributed/executor_worker.cpp)，C++ 调用 CUDA 运行时 | 加载时已检查本卡实际状态槽与请求的并发上限一致，资源归还沿用逐请求回执。本步不增加状态查询或设备同步 |
+| [调度会话](../../include/distributed/process_generation.h)和[组批](../../src/distributed/generation_round.cpp)，C++ | 按已确认进度计算独占页和尾页余量。运行请求先用页，下一步增长预留只限制新请求。提交前取消时撤回未执行的位置、新增页需求及增长预留。物理占用和名额保留到确认归还 |
+| [协调器](../../tools/src/tp_generate.cpp)，C++ | 启用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 时向标准错误输出 `WEAVEINFER_GENERATION_BUDGET`，依次记录阶段、通信序号、剩余运行名额、Token、页、状态槽。提交前的整批记录使用序号零 |
+| [原生检查器](../../tools/src/tp_budget_check.h)，C++ | 主机端以确定性回执驱动生成会话，核对三处余量、实际下发范围和生成结果，独立检查四类资源不足、增长、尾页和撤销 |
+| [预算检查](../../test/distributed/run_generation_budget.py)和[生成回归](../../test/distributed/run_generation_rounds.py)，Python | 检查预算轨迹，与整批成功回执中的请求数、计算位置总数交叉核对。设备生成仍按原始输出逐请求比较 |
+
+**复核示例。** 三个名额和三个状态槽，每池 32 页，每页 128 个位置。A 已占一页，解码一步无需扩页。B 的 512 个位置正好完成输入且无需再送入生成结果。C 还有 1536 个位置要计算。
+
+| 事件 | 剩余名额 | 剩余 Token | 每池剩余页 | 剩余状态槽 |
+| --- | ---: | ---: | ---: | ---: |
+| A 续算后试算 B | 2 | 2047 | 31 | 2 |
+| B 准入 | 1 | 1535 | 27 | 1 |
+| B 编入批次 | 1 | 1535 | 27 | 1 |
+| 试算 C | 1 | 1535 | 27 | 1 |
+| C 分块计算 1535 个位置的计划已确定 | 0 | 0 | 15 | 0 |
+| 若提交前取消 B，尚未确认归还 | 0 | 512 | 19 | 0 |
+
+[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--round-budget-only` 配合 `--fixtures-only` 检查[模拟轨迹](../../project/TODO.md#tp-04l13f)，配合 `--build` 使用已有的[主机检查器](../../project/TODO.md#tp-04l13g)。[真实 GPU 记录](../../project/TODO.md#tp-04l13h)复用 `--rounds-only` 的两项模型回归。当前路径假设各必需池同页长、无共享前缀，跨卡逐池计算仍需单独接入。

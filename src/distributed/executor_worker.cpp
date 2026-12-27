@@ -1,8 +1,9 @@
 #include "executor_worker.h"
-#include "executor_result.h"
 #include "executor_protocol.h"
 #include "qwen35_executor.h"
 #include <cuda_runtime_api.h>
+#include <cstdio>
+#include <cstdlib>
 
 namespace weaveinfer::distributed {
 using sync_worker::Completed;
@@ -10,6 +11,26 @@ using sync_worker::Require;
 
 ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
     RegisterQwen35Dense(registry);
+    if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+}
+
+/**
+ * 仅在显式采样诊断时在本地记录实际贪心输入，避免多行词表超出进程通信帧上限。
+ * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
+ * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
+ * @param token 本行实际采样结果。
+ * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
+ */
+static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
+                        const std::vector<float> &scores) {
+    const auto path = dir + "/sample_" + std::to_string(item.context) + "_" +
+                      std::to_string(item.key.generation) + "_" + std::to_string(*item.sampleStep) + ".bin";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+    if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
+        std::fwrite(&token, sizeof(token), 1, file.get()) != 1 ||
+        std::fwrite(scores.data(), sizeof(float), scores.size(), file.get()) != scores.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record worker sample");
 }
 
 /**
@@ -18,70 +39,22 @@ ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
  * @return 逐项应答。键、上下文或结果行不一致时抛出异常，由进程组隔离该 Worker。
  */
 std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCommand> &plans) {
-    BatchInput batch;
-    std::vector<uint32_t> tokens;
-    uint32_t offset = 0;
-    for (const auto &cmd : plans) {
-        const auto found = active.find(cmd.key.uuid);
-        if (found == active.end() || !(found->second.begin.key == cmd.key) || cmd.start != found->second.computed)
-            throw std::runtime_error("invalid worker execution key or position");
-
-        const auto &req = found->second;
-        BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
-        if (cmd.step) item.sampleStep = cmd.step;
-        if (cmd.phase == Phase::Decode) {
-            if (!req.sample) throw std::runtime_error("missing per-request decode token");
-            tokens.push_back(*req.sample);
-        }
-        batch.items.push_back(std::move(item));
-        offset += cmd.count;
-    }
-    if (!tokens.empty()) batch.localTokens = std::make_shared<const std::vector<uint32_t>>(std::move(tokens));
-
-    auto submission = Require(executor->ExecuteBatch(std::move(batch)));
+    const auto submitted = sync_worker::PrepareBatch(plans, active);
+    auto submission = Require(executor->ExecuteBatch(submitted));
     auto report = Completed(submission.completion);
-    const auto rows = size_t(std::count_if(plans.begin(), plans.end(), [](const auto &cmd) { return cmd.step; }));
-    if (report.items.size() != plans.size() || bool(submission.logits) != bool(rows))
-        throw std::runtime_error("unexpected completed batch");
-    if (rows) {
-        const auto &view = *submission.logits;
-        if (view.rows.size() != rows || view.vocabBegin || view.vocabCount != model.vocabSize ||
-            view.stride < view.vocabCount || !view.buffer.data || view.buffer.bytes < rows * view.stride * sizeof(float))
-            throw std::runtime_error("invalid batch logits");
-        if (view.buffer.wait) view.buffer.wait();
-    }
-
-    std::vector<ExecutorReply> replies(plans.size());
-    size_t row = 0;
-    for (size_t i = 0; i < plans.size(); ++i) {
-        const auto &cmd = plans[i];
-        auto &req = active.at(cmd.key.uuid);
-        auto &reply = replies[i];
-        const auto progress = Require(std::move(report.items[i].second));
-        if (!(report.items[i].first == cmd.key) || progress.count != cmd.count || progress.start != cmd.start ||
-            progress.logitsRow.has_value() != bool(cmd.step))
-            throw std::runtime_error("unexpected executor progress");
-
-        if (cmd.step) {
+    return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, model.vocabSize,
+        [&](size_t index, size_t row, ExecutorReply &reply) {
+            // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
             const auto &view = *submission.logits;
-            if (*progress.logitsRow != row || !(view.rows[row].key == cmd.key) || view.rows[row].step != cmd.step)
-                throw std::runtime_error("sample row mismatch");
-            // 借用原矩阵的连续单行，直至同步采样完成。批次换序不改变采样归属。
             const auto *scores = static_cast<const float *>(view.buffer.data.get()) + row * view.stride;
             DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * view.stride, {}};
             LogitsView single{std::move(buffer), view.stride, 0, view.vocabCount, {view.rows[row]}};
-            reply.token = SampleGreedy(single, static_cast<uint32_t*>(memory.Address(output)),
-                                       cmd.trace ? &reply.logits : nullptr);
-            req.sample = reply.token;
-            ++row;
-        }
-        req.computed += progress.count;
-        req.begin.usage.pages += progress.allocated.pages;
-        reply.computed = req.computed;
-        reply.usage = req.begin.usage;
-        reply.vocab = model.vocabSize;
-    }
-    return replies;
+            std::vector<float> local;
+            auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
+            const auto token = SampleGreedy(single, static_cast<uint32_t *>(memory.Address(output)), trace);
+            if (!sampleTraceDir.empty()) TraceSample(sampleTraceDir, submitted.items[index], token, *trace);
+            return token;
+        });
 }
 
 std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
@@ -135,7 +108,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (!(info.key == cmd.key) || !info.context || info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, Active{info, 0, std::nullopt});
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt});
             break;
         }
         case ExecutorOp::ExecuteBatch:

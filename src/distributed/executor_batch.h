@@ -15,6 +15,7 @@ struct ActiveRequest {
     std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
     uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
     uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
+    std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -156,6 +157,29 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
         offset += cmd.count;
     }
     return batch;
+}
+
+/**
+ * 本代依赖已由 PrepareBatch 确认。到期或前一采样命中停止条件时，只移除该请求。
+ * @param plans 已检查身份、位置和采样来源的单卡计划。
+ * @param active 本卡活动表。中间 Prefill 不从结果槽推断停止条件。
+ * @param nowNs 同主机单调时钟纳秒数。
+ * @return 执行前须跳过的原始行号掩码，不作为资源归还确认。
+ */
+inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active, uint64_t nowNs) {
+    if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::runtime_error("invalid continuation size");
+    uint32_t skipped = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        const auto &req = active.at(cmd.key.uuid);
+        if (!req.guard || cmd.trace) throw std::runtime_error("unguarded continuation");
+        const auto &guard = *req.guard;
+        if ((guard.deadlineNs && guard.deadlineNs <= nowNs) ||
+            (cmd.phase == Phase::Decode && req.sample &&
+             std::find(guard.eos.begin(), guard.eos.end(), *req.sample) != guard.eos.end()))
+            skipped |= 1u << i;
+    }
+    return skipped;
 }
 
 /**

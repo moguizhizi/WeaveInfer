@@ -45,13 +45,18 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
 /**
  * 将命令里的请求身份解析为本卡上下文，按本轮顺序组织输入并回填独立的进度和采样 ID。
  * @param plans 协议已校验的非重复请求列表，允许纯 Prefill、纯 Decode 或两者混排。
+ * @param prefetch 普通批次前向已提交后尝试收取一帧，禁止等待或在回调中重入计算。
  * @return 逐项应答。键、上下文或结果行不一致时抛出异常，由进程组隔离该 Worker。
  */
-std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCommand> &plans) {
+std::vector<ExecutorReply> ExecutorWorker::Execute(
+        const std::vector<ExecutorCommand> &plans, const std::function<void()> &prefetch) {
     auto *results = static_cast<float *>(memory.Address(output));
     const auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
     auto submission = Require(executor->ExecuteBatch(submitted));
     auto report = Completed(submission.completion);
+    if (prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+            return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
+        })) prefetch();
     return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, model.vocabSize,
         [&](size_t index, size_t row, ExecutorReply &reply) {
             // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
@@ -75,11 +80,28 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCom
         });
 }
 
-std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
+std::vector<uint8_t> ExecutorWorker::Dispatch(
+        const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
+        const std::function<uint32_t()> &revoked) {
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw std::runtime_error("no model loaded");
-        const auto plans = protocol::DecodePlans(payload);
-        return protocol::EncodePlanReplies(plans, Execute(plans));
+        const bool ahead = protocol::IsAhead(payload);
+        const auto plans = protocol::DecodePlans(payload, ahead);
+        if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch));
+
+        // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
+        sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);
+        auto skipped = protocol::Get32(payload, 12);
+        if (revoked) skipped |= revoked();
+        const auto now = protocol::Clock::now().time_since_epoch();
+        skipped |= sync_worker::StoppedRows(plans, active,
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        std::vector<ExecutorCommand> ready;
+        for (size_t i = 0; i < plans.size(); ++i)
+            if (!(skipped & (1u << i))) ready.push_back(plans[i]);
+        std::vector<ExecutorReply> replies;
+        if (!ready.empty()) replies = Execute(ready, {});
+        return protocol::EncodeAheadReplies(plans, skipped, replies);
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("no model loaded");
@@ -159,6 +181,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
             if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
+            if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
+                    [&](uint32_t id) { return id >= model.vocabSize; }))
+                throw std::runtime_error("invalid continuation EOS");
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
             BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
             params.accepted = cmd.step;
@@ -168,7 +193,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step, slot});
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard)});
             break;
         }
         case ExecutorOp::ExecuteBatch:

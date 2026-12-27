@@ -103,6 +103,9 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
     backend.batchAsync = [&group](const auto &plans, auto receipt) {
         return group.ExecuteModelBatchAsync(plans, std::move(receipt));
     };
+    backend.windowAsync = [&group](const auto &plans, auto window) {
+        return group.ExecuteWindowAsync(plans, std::move(window));
+    };
     backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };

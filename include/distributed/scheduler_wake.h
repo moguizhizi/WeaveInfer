@@ -31,6 +31,7 @@ public:
     void Publish() {
         {
             std::lock_guard<std::mutex> lock(wake->mutex);
+            if (ready) return; // 窗口收尾的兜底通知不得重复唤醒已发布的首帧。
             ready = true;
         }
         wake->available.notify_one();

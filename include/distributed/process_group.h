@@ -1,6 +1,7 @@
 #ifndef WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
+#include "distributed/batch_window.h"
 #include "distributed/scheduler_wake.h"
 #include "distributed/executor_command.h"
 
@@ -194,6 +195,10 @@ public:
      */
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /** 交付首轮计划。控制线程可在首轮回执前向窗口追加一次续算。 */
+    std::future<BatchWindow::Tail> ExecuteWindowAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<BatchWindow> window);
 
     /**
      * 执行通信自检，经生产 Sum 路径规约 FP32[count]，按 rank 拼接读回。

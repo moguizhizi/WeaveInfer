@@ -1,6 +1,7 @@
 #pragma once
 #include "executor_batch.h"
 #include "worker_memory.h"
+#include <functional>
 
 namespace weaveinfer::distributed {
 
@@ -12,7 +13,9 @@ public:
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
     /** 解码并执行单条公共命令。协议、计算或设备访问异常由上层隔离本 Worker。 */
-    std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload);
+    std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload,
+                                  const std::function<void()> &prefetch = nullptr,
+                                  const std::function<uint32_t()> &revoked = nullptr);
     /** 仅在完全卸载后允许切回旧协议。 */
     bool Loaded() const { return executor != nullptr; }
 
@@ -25,7 +28,8 @@ private:
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
-    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans);
+    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans,
+                                       const std::function<void()> &prefetch);
 };
 
 /**

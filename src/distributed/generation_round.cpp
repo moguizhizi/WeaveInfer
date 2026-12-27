@@ -52,12 +52,19 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
 /**
  * 在控制线程等待已提交的事务。交接排队、取消和到期事件，禁止重入本轮选择或复用在途资源。
  * @param events 持有本副本的交接区和服务事件处理入口。
+ * @param window 已提交续算时，按预排位置异步转发控制线程确认的撤销。
  * @param receipt 只对应本次事务。唤醒后仍由调用方取得原 future 的应答或异常。
  */
-void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt) {
+void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window) {
     using Clock = AdmissionTicket::Clock;
     for (;;) {
         const auto deadline = RefreshDeadlines(events);
+        if (window) {
+            uint32_t mask = 0;
+            for (size_t i = 0; i < nextRound.size(); ++i)
+                if (Stopped(running.at(nextRound[i].order), events)) mask |= 1u << i;
+            window->Revoke(mask);
+        }
         queue.RefreshProtection(Clock::now());
         bool ready;
         receiving = true;
@@ -211,7 +218,14 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             auto &request = item.request;
             request.Admit();
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-            const auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity);
+            auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity);
+            if (events.wait && backend.windowAsync) {
+                auto &guard = begin.guard.emplace();
+                guard.eos = item.options.eosTokenIds;
+                if (item.ticket.deadline != AdmissionTicket::Clock::time_point::max())
+                    guard.deadlineNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        item.ticket.deadline.time_since_epoch()).count();
+            }
             request.AllocationSubmitted(begin.key, 0);
             Control(begin, events);
             request.Allocated(begin.key, 0);
@@ -259,7 +273,116 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events) {
 }
 
 /**
- * 执行一轮连续批处理。按已确认的进度建立计划，整批核验后再逐请求交付。
+ * 复核所有本轮在途请求，只有下一轮全体可进入单步 Decode 才提前提交。
+ * @param events 交接最新取消、诊断和预算信息。
+ * @param window 仅绑定本次首帧。封口时保留候选供正常调度复核。
+ * @return 成功登记续算返回真，实际输入和输出进度仍分别等待 Worker 回执。
+ */
+bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &window) {
+    if (nextRound.empty() || nextRound.size() != running.size() ||
+        (!waiting.empty() && running.size() < budget.maxBatch)) return false;
+
+    auto room = NewBudget();
+    for (const auto &row : nextRound) {
+        auto &item = running.at(row.order);
+        const auto &request = item.request;
+        if (row.cmd.phase != Phase::Decode || row.cmd.count != 1 || !request.HasPendingStep() ||
+            request.ResourceAt(0) != RequestLifecycle::Resource::InUse || !(request.Key() == row.cmd.key) ||
+            row.cmd.start != request.Counts().planned || row.cmd.step != row.generated + 1 ||
+            row.cmd.step > item.options.maxNewTokens || (events.trace && events.trace(item.sequence)) ||
+            Stopped(item, events)) return false;
+        room.Hold(row.cmd.start);
+    }
+
+    std::vector<ExecutorCommand> plans;
+    std::vector<AdmissionRoom> snapshots;
+    for (const auto &row : nextRound) {
+        const auto &item = running.at(row.order);
+        if (row.allowance != room.Continuation(row.cmd.start)) return false;
+        room.Debit(row.cmd.start, row.cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1, false);
+        plans.push_back(row.cmd);
+        snapshots.push_back(room.Available());
+    }
+    if (!window.Offer(std::move(plans))) return false;
+
+    for (size_t i = 0; i < nextRound.size(); ++i) {
+        const auto &row = nextRound[i];
+        auto &item = running.at(row.order);
+        item.request.Submitted(row.cmd);
+        TraceCounts("submit", item.request, row.cmd);
+        if (events.continuation) events.continuation(item.sequence, row.cmd, true);
+        if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, snapshots[i]);
+    }
+    if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
+    return true;
+}
+
+/**
+ * 先校验整批再交付单个请求。已失效的结果仍核实资源证据，不能推进进度。
+ * @param events 本次调用的控制线程回调。
+ * @param plans 实际执行的指令，已排除明确跳过的位置。
+ * @param orders 原始入队序号，与指令顺序一致。
+ * @param replies 已核对通信身份的逐项回执。
+ * @param split 诊断拆帧不记录为混排。
+ * @param ahead 续算阶段只能在上一轮真实结果通过后切换。
+ */
+void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
+                                    const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
+                                    bool split, bool ahead) {
+    if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        const auto &reply = replies[i];
+        if (reply.vocab != confirmed.vocab || reply.computed != cmd.start + cmd.count ||
+            reply.usage.slots != 1 || reply.usage.pages != limit.Required(reply.computed) ||
+            (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
+            reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
+            throw std::runtime_error("invalid generation batch progress");
+    }
+    // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
+    static const bool traceBatches = [] {
+        const auto value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        return value && value[0] == '1' && !value[1];
+    }();
+    if (traceBatches && plans.size() > 1 && !split) {
+        uint32_t prefills = 0, tokens = 0;
+        for (const auto &plan : plans) {
+            prefills += plan.phase == Phase::Prefill;
+            tokens += plan.count;
+        }
+        std::fprintf(stderr, "WEAVEINFER_GENERATION_BATCH %zu %u %u\n", plans.size(), prefills, tokens);
+    }
+    for (size_t i = 0; i < plans.size(); ++i) {
+        auto &item = running.at(orders[i]);
+        auto &request = item.request;
+        const auto &cmd = plans[i];
+        const auto &reply = replies[i];
+        // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
+        if (Stopped(item, events)) continue;
+        if (ahead) request.Execute(cmd.key, 0, cmd.phase);
+        if (!request.ForwardCompleted(cmd, reply.computed))
+            throw std::runtime_error("obsolete generation batch response");
+        TraceCounts("forward", request, cmd);
+        if (Stopped(item, events)) continue;
+        if (!cmd.step) continue;
+        if (!request.Sampled(cmd.key, cmd.step)) throw std::logic_error("obsolete generation sample");
+        TraceCounts("sample", request, cmd, reply.token);
+        item.result.tokenIds.push_back(reply.token);
+        try {
+            if (events.token) events.token(item.sequence, reply.token, reply.logits);
+        } catch (const std::exception &error) {
+            item.error = error.what();
+            request.Finish(FinishReason::ERROR);
+            continue;
+        }
+        const auto &eos = item.options.eosTokenIds;
+        const bool stop = std::find(eos.begin(), eos.end(), reply.token) != eos.end();
+        Stopped(item, events, stop, cmd.step == item.options.maxNewTokens);
+    }
+}
+
+/**
+ * 执行当前批次及可选的一轮提前续算。按已确认的进度建立计划，整批核验后再逐请求交付。
  * @param events 回调仅借用到本次调用结束。执行或归还结果不明时停止调度，由外层隔离进程组。
  */
 void ProcessGeneration::Advance(const GenerationEvents &events) {
@@ -278,8 +401,25 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         std::vector<ExecutorReply> replies;
         const bool split = commands.size() > 1 &&
             std::any_of(commands.begin(), commands.end(), [](const auto &p) { return p.trace; });
+        std::shared_ptr<BatchWindow> window;
+        std::future<BatchWindow::Tail> completion;
+        bool offered = false;
         auto execute = [&](const std::vector<ExecutorCommand> &batch) {
             if (!events.wait || !backend.batchAsync) return backend.batch(batch);
+            // 首轮常规下发。只对全员在途、无诊断、可连续采样的批次开放一轮追加。
+            if (backend.windowAsync && !split && batch.size() == running.size() &&
+                std::all_of(batch.begin(), batch.end(), [](const auto &cmd) { return !cmd.trace && cmd.step; })) {
+                window = std::make_shared<BatchWindow>(events.wake);
+                completion = backend.windowAsync(batch, window);
+                PrepareNext(events);
+                offered = SubmitNext(events, *window);
+                Await(events, *window->first, offered ? window.get() : nullptr);
+                if (window->replies.empty()) {
+                    completion.get();
+                    throw std::runtime_error("missing first batch response");
+                }
+                return std::move(window->replies);
+            }
             auto receipt = std::make_shared<WorkerReceipt>(events.wake);
             auto pending = backend.batchAsync(batch, receipt);
             if (!split && pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
@@ -311,54 +451,30 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
 
         if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
         if (!split && !plans.empty()) replies = execute(plans);
-        if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
-        for (size_t i = 0; i < plans.size(); ++i) {
-            const auto &cmd = plans[i];
-            const auto &reply = replies[i];
-            if (reply.vocab != confirmed.vocab || reply.computed != cmd.start + cmd.count ||
-                reply.usage.slots != 1 || reply.usage.pages != limit.Required(reply.computed) ||
-                (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
-                reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
-                throw std::runtime_error("invalid generation batch progress");
-        }
-        // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
-        static const bool traceBatches = [] {
-            const auto value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
-            return value && value[0] == '1' && !value[1];
-        }();
-        if (traceBatches && plans.size() > 1 && !split) {
-            uint32_t prefills = 0, tokens = 0;
-            for (const auto &plan : plans) {
-                prefills += plan.phase == Phase::Prefill;
-                tokens += plan.count;
+        AcceptRound(events, plans, orders, replies, split, false);
+        if (window) {
+            Await(events, *window->done, offered ? window.get() : nullptr);
+            auto tail = completion.get();
+            if (tail.size() != (offered ? nextRound.size() : 0))
+                throw std::runtime_error("unexpected continuation receipts");
+            if (offered) {
+                plans.clear();
+                orders.clear();
+                replies.clear();
+                for (size_t i = 0; i < tail.size(); ++i) {
+                    const auto &row = nextRound[i];
+                    if (!tail[i]) {
+                        if (!Stopped(running.at(row.order), events))
+                            throw std::runtime_error("active continuation skipped");
+                        continue;
+                    }
+                    plans.push_back(row.cmd);
+                    orders.push_back(row.order);
+                    replies.push_back(std::move(*tail[i]));
+                }
+                nextRound.clear();
+                AcceptRound(events, plans, orders, replies, false, true);
             }
-            std::fprintf(stderr, "WEAVEINFER_GENERATION_BATCH %zu %u %u\n", plans.size(), prefills, tokens);
-        }
-        for (size_t i = 0; i < plans.size(); ++i) {
-            auto &item = running.at(orders[i]);
-            auto &request = item.request;
-            const auto &cmd = plans[i];
-            const auto &reply = replies[i];
-            // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
-            if (request.Status() == RequestLifecycle::State::Finishing) continue;
-            if (!request.ForwardCompleted(cmd, reply.computed))
-                throw std::runtime_error("obsolete generation batch response");
-            TraceCounts("forward", request, cmd);
-            if (Stopped(item, events)) continue;
-            if (!cmd.step) continue;
-            if (!request.Sampled(cmd.key, cmd.step)) throw std::logic_error("obsolete generation sample");
-            TraceCounts("sample", request, cmd, reply.token);
-            item.result.tokenIds.push_back(reply.token);
-            try {
-                if (events.token) events.token(item.sequence, reply.token, reply.logits);
-            } catch (const std::exception &error) {
-                item.error = error.what();
-                request.Finish(FinishReason::ERROR);
-                continue;
-            }
-            const auto &eos = item.options.eosTokenIds;
-            const bool stop = std::find(eos.begin(), eos.end(), reply.token) != eos.end();
-            Stopped(item, events, stop, cmd.step == item.options.maxNewTokens);
         }
         FinishRound(events);
         if (nextRound.size() != running.size()) nextRound.clear();

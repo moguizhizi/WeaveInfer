@@ -28,6 +28,7 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "distributed/executor_protocol.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/qwen3_executor.h"
 #endif
@@ -774,9 +775,32 @@ int main(int argc, char **argv) {
         bool idCreated = false;
         // 同一 Begin 最多追加一帧，仅在下一条普通命令前接受相同序号的迟到取消。
         bool acceptCancel = false;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        std::optional<Message> queued;
+        bool allowAhead = false;
+        uint32_t aheadCount = 0, revoked = 0;
+        const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
+#endif
         while (true) {
             phase = "receive";
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
+            queued.reset();
+            if (message.kind == Kind::CancelAhead) {
+                // 已开始计算的批次仍需完整返回，迟到通知不得撤销后面的同位置请求。
+                revoked = ReadRevocation(message, session, sequence, aheadCount, revoked);
+                continue;
+            }
+            const bool ahead = message.kind == Kind::ExecutorCommand && IsAhead(message.payload);
+            if (ahead && (!allowAhead || message.sequence != sequence + 1))
+                throw std::runtime_error("unexpected continuation sequence");
+            allowAhead = false;
+            aheadCount = ahead ? Get32(message.payload, 8) : 0;
+            revoked = ahead ? Get32(message.payload, 12) : 0;
+#else
             auto message = Receive(kWorkerFd, Deadline::max());
+#endif
             if (acceptCancel && message.kind == Kind::CancelReload) {
                 Validate(message, Kind::CancelReload, session, sequence);
                 if (!message.payload.empty()) throw std::runtime_error("invalid late cancellation payload");
@@ -817,7 +841,25 @@ int main(int argc, char **argv) {
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
-                    payload = executor.Dispatch(message.payload);
+                    payload = executor.Dispatch(message.payload, [&] {
+                        // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
+                        allowAhead = true;
+                        Message next{};
+                        if (!TryReceive(kWorkerFd, next)) return;
+                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
+                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
+                        queued = std::move(next);
+                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
+                            static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
+                    }, [&] {
+                        Message notice{};
+                        while (TryReceive(kWorkerFd, notice))
+                            revoked = ReadRevocation(notice, session, sequence, aheadCount, revoked);
+                        return revoked;
+                    });
+                    if (traceAhead && ahead)
+                        std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
+                            static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
                     response = Kind::ExecutorReply;
                     break;
 #endif

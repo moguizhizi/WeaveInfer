@@ -122,6 +122,9 @@ struct GenerationBackend {
     /** 常驻服务可在等待整轮结果时接收新消息。入队后由通信线程保存计划副本并发布一次完成通知。 */
     std::function<std::future<std::vector<ExecutorReply>>(const std::vector<ExecutorCommand> &,
                                                          std::shared_ptr<WorkerReceipt>)> batchAsync;
+    /** 仅支持本卡设备续算的 TP1 后端提供。首轮和追加的一轮分别发布回执。 */
+    std::function<std::future<BatchWindow::Tail>(const std::vector<ExecutorCommand> &,
+                                                  std::shared_ptr<BatchWindow>)> windowAsync;
     /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
 };
@@ -279,7 +282,13 @@ private:
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
-    void Await(const GenerationEvents &events, const WorkerReceipt &receipt);
+    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr);
+    /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
+    bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
+    /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
+    void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
+                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
+                     bool split, bool ahead);
     /** 仅在控制线程交接安全点处理到期请求，返回下一次必须复查的请求时限。 */
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */

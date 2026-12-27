@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "executor_window.h"
 #include "weight_validation.h"
 #include "pd_protocol.h"
 
@@ -24,6 +25,7 @@
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -246,6 +248,30 @@ static Message ParseHeader(const std::vector<uint8_t> &header) {
     return message;
 }
 
+/**
+ * 在设备计算边界取出一条已经完整到达的本地控制消息。
+ * @param fd Worker 独占读取的流式套接字。窥读不会消费未到齐的帧。
+ * @param message 仅成功时写入，完整消息仍经正常帧头解码。
+ * @return 暂无完整消息返回 false，连接和协议错误抛出异常。
+ */
+bool TryReceive(int fd, Message &message) {
+    int bytes = 0;
+    if (ioctl(fd, FIONREAD, &bytes) < 0) throw std::runtime_error("worker inbox size failed");
+    if (bytes < 32) return false;
+
+    std::vector<uint8_t> header(32);
+    const auto n = recv(fd, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+        throw std::runtime_error("worker peek failed");
+    if (n != 32) return false;
+    const auto length = Get32(header, 12);
+    if (length > kMaxPayload) throw std::runtime_error("oversized worker inbox frame");
+    if (uint32_t(bytes) < 32 + length) return false;
+
+    message = Receive(fd, Deadline::max());
+    return true;
+}
+
 Message Receive(int fd, Deadline deadline, const WaitContext *context) {
     std::vector<uint8_t> header(32);
     Transfer(fd, header.data(), header.size(), false, deadline, context);
@@ -444,10 +470,12 @@ struct ProcessGroup::Impl {
      * 提交一个完整事务。调用者等待自己的结果，异常沿同一个 future 返回。
      * @param run 只有通信线程出队后才可读写本组连接。异步接口按值保存输入。
      * @param receipt 服务路径可附带本次事务的通知凭据，先完成 future 再唤醒调度器。
+     * @param initial 双帧窗口在未发送或首帧异常时也要唤醒首轮等待者。
      * @return 未发送的事务在停止或故障时也会收到异常，不能跨会话重放。
      */
     template<class Run>
-    auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr) {
+    auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr,
+                std::shared_ptr<WorkerReceipt> initial = nullptr) {
         if (owner == this) throw std::logic_error("recursive process TP communication");
         using Result = std::invoke_result_t<Run &>;
         auto task = std::make_shared<std::packaged_task<Result(bool)>>(
@@ -462,8 +490,9 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("process TP group not ready: " + visibleError);
             // 空队列转为非空时只通知一次。读端取任务也要经过同一把锁。
             if (pending.empty()) Wake();
-            pending.emplace_back([task, receipt = std::move(receipt)](bool send) {
+            pending.emplace_back([task, receipt = std::move(receipt), initial = std::move(initial)](bool send) {
                 (*task)(send);
+                if (initial) initial->Publish();
                 if (receipt) receipt->Publish();
             });
         }
@@ -1280,6 +1309,29 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
             throw std::runtime_error(impl->error);
         }
     }, std::move(receipt));
+}
+
+/**
+ * 在普通 TP1 批次仍在途时送出唯一的续算帧。两条指令独立编号，整段由同一通信线程独占。
+ * @param plans 本轮已核实的非诊断批次。
+ * @param window 由控制线程按原计划行号提交或撤销，通信线程不访问请求状态。
+ * @return 提前批次的独立回执。首帧发布后仍需等待本 future，任何通信异常都隔离进程组。
+ */
+std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<BatchWindow> window) {
+    if (!window) throw std::invalid_argument("missing continuation window");
+    ValidatePlans(plans);
+    return impl->Submit([this, window, plans = std::move(plans)]() -> BatchWindow::Tail {
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
+            throw std::logic_error("window requires a ready TP1 GPU group");
+        try {
+            return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
+                                  std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window);
+        } catch (const std::exception &error) {
+            impl->Fail(error.what());
+            throw std::runtime_error(impl->error);
+        }
+    }, window->done, window->first);
 }
 
 std::vector<ProcessModelInfo> ProcessGroup::LoadQwen3(const std::string &directory,

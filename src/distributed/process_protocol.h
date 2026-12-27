@@ -31,7 +31,8 @@ enum class Kind : uint32_t {
     BeginCancellable, // 与普通 Begin 负载一致，允许协调器追加一次 CancelReload。
     CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
     ReloadCancelled,  // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
-    ExecutorCommand, ExecutorReply // 公共执行接口，保留所有旧指令编号。
+    ExecutorCommand, ExecutorReply, // 公共执行接口，保留所有旧指令编号。
+    CancelAhead ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
 };
 struct Message {
     Kind kind;
@@ -53,8 +54,8 @@ struct WaitContext {
     std::vector<WorkerWatch> workers; // 借用各 Rank 的控制连接和进程退出句柄。
     uint64_t session = 0; // 当前进程组会话，重启时更换。
     uint64_t sequence = 0; // 当前整组命令序号。
-    int cancelFd = -1; // 仅在接收可取消 Begin 的回复时借用，转发后恢复为 -1。
-    std::function<void()> onCancel; // 同线程消费可读数据报，由会话按请求 ID 过滤。
+    int cancelFd = -1; ///< 可取消 Begin 或提前批次的通知描述符，未监听时为 -1。
+    std::function<void()> onCancel; ///< 由通信线程在读帧等待期间转发取消或续算，不能递归监听自身。
 };
 
 /** 携带实际故障 rank 的退出异常；上层不得改写成当前正在收发的 rank。 */
@@ -81,6 +82,8 @@ inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
     return Get64(payload, 44);
 }
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
+/** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */
+bool TryReceive(int fd, Message &message);
 Message Receive(int fd, Deadline deadline, const WaitContext *context = nullptr);
 void CheckWorkerExits(const WaitContext &context);
 void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequence);

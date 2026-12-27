@@ -109,11 +109,18 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
     return point;
 }
 
+/** 仅在支持提前续算的初始化帧中使用，位于已接受步数之后。 */
+inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
+/** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
+inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
+
 /** 仅传输当前命令需要的数据，不在 Decode 重发输入序列或设备地址。 */
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
+    if (cmd.guard && cmd.op != ExecutorOp::BeginRequest)
+        throw std::invalid_argument("unexpected continuation guard");
     if (cmd.prefillLimit && (cmd.op != ExecutorOp::LoadModel || cmd.prefillLimit > 2048))
         throw std::invalid_argument("invalid load Prefill limit");
     if (customMemory && (cmd.op != ExecutorOp::LoadModel || !ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization)))
@@ -166,8 +173,15 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
             for (auto token : cmd.prompt) Put32(out, token);
-            // 仅重算已生成的输出时追加步数。首轮及未产生输出的重入保留原帧。
-            if (cmd.step) Put64(out, cmd.step);
+            if (cmd.step || cmd.guard) Put64(out, cmd.step);
+            if (cmd.guard) {
+                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16) / 4)
+                    throw std::invalid_argument("oversized continuation guard");
+                Put32(out, kContinuationGuard);
+                Put64(out, cmd.guard->deadlineNs);
+                Put32(out, uint32_t(cmd.guard->eos.size()));
+                for (auto token : cmd.guard->eos) Put32(out, token);
+            }
             break;
         case ExecutorOp::ExecuteBatch:
             Put32(out, 1);
@@ -229,8 +243,16 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             while (n--) cmd.prompt.push_back(in.U32());
             if (!in.Empty()) {
                 cmd.step = in.U64();
-                if (cmd.key.generation <= 1 || !cmd.step || cmd.step >= cmd.prompt.size())
+                if ((cmd.step && cmd.key.generation <= 1) || (!cmd.step && in.Empty()) || cmd.step >= cmd.prompt.size())
                     throw std::runtime_error("invalid replay output count");
+                if (!in.Empty()) {
+                    if (in.U32() != kContinuationGuard) throw std::runtime_error("invalid continuation guard");
+                    auto &guard = cmd.guard.emplace();
+                    guard.deadlineNs = in.U64();
+                    auto count = in.U32();
+                    if (count > kMaxPayload / 4) throw std::runtime_error("invalid EOS count");
+                    while (count--) guard.eos.push_back(in.U32());
+                }
             }
             break;
         }
@@ -474,7 +496,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->memoryStats || it->prefillLimit ||
+        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || it->memoryStats || it->prefillLimit ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
@@ -491,27 +513,53 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (invalid) throw RequestPlanError(invalid->key);
 }
 
-/** 按批内顺序编码，单项时与原有 ExecuteBatch 完全相同。 */
-inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plans) {
+/** 提前续算固定为普通单步 Decode。禁止未绑定上一步结果的计划和越界撤销。 */
+inline void ValidateAhead(const std::vector<ExecutorCommand> &plans, uint32_t revoked) {
+    if (plans.empty() || plans.size() > kMaxLocalRequests || (revoked >> plans.size()))
+        throw std::invalid_argument("invalid initial revocation");
+    for (const auto &cmd : plans)
+        if (cmd.trace || cmd.phase != Phase::Decode || cmd.step < 2 || cmd.count != 1)
+            throw std::invalid_argument("invalid ahead decode");
+}
+
+/**
+ * 普通单项与原有 ExecuteBatch 完全相同。提前批次在计划前携带初始撤销位。
+ * @param plans 按实际输入顺序排列的本轮指令。
+ * @param ahead 是否仅依赖上一轮本卡结果。
+ * @param revoked 发送前已撤销的原位置集合，只适用于提前批次。
+ * @return 不含设备地址的完整帧体，非法计划抛异常。
+ */
+inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plans, bool ahead = false,
+                                        uint32_t revoked = 0) {
     ValidatePlans(plans);
     std::vector<uint8_t> out;
     Put32(out, uint32_t(ExecutorOp::ExecuteBatch));
+    if (ahead) {
+        ValidateAhead(plans, revoked);
+        Put32(out, kAheadBatch);
+    } else if (revoked) {
+        throw std::invalid_argument("unexpected initial revocation");
+    }
     Put32(out, uint32_t(plans.size()));
+    if (ahead) Put32(out, revoked);
     for (const auto &cmd : plans) PutPlan(out, cmd);
     return out;
 }
 
 /** 完整读取并检查执行批次，任意成员非法时不提交整批。 */
-inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payload) {
+inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payload, bool ahead = false) {
     BodyReader in(payload);
     if (in.U32() != uint32_t(ExecutorOp::ExecuteBatch)) throw std::runtime_error("expected execution plan");
+    if (ahead && in.U32() != kAheadBatch) throw std::runtime_error("expected continuation");
     const auto count = in.U32();
     if (!count || count > kMaxLocalRequests) throw std::runtime_error("invalid batch size");
     std::vector<ExecutorCommand> plans;
+    const auto revoked = ahead ? in.U32() : 0u;
     plans.reserve(count);
     while (plans.size() < count) plans.push_back(ReadPlan(in));
     in.Finish();
     ValidatePlans(plans);
+    if (ahead) ValidateAhead(plans, revoked);
     return plans;
 }
 
@@ -543,6 +591,83 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
         if (!replies.empty() && reply.vocab != replies.front().vocab)
             throw std::runtime_error("inconsistent batch vocabulary");
         replies.push_back(std::move(reply));
+    }
+    in.Finish();
+    return replies;
+}
+
+/** 识别公共批次中的单轮续算标记，不对其他指令的参数作推断。 */
+inline bool IsAhead(const std::vector<uint8_t> &payload) {
+    return payload.size() >= 8 && Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) &&
+           Get32(payload, 4) == kAheadBatch;
+}
+
+/** 检查当前提前批次的撤销通知。每个位置至多通知一次。 */
+inline uint32_t ReadRevocation(const Message &message, uint64_t session, uint64_t sequence,
+                               uint32_t count, uint32_t previous) {
+    Validate(message, Kind::CancelAhead, session, sequence);
+    const auto delta = Get32(message.payload, 0);
+    if (message.payload.size() != 4 || !count || count > kMaxLocalRequests || !delta ||
+        (delta >> count) || (delta & previous))
+        throw std::runtime_error("invalid continuation revocation");
+    return previous | delta;
+}
+
+/**
+ * 按原始位置封装实际执行的紧凑批次。撤销位置也回显身份、起点和生成步。
+ * @param plans 原始计划，最多 16 项。
+ * @param skipped 执行前跳过的位置掩码。
+ * @param replies 未跳过项按原顺序返回的真实结果。
+ * @return 完整的提前批次应答，拒绝多余或缺失的回执。
+ */
+inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand> &plans, uint32_t skipped,
+                                               const std::vector<ExecutorReply> &replies) {
+    ValidatePlans(plans);
+    if (skipped >> plans.size()) throw std::runtime_error("invalid skipped positions");
+    std::vector<uint8_t> out;
+    Put32(out, kAheadBatch);
+    Put32(out, uint32_t(plans.size()));
+    Put32(out, skipped);
+    size_t executed = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        if (skipped & (1u << i)) {
+            PutPlan(out, cmd);
+        } else {
+            auto frame = EncodeReply(cmd, replies.at(executed++));
+            Put32(out, uint32_t(frame.size()));
+            out.insert(out.end(), frame.begin(), frame.end());
+        }
+    }
+    if (executed != replies.size() || out.size() > kMaxPayload)
+        throw std::runtime_error("invalid continuation results");
+    return out;
+}
+
+/**
+ * 按提交顺序核对所有续算身份。空项仅表示 Worker 已跳过，控制线程仍须验证停止原因。
+ * @param plans 已发送的续算计划。
+ * @param payload 独立的第二帧应答。
+ * @return 与原计划一一对应的实际结果，帧损坏时抛异常。
+ */
+inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
+        const std::vector<ExecutorCommand> &plans, const std::vector<uint8_t> &payload) {
+    BodyReader in(payload);
+    if (plans.empty() || plans.size() > kMaxLocalRequests || in.U32() != kAheadBatch || in.U32() != plans.size())
+        throw std::runtime_error("invalid continuation count");
+    const auto skipped = in.U32();
+    if (skipped >> plans.size()) throw std::runtime_error("invalid continuation mask");
+    std::vector<std::optional<ExecutorReply>> replies(plans.size());
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        if (skipped & (1u << i)) {
+            const auto row = ReadPlan(in);
+            if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count ||
+                row.phase != cmd.phase || row.step != cmd.step || row.trace != cmd.trace)
+                throw std::runtime_error("skipped continuation identity mismatch");
+        } else {
+            replies[i] = DecodeReply(cmd, in.ReplyFrame());
+        }
     }
     in.Finish();
     return replies;

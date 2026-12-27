@@ -161,21 +161,24 @@ def check_fixture(directory, name, row):
             raise AssertionError(f"history mismatch {ctx}")
 
 
-def native(args, directory, row):
+def native(args, directory, row, *, peer=False):
     """/**
      * 通过已有 C++ 检查器运行单项主机用例或完整的单卡正式进程组对照。
      * @param args 包含已有构建目录和可选模型路径。
      * @param directory 一次检查的私有目录。
      * @param row 逐项保存命令、实际退出状态和诊断证据。
+     * @param peer 启用同批退出用例及前向、回收顺序诊断。
+     * @return 设备用例返回缓存布局、词表大小及解码函数，主机用例无需设备证据。
      */"""
     name = row["case"]
     build = args.build.resolve()
     cmd = [str(build / "weaveinfer_qwen35_index_check")]
     env = os.environ.copy()
-    marker = f"QWEN35_MAPPING_PASS {name}"
+    marker = f"QWEN35_PLAN_PASS {name}" if peer else f"QWEN35_MAPPING_PASS {name}"
     if args.model:
-        marker = "QWEN35_BATCH_PASS"
-        cmd.extend(["--batch-isolation", str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
+        marker = f"QWEN35_PEER_PASS {name}" if peer else "QWEN35_BATCH_PASS"
+        cmd.extend(["--peer-exit", name] if peer else ["--batch-isolation"])
+        cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
                     str(directory / "results.txt")])
         for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV",
                     "WEAVEINFER_QWEN35_KV_TRACE_DIR", "WEAVEINFER_QWEN35_RELEASE_TRACE_DIR",
@@ -184,8 +187,10 @@ def native(args, directory, row):
         env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory), WEAVEINFER_SKIP_WARMUP="0",
                    WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR=str(directory), WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory),
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
+        if peer:
+            env.update(WEAVEINFER_QWEN35_RELEASE_TRACE_DIR=str(directory), WEAVEINFER_QWEN35_LAYER_TRACE="1")
     else:
-        cmd.extend(["--mapping", name])
+        cmd.extend(["--rejected-plan" if peer else "--mapping", name])
     result = run_case(name, cmd, directory, 900 if args.model else 30, parse_json=False, environment=env)
     result["backend"] = row["backend"]
     row["native"] = result
@@ -204,12 +209,22 @@ def native(args, directory, row):
         channels = 2 * text["linear_num_key_heads"] * matrix[1] + matrix[0] * matrix[2]
         layout = layers, (text["num_key_value_heads"], text["head_dim"]), channels, matrix
         row["layout"] = layout
-        audit(directory, layout, text["vocab_size"], lambda ids: tokenizer.decode(ids, skip_special_tokens=False), row)
+        return layout, text["vocab_size"], lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
 
 
-def main():
-    """/** 独立汇总合成证据、主机或设备检查，任一用例未完成或失败时返回非零。 */"""
-    parser = argparse.ArgumentParser(description=__doc__)
+def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False):
+    """/**
+     * 后台按指定组执行合成、主机或设备检查并增量保存报告。
+     * @param title 验收范围名称。
+     * @param fixtures 合成用例名到预期异常的映射。
+     * @param host 主机用例名列表。
+     * @param device 单卡设备用例名列表。
+     * @param verify_fixture 生成并核对单个合成用例。
+     * @param verify_device 核对实际前向记录和输出。
+     * @param peer 将检查器切换到同批退出场景。
+     * @return 全部检查通过时返回零，否则返回非零。
+     */"""
+    parser = argparse.ArgumentParser(description=title)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixtures-only", action="store_true")
     mode.add_argument("--build", type=Path)
@@ -223,9 +238,11 @@ def main():
     if args.model and (not args.architecture or not args.build):
         parser.error("设备检查需要 --build 和 --architecture")
 
-    cases = FIXTURES if args.fixtures_only else (["tp1_batch"] if args.model else HOST)
+    if len(fixtures) + len(host) + len(device) > 50:
+        parser.error("单个脚本用例总数超过 50")
+    cases = fixtures if args.fixtures_only else (device if args.model else host)
     backend = "python/fixture" if args.fixtures_only else ("process/TP1" if args.model else "C++/host")
-    meta = dict(report_title="单卡批次换序、增减与请求归属", expected_case_count=len(cases),
+    meta = dict(report_title=title, expected_case_count=len(cases),
                 report_description=backend + "。逐请求生成接受等级和缓存差异见 JSON。", model=str(args.model),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
                 gpu=capture(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"]) if args.model else "未使用",
@@ -238,9 +255,11 @@ def main():
             directory = out / name
             directory.mkdir(mode=0o700)
             if args.fixtures_only:
-                check_fixture(directory, name, row)
+                verify_fixture(directory, name, row)
             else:
-                native(args, directory, row)
+                spec = native(args, directory, row, peer=peer)
+                if args.model:
+                    verify_device(directory, *spec, row)
             row["status"] = "PASS"
         except Exception:
             row.update(status="FAIL", reason=traceback.format_exc())
@@ -252,4 +271,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_suite("单卡批次换序、增减与请求归属", FIXTURES, HOST, ("tp1_batch",), check_fixture, audit))

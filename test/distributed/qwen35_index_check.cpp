@@ -254,6 +254,43 @@ void Mapping(const std::string &name) {
     }
 }
 
+/**
+ * 从正式进程组入口验证本地拒绝的错误作用域。组保持未启动，意外进入发送路径即失败。
+ * @param name 单个无效参数、同批身份冲突或不兼容的诊断模式。
+ */
+void RejectedPlan(const std::string &name) {
+    auto a = Item({{1}, 7}, Phase::Decode, 129, 1, 2);
+    auto b = Item({{2}, 3}, Phase::Decode, 130, 1, 2);
+    bool local = true;
+    if (name == "zero") a.count = 0;
+    else if (name == "overflow") a.count = UINT32_MAX;
+    else if (name == "limit") a.start = 2048;
+    else if (name == "phase") a.phase = static_cast<Phase>(2);
+    else {
+        local = false;
+        b.count = 0;
+        if (name == "duplicate") a.key.uuid = b.key.uuid;
+        else if (name == "no_key") a.key.uuid = {};
+        else if (name == "no_generation") a.key.generation = 0;
+        else if (name == "trace") a.trace = true;
+        else if (name == "op") a.op = ExecutorOp::EndRequest;
+        else if (name == "multiple") a.count = 0;
+        else throw std::invalid_argument("unknown rejection case");
+    }
+
+    ProcessGroup group;
+    try {
+        group.ExecuteModelBatch({b, a});
+    } catch (const RequestPlanError &error) {
+        Check(local && error.key == a.key, "misattributed local failure");
+        return;
+    } catch (const std::invalid_argument &) {
+        Check(!local, "lost invalid request identity");
+        return;
+    }
+    throw std::runtime_error("accepted invalid plan");
+}
+
 /** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
 void Protocol() {
     using namespace weaveinfer::distributed::protocol;
@@ -299,8 +336,10 @@ void Protocol() {
  * @param model 稠密单卡 FP16 模型目录。
  * @param path 由检查器独占的逐项进度和采样 ID 文件。
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
+ * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  */
-void Exercise(const char *worker, const char *model, const char *path, bool compare = false) {
+void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
+              const std::string &exitMode = "") {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
@@ -324,12 +363,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         cmd.capacity = 132;
         cmd.prompt.resize(length);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
+        if (!exitMode.empty() && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         const auto reply = group.ExecuteModel(cmd);
         Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
     };
     auto end = [&](RequestKey key) {
         ExecutorCommand cmd{ExecutorOp::EndRequest, key};
-        cmd.reason = compare ? FinishReason::LENGTH : FinishReason::CANCELLED;
+        cmd.reason = (compare || !exitMode.empty()) ? FinishReason::LENGTH : FinishReason::CANCELLED;
         group.ExecuteModel(cmd);
     };
     auto usage = [&](uint32_t slots, uint32_t pages) {
@@ -351,6 +391,54 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         }
         out.flush();
     };
+
+    if (!exitMode.empty()) {
+        // A、B 的首个完整页输入相同。当前 TP1 关闭前缀复用，两份物理页均应独占。
+        const RequestKey a{{1}, 1}, b{{2}, 1}, solo{{3}, 1};
+        Check(exitMode == "length" || exitMode == "cancel" || exitMode == "error", "invalid peer exit");
+        const auto reason = exitMode == "length" ? FinishReason::LENGTH :
+                            exitMode == "cancel" ? FinishReason::CANCELLED : FinishReason::ERROR;
+        begin(a, 1000, 129);
+        begin(b, 1000, 130);
+        batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
+        batch({Item(b, Phase::Prefill, 128, 2, 1), Item(a, Phase::Prefill, 128, 1, 1)});
+        usage(2, 4);
+
+        if (reason == FinishReason::ERROR) {
+            try {
+                group.ExecuteModelBatch({Item(b, Phase::Decode, 130, 1, 2), Item(a, Phase::Decode, 129, 0, 2)});
+                throw std::runtime_error("accepted invalid peer plan");
+            } catch (const RequestPlanError &error) {
+                Check(error.key == a, "wrong failed request");
+                std::cout << "QWEN35_PEER_REJECTED 1 1\n";
+            }
+            Check(group.ExecuteModel({ExecutorOp::QueryState, a}).computed == 129, "invalid plan advanced A");
+        }
+        ExecutorCommand finish{ExecutorOp::EndRequest, a};
+        finish.reason = reason;
+        group.ExecuteModel(finish);
+        group.ExecuteModel(finish);
+        usage(1, 2);
+        const auto peer = group.ExecuteModel({ExecutorOp::QueryState, b});
+        Check(peer.computed == 130 && peer.usage.pages == 2 && peer.usage.slots == 1, "peer state changed");
+
+        batch({Item(b, Phase::Decode, 130, 1, 2)});
+        batch({Item(b, Phase::Decode, 131, 1, 3)});
+        end(b);
+        usage(0, 0);
+
+        begin(solo, 1000, 130);
+        batch({Item(solo, Phase::Prefill, 0, 128, 0)});
+        batch({Item(solo, Phase::Prefill, 128, 2, 1)});
+        batch({Item(solo, Phase::Decode, 130, 1, 2)});
+        batch({Item(solo, Phase::Decode, 131, 1, 3)});
+        end(solo);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
 
     const RequestKey a{{1}, 1}, b{{2}, 1}, again{{1}, 2};
     begin(a, 1000, 127);
@@ -406,6 +494,16 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {
+            RejectedPlan(argv[2]);
+            std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--peer-exit") {
+            Exercise(argv[3], argv[4], argv[5], false, argv[2]);
+            std::cout << "QWEN35_PEER_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--mapping") {
             Mapping(argv[2]);
             std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';

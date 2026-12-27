@@ -26,28 +26,32 @@ def prompt(ctx):
     return list(range(first, first + OWNERS[ctx][2]))
 
 
-def progress_file(ctx, start, count):
+def progress_file(ctx, start, count, *, owners=OWNERS):
     """/** 根据提交映射定位单次实际前向的缓存记录。 */"""
-    _, generation, length = OWNERS[ctx]
+    _, generation, length = owners[ctx]
     phase = "prefill" if start < length else "decode"
     return f"progress_{ctx}_{generation}_{start}_{count}_{phase}.bin"
 
 
-def generations(directory, vocab, decode):
+def generations(directory, vocab, decode, *, batches=MIXED + SOLO, owners=OWNERS, inputs=prompt, outputs=None):
     """/**
      * 按已核对的逐项回执恢复所有独立生成轨迹，检查完整词表和实际 ID。
      * @param directory Worker 诊断和协调器回执所在目录。
      * @param vocab 模型配置的有效词表大小。
      * @param decode 使用同一分词器将完整输出转换为文本的函数。
+     * @param batches 提交的有序计算区间。
+     * @param owners 本组请求身份、代次和输入长度。
+     * @param inputs 根据上下文返回 Prompt ID。
+     * @param outputs 指定要比对的上下文及生成长度，未指定时按换序用例核对全部请求。
      * @return 上下文到实际生成报告的映射。缺少分数、采样错位或分数非法时失败。
      */"""
-    records = {ctx: dict(token_ids=[], steps=[]) for ctx in OWNERS}
+    records = {ctx: dict(token_ids=[], steps=[]) for ctx in owners}
     expected = set()
     lines = iter((directory / "results.txt").read_text().splitlines())
-    for batch in MIXED + SOLO:
+    for batch in batches:
         for ctx, start, count in batch:
             token = int(next(lines).split()[-1])
-            tag, generation, length = OWNERS[ctx]
+            tag, generation, length = owners[ctx]
             if start + count < length:
                 continue
             step = start + count - length + 1
@@ -68,37 +72,46 @@ def generations(directory, vocab, decode):
         raise ValueError("extra sample records")
 
     for ctx, entry in records.items():
-        response = 2 if ctx in (3, 6) else 3
-        request = dict(token_ids=prompt(ctx), max_new_tokens=response, temperature=0, top_k=0, top_p=1, eos_token_ids=[])
+        if outputs is not None and ctx not in outputs:
+            continue
+        response = outputs[ctx] if outputs is not None else (2 if ctx in (3, 6) else 3)
+        if len(entry["token_ids"]) != response:
+            raise ValueError(f"wrong sample count ctx={ctx}")
+        request = dict(token_ids=inputs(ctx), max_new_tokens=response, temperature=0, top_k=0, top_p=1, eos_token_ids=[])
         entry.update(request=request, status="PASS", finish_reason="length", text=decode(entry["token_ids"]))
     return records
 
 
-def check_cache(directory, layout, ctx, records):
+def check_cache(directory, layout, ctx, records, *, reference=None, segments=None, owners=OWNERS):
     """/**
      * 对照同请求的混排与单独前向，按逻辑坐标核对每段有效缓存。
      * @param directory 本次运行的原始证据目录。
      * @param layout 全模型层序以及本卡 KV、卷积和递归状态规格。
-     * @param ctx 混排请求的上下文，单独执行的上下文编号比它大三。
-     * @param records 已验证采样 ID 和分数的六条生成轨迹。
+     * @param ctx 混排请求的上下文。
+     * @param records 已验证采样 ID 和分数的生成轨迹。
+     * @param reference 独立执行的上下文，换序场景默认比混排编号大三。
+     * @param segments 同请求的有序前向区间，默认取换序用例的分块计划。
+     * @param owners 本次活动和已退出的请求映射。
      * @return 每个同历史张量的误差、首次差异和因输入分歧跳过的段。错位或历史被改写时失败。
      */"""
     layers, kv, channels, matrix = layout
-    inputs = {n: prompt(n) + records[n]["token_ids"][:-1] for n in (ctx, ctx + 3)}
+    ref = ctx + 3 if reference is None else reference
+    intervals = SEGMENTS[ctx] if segments is None else segments
+    inputs = {n: records[n]["request"]["token_ids"] + records[n]["token_ids"][:-1] for n in (ctx, ref)}
     previous, details, skipped = {}, [], []
     total = failed = 0
     peak = absolute = 0.0
     first = None
-    for start, count in SEGMENTS[ctx]:
+    for start, count in intervals:
         end = start + count
-        same = inputs[ctx][:end] == inputs[ctx + 3][:end]
+        same = inputs[ctx][:end] == inputs[ref][:end]
         if not same:
             skipped.append(dict(start=start, count=count, reason="different input history"))
-        paths = [directory / progress_file(n, start, count) for n in inputs]
+        paths = [directory / progress_file(n, start, count, owners=owners) for n in inputs]
         with paths[0].open("rb") as mixed, paths[1].open("rb") as solo:
-            streams = {ctx: mixed, ctx + 3: solo}
+            streams = {ctx: mixed, ref: solo}
             for n, stream in streams.items():
-                tag, gen, _ = OWNERS[n]
+                tag, gen, _ = owners[n]
                 if stream.read(RANGE.size) != RANGE.pack(bytes([tag]) + bytes(15), n, gen, start, end):
                     raise ValueError(f"wrong progress mapping {stream.name}")
                 if stream.read(4 * count) != struct.pack(f"={count}I", *inputs[n][start:end]):

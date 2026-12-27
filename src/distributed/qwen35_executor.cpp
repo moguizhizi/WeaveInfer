@@ -1,6 +1,7 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/worker_memory_probe.h"
 #include "distributed/startup_schedule.h"
+#include "fp16_sum.h"
 #include "model.h"
 #include "qwen3_5.h"
 #include "qwen35_cache_state.h"
@@ -555,8 +556,11 @@ public:
             CheckWeights(*q, info, next);
             auto lookup = std::make_shared<VocabularyEmbedding>(next.vocabulary, p.parallel.device, next.rank,
                                                                 next.world, comm);
-            q->BindProcessLayerPlan(info.layerPlanId, BindEmbedding(lookup, p.parallel.device,
-                                                                  next.vocabulary.rows, config.hidden));
+            Qwen3_5Model::ProcessProjectionSum sum;
+            if (next.world > 1) sum = ProcessFp16Sum(p.parallel.device, next.rank, next.world, comm);
+            q->BindProcessLayerPlan(info.layerPlanId,
+                                    BindEmbedding(lookup, p.parallel.device, next.vocabulary.rows, config.hidden),
+                                    std::move(sum));
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
             if (traceLayers) {

@@ -28,6 +28,7 @@
 
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
+#include "models/qwen3_5_projection.h"
 #endif
 
 #ifdef USE_TFACC
@@ -6560,7 +6561,9 @@ namespace weaveinfer {
         return (threadTpPagedCacheBase + layer) * 2 + (key ? 0 : 1);
     }
 
-    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding) {
+    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding,
+                                             ProcessProjectionSum sum) {
+        if (sum && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid Qwen3.5 dense layer count or architecture");
@@ -6589,6 +6592,7 @@ namespace weaveinfer {
             }
         }
         processEmbedding = std::move(embedding);
+        processProjectionSum = std::move(sum);
         processLayers = std::move(layers);
     }
 
@@ -9601,7 +9605,9 @@ namespace weaveinfer {
         const DataType threadTpMoeAtype = this->useCustomMoeAtype ? this->moeAtype : computeType;
         Data localHiddenStates;
         Data *hiddenStatesPtr = nullptr;
-        if (!speculativeCollectAllLogits &&
+        if (processProjectionSum && (tensorParallel || precomputedHiddenStates))
+            throw std::logic_error("invalid Qwen3.5 process TP forward mode");
+        if (!processProjectionSum && !speculativeCollectAllLogits &&
             ForwardSingleGPUDecodeGraph(gpuId, ratios, batch, inputIds, positionIds,
                                         seqLens, pastKeyValues, all1, isPrefill,
                                         tensorParallel, firstTensorParallelRank,
@@ -9681,6 +9687,15 @@ namespace weaveinfer {
         }
         auto &moeWeightsByDevice = tensorParallel ? threadTpMoeWeights : singleGpuMoeWeights;
         auto &moeBiassByDevice = tensorParallel ? threadTpMoeBiass : singleGpuMoeBiass;
+        // 进程 TP 使用本卡已切好的权重。仅归约三个输出投影，线程 TP 沿用自己的分片和通信。
+        auto project = [&](Data &input, Data &matrix, Data &bias, Data &partial) {
+            if (processProjectionSum) {
+                Qwen35ProcessProjection(cudaRunner, input, matrix, bias, partial, hiddenStates, processProjectionSum);
+            } else {
+                Qwen3CudaLinearResidualReduce(cudaRunner, input, matrix, bias, partial, hiddenStates,
+                                              tensorParallel, firstTensorParallelRank, gpuId, true);
+            }
+        };
         auto addPartialToResidualReduce = [&](Data &partial) {
             if (partial.dataType != hiddenStates.dataType) {
                 Qwen3CudaToDataType(cudaRunner, partial, hiddenStates.dataType);
@@ -9771,12 +9786,10 @@ namespace weaveinfer {
                         &inputRmsWeight, trace);
                     if (trace && trace->progress)
                         trace->progress->Record(i, Qwen35CacheProgress::Write::KV, seqlen);
-                    Qwen3CudaLinearResidualReduce(
-                        cudaRunner, attenOutput,
+                    project(attenOutput,
                         *requireLocal(bound ? *bound->output : weight[oWeightName], oWeightName),
                         *requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
-                        attenLastOutput, hiddenStates,
-                        tensorParallel, firstTensorParallelRank, gpuId, true);
+                        attenLastOutput);
                 } else {
                     Qwen35ZeroCudaLike(attenLastOutput, hiddenStates, gpuId);
                     addPartialToResidualReduce(attenLastOutput);
@@ -11335,7 +11348,7 @@ namespace weaveinfer {
                     {bsz, seqlen, localValueHeads, head_v_dim};
                 bool fusedGdnOutputProjection = false;
 #ifdef USE_CUDA
-                if (combinedGdnZCandidate &&
+                if (!processProjectionSum && combinedGdnZCandidate &&
                     deferredGdnOutputLayout) {
                     fusedGdnOutputProjection =
                         Qwen3CudaTryTpGdnOutputGateLinearResidualReduce(
@@ -11456,18 +11469,16 @@ namespace weaveinfer {
                     }
                     postLinearAttnOutput->Reshape(
                         {zShape[0], zShape[1], localVd});
-                    Qwen3CudaLinearResidualReduce(
-                        cudaRunner, *postLinearAttnOutput,
+                    project(*postLinearAttnOutput,
                         *requireLocal(bound ? *bound->output : weight[outProjWeightName], outProjWeightName),
                         *requireLocal(GetThreadTensorParallelBias(outProjWeightName + ".tp_bias"),
                                       outProjWeightName + ".tp_bias"),
-                        attenLastOutput, hiddenStates,
-                        tensorParallel, firstTensorParallelRank, gpuId, true);
+                        attenLastOutput);
                 }
             }
             bool hasDenseMlp = weight.weight.find(swigluWeightName) != weight.weight.end() &&
                                weight.weight.find(downWeightName) != weight.weight.end();
-            if (hasDenseMlp) {
+            if (!processProjectionSum && hasDenseMlp) {
                 Data &gateUpWeight = *requireLocal(
                     weight[swigluWeightName], swigluWeightName);
                 Data &gateUpBias = *requireLocal(
@@ -11501,6 +11512,13 @@ namespace weaveinfer {
                                                  swigluWeightName + ".tp_bias");
                 Data &downWeight = *requireLocal(weight[downWeightName], downWeightName);
                 Data &downBias = *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName);
+                // 融合到本卡残差的路径不能先于进程组 SUM 写入隐藏状态。
+                if (processProjectionSum) {
+                    Qwen3CudaLinearSwiglu(cudaRunner, attenInput, gateUpWeight, gateUpBias,
+                                         gateupResult, swigluResult);
+                    project(swigluResult, downWeight, downBias, mlpPart);
+                    continue;
+                }
                 bool fusedTpMlp =
                     Qwen3CudaTryTpSwigluLinearResidualReduce(
                         cudaRunner, attenInput,

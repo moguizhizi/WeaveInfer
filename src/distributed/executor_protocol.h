@@ -132,6 +132,18 @@ inline double ReadSamplingDouble(BodyReader &in) {
     return value;
 }
 
+/**
+ * 按固定顺序写入四项参数，供初始化协议与显式诊断共用，不包括各自的消息头。
+ * @param out 本次消息或本地诊断记录，追加 24 字节。
+ * @param sampling 调用方已验证的请求参数。
+ */
+inline void PutSamplingValues(std::vector<uint8_t> &out, const SamplingParameters &sampling) {
+    PutSamplingDouble(out, sampling.temperature);
+    Put32(out, sampling.topK);
+    PutSamplingDouble(out, sampling.topP);
+    Put32(out, sampling.seed);
+}
+
 /** 仅传输当前命令需要的数据，不在 Decode 重发输入序列或设备地址。 */
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
@@ -205,10 +217,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (withSampling) {
                 Put32(out, kSamplingParameters);
-                PutSamplingDouble(out, cmd.sampling.temperature);
-                Put32(out, cmd.sampling.topK);
-                PutSamplingDouble(out, cmd.sampling.topP);
-                Put32(out, cmd.sampling.seed);
+                PutSamplingValues(out, cmd.sampling);
             }
             break;
         case ExecutorOp::ExecuteBatch:

@@ -17,7 +17,7 @@ ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDr
 
 /**
  * 显式采样诊断时，使用同一行有效分数在 CPU 复核 GPU 贪心结果。
- * 原始分数、设备 ID 和参考 ID 均留在本卡进程的诊断目录。分歧时保留证据并报错。
+ * 原始分数、请求参数、设备 ID 和参考 ID 均留在本卡进程的诊断目录。分歧时保留证据并报错。
  * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
  * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
  * @param token 本行实际采样结果。
@@ -44,6 +44,18 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
     if (!file || std::fprintf(file.get(), "%d %u\n", source, unsigned(slot)) < 0 ||
         std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record worker sample mapping");
+
+    // 参数取自当前活动请求。即使沿用默认值，也记录完整身份和参数供逐步比对。
+    std::vector<uint8_t> record;
+    protocol::PutKey(record, item.key);
+    protocol::Put64(record, item.context);
+    protocol::Put64(record, *item.sampleStep);
+    protocol::PutSamplingValues(record, sampling);
+    const auto params = dir + "/sampling_" + stem + ".bin";
+    file.reset(std::fopen(params.c_str(), "wbx"));
+    if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record worker sampling parameters");
 
     // 当前单卡入口只允许贪心，参考计算无需推进请求的随机数状态。
     const auto reference = SampleCpuRow(scores, sampling, 0.0);

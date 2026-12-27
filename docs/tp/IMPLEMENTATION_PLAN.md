@@ -1069,3 +1069,19 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [后台启动器](../../test/distributed/launch_qwen35_process.sh)，Bash，及[分派](../../test/distributed/run_qwen35_batch.py)和[证据核验](../../test/distributed/run_qwen35_peer.py)，Python | 复用第 4.17 节的 `--peer-only` 三种运行方式。合成记录、原生主机检查、正式 GPU 会话分别报告。缺少查询记录、请求身份不符或同批进度异常均判失败 |
 
 查询未命中只能说明本次查不到匹配的活动记录。资源归还仍需核对原代次的回收回执，不能据此恢复预算或判定请求结束。验收范围见 [TP-04L3d](../../project/TODO.md#tp-04l3d)。
+
+<a id="continuation-draft"></a>
+
+### 6.12 稠密单卡在本轮回执前准备下一轮续算
+
+[调度与计算重叠](QWEN35_PROCESS_MIGRATION.md#scheduling-overlap)先接入控制线程的候选准备与复核。第 N 轮发往通信线程后，如果回执尚未就绪，控制线程为第 N+1 轮试排运行集合。例如，A 预计完成最后一个 Prefill 分块，B 仍有输入未处理。此时可以为 A 准备引用上一采样步的 Decode 指令，再按剩余额度为 B 选下一块。若随后 A 产生 EOS，待收尾确认后重新安排 B。
+
+| 模块 | 职责 |
+| --- | --- |
+| [生成协调](../../src/distributed/process_generation.cpp)，C++ | 按本轮预计结束位置、资源代次和输出步数构造候选。试算复用普通生成的阶段与采样步号规则，使用独立的四维预算。候选只持有身份和计划数据，不改变请求状态、真实进度、轮转游标或物理资源 |
+| [逐轮执行](../../src/distributed/generation_round.cpp)，C++ | 整批回执和采样确认后，处理停止事件并核对整个运行集合。成员、代次、已确认进度或本卡使用状态变化时丢弃旧安排。按实际占用重新计算可用量，分块上限变化时重建该项。新请求只按最新队列和余量准入，提交前仍检查取消和到期。异常时清空候选并隔离未确认的资源 |
+| [常驻服务](../../tools/src/tp_generate.cpp)，C++ | 启用原有进度诊断时记录会话序号、代次、阶段、范围、生成步及单调时钟纳秒值。`draft` 表示试排，`adopt` 表示复核后用于组批，实际提交和前向完成仍须另查原有记录 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++ | 在正式调度器等待时才发布模拟回执，核对试排先于回执、采用晚于回执，以及取消、EOS、抢占重算、错误回执和诊断拆帧的处理 |
+| [预算判定](../../test/distributed/run_generation_budget.py)和[常驻会话检查](../../test/distributed/run_generation_rounds.py)，Python | 复核候选与采用记录的归属及相邻轮次关系，保留原始日志。通过 [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--round-budget-only` 运行合成或主机用例，`--rounds-only` 设备模式记录场景中实际出现的候选 |
+
+**当前边界。** 同步路径、分帧诊断、回执已经就绪或预计有成员达到长度上限时，沿用确认后组批。该阶段最多准备一轮续算，仍在前一批回执确认后下发。提前提交到 Worker 排队和设备端 Token 依赖见 [TP-04O2](../../project/TODO.md#tp-04o2)。主机记录不能证明 GPU 正在计算，需结合设备时间线验收 [TP-04L28](../../project/TODO.md#tp-04l28)，性能另测。

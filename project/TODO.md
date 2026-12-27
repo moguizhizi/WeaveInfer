@@ -566,10 +566,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L27a2](#tp-04l27a2) | C++ 服务通信线程收发 | 已接 8 项主机用例 | 待编译及验证 | 未验收 | 核对帧收发、写背压、取消归属、协议故障和描述符回收 |
 | [TP-04L27b](#tp-04l27b) | [调度与控制线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 稠密单卡常驻会话已接服务、调度与 Worker 通信三线程 | 待联调及设备验证 | 未验收 | 生命周期管理、调度器和协调器控制逻辑同线程运行，核对事件处理与[公共状态修改权限](#tp-04v) |
 | [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已复用监控线程收发，逐卡事件及时转交待接入 | 待编译及验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
-| [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认提前准备、提交前复核计划，待实现 | 待验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
-| [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认分提交前和执行前检查，待实现 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
-| [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
-| [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
+| [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | [稠密单卡已接在途续算试排和回执后复核](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-draft)，提前下发见 [TP-04O2](#tp-04o2) | 待编译及设备时间线验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
+| [TP-04L28e](#tp-04l28e) | 续算候选的主机调度检查 | 已接 8 个 C++ 延迟回执用例 | 待编译及运行 | 未验收 | 检查候选准备、复核、作废及实际生成记录 |
+| [TP-04L28f](#tp-04l28f) | 续算候选记录判定 | Python 合成证据 | 8/8 通过 | 验收成功 | 仅核对计划归属、顺序及非法记录的识别 |
+| [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 单卡已按身份和进度复核续算，设备端提前排队待接入 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
+| [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接单卡独立试算和正式用量复核，多卡待接入 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
+| [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接单卡回执异常后清除候选，多副本待接入 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
 | [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 待实现后测量 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，Qwen3 普通 TP 和 Qwen3.5 稠密 TP1 已共用计划及收尾，其他路径待迁移 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | 已确认具备本地加载条件即可开始，待实现 | 待验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
@@ -2793,6 +2795,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l28"></a>
 
 **TP-04L28｜调度与 GPU 计算的重叠**　2026-12-25 用户确认[提前准备、下发前复核](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap)，复用[三个核心工作线程](#tp-04l27)。2026-12-26 用户确认[方案 B](#tp-04o2)，提交计划时可引用尚在生成的设备端结果。通过正式进程入口，在 A 解码期间提交 B。按[图 63](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap)对齐 GPU 计算与 CPU 调度时间线，核对下一轮候选计划的准备与第 N 轮计算有交集，提交前完成计划复核。仅观察到 B 已入队不能证明计划准备与计算重叠。性能评估见 [TP-04L28d](#tp-04l28d)。
+
+<a id="tp-04l28e"></a>
+
+**TP-04L28e｜续算候选的主机调度检查**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-draft)运行主机预算用例。复用逐轮生成的实际指令和输出检查，增加回执发布前后的时序约束。覆盖分块轮转、混排、新请求加入、取消、EOS、错误前向位置、抢占重算与诊断拆帧。
+
+<a id="tp-04l28f"></a>
+
+**TP-04L28f｜续算候选记录判定**　2026-12-27 本地后台 `20261227T160931Z_generation_budget_3fc572a1` 退出码 0。30 例中包括 22 例原有预算记录和 8 例新增候选记录。分别检查仅试排、正常采用、错误请求、错误代次、生成步不符、重复试排、时间倒退及缺少计划登记。未启动主机检查器或 GPU。
 
 <a id="tp-04l28a"></a>
 

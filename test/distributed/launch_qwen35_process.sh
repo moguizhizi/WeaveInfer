@@ -29,6 +29,10 @@ elif [[ ${1:-} == --ahead-stop-only ]]; then
     shift
     name=generation_stops
     runner=run_generation_stops.py
+elif [[ ${1:-} == --cancel-receipt-only ]]; then
+    shift
+    name=generation_cancel
+    runner=run_generation_cancel.py
 elif [[ ${1:-} == --decode-mapping-only ]]; then
     shift
     name=qwen35_decode_mapping

@@ -81,6 +81,74 @@ def deadline_responses(channel, model, report, cache, receive, reader):
     send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
+def cancel_responses(channel, model, report, cache, receive, reader):
+    """/**
+     * 以实际取消帧为交接点，模拟等待中、已有输出和结果先到三种时序。
+     * @param channel 会话的控制连接。
+     * @param model 用例目录，保留实际收到的取消帧。
+     * @param report 协调器能力和身份。
+     * @param cache 已确认清空的请求占用。
+     * @param receive 按帧读取服务命令。
+     * @param reader 异常回执后等待客户端关闭连接。
+     */"""
+    mode = model.name.removeprefix("mux_round_abort_")
+    a = receive()
+    if a["op"] != "generate" or a["id"] != 1:
+        raise ValueError("unexpected request")
+    waiting = mode in ("waiting", "old_waiting")
+    steps = [] if waiting else [dict(token_id=2)]
+    if a.get("stream_tokens") and steps:
+        send(channel, dict(event="token", id=1, uuid=a["uuid"], index=0, token_id=2))
+    if mode != "unsolicited":
+        notice = receive()
+        (model / "cancel.json").write_text(json.dumps(notice))
+        if notice != dict(id=1, uuid=a["uuid"], op="cancel"):
+            raise ValueError("wrong cancellation")
+
+    result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="FAIL",
+                  reusable=True, steps=steps, admitted=not waiting, cancelled=True, cache_after_error=cache,
+                  finish_reason="cancelled", error="generation cancelled")
+    if mode == "completed":
+        result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="PASS",
+                      reusable=True, steps=steps, token_ids=[2], finish_reason="length", cache_after_generate=cache)
+    elif mode in ("old_active", "old_waiting"):
+        result.pop("finish_reason")
+        if waiting:
+            result.pop("request")
+    elif mode == "missing_request":
+        result.pop("request")
+    elif mode == "cleanup":
+        result.pop("cache_after_error")
+        result.update(reusable=False, request_cleanup=dict(uuid=a["uuid"], generation="1",
+                      finish_reason="cancelled", error="release failed"))
+    else:
+        result.update({
+            "conflict": dict(finish_reason="length"), "flag": dict(cancelled=1),
+            "no_flag": dict(cancelled=False), "status": dict(status="PASS"), "error": dict(error="worker failed"),
+            "bad_success": dict(status="PASS", cancelled=False, finish_reason="length"),
+            "other": dict(request=dict(a["request"], token_ids=[7])), "not_admitted": dict(admitted=False),
+            "bad_admitted": dict(admitted=1), "extra": dict(token_ids=[2]), "overrun": dict(steps=steps * 4),
+            "after_eos": dict(steps=[dict(token_id=15), dict(token_id=3)]),
+            "bad_token": dict(steps=[dict(token_id=False)]), "stream": dict(steps=[dict(token_id=3)]),
+            "missing_step": dict(steps=[]), "active": dict(cache_after_error=[dict(cache[0], active=True)]),
+            "numeric_bool": dict(cache_after_error=[dict(cache[0], active=0)]),
+            "bool_count": dict(cache_after_error=[dict(cache[0], tokens=False)]),
+            "double_cache": dict(cache_after_generate=cache),
+        }.get(mode, {}))
+    send(channel, result)
+    if mode not in ("waiting", "old_waiting", "partial", "old_active", "observer", "completed"):
+        reader.read(1)
+        return
+    b = receive()
+    if b["op"] != "generate" or b["id"] != 2 or b["uuid"] == a["uuid"]:
+        raise ValueError("duplicate cancellation or sequence reuse")
+    send(channel, dict(report, event="result", id=2, uuid=b["uuid"], request=b["request"],
+                       token_ids=[4], finish_reason="length", reusable=True, cache_after_generate=cache))
+    if receive() != dict(op="shutdown", id=3):
+        raise ValueError("unexpected trailing frame")
+    send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+
+
 def concurrent(channel, model, report, cache):
     """/** 收齐两个生成命令才回包，故意打乱应答顺序。未正确关联的取消直接使夹具失败。 */"""
     case = model.name
@@ -101,6 +169,8 @@ def concurrent(channel, model, report, cache):
 
         if case.startswith("mux_round_deadline_"):
             return deadline_responses(channel, model, report, cache, receive, reader)
+        if case.startswith("mux_round_abort_"):
+            return cancel_responses(channel, model, report, cache, receive, reader)
         a = receive()
         (model / "first").touch()
         b = receive()

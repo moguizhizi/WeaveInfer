@@ -1229,3 +1229,17 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [主机检查器](../../test/distributed/sampling_protocol.cpp)，C++ 和 [Python 对照](../../test/distributed/run_sampling_protocol.py) | C++ 调用正式初始化计划和编解码接口。Python 独立构造期望字节，逐项验证正常帧或拒绝原因。Bash 后台入口使用 `--sampling-protocol-only`，主机模式依赖已有的 `weaveinfer_sampling_protocol_check` 产物 |
 
 固定采样段以四字节 `SMP1` 开头，依次为 FP64 温度、uint32 Top-K、FP64 Top-P 和 uint32 种子，均为小端，共 28 字节。计算停止 ID 列表的可用长度时计入该段。新 Worker 支持旧初始化消息，使用扩展时须配套更新 Worker。没有更改兼容模型的专有消息、GPU 算子或默认入口。合成报告、主机协议和设备参数归属分别验收，见 [TP-04Q6a](../../project/TODO.md#tp-04q6a)、[TP-04Q6b](../../project/TODO.md#tp-04q6b) 和 [TP-04Q6c](../../project/TODO.md#tp-04q6c)。
+
+<a id="sampling-owner"></a>
+
+### 6.22 逐步核对单卡采样参数归属
+
+零温度下，更换种子不会改变贪心输出。为查出批次换序时取错参数的问题，另行比对每次采样时 Worker 从活动请求中读取的值。只有显式开启采样诊断才写出文件，正常生成不增加消息和设备同步。
+
+| 模块与实现语言 | 核对内容 |
+| --- | --- |
+| [Worker](../../src/distributed/executor_worker.cpp) 和[参数编码](../../src/distributed/executor_protocol.h)，C++ | 每个实际采样步独占一份 64 字节小端记录。前 40 字节为 UUID、资源代次、本卡上下文和生成步，后 24 字节为温度、Top-K、Top-P 和种子。记录与设备输出及参考 ID 共用相同的文件名后缀 |
+| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 混排和独立执行按输入配对，三个输入的种子分别为 0、17 和 4294967295。另一个抢占场景让 A 以相同参数重新准入。A 重算时跳过已接受的首步，B 暂缓后继续第三步。显存专项保持原序列 |
+| [参数对照](../../test/distributed/sampling_evidence.py)、[混排](../../test/distributed/qwen35_batch.py) 和[重入](../../test/distributed/run_qwen35_index.py)，Python | 从预定的请求顺序和采样步推导期望值。先核对文件名集合与每份原始字节，完整保留逐行参数。重入时检查略大于 0.5 的 FP64 阈值没有被舍入，禁止为中间重算段多生成一条记录 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--decode-mapping-only` 和 `--index-only` 分别覆盖混排和抢占。合成检查见 [TP-04Q6d](../../project/TODO.md#tp-04q6d)，[TP-04Q6c](../../project/TODO.md#tp-04q6c) 须以已有构建和真实设备核对。两组用例均检查贪心采样，不能据此判断 GPU 随机采样的分布或性能。

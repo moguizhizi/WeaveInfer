@@ -37,6 +37,38 @@ using namespace weaveinfer::distributed::protocol;
 
 namespace {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+/**
+ * 仅在显式启用进度诊断和迟到回执测试时，延迟目标请求第二步所在的共享续算应答。
+ * 首帧已经写完，续算也已算完。仍由唯一读者核对撤销帧，保留所有真实结果和原通信时限。
+ * @param target 仅本次会话生效的 32 位十六进制请求 UUID。
+ * @param message 已执行的原始续算指令，携带会话、序号和各行的资源代次。
+ * @param skipped 执行前已跳过的行，不应作为在途计算证据。
+ * @param revoked 执行前已经消费的撤销位，返回时包含本次等待收到的合法增量。
+ * @param deadline 原回执的绝对发送期限，缺失通知或身份错误时抛异常。
+ */
+void HoldCompletedReply(const char *target, const Message &message, uint32_t skipped,
+                        uint32_t &revoked, Deadline deadline) {
+    const auto plans = DecodePlans(message.payload, true);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &plan = plans[i];
+        if (plan.step != 2 || (skipped & (1u << i))) continue;
+        const auto id = weaveinfer::distributed::RequestIdText(plan.key.uuid);
+        if (std::strcmp(id.data(), target)) continue;
+
+        const auto sequence = static_cast<unsigned long long>(message.sequence);
+        const auto ready = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch());
+        std::fprintf(stderr, "WEAVEINFER_LATE ready %s %llu %llu %zu %zu %lld\n", id.data(),
+                     static_cast<unsigned long long>(plan.key.generation), sequence, plans.size(), i,
+                     static_cast<long long>(ready.count()));
+        while (!(revoked & (1u << i))) {
+            const auto notice = Receive(kWorkerFd, deadline);
+            revoked = ReadRevocation(notice, message.session, message.sequence, uint32_t(plans.size()), revoked);
+        }
+        std::fprintf(stderr, "WEAVEINFER_LATE revoked %llu %u\n", sequence, revoked);
+        return;
+    }
+}
+
 void CheckCuda(cudaError_t result) {
     if (result != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(result));
@@ -782,6 +814,7 @@ int main(int argc, char **argv) {
         uint32_t aheadCount = 0, revoked = 0;
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
+        const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
 #endif
         while (true) {
             phase = "receive";
@@ -1064,6 +1097,8 @@ int main(int argc, char **argv) {
                 if (traceAhead) std::fprintf(stderr, "WEAVEINFER_REPLY drain %llu\n",
                                              static_cast<unsigned long long>(sequence - 1));
             }
+            if (lateTarget && ahead && aheadCount > 1)
+                HoldCompletedReply(lateTarget, message, Get32(payload, 8), revoked, deadline);
 #endif
             Send(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);
         }

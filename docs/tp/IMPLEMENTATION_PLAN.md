@@ -1054,3 +1054,18 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [主机检查器](../../tools/src/tp_check.cpp)，C++，及[协议检查](../../test/distributed/run_request_deadline.py)和[模拟端](../../test/distributed/qwen35_entry_fixture.py)，Python | [后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--deadline-only`。搭配 `--fixtures-only` 检查 HTTP 与会话协议，搭配 `--build` 指向已有主机检查器，分别记录证据 |
 
 **隔离边界。** 会话通信超时仍是独立的硬上限。配置时应为请求到期后的计算收尾和资源确认留出时间。通信先超时、丢失回执或归还失败都会隔离会话。首块初始化期间仍在同步确认，下一安全边界复核时限。等待资源可用的独立上限见 [TP-04L21k](../../project/TODO.md#tp-04l21k)。
+
+<a id="request-query-tp1"></a>
+
+### 6.11 稠密单卡的按需查询与错误隔离
+
+[按需查询](QWEN35_PROCESS_MIGRATION.md#ipc-query-state)只在诊断或核对时发起。正常准入、计算和收尾仍使用已有回执。当前范围是 Qwen3.5 稠密单卡的独占页，跨卡定向查询和共享前缀的归属核对另行验收。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [Worker](../../src/distributed/executor_worker.cpp)、[活动表](../../src/distributed/executor_batch.h)和[模型执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 不指定请求时查询本卡占用。指定 UUID 时核对 Worker 和执行器记录中的实际代次、已确认位置、页数、槽位与工作区字节数。查询中省略代次可读取当前进度，核查某次分配时必须指定代次 |
+| [查询协议](../../src/distributed/executor_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 两份记录均确认无此请求或指定代次不符时，回显原查询身份并以 `QER1` 标记操作级错误。完整核验应答后只通知本次调用方。成功帧格式保持不变。记录冲突、设备故障、损坏帧或通信异常仍走隔离流程 |
+| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 用主机用例检查查询结果与异常帧。设备用例在[同批请求退出](#qwen35-peer-exit)时先查询 B 的错误代次，再查已归还的 A 和仍在运行的 B。核对 B 保持 130 个已计算 Token、一个槽和两页，继续生成并与独立执行对照。抢占重入后另查旧代次，核对新代次进度 |
+| [后台启动器](../../test/distributed/launch_qwen35_process.sh)，Bash，及[分派](../../test/distributed/run_qwen35_batch.py)和[证据核验](../../test/distributed/run_qwen35_peer.py)，Python | 复用第 4.17 节的 `--peer-only` 三种运行方式。合成记录、原生主机检查、正式 GPU 会话分别报告。缺少查询记录、请求身份不符或同批进度异常均判失败 |
+
+查询未命中只能说明本次查不到匹配的活动记录。资源归还仍需核对原代次的回收回执，不能据此恢复预算或判定请求结束。验收范围见 [TP-04L3d](../../project/TODO.md#tp-04l3d)。

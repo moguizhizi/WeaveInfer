@@ -940,3 +940,28 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 **限制。** 上限未确认时不能断言超限。需求等于上限时仍需独立校验上下文长度、采样能力及本轮准入条件。容量错误中的输入上限只说明页池能承载的长度。若服务上下文更短，错误消息会额外提示该限制。各卡异构页池、排队中容量更新与逐轮空闲量调度分别跟踪。
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--kv-admission-only`，配合 `--fixtures-only` 运行[13 项模拟用例](../../project/TODO.md#tp-04l25a)，或用 `--build` 指定已有产物目录运行[8 项主机用例](../../project/TODO.md#tp-04l25b)。
+
+<a id="generation-rounds"></a>
+
+### 6.6 稠密单卡常驻会话的逐轮调度
+
+[运行集合](../../project/TODO.md#tp-04l10c)接入 Qwen3.5 稠密 TP1、FP16、Eager、贪心生成。第 5.19 节的单槽限制和第 6.4 节的逐请求交付描述仅适用于早期实现和兼容路径。新常驻会话在确认页池容量后启用逐轮调度。单次命令仍只允许一个请求，默认后端入口保持原样。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [参数适配](../../tools/weaveinfer/process_tp.py)、[启动校验](../../tools/weaveinfer/qwen3_process_chat.py)、[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 传递配置，核对并发、每轮预算、重试顺序、连接能力和最终 Worker 身份。并发提交沿用序号及 UUID 分发，无 Python 组批逻辑 |
+| [启动选择](../../include/distributed/startup_schedule.h)、[加载应答](../../src/distributed/executor_protocol.h)、[Worker](../../src/distributed/executor_worker.cpp)，C++ | 自动并发受硬件初值、每轮预算和 16 个物理槽上限约束。显式并发支持 1 至 16。固定状态放不下时只调整自动并发。预热容量不足时先缩小自动 Token 预算，最低保证各请求一步，再尝试缩小自动并发。每次重试均须先确认旧进程退出 |
+| [本卡预算](../../src/distributed/worker_budget.h)和[稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ 调用 CUDA 运行时 | 逐槽计算卷积和递归状态。多槽还需预留并发数乘词表大小乘 4 字节的 FP32 采样矩阵。核对预热峰值、KV 扩容和后续托管分配，避免重复承诺显存 |
+| [生成会话](../../src/distributed/process_generation.cpp)、[逐轮计划](../../src/distributed/generation_round.cpp)，C++ | 维护等待队列及运行集合。先安排普通 Decode 每请求一步，再轮转已有 Prefill，最后按首次入队次序接纳首块。所有请求共享本轮位置预算，逐请求核算独占尾页和新增页。未选中的运行请求保留资源和进度 |
+| [控制线程](../../tools/src/tp_generate.cpp)和[消息队列](../../tools/src/tp_generation_queue.h)，C++ | 轮间收取新请求和取消事件，管理指令保持原有顺序。普通混排一次提交整批，要求完整词表的诊断批次按原顺序拆帧。核对整批回执后交付有效输出，单请求归还确认后交付终态，归还失败单独报告并隔离会话 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++，以及[回归入口](../../test/distributed/run_generation_rounds.py)，Python | 主机检查注入确定性应答。设备检查通过同一正式会话比较独立和并发生成，按 UUID、代次和采样步读取原始分数，按请求依次比较 exact、top5、top5_near_tie |
+
+**页预算与抢占。** 当前每池每页 128 个位置，单请求服务上限 2048 个位置。只处理无共享前缀、各必需页池同规格的路径。以本轮计划末端估算下一步跨页增长，逻辑预留只限制新准入。若仍有任一运行请求可继续，先推进它。若全部停在满页边界，当前路径只需多一页即可让至少一个请求继续。按实际准入顺序释放最晚加入者的一代分配，确认后再计算余量。被抢占者保留首次排队序号和 UUID，再次准入时递增代次，以原始输入和已接受历史重算。完成历史之前不采样，不重复发送已经交付的输出。
+
+**验收边界。** 当前执行器在同一批次内仍逐请求执行前向，现有 CUDA 算子保持原样。调度器没有跨批提前提交。多卡、共享前缀以及吞吐收益须另行验证。通过[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--rounds-only` 选择以下独立范围。
+
+| 参数 | 证据 |
+| --- | --- |
+| `--fixtures-only` | [22 项客户端模拟](../../project/TODO.md#tp-04l10d)，含会话能力、交错响应和参数降档 |
+| `--build` 指向已有产物 | [21 项 C++ 主机检查](../../project/TODO.md#tp-04l10e)，核对实际控制流及故障注入 |
+| 上述产物另配 `--model` 和 `--architecture` | [2 项 GPU 生成检查](../../project/TODO.md#tp-04l10f)，必须观测到已确认的混排帧或三个请求的 Decode 帧，缺少证据即失败 |

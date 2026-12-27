@@ -16,6 +16,33 @@ from .tp_process_utils import isolated_process, wait_case
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
+QWEN35_BACKEND = "qwen35_process_tp1_eager"
+
+
+def text_config(config):
+    """按架构取出文本配置，拒绝误将 MoE、量化或非法嵌套配置作为稠密模型。"""
+    if config.get("model_type") != "qwen3_5":
+        return config
+    text = config.get("text_config", config)
+    if (not isinstance(text, dict) or text.get("model_type", "qwen3_5_text") not in ("qwen3_5_text", "qwen3_5")
+            or text.get("num_experts", 0) or text.get("num_experts_per_tok", 0)
+            or config.get("quantization_config") is not None or text.get("quantization_config") is not None
+            or type(text.get("vocab_size")) is not int or not 0 < text["vocab_size"] <= 250000):
+        raise ValueError("expected unquantized dense Qwen3.5 text config")
+    return text
+
+
+def model_backend(model):
+    """仅显式进程入口使用。旧会话可由原生加载器自行报告缺失目录。"""
+    path = Path(model) / "config.json"
+    if path.is_file():
+        config = json.loads(path.read_text())
+        if not isinstance(config, dict):
+            raise ValueError("invalid model configuration")
+        if config.get("model_type") == "qwen3_5":
+            text_config(config)
+            return QWEN35_BACKEND
+    return BACKEND
 
 
 def validate_request(request, vocab):
@@ -42,8 +69,11 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                     messages=None):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
-    if config.get("model_type") not in ('qwen3', 'qwen2_moe'):
-        raise ValueError('only dense Qwen3 and Qwen2 MoE are supported')
+    if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
+        raise ValueError('unsupported process text model')
+    if config["model_type"] == "qwen3_5" and temperature != 0:
+        raise ValueError("Qwen3.5 process TP1 requires temperature=0")
+    config = text_config(config)
     if raw:
         ids = tokenizer.encode(prompt, add_special_tokens=False)
     else:
@@ -97,12 +127,15 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800):
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
+    expected = model_backend(model)
+    if expected == QWEN35_BACKEND:
+        command += ["--model-type", "qwen3_5"]
     (output / "command.txt").write_text(shlex.join(command) + "\n")
     with (output / "native.stdout.log").open("wb") as stdout, (output / "native.stderr.log").open("wb") as stderr:
         with isolated_process(command, stdout=stdout, stderr=stderr) as process:
             code = wait_case(process, timeout)
     report = parse_report((output / "native.stdout.log").read_text())
-    if code != 0 or report.get("status") != "PASS" or report.get("backend") != BACKEND:
+    if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")

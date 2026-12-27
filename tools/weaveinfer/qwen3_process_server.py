@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from .qwen3_process_chat import ROOT, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_BACKEND, prepare_request
 from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
 
 
@@ -97,6 +97,7 @@ class Job:
 
     id: str  # 外部 X-Request-ID；未提供时在 submit 中生成 UUID，同一时刻不能重复登记。
     payload: dict  # 通过入口校验后复制的请求 JSON，避免后续调用方修改原始对象。
+    internal_uuid: str = field(default_factory=lambda: uuid.uuid4().hex, init=False)  # 通过入口校验后生成，随请求传递至资源回收。
     deadline: float  # 提交时计算的单调时钟绝对秒数，包含排队与执行时间。
     cancel: threading.Event = field(default_factory=threading.Event)  # 取消、断连或超时后置位，供调度及执行检查。
     done: threading.Event = field(default_factory=threading.Event)  # 最终响应记录完成后置位，唤醒 HTTP 等待方。
@@ -183,6 +184,8 @@ class ChatService:
 
     def submit(self, payload, request_id=None):
         validate_payload(payload, self.model_name)
+        if getattr(self.session, "backend", None) == QWEN35_BACKEND and payload.get("temperature", 0) != 0:
+            raise HTTPError(400, "Qwen3.5 process TP1 requires temperature=0")
         request_id = request_id or uuid.uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", request_id):
             raise HTTPError(400, "X-Request-ID must contain 1..64 letters, digits, _, . or -")
@@ -328,8 +331,9 @@ class ChatService:
                 report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
                     on_token=on_token if decoder or self._metrics is not None else None)
             else:
+                extra = {"_uuid": job.internal_uuid} if getattr(self.session, "backend", None) == QWEN35_BACKEND else {}
                 report = self.session.generate(request, cancel_event=job.cancel,
-                    on_token=on_token if decoder or self._metrics is not None else None)
+                    on_token=on_token if decoder or self._metrics is not None else None, **extra)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
         except (GenerationRejected, GenerationObserverError) as error:

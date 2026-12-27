@@ -1463,3 +1463,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [报告判定](../../test/distributed/run_qwen35_group.py)，Python 和 [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--model-group-only --fixtures-only` 验证合成证据。设备模式改传 `--build <已有构建目录> --model <权重目录> --architecture <编译架构> --devices 0,1,2,3`，分别检查 TP2 和 TP4 |
 
 [合成证据](../../project/TODO.md#tp-04g2a)与[设备控制流程](../../project/TODO.md#tp-04g2b)分别验收。进程组检查不覆盖生成入口、TP1 输出对照、DP/EP、CUDA Graph 或提前提交多卡 Decode。
+
+<a id="tp-dense-generate"></a>
+
+### 7.12 稠密多卡单次生成
+
+显式进程入口使用 `--model-type qwen3_5 --devices 1,0` 时，逻辑设备 1 为 Rank 0，逻辑设备 0 为 Rank 1。稠密入口必须指定设备，不隐式沿用旧协议的双卡列表。保持 FP16 Eager、128 个位置一页、2048 个位置的上下文上限。分片合法性由模型加载器核对。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [生成程序](../../tools/src/tp_generate.cpp) 和 [启动规划](../../include/distributed/startup_schedule.h)，C++ | 分别按设备型号、总显存和使用场景取初始档。并发数和每轮 Token 上限分别取最小值，再合入显式配置。每次确认容量不足后先收回旧组，重建时核对每个 Rank 的设备顺序、型号和显存。每次尝试记录整组 PID |
+| [生成会话](../../include/distributed/process_generation.h) 和 [响应构造](../../tools/src/tp_generation_queue.h)，C++ | 绑定副本规模。请求尚未分配或已确认归还时，按参与卡数返回零占用记录，不发新的全组查询。未确认的归还失败单独报告 |
+| [单次调用](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 根据调用方提供的设备数核对后端、逐卡身份、显存及最后一次加载 PID 顺序。核对生成后和卸载后每张卡对本请求的零占用记录。保留原 TP1 兼容格式 |
+| [对照检查](../../test/distributed/run_qwen35_tp_generate.py)，Python 和 [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-generate-only --fixtures-only` 用独立子进程模拟启动与退出。设备模式改传 `--build <已有构建目录> --model <权重目录> --architecture <编译架构> --devices 0,1,2,3`。每个目标都用列表首卡另起 TP1，以相同提示词、每轮 128 Token 上限、关闭 EOS、16 步贪心对比短输入及分块输入，按 exact、top5、top5_near_tie 逐级记录 |
+
+[入口回执](../../project/TODO.md#tp-04ga)、[双卡输出](../../project/TODO.md#tp-04g)和[四卡输出](../../project/TODO.md#tp-04gb)各自验收。入口检查不会切换全项目默认后端。

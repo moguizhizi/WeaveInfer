@@ -158,7 +158,8 @@ SamplingWorkspace PlanSampling(uint32_t vocab) {
     return {vocab, stride, temporary};
 }
 
-uint32_t SampleDeviceRow(const LogitsView &view, float *output, const SamplingParameters &params, double uniform,
+uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, float *output,
+                         const SamplingParameters &params, double uniform,
                          const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace) {
     if (!output || view.rows.size() != 1 || !view.buffer.data || !view.vocabCount ||
         view.vocabBegin || view.vocabCount > 250000 || view.stride < view.vocabCount ||
@@ -166,31 +167,38 @@ uint32_t SampleDeviceRow(const LogitsView &view, float *output, const SamplingPa
         !(uniform >= 0.0 && uniform < 1.0))
         throw std::invalid_argument("invalid device sampling input");
     const auto vocab = view.vocabCount;
-    if (params.temperature > 0 && (!scratch || plan.vocab != vocab || !plan.temporary ||
+    if (group.NeedsDraw(params) && (!scratch || plan.vocab != vocab || !plan.temporary ||
         plan.stride != ((sizeof(uint64_t) * vocab + 255) / 256) * 256 || plan.temporary > SIZE_MAX - 2 * plan.stride))
         throw std::invalid_argument("invalid device sampling workspace");
+    if (!group.Samples() && (uniform != 0.0 || scratch))
+        throw std::invalid_argument("unexpected sampling state on receiving rank");
+
     if (trace) trace->resize(vocab);
     if (view.buffer.wait) view.buffer.wait();
     auto *scores = static_cast<const float*>(view.buffer.data.get());
-    if (params.temperature == 0) {
-        GreedyRow<<<1, 256, 0, cudaStreamPerThread>>>(scores, vocab, output);
-    } else {
-        auto *base = static_cast<uint8_t *>(scratch);
-        auto *keys = reinterpret_cast<uint64_t *>(base);
-        auto *sorted = reinterpret_cast<uint64_t *>(base + plan.stride);
-        auto *weights = reinterpret_cast<double *>(base);
-        auto bytes = plan.temporary;
-        const uint32_t count = params.topK && params.topK < vocab ? params.topK : vocab;
-        RankKeys<<<(vocab + 255) / 256, 256, 0, cudaStreamPerThread>>>(scores, vocab, keys);
+    if (group.Samples()) {
+        if (params.temperature == 0) {
+            GreedyRow<<<1, 256, 0, cudaStreamPerThread>>>(scores, vocab, output);
+        } else {
+            auto *base = static_cast<uint8_t *>(scratch);
+            auto *keys = reinterpret_cast<uint64_t *>(base);
+            auto *sorted = reinterpret_cast<uint64_t *>(base + plan.stride);
+            auto *weights = reinterpret_cast<double *>(base);
+            auto bytes = plan.temporary;
+            const uint32_t count = params.topK && params.topK < vocab ? params.topK : vocab;
+            RankKeys<<<(vocab + 255) / 256, 256, 0, cudaStreamPerThread>>>(scores, vocab, keys);
+            Check(cudaGetLastError());
+            Check(cub::DeviceRadixSort::SortKeys(base + plan.stride * 2, bytes, keys, sorted, int(vocab),
+                                                  0, 64, cudaStreamPerThread));
+            CandidateWeights<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
+                scores, sorted, count, params.temperature, weights);
+            Check(cudaGetLastError());
+            SelectCandidate<<<1, 256, 0, cudaStreamPerThread>>>(sorted, weights, count, params.topP, uniform, output);
+        }
         Check(cudaGetLastError());
-        Check(cub::DeviceRadixSort::SortKeys(base + plan.stride * 2, bytes, keys, sorted, int(vocab),
-                                              0, 64, cudaStreamPerThread));
-        CandidateWeights<<<(count + 255) / 256, 256, 0, cudaStreamPerThread>>>(
-            scores, sorted, count, params.temperature, weights);
-        Check(cudaGetLastError());
-        SelectCandidate<<<1, 256, 0, cudaStreamPerThread>>>(sorted, weights, count, params.topP, uniform, output);
     }
-    Check(cudaGetLastError());
+    // 直接从设备槽广播，不能先等 Rank 0 回读，再由协调器回传 ID。
+    group.Publish(output);
 
     float id = -1.0f;
     Check(cudaMemcpyAsync(&id, output, sizeof(id), cudaMemcpyDeviceToHost, cudaStreamPerThread));

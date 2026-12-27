@@ -19,7 +19,7 @@ struct ActiveRequest {
     uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
-    std::optional<RequestSamplingStream> random{}; ///< 正温度按原种子和已接受步数重建。只在实际采样时推进。
+    std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 

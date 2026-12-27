@@ -11,9 +11,11 @@ using sync_worker::Completed;
 using sync_worker::Require;
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm)
-    : parallel(parallel), comm(comm), memory(CudaMemoryDriver(parallel.device)) {
+    : parallel(parallel), comm(comm), group(parallel, comm), memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm);
-    if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+    if (!parallel.rank) {
+        if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+    }
 }
 
 /**
@@ -106,7 +108,7 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             if (slot >= model.capacity.slots || (item.decodeToken && item.decodeToken != results + slot))
                 throw std::runtime_error("changed sample slot before write");
             // 所有进度和采样行已核对。被跳过的请求和中间 Prefill 块不会进入此回调。
-            if (request.random.has_value() != (request.sampling.temperature > 0))
+            if (request.random.has_value() != group.NeedsDraw(request.sampling))
                 throw std::logic_error("unexpected request sampling stream");
 
             // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
@@ -120,8 +122,8 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             std::vector<float> local;
             auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
-            const auto token = SampleDeviceRow(single, results + slot, request.sampling, uniform, sampling,
-                                               request.random ? memory.Address(scratch) : nullptr, trace);
+            const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
+                                               sampling, request.random ? memory.Address(scratch) : nullptr, trace);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
                 TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
@@ -168,7 +170,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
-                sampling = PlanSampling(sample.vocab);
+                sampling = group.Samples() ? PlanSampling(sample.vocab) : SamplingWorkspace{sample.vocab};
                 vocabulary.emplace(sample.vocab, device, parallel.rank, parallel.world, comm);
                 if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
                     throw std::overflow_error("sampling and vocabulary workspace overflow");
@@ -208,7 +210,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 const auto pools = StatePoolPlan::Plan(next);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 output = memory.Allocate(resultBytes);
-                scratch = memory.Allocate(sampling.Bytes());
+                if (sampling.Bytes()) scratch = memory.Allocate(sampling.Bytes());
                 if (vocabulary->Bytes()) gathered = memory.Allocate(vocabulary->Bytes());
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
@@ -257,7 +259,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
             sync_worker::ActiveRequest request{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling};
-            if (cmd.sampling.temperature > 0)
+            if (group.NeedsDraw(cmd.sampling))
                 request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
             active.emplace(cmd.key.uuid, std::move(request));
             break;
@@ -309,7 +311,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (gathered) memory.Release(gathered);
             gathered = 0;
             vocabulary.reset();
-            memory.Release(scratch);
+            if (scratch) memory.Release(scratch);
             scratch = 0;
             sampling = {};
             memory.Release(output);

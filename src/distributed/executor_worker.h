@@ -30,6 +30,7 @@ public:
 private:
     const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
     ncclComm_t comm;                            ///< 借用到 Worker 退出，公共采样和执行器使用同一组。
+    const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
@@ -39,8 +40,8 @@ private:
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t gathered{};                         ///< 多卡单行汇总区的登记编号，单卡或已卸载时为零。
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
-    SamplingWorkspace sampling{};                ///< 本模型单行排序布局，加载期查询，卸载时失效。
-    uint64_t scratch{};                          ///< 公共显存管理器提供的工作区登记编号，逐行复用，卸载时归还。
+    SamplingWorkspace sampling{};                ///< 本模型单行排序布局，仅接收的卡只保留词表长度。
+    uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。
     std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans,
                                        const std::function<void()> &prefetch);
 };

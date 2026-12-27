@@ -56,10 +56,12 @@ void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
  * @param prompt 首次接收的提示词 ID。
  * @param accepted 该请求按生成顺序保存的已接受输出，包含尚未送入模型的最后一个 Token。
  * @param capacity 原请求允许输入模型的位置总数，不随重算增加。
+ * @param sampling 本次请求的固定采样参数，重新准入沿用原值。
  * @return 交给 Worker 的初始化指令。进度、长度或分配状态不一致时抛异常。
  */
 ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
-                                    const std::vector<uint32_t> &accepted, uint32_t capacity);
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity,
+                                    SamplingParameters sampling = SamplingParameters{});
 
 /**
  * 在已确认的输入边界规划下一段普通生成，重算历史时不重复采样。

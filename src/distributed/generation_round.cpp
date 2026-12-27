@@ -223,7 +223,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             auto &request = item.request;
             request.Admit();
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-            auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity);
+            auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
+                                             item.options.Sampling());
             if (events.wait && backend.windowAsync) {
                 auto &guard = begin.guard.emplace();
                 guard.eos = item.options.eosTokenIds;

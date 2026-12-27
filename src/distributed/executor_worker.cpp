@@ -22,11 +22,13 @@ ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDr
  * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
  * @param token 本行实际采样结果。
  * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
+ * @param sampling 当前请求初始化时保存的固定采样参数。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
-                        const std::vector<float> &scores, int source, uint32_t slot) {
+                        const std::vector<float> &scores, const SamplingParameters &sampling,
+                        int source, uint32_t slot) {
     const auto stem = std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
     const auto path = dir + "/sample_" + stem + ".bin";
@@ -44,7 +46,7 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
         throw std::runtime_error("cannot record worker sample mapping");
 
     // 当前单卡入口只允许贪心，参考计算无需推进请求的随机数状态。
-    const auto reference = SampleCpuReference(scores, GenerationOptions{}, 0.0);
+    const auto reference = SampleCpuRow(scores, sampling, 0.0);
     const auto cpu = dir + "/reference_" + stem + ".bin";
     file.reset(std::fopen(cpu.c_str(), "wbx"));
     if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
@@ -79,13 +81,14 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
             const auto &item = submitted.items[index];
-            const auto slot = active.at(item.key.uuid).resultSlot;
+            const auto &request = active.at(item.key.uuid);
+            const auto slot = request.resultSlot;
             if (slot >= model.capacity.slots || (item.decodeToken && item.decodeToken != results + slot))
                 throw std::runtime_error("changed sample slot before write");
             const auto token = SampleGreedy(single, results + slot, trace);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
-                TraceSample(sampleTraceDir, item, token, *trace, source, slot);
+                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, source, slot);
             }
             return token;
         });
@@ -189,6 +192,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
+            if (cmd.sampling.temperature != 0) throw std::invalid_argument("TP1 executor requires greedy sampling");
             const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
             if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
@@ -204,7 +208,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard)});
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{
+                info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling});
             break;
         }
         case ExecutorOp::ExecuteBatch:

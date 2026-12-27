@@ -163,14 +163,17 @@ void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) 
 }
 
 ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
-                                    const std::vector<uint32_t> &accepted, uint32_t capacity) {
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity,
+                                    SamplingParameters sampling) {
     if (!request.CanInitialize()) throw std::logic_error("request is not awaiting a new allocation");
+    if (!sampling.Valid()) throw std::invalid_argument("invalid request sampling parameters");
     const auto end = request.PrefillEnd();
     if (prompt.empty() || prompt.size() > end || accepted.size() != end - prompt.size() ||
         accepted.size() != request.Counts().generated || end > capacity)
         throw std::invalid_argument("inconsistent generation history");
 
     ExecutorCommand begin{ExecutorOp::BeginRequest, request.Key()};
+    begin.sampling = sampling;
     begin.capacity = capacity;
     begin.step = accepted.size();
     begin.prompt.reserve(end);
@@ -497,7 +500,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         request.Admit();
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
-            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity));
+            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling()));
             allocate();
         }
 

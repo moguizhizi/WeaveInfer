@@ -21,12 +21,15 @@ double RequestSamplingStream::Draw(uint64_t step) {
 }
 
 bool ValidSamplingParameters(const GenerationOptions &options) {
-    return std::isfinite(options.temperature) && options.temperature >= 0 &&
-           options.topP > 0 && options.topP <= 1 && std::isfinite(options.topP);
+    return options.Sampling().Valid();
 }
 
 uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOptions &options, double uniform) {
-    if (!ValidSamplingParameters(options)) throw std::runtime_error("invalid sampling parameters");
+    return SampleCpuRow(logits, options.Sampling(), uniform);
+}
+
+uint32_t SampleCpuRow(const std::vector<float> &logits, const SamplingParameters &options, double uniform) {
+    if (!options.Valid()) throw std::runtime_error("invalid sampling parameters");
     if (logits.empty() || logits.size() > std::numeric_limits<uint32_t>::max() ||
         !std::isfinite(uniform) || uniform < 0 || uniform >= 1) {
         throw std::runtime_error("invalid sampling input");

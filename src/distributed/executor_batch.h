@@ -16,6 +16,7 @@ struct ActiveRequest {
     uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
     uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
+    SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 

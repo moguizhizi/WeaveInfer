@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/model_executor.h"
+#include "distributed/sampling_parameters.h"
 
 #include <initializer_list>
 #include <stdexcept>
@@ -48,6 +49,7 @@ struct ExecutorCommand {
     double gpuMemoryUtilization{kDefaultGpuMemoryUtilization}; ///< 仅加载时传递，每卡总显存中允许引擎使用的比例。
     uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
     std::optional<ContinuationGuard> guard{}; ///< 仅 BeginRequest 可携带，无此字段时禁止提前续算。
+    SamplingParameters sampling{}; ///< 本代固定参数，仅 BeginRequest 可设置，后续批次按请求键查找。
 };
 
 /**

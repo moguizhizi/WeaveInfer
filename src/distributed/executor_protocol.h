@@ -111,14 +111,35 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 
 /** 仅在支持提前续算的初始化帧中使用，位于已接受步数之后。 */
 inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
+/** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
+inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
 /** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
+
+/** 按原始 FP64 位模式发送，避免温度和 Top-P 在协议传递中舍入。 */
+inline void PutSamplingDouble(std::vector<uint8_t> &out, double value) {
+    uint64_t bits;
+    static_assert(sizeof(bits) == sizeof(value));
+    std::memcpy(&bits, &value, sizeof(bits));
+    Put64(out, bits);
+}
+
+/** 读取原始 FP64 位模式，待参数齐全后再统一校验取值。 */
+inline double ReadSamplingDouble(BodyReader &in) {
+    const auto bits = in.U64();
+    double value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
 
 /** 仅传输当前命令需要的数据，不在 Decode 重发输入序列或设备地址。 */
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
+    const bool withSampling = !cmd.sampling.IsDefault();
+    if (withSampling && (cmd.op != ExecutorOp::BeginRequest || !cmd.sampling.Valid()))
+        throw std::invalid_argument("invalid request sampling parameters");
     if (cmd.guard && cmd.op != ExecutorOp::BeginRequest)
         throw std::invalid_argument("unexpected continuation guard");
     if (cmd.prefillLimit && (cmd.op != ExecutorOp::LoadModel || cmd.prefillLimit > 2048))
@@ -173,14 +194,21 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
             for (auto token : cmd.prompt) Put32(out, token);
-            if (cmd.step || cmd.guard) Put64(out, cmd.step);
+            if (cmd.step || cmd.guard || withSampling) Put64(out, cmd.step);
             if (cmd.guard) {
-                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16) / 4)
+                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withSampling ? 28 : 0)) / 4)
                     throw std::invalid_argument("oversized continuation guard");
                 Put32(out, kContinuationGuard);
                 Put64(out, cmd.guard->deadlineNs);
                 Put32(out, uint32_t(cmd.guard->eos.size()));
                 for (auto token : cmd.guard->eos) Put32(out, token);
+            }
+            if (withSampling) {
+                Put32(out, kSamplingParameters);
+                PutSamplingDouble(out, cmd.sampling.temperature);
+                Put32(out, cmd.sampling.topK);
+                PutSamplingDouble(out, cmd.sampling.topP);
+                Put32(out, cmd.sampling.seed);
             }
             break;
         case ExecutorOp::ExecuteBatch:
@@ -245,8 +273,16 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                 cmd.step = in.U64();
                 if ((cmd.step && cmd.key.generation <= 1) || (!cmd.step && in.Empty()) || cmd.step >= cmd.prompt.size())
                     throw std::runtime_error("invalid replay output count");
-                if (!in.Empty()) {
-                    if (in.U32() != kContinuationGuard) throw std::runtime_error("invalid continuation guard");
+                while (!in.Empty()) {
+                    const auto tag = in.U32();
+                    if (tag == kSamplingParameters) {
+                        cmd.sampling = {ReadSamplingDouble(in), in.U32(), ReadSamplingDouble(in), in.U32()};
+                        if (!cmd.sampling.Valid() || cmd.sampling.IsDefault())
+                            throw std::runtime_error("invalid sampling extension");
+                        break; // 采样参数必须是最后一段，Finish 拒绝重复段或尾部残留。
+                    }
+                    if (tag != kContinuationGuard || cmd.guard)
+                        throw std::runtime_error("invalid continuation guard");
                     auto &guard = cmd.guard.emplace();
                     guard.deadlineNs = in.U64();
                     auto count = in.U32();
@@ -496,7 +532,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || it->memoryStats || it->prefillLimit ||
+        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
+            it->memoryStats || it->prefillLimit ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||

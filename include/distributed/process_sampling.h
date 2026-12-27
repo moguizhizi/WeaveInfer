@@ -1,4 +1,5 @@
 #pragma once
+#include "distributed/sampling_parameters.h"
 
 #include <cstdint>
 #include <random>
@@ -14,6 +15,9 @@ struct GenerationOptions {
     double topP = 1.0;                 ///< 累计概率阈值。
     uint32_t seed = 0;                 ///< 请求级随机种子。
     std::vector<uint32_t> eosTokenIds; ///< 实际词表中的停止 ID。
+
+    /** 提取 Worker 按请求保留的数值参数，长度和停止条件分别管理。 */
+    SamplingParameters Sampling() const { return {temperature, topK, topP, seed}; }
 };
 
 /**
@@ -63,5 +67,14 @@ bool ValidSamplingParameters(const GenerationOptions &options);
  * @return 全局 Token ID。参数、词表大小或分数非法时抛出异常，不替换设备输出。
  */
 uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOptions &options, double uniform);
+
+/**
+ * 仅使用初始化时传入的固定采样参数，分数布局、抽样规则和异常语义与 SampleCpuReference 相同。
+ * @param logits 按全局 ID 排列的完整 FP32 [vocab] 有效分数。
+ * @param options 本请求当前分配持有的参数。
+ * @param uniform 当前步的 [0,1) 随机数，贪心诊断传零。
+ * @return 全局 Token ID。非法参数和分数抛异常。
+ */
+uint32_t SampleCpuRow(const std::vector<float> &logits, const SamplingParameters &options, double uniform);
 
 } // namespace weaveinfer::distributed

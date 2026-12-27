@@ -361,12 +361,12 @@ flowchart TD
 
 | 环节 | 现有实现 |
 | --- | --- |
-| 创建与初始化 | C++ 协调进程[按设备遍历 process_group.cpp:929](../../src/distributed/process_group.cpp#L929)，通过 [posix_spawn 创建工作进程 process_group.cpp:781](../../src/distributed/process_group.cpp#L781)。各工作进程[绑定 GPU tp_worker.cpp:74](../../tools/src/tp_worker.cpp#L74)，协调进程[等待全组初始化完成 process_group.cpp:962](../../src/distributed/process_group.cpp#L962) |
-| 运行监控 | 协调进程[检查工作进程退出和心跳 process_group.cpp:858](../../src/distributed/process_group.cpp#L858)。工作进程[监控父进程及控制连接 tp_worker.cpp:633](../../tools/src/tp_worker.cpp#L633)，父进程消失或连接断开时自行退出 |
-| 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1432](../../src/distributed/process_group.cpp#L1432)。工作进程[清理资源、应答并退出 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871) |
+| 创建与初始化 | C++ 协调进程[按设备遍历 process_group.cpp:1033](../../src/distributed/process_group.cpp#L1033)，通过 [posix_spawn 创建工作进程 process_group.cpp:885](../../src/distributed/process_group.cpp#L885)。各工作进程[绑定 GPU tp_worker.cpp:80](../../tools/src/tp_worker.cpp#L80)，协调进程[等待全组初始化完成 process_group.cpp:1066](../../src/distributed/process_group.cpp#L1066) |
+| 运行监控 | 协调进程[检查工作进程退出和心跳 process_group.cpp:962](../../src/distributed/process_group.cpp#L962)。工作进程[监控父进程及控制连接 tp_worker.cpp:700](../../tools/src/tp_worker.cpp#L700)，父进程消失或连接断开时自行退出 |
+| 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1552](../../src/distributed/process_group.cpp#L1552)。工作进程[清理资源、应答并退出 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955) |
 | 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:411](../../src/distributed/process_group.cpp#L411)，[尝试终止并限时回收整组工作进程 process_group.cpp:361](../../src/distributed/process_group.cpp#L361) |
 
-现有协调入口仍直接调用 [Qwen3 生成循环 tp_generate.cpp:158](../../tools/src/tp_generate.cpp#L158)，工作进程也直接创建[具体执行器 tp_worker.cpp:192](../../tools/src/tp_worker.cpp#L192)。迁移时，模型执行器选择、权重加载与卸载按[统一模型执行接口](#model-executor)接入，相关控制指令纳入[公共进程通信协议](#ipc-protocol)。单次请求的取消与资源回收留在[请求生命周期管理](#request-lifecycle-design)中讨论。
+Qwen3 协调入口仍使用[原生成循环 tp_generate.cpp:182](../../tools/src/tp_generate.cpp#L182)。普通 TP 的 C++ Worker 在[分片识别后选择执行器 tp_worker.cpp:197](../../tools/src/tp_worker.cpp#L197)，通过[统一模型执行接口](#model-executor)执行七项操作。旧控制帧和 CPU 采样保持兼容，公共协调流程的迁移由 [TP-04B18](../../project/TODO.md#tp-04b18) 单独跟踪。
 
 </details>
 
@@ -437,9 +437,9 @@ flowchart TD
 
 | 范围 | 正常结束时机 | 资源处理 |
 | --- | --- | --- |
-| 请求 | 生成完成或取消 | 解除本次请求的页引用，归还线性状态槽。常驻服务保留模型权重，空闲时也可继续接单。参考 [qwen3_layer.cu:1484](../../src/distributed/qwen3_layer.cu#L1484) |
-| 模型 | 常驻会话关闭，或一次性推理任务完成 | 先清理执行器，再释放权重。现有流程见 [tp_generate.cpp:544](../../tools/src/tp_generate.cpp#L544)、[tp_generate.cpp:666](../../tools/src/tp_generate.cpp#L666) 和 [tp_worker.cpp:230](../../tools/src/tp_worker.cpp#L230) |
-| 工作进程 | 协调器关闭进程组 | 确认模型已卸载，销毁通信资源并退出。参考 [tp_worker.cpp:140](../../tools/src/tp_worker.cpp#L140) |
+| 请求 | 生成完成或取消 | 解除本次请求的页引用，归还线性状态槽。常驻服务保留模型权重，空闲时也可继续接单。参考 [qwen3_layer.cu:1539](../../src/distributed/qwen3_layer.cu#L1539) |
+| 模型 | 常驻会话关闭，或一次性推理任务完成 | 先清理执行器，再释放权重。现有流程见 [tp_generate.cpp:568](../../tools/src/tp_generate.cpp#L568)、[tp_generate.cpp:708](../../tools/src/tp_generate.cpp#L708) 和 [tp_worker.cpp:250](../../tools/src/tp_worker.cpp#L250) |
+| 工作进程 | 协调器关闭进程组 | 确认模型已卸载，销毁通信资源并退出。参考 [tp_worker.cpp:146](../../tools/src/tp_worker.cpp#L146) |
 
 正常停服依次结束请求、[卸载模型](#ipc-unload)、关闭进程组。强制终止时无法保证执行清理逻辑，验收需另查进程残留。首轮每个工作进程只服务一个模型，在线更新权重以及保留工作进程跨架构切换模型均留作可选扩展。
 
@@ -1902,7 +1902,7 @@ flowchart TD
 
 **分块预填充期间保持 `PREFILL`，普通分块边界不切换到 `NONE`。** 具体规则和逐轮示例见[第 7.5.2 节的图 10](#fig-chunked-prefill)，由 [TP-04L1](../../project/TODO.md#tp-04l1) 跟踪。
 
-Qwen3.5 线程后端已能在一次调度内分块处理长输入，见[公共循环 basellm.cpp:2618](../../src/models/basellm.cpp#L2618)和[模型专用循环 qwen3_5.cpp:18068](../../src/models/qwen3_5.cpp#L18068)。现有 Qwen3 普通 TP 进程后端恢复缓存前缀后，[一次提交剩余输入 qwen3_layer.cu:1244](../../src/distributed/qwen3_layer.cu#L1244)。
+Qwen3.5 线程后端已能在一次调度内分块处理长输入，见[公共循环 basellm.cpp:2618](../../src/models/basellm.cpp#L2618)和[模型专用循环 qwen3_5.cpp:18068](../../src/models/qwen3_5.cpp#L18068)。现有 Qwen3 普通 TP 进程后端恢复缓存前缀后，[一次提交剩余输入 qwen3_layer.cu:1296](../../src/distributed/qwen3_layer.cu#L1296)。
 
 <a id="chunked-prefill-policy"></a>
 
@@ -3049,7 +3049,7 @@ sequenceDiagram
 
 **WeaveInfer 公共进程后端取消执行器的“唯一活动请求”限制。** 同一推理副本允许多个请求同时运行。实际并发数由 C++ 调度器按[并发上限](#max-batch)和可用资源决定。上限设为 1 时仍走同一套多请求管理流程。见[图 58](#fig-multi-request-admission)。
 
-当前 Qwen3 普通 TP 执行器[只保存一份活动请求状态 qwen3_layer.cu:234](../../src/distributed/qwen3_layer.cu#L234)，[已有活动请求时拒绝再次开始 qwen3_layer.cu:1224](../../src/distributed/qwen3_layer.cu#L1224)。迁移时需同时调整调度器的准入依据和 Worker 的请求管理方式。
+当前 Qwen3 普通 TP 执行器[只保存一份活动请求状态 qwen3_layer.cu:236](../../src/distributed/qwen3_layer.cu#L236)，[已有活动请求时拒绝再次开始 qwen3_layer.cu:1259](../../src/distributed/qwen3_layer.cu#L1259)。迁移时需同时调整调度器的准入依据和 Worker 的请求管理方式。
 
 1. **取消正常准入前的全组同步状态查询。** B 进入候选批次前，协调器无需逐次询问所有 Worker 是否空闲。A 仍在解码也允许评估 B。见 [TP-04L3a](../../project/TODO.md#tp-04l3a)。
 2. **C++ 调度器依据已维护的状态和预算决定准入。** 在[调度与控制线程](#coordinator-threads)中，根据请求状态、各卡已上报的有效容量、已占用和已预留的额度，核对并发名额、Token 预算、KV 页及模型特有资源。按[首个实际分块](#admission-proposal)评估 B，暂时无法准入时保留其排队位置。
@@ -3510,7 +3510,7 @@ flowchart TD
 
 协调器停止为当前模型接单，完成请求收尾。各 Worker 确认相关计算、通信和缓冲区访问结束后，清理本卡执行器、模型工作区和权重。正常停服时，协调器再单独发送 `Shutdown` 关闭进程组，见[图 4](#fig-worker-lifecycle)。[模型休眠与唤醒](#model-sleep)留作独立扩展。
 
-现有 Qwen3 进程后端已采用[空消息体卸载请求 process_group.cpp:1119](../../src/distributed/process_group.cpp#L1119)，Worker 分别处理[卸载模型 tp_worker.cpp:834](../../tools/src/tp_worker.cpp#L834)和[关闭进程 tp_worker.cpp:871](../../tools/src/tp_worker.cpp#L871)。迁移时沿用这一分工，将卸载操作接入公共协议。
+现有 Qwen3 进程后端已采用[空消息体卸载请求 process_group.cpp:1239](../../src/distributed/process_group.cpp#L1239)，Worker 分别处理[卸载模型 tp_worker.cpp:918](../../tools/src/tp_worker.cpp#L918)和[关闭进程 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955)。迁移时沿用这一分工，将卸载操作接入公共协议。
 
 <a id="ipc-reply-correlation"></a>
 
@@ -3771,7 +3771,7 @@ flowchart TD
 | 清理缓存 `ClearCache` | 要清理的前缀范围 | 使对应的 KV 与线性快照一起失效，保留活动请求仍在使用的资源 |
 | [卸载模型 `UnloadModel`](#ipc-unload) | 当前执行器已绑定的模型，无需额外参数 | 确认请求和在途访问结束，释放模型持有的状态、工作区及权重 |
 
-**迁移时避免重复计算首块。** 现有 Qwen3 进程执行器在[恢复前缀后直接计算剩余输入 qwen3_layer.cu:1244](../../src/distributed/qwen3_layer.cu#L1244)，再通过[单步解码 qwen3_layer.cu:1251](../../src/distributed/qwen3_layer.cu#L1251)继续生成。接入统一接口时，初始化只报告已恢复的位置，未恢复的输入由后续批次计划安排。
+**Qwen3 兼容入口。** 旧协议的一条启动指令在 Worker 内分为[准备请求 qwen3_compat.h:93](../../src/distributed/qwen3_compat.h#L93)和[提交未命中后缀 qwen3_compat.h:100](../../src/distributed/qwen3_compat.h#L100)。回载取消仍保留可回收的上下文，禁止提交后缀。后续单步解码和无状态诊断同样进入[批次执行 qwen3_executor.cpp:127](../../src/distributed/qwen3_executor.cpp#L127)。诊断使用独立指令键，不读写活动请求的 KV 或生成进度。该兼容入口仍采用单活动请求，连续批处理另行接入。
 
 <a id="executor-selection"></a>
 
@@ -3788,7 +3788,7 @@ flowchart TD
 7. **未注册的模型明确报错。** 找不到创建函数时，Worker 报告加载失败及对应模型类型，该组不得报告就绪或接受请求。见 [TP-04B6](../../project/TODO.md#tp-04b6)。
 8. **公共流程保持模型无关。** 在已有公共能力范围内，新增模型只需提供适配、执行器和注册信息，调度器、协调器及 Worker 主流程无需新增模型专属判断。见 [TP-04M](../../project/TODO.md#tp-04m)。
 
-**当前实现与迁移目标。** 普通 TP 的 Worker 仍[直接持有 Qwen3 执行器 tp_worker.cpp:66](../../tools/src/tp_worker.cpp#L66)，可在[加载阶段 tp_worker.cpp:191](../../tools/src/tp_worker.cpp#L191)创建，也可在[计算时按需创建 tp_worker.cpp:435](../../tools/src/tp_worker.cpp#L435)。迁移后统一在加载时通过工厂创建。已有的[卸载清理 tp_worker.cpp:230](../../tools/src/tp_worker.cpp#L230)按公共接口接入。
+**普通 TP 的执行器选择。** Qwen3 的[工厂注册 qwen3_executor.cpp:273](../../src/distributed/qwen3_executor.cpp#L273)只接受稠密分片。兼容入口在[加载模型时创建执行器 tp_worker.cpp:201](../../tools/src/tp_worker.cpp#L201)，底层[本卡层实例 qwen3_executor.cpp:34](../../src/distributed/qwen3_executor.cpp#L34)仍按需建立。诊断与 PD 操作沿用同一份本卡权重及页池。卸载时[先结束活动请求 qwen3_compat.h:156](../../src/distributed/qwen3_compat.h#L156)，再[清理层实例和权重 qwen3_executor.cpp:254](../../src/distributed/qwen3_executor.cpp#L254)。Qwen2 MoE 不注册为稠密 Qwen3。
 
 <a id="fig-executor-selection"></a>
 
@@ -3983,7 +3983,7 @@ public:
 | `ReleaseInfo` | `RequestKey key`、`std::vector<ResourceRef> returned, detached` | 分别对应本次归还的独占使用权和解除的共享引用。引用按所属池及分配记录识别，不能只看物理地址 |
 | `StateQuery` | `QueryScope scope`、`std::optional<RequestId> uuid`、`std::optional<uint64_t> generation` | `RequestId` 沿用 16 字节 UUID。查本卡概况可省略请求，指定代次须同时指定 UUID |
 | `StateSnapshot` | `ModelStatus model`、`std::optional<RequestProgress> request`、`std::optional<ResourceUsage> usage` | 请求快照携带实际请求键和本卡已确认的 Token 数，未查询的部分留空 |
-| `ClearParams` | `CacheKind kind`、`std::variant<AllPrefixes, PrefixRange> scope` | 前缀选择明确给出缓存命名空间及目标前缀。空的选择范围不能隐式扩大成全部 |
+| `ClearParams` | `CacheKind kind`、`std::variant<PrefixRange, AllPrefixes, LayerPrefixes> scope` | 前缀选择明确给出缓存命名空间及目标前缀。兼容入口支持指定本卡层号。空的选择范围不能隐式扩大成全部 |
 | `ClearInfo` | `uint64_t invalidatedEntries, reclaimedPages, protectedPages` | 失效条目与实际回收页分别计数，物理页去重。执行器只报自己管理的部分，Worker 与公共缓存管理器核对后再反馈 |
 
 </details>
@@ -4103,7 +4103,7 @@ flowchart TD
 
 #### 每轮回传给协调器的数据量示例
 
-现有普通 TP 路径中，[Worker 将本卡分片编码为 FP32 分数 tp_worker.cpp:442](../../tools/src/tp_worker.cpp#L442)，[协调器汇总完整词表 process_group.cpp:517](../../src/distributed/process_group.cpp#L517)后在 CPU 上采样。默认 GPU 采样方案让分数留在设备端，普通生成只需向协调器报告选中的 Token 和必要的控制信息。
+Qwen3 普通 TP 兼容路径中，[Worker 将本卡分片编码为 FP32 分数 tp_worker.cpp:489](../../tools/src/tp_worker.cpp#L489)，[协调器汇总完整词表 process_group.cpp:621](../../src/distributed/process_group.cpp#L621)后在 CPU 上采样。默认 GPU 采样方案让分数留在设备端，普通生成只需向协调器报告选中的 Token 和必要的控制信息。
 
 假设词表有 150,000 项，每个请求本轮采样一次。下表只统计 Worker 到协调器的结果数据。CPU 路径按每个词表分数 4 字节计算，GPU 路径假设每个请求只回报一次 32 位 Token ID。采用十进制单位，1 KB 为 1,000 B，1 MB 为 1,000,000 B。
 
@@ -4907,7 +4907,7 @@ flowchart TD
 
 **WeaveInfer 进程后端的普通 TP 继续沿词表维度切分输出层 LM Head。** 权重矩阵每一行对应一个候选 Token。各卡保留所负责行的全部隐藏维度，使用相同的末位置隐藏向量计算各自范围的 Logits。各卡的有效行合起来完整覆盖词表，同一行只分配一次。见[图 94](#fig-vocab-layout)和 [TP-04AF](../../project/TODO.md#tp-04af)。
 
-现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:317](../../src/distributed/qwen3_shard_loader.cpp#L317) 确定词表范围，在 [qwen3_shard_loader.cpp:396](../../src/distributed/qwen3_shard_loader.cpp#L396) 加载对应的输出层权重行，在 [qwen3_layer.cu:930](../../src/distributed/qwen3_layer.cu#L930-L933) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 12.1 节](#sampling-placement)确定。
+现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:139](../../src/distributed/qwen3_shard_loader.cpp#L139) 确定词表范围，在 [qwen3_shard_loader.cpp:218](../../src/distributed/qwen3_shard_loader.cpp#L218) 加载对应的输出层权重行，在 [qwen3_layer.cu:956](../../src/distributed/qwen3_layer.cu#L956-L959) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 12.1 节](#sampling-placement)确定。
 
 <a id="fig-vocab-layout"></a>
 
@@ -4983,7 +4983,7 @@ flowchart TD
 
 **输出合并。** 每张卡用本地注意力结果和 O 分片算出完整隐藏维度的部分和。TP 组直接执行 AllReduce SUM，依赖完整输出的计算在组内各卡的贡献合并完成后继续。遵循[最小必要同步原则](#minimal-sync)，协调器不额外设置逐层屏障。合并结果由 [TP-04C2a](../../project/TODO.md#tp-04c2a) 单独验收。
 
-**移植参考。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:324](../../src/distributed/qwen3_shard_loader.cpp#L324)、[QKV 行切分 qwen3_shard_loader.cpp:420](../../src/distributed/qwen3_shard_loader.cpp#L420)、[O 列切分 qwen3_shard_loader.cpp:433](../../src/distributed/qwen3_shard_loader.cpp#L433)和[输出求和 qwen3_layer.cu:822](../../src/distributed/qwen3_layer.cu#L822)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
+**移植参考。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:146](../../src/distributed/qwen3_shard_loader.cpp#L146)、[QKV 行切分 qwen3_shard_loader.cpp:241](../../src/distributed/qwen3_shard_loader.cpp#L241)、[O 列切分 qwen3_shard_loader.cpp:256](../../src/distributed/qwen3_shard_loader.cpp#L256)和[输出求和 qwen3_layer.cu:853](../../src/distributed/qwen3_layer.cu#L853)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
 
 <a id="fig-full-attention-layout"></a>
 
@@ -5082,7 +5082,7 @@ flowchart TD
 
 **输出合并。** 每张卡的部分和都覆盖完整隐藏维度。TP 组通过一次 AllReduce SUM 将各卡的部分和逐元素相加，依赖完整输出的计算在求和完成后继续。各卡无需交换中间激活，协调器遵循[最小必要同步原则](#minimal-sync)，不增加逐层屏障。见 [TP-04C4b](../../project/TODO.md#tp-04c4b)。
 
-**移植参考。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:469](../../src/distributed/qwen3_shard_loader.cpp#L469-L477)和[本地计算与求和 qwen3_layer.cu:838](../../src/distributed/qwen3_layer.cu#L838-L846)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12190](../../src/models/qwen3_5.cpp#L12190-L12209)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
+**移植参考。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:291](../../src/distributed/qwen3_shard_loader.cpp#L291-L299)和[本地计算与求和 qwen3_layer.cu:864](../../src/distributed/qwen3_layer.cu#L864-L871)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12190](../../src/models/qwen3_5.cpp#L12190-L12209)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
 
 **适用范围。** 本项仅覆盖稠密 MLP。Qwen3.5 MoE 在 Attention DP/EP 下的专家分配与 Token 路由见[第 15.9 节](#parallel-weight-layout)。
 
@@ -5126,7 +5126,7 @@ flowchart TD
 
 **同步边界。** 当输入依赖上游投影的跨卡求和时，先满足该数据依赖。输入就绪后，各卡直接使用本地权重计算，归一化本身不增加跨卡通信或同步屏障。见[最小必要同步原则](#minimal-sync)、[本卡计算验证](../../project/TODO.md#tp-04c5a)和[同步边界验证](../../project/TODO.md#tp-04c5b)。
 
-**复用与移植。** Qwen3.5 执行器确定各组权重的布局，调用公共加载模块。布局参考 Qwen3.5 线程后端对[层内两组权重 qwen3_5.cpp:12075](../../src/models/qwen3_5.cpp#L12075-L12076)、[Q、K 权重 qwen3_5.cpp:12089](../../src/models/qwen3_5.cpp#L12089-L12090)、[线性注意力输出权重 qwen3_5.cpp:12127](../../src/models/qwen3_5.cpp#L12127)和[最终归一化权重 qwen3_5.cpp:12059](../../src/models/qwen3_5.cpp#L12059)的复制方式。GPU 端优先复用符合 Qwen3.5 数值语义的 CUDA C++ 算子，参考 Qwen3 进程后端的[隐藏向量归一化 qwen3_layer.cu:837](../../src/distributed/qwen3_layer.cu#L837)和[逐头归一化 qwen3_layer.cu:811](../../src/distributed/qwen3_layer.cu#L811-L812)。
+**复用与移植。** Qwen3.5 执行器确定各组权重的布局，调用公共加载模块。布局参考 Qwen3.5 线程后端对[层内两组权重 qwen3_5.cpp:12075](../../src/models/qwen3_5.cpp#L12075-L12076)、[Q、K 权重 qwen3_5.cpp:12089](../../src/models/qwen3_5.cpp#L12089-L12090)、[线性注意力输出权重 qwen3_5.cpp:12127](../../src/models/qwen3_5.cpp#L12127)和[最终归一化权重 qwen3_5.cpp:12059](../../src/models/qwen3_5.cpp#L12059)的复制方式。GPU 端优先复用符合 Qwen3.5 数值语义的 CUDA C++ 算子，参考 Qwen3 进程后端的[隐藏向量归一化 qwen3_layer.cu:863](../../src/distributed/qwen3_layer.cu#L863)和[逐头归一化 qwen3_layer.cu:837](../../src/distributed/qwen3_layer.cu#L837-L838)。
 
 <a id="fig-normalization-layout"></a>
 
@@ -5515,7 +5515,7 @@ flowchart TD
 
 **跨请求复用**按[单卡快照](../../project/TODO.md#tp-04h)和[多卡共同恢复](../../project/TODO.md#tp-04i)分别验收。按[第 16.4 节](#hybrid-multi-gpu)选定共同位置，各卡预留资源并恢复，确认所有参与卡准备成功后一起启用。回载执行失败另见[回载无法局部恢复时的处理](../../project/TODO.md#kv-19b)。
 
-当前[普通 TP 的长度协商 qwen3_layer.cu:346](../../src/distributed/qwen3_layer.cu#L346)可以处理连续覆盖，离散快照还需按[图 108](#fig-hybrid-common-position)验证共同位置。MTP 另需校验[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)，保留[原有分块 512 的差异记录](../../project/TODO.md#kv-20e12)。
+当前[普通 TP 的长度协商 qwen3_layer.cu:372](../../src/distributed/qwen3_layer.cu#L372)可以处理连续覆盖，离散快照还需按[图 108](#fig-hybrid-common-position)验证共同位置。MTP 另需校验[后继 Token qwen3_5.cpp:7208](../../src/models/qwen3_5.cpp#L7208)，保留[原有分块 512 的差异记录](../../project/TODO.md#kv-20e12)。
 
 <a id="fig-common-restore"></a>
 

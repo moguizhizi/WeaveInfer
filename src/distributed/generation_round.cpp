@@ -358,12 +358,18 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
         // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
-        if (Stopped(item, events)) continue;
+        if (Stopped(item, events)) {
+            TraceCounts("discard", request, cmd);
+            continue;
+        }
         if (ahead) request.Execute(cmd.key, 0, cmd.phase);
         if (!request.ForwardCompleted(cmd, reply.computed))
             throw std::runtime_error("obsolete generation batch response");
         TraceCounts("forward", request, cmd);
-        if (Stopped(item, events)) continue;
+        if (Stopped(item, events)) {
+            TraceCounts("discard", request, cmd);
+            continue;
+        }
         if (!cmd.step) continue;
         if (!request.Sampled(cmd.key, cmd.step)) throw std::logic_error("obsolete generation sample");
         TraceCounts("sample", request, cmd, reply.token);
@@ -464,8 +470,11 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 for (size_t i = 0; i < tail.size(); ++i) {
                     const auto &row = nextRound[i];
                     if (!tail[i]) {
-                        if (!Stopped(running.at(row.order), events))
+                        auto &item = running.at(row.order);
+                        if (!Stopped(item, events))
                             throw std::runtime_error("active continuation skipped");
+                        // 与已执行但结果失效的 discard 分开记录，不为跳过的行推进计算或生成计数。
+                        TraceCounts("skip", item.request, row.cmd);
                         continue;
                     }
                     plans.push_back(row.cmd);

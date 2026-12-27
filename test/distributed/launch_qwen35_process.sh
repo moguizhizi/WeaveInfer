@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --weights-only ]]; then
+    shift
+    name=qwen35_weights
+    runner=run_qwen35_weights.py
 elif [[ ${1:-} == --config-only ]]; then
     shift
     name=qwen35_config

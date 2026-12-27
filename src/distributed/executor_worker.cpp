@@ -1,5 +1,6 @@
 #include "executor_worker.h"
 #include "executor_protocol.h"
+#include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
@@ -15,7 +16,8 @@ ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDr
 }
 
 /**
- * 仅在显式采样诊断时在本地记录实际贪心输入，避免多行词表超出进程通信帧上限。
+ * 显式采样诊断时，使用同一行有效分数在 CPU 复核 GPU 贪心结果。
+ * 原始分数、设备 ID 和参考 ID 均留在本卡进程的诊断目录。分歧时保留证据并报错。
  * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
  * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
  * @param token 本行实际采样结果。
@@ -40,6 +42,15 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
     if (!file || std::fprintf(file.get(), "%d %u\n", source, unsigned(slot)) < 0 ||
         std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record worker sample mapping");
+
+    // 当前单卡入口只允许贪心，参考计算无需推进请求的随机数状态。
+    const auto reference = SampleCpuReference(scores, GenerationOptions{}, 0.0);
+    const auto cpu = dir + "/reference_" + stem + ".bin";
+    file.reset(std::fopen(cpu.c_str(), "wbx"));
+    if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
+        std::fwrite(&reference, sizeof(reference), 1, file.get()) != 1 || std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record CPU reference sample");
+    if (token != reference) throw std::runtime_error("GPU greedy sample differs from CPU reference");
 }
 
 /**

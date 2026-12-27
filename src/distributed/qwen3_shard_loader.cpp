@@ -25,7 +25,7 @@ using checkpoint::Integer;
 using checkpoint::ItemSize;
 using checkpoint::Multiply;
 using checkpoint::ReadAt;
-using checkpoint::ReadJson;
+using checkpoint::ReadModelConfig;
 
 /** 为模型特有的切分错误保留原有诊断前缀。 */
 void Require(bool condition, const std::string &message) {
@@ -317,7 +317,7 @@ Qwen3ShardLoader::Qwen3ShardLoader(const std::string &directory, int rank, int w
     Require(worldSize > 0 && rank >= 0 && rank < worldSize, "invalid rank/world size");
     // 保存绝对路径，调用方后续切换工作目录不能改变分片的来源文件。
     const fs::path root = fs::absolute(directory);
-    Json config = ReadJson(root / "config.json");
+    Json config = ReadModelConfig(root);
     impl->IndexDirectory(root, 2);
     impl->Build(config, rank, worldSize, model);
 }

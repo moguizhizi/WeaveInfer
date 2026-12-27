@@ -803,7 +803,9 @@ if (BUILD_PROCESS_TP)
 
     # 独立的 rank-local 权重加载组件；不链接 CUDA，也不启用模型 process 后端。
     add_library(weaveinfer_tp_weights STATIC
-        src/distributed/qwen3_shard_loader.cpp src/distributed/qwen35_checkpoint.cpp third_party/json11/json11.cpp)
+        src/distributed/qwen3_shard_loader.cpp
+        src/distributed/qwen35_config.cpp src/distributed/qwen35_checkpoint.cpp
+        third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)

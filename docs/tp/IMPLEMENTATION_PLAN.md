@@ -71,7 +71,7 @@ flowchart TD
 | 1.4 | 框架组，C++ | 3 | Worker 本地注册与工厂。未注册、重复注册、模型与变体不匹配均显式拒绝 |
 | 1.5 | 通信组，C++ | 3 | 下发加载与批次计划，按会话、序号和 Worker 匹配应答，检查短包和旧代次 |
 | 1.6 | 框架及模型组，C++、CUDA C++ | 4、5 | [拆分 Qwen3 初始化与首次前向](../../project/TODO.md#tp-04b16)，[接入七个公共操作](../../project/TODO.md#tp-04b17)，[统一协调器生成流程](../../project/TODO.md#tp-04b18)。保留现有通信、采样及取消语义，[单独回归 Qwen2 MoE](../../project/TODO.md#tp-04b19) |
-| 1.7 | 模型组，C++ | 3 | 解析嵌套文本配置、逐层注意力类型与尺寸，拒绝不匹配架构 |
+| 1.7 | 模型组，C++ | 3 | [解析文本配置、RoPE 和逐层注意力类型](#qwen35-config)，拒绝不匹配架构，结合第 1.8 项的文件头生成本卡加载计划 |
 | 1.8 | 加载组，C++ | 2 | 本地读取权重索引和张量，校验类型、区间和三维卷积布局 |
 | 1.9 | 模型组，C++、CUDA Runtime | 4、7、8 | 按层加载真实权重，核对词表、共享权重、缺失张量及失败清理 |
 | 1.10 | 资源组，C++、CUDA Runtime | 3 | 本卡显存申请、统计和预算接口，确认释放后恢复额度，保留专用池 |
@@ -107,7 +107,7 @@ flowchart TD
 | CLI、模型工厂、HTTP | Python 读取参数、聊天模板与分词，生成内部 UUID，传递取消信号和流式输出 | 正式入口的显式后端选择、原有请求 ID、会话异常清理。HTTP 还要核对断连和超时 |
 | 推理协调进程 | C++ 通过 JSON 接收请求，统一组织加载、Prefill 和 Decode 计划、采样结果交付、取消与各卡结束确认。通信适配层负责二进制控制帧 | 单卡请求初始化传一次输入。每个分块报告进度，只有末块和 Decode 采样。一个会话目前串行接收生成请求 |
 | 进程组与 Worker | C++ 校验会话和指令序号，匹配请求、代次和生成步。多卡控制事务按就绪顺序收帧，按 Rank 交付 | 仍保留事务锁。多批在途、独立通信线程和无关任务并发推进需单独验收 |
-| 权重文件 | C++ 公共模块核对 safetensors 单文件、分片索引、数据区间和类型。Qwen3.5 稠密执行器独立检查文本各层的形状，包含三维卷积 | 首轮支持 HF 标准分开存放的投影。文件头检查不读取张量内容，后续 HF 加载仍重新打开文件。多卡区间读取和预合并布局另验 |
+| 权重文件 | C++ 公共模块核对 safetensors 单文件、分片索引、数据区间和类型。Qwen3.5 稠密执行器独立检查文本各层形状和三维卷积，按 TP 规模和 Rank 规划切片 | 首轮支持 HF 标准分开存放的投影。文件头检查不读取张量内容，后续 HF 加载仍重新打开文件。多卡区间读取和预合并布局另验 |
 | Qwen3 普通 TP 兼容入口 | C++ Worker 根据已解析的稠密分片选择工厂，将旧指令交给七个公共接口。用会话和启动序号在组内关联各卡请求，校验上下文、进度、生成步与分片范围 | 单次和常驻生成均使用公共协调器。旧帧合并请求建立与首轮 Prefill，不传 UUID 和结束原因。CPU 保留逐请求随机流，后续 Decode 只发送上一步选中的 ID。仍限单活动请求 |
 | Qwen3 收尾和诊断 | C++ 进程组验证各卡应答，协调器用同一批收尾状态生成 KV 和 Graph 报告。取消及观察回调异常也要收尾 | 借用已加载组和 PD 操作后重新核对活动请求。无法确认的执行或收尾结果隔离，禁止复用或重发 |
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
@@ -119,15 +119,76 @@ flowchart TD
 
 ### 4.2 验收入口
 
-使用已有产物的两套脚本分别启动。下列脚本内部使用 `nohup`，启动时输出本次结果目录。构建目录、模型路径及实际编译架构通过环境变量提供。
+控制契约、[配置解析](#qwen35-config)与 GPU 生成分别启动。下列脚本内部使用 `nohup`，启动时输出本次结果目录。构建目录、模型路径及实际编译架构通过环境变量提供。
 
 ```bash
 test/distributed/launch_qwen35_process.sh --control-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
 
-- 主机侧共 50 例。公共协调流程占 9 例。1 例由 C++ 检查公共协议的分块、设备采样 ID 和收尾顺序。另 8 例由 C++ 正式进程组连接两个 Python 协议对端，覆盖固定种子采样、EOS、回调异常、生成中取消、回载取消、过期应答、收尾异常和借用已有组。对端只模拟控制消息和固定 FP32 分片，不能用来判断 GPU 数值正确性。
+- 主机侧控制契约共 50 例。公共协调流程占 9 例。1 例由 C++ 检查公共协议的分块、设备采样 ID 和收尾顺序。另 8 例由 C++ 正式进程组连接两个 Python 协议对端，覆盖固定种子采样、EOS、回调异常、生成中取消、回载取消、过期应答、收尾异常和借用已有组。对端只模拟控制消息和固定 FP32 分片，不能用来判断 GPU 数值正确性。
 - 其余 41 例中，8 例由 Python 枚举、C++ 通过兼容入口调用记录型执行器，核对七项操作、无状态诊断、回载取消与复用、计算失败、批次代次、分片范围、采样步和回收代次。另有 8 例使用固定的两层小模型文件，覆盖单文件、分片、截断、索引错配、非法类型、三维卷积轴序、缺失输出头和重复配置字段。其余检查消息截断、身份和步号错误、回收确认、重复消费、状态转换与跨卡收包。故障夹具令 Rank 0 只发送部分帧头，Rank 1 发出完整错误后保持存活，检查协调器能否在共同超时前报告 Rank 1 的错误。
 - Qwen3 正式 Worker 另用原有进程解码、前缀和生成回归，核对首个输出、跨页 Decode、图回放、活动请求清缓存、回载取消、重复收尾、卸载及重载。主机夹具不执行 GPU 计算，不能作为 [TP-04B17](../../project/TODO.md#tp-04b17) 和 [TP-04B18](../../project/TODO.md#tp-04b18) 的正式验收。
 - Qwen3.5 GPU 侧共 11 例。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
 - 报告按运行目录保存，核对 `exit_code`、`summary.json`、原始输出和各用例接受等级。控制用例通过不代表 GPU 通过，单卡通过也不能替代多卡、HTTP、并发、性能或发行包验收。
+
+<a id="qwen2-moe-compat"></a>
+
+### 4.3 Qwen2 MoE 兼容性回归
+
+第 1.6 项调整了普通 TP 的请求准备、执行器和生成协调流程。Qwen2 MoE 沿用原有普通 TP 指令和专用专家指令，两条路径都要和迁移前的进程程序对照。验收状态见[项目主表](../../project/TODO.md#tp-04b19)。
+
+| 模块 | 实现及职责 |
+| --- | --- |
+| [后台启动](../../test/distributed/launch_qwen2_moe_compat.sh) | Bash 使用 nohup 和 setsid 启动独立会话，保留命令、PID、标准输出、标准错误和退出码 |
+| [版本对照](../../test/distributed/run_qwen2_moe_compat.py) | Python 固定输入、依次启动两个版本的正式进程会话、检查执行证据并归档。复用同一份 Python 会话代码，仅切换原生程序 |
+| 普通 TP 与 Attention DP/EP | 已有 C++ 协调器分别负责普通 TP 生成和多副本联合步进。Worker 使用 CUDA C++、cuBLAS 和 NCCL 运行实际模型与通信 |
+| [专家层检查](../../test/distributed/run_qwen_moe_layer.py) | 已有 C++ 检查器通过进程组下发专用操作。Python 复用权重、专家编号、通信及生命周期检查，在版本对照时收集两版浮点输出 |
+
+使用两套已有的同架构 CUDA 构建，分别指定迁移前的 `BASELINE_BUILD` 和待测的 `BUILD`。两边均需包含 CMake 缓存、`weaveinfer_tp_worker`、`weaveinfer_tp_generate`、`weaveinfer_moe_generate` 和 `weaveinfer_moe_layer_check`。建议使用首次拆分请求准备前的提交 `246d9802` 作为基线。基线版本由运行者声明，报告另存当前仓库提交、程序路径及 SHA-256 摘要，无法仅凭文件名确认产物对应的源码版本。
+
+```bash
+test/distributed/launch_qwen2_moe_compat.sh \
+    --baseline-build "$BASELINE_BUILD" --baseline-revision 246d9802 \
+    --build "$BUILD" --devices 0,1
+```
+
+两个版本共用固定种子生成的两层 FP16 小模型，含 5 个路由专家，每个 Token 选择 2 个。共 19 对、含基线 38 例。
+
+| 验收对象 | 对数 | 核对内容 |
+| --- | ---: | --- |
+| [普通 TP](../../project/TODO.md#tp-04b19) | 9 | TP1 Eager、TP2 Eager、TP2 Graph 加前缀缓存，各执行 A、B、A |
+| [Attention DP/EP](../../project/TODO.md#tp-04b19a) | 6 | 双卡 Eager 和 Graph 加前缀缓存，两组都按副本 0、1、0 执行 A、B、A |
+| [专家层](../../project/TODO.md#tp-04b19b) | 3 | 完整层、单卡 3 个 Token 另一卡空闲的专家层、两卡各 1 个 Token 的索引路径 |
+| [异常拒绝](../../project/TODO.md#tp-04b19c) | 1 | 加载专家并行权重后误用稠密层接口，核对拒绝原因和进程组清理 |
+
+A、B 分别输入 33、17 个 Token，每次贪心生成 4 个 Token，关闭 EOS 截断。页长为 16，启用前缀缓存时第 3 次应恢复 32 个 Token。夹具没有文本分词器，使用可逆的十进制 Token 串对照。逐请求按 exact、top5、top5_near_tie 顺序判定，保留首次分歧与告警。专家张量单独比较最大绝对误差、平均绝对误差和超差元素数，阈值为 `0.008 + 0.008 × |基线值|`，超差单列 WARNING。
+
+在启动脚本输出的目录中检查 `exit_code`、`summary.json`、Markdown、CSV、XLSX 以及各组的 `baseline` 和 `candidate` 原始记录。缺少一侧结果、路径不符、生成三级均未通过或资源未回收均导致非零退出。通过范围仅限上述小模型与配置，不覆盖真实大模型、并发压力和性能。
+
+<a id="qwen35-config"></a>
+
+### 4.4 Qwen3.5 稠密文本配置与本卡加载计划
+
+按[设计第 14.1 节](QWEN35_PROCESS_MIGRATION.md#model-config-parsing)在 Worker 内完成配置解析。协调器接收层序标识、词表分片和能力信息，文件偏移及各层权重范围随模型实例留在本卡。
+
+| 模块 | 实现与职责 |
+| --- | --- |
+| [公共配置与索引](../../src/distributed/checkpoint_index.h) | C++ 读取本地 JSON，校验重复键、通用尺寸和 safetensors 文件头。既有 Qwen3 加载器复用同一入口，分别执行架构校验 |
+| [Qwen3.5 稠密适配器](../../src/distributed/qwen35_config.cpp) | C++ 解析平铺或嵌套文本配置、头数、位置编码及输入输出绑定。以显式层序为准，未提供时按全注意力间隔展开。拒绝误入的 MoE、量化配置和冲突字段 |
+| [本卡计划](../../src/distributed/qwen35_checkpoint.cpp) | C++ 从实际词表识别前缀，逐层核对形状，记录文件、字节偏移、源精度、全局形状、切分轴和有序区间。Q 与门控成对切分，线性 Q、K、V 和卷积按三段取用。明确绑定且无独立输出头时，输出引用输入词表 |
+| [单卡执行器](../../src/distributed/qwen35_executor.cpp) | C++ 在 GPU 加载前完成检查，按同版 HF 加载结果核对模型尺寸与层类型。预热通过后保存计划，跨请求用于检查逐层缓存，卸载时清空。CUDA C++ 的单卡前向沿用原路径 |
+| [服务入口](../../tools/weaveinfer/qwen3_process_chat.py) | Python 校验文本词表与请求边界。未显式指定 EOS 时优先读生成配置，再读文本配置，缺少该字段才读外层配置。合并分词器 EOS 并去重 |
+| [后台启动](../../test/distributed/launch_qwen35_process.sh)与[配置用例](../../test/distributed/run_qwen35_config.py) | Bash 分离会话并记录命令、PID 和退出码。Python 构造小型文件并保存报告。[C++ 主机检查器](../../test/distributed/executor_contract.cpp)调用正式解析入口，逐项检查计划和拒绝原因 |
+
+**执行边界。** 计划识别 `model.language_model.` 和 `model.`，现有单卡 HF 加载器仅接收前一种，遇到其他前缀会在读取权重内容前明确拒绝。多卡用例只检查范围，实际执行仍限 TP1、FP16、Eager。按计划读取本卡权重、共享显存和多卡前向分别见 [TP-04C7a](../../project/TODO.md#tp-04c7a)、[TP-04C6](../../project/TODO.md#tp-04c6) 和 [TP-04G](../../project/TODO.md#tp-04g)。
+
+两条命令独立生成结果目录。第一条仅验证 Python 服务入口，第二条使用已有的 `weaveinfer_executor_check`，均无需 GPU。
+
+```bash
+test/distributed/launch_qwen35_process.sh --config-only --service-only
+test/distributed/launch_qwen35_process.sh --config-only --build "$BUILD"
+```
+
+- [TP-04C1a](../../project/TODO.md#tp-04c1a) 共 8 例，固定分词结果，核对 EOS 来源、词表边界和架构拒绝。真实分词器及模型生成另验。
+- [TP-04C1](../../project/TODO.md#tp-04c1) 共 30 例。8 例合法配置覆盖平铺、嵌套、层序变化、位置编码、独立输出头、词表不均分以及 KV 分组与复制。22 例拒绝路径核对具体错误并检查失败时未覆盖原计划。文件内容使用零值，仅检查元数据。

@@ -18,11 +18,15 @@ using qwen35::DenseLayout;
 /** 对照模型计划检查加载器实际保留的张量，防止缺失输出投影导致层类型误判。 */
 void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseLayout &layout) {
     const auto &weights = model.weight.weight;
-    const std::string &root = Qwen3_5Model::language_prefix;
+    const auto &root = layout.prefix;
+    const auto &c = layout.config;
     const auto &embedding = weights.at(root + "embed_tokens.weight").dims;
-    if (model.block_cnt != int(plan.layerPlanId.size()) || embedding.size() != 2 ||
-        embedding[0] != int(plan.vocabSize) || embedding[1] != int(layout.hidden) ||
-        (!layout.tied && !weights.count("lm_head.weight")) ||
+    if (model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
+        model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
+        model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
+        throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
+    if (embedding.size() != 2 || embedding[0] != int(plan.vocabSize) || embedding[1] != int(c.hidden) ||
+        !weights.count(layout.output) ||
         (weights.count("lm_head.weight") && weights.at("lm_head.weight").dims != embedding))
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
@@ -30,7 +34,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         bool full = weights.count(prefix + "self_attn.o_proj.weight") != 0;
         bool linear = weights.count(prefix + "linear_attn.conv1d.weight") != 0;
         if (full == linear || full != (plan.layerPlanId[i] == 'F') ||
-            weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(layout.hidden), int(layout.mlp)})
+            weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
             throw std::invalid_argument("Qwen3.5 weight layout mismatch at layer " + std::to_string(i));
     }
 }
@@ -48,6 +52,7 @@ class DenseExecutor final : public IModelExecutor {
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
+    DenseLayout layout;                   ///< 本卡已核对的层序与张量范围，预热成功后发布，卸载时清空。
     std::unique_ptr<Request> current;     ///< 独占当前代次的缓存。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
     std::optional<ReleaseInfo> released;  ///< 最近一次成功归还的回执。
@@ -65,10 +70,10 @@ class DenseExecutor final : public IModelExecutor {
     /** 确认每个全注意力层的 K、V 位置相等，线性层已产生本次请求的两份设备状态。 */
     bool CacheReady(uint32_t end) const {
         const auto &layers = current->cache.pastKeyValues;
-        if (!end || layers.size() != plan.layerPlanId.size()) return false;
+        if (!end || layers.size() != layout.config.layers.size()) return false;
         for (size_t i = 0; i < layers.size(); ++i) {
             for (const auto *state : {&layers[i].first, &layers[i].second}) {
-                if (plan.layerPlanId[i] == 'F') {
+                if (layout.config.layers[i] == 'F') {
                     if (!state->isPagedKVCache || !state->pagedKVCacheData || state->pageLen != 128 ||
                         state->pageIndex.size() != (end + 127) / 128 ||
                         state->lastPageLen != int((end - 1) % 128 + 1)) return false;
@@ -82,8 +87,8 @@ class DenseExecutor final : public IModelExecutor {
 
     /** 首版独占本卡页池，结束回执必须有每层 K、V 两个池的实际归还证据。 */
     bool PagesReturned() const {
-        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
-            if (plan.layerPlanId[i] != 'F') continue;
+        for (size_t i = 0; i < layout.config.layers.size(); ++i) {
+            if (layout.config.layers[i] != 'F') continue;
             for (bool key : {true, false}) {
                 auto *pool = model->GetPagedKVCacheManager(int(i), key);
                 if (!pool) return false;
@@ -116,10 +121,12 @@ public:
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires TP1 FP16 eager and 2048 positions"};
         try {
-            DenseLayout layout;
-            plan = qwen35::ReadPlan(p, Qwen3_5Model::language_prefix, layout);
+            DenseLayout next;
+            auto info = qwen35::ReadPlan(p, next);
+            if (next.prefix != Qwen3_5Model::language_prefix)
+                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported text prefix for TP1 HF loader"};
             for (const auto &feature : p.required)
-                if (std::find(plan.enabled.begin(), plan.enabled.end(), feature) == plan.enabled.end())
+                if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
 
             // Worker 独立进程不继承旧线程 TP 拓扑和可选生成路径。
@@ -135,7 +142,7 @@ public:
             auto loaded = CreateLLMModelFromHF(p.modelDir, DataType::FLOAT16, -1, true);
             auto *q = dynamic_cast<Qwen3_5Model*>(loaded.get());
             if (!q || !q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
-            CheckWeights(*q, plan, layout);
+            CheckWeights(*q, info, next);
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);
             q->maxBatch = 1;
@@ -143,6 +150,8 @@ public:
             q->AutoWarmup();
             if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < 2048)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
+            plan = std::move(info);
+            layout = std::move(next);
             owner = std::move(loaded);
             model = q;
             return plan;
@@ -292,6 +301,8 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
         model = nullptr;
         owner.reset();
+        plan = {};
+        layout = {};
         ClearAllPagedCacheManagers();
         released.reset();
         return Done{};

@@ -25,10 +25,13 @@ def text_config(config):
         return config
     text = config.get("text_config", config)
     if (not isinstance(text, dict) or text.get("model_type", "qwen3_5_text") not in ("qwen3_5_text", "qwen3_5")
-            or text.get("num_experts", 0) or text.get("num_experts_per_tok", 0)
+            or any(source.get(key) is not None and (type(source[key]) is not int or source[key] != 0)
+                   for source in (config, text) for key in ("num_experts", "num_experts_per_tok"))
             or config.get("quantization_config") is not None or text.get("quantization_config") is not None
             or type(text.get("vocab_size")) is not int or not 0 < text["vocab_size"] <= 250000):
         raise ValueError("expected unquantized dense Qwen3.5 text config")
+    if "eos_token_id" not in text and "eos_token_id" in config:
+        return dict(text, eos_token_id=config["eos_token_id"])
     return text
 
 

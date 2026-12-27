@@ -1359,9 +1359,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                                            Clock::now() + std::chrono::milliseconds(timeout));
             if (command.op == ExecutorOp::LoadModel) {
-                protocol::CheckWarmupCapacity(command, messages.at(0).payload);
                 // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
-                auto replies = ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
+                return ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
                     ExecutorCommand unload{ExecutorOp::UnloadModel};
                     auto results = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply,
                         protocol::EncodeCommand(unload), Clock::now() +
@@ -1369,7 +1368,6 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                     if (results.size() != impl->children.size()) throw std::runtime_error("missing unload reply");
                     for (const auto &result : results) protocol::DecodeReply(unload, result.payload);
                 });
-                return std::move(replies.front());
             }
             if (command.op == ExecutorOp::ExecuteBatch && !command.release) {
                 auto results = protocol::DecodeGroupPlanReplies({command}, messages, impl->children.size());

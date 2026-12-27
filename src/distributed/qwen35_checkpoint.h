@@ -133,8 +133,9 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
  * 协调器只读取配置，逐卡重建预期范围并核对成功应答。调用方在整组通过前禁止接单。
  * @param cmd 原始加载命令，提供模型目录和架构注册键。
  * @param devices 按组内 Rank 排列的真实设备号。
- * @param replies 由通信连接关联到相同 Rank 的回执，缺失或不符合计划时抛异常。
+ * @param replies 由通信连接关联到相同 Rank 的回执。空项仅表示已验证的容量不足，
+ *                仍须检查其他卡的权重，禁止将分片错误降级为可重试的资源不足。
  */
 void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
-                           const std::vector<ExecutorReply> &replies);
+                           const std::vector<std::optional<ExecutorReply>> &replies);
 } // namespace weaveinfer::distributed::qwen35

@@ -106,7 +106,8 @@ struct ExecutorReply {
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
     std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
-    uint64_t kvPages{}; ///< 加载时本卡逐池确认的可用页数，区别于当前请求占用。兼容旧帧时零表示未上报。
+    uint64_t kvPages{}; ///< 单卡加载时为本卡页数。普通 TP 汇总时为各卡同等需求下的共同上限。旧单卡帧零表示未上报。
     std::vector<ResourceUsage> rankUsage; ///< 仅协调器聚合多卡批次时按组内编号保存各卡独立占用，不回写控制帧。
+    std::vector<uint64_t> rankKVPages; ///< 仅多卡加载汇总时按组内编号保存各卡同规格池上限，交给本副本调度器。
 };
 }

@@ -398,27 +398,30 @@ ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
 }
 
 void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
-                           const std::vector<ExecutorReply> &replies) {
+                           const std::vector<std::optional<ExecutorReply>> &replies) {
     Require(cmd.op == ExecutorOp::LoadModel && !devices.empty() && devices.size() <= 1024 &&
             devices.size() == replies.size(), "incomplete TP weight reports");
+    const auto loaded = std::find_if(replies.begin(), replies.end(), [](const auto &r) { return r.has_value(); });
+    if (loaded == replies.end()) return;
     const auto config = ReadDenseConfig({cmd.modelDir, cmd.modelType});
     // 文本前缀和可选的独立输出头由文件决定，必须整组一致。其余名称和全部范围独立推导。
-    const auto &first = replies.front().weights;
+    const auto &first = loaded->value().weights;
     auto contains = [&](const std::string &name) {
         return std::any_of(first.begin(), first.end(), [&](const ShardSlice &s) { return s.source == name; });
     };
     const std::string prefix = contains("model.embed_tokens.weight") ? "model." : "model.language_model.";
     const bool shared = config.tied && !contains("lm_head.weight");
     for (uint32_t rank = 0; rank < devices.size(); ++rank) {
+        if (!replies[rank]) continue;
         try {
             DenseLayout expected;
             expected.config = config;
             expected.prefix = prefix;
             expected.output = shared ? prefix + "embed_tokens.weight" : "lm_head.weight";
             PlanSources({devices[rank], rank, uint32_t(devices.size())}, expected);
-            Require(replies[rank].vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
-                    std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank].vocab));
-            CheckSlices(expected, replies[rank].weights);
+            Require(replies[rank]->vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
+                    std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank]->vocab));
+            CheckSlices(expected, replies[rank]->weights);
         } catch (const std::exception &e) {
             throw std::runtime_error("rank=" + std::to_string(rank) + " gpu=" +
                                      std::to_string(devices[rank]) + " " + e.what());

@@ -194,7 +194,7 @@ public:
                                   const std::function<bool()> &cancelled, int cancelFd,
                                   const std::function<void()> &collect);
     /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
-    ResidentKVLimit ResidentLimit() const { return limit; }
+    ResidentKVLimit ResidentLimit() const { return pools.Common(); }
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -238,7 +238,7 @@ private:
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
-    ResidentKVLimit limit;         ///< 仅加载成功后建立，卸载成功后失效。计算回执不覆盖。
+    ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
@@ -259,7 +259,7 @@ private:
     void Isolate(const RequestKey &key);
     /** 单卡加载时已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
-        return {limit, budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
+        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;

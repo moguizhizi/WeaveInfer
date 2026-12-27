@@ -3,7 +3,10 @@
 #include "distributed/admission_queue.h"
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -19,6 +22,49 @@ struct ResidentKVLimit {
     uint64_t Required(uint64_t tokens) const {
         if (!pageTokens) throw std::logic_error("missing KV page size");
         return tokens / pageTokens + (tokens % pageTokens != 0);
+    }
+};
+
+/**
+ * 调度器在模型加载后持有的本副本容量快照。当前各层 K、V 池已在卡内核实同规格，
+ * 每张卡保存一个上限。仅当每卡所需页数相同，才可用共同上限折算组批余量。
+ * 普通请求活动不改变快照，模型卸载后整体清空。
+ */
+class ResidentKVPools {
+    ResidentKVLimit common{};        ///< 各卡需求相同时可用的共同上限及每页 Token 数。
+    std::vector<uint64_t> capacities; ///< 按组内编号排列的本卡上限，空表示尚未取得有效容量。
+
+public:
+    ResidentKVPools() = default;
+
+    /**
+     * 核实副本回执并接管各卡上限，拒绝缺卡、未知容量和错误的共同上限。
+     * @param ranks 本副本参与计算的卡数。
+     * @param limit 加载回执的共同上限及本路径页长。
+     * @param pages 逐卡逻辑页数，单卡沿用不带列表的旧帧。
+     */
+    ResidentKVPools(size_t ranks, ResidentKVLimit limit, std::vector<uint64_t> pages)
+        : common(limit), capacities(std::move(pages)) {
+        if (ranks == 1 && capacities.empty()) capacities.push_back(limit.pages);
+        if (!ranks || capacities.size() != ranks || !common.pages || !common.pageTokens ||
+            *std::min_element(capacities.begin(), capacities.end()) != common.pages)
+            throw std::runtime_error("unconfirmed per-rank KV capacity");
+    }
+
+    /** 返回同等需求的共同上限，不包含当前动态占用。 */
+    ResidentKVLimit Common() const { return common; }
+
+    /**
+     * 逐卡核对最低需求，等于上限时允许通过，禁止用另一张卡的富余页抵扣。
+     * @param required 按组内编号返回该卡所需的逻辑页数，不触发 Worker 查询。
+     * @return 首个容量不足的组内编号，全部满足时为空。未确认容量不能作拒绝依据。
+     */
+    template<class Required>
+    std::optional<size_t> FirstExceeded(Required required) const {
+        if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
+        for (size_t rank = 0; rank < capacities.size(); ++rank)
+            if (required(rank) > capacities[rank]) return rank;
+        return std::nullopt;
     }
 };
 

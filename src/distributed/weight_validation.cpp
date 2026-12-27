@@ -4,35 +4,74 @@
 
 namespace weaveinfer::distributed {
 
-std::vector<ExecutorReply> ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<int> &devices,
-                                            const std::vector<protocol::Message> &messages,
-                                            const std::function<void()> &unload) {
+ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<int> &devices,
+                                const std::vector<protocol::Message> &messages, const std::function<void()> &unload) {
     if (cmd.op != ExecutorOp::LoadModel) throw std::logic_error("expected load command");
+    if (devices.empty() || devices.size() != messages.size())
+        throw std::runtime_error("LOAD_FAILED scope=Group incomplete TP weight reports");
+
+    const auto location = [&](size_t rank) {
+        return "rank=" + std::to_string(rank) + " gpu=" + std::to_string(devices[rank]) + " ";
+    };
+
+    // 先识别全部容量帧。未装载模型的 Worker 不能参与全组卸载，交由调用方回收整组进程。
+    std::optional<WarmupCapacityError> shortage;
+    std::vector<bool> unavailable(devices.size());
+    for (size_t rank = 0; rank < devices.size(); ++rank) {
+        try {
+            protocol::CheckWarmupCapacity(cmd, messages[rank].payload);
+        } catch (const WarmupCapacityError &error) {
+            unavailable[rank] = true;
+            // 任何一张卡装不下固定槽位时，缩小 Prefill 块都不能解决该问题。
+            if (!shortage || (error.slotsOnly && !shortage->slotsOnly)) {
+                const auto prefix = devices.size() == 1 ? std::string{} : location(rank);
+                shortage.emplace(prefix + error.what(), error.slotsOnly);
+            }
+        } catch (const std::exception &error) {
+            throw std::runtime_error("LOAD_FAILED scope=Group " + location(rank) + error.what());
+        }
+    }
+
     try {
-        if (devices.empty() || devices.size() != messages.size())
-            throw std::runtime_error("incomplete TP weight reports");
-        std::vector<ExecutorReply> replies;
-        replies.reserve(devices.size());
+        std::vector<std::optional<ExecutorReply>> replies(devices.size());
         for (size_t rank = 0; rank < devices.size(); ++rank) {
+            if (unavailable[rank]) continue;
             try {
-                replies.push_back(protocol::DecodeReply(cmd, messages[rank].payload));
-            } catch (const std::exception &e) {
-                throw std::runtime_error("rank=" + std::to_string(rank) + " gpu=" +
-                                         std::to_string(devices[rank]) + " " + e.what());
+                replies[rank] = protocol::DecodeReply(cmd, messages[rank].payload);
+                if (devices.size() > 1 && !replies[rank]->kvPages)
+                    throw std::runtime_error("missing loaded KV capacity");
+            } catch (const std::exception &error) {
+                throw std::runtime_error(location(rank) + error.what());
             }
         }
 
-        // 只为已接入公共加载协议的模型选择对应的配置校验器。旧协议各自核对。
+        // 容量不足不能掩盖其他卡的协议或分片故障。校验仍按原组规模和各卡的实际 Rank 计算。
         if (cmd.modelType == "qwen3_5") qwen35::ValidateWeightReports(cmd, devices, replies);
         else throw std::runtime_error("unregistered weight validator: " + cmd.modelType);
-        return replies;
+        if (shortage) throw *shortage;
+
+        auto result = std::move(replies.front().value());
+        if (devices.size() > 1) {
+            result.rankKVPages.reserve(devices.size());
+            result.rankKVPages.push_back(result.kvPages);
+            for (size_t rank = 1; rank < devices.size(); ++rank) {
+                const auto pages = replies[rank].value().kvPages;
+                result.rankKVPages.push_back(pages);
+                result.kvPages = std::min(result.kvPages, pages);
+            }
+        }
+        return result;
+    } catch (const WarmupCapacityError &) {
+        throw;
     } catch (const std::exception &error) {
         std::string reason = std::string("LOAD_FAILED scope=Group ") + error.what();
-        try {
-            unload();
-        } catch (const std::exception &cleanup) {
-            reason += "; unload unconfirmed: ";
-            reason += cleanup.what();
+        if (!shortage) {
+            try {
+                unload();
+            } catch (const std::exception &cleanup) {
+                reason += "; unload unconfirmed: ";
+                reason += cleanup.what();
+            }
         }
         throw std::runtime_error(reason);
     }

@@ -143,9 +143,10 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
-    if (backend.residentPageTokens && confirmed.kvPages)
-        limit = {confirmed.kvPages, backend.residentPageTokens};
-    if (budget.maxBatch > 1 && limit.pages < budget.maxBatch)
+    if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
+        pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
+                                std::move(confirmed.rankKVPages));
+    if (budget.maxBatch > 1 && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
 }
 
@@ -368,7 +369,7 @@ void ProcessGeneration::Unload() {
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
-    limit = {};
+    pools = {};
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
@@ -376,9 +377,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (!loaded) throw std::logic_error("no loaded model");
     if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
-    if (limit.pages) {
+    if (const auto limit = ResidentLimit(); limit.pages) {
         const auto required = limit.Required(prompt.size());
-        if (required > limit.pages) {
+        if (pools.FirstExceeded([required](size_t) { return required; })) {
             request.Finish(FinishReason::ERROR);
             if (request.Status() != RequestLifecycle::State::Finished)
                 throw std::logic_error("rejected request owns resources");

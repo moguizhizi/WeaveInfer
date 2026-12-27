@@ -340,7 +340,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
         if (reply.vocab != confirmed.vocab || reply.computed != cmd.start + cmd.count ||
-            reply.usage.slots != 1 || reply.usage.pages != limit.Required(reply.computed) ||
+            reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
             throw std::runtime_error("invalid generation batch progress");
@@ -399,7 +399,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
  */
 void ProcessGeneration::Advance(const GenerationEvents &events) {
     if (!loaded || uncertain || !backend.batch || backend.ranks != 1 || backend.fusedPrefill || backend.sample ||
-        !limit.pages || !confirmed.vocab || !events.done)
+        !ResidentLimit().pages || !confirmed.vocab || !events.done)
         throw std::logic_error("continuous generation unavailable");
 
     uncertain = true;

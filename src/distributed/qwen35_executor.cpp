@@ -19,6 +19,57 @@ using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
 
+/**
+ * 单卡稠密执行器加载时确定的线性注意力状态规格，所有线性层共用。
+ * 请求持有实际矩阵。设备内存由算子按 KV 或 VK 顺序读写，Data 的逻辑维度和步长不变。
+ */
+struct RecurrentLayout {
+    int heads{};     ///< 本卡 V 头数量，每头独立更新一份矩阵。
+    int keyDim{};    ///< 逻辑矩阵的行数 K。
+    int valueDim{};  ///< 逻辑矩阵的列数 V。
+
+    /**
+     * 核对本卡递归状态的逻辑形状、连续步长和实际存储容量。
+     * @param state 当前请求单层 FP16 活动矩阵，物理布局由转置标记决定。
+     * @return 可供进程单卡前向继续读写时返回 true。
+     */
+    bool Valid(const Data &state) const {
+        const uint64_t perHead = uint64_t(keyDim) * valueDim;
+        const uint64_t elements = uint64_t(heads) * perHead;
+        return heads > 0 && keyDim > 0 && valueDim > 0 && state.isLinearAttention && !state.isPagedKVCache &&
+               state.dataDevice == DataDevice::CUDA && state.cudaData && state.dataType == DataType::FLOAT16 &&
+               state.dims.size() == 4 && state.dims[0] == 1 && state.dims[1] == heads &&
+               state.dims[2] == keyDim && state.dims[3] == valueDim && state.strides.size() == 4 &&
+               state.strides[0] == elements && state.strides[1] == perHead &&
+               state.strides[2] == uint64_t(valueDim) && state.strides[3] == 1 &&
+               state.GetBytes() == elements * sizeof(uint16_t) && state.expansionSize == elements &&
+               state.expansionBytes == elements * sizeof(uint16_t);
+    }
+
+    /**
+     * 仅在诊断开启时按物理顺序保存原始 FP16 位模式，交由独立检查器还原逻辑坐标。
+     * @param file 本次前向独占的记录文件，由执行器关闭，设备读取或写入失败时抛出异常。
+     * @param layer 模型层号，从零开始。
+     * @param event 转换边界或实际完成更新的算子类型。
+     * @param state 当前层的借用矩阵，返回前结束读取，不保留设备指针。
+     */
+    void Write(std::FILE *file, int layer, Qwen3_5Model::RecurrentEvent event, const Data &state) const {
+        if (!Valid(state))
+            throw std::runtime_error("invalid Qwen3.5 recurrent layout at layer " + std::to_string(layer));
+
+        std::vector<uint16_t> data(state.expansionSize);
+        if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
+            cudaMemcpy(data.data(), state.cudaData, state.GetBytes(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            throw std::runtime_error("cannot read Qwen3.5 recurrent matrix at layer " + std::to_string(layer));
+
+        const uint64_t header[] = {uint64_t(layer), uint64_t(event), uint64_t(heads), uint64_t(keyDim),
+                                   uint64_t(valueDim), uint64_t(state.isLinearAttentionTransposed), state.GetBytes()};
+        if (std::fwrite(header, sizeof(header), 1, file) != 1 ||
+            std::fwrite(data.data(), sizeof(uint16_t), data.size(), file) != data.size())
+            throw std::runtime_error("cannot write Qwen3.5 recurrent matrix at layer " + std::to_string(layer));
+    }
+};
+
 /** 对照模型计划检查本卡实际保留的张量，校验通过后才能绑定注意力投影。 */
 void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseLayout &layout) {
     const auto &weights = model.weight.weight;
@@ -72,6 +123,8 @@ class DenseExecutor final : public IModelExecutor {
     std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
     qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
+    RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
+    std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::unique_ptr<Request> current;     ///< 独占当前代次的缓存。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
@@ -95,8 +148,7 @@ class DenseExecutor final : public IModelExecutor {
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto &[key, value] = layers[i];
             if (model->IsLinearAttentionLayer(int(i))) {
-                if (!convLayout.Valid(key) || value.dims.empty() ||
-                    value.dataDevice != DataDevice::CUDA || !value.cudaData) return false;
+                if (!convLayout.Valid(key) || !recurrentLayout.Valid(value)) return false;
                 continue;
             }
 
@@ -152,8 +204,9 @@ public:
             const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
             const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
             const uint64_t projection = channels + vWidth + 2ULL * config.valueHeads;
-            if (projection > INT32_MAX || channels * config.kernel > INT32_MAX)
-                throw std::invalid_argument("Qwen3.5 convolution dimensions exceed int32");
+            if (projection > INT32_MAX || channels * config.kernel > INT32_MAX ||
+                !config.keyDim || vWidth > uint64_t(INT32_MAX) / config.keyDim)
+                throw std::invalid_argument("Qwen3.5 linear attention dimensions exceed int32");
 
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
@@ -192,6 +245,8 @@ public:
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
+            recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
+            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
             convLayout = {int(channels), int(config.kernel), int(projection)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
             plan = info;
@@ -267,6 +322,7 @@ public:
         auto logits = std::make_shared<Data>();
         std::unique_ptr<qwen35::KVProbe> probe;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
         Qwen3_5Model::ProcessTrace trace;
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
@@ -282,6 +338,14 @@ public:
                     probe->BeforeAppend(layer, true, value);
                 };
             }
+            if (!recurrentTraceDir.empty()) {
+                recurrentFile.reset(std::fopen(tracePath(recurrentTraceDir, "recurrent").c_str(), "wbx"));
+                if (!recurrentFile) throw std::runtime_error("cannot create Qwen3.5 recurrent trace");
+                trace.recurrent = [this, &recurrentFile](
+                        int layer, Qwen3_5Model::RecurrentEvent event, const Data &state) {
+                    recurrentLayout.Write(recurrentFile.get(), layer, event, state);
+                };
+            }
             if (!convTraceDir.empty()) {
                 convFile.reset(std::fopen(tracePath(convTraceDir, "conv").c_str(), "wbx"));
                 if (!convFile) throw std::runtime_error("cannot create Qwen3.5 convolution trace");
@@ -292,7 +356,7 @@ public:
             }
 
             model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample,
-                                        (traceLayers || probe || convFile) ? &trace : nullptr);
+                                        (traceLayers || probe || convFile || recurrentFile) ? &trace : nullptr);
             if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
                 (sample && (logits->dataDevice != DataDevice::CUDA || !logits->cudaData ||
                  logits->dataType != DataType::FLOAT32 || logits->Count(0) != plan.vocabSize)))
@@ -312,6 +376,8 @@ public:
                 }
                 probe->Finish();
             }
+            if (recurrentFile && std::fclose(recurrentFile.release()) != 0)
+                throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
             if (convFile && std::fclose(convFile.release()) != 0)
                 throw std::runtime_error("cannot close Qwen3.5 convolution trace");
         } catch (const std::exception &e) {
@@ -408,6 +474,8 @@ public:
         kvTraceDir.clear();
         convLayout = {};
         convTraceDir.clear();
+        recurrentLayout = {};
+        recurrentTraceDir.clear();
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.reset();

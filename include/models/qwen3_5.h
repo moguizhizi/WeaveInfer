@@ -94,6 +94,16 @@ namespace weaveinfer {
          */
         bool IsLinearAttentionLayer(int layer) const;
 
+        /** 稠密进程本卡递归矩阵的诊断时机。取值仅用于本地记录，不跨进程传输。 */
+        enum class RecurrentEvent : uint32_t {
+            Before = 1,       ///< 即将实际转置，尚未更换设备指针。
+            Converted = 2,    ///< 设备转置已提交，布局标记已经更新。
+            Chunk = 3,        ///< 分块算子已按 [K,V] 更新状态，包括首次单 Token 输入。
+            Single = 4,       ///< 普通单步算子已按 [K,V] 更新状态。
+            Fused = 5,        ///< 融合单步算子已按 [V,K] 更新状态。
+            Unchanged = 6     ///< 可选转置未执行，保留原矩阵供普通单步算子使用。
+        };
+
         /** 本卡执行器为单次前向提供的可选诊断，模型不持有回调或跨轮保存张量。 */
         struct ProcessTrace {
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
@@ -101,6 +111,8 @@ namespace weaveinfer {
             std::function<void(int, const Data &, const Data &)> beforeAppend;
             // 线性层完成卷积后借用原始合并投影和活动窗口，末参标记是否实际走融合 Prefill。
             std::function<void(int, const Data &, const Data &, bool)> convHistory;
+            // 回调仅在当前层内借用矩阵，物理顺序以数据的转置标记为准，禁止保留指针。
+            std::function<void(int, RecurrentEvent, const Data &)> recurrent;
         };
 
         /**
@@ -110,7 +122,7 @@ namespace weaveinfer {
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
-         * @param trace 可选的本轮层序、写页和卷积窗口诊断，失败时不得使用其结果。
+         * @param trace 可选的本轮层序和三类缓存诊断，失败时不得使用其结果。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,

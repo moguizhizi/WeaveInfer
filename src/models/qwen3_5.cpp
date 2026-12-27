@@ -6214,9 +6214,60 @@ namespace weaveinfer {
         return false;
     }
 
+    /**
+     * 管理稠密进程一次前向中单层递归矩阵的物理顺序。
+     * 逻辑形状始终为 [1,V头数,K维度,V维度]。两个融合候选均读写 [V,K]，
+     * 仅在回退普通算子或切换到分块算子时才恢复 [K,V]。不持有矩阵或诊断对象。
+     */
+    struct Qwen35ProcessRecurrentStep {
+        using Event = Qwen3_5Model::RecurrentEvent;
+        int layer;  ///< 本轮正在执行的线性层号。
+        const Qwen3_5Model::ProcessTrace *trace;  ///< 本轮借用的诊断入口，空指针表示关闭。
+        bool unavailable = false;  ///< 可选转置失败后本层本步不再重试，下一步重新判断。
+
+        /**
+         * 在转换和算子执行边界核对物理顺序。普通推理不读回设备内容。
+         * @param event 本层即将转置、转置结果或实际使用的算子。
+         * @param state 本层借用的递归矩阵，算子完成后布局不一致则中止本次前向。
+         */
+        void Record(Event event, const Data &state) const {
+            if ((event == Event::Fused && !state.isLinearAttentionTransposed) ||
+                ((event == Event::Single || event == Event::Chunk) && state.isLinearAttentionTransposed)) {
+                throw std::runtime_error("unexpected Qwen3.5 recurrent layout at layer " + std::to_string(layer));
+            }
+            if (trace && trace->recurrent) trace->recurrent(layer, event, state);
+        }
+
+        /**
+         * 只在布局不匹配时调用现有 CUDA 转置，沿用其设备存储和释放规则。
+         * @param state 本卡活动递归矩阵，转置成功后设备指针和物理顺序一起更新。
+         * @param vk 融合单步要求 true，分块和普通单步要求 false。
+         * @return 可直接使用时返回 true。可选的 VK 转换未执行时返回 false，
+         *         必需的 KV 恢复失败则抛出异常，禁止继续使用错误顺序。
+         */
+        bool Prepare(Data &state, bool vk) {
+            if (state.isLinearAttentionTransposed == vk) return true;
+            if (vk && unavailable) return false;
+
+            Record(Event::Before, state);
+            const bool ready = vk ? Qwen35EnsureCudaLinearAttnStateTransposed(state)
+                                  : Qwen35EnsureCudaLinearAttnStateKVLayout(state);
+            if (!ready) {
+                if (!vk) throw std::runtime_error("cannot restore Qwen3.5 recurrent KV layout at layer " +
+                                                   std::to_string(layer));
+                unavailable = true;
+                Record(Event::Unchanged, state);
+                return false;
+            }
+            Record(Event::Converted, state);
+            return true;
+        }
+    };
+
     static bool Qwen35TryCudaLinearAttnSingleDecodeNormRecurrent(
             Data &q, Data &k, Data &v, Data &g, Data &b,
-            Data &normWeight, float eps, Data &lastRecurrentState, Data &coreAttnOut) {
+            Data &normWeight, float eps, Data &lastRecurrentState, Data &coreAttnOut,
+            Qwen35ProcessRecurrentStep *step = nullptr) {
         if (q.dataDevice != DataDevice::CUDA ||
             k.dataDevice != DataDevice::CUDA ||
             v.dataDevice != DataDevice::CUDA ||
@@ -6268,7 +6319,8 @@ namespace weaveinfer {
         SwapSingleTokenSeqHeadByReshape(g);
 
         float recurrentQScale = 1.0f / std::sqrt((float)q.dims.back());
-        bool stateLayoutReady = Qwen35EnsureCudaLinearAttnStateTransposed(lastRecurrentState);
+        bool stateLayoutReady = step ? step->Prepare(lastRecurrentState, true)
+                                     : Qwen35EnsureCudaLinearAttnStateTransposed(lastRecurrentState);
         bool fused = stateLayoutReady &&
             FastllmRecurrentGatedDeltaRuleNormTransposedFloat16(
                 q, k, v, g, b, normWeight, lastRecurrentState, coreAttnOut, eps, recurrentQScale
@@ -6277,7 +6329,7 @@ namespace weaveinfer {
             SwapSingleTokenSeqHeadByReshape(coreAttnOut);
             return true;
         }
-        if (stateLayoutReady) {
+        if (stateLayoutReady && !step) {
             Qwen35EnsureCudaLinearAttnStateKVLayout(lastRecurrentState);
         }
 
@@ -6292,7 +6344,8 @@ namespace weaveinfer {
     static bool Qwen35TryCudaLinearAttnSingleDecodeNormBaRecurrent(
             Data &q, Data &k, Data &v, Data &a, Data &b,
             Data &normWeight, Data &aLog, Data &dtBias,
-            float eps, Data &lastRecurrentState, Data &coreAttnOut) {
+            float eps, Data &lastRecurrentState, Data &coreAttnOut,
+            Qwen35ProcessRecurrentStep *step = nullptr) {
         if (q.dataDevice != DataDevice::CUDA ||
             k.dataDevice != DataDevice::CUDA ||
             v.dataDevice != DataDevice::CUDA ||
@@ -6357,7 +6410,8 @@ namespace weaveinfer {
         SwapSingleTokenSeqHeadByReshape(b);
 
         float recurrentQScale = 1.0f / std::sqrt((float)q.dims.back());
-        bool stateLayoutReady = Qwen35EnsureCudaLinearAttnStateTransposed(lastRecurrentState);
+        bool stateLayoutReady = step ? step->Prepare(lastRecurrentState, true)
+                                     : Qwen35EnsureCudaLinearAttnStateTransposed(lastRecurrentState);
         bool fused = stateLayoutReady &&
             FastllmRecurrentGatedDeltaRuleNormBaTransposedFloat16(
                 q, k, v, a, b, normWeight, aLog, dtBias, lastRecurrentState,
@@ -6367,7 +6421,7 @@ namespace weaveinfer {
             SwapSingleTokenSeqHeadByReshape(coreAttnOut);
             return true;
         }
-        if (stateLayoutReady) {
+        if (stateLayoutReady && !step) {
             Qwen35EnsureCudaLinearAttnStateKVLayout(lastRecurrentState);
         }
 
@@ -10505,6 +10559,8 @@ namespace weaveinfer {
                 }
 #endif
 
+                Qwen35ProcessRecurrentStep processStep{i, trace};
+                auto *recurrentStep = bound ? &processStep : nullptr;
                 bool isSingleTokenLinearDecode = bsz == 1 && seqlen == 1 &&
                                                  !firstProcessWindow && !pastKey.dims.empty();
                 bool canTryTwoTokenLinearDecode =
@@ -10600,7 +10656,8 @@ namespace weaveinfer {
                         ensureBaPostProcess();
                     }
                     if (batch == 1 && chunkPastValue->dims.size() > 0) {
-                        Qwen35EnsureCudaLinearAttnStateKVLayout(*chunkPastValue);
+                        if (recurrentStep) recurrentStep->Prepare(*chunkPastValue, false);
+                        else Qwen35EnsureCudaLinearAttnStateKVLayout(*chunkPastValue);
                     }
                     int keyBatchSize = 0;
                     int keySequenceLength = 0;
@@ -10983,7 +11040,7 @@ namespace weaveinfer {
                         *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
                         *requireLocal(weight[aLogName], aLogName),
                         *requireLocal(weight[dtBiasName], dtBiasName),
-                        rms_norm_eps, pastValue, coreAttnOut
+                        rms_norm_eps, pastValue, coreAttnOut, recurrentStep
                     );
                     if (!fusedSingleDecode) {
                         Qwen35CudaSigmoidMambaSoftplus(cudaRunner, b, a,
@@ -10993,10 +11050,11 @@ namespace weaveinfer {
                         fusedSingleDecode = Qwen35TryCudaLinearAttnSingleDecodeNormRecurrent(
                             q, k, v, g, b,
                             *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
-                            rms_norm_eps, pastValue, coreAttnOut
+                            rms_norm_eps, pastValue, coreAttnOut, recurrentStep
                         );
                     }
                     if (!fusedSingleDecode) {
+                        if (recurrentStep) recurrentStep->Prepare(pastValue, false);
                         Qwen3CudaRMSNorm(cudaRunner, q, *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
                                          rms_norm_eps, q);
                         Qwen3CudaRMSNorm(cudaRunner, k, *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
@@ -11010,6 +11068,10 @@ namespace weaveinfer {
                         Qwen35CudaRecurrentGatedDeltaRule(cudaRunner, q, k, v, g, b,
                                                           pastValue, coreAttnOut, recurrentQScale);
                         SwapSingleTokenSeqHeadByReshape(coreAttnOut);
+                    }
+                    if (recurrentStep) {
+                        recurrentStep->Record(fusedSingleDecode ? RecurrentEvent::Fused : RecurrentEvent::Single,
+                                              pastValue);
                     }
                 } else if (canTrySmallSpeculativeLinearDecode) {
                     bool fusedSmallDecode = false;
@@ -11241,6 +11303,7 @@ namespace weaveinfer {
                     coreAttnOut.Reshape({1, batch, coreAttnOut.dims[1], coreAttnOut.dims[3]});
                 } else {
                     runChunkLinearAttention();
+                    if (recurrentStep) recurrentStep->Record(RecurrentEvent::Chunk, pastValue);
                 }
                 std::vector<int> zShape =
                     {bsz, seqlen, localValueHeads, head_v_dim};

@@ -398,7 +398,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04G1](#tp-04g1) | [16.4 TP 各卡的缓存分片归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-multi-gpu) | 已确认各卡按计算分片独立管理缓存，待实现 | 待验证 | 未验收 | 按层对照各卡分片计划，核对 KV 头、卷积通道和递归矩阵对应的 V 头，覆盖全注意力 KV 头按需复制 |
 | [TP-04G2](#tp-04g2) | [16.4 TP 请求的公共计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-multi-gpu) | 已确认收齐所需结果后每段只计一次，待实现 | 待验证 | 未验收 | 核对所需结果未齐时不确认该段，乱序或重复反馈不重复累计 Token 数 |
 | [TP-04H](#tp-04h) | Qwen3.5 单卡进程前缀恢复 | 待实现 | 待验证 | 未验收 | 校验完整的混合状态与无复用基准 |
-| [TP-04I](#tp-04i) | [16.4 Qwen3.5 跨进程共同恢复位置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已确认选取请求边界内的最大共同有效位置，待实现 | 待验证 | 未验收 | 核对 TP2 离散快照交集和无共同位置时的重算，关联 [KV-17A](#kv-17a) |
+| [TP-04I](#tp-04i) | [16.4 Qwen3.5 多卡前缀恢复位置协商](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已确认由同一 TP 组的 Worker 自行协商最大共同有效位置，待实现 | 待验证 | 未验收 | 核对 TP2 离散快照交集、请求边界和空交集，确认选取位置无需经协调器往返。关联 [KV-17A](#kv-17a) |
 | [TP-04J](#tp-04j) | [20.5 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
 | [TP-04J1](#tp-04j1) | [20.5 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
 | [TP-04J2](#tp-04j2) | [20.5 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
@@ -630,7 +630,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S24](#tp-04s24) | [共享前缀快照只读](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已确认共享快照只读，待落实 | 待验证 | 未验收 | 不同请求从同一前缀继续生成时，各自的写入不得改变共享快照中的 KV、卷积历史和递归状态 |
 | [TP-04S25](#tp-04s25) | [前缀快照底层存储回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefix-cache-ownership) | 已确认三项回收条件，待落实 | 待验证 | 未验收 | 只有条目已淘汰、全部引用已解除且相关设备访问已结束，本卡才能回收快照存储 |
 | [TP-04S26](#tp-04s26) | [模型特有资源的缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-state-caching) | 已确认六项设计，待落实。涵盖[管理职责](#tp-04s26a)、[保存方式](#tp-04s26b)、[保存时机](#tp-04s26c)、[一致性](#tp-04s26d)、[恢复](#tp-04s26e)和[淘汰](#tp-04s26f) | 待验证 | 未验收 | [写时复制](#tp-04s26b1)另行讨论。单卡和跨进程恢复分别见 [TP-04H](#tp-04h)、[TP-04I](#tp-04i) |
-| [TP-04S26A](#tp-04s26a) | [13.5.1 缓存管理职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles) | 已确认三个模块的职责，待落实 | 待验证 | 未验收 | 核对公共缓存管理器管理索引、引用和淘汰，执行器生成并解释快照，协调器确定多卡共同可恢复位置 |
+| [TP-04S26A](#tp-04s26a) | [13.5.1 缓存管理职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles) | 已确认本卡校验、Worker 组内协商与协调器核对结果的分工，待落实 | 待验证 | 未验收 | 核对缓存管理器维护索引、引用和淘汰，执行器校验快照，Worker [自行协商位置](#tp-04i)，协调器核对实际恢复结果 |
 | [TP-04S26B](#tp-04s26b) | [13.5.2 缓存保存方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-storage) | 已确认沿用线程后端的保存方式，待落实 | 待验证 | 未验收 | 命中本卡已有完整 KV 页时共享引用。卷积历史和递归状态分别复制快照，恢复到请求独立的可写状态 |
 | [TP-04S26B1](#tp-04s26b1) | [线性状态的写时复制优化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-cow) | 后续待讨论 | 待确定验证方案 | 未验收 | 评估卷积历史和递归状态是否适合写时复制。当前迁移沿用独立复制快照 |
 | [TP-04S26C](#tp-04s26c) | [13.5.3 快照间隔单位与页对齐](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing) | 已确认优先按 Token 配置并兼容按页配置，待落实 | 待验证 | 未验收 | 按实际 KV 页长校验，核对两种单位换算和未对齐输入 |
@@ -2074,7 +2074,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04i"></a>
 
-**TP-04I｜跨进程共同恢复位置**　2026-12-26 用户确认[第 16.4 节的共同恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)。按[图 108](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) 构造 TP2 请求，两卡 KV 均覆盖前 768 个 Token，可恢复位置分别为 {256, 768} 和 {256, 512}。核对选定位置为 256，从第 257 个 Token 续算。另覆盖多个共同位置时选取请求边界内的最大值，以及无交集时从头计算。各卡恢复成功后共同启用见 [TP-04W2](#tp-04w2)，恢复失败后的清理见 [TP-04S26E](#tp-04s26e)，执行中回载失败另见 [KV-19B](#kv-19b)。
+**TP-04I｜Qwen3.5 多卡前缀恢复位置协商**　2026-12-26 用户确认[第 16.4 节的共同恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)。2026-12-27 用户确认由同一 TP 组的 Worker 自行协商共同恢复位置。沿正式进程入口核对各 Worker 的候选集合、协商结果及进程间指令，确认无需向协调器提交候选集合或等待其下发选定位置。协调器仍核对各卡实际恢复结果。
+
+按[图 108](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)构造 TP2 请求，两卡 KV 均覆盖前 768 个 Token，可恢复位置分别为 {256, 768} 和 {256, 512}。核对两卡均选定 256，从第 257 个 Token 续算。另覆盖多个共同位置时选取请求边界内的最大值、单卡无命中仍参与协商和交集为空时从头计算。通信异常按 [TP-04S8](#tp-04s8) 处理，不得当作空交集。各卡恢复成功后共同启用见 [TP-04W2](#tp-04w2)，恢复失败后的清理见 [TP-04S26E](#tp-04s26e)，执行中回载失败另见 [KV-19B](#kv-19b)。
 
 <a id="tp-04j"></a>
 
@@ -2487,7 +2489,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l18d"></a>
 
-**TP-04L18d｜缓存失效或恢复失败后的预算重算**　覆盖前缀失效和单卡部分恢复失败。核对各卡按[恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore)安全清理本次新增引用与私有状态，执行器校验有效位置，协调器选取共同恢复位置。沿用[图 41](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) 的输入和页长，假设本轮可安排全部剩余输入且有效前缀均驻留本卡。回退至 2048 个 Token 时应重算为 4096 个计算 Token、每池新增 32 页。无共同前缀时应为 6144 个计算 Token、每池新增 48 页。调度器应按更新后的需求重新判断准入。
+**TP-04L18d｜缓存失效或恢复失败后的预算重算**　覆盖前缀失效和单卡部分恢复失败。核对各卡按[恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore)安全清理本次新增引用与私有状态，执行器校验有效位置，各 Worker [重新协商共同恢复位置](#tp-04i)。沿用[图 41](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) 的输入和页长，假设本轮可安排全部剩余输入且有效前缀均驻留本卡。回退至 2048 个 Token 时应重算为 4096 个计算 Token、每池新增 32 页。无共同前缀时应为 6144 个计算 Token、每池新增 48 页。调度器应按更新后的需求重新判断准入。
 
 <a id="tp-04l19a"></a>
 
@@ -3038,7 +3040,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s26a"></a>
 
-**TP-04S26A｜缓存管理职责**　2026-12-24 用户确认[第 13.5.1 节职责划分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles)。对照[图 86](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cache-roles)核对本卡公共缓存管理器管理前缀索引、KV 页、引用、快照持有和淘汰，模型执行器生成、保存、校验和恢复模型特有状态，推理协调器按各卡报告的有效位置确定[共同恢复位置](#tp-04i)。沿用[资源所有权原则](#tp-04s12)。
+**TP-04S26A｜缓存管理职责**　2026-12-24 用户确认[第 13.5.1 节职责划分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles)，2026-12-27 将[共同恢复位置的选择](#tp-04i)交给参与请求的 Worker。对照[图 86](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cache-roles)核对本卡公共缓存管理器管理前缀索引、KV 页、引用、快照持有和淘汰，模型执行器生成、保存、校验和恢复模型特有状态，各 Worker 直接协商，推理协调器核对实际恢复长度与结果。沿用[资源所有权原则](#tp-04s12)。
 
 <a id="tp-04s26b"></a>
 

@@ -167,12 +167,13 @@ def audit_device(directory, vocab, tokenizer, row):
      */"""
     import numpy as np
     from generation_alignment import compare_generation_all
-    from run_generation_budget import audit_budget, check_frames
+    from run_generation_budget import audit_budget, audit_continuations, check_frames
     from qwen35_batch import SAMPLE
 
     log = (directory / "session" / "native.stderr.log").read_text()
     loaded = row["ready"]["startup_attempts"][-1]
     slots = loaded["max_batch"]
+    row["continuations"] = audit_continuations(log)
     row["budgets"] = audit_budget(log, (slots, loaded["max_batched_tokens"],
                                          row["ready"]["kv_capacity"]["max_available_pages"], slots))
     frames = row["frames"] = [list(map(int, line.split()[1:])) for line in log.splitlines()

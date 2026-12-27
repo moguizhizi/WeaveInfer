@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
@@ -1288,8 +1289,9 @@ void CheckRoundStartup(const std::string &mode) {
  * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
  * @param mode 启动、调度、抢占、诊断或异常路径。
  * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
+ * @param preview 在明确等到控制线程准备候选后才发布主机回执，复核计划采用与撤销边界。
  */
-void RunRoundCase(const std::string &mode, json11::Json::object &report) {
+void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false) {
     if (mode == "round_slot_retry" || mode == "round_warmup_retry" ||
         mode == "round_fixed" || mode == "round_slot_identity") {
         CheckRoundStartup(mode);
@@ -1394,8 +1396,50 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         };
     }
 
-    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget}, {priority});
     GenerationEvents events;
+    std::function<void()> publish;
+    std::map<uint32_t, std::pair<size_t, ExecutorCommand>> candidates;
+    int drafted = 0, adopted = 0;
+    if (preview) {
+        events.wake = std::make_shared<SchedulerWake>();
+        backend.batchAsync = [&, run = backend.batch](const auto &plans, auto receipt) {
+            Require(!publish, "submitted a candidate before confirmation");
+            auto result = std::make_shared<std::promise<std::vector<ExecutorReply>>>();
+            auto future = result->get_future();
+            publish = [result, receipt, replies = run(plans)]() mutable {
+                result->set_value(std::move(replies));
+                receipt->Publish();
+            };
+            return future;
+        };
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            Require(bool(publish), "missing pending batch");
+            publish();
+            publish = {};
+            std::unique_lock<std::mutex> lock(events.wake->mutex);
+            Require(receipt.Ready(lock), "wrong delayed receipt");
+            return true;
+        };
+        events.continuation = [&](uint32_t id, const ExecutorCommand &cmd, bool reuse) {
+            Require(bool(publish) != reuse && id == number(cmd) && active.at(id) == cmd.key.generation,
+                    "incorrect candidate ownership or timing");
+            if (!reuse) {
+                const auto previous = candidates.find(id);
+                Require(previous == candidates.end() || previous->second.first < frames.size(), "duplicate draft");
+                candidates.insert_or_assign(id, std::make_pair(frames.size(), cmd));
+                report["drafted"] = ++drafted;
+                return;
+            }
+            const auto &row = candidates.at(id);
+            const auto &old = row.second;
+            Require(row.first == frames.size() && old.key == cmd.key && old.start == cmd.start &&
+                    old.phase == cmd.phase && old.count == cmd.count && old.step == cmd.step &&
+                    !(id == 2 && (cancelled || mode == "round_eos")), "obsolete continuation");
+            candidates.erase(id);
+            report["adopted"] = ++adopted;
+        };
+    }
+    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget}, {priority});
     if (asyncRelease) {
         events.wake = std::make_shared<SchedulerWake>();
         events.wait = [&](const WorkerReceipt &receipt, auto) {
@@ -1439,6 +1483,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         const auto expected = endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
             "invalid generation batch size" : "invalid generation batch progress";
         Require(detail == expected && finished.empty() && frames.size() == 1, "wrong failure boundary");
+        if (preview) Require(drafted == 2 && !adopted && !publish, "candidate survived failed batch");
         if (corrupt) Require(streamed.empty() && frames.front().size() == 2, "delivered part of invalid batch");
         if (endFailure) {
             const auto failure = session.CleanupFailure().value();
@@ -1464,6 +1509,12 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
     }
     session.RequireIdle();
     session.Unload();
+    if (preview) {
+        Require(!publish, "pending work at shutdown");
+        if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
+        else Require(drafted && adopted, "no confirmed continuation used");
+        if (cancelled || mode == "round_eos") Require(drafted > adopted, "stale candidate not discarded");
+    }
     const bool abort = cancelled || mode == "round_requeue_cancel";
     const bool observer = mode == "round_observer";
     Require(finished.size() == 2 && errors.size() == size_t(abort || observer) &&
@@ -1646,7 +1697,15 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     }
     if (caseName.rfind("budget_", 0) == 0) {
         Require(options.controlOnly, "budget checks require control-only");
-        budget_check::Run(caseName, report);
+        if (caseName.rfind("budget_next_", 0) == 0) {
+            const auto scenario = caseName.substr(12);
+            static const std::set<std::string> allowed = {
+                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace"
+            };
+            Require(allowed.count(scenario), "unknown candidate scenario");
+            RunRoundCase("round_" + scenario, report, true);
+            report["continuation_verified"] = true;
+        } else budget_check::Run(caseName, report);
         report["budget_verified"] = true;
         report["reaped"] = true;
         return;

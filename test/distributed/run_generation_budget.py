@@ -5,17 +5,93 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 TAG = "WEAVEINFER_GENERATION_BUDGET"
+NEXT = "WEAVEINFER_CONTINUATION"
 HOST = ("budget_shared", "budget_cancel", "budget_slots", "budget_tokens", "budget_pages", "budget_states",
-        "budget_growth", "budget_retract", "budget_tail", "budget_last")
+        "budget_growth", "budget_retract", "budget_tail", "budget_last",
+        "budget_next_rotation", "budget_next_mix", "budget_next_join", "budget_next_cancel", "budget_next_eos",
+        "budget_next_bad_position", "budget_next_recompute", "budget_next_trace")
 FIXTURES = ("same_remaining", "withdraw", "missing_submit", "extra_debit", "extra_slot", "extra_page",
             "extra_state", "stale_candidate", "early_release", "duplicate_row", "id_mismatch", "out_of_range",
             "bad_stage", "empty_log", "missing_plan", "missing_first", "stale_submit", "wrong_withdrawal",
-            "frame_tokens", "frame_count", "frame_missing", "frame_mismatch")
+            "frame_tokens", "frame_count", "frame_missing", "frame_mismatch",
+            "draft_only", "draft_reused", "draft_owner", "draft_generation", "draft_step",
+            "draft_duplicate", "draft_time", "draft_missing_plan")
 
 
 def check(condition, reason):
     if not condition:
         raise ValueError(reason)
+
+
+def audit_continuations(log):
+    """/**
+     * 按本轮提交、下轮试排、复核采用和计划登记的顺序核对诊断。允许整轮作废。
+     * @param log 单个常驻会话的原始标准错误，时间为协调进程的单调时钟纳秒数。
+     * @return 候选与采用记录。只反映主机计划时序，无法据此推断 GPU 运行区间。
+     */"""
+    records, drafts = [], {}
+    previous = submitted = 0
+    pending = None
+    for line in log.splitlines():
+        if line.startswith(TAG):
+            _, stage, sequence, *_ = line.split()
+            if pending is not None:
+                check(stage == "planned" and int(sequence) == pending, "missing adopted plan")
+                pending = None
+            if stage == "submit":
+                submitted += 1
+                drafts.clear()
+            continue
+        if not line.startswith(NEXT):
+            continue
+        fields = line.split()
+        check(len(fields) == 9 and fields[0] == NEXT and submitted and pending is None, "candidate framing")
+        _, kind, seq, gen, phase, start, count, step, ns = fields
+        seq, gen, start, count, step, ns = map(int, (seq, gen, start, count, step, ns))
+        check(0 < seq and 0 < gen and 0 <= start and count > 0 and step >= 0 and
+              (phase == "prefill" or (phase == "decode" and count == 1 and step > 1)), "invalid candidate")
+        check(ns >= previous, "candidate time")
+        previous = ns
+        identity = (gen, phase, start, count, step)
+        if kind == "draft":
+            check(seq not in drafts, "duplicate draft")
+            drafts[seq] = identity
+        else:
+            check(kind == "adopt" and drafts.get(seq) == identity, "candidate identity")
+            drafts[seq] = None
+            pending = seq
+        records.append([submitted, kind, seq, *identity, ns])
+    check(pending is None, "missing adopted plan")
+    return records
+
+
+def candidate_fixture(directory, name, row):
+    """/** 只变更同一份续算记录中的一个字段或事件，检查是否按预期拒绝。 */"""
+    lines = [f"{TAG} submit 0 1 1 2 1", f"{NEXT} draft 1 1 decode 128 1 2 100",
+             f"{NEXT} adopt 1 1 decode 128 1 2 110", f"{TAG} planned 1 1 1 2 1", f"{TAG} submit 0 1 1 2 1"]
+    reason = None
+    if name == "draft_only":
+        lines = lines[:2]
+    elif name == "draft_duplicate":
+        lines.insert(2, lines[1])
+        reason = "duplicate draft"
+    elif name == "draft_missing_plan":
+        lines.pop(3)
+        reason = "missing adopted plan"
+    elif name != "draft_reused":
+        fields = lines[2].split()
+        fields[{"draft_owner": 2, "draft_generation": 3, "draft_step": 7, "draft_time": 8}[name]] = "3"
+        lines[2] = " ".join(fields)
+        reason = "candidate time" if name == "draft_time" else "candidate identity"
+    log = "\n".join(lines)
+    (directory / "native.stderr.log").write_text(log)
+    try:
+        row["continuations"] = audit_continuations(log)
+    except ValueError as error:
+        check(reason and str(error) == reason, f"unexpected rejection: {error}")
+        row["rejected"] = str(error)
+        return
+    check(not reason and len(row["continuations"]) == (1 if name == "draft_only" else 2), "bad candidate verdict")
 
 
 def audit_budget(log, limits):
@@ -87,6 +163,8 @@ def check_frames(rounds, frames, tokens):
 
 def fixture(directory, name, row):
     """/** 注入单个字段或事件差异，检查原始记录及拒绝原因。 */"""
+    if name.startswith("draft_"):
+        return candidate_fixture(directory, name, row)
     steps = [["planned", 1, 2, 2047, 31, 2], ["candidate", 2, 2, 2047, 31, 2],
              ["admitted", 2, 1, 1535, 27, 1], ["planned", 2, 1, 1535, 27, 1],
              ["candidate", 3, 1, 1535, 27, 1], ["admitted", 3, 0, 0, 15, 0],
@@ -156,6 +234,15 @@ def probe(args, directory, row, *, peer=False):
     if name in ("budget_shared", "budget_cancel"):
         expected = [1, 1535] if name == "budget_cancel" else [1, 512, 1535]
         check(result.get("mixed") == expected and result.get("trace"), "wrong mixed submission")
+    if name.startswith("budget_next_"):
+        check(result.get("continuation_verified") is True, "missing candidate verdict")
+        drafted, adopted = result.get("drafted", 0), result.get("adopted", 0)
+        if name == "budget_next_trace":
+            check(not drafted and not adopted, "split batch used a draft")
+        elif name == "budget_next_bad_position":
+            check(drafted == 2 and not adopted, "broken response used a draft")
+        else:
+            check(drafted >= adopted > 0, "no confirmed candidate")
 
 
 if __name__ == "__main__":

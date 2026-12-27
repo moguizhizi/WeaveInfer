@@ -18,7 +18,9 @@ SEGMENTS = ((0, 128), (128, 2), (130, 1), (131, 1))
 BATCHES = (((1, 0, 128), (2, 0, 128)), ((2, 128, 2), (1, 128, 1)),
            ((2, 130, 1),), ((2, 131, 1),)) + tuple(((3, *part),) for part in SEGMENTS)
 REASONS = {"length": 3, "cancel": 4, "error": 6}
-HOST = ("zero", "overflow", "limit", "phase", "duplicate", "no_key", "no_generation", "trace", "op", "multiple")
+HOST = ("zero", "overflow", "limit", "phase", "duplicate", "no_key", "no_generation", "trace", "op", "multiple",
+        "query_hit", "query_missing", "query_stale", "query_wrong_owner", "query_dirty", "query_missing_live",
+        "query_slot", "query_scope", "query_suffix", "query_identity", "query_wrong_code", "query_short")
 FIXTURES = {
     "length": "", "cancel": "", "error": "", "state_warning": "",
     "wrong_owner": "release order", "double_free": "release order", "early": "release order",
@@ -28,6 +30,7 @@ FIXTURES = {
     "reset": "wrong forward input", "wrong_suffix": "wrong retiring input", "history": "modified prior KV",
     "wrong_sample": "wrong sample identity", "missing_segment": "missing or extra cache",
     "truncated": "short tensor", "nonfinite": "non-finite tensor",
+    "query_log_missing": "query evidence", "query_log_owner": "query evidence", "query_log_peer": "query evidence",
 }
 
 
@@ -49,6 +52,9 @@ def check_events(directory, name, mode, layers):
     rejected = [s for s in stdout if s.startswith("QWEN35_PEER_REJECTED")]
     if rejected != (["QWEN35_PEER_REJECTED 1 1"] if mode == "error" else []):
         raise ValueError("rejection evidence")
+    queries = [s for s in stdout if s.startswith("QWEN35_QUERY ")]
+    if queries != ["QWEN35_QUERY 2 2 mismatch", "QWEN35_QUERY 1 1 missing", "QWEN35_QUERY 2 1 live 130 1 2"]:
+        raise ValueError(f"query evidence: {queries}")
     events = [line for line in (directory / f"{name}.stderr.log").read_text().splitlines()
               if line.startswith(("QWEN35_LAYERS", "QWEN35_RELEASE"))]
     visited = ",".join(f"{i}{k}" for i, k in enumerate(layers))
@@ -190,7 +196,16 @@ def fixture(directory, name, mode):
         if rnd in (3, 7):
             log.append(f"QWEN35_RELEASE {ctx:02x}{'00' * 15} 1 {ctx} 3 132 2 0 0")
     rejected = (mode == "error" and name != "missing_rejection") or name == "extra_rejection"
-    (directory / f"{name}.stdout.log").write_text("QWEN35_PEER_REJECTED 1 1\n" if rejected else "")
+    queries = ["QWEN35_QUERY 2 2 mismatch", "QWEN35_QUERY 1 1 missing", "QWEN35_QUERY 2 1 live 130 1 2"]
+    if name == "query_log_missing":
+        queries.pop(1)
+    elif name == "query_log_owner":
+        queries[0] = "QWEN35_QUERY 1 2 mismatch"
+    elif name == "query_log_peer":
+        queries[2] = "QWEN35_QUERY 2 1 live 131 1 2"
+    if rejected:
+        queries.insert(1, "QWEN35_PEER_REJECTED 1 1")
+    (directory / f"{name}.stdout.log").write_text("\n".join(queries) + "\n")
     (directory / f"{name}.stderr.log").write_text("\n".join(log) + "\n")
     (directory / "results.txt").write_text("\n".join(replies) + "\n")
 

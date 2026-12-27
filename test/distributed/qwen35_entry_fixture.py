@@ -8,6 +8,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 
 def send(channel, message):
@@ -16,17 +17,160 @@ def send(channel, message):
     channel.sendall(struct.pack("!I", len(data)) + data)
 
 
+def deadline_responses(channel, model, report, cache, receive, reader):
+    """/**
+     * 检查原始外层时限和取消帧，模拟到期回执，再用同一连接交付下一次生成。
+     * @param channel 常驻协议套接字，生命周期由调用者管理。
+     * @param model 当前用例目录，保存实际接收到的消息。
+     * @param report 模拟后端和 Worker 身份。
+     * @param cache 已清理的本请求占用证据。
+     * @param receive 读取一个完整 JSON 帧。
+     * @param reader 供非法应答场景确认客户端断开。
+     */"""
+    mode = model.name.removeprefix("mux_round_deadline_")
+    if mode == "capability":
+        reader.read(1)
+        return
+    a = receive()
+    (model / "first.json").write_text(json.dumps(a))
+    (model / "first").touch()
+    if a["id"] != 1 or a["op"] != "generate" or "deadline_ns" in a["request"]:
+        raise ValueError("unexpected submission")
+    ns = a.get("deadline_ns")
+    if mode in ("legacy", "unsolicited"):
+        if ns is not None:
+            raise ValueError("unexpected deadline")
+    elif not isinstance(ns, str) or ns != str(int(ns)) or int(ns) <= 0:
+        raise ValueError("missing monotonic deadline")
+
+    result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="FAIL",
+                  reusable=True, steps=[], admitted=False, cache_after_error=cache, cancelled=False)
+    if mode in ("cancel", "legacy"):
+        if receive() != dict(op="cancel", id=1, uuid=a["uuid"]):
+            raise ValueError("missing cancellation")
+        result.update(error="request cancelled", cancelled=True)
+    else:
+        result.update(error="request deadline exceeded", finish_reason="timeout", deadline_ns=ns)
+        if mode == "partial":
+            result.update(steps=[dict(token_id=2)], admitted=True)
+            send(channel, dict(event="token", id=1, uuid=a["uuid"], index=0, token_id=2))
+        if mode in ("http", "partial"):
+            time.sleep(max(0, (int(ns) - time.monotonic_ns()) / 1e9) + 0.03)
+        if mode == "cleanup":
+            result.update(reusable=False, request_cleanup=dict(uuid=a["uuid"], generation="1",
+                          finish_reason="timeout", error="release failed"))
+            result.pop("cache_after_error")
+        if mode == "no_cache":
+            result.pop("cache_after_error")
+        if mode == "missing":
+            result.pop("finish_reason")
+        changes = {"mismatch": dict(deadline_ns="2"), "conflict": dict(cancelled=True),
+                   "unallocated": dict(steps=[dict(token_id=1)]), "bad_flag": dict(admitted=0)}
+        result.update(changes.get(mode, {}))
+    send(channel, result)
+    if mode not in ("http", "partial", "legacy", "cancel") and not mode.startswith("invalid_"):
+        reader.read(1)
+        return
+    b = receive()
+    if b["op"] != "generate" or b["id"] != 2 or b["uuid"] == a["uuid"]:
+        raise ValueError("unexpected cancellation or sequence after timeout")
+    send(channel, dict(report, event="result", id=2, uuid=b["uuid"], request=b["request"],
+                       token_ids=[4], finish_reason="length", reusable=True, cache_after_generate=cache))
+    if receive() != dict(op="shutdown", id=3):
+        raise ValueError("unexpected trailing frame")
+    send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+
+
+def cancel_responses(channel, model, report, cache, receive, reader):
+    """/**
+     * 以实际取消帧为交接点，模拟等待中、已有输出和结果先到三种时序。
+     * @param channel 会话的控制连接。
+     * @param model 用例目录，保留实际收到的取消帧。
+     * @param report 协调器能力和身份。
+     * @param cache 已确认清空的请求占用。
+     * @param receive 按帧读取服务命令。
+     * @param reader 异常回执后等待客户端关闭连接。
+     */"""
+    mode = model.name.removeprefix("mux_round_abort_")
+    a = receive()
+    if a["op"] != "generate" or a["id"] != 1:
+        raise ValueError("unexpected request")
+    waiting = mode in ("waiting", "old_waiting")
+    steps = [] if waiting else [dict(token_id=2)]
+    if a.get("stream_tokens") and steps:
+        send(channel, dict(event="token", id=1, uuid=a["uuid"], index=0, token_id=2))
+    if mode != "unsolicited":
+        notice = receive()
+        (model / "cancel.json").write_text(json.dumps(notice))
+        if notice != dict(id=1, uuid=a["uuid"], op="cancel"):
+            raise ValueError("wrong cancellation")
+
+    result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="FAIL",
+                  reusable=True, steps=steps, admitted=not waiting, cancelled=True, cache_after_error=cache,
+                  finish_reason="cancelled", error="generation cancelled")
+    if mode == "completed":
+        result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="PASS",
+                      reusable=True, steps=steps, token_ids=[2], finish_reason="length", cache_after_generate=cache)
+    elif mode in ("old_active", "old_waiting"):
+        result.pop("finish_reason")
+        if waiting:
+            result.pop("request")
+    elif mode == "missing_request":
+        result.pop("request")
+    elif mode == "cleanup":
+        result.pop("cache_after_error")
+        result.update(reusable=False, request_cleanup=dict(uuid=a["uuid"], generation="1",
+                      finish_reason="cancelled", error="release failed"))
+    else:
+        result.update({
+            "conflict": dict(finish_reason="length"), "flag": dict(cancelled=1),
+            "no_flag": dict(cancelled=False), "status": dict(status="PASS"), "error": dict(error="worker failed"),
+            "bad_success": dict(status="PASS", cancelled=False, finish_reason="length"),
+            "other": dict(request=dict(a["request"], token_ids=[7])), "not_admitted": dict(admitted=False),
+            "bad_admitted": dict(admitted=1), "extra": dict(token_ids=[2]), "overrun": dict(steps=steps * 4),
+            "after_eos": dict(steps=[dict(token_id=15), dict(token_id=3)]),
+            "bad_token": dict(steps=[dict(token_id=False)]), "stream": dict(steps=[dict(token_id=3)]),
+            "missing_step": dict(steps=[]), "active": dict(cache_after_error=[dict(cache[0], active=True)]),
+            "numeric_bool": dict(cache_after_error=[dict(cache[0], active=0)]),
+            "bool_count": dict(cache_after_error=[dict(cache[0], tokens=False)]),
+            "double_cache": dict(cache_after_generate=cache),
+        }.get(mode, {}))
+    send(channel, result)
+    if mode not in ("waiting", "old_waiting", "partial", "old_active", "observer", "completed"):
+        reader.read(1)
+        return
+    b = receive()
+    if b["op"] != "generate" or b["id"] != 2 or b["uuid"] == a["uuid"]:
+        raise ValueError("duplicate cancellation or sequence reuse")
+    send(channel, dict(report, event="result", id=2, uuid=b["uuid"], request=b["request"],
+                       token_ids=[4], finish_reason="length", reusable=True, cache_after_generate=cache))
+    if receive() != dict(op="shutdown", id=3):
+        raise ValueError("unexpected trailing frame")
+    send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+
+
 def concurrent(channel, model, report, cache):
     """/** 收齐两个生成命令才回包，故意打乱应答顺序。未正确关联的取消直接使夹具失败。 */"""
     case = model.name
-    send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                       token_events=True, cancellation="request_id_datagram",
-                       session_multiplex=True if case == "mux_bad_capability" else 1))
+    ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
+                 token_events=True, cancellation="request_id_datagram",
+                 session_multiplex=True if case == "mux_bad_capability" else 1)
+    if case.startswith("mux_round_") and case != "mux_round_no_kv":
+        ready["kv_capacity"] = dict(page_tokens=128, max_available_pages=16)
+    if case == "mux_round_no_mux":
+        ready["session_multiplex"] = 0
+    if case.startswith("mux_round_deadline_") and case != "mux_round_deadline_legacy":
+        ready["request_deadline"] = True if case.endswith("_capability") else "monotonic_ns"
+    send(channel, ready)
     with channel.makefile("rb") as reader:
         def receive():
             size = struct.unpack("!I", reader.read(4))[0]
             return json.loads(reader.read(size))
 
+        if case.startswith("mux_round_deadline_"):
+            return deadline_responses(channel, model, report, cache, receive, reader)
+        if case.startswith("mux_round_abort_"):
+            return cancel_responses(channel, model, report, cache, receive, reader)
         a = receive()
         (model / "first").touch()
         b = receive()
@@ -34,6 +178,11 @@ def concurrent(channel, model, report, cache):
             raise ValueError("expected two distinct requests")
         if case == "mux_disconnect":
             return
+        if case.startswith("mux_round_policy"):
+            if any("priority" in data["request"] for data in (a, b)):
+                raise ValueError("priority must stay outside model inputs")
+            values = {data["request"]["token_ids"][0]: data.get("priority") for data in (a, b)}
+            (model / "priorities.json").write_text(json.dumps(values))
 
         def token(data):
             return dict(id=data["id"], uuid=data["uuid"], event="token", index=0,
@@ -50,8 +199,9 @@ def concurrent(channel, model, report, cache):
             send(channel, dict(token(b), **bad[case]))
             reader.read(1)
             return
-        send(channel, token(a))
-        if case not in ("mux_cancel", "mux_reject"):
+        if a.get("stream_tokens"):
+            send(channel, token(a))
+        if b.get("stream_tokens") and case not in ("mux_cancel", "mux_reject"):
             send(channel, token(b))
         if case in ("mux_cancel", "mux_observer", "mux_reject"):
             cancel = case != "mux_reject"
@@ -65,6 +215,10 @@ def concurrent(channel, model, report, cache):
         send(channel, success(a))
         if receive() != dict(op="shutdown", id=3):
             raise ValueError("shutdown sequence or unexpected cancel")
+        if case == "mux_round_changed":
+            report.pop("continuous_batching")
+        if case == "mux_round_policy_changed":
+            report["admission_policy"]["lookahead"] += 1
         send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
@@ -74,8 +228,13 @@ def serve(args, report):
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
         if Path(args["--model"]).name.startswith("mux_"):
             return concurrent(channel, Path(args["--model"]), report, cache)
+        case = Path(args["--model"]).name
+        capability = {}
+        if case.startswith("kv_http_") and case != "kv_http_legacy":
+            pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
+            capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
         send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                           token_events=True, cancellation="request_id_datagram"))
+                           token_events=True, cancellation="request_id_datagram", **capability))
         with channel.makefile("rb") as reader:
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
@@ -85,6 +244,31 @@ def serve(args, report):
                     send(channel, dict(report, event="shutdown", id=data["id"], cache_after_unload=cache,
                                        shutdown_complete=True))
                     return
+                if case.startswith("kv_http_") and data["id"] == 1 and case not in ("kv_http_equal", "kv_http_legacy"):
+                    result = dict(report, event="result", id=data["id"], uuid=data["uuid"], status="FAIL",
+                                  reusable=True, steps=[], cancelled=False, admitted=False, cache_after_error=cache,
+                                  error="kv_cache_capacity_exceeded")
+                    evidence = dict(input_tokens=2049, required_pages=17, max_available_pages=16,
+                                    max_supported_input_tokens=2048)
+                    if case == "kv_http_context":
+                        result["error"] = "invalid request length"
+                    elif case != "kv_http_missing":
+                        if case == "kv_http_large":
+                            evidence.update(input_tokens=8192, required_pages=64, max_available_pages=48,
+                                            max_supported_input_tokens=6144)
+                        if case == "kv_http_wrong_pages":
+                            evidence["max_available_pages"] = 15
+                        if case == "kv_http_wrong_demand":
+                            evidence["required_pages"] = 16
+                        if case == "kv_http_wrong_length":
+                            evidence["input_tokens"] = 2050
+                        if case == "kv_http_non_integer":
+                            evidence["required_pages"] = 17.0
+                        if case == "kv_http_spurious":
+                            evidence.update(input_tokens=2048, required_pages=16)
+                        result["kv_rejection"] = evidence
+                    send(channel, result)
+                    continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
                 case = Path(args["--model"]).name
@@ -133,6 +317,22 @@ def main():
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
+        if model.name.startswith("mux_round_"):
+            report["continuous_batching"] = 1
+            report["chunked_prefill_size"] = 2048
+            report["startup_attempts"] = [
+                dict(max_batch=min(16, batch), max_batched_tokens=tokens, prefill_limit=min(2048, tokens),
+                     worker_pid=child.pid, status="ready")]
+        if model.name.startswith("mux_round_policy"):
+            if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+                raise ValueError("unexpected service credential in child")
+            if model.name != "mux_round_policy_missing":
+                report["admission_policy"] = dict(policy=args["--scheduling-policy"],
+                    lookahead=int(args["--admission-lookahead"]), protection_ms=int(args["--waiting-protection-ms"]))
+                if model.name == "mux_round_policy_bool":
+                    report["admission_policy"]["lookahead"] = False
+                if model.name == "mux_round_policy_fcfs":
+                    report["admission_policy"]["policy"] = "fcfs"
         if model.name == "adjust_session":
             report["chunked_prefill_size"] = 2048
             report["startup_attempts"] = [

@@ -169,7 +169,7 @@ Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 q
 | C++ 协调进程 | [请求调度器](#request-scheduler) | 维护本副本的等待队列和运行集合，根据资源预算决定准入顺序、本轮请求及计算范围 |
 | C++ 协调进程 | [推理协调器](#inference-coordinator) | 管理工作进程组，下发执行计划，汇总结果，协调故障处理 |
 | GPU Worker | [公共显存管理器](#unified-gpu-memory-manager) | 每个 Worker 独立管理本卡显存，提供 C++ 申请、释放、统计和预算接口 |
-| GPU Worker | [公共缓存管理器](#model-cache-roles) | 管理本卡 KV 页、前缀索引和引用，持有并按策略淘汰只读快照 |
+| GPU Worker | [公共缓存管理器](#model-cache-roles) | 负责本卡的 [KV 页管理、前缀缓存管理和缓存淘汰管理](#fig-cache-manager-functions) |
 | GPU Worker | [模型执行器](#model-executor) | 加载本卡权重，安排模型层计算，维护模型特有状态 |
 | GPU Worker | [公共采样模块](#sampling) | 根据模型输出与采样参数选出下一个 Token，供后续计算使用 |
 
@@ -204,7 +204,7 @@ flowchart TD
 | 模块 | 实现与职责 | 迁移边界 |
 | --- | --- | --- |
 | 命令行、Python 接口和 HTTP | Python 解析配置、套用模板、分词、提交请求、转发取消和流式结果 | 统一识别模型与能力，避免命令行和模型工厂各自选择后端。现有分支见 [cli.py:119](../../tools/weaveinfer/cli.py#L119)、[util.py:659](../../tools/weaveinfer/util.py#L659) |
-| 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，复用[公共请求调度框架](#request-scheduler) |
+| 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，各模型复用[请求调度器的五个模块](#scheduler-modules) |
 | [请求生命周期管理框架](#request-lifecycle) | C++ 根据各模块报告的事件和结果更新公共请求状态，管理执行进度 | 与调度器、协调器同进程，独享[公共请求状态修改权限](#request-state-authority) |
 | [公共推理协调器](#inference-coordinator) | C++ 管理本副本进程组、下发执行计划、汇总结果并处理异常 | 各模型共用协调流程。模型适配层和工作进程负责选择具体执行器 |
 | [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，已确认[公共指令集与消息格式](#ipc-commands)、[模型特殊能力的扩展方式](#ipc-extensions)和[两条链路的编码格式](#ipc-encoding) |
@@ -357,7 +357,7 @@ flowchart TD
 <details>
 <summary>迁移对照：现有普通 TP 的启动、监控与回收路径</summary>
 
-**现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:690](../../tools/src/tp_generate.cpp#L690)，等待全组初始化后才发起 Qwen3 权重加载，见 [qwen3_generation.cpp:118](../../src/distributed/qwen3_generation.cpp#L118)。图 4 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
+**现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:691](../../tools/src/tp_generate.cpp#L691)，等待全组初始化后才发起 Qwen3 权重加载，见 [qwen3_generation.cpp:56](../../src/distributed/qwen3_generation.cpp#L56)。图 4 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
 
 | 环节 | 现有实现 |
 | --- | --- |
@@ -366,7 +366,7 @@ flowchart TD
 | 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1556](../../src/distributed/process_group.cpp#L1556)。工作进程[清理资源、应答并退出 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955) |
 | 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:507](../../src/distributed/process_group.cpp#L507)，[尝试终止并限时回收整组工作进程 process_group.cpp:457](../../src/distributed/process_group.cpp#L457) |
 
-Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:181](../../tools/src/tp_generate.cpp#L181) 进入公共协调流程。C++ 协调器在 [process_generation.cpp:79](../../src/distributed/process_generation.cpp#L79) 根据确认进度构造执行计划，在 [process_generation.cpp:151](../../src/distributed/process_generation.cpp#L151) 处理采样、回调、取消和收尾。Qwen3 的[兼容适配层 qwen3_generation.cpp:78](../../src/distributed/qwen3_generation.cpp#L78)将首轮计划映射到原有启动帧。Worker 在[分片识别后选择执行器 tp_worker.cpp:197](../../tools/src/tp_worker.cpp#L197)，通过[统一模型执行接口](#model-executor)完成请求初始化和未命中后缀的计算。Qwen3.5 稠密 TP1 保留独立初始化和分块执行。两条路径都只支持单活动请求。验收见 [TP-04B18](../../project/TODO.md#tp-04b18)。
+Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:171](../../tools/src/tp_generate.cpp#L171) 进入公共协调流程。C++ 协调器在 [process_generation.cpp:212](../../src/distributed/process_generation.cpp#L212) 根据确认进度构造执行计划，在 [process_generation.cpp:471](../../src/distributed/process_generation.cpp#L471) 处理采样、回调、取消和收尾。Qwen3 的[兼容适配层 qwen3_generation.cpp:14](../../src/distributed/qwen3_generation.cpp#L14)将首轮计划映射到原有启动帧。Worker 在[分片识别后选择执行器 tp_worker.cpp:226](../../tools/src/tp_worker.cpp#L226)，通过[统一模型执行接口](#model-executor)完成请求初始化和未命中后缀的计算。Qwen3.5 稠密 TP1 保留独立初始化和分块执行。Qwen3 兼容路径仅支持单个活动请求，Qwen3.5 稠密 TP1 的[多请求调度](IMPLEMENTATION_PLAN.md#device-decode-token)另行验收。兼容路径验收见 [TP-04B18](../../project/TODO.md#tp-04b18)。
 
 </details>
 
@@ -380,7 +380,7 @@ Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:181](../..
 | 执行与反馈 | 接收调度器的执行计划，[按任务下发指令](#coordinator-execution-scope)，仅在需要结果时等待相关 Worker，向调度器反馈进度和资源状态 | 通过[统一模型执行接口](#model-executor)推进本卡各层计算，直接参与必要的集合通信，管理模型特有状态 |
 | 取消与故障 | 按[影响范围](#lifecycle-stop-scope)协调相关卡停止受影响的任务并清理，禁止使用部分结果推进请求。组状态不可信时回收进程组 | 等待在途访问结束，归还本地资源，报告清理结果或失败原因 |
 
-例如恢复前缀时，Qwen3.5 执行器负责判断本卡哪些位置同时具备 KV、卷积历史和递归快照。协调器只根据各卡报告的可恢复位置求交集，无需按模型名称判断缓存结构。
+例如恢复前缀时，Qwen3.5 执行器判断本卡哪些位置同时具备 KV、卷积历史和递归快照。同一 TP 组的 Worker [自行协商共同恢复位置](#fig-hybrid-common-position)，直接按协商结果恢复。协调器核对恢复结果并反馈给调度器，无需收集候选集合或下发恢复位置。
 
 **验收边界**　见 [TP-04M](../../project/TODO.md#tp-04m)。在现有能力范围内，接入新模型只需提供模型适配和执行器，公共协调流程无需新增按模型名称选择的分支。旧消息的兼容转换可放在通信适配层。取消与故障处理的分工见[事件传递与中止协调](#stop-coordination)。
 
@@ -425,7 +425,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | [启动后对外接单](#worker-local-load) | 本 TP 组各卡的加载和通信就绪报告 | 一个副本需要完整且匹配的分片 | 全组加载成功、分片匹配、所需通信可用。单卡读取本地权重无需等到此时 |
 | [使用 AllReduce 结果](#coordinator-execution-scope) | 本次集合通信的归约结果 | 缺少任一参与卡的贡献，结果就不完整 | 使用方所需结果已就绪，无需协调器额外放行 |
-| [确定共同恢复位置](#readmission-sync) | 各参与卡可恢复的位置集合 | 单卡可恢复的位置可能在其他卡上无效 | 收齐有效位置并确定共同位置。没有共同位置时从头计算 |
+| [确定共同恢复位置](#readmission-sync) | 同一请求的参与 Worker 之间的协商结果 | 单卡可恢复的位置可能在其他卡上无效 | 各 Worker 得到相同的最大有效位置。确认无共同位置时从头计算 |
 | [启用共同恢复的状态](#fig-common-restore) | 各参与卡在约定位置的恢复确认 | 混用不同位置的状态会破坏推理一致性 | 所有参与卡在同一位置恢复并校验成功 |
 | [将请求 A 标为已结束](#nonblocking-cleanup) | A 在各参与卡上的资源状态和其余清理结果 | 仍有卡可能访问或持有 A 的资源 | 各卡均为 `UNALLOCATED` 或 `RELEASED`，且其余清理完成。独立任务无需等待 A 结束 |
 
@@ -1002,7 +1002,7 @@ flowchart TD
 | 本卡分配 KV Cache | 无需等待 | 按本卡资源预算分配，遵守[资源代次规则](#resource-generation) |
 | 本卡回载缓存 | 无跨卡依赖时无需等待 | 恢复范围已确定，本卡可独立读取缓存 |
 | 本卡恢复卷积历史和递归状态 | 无跨卡依赖时无需等待 | 各卡独立恢复到约定位置，并校验本卡状态 |
-| 确定多卡共同恢复位置 | 需要 | 协调器收齐参与卡的有效位置，取满足请求边界的最大共同位置 |
+| 确定多卡共同恢复位置 | 需要 | 参与 Worker 直接协商，选取满足请求边界的最大共同位置，无需等待协调器返回位置 |
 | 执行已满足依赖的本地计算 | 无需等待 | 本卡资源和输入已就绪，计算不依赖尚未启用的共同状态 |
 | 启用共同恢复的状态 | 需要 | 所有参与卡确认在同一位置恢复成功后，才允许使用这份状态 |
 | 执行依赖其他卡结果的计算 | 需要 | 等所需数据或集合通信结果就绪，其他独立任务可继续 |
@@ -1397,16 +1397,49 @@ flowchart TD
 
 ## 8 请求调度与连续批处理
 
-**全项目共用一套请求调度框架，调度器与协调器部署在同一个 C++ 推理协调进程中。** 每个副本沿用现有协调进程，无需新增调度进程。各模型复用公共调度流程，每个副本独立维护[等待队列和运行集合](#request-queues)。
+**全项目共用一套 C++ 请求调度框架，每个副本独立维护队列和预算。** [请求生命周期管理模块](#request-state-authority)统一更新请求状态和执行进度。调度器决定本轮执行哪些请求、每个请求处理多少 Token。推理协调器[下发执行计划](#coordinator-execution-scope)，将执行结果和各卡资源变化反馈给调度器。
 
-[连续批处理](#continuous-batching) · [队列与策略](#queue-policy) · [资源准入](#admission-budget) · [分块预填充](#chunked-prefill) · [KV 页预算](#kv-page-budget) · [缺页处理](#kv-page-shortage) · [容量检查](#kv-shortage-next) · [混排](#mixed-batch) · [显存规划](#startup-memory-plan)
+<a id="scheduler-modules"></a>
 
-三个模块各有职责。[请求生命周期管理模块](#request-lifecycle)管理请求状态和执行进度。调度器根据请求状态和资源预算决定本轮执行哪些请求、每个请求处理多少 Token。暂时[跳过的等待请求](#head-of-line)保留原排队顺序。已运行的请求即使本轮未被选中也留在运行集合，发生[正式抢占](#request-preemption)时才退回等待队列。协调器[按本轮任务下发计划](#coordinator-execution-scope)，按需汇总并反馈执行结果。
+**请求调度器内部分为五个逻辑模块。** 各模块共用本副本 C++ 推理协调进程的[调度与控制线程](#coordinator-threads)，无需新增进程、线程或跨进程通信。
+
+| 模块 | 主要职责 | 对应设计 |
+| --- | --- | --- |
+| 队列与策略管理 | 维护等待队列和运行集合，按 FCFS 或已启用的优先级策略给出候选顺序 | [8.2 队列与策略](#queue-policy) |
+| 请求准入管理 | 入队前检查最低驻留需求是否超过副本上限。排队后按首个实际计算块判断本轮能否进入运行集合 | [8.7 容量检查](#kv-shortage-next) · [8.3 资源准入](#admission-budget) |
+| 资源预算管理 | 统一核算并发名额、Token、各卡 KV 页和模型特有资源，向准入和组批提供同一份余量 | [8.3 共享预算](#scheduler-shared-budget) · [8.5 KV 页预算](#kv-page-budget) |
+| 批次调度管理 | 从运行集合选出本轮请求，确定每个请求的计算范围，生成执行计划 | [8.1 连续批处理](#continuous-batching) · [8.4 分块预填充](#chunked-prefill) · [8.8 混排](#mixed-batch) |
+| 资源不足处理 | 暂时缺页时先尝试缩块，再按需协调缓存淘汰或暂缓执行。运行集合整体无法推进时才评估抢占 | [8.6 缺页处理](#kv-page-shortage) |
+
+<a id="fig-scheduler-modules"></a>
+
+**图 25a　请求调度器的五个模块与共享预算**
+
+```mermaid
+flowchart TD
+    subgraph Inputs["调度器的外部输入"]
+        Startup["启动显存规划"]
+        Coordinator["推理协调器"]
+    end
+    Startup -.->|副本上限| Budget["资源预算管理"]
+    Coordinator -.->|各卡资源反馈| Budget
+    Queue["队列与策略管理"] -->|等待顺序| Admit["请求准入管理"]
+    Queue -->|运行集合| Batch["批次调度管理"]
+    Budget -->|首块可用额度| Admit
+    Budget -->|本轮可用额度| Batch
+    Admit -->|暂时缺页| Shortage["资源不足处理"]
+    Batch -->|暂时缺页| Shortage
+    style Budget fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Admit fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Batch fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+虚线表示调度器的外部输入。[8.9 启动显存规划](#startup-memory-plan)提供预热验证过的上限。运行时，资源预算管理根据推理协调器转交的各卡反馈更新可用量。GPU Worker 负责本卡[物理页](#kv-page-allocation)和[模型特有资源](#model-resource-allocation)的实际分配与归还。
 
 <a id="batching-and-threads"></a>
 <a id="scheduling-decisions"></a>
 
-每个副本默认采用[连续批处理](#continuous-batching)。新请求先对照副本容量上限做[入队检查](#kv-rejection-timing)，通过后进入等待队列。调度器默认按 [FCFS](#default-scheduling-policy) 准入，每轮从[运行集合](#request-queues)中选择实际计算的请求。长输入默认[分块预填充](#chunked-prefill-policy)，跳过一轮时保留已有进度。
+每个副本默认采用[连续批处理](#continuous-batching)。新请求通过[入队检查](#kv-rejection-timing)后进入等待队列，默认按 [FCFS](#default-scheduling-policy) 准入，暂时[跳过](#head-of-line)时保留原排队顺序。已准入的请求即使本轮未入选也留在[运行集合](#request-queues)，保留已有进度，发生[正式抢占](#request-preemption)时才退回等待队列。长输入默认[分块预填充](#chunked-prefill-policy)。
 
 | 关键决策 | 设计结论 | 以 A 正在解码、长请求 B 到达为例 |
 | --- | --- | --- |
@@ -1419,7 +1452,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 当前普通 TP 的 HTTP 服务通过 [`--tp-queue-size` 控制等待数，默认 8，见 util.py:533](../../tools/weaveinfer/util.py#L533)，[队列满时返回 HTTP 429，见 qwen3_process_server.py:196](../../tools/weaveinfer/qwen3_process_server.py#L196-L198)。Python 仍负责[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:373](../../tools/weaveinfer/qwen3_process_server.py#L373)。C++ 协调器负责[单个请求的生成循环 process_generation.cpp:188](../../src/distributed/process_generation.cpp#L188)。迁移后按[未结束请求总数限流](#entry-request-limit)，推理排队交给各副本的 C++ 调度器。
+**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:536](../../tools/weaveinfer/util.py#L536)。[入口检查 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
 
 <a id="continuous-batching"></a>
 
@@ -1556,7 +1589,7 @@ flowchart TD
 
 **由部署者通过统一启动参数 `--scheduling-policy` 选择等待请求的准入顺序。** 默认使用 `fcfs`，显式选择 `priority` 时开启优先级调度，无需另设 `--enable-priority-scheduling` 开关。两种策略均沿用[连续批处理](#continuous-batching)和[每个副本的等待队列](#request-queues)。
 
-| 服务启动参数（设计目标，尚未实现） | 同一副本内满足准入条件的普通等待请求的排序 |
+| 服务启动参数（[单卡接入范围](IMPLEMENTATION_PLAN.md#admission-policy)） | 同一副本内满足准入条件的普通等待请求的排序 |
 | --- | --- |
 | 省略参数或指定 `--scheduling-policy fcfs` | 按[首次入队序号](#preemption-requeue)升序准入 |
 | `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按首次入队序号升序准入 |
@@ -1677,11 +1710,19 @@ flowchart TD
 
 ### 8.3 请求准入与资源预算
 
+<a id="scheduler-shared-budget"></a>
+
+**准入和组批共用一套预算数据和计算规则。** 每个副本的[资源预算管理](#scheduler-modules)统一核算[并发名额](#max-batch)、[本轮 Token](#round-token-budget)、[各卡 KV 页](#kv-page-budget)和[模型特有资源](#model-resource-allocation)。批次调度管理先从运行集合中选择本轮续算的请求，这些请求无需重新准入。请求准入管理再根据剩余额度和[增长预留](#kv-growth-reservation)判断能否接纳等待请求。
+
+**试算不扣额度，确定纳入计划后只计一次。** 新请求获准时，资源预算管理计入新增名额和首块用量。批次调度管理直接沿用该结果，后续候选使用更新后的余量。[提交前复核](#scheduling-overlap)若调整分块或移除任务，按新计划重新核算。已分配的物理资源仍须[确认归还](#release-idempotency)后才能复用。
+
+例如，本轮上限为 2048 个 Token，先为运行中的 A 安排一步普通 Decode，剩余 2047 个 Token。假设新请求 B 的首个 Prefill 分块为 512 个 Token，其他资源充足。B 获准后占用一个并发名额，本轮余量降至 **1535** 个 Token。将 A 和 B 编入同一批次后，下一个候选仍可使用 **1535** 个 Token，B 的新增 KV 页和模型状态槽也只计一次。见 [TP-04L13e](../../project/TODO.md#tp-04l13e)。
+
 <a id="admission-proposal"></a>
 
 **准入原则与增长预留（方案 C）**
 
-每个副本的 C++ 公共调度器在新请求通过[入队前容量检查](#kv-rejection-timing)后，按[图 31](#fig-resource-admission)判断它何时能从等待队列进入运行集合。以下规则适用于 WeaveInfer 进程后端的各模型。
+新请求通过[入队前容量检查](#kv-rejection-timing)后，请求准入管理按[图 31](#fig-resource-admission)判断它何时能从等待队列进入运行集合。以下规则适用于 WeaveInfer 进程后端的各模型。
 
 1. **优先保障运行中的请求。** 先计入本轮已安排的计算和新增资源用量，再评估新请求。继续遵守[等待保护](#request-starvation)和[有限跳过](#head-of-line)规则。
 2. **动态预留下一次计算所需的增量。** 按本轮计划完成后的预计进度，逐卡、逐层、逐池预留仍需增长的 KV 页。本轮未入选的请求按当前进度核算。预留只限制新请求可用的额度，不提前绑定物理页，见[方案 C 的计算示例](#kv-growth-reservation)。
@@ -1791,7 +1832,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Scheduler["请求调度器"] --> Batch["最大并发请求数<br/>max_batch"]
+    Scheduler["资源预算管理"] --> Batch["最大并发请求数<br/>max_batch"]
     Scheduler --> Tokens["每轮 Token 预算<br/>max_batched_tokens"]
     Scheduler --> KV["KV Cache 可用容量"]
     Scheduler --> State["模型特有资源容量"]
@@ -2015,7 +2056,7 @@ flowchart TD
 
 #### 8.5.1 新增页需求
 
-**在 WeaveInfer 进程后端实现 KV 页需求计算，优先复用现有计算逻辑。** 全项目共用这一计算规则，首先接入 Qwen3.5。各 GPU Worker 的公共缓存管理器按本卡页池核算需求，副本的 C++ 公共调度器据此检查本轮计划。实际按[第 8.5.2 节](#kv-page-allocation)逐轮取得所需页。
+**在 WeaveInfer 进程后端实现 KV 页需求计算，优先复用现有计算逻辑。** 全项目共用这一计算规则，首先接入 Qwen3.5。各 GPU Worker 的公共缓存管理器按本卡页池核算需求。副本调度器的资源预算管理将需求和可用页数纳入[准入与组批共用的预算](#scheduler-shared-budget)。Worker 按[第 8.5.2 节](#kv-page-allocation)逐轮取得所需页。
 
 对于普通追加式 KV Cache，按请求计算**本轮要新增多少页**。Prefill 使用[本轮实际安排的分块长度](#dynamic-prefill)，Decode 使用本轮实际追加的 Token 数。先用该请求独占可写尾页的剩余空间，无尾页或尾页已满时可写余量为 0。
 
@@ -2164,10 +2205,11 @@ flowchart TD
 
 | 模块 | 职责 |
 | --- | --- |
-| C++ 公共请求调度器 | 根据实际可复用的前缀、本轮追加量及各页池的需求和可用容量，核算两项预算并决定请求准入 |
+| C++ 公共请求调度器 | 资源预算管理根据实际复用长度、本轮追加量和各页池的可用容量核算 Token 与 KV 页预算。[请求准入管理和批次调度管理共用核算结果](#scheduler-shared-budget) |
 | GPU Worker 的公共缓存管理器 | 管理本卡 KV 页及引用，执行回载，更新可回收容量并报告本卡页需求 |
 | 模型执行器 | 校验模型特有状态能否完整恢复。Qwen3.5 需核对 KV、卷积历史和递归状态对应同一前缀位置 |
-| C++ 推理协调器 | 多卡时从各卡报告的有效位置中选取满足请求边界的[最大共同恢复位置](#model-cache-consistency) |
+| 同一 TP 组的 GPU Worker | 按[缓存一致性规则](#model-cache-consistency)自行协商最大共同恢复位置，各自在本卡恢复并校验 |
+| C++ 推理协调器 | 核对各卡的实际恢复长度和结果，将确认的复用长度与各卡资源需求反馈给调度器 |
 
 <a id="fig-kv-prefix-budget"></a>
 
@@ -2577,7 +2619,7 @@ flowchart TD
 
 **图 49　分块 Prefill 的最低 KV 页需求**
 
-按[第 8.7.1 节](#kv-minimum-pages)，假设输入 8192 个 Token，每块 2048 个 Token，每页 128 个 Token，未命中前缀缓存。以下展示一个完整历史 KV 常驻 GPU 的全注意力页池。示例假设上下文长度允许该请求，当前 Qwen3 进程入口仍有独立的 [2048 Token 限制，见 qwen3_generation.cpp:87](../../src/distributed/qwen3_generation.cpp#L87)。
+按[第 8.7.1 节](#kv-minimum-pages)，假设输入 8192 个 Token，每块 2048 个 Token，每页 128 个 Token，未命中前缀缓存。以下展示一个完整历史 KV 常驻 GPU 的全注意力页池。示例假设上下文长度允许该请求，当前 Qwen3 进程入口仍有独立的 [2048 Token 限制，见 qwen3_generation.cpp:23](../../src/distributed/qwen3_generation.cpp#L23)。
 
 ```mermaid
 flowchart TD
@@ -2720,6 +2762,8 @@ flowchart TD
 - `max_supported_input_tokens` 按当前执行路径及各必需页池的限制确定。模型上下文长度仍单独校验。`retryable` 为 `false` 表示输入和部署配置不变时无需自动重试，客户端可缩短输入后重新提交。
 - 最低需求等于上限时通过容量检查。若同一请求需要 64 页，页池上限为 100 页，即使当前仅空闲 20 页，也应按[缺页策略](#kv-page-shortage)分块执行或等待。暂时缺页、容量尚未确认或 Worker 故障均不得误报为此错误。
 
+**迁移对照。** [稠密单卡的容量检查](IMPLEMENTATION_PLAN.md#kv-admission)复用启动时逐层确认的页池上限。C++ 在[首次入队前 process_generation.cpp:285](../../src/distributed/process_generation.cpp#L285)检查最低需求，Python [核对证据 qwen3_process_session.py:48](../../tools/weaveinfer/qwen3_process_session.py#L48)后交付错误。实际服务上下文更短时，提示中另列入口限制。动态容量复查与多卡准入仍待接入。
+
 模型特有资源预算、多卡准入和分配失败后的额度恢复遵循[已确认的资源准入原则](#admission-proposal)。
 
 <a id="mixed-batch"></a>
@@ -2813,7 +2857,7 @@ max_batched_tokens >= max_batch - 1 + L
 
 **运行时不固定预留 Token。** 继续按[Decode 优先和动态分块](#mixed-batch-budget)分配，多个续算请求按[轮转规则](#fig-prefill-rotation)使用余量，暂不增加额外的公平调度机制。该下限只保证 Token 预算，实际执行仍须满足[其他资源约束](#round-token-constraints)。[启用 MTP 时沿用同一下限](#mtp-startup-budget)，额外候选只使用保障基本解码和运行中 Prefill 续算后的余量。验证范围见 [TP-04L26c](../../project/TODO.md#tp-04l26c) 和 [TP-04L26f](../../project/TODO.md#tp-04l26f)。
 
-**现有实现边界。** 普通 TP 已共用[生成计划 process_generation.cpp:79](../../src/distributed/process_generation.cpp#L79)。Qwen3 通过 [qwen3_generation.cpp:128](../../src/distributed/qwen3_generation.cpp#L128) 合并初始化与首次 Prefill，通过 [qwen3_generation.cpp:134](../../src/distributed/qwen3_generation.cpp#L134) 提交上一步选中的 Token。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
+**现有实现边界。** 普通 TP 已共用[生成计划 process_generation.cpp:212](../../src/distributed/process_generation.cpp#L212)。Qwen3 通过 [qwen3_generation.cpp:67](../../src/distributed/qwen3_generation.cpp#L67) 合并初始化与首次 Prefill，通过 [qwen3_generation.cpp:73](../../src/distributed/qwen3_generation.cpp#L73) 提交上一步选中的 Token。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
 
 <a id="fig-prefill-rotation"></a>
 
@@ -3035,11 +3079,11 @@ sequenceDiagram
 
 | 环节 | 当前行为 | 进程后端的设计决定 |
 | --- | --- | --- |
-| 1. 请求准入 | 常驻生成复用协调器记录。借用已加载的组或 PD 操作后，[qwen3_generation.cpp:91](../../src/distributed/qwen3_generation.cpp#L91) 才核对是否存在其他活动请求 | 已确认[取消正常准入前的全组同步状态查询](#multi-request-admission)，允许多个请求在同一副本内运行 |
+| 1. 请求准入 | 常驻生成复用协调器记录。借用已加载的组或 PD 操作后，[qwen3_generation.cpp:27](../../src/distributed/qwen3_generation.cpp#L27) 才核对是否存在其他活动请求 | 已确认[取消正常准入前的全组同步状态查询](#multi-request-admission)，允许多个请求在同一副本内运行 |
 | 2. Worker 应答 | 协调器向各卡[下发指令 process_group.cpp:553](../../src/distributed/process_group.cpp#L553)，多卡事务[按连接就绪情况接收 process_group.cpp:585](../../src/distributed/process_group.cpp#L585)，仍需整组完成才交付 | 已确认[允许跨 Worker 乱序接收](#worker-replies)，独立事件立即转交，依赖多卡的结果收齐所需应答后再汇总 |
 | 3. 进程组加锁 | Prefill、Decode 在[持有进程组锁 process_group.cpp:609](../../src/distributed/process_group.cpp#L609)期间[发送指令并等待应答 process_group.cpp:617](../../src/distributed/process_group.cpp#L617) | 已确认[由通信线程独占连接](#worker-connection-ownership)，取消覆盖计算和通信等待的大锁，保留共享数据与进程生命周期的必要同步 |
-| 4. 请求收尾 | [qwen3_generation.cpp:141](../../src/distributed/qwen3_generation.cpp#L141) 保存全组收尾回执，[tp_generate.cpp:186](../../tools/src/tp_generate.cpp#L186) 用同一份状态生成 KV 和 Graph 报告 | 已确认[取消正常收尾的额外全组同步 KV 查询](#request-kv-cleanup)，保留逐卡异步归还确认和按需诊断 |
-| 5. 常驻会话 | [独立服务线程 tp_service_io.h:231](../../tools/src/tp_service_io.h#L231)持续收发，控制线程仍[逐条执行生成 tp_generate.cpp:360](../../tools/src/tp_generate.cpp#L360) | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，调度器须能在 A 结束前处理 B 的入队和准入 |
+| 4. 请求收尾 | [qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80) 保存全组收尾回执，[tp_generate.cpp:79](../../tools/src/tp_generate.cpp#L79) 用同一份状态生成 KV 和 Graph 报告 | 已确认[取消正常收尾的额外全组同步 KV 查询](#request-kv-cleanup)，保留逐卡异步归还确认和按需诊断 |
+| 5. 常驻会话 | [独立服务线程 tp_service_io.h:235](../../tools/src/tp_service_io.h#L235)持续收发，稠密单卡控制线程在[计算步之间 process_generation.cpp:390](../../src/distributed/process_generation.cpp#L390)处理新提交与取消，当前一个运行名额 | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，调度器须能在 A 结束前处理 B 的入队和准入 |
 
 评审时按[最小必要同步原则](#minimal-sync)逐项说明等待对象、原因和解除条件，并核对[协调器与 Worker 的执行约定](#coordinator-execution-scope)和[请求收尾期间继续处理独立任务的约定](#nonblocking-cleanup)。
 
@@ -3196,7 +3240,7 @@ flowchart TD
 
 **同一推理副本内，A 的生成过程不得阻塞 B 的提交、接收和调度。** B 通过入队检查后，即使本轮资源不足也能进入等待队列。何时加入计算批次由调度器决定。见[图 62](#fig-session-concurrency)。
 
-普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:480](../../tools/weaveinfer/qwen3_process_session.py#L480)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:145](../../tools/src/tp_service_io.h#L145)，取消事件可独立到达。当前 [HTTP 入口 qwen3_process_server.py:386](../../tools/weaveinfer/qwen3_process_server.py#L386)与 [C++ 控制线程 tp_generate.cpp:360](../../tools/src/tp_generate.cpp#L360)仍逐条执行生成，需继续接入并发转发和批次调度。见[实施范围](IMPLEMENTATION_PLAN.md#session-io)。
+普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:507](../../tools/weaveinfer/qwen3_process_session.py#L507)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
 
 1. **保留常驻进程和模型权重。** 同一副本复用已启动的 C++ 协调进程、GPU Worker 和已加载权重。普通请求结束时只[回收该请求的资源](#request-kv-cleanup)。见 [TP-04L3q](../../project/TODO.md#tp-04l3q)。
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。
@@ -3384,7 +3428,7 @@ flowchart TD
 | 公共指令 | C++ 推理协调器下发 | GPU Worker 反馈 |
 | --- | --- | --- |
 | `LoadModel` | 模型路径、模型类型、并行配置、资源限制和运行参数 | 加载结果、本卡资源容量和[当前支持的模型能力](#ipc-extensions) |
-| `BeginRequest` | 内部请求 UUID、资源代次、输入 Token 或其引用、固定采样参数及[缓存恢复信息](#model-cache-restore) | 请求上下文创建结果、实际恢复进度和资源使用情况 |
+| `BeginRequest` | 内部请求 UUID、资源代次、输入 Token 或其引用、[固定采样参数](IMPLEMENTATION_PLAN.md#sampling-begin-frame)及[缓存恢复信息](#model-cache-restore) | 请求上下文创建结果、实际恢复进度和资源使用情况 |
 | [`ExecuteBatch`](#ipc-execute-batch) | 本轮请求列表，以及各请求的执行阶段、计算范围、输入来源、生成步和资源代次 | [逐请求执行进度、采样结果、必要的资源变化和异常](#ipc-batch-reply) |
 | `EndRequest` | 内部请求 UUID、资源代次和已确定的结束原因 | 本卡[回收完成、进行中或失败](#model-release-feedback)。未完成时异步反馈后续进度，失败时说明原因 |
 | [`QueryState`](#ipc-query-state) | 选定 Worker 后指定查询对象和范围 | 按范围只读报告本卡运行情况、请求进度和资源占用 |
@@ -3680,6 +3724,7 @@ flowchart TD
 | --- | --- | --- |
 | 公共通信模块 | 各模型共用 Worker 内的通信模块，由该模块调用 NCCL、Custom AllReduce 等。模型层间的中间张量在参与卡之间直接传递，无需通过[进程控制协议](#ipc-encoding)交给协调器转发 | [TP-04Q16](../../project/TODO.md#tp-04q16) |
 | 通信组初始化与销毁 | C++ 推理协调器确定参与成员并组织建组，各 Worker 分别初始化本卡通信资源。正常销毁时，协调器停止下发依赖该组的新任务，各 Worker 确认相关在途访问结束后释放本卡通信资源 | [初始化](../../project/TODO.md#tp-04q17)、[正常销毁](../../project/TODO.md#tp-04q18) |
+| 前缀恢复位置协商 | 参与同一请求的 Worker 通过公共通信模块直接协商[最大共同恢复位置](#fig-hybrid-common-position)。候选位置留在 TP 组内，协调器接收恢复结果 | [TP-04I](../../project/TODO.md#tp-04i) |
 | 模型计算期间的集合通信 | 模型执行器按各层计算依赖调用公共通信模块。各参与卡按约定顺序执行集合通信，使用结果前确认数据就绪。协调器按批次下发计划，禁止逐层发令或额外设置全组同步屏障 | [TP-04M2](../../project/TODO.md#tp-04m2) |
 | 集合通信异常 | 仍可通信的 Worker 上报故障，协调器组织受影响的参与方中止故障通信，停止依赖该组的任务并通知请求生命周期管理模块。禁止使用不完整的结果，健康的独立副本继续服务 | [故障中止](../../project/TODO.md#tp-04s8)、[事件传递](../../project/TODO.md#tp-04s11) |
 
@@ -3968,7 +4013,7 @@ public:
 
 **请求键与关联。** `RequestKey` 由 `std::array<uint8_t, 16> uuid` 和 `uint64_t generation` 组成。前者沿用[内部 UUID](#request-id)，后者标识[本次资源分配](#resource-generation)。Worker 在提交记录中保留会话、指令序号和本卡 Rank，按[应答关联规则](#ipc-reply-correlation)映射回原指令。请求键、批内行号和 GPU 槽位各有用途，禁止互相替代。
 
-**恢复与回收。** 初始化只报告本卡验证过的恢复位置。多卡依赖共同恢复点时沿用[共同恢复规则](#model-cache-restore)。部分失败须确认回滚后再用更短的前缀或重算。结束请求时，Worker 按[幂等回收记录](#release-idempotency)合并重复通知，进行中跟踪原操作，已完成则重发记录的结果。找不到记录不能推定已回收。资源归还期间的故障单独报告，保留原结束原因。
+**恢复与回收。** 多卡初始化时，Worker 先[协商共同恢复位置](#fig-hybrid-common-position)，按[共同恢复规则](#model-cache-restore)完成本卡恢复，成功应答只报告实际恢复长度和相关状态，不携带候选集合。部分失败须确认回滚后再用更短的前缀或重算。结束请求时，Worker 按[幂等回收记录](#release-idempotency)合并重复通知，进行中跟踪原操作，已完成则重发记录的结果。找不到记录不能推定已回收。资源归还期间的故障单独报告，保留原结束原因。
 
 <details>
 <summary>展开查看非批次接口的 C++ 字段定义</summary>
@@ -4049,7 +4094,7 @@ Worker 跟踪输入、分数及其所有消费者的最后一次访问。前向�
 
 普通 TP 需要统一下一步的输入 Token。通过一致性验证时，各卡可分别采样。无法保证一致时，由 Rank 0 采样并广播。两种方式都允许下一轮直接使用设备端的结果。
 
-普通 TP 由[公共生成流程 process_generation.cpp:213](../../src/distributed/process_generation.cpp#L213)调用适配层绑定的主机采样函数，Qwen3 与 [MoE 生成流程 moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)沿用 [qwen3_generation.cpp:22](../../src/distributed/qwen3_generation.cpp#L22) 的分数处理规则。两条路径分别维护随机流。Qwen3.5 稠密 TP1 直接使用 Worker 返回的设备贪心结果。后续按[请求级随机数规则](#tp-sampling)管理抽样状态。
+[C++ 公共采样模块](../../src/distributed/process_sampling.cpp)负责参数检查与 CPU 参考计算。Qwen3 普通 TP、MoE 和两条 PD 路径共用分数处理规则。普通 TP 的主机采样和稠密 PD 已接入[请求级抽样序列](IMPLEMENTATION_PLAN.md#sampling-request-stream)。各兼容入口保留原有随机流，相同种子在不同随机数引擎下可能产生不同样本。Qwen3.5 稠密 TP1 由 [Worker 在 GPU 上完成贪心或随机采样](IMPLEMENTATION_PLAN.md#sampling-device-random)。正温度请求的抽样序列在 Worker 内按请求维护，设备根据本步随机数选择 Token。只有显式开启采样诊断才用相同分数和抽样值做 [CPU 对照](IMPLEMENTATION_PLAN.md#sampling-cpu-reference)。
 
 <a id="sampling-placement"></a>
 
@@ -4513,7 +4558,7 @@ flowchart TD
 
 | 待办 | 设计内容 | 进程后端的设计决定 |
 | --- | --- | --- |
-| [TP-04S26A](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 已确认由公共缓存管理器管理缓存，模型执行器解释快照内容，推理协调器确定多卡共同恢复位置 |
+| [TP-04S26A](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 公共缓存管理器负责[KV 页、前缀缓存和缓存淘汰](#fig-cache-manager-functions)，模型执行器解释快照内容，Worker 自行协商共同恢复位置，协调器核对恢复结果 |
 | [TP-04S26B](../../project/TODO.md#tp-04s26b) | [缓存保存方式](#model-cache-storage) | 已确认完整 KV 页共享引用，卷积历史和递归状态分别复制快照 |
 | [TP-04S26C](../../project/TODO.md#tp-04s26c) | [缓存保存时机](#model-cache-timing) | 已确认显式按 Token 配置时，预填充和解码沿用同一间隔，预填充结束时不补存。新部署推荐 2048 个 Token，兼容按页配置 |
 | [TP-04S26D](../../project/TODO.md#tp-04s26d) | [缓存一致性](#model-cache-consistency) | 已确认只复用所有参与卡都能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
@@ -4567,39 +4612,61 @@ flowchart TD
 
 #### 13.5.1 缓存管理职责
 
-**公共缓存管理器负责管理缓存，模型执行器负责解释缓存内容，推理协调器负责确定多卡共同可恢复的前缀位置。** 见[图 86](#fig-cache-roles)和 [TP-04S26A](../../project/TODO.md#tp-04s26a)。
+**每个 GPU Worker 的公共缓存管理器承担三类职责。** 前缀索引的登记和查询归入前缀缓存管理，无需单设前缀索引管理器。保留现有 C++ 类结构和对外接口，优先复用已有的 KV 页管理和前缀树实现。
 
-| 模块 | 已确认的职责 |
-| --- | --- |
-| 本卡公共缓存管理器 | 管理前缀索引、KV 页、存储引用和缓存生命周期，独立持有已保存的快照，负责淘汰管理 |
-| 本卡 Qwen3.5 模型执行器 | 生成、保存、校验和恢复卷积历史与递归状态。结合本卡 KV 覆盖范围和模型状态完整性，判断哪些位置可恢复。按需校验 MTP 状态 |
-| C++ 推理协调器 | 按[多卡共同恢复位置的规则](#fig-common-restore)汇总各卡报告的有效位置，选出满足请求边界的最大共同位置。模型状态留在各 Worker |
+<a id="fig-cache-manager-functions"></a>
 
-例如，某卡的公共缓存管理器查到 KV 覆盖前 4096 个 Token，执行器确认对应输入最近一份完整的线性状态快照在 3072。本卡最多可复用前 3072 个 Token。多卡推理时，协调器还要核对其他卡是否也能从这一位置恢复。
-
-<a id="fig-cache-roles"></a>
-
-**进程后端如何划分缓存管理职责？**
-
-**图 86　公共缓存管理器、Qwen3.5 模型执行器和推理协调器的分工**
+**图 85a　公共缓存管理器的三类职责**
 
 ```mermaid
 flowchart TD
-    Coordinator["C++ 推理协调器<br/>确定多卡共同恢复位置"] --> Worker["GPU Worker"]
-    Worker --> Cache["本卡公共缓存管理器"]
-    Worker --> Executor["Qwen3.5 模型执行器"]
-    Cache --> Index["前缀索引管理"]
-    Cache --> Pages["KV 页管理"]
-    Cache --> Refs["引用与淘汰管理"]
-    Cache --> Snapshot["持有已保存的快照"]
-    Executor --> Conv["卷积历史保存与恢复"]
-    Executor --> Recurrent["递归状态保存与恢复"]
-    Executor --> Validate["模型状态完整性校验"]
+    Cache["公共缓存管理器"] --> Pages["KV 页管理"]
+    Cache --> Prefix["前缀缓存管理"]
+    Cache --> Eviction["缓存淘汰管理"]
+    Pages --> Allocate["页分配与归还"]
+    Pages --> References["引用计数"]
+    Prefix --> Index["索引登记与查询"]
+    Prefix --> Reuse["缓存复用"]
+    Prefix --> Snapshots["快照持有与引用"]
+    Eviction --> Candidates["淘汰候选选择"]
+    Eviction --> Reclaim["安全回收"]
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+| 职责 | 本卡如何处理 |
+| --- | --- |
+| [KV 页管理](#kv-page-allocation) | 按需分配和归还 KV 页，维护每页的引用计数。请求结束时解除该请求的引用，其他请求仍可使用共享页 |
+| [前缀缓存管理](#model-cache-storage) | 在前缀索引中登记 Token 前缀对应的完整 KV 页和只读快照，按新请求的输入查找可复用的前缀。管理器独立持有已保存的快照，原请求结束后快照仍可保留 |
+| [缓存淘汰管理](#model-cache-eviction) | [按需选择淘汰候选](#kv-demand-eviction)，淘汰时更新前缀索引。只有条目已淘汰、所有引用已解除且设备访问已结束，才能[回收底层存储](#prefix-cache-ownership) |
+
+**各 Worker 在本卡校验缓存，在 TP 组内自行协商共同恢复位置。** 推理协调器核对各卡恢复结果。见[图 86](#fig-cache-roles)和 [TP-04S26A](../../project/TODO.md#tp-04s26a)。
+
+| 模块 | 已确认的职责 |
+| --- | --- |
+| 本卡公共缓存管理器 | 查询前缀索引，向模型执行器提供本卡 KV 覆盖范围和对应的快照引用，维护复用期间的页和快照引用 |
+| 本卡 Qwen3.5 模型执行器 | 生成、保存、校验和恢复卷积历史与递归状态。结合本卡 KV 覆盖范围和模型状态完整性，判断哪些位置可恢复。按需校验 MTP 状态 |
+| Worker 内的公共通信模块 | 在参与同一请求的 Worker 间[协商共同恢复位置](#fig-hybrid-common-position)。各卡保留本地模型状态，直接使用协商结果 |
+| C++ 推理协调器 | 发起请求初始化，核对各卡在同一位置的恢复结果，反馈进度和资源占用，处理异常。无需转发候选集合或决定恢复位置 |
+
+例如，某卡的公共缓存管理器查到 KV 覆盖前 4096 个 Token，执行器确认对应输入最近一份完整的线性状态快照在 3072。本卡最多可复用前 3072 个 Token。只有其他参与卡也能恢复到 3072 且请求允许时，各 Worker 才能选用该位置。
+
+<a id="fig-cache-roles"></a>
+
+**图 86　前缀缓存的本卡校验、组内协商与结果反馈**
+
+```mermaid
+flowchart TD
+    Coordinator["C++ 推理协调器"] -->|通知各 Worker 初始化请求| Cache["公共缓存管理器<br/>查询本卡前缀索引"]
+    Cache -->|KV 覆盖范围与快照引用| Executor["Qwen3.5 执行器<br/>校验本卡模型状态"]
+    Executor -->|本卡可恢复位置| Comm["本卡公共通信模块"]
+    Comm <-->|协商共同恢复位置| Peers["同组其他 Worker<br/>公共通信模块"]
+    Comm -->|选定位置| Restore["各 Worker<br/>在本卡恢复并校验"]
+    Restore -->|实际恢复长度、资源占用或错误| Check["C++ 推理协调器<br/>核对各卡结果"]
     style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Executor fill:#fff1d6,stroke:#a96818,color:#603b09
 ```
 
-图中展示一张卡的分工。每个 Worker 都在本卡完成查询和校验，再向协调器报告可恢复的位置。保存时，执行器生成与前缀对应的快照，公共缓存管理器登记并持有快照。命中时，执行器校验快照内容并恢复模型状态。
+图中以一张卡为例。保存时，执行器生成与前缀对应的快照，公共缓存管理器登记并持有快照。复用时，执行器校验本卡候选位置，Worker 间完成协商后各自在选定位置恢复，再向协调器反馈实际结果。
 
 <a id="model-cache-storage"></a>
 
@@ -4709,7 +4776,7 @@ flowchart TD
 
 各 GPU Worker 独立核对模型、影响缓存内容的配置和输入 Token 前缀。只有快照保存完成、所有相关层的状态完整有效，且 KV Cache、卷积历史和递归状态能恢复到同一 Token 位置，才允许复用该位置的缓存。
 
-多卡时，推理协调器从各卡上报的有效位置中选取满足请求边界的最大共同位置，按[图 109](#fig-common-restore)确认各卡恢复成功后共同启用。遵循[最小必要同步原则](#minimal-sync)，不额外引入全局同步屏障。校验失败时回退到更短的共同有效前缀。没有可用前缀时从头计算。
+多卡时，参与 Worker [自行协商最大共同恢复位置](#fig-hybrid-common-position)，按[图 109](#fig-common-restore)确认各卡恢复成功后共同启用。遵循[最小必要同步原则](#minimal-sync)，不额外引入全局同步屏障。恢复校验失败时先[清理](#model-cache-restore)，再由各 Worker 协商更短的共同有效前缀。确认没有可用前缀时从头计算。
 
 <a id="model-cache-restore"></a>
 
@@ -4725,7 +4792,7 @@ flowchart TD
 
 **沿用现有缓存淘汰机制。各 GPU Worker 独立淘汰本卡缓存，无需跨卡同步淘汰。** 见 [TP-04S26F](../../project/TODO.md#tp-04s26f)。
 
-KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更新索引，模型执行器按[一致性原则](#model-cache-consistency)核对受影响的前缀位置。若仍有有效副本可供完整恢复，该位置仍可命中。若缺少必要的 KV 页、卷积历史或递归状态，后续查询不得命中该位置。多卡恢复时，协调器按[图 109](#fig-common-restore)选取各卡共同可恢复的位置。
+KV 页或线性状态快照被淘汰时，本卡公共缓存管理器及时更新索引，模型执行器按[一致性原则](#model-cache-consistency)核对受影响的前缀位置。若仍有有效副本可供完整恢复，该位置仍可命中。若缺少必要的 KV 页、卷积历史或递归状态，后续查询不得命中该位置。多卡恢复时，各 Worker 按[图 109](#fig-common-restore)用更新后的候选集合协商共同恢复位置。
 
 [图 84](#fig-prefix-cache-ownership)展示淘汰对新查询和已有引用的影响。已持有的引用继续有效。只有条目已淘汰、所有引用均已解除且相关设备访问已结束，本卡才能[回收底层存储](#prefix-cache-ownership)。
 
@@ -5484,7 +5551,7 @@ flowchart TD
 1. **缓存跟随计算分片。** 全注意力层按[本卡负责的 KV 头](#full-attention-layout)保存 K、V，按需复制的 KV 头在各使用卡上分别维护。线性注意力层按[本卡 Q、K、V 通道](#linear-attention-layout)保存卷积历史，按本卡 V 头保存递归矩阵。见 [TP-04G1](../../project/TODO.md#tp-04g1)。
 2. **各卡独立分配和更新。** Worker 按[本卡请求上下文](#hybrid-request-isolation)分配 KV 页和线性状态槽位，输入、资源和计算依赖就绪后即可更新。保留必要的集合通信及其顺序，遵循[最小必要同步原则](#minimal-sync)，不额外增加逐层或逐轮全组屏障。
 3. **本卡记录进度，同一段只计一次。** 各卡按[第 16.2 节](#hybrid-cache-progress)确认本卡计算范围并异步上报。协调器核对同一请求、资源代次和输入区间所需的各卡结果，收齐有效结果后由[请求生命周期管理模块](#request-state-authority)更新公共进度。TP2 两张卡各完成同一段 4096 个 Token，请求进度增加 4096。见 [TP-04G2](../../project/TODO.md#tp-04g2)。
-4. **选择最大共同恢复位置。** 各卡仅报告输入匹配、KV 连续覆盖且所有线性层卷积历史和递归状态均可恢复的位置。协调器取各卡有效位置的交集，选择满足请求边界的最大位置，见[图 108](#fig-hybrid-common-position)。各卡独立恢复，全部确认同一位置恢复成功后才[共同启用](#fig-common-restore)。无共同位置时从头计算。部分恢复失败时先[安全清理本次恢复产生的状态](#model-cache-restore)，再尝试更短的共同前缀或重算。见 [TP-04I](../../project/TODO.md#tp-04i)。
+4. **同一 TP 组的 Worker 自行协商共同恢复位置。** 各卡仅保留输入匹配、KV 连续覆盖且所有线性层卷积历史和递归状态均可恢复的候选位置。参与同一请求的 Worker 通过[公共通信模块](#ipc-collectives)求各卡候选集合的交集，各自选取请求边界内的最大共同位置，见[图 108](#fig-hybrid-common-position)。各卡直接按该位置恢复，无需向协调器上报候选集合或等待其下发位置。全部确认在同一位置恢复成功后才[共同启用](#fig-common-restore)。见 [TP-04I](../../project/TODO.md#tp-04i)。
 5. **各卡独立回收，隔离不可信状态。** 确认本卡相关设备访问结束后，Worker 解除请求的页引用、归还私有槽位并异步反馈。无法确认安全的资源[保持隔离](#resource-state-unknown)。所有参与卡均未分配或已归还该请求的资源，且其余清理完成后，请求才能结束。等待期间[无关任务可继续](#nonblocking-cleanup)。见 [TP-04Z3](../../project/TODO.md#tp-04z3) 和 [TP-04S1](../../project/TODO.md#tp-04s1)。
 
 <a id="fig-hybrid-common-position"></a>
@@ -5495,17 +5562,21 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    W0["GPU 0 可恢复的前缀长度<br/>256、768"] --> Common["协调器取两卡有效位置的交集<br/>共同位置只有 256"]
-    W1["GPU 1 可恢复的前缀长度<br/>256、512"] --> Common
-    Common --> R0["GPU 0 恢复并校验<br/>前 256 个 Token 的本卡状态"]
-    Common --> R1["GPU 1 恢复并校验<br/>前 256 个 Token 的本卡状态"]
+    W0["Worker 0 本卡候选<br/>256、768"] <-->|组内直接求交集| W1["Worker 1 本卡候选<br/>256、512"]
+    W0 --> R0["Worker 0 选定 256<br/>恢复并校验本卡状态"]
+    W1 --> R1["Worker 1 选定 256<br/>恢复并校验本卡状态"]
     R0 -->|确认成功| Ready["两卡均已确认位置 256<br/>从第 257 个 Token 继续计算"]
     R1 -->|确认成功| Ready
-    style Common fill:#fff1d6,stroke:#a96818,color:#603b09
+    classDef local fill:#fff1d6,stroke:#a96818,color:#603b09
+    class W0,W1 local
     style Ready fill:#e1f3ef,stroke:#28776a,color:#133e38
 ```
 
 只比较两卡最长的可恢复前缀会选到 512。GPU 0 缺少位置 512 的线性状态快照，即使该位置的 KV 完整，也只能和 GPU 1 共同恢复到 256。
+
+**协商约束。** 各 Worker 对同一请求、同一资源代次使用一致的候选位置编号和通信顺序。本卡没有命中时也要参与协商。协商成功但请求边界内没有共同位置时，从头计算。通信失败或结果不可信时，按[通信故障规则](#stop-coordination)处理，不能使用部分结果。选定位置后若本卡恢复失败，按[恢复与失败回退](#model-cache-restore)清理后再协商更短的前缀或重算。
+
+一种候选实现是用 0/1 掩码表示各位置能否恢复，再逐位做 AllReduce MIN。按 256、512、768 排列，上图两卡分别得到 `[1,0,1]` 和 `[1,1,0]`，归约后均得到 `[1,0,0]`。具体编码和通信方式留待实现时验证。省去协调器选取位置的消息往返，不保证消除 Worker 内的主机与设备拷贝或同步。
 
 <a id="hybrid-resume"></a>
 
@@ -5521,11 +5592,11 @@ flowchart TD
 
 **图 109　TP4 重新准入后恢复共同前缀的两个确认点**
 
-假设四张卡报告的有效快照位置如下，输入匹配且请求允许复用前 512 个 Token。每个位置表示快照覆盖的前缀长度，单位为 Token。
+假设四张卡在本地查到的有效快照位置如下，输入匹配且请求允许复用前 512 个 Token。每个位置表示快照覆盖的前缀长度，单位为 Token。
 
 ```mermaid
 flowchart TD
-    W0["Worker 0<br/>256、512、768"] --> Pick["协调器取交集 256、512<br/>确定共同位置 512"]
+    W0["Worker 0<br/>256、512、768"] --> Pick["四个 Worker 直接协商<br/>交集为 256、512，各自选定 512"]
     W1["Worker 1<br/>256、512"] --> Pick
     W2["Worker 2<br/>256、512、768、1024"] --> Pick
     W3["Worker 3<br/>256、512、768"] --> Pick
@@ -5533,7 +5604,7 @@ flowchart TD
     Pick --> R1["Worker 1<br/>本卡恢复与校验"]
     Pick --> R2["Worker 2<br/>本卡恢复与校验"]
     Pick --> R3["Worker 3<br/>本卡恢复与校验"]
-    R0 --> Check["核对四张卡在位置 512 的恢复结果"]
+    R0 --> Check["协调器核对四张卡在位置 512 的恢复结果"]
     R1 --> Check
     R2 --> Check
     R3 --> Check
@@ -5547,7 +5618,7 @@ flowchart TD
     style Hold fill:#fde8e6,stroke:#b84a44,color:#702822
 ```
 
-第一个确认点决定各卡恢复到哪里，第二个确认点决定依赖这份状态的计算何时可以开始。两个确认点之间，各卡独立回载 KV Cache、卷积历史与递归状态。重新准入规则见[第 7.8.3 节](#readmission-sync)，恢复失败后的清理与回退见[第 13.5.5 节](#model-cache-restore)。
+第一个确认点由 Worker 组内协商，决定各卡恢复到哪里。随后各卡独立恢复 KV Cache、卷积历史与递归状态。第二个确认点由协调器核对各卡的实际恢复长度和成功状态，全部一致且成功后才允许依赖该前缀的计算。未确认期间仍可推进无关任务。重新准入规则见[第 7.8.3 节](#readmission-sync)，恢复失败后的清理与回退见[第 13.5.5 节](#model-cache-restore)。
 
 [返回目录](#contents) · [下一章：CUDA Graph 捕获与回放](#advanced-features)
 
@@ -6197,7 +6268,7 @@ Python 服务只负责进程监督、路由和客户端响应，重建后的请�
 | 模型识别与嵌套文本配置 | [process_tp.py:187](../../tools/weaveinfer/process_tp.py#L187)、[qwen3_process_chat.py:44](../../tools/weaveinfer/qwen3_process_chat.py#L44)、[process_tp.py:246](../../tools/weaveinfer/process_tp.py#L246)、[qwen3_5.cpp:18543](../../src/models/qwen3_5.cpp#L18543) | 统一解析外层模型与内层文本配置，核对词表、EOS 和部分旋转位置编码。只改模型白名单会漏掉请求校验和本地权重规划 |
 | 权重与层布局 | [qwen3_shard_loader.cpp:196](../../src/distributed/qwen3_shard_loader.cpp#L196-L205)、[qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)、[qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678) | 复用文件读取和校验，独立规划门控全注意力与线性注意力层。先核对合并投影顺序、归一化、卷积及递归权重的布局与精度 |
 | 显存预算 | [qwen3_device_weights.cpp:41](../../src/distributed/qwen3_device_weights.cpp#L41-L51)、[qwen3_5.cpp:7118](../../src/models/qwen3_5.cpp#L7118) | 全注意力按实际层数、分片头数和页容量计算显存。线性层按请求槽位、卷积历史与递归矩阵计算，单列工作区和后续快照预算 |
-| 请求范围和结果大小 | [qwen3_generation.cpp:87](../../src/distributed/qwen3_generation.cpp#L87)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:631](../../src/distributed/process_group.cpp#L631) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
+| 请求范围和结果大小 | [qwen3_generation.cpp:23](../../src/distributed/qwen3_generation.cpp#L23)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:826](../../src/distributed/process_group.cpp#L826) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
 
 <a id="model-validation"></a>
 
@@ -6506,6 +6577,8 @@ flowchart TD
 | 2026-12-27 | 确认[启动参数选择规则](#startup-parameter-selection)。各副本采用首个满足全部约束且通过预热的组合，首版启动时不比较多组参数的性能 |
 | 2026-12-27 | 确认[队首阻塞时的搜索上限](#head-of-line)。每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过，保留跨轮等待保护 |
 | 2026-12-27 | 确认[等待保护](#request-starvation)的首版默认阈值为 5 秒，允许配置。达到阈值时获得保护候选资格 |
+| 2026-12-27 | 确认[请求调度器的五个模块](#scheduler-modules)。准入与组批[共用四类资源预算](#scheduler-shared-budget)，新请求首块只计一次 |
+| 2026-12-27 | 确认[公共缓存管理器的三类职责](#fig-cache-manager-functions)为 KV 页管理、前缀缓存管理和缓存淘汰管理。前缀索引登记与查询归入前缀缓存管理，保留现有代码结构和接口 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6596,7 +6669,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 130 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 132 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[调度器模块分工图](#fig-scheduler-modules)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)、[本卡显存管理分工图](#fig-worker-memory-manager)和[公共缓存管理器职责图](#fig-cache-manager-functions)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6641,10 +6714,11 @@ flowchart TD
 </details>
 
 <details>
-<summary>调度与准入（33 张）</summary>
+<summary>调度与准入（34 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
+| [图 25a　请求调度器的五个模块与共享预算](#fig-scheduler-modules) | 新增 |
 | [图 26　连续批处理中的请求加入与退出](#fig-continuous-batching) | 原图 39 |
 | [图 27　等待队列、运行集合与本轮计算批次](#fig-request-queues) | 原图 40 |
 | [图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间](#fig-preemption-requeue) | 新增 |
@@ -6713,7 +6787,7 @@ flowchart TD
 </details>
 
 <details>
-<summary>资源与缓存（14 张）</summary>
+<summary>资源与缓存（15 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
@@ -6725,7 +6799,8 @@ flowchart TD
 | [图 83　执行器立即反馈，Worker 继续处理独立任务并检查回收进度](#fig-model-release-feedback) | 原图 30 |
 | [图 84　请求 A 结束、请求 B 继续读取和快照存储回收](#fig-prefix-cache-ownership) | 原图 31 |
 | [图 85　现有线程后端公共循环如何确定 Qwen3.5 的可复用前缀](#fig-thread-prefix-cache) | 原图 32 |
-| [图 86　公共缓存管理器、Qwen3.5 模型执行器和推理协调器的分工](#fig-cache-roles) | 原图 33 |
+| [图 85a　公共缓存管理器的三类职责](#fig-cache-manager-functions) | 新增 |
+| [图 86　前缀缓存的本卡校验、组内协商与结果反馈](#fig-cache-roles) | 原图 33 |
 | [图 87　完整 KV 页共享引用，卷积历史和递归状态分别复制](#fig-model-cache-storage) | 原图 34 |
 | [图 88　相同 Token 间隔在不同 KV 页长下对应的页数](#fig-snapshot-interval) | 原图 35 |
 | [图 89　从 Prefill 到 Decode 按累计已计算的 Token 数保存快照](#fig-snapshot-timing) | 原图 36 |

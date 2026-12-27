@@ -485,7 +485,10 @@ class SessionTests(unittest.TestCase):
                         session.generate(self.request)
 
     def test_timeout_reaps_coordinator_and_stopped_child(self):
-        with self.session("timeout", timeout=0.5) as session:
+        # 先按常规时限完成模拟进程握手，短超时只用于验证生成卡住后的整组回收。
+        with self.session("timeout") as session:
+            self.assertEqual(session.state, "ready")
+            session.timeout = 0.5
             with self.assertRaises(TimeoutError):
                 session.generate(self.request)
             pids = json.loads((self.root / "timeout.pids.json").read_text())

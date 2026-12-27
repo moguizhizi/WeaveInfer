@@ -2,11 +2,14 @@
 #include "distributed/startup_schedule.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
-#include "tp_service_io.h"
+#include "tp_generation_queue.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cerrno>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -16,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <numeric>
-#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -25,49 +27,10 @@
 #include <unistd.h>
 
 using namespace weaveinfer::distributed;
+using namespace weaveinfer::distributed::session;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {
-/** 将 JSON 字段读取为 uint32；拒绝隐式类型转换和截断。 */
-uint32_t Integer(const Json &value) {
-    double x = value.number_value();
-    if (!value.is_number() || !std::isfinite(x) || x < 0 || x > 4294967295.0 || x != std::floor(x)) {
-        throw std::runtime_error("generation field must be uint32");
-    }
-    return uint32_t(x);
-}
-
-/** 读取有限浮点采样参数；范围由公开采样接口统一验证。 */
-double Number(const Json &value) {
-    if (!value.is_number() || !std::isfinite(value.number_value())) {
-        throw std::runtime_error("generation field must be finite number");
-    }
-    return value.number_value();
-}
-
-/** 读取 token ID 数组；只负责 JSON 类型，词表范围由模型接口检查。 */
-std::vector<uint32_t> Ids(const Json &value) {
-    if (!value.is_array()) {
-        throw std::runtime_error("generation IDs must be array");
-    }
-    std::vector<uint32_t> ids;
-    for (const auto &item : value.array_items()) {
-        ids.push_back(Integer(item));
-    }
-    return ids;
-}
-
-/**
- * 读取内部候选观测开关；默认关闭，非法类型在执行模型前拒绝。
- * @param request 本地生成或 PD step 请求；trace_top5 仅接受布尔值。
- * @return 是否导出同一步实际采样使用的 Top5，不影响采样参数。
- */
-bool TraceTop5(const Json &request) {
-    if (!request.object_items().count("trace_top5")) return false;
-    if (!request["trace_top5"].is_bool()) throw std::runtime_error("trace_top5 must be boolean");
-    return request["trace_top5"].bool_value();
-}
-
 /**
  * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
  *
@@ -111,9 +74,7 @@ Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
 /** 核对公共会话的回收确认。兼容协议直接复用各卡收尾回执，避免额外全组查询。 */
 Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter *legacy) {
     executor.RequireIdle();
-    if (!legacy) {
-        return {Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}};
-    }
+    if (!legacy) return UnallocatedCache();
     Json::array states;
     for (const auto &info : legacy->States()) {
         if (info.active || info.tokens || info.capacity || info.positionBegin || info.deviceBytes ||
@@ -140,6 +101,38 @@ void ReportCleanup(const ProcessGeneration &executor, Json::object &report) {
 }
 
 /**
+ * 记录本请求已经接受的采样结果，流式发送与最终结果共用同一份顺序。
+ * @param steps 本次请求已经交付的步骤数组。
+ * @param recorded 该请求已记录的 FP32 词表元素数量。
+ * @param token 采样输出的全局 ID。
+ * @param logits 诊断模式下的一行连续 FP32 词表，普通生成时为空。
+ * @param traceTop5 是否生成有界候选证据。
+ * @param trace 是否保存完整分数，超过上限时终止本请求。
+ */
+void RecordStep(Json::array &steps, uint64_t &recorded, uint32_t token, const std::vector<float> &logits,
+                bool traceTop5, bool trace) {
+    Json::object step{{"token_id", static_cast<long long>(token)}};
+    if (traceTop5) step["top5"] = Top5Evidence(logits, token);
+    if (trace) {
+        if (logits.size() > 8388608ULL - recorded) {
+            throw std::runtime_error("generation trace exceeds 8M logit elements");
+        }
+        Json::array values;
+        values.reserve(logits.size());
+        for (auto value : logits) values.push_back(value);
+        step["logits"] = std::move(values);
+        recorded += logits.size();
+    }
+    steps.push_back(std::move(step));
+}
+
+/** 单个连接序号对应的流式输出。仅控制线程写入，最终应答入队后销毁。 */
+struct SessionOutput {
+    Json::array steps;   ///< 本请求的逐步 Token 及可选诊断，抢占重算期间保留。
+    uint64_t recorded{}; ///< 已保留的完整词表元素数，各请求分别限额。
+};
+
+/**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
  * @param executor 已加载模型的公共生成会话。
  * @param legacy 旧控制协议的诊断快照来源，公共二进制协议传空。
@@ -150,27 +143,19 @@ void ReportCleanup(const ProcessGeneration &executor, Json::object &report) {
  * @param cancelled 可选取消探针，沿用正式生成接口的同步边界和 KV 清理。
  * @param onToken 可选同步 Token 通知，仅发送已采样的 ID；异常沿用 KV 清理路径。
  * @param cancelFd 独立的请求取消通道，-1 表示只在生成边界检查。
+ * @param sequence 已经校验并入队的提交序号，0 表示独立命令或兼容协议直接调用。
+ * @param collect 排队入口在计算步之间交接新请求与取消事件。
  * @return 正常返回表示生成及 KV 释放成功；非法输入或执行失败抛异常。
  */
 void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const std::string &uuid,
               const Json &request, bool trace, Json::object &report,
-              const std::function<bool()> &cancelled = {},
-              const std::function<void(uint32_t)> &onToken = {}, int cancelFd = -1) {
-    if (!request.is_object()) throw std::runtime_error("generation request must be object");
-    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids", "trace_top5"};
-    for (const auto &item : request.object_items()) {
-        if (!fields.count(item.first)) throw std::runtime_error("unknown generation field: " + item.first);
-    }
+              const std::function<bool()> &cancelled = nullptr,
+              const std::function<void(uint32_t)> &onToken = nullptr, int cancelFd = -1,
+              uint32_t sequence = 0, const std::function<void()> &collect = nullptr) {
     const bool traceTop5 = TraceTop5(request);
-    auto prompt = Ids(request["token_ids"]);
+    std::vector<uint32_t> prompt;
     GenerationOptions sampling;
-    const auto &object = request.object_items();
-    if (object.count("max_new_tokens")) sampling.maxNewTokens = Integer(request["max_new_tokens"]);
-    if (object.count("temperature")) sampling.temperature = Number(request["temperature"]);
-    if (object.count("top_k")) sampling.topK = Integer(request["top_k"]);
-    if (object.count("top_p")) sampling.topP = Number(request["top_p"]);
-    if (object.count("seed")) sampling.seed = Integer(request["seed"]);
-    if (object.count("eos_token_ids")) sampling.eosTokenIds = Ids(request["eos_token_ids"]);
+    if (!sequence) ParseGeneration(request, prompt, sampling);
     report["request"] = request;
     report["trace_logits"] = trace;
 
@@ -178,22 +163,12 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
     uint64_t recorded = 0;
     try {
         auto observe = [&](uint32_t token, const std::vector<float> &logits) {
-            Json::object step{{"token_id", static_cast<long long>(token)}};
-            if (traceTop5) step["top5"] = Top5Evidence(logits, token);
-            if (trace) {
-                if (logits.size() > 8388608ULL - recorded) {
-                    throw std::runtime_error("generation trace exceeds 8M logit elements");
-                }
-                Json::array values;
-                values.reserve(logits.size());
-                for (auto value : logits) values.push_back(value);
-                step["logits"] = std::move(values);
-                recorded += logits.size();
-            }
-            steps.push_back(std::move(step));
+            RecordStep(steps, recorded, token, logits, traceTop5, trace);
             if (onToken) onToken(token);
         };
-        auto result = executor.Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled, cancelFd);
+        auto result = sequence
+            ? executor.GenerateNext(sequence, trace || traceTop5, observe, cancelled, cancelFd, collect)
+            : executor.Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled, cancelFd);
         Json::array ids;
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
@@ -238,7 +213,7 @@ std::string PDHex(const uint8_t *bytes, size_t count) {
  * @param generators 每次交接独立的 D 随机状态；本地抢占重算不会重置。
  * @return 存储 region 或单个实际输出 Token；协议或执行失败交由外层终止会话。
  */
-Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string, std::mt19937_64> &generators) {
+Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string, RequestSamplingStream> &generators) {
     const auto op = request["action"].string_value();
     if (op == "usage") {
         PDCommand initialize;
@@ -273,20 +248,21 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         }
         const bool traceTop5 = TraceTop5(request);
         const auto &options = request["sampling"];
-        Qwen3GenerationOptions sampling;
+        GenerationOptions sampling;
         sampling.temperature = Number(options["temperature"]);
         sampling.topK = Integer(options["top_k"]);
         sampling.topP = Number(options["top_p"]);
+        if (!ValidSamplingParameters(sampling)) throw std::runtime_error("invalid Qwen3 sampling parameters");
         if (!request["first"].is_bool()) throw std::runtime_error("PD first must be boolean");
         if (request["first"].bool_value()) {
             if (generators.count(context)) throw std::runtime_error("PD sampling context already started");
-            generators.emplace(context, std::mt19937_64(Integer(options["seed"])));
+            generators.try_emplace(context, Integer(options["seed"]));
         }
         auto found = generators.find(context);
         if (found == generators.end()) throw std::runtime_error("PD sampling context is missing");
         auto logits = group.DecodeQwen3(Integer(request["input"]));
-        const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
-        const auto token = SampleQwen3(logits, sampling, uniform);
+        const double uniform = found->second.Draw(found->second.NextStep());
+        const auto token = SampleCpuReference(logits, sampling, uniform);
         Json::object result{{"token", static_cast<long long>(token)}};
         if (traceTop5) result["top5"] = Top5Evidence(logits, token);
         return result;
@@ -324,7 +300,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
 }
 
 /**
- * 独立服务线程持续收发请求和取消事件，控制线程逐条执行生成并交付结果。
+ * 独立服务线程持续收发请求和取消事件，控制线程按轮组织批次或调用兼容入口并交付结果。
  * @param group 已加载模型的进程组；退出时卸载并停止。
  * @param executor 常驻公共生成会话，持有最近一次的资源确认。
  * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
@@ -347,32 +323,106 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     if (legacy) ready["graph"] = GraphState(legacy->States());
     ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
     ready["token_events"] = true;
+    if (const auto limit = executor.ResidentLimit(); limit.pages) {
+        if (!legacy) ready["request_deadline"] = "monotonic_ns";
+        ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
+                                             {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+    }
     if (legacy) {
         ready["load_stats"] = 1;
         ready["pd_storage_protocol"] = 1;
         ready["load"] = LoadState(group);
     }
     socket.Write(ready);
-    uint64_t expected = 1;
-    bool shutdown = false;
+    WaitingSubmissions waiting(socket, executor, report);
+    std::map<uint32_t, SessionOutput> outputs;
+    if (!legacy && executor.ResidentLimit().pages) {
+        GenerationEvents events;
+        events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
+        events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
+        const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        if (diagnostics && std::string(diagnostics) == "1") {
+            events.continuation = [](uint32_t id, const ExecutorCommand &cmd, bool adopted) {
+                const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                std::fprintf(stderr, "WEAVEINFER_CONTINUATION %s %u %llu %s %u %u %llu %lld\n",
+                             adopted ? "adopt" : "draft", id, static_cast<unsigned long long>(cmd.key.generation),
+                             cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
+                             static_cast<unsigned long long>(cmd.step), static_cast<long long>(ns));
+            };
+            events.budget = [](BudgetPoint point, uint32_t id, AdmissionRoom free) {
+                const char *stage = "submit";
+                switch (point) {
+                    case BudgetPoint::Candidate: stage = "candidate"; break;
+                    case BudgetPoint::Admitted: stage = "admitted"; break;
+                    case BudgetPoint::Planned: stage = "planned"; break;
+                    case BudgetPoint::Withdrawn: stage = "withdrawn"; break;
+                    case BudgetPoint::Submit: break;
+                }
+                std::fprintf(stderr, "WEAVEINFER_GENERATION_BUDGET %s %u %u %u %llu %u\n", stage, id,
+                             free.slots, free.tokens, static_cast<unsigned long long>(free.pages), free.stateSlots);
+            };
+        }
+        events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
+            const auto &frame = waiting.Message(id);
+            auto &output = outputs[id];
+            RecordStep(output.steps, output.recorded, token, logits, TraceTop5(frame["request"]), trace);
+            if (frame["stream_tokens"].bool_value()) {
+                socket.Write(Json::object{{"event", "token"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
+                    {"index", static_cast<long long>(output.steps.size() - 1)},
+                    {"token_id", static_cast<long long>(token)}});
+            }
+        };
+        events.done = [&](uint32_t id, const GenerationResult &generated, const std::string &error) {
+            const auto &frame = waiting.Message(id);
+            Json::object response{{"event", "result"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
+                {"backend", report.at("backend")}, {"workers", report.at("workers")},
+                {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
+                {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
+            outputs.erase(id);
+            if (!error.empty()) {
+                response["status"] = "FAIL";
+                response["cancelled"] = generated.finishReason == "cancelled";
+                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout")
+                    response["finish_reason"] = generated.finishReason;
+                if (generated.finishReason == "timeout")
+                    response["deadline_ns"] = frame["deadline_ns"];
+                response["error"] = error;
+                response["cache_after_error"] = UnallocatedCache();
+            } else {
+                Json::array ids;
+                for (auto token : generated.tokenIds) ids.push_back(static_cast<long long>(token));
+                response["token_ids"] = std::move(ids);
+                response["finish_reason"] = generated.finishReason;
+                response["cache_after_generate"] = UnallocatedCache();
+                response["status"] = "PASS";
+            }
+            socket.Write(std::move(response));
+        };
+        events.cleanupFailed = [&](uint32_t id, const std::string &original) {
+            const auto &frame = waiting.Message(id);
+            const auto failure = executor.CleanupFailure().value();
+            const bool cancelled = failure.finishReason == "cancelled";
+            Json::object response{{"event", "result"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
+                {"backend", report.at("backend")}, {"workers", report.at("workers")},
+                {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
+                {"steps", std::move(outputs[id].steps)}, {"reusable", false}, {"admitted", true},
+                {"status", "FAIL"}, {"cancelled", cancelled},
+                {"error", cancelled ? GenerationCancelled().what() : original.empty() ? failure.error : original}};
+            ReportCleanup(executor, response);
+            socket.Write(std::move(response));
+            socket.Finish();
+        };
+        waiting.EnableRounds(std::move(events));
+    }
+    uint32_t shutdownId = 0;
     Json message;
-    std::map<std::string, std::mt19937_64> pdRandom;
-    while (socket.Read(message)) {
-        uint32_t id = Integer(message["id"]);
-        if (id != expected++) throw std::runtime_error("out-of-order session request id");
+    std::map<std::string, RequestSamplingStream> pdRandom;
+    while (legacy ? socket.Read(message) : waiting.Read(message)) {
+        if (legacy) ValidateSessionMessage(message, true);
+        const uint32_t id = Integer(message["id"]);
         const auto op = message["op"].string_value();
-        std::set<std::string> fields = op == "generate" ?
-            std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
-            op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
-        if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
-            fields.insert("uuid");
-            if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
-                throw std::invalid_argument("missing internal UUID");
-        }
-        for (const auto &item : message.object_items()) {
-            if (!fields.count(item.first)) throw std::runtime_error("unknown session field");
-        }
-        if (op == "shutdown") { shutdown = true; break; }
+        if (op == "shutdown") { shutdownId = id; break; }
         if (op == "pd") {
             if (!legacy) throw std::invalid_argument("PD unsupported for TP1 executor");
             legacy->Invalidate();
@@ -390,14 +440,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             continue;
         }
         if (op != "generate") throw std::runtime_error("unknown session operation");
-        if (message.object_items().count("stream_tokens") && !message["stream_tokens"].is_bool()) {
-            throw std::runtime_error("stream_tokens must be boolean");
-        }
-        bool streamTokens = message["stream_tokens"].bool_value();
-        if (message.object_items().count("stream_load") && !message["stream_load"].is_bool())
-            throw std::runtime_error("stream_load must be boolean");
+        const bool streamTokens = message["stream_tokens"].bool_value();
         const bool streamLoad = message["stream_load"].bool_value();
-        if (!legacy && streamLoad) throw std::invalid_argument("load telemetry unsupported");
         uint32_t tokenIndex = 0;
         uint32_t loadSequence = 0;
         auto lastLoad = std::chrono::steady_clock::time_point{};
@@ -430,7 +474,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                     if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
                     socket.Write(std::move(event));
                 }
-            }, socket.Interrupt());
+            }, socket.Interrupt(), legacy ? 0 : id, [&] { waiting.Collect(); });
             result["status"] = "PASS";
             result["reusable"] = true;
         } catch (const std::exception &error) {
@@ -470,10 +514,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     }
     report["shutdown_complete"] = true;
     report["status"] = "PASS";
-    if (shutdown) {
+    if (shutdownId) {
         auto reply = report;
         reply["event"] = "shutdown";
-        reply["id"] = static_cast<long long>(expected - 1);
+        reply["id"] = static_cast<long long>(shutdownId);
         socket.Write(reply);
     }
     socket.Finish();
@@ -509,6 +553,7 @@ int main(int argc, char **argv) {
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
+                key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
@@ -567,8 +612,31 @@ int main(int argc, char **argv) {
             ParseScheduleLimit("--max_batched_tokens", args.at("--max-batched-tokens")) : -1;
         if (!args.count("--model-type") && (args.count("--max-batch") || args.count("--max-batched-tokens")))
             throw std::invalid_argument("schedule limits require the Qwen3.5 TP1 process backend");
-        if (batch > 1)
+        if (!session && batch > 1)
             throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
+        if (batch > int32_t(kMaxLocalRequests))
+            throw std::invalid_argument("--max_batch exceeds TP1 request slot capacity");
+
+        AdmissionPolicy admission;
+        if (args.count("--scheduling-policy") || args.count("--admission-lookahead") || args.count("--waiting-protection-ms")) {
+            if (!session || !args.count("--model-type"))
+                throw std::invalid_argument("admission policy requires a resident model executor");
+            if (args.count("--scheduling-policy")) {
+                const auto &name = args.at("--scheduling-policy");
+                if (name != "fcfs" && name != "priority") throw std::invalid_argument("invalid --scheduling-policy");
+                admission.priority = name == "priority";
+            }
+            auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
+                if (!args.count(key)) return;
+                const auto &value = args.at(key);
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, target);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
+                    throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
+            };
+            readLimit("--admission-lookahead", 0, admission.lookahead);
+            readLimit("--waiting-protection-ms", 1, admission.protectionMs);
+        }
 
         auto scheduleMode = ScheduleMode::Offline;
         if (args.count("--schedule-mode")) {
@@ -650,9 +718,9 @@ int main(int argc, char **argv) {
                                      {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization);
+                                                                   chunkLimit, utilization, plan, admission);
                 } catch (const WarmupCapacityError &error) {
-                    attempt["status"] = "capacity";
+                    attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
                     attempt["reason"] = error.what();
                     attempts.push_back(attempt);
                     report["startup_attempts"] = attempts;
@@ -672,7 +740,12 @@ int main(int argc, char **argv) {
                     hardware.front().deviceName != gpu.deviceName || hardware.front().deviceTotal != gpu.deviceTotal)
                     throw std::runtime_error("changed TP1 GPU during warmup retry");
             };
-            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart);
+            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+            if (session && resident->ResidentLimit().pages) {
+                report["continuous_batching"] = 1;
+                report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},
+                    {"lookahead", int(admission.lookahead)}, {"protection_ms", int(admission.protectionMs)}};
+            }
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
             // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。

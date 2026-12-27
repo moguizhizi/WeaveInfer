@@ -22,15 +22,17 @@ PLAN = re.compile(r"WORKER_KV_BUDGET gpu=(\d+) current=(\d+) page_bytes=(\d+) av
 BATCHES = (((1, 0, 512), (2, 0, 512)), ((2, 512, 512), (1, 512, 512)), ((1, 1024, 1), (2, 1024, 1)))
 
 
-def audit(log, stdout, layout, row):
+def audit(log, stdout, layout, row, vocab, *, legacy_fixture=False):
     """/**
      * 将各次整页预算、最终物理占用与协调器收到的可用页数对照。
      * @param log 正式检查器的 Worker 诊断文件。
      * @param stdout 协调器收到的加载回执记录。
      * @param layout 配置推导的逻辑页及两种活动状态的字节数。
      * @param row 保存每次容量变化及预热后余额。
+     * @param vocab 有效词表大小，用于核对额外的多行分数矩阵。
+     * @param legacy_fixture 仅原合成样例省略排序空间，真实设备必须逐项核对。
      */"""
-    audit_budget(log, layout, 2, row)
+    audit_budget(log, layout, 2, row, vocab=vocab, legacy_fixture=legacy_fixture)
     data = row["startup"]
     page = layout[0]
     history = row["plans"] = []
@@ -75,10 +77,10 @@ def check_fixture(directory, name, row):
     pages = 19 if name == "reduced" else 20
     actual = pages - int(name == "wrong_storage")
     growth = 8000 + actual * 1024 + (500 if name == "reduced" else 0)
-    lines = ["WORKER_KV_BUDGET gpu=0 current=16 page_bytes=1024 available=20719 target=20",
-             "WORKER_KV_BUDGET gpu=0 current=20 page_bytes=1024 available=20719 target=20"]
+    lines = ["WORKER_KV_BUDGET gpu=0 current=16 page_bytes=1024 available=20683 target=20",
+             "WORKER_KV_BUDGET gpu=0 current=20 page_bytes=1024 available=20683 target=20"]
     if name == "reduced":
-        lines[-1] = lines[-1].replace("20719 target=20", "20219 target=19")
+        lines[-1] = lines[-1].replace("20683 target=20", "20183 target=19")
         lines.append(lines[-1].replace("current=20", "current=19"))
     if name in ("too_large", "cap_again", "too_small"):
         lines[0] = lines[0].replace("target=20", "target=" + dict(too_large="21", cap_again="16", too_small="19")[name])
@@ -89,7 +91,7 @@ def check_fixture(directory, name, row):
     if name == "stale":
         lines[-1] = lines[-1].replace("current=20", "current=16")
     if name == "increase":
-        lines[-1] = lines[-1].replace("20719", "20720")
+        lines[-1] = lines[-1].replace("20683", "20684")
     if name == "extra":
         lines.append(lines[-1])
     if name == "missing":
@@ -99,13 +101,13 @@ def check_fixture(directory, name, row):
     if name == "truncated":
         lines[-1] = lines[-1].split(" target")[0]
     lines.append(f"WORKER_MEMORY gpu=0 total=32768 before=32000 after={32000 - growth} engine=29491 "
-                 f"weights=8000 kv={actual * 1024} conv=0 recurrent=0 managed=4 remaining={29491 - growth - 772} "
+                 f"weights=8000 kv={actual * 1024} conv=0 recurrent=0 managed=8 remaining={29491 - growth - 808} "
                  "slots=2 conv_slot=128 recurrent_slot=256 conv_temp=0 recurrent_temp=0 reserved=768")
     log.write_text("\n".join(lines) + "\n")
     copies = 0 if name == "no_reply" else 2 if name == "dup_reply" else 1
     stdout.write_text(f"QWEN35_KV_PAGES {pages + int(name == 'wrong_reply')}\n" * copies)
     try:
-        audit(log, stdout, (1024, 128, 256), row)
+        audit(log, stdout, (1024, 128, 256), row, 4, legacy_fixture=True)
     except ValueError as exc:
         if not FIXTURES[name] or FIXTURES[name] not in str(exc):
             raise
@@ -145,7 +147,7 @@ def probe(args, directory, row, *, peer=False):
 def check_device(directory, config, model, stdout, row):
     """核对六条实际应答，按请求分别复算两步贪心采样，保留完整分数文件。"""
     from transformers import AutoTokenizer
-    audit(directory / f"{row['case']}.stderr.log", stdout, storage_layout(config), row)
+    audit(directory / f"{row['case']}.stderr.log", stdout, storage_layout(config), row, config["vocab_size"])
     replies = [list(map(int, line.split())) for line in (directory / "results.txt").read_text().splitlines()]
     expected = [(ctx, 1, start + count) for batch in BATCHES for ctx, start, count in batch]
     if len(replies) != len(expected) or any(len(r) != 4 or tuple(r[:3]) != prefix or

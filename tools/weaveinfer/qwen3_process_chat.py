@@ -4,7 +4,6 @@
 import argparse
 from datetime import datetime, timezone
 import json
-import math
 import os
 from pathlib import Path
 import shlex
@@ -58,12 +57,13 @@ def gpu_memory_utilization(backend, value):
     return float(value)
 
 
-def schedule_arguments(backend, max_batch, max_batched_tokens):
+def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False):
     """/**
      * 校验当前生成入口的调度配置，只向支持该参数的协调器传递显式设置。
      * @param backend 模型配置解析出的进程后端。
-     * @param max_batch 并发上限，公开单请求入口仅接受自动或 1。
+     * @param max_batch 并发上限，单次命令仅接受自动或 1，TP1 常驻会话最多 16。
      * @param max_batched_tokens 每轮计算位置上限，-1 由协调器选档。
+     * @param session 常驻进程支持连续批处理，与在线或离线的选档方式独立。
      * @return 原生进程命令行参数列表。能力不符或数值非法时在启动前拒绝。
      */"""
     flags = []
@@ -72,44 +72,58 @@ def schedule_arguments(backend, max_batch, max_batched_tokens):
             raise ValueError(f"--{key} must be -1 or a positive int32")
         if value != -1:
             flags.extend(["--" + key.replace("_", "-"), str(value)])
-    if max_batch > 1:
+    if not session and max_batch > 1:
         raise ValueError("single-request generation requires --max_batch=1 or -1")
     if flags and backend != QWEN35_BACKEND:
         raise ValueError("schedule limits require the Qwen3.5 TP1 process backend")
+    if max_batch > 16:
+        raise ValueError("--max_batch exceeds TP1 request slot capacity (16)")
+    if max_batched_tokens != -1 and max_batch > max_batched_tokens:
+        raise ValueError("--max_batched_tokens must cover all requested slots")
     return flags
 
 
-def check_startup_attempts(report, chunk, tokens):
+def check_startup_attempts(report, chunk, tokens, batch=-1):
     """/**
-     * 校验单槽进程入口的预热记录，无权替协调器选择预算或重试。
+     * 核对加载回执和降档顺序，调度决策只由 C++ 协调器执行。
      * @param report 协调器的完整加载应答，含已校验的初值和最终 Worker 身份。
      * @param chunk 用户设置的分块上限，-1 使用部署长度。
      * @param tokens 显式每轮上限，-1 允许因容量不足缩小实际预热块。
+     * @param batch 显式并发数，-1 允许根据本卡容量缩小并发。
      */"""
     attempts = report["startup_attempts"]
     limit = 2048 if chunk == -1 else chunk
     if (not isinstance(attempts, list) or not attempts or type(report.get("chunked_prefill_size")) is not int
             or report["chunked_prefill_size"] != limit):
         raise RuntimeError("invalid Qwen3.5 startup attempts or Prefill setting")
-    initial = report["startup_candidate"]["max_batched_tokens"]
-    previous = None
+    continuous = report.get("continuous_batching") == 1
+    initial = report["startup_candidate"]
+    expected_slots = min(16 if continuous else 1, initial["max_batch"])
+    expected_budget = initial["max_batched_tokens"]
     for i, attempt in enumerate(attempts):
         if (not isinstance(attempt, dict) or any(type(attempt.get(field)) is not int or
                 not 0 < attempt[field] <= 2147483647
                 for field in ("max_batch", "max_batched_tokens", "prefill_limit", "worker_pid"))):
             raise RuntimeError("invalid Qwen3.5 startup attempt fields")
         budget, size = attempt["max_batched_tokens"], attempt["prefill_limit"]
-        if (attempt["max_batch"] != 1 or size != min(limit, 2048, budget) or
-                (previous is None and budget != initial) or
-                (previous is not None and (tokens != -1 or budget >= previous))):
+        slots = attempt["max_batch"]
+        if (slots != expected_slots or budget != expected_budget or slots > budget or
+                size != min(limit, 2048, budget) or (batch != -1 and batch != slots)):
             raise RuntimeError("invalid Qwen3.5 startup adjustment")
-        previous = size
         if i == len(attempts) - 1:
             if attempt.get("status") != "ready" or attempt["worker_pid"] != report["workers"][0]["pid"]:
                 raise RuntimeError("invalid Qwen3.5 startup worker or final result")
-        elif (attempt.get("status") != "capacity" or not isinstance(attempt.get("reason"), str)
-              or not attempt["reason"]):
-            raise RuntimeError("invalid Qwen3.5 startup retry reason")
+        else:
+            status = attempt.get("status")
+            if (status not in ("capacity", "slot_capacity") or not isinstance(attempt.get("reason"), str)
+                    or not attempt["reason"] or (status == "slot_capacity" and slots == 1)):
+                raise RuntimeError("invalid Qwen3.5 startup retry reason")
+            if status == "capacity" and tokens == -1 and size > slots:
+                expected_budget = max(slots, size // 2)
+            elif batch == -1 and slots > 1:
+                expected_slots = slots // 2
+            else:
+                raise RuntimeError("invalid Qwen3.5 startup adjustment")
 
 
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
@@ -156,6 +170,10 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         matches = False
     if not matches:
         raise RuntimeError("Qwen3.5 GPU memory utilization mismatch")
+    continuous = report.get("continuous_batching", 0)
+    if (type(continuous) is not int or continuous not in (0, 1) or
+            (max_batch > 1 and not continuous) or (continuous and "startup_attempts" not in report)):
+        raise RuntimeError("invalid Qwen3.5 startup schedule continuous batching capability")
     if online or max_batch != -1 or max_batched_tokens != -1 or "startup_candidate" in report or "startup_attempts" in report:
         candidate = report.get("startup_candidate")
         if not isinstance(candidate, dict) or candidate.get("mode") != ("online" if online else "offline"):
@@ -171,37 +189,38 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                 (max_batched_tokens != -1 and candidate["max_batched_tokens"] != max_batched_tokens)):
             raise RuntimeError("Qwen3.5 startup schedule limits mismatch")
         if "startup_attempts" in report:
-            check_startup_attempts(report, chunked_prefill_size, max_batched_tokens)
+            check_startup_attempts(report, chunked_prefill_size, max_batched_tokens, max_batch)
 
 
-def validate_request(request, vocab):
+def validate_request(request, vocab, *, coordinator_length_check=False):
     """拒绝越界输入；不截断 Prompt，不改变 EOS 或采样参数。"""
     for name in ("max_new_tokens", "top_k", "seed"):
         value = request[name]
         if type(value) is not int or not 0 <= value <= 4294967295:
             raise ValueError(f"{name} must be uint32")
     ids = request["token_ids"]
-    if not 1 <= len(ids) <= MAX_PROMPT_TOKENS:
+    # 协商了容量回执的会话交给 C++ 依次检查最低驻留量和上下文，保留两种错误的区别。
+    if not ids or (not coordinator_length_check and len(ids) > MAX_PROMPT_TOKENS):
         raise ValueError(f"Prompt contains {len(ids)} tokens including chat template; supported range is 1..{MAX_PROMPT_TOKENS}")
-    if request["max_new_tokens"] < 1 or len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS:
+    if request["max_new_tokens"] < 1 or (not coordinator_length_check and
+                                         len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS):
         raise ValueError("max_new_tokens must be positive and prompt + max_new_tokens - 1 <= 2048")
     for token in ids + request["eos_token_ids"]:
         if type(token) is not int or not 0 <= token < vocab:
             raise ValueError(f"token ID outside model vocabulary: {token}")
     temperature, top_p = request["temperature"], request["top_p"]
-    if not math.isfinite(temperature) or temperature < 0 or not math.isfinite(top_p) or not 0 < top_p <= 1:
+    if (type(temperature) not in (float, int) or type(top_p) not in (float, int) or
+            not 0 <= temperature <= sys.float_info.max or not 0 < top_p <= 1):
         raise ValueError("temperature must be finite >=0; top_p must be in (0,1]")
 
 
 def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_new_tokens=32,
                     temperature=0.0, top_k=0, top_p=1.0, seed=0, eos_ids=None, ignore_eos=False,
-                    messages=None):
+                    messages=None, coordinator_length_check=False):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
         raise ValueError('unsupported process text model')
-    if config["model_type"] == "qwen3_5" and temperature != 0:
-        raise ValueError("Qwen3.5 process TP1 requires temperature=0")
     config = text_config(config)
     if raw:
         ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -233,7 +252,7 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                 raise ValueError("model has no EOS ID; specify --eos-token-id or --ignore-eos")
     request = dict(token_ids=list(ids), max_new_tokens=max_new_tokens, temperature=temperature,
         top_k=top_k, top_p=top_p, seed=seed, eos_token_ids=list(dict.fromkeys(eos)))
-    validate_request(request, config["vocab_size"])
+    validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
     return request
 
 

@@ -1,5 +1,6 @@
 #include "executor_worker.h"
 #include "executor_protocol.h"
+#include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
@@ -9,39 +10,93 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDriver(device)) {
-    RegisterQwen35Dense(registry);
+ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm)
+    : parallel(parallel), memory(CudaMemoryDriver(parallel.device)) {
+    RegisterQwen35Dense(registry, comm);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
 }
 
 /**
- * 仅在显式采样诊断时在本地记录实际贪心输入，避免多行词表超出进程通信帧上限。
+ * 显式采样诊断时，使用同一行有效分数和同一个随机数在 CPU 复核 GPU 结果。
+ * 原始分数、请求参数、设备 ID 和参考 ID 均留在本卡进程的诊断目录。分歧时保留证据并报错。
  * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
  * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
  * @param token 本行实际采样结果。
  * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
+ * @param sampling 当前请求初始化时保存的固定采样参数。
+ * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
+ * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
+ * @param slot 本步实际写入的设备位置，不记录设备地址。
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
-                        const std::vector<float> &scores) {
-    const auto path = dir + "/sample_" + std::to_string(item.context) + "_" +
-                      std::to_string(item.key.generation) + "_" + std::to_string(*item.sampleStep) + ".bin";
+                        const std::vector<float> &scores, const SamplingParameters &sampling,
+                        double uniform, int source, uint32_t slot) {
+    const auto stem = std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
+                      std::to_string(*item.sampleStep);
+    const auto path = dir + "/sample_" + stem + ".bin";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
     if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
         std::fwrite(&token, sizeof(token), 1, file.get()) != 1 ||
         std::fwrite(scores.data(), sizeof(float), scores.size(), file.get()) != scores.size() ||
         std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record worker sample");
+
+    const auto mapping = dir + "/mapping_" + stem + ".txt";
+    file.reset(std::fopen(mapping.c_str(), "wx"));
+    if (!file || std::fprintf(file.get(), "%d %u\n", source, unsigned(slot)) < 0 ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record worker sample mapping");
+
+    // 参数取自当前活动请求。即使沿用默认值，也记录完整身份和参数供逐步比对。
+    std::vector<uint8_t> record;
+    protocol::PutKey(record, item.key);
+    protocol::Put64(record, item.context);
+    protocol::Put64(record, *item.sampleStep);
+    protocol::PutSamplingValues(record, sampling);
+    const auto params = dir + "/sampling_" + stem + ".bin";
+    file.reset(std::fopen(params.c_str(), "wbx"));
+    if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record worker sampling parameters");
+
+    if (sampling.temperature > 0) {
+        // 精确还原本次使用的 53 位抽样整数，便于跨批次和重入核对。
+        record.clear();
+        protocol::PutKey(record, item.key);
+        protocol::Put64(record, item.context);
+        protocol::Put64(record, *item.sampleStep);
+        protocol::Put64(record, uint64_t(uniform * 9007199254740992.0));
+        const auto draw = dir + "/draw_" + stem + ".bin";
+        file.reset(std::fopen(draw.c_str(), "wbx"));
+        if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
+            std::fclose(file.release()) != 0)
+            throw std::runtime_error("cannot record worker sampling draw");
+    }
+
+    const auto reference = SampleCpuRow(scores, sampling, uniform);
+    const auto cpu = dir + "/reference_" + stem + ".bin";
+    file.reset(std::fopen(cpu.c_str(), "wbx"));
+    if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
+        std::fwrite(&reference, sizeof(reference), 1, file.get()) != 1 || std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record CPU reference sample");
+    if (token != reference) throw std::runtime_error("GPU sample differs from CPU reference");
 }
 
 /**
  * 将命令里的请求身份解析为本卡上下文，按本轮顺序组织输入并回填独立的进度和采样 ID。
  * @param plans 协议已校验的非重复请求列表，允许纯 Prefill、纯 Decode 或两者混排。
+ * @param prefetch 普通批次前向已提交后尝试收取一帧，禁止等待或在回调中重入计算。
  * @return 逐项应答。键、上下文或结果行不一致时抛出异常，由进程组隔离该 Worker。
  */
-std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCommand> &plans) {
-    const auto submitted = sync_worker::PrepareBatch(plans, active);
+std::vector<ExecutorReply> ExecutorWorker::Execute(
+        const std::vector<ExecutorCommand> &plans, const std::function<void()> &prefetch) {
+    auto *results = static_cast<float *>(memory.Address(output));
+    const auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
     auto submission = Require(executor->ExecuteBatch(submitted));
     auto report = Completed(submission.completion);
+    if (prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+            return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
+        })) prefetch();
     return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, model.vocabSize,
         [&](size_t index, size_t row, ExecutorReply &reply) {
             // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
@@ -51,17 +106,48 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCom
             LogitsView single{std::move(buffer), view.stride, 0, view.vocabCount, {view.rows[row]}};
             std::vector<float> local;
             auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
-            const auto token = SampleGreedy(single, static_cast<uint32_t *>(memory.Address(output)), trace);
-            if (!sampleTraceDir.empty()) TraceSample(sampleTraceDir, submitted.items[index], token, *trace);
+            // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
+            const auto &item = submitted.items[index];
+            auto &request = active.at(item.key.uuid);
+            const auto slot = request.resultSlot;
+            if (slot >= model.capacity.slots || (item.decodeToken && item.decodeToken != results + slot))
+                throw std::runtime_error("changed sample slot before write");
+            // 所有进度和采样行已核对。被跳过的请求和中间 Prefill 块不会进入此回调。
+            if (request.random.has_value() != (request.sampling.temperature > 0))
+                throw std::logic_error("unexpected request sampling stream");
+            const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
+            const auto token = SampleDeviceRow(single, results + slot, request.sampling, uniform, sampling,
+                                               request.random ? memory.Address(scratch) : nullptr, trace);
+            if (!sampleTraceDir.empty()) {
+                const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
+                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
+            }
             return token;
         });
 }
 
-std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
+std::vector<uint8_t> ExecutorWorker::Dispatch(
+        const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
+        const std::function<uint32_t()> &revoked) {
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw std::runtime_error("no model loaded");
-        const auto plans = protocol::DecodePlans(payload);
-        return protocol::EncodePlanReplies(plans, Execute(plans));
+        const bool ahead = protocol::IsAhead(payload);
+        const auto plans = protocol::DecodePlans(payload, ahead);
+        if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch));
+
+        // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
+        sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);
+        auto skipped = protocol::Get32(payload, 12);
+        if (revoked) skipped |= revoked();
+        const auto now = protocol::Clock::now().time_since_epoch();
+        skipped |= sync_worker::StoppedRows(plans, active,
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        std::vector<ExecutorCommand> ready;
+        for (size_t i = 0; i < plans.size(); ++i)
+            if (!(skipped & (1u << i))) ready.push_back(plans[i]);
+        std::vector<ExecutorReply> replies;
+        if (!ready.empty()) replies = Execute(ready, {});
+        return protocol::EncodeAheadReplies(plans, skipped, replies);
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("no model loaded");
@@ -71,12 +157,17 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
         case ExecutorOp::LoadModel: {
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
-            LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
+            const auto device = parallel.device;
+            LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
+            const size_t resultBytes = sizeof(float) * cmd.requestSlots;
+            auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
-                startup.RecordWarmup(sample);
+                sampling = PlanSampling(sample.vocab);
+                startup.RecordWarmup(sample, sampling.Bytes());
+                std::fprintf(stderr, "WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
+                             sampling.vocab, sampling.stride, sampling.temporary, sampling.Bytes());
                 std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
                              "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
                              device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
@@ -89,13 +180,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             };
             auto loaded = candidate->LoadModel(params);
             const auto *error = std::get_if<ExecutorError>(&loaded);
-            if (error && error->code == ExecutorCode::WARMUP_CAPACITY && error->scope == ErrorScope::Worker &&
-                cmd.requestSlots == 1 && cmd.prefillLimit)
-                return protocol::EncodeWarmupCapacity(cmd, error->message);
+            if (error && error->scope == ErrorScope::Worker && cmd.prefillLimit &&
+                (error->code == ExecutorCode::WARMUP_CAPACITY || error->code == ExecutorCode::SLOT_CAPACITY))
+                return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY);
             auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
-                    !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
+                    !next.vocabSize || next.vocabSize != sampling.vocab || next.layerPlanId.empty() || next.weights.empty() ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
 
@@ -105,7 +196,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
                 const auto pools = StatePoolPlan::Plan(next);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
-                output = memory.Allocate(sizeof(uint32_t));
+                output = memory.Allocate(resultBytes);
+                scratch = memory.Allocate(sampling.Bytes());
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
@@ -118,7 +210,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                              size_t(pools.Additional(*state.storage)));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
-                                     " rank=0 " + error.what();
+                                     " rank=" + std::to_string(parallel.rank) + " " + error.what();
                 try {
                     Require(candidate->UnloadModel());
                 } catch (const std::exception &cleanup) {
@@ -137,8 +229,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (active.count(cmd.key.uuid) || active.size() >= model.capacity.slots)
+            const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
+            if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
+            if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
+                    [&](uint32_t id) { return id >= model.vocabSize; }))
+                throw std::runtime_error("invalid continuation EOS");
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
             BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
             params.accepted = cmd.step;
@@ -148,7 +244,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step});
+            sync_worker::ActiveRequest request{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling};
+            if (cmd.sampling.temperature > 0)
+                request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
+            active.emplace(cmd.key.uuid, std::move(request));
             break;
         }
         case ExecutorOp::ExecuteBatch:
@@ -177,7 +276,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 query = StateQuery{QueryScope::Request, cmd.key.uuid};
                 if (cmd.key.generation) query.generation = cmd.key.generation;
             } else if (cmd.key.generation) throw std::runtime_error("missing query UUID");
-            auto state = Require(executor->QueryState(query));
+            auto result = executor->QueryState(query);
+            if (query.scope == QueryScope::Request) {
+                const auto error = sync_worker::CheckRequestQuery(active, cmd.key, result);
+                if (error) return protocol::EncodeQueryError(cmd, *error);
+            }
+            auto state = Require(std::move(result));
             if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
             reply.usage = *state.usage;
             if (cmd.memoryStats) {
@@ -190,6 +294,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
         }
         case ExecutorOp::UnloadModel: {
             Require(executor->UnloadModel());
+            memory.Release(scratch);
+            scratch = 0;
+            sampling = {};
             memory.Release(output);
             output = 0;
             if (memory.AllocatedBytes()) throw std::runtime_error("outstanding worker memory");

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Qwen3 多进程 TP HTTP 入口：有界 FIFO、SSE/非流式聊天、协作取消；默认仅监听本机。"""
+"""进程后端 HTTP 入口，负责限流、转发、SSE 或非流式聊天和协作取消。"""
 
 import argparse
+import hmac
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,8 +22,11 @@ import threading
 import time
 import uuid
 
+from . import process_admission
+from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
-from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
+from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
+                                    GenerationTimedOut, Qwen3ProcessSession)
 
 
 class HTTPError(ValueError):
@@ -32,6 +36,14 @@ class HTTPError(ValueError):
 
 
 def error_body(message):
+    if isinstance(message, GenerationRejected) and "kv_rejection" in message.report:
+        # 会话已将拒绝证据与请求、加载回执逐项核对。这里只适配 HTTP 格式。
+        evidence = message.report["kv_rejection"]
+        maximum = evidence["max_supported_input_tokens"]
+        hint = f"输入长度超过当前推理副本的 KV Cache 容量上限，请将输入缩短至 {maximum} 个 Token 以内。"
+        if maximum > MAX_CONTEXT_TOKENS:
+            hint += f"当前入口的上下文另限 {MAX_CONTEXT_TOKENS} 个 Token，请同时为生成留出空间。"
+        return dict(error=dict(code="kv_cache_capacity_exceeded", retryable=False, message=hint, **evidence))
     return dict(error=dict(message=str(message), type="request_error"))
 
 
@@ -39,11 +51,14 @@ def validate_payload(payload, model_name):
     """只接受明确支持的聊天语义；未知参数、工具和多模态均显式拒绝。"""
     if not isinstance(payload, dict):
         raise HTTPError(400, "request must be a JSON object")
-    fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options"}
+    fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options",
+              "priority"}
     if set(payload) - fields:
         raise HTTPError(400, "unsupported fields: " + ", ".join(sorted(set(payload) - fields)))
     if payload.get("model") != model_name:
         raise HTTPError(404, "unknown model")
+    if type(payload.get("priority", 0)) is not int:
+        raise HTTPError(400, "priority must be an integer")
     if type(payload.get("stream", False)) is not bool:
         raise HTTPError(400, "stream must be boolean")
     if "stream_options" in payload:
@@ -90,7 +105,7 @@ def validate_payload(payload, model_name):
 class Job:
     """/**
      * 保存进程推理 HTTP 服务中一个请求的排队、取消和响应状态。
-     * ChatService 持有此记录，HTTP 线程与调度线程通过事件及队列交互；
+     * ChatService 从接收到收尾持有此记录。HTTP 线程与转发线程通过事件及队列交互。
      * 原生推理由 session 执行，本对象不拥有模型权重或 GPU KV 内存。
      * done 表示请求已收尾，是否成功仍须查看 status 和 response。
      */"""
@@ -100,6 +115,7 @@ class Job:
     internal_uuid: str = field(default_factory=lambda: uuid.uuid4().hex, init=False)  # 通过入口校验后生成，随请求传递至资源回收。
     deadline: float  # 提交时计算的单调时钟绝对秒数，包含排队与执行时间。
     cancel: threading.Event = field(default_factory=threading.Event)  # 取消、断连或超时后置位，供调度及执行检查。
+    native_cancel: threading.Event = field(default_factory=threading.Event, init=False)  # 仅显式取消或断连通知支持时限的会话。
     done: threading.Event = field(default_factory=threading.Event)  # 最终响应记录完成后置位，唤醒 HTTP 等待方。
     cancel_status: int = 499  # 取消的 HTTP 状态；默认 499，截止超时等原因可覆盖此值。
     cancel_reason: str = "request cancelled"  # 取消时写入的错误说明，与 cancel_status 一并返回。
@@ -139,9 +155,12 @@ class IncrementalTextDecoder:
 
 
 class ChatService:
-    """/** 消费线程数等于模型并发槽数；共享有界队列，分离 tokenizer 与生成锁。 */"""
+    """/** 按服务进程统计未结束请求。支持并发的会话直接转发，旧协议沿用有界队列。 */"""
 
-    def __init__(self, session, tokenizer, model, model_name, output, *, queue_size=8, request_timeout=120):
+    def __init__(self, session, tokenizer, model, model_name, output, *, queue_size=8, request_timeout=120,
+                 max_inflight_requests=None):
+        if max_inflight_requests is not None and (type(max_inflight_requests) is not int or max_inflight_requests < 1):
+            raise ValueError("max_inflight_requests must be a positive integer")
         if (type(queue_size) is not int or queue_size < 1 or
                 not math.isfinite(request_timeout) or request_timeout <= 0):
             raise ValueError("queue_size and request_timeout must be positive")
@@ -150,11 +169,20 @@ class ChatService:
         if session.ready.get("token_events") is not True:
             raise ValueError("native token events required; rebuild weaveinfer_tp_generate")
         self.session, self.tokenizer = session, tokenizer
+        # 准入策略取自本次会话的回执。服务独占优先级凭据，未配置时仅允许默认优先级。
+        self._priority_enabled = session.ready.get("admission_policy", {}).get("policy") == "priority"
+        key = os.getenv(process_admission.PRIORITY_KEY) if self._priority_enabled else None
+        if key and not re.fullmatch(r"[!-~]+", key):
+            raise ValueError("invalid priority service key")
+        self._priority_auth = "Bearer " + key if key else None  # 只供入口授权检查，禁止写入请求和执行日志。
         self.model, self.model_name, self.output = Path(model), model_name, Path(output)
         self.queue_size, self.request_timeout = queue_size, request_timeout
         self._condition = threading.Condition()
-        self._queue, self._jobs = deque(), {}
-        self._active = {}
+        self.max_inflight_requests = max_inflight_requests  # 全部副本共用，None 时不限制未结束请求数。
+        self._jobs = {}  # 本服务持有的单次提交，外部 ID 仅用于当前活动记录的检索。
+        self._inflight = set()  # 已占名额的内部 UUID，收到最终结果或提交前失败才移除。
+        self._active = {}  # 已转发或准备输入的请求，取消事件只通知对应调用者。
+        self._queue = deque()  # 仅旧协议及未迁移的副本池使用，支持并发收发时保持为空。
         # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
         self._metrics = {} if getattr(session, "enable_metrics", False) else None
         self._created = time.monotonic() if self._metrics is not None else None
@@ -167,25 +195,38 @@ class ChatService:
         # 策略同名不代表两类执行器都实现了普通 DP 的预约接口。
         self._load_routing = (getattr(session, 'routing', None) == 'load' and
                               callable(getattr(session, '_reserve', None)))
-        self._deadline_thread = None
+        # 只有明确声明并发协议的会话可绕过旧版 Python 排队。副本池保留原预约协议。
+        self._direct = (session.ready.get("session_multiplex") == 1 and not self._load_routing)
+        # 会话握手后固定。支持截止时间时，服务仍抑制过期输出，但不把超时转成显式取消。
+        self._native_deadlines = self._direct and session.ready.get("request_deadline") == "monotonic_ns"
+        self._relays = set()  # 直接转发模式下尚未退出的调用线程，停服时与会话一同排空。
+        self._deadline_thread = None  # 直接转发和负载预约共用单一的超时通知线程。
         try:
             with self._condition:
-                for rank in range(getattr(session, 'concurrency', 1)):
+                consumers = 0 if self._direct else getattr(session, 'concurrency', 1)
+                for rank in range(consumers):
                     thread = threading.Thread(target=self._run, args=(rank,), name=f"qwen3-http-scheduler-{rank}")
                     thread.start()
                     self._threads.append(thread)
                     self._remaining += 1
-                if self._load_routing:
+                if self._direct or self._load_routing:
                     self._deadline_thread = threading.Thread(target=self._expire, name='qwen3-http-deadlines')
                     self._deadline_thread.start()
         except BaseException:
             self.close()
             raise
 
-    def submit(self, payload, request_id=None):
+    def submit(self, payload, request_id=None, *, authorization=()):
+        # 固定用于权限检查的顶层字段，与后续转发同源。
+        if isinstance(payload, dict):
+            payload = dict(payload)
         validate_payload(payload, self.model_name)
-        if getattr(self.session, "backend", None) == QWEN35_BACKEND and payload.get("temperature", 0) != 0:
-            raise HTTPError(400, "Qwen3.5 process TP1 requires temperature=0")
+        if payload.get("priority", 0):
+            if not self._priority_enabled:
+                raise HTTPError(400, "nonzero priority requires --scheduling-policy priority")
+            if (not self._priority_auth or len(authorization) != 1 or not authorization[0].isascii()
+                    or not hmac.compare_digest(authorization[0], self._priority_auth)):
+                raise HTTPError(403, "not authorized to submit nonzero priority")
         request_id = request_id or uuid.uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", request_id):
             raise HTTPError(400, "X-Request-ID must contain 1..64 letters, digits, _, . or -")
@@ -196,25 +237,47 @@ class ChatService:
                 raise HTTPError(503, "model service unavailable")
             if request_id in self._jobs:
                 raise HTTPError(409, "request ID is already active or queued")
-            waiting = sum(job.reservation['state'] == 'queued' for job in self._jobs.values()) if self._load_routing else len(self._queue)
-            if waiting >= self.queue_size:
-                raise HTTPError(429, "request queue is full")
+            if self.max_inflight_requests is not None and len(self._inflight) >= self.max_inflight_requests:
+                raise HTTPError(503, "in-flight request limit reached")
+            if job.internal_uuid in self._inflight:
+                raise HTTPError(503, "internal request identity collision")
+            if not self._direct:
+                waiting = (sum(item.reservation['state'] == 'queued' for item in self._jobs.values())
+                           if self._load_routing else len(self._queue))
+                if waiting >= self.queue_size:
+                    raise HTTPError(429, "request queue is full")
             if self._load_routing:
                 job.reservation = self.session._reserve(job.cancel, job.deadline)
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
             self._jobs[request_id] = job
+            self._inflight.add(job.internal_uuid)
             job.enqueued_at = time.monotonic()
-            self._queue.append(job)
+            if self._direct:
+                job.dequeued_at = job.enqueued_at
+                self._active[job.id] = job
+                relay = None
+                try:
+                    relay = threading.Thread(target=self._forward, args=(job,), name=f"tp-http-{job.internal_uuid[:8]}")
+                    self._relays.add(relay)
+                    relay.start()
+                except Exception as error:
+                    self._active.pop(job.id)
+                    self._jobs.pop(job.id)
+                    self._inflight.remove(job.internal_uuid)
+                    self._relays.discard(relay)
+                    raise HTTPError(503, "cannot forward request") from error
+            else:
+                self._queue.append(job)
             self._condition.notify_all()
         return job
 
     def _expire(self):
-        """/** 一个截止时间线程覆盖整池排队及生成；取消固定预约，不为每个等待请求创建线程。 */"""
+        """/** 全部已接收请求共用一个超时线程，超时信号仅转交给原始提交。 */"""
         with self._condition:
             while not self._stopping:
                 now = time.monotonic()
                 if self._jobs and self.session.state != 'ready':
-                    self.failure = 'DP pool unavailable'
+                    self.failure = 'native session unavailable' if self._direct else 'DP pool unavailable'
                     self._stopping = True
                     for job in list(self._jobs.values()):
                         self.cancel(job.id, 503, self.failure, expected_job=job)
@@ -224,11 +287,15 @@ class ChatService:
                     if job.deadline <= now and not job.cancel.is_set():
                         self.cancel(job.id, 504, 'request deadline exceeded', expected_job=job)
                 pending = [job.deadline for job in self._jobs.values() if not job.cancel.is_set()]
-                delay = min(0.05, max(0, min(pending) - time.monotonic())) if pending else (0.05 if self._jobs else None)
+                delay = max(0, min(pending) - time.monotonic()) if pending else None
+                if self._load_routing and self._jobs:
+                    delay = min(0.05, delay) if delay is not None else 0.05
                 self._condition.wait(delay)
 
     def _finish(self, job, status, response):
-        # 调用者持有 condition；先落盘再唤醒 HTTP，不能将日志失败伪装为成功。
+        # 调用者持有 condition。迟到的旧提交不能归还同名新请求的名额。
+        if self._jobs.get(job.id) is not job:
+            return
         try:
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
@@ -238,7 +305,7 @@ class ChatService:
                           queue_ms=1000 * (queue_end - job.enqueued_at),
                           service_ms=None if job.dequeued_at is None else 1000 * (finished - job.dequeued_at))
             path = self.output / ("http-" + uuid.uuid4().hex + ".json")
-            path.write_text(json.dumps(dict(id=job.id, native_id=job.native_id, dp_rank=job.dp_rank,
+            path.write_text(json.dumps(dict(id=job.id, uuid=job.internal_uuid, native_id=job.native_id, dp_rank=job.dp_rank,
                                            dp_request_id=job.dp_request_id, request=job.payload, status=status,
                                            response=response, timing=timing),
                                        ensure_ascii=False, allow_nan=False, indent=2))
@@ -246,7 +313,8 @@ class ChatService:
             self.failure = f"cannot persist HTTP result: {error}"
             status, response = 503, error_body("cannot persist request result")
         job.status, job.response = status, response
-        self._jobs.pop(job.id, None)
+        self._jobs.pop(job.id)
+        self._inflight.remove(job.internal_uuid)
         job.done.set()
         self._condition.notify_all()
 
@@ -258,6 +326,8 @@ class ChatService:
             if not job.cancel.is_set():
                 job.cancel_status, job.cancel_reason = status, reason
                 job.cancel.set()
+                if status != 504:
+                    job.native_cancel.set()
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
             if self._active.get(job.id) is not job:
@@ -270,7 +340,9 @@ class ChatService:
             ready = not self._stopping and self.failure is None and self.session.state == "ready"
             return dict(status="ready" if ready else "unavailable", backend=self.session.ready.get('backend', BACKEND), model=self.model_name,
                         active_request_id=next(iter(self._active), None), active_request_ids=list(self._active),
-                        queued_request_ids=[job.id for job in self._queue], queue_capacity=self.queue_size,
+                        queued_request_ids=[job.id for job in self._queue], queue_capacity=None if self._direct else self.queue_size,
+                        inflight_requests=len(self._inflight), max_inflight_requests=self.max_inflight_requests,
+                        direct_submission=self._direct,
                         workers=self.session.ready["workers"], model_load_count=self.session.ready.get('model_load_count', 1),
                         dp_size=getattr(self.session, 'dp_size', 1),
                         attention_dp_size=getattr(self.session, 'attention_dp_size', 1),
@@ -293,12 +365,11 @@ class ChatService:
         with self._tokenizer_lock:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
-                top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0))
+                top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
+                coordinator_length_check=self._direct and "kv_capacity" in self.session.ready)
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
                             job.cancel_reason if job.cancel.is_set() else "request deadline exceeded")
-        timer = threading.Timer(max(0, job.deadline - time.monotonic()), self.cancel,
-                                args=(job.id, 504, "request deadline exceeded"), kwargs=dict(expected_job=job))
         decoder = IncrementalTextDecoder(self.tokenizer) if payload.get("stream") else None
 
         submitted = job.deadline - self.request_timeout
@@ -324,15 +395,25 @@ class ChatService:
                 text = decoder.push(token)
             self._emit(job, text)
 
-        if not self._load_routing:
+        timer = None
+        if self._deadline_thread is None:
+            timer = threading.Timer(max(0, job.deadline - time.monotonic()), self.cancel,
+                                    args=(job.id, 504, "request deadline exceeded"), kwargs=dict(expected_job=job))
             timer.start()
         try:
             if job.reservation is not None:
                 report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
                     on_token=on_token if decoder or self._metrics is not None else None)
             else:
-                extra = {"_uuid": job.internal_uuid} if getattr(self.session, "backend", None) == QWEN35_BACKEND else {}
-                report = self.session.generate(request, cancel_event=job.cancel,
+                identified = self._direct or getattr(self.session, "backend", None) == QWEN35_BACKEND
+                extra = {"_uuid": job.internal_uuid} if identified else {}
+                if job.payload.get("priority", 0):
+                    extra["priority"] = job.payload["priority"]
+                if self._native_deadlines:
+                    # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
+                    extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
+                cancel_event = job.native_cancel if self._native_deadlines else job.cancel
+                report = self.session.generate(request, cancel_event=cancel_event,
                     on_token=on_token if decoder or self._metrics is not None else None, **extra)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
@@ -342,7 +423,7 @@ class ChatService:
             job.dp_request_id = error.report.get('dp_request_id', job.dp_request_id)
             raise
         finally:
-            if not self._load_routing:
+            if timer is not None:
                 timer.cancel()
                 timer.join()
         if decoder:
@@ -365,6 +446,59 @@ class ChatService:
                     usage=dict(prompt_tokens=len(request["token_ids"]), completion_tokens=len(report["token_ids"]),
                                total_tokens=len(request["token_ids"]) + len(report["token_ids"])))
 
+    def _dispatch_job(self, job):
+        """/** 提交一次生成并等待本次收尾。取消通知本身不会归还入口名额。 */"""
+        try:
+            if self.failure is not None:
+                raise HTTPError(503, "model service unavailable")
+            if time.monotonic() >= job.deadline:
+                raise HTTPError(504, "request deadline exceeded in queue")
+            response, status = self._generate(job), 200
+        except GenerationCancelled:
+            status, response = job.cancel_status, error_body(job.cancel_reason)
+        except GenerationTimedOut as error:
+            status, response = 504, error_body(error)
+        except GenerationObserverError as error:
+            status, response = 500, error_body(error)
+        except HTTPError as error:
+            status, response = error.status, error_body(error)
+        except TimeoutError as error:
+            status, response = 504, error_body(error)
+            if self.session.state != 'ready':
+                self.failure = str(error)
+                status = 503
+        except (GenerationRejected, ValueError) as error:
+            if self.session.state != "ready":
+                self.failure = str(error)
+                status, response = 503, error_body("native session failed; inspect server logs")
+            else:
+                status, response = 400, error_body(error)
+        except Exception as error:
+            self.failure = str(error)
+            status, response = 503, error_body("generation failed; inspect server logs")
+        with self._condition:
+            if (self._direct or self._load_routing) and status == 200:
+                if job.cancel.is_set():
+                    status, response = job.cancel_status, error_body(job.cancel_reason)
+                elif time.monotonic() >= job.deadline:
+                    status, response = 504, error_body('request deadline exceeded')
+            self._finish(job, status, response)
+            self._active.pop(job.id, None)
+
+    def _forward(self, job):
+        """/** 向支持并发的会话直接转发，保持 HTTP 线程可处理断连和流式输出。 */"""
+        try:
+            self._dispatch_job(job)
+        except BaseException as error:
+            with self._condition:
+                self.failure = str(error)
+                self._finish(job, 503, error_body("request forwarding failed"))
+                self._active.pop(job.id, None)
+        finally:
+            with self._condition:
+                self._relays.discard(threading.current_thread())
+                self._condition.notify_all()
+
     def _run(self, rank=0):
         job = None
         try:
@@ -378,40 +512,8 @@ class ChatService:
                     self._queue.remove(job)
                     job.dequeued_at = time.monotonic()
                     self._active[job.id] = job
-                try:
-                    if self.failure is not None:
-                        raise HTTPError(503, "model service unavailable")
-                    if time.monotonic() >= job.deadline:
-                        raise HTTPError(504, "request deadline exceeded in queue")
-                    response, status = self._generate(job), 200
-                except GenerationCancelled:
-                    status, response = job.cancel_status, error_body(job.cancel_reason)
-                except GenerationObserverError as error:
-                    status, response = 500, error_body(error)
-                except HTTPError as error:
-                    status, response = error.status, error_body(error)
-                except TimeoutError as error:
-                    status, response = 504, error_body(error)
-                    if self.session.state != 'ready':
-                        self.failure = str(error)
-                        status = 503
-                except (GenerationRejected, ValueError) as error:
-                    if self.session.state != "ready":
-                        self.failure = str(error)
-                        status, response = 503, error_body("native session failed; inspect server logs")
-                    else:
-                        status, response = 400, error_body(error)
-                except Exception as error:
-                    self.failure = str(error)
-                    status, response = 503, error_body("generation failed; inspect server logs")
+                self._dispatch_job(job)
                 with self._condition:
-                    if self._load_routing and status == 200:
-                        if job.cancel.is_set():
-                            status, response = job.cancel_status, error_body(job.cancel_reason)
-                        elif time.monotonic() >= job.deadline:
-                            status, response = 504, error_body('request deadline exceeded')
-                    self._finish(job, status, response)
-                    self._active.pop(job.id, None)
                     job = None
                     if self.failure is not None:
                         break
@@ -439,14 +541,16 @@ class ChatService:
             self._stopping = True
             for request_id in list(self._jobs):
                 self.cancel(request_id, 503, "server shutting down")
+            relays = list(self._relays)
             self._condition.notify_all()
         # 取消不强行打断 NCCL；会话总超时负责失败时回收整个进程组。
         deadline = time.monotonic() + self.session.timeout + 40
-        for thread in self._threads:
+        for thread in self._threads + relays:
             thread.join(max(0, deadline - time.monotonic()))
         if self._deadline_thread is not None and self._deadline_thread.ident is not None:
             self._deadline_thread.join(max(0, deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in self._threads):
+        if (any(thread.is_alive() for thread in self._threads + relays)
+                or (self._deadline_thread is not None and self._deadline_thread.is_alive())):
             raise RuntimeError("scheduler did not stop within session timeout")
         if not self._threads:
             self.session.close()
@@ -601,8 +705,10 @@ class ChatHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError, RecursionError) as error:
             raise HTTPError(400, "invalid JSON body") from error
         request_id = self.headers.get("X-Request-ID")
-        job = service.submit(payload, request_id)
+        job = service.submit(payload, request_id, authorization=self.headers.get_all("Authorization", []))
         try:
+            if service._direct:
+                self.server.release_input(self.connection)
             if payload.get("stream"):
                 return self._stream_reply(service, job)
             while not job.done.wait(0.05):
@@ -634,13 +740,13 @@ class ChatHandler(BaseHTTPRequestHandler):
 
 
 class ChatHTTPServer(ThreadingHTTPServer):
-    """限制连接线程数；慢速请求不能无限创建线程挤占推理进程。"""
+    """/** 限制未完成读入的连接数，已提交请求通过服务总数限制，控制请求可继续进入。 */"""
     daemon_threads = False
 
     def __init__(self, address, service):
         self.service = service
         self._slots = threading.BoundedSemaphore(service.queue_size + 8)
-        self._connections = set()
+        self._connections = {}  # 连接到是否仍占读入名额，已转发连接仍须在停服时唤醒。
         self._connections_lock = threading.Lock()
         super().__init__(address, ChatHandler)
 
@@ -654,21 +760,28 @@ class ChatHTTPServer(ThreadingHTTPServer):
             return
         try:
             with self._connections_lock:
-                self._connections.add(request)
+                self._connections[request] = True
             super().process_request(request, client_address)
         except BaseException:
             with self._connections_lock:
-                self._connections.discard(request)
-            self._slots.release()
+                if self._connections.pop(request, False):
+                    self._slots.release()
             raise
+
+    def release_input(self, request):
+        """/** 已登记的生成请求由入口总数限制，释放读入名额以继续接收取消和健康检查。 */"""
+        with self._connections_lock:
+            if self._connections.get(request):
+                self._connections[request] = False
+                self._slots.release()
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
             with self._connections_lock:
-                self._connections.discard(request)
-            self._slots.release()
+                if self._connections.pop(request, False):
+                    self._slots.release()
 
     def server_close(self):
         # 先唤醒仍在读请求体/等待客户端读取的线程，再由标准库 join。
@@ -684,7 +797,8 @@ class ChatHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def serve_model(session, tokenizer, model_path, model_name, output, *, host, port, queue_size, request_timeout):
+def serve_model(session, tokenizer, model_path, model_name, output, *, host, port, queue_size, request_timeout,
+                max_inflight_requests=None):
     """共用 HTTP 生命周期；退出前取消请求、回收 worker，并恢复调用者的信号处理器。"""
     stop = threading.Event()
     previous = {}
@@ -693,7 +807,7 @@ def serve_model(session, tokenizer, model_path, model_name, output, *, host, por
         for signum in (signal.SIGTERM, signal.SIGINT):
             previous[signum] = signal.signal(signum, lambda *_: stop.set())
         service = ChatService(session, tokenizer, model_path, model_name, output,
-                              queue_size=queue_size, request_timeout=request_timeout)
+                              queue_size=queue_size, request_timeout=request_timeout, max_inflight_requests=max_inflight_requests)
         try:
             server = ChatHTTPServer((host, port), service)
             server.timeout = 0.2
@@ -731,14 +845,17 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
+    process_admission.add_arguments(parser)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--queue-size", type=int, default=8)
+    parser.add_argument("--max-inflight-requests", type=int, help="服务进程未结束请求总数上限，省略时不限")
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--session-timeout", type=float, default=180)
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if (not 0 <= args.port <= 65535 or args.queue_size < 1 or not args.model_name or
+            (args.max_inflight_requests is not None and args.max_inflight_requests < 1) or
             not math.isfinite(args.request_timeout) or not math.isfinite(args.session_timeout) or
             not 0 < args.request_timeout <= args.session_timeout):
         parser.error("invalid port/queue/model name/timeouts; require 0 < request-timeout <= session-timeout")
@@ -752,10 +869,10 @@ def main():
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization,
                                 online=True, max_batch=args.max_batch,
-                                max_batched_tokens=args.max_batched_tokens) as session:
+                                max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
-                               request_timeout=args.request_timeout)
+                               request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)
     except Exception as error:
         (output / "failure.json").write_text(json.dumps(dict(status="FAIL", error=f"{type(error).__name__}: {error}")))
         print(f"FAIL: {error}; logs={output}", file=sys.stderr)

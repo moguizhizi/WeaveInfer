@@ -28,6 +28,7 @@
 
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
+#include "models/qwen3_5_projection.h"
 #endif
 
 #ifdef USE_TFACC
@@ -6560,7 +6561,9 @@ namespace weaveinfer {
         return (threadTpPagedCacheBase + layer) * 2 + (key ? 0 : 1);
     }
 
-    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order) {
+    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding,
+                                             ProcessProjectionSum sum) {
+        if (sum && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid Qwen3.5 dense layer count or architecture");
@@ -6588,6 +6591,8 @@ namespace weaveinfer {
                 throw std::invalid_argument("Qwen3.5 attention weight mismatch at layer " + std::to_string(i));
             }
         }
+        processEmbedding = std::move(embedding);
+        processProjectionSum = std::move(sum);
         processLayers = std::move(layers);
     }
 
@@ -9600,7 +9605,9 @@ namespace weaveinfer {
         const DataType threadTpMoeAtype = this->useCustomMoeAtype ? this->moeAtype : computeType;
         Data localHiddenStates;
         Data *hiddenStatesPtr = nullptr;
-        if (!speculativeCollectAllLogits &&
+        if (processProjectionSum && (tensorParallel || precomputedHiddenStates))
+            throw std::logic_error("invalid Qwen3.5 process TP forward mode");
+        if (!processProjectionSum && !speculativeCollectAllLogits &&
             ForwardSingleGPUDecodeGraph(gpuId, ratios, batch, inputIds, positionIds,
                                         seqLens, pastKeyValues, all1, isPrefill,
                                         tensorParallel, firstTensorParallelRank,
@@ -9610,6 +9617,13 @@ namespace weaveinfer {
         }
         if (precomputedHiddenStates != nullptr) {
             hiddenStatesPtr = requireLocal(*precomputedHiddenStates, "precomputedHiddenStates");
+        } else if (!processLayers.empty()) {
+            if (!processEmbedding || tensorParallel)
+                throw std::logic_error("invalid Qwen3.5 process embedding binding");
+            const auto name = language_prefix + "embed_tokens.weight";
+            processEmbedding(*requireLocal((Data&)inputIds, "inputIds"),
+                             *requireLocal(weight[name], name), localHiddenStates);
+            hiddenStatesPtr = &localHiddenStates;
         } else {
             Qwen3CudaEmbeddingDirect(cudaRunner,
                                      *requireLocal((Data&)inputIds, "inputIds"),
@@ -9673,6 +9687,15 @@ namespace weaveinfer {
         }
         auto &moeWeightsByDevice = tensorParallel ? threadTpMoeWeights : singleGpuMoeWeights;
         auto &moeBiassByDevice = tensorParallel ? threadTpMoeBiass : singleGpuMoeBiass;
+        // 进程 TP 使用本卡已切好的权重。仅归约三个输出投影，线程 TP 沿用自己的分片和通信。
+        auto project = [&](Data &input, Data &matrix, Data &bias, Data &partial) {
+            if (processProjectionSum) {
+                Qwen35ProcessProjection(cudaRunner, input, matrix, bias, partial, hiddenStates, processProjectionSum);
+            } else {
+                Qwen3CudaLinearResidualReduce(cudaRunner, input, matrix, bias, partial, hiddenStates,
+                                              tensorParallel, firstTensorParallelRank, gpuId, true);
+            }
+        };
         auto addPartialToResidualReduce = [&](Data &partial) {
             if (partial.dataType != hiddenStates.dataType) {
                 Qwen3CudaToDataType(cudaRunner, partial, hiddenStates.dataType);
@@ -9763,12 +9786,10 @@ namespace weaveinfer {
                         &inputRmsWeight, trace);
                     if (trace && trace->progress)
                         trace->progress->Record(i, Qwen35CacheProgress::Write::KV, seqlen);
-                    Qwen3CudaLinearResidualReduce(
-                        cudaRunner, attenOutput,
+                    project(attenOutput,
                         *requireLocal(bound ? *bound->output : weight[oWeightName], oWeightName),
                         *requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
-                        attenLastOutput, hiddenStates,
-                        tensorParallel, firstTensorParallelRank, gpuId, true);
+                        attenLastOutput);
                 } else {
                     Qwen35ZeroCudaLike(attenLastOutput, hiddenStates, gpuId);
                     addPartialToResidualReduce(attenLastOutput);
@@ -11327,7 +11348,7 @@ namespace weaveinfer {
                     {bsz, seqlen, localValueHeads, head_v_dim};
                 bool fusedGdnOutputProjection = false;
 #ifdef USE_CUDA
-                if (combinedGdnZCandidate &&
+                if (!processProjectionSum && combinedGdnZCandidate &&
                     deferredGdnOutputLayout) {
                     fusedGdnOutputProjection =
                         Qwen3CudaTryTpGdnOutputGateLinearResidualReduce(
@@ -11448,18 +11469,16 @@ namespace weaveinfer {
                     }
                     postLinearAttnOutput->Reshape(
                         {zShape[0], zShape[1], localVd});
-                    Qwen3CudaLinearResidualReduce(
-                        cudaRunner, *postLinearAttnOutput,
+                    project(*postLinearAttnOutput,
                         *requireLocal(bound ? *bound->output : weight[outProjWeightName], outProjWeightName),
                         *requireLocal(GetThreadTensorParallelBias(outProjWeightName + ".tp_bias"),
                                       outProjWeightName + ".tp_bias"),
-                        attenLastOutput, hiddenStates,
-                        tensorParallel, firstTensorParallelRank, gpuId, true);
+                        attenLastOutput);
                 }
             }
             bool hasDenseMlp = weight.weight.find(swigluWeightName) != weight.weight.end() &&
                                weight.weight.find(downWeightName) != weight.weight.end();
-            if (hasDenseMlp) {
+            if (!processProjectionSum && hasDenseMlp) {
                 Data &gateUpWeight = *requireLocal(
                     weight[swigluWeightName], swigluWeightName);
                 Data &gateUpBias = *requireLocal(
@@ -11493,6 +11512,13 @@ namespace weaveinfer {
                                                  swigluWeightName + ".tp_bias");
                 Data &downWeight = *requireLocal(weight[downWeightName], downWeightName);
                 Data &downBias = *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName);
+                // 融合到本卡残差的路径不能先于进程组 SUM 写入隐藏状态。
+                if (processProjectionSum) {
+                    Qwen3CudaLinearSwiglu(cudaRunner, attenInput, gateUpWeight, gateUpBias,
+                                         gateupResult, swigluResult);
+                    project(swigluResult, downWeight, downBias, mlpPart);
+                    continue;
+                }
                 bool fusedTpMlp =
                     Qwen3CudaTryTpSwigluLinearResidualReduce(
                         cudaRunner, attenInput,
@@ -11759,19 +11785,38 @@ namespace weaveinfer {
 
     void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                             ResponseContext &context, Data &logits, bool intermediate,
-                                            ProcessTrace *trace) {
+                                            ProcessTrace *trace, const float *deviceToken) {
         if (processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
-        if (!CanUseGPUForward() || tokens.empty() || tokens.size() > 2048 ||
-            start > 2048 - tokens.size() || context.pastKeyValues.size() != size_t(block_cnt)) {
+        const size_t length = deviceToken ? 1 : tokens.size();
+        if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
+            (deviceToken && (!tokens.empty() || intermediate || !start)) ||
+            context.pastKeyValues.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
         }
 
-        const int count = int(tokens.size());
+        const int count = int(length);
         std::vector<float> positions(count);
         for (int i = 0; i < count; ++i) positions[i] = float(start + i);
-        Data ids(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        Data ids = deviceToken ? Data(DataType::FLOAT32) :
+            Data(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        if (deviceToken) {
+#ifdef USE_CUDA
+            // 只建立本步嵌入输入视图。底层地址由 Worker 的采样槽持有，模型不得释放或改写。
+            ids.isFake = true;
+            ids.Resize({1, 1});
+            ids.dataDevice = DataDevice::CUDA;
+            ids.dataDeviceIds = {FastllmCudaGetDevice()};
+            ids.expansionDims = ids.dims;
+            ids.expansionSize = 1;
+            ids.expansionBytes = sizeof(float);
+            ids.cudaData = const_cast<float *>(deviceToken);
+            ids.cudaDataBorrowed = true;
+#else
+            throw std::logic_error("process decode requires CUDA");
+#endif
+        }
         Data positionIds(DataType::FLOAT32, {1, count}, positions);
         std::vector<std::pair<Data*, Data*>> caches;
         caches.reserve(block_cnt);
@@ -12048,7 +12093,12 @@ namespace weaveinfer {
         Data allPositionIds = gpuTokenHandoffLaunch ?
             Data() : BuildFlattenedPositionIds(positionIds, seqLens, all1);
         Data gpuInputIds;
-        if (gpuTokenHandoffLaunch) {
+        if (processLogits && inputIds.dataDevice == DataDevice::CUDA) {
+            if (gpuTokenHandoffLaunch || !all1 || useCpuEmbedding || inputIds.dataDeviceIds != devices ||
+                inputIds.dataType != DataType::FLOAT32 || inputIds.Count(0) != 1 || !inputIds.cudaData)
+                throw std::runtime_error("invalid Qwen3.5 process decode input");
+            Qwen35BorrowLocalCudaTensor(gpuInputIds, inputIds);
+        } else if (gpuTokenHandoffLaunch) {
             Qwen35GpuTokenHandoffControl &handoff =
                 *qwen35GpuTokenHandoffControl;
             AssertInFastLLM(

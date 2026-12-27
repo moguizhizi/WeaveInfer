@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/model_executor.h"
+#include "distributed/sampling_parameters.h"
 
 #include <initializer_list>
 #include <stdexcept>
@@ -22,6 +23,12 @@ enum class ExecutorOp : uint32_t {
     LoadModel = 1, BeginRequest, ExecuteBatch, EndRequest, QueryState, ClearCache, UnloadModel
 };
 
+/** 单卡提前续算的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
+struct ContinuationGuard {
+    uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
+    std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
+};
+
 /** 协调进程的文本命令。公共 TP1 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
 struct ExecutorCommand {
     ExecutorOp op;                      ///< 指令名。
@@ -41,6 +48,8 @@ struct ExecutorCommand {
     bool memoryStats{};                   ///< 仅 QueryState 的本卡资源查询可请求显存统计，默认沿用原帧。
     double gpuMemoryUtilization{kDefaultGpuMemoryUtilization}; ///< 仅加载时传递，每卡总显存中允许引擎使用的比例。
     uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
+    std::optional<ContinuationGuard> guard{}; ///< 仅 BeginRequest 可携带，无此字段时禁止提前续算。
+    SamplingParameters sampling{}; ///< 本代固定参数，仅 BeginRequest 可设置，后续批次按请求键查找。
 };
 
 /**
@@ -51,6 +60,20 @@ struct RequestPlanError final : std::invalid_argument {
     const RequestKey key;  ///< 本次计划中的 UUID 和资源代次，收尾时须与活动请求匹配。
     explicit RequestPlanError(RequestKey request)
         : std::invalid_argument("invalid request computation range or phase"), key(request) {}
+};
+
+/**
+ * 按需查询未命中。只有 Worker 与执行器一致确认目标不存在或代次不符时才返回。
+ * 这项诊断不提供任何资源归还证据，不能用于释放原请求或覆盖当前代次。
+ */
+struct RequestQueryError final : std::runtime_error {
+    const RequestKey key;    ///< 原查询的 UUID 和指定代次。零代次表示只按 UUID 查询。
+    const ExecutorCode code; ///< 仅 REQUEST_NOT_FOUND 或 GENERATION_MISMATCH，作用域限于本次操作。
+
+    RequestQueryError(RequestKey requested, ExecutorCode status)
+        : std::runtime_error(status == ExecutorCode::REQUEST_NOT_FOUND ?
+                             "query request not found" : "query generation mismatch"),
+          key(requested), code(status) {}
 };
 
 /** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */

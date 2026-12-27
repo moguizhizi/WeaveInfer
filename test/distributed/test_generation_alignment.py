@@ -25,6 +25,41 @@ def all_failure():
 
 
 class AlignmentTests(unittest.TestCase):
+    """用各用例独立构造的完整采样证据检查生成判定和停止边界，执行后不保留共享状态。"""
+
+    def test_first_eos_requires_explicit_mode(self):
+        a = report([[5., 4., 3., 2., 1., 0.]])
+        a['request'].update(max_new_tokens=6, eos_token_ids=[0])
+        a['finish_reason'] = 'eos'
+        with self.assertRaisesRegex(ValueError, 'EOS disabled'):
+            compare_generation_all(a, a)
+        result = compare_generation_all(a, copy.deepcopy(a), first_eos=True)
+        self.assertEqual([result[k + '_status'] for k in ('exact', 'top5', 'top5_near_tie')],
+                         ['PASS', 'SKIP', 'SKIP'])
+
+    def test_first_eos_requires_remaining_room(self):
+        a = report([[5., 4., 3., 2., 1., 0.]])
+        a['request']['eos_token_ids'] = [0]
+        a['finish_reason'] = 'eos'
+        with self.assertRaisesRegex(ValueError, 'invalid first EOS'):
+            compare_generation_all(a, a, first_eos=True)
+
+    def test_first_eos_rejects_non_stop_output(self):
+        a = report([[5., 4., 3., 2., 1., 0.]])
+        a['request'].update(max_new_tokens=4, eos_token_ids=[1])
+        a['finish_reason'] = 'eos'
+        with self.assertRaisesRegex(ValueError, 'only the first EOS'):
+            compare_generation_all(a, a, first_eos=True)
+
+    def test_first_eos_rejects_trailing_step(self):
+        a = report([[5., 4., 3., 2., 1., 0.]])
+        a['request'].update(max_new_tokens=4, eos_token_ids=[0])
+        a['finish_reason'] = 'eos'
+        other = copy.deepcopy(a)
+        other['steps'] *= 2
+        with self.assertRaisesRegex(ValueError, 'missing generated'):
+            compare_generation_all(a, other, first_eos=True)
+
     def test_exact_short_circuits_candidates_and_has_no_numeric(self):
         actual, expected = report([[9., 2., 1., 0., -1., -2.]]), report([[5., 1., 0., -1., -2., -3.]])
         with mock.patch('generation_alignment.top_logprobs', side_effect=AssertionError('candidate executed')):

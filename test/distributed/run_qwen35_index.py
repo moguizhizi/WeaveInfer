@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -11,6 +12,7 @@ import sys
 import traceback
 
 from run_process_tp import capture, save_report
+from sampling_evidence import audit_sampling, record
 
 # 句柄对应 (UUID 首字节, 资源代次, Prompt 长度)。3 是同一个 UUID 再次准入的全新分配。
 REQUESTS = {1: (1, 1, 127), 2: (2, 1, 128), 3: (1, 2, 127)}
@@ -25,19 +27,31 @@ PREEMPT = ("pause_running", "pause_retained", "pause_roundtrip", "pause_mixed", 
 # 每条记录为 UUID 首字节、代次、已计算位置、采样步号。中间重算段不采样。
 REENTRY = ((1, 1, 129, 1), (2, 1, 130, 1), (2, 1, 131, 2),
            (1, 2, 128, 0), (1, 2, 130, 2), (1, 2, 131, 3))
+# 抢占专项在 A 重算并继续解码后再推进 B，显存专项保留原来六条记录的边界。
+SAMPLING_REENTRY = REENTRY + ((2, 1, 132, 3),)
 
 
-def audit_reentry(directory, vocab):
+def reentry_sampling():
+    """/** 依照两次准入顺序推导上下文和固定参数。A 重入后沿用初始参数，已接受的首步不再采样。 */"""
+    for tag, generation, _, step in SAMPLING_REENTRY:
+        if step:
+            params = (3, math.nextafter(0.5, 1.0), 2**32 - 1) if tag == 1 else (17, 0.875, 0)
+            yield record(tag, generation, 3 if generation == 2 else tag, step, *params)
+
+
+def audit_reentry(directory, vocab, *, sampling_row=None):
     """/**
      * 核对抢占重入前后的采样步、设备贪心输出和同卡另一请求的推进。
      * @param directory 真实执行或模拟证据的独立目录。
      * @param vocab 模型有效词表大小。
+     * @param sampling_row 抢占专项另核对诊断参数，显存专项未开启采样诊断时留空。
      * @return 通过核对的采样行数。缺失或冲突时抛出异常。
      */"""
     lines = (directory / "results.txt").read_text().splitlines()
-    if len(lines) != len(REENTRY):
+    schedule = SAMPLING_REENTRY if sampling_row is not None else REENTRY
+    if len(lines) != len(schedule):
         raise ValueError("missing reentry record")
-    for expected, line in zip(REENTRY, lines):
+    for expected, line in zip(schedule, lines):
         *identity, token, greedy = map(int, line.split())
         if tuple(identity) != expected:
             raise ValueError("wrong reentry progress")
@@ -46,12 +60,15 @@ def audit_reentry(directory, vocab):
                 raise ValueError("unexpected history sample")
         elif token != greedy or not 0 <= token < vocab:
             raise ValueError("wrong greedy result")
-    return sum(bool(step) for *_, step in REENTRY)
+    if sampling_row is not None:
+        audit_sampling(directory, reentry_sampling(), sampling_row)
+    return sum(bool(step) for *_, step in schedule)
 
 
-def reentry_fixture(directory, name):
+def reentry_fixture(directory, name, *, sampling=False):
     """生成单卡抢占重入的合成证据，负例分别损坏一处记录。"""
-    rows = [[*row, 0 if not row[-1] else i, -1 if not row[-1] else i] for i, row in enumerate(REENTRY)]
+    schedule = SAMPLING_REENTRY if sampling else REENTRY
+    rows = [[*row, 0 if not row[-1] else i, -1 if not row[-1] else i] for i, row in enumerate(schedule)]
     if name == "reentry_step":
         rows[4][3] = 1
     elif name == "reentry_peer":
@@ -61,6 +78,15 @@ def reentry_fixture(directory, name):
     elif name == "reentry_greedy":
         rows[-1][-1] = 3
     (directory / "results.txt").write_text("".join(" ".join(map(str, row)) + "\n" for row in rows))
+    if not sampling:
+        return
+    for filename, data in reentry_sampling():
+        if name == "reentry_rounded" and filename == "sampling_3_2_2.bin":
+            data = record(1, 2, 3, 2, 3, 0.5, 2**32 - 1)[1]
+        (directory / filename).write_bytes(data)
+    if name == "reentry_resampled":
+        filename, data = record(1, 2, 3, 1, 3, math.nextafter(0.5, 1.0), 2**32 - 1)
+        (directory / filename).write_bytes(data)
 
 
 def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
@@ -213,13 +239,16 @@ def native(args, directory, row):
                                   (i + 1) % text["full_attention_interval"] != 0) else "F"
                          for i in range(text["num_hidden_layers"]))
         for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_KV_TRACE_DIR",
+                    "WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR",
                     "WEAVEINFER_QWEN35_CONV_TRACE_DIR", "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR"):
             env.pop(key, None)
         env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory), WEAVEINFER_SKIP_WARMUP="0",
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
-        if row["case"] == "tp1_reentry":
-            cmd.append("--preempt-reentry")
-            marker = "QWEN35_REENTRY_PASS"
+        if row["case"] in ("tp1_reentry", "random_reentry"):
+            env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(directory)
+            random = row["case"] == "random_reentry"
+            cmd.append("--random-reentry" if random else "--preempt-reentry")
+            marker = "QWEN35_RANDOM_REENTRY_PASS" if random else "QWEN35_REENTRY_PASS"
         cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(directory / "results.txt")])
     elif row["case"] in PREEMPT:
         cmd.extend(["--preempt", row["case"]])
@@ -235,8 +264,11 @@ def native(args, directory, row):
         row["exit_code"] = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=env, timeout=900).returncode
     if row["exit_code"] or marker not in (directory / "stdout.log").read_text().splitlines():
         raise RuntimeError("native check failed, inspect case stdout.log and stderr.log")
+    if row["case"] == "random_reentry":
+        # 正温度的参考值、步号和实际设备槽由采样专项核对。
+        return
     if row["case"] == "tp1_reentry":
-        row["compared_steps"] = audit_reentry(directory, text["vocab_size"])
+        row["compared_steps"] = audit_reentry(directory, text["vocab_size"], sampling_row=row)
     elif args.model:
         row["compared_steps"] = audit(directory, layers, text["vocab_size"])
 
@@ -266,7 +298,8 @@ def main():
                      inconsistent="inconsistent layer", missing_layer="wrong layer count", layer="wrong layer",
                      missing="missing or extra", truncated="wrong reply count", reentry_ok="",
                      reentry_step="wrong reentry progress", reentry_peer="missing reentry record",
-                     reentry_history="unexpected history sample", reentry_greedy="wrong greedy result")
+                     reentry_history="unexpected history sample", reentry_greedy="wrong greedy result",
+                     reentry_rounded="wrong sampling record", reentry_resampled="unexpected sampling record")
     elif not args.model:
         cases.update(dict.fromkeys(RECEIPTS, ""))
         cases.update(dict.fromkeys(PREEMPT, ""))
@@ -288,11 +321,12 @@ def main():
             if args.fixtures_only:
                 reentry = name.startswith("reentry_")
                 if reentry:
-                    reentry_fixture(directory, name)
+                    reentry_fixture(directory, name, sampling=True)
                 else:
                     fixture(directory, name)
                 try:
-                    row["compared_steps"] = audit_reentry(directory, 4096) if reentry else audit(directory, LAYERS, 4096)
+                    row["compared_steps"] = (audit_reentry(directory, 4096, sampling_row=row) if reentry
+                                             else audit(directory, LAYERS, 4096))
                 except ValueError as error:
                     if not expected or expected not in str(error):
                         raise

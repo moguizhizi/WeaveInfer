@@ -760,8 +760,9 @@ if (BUILD_PROCESS_TP)
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
-        src/distributed/weight_validation.cpp
-        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp)
+        src/distributed/weight_validation.cpp src/distributed/process_sampling.cpp
+        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp
+        src/distributed/generation_round.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)
@@ -774,6 +775,9 @@ if (BUILD_PROCESS_TP)
     add_executable(weaveinfer_tp_sampling_check tools/src/tp_sampling_check.cpp third_party/json11/json11.cpp)
     target_include_directories(weaveinfer_tp_sampling_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_link_libraries(weaveinfer_tp_sampling_check PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_sampling_protocol_check EXCLUDE_FROM_ALL test/distributed/sampling_protocol.cpp)
+    target_include_directories(weaveinfer_sampling_protocol_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_sampling_protocol_check PRIVATE weaveinfer_process_tp)
 
     add_executable(weaveinfer_tp_worker tools/src/tp_worker.cpp)
     target_include_directories(weaveinfer_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -845,13 +849,13 @@ if (BUILD_PROCESS_TP)
         target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
-            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu
+            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
             src/distributed/qwen3_executor.cpp src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-        target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
+        target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights weaveinfer_process_tp
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)
         target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_qwen35_device_check EXCLUDE_FROM_ALL test/distributed/qwen35_weight_check.cpp)
@@ -859,6 +863,13 @@ if (BUILD_PROCESS_TP)
         target_include_directories(weaveinfer_qwen35_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(weaveinfer_qwen35_device_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_vocabulary_check EXCLUDE_FROM_ALL test/distributed/vocabulary_check.cpp)
+        target_include_directories(weaveinfer_vocabulary_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(weaveinfer_vocabulary_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_qwen35_projection_check EXCLUDE_FROM_ALL test/distributed/qwen35_projection_check.cpp)
+        target_include_directories(weaveinfer_qwen35_projection_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_projection_check PRIVATE weaveinfer_tp_layer)
         # 单独生成线程路径对照证据，不加入进程推理发行包。
         add_executable(weaveinfer_qwen35_reference EXCLUDE_FROM_ALL test/distributed/hicache_qwen35.cpp)
         target_include_directories(weaveinfer_qwen35_reference PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

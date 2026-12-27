@@ -16,7 +16,7 @@ import uuid
 
 from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
                                  model_backend, prepare_request, schedule_arguments, text_config, validate_request)
-from . import hicache
+from . import hicache, process_admission
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
 
@@ -84,19 +84,26 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     add_service_args(parser)
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
-               'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
+               'tp_request_timeout', 'tp_queue_size', 'tp_max_inflight_requests', 'tp_request_log', 'host', 'port',
+               'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
     utilization = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
     batch, tokens = getattr(args, 'max_batch', -1), getattr(args, 'max_batched_tokens', -1)
     if type(batch) is not int or type(tokens) is not int:
         raise ValueError("--max_batch and --max_batched_tokens must be integers")
+    admission = process_admission.options(args)
+    if process_admission.settings(**admission) != process_admission.DEFAULT_POLICY:
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if allow_pd or is_attention_ep(args) or getattr(args, 'dp', 1) != 1 or model_backend(path) != QWEN35_BACKEND:
+            raise ValueError("admission policy requires the Qwen3.5 TP1 process backend")
+        allowed.update(admission)
     if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
             utilization != DEFAULT_GPU_MEMORY_UTILIZATION or batch not in (-1, 1) or tokens != -1):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
         if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
             weight_reader_count(args)
             gpu_memory_utilization(QWEN35_BACKEND, utilization)
-            schedule_arguments(QWEN35_BACKEND, batch, tokens)
-            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batched_tokens'})
+            schedule_arguments(QWEN35_BACKEND, batch, tokens, session=True)
+            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batch', 'max_batched_tokens'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:
@@ -154,6 +161,9 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     timeout = getattr(args, 'tp_timeout', 180)
     request_timeout = getattr(args, 'tp_request_timeout', 120)
     size = getattr(args, 'tp_queue_size', 8)
+    limit = getattr(args, 'tp_max_inflight_requests', None)
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError('tp-max-inflight-requests must be a positive integer')
     if (type(timeout) not in (int, float) or type(request_timeout) not in (int, float) or
             not math.isfinite(timeout) or not math.isfinite(request_timeout) or
             not 0 < request_timeout <= timeout or type(size) is not int or size < 1):
@@ -226,6 +236,7 @@ class ProcessTPModel:
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self.backend == QWEN35_BACKEND:
+            session_options.update(process_admission.options(args))
             session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
             session_options['online'] = getattr(args, 'command', None) in ('serve', 'server')
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
@@ -270,19 +281,20 @@ class ProcessTPModel:
     def timeout(self):
         return self.session.timeout
 
-    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
         """提交已编码请求；采样和循环留在 C++，on_token 不得重入生成或关闭模型。"""
         validate_request(request, self._text_config['vocab_size'])
-        if self.backend == QWEN35_BACKEND and request['temperature'] != 0:
-            raise ValueError('Qwen3.5 process TP1 requires temperature=0')
+        if type(priority) is not int or (priority and self.backend != QWEN35_BACKEND):
+            raise ValueError("unsupported request priority")
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         with self._lifecycle_lock:
             if self._closing:
                 raise RuntimeError('process TP model is closed')
             self._pending_cancels.append(cancel_event)
         try:
-            if self.backend == QWEN35_BACKEND:
-                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
+            if self.backend == QWEN35_BACKEND or self.session.ready.get("session_multiplex") == 1:
+                extra = {"priority": priority} if priority else {}
+                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid, **extra)
             return self.session.generate(request, cancel_event=cancel_event, on_token=on_token)
         finally:
             with self._lifecycle_lock:
@@ -458,4 +470,5 @@ def run_server(args):
     with process_termination_scope(), make_normal_llm_model(args) as model:
         return serve_model(model, model.hf_tokenizer, model.model_path, args.model_name or str(model.model_path),
                            model.output, host=args.host, port=args.port, queue_size=args.tp_queue_size,
-                           request_timeout=args.tp_request_timeout)
+                           request_timeout=args.tp_request_timeout,
+                           max_inflight_requests=getattr(args, 'tp_max_inflight_requests', None))

@@ -9,6 +9,7 @@
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -238,6 +239,63 @@ void Receipt(const std::string &name) {
 }
 
 /**
+ * 用主机数组替代设备地址，检查实际 Worker 的结果位置分配和输入映射，不启动设备计算。
+ * @param name 单一换序、代次复用或非法来源用例。
+ */
+void DeviceMapping(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1};
+    ActiveRequests active;
+    float slots[] = {0, 205, 308};
+    for (const auto &key : {a, b, c}) {
+        const auto slot = FirstFreeSlot(active, 3);
+        Check(slot == active.size(), "unexpected first free slot");
+        active.emplace(key.uuid, ActiveRequest{{key, 11u + slot, 0, {1, 1, 0}, false, "model"},
+                                               128, uint32_t(slots[slot]), 1, slot});
+    }
+    Check(FirstFreeSlot(active, 3) == 3, "full allocation has room");
+    auto left = Item(c, Phase::Decode, 128, 1, 2);
+    const auto right = Item(a, Phase::Decode, 128, 1, 2);
+    if (name == "slot_order") {
+        const auto batch = PrepareBatch({left, right}, active, slots, 3);
+        Check(!batch.localTokens && batch.items.size() == 2 && batch.items[0].decodeToken == slots + 2 &&
+              batch.items[1].decodeToken == slots && *batch.items[1].decodeToken == 0, "batch position used as slot");
+    } else if (name == "slot_resume") {
+        PrepareBatch({left, right}, active, slots, 3);
+        slots[0] = 100;
+        slots[2] = 400;
+        const auto batch = PrepareBatch({Item(b, Phase::Decode, 128, 1, 2)}, active, slots, 3);
+        Check(batch.items.at(0).decodeToken == slots + 1 && *batch.items.at(0).decodeToken == 205,
+              "unscheduled request lost token");
+    } else if (name == "slot_reentry") {
+        ReleaseInfo receipt{a, {{"model", 11}}, {}};
+        Check(ConfirmRelease(active, a, receipt), "release failed");
+        const RequestKey next{a.uuid, 2};
+        const auto slot = FirstFreeSlot(active, 3);
+        Check(slot == 0, "released slot not reusable");
+        active.emplace(a.uuid, ActiveRequest{{next, 14, 0, {0, 1, 0}, false, "model"}, 0, std::nullopt, 1, slot});
+        Check(!ConfirmRelease(active, a, receipt), "old release unbound new slot");
+        Reject([&] { PrepareBatch({Item(next, Phase::Decode, 0, 1, 2)}, active, slots, 3); });
+        const auto batch = PrepareBatch({Item(next, Phase::Prefill, 0, 4, 2)}, active, slots, 3);
+        Check(!batch.items.at(0).decodeToken, "recompute read stale token");
+    } else {
+        auto &owner = active.at(c.uuid);
+        const float *base = slots;
+        if (name == "slot_alias") active.at(b.uuid).resultSlot = 2;
+        else if (name == "slot_overflow") owner.resultSlot = 3;
+        else if (name == "slot_storage") base = nullptr;
+        else if (name == "slot_stale") ++left.key.generation;
+        else if (name == "slot_repeat") --left.step;
+        else if (name == "slot_skip") ++left.step;
+        else if (name == "slot_zero") left.step = 0;
+        else if (name == "slot_unready") owner.sample.reset();
+        else if (name == "slot_count") ++left.count;
+        else throw std::invalid_argument("unknown device mapping case");
+        Reject([&] { PrepareBatch({left}, active, base, 3); });
+    }
+}
+
+/**
  * 通过正式提交与回填函数模拟迟到完成、换序及末项失败。主机采样替身只返回固定 ID。
  * @param name 单一检查场景，不创建 CUDA 上下文。
  */
@@ -245,13 +303,14 @@ void Mapping(const std::string &name) {
     using namespace sync_worker;
     const RequestKey a{{1}, 1}, b{{2}, 1};
     ActiveRequests active;
-    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
-    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt});
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0, 1, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt, 0, 1});
+    float slots[] = {0, -1};
     auto first = Item(b, Phase::Prefill, 0, 64, name == "compact" ? 0 : 1);
     auto last = Item(a, Phase::Decode, 128, 1, 2);
     if (name == "no_sample") {
         first.step = 0;
-        const auto segment = PrepareBatch({first}, active);
+        const auto segment = PrepareBatch({first}, active, slots, 2);
         BatchReport partial;
         partial.items.emplace_back(b, ItemProgress{0, 64, {1, 0, 0}, {}, std::nullopt});
         const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, 8,
@@ -265,14 +324,14 @@ void Mapping(const std::string &name) {
         if (name == "missing_token") active.at(a.uuid).sample.reset();
         if (name == "bad_start") ++last.start;
         if (name == "bad_key") ++last.key.generation;
-        Reject([&] { PrepareBatch({first, last}, active); });
+        Reject([&] { PrepareBatch({first, last}, active, slots, 2); });
         return;
     }
 
-    const auto submitted = PrepareBatch({first, last}, active);
+    const auto submitted = PrepareBatch({first, last}, active, slots, 2);
     Check(submitted.items[0].context == 12 && submitted.items[1].context == 11 &&
-          submitted.items[1].offset == 64 && submitted.localTokens &&
-          *submitted.localTokens == std::vector<uint32_t>{0}, "wrong submitted context or zero ID");
+          submitted.items[1].offset == 64 && !submitted.localTokens && !submitted.items[0].decodeToken &&
+          submitted.items[1].decodeToken == slots, "wrong submitted context or zero ID");
     BatchReport report;
     std::optional<LogitsView> view(std::in_place);
     auto scores = std::make_shared<std::array<float, 16>>();
@@ -541,6 +600,28 @@ void WarmupMemoryBudget(const std::string &name) {
     auto plan = memory.BeginLoad(4);
     WarmupMemory sample{3, 10000, 2000, 800, 4096, 128, 256};
     d.reading.free = 5000;
+
+    if (name == "sampler_exact" || name == "sampler_batch") {
+        // 峰值后可用 1000 字节，减去额外状态 128 和结果 4，批次与采样合计至多 868。
+        sample.batchScratch = name == "sampler_batch" ? 100 : 0;
+        const size_t sampler = 868 - sample.batchScratch;
+        plan.RecordWarmup(sample, sampler);
+        Check(memory.KVBytes(plan, 800, 256, 4096) == 4096, "sampling reservation leaked into KV");
+        memory.PlanRemaining(plan, 800, {4096, 0, 0}, {128, 128});
+        const auto result = memory.Allocate(4);
+        const auto scratch = memory.Allocate(sampler);
+        Check(!memory.RemainingBytes() && memory.AllocatedBytes() == sampler + 4, "wrong sampling balance");
+        memory.Release(scratch);
+        memory.Release(result);
+        Check(!memory.AllocatedBytes() && memory.RemainingBytes() == sampler + 4, "sampling refund failed");
+        return;
+    }
+    if (name == "sampler_short" || name == "sampler_overflow") {
+        sample.batchScratch = 100;
+        Reject([&] { plan.RecordWarmup(sample, name == "sampler_short" ? 769 : SIZE_MAX); });
+        Check(!plan.warmupKVLimit && plan.pending == 4 && !d.allocations, "published invalid sampling plan");
+        return;
+    }
 
     if (name == "driver") sample.minFree = 500;
     else if (name == "exact") sample.minFree = 1132;
@@ -1111,18 +1192,116 @@ void MemoryProtocol(const std::string &name) {
 }
 
 /**
+ * 对照两项本卡活动记录，验证成功查询、操作级未命中、账目冲突和畸形应答。
+ * @param name 单个主机用例名。协议损坏不得按可恢复的查询错误处理。
+ */
+void QuerySnapshot(const std::string &name) {
+    using namespace sync_worker;
+    using namespace protocol;
+    const RequestKey a{{1}, 2}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {2, 1, 0}}, 129, 7});
+    StateSnapshot snapshot{true, RequestProgress{a, 128}, ResourceUsage{1, 1, 0}};
+    ExecutorCommand cmd{ExecutorOp::QueryState, a};
+    const auto missing = ExecutorCode::REQUEST_NOT_FOUND;
+    const auto stale = ExecutorCode::GENERATION_MISMATCH;
+    if (name == "query_hit") {
+        Check(!CheckRequestQuery(active, a, snapshot), "valid query rejected");
+        ExecutorReply reply{512};
+        reply.computed = snapshot.request->tokens;
+        reply.usage = *snapshot.usage;
+        const auto state = DecodeReply(DecodeCommand(EncodeCommand(cmd)), EncodeReply(cmd, reply));
+        Check(state.computed == 128 && state.usage.pages == 1 && state.usage.slots == 1, "query scope changed");
+    } else if (name == "query_missing" || name == "query_stale") {
+        const auto code = name == "query_missing" ? missing : stale;
+        cmd.key = code == missing ? RequestKey{{3}, 1} : RequestKey{a.uuid, 1};
+        const ExecutorError error{code, ErrorScope::Operation, "query"};
+        Check(CheckRequestQuery(active, cmd.key, error) == code, "wrong query classification");
+        try {
+            DecodeReply(cmd, EncodeQueryError(cmd, code));
+            throw std::runtime_error("missing request reported as success");
+        } catch (const RequestQueryError &failure) {
+            Check(failure.key == cmd.key && failure.code == code, "lost query identity");
+        }
+    } else if (name == "query_wrong_owner" || name == "query_dirty" || name == "query_missing_live") {
+        if (name == "query_wrong_owner") snapshot.request->key = b;
+        else if (name == "query_dirty") snapshot.usage->pages = 2;
+        Result<StateSnapshot> result = snapshot;
+        if (name == "query_missing_live") result = ExecutorError{missing, ErrorScope::Operation, "query"};
+        Reject([&] { CheckRequestQuery(active, a, result); });
+    } else if (name == "query_slot") {
+        Reject([&] { DecodeReply(cmd, EncodeReply(cmd, ExecutorReply{512})); });
+    } else if (name == "query_scope") {
+        const ExecutorError error{missing, ErrorScope::Worker, "isolated worker"};
+        try {
+            CheckRequestQuery(active, {{3}, 1}, error);
+        } catch (const std::runtime_error &failure) {
+            Check(std::string(failure.what()).find("scope=Worker isolated worker") != std::string::npos,
+                  "lost worker failure scope");
+            return;
+        }
+        throw std::runtime_error("worker failure treated as query miss");
+    } else {
+        auto bytes = EncodeQueryError(cmd, missing);
+        if (name == "query_suffix") bytes.push_back(0);
+        else if (name == "query_identity") cmd.key = b;
+        else if (name == "query_wrong_code") bytes[bytes.size() - 4] = 3;
+        else if (name == "query_short") bytes.pop_back();
+        else throw std::invalid_argument("unknown query case");
+        try {
+            DecodeReply(cmd, bytes);
+        } catch (const RequestQueryError &) {
+            throw std::runtime_error("corruption treated as query miss");
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::runtime_error("accepted malformed query response");
+    }
+    Check(active.size() == 2 && active.at(a.uuid).computed == 128 && active.at(a.uuid).sample == 0 &&
+          active.at(b.uuid).computed == 129 && active.at(b.uuid).sample == 7, "query mutated requests");
+}
+
+/**
+ * 要求正式进程组只向调用方报告未命中，后续查询和推理必须仍可执行。
+ * @param group 当前模型所在的单卡进程组。
+ * @param key 本次指定查询的 UUID 与代次。
+ * @param expected 只允许预期的查无记录或代次不符，其他错误继续上抛。
+ */
+void ExpectQueryError(ProcessGroup &group, RequestKey key, ExecutorCode expected) {
+    try {
+        group.ExecuteModel({ExecutorOp::QueryState, key});
+    } catch (const RequestQueryError &error) {
+        Check(error.code == expected && error.key == key, "incorrect query failure identity");
+        std::cout << "QWEN35_QUERY " << int(key.uuid.front()) << ' ' << key.generation << ' '
+                  << (error.code == ExecutorCode::REQUEST_NOT_FOUND ? "missing" : "mismatch") << '\n';
+        return;
+    }
+    throw std::runtime_error("unexpected active request");
+}
+
+/**
  * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
  * @param group 已加载双槽模型的正式进程组。
- * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
+ * @param out 按提交顺序保留代次、位置、生成步、采样结果和相同分数行的参考 ID。
  * @param memory 仅显存验收时写入各边界的独立快照。
+ * @param random 正温度专项使用独立于 Worker 的连续随机流，抢占后不重建参考流。
  */
-void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory = nullptr) {
+void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory, bool random) {
     RequestLifecycle a({1}, 1, 129), b({2}, 1, 130);
+    const SamplingParameters firstParams{random ? 1.5 : 0.0, 3, std::nextafter(0.5, 1.0), UINT32_MAX};
+    const SamplingParameters peerParams{random ? 0.75 : 0.0, 17, 0.875, 0};
+    RequestSamplingStream firstStream(firstParams.seed), peerStream(peerParams.seed);
+    auto parameters = [&](const RequestLifecycle &request) {
+        if (memory) return SamplingParameters{};
+        return &request == &a ? firstParams : peerParams;
+    };
+
     auto open = [&](RequestLifecycle &request, const std::vector<uint32_t> &history) {
         request.Admit();
         std::vector<uint32_t> prompt(request.PrefillEnd() - history.size());
         std::iota(prompt.begin(), prompt.end(), 1000u * request.Key().uuid.front());
-        const auto init = PlanGenerationBegin(request, prompt, history, 132);
+        const auto init = PlanGenerationBegin(request, prompt, history, 132, parameters(request));
         request.AllocationSubmitted(init.key, 0);
         const auto reply = group.ExecuteModel(init);
         Check(!reply.computed && reply.usage.slots == 1 && !reply.usage.pages, "dirty reentry context");
@@ -1134,15 +1313,17 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
         request.Submitted(plan);
         const auto reply = group.ExecuteModel(plan);
         Check(request.ForwardCompleted(plan, reply.computed), "duplicate forward");
-        int greedy = -1;
+        int reference = -1;
         if (plan.step) {
             Check(!reply.logits.empty(), "missing sampled logits");
-            greedy = int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
+            auto &stream = &request == &a ? firstStream : peerStream;
+            reference = random ? int(SampleCpuRow(reply.logits, parameters(request), stream.Draw(plan.step)))
+                               : int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
             Check(request.Sampled(plan.key, plan.step), "duplicate sample");
         }
         out << int(plan.key.uuid.front()) << ' ' << plan.key.generation << ' ' << reply.computed
-            << ' ' << plan.step << ' ' << reply.token << ' ' << greedy << std::endl;
-        Check(plan.step ? reply.token == uint32_t(greedy) : !reply.token, "incorrect worker sample");
+            << ' ' << plan.step << ' ' << reply.token << ' ' << reference << std::endl;
+        Check(plan.step ? reply.token == uint32_t(reference) : !reply.token, "incorrect worker sample");
         return reply.token;
     };
     auto usage = [&](uint64_t slots, uint64_t pages) {
@@ -1177,11 +1358,15 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
 
     open(a, {first});
     step(a, 128);
+    ExpectQueryError(group, old.key, ExecutorCode::GENERATION_MISMATCH);
+    Check(group.ExecuteModel({ExecutorOp::QueryState, a.Key()}).computed == 128, "stale query changed new request");
     group.ExecuteModel(old);
     usage(2, 3);
     step(a, 2);
     usage(2, 4);
     step(a, 1);
+    // B 暂缓期间 A 完成重算和续算。再次提交 B，检查它仍使用自己的原代及第三步。
+    if (!memory) step(b, 1);
     for (const auto key : {a.Key(), b.Key()}) {
         ExecutorCommand end{ExecutorOp::EndRequest, key};
         end.reason = FinishReason::LENGTH;
@@ -1218,13 +1403,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
-    if (exitMode == "preempt" || exitMode == "memory") {
+    if (exitMode == "preempt" || exitMode == "memory" || exitMode == "random_reentry") {
         std::ofstream memory;
         if (exitMode == "memory") {
             memory.exceptions(std::ios::badbit | std::ios::failbit);
             memory.open(std::string(path) + ".memory");
         }
-        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr);
+        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr, exitMode == "random_reentry");
         if (memory.is_open()) memory.close();
         group.ExecuteModel({ExecutorOp::UnloadModel});
         group.Stop();
@@ -1237,6 +1422,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         cmd.capacity = exitMode == "kv_budget" ? 1025 : 132;
         cmd.prompt.resize(length);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
+        // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
+        if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
         if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         const auto reply = group.ExecuteModel(cmd);
         Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
@@ -1298,6 +1485,10 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
         batch({Item(b, Phase::Prefill, 128, 2, 1), Item(a, Phase::Prefill, 128, 1, 1)});
         usage(2, 4);
+        ExpectQueryError(group, {b.uuid, 2}, ExecutorCode::GENERATION_MISMATCH);
+        const auto current = group.ExecuteModel({ExecutorOp::QueryState, {b.uuid, 0}});
+        Check(current.computed == 130 && current.usage.slots == 1 && current.usage.pages == 2,
+              "UUID query returned wrong state");
 
         if (reason == FinishReason::ERROR) {
             try {
@@ -1313,9 +1504,12 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         finish.reason = reason;
         group.ExecuteModel(finish);
         group.ExecuteModel(finish);
+        ExpectQueryError(group, a, ExecutorCode::REQUEST_NOT_FOUND);
         usage(1, 2);
         const auto peer = group.ExecuteModel({ExecutorOp::QueryState, b});
         Check(peer.computed == 130 && peer.usage.pages == 2 && peer.usage.slots == 1, "peer state changed");
+        std::cout << "QWEN35_QUERY 2 1 live " << peer.computed << ' ' << peer.usage.slots << ' '
+                  << peer.usage.pages << '\n';
 
         batch({Item(b, Phase::Decode, 130, 1, 2)});
         batch({Item(b, Phase::Decode, 131, 1, 3)});
@@ -1433,6 +1627,11 @@ int main(int argc, char **argv) {
             std::cout << "QWEN35_KV_BUDGET_PASS tp1_kv_budget\n";
             return 0;
         }
+        if (argc == 3 && std::string(argv[1]) == "--query-snapshot") {
+            QuerySnapshot(argv[2]);
+            std::cout << "QWEN35_QUERY_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {
             RejectedPlan(argv[2]);
             std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';
@@ -1444,7 +1643,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--mapping") {
-            Mapping(argv[2]);
+            if (std::string(argv[2]).find("slot_") == 0) DeviceMapping(argv[2]);
+            else Mapping(argv[2]);
             std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';
             return 0;
         }
@@ -1488,6 +1688,11 @@ int main(int argc, char **argv) {
         if (argc == 3 && std::string(argv[1]) == "--preempt") {
             PreemptProtocol(argv[2]);
             std::cout << "QWEN35_PREEMPT_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--random-reentry") {
+            Exercise(argv[2], argv[3], argv[4], false, "random_reentry");
+            std::cout << "QWEN35_RANDOM_REENTRY_PASS\n";
             return 0;
         }
         if (argc == 5 && std::string(argv[1]) == "--preempt-reentry") {

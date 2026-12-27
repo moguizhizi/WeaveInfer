@@ -70,6 +70,15 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     Qwen3_5Model model;
     uint64_t weightBytes = 0;
     qwen35::LoadWeights(model, layout, device, SIZE_MAX, weightBytes);
+    const auto &p = layout.partition;
+    const auto &dict = model.weight.dicts;
+    if (model.num_attention_heads != int(p.queries.count) || model.head_dim != int(layout.config.headDim) ||
+        dict.at("num_attention_heads") != std::to_string(p.queries.count) ||
+        dict.at("num_key_value_heads") != std::to_string(p.kv.count) ||
+        dict.at("linear_num_key_heads") != std::to_string(p.keys.count) ||
+        dict.at("linear_num_value_heads") != std::to_string(p.values.count) ||
+        dict.at("intermediate_size") != std::to_string(p.mlp.count))
+        throw std::runtime_error("model did not initialize with local projection dimensions");
     const auto order = CheckLayerPlan(model, layout.config.layers);
     const auto &weights = model.weight.weight;
     const auto &input = weights.at(Qwen3_5Model::language_prefix + "embed_tokens.weight");
@@ -119,6 +128,27 @@ void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
     } else if (mode == "slice_range") {
         first.slices.at(0).rowEnd = UINT64_MAX;
         expected = "invalid slice";
+    } else if (mode == "vocabulary_rank") {
+        layout.rank = 1;
+        expected = "invalid Qwen3.5 vocabulary layout";
+    } else if (mode == "vocabulary_storage") {
+        ++layout.vocabulary.rows;
+        expected = "invalid Qwen3.5 vocabulary layout";
+    } else if (mode == "vocabulary_columns") {
+        --first.slices.at(0).columnEnd;
+        expected = "invalid slice for vocabulary";
+    } else if (mode == "vocabulary_head") {
+        ++layout.targets.at(1).parts.at(0).slices.at(0).rowBegin;
+        expected = "invalid slice for vocabulary: lm_head.weight";
+    } else if (mode.rfind("partition_", 0) == 0) {
+        auto &p = layout.partition;
+        if (mode == "partition_queries") ++p.queries.begin;
+        else if (mode == "partition_kv") ++p.kv.begin;
+        else if (mode == "partition_keys") ++p.keys.begin;
+        else if (mode == "partition_values") ++p.values.begin;
+        else if (mode == "partition_mlp") ++p.mlp.begin;
+        else throw std::invalid_argument("unknown projection partition");
+        expected = "invalid dense projection partition";
     } else if (mode == "partial_kernel") {
         const auto name = layout.prefix + "layers.0.linear_attn.conv1d.weight";
         auto &source = layout.sources.at(name);
@@ -138,7 +168,8 @@ void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
         });
     } catch (const std::exception &error) {
         if (std::string(error.what()).find(expected) == std::string::npos ||
-            (mode == "source_limit" && writes.load() != 0)) throw;
+            ((mode == "source_limit" || mode.rfind("vocabulary_", 0) == 0 ||
+              mode.rfind("partition_", 0) == 0) && writes.load() != 0)) throw;
         std::cerr << error.what() << '\n';
         std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"observed_error\":\""
                   << expected << "\"}\n";
@@ -172,7 +203,7 @@ int Run(int argc, char **argv) {
     p.parallel.rank = std::stoul(argv[4]);
     p.parallel.device = std::stoi(argv[6]);
     qwen35::DenseLayout layout;
-    qwen35::ReadPlan(p, layout);
+    const auto info = qwen35::ReadPlan(p, layout);
     if (argc == 8) {
 #ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
         throw std::invalid_argument("fault injection requires the host checker");
@@ -181,6 +212,36 @@ int Run(int argc, char **argv) {
         return 0;
 #endif
     }
+
+    const auto &v = layout.vocabulary;
+    if (info.vocabSize != v.total || info.vocabBegin != v.begin || info.vocabCount != v.count)
+        throw std::runtime_error("inconsistent vocabulary report");
+    std::ofstream mapping(fs::path(argv[2]) / "vocabulary.json");
+    mapping << "{\"total\":" << v.total << ",\"begin\":" << v.begin << ",\"count\":" << v.count
+            << ",\"rows\":" << v.rows << ",\"ids\":[";
+    for (uint32_t row = 0; row < v.count; ++row) {
+        const auto token = v.GlobalId(row);
+        if (v.LocalRow(token) != row) throw std::runtime_error("invalid vocabulary round trip");
+        mapping << (row ? "," : "") << token;
+    }
+    mapping << "]}\n";
+    mapping.close();
+    if (!mapping) throw std::runtime_error("cannot save vocabulary mapping");
+
+    const auto &part = layout.partition;
+    const auto cache = layout.PlanCache(2048, 128);
+    std::ofstream ranges(fs::path(argv[2]) / "partition.json");
+    auto interval = [](qwen35::Slice slice) {
+        return "[" + std::to_string(slice.begin) + "," + std::to_string(slice.count) + "]";
+    };
+    ranges << "{\"queries\":" << interval(part.queries) << ",\"kv\":" << interval(part.kv)
+           << ",\"keys\":" << interval(part.keys) << ",\"values\":" << interval(part.values)
+           << ",\"mlp\":" << interval(part.mlp) << ",\"kv_bytes\":" << cache.kv.totalBytes
+           << ",\"channels\":" << cache.channels << ",\"projection\":" << cache.projection
+           << ",\"conv_bytes\":" << cache.convolution << ",\"recurrent_bytes\":" << cache.recurrent << "}\n";
+    ranges.close();
+    if (!ranges) throw std::runtime_error("cannot save projection partition");
+
     Check(layout, argv[2], p.parallel.device, std::stoul(argv[5]));
     return 0;
 }

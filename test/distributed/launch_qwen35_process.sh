@@ -9,6 +9,26 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --projection-only ]]; then
+    shift
+    name=qwen35_projection
+    runner=run_qwen35_projection.py
+elif [[ ${1:-} == --embedding-only ]]; then
+    shift
+    name=vocabulary_embedding
+    runner=run_vocabulary_embedding.py
+elif [[ ${1:-} == --device-sampling-only ]]; then
+    shift
+    name=device_sampling
+    runner=run_device_sampling.py
+elif [[ ${1:-} == --sampling-protocol-only ]]; then
+    shift
+    name=sampling_protocol
+    runner=run_sampling_protocol.py
+elif [[ ${1:-} == --sampling-only ]]; then
+    shift
+    name=process_sampling
+    runner=run_process_sampling.py
 elif [[ ${1:-} == --lifecycle-only ]]; then
     shift
     name=request_lifecycle
@@ -21,6 +41,26 @@ elif [[ ${1:-} == --peer-only ]]; then
     shift
     name=qwen35_peer
     runner=run_qwen35_peer.py
+elif [[ ${1:-} == --ahead-only ]]; then
+    shift
+    name=generation_ahead
+    runner=run_generation_ahead.py
+elif [[ ${1:-} == --ahead-stop-only ]]; then
+    shift
+    name=generation_stops
+    runner=run_generation_stops.py
+elif [[ ${1:-} == --cancel-receipt-only ]]; then
+    shift
+    name=generation_cancel
+    runner=run_generation_cancel.py
+elif [[ ${1:-} == --ahead-late-only ]]; then
+    shift
+    name=generation_late
+    runner=run_generation_late.py
+elif [[ ${1:-} == --decode-mapping-only ]]; then
+    shift
+    name=qwen35_decode_mapping
+    runner=run_decode_mapping.py
 elif [[ ${1:-} == --batch-only ]]; then
     shift
     name=qwen35_batch
@@ -41,6 +81,30 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --round-budget-only ]]; then
+    shift
+    name=generation_budget
+    runner=run_generation_budget.py
+elif [[ ${1:-} == --policy-only ]]; then
+    shift
+    name=admission_policy
+    runner=run_admission_policy.py
+elif [[ ${1:-} == --rounds-only ]]; then
+    shift
+    name=generation_rounds
+    runner=run_generation_rounds.py
+elif [[ ${1:-} == --kv-admission-only ]]; then
+    shift
+    name=kv_admission
+    runner=run_kv_admission.py
+elif [[ ${1:-} == --http-admission-only ]]; then
+    shift
+    name=http_admission
+    runner=run_http_admission.py
+elif [[ ${1:-} == --deadline-only ]]; then
+    shift
+    name=request_deadline
+    runner=run_request_deadline.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io
@@ -105,6 +169,10 @@ elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation
     runner=run_qwen35_validation.py
+elif [[ ${1:-} == --partition-only ]]; then
+    shift
+    name=qwen35_partition
+    runner=run_qwen35_partition.py
 elif [[ ${1:-} == --weights-only ]]; then
     shift
     name=qwen35_weights

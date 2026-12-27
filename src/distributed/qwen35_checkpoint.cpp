@@ -107,7 +107,10 @@ void PlanSources(const ParallelConfig &p, DenseLayout &layout) {
     Require(p.world && p.rank < p.world, "invalid Qwen3.5 rank/world");
     Require(p.world <= c.keyHeads, "TP=" + std::to_string(p.world) + " exceeds linear K heads=" +
             std::to_string(c.keyHeads) + " (replication unsupported)");
-    const auto vocab = Split(c.vocab, p.rank, p.world);
+    layout.rank = p.rank;
+    layout.world = p.world;
+    layout.vocabulary = VocabularyShard::Plan(c.vocab, p.rank, p.world);
+    const Slice vocab{layout.vocabulary.begin, layout.vocabulary.count};
     Add(layout, layout.prefix + "embed_tokens.weight", {c.vocab, c.hidden}, {vocab});
     Add(layout, layout.prefix + "norm.weight", {c.hidden});
     if (layout.output == "lm_head.weight") Add(layout, layout.output, {c.vocab, c.hidden}, {vocab});
@@ -122,6 +125,7 @@ void PlanSources(const ParallelConfig &p, DenseLayout &layout) {
     const std::vector<Slice> qkv{Channels(keys, c.keyDim), Channels(keys, c.keyDim, kWidth),
                                  Channels(values, c.valueDim, 2 * kWidth)};
     const auto mlp = Split(c.mlp, p.rank, p.world);
+    layout.partition = {qHeads, kvHeads, keys, values, mlp};
     const auto h = c.hidden;
     for (size_t i = 0; i < c.layers.size(); ++i) {
         const auto layer = layout.prefix + "layers." + std::to_string(i) + ".";
@@ -252,6 +256,8 @@ void PlanTargets(DenseLayout &layout) {
 
 /** 在并发读取前核对目标与各源的绑定，阻止形状相同的 Gate、Up 或 Q、K 被互换。 */
 void CheckBindings(const DenseLayout &layout) {
+    layout.CheckPartition();
+    const auto &v = layout.vocabulary;
     size_t index = 0;
     VisitTargets(layout, [&](const std::string &name, const std::vector<std::string> &parts,
                              bool fp32, bool hostNorm) {
@@ -265,6 +271,13 @@ void CheckBindings(const DenseLayout &layout) {
             const auto &part = target.parts[i];
             Require(part.name == parts[i], "weight binding mismatch: " + name + " expected=" +
                     parts[i] + " actual=" + part.name);
+            if (part.name == layout.prefix + "embed_tokens.weight" || part.name == "lm_head.weight") {
+                Require(part.slices.size() == 1 && target.shape == std::vector<uint64_t>{v.rows, layout.config.hidden},
+                        "invalid vocabulary target: " + name);
+                const auto &s = part.slices.front();
+                Require(s.rowBegin == v.begin && s.rowEnd == v.begin + v.count &&
+                        !s.columnBegin && s.columnEnd == layout.config.hidden, "invalid slice for vocabulary: " + name);
+            }
             for (const auto &slice : part.slices)
                 Require(slice.source == part.name, "weight source mismatch: expected=" + part.name +
                         " actual=" + slice.source);
@@ -313,6 +326,42 @@ std::string ShapeText(const std::vector<uint64_t> &shape) {
 }
 } // namespace
 
+void DenseLayout::CheckPartition() const {
+    Require(config.kvHeads && config.keyHeads && config.qHeads && config.valueHeads &&
+            config.qHeads % config.kvHeads == 0 && config.valueHeads % config.keyHeads == 0,
+            "invalid dense attention groups");
+    const auto expected = VocabularyShard::Plan(config.vocab, rank, world);
+    const auto &v = vocabulary;
+    Require(v.total == expected.total && v.begin == expected.begin && v.count == expected.count &&
+            v.rows == expected.rows, "invalid Qwen3.5 vocabulary layout");
+    const auto &part = partition;
+    const auto expectedHeads = FullHeads(config, {0, rank, world});
+    auto same = [](Slice a, Slice b) { return a.begin == b.begin && a.count == b.count; };
+    Require(same(part.queries, expectedHeads.first) && same(part.kv, expectedHeads.second) &&
+            same(part.keys, Split(config.keyHeads, rank, world)) &&
+            same(part.values, Channels(part.keys, config.valueHeads / config.keyHeads)) &&
+            same(part.mlp, Split(config.mlp, rank, world)), "invalid dense projection partition");
+}
+
+DenseCachePlan DenseLayout::PlanCache(uint32_t positions, uint32_t pageSize) const {
+    CheckPartition();
+    const auto kv = FullHistoryKV::Plan(positions, pageSize,
+        CacheBytes(uint64_t(partition.kv.count) * config.headDim, sizeof(uint16_t)),
+        2 * std::count(config.layers.begin(), config.layers.end(), 'F'));
+
+    const uint64_t vWidth = uint64_t(partition.values.count) * config.valueDim;
+    const uint64_t channels = 2ULL * partition.keys.count * config.keyDim + vWidth;
+    const uint64_t projection = channels + vWidth + 2ULL * partition.values.count;
+    if (projection > INT32_MAX || channels * config.kernel > INT32_MAX ||
+        !config.keyDim || vWidth > uint64_t(INT32_MAX) / config.keyDim)
+        throw std::invalid_argument("Qwen3.5 linear attention dimensions exceed int32");
+
+    const auto linear = std::count(config.layers.begin(), config.layers.end(), 'L');
+    const auto layerBytes = CacheBytes(sizeof(uint16_t), linear);
+    return {kv, int(channels), int(projection), CacheBytes(channels * config.kernel, layerBytes),
+            CacheBytes(vWidth * config.keyDim, layerBytes)};
+}
+
 ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
     DenseLayout next;
     next.config = ReadDenseConfig(p);
@@ -339,10 +388,9 @@ ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
             name == next.prefix + "norm.bias")
             Require(next.tensors.count(name), "unsupported Qwen3.5 text tensor: " + name);
     }
-    next.rank = tp.rank;
     PlanTargets(next);
 
-    const auto vocab = Split(c.vocab, tp.rank, tp.world);
+    const auto &vocab = next.vocabulary;
     ModelInfo result{p.modelType, c.layers, c.vocab, vocab.begin, vocab.count, p.limits,
                      {"text", "greedy", "chunked_prefill"}};
     layout = std::move(next);

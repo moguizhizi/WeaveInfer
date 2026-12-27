@@ -31,7 +31,8 @@ enum class Kind : uint32_t {
     BeginCancellable, // 与普通 Begin 负载一致，允许协调器追加一次 CancelReload。
     CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
     ReloadCancelled,  // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
-    ExecutorCommand, ExecutorReply // 公共执行接口，保留所有旧指令编号。
+    ExecutorCommand, ExecutorReply, // 公共执行接口，保留所有旧指令编号。
+    CancelAhead ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
 };
 struct Message {
     Kind kind;
@@ -53,8 +54,8 @@ struct WaitContext {
     std::vector<WorkerWatch> workers; // 借用各 Rank 的控制连接和进程退出句柄。
     uint64_t session = 0; // 当前进程组会话，重启时更换。
     uint64_t sequence = 0; // 当前整组命令序号。
-    int cancelFd = -1; // 仅在接收可取消 Begin 的回复时借用，转发后恢复为 -1。
-    std::function<void()> onCancel; // 同线程消费可读数据报，由会话按请求 ID 过滤。
+    int cancelFd = -1; ///< 可取消 Begin 或提前批次的通知描述符，未监听时为 -1。
+    std::function<void()> onCancel; ///< 由通信线程在读帧等待期间转发取消或续算，不能递归监听自身。
 };
 
 /** 携带实际故障 rank 的退出异常；上层不得改写成当前正在收发的 rank。 */
@@ -80,7 +81,41 @@ inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
         throw std::runtime_error("missing worker GPU memory capacity");
     return Get64(payload, 44);
 }
+
+/**
+ * TP1 Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
+ * 工作线程独占，归还资源、发送下一轮应答或更换会话前必须写完。失败后禁止重放。
+ */
+class PendingReply {
+    std::vector<uint8_t> bytes; ///< 控制头和应答体的独立副本，整帧写完后清空。
+    size_t sent{}; ///< 已交给本机套接字的字节数，短写时只续写剩余部分。
+    Deadline deadline{}; ///< 首次发送前确定，执行续算不会重置该时限。
+    int fd = -1; ///< 仅在帧未完成期间借用 Worker 的控制连接，不负责关闭。
+
+    /** 尝试非阻塞写入，只有内核明确报告暂不可写时返回假。 */
+    bool Progress(bool fragment = false);
+
+public:
+    PendingReply() = default;
+    PendingReply(const PendingReply &) = delete;
+    PendingReply &operator=(const PendingReply &) = delete;
+    bool Pending() const { return !bytes.empty(); }
+    /** 将完整结果复制到独立缓冲并尝试发送，不等待对端读取。 */
+    bool Start(int connection, const Message &reply, Deadline until, bool pressureProbe = false);
+    /** 仅在没有已排队的续算时调用，接收先到达的下一帧或写完上一轮结果。 */
+    bool ReceiveOrDrain(Message &incoming);
+    /** 发送下一个应答之前按原时限写完上一帧，禁止交错两个消息体。 */
+    void Drain();
+};
+
+/** 仅在进度跟踪与独立故障注入同时启用时，对多请求续算制造写端压力。 */
+bool TestReplyPressure();
+/** 诊断模式下短暂延迟读端，保持原事务时限和校验不变。 */
+void HoldReplyReader(int fd, Deadline deadline);
+
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
+/** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */
+bool TryReceive(int fd, Message &message);
 Message Receive(int fd, Deadline deadline, const WaitContext *context = nullptr);
 void CheckWorkerExits(const WaitContext &context);
 void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequence);

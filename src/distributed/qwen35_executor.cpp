@@ -1,6 +1,7 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/worker_memory_probe.h"
 #include "distributed/startup_schedule.h"
+#include "fp16_sum.h"
 #include "model.h"
 #include "qwen3_5.h"
 #include "qwen35_cache_state.h"
@@ -8,6 +9,7 @@
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
 #include "startup_cache.h"
+#include "vocabulary_embedding.h"
 #include "weight_transfer.h"
 
 #include <algorithm>
@@ -39,8 +41,7 @@ constexpr int kServicePositions = 2048;
  * @param id 内部请求 UUID，不包含资源代次或槽位编号。
  */
 void WriteRequestId(std::ostream &record, const RequestId &id) {
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : id) record << hex[byte >> 4] << hex[byte & 15];
+    record << RequestIdText(id).data();
 }
 
 /**
@@ -99,6 +100,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
     const auto &weights = model.weight.weight;
     const auto &root = Qwen3_5Model::language_prefix;
     const auto &c = layout.config;
+    const auto &local = layout.partition;
     for (const auto &target : layout.targets) {
         const auto it = weights.find(target.name);
         if (it == weights.end()) throw std::runtime_error("missing loaded weight: " + target.name);
@@ -117,16 +119,34 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         throw std::runtime_error("invalid Qwen3.5 weight binding: lm_head.weight");
     const auto &embedding = input.dims;
     if (plan.layerPlanId != c.layers || model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
-        model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
+        model.num_attention_heads != int(local.queries.count) || model.head_dim != int(c.headDim) ||
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
-    if (embedding.size() != 2 || embedding[0] != int(plan.vocabSize) || embedding[1] != int(c.hidden) ||
-        weights.at("lm_head.weight").dims != embedding)
+    const auto &v = layout.vocabulary;
+    if (!v.Valid() || v.total != plan.vocabSize || v.begin != plan.vocabBegin || v.count != plan.vocabCount ||
+        embedding.size() != 2 || embedding[0] != int(v.rows) || embedding[1] != int(c.hidden) ||
+        head.dims != embedding || input.dataDeviceIds != head.dataDeviceIds || head.dataDevice != DataDevice::CUDA)
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
+    const int hidden = int(c.hidden), mid = int(local.mlp.count);
+    const int q = int(local.queries.count * c.headDim), kv = int(local.kv.count * c.headDim);
+    const int keys = int(local.keys.count * c.keyDim), values = int(local.values.count * c.valueDim);
+    const int channels = 2 * keys + values;
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";
-        if (weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
-            throw std::invalid_argument("Qwen3.5 weight layout mismatch at layer " + std::to_string(i));
+        auto expect = [&](const char *suffix, const std::vector<int> &shape) {
+            if (weights.at(prefix + suffix).dims != shape)
+                throw std::invalid_argument("Qwen3.5 weight layout mismatch: " + prefix + suffix);
+        };
+        expect("mlp.down_proj.weight", {hidden, mid});
+        expect("mlp.gateup_proj.weight", {2 * mid, hidden});
+        if (plan.layerPlanId[i] == 'F') {
+            expect("self_attn.mergeqkv.weight", {2 * (q + kv), hidden});
+            expect("self_attn.o_proj.weight", {hidden, q});
+        } else {
+            expect("linear_attn.in_proj_qkvzba.weight", {channels + values + 2 * int(local.values.count), hidden});
+            expect("linear_attn.conv1d.weight", {channels, 1, int(c.kernel)});
+            expect("linear_attn.out_proj.weight", {hidden, values});
+        }
     }
 }
 
@@ -232,6 +252,38 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
     return pages;
 }
 
+/**
+ * 绑定预热和正式前向共用的查表操作。输入和输出均留在本卡默认流，模型不接触通信句柄。
+ * @param op 与本模型共同持有的分片映射、通信操作及越界标记。
+ * @param device 当前 Worker 绑定的设备编号。
+ * @param rows 本卡权重实际存储行数。
+ * @param hidden 完整隐藏宽度。
+ * @return 接收连续 FP32[1,T] 和 FP16[rows,H] 的操作，写入 FP16[1,T,H]，布局错误时抛出异常。
+ */
+Qwen3_5Model::ProcessEmbedding BindEmbedding(std::shared_ptr<VocabularyEmbedding> op, int device,
+                                           uint32_t rows, uint32_t hidden) {
+    return [op = std::move(op), device, rows, hidden](const Data &ids, const Data &weight, Data &output) {
+        if (ids.dataDevice != DataDevice::CUDA || !ids.cudaData || ids.dataType != DataType::FLOAT32 ||
+            ids.dataDeviceIds.size() != 1 || ids.dataDeviceIds.front() != device ||
+            ids.dims.size() != 2 || ids.dims[0] != 1 || ids.dims[1] <= 0 ||
+            ids.strides.size() != 2 || ids.Count(0) != uint64_t(ids.dims[1]) || ids.strides[1] != 1 ||
+            weight.dataDevice != DataDevice::CUDA || weight.dataDeviceIds != ids.dataDeviceIds ||
+            weight.dataType != DataType::FLOAT16 || !weight.cudaData || weight.dims.size() != 2 ||
+            weight.dims[0] != int(rows) || weight.dims[1] != int(hidden) ||
+            weight.strides.size() != 2 || weight.strides[0] != hidden || weight.strides[1] != 1 ||
+            uint64_t(ids.dims[1]) * hidden > INT32_MAX)
+            throw std::invalid_argument("invalid Qwen3.5 process embedding shape or device");
+
+        output.dataDevice = DataDevice::CUDA;
+        output.dataDeviceIds = ids.dataDeviceIds;
+        output.dataType = DataType::FLOAT16;
+        output.Resize({1, ids.dims[1], int(hidden)});
+        output.Allocate(false);
+        op->Lookup(static_cast<const float *>(ids.cudaData), weight.cudaData, output.cudaData, ids.dims[1], hidden);
+        op->Sum(output.cudaData, output.Count(0));
+    };
+}
+
 /** GPU Worker 的稠密单卡实例。权重常驻，每个活动请求独立持有逐层状态。 */
 class DenseExecutor final : public IModelExecutor {
     /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
@@ -246,6 +298,8 @@ class DenseExecutor final : public IModelExecutor {
         uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
+    ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
+    std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
@@ -429,9 +483,14 @@ class DenseExecutor final : public IModelExecutor {
     }
 
 public:
+    /** 借用已初始化的进程通信组，加载后至卸载前始终保持同一组。 */
+    explicit DenseExecutor(ncclComm_t comm) : comm(comm) {}
+
     /** 加载本卡 FP16 文本模型并预热。拒绝将未支持的配置交给其他执行路径。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
+        if (GetLowMemMode())
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "process decode requires CUDA embedding"};
         if (p.parallel.rank || p.parallel.world != 1 || p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph || p.options.prefixCache ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
@@ -444,27 +503,33 @@ public:
             auto info = qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
             const auto &config = next.config;
-            const auto minimum = FullHistoryKV::Plan(kServicePositions, p.options.pageSize,
-                CacheBytes(uint64_t(config.kvHeads) * config.headDim, sizeof(uint16_t)),
-                2 * std::count(config.layers.begin(), config.layers.end(), 'F'));
+            const auto &local = next.partition;
+            const auto cache = next.PlanCache(kServicePositions, p.options.pageSize);
+            const auto &minimum = cache.kv;
             if (minimum.totalBytes >= p.options.modelStorageLimit)
                 throw std::runtime_error("Qwen3.5 startup KV minimum not met: pages_per_pool=" +
                     std::to_string(minimum.pages) + " kv_bytes=" + std::to_string(minimum.totalBytes) +
                     " model_limit=" + std::to_string(p.options.modelStorageLimit));
-            const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
-            const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
-            const uint64_t projection = channels + vWidth + 2ULL * config.valueHeads;
-            if (projection > INT32_MAX || channels * config.kernel > INT32_MAX ||
-                !config.keyDim || vWidth > uint64_t(INT32_MAX) / config.keyDim)
-                throw std::invalid_argument("Qwen3.5 linear attention dimensions exceed int32");
 
-            // TP1 FP16 的普通前向只保留每层一个卷积窗口和一个递归矩阵，没有验证或回滚副本。
-            const auto linear = std::count(config.layers.begin(), config.layers.end(), 'L');
-            const auto layerBytes = CacheBytes(sizeof(uint16_t), linear);
-            info.convolution.perSlot = CacheBytes(channels * config.kernel, layerBytes);
-            info.recurrent.perSlot = CacheBytes(vWidth * config.keyDim, layerBytes);
+            info.convolution.perSlot = cache.convolution;
+            info.recurrent.perSlot = cache.recurrent;
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
+            // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
+            const auto scratch = info.capacity.slots > 1 ?
+                CacheBytes(CacheBytes(info.vocabSize, sizeof(float)), info.capacity.slots) : 0;
+            if (info.capacity.slots > 1) {
+                uint64_t weights = 0;
+                for (const auto &target : next.targets) {
+                    for (const auto &part : target.parts)
+                        weights = checkpoint::ReserveWeight("Qwen3.5", part, weights, SIZE_MAX, UINT64_MAX,
+                                                            true, target.fp32);
+                }
+                const auto single = info.convolution.perSlot + info.recurrent.perSlot;
+                if (weights <= afterKV && single <= afterKV - weights &&
+                    (stateBytes > afterKV - weights || scratch > afterKV - weights - stateBytes))
+                    return ExecutorError{Code::SLOT_CAPACITY, Scope::Worker, "insufficient Qwen3.5 state slots"};
+            }
             if (stateBytes >= afterKV)
                 throw std::runtime_error("Qwen3.5 startup state budget exceeded: slots=" +
                     std::to_string(info.capacity.slots) + " state_bytes=" + std::to_string(stateBytes) +
@@ -489,7 +554,13 @@ public:
             auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, afterKV - stateBytes, info.weightBytes);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
-            q->BindProcessLayerPlan(info.layerPlanId);
+            auto lookup = std::make_shared<VocabularyEmbedding>(next.vocabulary, p.parallel.device, next.rank,
+                                                                next.world, comm);
+            Qwen3_5Model::ProcessProjectionSum sum;
+            if (next.world > 1) sum = ProcessFp16Sum(p.parallel.device, next.rank, next.world, comm);
+            q->BindProcessLayerPlan(info.layerPlanId,
+                                    BindEmbedding(lookup, p.parallel.device, next.vocabulary.rows, config.hidden),
+                                    std::move(sum));
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
             if (traceLayers) {
@@ -509,12 +580,13 @@ public:
             if (cudaDeviceSynchronize() != cudaSuccess || q->chunkedPrefillSize != limit ||
                 GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
+            lookup->Check();
             if (probe) {
                 const auto measured = probe->Finish();
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
-                                            stateBytes});
+                                            stateBytes, scratch, info.vocabSize});
                 } catch (const WarmupCapacityError &failure) {
                     // 同步已经成功。当前实例尚未发布，重试必须在新的 Worker 中执行。
                     isolated = true;
@@ -522,16 +594,16 @@ public:
                 }
             }
 
-            kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
+            kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
                                                 !indexTraceDir.empty());
-            recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
+            recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
-            convLayout = {int(channels), int(config.kernel), int(projection)};
+            convLayout = {cache.channels, int(config.kernel), cache.projection};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
@@ -545,6 +617,7 @@ public:
                 faultStart = start;
             }
             plan = info;
+            embedding = std::move(lookup);
             owner = std::move(loaded);
             model = q;
             info.weights = std::move(receipt);
@@ -720,13 +793,12 @@ private:
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
-     * @param token Decode 时传入本请求的上一轮采样值，Prefill 时忽略。
      * @param scores 本批采样行的 FP32 输出。单行直接使用模型输出，多行按采样顺序存放。
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
      * @return 本项已完成范围及新增页数。提交后出错时隔离本卡，不继续执行后续项。
      */
-    Result<ItemProgress> RunItem(Request &req, const BatchItem &item, uint32_t token, Data &scores,
+    Result<ItemProgress> RunItem(Request &req, const BatchItem &item, Data &scores,
                                  uint32_t row, uint32_t rows) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
@@ -735,7 +807,6 @@ private:
         const auto &prompt = *req.params.input;
         std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
-        else ids.push_back(token);
 
         Data temporary;
         Data &logits = (sample && rows == 1) ? scores : temporary;
@@ -787,7 +858,7 @@ private:
 
             req.position.Update(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
-                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace);
+                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace, item.decodeToken);
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                                logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
@@ -807,6 +878,7 @@ private:
                 }
                 if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
                     throw std::runtime_error("CUDA forward failure");
+                embedding->Check();
 
                 // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
                 if (!updates.Complete() || !CacheReady(req, end)) {
@@ -826,7 +898,15 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
                 if (convFile && std::fclose(convFile.release()) != 0)
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
-                if (!indexTraceDir.empty()) TraceIndex(req, item, token);
+                // 仅诊断时回读实际使用的设备槽，不能用主机回执替代输入证据。
+                if (!prefill && (!indexTraceDir.empty() || !progressTraceDir.empty())) {
+                    float id = -1;
+                    if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
+                        throw std::runtime_error("invalid device decode trace");
+                    ids.push_back(uint32_t(id));
+                }
+                if (!indexTraceDir.empty()) TraceIndex(req, item, prefill ? 0 : ids.front());
                 if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(tracePath(releaseTraceDir, "initial"), req, ids);
@@ -932,12 +1012,11 @@ public:
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
         }
         if (input.items.empty() || input.items.size() > plan.capacity.slots ||
-            input.tokens.data || input.positions.data || input.uncachedPosition)
+            input.localTokens || input.tokens.data || input.positions.data || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected local batch items"};
 
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
-        size_t decode = 0;
         uint32_t offset = 0;
         uint64_t pages = Usage().pages;
         for (const auto &item : input.items) {
@@ -955,12 +1034,8 @@ public:
                 (!prefill && item.count != 1) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
-            if (!prefill) {
-                if (!input.localTokens || decode >= input.localTokens->size() ||
-                    input.localTokens->at(decode) >= plan.vocabSize)
-                    return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing or invalid decode ID", item.key};
-                ++decode;
-            }
+            if ((prefill && item.decodeToken) || (!prefill && !item.decodeToken))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "invalid device token source", item.key};
             pages += (end + kvLayout.pageLen - 1) / kvLayout.pageLen - req.pages.size();
             if (pages > plan.capacity.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
@@ -968,18 +1043,14 @@ public:
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
             offset += item.count;
         }
-        if (input.localTokens && (!decode || decode != input.localTokens->size()))
-            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "unexpected decode IDs"};
 
         BatchReport report;
         report.items.reserve(requests.size());
         auto scores = std::make_shared<Data>(DataType::FLOAT32);
         uint32_t row = 0;
-        decode = 0;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &item = input.items[i];
-            const auto token = item.phase == Phase::Decode ? input.localTokens->at(decode++) : 0;
-            auto result = RunItem(*requests[i], item, token, *scores, row, uint32_t(rows.size()));
+            auto result = RunItem(*requests[i], item, *scores, row, uint32_t(rows.size()));
             if (auto *error = std::get_if<ExecutorError>(&result))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
             report.items.emplace_back(item.key, std::move(result));
@@ -1046,6 +1117,7 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
         model = nullptr;
         owner.reset();
+        embedding.reset();
         plan = {};
         kvLayout = {};
         indexTraceDir.clear();
@@ -1066,7 +1138,7 @@ public:
 };
 } // namespace
 
-void RegisterQwen35Dense(ExecutorRegistry &registry) {
-    registry.Register("qwen3_5", [] { return std::make_unique<DenseExecutor>(); });
+void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm) {
+    registry.Register("qwen3_5", [comm] { return std::make_unique<DenseExecutor>(comm); });
 }
 } // namespace weaveinfer::distributed

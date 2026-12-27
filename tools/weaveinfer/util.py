@@ -477,6 +477,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     add_arguments(parser)
     from . import hicache
     hicache.add_arguments(parser)
+    from . import process_admission
+    process_admission.add_arguments(parser)
     parser.add_argument('model', nargs='?', help = '模型路径，weaveinfer模型文件或HF模型文件夹或配置文件')
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，weaveinfer模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
@@ -532,7 +534,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='进程后端逐请求JSON和DP分配日志；off保留启动、退出和原生错误日志')
     parser.add_argument('--tp-timeout', type=float, default=180, help='进程TP启动/单次请求超时秒数')
     parser.add_argument('--tp-request-timeout', type=float, default=120, help='进程TP HTTP排队及生成总超时秒数')
-    parser.add_argument('--tp-queue-size', type=int, default=8, help='进程TP HTTP最大等待请求数')
+    parser.add_argument('--tp-queue-size', type=int, default=8, help='兼容会话的 HTTP 等待队列长度及连接保护基数')
+    parser.add_argument('--tp-max-inflight-requests', type=int, default=None,
+                        help='进程后端每个 HTTP 服务进程接收的未结束请求总数上限，正整数，省略时不限')
     parser.add_argument('--moe_device', type = str, default = "", help = 'moe使用的设备')
     parser.add_argument('--moe_device_layers', type = int, default = -1, help = '后面多少层moe使用moe_device，-1表示全部moe层使用moe_device')
     parser.add_argument('--moe_experts', type = int, default = -1, help = 'moe使用的专家数')
@@ -644,7 +648,8 @@ def load_model_args(args):
                             raise ValueError("duplicate hierarchical cache switch")
                         args_config["enable_hierarchical_cache"] = args_config.pop(alias)
                 aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages",
-                           "max_batch", "max_batched_tokens")
+                           "max_batch", "max_batched_tokens", "scheduling_policy", "admission_lookahead",
+                           "waiting_protection_ms")
                 for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
@@ -684,6 +689,9 @@ def make_normal_llm_model(args, startup_progress = None):
         from .process_tp import ProcessTPModel
         return ProcessTPModel(args)
 
+    from . import process_admission
+    if process_admission.settings(**process_admission.options(args)) != process_admission.DEFAULT_POLICY:
+        raise ValueError("admission policy requires --tp_backend process")
     if getattr(args, "max_batched_tokens", -1) != -1:
         raise ValueError("--max_batched_tokens requires --tp_backend process")
     if getattr(args, "custom_allreduce", False):

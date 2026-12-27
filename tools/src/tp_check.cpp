@@ -1,7 +1,10 @@
 #include "distributed/process_group.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
-#include "tp_service_io.h"
+#include "tp_generation_queue.h"
+#include "tp_budget_check.h"
+#include "tp_ahead_check.h"
+#include "../../src/distributed/executor_protocol.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +16,7 @@
 #include <filesystem>
 #include <future>
 #include <iostream>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
@@ -523,6 +527,385 @@ struct SessionPair {
 };
 
 /**
+ * 在 A 的计算或归还尚未确认时，要求控制线程独立接收并取消 B。
+ * 模拟通信端只有收到 B 的完整拒绝应答才发布 A 的回执，避免靠睡眠猜测是否交叠。
+ * @param release 为真时延迟归还，否则延迟计算。
+ * @param report 保存实际输出与交付先后关系。
+ */
+void CheckInFlight(bool release, json11::Json::object &report) {
+    using Json = json11::Json;
+    SessionPair stream(SOCK_STREAM);
+    const timeval timeout{4, 0};
+    Require(setsockopt(stream.fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0, "recv timeout");
+    ServiceIO io(stream.fds[0], -1);
+    const std::string uuidA = "10112233445546778899aabbccddeeff", uuidB = "20112233445546778899aabbccddeeff";
+    auto submit = [&](int id, const std::string &uuid) {
+        stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", id}, {"uuid", uuid},
+            {"request", Json::object{{"token_ids", Json::array{id}}, {"max_new_tokens", 1}}}}));
+    };
+    std::future<void> peer;
+    auto respond = [&](auto value, std::shared_ptr<WorkerReceipt> receipt, bool delay) {
+        std::promise<decltype(value)> result;
+        auto future = result.get_future();
+        if (delay) {
+            Require(!peer.valid(), "duplicate worker submission");
+            submit(2, uuidB);
+            stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 2}, {"uuid", uuidB}}));
+            stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 3}}));
+            peer = std::async(std::launch::async, [&, promise = std::move(result), receipt,
+                                                  value = std::move(value)]() mutable {
+                try {
+                    stream.Expect(Json::object{{"event", "result"}, {"id", 2}, {"uuid", uuidB},
+                        {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"},
+                        {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", true},
+                        {"steps", Json::array{}}, {"cache_after_error", session::UnallocatedCache()},
+                        {"error", GenerationCancelled().what()}});
+                    promise.set_value(std::move(value));
+                } catch (...) {
+                    promise.set_exception(std::current_exception());
+                }
+                receipt->Publish();
+            });
+        } else {
+            result.set_value(std::move(value));
+            receipt->Publish();
+        }
+        return future;
+    };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 4;
+        else if (cmd.op == ExecutorOp::BeginRequest && cmd.prompt == std::vector<uint32_t>{1}) reply.usage.slots = 1;
+        else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected allocation or synchronous release");
+        return reply;
+    };
+    backend.batch = [](const auto &) -> std::vector<ExecutorReply> { throw std::runtime_error("sync batch"); };
+    backend.batchAsync = [&](const auto &batch, auto receipt) {
+        Require(batch.size() == 1 && batch.front().count == 1, "invalid batch");
+        ExecutorReply reply{8};
+        reply.computed = reply.token = reply.usage.slots = reply.usage.pages = 1;
+        return respond(std::vector<ExecutorReply>{reply}, receipt, !release);
+    };
+    backend.releaseAsync = [&](const auto &cmd, auto receipt) {
+        Require(cmd.op == ExecutorOp::EndRequest && cmd.reason == FinishReason::LENGTH, "wrong end request");
+        return respond(ExecutorReply{8}, receipt, release);
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "wake");
+    const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+    session::WaitingSubmissions pending(io, generation, metadata);
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return io.Cancelled(id); };
+    bool delivered = false;
+    const Json done = Json::object{{"event", "result"}, {"id", 1}, {"uuid", uuidA}};
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!delivered && id == 1 && error.empty() && result.finishReason == "length" &&
+                result.tokenIds == std::vector<uint32_t>{1}, "wrong in-flight delivery");
+        delivered = true;
+        io.Write(done);
+    };
+    pending.EnableRounds(std::move(events));
+    submit(1, uuidA);
+    Json message;
+    Require(pending.Read(message) && message["op"].string_value() == "shutdown" &&
+            message["id"].int_value() == 3 && delivered, "barrier overtook A");
+    peer.get();
+    stream.Expect(done);
+    io.Finish();
+    generation.RequireIdle();
+    generation.Unload();
+    report["order"] = Json::array{2, 1};
+    report["token"] = 1;
+}
+
+/**
+ * 通过正式计时和组批入口验证请求到期时的输出、在途回执和归还次序。
+ * @param mode 只运行指定的主机用例。通信回执由本线程在观察到到期处理后发布。
+ * @param report 保存实际交付顺序、等待次数及隔离证据。
+ */
+void CheckDeadline(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Json = json11::Json;
+    using namespace std::chrono_literals;
+    if (mode == "deadline_wire") {
+        const auto large = session::RequestDeadline(Json::object{{"deadline_ns", "9007199254740993"}});
+        Require(std::chrono::duration_cast<std::chrono::nanoseconds>(large.time_since_epoch()).count() ==
+                9007199254740993LL, "rounded deadline");
+        Require(session::RequestDeadline(Json::object{}) == Clock::time_point::max(), "unexpected default");
+        for (const auto &value : Json::array{0, true, "", "01", "0", "-1", "+1", "1 ", "1.0",
+                                             "9223372036854775807", "9223372036854775808"}) {
+            try {
+                session::RequestDeadline(Json::object{{"deadline_ns", value}});
+            } catch (const std::invalid_argument &) {
+                continue;
+            }
+            throw std::runtime_error("bad deadline accepted");
+        }
+        return;
+    }
+    if (mode == "deadline_index") {
+        AdmissionQueue queue({true, 0, 5000});
+        AdmissionTicket a{RequestPriority("-2"), 1}, b{RequestPriority("1"), 2};
+        const auto now = Clock::now();
+        a.deadline = b.deadline = now + 1s;
+        queue.Insert(b, now);
+        queue.Insert(a, now);
+        Require(queue.Earliest().second == 1, "lost equal deadline");
+        queue.Remove(a, now);
+        Require(queue.Earliest().second == 2, "lost successor");
+        queue.Insert(a, now + 100ms);
+        queue.Remove(b, now + 100ms);
+        Require(queue.Earliest().first == now + 1s, "requeue extended deadline");
+        queue.Remove(a, now + 200ms);
+        Require(!queue.Earliest().second, "retained obsolete deadline");
+        return;
+    }
+
+    const bool interrupted = mode == "deadline_running_cancel" || mode == "deadline_trace_cancel";
+    const bool waiting = mode == "deadline_wait", trace = mode == "deadline_trace" || mode == "deadline_trace_cancel";
+    const bool cancelled = mode == "deadline_cancel", cleanup = mode == "deadline_cleanup";
+    const bool expired = mode == "deadline_expired" || cancelled;
+    Require(waiting || trace || expired || cleanup || interrupted || mode == "deadline_running", "unknown deadline case");
+    SessionPair stream(SOCK_STREAM);
+    ServiceIO io(stream.fds[0], -1);
+    std::set<uint32_t> held;
+    std::vector<uint32_t> sent, delivered, tokens;
+    std::shared_ptr<WorkerReceipt> submission;
+    std::promise<std::vector<ExecutorReply>> response;
+    std::vector<ExecutorReply> replies;
+    const uint32_t target = waiting || trace ? 2 : 1;
+    bool confirmed = false, failed = false;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 8;
+        else if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(!expired && held.insert(id).second, "unexpected allocation");
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            const auto reason = interrupted ? FinishReason::CANCELLED : FinishReason::TIMEOUT;
+            Require(confirmed && held.count(id) && cmd.reason == (id == target ? reason : FinishReason::LENGTH),
+                    "wrong or premature end");
+            if (cleanup) throw std::runtime_error("deadline release failed");
+            held.erase(id);
+        } else Require(cmd.op == ExecutorOp::UnloadModel && held.empty(), "unexpected command");
+        return reply;
+    };
+    backend.batch = [](const auto &) -> std::vector<ExecutorReply> { throw std::runtime_error("sync batch"); };
+    backend.batchAsync = [&](const auto &plans, auto receipt) {
+        Require(!submission && !expired, "unexpected compute");
+        submission = receipt;
+        for (const auto &plan : plans) {
+            const auto id = uint32_t(plan.key.uuid[0] >> 4);
+            Require(held.count(id) && plan.count == 1 && plan.step == 1, "unexpected plan");
+            sent.push_back(id);
+            ExecutorReply reply{8};
+            reply.computed = reply.usage.slots = reply.usage.pages = 1;
+            reply.token = id + 1;
+            if (plan.trace) reply.logits.resize(8);
+            replies.push_back(std::move(reply));
+        }
+        return response.get_future();
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "deadline", 2048, 0.9, {2, 2048});
+    auto enqueue = [&](uint32_t id, Clock::time_point deadline) {
+        GenerationOptions options;
+        options.maxNewTokens = 1;
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {id}, options,
+                           RequestPriority{}, deadline);
+    };
+    const auto far = Clock::now() + 60s;
+    auto due = Clock::now() + (expired ? -1s : interrupted ? 30s : 200ms);
+    enqueue(1, target == 1 ? due : far);
+    if (!expired && !waiting && !cleanup) enqueue(2, target == 2 ? due : far);
+
+    GenerationEvents events;
+    events.wake = io.Signal();
+    events.trace = [&](uint32_t) { return trace; };
+    bool receivedCancel = cancelled;
+    events.cancelled = [&](uint32_t id) { return receivedCancel && id == target; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) {
+        Require(confirmed && id != target && token == id + 1, "delivered obsolete token");
+        tokens.push_back(id);
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!held.count(id) && result.admitted == !(id == target && (waiting || expired)), "wrong release");
+        if (id == target) {
+            Require((Clock::now() < due) == interrupted && result.tokenIds.empty() && result.finishReason ==
+                    (receivedCancel ? "cancelled" : "timeout") && !error.empty(), "wrong expiry");
+            if (waiting) Require(!confirmed, "waiting item blocked on compute");
+        } else Require(error.empty() && result.finishReason == "length" &&
+                       result.tokenIds == std::vector<uint32_t>{id + 1}, "peer result lost");
+        delivered.push_back(id);
+    };
+    events.cleanupFailed = [&](uint32_t id, const std::string &error) {
+        Require(cleanup && id == target && error == "request deadline exceeded", "lost timeout before cleanup");
+        failed = true;
+    };
+    int waits = 0;
+    events.wait = [&](const WorkerReceipt &receipt, Clock::time_point deadline) {
+        Require(++waits <= 3 && &receipt == submission.get(), "wrong receipt or repeated expired deadline");
+        if (waiting && waits == 1) {
+            Require(deadline == far, "initial deadline");
+            due = Clock::now() + 40ms;
+            enqueue(2, due);
+            return false;
+        }
+        if (waits == (waiting ? 2 : 1)) {
+            Require(deadline == due, "nearest deadline skipped");
+            if (interrupted) {
+                receivedCancel = true;
+                return false;
+            }
+            auto unrelated = std::async(std::launch::async, [&] {
+                for (int i = 0; i < 3; ++i) {
+                    std::this_thread::sleep_for(3ms);
+                    io.Signal()->available.notify_one();
+                }
+            });
+            Require(!io.WaitWorker(receipt, deadline) && Clock::now() >= due, "early receipt");
+            unrelated.get();
+            return false;
+        }
+        Require(deadline == (cleanup ? Clock::time_point::max() : far), "stale deadline");
+        if (interrupted)
+            Require(held.count(target) && delivered.empty() && tokens.empty(), "cancel treated as acknowledgement");
+        response.set_value(std::move(replies));
+        submission->Publish();
+        confirmed = io.WaitWorker(receipt, Clock::now());
+        Require(confirmed, "lost receipt after timeout");
+        return true;
+    };
+    try {
+        generation.Advance(events);
+        Require(!cleanup, "released without confirmation");
+        generation.RequireIdle();
+        generation.Unload();
+    } catch (const std::runtime_error &error) {
+        if (!cleanup || std::string(error.what()) != "deadline release failed") throw;
+        const auto failure = generation.CleanupFailure();
+        Require(failed && failure && failure->finishReason == "timeout" && held.count(target) &&
+                delivered.empty() && tokens.empty(), "lost cleanup error or reused slot");
+        report["failure"] = failure->error;
+    }
+    Require(waits == (expired ? 0 : waiting ? 3 : 2), "incorrect deadline wakeups");
+    if (expired) Require(sent.empty() && tokens.empty() && delivered == std::vector<uint32_t>{1}, "expired plan");
+    else if (!cleanup) {
+        Require(sent == (waiting || trace ? std::vector<uint32_t>{1} : std::vector<uint32_t>{1, 2}) &&
+                tokens == std::vector<uint32_t>{3 - target} &&
+                delivered == (waiting ? std::vector<uint32_t>{2, 1} : std::vector<uint32_t>{1, 2}), "wrong order");
+    }
+    Json::array order;
+    for (auto id : delivered) order.emplace_back(int(id));
+    report["order"] = std::move(order);
+    report["waits"] = waits;
+}
+
+/**
+ * 验证正式服务交接区的条件等待和计时边界。每个分支只运行一个故障或成功场景。
+ * @param mode 场景名。
+ * @param report 保存等待对象与实际回执证据，不采集 GPU 性能。
+ */
+void CheckWake(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Json = json11::Json;
+    using namespace std::chrono_literals;
+    if (mode == "wake_compute" || mode == "wake_release") {
+        CheckInFlight(mode == "wake_release", report);
+        return;
+    }
+    SessionPair stream(SOCK_STREAM);
+    ServiceIO io(stream.fds[0], -1);
+    WorkerReceipt receipt(io.Signal());
+    const auto until = Clock::now() + 3s;
+    if (mode == "wake_early") {
+        receipt.Publish();
+        Require(io.WaitWorker(receipt, Clock::now()), "lost early notification");
+    } else if (mode == "wake_wrong_group") {
+        WorkerReceipt foreign(std::make_shared<SchedulerWake>());
+        foreign.Publish();
+        try {
+            io.WaitWorker(foreign, Clock::now());
+        } catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "foreign scheduler receipt", "wrong session error");
+            return;
+        }
+        throw std::runtime_error("cross-session notification");
+    } else if (mode == "wake_spurious" || mode == "wake_barrier") {
+        if (mode == "wake_barrier") {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "clear_prefix_cache"}, {"id", 1}}));
+        }
+        WorkerReceipt stale(io.Signal());
+        const auto deadline = Clock::now() + 30ms;
+        auto peer = std::async(std::launch::async, [&] {
+            stale.Publish();
+            io.Signal()->available.notify_one();
+        });
+        Require(!io.WaitWorker(receipt, deadline) && Clock::now() >= deadline, "woke before absolute deadline");
+        peer.get();
+        if (mode == "wake_barrier") {
+            Json message;
+            Require(io.Read(message) && message["op"].string_value() == "clear_prefix_cache", "lost barrier");
+        }
+    } else if (mode == "wake_protection") {
+        AdmissionQueue queue({true, 0, 50});
+        AdmissionTicket first{RequestPriority("5"), 1}, second{RequestPriority("-1"), 2};
+        const auto now = Clock::now();
+        queue.Insert(first, now - 40ms);
+        queue.Insert(second, now);
+        const auto deadline = queue.ProtectionDeadline();
+        Require(deadline == now + 10ms && !io.WaitWorker(receipt, deadline) &&
+                Clock::now() >= deadline, "incorrect protection deadline");
+        queue.RefreshProtection(Clock::now());
+        Require(queue.ProtectionDeadline() == Clock::time_point::max(), "repeated expired wait");
+        AdmissionRoom room{2, 2, 4, 2};
+        queue.Scan(Clock::now(), [&] { return room; },
+                   [](uint64_t id) { return AdmissionRoom{1, 1, id == 1 ? 8u : 2u, 1}; },
+                   [](uint64_t, AdmissionRoom) -> bool { throw std::runtime_error("spent protected budget"); });
+        queue.Remove(first, Clock::now());
+        Require(queue.ProtectionDeadline() == now + 50ms, "wrong successor deadline");
+        queue.Remove(second, Clock::now());
+        Require(queue.ProtectionDeadline() == Clock::time_point::max(), "empty deadline");
+    } else if (mode == "wake_cancel" || mode == "wake_incoming") {
+        const Json a = Json::object{{"op", "generate"}, {"id", 1}, {"uuid", "A"}};
+        stream.Put(SessionPair::Frame(a));
+        Json received;
+        Require(io.Read(received) && received == a, "missing first request");
+        const bool cancel = mode == "wake_cancel";
+        const Json next = cancel ? Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}
+                                 : Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "B"}};
+        stream.Put(SessionPair::Frame(next));
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "missing service notification");
+        std::vector<Json> requests;
+        std::set<uint32_t> cancelled;
+        io.TakeReady(requests, cancelled);
+        Require(cancel ? requests.empty() && cancelled == std::set<uint32_t>{1} :
+                         requests == std::vector<Json>{next} && cancelled.empty(), "wrong service event");
+    } else if (mode == "wake_disconnect") {
+        Require(shutdown(stream.fds[1], SHUT_WR) == 0, "disconnect failed");
+        try {
+            io.WaitWorker(receipt, until);
+        } catch (const std::runtime_error &error) {
+            Require(!io.Connected() && std::string(error.what()) == "session client disconnected", "wrong disconnect");
+            return;
+        }
+        throw std::runtime_error("disconnect treated as completion");
+    } else {
+        throw std::invalid_argument("unknown wake case");
+    }
+}
+
+/**
  * 以控制线程身份使用正式 ServiceIO，Python 侧由套接字对模拟。
  * @param mode 单个收发、取消、协议错误或断连用例。
  * @param report 保存本次核对的协议分支与资源释放证据。
@@ -615,12 +998,763 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 通过正式服务收发、等待队列与生成会话验证步间交接。仅用主机应答代替设备执行。
+ * @param mode 验证队首顺序、等待或活动取消、参数拒绝、管理命令边界。
+ * @param report 记录实际提交给模拟 Worker 的请求顺序与执行步数。
+ */
+void RunQueueCase(const std::string &mode, json11::Json::object &report) {
+    using Json = json11::Json;
+    const bool invalid = mode == "queue_invalid";
+    const bool malformed = mode == "queue_malformed";
+    const bool activeCancel = mode == "queue_active_cancel";
+    const bool waitingCancel = mode == "queue_wait_cancel";
+    const bool clear = mode == "queue_clear";
+    Require(invalid || malformed || activeCancel || waitingCancel || clear || mode == "queue_fcfs",
+            "unknown queue case");
+
+    const int baseline = OpenFdCount();
+    Json::array started;
+    int steps = 0, ended = 0;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &prompt, const auto &options, uint32_t vocab) {
+        if (vocab != 8 || prompt.size() != 1 || prompt.front() >= vocab || options.maxNewTokens != 2)
+            throw std::invalid_argument("invalid queue input");
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(started.size() == size_t(ended), "overlapping request allocations");
+            started.emplace_back(int(cmd.prompt.at(0)));
+        } else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            ++steps;
+            reply.computed = cmd.start + cmd.count;
+            reply.token = 5;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            const auto expected = activeCancel && !ended ? FinishReason::CANCELLED : FinishReason::LENGTH;
+            Require(cmd.reason == expected, "wrong queue finish reason");
+            ++ended;
+        } else {
+            Require(cmd.op == ExecutorOp::LoadModel || cmd.op == ExecutorOp::ClearCache ||
+                    cmd.op == ExecutorOp::UnloadModel, "unexpected queue command");
+        }
+        return reply;
+    };
+
+    {
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        ProcessGeneration executor(std::move(backend), "host", "queue");
+        const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+        session::WaitingSubmissions pending(io, executor, metadata);
+        auto uuid = [](int id) { return std::to_string(id) + "0112233445546778899aabbccddeeff"; };
+        auto generate = [&](int id) {
+            const int input = id == 2 && invalid ? 8 : id;
+            const Json ids = id == 2 && malformed ? Json(false) : Json(Json::array{input});
+            stream.Put(SessionPair::Frame(Json::object{{"id", id}, {"uuid", uuid(id)}, {"op", "generate"},
+                {"request", Json::object{{"token_ids", ids}, {"max_new_tokens", 2}}}}));
+        };
+        auto cancel = [&](int id) {
+            stream.Put(SessionPair::Frame(Json::object{{"id", id}, {"uuid", uuid(id)}, {"op", "cancel"}}));
+            pollfd event{io.Interrupt(), POLLIN, 0};
+            Require(poll(&event, 1, 3000) == 1 && (event.revents & POLLIN), "queue cancellation timeout");
+        };
+        auto expectRejected = [&](int id, const std::string &error, bool cancelled) {
+            stream.Expect(Json::object{{"event", "result"}, {"id", id}, {"uuid", uuid(id)},
+                {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"},
+                {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
+                {"steps", Json::array{}}, {"cache_after_error", Json::array{Json::object{{"active", false},
+                    {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}}}, {"error", error}});
+        };
+
+        generate(1);
+        Json message;
+        Require(pending.Read(message) && message["id"].int_value() == 1, "missing A");
+        int boundary = 0;
+        auto collect = [&] {
+            if (++boundary == 1) {
+                generate(2);
+                if (clear) stream.Put(SessionPair::Frame(Json::object{{"id", 3}, {"op", "clear_prefix_cache"}}));
+                else generate(3);
+                generate(4);
+                cancel(4);
+                pending.Collect();
+                if (invalid || malformed)
+                    expectRejected(2, invalid ? "invalid queue input" : "generation IDs must be array", false);
+                if (!clear) expectRejected(4, "generation cancelled", true);
+                Require(executor.NextWaiting() == (invalid || malformed ? 3u : 2u), "wrong queue head");
+                Require(started.size() == 1 && !steps && !ended, "request allocated during enqueue");
+            } else if (waitingCancel || activeCancel) {
+                cancel(activeCancel ? 1 : 2);
+                pending.Collect();
+                if (waitingCancel) expectRejected(2, "generation cancelled", true);
+            }
+        };
+        auto run = [&](int id) {
+            const auto result = executor.GenerateNext(id, false, {}, [&] { return io.Cancelled(id); },
+                io.Interrupt(), [&] { if (id == 1) collect(); else pending.Collect(); });
+            Require(result.tokenIds == std::vector<uint32_t>{5, 5} && result.finishReason == "length",
+                    "wrong queue result");
+        };
+        bool cancelled = false;
+        try {
+            run(1);
+        } catch (const GenerationCancelled &) {
+            cancelled = true;
+        }
+        Require(boundary == 2 && cancelled == activeCancel && ended == 1, "wrong A completion");
+        Require(!executor.CancelWaiting(1) && !executor.CancelWaiting(4), "late cancellation accepted");
+        auto complete = [&](int id) {
+            const Json result = Json::object{{"event", "result"}, {"id", id}, {"uuid", uuid(id)}};
+            io.Write(result);
+            stream.Expect(result);
+        };
+        complete(1);
+
+        for (int op = 0; op < 3; ++op) {
+            bool refused = false;
+            try {
+                if (op == 0) executor.Clear();
+                if (op == 1) executor.Unload();
+                if (op == 2) run(4);
+            } catch (const std::logic_error &) {
+                refused = true;
+            }
+            Require(refused && ended == 1, "bypassed queue");
+        }
+        Json::array expected{1};
+        if (!waitingCancel && !invalid && !malformed) expected.emplace_back(2);
+        if (!clear) expected.emplace_back(3);
+        for (size_t i = 1; i < expected.size(); ++i) {
+            const auto id = expected[i].int_value();
+            Require(pending.Read(message) && message["id"].int_value() == id, "FCFS order changed");
+            run(id);
+            complete(id);
+        }
+        if (clear) {
+            Require(pending.Read(message) && message["op"].string_value() == "clear_prefix_cache",
+                    "missing clear boundary");
+            executor.Clear();
+        }
+        stream.Put(SessionPair::Frame(Json::object{{"id", 5}, {"op", "shutdown"}}));
+        Require(pending.Read(message) && message["id"].int_value() == 5, "wrong shutdown sequence");
+        if (clear) expectRejected(4, "generation cancelled", true);
+        Require(!executor.NextWaiting() && started == expected && ended == int(expected.size()) &&
+                steps == ended * 2 - int(activeCancel), "lost or repeated computation");
+        io.Finish();
+
+        // 用不连续的通信序号检查副本内序号。管理命令和校验拒绝没有入队，取消保留原计数。
+        GenerationOptions options;
+        options.maxNewTokens = 2;
+        const uint64_t next = clear || malformed || invalid ? 4 : 5;
+        Require(executor.Enqueue(17, uuid(6), {6}, options) == next && executor.NextWaiting() == 17,
+                "replica order coupled to connection sequence");
+        Require(executor.CancelWaiting(17) && !executor.NextWaiting(), "order probe not cancelled");
+        executor.Unload();
+    }
+    Require(OpenFdCount() == baseline, "queue leaked descriptors");
+    report["started"] = std::move(started);
+    report["steps"] = steps;
+    report["ended"] = ended;
+    report["queue_verified"] = true;
+    report["reaped"] = true;
+}
+
+/**
+ * 以固定的加载回执检查 TP1 公共会话的入队前容量判定，不加载模型。
+ * @param mode 覆盖整页边界、分块、输出上限、未知容量、页池重建以及完成请求后的上限。
+ * @param report 保存模拟传输实际收到的初始化次数及拒绝证据。
+ */
+void RunResidentCase(const std::string &mode, json11::Json::object &report) {
+    using Json = json11::Json;
+    const bool fragment = mode == "resident_fragment";
+    const bool unknown = mode == "resident_unknown";
+    const bool used = mode == "resident_after_use";
+    const bool restore = mode == "resident_restore";
+    const bool decode = mode == "resident_decode";
+    const bool over = mode == "resident_over";
+    Require(fragment || unknown || used || restore || decode || over || mode == "resident_below" ||
+            mode == "resident_equal", "unknown KV capacity case");
+
+    const int baseline = OpenFdCount();
+    const uint64_t pages = unknown ? 0 : fragment ? 48 : 16;
+    int begun = 0, ended = 0;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = pages;
+        else if (cmd.op == ExecutorOp::BeginRequest) ++begun;
+        else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            reply.token = 3;
+            reply.computed = cmd.start + cmd.count;
+        } else if (cmd.op == ExecutorOp::EndRequest) ++ended;
+        else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected capacity query");
+        return reply;
+    };
+
+    const std::string uuid = "00112233445546778899aabbccddeeff";
+    GenerationOptions options;
+    options.maxNewTokens = decode ? 8192 : 1;
+    if (restore) {
+        auto other = backend;
+        other.submit = [](const ExecutorCommand &command, const GenerationInput &) {
+            ExecutorReply reply{8};
+            if (command.op == ExecutorOp::LoadModel) reply.kvPages = 32;
+            return reply;
+        };
+        ProcessGeneration first(std::move(other), "first", "fixture");
+        Require(first.ResidentLimit().pages == 32, "missing previous capacity");
+        first.Unload();
+        Require(!first.ResidentLimit().pages, "unload retained capacity");
+    }
+
+    ProcessGeneration executor(std::move(backend), "current", "fixture", fragment ? 128 : 2048);
+    Require(executor.ResidentLimit().pages == pages, "wrong capacity");
+    if (used) {
+        const auto result = executor.Generate({1}, options, "10112233445546778899aabbccddeeff", false, {}, {});
+        Require(result.tokenIds == std::vector<uint32_t>{3} && ended == 1, "invalid warm request");
+    }
+    bool rejected = false;
+    if (fragment) {
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+        session::WaitingSubmissions pending(io, executor, metadata);
+        const Json prompt = Json::array(8192, Json(1));
+        stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 1}, {"uuid", uuid},
+            {"request", Json::object{{"token_ids", prompt}, {"max_new_tokens", 1}}}}));
+        stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 2}}));
+        Json message;
+        Require(pending.Read(message) && message["id"].int_value() == 2, "oversized request enqueued");
+        stream.Expect(Json::object{{"event", "result"}, {"id", 1}, {"uuid", uuid},
+            {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}, {"status", "FAIL"},
+            {"admitted", false}, {"cancelled", false}, {"reusable", true}, {"steps", Json::array{}},
+            {"cache_after_error", session::UnallocatedCache()}, {"error", "kv_cache_capacity_exceeded"},
+            {"kv_rejection", Json::object{{"input_tokens", 8192}, {"required_pages", 64},
+                {"max_available_pages", 48}, {"max_supported_input_tokens", 6144}}}});
+        io.Finish();
+        rejected = true;
+    } else {
+        const size_t length = mode == "resident_below" ? 2047 : (over || used || unknown || restore) ? 2049 : 2048;
+        try {
+            const auto order = executor.Enqueue(7, uuid, std::vector<uint32_t>(length, 1), options);
+            Require(order == 1 && executor.NextWaiting() == 7 && executor.CancelWaiting(7), "invalid queue order");
+        } catch (const KVCapacityExceeded &error) {
+            Require(error.requiredPages == 17 && error.limit.pages == 16 && error.inputTokens == 2049,
+                    "bad refusal evidence");
+            rejected = true;
+        }
+    }
+    Require(rejected == (fragment || used || over || restore) && !executor.NextWaiting(), "wrong capacity verdict");
+    Require(executor.Enqueue(8, "20112233445546778899aabbccddeeff", {1}, options) == (rejected ? 1u : 2u) && executor.CancelWaiting(8),
+            "refusal consumed queue order");
+    executor.Unload();
+    Require(begun == int(used) && ended == begun && OpenFdCount() == baseline, "unexpected worker traffic or leak");
+    report["rejected"] = rejected;
+    report["begun"] = begun;
+    report["resident_verified"] = true;
+    report["reaped"] = true;
+}
+
+/**
+ * 用实际加载应答编码核对预热失败类型、候选回退顺序和显式参数保护。
+ * @param mode 检查槽数、块长、固定配置或错误身份。
+ */
+void CheckRoundStartup(const std::string &mode) {
+    const bool fixed = mode == "round_fixed";
+    const bool mismatch = mode == "round_slot_identity";
+    const bool slots = mode != "round_warmup_retry";
+    int attempts = 0, restarts = 0;
+    auto load = [&](ScheduleCandidate plan, uint32_t limit) {
+        ++attempts;
+        Require(limit == plan.maxBatchedTokens && attempts == restarts + 1, "wrong load order");
+        if (attempts > 1) return;
+        Require(plan.maxBatch == 4 && limit == 10, "wrong initial plan");
+        ExecutorCommand cmd{ExecutorOp::LoadModel};
+        cmd.requestSlots = plan.maxBatch;
+        cmd.prefillLimit = limit;
+        const auto payload = protocol::EncodeWarmupCapacity(cmd, "no space", slots);
+        if (mismatch) --cmd.requestSlots;
+        protocol::CheckWarmupCapacity(cmd, payload);
+    };
+
+    try {
+        const auto plan = SelectSingleSchedule({4, 10}, fixed ? 4 : -1, fixed ? 10 : -1, 10,
+                                               load, [&] { ++restarts; }, 16);
+        Require(!fixed && !mismatch && attempts == 2 && restarts == 1 &&
+                plan.maxBatch == (slots ? 2u : 4u) && plan.maxBatchedTokens == (slots ? 10u : 5u),
+                "unexpected retry candidate");
+    } catch (const WarmupCapacityError &error) {
+        Require(fixed && error.slotsOnly && attempts == 1 && !restarts, "explicit limits changed");
+    } catch (const std::runtime_error &error) {
+        Require(mismatch && std::string(error.what()) == "unexpected warmup capacity report" &&
+                attempts == 1 && !restarts, "wrong capacity identity handling");
+    }
+}
+
+/**
+ * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
+ * @param mode 启动、调度、抢占、诊断或异常路径。
+ * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
+ * @param preview 在明确等到控制线程准备候选后才发布主机回执，复核计划采用与撤销边界。
+ */
+void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false) {
+    if (mode == "round_slot_retry" || mode == "round_warmup_retry" ||
+        mode == "round_fixed" || mode == "round_slot_identity") {
+        CheckRoundStartup(mode);
+        return;
+    }
+    const bool priority = mode == "policy_preempt" || mode == "policy_tie";
+    const bool earlier = mode == "policy_preempt";
+    const bool releaseCancel = mode == "wake_preempt_cancel";
+    const bool preempt = priority || releaseCancel || mode == "round_recompute" || mode == "round_requeue_cancel";
+    const uint32_t pageTokens = earlier ? 3 : 2;
+    const uint32_t victim = earlier ? 1 : 2;
+    const bool growth = mode == "round_growth";
+    const bool shrink = mode == "round_overflow";
+    const bool longInputs = mode == "round_chunk" || mode == "round_rotation";
+    const bool corrupt = mode == "round_bad_pages" || mode == "round_bad_count" || mode == "round_bad_position";
+    const bool endFailure = mode == "round_end_failure" || mode == "wake_failed_release";
+    const uint32_t budget = shrink ? 5 : 3;
+    const uint32_t chunk = shrink ? 3 : 2;
+    bool cancelled = false;
+    int releases = 0, restarts = 0, cleanupFailures = 0;
+    std::map<uint32_t, uint64_t> active;
+    std::vector<std::vector<ExecutorCommand>> frames;
+    std::map<uint32_t, GenerationResult> finished;
+    std::map<uint32_t, std::vector<uint32_t>> streamed;
+    std::map<uint32_t, std::string> errors;
+    auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = pageTokens;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        const auto id = number(cmd);
+        if (cmd.op == ExecutorOp::LoadModel) {
+            Require(cmd.requestSlots == 2 && cmd.prefillLimit == chunk, "bad model limits");
+            reply.kvPages = preempt || growth || shrink ? 2 : 16;
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(active.emplace(id, cmd.key.generation).second, "duplicate begin");
+            if (cmd.key.generation != 1) {
+                const std::vector<uint32_t> history = earlier ? std::vector<uint32_t>{1, 9, 10, 11} :
+                                                               std::vector<uint32_t>{2, 17, 18};
+                Require(preempt && id == victim && cmd.key.generation == 2 && cmd.step == pageTokens &&
+                        cmd.prompt == history, "lost preempted history");
+                ++restarts;
+            }
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::UnloadModel) {
+            Require(active.empty(), "unload with active allocations");
+        } else {
+            Require(active.at(id) == cmd.key.generation, "stale cleanup");
+            if (cmd.release) {
+                Require(preempt && id == victim && cmd.op == ExecutorOp::ExecuteBatch &&
+                        cmd.release->computed == pageTokens && cmd.release->accepted == pageTokens,
+                        "wrong victim or release point");
+                ++releases;
+            } else {
+                Require(cmd.op == ExecutorOp::EndRequest, "unexpected command");
+                if (endFailure) throw std::runtime_error("injected cleanup failure");
+            }
+            active.erase(id);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        frames.push_back(plans);
+        std::vector<ExecutorReply> replies;
+        uint32_t remaining = budget;
+        for (const auto &cmd : plans) {
+            const auto id = number(cmd);
+            Require(active.at(id) == cmd.key.generation && cmd.count && cmd.count <= chunk &&
+                    cmd.count <= remaining && !cmd.release, "invalid scheduled range");
+            remaining -= cmd.count;
+            ExecutorReply reply{32};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage.pages = (reply.computed + pageTokens - 1) / pageTokens;
+            reply.usage.slots = 1;
+            if (cmd.step) reply.token = uint32_t(id * 8 + cmd.step);
+            if (cmd.trace) reply.logits.resize(32, float(id));
+            replies.push_back(std::move(reply));
+        }
+        if (mode == "round_bad_pages") ++replies.back().usage.pages;
+        if (mode == "round_bad_position") ++replies.back().computed;
+        if (mode == "round_bad_count") replies.pop_back();
+        if (mode == "round_sample_cancel") cancelled = true;
+        return replies;
+    };
+
+    const bool asyncRelease = releaseCancel || mode == "wake_failed_release";
+    if (asyncRelease) {
+        backend.releaseAsync = [&, submit = backend.submit](const ExecutorCommand &cmd, auto receipt) {
+            std::promise<ExecutorReply> promise;
+            auto reply = promise.get_future();
+            if (cmd.release) cancelled = true;
+            try {
+                promise.set_value(submit(cmd, GenerationInput{}).value());
+            } catch (...) {
+                promise.set_exception(std::current_exception());
+            }
+            receipt->Publish();
+            return reply;
+        };
+    }
+
+    GenerationEvents events;
+    std::function<void()> publish;
+    std::map<uint32_t, std::pair<size_t, ExecutorCommand>> candidates;
+    int drafted = 0, adopted = 0;
+    if (preview) {
+        events.wake = std::make_shared<SchedulerWake>();
+        backend.batchAsync = [&, run = backend.batch](const auto &plans, auto receipt) {
+            Require(!publish, "submitted a candidate before confirmation");
+            auto result = std::make_shared<std::promise<std::vector<ExecutorReply>>>();
+            auto future = result->get_future();
+            publish = [result, receipt, replies = run(plans)]() mutable {
+                result->set_value(std::move(replies));
+                receipt->Publish();
+            };
+            return future;
+        };
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            Require(bool(publish), "missing pending batch");
+            publish();
+            publish = {};
+            std::unique_lock<std::mutex> lock(events.wake->mutex);
+            Require(receipt.Ready(lock), "wrong delayed receipt");
+            return true;
+        };
+        events.continuation = [&](uint32_t id, const ExecutorCommand &cmd, bool reuse) {
+            Require(bool(publish) != reuse && id == number(cmd) && active.at(id) == cmd.key.generation,
+                    "incorrect candidate ownership or timing");
+            if (!reuse) {
+                const auto previous = candidates.find(id);
+                Require(previous == candidates.end() || previous->second.first < frames.size(), "duplicate draft");
+                candidates.insert_or_assign(id, std::make_pair(frames.size(), cmd));
+                report["drafted"] = ++drafted;
+                return;
+            }
+            const auto &row = candidates.at(id);
+            const auto &old = row.second;
+            Require(row.first == frames.size() && old.key == cmd.key && old.start == cmd.start &&
+                    old.phase == cmd.phase && old.count == cmd.count && old.step == cmd.step &&
+                    !(id == 2 && (cancelled || mode == "round_eos")), "obsolete continuation");
+            candidates.erase(id);
+            report["adopted"] = ++adopted;
+        };
+    }
+    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget}, {priority});
+    if (asyncRelease) {
+        events.wake = std::make_shared<SchedulerWake>();
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            std::unique_lock<std::mutex> lock(events.wake->mutex);
+            Require(receipt.Ready(lock), "missed pre-published release");
+            return true;
+        };
+    }
+    events.cancelled = [&](uint32_t id) { return id == 2 && cancelled; };
+    events.trace = [&](uint32_t id) { return id == 2 && mode == "round_trace"; };
+    events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
+        Require(logits.size() == (events.trace(id) ? 32u : 0u), "trace not bound to request");
+        if (id == 2 && mode == "round_observer") throw std::runtime_error("observer failed");
+        streamed[id].push_back(token);
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!active.count(id) && finished.emplace(id, result).second, "early or duplicate delivery");
+        if (!error.empty()) errors[id] = error;
+    };
+    events.cleanupFailed = [&](uint32_t id, const std::string &error) {
+        Require(id == 1 && error.empty() && session.CleanupFailure().has_value(), "missing cleanup evidence");
+        ++cleanupFailures;
+    };
+    auto enqueue = [&](uint32_t id, uint32_t length, uint32_t count) {
+        GenerationOptions options;
+        options.maxNewTokens = count;
+        if (id == 2 && mode == "round_eos") options.eosTokenIds = {17};
+        const auto rank = priority ? (earlier && id == 2 ? "-10" : "5") : "0";
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(length, id), options, RequestPriority(rank));
+    };
+    enqueue(1, longInputs ? 5 : 1, endFailure || shrink ? 1 : pageTokens + 1);
+    const bool join = mode == "round_join" || growth || earlier;
+    if (join) session.Advance(events);
+    if (!endFailure) enqueue(2, longInputs ? 5 : shrink || mode == "round_mix" ? 3 : mode == "round_join" ? 2 : 1,
+                             shrink ? 2 : pageTokens + 1);
+
+    if (corrupt || endFailure) {
+        std::string detail;
+        try { session.Advance(events); } catch (const std::runtime_error &error) { detail = error.what(); }
+        const auto expected = endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
+            "invalid generation batch size" : "invalid generation batch progress";
+        Require(detail == expected && finished.empty() && frames.size() == 1, "wrong failure boundary");
+        if (preview) Require(drafted == 2 && !adopted && !publish, "candidate survived failed batch");
+        if (corrupt) Require(streamed.empty() && frames.front().size() == 2, "delivered part of invalid batch");
+        if (endFailure) {
+            const auto failure = session.CleanupFailure().value();
+            Require(cleanupFailures == 1 && failure.error == expected && failure.finishReason == "length" &&
+                    failure.generation == 1 && failure.uuid == "10112233445546778899aabbccddeeff", "lost cleanup error");
+        }
+        bool isolated = false;
+        try { session.RequireIdle(); } catch (const std::runtime_error &) { isolated = true; }
+        Require(isolated, "uncertain resources became available");
+        report["failure"] = detail;
+        return;
+    }
+
+    int rounds = join ? 1 : 0;
+    while (session.NextWaiting() || session.RunningCount()) {
+        Require(++rounds < 25, "generation stalled");
+        session.Advance(events);
+        if (mode == "round_cancel" && rounds == 1) cancelled = true;
+        if (growth && rounds == 2)
+            Require(session.NextWaiting() == 2 && session.RunningCount() == 1, "growth reservation ignored");
+        if (mode == "round_requeue_cancel" && rounds == 3)
+            Require(session.CancelWaiting(2, &events), "victim not requeued");
+    }
+    session.RequireIdle();
+    session.Unload();
+    if (preview) {
+        Require(!publish, "pending work at shutdown");
+        if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
+        else Require(drafted && adopted, "no confirmed continuation used");
+        if (cancelled || mode == "round_eos") Require(drafted > adopted, "stale candidate not discarded");
+    }
+    const bool abort = cancelled || mode == "round_requeue_cancel";
+    const bool observer = mode == "round_observer";
+    Require(finished.size() == 2 && errors.size() == size_t(abort || observer) &&
+            releases == int(preempt) && restarts == int(priority || mode == "round_recompute"), "wrong completion count");
+    for (uint32_t id : {1u, 2u}) {
+        const bool early = id == 2 && (observer || abort || mode == "round_eos");
+        const uint32_t count = earlier ? 4 : id == 1 ? (shrink ? 1 : 3) : mode == "round_sample_cancel" ? 0 :
+            (releaseCancel || mode == "round_requeue_cancel" || shrink) ? 2 : early ? 1 : 3;
+        std::vector<uint32_t> expected;
+        for (uint32_t step = 1; step <= count; ++step) expected.push_back(8 * id + step);
+        const auto reason = !early ? "length" : observer ? "error" : abort ? "cancelled" : "eos";
+        Require(finished.at(id).tokenIds == expected && finished.at(id).finishReason == reason,
+                "wrong accepted history or reason");
+        if (observer && id == 2) Require(errors.at(id) == "observer failed", "wrong observer error");
+        else Require(streamed[id] == expected, "duplicate or misdirected stream");
+    }
+    if (mode == "round_mix" || mode == "round_join" || earlier)
+        Require(frames.at(1).size() == 2 && frames[1][0].phase == Phase::Decode &&
+                frames[1][1].phase == Phase::Prefill && number(frames[1][1]) == 2, "no mixed batch");
+    if (longInputs) {
+        Require(frames.front().size() == 2 && frames[0][0].count == 2 && frames[0][1].count == 1,
+                "wrong prompt split");
+        if (mode == "round_rotation")
+            Require(number(frames.at(1).front()) == 1 && number(frames.at(2).front()) == 2, "no rotation");
+    }
+    if (shrink) Require(frames.at(0).at(1).count == 2 && frames.at(1).front().count == 1, "page limit ignored");
+    if (mode == "round_trace")
+        Require(frames.size() == 6 && std::all_of(frames.begin(), frames.end(),
+                [](const auto &f) { return f.size() == 1; }), "trace framing invalid");
+    report["rounds"] = rounds;
+    report["submissions"] = int(frames.size());
+    report["releases"] = releases;
+}
+
+/**
+ * 用可控单调时钟和不同首块需求验证正式等待队列，避免依赖真实线程唤醒时间。
+ * @param mode 检查场景。抢占相关场景另由生成会话执行。
+ * @param report 保存实际准入次序与每轮搜索范围。
+ */
+void CheckAdmission(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Millis = std::chrono::milliseconds;
+    using Orders = std::vector<uint64_t>;
+    const auto epoch = Clock::time_point{} + Millis(10000);
+    AdmissionPolicy policy;
+    policy.priority = mode != "policy_fcfs" && mode != "policy_unblocked";
+    if (mode == "policy_disabled" || mode == "policy_bypass") policy.lookahead = 0;
+    if (mode == "policy_no_reset" || mode == "policy_reset") policy.lookahead = 2;
+    if (mode == "policy_resume") policy.protectionMs = 30;
+    AdmissionQueue queue(policy);
+    std::map<uint64_t, AdmissionTicket> tickets;
+    std::map<uint64_t, AdmissionRoom> needs;
+    Orders admitted, inspected;
+    auto add = [&](uint64_t id, const std::string &rank, uint64_t pages, int ms = 0) {
+        auto &ticket = tickets[id];
+        ticket.order = id;
+        ticket.priority = RequestPriority(rank);
+        needs[id] = {1, 1, pages, 1};
+        queue.Insert(ticket, epoch + Millis(ms));
+    };
+    auto scan = [&](int ms, uint32_t slots, uint64_t pages) {
+        AdmissionRoom room{slots, slots, pages, slots};
+        const auto now = epoch + Millis(ms);
+        inspected.clear();
+        queue.Scan(now, [&] { return room; }, [&](uint64_t id) {
+            inspected.push_back(id);
+            return needs.at(id);
+        }, [&](uint64_t id, AdmissionRoom available) {
+            const auto need = needs.at(id);
+            Require(available.Fits(need) && room.Fits(available), "overcommitted admission");
+            room.Withhold(need);
+            queue.Remove(tickets.at(id), now);
+            admitted.push_back(id);
+            return true;
+        });
+    };
+
+    if (mode == "policy_fcfs" || mode == "policy_invalid") {
+        bool rejected = false;
+        try {
+            add(1, mode == "policy_fcfs" ? "1" : "-01", 1);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        Require(rejected && !queue.First(), "bad priority entered queue");
+    } else if (mode == "policy_stable" || mode == "policy_signed" || mode == "policy_large") {
+        add(1, "0", 1);
+        add(2, mode == "policy_large" ? "9007199254740993" : "-10", 1);
+        add(3, mode == "policy_large" ? "9007199254740992" : mode == "policy_stable" ? "-10" : "-11", 1);
+        add(4, "5", 1);
+        for (int ms = 0; ms < 4; ++ms) scan(ms, 1, 1);
+        const Orders expected = mode == "policy_large" ? Orders{1, 4, 3, 2} :
+                                mode == "policy_stable" ? Orders{2, 3, 1, 4} : Orders{3, 2, 1, 4};
+        Require(admitted == expected && !queue.First(), "incorrect integer or tie order");
+    } else if (mode == "policy_reset" || mode == "policy_no_reset") {
+        add(1, "0", 9);
+        for (int i = 2; i <= 4; ++i) add(i, "0", 1);
+        scan(0, 4, 4);
+        Require(admitted == Orders{2, 3} && inspected == Orders{1, 2, 3} && queue.First() == 1,
+                "successful admission reset lookahead or changed order");
+        if (mode == "policy_reset") {
+            scan(1, 1, 1);
+            Require(admitted == Orders{2, 3, 4} && inspected == Orders{1, 4}, "lookahead not restored");
+            scan(2, 1, 9);
+            Require(admitted.back() == 1 && !queue.First(), "missed original head");
+        }
+    } else if (mode == "policy_skip" || mode == "policy_cutoff" || mode == "policy_disabled" ||
+               mode == "policy_unblocked") {
+        const bool all = mode == "policy_unblocked";
+        const int first = mode == "policy_cutoff" ? 10 : mode == "policy_disabled" ? 2 : 9;
+        for (int i = 1; i <= 10; ++i) add(i, "0", all || i >= first ? 1 : 11);
+        scan(0, 10, 10);
+        Require(inspected.size() == (all ? 10 : first == 2 ? 1 : 9), "wrong search count");
+        if (all) Require(admitted.size() == 10, "unblocked FCFS unexpectedly capped");
+        else Require(admitted == (first == 9 ? Orders{9} : Orders{}) && queue.First() == 1, "wrong skip limit");
+    } else if (mode == "policy_resume") {
+        add(1, "5", 1);
+        queue.Remove(tickets.at(1), epoch + Millis(20));
+        add(1, "5", 1, 200);
+        add(2, "0", 1, 200);
+        add(3, "0", 1, 200);
+        scan(209, 1, 1);
+        scan(210, 1, 1);
+        Require(admitted == Orders{2, 1}, "counted runtime or lost accumulated wait");
+    } else if (mode == "policy_surplus" || mode == "policy_cancel") {
+        add(1, "5", 4);
+        add(2, "0", 0, 1000);
+        add(3, "0", 0, 1000);
+        add(4, "0", 1, 1000);
+        scan(5001, 2, 2);
+        Require(admitted == Orders{2}, "did not withhold one slot or allow independent work");
+        scan(5002, 3, 2);
+        Require(admitted == Orders{2, 3}, "reserved pages reused");
+        if (mode == "policy_cancel") queue.Remove(tickets.at(1), epoch + Millis(5003));
+        scan(5004, 2, mode == "policy_cancel" ? 1 : 5);
+        Require(admitted == (mode == "policy_cancel" ? Orders{2, 3, 4} : Orders{2, 3, 1, 4}) &&
+                !queue.First(), "stale protection or reservation counted twice");
+    } else {
+        Require(mode == "policy_before" || mode == "policy_exact" || mode == "policy_longest" ||
+                mode == "policy_bypass", "unknown admission case");
+        add(1, "5", 1);
+        for (int i = 2; i <= 12; ++i) add(i, "0", mode == "policy_bypass" ? 2 : 1, 1);
+        scan(mode == "policy_before" ? 4999 : mode == "policy_longest" ? 5002 : 5000, 1, 1);
+        Require(admitted == (mode == "policy_before" ? Orders{2} : Orders{1}), "waiting threshold or age ignored");
+    }
+    json11::Json::array selected, checked;
+    for (auto id : admitted) selected.emplace_back(int(id));
+    for (auto id : inspected) checked.emplace_back(int(id));
+    report["admitted"] = selected;
+    report["last_inspected"] = checked;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("ahead_", 0) == 0) {
+        Require(options.controlOnly, "ahead checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "TP1 batch window and ordered receipts; no tensor output";
+        ahead_check::Run(caseName, report);
+        Require(OpenFdCount() == baseline, "continuation leaked descriptors");
+        report["ahead_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("deadline_", 0) == 0) {
+        Require(options.controlOnly, "deadline checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "host monotonic deadline and worker receipts; no tensor output";
+        CheckDeadline(caseName, report);
+        Require(OpenFdCount() == baseline, "deadline check leaked descriptors");
+        report["deadline_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("wake_", 0) == 0) {
+        Require(options.controlOnly, "scheduler checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "session events and host receipts; no tensor output";
+        if (caseName == "wake_preempt_cancel" || caseName == "wake_failed_release") RunRoundCase(caseName, report);
+        else CheckWake(caseName, report);
+        Require(OpenFdCount() == baseline, "scheduler leaked descriptors");
+        report["wake_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("budget_", 0) == 0) {
+        Require(options.controlOnly, "budget checks require control-only");
+        if (caseName.rfind("budget_next_", 0) == 0) {
+            const auto scenario = caseName.substr(12);
+            static const std::set<std::string> allowed = {
+                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace"
+            };
+            Require(allowed.count(scenario), "unknown candidate scenario");
+            RunRoundCase("round_" + scenario, report, true);
+            report["continuation_verified"] = true;
+        } else budget_check::Run(caseName, report);
+        report["budget_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("policy_", 0) == 0) {
+        Require(options.controlOnly, "admission checks require control-only");
+        if (caseName == "policy_preempt" || caseName == "policy_tie") RunRoundCase(caseName, report);
+        else CheckAdmission(caseName, report);
+        report["policy_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("round_", 0) == 0) {
+        Require(options.controlOnly, "round checks require control-only");
+        RunRoundCase(caseName, report);
+        report["round_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("resident_", 0) == 0) {
+        Require(options.controlOnly, "capacity checks require control-only");
+        RunResidentCase(caseName, report);
+        return;
+    }
+    if (caseName.rfind("queue_", 0) == 0) {
+        Require(options.controlOnly, "queue checks require control-only");
+        RunQueueCase(caseName, report);
+        return;
+    }
     if (caseName.rfind("session_", 0) == 0) {
         Require(options.controlOnly, "session checks require control-only");
         RunSessionCase(caseName, report);

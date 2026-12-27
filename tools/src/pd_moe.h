@@ -123,11 +123,11 @@ Json::array MoePDExecute(ProcessGroup &group, const Json::array &requests, bool 
             if (context.size() != 32 || context.find_first_not_of("0123456789abcdef") != std::string::npos ||
                 !request["first"].is_bool()) throw std::runtime_error("invalid MoE PD sampling identity");
             const auto &params = request["sampling"];
-            Qwen3GenerationOptions s;
+            GenerationOptions s;
             s.topK = Integer(params["top_k"]);
             s.temperature = params["temperature"].number_value(); s.topP = params["top_p"].number_value();
             if (!params["temperature"].is_number() || !params["top_p"].is_number() ||
-                !std::isfinite(s.temperature) || s.temperature < 0 || !std::isfinite(s.topP) || s.topP <= 0 || s.topP > 1)
+                !ValidSamplingParameters(s))
                 throw std::runtime_error("invalid MoE PD sampling parameters");
             if (request["first"].bool_value()) {
                 if (random.count(context)) throw std::runtime_error("MoE sampling context already exists");
@@ -137,7 +137,7 @@ Json::array MoePDExecute(ProcessGroup &group, const Json::array &requests, bool 
             if (found == random.end()) throw std::runtime_error("MoE sampling context missing");
             // 沿用非 PD Attention DP/EP 的 32-bit RNG 与归一化，保持同 seed 的采样序列。
             const auto uniform = double(found->second()) / 4294967296.0;
-            output[rank] = Json::object{{"token", static_cast<long long>(SampleQwen3(logits.at(rank), s, uniform))}};
+            output[rank] = Json::object{{"token", static_cast<long long>(SampleCpuReference(logits.at(rank), s, uniform))}};
         } else if (op == "prefill" || op == "prepared_prefill") output[rank] = Json::object{{"prefill_done", true}};
         else if (op == "end") output[rank] = Json::object{{"ended", true}};
     }

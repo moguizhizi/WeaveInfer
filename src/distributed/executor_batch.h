@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "distributed/process_sampling.h"
 #include "executor_result.h"
 
 #include <algorithm>
@@ -14,8 +15,67 @@ struct ActiveRequest {
     uint32_t computed{};            ///< 已确认的连续输入长度，提交计算时不提前推进。
     std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
     uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
+    uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
+    std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
+    SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
+    std::optional<RequestSamplingStream> random{}; ///< 正温度按原种子和已接受步数重建。只在实际采样时推进。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
+
+/**
+ * 校验本卡已占用的设备采样槽，未参批请求也必须继续独占原位置。
+ * @param active 当前模型实例中尚未确认归还的全部分配。
+ * @param capacity 加载时按最大并发预留的槽数。
+ * @return 首个空槽，满时返回 capacity。重复、越界或容量异常时拒绝整次操作。
+ */
+inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
+    if (!capacity || capacity > kMaxLocalRequests) throw std::runtime_error("invalid sample capacity");
+    std::array<bool, kMaxLocalRequests> used{};
+    for (const auto &entry : active) {
+        const auto slot = entry.second.resultSlot;
+        if (slot >= capacity || used[slot]) throw std::runtime_error("invalid worker sample slot");
+        used[slot] = true;
+    }
+
+    return uint32_t(std::find(used.begin(), used.begin() + capacity, false) - used.begin());
+}
+
+/**
+ * 对照本卡活动表核实执行器的按请求查询。只读借用两份记录，不更新进度或归还状态。
+ * @param active Worker 在初始化、计算和归还回执后维护的本卡活动表。
+ * @param key 原查询目标。零代次只按 UUID 定位当前分配。
+ * @param result 执行器对同一目标返回的快照或错误。
+ * @return 命中并一致时返回空，两份记录均确认未命中时返回操作级错误码。其余差异须隔离。
+ */
+inline std::optional<ExecutorCode> CheckRequestQuery(const ActiveRequests &active, const RequestKey &key,
+                                                     const Result<StateSnapshot> &result) {
+    if (key.uuid == RequestId{}) throw std::invalid_argument("missing query UUID");
+    const auto found = active.find(key.uuid);
+    if (found != active.end() && (found->second.begin.key.uuid != key.uuid ||
+                                  !found->second.begin.key.generation || !found->second.begin.context))
+        throw std::runtime_error("inconsistent request query index");
+    const auto *error = std::get_if<ExecutorError>(&result);
+    if (error && (error->scope != ErrorScope::Operation || error->nativeCode ||
+                  (error->code != ExecutorCode::REQUEST_NOT_FOUND && error->code != ExecutorCode::GENERATION_MISMATCH)))
+        Require(result); // 保留隔离原因及原始诊断，不能降级为一次查询未命中。
+
+    if (found == active.end() || (key.generation && key.generation != found->second.begin.key.generation)) {
+        const auto expected = found == active.end() ? ExecutorCode::REQUEST_NOT_FOUND :
+                                                     ExecutorCode::GENERATION_MISMATCH;
+        if (error && error->code == expected && (!error->key || *error->key == key) && !error->usage)
+            return expected;
+        throw std::runtime_error("inconsistent request query failure");
+    }
+
+    const auto &record = found->second;
+    const auto *state = std::get_if<StateSnapshot>(&result);
+    if (!state || !state->loaded || !state->request || !state->usage || state->storage ||
+        !(state->request->key == record.begin.key) || state->request->tokens != record.computed ||
+        state->usage->slots != 1 || state->usage->slots != record.begin.usage.slots ||
+        state->usage->pages != record.begin.usage.pages || state->usage->bytes != record.begin.usage.bytes)
+        throw std::runtime_error("inconsistent request query snapshot");
+    return std::nullopt;
+}
 
 /**
  * 确认本次分配已归还后，撤销 Worker 对其上下文、采样结果和进度的引用。
@@ -67,12 +127,17 @@ inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, c
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
  * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
  * @param active 控制线程当前持有的请求与本卡上下文。
- * @return 保留到完成时的提交快照。仅 Decode 项按出现顺序携带上轮采样 ID。
+ * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
+ * @param capacity 本卡采样槽总数。
+ * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
-inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active) {
+inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
+                               const float *results, uint32_t capacity) {
+    if (!results) throw std::runtime_error("missing worker sample storage");
+    FirstFreeSlot(active, capacity);
+
     BatchInput batch;
     batch.items.reserve(plans.size());
-    std::vector<uint32_t> tokens;
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
@@ -82,21 +147,48 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
         const auto &req = found->second;
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
-        if (cmd.step) item.sampleStep = cmd.step;
+        if (cmd.step) {
+            if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
+            item.sampleStep = cmd.step;
+        }
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample) throw std::runtime_error("missing per-request decode token");
-            tokens.push_back(*req.sample);
+            if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
+                throw std::runtime_error("missing per-request decode token");
+            item.decodeToken = results + req.resultSlot;
         }
         batch.items.push_back(std::move(item));
         offset += cmd.count;
     }
-    if (!tokens.empty()) batch.localTokens = std::make_shared<const std::vector<uint32_t>>(std::move(tokens));
     return batch;
 }
 
 /**
+ * 本代依赖已由 PrepareBatch 确认。到期或前一采样命中停止条件时，只移除该请求。
+ * @param plans 已检查身份、位置和采样来源的单卡计划。
+ * @param active 本卡活动表。中间 Prefill 不从结果槽推断停止条件。
+ * @param nowNs 同主机单调时钟纳秒数。
+ * @return 执行前须跳过的原始行号掩码，不作为资源归还确认。
+ */
+inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active, uint64_t nowNs) {
+    if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::runtime_error("invalid continuation size");
+    uint32_t skipped = 0;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        const auto &req = active.at(cmd.key.uuid);
+        if (!req.guard || cmd.trace) throw std::runtime_error("unguarded continuation");
+        const auto &guard = *req.guard;
+        if ((guard.deadlineNs && guard.deadlineNs <= nowNs) ||
+            (cmd.phase == Phase::Decode && req.sample &&
+             std::find(guard.eos.begin(), guard.eos.end(), *req.sample) != guard.eos.end()))
+            skipped |= 1u << i;
+    }
+    return skipped;
+}
+
+/**
  * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
- * 只保护主机记录。前向已写入的设备状态不在此回滚，异常沿用 Worker 隔离流程。
+ * 只在整批成功时提交主机进度。前向已写入的设备状态和已消耗的随机数不在此回滚，
+ * 异常沿用 Worker 隔离流程，禁止在同一随机流上重试失败步。
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
  * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
  * @param report 按提交顺序返回的完成记录，整批消费一次。
@@ -124,7 +216,8 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     const auto resolve = [&](const BatchItem &item) {
         const auto found = active.find(item.key.uuid);
         if (found == active.end() || !(found->second.begin.key == item.key) ||
-            found->second.begin.context != item.context || found->second.computed != item.start)
+            found->second.begin.context != item.context || found->second.computed != item.start ||
+            (item.sampleStep && (!*item.sampleStep || *item.sampleStep - 1 != found->second.accepted)))
             throw std::runtime_error("stale worker batch result");
         return &found->second;
     };

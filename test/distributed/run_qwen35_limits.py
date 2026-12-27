@@ -124,7 +124,7 @@ def check_config(directory, name, row):
     (directory / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "text_config": {"vocab_size": 16}}))
     flags, reason = {
         "thread": (["thread", "--max_batched_tokens", "3"], "requires --tp_backend process"),
-        "factory_batch": (["process", "--max_batch", "2"], "--max_batch=1"),
+        "factory_batch": (["process", "--max_batch", "17"], "TP1 request slot capacity"),
         "factory_tokens": (["process", "--max_batched_tokens", "0"], "positive int32"),
     }[name]
     args = parser.parse_args([str(directory), "--tp", "1", "--tp-backend", *flags])

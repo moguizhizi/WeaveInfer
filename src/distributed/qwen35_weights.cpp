@@ -26,8 +26,14 @@ size_t ReaderCount() {
     return readers;
 }
 
-/** 将已校验的文本配置交给本版本前向初始化，避免二次解析目录或加载视觉、MTP 分支。 */
-void Configure(Qwen3_5Model &model, const DenseConfig &c) {
+/**
+ * 用本卡投影宽度初始化稠密前向。全局配置保留在布局中，副本内每个 Worker 只执行本地头。
+ * @param model 尚未发布的本卡稠密执行实例。
+ * @param layout 本卡读取计划，词表 ID、隐藏维度、单头宽度和位置编码保持全局语义。
+ */
+void Configure(Qwen3_5Model &model, const DenseLayout &layout) {
+    const auto &c = layout.config;
+    const auto &local = layout.partition;
     auto &w = model.weight;
     auto number = [&](const char *key, auto value) {
         std::ostringstream out;
@@ -38,14 +44,14 @@ void Configure(Qwen3_5Model &model, const DenseConfig &c) {
     w.AddDict("model_type", "qwen3_5");
     number("num_hidden_layers", c.layers.size());
     number("hidden_size", c.hidden);
-    number("intermediate_size", c.mlp);
+    number("intermediate_size", local.mlp.count);
     number("vocab_size", c.vocab);
     number("max_position_embeddings", c.maxPositions);
-    number("num_attention_heads", c.qHeads);
-    number("num_key_value_heads", c.kvHeads);
+    number("num_attention_heads", local.queries.count);
+    number("num_key_value_heads", local.kv.count);
     number("head_dim", c.headDim);
-    number("linear_num_key_heads", c.keyHeads);
-    number("linear_num_value_heads", c.valueHeads);
+    number("linear_num_key_heads", local.keys.count);
+    number("linear_num_value_heads", local.values.count);
     number("linear_key_head_dim", c.keyDim);
     number("linear_value_head_dim", c.valueDim);
     number("linear_conv_kernel_dim", c.kernel);
@@ -91,8 +97,9 @@ Data &AllocateTarget(WeightMap &weights, const DenseTarget &target, uint64_t byt
 std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device,
                                     uint64_t limit, uint64_t &weightBytes) {
     const auto readers = ReaderCount();
+    layout.CheckPartition();
     if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
-    Configure(model, layout.config);
+    Configure(model, layout);
     std::vector<uint64_t> capacities;
     uint64_t required = 0;
     for (const auto &target : layout.targets) {

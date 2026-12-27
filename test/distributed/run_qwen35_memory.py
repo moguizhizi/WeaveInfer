@@ -55,7 +55,7 @@ def audit(directory, layout, row):
             raise ValueError(f"logical usage at {i}")
         if not total or total != samples[0][2] or free > total:
             raise ValueError(f"device readings at {i}")
-        if managed != 4 or remaining != samples[0][5] or managed + remaining > total:
+        if managed < 8 or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
             raise ValueError(f"managed allocation at {i}")
         if managed + kv + conv + state > total:
             raise ValueError(f"storage exceeds device at {i}")
@@ -67,13 +67,14 @@ def audit(directory, layout, row):
             raise ValueError(f"linear storage at {i}")
 
 
-def peak_balance(lines, data, layout, row):
+def peak_balance(lines, data, layout, row, scratch):
     """/**
      * 以实测最低空闲量和活动状态推导预热时允许的最大 KV 容量，检查每次扩容。
      * @param lines 单卡进程一次加载的日志，按实际顺序排列。
      * @param data 已核对基础布局及设备容量的启动记录。
      * @param layout 独立推导的单页与单槽状态字节。
      * @param row 保存观测及复算结果。
+     * @param scratch 多槽时保存全部 FP32 采样行所需字节，不计入结果槽。
      * @return 扣除最终 KV 池和托管用量后的预热余额。
      */"""
     records = [s for s in lines if s.startswith(("WORKER_WARMUP_MEMORY", "WORKER_KV_BUDGET", "WORKER_MEMORY "))]
@@ -94,7 +95,7 @@ def peak_balance(lines, data, layout, row):
         raise ValueError("warmup peak layout")
 
     peak = max(data["before"] - free, data["weights"] + base + active)
-    available = min(data["engine"] - peak, free) - data["managed"] - (states - active)
+    available = min(data["engine"] - peak, free) - data["managed"] - scratch - (states - active)
     row.update(peak_bytes=peak, expected_kv_limit=base + available)
     if available < 0 or cap != base + available or data["kv"] > cap:
         raise ValueError("warmup peak capacity")
@@ -115,7 +116,22 @@ def peak_balance(lines, data, layout, row):
     return cap - data["kv"]
 
 
-def audit_budget(log, layout, slots, row, *, require_peak=False):
+def sampling_bytes(lines, vocab):
+    """/** 按有效词表独立计算两段 256 字节对齐的 64 位键数组，计入设备报告的排序临时空间。 */"""
+    records = [line for line in lines if line.startswith("WORKER_SAMPLING_MEMORY")]
+    if len(records) != 1:
+        raise ValueError("missing or duplicate sampling workspace")
+    match = re.fullmatch(r"WORKER_SAMPLING_MEMORY vocab=(\d+) stride=(\d+) temporary=(\d+) bytes=(\d+)", records[0])
+    if not match:
+        raise ValueError("malformed sampling workspace")
+    columns, stride, temporary, total = map(int, match.groups())
+    if (columns != vocab or not 1 <= columns <= 250000 or stride != (columns * 8 + 255) // 256 * 256 or
+            not temporary or total != 2 * stride + temporary or total >= 2**64):
+        raise ValueError("invalid sampling workspace")
+    return total
+
+
+def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_fixture=False):
     """/**
      * 从本卡启动日志独立核对权重、各池预算及托管余额。仅用于默认比例的 TP1 Eager 普通推理。
      * @param log 包含实际 Worker 记录的文件。
@@ -123,8 +139,13 @@ def audit_budget(log, layout, slots, row, *, require_peak=False):
      * @param slots 本次加载指定的请求槽位数。
      * @param row 保存原始读数和独立核算结果。
      * @param require_peak 要求预热采样证据，历史合成记录可省略。
+     * @param vocab 从模型配置读取的有效词表大小，单槽同样需要排序空间。
+     * @param legacy_fixture 只用于原有不含排序工作区的合成预算样例。
      */"""
     lines = log.read_text().splitlines()
+    if legacy_fixture and row["backend"] != "python/fixture":
+        raise ValueError("cannot omit device sampling evidence")
+    sampler = row["sampling_bytes"] = 0 if legacy_fixture else sampling_bytes(lines, vocab)
     records = [line.split()[1:] for line in lines if line.startswith("WORKER_MEMORY ")]
     fields = ("gpu", "total", "before", "after", "engine", "weights", "kv", "conv", "recurrent", "managed", "remaining",
               "slots", "conv_slot", "recurrent_slot", "conv_temp", "recurrent_temp", "reserved")
@@ -142,22 +163,27 @@ def audit_budget(log, layout, slots, row, *, require_peak=False):
             data["conv_temp"] or data["recurrent_temp"]):
         raise ValueError("state layout")
     reserve = max(0, conv * slots - data["conv"]) + max(0, recurrent * slots - data["recurrent"])
-    row["state_reserve"] = reserve
-    if data["reserved"] != reserve or data["after"] < reserve + data["managed"]:
+    if slots > 1 and (not isinstance(vocab, int) or vocab <= 0):
+        raise ValueError("missing batch vocabulary")
+    scratch = 4 * vocab * slots if slots > 1 else 0
+    row.update(state_reserve=reserve, batch_scratch=scratch)
+    if data["reserved"] != reserve or data["after"] < reserve + data["managed"] + scratch:
         raise ValueError("state reserve")
     known = sum(data[k] for k in ("weights", "kv", "conv", "recurrent"))
     resident = max(known, data["before"] - data["after"])
-    remaining = engine - resident - reserve - data["managed"]
+    remaining = engine - resident - reserve - data["managed"] - scratch
     if require_peak or any(line.startswith("WORKER_WARMUP_MEMORY") for line in lines):
-        remaining = min(remaining, peak_balance(lines, data, layout, row))
-    if (not data["weights"] or data["managed"] != 4 or known + reserve + data["managed"] > min(engine, data["before"]) or
+        remaining = min(remaining, peak_balance(lines, data, layout, row, scratch))
+    if (not data["weights"] or data["managed"] != 4 * slots + sampler or
+            known + reserve + data["managed"] + scratch > min(engine, data["before"]) or
             data["remaining"] != remaining):
         raise ValueError("startup balance")
 
 
-def audit_startup(directory, row):
+def audit_startup(directory, row, vocab, *, legacy_fixture=False):
     """核对双槽 Worker 的启动日志并与首次请求前向之前的实际快照逐项比较。"""
-    audit_budget(directory / (row["case"] + ".stderr.log"), row["layout_bytes"], 2, row)
+    audit_budget(directory / (row["case"] + ".stderr.log"), row["layout_bytes"], 2, row, vocab=vocab,
+                 legacy_fixture=legacy_fixture)
     data = row["startup"]
     first = row["snapshots"][0]
     if [first[i] for i in (2, 4, 5, 6, 7, 8)] != [data[k] for k in (
@@ -167,11 +193,11 @@ def audit_startup(directory, row):
 
 def check_fixture(directory, name, row):
     """按七个执行边界生成合成记录，每个负例只改变一个字段或删除一个时间点。"""
-    samples = [[slots, pages, 32768, 15000 - i, 4, 1024, 16384, active * 128, active * 256]
+    samples = [[slots, pages, 32768, 15000 - i, 8, 1024, 16384, active * 128, active * 256]
                for i, (slots, pages, active) in enumerate(POINTS)]
     changes = {
         "lazy_pool": (0, 6, 0), "negative": (3, 2, -1), "device": (3, 3, 32769),
-        "managed": (4, 4, 8), "budget": (3, 5, 2048), "duplicate": (2, 6, 24576),
+        "managed": (4, 4, 4), "budget": (3, 5, 2048), "duplicate": (2, 6, 24576),
         "premature": (6, 6, 0), "slots": (3, 0, 2), "pages": (4, 1, 4),
         "conv": (2, 7, 128), "matrix": (3, 8, 512), "retained": (6, 8, 256),
         "overflow": (1, 6, 2**64 - 1), "small_pool": (0, 6, 1024),
@@ -201,12 +227,12 @@ def check_fixture(directory, name, row):
                 if name == "startup_double":
                     remaining -= 128
                 row["layout_bytes"] = [1024, 128, 256]
-                weight = 29491 - 16384 - 768 - 4 - (1023 if name == "startup_mismatch" else 1024)
+                weight = 29491 - 16384 - 768 - 8 - 32 - (1023 if name == "startup_mismatch" else 1024)
                 log = (f"WORKER_MEMORY gpu=0 total=32768 before=29000 after=2000 engine=29491 weights={weight} "
-                       f"kv=16384 conv=0 recurrent=0 managed=4 remaining={remaining} "
+                       f"kv=16384 conv=0 recurrent=0 managed=8 remaining={remaining} "
                        "slots=2 conv_slot=128 recurrent_slot=256 conv_temp=0 recurrent_temp=0 reserved=768\n")
                 (directory / f"{name}.stderr.log").write_text(log)
-                audit_startup(directory, row)
+                audit_startup(directory, row, 4, legacy_fixture=True)
     except ValueError as error:
         if not FIXTURES[name] or FIXTURES[name] not in str(error):
             raise
@@ -262,7 +288,7 @@ def check_device(directory, config, row):
     row["layout_bytes"] = storage_layout(config)
     audit(directory, row["layout_bytes"], row)
     if row["case"] == "tp1_memory":
-        audit_startup(directory, row)
+        audit_startup(directory, row, config["vocab_size"])
     row["compared_steps"] = audit_reentry(directory, config["vocab_size"])
 
 

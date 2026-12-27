@@ -1,24 +1,38 @@
 #pragma once
+#include "distributed/generation_budget.h"
 #include "distributed/process_group.h"
+#include "distributed/process_sampling.h"
 #include "distributed/request_lifecycle.h"
+#include "distributed/startup_schedule.h"
 #include <exception>
+#include <map>
 
 namespace weaveinfer::distributed {
-
-/** 服务或 CLI 提交的固定生成参数，协调器在请求开始前校验。 */
-struct GenerationOptions {
-    uint32_t maxNewTokens = 32;        ///< 最大输出数，包含命中的 EOS。
-    double temperature = 0.0;          ///< 零表示贪心选择。
-    uint32_t topK = 0;                 ///< 零表示不截断。
-    double topP = 1.0;                 ///< 累计概率阈值。
-    uint32_t seed = 0;                 ///< 请求级随机种子。
-    std::vector<uint32_t> eosTokenIds; ///< 实际词表中的停止 ID。
-};
 
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
-    std::string finishReason;       ///< 服务协议使用的 eos 或 length。
+    std::string finishReason;       ///< 生命周期首次裁决的原因，包括超时和取消。
+    bool admitted = true;           ///< 初次等待期间已结束时为假。抢占后仍保留首次准入事实。
+};
+
+/** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
+struct GenerationEvents {
+    std::function<bool(uint32_t)> cancelled; ///< 从通信线程读取本次提交的取消标记。
+    std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。
+    /** 交付一个已确认的输出。分数仅在本次回调期间有效，普通生成传空向量。 */
+    std::function<void(uint32_t, uint32_t, const std::vector<float> &)> token;
+    /** 未分配或确认归还后交付一次结果。错误字符串非空表示取消、超时或交付失败。 */
+    std::function<void(uint32_t, const GenerationResult &, const std::string &)> done;
+    /** 归还失败时单独通知原请求，错误字符串仅表示归还前的异常。通知后会话必须退出。 */
+    std::function<void(uint32_t, const std::string &)> cleanupFailed;
+    /** 可选的同步预算观察器。按阶段、会话内通信序号交付只读快照，零号表示整批提交前的最终复核。 */
+    std::function<void(BudgetPoint, uint32_t, AdmissionRoom)> budget;
+    std::shared_ptr<SchedulerWake> wake; ///< 常驻服务的副本交接区。与 wait 配套使用，独立同步调用留空。
+    /** 控制线程等待本次事务、服务消息或绝对期限。交接服务消息后返回 false，只有事务就绪才返回 true。 */
+    std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
+    /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
+    std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
 };
 
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
@@ -42,10 +56,12 @@ void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
  * @param prompt 首次接收的提示词 ID。
  * @param accepted 该请求按生成顺序保存的已接受输出，包含尚未送入模型的最后一个 Token。
  * @param capacity 原请求允许输入模型的位置总数，不随重算增加。
+ * @param sampling 本次请求的固定采样参数，重新准入沿用原值。
  * @return 交给 Worker 的初始化指令。进度、长度或分配状态不一致时抛异常。
  */
 ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
-                                    const std::vector<uint32_t> &accepted, uint32_t capacity);
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity,
+                                    SamplingParameters sampling = SamplingParameters{});
 
 /**
  * 在已确认的输入边界规划下一段普通生成，重算历史时不重复采样。
@@ -55,6 +71,17 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
  * @return 单段执行计划，不修改请求状态。未准入或仍有待确认计划时抛异常。
  */
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
+
+/** 入队前已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
+struct KVCapacityExceeded final : std::invalid_argument {
+    const uint32_t inputTokens;  ///< 套用模板后的实际输入长度，不含最大生成量。
+    const uint64_t requiredPages; ///< 完成整个输入所需的最低同时驻留页数，含共享前缀。
+    const ResidentKVLimit limit; ///< 与需求对应的同一页池上限快照。
+
+    KVCapacityExceeded(uint32_t tokens, uint64_t required, ResidentKVLimit pool)
+        : std::invalid_argument("kv_cache_capacity_exceeded"), inputTokens(tokens), requiredPages(required),
+          limit(pool) {}
+};
 
 /** 取消探针命中时终止后续计算，由调用者区分普通取消与故障。 */
 class GenerationCancelled : public std::runtime_error {
@@ -82,17 +109,32 @@ struct GenerationBackend {
     std::function<void(const std::vector<uint32_t> &, const GenerationOptions &, uint32_t)> validate;
     /** 可选的主机采样函数，接收完整 FP32 词表和本步均匀随机数。空时沿用 Worker 采样 ID。 */
     std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
+    uint32_t residentPageTokens{}; ///< 已知完整历史常驻协议的页长，单位 Token。旧协议无上报时为零。
+    /** 一次提交同一副本的一轮计划。传输层按 UUID、代次和步号核对并按原顺序返回。 */
+    std::function<std::vector<ExecutorReply>(const std::vector<ExecutorCommand> &)> batch;
+    /** 常驻服务可在等待整轮结果时接收新消息。入队后由通信线程保存计划副本并发布一次完成通知。 */
+    std::function<std::future<std::vector<ExecutorReply>>(const std::vector<ExecutorCommand> &,
+                                                         std::shared_ptr<WorkerReceipt>)> batchAsync;
+    /** 仅支持本卡设备续算的 TP1 后端提供。首轮和追加的一轮分别发布回执。 */
+    std::function<std::future<BatchWindow::Tail>(const std::vector<ExecutorCommand> &,
+                                                  std::shared_ptr<BatchWindow>)> windowAsync;
+    /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
+    std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
 };
 
-/** 协调进程内的常驻生成会话。独占一次请求的计划、已确认进度和各参与卡回收记录。 */
+/** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
 class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
+                      ScheduleCandidate budget = ScheduleCandidate{1, 2048},
+                      AdmissionPolicy policy = AdmissionPolicy{});
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
+                      ScheduleCandidate budget = ScheduleCandidate{1, 2048},
+                      AdmissionPolicy policy = AdmissionPolicy{});
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -112,6 +154,47 @@ public:
                               const std::string &uuid, bool trace,
                               const std::function<void(uint32_t, const std::vector<float>&)> &observer,
                               const std::function<bool()> &cancelled, int cancelFd = -1);
+    /**
+     * 在控制线程校验并登记普通生成请求。排队期间只持有主机输入，不申请 Worker 资源。
+     * @param sequence 本次连接的生成消息序号，仅关联应答和取消。
+     * @param uuid 在服务端分配的请求标识。通信层已排除同时活动的重复 UUID。
+     * @param prompt 全局词表 Token ID，成功接收后由队列持有。
+     * @param options 本次提交的固定生成参数。
+     * @param priority 服务已验证的优先级，FCFS 只接受零。
+     * @param deadline 同主机单调时钟下的原始截止时间。连续组批适用，缺省不设请求时限。
+     * @return 副本内首次入队序号，从 1 开始。入队前拒绝不消耗序号。
+     */
+    uint64_t Enqueue(uint32_t sequence, const std::string &uuid, std::vector<uint32_t> prompt, GenerationOptions options,
+                     RequestPriority priority = RequestPriority{},
+                     AdmissionTicket::Clock::time_point deadline = AdmissionTicket::Clock::time_point::max());
+    /** 取普通排序队首的通信序号。空队列返回 0，等待保护只在整轮规划中判定。 */
+    uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.at(queue.First()).sequence; }
+    /** 仅取消尚未准入的提交。返回 false 表示当前不在等待队列，不能据此判定运行中的请求已结束。 */
+    bool CancelWaiting(uint32_t sequence, const GenerationEvents *events = nullptr);
+    /** 一次调度只推进一轮。仅在等待或运行集合非空时调用，失败时隔离未确认的资源。 */
+    void Advance(const GenerationEvents &events);
+    /** 包含本轮未选中的运行请求。等待与收尾不占运行名额。 */
+    size_t RunningCount() const {
+        return std::count_if(running.begin(), running.end(), [](const auto &entry) {
+            return entry.second.request.Status() == RequestLifecycle::State::Running;
+        });
+    }
+    /**
+     * 沿用排队时已建立的请求记录，执行并收尾当前队首。
+     * @param sequence 已选队首的通信序号，用于核对调用方响应上下文。
+     * @param trace 是否返回完整词表分数。
+     * @param observer 采样后同步交付 Token 和可选分数。
+     * @param cancelled 本次运行的取消探针。
+     * @param cancelFd 可中止通信监听的通知描述符。
+     * @param collect 在控制线程的计算步边界接收其他提交和取消，不在 Worker 通信线程调用。
+     * @return 已确认资源归还的结果，计算或收尾失败时抛异常。
+     */
+    GenerationResult GenerateNext(uint32_t sequence, bool trace,
+                                  const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+                                  const std::function<bool()> &cancelled, int cancelFd,
+                                  const std::function<void()> &collect);
+    /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
+    ResidentKVLimit ResidentLimit() const { return limit; }
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -121,18 +204,96 @@ public:
     /** 返回当前被隔离请求的收尾故障。成功归还或未执行收尾时为空。 */
     std::optional<GenerationCleanupFailure> CleanupFailure() const;
 private:
+    /** 副本内的生成请求。在等待和运行集合之间迁移同一记录，抢占后保留首次入队顺序和输出。 */
+    struct Waiting {
+        uint32_t sequence;            ///< 本连接用于交付该请求应答的消息序号，独立于副本排队顺序。
+        RequestLifecycle request;     ///< 入队时建立的 UUID、代次和进度，排队期间无设备分配。
+        std::vector<uint32_t> prompt; ///< 尚未传给 Worker 的输入 Token。
+        GenerationOptions options;    ///< 校验通过的固定采样参数，取消时随记录销毁。
+        AdmissionTicket ticket{};     ///< 保留原始优先级、首次顺序和时限。运行期间只暂停累计排队时长。
+        GenerationResult result{};    ///< 已确认的输出历史。重算时作为输入，不产生重复输出。
+        uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
+        std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
+    };
+    AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
+    std::map<uint64_t, Waiting> waiting; ///< 按副本首次入队号查找唯一请求记录。
+    std::map<uint32_t, uint64_t> positions; ///< 通信序号到排队序号的反查索引，取消或准入时移除。
+    uint64_t lastOrder{}; ///< 本副本最近一次分配的入队序号，取消或取出后不回退。
+    std::map<uint64_t, Waiting> running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。
+    uint64_t lastAdmission{}; ///< 副本实际准入序号，抢占后重新准入分配新值。
+    uint64_t prefillCursor{}; ///< 上次首先获得续算机会的 Prefill 原入队号，下一轮从后继开始。
+    /**
+     * 控制线程为下一轮保存的续算候选。只持有位置和身份副本，不持有请求对象、真实 Token 或资源。
+     * 全部活动请求均有一项，未取得本轮预算的项也参与复核。正式选取或故障时整份失效。
+     */
+    struct Continuation {
+        uint64_t order;      ///< 本副本首次入队序号，用于在重新排序后查找活动记录。
+        uint64_t generated;  ///< 预计已接受的输出数。真实步数必须以本轮采样回执为准。
+        uint32_t allowance;  ///< 按候选顺序试算的块长上限。零表示未选中，只核对该请求的占用。
+        ExecutorCommand cmd; ///< 已绑定 UUID、代次和下一输入起点，零额度项不得提交。
+    };
+    std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
+    ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
+    ResidentKVLimit limit;         ///< 仅加载成功后建立，卸载成功后失效。计算回执不覆盖。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
+    bool receiving{};              ///< 仅在控制线程交接在途事件期间允许新请求登记到等待队列，禁止启动新事务。
+    /** 两种入口共用校验和生命周期登记，禁止在通信结果不明时接收新请求。 */
+    RequestLifecycle Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
+                             const std::string &uuid, bool enqueue = false) const;
+    /** 借用本次输入执行已入队请求，所有路径共用原有取消、采样和归还检查。 */
+    GenerationResult Execute(RequestLifecycle request, const std::vector<uint32_t> &prompt,
+                             const GenerationOptions &options, bool trace,
+                             const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+                             const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect);
     /** 根据已确认进度生成本轮计划，只有末块和 Decode 才携带采样步号。 */
     ExecutorCommand Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const;
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
+    /** 单卡加载时已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
+    GenerationBudget NewBudget() const {
+        return {limit, budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
+    }
+    /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
+    std::vector<uint64_t> ContinuationOrder(bool projected) const;
+    /** 在当前单帧批次提交后，只用私有预算准备续算项，禁止推进真实生命周期或发出指令。 */
+    void PrepareNext(const GenerationEvents &events);
+    /** 核对候选覆盖的整个运行集合。成员、代次或已确认进度变化时重新排序和规划。 */
+    bool MatchesNext() const;
+    /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
+    std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
+                                      GenerationBudget &room);
+    /** 只在运行集合整体缺页时，用已确认的归还恢复页容量并保留请求历史。 */
+    void PreemptLatest(const GenerationEvents &events);
+    /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
+    static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
+    /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
+    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr);
+    /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
+    bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
+    /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
+    void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
+                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
+                     bool split, bool ahead);
+    /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
+    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
+    /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
+    void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
+    /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */
+    void Control(const ExecutorCommand &cmd, const GenerationEvents &events);
+    /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
+    void FinishRound(const GenerationEvents &events);
+    /** 统一记录普通生成和连续批处理的已确认进度。 */
+    static void TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd,
+                            int64_t token = -1);
+    /** 只读转换已经裁决的结束原因。 */
+    static const char *ReasonText(FinishReason reason);
 };
 }

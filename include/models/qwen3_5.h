@@ -82,11 +82,19 @@ namespace weaveinfer {
                 const LastTokensManager &lastTokens = LastTokensManager(),
                 std::vector <std::vector <float>*> *logits = nullptr) override;
 
+        /** 在本卡流中读取 FP32 ID 和本地 FP16 权重，返回可供第一层使用的完整隐藏状态。 */
+        using ProcessEmbedding = std::function<void(const Data &, const Data &, Data &)>;
+        /** 进程 TP 中原地合并完整隐藏宽度的 FP16 部分和，参数按设备地址和元素数传递。 */
+        using ProcessProjectionSum = std::function<void(void *, size_t)>;
+
         /**
          * 在稠密进程实例预热前，按配置顺序一次性绑定本卡已加载的注意力投影。
          * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
+         * @param embedding 由进程执行器提供的本卡词表查表及合并操作，仅检查权重时允许为空。
+         * @param sum 仅多卡进程使用的输出规约，借用 Worker 通信组，不依赖线程后端拓扑。
          */
-        void BindProcessLayerPlan(const std::string &order);
+        void BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding = nullptr,
+                                  ProcessProjectionSum sum = nullptr);
 
         /**
          * 获取稠密进程单卡正式前向所用的全注意力池编号，供预热后核对和重建页池。
@@ -128,16 +136,17 @@ namespace weaveinfer {
 
         /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
-         * @param tokens 连续输入 ID，位置由 start 和长度确定。
+         * @param tokens Prefill 的连续输入 ID，借用设备端单步结果时必须为空。
          * @param start 已确认的请求内计算进度。
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
+         * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,
-                                  ProcessTrace *trace = nullptr);
+                                  ProcessTrace *trace = nullptr, const float *deviceToken = nullptr);
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -212,6 +221,8 @@ namespace weaveinfer {
             Data *output;        ///< 本层注意力输出投影，不缓存可能迁移的显存地址。
         };
         std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
+        ProcessProjectionSum processProjectionSum; ///< 进程 TP 模型加载时绑定，单卡及线程实例保持为空。
+        ProcessEmbedding processEmbedding;  ///< 与层计划一起发布，预热和实际推理共用，模型卸载时释放。
 
     protected:
         bool IsThreadTensorParallelEnabled() const;

@@ -23,10 +23,13 @@ CASES = (("flat", 1, 0), ("reverse", 1, 0), ("untied", 1, 0),
          ("tp2_rank1", 2, 0), ("tp2_rank1", 2, 1))
 
 
-def fixture(directory, variant, world):
+def fixture(directory, variant, world, *, adapt=None):
     """每个源元素取唯一非零值。混合精度用例让不同投影跨文件、跨源精度拼接。"""
-    kind = "weights_sharded" if world == 2 else "weights_single"
-    write_checkpoint(directory, kind, adapt=lambda root, shapes: adapt_checkpoint("cfg_" + variant, root, shapes))
+    kind = "weights_sharded" if world > 1 else "weights_single"
+    if adapt is None:
+        def adapt(root, shapes):
+            adapt_checkpoint("cfg_" + variant, root, shapes)
+    write_checkpoint(directory, kind, adapt=adapt)
     serial = 0
     for path in sorted(directory.glob("*.safetensors")):
         source = path.read_bytes()
@@ -84,7 +87,7 @@ def destination(key):
     return key, 0
 
 
-def reference(directory, world, rank, device):
+def reference(directory, world, rank, device, *, select=selected):
     """从磁盘独立解码每个预期元素，保留文件内字节位置及融合后形状。"""
     groups, positions = defaultdict(list), Counter()
     for path in directory.glob("*.safetensors"):
@@ -101,7 +104,7 @@ def reference(directory, world, rank, device):
             if key.startswith("model.visual."):
                 continue
             target, order = destination(key)
-            rows, columns = selected(key, shape, world, rank)
+            rows, columns = select(key, shape, world, rank)
             data = bytearray()
             for row in rows:
                 offset = begin + (row * math.prod(shape[1:]) + columns[0]) * size
@@ -192,7 +195,8 @@ def main():
     cases = [case for case in CASES if not devices or case[1] <= len(devices)]
     backend = "fixtures" if args.fixtures_only else ("device" if devices else "host")
     options = OPTIONS if args.fixtures_only else {}
-    faults = ("source_limit", "source_size", "slice_range", "partial_kernel", "writer_failure") if backend == "host" else ()
+    faults = ("source_limit", "source_size", "slice_range", "partial_kernel", "writer_failure",
+              "vocabulary_rank", "vocabulary_storage", "vocabulary_columns", "vocabulary_head") if backend == "host" else ()
     meta = dict(report_title="Qwen3.5 本卡权重 " + backend,
                 expected_case_count=len(cases) * len(counts) + len(options) + len(faults),
                 report_description=("仅验证夹具、参考数据与 Python 参数，不执行 C++。" if args.fixtures_only else
@@ -208,7 +212,7 @@ def main():
         name = "reject_" + mode
         try:
             directory = out / (name + "_fixture")
-            fixture(directory, "tp2_groups", 2)
+            fixture(directory, "tp2_rank1" if mode == "vocabulary_head" else "tp2_groups", 2)
             binary = args.build.resolve() / "weaveinfer_qwen35_weight_check"
             row = run_case(name, [str(binary), str(directory), str(out), "2", "0", "3", "0", mode], out, 30)
             if row["status"] == "PASS" and not row.get("observed_error"):
@@ -236,12 +240,19 @@ def main():
             try:
                 fixture(directory, variant, world)
                 expected, positions = reference(directory, world, rank, bool(devices))
+                # 夹具 TP1 有 16 行，TP2 有 15 行。直接枚举区间，避免沿用实现中的划分公式。
+                total = 16 if world == 1 else 15
+                ids = list(range(total) if world == 1 else (range(8) if rank == 0 else range(8, 15)))
+                mapping = dict(total=total, begin=ids[0], count=len(ids), rows=len(ids), ids=ids)
+                for key in (ROOT + "embed_tokens.weight", "lm_head.weight"):
+                    if key in expected and expected[key][0] != [len(ids), 8]:
+                        raise AssertionError(f"incorrect local vocabulary shape for {key}")
                 size = sum(width for _, _, width in positions)
                 if args.fixtures_only:
                     converted, other = reference(directory, world, rank, True)
                     if positions != other or sum(len(data) for _, data in expected.values()) != size:
                         raise AssertionError("independent source byte count mismatch")
-                    row.update(status="PASS", source_bytes=size, tensors=len(converted))
+                    row.update(status="PASS", source_bytes=size, tensors=len(converted), vocabulary=mapping)
                 else:
                     dump.mkdir()
                     binary = "weaveinfer_qwen35_device_check" if devices else "weaveinfer_qwen35_weight_check"
@@ -249,6 +260,10 @@ def main():
                                str(dump), str(world), str(rank), str(readers), str(devices[rank] if devices else 0)]
                     row = run_case(name, command, out, 60, environment=dict(os.environ, WEAVEINFER_WEIGHT_OFFLOAD_TRACE="1"))
                     if row["status"] == "PASS":
+                        actual = json.loads((dump / "vocabulary.json").read_text())
+                        if actual != mapping:
+                            raise AssertionError(f"vocabulary mismatch: expected {mapping}, got {actual}")
+                        row.update(vocabulary=actual)
                         if devices:
                             meta["cuda_runtime"] = row["cuda_runtime"]
                             expected_order = "FL" if variant == "reverse" else "LF"

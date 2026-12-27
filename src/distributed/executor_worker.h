@@ -1,33 +1,44 @@
 #pragma once
 #include "executor_batch.h"
+#include "executor_sampling.h"
 #include "worker_memory.h"
+#include <functional>
+#include <nccl.h>
 
 namespace weaveinfer::distributed {
 
 /** 单卡 Worker 持有的公共执行服务。模型计算不接触控制连接、会话或请求主状态。 */
 class ExecutorWorker {
 public:
-    explicit ExecutorWorker(int device);
+    /**
+     * 在通信组初始化后建立本卡执行服务。
+     * @param parallel 进程启动时确定的设备与组内编号，加载指令不能改写。
+     * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
+     */
+    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
     /** 解码并执行单条公共命令。协议、计算或设备访问异常由上层隔离本 Worker。 */
-    std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload);
+    std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload,
+                                  const std::function<void()> &prefetch = nullptr,
+                                  const std::function<uint32_t()> &revoked = nullptr);
     /** 仅在完全卸载后允许切回旧协议。 */
     bool Loaded() const { return executor != nullptr; }
 
 private:
-    int device;                                  ///< 当前进程绑定的 CUDA 设备号。
+    const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
-    uint64_t output{};                           ///< 加载后持有的登记编号，成功卸载后归零。
-    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans);
+    uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
+    SamplingWorkspace sampling{};                ///< 本模型单行排序布局，加载期查询，卸载时失效。
+    uint64_t scratch{};                          ///< 公共显存管理器提供的工作区登记编号，逐行复用，卸载时归还。
+    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans,
+                                       const std::function<void()> &prefetch);
 };
 
-/** 选择一行有效 FP32 词表的最大分数，平分时取最小 ID，拒绝非有限分数。 */
-uint32_t SampleGreedy(const LogitsView &view, uint32_t *output, std::vector<float> *trace);
 }

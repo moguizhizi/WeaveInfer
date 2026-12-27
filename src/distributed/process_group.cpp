@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "executor_window.h"
 #include "weight_validation.h"
 #include "pd_protocol.h"
 
@@ -24,6 +25,7 @@
 #include <spawn.h>
 #include <stdexcept>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -214,7 +216,8 @@ uint64_t Get64(const std::vector<uint8_t> &bytes, size_t offset) {
     return uint64_t(Get32(bytes, offset)) | (uint64_t(Get32(bytes, offset + 4)) << 32);
 }
 
-void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context) {
+/** 构造统一小端控制头。普通发送和可延后写完的结果共用格式和长度检查。 */
+static std::vector<uint8_t> Header(const Message &message) {
     if (message.payload.size() > kMaxPayload) {
         throw std::runtime_error("process TP payload exceeds limit");
     }
@@ -225,6 +228,11 @@ void Send(int fd, const Message &message, Deadline deadline, const WaitContext *
                           static_cast<uint32_t>(message.sequence), static_cast<uint32_t>(message.sequence >> 32)}) {
         Put32(header, value);
     }
+    return header;
+}
+
+void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context) {
+    auto header = Header(message);
     Transfer(fd, header.data(), header.size(), true, deadline, context);
     // send 不会修改输入；统一传输函数的接收方向需要可写缓冲。
     Transfer(fd, const_cast<uint8_t*>(message.payload.data()), message.payload.size(), true, deadline, context);
@@ -244,6 +252,30 @@ static Message ParseHeader(const std::vector<uint8_t> &header) {
                     Get32(header, 24) | (uint64_t(Get32(header, 28)) << 32), {}};
     message.payload.resize(length);
     return message;
+}
+
+/**
+ * 在设备计算边界取出一条已经完整到达的本地控制消息。
+ * @param fd Worker 独占读取的流式套接字。窥读不会消费未到齐的帧。
+ * @param message 仅成功时写入，完整消息仍经正常帧头解码。
+ * @return 暂无完整消息返回 false，连接和协议错误抛出异常。
+ */
+bool TryReceive(int fd, Message &message) {
+    int bytes = 0;
+    if (ioctl(fd, FIONREAD, &bytes) < 0) throw std::runtime_error("worker inbox size failed");
+    if (bytes < 32) return false;
+
+    std::vector<uint8_t> header(32);
+    const auto n = recv(fd, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+        throw std::runtime_error("worker peek failed");
+    if (n != 32) return false;
+    const auto length = Get32(header, 12);
+    if (length > kMaxPayload) throw std::runtime_error("oversized worker inbox frame");
+    if (uint32_t(bytes) < 32 + length) return false;
+
+    message = Receive(fd, Deadline::max());
+    return true;
 }
 
 Message Receive(int fd, Deadline deadline, const WaitContext *context) {
@@ -385,6 +417,97 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
     return messages;
 }
 } // namespace
+
+bool TestReplyPressure() {
+    static const bool enabled = [] {
+        const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        const auto *probe = std::getenv("WEAVEINFER_TEST_REPLY_PRESSURE");
+        return trace && probe && std::strcmp(trace, "1") == 0 && std::strcmp(probe, "1") == 0;
+    }();
+    return enabled;
+}
+
+/**
+ * 仅在续算已发出的压力测试中等待首字节并暂缓读取，避免小帧被立即排空。
+ * @param fd 正式 Worker 套接字，不读写或替换任何帧。
+ * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 20 毫秒。
+ */
+void HoldReplyReader(int fd, Deadline deadline) {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (ms <= 0) return;
+    pollfd item{fd, POLLIN, 0};
+    if (poll(&item, 1, int(std::min<int64_t>(ms, 1000))) == 1 && item.revents == POLLIN)
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
+}
+
+/**
+ * 提交一帧本卡计算结果，快路径一次写完头和消息体。禁止覆盖尚在回传的前序结果。
+ * @param connection 当前 Worker 的流式控制连接，生命周期长于本次发送。
+ * @param reply 仅接受公共执行应答，调用后原消息可立即销毁。
+ * @param until 单调时钟下的绝对写入时限，超时沿用 Worker 会话隔离。
+ * @param pressureProbe 仅限独立测试会话。缩小本连接发送缓冲并逐字节写入原帧直到受阻。
+ * @return 只有 send 实际返回 EAGAIN 或 EWOULDBLOCK 时返回真。剩余数据仍由 Pending 判断。
+ */
+bool PendingReply::Start(int connection, const Message &reply, Deadline until, bool pressureProbe) {
+    if (Pending() || connection < 0 || reply.kind != Kind::ExecutorReply || reply.payload.empty())
+        throw std::logic_error("invalid pending worker reply");
+    auto frame = Header(reply);
+    frame.insert(frame.end(), reply.payload.begin(), reply.payload.end());
+    bytes = std::move(frame);
+    sent = 0;
+    fd = connection;
+    deadline = until;
+    if (!pressureProbe) return !Progress();
+
+    const int limit = 4096;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &limit, sizeof(limit)) != 0)
+        throw std::runtime_error("cannot constrain worker reply buffer");
+    while (Pending()) {
+        if (!Progress(true)) return true;
+    }
+    return false;
+}
+
+bool PendingReply::Progress(bool fragment) {
+    ssize_t n;
+    do {
+        if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
+        n = send(fd, bytes.data() + sent, fragment ? 1 : bytes.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
+    if (n <= 0) throw std::runtime_error("process TP worker reply failed");
+    sent += size_t(n);
+    if (sent == bytes.size()) bytes.clear();
+    return true;
+}
+
+void PendingReply::Drain() {
+    if (!Pending()) return;
+    Transfer(fd, bytes.data() + sent, bytes.size() - sent, true, deadline, nullptr);
+    bytes.clear();
+}
+
+/**
+ * 写端暂不可用时同时等待反向计划。一旦读入半帧，即使原回执已写完也要收齐同一帧。
+ * @param incoming 成功接收时交付的下一条控制消息，调用者负责核对会话及指令序号。
+ * @return 已收到下一帧时为真。仅排空原应答时为假。超时、关闭和帧损坏均抛异常。
+ */
+bool PendingReply::ReceiveOrDrain(Message &incoming) {
+    PendingFrame reader;
+    while (Pending() || reader.received || reader.header.empty()) {
+        const auto now = Clock::now();
+        if (now >= deadline) throw std::runtime_error("process TP control timeout");
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        pollfd item{fd, short(POLLIN | (Pending() ? POLLOUT : 0)), 0};
+        const int ready = poll(&item, 1, int(std::clamp<int64_t>(ms, 1, INT_MAX)));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (item.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            throw std::runtime_error("process TP reply channel failed");
+        if ((item.revents & POLLIN) && reader.Read(fd, incoming)) return true;
+        if (item.revents & POLLOUT) Progress();
+    }
+    return false;
+}
 } // namespace protocol
 
 using namespace protocol;
@@ -443,10 +566,13 @@ struct ProcessGroup::Impl {
     /**
      * 提交一个完整事务。调用者等待自己的结果，异常沿同一个 future 返回。
      * @param run 只有通信线程出队后才可读写本组连接。异步接口按值保存输入。
+     * @param receipt 服务路径可附带本次事务的通知凭据，先完成 future 再唤醒调度器。
+     * @param initial 双帧窗口在未发送或首帧异常时也要唤醒首轮等待者。
      * @return 未发送的事务在停止或故障时也会收到异常，不能跨会话重放。
      */
     template<class Run>
-    auto Submit(Run run) {
+    auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr,
+                std::shared_ptr<WorkerReceipt> initial = nullptr) {
         if (owner == this) throw std::logic_error("recursive process TP communication");
         using Result = std::invoke_result_t<Run &>;
         auto task = std::make_shared<std::packaged_task<Result(bool)>>(
@@ -461,7 +587,11 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("process TP group not ready: " + visibleError);
             // 空队列转为非空时只通知一次。读端取任务也要经过同一把锁。
             if (pending.empty()) Wake();
-            pending.emplace_back([task](bool send) { (*task)(send); });
+            pending.emplace_back([task, receipt = std::move(receipt), initial = std::move(initial)](bool send) {
+                (*task)(send);
+                if (initial) initial->Publish();
+                if (receipt) receipt->Publish();
+            });
         }
         return reply;
     }
@@ -1218,7 +1348,8 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
     return ExecuteModelAsync(command).get();
 }
 
-std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(ExecutorCommand command) {
+std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
+        ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodeCommand(command);
     return impl->Submit([this, command = std::move(command), payload = std::move(payload)]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
@@ -1241,6 +1372,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(ExecutorCommand comma
                 return std::move(replies.front());
             }
             return protocol::DecodeReply(command, messages.at(0).payload);
+        } catch (const RequestQueryError &) {
+            // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
+            throw;
         } catch (const WarmupCapacityError &error) {
             // 失败实例不可复用。旧进程没有确认退出时按回收故障处理，禁止重试。
             impl->Fail(error.what());
@@ -1250,14 +1384,15 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(ExecutorCommand comma
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
-    });
+    }, std::move(receipt));
 }
 
 std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {
     return ExecuteModelBatchAsync(plans).get();
 }
 
-std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(std::vector<ExecutorCommand> plans) {
+std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodePlans(plans);
     return impl->Submit([this, plans = std::move(plans), payload = std::move(payload)]() -> std::vector<ExecutorReply> {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
@@ -1270,7 +1405,30 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(std
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
-    });
+    }, std::move(receipt));
+}
+
+/**
+ * 在普通 TP1 批次仍在途时送出唯一的续算帧。两条指令独立编号，整段由同一通信线程独占。
+ * @param plans 本轮已核实的非诊断批次。
+ * @param window 由控制线程按原计划行号提交或撤销，通信线程不访问请求状态。
+ * @return 提前批次的独立回执。首帧发布后仍需等待本 future，任何通信异常都隔离进程组。
+ */
+std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<BatchWindow> window) {
+    if (!window) throw std::invalid_argument("missing continuation window");
+    ValidatePlans(plans);
+    return impl->Submit([this, window, plans = std::move(plans)]() -> BatchWindow::Tail {
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
+            throw std::logic_error("window requires a ready TP1 GPU group");
+        try {
+            return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
+                                  std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window);
+        } catch (const std::exception &error) {
+            impl->Fail(error.what());
+            throw std::runtime_error(impl->error);
+        }
+    }, window->done, window->first);
 }
 
 std::vector<ProcessModelInfo> ProcessGroup::LoadQwen3(const std::string &directory,

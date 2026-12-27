@@ -13,6 +13,7 @@
 #include <iostream>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <thread>
@@ -28,6 +29,7 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "distributed/executor_protocol.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/qwen3_executor.h"
 #endif
@@ -36,6 +38,38 @@ using namespace weaveinfer::distributed::protocol;
 
 namespace {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+/**
+ * 仅在显式启用进度诊断和迟到回执测试时，延迟目标请求第二步所在的共享续算应答。
+ * 首帧已经写完，续算也已算完。仍由唯一读者核对撤销帧，保留所有真实结果和原通信时限。
+ * @param target 仅本次会话生效的 32 位十六进制请求 UUID。
+ * @param message 已执行的原始续算指令，携带会话、序号和各行的资源代次。
+ * @param skipped 执行前已跳过的行，不应作为在途计算证据。
+ * @param revoked 执行前已经消费的撤销位，返回时包含本次等待收到的合法增量。
+ * @param deadline 原回执的绝对发送期限，缺失通知或身份错误时抛异常。
+ */
+void HoldCompletedReply(const char *target, const Message &message, uint32_t skipped,
+                        uint32_t &revoked, Deadline deadline) {
+    const auto plans = DecodePlans(message.payload, true);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &plan = plans[i];
+        if (plan.step != 2 || (skipped & (1u << i))) continue;
+        const auto id = weaveinfer::distributed::RequestIdText(plan.key.uuid);
+        if (std::strcmp(id.data(), target)) continue;
+
+        const auto sequence = static_cast<unsigned long long>(message.sequence);
+        const auto ready = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch());
+        std::fprintf(stderr, "WEAVEINFER_LATE ready %s %llu %llu %zu %zu %lld\n", id.data(),
+                     static_cast<unsigned long long>(plan.key.generation), sequence, plans.size(), i,
+                     static_cast<long long>(ready.count()));
+        while (!(revoked & (1u << i))) {
+            const auto notice = Receive(kWorkerFd, deadline);
+            revoked = ReadRevocation(notice, message.session, message.sequence, uint32_t(plans.size()), revoked);
+        }
+        std::fprintf(stderr, "WEAVEINFER_LATE revoked %llu %u\n", sequence, revoked);
+        return;
+    }
+}
+
 void CheckCuda(cudaError_t result) {
     if (result != cudaSuccess) {
         throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(result));
@@ -663,6 +697,7 @@ int main(int argc, char **argv) {
     uint32_t command = 0;
     const char *phase = "arguments";
     bool canReport = false;
+    PendingReply previous;
     try {
         std::map<std::string, uint64_t> args;
         for (int i = 1; i < argc; i += 2) {
@@ -736,7 +771,8 @@ int main(int argc, char **argv) {
         phase = "device_bind";
         runtime.Bind(device);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        weaveinfer::distributed::ExecutorWorker executor(device);
+        // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
+        std::optional<weaveinfer::distributed::ExecutorWorker> executor;
 #endif
 
         phase = "hello";
@@ -774,9 +810,33 @@ int main(int argc, char **argv) {
         bool idCreated = false;
         // 同一 Begin 最多追加一帧，仅在下一条普通命令前接受相同序号的迟到取消。
         bool acceptCancel = false;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        std::optional<Message> queued;
+        bool allowAhead = false;
+        uint32_t aheadCount = 0, revoked = 0;
+        const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
+        const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
+#endif
         while (true) {
             phase = "receive";
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
+            queued.reset();
+            if (message.kind == Kind::CancelAhead) {
+                // 已开始计算的批次仍需完整返回，迟到通知不得撤销后面的同位置请求。
+                revoked = ReadRevocation(message, session, sequence, aheadCount, revoked);
+                continue;
+            }
+            const bool ahead = message.kind == Kind::ExecutorCommand && IsAhead(message.payload);
+            if (ahead && (!allowAhead || message.sequence != sequence + 1))
+                throw std::runtime_error("unexpected continuation sequence");
+            allowAhead = false;
+            aheadCount = ahead ? Get32(message.payload, 8) : 0;
+            revoked = ahead ? Get32(message.payload, 12) : 0;
+#else
             auto message = Receive(kWorkerFd, Deadline::max());
+#endif
             if (acceptCancel && message.kind == Kind::CancelReload) {
                 Validate(message, Kind::CancelReload, session, sequence);
                 if (!message.payload.empty()) throw std::runtime_error("invalid late cancellation payload");
@@ -803,7 +863,7 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unexpected worker command payload");
             }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-            if (executor.Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
+            if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
 #endif
@@ -817,7 +877,28 @@ int main(int argc, char **argv) {
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
-                    payload = executor.Dispatch(message.payload);
+                    if (!executor)
+                        executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
+                                         runtime.comm);
+                    payload = executor->Dispatch(message.payload, [&] {
+                        // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
+                        allowAhead = true;
+                        Message next{};
+                        if (!TryReceive(kWorkerFd, next)) return;
+                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
+                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
+                        queued = std::move(next);
+                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
+                            static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
+                    }, [&] {
+                        Message notice{};
+                        while (TryReceive(kWorkerFd, notice))
+                            revoked = ReadRevocation(notice, session, sequence, aheadCount, revoked);
+                        return revoked;
+                    });
+                    if (traceAhead && ahead)
+                        std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
+                            static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
                     response = Kind::ExecutorReply;
                     break;
 #endif
@@ -995,7 +1076,36 @@ int main(int argc, char **argv) {
             }
 #endif
             phase = "reply";
-            Send(kWorkerFd, {response, session, sequence, payload}, Clock::now() + responseTimeout);
+            const auto deadline = Clock::now() + responseTimeout;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (allowAhead) {
+                const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
+                                                    deadline, probe);
+                if (probe && blocked)
+                    std::fprintf(stderr, "WEAVEINFER_REPLY saturated %llu\n", static_cast<unsigned long long>(sequence));
+                if (previous.Pending() && !queued) {
+                    Message next{};
+                    if (previous.ReceiveOrDrain(next)) {
+                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
+                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected queued reply dependency");
+                        queued = std::move(next);
+                    }
+                }
+                if (traceAhead && previous.Pending())
+                    std::fprintf(stderr, "WEAVEINFER_REPLY pending %llu\n", static_cast<unsigned long long>(sequence));
+                continue;
+            }
+            if (previous.Pending()) {
+                if (!ahead) throw std::logic_error("lost reply dependency");
+                previous.Drain();
+                if (traceAhead) std::fprintf(stderr, "WEAVEINFER_REPLY drain %llu\n",
+                                             static_cast<unsigned long long>(sequence - 1));
+            }
+            if (lateTarget && ahead && aheadCount > 1)
+                HoldCompletedReply(lateTarget, message, Get32(payload, 8), revoked, deadline);
+#endif
+            Send(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);
         }
     } catch (const std::exception &e) {
         // 先保存本地原因；协调器收到错误帧后可能立即终止其余 worker。
@@ -1003,7 +1113,8 @@ int main(int argc, char **argv) {
             " pid=" + std::to_string(getpid()) + " sequence=" + std::to_string(sequence) +
             " phase=" + phase + " command=" + std::to_string(command) + ": " + e.what() + "\n";
         (void)write(STDERR_FILENO, diagnostic.data(), diagnostic.size());
-        if (canReport) {
+        // 旧帧尚未写完时，禁止把错误帧追加到半帧中。连接退出仍由协调器检测并隔离。
+        if (canReport && !previous.Pending()) {
             try {
                 std::string reason = e.what();
                 reason.resize(std::min<size_t>(reason.size(), 4096));

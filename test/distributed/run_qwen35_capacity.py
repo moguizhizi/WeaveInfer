@@ -84,7 +84,7 @@ def audit(directory, config, log, token, row):
         common = pages[:16]
     row["decode_pages"] = common
     if row["case"] == "tp1_capacity":
-        audit_budget(log, storage_layout(config), 1, row)
+        audit_budget(log, storage_layout(config), 1, row, vocab=config["vocab_size"])
 
 
 def check_state_fixture(directory, name, row):
@@ -94,17 +94,17 @@ def check_state_fixture(directory, name, row):
     conv = 512 if name == "pool_cross" else (256 if allocated else 0)
     state = 256 if allocated else 0
     reserve = 0 if name == "pool_cross" else (256 if allocated else 384 * slots)
-    remaining = 29491 - 10000 - 16384 - 4 - conv - state - reserve
+    remaining = 29491 - 10000 - 16384 - 4 * slots - (32 if slots > 1 else 0) - conv - state - reserve
     if name == "pool_ignored":
         remaining += reserve
     log = directory / "native.stderr.log"
     log.write_text("WORKER_MEMORY gpu=0 total=32768 before=30000 after=8000 engine=29491 weights=10000 "
-                   f"kv=16384 conv={conv} recurrent={state} managed=4 remaining={remaining} "
+                   f"kv=16384 conv={conv} recurrent={state} managed={4 * slots} remaining={remaining} "
                    f"slots={1 if name == 'pool_slots' else slots} conv_slot={129 if name == 'pool_conv' else 128} "
                    f"recurrent_slot={255 if name == 'pool_recurrent' else 256} "
                    f"conv_temp={int(name == 'pool_temp')} recurrent_temp=0 reserved={reserve}\n")
     try:
-        audit_budget(log, (1024, 128, 256), slots, row)
+        audit_budget(log, (1024, 128, 256), slots, row, vocab=4, legacy_fixture=True)
     except ValueError as exc:
         if not FIXTURES[name] or FIXTURES[name] not in str(exc):
             raise

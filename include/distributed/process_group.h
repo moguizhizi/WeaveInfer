@@ -154,6 +154,13 @@ public:
     ExecutorReply ExecuteModel(const ExecutorCommand &command);
 
     /**
+     * 向单卡 Worker 提交一轮有序的公共执行计划。
+     * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
+     * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
+     */
+    std::vector<ExecutorReply> ExecuteModelBatch(const std::vector<ExecutorCommand> &plans);
+
+    /**
      * 执行通信自检，经生产 Sum 路径规约 FP32[count]，按 rank 拼接读回。
      *
      * 此接口用于底座验收，不替代模型推理或性能测试；不支持 controlOnly。

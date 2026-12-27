@@ -8,18 +8,60 @@
 namespace weaveinfer::distributed {
 
 /**
- * 在控制线程等待已提交的事务。只接收排队与取消消息，禁止重入本轮选择或复用在途资源。
+ * 在每个安全边界只裁决本次已知的事件，已确定的原因保持不变。
+ * @param item 对应原始请求，抢占后的代次共用同一截止时间。
+ * @param events 从本次会话读取消标志，不修改 Worker 状态。
+ * @param eos 已采样到停止 Token。
+ * @param length 已达到允许生成的长度。与其他事件一起由请求生命周期裁决。
+ * @return 已进入收尾或已完成时为真。调用者须单独确认在途访问和资源归还。
+ */
+bool ProcessGeneration::Stopped(Waiting &item, const GenerationEvents &events, bool eos, bool length) {
+    auto &request = item.request;
+    if (request.Reason() != FinishReason::NONE) return true;
+    const bool cancel = events.cancelled && events.cancelled(item.sequence);
+    const bool expired = item.ticket.deadline <= AdmissionTicket::Clock::now();
+    return request.FinishIfNeeded({cancel ? FinishReason::CANCELLED : FinishReason::NONE,
+                                   expired ? FinishReason::TIMEOUT : FinishReason::NONE,
+                                   eos ? FinishReason::EOS : FinishReason::NONE,
+                                   length ? FinishReason::LENGTH : FinishReason::NONE});
+}
+
+/**
+ * 直接按时限索引处理等待项，只遍历有实际槽位的少量活动项。到期后不再用该时刻唤醒。
+ * @param events 排队请求可立即交付，活动请求及归还中的抢占请求仍须等原回执。
+ * @return 尚未结束的最近请求时限。没有时限时返回最大时刻。
+ */
+AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const GenerationEvents &events) {
+    const auto now = AdmissionTicket::Clock::now();
+    auto next = queue.Earliest();
+    while (next.second && next.first <= now) {
+        FinishWaiting(next.second, FinishReason::TIMEOUT, &events);
+        next = queue.Earliest();
+    }
+    auto deadline = next.first;
+    for (auto &entry : running) {
+        auto &item = entry.second;
+        if (item.request.Reason() != FinishReason::NONE) continue;
+        if (item.ticket.deadline <= now) Stopped(item, events);
+        else deadline = std::min(deadline, item.ticket.deadline);
+    }
+    return deadline;
+}
+
+/**
+ * 在控制线程等待已提交的事务。交接排队、取消和到期事件，禁止重入本轮选择或复用在途资源。
  * @param events 持有本副本的交接区和服务事件处理入口。
  * @param receipt 只对应本次事务。唤醒后仍由调用方取得原 future 的应答或异常。
  */
 void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt) {
     using Clock = AdmissionTicket::Clock;
     for (;;) {
+        const auto deadline = RefreshDeadlines(events);
         queue.RefreshProtection(Clock::now());
         bool ready;
         receiving = true;
         try {
-            ready = events.wait(receipt, queue.ProtectionDeadline());
+            ready = events.wait(receipt, std::min(deadline, queue.ProtectionDeadline()));
         } catch (...) {
             receiving = false;
             throw;
@@ -77,12 +119,19 @@ void ProcessGeneration::PreemptLatest(const GenerationEvents &events) {
     Control(request.PlanPreemptRelease(), events);
     request.Quiescent(key, 0);
     request.Released(key, 0);
+    if (Stopped(item, events)) {
+        // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
+        if (request.Status() != RequestLifecycle::State::Finished)
+            throw std::logic_error("preempted request still owns resources");
+        item.result.finishReason = ReasonText(request.Reason());
+        events.done(item.sequence, item.result, request.Reason() == FinishReason::TIMEOUT ?
+                    "request deadline exceeded" : GenerationCancelled().what());
+        running.erase(victim);
+        return;
+    }
     queue.Insert(item.ticket, AdmissionTicket::Clock::now());
     positions.emplace(item.sequence, victim->first);
-    const auto sequence = item.sequence;
     waiting.insert(running.extract(victim));
-    // 归还期间取消通知可能已经交接，此时才有可移除的等待记录。
-    if (events.cancelled && events.cancelled(sequence)) CancelWaiting(sequence, &events);
 }
 
 /**
@@ -133,6 +182,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         if (!running.empty() && selected.empty()) {
             if (attempt) throw std::runtime_error("no progress after KV reclamation");
             PreemptLatest(events);
+            FinishRound(events);
             room = NewBudget();
             continue;
         }
@@ -148,7 +198,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
             auto it = waiting.find(order);
-            if (events.cancelled && events.cancelled(it->second.sequence)) return false;
+            if (it->second.ticket.deadline <= AdmissionTicket::Clock::now() ||
+                (events.cancelled && events.cancelled(it->second.sequence))) return false;
             queue.Remove(it->second.ticket, now);
             auto &item = running.insert(waiting.extract(it)).position->second;
             positions.erase(item.sequence);
@@ -170,15 +221,17 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
 
 /** 只有本请求的资源收尾成功后才向调用方交付结果，不查询其他请求的空闲状态。 */
 void ProcessGeneration::FinishRound(const GenerationEvents &events) {
-    for (auto it = running.begin(); it != running.end();) {
+    for (;;) {
+        // 等待一次归还时更早遍历过的请求也可能过期，从头复查并逐个确认，避免遗留收尾项。
+        RefreshDeadlines(events);
+        auto it = std::find_if(running.begin(), running.end(), [&](auto &entry) {
+            return Stopped(entry.second, events);
+        });
+        if (it == running.end()) return;
         auto &item = it->second;
         auto &request = item.request;
-        if (request.Status() == RequestLifecycle::State::Running && events.cancelled && events.cancelled(item.sequence))
-            request.Finish(FinishReason::CANCELLED);
-        if (request.Status() == RequestLifecycle::State::Running) {
-            ++it;
-            continue;
-        }
+        if (request.Reason() == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
+        if (request.Reason() == FinishReason::TIMEOUT) item.error = "request deadline exceeded";
         ExecutorCommand end{ExecutorOp::EndRequest, request.Key()};
         end.reason = request.Reason();
         try {
@@ -195,8 +248,7 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events) {
         if (request.Status() != RequestLifecycle::State::Finished)
             throw std::logic_error("unconfirmed request cleanup");
         item.result.finishReason = ReasonText(end.reason);
-        if (end.reason == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
-        auto completed = running.extract(it++);
+        auto completed = running.extract(it);
         const auto &result = completed.mapped();
         events.done(result.sequence, result.result, result.error);
     }
@@ -219,11 +271,22 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         const auto selected = SelectRound(events, commands, room);
         std::vector<ExecutorCommand> plans;
         std::vector<uint64_t> orders;
+        std::vector<ExecutorReply> replies;
+        auto execute = [&](const std::vector<ExecutorCommand> &batch) {
+            if (!events.wait || !backend.batchAsync) return backend.batch(batch);
+            auto receipt = std::make_shared<WorkerReceipt>(events.wake);
+            auto pending = backend.batchAsync(batch, receipt);
+            Await(events, *receipt);
+            return pending.get();
+        };
+
+        // 诊断词表逐帧提交。等待上一帧时后续请求可能到期，逐帧复查后再登记实际提交。
+        const bool split = commands.size() > 1 &&
+            std::any_of(commands.begin(), commands.end(), [](const auto &p) { return p.trace; });
         for (size_t i = 0; i < selected.size(); ++i) {
             auto &item = running.at(selected[i]);
             const auto &cmd = commands[i];
-            if (events.cancelled && events.cancelled(item.sequence)) {
-                item.request.Finish(FinishReason::CANCELLED);
+            if (Stopped(item, events)) {
                 room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1);
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
@@ -233,30 +296,15 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             TraceCounts("submit", item.request, cmd);
             plans.push_back(cmd);
             orders.push_back(selected[i]);
+            if (split) {
+                auto part = execute({cmd});
+                if (part.size() != 1) throw std::runtime_error("invalid trace response count");
+                replies.push_back(std::move(part.front()));
+            }
         }
 
         if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
-        std::vector<ExecutorReply> replies;
-        if (!plans.empty()) {
-            auto execute = [&](const std::vector<ExecutorCommand> &batch) {
-                if (!events.wait || !backend.batchAsync) return backend.batch(batch);
-                auto receipt = std::make_shared<WorkerReceipt>(events.wake);
-                auto pending = backend.batchAsync(batch, receipt);
-                Await(events, *receipt);
-                return pending.get();
-            };
-
-            // 普通批次只提交一次。诊断词表帧有独立大小限制，含诊断行时按原顺序使用单项帧。
-            if (plans.size() > 1 && std::any_of(plans.begin(), plans.end(), [](const auto &p) { return p.trace; })) {
-                for (const auto &cmd : plans) {
-                    auto part = execute({cmd});
-                    if (part.size() != 1) throw std::runtime_error("invalid trace response count");
-                    replies.push_back(std::move(part.front()));
-                }
-            } else {
-                replies = execute(plans);
-            }
-        }
+        if (!split && !plans.empty()) replies = execute(plans);
         if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
         for (size_t i = 0; i < plans.size(); ++i) {
             const auto &cmd = plans[i];
@@ -272,8 +320,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             const auto value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
             return value && value[0] == '1' && !value[1];
         }();
-        if (traceBatches && plans.size() > 1 &&
-            std::none_of(plans.begin(), plans.end(), [](const auto &p) { return p.trace; })) {
+        if (traceBatches && plans.size() > 1 && !split) {
             uint32_t prefills = 0, tokens = 0;
             for (const auto &plan : plans) {
                 prefills += plan.phase == Phase::Prefill;
@@ -286,13 +333,12 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             auto &request = item.request;
             const auto &cmd = plans[i];
             const auto &reply = replies[i];
+            // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
+            if (request.Status() == RequestLifecycle::State::Finishing) continue;
             if (!request.ForwardCompleted(cmd, reply.computed))
                 throw std::runtime_error("obsolete generation batch response");
             TraceCounts("forward", request, cmd);
-            if (events.cancelled && events.cancelled(item.sequence)) {
-                request.Finish(FinishReason::CANCELLED);
-                continue;
-            }
+            if (Stopped(item, events)) continue;
             if (!cmd.step) continue;
             if (!request.Sampled(cmd.key, cmd.step)) throw std::logic_error("obsolete generation sample");
             TraceCounts("sample", request, cmd, reply.token);
@@ -305,11 +351,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 continue;
             }
             const auto &eos = item.options.eosTokenIds;
-            request.FinishIfNeeded({
-                cmd.step == item.options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
-                std::find(eos.begin(), eos.end(), reply.token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
-                events.cancelled && events.cancelled(item.sequence) ? FinishReason::CANCELLED : FinishReason::NONE
-            });
+            const bool stop = std::find(eos.begin(), eos.end(), reply.token) != eos.end();
+            Stopped(item, events, stop, cmd.step == item.options.maxNewTokens);
         }
         FinishRound(events);
         uncertain = false;

@@ -25,7 +25,8 @@ import uuid
 from . import process_admission
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
-from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
+from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
+                                    GenerationTimedOut, Qwen3ProcessSession)
 
 
 class HTTPError(ValueError):
@@ -114,6 +115,7 @@ class Job:
     internal_uuid: str = field(default_factory=lambda: uuid.uuid4().hex, init=False)  # 通过入口校验后生成，随请求传递至资源回收。
     deadline: float  # 提交时计算的单调时钟绝对秒数，包含排队与执行时间。
     cancel: threading.Event = field(default_factory=threading.Event)  # 取消、断连或超时后置位，供调度及执行检查。
+    native_cancel: threading.Event = field(default_factory=threading.Event, init=False)  # 仅显式取消或断连通知支持时限的会话。
     done: threading.Event = field(default_factory=threading.Event)  # 最终响应记录完成后置位，唤醒 HTTP 等待方。
     cancel_status: int = 499  # 取消的 HTTP 状态；默认 499，截止超时等原因可覆盖此值。
     cancel_reason: str = "request cancelled"  # 取消时写入的错误说明，与 cancel_status 一并返回。
@@ -195,6 +197,8 @@ class ChatService:
                               callable(getattr(session, '_reserve', None)))
         # 只有明确声明并发协议的会话可绕过旧版 Python 排队。副本池保留原预约协议。
         self._direct = (session.ready.get("session_multiplex") == 1 and not self._load_routing)
+        # 会话握手后固定。支持截止时间时，服务仍抑制过期输出，但不把超时转成显式取消。
+        self._native_deadlines = self._direct and session.ready.get("request_deadline") == "monotonic_ns"
         self._relays = set()  # 直接转发模式下尚未退出的调用线程，停服时与会话一同排空。
         self._deadline_thread = None  # 直接转发和负载预约共用单一的超时通知线程。
         try:
@@ -324,6 +328,8 @@ class ChatService:
             if not job.cancel.is_set():
                 job.cancel_status, job.cancel_reason = status, reason
                 job.cancel.set()
+                if status != 504:
+                    job.native_cancel.set()
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
             if self._active.get(job.id) is not job:
@@ -405,7 +411,11 @@ class ChatService:
                 extra = {"_uuid": job.internal_uuid} if identified else {}
                 if job.payload.get("priority", 0):
                     extra["priority"] = job.payload["priority"]
-                report = self.session.generate(request, cancel_event=job.cancel,
+                if self._native_deadlines:
+                    # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
+                    extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
+                cancel_event = job.native_cancel if self._native_deadlines else job.cancel
+                report = self.session.generate(request, cancel_event=cancel_event,
                     on_token=on_token if decoder or self._metrics is not None else None, **extra)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
@@ -448,6 +458,8 @@ class ChatService:
             response, status = self._generate(job), 200
         except GenerationCancelled:
             status, response = job.cancel_status, error_body(job.cancel_reason)
+        except GenerationTimedOut as error:
+            status, response = 504, error_body(error)
         except GenerationObserverError as error:
             status, response = 500, error_body(error)
         except HTTPError as error:

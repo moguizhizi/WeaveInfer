@@ -38,6 +38,10 @@ class GenerationCancelled(GenerationRejected):
     """当前请求已在计算边界取消并释放 KV，模型和 worker 继续驻留。"""
 
 
+class GenerationTimedOut(GenerationRejected):
+    """/** 协调器确认本请求已到期且无遗留占用。原始应答由继承的 report 持有，会话仍可复用。 */"""
+
+
 class GenerationCleanupError(RuntimeError):
     """/** 协调器未确认资源归还。保留原始请求报告，调用方不得按普通取消复用会话。 */"""
 
@@ -86,6 +90,29 @@ def _check_cleanup(result, expected_uuid):
             or not generation.isascii() or not generation.isdecimal() or int(generation) >= (1 << 64)):
         raise RuntimeError("invalid request cleanup identity")
     raise GenerationCleanupError(result)
+
+
+def _check_timeout(result, request, deadline_ns):
+    """/**
+     * 核对已关联请求的到期回执。缺失、提前或矛盾的证据会触发会话隔离。
+     * @param result 已匹配通信序号和请求 UUID 的最终应答。资源归还证据另行校验。
+     * @param request 本次生成输入，尚未准入的请求不能带计算结果。
+     * @param deadline_ns 服务入口的绝对单调纳秒时限，None 表示没有发送。
+     */"""
+    timed_out = result.get("finish_reason") == "timeout"
+    error = result.get("error") == "request deadline exceeded"
+    if not timed_out and not error and "deadline_ns" not in result:
+        return
+    steps = result.get("steps")
+    if (not timed_out or not error or deadline_ns is None or result.get("deadline_ns") != str(deadline_ns)
+            or time.monotonic_ns() < deadline_ns or result.get("status") != "FAIL"
+            or result.get("cancelled") is not False or type(result.get("admitted")) is not bool
+            or result.get("request") != request or "token_ids" in result or "kv_rejection" in result
+            or not isinstance(steps, list) or (not result["admitted"] and steps)
+            or len(steps) > request.get("max_new_tokens", 32)
+            or any(not isinstance(step, dict) or type(step.get("token_id")) is not int
+                   or not 0 <= step["token_id"] <= 4294967295 for step in steps)):
+        raise RuntimeError("invalid request deadline receipt")
 
 
 class GenerationObserverError(RuntimeError):
@@ -421,6 +448,10 @@ class Qwen3ProcessSession:
                     raise RuntimeError("invalid session multiplex capability")
                 if self.ready.get("continuous_batching") and (not multiplex or "kv_capacity" not in self.ready):
                     raise RuntimeError("continuous batching requires multiplex and KV capacity")
+                if "request_deadline" in self.ready and (
+                        self.ready["request_deadline"] != "monotonic_ns" or not multiplex
+                        or self.backend != QWEN35_BACKEND or "kv_capacity" not in self.ready):
+                    raise RuntimeError("invalid request deadline capability")
                 if multiplex:
                     self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
                     self._stack.callback(self._responses.stop)
@@ -435,7 +466,7 @@ class Qwen3ProcessSession:
         self.start()
         return self.wait_ready()
 
-    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0, _deadline_ns=None):
         """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
@@ -454,6 +485,11 @@ class Qwen3ProcessSession:
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
+            if _deadline_ns is not None:
+                if (type(_deadline_ns) is not int or not 0 < _deadline_ns < 2**63 - 1
+                        or self.ready.get("request_deadline") != "monotonic_ns"):
+                    raise ValueError("invalid or unsupported request deadline")
+                message["deadline_ns"] = str(_deadline_ns)
             if type(priority) is not int or (priority and self._admission["policy"] != "priority"):
                 raise ValueError("invalid request priority for scheduling policy")
             if priority:
@@ -547,6 +583,7 @@ class Qwen3ProcessSession:
                 _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
+                _check_timeout(result, request, _deadline_ns)
                 if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
@@ -581,6 +618,8 @@ class Qwen3ProcessSession:
             if result["status"] == "FAIL":
                 if result.get("cancelled") is True:
                     raise GenerationCancelled(result)
+                if result.get("finish_reason") == "timeout":
+                    raise GenerationTimedOut(result)
                 raise GenerationRejected(result)
             return result
         finally:

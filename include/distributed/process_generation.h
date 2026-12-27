@@ -21,7 +21,8 @@ struct GenerationOptions {
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
-    std::string finishReason;       ///< 服务协议使用的 eos 或 length。
+    std::string finishReason;       ///< 生命周期首次裁决的原因，包括超时和取消。
+    bool admitted = true;           ///< 初次等待期间已结束时为假。抢占后仍保留首次准入事实。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -30,7 +31,7 @@ struct GenerationEvents {
     std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。
     /** 交付一个已确认的输出。分数仅在本次回调期间有效，普通生成传空向量。 */
     std::function<void(uint32_t, uint32_t, const std::vector<float> &)> token;
-    /** 本请求确认归还后交付一次结果。错误字符串非空表示本请求被取消或交付失败。 */
+    /** 未分配或确认归还后交付一次结果。错误字符串非空表示取消、超时或交付失败。 */
     std::function<void(uint32_t, const GenerationResult &, const std::string &)> done;
     /** 归还失败时单独通知原请求，错误字符串仅表示归还前的异常。通知后会话必须退出。 */
     std::function<void(uint32_t, const std::string &)> cleanupFailed;
@@ -162,10 +163,12 @@ public:
      * @param prompt 全局词表 Token ID，成功接收后由队列持有。
      * @param options 本次提交的固定生成参数。
      * @param priority 服务已验证的优先级，FCFS 只接受零。
+     * @param deadline 同主机单调时钟下的原始截止时间。连续组批适用，缺省不设请求时限。
      * @return 副本内首次入队序号，从 1 开始。入队前拒绝不消耗序号。
      */
     uint64_t Enqueue(uint32_t sequence, const std::string &uuid, std::vector<uint32_t> prompt, GenerationOptions options,
-                     RequestPriority priority = RequestPriority{});
+                     RequestPriority priority = RequestPriority{},
+                     AdmissionTicket::Clock::time_point deadline = AdmissionTicket::Clock::time_point::max());
     /** 取普通排序队首的通信序号。空队列返回 0，等待保护只在整轮规划中判定。 */
     uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.at(queue.First()).sequence; }
     /** 仅取消尚未准入的提交。返回 false 表示当前不在等待队列，不能据此判定运行中的请求已结束。 */
@@ -209,10 +212,10 @@ private:
         RequestLifecycle request;     ///< 入队时建立的 UUID、代次和进度，排队期间无设备分配。
         std::vector<uint32_t> prompt; ///< 尚未传给 Worker 的输入 Token。
         GenerationOptions options;    ///< 校验通过的固定采样参数，取消时随记录销毁。
-        AdmissionTicket ticket{};     ///< 保留初始优先级、首次顺序和已等待时间，进入运行集合后暂停计时。
+        AdmissionTicket ticket{};     ///< 保留原始优先级、首次顺序和时限。运行期间只暂停累计排队时长。
         GenerationResult result{};    ///< 已确认的输出历史。重算时作为输入，不产生重复输出。
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
-        std::string error{};          ///< 取消或输出交付异常的原因，归还成功后随结果交付。
+        std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
     };
     AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
     std::map<uint64_t, Waiting> waiting; ///< 按副本首次入队号查找唯一请求记录。
@@ -254,8 +257,14 @@ private:
                                       GenerationBudget &room);
     /** 只在运行集合整体缺页时，用已确认的归还恢复页容量并保留请求历史。 */
     void PreemptLatest(const GenerationEvents &events);
-    /** 在途时只交接服务消息和更新等待保护，事务结果由提交方核实。 */
+    /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
+    static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
+    /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt);
+    /** 仅在控制线程交接安全点处理到期请求，返回下一次必须复查的请求时限。 */
+    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events);
+    /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
+    void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */
     void Control(const ExecutorCommand &cmd, const GenerationEvents &events);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */

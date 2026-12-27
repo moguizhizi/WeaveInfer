@@ -331,7 +331,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
 uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
                                     std::vector<uint32_t> prompt, GenerationOptions options,
-                                    RequestPriority priority) {
+                                    RequestPriority priority, AdmissionTicket::Clock::time_point deadline) {
     if (!sequence || uuid.empty() || positions.count(sequence) ||
         std::any_of(running.begin(), running.end(), [sequence](const auto &e) { return e.second.sequence == sequence; }))
         throw std::invalid_argument("invalid generation submission");
@@ -342,6 +342,7 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
     const auto order = lastOrder + 1;
     auto entry = waiting.emplace(order, Waiting{sequence, std::move(request), std::move(prompt),
                                                 std::move(options), {std::move(priority), order}});
+    entry.first->second.ticket.deadline = deadline;
     try {
         positions.emplace(sequence, order);
         queue.Insert(entry.first->second.ticket, AdmissionTicket::Clock::now());
@@ -357,20 +358,34 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
 bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents *events) {
     auto position = positions.find(sequence);
     if (position == positions.end()) return false;
-    auto &item = waiting.at(position->second);
+    FinishWaiting(position->second, FinishReason::CANCELLED, events);
+    return true;
+}
+
+/**
+ * 在控制线程终止一项已归还或未分配资源的等待请求。
+ * @param order 副本内首次入队序号。
+ * @param reason 本次触发原因。到期时同时核对已到达的显式取消。
+ * @param events 连续批处理的结果交付入口。原先首次准入前取消的应答仍由消息交接层发送。
+ */
+void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events) {
+    auto &item = waiting.at(order);
     auto &request = item.request;
-    request.Finish(FinishReason::CANCELLED);
+    const bool cancelled = reason == FinishReason::TIMEOUT && events && events->cancelled &&
+                           events->cancelled(item.sequence);
+    request.FinishIfNeeded({reason, cancelled ? FinishReason::CANCELLED : FinishReason::NONE});
     if (request.Status() != RequestLifecycle::State::Finished)
         throw std::logic_error("waiting request still owns resources");
-    if (item.admission && events && events->done) {
+    if ((item.admission || reason == FinishReason::TIMEOUT) && events && events->done) {
         // 抢占退回等待队列后，已发出的 Token 仍属于本次响应，不能改报为从未准入。
-        item.result.finishReason = "cancelled";
-        events->done(sequence, item.result, GenerationCancelled().what());
+        item.result.admitted = item.admission != 0;
+        item.result.finishReason = ReasonText(request.Reason());
+        events->done(item.sequence, item.result, request.Reason() == FinishReason::TIMEOUT ?
+                     "request deadline exceeded" : GenerationCancelled().what());
     }
     queue.Remove(item.ticket, AdmissionTicket::Clock::now());
-    waiting.erase(position->second);
-    positions.erase(position);
-    return true;
+    positions.erase(item.sequence);
+    waiting.erase(order);
 }
 
 GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
@@ -378,6 +393,8 @@ GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
         const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect) {
     RequireIdle();
     if (!sequence || NextWaiting() != sequence) throw std::logic_error("unexpected generation head");
+    if (waiting.at(queue.First()).ticket.deadline != AdmissionTicket::Clock::time_point::max())
+        throw std::logic_error("request deadline requires round scheduling");
     positions.erase(sequence);
     auto head = waiting.extract(queue.First());
     queue.Remove(head.mapped().ticket, AdmissionTicket::Clock::now());

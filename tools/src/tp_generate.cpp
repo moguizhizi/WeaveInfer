@@ -324,6 +324,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
     ready["token_events"] = true;
     if (const auto limit = executor.ResidentLimit(); limit.pages) {
+        if (!legacy) ready["request_deadline"] = "monotonic_ns";
         ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
                                              {"page_tokens", static_cast<long long>(limit.pageTokens)}};
     }
@@ -369,11 +370,15 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             Json::object response{{"event", "result"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
-                {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", true}};
+                {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
             outputs.erase(id);
             if (!error.empty()) {
                 response["status"] = "FAIL";
                 response["cancelled"] = generated.finishReason == "cancelled";
+                if (generated.finishReason == "timeout") {
+                    response["finish_reason"] = generated.finishReason;
+                    response["deadline_ns"] = frame["deadline_ns"];
+                }
                 response["error"] = error;
                 response["cache_after_error"] = UnallocatedCache();
             } else {

@@ -2,6 +2,7 @@
 
 #include "distributed/process_generation.h"
 #include "tp_service_io.h"
+#include <charconv>
 #include <cmath>
 #include <map>
 #include <set>
@@ -12,6 +13,23 @@
 
 namespace weaveinfer::distributed::session {
 using json11::Json;
+
+/**
+ * 读取同一 Linux 主机上服务入口确定的 CLOCK_MONOTONIC 绝对纳秒时刻。
+ * @param message 生成消息外层。只允许规范正整数文本，防止 JSON double 丢失精度。
+ * @return 未传时返回最大时刻。非法字段须在请求入队之前拒绝。
+ */
+inline AdmissionTicket::Clock::time_point RequestDeadline(const Json &message) {
+    using Clock = AdmissionTicket::Clock;
+    if (!message.object_items().count("deadline_ns")) return Clock::time_point::max();
+    const auto &text = message["deadline_ns"].string_value();
+    int64_t ns = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, ns);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || ns <= 0 || ns == INT64_MAX || text.front() == '0')
+        throw std::invalid_argument("invalid request deadline");
+    return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns)));
+}
 
 /** 将 JSON 字段读取为 uint32；拒绝隐式类型转换和截断。 */
 inline uint32_t Integer(const Json &value) {
@@ -87,7 +105,10 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
         std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
         op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
     if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
-        if (!legacy) fields.insert("priority");
+        if (!legacy) {
+            fields.insert("priority");
+            fields.insert("deadline_ns");
+        }
         fields.insert("uuid");
         if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
             throw std::invalid_argument("missing internal UUID");
@@ -177,7 +198,10 @@ public:
             ParseGeneration(request, prompt, options);
             // 仅服务侧已校验的有符号十进制整数，不能经 JSON 浮点数中转或进入模型输入。
             RequestPriority priority(message.object_items().count("priority") ? message["priority"].string_value() : "0");
-            executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options), std::move(priority));
+            if (!events.done && message.object_items().count("deadline_ns"))
+                throw std::invalid_argument("request deadline unsupported");
+            executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options),
+                             std::move(priority), RequestDeadline(message));
         } catch (const KVCapacityExceeded &error) {
             Reject(message, error.what(), false, &error);
             return;

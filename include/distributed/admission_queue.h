@@ -49,6 +49,7 @@ struct AdmissionTicket {
     uint64_t order{};                  ///< 副本内首次登记序号，非零，跨资源代次固定。
     Clock::duration elapsed{};         ///< 离开等待队列时累计的排队时间。
     Clock::time_point since{};         ///< 在队列中有效，等于本次入队时刻减去之前累计的等待时间。
+    Clock::time_point deadline = Clock::time_point::max(); ///< 原请求绝对时限。最大值表示未指定，抢占和重新准入不延长。
 };
 
 /** 副本某次准入的资源快照。各维度独立保留，不修改物理占用或下一轮预算。 */
@@ -71,7 +72,7 @@ struct AdmissionRoom {
 };
 
 /**
- * C++ 控制线程独占的等待队列索引。按策略和累计等待时间分别索引同一请求，
+ * C++ 控制线程独占的等待队列索引。按策略、累计等待时间和可选时限分别索引同一请求，
  * 只保存排序键。请求正文、生命周期及物理资源均归生成会话管理。
  */
 class AdmissionQueue {
@@ -79,6 +80,7 @@ class AdmissionQueue {
     AdmissionPolicy policy; ///< 本副本启动配置，首轮和重算使用同一策略。
     std::set<std::pair<RequestPriority, uint64_t>> ranked; ///< 普通搜索，优先级相同以首次登记序号判定。
     std::set<std::pair<Clock::time_point, uint64_t>> ages; ///< 按有效入队时刻取等待最久者，同值按首次序号。
+    std::set<std::pair<Clock::time_point, uint64_t>> deadlines; ///< 仅索引有时限的等待请求，不受准入顺序和搜索范围限制。
     uint64_t protectedOrder{}; ///< 零表示空闲。保护对象准入或取消前不被其他候选替换。
 
 public:
@@ -87,6 +89,12 @@ public:
     }
 
     uint64_t First() const { return ranked.empty() ? 0 : ranked.begin()->second; }
+
+    /** 取最早的请求时限和原入队序号，空索引用最大时刻和零序号表示。 */
+    std::pair<Clock::time_point, uint64_t> Earliest() const {
+        if (deadlines.empty()) return {Clock::time_point::max(), 0};
+        return *deadlines.begin();
+    }
 
     /** 返回下一次需要复查保护资格的绝对时刻。已有保护对象或队列为空时取消这次定时等待。 */
     Clock::time_point ProtectionDeadline() const {
@@ -102,7 +110,7 @@ public:
             protectedOrder = ages.begin()->second;
     }
 
-    /** 登记初次排队或抢占退回。第二个索引分配失败时回滚第一个索引。 */
+    /** 登记初次排队或抢占退回。索引分配失败时回滚本次插入。 */
     void Insert(AdmissionTicket &ticket, Clock::time_point now) {
         if (!ticket.order || (!policy.priority && !ticket.priority.Zero()))
             throw std::invalid_argument("nonzero priority requires priority scheduling");
@@ -110,19 +118,30 @@ public:
         auto entry = ranked.emplace(ticket.priority, ticket.order);
         if (!entry.second) throw std::logic_error("duplicate admission ticket");
         try {
-            if (!ages.emplace(ticket.since, ticket.order).second) throw std::logic_error("duplicate waiting time key");
+            const auto age = ages.emplace(ticket.since, ticket.order);
+            if (!age.second) throw std::logic_error("duplicate waiting time key");
+            try {
+                if (ticket.deadline != Clock::time_point::max() &&
+                    !deadlines.emplace(ticket.deadline, ticket.order).second)
+                    throw std::logic_error("duplicate waiting deadline");
+            } catch (...) {
+                ages.erase(age.first);
+                throw;
+            }
         } catch (...) {
             ranked.erase(entry.first);
             throw;
         }
     }
 
-    /** 准入或撤销时同步移除两个索引，保护至此解除。 */
+    /** 准入或撤销时同步移除全部排队索引，保护至此解除。 */
     void Remove(AdmissionTicket &ticket, Clock::time_point now) {
         const auto rank = ranked.find({ticket.priority, ticket.order});
         const auto age = ages.find({ticket.since, ticket.order});
         if (now < ticket.since || rank == ranked.end() || age == ages.end())
             throw std::logic_error("missing or inconsistent admission ticket");
+        if (ticket.deadline != Clock::time_point::max() && !deadlines.erase({ticket.deadline, ticket.order}))
+            throw std::logic_error("missing waiting deadline");
         ranked.erase(rank);
         ages.erase(age);
         ticket.elapsed = now - ticket.since;

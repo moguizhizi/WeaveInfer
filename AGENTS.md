@@ -14,6 +14,10 @@
 - Missing/blocked: 如果 skill 文件缺失或无法读取，简短说明后继续采用最佳替代方案。
 - Context hygiene: 先读 `SKILL.md`，只在需要时再加载更多上下文。
 
+## 项目术语约定
+
+- 本项目中的“三大推理引擎”指 vLLM、SGLang 和 DeepInfer。
+
 ## 待办记录规范
 
 - 继续 PD 测试或在新会话接续时，先读取 [测试交接记录](project/PD_TEST_HANDOFF.md)，

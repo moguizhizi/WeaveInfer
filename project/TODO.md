@@ -605,6 +605,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O3c](#tp-04o3c) | 稠密单卡提前续算中的单行 EOS | 已接[常驻设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-stop) | 待编译及 GPU 验证 | 未验收 | 复核 A 首步停止后不再执行，B、C 同轮继续，逐请求核对全部输出 |
 | [TP-04O3d](#tp-04o3d) | 单行 EOS、同伴及设备槽的证据判定 | Python 合成记录 | 30/30 通过 | 验收成功 | 仅验证回执、进度、掩码、预算、槽位及校准记录的检查逻辑 |
 | [TP-04O3e](#tp-04o3e) | 首步 EOS 专项与定长生成比对兼容性 | Python 比对回归 | 18/18 通过 | 验收成功 | 检查首步停止专项和原定长比对的证据要求与三级接受规则 |
+| [TP-04O3f](#tp-04o3f) | [连续批处理取消应答](../docs/tp/IMPLEMENTATION_PLAN.md#cancel-receipt-tp1) | Python 客户端与模拟进程 | 28/28 通过 | 验收成功 | 仅验收取消归属、有效前缀、旧应答兼容与连接隔离 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，已接单卡执行指令，存量链路待迁移 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -2964,6 +2965,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o3e"></a>
 
 **TP-04O3e｜首步 EOS 专项与定长生成比对兼容性**　2026-12-27 [Python 回归](../test/distributed/test_generation_alignment.py)后台 `20261227T170051Z_alignment_9b38ae01` 退出码 0。原有 14 项和新增 4 项均通过，首步停止必须显式选择，拒绝没有余量、未命中 EOS 或多出采样的报告。
+
+<a id="tp-04o3f"></a>
+
+**TP-04O3f｜连续批处理取消应答**　2026-12-27 [协议检查](../test/distributed/run_generation_cancel.py)后台 `20261227T171213Z_generation_cancel_c4937c1d` 退出码 0。首次检查发现成功与取消同时置位时先读取了缺失的 Token 列表，已修复并新增缺失成功输出的独立用例。6 项正常或兼容时序与 22 项异常均按预期处理。排队和在途的 C++ 回执、真实设备结果另验。
 
 <a id="tp-04p"></a>
 

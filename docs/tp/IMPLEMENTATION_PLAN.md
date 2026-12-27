@@ -1153,3 +1153,17 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [Python 生成比对](../../test/distributed/generation_alignment.py) | 仅在首步停止专项中要求单个明确的 EOS、输出长度为一、停止原因为 EOS、无额外采样行。沿用完整词表证据和逐请求三级接受规则。其他对照继续要求固定长度和禁用 EOS |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--ahead-stop-only`。合成模式只验证判定逻辑。设备模式沿用已有常驻程序与 CUDA C++ 前向、采样及资源回收，保留原始证据。设备验收见 [TP-04O3c](../../project/TODO.md#tp-04o3c)，记录检查与生成比对分别见 [TP-04O3d](../../project/TODO.md#tp-04o3d)、[TP-04O3e](../../project/TODO.md#tp-04o3e)。迟到结果、在途取消及多卡通信另行验收。
+
+<a id="cancel-receipt-tp1"></a>
+
+### 6.17 连续批处理的取消回执
+
+请求取消与收到生成结果可能相邻。若请求已正常结束，后来发出的取消不改变结果。若协调器已裁决取消，只保留此前确认的输出。等待和计算中的请求均在确认没有资源占用后返回可复用应答。
+
+| 模块与技术 | 处理范围 |
+| --- | --- |
+| [C++ 消息交接](../../tools/src/tp_generation_queue.h)与[结果组装](../../tools/src/tp_generate.cpp) | 连续批处理的取消回执带上原请求、准入标志、取消原因和已交付的生成步骤。未准入时步骤为空。清理失败仍走独立故障应答 |
+| [Python 会话适配](../../tools/weaveinfer/qwen3_process_session.py) | 用本次提交的实际取消记录复核回执。兼容旧版缺少结束原因的应答，未准入的旧版回执可缺原请求。检查取消和到期的有效前缀、流式结果以及空闲缓存字段类型。身份、输出或资源证据矛盾时隔离连接 |
+| [Python 协议检查](../../test/distributed/run_generation_cancel.py)与[模拟端](../../test/distributed/qwen35_entry_fixture.py) | [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--cancel-receipt-only --fixtures-only`。以真实取消帧安排回包，检查结果先确定、回调异常、旧版应答、错误隔离和后续请求复用 |
+
+[TP-04O3f](../../project/TODO.md#tp-04o3f)只覆盖 Python 协议。原生执行和多卡回收仍分别按 [TP-04O3a](../../project/TODO.md#tp-04o3a) 和 [TP-04O3b](../../project/TODO.md#tp-04o3b) 验收。

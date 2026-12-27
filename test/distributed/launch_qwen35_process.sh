@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --device-sampling-only ]]; then
+    shift
+    name=device_sampling
+    runner=run_device_sampling.py
 elif [[ ${1:-} == --sampling-protocol-only ]]; then
     shift
     name=sampling_protocol

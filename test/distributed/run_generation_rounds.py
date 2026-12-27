@@ -112,12 +112,13 @@ def fixture(directory, name, row):
     require(valid, "accepted invalid admission limits")
 
 
-def collect_device(args, directory, row):
+def collect_device(args, directory, row, *, sampling=None):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
      * @param directory 本用例独占的证据目录。
      * @param row 写入各阶段输入、输出、提交身份和设备能力。
+     * @param sampling 可选的逐请求采样参数。仅采样专项指定，独立生成与混排使用同一组输入。
      * @return 本次模型的有效词表和本地分词器。
      */"""
     from threading import Barrier
@@ -135,6 +136,9 @@ def collect_device(args, directory, row):
         lengths = [35, 5, 7]
     requests = [dict(token_ids=[3 + i + j % 23 for j in range(n)], max_new_tokens=6, temperature=0,
                      top_k=0, top_p=1, eos_token_ids=[]) for i, n in enumerate(lengths)]
+    if sampling is not None:
+        for request, params in zip(requests, sampling, strict=True):
+            request.update(params)
     if stop_first:
         for peer in requests[1:]:
             peer["max_new_tokens"] = 12

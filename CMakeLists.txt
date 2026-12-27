@@ -796,6 +796,8 @@ if (BUILD_PROCESS_TP)
     endif()
 
     target_compile_features(weaveinfer_process_tp PUBLIC cxx_std_17)
+    add_executable(weaveinfer_executor_check EXCLUDE_FROM_ALL test/distributed/executor_contract.cpp)
+    target_include_directories(weaveinfer_executor_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_executable(weaveinfer_tp_check tools/src/tp_check.cpp third_party/json11/json11.cpp)
     target_link_libraries(weaveinfer_tp_check PRIVATE weaveinfer_process_tp)
 
@@ -806,6 +808,7 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_compile_features(weaveinfer_tp_weights PUBLIC cxx_std_17)
+    target_link_libraries(weaveinfer_executor_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
     add_executable(weaveinfer_tp_shard_check tools/src/tp_shard_check.cpp)
     target_link_libraries(weaveinfer_tp_shard_check PRIVATE weaveinfer_tp_weights)
     if(USE_CUDA)
@@ -835,6 +838,10 @@ if (BUILD_PROCESS_TP)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)
         target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
+        # 单独生成线程路径对照证据，不加入进程推理发行包。
+        add_executable(weaveinfer_qwen35_reference EXCLUDE_FROM_ALL test/distributed/hicache_qwen35.cpp)
+        target_include_directories(weaveinfer_qwen35_reference PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_reference PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_sm70_expert_gemm_check tools/src/sm70_expert_gemm_check.cu
             src/distributed/sm70_expert_gemm.cu third_party/json11/json11.cpp)
         target_include_directories(weaveinfer_sm70_expert_gemm_check PRIVATE

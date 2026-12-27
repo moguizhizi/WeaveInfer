@@ -22,9 +22,17 @@ public:
         uint64_t generated{}; ///< 已接受的采样步数，包含停止 Token，不随前向或资源归还增加。
     };
 
-    /** 按参与卡数建立空记录，UUID 属于整个请求，代次属于一次分配。 */
-    RequestLifecycle(RequestId id, size_t ranks) : key{id, 1}, resources(ranks) {
+    /**
+     * 按原始输入长度建立普通自回归请求的进度边界，不持有 Token 数据。
+     * @param id 请求的内部 UUID。
+     * @param ranks 参与同一副本计算的 Worker 数。
+     * @param inputTokens 原始提示词的 Token 数，必须能用协议位置字段表示。
+     */
+    RequestLifecycle(RequestId id, size_t ranks, size_t inputTokens)
+        : promptLength(inputTokens), key{id, 1}, resources(ranks) {
         if (!ranks || id == RequestId{}) throw std::invalid_argument("missing participant or UUID");
+        if (!inputTokens || inputTokens > std::numeric_limits<uint32_t>::max())
+            throw std::invalid_argument("invalid prompt length");
     }
 
     RequestKey Key() const { return key; }
@@ -73,11 +81,13 @@ public:
         CompleteIfReleased();
     }
 
-    /** 继续当前阶段或进入 Decode。暂缓的请求不调用本方法，保留原阶段。 */
+    /** 只有本卡资源和上一步输入已就绪，才能进入实际执行阶段。提前准备计划不调用本方法。 */
     void Execute(size_t rank, Phase next) {
         Require(State::Running);
-        if (ResourceAt(rank) != Resource::InUse || (next != Phase::Prefill && next != Phase::Decode) ||
-            (phase == Phase::Decode && next == Phase::Prefill))
+        const bool prefill = next == Phase::Prefill && !progress.generated;
+        const bool decode = next == Phase::Decode && progress.generated &&
+                            progress.computed == promptLength + progress.generated - 1;
+        if (ResourceAt(rank) != Resource::InUse || (!prefill && !decode))
             throw std::logic_error("execution not ready");
         phase = next;
     }
@@ -90,7 +100,8 @@ public:
     void Restored(const RequestKey &ack, uint32_t prefix) {
         Require(State::Running);
         CheckKey(ack);
-        if (progress.planned || !prefix) throw std::logic_error("invalid initial prefix");
+        if (progress.planned || !prefix || prefix >= promptLength)
+            throw std::logic_error("invalid initial prefix");
         progress.planned = progress.computed = prefix;
     }
 
@@ -98,20 +109,30 @@ public:
      * 登记本次提交的输入范围，最多保存当前段和提前提交的一段。
      * 仅保留位置、阶段及采样步号，不持有指令或设备资源。合并启动帧允许先登记后确认分配。
      * @param cmd 普通 Prefill 分块或单步 Decode，必须紧接上次提交。
+     * @param opening 仅兼容协议的首次整段 Prefill 同时建立上下文，此时还没有分配回执。
      */
-    void Submitted(const ExecutorCommand &cmd) {
+    void Submitted(const ExecutorCommand &cmd, bool opening = false) {
         Require(State::Running);
         CheckKey(cmd.key);
         if (cmd.op != ExecutorOp::ExecuteBatch || ahead || cmd.start != progress.planned || !cmd.count ||
             cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
             throw std::logic_error("invalid generation range");
 
-        const auto previous = current ? current->step : progress.generated;
-        if ((!previous && (cmd.phase != Phase::Prefill || cmd.step > 1)) ||
-            (previous && (cmd.phase != Phase::Decode || cmd.count != 1 || cmd.step != previous + 1)))
+        const uint32_t end = cmd.start + cmd.count;
+        const bool prefill = cmd.start < promptLength;
+        // 中间分块不采样。最后一段预测首个输出，此后每个输入位置只产生一个新输出。
+        const auto step = end < promptLength ? 0 : end - promptLength + 1;
+        if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+            (prefill ? end > promptLength : cmd.count != 1))
             throw std::logic_error("invalid generation step");
+        if (opening) {
+            if (phase || cmd.start || end != promptLength || cmd.prompt.size() != promptLength)
+                throw std::logic_error("invalid opening prefill");
+        } else if (!current && phase != cmd.phase) {
+            throw std::logic_error("inactive generation phase");
+        }
 
-        const Range range{cmd.start, cmd.start + cmd.count, cmd.step, cmd.phase};
+        const Range range{cmd.start, end, cmd.step, cmd.phase};
         if (current) ahead = range;
         else current = range;
         progress.planned = range.end;
@@ -129,7 +150,7 @@ public:
             throw std::logic_error("invalid completed range");
         if (state != State::Running || end <= progress.computed) return false;
         if (!current || current->start != cmd.start || current->end != end ||
-            current->step != cmd.step || current->phase != cmd.phase)
+            current->step != cmd.step || current->phase != cmd.phase || (phase && phase != cmd.phase))
             throw std::logic_error("unmatched forward completion");
 
         progress.computed = end;
@@ -147,7 +168,7 @@ public:
         CheckKey(ack);
         if (!step) throw std::logic_error("no sample for intermediate prefill");
         if (state != State::Running || step <= progress.generated) return false;
-        if (!current || current->end != progress.computed || current->step != step)
+        if (!current || current->end != progress.computed || current->step != step || phase != current->phase)
             throw std::logic_error("unmatched generation sample");
 
         progress.generated = step;
@@ -258,6 +279,7 @@ private:
         uint64_t step;  ///< 中间分块为零，其他段须再接受对应采样结果。
         Phase phase;    ///< 提交时的阶段，提前提交 Decode 不改变当前执行阶段。
     };
+    const size_t promptLength;           ///< 原始提示词长度，不随前缀命中、切块或后续生成改变。
     Progress progress;                   ///< 独立于本卡资源状态，按请求计一次。
     std::optional<Range> current;         ///< 等待汇总前向结果或有效采样的当前段。
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。

@@ -147,12 +147,13 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
 
 bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input) {
     const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
+    const bool opening = batch && backend.fusedPrefill && !cmd.start;
     if (batch) {
-        last->Submitted(cmd);
+        last->Submitted(cmd, opening);
         TraceCounts("submit", *last, cmd);
     }
     // 分离初始化与旧协议合并首批都可能建立上下文。只有返回明确应答才能解除待确认标记。
-    if (cmd.op == ExecutorOp::BeginRequest || (batch && backend.fusedPrefill && !cmd.start)) {
+    if (cmd.op == ExecutorOp::BeginRequest || opening) {
         for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationSubmitted(cmd.key, rank);
     }
 
@@ -246,7 +247,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
     std::exception_ptr error;
-    auto &request = last.emplace(RequestUuid(uuid), backend.ranks);
+    auto &request = last.emplace(RequestUuid(uuid), backend.ranks, prompt.size());
     request.Enqueue();
     const auto key = request.Key();
     auto allocate = [&] {

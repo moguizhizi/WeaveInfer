@@ -3,7 +3,7 @@
 
 import sys
 
-from qwen35_batch import MIXED, OWNERS, RETIRED, SOLO, audit
+from qwen35_batch import MIXED, OWNERS, RETIRED, SAMPLE, SOLO, audit
 from run_qwen35_batch import LAYOUT, fixture, run_suite
 
 HOST = ("slot_order", "slot_resume", "slot_reentry", "slot_alias", "slot_overflow", "slot_storage",
@@ -12,7 +12,10 @@ FIXTURES = {"valid": "", "alternate": "", "missing": "missing mapping", "extra":
             "wrong_step": "missing mapping", "wrong_generation": "missing mapping", "alias": "occupied slot",
             "out_of_range": "invalid slot", "prefill_read": "unexpected source", "cross_read": "unexpected source",
             "moved": "changed slot", "stale_read": "unexpected source", "truncated": "invalid mapping",
-            "wrong_input": "wrong forward input"}
+            "wrong_input": "wrong forward input", "cpu_missing": "missing CPU reference",
+            "cpu_extra": "unexpected CPU reference", "cpu_wrong_id": "CPU reference mismatch",
+            "cpu_wrong_owner": "wrong CPU reference identity", "cpu_short": "missing CPU reference",
+            "cpu_wrong_generation": "missing CPU reference", "cpu_wrong_step": "missing CPU reference"}
 
 
 def check_device(directory, layout, vocab, decode, row):
@@ -24,13 +27,13 @@ def check_device(directory, layout, vocab, decode, row):
      * @param decode 按本次模型的词表解码输出。
      * @param row 保存逐步映射、采样分数、生成结果和缓存比对。
      */"""
-    expected, live = set(), {}
+    expected, references, live = set(), set(), {}
     records = row["device_slots"] = []
     for turn, batch in enumerate(MIXED + SOLO):
         if turn in RETIRED:
             del live[RETIRED[turn]]
         for ctx, start, count in batch:
-            _, generation, length = OWNERS[ctx]
+            tag, generation, length = OWNERS[ctx]
             if start + count < length:
                 continue
             step = start + count - length + 1
@@ -52,8 +55,23 @@ def check_device(directory, layout, vocab, decode, row):
             if ctx not in live and slot in live.values():
                 raise ValueError(f"occupied slot {path.name}")
             live[ctx] = slot
+
+            cpu = directory / f"reference_{ctx}_{generation}_{step}.bin"
+            references.add(cpu.name)
+            if not cpu.is_file() or cpu.stat().st_size != SAMPLE.size:
+                raise ValueError(f"missing CPU reference or wrong size {cpu.name}")
+            owner, ref = SAMPLE.unpack(cpu.read_bytes())
+            if owner != bytes([tag]) + bytes(15):
+                raise ValueError(f"wrong CPU reference identity {cpu.name}")
+            with (directory / f"sample_{ctx}_{generation}_{step}.bin").open("rb") as stream:
+                gpu_owner, token = SAMPLE.unpack(stream.read(SAMPLE.size))
+            records[-1].update(cpu_reference=ref, gpu_token=token)
+            if gpu_owner != owner or ref != token:
+                raise ValueError(f"CPU reference mismatch {cpu.name}")
     if {path.name for path in directory.glob("mapping_*")} != expected:
         raise ValueError("unexpected mapping")
+    if {path.name for path in directory.glob("reference_*")} != references:
+        raise ValueError("unexpected CPU reference")
     audit(directory, layout, vocab, decode, row)
 
 
@@ -65,6 +83,28 @@ def check_fixture(directory, name, row):
      * @param row 记录实际拒绝原因或完整对照结果。
      */"""
     fixture(directory, "input" if name == "wrong_input" else "complete")
+    for path in directory.glob("sample_*.bin"):
+        with path.open("rb") as stream:
+            header = stream.read(SAMPLE.size)
+        dest = path.with_name(path.name.replace("sample_", "reference_"))
+        if path.name == "sample_3_2_1.bin":
+            owner, token = SAMPLE.unpack(header)
+            if name == "cpu_missing":
+                continue
+            if name == "cpu_extra":
+                (directory / "reference_9_1_1.bin").write_bytes(header)
+            elif name == "cpu_wrong_id":
+                header = SAMPLE.pack(owner, token + 1)
+            elif name == "cpu_wrong_owner":
+                header = SAMPLE.pack(bytes(16), token)
+            elif name == "cpu_short":
+                header = header[:-1]
+            elif name == "cpu_wrong_generation":
+                dest = directory / "reference_3_1_1.bin"
+            elif name == "cpu_wrong_step":
+                dest = directory / "reference_3_2_3.bin"
+        dest.write_bytes(header)
+
     for ctx, steps in enumerate((3, 3, 2, 3, 3, 2), 1):
         slot = int(ctx == 2) ^ int(name == "alternate")
         for step in range(1, steps + 1):

@@ -1,4 +1,4 @@
-#include "distributed/qwen3_generation.h"
+#include "distributed/process_sampling.h"
 #include "json11.hpp"
 #include <cmath>
 #include <exception>
@@ -19,11 +19,11 @@ int main() {
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
-                     Qwen3GenerationOptions options, double draw, int expected) {
+                     GenerationOptions options, double draw, int expected) {
         Json::object row{{"case", name}, {"expected", expected}, {"backend", "coordinator_cpu_sampler"}};
         bool correct = false;
         try {
-            auto token = SampleQwen3(logits, options, draw);
+            auto token = SampleCpuReference(logits, options, draw);
             row["actual"] = double(token);
             correct = expected >= 0 && token == uint32_t(expected);
         } catch (const std::exception &error) {
@@ -38,7 +38,7 @@ int main() {
         cases.push_back(std::move(row));
         passed = passed && correct;
     };
-    Qwen3GenerationOptions options;
+    GenerationOptions options;
     check("greedy_tie", {1, 3, 3, -2}, options, 0.9, 1);
     check("greedy_negative", {-5, -2, -4}, options, 0, 1);
     options.temperature = 1;
@@ -62,7 +62,7 @@ int main() {
     check("top_k_larger_than_vocab", {0, 0}, options, 0.75, 1);
     options.temperature = 1e-300;
     check("tiny_temperature", {-3.4e38f, 3.4e38f}, options, 0.99, 1);
-    options = Qwen3GenerationOptions{};
+    options = GenerationOptions{};
     check("empty", {}, options, 0, -1);
     check("nan_logits", {std::numeric_limits<float>::quiet_NaN()}, options, 0, -1);
     check("inf_logits", {std::numeric_limits<float>::infinity()}, options, 0, -1);

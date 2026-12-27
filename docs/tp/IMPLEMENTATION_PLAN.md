@@ -665,3 +665,20 @@ C++ [公共 Worker](../../src/distributed/executor_batch.h) 在本卡按请求 U
 [Python 检查入口](../../test/distributed/run_qwen35_index.py)分开执行模拟证据检查、[C++ 主机协议用例和 TP1 设备用例](../../test/distributed/qwen35_index_check.cpp)。设备用例让 A 和 B 同时持有资源，抢占 A 后继续解码 B。A 重新分配、重算到 128 个位置后重发旧释放计划，核对本卡共占 3 页。再处理 2 个位置后共占 4 页。逐行核对实际贪心输出和采样步，收尾后占用归零。
 
 此处由检查器在明确的安全边界触发正式进程组调用。服务调度器自动选择抢占对象、按原序号重新入队、多卡恢复及客户端输出连续性另行接入。
+
+<a id="worker-memory-stats"></a>
+
+### 5.8 单卡显存统计
+
+[公共显存管理器](QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager)提供按需诊断。协调器通过已有的 C++ [QueryState 指令](../../src/distributed/executor_protocol.h)向单卡 Worker 请求统计，空请求键加 MEM1 标记。普通资源查询和按请求查询沿用原帧。常规生成、准入和收尾不增加查询。
+
+| 数据来源 | 采集方式与使用范围 |
+| --- | --- |
+| 设备总量与空闲量 | C++ [本卡显存管理器](../../src/distributed/worker_memory.h)通过 CUDA Runtime 读取同一次驱动快照。其他进程也会影响读数 |
+| 托管已用与余额 | 从该管理器的分配记录和当前额度取得。余额属于既有额度，不能和设备空闲量相加 |
+| KV 池、卷积历史和递归矩阵 | C++ [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)独立核对设备存储归属及分配字节数。全注意力层的 K、V 各按底层页池计一次。线性层按完成首次前向的上下文统计实际持有的两类存储 |
+| 逻辑页与活动槽位 | C++ [GPU Worker](../../src/distributed/executor_worker.cpp)保留原逻辑占用字段，显存查询另返回七项无符号 64 位字节数。身份、范围及容量不一致时拒绝该快照 |
+
+例如 A 归还 2 个逻辑页后，B 可以继续使用自己的页。KV 页池仍保留底层分配，统计容量不变。当前线性状态随请求上下文销毁，底层分配器还可能保留空闲块。统计只说明当前资源持有量，不能用这些字段推算驱动已释放多少显存，也不包含全部权重和工作区。
+
+[Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)分别核对协议和实际设备读数。设备模式从双槽分配、首次前向、同卡两请求、抢占、重入、跨页和收尾七个位置取样。按模型配置独立计算每个逻辑页跨层的存储量及每份 FP16 线性状态的字节数。池卸载、将来线性状态池的空闲槽位和整卡启动预算另行验收。

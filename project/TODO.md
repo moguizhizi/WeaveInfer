@@ -672,7 +672,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AC](#tp-04ac) | [GPU Worker 独立执行与最小必要同步](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync) | 已确认全项目进程推理架构的七条顶层原则，待落实 | 待验证 | 未验收 | 逐项核对跨卡等待的对象、原因和解除条件，确认仅限制有依赖的操作，独立任务可以继续 |
 | [TP-04AD](#tp-04ad) | [C++ 公共显存管理器的本卡实例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已确认设计，已接 TP1 本卡实例，先托管采样缓冲区 | 待验证 | 未验收 | 核对每个 GPU Worker 独立持有本卡实例，分配无需额外的跨卡同步 |
 | [TP-04AD1](#tp-04ad1) | [本卡显存申请与释放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-memory-manager) | 已确认设计，已接采样存储的申请和释放 | 待验证 | 未验收 | 核对公共接口和原有直接分配路径可并存，保留各专用池与原有资源所有权 |
-| [TP-04AD2](#tp-04ad2) | [本卡显存用量统计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已确认设计，已统计托管分配，专用池统计待补 | 待验证 | 未验收 | 分别核对池内槽位复用和底层显存释放，防止用量重复计算或提前扣减 |
+| [TP-04AD2](#tp-04ad2) | [本卡显存用量统计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管用量、KV 池及活动线性状态](../docs/tp/IMPLEMENTATION_PLAN.md#worker-memory-stats)，常驻线性状态池及卸载核对待补 | 待验证 | 未验收 | 分别核对池内槽位复用和底层显存释放，防止用量重复计算或提前扣减 |
+| [TP-04AD2a](#tp-04ad2a) | 本卡显存统计记录判定 | Python 合成数据与布局核对 | 18/18 通过 | 验收成功 | 仅验证统计记录检查，含重复计费、过早扣减和容量错误 |
+| [TP-04AD2b](#tp-04ad2b) | 本卡显存查询协议 | 已接 C++ 可选扩展与 11 项主机用例 | 待编译及验证 | 未验收 | 核对查询范围、原帧兼容、字段顺序、长度及容量边界 |
+| [TP-04AD2c](#tp-04ad2c) | Qwen3.5 稠密单卡实际显存统计 | 已接 C++ 读数、双请求用例与 Python 核对 | 待编译及 GPU 验证 | 未验收 | 分别核对设备、托管额度、各层 KV 池和活动线性状态的变化 |
 | [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已确认设计，已接采样存储额度检查，全面预算待补 | 待验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
 | [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已确认默认启用，待实现 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
@@ -3174,6 +3177,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ad2"></a>
 
 **TP-04AD2｜本卡显存用量统计**　以递归状态池为例，分别核对池申请显存、请求取得槽位、归还槽位、后续请求复用槽位和池释放显存时的统计。池内槽位归还或复用时，底层存储仍由池持有。
+
+<a id="tp-04ad2a"></a>
+
+**TP-04AD2a｜本卡显存统计记录判定**　2026-12-27 本地后台执行 [Python 合成检查](../test/distributed/run_qwen35_memory.py)，证据目录 `20261227T121010Z_qwen35_memory_eb8cb6e9`。覆盖七次取样、延迟建池、缺失和负值、设备和预算边界、重复计费、过早扣减、活动状态布局及模型配置不符。仅以合成数据核对检查器。
+
+<a id="tp-04ad2b"></a>
+
+**TP-04AD2b｜本卡显存查询协议**　按[显存查询范围](../docs/tp/IMPLEMENTATION_PLAN.md#worker-memory-stats)核对 C++ 旧帧及扩展帧。按请求查询及一般计算禁止携带本卡统计。额外字段、缺失标记、截断、整数溢出、非法设备读数及托管额度均须拒绝。
+
+<a id="tp-04ad2c"></a>
+
+**TP-04AD2c｜Qwen3.5 稠密单卡实际显存统计**　通过[双请求进程组](../test/distributed/qwen35_index_check.cpp)采集本卡七次快照，按配置核对 K、V 底层容量及卷积和递归存储，核对抢占前后和重新分配后的逻辑页、槽位、采样及托管预算。末次请求归还后页池仍可保留，显存统计不替代实际卸载验证。
 
 <a id="tp-04ad3"></a>
 

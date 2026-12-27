@@ -21,7 +21,9 @@ FILES = [(1, name) for name in ("missing_file", "truncated_file", "offset", "dty
 INPUTS = FILES + [(1, "valid"), (2, "valid"), (4, "valid")]
 HOST = INPUTS + [(2, name) for name in ("duplicate", "column", "extra", "missing", "local_conv", "swap_gate", "precision")] + [
     (4, "rollback_failure"), (4, "duplicate"), (1, "writer_failure"), (1, "truncated"),
-    (1, "trailing"), (1, "vocab"), (1, "capacity_exact"), (1, "capacity_short")]
+    (1, "trailing"), (1, "vocab"), (1, "capacity_exact"), (1, "capacity_short"),
+    (4, "kv_per_rank"), (4, "kv_equal"), (4, "kv_above"), (2, "kv_missing"),
+    (2, "kv_peer_short"), (4, "kv_slots"), (4, "kv_conflict"), (2, "kv_bad_frame")]
 
 
 def fixture(directory, world, mode):
@@ -128,6 +130,8 @@ def main():
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要全新的结果目录")
+    if len(INPUTS) + len(HOST) + len(FILES) > 50:
+        parser.error("单脚本累计用例超过 50")
     cases = INPUTS if args.fixtures_only else (FILES if gpu else HOST)
     backend = "fixtures" if args.fixtures_only else ("worker-rejection" if gpu else "host-validation")
     meta = dict(report_title="Qwen3.5 权重校验 " + backend, expected_case_count=len(cases),

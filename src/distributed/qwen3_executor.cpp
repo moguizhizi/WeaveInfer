@@ -97,6 +97,7 @@ public:
             return Completion<BeginInfo>(ExecutorError{code, Scope::Request, why, p.key});
         };
         if (!io.weights || isolated) return reject(Code::NOT_READY, "model unavailable");
+        if (p.accepted) return reject(Code::UNSUPPORTED, "Qwen3 compatibility path cannot replay generated history");
         if (current) return reject(current->begin.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
                                    "Qwen3 request already active");
         if (released && p.key.uuid == released->key.uuid && p.key.generation <= released->key.generation)

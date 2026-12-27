@@ -102,9 +102,13 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
         case ExecutorOp::BeginRequest:
             PutKey(out, cmd.key);
             Put32(out, cmd.capacity);
-            if (cmd.prompt.empty() || cmd.prompt.size() > 2048) throw std::invalid_argument("invalid prompt");
+            if (cmd.prompt.empty() || cmd.prompt.size() > cmd.capacity || cmd.capacity > 2048 ||
+                cmd.step >= cmd.prompt.size() || (cmd.step && cmd.key.generation <= 1))
+                throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
             for (auto token : cmd.prompt) Put32(out, token);
+            // 仅重算已生成的输出时追加步数。首轮及未产生输出的重入保留原帧。
+            if (cmd.step) Put64(out, cmd.step);
             break;
         case ExecutorOp::ExecuteBatch:
             Put32(out, 1);
@@ -142,6 +146,11 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             auto n = in.U32();
             if (!n || n > cmd.capacity || cmd.capacity > 2048) throw std::runtime_error("invalid prompt length");
             while (n--) cmd.prompt.push_back(in.U32());
+            if (!in.Empty()) {
+                cmd.step = in.U64();
+                if (cmd.key.generation <= 1 || !cmd.step || cmd.step >= cmd.prompt.size())
+                    throw std::runtime_error("invalid replay output count");
+            }
             break;
         }
         case ExecutorOp::ExecuteBatch: {

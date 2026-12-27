@@ -134,7 +134,7 @@ class DenseExecutor final : public IModelExecutor {
         std::map<const Data *, size_t> traceSlots;
         ResponseContext cache;     ///< 每层分别持有 KV 或卷积历史及递归状态。
         qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
-        uint64_t nextStep{1};      ///< 下一次需要输出分数的生成步。
+        uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
@@ -386,6 +386,7 @@ public:
         if (p.restore || p.positionBegin || p.cancelled) return reject(Code::UNSUPPORTED, "restore not enabled");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
             p.input->size() > p.capacityTokens || p.capacityTokens > 2048 ||
+            p.accepted >= p.input->size() || (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t t) { return t >= plan.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid request shape or token");
         RetireReceipts();
@@ -395,6 +396,7 @@ public:
         if (serial == UINT64_MAX) return reject(Code::RESOURCE_EXHAUSTED, "context serial exhausted");
 
         auto next = std::make_unique<Request>();
+        next->nextStep = p.accepted + 1;
         next->params = std::move(p);
         next->handle = ++serial;
         next->cache.Init(model->block_cnt, DataType::FLOAT16, DataType::FLOAT16);

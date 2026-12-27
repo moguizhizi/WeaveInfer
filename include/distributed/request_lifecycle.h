@@ -46,6 +46,13 @@ public:
     uint32_t PrefillEnd() const { return static_cast<uint32_t>(prefillEnd); }
     /** 已提交范围尚未确认完毕时，即使前向已完成，也不能把等待采样当作安全暂停点。 */
     bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
+    /** 仅全新分配可以提交整份输入。单卡分配已发出后不再允许重复构造组级初始化。 */
+    bool CanInitialize() const {
+        return state == State::Running && !progress.planned && !phase &&
+               std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                   return entry.status == Resource::Unallocated && !entry.pending;
+               });
+    }
 
     /** 请求校验通过后登记排队。 */
     void Enqueue() {

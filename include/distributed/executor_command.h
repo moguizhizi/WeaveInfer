@@ -19,12 +19,12 @@ struct ExecutorCommand {
     RequestKey key{};                   ///< 初始化、执行、结束时指定，查询时可选。
     std::string modelDir;               ///< 仅加载时提供本机目录。
     std::string modelType;              ///< 精确注册键。
-    std::vector<uint32_t> prompt;       ///< 初始化传输一次，兼容协议合并到首批计划。
+    std::vector<uint32_t> prompt;       ///< 初始化传输一次，重算时为原提示词及已接受输出，兼容协议合并到首批计划。
     uint32_t capacity{};                ///< 请求逻辑位置上限。
     uint32_t start{};                   ///< 本次执行的请求内起点。
     uint32_t count{};                   ///< 单项批次执行长度。
     Phase phase{Phase::Prefill};        ///< 本次计算阶段。
-    uint64_t step{};                    ///< 零表示中间分块不采样。
+    uint64_t step{};                    ///< 初始化时为已接受的输出步数。计算时为本段采样步号，零表示不采样。
     bool trace{};                       ///< 只有显式诊断才回传 FP32 分数。
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。

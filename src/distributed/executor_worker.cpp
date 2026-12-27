@@ -103,7 +103,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (active.count(cmd.key.uuid) || active.size() >= model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
-            auto begin = executor->BeginRequest({cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt});
+            BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
+            params.accepted = cmd.step;
+            auto begin = executor->BeginRequest(std::move(params));
             auto info = Completed(begin);
             if (!(info.key == cmd.key) || !info.context || info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");

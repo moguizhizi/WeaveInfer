@@ -139,11 +139,12 @@ struct RestorePlan {
 /** 初始化时移交输入的只读引用，不触发前向。 */
 struct BeginParams {
     RequestKey key;                    ///< 本次分配身份。
-    TokenBufferRef input;              ///< 保留至最后一次计算使用完毕。
+    TokenBufferRef input;              ///< 保留至最后一次计算使用完毕。重算时按顺序拼接原提示词和已接受的输出。
     uint32_t positionBegin{};          ///< 绝对位置起点。
     uint32_t capacityTokens{};         ///< 请求逻辑位置上限。
     std::optional<RestorePlan> restore; ///< 未指定时从头计算。
     std::function<bool()> cancelled{}; ///< 仅在本次同步回载中检查取消，不得保存或跨进程传递。
+    uint64_t accepted{};               ///< 输入末尾已确认的输出数。重算时据此续接采样步号，不计作已恢复的缓存。
 };
 /** 仅报告已经确认的本卡恢复进度。 */
 struct BeginInfo {

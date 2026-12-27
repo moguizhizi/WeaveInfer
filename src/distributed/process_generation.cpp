@@ -128,6 +128,23 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     Run(load);
 }
 
+ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity) {
+    if (!request.CanInitialize()) throw std::logic_error("request is not awaiting a new allocation");
+    const auto end = request.PrefillEnd();
+    if (prompt.empty() || prompt.size() > end || accepted.size() != end - prompt.size() ||
+        accepted.size() != request.Counts().generated || end > capacity)
+        throw std::invalid_argument("inconsistent generation history");
+
+    ExecutorCommand begin{ExecutorOp::BeginRequest, request.Key()};
+    begin.capacity = capacity;
+    begin.step = accepted.size();
+    begin.prompt.reserve(end);
+    begin.prompt.insert(begin.prompt.end(), prompt.begin(), prompt.end());
+    begin.prompt.insert(begin.prompt.end(), accepted.begin(), accepted.end());
+    return begin;
+}
+
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace) {
     if (!chunkSize || request.Status() != RequestLifecycle::State::Running || request.HasPendingStep())
         throw std::logic_error("no confirmed generation boundary");
@@ -271,10 +288,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
         request.Admit();
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
-            ExecutorCommand begin{ExecutorOp::BeginRequest, key};
-            begin.prompt = prompt;
-            begin.capacity = capacity;
-            Run(begin);
+            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity));
             allocate();
         }
 

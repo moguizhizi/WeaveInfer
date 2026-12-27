@@ -801,7 +801,7 @@ if (BUILD_PROCESS_TP)
 
     # 独立的 rank-local 权重加载组件；不链接 CUDA，也不启用模型 process 后端。
     add_library(weaveinfer_tp_weights STATIC
-        src/distributed/qwen3_shard_loader.cpp third_party/json11/json11.cpp)
+        src/distributed/qwen3_shard_loader.cpp src/distributed/qwen35_checkpoint.cpp third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
@@ -827,8 +827,10 @@ if (BUILD_PROCESS_TP)
         target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
+            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu
+            src/distributed/qwen35_executor.cpp
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
-        target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include)
+        target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)

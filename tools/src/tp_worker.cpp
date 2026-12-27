@@ -27,6 +27,7 @@
 #include "fastllm.h"
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
+#include "distributed/executor_worker.h"
 #endif
 
 using namespace weaveinfer::distributed::protocol;
@@ -679,6 +680,9 @@ int main(int argc, char **argv) {
 #endif
         phase = "device_bind";
         runtime.Bind(device);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        weaveinfer::distributed::ExecutorWorker executor(device);
+#endif
 
         phase = "hello";
         std::vector<uint8_t> hello;
@@ -728,7 +732,7 @@ int main(int argc, char **argv) {
             phase = "execute";
             Kind response;
             std::vector<uint8_t> payload;
-            if (message.kind != Kind::Initialize && message.kind != Kind::LoadQwen3 &&
+            if (message.kind != Kind::Initialize && message.kind != Kind::ExecutorCommand && message.kind != Kind::LoadQwen3 &&
                 message.kind != Kind::LoadQwenMoe && message.kind != Kind::ForwardMoeLayer &&
                 message.kind != Kind::StepMoe && message.kind != Kind::PDStorage && message.kind != Kind::PDPrefill &&
                 message.kind != Kind::ReadWeight && message.kind != Kind::ForwardLayer &&
@@ -737,7 +741,25 @@ int main(int argc, char **argv) {
                 message.kind != Kind::DecodeQwen3 && message.kind != Kind::AllReduce && !message.payload.empty()) {
                 throw std::runtime_error("unexpected worker command payload");
             }
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (executor.Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
+                message.kind != Kind::Shutdown)
+                throw std::runtime_error("legacy command while generic model loaded");
+#endif
             switch (message.kind) {
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                case Kind::ExecutorCommand:
+                    if (!initialized || runtime.controlOnly || world != 1 || rank != 0 || runtime.weights ||
+                        runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
+                        runtime.batchInvariant || runtime.hierarchicalCache ||
+                        std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
+                        (args.count("--tokens") && args.at("--tokens") != 2048) ||
+                        (args.count("--page-size") && args.at("--page-size") != 128))
+                        throw std::runtime_error("unsupported executor worker configuration");
+                    payload = executor.Dispatch(message.payload);
+                    response = Kind::ExecutorReply;
+                    break;
+#endif
                 case Kind::PDPrefill:
                     if (!initialized) throw std::runtime_error("PD Prefill before Initialize");
                     runtime.PDPrefill(message.payload);

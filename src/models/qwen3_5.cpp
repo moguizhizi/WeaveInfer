@@ -11631,6 +11631,35 @@ namespace weaveinfer {
             pastKeyValues, generationConfigs, lastTokens, retLogits, nullptr);
     }
 
+    void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
+                                            ResponseContext &context, Data &logits, bool intermediate) {
+        if (!CanUseGPUForward() || tokens.empty() || tokens.size() > 2048 ||
+            start > 2048 - tokens.size() || context.pastKeyValues.size() != size_t(block_cnt)) {
+            throw std::invalid_argument("invalid process forward context");
+        }
+
+        const int count = int(tokens.size());
+        std::vector<float> positions(count);
+        for (int i = 0; i < count; ++i) positions[i] = float(start + i);
+        Data ids(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        Data positionIds(DataType::FLOAT32, {1, count}, positions);
+        std::vector<std::pair<Data*, Data*>> caches;
+        caches.reserve(block_cnt);
+        for (auto &kv : context.pastKeyValues) caches.emplace_back(&kv.first, &kv.second);
+
+        // 单卡实例由本 Worker 串行调用，异常退出也恢复模型上的临时分块标记。
+        const bool previous = isIntermediateChunkedPrefill;
+        isIntermediateChunkedPrefill = intermediate;
+        try {
+            ForwardGPUWithHiddenStates(1, ids, {nullptr}, {&positionIds}, {count}, caches,
+                                       {GenerationConfig()}, LastTokensManager(1, 64), nullptr, nullptr, &logits);
+        } catch (...) {
+            isIntermediateChunkedPrefill = previous;
+            throw;
+        }
+        isIntermediateChunkedPrefill = previous;
+    }
+
     std::vector <int> Qwen3_5Model::ForwardGPUWithHiddenStates(
         int batch,
         const Data &inputIds,
@@ -11641,7 +11670,7 @@ namespace weaveinfer {
         const std::vector <GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits,
-        Data *precomputedHiddenStates) {
+        Data *precomputedHiddenStates, Data *processLogits) {
 #ifndef USE_CUDA
         (void)precomputedHiddenStates;
         return ForwardV2(batch, inputIds, attentionMask, positionIds, seqLens,
@@ -11677,8 +11706,13 @@ namespace weaveinfer {
         };
         std::vector<int> devices;
         std::map<int, int> ratios;
-        if (!CanUseGPUForward() ||
-            !GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios)) {
+        const bool gpuReady = CanUseGPUForward() &&
+                              GetQwen35GPUForwardDevices(this->deviceMap, devices, ratios);
+        if (processLogits && (batch != 1 || !gpuReady || devices.size() != 1 ||
+            GetWeaveInferEnv().cudaGraph || num_experts > 0)) {
+            throw std::runtime_error("process forward requires one dense eager CUDA device");
+        }
+        if (!gpuReady) {
             if (threadTpWorkerGroup.HasWorkers()) {
                 threadTpWorkerGroup.Stop();
             }
@@ -12517,8 +12551,10 @@ namespace weaveinfer {
             }
             ForwardSingleGPU(devices[0], ratios, batch, gpuInputIds, allPositionIds,
                              seqLens, pastKeyValues, all1, isPrefill,
-                             false, true, threadTpPagedCacheBase, localLogits[0],
-                             precomputedHiddenStates);
+                             false, true, threadTpPagedCacheBase,
+                             processLogits ? *processLogits : localLogits[0], precomputedHiddenStates);
+            // Worker 负责采样，避免再进入模型自带的采样和 Token 交接逻辑。
+            if (processLogits) return {};
             if (pipelineGpuTokenHandoff) {
                 if (!activeGpuTokenHandoff->AllRanksUsedGraphReplay()) {
                     // The scheduler owns this device's PTDS, so forward and

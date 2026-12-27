@@ -1,7 +1,6 @@
 #pragma once
 #include "distributed/vocabulary.h"
-#include <cuda_runtime_api.h>
-#include <nccl.h>
+#include "fp16_sum.h"
 
 namespace weaveinfer::distributed {
 
@@ -46,7 +45,7 @@ public:
 
 private:
     VocabularyShard shard;       ///< 模型加载期确定的只读本卡区间。
-    ncclComm_t group{};          ///< 多卡借用 Worker 的通信组，单卡置空。
+    ProcessFp16Sum reduce;      ///< 加载时核对 Worker 通信组，单卡无通信。
     uint32_t *hostError{};       ///< 本实例独占的映射页锁定标记，初始化为零，故障置一后保持至卸载。
     uint32_t *deviceError{};     ///< 同一标记在本卡的设备地址，仅越界时由设备写入。
 };

@@ -30,20 +30,12 @@ __global__ void LookupRows(const float *ids, const T *weight, T *output, uint32_
 } // namespace
 
 VocabularyEmbedding::VocabularyEmbedding(VocabularyShard shard, int device, uint32_t rank,
-                                         uint32_t world, ncclComm_t comm) : shard(shard) {
+                                         uint32_t world, ncclComm_t comm)
+    : shard(shard), reduce(device, rank, world, comm) {
     const auto expected = VocabularyShard::Plan(shard.total, rank, world, shard.rows);
-    int current = -1;
     if (!shard.Valid() || shard.total > (1u << 24) || expected.begin != shard.begin ||
-        expected.count != shard.count || cudaGetDevice(&current) != cudaSuccess || current != device)
-        throw std::invalid_argument("invalid embedding device or vocabulary");
-    if (world > 1 || comm) {
-        int size = 0, index = -1, gpu = -1;
-        if (!comm || ncclCommCount(comm, &size) != ncclSuccess || size != int(world) ||
-            ncclCommUserRank(comm, &index) != ncclSuccess || index != int(rank) ||
-            ncclCommCuDevice(comm, &gpu) != ncclSuccess || gpu != device)
-            throw std::invalid_argument("invalid embedding communicator");
-        if (world > 1) group = comm;
-    }
+        expected.count != shard.count)
+        throw std::invalid_argument("invalid embedding vocabulary");
 
     if (cudaHostAlloc(reinterpret_cast<void **>(&hostError), sizeof(uint32_t), cudaHostAllocMapped) != cudaSuccess)
         throw std::runtime_error("cannot allocate embedding status");
@@ -78,9 +70,7 @@ void VocabularyEmbedding::Lookup(const float *ids, const void *weight, void *out
 }
 
 void VocabularyEmbedding::Sum(void *output, size_t elements) const {
-    if (!output || !elements || elements > INT32_MAX) throw std::invalid_argument("invalid embedding output");
-    if (group && ncclAllReduce(output, output, elements, ncclFloat16, ncclSum, group, cudaStreamPerThread) != ncclSuccess)
-        throw std::runtime_error("embedding allreduce failed");
+    reduce(output, elements);
 }
 
 void VocabularyEmbedding::Check() const {

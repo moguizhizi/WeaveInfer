@@ -9,6 +9,7 @@
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -1269,7 +1270,14 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
         request.Admit();
         std::vector<uint32_t> prompt(request.PrefillEnd() - history.size());
         std::iota(prompt.begin(), prompt.end(), 1000u * request.Key().uuid.front());
-        const auto init = PlanGenerationBegin(request, prompt, history, 132);
+        SamplingParameters sampling;
+        if (!memory) {
+            // 抢占重入沿用首次准入的固定参数。显存专项单独使用原来的默认帧。
+            sampling = request.Key().uuid.front() == 1
+                ? SamplingParameters{0, 3, std::nextafter(0.5, 1.0), UINT32_MAX}
+                : SamplingParameters{0, 17, 0.875, 0};
+        }
+        const auto init = PlanGenerationBegin(request, prompt, history, 132, sampling);
         request.AllocationSubmitted(init.key, 0);
         const auto reply = group.ExecuteModel(init);
         Check(!reply.computed && reply.usage.slots == 1 && !reply.usage.pages, "dirty reentry context");
@@ -1331,6 +1339,8 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
     step(a, 2);
     usage(2, 4);
     step(a, 1);
+    // B 暂缓期间 A 完成重算和续算。再次提交 B，检查它仍使用自己的原代及第三步。
+    if (!memory) step(b, 1);
     for (const auto key : {a.Key(), b.Key()}) {
         ExecutorCommand end{ExecutorOp::EndRequest, key};
         end.reason = FinishReason::LENGTH;
@@ -1386,6 +1396,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         cmd.capacity = exitMode == "kv_budget" ? 1025 : 132;
         cmd.prompt.resize(length);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
+        // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
+        if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
         if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         const auto reply = group.ExecuteModel(cmd);
         Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");

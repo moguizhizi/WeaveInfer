@@ -12,7 +12,7 @@ import traceback
 
 import numpy as np
 
-from qwen35_batch import MIXED, OWNERS, SAMPLE, SOLO, audit, progress_file, prompt
+from qwen35_batch import MIXED, OWNERS, SAMPLE, SOLO, audit, batch_sampling, progress_file, prompt
 from run_process_tp import capture, run_case, save_report
 from run_qwen35_progress import RANGE, cache_parts
 
@@ -41,6 +41,8 @@ def fixture(directory, fault):
      */"""
     order, kv, channels, matrix = LAYOUT
     results, last = [], {}
+    for filename, data in batch_sampling():
+        (directory / filename).write_bytes(data)
     for batch in MIXED + SOLO:
         offset = 0
         for ctx, start, count in batch:

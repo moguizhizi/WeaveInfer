@@ -5,6 +5,7 @@ import sys
 
 from qwen35_batch import MIXED, OWNERS, RETIRED, SAMPLE, SOLO, audit
 from run_qwen35_batch import LAYOUT, fixture, run_suite
+from sampling_evidence import RECORD
 
 HOST = ("slot_order", "slot_resume", "slot_reentry", "slot_alias", "slot_overflow", "slot_storage",
         "slot_stale", "slot_repeat", "slot_skip", "slot_zero", "slot_unready", "slot_count")
@@ -15,7 +16,14 @@ FIXTURES = {"valid": "", "alternate": "", "missing": "missing mapping", "extra":
             "wrong_input": "wrong forward input", "cpu_missing": "missing CPU reference",
             "cpu_extra": "unexpected CPU reference", "cpu_wrong_id": "CPU reference mismatch",
             "cpu_wrong_owner": "wrong CPU reference identity", "cpu_short": "missing CPU reference",
-            "cpu_wrong_generation": "missing CPU reference", "cpu_wrong_step": "missing CPU reference"}
+            "cpu_wrong_generation": "missing CPU reference", "cpu_wrong_step": "missing CPU reference",
+            "params_missing": "missing sampling record", "params_short": "missing sampling record",
+            "params_extra": "unexpected sampling record"}
+# 只修改一项数据，保留文件名与正确输出，确保参数错位不会被相同的贪心 ID 掩盖。
+CORRUPT = {"params_owner": (0, bytes([2])), "params_generation": (1, 1), "params_context": (2, 2),
+           "params_step": (3, 2), "params_temperature": (4, 0.125), "params_top_k": (5, 3),
+           "params_top_p": (6, 0.875), "params_old_seed": (7, 0), "params_peer_seed": (7, 17)}
+FIXTURES.update(dict.fromkeys(CORRUPT, "wrong sampling record"))
 
 
 def check_device(directory, layout, vocab, decode, row):
@@ -83,6 +91,19 @@ def check_fixture(directory, name, row):
      * @param row 记录实际拒绝原因或完整对照结果。
      */"""
     fixture(directory, "input" if name == "wrong_input" else "complete")
+    params = directory / "sampling_3_2_1.bin"
+    if name in CORRUPT:
+        values = list(RECORD.unpack(params.read_bytes()))
+        index, replacement = CORRUPT[name]
+        values[index] = replacement
+        params.write_bytes(RECORD.pack(*values))
+    elif name == "params_missing":
+        params.unlink()
+    elif name == "params_short":
+        params.write_bytes(params.read_bytes()[:-1])
+    elif name == "params_extra":
+        (directory / "sampling_3_2_3.bin").write_bytes(params.read_bytes())
+
     for path in directory.glob("sample_*.bin"):
         with path.open("rb") as stream:
             header = stream.read(SAMPLE.size)

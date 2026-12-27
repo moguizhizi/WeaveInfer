@@ -7,6 +7,7 @@ import numpy as np
 from generation_alignment import compare_generation_all
 from run_qwen35_index import REQUESTS, audit as audit_indices
 from run_qwen35_progress import RANGE, cache_parts, tensor
+from sampling_evidence import audit_sampling, record
 
 # (本卡上下文, 起点, 长度)。A 与 A2 复用 UUID，B 留在运行集合中跨过两次成员变化。
 MIXED = (((1, 0, 127),), ((2, 0, 64), (1, 127, 1)), ((1, 128, 1), (2, 64, 64)),
@@ -18,6 +19,17 @@ SOLO = tuple(((ctx + 3, start, count),) for ctx, parts in SEGMENTS.items() for s
 OWNERS = {**REQUESTS, **{ctx + 3: (ctx + 3, 1, length) for ctx, (_, _, length) in REQUESTS.items()}}
 RETIRED = {3: 1, 5: 2, 6: 3, 9: 4, 13: 5}
 SAMPLE = struct.Struct("=16sI")
+# 换序与独立执行按相同输入配对。上下文 3 复用首个请求的 UUID，但使用新的参数。
+SEEDS = {ctx: (0, 17, 2**32 - 1)[(ctx - 1) % 3] for ctx in OWNERS}
+
+
+def batch_sampling():
+    """/** 从提交计划推导应采样的行，尚未完成整个 Prefill 的请求不产生记录。 */"""
+    for batch in MIXED + SOLO:
+        for ctx, start, count in batch:
+            tag, generation, length = OWNERS[ctx]
+            if start + count >= length:
+                yield record(tag, generation, ctx, start + count - length + 1, 0, 1.0, SEEDS[ctx])
 
 
 def prompt(ctx):
@@ -166,11 +178,14 @@ def audit(directory, layout, vocab, decode, row):
     expected = {progress_file(*item) for batch in MIXED + SOLO for item in batch}
     if {p.name for p in directory.glob("progress_*")} != expected:
         raise ValueError("missing or extra cache records")
+    audit_sampling(directory, batch_sampling(), row)
     records = generations(directory, vocab, decode)
+    for ctx, entry in records.items():
+        entry["request"]["seed"] = SEEDS[ctx]
     checks = row["per_request"] = {}
     for ctx in REQUESTS:
         mixed, solo = records[ctx], records[ctx + 3]
-        check = checks[ctx] = dict(key=OWNERS[ctx][:2], mixed=mixed["token_ids"], solo=solo["token_ids"],
+        check = checks[ctx] = dict(key=OWNERS[ctx][:2], seed=SEEDS[ctx], mixed=mixed["token_ids"], solo=solo["token_ids"],
                                    mixed_text=mixed["text"], solo_text=solo["text"])
         check["generation"] = compare_generation_all(mixed, solo)
         check["cache"] = check_cache(directory, layout, ctx, records)

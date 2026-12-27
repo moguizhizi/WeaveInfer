@@ -30,6 +30,37 @@ void Save(const fs::path &out, const qwen35::DenseTarget &target, const std::vec
 }
 
 #ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
+/**
+ * 使用已加载的本卡张量验证层序绑定，末层不符时不得发布半份计划。
+ * @param model 拥有权重的稠密实例，检查结束后仍持有第一次成功绑定的计划。
+ * @param order 由正式加载器读取的配置顺序。
+ * @return 实际绑定的层序，交给 Python 对照生成夹具时指定的顺序。
+ */
+std::string CheckLayerPlan(Qwen3_5Model &model, const std::string &order) {
+    if (order.empty()) throw std::runtime_error("missing layer order");
+    auto wrong = order;
+    wrong.back() = order.back() == 'F' ? 'L' : 'F';
+    try {
+        model.BindProcessLayerPlan(wrong);
+        throw std::runtime_error("accepted mismatched attention weights");
+    } catch (const std::invalid_argument &error) {
+        const auto reason = "Qwen3.5 attention weight mismatch at layer " + std::to_string(order.size() - 1);
+        if (error.what() != reason) throw;
+    }
+
+    model.BindProcessLayerPlan(order);
+    try {
+        model.BindProcessLayerPlan(order);
+        throw std::runtime_error("allowed replacing a bound layer plan");
+    } catch (const std::logic_error &error) {
+        if (std::string(error.what()) != "Qwen3.5 process layers already bound") throw;
+    }
+    std::string actual;
+    for (int i = 0; i < model.block_cnt; ++i) actual += model.IsLinearAttentionLayer(i) ? 'L' : 'F';
+    if (actual != order) throw std::runtime_error("incorrect bound layer order");
+    return actual;
+}
+
 /** 调用 Worker 的设备加载方法，回读预热前的实际精度与存储，核对绑定别名。 */
 void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, size_t readers) {
     if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
@@ -38,6 +69,7 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     setenv("WEAVEINFER_WORKER_WEIGHT_READERS", std::to_string(readers).c_str(), 1);
     Qwen3_5Model model;
     qwen35::LoadWeights(model, layout, device);
+    const auto order = CheckLayerPlan(model, layout.config.layers);
     const auto &weights = model.weight.weight;
     const auto &input = weights.at(Qwen3_5Model::language_prefix + "embed_tokens.weight");
     const auto &head = weights.at("lm_head.weight");
@@ -61,7 +93,8 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     }
     int runtime = 0;
     if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) throw std::runtime_error("CUDA version unavailable");
-    std::cout << "{\"status\":\"PASS\",\"backend\":\"process/device-weights\",\"cuda_runtime\":" << runtime << "}\n";
+    std::cout << "{\"status\":\"PASS\",\"backend\":\"process/device-weights\",\"cuda_runtime\":" << runtime
+              << ",\"layer_order\":\"" << order << "\"}\n";
 }
 #else
 /**

@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --layer-fixtures-only ]]; then
+    shift
+    name=qwen35_layer_fixtures
+    runner=qwen35_layer_trace.py
 elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation

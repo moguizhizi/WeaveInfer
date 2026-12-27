@@ -13,6 +13,7 @@ import traceback
 import uuid
 
 from generation_alignment import compare_generation_top5
+from qwen35_layer_trace import check_layer_trace
 from run_process_tp import capture, save_report
 from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, prepare_request
 from weaveinfer.qwen3_process_session import GenerationCancelled
@@ -35,7 +36,8 @@ def main():
     out, build, model = (item.resolve() for item in (args.output, args.build, args.model))
     require(out.is_dir() and not (out / "summary.json").exists(), "需要新的独立结果目录")
     names = ("short_a", "long_b", "short_a_again")
-    cases = ("reference", "startup", *names, "cancel", "stream_cancel", "reuse_after_cancel", "eos", "invalid_token", "unload")
+    cases = ("reference", "startup", *names, "layer_order", "cancel", "stream_cancel",
+             "reuse_after_cancel", "eos", "invalid_token", "unload")
     rows = {name: dict(case=name, status="SKIP", backend=QWEN35_BACKEND) for name in cases}
     rows["reference"]["backend"] = "Qwen3.5 thread FP16"
     meta = dict(report_title="Qwen3.5-4B 单卡进程接口", expected_case_count=len(rows),
@@ -84,6 +86,7 @@ def main():
         row["status"] = "PASS"
 
         row = rows["startup"]
+        os.environ["WEAVEINFER_QWEN35_LAYER_TRACE"] = "1"
         config = make_normal_parser("process_tp1").parse_args([
             str(model), "--tp-backend", "process", "--tp", "1", "--tp-timeout", "600", "--chunked_prefill_size", "128",
             "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
@@ -95,11 +98,17 @@ def main():
                 ready["chunked_prefill_size"] == 128 and len(ready["workers"]) == 1 and ready["model_load_count"] == 1, "实际后端不符")
         row["status"] = "PASS"
         seen = set()
-        for name in (*names, "cancel", "stream_cancel", "reuse_after_cancel", "eos", "invalid_token"):
+        for name in cases[2:-1]:
             row = rows[name]
             source = name if name in requests else names[0]
             request = requests[source]
-            if name == "cancel":
+            if name == "layer_order":
+                log = runner.session.output / "native.stderr.log"
+                lengths = [(len(requests[n]["token_ids"]), len(rows[n]["result"]["token_ids"])) for n in names]
+                row.update(log=str(log), lengths=lengths)
+                row.update(check_layer_trace(json.loads((model / "config.json").read_text()),
+                                             log.read_text(errors="replace"), lengths, ready["chunked_prefill_size"]))
+            elif name == "cancel":
                 cancel = threading.Event()
                 cancel.set()
                 try:

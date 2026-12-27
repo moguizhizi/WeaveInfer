@@ -176,24 +176,25 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixtures-only", action="store_true")
     mode.add_argument("--build", type=Path)
-    parser.add_argument("--devices", help="用已有 CUDA 检查器按 Rank 回读，例如 0,1。默认仅运行主机检查器")
+    parser.add_argument("--devices", help="用已有 CUDA 检查器按 Rank 回读。单卡 0 覆盖 TP1，0,1 追加 TP2")
     parser.add_argument("--architecture", help="设备检查器实际编译的 CUDA 架构")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     out = args.output.resolve()
     devices = [] if args.devices is None else [int(d) for d in args.devices.split(",")]
-    if devices and (args.fixtures_only or len(set(devices)) != 2 or len(devices) != 2 or min(devices) < 0):
-        parser.error("设备核对需要 --build 和两个不同的非负设备号")
+    if devices and (args.fixtures_only or len(set(devices)) != len(devices) or len(devices) > 2 or min(devices) < 0):
+        parser.error("设备核对需要 --build 和一到两个不重复的非负设备号")
     if devices and not args.architecture:
         parser.error("设备核对需要 --architecture 标明编译架构")
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要全新的结果目录")
     counts = (0,) if args.fixtures_only else (1, 3)
+    cases = [case for case in CASES if not devices or case[1] <= len(devices)]
     backend = "fixtures" if args.fixtures_only else ("device" if devices else "host")
     options = OPTIONS if args.fixtures_only else {}
     faults = ("source_limit", "source_size", "slice_range", "partial_kernel", "writer_failure") if backend == "host" else ()
     meta = dict(report_title="Qwen3.5 本卡权重 " + backend,
-                expected_case_count=len(CASES) * len(counts) + len(options) + len(faults),
+                expected_case_count=len(cases) * len(counts) + len(options) + len(faults),
                 report_description=("仅验证夹具、参考数据与 Python 参数，不执行 C++。" if args.fixtures_only else
                                     "核对实际读取区间、线程数、目标形状和字节布局，不运行前向。"),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
@@ -227,7 +228,7 @@ def main():
         rows.append(row)
         (out / (name + ".json")).write_text(json.dumps(row, indent=2, ensure_ascii=False))
 
-    for variant, world, rank in CASES:
+    for variant, world, rank in cases:
         for readers in counts:
             name = f"{variant}_r{rank}_{backend}_readers{readers}"
             directory, dump = out / (name + "_fixture"), out / (name + "_actual")
@@ -250,6 +251,9 @@ def main():
                     if row["status"] == "PASS":
                         if devices:
                             meta["cuda_runtime"] = row["cuda_runtime"]
+                            expected_order = "FL" if variant == "reverse" else "LF"
+                            if row.get("layer_order") != expected_order:
+                                raise AssertionError(f"expected bound order {expected_order}, got {row.get('layer_order')}")
                         if not devices and row["source_bytes"] != size:
                             raise AssertionError("incorrect source byte count")
                         row.update(verify(out, name, dump, expected, positions, rank, readers))

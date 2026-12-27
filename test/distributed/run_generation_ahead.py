@@ -10,7 +10,9 @@ HOST = ("ahead_pair", "ahead_cancel", "ahead_late", "ahead_eos", "ahead_all_stop
         "ahead_bad_position", "ahead_bad_skip", "ahead_stale_skip", "ahead_wire_pair", "ahead_wire_partial",
         "ahead_wire_initial", "ahead_wire_guard", "ahead_wire_closed", "ahead_wire_cancel",
         "ahead_wire_sequence", "ahead_reply_fast", "ahead_reply_drain", "ahead_reply_duplex",
-        "ahead_reply_partial", "ahead_reply_overwrite", "ahead_reply_disconnect", "ahead_reply_expired")
+        "ahead_reply_partial", "ahead_reply_overwrite", "ahead_reply_disconnect", "ahead_reply_expired",
+        "ahead_reply_probe")
+DEVICE = ("ahead_decode_gpu", "ahead_pressure_gpu")
 FIXTURES = {"pair": "", "partial_coverage": "", "missing": "no early multi-request batch",
             "solo": "no early multi-request batch", "wrong_order": "sequence", "count": "batch mismatch",
             "duplicate": "window depth", "depth": "window depth", "wrong_sequence": "batch mismatch",
@@ -18,7 +20,8 @@ FIXTURES = {"pair": "", "partial_coverage": "", "missing": "no early multi-reque
             "too_many": "capacity", "unknown": "framing", "overlap": "sequence",
             "delayed": "", "missing_drain": "missing drain", "early_drain": "unordered drain",
             "second_pending": "pending overlap", "foreign_drain": "unordered drain",
-            "wrong_dependency": "reply dependency"}
+            "wrong_dependency": "reply dependency", "pressure_ok": "", "pressure_unproven": "no blocked send",
+            "pressure_stale": "wrong blocked send"}
 
 
 def verify(log, row):
@@ -31,13 +34,19 @@ def verify(log, row):
     pending = None
     records = row["ahead"] = []
     delayed = row["delayed"] = []
+    pressure = row["case"] == "ahead_pressure_gpu" or row["case"].startswith("pressure_")
+    saturated = row["saturated"] = []
     previous = None
     for line in log.splitlines():
         if line.startswith("WEAVEINFER_REPLY"):
             tag, phase, raw = line.split()
-            require(tag == "WEAVEINFER_REPLY" and phase in ("pending", "drain"), "reply framing")
+            require(tag == "WEAVEINFER_REPLY" and phase in ("pending", "drain", "saturated"), "reply framing")
             seq = int(raw)
-            if phase == "pending":
+            if phase == "saturated":
+                require(pressure and previous is None and pending and pending[0] == seq + 1 and pending[1] > 1
+                        and seq > last and seq not in saturated, "wrong blocked send")
+                saturated.append(seq)
+            elif phase == "pending":
                 require(previous is None and seq > last, "pending overlap")
                 previous = seq
             else:
@@ -66,6 +75,8 @@ def verify(log, row):
     require(pending is None, "unconfirmed")
     require(previous is None, "missing drain")
     require(any(item["early"] and item["rows"] > 1 for item in records), "no early multi-request batch")
+    if pressure:
+        require(saturated and set(saturated).issubset(delayed), "no blocked send")
 
 
 def fixture(directory, name, row):
@@ -82,7 +93,10 @@ def fixture(directory, name, row):
         "too_many": ["queued 10 17"], "unknown": ["submitted 10 2"], "overlap": [*pair, "queued 11 2"],
         "delayed": blocked, "missing_drain": blocked[:-1], "early_drain": [*blocked[:2], blocked[3], pair[1]],
         "second_pending": [*blocked[:2], "reply pending 10"], "foreign_drain": [*blocked[:-1], "reply drain 8"],
-        "wrong_dependency": [pair[0], "reply pending 8", pair[1]]
+        "wrong_dependency": [pair[0], "reply pending 8", pair[1]],
+        "pressure_ok": [pair[0], "reply saturated 9", *blocked[1:]],
+        "pressure_unproven": blocked,
+        "pressure_stale": [pair[0], "reply saturated 7", *blocked[1:]]
     }[name]
     log = "".join(f"WEAVEINFER_REPLY {line[6:]}\n" if line.startswith("reply ") else f"{TAG} {line}\n"
                   for line in lines)
@@ -116,4 +130,4 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("单卡提前续算与撤销", FIXTURES, HOST, ("ahead_decode_gpu",), fixture, device, probe=probe))
+    raise SystemExit(run_suite("单卡提前续算与撤销", FIXTURES, HOST, DEVICE, fixture, device, probe=probe))

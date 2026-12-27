@@ -133,6 +133,11 @@ def collect_device(args, directory, row):
                      top_k=0, top_p=1, eos_token_ids=[]) for i, n in enumerate(lengths)]
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
                WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
+    # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
+    env.pop("WEAVEINFER_TEST_REPLY_PRESSURE", None)
+    if row["case"] == "ahead_pressure_gpu":
+        env["WEAVEINFER_TEST_REPLY_PRESSURE"] = "1"
+        row["injection"] = "WEAVEINFER_TEST_REPLY_PRESSURE=1"
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model, "0",
                                   directory / "session", environment=env, online=True, max_batch=len(requests),
                                   max_batched_tokens=17, chunked_prefill_size=16)

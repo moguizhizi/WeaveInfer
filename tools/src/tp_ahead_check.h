@@ -143,7 +143,7 @@ inline void Wire(const std::string &mode) {
 
 /**
  * 用小发送缓冲强制首帧短写。延迟读端接收，检查续算仍可到达且回执按序、按原字节交付。
- * @param mode 选择直接完成、排空、反向收帧、半帧、覆盖、断开或超时。
+ * @param mode 选择直接完成、排空、反向收帧、半帧、覆盖、断开、超时或小帧压力。
  */
 inline void Backpressure(const std::string &mode) {
     using namespace protocol;
@@ -156,7 +156,8 @@ inline void Backpressure(const std::string &mode) {
     Check(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0, "reply buffer limit");
     PendingReply previous;
     const bool fast = mode == "ahead_reply_fast";
-    std::vector<uint8_t> expected(fast ? 64 : 256 * 1024);
+    const bool probe = mode == "ahead_reply_probe";
+    std::vector<uint8_t> expected(fast || probe ? 64 : 256 * 1024);
     for (size_t i = 0; i < expected.size(); ++i) expected[i] = uint8_t(i % 251);
     Message first{Kind::ExecutorReply, 100, 1, expected};
     const Message second{Kind::ExecutorReply, 100, 2, {7, 8, 9}};
@@ -167,7 +168,8 @@ inline void Backpressure(const std::string &mode) {
         }
         throw std::runtime_error("sent expired reply");
     }
-    previous.Start(sockets[0], first, deadline);
+    const bool blocked = previous.Start(sockets[0], first, deadline, probe);
+    Check(!probe || blocked, "expected kernel backpressure on compact reply");
     first.payload.clear();
     Check(previous.Pending() != fast, "expected short write not observed");
     if (mode == "ahead_reply_overwrite") {

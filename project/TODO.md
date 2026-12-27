@@ -639,7 +639,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接逐卡核对、重新分配及本卡就绪检查，多卡实际恢复待接入 | 待编译及验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
 | [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
 | [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已确认[触发条件](#tp-04x2)、[对象选择](#tp-04x3)和[动态抢占数量](#tp-04x4)，进程后端待实现 | 待分项验证 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
-| [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | C++ 已接[历史重算范围与采样步](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，历史数据、设备恢复与发送去重待接入 | 待编译及验证 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
+| [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | C++ 已接[重算计划](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)及[单卡历史输入与采样步号](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-history)，抢占调度、缓存恢复与发送去重待接入 | 待编译及验证 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
 | [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
 | [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
@@ -3027,6 +3027,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 **TP-04X1｜抢占后默认重算（Recompute）**　2026-12-24 用户要求单独讨论恢复策略，2026-12-27 确认进程后端首版采用[有效前缀复用与缺失部分重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume)。核对原 UUID、输入、已确认输出、生成与发送进度、采样和停止状态均保留。原资源按[安全归还规则](#tp-04x2a)处理，重新分配时核对[资源代次](#tp-04ab2)。
 
 按[图 9a](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-recompute)准备 4096 个输入 Token，返回 200 个输出后抢占。各卡共同恢复 4096、2048 或 0 个位置时，生成第 201 个输出前分别处理 200、2248 或 4296 个位置。核对[重算预算](#tp-04l12f)与实际处理范围一致，已确认的 200 个输出不重新采样、不重发。另使一张卡的卷积历史或递归状态失效，按[恢复失败回退规则](#tp-04s26e)核对清理与重新匹配，禁止仅凭 KV 命中继续解码。
+
+[单卡历史输入契约](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-history)用 3 个提示词 Token 和 2 个已接受输出核对重入输入、步号与回执。首代兼容性、历史长度冲突及非法帧分别检查。主机协议用例不代替设备重算和客户端输出验收。
 
 <a id="tp-04x1a"></a>
 

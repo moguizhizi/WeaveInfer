@@ -2,6 +2,7 @@
 #include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
+#include "distributed/process_generation.h"
 #include "distributed/qwen35_cache_state.h"
 #include "models/qwen3_5_progress.h"
 
@@ -374,6 +375,144 @@ void Protocol() {
 }
 
 /**
+ * 逐项检查实际释放帧、回执和调度状态边界，不启动 Worker。
+ * @param name 主机用例名，每次仅运行一个用例。
+ */
+void PreemptProtocol(const std::string &name) {
+    RequestLifecycle request({1}, 1, 2);
+    const auto key = request.Key();
+    request.Enqueue();
+    request.Admit();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    auto plan = PlanGenerationStep(request, 2, false);
+    request.Execute(key, 0, plan.phase);
+    request.Submitted(plan);
+    Check(request.ForwardCompleted(plan, 2) && request.Sampled(key, 1), "missing initial step");
+    if (name == "pause_running") {
+        Reject([&] { request.PlanPreemptRelease(); });
+        return;
+    }
+    request.Preempt(key);
+    if (name == "pause_retained") {
+        request.ConfirmRetained(key, 0, 2, 1);
+        Reject([&] { request.PlanPreemptRelease(); });
+        return;
+    }
+
+    auto cmd = request.PlanPreemptRelease();
+    auto frame = protocol::EncodeCommand(cmd);
+    const auto decoded = protocol::DecodeCommand(frame);
+    Check(decoded.key == key && decoded.release && decoded.release->computed == 2 && decoded.release->accepted == 1 &&
+          !decoded.count && !decoded.step && decoded.reason == FinishReason::NONE, "bad pause plan");
+    ExecutorReply reply;
+    reply.vocab = 4096;
+    auto receipt = protocol::EncodeReply(decoded, reply);
+    if (name == "pause_roundtrip") {
+        const auto result = protocol::DecodeReply(cmd, receipt);
+        Check(!result.usage.slots && !result.computed && !result.token, "unexpected release usage");
+    } else if (name == "pause_mixed") {
+        cmd.count = 1;
+        Reject([&] { protocol::EncodeCommand(cmd); });
+    } else if (name == "pause_batch") {
+        Reject([&] { protocol::EncodePlans({cmd, Item({{2}, 1}, Phase::Prefill, 0, 1, 0)}); });
+    } else if (name == "pause_truncated") {
+        frame.pop_back();
+        Reject([&] { protocol::DecodeCommand(frame); });
+    } else if (name == "pause_marker") {
+        frame.at(frame.size() - 16) ^= 1;
+        Reject([&] { protocol::DecodeCommand(frame); });
+    } else if (name == "pause_limit") {
+        cmd.release->computed = 2049;
+        Reject([&] { protocol::EncodeCommand(cmd); });
+    } else if (name == "pause_generation") {
+        ++cmd.key.generation;
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else if (name == "pause_progress") {
+        ++cmd.release->accepted;
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else if (name == "pause_usage") {
+        reply.usage.pages = 1;
+        Reject([&] { protocol::DecodeReply(cmd, protocol::EncodeReply(cmd, reply)); });
+    } else if (name == "pause_missing") {
+        receipt.resize(receipt.size() - 16);
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else throw std::invalid_argument("unknown pause protocol case");
+
+    Check(request.Status() == RequestLifecycle::State::Waiting && request.Reason() == FinishReason::NONE &&
+          request.ResourceAt(0) == RequestLifecycle::Resource::InUse, "planning released allocation early");
+}
+
+/**
+ * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
+ * @param group 已加载双槽模型的正式进程组。
+ * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
+ */
+void ExerciseReentry(ProcessGroup &group, std::ofstream &out) {
+    RequestLifecycle a({1}, 1, 129), b({2}, 1, 130);
+    auto open = [&](RequestLifecycle &request, const std::vector<uint32_t> &history) {
+        request.Admit();
+        std::vector<uint32_t> prompt(request.PrefillEnd() - history.size());
+        std::iota(prompt.begin(), prompt.end(), 1000u * request.Key().uuid.front());
+        const auto init = PlanGenerationBegin(request, prompt, history, 132);
+        request.AllocationSubmitted(init.key, 0);
+        const auto reply = group.ExecuteModel(init);
+        Check(!reply.computed && reply.usage.slots == 1 && !reply.usage.pages, "dirty reentry context");
+        request.Allocated(init.key, 0);
+    };
+    auto step = [&](RequestLifecycle &request, uint32_t chunk) {
+        const auto plan = PlanGenerationStep(request, chunk, true);
+        request.Execute(plan.key, 0, plan.phase);
+        request.Submitted(plan);
+        const auto reply = group.ExecuteModel(plan);
+        Check(request.ForwardCompleted(plan, reply.computed), "duplicate forward");
+        int greedy = -1;
+        if (plan.step) {
+            Check(!reply.logits.empty(), "missing sampled logits");
+            greedy = int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
+            Check(request.Sampled(plan.key, plan.step), "duplicate sample");
+        }
+        out << int(plan.key.uuid.front()) << ' ' << plan.key.generation << ' ' << reply.computed
+            << ' ' << plan.step << ' ' << reply.token << ' ' << greedy << std::endl;
+        Check(plan.step ? reply.token == uint32_t(greedy) : !reply.token, "incorrect worker sample");
+        return reply.token;
+    };
+    auto usage = [&](uint64_t slots, uint64_t pages) {
+        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
+        Check(state.usage.slots == slots && state.usage.pages == pages, "unexpected TP1 resource usage");
+    };
+
+    a.Enqueue();
+    b.Enqueue();
+    open(a, {});
+    open(b, {});
+    const auto first = step(a, 129);
+    step(b, 130);
+    usage(2, 4);
+    a.Preempt(a.Key());
+    const auto old = a.PlanPreemptRelease();
+    ReleasePreemptedAllocation(group, a);
+    Check(a.Status() == RequestLifecycle::State::Waiting && a.Counts().generated == 1 &&
+          a.ResourceAt(0) == RequestLifecycle::Resource::Released, "lost preempted request");
+    usage(1, 2);
+    step(b, 1);
+
+    open(a, {first});
+    step(a, 128);
+    group.ExecuteModel(old);
+    usage(2, 3);
+    step(a, 2);
+    usage(2, 4);
+    step(a, 1);
+    for (const auto key : {a.Key(), b.Key()}) {
+        ExecutorCommand end{ExecutorOp::EndRequest, key};
+        end.reason = FinishReason::LENGTH;
+        group.ExecuteModel(end);
+    }
+    usage(0, 0);
+}
+
+/**
  * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
  * @param worker 已有正式 Worker 的路径。
  * @param model 稠密单卡 FP16 模型目录。
@@ -400,6 +539,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
+    if (exitMode == "preempt") {
+        ExerciseReentry(group, out);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
 
     auto begin = [&](RequestKey key, uint32_t first, size_t length) {
         ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
@@ -570,6 +716,16 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--preempt") {
+            PreemptProtocol(argv[2]);
+            std::cout << "QWEN35_PREEMPT_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--preempt-reentry") {
+            Exercise(argv[2], argv[3], argv[4], false, "preempt");
+            std::cout << "QWEN35_REENTRY_PASS\n";
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--receipt") {

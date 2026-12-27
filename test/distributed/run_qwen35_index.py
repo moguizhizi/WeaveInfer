@@ -20,6 +20,47 @@ BATCHES = (((1, 0, 127), (2, 0, 64)), ((2, 64, 64), (1, 127, 1)),
 LAYERS = "LLFLF"
 RECEIPTS = ("receipt_repeat", "receipt_old", "receipt_wrong_key", "receipt_future", "receipt_missing",
             "receipt_pool", "receipt_peer", "receipt_duplicate", "receipt_extra", "receipt_shared")
+PREEMPT = ("pause_running", "pause_retained", "pause_roundtrip", "pause_mixed", "pause_batch", "pause_truncated",
+           "pause_marker", "pause_limit", "pause_generation", "pause_progress", "pause_usage", "pause_missing")
+# 每条记录为 UUID 首字节、代次、已计算位置、采样步号。中间重算段不采样。
+REENTRY = ((1, 1, 129, 1), (2, 1, 130, 1), (2, 1, 131, 2),
+           (1, 2, 128, 0), (1, 2, 130, 2), (1, 2, 131, 3))
+
+
+def audit_reentry(directory, vocab):
+    """/**
+     * 核对抢占重入前后的采样步、设备贪心输出和同卡另一请求的推进。
+     * @param directory 真实执行或模拟证据的独立目录。
+     * @param vocab 模型有效词表大小。
+     * @return 通过核对的采样行数。缺失或冲突时抛出异常。
+     */"""
+    lines = (directory / "results.txt").read_text().splitlines()
+    if len(lines) != len(REENTRY):
+        raise ValueError("missing reentry record")
+    for expected, line in zip(REENTRY, lines):
+        *identity, token, greedy = map(int, line.split())
+        if tuple(identity) != expected:
+            raise ValueError("wrong reentry progress")
+        if not expected[-1]:
+            if token or greedy != -1:
+                raise ValueError("unexpected history sample")
+        elif token != greedy or not 0 <= token < vocab:
+            raise ValueError("wrong greedy result")
+    return sum(bool(step) for *_, step in REENTRY)
+
+
+def reentry_fixture(directory, name):
+    """生成单卡抢占重入的合成证据，负例分别损坏一处记录。"""
+    rows = [[*row, 0 if not row[-1] else i, -1 if not row[-1] else i] for i, row in enumerate(REENTRY)]
+    if name == "reentry_step":
+        rows[4][3] = 1
+    elif name == "reentry_peer":
+        rows.pop(2)
+    elif name == "reentry_history":
+        rows[3][-1] = 0
+    elif name == "reentry_greedy":
+        rows[-1][-1] = 3
+    (directory / "results.txt").write_text("".join(" ".join(map(str, row)) + "\n" for row in rows))
 
 
 def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
@@ -176,7 +217,13 @@ def native(args, directory, row):
             env.pop(key, None)
         env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory), WEAVEINFER_SKIP_WARMUP="0",
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
+        if row["case"] == "tp1_reentry":
+            cmd.append("--preempt-reentry")
+            marker = "QWEN35_REENTRY_PASS"
         cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(directory / "results.txt")])
+    elif row["case"] in PREEMPT:
+        cmd.extend(["--preempt", row["case"]])
+        marker = "QWEN35_PREEMPT_PASS " + row["case"]
     elif row["case"] in RECEIPTS:
         cmd.extend(["--receipt", row["case"]])
         marker = "QWEN35_RECEIPT_PASS " + row["case"]
@@ -188,7 +235,9 @@ def native(args, directory, row):
         row["exit_code"] = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=env, timeout=900).returncode
     if row["exit_code"] or marker not in (directory / "stdout.log").read_text().splitlines():
         raise RuntimeError("native check failed, inspect case stdout.log and stderr.log")
-    if args.model:
+    if row["case"] == "tp1_reentry":
+        row["compared_steps"] = audit_reentry(directory, text["vocab_size"])
+    elif args.model:
         row["compared_steps"] = audit(directory, layers, text["vocab_size"])
 
 
@@ -215,9 +264,14 @@ def main():
                      wrong_token="wrong request", offset="wrong request", bad_reply="wrong reply identity",
                      early_sample="intermediate prefill", kv="invalid KV", duplicate="invalid KV",
                      inconsistent="inconsistent layer", missing_layer="wrong layer count", layer="wrong layer",
-                     missing="missing or extra", truncated="wrong reply count")
+                     missing="missing or extra", truncated="wrong reply count", reentry_ok="",
+                     reentry_step="wrong reentry progress", reentry_peer="missing reentry record",
+                     reentry_history="unexpected history sample", reentry_greedy="wrong greedy result")
     elif not args.model:
         cases.update(dict.fromkeys(RECEIPTS, ""))
+        cases.update(dict.fromkeys(PREEMPT, ""))
+    else:
+        cases["tp1_reentry"] = ""
     backend = "python/fixture" if args.fixtures_only else ("process/TP1" if args.model else "C++/protocol")
     meta = dict(report_title="Qwen3.5 请求级缓存索引", expected_case_count=len(cases),
                 report_description=f"{backend} 请求归属与缓存索引检查。", git=capture(["git", "rev-parse", "HEAD"]),
@@ -232,9 +286,13 @@ def main():
         try:
             directory.mkdir(mode=0o700)
             if args.fixtures_only:
-                fixture(directory, name)
+                reentry = name.startswith("reentry_")
+                if reentry:
+                    reentry_fixture(directory, name)
+                else:
+                    fixture(directory, name)
                 try:
-                    row["compared_steps"] = audit(directory, LAYERS, 4096)
+                    row["compared_steps"] = audit_reentry(directory, 4096) if reentry else audit(directory, LAYERS, 4096)
                 except ValueError as error:
                     if not expected or expected not in str(error):
                         raise

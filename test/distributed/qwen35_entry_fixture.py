@@ -8,12 +8,77 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 
 def send(channel, message):
     """/** 将本次模拟的 JSON 应答按常驻会话格式封装。 */"""
     data = json.dumps(message).encode()
     channel.sendall(struct.pack("!I", len(data)) + data)
+
+
+def deadline_responses(channel, model, report, cache, receive, reader):
+    """/**
+     * 检查原始外层时限和取消帧，模拟到期回执，再用同一连接交付下一次生成。
+     * @param channel 常驻协议套接字，生命周期由调用者管理。
+     * @param model 当前用例目录，保存实际接收到的消息。
+     * @param report 模拟后端和 Worker 身份。
+     * @param cache 已清理的本请求占用证据。
+     * @param receive 读取一个完整 JSON 帧。
+     * @param reader 供非法应答场景确认客户端断开。
+     */"""
+    mode = model.name.removeprefix("mux_round_deadline_")
+    if mode == "capability":
+        reader.read(1)
+        return
+    a = receive()
+    (model / "first.json").write_text(json.dumps(a))
+    (model / "first").touch()
+    if a["id"] != 1 or a["op"] != "generate" or "deadline_ns" in a["request"]:
+        raise ValueError("unexpected submission")
+    ns = a.get("deadline_ns")
+    if mode in ("legacy", "unsolicited"):
+        if ns is not None:
+            raise ValueError("unexpected deadline")
+    elif not isinstance(ns, str) or ns != str(int(ns)) or int(ns) <= 0:
+        raise ValueError("missing monotonic deadline")
+
+    result = dict(report, event="result", id=1, uuid=a["uuid"], request=a["request"], status="FAIL",
+                  reusable=True, steps=[], admitted=False, cache_after_error=cache, cancelled=False)
+    if mode in ("cancel", "legacy"):
+        if receive() != dict(op="cancel", id=1, uuid=a["uuid"]):
+            raise ValueError("missing cancellation")
+        result.update(error="request cancelled", cancelled=True)
+    else:
+        result.update(error="request deadline exceeded", finish_reason="timeout", deadline_ns=ns)
+        if mode == "partial":
+            result.update(steps=[dict(token_id=2)], admitted=True)
+            send(channel, dict(event="token", id=1, uuid=a["uuid"], index=0, token_id=2))
+        if mode in ("http", "partial"):
+            time.sleep(max(0, (int(ns) - time.monotonic_ns()) / 1e9) + 0.03)
+        if mode == "cleanup":
+            result.update(reusable=False, request_cleanup=dict(uuid=a["uuid"], generation="1",
+                          finish_reason="timeout", error="release failed"))
+            result.pop("cache_after_error")
+        if mode == "no_cache":
+            result.pop("cache_after_error")
+        if mode == "missing":
+            result.pop("finish_reason")
+        changes = {"mismatch": dict(deadline_ns="2"), "conflict": dict(cancelled=True),
+                   "unallocated": dict(steps=[dict(token_id=1)]), "bad_flag": dict(admitted=0)}
+        result.update(changes.get(mode, {}))
+    send(channel, result)
+    if mode not in ("http", "partial", "legacy", "cancel") and not mode.startswith("invalid_"):
+        reader.read(1)
+        return
+    b = receive()
+    if b["op"] != "generate" or b["id"] != 2 or b["uuid"] == a["uuid"]:
+        raise ValueError("unexpected cancellation or sequence after timeout")
+    send(channel, dict(report, event="result", id=2, uuid=b["uuid"], request=b["request"],
+                       token_ids=[4], finish_reason="length", reusable=True, cache_after_generate=cache))
+    if receive() != dict(op="shutdown", id=3):
+        raise ValueError("unexpected trailing frame")
+    send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
 def concurrent(channel, model, report, cache):
@@ -26,12 +91,16 @@ def concurrent(channel, model, report, cache):
         ready["kv_capacity"] = dict(page_tokens=128, max_available_pages=16)
     if case == "mux_round_no_mux":
         ready["session_multiplex"] = 0
+    if case.startswith("mux_round_deadline_") and case != "mux_round_deadline_legacy":
+        ready["request_deadline"] = True if case.endswith("_capability") else "monotonic_ns"
     send(channel, ready)
     with channel.makefile("rb") as reader:
         def receive():
             size = struct.unpack("!I", reader.read(4))[0]
             return json.loads(reader.read(size))
 
+        if case.startswith("mux_round_deadline_"):
+            return deadline_responses(channel, model, report, cache, receive, reader)
         a = receive()
         (model / "first").touch()
         b = receive()

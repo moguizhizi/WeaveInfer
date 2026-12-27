@@ -61,6 +61,10 @@ elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
     runner=run_http_admission.py
+elif [[ ${1:-} == --deadline-only ]]; then
+    shift
+    name=request_deadline
+    runner=run_request_deadline.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io

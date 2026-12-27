@@ -622,6 +622,185 @@ void CheckInFlight(bool release, json11::Json::object &report) {
 }
 
 /**
+ * 通过正式计时和组批入口验证请求到期时的输出、在途回执和归还次序。
+ * @param mode 只运行指定的主机用例。通信回执由本线程在观察到到期处理后发布。
+ * @param report 保存实际交付顺序、等待次数及隔离证据。
+ */
+void CheckDeadline(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Json = json11::Json;
+    using namespace std::chrono_literals;
+    if (mode == "deadline_wire") {
+        const auto large = session::RequestDeadline(Json::object{{"deadline_ns", "9007199254740993"}});
+        Require(std::chrono::duration_cast<std::chrono::nanoseconds>(large.time_since_epoch()).count() ==
+                9007199254740993LL, "rounded deadline");
+        Require(session::RequestDeadline(Json::object{}) == Clock::time_point::max(), "unexpected default");
+        for (const auto &value : Json::array{0, true, "", "01", "0", "-1", "+1", "1 ", "1.0",
+                                             "9223372036854775807", "9223372036854775808"}) {
+            try {
+                session::RequestDeadline(Json::object{{"deadline_ns", value}});
+            } catch (const std::invalid_argument &) {
+                continue;
+            }
+            throw std::runtime_error("bad deadline accepted");
+        }
+        return;
+    }
+    if (mode == "deadline_index") {
+        AdmissionQueue queue({true, 0, 5000});
+        AdmissionTicket a{RequestPriority("-2"), 1}, b{RequestPriority("1"), 2};
+        const auto now = Clock::now();
+        a.deadline = b.deadline = now + 1s;
+        queue.Insert(b, now);
+        queue.Insert(a, now);
+        Require(queue.Earliest().second == 1, "lost equal deadline");
+        queue.Remove(a, now);
+        Require(queue.Earliest().second == 2, "lost successor");
+        queue.Insert(a, now + 100ms);
+        queue.Remove(b, now + 100ms);
+        Require(queue.Earliest().first == now + 1s, "requeue extended deadline");
+        queue.Remove(a, now + 200ms);
+        Require(!queue.Earliest().second, "retained obsolete deadline");
+        return;
+    }
+
+    const bool waiting = mode == "deadline_wait", trace = mode == "deadline_trace";
+    const bool cancelled = mode == "deadline_cancel", cleanup = mode == "deadline_cleanup";
+    const bool expired = mode == "deadline_expired" || cancelled;
+    Require(waiting || trace || expired || cleanup || mode == "deadline_running", "unknown deadline case");
+    SessionPair stream(SOCK_STREAM);
+    ServiceIO io(stream.fds[0], -1);
+    std::set<uint32_t> held;
+    std::vector<uint32_t> sent, delivered, tokens;
+    std::shared_ptr<WorkerReceipt> submission;
+    std::promise<std::vector<ExecutorReply>> response;
+    std::vector<ExecutorReply> replies;
+    const uint32_t target = waiting || trace ? 2 : 1;
+    bool confirmed = false, failed = false;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 8;
+        else if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(!expired && held.insert(id).second, "unexpected allocation");
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Require(confirmed && held.count(id) && cmd.reason == (id == target ?
+                    FinishReason::TIMEOUT : FinishReason::LENGTH), "wrong or premature end");
+            if (cleanup) throw std::runtime_error("deadline release failed");
+            held.erase(id);
+        } else Require(cmd.op == ExecutorOp::UnloadModel && held.empty(), "unexpected command");
+        return reply;
+    };
+    backend.batch = [](const auto &) -> std::vector<ExecutorReply> { throw std::runtime_error("sync batch"); };
+    backend.batchAsync = [&](const auto &plans, auto receipt) {
+        Require(!submission && !expired, "unexpected compute");
+        submission = receipt;
+        for (const auto &plan : plans) {
+            const auto id = uint32_t(plan.key.uuid[0] >> 4);
+            Require(held.count(id) && plan.count == 1 && plan.step == 1, "unexpected plan");
+            sent.push_back(id);
+            ExecutorReply reply{8};
+            reply.computed = reply.usage.slots = reply.usage.pages = 1;
+            reply.token = id + 1;
+            if (plan.trace) reply.logits.resize(8);
+            replies.push_back(std::move(reply));
+        }
+        return response.get_future();
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "deadline", 2048, 0.9, {2, 2048});
+    auto enqueue = [&](uint32_t id, Clock::time_point deadline) {
+        GenerationOptions options;
+        options.maxNewTokens = 1;
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {id}, options,
+                           RequestPriority{}, deadline);
+    };
+    const auto far = Clock::now() + 60s;
+    auto due = Clock::now() + (expired ? -1s : 200ms);
+    enqueue(1, target == 1 ? due : far);
+    if (!expired && !waiting && !cleanup) enqueue(2, target == 2 ? due : far);
+
+    GenerationEvents events;
+    events.wake = io.Signal();
+    events.trace = [&](uint32_t) { return trace; };
+    events.cancelled = [&](uint32_t id) { return cancelled && id == target; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) {
+        Require(confirmed && id != target && token == id + 1, "delivered obsolete token");
+        tokens.push_back(id);
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!held.count(id) && result.admitted == !(id == target && (waiting || expired)), "wrong release");
+        if (id == target) {
+            Require(Clock::now() >= due && result.tokenIds.empty() && result.finishReason ==
+                    (cancelled ? "cancelled" : "timeout") && !error.empty(), "wrong expiry");
+            if (waiting) Require(!confirmed, "waiting item blocked on compute");
+        } else Require(error.empty() && result.finishReason == "length" &&
+                       result.tokenIds == std::vector<uint32_t>{id + 1}, "peer result lost");
+        delivered.push_back(id);
+    };
+    events.cleanupFailed = [&](uint32_t id, const std::string &error) {
+        Require(cleanup && id == target && error == "request deadline exceeded", "lost timeout before cleanup");
+        failed = true;
+    };
+    int waits = 0;
+    events.wait = [&](const WorkerReceipt &receipt, Clock::time_point deadline) {
+        Require(++waits <= 3 && &receipt == submission.get(), "wrong receipt or repeated expired deadline");
+        if (waiting && waits == 1) {
+            Require(deadline == far, "initial deadline");
+            due = Clock::now() + 40ms;
+            enqueue(2, due);
+            return false;
+        }
+        if (waits == (waiting ? 2 : 1)) {
+            Require(deadline == due, "nearest deadline skipped");
+            auto unrelated = std::async(std::launch::async, [&] {
+                for (int i = 0; i < 3; ++i) {
+                    std::this_thread::sleep_for(3ms);
+                    io.Signal()->available.notify_one();
+                }
+            });
+            Require(!io.WaitWorker(receipt, deadline) && Clock::now() >= due, "early receipt");
+            unrelated.get();
+            return false;
+        }
+        Require(deadline == (cleanup ? Clock::time_point::max() : far), "stale deadline");
+        response.set_value(std::move(replies));
+        submission->Publish();
+        confirmed = io.WaitWorker(receipt, Clock::now());
+        Require(confirmed, "lost receipt after timeout");
+        return true;
+    };
+    try {
+        generation.Advance(events);
+        Require(!cleanup, "released without confirmation");
+        generation.RequireIdle();
+        generation.Unload();
+    } catch (const std::runtime_error &error) {
+        if (!cleanup || std::string(error.what()) != "deadline release failed") throw;
+        const auto failure = generation.CleanupFailure();
+        Require(failed && failure && failure->finishReason == "timeout" && held.count(target) &&
+                delivered.empty() && tokens.empty(), "lost cleanup error or reused slot");
+        report["failure"] = failure->error;
+    }
+    Require(waits == (expired ? 0 : waiting ? 3 : 2), "incorrect deadline wakeups");
+    if (expired) Require(sent.empty() && tokens.empty() && delivered == std::vector<uint32_t>{1}, "expired plan");
+    else if (!cleanup) {
+        Require(sent == (waiting || trace ? std::vector<uint32_t>{1} : std::vector<uint32_t>{1, 2}) &&
+                tokens == std::vector<uint32_t>{3 - target} &&
+                delivered == (waiting ? std::vector<uint32_t>{2, 1} : std::vector<uint32_t>{1, 2}), "wrong order");
+    }
+    Json::array order;
+    for (auto id : delivered) order.emplace_back(int(id));
+    report["order"] = std::move(order);
+    report["waits"] = waits;
+}
+
+/**
  * 验证正式服务交接区的条件等待和计时边界。每个分支只运行一个故障或成功场景。
  * @param mode 场景名。
  * @param report 保存等待对象与实际回执证据，不采集 GPU 性能。
@@ -1444,6 +1623,16 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("deadline_", 0) == 0) {
+        Require(options.controlOnly, "deadline checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "host monotonic deadline and worker receipts; no tensor output";
+        CheckDeadline(caseName, report);
+        Require(OpenFdCount() == baseline, "deadline check leaked descriptors");
+        report["deadline_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("wake_", 0) == 0) {
         Require(options.controlOnly, "scheduler checks require control-only");
         const int baseline = OpenFdCount();

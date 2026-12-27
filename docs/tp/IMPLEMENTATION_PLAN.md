@@ -213,7 +213,7 @@ test/distributed/launch_qwen35_process.sh --config-only --build "$BUILD"
 **验证范围**
 
 - 夹具与入口共 13 例。7 组小型权重覆盖单文件、多文件、两种文本前缀、层序变化、绑定与独立输出头，以及 TP2 的词表不均分和 KV 头复制。另有 6 例校验读取线程参数。此组不调用原生程序。
-- 主机检查器 `weaveinfer_qwen35_weight_check` 共 19 例。7 组权重分别用 1 和 3 个读取线程，核对实际读取区间、顺序和原始字节。另查暂存上限、文件大小变化、切片越界、卷积核不完整和写入失败。
+- 主机检查器 `weaveinfer_qwen35_weight_check` 共 23 例。7 组权重分别用 1 和 3 个读取线程，核对实际读取区间、顺序和原始字节。另查暂存上限、文件大小变化、切片越界、卷积核不完整、写入失败和[四种词表布局错误](#tp-vocabulary)。
 - 设备检查器 `weaveinfer_qwen35_device_check` 指定单卡时运行 6 例，指定两张卡时共 14 例。分别使用 3 组或 7 组权重和两档读取线程数，逐个 Rank 核对转换后字节、存储位置和词表别名。TP2 检查分别在指定设备加载对应分片，不执行通信、联合前向或生成。实际 TP1 模型仍须按[第 4.1 节](#tp1-delivery)验证预热和生成。
 
 使用已有检查器，按验证范围分别启动。设备编号按进程可见顺序填写，`ARCH` 记录实际编译架构。
@@ -1277,3 +1277,19 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [启动](../../test/distributed/run_qwen35_index.py)和[记录核对](../../test/distributed/run_device_sampling.py)，Python | 另行推导两次准入对应的代次、上下文、固定参数和抽样整数。第二代的首次采样来自重算后的 Prefill，不能引用第一代的 Decode 槽。两请求均须取得三次有效结果，中间重算段不得额外取数 |
 
 沿用第 6.23 节的 Bash 后台入口 `--device-sampling-only`。[合成记录](../../project/TODO.md#tp-04o4f)刻意让每步只可能选出 ID 0，检查结果相同但抽样序列已错位的情况。[设备检查](../../project/TODO.md#tp-04o4g)增加 `random_reentry`，依赖已有的 `weaveinfer_qwen35_index_check` 和正式 Worker。该检查由已知计划触发抢占，自动选择抢占对象和端到端生成质量分别验收。
+
+## 七、普通 TP 的多卡执行
+
+<a id="tp-vocabulary"></a>
+
+### 7.1 输入和输出共用词表行映射
+
+[设计第 15.6 节](QWEN35_PROCESS_MIGRATION.md#lm-head-layout)要求同一 Token 的查表和输出投影归同一张卡。以 TP2 切分 15 行为例，Rank 0 读取全局行 0～7，Rank 1 读取 8～14。Rank 1 的本地行 0 对应 ID 8。若通信缓冲区按 8 行对齐，末行没有对应的全局 ID。
+
+| 模块与语言 | 交付范围 |
+| --- | --- |
+| [公共词表映射](../../include/distributed/vocabulary.h)，C++ | 按副本内 TP 规模和 Rank 生成连续区间，分别记录全局行数、起点、有效行数和物理行数。区分本卡、其他卡和非法 ID，拒绝把本地填充行还原为 Token |
+| [稠密权重计划](../../src/distributed/qwen35_checkpoint.cpp)与[执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 文件和本卡权重均紧凑存储。输入、输出和加载回执使用同一份映射。并发读取前核对 Rank、目标形状和源行列。执行器另查实际设备张量、别名和本卡尺寸。仅行映射一致不代表两份权重共享显存 |
+| [加载检查器](../../test/distributed/qwen35_weight_check.cpp)，C++ 与 [Python 参考](../../test/distributed/run_qwen35_weights.py) | 沿用第 4.5 节 Bash 后台入口。Python 独立列举预期 ID 和形状。原生检查器保存逐行映射，主机模式另注入错误 Rank、错误物理行数、隐藏维度缺列及独立输出头错行，要求写入次数为零 |
+
+[夹具](../../project/TODO.md#tp-04ag1)、[主机原生检查](../../project/TODO.md#tp-04ag2)与[设备加载](../../project/TODO.md#tp-04ag)分别验收。仅验证分片不能开启多卡生成。查表合并见 [TP-01](../../project/TODO.md#tp-01)，输出填充排除见 [TP-04Ob1](../../project/TODO.md#tp-04ob1)。

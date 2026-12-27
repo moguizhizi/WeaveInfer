@@ -18,7 +18,7 @@ import uuid
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .qwen3_process_chat import BACKEND, QWEN35_BACKEND, model_backend
+from .qwen3_process_chat import BACKEND, QWEN35_BACKEND, check_qwen35_process, model_backend
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -274,7 +274,9 @@ class Qwen3ProcessSession:
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
                 workers = self.ready.get("workers", [])
-                if (len(workers) != len(self.devices) or
+                if self.backend == QWEN35_BACKEND:
+                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True)
+                elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
                         for rank, (w, device) in enumerate(zip(workers, self.devices))) or
@@ -475,6 +477,10 @@ class Qwen3ProcessSession:
                 if (self.shutdown.get("event") != "shutdown" or self.shutdown.get("status") != "PASS" or
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
+                if self.backend == QWEN35_BACKEND:
+                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False)
+                    if self.shutdown["workers"] != self._workers:
+                        raise RuntimeError("Qwen3.5 worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))
                 self._check_graph(self.shutdown, reset=True)
                 if wait_case(self._process, min(30, self.timeout)) != 0:

@@ -748,7 +748,8 @@ def main():
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
-                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization) as session:
+                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization,
+                                online=True) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
                                request_timeout=args.request_timeout)

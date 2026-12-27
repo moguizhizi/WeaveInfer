@@ -670,7 +670,9 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("invalid/duplicate worker arguments");
             }
         }
-        if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") || args.at("--control-fd") != uint64_t(kWorkerFd) ||
+        if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
+                           args.count("--report-device-memory") || args.at("--control-fd") != uint64_t(kWorkerFd) ||
+            (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||
             args.at("--control-only") > 1 || args.at("--cuda-graph") > 1 || args.at("--custom-allreduce") > 1 ||
@@ -745,6 +747,7 @@ int main(int argc, char **argv) {
         int cudaVersion = 0;
         int ncclVersion = 0;
         std::string deviceName = "control-only (no GPU)";
+        uint64_t deviceTotal = 0;
         std::vector<uint8_t> deviceUuid(16, 0);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!runtime.controlOnly) {
@@ -753,12 +756,17 @@ int main(int argc, char **argv) {
             CheckCuda(cudaRuntimeGetVersion(&cudaVersion));
             CheckNccl(ncclGetVersion(&ncclVersion));
             deviceName = properties.name;
+            deviceTotal = properties.totalGlobalMem;
             memcpy(deviceUuid.data(), properties.uuid.bytes, deviceUuid.size());
         }
 #endif
         Put32(hello, static_cast<uint32_t>(cudaVersion));
         Put32(hello, static_cast<uint32_t>(ncclVersion));
         hello.insert(hello.end(), deviceUuid.begin(), deviceUuid.end());
+        if (args.count("--report-device-memory")) {
+            Put32(hello, kHelloDeviceMemory);
+            Put64(hello, deviceTotal);
+        }
         hello.insert(hello.end(), deviceName.begin(), deviceName.end());
         Send(kWorkerFd, {Kind::Hello, session, 0, hello}, Clock::now() + std::chrono::seconds(10));
 

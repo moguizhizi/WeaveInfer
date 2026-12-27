@@ -223,6 +223,7 @@ class ProcessTPModel:
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self.backend == QWEN35_BACKEND:
             session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
+            session_options['online'] = getattr(args, 'command', None) in ('serve', 'server')
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
         if moe:
             from contextlib import nullcontext

@@ -58,7 +58,8 @@ def gpu_memory_utilization(backend, value):
     return float(value)
 
 
-def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION):
+def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
+                         online=False):
     """/**
      * 核对稠密 TP1 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
@@ -66,6 +67,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param coordinator_pid 本次启动的原生子进程 PID，不能使用应答值代替。
      * @param live 仅在常驻会话启动时核对 Worker 所属的进程组。收尾后不再查询已回收的 PID。
      * @param utilization 本次启动要求的每卡显存比例，旧协调器仅兼容默认值。
+     * @param online 服务入口显式下发在线场景，离线调用兼容没有初始档位的旧应答。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     if (report.get("backend") != QWEN35_BACKEND or report.get("model_type") != "qwen3_5"
@@ -97,6 +99,16 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         matches = False
     if not matches:
         raise RuntimeError("Qwen3.5 GPU memory utilization mismatch")
+    if online or "startup_candidate" in report:
+        candidate = report.get("startup_candidate")
+        if not isinstance(candidate, dict) or candidate.get("mode") != ("online" if online else "offline"):
+            raise RuntimeError("Qwen3.5 startup schedule mode mismatch")
+        total = candidate.get("device_total_bytes")
+        if (not isinstance(total, str) or not 1 <= len(total) <= 20 or not total.isascii() or
+                not total.isdecimal() or not 0 < int(total) < 1 << 64 or
+                any(type(candidate.get(k)) is not int or not 0 < candidate[k] <= 2147483647
+                    for k in ("max_batch", "max_batched_tokens"))):
+            raise RuntimeError("invalid Qwen3.5 startup candidate")
 
 
 def validate_request(request, vocab):

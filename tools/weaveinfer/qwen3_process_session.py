@@ -79,7 +79,7 @@ class Qwen3ProcessSession:
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
-                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION):
+                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -89,6 +89,9 @@ class Qwen3ProcessSession:
         self.devices = device_ids
         self.backend = model_backend(self.model)  # 调用与应答都必须命中同一后端。
         self.utilization = gpu_memory_utilization(self.backend, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
+        if type(online) is not bool:
+            raise ValueError("online must be boolean")
+        self.online = online  # 仅服务入口置真。离线聊天也可使用常驻会话，不能用是否常驻推断场景。
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -267,6 +270,8 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self.backend == QWEN35_BACKEND:
                     command += ["--model-type", "qwen3_5"]
+                    if self.online:
+                        command += ["--schedule-mode", "online"]
                     if self.utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
                         command += ["--gpu-memory-utilization", str(self.utilization)]
                     if self.chunked_prefill_size > 0:
@@ -312,7 +317,7 @@ class Qwen3ProcessSession:
                 workers = self.ready.get("workers", [])
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
-                                        utilization=self.utilization)
+                                        utilization=self.utilization, online=self.online)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
@@ -521,7 +526,9 @@ class Qwen3ProcessSession:
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
-                                        utilization=self.utilization)
+                                        utilization=self.utilization, online=self.online)
+                    if self.shutdown.get("startup_candidate") != self.ready.get("startup_candidate"):
+                        raise RuntimeError("Qwen3.5 startup candidate changed during session")
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))

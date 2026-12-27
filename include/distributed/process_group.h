@@ -16,30 +16,34 @@ namespace distributed {
 
 enum class ProcessGroupState { Stopped, Starting, Ready, Failed, Stopping };
 
+/** 协调进程在创建进程组时复制的启动配置，整个组运行期间固定使用同一份。 */
 struct ProcessGroupOptions {
-    std::string workerPath;
+    std::string workerPath; ///< 本地 Worker 可执行文件路径。
     // CUDA_VISIBLE_DEVICES 生效后的逻辑设备编号，顺序决定 rank。
     std::vector<int> devices;
-    bool controlOnly = false;
-    int startupTimeoutMs = 60000;
-    int operationTimeoutMs = 10000;
-    int shutdownTimeoutMs = 3000;
-    int heartbeatIntervalMs = 1000;
+    bool controlOnly = false; ///< 仅检查协议，不绑定设备或创建通信组。
+    int startupTimeoutMs = 60000; ///< 全组启动超时，毫秒。
+    int operationTimeoutMs = 10000; ///< 普通指令超时，毫秒。
+    int shutdownTimeoutMs = 3000; ///< 退出确认超时，毫秒。
+    int heartbeatIntervalMs = 1000; ///< 两次存活探测的间隔，毫秒。
     // 组内全部 worker 使用相同 Decode Graph 模式；不支持与 controlOnly 组合。
     bool cudaGraph = false;
     bool customAllReduce = false; // 严格要求双卡 P2P；大消息显式走 NCCL。
     bool prefixCache = false; // TP 组或独立 Attention 副本复用 FT 完整页。
     bool batchInvariant = false; // 固定 SM70 专家 GEMM，组生命周期内不可切换。
     uint32_t pageSize = 0, cacheTokens = 0; // 0 沿用默认页长和容量，EP 默认按上下文上限建池。
+    bool reportDeviceMemory = false; ///< 启动规划需要逐卡总量时启用 Hello 扩展，不影响旧入口。
 };
 
+/** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
 struct ProcessWorkerInfo {
-    int rank;
-    int device;
-    int pid;
-    int cudaRuntimeVersion = 0;
-    int ncclVersion = 0;
-    std::string deviceName;
+    int rank;                    ///< 该 Worker 在当前组内的编号。
+    int device;                  ///< Worker 绑定的可见 CUDA 设备编号。
+    int pid;                     ///< 当前子进程的本机 PID，重启后重新分配。
+    int cudaRuntimeVersion = 0;  ///< 设备绑定后取得的 CUDA Runtime 版本，控制模式为零。
+    int ncclVersion = 0;         ///< Worker 使用的 NCCL 版本，控制模式为零。
+    std::string deviceName;      ///< CUDA 设备名称或控制模式说明。
+    uint64_t deviceTotal{};      ///< 按需上报的单卡总显存字节数，未请求时为零。
 };
 
 struct ProcessModelInfo {

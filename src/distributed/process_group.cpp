@@ -848,6 +848,7 @@ struct ProcessGroup::Impl {
             "--custom-allreduce", options.customAllReduce ? "1" : "0",
             "--prefix-cache", options.prefixCache ? "1" : "0"};
         if (options.batchInvariant) { args.push_back("--batch-invariant"); args.push_back("1"); }
+        if (options.reportDeviceMemory) { args.push_back("--report-device-memory"); args.push_back("1"); }
         if (options.pageSize) { args.push_back("--page-size"); args.push_back(std::to_string(options.pageSize)); }
         if (options.cacheTokens) { args.push_back("--tokens"); args.push_back(std::to_string(options.cacheTokens)); }
         std::vector<char*> argv;
@@ -996,7 +997,8 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         unique.size() != options.devices.size() || *unique.begin() < 0 ||
         options.startupTimeoutMs <= 0 || options.operationTimeoutMs <= 0 ||
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
-        (options.controlOnly && (options.cudaGraph || options.customAllReduce || options.prefixCache || options.batchInvariant)) ||
+        (options.controlOnly && (options.cudaGraph || options.customAllReduce || options.prefixCache ||
+                                 options.batchInvariant || options.reportDeviceMemory)) ||
         (options.customAllReduce && options.devices.size() != 2)) {
         throw std::invalid_argument("invalid process TP worker path, devices or timeout");
     }
@@ -1048,7 +1050,9 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
             }
             child.info.cudaRuntimeVersion = static_cast<int>(Get32(hello.payload, 16));
             child.info.ncclVersion = static_cast<int>(Get32(hello.payload, 20));
-            child.info.deviceName.assign(hello.payload.begin() + 40, hello.payload.end());
+            if (options.reportDeviceMemory) child.info.deviceTotal = HelloDeviceMemory(hello.payload);
+            child.info.deviceName.assign(hello.payload.begin() + (options.reportDeviceMemory ? 52 : 40),
+                                         hello.payload.end());
             std::vector<uint8_t> uuid(hello.payload.begin() + 24, hello.payload.begin() + 40);
             if (!options.controlOnly && !deviceUuids.insert(uuid).second) {
                 throw std::runtime_error("multiple process TP ranks refer to the same CUDA device UUID");

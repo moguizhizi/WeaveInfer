@@ -1,4 +1,5 @@
 #include "distributed/qwen3_generation.h"
+#include "distributed/startup_schedule.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 
@@ -604,6 +605,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
  *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
+ *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -622,7 +624,7 @@ int main(int argc, char **argv) {
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
-                key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" &&
+                key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
@@ -676,6 +678,14 @@ int main(int argc, char **argv) {
         }
 
         ProcessGroupOptions options;
+        auto scheduleMode = ScheduleMode::Offline;
+        if (args.count("--schedule-mode")) {
+            const auto &mode = args.at("--schedule-mode");
+            if (!args.count("--model-type") || (mode != "online" && mode != "offline") ||
+                (mode == "online" && !session))
+                throw std::invalid_argument("invalid --schedule-mode for model executor");
+            if (mode == "online") scheduleMode = ScheduleMode::Online;
+        }
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
@@ -716,17 +726,28 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("expected Qwen3.5 TP1 FP16 Eager, page size 128 and capacity 2048");
             report["backend"] = "qwen35_process_tp1_eager";
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
+            options.reportDeviceMemory = true;
         }
         group.Start(options);
         Json::array workers;
-        for (const auto &worker : group.Workers()) {
+        const auto hardware = group.Workers();
+        for (const auto &worker : hardware) {
             workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
                 {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
         }
         report["workers"] = workers;
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
-            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048, utilization);
+            if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
+            const auto &gpu = hardware.front();
+            const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
+            // 显式进程入口当前仅调度一个活动请求。初始档位只约束单轮计算量，不提前开放多请求。
+            const auto chunkLimit = std::min(chunk ? chunk : 2048u, initial.maxBatchedTokens);
+            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunkLimit, utilization);
+            report["startup_candidate"] = Json::object{
+                {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
+                {"device_total_bytes", std::to_string(gpu.deviceTotal)},
+                {"max_batch", int(initial.maxBatch)}, {"max_batched_tokens", int(initial.maxBatchedTokens)}};
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
             // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。

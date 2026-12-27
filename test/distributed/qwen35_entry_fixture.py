@@ -72,8 +72,11 @@ def main():
     model = Path(args["--model"])
     with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE) as child:
         report = dict(status="PASS", backend="qwen35_process_tp1_eager", execution="eager", model_type="qwen3_5",
+                      gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=[dict(rank=0, device=0, pid=child.pid)])
         (model / "started.json").write_text(json.dumps(report))
+        if model.name == "ratio_missing":
+            report.pop("gpu_memory_utilization")
         if model.name == "same_pid":
             report["workers"][0]["pid"] = os.getpid()
         if model.name in ("wrong_coordinator", "single_wrong_coordinator"):

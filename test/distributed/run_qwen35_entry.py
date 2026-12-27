@@ -17,7 +17,20 @@ from weaveinfer import cli, qwen3_process_server
 from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, check_qwen35_process, prepare_request, run_native
 
 ENTRY = ("run", "chat", "serve", "server", "single")
+# 入口命令、选项名和显存比例。设备模式同时核对本卡实际日志，不只回读命令行。
+RATIOS = {
+    "ratio_default": ("serve", "--gpu-memory-utilization", 0.90),
+    "ratio_custom": ("run", "--gpu-memory-utilization", 0.75),
+    "ratio_alias": ("server", "--gpu_mem_ratio", 0.875),
+    "single_custom": ("single", "", 0.8123456789123456),
+}
 REJECT = {
+    "ratio_zero": (["--gpu-memory-utilization", "0"], "must be in (0, 1]"),
+    "ratio_negative": (["--gpu-memory-utilization", "-0.5"], "must be in (0, 1]"),
+    "ratio_high": (["--gpu-memory-utilization", "1.01"], "must be in (0, 1]"),
+    "ratio_nan": (["--gpu-memory-utilization", "nan"], "must be in (0, 1]"),
+    "ratio_infinite": (["--gpu-memory-utilization", "inf"], "must be in (0, 1]"),
+    "ratio_missing": (["--gpu-memory-utilization", "0.75"], "GPU memory utilization mismatch"),
     "same_pid": ([], "worker identity"),
     "wrong_coordinator": ([], "coordinator identity"),
     "switched_worker": ([], "worker changed during shutdown"),
@@ -69,6 +82,25 @@ def invalid_identity(name):
     raise AssertionError("accepted invalid process identity")
 
 
+def check_budget(report, root, expected, simulated):
+    """/** 核对应答、实际启动参数和 Worker 执行的本卡比例，默认配置保留无扩展命令。 */"""
+    command = shlex.split((root / "command.txt").read_text())
+    option = "--gpu-memory-utilization"
+    if (float(report["gpu_memory_utilization"]) != expected or command.count(option) != int(expected != 0.9)
+            or (option in command and float(command[command.index(option) + 1]) != expected)):
+        raise ValueError("unexpected configured GPU memory utilization")
+    if simulated:
+        return
+    lines = (root / "native.stderr.log").read_text(errors="replace").splitlines()
+    record, = [line for line in lines if line.startswith("WORKER_MEMORY ")]
+    data = {k: int(v) for k, v in (field.split("=") for field in record.split()[1:])}
+    total = data["total"]
+    numerator, denominator = (9, 10) if expected == 0.9 else expected.as_integer_ratio()
+    if total <= 0 or data["gpu"] != 0 or data["engine"] != total * numerator // denominator:
+        raise ValueError("wrong worker memory budget")
+    report["worker_memory"] = data
+
+
 def exercise(name, root, model, binary, worker, tokenizer, simulated):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
@@ -81,16 +113,18 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
      * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
      */"""
-    if name in ("single", "single_wrong_coordinator"):
+    ratio = RATIOS.get(name, (None, None, 0.9))[2]
+    if name in ("single", "single_wrong_coordinator", "single_custom"):
         request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
         try:
-            report = run_native(binary, worker, model, request, "0", root, timeout=600)
+            report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio)
         except RuntimeError as error:
             if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
                 return dict(observed_error=str(error))
             raise
-        if name != "single":
+        if name == "single_wrong_coordinator":
             raise AssertionError("single-shot coordinator mismatch accepted")
+        check_budget(report, root, ratio, simulated)
         if len(report.get("token_ids", [])) != 1 or (simulated and report["token_ids"] != [3]):
             raise ValueError("unexpected single-shot output")
         return report
@@ -107,6 +141,9 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
 
     command = name if name in ENTRY else ("run" if name in ("graph", "tp2", "capacity", "moe", "switched_worker") else "serve")
     flags, reason = REJECT.get(name, ([], None))
+    if name in RATIOS:
+        command, option, ratio = RATIOS[name]
+        flags = [option, str(ratio)]
     argv = ["weaveinfer", command, str(model), "--tp-backend", "process", "--tp", "1",
             "--tp-binary", str(binary), "--tp-worker", str(worker), "--tp-output", str(root / "logs"),
             "--tp-timeout", "600", *flags]
@@ -119,7 +156,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
     except (RuntimeError, ValueError) as error:
         if not reason or reason not in str(error):
             raise
-        if (model / "started.json").exists() != (name in ("same_pid", "wrong_coordinator", "switched_worker")):
+        if (model / "started.json").exists() != (name in ("same_pid", "wrong_coordinator", "switched_worker", "ratio_missing")):
             raise AssertionError("unexpected launch before rejection") from error
         if bool(list(root.glob("logs/*/session/ready.json"))) != (name == "switched_worker"):
             raise AssertionError("unexpected readiness before rejection") from error
@@ -132,6 +169,9 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
     session, = root.glob("logs/*/session")
     report = json.loads((session / "ready.json").read_text())
     shutdown = json.loads((session / "shutdown.json").read_text())
+    check_budget(report, session, ratio, simulated)
+    if float(shutdown["gpu_memory_utilization"]) != ratio:
+        raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
             or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != QWEN35_BACKEND
             or report["model_type"] != "qwen3_5" or report["execution"] != "eager"):
@@ -206,7 +246,11 @@ def main():
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("请使用独立目录")
-    cases = (*ENTRY, "single_wrong_coordinator", *REJECT, *INVALID) if args.fixtures_only else ENTRY
+    native = (*ENTRY, *RATIOS)
+    fixtures = (*native, "single_wrong_coordinator", *REJECT, *INVALID)
+    if len(native) + len(fixtures) > 50 or len(set(fixtures)) != len(fixtures):
+        parser.error("入口用例重复或超过 50 项")
+    cases = fixtures if args.fixtures_only else native
     meta = dict(report_title="Qwen3.5 稠密单卡进程入口", expected_case_count=len(cases),
                 report_description="CLI、HTTP 监听前健康状态和单次入口。模拟应答不代表原生验收。",
                 command=shlex.join([sys.executable, *sys.argv]), git=capture(["git", "rev-parse", "HEAD"]),

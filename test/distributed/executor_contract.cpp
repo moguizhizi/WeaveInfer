@@ -1,5 +1,6 @@
 // 公共执行器协议与生命周期的主机侧契约检查。每次只运行指定用例，无需 CUDA 设备。
 #include "distributed/executor_protocol.h"
+#include "distributed/worker_budget.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
@@ -1129,8 +1130,66 @@ void CheckPreemption(const std::string &name) {
     Require(request.Sampled(key, 4));
 }
 
+/**
+ * 核对加载帧的可选显存比例和 Worker 侧上限。只在加载时发送，旧帧长度保持不变。
+ * @param name 独立主机用例名称，错误按实际用例归档。
+ */
+void CheckUtilization(const std::string &name) {
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.modelType = "qwen3_5";
+    cmd.modelDir = "/tmp/model";
+    const auto legacy = EncodeCommand(cmd);
+    if (name == "util_default") {
+        auto load = DecodeCommand(legacy);
+        Require(legacy.size() == 12 + cmd.modelType.size() + cmd.modelDir.size() &&
+                load.requestSlots == 1 && load.gpuMemoryUtilization == 0.9 &&
+                WorkerEngineLimit(101, load.gpuMemoryUtilization) == 90);
+    } else if (name == "util_slots") {
+        cmd.requestSlots = 8;
+        auto frame = EncodeCommand(cmd);
+        auto load = DecodeCommand(frame);
+        Require(frame.size() == legacy.size() + 4 && load.requestSlots == 8 && load.gpuMemoryUtilization == 0.9);
+    } else if (name == "util_cards") {
+        Require(WorkerEngineLimit(24, 0.75) == 18 && WorkerEngineLimit(80, 0.75) == 60);
+    } else if (name == "util_full") {
+        Require(WorkerEngineLimit(SIZE_MAX, 1.0) == SIZE_MAX);
+    } else if (name == "util_wrong_operation") {
+        ExecutorCommand item{ExecutorOp::ExecuteBatch, {{1}, 1}};
+        item.count = 1;
+        item.gpuMemoryUtilization = 0.75;
+        Reject([&] { EncodeCommand(item); });
+        Reject([&] { EncodePlans({item}); });
+    } else if (name == "util_invalid") {
+        cmd.gpuMemoryUtilization = 1.01;
+        Reject([&] { EncodeCommand(cmd); });
+        Reject([&] { WorkerEngineLimit(128, cmd.gpuMemoryUtilization); });
+    } else {
+        cmd.gpuMemoryUtilization = 0.8123456789123456;
+        if (name == "util_combined") cmd.requestSlots = 7;
+        auto frame = EncodeCommand(cmd);
+        Require(frame.size() == legacy.size() + 16);
+        if (name == "util_roundtrip" || name == "util_combined") {
+            auto load = DecodeCommand(frame);
+            Require(load.requestSlots == cmd.requestSlots && load.gpuMemoryUtilization == cmd.gpuMemoryUtilization);
+            Require(EncodeCommand(load) == frame);
+            return;
+        }
+        if (name == "util_marker") frame[legacy.size() + 4] ^= 1;
+        else if (name == "util_truncated") frame.pop_back();
+        else if (name == "util_nonfinite") std::fill(frame.end() - 8, frame.end(), 0xff);
+        else if (name == "util_redundant") {
+            frame.resize(frame.size() - 8);
+            uint64_t bits;
+            std::memcpy(&bits, &kDefaultGpuMemoryUtilization, sizeof(bits));
+            Put64(frame, bits);
+        } else throw std::invalid_argument("unknown utilization case");
+        Reject([&] { DecodeCommand(frame); });
+    }
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("util_", 0) == 0) return CheckUtilization(name);
     if (name.rfind("history_", 0) == 0) return CheckHistory(name);
     if (name.rfind("preempt_", 0) == 0) return CheckPreemption(name);
     if (name.rfind("phase_", 0) == 0) return CheckPhase(name);

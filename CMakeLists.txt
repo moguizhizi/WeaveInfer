@@ -760,7 +760,7 @@ if (BUILD_PROCESS_TP)
         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
     install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
-        src/distributed/qwen3_generation.cpp)
+        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)
@@ -795,6 +795,7 @@ if (BUILD_PROCESS_TP)
             INSTALL_RPATH "$ORIGIN;$ORIGIN/../nvidia/cuda_runtime/lib;$ORIGIN/../nvidia/nccl/lib")
     endif()
 
+    target_compile_features(weaveinfer_process_tp PUBLIC cxx_std_17)
     add_executable(weaveinfer_tp_check tools/src/tp_check.cpp third_party/json11/json11.cpp)
     target_link_libraries(weaveinfer_tp_check PRIVATE weaveinfer_process_tp)
 

@@ -1,0 +1,292 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace weaveinfer::distributed {
+
+using RequestId = std::array<uint8_t, 16>;
+
+/** 协调器分配的请求身份。抢占重入保留 UUID，重新分配资源时递增代次。 */
+struct RequestKey {
+    RequestId uuid{};       ///< 进程后端内部 UUID，与客户端标识和批内行号无关。
+    uint64_t generation{};  ///< 本次资源分配代次，零无效。
+
+    /** 比较完整身份，禁止迟到指令命中新分配。 */
+    bool operator==(const RequestKey &other) const {
+        return uuid == other.uuid && generation == other.generation;
+    }
+};
+
+/** 生命周期模块选定的结束原因，进入收尾后保持不变。 */
+enum class FinishReason : uint32_t { NONE, EOS, STOP, LENGTH, CANCELLED, TIMEOUT, ERROR };
+/** 仅对实际提交的计算项指定阶段。 */
+enum class Phase : uint32_t { Prefill, Decode };
+/** 错误最小影响范围，执行器无法隔离时扩大到整卡或通信组。 */
+enum class ErrorScope { Operation, Request, Batch, Worker, Group };
+/** 执行器本地错误分类，不依赖错误消息文本。 */
+enum class ExecutorCode {
+    INVALID_ARGUMENT, UNSUPPORTED, MODEL_NOT_REGISTERED, LOAD_FAILED, NOT_READY,
+    REQUEST_EXISTS, REQUEST_NOT_FOUND, GENERATION_MISMATCH, BUSY, RESOURCE_EXHAUSTED,
+    RESTORE_FAILED, INVALID_STATE, COMPUTE_FAILED, COLLECTIVE_FAILED, RELEASE_FAILED,
+    RESOURCE_UNKNOWN, INTERNAL_ERROR
+};
+
+/** 各池独立统计，容量和占用均以本卡为单位。 */
+struct ResourceUsage {
+    uint64_t pages{};  ///< 本卡 KV 逻辑页数，不按层重复计数。
+    uint64_t slots{};  ///< 卷积历史和递归状态共同占用的请求槽位数。
+    uint64_t bytes{};  ///< 单独管理的工作区字节数。
+};
+using ResourceLimits = ResourceUsage;
+
+/** 操作失败时向 Worker 提供已确认的上下文和诊断信息。 */
+struct ExecutorError {
+    ExecutorCode code;                       ///< 框架按错误码决定处置。
+    ErrorScope scope;                        ///< 最小隔离范围。
+    std::string message;                     ///< 诊断信息，不参与控制流。
+    std::optional<RequestKey> key{};          ///< 请求相关时指定原代次。
+    std::optional<int> nativeCode{};          ///< 设备或通信错误码。
+    std::optional<ResourceUsage> usage{};     ///< 已确认的占用，缺失不表示零。
+};
+/** 无额外负载的成功结果。 */
+struct Done {};
+template<class T> using Result = std::variant<T, ExecutorError>;
+
+/** 单消费者完成句柄。Worker 事件循环持有，确认设备访问结束或隔离后才能撤销跟踪。 */
+template<class T> class Completion {
+public:
+    using Poll = std::function<std::optional<Result<T>>()>;
+    /** 用立即完成的结果构造句柄，结果只能取走一次。 */
+    explicit Completion(Result<T> value) : poll([v = std::move(value)]() mutable {
+        return std::optional<Result<T>>(std::move(v));
+    }) {}
+    /** 接收非阻塞检查函数，该函数负责持有设备事件和所需资源。 */
+    explicit Completion(Poll pending) : poll(std::move(pending)) {
+        if (!poll) throw std::invalid_argument("missing completion probe");
+    }
+    Completion(const Completion &) = delete;
+    Completion &operator=(const Completion &) = delete;
+    Completion(Completion &&other) noexcept : poll(std::exchange(other.poll, Poll{})) {}
+    /** 返回已完成的结果。未完成时返回空，重复消费属于调用错误。 */
+    std::optional<Result<T>> TryTake() {
+        if (!poll) throw std::logic_error("completion already consumed");
+        auto value = poll();
+        if (value) poll = {};
+        return value;
+    }
+private:
+    Poll poll;  ///< 仅 Worker 事件循环调用，消费后立即释放捕获的引用。
+};
+
+/** 由当前 Worker 指定本卡在组内的角色。 */
+struct ParallelConfig {
+    int device{};       ///< 进程可见设备号。
+    uint32_t rank{};    ///< 通信组内编号。
+    uint32_t world{1};  ///< 参与该模型副本的 Rank 数。
+};
+/** 加载时固定的运行参数。 */
+struct RuntimeOptions {
+    std::string precision{"float16"};  ///< 权重与激活计算精度。
+    uint32_t pageSize{128};            ///< 每个 KV 页的 Token 数。
+    bool graph{};                      ///< 是否要求图回放。
+    bool prefixCache{};                ///< 是否允许跨请求前缀复用。
+};
+using FeatureSet = std::vector<std::string>;
+/** 由 Worker 转交的本地加载计划。 */
+struct LoadParams {
+    std::string modelDir;       ///< 本机可读取的 HF 目录。
+    std::string modelType;      ///< 注册键，稠密与 MoE 必须分开。
+    ParallelConfig parallel;    ///< 当前设备和组信息。
+    ResourceLimits limits;      ///< 本卡资源上限。
+    RuntimeOptions options;     ///< 模型实例的固定选项。
+    FeatureSet required;        ///< 缺失时拒绝加载的能力。
+};
+/** 模型加载后向协调器报告的实际布局。 */
+struct ModelInfo {
+    std::string modelType;   ///< 已绑定的执行器类型。
+    std::string layerPlanId; ///< 按层号排列的层计划标识。
+    uint32_t vocabSize{};    ///< 全局有效词表长度。
+    uint32_t vocabBegin{};   ///< 本分片词表起始位置。
+    uint32_t vocabCount{};   ///< 有效列数，不计填充。
+    ResourceLimits capacity; ///< 可供本实例使用的额度。
+    FeatureSet enabled;      ///< 当前实际启用的能力。
+};
+using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
+using ContextRef = uint64_t;
+/** 本卡池内的资源引用，不能跨模型实例解释。 */
+struct ResourceRef {
+    std::string pool; ///< 所属资源池。
+    uint64_t id{};    ///< 分配记录编号，不是地址。
+};
+/** 申请恢复的上限及其缓存引用。 */
+struct RestorePlan {
+    uint32_t tokens{};                ///< 期望恢复的完整前缀长度。
+    std::vector<ResourceRef> sources;  ///< 关联页和混合快照。
+};
+/** 初始化时移交输入的只读引用，不触发前向。 */
+struct BeginParams {
+    RequestKey key;                    ///< 本次分配身份。
+    TokenBufferRef input;              ///< 保留至最后一次计算使用完毕。
+    uint32_t positionBegin{};          ///< 绝对位置起点。
+    uint32_t capacityTokens{};         ///< 请求逻辑位置上限。
+    std::optional<RestorePlan> restore; ///< 未指定时从头计算。
+};
+/** 仅报告已经确认的本卡恢复进度。 */
+struct BeginInfo {
+    RequestKey key;             ///< 原初始化身份。
+    ContextRef context{};       ///< 执行器内的非零上下文编号。
+    uint32_t restoredTokens{};  ///< 真实恢复位置，未命中为零。
+    ResourceUsage usage;        ///< 初始占用。
+};
+/** 有序批次中的一个连续计算区间。 */
+struct BatchItem {
+    RequestKey key;                      ///< 请求和分配代次。
+    ContextRef context{};                ///< 本模型实例内的请求上下文。
+    Phase phase{};                       ///< Prefill 或 Decode。
+    uint32_t offset{};                    ///< 批内起点。
+    uint32_t count{};                     ///< 本次实际计算的 Token 数。
+    uint32_t start{};                     ///< 请求内起点。
+    std::optional<uint64_t> sampleStep;   ///< 末位置需要采样时指定从 1 起的生成步。
+    std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
+};
+/** 只在 Worker 内传递的设备内存及其等待依赖。 */
+struct DeviceBuffer {
+    std::shared_ptr<const void> data; ///< 持有底层存储，直到所有消费者完成。
+    uint64_t bytes{};                 ///< 有效字节长度。
+    std::function<void()> wait;       ///< 读取前建立依赖，已就绪时可省略。
+};
+/** 有序执行计划。显式设备输入为空时由执行器从本卡请求记录组装。 */
+struct BatchInput {
+    std::vector<BatchItem> items; ///< 覆盖批内所有输入位置。
+    TokenBufferRef localTokens{}; ///< 本卡已采样的输入 ID，单卡同步路径使用。
+    DeviceBuffer tokens{};        ///< 可选 uint32[T]。
+    DeviceBuffer positions{};     ///< 对应的 uint32[T]。
+};
+/** 将采样行映射到请求的某次生成。 */
+struct SampleRow {
+    RequestKey key;  ///< 原分配身份。
+    uint64_t step;   ///< 从 1 开始的生成步。
+};
+/** 本卡 FP32 分数矩阵，按行存储，有效列从 0 开始。 */
+struct LogitsView {
+    DeviceBuffer buffer;         ///< 分数引用及设备依赖。
+    uint32_t stride{};           ///< 一行物理跨度，以 float 计。
+    uint32_t vocabBegin{};       ///< 全局起始 ID。
+    uint32_t vocabCount{};       ///< 本地有效列数。
+    std::vector<SampleRow> rows; ///< 逐行身份与生成步。
+};
+/** 仅在前向结束时报告的计算进度，采样进度另计。 */
+struct ItemProgress {
+    uint32_t start{};                  ///< 请求内起点。
+    uint32_t count{};                  ///< 完成的位置数。
+    ResourceUsage allocated;           ///< 新增资源。
+    ResourceUsage released;            ///< 已归还资源。
+    std::optional<uint32_t> logitsRow; ///< 在分数矩阵内的行号。
+};
+/** 原任务顺序下的结果，允许独立报告单项故障。 */
+struct BatchReport {
+    std::vector<std::pair<RequestKey, Result<ItemProgress>>> items; ///< 逐项已确认进度。
+};
+/** 提交成功仍需跟踪设备完成结果。 */
+struct BatchSubmission {
+    std::optional<LogitsView> logits;   ///< 无采样任务时留空。
+    Completion<BatchReport> completion; ///< 末次访问完成前保留。
+};
+/** 仅对已经进入收尾的请求调用。 */
+struct EndParams {
+    RequestKey key;       ///< 待释放分配。
+    FinishReason reason;  ///< 已确定的结束原因。
+};
+/** 本卡实际完成的归还与解除引用。 */
+struct ReleaseInfo {
+    RequestKey key;                     ///< 已完成的代次。
+    std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
+    std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
+};
+/** 明确指定查询范围，避免正常执行隐式查询全组。 */
+enum class QueryScope { Model, Request, Resources };
+/** 指定本卡只读查询目标。 */
+struct StateQuery {
+    QueryScope scope;                    ///< 查询对象。
+    std::optional<RequestId> uuid{};      ///< 查请求时必填。
+    std::optional<uint64_t> generation{}; ///< 需要限定代次时指定。
+};
+/** 只读的已完成位置，禁止据此覆盖协调器状态。 */
+struct RequestProgress {
+    RequestKey key;     ///< 实际持有的分配。
+    uint32_t tokens{};  ///< 已计算的 Token 数。
+};
+/** 查询返回的模型及其本卡占用。 */
+struct StateSnapshot {
+    bool loaded{};                           ///< 实例是否已就绪。
+    std::optional<RequestProgress> request;   ///< 指定请求的进度。
+    std::optional<ResourceUsage> usage;       ///< 所查询的占用。
+};
+/** 明确选择整库。 */
+struct AllPrefixes {};
+/** 只对指定命名空间和前缀清理。 */
+struct PrefixRange {
+    std::string name;     ///< 前缀命名空间。
+    TokenBufferRef input; ///< 目标 Token 前缀。
+};
+/** 关联的 KV 与模型快照同时失效。 */
+enum class CacheKind { Prefix };
+/** 显式清理范围，缺少选择时不允许扩大为全部。 */
+struct ClearParams {
+    CacheKind kind;                               ///< 要清理的缓存类型。
+    std::variant<PrefixRange, AllPrefixes> scope;  ///< 默认空范围无效。
+};
+/** 本卡清理的实际结果。 */
+struct ClearInfo {
+    uint64_t invalidatedEntries{}; ///< 已失效条目。
+    uint64_t reclaimedPages{};     ///< 已回收页。
+    uint64_t protectedPages{};     ///< 尚被引用的页。
+};
+
+/** 每个 GPU Worker 独占一个模型执行器，管理本卡权重、上下文及前向计算。 */
+class IModelExecutor {
+public:
+    virtual ~IModelExecutor() = default;
+    virtual Result<ModelInfo> LoadModel(const LoadParams &params) = 0;
+    virtual Completion<BeginInfo> BeginRequest(BeginParams params) = 0;
+    virtual Result<BatchSubmission> ExecuteBatch(BatchInput input) = 0;
+    virtual Completion<ReleaseInfo> EndRequest(EndParams params) = 0;
+    virtual Result<StateSnapshot> QueryState(const StateQuery &query) const = 0;
+    virtual Result<ClearInfo> ClearCache(const ClearParams &params) = 0;
+    virtual Result<Done> UnloadModel() = 0;
+};
+
+/** Worker 启动时显式注册，构造器不加载权重。 */
+class ExecutorRegistry {
+public:
+    using Factory = std::function<std::unique_ptr<IModelExecutor>()>;
+    /** 拒绝重复或无效注册，保留原有工厂。 */
+    void Register(std::string type, Factory create) {
+        if (type.empty() || !create || !factories.emplace(std::move(type), std::move(create)).second)
+            throw std::invalid_argument("invalid or duplicate executor registration");
+    }
+    /** 按精确类型选择，未注册时不尝试其他架构。 */
+    Result<std::unique_ptr<IModelExecutor>> Create(const std::string &type) const {
+        auto it = factories.find(type);
+        if (it == factories.end())
+            return ExecutorError{ExecutorCode::MODEL_NOT_REGISTERED, ErrorScope::Operation, type};
+        auto instance = it->second();
+        if (!instance)
+            return ExecutorError{ExecutorCode::INTERNAL_ERROR, ErrorScope::Worker, "empty executor"};
+        return Result<std::unique_ptr<IModelExecutor>>(std::move(instance));
+    }
+private:
+    std::map<std::string, Factory> factories; ///< 注册结束后只读，每次加载创建新实例。
+};
+
+} // namespace weaveinfer::distributed

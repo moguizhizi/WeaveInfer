@@ -1,6 +1,7 @@
 #ifndef WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
+#include "distributed/executor_command.h"
 
 #include <cstdint>
 #include <functional>
@@ -144,6 +145,13 @@ public:
      * @return 正常返回表示整组响应成功；超时或协议错误抛异常并终止整组。
      */
     void Ping();
+
+    /**
+     * 在单卡组提交一条公共模型命令并核对实际应答。
+     * @param command 模型或请求操作，按值编码，设备引用留在 Worker 内。
+     * @return 本卡确认的进度。协议或设备故障时终止组，禁止重放计算。
+     */
+    ExecutorReply ExecuteModel(const ExecutorCommand &command);
 
     /**
      * 执行通信自检，经生产 Sum 路径规约 FP32[count]，按 rank 拼接读回。

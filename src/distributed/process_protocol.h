@@ -30,7 +30,8 @@ enum class Kind : uint32_t {
     QueryQwen3KVUsage, Qwen3KVUsageState, PDStorage, PDStorageResult, PDPrefill, PDPrefillDone,
     BeginCancellable, // 与普通 Begin 负载一致，允许协调器追加一次 CancelReload。
     CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
-    ReloadCancelled   // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
+    ReloadCancelled,  // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
+    ExecutorCommand, ExecutorReply // 公共执行接口，保留所有旧指令编号。
 };
 struct Message {
     Kind kind;

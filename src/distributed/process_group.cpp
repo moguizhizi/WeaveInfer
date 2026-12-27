@@ -2,6 +2,7 @@
 #include "distributed/process_group.h"
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
+#include "executor_protocol.h"
 #include "pd_protocol.h"
 
 #include <algorithm>
@@ -1113,6 +1114,22 @@ std::vector<float> ProcessGroup::CheckAllReduce(uint32_t count, uint32_t salt) {
         return values;
     } catch (const std::exception &e) {
         impl->Fail(e.what());
+        throw std::runtime_error(impl->error);
+    }
+}
+
+ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
+    auto payload = protocol::EncodeCommand(command);
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
+        throw std::logic_error("executor requires a ready TP1 GPU group");
+    try {
+        const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
+        auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
+                                       Clock::now() + std::chrono::milliseconds(timeout));
+        return protocol::DecodeReply(command, messages.at(0).payload);
+    } catch (const std::exception &error) {
+        impl->Fail(error.what());
         throw std::runtime_error(impl->error);
     }
 }

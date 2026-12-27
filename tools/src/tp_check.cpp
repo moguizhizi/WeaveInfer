@@ -1296,12 +1296,127 @@ void CheckRoundStartup(const std::string &mode) {
 }
 
 /**
+ * 模拟多条 Worker 连接，用正式控制协议核对各卡资源。故障只发生在最后一张卡。
+ * @param cmd 协调器下发的非计算指令或抢占归还。
+ * @param local 各卡未注入故障时的基础回执。
+ * @param world 本副本卡数。
+ * @param fault 指定单一字段异常，空值表示完整确认。
+ * @return 正式汇总结果。缺帧、错代或残留占用必须由协议拒绝。
+ */
+ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &local, size_t world,
+                             const std::string &fault = "") {
+    std::vector<protocol::Message> messages;
+    for (size_t rank = 0; rank < world; ++rank) {
+        auto sent = cmd;
+        auto reply = local;
+        if (cmd.op == ExecutorOp::BeginRequest) reply.usage.bytes = 64 + rank;
+        if (rank + 1 == world) {
+            if (fault == "missing") break;
+            if (fault == "occupied") reply.usage.bytes = 1;
+            if (fault == "stale") --sent.key.generation;
+            if (fault == "point") ++sent.release.value().accepted;
+            if (fault == "vocab") ++reply.vocab;
+            if (fault == "slot") reply.usage.slots = 0;
+            if (fault == "sample") reply.token = 1;
+        }
+        messages.push_back({protocol::Kind::ExecutorReply, 11, 8, protocol::EncodeReply(sent, reply, rank)});
+    }
+    return protocol::DecodeGroupControlReply(cmd, messages, world);
+}
+
+/**
+ * 单独检验错误回执和抢占后的生命周期。所有资源均为主机记录。
+ * @param mode 指定一种错误、重复确认或部分保留。
+ * @param world 参与卡数。
+ * @param report 只在核对异常来源后写入证据。
+ */
+void CheckReplicaControl(const std::string &mode, size_t world, json11::Json::object &report) {
+    RequestLifecycle request({1}, world, 3);
+    request.Enqueue();
+    const auto allocate = [&] {
+        request.Admit();
+        const auto key = request.Key();
+        for (size_t rank = 0; rank < world; ++rank) {
+            request.AllocationSubmitted(key, rank);
+            request.Allocated(key, rank);
+        }
+        return key;
+    };
+    auto key = allocate();
+    if (mode == "stale") {
+        request.Preempt(key);
+        ReplicaControl(request.PlanPreemptRelease(), ExecutorReply{32}, world);
+        request.GroupReleased(key);
+        key = allocate();
+        Require(key.generation == 2, "failed to create second generation");
+    }
+    request.Preempt(key);
+    if (mode == "retained") {
+        request.ConfirmRetained(key, world - 1, 0, 0);
+        try { request.PlanPreemptRelease(); }
+        catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "no complete preempted allocation to release", error.what());
+            report["retained"] = true;
+            return;
+        }
+        throw std::runtime_error("released retained resources");
+    }
+    auto cmd = request.PlanPreemptRelease();
+    ExecutorReply reply{32};
+    if (mode == "duplicate") {
+        ReplicaControl(cmd, reply, world);
+        request.GroupReleased(key);
+        request.GroupReleased(key);
+        request.Admit();
+        Require(request.Key().generation == 2 && request.CanInitialize(), "duplicate release changed allocation");
+        report["generation"] = int(request.Key().generation);
+        return;
+    }
+
+    const std::map<std::string, std::string> reasons{
+        {"missing", "incomplete TP control replies"}, {"stale", "executor reply identity mismatch"},
+        {"point", "allocation release progress mismatch"}, {"vocab", "inconsistent TP control progress"},
+        {"slot", "invalid executor progress or usage"}, {"sample", "invalid executor progress or usage"},
+        {"occupied", "invalid executor progress or usage"}, {"query", "expected group control command"}
+    };
+    const auto expected = reasons.at(mode);
+    if (mode == "slot") {
+        cmd = ExecutorCommand{ExecutorOp::BeginRequest, key};
+        reply.usage.slots = 1;
+    } else if (mode == "sample" || mode == "occupied") {
+        cmd = ExecutorCommand{ExecutorOp::EndRequest, key};
+        cmd.reason = FinishReason::LENGTH;
+    } else if (mode == "query") {
+        cmd = ExecutorCommand{ExecutorOp::QueryState, key};
+    }
+    try { ReplicaControl(cmd, reply, world, mode); }
+    catch (const std::exception &error) {
+        const auto prefix = mode == "missing" || mode == "query" ? std::string{} :
+                            "rank=" + std::to_string(world - 1) + " ";
+        Require(error.what() == prefix + expected, error.what());
+        if (mode == "query") {
+            Require(request.AllInUse() && request.Status() == RequestLifecycle::State::Waiting,
+                    "read-only query changed request");
+        } else {
+            request.GroupLost();
+            for (size_t rank = 0; rank < world; ++rank)
+                Require(request.ResourceAt(rank) == RequestLifecycle::Resource::Unknown, "released unknown resource");
+            Require(request.Status() == RequestLifecycle::State::Finishing, "premature completion");
+        }
+        report["failure"] = error.what();
+        return;
+    }
+    throw std::runtime_error("accepted malformed group control");
+}
+
+/**
  * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
  * @param mode 启动、调度、抢占、诊断或异常路径。
  * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
  * @param preview 在明确等到控制线程准备候选后才发布主机回执，复核计划采用与撤销边界。
+ * @param world 模拟连接数。多卡用例逐卡编解码后把正式汇总结果送入调度器。
  */
-void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false) {
+void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false, size_t world = 1) {
     if (mode == "round_slot_retry" || mode == "round_warmup_retry" ||
         mode == "round_fixed" || mode == "round_slot_identity") {
         CheckRoundStartup(mode);
@@ -1330,7 +1445,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
 
     GenerationBackend backend;
-    backend.ranks = 1;
+    backend.ranks = world;
     backend.residentPageTokens = pageTokens;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
@@ -1339,6 +1454,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
         if (cmd.op == ExecutorOp::LoadModel) {
             Require(cmd.requestSlots == 2 && cmd.prefillLimit == chunk, "bad model limits");
             reply.kvPages = preempt || growth || shrink ? 2 : 16;
+            if (world > 1) reply.rankKVPages.assign(world, reply.kvPages);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Require(active.emplace(id, cmd.key.generation).second, "duplicate begin");
             if (cmd.key.generation != 1) {
@@ -1360,10 +1476,14 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
                 ++releases;
             } else {
                 Require(cmd.op == ExecutorOp::EndRequest, "unexpected command");
-                if (endFailure) throw std::runtime_error("injected cleanup failure");
+                if (endFailure) {
+                    if (world > 1) return ReplicaControl(cmd, reply, world, "occupied");
+                    throw std::runtime_error("injected cleanup failure");
+                }
             }
             active.erase(id);
         }
+        if (world > 1 && cmd.op != ExecutorOp::LoadModel) return ReplicaControl(cmd, reply, world);
         return reply;
     };
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
@@ -1387,6 +1507,12 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
         if (mode == "round_bad_position") ++replies.back().computed;
         if (mode == "round_bad_count") replies.pop_back();
         if (mode == "round_sample_cancel") cancelled = true;
+        if (world > 1) {
+            std::vector<protocol::Message> messages;
+            for (size_t rank = 0; rank < world; ++rank)
+                messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
+            return protocol::DecodeGroupPlanReplies(plans, messages, world);
+        }
         return replies;
     };
 
@@ -1490,7 +1616,9 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     if (corrupt || endFailure) {
         std::string detail;
         try { session.Advance(events); } catch (const std::runtime_error &error) { detail = error.what(); }
-        const auto expected = endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
+        const std::string expected = endFailure && world > 1 ?
+            "rank=" + std::to_string(world - 1) + " invalid executor progress or usage" :
+            endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
             "invalid generation batch size" : "invalid generation batch progress";
         Require(detail == expected && finished.empty() && frames.size() == 1, "wrong failure boundary");
         if (preview) Require(drafted == 2 && !adopted && !publish, "candidate survived failed batch");
@@ -1735,6 +1863,20 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         if (caseName == "policy_preempt" || caseName == "policy_tie") RunRoundCase(caseName, report);
         else CheckAdmission(caseName, report);
         report["policy_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("replica2_", 0) == 0 || caseName.rfind("replica4_", 0) == 0) {
+        Require(options.controlOnly, "replica checks require control-only");
+        const auto world = caseName[7] - '0';
+        const auto scenario = caseName.substr(9);
+        const std::set<std::string> rounds{"round_mix", "round_trace", "round_recompute", "round_end_failure",
+                                           "round_requeue_cancel", "wake_preempt_cancel", "round_cancel"};
+        if (rounds.count(scenario)) RunRoundCase(scenario, report, false, world);
+        else CheckReplicaControl(scenario, world, report);
+        report["shape"] = "host TP control and per-worker receipts; no tensor output";
+        report["ranks"] = world;
+        report["replica_verified"] = true;
         report["reaped"] = true;
         return;
     }

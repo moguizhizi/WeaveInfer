@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --replica-control-only ]]; then
+    shift
+    name=replica_control
+    runner=run_replica_control.py
 elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies

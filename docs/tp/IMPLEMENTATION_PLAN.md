@@ -1447,3 +1447,19 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [设备检查器](../../test/distributed/warmup_slots_check.cpp)，C++ 调用 CUDA Runtime 和 NCCL，与 [Python 判定器](../../test/distributed/run_warmup_slots.py) | 覆盖 TP1、TP2、TP4 各卡充足与不足的全部分布。若全部满足，再用每卡编号加一做求和，检查下一次集合通信结果。没有获得许可时必须没有求和结果 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 选择 `--warmup-slots-only`。[合成报告](../../project/TODO.md#tp-04l23h)使用 `--fixtures-only`。[设备确认](../../project/TODO.md#tp-04l23i)使用 `--build <已有构建目录> --architecture <编译架构> --devices 0,1,2,3`。本项覆盖执行器进入预热的条件。真实多卡模型加载和生成仍需接通进程组与服务入口并单独验收。
+
+<a id="tp-dense-group"></a>
+
+### 7.11 多卡进程组执行与指定卡只读查询
+
+Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划。各卡独立持有本地状态。协调器收到有效的逐卡回执后，每项只推进一次。诊断某张卡时，其他卡无需回答，也无需执行额外的集合通信。
+
+| 模块与技术 | 职责及边界 |
+| --- | --- |
+| [进程组](../../src/distributed/process_group.cpp)，C++ | 复用通信线程发送加载、请求、混排批次和收尾指令。多卡查询通过指定 Rank 的连接，核对会话、指令序号和请求代次。明确未命中由调用方处理，通信错误或回执损坏隔离组。多卡广播查询和提前续算在发送前拒绝 |
+| [Worker 入口](../../tools/src/tp_worker.cpp) 和 [公共执行流程](../../src/distributed/executor_worker.cpp)，C++ 调用 CUDA Runtime 与 NCCL | 校验通信组和运行选项，绑定本卡设备及组内编号。各卡使用相同计划，采样结果由根卡反馈。提前续算仍限单卡 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 多卡下将索引、进度、回收和三类状态的可选诊断记录写入各自的 `rank_N` 子目录，避免相同请求互相覆盖。单卡保留原路径 |
+| [设备检查器](../../test/distributed/qwen35_group_check.cpp)，C++，CMake 独立目标 | 真实加载后使 A 先执行 Prefill，再将 A 的 Decode 和 B 的 Prefill 混排。逐卡查询两项资源，归还 A 后让 B 继续执行。核对两次带分数的全词表贪心结果、错误查询后的可用性、归还与卸载 |
+| [报告判定](../../test/distributed/run_qwen35_group.py)，Python 和 [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--model-group-only --fixtures-only` 验证合成证据。设备模式改传 `--build <已有构建目录> --model <权重目录> --architecture <编译架构> --devices 0,1,2,3`，分别检查 TP2 和 TP4 |
+
+[合成证据](../../project/TODO.md#tp-04g2a)与[设备控制流程](../../project/TODO.md#tp-04g2b)分别验收。进程组检查不覆盖生成入口、TP1 输出对照、DP/EP、CUDA Graph 或提前提交多卡 Decode。

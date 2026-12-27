@@ -125,7 +125,7 @@ inline ScheduleCandidate FitSchedule(ScheduleCandidate candidate, ScheduleCandid
 }
 
 /**
- * 在单卡入口选择首个可用组合。每次只重试已经确认的容量不足。
+ * 为单个推理副本选择首个可用组合。多卡先取共同候选，每次只重试已确认的容量不足。
  * @param candidate 合入显式值后的硬件候选。
  * @param batch 用户指定的并发数或 -1，显式设置不允许缩小。
  * @param tokens 用户指定的每轮上限或 -1，显式值不参与降档。

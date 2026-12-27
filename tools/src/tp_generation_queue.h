@@ -71,9 +71,13 @@ inline bool TraceTop5(const Json &request) {
     return request["trace_top5"].bool_value();
 }
 
-/** 仅用于确认无本请求分配的单卡回执，不代表同卡其他请求空闲。 */
-inline Json::array UnallocatedCache() {
-    return {Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}};
+/**
+ * 为从未分配或已完成全组归还的请求构造逐卡回执，不代表其他请求空闲。
+ * @param ranks 当前副本的参与卡数，单卡兼容调用默认为 1。
+ * @return 与 Worker 顺序一致的空占用记录。
+ */
+inline Json::array UnallocatedCache(size_t ranks = 1) {
+    return Json::array(ranks, Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}});
 }
 
 /**
@@ -143,7 +147,7 @@ class WaitingSubmissions {
         Json::object result{{"event", "result"}, {"id", message["id"]}, {"uuid", message["uuid"]},
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
-            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache()}, {"error", reason}};
+            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache(executor.Participants())}, {"error", reason}};
         if (cancelled && events.done) {
             result["finish_reason"] = "cancelled";
             result["request"] = message["request"];

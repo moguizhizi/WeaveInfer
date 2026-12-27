@@ -74,7 +74,7 @@ Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
 /** 核对公共会话的回收确认。兼容协议直接复用各卡收尾回执，避免额外全组查询。 */
 Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter *legacy) {
     executor.RequireIdle();
-    if (!legacy) return UnallocatedCache();
+    if (!legacy) return UnallocatedCache(executor.Participants());
     Json::array states;
     for (const auto &info : legacy->States()) {
         if (info.active || info.tokens || info.capacity || info.positionBegin || info.deviceBytes ||
@@ -388,13 +388,13 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 if (generated.finishReason == "timeout")
                     response["deadline_ns"] = frame["deadline_ns"];
                 response["error"] = error;
-                response["cache_after_error"] = UnallocatedCache();
+                response["cache_after_error"] = UnallocatedCache(executor.Participants());
             } else {
                 Json::array ids;
                 for (auto token : generated.tokenIds) ids.push_back(static_cast<long long>(token));
                 response["token_ids"] = std::move(ids);
                 response["finish_reason"] = generated.finishReason;
-                response["cache_after_generate"] = UnallocatedCache();
+                response["cache_after_generate"] = UnallocatedCache(executor.Participants());
                 response["status"] = "PASS";
             }
             socket.Write(std::move(response));
@@ -424,7 +424,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         const auto op = message["op"].string_value();
         if (op == "shutdown") { shutdownId = id; break; }
         if (op == "pd") {
-            if (!legacy) throw std::invalid_argument("PD unsupported for TP1 executor");
+            if (!legacy) throw std::invalid_argument("PD unsupported for dense Qwen3.5 executor");
             legacy->Invalidate();
             auto response = PDOperation(group, message["request"], pdRandom);
             socket.Write(Json::object{{"event", "pd_result"}, {"id", static_cast<long long>(id)},
@@ -526,8 +526,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
 
 /**
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
- * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
- *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
+ * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
+ *                 --model-type qwen3_5 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
@@ -611,11 +611,11 @@ int main(int argc, char **argv) {
         const auto tokens = args.count("--max-batched-tokens") ?
             ParseScheduleLimit("--max_batched_tokens", args.at("--max-batched-tokens")) : -1;
         if (!args.count("--model-type") && (args.count("--max-batch") || args.count("--max-batched-tokens")))
-            throw std::invalid_argument("schedule limits require the Qwen3.5 TP1 process backend");
+            throw std::invalid_argument("schedule limits require the Qwen3.5 process backend");
         if (!session && batch > 1)
             throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
         if (batch > int32_t(kMaxLocalRequests))
-            throw std::invalid_argument("--max_batch exceeds TP1 request slot capacity");
+            throw std::invalid_argument("--max_batch exceeds replica request slot capacity");
 
         AdmissionPolicy admission;
         if (args.count("--scheduling-policy") || args.count("--admission-lookahead") || args.count("--waiting-protection-ms")) {
@@ -680,21 +680,29 @@ int main(int argc, char **argv) {
             options.devices.push_back(std::stoi(item));
         }
         if (args.count("--model-type")) {
-            if (args.at("--model-type") != "qwen3_5" || options.devices.size() != 1 ||
+            if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
                 options.cudaGraph || options.prefixCache || options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected Qwen3.5 TP1 FP16 Eager, page size 128 and capacity 2048");
-            report["backend"] = "qwen35_process_tp1_eager";
+                throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
+            report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
             options.reportDeviceMemory = true;
         }
         group.Start(options);
         auto describeWorkers = [&] {
             auto hardware = group.Workers();
+            if (hardware.empty() || hardware.size() != options.devices.size())
+                throw std::runtime_error("incomplete worker startup profiles");
             Json::array workers;
             for (const auto &worker : hardware) {
-                workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
-                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
+                const auto rank = workers.size();
+                if (worker.rank != int(rank) || worker.device != options.devices[rank])
+                    throw std::runtime_error("unexpected worker startup order");
+                Json::object profile{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
+                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}};
+                if (options.reportDeviceMemory && hardware.size() > 1)
+                    profile["device_total_bytes"] = std::to_string(worker.deviceTotal);
+                workers.push_back(std::move(profile));
             }
             report["workers"] = workers;
             return hardware;
@@ -702,20 +710,32 @@ int main(int argc, char **argv) {
         auto hardware = describeWorkers();
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
-            if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
-            const auto gpu = hardware.front();
-            const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
-            // 当前 TP1 Eager 路径允许单 Token 的 Prefill。候选并发数不代表已开放的活动名额。
+            const auto original = hardware;
+            // 按实际型号和本卡总量分别选档。同一批计划需在每张卡上成立，不能累加显存或预算。
+            auto total = original.front().deviceTotal;
+            auto initial = InitialSchedule(original.front().deviceName, total, scheduleMode);
+            for (size_t rank = 1; rank < original.size(); ++rank) {
+                const auto &gpu = original[rank];
+                const auto local = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
+                total = std::min(total, gpu.deviceTotal);
+                initial.maxBatch = std::min(initial.maxBatch, local.maxBatch);
+                initial.maxBatchedTokens = std::min(initial.maxBatchedTokens, local.maxBatchedTokens);
+            }
             const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
-                {"device_total_bytes", std::to_string(gpu.deviceTotal)},
+                {"device_total_bytes", std::to_string(total)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
             const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
             Json::array attempts;
             auto load = [&](ScheduleCandidate plan, uint32_t chunkLimit) {
                 Json::object attempt{{"max_batch", int(plan.maxBatch)}, {"max_batched_tokens", int(plan.maxBatchedTokens)},
                                      {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
+                if (hardware.size() > 1) {
+                    Json::array pids;
+                    for (const auto &worker : hardware) pids.push_back(worker.pid);
+                    attempt["worker_pids"] = std::move(pids);
+                }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
                                                                    chunkLimit, utilization, plan, admission);
@@ -736,9 +756,11 @@ int main(int argc, char **argv) {
                     throw std::runtime_error("unconfirmed warmup worker cleanup");
                 group.Start(options);
                 hardware = describeWorkers();
-                if (hardware.size() != 1 || hardware.front().device != gpu.device ||
-                    hardware.front().deviceName != gpu.deviceName || hardware.front().deviceTotal != gpu.deviceTotal)
-                    throw std::runtime_error("changed TP1 GPU during warmup retry");
+                for (size_t rank = 0; rank < original.size(); ++rank) {
+                    const auto &gpu = original[rank];
+                    if (hardware[rank].deviceName != gpu.deviceName || hardware[rank].deviceTotal != gpu.deviceTotal)
+                        throw std::runtime_error("changed GPU during warmup retry at rank " + std::to_string(rank));
+                }
             };
             SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
             if (session && resident->ResidentLimit().pages) {

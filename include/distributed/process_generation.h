@@ -195,6 +195,9 @@ public:
                                   const std::function<void()> &collect);
     /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
+
+    /** 返回当前副本绑定的 Worker 数。卸载后仍用于校验本次退出回执。 */
+    size_t Participants() const { return backend.ranks; }
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */

@@ -19,6 +19,14 @@ QWEN35_BACKEND = "qwen35_process_tp1_eager"
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
 
+def qwen35_backend(devices):
+    """/** 根据调用方指定的逻辑设备顺序确定预期的稠密 TP 后端，禁止重复绑定同一设备。 */"""
+    if (not devices or len(devices) > 1024 or any(type(d) is not int or not 0 <= d <= 2147483647 for d in devices)
+            or len(set(devices)) != len(devices)):
+        raise ValueError("devices must be distinct nonnegative indices")
+    return f"qwen35_process_tp{len(devices)}_eager"
+
+
 def text_config(config):
     """按架构取出文本配置，拒绝误将 MoE、量化或非法嵌套配置作为稠密模型。"""
     if config.get("model_type") != "qwen3_5":
@@ -61,7 +69,7 @@ def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False)
     """/**
      * 校验当前生成入口的调度配置，只向支持该参数的协调器传递显式设置。
      * @param backend 模型配置解析出的进程后端。
-     * @param max_batch 并发上限，单次命令仅接受自动或 1，TP1 常驻会话最多 16。
+     * @param max_batch 并发上限，单次命令仅接受自动或 1，常驻副本最多 16。
      * @param max_batched_tokens 每轮计算位置上限，-1 由协调器选档。
      * @param session 常驻进程支持连续批处理，与在线或离线的选档方式独立。
      * @return 原生进程命令行参数列表。能力不符或数值非法时在启动前拒绝。
@@ -107,6 +115,14 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
             raise RuntimeError("invalid Qwen3.5 startup attempt fields")
         budget, size = attempt["max_batched_tokens"], attempt["prefill_limit"]
         slots = attempt["max_batch"]
+        if len(report["workers"]) > 1:
+            pids = attempt.get("worker_pids")
+            if (not isinstance(pids, list) or len(pids) != len(report["workers"])
+                    or any(type(p) is not int or not 0 < p <= 2147483647 or
+                           p in (os.getpid(), report["coordinator_pid"]) for p in pids)
+                    or len(set(pids)) != len(pids) or pids[0] != attempt["worker_pid"]
+                    or (i == len(attempts) - 1 and pids != [w["pid"] for w in report["workers"]])):
+                raise RuntimeError("invalid Qwen3.5 startup worker group")
         if (slots != expected_slots or budget != expected_budget or slots > budget or
                 size != min(limit, 2048, budget) or (batch != -1 and batch != slots)):
             raise RuntimeError("invalid Qwen3.5 startup adjustment")
@@ -129,7 +145,7 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                          online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1):
     """/**
-     * 核对稠密 TP1 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
+     * 核对稠密 TP 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
      * @param devices 调用方指定的逻辑设备编号列表。
      * @param coordinator_pid 本次启动的原生子进程 PID，不能使用应答值代替。
@@ -141,28 +157,38 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param chunked_prefill_size 单请求分块上限，-1 为默认值。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
-    if (report.get("backend") != QWEN35_BACKEND or report.get("model_type") != "qwen3_5"
+    if (report.get("backend") != qwen35_backend(devices) or report.get("model_type") != "qwen3_5"
             or report.get("execution") != "eager"):
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     pid = report.get("coordinator_pid")
-    if type(pid) is not int or pid <= 0 or pid != coordinator_pid or pid == os.getpid():
+    if type(pid) is not int or not 0 < pid <= 2147483647 or pid != coordinator_pid or pid == os.getpid():
         raise RuntimeError("invalid Qwen3.5 coordinator identity")
 
     workers = report.get("workers")
-    if len(devices) != 1 or not isinstance(workers, list) or len(workers) != 1 or not isinstance(workers[0], dict):
-        raise RuntimeError("expected one Qwen3.5 TP1 worker")
-    worker = workers[0]
-    if (any(type(worker.get(key)) is not int for key in ("rank", "device", "pid"))
-            or worker["rank"] != 0 or worker["device"] != devices[0] or worker["device"] < 0
-            or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in (pid, os.getpid())):
-        raise RuntimeError("invalid Qwen3.5 worker identity")
-    if live:
-        try:
-            group = os.getpgid(worker["pid"])
-        except OSError as error:
-            raise RuntimeError("Qwen3.5 worker process unavailable") from error
-        if group != pid:
-            raise RuntimeError("Qwen3.5 worker outside coordinator process group")
+    if not isinstance(workers, list) or len(workers) != len(devices):
+        raise RuntimeError("expected one Qwen3.5 worker per device")
+    seen = {pid, os.getpid()}
+    totals = []
+    for rank, (worker, device) in enumerate(zip(workers, devices)):
+        if (not isinstance(worker, dict) or any(type(worker.get(key)) is not int for key in ("rank", "device", "pid"))
+                or worker["rank"] != rank or worker["device"] != device
+                or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in seen):
+            raise RuntimeError("invalid Qwen3.5 worker identity")
+        seen.add(worker["pid"])
+        if len(devices) > 1:
+            total = worker.get("device_total_bytes")
+            if (not isinstance(total, str) or not 1 <= len(total) <= 20 or not total.isascii()
+                    or not total.isdecimal() or not 0 < int(total) < 1 << 64
+                    or not isinstance(worker.get("gpu"), str) or not worker["gpu"]):
+                raise RuntimeError("invalid Qwen3.5 worker profile")
+            totals.append(int(total))
+        if live:
+            try:
+                group = os.getpgid(worker["pid"])
+            except OSError as error:
+                raise RuntimeError("Qwen3.5 worker process unavailable") from error
+            if group != pid:
+                raise RuntimeError("Qwen3.5 worker outside coordinator process group")
     actual = report.get("gpu_memory_utilization", str(DEFAULT_GPU_MEMORY_UTILIZATION))
     try:
         matches = isinstance(actual, str) and float(actual) == utilization
@@ -174,13 +200,15 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
     if (type(continuous) is not int or continuous not in (0, 1) or
             (max_batch > 1 and not continuous) or (continuous and "startup_attempts" not in report)):
         raise RuntimeError("invalid Qwen3.5 startup schedule continuous batching capability")
+    if totals and ("startup_attempts" not in report or "gpu_memory_utilization" not in report):
+        raise RuntimeError("missing Qwen3.5 multi-worker startup evidence")
     if online or max_batch != -1 or max_batched_tokens != -1 or "startup_candidate" in report or "startup_attempts" in report:
         candidate = report.get("startup_candidate")
         if not isinstance(candidate, dict) or candidate.get("mode") != ("online" if online else "offline"):
             raise RuntimeError("Qwen3.5 startup schedule mode mismatch")
         total = candidate.get("device_total_bytes")
         if (not isinstance(total, str) or not 1 <= len(total) <= 20 or not total.isascii() or
-                not total.isdecimal() or not 0 < int(total) < 1 << 64 or
+                not total.isdecimal() or not 0 < int(total) < 1 << 64 or (totals and int(total) != min(totals)) or
                 any(type(candidate.get(k)) is not int or not 0 < candidate[k] <= 2147483647
                     for k in ("max_batch", "max_batched_tokens"))):
             raise RuntimeError("invalid Qwen3.5 startup candidate")
@@ -276,10 +304,13 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
-    expected = model_backend(model)
-    utilization = gpu_memory_utilization(expected, utilization)
-    command += schedule_arguments(expected, max_batch, max_batched_tokens)
-    if expected == QWEN35_BACKEND:
+    family = model_backend(model)
+    expected = family
+    utilization = gpu_memory_utilization(family, utilization)
+    command += schedule_arguments(family, max_batch, max_batched_tokens)
+    if family == QWEN35_BACKEND:
+        selected = list(map(int, devices.split(",")))
+        expected = qwen35_backend(selected)
         command += ["--model-type", "qwen3_5"]
         if utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
             command += ["--gpu-memory-utilization", str(utilization)]
@@ -290,9 +321,16 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     report = parse_report((output / "native.stdout.log").read_text())
     if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
-    if expected == QWEN35_BACKEND:
-        check_qwen35_process(report, list(map(int, devices.split(","))), process.pid, live=False,
+    if family == QWEN35_BACKEND:
+        check_qwen35_process(report, selected, process.pid, live=False,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
+        if len(selected) > 1:
+            empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
+            for key in ("cache_after_generate", "cache_after_unload"):
+                states = report.get(key)
+                if states != [empty] * len(selected) or any(
+                        type(row[k]) is not type(v) for row in states for k, v in empty.items()):
+                    raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
     return report
@@ -347,7 +385,7 @@ def main():
     mode.add_argument("--interactive", action="store_true", help="常驻模型，每行独立请求，EOF 退出")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
-    parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
@@ -368,6 +406,10 @@ def main():
     result = dict(status="FAIL", command=shlex.join(sys.argv), prompt=args.prompt,
                   raw=args.raw, thinking=args.thinking, model=str(args.model.resolve()))
     try:
+        if args.devices is None:
+            if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+                raise ValueError("Qwen3.5 requires explicit --devices")
+            args.devices = "0,1"
         # 只需要 tokenizer；禁止由此加载 torch 模型或下载远程代码。
         os.environ.setdefault("USE_TORCH", "0")
         from transformers import AutoTokenizer

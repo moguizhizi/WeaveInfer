@@ -797,3 +797,17 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 | [协调器](../../tools/src/tp_generate.cpp)与[生成执行计划](../../src/distributed/process_generation.cpp)，C++ | TP1 Eager 最小分块为 1。每次选取剩余输入、分块上限与本轮预算三者的最小值。自动并发候选值仅用于评估，当前入口没有开放多请求并发 |
 
 [后台检查](../../test/distributed/run_qwen35_limits.py)使用 `--limits-only`。模拟模式检查命令、应答、实际进程回收与错误出口。已有产物模式通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)核对四种组合、下限及溢出。单卡设备模式分别设置预算小于分块、分块小于预算及单 Token 预算，从正式生成的提交、前向和采样日志核对每段范围与最终输出。实际显存不足时调整自动项及重新预热分别见 [TP-04AE9](../../project/TODO.md#tp-04ae9) 和 [TP-04AE4](../../project/TODO.md#tp-04ae4)。
+
+<a id="worker-prefill-warmup"></a>
+
+### 5.17 按实际最大 Prefill 分块预热
+
+[TP-04AE4](../../project/TODO.md#tp-04ae4)先接入 Qwen3.5 稠密 TP1 的形状校验。以每轮预算 2、单请求分块上限 4 为例，启动预热用 2 个 Token，运行时每段最多计算 2 个 Token。完整上下文保障仍为 2048 个位置。这里验证单请求形状，显存峰值及容量不足重试还需单独验证。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [生成协调](../../src/distributed/process_generation.cpp)与[控制协议](../../src/distributed/executor_protocol.h)，C++ | 对独立初始化的请求，取第 5.16 节计算的有效块长和 2048 的较小值。加载指令在请求槽数和可选显存比例后追加 PFW1 与 32 位块长。原帧仍可读取，拒绝重复、乱序、截断及越界值。逐轮执行指令不带此字段 |
+| [GPU Worker](../../src/distributed/executor_worker.cpp)与[稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ 和 CUDA Runtime | 将加载上限交给本卡模型，未声明时采用最大服务长度。等待设备完成，检查分块参数和页面配置，再确定最终页池。运行时逐项拒绝超过该块长的 Prefill |
+| [通用预热](../../src/models/basellm.cpp)，C++ 调用 CUDA 前向 | 进程入口按计划长度建立独立预热上下文，执行后不向其中追加 Decode。允许完整的 2048 Token，避免沿用预留一页后只跑 1920 Token 的通用裁剪。原有无参数预热保留原行为 |
+
+[后台检查](../../test/distributed/run_qwen35_warmup.py)使用 `--warmup-only`。模拟模式单独检查记录完整性、实际长度和先后顺序。主机模式由 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)校验协议。设备模式通过正式 CLI 核对单 Token、1921、2048、预算与分块分别生效、两者均超过上下文的情形。核对前向记录、预算计算、加载完成和真实输出后才能判定结果。

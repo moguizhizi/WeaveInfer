@@ -26,6 +26,22 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def start_worker(model, build, out, chunk_size):
+    """/**
+     * 通过正式模型工厂启动一个 Qwen3.5 稠密 TP1 进程会话。
+     * @param model 模型目录。
+     * @param build 已有的协调进程和 Worker 产物目录。
+     * @param out 本次独立运行目录。
+     * @param chunk_size 本次请求的 Prefill 分块上限，单位为 Token。
+     * @return 由调用者关闭的常驻模型实例。
+     */"""
+    config = make_normal_parser("process_tp1").parse_args([
+        str(model), "--tp-backend", "process", "--tp", "1", "--tp-timeout", "600", "--chunked_prefill_size", str(chunk_size),
+        "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
+        "--tp-output", str(out / "session"), "--dtype", "float16", "--kv_cache_dtype", "float16"])
+    return make_normal_llm_model(config)
+
+
 def main():
     """先采集独立对照，再在同一常驻 Worker 上执行三个请求及取消、拒绝和卸载检查。"""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -87,11 +103,7 @@ def main():
 
         row = rows["startup"]
         os.environ["WEAVEINFER_QWEN35_LAYER_TRACE"] = "1"
-        config = make_normal_parser("process_tp1").parse_args([
-            str(model), "--tp-backend", "process", "--tp", "1", "--tp-timeout", "600", "--chunked_prefill_size", "128",
-            "--tp-binary", str(build / "weaveinfer_tp_generate"), "--tp-worker", str(build / "weaveinfer_tp_worker"),
-            "--tp-output", str(out / "session"), "--dtype", "float16", "--kv_cache_dtype", "float16"])
-        runner = make_normal_llm_model(config)
+        runner = start_worker(model, build, out, 128)
         ready = runner.ready
         row["ready"] = ready
         require(ready["backend"] == runner.backend == QWEN35_BACKEND and ready["execution"] == "eager" and

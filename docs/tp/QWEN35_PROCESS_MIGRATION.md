@@ -204,7 +204,7 @@ flowchart TD
 | 模块 | 实现与职责 | 迁移边界 |
 | --- | --- | --- |
 | 命令行、Python 接口和 HTTP | Python 解析配置、套用模板、分词、提交请求、转发取消和流式结果 | 统一识别模型与能力，避免命令行和模型工厂各自选择后端。现有分支见 [cli.py:119](../../tools/weaveinfer/cli.py#L119)、[util.py:659](../../tools/weaveinfer/util.py#L659) |
-| 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，复用[公共请求调度框架](#request-scheduler) |
+| 请求调度器 | C++ 根据请求状态和资源预算选择本轮请求，生成执行计划 | 与协调器同进程，各模型复用[请求调度器的五个模块](#scheduler-modules) |
 | [请求生命周期管理框架](#request-lifecycle) | C++ 根据各模块报告的事件和结果更新公共请求状态，管理执行进度 | 与调度器、协调器同进程，独享[公共请求状态修改权限](#request-state-authority) |
 | [公共推理协调器](#inference-coordinator) | C++ 管理本副本进程组、下发执行计划、汇总结果并处理异常 | 各模型共用协调流程。模型适配层和工作进程负责选择具体执行器 |
 | [公共进程通信协议](#ipc-protocol) | Python 服务与 C++ 协调进程交换请求和结果，C++ 协调进程与 GPU 工作进程交换指令和执行结果 | 全项目共用，已确认[公共指令集与消息格式](#ipc-commands)、[模型特殊能力的扩展方式](#ipc-extensions)和[两条链路的编码格式](#ipc-encoding) |
@@ -1397,16 +1397,49 @@ flowchart TD
 
 ## 8 请求调度与连续批处理
 
-**全项目共用一套请求调度框架，调度器与协调器部署在同一个 C++ 推理协调进程中。** 每个副本沿用现有协调进程，无需新增调度进程。各模型复用公共调度流程，每个副本独立维护[等待队列和运行集合](#request-queues)。
+**全项目共用一套 C++ 请求调度框架，每个副本独立维护队列和预算。** [请求生命周期管理模块](#request-state-authority)统一更新请求状态和执行进度。调度器决定本轮执行哪些请求、每个请求处理多少 Token。推理协调器[下发执行计划](#coordinator-execution-scope)，将执行结果和各卡资源变化反馈给调度器。
 
-[连续批处理](#continuous-batching) · [队列与策略](#queue-policy) · [资源准入](#admission-budget) · [分块预填充](#chunked-prefill) · [KV 页预算](#kv-page-budget) · [缺页处理](#kv-page-shortage) · [容量检查](#kv-shortage-next) · [混排](#mixed-batch) · [显存规划](#startup-memory-plan)
+<a id="scheduler-modules"></a>
 
-三个模块各有职责。[请求生命周期管理模块](#request-lifecycle)管理请求状态和执行进度。调度器根据请求状态和资源预算决定本轮执行哪些请求、每个请求处理多少 Token。暂时[跳过的等待请求](#head-of-line)保留原排队顺序。已运行的请求即使本轮未被选中也留在运行集合，发生[正式抢占](#request-preemption)时才退回等待队列。协调器[按本轮任务下发计划](#coordinator-execution-scope)，按需汇总并反馈执行结果。
+**请求调度器内部分为五个逻辑模块。** 各模块共用本副本 C++ 推理协调进程的[调度与控制线程](#coordinator-threads)，无需新增进程、线程或跨进程通信。
+
+| 模块 | 主要职责 | 对应设计 |
+| --- | --- | --- |
+| 队列与策略管理 | 维护等待队列和运行集合，按 FCFS 或已启用的优先级策略给出候选顺序 | [8.2 队列与策略](#queue-policy) |
+| 请求准入管理 | 入队前检查最低驻留需求是否超过副本上限。排队后按首个实际计算块判断本轮能否进入运行集合 | [8.7 容量检查](#kv-shortage-next) · [8.3 资源准入](#admission-budget) |
+| 资源预算管理 | 统一核算并发名额、Token、各卡 KV 页和模型特有资源，向准入和组批提供同一份余量 | [8.3 共享预算](#scheduler-shared-budget) · [8.5 KV 页预算](#kv-page-budget) |
+| 批次调度管理 | 从运行集合选出本轮请求，确定每个请求的计算范围，生成执行计划 | [8.1 连续批处理](#continuous-batching) · [8.4 分块预填充](#chunked-prefill) · [8.8 混排](#mixed-batch) |
+| 资源不足处理 | 暂时缺页时先尝试缩块，再按需协调缓存淘汰或暂缓执行。运行集合整体无法推进时才评估抢占 | [8.6 缺页处理](#kv-page-shortage) |
+
+<a id="fig-scheduler-modules"></a>
+
+**图 25a　请求调度器的五个模块与共享预算**
+
+```mermaid
+flowchart TD
+    subgraph Inputs["调度器的外部输入"]
+        Startup["启动显存规划"]
+        Coordinator["推理协调器"]
+    end
+    Startup -.->|副本上限| Budget["资源预算管理"]
+    Coordinator -.->|各卡资源反馈| Budget
+    Queue["队列与策略管理"] -->|等待顺序| Admit["请求准入管理"]
+    Queue -->|运行集合| Batch["批次调度管理"]
+    Budget -->|首块可用额度| Admit
+    Budget -->|本轮可用额度| Batch
+    Admit -->|暂时缺页| Shortage["资源不足处理"]
+    Batch -->|暂时缺页| Shortage
+    style Budget fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Admit fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Batch fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+虚线表示调度器的外部输入。[8.9 启动显存规划](#startup-memory-plan)提供预热验证过的上限。运行时，资源预算管理根据推理协调器转交的各卡反馈更新可用量。GPU Worker 负责本卡[物理页](#kv-page-allocation)和[模型特有资源](#model-resource-allocation)的实际分配与归还。
 
 <a id="batching-and-threads"></a>
 <a id="scheduling-decisions"></a>
 
-每个副本默认采用[连续批处理](#continuous-batching)。新请求先对照副本容量上限做[入队检查](#kv-rejection-timing)，通过后进入等待队列。调度器默认按 [FCFS](#default-scheduling-policy) 准入，每轮从[运行集合](#request-queues)中选择实际计算的请求。长输入默认[分块预填充](#chunked-prefill-policy)，跳过一轮时保留已有进度。
+每个副本默认采用[连续批处理](#continuous-batching)。新请求通过[入队检查](#kv-rejection-timing)后进入等待队列，默认按 [FCFS](#default-scheduling-policy) 准入，暂时[跳过](#head-of-line)时保留原排队顺序。已准入的请求即使本轮未入选也留在[运行集合](#request-queues)，保留已有进度，发生[正式抢占](#request-preemption)时才退回等待队列。长输入默认[分块预填充](#chunked-prefill-policy)。
 
 | 关键决策 | 设计结论 | 以 A 正在解码、长请求 B 到达为例 |
 | --- | --- | --- |
@@ -1677,11 +1710,19 @@ flowchart TD
 
 ### 8.3 请求准入与资源预算
 
+<a id="scheduler-shared-budget"></a>
+
+**准入和组批共用一套预算数据和计算规则。** 每个副本的[资源预算管理](#scheduler-modules)统一核算[并发名额](#max-batch)、[本轮 Token](#round-token-budget)、[各卡 KV 页](#kv-page-budget)和[模型特有资源](#model-resource-allocation)。批次调度管理先从运行集合中选择本轮续算的请求，这些请求无需重新准入。请求准入管理再根据剩余额度和[增长预留](#kv-growth-reservation)判断能否接纳等待请求。
+
+**试算不扣额度，确定纳入计划后只计一次。** 新请求获准时，资源预算管理计入新增名额和首块用量。批次调度管理直接沿用该结果，后续候选使用更新后的余量。[提交前复核](#scheduling-overlap)若调整分块或移除任务，按新计划重新核算。已分配的物理资源仍须[确认归还](#release-idempotency)后才能复用。
+
+例如，本轮上限为 2048 个 Token，先为运行中的 A 安排一步普通 Decode，剩余 2047 个 Token。假设新请求 B 的首个 Prefill 分块为 512 个 Token，其他资源充足。B 获准后占用一个并发名额，本轮余量降至 **1535** 个 Token。将 A 和 B 编入同一批次后，下一个候选仍可使用 **1535** 个 Token，B 的新增 KV 页和模型状态槽也只计一次。见 [TP-04L13e](../../project/TODO.md#tp-04l13e)。
+
 <a id="admission-proposal"></a>
 
 **准入原则与增长预留（方案 C）**
 
-每个副本的 C++ 公共调度器在新请求通过[入队前容量检查](#kv-rejection-timing)后，按[图 31](#fig-resource-admission)判断它何时能从等待队列进入运行集合。以下规则适用于 WeaveInfer 进程后端的各模型。
+新请求通过[入队前容量检查](#kv-rejection-timing)后，请求准入管理按[图 31](#fig-resource-admission)判断它何时能从等待队列进入运行集合。以下规则适用于 WeaveInfer 进程后端的各模型。
 
 1. **优先保障运行中的请求。** 先计入本轮已安排的计算和新增资源用量，再评估新请求。继续遵守[等待保护](#request-starvation)和[有限跳过](#head-of-line)规则。
 2. **动态预留下一次计算所需的增量。** 按本轮计划完成后的预计进度，逐卡、逐层、逐池预留仍需增长的 KV 页。本轮未入选的请求按当前进度核算。预留只限制新请求可用的额度，不提前绑定物理页，见[方案 C 的计算示例](#kv-growth-reservation)。
@@ -1791,7 +1832,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Scheduler["请求调度器"] --> Batch["最大并发请求数<br/>max_batch"]
+    Scheduler["资源预算管理"] --> Batch["最大并发请求数<br/>max_batch"]
     Scheduler --> Tokens["每轮 Token 预算<br/>max_batched_tokens"]
     Scheduler --> KV["KV Cache 可用容量"]
     Scheduler --> State["模型特有资源容量"]
@@ -2015,7 +2056,7 @@ flowchart TD
 
 #### 8.5.1 新增页需求
 
-**在 WeaveInfer 进程后端实现 KV 页需求计算，优先复用现有计算逻辑。** 全项目共用这一计算规则，首先接入 Qwen3.5。各 GPU Worker 的公共缓存管理器按本卡页池核算需求，副本的 C++ 公共调度器据此检查本轮计划。实际按[第 8.5.2 节](#kv-page-allocation)逐轮取得所需页。
+**在 WeaveInfer 进程后端实现 KV 页需求计算，优先复用现有计算逻辑。** 全项目共用这一计算规则，首先接入 Qwen3.5。各 GPU Worker 的公共缓存管理器按本卡页池核算需求。副本调度器的资源预算管理将需求和可用页数纳入[准入与组批共用的预算](#scheduler-shared-budget)。Worker 按[第 8.5.2 节](#kv-page-allocation)逐轮取得所需页。
 
 对于普通追加式 KV Cache，按请求计算**本轮要新增多少页**。Prefill 使用[本轮实际安排的分块长度](#dynamic-prefill)，Decode 使用本轮实际追加的 Token 数。先用该请求独占可写尾页的剩余空间，无尾页或尾页已满时可写余量为 0。
 
@@ -2164,7 +2205,7 @@ flowchart TD
 
 | 模块 | 职责 |
 | --- | --- |
-| C++ 公共请求调度器 | 根据实际可复用的前缀、本轮追加量及各页池的需求和可用容量，核算两项预算并决定请求准入 |
+| C++ 公共请求调度器 | 资源预算管理根据实际复用长度、本轮追加量和各页池的可用容量核算 Token 与 KV 页预算。[请求准入管理和批次调度管理共用核算结果](#scheduler-shared-budget) |
 | GPU Worker 的公共缓存管理器 | 管理本卡 KV 页及引用，执行回载，更新可回收容量并报告本卡页需求 |
 | 模型执行器 | 校验模型特有状态能否完整恢复。Qwen3.5 需核对 KV、卷积历史和递归状态对应同一前缀位置 |
 | 同一 TP 组的 GPU Worker | 按[缓存一致性规则](#model-cache-consistency)自行协商最大共同恢复位置，各自在本卡恢复并校验 |
@@ -6518,6 +6559,7 @@ flowchart TD
 | 2026-12-27 | 确认[启动参数选择规则](#startup-parameter-selection)。各副本采用首个满足全部约束且通过预热的组合，首版启动时不比较多组参数的性能 |
 | 2026-12-27 | 确认[队首阻塞时的搜索上限](#head-of-line)。每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过，保留跨轮等待保护 |
 | 2026-12-27 | 确认[等待保护](#request-starvation)的首版默认阈值为 5 秒，允许配置。达到阈值时获得保护候选资格 |
+| 2026-12-27 | 确认[请求调度器的五个模块](#scheduler-modules)。准入与组批[共用四类资源预算](#scheduler-shared-budget)，新请求首块只计一次 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6608,7 +6650,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 130 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 131 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[调度器模块分工图](#fig-scheduler-modules)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6653,10 +6695,11 @@ flowchart TD
 </details>
 
 <details>
-<summary>调度与准入（33 张）</summary>
+<summary>调度与准入（34 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
+| [图 25a　请求调度器的五个模块与共享预算](#fig-scheduler-modules) | 新增 |
 | [图 26　连续批处理中的请求加入与退出](#fig-continuous-batching) | 原图 39 |
 | [图 27　等待队列、运行集合与本轮计算批次](#fig-request-queues) | 原图 40 |
 | [图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间](#fig-preemption-requeue) | 新增 |

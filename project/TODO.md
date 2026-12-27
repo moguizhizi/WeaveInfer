@@ -406,7 +406,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04J4](#tp-04j4) | [20.5 进程后端失败时禁止自动回退到线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 显式选择不支持的进程组合时说明原因，进程启动或运行故障时明确上报，均不自动改用线程后端 |
 | [TP-04J5](#tp-04j5) | [20.5 迁移期间保留线程后端对照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 旧线程后端可独立对照，不影响已切换组合的默认选择 |
 | [TP-04K](#tp-04k) | 全项目共用一套请求调度框架 | 已确认[调度器与协调器同处一个 C++ 进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-scheduler)，待实现 | 待验证 | 未验收 | 核对各模型是否复用公共调度流程，以及每个副本内两个模块的进程身份 |
-| [TP-04L](#tp-04l) | [连续批处理、线程设计与预期收益](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads) | 已确认[连续批处理](#tp-04l4)、[入口限流与转发](#tp-04l5a)、[副本统一排队](#tp-04l5b)、[准入顺序](#tp-04l6)、[动态分块](#tp-04l2d)、[按需分配](#tp-04l16)、[入队前容量检查](#tp-04l24)、[资源准入六项原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#admission-proposal)、[同批混排](#tp-04l26)、[Decode 优先分配预算](#tp-04l26a)和[跨轮公平性四条规则](#tp-04l26b)，待实现 | 待确定评估方案 | 未验收 | 已确认[启动预算下限](#tp-04l26c)与[协调进程三线程分工](#tp-04l27)。已确认[五处等待](#tp-04l3)的处理方案及[调度与 GPU 计算重叠](#tp-04l28)的复核规则。性能见 [TP-04L28d](#tp-04l28d) |
+| [TP-04L](#tp-04l) | [连续批处理、线程设计与预期收益](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads) | 已确认[调度器的五个模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-modules)、[准入与组批共用预算](#tp-04l13e)、[连续批处理](#tp-04l4)、[入口限流与转发](#tp-04l5a)、[副本统一排队](#tp-04l5b)、[准入顺序](#tp-04l6)、[动态分块](#tp-04l2d)、[按需分配](#tp-04l16)、[入队前容量检查](#tp-04l24)、[资源准入六项原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#admission-proposal)、[同批混排](#tp-04l26)、[Decode 优先分配预算](#tp-04l26a)和[跨轮公平性四条规则](#tp-04l26b)，待实现 | 待确定评估方案 | 未验收 | 已确认[启动预算下限](#tp-04l26c)与[协调进程三线程分工](#tp-04l27)。已确认[五处等待](#tp-04l3)的处理方案及[调度与 GPU 计算重叠](#tp-04l28)的复核规则。性能见 [TP-04L28d](#tp-04l28d) |
 | [TP-04L1](#tp-04l1) | [Qwen3.5 分块 Prefill 的执行阶段](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对中间块完成后不切回 `NONE`，最后一块完成且需要继续生成时才转入 `DECODE` |
 | [TP-04L2](#tp-04l2) | [分块调度与跨轮续算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill-policy) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对长输入的两个分块之间可以调度其他请求，续算正确性见 [TP-04L2c](#tp-04l2c) |
 | [TP-04L2a](#tp-04l2a) | [进程后端默认启用分块 Prefill](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-overflow) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 不指定分块参数时，超过单轮预算的合法长输入能分轮完成 |
@@ -479,6 +479,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L13b](#tp-04l13b) | [8.3.2 跨轮额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 核对本轮未用额度不累积到下一轮 |
 | [TP-04L13c](#tp-04l13c) | [8.3.2 TP 组内计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已确认，待实现 | 待验证 | 未验收 | 核对同一次计算只按请求安排的 Token 数扣减一次 |
 | [TP-04L13d](#tp-04l13d) | [8.3.2 执行计划的四类约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-round-token-constraints) | 稠密单卡已联查名额、位置预算、KV 页与状态槽 | 待验证 | 未验收 | 核对计划同时满足并发、Token、KV Cache 和模型特有资源限制 |
+| [TP-04L13e](#tp-04l13e) | [8.3 准入与组批共用资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-shared-budget) | 已确认，待实现 | 待验证 | 未验收 | 核对新请求从准入到编入批次时首块用量只计一次，后续候选使用更新后的余量 |
 | [TP-04L14](#tp-04l14) | [8.3.2 每轮 Token 预算配置入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-option) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 核对启动参数独立传入调度器，不覆盖并发上限或 Prefill 分块大小 |
 | [TP-04L15a](#tp-04l15a) | [8.5.1 进程端新增 KV 页数计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按本轮追加量和独占尾页可写余量核对页数，覆盖首次计算、跨页和分块缩小 |
 | [TP-04L15b](#tp-04l15b) | [8.5.1 进程端逐池汇总需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已确认，待实现 | 待验证 | 未验收 | 按卡、层及 K/V 页池分别汇总逐请求取整后的需求 |
@@ -2122,6 +2123,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 - 2026-12-27 用户确认 Python 入口按[未结束请求总数](#tp-04l5a1)限流，默认不限，达到配置上限返回 HTTP 503。按[单次提交](#tp-04l5a2)跟踪名额。客户端配额与 QPS 限流交给网关，超限返回 HTTP 429。入口 Token 总量限流留作后续扩展。
 - 2026-12-27 用户确认按执行器限制确定[最小合法分块及中间块对齐](#tp-04l2f)，允许[合法短尾块](#tp-04l2g)。启动时沿用[副本预算下限校验](#tp-04l26c)。
 - 2026-12-27 用户确认[启动时联合评估并发数、每轮 Token 预算与缓存容量](#tp-04ae)，显式参数冲突和预热验证分别见 [TP-04AE3](#tp-04ae3)、[TP-04AE4](#tp-04ae4)。
+- 2026-12-27 用户确认[请求调度器的五个模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-modules)。资源预算管理统一核算四类资源，请求准入管理和批次调度管理[共用预算结果](#tp-04l13e)。
 
 <a id="tp-04l1"></a>
 
@@ -2426,6 +2428,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l13d"></a>
 
 **TP-04L13d｜执行计划的四类约束**　对照[图 33](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-round-token-constraints)，分别构造仅一项资源不足的场景，核对调度器交给推理协调器的计划始终满足四项限制。长输入按[分块原则](#tp-04l2a)处理，剩余额度不足一整块的情形见 [TP-04L2d](#tp-04l2d)。
+
+<a id="tp-04l13e"></a>
+
+**TP-04L13e｜准入与组批共用资源预算**　按[第 8.3 节示例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-shared-budget)在同一副本设置每轮 2048 个 Token，安排运行中的 A 解码一步，新请求 B 以 512 个 Token 的首块准入。对照 B 获准后、编入批次后和评估下一候选时的预算记录。三处均应剩余 1535 个 Token，B 只占一个新增并发名额，各卡新增 KV 页与模型状态槽均按 B 的实际计划需求计一次。四类资源各自不足时的检查见 [TP-04L13d](#tp-04l13d)。
 
 <a id="tp-04l14"></a>
 

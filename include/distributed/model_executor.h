@@ -1,5 +1,7 @@
 #pragma once
 
+#include "distributed/weight_loading.h"
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -120,6 +122,7 @@ struct ModelInfo {
     uint32_t vocabCount{};   ///< 有效列数，不计填充。
     ResourceLimits capacity; ///< 可供本实例使用的额度。
     FeatureSet enabled;      ///< 当前实际启用的能力。
+    std::vector<ShardSlice> weights; ///< 加载成功后按目标顺序记录已写入的源区间，仅随加载应答上报。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

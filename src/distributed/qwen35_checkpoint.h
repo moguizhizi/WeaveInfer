@@ -1,10 +1,10 @@
 #pragma once
-#include "distributed/model_executor.h"
+#include "distributed/executor_command.h"
 #include "distributed/weight_loading.h"
 
 namespace weaveinfer::distributed::qwen35 {
 
-/** 稠密文本模型的一份只读配置。Worker 在加载期解析，模型卸载时随实例释放，不跨进程传输。 */
+/** 稠密文本模型的一份只读配置。Worker 和协调器各自从配置文件解析，不跨进程传输。 */
 struct DenseConfig {
     uint32_t vocab{};       ///< 有效词表行数，不含填充。
     uint32_t hidden{};      ///< 词向量和残差的通道数。
@@ -35,9 +35,10 @@ struct Slice {
     uint32_t count{}; ///< 本卡连续取用的元素数，不含填充。
 };
 
-/** Worker 已经核对的一个原始张量。只持有加载元数据，不持有权重或文件句柄。 */
+/** 按配置推导的一份原始张量计划。只持有加载元数据，不持有权重或文件句柄。 */
 struct TensorPlan {
     uint32_t axis{};                 ///< 0 按行或通道读取，1 按输入列读取。
+    std::vector<uint64_t> shape;     ///< 从配置推导的完整形状，供本卡核对文件、协调器核对回执。
     std::vector<Slice> ranges;       ///< 按本卡拼接顺序排列，线性 QKV 和卷积包含三段。
 };
 
@@ -63,7 +64,7 @@ struct DenseLayout {
 
 /**
  * 只解析模型配置，不打开分片，也不依赖设备运行时。
- * @param p 模型类型与本地目录由 Worker 传入。
+ * @param p 模型类型与本地目录取自原始加载指令。
  * @return 独立的稠密文本配置，遇到不兼容或矛盾字段抛出异常。
  */
 DenseConfig ReadDenseConfig(const LoadParams &p);
@@ -85,7 +86,18 @@ using DenseWriter = std::function<void(size_t, uint64_t, const ShardTensorPlan &
  * @param readers 读取线程数上限，1 到 32。
  * @param limit 每段原始数据的暂存字节上限。
  * @param write 由调用者提供的写入器，异常时等待全部读取线程退出再向上传递。
+ * @param receipt 可选，全部写入并核对成功后才整体替换，失败不发布部分区间。
  * @return 实际读取的源字节数，不含索引、文件头和重复绑定的输出权重。
  */
-uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, const DenseWriter &write);
+uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, const DenseWriter &write,
+                   std::vector<ShardSlice> *receipt = nullptr);
+
+/**
+ * 协调器只读取配置，逐卡重建预期范围并核对成功应答。调用方在整组通过前禁止接单。
+ * @param cmd 原始加载命令，提供模型目录和架构注册键。
+ * @param devices 按组内 Rank 排列的真实设备号。
+ * @param replies 由通信连接关联到相同 Rank 的回执，缺失或不符合计划时抛异常。
+ */
+void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
+                           const std::vector<ExecutorReply> &replies);
 } // namespace weaveinfer::distributed::qwen35

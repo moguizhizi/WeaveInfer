@@ -31,5 +31,6 @@ struct ExecutorReply {
     uint32_t token{};             ///< 有采样任务时的全局 ID。
     ResourceUsage usage{};        ///< 该卡已确认的请求占用。
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
+    std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
 };
 }

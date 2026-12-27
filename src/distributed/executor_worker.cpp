@@ -22,14 +22,30 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (executor || active) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, 1, 0}, {}, {"text", "greedy"}};
-            model = Require(candidate->LoadModel(params));
-            if (model.modelType != cmd.modelType || model.vocabBegin || model.vocabCount != model.vocabSize ||
-                !model.vocabSize || model.layerPlanId.empty())
-                throw std::runtime_error("inconsistent TP1 model plan");
-            memory.PlanRemaining();
-            output = memory.Allocate(sizeof(uint32_t));
+            auto next = Require(candidate->LoadModel(params));
+            try {
+                if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
+                    !next.vocabSize || next.layerPlanId.empty() || next.weights.empty())
+                    throw std::runtime_error("inconsistent TP1 model plan");
+                memory.PlanRemaining();
+                output = memory.Allocate(sizeof(uint32_t));
+            } catch (const std::exception &error) {
+                std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
+                                     " rank=0 " + error.what();
+                try {
+                    Require(candidate->UnloadModel());
+                } catch (const std::exception &cleanup) {
+                    reason += std::string("; unload unconfirmed: ") + cleanup.what();
+                    // 上层收到失败后立即退出本 Worker，避免提前析构仍可能被设备访问的权重。
+                    candidate.release();
+                }
+                throw std::runtime_error(reason);
+            }
+
+            model = std::move(next);
             executor = std::move(candidate);
             reply.vocab = model.vocabSize;
+            reply.weights = std::move(model.weights);
             break;
         }
         case ExecutorOp::BeginRequest: {

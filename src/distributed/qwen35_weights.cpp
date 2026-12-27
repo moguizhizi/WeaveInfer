@@ -72,14 +72,23 @@ Data &AllocateTarget(WeightMap &weights, const DenseTarget &target, uint64_t byt
         data.directMemory = true;
     }
     if (data.GetBytes() != bytes) throw std::runtime_error("invalid Qwen3.5 destination size: " + target.name);
-    data.Allocate(false);
-    if (target.hostNorm ? !data.cpuData : (!data.cudaData || data.cudaDataBorrowed))
-        throw std::runtime_error("Qwen3.5 weight allocation failed: " + target.name);
+    try {
+        data.Allocate(false);
+        if (target.hostNorm ? !data.cpuData : (!data.cudaData || data.cudaDataBorrowed))
+            throw std::runtime_error("invalid destination storage");
+    } catch (const std::exception &e) {
+        std::string reason = "Qwen3.5 weight allocation failed: " + target.name +
+                             " required_bytes=" + std::to_string(bytes);
+        size_t free = 0, total = 0;
+        if (!target.hostNorm && cudaMemGetInfo(&free, &total) == cudaSuccess)
+            reason += " free_bytes=" + std::to_string(free);
+        throw std::runtime_error(reason + " " + e.what());
+    }
     return data;
 }
 } // namespace
 
-void LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
+std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
     const auto readers = ReaderCount();
     if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
     Configure(model, layout.config);
@@ -97,6 +106,7 @@ void LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
     for (size_t i = 0; i < layout.targets.size(); ++i)
         buffers.push_back(&AllocateTarget(model.weight, layout.targets[i], capacities[i], device));
 
+    std::vector<ShardSlice> receipt;
     LoadDense(layout, readers, SIZE_MAX, [&](size_t i, uint64_t offset, const ShardTensorPlan &part,
                                             const LoadedShardTensor &loaded) {
         const auto &target = layout.targets[i];
@@ -118,7 +128,7 @@ void LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
         } catch (const std::exception &error) {
             throw std::runtime_error("Qwen3.5 tensor " + part.name + ": " + error.what());
         }
-    });
+    }, &receipt);
 
     if (layout.output != "lm_head.weight") {
         auto &embedding = model.weight[Qwen3_5Model::language_prefix + "embed_tokens.weight"];
@@ -129,5 +139,6 @@ void LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
         head.weightType = WeightType::LINEAR;
     }
     model.OnModelWeightsLoaded();
+    return receipt;
 }
 } // namespace weaveinfer::distributed::qwen35

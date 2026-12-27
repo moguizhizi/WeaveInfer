@@ -152,6 +152,25 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         std::memcpy(&bits, &value, sizeof(bits));
         Put32(out, bits);
     }
+    if (cmd.op == ExecutorOp::LoadModel) {
+        if (reply.weights.size() > kMaxPayload / 37)
+            throw std::invalid_argument("too many weight slices");
+        Put32(out, uint32_t(reply.weights.size()));
+        for (const auto &slice : reply.weights) {
+            const auto &name = slice.source;
+            if (name.empty() || name.find('\0') != std::string::npos || out.size() + 36 > kMaxPayload ||
+                name.size() > kMaxPayload - 36 - out.size())
+                throw std::invalid_argument("invalid or oversized weight receipt");
+            Put32(out, uint32_t(name.size()));
+            out.insert(out.end(), name.begin(), name.end());
+            Put64(out, slice.rowBegin);
+            Put64(out, slice.rowEnd);
+            Put64(out, slice.columnBegin);
+            Put64(out, slice.columnEnd);
+        }
+    } else if (!reply.weights.empty()) {
+        throw std::invalid_argument("weight receipt outside model load");
+    }
     return out;
 }
 
@@ -180,6 +199,15 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         auto bits = in.U32();
         std::memcpy(&value, &bits, sizeof(bits));
         if (!std::isfinite(value)) throw std::runtime_error("nonfinite executor score");
+    }
+    if (cmd.op == ExecutorOp::LoadModel) {
+        // 每段至少有 4 字节长度、1 字节名称和 4 个 uint64_t 边界。坏帧不得放大分配。
+        const auto slices = in.U32();
+        if (data.size() > kMaxPayload || slices > data.size() / 37)
+            throw std::runtime_error("invalid weight receipt length");
+        reply.weights.reserve(slices);
+        for (uint32_t i = 0; i < slices; ++i)
+            reply.weights.push_back({in.Text(), in.U64(), in.U64(), in.U64(), in.U64()});
     }
     in.Finish();
     return reply;

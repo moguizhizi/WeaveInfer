@@ -9,6 +9,7 @@
 #include <future>
 #include <memory>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace weaveinfer::distributed::ahead_check {
@@ -235,8 +236,11 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     if (mode.rfind("ahead_reply_", 0) == 0) return Backpressure(mode);
     const bool eos = mode == "ahead_eos" || mode == "ahead_all_stop";
     const bool cancel = mode == "ahead_cancel";
-    const bool late = mode == "ahead_late";
-    const bool corrupt = mode == "ahead_bad_position" || mode == "ahead_bad_skip" || mode == "ahead_stale_skip";
+    const bool expired = mode == "ahead_late_timeout";
+    const bool invalidLate = mode == "ahead_late_position" || mode == "ahead_late_pages";
+    const bool late = mode == "ahead_late" || expired || invalidLate;
+    const bool corrupt = invalidLate || mode == "ahead_bad_position" || mode == "ahead_bad_skip" ||
+                         mode == "ahead_stale_skip";
     const bool shortRun = mode == "ahead_length";
     Check(eos || cancel || late || corrupt || shortRun || mode == "ahead_pair", "unknown ahead case");
 
@@ -282,9 +286,12 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     };
 
     GenerationEvents events;
+    using Clock = AdmissionTicket::Clock;
+    const auto due = Clock::now() + std::chrono::milliseconds(300);
+    bool woke = false;
     events.wake = std::make_shared<SchedulerWake>();
     events.cancelled = [&](uint32_t id) { return id == 1 && cancelled; };
-    events.wait = [&](const WorkerReceipt &receipt, auto) {
+    events.wait = [&](const WorkerReceipt &receipt, auto deadline) {
         uint32_t delta = 0;
         auto plans = window->Take(delta);
         cancellations |= delta;
@@ -304,6 +311,16 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
         }
 
         Check(&receipt == window->done.get() && !drained && plans.empty(), "third plan or unexpected completion");
+        if (expired && !woke) {
+            Check(deadline == due && delivered.at(1) == std::vector<uint32_t>{11} && !cancellations,
+                  "deadline not retained across replies");
+            std::this_thread::sleep_until(due);
+            woke = true;
+            return false;
+        }
+        if (late)
+            Check(deadline == Clock::time_point::max() && cancellations == 1 && released.empty(),
+                  "late result lost its recovery boundary");
         BatchWindow::Tail tail;
         if (!shortRun) {
             auto skipped = sync_worker::StoppedRows(next, active, 1);
@@ -318,6 +335,9 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
             if (mode == "ahead_stale_skip") payload.at(12) ^= 1;
             tail = protocol::DecodeAheadReplies(next, payload);
             if (mode == "ahead_bad_position") ++tail.back()->computed;
+            // 即使目标已经取消，这一行的进度或资源矛盾仍要隔离整批。
+            if (mode == "ahead_late_position") ++tail.front().value().computed;
+            if (mode == "ahead_late_pages") ++tail.front().value().usage.pages;
         }
         completion.set_value(std::move(tail));
         drained = true;
@@ -326,7 +346,7 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     };
     events.token = [&](uint32_t id, uint32_t token, const auto &) {
         delivered[id].push_back(token);
-        if (id == 1 && late) cancelled = true;
+        if (id == 1 && late && !expired) cancelled = true;
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(released.count(id) && finished.emplace(id, result).second, "unconfirmed cleanup");
@@ -338,11 +358,12 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
         GenerationOptions options;
         options.maxNewTokens = shortRun ? 1 : 2;
         if (eos && (id == 1 || mode == "ahead_all_stop")) options.eosTokenIds = {id * 10 + 1};
-        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {id}, options);
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {id}, options,
+                        RequestPriority{}, expired && id == 1 ? due : Clock::time_point::max());
     }
     if (corrupt) {
         try { session.Advance(events); } catch (const std::runtime_error &e) {
-            const char *expected = mode == "ahead_bad_position" ? "invalid generation batch progress" :
+            const char *expected = (invalidLate || mode == "ahead_bad_position") ? "invalid generation batch progress" :
                                    mode == "ahead_bad_skip" ? "active continuation skipped" :
                                    "skipped continuation identity mismatch";
             Check(std::string(e.what()) == expected && released.empty() && finished.empty() &&
@@ -362,7 +383,8 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
         if (!aborted || late) expected.push_back(id * 10 + 1);
         if (!aborted && !stopped && !shortRun) expected.push_back(id * 10 + 2);
         Check(delivered[id] == expected && finished.at(id).tokenIds == expected, "delivered invalid token");
-        Check(released.at(id) == (aborted ? FinishReason::CANCELLED : stopped ? FinishReason::EOS : FinishReason::LENGTH),
+        const auto abortReason = expired ? FinishReason::TIMEOUT : FinishReason::CANCELLED;
+        Check(released.at(id) == (aborted ? abortReason : stopped ? FinishReason::EOS : FinishReason::LENGTH),
               "wrong end reason");
         report["tokens_" + std::to_string(id)] = json11::Json(std::vector<int>(expected.begin(), expected.end()));
     }

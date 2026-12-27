@@ -91,14 +91,19 @@ def verify_stop(log, row, budget):
     require(offered[6] == length + 1 and skipped[6:] == (length + 1, length, 1, -1), "skip progress")
 
 
-def verify_slots(directory, row):
+def verify_slots(directory, row, *, late=None):
     """/**
-     * 核对参批三行的设备槽归属和每一步来源。结束后的 A 不应留下第二行采样。
+     * 核对参批三行的设备槽归属和每一步来源。命中 EOS 的 A 不应留下第二行采样。
      * @param directory 保存逐步采样头、分数和映射的独立目录。
      * @param row 保存全部请求和结果。独立生成与并发生成允许复用同一物理槽。
+     * @param late 可选的已计算但迟到的目标请求，设备应保留两行证据，单独核对交付数量。
      */"""
     keys = {r["uuid"]: r for r in row["batch"]}
     expected = {(uuid, step) for uuid, r in keys.items() for step in range(1, len(r["token_ids"]) + 1)}
+    if late is not None:
+        require(late["uuid"] not in keys, "ambiguous request")
+        keys[late["uuid"]] = late
+        expected.update((late["uuid"], step) for step in (1, 2))
     owners = row["owners"] = {}
     mappings = set()
     for path in sorted(directory.glob("sample_*.bin")):

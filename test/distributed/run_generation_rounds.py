@@ -142,6 +142,7 @@ def collect_device(args, directory, row):
                WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
     # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
     env.pop("WEAVEINFER_TEST_REPLY_PRESSURE", None)
+    env.pop("WEAVEINFER_TEST_LATE_REPLY_UUID", None)
     if row["case"] == "ahead_pressure_gpu":
         env["WEAVEINFER_TEST_REPLY_PRESSURE"] = "1"
         row["injection"] = "WEAVEINFER_TEST_REPLY_PRESSURE=1"
@@ -201,7 +202,7 @@ def audit_device(directory, vocab, tokenizer, row):
     audit_samples(directory, vocab, tokenizer, row)
 
 
-def audit_samples(directory, vocab, tokenizer, row, *, stop_first=False):
+def audit_samples(directory, vocab, tokenizer, row, *, stop_first=False, late=None):
     """/**
      * 按请求 UUID 和生成步逐行比对正式采样记录，拒绝跨请求错配和多余采样。
      * @param directory 本次运行的独立证据目录。
@@ -209,6 +210,7 @@ def audit_samples(directory, vocab, tokenizer, row, *, stop_first=False):
      * @param tokenizer 本地解码器。
      * @param row 保存原始请求、输出和各请求独立的接受等级。
      * @param stop_first 首步停止专项仅允许第一个请求命中 EOS，单独检查校准记录。
+     * @param late 迟到专项单列停止请求的两行设备记录，不把已丢弃的第二步算入成功输出。
      */"""
     import numpy as np
     from generation_alignment import compare_generation_all, validate_output
@@ -224,6 +226,17 @@ def audit_samples(directory, vocab, tokenizer, row, *, stop_first=False):
         key = (uuid.hex(), int(index))
         require(key not in samples, "duplicate sample")
         samples[key] = (token, path)
+
+    if late is not None:
+        observed = row["target_samples"] = []
+        for step in (1, 2):
+            key = (late["uuid"], step)
+            require(key in samples, "missing late sample")
+            token, path = samples.pop(key)
+            scores = np.fromfile(path, dtype=np.float32, offset=SAMPLE.size)
+            require(np.isfinite(scores).all() and token == int(scores.argmax()), "invalid late sample")
+            observed.append(token)
+        require(observed[:1] == row["target_stream"], "misdirected first output")
 
     def record(output):
         steps = []

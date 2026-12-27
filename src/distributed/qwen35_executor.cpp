@@ -517,7 +517,7 @@ public:
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
             // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
             const auto scratch = info.capacity.slots > 1 ?
-                CacheBytes(CacheBytes(info.vocabSize, sizeof(float)), info.capacity.slots) : 0;
+                CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), info.capacity.slots) : 0;
             if (info.capacity.slots > 1) {
                 uint64_t weights = 0;
                 for (const auto &target : next.targets) {
@@ -793,7 +793,7 @@ private:
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
-     * @param scores 本批采样行的 FP32 输出。单行直接使用模型输出，多行按采样顺序存放。
+     * @param scores 本卡紧凑的 FP32 词表分片。单行直接使用模型输出，多行按采样顺序存放。
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
      * @return 本项已完成范围及新增页数。提交后出错时隔离本卡，不继续执行后续项。
@@ -861,18 +861,18 @@ private:
                 model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace, item.decodeToken);
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
-                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
+                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabCount))
                     throw std::runtime_error("invalid CUDA logits");
                 if (sample && rows > 1) {
                     if (!row) {
                         scores.dataDevice = DataDevice::CUDA;
                         scores.dataDeviceIds = logits.dataDeviceIds;
-                        scores.Resize({int(rows), int(plan.vocabSize)});
+                        scores.Resize({int(rows), int(plan.vocabCount)});
                         scores.Allocate();
                     }
                     if (!scores.cudaData ||
-                        cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabSize,
-                                        logits.cudaData, sizeof(float) * plan.vocabSize, cudaMemcpyDeviceToDevice,
+                        cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
+                                        logits.cudaData, sizeof(float) * plan.vocabCount, cudaMemcpyDeviceToDevice,
                                         cudaStreamPerThread) != cudaSuccess)
                         throw std::runtime_error("cannot assemble batch logits");
                 }
@@ -1059,9 +1059,9 @@ public:
 
         std::optional<LogitsView> view;
         if (!rows.empty()) {
-            const auto vocab = plan.vocabSize;
+            const auto vocab = plan.vocabCount;
             DeviceBuffer buffer{std::shared_ptr<const void>(scores, scores->cudaData), sizeof(float) * vocab * rows.size(), {}};
-            view = LogitsView{std::move(buffer), vocab, 0, vocab, std::move(rows)};
+            view = LogitsView{std::move(buffer), vocab, plan.vocabBegin, vocab, std::move(rows)};
         }
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }

@@ -2,6 +2,7 @@
 #include "executor_batch.h"
 #include "executor_sampling.h"
 #include "worker_memory.h"
+#include "vocabulary_logits.h"
 #include <functional>
 #include <nccl.h>
 
@@ -28,12 +29,15 @@ public:
 
 private:
     const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
+    ncclComm_t comm;                            ///< 借用到 Worker 退出，公共采样和执行器使用同一组。
+    std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
+    uint64_t gathered{};                         ///< 多卡单行汇总区的登记编号，单卡或已卸载时为零。
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
     SamplingWorkspace sampling{};                ///< 本模型单行排序布局，加载期查询，卸载时失效。
     uint64_t scratch{};                          ///< 公共显存管理器提供的工作区登记编号，逐行复用，卸载时归还。

@@ -11,7 +11,7 @@ using sync_worker::Completed;
 using sync_worker::Require;
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm)
-    : parallel(parallel), memory(CudaMemoryDriver(parallel.device)) {
+    : parallel(parallel), comm(comm), memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
 }
@@ -97,15 +97,8 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
     if (prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
             return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
         })) prefetch();
-    return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, model.vocabSize,
+    return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, vocabulary->Local(),
         [&](size_t index, size_t row, ExecutorReply &reply) {
-            // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
-            const auto &view = *submission.logits;
-            const auto *scores = static_cast<const float *>(view.buffer.data.get()) + row * view.stride;
-            DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * view.stride, {}};
-            LogitsView single{std::move(buffer), view.stride, 0, view.vocabCount, {view.rows[row]}};
-            std::vector<float> local;
-            auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
             const auto &item = submitted.items[index];
             auto &request = active.at(item.key.uuid);
@@ -115,6 +108,17 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             // 所有进度和采样行已核对。被跳过的请求和中间 Prefill 块不会进入此回调。
             if (request.random.has_value() != (request.sampling.temperature > 0))
                 throw std::logic_error("unexpected request sampling stream");
+
+            // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
+            const auto &view = *submission.logits;
+            const auto *shard = static_cast<const float *>(view.buffer.data.get()) + row * view.stride;
+            const auto *scores = vocabulary->Gather(shard, view.stride, gathered ? memory.Address(gathered) : nullptr,
+                                                    vocabulary->Bytes());
+            // 单卡别名引用原分数，多卡借用 Worker 托管的汇总区。同步采样完成后才处理下一行。
+            DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * model.vocabSize, {}};
+            LogitsView single{std::move(buffer), model.vocabSize, 0, model.vocabSize, {view.rows[row]}};
+            std::vector<float> local;
+            auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
             const auto token = SampleDeviceRow(single, results + slot, request.sampling, uniform, sampling,
                                                request.random ? memory.Address(scratch) : nullptr, trace);
@@ -165,9 +169,15 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 sampling = PlanSampling(sample.vocab);
-                startup.RecordWarmup(sample, sampling.Bytes());
+                vocabulary.emplace(sample.vocab, device, parallel.rank, parallel.world, comm);
+                if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
+                    throw std::overflow_error("sampling and vocabulary workspace overflow");
+                startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
                 std::fprintf(stderr, "WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
                              sampling.vocab, sampling.stride, sampling.temporary, sampling.Bytes());
+                if (vocabulary->Bytes())
+                    std::fprintf(stderr, "WORKER_LOGITS_MEMORY gpu=%d local=%u bytes=%zu\n",
+                                 device, vocabulary->Local().count, vocabulary->Bytes());
                 std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
                              "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
                              device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
@@ -185,10 +195,11 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY);
             auto next = Require(std::move(loaded));
             try {
-                if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
+                if (next.modelType != cmd.modelType || !vocabulary ||
+                    next.vocabBegin != vocabulary->Local().begin || next.vocabCount != vocabulary->Local().count ||
                     !next.vocabSize || next.vocabSize != sampling.vocab || next.layerPlanId.empty() || next.weights.empty() ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
-                    throw std::runtime_error("inconsistent TP1 model plan");
+                    throw std::runtime_error("inconsistent worker model plan");
 
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;
@@ -198,6 +209,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 output = memory.Allocate(resultBytes);
                 scratch = memory.Allocate(sampling.Bytes());
+                if (vocabulary->Bytes()) gathered = memory.Allocate(vocabulary->Bytes());
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
@@ -294,6 +306,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         }
         case ExecutorOp::UnloadModel: {
             Require(executor->UnloadModel());
+            if (gathered) memory.Release(gathered);
+            gathered = 0;
+            vocabulary.reset();
             memory.Release(scratch);
             scratch = 0;
             sampling = {};

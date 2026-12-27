@@ -2,6 +2,7 @@
 
 #include "distributed/executor_command.h"
 #include "distributed/process_sampling.h"
+#include "distributed/vocabulary.h"
 #include "executor_result.h"
 
 #include <algorithm>
@@ -192,24 +193,25 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
  * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
  * @param report 按提交顺序返回的完成记录，整批消费一次。
- * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，词表从零开始。
- * @param vocab 本卡完整词表大小。
+ * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，有效列从本卡分片起点开始。
+ * @param vocab 本卡应返回的词表范围。回复和采样 ID 使用全局词表。
  * @param sample 接收批内序号、紧凑采样行号和暂存应答，返回实际采样 ID。
  * @return 按原计划排列的应答。异常时本次调用不提交任何主机进度。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
-                                       const std::optional<LogitsView> &logits, uint32_t vocab, Sample sample) {
+                                       const std::optional<LogitsView> &logits,
+                                       const VocabularyShard &vocab, Sample sample) {
     const auto &items = submitted.items;
     const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
         return item.sampleStep.has_value();
     }));
-    if (submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
+    if (!vocab.Valid() || submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
         report.items.size() != items.size() ||
         bool(logits) != bool(rows))
         throw std::runtime_error("unexpected completed batch");
-    if (logits && (!vocab || logits->rows.size() != rows || logits->vocabBegin || logits->vocabCount != vocab ||
-                   logits->stride < vocab || !logits->buffer.data ||
+    if (logits && (logits->rows.size() != rows || logits->vocabBegin != vocab.begin ||
+                   logits->vocabCount != vocab.count || logits->stride < vocab.count || !logits->buffer.data ||
                    logits->buffer.bytes < uint64_t(rows) * logits->stride * sizeof(float)))
         throw std::runtime_error("invalid batch logits");
 
@@ -238,7 +240,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
         replies[i].computed = item.start + item.count;
         replies[i].usage.pages = progress.allocated.pages;
-        replies[i].vocab = vocab;
+        replies[i].vocab = vocab.total;
     }
 
     if (logits && logits->buffer.wait) logits->buffer.wait();
@@ -246,7 +248,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     for (size_t i = 0; i < items.size(); ++i) {
         if (!items[i].sampleStep) continue;
         replies[i].token = sample(i, row++, replies[i]);
-        if (replies[i].token >= vocab) throw std::runtime_error("invalid sampled token");
+        if (replies[i].token >= vocab.total) throw std::runtime_error("invalid sampled token");
     }
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。

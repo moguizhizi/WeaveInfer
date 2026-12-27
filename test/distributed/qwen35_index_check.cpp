@@ -313,7 +313,7 @@ void Mapping(const std::string &name) {
         const auto segment = PrepareBatch({first}, active, slots, 2);
         BatchReport partial;
         partial.items.emplace_back(b, ItemProgress{0, 64, {1, 0, 0}, {}, std::nullopt});
-        const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, 8,
+        const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, VocabularyShard::Plan(8, 0, 1),
             [](size_t, size_t, ExecutorReply &) -> uint32_t { throw std::runtime_error("unexpected sample"); });
         Check(!segment.localTokens && replies.size() == 1 && !replies[0].token &&
               active.at(b.uuid).computed == 64 && !active.at(b.uuid).sample &&
@@ -365,7 +365,8 @@ void Mapping(const std::string &name) {
 
     size_t calls = 0;
     auto finish = [&] {
-        return FinishBatch(active, submitted, report, view, 8, [&](size_t index, size_t row, ExecutorReply &) {
+        return FinishBatch(active, submitted, report, view, VocabularyShard::Plan(8, 0, 1),
+                           [&](size_t index, size_t row, ExecutorReply &) {
             ++calls;
             if (index == 1 && name == "sample_error") throw std::runtime_error("last sample failed");
             if (index == 1 && name == "bad_id") return 8u;

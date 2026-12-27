@@ -887,3 +887,21 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 **协议兼容。** 就绪帧含整数 `session_multiplex=1` 时采用并发协议。连接序号从 1 连续递增。生成请求携带内部 UUID，Token、负载、最终应答都回显该标识。取消使用原序号与 UUID，不占新序号。收到最终应答后迟到的取消不再生效。未协商并发能力时仍按原协议逐次收发，旧客户端可以继续使用四字节取消数据报。独立命令行和默认推理入口保持原选择逻辑。
 
 **验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 12 项 Python 用例。加 `--build` 并指定已有产物目录执行 8 项 C++ 主机用例。两类检查分别记录在主表，均不覆盖真实 GPU 调度。
+
+<a id="http-admission"></a>
+
+### 6.3 HTTP 入口按未结束请求总数限流
+
+本步将[并发会话](#session-io)接到[正式 HTTP 入口](../../project/TODO.md#tp-04l5a)。支持并发协议的普通 TP 会话直接接收通过检查的请求。各请求独立等待应答，服务统一跟踪截止时间。Python 仅负责接收、限流、输入准备、取消转发和输出，推理排序、抢占与组批仍由 C++ 调度器负责。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [参数入口](../../tools/weaveinfer/util.py)与[模型适配](../../tools/weaveinfer/process_tp.py)，Python | 正式服务使用 `--tp-max-inflight-requests` 指定正整数，省略时不限。校验后传给服务。生成调用转交服务已分配的 UUID |
+| [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 同一把锁内检查总数并登记内部 UUID。独立服务脚本参数为 `--max-inflight-requests`。支持并发的会话复用原生连接，每个未结束请求使用一个转发线程，HTTP 连接线程负责流式回送和检测断连。停止时先通知取消并等待转发结束，再关闭会话 |
+| [入口检查](../../test/distributed/run_http_admission.py)和[会话夹具](../../test/distributed/qwen35_entry_fixture.py)，Python | 使用正式 HTTP 处理器和本机套接字检查请求归属、名额争用及释放。用受控会话区分取消受理和生成结束 |
+
+**名额。** 通过请求格式检查后即占一个名额，覆盖分词、等待、生成和收尾。达到上限后新推理请求收到 HTTP 503，健康检查和取消仍可进入。取消通知不会释放名额。输入准备失败、明确未提交或处理完最终应答才归还。迟到的旧通知无法影响重复使用同一外部 ID 的新请求。健康响应的 `inflight_requests` 和 `max_inflight_requests` 分别报告当前总数和配置上限。
+
+**兼容范围。** 旧会话和未迁移的副本池继续使用原队列或预约机制，另受原队列容量限制。并发路径的 `--tp-queue-size` 仅供连接读入保护，已转发的请求不再占用读入名额。默认不限制未结束请求数时，连接、线程和内存仍受系统可用资源约束。C++ 副本内准入及多请求执行另行验证。
+
+[后台检查](../../test/distributed/launch_qwen35_process.sh)使用 `--http-admission-only --fixtures-only`。用例范围见[入口模拟](../../project/TODO.md#tp-04l5a3)。

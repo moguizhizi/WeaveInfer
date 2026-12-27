@@ -9,18 +9,6 @@
 #include <sys/random.h>
 
 namespace weaveinfer::distributed {
-namespace {
-/** 进度日志与收尾故障使用同一内部 UUID 表示，避免额外分配。 */
-std::array<char, 33> UuidText(const RequestId &uuid) {
-    constexpr char hex[] = "0123456789abcdef";
-    std::array<char, 33> id{};
-    for (size_t i = 0; i < uuid.size(); ++i) {
-        id[2 * i] = hex[uuid[i] >> 4];
-        id[2 * i + 1] = hex[uuid[i] & 15];
-    }
-    return id;
-}
-} // namespace
 
 /** 将收尾时锁定的原因转换为服务诊断值，禁止将未裁决的状态报告为已结束。 */
 const char *ProcessGeneration::ReasonText(FinishReason reason) {
@@ -52,7 +40,7 @@ void ProcessGeneration::TraceCounts(const char *event, const RequestLifecycle &r
     if (!enabled) return;
 
     const auto &key = request.Key();
-    const auto id = UuidText(key.uuid);
+    const auto id = RequestIdText(key.uuid);
     const auto counts = request.Counts();
     std::fprintf(stderr, "WEAVEINFER_GENERATION_PROGRESS %s %llu %s %s %u %u %llu %u %u %llu %lld\n",
                  id.data(), static_cast<unsigned long long>(key.generation), event,
@@ -348,7 +336,7 @@ std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() cons
     if (!cleanupError) return std::nullopt;
 
     const auto &key = last->Key();
-    GenerationCleanupFailure failure{UuidText(key.uuid).data(), key.generation, ReasonText(last->Reason()), {}};
+    GenerationCleanupFailure failure{RequestIdText(key.uuid).data(), key.generation, ReasonText(last->Reason()), {}};
     try {
         std::rethrow_exception(cleanupError);
     } catch (const std::exception &error) {

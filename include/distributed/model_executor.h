@@ -18,6 +18,17 @@ namespace weaveinfer::distributed {
 
 using RequestId = std::array<uint8_t, 16>;
 
+/** 进度日志与收尾故障使用同一内部 UUID 表示，避免额外分配。 */
+inline std::array<char, 33> RequestIdText(const RequestId &uuid) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::array<char, 33> id{};
+    for (size_t i = 0; i < uuid.size(); ++i) {
+        id[2 * i] = hex[uuid[i] >> 4];
+        id[2 * i + 1] = hex[uuid[i] & 15];
+    }
+    return id;
+}
+
 /** 协调器分配的请求身份。抢占重入保留 UUID，重新分配资源时递增代次。 */
 struct RequestKey {
     RequestId uuid{};       ///< 进程后端内部 UUID，与客户端标识和批内行号无关。

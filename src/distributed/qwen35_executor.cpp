@@ -39,8 +39,7 @@ constexpr int kServicePositions = 2048;
  * @param id 内部请求 UUID，不包含资源代次或槽位编号。
  */
 void WriteRequestId(std::ostream &record, const RequestId &id) {
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : id) record << hex[byte >> 4] << hex[byte & 15];
+    record << RequestIdText(id).data();
 }
 
 /**

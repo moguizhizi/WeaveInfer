@@ -1350,3 +1350,23 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 - `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 调用 [C++ 设备检查器](../../test/distributed/qwen35_projection_check.cpp)。每卡独立线程提交正式投影、求和及残差操作，回读前才同步。两卡运行 8 例，四卡累计 14 例。逐卡结果不一致、残差次数错误或证据不完整均判失败。仅投影值与完整矩阵的误差单列数值告警。
 
 [参考夹具](../../project/TODO.md#tp-04c2a1)和[设备投影检查](../../project/TODO.md#tp-04c2a2)分开跟踪。普通 TP 多卡生成仍需接入多卡采样、缓存协调和进程入口。
+
+<a id="tp-vocabulary-logits"></a>
+
+### 7.5 普通 TP 采样前汇总词表分数
+
+[设计第 12.2 节](QWEN35_PROCESS_MIGRATION.md#tp-sampling)要求先取得全词表分数，再选取候选。以 1001 个有效 ID、TP4 为例，本卡投影宽度分别为 251、250、250、250。各卡按 251 个分数通信。接收端跳过末三段各自的最后一列，得到 1001 个连续的 FP32 分数。直接取接收区前 1001 项会误收填充并丢失末尾 ID。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 按本卡有效列数预留和组装多行分数。只有需要采样的项占行。返回分片全局起点和宽度，预热仍把全局词表大小交给公共采样模块 |
+| [批次核对](../../src/distributed/executor_batch.h)和[Worker](../../src/distributed/executor_worker.cpp)，C++ | 加载时核对分片，按全词表预留一次排序区及单行汇总区，计入本卡显存管理器，卸载时归还。整批身份、步号和本卡行布局通过后，逐行汇总和采样。返回 ID 按全局范围校验 |
+| [通信组校验](../../src/distributed/worker_collective.h)和[分数汇总](../../src/distributed/vocabulary_logits.h)，C++、NCCL、CUDA Runtime | 与投影求和共用组身份检查。单卡借用输入。均分时直接 AllGather 有效列。非均分时在各卡接收区中准备等宽分片，原地 AllGather 后按长短两类分片分别复制，忽略本地和通信填充。沿用前向线程默认流 |
+| [设备采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 在连续有效分数上执行贪心或 Top-K、Top-P。单行完成后再复用工作区。正常路径不把分数搬回主机 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 提供 `--logits-only`。检查覆盖单卡、TP2、TP4，含物理行尾高分、并列分数、正负零、非均匀分片和连续多行复用。
+
+- `--fixtures-only` 使用 [Python 夹具](../../test/distributed/run_vocabulary_logits.py) 生成分片和完整参考，验证证据检查能够识别错位、漏行和错误 ID。见 [TP-04Ob1a](../../project/TODO.md#tp-04ob1a)。
+- `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 使用 [C++ 设备检查器](../../test/distributed/vocabulary_logits_check.cpp) 直接从汇总进入正式采样。逐卡核对分数位模式和固定抽样结果，并验证短行与工作区不足时拒绝。见 [TP-04Ob1b](../../project/TODO.md#tp-04ob1b)。
+
+此处验证分数传输与候选选择。正式多卡生成还依赖组内采样路径选择、结果同步、缓存容量协调和进程入口接入，保持现有入口限制。

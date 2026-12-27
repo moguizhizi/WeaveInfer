@@ -41,6 +41,7 @@ struct WorkerStartupMemory {
     size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
     size_t pending{};        ///< 发布前还需申请的托管字节，核对可行性时预留，实际申请后才记账。
     std::optional<size_t> warmupKVLimit{}; ///< 预热观测给出的 KV 总量上限，未观测时只按常驻量核算。
+    size_t batchScratch{}; ///< 执行器合并采样行的工作区预留，加载后不得计入托管可分配余额。
 
     /**
      * 用预热期间的最小空闲量限制扩容。设备占用增长与已知布局取较大值，
@@ -65,6 +66,12 @@ struct WorkerStartupMemory {
                 " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
                 " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
 
+        if (sample.batchScratch > room - pending - extra ||
+            sample.batchScratch > modelStorageLimit - sample.weights - sample.kv - sample.states)
+            throw WarmupCapacityError("insufficient worker batch workspace");
+        batchScratch = size_t(sample.batchScratch);
+        pending += batchScratch;
+        modelStorageLimit -= batchScratch;
         warmupKVLimit = size_t(sample.kv) + (room - pending - extra);
     }
 };
@@ -193,7 +200,8 @@ public:
             const auto spare = *startup.warmupKVLimit - size_t(storage.kvPool);
             budget = std::min(budget, spare + startup.pending);
         }
-        SetBudget(budget);
+        if (budget < startup.batchScratch) throw std::runtime_error("missing batch workspace");
+        SetBudget(budget - startup.batchScratch);
         return after;
     }
 

@@ -465,6 +465,21 @@ public:
             info.recurrent.perSlot = CacheBytes(vWidth * config.keyDim, layerBytes);
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
+            // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
+            const auto scratch = info.capacity.slots > 1 ?
+                CacheBytes(CacheBytes(info.vocabSize, sizeof(float)), info.capacity.slots) : 0;
+            if (info.capacity.slots > 1) {
+                uint64_t weights = 0;
+                for (const auto &target : next.targets) {
+                    for (const auto &part : target.parts)
+                        weights = checkpoint::ReserveWeight("Qwen3.5", part, weights, SIZE_MAX, UINT64_MAX,
+                                                            true, target.fp32);
+                }
+                const auto single = info.convolution.perSlot + info.recurrent.perSlot;
+                if (weights <= afterKV && single <= afterKV - weights &&
+                    (stateBytes > afterKV - weights || scratch > afterKV - weights - stateBytes))
+                    return ExecutorError{Code::SLOT_CAPACITY, Scope::Worker, "insufficient Qwen3.5 state slots"};
+            }
             if (stateBytes >= afterKV)
                 throw std::runtime_error("Qwen3.5 startup state budget exceeded: slots=" +
                     std::to_string(info.capacity.slots) + " state_bytes=" + std::to_string(stateBytes) +
@@ -514,7 +529,7 @@ public:
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
-                                            stateBytes});
+                                            stateBytes, scratch});
                 } catch (const WarmupCapacityError &failure) {
                     // 同步已经成功。当前实例尚未发布，重试必须在新的 Worker 中执行。
                     isolated = true;

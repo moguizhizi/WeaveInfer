@@ -41,7 +41,8 @@ enum class ExecutorCode {
     REQUEST_EXISTS, REQUEST_NOT_FOUND, GENERATION_MISMATCH, BUSY, RESOURCE_EXHAUSTED,
     RESTORE_FAILED, INVALID_STATE, COMPUTE_FAILED, COLLECTIVE_FAILED, RELEASE_FAILED,
     RESOURCE_UNKNOWN, INTERNAL_ERROR,
-    WARMUP_CAPACITY ///< 预热已经同步，显存读数可信但装不下当前组合。仅用于加载期间的资源核算。
+    WARMUP_CAPACITY, ///< 预热已经同步，显存读数可信但装不下当前组合。仅用于加载期间的资源核算。
+    SLOT_CAPACITY    ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
 };
 
 /** 各池独立统计，容量和占用均以本卡为单位。 */
@@ -107,6 +108,7 @@ struct WarmupMemory {
     uint64_t kv{};          ///< 预热时的基础 KV 池容量，不含后续扩容。
     uint64_t activeState{}; ///< 预热前向已经覆盖的活动请求状态。
     uint64_t states{};      ///< 计划中的全部状态容量，含活动请求和额外槽位。
+    uint64_t batchScratch{}; ///< 单请求预热没有覆盖的批次临时工作区上限，按字节额外预留。
 };
 
 /** 加载时固定的运行参数。 */

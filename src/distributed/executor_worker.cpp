@@ -89,9 +89,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             };
             auto loaded = candidate->LoadModel(params);
             const auto *error = std::get_if<ExecutorError>(&loaded);
-            if (error && error->code == ExecutorCode::WARMUP_CAPACITY && error->scope == ErrorScope::Worker &&
-                cmd.requestSlots == 1 && cmd.prefillLimit)
-                return protocol::EncodeWarmupCapacity(cmd, error->message);
+            if (error && error->scope == ErrorScope::Worker && cmd.prefillLimit &&
+                (error->code == ExecutorCode::WARMUP_CAPACITY || error->code == ExecutorCode::SLOT_CAPACITY))
+                return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY);
             auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||

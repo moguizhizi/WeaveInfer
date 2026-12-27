@@ -270,19 +270,25 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
 
 // WMC1 与正常应答首字段的操作码互斥。外层仍核对本次会话和指令序号。
 inline constexpr uint32_t kWarmupCapacity = 0x31434d57;
+inline constexpr uint32_t kBatchCapacity = 0x32434d57; ///< WMC2 多槽预热容量不足，回显实际槽数。
+inline constexpr uint32_t kSlotCapacity = 0x32534d57;  ///< WMS2 固定状态容量不足，不缩小预热块。
 
 /**
- * 编码已经同步确认的单槽预热容量不足，诊断文本仅供报告。
+ * 编码预检或预热确认的容量不足，诊断文本仅供报告。
  * @param cmd 同一 Worker 实际执行的加载指令。
  * @param reason 非空原始原因，最多 4096 字节。
+ * @param slotsOnly 多槽固定占用超限时置真，禁止通过解析错误文本区分。
  * @return 仅供加载失败使用的帧，不含权重回执或可用资源。
  */
-inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, const std::string &reason) {
-    if (cmd.op != ExecutorOp::LoadModel || cmd.requestSlots != 1 || !cmd.prefillLimit ||
+inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, const std::string &reason,
+                                                  bool slotsOnly = false) {
+    if (cmd.op != ExecutorOp::LoadModel || !cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests ||
+        (slotsOnly && cmd.requestSlots == 1) || !cmd.prefillLimit ||
         cmd.prefillLimit > 2048 || reason.empty() || reason.size() > 4096 || reason.find('\0') != std::string::npos)
         throw std::invalid_argument("invalid warmup capacity report");
     std::vector<uint8_t> out;
-    Put32(out, kWarmupCapacity);
+    Put32(out, cmd.requestSlots == 1 ? kWarmupCapacity : (slotsOnly ? kSlotCapacity : kBatchCapacity));
+    if (cmd.requestSlots > 1) Put32(out, cmd.requestSlots);
     Put32(out, cmd.prefillLimit);
     Put32(out, uint32_t(reason.size()));
     out.insert(out.end(), reason.begin(), reason.end());
@@ -296,13 +302,17 @@ inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, con
  */
 inline void CheckWarmupCapacity(const ExecutorCommand &cmd, const std::vector<uint8_t> &data) {
     BodyReader in(data);
-    if (in.U32() != kWarmupCapacity) return;
-    if (cmd.op != ExecutorOp::LoadModel || cmd.requestSlots != 1 || !cmd.prefillLimit ||
-        cmd.prefillLimit > 2048 || in.U32() != cmd.prefillLimit || data.size() > 4096 + 12)
+    const auto tag = in.U32();
+    const bool multi = tag == kBatchCapacity || tag == kSlotCapacity;
+    if (!multi && tag != kWarmupCapacity) return;
+    if (cmd.op != ExecutorOp::LoadModel || !cmd.prefillLimit || !cmd.requestSlots ||
+        cmd.requestSlots > kMaxLocalRequests || multi != (cmd.requestSlots > 1) ||
+        (multi && in.U32() != cmd.requestSlots) || cmd.prefillLimit > 2048 ||
+        in.U32() != cmd.prefillLimit || data.size() > 4096 + (multi ? 16 : 12))
         throw std::runtime_error("unexpected warmup capacity report");
     const auto reason = in.Text();
     in.Finish();
-    throw WarmupCapacityError(reason);
+    throw WarmupCapacityError(reason, tag == kSlotCapacity);
 }
 
 /** 进度和资源占用随应答返回，正常请求结束无需额外全组查询。 */

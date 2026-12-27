@@ -7,10 +7,12 @@
 
 namespace weaveinfer::distributed {
 
-/** 已确认的预热容量不足。只有设备同步和采样成功后才能产生，其他故障禁止转为该错误。 */
+/** 已确认的容量不足。区分加载前的固定状态缺口和设备同步、采样成功后的预热不足。 */
 class WarmupCapacityError final : public std::runtime_error {
 public:
-    using std::runtime_error::runtime_error;
+    const bool slotsOnly; ///< 仅固定状态容量不足时为真，调整分块大小无法增加可用槽位。
+    explicit WarmupCapacityError(const std::string &reason, bool slots = false)
+        : std::runtime_error(reason), slotsOnly(slots) {}
 };
 
 /** 协调器按调用入口确定使用场景，常驻的离线会话仍按离线推理选档。 */
@@ -123,33 +125,36 @@ inline ScheduleCandidate FitSchedule(ScheduleCandidate candidate, ScheduleCandid
 }
 
 /**
- * 在单活动请求入口选择首个可用组合。每次只重试已经确认的预热容量不足。
+ * 在单卡入口选择首个可用组合。每次只重试已经确认的容量不足。
  * @param candidate 合入显式值后的硬件候选。
- * @param batch 用户指定的并发数或 -1，当前入口最多支持一个活动请求。
+ * @param batch 用户指定的并发数或 -1，显式设置不允许缩小。
  * @param tokens 用户指定的每轮上限或 -1，显式值不参与降档。
  * @param chunk 单请求实际可用的最大分块，已限制在服务上下文内。
  * @param load 按选定预算和块长加载并实测整套资源。正常返回后立即停止选择。
  * @param restart 仅在下一候选可用时重建 Worker。回收或启动失败时终止选择。
+ * @param slotLimit 当前入口的物理槽位上限。独立命令只服务一个请求。
  * @return 已经通过加载和预热的组合，容量耗尽时保留最后一次错误。
  */
 template<class Load, class Restart>
 ScheduleCandidate SelectSingleSchedule(ScheduleCandidate candidate, int32_t batch, int32_t tokens,
-                                       uint32_t chunk, Load load, Restart restart) {
+                                       uint32_t chunk, Load load, Restart restart, uint32_t slotLimit = 1) {
     if (!chunk) throw std::invalid_argument("zero startup Prefill limit");
-    auto plan = FitSchedule(candidate, {1, candidate.maxBatchedTokens}, batch, tokens, 1);
+    auto plan = FitSchedule(candidate, {slotLimit, candidate.maxBatchedTokens}, batch, tokens, 1);
     for (;;) {
         const auto limit = std::min(chunk, plan.maxBatchedTokens);
         try {
             load(plan, limit);
             return plan;
         } catch (const WarmupCapacityError &error) {
-            if (tokens != -1 || limit == 1)
+            if (!error.slotsOnly && tokens == -1 && limit > plan.maxBatch) {
+                // 以实际预热长度折半，不能越过其他请求各一步 Decode 加最小 Prefill 的下限。
+                plan.maxBatchedTokens = std::max(plan.maxBatch, limit / 2);
+            } else if (batch == -1 && plan.maxBatch > 1) {
+                plan.maxBatch /= 2;
+            } else {
                 throw WarmupCapacityError(std::string(error.what()) +
-                    (tokens != -1 ? "; reduce --max_batched_tokens or select automatic sizing"
-                                  : "; minimum Prefill already reached, free GPU memory"));
-
-            // 以真正执行过的块长折半，跳过因服务长度或分块上限而产生的相同预热形状。
-            plan = FitSchedule(plan, {1, limit / 2}, batch, tokens, 1);
+                    "; no smaller automatic schedule, reduce explicit limits or free GPU memory", error.slotsOnly);
+            }
             restart();
         }
     }

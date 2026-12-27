@@ -870,3 +870,20 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 **本阶段边界。** 每组同一时刻仍只有一条普通在途事务，已支持同一事务中按连接就绪顺序接收多卡应答。独立资源事件的逐卡提前转交、协调器在等待计算结果期间处理其他调度事件，以及常驻会话多请求收发仍需后续接入。当前改动不改变默认入口。
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--worker-io-only`。加 `--fixtures-only` 核对双进程夹具，加 `--build` 并指定已有产物目录运行四项 C++ 主机检查。两组都不执行 GPU 推理。
+
+<a id="session-io"></a>
+
+### 6.2 常驻会话的并发提交与应答分发
+
+本步接续第 6.1 节的常驻会话收发任务，对应[服务通信线程](../../project/TODO.md#tp-04l27a)、[并发提交](../../project/TODO.md#tp-04l3r)和[逐请求应答](../../project/TODO.md#tp-04l3s)。普通 TP 的 Python 客户端可以在 A 未结束时向同一连接发送 B。C++ 服务线程将完整命令交给控制线程，继续接收取消事件、发送结果。控制线程当前逐条执行生成，HTTP 并发转发和多请求准入、组批仍待接入。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [常驻入口](../../tools/src/tp_generate.cpp)，C++ | 声明并发协议能力，控制线程处理生成、PD、清缓存和退出，将逐请求结果交给服务线程。保留公共生成及资源归还检查 |
+| [服务通信线程](../../tools/src/tp_service_io.h)，C++、Linux | 独占服务流和兼容取消通道，按可读写事件推进半帧，用条件变量通知控制线程，用 eventfd 通知待发送消息与可中止的事务。协议损坏时停止复用 |
+| [会话](../../tools/weaveinfer/qwen3_process_session.py)和[应答分发](../../tools/weaveinfer/tp_session_io.py)，Python | 协商能力、串行写入完整帧，一个读线程按会话序号与 UUID 核对应答。每个调用者处理自己的 Token 和错误。清缓存、PD 与关闭先排空已提交请求 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++ 和[会话用例](../../test/distributed/run_session_io.py)，Python | C++ 检查本地套接字上的正式服务线程，Python 对接独立模拟协调器并记录每个请求的应答和退出状态 |
+
+**协议兼容。** 就绪帧含整数 `session_multiplex=1` 时采用并发协议。连接序号从 1 连续递增。生成请求携带内部 UUID，Token、负载、最终应答都回显该标识。取消使用原序号与 UUID，不占新序号。收到最终应答后迟到的取消不再生效。未协商并发能力时仍按原协议逐次收发，旧客户端可以继续使用四字节取消数据报。独立命令行和默认推理入口保持原选择逻辑。
+
+**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 12 项 Python 用例。加 `--build` 并指定已有产物目录执行 8 项 C++ 主机用例。两类检查分别记录在主表，均不覆盖真实 GPU 调度。

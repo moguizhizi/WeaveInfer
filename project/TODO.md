@@ -436,8 +436,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L3o](#tp-04l3o) | [并发请求的 KV 引用隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-kv-cleanup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | A 收尾时只解除 A 的引用，B 的共享前缀和独占 KV 页继续有效 |
 | [TP-04L3p](#tp-04l3p) | [按需检查请求 KV 泄漏](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 区分 A 未解除的引用、B 正常占用和公共缓存保留的页 |
 | [TP-04L3q](#tp-04l3q) | [常驻进程与模型权重复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#session-concurrency) | 已确认保留，待验证进程端迁移 | 待验证 | 未验收 | 同一副本连续处理请求，核对协调进程与各 Worker 身份不变，普通请求结束后无需重新加载权重 |
-| [TP-04L3r](#tp-04l3r) | [Python 会话并发提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#session-concurrency) | 已确认进程端设计，待实现 | 待验证 | 未验收 | A 尚未结束时，Python 已通过同一会话向 C++ 提交 B，分别核对名额充足和已满两种情况 |
-| [TP-04L3s](#tp-04l3s) | [同一会话按请求分发响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-session-concurrency) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对交错返回的 Token、最终结果和错误均按内部 UUID 交给对应调用方，单个请求内 Token 顺序正确 |
+| [TP-04L3r](#tp-04l3r) | [Python 会话并发提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#session-concurrency) | 已接常驻会话并发提交，HTTP 入口待接 | 待联调及设备验证 | 未验收 | A 尚未结束时，Python 已通过同一会话向 C++ 提交 B，分别核对名额充足和已满两种情况 |
+| [TP-04L3s](#tp-04l3s) | [同一会话按请求分发响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-session-concurrency) | 已接序号与 UUID 校验、逐请求事件分发 | 待联调及设备验证 | 未验收 | 核对交错返回的 Token、最终结果和错误均按内部 UUID 交给对应调用方，单个请求内 Token 顺序正确 |
 | [TP-04L4](#tp-04l4) | [8.1 WeaveInfer 默认采用连续批处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#continuous-batching) | 已确认默认调度方式，进程后端待实现 | 待验证 | 未验收 | 使用默认调度配置，核对同一副本能在原批次仍有请求运行时准入新请求并动态组批 |
 | [TP-04L5](#tp-04l5) | [8.2.1 每个副本的请求队列与运行集合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-queues) | 已确认队列设计，进程后端待实现 | 待验证 | 未验收 | 按副本逐轮核对等待队列、运行集合和计算批次的成员关系，区分跳过本轮与正式抢占 |
 | [TP-04L5a](#tp-04l5a) | [8.2.1 Python 服务入口限流与转发](../docs/tp/QWEN35_PROCESS_MIGRATION.md#entry-queue-boundary) | 已确认职责，待迁移 | 待验证 | 未验收 | 校验或限流未通过时不提交，通过后直接转发，Python 不再维护推理等待队列。见[总数上限](#tp-04l5a1)与[名额归还](#tp-04l5a2) |
@@ -542,9 +542,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L26d](#tp-04l26d) | [8.8 Prefill 续算与新请求首块的顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-fairness) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 优先安排可执行的续算分块，再用余量评估新请求首块 |
 | [TP-04L26e](#tp-04l26e) | [8.8 运行集合内的轮转条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-fairness) | 已确认暂不新增计时或跳过次数统计 | 待验证 | 未验收 | 核对轮转不依赖请求等待时长或跳过次数，保留等待队列原有计时保护 |
 | [TP-04L26f](#tp-04l26f) | [8.8 普通 Decode 后的 Prefill 可用预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-prefill-gap) | 已确认沿用动态分配，待实现 | 待验证 | 未验收 | 按实际 Decode 用量分配余量，核对最小分块能推进且不固定预留 Token。MTP 另见 [TP-04L12g](#tp-04l12g) |
-| [TP-04L27](#tp-04l27) | [每个 C++ 推理协调进程的核心工作线程数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-threads) | 已确认三个核心工作线程，待实现 | 待验证 | 未验收 | 核对不同模型、TP1、TP2、TP4 及不同并发量下均复用三线程分工 |
-| [TP-04L27a](#tp-04l27a) | [服务通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-events) | 已确认进程端设计，待实现 | 待验证 | 未验收 | GPU 计算期间可接收新请求和取消事件，向 Python 回送对应请求的 Token、结束或错误信息 |
-| [TP-04L27b](#tp-04l27b) | [调度与控制线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 生命周期管理、调度器和协调器控制逻辑同线程运行，核对事件处理与[公共状态修改权限](#tp-04v) |
+| [TP-04L27](#tp-04l27) | [每个 C++ 推理协调进程的核心工作线程数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-threads) | 普通 TP 常驻会话已分离服务收发与 Worker 通信，控制线程待接多请求调度 | 待编译及验证 | 未验收 | 核对不同模型、TP1、TP2、TP4 及不同并发量下均复用三线程分工 |
+| [TP-04L27a](#tp-04l27a) | [服务通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-events) | 已接 C++ 独立服务线程与新旧取消通道 | 待联调及设备验证 | 未验收 | GPU 计算期间可接收新请求和取消事件，向 Python 回送对应请求的 Token、结束或错误信息 |
+| [TP-04L27a1](#tp-04l27a1) | Python 常驻会话并发协议 | 正式客户端连接模拟协调器 | 12/12 通过 | 验收成功 | 仅覆盖交错应答、慢回调、取消、拒绝、故障隔离与回收 |
+| [TP-04L27a2](#tp-04l27a2) | C++ 服务通信线程收发 | 已接 8 项主机用例 | 待编译及验证 | 未验收 | 核对帧收发、写背压、取消归属、协议故障和描述符回收 |
+| [TP-04L27b](#tp-04l27b) | [调度与控制线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 现有控制线程逐条消费，批次调度和跨请求事件待接 | 待联调及设备验证 | 未验收 | 生命周期管理、调度器和协调器控制逻辑同线程运行，核对事件处理与[公共状态修改权限](#tp-04v) |
 | [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已复用监控线程收发，逐卡事件及时转交待接入 | 待编译及验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
 | [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认提前准备、提交前复核计划，待实现 | 待验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
 | [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认分提交前和执行前检查，待实现 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
@@ -2678,6 +2680,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l27a"></a>
 
 **TP-04L27a｜服务通信线程**　对照[图 57](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-events)，在 A 解码期间提交 B、取消 C。核对服务通信线程在 A 生成结束前将事件和对应请求标识转交调度与控制线程。分别检查流式 Token、结束和错误信息能返回正确的调用方。B 能否进入计算批次另按[准入规则](#tp-04l16b)判断。
+
+<a id="tp-04l27a1"></a>
+
+**TP-04L27a1｜Python 常驻会话并发协议**　2026-12-27 使用[会话检查](../test/distributed/run_session_io.py)对接独立的[模拟协调器](../test/distributed/qwen35_entry_fixture.py)。夹具收到 A、B 才发送首个 Token，B 先结束。核对慢回调、取消 B、观察者异常、单请求拒绝、重复 UUID、错误序号或 UUID、Token 越序、断连及握手能力非法。后台记录 `20261227T140233Z_session_io_1b6a1992` 退出码 0。仅覆盖 Python 与本机套接字，不代表 C++、HTTP 或 GPU 批次执行通过。
+
+<a id="tp-04l27a2"></a>
+
+**TP-04L27a2｜C++ 服务通信线程收发**　[控制面检查器](../tools/src/tp_check.cpp)通过本地套接字对接[正式服务线程](../tools/src/tp_service_io.h)。核对交错取消、兼容数据报、半帧、发送背压、取消 UUID 错配、重复活动 UUID、截断及乱序命令。各例均核对文件描述符回收。[运行范围](../docs/tp/IMPLEMENTATION_PLAN.md#session-io)独立于 GPU 生成。
 
 <a id="tp-04l27b"></a>
 

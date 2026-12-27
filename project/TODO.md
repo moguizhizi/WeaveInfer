@@ -665,7 +665,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | C++ 已接六类候选排序，实际超时与停止条件事件待接入 | 待编译及验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
 | [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已接[逐卡回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-resources)，在途状态的异步上报待接入 | 待编译及验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
 | [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已接故障隔离及核实后的状态转换，故障恢复查询待接入 | 待编译及验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
-| [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，Worker 抢占释放待接入 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
+| [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)及[单卡抢占释放](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)，调度触发与多卡接入待完成 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
+| [TP-04AB2a](#tp-04ab2a) | 单卡抢占重入记录判定 | Python 合成记录 | 5/5 通过 | 验收成功 | 仅覆盖记录判定，含重算步骤、漏行及错误采样注入 |
+| [TP-04AB2b](#tp-04ab2b) | 抢占释放指令与应答关联 | 已接 C++ 协议和 12 项主机用例 | 待编译及验证 | 未验收 | 核对释放前置条件、帧边界、归还进度、零占用与代次 |
+| [TP-04AB2c](#tp-04ab2c) | Qwen3.5 稠密单卡抢占释放及重入 | 已接 C++ 执行器与双请求进程组用例 | 待编译及 GPU 验证 | 未验收 | 核对释放单次分配、同卡另一请求推进、重算采样步及重复旧代释放 |
 | [TP-04AC](#tp-04ac) | [GPU Worker 独立执行与最小必要同步](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync) | 已确认全项目进程推理架构的七条顶层原则，待落实 | 待验证 | 未验收 | 逐项核对跨卡等待的对象、原因和解除条件，确认仅限制有依赖的操作，独立任务可以继续 |
 | [TP-04AD](#tp-04ad) | [C++ 公共显存管理器的本卡实例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已确认设计，已接 TP1 本卡实例，先托管采样缓冲区 | 待验证 | 未验收 | 核对每个 GPU Worker 独立持有本卡实例，分配无需额外的跨卡同步 |
 | [TP-04AD1](#tp-04ad1) | [本卡显存申请与释放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-memory-manager) | 已确认设计，已接采样存储的申请和释放 | 待验证 | 未验收 | 核对公共接口和原有直接分配路径可并存，保留各专用池与原有资源所有权 |
@@ -3143,6 +3146,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 **TP-04AB2｜抢占后重新分配与资源代次**　2026-12-24 用户确认[全项目统一使用资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation)。同一请求的内部 UUID 保持不变，分块 Prefill、连续 Decode、跳过一轮调度或抢占后保留原资源时沿用原代次。对照[图 14](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-generation)核对归还后重新分配的场景。第 1 代已归还且第 2 代正在使用时，重复收到第 1 代的归还确认，第 2 代仍应保持 `IN_USE`，不得重复归还。代次递增不能替代停止访问和归还确认，也不能解除对 `UNKNOWN` 资源的隔离。抢占后的恢复策略另见 [TP-04X1](#tp-04x1)。
 
 [重入主机契约](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)核对原代资源复用或整代归还后的重算范围，分别注入旧代执行、采样、失联与归还回执。保留原资源时重新核对本次暂停的恢复条件。部分卡仍持有旧资源时不能整体提升代次。该范围不覆盖正式队列选人、设备实际释放和重新生成。
+
+<a id="tp-04ab2a"></a>
+
+**TP-04AB2a｜单卡抢占重入记录判定**　2026-12-27 本地后台运行 [Python 索引检查](../test/distributed/run_qwen35_index.py)，证据目录 `20261227T120226Z_qwen35_index_3ea5c2a1`。其中 5 项检查正常记录、重复步号、遗漏同卡请求、历史中间段提前采样及贪心结果不匹配。此范围只覆盖合成输入。
+
+<a id="tp-04ab2b"></a>
+
+**TP-04AB2b｜抢占释放指令与应答关联**　按[独立释放计划](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)用 C++ 检查状态前提、完整帧、混入计算、截断、错误标记、位置越界、旧代、进度不符、残留占用和缺失回执。生成计划本身不能恢复可用预算。
+
+<a id="tp-04ab2c"></a>
+
+**TP-04AB2c｜Qwen3.5 稠密单卡抢占释放及重入**　在[正式进程组双请求用例](../test/distributed/qwen35_index_check.cpp)中执行一次抢占释放，检查 A 释放后 B 能继续解码，A 的新一代重算到跨页边界时旧代重复释放不能更改当前占用。保留实际分数行最大值下标和采样 ID，核对重算时未重复采样并在收尾后归零。调度策略及客户端输出另行验收。
 
 <a id="tp-04ac"></a>
 

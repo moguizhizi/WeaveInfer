@@ -42,8 +42,10 @@ inline uint64_t Integer(const Json &value, const std::string &name) {
 }
 
 /** 返回未量化浮点存储宽度；其他 dtype 必须走独立的量化布局适配。 */
-inline uint64_t ItemSize(const std::string &dtype) {
-    Require(dtype == "F16" || dtype == "BF16" || dtype == "F32", "unsupported dtype " + dtype);
+inline uint64_t ItemSize(const std::string &dtype, const std::string &name = "") {
+    if (dtype != "F16" && dtype != "BF16" && dtype != "F32")
+        throw std::runtime_error("checkpoint: unsupported dtype " + dtype +
+            (name.empty() ? "" : ": " + name) + " expected=F16/BF16/F32");
     return dtype == "F32" ? 4 : 2;
 }
 
@@ -181,9 +183,11 @@ struct Index {
                     "invalid offsets: " + entry.first);
             uint64_t begin = Integer(meta["data_offsets"][0], entry.first + ".offset_begin");
             uint64_t end = Integer(meta["data_offsets"][1], entry.first + ".offset_end");
-            tensor.bytes = Multiply(elements, ItemSize(tensor.dtype));
+            tensor.bytes = Multiply(elements, ItemSize(tensor.dtype, entry.first));
             Require(begin <= end && end <= fileSize - base && end - begin == tensor.bytes,
-                    "tensor size/offset mismatch: " + entry.first);
+                    "tensor size/offset mismatch: " + entry.first + " expected_bytes=" +
+                    std::to_string(tensor.bytes) + " actual=[" + std::to_string(begin) + "," +
+                    std::to_string(end) + ") payload_bytes=" + std::to_string(fileSize - base));
             tensor.offset = base + begin;
             Require(sources.emplace(entry.first, tensor).second, "duplicate tensor: " + entry.first);
             intervals.push_back({begin, end});

@@ -70,10 +70,7 @@ uint64_t ReserveWeight(const std::string &model, const ShardTensorPlan &tensor, 
 void CheckFreeMemory(const std::string &model, uint64_t required) {
     size_t available = 0, total = 0;
     CheckCopy(cudaMemGetInfo(&available, &total));
-    if (required > available)
-        throw std::runtime_error(model + " device weights exceed free GPU memory: required_bytes=" +
-            std::to_string(required) + "; free_bytes=" + std::to_string(available) +
-            "; total_bytes=" + std::to_string(total));
+    CheckWeightCapacity(model, required, available, total);
 }
 
 void Transfer(const ShardTensorPlan &tensor, const LoadedShardTensor &loaded, bool fp32, void *device,

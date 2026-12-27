@@ -49,6 +49,14 @@ uint64_t Validate(const Sources &sources, const ShardTensorPlan &tensor) {
 
 } // namespace
 
+void CheckWeightCapacity(const std::string &model, uint64_t required, uint64_t available, uint64_t total) {
+    Require(available <= total, "invalid free GPU memory report");
+    if (required > available)
+        throw std::runtime_error(model + " device weights exceed free GPU memory: required_bytes=" +
+            std::to_string(required) + "; free_bytes=" + std::to_string(available) +
+            "; total_bytes=" + std::to_string(total));
+}
+
 ShardTensorPlan MakeTensor(const Sources &sources, std::string name, std::vector<uint64_t> shape,
                            std::vector<ShardSlice> slices, bool zero) {
     Require(!slices.empty(), "empty slice list: " + name);

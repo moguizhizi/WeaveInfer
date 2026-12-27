@@ -48,6 +48,15 @@ struct SourceTensor {
 using Sources = std::map<std::string, SourceTensor>;
 
 /**
+ * 检查本次新增常驻权重能否放入当前设备，不占用或预留任何显存。
+ * @param model 诊断用的模型名称。
+ * @param required 本次需要的字节数，绑定的张量只计一次。
+ * @param available 同一次查询得到的可用字节数。
+ * @param total 当前设备的总字节数。容量不足或统计不可信时抛出异常。
+ */
+void CheckWeightCapacity(const std::string &model, uint64_t required, uint64_t available, uint64_t total);
+
+/**
  * 校验目标维度和各段矩形范围，生成行主序读取计划。
  * @param sources 本卡模型的源权重索引。
  * @param name 本地目标名称。

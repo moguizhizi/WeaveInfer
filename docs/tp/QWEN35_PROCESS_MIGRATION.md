@@ -1419,7 +1419,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:536](../../tools/weaveinfer/util.py#L536)。[入口检查 qwen3_process_server.py:195](../../tools/weaveinfer/qwen3_process_server.py#L195)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:446](../../tools/weaveinfer/qwen3_process_server.py#L446)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
+**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:536](../../tools/weaveinfer/util.py#L536)。[入口检查 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
 
 <a id="continuous-batching"></a>
 
@@ -2720,6 +2720,8 @@ flowchart TD
 - `max_supported_input_tokens` 按当前执行路径及各必需页池的限制确定。模型上下文长度仍单独校验。`retryable` 为 `false` 表示输入和部署配置不变时无需自动重试，客户端可缩短输入后重新提交。
 - 最低需求等于上限时通过容量检查。若同一请求需要 64 页，页池上限为 100 页，即使当前仅空闲 20 页，也应按[缺页策略](#kv-page-shortage)分块执行或等待。暂时缺页、容量尚未确认或 Worker 故障均不得误报为此错误。
 
+**迁移对照。** [稠密单卡的容量检查](IMPLEMENTATION_PLAN.md#kv-admission)复用启动时逐层确认的页池上限。C++ 在[首次入队前 process_generation.cpp:285](../../src/distributed/process_generation.cpp#L285)检查最低需求，Python [核对证据 qwen3_process_session.py:48](../../tools/weaveinfer/qwen3_process_session.py#L48)后交付错误。实际服务上下文更短时，提示中另列入口限制。动态容量复查与多卡准入仍待接入。
+
 模型特有资源预算、多卡准入和分配失败后的额度恢复遵循[已确认的资源准入原则](#admission-proposal)。
 
 <a id="mixed-batch"></a>
@@ -3039,7 +3041,7 @@ sequenceDiagram
 | 2. Worker 应答 | 协调器向各卡[下发指令 process_group.cpp:553](../../src/distributed/process_group.cpp#L553)，多卡事务[按连接就绪情况接收 process_group.cpp:585](../../src/distributed/process_group.cpp#L585)，仍需整组完成才交付 | 已确认[允许跨 Worker 乱序接收](#worker-replies)，独立事件立即转交，依赖多卡的结果收齐所需应答后再汇总 |
 | 3. 进程组加锁 | Prefill、Decode 在[持有进程组锁 process_group.cpp:609](../../src/distributed/process_group.cpp#L609)期间[发送指令并等待应答 process_group.cpp:617](../../src/distributed/process_group.cpp#L617) | 已确认[由通信线程独占连接](#worker-connection-ownership)，取消覆盖计算和通信等待的大锁，保留共享数据与进程生命周期的必要同步 |
 | 4. 请求收尾 | [qwen3_generation.cpp:144](../../src/distributed/qwen3_generation.cpp#L144) 保存全组收尾回执，[tp_generate.cpp:154](../../tools/src/tp_generate.cpp#L154) 用同一份状态生成 KV 和 Graph 报告 | 已确认[取消正常收尾的额外全组同步 KV 查询](#request-kv-cleanup)，保留逐卡异步归还确认和按需诊断 |
-| 5. 常驻会话 | [独立服务线程 tp_service_io.h:235](../../tools/src/tp_service_io.h#L235)持续收发，稠密单卡控制线程在[计算步之间 process_generation.cpp:374](../../src/distributed/process_generation.cpp#L374)处理新提交与取消，当前一个运行名额 | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，调度器须能在 A 结束前处理 B 的入队和准入 |
+| 5. 常驻会话 | [独立服务线程 tp_service_io.h:235](../../tools/src/tp_service_io.h#L235)持续收发，稠密单卡控制线程在[计算步之间 process_generation.cpp:390](../../src/distributed/process_generation.cpp#L390)处理新提交与取消，当前一个运行名额 | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，调度器须能在 A 结束前处理 B 的入队和准入 |
 
 评审时按[最小必要同步原则](#minimal-sync)逐项说明等待对象、原因和解除条件，并核对[协调器与 Worker 的执行约定](#coordinator-execution-scope)和[请求收尾期间继续处理独立任务的约定](#nonblocking-cleanup)。
 
@@ -3196,7 +3198,7 @@ flowchart TD
 
 **同一推理副本内，A 的生成过程不得阻塞 B 的提交、接收和调度。** B 通过入队检查后，即使本轮资源不足也能进入等待队列。何时加入计算批次由调度器决定。见[图 62](#fig-session-concurrency)。
 
-普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:480](../../tools/weaveinfer/qwen3_process_session.py#L480)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:446](../../tools/weaveinfer/qwen3_process_server.py#L446)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:161](../../tools/src/tp_generation_queue.h#L161)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:293](../../src/distributed/process_generation.cpp#L293)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
+普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:507](../../tools/weaveinfer/qwen3_process_session.py#L507)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
 
 1. **保留常驻进程和模型权重。** 同一副本复用已启动的 C++ 协调进程、GPU Worker 和已加载权重。普通请求结束时只[回收该请求的资源](#request-kv-cleanup)。见 [TP-04L3q](../../project/TODO.md#tp-04l3q)。
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。

@@ -922,3 +922,21 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 **边界。** 等待取消不向 Worker 发送初始化或回收指令。已取出队首的请求在初始化前再次检查取消，设备分配后按实际资源归还。控制线程在确认前一笔通信后处理已到达事件，不在等待设备回执时改动生命周期。清缓存和卸载不能越过已有等待请求。现有单卡长度与采样能力校验保持不变，后续仍需接入容量准入、运行集合、多请求组批与抢占重排。
 
 **验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only --build` 并指定已有产物目录。第 6.2 节的 8 项收发检查与[新增 6 项队列检查](../../project/TODO.md#tp-04l5b1)分别判定。仅运行 Python 模拟用例无法验证 C++ 队列。
+
+<a id="kv-admission"></a>
+
+### 6.5 单卡副本入队前的 KV 容量检查
+
+**范围。** Qwen3.5 稠密 TP1 的全注意力层采用相同的完整历史页池，每页容纳 128 个 Token。各层 K 和 V 分别核对容量后上报相同上限，不能把各池的页数相加。卷积历史和递归状态单独核算。当前服务上下文仍限 2048 个位置。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)和 [Worker](../../src/distributed/executor_worker.cpp)，C++ 调用已有 CUDA 运行时 | 沿用启动时逐层校验和加载回执，取预热、调整后实际建立的每池页数 |
+| [生成会话](../../src/distributed/process_generation.cpp)和[容量记录](../../include/distributed/process_generation.h)，C++ | 每次加载保留静态上限，卸载成功后清除。计算和回收回执只更新动态信息。入队前将完整输入长度除以页长并向上取整，不加最大输出量，不按 Prefill 块长拆开比较 |
+| [服务入口](../../tools/src/tp_generate.cpp)和[拒绝回执](../../tools/src/tp_generation_queue.h)，C++ | 就绪帧声明已确认的容量。仅在严格超限时按错误原因收尾，返回实际输入、所需页数、同一页池上限和该池对应的输入上限。拒绝不消耗排队序号或申请设备资源 |
+| [模板适配](../../tools/weaveinfer/qwen3_process_chat.py)、[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)与 [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 支持容量回执的直接转发路径将长度判定交给协调器，保留输入格式、词表和消息大小限制。核对容量与本次请求的关联和证据，JSON 和首个 SSE 事件前的拒绝都返回 HTTP 400。证据损坏时隔离会话，旧协议沿用原长度检查 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++，以及[回归入口](../../test/distributed/run_kv_admission.py)，Python | 分开验证 C++ 的判定和 Python 的应答适配。模拟回执不代表设备容量验收 |
+
+**限制。** 上限未确认时不能断言超限。需求等于上限时仍需独立校验上下文长度、采样能力及本轮准入条件。容量错误中的输入上限只说明页池能承载的长度。若服务上下文更短，错误消息会额外提示该限制。各卡异构页池、排队中容量更新与逐轮空闲量调度分别跟踪。
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--kv-admission-only`，配合 `--fixtures-only` 运行[13 项模拟用例](../../project/TODO.md#tp-04l25a)，或用 `--build` 指定已有产物目录运行[8 项主机用例](../../project/TODO.md#tp-04l25b)。

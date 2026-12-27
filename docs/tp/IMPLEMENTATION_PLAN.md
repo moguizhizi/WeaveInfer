@@ -1019,3 +1019,21 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 | 若提交前取消 B，尚未确认归还 | 0 | 512 | 19 | 0 |
 
 [后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--round-budget-only` 配合 `--fixtures-only` 检查[模拟轨迹](../../project/TODO.md#tp-04l13f)，配合 `--build` 使用已有的[主机检查器](../../project/TODO.md#tp-04l13g)。[真实 GPU 记录](../../project/TODO.md#tp-04l13h)复用 `--rounds-only` 的两项模型回归。当前路径假设各必需池同页长、无共享前缀，跨卡逐池计算仍需单独接入。
+
+<a id="scheduler-wake-tp1"></a>
+
+### 6.9 单卡常驻调度器的事件唤醒
+
+[调度器等待规则](QWEN35_PROCESS_MIGRATION.md#scheduler-wakeup)在 Qwen3.5 稠密单卡常驻服务中沿用三个核心线程。无请求时，控制线程在本副本的条件变量上等待首条命令。提交计算、正常归还或抢占归还后，控制线程仍能登记新请求、取消排队请求、更新等待保护。确认回执之前，不能释放在途请求的占用或下发依赖其结果的新计算。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [事件交接区](../../include/distributed/scheduler_wake.h)，C++ | 每个副本持有独立的互斥锁和条件变量。每次事务有自己的完成标记，提前通知仍可读取，过期通知不能满足新事务的等待条件 |
+| [服务通信](../../tools/src/tp_service_io.h)，C++ | 先在锁内记录完整命令、取消、故障或断连，再解锁唤醒。管理命令留在原位，不跨过它交接后续生成请求 |
+| [进程组通信](../../src/distributed/process_group.cpp)，C++ | 原通信线程在 future 保存应答或异常后发布完成标记，包括进程组关闭时尚未派发的事务。凭据独立持有交接区，不持有连接或请求 |
+| [服务队列](../../tools/src/tp_generation_queue.h)与[生成调度](../../src/distributed/generation_round.cpp)，C++ | 控制线程检查本次事务、待交接消息和[等待保护期限](../../include/distributed/admission_queue.h)。期限按累计排队时间计算，选出保护对象后取消该定时等待。归还后重新核实取消标记，已取消的抢占请求不重算 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++，及[会话回归](../../test/distributed/run_session_io.py)，Python | 主机端通过套接字与模拟回执检验通知归属、等待保护、交错取消和失败隔离。Python 核查子进程状态、顺序与输出，生成各例报告 |
+
+[后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only` 和 `--build` 指向已有检查器，包含 [12 个唤醒用例](../../project/TODO.md#tp-04l21h1)。其中两个用例要求 A 的计算或归还回执发出前，B 已收到未准入的取消结果。仅用 `--fixtures-only` 时只检查原有 Python 会话协议。
+
+**适用范围。** 首块初始化仍在遍历等待队列时确认。计算与归还的通知只表示事务已结束，控制线程检查完结果才更新资源账目。下一轮计算仍在本轮确认后提交。请求时限与资源归还等待上限分别见 [TP-04L21i1](../../project/TODO.md#tp-04l21i1) 和 [TP-04L21k](../../project/TODO.md#tp-04l21k)。

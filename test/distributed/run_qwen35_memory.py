@@ -19,7 +19,7 @@ HOST = ("memory_roundtrip", "memory_legacy", "memory_request", "memory_marker", 
         "memory_limit_startup", "memory_limit_external", "memory_limit_floor",
         "memory_limit_bounds", "memory_limit_warmup", "memory_limit_reload")
 FIXTURES = {
-    "memory_ok": "", "lazy_pool": "", "missing": "missing snapshot", "negative": "invalid snapshot",
+    "memory_ok": "", "lazy_pool": "pool capacity", "missing": "missing snapshot", "negative": "invalid snapshot",
     "device": "device readings", "managed": "managed allocation", "budget": "managed allocation",
     "duplicate": "pool capacity", "premature": "pool capacity", "slots": "logical usage",
     "pages": "logical usage", "conv": "linear storage", "matrix": "linear storage",
@@ -58,11 +58,10 @@ def audit(directory, layout, row):
             raise ValueError(f"managed allocation at {i}")
         if managed + kv + conv + state > total:
             raise ValueError(f"storage exceeds device at {i}")
-        # 首次前向之前允许尚未建池。加载的是当前 16 页额度的 TP1 执行器。
-        if kv or i:
-            if kv < 16 * page_bytes or kv % page_bytes or (pool is not None and pool != kv):
-                raise ValueError(f"pool capacity at {i}")
-            pool = kv
+        # 单卡加载成功时全部 16 页已经可用，首个请求前不允许缺池。
+        if kv < 16 * page_bytes or kv % page_bytes or (pool is not None and pool != kv):
+            raise ValueError(f"pool capacity at {i}")
+        pool = kv
         if conv != point[2] * conv_bytes or state != point[2] * state_bytes:
             raise ValueError(f"linear storage at {i}")
 
@@ -86,11 +85,11 @@ def audit_startup(directory, row):
         raise ValueError("invalid startup device readings")
     known = sum(data[k] for k in ("weights", "kv", "conv", "recurrent"))
     resident = max(known, data["before"] - data["after"])
-    if (not data["weights"] or data["weights"] + data["managed"] > min(engine, data["before"]) or
+    if (not data["weights"] or known + data["managed"] > min(engine, data["before"]) or
             data["remaining"] != engine - resident - data["managed"]):
         raise ValueError("startup balance")
     first = row["snapshots"][0]
-    if [first[i] for i in (2, 4, 5)] != [total, data["managed"], data["remaining"]]:
+    if [first[i] for i in (2, 4, 5, 6)] != [total, data["managed"], data["remaining"], data["kv"]]:
         raise ValueError("startup snapshot")
 
 

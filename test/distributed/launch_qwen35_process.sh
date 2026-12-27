@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --capacity-only ]]; then
+    shift
+    name=qwen35_capacity
+    runner=run_qwen35_capacity.py
 elif [[ ${1:-} == --memory-only ]]; then
     shift
     name=qwen35_memory

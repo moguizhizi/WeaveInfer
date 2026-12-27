@@ -4,6 +4,7 @@
 #include "distributed/process_group.h"
 #include "distributed/process_generation.h"
 #include "distributed/qwen35_cache_state.h"
+#include "distributed/startup_cache.h"
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
@@ -37,6 +38,46 @@ void Reject(F run) {
         return;
     }
     throw std::runtime_error("invalid batch accepted");
+}
+
+/**
+ * 逐项调用 Worker 启动时使用的完整历史页池核算逻辑，不分配设备缓存。
+ * @param name 主机用例名称，每个异常场景单独执行并记录结论。
+ */
+void StartupCapacity(const std::string &name) {
+    const auto kv = FullHistoryKV::Plan(32768, 128, 512, 4);
+    constexpr uint64_t page = 65536;
+    if (name == "capacity_exact") {
+        Check(kv.pages == 256 && kv.pageBytes == page && kv.totalBytes == 4 * 256 * page, "wrong KV floor");
+        kv.CheckPool("K", 256, 0, 256 * page);
+    } else if (name == "capacity_roundup") {
+        Check(FullHistoryKV::Plan(2049, 128, 512, 2).pages == 17, "lost partial page");
+    } else if (name == "capacity_partial") {
+        Check(FullHistoryKV::Plan(1, 128, 512, 2).totalBytes == 2 * page, "wrong single page floor");
+    } else if (name == "capacity_short") {
+        kv.CheckPool("K", 257, 0, 257 * page);
+        Reject([&] { kv.CheckPool("V", 255, 0, 255 * page); });
+    } else if (name == "capacity_reserved") {
+        kv.CheckPool("K", 257, 1, 257 * page);
+    } else if (name == "capacity_unavailable") {
+        Reject([&] { kv.CheckPool("K", 256, 1, 256 * page); });
+    } else if (name == "capacity_underflow") {
+        Reject([&] { kv.CheckPool("K", 1, 2, page); });
+    } else if (name == "capacity_truncated") {
+        Reject([&] { kv.CheckPool("V", 256, 0, 256 * page - 1); });
+    } else if (name == "capacity_empty") {
+        Reject([] { FullHistoryKV::Plan(0, 128, 512, 2); });
+    } else if (name == "capacity_length") {
+        Reject([] { FullHistoryKV::Plan(2048, 0, 512, 2); });
+    } else if (name == "capacity_no_pool") {
+        Reject([] { FullHistoryKV::Plan(2048, 128, 512, 0); });
+    } else if (name == "capacity_overflow") {
+        Reject([] { FullHistoryKV::Plan(UINT64_MAX, 128, 1, 2); });
+    } else if (name == "capacity_product") {
+        Reject([] { FullHistoryKV::Plan(1, 1, UINT64_MAX, 2); });
+    } else {
+        throw std::runtime_error("unknown KV capacity case");
+    }
 }
 
 /** 用实际的单段更新检查器验证长度、层序和不完整的线性状态。无需加载模型或使用 GPU。 */
@@ -592,7 +633,7 @@ void MemoryBudget(const std::string &name) {
     } else if (name == "memory_limit_external") {
         d.reading = {20, 100};
         const auto plan = m.BeginLoad(4);
-        Check(plan.engineLimit == 90 && plan.weightLimit == 16, "wrong initial free or budget");
+        Check(plan.engineLimit == 90 && plan.modelStorageLimit == 16, "wrong initial free or budget");
         d.reading.free = 5;
         m.PlanRemaining(plan, 15, {});
         Reject([&] { m.Allocate(6); });
@@ -605,7 +646,8 @@ void MemoryBudget(const std::string &name) {
         Check(m.RemainingBytes() == 85, "lost known resident minimum");
     } else if (name == "memory_limit_bounds") {
         const auto plan = m.BeginLoad(4);
-        Reject([&] { m.PlanRemaining(plan, plan.weightLimit + 1, {}); });
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit + 1, {}); });
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit, {1, 0, 0}); });
         Reject([&] { m.PlanRemaining(plan, 12, {UINT64_MAX, 0, 0}); });
         Check(!m.RemainingBytes() && !d.allocations, "budget published after invalid storage");
     } else if (name == "memory_limit_warmup") {
@@ -970,6 +1012,11 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--startup-capacity") {
+            StartupCapacity(argv[2]);
+            std::cout << "QWEN35_CAPACITY_PASS " << argv[2] << '\n';
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {

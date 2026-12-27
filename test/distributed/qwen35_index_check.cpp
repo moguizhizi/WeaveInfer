@@ -1174,6 +1174,18 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 6 && std::string(argv[1]) == "--schedule-limits") {
+            const auto chunk = uint32_t(std::stoul(argv[5]));
+            try {
+                const auto batch = ParseScheduleLimit("--max_batch", argv[3]);
+                const auto tokens = ParseScheduleLimit("--max_batched_tokens", argv[4]);
+                const auto plan = ApplyScheduleLimits({256, 2048}, batch, tokens, chunk);
+                std::cout << "QWEN35_LIMITS " << argv[2] << ' ' << plan.maxBatch << ' ' << plan.maxBatchedTokens << '\n';
+            } catch (const std::invalid_argument &e) {
+                std::cout << "QWEN35_LIMITS_REJECT " << argv[2] << ' ' << e.what() << '\n';
+            }
+            return 0;
+        }
         if (argc == 6 && std::string(argv[1]) == "--schedule-profile") {
             const std::string mode = argv[5];
             Check(mode == "online" || mode == "offline", "unknown profile mode");

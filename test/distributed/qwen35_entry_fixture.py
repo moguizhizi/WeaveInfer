@@ -75,8 +75,10 @@ def main():
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=[dict(rank=0, device=0, pid=child.pid, gpu="fixture")])
         mode = args.get("--schedule-mode", "offline")
-        report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=256,
-                                           max_batched_tokens=2048 if mode == "online" else 8192)
+        tokens = int(args.get("--max-batched-tokens", 2048 if mode == "online" else 8192))
+        batch = int(args.get("--max-batch", min(256, tokens)))
+        report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
+                                           max_batched_tokens=tokens)
         (model / "started.json").write_text(json.dumps(report))
         if model.name == "ratio_missing":
             report.pop("gpu_memory_utilization")

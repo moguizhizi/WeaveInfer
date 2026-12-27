@@ -83,7 +83,7 @@ def invalid_identity(name):
     raise AssertionError("accepted invalid process identity")
 
 
-def check_budget(report, root, expected, simulated, *, online=False):
+def check_budget(report, root, expected, simulated, *, online=False, batch=-1, tokens=-1):
     """/** 核对应答、实际启动参数和 Worker 执行的本卡比例，默认配置保留无扩展命令。 */"""
     command = shlex.split((root / "command.txt").read_text())
     mode = "online" if online else "offline"
@@ -99,7 +99,12 @@ def check_budget(report, root, expected, simulated, *, online=False):
         limits = (1024, 8192 if online else 16384)
     else:
         limits = (256, 2048 if online else 8192)
-    if (candidate["max_batch"], candidate["max_batched_tokens"]) != limits:
+    for key, value in (("--max-batch", batch), ("--max-batched-tokens", tokens)):
+        if command.count(key) != int(value != -1) or (key in command and command[command.index(key) + 1] != str(value)):
+            raise ValueError(f"incorrect native option {key}")
+    budget = limits[1] if tokens == -1 else tokens
+    slots = min(limits[0], budget) if batch == -1 else batch
+    if (candidate["max_batch"], candidate["max_batched_tokens"]) != (slots, budget):
         raise ValueError("wrong initial schedule")
     option = "--gpu-memory-utilization"
     if (float(report["gpu_memory_utilization"]) != expected or command.count(option) != int(expected != 0.9)
@@ -118,7 +123,7 @@ def check_budget(report, root, expected, simulated, *, online=False):
     report["worker_memory"] = data
 
 
-def exercise(name, root, model, binary, worker, tokenizer, simulated):
+def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=()):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
      * @param name 入口名称或提前拒绝场景。
@@ -128,20 +133,24 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
      * @param worker 已有 Worker 或模拟程序。
      * @param tokenizer 本地分词器或固定 ID 的替身。
      * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
+     * @param batch 期望的显式并发数，-1 表示按设备自动选择。
+     * @param tokens 期望的每轮 Token 预算，-1 表示按设备自动选择。
+     * @param extra 传给正式命令入口的附加选项，独立于应答期望值。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
      */"""
     ratio = RATIOS.get(name, (None, None, 0.9))[2]
     if name in ("single", "single_wrong_coordinator", "single_custom"):
         request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
         try:
-            report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio)
+            report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio,
+                                max_batch=batch, max_batched_tokens=tokens)
         except RuntimeError as error:
             if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
                 return dict(observed_error=str(error))
             raise
         if name == "single_wrong_coordinator":
             raise AssertionError("single-shot coordinator mismatch accepted")
-        check_budget(report, root, ratio, simulated)
+        check_budget(report, root, ratio, simulated, batch=batch, tokens=tokens)
         if len(report.get("token_ids", [])) != 1 or (simulated and report["token_ids"] != [3]):
             raise ValueError("unexpected single-shot output")
         return report
@@ -163,7 +172,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
         flags = [option, str(ratio)]
     argv = ["weaveinfer", command, str(model), "--tp-backend", "process", "--tp", "1",
             "--tp-binary", str(binary), "--tp-worker", str(worker), "--tp-output", str(root / "logs"),
-            "--tp-timeout", "600", *flags]
+            "--tp-timeout", "600", *flags, *extra]
     if command in ("run", "chat"):
         argv.extend(["--prompt", "你好", "--max-new-tokens", "1"])
     (root / "entry.txt").write_text(shlex.join(argv))
@@ -186,7 +195,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
     session, = root.glob("logs/*/session")
     report = json.loads((session / "ready.json").read_text())
     shutdown = json.loads((session / "shutdown.json").read_text())
-    check_budget(report, session, ratio, simulated, online=command in ("serve", "server"))
+    check_budget(report, session, ratio, simulated, online=command in ("serve", "server"), batch=batch, tokens=tokens)
     if float(shutdown["gpu_memory_utilization"]) != ratio:
         raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
@@ -211,7 +220,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
     return report
 
 
-def run_entry(args, root, name):
+def run_entry(args, root, name, **options):
     """/** 隔离各次启动环境。模拟只替换分词器和原生应答，设备模式使用本地模型与已有产物。 */"""
     with ExitStack() as scope:
         scope.enter_context(patch.dict(os.environ, WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
@@ -237,7 +246,7 @@ def run_entry(args, root, name):
             from transformers import AutoTokenizer
             tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, trust_remote_code=False)
 
-        result = exercise(name, root, model, binary, worker, tokenizer, args.fixtures_only)
+        result = exercise(name, root, model, binary, worker, tokenizer, args.fixtures_only, **options)
         launched = model / "started.json"
         evidence = json.loads(launched.read_text()) if args.fixtures_only and launched.exists() else result
         if "coordinator_pid" in evidence:

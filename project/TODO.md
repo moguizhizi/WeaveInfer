@@ -370,7 +370,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已接 TP1 多请求索引、逐项前向、换序与按代次回收 | 待编译及设备验证 | 未验收 | 同一 Worker 交替执行两请求，核对三类缓存、跨页及代次隔离。共享前缀另见 TP-04S26B |
 | [TP-04D6a](#tp-04d6a) | [请求级索引记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-index) | Python 核对请求归属、槽位、页表及采样输入 | 18/18 通过 | 验收成功 | 仅合成记录，不含原生协议和设备执行 |
 | [TP-04D6b](#tp-04d6b) | [多项批次控制帧](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-index) | C++ 主机协议用例已补充 | 待编译及运行 | 未验收 | 单项兼容、批次换序、重复 UUID、应答错配与残缺帧 |
-| [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认按请求核对三类缓存后推进，逐层检查 KV 位置与线性状态存在性，数值待验证 | 待验证 | 未验收 | 对照每段实际完成范围和三类缓存内容，核对普通 Prefill、分块 Prefill 和 Decode 的有效前缀长度 |
+| [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已接逐层写入检查、段末确认及同前缀对照 | 待编译及设备验证 | 未验收 | 稠密 TP1 对照整段 Prefill、不同长度的分块和连续 Decode 的有效 KV 前缀、卷积窗口与递归矩阵 |
+| [TP-04D7a](#tp-04d7a) | [三类缓存进度记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-progress) | Python 核对七段输入、层级证据及数值告警 | 24/24 通过 | 验收成功 | 仅合成记录，包含错误归属、跨页历史改写和不完整证据 |
+| [TP-04D7b](#tp-04d7b) | [逐层写入顺序与长度](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-progress) | 已补充 C++ 主机检查 | 待编译及运行 | 未验收 | 核对单步与分块的写入顺序、缺失、重复和长度错误 |
 | [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认分别记录，已分开计算位置和采样步 | 待验证 | 未验收 | 核对提前提交不推进实际进度，采样只增加生成数，输出 Token 作为输入完成计算后才增加缓存进度 |
 | [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已确认隔离受损状态，已接计算失败隔离，待验证故障注入 | 待验证 | 未验收 | 核对部分层已写入后发生故障时不确认失败段，不使用受损状态续算或发布快照 |
 | [TP-04E](#tp-04e) | Qwen3.5 单卡请求状态隔离与回收 | 已接同步归还和逐层页池核对，已写取消与复用用例 | 待验证 | 未验收 | 连续请求、取消及失败后核对 KV、卷积历史和递归状态 |
@@ -1883,6 +1885,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d7"></a>
 
 **TP-04D7｜三类缓存的有效计算进度**　2026-12-26 用户确认[第 16.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)。从正式进程入口对照相同输入前缀的参考结果，逐请求、逐层核对已完成区间内的 K、V 以及段末卷积窗口和递归矩阵。覆盖整段 Prefill、长度不同的分块及连续 Decode。分块之间暂停与续算见 [TP-04L2c](#tp-04l2c)，各卡独立反馈见 [TP-04Q7](#tp-04q7)。
+
+2026-12-27 补充[稠密单卡有效前缀检查](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-progress)。每段按模型计划收齐写入记录，流完成后核对实际布局，再确认进度。设备用例从正式进程会话取得输入与采样 ID，按本段实际消费的前缀用同版线程模型整段重算。对照两条请求的七个段末，保留各层原始张量。计算失败后的故障注入见 [TP-04D9](#tp-04d9)。
+
+<a id="tp-04d7a"></a>
+
+**TP-04D7a｜三类缓存进度记录判定**　2026-12-27 本地 [Python 检查器](../test/distributed/run_qwen35_progress.py)合成记录目录 `20261227T094909Z_qwen35_progress_91b56afb`，退出码 0。覆盖请求归属、实际消费的输入、不同长度分块、历史 KV、递归物理顺序和残缺记录。刻意注入的三项张量差异分别保留 WARNING，核对超差统计与首次分歧。未执行 C++ 或 GPU 前向。
+
+<a id="tp-04d7b"></a>
+
+**TP-04D7b｜逐层写入顺序与长度**　[C++ 主机用例](../test/distributed/qwen35_index_check.cpp)调用正式[分段记录](../include/models/qwen3_5_progress.h)，使用长度 1 和 65 的输入检查全注意力、卷积、递归三种写入。覆盖空区间、缺层、乱序、重复、越界、长度错误及最后一层只更新卷积窗口的情况。
 
 <a id="tp-04d8"></a>
 

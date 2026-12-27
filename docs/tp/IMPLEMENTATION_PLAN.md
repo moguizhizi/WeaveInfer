@@ -365,3 +365,33 @@ test/distributed/launch_qwen35_process.sh --index-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --index-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --index-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-cache-progress"></a>
+
+### 4.12 三类缓存的有效计算进度
+
+[TP-04D7](../../project/TODO.md#tp-04d7) 对应[图 106](QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress)。稠密 TP1 Worker 按请求确认连续输入区间 `[start, end)`。全注意力层能从 K、V 页表核对长度。线性层沿用固定大小的窗口和矩阵，须同时检查这次前向是否实际提交了两项更新。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [模型前向](../../src/models/qwen3_5.cpp)与[分段记录](../../include/models/qwen3_5_progress.h) | C++ 为每个请求的每个区间单独核对层号、类型和输入长度。全注意力层追加 K、V 后记一次。线性层依次记录卷积和递归，布局转换不计数。复用现有 CUDA C++ 算子，不增加逐层同步 |
+| [进程执行器](../../src/distributed/qwen35_executor.cpp) | C++ 等待本卡当前流完成，核对逐层写入、实际 KV 长度和线性状态布局，全部符合后才推进有效前缀。缺层、重复、错位或设备错误时隔离 Worker，保留原进度。正常路径无缓存内容回读 |
+| [同前缀参考](../../test/distributed/hicache_qwen35.cpp) | C++ 在进程模型卸载后使用同版线程模型。每个段末单独创建上下文，从零执行一次完整 Prefill，按参考页表和线性层描述符读出 FP16 原始数据 |
+| [采集](../../test/distributed/run_qwen35_conv.py)与[判定](../../test/distributed/run_qwen35_progress.py) | Python 调用正式进程会话，核对 UUID、代次、区间和实际输入 ID。NumPy 逐层比较全部有效 K、V、段末卷积窗口及按物理布局还原的递归矩阵。Bash 在后台执行并保存日志和退出码 |
+
+设备检查沿用 FP16、Eager、贪心采样，关闭前缀复用、CUDA Graph 和 MTP。在同一卡上顺序执行两条请求，各生成 3 个 Token。最后一个采样结果尚未作为输入参与前向，因此每条请求只追加两个 Decode 位置。
+
+| 请求 | Prefill 输入 | 逐段对照的有效前缀长度 |
+| --- | --- | --- |
+| A | 5 个 Token 一次计算 | 5、6、7 |
+| B | 128 个 Token 分为 65 和 63 两段 | 65、128、129、130 |
+
+只有显式设置 `WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR` 才通过 CUDA Runtime 回读有效数据。检查器使用独立的受限目录。每段保留实际输入及张量，不读取尾页的无效空间。既有 K、V 前缀必须逐位保持。输入、记录、层序、布局或历史保护出错以及非有限值均判失败。不同前向方式的张量误差按零阈值记录最大绝对误差、平均绝对误差、超差元素数及首次差异，超差单独记 WARNING。此项只核对缓存，生成准确性另行验收。
+
+[后台启动器](../../test/distributed/launch_qwen35_process.sh)分别执行[合成证据检查](../../project/TODO.md#tp-04d7a)、[C++ 主机检查](../../project/TODO.md#tp-04d7b)和设备对照。后两条分别需要已有的 `weaveinfer_qwen35_index_check` 以及同版本的 `weaveinfer_tp_generate`、`weaveinfer_tp_worker` 和 `weaveinfer_qwen35_reference`。
+
+```bash
+test/distributed/launch_qwen35_process.sh --progress-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --progress-only --host-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --progress-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

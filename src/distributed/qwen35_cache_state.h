@@ -1,8 +1,33 @@
 #pragma once
 
 #include "models/qwen3_5_progress.h"
+#include <vector>
 
 namespace weaveinfer::distributed::qwen35 {
+
+/**
+ * 核对关闭前缀复用时一个 K 或 V 页池的全部物理页归属。调用方持有页池锁。
+ * 每页只能由一个活动请求独占，或者恰好出现在一个可分配列表中。
+ * @param owned 本卡所有活动请求在该层的页号，每个逻辑页只列一次。
+ * @param references 分配器按物理页号保存的实际引用数。
+ * @param free 未挂入前缀树的空闲页。
+ * @param cached 前缀树内无活动引用的可回收页。
+ * @return 出现越界、重复、遗漏、错误引用或仍在使用的可分配页时返回 false。
+ */
+inline bool ExclusivePagesMatch(const std::vector<int> &owned, const std::vector<int> &references,
+                                const std::vector<int> &free, const std::vector<int> &cached) {
+    if (owned.size() + free.size() + cached.size() != references.size()) return false;
+    std::vector<uint8_t> seen(references.size());
+    auto check = [&](const std::vector<int> &pages, int expected) {
+        for (int page : pages) {
+            if (page < 0 || size_t(page) >= references.size() || seen[page] || references[page] != expected)
+                return false;
+            seen[page] = 1;
+        }
+        return true;
+    };
+    return check(owned, 1) && check(free, 0) && check(cached, 0);
+}
 
 /**
  * 稠密 Worker 一个请求代次的缓存位置。历史完成长度可供故障诊断，

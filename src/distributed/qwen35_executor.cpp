@@ -18,12 +18,23 @@
 #include <cuda_runtime_api.h>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 namespace weaveinfer::distributed {
 namespace {
 using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
+
+/**
+ * 将请求标识写入本卡诊断记录，与协调器的 32 位小写十六进制格式保持一致。
+ * @param record 当前请求的独立输出流。
+ * @param id 内部请求 UUID，不包含资源代次或槽位编号。
+ */
+void WriteRequestId(std::ostream &record, const RequestId &id) {
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : id) record << hex[byte >> 4] << hex[byte & 15];
+}
 
 /**
  * 单卡稠密执行器加载时确定的线性注意力状态规格，所有线性层共用。
@@ -131,6 +142,7 @@ class DenseExecutor final : public IModelExecutor {
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
     std::string indexTraceDir;            ///< 显式开启后记录本次访问的请求、页表及描述符编号。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
+    std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
     std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
     qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
@@ -204,12 +216,43 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
-     * 销毁单个请求后逐层核对本卡引用，其他活动请求的页面必须继续保留。
-     * @param returned 刚归还的物理页号，当前无共享前缀，每页引用均应归零。
-     * @return 本次归还已完成且剩余请求仍独占原有页时返回 true。
+     * 收尾时核对本卡所有活动请求的独占状态，避免先析构错误描述符再检查引用数。
+     * 设备访问已结束，执行器串行处理本卡指令。逐池持锁，不跨层持锁。
+     * @param checkEmpty 销毁有页请求后仍需检查空池。未执行过前向的请求允许没有页池。
+     * @return 仅当有效进度、线性状态归属及每个 K、V 页池的引用一致时返回 true。
      */
-    bool PagesReturned(const std::vector<int> &returned) const {
-        const auto used = Usage().pages;
+    bool CheckOwnership(bool checkEmpty) const {
+        if (kvLayout.pageLen <= 0) return false;
+        std::vector<int> owned;
+        std::unordered_set<const void *> privateBuffers;
+        for (const auto &entry : active) {
+            const auto &request = *entry.second;
+            const auto end = request.position.Confirmed();
+            const auto &layers = request.cache.pastKeyValues;
+            if (!request.position.UsableAt(end) || layers.size() != plan.layerPlanId.size() ||
+                request.pages.size() != (end + kvLayout.pageLen - 1) / kvLayout.pageLen) return false;
+
+            owned.insert(owned.end(), request.pages.begin(), request.pages.end());
+            for (size_t i = 0; i < layers.size(); ++i) {
+                const auto &[key, value] = layers[i];
+                if (!end) {
+                    // 初始化后尚未计算就取消，本代次不应持有任何物理状态。
+                    if (!key.pageIndex.empty() || !value.pageIndex.empty() || key.cudaData || value.cudaData)
+                        return false;
+                } else if (model->IsLinearAttentionLayer(int(i))) {
+                    if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) ||
+                        !privateBuffers.insert(key.cudaData).second || !privateBuffers.insert(value.cudaData).second)
+                        return false;
+                } else if (!key.isPagedKVCache || !value.isPagedKVCache ||
+                           key.pageIndex != request.pages || value.pageIndex != request.pages ||
+                           key.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), true) ||
+                           value.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), false)) {
+                    return false;
+                }
+            }
+        }
+
+        if (owned.empty() && !checkEmpty) return true;
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (model->IsLinearAttentionLayer(int(i))) continue;
             for (bool key : {true, false}) {
@@ -217,20 +260,9 @@ class DenseExecutor final : public IModelExecutor {
                 if (!pool) return false;
                 std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
                 if (pool->pageLen != kvLayout.pageLen || pool->maxPages < int(plan.capacity.pages) ||
-                    pool->FreePageCount() != pool->maxPages - int(used) ||
-                    pool->pageRefCount.size() != size_t(pool->maxPages)) return false;
-                for (int page : returned)
-                    if (page < 0 || page >= pool->maxPages || pool->pageRefCount[page] != 0) return false;
-                for (const auto &entry : active) {
-                    const auto &peer = *entry.second;
-                    const auto &kv = peer.cache.pastKeyValues[i];
-                    const auto &data = key ? kv.first : kv.second;
-                    if (data.pageIndex != peer.pages) return false;
-                    for (int page : peer.pages)
-                        if (page < 0 || page >= pool->maxPages || pool->pageRefCount[page] != 1) return false;
-                }
-                if (!used && std::any_of(pool->pageRefCount.begin(), pool->pageRefCount.end(),
-                                         [](int n) { return n != 0; })) return false;
+                    pool->pageRefCount.size() != size_t(pool->maxPages) ||
+                    !qwen35::ExclusivePagesMatch(owned, pool->pageRefCount, pool->freePages, pool->triePages))
+                    return false;
             }
         }
         return true;
@@ -305,6 +337,7 @@ public:
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
+            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
             recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
@@ -386,10 +419,7 @@ private:
      */
     void TraceIndex(const Request &request, const BatchItem &item, uint32_t token) const {
         std::ostringstream record;
-        for (auto byte : request.params.key.uuid) {
-            constexpr char hex[] = "0123456789abcdef";
-            record << hex[byte >> 4] << hex[byte & 15];
-        }
+        WriteRequestId(record, request.params.key.uuid);
         record << ' ' << request.params.key.generation << ' ' << request.handle << ' ' << item.offset
                << ' ' << item.start << ' ' << item.count << ' ' << token << '\n';
         for (size_t i = 0; i < request.cache.pastKeyValues.size(); ++i) {
@@ -606,6 +636,8 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
                 if (!indexTraceDir.empty()) TraceIndex(req, item, token);
                 if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
+                if (!releaseTraceDir.empty() && !item.start)
+                    TraceProgress(tracePath(releaseTraceDir, "initial"), req, ids);
             });
         } catch (const std::exception &e) {
             return Isolate(req, item, failureCode, e.what());
@@ -717,16 +749,33 @@ public:
             return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
                                             cudaGetErrorString(status), p.key, int(status)});
         }
-        ReleaseInfo info{p.key, {{"qwen35.context", current->handle}}, {}};
-        auto pages = std::move(current->pages);
+        if (!CheckOwnership(false)) {
+            isolated = true;
+            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                            "invalid cache ownership before release", p.key});
+        }
+
+        const auto handle = current->handle;
+        const auto confirmed = current->position.Confirmed();
+        const auto pages = current->pages.size();
         active.erase(p.key.uuid);
-        if (!pages.empty() && !PagesReturned(pages)) {
+        if (pages && !CheckOwnership(true)) {
             isolated = true;
             return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker,
                                             "unconfirmed per-request KV release", p.key});
         }
+
+        ReleaseInfo info{p.key, {{"qwen35.context", handle}}, {}};
         released.emplace(key, info);
         expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
+        if (!releaseTraceDir.empty()) {
+            const auto remaining = Usage();
+            std::ostringstream record;
+            WriteRequestId(record, p.key.uuid);
+            record << ' ' << p.key.generation << ' ' << handle << ' ' << uint32_t(p.reason)
+                   << ' ' << confirmed << ' ' << pages << ' ' << remaining.slots << ' ' << remaining.pages;
+            std::fprintf(stderr, "QWEN35_RELEASE %s\n", record.str().c_str());
+        }
         return Completion<ReleaseInfo>(std::move(info));
     }
 
@@ -771,6 +820,7 @@ public:
         kvLayout = {};
         indexTraceDir.clear();
         progressTraceDir.clear();
+        releaseTraceDir.clear();
         kvTraceDir.clear();
         convLayout = {};
         convTraceDir.clear();

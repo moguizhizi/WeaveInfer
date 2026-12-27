@@ -16,10 +16,64 @@ def send(channel, message):
     channel.sendall(struct.pack("!I", len(data)) + data)
 
 
+def concurrent(channel, model, report, cache):
+    """/** 收齐两个生成命令才回包，故意打乱应答顺序。未正确关联的取消直接使夹具失败。 */"""
+    case = model.name
+    send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
+                       token_events=True, cancellation="request_id_datagram",
+                       session_multiplex=True if case == "mux_bad_capability" else 1))
+    with channel.makefile("rb") as reader:
+        def receive():
+            size = struct.unpack("!I", reader.read(4))[0]
+            return json.loads(reader.read(size))
+
+        a = receive()
+        (model / "first").touch()
+        b = receive()
+        if (a["op"], a["id"], b["op"], b["id"]) != ("generate", 1, "generate", 2) or a["uuid"] == b["uuid"]:
+            raise ValueError("expected two distinct requests")
+        if case == "mux_disconnect":
+            return
+
+        def token(data):
+            return dict(id=data["id"], uuid=data["uuid"], event="token", index=0,
+                        token_id=data["request"]["token_ids"][0] + 1)
+
+        def success(data):
+            return dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
+                        token_ids=[token(data)["token_id"]], finish_reason="length",
+                        reusable=True, cache_after_generate=cache)
+
+        if case in ("mux_wrong_id", "mux_wrong_uuid", "mux_bad_index", "mux_bad_result"):
+            bad = dict(mux_wrong_id=dict(id=3), mux_wrong_uuid=dict(uuid=a["uuid"]),
+                       mux_bad_index=dict(index=1), mux_bad_result=dict(event="result", uuid=a["uuid"]))
+            send(channel, dict(token(b), **bad[case]))
+            reader.read(1)
+            return
+        send(channel, token(a))
+        if case not in ("mux_cancel", "mux_reject"):
+            send(channel, token(b))
+        if case in ("mux_cancel", "mux_observer", "mux_reject"):
+            cancel = case != "mux_reject"
+            if cancel and receive() != dict(id=2, op="cancel", uuid=b["uuid"]):
+                raise ValueError("cancel must only target B")
+            steps = [dict(token_id=token(b)["token_id"])] if case == "mux_observer" else []
+            send(channel, dict(report, event="result", id=2, uuid=b["uuid"], status="FAIL", reusable=True,
+                               steps=steps, error=case, cancelled=cancel, cache_after_error=cache))
+        else:
+            send(channel, success(b))
+        send(channel, success(a))
+        if receive() != dict(op="shutdown", id=3):
+            raise ValueError("shutdown sequence or unexpected cancel")
+        send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+
+
 def serve(args, report):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
     cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0)]
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
+        if Path(args["--model"]).name.startswith("mux_"):
+            return concurrent(channel, Path(args["--model"]), report, cache)
         send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                            token_events=True, cancellation="request_id_datagram"))
         with channel.makefile("rb") as reader:

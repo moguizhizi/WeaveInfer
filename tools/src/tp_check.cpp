@@ -1,6 +1,7 @@
 #include "distributed/process_group.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
+#include "tp_service_io.h"
 
 #include <algorithm>
 #include <chrono>
@@ -486,6 +487,133 @@ void RunIoCase(ProcessGroupOptions options, const std::string &mode, json11::Jso
     report["reaped"] = true;
 }
 
+/** 本地会话测试专用的套接字对。测试进程独占两端，通信线程退出后统一关闭。 */
+struct SessionPair {
+    int fds[2]; ///< 下标 0 借给服务线程，1 模拟 Python 端。
+
+    explicit SessionPair(int type) {
+        Require(socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, fds) == 0, "cannot create session pair");
+    }
+    SessionPair(const SessionPair &) = delete;
+    SessionPair &operator=(const SessionPair &) = delete;
+    ~SessionPair() {
+        close(fds[0]);
+        close(fds[1]);
+    }
+
+    /** 用正式会话的网络序长度头封装测试命令。 */
+    static std::string Frame(const json11::Json &message) {
+        std::string data = message.dump();
+        const auto n = htonl(static_cast<uint32_t>(data.size()));
+        return std::string(reinterpret_cast<const char *>(&n), sizeof(n)) + data;
+    }
+
+    /** 发送测试命令或半帧，测试数据不超过本地发送缓冲区。 */
+    void Put(const std::string &data) {
+        Require(send(fds[1], data.data(), data.size(), MSG_NOSIGNAL) == ssize_t(data.size()), "session short write");
+    }
+
+    /** 读取一帧并核对实际内容，包括背压下的长响应。 */
+    void Expect(const json11::Json &message) {
+        const auto expected = Frame(message);
+        std::string data(expected.size(), ' ');
+        Require(recv(fds[1], data.data(), data.size(), MSG_WAITALL) == ssize_t(data.size()) && data == expected,
+                "session response truncated or reordered");
+    }
+};
+
+/**
+ * 以控制线程身份使用正式 ServiceIO，Python 侧由套接字对模拟。
+ * @param mode 单个收发、取消、协议错误或断连用例。
+ * @param report 保存本次核对的协议分支与资源释放证据。
+ */
+void RunSessionCase(const std::string &mode, json11::Json::object &report) {
+    using Json = json11::Json;
+    const int baseline = OpenFdCount();
+    report["shape"] = "session JSON frames; no tensor output";
+    {
+        SessionPair stream(SOCK_STREAM), datagram(SOCK_DGRAM);
+        const int bytes = 4096;
+        Require(setsockopt(stream.fds[0], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0, "session send buffer");
+        ServiceIO service(stream.fds[0], datagram.fds[0]);
+        const Json a = Json::object{{"op", "generate"}, {"id", 1}, {"uuid", "A"}};
+        const Json b = Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "B"}};
+        const Json token = Json::object{{"event", "token"}, {"id", 1}, {"uuid", "A"}, {"token_id", 19}};
+        const Json result = Json::object{{"event", "result"}, {"id", 1}, {"uuid", "A"}};
+        const auto second = SessionPair::Frame(b);
+        Json command;
+        stream.Put(SessionPair::Frame(a));
+        Require(service.Read(command) && command == a, "missing first session command");
+        std::string expected;
+        if (mode == "session_duplicate") {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "A"}}));
+            expected = "duplicate active session UUID";
+        } else if (mode == "session_bad_uuid") {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "B"}}));
+            expected = "session cancellation UUID mismatch";
+        } else if (mode == "session_truncated") {
+            stream.Put(second.substr(0, second.size() - 1));
+            Require(shutdown(stream.fds[1], SHUT_WR) == 0, "session half close");
+            expected = "truncated session request";
+        } else if (mode == "session_bad_id") {
+            stream.Put(SessionPair::Frame(a));
+            expected = "out-of-order session request id";
+        } else if (mode == "session_partial") {
+            stream.Put(second.substr(0, 6));
+            service.Write(token);
+            stream.Expect(token);
+            stream.Put(second.substr(6));
+            Require(service.Read(command) && command == b, "partial command lost");
+        } else {
+            Require(mode == "session_cancel" || mode == "session_legacy" || mode == "session_pressure",
+                    "unknown session case");
+            Json large;
+            if (mode == "session_pressure") {
+                large = Json::object{{"event", "load"}, {"details", std::string(1 << 20, 'x')}};
+                service.Write(large);
+                pollfd readable{stream.fds[1], POLLIN, 0};
+                Require(poll(&readable, 1, 3000) == 1 && (readable.revents & POLLIN), "missing partial response");
+            }
+            stream.Put(second);
+            if (mode == "session_legacy") {
+                const uint32_t id = htonl(1);
+                datagram.Put(std::string(reinterpret_cast<const char *>(&id), sizeof(id)));
+            } else {
+                stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 2}, {"uuid", "B"}}));
+            }
+            pollfd interrupt{service.Interrupt(), POLLIN, 0};
+            Require(poll(&interrupt, 1, 3000) == 1 && (interrupt.revents & POLLIN), "cancel not delivered");
+            Require(service.Cancelled(1) == (mode == "session_legacy"), "wrong A cancellation");
+            Require(service.Read(command) && command == b, "missing B during A");
+            Require(service.Cancelled(2) == (mode != "session_legacy"), "wrong B cancellation");
+            if (mode == "session_pressure") stream.Expect(large);
+        }
+        if (!expected.empty()) {
+            std::string error;
+            try {
+                service.Read(command);
+            } catch (const std::runtime_error &failure) {
+                error = failure.what();
+            }
+            Require(error == expected && !service.Connected(), "expected protocol failure: " + expected);
+            report["observed"] = error;
+        } else {
+            service.Write(result);
+            stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}));
+            stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 3}}));
+            Require(service.Read(command) && command["op"].string_value() == "shutdown", "late cancel changed sequence");
+            const Json end = Json::object{{"event", "result"}, {"id", 2}, {"uuid", "B"}};
+            service.Write(end);
+            service.Finish();
+            stream.Expect(result);
+            stream.Expect(end);
+        }
+    }
+    Require(OpenFdCount() == baseline, "service thread leaked descriptors");
+    report["session_verified"] = true;
+    report["reaped"] = true;
+}
+
 /**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
@@ -493,6 +621,11 @@ void RunIoCase(ProcessGroupOptions options, const std::string &mode, json11::Jso
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("session_", 0) == 0) {
+        Require(options.controlOnly, "session checks require control-only");
+        RunSessionCase(caseName, report);
+        return;
+    }
     if (caseName.rfind("io_", 0) == 0) {
         RunIoCase(options, caseName, report);
         return;

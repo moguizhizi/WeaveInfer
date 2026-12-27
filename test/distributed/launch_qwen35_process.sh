@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --session-io-only ]]; then
+    shift
+    name=session_io
+    runner=run_session_io.py
 elif [[ ${1:-} == --worker-io-only ]]; then
     shift
     name=worker_io

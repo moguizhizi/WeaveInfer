@@ -5,6 +5,7 @@
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -103,6 +104,65 @@ Json Candidates(const std::vector<float> &scores, int token) {
     return Json::object{{"format","native_top5_v1"}, {"vocab_size", int(scores.size())},
                         {"logits_max", maximum}, {"log_sum_exp", std::log(sum)}, {"candidates", top},
                         {"sampled_token", Json::object{{"token_id",token},{"logit",double(scores[token])}}}};
+}
+
+/**
+ * 用正式线程模型的单次完整 Prefill 生成逐层卷积历史对照。
+ * 每段前缀使用全新上下文，直接读取活动历史，排除前缀复用和进程端分块逻辑。
+ * @param model 已完成预热的同版单卡 FP16 模型。
+ * @param output 独立目录，prefixes.ids 逐段提供长度和实际 Token，输出按前缀序号归档。
+ */
+void ExportConvHistory(Qwen3_5Model &model, const std::string &output) {
+    Check(model.CanUseGPUForward(), "thread GPU forward unavailable");
+    const auto vocab = model.weight.weight.at(Qwen3_5Model::language_prefix + "embed_tokens.weight").dims.at(0);
+    std::ifstream source(output + "/prefixes.ids");
+    int prefixes = 0;
+    Check(bool(source >> prefixes) && prefixes > 0, "missing convolution reference inputs");
+    for (int index = 0; index < prefixes; ++index) {
+        int count = 0;
+        Check(bool(source >> count) && count >= 2 && count <= 2048, "invalid reference prefix length");
+        std::vector<float> tokens(count), positions(count);
+        for (float &token : tokens) {
+            int id = 0;
+            Check(bool(source >> id) && id >= 0 && id < vocab, "invalid reference token");
+            token = float(id);
+        }
+        std::iota(positions.begin(), positions.end(), 0.0f);
+        Data ids(DataType::FLOAT32, {1, count}, tokens);
+        Data pos(DataType::FLOAT32, {1, count}, positions);
+        ResponseContext ctx;
+        ctx.Init(model.block_cnt, DataType::FLOAT16, DataType::FLOAT16);
+        std::vector<std::pair<Data*, Data*>> caches;
+        for (auto &kv : ctx.pastKeyValues) caches.emplace_back(&kv.first, &kv.second);
+        GenerationConfig cfg;
+        cfg.do_sample = false;
+        const auto result = model.ForwardGPU(1, ids, {nullptr}, {&pos}, {count}, caches,
+                                             {cfg}, LastTokensManager(1, 64));
+        Check(result.size() == 1 && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess,
+              "thread convolution reference forward failed");
+
+        std::ofstream raw;
+        raw.exceptions(std::ios::failbit | std::ios::badbit);
+        raw.open(output + "/prefix_" + std::to_string(index) + ".bin", std::ios::binary);
+        for (int layer = 0; layer < model.block_cnt; ++layer) {
+            if (!model.IsLinearAttentionLayer(layer)) continue;
+            const auto &history = ctx.pastKeyValues.at(layer).first;
+            Check(history.isLinearAttention && history.dataDevice == DataDevice::CUDA && history.cudaData &&
+                  history.dataType == DataType::FLOAT16 && history.dims.size() == 3 &&
+                  history.dims[0] == 1 && history.dims[1] > 0 && history.dims[2] == 4 &&
+                  history.GetBytes() == uint64_t(history.dims[1]) * 4 * sizeof(uint16_t),
+                  "unexpected thread convolution history");
+            std::vector<char> data(history.GetBytes());
+            Check(cudaMemcpy(data.data(), history.cudaData, data.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "cannot read thread convolution history");
+            const uint64_t header[] = {uint64_t(layer), uint64_t(count), uint64_t(history.dims[1]), 4};
+            raw.write(reinterpret_cast<const char *>(header), sizeof(header));
+            raw.write(data.data(), data.size());
+        }
+        raw.close();
+    }
+    std::string extra;
+    Check(!(source >> extra), "trailing reference inputs");
 }
 
 /** 以相同的输入和贪心参数运行，每步获取真实 logits，结束后才读取 CPU 副本及快照位置。 */
@@ -313,8 +373,10 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 } // namespace
 
 int main(int argc, char **argv) {
+    const bool convReference = argc == 5 && std::string(argv[1]) == "reference" &&
+                               std::string(argv[4]) == "conv_tp1";
     const bool processReference = argc == 5 && std::string(argv[1]) == "reference" &&
-                                  std::string(argv[4]) == "process_tp1";
+                                  (convReference || std::string(argv[4]) == "process_tp1");
     const bool mtpBoundary = argc == 8 && std::string(argv[4]) == "mtp_boundary";
     const bool boundary = mtpBoundary || (argc == 8 && std::string(argv[4]) == "boundary");
     const bool repeated = argc == 5 && std::string(argv[4]) == "mtp_repeat";
@@ -358,6 +420,11 @@ int main(int argc, char **argv) {
         model->AutoWarmup();
         Check(GetPageLen() == 128, "unexpected final page size");
         std::cout << "Qwen3.5 层数 " << q->block_cnt << " 页长 " << GetPageLen() << std::endl;
+
+        if (convReference) {
+            ExportConvHistory(*q, output);
+            return 0;
+        }
 
         std::vector<int> a(600), b(897);
         std::iota(a.begin(), a.end(), 1010);

@@ -17,6 +17,20 @@ struct DeviceMemoryInfo {
     size_t total{}; ///< 绑定设备的总显存字节数。
 };
 
+/**
+ * 按总显存计算本卡引擎上限，默认比例采用整数计算，安全预留向上取整。
+ * @param total 本卡总显存字节数。
+ * @param utilization 本次启动使用的比例，范围 (0, 1]。
+ * @return 本卡预算字节数。显存总量或使用比例无效时拒绝规划。
+ */
+inline size_t WorkerEngineLimit(size_t total, double utilization) {
+    if (!total || !ValidGpuMemoryUtilization(utilization))
+        throw std::invalid_argument("invalid GPU memory utilization or device total");
+    if (utilization == kDefaultGpuMemoryUtilization) return total - total / 10 - (total % 10 != 0);
+    if (utilization == 1) return total;
+    return size_t(static_cast<long double>(total) * utilization);
+}
+
 /** 本卡单次加载计划。只在同一 Worker 的加载和预热之间使用，不能跨模型复用。 */
 struct WorkerStartupMemory {
     DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
@@ -55,13 +69,14 @@ public:
     /**
      * 为加载模型计算本卡上限，安全余量仅在这里扣除一次。
      * @param pending 加载后必须由管理器申请的字节数，尚未计入实际占用。
+     * @param utilization 本次加载的显存使用比例，分母固定为绑定卡总显存。
      * @return 加载前的本卡计划。拒绝带着上一模型的托管分配重新规划。
      */
-    WorkerStartupMemory BeginLoad(size_t pending) {
+    WorkerStartupMemory BeginLoad(size_t pending, double utilization = kDefaultGpuMemoryUtilization) {
         if (used) throw std::runtime_error("outstanding worker memory before load");
         limit = 0;
         auto before = DeviceInfo();
-        const size_t engine = before.total - before.total / 10 - (before.total % 10 != 0);
+        const auto engine = WorkerEngineLimit(before.total, utilization);
         const size_t available = std::min(engine, before.free);
         if (available <= pending)
             throw std::runtime_error("no GPU memory for weights: engine_bytes=" + std::to_string(engine) +

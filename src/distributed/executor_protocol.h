@@ -81,6 +81,8 @@ inline ExecutorCommand ReadPlan(BodyReader &in) {
 
 /** 空计算列表只允许携带完整的独立释放记录，普通批次及其应答均不带此标记。 */
 inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
+/** 加载时在请求槽位数后携带自定义显存比例，默认配置不追加此扩展。 */
+inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 
@@ -106,6 +108,9 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
+    const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
+    if (customMemory && (cmd.op != ExecutorOp::LoadModel || !ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization)))
+        throw std::invalid_argument("invalid GPU memory utilization command");
     if (cmd.memoryStats && (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{})))
         throw std::invalid_argument("memory statistics require a worker query");
     if (cmd.release) {
@@ -129,9 +134,17 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1) {
-                if (out.size() + 4 > kMaxPayload) throw std::invalid_argument("oversized load command");
+            if (cmd.requestSlots > 1 || customMemory) {
+                if (out.size() + (customMemory ? 16 : 4) > kMaxPayload)
+                    throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
+            }
+            if (customMemory) {
+                uint64_t bits;
+                static_assert(sizeof(bits) == sizeof(cmd.gpuMemoryUtilization));
+                std::memcpy(&bits, &cmd.gpuMemoryUtilization, sizeof(bits));
+                Put32(out, kGpuMemoryUtilization);
+                Put64(out, bits);
             }
             break;
         case ExecutorOp::BeginRequest:
@@ -174,8 +187,16 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             cmd.modelDir = in.Text();
             if (!in.Empty()) {
                 cmd.requestSlots = in.U32();
-                if (cmd.requestSlots < 2 || cmd.requestSlots > kMaxLocalRequests)
+                if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests || (cmd.requestSlots == 1 && in.Empty()))
                     throw std::runtime_error("invalid request slots");
+                if (!in.Empty()) {
+                    if (in.U32() != kGpuMemoryUtilization) throw std::runtime_error("invalid load extension");
+                    const auto bits = in.U64();
+                    std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
+                    if (!ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization) ||
+                        cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization)
+                        throw std::runtime_error("invalid GPU memory utilization");
+                }
             }
             break;
         case ExecutorOp::BeginRequest: {
@@ -338,6 +359,7 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->memoryStats ||
+            it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))

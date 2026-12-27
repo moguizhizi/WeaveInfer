@@ -115,6 +115,8 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
     ExecutorReply reply;
     switch (cmd.op) {
         case ExecutorOp::LoadModel:
+            if (cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization)
+                throw std::invalid_argument("legacy protocol cannot set GPU memory utilization");
             if (maxTensorBytes) group.LoadQwen3(cmd.modelDir, maxTensorBytes);
             else group.LoadQwen3(cmd.modelDir);
             states.clear();

@@ -108,8 +108,8 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
 }
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
-                                     const std::string &type, uint32_t chunkSize)
-    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize) {}
+                                     const std::string &type, uint32_t chunkSize, double utilization)
+    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -118,13 +118,15 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 }
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
-                                     const std::string &type, uint32_t chunk)
+                                     const std::string &type, uint32_t chunk, double utilization)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
+    if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
     chunkSize = chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = directory;
     load.modelType = type;
+    load.gpuMemoryUtilization = utilization;
     Run(load);
 }
 

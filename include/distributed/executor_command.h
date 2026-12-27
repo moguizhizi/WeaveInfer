@@ -9,6 +9,14 @@ namespace weaveinfer::distributed {
 /** 当前 TP1 控制协议的请求数上限。本卡共 16 页，每个可执行请求至少占一页。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
 
+/** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
+inline constexpr double kDefaultGpuMemoryUtilization = 0.90;
+
+/** 只接受正比例，比较同时排除非有限值。 */
+inline bool ValidGpuMemoryUtilization(double value) {
+    return value > 0 && value <= 1;
+}
+
 /** 公共模型指令。控制帧内固定使用这些编号，模型专有名称不参与分发。 */
 enum class ExecutorOp : uint32_t {
     LoadModel = 1, BeginRequest, ExecuteBatch, EndRequest, QueryState, ClearCache, UnloadModel
@@ -31,6 +39,7 @@ struct ExecutorCommand {
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。
     std::optional<ReleasePoint> release{}; ///< 仅 ExecuteBatch 可单独归还本代分配，不携带计算或结束原因。
     bool memoryStats{};                   ///< 仅 QueryState 的本卡资源查询可请求显存统计，默认沿用原帧。
+    double gpuMemoryUtilization{kDefaultGpuMemoryUtilization}; ///< 仅加载时传递，每卡总显存中允许引擎使用的比例。
 };
 
 /**

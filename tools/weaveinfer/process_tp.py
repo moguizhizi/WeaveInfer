@@ -14,7 +14,8 @@ import sys
 import threading
 import uuid
 
-from .qwen3_process_chat import QWEN35_BACKEND, model_backend, prepare_request, text_config, validate_request
+from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
+                                 model_backend, prepare_request, text_config, validate_request)
 from . import hicache
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
@@ -84,11 +85,14 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
-    if getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1:
+    utilization = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
+    if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
+            utilization != DEFAULT_GPU_MEMORY_UTILIZATION):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
         if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
             weight_reader_count(args)
-            allowed.update({'chunked_prefill_size', 'threads'})
+            gpu_memory_utilization(QWEN35_BACKEND, utilization)
+            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:
@@ -218,6 +222,7 @@ class ProcessTPModel:
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self.backend == QWEN35_BACKEND:
+            session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
         if moe:
             from contextlib import nullcontext

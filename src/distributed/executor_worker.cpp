@@ -72,7 +72,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            const auto startup = memory.BeginLoad(sizeof(uint32_t));
+            const auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
             params.options.weightLimit = startup.weightLimit;
             auto next = Require(candidate->LoadModel(params));
             try {

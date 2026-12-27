@@ -603,6 +603,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
  *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
+ *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -621,7 +622,8 @@ int main(int argc, char **argv) {
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
-                key != "--chunked-prefill-size" && key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
+                key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" &&
+                key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
             }
@@ -679,6 +681,20 @@ int main(int argc, char **argv) {
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
         const uint32_t chunk = ParsePagedSize(args, "--chunked-prefill-size");
         if (chunk && !args.count("--model-type")) throw std::invalid_argument("chunking requires model executor");
+        double utilization = kDefaultGpuMemoryUtilization;
+        if (args.count("--gpu-memory-utilization")) {
+            const auto &text = args.at("--gpu-memory-utilization");
+            if (!args.count("--model-type") || text.empty() || text.find_first_not_of("0123456789.+-eE") != std::string::npos)
+                throw std::invalid_argument("invalid --gpu-memory-utilization for model executor");
+            size_t consumed = 0;
+            try {
+                utilization = std::stod(text, &consumed);
+            } catch (const std::logic_error &) {
+                throw std::invalid_argument("invalid --gpu-memory-utilization value");
+            }
+            if (consumed != text.size() || !ValidGpuMemoryUtilization(utilization))
+                throw std::invalid_argument("--gpu-memory-utilization must be in (0, 1]");
+        }
         options.pageSize = ParsePagedSize(args, "--page-size");
         options.cacheTokens = ParsePagedSize(args, "--tokens");
         report["execution"] = options.cudaGraph ? "decode_cuda_graph" : "eager";
@@ -710,9 +726,12 @@ int main(int argc, char **argv) {
         report["workers"] = workers;
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
-            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048);
+            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048, utilization);
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
+            // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。
+            report["gpu_memory_utilization"] = args.count("--gpu-memory-utilization") ?
+                args.at("--gpu-memory-utilization") : "0.9";
             report["coordinator_pid"] = static_cast<int>(getpid());
         } else {
             compatibility = std::make_unique<Qwen3GenerationAdapter>(group, maxTensorBytes);

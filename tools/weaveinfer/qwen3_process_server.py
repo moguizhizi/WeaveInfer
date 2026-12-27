@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-from .qwen3_process_chat import ROOT, QWEN35_BACKEND, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
 from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
 
 
@@ -728,6 +728,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--queue-size", type=int, default=8)
@@ -747,7 +748,7 @@ def main():
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
-                                timeout=args.session_timeout) as session:
+                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
                                request_timeout=args.request_timeout)

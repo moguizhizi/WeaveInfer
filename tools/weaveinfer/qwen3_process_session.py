@@ -18,7 +18,8 @@ import uuid
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .qwen3_process_chat import BACKEND, QWEN35_BACKEND, check_qwen35_process, model_backend
+from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
+                                 check_qwen35_process, gpu_memory_utilization, model_backend)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -76,7 +77,9 @@ class GenerationObserverError(RuntimeError):
 class Qwen3ProcessSession:
     """/** 同步会话独占原生进程组和套接字。串行发单，异常时回收整组，不自动重试。 */"""
 
-    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False, custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1, cache_tokens=-1, chunked_prefill_size=-1):
+    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
+                 custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
+                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -85,6 +88,7 @@ class Qwen3ProcessSession:
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
         self.backend = model_backend(self.model)  # 调用与应答都必须命中同一后端。
+        self.utilization = gpu_memory_utilization(self.backend, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -263,6 +267,8 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self.backend == QWEN35_BACKEND:
                     command += ["--model-type", "qwen3_5"]
+                    if self.utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
+                        command += ["--gpu-memory-utilization", str(self.utilization)]
                     if self.chunked_prefill_size > 0:
                         command += ["--chunked-prefill-size", str(self.chunked_prefill_size)]
                 if self.page_size > 0:
@@ -305,7 +311,8 @@ class Qwen3ProcessSession:
                     raise RuntimeError("invalid session startup response")
                 workers = self.ready.get("workers", [])
                 if self.backend == QWEN35_BACKEND:
-                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True)
+                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
+                                        utilization=self.utilization)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
@@ -513,7 +520,8 @@ class Qwen3ProcessSession:
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
-                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False)
+                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
+                                        utilization=self.utilization)
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))

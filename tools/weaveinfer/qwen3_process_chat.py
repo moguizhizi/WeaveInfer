@@ -17,6 +17,7 @@ from .tp_process_utils import isolated_process, wait_case
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
 QWEN35_BACKEND = "qwen35_process_tp1_eager"
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
 
 def text_config(config):
@@ -48,13 +49,23 @@ def model_backend(model):
     return BACKEND
 
 
-def check_qwen35_process(report, devices, coordinator_pid, *, live):
+def gpu_memory_utilization(backend, value):
+    """/** 校验本次加载的显存比例。尚未接入本卡预算的旧协议拒绝非默认配置。 */"""
+    if type(value) not in (float, int) or not 0 < value <= 1:
+        raise ValueError("--gpu-memory-utilization must be in (0, 1]")
+    if backend != QWEN35_BACKEND and value != DEFAULT_GPU_MEMORY_UTILIZATION:
+        raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 TP1 process backend")
+    return float(value)
+
+
+def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION):
     """/**
      * 核对稠密 TP1 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
      * @param devices 调用方指定的逻辑设备编号列表。
      * @param coordinator_pid 本次启动的原生子进程 PID，不能使用应答值代替。
      * @param live 仅在常驻会话启动时核对 Worker 所属的进程组。收尾后不再查询已回收的 PID。
+     * @param utilization 本次启动要求的每卡显存比例，旧协调器仅兼容默认值。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     if (report.get("backend") != QWEN35_BACKEND or report.get("model_type") != "qwen3_5"
@@ -79,6 +90,13 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live):
             raise RuntimeError("Qwen3.5 worker process unavailable") from error
         if group != pid:
             raise RuntimeError("Qwen3.5 worker outside coordinator process group")
+    actual = report.get("gpu_memory_utilization", str(DEFAULT_GPU_MEMORY_UTILIZATION))
+    try:
+        matches = isinstance(actual, str) and float(actual) == utilization
+    except ValueError:
+        matches = False
+    if not matches:
+        raise RuntimeError("Qwen3.5 GPU memory utilization mismatch")
 
 
 def validate_request(request, vocab):
@@ -158,14 +176,18 @@ def parse_report(text):
     raise ValueError("no generation JSON report")
 
 
-def run_native(binary, worker, model, request, devices, output, timeout=1800):
+def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
+               utilization=DEFAULT_GPU_MEMORY_UTILIZATION):
     """运行同一个正式生成程序；文件记录输出，超时/中断终止整个进程组。"""
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
     expected = model_backend(model)
+    utilization = gpu_memory_utilization(expected, utilization)
     if expected == QWEN35_BACKEND:
         command += ["--model-type", "qwen3_5"]
+        if utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
+            command += ["--gpu-memory-utilization", str(utilization)]
     (output / "command.txt").write_text(shlex.join(command) + "\n")
     with (output / "native.stdout.log").open("wb") as stdout, (output / "native.stderr.log").open("wb") as stderr:
         with isolated_process(command, stdout=stdout, stderr=stderr) as process:
@@ -174,7 +196,8 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800):
     if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
     if expected == QWEN35_BACKEND:
-        check_qwen35_process(report, list(map(int, devices.split(","))), process.pid, live=False)
+        check_qwen35_process(report, list(map(int, devices.split(","))), process.pid, live=False,
+                            utilization=utilization)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
     return report
@@ -184,7 +207,8 @@ def run_interactive(args, tokenizer, output):
     from .qwen3_process_session import Qwen3ProcessSession, GenerationRejected
 
     count, failures = 0, 0
-    with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session") as session:
+    with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
+                             utilization=args.gpu_memory_utilization) as session:
         print("模型已加载。每行一个独立请求，Ctrl-D 退出；不自动保留对话历史。", file=sys.stderr)
         for line in sys.stdin:
             prompt = line.rstrip("\r\n")
@@ -228,6 +252,7 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
@@ -255,7 +280,8 @@ def main():
         request = prepare_request(args.model.resolve(), tokenizer, args.prompt, raw=args.raw,
             thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
             top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos)
-        report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output)
+        report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
+                            utilization=args.gpu_memory_utilization)
         ids = report["token_ids"]
         if (not isinstance(ids, list) or not 1 <= len(ids) <= request["max_new_tokens"] or
             any(type(token) is not int or token < 0 for token in ids)):

@@ -88,10 +88,11 @@ struct GenerationBackend {
 class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
-    ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type, uint32_t chunkSize = 2048);
+    ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048);
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;

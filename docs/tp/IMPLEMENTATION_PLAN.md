@@ -682,3 +682,15 @@ C++ [公共 Worker](../../src/distributed/executor_batch.h) 在本卡按请求 U
 例如 A 归还 2 个逻辑页后，B 可以继续使用自己的页。KV 页池仍保留底层分配，统计容量不变。当前线性状态随请求上下文销毁，底层分配器还可能保留空闲块。统计只说明当前资源持有量，不能用这些字段推算驱动已释放多少显存，也不包含全部权重和工作区。
 
 [Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)分别核对协议和实际设备读数。设备模式从双槽分配、首次前向、同卡两请求、抢占、重入、跨页和收尾七个位置取样。按模型配置独立计算每个逻辑页跨层的存储量及每份 FP16 线性状态的字节数。池卸载、将来线性状态池的空闲槽位和整卡启动预算另行验收。
+
+<a id="worker-allocation-budget"></a>
+
+### 5.9 按本卡预算申请显存
+
+C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单独持有。设定托管上限后，单次可申请字节数取「托管上限减去尚未归还的字节数」与「本次驱动空闲字节数」的较小值。例如余额 32 字节，设备只剩 7 字节时，8 字节的申请会直接失败。外部占用减少后，下一次申请使用新读数。查询、借用已有地址和逐 Token 采样都不会重复扣费。
+
+[C++ 设备接口](../../src/distributed/worker_memory.h)核对 CUDA 设备号并调用 CUDA Runtime。检查和分配之间其他进程仍可能占用显存，只有底层申请成功才登记用量。按分配编号归还，确认释放成功后恢复额度。释放结果不明时禁止继续使用这个实例，也不再重试该地址。
+
+当前由[单卡 Worker](../../src/distributed/executor_worker.cpp)在加载时申请采样存储，在卸载时归还。专用池保留自己的分配和回收方式。启动时如何核算这些资源见[启动规划](QWEN35_PROCESS_MIGRATION.md#startup-memory-plan)。
+
+[Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)按名称调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)。检查器只替换设备接口，逐项验证生产管理器的分配、拒绝、计费、归还和隔离。真实设备上的托管申请、采样和卸载另行验证。

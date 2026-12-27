@@ -75,9 +75,11 @@ public:
      * 输入、隐藏状态和工作区在一次请求内复用；成功后释放，失败必须终止 worker。
      * @param tokenIds 非空 token ID，长度至多 2048，不能超出词表。
      * @param positionBegin 连续位置起点，范围 0..1048576。
+     * @param scores 可选，接收无状态前向的设备分数，不持有活动请求的 KV。
      * @return 本 rank 的 [vocabCount] FP32 logits，词表起点由权重 Plan 指定。
      */
-    std::vector<float> Prefill(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin);
+    std::vector<float> Prefill(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin,
+                              std::shared_ptr<const void> *scores = nullptr);
 
     /**
      * 普通 TP 只建立请求并恢复前缀，首个模型前向由 ExecutePrefill 提交。
@@ -92,9 +94,10 @@ public:
 
     /**
      * 执行已初始化请求尚未复用的 Prompt 后缀，成功后才登记可共享的完整页。
+     * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出的持有引用。
      * @return 最后位置的本卡 FP32 词表分片。未初始化、已取消或重复提交均抛出异常。
      */
-    std::vector<float> ExecutePrefill();
+    std::vector<float> ExecutePrefill(std::shared_ptr<const void> *scores = nullptr);
 
     /**
      * 兼容旧调用，一次完成请求准备和首个 Prefill。
@@ -108,8 +111,13 @@ public:
     std::vector<float> BeginRequest(const std::vector<uint32_t> &tokenIds,
         uint32_t capacity, uint32_t positionBegin, const std::function<bool()> &cancelled = {});
 
-    /** @param tokenId 追加的单个 ID；必须已有请求且尚有容量。@return 本 rank FP32 logits；失败终止 worker。 */
-    std::vector<float> Decode(uint32_t tokenId);
+    /**
+     * 为已完成预填充的请求追加一个位置。
+     * @param tokenId 追加的合法 ID，请求必须有剩余容量。
+     * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出。图回放前必须解除上次引用。
+     * @return 与设备输出一致的本卡分数，失败终止 Worker。
+     */
+    std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr);
 
     /** 同步解除请求页引用，普通 TP 销毁请求图，EP 保留跨请求图和工作区。 */
     void EndRequest();
@@ -125,6 +133,9 @@ public:
     /** @return 请求KV、Graph计数/工作区、前缀目录及分页资源统计。 */
     Qwen3RequestInfo RequestInfo() const;
 
+    /** 同步 Worker 在消费分数后、回传成功前检查设备分数释放失败，不执行额外同步。 */
+    void CheckScoreRelease() const;
+
     /** 返回最紧张的分页池计数；不修改缓存、执行GPU操作或扫描前缀目录。 */
     Qwen3KVUsage KVUsage() const;
 
@@ -137,15 +148,18 @@ private:
      * @param tokenIds 1..2048 个输入 ID，Decode 仅传一个；入口检查词表边界。
      * @param positionBegin 当前输入的 RoPE 起点，缓存模式必须紧接历史位置。
      * @param cached true 时读取并追加各层 FP16 KV；false 不接触活动请求缓存。
+     * @param scores 非空时接管设备分数，临时工作区释放后仍可读取。
      * @return 本 rank 的 FP32 词表分片，出现异常后必须终止 worker。
      */
-    std::vector<float> RunTokens(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin, bool cached);
+    std::vector<float> RunTokens(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin, bool cached,
+                                 std::shared_ptr<const void> *scores = nullptr);
     /**
      * 使用请求内固定地址重放单 token Decode，成功后才提交 KV 长度。
      * @param tokenId 已验证范围的输入 ID；首次调用先预热同一位置，再捕获和重放。
+     * @param scores 非空时借出固定输出地址，最后一个引用释放前禁止覆盖。
      * @return FP32 本 rank 词表 logits；任何捕获、执行或检查失败均终止 worker，不回退。
      */
-    std::vector<float> DecodeGraph(uint32_t tokenId);
+    std::vector<float> DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

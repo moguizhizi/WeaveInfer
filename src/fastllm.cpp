@@ -536,6 +536,11 @@ namespace weaveinfer {
         return defaultPageLen;
     }
 
+    int DefaultKVPageCount(int pageLen) {
+        const int tokens = GetMaxTokens();
+        return tokens > 0 && pageLen > 0 ? int((int64_t(tokens) + pageLen - 1) / pageLen) : 300;
+    }
+
     /**
      * 设置支持双KV布局模型使用的Cache布局。
      *
@@ -5496,12 +5501,7 @@ namespace weaveinfer {
 
         // 根据设备类型设置默认 maxPages
         if (maxPages <= 0) {
-            int globalMaxTokens = GetMaxTokens();
-            if (globalMaxTokens > 0 && pageLen > 0) {
-                maxPages = int((int64_t(globalMaxTokens) + pageLen - 1) / pageLen);
-            } else {
-                maxPages = 300;
-            }
+            maxPages = DefaultKVPageCount(pageLen);
         }
 
         // 初始化 pagedKVCacheData

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
+#include <exception>
 #include <stdexcept>
 #include <utility>
 #include <sys/socket.h>
@@ -251,7 +252,9 @@ struct Qwen3LayerExecutor::Impl {
     cudaGraphExec_t graphExec = nullptr;
     uint32_t *graphIds = nullptr, *graphMeta = nullptr;
     half *graphX = nullptr;
-    float *graphLogits = nullptr;
+    float *graphLogits = nullptr; // 捕获和重放复用的固定输出地址。
+    std::shared_ptr<const void> graphScores; // 公共接口借出的设备分数，末次消费前不得覆盖。
+    std::shared_ptr<cudaError_t> scoreStatus = std::make_shared<cudaError_t>(cudaSuccess); // 同步 Worker 检查末次引用释放结果，失败后不可复用。
     uint64_t pdReceiveKey = 0; // 当前未提交的接收操作标识，跨请求导出引用由页池单独持有。
     uint32_t pdReceiveTokens = 0; // 已预分配的完整 Prompt 长度，单位为 Token。
     int pdNotifyFd = -1;
@@ -271,6 +274,26 @@ struct Qwen3LayerExecutor::Impl {
         Cuda(cudaMalloc(&pool.back(), bytes));
         used += bytes;
         return pool.back();
+    }
+
+    /**
+     * 在原工作区预算内分配本卡 FP32 [vocabCount] 输出，按需交给外部消费者持有。
+     * @param persistent 图回放使用固定地址，计入图工作区直至图销毁。
+     * @param owner 指定时从裸指针释放列表移交所有权，避免计算完成后重复释放。
+     * @return 当前流可写的设备地址，分配失败由 Worker 隔离。
+     */
+    float *AllocateScores(bool persistent, std::shared_ptr<const void> *owner) {
+        auto data = static_cast<float*>(Allocate(weights.Plan().vocabCount * sizeof(float), persistent));
+        if (owner) {
+            (persistent ? graphBuffers : buffers).pop_back();
+            *owner = std::shared_ptr<float>(data, [status = scoreStatus](float *ptr) {
+                // 计算异常时由 Worker 退出回收，避免析构线程阻塞在未完成的集合通信中。
+                if (std::uncaught_exceptions()) return;
+                const auto error = cudaFree(ptr);
+                if (error != cudaSuccess) *status = error;
+            });
+        }
+        return data;
     }
 
     const Qwen3DeviceTensor *ValidateWeight(const std::string &name, const std::vector<uint64_t> &shape, bool optional = false) {
@@ -963,6 +986,8 @@ struct Qwen3LayerExecutor::Impl {
         graphIds = graphMeta = nullptr;
         graphX = nullptr;
         graphLogits = nullptr;
+        graphScores.reset();
+        Cuda(*scoreStatus);
         graphWorkspace = {};
     }
 
@@ -1161,12 +1186,13 @@ QwenMoeLayerResult Qwen3LayerExecutor::ForwardMoe(uint32_t layer, uint32_t token
 }
 
 std::vector<float> Qwen3LayerExecutor::Prefill(const std::vector<uint32_t> &tokenIds,
-                                             uint32_t positionBegin) {
-    return RunTokens(tokenIds, positionBegin, false);
+                                             uint32_t positionBegin, std::shared_ptr<const void> *scores) {
+    return RunTokens(tokenIds, positionBegin, false, scores);
 }
 
 std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &tokenIds,
-                                               uint32_t positionBegin, bool cached) {
+                                               uint32_t positionBegin, bool cached,
+                                               std::shared_ptr<const void> *scores) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
     if (p.model == ShardModel::Qwen2Moe) throw std::runtime_error("EP generation requires the joint MoE step");
@@ -1198,7 +1224,7 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
     auto workspace = r.Prepare(t, h, Qwen3LayerStage::Full);
     Impl::MoeWorkspace experts{};
     if (p.model == ShardModel::Qwen2MoeTP) experts = r.PrepareMoe(t);
-    auto logits = static_cast<float*>(r.Allocate(p.vocabCount * sizeof(float)));
+    auto logits = r.AllocateScores(false, scores);
 
     Cuda(cudaMemcpyAsync(ids, tokenIds.data(), tokenIds.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, r.stream));
     r.EnqueueTokens(ids, x, workspace, logits, t, positionBegin, cached, nullptr,
@@ -1257,7 +1283,7 @@ uint32_t Qwen3LayerExecutor::PrepareRequest(std::vector<uint32_t> tokenIds, uint
     return r.request.tokens;
 }
 
-std::vector<float> Qwen3LayerExecutor::ExecutePrefill() {
+std::vector<float> Qwen3LayerExecutor::ExecutePrefill(std::shared_ptr<const void> *scores) {
     auto &r = *impl;
     if (!r.request.active || !r.awaitingPrefill || r.request.tokens >= r.pendingPrompt.size())
         throw std::runtime_error("Qwen3 prefill requires a prepared request");
@@ -1267,13 +1293,13 @@ std::vector<float> Qwen3LayerExecutor::ExecutePrefill() {
     prompt.swap(r.pendingPrompt);
     const auto restored = r.request.tokens;
     std::vector<uint32_t> suffix(prompt.begin() + restored, prompt.end());
-    auto result = RunTokens(suffix, r.request.positionBegin + restored, true);
+    auto result = RunTokens(suffix, r.request.positionBegin + restored, true, scores);
     r.SavePrefix(prompt, r.request.positionBegin);
     r.awaitingPrefill = false;
     return result;
 }
 
-std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId) {
+std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId, std::shared_ptr<const void> *scores) {
     if (impl->awaitingPrefill) throw std::runtime_error("Qwen3 decode before prefill completion");
     if (impl->pdReceiveKey) throw std::runtime_error("PD KV not committed for computation");
     const auto &request = impl->request;
@@ -1287,18 +1313,20 @@ std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId) {
         throw std::runtime_error("Qwen3 prefill token ID outside vocabulary");
     }
     if (impl->graphInfo.enabled) {
-        auto result = DecodeGraph(tokenId);
+        auto result = DecodeGraph(tokenId, scores);
         impl->RecordDecode(tokenId);
         return result;
     }
-    auto result = RunTokens({tokenId}, request.positionBegin + request.tokens, true);
+    auto result = RunTokens({tokenId}, request.positionBegin + request.tokens, true, scores);
     impl->RecordDecode(tokenId);
     ++impl->graphInfo.eagerDecodes;
     return result;
 }
 
-std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId) {
+std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores) {
     auto &r = *impl;
+    if (r.graphScores.use_count() > 1 || (scores && r.graphExec && !r.graphScores))
+        throw std::runtime_error("Qwen3 graph output unavailable");
     const auto &p = r.weights.Plan();
     const uint32_t meta[] = {r.request.tokens, r.request.positionBegin + r.request.tokens};
     r.paged->PrepareDecode(r.request.tokens);
@@ -1311,7 +1339,7 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId) {
         r.graphX = static_cast<half*>(r.Allocate(size_t(p.hiddenSize) * sizeof(half), true));
         r.graphWorkspace = r.Prepare(1, p.hiddenSize, Qwen3LayerStage::Full, true);
         if (p.model == ShardModel::Qwen2MoeTP) r.graphMoe = r.PrepareMoe(1, true);
-        r.graphLogits = static_cast<float*>(r.Allocate(p.vocabCount * sizeof(float), true));
+        r.graphLogits = r.AllocateScores(true, scores ? &r.graphScores : nullptr);
         constexpr size_t blasWorkspaceBytes = 4 * 1024 * 1024;
         Blas(cublasSetWorkspace(r.blas, r.Allocate(blasWorkspaceBytes, true), blasWorkspaceBytes));
     }
@@ -1347,6 +1375,7 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId) {
     for (float value : result) {
         if (!std::isfinite(value)) throw std::runtime_error("Qwen3 CUDA Graph produced nonfinite logits");
     }
+    if (scores) *scores = r.graphScores;
     ++r.graphInfo.replays;
     ++r.request.tokens;
     return result;
@@ -1597,6 +1626,10 @@ void Qwen3LayerExecutor::PDPrefill(const std::vector<uint32_t> &tokens, uint64_t
     r.paged->SetPreparedPrefill(false);
     r.pdReceiveKey = 0;
     r.SavePrefix(tokens, r.request.positionBegin);
+}
+
+void Qwen3LayerExecutor::CheckScoreRelease() const {
+    Cuda(*impl->scoreStatus);
 }
 
 Qwen3KVUsage Qwen3LayerExecutor::KVUsage() const {

@@ -42,9 +42,10 @@ void CheckCheckpoint(const std::string &name, const std::string &directory) {
     params.modelType = "qwen3_5";
     qwen35::DenseLayout layout;
     try {
-        const auto plan = qwen35::ReadPlan(params, "model.language_model.", layout);
+        const auto plan = qwen35::ReadPlan(params, layout);
         Require(plan.layerPlanId == "LF" && plan.vocabSize == 16 && plan.vocabCount == 16 &&
-                layout.hidden == 8 && layout.mlp == 12 && layout.tied);
+                layout.prefix == "model.language_model." && layout.config.hidden == 8 &&
+                layout.config.mlp == 12 && layout.config.tied);
     } catch (const std::exception &e) {
         if (reason.empty() || std::string(e.what()).find(reason) == std::string::npos) throw;
         std::cerr << "expected rejection: " << e.what() << std::endl;

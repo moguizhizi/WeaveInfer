@@ -114,6 +114,26 @@ inline Json ReadJson(const fs::path &path) {
     return ParseObject(text, path.string());
 }
 
+/**
+ * 读取 HF 模型配置的公共部分。复用文件大小、对象格式和重复键校验，具体架构由适配器判断。
+ * @param directory Worker 看到的模型根目录。
+ * @return 本次加载独占的完整配置对象。缺少模型类型或通用尺寸非法时拒绝加载。
+ */
+inline Json ReadModelConfig(const fs::path &directory) {
+    Json root = ReadJson(directory / "config.json");
+    Require(!root["model_type"].string_value().empty(), "invalid model_type");
+    const Json &text = root["text_config"];
+    Require(text.is_null() || text.is_object(), "invalid text_config");
+    const auto &fields = text.is_object() ? text : root;
+    for (const char *name : {"vocab_size", "hidden_size", "num_hidden_layers"}) {
+        if (fields.object_items().count(name)) {
+            auto n = Integer(fields[name], name);
+            Require(n && n <= std::numeric_limits<int>::max(), std::string("invalid model dimension ") + name);
+        }
+    }
+    return root;
+}
+
 /** 单个权重在原文件中的只读位置。索引不持有文件句柄或张量内容。 */
 struct SourceTensor {
     fs::path file;               ///< 所在分片的路径。

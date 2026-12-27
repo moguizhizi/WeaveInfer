@@ -13,18 +13,15 @@ import traceback
 from run_process_tp import capture, run_case, save_report
 
 
-def write_checkpoint(directory, name):
+def write_checkpoint(directory, name, *, adapt=None):
     """保存两层稠密模型的最小文件夹具，仅验证格式和布局，不生成推理结果。"""
     directory.mkdir()
     text = dict(model_type="qwen3_5_text", hidden_size=8, intermediate_size=12, vocab_size=16,
                 num_hidden_layers=2, layer_types=["linear_attention", "full_attention"],
-                head_dim=4, num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=2048,
+                head_dim=4, partial_rotary_factor=0.5, num_attention_heads=2, num_key_value_heads=1,
+                max_position_embeddings=2048,
                 linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=4,
                 linear_value_head_dim=4, linear_conv_kernel_dim=4, tie_word_embeddings=name != "weights_missing")
-    config = json.dumps(dict(model_type="qwen3_5", text_config=text))
-    if name == "weights_duplicate":
-        config = config.replace('"hidden_size": 8', '"hidden_size": 8, "hidden_size": 8')
-    (directory / "config.json").write_text(config, encoding="utf8")
 
     prefix = "model.language_model."
     shapes = {prefix + "embed_tokens.weight": [16, 8], prefix + "norm.weight": [8],
@@ -43,6 +40,14 @@ def write_checkpoint(directory, name):
             "o_proj.weight": [8, 8], "q_norm.weight": [4], "k_norm.weight": [4]}
     shapes.update({prefix + "layers.0.linear_attn." + key: shape for key, shape in linear.items()})
     shapes.update({prefix + "layers.1.self_attn." + key: shape for key, shape in full.items()})
+
+    root = dict(model_type="qwen3_5", text_config=text)
+    if adapt is not None:
+        adapt(root, shapes)
+    config = json.dumps(root)
+    if name == "weights_duplicate":
+        config = config.replace('"hidden_size": 8', '"hidden_size": 8, "hidden_size": 8')
+    (directory / "config.json").write_text(config, encoding="utf8")
 
     shards = ["part1.safetensors", "part2.safetensors"] if name in ("weights_sharded", "weights_index") else [
         "model.safetensors"]

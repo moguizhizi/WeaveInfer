@@ -102,7 +102,7 @@ struct RuntimeOptions {
     uint32_t pageSize{128};            ///< 每个 KV 页的 Token 数。
     bool graph{};                      ///< 是否要求图回放。
     bool prefixCache{};                ///< 是否允许跨请求前缀复用。
-    uint64_t weightLimit{UINT64_MAX};   ///< Worker 按本卡启动预算给出的目标权重字节上限，独立检查器默认不限。
+    uint64_t modelStorageLimit{UINT64_MAX};   ///< Worker 按本卡启动预算给出的权重及必需缓存字节上限，独立检查器默认不限。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

@@ -35,7 +35,7 @@ inline size_t WorkerEngineLimit(size_t total, double utilization) {
 struct WorkerStartupMemory {
     DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
     size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
-    size_t weightLimit{};    ///< 给后续托管分配留出空间后，允许加载的权重字节上限。
+    size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
 };
 
 /**
@@ -96,14 +96,16 @@ public:
                                    const CacheStorage &storage) {
         auto after = DeviceInfo();
         if (used || limit || after.total != startup.before.total || !weights ||
-            startup.engineLimit > after.total || weights > startup.engineLimit || weights > startup.weightLimit)
+            startup.engineLimit > after.total || startup.modelStorageLimit > startup.engineLimit ||
+            weights > startup.modelStorageLimit)
             throw std::runtime_error("inconsistent worker startup memory plan");
 
         size_t known = size_t(weights);
         for (auto bytes : {storage.kvPool, storage.convolution, storage.recurrent}) {
-            if (bytes > startup.engineLimit - known)
+            if (bytes > startup.modelStorageLimit - known)
                 throw std::runtime_error("model storage exceeds worker budget: engine_bytes=" +
-                                         std::to_string(startup.engineLimit) + " counted_bytes=" +
+                                         std::to_string(startup.engineLimit) + " model_limit=" +
+                                         std::to_string(startup.modelStorageLimit) + " counted_bytes=" +
                                          std::to_string(known) + " storage_bytes=" + std::to_string(bytes));
             known += size_t(bytes);
         }

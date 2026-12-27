@@ -73,7 +73,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             const auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
-            params.options.weightLimit = startup.weightLimit;
+            params.options.modelStorageLimit = startup.modelStorageLimit;
             auto next = Require(candidate->LoadModel(params));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||

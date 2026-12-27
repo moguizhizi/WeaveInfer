@@ -5,6 +5,8 @@
 #include "qwen35_conv_history.h"
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
+#include "startup_cache.h"
+#include "weight_transfer.h"
 
 #include <algorithm>
 #include <charconv>
@@ -26,6 +28,7 @@ using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
 constexpr char kContextPool[] = "qwen35.context";
+constexpr int kServicePositions = 2048;
 
 /**
  * 将请求标识写入本卡诊断记录，与协调器的 32 位小写十六进制格式保持一致。
@@ -121,6 +124,61 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         const auto prefix = root + "layers." + std::to_string(i) + ".";
         if (weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
             throw std::invalid_argument("Qwen3.5 weight layout mismatch at layer " + std::to_string(i));
+    }
+}
+
+/**
+ * 在启动预热结束后核对单卡实际的全注意力页池，补建尚未分配的池。
+ * 按正式前向的层号注册，检查时不领页，不为其他请求重复建池。
+ * @param model 本次独占 Worker 的稠密模型，已完成设备同步。
+ * @param layout K 和 V 各自的 FP16 布局 [页数, 页长, KV 头数, 头维度]。
+ * @param minimum 每池需要支持的最大服务上下文。
+ * @param device 本 Worker 绑定的可见设备号。
+ * @param trace 启用索引验收时逐池记录可用页数及物理容量。
+ */
+void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
+                      const FullHistoryKV &minimum, int device, bool trace) {
+    Data desc(DataType::FLOAT16);
+    desc.dims = {layout.heads, 1, layout.width};
+    desc.dataDevice = DataDevice::CUDA;
+    desc.dataDeviceIds = {device};
+    std::unordered_set<const void *> addresses;
+    std::vector<int> common;
+    for (int i = 0; i < model.block_cnt; ++i) {
+        if (model.IsLinearAttentionLayer(i)) continue;
+        for (bool key : {true, false}) {
+            const std::string name = "layer=" + std::to_string(i) + (key ? " part=K" : " part=V");
+            auto *pool = model.GetPagedKVCacheManager(i, key);
+            if (!pool) {
+                checkpoint::CheckFreeMemory("Qwen3.5 KV " + name, minimum.pages * minimum.pageBytes);
+                pool = AllocatePagedCacheManager(i * 2 + (key ? 0 : 1),
+                    PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, layout.pageLen, int(minimum.pages));
+            }
+            cudaPointerAttributes attrs{};
+            if (!pool || !layout.ValidPool(*pool) || pool->isFake || pool->cudaDataBorrowed ||
+                !addresses.insert(pool->cudaData).second ||
+                cudaPointerGetAttributes(&attrs, pool->cudaData) != cudaSuccess || attrs.device != device)
+                throw std::runtime_error("invalid Qwen3.5 startup KV storage " + name);
+
+            {
+                std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                // 当前 TP1 不留固定保留页。预热结束后每个页号都应可分配。
+                minimum.CheckPool(name, pool->maxPages, 0, pool->expansionBytes);
+                if (pool->pageRefCount.size() != size_t(pool->maxPages) ||
+                    !qwen35::ExclusivePagesMatch({}, pool->pageRefCount, pool->freePages, pool->triePages))
+                    throw std::runtime_error("unconfirmed Qwen3.5 startup KV pages " + name);
+            }
+
+            // 融合 Decode 共用插入页号。按正式分配顺序预览，预览函数内部自行加锁。
+            auto order = pool->PrepareAppendPages(int(minimum.pages));
+            if (order.size() != minimum.pages || (!common.empty() && order != common))
+                throw std::runtime_error("incompatible Qwen3.5 startup KV page order " + name);
+            if (common.empty()) common = std::move(order);
+            if (trace)
+                std::fprintf(stderr, "QWEN35_KV_POOL %s required=%zu available=%zu bytes=%zu\n",
+                             name.c_str(), size_t(minimum.pages), size_t(pool->maxPages),
+                             size_t(pool->expansionBytes));
+        }
     }
 }
 
@@ -224,7 +282,7 @@ class DenseExecutor final : public IModelExecutor {
     /**
      * 收尾时核对本卡所有活动请求的独占状态，避免先析构错误描述符再检查引用数。
      * 设备访问已结束，执行器串行处理本卡指令。逐池持锁，不跨层持锁。
-     * @param checkEmpty 销毁有页请求后仍需检查空池。未执行过前向的请求允许没有页池。
+     * @param checkEmpty 销毁有页请求后仍需检查空池。未执行过前向的请求没有持有页。
      * @return 仅当有效进度、线性状态归属及每个 K、V 页池的引用一致时返回 true。
      */
     bool CheckOwnership(bool checkEmpty) const {
@@ -296,8 +354,7 @@ class DenseExecutor final : public IModelExecutor {
             if (!model->IsLinearAttentionLayer(int(i))) {
                 for (bool key : {true, false}) {
                     const auto *pool = model->GetPagedKVCacheManager(int(i), key);
-                    // 没有活动页时允许延迟建池。已存在的池即使空闲也要统计。
-                    if (pool && !add(*pool, storage.kvPool)) return std::nullopt;
+                    if (!pool || !add(*pool, storage.kvPool)) return std::nullopt;
                 }
                 continue;
             }
@@ -327,7 +384,8 @@ public:
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
         if (p.parallel.rank || p.parallel.world != 1 || p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph || p.options.prefixCache ||
-            p.options.pageSize != 128 || p.limits.pages != 16 || !p.limits.slots || p.limits.slots > p.limits.pages ||
+            p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
+            !p.limits.slots || p.limits.slots > p.limits.pages ||
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires TP1 FP16 eager and 2048 positions"};
         std::unique_ptr<Qwen3_5Model> loaded;
@@ -336,6 +394,13 @@ public:
             auto info = qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
             const auto &config = next.config;
+            const auto minimum = FullHistoryKV::Plan(kServicePositions, p.options.pageSize,
+                CacheBytes(uint64_t(config.kvHeads) * config.headDim, sizeof(uint16_t)),
+                2 * std::count(config.layers.begin(), config.layers.end(), 'F'));
+            if (minimum.totalBytes >= p.options.modelStorageLimit)
+                throw std::runtime_error("Qwen3.5 startup KV minimum not met: pages_per_pool=" +
+                    std::to_string(minimum.pages) + " kv_bytes=" + std::to_string(minimum.totalBytes) +
+                    " model_limit=" + std::to_string(p.options.modelStorageLimit));
             const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
             const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
             const uint64_t projection = channels + vWidth + 2ULL * config.valueHeads;
@@ -356,10 +421,11 @@ public:
             SetDeviceMap({{"cuda:" + std::to_string(p.parallel.device), 1}});
             SetCudaEmbedding(true);
             SetPageLen(128);
-            SetMaxTokens(2048);
+            SetMaxTokens(kServicePositions);
             loaded = std::make_unique<Qwen3_5Model>();
             auto *q = loaded.get();
-            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, p.options.weightLimit, info.weightBytes);
+            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device,
+                                              p.options.modelStorageLimit - minimum.totalBytes, info.weightBytes);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             q->BindProcessLayerPlan(info.layerPlanId);
@@ -374,15 +440,16 @@ public:
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);
             q->maxBatch = 1;
-            q->chunkedPrefillSize = 2048;
+            q->chunkedPrefillSize = kServicePositions;
             q->AutoWarmup();
-            if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < 2048)
+            if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
+            PrepareStartupKV(*q, kvLayout, minimum, p.parallel.device, !indexTraceDir.empty());
             recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
             convLayout = {int(channels), int(config.kernel), int(projection)};
@@ -393,7 +460,7 @@ public:
                 uint32_t start = 0;
                 const auto parsed = std::from_chars(text.data(), text.data() + text.size(), start);
                 if (indexTraceDir.empty() || !convTraceDir.empty() || parsed.ec != std::errc{} ||
-                    parsed.ptr != text.data() + text.size() || start >= 2048 ||
+                    parsed.ptr != text.data() + text.size() || start >= kServicePositions ||
                     info.layerPlanId.find("FL") == std::string::npos)
                     throw std::invalid_argument("invalid Qwen3.5 cache fault probe");
                 faultStart = start;
@@ -429,7 +496,7 @@ public:
         if (active.size() >= plan.capacity.slots) return reject(Code::BUSY, "no free request slot");
         if (p.restore || p.positionBegin || p.cancelled) return reject(Code::UNSUPPORTED, "restore not enabled");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
-            p.input->size() > p.capacityTokens || p.capacityTokens > 2048 ||
+            p.input->size() > p.capacityTokens || p.capacityTokens > kServicePositions ||
             p.accepted >= p.input->size() || (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t t) { return t >= plan.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid request shape or token");

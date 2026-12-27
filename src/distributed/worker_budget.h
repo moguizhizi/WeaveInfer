@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "startup_cache.h"
 #include <algorithm>
 #include <utility>
 #include <cstdint>
@@ -36,6 +37,7 @@ struct WorkerStartupMemory {
     DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
     size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
     size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
+    size_t pending{};        ///< 发布前还需申请的托管字节，核对可行性时预留，实际申请后才记账。
 };
 
 /**
@@ -81,7 +83,7 @@ public:
         if (available <= pending)
             throw std::runtime_error("no GPU memory for weights: engine_bytes=" + std::to_string(engine) +
                                      " free_bytes=" + std::to_string(before.free));
-        return {before, engine, available - pending};
+        return {before, engine, available - pending, pending};
     }
 
     /**
@@ -90,10 +92,11 @@ public:
      * @param startup 本次加载前生成的计划。
      * @param weights 执行器确认的目标权重字节数，共享权重只计一次。
      * @param storage 已经分配的缓存存储，不含托管分配。
+     * @param pools 按本卡候选槽数和执行模式计算的各状态池下限。
      * @return 预热后的设备读数。超出本卡预算或读数不一致时拒绝发布模型。
      */
     DeviceMemoryInfo PlanRemaining(const WorkerStartupMemory &startup, uint64_t weights,
-                                   const CacheStorage &storage) {
+                                   const CacheStorage &storage, const StatePoolPlan &pools) {
         auto after = DeviceInfo();
         if (used || limit || after.total != startup.before.total || !weights ||
             startup.engineLimit > after.total || startup.modelStorageLimit > startup.engineLimit ||
@@ -115,7 +118,16 @@ public:
             throw std::runtime_error("no worker memory after warmup: engine_bytes=" +
                                      std::to_string(startup.engineLimit) + " resident_bytes=" +
                                      std::to_string(resident) + " free_bytes=" + std::to_string(after.free));
-        SetBudget(startup.engineLimit - resident);
+
+        const auto missing = pools.Additional(storage);
+        const auto room = std::min(startup.engineLimit - resident, after.free);
+        if (missing > startup.modelStorageLimit - known || room < startup.pending ||
+            missing > room - startup.pending || missing == startup.engineLimit - resident)
+            throw std::runtime_error("insufficient state capacity after warmup: convolution_bytes=" +
+                std::to_string(pools.convolution) + " recurrent_bytes=" + std::to_string(pools.recurrent) +
+                " missing_bytes=" + std::to_string(missing) + " available_bytes=" + std::to_string(room) +
+                " pending_bytes=" + std::to_string(startup.pending));
+        SetBudget(startup.engineLimit - resident - size_t(missing));
         return after;
     }
 

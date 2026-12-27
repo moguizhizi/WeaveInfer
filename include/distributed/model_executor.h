@@ -114,6 +114,12 @@ struct LoadParams {
     RuntimeOptions options;     ///< 模型实例的固定选项。
     FeatureSet required;        ///< 缺失时拒绝加载的能力。
 };
+/** 执行器按本卡实际布局上报一种可写状态的需求，供本次加载计算容量，不持有设备内存。 */
+struct StatePoolDemand {
+    uint64_t perSlot{};    ///< 单请求在本卡全部相关层的常驻字节。无此类状态时为零。
+    uint64_t temporary{};  ///< 整个候选批次验证与回滚的额外峰值字节，已经按执行方式汇总。
+};
+
 /** 模型加载后向协调器报告的实际布局。 */
 struct ModelInfo {
     std::string modelType;   ///< 已绑定的执行器类型。
@@ -125,6 +131,8 @@ struct ModelInfo {
     FeatureSet enabled;      ///< 当前实际启用的能力。
     std::vector<ShardSlice> weights; ///< 加载成功后按目标顺序记录已写入的源区间，仅随加载应答上报。
     uint64_t weightBytes{}; ///< 供本卡启动核算的目标权重字节数。零表示执行器未上报，不随源区间传输。
+    StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
+    StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

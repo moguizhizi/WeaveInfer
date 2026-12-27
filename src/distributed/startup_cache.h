@@ -1,5 +1,6 @@
 #pragma once
 
+#include "distributed/model_executor.h"
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -17,6 +18,43 @@ inline uint64_t CacheBytes(uint64_t bytes, uint64_t count) {
         throw std::overflow_error("invalid startup cache dimensions");
     return bytes * count;
 }
+
+/**
+ * 本卡候选并发下两类独立状态池的字节下限。用于校验加载前的预算和预热后的实际缺口。
+ * 已经分配的池计入常驻量，尚未分配的部分单独从托管额度中留出。
+ */
+struct StatePoolPlan {
+    uint64_t convolution{}; ///< 全部请求槽位的卷积历史及该池临时空间。
+    uint64_t recurrent{};   ///< 全部请求槽位的递归矩阵及该池临时空间。
+
+    /**
+     * 按候选并发上限计算状态容量，每池的临时空间只计一次。
+     * @param model 执行器已核对的本卡槽数、单请求需求和执行模式的临时峰值。
+     * @return 各池容量下限。零槽位或容量溢出时拒绝该配置。
+     */
+    static StatePoolPlan Plan(const ModelInfo &model) {
+        const auto slots = model.capacity.slots;
+        if (!slots) throw std::invalid_argument("missing model state slots");
+        auto bytes = [slots](const StatePoolDemand &demand) {
+            if (demand.perSlot > (UINT64_MAX - demand.temporary) / slots)
+                throw std::overflow_error("state pool capacity overflow");
+            return demand.perSlot * slots + demand.temporary;
+        };
+        return {bytes(model.convolution), bytes(model.recurrent)};
+    }
+
+    /**
+     * 计算尚需留出的状态字节数，各池只抵扣自身已有的存储。
+     * @param allocated 同一时刻各专用池的实际字节数，加载前传空记录。
+     * @return 两池缺口之和，溢出时拒绝加载。
+     */
+    uint64_t Additional(const CacheStorage &allocated) const {
+        const auto conv = convolution > allocated.convolution ? convolution - allocated.convolution : 0;
+        const auto state = recurrent > allocated.recurrent ? recurrent - allocated.recurrent : 0;
+        if (conv > UINT64_MAX - state) throw std::overflow_error("combined state capacity overflow");
+        return conv + state;
+    }
+};
 
 /**
  * 完整历史驻留时单卡一组同布局 KV 页池的最低容量。由执行器按本卡分片生成，

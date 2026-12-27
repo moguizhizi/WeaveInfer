@@ -85,13 +85,19 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 query.cacheStorage = true;
                 const auto state = Require(candidate->QueryState(query));
                 if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
-                const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage);
+                const auto pools = StatePoolPlan::Plan(next);
+                const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 output = memory.Allocate(sizeof(uint32_t));
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
-                             "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu\n",
+                             "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
+                             "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
+                             "reserved=%zu\n",
                              device, after.total, startup.before.free, after.free, startup.engineLimit,
                              size_t(next.weightBytes), size_t(state.storage->kvPool), size_t(state.storage->convolution),
-                             size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes());
+                             size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes(),
+                             size_t(next.capacity.slots), size_t(next.convolution.perSlot), size_t(next.recurrent.perSlot),
+                             size_t(next.convolution.temporary), size_t(next.recurrent.temporary),
+                             size_t(pools.Additional(*state.storage)));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
                                      " rank=0 " + error.what();

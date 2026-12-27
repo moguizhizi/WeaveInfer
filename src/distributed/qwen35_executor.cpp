@@ -408,6 +408,18 @@ public:
                 !config.keyDim || vWidth > uint64_t(INT32_MAX) / config.keyDim)
                 throw std::invalid_argument("Qwen3.5 linear attention dimensions exceed int32");
 
+            // TP1 FP16 的普通前向只保留每层一个卷积窗口和一个递归矩阵，没有验证或回滚副本。
+            const auto linear = std::count(config.layers.begin(), config.layers.end(), 'L');
+            const auto layerBytes = CacheBytes(sizeof(uint16_t), linear);
+            info.convolution.perSlot = CacheBytes(channels * config.kernel, layerBytes);
+            info.recurrent.perSlot = CacheBytes(vWidth * config.keyDim, layerBytes);
+            const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
+            const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
+            if (stateBytes >= afterKV)
+                throw std::runtime_error("Qwen3.5 startup state budget exceeded: slots=" +
+                    std::to_string(info.capacity.slots) + " state_bytes=" + std::to_string(stateBytes) +
+                    " available_after_kv=" + std::to_string(afterKV));
+
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
@@ -424,8 +436,7 @@ public:
             SetMaxTokens(kServicePositions);
             loaded = std::make_unique<Qwen3_5Model>();
             auto *q = loaded.get();
-            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device,
-                                              p.options.modelStorageLimit - minimum.totalBytes, info.weightBytes);
+            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, afterKV - stateBytes, info.weightBytes);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             q->BindProcessLayerPlan(info.layerPlanId);

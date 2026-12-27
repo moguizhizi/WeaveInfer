@@ -119,6 +119,18 @@ void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
     } else if (mode == "slice_range") {
         first.slices.at(0).rowEnd = UINT64_MAX;
         expected = "invalid slice";
+    } else if (mode == "vocabulary_rank") {
+        layout.rank = 1;
+        expected = "invalid Qwen3.5 vocabulary layout";
+    } else if (mode == "vocabulary_storage") {
+        ++layout.vocabulary.rows;
+        expected = "invalid Qwen3.5 vocabulary layout";
+    } else if (mode == "vocabulary_columns") {
+        --first.slices.at(0).columnEnd;
+        expected = "invalid slice for vocabulary";
+    } else if (mode == "vocabulary_head") {
+        ++layout.targets.at(1).parts.at(0).slices.at(0).rowBegin;
+        expected = "invalid slice for vocabulary: lm_head.weight";
     } else if (mode == "partial_kernel") {
         const auto name = layout.prefix + "layers.0.linear_attn.conv1d.weight";
         auto &source = layout.sources.at(name);
@@ -138,7 +150,7 @@ void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
         });
     } catch (const std::exception &error) {
         if (std::string(error.what()).find(expected) == std::string::npos ||
-            (mode == "source_limit" && writes.load() != 0)) throw;
+            ((mode == "source_limit" || mode.rfind("vocabulary_", 0) == 0) && writes.load() != 0)) throw;
         std::cerr << error.what() << '\n';
         std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"observed_error\":\""
                   << expected << "\"}\n";
@@ -172,7 +184,7 @@ int Run(int argc, char **argv) {
     p.parallel.rank = std::stoul(argv[4]);
     p.parallel.device = std::stoi(argv[6]);
     qwen35::DenseLayout layout;
-    qwen35::ReadPlan(p, layout);
+    const auto info = qwen35::ReadPlan(p, layout);
     if (argc == 8) {
 #ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
         throw std::invalid_argument("fault injection requires the host checker");
@@ -181,6 +193,22 @@ int Run(int argc, char **argv) {
         return 0;
 #endif
     }
+
+    const auto &v = layout.vocabulary;
+    if (info.vocabSize != v.total || info.vocabBegin != v.begin || info.vocabCount != v.count)
+        throw std::runtime_error("inconsistent vocabulary report");
+    std::ofstream mapping(fs::path(argv[2]) / "vocabulary.json");
+    mapping << "{\"total\":" << v.total << ",\"begin\":" << v.begin << ",\"count\":" << v.count
+            << ",\"rows\":" << v.rows << ",\"ids\":[";
+    for (uint32_t row = 0; row < v.count; ++row) {
+        const auto token = v.GlobalId(row);
+        if (v.LocalRow(token) != row) throw std::runtime_error("invalid vocabulary round trip");
+        mapping << (row ? "," : "") << token;
+    }
+    mapping << "]}\n";
+    mapping.close();
+    if (!mapping) throw std::runtime_error("cannot save vocabulary mapping");
+
     Check(layout, argv[2], p.parallel.device, std::stoul(argv[5]));
     return 0;
 }

@@ -244,10 +244,11 @@ def native(args, directory, row):
             env.pop(key, None)
         env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory), WEAVEINFER_SKIP_WARMUP="0",
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
-        if row["case"] == "tp1_reentry":
+        if row["case"] in ("tp1_reentry", "random_reentry"):
             env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(directory)
-            cmd.append("--preempt-reentry")
-            marker = "QWEN35_REENTRY_PASS"
+            random = row["case"] == "random_reentry"
+            cmd.append("--random-reentry" if random else "--preempt-reentry")
+            marker = "QWEN35_RANDOM_REENTRY_PASS" if random else "QWEN35_REENTRY_PASS"
         cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(directory / "results.txt")])
     elif row["case"] in PREEMPT:
         cmd.extend(["--preempt", row["case"]])
@@ -263,6 +264,9 @@ def native(args, directory, row):
         row["exit_code"] = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=env, timeout=900).returncode
     if row["exit_code"] or marker not in (directory / "stdout.log").read_text().splitlines():
         raise RuntimeError("native check failed, inspect case stdout.log and stderr.log")
+    if row["case"] == "random_reentry":
+        # 正温度的参考值、步号和实际设备槽由采样专项核对。
+        return
     if row["case"] == "tp1_reentry":
         row["compared_steps"] = audit_reentry(directory, text["vocab_size"], sampling_row=row)
     elif args.model:

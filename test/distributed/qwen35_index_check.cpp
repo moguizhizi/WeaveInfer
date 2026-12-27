@@ -1283,23 +1283,25 @@ void ExpectQueryError(ProcessGroup &group, RequestKey key, ExecutorCode expected
 /**
  * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
  * @param group 已加载双槽模型的正式进程组。
- * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
+ * @param out 按提交顺序保留代次、位置、生成步、采样结果和相同分数行的参考 ID。
  * @param memory 仅显存验收时写入各边界的独立快照。
+ * @param random 正温度专项使用独立于 Worker 的连续随机流，抢占后不重建参考流。
  */
-void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory = nullptr) {
+void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory, bool random) {
     RequestLifecycle a({1}, 1, 129), b({2}, 1, 130);
+    const SamplingParameters firstParams{random ? 1.5 : 0.0, 3, std::nextafter(0.5, 1.0), UINT32_MAX};
+    const SamplingParameters peerParams{random ? 0.75 : 0.0, 17, 0.875, 0};
+    RequestSamplingStream firstStream(firstParams.seed), peerStream(peerParams.seed);
+    auto parameters = [&](const RequestLifecycle &request) {
+        if (memory) return SamplingParameters{};
+        return &request == &a ? firstParams : peerParams;
+    };
+
     auto open = [&](RequestLifecycle &request, const std::vector<uint32_t> &history) {
         request.Admit();
         std::vector<uint32_t> prompt(request.PrefillEnd() - history.size());
         std::iota(prompt.begin(), prompt.end(), 1000u * request.Key().uuid.front());
-        SamplingParameters sampling;
-        if (!memory) {
-            // 抢占重入沿用首次准入的固定参数。显存专项单独使用原来的默认帧。
-            sampling = request.Key().uuid.front() == 1
-                ? SamplingParameters{0, 3, std::nextafter(0.5, 1.0), UINT32_MAX}
-                : SamplingParameters{0, 17, 0.875, 0};
-        }
-        const auto init = PlanGenerationBegin(request, prompt, history, 132, sampling);
+        const auto init = PlanGenerationBegin(request, prompt, history, 132, parameters(request));
         request.AllocationSubmitted(init.key, 0);
         const auto reply = group.ExecuteModel(init);
         Check(!reply.computed && reply.usage.slots == 1 && !reply.usage.pages, "dirty reentry context");
@@ -1311,15 +1313,17 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
         request.Submitted(plan);
         const auto reply = group.ExecuteModel(plan);
         Check(request.ForwardCompleted(plan, reply.computed), "duplicate forward");
-        int greedy = -1;
+        int reference = -1;
         if (plan.step) {
             Check(!reply.logits.empty(), "missing sampled logits");
-            greedy = int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
+            auto &stream = &request == &a ? firstStream : peerStream;
+            reference = random ? int(SampleCpuRow(reply.logits, parameters(request), stream.Draw(plan.step)))
+                               : int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
             Check(request.Sampled(plan.key, plan.step), "duplicate sample");
         }
         out << int(plan.key.uuid.front()) << ' ' << plan.key.generation << ' ' << reply.computed
-            << ' ' << plan.step << ' ' << reply.token << ' ' << greedy << std::endl;
-        Check(plan.step ? reply.token == uint32_t(greedy) : !reply.token, "incorrect worker sample");
+            << ' ' << plan.step << ' ' << reply.token << ' ' << reference << std::endl;
+        Check(plan.step ? reply.token == uint32_t(reference) : !reply.token, "incorrect worker sample");
         return reply.token;
     };
     auto usage = [&](uint64_t slots, uint64_t pages) {
@@ -1399,13 +1403,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
-    if (exitMode == "preempt" || exitMode == "memory") {
+    if (exitMode == "preempt" || exitMode == "memory" || exitMode == "random_reentry") {
         std::ofstream memory;
         if (exitMode == "memory") {
             memory.exceptions(std::ios::badbit | std::ios::failbit);
             memory.open(std::string(path) + ".memory");
         }
-        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr);
+        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr, exitMode == "random_reentry");
         if (memory.is_open()) memory.close();
         group.ExecuteModel({ExecutorOp::UnloadModel});
         group.Stop();
@@ -1684,6 +1688,11 @@ int main(int argc, char **argv) {
         if (argc == 3 && std::string(argv[1]) == "--preempt") {
             PreemptProtocol(argv[2]);
             std::cout << "QWEN35_PREEMPT_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--random-reentry") {
+            Exercise(argv[2], argv[3], argv[4], false, "random_reentry");
+            std::cout << "QWEN35_RANDOM_REENTRY_PASS\n";
             return 0;
         }
         if (argc == 5 && std::string(argv[1]) == "--preempt-reentry") {

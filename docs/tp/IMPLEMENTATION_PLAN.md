@@ -1293,3 +1293,21 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [加载检查器](../../test/distributed/qwen35_weight_check.cpp)，C++ 与 [Python 参考](../../test/distributed/run_qwen35_weights.py) | 沿用第 4.5 节 Bash 后台入口。Python 独立列举预期 ID 和形状。原生检查器保存逐行映射，主机模式另注入错误 Rank、错误物理行数、隐藏维度缺列及独立输出头错行，要求写入次数为零 |
 
 [夹具](../../project/TODO.md#tp-04ag1)、[主机原生检查](../../project/TODO.md#tp-04ag2)与[设备加载](../../project/TODO.md#tp-04ag)分别验收。仅验证分片不能开启多卡生成。查表合并见 [TP-01](../../project/TODO.md#tp-01)，输出填充排除见 [TP-04Ob1](../../project/TODO.md#tp-04ob1)。
+
+<a id="tp-embedding-lookup"></a>
+
+### 7.2 GPU 本地查表和输入向量合并
+
+稠密 Qwen3.5 的预热和正式 Eager 前向使用同一个查表操作。目前正式入口仍限 TP1。TP2、TP4 的查表和 NCCL 合并先按张量验收，多卡模型生成还依赖后续各层投影、缓存和采样的接入。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [进程入口](../../tools/src/tp_worker.cpp)和[公共执行服务](../../src/distributed/executor_worker.cpp)，C++ | 通信组初始化后，在首个公共指令到达时创建执行服务。设备、Rank、TP 规模取自本 Worker。执行器借用通信组，模型卸载不负责销毁通信组 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)和[前向](../../src/models/qwen3_5.cpp)，C++ | 在进程层计划上绑定操作。检查设备、精度、形状与连续步长，分配本次前向独占的 FP16 输出。Prefill 按输入 ID 查表，Decode 直接借用设备采样槽。线程路径继续使用原查表操作 |
+| [查表](../../src/distributed/vocabulary_embedding.cu)，CUDA C++ | 一个线程块读取一个位置。按八个 FP16 一组搬运对齐行，其他行逐元素复制。仅本卡有效 ID 读取权重，其他位置写零。非法 ID 在设备端置位，Worker 在已有的预热或前向同步后核对，出错时停止使用该实例 |
+| [合并](../../src/distributed/vocabulary_embedding.h)，C++ 与 NCCL | 单卡直接使用输出。多卡在同一线程默认流上原地执行 FP16 SUM，第一层读到完整隐藏向量。卡间只交换查表结果，查表内核不启动通信 |
+
+**检查方式。** [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)提供 `--embedding-only`。每组 1、2 或 4 张卡均取所给设备序列的前若干张。检查不涉及模型下载或编译。
+
+- `--fixtures-only` 使用 [Python](../../test/distributed/run_vocabulary_embedding.py) 按指定行数切分文件、模拟本地查表和合并，另用全局词表独立计算参考值。[TP-01a](../../project/TODO.md#tp-01a) 覆盖 18 个普通和边界输入、7 个检查器故障用例。人为修改一项数值时应报告 WARNING。
+- `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 使用 [C++ 设备检查器](../../test/distributed/vocabulary_check.cpp) 和 CUDA Runtime 驱动同一查表与 SUM。先保存每卡贡献，再重新查表并在无中间主机同步时执行规约。Python 分别核对两份输出、非法 ID 拒绝和填充隔离。单卡运行 8 例，两卡累计 13 例，四卡累计 18 例。每个用例进程只负责这一组卡的算子验证。见 [TP-01b](../../project/TODO.md#tp-01b)、[TP-01c](../../project/TODO.md#tp-01c)、[TP-01d](../../project/TODO.md#tp-01d)。

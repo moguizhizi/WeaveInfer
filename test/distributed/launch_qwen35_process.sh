@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --model-group-only ]]; then
+    shift
+    name=qwen35_group
+    runner=run_qwen35_group.py
 elif [[ ${1:-} == --warmup-slots-only ]]; then
     shift
     name=warmup_slots

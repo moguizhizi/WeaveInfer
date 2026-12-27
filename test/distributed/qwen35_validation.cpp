@@ -40,7 +40,7 @@ void WorkerFailure(const ExecutorCommand &cmd, const std::string &worker, int de
     Rejected([&] { group.ExecuteModel(cmd); }, reason);
     if (group.State() != ProcessGroupState::Failed || !group.Workers().empty())
         throw std::runtime_error("failed group still active");
-    Rejected([&] { group.ExecuteModel(cmd); }, {"requires a ready TP1"});
+    Rejected([&] { group.ExecuteModel(cmd); }, {"requires a ready GPU group"});
     group.Stop();
 }
 

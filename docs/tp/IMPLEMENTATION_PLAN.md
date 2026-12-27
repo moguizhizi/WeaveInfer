@@ -754,3 +754,16 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 - [C++ 显存管理器](../../src/distributed/worker_budget.h)核对引擎上限、CUDA Runtime 实际空闲量以及采样存储需求。发布前从托管额度中扣除两池缺口。当前执行器在首次前向时分配每个请求的状态，启动时的预算预留不会锁定物理显存。其他进程后续占用显存仍可能使实际分配失败。常驻池复用和卸载见 [TP-04AD2](../../project/TODO.md#tp-04ad2)。
 
 [Python 容量检查](../../test/distributed/run_qwen35_capacity.py)与[显存检查](../../test/distributed/run_qwen35_memory.py)分别核对单槽及双槽日志。双槽路径还将两类状态的逐次读数与模型配置对照。[C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)直接调用生产核算逻辑，包含非零临时空间的算术边界。MTP 实际验证与回滚需在对应执行路径接入后另验。
+
+<a id="worker-kv-budget"></a>
+
+### 5.14 预热后确定本卡共享 KV 页数
+
+[TP-04AE5c](../../project/TODO.md#tp-04ae5c)接入 Qwen3.5 稠密版 TP1、FP16、Eager。单请求仍最多写入 2048 个位置。共享池的每层 K、V 都可以超过 16 页。同一个请求占用一页时，各全注意力层的 K 池和 V 池各占一个相同页号。
+
+1. [Worker 的 C++ 显存管理器](../../src/distributed/worker_budget.h)通过 CUDA Runtime 读取本卡空闲量。把已核对的 KV 数据字节加回空闲量，以便计算整个新池的容量。加载前后空闲量之差和权重字节数取较大值，作为不含 KV 的常驻量。额外分配开销仍计入占用。
+2. 分别检查引擎预算减常驻量、加回 KV 后的设备空闲量。取较小值扣除采样存储，并受加载前的模型上限减权重约束。再扣除尚未建立的卷积与递归状态池。[公共 C++ 计算](../../src/distributed/startup_cache.h)将余额除以一个逻辑页跨全部 K、V 池的字节数，向下取整。若低于第 5.12 节的逐池下限，加载失败。
+3. [稠密 C++ 执行器](../../src/distributed/qwen35_executor.cpp)只在本 Worker 独占模型、设备已同步且所有页均无活动引用时重建。先解除旧地址依赖，确认设备访问结束，再清理旧池。新池沿用[该模型实例的层号偏移](../../src/models/qwen3_5.cpp)，与正式前向查找相同的池。按实际读数复核时只允许调小目标页数。预算足够且容量稳定后才发布模型。
+4. [C++ 加载回执](../../src/distributed/executor_protocol.h)在权重明细后可附加 KVP1 和 64 位页数。原帧无该字段时容量未知。执行器按确认页数检查整批需求，单请求进度和占用仍受原长度限制。整卡查询及清理反馈按活动槽数校验汇总占用。
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--kv-budget-only` 使用[独立 Python 检查](../../test/distributed/run_qwen35_kv_budget.py)和[C++ 检查器](../../test/distributed/qwen35_index_check.cpp)。合成记录只验证判定逻辑。主机用例覆盖预算、设备读数和协议。设备用例需要每池至少 18 页，在同一正式进程组中交替执行两个 1024 Token 的请求，逐次核对占用 8、16、18、9、0 页，并从实际 FP32 分数核对各请求的两步贪心输出。此项不扩大公开入口的并发范围，候选组合的预热峰值验证另见 [TP-04AE4](../../project/TODO.md#tp-04ae4)。

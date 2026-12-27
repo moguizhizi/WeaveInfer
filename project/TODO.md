@@ -696,7 +696,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5b1](#tp-04ae5b1) | 模型状态启动记录判定 | Python 合成日志 | 9/9 通过 | 验收成功 | 只核对槽数、单槽需求、池间隔离、临时量及剩余额度的判定 |
 | [TP-04AE5b2](#tp-04ae5b2) | 各池状态容量与预留计算 | 已接 C++ 预算及 11 项主机用例 | 待编译及验证 | 未验收 | 核对临时量只计一次、已建池抵扣、各池独立缺口、溢出与双重预算 |
 | [TP-04AE5b3](#tp-04ae5b3) | 稠密 TP1 实际状态需求 | 已接单槽与双槽设备核对 | 待编译及 GPU 验证 | 未验收 | 从配置推导各层 FP16 存储，对照 Worker 槽数、预留量、活动请求实际占用及收尾 |
-| [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按剩余可用空间分配，待实现 | 待验证 | 未验收 | 核对整页对齐、预算及实际空闲量限制，超过最低保障的可用空间仍用于 KV，不额外乘以 80% |
+| [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 整页规划](../docs/tp/IMPLEMENTATION_PLAN.md#worker-kv-budget)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 按预算及实际空闲量取整，超过下限的整页仍用于 KV，不再乘 80% |
+| [TP-04AE5c1](#tp-04ae5c1) | 共享池扩容记录判定 | Python 合成日志与回执 | 17/17 通过 | 验收成功 | 仅验收整页取整、设备和页规格、校准顺序、回执与物理存储核对 |
+| [TP-04AE5c2](#tp-04ae5c2) | 预算余量及页数回执 | 已接 20 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对显存上下限、重复记账、整页边界、旧回执、损坏帧和多槽合计 |
+| [TP-04AE5c3](#tp-04ae5c3) | 双请求共用扩容后的 KV 池 | 已接稠密 TP1 正式进程组设备用例 | 待编译及 GPU 验证 | 未验收 | 核对从 16 页增加到 18 页、逐请求归还及两步贪心结果 |
 | [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)，多卡接入待补 | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
 | [TP-04AE6a](#tp-04ae6a) | 显存比例参数与应答判定 | Python 入口与进程模拟 | 10/10 通过 | 验收成功 | 仅验证默认、自定义、两种拼写、非法值和自定义比例缺失 |
 | [TP-04AE6b](#tp-04ae6b) | 显存比例加载协议 | 已接 C++ 可选扩展与 12 项主机用例 | 待编译及验证 | 未验收 | 校验帧兼容、组合字段、取值范围、损坏帧及按总量计算 |
@@ -3286,6 +3289,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae5c"></a>
 
 **TP-04AE5c｜剩余显存分配给 KV 页池**　2026-12-27 用户确认在[每卡预算](#tp-04ae6)和实际空闲量内将剩余可用空间按整页分配给 KV。按[第 8.9 节算例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan)，3 GiB 由该模型和部署长度推导。若可用空间为 3.6 GiB，核对满足各池布局的整页均可使用，不在 3 GiB 截止，也不再扣除 20%。另核对显存不足一整页时不向上取整。
+
+<a id="tp-04ae5c1"></a>
+
+**TP-04AE5c1｜共享池扩容记录判定**　2026-12-27 通过[后台入口](../test/distributed/launch_qwen35_process.sh)的 `--kv-budget-only --fixtures-only` 核对正常扩容、扣除实际开销后的缩减及错误记录。本地报告 `20261227T125453Z_qwen35_kv_budget_64c11c71`，退出码 0，仅使用合成数据。
+
+<a id="tp-04ae5c2"></a>
+
+**TP-04AE5c2｜预算余量及页数回执**　[C++ 检查器](../test/distributed/qwen35_index_check.cpp)用可控设备读数调用公共显存管理器及页数计算。预热后核对权重下限、空闲量、状态预留及分配开销，分别检查单请求和整卡占用上限。加载回执兼容原帧，拒绝损坏的容量字段。
+
+<a id="tp-04ae5c3"></a>
+
+**TP-04AE5c3｜双请求共用扩容后的 KV 池**　[Python 设备检查](../test/distributed/run_qwen35_kv_budget.py)对照模型配置、启动显存、整页记录与加载回执。两个请求各经过两次分块 Prefill 和一步 Decode，核对实际占用、采样结果以及独立归还。设备须能提供至少 18 页，单请求仍限制在原有长度内。
 
 <a id="tp-04ae6"></a>
 

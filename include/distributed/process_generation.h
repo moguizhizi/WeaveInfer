@@ -29,6 +29,15 @@ struct GenerationCleanupFailure {
     std::string error;       ///< 收尾阶段的异常说明，不能替换取消或推理失败信息。
 };
 
+/**
+ * 在已确认的输入边界规划下一段普通生成，重算历史时不重复采样。
+ * @param request 正在运行的请求记录，历史输入由本代初始化提供。
+ * @param chunkSize 本轮可用于该请求的最大预填充位置数，必须为正。
+ * @param trace 是否在产生新输出时请求完整分数。
+ * @return 单段执行计划，不修改请求状态。未准入或仍有待确认计划时抛异常。
+ */
+ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
+
 /** 取消探针命中时终止后续计算，由调用者区分普通取消与故障。 */
 class GenerationCancelled : public std::runtime_error {
 public:

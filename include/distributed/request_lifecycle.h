@@ -29,7 +29,7 @@ public:
      * @param inputTokens 原始提示词的 Token 数，必须能用协议位置字段表示。
      */
     RequestLifecycle(RequestId id, size_t ranks, size_t inputTokens)
-        : promptLength(inputTokens), key{id, 1}, resources(ranks) {
+        : promptLength(inputTokens), prefillEnd(inputTokens), key{id, 1}, resources(ranks) {
         if (!ranks || id == RequestId{}) throw std::invalid_argument("missing participant or UUID");
         if (!inputTokens || inputTokens > std::numeric_limits<uint32_t>::max())
             throw std::invalid_argument("invalid prompt length");
@@ -40,8 +40,12 @@ public:
     FinishReason Reason() const { return reason; }
     std::optional<Phase> CurrentPhase() const { return phase; }
     Resource ResourceAt(size_t rank) const { return resources.at(rank).status; }
-    /** 返回当前代次的只读进度副本，不查询设备。 */
+    /** 返回输入与输出进度副本。重新分配时输入进度从头恢复，输出步号保留。 */
     Progress Counts() const { return progress; }
+    /** 本次准入需要作为输入的历史长度。重算时包含抢占前所有已接受输出。 */
+    uint32_t PrefillEnd() const { return static_cast<uint32_t>(prefillEnd); }
+    /** 已提交范围尚未确认完毕时，即使前向已完成，也不能把等待采样当作安全暂停点。 */
+    bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
 
     /** 请求校验通过后登记排队。 */
     void Enqueue() {
@@ -49,10 +53,66 @@ public:
         state = State::Waiting;
     }
 
-    /** 取得执行资格，实际计算仍需本卡上下文就绪。 */
+    /**
+     * 准入时只使用已收到的资源证据。整代归还后重建输入进度，保留原 UUID 和已接受输出数。
+     * 各卡沿用同一请求键，部分归还不能把仍在使用的旧资源改标为新代次。
+     */
     void Admit() {
         Require(State::Waiting);
+        bool retained = false;
+        bool released = false;
+        for (const auto &entry : resources) {
+            if (entry.status == Resource::InUse && entry.resumeReady) retained = true;
+            else if (entry.status == Resource::Released) released = true;
+            else if (entry.status != Resource::Unallocated || entry.pending)
+                throw std::logic_error("request resources not ready for admission");
+        }
+
+        if (released) {
+            if (retained) throw std::logic_error("partial generation release");
+            if (key.generation == std::numeric_limits<uint64_t>::max())
+                throw std::overflow_error("request generation exhausted");
+
+            ++key.generation;
+            prefillEnd = promptLength + progress.generated;
+            progress.planned = progress.computed = 0;
+            std::fill(resources.begin(), resources.end(), WorkerResource{});
+        }
         state = State::Running;
+    }
+
+    /**
+     * 只在调度器已经保留请求历史、且当前计划和采样均已确认的安全边界执行正式抢占。
+     * @param command 当前请求身份。仅跳过本轮时不调用，抢占本身不发出结束指令或归还资源。
+     */
+    void Preempt(const RequestKey &command) {
+        Require(State::Running);
+        CheckKey(command);
+        if (HasPendingStep() || progress.planned != progress.computed ||
+            promptLength + progress.generated > std::numeric_limits<uint32_t>::max())
+            throw std::logic_error("request not at a recoverable boundary");
+        if (std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.pending || entry.status != Resource::InUse;
+            })) throw std::logic_error("request allocation incomplete");
+
+        for (auto &entry : resources) entry.resumeReady = false;
+        phase.reset();
+        state = State::Waiting;
+    }
+
+    /**
+     * 登记本卡原资源可继续使用的确认，仅供保留本次分配时使用。
+     * @param ack 已按指令序号关联的本次暂停确认，含请求 UUID 和资源代次。
+     * @param rank 已核实缓存、下一步输入与位置均有效的 Worker。
+     * @param computed 本卡可继续使用的输入前缀长度。
+     * @param generated 本卡已接受的最后一个输出步号，未产生输出时为零。
+     */
+    void ConfirmRetained(const RequestKey &ack, size_t rank, uint32_t computed, uint64_t generated) {
+        Require(State::Waiting);
+        auto &entry = Match(ack, rank);
+        if (entry.status != Resource::InUse || computed != progress.computed || generated != progress.generated)
+            throw std::logic_error("retained request state mismatch");
+        entry.resumeReady = true;
     }
 
     /**
@@ -82,10 +142,11 @@ public:
     }
 
     /** 只有本卡资源和上一步输入已就绪，才能进入实际执行阶段。提前准备计划不调用本方法。 */
-    void Execute(size_t rank, Phase next) {
+    void Execute(const RequestKey &command, size_t rank, Phase next) {
         Require(State::Running);
-        const bool prefill = next == Phase::Prefill && !progress.generated;
-        const bool decode = next == Phase::Decode && progress.generated &&
+        CheckKey(command);
+        const bool prefill = next == Phase::Prefill && (progress.computed < prefillEnd || !progress.generated);
+        const bool decode = next == Phase::Decode && progress.generated && progress.computed >= prefillEnd &&
                             progress.computed == promptLength + progress.generated - 1;
         if (ResourceAt(rank) != Resource::InUse || (!prefill && !decode))
             throw std::logic_error("execution not ready");
@@ -100,7 +161,7 @@ public:
     void Restored(const RequestKey &ack, uint32_t prefix) {
         Require(State::Running);
         CheckKey(ack);
-        if (progress.planned || !prefix || prefix >= promptLength)
+        if (progress.planned || !prefix || prefix >= prefillEnd)
             throw std::logic_error("invalid initial prefix");
         progress.planned = progress.computed = prefix;
     }
@@ -119,14 +180,14 @@ public:
             throw std::logic_error("invalid generation range");
 
         const uint32_t end = cmd.start + cmd.count;
-        const bool prefill = cmd.start < promptLength;
-        // 中间分块不采样。最后一段预测首个输出，此后每个输入位置只产生一个新输出。
-        const auto step = end < promptLength ? 0 : end - promptLength + 1;
+        const bool prefill = cmd.start < prefillEnd;
+        // 历史重算不重新采样，末段只预测尚未生成的下一步。
+        const auto step = end < prefillEnd ? 0 : end - promptLength + 1;
         if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-            (prefill ? end > promptLength : cmd.count != 1))
+            (prefill ? end > prefillEnd : cmd.count != 1))
             throw std::logic_error("invalid generation step");
         if (opening) {
-            if (phase || cmd.start || end != promptLength || cmd.prompt.size() != promptLength)
+            if (phase || cmd.start || key.generation != 1 || end != promptLength || cmd.prompt.size() != promptLength)
                 throw std::logic_error("invalid opening prefill");
         } else if (!current && phase != cmd.phase) {
             throw std::logic_error("inactive generation phase");
@@ -207,7 +268,7 @@ public:
 
     /** 本卡确认已停止新提交且仍有在途访问。核实未知状态时也要求相同证据。 */
     void Draining(const RequestKey &ack, size_t rank) {
-        Require(State::Finishing);
+        RequireReclaiming();
         auto &entry = Match(ack, rank).status;
         if (entry == Resource::Draining) return;
         if (entry != Resource::InUse && entry != Resource::Unknown)
@@ -217,7 +278,7 @@ public:
 
     /** 本卡已确认停止访问。无在途访问时可直接从使用中转入，尚不能恢复预算。 */
     void Quiescent(const RequestKey &ack, size_t rank) {
-        Require(State::Finishing);
+        RequireReclaiming();
         auto &entry = Match(ack, rank).status;
         if (entry == Resource::Quiescent) return;
         if (entry != Resource::InUse && entry != Resource::Draining && entry != Resource::Unknown)
@@ -256,6 +317,7 @@ private:
     struct WorkerResource {
         Resource status{Resource::Unallocated}; ///< 已确认的状态，故障后需核实才能离开 Unknown。
         bool pending{}; ///< 发出初始化前置位，收到分配结果或隔离时清除。期间禁止结束请求。
+        bool resumeReady{}; ///< 每次抢占清空，核对原资源仍可使用及进度匹配后置位，仅重新准入时读取。
     };
 
     /** 优先级与协议枚举值独立，只有同一次裁决的事件才比较大小。 */
@@ -280,6 +342,7 @@ private:
         Phase phase;    ///< 提交时的阶段，提前提交 Decode 不改变当前执行阶段。
     };
     const size_t promptLength;           ///< 原始提示词长度，不随前缀命中、切块或后续生成改变。
+    size_t prefillEnd;                   ///< 整代重新分配时更新为历史右端，不随重算分块推进。
     Progress progress;                   ///< 独立于本卡资源状态，按请求计一次。
     std::optional<Range> current;         ///< 等待汇总前向结果或有效采样的当前段。
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。
@@ -291,6 +354,12 @@ private:
 
     void Require(State expected) const {
         if (state != expected) throw std::logic_error("invalid lifecycle transition");
+    }
+
+    /** 允许已抢占的请求在排队期间归还本代资源，不把归还当作请求结束。 */
+    void RequireReclaiming() const {
+        if (state != State::Waiting && state != State::Finishing)
+            throw std::logic_error("request still executing or already finished");
     }
 
     /** 当前段所需结果已收齐，移交下一段，保持已提交位置不变。 */
@@ -323,7 +392,7 @@ private:
     bool ConfirmRelease(const RequestKey &ack, size_t rank, Resource expected) {
         auto &entry = Match(ack, rank).status;
         if (entry == Resource::Released) return false;
-        Require(State::Finishing);
+        RequireReclaiming();
         if (entry != expected) throw std::logic_error("unconfirmed device completion");
         entry = Resource::Released;
         CompleteIfReleased();

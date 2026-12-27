@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <random>
 #include <sys/random.h>
 
@@ -127,17 +128,28 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     Run(load);
 }
 
-ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
-    ExecutorCommand compute{ExecutorOp::ExecuteBatch, last->Key()};
-    const auto counts = last->Counts();
+ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace) {
+    if (!chunkSize || request.Status() != RequestLifecycle::State::Running || request.HasPendingStep())
+        throw std::logic_error("no confirmed generation boundary");
+    const auto counts = request.Counts();
+    const auto end = request.PrefillEnd();
+    if (counts.computed == std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("generation position exhausted");
+
+    ExecutorCommand compute{ExecutorOp::ExecuteBatch, request.Key()};
     compute.start = counts.computed;
-    const bool prefill = compute.start < prompt.size();
+    const bool prefill = compute.start < end;
     compute.phase = prefill ? Phase::Prefill : Phase::Decode;
-    compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
-    if (compute.start + compute.count >= prompt.size()) {
+    compute.count = prefill ? std::min(chunkSize, end - compute.start) : 1;
+    if (compute.start + compute.count >= end) {
         compute.step = counts.generated + 1;
         compute.trace = trace;
     }
+    return compute;
+}
+
+ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
+    auto compute = PlanGenerationStep(*last, chunkSize, trace);
     if (backend.fusedPrefill && !compute.start) {
         compute.prompt = prompt;
         compute.capacity = capacity;
@@ -282,7 +294,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
                 check();
             }
 
-            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(rank, compute.phase);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(compute.key, rank, compute.phase);
             if (!opening) Run(compute, input);
             check();
             if (!compute.step) continue;

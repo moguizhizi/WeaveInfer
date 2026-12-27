@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <map>
 #include <stdexcept>
+#include <string>
 
 namespace weaveinfer::distributed {
 
@@ -38,7 +39,9 @@ public:
         size_t free = 0, total = 0;
         Check(cudaMemGetInfo(&free, &total));
         const size_t reserve = total / 10 + (total % 10 != 0);
-        if (free <= reserve) throw std::runtime_error("no memory left above worker reserve");
+        if (free <= reserve)
+            throw std::runtime_error("no memory left above worker reserve: required_bytes=" +
+                                     std::to_string(reserve + 1) + " free_bytes=" + std::to_string(free));
         SetBudget(used + (free - reserve));
     }
 
@@ -53,7 +56,8 @@ public:
     uint64_t Allocate(size_t bytes) {
         CheckDevice();
         if (!bytes || bytes > RemainingBytes() || serial == UINT64_MAX)
-            throw std::runtime_error("worker allocation exceeds budget");
+            throw std::runtime_error("worker allocation exceeds budget: required_bytes=" +
+                                     std::to_string(bytes) + " available_bytes=" + std::to_string(RemainingBytes()));
         const auto id = ++serial;
         auto &block = allocations[id];
         auto status = cudaMalloc(&block.address, bytes);

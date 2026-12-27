@@ -174,16 +174,21 @@ def expert_cache_file(args, model, layout):
     return str(Path(cache).expanduser().resolve() / 'paged_experts' / (key + '.bin'))
 
 
+def weight_reader_count(args):
+    """进程 Worker 权重读取并发度，复用线程参数，不修改全局环境。"""
+    threads = getattr(args, 'threads', -1)
+    if type(threads) is not int or threads == 0 or threads < -1:
+        raise ValueError('--threads must be -1 or a positive integer')
+    return 2 if threads == -1 else min(threads, 32)
+
+
 def worker_environment(args, environment=None):
     """只在新建 worker 的私有环境中传递配置，避免不同模型及 P/D 服务相互污染。"""
     env = dict(os.environ if environment is None else environment)
     env.pop('WEAVEINFER_WORKER_WEIGHT_OFFLOAD', None)
     cfg = configuration(args)
     if cfg:
-        threads = getattr(args, 'threads', -1)
-        if type(threads) is not int or threads == 0 or threads < -1:
-            raise ValueError('--threads must be -1 or a positive integer')
-        cfg['readers'] = 2 if threads == -1 else min(threads, 32)
+        cfg['readers'] = weight_reader_count(args)
     if cfg.get('disk'):
         model = getattr(args, 'path', '') or getattr(args, 'model', '')
         cfg['file'] = expert_cache_file(args, model, 'process-fp16-v1')

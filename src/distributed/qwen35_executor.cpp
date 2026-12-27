@@ -1,7 +1,7 @@
 #include "qwen35_executor.h"
 #include "model.h"
 #include "qwen3_5.h"
-#include "qwen35_checkpoint.h"
+#include "qwen35_weights.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,16 +18,31 @@ using qwen35::DenseLayout;
 /** 对照模型计划检查加载器实际保留的张量，防止缺失输出投影导致层类型误判。 */
 void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseLayout &layout) {
     const auto &weights = model.weight.weight;
-    const auto &root = layout.prefix;
+    const auto &root = Qwen3_5Model::language_prefix;
     const auto &c = layout.config;
-    const auto &embedding = weights.at(root + "embed_tokens.weight").dims;
+    for (const auto &target : layout.targets) {
+        const auto it = weights.find(target.name);
+        if (it == weights.end()) throw std::runtime_error("missing loaded weight: " + target.name);
+        const auto &weight = it->second;
+        const auto dtype = target.fp32 ? DataType::FLOAT32 : DataType::FLOAT16;
+        if (weight.dims != std::vector<int>(target.shape.begin(), target.shape.end()) ||
+            weight.dataType != dtype || weight.isFake ||
+            weight.dataDevice != (target.hostNorm ? DataDevice::CPU : DataDevice::CUDA) ||
+            (target.hostNorm ? !weight.cpuData : (!weight.cudaData || weight.cudaDataBorrowed)))
+            throw std::runtime_error("invalid loaded shape, precision or storage: " + target.name);
+    }
+    const auto &input = weights.at(root + "embed_tokens.weight");
+    const auto &head = weights.at("lm_head.weight");
+    const bool tied = layout.output != "lm_head.weight";
+    if (head.dataType != input.dataType || head.isFake != tied || (head.cudaData == input.cudaData) != tied)
+        throw std::runtime_error("invalid Qwen3.5 weight binding: lm_head.weight");
+    const auto &embedding = input.dims;
     if (model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
         model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
     if (embedding.size() != 2 || embedding[0] != int(plan.vocabSize) || embedding[1] != int(c.hidden) ||
-        !weights.count(layout.output) ||
-        (weights.count("lm_head.weight") && weights.at("lm_head.weight").dims != embedding))
+        weights.at("lm_head.weight").dims != embedding)
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";
@@ -120,11 +135,10 @@ public:
             p.options.pageSize != 128 || p.limits.pages != 16 || p.limits.slots != 1 ||
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires TP1 FP16 eager and 2048 positions"};
+        std::unique_ptr<Qwen3_5Model> loaded;
         try {
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
-            if (next.prefix != Qwen3_5Model::language_prefix)
-                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported text prefix for TP1 HF loader"};
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
@@ -139,9 +153,10 @@ public:
             SetCudaEmbedding(true);
             SetPageLen(128);
             SetMaxTokens(2048);
-            auto loaded = CreateLLMModelFromHF(p.modelDir, DataType::FLOAT16, -1, true);
-            auto *q = dynamic_cast<Qwen3_5Model*>(loaded.get());
-            if (!q || !q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
+            loaded = std::make_unique<Qwen3_5Model>();
+            auto *q = loaded.get();
+            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device);
+            if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);
@@ -150,14 +165,25 @@ public:
             q->AutoWarmup();
             if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < 2048)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
-            plan = std::move(info);
+            plan = info;
             layout = std::move(next);
             owner = std::move(loaded);
             model = q;
-            return plan;
+            info.weights = std::move(receipt);
+            return info;
         } catch (const std::exception &e) {
             isolated = true;
-            return ExecutorError{Code::LOAD_FAILED, Scope::Worker, e.what()};
+            std::string reason = "LOAD_FAILED gpu=" + std::to_string(p.parallel.device) +
+                                 " rank=" + std::to_string(p.parallel.rank) + " " + e.what();
+            // 读取线程已全部退出。若无法确认设备静止，禁止析构复用，交给故障 Worker 退出时销毁。
+            if (loaded) {
+                const auto status = cudaDeviceSynchronize();
+                if (status != cudaSuccess) {
+                    loaded.release();
+                    reason += std::string("; device access unconfirmed: ") + cudaGetErrorString(status);
+                }
+            }
+            return ExecutorError{Code::LOAD_FAILED, Scope::Worker, std::move(reason)};
         }
     }
 

@@ -69,7 +69,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     from .util import make_normal_parser, add_server_args
     from .parallel_config import prepare_parallel_entry, is_attention_ep
 
-    from .weight_offload import OPTIONS, configuration
+    from .weight_offload import OPTIONS, configuration, weight_reader_count
     offload = configuration(args)
     if offload and getattr(args, "cuda_graph", False):
         raise ValueError("CPU weight offload requires Eager execution")
@@ -84,10 +84,11 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
-    if getattr(args, 'chunked_prefill_size', -1) != -1:
+    if getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
         if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
-            allowed.add('chunked_prefill_size')
+            weight_reader_count(args)
+            allowed.update({'chunked_prefill_size', 'threads'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:
@@ -228,9 +229,11 @@ class ProcessTPModel:
             self._stream_lock = nullcontext()
         else:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
-        from .weight_offload import worker_environment
+        from .weight_offload import worker_environment, weight_reader_count
         cache_config = _cache_config if _defer_startup else hicache.startup_config(args, len(self.devices.split(",")))
         environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
+        if self.backend == QWEN35_BACKEND:
+            environment['WEAVEINFER_WORKER_WEIGHT_READERS'] = str(weight_reader_count(args))
         self.session = session_class(binary, worker, self.model_path, self.devices,
                                           self.output / 'session', timeout=getattr(args, 'tp_timeout', 180),
                                           cuda_graph=getattr(args, 'cuda_graph', False),

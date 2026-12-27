@@ -1,0 +1,159 @@
+// 只加载本卡小型权重夹具，逐张量保存实际结果。主机和设备两种检查均不执行模型生成。
+#include "distributed/qwen35_checkpoint.h"
+#include <atomic>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
+#include "distributed/qwen35_weights.h"
+#include "model.h"
+#include "qwen3_5.h"
+#include <cuda_runtime_api.h>
+#endif
+
+namespace {
+using namespace weaveinfer;
+using namespace weaveinfer::distributed;
+namespace fs = std::filesystem;
+
+/** 保留每个本卡目标的形状和字节，交给独立参考实现逐元素核对。 */
+void Save(const fs::path &out, const qwen35::DenseTarget &target, const std::vector<uint8_t> &bytes) {
+    std::ofstream data(out / (target.name + ".bin"), std::ios::binary);
+    data.write(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    data.close();
+    std::ofstream shape(out / (target.name + ".dims"));
+    for (auto dim : target.shape) shape << dim << ' ';
+    shape.close();
+    if (!data || !shape) throw std::runtime_error("cannot save " + target.name);
+}
+
+#ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
+/** 调用 Worker 的设备加载方法，回读预热前的实际精度与存储，核对绑定别名。 */
+void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, size_t readers) {
+    if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("cudaSetDevice failed");
+    SetDeviceMap({{"cuda:" + std::to_string(device), 1}});
+    SetCudaEmbedding(true);
+    setenv("WEAVEINFER_WORKER_WEIGHT_READERS", std::to_string(readers).c_str(), 1);
+    Qwen3_5Model model;
+    qwen35::LoadWeights(model, layout, device);
+    const auto &weights = model.weight.weight;
+    const auto &input = weights.at(Qwen3_5Model::language_prefix + "embed_tokens.weight");
+    const auto &head = weights.at("lm_head.weight");
+    const bool tied = layout.output != "lm_head.weight";
+    if (head.isFake != tied || (input.cudaData == head.cudaData) != tied || head.dims != input.dims)
+        throw std::runtime_error("incorrect LM head alias");
+
+    for (const auto &t : layout.targets) {
+        const auto &actual = weights.at(t.name);
+        if (actual.dims != std::vector<int>(t.shape.begin(), t.shape.end()) ||
+            actual.dataType != (t.fp32 ? DataType::FLOAT32 : DataType::FLOAT16) ||
+            actual.dataDevice != (t.hostNorm ? DataDevice::CPU : DataDevice::CUDA))
+            throw std::runtime_error("incorrect device layout: " + t.name);
+        std::vector<uint8_t> bytes(actual.GetBytes());
+        if (t.hostNorm) {
+            bytes.assign(actual.cpuData, actual.cpuData + actual.GetBytes());
+        } else if (cudaMemcpy(bytes.data(), actual.cudaData, bytes.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            throw std::runtime_error("device readback failed: " + t.name);
+        }
+        Save(out, t, bytes);
+    }
+    int runtime = 0;
+    if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) throw std::runtime_error("CUDA version unavailable");
+    std::cout << "{\"status\":\"PASS\",\"backend\":\"process/device-weights\",\"cuda_runtime\":" << runtime << "}\n";
+}
+#else
+/**
+ * 在有效的小型 TP2 本卡计划上注入单个故障，检查指定错误和写入边界。
+ * @param layout 当前用例独占的计划，不修改原始文件。
+ * @param mode 故障名称，未知名称直接失败。
+ */
+void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
+    std::string expected;
+    uint64_t limit = 1 << 20;
+    auto &first = layout.targets.at(0).parts.at(0);
+    if (mode == "source_limit") {
+        limit = 1;
+        expected = "allocation limit exceeded";
+    } else if (mode == "source_size") {
+        ++layout.sources.at(first.name).fileSize;
+        expected = "source file size changed";
+    } else if (mode == "slice_range") {
+        first.slices.at(0).rowEnd = UINT64_MAX;
+        expected = "invalid slice";
+    } else if (mode == "partial_kernel") {
+        const auto name = layout.prefix + "layers.0.linear_attn.conv1d.weight";
+        auto &source = layout.sources.at(name);
+        source.shape = {source.shape[0], 2, 2};
+        expected = "incomplete convolution kernel";
+    } else if (mode == "writer_failure") {
+        expected = "injected writer failure";
+    } else {
+        throw std::invalid_argument("unknown rejection case");
+    }
+
+    std::atomic<size_t> writes{0};
+    try {
+        qwen35::LoadDense(layout, 3, limit, [&](size_t, uint64_t, const auto &, const auto &) {
+            ++writes;
+            if (mode == "writer_failure") throw std::runtime_error("injected writer failure");
+        });
+    } catch (const std::exception &error) {
+        if (std::string(error.what()).find(expected) == std::string::npos ||
+            (mode == "source_limit" && writes.load() != 0)) throw;
+        std::cerr << error.what() << '\n';
+        std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"observed_error\":\""
+                  << expected << "\"}\n";
+        return;
+    }
+    throw std::runtime_error("unexpected loading success: " + mode);
+}
+
+/** 收集转换前的本卡分段数据，同时校验写入器收到的是转换后字节偏移。 */
+void Check(const qwen35::DenseLayout &layout, const fs::path &out, int, size_t readers) {
+    std::vector<std::vector<uint8_t>> data(layout.targets.size());
+    std::vector<uint64_t> offsets(data.size());
+    auto total = qwen35::LoadDense(layout, readers, 1 << 20,
+        [&](size_t i, uint64_t offset, const ShardTensorPlan &part, const LoadedShardTensor &source) {
+            if (offset != offsets[i]) throw std::runtime_error("incorrect output offset: " + part.name);
+            offsets[i] += source.data.size() / (part.dtype == "F32" ? 4 : 2) * (layout.targets[i].fp32 ? 4 : 2);
+            data[i].insert(data[i].end(), source.data.begin(), source.data.end());
+        });
+    for (size_t i = 0; i < data.size(); ++i) Save(out, layout.targets[i], data[i]);
+    std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"source_bytes\":" << total << "}\n";
+}
+#endif
+
+/** 在新建的测试进程中执行一次指定 Rank 的加载，错误保留原始诊断并以非零状态退出。 */
+int Run(int argc, char **argv) {
+    if (argc != 7 && argc != 8) throw std::invalid_argument("expected model output world rank readers device [fault]");
+    LoadParams p;
+    p.modelDir = argv[1];
+    p.modelType = "qwen3_5";
+    p.parallel.world = std::stoul(argv[3]);
+    p.parallel.rank = std::stoul(argv[4]);
+    p.parallel.device = std::stoi(argv[6]);
+    qwen35::DenseLayout layout;
+    qwen35::ReadPlan(p, layout);
+    if (argc == 8) {
+#ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
+        throw std::invalid_argument("fault injection requires the host checker");
+#else
+        CheckRejection(layout, argv[7]);
+        return 0;
+#endif
+    }
+    Check(layout, argv[2], p.parallel.device, std::stoul(argv[5]));
+    return 0;
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        return Run(argc, argv);
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

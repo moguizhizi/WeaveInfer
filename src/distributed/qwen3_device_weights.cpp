@@ -1,14 +1,12 @@
 #include "distributed/qwen3_device_weights.h"
 #include "weight_trace.h"
 
-#include <cuda_fp16.h>
+#include "weight_transfer.h"
 #include "distributed/qwen3_limits.h"
 #include "json11.hpp"
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <fstream>
-#include <future>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
@@ -24,31 +22,6 @@ void CheckCuda(cudaError_t result) {
     }
 }
 
-/**
- * 按 safetensors 小端字节解码单个浮点数，不进行别名重解释或未对齐读取。
- * @param data 已由调用方验证长度的 F16/BF16/F32 元素。
- * @param dtype 分片读取器验证过的数据类型。
- * @return FP32 数值，后续转换负责拒绝非有限值及 FP16 溢出。
- */
-float Decode(const uint8_t *data, const std::string &dtype) {
-    uint32_t bits = uint32_t(data[0]) | (uint32_t(data[1]) << 8);
-    if (dtype == "F16") {
-        uint16_t shortBits = static_cast<uint16_t>(bits);
-        __half value;
-        memcpy(&value, &shortBits, sizeof(shortBits));
-        return __half2float(value);
-    }
-    if (dtype == "BF16") {
-        bits <<= 16;
-    } else if (dtype == "F32") {
-        bits |= (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
-    } else {
-        throw std::runtime_error("unsupported Qwen3 source dtype");
-    }
-    float value;
-    memcpy(&value, &bits, sizeof(value));
-    return value;
-}
 } // namespace
 
 Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStream_t stream,
@@ -122,100 +95,49 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
     if (allocatedPool > maxDeviceBytes) throw std::runtime_error("GPU offload pool exceeds device weight limit");
     // cudaMemGetInfo 已扣除预取及专家槽，只需再容纳其余常驻权重。
     for (const auto &tensor : plan.tensors) {
-        const uint64_t width = tensor.dtype == "F32" ? 4 : 2;
-        const uint64_t bytes = (tensor.bytes / width) * 2;
-        if (tensor.bytes > maxTensorBytes) {
-            throw std::runtime_error("Qwen3 source tensor limit: " + tensor.name +
-                "; tensor_bytes=" + std::to_string(tensor.bytes) +
-                "; limit_bytes=" + std::to_string(maxTensorBytes));
-        }
-        if ((offload && offload->Host(tensor.name)) || (paging && paging->Contains(tensor.name))) continue;
-        if (deviceBytes > maxDeviceBytes || bytes > maxDeviceBytes - deviceBytes || bytes > std::numeric_limits<size_t>::max()) {
-            throw std::runtime_error("Qwen3 device weight limit: " + tensor.name +
-                "; planned_bytes=" + std::to_string(deviceBytes) +
-                "; tensor_bytes=" + std::to_string(bytes) +
-                "; limit_bytes=" + std::to_string(maxDeviceBytes));
-        }
-        deviceBytes += bytes;
+        const bool resident = !(offload && offload->Host(tensor.name)) && !(paging && paging->Contains(tensor.name));
+        deviceBytes = checkpoint::ReserveWeight("Qwen3", tensor, deviceBytes, maxTensorBytes, maxDeviceBytes, resident);
     }
-    size_t freeBytes = 0, totalBytes = 0;
-    CheckCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
-    if (deviceBytes - allocatedPool > freeBytes) {
-        throw std::runtime_error("Qwen3 device weights exceed free GPU memory: required_bytes=" +
-            std::to_string(deviceBytes - allocatedPool) + "; free_bytes=" + std::to_string(freeBytes) +
-            "; total_bytes=" + std::to_string(totalBytes));
-    }
+    checkpoint::CheckFreeMemory("Qwen3", deviceBytes - allocatedPool);
 
     // 每个张量有唯一写入者；先固定目标序号，再并发读取和转换各 rank 的分片。
     tensors.resize(plan.tensors.size());
     const auto readOrder = readerCount > 1 && plan.model == ShardModel::DenseQwen3
         ? loader.ParallelReadOrder() : std::vector<size_t>{};
-    std::atomic<size_t> next{0};
-    std::atomic<bool> stopping{false};
-    auto load = [&]() -> uint64_t {
+    auto load = [&](size_t index) -> uint64_t {
         CheckCuda(cudaSetDevice(device));
-        std::vector<__half> converted(512 * 1024);
-        uint64_t read = 0;
-        while (!stopping.load(std::memory_order_relaxed)) {
-            const size_t task = next.fetch_add(1, std::memory_order_relaxed);
-            if (task >= plan.tensors.size()) break;
-            const size_t index = readOrder.empty() ? task : readOrder[task];
-            const auto &tensor = plan.tensors[index];
-            try {
-                bool paged = paging && paging->Contains(tensor.name);
-                if (paged && paging->Restored()) {
-                    tensors[index] = {tensor.name, tensor.shape, nullptr, tensor.bytes / (tensor.dtype == "F32" ? 4 : 2) * 2};
-                    continue;
-                }
-                auto source = loader.LoadTensor(tensor.name, maxTensorBytes);
-                const size_t width = tensor.dtype == "F32" ? 4 : 2;
-                const size_t elements = source.data.size() / width;
-                auto &target = tensors[index];
-                target = {tensor.name, tensor.shape, nullptr, uint64_t(elements) * 2};
-                auto *host = offload ? static_cast<uint8_t*>(offload->Host(target.name)) : nullptr;
-                if (!paged && !host) CheckCuda(cudaMalloc(&target.data, static_cast<size_t>(target.bytes)));
-                for (size_t begin = 0; begin < elements;) {
-                    const size_t count = std::min(converted.size(), elements - begin);
-                    for (size_t i = 0; i < count; ++i) {
-                        float value = Decode(source.data.data() + (begin + i) * width, tensor.dtype);
-                        if (!std::isfinite(value) || std::fabs(value) > 65504.0f) {
-                            throw std::runtime_error("nonfinite/out-of-range FP16 value at element " +
-                                                     std::to_string(begin + i));
-                        }
-                        converted[i] = __float2half_rn(value);
-                    }
-                    if (paged) {
-                        paging->Store(target.name, begin*2, converted.data(), count*2);
-                    } else if (host) {
-                        std::memcpy(host + begin * 2, converted.data(), count * 2);
-                    } else {
-                        CheckCuda(cudaMemcpyAsync(static_cast<uint8_t*>(target.data) + begin * 2,
-                            converted.data(), count * 2, cudaMemcpyHostToDevice, stream));
-                        CheckCuda(cudaStreamSynchronize(stream));
-                    }
-                    begin += count;
-                }
-                read += source.bytesRead;
-            } catch (const std::exception &error) {
-                stopping = true;
-                throw std::runtime_error("Qwen3 tensor " + tensor.name + ": " + error.what());
+        const auto &tensor = plan.tensors[index];
+        try {
+            const bool paged = paging && paging->Contains(tensor.name);
+            auto &target = tensors[index];
+            target = {tensor.name, tensor.shape, nullptr, tensor.bytes / (tensor.dtype == "F32" ? 4 : 2) * 2};
+            if (paged && paging->Restored()) return 0;
+            auto source = loader.LoadTensor(tensor.name, maxTensorBytes);
+            auto *host = offload ? static_cast<uint8_t*>(offload->Host(target.name)) : nullptr;
+            checkpoint::HostWriter writer;
+            if (paged || host) {
+                writer = [&](size_t offset, const void *data, size_t bytes) {
+                    if (paged) paging->Store(target.name, offset, data, bytes);
+                    else std::memcpy(host + offset, data, bytes);
+                };
+            } else {
+                CheckCuda(cudaMalloc(&target.data, static_cast<size_t>(target.bytes)));
             }
+            checkpoint::Transfer(tensor, source, false, target.data, target.bytes, stream, writer);
+            return source.bytesRead;
+        } catch (const std::exception &error) {
+            throw std::runtime_error("Qwen3 tensor " + tensor.name + ": " + error.what());
         }
-        return read;
     };
 
     try {
-        std::vector<std::future<uint64_t>> readers;
-        for (int i = 1; i < std::min<size_t>(readerCount, tensors.size()); ++i) {
-            readers.emplace_back(std::async(std::launch::async, load));
-        }
-        sourceBytesRead = load();
-        for (auto &reader : readers) sourceBytesRead += reader.get();
+        sourceBytesRead = checkpoint::LoadParallel(tensors.size(), readerCount, readOrder, load);
         if (offload) offload->Start();
         if (paging) paging->Start();
 
         // 手动指定专家槽位时也必须在真实权重常驻后核对整池容量。
         if (poolBytes) {
+            size_t freeBytes = 0, totalBytes = 0;
             CheckCuda(cudaMemGetInfo(&freeBytes, &totalBytes));
             if (poolBytes > freeBytes)
                 throw std::runtime_error("paged KV pool exceeds free GPU memory: required_bytes=" +

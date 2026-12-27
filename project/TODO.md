@@ -576,9 +576,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，Qwen3 普通 TP 和 Qwen3.5 稠密 TP1 已共用计划及收尾，其他路径待迁移 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | 已确认具备本地加载条件即可开始，待实现 | 待验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
 | [TP-04M2](#tp-04m2) | [协调器按任务下发计划，Worker 自行推进各层计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope) | 已确认六条执行约定，待实现 | 待验证 | 未验收 | 核对一次前向中的指令与通信顺序。各卡直接执行必要的集合通信，协调器按需等待相关结果，不得在层间增加全组确认或逐层发令 |
-| [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已确认[全项目共用采样模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling)，待抽取 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
+| [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已抽取 [C++ 公共 CPU 规则](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)，普通 TP、MoE 及两条 PD 路径已接入，GPU 随机路径待接 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
 | [TP-04O](#tp-04o) | [12.1 默认 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已确认进程后端默认由 GPU Worker 采样，已接单卡 GPU 贪心，随机采样待实现 | 待验证 | 未验收 | 核对 C++ 协调器管理采样参数并接收结果，普通生成在设备端选出 Token |
-| [TP-04Oa](#tp-04oa) | [CPU 参考采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已确认保留，待接入公共模块 | 待验证 | 未验收 | 在相同输入、采样参数和随机数条件下核对 GPU 与 CPU 结果 |
+| [TP-04Oa](#tp-04oa) | [CPU 参考采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接公共参考模块和单卡贪心诊断，GPU 随机对照待接 | 待验证 | 未验收 | 在相同输入、采样参数和随机数条件下核对 GPU 与 CPU 结果 |
+| [TP-04Oa1](#tp-04oa1) | CPU 参考记录判定 | Python 合成记录 | 7/7 预期拒绝通过，复验 14/14 映射用例 | 验收成功 | 仅验证参考记录的身份、步号、代次、完整性和输出判定 |
+| [TP-04Oa2](#tp-04oa2) | 公共 CPU 参考采样边界 | 已将原 24 项主机黄金用例接到公共 C++ 接口 | 待编译及运行 | 未验收 | 逐项核对同分、温度、Top-K、Top-P、抽样边界和非法输入 |
+| [TP-04Oa3](#tp-04oa3) | 稠密单卡贪心与 CPU 同输入对照 | 已接 Worker 显式诊断和 Python 证据检查 | 待编译及 GPU 验证 | 未验收 | 混排及独立执行中每步 CPU 参考与 GPU 实际采样 ID 完全相同 |
 | [TP-04Ob](#tp-04ob) | [普通 TP 各卡一致性 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling) | 已确认为通过一致性验证后的默认路径，待实现 | 待验证 | 未验收 | TP2、TP4 逐请求逐步核对各卡独立采样及实际续算的 Token ID 完全一致，采样后无额外 Token 广播 |
 | [TP-04Ob1](#tp-04ob1) | [AllGather 汇总全词表 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling) | 已确认默认路径，待实现 | 待验证 | 未验收 | 各卡按全局 Token ID 获得相同的完整分数，跨分片候选和填充项处理符合全词表语义 |
 | [TP-04Ob2](#tp-04ob2) | [请求级随机数状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling) | 已确认全项目共用确定性采样规则，待实现 | 待验证 | 未验收 | 核对相同请求、生成步和抽样序号的随机数跨卡一致，不受批次重排、请求进出或暂缓调度影响 |
@@ -2865,6 +2868,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04oa"></a>
 
 **TP-04Oa｜CPU 参考采样**　用户确认保留 CPU 采样用于对照。分别核对贪心选择与随机采样，固定输入、参数及可比的随机数条件，记录返回结果和实际采样路径。
+
+<a id="tp-04oa1"></a>
+
+**TP-04Oa1｜CPU 参考记录判定**　2026-12-27 本地后台 `20261227T172424Z_qwen35_decode_mapping_8af17669` 退出码 0。原 14 项设备映射合成检查通过，新增缺失、多余、截断、错请求、错代次、错步号和错误 Token 7 项均按预期拒绝。样本及参考文件由 Python 合成，未执行 C++ 采样或 GPU 前向。
+
+<a id="tp-04oa2"></a>
+
+**TP-04Oa2｜公共 CPU 参考采样边界**　[主机检查器](../tools/src/tp_sampling_check.cpp)直接调用公共采样函数，固定输入和随机数，核对 24 个预期 ID 或预期拒绝。主机用例与真实模型的生成对照分别记录。
+
+<a id="tp-04oa3"></a>
+
+**TP-04Oa3｜稠密单卡贪心与 CPU 同输入对照**　沿[同输入对照流程](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)逐项核对 6 个本卡上下文的 16 次有效采样。按同一行 FP32 输入验证设备贪心结果、CPU 参考值及独立最大值检查。另按 [TP-04O1c](#tp-04o1c) 检查设备续算。
 
 <a id="tp-04ob"></a>
 

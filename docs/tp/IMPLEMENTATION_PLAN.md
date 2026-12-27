@@ -1183,3 +1183,19 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [Python 设备槽检查](../../test/distributed/run_generation_stops.py)和[采样检查](../../test/distributed/run_generation_rounds.py) | A 的两次真实采样都须有完整词表和设备映射。只允许第一步进入输出。B、C 各自与同输入的独立生成按三级规则比对。核对 A 释放时同伴仍持有各自的页和槽位 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--ahead-late-only`。按[记录判定](../../project/TODO.md#tp-04o3g)、[主机控制流](../../project/TODO.md#tp-04o3h)、[设备取消](../../project/TODO.md#tp-04o3i)和[设备超时](../../project/TODO.md#tp-04o3j)分别验收。设备实际前向与采样沿用原 CUDA C++ 路径。该场景只延迟结果交付，不证明取消时 GPU 仍处于计算中，也不覆盖多卡集合通信。
+
+<a id="sampling-cpu-reference"></a>
+
+### 6.19 公共采样与单卡贪心对照
+
+落实[采样与模型解耦](QWEN35_PROCESS_MIGRATION.md#sampling)和 [TP-04Oa](../../project/TODO.md#tp-04oa)。协调器和设备诊断共用同一行有效词表上的 CPU 规则。请求种子、生成步、随机数的推进和 EOS 判定留在各自调用方。
+
+| 模块与实现语言 | 职责及验证边界 |
+| --- | --- |
+| [进程采样接口](../../include/distributed/process_sampling.h)和[参考计算](../../src/distributed/process_sampling.cpp)，C++ | 校验温度、Top-P、外部传入的随机数和完整 FP32 分数。贪心同分选最小 ID。随机采样按分数降序、同分 ID 升序取 Top-K，减最大值后按温度求权重，截到首次达到 Top-P 的前缀，再用保留权重抽样 |
+| [普通 TP](../../src/distributed/qwen3_generation.cpp)和[稠密 PD](../../tools/src/tp_generate.cpp)，C++ | 保留原 Qwen3 兼容函数。普通请求和 PD 交接上下文各自使用 MT19937-64 的高 53 位。PD 在创建随机状态及调用 Decode 前检查参数 |
+| [MoE](../../tools/src/moe_generate.cpp)和[MoE PD](../../tools/src/pd_moe.h)，C++ | 通过公共接口采样，保留原 32 位 MT19937 序列。正常请求按当前所属卡和请求初始化，PD 按交接上下文维护。跨路径抽样对照要用相同的实际随机数 |
+| [设备贪心](../../src/distributed/executor_sampling.cu)，CUDA C++ 和 [Worker 诊断](../../src/distributed/executor_worker.cpp)，C++ | GPU 继续写入本卡结果槽。仅设置 `WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR` 时，Worker 用已回读的有效分数进行 CPU 贪心复核。每次在同一目录保存设备样本、输入分数、槽号及参考 ID，后者按本卡上下文、代次和步号命名，含请求 UUID。结果不一致时保留证据并报错，禁止用参考结果继续生成 |
+| [主机检查](../../tools/src/tp_sampling_check.cpp)，C++ 和[设备证据检查](../../test/distributed/run_decode_mapping.py)，Python | 主机 24 项覆盖边界和拒绝。设备端沿用[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--decode-mapping-only`，对混排和独立执行的每个采样步核对相同输入下的 CPU 与 GPU ID、实际回执和下一步输入。单次采样实现的对照须完全一致，独立生成仍按项目三级规则验收 |
+
+合成记录、主机黄金用例和设备实测分别见 [TP-04Oa1](../../project/TODO.md#tp-04oa1)、[TP-04Oa2](../../project/TODO.md#tp-04oa2)、[TP-04Oa3](../../project/TODO.md#tp-04oa3)。普通单卡生成无需额外传回完整词表。随机 GPU 采样和普通 TP 跨卡一致性仍须独立验证。

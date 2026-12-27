@@ -79,6 +79,12 @@ def main():
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
+        if model.name == "adjust_session":
+            report["chunked_prefill_size"] = 2048
+            report["startup_attempts"] = [
+                dict(max_batch=1, max_batched_tokens=tokens, prefill_limit=2048, worker_pid=child.pid + 1,
+                     status="capacity", reason="simulated warmup capacity"),
+                dict(max_batch=1, max_batched_tokens=1024, prefill_limit=1024, worker_pid=child.pid, status="ready")]
         (model / "started.json").write_text(json.dumps(report))
         if model.name == "ratio_missing":
             report.pop("gpu_memory_utilization")

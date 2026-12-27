@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --adjust-only ]]; then
+    shift
+    name=qwen35_adjust
+    runner=run_qwen35_adjust.py
 elif [[ ${1:-} == --peak-only ]]; then
     shift
     name=qwen35_peak

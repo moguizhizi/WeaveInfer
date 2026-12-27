@@ -593,6 +593,93 @@ void WarmupMemoryBudget(const std::string &name) {
 }
 
 /**
+ * 复用单卡启动选择器和容量帧，核对调低自动项、换进程及停止重试的边界。
+ * @param name 用例名称。只替换实际加载与进程回收，所有决策走正式 C++ 路径。
+ */
+void StartupAdjustment(const std::string &name) {
+    if (name == "slot_cap" || name == "token_cap" || name == "joint_cap") {
+        const ScheduleCandidate capacity = name == "slot_cap" ? ScheduleCandidate{100, 2048} :
+            (name == "token_cap" ? ScheduleCandidate{256, 1031} : ScheduleCandidate{100, 100});
+        const auto fit = FitSchedule({256, 2048}, capacity, -1, -1, 2);
+        const auto expected = name == "joint_cap" ? 99u : capacity.maxBatch;
+        Check(fit.maxBatch == expected && fit.maxBatchedTokens == capacity.maxBatchedTokens, "bad fit");
+        return;
+    }
+    if (name == "fixed_slots" || name == "fixed_tokens" || name == "no_slots" || name == "chunk_short") {
+        Reject([&] { FitSchedule({256, 2048}, {name == "no_slots" ? 0u : 100u, 1024},
+                                name == "fixed_slots" ? 256 : -1, name == "fixed_tokens" ? 2048 : -1,
+                                name == "chunk_short" ? 1025 : 1); });
+        return;
+    }
+
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.prefillLimit = 7;
+    const std::string reason = "insufficient warmup capacity";
+    auto frame = protocol::EncodeWarmupCapacity(cmd, reason);
+    if (name == "ordinary") {
+        ExecutorReply success;
+        success.vocab = 42;
+        protocol::CheckWarmupCapacity(cmd, protocol::EncodeReply(cmd, success));
+        return;
+    }
+    if (name == "missing_reason") {
+        Reject([&] { protocol::EncodeWarmupCapacity(cmd, ""); });
+        return;
+    }
+    if (name == "truncated" || name == "suffix" || name == "wrong_chunk" || name == "wrong_op" ||
+        name == "wrong_slots" || name == "nul" || name == "oversize") {
+        if (name == "truncated") frame.pop_back();
+        if (name == "suffix") frame.push_back(0);
+        if (name == "wrong_chunk") ++cmd.prefillLimit;
+        if (name == "wrong_op") cmd.op = ExecutorOp::QueryState;
+        if (name == "wrong_slots") ++cmd.requestSlots;
+        if (name == "nul") frame.back() = 0;
+        if (name == "oversize") frame.resize(4109, 1);
+        try {
+            protocol::CheckWarmupCapacity(cmd, frame);
+        } catch (const WarmupCapacityError &) {
+            throw std::runtime_error("protocol error allowed retry");
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::runtime_error("malformed capacity accepted");
+    }
+
+    std::vector<uint32_t> limits;
+    size_t restarts = 0;
+    auto restart = [&] {
+        ++restarts;
+        Check(restarts == limits.size(), "duplicate restart");
+        if (name == "cleanup") throw std::runtime_error("cleanup failed");
+    };
+    auto load = [&](ScheduleCandidate plan, uint32_t limit) {
+        Check(plan.maxBatch == 1 && limit <= plan.maxBatchedTokens && limits.size() == restarts,
+              "retry without cleanup");
+        limits.push_back(limit);
+        if (name == "ordinary_error") throw std::runtime_error(reason);
+        if (name == "first" || (name == "second" && limit == 3) || (name == "last" && limit == 1)) return;
+        cmd.prefillLimit = limit;
+        protocol::CheckWarmupCapacity(cmd, protocol::EncodeWarmupCapacity(cmd, reason));
+    };
+    const int explicitTokens = name == "explicit" ? 2048 : -1;
+    try {
+        const auto selected = SelectSingleSchedule({256, 2048}, -1, explicitTokens, 7, load, restart);
+        const auto expected = name == "first" ? 2048u : (name == "second" ? 3u : 1u);
+        Check((name == "first" || name == "second" || name == "last") &&
+              selected.maxBatchedTokens == expected && selected.maxBatch == 1, "unexpected selected budget");
+    } catch (const WarmupCapacityError &error) {
+        Check((name == "exhaust" || name == "explicit") && std::string(error.what()).find(reason) == 0,
+              "wrong terminal capacity failure");
+    } catch (const std::runtime_error &error) {
+        Check((name == "ordinary_error" && error.what() == reason) ||
+              (name == "cleanup" && std::string(error.what()) == "cleanup failed"), "unexpected startup failure");
+    }
+    const auto expected = name == "second" ? std::vector<uint32_t>{7, 3} :
+        (name == "last" || name == "exhaust" ? std::vector<uint32_t>{7, 3, 1} : std::vector<uint32_t>{7});
+    Check(limits == expected && restarts == expected.size() - 1 + (name == "cleanup"), "wrong attempts");
+}
+
+/**
  * 通过正式预算和编解码路径验证整页容量、预热开销及单请求与整卡的不同上限。
  * @param name 独立主机用例名，使用可控读数，不触发设备加载。
  */
@@ -1302,6 +1389,11 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--startup-adjustment") {
+            StartupAdjustment(argv[2]);
+            std::cout << "QWEN35_ADJUST_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--warmup-memory") {
             WarmupMemoryBudget(argv[2]);
             std::cout << "QWEN35_PEAK_PASS " << argv[2] << '\n';

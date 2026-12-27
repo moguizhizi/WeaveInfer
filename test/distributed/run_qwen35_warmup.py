@@ -24,19 +24,21 @@ DEVICE = {"auto_full": (-1, -1, 2048), "above_old_cap": (1921, 2048, 1921), "one
           "small_chunk": (9, 3, 3), "small_budget": (2, 4, 2), "bounded": (8192, 4096, 2048)}
 
 
-def check_warmup(log, length, row):
+def check_warmup(log, length, row, *, previous=()):
     """/**
      * 确认实际预热前向只记录一次，且在本卡确定页池容量和发布模型之前。
      * @param log 协调器与本卡 Worker 的标准错误日志。
      * @param length 根据部署上下文、分块上限和每轮 Token 预算推导的长度。
      * @param row 保留相关原始行，异常时同样写入用例报告。
+     * @param previous 已确认容量不足并回收的旧 Worker 各自实际运行的预热长度。
      */"""
     records = [s for s in log.read_text(errors="replace").splitlines()
                if s.startswith(("WORKER_WARMUP_PREFILL", "WORKER_KV_BUDGET ", "WORKER_MEMORY "))]
     row.update(expected_prefill=length, warmup_records=records)
-    expected = f"WORKER_WARMUP_PREFILL tokens={length} context=2048 page_size=128"
-    if (len(records) < 3 or records[0] != expected or not records[-1].startswith("WORKER_MEMORY gpu=0 ")
-            or not all(s.startswith("WORKER_KV_BUDGET gpu=0 ") for s in records[1:-1])):
+    expected = [f"WORKER_WARMUP_PREFILL tokens={n} context=2048 page_size=128" for n in (*previous, length)]
+    if (len(records) < len(expected) + 2 or records[:len(expected)] != expected or
+            not records[-1].startswith("WORKER_MEMORY gpu=0 ") or
+            not all(s.startswith("WORKER_KV_BUDGET gpu=0 ") for s in records[len(expected):-1])):
         raise ValueError(f"unexpected warmup or memory planning sequence, expected {expected}")
 
 
@@ -98,7 +100,12 @@ def probe(args, directory, row, *, peer=False):
 def audit(directory, length, row):
     """/** 核对实际执行形状和生成。短预算逐段核对进度，完整预热另查实际输出。 */"""
     root, = directory.glob("logs/*/session")
-    check_warmup(root / "native.stderr.log", length, row)
+    attempts = row["result"]["startup_attempts"]
+    if attempts[0]["prefill_limit"] != length:
+        raise ValueError("incorrect initial warmup length")
+    previous = [attempt["prefill_limit"] for attempt in attempts[:-1]]
+    length = attempts[-1]["prefill_limit"]
+    check_warmup(root / "native.stderr.log", length, row, previous=previous)
     result = json.loads((root / "request-000001.response.json").read_text())
     if len(result["request"]["token_ids"]) > length:
         audit_progress(directory, length, row)

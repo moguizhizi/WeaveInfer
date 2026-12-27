@@ -782,3 +782,18 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 | [应答检查](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 核对启动报告的 `startup_candidate` 场景、总量字符串及两个候选上限，退出时核对与启动记录一致。离线调用兼容旧应答 |
 
 [选档检查](../../test/distributed/run_qwen35_schedule.py)的合成模式只验收 Python 应答检查。已有产物模式通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)覆盖 70 和 160 GiB 上下一个字节及边界、设备例外和损坏帧。[入口检查](../../test/distributed/run_qwen35_entry.py)在设备模式下再核对真实启动命令、设备信息和显存预算记录。显式上限、自动降档和实测预热分别见 [TP-04AE3](../../project/TODO.md#tp-04ae3)、[TP-04AE9](../../project/TODO.md#tp-04ae9) 和 [TP-04AE4](../../project/TODO.md#tp-04ae4)。
+
+<a id="worker-schedule-limits"></a>
+
+### 5.16 显式上限与自动项的联合校验
+
+[TP-04AE3](../../project/TODO.md#tp-04ae3)在[初始档位](#worker-schedule-profile)之后应用用户配置。省略参数和 `-1` 都表示自动。正整数表示显式上限。每轮预算约束实际安排的计算位置，单个请求的分块大小仍可单独设置。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [参数与模型工厂](../../tools/weaveinfer/util.py)、[进程适配](../../tools/weaveinfer/process_tp.py)，Python | 命令行和 JSON 接受 `max_batch`、`max_batched_tokens` 及连字符别名。当前 Qwen3.5 稠密 TP1 公开入口一次处理一个请求，显式并发只支持 1。线程入口不接受自定义每轮预算 |
+| [常驻会话](../../tools/weaveinfer/qwen3_process_session.py)、[单次生成](../../tools/weaveinfer/qwen3_process_chat.py)与[服务入口](../../tools/weaveinfer/qwen3_process_server.py)，Python | 只传递显式上限。配置显式值后，旧应答缺失候选组合或上限被改写都导致启动失败。常驻会话退出时再次核对 |
+| [公共预算计算](../../include/distributed/startup_schedule.h)，C++ | 解析正 int32 或 `-1`，使用 64 位计算[最低预算](QWEN35_PROCESS_MIGRATION.md#running-prefill-gap)。仅指定每轮上限时约束自动并发数。仅指定并发时自动预算至少满足下限。显式预算不足时报告最小值，超出整型范围时提示减小并发或最小块长 |
+| [协调器](../../tools/src/tp_generate.cpp)与[生成执行计划](../../src/distributed/process_generation.cpp)，C++ | TP1 Eager 最小分块为 1。每次选取剩余输入、分块上限与本轮预算三者的最小值。自动并发候选值仅用于评估，当前入口没有开放多请求并发 |
+
+[后台检查](../../test/distributed/run_qwen35_limits.py)使用 `--limits-only`。模拟模式检查命令、应答、实际进程回收与错误出口。已有产物模式通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)核对四种组合、下限及溢出。单卡设备模式分别设置预算小于分块、分块小于预算及单 Token 预算，从正式生成的提交、前向和采样日志核对每段范围与最终输出。实际显存不足时调整自动项及重新预热分别见 [TP-04AE9](../../project/TODO.md#tp-04ae9) 和 [TP-04AE4](../../project/TODO.md#tp-04ae4)。

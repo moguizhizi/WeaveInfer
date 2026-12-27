@@ -685,7 +685,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE1b](#tp-04ae1b) | 本卡启动预算核算 | 已接 C++ 管理器与 6 项主机用例 | 待编译及验证 | 未验收 | 核对默认比例、外部占用、下限、异常数据、预热超额和重新加载 |
 | [TP-04AE1c](#tp-04ae1c) | 单卡加载与预热后实测显存 | 已接 Qwen3.5 稠密执行器与设备检查 | 待编译及 GPU 验证 | 未验收 | 对照目标权重回读、启动统计与首个托管显存快照 |
 | [TP-04AE2](#tp-04ae2) | [TP 组共同支持的参数组合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认按副本选择，待实现 | 待验证 | 未验收 | 各卡容量不同时逐卡核对同一组合可行，独立副本互不限制，运行时不新增逐轮全组查询 |
-| [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已确认显式值保持不变，待实现 | 待验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
+| [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已接[单卡配置与预算下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-limits)，资源联合评估待补 | 待编译及 GPU 验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
+| [TP-04AE3a](#tp-04ae3a) | 调度上限传参与应答判定 | Python 模拟、命令行与配置文件 | 25/25 通过 | 验收成功 | 仅验收参数传递、启动限制及异常应答判定 |
+| [TP-04AE3b](#tp-04ae3b) | 并发与 Token 预算下限计算 | 已接 C++ 公共函数与 20 项主机用例 | 待编译及验证 | 未验收 | 核对四种显式与自动组合、最小合法块、数值边界和错误建议 |
+| [TP-04AE3c](#tp-04ae3c) | 单卡每轮预算限制实际 Prefill | 已接正式生成入口与 3 项设备用例 | 待编译及 GPU 验证 | 未验收 | 核对分块与预算谁先限制计算范围，以及末块的唯一采样 |
 | [TP-04AE4](#tp-04ae4) | [候选组合的预热验证与容量不足处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认预热通过后生效，待实现 | 待验证 | 未验收 | 核对实测显存峰值与计划缓存容量能同时满足预算。确认容量不足时仅调低自动项并重新预热，无可行组合或其他故障时报告失败 |
 | [TP-04AE5](#tp-04ae5) | [多个可行组合的选择规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 已确认采用首个满足约束且通过预热的组合，待实现 | 待验证 | 未验收 | 分别核对初始组合直接通过和调整后通过两种情况。通过后停止尝试，不再预热或评分其他组合 |
 | [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 逐池下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-kv)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
@@ -3248,6 +3251,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae3"></a>
 
 **TP-04AE3｜显式上限与自动项的配置冲突**　按[四种配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options)核对省略参数与 `-1` 等效，指定正整数时只计算未指定的项。分别检查预算下限冲突和显存不足，显式参数无可行组合时报告原因和调整建议，不能静默改值。
+
+<a id="tp-04ae3a"></a>
+
+**TP-04AE3a｜调度上限传参与应答判定**　2026-12-27 本地后台记录 `20261227T131141Z_qwen35_limits_48ba8183`，退出码 0，25 项均通过。[模拟入口](../test/distributed/run_qwen35_limits.py)覆盖显式与自动参数、别名冲突、类型、旧入口、应答不一致和子进程退出。未使用 GPU。
+
+<a id="tp-04ae3b"></a>
+
+**TP-04AE3b｜并发与 Token 预算下限计算**　[主机检查器](../test/distributed/qwen35_index_check.cpp)调用正式解析和候选计算。并发 8、最小块长 2 时分别验证预算 8、9、10。下限超过正 int32 时要求明确拒绝。主机用例的并发值不表示单卡生成入口已支持该并发。
+
+<a id="tp-04ae3c"></a>
+
+**TP-04AE3c｜单卡每轮预算限制实际 Prefill**　[设备检查](../test/distributed/run_qwen35_limits.py)核对每轮预算 2、分块上限 4 和预算 7、分块上限 3 的实际分段。单次生成另核对每轮只计算一个 Token 的路径。使用协调器真实进度、生成输出和结束记录，保留设备测试日志。
 
 <a id="tp-04ae4"></a>
 

@@ -525,6 +525,197 @@ struct SessionPair {
 };
 
 /**
+ * 在 A 的计算或归还尚未确认时，要求控制线程独立接收并取消 B。
+ * 模拟通信端只有收到 B 的完整拒绝应答才发布 A 的回执，避免靠睡眠猜测是否交叠。
+ * @param release 为真时延迟归还，否则延迟计算。
+ * @param report 保存实际输出与交付先后关系。
+ */
+void CheckInFlight(bool release, json11::Json::object &report) {
+    using Json = json11::Json;
+    SessionPair stream(SOCK_STREAM);
+    const timeval timeout{4, 0};
+    Require(setsockopt(stream.fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0, "recv timeout");
+    ServiceIO io(stream.fds[0], -1);
+    const std::string uuidA = "10112233445546778899aabbccddeeff", uuidB = "20112233445546778899aabbccddeeff";
+    auto submit = [&](int id, const std::string &uuid) {
+        stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", id}, {"uuid", uuid},
+            {"request", Json::object{{"token_ids", Json::array{id}}, {"max_new_tokens", 1}}}}));
+    };
+    std::future<void> peer;
+    auto respond = [&](auto value, std::shared_ptr<WorkerReceipt> receipt, bool delay) {
+        std::promise<decltype(value)> result;
+        auto future = result.get_future();
+        if (delay) {
+            Require(!peer.valid(), "duplicate worker submission");
+            submit(2, uuidB);
+            stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 2}, {"uuid", uuidB}}));
+            stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 3}}));
+            peer = std::async(std::launch::async, [&, promise = std::move(result), receipt,
+                                                  value = std::move(value)]() mutable {
+                try {
+                    stream.Expect(Json::object{{"event", "result"}, {"id", 2}, {"uuid", uuidB},
+                        {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"},
+                        {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", true},
+                        {"steps", Json::array{}}, {"cache_after_error", session::UnallocatedCache()},
+                        {"error", GenerationCancelled().what()}});
+                    promise.set_value(std::move(value));
+                } catch (...) {
+                    promise.set_exception(std::current_exception());
+                }
+                receipt->Publish();
+            });
+        } else {
+            result.set_value(std::move(value));
+            receipt->Publish();
+        }
+        return future;
+    };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 4;
+        else if (cmd.op == ExecutorOp::BeginRequest && cmd.prompt == std::vector<uint32_t>{1}) reply.usage.slots = 1;
+        else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected allocation or synchronous release");
+        return reply;
+    };
+    backend.batch = [](const auto &) -> std::vector<ExecutorReply> { throw std::runtime_error("sync batch"); };
+    backend.batchAsync = [&](const auto &batch, auto receipt) {
+        Require(batch.size() == 1 && batch.front().count == 1, "invalid batch");
+        ExecutorReply reply{8};
+        reply.computed = reply.token = reply.usage.slots = reply.usage.pages = 1;
+        return respond(std::vector<ExecutorReply>{reply}, receipt, !release);
+    };
+    backend.releaseAsync = [&](const auto &cmd, auto receipt) {
+        Require(cmd.op == ExecutorOp::EndRequest && cmd.reason == FinishReason::LENGTH, "wrong end request");
+        return respond(ExecutorReply{8}, receipt, release);
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "wake");
+    const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+    session::WaitingSubmissions pending(io, generation, metadata);
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return io.Cancelled(id); };
+    bool delivered = false;
+    const Json done = Json::object{{"event", "result"}, {"id", 1}, {"uuid", uuidA}};
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!delivered && id == 1 && error.empty() && result.finishReason == "length" &&
+                result.tokenIds == std::vector<uint32_t>{1}, "wrong in-flight delivery");
+        delivered = true;
+        io.Write(done);
+    };
+    pending.EnableRounds(std::move(events));
+    submit(1, uuidA);
+    Json message;
+    Require(pending.Read(message) && message["op"].string_value() == "shutdown" &&
+            message["id"].int_value() == 3 && delivered, "barrier overtook A");
+    peer.get();
+    stream.Expect(done);
+    io.Finish();
+    generation.RequireIdle();
+    generation.Unload();
+    report["order"] = Json::array{2, 1};
+    report["token"] = 1;
+}
+
+/**
+ * 验证正式服务交接区的条件等待和计时边界。每个分支只运行一个故障或成功场景。
+ * @param mode 场景名。
+ * @param report 保存等待对象与实际回执证据，不采集 GPU 性能。
+ */
+void CheckWake(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    using Json = json11::Json;
+    using namespace std::chrono_literals;
+    if (mode == "wake_compute" || mode == "wake_release") {
+        CheckInFlight(mode == "wake_release", report);
+        return;
+    }
+    SessionPair stream(SOCK_STREAM);
+    ServiceIO io(stream.fds[0], -1);
+    WorkerReceipt receipt(io.Signal());
+    const auto until = Clock::now() + 3s;
+    if (mode == "wake_early") {
+        receipt.Publish();
+        Require(io.WaitWorker(receipt, Clock::now()), "lost early notification");
+    } else if (mode == "wake_wrong_group") {
+        WorkerReceipt foreign(std::make_shared<SchedulerWake>());
+        foreign.Publish();
+        try {
+            io.WaitWorker(foreign, Clock::now());
+        } catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "foreign scheduler receipt", "wrong session error");
+            return;
+        }
+        throw std::runtime_error("cross-session notification");
+    } else if (mode == "wake_spurious" || mode == "wake_barrier") {
+        if (mode == "wake_barrier") {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "clear_prefix_cache"}, {"id", 1}}));
+        }
+        WorkerReceipt stale(io.Signal());
+        const auto deadline = Clock::now() + 30ms;
+        auto peer = std::async(std::launch::async, [&] {
+            stale.Publish();
+            io.Signal()->available.notify_one();
+        });
+        Require(!io.WaitWorker(receipt, deadline) && Clock::now() >= deadline, "woke before absolute deadline");
+        peer.get();
+        if (mode == "wake_barrier") {
+            Json message;
+            Require(io.Read(message) && message["op"].string_value() == "clear_prefix_cache", "lost barrier");
+        }
+    } else if (mode == "wake_protection") {
+        AdmissionQueue queue({true, 0, 50});
+        AdmissionTicket first{RequestPriority("5"), 1}, second{RequestPriority("-1"), 2};
+        const auto now = Clock::now();
+        queue.Insert(first, now - 40ms);
+        queue.Insert(second, now);
+        const auto deadline = queue.ProtectionDeadline();
+        Require(deadline == now + 10ms && !io.WaitWorker(receipt, deadline) &&
+                Clock::now() >= deadline, "incorrect protection deadline");
+        queue.RefreshProtection(Clock::now());
+        Require(queue.ProtectionDeadline() == Clock::time_point::max(), "repeated expired wait");
+        AdmissionRoom room{2, 2, 4, 2};
+        queue.Scan(Clock::now(), [&] { return room; },
+                   [](uint64_t id) { return AdmissionRoom{1, 1, id == 1 ? 8u : 2u, 1}; },
+                   [](uint64_t, AdmissionRoom) -> bool { throw std::runtime_error("spent protected budget"); });
+        queue.Remove(first, Clock::now());
+        Require(queue.ProtectionDeadline() == now + 50ms, "wrong successor deadline");
+        queue.Remove(second, Clock::now());
+        Require(queue.ProtectionDeadline() == Clock::time_point::max(), "empty deadline");
+    } else if (mode == "wake_cancel" || mode == "wake_incoming") {
+        const Json a = Json::object{{"op", "generate"}, {"id", 1}, {"uuid", "A"}};
+        stream.Put(SessionPair::Frame(a));
+        Json received;
+        Require(io.Read(received) && received == a, "missing first request");
+        const bool cancel = mode == "wake_cancel";
+        const Json next = cancel ? Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}
+                                 : Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "B"}};
+        stream.Put(SessionPair::Frame(next));
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "missing service notification");
+        std::vector<Json> requests;
+        std::set<uint32_t> cancelled;
+        io.TakeReady(requests, cancelled);
+        Require(cancel ? requests.empty() && cancelled == std::set<uint32_t>{1} :
+                         requests == std::vector<Json>{next} && cancelled.empty(), "wrong service event");
+    } else if (mode == "wake_disconnect") {
+        Require(shutdown(stream.fds[1], SHUT_WR) == 0, "disconnect failed");
+        try {
+            io.WaitWorker(receipt, until);
+        } catch (const std::runtime_error &error) {
+            Require(!io.Connected() && std::string(error.what()) == "session client disconnected", "wrong disconnect");
+            return;
+        }
+        throw std::runtime_error("disconnect treated as completion");
+    } else {
+        throw std::invalid_argument("unknown wake case");
+    }
+}
+
+/**
  * 以控制线程身份使用正式 ServiceIO，Python 侧由套接字对模拟。
  * @param mode 单个收发、取消、协议错误或断连用例。
  * @param report 保存本次核对的协议分支与资源释放证据。
@@ -927,14 +1118,15 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
     }
     const bool priority = mode == "policy_preempt" || mode == "policy_tie";
     const bool earlier = mode == "policy_preempt";
-    const bool preempt = priority || mode == "round_recompute" || mode == "round_requeue_cancel";
+    const bool releaseCancel = mode == "wake_preempt_cancel";
+    const bool preempt = priority || releaseCancel || mode == "round_recompute" || mode == "round_requeue_cancel";
     const uint32_t pageTokens = earlier ? 3 : 2;
     const uint32_t victim = earlier ? 1 : 2;
     const bool growth = mode == "round_growth";
     const bool shrink = mode == "round_overflow";
     const bool longInputs = mode == "round_chunk" || mode == "round_rotation";
     const bool corrupt = mode == "round_bad_pages" || mode == "round_bad_count" || mode == "round_bad_position";
-    const bool endFailure = mode == "round_end_failure";
+    const bool endFailure = mode == "round_end_failure" || mode == "wake_failed_release";
     const uint32_t budget = shrink ? 5 : 3;
     const uint32_t chunk = shrink ? 3 : 2;
     bool cancelled = false;
@@ -1007,8 +1199,32 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
         return replies;
     };
 
+    const bool asyncRelease = releaseCancel || mode == "wake_failed_release";
+    if (asyncRelease) {
+        backend.releaseAsync = [&, submit = backend.submit](const ExecutorCommand &cmd, auto receipt) {
+            std::promise<ExecutorReply> promise;
+            auto reply = promise.get_future();
+            if (cmd.release) cancelled = true;
+            try {
+                promise.set_value(submit(cmd, GenerationInput{}).value());
+            } catch (...) {
+                promise.set_exception(std::current_exception());
+            }
+            receipt->Publish();
+            return reply;
+        };
+    }
+
     ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget}, {priority});
     GenerationEvents events;
+    if (asyncRelease) {
+        events.wake = std::make_shared<SchedulerWake>();
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            std::unique_lock<std::mutex> lock(events.wake->mutex);
+            Require(receipt.Ready(lock), "missed pre-published release");
+            return true;
+        };
+    }
     events.cancelled = [&](uint32_t id) { return id == 2 && cancelled; };
     events.trace = [&](uint32_t id) { return id == 2 && mode == "round_trace"; };
     events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
@@ -1076,7 +1292,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report) {
     for (uint32_t id : {1u, 2u}) {
         const bool early = id == 2 && (observer || abort || mode == "round_eos");
         const uint32_t count = earlier ? 4 : id == 1 ? (shrink ? 1 : 3) : mode == "round_sample_cancel" ? 0 :
-            (mode == "round_requeue_cancel" || shrink) ? 2 : early ? 1 : 3;
+            (releaseCancel || mode == "round_requeue_cancel" || shrink) ? 2 : early ? 1 : 3;
         std::vector<uint32_t> expected;
         for (uint32_t step = 1; step <= count; ++step) expected.push_back(8 * id + step);
         const auto reason = !early ? "length" : observer ? "error" : abort ? "cancelled" : "eos";
@@ -1228,6 +1444,17 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("wake_", 0) == 0) {
+        Require(options.controlOnly, "scheduler checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "session events and host receipts; no tensor output";
+        if (caseName == "wake_preempt_cancel" || caseName == "wake_failed_release") RunRoundCase(caseName, report);
+        else CheckWake(caseName, report);
+        Require(OpenFdCount() == baseline, "scheduler leaked descriptors");
+        report["wake_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("budget_", 0) == 0) {
         Require(options.controlOnly, "budget checks require control-only");
         budget_check::Run(caseName, report);

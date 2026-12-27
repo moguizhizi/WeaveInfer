@@ -112,7 +112,8 @@ class WaitingSubmissions {
     ServiceIO &socket;                  ///< 借用外层会话的非阻塞通信线程，析构前不关闭连接。
     ProcessGeneration &executor;        ///< 持有请求及其输入，只有队首允许申请设备资源。
     const Json::object &report;         ///< 启动时确认的后端和 Worker 身份，响应时逐项复制。
-    std::map<uint32_t, Json> envelopes; ///< 从成功入队到取消或取出，按连接序号查找原始消息。
+    std::map<uint32_t, Json> envelopes; ///< 连续批处理保留原消息到最终回执，单项调用取出时交给外层。
+    GenerationEvents events; ///< 仅连续批处理使用。回调借用外层服务的逐请求输出对象。
 
     /** 本请求从未提交给 Worker，无需查询或回收正在执行的其他请求。 */
     void Reject(const Json &message, const std::string &reason, bool cancelled,
@@ -134,7 +135,7 @@ class WaitingSubmissions {
 
     /** 运行中的取消保留给本请求的取消探针，迟到或重复事件不再次交付。 */
     void Cancel(uint32_t id) {
-        if (!executor.CancelWaiting(id)) return;
+        if (!executor.CancelWaiting(id, &events) || !envelopes.count(id)) return;
         Reject(envelopes.at(id), GenerationCancelled().what(), true);
         envelopes.erase(id);
     }
@@ -142,6 +143,20 @@ class WaitingSubmissions {
 public:
     WaitingSubmissions(ServiceIO &io, ProcessGeneration &generation, const Json::object &metadata)
         : socket(io), executor(generation), report(metadata) {}
+
+    /** 借用尚未交付最终响应的消息，禁止在跨轮计算中保存引用。 */
+    const Json &Message(uint32_t id) const { return envelopes.at(id); }
+
+    /** 由服务入口提供逐请求输出处理。收尾成功后才解除原消息的持有关系。 */
+    void EnableRounds(GenerationEvents handlers) {
+        if (!handlers.done) throw std::logic_error("missing round delivery");
+        events = std::move(handlers);
+        events.done = [this, done = std::move(events.done)](uint32_t id, const GenerationResult &result,
+                                                            const std::string &error) {
+            done(id, result, error);
+            envelopes.erase(id);
+        };
+    }
 
     /** 仅在控制线程处理完整生成帧。校验失败不影响已有队首，也不消耗设备资源。 */
     void Enroll(Json message) {
@@ -179,11 +194,15 @@ public:
         for (auto id : cancelled) Cancel(id);
     }
 
-    /** 返回当前队首的响应上下文。空队列时阻塞等待服务帧，关闭时返回 false。 */
+    /** 连续批处理在每轮之间交接事件，直至管理命令或结束。单项模式仍交付队首供同步调用。 */
     bool Read(Json &message) {
         for (;;) {
-            if (executor.NextWaiting()) {
+            if (executor.NextWaiting() || executor.RunningCount()) {
                 Collect();
+                if (events.done) {
+                    if (executor.NextWaiting() || executor.RunningCount()) executor.Advance(events);
+                    continue;
+                }
                 const auto id = executor.NextWaiting();
                 if (!id) continue;
                 message = std::move(envelopes.at(id));

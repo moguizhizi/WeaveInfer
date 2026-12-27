@@ -96,8 +96,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
             weight_reader_count(args)
             gpu_memory_utilization(QWEN35_BACKEND, utilization)
-            schedule_arguments(QWEN35_BACKEND, batch, tokens)
-            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batched_tokens'})
+            schedule_arguments(QWEN35_BACKEND, batch, tokens, session=True)
+            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batch', 'max_batched_tokens'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:

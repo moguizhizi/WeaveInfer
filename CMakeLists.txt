@@ -761,7 +761,8 @@ if (BUILD_PROCESS_TP)
     install(TARGETS weaveinfer_pd_core LIBRARY DESTINATION weaveinfer/pd)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
         src/distributed/weight_validation.cpp
-        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp)
+        src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp
+        src/distributed/generation_round.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)

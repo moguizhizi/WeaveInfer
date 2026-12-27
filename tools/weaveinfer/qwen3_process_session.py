@@ -116,7 +116,7 @@ class Qwen3ProcessSession:
         self.online = online  # 仅服务入口置真。离线聊天也可使用常驻会话，不能用是否常驻推断场景。
         self.max_batch = max_batch  # 本次启动指定的并发上限，-1 让协调器根据硬件计算候选值。
         self.max_batched_tokens = max_batched_tokens  # 本次启动的每轮 Token 上限，启动和收尾核对同一值。
-        self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens)  # 只传显式设置。
+        self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens, session=True)
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -406,6 +406,8 @@ class Qwen3ProcessSession:
                 multiplex = self.ready.get("session_multiplex", 0)
                 if type(multiplex) is not int or multiplex not in (0, 1):
                     raise RuntimeError("invalid session multiplex capability")
+                if self.ready.get("continuous_batching") and (not multiplex or "kv_capacity" not in self.ready):
+                    raise RuntimeError("continuous batching requires multiplex and KV capacity")
                 if multiplex:
                     self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
                     self._stack.callback(self._responses.stop)
@@ -636,6 +638,8 @@ class Qwen3ProcessSession:
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
+                    if self.shutdown.get("continuous_batching") != self.ready.get("continuous_batching"):
+                        raise RuntimeError("Qwen3.5 continuous batching changed during session")
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,

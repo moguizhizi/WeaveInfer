@@ -81,15 +81,30 @@ namespace weaveinfer {
                 std::vector <std::vector <float>*> *logits = nullptr) override;
 
         /**
+         * 在稠密进程实例预热前，按配置顺序一次性绑定本卡已加载的注意力投影。
+         * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
+         */
+        void BindProcessLayerPlan(const std::string &order);
+
+        /**
+         * 查询本层的注意力类型，进程实例直接读取加载计划，线程实例沿用权重判定。
+         * @param layer 从零开始的模型层号。
+         * @return 线性注意力返回 true，全注意力返回 false。
+         */
+        bool IsLinearAttentionLayer(int layer) const;
+
+        /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
          * @param tokens 连续输入 ID，位置由 start 和长度确定。
          * @param start 已确认的请求内计算进度。
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
+         * @param visited 可选的本轮层序诊断输出，记录实际分派的层号及类型。失败时不得使用。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
-                                  ResponseContext &context, Data &logits, bool intermediate);
+                                  ResponseContext &context, Data &logits, bool intermediate,
+                                  std::string *visited = nullptr);
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -155,6 +170,16 @@ namespace weaveinfer {
         static const std::string language_prefix;
         static const std::string visual_prefix;
 
+    private:
+        /** 稠密进程实例的一层。本卡权重由模型持有，计划只借用张量对象，直至实例卸载。 */
+        struct ProcessLayer {
+            std::string prefix;  ///< 归一化后的本层权重前缀，按配置层号构造。
+            bool linear;         ///< 由配置确定，预热及各轮前向不再重新推断。
+            Data *input;         ///< 全注意力的合并 QKV 或线性注意力的合并 QKVZBA 投影。
+            Data *output;        ///< 本层注意力输出投影，不缓存可能迁移的显存地址。
+        };
+        std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
+
     protected:
         bool IsThreadTensorParallelEnabled() const;
 
@@ -168,7 +193,8 @@ namespace weaveinfer {
                 const std::vector <GenerationConfig> &generationConfigs,
                 const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *logits,
-                Data *precomputedHiddenStates, Data *processLogits = nullptr);
+                Data *precomputedHiddenStates, Data *processLogits = nullptr,
+                std::string *visited = nullptr);
 
         std::vector <int> ForwardV2ThreadTensorParallel(
                 int batch,
@@ -195,7 +221,7 @@ namespace weaveinfer {
                 bool firstTensorParallelRank,
                 int pagedCacheLayerOffset,
                 Data &logits,
-                Data *precomputedHiddenStates = nullptr);
+                Data *precomputedHiddenStates = nullptr, std::string *visited = nullptr);
 
         bool ForwardSingleGPUDecodeGraph(
                 int gpuId,

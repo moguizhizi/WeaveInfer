@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <mutex>
@@ -15,7 +16,7 @@ using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
 
-/** 对照模型计划检查加载器实际保留的张量，防止缺失输出投影导致层类型误判。 */
+/** 对照模型计划检查本卡实际保留的张量，校验通过后才能绑定注意力投影。 */
 void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseLayout &layout) {
     const auto &weights = model.weight.weight;
     const auto &root = Qwen3_5Model::language_prefix;
@@ -37,7 +38,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
     if (head.dataType != input.dataType || head.isFake != tied || (head.cudaData == input.cudaData) != tied)
         throw std::runtime_error("invalid Qwen3.5 weight binding: lm_head.weight");
     const auto &embedding = input.dims;
-    if (model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
+    if (plan.layerPlanId != c.layers || model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
         model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
@@ -46,10 +47,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";
-        bool full = weights.count(prefix + "self_attn.o_proj.weight") != 0;
-        bool linear = weights.count(prefix + "linear_attn.conv1d.weight") != 0;
-        if (full == linear || full != (plan.layerPlanId[i] == 'F') ||
-            weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
+        if (weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
             throw std::invalid_argument("Qwen3.5 weight layout mismatch at layer " + std::to_string(i));
     }
 }
@@ -67,7 +65,7 @@ class DenseExecutor final : public IModelExecutor {
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
-    DenseLayout layout;                   ///< 本卡已核对的层序与张量范围，预热成功后发布，卸载时清空。
+    bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::unique_ptr<Request> current;     ///< 独占当前代次的缓存。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
     std::optional<ReleaseInfo> released;  ///< 最近一次成功归还的回执。
@@ -85,10 +83,11 @@ class DenseExecutor final : public IModelExecutor {
     /** 确认每个全注意力层的 K、V 位置相等，线性层已产生本次请求的两份设备状态。 */
     bool CacheReady(uint32_t end) const {
         const auto &layers = current->cache.pastKeyValues;
-        if (!end || layers.size() != layout.config.layers.size()) return false;
+        if (!end || layers.size() != plan.layerPlanId.size()) return false;
         for (size_t i = 0; i < layers.size(); ++i) {
+            const bool linear = model->IsLinearAttentionLayer(int(i));
             for (const auto *state : {&layers[i].first, &layers[i].second}) {
-                if (layout.config.layers[i] == 'F') {
+                if (!linear) {
                     if (!state->isPagedKVCache || !state->pagedKVCacheData || state->pageLen != 128 ||
                         state->pageIndex.size() != (end + 127) / 128 ||
                         state->lastPageLen != int((end - 1) % 128 + 1)) return false;
@@ -102,8 +101,8 @@ class DenseExecutor final : public IModelExecutor {
 
     /** 首版独占本卡页池，结束回执必须有每层 K、V 两个池的实际归还证据。 */
     bool PagesReturned() const {
-        for (size_t i = 0; i < layout.config.layers.size(); ++i) {
-            if (layout.config.layers[i] != 'F') continue;
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (model->IsLinearAttentionLayer(int(i))) continue;
             for (bool key : {true, false}) {
                 auto *pool = model->GetPagedKVCacheManager(int(i), key);
                 if (!pool) return false;
@@ -158,6 +157,15 @@ public:
             auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
+            q->BindProcessLayerPlan(info.layerPlanId);
+            const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
+            traceLayers = trace && std::string(trace) == "1";
+            if (traceLayers) {
+                std::string order;
+                for (int i = 0; i < q->block_cnt; ++i) order += q->IsLinearAttentionLayer(i) ? 'L' : 'F';
+                std::fprintf(stderr, "QWEN35_LAYERS plan=%s\n", order.c_str());
+            }
+
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);
             q->maxBatch = 1;
@@ -166,7 +174,6 @@ public:
             if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < 2048)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             plan = info;
-            layout = std::move(next);
             owner = std::move(loaded);
             model = q;
             info.weights = std::move(receipt);
@@ -237,8 +244,9 @@ public:
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
         else ids = *input.localTokens;
         auto logits = std::make_shared<Data>();
+        std::string visited;
         try {
-            model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample);
+            model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample, traceLayers ? &visited : nullptr);
             if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
                 (sample && (logits->dataDevice != DataDevice::CUDA || !logits->cudaData ||
                  logits->dataType != DataType::FLOAT32 || logits->Count(0) != plan.vocabSize)))
@@ -256,6 +264,11 @@ public:
             isolated = true;
             return BatchSubmission{std::nullopt, Completion<BatchReport>(ExecutorError{
                 Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent hybrid cache progress", item.key})};
+        }
+        if (traceLayers) {
+            std::fprintf(stderr, "QWEN35_LAYERS context=%llu generation=%llu phase=%s start=%u count=%u layers=%s\n",
+                         static_cast<unsigned long long>(req.handle), static_cast<unsigned long long>(item.key.generation),
+                         prefill ? "prefill" : "decode", item.start, item.count, visited.c_str());
         }
         req.computed = uint32_t(end);
         ItemProgress progress{item.start, item.count, {after.pages - before.pages, 0, 0}, {}, std::nullopt};
@@ -328,7 +341,7 @@ public:
         model = nullptr;
         owner.reset();
         plan = {};
-        layout = {};
+        traceLayers = false;
         ClearAllPagedCacheManagers();
         released.reset();
         return Done{};

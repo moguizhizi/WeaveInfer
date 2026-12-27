@@ -448,18 +448,20 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L5b1](#tp-04l5b1) | [单卡生成等待队列主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#generation-queue) | C++ 会话接入及 6 项主机用例已编写 | 待编译与主机运行 | 未验收 | 检查排队次序、等待与运行取消、非法输入隔离及管理命令边界，核对模拟 Worker 实收指令 |
 | [TP-04L6](#tp-04l6) | [8.2.2 等待请求默认按 FCFS 准入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 同一副本使用默认配置，多个等待请求均满足条件且只剩一个名额时，核对先入队的请求先获准执行 |
 | [TP-04L6a](#tp-04l6a) | [正式抢占后保留首次入队序号](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-requeue) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 核对各副本独立分配递增序号，反复抢占仍沿用原序号。FCFS 按原序号排序，优先级模式同级按原序号排序 |
-| [TP-04L7a](#tp-04l7a) | [8.2.3 服务启动时选择调度策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已确认参数设计，待实现 | 待验证 | 未验收 | 核对省略参数、显式 fcfs 和 priority 时各副本实际采用的策略 |
-| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 两种模式均接受省略字段和整数 0，优先级模式下授权客户端的非零整数原样传给 C++ 调度器 |
-| [TP-04L7b1](#tp-04l7b1) | [优先级参数错误的 HTTP 400 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 字段类型非法或 FCFS 收到非零整数时，Python 服务返回 400，请求不入队 |
-| [TP-04L7b2](#tp-04l7b2) | [优先级权限不足的 HTTP 403 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 优先级模式下，无相应权限的客户端指定非零整数时，Python 服务返回 403，请求不入队 |
-| [TP-04L7c](#tp-04l7c) | [8.2.3 优先级模式的准入顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority) | 已确认排序规则，进程后端待实现 | 待验证 | 未验收 | 核对同一副本内数值小的请求优先，同值按 FCFS 准入 |
-| [TP-04L8a](#tp-04l8a) | [8.2.4 队首请求的跳过与复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#head-of-line) | 已确认规则，进程后端待实现 | 待验证 | 未验收 | 分别核对 FCFS 和优先级模式下的准入顺序、被跳过请求的排队位置及下一轮复查 |
-| [TP-04L8b](#tp-04l8b) | [8.2.4 每轮向后搜索的请求数上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#head-of-line) | 已确认默认 8、可配置、0 关闭，待实现 | 待验证 | 未验收 | 核对受阻队首之后第 8 和第 9 个请求的检查边界、逐轮计数及关闭跳过时的准入行为 |
+| [TP-04L7a](#tp-04l7a) | [8.2.3 服务启动时选择调度策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 单卡常驻入口已接[调度策略与启动回执](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 参数模拟通过，待原生确认 | 未验收 | 核对省略参数、显式 fcfs 和 priority 时各副本实际采用的策略 |
+| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | HTTP 已校验并向稠密单卡会话传递整数，原生排序待联调 | 入口与消息模拟通过 | 未验收 | 两种模式均接受省略字段和整数 0，优先级模式下授权客户端的非零整数原样传给 C++ 调度器 |
+| [TP-04L7b1](#tp-04l7b1) | [优先级参数错误的 HTTP 400 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 正式 HTTP 入口已在登记前拒绝非法优先级 | 回环 HTTP 400，模拟接收端零提交 | 验收成功 | 字段类型非法或 FCFS 收到非零整数时，Python 服务返回 400，请求不入队 |
+| [TP-04L7b2](#tp-04l7b2) | [优先级权限不足的 HTTP 403 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 非零优先级需要服务端授权 | 回环 HTTP 403，模拟接收端零提交 | 验收成功 | 优先级模式下，无相应权限的客户端指定非零整数时，Python 服务返回 403，请求不入队 |
+| [TP-04L7c](#tp-04l7c) | [8.2.3 优先级模式的准入顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority) | 已接单卡按数值与首次入队序号稳定排序 | 待编译与原生联调 | 未验收 | 核对同一副本内数值小的请求优先，同值按 FCFS 准入 |
+| [TP-04L7d](#tp-04l7d) | [服务策略与常驻会话模拟](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 已接正式 Python 适配与模拟协调器 | 30/30 通过 | 验收成功 | 校验参数、HTTP、授权、整数传递、能力回执与交错返回 |
+| [TP-04L7e](#tp-04l7e) | [单卡准入与抢占主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 已编写 20 项 C++ 用例 | 待编译与主机运行 | 未验收 | 核对排序、搜索、时间、预留与抢占重算 |
+| [TP-04L8a](#tp-04l8a) | [8.2.4 队首请求的跳过与复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#head-of-line) | 已接单卡有限搜索，异构页需求另有主机用例 | 待主机验证与差异化资源联调 | 未验收 | 分别核对 FCFS 和优先级模式下的准入顺序、被跳过请求的排队位置及下一轮复查 |
+| [TP-04L8b](#tp-04l8b) | [8.2.4 每轮向后搜索的请求数上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#head-of-line) | 已接单卡有限搜索，异构页需求另有主机用例 | 待主机验证与差异化资源联调 | 未验收 | 核对受阻队首之后第 8 和第 9 个请求的检查边界、逐轮计数及关闭跳过时的准入行为 |
 | [TP-04L8c](#tp-04l8c) | [8.2.4 搜索上限性能对比](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-head-of-line) | 已确认对比 0、8、16、32，待实现后评估 | 待实测 | 未验收 | 固定请求到达顺序及资源条件，对比调度耗时、吞吐量和排队延迟，单独观察队首长请求的等待时间 |
-| [TP-04L9a](#tp-04l9a) | [8.2.5 等待保护的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已确认默认启用，阈值默认 5 秒、可配置，进程后端待实现 | 待验证 | 未验收 | 在 FCFS 和优先级模式下核对默认及自定义阈值的候选资格边界，跳过本轮不重置计时 |
-| [TP-04L9b](#tp-04l9b) | [8.2.5 每个副本的保护对象选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已确认每个副本最多保护一个请求，待实现 | 待验证 | 未验收 | 多个请求达到阈值时选择等待最久者，保持原优先级和 WAITING 状态 |
-| [TP-04L9c](#tp-04l9c) | [8.2.5 逻辑预留与资源使用边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation) | 已确认预留规则，待实现 | 待验证 | 未验收 | 核对仅限制竞争预留额度的新请求，已有任务正常增长，独立资源及余量仍可使用 |
-| [TP-04L9d](#tp-04l9d) | [8.2.5 解除等待保护和预留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已确认解除条件，待实现 | 待验证 | 未验收 | 核对准入、取消、超时和异常结束后无残留保护或重复记账 |
+| [TP-04L9a](#tp-04l9a) | [8.2.5 等待保护的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 在 FCFS 和优先级模式下核对默认及自定义阈值的候选资格边界，跳过本轮不重置计时 |
+| [TP-04L9b](#tp-04l9b) | [8.2.5 每个副本的保护对象选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 多个请求达到阈值时选择等待最久者，保持原优先级和 WAITING 状态 |
+| [TP-04L9c](#tp-04l9c) | [8.2.5 逻辑预留与资源使用边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation) | 已接单卡逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对仅限制竞争预留额度的新请求，已有任务正常增长，独立资源及余量仍可使用 |
+| [TP-04L9d](#tp-04l9d) | [8.2.5 解除等待保护和预留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对准入、取消、超时和异常结束后无残留保护或重复记账 |
 | [TP-04L9e](#tp-04l9e) | [8.2.5 超出副本最大可用容量的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 稠密单卡已接 KV 静态上限检查，其他资源待接 | 待验证 | 未验收 | 最低需求超过副本容量时不进入等待保护。最低需求见 [TP-04L22a](#tp-04l22a)，副本容量见 [TP-04L23](#tp-04l23)，检查时机见 [TP-04L24](#tp-04l24) |
 | [TP-04L10a](#tp-04l10a) | [8.3.1 自动计算并发上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#max-batch) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 省略参数与显式指定 `-1` 时，核对各副本根据可用资源计算的并发上限 |
 | [TP-04L10b](#tp-04l10b) | [8.3.1 每个副本的显式并发上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#max-batch) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 指定正整数 N，核对每个副本独立限制最多 N 个运行请求，资源不足时允许少于 N 个 |
@@ -650,16 +652,16 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已接[安全暂停和重入状态](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，原序排队与输出交付待接入 | 待编译及验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
 | [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接逐卡核对、重新分配及本卡就绪检查，多卡实际恢复待接入 | 待编译及验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
 | [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
-| [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待分项验证 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
-| [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待编译及验证 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
+| [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
+| [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
-| [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
-| [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
-| [TP-04X2b](#tp-04x2b) | [8.2.3 新请求到达时的抢占限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | FCFS 和优先级模式下，新请求到达均不触发抢占，包括高优先级请求 |
-| [TP-04X3](#tp-04x3) | [8.6.4 抢占候选范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-selection) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 只考虑能安全暂停、能恢复且可归还当前受限页池所需 KV 页的运行中请求 |
+| [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
+| [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
+| [TP-04X2b](#tp-04x2b) | [8.2.3 新请求到达时的抢占限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | FCFS 和优先级模式下，新请求到达均不触发抢占，包括高优先级请求 |
+| [TP-04X3](#tp-04x3) | [8.6.4 抢占候选范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-selection) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 只考虑能安全暂停、能恢复且可归还当前受限页池所需 KV 页的运行中请求 |
 | [TP-04X3a](#tp-04x3a) | [8.6.4 FCFS 模式下的抢占顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-selection) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 优先抢占最晚进入运行集合的候选请求 |
-| [TP-04X3b](#tp-04x3b) | [8.6.4 优先级模式下的抢占顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-selection) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 优先抢占优先级最低的候选请求，即优先级数值最大的请求 |
-| [TP-04X3c](#tp-04x3c) | [8.6.4 同优先级候选的抢占顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-selection) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 在同为最低优先级的候选中优先抢占最晚准入者 |
+| [TP-04X3b](#tp-04x3b) | [8.6.4 优先级模式下的抢占顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-selection) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 优先抢占优先级最低的候选请求，即优先级数值最大的请求 |
+| [TP-04X3c](#tp-04x3c) | [8.6.4 同优先级候选的抢占顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-selection) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 在同为最低优先级的候选中优先抢占最晚准入者 |
 | [TP-04X4](#tp-04x4) | [8.6.4 动态确定抢占数量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-count) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 按既定顺序逐个评估候选，核对不同缺口下的拟抢占名单 |
 | [TP-04X4a](#tp-04x4a) | [8.6.4 逐卡逐池估算归还量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-count) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 共享物理页去重，排除仍被引用或无法确认可归还的页 |
 | [TP-04X4b](#tp-04x4b) | [8.6.4 停止增加抢占对象的条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-count) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 首次能满足同一个剩余请求的全部页池需求时停止 |
@@ -2311,15 +2313,23 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l7b1"></a>
 
-**TP-04L7b1｜优先级参数错误的 HTTP 400 响应**　两种模式下分别传字符串 `"-10"` 等非法类型，核对 Python 服务返回 400 并指出字段类型错误。在 FCFS 模式下分别传正、负非零整数，无论客户端是否拥有优先级权限，均返回 400 并说明调度模式限制。核对这些请求未提交至 C++ 调度器。
+**TP-04L7b1｜优先级参数错误的 HTTP 400 响应**　两种模式下分别传字符串 `"-10"` 等非法类型，核对 Python 服务返回 400 并指出字段类型错误。在 FCFS 模式下分别传正、负非零整数，无论客户端是否拥有优先级权限，均返回 400 并说明调度模式限制。核对这些请求未提交至 C++ 调度器。 本次[回环 HTTP 证据](#tp-04l7d)涵盖响应说明及原生转发前的零提交检查。
 
 <a id="tp-04l7b2"></a>
 
-**TP-04L7b2｜优先级权限不足的 HTTP 403 响应**　启用优先级调度后，用可访问推理服务但无优先级权限的客户端分别传入 `-10` 和 `5`，核对均返回 403，说明权限不足。检查 C++ 调度记录，确保请求未按指定值或默认值入队。
+**TP-04L7b2｜优先级权限不足的 HTTP 403 响应**　启用优先级调度后，用可访问推理服务但无优先级权限的客户端分别传入 `-10` 和 `5`，核对均返回 403，说明权限不足。检查 C++ 调度记录，确保请求未按指定值或默认值入队。 本次[回环 HTTP 证据](#tp-04l7d)涵盖响应说明及原生转发前的零提交检查。
 
 <a id="tp-04l7c"></a>
 
 **TP-04L7c｜优先级模式的准入顺序**　2026-12-24 用户确认[图 28](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority)所示的排序规则。让 D、E、F 在首次准入前依次排队，D 省略优先级，E 和 F 均获授权并指定 `-10`。三个请求均满足条件且每轮仅有一个新名额时，按内部 UUID 核对准入顺序为 E、F、D。交换 E 与 F 的入队顺序后应为 F、E、D。高优先级新请求默认不抢占运行中请求，见 [TP-04X2b](#tp-04x2b)。
+
+<a id="tp-04l7d"></a>
+
+**TP-04L7d｜服务策略与常驻会话模拟**　2026-12-27 后台记录 `20261227T151806Z_admission_policy_4b580fb3`，退出码 0。8 项配置、16 项 HTTP、6 项模拟原生会话。通过正式模型入口检查授权后的正负优先级、超过浮点精确整数范围的相邻值、JSON 和 SSE 交错应答。模拟程序还核对未继承优先级凭据。此范围不含原生排队、抢占或 GPU 生成。
+
+<a id="tp-04l7e"></a>
+
+**TP-04L7e｜准入与抢占主机检查**　使用[策略回归](../test/distributed/run_admission_policy.py)和[原生检查器](../tools/src/tp_check.cpp)。18 项覆盖两种排序、整数比较、跳过计数、累计等待、取消和预留。另 2 项用正式生成会话和确定性主机回执，检查低优先级先被抢占、同级最晚准入者先被抢占以及重算后输出不重复。异构首块资源为主机测试条件，当前单卡实际首块最低需求相同。
 
 <a id="tp-04l8a"></a>
 

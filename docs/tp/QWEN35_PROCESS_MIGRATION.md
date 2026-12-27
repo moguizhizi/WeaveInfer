@@ -1589,7 +1589,7 @@ flowchart TD
 
 **由部署者通过统一启动参数 `--scheduling-policy` 选择等待请求的准入顺序。** 默认使用 `fcfs`，显式选择 `priority` 时开启优先级调度，无需另设 `--enable-priority-scheduling` 开关。两种策略均沿用[连续批处理](#continuous-batching)和[每个副本的等待队列](#request-queues)。
 
-| 服务启动参数（设计目标，尚未实现） | 同一副本内满足准入条件的普通等待请求的排序 |
+| 服务启动参数（[单卡接入范围](IMPLEMENTATION_PLAN.md#admission-policy)） | 同一副本内满足准入条件的普通等待请求的排序 |
 | --- | --- |
 | 省略参数或指定 `--scheduling-policy fcfs` | 按[首次入队序号](#preemption-requeue)升序准入 |
 | `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按首次入队序号升序准入 |

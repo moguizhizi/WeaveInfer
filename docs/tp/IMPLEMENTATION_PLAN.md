@@ -965,3 +965,29 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 | `--fixtures-only` | [22 项客户端模拟](../../project/TODO.md#tp-04l10d)，含会话能力、交错响应和参数降档 |
 | `--build` 指向已有产物 | [21 项 C++ 主机检查](../../project/TODO.md#tp-04l10e)，核对实际控制流及故障注入 |
 | 上述产物另配 `--model` 和 `--architecture` | [2 项 GPU 生成检查](../../project/TODO.md#tp-04l10f)，必须观测到已确认的混排帧或三个请求的 Decode 帧，缺少证据即失败 |
+
+<a id="admission-policy"></a>
+
+### 6.7 等待队列排序、有限跳过与累计等待保护
+
+本步在[逐轮调度](#generation-rounds)的 Qwen3.5 稠密单卡常驻路径接入[准入策略](QWEN35_PROCESS_MIGRATION.md#request-priority)。排序、等待计时与抢占选择属于公共 C++ 协调器。其余进程路径及线程后端尚未接入非默认策略。
+
+| 服务参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `--scheduling-policy` | `fcfs` | `priority` 按整数升序准入，数值相同按首次入队顺序。FCFS 仅接受省略优先级或整数零 |
+| `--admission-lookahead` | `8` | 首次遇阻后再检查的请求数，成功准入也计一次。零关闭普通跳过 |
+| `--waiting-protection-ms` | `5000` | 达到该正整数毫秒数才获得保护资格。计时只覆盖在等待队列中的时间 |
+
+**服务授权。** 请求体中的 `priority` 必须是 JSON 整数。省略或传零沿用普通请求权限。类型错误或 FCFS 模式传非零值返回 400。优先级模式下，服务启动时读取可选的 `WEAVEINFER_PRIORITY_API_KEY`。提交非零值需要唯一的 `Authorization: Bearer <凭据>` 请求头。未配置、凭据不符或重复传入时返回 403。此凭据只授予非零优先级权限，普通服务访问控制仍由原部署负责。凭据不进入协调器环境、推理消息或请求日志。
+
+| 模块与技术 | 责任 |
+| --- | --- |
+| [参数](../../tools/weaveinfer/util.py)、[策略配置](../../tools/weaveinfer/process_admission.py)、[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 在登记请求和分词前检查字段与权限。配置文件兼容连字符与下划线参数名 |
+| [模型入口](../../tools/weaveinfer/process_tp.py)和[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 校验原生启动与关闭回执。非零优先级以规范十进制文本放在私有生成消息的外层，绕开 JSON 浮点精度限制 |
+| [原生启动](../../tools/src/tp_generate.cpp)与[消息接入](../../tools/src/tp_generation_queue.h)，C++ | 解析启动选项，随启动重试沿用同一配置。仅向等待队列传递已校验的优先级，不下发给 Worker |
+| [准入队列](../../include/distributed/admission_queue.h)和[生成会话](../../src/distributed/process_generation.cpp)，C++ | 一份请求记录，两个排序索引。抢占重排沿用首次序号和累计等待时间。撤销及准入时清除保护，移除两处索引 |
+| [逐轮计划](../../src/distributed/generation_round.cpp)，C++ | 扣除运行请求及必要增长后，先检查一个已到期且累计等待最久的请求。未满足时仅在准入预算中保留所需额度，普通请求可使用余量。新请求不会触发抢占。全部运行请求均无法推进时，先选数值最大的可抢占请求，同值选最晚准入者 |
+
+单卡独占页首块可缩到 1 个计算位置，最低需求均为 1 个运行槽、1 个计算位置和每个必需池 1 页。不同页需求下的跳过及预留由[主机检查器](../../tools/src/tp_check.cpp)构造资源条件。共享前缀、跨卡协商与搜索上限性能仍需分别验证。
+
+[后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--policy-only` 调用[策略回归](../../test/distributed/run_admission_policy.py)。`--fixtures-only` 验证 [30 项 Python 配置、HTTP 与会话模拟](../../project/TODO.md#tp-04l7d)。`--build` 指向已有原生产物，执行 [20 项 C++ 主机检查](../../project/TODO.md#tp-04l7e)。两组均不作 GPU 验收。

@@ -22,9 +22,9 @@ HEADER = struct.Struct("=6Q")
 REFERENCE = struct.Struct("=4Q")
 
 
-def steps(chunk):
+def steps(chunk, requests=REQUESTS):
     """每个独立上下文从位置零开始，依次枚举分块和单步 Decode。"""
-    for ctx, (_, prompt, outputs) in enumerate(REQUESTS, 1):
+    for ctx, (_, prompt, outputs) in enumerate(requests, 1):
         for start in range(0, prompt, chunk):
             yield ctx, start, min(prompt - start, chunk), "prefill"
         for start in range(prompt, prompt + outputs - 1):
@@ -126,15 +126,17 @@ def audit(directory, layers, channels, chunk, fused):
                 verified_bytes=size * len(layers) * len(plan))
 
 
-def collect(args, directory, row, chunk, fused):
+def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQUESTS):
     """/**
-     * 在正式常驻进程中执行两个请求。卸载后再用线程后端逐段重算，避免同卡同时加载两份模型。
+     * 在正式常驻进程中顺序执行指定请求。卸载后再用线程后端逐段重算，避免同卡同时加载两份模型。
      * @param args 已有原生产物和模型路径。
      * @param directory 本用例独占目录。
      * @param row 保存真实请求、输出、设备和进程退出证据的报告行。
      * @param chunk Prefill 分块上限。
      * @param fused 多 Token Prefill 是否使用融合卷积。
-     * @return 线性层号列表和按配置独立计算的通道数。
+     * @param recurrent 只采集递归矩阵时为真，默认只采集卷积窗口。
+     * @param requests 依次提供起始 Token、输入长度和输出长度。
+     * @return 线性层号列表和按配置独立计算的递归布局或卷积通道数。
      */"""
     from run_qwen35_process import QWEN35_BACKEND, require, start_worker
 
@@ -146,10 +148,14 @@ def collect(args, directory, row, chunk, fused):
     channels = (2 * text["linear_num_key_heads"] * text["linear_key_head_dim"] +
                 text["linear_num_value_heads"] * text["linear_value_head_dim"])
     require(text["linear_conv_kernel_dim"] == WINDOW, "unexpected convolution kernel")
-    for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_KV_TRACE_DIR"):
+    shape = (text["linear_num_value_heads"], text["linear_key_head_dim"], text["linear_value_head_dim"])
+    for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_KV_TRACE_DIR",
+                "WEAVEINFER_QWEN35_CONV_TRACE_DIR", "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR"):
         os.environ.pop(key, None)
+    trace_key = "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR" if recurrent else "WEAVEINFER_QWEN35_CONV_TRACE_DIR"
+    os.environ[trace_key] = str(directory)
     os.environ.update(WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",
-                      WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_QWEN35_CONV_TRACE_DIR=str(directory),
+                      WEAVEINFER_SKIP_WARMUP="0",
                       WEAVEINFER_QWEN35_DISABLE_SINGLE_PREFILL_FUSED_CONV="0" if fused else "1")
     runner = start_worker(args.model.resolve(), args.build.resolve(), directory, chunk)
     streams = []
@@ -159,7 +165,7 @@ def collect(args, directory, row, chunk, fused):
         require(ready["backend"] == runner.backend == QWEN35_BACKEND and ready["execution"] == "eager"
                 and ready["chunked_prefill_size"] == chunk and len(ready["workers"]) == ready["model_load_count"] == 1,
                 "unexpected Worker or chunk size")
-        for token, prompt, outputs in REQUESTS:
+        for token, prompt, outputs in requests:
             ids = list(range(token, token + prompt))
             request = dict(token_ids=ids, max_new_tokens=outputs, temperature=0.0, top_k=0, top_p=1.0,
                            seed=0, eos_token_ids=[])
@@ -178,21 +184,21 @@ def collect(args, directory, row, chunk, fused):
 
     ref = directory / "reference"
     ref.mkdir()
-    prefixes = [streams[ctx - 1][:start + count] for ctx, start, count, _ in steps(chunk) if start + count >= 2]
+    prefixes = [streams[ctx - 1][:start + count] for ctx, start, count, _ in steps(chunk, requests) if start + count >= 2]
     with (ref / "prefixes.ids").open("x") as output:
         print(len(prefixes), file=output)
         for prefix in prefixes:
             print(len(prefix), *prefix, file=output)
     env = os.environ.copy()
-    env.pop("WEAVEINFER_QWEN35_CONV_TRACE_DIR")
+    env.pop(trace_key)
     env.pop("WEAVEINFER_QWEN35_DISABLE_SINGLE_PREFILL_FUSED_CONV")
     command = [str(args.build.resolve() / "weaveinfer_qwen35_reference"), "reference",
-               str(args.model.resolve()), str(ref), "conv_tp1"]
+               str(args.model.resolve()), str(ref), "recurrent_tp1" if recurrent else "conv_tp1"]
     row["reference_command"] = shlex.join(command)
     with (ref / "stdout.log").open("x") as stdout, (ref / "stderr.log").open("x") as stderr:
         row["reference_exit_code"] = subprocess.run(command, env=env, stdout=stdout, stderr=stderr, timeout=600).returncode
     require(row["reference_exit_code"] == 0, "thread reference failed")
-    return layers, channels
+    return layers, (shape if recurrent else channels)
 
 
 def fixture(directory, fault, chunk, fused):

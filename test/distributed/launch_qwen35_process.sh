@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --recurrent-only ]]; then
+    shift
+    name=qwen35_recurrent
+    runner=run_qwen35_recurrent.py
 elif [[ ${1:-} == --conv-only ]]; then
     shift
     name=qwen35_conv

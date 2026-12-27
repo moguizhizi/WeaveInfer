@@ -78,7 +78,7 @@ struct MtpEvidence : Qwen3_5Model {
     }
 };
 
-void Check(bool value, const char *why) {
+void Check(bool value, const std::string &why) {
     if (!value) throw std::runtime_error(why);
 }
 
@@ -107,17 +107,18 @@ Json Candidates(const std::vector<float> &scores, int token) {
 }
 
 /**
- * 用正式线程模型的单次完整 Prefill 生成逐层卷积历史对照。
+ * 用正式线程模型的单次完整 Prefill 生成逐层线性注意力状态对照。
  * 每段前缀使用全新上下文，直接读取活动历史，排除前缀复用和进程端分块逻辑。
  * @param model 已完成预热的同版单卡 FP16 模型。
  * @param output 独立目录，prefixes.ids 逐段提供长度和实际 Token，输出按前缀序号归档。
+ * @param recurrent 为真时读取各 V 头的 [K,V] 递归矩阵，否则读取卷积窗口。
  */
-void ExportConvHistory(Qwen3_5Model &model, const std::string &output) {
+void ExportLinearState(Qwen3_5Model &model, const std::string &output, bool recurrent) {
     Check(model.CanUseGPUForward(), "thread GPU forward unavailable");
     const auto vocab = model.weight.weight.at(Qwen3_5Model::language_prefix + "embed_tokens.weight").dims.at(0);
     std::ifstream source(output + "/prefixes.ids");
     int prefixes = 0;
-    Check(bool(source >> prefixes) && prefixes > 0, "missing convolution reference inputs");
+    Check(bool(source >> prefixes) && prefixes > 0, "missing linear attention reference inputs");
     for (int index = 0; index < prefixes; ++index) {
         int count = 0;
         Check(bool(source >> count) && count >= 2 && count <= 2048, "invalid reference prefix length");
@@ -139,13 +140,31 @@ void ExportConvHistory(Qwen3_5Model &model, const std::string &output) {
         const auto result = model.ForwardGPU(1, ids, {nullptr}, {&pos}, {count}, caches,
                                              {cfg}, LastTokensManager(1, 64));
         Check(result.size() == 1 && cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess,
-              "thread convolution reference forward failed");
+              "thread linear attention reference forward failed");
 
         std::ofstream raw;
         raw.exceptions(std::ios::failbit | std::ios::badbit);
         raw.open(output + "/prefix_" + std::to_string(index) + ".bin", std::ios::binary);
         for (int layer = 0; layer < model.block_cnt; ++layer) {
             if (!model.IsLinearAttentionLayer(layer)) continue;
+            if (recurrent) {
+                const auto &state = ctx.pastKeyValues.at(layer).second;
+                const auto &dims = state.dims;
+                Check(state.isLinearAttention && !state.isPagedKVCache && !state.isLinearAttentionTransposed &&
+                      state.dataDevice == DataDevice::CUDA && state.cudaData && state.dataType == DataType::FLOAT16 &&
+                      dims.size() == 4 && dims[0] == 1 && dims[1] > 0 && dims[2] > 0 && dims[3] > 0 &&
+                      state.GetBytes() == uint64_t(dims[1]) * dims[2] * dims[3] * sizeof(uint16_t),
+                      "unexpected thread recurrent matrix at layer " + std::to_string(layer));
+                std::vector<char> data(state.GetBytes());
+                Check(cudaMemcpy(data.data(), state.cudaData, data.size(), cudaMemcpyDeviceToHost) == cudaSuccess,
+                      "cannot read thread recurrent matrix at layer " + std::to_string(layer));
+                const uint64_t header[] = {uint64_t(layer), uint64_t(count), uint64_t(dims[1]),
+                                           uint64_t(dims[2]), uint64_t(dims[3]), uint64_t(state.isLinearAttentionTransposed)};
+                raw.write(reinterpret_cast<const char *>(header), sizeof(header));
+                raw.write(data.data(), data.size());
+                continue;
+            }
+
             const auto &history = ctx.pastKeyValues.at(layer).first;
             Check(history.isLinearAttention && history.dataDevice == DataDevice::CUDA && history.cudaData &&
                   history.dataType == DataType::FLOAT16 && history.dims.size() == 3 &&
@@ -375,8 +394,10 @@ void ExportStates(Qwen3_5Model &model, const std::vector<int> &tokens, const std
 int main(int argc, char **argv) {
     const bool convReference = argc == 5 && std::string(argv[1]) == "reference" &&
                                std::string(argv[4]) == "conv_tp1";
+    const bool recurrentReference = argc == 5 && std::string(argv[1]) == "reference" &&
+                                    std::string(argv[4]) == "recurrent_tp1";
     const bool processReference = argc == 5 && std::string(argv[1]) == "reference" &&
-                                  (convReference || std::string(argv[4]) == "process_tp1");
+                                  (convReference || recurrentReference || std::string(argv[4]) == "process_tp1");
     const bool mtpBoundary = argc == 8 && std::string(argv[4]) == "mtp_boundary";
     const bool boundary = mtpBoundary || (argc == 8 && std::string(argv[4]) == "boundary");
     const bool repeated = argc == 5 && std::string(argv[4]) == "mtp_repeat";
@@ -421,8 +442,8 @@ int main(int argc, char **argv) {
         Check(GetPageLen() == 128, "unexpected final page size");
         std::cout << "Qwen3.5 层数 " << q->block_cnt << " 页长 " << GetPageLen() << std::endl;
 
-        if (convReference) {
-            ExportConvHistory(*q, output);
+        if (convReference || recurrentReference) {
+            ExportLinearState(*q, output, recurrentReference);
             return 0;
         }
 

@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --http-admission-only ]]; then
+    shift
+    name=http_admission
+    runner=run_http_admission.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io

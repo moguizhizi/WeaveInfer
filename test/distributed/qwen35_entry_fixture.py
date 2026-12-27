@@ -50,8 +50,9 @@ def concurrent(channel, model, report, cache):
             send(channel, dict(token(b), **bad[case]))
             reader.read(1)
             return
-        send(channel, token(a))
-        if case not in ("mux_cancel", "mux_reject"):
+        if a.get("stream_tokens"):
+            send(channel, token(a))
+        if b.get("stream_tokens") and case not in ("mux_cancel", "mux_reject"):
             send(channel, token(b))
         if case in ("mux_cancel", "mux_observer", "mux_reject"):
             cancel = case != "mux_reject"

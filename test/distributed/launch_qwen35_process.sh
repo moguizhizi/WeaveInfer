@@ -25,6 +25,10 @@ elif [[ ${1:-} == --ahead-only ]]; then
     shift
     name=generation_ahead
     runner=run_generation_ahead.py
+elif [[ ${1:-} == --ahead-stop-only ]]; then
+    shift
+    name=generation_stops
+    runner=run_generation_stops.py
 elif [[ ${1:-} == --decode-mapping-only ]]; then
     shift
     name=qwen35_decode_mapping

@@ -129,8 +129,15 @@ def collect_device(args, directory, row):
     vocab = cfg.get("text_config", cfg)["vocab_size"]
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
     lengths = [3, 132] if row["case"] == "round_mixed_gpu" else [3, 5, 7]
+    stop_first = row["case"] == "ahead_eos_gpu"
+    if stop_first:
+        # A 至少经过三块 Prefill，使 B、C 有时间加入同一运行集合。
+        lengths = [35, 5, 7]
     requests = [dict(token_ids=[3 + i + j % 23 for j in range(n)], max_new_tokens=6, temperature=0,
                      top_k=0, top_p=1, eos_token_ids=[]) for i, n in enumerate(lengths)]
+    if stop_first:
+        for peer in requests[1:]:
+            peer["max_new_tokens"] = 12
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
                WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
     # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
@@ -155,6 +162,10 @@ def collect_device(args, directory, row):
         row["ready"] = session.ready
         require(session.ready.get("continuous_batching") == 1 and session.ready["backend"] == QWEN35_BACKEND,
                 "batching unavailable")
+        if stop_first:
+            calibration = row["calibration"] = session.generate(dict(requests[0], max_new_tokens=1))
+            require(len(calibration["token_ids"]) == 1, "missing EOS calibration")
+            requests[0]["eos_token_ids"] = list(calibration["token_ids"])
         row["solo"] = [run(i, False) for i in range(len(requests))]
         jobs = [pool.submit(run, i, True) for i in range(len(requests))]
         row["batch"] = [job.result() for job in jobs]
@@ -170,10 +181,7 @@ def audit_device(directory, vocab, tokenizer, row):
      * @param tokenizer 本地分词器，只解码已生成的 Token。
      * @param row 用例结果，保留每个请求独立的判定等级及差异。
      */"""
-    import numpy as np
-    from generation_alignment import compare_generation_all
     from run_generation_budget import audit_budget, audit_continuations, check_frames
-    from qwen35_batch import SAMPLE
 
     log = (directory / "session" / "native.stderr.log").read_text()
     loaded = row["ready"]["startup_attempts"][-1]
@@ -190,6 +198,21 @@ def audit_device(directory, vocab, tokenizer, row):
         require(any(0 < p < n for n, p, _ in frames), "no mixed frame")
     else:
         require(any(n == 3 and p == 0 for n, p, _ in frames), "no three-request Decode")
+    audit_samples(directory, vocab, tokenizer, row)
+
+
+def audit_samples(directory, vocab, tokenizer, row, *, stop_first=False):
+    """/**
+     * 按请求 UUID 和生成步逐行比对正式采样记录，拒绝跨请求错配和多余采样。
+     * @param directory 本次运行的独立证据目录。
+     * @param vocab 实际有效词表长度。
+     * @param tokenizer 本地解码器。
+     * @param row 保存原始请求、输出和各请求独立的接受等级。
+     * @param stop_first 首步停止专项仅允许第一个请求命中 EOS，单独检查校准记录。
+     */"""
+    import numpy as np
+    from generation_alignment import compare_generation_all, validate_output
+    from qwen35_batch import SAMPLE
 
     samples = {}
     for path in directory.glob("sample_*.bin"):
@@ -211,8 +234,14 @@ def audit_device(directory, vocab, tokenizer, row):
             steps.append(dict(token_id=token, logits=scores.tolist()))
         return dict(output, steps=steps, text=tokenizer.decode(output["token_ids"]))
 
-    row["comparisons"] = [compare_generation_all(record(batch), record(solo))
-                          for batch, solo in zip(row["batch"], row["solo"], strict=True)]
+    if stop_first:
+        calibration = row["calibration"]
+        validate_output(record(calibration), 5)
+        request = row["batch"][0]["request"]
+        require(calibration["request"] == dict(request, max_new_tokens=1, eos_token_ids=[]) and
+                calibration["token_ids"] == request["eos_token_ids"], "wrong EOS calibration")
+    row["comparisons"] = [compare_generation_all(record(batch), record(solo), first_eos=stop_first and i == 0)
+                          for i, (batch, solo) in enumerate(zip(row["batch"], row["solo"], strict=True))]
     require(not samples and all(r["status"] == "PASS" for r in row["comparisons"]), "generation mismatch or extra rows")
 
 

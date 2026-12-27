@@ -247,6 +247,8 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     if len(fixtures) + len(host) + len(device) > 50:
         parser.error("单个脚本用例总数超过 50")
     cases = fixtures if args.fixtures_only else (device if args.model else host)
+    if not cases:
+        parser.error("所选模式没有用例，请选择有对应检查的模式")
     backend = "python/fixture" if args.fixtures_only else ("process/TP1" if args.model else "C++/host")
     meta = dict(report_title=title, expected_case_count=len(cases),
                 report_description=backend + "。逐请求生成接受等级和缓存差异见 JSON。", model=str(args.model),

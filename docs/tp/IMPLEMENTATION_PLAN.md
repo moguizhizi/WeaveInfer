@@ -113,6 +113,7 @@ flowchart TD
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
 | Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。当前 Worker 同步取回 ID，设备端直接衔接和多卡广播属于阶段 7。显存管理器先托管采样缓冲，权重和页池独立管理 |
+| 批次结果归属 | C++ Worker 按[提交时的请求映射](#qwen35-batch-ownership)核对进度、采样行和上下文，整批成功后更新主机记录 | 同步路径覆盖混排、换序和成员增减，实际异步完成由 [TP-04B11](../../project/TODO.md#tp-04b11) 跟踪 |
 | 资源归还 | C++ 在本卡确认访问结束后核对归属，销毁指定上下文，再核对物理页池后发回执 | Qwen3.5 关闭前缀复用时检查独占的线性状态和 K、V 页，保留其他活动请求的引用。见[单卡请求回收](#qwen35-request-release) |
 | 其他入口与平台 | 旧 Qwen3、Qwen2 MoE 进程指令保留。量化、多模态、CPU 混合、非 CUDA、DP/EP 和 PD 仍依赖各自原有路径 | 覆盖模型工厂、服务、直接调用、打包与动态库依赖后，再按阶段 9、10 切换和删除 |
 | 构建与验收 | CMake 声明原生目标。Bash 后台启动，Python 调用已有产物、比对并归档 | [主机侧构建](../../project/TODO.md#tp-04a1)与 [CUDA 构建](../../project/TODO.md#tp-04a2)分别留证。任一失败均保留原始日志 |
@@ -478,4 +479,37 @@ test/distributed/launch_qwen35_process.sh --cache-failure-only --build "$BUILD" 
 test/distributed/launch_qwen35_process.sh --release-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --release-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```
+
+<a id="qwen35-batch-ownership"></a>
+
+### 4.16 批次换序与增减后的请求状态归属
+
+[TP-04E1](../../project/TODO.md#tp-04e1) 落实[图 107](QWEN35_PROCESS_MIGRATION.md#fig-hybrid-request-isolation)。同一请求换到另一行时，沿用自己的缓存、已计算长度和上次采样结果。即便新请求占用相同的批内位置，旧结果也不能更新它。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [批次映射](../../src/distributed/executor_batch.h) | C++ 按提交顺序保存 UUID、资源代次、本卡上下文、执行阶段、起点、长度与生成步。Decode 输入按 Decode 项紧凑排列，采样行按需要采样的项紧凑排列。中间 Prefill 分块不占采样行 |
+| [公共 Worker](../../src/distributed/executor_worker.cpp) | C++ 先检查整批身份、进度及采样行，再调用已有的 [CUDA C++ 贪心采样](../../src/distributed/executor_sampling.cu)。采样完成后再次核对所有目标，统一更新 Worker 的主机记录。任何一项失败都不提交本批主机进度。设备缓存可能已有写入，沿用[故障隔离](#qwen35-cache-failure)，禁止原地重试 |
+| [主机检查与正式进程组](../../test/distributed/qwen35_index_check.cpp) | C++ 主机用例向实际回填函数提供模拟结果。设备用例经正式进程组在同一稠密 TP1 Worker 上执行混排和独立对照，使用 FP16、Eager、贪心采样，关闭前缀共享和 MTP。状态查询仅供验收 |
+| [证据核对](../../test/distributed/qwen35_batch.py) | Python 按请求关联索引、有效进度、前向输入和采样 ID，NumPy 逐层核对有效 K、V、卷积历史与递归矩阵。逐请求执行 exact、top5、top5_near_tie 三级规则。只比较输入历史相同的张量，记录跳过的区间。两侧仍各自检查历史 KV 未被改写、形状、有限性和归属 |
+| [后台启动](../../test/distributed/launch_qwen35_process.sh)与[用例](../../test/distributed/run_qwen35_batch.py) | Bash 分开启动合成、主机和设备检查。Python 保存原始证据及四种格式的报告。仅设备验收设置 `WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR`，各采样行的完整 FP32 分数留在 Worker 本地文件中，多项应答仍只回传采样 ID 和必要的执行信息 |
+
+混排按下表执行。A 和 A2 使用同一 UUID，资源代次分别为 1 和 2，输入不同。B 在两者交替期间保持活动。括号中为本轮计算的 Token 数量。
+
+| 轮次 | 第一项 | 第二项 | 核对重点 |
+| --- | --- | --- | --- |
+| 1 | A Prefill（127） | — | 记录首次采样 |
+| 2 | B Prefill（64） | A Decode（1） | B 仍在分块，唯一采样行属于 A |
+| 3 | A Decode（1） | B Prefill（64） | 交换位置，A 跨页，B 完成输入 |
+| 4 | B Decode（1） | — | A 退出，B 独立跨页 |
+| 5 | B Decode（1） | A2 Prefill（127） | A2 加入，重复结束旧代次不能清理 A2 |
+| 6 | A2 Decode（1） | — | B 退出，A2 从自身的采样结果续算 |
+
+随后为三条输入分别创建独立上下文，以相同的分块和生成长度逐个执行。共核对 18 个前向区间、16 个采样结果。专属张量数值差异保留 WARNING 和首次分歧。旧 KV 被改写、证据缺失或映射错误直接判失败。当前 Worker 同步消费完成句柄，主机模拟的迟到结果与[实际异步完成](../../project/TODO.md#tp-04b11)分开验收。
+
+```bash
+test/distributed/launch_qwen35_process.sh --batch-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --batch-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --batch-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```

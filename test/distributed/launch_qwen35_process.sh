@@ -9,21 +9,35 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --config-only ]]; then
+    shift
+    name=qwen35_config
+    runner=run_qwen35_config.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"
 mkdir "$dir"
 export PYTHONPATH="$PWD/tools${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
 cmd=(python3 "$PWD/test/distributed/$runner" "$@" --output "$dir")
 printf '%q ' "${cmd[@]}" >"$dir/command.txt"
 printf '\n' >>"$dir/command.txt"
-nohup bash -c '
+nohup setsid bash -c '
     dir=$1
     shift
+    echo "$$" >"$dir/pid"
     "$@"
     code=$?
     printf "%d\n" "$code" >"$dir/exit_code"
     exit "$code"
 ' launcher "$dir" "${cmd[@]}" </dev/null >"$dir/stdout.log" 2>"$dir/stderr.log" &
-echo "$!" >"$dir/pid"
+pid=$!
+until [[ -s "$dir/pid" ]]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+        [[ -s "$dir/pid" ]] && break
+        echo "启动失败，检查 $dir/stderr.log" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
 echo "$dir"

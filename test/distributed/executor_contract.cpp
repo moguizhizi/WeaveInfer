@@ -3,6 +3,7 @@
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
+#include <initializer_list>
 #include <iostream>
 #include <random>
 #include <sys/eventfd.h>
@@ -52,6 +53,118 @@ void CheckCheckpoint(const std::string &name, const std::string &directory) {
         return;
     }
     if (!reason.empty()) throw std::runtime_error("invalid checkpoint accepted");
+}
+
+/**
+ * 对照两层夹具中的原始张量检查每段切片，区分文件字节偏移与逻辑通道范围。
+ * @param layout 正式加载器发布的本卡计划。
+ * @param name 带命名空间的张量名。
+ * @param axis 预期切分轴，0 为行，1 为列。
+ * @param expected 按拼接顺序列出的全局起点与长度，单位为元素。
+ */
+void CheckRanges(const qwen35::DenseLayout &layout, const std::string &name, uint32_t axis,
+                 std::initializer_list<qwen35::Slice> expected) {
+    const auto &tensor = layout.tensors.at(name);
+    if (tensor.axis != axis || tensor.ranges.size() != expected.size() ||
+        tensor.dtype != "BF16" || tensor.file.empty() || tensor.offset <= 8)
+        throw std::runtime_error("invalid tensor metadata: " + name);
+    size_t i = 0;
+    for (const auto &part : expected) {
+        const auto &actual = tensor.ranges[i++];
+        if (actual.begin != part.begin || actual.count != part.count)
+            throw std::runtime_error("unexpected tensor slice: " + name + " segment " + std::to_string(i));
+    }
+}
+
+/**
+ * 从真实文件头生成稠密模型计划，逐卡核对混合层序、位置编码、词表绑定和投影切分。
+ * @param name 用例名，拒绝用例必须匹配指定原因并保留先前计划。
+ * @param directory 本次用例独占的 HF 小模型目录。
+ */
+void CheckQwen35Config(const std::string &name, const std::string &directory) {
+    const std::map<std::string, std::string> cases{
+        {"cfg_flat", ""}, {"cfg_interval", ""}, {"cfg_reverse", ""}, {"cfg_rope", ""},
+        {"cfg_untied", ""}, {"cfg_tp2_rank0", ""}, {"cfg_tp2_rank1", ""}, {"cfg_tp2_groups", ""},
+        {"cfg_null_text", "invalid text_config"}, {"cfg_unknown", "expected dense Qwen3.5"},
+        {"cfg_outer_moe", "without experts"}, {"cfg_text_moe", "without experts"},
+        {"cfg_quant", "unquantized"}, {"cfg_bad_dim", "invalid integer hidden_size"},
+        {"cfg_conflict", "conflicting Qwen3.5 parameter: hidden_size"},
+        {"cfg_tie", "conflicting Qwen3.5 parameter: tie_word_embeddings"},
+        {"cfg_theta", "invalid Qwen3.5 rope_theta"}, {"cfg_odd", "invalid Qwen3.5 rotary dimension"},
+        {"cfg_sections", "mrope_section does not cover"}, {"cfg_scaling", "unsupported Qwen3.5 rope_type"},
+        {"cfg_heads", "incompatible attention layout"}, {"cfg_layer_count", "layer_types length mismatch"},
+        {"cfg_wrong_layer", "unexpected attention weights"}, {"cfg_experts", "unexpected expert weights"},
+        {"cfg_ambiguous", "ambiguous Qwen3.5 text weight prefix"},
+        {"cfg_extra_layer", "invalid Qwen3.5 layer index"}, {"cfg_mixed_prefix", "mixed Qwen3.5 text"},
+        {"cfg_conflict_theta", "conflicting Qwen3.5 parameter: rope_theta"},
+        {"cfg_tp2_limit", "TP=2 exceeds linear K heads=1"}, {"cfg_bad_rank", "invalid Qwen3.5 rank/world"}
+    };
+    const auto &expected = cases.at(name);
+    LoadParams p{};
+    p.modelType = "qwen3_5";
+    p.modelDir = directory;
+    if (name.rfind("cfg_tp2_", 0) == 0) p.parallel.world = 2;
+    if (name == "cfg_tp2_rank1" || name == "cfg_tp2_groups" || name == "cfg_bad_rank") p.parallel.rank = 1;
+    qwen35::DenseLayout layout;
+    layout.prefix = "previous";
+    ModelInfo plan{};
+    try {
+        plan = qwen35::ReadPlan(p, layout);
+    } catch (const std::exception &error) {
+        if (expected.empty() || std::string(error.what()).find(expected) == std::string::npos) throw;
+        Require(layout.prefix == "previous" && layout.tensors.empty());
+        std::cerr << "expected rejection: " << error.what() << std::endl;
+        return;
+    }
+    if (!expected.empty()) throw std::runtime_error("invalid plan accepted");
+
+    const auto &c = layout.config;
+    const auto &prefix = layout.prefix;
+    Require(prefix == (name == "cfg_flat" ? "model." : "model.language_model."));
+    Require(plan.layerPlanId == c.layers && c.layers == (name == "cfg_reverse" ? "FL" : "LF"));
+    Require(c.hidden == 8 && c.headDim == 4 && c.mlp == 12 && c.maxPositions == 2048 && c.kernel == 4);
+    Require(c.tied == (name != "cfg_untied" && name != "cfg_tp2_rank1") &&
+            layout.tensors.size() == (c.tied ? 27 : 28));
+    const auto embedding = prefix + "embed_tokens.weight";
+    Require(layout.output == (c.tied ? embedding : "lm_head.weight"));
+    if (name == "cfg_rope") {
+        Require(c.rotaryDim == 4 && c.theta == 10000000 && c.rotaryFactor == 1 &&
+                c.sections == std::array<uint32_t, 3>{1, 0, 1} && c.ropeType == "linear" && c.ropeScale == 2);
+    } else {
+        Require(c.rotaryDim == 2 && c.theta == 10000 && c.ropeType == "default" && c.ropeScale == 1);
+    }
+
+    const auto rank = p.parallel.rank;
+    const bool tp2 = p.parallel.world == 2;
+    Require(plan.vocabSize == (tp2 ? 15 : 16) && plan.vocabBegin == 8 * rank &&
+            plan.vocabCount == (tp2 ? 8 - rank : 16));
+    CheckRanges(layout, embedding, 0, {{plan.vocabBegin, plan.vocabCount}});
+    CheckRanges(layout, layout.output, 0, {{plan.vocabBegin, plan.vocabCount}});
+    const auto full = prefix + "layers." + std::to_string(c.layers.find('F')) + ".self_attn.";
+    const auto linear = prefix + "layers." + std::to_string(c.layers.find('L')) + ".linear_attn.";
+    CheckRanges(layout, full + "q_norm.weight", 0, {{0, 4}});
+    const uint32_t values = name == "cfg_tp2_groups" ? 2 : 1;
+    CheckRanges(layout, linear + "norm.weight", 0, {{0, 4 / values}});
+    if (!tp2) {
+        CheckRanges(layout, linear + "in_proj_qkv.weight", 0, {{0, 4}, {4, 4}, {8, 8}});
+        return;
+    }
+
+    const uint32_t kv = name == "cfg_tp2_groups" ? 4 : 0;
+    CheckRanges(layout, full + "q_proj.weight", 0, {{8 * rank, 8}});
+    CheckRanges(layout, full + "k_proj.weight", 0, {{kv, 4}});
+    CheckRanges(layout, full + "v_proj.weight", 0, {{kv, 4}});
+    CheckRanges(layout, full + "o_proj.weight", 1, {{4 * rank, 4}});
+    for (auto tensor : {"in_proj_qkv.weight", "conv1d.weight"})
+        CheckRanges(layout, linear + tensor, 0, {{2 * rank, 2}, {4 + 2 * rank, 2}, {8 + 4 * rank, 4}});
+    for (auto tensor : {"in_proj_a.weight", "in_proj_b.weight", "dt_bias", "A_log"})
+        CheckRanges(layout, linear + tensor, 0, {{rank * values, values}});
+    CheckRanges(layout, linear + "in_proj_z.weight", 0, {{4 * rank, 4}});
+    CheckRanges(layout, linear + "out_proj.weight", 1, {{4 * rank, 4}});
+    const auto mlp = prefix + "layers.0.mlp.";
+    CheckRanges(layout, mlp + "gate_proj.weight", 0, {{6 * rank, 6}});
+    CheckRanges(layout, mlp + "up_proj.weight", 0, {{6 * rank, 6}});
+    CheckRanges(layout, mlp + "down_proj.weight", 1, {{6 * rank, 6}});
 }
 
 /**
@@ -470,6 +583,7 @@ int main(int argc, char **argv) {
     if (argc != 2 && argc != 3) return 2;
     try {
         if (argc == 3 && std::string(argv[1]).rfind("generation_", 0) == 0) CheckGeneration(argv[1], argv[2]);
+        else if (argc == 3 && std::string(argv[1]).rfind("cfg_", 0) == 0) CheckQwen35Config(argv[1], argv[2]);
         else if (argc == 3) CheckCheckpoint(argv[1], argv[2]);
         else Run(argv[1]);
         std::cout << "{\"status\":\"PASS\",\"backend\":\"process/contract\"}\n";

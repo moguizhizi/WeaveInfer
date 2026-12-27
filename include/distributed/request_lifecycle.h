@@ -40,6 +40,14 @@ public:
     FinishReason Reason() const { return reason; }
     std::optional<Phase> CurrentPhase() const { return phase; }
     Resource ResourceAt(size_t rank) const { return resources.at(rank).status; }
+    /** 请求在创建时绑定的参与卡数，抢占后重新分配也保持不变。 */
+    size_t Participants() const { return resources.size(); }
+    /** 复核已记录的本代占用，不发起查询，也不要求 Worker 额外同步。 */
+    bool AllInUse() const {
+        return std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+            return !entry.pending && entry.status == Resource::InUse;
+        });
+    }
     /** 返回输入与输出进度副本。重新分配时输入进度从头恢复，输出步号保留。 */
     Progress Counts() const { return progress; }
     /** 本次准入需要作为输入的历史长度。重算时包含抢占前所有已接受输出。 */
@@ -98,9 +106,7 @@ public:
         if (HasPendingStep() || progress.planned != progress.computed ||
             promptLength + progress.generated > std::numeric_limits<uint32_t>::max())
             throw std::logic_error("request not at a recoverable boundary");
-        if (std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
-                return entry.pending || entry.status != Resource::InUse;
-            })) throw std::logic_error("request allocation incomplete");
+        if (!AllInUse()) throw std::logic_error("request allocation incomplete");
 
         for (auto &entry : resources) entry.resumeReady = false;
         phase.reset();
@@ -108,14 +114,16 @@ public:
     }
 
     /**
-     * 为单卡重算路径构造已正式抢占的本代释放指令。仅协调线程在同步提交前调用。
-     * @return 带已确认进度的独立计划。未分配、已确认保留、已释放或多卡请求均拒绝。
+     * 为重算路径构造已正式抢占的本代释放指令。整组共用同一已确认进度。
+     * @return 带已确认进度的独立计划。任一卡未分配、已确认保留或已归还时禁止整组释放。
      */
     ExecutorCommand PlanPreemptRelease() const {
         Require(State::Waiting);
-        if (resources.size() != 1 || resources.front().status != Resource::InUse ||
-            resources.front().resumeReady || HasPendingStep() || progress.planned != progress.computed)
-            throw std::logic_error("no preempted TP1 allocation to release");
+        if (!AllInUse() || HasPendingStep() || progress.planned != progress.computed ||
+            std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.resumeReady;
+            }))
+            throw std::logic_error("no complete preempted allocation to release");
 
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
         cmd.release = ReleasePoint{progress.computed, progress.generated};
@@ -316,6 +324,27 @@ public:
      */
     bool Released(const RequestKey &ack, size_t rank) {
         return ConfirmRelease(ack, rank, Resource::Quiescent);
+    }
+
+    /**
+     * 在通信层已经核对每张卡的最终零占用回执后登记本代归还。
+     * @param ack 已核实的组级请求键。迟到或重复回执不能再次归还，也不能覆盖部分已知状态。
+     */
+    void GroupReleased(const RequestKey &ack) {
+        CheckKey(ack);
+        if (std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.status == Resource::Released;
+            })) return;
+        if (!AllInUse()) throw std::logic_error("incomplete group release");
+        for (size_t rank = 0; rank < resources.size(); ++rank) {
+            Quiescent(ack, rank);
+            Released(ack, rank);
+        }
+    }
+
+    /** 将当前代次未确认的参与卡全部隔离，已经归还的资源保持原状态。 */
+    void GroupLost() {
+        for (size_t rank = 0; rank < resources.size(); ++rank) Lost(key, rank);
     }
 
     /** 仅在核实本代资源已经归还后使用。通信恢复或超时本身不构成证据。 */

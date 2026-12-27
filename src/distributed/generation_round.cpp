@@ -88,7 +88,7 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
 }
 
 /**
- * 严格核实单卡初始化或归还的资源证据。提交失败或回执不完整时隔离会话。
+ * 严格核实本副本所有参与卡的初始化或归还证据。提交失败或回执不完整时隔离会话。
  * @param cmd 首块准入或已结束代次的归还命令。准入时仍在遍历等待队列，不能重入交接。
  * @param events 归还期间接收本副本的新事件，不重新组批。
  */
@@ -104,7 +104,9 @@ void ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEven
         reply = backend.submit(cmd, GenerationInput{});
     }
 
-    if (!reply || (reply->vocab && reply->vocab != confirmed.vocab) || reply->computed || reply->usage.pages ||
+    if (!reply || !reply->HasUsageFrom(backend.ranks) ||
+        ((backend.ranks > 1 || reply->vocab) && reply->vocab != confirmed.vocab) ||
+        reply->computed || reply->usage.pages ||
         reply->usage.slots != (begin ? 1u : 0u) || (!begin && reply->usage.bytes))
         throw std::runtime_error("unconfirmed request resource change");
 }
@@ -130,8 +132,7 @@ void ProcessGeneration::PreemptLatest(const GenerationEvents &events) {
 
     request.Preempt(key);
     Control(request.PlanPreemptRelease(), events);
-    request.Quiescent(key, 0);
-    request.Released(key, 0);
+    request.GroupReleased(key);
     if (Stopped(item, events)) {
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
         if (request.Status() != RequestLifecycle::State::Finished)
@@ -232,9 +233,9 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                     guard.deadlineNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         item.ticket.deadline.time_since_epoch()).count();
             }
-            request.AllocationSubmitted(begin.key, 0);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
             Control(begin, events);
-            request.Allocated(begin.key, 0);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
             plan(order, &available, nullptr);
             return true;
         });
@@ -260,11 +261,10 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events) {
         end.reason = request.Reason();
         try {
             Control(end, events);
-            request.Quiescent(end.key, 0);
-            request.Released(end.key, 0);
+            request.GroupReleased(end.key);
         } catch (...) {
             cleanupError = std::current_exception();
-            request.Lost(end.key, 0);
+            request.GroupLost();
             last.emplace(request);
             if (events.cleanupFailed) events.cleanupFailed(item.sequence, item.error);
             throw;
@@ -339,7 +339,8 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
-        if (reply.vocab != confirmed.vocab || reply.computed != cmd.start + cmd.count ||
+        if (!reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
+            reply.computed != cmd.start + cmd.count ||
             reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
@@ -398,7 +399,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
  * @param events 回调仅借用到本次调用结束。执行或归还结果不明时停止调度，由外层隔离进程组。
  */
 void ProcessGeneration::Advance(const GenerationEvents &events) {
-    if (!loaded || uncertain || !backend.batch || backend.ranks != 1 || backend.fusedPrefill || backend.sample ||
+    if (!loaded || uncertain || !backend.batch || backend.fusedPrefill || backend.sample ||
         !ResidentLimit().pages || !confirmed.vocab || !events.done)
         throw std::logic_error("continuous generation unavailable");
 
@@ -449,7 +450,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }
-            item.request.Execute(cmd.key, 0, cmd.phase);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) item.request.Execute(cmd.key, rank, cmd.phase);
             item.request.Submitted(cmd);
             TraceCounts("submit", item.request, cmd);
             plans.push_back(cmd);
@@ -496,7 +497,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         uncertain = false;
     } catch (...) {
         nextRound.clear();
-        for (auto &entry : running) entry.second.request.Lost(entry.second.request.Key(), 0);
+        for (auto &entry : running) entry.second.request.GroupLost();
         throw;
     }
 }

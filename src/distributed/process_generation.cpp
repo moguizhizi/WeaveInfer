@@ -75,11 +75,11 @@ RequestId RequestUuid(const std::string &input) {
     return id;
 }
 
-/** 公共二进制协议由单卡 Worker 执行 GPU 采样，加载回执提供词表大小。 */
-GenerationBackend SingleWorker(ProcessGroup &group) {
+/** 公共二进制协议由 Worker 执行 GPU 采样，使用创建时的组规模核对每次回执。 */
+GenerationBackend WorkerBackend(ProcessGroup &group) {
     GenerationBackend backend;
-    backend.ranks = 1;
-    // 当前单卡公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
+    backend.ranks = group.Workers().size();
+    // 当前公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
     backend.residentPageTokens = 128;
     backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
         return group.ExecuteModel(cmd);
@@ -90,15 +90,17 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
     backend.batchAsync = [&group](const auto &plans, auto receipt) {
         return group.ExecuteModelBatchAsync(plans, std::move(receipt));
     };
-    backend.windowAsync = [&group](const auto &plans, auto window) {
-        return group.ExecuteWindowAsync(plans, std::move(window));
-    };
+    if (backend.ranks == 1) {
+        backend.windowAsync = [&group](const auto &plans, auto window) {
+            return group.ExecuteWindowAsync(plans, std::move(window));
+        };
+    }
     backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (!ValidSamplingParameters(options))
-            throw std::invalid_argument("invalid TP1 sampling parameters");
+            throw std::invalid_argument("invalid GPU sampling parameters");
         if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
             prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
             throw std::invalid_argument("invalid request length");
@@ -114,7 +116,7 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
                                      ScheduleCandidate schedule, AdmissionPolicy policy)
-    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization, schedule, policy) {}
+    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -130,7 +132,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
     if (!schedule.maxBatch || schedule.maxBatch > kMaxLocalRequests ||
         schedule.maxBatch > schedule.maxBatchedTokens ||
-        (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample || backend.ranks != 1)))
+        (backend.ranks > 1 && backend.windowAsync) ||
+        (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample)))
         throw std::invalid_argument("invalid generation batch capacity");
     queue = AdmissionQueue(policy);
     budget = schedule;
@@ -152,13 +155,15 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
 
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
     const auto cmd = request.PlanPreemptRelease();
+    if (group.Workers().size() != request.Participants())
+        throw std::logic_error("preempted request group size mismatch");
     try {
         // 通信层已逐项核对释放标记、原代次、进度和零占用。没有应答时绝不恢复预算。
-        group.ExecuteModel(cmd);
-        request.Quiescent(cmd.key, 0);
-        request.Released(cmd.key, 0);
+        const auto result = group.ExecuteModel(cmd);
+        if (!result.HasUsageFrom(request.Participants())) throw std::runtime_error("incomplete release");
+        request.GroupReleased(cmd.key);
     } catch (...) {
-        request.Lost(cmd.key, 0);
+        request.GroupLost();
         throw;
     }
 }
@@ -270,7 +275,7 @@ bool ProcessGeneration::MatchesNext() const {
         const auto &request = found->second.request;
         const auto counts = request.Counts();
         if (request.Status() != RequestLifecycle::State::Running || request.HasPendingStep() ||
-            request.ResourceAt(0) != RequestLifecycle::Resource::InUse || !(request.Key() == row.cmd.key) ||
+            !request.AllInUse() || !(request.Key() == row.cmd.key) ||
             counts.computed != row.cmd.start || counts.generated != row.generated) return false;
     }
     return true;
@@ -307,6 +312,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
+    if (backend.residentPageTokens && backend.ranks > 1 && cmd.op != ExecutorOp::LoadModel &&
+        !reply->HasUsageFrom(backend.ranks))
+        throw std::runtime_error("missing worker resource receipts");
     if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
         throw std::runtime_error("changed worker vocabulary");

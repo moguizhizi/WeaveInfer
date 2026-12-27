@@ -504,7 +504,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
-        (cmd.op == ExecutorOp::QueryState && (reply.token || (!aggregate && reply.usage.slots != 1))) ||
+        (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
+        (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
@@ -547,6 +548,39 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     in.Finish();
     return reply;
+}
+
+/**
+ * 逐卡核对请求初始化、独立归还、结束、清缓存或卸载的回执。按需查询不走组操作。
+ * @param cmd 原指令，抢占归还必须携带已确认的输入进度及生成步。
+ * @param messages 通信线程按连接编号收齐并检查会话与指令序号后的结果。
+ * @param world 参与本次操作的组内卡数。
+ * @return 每卡确认后返回汇总。缺失、过期或任一卡仍占用已归还资源均拒绝整次操作。
+ */
+inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const std::vector<Message> &messages,
+                                              size_t world) {
+    if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest &&
+        cmd.op != ExecutorOp::ClearCache && cmd.op != ExecutorOp::UnloadModel &&
+        !(cmd.op == ExecutorOp::ExecuteBatch && cmd.release))
+        throw std::invalid_argument("expected group control command");
+    if (!world || messages.size() != world) throw std::runtime_error("incomplete TP control replies");
+    auto result = DecodeReply(cmd, messages.front().payload);
+    if (world == 1) return result;
+
+    result.rankUsage.reserve(world);
+    result.rankUsage.push_back(result.usage);
+    for (size_t rank = 1; rank < world; ++rank) {
+        try {
+            const auto peer = DecodeReply(cmd, messages[rank].payload);
+            if (peer.vocab != result.vocab || peer.computed != result.computed)
+                throw std::runtime_error("inconsistent TP control progress");
+            result.rankUsage.push_back(peer.usage);
+        } catch (const std::exception &error) {
+            throw std::runtime_error("rank=" + std::to_string(rank) + " " + error.what());
+        }
+    }
+    if (!result.HasUsageFrom(world)) throw std::runtime_error("inconsistent TP control usage");
+    return result;
 }
 
 /**

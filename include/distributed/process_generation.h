@@ -44,8 +44,8 @@ struct GenerationCleanupFailure {
 };
 
 /**
- * 在正式抢占后同步归还单卡当前分配，保留逻辑请求及其输出进度。
- * @param group 具备独立释放能力的 TP1 进程组。
+ * 在正式抢占后同步归还本代分配，保留逻辑请求及其输出进度。
+ * @param group 具备独立释放能力、与该请求参与卡数一致的原进程组。
  * @param request 已在等待队列中的原请求。通信或回执异常时隔离本代占用并向上抛错。
  */
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
@@ -257,7 +257,7 @@ private:
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
-    /** 单卡加载时已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
+    /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
     }

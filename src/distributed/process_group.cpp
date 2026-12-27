@@ -1365,15 +1365,16 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                     auto results = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply,
                         protocol::EncodeCommand(unload), Clock::now() +
                         std::chrono::milliseconds(impl->options.operationTimeoutMs));
-                    if (results.size() != impl->children.size()) throw std::runtime_error("missing unload reply");
-                    for (const auto &result : results) protocol::DecodeReply(unload, result.payload);
+                    protocol::DecodeGroupControlReply(unload, results, impl->children.size());
                 });
             }
             if (command.op == ExecutorOp::ExecuteBatch && !command.release) {
                 auto results = protocol::DecodeGroupPlanReplies({command}, messages, impl->children.size());
                 return std::move(results.front());
             }
-            return protocol::DecodeReply(command, messages.at(0).payload);
+            if (command.op == ExecutorOp::QueryState)
+                return protocol::DecodeReply(command, messages.at(0).payload);
+            return protocol::DecodeGroupControlReply(command, messages, impl->children.size());
         } catch (const RequestQueryError &) {
             // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
             throw;

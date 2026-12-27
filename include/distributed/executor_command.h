@@ -107,7 +107,22 @@ struct ExecutorReply {
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
     std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
     uint64_t kvPages{}; ///< 单卡加载时为本卡页数。普通 TP 汇总时为各卡同等需求下的共同上限。旧单卡帧零表示未上报。
-    std::vector<ResourceUsage> rankUsage; ///< 仅协调器聚合多卡批次时按组内编号保存各卡独立占用，不回写控制帧。
+    std::vector<ResourceUsage> rankUsage; ///< 协调器聚合多卡控制或计算回执时按编号保存各卡独立占用，不回写控制帧。
     std::vector<uint64_t> rankKVPages; ///< 仅多卡加载汇总时按组内编号保存各卡同规格池上限，交给本副本调度器。
+
+    /**
+     * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。
+     * @param ranks 参与本次操作的 Worker 数，单卡直接检查原有本卡结果。
+     * @return 各卡逻辑页、槽位与汇总一致，且完全释放时各卡均无工作区占用。
+     */
+    bool HasUsageFrom(size_t ranks) const {
+        if (ranks == 1) return rankUsage.empty();
+        if (!ranks || rankUsage.size() != ranks || rankUsage.front().bytes != usage.bytes) return false;
+        for (const auto &local : rankUsage) {
+            if (local.pages != usage.pages || local.slots != usage.slots || (!usage.slots && local.bytes))
+                return false;
+        }
+        return true;
+    }
 };
 }

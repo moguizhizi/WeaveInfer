@@ -133,11 +133,12 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
  * @param model 本次独占 Worker 的稠密模型，已完成设备同步。
  * @param layout K 和 V 各自的 FP16 布局 [页数, 页长, KV 头数, 头维度]。
  * @param minimum 每池需要支持的最大服务上下文。
+ * @param pages 按本卡预算确定的每池物理页数，可以大于单请求的最低保障。
  * @param device 本 Worker 绑定的可见设备号。
  * @param trace 启用索引验收时逐池记录可用页数及物理容量。
  */
 void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
-                      const FullHistoryKV &minimum, int device, bool trace) {
+                      const FullHistoryKV &minimum, uint64_t pages, int device, bool trace) {
     Data desc(DataType::FLOAT16);
     desc.dims = {layout.heads, 1, layout.width};
     desc.dataDevice = DataDevice::CUDA;
@@ -148,14 +149,16 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
         if (model.IsLinearAttentionLayer(i)) continue;
         for (bool key : {true, false}) {
             const std::string name = "layer=" + std::to_string(i) + (key ? " part=K" : " part=V");
-            auto *pool = model.GetPagedKVCacheManager(i, key);
+            const auto index = model.ProcessKVPoolIndex(i, key);
+            auto *pool = GetPagedCacheManager(index);
             if (!pool) {
-                checkpoint::CheckFreeMemory("Qwen3.5 KV " + name, minimum.pages * minimum.pageBytes);
-                pool = AllocatePagedCacheManager(i * 2 + (key ? 0 : 1),
-                    PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, layout.pageLen, int(minimum.pages));
+                checkpoint::CheckFreeMemory("Qwen3.5 KV " + name, pages * minimum.pageBytes);
+                pool = AllocatePagedCacheManager(index,
+                    PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, layout.pageLen, int(pages));
             }
             cudaPointerAttributes attrs{};
-            if (!pool || !layout.ValidPool(*pool) || pool->isFake || pool->cudaDataBorrowed ||
+            if (!pool || pool != model.GetPagedKVCacheManager(i, key) ||
+                !layout.ValidPool(*pool) || pool->isFake || pool->cudaDataBorrowed ||
                 !addresses.insert(pool->cudaData).second ||
                 cudaPointerGetAttributes(&attrs, pool->cudaData) != cudaSuccess || attrs.device != device)
                 throw std::runtime_error("invalid Qwen3.5 startup KV storage " + name);
@@ -164,14 +167,15 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
                 std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
                 // 当前 TP1 不留固定保留页。预热结束后每个页号都应可分配。
                 minimum.CheckPool(name, pool->maxPages, 0, pool->expansionBytes);
-                if (pool->pageRefCount.size() != size_t(pool->maxPages) ||
+                if (pool->maxPages != int(pages) || pool->expansionBytes != pages * minimum.pageBytes ||
+                    pool->pageRefCount.size() != size_t(pool->maxPages) ||
                     !qwen35::ExclusivePagesMatch({}, pool->pageRefCount, pool->freePages, pool->triePages))
                     throw std::runtime_error("unconfirmed Qwen3.5 startup KV pages " + name);
             }
 
             // 融合 Decode 共用插入页号。按正式分配顺序预览，预览函数内部自行加锁。
-            auto order = pool->PrepareAppendPages(int(minimum.pages));
-            if (order.size() != minimum.pages || (!common.empty() && order != common))
+            auto order = pool->PrepareAppendPages(int(pages));
+            if (order.size() != pages || (!common.empty() && order != common))
                 throw std::runtime_error("incompatible Qwen3.5 startup KV page order " + name);
             if (common.empty()) common = std::move(order);
             if (trace)
@@ -180,6 +184,49 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
                              size_t(pool->expansionBytes));
         }
     }
+}
+
+/**
+ * 预热后在单模型、无活动请求的 TP1 Worker 内确定最终共享页池。
+ * 先保留预热工作区的实测占用。替换页池时先解除旧地址依赖，再释放并整池重建。
+ * @param model 已同步的稠密 Eager 模型，禁止用于已有回放图的实例。
+ * @param layout 本卡每个 K/V 池的页布局。
+ * @param minimum 已由模型配置计算的单请求最低保障。
+ * @param params 仅在加载期间有效的 Worker 规划接口。
+ * @param weights 已去重的权重字节数。
+ * @param states 未分配的线性状态池所需字节数。
+ * @param trace 是否逐池记录最终可用页数。
+ * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
+ */
+uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
+                       const LoadParams &params, uint64_t weights, uint64_t states, bool trace) {
+    const auto device = params.parallel.device;
+    const auto &budget = params.options.kvBudget;
+    const auto perPage = minimum.totalBytes / minimum.pages;
+    auto pages = minimum.pages;
+    PrepareStartupKV(model, layout, minimum, pages, device, false);
+    if (budget) {
+        auto available = budget(weights, states, minimum.totalBytes);
+        for (;;) {
+            const auto target = minimum.PagesWithin(available, layout.pageLen);
+            std::fprintf(stderr, "WORKER_KV_BUDGET gpu=%d current=%zu page_bytes=%zu available=%zu target=%zu\n",
+                         device, size_t(pages), size_t(perPage), size_t(available), size_t(target));
+            if (target == pages) break;
+
+            model.ResetCudaServingForKvCacheResize();
+            if (cudaDeviceSynchronize() != cudaSuccess)
+                throw std::runtime_error("Qwen3.5 cannot confirm KV resize safety");
+            ClearAllPagedCacheManagers();
+            SetMaxTokens(int(target * layout.pageLen));
+            PrepareStartupKV(model, layout, minimum, target, device, false);
+            pages = target;
+
+            // 设备分配粒度可能额外消耗预算。保留预热时的上限，复核后只能下调，不来回扩缩。
+            available = std::min(available, budget(weights, states, pages * perPage));
+        }
+    }
+    if (trace) PrepareStartupKV(model, layout, minimum, pages, device, true);
+    return pages;
 }
 
 /** GPU Worker 的稠密单卡实例。权重常驻，每个活动请求独立持有逐层状态。 */
@@ -460,7 +507,8 @@ public:
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
-            PrepareStartupKV(*q, kvLayout, minimum, p.parallel.device, !indexTraceDir.empty());
+            info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
+                                                !indexTraceDir.empty());
             recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
             convLayout = {int(channels), int(config.kernel), int(projection)};

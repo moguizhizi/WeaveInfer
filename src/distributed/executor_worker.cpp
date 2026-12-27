@@ -74,11 +74,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             const auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
+            params.options.kvBudget = [&](uint64_t weights, uint64_t states, uint64_t existing) {
+                return memory.KVBytes(startup, weights, states, existing);
+            };
             auto next = Require(candidate->LoadModel(params));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
                     !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
-                    next.capacity.slots != params.limits.slots || next.capacity.pages != params.limits.pages)
+                    next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
 
                 StateQuery query{QueryScope::Resources};
@@ -114,6 +117,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             model = std::move(next);
             executor = std::move(candidate);
             reply.vocab = model.vocabSize;
+            reply.kvPages = model.capacity.pages;
             reply.weights = std::move(model.weights);
             break;
         }

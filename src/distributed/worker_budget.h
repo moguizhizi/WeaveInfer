@@ -87,6 +87,34 @@ public:
     }
 
     /**
+     * 按本卡预热后的读数计算可供 KV 使用的总字节数，不提交托管额度。
+     * 仅抵回已确认的 KV 数据字节，分配器额外占用和工作区仍计入常驻量。
+     * @param startup 本次加载的原始计划。
+     * @param weights 实际权重字节数，作为常驻量下限。
+     * @param states 尚未分配的状态池所需字节。
+     * @param existing 已经包含在设备读数中的 KV 数据字节。
+     * @return 本卡可分配的 KV 总量。空间不足返回零，读数矛盾时抛异常。
+     */
+    uint64_t KVBytes(const WorkerStartupMemory &startup, uint64_t weights, uint64_t states,
+                     uint64_t existing) const {
+        const auto now = DeviceInfo();
+        if (used || limit || !weights || now.total != startup.before.total ||
+            startup.engineLimit > now.total || startup.before.free > now.total ||
+            startup.modelStorageLimit > startup.engineLimit || existing > now.total - now.free)
+            throw std::runtime_error("inconsistent KV startup memory readings");
+
+        const auto freeWithoutKV = now.free + size_t(existing);
+        const auto growth = startup.before.free > freeWithoutKV ? startup.before.free - freeWithoutKV : 0;
+        const auto resident = std::max(size_t(weights), growth);
+        if (resident >= startup.engineLimit || weights >= startup.modelStorageLimit) return 0;
+        const auto room = std::min(startup.engineLimit - resident, freeWithoutKV);
+        if (room <= startup.pending) return 0;
+
+        const auto available = std::min(room - startup.pending, startup.modelStorageLimit - size_t(weights));
+        return available > states ? available - states : 0;
+    }
+
+    /**
      * 预热结束后核对常驻资源，按权重和已建缓存给出占用下限。
      * 加载前后的空闲量差值还可能包含工作区和驱动开销，两种口径有重叠，只取较大者。
      * @param startup 本次加载前生成的计划。

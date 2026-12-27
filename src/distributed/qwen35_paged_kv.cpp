@@ -31,7 +31,7 @@ bool KVLayout::Valid(const Data &cache, int end) const {
 
     if (!ValidPool(*pool)) return false;
 
-    // 当前单卡各请求合计最多 16 个活动页。页号可以不连续，同一张活动页表不能重复指向同一物理页。
+    // 单个请求最多持有 16 页。物理页号可超出该范围，但同一张活动页表不能重复引用。
     for (auto it = cache.pageIndex.begin(); it != cache.pageIndex.end(); ++it) {
         if (*it < 0 || *it >= pool->maxPages || std::find(cache.pageIndex.begin(), it, *it) != it)
             return false;

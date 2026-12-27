@@ -85,6 +85,8 @@ inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
 inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
+/** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
+inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
@@ -282,7 +284,13 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put64(out, slice.columnBegin);
             Put64(out, slice.columnEnd);
         }
-    } else if (!reply.weights.empty()) {
+        if (reply.kvPages) {
+            if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128 || out.size() > kMaxPayload - 12)
+                throw std::invalid_argument("invalid loaded KV capacity");
+            Put32(out, kKVCapacity);
+            Put64(out, reply.kvPages);
+        }
+    } else if (!reply.weights.empty() || reply.kvPages) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
@@ -313,7 +321,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
-        reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) || reply.usage.pages > 16 ||
+        reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
+        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
          reply.usage.slots != 1 || (cmd.step ? reply.token >= reply.vocab : reply.token != 0))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
@@ -336,6 +345,12 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         reply.weights.reserve(slices);
         for (uint32_t i = 0; i < slices; ++i)
             reply.weights.push_back({in.Text(), in.U64(), in.U64(), in.U64(), in.U64()});
+        if (!in.Empty()) {
+            if (in.U32() != kKVCapacity) throw std::runtime_error("unknown load reply extension");
+            reply.kvPages = in.U64();
+            if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
+                throw std::runtime_error("invalid loaded KV capacity");
+        }
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");

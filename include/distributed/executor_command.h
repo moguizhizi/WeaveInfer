@@ -6,7 +6,7 @@
 
 namespace weaveinfer::distributed {
 
-/** 当前 TP1 控制协议的请求数上限。本卡共 16 页，每个可执行请求至少占一页。 */
+/** 当前 TP1 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
 
 /** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
@@ -82,5 +82,6 @@ struct ExecutorReply {
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
     std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
+    uint64_t kvPages{}; ///< 加载时本卡逐池确认的可用页数，区别于当前请求占用。兼容旧帧时零表示未上报。
 };
 }

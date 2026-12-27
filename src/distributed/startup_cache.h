@@ -81,6 +81,25 @@ struct FullHistoryKV {
     }
 
     /**
+     * 将本卡 KV 总预算向下取整到所有层、所有 K/V 池都能增加一页的边界。
+     * @param available 本卡全部同规格池共用的字节上限，包含已经分配的 KV。
+     * @param pageLength 每页位置数，页池总位置数必须可由底层有符号整数表示。
+     * @return 各池共同的物理页数。最低保障不足或布局不可表示时拒绝启动。
+     */
+    uint64_t PagesWithin(uint64_t available, uint32_t pageLength) const {
+        if (!pages || !pageBytes || !totalBytes || totalBytes % pages ||
+            (totalBytes / pages) % pageBytes || !pageLength)
+            throw std::invalid_argument("invalid KV pool geometry");
+        if (available < totalBytes)
+            throw std::runtime_error("startup KV minimum not met: kv_bytes=" + std::to_string(totalBytes) +
+                                     " available_bytes=" + std::to_string(available));
+        const auto count = available / (totalBytes / pages);
+        if (count > INT32_MAX / pageLength)
+            throw std::overflow_error("KV pool position range exceeds int32");
+        return count;
+    }
+
+    /**
      * 单独核对每个池，不允许用其他池的余量弥补不足。
      * @param name 用于定位失败的层号及 K 或 V。
      * @param capacity 物理页数。

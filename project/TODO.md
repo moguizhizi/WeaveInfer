@@ -548,13 +548,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
 | [TP-04L22f](#tp-04l22f) | [8.7.1 模型特有状态单独核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独核算模型状态槽及各池 KV 页 | 待验证 | 未验收 | 卷积历史与递归状态单独计入模型特有资源预算 |
 | [TP-04L22g](#tp-04l22g) | [8.7.1 上下文长度独立校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独检查服务上下文，待验证 | 待验证 | 未验收 | 最低 KV 页检查与上下文长度限制分别生效 |
-| [TP-04L23](#tp-04l23) | [8.7.2 副本最大可用 KV 页容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密单卡已保存最大容量，动态余量调度待接 | 待验证 | 未验收 | 分别维护立即可用容量、回收后可用容量与单个请求可使用的上限 |
+| [TP-04L23](#tp-04l23) | [8.7.2 副本最大可用 KV 页容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密同规格池已接[逐卡容量快照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity)，正式多卡待接 | 待验证 | 未验收 | 分别维护立即可用容量、回收后可用容量与单个请求可使用的上限 |
 | [TP-04L23a](#tp-04l23a) | [8.7.2 固定不可用页的扣除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-maximum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 按实际初始化容量扣除固定不可用页，避免重复扣减 |
 | [TP-04L23b](#tp-04l23b) | [8.7.2 临时占用与容量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 静态上限与运行回执分开记录，预留与淘汰待接 | 待验证 | 未验收 | 运行中请求、可淘汰缓存、回收中页面和逻辑预留不降低上限 |
-| [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 稠密单卡已上报所有同规格池共同确认的上限，多卡待接 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
-| [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密单卡同规格池已接，异构页池与多卡待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
+| [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接稠密同规格池回执及逐卡容量校验，多卡入口待接 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
+| [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接稠密同规格池逐卡比较，异构池和正式多卡待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
 | [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 单卡加载与卸载已接，在线变化待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
-| [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密单卡支持等于放行、超过拒绝，待验证 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
+| [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接逐卡等于放行、超过拒绝，多卡入口待接 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
+| [TP-04L23g](#tp-04l23g) | 副本逐卡容量与预热失败回执 | [已接 8 个 C++ 主机用例](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity) | 待编译及运行 | 未验收 | TP2、TP4 核对容量来源、需求边界、预热不足与协议或分片错误的处理 |
 | [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡首次入队前检查已接，容量变更复查待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
@@ -2798,6 +2799,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l23f"></a>
 
 **TP-04L23f｜最低需求与上限的比较边界**　四卡对应页池的上限分别为 1000、980、960、1000 页，其他条件满足时，各卡同需 959 或 960 页应通过，均需 961 页应因 Worker 2 超限而判定该副本无法承载。当前余量不足不改变这一判断。[本轮准入](#tp-04l17a)和[上下文长度校验](#tp-04l22g)分开核对。
+
+<a id="tp-04l23g"></a>
+
+**TP-04L23g｜副本逐卡容量与预热失败回执**　[主机检查器](../test/distributed/qwen35_validation.cpp)沿用 [TP-04C8f](#tp-04c8f) 的 25 项，新增各卡需求不同、恰好相等、超过一页、漏报上限、非根卡预热不足、固定槽位不足、容量与权重错误并存和错误槽数回显，共 33 项主机用例。2026-12-27 后台 `20261227T225002Z_qwen35_validation_647fb671` 仅检查 10 组 Python 输入文件，退出码 0，不计作主机或设备验收。
 
 <a id="tp-04l24"></a>
 

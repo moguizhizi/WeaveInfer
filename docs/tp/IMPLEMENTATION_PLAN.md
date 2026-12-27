@@ -1400,3 +1400,20 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [Python 帧构造](../../test/distributed/run_group_replies.py)及[C++ 主机检查器](../../test/distributed/group_replies_check.cpp) | 独立构造逐卡小端帧，检查器通过正式解码和汇总入口验证，合法帧逐字节对照编码结果，异常帧核对具体拒绝原因 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 使用 `--group-replies-only`。加 `--fixtures-only` 检查[合成帧](../../project/TODO.md#tp-04o2a6)，加 `--build <已有构建目录>` 运行[主机协议检查](../../project/TODO.md#tp-04o2a7)。本项仅覆盖普通执行回执。启动容量与请求控制回执仍需跨卡协调，保留正式多卡入口限制；提前续算只允许单卡，避免组内各卡根据独立时钟产生不一致的撤销掩码。
+
+<a id="tp-load-capacity"></a>
+
+### 7.8 按卡保存加载容量与检查预热失败
+
+按[设计第 8.7.2 节](QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages)，每张卡上报本卡逐池确认的逻辑页上限。当前稠密执行器的全注意力层 K、V 池在卡内同规格，故一张卡可以用一个值表示，通信和调度都不跨卡相加。异构层、不同页长和动态扩缩容留在原待办中。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [加载确认](../../src/distributed/weight_validation.cpp)与[进程组](../../src/distributed/process_group.cpp)，C++ | 逐卡检查容量专用帧及成功回执。多卡缺少任一卡容量时禁止就绪。所有成功回执通过模型校验后，将逐卡容量和同等需求的共同上限交给调度器 |
+| [Qwen3.5 稠密分片校验](../../src/distributed/qwen35_checkpoint.cpp)，C++ | 只跳过已明确报告容量不足的位置。用第一个成功回执识别命名前缀和共享权重，仍按原组大小及实际 Rank 验证每张成功卡。分片损坏优先按故障处理 |
+| [容量快照](../../include/distributed/generation_budget.h)与[常驻调度器](../../src/distributed/process_generation.cpp)，C++ | 仅加载后保存上限，普通计算回执不能覆盖。入队前逐卡检查，等于上限时放行。当前每卡页长与需求相同，组批时用共同上限核算动态余量。卸载成功后清空 |
+| [主机检查器](../../test/distributed/qwen35_validation.cpp)，C++ 与[用例入口](../../test/distributed/run_qwen35_validation.py)，Python | Python 构造小型权重与元数据，C++ 经真实加载回执编解码核对容量、分片与清理。沿用 Bash 后台入口 `--validation-only --build <已有构建目录>`，新增 8 项见 [TP-04L23g](../../project/TODO.md#tp-04l23g) |
+
+例如四卡上限为 1000、980、960、1000 页。各需 990、970、950、990 页时逐卡均满足。各需 960 页时也可通过，各需 961 页时第三张卡不足。没有增加逐请求查询。
+
+若一部分卡明确报告预热容量不足，另一部分卡已加载，禁止向尚未加载的卡下发全组卸载。由通信线程隔离并回收整组进程，仅在确认回收且无协议、权重等故障后允许按既有规则重试。任一卡固定槽位不足时，缩小块长无法消除该限制。此处处理已收齐的启动回执，多卡预热前的执行条件、请求控制回执和正式多卡入口仍需接入。

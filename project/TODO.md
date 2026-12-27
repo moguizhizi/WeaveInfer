@@ -654,8 +654,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04X4c](#tp-04x4c) | [8.6.4 放弃无效抢占方案](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-count) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 不得抢占全部运行中请求，无可行方案时不改变请求状态或释放资源 |
 | [TP-04X4d](#tp-04x4d) | [8.6.4 抢占后的页复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-count) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 评估时不提前释放资源，执行后按确认归还的实际页数重新调度 |
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已确认只允许七种转换，其余禁止，待实现 | 待验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
-| [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已确认 `RUNNING` 内的阶段转换，待实现 | 待验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
-| [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已确认仅 `RUNNING` 时执行阶段有效，待实现 | 待验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
+| [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已接[普通生成阶段检查](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-phase)，重算和直接恢复待接入 | 待编译及验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
+| [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已接准入、分块、提前计划与收尾失效，正式抢占待接入 | 待编译及验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
 | [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | C++ 同步写入状态与原因，归还失败独立报告，跨线程读取待接入 | 待编译及验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
 | [TP-04Z3](#tp-04z3) | [主状态与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency) | 已接逐卡分配待确认、未知状态隔离与结束条件，抢占待接入 | 待编译及验证 | 未验收 | 逐卡核对组合和准入条件。任一卡为 `UNKNOWN` 时请求进入或保持 `FINISHING` 并隔离相关资源。所有参与卡均未分配或已归还资源，且其他清理完成后才可结束 |
 | [TP-04Z4](#tp-04z4) | [执行阶段与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-resource-consistency) | 已接本卡资源就绪检查，多卡通信及独立推进待验证 | 待编译及验证 | 未验收 | 核对请求阶段与本卡资源状态的六种组合。延迟一张卡的分配，其他卡可先执行独立计算，未就绪卡不得提前访问资源。核对计算前无额外全局屏障、集合通信顺序一致 |
@@ -3087,6 +3087,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04z"></a>
 
 **TP-04Z｜执行阶段转换规则**　2026-12-23 用户确认[第 7.5 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions)的初版规则。2026-12-24 用户采纳[阶段有效性约束](#tp-04z1)，取代初版中退出运行后等待计算停止再转到 `NONE` 的处理。按[图 9](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-phase-transitions)核对同一次 `RUNNING` 内的转换。首次执行或重算从 `NONE` 进入 `PREFILL`，预填充完成且需继续生成时进入 `DECODE`。完整恢复且可直接解码时允许 `NONE → DECODE`。禁止 `DECODE → PREFILL`。具体恢复策略见 [TP-04X1](#tp-04x1)。
+
+[普通生成阶段检查](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-phase)以提示词长度划分预填充和解码。核对末块未完成、首个采样尚未接受、只恢复部分前缀时均不得提前解码。提前登记计划不能代替实际执行条件。
 
 <a id="tp-04z1"></a>
 

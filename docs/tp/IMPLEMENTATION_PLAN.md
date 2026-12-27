@@ -599,3 +599,13 @@ test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"
 [公共生成会话](../../src/distributed/process_generation.cpp)在 C++ 适配层提交分离初始化或合并首批前登记各卡分配。当前同步收尾只在收到完整有效应答后确认停止访问及归还。组级通信失败时保守隔离本次组内结果不明的资源，不重发。异步分卡上报、故障恢复查询和预算恢复由后续通信与资源管理任务接入。
 
 沿用第 5.1 节的后台检查入口。Python 主机模式新增 8 项 [C++ 契约](../../test/distributed/executor_contract.cpp)，覆盖两张卡进度不一致、取消后才收到分配确认、重复归还、故障核实和两种初始化路径的回执丢失。模拟应答模式只检查服务侧行为。
+
+<a id="lifecycle-phase"></a>
+
+### 5.3 普通生成的执行阶段
+
+[公共生成会话](../../src/distributed/process_generation.cpp)用 C++ 在创建请求时登记原始提示词长度。[生命周期模块](../../include/distributed/request_lifecycle.h)按输入位置核对本轮阶段、区间和采样步。中间 Prefill 分块不采样，末块预测第一个输出。普通 Decode 每步只处理一个位置，前向进度和上一采样步必须匹配。恢复部分前缀只能缩短预填充范围，不能凭前缀长度跳过首个有效采样。
+
+可以在当前段仍在计算时登记下一段计划。登记不推进当前执行阶段。提前准备的首个 Decode 必须等前一采样结果生效且进入解码阶段后，才能确认前向结果。兼容协议只允许首次整段 Prefill 与初始化合并，采样仍须检查本卡分配与执行阶段。
+
+第 5.1 节的 Python 主机检查入口新增 5 项 [C++ 阶段检查](../../test/distributed/executor_contract.cpp)，分别核对部分前缀恢复、分块边界、合并启动、解码步进及提前一轮计划。范围限普通自回归生成，抢占后重新准入和 MTP 分别验收。

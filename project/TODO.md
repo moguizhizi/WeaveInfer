@@ -525,7 +525,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L21i](#tp-04l21i) | [8.6.3 等待保护计时到期唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-reschedule) | 已按累计等待期限唤醒并复查，准入时核算逻辑预留 | 待编译及验证 | 未验收 | 无其他事件时也能复查保护资格，继续按原规则预留并检查准入 |
 | [TP-04L21i1](#tp-04l21i1) | [8.6.3 请求时限到达时唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-wakeup) | 稠密单卡常驻已接原始时限和到期裁决，见[协议模拟](#tp-04l21i2)和[主机检查](#tp-04l21i3) | 待编译及验证 | 未验收 | 按最近有效期限等待，检查更早的请求时限能生效且不被无关通知推迟 |
 | [TP-04L21i2](#tp-04l21i2) | [服务请求时限协议模拟](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1) | Python 正式入口与模拟协调器 | 20/20 通过 | 验收成功 | 仅验收 HTTP 与会话的时限传递、错误处理及连接复用 |
-| [TP-04L21i3](#tp-04l21i3) | [请求时限主机调度检查](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1) | 已接 8 项 C++ 主机用例 | 待编译及验证 | 未验收 | 检查最近期限、在途结果归属、诊断拆帧和归还失败隔离 |
+| [TP-04L21i3](#tp-04l21i3) | [请求时限主机调度检查](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1) | 已接 10 项 C++ 主机用例 | 待编译及验证 | 未验收 | 检查最近期限、取消后的唤醒、在途结果归属、诊断拆帧和归还失败隔离 |
 | [TP-04L21j](#tp-04l21j) | [8.6.3 副本能否继续执行的判断](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 区分副本空闲、仍有可执行请求和所有运行中请求均缺页 |
 | [TP-04L21k](#tp-04l21k) | [8.6.3 等待资源归还的超时保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-progress) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 对照有效归还、无关页池和等待超时，禁止无限等待、空转或提前复用 |
 | [TP-04L21l](#tp-04l21l) | [8.6.3 等待归还期间的事件响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 继续处理新请求、取消、超时和资源变化，不阻塞独立任务 |
@@ -2642,7 +2642,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l21i3"></a>
 
-**TP-04L21i3｜请求时限主机调度检查**　[检查器](../tools/src/tp_check.cpp)通过正式队列、生命周期和条件变量，配合主机模拟回执检查等待中插入更早时限、在途超时与同批交付、首次准入前到期、取消优先、同刻索引和抢占重排、纳秒字段、诊断拆帧、归还错误。按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1)独立记录各例。
+**TP-04L21i3｜请求时限主机调度检查**　[检查器](../tools/src/tp_check.cpp)通过正式队列、生命周期和条件变量，配合主机模拟回执检查等待中插入更早时限、在途超时与同批交付、首次准入前到期、取消优先、同刻索引和抢占重排、纳秒字段、诊断拆帧、归还错误。新增普通计算在途取消和诊断拆帧间取消两例，确认下一次等待只取有效同伴的截止时间，原回执确认前不交付、不释放。按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1)独立记录各例。
 
 <a id="tp-04l21j"></a>
 

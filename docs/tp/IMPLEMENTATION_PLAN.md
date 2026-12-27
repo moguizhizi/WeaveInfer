@@ -1050,7 +1050,7 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 只向声明 `request_deadline=monotonic_ns` 的并发会话发送外层 `deadline_ns`。同一 Linux 主机上按单调时钟的绝对纳秒值传正整数文本，避免 JSON 浮点精度损失。未声明能力时沿用取消通知 |
 | [服务队列](../../tools/src/tp_generation_queue.h)和[回执](../../tools/src/tp_generate.cpp)，C++ | 在入队前严格解析时限，最大有符号 64 位数留给无时限标记。到期回执关联原请求、原始截止时间、实际准入情况与已交付的生成步骤 |
 | [排队索引](../../include/distributed/admission_queue.h)和[生成协调](../../src/distributed/process_generation.cpp)，C++ | 直接取出时限最早的等待请求，独立于准入顺序和搜索范围。首次准入前到期不发设备指令。抢占已归还的请求保留原输出和准入记录 |
-| [逐轮执行](../../src/distributed/generation_round.cpp)，C++ | 检查活动请求。按[结束原因优先级](QWEN35_PROCESS_MIGRATION.md#finish-reason)统一裁决，提交前撤回过期计划，诊断拆帧逐帧复查。在途结果仍校验整批回执，忽略已到期请求的迟到输出，继续交付同批有效结果。确认归还后才复用资源 |
+| [逐轮执行](../../src/distributed/generation_round.cpp)，C++ | 交接服务事件后复核活动请求的取消标记。普通批次、诊断拆帧和提前续算均从下次唤醒时限中剔除已取消请求，继续等原事务。按[结束原因优先级](QWEN35_PROCESS_MIGRATION.md#finish-reason)统一裁决，提交前撤回过期计划，诊断拆帧逐帧复查。在途结果仍校验整批回执，忽略已到期请求的迟到输出，继续交付同批有效结果。确认归还后才复用资源 |
 | [主机检查器](../../tools/src/tp_check.cpp)，C++，及[协议检查](../../test/distributed/run_request_deadline.py)和[模拟端](../../test/distributed/qwen35_entry_fixture.py)，Python | [后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--deadline-only`。搭配 `--fixtures-only` 检查 HTTP 与会话协议，搭配 `--build` 指向已有主机检查器，分别记录证据 |
 
 **隔离边界。** 会话通信超时仍是独立的硬上限。配置时应为请求到期后的计算收尾和资源确认留出时间。通信先超时、丢失回执或归还失败都会隔离会话。首块初始化期间仍在同步确认，下一安全边界复核时限。等待资源可用的独立上限见 [TP-04L21k](../../project/TODO.md#tp-04l21k)。

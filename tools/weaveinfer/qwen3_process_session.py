@@ -15,6 +15,7 @@ import time
 import warnings
 import uuid
 
+from . import process_admission
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
@@ -101,7 +102,8 @@ class Qwen3ProcessSession:
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
                  cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
-                 max_batch=-1, max_batched_tokens=-1):
+                 max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
+                 waiting_protection_ms=5000):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -117,6 +119,14 @@ class Qwen3ProcessSession:
         self.max_batch = max_batch  # 本次启动指定的并发上限，-1 让协调器根据硬件计算候选值。
         self.max_batched_tokens = max_batched_tokens  # 本次启动的每轮 Token 上限，启动和收尾核对同一值。
         self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens, session=True)
+        # 启动期固定的策略。非默认值必须由原生协调器确认，不能仅在服务端记账。
+        self._admission = process_admission.settings(scheduling_policy, admission_lookahead, waiting_protection_ms)
+        if self._admission != process_admission.DEFAULT_POLICY:
+            if self.backend != QWEN35_BACKEND:
+                raise ValueError("admission policy requires the Qwen3.5 TP1 process backend")
+            self._schedule_flags += ["--scheduling-policy", scheduling_policy,
+                                     "--admission-lookahead", str(admission_lookahead),
+                                     "--waiting-protection-ms", str(waiting_protection_ms)]
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -342,9 +352,11 @@ class Qwen3ProcessSession:
                 (self.output / "command.txt").write_text(shlex.join(command) + "\n")
                 stdout = self._stack.enter_context((self.output / "native.stdout.log").open("wb"))
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
+                environment = dict(self.environment if self.environment is not None else os.environ)
+                environment.pop(process_admission.PRIORITY_KEY, None)
                 self._process = self._stack.enter_context(isolated_process(
                     command, pass_fds=(child.fileno(), cancel_child.fileno()), stdout=stdout, stderr=stderr,
-                    env=self.environment))
+                    env=environment))
                 child.close()
                 cancel_child.close()
                 return self
@@ -367,6 +379,7 @@ class Qwen3ProcessSession:
                     self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
+                process_admission.check_receipt(self.ready, self._admission)
                 if "kv_capacity" in self.ready:
                     capacity = self.ready["kv_capacity"]
                     if (self.backend != QWEN35_BACKEND or not isinstance(capacity, dict)
@@ -422,7 +435,7 @@ class Qwen3ProcessSession:
         self.start()
         return self.wait_ready()
 
-    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
         """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
@@ -441,6 +454,10 @@ class Qwen3ProcessSession:
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
+            if type(priority) is not int or (priority and self._admission["policy"] != "priority"):
+                raise ValueError("invalid request priority for scheduling policy")
+            if priority:
+                message["priority"] = str(priority)
             responses = self._responses
             if self.backend == QWEN35_BACKEND or responses is not None:
                 key = uuid.uuid4().hex if _uuid is None else _uuid
@@ -638,6 +655,9 @@ class Qwen3ProcessSession:
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
+                    process_admission.check_receipt(self.shutdown, self._admission)
+                    if self.shutdown.get("admission_policy") != self.ready.get("admission_policy"):
+                        raise RuntimeError("admission policy changed during session")
                     if self.shutdown.get("continuous_batching") != self.ready.get("continuous_batching"):
                         raise RuntimeError("Qwen3.5 continuous batching changed during session")
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,

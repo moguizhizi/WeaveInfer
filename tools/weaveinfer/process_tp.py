@@ -16,7 +16,7 @@ import uuid
 
 from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
                                  model_backend, prepare_request, schedule_arguments, text_config, validate_request)
-from . import hicache
+from . import hicache, process_admission
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
 
@@ -90,6 +90,12 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     batch, tokens = getattr(args, 'max_batch', -1), getattr(args, 'max_batched_tokens', -1)
     if type(batch) is not int or type(tokens) is not int:
         raise ValueError("--max_batch and --max_batched_tokens must be integers")
+    admission = process_admission.options(args)
+    if process_admission.settings(**admission) != process_admission.DEFAULT_POLICY:
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if allow_pd or is_attention_ep(args) or getattr(args, 'dp', 1) != 1 or model_backend(path) != QWEN35_BACKEND:
+            raise ValueError("admission policy requires the Qwen3.5 TP1 process backend")
+        allowed.update(admission)
     if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
             utilization != DEFAULT_GPU_MEMORY_UTILIZATION or batch not in (-1, 1) or tokens != -1):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
@@ -230,6 +236,7 @@ class ProcessTPModel:
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self.backend == QWEN35_BACKEND:
+            session_options.update(process_admission.options(args))
             session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
             session_options['online'] = getattr(args, 'command', None) in ('serve', 'server')
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
@@ -274,9 +281,11 @@ class ProcessTPModel:
     def timeout(self):
         return self.session.timeout
 
-    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
         """提交已编码请求；采样和循环留在 C++，on_token 不得重入生成或关闭模型。"""
         validate_request(request, self._text_config['vocab_size'])
+        if type(priority) is not int or (priority and self.backend != QWEN35_BACKEND):
+            raise ValueError("unsupported request priority")
         if self.backend == QWEN35_BACKEND and request['temperature'] != 0:
             raise ValueError('Qwen3.5 process TP1 requires temperature=0')
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
@@ -286,7 +295,8 @@ class ProcessTPModel:
             self._pending_cancels.append(cancel_event)
         try:
             if self.backend == QWEN35_BACKEND or self.session.ready.get("session_multiplex") == 1:
-                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
+                extra = {"priority": priority} if priority else {}
+                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid, **extra)
             return self.session.generate(request, cancel_event=cancel_event, on_token=on_token)
         finally:
             with self._lifecycle_lock:

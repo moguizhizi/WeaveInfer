@@ -2,6 +2,7 @@
 """进程后端 HTTP 入口，负责限流、转发、SSE 或非流式聊天和协作取消。"""
 
 import argparse
+import hmac
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ import threading
 import time
 import uuid
 
+from . import process_admission
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
 from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
@@ -48,11 +50,14 @@ def validate_payload(payload, model_name):
     """只接受明确支持的聊天语义；未知参数、工具和多模态均显式拒绝。"""
     if not isinstance(payload, dict):
         raise HTTPError(400, "request must be a JSON object")
-    fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options"}
+    fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options",
+              "priority"}
     if set(payload) - fields:
         raise HTTPError(400, "unsupported fields: " + ", ".join(sorted(set(payload) - fields)))
     if payload.get("model") != model_name:
         raise HTTPError(404, "unknown model")
+    if type(payload.get("priority", 0)) is not int:
+        raise HTTPError(400, "priority must be an integer")
     if type(payload.get("stream", False)) is not bool:
         raise HTTPError(400, "stream must be boolean")
     if "stream_options" in payload:
@@ -162,6 +167,12 @@ class ChatService:
         if session.ready.get("token_events") is not True:
             raise ValueError("native token events required; rebuild weaveinfer_tp_generate")
         self.session, self.tokenizer = session, tokenizer
+        # 准入策略取自本次会话的回执。服务独占优先级凭据，未配置时仅允许默认优先级。
+        self._priority_enabled = session.ready.get("admission_policy", {}).get("policy") == "priority"
+        key = os.getenv(process_admission.PRIORITY_KEY) if self._priority_enabled else None
+        if key and not re.fullmatch(r"[!-~]+", key):
+            raise ValueError("invalid priority service key")
+        self._priority_auth = "Bearer " + key if key else None  # 只供入口授权检查，禁止写入请求和执行日志。
         self.model, self.model_name, self.output = Path(model), model_name, Path(output)
         self.queue_size, self.request_timeout = queue_size, request_timeout
         self._condition = threading.Condition()
@@ -201,8 +212,17 @@ class ChatService:
             self.close()
             raise
 
-    def submit(self, payload, request_id=None):
+    def submit(self, payload, request_id=None, *, authorization=()):
+        # 固定用于权限检查的顶层字段，与后续转发同源。
+        if isinstance(payload, dict):
+            payload = dict(payload)
         validate_payload(payload, self.model_name)
+        if payload.get("priority", 0):
+            if not self._priority_enabled:
+                raise HTTPError(400, "nonzero priority requires --scheduling-policy priority")
+            if (not self._priority_auth or len(authorization) != 1 or not authorization[0].isascii()
+                    or not hmac.compare_digest(authorization[0], self._priority_auth)):
+                raise HTTPError(403, "not authorized to submit nonzero priority")
         if getattr(self.session, "backend", None) == QWEN35_BACKEND and payload.get("temperature", 0) != 0:
             raise HTTPError(400, "Qwen3.5 process TP1 requires temperature=0")
         request_id = request_id or uuid.uuid4().hex
@@ -383,6 +403,8 @@ class ChatService:
             else:
                 identified = self._direct or getattr(self.session, "backend", None) == QWEN35_BACKEND
                 extra = {"_uuid": job.internal_uuid} if identified else {}
+                if job.payload.get("priority", 0):
+                    extra["priority"] = job.payload["priority"]
                 report = self.session.generate(request, cancel_event=job.cancel,
                     on_token=on_token if decoder or self._metrics is not None else None, **extra)
             job.native_id = report["id"]
@@ -673,7 +695,7 @@ class ChatHandler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError, RecursionError) as error:
             raise HTTPError(400, "invalid JSON body") from error
         request_id = self.headers.get("X-Request-ID")
-        job = service.submit(payload, request_id)
+        job = service.submit(payload, request_id, authorization=self.headers.get_all("Authorization", []))
         try:
             if service._direct:
                 self.server.release_input(self.connection)
@@ -813,6 +835,7 @@ def main():
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
+    process_admission.add_arguments(parser)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--queue-size", type=int, default=8)
@@ -836,7 +859,7 @@ def main():
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization,
                                 online=True, max_batch=args.max_batch,
-                                max_batched_tokens=args.max_batched_tokens) as session:
+                                max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
                                request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)

@@ -477,6 +477,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     add_arguments(parser)
     from . import hicache
     hicache.add_arguments(parser)
+    from . import process_admission
+    process_admission.add_arguments(parser)
     parser.add_argument('model', nargs='?', help = '模型路径，weaveinfer模型文件或HF模型文件夹或配置文件')
     parser.add_argument('-p', '--path', type = str, required = False, default = '', help = '模型路径，weaveinfer模型文件或HF模型文件夹')
     parser.add_argument('-t', '--threads', type = int, default = -1,  help = '线程数量')
@@ -646,7 +648,8 @@ def load_model_args(args):
                             raise ValueError("duplicate hierarchical cache switch")
                         args_config["enable_hierarchical_cache"] = args_config.pop(alias)
                 aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages",
-                           "max_batch", "max_batched_tokens")
+                           "max_batch", "max_batched_tokens", "scheduling_policy", "admission_lookahead",
+                           "waiting_protection_ms")
                 for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
@@ -686,6 +689,9 @@ def make_normal_llm_model(args, startup_progress = None):
         from .process_tp import ProcessTPModel
         return ProcessTPModel(args)
 
+    from . import process_admission
+    if process_admission.settings(**process_admission.options(args)) != process_admission.DEFAULT_POLICY:
+        raise ValueError("admission policy requires --tp_backend process")
     if getattr(args, "max_batched_tokens", -1) != -1:
         raise ValueError("--max_batched_tokens requires --tp_backend process")
     if getattr(args, "custom_allreduce", False):

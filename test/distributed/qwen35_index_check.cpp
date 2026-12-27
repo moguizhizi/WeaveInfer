@@ -529,6 +529,58 @@ struct BudgetDriver {
 };
 
 /**
+ * 复用正式的状态池计划和加载预算，分别核对槽位需求、各池缺口和临时空间。
+ * @param name 独立主机用例名，以字节为单位构造边界，不分配设备内存。
+ */
+void StateCapacity(const std::string &name) {
+    ModelInfo model{};
+    model.capacity.slots = 2;
+    model.convolution = {3, 1};
+    model.recurrent = {5, 3};
+    const auto pools = StatePoolPlan::Plan(model);
+    if (name == "state_double") {
+        Check(pools.convolution == 7 && pools.recurrent == 13, "temporary storage scaled by slots");
+    } else if (name == "state_single") {
+        model.capacity.slots = 1;
+        Check(StatePoolPlan::Plan(model).Additional({}) == 12, "wrong single slot capacity");
+    } else if (name == "state_covered") {
+        Check(!pools.Additional({4, 7, 13}), "charged resident pools twice");
+    } else if (name == "state_short_conv") {
+        Check(pools.Additional({4, 6, 14}) == 1, "recurrent storage covered missing convolution");
+    } else if (name == "state_short_matrix") {
+        Check(pools.Additional({4, 8, 12}) == 1, "convolution storage covered missing matrix");
+    } else if (name == "state_no_slots") {
+        model.capacity.slots = 0;
+        Reject([&] { StatePoolPlan::Plan(model); });
+    } else if (name == "state_overflow") {
+        model.recurrent = {UINT64_MAX / 2, 2};
+        Reject([&] { StatePoolPlan::Plan(model); });
+    } else if (name == "state_total") {
+        Reject([] { StatePoolPlan{UINT64_MAX, 1}.Additional({}); });
+    } else if (name == "state_engine" || name == "state_free" || name == "state_exact") {
+        BudgetDevice device;
+        device.reading = {100, 100};
+        if (name == "state_free") device.reading.total = 128;
+        WorkerMemoryManager<BudgetDriver> manager{BudgetDriver{device}};
+        const auto plan = manager.BeginLoad(4);
+        // 已有 2 + 3 字节，两个池还需合计 15 字节，采样另占 4 字节。
+        const CacheStorage storage{6, 2, 3};
+        const auto weights = name == "state_engine" ? 61 : 60;
+        device.reading.free = name == "state_free" ? 18 : 29;
+        if (name == "state_exact") {
+            manager.PlanRemaining(plan, weights, storage, pools);
+            manager.Allocate(4);
+            Check(!manager.RemainingBytes(), "unexpected budget after state reservation");
+        } else {
+            Reject([&] { manager.PlanRemaining(plan, weights, storage, pools); });
+            Check(!manager.RemainingBytes() && !device.allocations, "infeasible plan published");
+        }
+    } else {
+        throw std::runtime_error("unknown state capacity case");
+    }
+}
+
+/**
  * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
  * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
  */
@@ -627,7 +679,7 @@ void MemoryBudget(const std::string &name) {
         d.reading = {24 * gib, 24 * gib};
         const auto plan = m.BeginLoad(4);
         d.reading.free -= 14 * gib;
-        m.PlanRemaining(plan, 12 * gib, {gib, 0, 0});
+        m.PlanRemaining(plan, 12 * gib, {gib, 0, 0}, {});
         Check(plan.engineLimit == 216 * gib / 10 && m.RemainingBytes() == 76 * gib / 10,
               "double counted safety margin or storage");
     } else if (name == "memory_limit_external") {
@@ -635,26 +687,26 @@ void MemoryBudget(const std::string &name) {
         const auto plan = m.BeginLoad(4);
         Check(plan.engineLimit == 90 && plan.modelStorageLimit == 16, "wrong initial free or budget");
         d.reading.free = 5;
-        m.PlanRemaining(plan, 15, {});
+        m.PlanRemaining(plan, 15, {}, {});
         Reject([&] { m.Allocate(6); });
         m.Allocate(4);
         Check(d.allocations == 1 && m.RemainingBytes() == 71, "charged external occupancy");
     } else if (name == "memory_limit_floor") {
         const auto plan = m.BeginLoad(4);
         d.reading.free += 10;
-        m.PlanRemaining(plan, 16, {8, 2, 4});
+        m.PlanRemaining(plan, 16, {8, 2, 4}, {});
         Check(m.RemainingBytes() == 85, "lost known resident minimum");
     } else if (name == "memory_limit_bounds") {
         const auto plan = m.BeginLoad(4);
-        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit + 1, {}); });
-        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit, {1, 0, 0}); });
-        Reject([&] { m.PlanRemaining(plan, 12, {UINT64_MAX, 0, 0}); });
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit + 1, {}, {}); });
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit, {1, 0, 0}, {}); });
+        Reject([&] { m.PlanRemaining(plan, 12, {UINT64_MAX, 0, 0}, {}); });
         Check(!m.RemainingBytes() && !d.allocations, "budget published after invalid storage");
     } else if (name == "memory_limit_warmup") {
         d.reading = {100, 100};
         const auto plan = m.BeginLoad(4);
         d.reading.free = 8;
-        Reject([&] { m.PlanRemaining(plan, 72, {}); });
+        Reject([&] { m.PlanRemaining(plan, 72, {}, {}); });
         Check(!m.RemainingBytes() && !d.allocations, "warmup exceeded engine budget");
     } else if (name == "memory_limit_reload") {
         auto id = m.Allocate(4);
@@ -662,7 +714,7 @@ void MemoryBudget(const std::string &name) {
         m.Release(id);
         const auto plan = m.BeginLoad(4);
         ++d.reading.total;
-        Reject([&] { m.PlanRemaining(plan, 12, {}); });
+        Reject([&] { m.PlanRemaining(plan, 12, {}, {}); });
         Check(!m.RemainingBytes() && !m.AllocatedBytes(), "reused stale budget");
     } else throw std::invalid_argument("unknown memory budget case");
 }
@@ -1015,7 +1067,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--startup-capacity") {
-            StartupCapacity(argv[2]);
+            if (std::string(argv[2]).find("state_") == 0) StateCapacity(argv[2]);
+            else StartupCapacity(argv[2]);
             std::cout << "QWEN35_CAPACITY_PASS " << argv[2] << '\n';
             return 0;
         }

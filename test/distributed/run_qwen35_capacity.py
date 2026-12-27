@@ -8,15 +8,21 @@ import sys
 
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
+from run_qwen35_memory import audit_budget, storage_layout
 
 HOST = ("capacity_exact", "capacity_roundup", "capacity_partial", "capacity_short", "capacity_reserved",
         "capacity_unavailable", "capacity_underflow", "capacity_truncated", "capacity_empty", "capacity_length",
-        "capacity_no_pool", "capacity_overflow", "capacity_product")
+        "capacity_no_pool", "capacity_overflow", "capacity_product",
+        "state_double", "state_single", "state_covered", "state_short_conv", "state_short_matrix",
+        "state_no_slots", "state_overflow", "state_total", "state_engine", "state_free", "state_exact")
 FIXTURES = {"exact": "", "spare": "", "short_v": "pool capacity", "wrong_bytes": "pool capacity",
             "wrong_min": "pool capacity", "missing": "missing pool", "duplicate": "unexpected pool",
             "linear": "unexpected pool", "malformed": "invalid pool", "alias": "physical pages",
             "mismatch": "physical pages", "cross_layer": "common page", "token": "Decode header",
-            "truncated": "layer count", "wrong_layer": "layer order", "outside": "physical pages"}
+            "truncated": "layer count", "wrong_layer": "layer order", "outside": "physical pages",
+            "pool_single": "", "pool_double": "", "pool_paid": "", "pool_cross": "state reserve",
+            "pool_conv": "state layout", "pool_recurrent": "state layout", "pool_slots": "state layout",
+            "pool_temp": "state layout", "pool_ignored": "startup balance"}
 POOL = re.compile(r"QWEN35_KV_POOL layer=(\d+) part=([KV]) required=(\d+) available=(\d+) bytes=(\d+)")
 
 
@@ -77,10 +83,41 @@ def audit(directory, config, log, token, row):
             raise ValueError(f"common page order at {i}")
         common = pages[:16]
     row["decode_pages"] = common
+    if row["case"] == "tp1_capacity":
+        audit_budget(log, storage_layout(config), 1, row)
+
+
+def check_state_fixture(directory, name, row):
+    """按单槽、双槽或已部分分配的状态构造启动日志，验证两个池的缺口互不抵扣。"""
+    slots = 1 if name == "pool_single" else 2
+    allocated = name in ("pool_paid", "pool_cross")
+    conv = 512 if name == "pool_cross" else (256 if allocated else 0)
+    state = 256 if allocated else 0
+    reserve = 0 if name == "pool_cross" else (256 if allocated else 384 * slots)
+    remaining = 29491 - 10000 - 16384 - 4 - conv - state - reserve
+    if name == "pool_ignored":
+        remaining += reserve
+    log = directory / "native.stderr.log"
+    log.write_text("WORKER_MEMORY gpu=0 total=32768 before=30000 after=8000 engine=29491 weights=10000 "
+                   f"kv=16384 conv={conv} recurrent={state} managed=4 remaining={remaining} "
+                   f"slots={1 if name == 'pool_slots' else slots} conv_slot={129 if name == 'pool_conv' else 128} "
+                   f"recurrent_slot={255 if name == 'pool_recurrent' else 256} "
+                   f"conv_temp={int(name == 'pool_temp')} recurrent_temp=0 reserved={reserve}\n")
+    try:
+        audit_budget(log, (1024, 128, 256), slots, row)
+    except ValueError as exc:
+        if not FIXTURES[name] or FIXTURES[name] not in str(exc):
+            raise
+        row["rejected"] = str(exc)
+    else:
+        if FIXTURES[name] or row["state_reserve"] != reserve:
+            raise AssertionError("unexpected state budget verdict")
 
 
 def check_fixture(directory, name, row):
     """合成两个全注意力层和一个线性层的启动及末次前向记录，每次只验证一个边界。"""
+    if name.startswith("pool_"):
+        return check_state_fixture(directory, name, row)
     config = dict(num_hidden_layers=3, layer_types=["full_attention", "linear_attention", "full_attention"],
                   num_key_value_heads=1, head_dim=4)
     log = directory / "native.stderr.log"

@@ -66,15 +66,18 @@ def audit(directory, layout, row):
             raise ValueError(f"linear storage at {i}")
 
 
-def audit_startup(directory, row):
+def audit_budget(log, layout, slots, row):
     """/**
-     * 从 Worker 日志独立核对默认启动预算，和首个托管显存快照交叉检查。
-     * @param directory 本次运行的日志目录。
-     * @param row 含已核对的快照，保存启动字段以便复查。
+     * 从本卡启动日志独立核对权重、各池预算及托管余额。仅用于默认比例的 TP1 Eager 普通推理。
+     * @param log 包含实际 Worker 记录的文件。
+     * @param layout 一个逻辑页和两类状态的单槽字节数，按模型配置推导。
+     * @param slots 本次加载指定的请求槽位数。
+     * @param row 保存原始读数和独立核算结果。
      */"""
-    lines = (directory / (row["case"] + ".stderr.log")).read_text().splitlines()
+    lines = log.read_text().splitlines()
     records = [line.split()[1:] for line in lines if line.startswith("WORKER_MEMORY ")]
-    fields = ("gpu", "total", "before", "after", "engine", "weights", "kv", "conv", "recurrent", "managed", "remaining")
+    fields = ("gpu", "total", "before", "after", "engine", "weights", "kv", "conv", "recurrent", "managed", "remaining",
+              "slots", "conv_slot", "recurrent_slot", "conv_temp", "recurrent_temp", "reserved")
     if len(records) != 1 or [x.partition("=")[0] for x in records[0]] != list(fields):
         raise ValueError("invalid startup evidence")
     data = {k: int(v.partition("=")[2]) for k, v in zip(fields, records[0])}
@@ -83,13 +86,29 @@ def audit_startup(directory, row):
     engine = total * 9 // 10
     if min(data.values()) < 0 or not total or max(data["before"], data["after"]) > total or data["engine"] != engine:
         raise ValueError("invalid startup device readings")
+    page, conv, recurrent = layout
+    if (min(page, conv, recurrent, slots) <= 0 or data["kv"] < page * 16 or
+            data["slots"] != slots or data["conv_slot"] != conv or data["recurrent_slot"] != recurrent or
+            data["conv_temp"] or data["recurrent_temp"]):
+        raise ValueError("state layout")
+    reserve = max(0, conv * slots - data["conv"]) + max(0, recurrent * slots - data["recurrent"])
+    row["state_reserve"] = reserve
+    if data["reserved"] != reserve or data["after"] < reserve + data["managed"]:
+        raise ValueError("state reserve")
     known = sum(data[k] for k in ("weights", "kv", "conv", "recurrent"))
     resident = max(known, data["before"] - data["after"])
-    if (not data["weights"] or known + data["managed"] > min(engine, data["before"]) or
-            data["remaining"] != engine - resident - data["managed"]):
+    if (not data["weights"] or data["managed"] != 4 or known + reserve + data["managed"] > min(engine, data["before"]) or
+            data["remaining"] != engine - resident - reserve - data["managed"]):
         raise ValueError("startup balance")
+
+
+def audit_startup(directory, row):
+    """核对双槽 Worker 的启动日志并与首次请求前向之前的实际快照逐项比较。"""
+    audit_budget(directory / (row["case"] + ".stderr.log"), row["layout_bytes"], 2, row)
+    data = row["startup"]
     first = row["snapshots"][0]
-    if [first[i] for i in (2, 4, 5, 6)] != [total, data["managed"], data["remaining"], data["kv"]]:
+    if [first[i] for i in (2, 4, 5, 6, 7, 8)] != [data[k] for k in (
+            "total", "managed", "remaining", "kv", "conv", "recurrent")]:
         raise ValueError("startup snapshot")
 
 
@@ -128,9 +147,11 @@ def check_fixture(directory, name, row):
                 remaining = 1023 if name == "startup_mismatch" else 1024
                 if name == "startup_double":
                     remaining -= 128
-                weight = 29491 - 16384 - 4 - (1023 if name == "startup_mismatch" else 1024)
-                log = (f"WORKER_MEMORY gpu=0 total=32768 before=29000 after=1000 engine=29491 weights={weight} "
-                       f"kv=16384 conv=0 recurrent=0 managed=4 remaining={remaining}\n")
+                row["layout_bytes"] = [1024, 128, 256]
+                weight = 29491 - 16384 - 768 - 4 - (1023 if name == "startup_mismatch" else 1024)
+                log = (f"WORKER_MEMORY gpu=0 total=32768 before=29000 after=2000 engine=29491 weights={weight} "
+                       f"kv=16384 conv=0 recurrent=0 managed=4 remaining={remaining} "
+                       "slots=2 conv_slot=128 recurrent_slot=256 conv_temp=0 recurrent_temp=0 reserved=768\n")
                 (directory / f"{name}.stderr.log").write_text(log)
                 audit_startup(directory, row)
     except ValueError as error:
@@ -170,8 +191,8 @@ def probe(args, directory, row, *, peer=False):
         return (config.get("text_config", config),)
 
 
-def check_device(directory, config, row):
-    """按模型配置独立推导单卡 FP16 存储，另核对采样步和实际贪心结果。"""
+def storage_layout(config):
+    """按模型配置独立推导 TP1 FP16 一个逻辑页和每请求的两类活动状态字节。"""
     kinds = config.get("layer_types")
     layers = config["num_hidden_layers"]
     linear = kinds.count("linear_attention") if kinds else layers - layers // config["full_attention_interval"]
@@ -180,7 +201,12 @@ def check_device(directory, config, row):
     channels = 2 * config["linear_num_key_heads"] * config["linear_key_head_dim"] + values
     conv = linear * channels * config["linear_conv_kernel_dim"] * 2
     state = linear * values * config["linear_key_head_dim"] * 2
-    row["layout_bytes"] = [page, conv, state]
+    return [page, conv, state]
+
+
+def check_device(directory, config, row):
+    """按模型配置核对实际存储、采样步和贪心结果。"""
+    row["layout_bytes"] = storage_layout(config)
     audit(directory, row["layout_bytes"], row)
     if row["case"] == "tp1_memory":
         audit_startup(directory, row)

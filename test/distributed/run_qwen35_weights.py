@@ -23,10 +23,13 @@ CASES = (("flat", 1, 0), ("reverse", 1, 0), ("untied", 1, 0),
          ("tp2_rank1", 2, 0), ("tp2_rank1", 2, 1))
 
 
-def fixture(directory, variant, world):
+def fixture(directory, variant, world, *, adapt=None):
     """每个源元素取唯一非零值。混合精度用例让不同投影跨文件、跨源精度拼接。"""
-    kind = "weights_sharded" if world == 2 else "weights_single"
-    write_checkpoint(directory, kind, adapt=lambda root, shapes: adapt_checkpoint("cfg_" + variant, root, shapes))
+    kind = "weights_sharded" if world > 1 else "weights_single"
+    if adapt is None:
+        def adapt(root, shapes):
+            adapt_checkpoint("cfg_" + variant, root, shapes)
+    write_checkpoint(directory, kind, adapt=adapt)
     serial = 0
     for path in sorted(directory.glob("*.safetensors")):
         source = path.read_bytes()
@@ -84,7 +87,7 @@ def destination(key):
     return key, 0
 
 
-def reference(directory, world, rank, device):
+def reference(directory, world, rank, device, *, select=selected):
     """从磁盘独立解码每个预期元素，保留文件内字节位置及融合后形状。"""
     groups, positions = defaultdict(list), Counter()
     for path in directory.glob("*.safetensors"):
@@ -101,7 +104,7 @@ def reference(directory, world, rank, device):
             if key.startswith("model.visual."):
                 continue
             target, order = destination(key)
-            rows, columns = selected(key, shape, world, rank)
+            rows, columns = select(key, shape, world, rank)
             data = bytearray()
             for row in rows:
                 offset = begin + (row * math.prod(shape[1:]) + columns[0]) * size

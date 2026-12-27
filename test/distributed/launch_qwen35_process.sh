@@ -165,6 +165,10 @@ elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation
     runner=run_qwen35_validation.py
+elif [[ ${1:-} == --partition-only ]]; then
+    shift
+    name=qwen35_partition
+    runner=run_qwen35_partition.py
 elif [[ ${1:-} == --weights-only ]]; then
     shift
     name=qwen35_weights

@@ -3,6 +3,7 @@
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
 #include "tp_budget_check.h"
+#include "tp_ahead_check.h"
 #include "../../src/distributed/executor_protocol.h"
 
 #include <algorithm>
@@ -1674,6 +1675,16 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("ahead_", 0) == 0) {
+        Require(options.controlOnly, "ahead checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "TP1 batch window and ordered receipts; no tensor output";
+        ahead_check::Run(caseName, report);
+        Require(OpenFdCount() == baseline, "continuation leaked descriptors");
+        report["ahead_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("deadline_", 0) == 0) {
         Require(options.controlOnly, "deadline checks require control-only");
         const int baseline = OpenFdCount();

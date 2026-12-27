@@ -1,6 +1,6 @@
 #include "distributed/qwen3_shard_loader.h"
 #include "weight_trace.h"
-#include "json11.hpp"
+#include "checkpoint_index.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,101 +21,15 @@ namespace distributed {
 namespace {
 using Json = json11::Json;
 namespace fs = std::filesystem;
-constexpr uint64_t kMaxHeaderBytes = 64ULL * 1024 * 1024;
+using checkpoint::Integer;
+using checkpoint::ItemSize;
+using checkpoint::Multiply;
+using checkpoint::ReadAt;
+using checkpoint::ReadJson;
 
-/** 校验输入约束；失败时抛出包含上下文的异常。 */
+/** 为模型特有的切分错误保留原有诊断前缀。 */
 void Require(bool condition, const std::string &message) {
-    if (!condition) {
-        throw std::runtime_error("Qwen3 shard loader: " + message);
-    }
-}
-
-/** 返回经过溢出检查的非负整数乘积。 */
-uint64_t Multiply(uint64_t a, uint64_t b) {
-    Require(b == 0 || a <= std::numeric_limits<uint64_t>::max() / b, "size overflow");
-    return a * b;
-}
-
-/** 从 JSON 读取可精确表示的非负整数，拒绝小数、负数和缺失字段。 */
-uint64_t Integer(const Json &value, const std::string &name) {
-    double n = value.number_value();
-    Require(value.is_number() && std::isfinite(n) && n >= 0 &&
-            n <= 9007199254740991.0 && n == std::floor(n), "invalid integer " + name);
-    return static_cast<uint64_t>(n);
-}
-
-/** 返回未量化浮点存储宽度；其他 dtype 必须走独立的量化布局适配。 */
-uint64_t ItemSize(const std::string &dtype) {
-    Require(dtype == "F16" || dtype == "BF16" || dtype == "F32", "unsupported dtype " + dtype);
-    return dtype == "F32" ? 4 : 2;
-}
-
-/** 读取指定字节区间，短读/越界失败；不读取该区间以外的张量 payload。 */
-void ReadAt(std::ifstream &stream, uint64_t offset, uint8_t *destination, uint64_t bytes) {
-    Require(offset <= static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) &&
-            bytes <= static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()), "I/O size overflow");
-    stream.seekg(static_cast<std::streamoff>(offset));
-    stream.read(reinterpret_cast<char*>(destination), static_cast<std::streamsize>(bytes));
-    Require(stream.good() && static_cast<uint64_t>(stream.gcount()) == bytes, "short read or seek failure");
-}
-
-/**
- * 拒绝同一对象内的重复 JSON 字段，避免 json11 默认覆盖前一个字段。
- *
- * 仅接收已通过 json11 语法检查的文本；遍历时跳过字符串中的括号和转义，
- * 键名先解码再比较，因此 Unicode 转义与其字面形式不能绕过重复检查。
- * @param text 已验证语法的 JSON 文本。
- * @param context 出错时报告的配置、索引或 safetensors 文件路径。
- */
-void RejectDuplicateKeys(const std::string &text, const std::string &context) {
-    std::vector<std::set<std::string>> objects;
-    size_t position = 0;
-    while (position < text.size()) {
-        char ch = text[position++];
-        if (ch == '{') {
-            objects.emplace_back();
-        } else if (ch == '}') {
-            Require(!objects.empty(), context + ": invalid object nesting");
-            objects.pop_back();
-        } else if (ch == '"') {
-            size_t begin = position - 1;
-            while (position < text.size() && text[position] != '"') {
-                if (text[position] == '\\') {
-                    ++position;
-                }
-                ++position;
-            }
-            Require(position < text.size(), context + ": unterminated string");
-            ++position;
-            size_t next = text.find_first_not_of(" \t\r\n", position);
-            if (next != std::string::npos && text[next] == ':') {
-                std::string error;
-                Json key = Json::parse(text.substr(begin, position - begin), error);
-                Require(error.empty() && key.is_string() && !objects.empty(), context + ": invalid object key");
-                Require(objects.back().insert(key.string_value()).second,
-                        context + ": duplicate JSON key: " + key.string_value());
-            }
-        }
-    }
-}
-
-/** 解析有大小上限的 JSON 文本，要求顶层为对象且所有对象的键唯一。 */
-Json ParseObject(const std::string &text, const std::string &context) {
-    std::string error;
-    Json json = Json::parse(text, error);
-    Require(error.empty() && json.is_object(), context + ": invalid JSON: " + error);
-    RejectDuplicateKeys(text, context);
-    return json;
-}
-
-/** 读取配置/索引文件，不用于读取权重 payload。 */
-Json ReadJson(const fs::path &path) {
-    uint64_t size = fs::file_size(path);
-    Require(size > 0 && size <= kMaxHeaderBytes, "invalid JSON size: " + path.string());
-    std::ifstream stream(path, std::ios::binary);
-    std::string text(static_cast<size_t>(size), '\0');
-    ReadAt(stream, 0, reinterpret_cast<uint8_t*>(&text[0]), size);
-    return ParseObject(text, path.string());
+    if (!condition) throw std::runtime_error("Qwen3 shard loader: " + message);
 }
 
 /** 将 n 个单位均匀分成 world 份，返回非空的半开区间。 */
@@ -128,103 +42,11 @@ std::pair<uint64_t, uint64_t> Partition(uint64_t n, int rank, int world) {
     return {begin, begin + width + (static_cast<uint64_t>(rank) < remainder ? 1 : 0)};
 }
 
-struct SourceTensor {
-    fs::path file;
-    std::string dtype;
-    std::vector<uint64_t> shape;
-    uint64_t offset = 0, bytes = 0, fileSize = 0;
-};
 } // namespace
 
-struct Qwen3ShardLoader::Impl {
-    std::map<std::string, SourceTensor> sources;
-    Qwen3ShardPlan plan;
-
-    /** 校验文件头与全部数据区间，只保存 metadata，不读取张量。 */
-    void IndexFile(const fs::path &path) {
-        uint64_t fileSize = fs::file_size(path);
-        Require(fileSize >= 8, "truncated safetensors: " + path.string());
-        std::ifstream stream(path, std::ios::binary);
-        uint8_t prefix[8];
-        ReadAt(stream, 0, prefix, 8);
-        uint64_t headerSize = 0;
-        for (int i = 0; i < 8; ++i) {
-            headerSize |= static_cast<uint64_t>(prefix[i]) << (8 * i);
-        }
-        Require(headerSize > 0 && headerSize <= kMaxHeaderBytes && headerSize <= fileSize - 8,
-                "invalid safetensors header size: " + path.string());
-        std::string text(static_cast<size_t>(headerSize), '\0');
-        ReadAt(stream, 8, reinterpret_cast<uint8_t*>(&text[0]), headerSize);
-        Json header = ParseObject(text, path.string());
-        uint64_t base = 8 + headerSize;
-        std::vector<std::pair<uint64_t, uint64_t>> intervals;
-
-        for (const auto &entry : header.object_items()) {
-            if (entry.first == "__metadata__") {
-                continue;
-            }
-            const Json &meta = entry.second;
-            Require(meta.is_object() && meta["dtype"].is_string(), "invalid tensor " + entry.first);
-            SourceTensor tensor;
-            tensor.file = path;
-            tensor.fileSize = fileSize;
-            tensor.dtype = meta["dtype"].string_value();
-            uint64_t elements = 1;
-            Require(meta["shape"].is_array() && !meta["shape"].array_items().empty() &&
-                    meta["shape"].array_items().size() <= 2, "expected vector/matrix: " + entry.first);
-            for (const auto &dimension : meta["shape"].array_items()) {
-                uint64_t dim = Integer(dimension, entry.first + ".shape");
-                Require(dim > 0, "zero dimension: " + entry.first);
-                tensor.shape.push_back(dim);
-                elements = Multiply(elements, dim);
-            }
-            Require(meta["data_offsets"].is_array() && meta["data_offsets"].array_items().size() == 2,
-                    "invalid offsets: " + entry.first);
-            uint64_t begin = Integer(meta["data_offsets"][0], entry.first + ".offset_begin");
-            uint64_t end = Integer(meta["data_offsets"][1], entry.first + ".offset_end");
-            tensor.bytes = Multiply(elements, ItemSize(tensor.dtype));
-            Require(begin <= end && end <= fileSize - base && end - begin == tensor.bytes,
-                    "tensor size/offset mismatch: " + entry.first);
-            tensor.offset = base + begin;
-            Require(sources.emplace(entry.first, tensor).second, "duplicate tensor: " + entry.first);
-            intervals.push_back({begin, end});
-        }
-
-        std::sort(intervals.begin(), intervals.end());
-        uint64_t end = 0;
-        for (const auto &interval : intervals) {
-            Require(interval.first == end, "overlapping or noncontiguous safetensors payload: " + path.string());
-            end = interval.second;
-        }
-        Require(end == fileSize - base, "unindexed safetensors payload: " + path.string());
-    }
-
-    /** 打开标准 HF 单文件或 weight_map 分片索引，验证映射与真实文件头一致。 */
-    void IndexDirectory(const fs::path &directory) {
-        fs::path index = directory / "model.safetensors.index.json";
-        if (!fs::exists(index)) {
-            IndexFile(directory / "model.safetensors");
-            return;
-        }
-        Json mapping = ReadJson(index)["weight_map"];
-        Require(mapping.is_object() && !mapping.object_items().empty(), "invalid weight_map");
-        std::set<std::string> files;
-        for (const auto &entry : mapping.object_items()) {
-            std::string name = entry.second.string_value();
-            Require(entry.second.is_string() && !name.empty() && fs::path(name).filename() == fs::path(name) &&
-                    fs::path(name).extension() == ".safetensors", "invalid weight_map file: " + name);
-            files.insert(name);
-        }
-        for (const auto &name : files) {
-            IndexFile(directory / name);
-        }
-        Require(sources.size() == mapping.object_items().size(), "weight_map/header tensor count mismatch");
-        for (const auto &entry : mapping.object_items()) {
-            auto found = sources.find(entry.first);
-            Require(found != sources.end() && found->second.file.filename().string() == entry.second.string_value(),
-                    "weight_map/header mismatch: " + entry.first);
-        }
-    }
+/** 既有 Qwen3 系列加载器保留原切分规则，仅借用公共文件索引能力。 */
+struct Qwen3ShardLoader::Impl : checkpoint::Index {
+    Qwen3ShardPlan plan; ///< 当前 Rank 校验完成的切分计划，随加载器销毁。
 
     /** 根据配置构造所有目标权重，先验证完整模型再允许任何 payload 读取。 */
     void Build(const Json &config, int rank, int world, ShardModel model) {
@@ -496,7 +318,7 @@ Qwen3ShardLoader::Qwen3ShardLoader(const std::string &directory, int rank, int w
     // 保存绝对路径，调用方后续切换工作目录不能改变分片的来源文件。
     const fs::path root = fs::absolute(directory);
     Json config = ReadJson(root / "config.json");
-    impl->IndexDirectory(root);
+    impl->IndexDirectory(root, 2);
     impl->Build(config, rank, worldSize, model);
 }
 

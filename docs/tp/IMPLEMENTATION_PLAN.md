@@ -1129,6 +1129,12 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [控制协议](../../src/distributed/process_protocol.h)和[收发实现](../../src/distributed/process_group.cpp)，C++ | 非阻塞尝试写入一帧。短写时保存偏移和原始截止时刻。尚未收到续算时同时监听读写，收到半帧必须读完，禁止重放已写部分 |
 | [工作进程](../../tools/src/tp_worker.cpp)，C++ | 沿用单一连接读写者。最多暂存一帧，发送续算回执前必须写完首帧。中途超时或断连时终止受影响会话，半帧后不追加错误帧 |
 | [主机检查](../../tools/src/tp_ahead_check.h)，C++ | 通过小发送缓冲和延迟读端制造短写，对照两帧完整字节和序号。另查反向计划、半帧、禁止覆盖、断开、超时和直接完成 |
-| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash 和[记录检查](../../test/distributed/run_generation_ahead.py)，Python | `--ahead-only` 的主机模式共 23 项，合成模式共 21 项。启用进度诊断时，`pending N`、`completed N+1`、`drain N` 分别表示暂存、续算完成和首帧写完。写完只说明已交给套接字，协调器仍须接收并校验 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash 和[记录检查](../../test/distributed/run_generation_ahead.py)，Python | `--ahead-only` 的主机模式共 24 项，合成模式共 24 项，设备模式共 2 项。启用进度诊断时，`pending N`、`completed N+1`、`drain N` 分别表示暂存、续算完成和首帧写完。写完只说明已交给套接字，协调器仍须接收并校验 |
 
-**验收边界。** 现有 CUDA C++ 采样仍在本卡确认结果并取得主机副本。此处仅解除控制连接写入对续算的阻塞，未验证设备到主机拷贝重叠或多卡回报。普通设备对照不保证触发短写。受阻场景需实际观察上述三个事件和协调器两轮完整结果，见 [TP-04O2a3](../../project/TODO.md#tp-04o2a3)。
+**验收边界。** 现有 CUDA C++ 采样仍在本卡确认结果并取得主机副本。此处仅解除控制连接写入对续算的阻塞，未验证设备到主机拷贝重叠或多卡回报。普通设备对照不保证触发短写。受阻场景另用独立会话检查，见 [TP-04O2a3](../../project/TODO.md#tp-04o2a3)。
+
+**设备压力用例。** [Python 入口](../../test/distributed/run_generation_rounds.py)只在 `ahead_pressure_gpu` 的子进程环境中同时启用进度跟踪和 `WEAVEINFER_TEST_REPLY_PRESSURE=1`。普通对照显式移除故障注入。两个用例均通过正式常驻会话执行三请求并发和独立生成三级比对。
+
+1. [C++ 通信线程](../../src/distributed/executor_window.h)发送多请求续算后，在原时限内等首字节至多 1 秒，到达后暂缓读取至多 20 毫秒。等待只在显式压力诊断中生效。
+2. Worker 已提前收到多请求续算时，将本测试连接的发送缓冲请求值设为 4096 字节，逐字节发送同一帧。系统返回 `EAGAIN` 或 `EWOULDBLOCK` 时才记录 `saturated N`，余下字节沿用正式排空路径。没有添加填充数据或更改消息格式。
+3. Python 对照同一连接中的 `queued N+1`、`saturated N`、`pending N`、`completed N+1` 和 `drain N`。没有实际受阻证据时，压力用例失败。关联的主机小帧检查见 [TP-04O2a4](../../project/TODO.md#tp-04o2a4)，记录判定见 [TP-04O2a5](../../project/TODO.md#tp-04o2a5)。压力注入改变连接时序，仅用于功能验证。

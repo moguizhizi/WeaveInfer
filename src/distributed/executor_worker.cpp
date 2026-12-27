@@ -10,8 +10,9 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDriver(device)) {
-    RegisterQwen35Dense(registry);
+ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm)
+    : parallel(parallel), memory(CudaMemoryDriver(parallel.device)) {
+    RegisterQwen35Dense(registry, comm);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
 }
 
@@ -156,7 +157,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::LoadModel: {
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
-            LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
+            const auto device = parallel.device;
+            LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             const size_t resultBytes = sizeof(float) * cmd.requestSlots;
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
@@ -208,7 +210,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                              size_t(pools.Additional(*state.storage)));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
-                                     " rank=0 " + error.what();
+                                     " rank=" + std::to_string(parallel.rank) + " " + error.what();
                 try {
                     Require(candidate->UnloadModel());
                 } catch (const std::exception &cleanup) {

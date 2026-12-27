@@ -3,13 +3,19 @@
 #include "executor_sampling.h"
 #include "worker_memory.h"
 #include <functional>
+#include <nccl.h>
 
 namespace weaveinfer::distributed {
 
 /** 单卡 Worker 持有的公共执行服务。模型计算不接触控制连接、会话或请求主状态。 */
 class ExecutorWorker {
 public:
-    explicit ExecutorWorker(int device);
+    /**
+     * 在通信组初始化后建立本卡执行服务。
+     * @param parallel 进程启动时确定的设备与组内编号，加载指令不能改写。
+     * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
+     */
+    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -21,7 +27,7 @@ public:
     bool Loaded() const { return executor != nullptr; }
 
 private:
-    int device;                                  ///< 当前进程绑定的 CUDA 设备号。
+    const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     ModelInfo model;                             ///< 实际词表和容量。

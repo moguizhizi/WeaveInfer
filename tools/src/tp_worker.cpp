@@ -13,6 +13,7 @@
 #include <iostream>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <poll.h>
 #include <stdexcept>
 #include <thread>
@@ -770,7 +771,8 @@ int main(int argc, char **argv) {
         phase = "device_bind";
         runtime.Bind(device);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        weaveinfer::distributed::ExecutorWorker executor(device);
+        // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
+        std::optional<weaveinfer::distributed::ExecutorWorker> executor;
 #endif
 
         phase = "hello";
@@ -861,7 +863,7 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unexpected worker command payload");
             }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-            if (executor.Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
+            if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
 #endif
@@ -875,7 +877,10 @@ int main(int argc, char **argv) {
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
-                    payload = executor.Dispatch(message.payload, [&] {
+                    if (!executor)
+                        executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
+                                         runtime.comm);
+                    payload = executor->Dispatch(message.payload, [&] {
                         // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
                         allowAhead = true;
                         Message next{};

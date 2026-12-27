@@ -849,7 +849,7 @@ if (BUILD_PROCESS_TP)
         target_link_libraries(weaveinfer_weight_slot_check PRIVATE weaveinfer_weight_offload weaveinfer_tp_weights
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
-            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu
+            src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
             src/distributed/qwen3_executor.cpp src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)

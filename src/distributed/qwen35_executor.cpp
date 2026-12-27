@@ -8,6 +8,7 @@
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
 #include "startup_cache.h"
+#include "vocabulary_embedding.h"
 #include "weight_transfer.h"
 
 #include <algorithm>
@@ -233,6 +234,38 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
     return pages;
 }
 
+/**
+ * 绑定预热和正式前向共用的查表操作。输入和输出均留在本卡默认流，模型不接触通信句柄。
+ * @param op 与本模型共同持有的分片映射、通信操作及越界标记。
+ * @param device 当前 Worker 绑定的设备编号。
+ * @param rows 本卡权重实际存储行数。
+ * @param hidden 完整隐藏宽度。
+ * @return 接收连续 FP32[1,T] 和 FP16[rows,H] 的操作，写入 FP16[1,T,H]，布局错误时抛出异常。
+ */
+Qwen3_5Model::ProcessEmbedding BindEmbedding(std::shared_ptr<VocabularyEmbedding> op, int device,
+                                           uint32_t rows, uint32_t hidden) {
+    return [op = std::move(op), device, rows, hidden](const Data &ids, const Data &weight, Data &output) {
+        if (ids.dataDevice != DataDevice::CUDA || !ids.cudaData || ids.dataType != DataType::FLOAT32 ||
+            ids.dataDeviceIds.size() != 1 || ids.dataDeviceIds.front() != device ||
+            ids.dims.size() != 2 || ids.dims[0] != 1 || ids.dims[1] <= 0 ||
+            ids.strides.size() != 2 || ids.Count(0) != uint64_t(ids.dims[1]) || ids.strides[1] != 1 ||
+            weight.dataDevice != DataDevice::CUDA || weight.dataDeviceIds != ids.dataDeviceIds ||
+            weight.dataType != DataType::FLOAT16 || !weight.cudaData || weight.dims.size() != 2 ||
+            weight.dims[0] != int(rows) || weight.dims[1] != int(hidden) ||
+            weight.strides.size() != 2 || weight.strides[0] != hidden || weight.strides[1] != 1 ||
+            uint64_t(ids.dims[1]) * hidden > INT32_MAX)
+            throw std::invalid_argument("invalid Qwen3.5 process embedding shape or device");
+
+        output.dataDevice = DataDevice::CUDA;
+        output.dataDeviceIds = ids.dataDeviceIds;
+        output.dataType = DataType::FLOAT16;
+        output.Resize({1, ids.dims[1], int(hidden)});
+        output.Allocate(false);
+        op->Lookup(static_cast<const float *>(ids.cudaData), weight.cudaData, output.cudaData, ids.dims[1], hidden);
+        op->Sum(output.cudaData, output.Count(0));
+    };
+}
+
 /** GPU Worker 的稠密单卡实例。权重常驻，每个活动请求独立持有逐层状态。 */
 class DenseExecutor final : public IModelExecutor {
     /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
@@ -247,6 +280,8 @@ class DenseExecutor final : public IModelExecutor {
         uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
+    ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
+    std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
@@ -430,6 +465,9 @@ class DenseExecutor final : public IModelExecutor {
     }
 
 public:
+    /** 借用已初始化的进程通信组，加载后至卸载前始终保持同一组。 */
+    explicit DenseExecutor(ncclComm_t comm) : comm(comm) {}
+
     /** 加载本卡 FP16 文本模型并预热。拒绝将未支持的配置交给其他执行路径。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
@@ -507,7 +545,10 @@ public:
             auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, afterKV - stateBytes, info.weightBytes);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
-            q->BindProcessLayerPlan(info.layerPlanId);
+            auto lookup = std::make_shared<VocabularyEmbedding>(next.vocabulary, p.parallel.device, next.rank,
+                                                                next.world, comm);
+            q->BindProcessLayerPlan(info.layerPlanId, BindEmbedding(lookup, p.parallel.device,
+                                                                  next.vocabulary.rows, config.hidden));
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
             if (traceLayers) {
@@ -527,6 +568,7 @@ public:
             if (cudaDeviceSynchronize() != cudaSuccess || q->chunkedPrefillSize != limit ||
                 GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
+            lookup->Check();
             if (probe) {
                 const auto measured = probe->Finish();
                 try {
@@ -563,6 +605,7 @@ public:
                 faultStart = start;
             }
             plan = info;
+            embedding = std::move(lookup);
             owner = std::move(loaded);
             model = q;
             info.weights = std::move(receipt);
@@ -823,6 +866,7 @@ private:
                 }
                 if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
                     throw std::runtime_error("CUDA forward failure");
+                embedding->Check();
 
                 // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
                 if (!updates.Complete() || !CacheReady(req, end)) {
@@ -1061,6 +1105,7 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
         model = nullptr;
         owner.reset();
+        embedding.reset();
         plan = {};
         kvLayout = {};
         indexTraceDir.clear();
@@ -1081,7 +1126,7 @@ public:
 };
 } // namespace
 
-void RegisterQwen35Dense(ExecutorRegistry &registry) {
-    registry.Register("qwen3_5", [] { return std::make_unique<DenseExecutor>(); });
+void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm) {
+    registry.Register("qwen3_5", [comm] { return std::make_unique<DenseExecutor>(comm); });
 }
 } // namespace weaveinfer::distributed

@@ -6560,7 +6560,7 @@ namespace weaveinfer {
         return (threadTpPagedCacheBase + layer) * 2 + (key ? 0 : 1);
     }
 
-    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order) {
+    void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding) {
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid Qwen3.5 dense layer count or architecture");
@@ -6588,6 +6588,7 @@ namespace weaveinfer {
                 throw std::invalid_argument("Qwen3.5 attention weight mismatch at layer " + std::to_string(i));
             }
         }
+        processEmbedding = std::move(embedding);
         processLayers = std::move(layers);
     }
 
@@ -9610,6 +9611,13 @@ namespace weaveinfer {
         }
         if (precomputedHiddenStates != nullptr) {
             hiddenStatesPtr = requireLocal(*precomputedHiddenStates, "precomputedHiddenStates");
+        } else if (!processLayers.empty()) {
+            if (!processEmbedding || tensorParallel)
+                throw std::logic_error("invalid Qwen3.5 process embedding binding");
+            const auto name = language_prefix + "embed_tokens.weight";
+            processEmbedding(*requireLocal((Data&)inputIds, "inputIds"),
+                             *requireLocal(weight[name], name), localHiddenStates);
+            hiddenStatesPtr = &localHiddenStates;
         } else {
             Qwen3CudaEmbeddingDirect(cudaRunner,
                                      *requireLocal((Data&)inputIds, "inputIds"),

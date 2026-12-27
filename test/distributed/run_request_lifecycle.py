@@ -18,6 +18,7 @@ HOST = (
     "session_cancel_eos", "session_eos_cleanup", "session_cancel_cleanup", "session_observer_cleanup",
     "resource_late_allocation", "resource_rejected", "resource_draining", "resource_lost_release",
     "resource_resume_drain", "resource_lost_allocation", "allocation_split", "allocation_fused",
+    "phase_direct", "phase_bounds", "phase_opening", "phase_decode", "phase_ahead",
 )
 # 每个有效报告分别核对触发收尾的原因和上层异常。非法报告不能进入普通取消路径。
 VALID = {

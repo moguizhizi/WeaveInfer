@@ -346,7 +346,7 @@ void CheckQwen3(const std::string &name) {
  * @param name 指定提前一轮、重复事件、错误归属、收尾丢弃、恢复起点或非法范围检查。
  */
 void CheckCounts(const std::string &name) {
-    RequestLifecycle request({1}, 2);
+    RequestLifecycle request({1}, 2, name == "counts_range" ? UINT32_MAX : 6);
     const auto key = request.Key();
     request.Enqueue();
     request.Admit();
@@ -437,6 +437,7 @@ void CheckCounts(const std::string &name) {
         Require(!request.ForwardCompleted(first, 4) && !request.ForwardCompleted(last, 6));
         Require(request.Sampled(key, 1) && !request.Sampled(key, 1));
         check(7, 6, 1);
+        for (size_t rank = 0; rank < 2; ++rank) request.Execute(rank, Phase::Decode);
         Require(request.ForwardCompleted(decode, 7) && !request.ForwardCompleted(decode, 7));
         Require(!request.Sampled(key, 1) && request.Sampled(key, 2));
         check(7, 7, 2);
@@ -605,7 +606,7 @@ void CheckGeneration(const std::string &name, const std::string &worker) {
 void CheckFinish(const std::string &name) {
     using State = RequestLifecycle::State;
     using Reason = FinishReason;
-    RequestLifecycle request({1}, 1);
+    RequestLifecycle request({1}, 1, 1);
     const auto key = request.Key();
     Require(request.Status() == State::Created && request.Reason() == Reason::NONE);
     if (name == "finish_created") {
@@ -737,7 +738,7 @@ void CheckFinishSession(const std::string &name) {
 void CheckWorkerResource(const std::string &name) {
     using State = RequestLifecycle::State;
     using Resource = RequestLifecycle::Resource;
-    RequestLifecycle request({1}, 2);
+    RequestLifecycle request({1}, 2, 1);
     const auto key = request.Key();
     const RequestKey stale{key.uuid, key.generation + 1};
     request.Enqueue();
@@ -841,9 +842,97 @@ void CheckUnconfirmedAllocation(bool fused) {
     Require(calls == 1 && !session.CleanupFailure());
 }
 
+/**
+ * 用两段 Prefill 和首个 Decode 区分计划、实际执行及有效输出。
+ * @param name 只注入指定的边界错误，并确认拒绝后可继续执行正确计划。
+ */
+void CheckPhase(const std::string &name) {
+    RequestLifecycle request({1}, 1, 3);
+    const auto key = request.Key();
+    request.Enqueue();
+    request.Admit();
+    ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+    first.count = 2;
+    if (name == "phase_opening") {
+        first.prompt = {2, 3, 4};
+        Reject([&] { request.Submitted(first, true); });
+        first.count = 3;
+        first.step = 1;
+        Reject([&] { request.Submitted(first); });
+        request.Submitted(first, true);
+        request.AllocationSubmitted(key, 0);
+        Require(request.ForwardCompleted(first, 3));
+        Reject([&] { request.Sampled(key, 1); });
+        request.Allocated(key, 0);
+        request.Execute(0, Phase::Prefill);
+        Require(request.Sampled(key, 1));
+        return;
+    }
+
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    if (name == "phase_direct") {
+        Reject([&] { request.Restored(key, 3); });
+        request.Restored(key, 2);
+        Reject([&] { request.Execute(0, Phase::Decode); });
+        Require(!request.CurrentPhase() && request.Counts().computed == 2);
+    } else {
+        request.Execute(0, Phase::Prefill);
+        if (name == "phase_bounds") {
+            auto invalid = first;
+            invalid.step = 1;
+            Reject([&] { request.Submitted(invalid); });
+            invalid.count = 4;
+            Reject([&] { request.Submitted(invalid); });
+            Require(!request.Counts().planned);
+        }
+        request.Submitted(first);
+        Require(request.ForwardCompleted(first, 2));
+        Require(request.CurrentPhase() == Phase::Prefill && !request.Counts().generated);
+    }
+
+    request.Execute(0, Phase::Prefill);
+    ExecutorCommand tail{ExecutorOp::ExecuteBatch, key};
+    tail.start = 2;
+    tail.count = 1;
+    Reject([&] { request.Submitted(tail); });
+    tail.step = 1;
+    request.Submitted(tail);
+    ExecutorCommand decode{ExecutorOp::ExecuteBatch, key};
+    decode.phase = Phase::Decode;
+    decode.start = 3;
+    decode.count = 1;
+    decode.step = 2;
+    if (name == "phase_ahead") request.Submitted(decode);
+    Require(request.ForwardCompleted(tail, 3));
+    Reject([&] { request.Execute(0, Phase::Decode); });
+    Require(request.Sampled(key, 1));
+    Reject([&] { request.Execute(0, Phase::Prefill); });
+    if (name == "phase_ahead") {
+        Reject([&] { request.ForwardCompleted(decode, 4); });
+    } else {
+        Require(name == "phase_direct" || name == "phase_bounds" || name == "phase_decode");
+        Reject([&] { request.Submitted(decode); });
+    }
+
+    request.Execute(0, Phase::Decode);
+    if (name != "phase_ahead") request.Submitted(decode);
+    Require(request.ForwardCompleted(decode, 4));
+    if (name == "phase_decode") {
+        Reject([&] { request.Execute(0, Phase::Decode); });
+        Require(request.CurrentPhase() == Phase::Decode && request.Counts().generated == 1);
+    }
+    Require(request.Sampled(key, 2));
+    request.Execute(0, Phase::Decode);
+    request.Finish(FinishReason::LENGTH);
+    Require(!request.CurrentPhase());
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
-    if (name == "allocation_split" || name == "allocation_fused") return CheckUnconfirmedAllocation(name == "allocation_fused");
+    if (name.rfind("phase_", 0) == 0) return CheckPhase(name);
+    if (name == "allocation_split" || name == "allocation_fused")
+        return CheckUnconfirmedAllocation(name == "allocation_fused");
     if (name.rfind("resource_", 0) == 0) return CheckWorkerResource(name);
     if (name.rfind("finish_", 0) == 0) return CheckFinish(name);
     if (name.rfind("session_", 0) == 0) return CheckFinishSession(name);
@@ -905,13 +994,13 @@ void Run(const std::string &name) {
         registry.Register("fixture", create);
         Reject([&] { registry.Register("fixture", create); });
     } else if (name == "cancel_before_admit") {
-        RequestLifecycle r(key.uuid, 1);
+        RequestLifecycle r(key.uuid, 1, 1);
         r.Enqueue();
         r.Finish(FinishReason::CANCELLED);
         Require(r.Status() == RequestLifecycle::State::Finished && !r.CurrentPhase());
         Reject([&] { r.Admit(); });
     } else if (name == "worker_isolation") {
-        RequestLifecycle r(key.uuid, 2);
+        RequestLifecycle r(key.uuid, 2, 1);
         r.Enqueue();
         r.Admit();
         r.AllocationSubmitted(key, 0);
@@ -921,6 +1010,12 @@ void Run(const std::string &name) {
         r.AllocationSubmitted(key, 1);
         r.Allocated(key, 1);
         r.Execute(1, Phase::Prefill);
+        Reject([&] { r.Execute(0, Phase::Decode); });
+        ExecutorCommand initial{ExecutorOp::ExecuteBatch, key};
+        initial.count = 1;
+        initial.step = 1;
+        r.Submitted(initial);
+        Require(r.ForwardCompleted(initial, 1) && r.Sampled(key, 1));
         r.Execute(0, Phase::Decode);
         Reject([&] { r.Execute(0, Phase::Prefill); });
         r.Finish(FinishReason::EOS);

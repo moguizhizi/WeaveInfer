@@ -361,7 +361,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D1](#tp-04d1) | [14.2 加载时生成逐层执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution) | 已接 TP1 预热前一次性绑定层序与本卡投影，已写正反层序用例 | 待编译及设备验证 | 未验收 | 对照配置和本卡权重逐层核对类型与顺序，确认层序由配置决定，连续请求复用同一计划 |
 | [TP-04D2](#tp-04d2) | [14.2 Prefill 与 Decode 的逐层执行顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-attention-execution) | 已接共享层计划与逐轮分派记录，已写常驻进程对照 | 待编译及设备验证 | 未验收 | 核对每个 Prefill 分块和每步 Decode 的实际层序及注意力类型与计划一致，允许阶段专用算子 |
 | [TP-04D2a](#tp-04d2a) | [逐轮层序日志判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-layer-plan) | Python 独立校验显式层序、间隔配置及异常记录 | 16/16 通过 | 验收成功 | 仅限合成日志，未执行 C++ 或 GPU 前向 |
-| [TP-04D3](#tp-04d3) | [16.1 全注意力 KV 分页布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认沿用进程端分页布局，已接单卡分页 KV | 待验证 | 未验收 | 对照各层 K、V 页内实际数据，核对本卡头分片、页内偏移和跨页边界 |
+| [TP-04D3](#tp-04d3) | [16.1 全注意力 KV 分页布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 布局校验和边界读回，已写分块 Prefill 与 Decode 对照 | 待编译及设备验证 | 未验收 | 核对实际各层 K、V 的本卡头布局及位置 126、127、128 的数据 |
+| [TP-04D3a](#tp-04d3a) | [分页 KV 边界记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-kv-boundary) | Python 校验正常记录、数值告警与损坏记录 | 13/13 通过 | 验收成功 | 仅限合成记录，真实设备读写见 TP-04D3 |
 | [TP-04D4](#tp-04d4) | [16.1 线性注意力卷积历史布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先沿用 Qwen3.5 线程端布局，已接单请求卷积历史 | 待验证 | 未验收 | 核对各层本卡通道与窗口内元素顺序，确认活动窗口大小不随已处理长度增长 |
 | [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先适配现有 CUDA 算子，已接单请求递归状态 | 待验证 | 未验收 | 核对矩阵内容与实际维度顺序，兼容路径直接读写，必要转换保留原有数值语义 |
 | [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已确认独立维护页映射和两类槽位索引，已接 UUID、代次与单槽上下文 | 待验证 | 未验收 | 按请求、资源代次和层号核对三类缓存位置，批次换序后仍对应原请求及本层 |
@@ -1834,6 +1835,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d3"></a>
 
 **TP-04D3｜全注意力 KV 分页布局**　2026-12-26 用户确认[第 16.1 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)。从正式进程入口分别检查页尾前一个位置、页尾及下一页首个位置的 K、V 内容。按逻辑 Token 位置还原本卡各头的值，与相同输入下的参考结果核对。页需求计算见 [TP-04L15a](#tp-04l15a)。
+
+2026-12-27 补充[单卡分页检查与设备对照步骤](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-kv-boundary)。C++ Worker 校验物理池、页号序列和尾页用量。显式开启采集后，Python 在同一 Worker 上以两个请求核对 Prefill 写页前后数据及融合 Decode 跨页结果。
+
+<a id="tp-04d3a"></a>
+
+**TP-04D3a｜分页 KV 边界记录判定**　2026-12-27 本地 [Python 合成用例](../test/distributed/run_qwen35_kv.py)记录 `20261227T084612Z_qwen35_kv_3946c507`，退出码 0。覆盖非连续物理页、缺失或重复记录、截断、头布局、偏移、页号越界、物理页重复、跨层页表不一致、头顺序颠倒、非有限值和历史覆盖。另向一个通道注入 0.25 偏差，验证数值 WARNING 及统计量。该轮未执行原生进程或 CUDA 算子。
 
 <a id="tp-04d4"></a>
 

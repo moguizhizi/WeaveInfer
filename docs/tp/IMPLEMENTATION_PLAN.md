@@ -272,3 +272,25 @@ test/distributed/launch_qwen35_process.sh --layer-fixtures-only
 test/distributed/launch_qwen35_process.sh --weights-only --build "$BUILD" --devices 0 --architecture "$ARCH"
 test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-kv-boundary"></a>
+
+### 4.8 稠密模型的全注意力 KV 分页布局
+
+[TP-04D3](../../project/TODO.md#tp-04d3) 按[设计第 16.1 节](QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)检查进程后端 TP1、FP16、Eager 路径。每页 128 个 Token，位置从零计数。每个全注意力层的 K、V 各用一个页池。物理页号可以不连续。
+
+| 模块 | 实现和边界 |
+| --- | --- |
+| [进程执行器](../../src/distributed/qwen35_executor.cpp) | C++ 从加载配置取得本卡头数和头维度。每轮前向完成后、推进请求进度前检查各层 K、V 的布局和逻辑长度。当前融合 Decode 复用首层的插入位置和页表，因此要求各全注意力层的 K、V 在各自池内使用相同的页号序列。校验失败时隔离 Worker |
+| [模型前向](../../src/models/qwen3_5.cpp) | C++ 继续调用现有 CUDA C++ Prefill 写页和融合 Decode 算子。仅诊断时在 Prefill 追加前借用旋转位置编码后的 K 和对应的 V，按 `[本卡头数, 分块长度, 头维度]` 读取 |
+| [分页检查](../../src/distributed/qwen35_paged_kv.cpp) | C++ 校验页池形状、步长、页号范围、重复页和尾页用量。显式设置 `WEAVEINFER_QWEN35_KV_TRACE_DIR` 后，才通过 CUDA Runtime 将边界位置复制到主机。写页后按 `[物理页号, 页内偏移, 本卡头号, 通道]` 读回，后续跨页步骤也复查已写位置。原始 FP16 数据只写入本次运行的独立目录，文件已存在或写入失败即报错 |
+| [边界对照](../../test/distributed/run_qwen35_kv.py) | Python 通过正式模型工厂启动常驻 Worker，将分块上限设为 127。首个请求用 127 个输入 Token 生成 3 个 Token，后两次前向分别在位置 127、128 写页。第二个请求将原输入和前两个实际生成的 Token 合并，按 127 和 2 分块执行 Prefill，取得相同输入的写页前参考值 |
+
+检查位置 126、127、128 的所有全注意力层、头和通道。Prefill 的同类型复制要求逐位相同，跨步覆盖、错页、非有限值或记录缺失均判失败。首个请求的实际页与第二个请求的参考张量另作数值比较，记录最大及平均绝对误差、超过零阈值的元素数和首次差异。跨算子的数值差异记为 WARNING。完整生成序列仍由第 4.7 节单独验证。
+
+第一条命令用 13 组合成记录验证 [TP-04D3a](../../project/TODO.md#tp-04d3a) 的 Python 判定逻辑。第二条使用已更新的原生进程产物，在 GPU 上检查实际分页数据。两条命令都由 [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)后台运行。
+
+```bash
+test/distributed/launch_qwen35_process.sh --kv-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --kv-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

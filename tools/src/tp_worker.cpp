@@ -16,6 +16,7 @@
 #include <poll.h>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
@@ -435,9 +436,17 @@ struct DeviceRuntime {
         if (!layerExecutor) {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
-        auto logits = decode ? layerExecutor->Decode(Get32(payload, 0)) :
-            begin ? layerExecutor->BeginRequest(ids, Get32(payload, 8), Get32(payload, 0), cancelled) :
-                    layerExecutor->Prefill(ids, Get32(payload, 0));
+        std::vector<float> logits;
+        if (decode) {
+            logits = layerExecutor->Decode(Get32(payload, 0));
+        } else if (begin) {
+            // 旧协议只发送一次指令，Worker 内部分开准备请求和执行首个前向。
+            layerExecutor->PrepareRequest(std::move(ids), Get32(payload, 8), Get32(payload, 0), cancelled);
+            logits = layerExecutor->ExecutePrefill();
+        } else {
+            logits = layerExecutor->Prefill(ids, Get32(payload, 0));
+        }
+
         std::vector<uint8_t> result;
         Put64(result, weights->Plan().vocabBegin);
         Put64(result, logits.size());

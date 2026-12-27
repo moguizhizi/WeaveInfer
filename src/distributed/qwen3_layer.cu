@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <stdexcept>
+#include <utility>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -210,7 +211,7 @@ __global__ void Swiglu(const half *gateup, half *output, int count, int width) {
 #include "qwen_moe_kernels.cuh"
 } // namespace
 
-/** 单个进程 worker 的执行状态。借用权重和通信组，独占页池、请求引用及捕获资源。 */
+/** 单个进程 Worker 的执行状态。借用权重和通信组，独占页池、请求引用及捕获资源。 */
 struct Qwen3LayerExecutor::Impl {
     const Qwen3DeviceWeights &weights;
     cudaStream_t stream;
@@ -231,7 +232,9 @@ struct Qwen3LayerExecutor::Impl {
     size_t allocated = 0;
     // 执行器独占本 rank 所有层的物理页与目录。EP 结束请求后保留图和页池。
     std::unique_ptr<detail::ProcessPagedKV> paged;
-    Qwen3RequestInfo request;
+    Qwen3RequestInfo request; ///< 只记录恢复或已完成计算的位置，收尾后清零。
+    bool awaitingPrefill = false; ///< 普通 TP 开始恢复前置位，首次前向成功或收尾后清除，期间禁止 Decode。
+    std::vector<uint32_t> pendingPrompt; ///< 仅恢复成功后持有完整输入。取消或未初始化时不得用于计算。
     Qwen3GraphInfo graphInfo;
     Qwen3PrefixInfo prefixInfo;
     uint32_t *prefixVote = nullptr; // Dense TP 最多两个输入和两个输出，首次协商时分配，模型卸载时释放。
@@ -1219,6 +1222,12 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
 std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> &tokenIds,
                                                   uint32_t capacity, uint32_t positionBegin,
                                                   const std::function<bool()> &cancelled) {
+    PrepareRequest(tokenIds, capacity, positionBegin, cancelled);
+    return ExecutePrefill();
+}
+
+uint32_t Qwen3LayerExecutor::PrepareRequest(std::vector<uint32_t> tokenIds, uint32_t capacity,
+                                             uint32_t positionBegin, const std::function<bool()> &cancelled) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
     if (r.request.active) {
@@ -1241,14 +1250,31 @@ std::vector<float> Qwen3LayerExecutor::BeginRequest(const std::vector<uint32_t> 
     r.request.active = true;
     r.request.capacity = capacity;
     r.request.positionBegin = positionBegin;
+    r.awaitingPrefill = true;
     r.request.tokens = r.RestorePrefix(tokenIds, positionBegin, false, cancelled);
-    std::vector<uint32_t> suffix(tokenIds.begin() + r.request.tokens, tokenIds.end());
-    auto result = RunTokens(suffix, positionBegin + r.request.tokens, true);
-    r.SavePrefix(tokenIds, positionBegin);
+    if (r.request.tokens >= tokenIds.size()) throw std::runtime_error("invalid Qwen3 restored prefix");
+    r.pendingPrompt = std::move(tokenIds);
+    return r.request.tokens;
+}
+
+std::vector<float> Qwen3LayerExecutor::ExecutePrefill() {
+    auto &r = *impl;
+    if (!r.request.active || !r.awaitingPrefill || r.request.tokens >= r.pendingPrompt.size())
+        throw std::runtime_error("Qwen3 prefill requires a prepared request");
+
+    // 提交前取走输入，异常时禁止重放已经写过部分 KV 的同一后缀。
+    std::vector<uint32_t> prompt;
+    prompt.swap(r.pendingPrompt);
+    const auto restored = r.request.tokens;
+    std::vector<uint32_t> suffix(prompt.begin() + restored, prompt.end());
+    auto result = RunTokens(suffix, r.request.positionBegin + restored, true);
+    r.SavePrefix(prompt, r.request.positionBegin);
+    r.awaitingPrefill = false;
     return result;
 }
 
 std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId) {
+    if (impl->awaitingPrefill) throw std::runtime_error("Qwen3 decode before prefill completion");
     if (impl->pdReceiveKey) throw std::runtime_error("PD KV not committed for computation");
     const auto &request = impl->request;
     if (!request.active) {
@@ -1489,6 +1515,8 @@ void Qwen3LayerExecutor::EndRequest() {
     r.access.reset();
     r.history.clear();
     if (r.paged) r.paged->End();
+    r.pendingPrompt.clear();
+    r.awaitingPrefill = false;
     r.request = {};
     r.pdReceiveKey = 0;
     r.pdReceiveTokens = 0;

@@ -80,7 +80,24 @@ public:
     std::vector<float> Prefill(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin);
 
     /**
-     * 建立单请求各层FP16 KV页表，绑定全TP组共同的完整前缀页后计算后缀。
+     * 普通 TP 只建立请求并恢复前缀，首个模型前向由 ExecutePrefill 提交。
+     * @param tokenIds 完整 Prompt，移入当前请求，首次预填充或收尾后解除占用。
+     * @param capacity 包含 Prompt 的有效位置数上限。
+     * @param positionBegin Prompt 首个 Token 的绝对位置。
+     * @param cancelled 回载期间使用的组内取消探针。组内统一传空时不开启取消表决，取消后仍须结束请求。
+     * @return 实际复用的前缀长度。至少保留一个待计算位置。
+     */
+    uint32_t PrepareRequest(std::vector<uint32_t> tokenIds, uint32_t capacity, uint32_t positionBegin,
+                            const std::function<bool()> &cancelled);
+
+    /**
+     * 执行已初始化请求尚未复用的 Prompt 后缀，成功后才登记可共享的完整页。
+     * @return 最后位置的本卡 FP32 词表分片。未初始化、已取消或重复提交均抛出异常。
+     */
+    std::vector<float> ExecutePrefill();
+
+    /**
+     * 兼容旧调用，一次完成请求准备和首个 Prefill。
      * 成功后登记完整Prompt页；至少重算一个token，Decode不改写共享前缀页，失败终止worker。
      * @param tokenIds 1..2048 个合法 ID。
      * @param capacity 1..2048，覆盖 Prompt 和后续 token；同时受页池可用容量限制。

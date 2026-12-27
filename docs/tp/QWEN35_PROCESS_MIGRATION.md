@@ -2851,7 +2851,7 @@ flowchart TD
 
 以 24 GiB 显卡为例，默认预算上限为 21.6 GiB，预算外留出 2.4 GiB。若权重和其他常驻资源已占用 14 GiB，引擎预算还剩 7.6 GiB。安全余量已在计算上限时留出，后续不再扣减。该余量不会被引擎锁定，其他进程仍可能占用显存，因此还要核对本卡实际空闲量。
 
-**当前实现。** 现有 Python 入口定义了 [`--gpu_mem_ratio`，默认值为 0.9，见 util.py:552](../../tools/weaveinfer/util.py#L552)。进程 TP 的[参数校验 process_tp.py:85](../../tools/weaveinfer/process_tp.py#L85-L112)仅接受该项的默认值。新参数和逐卡预算校验仍待接入进程后端。
+**当前实现。** Qwen3.5 稠密单卡进程已接入[显存使用比例配置](IMPLEMENTATION_PLAN.md#process-gpu-utilization)，正式入口同时接受 `--gpu-memory-utilization` 和原有 `--gpu_mem_ratio`。启动时先检查目标权重上限，预热后核算托管余额。多卡联合规划、预热峰值验证及自动调整仍分项跟踪。
 
 <a id="startup-batch-defaults"></a>
 

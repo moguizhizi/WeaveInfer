@@ -691,7 +691,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认保障单请求最大服务上下文，待实现 | 待验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
 | [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按并发和模型需求核算，待实现 | 待验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
 | [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按剩余可用空间分配，待实现 | 待验证 | 未验收 | 核对整页对齐、预算及实际空闲量限制，超过最低保障的可用空间仍用于 KV，不额外乘以 80% |
-| [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已确认默认 0.90、支持手动调整，待实现 | 待验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
+| [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)，多卡接入待补 | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
+| [TP-04AE6a](#tp-04ae6a) | 显存比例参数与应答判定 | Python 入口与进程模拟 | 10/10 通过 | 验收成功 | 仅验证默认、自定义、两种拼写、非法值和自定义比例缺失 |
+| [TP-04AE6b](#tp-04ae6b) | 显存比例加载协议 | 已接 C++ 可选扩展与 12 项主机用例 | 待编译及验证 | 未验收 | 校验帧兼容、组合字段、取值范围、损坏帧及按总量计算 |
+| [TP-04AE6c](#tp-04ae6c) | 单卡启动比例实机核对 | 已接命令行、服务和单次入口的设备用例 | 待编译及 GPU 验证 | 未验收 | 对照协调器应答与本卡日志的总显存、预算上限和设备编号 |
 | [TP-04AE7](#tp-04ae7) | [动态显存安全余量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 对照首版固定比例，评估按实测峰值调整余量对缓存容量及显存溢出风险的影响 |
 | [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已确认对齐 vLLM V1，待实现 | 待验证 | 未验收 | 核对单卡总显存的 70 和 160 GiB 分界、A100 和 GB10 例外，以及两种入口的并发和 Token 初值 |
 | [TP-04AE9](#tp-04ae9) | [按实际资源调整自动项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认优先调低每轮 Token 上限，允许档位之间的值，待实现 | 待验证 | 未验收 | 区分工作区和状态池不足，按占用来源调整自动项，保留显式值。核对各卡下限与预热后生效值 |
@@ -3257,6 +3260,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae6"></a>
 
 **TP-04AE6｜进程后端显存使用比例配置**　2026-12-27 用户确认[每卡预算与安全预留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization)。从正式进程入口对照省略参数、显式指定 `--gpu-memory-utilization 0.90` 和手动调整比例三种情况。核对相同比例在不同总显存的卡上分别生效，加载模型后的空闲量变化不改变计算基数。
+
+<a id="tp-04ae6a"></a>
+
+**TP-04AE6a｜显存比例参数与应答判定**　2026-12-27 [入口检查](../test/distributed/run_qwen35_entry.py)的 4 项正例和 6 项拒绝用例通过。证据目录 `test/distributed/results/20261227T122843Z_qwen35_entry_bab00835`，同轮原有 31 项见 [TP-04Fa](#tp-04fa)。模拟程序仅替代原生端，不包含设备核算。
+
+<a id="tp-04ae6b"></a>
+
+**TP-04AE6b｜显存比例加载协议**　[配置入口](../test/distributed/run_qwen35_config.py)调用正式 C++ 编解码器。覆盖默认单槽和多槽、比例及槽位组合、不同设备容量、比例上界、错误标记、截断、非法或非有限值、多余默认值及错误操作。
+
+<a id="tp-04ae6c"></a>
+
+**TP-04AE6c｜单卡启动比例实机核对**　通过 [Python 设备检查](../test/distributed/run_qwen35_entry.py)启动现有原生产物，对照省略参数、显式默认值、非默认值和原有拼写。核对同一卡加载日志中的实际字节上限，按入口验证生成输出或监听前健康状态，核对退出结果。
 
 <a id="tp-04ae7"></a>
 

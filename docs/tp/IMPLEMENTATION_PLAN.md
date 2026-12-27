@@ -708,3 +708,19 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 加载期间其他进程的申请和归还也会改变设备读数。外部申请可能抬高估计值，外部归还可能掩盖尚未单独统计的工作区开销。该估计只反映加载前后两个时点。预热峰值、后建的池、每种工作区的独立测量及多卡联合规划仍需分别核验。
 
 [Python 检查入口](../../test/distributed/run_qwen35_memory.py)按启动记录独立计算余额并与首次统计对照。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)覆盖默认比例、外部占用变化、常驻下限、异常容量、预热超额和重新加载。[设备权重检查器](../../test/distributed/qwen35_weight_check.cpp)另按各目标回读字节数核对执行器上报的权重合计。
+
+<a id="process-gpu-utilization"></a>
+
+### 5.11 设置单卡进程的显存比例
+
+显式选择 Qwen3.5 稠密版 TP1 进程时，可传入 `--gpu-memory-utilization 0.75`，让本卡引擎预算上限为整卡总量的 75%。取值大于 0 且不超过 1，默认 0.90。设置为 1 也要核对设备实际空闲量。该项只在会话启动时确定，不改变推理后端默认选择。
+
+| 位置 | 实现与验证 |
+| --- | --- |
+| [Python 参数入口](../../tools/weaveinfer/util.py)和[模型工厂](../../tools/weaveinfer/process_tp.py) | 新参数与原有 `--gpu_mem_ratio` 共用同一配置。未支持自定义比例的进程路径拒绝非默认值 |
+| [Python 单次入口](../../tools/weaveinfer/qwen3_process_chat.py)、[HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)及[常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | 仅非默认值追加原生参数。核对单次报告或常驻启动、关闭应答中的比例。自定义比例缺失或不一致时拒绝使用该结果 |
+| [C++ 协调器](../../tools/src/tp_generate.cpp)和[生成会话](../../src/distributed/process_generation.cpp) | 创建进程组前校验参数。通过公共加载指令下发，加载成功后保留已校验的输入文本作为比例应答，避免 JSON 数字输出时舍入 |
+| [C++ 进程协议](../../src/distributed/executor_protocol.h) | 默认比例沿用单槽、多槽原帧。非默认值在模型路径后写入 32 位槽数、GMU1 标记和 64 位小端双精度数。拒绝越界、非有限、截断、重复默认值及用于其他操作的扩展 |
+| [本卡 C++ 管理器](../../src/distributed/worker_budget.h) | 按 CUDA Runtime 读出的设备总量计算字节上限，加载后依第 5.10 节核算余量。其他卡和外部进程的用量不改变计算基数 |
+
+[入口检查](../../test/distributed/run_qwen35_entry.py)区分 Python 模拟与实机路径。后者还需从 Worker 的启动日志核对实际字节上限、进程退出和生成结果或监听前健康状态。[配置检查](../../test/distributed/run_qwen35_config.py)使用 [C++ 主机检查器](../../test/distributed/executor_contract.cpp)核对帧兼容、异常拒绝及不同总容量的计算结果。

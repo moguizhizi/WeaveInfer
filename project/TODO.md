@@ -692,7 +692,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
 | [TP-04AE5a2](#tp-04ae5a2) | 完整历史 KV 池下限计算 | 已接 C++ 计算和 13 项主机用例 | 待编译及验证 | 未验收 | 核对整页与尾页、单池不足、不可用页、字节容量和溢出 |
 | [TP-04AE5a3](#tp-04ae5a3) | 单卡最长请求实际占页 | 已接正式 Worker 和设备用例 | 待编译及 GPU 验证 | 未验收 | 核对启动逐池容量、首次快照和第 2048 个前向位置的真实页表 |
-| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按并发和模型需求核算，待实现 | 待验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
+| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)，常驻池、MTP 与多卡待补 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
+| [TP-04AE5b1](#tp-04ae5b1) | 模型状态启动记录判定 | Python 合成日志 | 9/9 通过 | 验收成功 | 只核对槽数、单槽需求、池间隔离、临时量及剩余额度的判定 |
+| [TP-04AE5b2](#tp-04ae5b2) | 各池状态容量与预留计算 | 已接 C++ 预算及 11 项主机用例 | 待编译及验证 | 未验收 | 核对临时量只计一次、已建池抵扣、各池独立缺口、溢出与双重预算 |
+| [TP-04AE5b3](#tp-04ae5b3) | 稠密 TP1 实际状态需求 | 已接单槽与双槽设备核对 | 待编译及 GPU 验证 | 未验收 | 从配置推导各层 FP16 存储，对照 Worker 槽数、预留量、活动请求实际占用及收尾 |
 | [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按剩余可用空间分配，待实现 | 待验证 | 未验收 | 核对整页对齐、预算及实际空闲量限制，超过最低保障的可用空间仍用于 KV，不额外乘以 80% |
 | [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)，多卡接入待补 | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
 | [TP-04AE6a](#tp-04ae6a) | 显存比例参数与应答判定 | Python 入口与进程模拟 | 10/10 通过 | 验收成功 | 仅验证默认、自定义、两种拼写、非法值和自定义比例缺失 |
@@ -3267,6 +3270,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae5b"></a>
 
 **TP-04AE5b｜启动时的模型状态池容量**　2026-12-27 用户确认[模型状态池核算规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity)。使用相同模型和执行模式改变并发上限，对照执行器上报的各池单请求占用核算容量。改变执行模式时，核对验证、回滚等临时状态只计一次。任一必需状态池不足时，即使 KV 页充足也应排除该组合。
+
+<a id="tp-04ae5b1"></a>
+
+**TP-04AE5b1｜模型状态启动记录判定**　2026-12-27 后台运行[容量检查](../test/distributed/run_qwen35_capacity.py)，`20261227T124319Z_qwen35_capacity_b0551787` 中 9 项状态合成记录核对通过，另 16 项为 [KV 判定](#tp-04ae5a1)。同轮[显存检查](../test/distributed/run_qwen35_memory.py)记录位于 `20261227T124319Z_qwen35_memory_bec1c5cb`，只验证检查器。
+
+<a id="tp-04ae5b2"></a>
+
+**TP-04AE5b2｜各池状态容量与预留计算**　[C++ 主机用例](../test/distributed/qwen35_index_check.cpp)覆盖单槽、双槽、池容量充足、单池不足、零槽、两类溢出、引擎预算不足、驱动余量不足及恰好满足。使用可控设备读数核对正式显存管理器。
+
+<a id="tp-04ae5b3"></a>
+
+**TP-04AE5b3｜稠密 TP1 实际状态需求**　分别用[单槽最长请求](#tp-04ae5a3)和[双槽七次取样](#tp-04ad2c)核对同一模型的单请求需求、启动预留、实际状态字节数和收尾。两种模式的 KV 最低保障保持不变，未分配的卷积和递归存储按槽数分别预留。
 
 <a id="tp-04ae5c"></a>
 

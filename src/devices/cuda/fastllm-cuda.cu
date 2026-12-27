@@ -7,6 +7,7 @@
 
 #define WEAVEINFER_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/worker_memory_probe.h"
 #include "fastllm.h"
 #include "utils/utils.h"
 
@@ -24,6 +25,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -299,6 +301,49 @@ static void FastllmCudaPrintMallocStack(size_t size, const char *file, int line,
     fflush(stderr);
 }
 
+namespace weaveinfer {
+thread_local CudaWarmupProbe *CudaWarmupProbe::active = nullptr;
+
+/** 注册前检查设备和起始读数，构造失败时不留下活动指针。 */
+CudaWarmupProbe::CudaWarmupProbe(int device) : device(device) {
+    if (active) throw std::logic_error("nested CUDA warmup measurement");
+    Sample();
+    if (failed) throw std::runtime_error("cannot start CUDA warmup measurement");
+    active = this;
+}
+
+CudaWarmupProbe::~CudaWarmupProbe() {
+    if (active == this) active = nullptr;
+}
+
+/** 只读取本卡显存，不清除 CUDA 错误，也不在分配路径上抛异常。 */
+void CudaWarmupProbe::Sample() noexcept {
+    int current = -1;
+    size_t available = 0, total = 0;
+    if (failed || cudaGetDevice(&current) != cudaSuccess || current != device ||
+        cudaMemGetInfo(&available, &total) != cudaSuccess || !total || available > total ||
+        (readings.samples && readings.total != total)) {
+        failed = true;
+        return;
+    }
+    readings.total = total;
+    if (!readings.samples || available < readings.minFree) readings.minFree = available;
+    ++readings.samples;
+}
+
+void CudaWarmupProbe::Checkpoint() noexcept {
+    if (active) active->Sample();
+}
+
+CudaWarmupProbe::Result CudaWarmupProbe::Finish() {
+    if (active != this) throw std::logic_error("inactive CUDA warmup measurement");
+    active = nullptr;
+    Sample();
+    if (failed) throw std::runtime_error("invalid CUDA warmup measurement");
+    return readings;
+}
+}
+
 cudaError_t FastllmCudaCheckedMalloc(void **ret, size_t size, const char *file, int line) {
     bool rejected = fastllmCudaMallocDisabled.load(std::memory_order_relaxed);
     int rejectLogIndex = rejected ?
@@ -323,7 +368,9 @@ cudaError_t FastllmCudaCheckedMalloc(void **ret, size_t size, const char *file, 
         // 真实 cudaMalloc 前排空在途 NCCL 集合通信，避免与 cudaMalloc 争用 CUDA 驱动锁导致跨 rank 死锁。
         cudaDeviceSynchronize();
     }
-    return cudaMalloc(ret, size);
+    const auto result = cudaMalloc(ret, size);
+    if (result == cudaSuccess) weaveinfer::CudaWarmupProbe::Checkpoint();
+    return result;
 }
 
 void DisableCudaMalloc() {

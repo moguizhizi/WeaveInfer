@@ -96,6 +96,18 @@ struct ParallelConfig {
     uint32_t rank{};    ///< 通信组内编号。
     uint32_t world{1};  ///< 参与该模型副本的 Rank 数。
 };
+
+/** 执行器在单卡预热结束后同步提交的显存观测和布局，单位均为字节，不跨进程保存。 */
+struct WarmupMemory {
+    uint64_t samples{};     ///< 本次预热的设备采样次数，至少包含开始、实际前向和结束。
+    uint64_t total{};       ///< 同一绑定设备在采样期间报告的总显存。
+    uint64_t minFree{};     ///< 采样点中最小的设备空闲量，可能受同卡其他进程影响。
+    uint64_t weights{};     ///< 本次常驻权重，已对共享地址去重。
+    uint64_t kv{};          ///< 预热时的基础 KV 池容量，不含后续扩容。
+    uint64_t activeState{}; ///< 预热前向已经覆盖的活动请求状态。
+    uint64_t states{};      ///< 计划中的全部状态容量，含活动请求和额外槽位。
+};
+
 /** 加载时固定的运行参数。 */
 struct RuntimeOptions {
     std::string precision{"float16"};  ///< 权重与激活计算精度。
@@ -107,6 +119,8 @@ struct RuntimeOptions {
     /// 不跨进程传递或由执行器保存。独立检查器未提供回调时只建最低保障页数。
     std::function<uint64_t(uint64_t, uint64_t, uint64_t)> kvBudget{};
     uint32_t prefillLimit{}; ///< 当前部署单请求的预热和运行块长上限，单位 Token。零使用执行器默认值。
+    /// 仅在本地同步加载期间借用一次。先提交实测值，再询问 KV 预算，独立检查器可省略。
+    std::function<void(const WarmupMemory &)> recordWarmup{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

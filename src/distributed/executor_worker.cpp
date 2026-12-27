@@ -72,10 +72,19 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            const auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
+            auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            params.options.recordWarmup = [&](const WarmupMemory &sample) {
+                startup.RecordWarmup(sample);
+                std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
+                             "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
+                             device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
+                             size_t(sample.kv), size_t(sample.activeState), size_t(sample.states),
+                             *startup.warmupKVLimit);
+            };
             params.options.kvBudget = [&](uint64_t weights, uint64_t states, uint64_t existing) {
+                if (!startup.warmupKVLimit) throw std::runtime_error("missing worker warmup measurement");
                 return memory.KVBytes(startup, weights, states, existing);
             };
             auto next = Require(candidate->LoadModel(params));

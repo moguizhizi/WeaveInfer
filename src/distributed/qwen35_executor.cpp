@@ -1,4 +1,5 @@
 #include "qwen35_executor.h"
+#include "devices/cuda/worker_memory_probe.h"
 #include "model.h"
 #include "qwen3_5.h"
 #include "qwen35_cache_state.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <unordered_set>
 
@@ -500,10 +502,19 @@ public:
             q->maxBatch = 1;
             const auto limit = p.options.prefillLimit ? int(p.options.prefillLimit) : kServicePositions;
             q->chunkedPrefillSize = limit;
+            std::optional<CudaWarmupProbe> probe;
+            if (p.options.recordWarmup) probe.emplace(p.parallel.device);
             q->AutoWarmupForPrefill(limit);
             if (cudaDeviceSynchronize() != cudaSuccess || q->chunkedPrefillSize != limit ||
                 GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
+            if (probe) {
+                const auto measured = probe->Finish();
+                p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
+                                        minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
+                                        stateBytes});
+            }
+
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;

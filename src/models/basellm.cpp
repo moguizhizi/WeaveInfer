@@ -18,6 +18,7 @@
 
 #ifdef USE_CUDA
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/worker_memory_probe.h"
 #endif
 
 namespace weaveinfer {
@@ -4373,6 +4374,10 @@ namespace weaveinfer {
         LastTokensManager lastTokens;
         runWarmupForward(1, inputIds, attentionMasks, positionIdsVec, seqLens, pastKeyValues, generationConfigs, lastTokens);
         if (exactTokens) {
+#ifdef USE_CUDA
+            // 即使所有分配都命中内存池，也在销毁本轮活动状态前记录一次实际读数。
+            CudaWarmupProbe::Checkpoint();
+#endif
             fprintf(stderr, "WORKER_WARMUP_PREFILL tokens=%d context=%d page_size=%d\n",
                     len, weaveinfer::GetMaxTokens(), pageLen);
         }

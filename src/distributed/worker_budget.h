@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -38,6 +39,33 @@ struct WorkerStartupMemory {
     size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
     size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
     size_t pending{};        ///< 发布前还需申请的托管字节，核对可行性时预留，实际申请后才记账。
+    std::optional<size_t> warmupKVLimit{}; ///< 预热观测给出的 KV 总量上限，未观测时只按常驻量核算。
+
+    /**
+     * 用预热期间的最小空闲量限制扩容。设备占用增长与已知布局取较大值，
+     * 按预热已经覆盖的基础 KV 和活动状态计算增量，额外槽位和待申请字节只留一次。
+     * @param sample 本次加载的单卡观测。读数不一致、重复提交或容量不足时拒绝发布。
+     */
+    void RecordWarmup(const WarmupMemory &sample) {
+        if (warmupKVLimit || sample.samples < 3 || sample.total != before.total ||
+            sample.minFree > before.total || !sample.weights || !sample.kv ||
+            sample.activeState > sample.states || sample.weights > modelStorageLimit ||
+            sample.kv > modelStorageLimit - sample.weights ||
+            sample.states > modelStorageLimit - sample.weights - sample.kv)
+            throw std::runtime_error("inconsistent worker warmup memory plan");
+
+        const size_t floor = size_t(sample.weights + sample.kv + sample.activeState);
+        const size_t growth = before.free > sample.minFree ? before.free - size_t(sample.minFree) : 0;
+        const size_t peak = std::max(floor, growth);
+        const size_t extra = size_t(sample.states - sample.activeState);
+        const auto room = peak < engineLimit ? std::min(engineLimit - peak, size_t(sample.minFree)) : 0;
+        if (peak > engineLimit || room < pending || room - pending < extra)
+            throw std::runtime_error("insufficient worker warmup capacity: peak_bytes=" + std::to_string(peak) +
+                " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
+                " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
+
+        warmupKVLimit = size_t(sample.kv) + (room - pending - extra);
+    }
 };
 
 /**
@@ -111,7 +139,8 @@ public:
         if (room <= startup.pending) return 0;
 
         const auto available = std::min(room - startup.pending, startup.modelStorageLimit - size_t(weights));
-        return available > states ? available - states : 0;
+        const auto capacity = available > states ? available - size_t(states) : 0;
+        return startup.warmupKVLimit ? std::min(capacity, *startup.warmupKVLimit) : capacity;
     }
 
     /**
@@ -155,7 +184,15 @@ public:
                 std::to_string(pools.convolution) + " recurrent_bytes=" + std::to_string(pools.recurrent) +
                 " missing_bytes=" + std::to_string(missing) + " available_bytes=" + std::to_string(room) +
                 " pending_bytes=" + std::to_string(startup.pending));
-        SetBudget(startup.engineLimit - resident - size_t(missing));
+        auto budget = startup.engineLimit - resident - size_t(missing);
+        if (startup.warmupKVLimit) {
+            if (storage.kvPool > *startup.warmupKVLimit)
+                throw std::runtime_error("final KV pool exceeds warmup capacity");
+            // 托管待申请量在预热上限中已经扣除，留给后续实际申请时记账。
+            const auto spare = *startup.warmupKVLimit - size_t(storage.kvPool);
+            budget = std::min(budget, spare + startup.pending);
+        }
+        SetBudget(budget);
         return after;
     }
 

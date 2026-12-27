@@ -84,7 +84,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     add_service_args(parser)
     defaults = vars(parser.parse_args([]))
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
-               'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
+               'tp_request_timeout', 'tp_queue_size', 'tp_max_inflight_requests', 'tp_request_log', 'host', 'port',
+               'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
     utilization = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
     batch, tokens = getattr(args, 'max_batch', -1), getattr(args, 'max_batched_tokens', -1)
     if type(batch) is not int or type(tokens) is not int:
@@ -154,6 +155,9 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     timeout = getattr(args, 'tp_timeout', 180)
     request_timeout = getattr(args, 'tp_request_timeout', 120)
     size = getattr(args, 'tp_queue_size', 8)
+    limit = getattr(args, 'tp_max_inflight_requests', None)
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError('tp-max-inflight-requests must be a positive integer')
     if (type(timeout) not in (int, float) or type(request_timeout) not in (int, float) or
             not math.isfinite(timeout) or not math.isfinite(request_timeout) or
             not 0 < request_timeout <= timeout or type(size) is not int or size < 1):
@@ -281,7 +285,7 @@ class ProcessTPModel:
                 raise RuntimeError('process TP model is closed')
             self._pending_cancels.append(cancel_event)
         try:
-            if self.backend == QWEN35_BACKEND:
+            if self.backend == QWEN35_BACKEND or self.session.ready.get("session_multiplex") == 1:
                 return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
             return self.session.generate(request, cancel_event=cancel_event, on_token=on_token)
         finally:
@@ -458,4 +462,5 @@ def run_server(args):
     with process_termination_scope(), make_normal_llm_model(args) as model:
         return serve_model(model, model.hf_tokenizer, model.model_path, args.model_name or str(model.model_path),
                            model.output, host=args.host, port=args.port, queue_size=args.tp_queue_size,
-                           request_timeout=args.tp_request_timeout)
+                           request_timeout=args.tp_request_timeout,
+                           max_inflight_requests=getattr(args, 'tp_max_inflight_requests', None))

@@ -532,7 +532,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='进程后端逐请求JSON和DP分配日志；off保留启动、退出和原生错误日志')
     parser.add_argument('--tp-timeout', type=float, default=180, help='进程TP启动/单次请求超时秒数')
     parser.add_argument('--tp-request-timeout', type=float, default=120, help='进程TP HTTP排队及生成总超时秒数')
-    parser.add_argument('--tp-queue-size', type=int, default=8, help='进程TP HTTP最大等待请求数')
+    parser.add_argument('--tp-queue-size', type=int, default=8, help='兼容会话的 HTTP 等待队列长度及连接保护基数')
+    parser.add_argument('--tp-max-inflight-requests', type=int, default=None,
+                        help='进程后端每个 HTTP 服务进程接收的未结束请求总数上限，正整数，省略时不限')
     parser.add_argument('--moe_device', type = str, default = "", help = 'moe使用的设备')
     parser.add_argument('--moe_device_layers', type = int, default = -1, help = '后面多少层moe使用moe_device，-1表示全部moe层使用moe_device')
     parser.add_argument('--moe_experts', type = int, default = -1, help = 'moe使用的专家数')

@@ -101,12 +101,13 @@ def simulate(directory, world, vocab, pad, rows, mode, fault):
         path.write_bytes(path.read_bytes()[:-1])
 
 
-def verify(directory, world, reference, mode, row):
+def verify(directory, world, reference, mode, row, expected=None):
     """AllGather 只搬运字节。列错位、位模式变化和不同步的 ID 属于功能故障。"""
     vocab = len(reference[0])
     record = struct.Struct(f"=I{vocab}f")
     errors, ids = [], []
-    expected = [choose(values, mode) for values in reference]
+    if expected is None:
+        expected = [choose(values, mode) for values in reference]
     for rank in range(world):
         data = (directory / f"result_{rank}.bin").read_bytes()
         if len(data) != record.size * len(reference):
@@ -131,8 +132,20 @@ def verify(directory, world, reference, mode, row):
         raise ValueError(f"sample ID mismatch {ids} vs {expected}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def matrix(devices):
+    cases = [(s, m, None) for s in SHAPES if not devices or s[0] <= len(devices) for m in ("greedy", "top_p")]
+    if not devices:
+        cases.extend((SHAPES[3], "top_p", fault) for fault in FAULTS)
+    else:
+        cases.append((SHAPES[0], "short_stride", None))
+        if len(devices) >= 2:
+            cases.append((SHAPES[3], "short_workspace", None))
+    return cases
+
+
+def run_suite(title, matrix, faults, simulate, verify, sizes=(1, 2, 4)):
+    """两类检查复用分片输入、原生入口、后台输出及失败报告。各自提供用例和证据规则。"""
+    parser = argparse.ArgumentParser(description=title)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixtures-only", action="store_true")
     mode.add_argument("--build", type=Path, help="已有检查器目录")
@@ -141,24 +154,18 @@ def main():
     parser.add_argument("--devices")
     args = parser.parse_args()
     devices = [int(v) for v in args.devices.split(",")] if args.devices else []
-    if args.build and (not args.architecture or len(devices) not in (1, 2, 4) or
+    if args.build and (not args.architecture or len(devices) not in sizes or
                        len(set(devices)) != len(devices) or min(devices) < 0):
-        parser.error("请指定编译架构和一张、两张或四张不同的设备")
+        parser.error(f"请指定编译架构和不同的设备，支持卡数 {sizes}")
     if args.fixtures_only and (devices or args.architecture):
         parser.error("夹具不使用设备")
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要新的独立目录")
 
-    cases = [(s, m, None) for s in SHAPES if not devices or s[0] <= len(devices) for m in ("greedy", "top_p")]
-    if not devices:
-        cases.extend((SHAPES[3], "top_p", fault) for fault in FAULTS)
-    else:
-        cases.append((SHAPES[0], "short_stride", None))
-        if len(devices) >= 2:
-            cases.append((SHAPES[3], "short_workspace", None))
-    meta = dict(report_title="全词表分数汇总与采样", expected_case_count=len(cases),
-                report_description="分片参考与证据检查。" if not devices else "逐卡核对实际分数和固定抽样结果。",
+    cases = matrix(devices)
+    meta = dict(report_title=title, expected_case_count=len(cases),
+                report_description="分片参考与证据检查。" if not devices else "逐卡核对实际分数和抽样结果。",
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
                 gpu=capture(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"]) if devices else "未使用",
                 cuda=capture(["nvidia-smi"]) if devices else "未使用", architecture=args.architecture or "未编译",
@@ -187,7 +194,7 @@ def main():
                 try:
                     verify(directory, world, reference, mode, row)
                 except (ValueError, FileNotFoundError) as exc:
-                    if not fault or FAULTS[fault] not in str(exc):
+                    if not fault or faults[fault] not in str(exc):
                         raise
                     row["observed_error"] = str(exc)
                 else:
@@ -203,4 +210,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_suite("全词表分数汇总与采样", matrix, FAULTS, simulate, verify))

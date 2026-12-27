@@ -1,5 +1,6 @@
 // 按本卡实际跨度上传分片，在正式汇总和设备采样之间不插入主机回读。
 #include "distributed/executor_sampling.h"
+#include "distributed/process_sampling.h"
 #include "distributed/vocabulary_logits.h"
 
 #include <exception>
@@ -39,6 +40,10 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             int device, uint32_t rank, uint32_t world, ncclComm_t comm) {
     Check(cudaSetDevice(device));
     VocabularyLogits op(vocab, device, rank, world, comm);
+    const bool broadcast = mode.rfind("broadcast_", 0) == 0;
+    const bool recordGroup = broadcast || mode == "independent_resume";
+    // 只在检查器中显式比较独立采样路径，正式 Worker 仍选未经验证时的默认路径。
+    const SamplingGroup group({device, rank, world}, comm, !broadcast);
     const auto stride = op.Local().count + pad;
     const auto suffix = "_" + std::to_string(rank) + ".bin";
     const auto path = dir / ("input" + suffix);
@@ -48,12 +53,12 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
     if (fs::file_size(path) != bytes || !input.read(reinterpret_cast<char *>(host.data()), bytes))
         throw std::runtime_error("bad local logits shape");
 
-    const auto plan = PlanSampling(vocab);
+    const auto plan = group.Samples() ? PlanSampling(vocab) : SamplingWorkspace{vocab};
     void *local = nullptr, *gather = nullptr, *scratch = nullptr, *result = nullptr;
     Check(cudaMalloc(&local, bytes));
     if (op.Bytes()) Check(cudaMalloc(&gather, op.Bytes()));
-    Check(cudaMalloc(&scratch, plan.Bytes()));
-    Check(cudaMalloc(&result, sizeof(float)));
+    if (plan.Bytes()) Check(cudaMalloc(&scratch, plan.Bytes()));
+    Check(cudaMalloc(&result, world * sizeof(float)));
     Check(cudaMemcpy(local, host.data(), bytes, cudaMemcpyHostToDevice));
 
     const bool reject = mode == "short_stride" || mode == "short_workspace";
@@ -66,26 +71,45 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
         } catch (const std::invalid_argument &) {}
     } else {
         std::ofstream output(dir / ("result" + suffix), std::ios::binary);
-        const bool greedy = mode == "greedy";
+        std::ofstream evidence;
+        if (recordGroup) evidence.open(dir / ("sampler" + suffix), std::ios::binary);
+        const bool greedy = mode == "greedy" || mode == "broadcast_greedy";
         const auto params = greedy ? SamplingParameters{} : SamplingParameters{1.0, 3, 0.61, 42};
+        const uint32_t accepted = mode == "independent_resume" || mode == "broadcast_resume" ? 7 : 0;
+        std::optional<RequestSamplingStream> stream;
+        if (recordGroup && group.NeedsDraw(params)) stream.emplace(params.seed, accepted);
+
         for (uint32_t row = 0; row < rows; ++row) {
+            // 各卡同一请求使用不同槽号。先以非法 ID 覆盖，漏写结果不能沿用上一行。
+            Check(cudaMemsetAsync(result, 0xff, world * sizeof(float), cudaStreamPerThread));
             const auto *source = first + size_t(row) * stride;
             const auto *scores = op.Gather(source, stride, gather, op.Bytes());
             if ((world == 1) != (scores == source)) throw std::runtime_error("unexpected logits alias");
 
             DeviceBuffer buffer{std::shared_ptr<const void>(scores, [](const void *) {}), sizeof(float) * vocab, {}};
-            LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{{{1}, 1}, row + 1}}};
+            const uint64_t step = accepted + row + 1;
+            LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{{{1}, 1}, step}}};
             std::vector<float> trace;
-            const auto id = SampleDeviceRow(single, static_cast<float *>(result), params, greedy ? 0 : 0.78,
-                                            plan, scratch, &trace);
+            const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup ? 0.0 : 0.78);
+            const auto id = SampleDeviceRow(group, single, static_cast<float *>(result) + rank, params,
+                                            uniform, plan, group.NeedsDraw(params) ? scratch : nullptr, &trace);
+            if (recordGroup) {
+                const uint64_t values[] = {step, group.Samples(), plan.Bytes(), rank, id,
+                    stream ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX};
+                evidence.write(reinterpret_cast<const char *>(values), sizeof(values));
+            }
             output.write(reinterpret_cast<const char *>(&id), sizeof(id));
             output.write(reinterpret_cast<const char *>(trace.data()), trace.size() * sizeof(float));
+        }
+        if (recordGroup) {
+            evidence.close();
+            if (!evidence) throw std::runtime_error("cannot save sampling group evidence");
         }
         output.close();
         if (!output) throw std::runtime_error("cannot save sampled scores");
     }
     Check(cudaFree(result));
-    Check(cudaFree(scratch));
+    if (scratch) Check(cudaFree(scratch));
     if (gather) Check(cudaFree(gather));
     Check(cudaFree(local));
 }
@@ -96,9 +120,11 @@ int Run(int argc, char **argv) {
     const int world = argc - 6;
     const int vocab = std::stoi(argv[2]), rows = std::stoi(argv[3]), pad = std::stoi(argv[4]);
     const std::string mode = argv[5];
+    const bool groupMode = mode == "broadcast_greedy" || mode == "broadcast_initial" ||
+                           mode == "broadcast_resume" || mode == "independent_resume";
     if (vocab < world || vocab > 250000 || rows < 1 || rows > 16 || pad < 0 || pad > 256 ||
         (mode != "greedy" && mode != "top_p" && mode != "short_stride" &&
-         !(mode == "short_workspace" && world > 1)))
+         !(mode == "short_workspace" && world > 1) && !(groupMode && world > 1)))
         throw std::invalid_argument("invalid vocabulary test input");
 
     std::vector<int> devices;

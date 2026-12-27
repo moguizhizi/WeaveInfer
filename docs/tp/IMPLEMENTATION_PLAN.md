@@ -699,7 +699,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 ### 5.10 单卡加载前后核算显存
 
-本节接入 Qwen3.5 稠密版单卡进程。公共 C++ [显存管理器](../../src/distributed/worker_budget.h)在模型加载前通过 CUDA Runtime 读取总量和空闲量。默认按总量的 90% 向下取整，得到本卡引擎上限。加载前已存在的外部占用只影响实际空闲量。按两者中较小的值扣除后续采样存储，得到权重上限。
+本节接入 Qwen3.5 稠密版单卡进程。公共 C++ [显存管理器](../../src/distributed/worker_budget.h)在模型加载前通过 CUDA Runtime 读取总量和空闲量。默认按总量的 90% 向下取整，得到本卡引擎上限。加载前已存在的外部占用只影响实际空闲量。按两者中较小的值扣除后续采样存储，得到本次加载的权重和必需缓存合计上限。
 
 1. [Worker](../../src/distributed/executor_worker.cpp)通过 C++ [运行选项](../../include/distributed/model_executor.h)把字节上限交给[稠密执行器](../../src/distributed/qwen35_executor.cpp)。[权重加载器](../../src/distributed/qwen35_weights.cpp)按目标精度核算设备存储，包含预热时迁移的归一化参数，绑定的输出头与输入权重只算一次。分配目标张量前检查预算和即时可用量。
 2. 预热结束，Worker 从本地执行器读取已建的缓存大小，再查一次本卡空闲量。常驻占用估计取「已知权重与缓存之和」和「加载期间设备空闲量的净减少」中的较大值。两者都包含权重，不能相加。按引擎上限减去估计值确定托管额度，申请采样存储时再检查当前空闲量。采样存储只在申请成功后实际扣费。
@@ -724,3 +724,15 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 | [本卡 C++ 管理器](../../src/distributed/worker_budget.h) | 按 CUDA Runtime 读出的设备总量计算字节上限，加载后依第 5.10 节核算余量。其他卡和外部进程的用量不改变计算基数 |
 
 [入口检查](../../test/distributed/run_qwen35_entry.py)区分 Python 模拟与实机路径。后者还需从 Worker 的启动日志核对实际字节上限、进程退出和生成结果或监听前健康状态。[配置检查](../../test/distributed/run_qwen35_config.py)使用 [C++ 主机检查器](../../test/distributed/executor_contract.cpp)核对帧兼容、异常拒绝及不同总容量的计算结果。
+
+<a id="worker-startup-kv"></a>
+
+### 5.12 按最长请求逐池检查 KV 容量
+
+[缓存保障标准](QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity)先接入 Qwen3.5 稠密版 TP1、FP16、Eager。一个请求最多写入 2048 个位置，每页 128 个位置，所以每个全注意力层的 K 池和 V 池都至少需要 16 页。增加并发槽数不改变这个下限。即使 K 有 17 页，V 只有 15 页仍无法启动。
+
+1. [公共 C++ 容量计算](../../src/distributed/startup_cache.h)按单请求驻留位置向上取整。每个池每页的字节数等于页长乘本卡 KV 头数、头维度和每个元素的字节数。按全注意力层数的两倍计算所需的池数。页数扣除固定不可用页后逐池核对，当前单卡路径固定不可用页为零。
+2. [稠密执行器](../../src/distributed/qwen35_executor.cpp)在加载权重前从第 5.10 节的上限中留出这些池的最低字节数。预热后复用已有池，缺池时按正式前向的层号和 K、V 编号建池。[C++ 布局检查](../../src/distributed/qwen35_paged_kv.cpp)核对设备张量的形状、步长及精度。执行器通过 CUDA Runtime 核对设备归属，检查各池存储独立、没有活动引用，按真实分配顺序预览各层共用的插入页号。预览不为请求领页。核对失败时拒绝发布模型。
+3. [本卡 C++ 预算管理器](../../src/distributed/worker_budget.h)按实际分配量复核权重与缓存总量。汇总时不重复扣减启动前估算的最低字节数。线性层的卷积和递归状态单独核算。
+
+[Python 启动容量检查](../../test/distributed/run_qwen35_capacity.py)通过[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--capacity-only` 选择。合成记录覆盖页池不足、层号错配和最终页表错误。已有产物模式调用 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)核对算术与拒绝边界。实机模式通过正式模型工厂分块处理 2047 个输入 Token，生成两个 Token。第一次采样结果在位置 2047 写入 KV，最后一次采样结果无需再做前向。逐层核对启动记录与实际 16 页的索引。[显存检查](../../test/distributed/run_qwen35_memory.py)同时要求首次快照与启动日志中的页池字节数一致。

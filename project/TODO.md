@@ -688,7 +688,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已确认显式值保持不变，待实现 | 待验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
 | [TP-04AE4](#tp-04ae4) | [候选组合的预热验证与容量不足处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认预热通过后生效，待实现 | 待验证 | 未验收 | 核对实测显存峰值与计划缓存容量能同时满足预算。确认容量不足时仅调低自动项并重新预热，无可行组合或其他故障时报告失败 |
 | [TP-04AE5](#tp-04ae5) | [多个可行组合的选择规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 已确认采用首个满足约束且通过预热的组合，待实现 | 待验证 | 未验收 | 分别核对初始组合直接通过和调整后通过两种情况。通过后停止尝试，不再预热或评分其他组合 |
-| [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认保障单请求最大服务上下文，待实现 | 待验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
+| [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 逐池下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-kv)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
+| [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
+| [TP-04AE5a2](#tp-04ae5a2) | 完整历史 KV 池下限计算 | 已接 C++ 计算和 13 项主机用例 | 待编译及验证 | 未验收 | 核对整页与尾页、单池不足、不可用页、字节容量和溢出 |
+| [TP-04AE5a3](#tp-04ae5a3) | 单卡最长请求实际占页 | 已接正式 Worker 和设备用例 | 待编译及 GPU 验证 | 未验收 | 核对启动逐池容量、首次快照和第 2048 个前向位置的真实页表 |
 | [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按并发和模型需求核算，待实现 | 待验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
 | [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已确认按剩余可用空间分配，待实现 | 待验证 | 未验收 | 核对整页对齐、预算及实际空闲量限制，超过最低保障的可用空间仍用于 KV，不额外乘以 80% |
 | [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)，多卡接入待补 | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
@@ -3248,6 +3251,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae5a"></a>
 
 **TP-04AE5a｜启动时的缓存容量保障标准**　2026-12-27 用户确认[第 8.9 节的单请求保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity)。以最大服务上下文 32768 个 Token、完整历史常驻、每页 128 个 Token 为例，各必需页池至少有 256 个可用页。任一卡任一必需池只有 255 页时排除该组合，其余卡多出的页不能抵扣。并发上限变化时不按并发数乘算 KV 下限。对照[运行时请求检查](#tp-04l22a)，核对启动保障不会提前为请求锁页。
+
+<a id="tp-04ae5a1"></a>
+
+**TP-04AE5a1｜启动页池与末页记录判定**　2026-12-27 后台执行 [Python 容量检查](../test/distributed/run_qwen35_capacity.py)的 16 项合成用例，证据目录 `20261227T123830Z_qwen35_capacity_d792a3a8`。同轮显存合成记录见 `20261227T123830Z_qwen35_memory_24235061`，当前单卡路径首次取样缺失页池时应拒绝。上述证据只覆盖检查器。
+
+<a id="tp-04ae5a2"></a>
+
+**TP-04AE5a2｜完整历史 KV 池下限计算**　[C++ 主机检查器](../test/distributed/qwen35_index_check.cpp)按 32768 个位置、128 个位置一页验证每池至少 256 页。K 有 257 页且 V 只有 255 页时应拒绝。另检查不足整页、固定不可用页、字节数短缺、参数为零和计算溢出。
+
+<a id="tp-04ae5a3"></a>
+
+**TP-04AE5a3｜单卡最长请求实际占页**　[实机用例](../test/distributed/run_qwen35_capacity.py)调用 Qwen3.5 稠密 TP1 进程入口，用 2047 个输入和两个输出检查末次 Decode 使用的实际 Token、所有全注意力层的 K/V 页号、收尾与关闭。另从[实机显存快照](#tp-04ae1c)确认建池与首次取样一致。多卡联合验证保留在父项。
 
 <a id="tp-04ae5b"></a>
 

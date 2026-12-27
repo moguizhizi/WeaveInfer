@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --warmup-slots-only ]]; then
+    shift
+    name=warmup_slots
+    runner=run_warmup_slots.py
 elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control

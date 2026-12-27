@@ -869,6 +869,10 @@ if (BUILD_PROCESS_TP)
         add_executable(weaveinfer_vocabulary_check EXCLUDE_FROM_ALL test/distributed/vocabulary_check.cpp)
         target_include_directories(weaveinfer_vocabulary_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(weaveinfer_vocabulary_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_warmup_slots_check EXCLUDE_FROM_ALL test/distributed/warmup_slots_check.cpp)
+        target_include_directories(weaveinfer_warmup_slots_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_warmup_slots_check PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_vocabulary_logits_check EXCLUDE_FROM_ALL test/distributed/vocabulary_logits_check.cpp)
         target_include_directories(weaveinfer_vocabulary_logits_check PRIVATE ${PROJECT_SOURCE_DIR}/src
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

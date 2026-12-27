@@ -2,6 +2,7 @@
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
+#include "tp_budget_check.h"
 #include "../../src/distributed/executor_protocol.h"
 
 #include <algorithm>
@@ -1125,11 +1126,11 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
         auto &ticket = tickets[id];
         ticket.order = id;
         ticket.priority = RequestPriority(rank);
-        needs[id] = {1, 1, pages};
+        needs[id] = {1, 1, pages, 1};
         queue.Insert(ticket, epoch + Millis(ms));
     };
     auto scan = [&](int ms, uint32_t slots, uint64_t pages) {
-        AdmissionRoom room{slots, slots, pages};
+        AdmissionRoom room{slots, slots, pages, slots};
         const auto now = epoch + Millis(ms);
         inspected.clear();
         queue.Scan(now, [&] { return room; }, [&](uint64_t id) {
@@ -1227,6 +1228,13 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("budget_", 0) == 0) {
+        Require(options.controlOnly, "budget checks require control-only");
+        budget_check::Run(caseName, report);
+        report["budget_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("policy_", 0) == 0) {
         Require(options.controlOnly, "admission checks require control-only");
         if (caseName == "policy_preempt" || caseName == "policy_tie") RunRoundCase(caseName, report);

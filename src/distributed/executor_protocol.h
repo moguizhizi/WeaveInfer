@@ -408,23 +408,32 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
     return out;
 }
 
-/** 进度和资源占用随应答返回，正常请求结束无需额外全组查询。 */
-inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply) {
+/**
+ * 编码本卡回执。普通执行批次的非根卡省去 ID 和诊断行长度两个字段，避免与合法 ID 零混淆。
+ * @param cmd 原指令，释放及其他控制操作保持原帧。
+ * @param reply 本卡已确认的结果，剔除通信字段不影响本卡续算。
+ * @param rank 发送 Worker 的组内编号，单卡为零。
+ * @return 不含外层控制头的消息体。
+ */
+inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
+    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
     PutKey(out, cmd.key);
     Put64(out, cmd.step);
     Put32(out, reply.vocab);
     Put32(out, reply.computed);
-    Put32(out, reply.token);
+    if (!progressOnly) Put32(out, reply.token);
     Put64(out, reply.usage.pages);
     Put64(out, reply.usage.slots);
     Put64(out, reply.usage.bytes);
-    Put32(out, uint32_t(reply.logits.size()));
-    for (float value : reply.logits) {
-        uint32_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        Put32(out, bits);
+    if (!progressOnly) {
+        Put32(out, uint32_t(reply.logits.size()));
+        for (float value : reply.logits) {
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            Put32(out, bits);
+        }
     }
     if (cmd.op == ExecutorOp::LoadModel) {
         if (reply.weights.size() > kMaxPayload / 37)
@@ -465,8 +474,14 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
     return out;
 }
 
-/** 对照原提交信息检查结果归属、进度和可选诊断列。 */
-inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data) {
+/**
+ * 对照原提交信息及连接角色检查结果归属、进度和可选诊断列。
+ * @param cmd 已提交的指令。
+ * @param data 仅当前请求的帧体，缺失或多余字段均拒绝。
+ * @param rank 由连接确定的组内编号，禁止依据帧长度选择角色。
+ * @return 本卡回执，普通批次非根卡仅供核对进度和占用。
+ */
+inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0) {
     BodyReader in(data);
     if (in.U32() != uint32_t(cmd.op) || !(in.Key() == cmd.key) || in.U64() != cmd.step)
         throw std::runtime_error("executor reply identity mismatch");
@@ -482,17 +497,18 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                                                      ExecutorCode::GENERATION_MISMATCH);
     }
     reply.computed = in.U32();
-    reply.token = in.U32();
+    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    if (!progressOnly) reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
-    auto count = in.U32();
+    const auto count = progressOnly ? 0u : in.U32();
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
-    if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
+    if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
         (cmd.op == ExecutorOp::QueryState && (reply.token || (!aggregate && reply.usage.slots != 1))) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
-         reply.usage.slots != 1 || (cmd.step ? reply.token >= reply.vocab : reply.token != 0))) ||
+         reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed || reply.usage.slots != 1)) ||
         ((cmd.release || cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
@@ -609,15 +625,21 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
     return plans;
 }
 
-/** 多项应答按提交顺序逐项封装，单项沿用原帧。 */
+/**
+ * 按提交顺序封装批次回执，单项无需长度前缀。
+ * @param plans 实际执行的请求计划。
+ * @param replies 本卡已提交的进度和采样结果，与计划逐项对应。
+ * @param rank 发送连接的组内编号，仅零号发送采样值及诊断行。
+ * @return 执行批次消息体。行数不匹配或多项帧过大时抛异常。
+ */
 inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand> &plans,
-                                             const std::vector<ExecutorReply> &replies) {
+                                             const std::vector<ExecutorReply> &replies, size_t rank = 0) {
     if (plans.empty() || replies.size() != plans.size()) throw std::invalid_argument("invalid batch results");
-    if (plans.size() == 1) return EncodeReply(plans.front(), replies.front());
+    if (plans.size() == 1) return EncodeReply(plans.front(), replies.front(), rank);
     std::vector<uint8_t> out;
     Put32(out, uint32_t(plans.size()));
     for (size_t i = 0; i < plans.size(); ++i) {
-        const auto frame = EncodeReply(plans[i], replies[i]);
+        const auto frame = EncodeReply(plans[i], replies[i], rank);
         if (out.size() + 4 + frame.size() > kMaxPayload) throw std::invalid_argument("oversized batch reply");
         Put32(out, uint32_t(frame.size()));
         out.insert(out.end(), frame.begin(), frame.end());
@@ -625,21 +647,62 @@ inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand>
     return out;
 }
 
-/** 按原计划逐项检查 UUID、代次、步号和已计算位置，拒绝缺失、重排和多余应答。 */
+/**
+ * 按原计划逐项检查 UUID、代次、步号和已计算位置，拒绝缺失、重排和多余应答。
+ * @param plans 原请求计划。
+ * @param payload 单个 Worker 返回的完整消息体。
+ * @param rank 源连接组内编号，单卡为零。
+ * @return 逐项回执。单项直接移动，避免复制可选诊断行。
+ */
 inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCommand> &plans,
-                                                    const std::vector<uint8_t> &payload) {
-    if (plans.size() == 1) return {DecodeReply(plans.front(), payload)};
+                                                    const std::vector<uint8_t> &payload, size_t rank = 0) {
+    std::vector<ExecutorReply> replies;
+    if (plans.size() == 1) {
+        replies.push_back(DecodeReply(plans.front(), payload, rank));
+        return replies;
+    }
     BodyReader in(payload);
     if (plans.empty() || in.U32() != plans.size()) throw std::runtime_error("batch reply count mismatch");
-    std::vector<ExecutorReply> replies;
+    replies.reserve(plans.size());
     for (const auto &cmd : plans) {
-        auto reply = DecodeReply(cmd, in.ReplyFrame());
+        auto reply = DecodeReply(cmd, in.ReplyFrame(), rank);
         if (!replies.empty() && reply.vocab != replies.front().vocab)
             throw std::runtime_error("inconsistent batch vocabulary");
         replies.push_back(std::move(reply));
     }
     in.Finish();
     return replies;
+}
+
+/**
+ * 汇总普通 TP 批次。通信线程已验证外层会话与序号，回执按连接索引存放，与就绪顺序无关。
+ * @param plans 已下发的非空执行计划，各卡顺序相同。
+ * @param messages 当前指令已收齐的控制帧，索引即组内编号。
+ * @param world 提交时参与执行的 Worker 数量。
+ * @return 仅发布根卡的采样结果。逻辑进度或页数不一致时整批失败，不发布部分结果。
+ */
+inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<ExecutorCommand> &plans,
+                                                        const std::vector<Message> &messages, size_t world) {
+    if (!world || messages.size() != world) throw std::runtime_error("incomplete TP batch replies");
+    auto results = DecodePlanReplies(plans, messages.front().payload);
+    if (world == 1) return results;
+
+    for (auto &result : results) {
+        result.rankUsage.reserve(world);
+        result.rankUsage.push_back(result.usage);
+    }
+    for (size_t rank = 1; rank < world; ++rank) {
+        const auto peer = DecodePlanReplies(plans, messages[rank].payload, rank);
+        for (size_t i = 0; i < results.size(); ++i) {
+            auto &result = results[i];
+            const auto &item = peer[i];
+            if (item.vocab != result.vocab || item.computed != result.computed ||
+                item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
+                throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
+            result.rankUsage.push_back(item.usage);
+        }
+    }
+    return results;
 }
 
 /** 识别公共批次中的单轮续算标记，不对其他指令的参数作推断。 */

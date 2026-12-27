@@ -1371,6 +1371,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 });
                 return std::move(replies.front());
             }
+            if (command.op == ExecutorOp::ExecuteBatch && !command.release) {
+                auto results = protocol::DecodeGroupPlanReplies({command}, messages, impl->children.size());
+                return std::move(results.front());
+            }
             return protocol::DecodeReply(command, messages.at(0).payload);
         } catch (const RequestQueryError &) {
             // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
@@ -1400,7 +1404,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         try {
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
-            return protocol::DecodePlanReplies(plans, messages.at(0).payload);
+            return protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size());
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);

@@ -120,7 +120,8 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * model.vocabSize, {}};
             LogitsView single{std::move(buffer), model.vocabSize, 0, model.vocabSize, {view.rows[row]}};
             std::vector<float> local;
-            auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
+            auto *trace = !parallel.rank && plans[index].trace ? &reply.logits :
+                          (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
                                                sampling, request.random ? memory.Address(scratch) : nullptr, trace);
@@ -139,7 +140,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         if (!executor) throw std::runtime_error("no model loaded");
         const bool ahead = protocol::IsAhead(payload);
         const auto plans = protocol::DecodePlans(payload, ahead);
-        if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch));
+        if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch), parallel.rank);
+        if (parallel.world != 1) throw std::runtime_error("ahead decode requires a single worker");
 
         // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
         sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);

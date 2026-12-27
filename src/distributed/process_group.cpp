@@ -443,10 +443,11 @@ struct ProcessGroup::Impl {
     /**
      * 提交一个完整事务。调用者等待自己的结果，异常沿同一个 future 返回。
      * @param run 只有通信线程出队后才可读写本组连接。异步接口按值保存输入。
+     * @param receipt 服务路径可附带本次事务的通知凭据，先完成 future 再唤醒调度器。
      * @return 未发送的事务在停止或故障时也会收到异常，不能跨会话重放。
      */
     template<class Run>
-    auto Submit(Run run) {
+    auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr) {
         if (owner == this) throw std::logic_error("recursive process TP communication");
         using Result = std::invoke_result_t<Run &>;
         auto task = std::make_shared<std::packaged_task<Result(bool)>>(
@@ -461,7 +462,10 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("process TP group not ready: " + visibleError);
             // 空队列转为非空时只通知一次。读端取任务也要经过同一把锁。
             if (pending.empty()) Wake();
-            pending.emplace_back([task](bool send) { (*task)(send); });
+            pending.emplace_back([task, receipt = std::move(receipt)](bool send) {
+                (*task)(send);
+                if (receipt) receipt->Publish();
+            });
         }
         return reply;
     }
@@ -1218,7 +1222,8 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
     return ExecuteModelAsync(command).get();
 }
 
-std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(ExecutorCommand command) {
+std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
+        ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodeCommand(command);
     return impl->Submit([this, command = std::move(command), payload = std::move(payload)]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
@@ -1250,14 +1255,15 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(ExecutorCommand comma
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
-    });
+    }, std::move(receipt));
 }
 
 std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {
     return ExecuteModelBatchAsync(plans).get();
 }
 
-std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(std::vector<ExecutorCommand> plans) {
+std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodePlans(plans);
     return impl->Submit([this, plans = std::move(plans), payload = std::move(payload)]() -> std::vector<ExecutorReply> {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
@@ -1270,7 +1276,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(std
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
-    });
+    }, std::move(receipt));
 }
 
 std::vector<ProcessModelInfo> ProcessGroup::LoadQwen3(const std::string &directory,

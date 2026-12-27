@@ -1,6 +1,7 @@
 #ifndef WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
+#include "distributed/scheduler_wake.h"
 #include "distributed/executor_command.h"
 
 #include <cstdint>
@@ -170,9 +171,11 @@ public:
     /**
      * 提交一条独立持有输入的单卡公共指令。编码失败时不入队。
      * @param command 当前会话的指令，按值交接后不再借用调用线程的数据。
+     * @param receipt 可选的本次事务唤醒凭据。事务入队后由通信线程持有到结果就绪。
      * @return 本条指令的应答或错误。放弃读取结果不会撤销已经提交的操作。
      */
-    std::future<ExecutorReply> ExecuteModelAsync(ExecutorCommand command);
+    std::future<ExecutorReply> ExecuteModelAsync(ExecutorCommand command,
+                                                 std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
      * 向单卡 Worker 提交一轮有序的公共执行计划。
@@ -186,9 +189,11 @@ public:
     /**
      * 将整轮执行计划作为一个有序事务交给通信线程，入队前检查计划是否合法。
      * @param plans 调用方交付的批次副本，返回后可以立即准备下一轮。
+     * @param receipt 可选的本次事务唤醒凭据。异常也触发通知，调用方仍须核对 future。
      * @return 所有计划的应答按输入顺序返回，未发送或应答校验失败时报告异常。
      */
-    std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(std::vector<ExecutorCommand> plans);
+    std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
      * 执行通信自检，经生产 Sum 路径规约 FP32[count]，按 rank 拼接读回。

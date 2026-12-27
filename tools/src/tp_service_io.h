@@ -1,10 +1,12 @@
 #pragma once
 
+#include "distributed/scheduler_wake.h"
 #include "json11.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -70,8 +72,9 @@ class ServiceIO {
     int wake = -1;             ///< 响应入队、排空或中止时通知 poll。
     int interrupt = -1;        ///< 本地取消提示，供可中止的 Worker 事务监听，不承载请求内容。
     std::thread io;            ///< 本进程内唯一直接收发 Python 会话数据的线程。
-    mutable std::mutex mutex;  ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
-    std::condition_variable available; ///< 控制线程空闲时等待完整消息、断连或异常。
+    const std::shared_ptr<SchedulerWake> signal = std::make_shared<SchedulerWake>(); ///< 本副本独享，事务只共享锁和通知。
+    std::mutex &mutex = signal->mutex; ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
+    std::condition_variable &available = signal->available; ///< 等待完整消息、取消、断连、异常或指定 Worker 回执。
     std::deque<Json> incoming; ///< 已收齐的命令，按会话序号交给控制线程。
     std::deque<Json> outgoing; ///< 待发送的不可变响应，保持控制线程提交顺序。
     std::map<uint32_t, Submission> active; ///< 本次会话尚未交付最终结果的生成命令。
@@ -131,8 +134,11 @@ class ServiceIO {
             earlyCancel = true;
             return;
         }
-        std::lock_guard<std::mutex> lock(mutex);
-        Cancel(id, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            Cancel(id, nullptr);
+        }
+        available.notify_one();
     }
 
     /** 从请求或应答中提取本连接的正整数序号，先检查范围再转换。 */
@@ -149,11 +155,13 @@ class ServiceIO {
         const auto id = Sequence(message);
         const auto &op = message["op"].string_value();
         const auto &uuid = message["uuid"].string_value();
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         if (op == "cancel") {
             if (message.object_items().size() != 3 || uuid.empty() || id >= next)
                 throw std::runtime_error("invalid session cancellation");
             Cancel(id, &uuid);
+            lock.unlock();
+            available.notify_one();
             return;
         }
         if (id != next) throw std::runtime_error("out-of-order session request id");
@@ -167,6 +175,7 @@ class ServiceIO {
         earlyCancel = false;
         shutdown = op == "shutdown";
         incoming.push_back(std::move(message));
+        lock.unlock();
         available.notify_one();
     }
 
@@ -179,9 +188,11 @@ class ServiceIO {
         if (n < 0) throw std::runtime_error("session receive failed");
         if (!n) {
             if (received || !body.empty()) throw std::runtime_error("truncated session request");
-            std::lock_guard<std::mutex> lock(mutex);
-            eof = true;
-            Notify(interrupt);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                eof = true;
+                Notify(interrupt);
+            }
             available.notify_all();
             return;
         }
@@ -252,9 +263,11 @@ class ServiceIO {
                 if (fds[1].revents & POLLOUT) Send();
             }
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex);
-            failure = std::current_exception();
-            Notify(interrupt);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                failure = std::current_exception();
+                Notify(interrupt);
+            }
             available.notify_all();
         }
     }
@@ -294,6 +307,28 @@ public:
         }
         close(wake);
         close(interrupt);
+    }
+
+    /** 为在途事务借用本副本的事件交接区，无需持有服务连接。 */
+    std::shared_ptr<SchedulerWake> Signal() const { return signal; }
+
+    /**
+     * 在同一把交接锁下复查事务、可交接的服务消息和最近绝对期限。管理命令必须等待先前请求结束。
+     * @param receipt 当前唯一待确认的事务，其他通知不能令其提前返回成功。
+     * @param deadline 单调时钟的绝对时刻，最大值表示只等待事件。
+     * @return true 表示可读取 future，false 表示要处理消息或重新核对期限。通信失败时抛异常。
+     */
+    bool WaitWorker(const WorkerReceipt &receipt, std::chrono::steady_clock::time_point deadline) {
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto ready = [&] {
+            return receipt.Ready(lock) || failure || eof || !cancellations.empty() ||
+                   (!incoming.empty() && incoming.front()["op"].string_value() == "generate");
+        };
+        if (deadline == std::chrono::steady_clock::time_point::max()) available.wait(lock, ready);
+        else available.wait_until(lock, deadline, ready);
+        Check();
+        if (eof) throw std::runtime_error("session client disconnected");
+        return receipt.Ready(lock);
     }
 
     /** 等待下一条完整命令。只有控制线程消费命令，干净断连时返回 false。 */

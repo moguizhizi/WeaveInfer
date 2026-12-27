@@ -111,7 +111,7 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
  */
 class WaitingSubmissions {
     ServiceIO &socket;                  ///< 借用外层会话的非阻塞通信线程，析构前不关闭连接。
-    ProcessGeneration &executor;        ///< 持有请求及其输入，只有队首允许申请设备资源。
+    ProcessGeneration &executor;        ///< 持有请求及其输入，只有正式准入时才申请设备资源。
     const Json::object &report;         ///< 启动时确认的后端和 Worker 身份，响应时逐项复制。
     std::map<uint32_t, Json> envelopes; ///< 连续批处理保留原消息到最终回执，单项调用取出时交给外层。
     GenerationEvents events; ///< 仅连续批处理使用。回调借用外层服务的逐请求输出对象。
@@ -152,6 +152,12 @@ public:
     void EnableRounds(GenerationEvents handlers) {
         if (!handlers.done) throw std::logic_error("missing round delivery");
         events = std::move(handlers);
+        events.wake = socket.Signal();
+        events.wait = [this](const WorkerReceipt &receipt, AdmissionTicket::Clock::time_point deadline) {
+            if (socket.WaitWorker(receipt, deadline)) return true;
+            Collect();
+            return false;
+        };
         events.done = [this, done = std::move(events.done)](uint32_t id, const GenerationResult &result,
                                                             const std::string &error) {
             done(id, result, error);

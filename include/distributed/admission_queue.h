@@ -88,6 +88,20 @@ public:
 
     uint64_t First() const { return ranked.empty() ? 0 : ranked.begin()->second; }
 
+    /** 返回下一次需要复查保护资格的绝对时刻。已有保护对象或队列为空时取消这次定时等待。 */
+    Clock::time_point ProtectionDeadline() const {
+        if (protectedOrder || ages.empty()) return Clock::time_point::max();
+        const auto delay = std::chrono::milliseconds(policy.protectionMs);
+        const auto since = ages.begin()->first;
+        return since > Clock::time_point::max() - delay ? Clock::time_point::max() : since + delay;
+    }
+
+    /** 只在保护名额空闲时选出累计等待最久者，计时到期不分配名额或物理页。 */
+    void RefreshProtection(Clock::time_point now) {
+        if (!protectedOrder && !ages.empty() && now >= ProtectionDeadline())
+            protectedOrder = ages.begin()->second;
+    }
+
     /** 登记初次排队或抢占退回。第二个索引分配失败时回滚第一个索引。 */
     void Insert(AdmissionTicket &ticket, Clock::time_point now) {
         if (!ticket.order || (!policy.priority && !ticket.priority.Zero()))
@@ -125,8 +139,7 @@ public:
     template<class Remaining, class Minimum, class Admit>
     void Scan(Clock::time_point now, Remaining remaining, Minimum minimum, Admit admit) {
         if (ages.empty()) return;
-        if (!protectedOrder && now - ages.begin()->first >= std::chrono::milliseconds(policy.protectionMs))
-            protectedOrder = ages.begin()->second;
+        RefreshProtection(now);
 
         AdmissionRoom held{};
         if (protectedOrder) {

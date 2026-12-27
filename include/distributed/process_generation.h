@@ -36,6 +36,9 @@ struct GenerationEvents {
     std::function<void(uint32_t, const std::string &)> cleanupFailed;
     /** 可选的同步预算观察器。按阶段、会话内通信序号交付只读快照，零号表示整批提交前的最终复核。 */
     std::function<void(BudgetPoint, uint32_t, AdmissionRoom)> budget;
+    std::shared_ptr<SchedulerWake> wake; ///< 常驻服务的副本交接区。与 wait 配套使用，独立同步调用留空。
+    /** 控制线程等待本次事务、服务消息或绝对期限。交接服务消息后返回 false，只有事务就绪才返回 true。 */
+    std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
 };
 
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
@@ -113,6 +116,11 @@ struct GenerationBackend {
     uint32_t residentPageTokens{}; ///< 已知完整历史常驻协议的页长，单位 Token。旧协议无上报时为零。
     /** 一次提交同一副本的一轮计划。传输层按 UUID、代次和步号核对并按原顺序返回。 */
     std::function<std::vector<ExecutorReply>(const std::vector<ExecutorCommand> &)> batch;
+    /** 常驻服务可在等待整轮结果时接收新消息。入队后由通信线程保存计划副本并发布一次完成通知。 */
+    std::function<std::future<std::vector<ExecutorReply>>(const std::vector<ExecutorCommand> &,
+                                                         std::shared_ptr<WorkerReceipt>)> batchAsync;
+    /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
+    std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -222,9 +230,10 @@ private:
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
+    bool receiving{};              ///< 仅在控制线程交接在途事件期间允许新请求登记到等待队列，禁止启动新事务。
     /** 两种入口共用校验和生命周期登记，禁止在通信结果不明时接收新请求。 */
     RequestLifecycle Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
-                             const std::string &uuid) const;
+                             const std::string &uuid, bool enqueue = false) const;
     /** 借用本次输入执行已入队请求，所有路径共用原有取消、采样和归还检查。 */
     GenerationResult Execute(RequestLifecycle request, const std::vector<uint32_t> &prompt,
                              const GenerationOptions &options, bool trace,
@@ -244,7 +253,11 @@ private:
     std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
                                       GenerationBudget &room);
     /** 只在运行集合整体缺页时，用已确认的归还恢复页容量并保留请求历史。 */
-    void PreemptLatest();
+    void PreemptLatest(const GenerationEvents &events);
+    /** 在途时只交接服务消息和更新等待保护，事务结果由提交方核实。 */
+    void Await(const GenerationEvents &events, const WorkerReceipt &receipt);
+    /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */
+    void Control(const ExecutorCommand &cmd, const GenerationEvents &events);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
     void FinishRound(const GenerationEvents &events);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

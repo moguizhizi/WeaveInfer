@@ -100,6 +100,12 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
     backend.batch = [&group](const std::vector<ExecutorCommand> &plans) {
         return group.ExecuteModelBatch(plans);
     };
+    backend.batchAsync = [&group](const auto &plans, auto receipt) {
+        return group.ExecuteModelBatchAsync(plans, std::move(receipt));
+    };
+    backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
+        return group.ExecuteModelAsync(cmd, std::move(receipt));
+    };
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (options.temperature != 0 || !(options.topP > 0 && options.topP <= 1))
             throw std::invalid_argument("TP1 executor requires greedy sampling");
@@ -300,9 +306,9 @@ void ProcessGeneration::Unload() {
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
-                                            const std::string &uuid) const {
+                                            const std::string &uuid, bool enqueue) const {
     if (!loaded) throw std::logic_error("no loaded model");
-    if (uncertain) throw std::logic_error("unconfirmed worker transaction");
+    if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
     if (limit.pages) {
         const auto required = limit.Required(prompt.size());
@@ -330,7 +336,7 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
         std::any_of(running.begin(), running.end(), [sequence](const auto &e) { return e.second.sequence == sequence; }))
         throw std::invalid_argument("invalid generation submission");
     if (backend.fusedPrefill) throw std::logic_error("queued admission requires independent request creation");
-    auto request = Prepare(prompt, options, uuid);
+    auto request = Prepare(prompt, options, uuid, true);
     if (lastOrder == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("queue order exhausted");
 
     const auto order = lastOrder + 1;

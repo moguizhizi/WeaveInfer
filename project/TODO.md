@@ -656,12 +656,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已确认只允许七种转换，其余禁止，待实现 | 待验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
 | [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已确认 `RUNNING` 内的阶段转换，待实现 | 待验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
 | [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已确认仅 `RUNNING` 时执行阶段有效，待实现 | 待验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
-| [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | 已确认五条约束，待实现 | 待验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
+| [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | C++ 同步写入状态与原因，归还失败独立报告，跨线程读取待接入 | 待编译及验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
 | [TP-04Z3](#tp-04z3) | [主状态与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency) | 已确认 30 种组合和五条约束，待实现 | 待验证 | 未验收 | 逐卡核对组合和准入条件。任一卡为 `UNKNOWN` 时请求进入或保持 `FINISHING` 并隔离相关资源。所有参与卡均未分配或已归还资源，且其他清理完成后才可结束 |
 | [TP-04Z4](#tp-04z4) | [执行阶段与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-resource-consistency) | 已确认各卡独立准备和计算，待实现 | 待验证 | 未验收 | 核对请求阶段与本卡资源状态的六种组合。延迟一张卡的分配，其他卡可先执行独立计算，未就绪卡不得提前访问资源。核对计算前无额外全局屏障、集合通信顺序一致 |
-| [TP-04AA](#tp-04aa) | [结束原因的确定时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason) | 已确认进入 `FINISHING` 时确定，待实现 | 待验证 | 未验收 | 核对从创建、等待和运行进入收尾的三条路径，进入 `FINISHED` 时保留原因，正式抢占不设置结束原因 |
-| [TP-04AA1](#tp-04aa1) | [结束原因一经确定不可修改](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update) | 已确认只写一次，待实现 | 待验证 | 未验收 | 核对迟到事件及清理故障均无法覆盖或重置原结束原因，清理故障单独记录并上报 |
-| [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | 已确认全项目统一裁决，待实现 | 待验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
+| [TP-04AA](#tp-04aa) | [结束原因的确定时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason) | 已接公共生成会话与[收尾裁决](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)，抢占待接入 | 待编译及验证 | 未验收 | 核对从创建、等待和运行进入收尾的三条路径，进入 `FINISHED` 时保留原因，正式抢占不设置结束原因 |
+| [TP-04AA1](#tp-04aa1) | [结束原因一经确定不可修改](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update) | 已接只写一次、清理异常保留与隔离，服务判定见 [TP-04AA1a](#tp-04aa1a) | 待编译及验证 | 未验收 | 核对迟到事件及清理故障均无法覆盖或重置原结束原因，清理故障单独记录并上报 |
+| [TP-04AA1a](#tp-04aa1a) | 常驻会话归还故障应答判定 | Python 进程模拟及错误注入 | 11/11 通过 | 验收成功 | 仅验证服务端保留主错误与清理故障、拒绝非法报告及禁止复用故障会话 |
+| [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | C++ 已接六类候选排序，实际超时与停止条件事件待接入 | 待编译及验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
 | [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已确认五种允许的转换和三种禁止的直接转换，待实现 | 待验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
 | [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已确认七种场景的处理规则，待实现 | 待验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
 | [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已确认全项目统一使用资源代次，待实现 | 待验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
@@ -3112,6 +3113,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aa1"></a>
 
 **TP-04AA1｜结束原因一经确定不可修改**　2026-12-24 用户确认[结束原因只写一次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update)。对同一请求核对进入 `FINISHING` 时写入的具体原因在收尾期间和 `FINISHED` 后均不可覆盖或重置。若 GPU 异常直接终止生成，记录 `ERROR`。若已确认取消后清理失败，保留 `CANCELLED` 并单独上报故障。首次写入前的事件优先级见 [TP-04AA2](#tp-04aa2)。
+
+<a id="tp-04aa1a"></a>
+
+**TP-04AA1a｜常驻会话归还故障应答判定**　2026-12-27 通过[生命周期检查入口](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)运行 Python 模拟，结果目录 `20261227T111402Z_request_lifecycle_851dc08d`，退出码 0。覆盖取消、EOS、回调异常之后归还失败，关闭请求日志、UUID 错配、非法代次、错误缺失、原因和取消标记冲突及错误允许复用。每例检查关闭进程组并拒绝下一次生成。原生裁决和归还故障注入另有 14 个 C++ 主机用例，未计入此项。
 
 <a id="tp-04aa2"></a>
 

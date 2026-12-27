@@ -560,3 +560,24 @@ test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "
 test/distributed/launch_qwen35_process.sh --entry-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+## 五、请求与资源生命周期
+
+<a id="lifecycle-finish"></a>
+
+### 5.1 结束事件与清理故障
+
+[结束原因](QWEN35_PROCESS_MIGRATION.md#finish-reason)只在首次收尾时确定。同一次裁决中优先处理独立执行故障，其次依次为取消、超时、EOS、停止条件和长度上限。取消引发的正常中止只报取消。已确定的原因不受迟到事件影响。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 调度控制线程统一处理本次已知候选，忽略空值，先校验再更新主状态与原因。没有候选时继续执行，不为等待更高优先级事件增加同步 |
+| [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。超时和停止条件的实际事件来源待相应入口接入 |
+| [进程报告](../../tools/src/tp_generate.cpp) | C++ 在单次及常驻失败报告中附加 `request_cleanup`，携带内部 UUID、十进制字符串形式的资源代次、首次结束原因和归还错误。正常响应格式不变 |
+| [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 校验报告身份、故障与不可复用标记。归还失败时关闭进程组，异常保留完整报告，关闭请求日志时也可取得。旧协议只在协调器生成内部 UUID |
+| [检查入口](../../test/distributed/run_request_lifecycle.py) | Bash 后台启动，Python 分开汇总模拟应答和已有 C++ [主机契约](../../test/distributed/executor_contract.cpp)。模拟模式只检查接收、隔离和错误证据，不代替原生裁决及 GPU 回收验收 |
+
+```bash
+test/distributed/launch_qwen35_process.sh --lifecycle-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"
+```

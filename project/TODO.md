@@ -363,7 +363,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D2a](#tp-04d2a) | [逐轮层序日志判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-layer-plan) | Python 独立校验显式层序、间隔配置及异常记录 | 16/16 通过 | 验收成功 | 仅限合成日志，未执行 C++ 或 GPU 前向 |
 | [TP-04D3](#tp-04d3) | [16.1 全注意力 KV 分页布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 布局校验和边界读回，已写分块 Prefill 与 Decode 对照 | 待编译及设备验证 | 未验收 | 核对实际各层 K、V 的本卡头布局及位置 126、127、128 的数据 |
 | [TP-04D3a](#tp-04d3a) | [分页 KV 边界记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-kv-boundary) | Python 校验正常记录、数值告警与损坏记录 | 13/13 通过 | 验收成功 | 仅限合成记录，真实设备读写见 TP-04D3 |
-| [TP-04D4](#tp-04d4) | [16.1 线性注意力卷积历史布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先沿用 Qwen3.5 线程端布局，已接单请求卷积历史 | 待验证 | 未验收 | 核对各层本卡通道与窗口内元素顺序，确认活动窗口大小不随已处理长度增长 |
+| [TP-04D4](#tp-04d4) | [16.1 线性注意力卷积历史布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 固定窗口校验、短首块和跨块更新及线程对照 | 待编译及设备验证 | 未验收 | 核对各层实际通道和时间顺序、活动窗口占用及相同前缀的线程结果 |
+| [TP-04D4a](#tp-04d4a) | [卷积历史记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-conv-history) | Python 独立还原窗口并识别损坏记录和数值差异 | 19/19 通过 | 验收成功 | 仅限合成记录，真实设备检查见 TP-04D4 |
 | [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先适配现有 CUDA 算子，已接单请求递归状态 | 待验证 | 未验收 | 核对矩阵内容与实际维度顺序，兼容路径直接读写，必要转换保留原有数值语义 |
 | [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已确认独立维护页映射和两类槽位索引，已接 UUID、代次与单槽上下文 | 待验证 | 未验收 | 按请求、资源代次和层号核对三类缓存位置，批次换序后仍对应原请求及本层 |
 | [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认按请求核对三类缓存后推进，逐层检查 KV 位置与线性状态存在性，数值待验证 | 待验证 | 未验收 | 对照每段实际完成范围和三类缓存内容，核对普通 Prefill、分块 Prefill 和 Decode 的有效前缀长度 |
@@ -1845,6 +1846,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d4"></a>
 
 **TP-04D4｜线性注意力卷积历史布局**　2026-12-26 用户确认[第 16.1 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)。以 Qwen3.5 线程端为参考，对照同一输入前缀和本卡通道范围，检查窗口未满、刚满和滚动后的各层历史内容及时间顺序。单独核对活动窗口占用，排除另存的前缀快照。
+
+2026-12-27 补充[单卡窗口更新与设备对照步骤](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-conv-history)。覆盖进程端首次单 Token 建窗、后续分块复用历史、跨请求清空和融合路径选择。逐位核对原始输入与活动窗口，另与同前缀线程整段前向进行逐元素比较。
+
+<a id="tp-04d4a"></a>
+
+**TP-04D4a｜卷积历史记录判定**　2026-12-27 本地 [Python 合成用例](../test/distributed/run_qwen35_conv.py)记录 `20261227T090353Z_qwen35_conv_8b691135`，退出码 0。覆盖融合、非融合及大于窗口的分块记录，检查补零、通道顺序、历史保留、跨请求残留、时间方向、窗口占用及证据完整性。单通道注入偏差的用例核对数值 WARNING 和统计量。该轮未执行原生进程、线程前向或 CUDA 算子。
 
 <a id="tp-04d5"></a>
 

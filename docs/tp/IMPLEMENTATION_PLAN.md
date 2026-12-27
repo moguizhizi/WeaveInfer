@@ -294,3 +294,25 @@ test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --ar
 test/distributed/launch_qwen35_process.sh --kv-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --kv-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-conv-history"></a>
+
+### 4.9 稠密模型线性注意力的卷积历史
+
+[TP-04D4](../../project/TODO.md#tp-04d4) 按[设计第 16.1 节](QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)检查 Qwen3.5 稠密进程后端 TP1、FP16、Eager 的活动窗口。每层按 Q、K、V 依次排列通道，通道数 `C = 2 × K 头数 × K 头维度 + V 头数 × V 头维度`。每个通道按从旧到新的顺序保留最近四个卷积输入。单层窗口固定占用 `C × 4 × 2` 字节，不计递归矩阵、前缀快照或临时工作区。
+
+| 模块 | 实现和边界 |
+| --- | --- |
+| [稠密模型前向](../../src/models/qwen3_5.cpp) | C++ 继续调用现有 CUDA C++ 算子。融合 Prefill 直接更新窗口。单 Token 首次输入先建零窗口，再追加输入并按首次前向初始化递归状态。关闭融合时，短首块左侧补零，已有窗口与新分块拼接后执行因果卷积，只保留末四列。普通分块不生成 MTP 快照 |
+| [进程执行器](../../src/distributed/qwen35_executor.cpp)与[窗口校验](../../src/distributed/qwen35_conv_history.cpp) | C++ 在加载时确定通道数、核宽和合并投影宽度。推进请求进度前检查每层活动历史的设备类型、FP16 布局、步长和实际分配容量。仅显式设置 `WEAVEINFER_QWEN35_CONV_TRACE_DIR` 时，通过 CUDA Runtime 读回本轮投影中最后至多四行 QKV 及更新后的窗口。原始记录由本次运行目录独占 |
+| [线程模型对照](../../test/distributed/hicache_qwen35.cpp) | C++ 使用独立的同版线程模型。进程模型卸载后，将每个长度至少为 2 的实际前缀放入新上下文，经公开 GPU 前向一次完成 Prefill，再通过 CUDA Runtime 读取逐层活动窗口。输入包含进程路径已实际消费的生成 Token |
+| [检查与报告](../../test/distributed/run_qwen35_conv.py) | Python 通过正式进程入口连续提交两个请求，按本轮投影的原始 FP16 位独立重建各层窗口。首个单 Token 单独核对三列零和一列输入。丢失历史、通道或时间错序、错误占用、执行路径不符和证据缺失均判失败。与线程整段前向的差异另按零阈值记录最大和平均绝对误差、超阈值元素数及首次差异，数值超差记 WARNING |
+
+设备检查使用两种输入，分别为 1 个 Token 后接 4 步 Decode、6 个 Token 后接 2 步 Decode。分块上限为 2 时分别检查开启和关闭融合的路径。另以分块上限 5 检查整窗替换和只剩一个 Token 的末块。所有设备用例均关闭前缀缓存、CUDA Graph 和 MTP。
+
+[Bash 启动器](../../test/distributed/launch_qwen35_process.sh)后台运行以下两种检查。第一条仅覆盖 [TP-04D4a](../../project/TODO.md#tp-04d4a) 的合成记录判定。第二条要求服务端已有更新后的协调器、Worker 和 `weaveinfer_qwen35_reference`。
+
+```bash
+test/distributed/launch_qwen35_process.sh --conv-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --conv-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

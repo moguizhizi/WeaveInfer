@@ -521,7 +521,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L21h](#tp-04l21h) | [8.6.3 调度事件唤醒与复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-reschedule) | 稠密单卡已接提交、取消、计算及归还事件，见[主机检查](#tp-04l21h1) | 待编译及验证 | 未验收 | 新请求、取消、计算完成及资源归还先记录再通知。核对等待前后不漏事件，虚假唤醒不触发错误调度 |
 | [TP-04L21h1](#tp-04l21h1) | [单卡调度唤醒主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#scheduler-wake-tp1) | 已接 12 项 C++ 用例 | 待编译及验证 | 未验收 | 验证通知归属、计时、在途交接、抢占期间取消和归还失败，模拟回执不作设备验收 |
 | [TP-04L21i](#tp-04l21i) | [8.6.3 等待保护计时到期唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-reschedule) | 已按累计等待期限唤醒并复查，准入时核算逻辑预留 | 待编译及验证 | 未验收 | 无其他事件时也能复查保护资格，继续按原规则预留并检查准入 |
-| [TP-04L21i1](#tp-04l21i1) | [8.6.3 请求时限到达时唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-wakeup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 按最近有效期限等待，检查更早的请求时限能生效且不被无关通知推迟 |
+| [TP-04L21i1](#tp-04l21i1) | [8.6.3 请求时限到达时唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-wakeup) | 稠密单卡常驻已接原始时限和到期裁决，见[协议模拟](#tp-04l21i2)和[主机检查](#tp-04l21i3) | 待编译及验证 | 未验收 | 按最近有效期限等待，检查更早的请求时限能生效且不被无关通知推迟 |
+| [TP-04L21i2](#tp-04l21i2) | [服务请求时限协议模拟](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1) | Python 正式入口与模拟协调器 | 20/20 通过 | 验收成功 | 仅验收 HTTP 与会话的时限传递、错误处理及连接复用 |
+| [TP-04L21i3](#tp-04l21i3) | [请求时限主机调度检查](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1) | 已接 8 项 C++ 主机用例 | 待编译及验证 | 未验收 | 检查最近期限、在途结果归属、诊断拆帧和归还失败隔离 |
 | [TP-04L21j](#tp-04l21j) | [8.6.3 副本能否继续执行的判断](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已接单卡无共享页的 FCFS 抢占及历史重算，其他场景待补 | 待验证 | 未验收 | 区分副本空闲、仍有可执行请求和所有运行中请求均缺页 |
 | [TP-04L21k](#tp-04l21k) | [8.6.3 等待资源归还的超时保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-progress) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 对照有效归还、无关页池和等待超时，禁止无限等待、空转或提前复用 |
 | [TP-04L21l](#tp-04l21l) | [8.6.3 等待归还期间的事件响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 继续处理新请求、取消、超时和资源变化，不阻塞独立任务 |
@@ -614,14 +616,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S3c](#tp-04s3c) | [同一提交重复取消的幂等性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待实现 | 待验证 | 未验收 | 已受理且尚未结束时重复取消仍返回 202，不重复执行中止或回收 |
 | [TP-04S3d](#tp-04s3d) | [已结束请求的 HTTP 200 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待实现 | 待验证 | 未验收 | 唯一匹配已结束记录时返回 200，保留原结束原因 |
 | [TP-04S3e](#tp-04s3e) | [找不到提交记录的 HTTP 404 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待接入 | 待验证 | 未验收 | 查无匹配记录时返回 404，不影响复用外部 ID 的新请求 |
-| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
-| [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对 A 退出后续调度，B、C 继续生成，各卡保持本轮通信顺序 |
+| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已接请求取消、时限和输入检查，独占资源失败等范围待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
+| [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已按请求抑制失效输出，多卡协同待补 | 待编译及验证 | 未验收 | 核对 A 退出后续调度，B、C 继续生成，各卡保持本轮通信顺序 |
 | [TP-04S6](#tp-04s6) | [批次级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 仅本批次结果不可信时，其他独立批次仍可执行 |
 | [TP-04S7](#tp-04s7) | [Worker 崩溃时停止受影响 TP 组](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 停止故障组接单、提交和使用不完整的分片结果 |
 | [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对受影响的通信组协调中止，依赖该通信的任务停止 |
 | [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
-| [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 已确认模块职责，待落实 | 待验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
+| [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密单卡已接在途取消与时限，故障和多卡反馈待补 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
 | [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
@@ -2606,6 +2608,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l21i1"></a>
 
 **TP-04L21i1｜请求时限到达时唤醒**　使请求时限早于等待保护和资源归还等待的截止时间。即使通信线程没有新消息，也应在请求到期时唤醒线程 2，按[事件传递与中止协调规则](#tp-04s11)处理超时。等待中加入时限更早的请求，核对调度器重新选择最近期限。反复发送无关通知，核对原请求时限未被延长。
+
+<a id="tp-04l21i2"></a>
+
+**TP-04L21i2｜服务请求时限协议模拟**　2026-12-27 本地后台记录 `20261227T155257Z_request_deadline_bdb11738`。正式 Python 服务与模拟进程通过回环 HTTP 和常驻连接检查时限、504、显式取消、旧协议、部分输出、错误回执隔离及后续生成。退出码 0，逐例结果见同目录 JSON 和汇总表。范围不含 C++ 调度和 GPU。
+
+<a id="tp-04l21i3"></a>
+
+**TP-04L21i3｜请求时限主机调度检查**　[检查器](../tools/src/tp_check.cpp)通过正式队列、生命周期和条件变量，配合主机模拟回执检查等待中插入更早时限、在途超时与同批交付、首次准入前到期、取消优先、同刻索引和抢占重排、纳秒字段、诊断拆帧、归还错误。按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#request-deadline-tp1)独立记录各例。
 
 <a id="tp-04l21j"></a>
 

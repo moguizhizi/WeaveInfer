@@ -572,7 +572,7 @@ test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model 
 | 模块 | 实现与边界 |
 | --- | --- |
 | [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 调度控制线程统一处理本次已知候选，忽略空值，先校验再更新主状态与原因。没有候选时继续执行，不为等待更高优先级事件增加同步 |
-| [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。超时和停止条件的实际事件来源待相应入口接入 |
+| [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。稠密单卡常驻 HTTP 服务已传递[原始请求时限](#request-deadline-tp1)，其他入口和停止条件待补 |
 | [进程报告](../../tools/src/tp_generate.cpp) | C++ 在单次及常驻失败报告中附加 `request_cleanup`，携带内部 UUID、十进制字符串形式的资源代次、首次结束原因和归还错误。正常响应格式不变 |
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 校验报告身份、故障与不可复用标记。归还失败时关闭进程组，异常保留完整报告，关闭请求日志时也可取得。旧协议只在协调器生成内部 UUID |
 | [检查入口](../../test/distributed/run_request_lifecycle.py) | Bash 后台启动，Python 分开汇总模拟应答和已有 C++ [主机契约](../../test/distributed/executor_contract.cpp)。模拟模式只检查接收、隔离和错误证据，不代替原生裁决及 GPU 回收验收 |
@@ -985,7 +985,7 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 | [参数](../../tools/weaveinfer/util.py)、[策略配置](../../tools/weaveinfer/process_admission.py)、[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 在登记请求和分词前检查字段与权限。配置文件兼容连字符与下划线参数名 |
 | [模型入口](../../tools/weaveinfer/process_tp.py)和[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 校验原生启动与关闭回执。非零优先级以规范十进制文本放在私有生成消息的外层，绕开 JSON 浮点精度限制 |
 | [原生启动](../../tools/src/tp_generate.cpp)与[消息接入](../../tools/src/tp_generation_queue.h)，C++ | 解析启动选项，随启动重试沿用同一配置。仅向等待队列传递已校验的优先级，不下发给 Worker |
-| [准入队列](../../include/distributed/admission_queue.h)和[生成会话](../../src/distributed/process_generation.cpp)，C++ | 一份请求记录，两个排序索引。抢占重排沿用首次序号和累计等待时间。撤销及准入时清除保护，移除两处索引 |
+| [准入队列](../../include/distributed/admission_queue.h)和[生成会话](../../src/distributed/process_generation.cpp)，C++ | 同一记录按准入策略、累计排队时间和可选的绝对时限索引。抢占重排沿用首次序号、累计等待时间和原始时限。撤销及准入时清除保护并移除排队索引 |
 | [逐轮计划](../../src/distributed/generation_round.cpp)，C++ | 扣除运行请求及必要增长后，先检查一个已到期且累计等待最久的请求。未满足时仅在准入预算中保留所需额度，普通请求可使用余量。新请求不会触发抢占。全部运行请求均无法推进时，先选数值最大的可抢占请求，同值选最晚准入者 |
 
 单卡独占页首块可缩到 1 个计算位置，最低需求均为 1 个运行槽、1 个计算位置和每个必需池 1 页。不同页需求下的跳过及预留由[主机检查器](../../tools/src/tp_check.cpp)构造资源条件。共享前缀、跨卡协商与搜索上限性能仍需分别验证。
@@ -1037,3 +1037,20 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 [后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only` 和 `--build` 指向已有检查器，包含 [12 个唤醒用例](../../project/TODO.md#tp-04l21h1)。其中两个用例要求 A 的计算或归还回执发出前，B 已收到未准入的取消结果。仅用 `--fixtures-only` 时只检查原有 Python 会话协议。
 
 **适用范围。** 首块初始化仍在遍历等待队列时确认。计算与归还的通知只表示事务已结束，控制线程检查完结果才更新资源账目。下一轮计算仍在本轮确认后提交。请求时限与资源归还等待上限分别见 [TP-04L21i1](../../project/TODO.md#tp-04l21i1) 和 [TP-04L21k](../../project/TODO.md#tp-04l21k)。
+
+<a id="request-deadline-tp1"></a>
+
+### 6.10 单卡常驻请求时限
+
+Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间。分词、排队、计算、抢占和重新准入都沿用这个时刻。按[调度器唤醒规则](QWEN35_PROCESS_MIGRATION.md#scheduler-wakeup)，控制线程等待在途计算或归还时，取待处理请求和等待保护中最近的有效时刻。后到的短时限可以提前唤醒控制线程，其他通知不能延长期限。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)，Python | 保留原有服务超时配置，禁止客户端传入内部截止时间。到期停止发送新内容，未开始流式响应时返回 504。显式取消和断连仍通知原请求。入口名额保留到请求收尾 |
+| [常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 只向声明 `request_deadline=monotonic_ns` 的并发会话发送外层 `deadline_ns`。同一 Linux 主机上按单调时钟的绝对纳秒值传正整数文本，避免 JSON 浮点精度损失。未声明能力时沿用取消通知 |
+| [服务队列](../../tools/src/tp_generation_queue.h)和[回执](../../tools/src/tp_generate.cpp)，C++ | 在入队前严格解析时限，最大有符号 64 位数留给无时限标记。到期回执关联原请求、原始截止时间、实际准入情况与已交付的生成步骤 |
+| [排队索引](../../include/distributed/admission_queue.h)和[生成协调](../../src/distributed/process_generation.cpp)，C++ | 直接取出时限最早的等待请求，独立于准入顺序和搜索范围。首次准入前到期不发设备指令。抢占已归还的请求保留原输出和准入记录 |
+| [逐轮执行](../../src/distributed/generation_round.cpp)，C++ | 检查活动请求。按[结束原因优先级](QWEN35_PROCESS_MIGRATION.md#finish-reason)统一裁决，提交前撤回过期计划，诊断拆帧逐帧复查。在途结果仍校验整批回执，忽略已到期请求的迟到输出，继续交付同批有效结果。确认归还后才复用资源 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++，及[协议检查](../../test/distributed/run_request_deadline.py)和[模拟端](../../test/distributed/qwen35_entry_fixture.py)，Python | [后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--deadline-only`。搭配 `--fixtures-only` 检查 HTTP 与会话协议，搭配 `--build` 指向已有主机检查器，分别记录证据 |
+
+**隔离边界。** 会话通信超时仍是独立的硬上限。配置时应为请求到期后的计算收尾和资源确认留出时间。通信先超时、丢失回执或归还失败都会隔离会话。首块初始化期间仍在同步确认，下一安全边界复核时限。等待资源可用的独立上限见 [TP-04L21k](../../project/TODO.md#tp-04l21k)。

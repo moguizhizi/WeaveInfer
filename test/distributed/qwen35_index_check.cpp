@@ -650,6 +650,71 @@ void ScheduleProfile(const std::string &name, const std::string &gpu, uint64_t b
 }
 
 /**
+ * 通过正式编解码器校验单请求预热上限与原有加载字段的组合。
+ * @param name 只注入一个协议异常或验证一组合法配置。
+ */
+void WarmupProtocol(const std::string &name) {
+    using namespace weaveinfer::distributed::protocol;
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.modelType = "qwen3_5";
+    cmd.modelDir = "model";
+    const auto base = EncodeCommand(cmd);
+    if (name == "old") {
+        Check(base.size() == 12 + cmd.modelDir.size() + cmd.modelType.size() &&
+              !DecodeCommand(base).prefillLimit, "old load frame changed");
+        return;
+    }
+
+    cmd.prefillLimit = name == "one" ? 1 : 2048;
+    if (name == "wide") {
+        cmd.prefillLimit = 2049;
+        Reject([&] { EncodeCommand(cmd); });
+        return;
+    }
+    if (name == "wrong_op" || name == "wrong_batch") {
+        auto plan = Item({{1}, 1}, Phase::Prefill, 0, 1, 1);
+        plan.prefillLimit = 1;
+        if (name == "wrong_op") Reject([&] { EncodeCommand(plan); });
+        else Reject([&] { EncodePlans({plan}); });
+        return;
+    }
+    if (name == "combined" || name == "reversed" || name == "repeat_memory")
+        cmd.gpuMemoryUtilization = 0.75;
+    if (name == "combined" || name == "slots") cmd.requestSlots = 2;
+    if (name == "oversized") {
+        cmd.modelDir.resize(kMaxPayload - cmd.modelType.size() - 23, 'a');
+        Reject([&] { EncodeCommand(cmd); });
+        return;
+    }
+
+    auto frame = EncodeCommand(cmd);
+    if (name == "one" || name == "full" || name == "slots" || name == "combined") {
+        const auto load = DecodeCommand(frame);
+        Check(frame.size() == base.size() + (name == "combined" ? 24 : 12) &&
+              load.requestSlots == cmd.requestSlots && load.prefillLimit == cmd.prefillLimit &&
+              load.gpuMemoryUtilization == cmd.gpuMemoryUtilization && EncodeCommand(load) == frame,
+              "Prefill load roundtrip");
+        return;
+    }
+
+    if (name == "zero" || name == "too_many") {
+        frame.resize(frame.size() - 4);
+        Put32(frame, name == "zero" ? 0 : 2049);
+    } else if (name == "marker") frame[frame.size() - 8] ^= 1;
+    else if (name == "truncated") frame.pop_back();
+    else if (name == "repeat") {
+        Put32(frame, kPrefillLimit);
+        Put32(frame, 1);
+    } else if (name == "reversed") {
+        std::rotate(frame.end() - 20, frame.end() - 8, frame.end());
+    } else if (name == "repeat_memory") {
+        const std::vector<uint8_t> copy(frame.end() - 20, frame.end() - 8);
+        frame.insert(frame.end() - 8, copy.begin(), copy.end());
+    } else throw std::invalid_argument("unknown Prefill protocol case");
+    Reject([&] { DecodeCommand(frame); });
+}
+
+/**
  * 复用正式的状态池计划和加载预算，分别核对槽位需求、各池缺口和临时空间。
  * @param name 独立主机用例名，以字节为单位构造边界，不分配设备内存。
  */
@@ -1174,6 +1239,11 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--warmup-protocol") {
+            WarmupProtocol(argv[2]);
+            std::cout << "QWEN35_WARMUP_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 6 && std::string(argv[1]) == "--schedule-limits") {
             const auto chunk = uint32_t(std::stoul(argv[5]));
             try {

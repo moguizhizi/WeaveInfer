@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --warmup-only ]]; then
+    shift
+    name=qwen35_warmup
+    runner=run_qwen35_warmup.py
 elif [[ ${1:-} == --limits-only ]]; then
     shift
     name=qwen35_limits

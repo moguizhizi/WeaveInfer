@@ -467,6 +467,7 @@ void CheckGenerationChunks() {
         const auto cmd = DecodeCommand(EncodeCommand(command));
         calls.push_back(cmd.op);
         Require(!input.previous);
+        Require(cmd.prefillLimit == (cmd.op == ExecutorOp::LoadModel ? 2u : 0u));
         ExecutorReply reply{4};
         if (cmd.op == ExecutorOp::BeginRequest) {
             Require(cmd.capacity == 4 && cmd.prompt == std::vector<uint32_t>({3, 1, 2}));

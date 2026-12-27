@@ -1,6 +1,7 @@
 #ifndef WEAVEINFER_DISTRIBUTED_QWEN3_SHARD_LOADER_H
 #define WEAVEINFER_DISTRIBUTED_QWEN3_SHARD_LOADER_H
 
+#include "distributed/weight_loading.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,21 +10,6 @@
 
 namespace weaveinfer {
 namespace distributed {
-
-struct ShardSlice {
-    std::string source;
-    uint64_t rowBegin = 0, rowEnd = 0;
-    uint64_t columnBegin = 0, columnEnd = 0;
-};
-
-struct ShardTensorPlan {
-    std::string name;
-    std::string dtype; // safetensors F16 / BF16 / F32；不在读取器中转换。
-    std::vector<uint64_t> shape;
-    std::vector<ShardSlice> slices; // 按行拼接；一维张量视为 [N, 1]。
-    uint64_t bytes = 0;
-    bool zeroFill = false; // 行并行输出偏置仅 rank 0 读取，其他 rank 为零。
-};
 
 enum class ShardModel { DenseQwen3, Qwen2Moe, Qwen2MoeTP };
 
@@ -47,12 +33,6 @@ struct Qwen3ShardPlan {
     uint64_t tensorBytes = 0;
     std::vector<ShardTensorPlan> tensors;
     std::vector<std::string> remoteExpertNames; // EP 的其他 rank 持有的参数名，用于全模型名称校验。
-};
-
-struct LoadedShardTensor {
-    // 行主序、原始小端浮点字节；不含未归本 rank 所有的行/列。
-    std::vector<uint8_t> data;
-    uint64_t bytesRead = 0; // 请求读取的张量 payload，不是物理磁盘 I/O。
 };
 
 /** 进程后端的单 rank 权重读取器。独占文件索引及分片计划，构造后供加载线程并发只读。 */

@@ -803,13 +803,14 @@ if (BUILD_PROCESS_TP)
 
     # 独立的 rank-local 权重加载组件；不链接 CUDA，也不启用模型 process 后端。
     add_library(weaveinfer_tp_weights STATIC
-        src/distributed/qwen3_shard_loader.cpp
+        src/distributed/weight_loading.cpp src/distributed/qwen3_shard_loader.cpp
         src/distributed/qwen35_config.cpp src/distributed/qwen35_checkpoint.cpp
         third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
         PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_compile_features(weaveinfer_tp_weights PUBLIC cxx_std_17)
+    target_link_libraries(weaveinfer_tp_weights PUBLIC Threads::Threads)
     target_link_libraries(weaveinfer_executor_check PRIVATE weaveinfer_process_tp weaveinfer_tp_weights)
     add_executable(weaveinfer_tp_shard_check tools/src/tp_shard_check.cpp)
     target_link_libraries(weaveinfer_tp_shard_check PRIVATE weaveinfer_tp_weights)
@@ -817,7 +818,8 @@ if (BUILD_PROCESS_TP)
         add_executable(weaveinfer_paged_budget_check EXCLUDE_FROM_ALL test/distributed/paged_expert_budget_check.cpp)
         target_include_directories(weaveinfer_paged_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
         target_compile_features(weaveinfer_paged_budget_check PRIVATE cxx_std_17)
-        add_library(weaveinfer_tp_device_weights STATIC src/distributed/qwen3_device_weights.cpp src/paged_expert_weights.cpp)
+        add_library(weaveinfer_tp_device_weights STATIC src/distributed/weight_transfer.cpp
+            src/distributed/qwen3_device_weights.cpp src/paged_expert_weights.cpp)
         target_include_directories(weaveinfer_tp_device_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_compile_features(weaveinfer_tp_device_weights PUBLIC cxx_std_17)

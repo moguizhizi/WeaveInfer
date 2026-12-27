@@ -1,6 +1,7 @@
 #pragma once
 
 #include "json11.hpp"
+#include "distributed/weight_loading.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -134,19 +135,9 @@ inline Json ReadModelConfig(const fs::path &directory) {
     return root;
 }
 
-/** 单个权重在原文件中的只读位置。索引不持有文件句柄或张量内容。 */
-struct SourceTensor {
-    fs::path file;               ///< 所在分片的路径。
-    std::string dtype;           ///< 文件内浮点存储类型，不代表设备上的计算类型。
-    std::vector<uint64_t> shape; ///< 按原始维序排列的逻辑形状。
-    uint64_t offset = 0;         ///< 从文件起点计算的首字节偏移。
-    uint64_t bytes = 0;          ///< 当前张量连续数据区的字节数。
-    uint64_t fileSize = 0;       ///< 建立索引时的文件字节数，供读入时再次核对。
-};
-
 /** Worker 加载期使用的通用浮点权重索引，模型执行器另行校验具体布局。 */
 struct Index {
-    std::map<std::string, SourceTensor> sources; ///< 按原始权重名索引，跨分片不允许重名。
+    Sources sources; ///< 按原始权重名索引，跨分片不允许重名。
 
     /** 校验文件头与全部数据区间，只保存 metadata，不读取张量。 */
     void IndexFile(const fs::path &path, size_t maxRank) {

@@ -1,15 +1,10 @@
 #include "distributed/qwen3_shard_loader.h"
-#include "weight_trace.h"
 #include "checkpoint_index.h"
 
 #include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <cstdlib>
-#include <functional>
-#include <thread>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <set>
@@ -22,9 +17,7 @@ namespace {
 using Json = json11::Json;
 namespace fs = std::filesystem;
 using checkpoint::Integer;
-using checkpoint::ItemSize;
 using checkpoint::Multiply;
-using checkpoint::ReadAt;
 using checkpoint::ReadModelConfig;
 
 /** 为模型特有的切分错误保留原有诊断前缀。 */
@@ -44,7 +37,7 @@ std::pair<uint64_t, uint64_t> Partition(uint64_t n, int rank, int world) {
 
 } // namespace
 
-/** 既有 Qwen3 系列加载器保留原切分规则，仅借用公共文件索引能力。 */
+/** 既有 Qwen3 系列加载器保留原切分规则，复用公共索引、范围检查和分片读取。 */
 struct Qwen3ShardLoader::Impl : checkpoint::Index {
     Qwen3ShardPlan plan; ///< 当前 Rank 校验完成的切分计划，随加载器销毁。
 
@@ -183,24 +176,7 @@ struct Qwen3ShardLoader::Impl : checkpoint::Index {
         };
         auto add = [&](const std::string &name, const std::vector<uint64_t> &shape,
                        const std::vector<ShardSlice> &slices, bool zero = false) {
-            ShardTensorPlan tensor;
-            tensor.name = name;
-            tensor.shape = shape;
-            tensor.slices = slices;
-            tensor.zeroFill = zero;
-            uint64_t rows = 0, columns = shape.size() == 2 ? shape[1] : 1;
-            for (const auto &slice : slices) {
-                const auto &source = sources.at(slice.source);
-                uint64_t sourceColumns = source.shape.size() == 2 ? source.shape[1] : 1;
-                Require(slice.rowBegin < slice.rowEnd && slice.rowEnd <= source.shape[0] &&
-                        slice.columnBegin < slice.columnEnd && slice.columnEnd <= sourceColumns &&
-                        slice.columnEnd - slice.columnBegin == columns, "invalid slice: " + name);
-                Require(tensor.dtype.empty() || tensor.dtype == source.dtype, "mixed fused dtype: " + name);
-                tensor.dtype = source.dtype;
-                rows += slice.rowEnd - slice.rowBegin;
-            }
-            Require(rows == shape[0], "merged shape mismatch: " + name);
-            tensor.bytes = Multiply(Multiply(rows, columns), ItemSize(tensor.dtype));
+            auto tensor = checkpoint::MakeTensor(sources, name, shape, slices, zero);
             Require(plan.tensorBytes <= std::numeric_limits<uint64_t>::max() - tensor.bytes, "plan size overflow");
             plan.tensorBytes += tensor.bytes;
             plan.tensors.push_back(std::move(tensor));
@@ -329,75 +305,14 @@ const Qwen3ShardPlan &Qwen3ShardLoader::Plan() const {
 }
 
 std::vector<std::size_t> Qwen3ShardLoader::ParallelReadOrder() const {
-    const auto &tensors = impl->plan.tensors;
-    std::map<fs::path, size_t> counts;
-    std::vector<size_t> rounds;
-    rounds.reserve(tensors.size());
-    for (const auto &tensor : tensors) {
-        const auto &file = impl->sources.at(tensor.slices.front().source).file;
-        rounds.push_back(counts[file]++);
-    }
-    if (counts.size() <= 1) return {};
-
-    // 同一文件的第 k 个任务进入第 k 轮，每轮至多从每个文件取一个任务。
-    std::vector<size_t> order(tensors.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return rounds[a] < rounds[b];
-    });
-    return order;
+    return checkpoint::ReadOrder(impl->sources, impl->plan.tensors);
 }
 
 LoadedShardTensor Qwen3ShardLoader::LoadTensor(const std::string &name, uint64_t maxBytes) const {
     auto found = std::find_if(impl->plan.tensors.begin(), impl->plan.tensors.end(),
                              [&](const ShardTensorPlan &tensor) { return tensor.name == name; });
     Require(found != impl->plan.tensors.end(), "unknown target tensor: " + name);
-    const ShardTensorPlan &tensor = *found;
-    Require(tensor.bytes <= maxBytes && tensor.bytes <= std::numeric_limits<size_t>::max(),
-            "allocation limit exceeded: " + name);
-    LoadedShardTensor result;
-    result.data.resize(static_cast<size_t>(tensor.bytes), 0);
-    if (tensor.zeroFill) {
-        return result;
-    }
-
-    uint64_t destination = 0, itemSize = ItemSize(tensor.dtype);
-    for (const auto &slice : tensor.slices) {
-        const auto &source = impl->sources.at(slice.source);
-        Require(fs::file_size(source.file) == source.fileSize, "source file size changed: " + source.file.string());
-        const char *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
-        bool traceReads = trace && std::string(trace) == "1";
-        using Clock = std::chrono::steady_clock;
-        auto started = traceReads ? Clock::now() : Clock::time_point{};
-        std::ifstream stream(source.file, std::ios::binary);
-        uint64_t columns = source.shape.size() == 2 ? source.shape[1] : 1;
-        uint64_t rowBytes = (slice.columnEnd - slice.columnBegin) * itemSize;
-        if (slice.columnBegin == 0 && slice.columnEnd == columns) {
-            uint64_t bytes = (slice.rowEnd - slice.rowBegin) * rowBytes;
-            ReadAt(stream, source.offset + slice.rowBegin * columns * itemSize,
-                   result.data.data() + destination, bytes);
-            destination += bytes;
-            result.bytesRead += bytes;
-        } else {
-            for (uint64_t row = slice.rowBegin; row < slice.rowEnd; ++row) {
-                ReadAt(stream, source.offset + (row * columns + slice.columnBegin) * itemSize,
-                       result.data.data() + destination, rowBytes);
-                destination += rowBytes;
-                result.bytesRead += rowBytes;
-            }
-        }
-        if (traceReads) {
-            auto ns = [](Clock::time_point at) {
-                return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    at.time_since_epoch()).count());
-            };
-            WriteWeightTrace("[weight-read] rank=%d thread=%zu start_ns=%lld end_ns=%lld file=%s name=%s\n",
-                             impl->plan.rank, std::hash<std::thread::id>{}(std::this_thread::get_id()),
-                             ns(started), ns(Clock::now()), source.file.c_str(), name.c_str());
-        }
-    }
-    Require(destination == tensor.bytes, "internal output size mismatch: " + name);
-    return result;
+    return checkpoint::ReadTensor(impl->sources, *found, maxBytes, impl->plan.rank);
 }
 
 } // namespace distributed

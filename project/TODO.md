@@ -358,8 +358,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C8f](#tp-04c8f) | Qwen3.5 主机分片回执与异常处理 | 已写 25 个主机用例 | 未运行 | 未验收 | 核对 TP1、TP2、TP4 模拟回执、加载异常与卸载回调 |
 | [TP-04C8g](#tp-04c8g) | Qwen3.5 单卡 Worker 加载拒绝 | 已写 7 个进程用例 | 未运行 | 未验收 | 实际进程拒绝坏文件后组内无残余 Worker |
 | [TP-04D](#tp-04d) | Qwen3.5-4B 单卡进程文本生成 | 已接 TP1 贪心生成，已写独立对照用例 | 待验证 | 未验收 | FP16、Eager、单请求，固定输入逐请求对照 |
-| [TP-04D1](#tp-04d1) | [14.2 加载时生成逐层执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution) | 已确认每个模型实例生成一次，已生成逐层类型并核对权重 | 待验证 | 未验收 | 对照配置和本卡权重逐层核对类型与顺序，确认层序由配置决定，连续请求复用同一计划 |
-| [TP-04D2](#tp-04d2) | [14.2 Prefill 与 Decode 的逐层执行顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-attention-execution) | 已确认两阶段沿用相同层序，已接同版单卡前向 | 待验证 | 未验收 | 核对每个 Prefill 分块和每步 Decode 的实际层序及注意力类型与计划一致，允许阶段专用算子 |
+| [TP-04D1](#tp-04d1) | [14.2 加载时生成逐层执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution) | 已接 TP1 预热前一次性绑定层序与本卡投影，已写正反层序用例 | 待编译及设备验证 | 未验收 | 对照配置和本卡权重逐层核对类型与顺序，确认层序由配置决定，连续请求复用同一计划 |
+| [TP-04D2](#tp-04d2) | [14.2 Prefill 与 Decode 的逐层执行顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-attention-execution) | 已接共享层计划与逐轮分派记录，已写常驻进程对照 | 待编译及设备验证 | 未验收 | 核对每个 Prefill 分块和每步 Decode 的实际层序及注意力类型与计划一致，允许阶段专用算子 |
+| [TP-04D2a](#tp-04d2a) | [逐轮层序日志判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-layer-plan) | Python 独立校验显式层序、间隔配置及异常记录 | 16/16 通过 | 验收成功 | 仅限合成日志，未执行 C++ 或 GPU 前向 |
 | [TP-04D3](#tp-04d3) | [16.1 全注意力 KV 分页布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认沿用进程端分页布局，已接单卡分页 KV | 待验证 | 未验收 | 对照各层 K、V 页内实际数据，核对本卡头分片、页内偏移和跨页边界 |
 | [TP-04D4](#tp-04d4) | [16.1 线性注意力卷积历史布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先沿用 Qwen3.5 线程端布局，已接单请求卷积历史 | 待验证 | 未验收 | 核对各层本卡通道与窗口内元素顺序，确认活动窗口大小不随已处理长度增长 |
 | [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先适配现有 CUDA 算子，已接单请求递归状态 | 待验证 | 未验收 | 核对矩阵内容与实际维度顺序，兼容路径直接读写，必要转换保留原有数值语义 |
@@ -1818,9 +1819,17 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04D1｜加载时生成逐层执行计划**　2026-12-26 用户确认[第 14.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution)。对照不同合法层序的配置及相应权重，核对每个实例的计划逐层匹配配置和本卡分片。连续处理多个请求时检查计划的创建次数，确认前向过程不再按权重名称判定层类型。配置解析见 [TP-04C1](#tp-04c1)，权重校验见 [TP-04C8a](#tp-04c8a)。
 
+[本卡绑定检查](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-layer-plan)在已加载权重上验证错误末层不会留下部分计划，成功绑定后拒绝再次绑定。单卡覆盖两种相反的层序、平铺配置与独立输出头，双卡增加分片读回检查。
+
 <a id="tp-04d2"></a>
 
 **TP-04D2｜Prefill 与 Decode 的逐层执行顺序**　2026-12-26 用户确认[图 93 的执行流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-attention-execution)。从正式进程入口记录首个 Prefill 分块、后续分块及连续 Decode 步实际经过的层号与注意力类型，逐轮对照加载时的计划，核对没有漏层、重复或换序。各卡自行推进见 [TP-04M2](#tp-04m2)，稠密与 MoE 实现隔离见 [TP-04B15](#tp-04b15)，生成结果由 [TP-04D](#tp-04d) 和 [TP-04G](#tp-04g) 分别验收。
+
+[常驻进程用例](../test/distributed/run_qwen35_process.py)按短、长、短的顺序提交三个请求。在首轮取消测试前，读取同一 Worker 的绑定记录和每轮实际分派记录，和原始配置、输入长度、分块上限及实际生成长度逐项比对。
+
+<a id="tp-04d2a"></a>
+
+**TP-04D2a｜逐轮层序日志判定**　2026-12-27 本地 [Python 判定用例](../test/distributed/qwen35_layer_trace.py)记录 `20261227T081914Z_qwen35_layer_fixtures_6db329bd`，退出码 0。两种合法记录包含单 Token 尾块、连续解码与第二个请求。14 种异常包含计划缺失、错误或重复，漏层、重复、类型或层序错误，阶段、上下文、代次、步数、长度或起点不符。真实进程层序由 [TP-04D2](#tp-04d2) 单独验收。
 
 <a id="tp-04d3"></a>
 

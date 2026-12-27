@@ -129,7 +129,7 @@ test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --ar
 - 主机侧控制契约共 50 例。公共协调流程占 9 例。1 例由 C++ 检查公共协议的分块、设备采样 ID 和收尾顺序。另 8 例由 C++ 正式进程组连接两个 Python 协议对端，覆盖固定种子采样、EOS、回调异常、生成中取消、回载取消、过期应答、收尾异常和借用已有组。对端只模拟控制消息和固定 FP32 分片，不能用来判断 GPU 数值正确性。
 - 其余 41 例中，8 例由 Python 枚举、C++ 通过兼容入口调用记录型执行器，核对七项操作、无状态诊断、回载取消与复用、计算失败、批次代次、分片范围、采样步和回收代次。另有 8 例使用固定的两层小模型文件，覆盖单文件、分片、截断、索引错配、非法类型、三维卷积轴序、缺失输出头和重复配置字段。其余检查消息截断、身份和步号错误、回收确认、重复消费、状态转换与跨卡收包。故障夹具令 Rank 0 只发送部分帧头，Rank 1 发出完整错误后保持存活，检查协调器能否在共同超时前报告 Rank 1 的错误。
 - Qwen3 正式 Worker 另用原有进程解码、前缀和生成回归，核对首个输出、跨页 Decode、图回放、活动请求清缓存、回载取消、重复收尾、卸载及重载。主机夹具不执行 GPU 计算，不能作为 [TP-04B17](../../project/TODO.md#tp-04b17) 和 [TP-04B18](../../project/TODO.md#tp-04b18) 的正式验收。
-- Qwen3.5 GPU 侧共 11 例。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
+- Qwen3.5 GPU 侧共 12 例，含[常驻实例层序检查](#qwen35-layer-plan)。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
 - 报告按运行目录保存，核对 `exit_code`、`summary.json`、原始输出和各用例接受等级。控制用例通过不代表 GPU 通过，单卡通过也不能替代多卡、HTTP、并发、性能或发行包验收。
 
 <a id="qwen2-moe-compat"></a>
@@ -213,7 +213,7 @@ test/distributed/launch_qwen35_process.sh --config-only --build "$BUILD"
 
 - 夹具与入口共 13 例。7 组小型权重覆盖单文件、多文件、两种文本前缀、层序变化、绑定与独立输出头，以及 TP2 的词表不均分和 KV 头复制。另有 6 例校验读取线程参数。此组不调用原生程序。
 - 主机检查器 `weaveinfer_qwen35_weight_check` 共 19 例。7 组权重分别用 1 和 3 个读取线程，核对实际读取区间、顺序和原始字节。另查暂存上限、文件大小变化、切片越界、卷积核不完整和写入失败。
-- 设备检查器 `weaveinfer_qwen35_device_check` 共 14 例。沿用 7 组权重和两档线程数，逐个 Rank 核对转换后字节、存储位置和词表别名。TP2 检查分别在指定设备加载对应分片，不执行通信、联合前向或生成。实际 TP1 模型仍须按[第 4.1 节](#tp1-delivery)验证预热和生成。
+- 设备检查器 `weaveinfer_qwen35_device_check` 指定单卡时运行 6 例，指定两张卡时共 14 例。分别使用 3 组或 7 组权重和两档读取线程数，逐个 Rank 核对转换后字节、存储位置和词表别名。TP2 检查分别在指定设备加载对应分片，不执行通信、联合前向或生成。实际 TP1 模型仍须按[第 4.1 节](#tp1-delivery)验证预热和生成。
 
 使用已有检查器，按验证范围分别启动。设备编号按进程可见顺序填写，`ARCH` 记录实际编译架构。
 
@@ -249,4 +249,26 @@ test/distributed/launch_qwen35_process.sh --weights-only --build "$BUILD" --devi
 test/distributed/launch_qwen35_process.sh --validation-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --validation-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --validation-only --build "$BUILD" --device 0 --architecture "$ARCH"
+```
+
+<a id="qwen35-layer-plan"></a>
+
+### 4.7 稠密模型的逐层执行计划
+
+[TP-04D1](../../project/TODO.md#tp-04d1) 和 [TP-04D2](../../project/TODO.md#tp-04d2) 按[设计第 14.2 节](QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution)接入 Qwen3.5 稠密 TP1、FP16、Eager 路径。模型实例固定层序，每轮批次只决定计算哪些输入位置。末个 Prefill 分块即使只剩一个 Token，仍按 Prefill 记录。
+
+| 模块 | 实现和边界 |
+| --- | --- |
+| [进程执行器](../../src/distributed/qwen35_executor.cpp) | C++ 核对配置层序、模型维度、本卡张量和设备存储，在预热前绑定一次计划。检查缓存进度和页归还时查询同一计划。模型卸载时计划随实例销毁 |
+| [同版模型前向](../../src/models/qwen3_5.cpp) | C++ 按层号绑定全注意力的合并 QKV 或线性注意力的合并 QKVZBA 及各自的输出投影。计划借用模型权重表中的张量对象。缺失、类型不符或重复绑定均报错。预热、各 Prefill 分块及各 Decode 步按配置逐层分派，沿用既有 CUDA C++ 算子，不增加逐层通信或同步。未绑定计划的线程实例保持原有判定方式 |
+| [小型权重检查器](../../test/distributed/qwen35_weight_check.cpp) | C++ 在实际加载本卡权重后，先验证末层不匹配时拒绝绑定，再绑定正确计划并验证拒绝重复绑定。Python [权重用例](../../test/distributed/run_qwen35_weights.py)独立校对 LF、FL 两种层序及原有的权重读回结果 |
+| [正式生成对照](../../test/distributed/run_qwen35_process.py) | Python 在启动常驻进程时设置 `WEAVEINFER_QWEN35_LAYER_TRACE=1`。C++ 仅在显式开启时向原生日志写入一次绑定记录和各轮实际分派的层号与类型。每轮沿用 CUDA Runtime 的计算完成检查，通过缓存检查后才输出记录 |
+| [层序检查](../../test/distributed/qwen35_layer_trace.py) | Python 根据原始配置和实际请求长度独立还原期望记录，检查短、长、短三个请求只绑定一次计划。逐轮核对上下文、代次、阶段、输入范围及每层类型。首个输出来自最后一个 Prefill 分块，每个请求生成 16 个 Token 时另有 15 步 Decode。生成准确性仍按原有三级规则单独判定 |
+
+使用 [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)分别运行下面三种检查。第一条仅检查 16 份合成日志，覆盖显式层序、间隔配置和 14 种异常，仅用于 [TP-04D2a](../../project/TODO.md#tp-04d2a)。后两条需要更新后的设备检查器和原生进程产物，分别验证真实权重绑定与常驻进程执行。
+
+```bash
+test/distributed/launch_qwen35_process.sh --layer-fixtures-only
+test/distributed/launch_qwen35_process.sh --weights-only --build "$BUILD" --devices 0 --architecture "$ARCH"
+test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```

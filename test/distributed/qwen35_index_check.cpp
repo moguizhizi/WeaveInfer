@@ -1,6 +1,7 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
+#include "distributed/qwen35_cache_state.h"
 #include "models/qwen3_5_progress.h"
 
 #include <fstream>
@@ -62,6 +63,60 @@ void Progress() {
         Check(segment.Complete(), "complete segment rejected");
         Reject([&] { segment.Record(3, Write::KV, n); });
     }
+}
+
+/**
+ * 用正式请求位置记录模拟同一上下文在不同写入点中断，不运行 CUDA。
+ * @param fault 指定部分更新、设备完成失败或提交前拒绝场景。
+ */
+void CacheFailure(const std::string &fault) {
+    using Write = weaveinfer::Qwen35CacheProgress::Write;
+    qwen35::CachePosition position;
+    auto complete = [](auto &updates) {
+        updates.Record(0, Write::KV, 128);
+        updates.Record(1, Write::Conv, 128);
+        updates.Record(1, Write::Recurrent, 128);
+    };
+    position.Update(0, 128, "FL", complete);
+    Check(position.UsableAt(128), "initial segment not confirmed");
+    if (fault == "preflight") {
+        Reject([&] { position.Update(127, 128, "FL", complete); });
+        Reject([&] { position.Update(128, 0, "FL", complete); });
+        Reject([&] { position.Update(128, UINT32_MAX, "FL", complete); });
+        position.Update(128, 128, "FL", complete);
+        Check(position.UsableAt(256), "preflight rejection invalidated valid data");
+        return;
+    }
+
+    Check(fault == "kv" || fault == "window" || fault == "incomplete" || fault == "device",
+          "unknown cache failure case");
+    bool entered = false, reached = false;
+    Reject([&] {
+        position.Update(128, 1, "FL", [&](auto &updates) {
+            entered = !position.UsableAt(128);
+            updates.Record(0, Write::KV, 1);
+            if (fault == "kv") {
+                reached = true;
+                throw std::runtime_error("after KV");
+            }
+            updates.Record(1, Write::Conv, 1);
+            reached = fault == "window" || fault == "incomplete";
+            if (fault == "window") throw std::runtime_error("after window");
+            if (fault == "incomplete") return;
+            updates.Record(1, Write::Recurrent, 1);
+            reached = updates.Complete();
+            throw std::runtime_error("device completion failed");
+        });
+    });
+    Check(entered && reached, "failed before the designated write");
+    Check(position.Confirmed() == 128 && !position.UsableAt(128) && !position.UsableAt(129),
+          "damaged cache visible at old or new position");
+    bool retried = false;
+    Reject([&] { position.Update(128, 128, "FL", [&](auto &updates) { retried = true; complete(updates); }); });
+    Check(!retried, "reused damaged context");
+    qwen35::CachePosition fresh;
+    fresh.Update(0, 128, "FL", complete);
+    Check(fresh.UsableAt(128) && !position.UsableAt(128), "recomputation changed old context");
 }
 
 /** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
@@ -187,6 +242,11 @@ void Exercise(const char *worker, const char *model, const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--cache-failure") {
+            CacheFailure(argv[2]);
+            std::cout << "QWEN35_CACHE_FAILURE_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";

@@ -616,7 +616,7 @@ flowchart TD
 | 场景 | 主状态 | 请求如何处理 |
 | --- | --- | --- |
 | [仅跳过本轮](#kv-running-delay) | 保持 `RUNNING` | 请求留在运行集合中，保留原执行阶段和继续推理所需的资源，本轮不参与计算 |
-| 正式抢占 | `RUNNING → WAITING` | 退出运行集合并重新排队，执行阶段随即失效。保留原请求 ID、输入和已生成的 Token，抢占本身不结束请求 |
+| 正式抢占 | `RUNNING → WAITING` | 退出运行集合，按[首次入队序号](#preemption-requeue)回到原副本的等待队列，执行阶段随即失效。保留原请求 ID、输入和已生成的 Token，抢占本身不结束请求 |
 | 抢占后重新准入 | `WAITING → RUNNING` | 执行阶段重新生效。根据恢复情况重算或继续解码，已经返回给客户端的 Token 不重复发送 |
 
 例如，请求已生成并返回 200 个 Token 后被抢占。即使恢复时需要重新计算这 200 个 Token，客户端接下来收到的仍应是第 201 个 Token。若抢占涉及归还资源，须先确认相关[在途任务已停止访问](#request-state)，仅凭 `WAITING` 无法判断资源是否可以复用。
@@ -660,18 +660,36 @@ flowchart TD
 
 <a id="preemption-resume"></a>
 
-#### 7.5.1 抢占后的恢复策略（待讨论）
+#### 7.5.1 抢占后默认重算（Recompute）
 
-恢复方式单独跟踪，见 [TP-04X1](../../project/TODO.md#tp-04x1)。[图 9](#fig-phase-transitions)已确定允许的执行阶段转换。[重新准入后的跨卡等待规则](#readmission-sync)已确认。具体支持哪些恢复方式、何时选择哪一种，仍待讨论。
+**WeaveInfer 进程后端首版默认采用重算。** 保留原请求和已经确定的 Token，重新准入时优先复用有效前缀，只对缺失的部分执行前向计算。重建历史时不重新采样、不重复发送已有输出。见 [TP-04X1](../../project/TODO.md#tp-04x1)。
 
-沿用[解码时已返回 200 个 Token 的例子](#request-preemption)，抢占前为 `RUNNING / DECODE`，重新排队后为 `WAITING / —`。下表只列再次进入 `RUNNING` 后的阶段。两种候选方案都应从第 201 个 Token 继续输出。
+1. **正式抢占。** 请求从 `RUNNING` 回到 `WAITING`，执行阶段失效。保留原 UUID、输入 Token、已确认的输出 Token、生成与发送进度、采样和停止状态。各 Worker 停止为该请求提交新计算，确认在途访问结束后归还本次抢占要释放的 GPU 资源。共享缓存保留其他有效引用。重新分配时按[资源代次规则](#resource-generation)区分新旧分配。
+2. **重新匹配前缀。** 用原输入和已确认的输出组成历史序列。对 Qwen3.5，只有各参与卡的 KV Cache、卷积历史和递归状态都能恢复到同一位置，才可[共同启用](#readmission-sync)。选择满足请求边界的最长共同有效前缀。若恢复失败，先[安全清理](#model-cache-restore)，再尝试更短的有效前缀。没有可用前缀时从头计算。
+3. **恢复计算。** 重新准入后从 `NONE` 进入 `PREFILL`，按[每轮预算](#round-token-counting)分块处理剩余位置，需要继续生成时再进入 `DECODE`。沿用[图 9](#fig-phase-transitions)的直接解码条件，只有推理状态完整、下一步输入 Token 和位置均正确时，才允许 `NONE → DECODE`。
 
-| 候选方案 | 重新准入后的执行阶段 | 如何继续生成 |
-| --- | --- | --- |
-| A. 重算（Recompute） | `NONE → PREFILL → DECODE` | 用原输入和已生成的 Token 重建缺失的推理状态，再继续解码。已返回的 Token 不重复发送 |
-| B. 换出换入（Swap） | `NONE → DECODE` | 抢占时将推理状态换出到 CPU 内存，重新准入时换回 GPU。完整恢复并具备直接解码条件后继续生成 |
+<a id="fig-preemption-recompute"></a>
 
-Qwen3.5 直接恢复解码需要各卡的 KV Cache、卷积历史和递归状态对齐到同一有效位置，下一步解码所需的 Token 和位置也必须正确。后续需讨论如何结合分层缓存验证这些条件、如何权衡重算与换出换入的开销，以及状态只能部分恢复时如何处理。
+**图 9a　复用的前缀越长，恢复时需要计算的位置越少**
+
+沿用[已返回 200 个 Token 的例子](#request-preemption)。假设原输入为 4096 个 Token，历史序列共 4296 个 Token。下图统计生成第 201 个输出前要处理的输入位置，包含最后一个已生成的 Token。[历史序列长度和缓存有效长度分别记录](#hybrid-cache-progress)。
+
+```mermaid
+flowchart TD
+    History["重新准入同一请求<br/>保留 4096 个输入和 200 个输出"] --> Match["核对各卡共同有效的前缀"]
+    Match -->|复用 4096 个位置| Full["处理 200 个位置"]
+    Match -->|复用 2048 个位置| Partial["处理 2248 个位置"]
+    Match -->|无可用前缀| Cold["处理 4296 个位置"]
+    Full --> Next["继续采样并返回第 201 个输出 Token"]
+    Partial --> Next
+    Cold --> Next
+    style Match fill:#e5efff,stroke:#4172ae,color:#173a65
+    style Next fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+<a id="preemption-swap"></a>
+
+**整请求换出换入（Swap）留作后续扩展。** 首版不要求在抢占时将整份推理状态备份到 CPU。重新匹配时仍可按[分层缓存规则](#kv-prefix-budget)回载已有前缀。是否增加整请求换出换入由 [TP-04X1a](../../project/TODO.md#tp-04x1a) 单独评估。抢占后按[首次入队序号](#preemption-requeue)重新排队。
 
 <a id="fig-chunked-prefill"></a>
 
@@ -867,7 +885,7 @@ sequenceDiagram
 
 [请求生命周期管理模块](#request-state-authority)按内部请求 ID、GPU Worker 和资源代次核对反馈。若是指令应答，还需核对对应的指令序号。旧代次的迟到消息不能修改当前代次的资源状态，也不能触发重复归还。
 
-**代次只用于识别分配周期。** 仍须按[正常回收规则](#fig-resource-transitions)确认相关访问已经结束。资源状态为 [`UNKNOWN`](#resource-state-unknown) 时，禁止通过增加代次复用尚未确认安全的资源。抢占后选择重算还是换出再换入，留给[抢占后重新执行策略](#preemption-resume)单独讨论。
+**代次只用于识别分配周期。** 仍须按[正常回收规则](#fig-resource-transitions)确认相关访问已经结束。资源状态为 [`UNKNOWN`](#resource-state-unknown) 时，禁止通过增加代次复用尚未确认安全的资源。[抢占后重算](#preemption-resume)也遵守这项约束。
 
 <a id="state-consistency"></a>
 
@@ -992,8 +1010,6 @@ flowchart TD
 **从头重算的例子。** 假设 TP4 已选定从头重算，四张卡同时开始准备资源，本地输入均已就绪。Worker 0、3 在第 10 毫秒就能开始本地计算，Worker 1 在第 15 毫秒开始。即使 Worker 2 到第 50 毫秒才准备好，前三张卡也只需在依赖它的结果时等待，见[图 19](#fig-worker-overlap)。时间仅用于说明执行顺序。
 
 **恢复共同前缀的例子。** [图 109](#fig-common-restore)展示多卡位置协商与共同启用。某张卡提前完成回载，可以继续处理不依赖该前缀的工作。若有卡未确认成功，任何卡都不得使用这份共同状态。资源状态无法确认时，按[异常回收规则](#fig-unknown-finishing)处理。直接进入 `DECODE` 仍须满足[完整恢复条件](#execution-phase-transitions)。
-
-上述规则只约定何时需要跨卡等待。具体采用重算（Recompute）还是换出换入（Swap），仍由[抢占后重新执行策略](#preemption-resume)单独讨论。
 
 <a id="fig-admission-resources"></a>
 
@@ -1462,11 +1478,35 @@ flowchart TD
 
 #### 8.2.2 默认按 FCFS 准入
 
-**WeaveInfer 默认采用先到先服务（FCFS，First Come, First Served）。** 同一推理副本内，多个等待请求都满足准入条件时，调度器优先准入先到达该副本等待队列的请求。若有请求已获得[等待保护](#request-starvation)，先满足其准入或预留需求。见 [TP-04L6](../../project/TODO.md#tp-04l6)。
+**WeaveInfer 默认采用先到先服务（FCFS，First Come, First Served）。** 同一推理副本内，多个普通等待请求都满足准入条件时，调度器优先准入首次入队序号较小的请求。若有请求已获得[等待保护](#request-starvation)，先满足其准入或预留需求。见 [TP-04L6](../../project/TODO.md#tp-04l6)。
 
 沿用[图 27](#fig-request-queues)的例子，假设 D 先于 E 入队，二者都能单独满足本轮资源预算，但只剩一个名额。即使 E 的输入更短，也先准入 D。下一轮有名额时，E 可以在 D 仍运行时加入批次。FCFS 约束准入顺序，允许请求按不同顺序完成。
 
-排队序号如何生成、[正式抢占](#request-preemption)后重新入队的位置仍待讨论。
+<a id="preemption-requeue"></a>
+
+**正式抢占后保留首次入队序号（方案 C）。** 每个推理副本的 C++ 请求调度器独立维护单调递增的排队序号。新请求通过[入队前检查](#kv-rejection-timing)、首次进入该副本的等待队列时分配一次。即使同一请求多次被抢占，调度器也沿用原序号，将它与当前等待请求一起排序。序号只在本副本内比较，请求身份仍由[内部 UUID](#request-id)确定。见 [TP-04L6a](../../project/TODO.md#tp-04l6a)。
+
+默认 FCFS 按首次入队序号从小到大排列。[优先级模式](#request-priority)先比较优先级，优先级相同时再比较首次入队序号。两种模式均沿用[有限跳过](#head-of-line)、[等待保护](#request-starvation)和[重新准入的资源条件](#readmission-sync)。排在前面的请求仍须满足准入条件才能恢复执行。
+
+<a id="fig-preemption-requeue"></a>
+
+**图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间**
+
+假设同一副本采用 FCFS，A 正在运行，C、D、E 依次入队，尚未触发等待保护。C 暂时缺页，调度器先准入 D。后来 A 和 D 都无法推进，且满足[正式抢占条件](#kv-preemption-trigger)，抢占 D 可让 A 继续运行。
+
+```mermaid
+flowchart TD
+    Initial["首次入队序号<br/>C(3) → D(4) → E(5)"] --> Skip["跳过 C，准入 D"]
+    Skip --> Waiting["等待队列<br/>C → E"]
+    Skip --> Running["运行集合<br/>A、D"]
+    Running --> Preempt["正式抢占 D<br/>沿用序号 4"]
+    Waiting --> Requeue["D 重新入队后<br/>C → D → E"]
+    Preempt --> Requeue
+    style Preempt fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Requeue fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+图中 D 比 C 先获得执行资格，C 的首次入队序号仍小于 D。若 C 仍缺页，调度器可以按有限跳过规则继续检查 D、E。[选择抢占对象](#kv-preemption-selection)时，FCFS 模式或优先级相同的候选请求仍按实际进入运行集合的先后比较，优先抢占最晚准入者。
 
 <a id="request-priority"></a>
 
@@ -1476,18 +1516,31 @@ flowchart TD
 
 | 服务启动参数（设计目标，尚未实现） | 同一副本内满足准入条件的普通等待请求的排序 |
 | --- | --- |
-| 省略参数或指定 `--scheduling-policy fcfs` | 按入队顺序准入 |
-| `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按 FCFS 准入 |
+| 省略参数或指定 `--scheduling-policy fcfs` | 按[首次入队序号](#preemption-requeue)升序准入 |
+| `--scheduling-policy priority` | 优先准入 `priority` 数值较小的请求，数值相同时按首次入队序号升序准入 |
 
-启用优先级调度后，服务端允许经过授权的客户端在请求中指定整数 `priority`，未指定时取 `0`。例如，`-10` 优先于 `0`，`0` 优先于 `5`。见[图 28](#fig-request-priority)。启动参数、请求字段与授权、准入顺序分别由 [TP-04L7a](../../project/TODO.md#tp-04l7a)、[TP-04L7b](../../project/TODO.md#tp-04l7b)、[TP-04L7c](../../project/TODO.md#tp-04l7c) 跟踪。
+启用优先级调度后，`-10` 优先于 `0`，`0` 优先于 `5`。高优先级请求到达时默认不触发抢占。只有满足[正式抢占的触发条件](#kv-preemption-trigger)后，调度器才按运行中请求的优先级[选择抢占对象](#kv-preemption-selection)。启动参数和准入顺序分别见 [TP-04L7a](../../project/TODO.md#tp-04l7a) 和 [TP-04L7c](../../project/TODO.md#tp-04l7c)。
 
-优先级决定等待请求的准入顺序。高优先级请求到达时默认不触发抢占。只有满足[正式抢占的触发条件](#kv-preemption-trigger)后，优先级模式才按运行中请求的优先级[选择抢占对象](#kv-preemption-selection)。授权方式、未授权客户端或 FCFS 模式下提交 `priority` 时的接口响应仍待确定。
+<a id="priority-validation"></a>
+
+**请求字段、授权与 HTTP 响应。** Python 服务层负责核验客户端身份、权限和请求参数。只有在 `priority` 模式下，获得授权的客户端才能指定非零整数优先级。省略字段和显式传入整数 `0` 等效，均无需额外的优先级权限。下表假设请求已通过服务的一般访问检查。
+
+| 请求中的 `priority` | 调度模式 | 指定非零优先级的权限 | Python 服务层处理 |
+| --- | --- | --- | --- |
+| 省略 | 两种模式 | 无需 | 按普通请求处理，取 `0` |
+| 整数 `0` | 两种模式 | 无需 | 按普通请求处理，保留 `0` |
+| 类型非法，如字符串 `"-10"` | 两种模式 | 无关 | 返回 HTTP 400，说明字段必须为整数 |
+| 非零整数 | `fcfs` | 无关 | 返回 HTTP 400，说明当前调度模式不支持非零优先级 |
+| 非零整数 | `priority` | 无 | 返回 HTTP 403，说明客户端无权指定非零优先级 |
+| 非零整数 | `priority` | 有 | 按客户端传入的整数提交请求 |
+
+校验失败时，Python 服务直接返回错误，请求不进入 C++ 等待队列。校验通过后，C++ 请求调度器只使用已校验的整数和当前调度策略决定准入顺序。GPU Worker 无需感知客户端权限。字段传递、参数错误和权限不足分别见 [TP-04L7b](../../project/TODO.md#tp-04l7b)、[TP-04L7b1](../../project/TODO.md#tp-04l7b1) 和 [TP-04L7b2](../../project/TODO.md#tp-04l7b2)。
 
 <a id="fig-request-priority"></a>
 
 **图 28　FCFS 与优先级调度的准入顺序**
 
-按[第 8.2.3 节](#request-priority)，D、E、F 依次进入同一副本的等待队列。假设三个请求均满足准入条件且尚未触发等待保护，每轮只有一个新名额。两种配置下的准入顺序如下。
+按[第 8.2.3 节](#request-priority)，D、E、F 依次进入同一副本的等待队列。FCFS 示例中三个请求均省略 `priority`。优先级示例中 D 省略该字段，E 和 F 均获授权并指定 `-10`。假设三个请求均满足准入条件且尚未触发等待保护，每轮只有一个新名额。
 
 ```mermaid
 flowchart TD
@@ -1511,7 +1564,7 @@ flowchart TD
 
 **队首请求因可用资源暂时不足而无法准入时，允许调度器在本轮向后检查有限数量的等待请求，优先准入其中满足条件的请求。** [FCFS](#default-scheduling-policy) 和[优先级调度](#request-priority)均适用。见[图 29](#fig-head-of-line)。
 
-1. **按当前策略检查。** 先扣除[等待保护](#request-starvation)需要预留的预算，再检查普通等待请求。默认按入队顺序检查。启用优先级时先按优先级排序，同优先级按 FCFS 检查。每准入一个请求，调度器用剩余资源和预算判断下一个请求能否准入。
+1. **按当前策略检查。** 先扣除[等待保护](#request-starvation)需要预留的预算，再按[当前调度策略](#request-priority)检查普通等待请求。新请求与被抢占的请求共用同一排序规则。每准入一个请求，调度器用剩余资源和预算判断下一个请求能否准入。
 2. **保留排队顺序。** 被跳过的请求保持 `WAITING`，不移到队尾。[下一轮调度时](#kv-reschedule)按原有排序规则重新检查。只有符合[准入条件](#state-resource-consistency)后才进入运行集合。
 3. **限制本轮搜索范围。** 达到每轮向后检查的请求数上限后，停止继续向后搜索。上限的具体数值待定。队首阻塞只影响等待请求的准入，已在运行集合中且满足执行条件的任务可以继续推进。
 
@@ -2286,11 +2339,11 @@ flowchart TD
 2. **所有运行中请求均因 KV 页不足而无法推进。** 逐请求检查最小合法 Prefill 分块或下一步 Decode 所需的新增页。仅因本轮 Token 预算耗尽或并发名额已满，不触发抢占。
 3. **常规手段无法恢复执行。** 对 Prefill 请求先尝试[缩小分块](#kv-prefill-shrink)。若[正常归还](#kv-progress)和[安全淘汰缓存](#kv-demand-eviction)仍无法让任何请求继续执行，才进入抢占评估。没有足够的归还来源时，跳过等待，直接检查可淘汰缓存。
 4. **抢占能让至少一个其他运行中请求继续执行。** 按受限卡和页池核算预计可归还的物理页，逐一核对保留在运行集合中的请求。至少一个请求所需的所有页池都能补足缺口，抢占才有效。预计归还量须排除仍被其他请求引用的共享页。见 [TP-04X2](../../project/TODO.md#tp-04x2)。
-5. **被抢占的请求能够安全暂停并在以后恢复。** 能够停止提交新计算，保留恢复所需的信息，并在相关访问结束后安全回收资源。具体采用重算还是换出换入，留到[抢占后重新执行策略](#preemption-resume)讨论。见 [TP-04X2a](../../project/TODO.md#tp-04x2a)。
+5. **被抢占的请求能够安全暂停并在以后恢复。** 能够停止提交新计算，保留[重算所需的请求历史和采样进度](#preemption-resume)，并在相关访问结束后安全回收资源。即使原前缀已被淘汰，也能从头重建推理状态。见 [TP-04X2a](../../project/TODO.md#tp-04x2a)。
 
 不设置固定的显存使用率阈值。新请求到达、排队或暂时无法准入均不触发抢占。即使启用[优先级调度](#request-priority)，高优先级请求到达时默认也只能按准入规则排队。见 [TP-04X2b](../../project/TODO.md#tp-04x2b)。
 
-[进入评估](#kv-progress)时保持请求状态和资源不变。正式抢占后，由[请求生命周期管理模块](#request-preemption)将被抢占的请求从运行集合移回等待队列。各 Worker 独立回收本卡资源，只有[确认归还](#kv-page-capacity)的页才能重新分配。若没有安全且有效的抢占方案，检查副本容量及资源、Worker 或通信异常。
+[进入评估](#kv-progress)时保持请求状态和资源不变。正式抢占后，[请求生命周期管理模块](#request-preemption)将主状态从 `RUNNING` 改为 `WAITING`，调度器将请求移出运行集合，按[原序号和当前调度策略](#preemption-requeue)排回原副本的等待队列。各 Worker 独立回收本卡资源，只有[确认归还](#kv-page-capacity)的页才能重新分配。若没有安全且有效的抢占方案，检查副本容量及资源、Worker 或通信异常。
 
 <a id="fig-kv-preemption-trigger"></a>
 
@@ -6241,6 +6294,8 @@ flowchart TD
 | 2026-12-25 | 按整体架构、公共框架、模型接入、高级功能与切换四部分组织讨论。明确按需分配、增长预留、混排与协调进程的线程分工 |
 | 2026-12-26 | 确定 GPU 采样、提前提交、通信与模型接口，明确版本和稠密、MoE 实现隔离。确认权重切分、混合状态、CUDA Graph、MTP、异常恢复与后端切换方案。原 12 项架构讨论完成 |
 | 2026-12-27 | 确认[公共显存管理器](#unified-gpu-memory-manager)按卡独立实例化，保留专用池和直接分配路径。[混合注意力统一缓存池](#hybrid-cache-pool)单独评估 |
+| 2026-12-27 | 确认[抢占后默认重算](#preemption-resume)，优先复用有效前缀，保持输出连续。重新入队时[保留首次入队序号](#preemption-requeue)。整请求 Swap 留作后续扩展 |
+| 2026-12-27 | 确认[请求优先级字段、授权与 HTTP 响应](#priority-validation)。Python 服务校验权限及参数，C++ 调度器使用校验通过的优先级 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6291,6 +6346,9 @@ flowchart TD
 **2026-12-27**
 
 - 公共显存管理器与专用资源池　[13.3.1](#unified-gpu-memory-manager) · [混合注意力统一缓存池的评估范围](#hybrid-cache-pool)
+- 抢占后的恢复策略　[7.5.1](#preemption-resume) · [重算示例](#fig-preemption-recompute) · [Swap 扩展范围](#preemption-swap)
+- 抢占后的排队顺序　[8.2.2](#preemption-requeue) · [按原序号重新入队示例](#fig-preemption-requeue)
+- 请求优先级　[8.2.3 字段、授权与 HTTP 响应](#priority-validation) · [准入顺序示例](#fig-request-priority)
 
 </details>
 
@@ -6308,9 +6366,9 @@ flowchart TD
 
 | 范围 | 已确定的行为 | 仍需细化或验证 |
 | --- | --- | --- |
-| [入口与排队](#python-service) | 服务转发请求，调度器决定准入 | 限流衔接、[排队序号与抢占后的入队位置](#default-scheduling-policy)、[空闲唤醒方式](#kv-reschedule) |
+| [入口与排队](#python-service) | [校验优先级与权限](#priority-validation)，抢占后[保留首次入队序号](#preemption-requeue) | 限流衔接、[空闲唤醒方式](#kv-reschedule) |
 | [错误与取消](#cancel-interface-details) | 取消定位到单次请求，且入队前检查副本上限 | 取消接口兼容与返回、[容量超限的错误反馈](#kv-rejection-next) |
-| [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段 | 最小合法分块、尾块处理、[抢占后重算或恢复的选择](#preemption-resume) |
+| [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段，正式抢占后[默认重算缺失部分](#preemption-resume) | 最小合法分块、尾块处理、[整请求 Swap 的适用条件与开销](#preemption-swap) |
 | [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证 |
 | [公共显存管理](#unified-gpu-memory-manager) | 每卡独立管理，保留各专用池和直接分配路径 | 单独评估[混合注意力统一缓存池](#hybrid-cache-pool) |
 | [通信与回收](#ipc-retry-candidates) | 按操作语义重试并保证归还幂等 | 超时与重试参数、[回收记录保留期](#request-retention) |
@@ -6321,7 +6379,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 126 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 128 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[重新入队示例](#fig-preemption-requeue)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6337,7 +6395,7 @@ flowchart TD
 </details>
 
 <details>
-<summary>请求生命周期（20 张）</summary>
+<summary>请求生命周期（21 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
@@ -6345,6 +6403,7 @@ flowchart TD
 | [图 7　谁能修改公共请求状态](#fig-state-authority) | 原图 5 |
 | [图 8　五种主状态与七条允许的转换](#fig-transitions) | 原图 6 |
 | [图 9　同一次 `RUNNING` 期间允许的执行阶段转换](#fig-phase-transitions) | 原图 7 |
+| [图 9a　复用的前缀越长，恢复时需要计算的位置越少](#fig-preemption-recompute) | 新增 |
 | [图 10　四轮预填充只发生一次从 `PREFILL` 到 `DECODE` 的转换](#fig-chunked-prefill) | 原图 8 |
 | [图 11　请求生命周期管理模块如何确定唯一的结束原因](#fig-finish-reason) | 原图 9 |
 | [图 12　单个 GPU Worker 正常回收请求资源的两条路径](#fig-resource-transitions) | 原图 10 |
@@ -6365,12 +6424,13 @@ flowchart TD
 </details>
 
 <details>
-<summary>调度与准入（30 张）</summary>
+<summary>调度与准入（31 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
 | [图 26　连续批处理中的请求加入与退出](#fig-continuous-batching) | 原图 39 |
 | [图 27　等待队列、运行集合与本轮计算批次](#fig-request-queues) | 原图 40 |
+| [图 27a　D 被抢占后按首次入队序号排回 C 与 E 之间](#fig-preemption-requeue) | 新增 |
 | [图 28　FCFS 与优先级调度的准入顺序](#fig-request-priority) | 原图 41 |
 | [图 29　队首资源不足时的有限跳过](#fig-head-of-line) | 原图 42 |
 | [图 30　等待保护与逻辑预留](#fig-request-starvation) | 原图 43 |

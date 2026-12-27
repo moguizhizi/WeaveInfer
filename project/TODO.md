@@ -399,8 +399,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L4](#tp-04l4) | [8.1 WeaveInfer 默认采用连续批处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#continuous-batching) | 已确认默认调度方式，进程后端待实现 | 待验证 | 未验收 | 使用默认调度配置，核对同一副本能在原批次仍有请求运行时准入新请求并动态组批 |
 | [TP-04L5](#tp-04l5) | [8.2.1 每个副本的请求队列与运行集合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-queues) | 已确认队列设计，进程后端待实现 | 待验证 | 未验收 | 按副本逐轮核对等待队列、运行集合和计算批次的成员关系，区分跳过本轮与正式抢占 |
 | [TP-04L6](#tp-04l6) | [8.2.2 等待请求默认按 FCFS 准入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy) | 已确认默认策略，进程后端待实现 | 待验证 | 未验收 | 同一副本使用默认配置，多个等待请求均满足条件且只剩一个名额时，核对先入队的请求先获准执行 |
+| [TP-04L6a](#tp-04l6a) | [正式抢占后保留首次入队序号](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-requeue) | 已确认方案 C，进程后端待实现 | 待验证 | 未验收 | 核对各副本独立分配递增序号，反复抢占仍沿用原序号。FCFS 按原序号排序，优先级模式同级按原序号排序 |
 | [TP-04L7a](#tp-04l7a) | [8.2.3 服务启动时选择调度策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已确认参数设计，待实现 | 待验证 | 未验收 | 核对省略参数、显式 fcfs 和 priority 时各副本实际采用的策略 |
-| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已确认授权与字段规则，接口响应待讨论，待实现 | 待验证 | 未验收 | 核对授权客户端的整数优先级与缺省值 0，未授权请求不能自行提高优先级 |
+| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 两种模式均接受省略字段和整数 0，优先级模式下授权客户端的非零整数原样传给 C++ 调度器 |
+| [TP-04L7b1](#tp-04l7b1) | [优先级参数错误的 HTTP 400 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 字段类型非法或 FCFS 收到非零整数时，Python 服务返回 400，请求不入队 |
+| [TP-04L7b2](#tp-04l7b2) | [优先级权限不足的 HTTP 403 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 已确认设计，待实现 | 待验证 | 未验收 | 优先级模式下，无相应权限的客户端指定非零整数时，Python 服务返回 403，请求不入队 |
 | [TP-04L7c](#tp-04l7c) | [8.2.3 优先级模式的准入顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority) | 已确认排序规则，进程后端待实现 | 待验证 | 未验收 | 核对同一副本内数值小的请求优先，同值按 FCFS 准入 |
 | [TP-04L8a](#tp-04l8a) | [8.2.4 队首请求的跳过与复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#head-of-line) | 已确认规则，进程后端待实现 | 待验证 | 未验收 | 分别核对 FCFS 和优先级模式下的准入顺序、被跳过请求的排队位置及下一轮复查 |
 | [TP-04L8b](#tp-04l8b) | [8.2.4 每轮向后搜索的请求数上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-head-of-line) | 已确认限制搜索范围，具体数值待定，待实现 | 待验证 | 未验收 | 核对搜索上限内及边界外的候选请求，达到上限后本轮停止向后搜索 |
@@ -585,7 +588,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已确认按本卡依赖推进，待实现 | 待验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
 | [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
 | [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已确认[触发条件](#tp-04x2)、[对象选择](#tp-04x3)和[动态抢占数量](#tp-04x4)，进程后端待实现 | 待分项验证 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
-| [TP-04X1](#tp-04x1) | [抢占后重新执行策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 待讨论 | 待确定验证方案 | 未验收 | 比较重算（Recompute）和换出换入（Swap），讨论适用条件、各卡状态完整性检查和部分恢复时的处理 |
+| [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已确认进程后端首版设计，待实现 | 待验证 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
+| [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
 | [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
 | [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
 | [TP-04X2b](#tp-04x2b) | [8.2.3 新请求到达时的抢占限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已确认进程端设计，待实现 | 待验证 | 未验收 | FCFS 和优先级模式下，新请求到达均不触发抢占，包括高优先级请求 |
@@ -1805,8 +1809,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 - 2026-12-25 用户确认[资源准入六项原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#admission-proposal)。优先保障运行中请求，按[方案 C](#tp-04l16b)动态预留下一步增量。按 B 的[首个实际分块](#tp-04l19a)核对[四类约束](#tp-04l13d)，[各卡独立分配](#tp-04z4)并遵循[最小必要同步](#tp-04ac)。调度器按[归还确认](#tp-04l16c)恢复额度。
 - 2026-12-25 用户确认第 8.8 节组批采用[方案 B 同批混排](#tp-04l26)，预算分配采用[方案 A，普通 Decode 优先](#tp-04l26a)。跨轮公平性分别核对[启动预算下限](#tp-04l26c)、[运行时实际余量](#tp-04l26f)、[续算优先](#tp-04l26d)、[轮转顺序](#tp-04l26b)与[轮转条件](#tp-04l26e)。性能评估时在相同负载下比较 A 的逐 Token 延迟、B 的首 Token 延迟和整体吞吐量。
 - 2026-12-25 用户确认[三个核心工作线程](#tp-04l27)通过消息交互。按[服务通信](#tp-04l27a)、[调度与控制](#tp-04l27b)、[GPU Worker 通信](#tp-04l27c)分别核对职责，结合[五处等待](#tp-04l3)分析通信和同步成本。
+- 2026-12-27 用户确认[抢占后保留首次入队序号](#tp-04l6a)，与[重新准入后默认重算](#tp-04x1)分别验证。
 
-[客户端错误反馈](#tp-04l25)随接口细节集中确认。[启动显存规划](#tp-04ae)、排队序号和抢占后重新入队的位置继续保留。
+[客户端错误反馈](#tp-04l25)随接口细节集中确认。[启动显存规划](#tp-04ae)单独讨论。
 
 <a id="tp-04l1"></a>
 
@@ -1942,17 +1947,31 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04L6｜等待请求默认按 FCFS 准入**　2026-12-24 用户确认[第 8.2.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy)。从正式入口使用默认调度配置，让长输入 D 和短输入 E 依次进入同一副本的等待队列。两者均可单独准入且只剩一个名额时，按内部 UUID 核对入队和准入记录，确认 D 先获准执行。交换到达顺序后应由 E 先获准执行。验收依据为准入顺序，允许完成顺序不同。
 
+<a id="tp-04l6a"></a>
+
+**TP-04L6a｜正式抢占后保留首次入队序号**　2026-12-27 用户确认进程后端采用[方案 C](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-requeue)。各副本的 C++ 调度器独立分配单调递增的排队序号。按请求 UUID 核对首次入队时分配一次，[正式抢占](#tp-04w)后回到原副本的等待队列，多次重新入队均沿用原序号。
+
+按[图 27a](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-requeue)让 C、D、E 依次首次入队，C 因缺页被[有限跳过](#tp-04l8a)，D 先准入。抢占 D 后，FCFS 下的队列应为 C → D → E。启用优先级调度，若 C、D 同为 0，E 为 -10，E 在 D 准入后到达，则重新排序为 E → C → D。两种模式均核对[等待保护](#tp-04l9a)和重新准入的资源条件。选择抢占对象时仍按[实际准入顺序](#tp-04x3a)区分先后，恢复计算见 [TP-04X1](#tp-04x1)。
+
 <a id="tp-04l7a"></a>
 
 **TP-04L7a｜服务启动时选择调度策略**　2026-12-24 用户确认[第 8.2.3 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority)。从正式服务入口分别省略 `--scheduling-policy`、指定 `fcfs`、指定 `priority`。核对前两种配置均使用 FCFS，第三种配置直接启用优先级调度，无需额外开关。
 
 <a id="tp-04l7b"></a>
 
-**TP-04L7b｜请求优先级字段与授权**　2026-12-24 用户确认[优先级请求字段](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority)。在优先级模式下，核对授权客户端传入的负整数、零、正整数能传递到调度器，省略 `priority` 时取 `0`。检查未授权客户端不能自行提高优先级。授权方式、未授权或 FCFS 模式下提交该字段的响应规则留待接口设计确认。
+**TP-04L7b｜请求优先级字段与授权**　2026-12-24 用户确认优先级字段，2026-12-27 确认[服务层校验与接口响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation)。从正式 HTTP 入口提交已通过一般访问检查的请求。分别在两种调度模式下省略 `priority` 或传整数 `0`，核对无额外优先级权限也按普通请求处理。启用优先级调度后，核对授权客户端提交的 `-10` 和 `5` 均原样传入 C++ 调度器。GPU Worker 无需判断客户端权限。准入顺序见 [TP-04L7c](#tp-04l7c)。
+
+<a id="tp-04l7b1"></a>
+
+**TP-04L7b1｜优先级参数错误的 HTTP 400 响应**　两种模式下分别传字符串 `"-10"` 等非法类型，核对 Python 服务返回 400 并指出字段类型错误。在 FCFS 模式下分别传正、负非零整数，无论客户端是否拥有优先级权限，均返回 400 并说明调度模式限制。核对这些请求未提交至 C++ 调度器。
+
+<a id="tp-04l7b2"></a>
+
+**TP-04L7b2｜优先级权限不足的 HTTP 403 响应**　启用优先级调度后，用可访问推理服务但无优先级权限的客户端分别传入 `-10` 和 `5`，核对均返回 403，说明权限不足。检查 C++ 调度记录，确保请求未按指定值或默认值入队。
 
 <a id="tp-04l7c"></a>
 
-**TP-04L7c｜优先级模式的准入顺序**　2026-12-24 用户确认[图 28](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority)所示的排序规则。让 D、E、F 在首次准入前依次排队，D 省略优先级，E 和 F 均指定 `-10`。三个请求均满足条件且每轮仅有一个新名额时，按内部 UUID 核对准入顺序为 E、F、D。交换 E 与 F 的入队顺序后应为 F、E、D。高优先级新请求默认不抢占运行中请求，见 [TP-04X2b](#tp-04x2b)。
+**TP-04L7c｜优先级模式的准入顺序**　2026-12-24 用户确认[图 28](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority)所示的排序规则。让 D、E、F 在首次准入前依次排队，D 省略优先级，E 和 F 均获授权并指定 `-10`。三个请求均满足条件且每轮仅有一个新名额时，按内部 UUID 核对准入顺序为 E、F、D。交换 E 与 F 的入队顺序后应为 F、E、D。高优先级新请求默认不抢占运行中请求，见 [TP-04X2b](#tp-04x2b)。
 
 <a id="tp-04l8a"></a>
 
@@ -2690,7 +2709,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04x1"></a>
 
-**TP-04X1｜抢占后重新执行策略**　2026-12-24 用户要求单独讨论[请求被抢占后如何继续生成](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume)。抢占后排队期间执行阶段不适用。对照[执行阶段转换规则](#tp-04z)，比较重新准入后重算（`NONE → PREFILL → DECODE`）和换出换入后直接解码（`NONE → DECODE`）两条候选路径。讨论如何借助分层缓存核对 Qwen3.5 各卡的 KV Cache、卷积历史、递归状态及下一步解码所需的 Token 和位置，并保证已返回的 Token 不重复、不遗漏。
+**TP-04X1｜抢占后默认重算（Recompute）**　2026-12-24 用户要求单独讨论恢复策略，2026-12-27 确认进程后端首版采用[有效前缀复用与缺失部分重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume)。核对原 UUID、输入、已确认输出、生成与发送进度、采样和停止状态均保留。原资源按[安全归还规则](#tp-04x2a)处理，重新分配时核对[资源代次](#tp-04ab2)。
+
+按[图 9a](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-recompute)准备 4096 个输入 Token，返回 200 个输出后抢占。各卡共同恢复 4096、2048 或 0 个位置时，生成第 201 个输出前分别处理 200、2248 或 4296 个位置。核对[重算预算](#tp-04l12f)与实际处理范围一致，已确认的 200 个输出不重新采样、不重发。另使一张卡的卷积历史或递归状态失效，按[恢复失败回退规则](#tp-04s26e)核对清理与重新匹配，禁止仅凭 KV 命中继续解码。
+
+<a id="tp-04x1a"></a>
+
+**TP-04X1a｜抢占时整请求换出换入（Swap）**　2026-12-27 用户确认将[整请求 Swap](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap)留作后续扩展。比较抢占时备份到 CPU、重新准入时回载完整推理状态与[重算](#tp-04x1)的代价。评估各卡恢复同一位置、下一步输入和位置校验及回载失败后的处理。命中已有分层缓存时的[前缀回载](#tp-04l18b)独立保留。
 
 <a id="tp-04x2"></a>
 

@@ -2,6 +2,7 @@
 
 #include "distributed/executor_command.h"
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 
 namespace weaveinfer::distributed {
@@ -135,11 +136,20 @@ public:
         return true;
     }
 
-    /** 首次收尾锁定原因，后续错误单独处理，已提交的设备调用仍需确认结束。 */
-    void Finish(FinishReason why) {
-        if (why == FinishReason::NONE) throw std::invalid_argument("missing finish reason");
-        if (state == State::Finishing || state == State::Finished) return;
-        reason = why;
+    /**
+     * 只裁决本次已知的结束事件。由调度控制线程一次更新原因与状态，不等待迟到事件。
+     * @param events 同一请求的候选。NONE 不参与排序，取消引发的正常中止只报 CANCELLED。
+     * @return 首次进入收尾返回 true。无有效候选或已收尾返回 false，非法枚举在写入前拒绝。
+     */
+    bool FinishIfNeeded(std::initializer_list<FinishReason> events) {
+        if (state == State::Finishing || state == State::Finished) return false;
+        FinishReason selected = FinishReason::NONE;
+        for (const auto event : events) {
+            if (Priority(event) > Priority(selected)) selected = event;
+        }
+        if (selected == FinishReason::NONE) return false;
+
+        reason = selected;
         state = State::Finishing;
         phase.reset();
         current.reset();
@@ -147,6 +157,13 @@ public:
         for (auto &entry : resources)
             if (entry == Resource::InUse) entry = Resource::Draining;
         CompleteIfReleased();
+        return true;
+    }
+
+    /** 已知单一终止事件时立即收尾，不允许用空原因强制终止。 */
+    void Finish(FinishReason why) {
+        if (why == FinishReason::NONE) throw std::invalid_argument("missing finish reason");
+        FinishIfNeeded({why});
     }
 
     /** 访问已停止且资源仍由请求持有，暂不恢复预算。 */
@@ -176,6 +193,20 @@ public:
     }
 
 private:
+    /** 优先级与协议枚举值独立，只有同一次裁决的事件才比较大小。 */
+    static int Priority(FinishReason event) {
+        switch (event) {
+            case FinishReason::ERROR: return 6;
+            case FinishReason::CANCELLED: return 5;
+            case FinishReason::TIMEOUT: return 4;
+            case FinishReason::EOS: return 3;
+            case FinishReason::STOP: return 2;
+            case FinishReason::LENGTH: return 1;
+            case FinishReason::NONE: return 0;
+        }
+        throw std::invalid_argument("invalid finish reason");
+    }
+
     /** 一个尚未收齐前向与采样结果的区间，归属当前请求代次。 */
     struct Range {
         uint32_t start; ///< 首个输入位置，含该位置。

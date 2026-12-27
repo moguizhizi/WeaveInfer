@@ -35,6 +35,36 @@ class GenerationCancelled(GenerationRejected):
     """当前请求已在计算边界取消并释放 KV，模型和 worker 继续驻留。"""
 
 
+class GenerationCleanupError(RuntimeError):
+    """/** 协调器未确认资源归还。保留原始请求报告，调用方不得按普通取消复用会话。 */"""
+
+    def __init__(self, report):
+        self.report = report  # 本次失败的最终应答，同时保留主错误、已确定的结束原因和归还异常。
+        super().__init__(f"session failed: {report['error']} (request cleanup failed)")
+
+
+def _check_cleanup(result, expected_uuid):
+    """/**
+     * 仅解析协调器单独上报的归还故障。故障和格式异常均由会话异常路径隔离。
+     * @param result 已匹配本次会话序号、后端及 Worker 身份的最终应答。
+     * @param expected_uuid 公共协议下发的内部 UUID，旧协议由协调器分配，传入 None。
+     */"""
+    info = result["request_cleanup"]
+    if (not isinstance(info, dict) or result.get("status") != "FAIL" or result.get("reusable") is not False
+            or not isinstance(result.get("error"), str) or not isinstance(info.get("error"), str)
+            or info.get("finish_reason") not in ("eos", "length", "stop", "cancelled", "timeout", "error")
+            or result.get("cancelled", False) is not (info["finish_reason"] == "cancelled")):
+        raise RuntimeError("invalid request cleanup report")
+
+    key, generation = info.get("uuid"), info.get("generation")
+    if (not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key)
+            or uuid.UUID(hex=key).version != 4 or (expected_uuid is not None and key != expected_uuid)
+            or not isinstance(generation, str) or not 1 <= len(generation) <= 20 or generation.startswith("0")
+            or not generation.isascii() or not generation.isdecimal() or int(generation) >= (1 << 64)):
+        raise RuntimeError("invalid request cleanup identity")
+    raise GenerationCleanupError(result)
+
+
 class GenerationObserverError(RuntimeError):
     """Token 回调失败；已取消并读完原生结果，确认 KV 为空后保留会话。"""
 
@@ -372,7 +402,8 @@ class Qwen3ProcessSession:
                 self._cancel_event, self._cancel_sent = cancel_event, False
                 result = self._exchange(message, on_event if on_token is not None else None,
                                         on_load if observer is not None else None)
-                if observer is not None:
+                # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。
+                if observer is not None and "request_cleanup" not in result:
                     if (not loads or loads[-1]['phase'] != 'complete' or
                             (result.get('status') == 'PASS' and len(loads) < 2)):
                         raise RuntimeError(f'missing final KV load statistics: {result.get("error", "invalid report")}')
@@ -382,7 +413,11 @@ class Qwen3ProcessSession:
                 if self.backend == QWEN35_BACKEND and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                    result.get("workers") != self._workers or result.get("reusable") is not True):
+                        result.get("workers") != self._workers):
+                    raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
+                if "request_cleanup" in result:
+                    _check_cleanup(result, message.get("uuid"))
+                if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
                     self._empty(result.get("cache_after_error"))

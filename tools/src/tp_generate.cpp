@@ -125,6 +125,19 @@ Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter
 }
 
 /**
+ * 单独附带请求归还失败的证据，保留原始错误和已锁定的结束原因。
+ * @param executor 已隔离的会话保留故障，未触发收尾故障时不写字段。
+ * @param report 当前请求或退出报告。资源代次使用十进制字符串以保留完整精度。
+ */
+void ReportCleanup(const ProcessGeneration &executor, Json::object &report) {
+    if (const auto failure = executor.CleanupFailure()) {
+        report["request_cleanup"] = Json::object{
+            {"uuid", failure->uuid}, {"generation", std::to_string(failure->generation)},
+            {"finish_reason", failure->finishReason}, {"error", failure->error}};
+    }
+}
+
+/**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
  * @param executor 已加载模型的公共生成会话。
  * @param legacy 旧控制协议的诊断快照来源，公共二进制协议传空。
@@ -187,6 +200,7 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         if (legacy) report["graph"] = GraphState(legacy->States());
     } catch (...) {
         report["steps"] = std::move(steps);
+        ReportCleanup(executor, report);
         throw;
     }
     report["steps"] = std::move(steps);
@@ -725,6 +739,7 @@ int main(int argc, char **argv) {
         report["status"] = "FAIL";
         report["error"] = error.what();
         report["group_failed"] = group.State() == ProcessGroupState::Failed;
+        if (resident) ReportCleanup(*resident, report);
         auto previous = group.LastError();
         try {
             bool cacheClean = true;

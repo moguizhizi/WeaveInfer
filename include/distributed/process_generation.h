@@ -1,6 +1,7 @@
 #pragma once
 #include "distributed/process_group.h"
 #include "distributed/request_lifecycle.h"
+#include <exception>
 
 namespace weaveinfer::distributed {
 
@@ -18,6 +19,14 @@ struct GenerationOptions {
 struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
     std::string finishReason;       ///< 服务协议使用的 eos 或 length。
+};
+
+/** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
+struct GenerationCleanupFailure {
+    std::string uuid;        ///< 协调器内部请求 UUID 的 32 位十六进制表示，含独立 CLI 分配的 UUID。
+    uint64_t generation;     ///< 收尾命令所属资源代次，禁止用该故障恢复其他代次的资源。
+    std::string finishReason; ///< 首次进入收尾时选定的原因，不随归还失败变化。
+    std::string error;       ///< 收尾阶段的异常说明，不能替换取消或推理失败信息。
 };
 
 /** 取消探针命中时终止后续计算，由调用者区分普通取消与故障。 */
@@ -81,10 +90,13 @@ public:
     void Unload();
     /** 核对最近一次确认的请求占用，无需追加同步状态查询。 */
     void RequireIdle() const;
+    /** 返回当前被隔离请求的收尾故障。成功归还或未执行收尾时为空。 */
+    std::optional<GenerationCleanupFailure> CleanupFailure() const;
 private:
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
+    std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。

@@ -9,6 +9,31 @@
 
 namespace weaveinfer::distributed {
 namespace {
+/** 进度日志与收尾故障使用同一内部 UUID 表示，避免额外分配。 */
+std::array<char, 33> UuidText(const RequestId &uuid) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::array<char, 33> id{};
+    for (size_t i = 0; i < uuid.size(); ++i) {
+        id[2 * i] = hex[uuid[i] >> 4];
+        id[2 * i + 1] = hex[uuid[i] & 15];
+    }
+    return id;
+}
+
+/** 将收尾时锁定的原因转换为服务诊断值，禁止将未裁决的状态报告为已结束。 */
+const char *ReasonText(FinishReason reason) {
+    switch (reason) {
+        case FinishReason::EOS: return "eos";
+        case FinishReason::STOP: return "stop";
+        case FinishReason::LENGTH: return "length";
+        case FinishReason::CANCELLED: return "cancelled";
+        case FinishReason::TIMEOUT: return "timeout";
+        case FinishReason::ERROR: return "error";
+        case FinishReason::NONE: break;
+    }
+    throw std::logic_error("missing generation finish reason");
+}
+
 /**
  * 仅在显式诊断时记录协调器的三个计数边界，不增加 Worker 通信。
  * @param event 提交、汇总前向完成或有效采样事件。
@@ -23,16 +48,11 @@ void TraceCounts(const char *event, const RequestLifecycle &request, const Execu
     }();
     if (!enabled) return;
 
-    constexpr char hex[] = "0123456789abcdef";
     const auto &key = request.Key();
-    char id[33]{};
-    for (size_t i = 0; i < key.uuid.size(); ++i) {
-        id[2 * i] = hex[key.uuid[i] >> 4];
-        id[2 * i + 1] = hex[key.uuid[i] & 15];
-    }
+    const auto id = UuidText(key.uuid);
     const auto counts = request.Counts();
     std::fprintf(stderr, "WEAVEINFER_GENERATION_PROGRESS %s %llu %s %s %u %u %llu %u %u %llu %lld\n",
-                 id, static_cast<unsigned long long>(key.generation), event,
+                 id.data(), static_cast<unsigned long long>(key.generation), event,
                  cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
                  static_cast<unsigned long long>(cmd.step), counts.planned, counts.computed,
                  static_cast<unsigned long long>(counts.generated), static_cast<long long>(token));
@@ -169,6 +189,21 @@ void ProcessGeneration::Isolate() {
     for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(rank);
 }
 
+std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() const {
+    if (!cleanupError) return std::nullopt;
+
+    const auto &key = last->Key();
+    GenerationCleanupFailure failure{UuidText(key.uuid).data(), key.generation, ReasonText(last->Reason()), {}};
+    try {
+        std::rethrow_exception(cleanupError);
+    } catch (const std::exception &error) {
+        failure.error = error.what();
+    } catch (...) {
+        failure.error = "unknown request cleanup failure";
+    }
+    return failure;
+}
+
 void ProcessGeneration::RequireIdle() const {
     if (uncertain || (last && last->Status() != RequestLifecycle::State::Finished) ||
         confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
@@ -259,11 +294,14 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
             result.tokenIds.push_back(token);
             if (observer) observer(token, confirmed.logits);
             // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
-            if (!backend.sample) check();
-            if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end())
-                request.Finish(FinishReason::EOS);
-            else if (request.Counts().generated == options.maxNewTokens)
-                request.Finish(FinishReason::LENGTH);
+            const bool cancel = !backend.sample && cancelled && cancelled();
+            const auto &eos = options.eosTokenIds;
+            request.FinishIfNeeded({
+                request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
+                std::find(eos.begin(), eos.end(), token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
+                cancel ? FinishReason::CANCELLED : FinishReason::NONE
+            });
+            if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
         }
     } catch (const GenerationCancelled &) {
         if (uncertain) Isolate();
@@ -286,13 +324,14 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
                 request.Released(key, rank);
             }
         } catch (...) {
+            cleanupError = std::current_exception();
             Isolate();
             if (!error) throw;
         }
     }
     if (error) std::rethrow_exception(error);
     RequireIdle();
-    result.finishReason = request.Reason() == FinishReason::EOS ? "eos" : "length";
+    result.finishReason = ReasonText(request.Reason());
     return result;
 }
 }

@@ -189,6 +189,9 @@ def native(args, directory, row, *, peer=False):
                    WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
         if peer:
             env.update(WEAVEINFER_QWEN35_RELEASE_TRACE_DIR=str(directory), WEAVEINFER_QWEN35_LAYER_TRACE="1")
+    elif peer and name.startswith("query_"):
+        marker = f"QWEN35_QUERY_PASS {name}"
+        cmd.extend(["--query-snapshot", name])
     else:
         cmd.extend(["--rejected-plan" if peer else "--mapping", name])
     result = run_case(name, cmd, directory, 900 if args.model else 30, parse_json=False, environment=env)

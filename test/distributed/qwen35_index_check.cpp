@@ -1111,6 +1111,95 @@ void MemoryProtocol(const std::string &name) {
 }
 
 /**
+ * 对照两项本卡活动记录，验证成功查询、操作级未命中、账目冲突和畸形应答。
+ * @param name 单个主机用例名。协议损坏不得按可恢复的查询错误处理。
+ */
+void QuerySnapshot(const std::string &name) {
+    using namespace sync_worker;
+    using namespace protocol;
+    const RequestKey a{{1}, 2}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {2, 1, 0}}, 129, 7});
+    StateSnapshot snapshot{true, RequestProgress{a, 128}, ResourceUsage{1, 1, 0}};
+    ExecutorCommand cmd{ExecutorOp::QueryState, a};
+    const auto missing = ExecutorCode::REQUEST_NOT_FOUND;
+    const auto stale = ExecutorCode::GENERATION_MISMATCH;
+    if (name == "query_hit") {
+        Check(!CheckRequestQuery(active, a, snapshot), "valid query rejected");
+        ExecutorReply reply{512};
+        reply.computed = snapshot.request->tokens;
+        reply.usage = *snapshot.usage;
+        const auto state = DecodeReply(DecodeCommand(EncodeCommand(cmd)), EncodeReply(cmd, reply));
+        Check(state.computed == 128 && state.usage.pages == 1 && state.usage.slots == 1, "query scope changed");
+    } else if (name == "query_missing" || name == "query_stale") {
+        const auto code = name == "query_missing" ? missing : stale;
+        cmd.key = code == missing ? RequestKey{{3}, 1} : RequestKey{a.uuid, 1};
+        const ExecutorError error{code, ErrorScope::Operation, "query"};
+        Check(CheckRequestQuery(active, cmd.key, error) == code, "wrong query classification");
+        try {
+            DecodeReply(cmd, EncodeQueryError(cmd, code));
+            throw std::runtime_error("missing request reported as success");
+        } catch (const RequestQueryError &failure) {
+            Check(failure.key == cmd.key && failure.code == code, "lost query identity");
+        }
+    } else if (name == "query_wrong_owner" || name == "query_dirty" || name == "query_missing_live") {
+        if (name == "query_wrong_owner") snapshot.request->key = b;
+        else if (name == "query_dirty") snapshot.usage->pages = 2;
+        Result<StateSnapshot> result = snapshot;
+        if (name == "query_missing_live") result = ExecutorError{missing, ErrorScope::Operation, "query"};
+        Reject([&] { CheckRequestQuery(active, a, result); });
+    } else if (name == "query_slot") {
+        Reject([&] { DecodeReply(cmd, EncodeReply(cmd, ExecutorReply{512})); });
+    } else if (name == "query_scope") {
+        const ExecutorError error{missing, ErrorScope::Worker, "isolated worker"};
+        try {
+            CheckRequestQuery(active, {{3}, 1}, error);
+        } catch (const std::runtime_error &failure) {
+            Check(std::string(failure.what()).find("scope=Worker isolated worker") != std::string::npos,
+                  "lost worker failure scope");
+            return;
+        }
+        throw std::runtime_error("worker failure treated as query miss");
+    } else {
+        auto bytes = EncodeQueryError(cmd, missing);
+        if (name == "query_suffix") bytes.push_back(0);
+        else if (name == "query_identity") cmd.key = b;
+        else if (name == "query_wrong_code") bytes[bytes.size() - 4] = 3;
+        else if (name == "query_short") bytes.pop_back();
+        else throw std::invalid_argument("unknown query case");
+        try {
+            DecodeReply(cmd, bytes);
+        } catch (const RequestQueryError &) {
+            throw std::runtime_error("corruption treated as query miss");
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::runtime_error("accepted malformed query response");
+    }
+    Check(active.size() == 2 && active.at(a.uuid).computed == 128 && active.at(a.uuid).sample == 0 &&
+          active.at(b.uuid).computed == 129 && active.at(b.uuid).sample == 7, "query mutated requests");
+}
+
+/**
+ * 要求正式进程组只向调用方报告未命中，后续查询和推理必须仍可执行。
+ * @param group 当前模型所在的单卡进程组。
+ * @param key 本次指定查询的 UUID 与代次。
+ * @param expected 只允许预期的查无记录或代次不符，其他错误继续上抛。
+ */
+void ExpectQueryError(ProcessGroup &group, RequestKey key, ExecutorCode expected) {
+    try {
+        group.ExecuteModel({ExecutorOp::QueryState, key});
+    } catch (const RequestQueryError &error) {
+        Check(error.code == expected && error.key == key, "incorrect query failure identity");
+        std::cout << "QWEN35_QUERY " << int(key.uuid.front()) << ' ' << key.generation << ' '
+                  << (error.code == ExecutorCode::REQUEST_NOT_FOUND ? "missing" : "mismatch") << '\n';
+        return;
+    }
+    throw std::runtime_error("unexpected active request");
+}
+
+/**
  * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
  * @param group 已加载双槽模型的正式进程组。
  * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
@@ -1177,6 +1266,8 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
 
     open(a, {first});
     step(a, 128);
+    ExpectQueryError(group, old.key, ExecutorCode::GENERATION_MISMATCH);
+    Check(group.ExecuteModel({ExecutorOp::QueryState, a.Key()}).computed == 128, "stale query changed new request");
     group.ExecuteModel(old);
     usage(2, 3);
     step(a, 2);
@@ -1298,6 +1389,10 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
         batch({Item(b, Phase::Prefill, 128, 2, 1), Item(a, Phase::Prefill, 128, 1, 1)});
         usage(2, 4);
+        ExpectQueryError(group, {b.uuid, 2}, ExecutorCode::GENERATION_MISMATCH);
+        const auto current = group.ExecuteModel({ExecutorOp::QueryState, {b.uuid, 0}});
+        Check(current.computed == 130 && current.usage.slots == 1 && current.usage.pages == 2,
+              "UUID query returned wrong state");
 
         if (reason == FinishReason::ERROR) {
             try {
@@ -1313,9 +1408,12 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         finish.reason = reason;
         group.ExecuteModel(finish);
         group.ExecuteModel(finish);
+        ExpectQueryError(group, a, ExecutorCode::REQUEST_NOT_FOUND);
         usage(1, 2);
         const auto peer = group.ExecuteModel({ExecutorOp::QueryState, b});
         Check(peer.computed == 130 && peer.usage.pages == 2 && peer.usage.slots == 1, "peer state changed");
+        std::cout << "QWEN35_QUERY 2 1 live " << peer.computed << ' ' << peer.usage.slots << ' '
+                  << peer.usage.pages << '\n';
 
         batch({Item(b, Phase::Decode, 130, 1, 2)});
         batch({Item(b, Phase::Decode, 131, 1, 3)});
@@ -1431,6 +1529,11 @@ int main(int argc, char **argv) {
         if (argc == 5 && std::string(argv[1]) == "--kv-budget-device") {
             Exercise(argv[2], argv[3], argv[4], false, "kv_budget");
             std::cout << "QWEN35_KV_BUDGET_PASS tp1_kv_budget\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--query-snapshot") {
+            QuerySnapshot(argv[2]);
+            std::cout << "QWEN35_QUERY_PASS " << argv[2] << '\n';
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {

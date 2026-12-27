@@ -87,9 +87,9 @@ WeaveInfer 以 Qwen3.5 为首个迁移对象，把请求管理、调度和进程
 
 ```mermaid
 flowchart TD
-    API["Python 服务进程<br/>接收请求、返回结果"]
+    API["Python 服务进程<br/>校验、限流、转发请求与结果"]
     subgraph Engine["C++ 推理协调进程"]
-        Life["请求生命周期管理"] -->|提供请求状态| Scheduler["请求调度器"]
+        Life["请求生命周期管理"] -->|提供请求状态| Scheduler["请求调度器<br/>本副本的等待队列与运行集合"]
         Scheduler -->|执行计划| Coordinator["推理协调器"]
         Coordinator -->|执行反馈| Life
     end
@@ -133,11 +133,11 @@ flowchart TD
 
 <a id="python-service"></a>
 
-**Python 服务进程。** 保留现有 HTTP 入口。服务接收客户端请求、转发[取消事件](#stop-coordination)并返回生成结果。入口排队、限流与推理调度如何衔接仍待讨论。
+**Python 服务进程。** 保留现有 HTTP 入口，负责接口校验、入口限流、请求转发和结果返回。通过入口检查的请求直接提交给目标副本。Python 维护客户端连接和[取消事件](#stop-coordination)的对应关系，不再维护推理等待队列。
 
 <a id="cpp-coordinator"></a>
 
-**C++ 推理协调进程。** 保留独立的协调进程，在同一进程内运行请求调度器、生命周期管理模块和推理协调器。协调器负责启动本副本的 GPU 工作进程。
+**C++ 推理协调进程。** 保留独立的协调进程，在同一进程内运行请求调度器、生命周期管理模块和推理协调器。调度器管理[本副本唯一的推理等待队列](#entry-queue-boundary)，协调器负责启动本副本的 GPU 工作进程。
 
 <details>
 <summary>迁移对照：现有服务入口与工作进程的启动关系</summary>
@@ -164,9 +164,9 @@ Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 q
 
 | 所在位置 | 模块 | 负责的决定或数据 |
 | --- | --- | --- |
-| Python 服务 | 服务入口 | 解析配置、套用模板、分词，向引擎提交或取消请求，返回流式结果 |
+| Python 服务 | 服务入口 | 解析配置、[校验请求优先级和客户端权限](#priority-validation)、[入口限流](#entry-queue-boundary)、套用模板、分词，向引擎提交或取消请求，返回流式结果 |
 | C++ 协调进程 | [生命周期管理](#request-lifecycle) | 统一修改请求状态，确认进度、结束原因和资源回收情况 |
-| C++ 协调进程 | [请求调度器](#request-scheduler) | 根据队列和资源预算选择本轮请求及每个请求的计算范围 |
+| C++ 协调进程 | [请求调度器](#request-scheduler) | 维护本副本的等待队列和运行集合，根据资源预算决定准入顺序、本轮请求及计算范围 |
 | C++ 协调进程 | [推理协调器](#inference-coordinator) | 管理工作进程组，下发执行计划，汇总结果，协调故障处理 |
 | GPU Worker | [公共显存管理器](#unified-gpu-memory-manager) | 每个 Worker 独立管理本卡显存，提供 C++ 申请、释放、统计和预算接口 |
 | GPU Worker | [公共缓存管理器](#model-cache-roles) | 管理本卡 KV 页、前缀索引和引用，持有并按策略淘汰只读快照 |
@@ -235,9 +235,9 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    Boot["启动副本并加载模型<br/>组内必要条件就绪后接单"] --> In["Python 服务接收输入并分词"]
-    In --> Init["创建请求并检查容量上限"]
-    Init --> Q["进入等待队列"]
+    Boot["启动副本并加载模型<br/>组内必要条件就绪后接单"] --> In["Python 服务<br/>校验、限流并准备输入"]
+    In -->|通过后转发| Init["目标副本的 C++ 协调进程<br/>创建请求并由调度器检查 KV 容量上限"]
+    Init -->|通过| Q["进入本副本的等待队列"]
     Q --> Admit["满足准入条件后进入运行集合"]
     Admit --> Plan["调度器选出本轮请求与计算范围"]
     Plan --> Send["协调器下发执行计划"]
@@ -1418,7 +1418,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。[启动时如何确定资源上限](#startup-memory-plan)仍单独讨论。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 当前普通 TP 的 HTTP 服务仍在 Python 中[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:364](../../tools/weaveinfer/qwen3_process_server.py#L364)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。
+**迁移对照。** 当前普通 TP 的 HTTP 服务通过 [`--tp-queue-size` 控制等待数，默认 8，见 util.py:533](../../tools/weaveinfer/util.py#L533)，[队列满时返回 HTTP 429，见 qwen3_process_server.py:196](../../tools/weaveinfer/qwen3_process_server.py#L196-L198)。Python 仍负责[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:373](../../tools/weaveinfer/qwen3_process_server.py#L373)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。迁移后按[未结束请求总数限流](#entry-request-limit)，推理排队交给各副本的 C++ 调度器。
 
 <a id="continuous-batching"></a>
 
@@ -1456,7 +1456,28 @@ flowchart TD
 
 #### 8.2.1 请求队列设计
 
-**全项目共用一套请求队列管理框架。每个推理副本独立维护一个等待队列和一个运行集合，调度器每轮从运行集合中选出本轮计算批次。** 见[图 27](#fig-request-queues)和 [TP-04L5](../../project/TODO.md#tp-04l5)。
+**每个推理副本只设一条推理等待队列，由该副本的 C++ 请求调度器维护。** 各模型共用调度框架。调度器独立维护本副本的运行集合，每轮从中选出计算批次。见[图 27](#fig-request-queues)和 [TP-04L5](../../project/TODO.md#tp-04l5)。
+
+<a id="entry-queue-boundary"></a>
+
+**入口限流与推理排队的分工**
+
+1. **Python 服务决定是否接收新请求。** 校验接口参数和权限，执行入口限流。未通过时直接向客户端反馈，不提交给调度器。通过后准备输入并转发，无需等先前请求生成完毕。连接记录和通信缓冲仅供收发、取消及结果关联使用，不参与推理排序。见 [TP-04L5a](../../project/TODO.md#tp-04l5a)。
+2. **C++ 调度器决定何时执行。** 新请求通过[副本容量检查](#kv-rejection-timing)后进入本副本的等待队列，由调度器分配[首次入队序号](#preemption-requeue)。若本轮并发名额已满或资源暂时不足，请求留在该队列。正式抢占后也直接回到该队列，无需再次通过 Python 入口。见 [TP-04L5b](../../project/TODO.md#tp-04l5b)。
+
+例如 A 正在生成且占用最后一个运行名额。B 通过入口检查后，Python 立即向同一副本提交 B。只要容量检查通过，B 就可以在 A 结束前进入 C++ 等待队列。此时 B 的[取消或超时](#stop-coordination)仍按原请求 UUID 处理。协调进程故障时，已接收但尚未提交的请求沿用[故障恢复规则](#coordinator-recovery)。
+
+<a id="entry-request-limit"></a>
+
+**入口按已接收且尚未结束的推理请求总数限流。** 上限可配置，默认不限。每个 Python 服务进程统一统计发往其所有副本的请求，每次提交按[内部 UUID](#request-id)计一次。各副本仍独立检查[运行名额](#max-batch)、[每轮 Token 预算](#round-token-option)和资源容量。
+
+- **接收新请求。** 校验通过后，入口将检查上限和占用名额作为一次原子操作，避免并发超额。达到上限时直接返回 HTTP 503，客户端可稍后重试。被拦截的请求不占名额，不提交给 C++。已有请求的取消等控制操作照常受理。见 [TP-04L5a1](../../project/TODO.md#tp-04l5a1)。
+- **跟踪至结束。** 从准备输入、等待、运行到收尾，同一请求一直占一个名额。抢占后重新入队不重复计数。[取消获受理](#cancel-interface-details)时仍保留名额，确认[请求结束](#resource-finish-gate)后只归还一次。若提交前已确定失败，直接归还名额。协调进程故障时按[恢复规则](#coordinator-recovery)处理。见 [TP-04L5a2](../../project/TODO.md#tp-04l5a2)。
+- **其他限制。** 客户端配额和每秒请求数（QPS）限流交给服务网关，超限返回 HTTP 429。入口按 Token 总量限流留作后续扩展。[单个请求超出 KV 容量上限](#kv-rejection-next)仍返回 HTTP 400。
+
+例如，单副本最多同时运行 4 个请求，入口上限设为 12。已有 4 个运行、8 个等待时，第 13 个请求收到 HTTP 503。若其中一个请求进入收尾，副本可以让排队请求补位，入口总数仍为 12。待收尾完成，总数降至 11，入口才可再接收一个请求。
+
+**副本内的调度对象**
 
 | 调度器维护的对象 | 包含哪些请求 | 成员如何变化 |
 | --- | --- | --- |
@@ -1472,11 +1493,13 @@ Prefill 和 Decode 通过[执行阶段](#execution-phase-transitions)区分，�
 
 **图 27　等待队列、运行集合与本轮计算批次**
 
-按[第 8.2.1 节](#request-queues)和[暂缓调度原则](#kv-running-delay)，假设同一副本的 A、B、C 都处于普通解码阶段，D、E 尚未准入。A、B 可利用尾页继续计算，C、D、E 都因缺少新页而暂缓。图中实线表示队列与集合之间允许的转换，虚线表示本轮选择。
+按[第 8.2.1 节](#request-queues)和[暂缓调度原则](#kv-running-delay)，假设同一副本的 A、B、C 都处于普通解码阶段，D、E 尚未准入。A、B 可利用尾页继续计算，C、D、E 都因缺少新页而暂缓。图中实线表示入口处理和调度对象之间的转换，虚线表示本轮选择。
 
 ```mermaid
 flowchart TD
-    New["新请求"] -->|入队| Wait["等待队列 WAITING<br/>D、E"]
+    New["Python 服务<br/>校验后检查未结束请求总数"] -->|达到配置上限| Busy["HTTP 503<br/>不提交给调度器"]
+    New -->|接收并计数后转发| Capacity["目标副本的 C++ 调度器<br/>检查 KV 容量上限"]
+    Capacity -->|通过后入队| Wait["本副本唯一的推理等待队列 WAITING<br/>D、E"]
     Wait -->|首次或再次准入| Run["运行集合 RUNNING<br/>A、B、C"]
     Run -->|正式抢占后重新排队| Wait
     Wait -.->|本轮未准入| Queued["D、E 仍在等待队列<br/>不占并发名额"]
@@ -1484,6 +1507,7 @@ flowchart TD
     Run -.->|本轮跳过| Skip["C 仍占 1 个并发名额<br/>保留 DECODE 阶段和已有 KV 页"]
     Queued -.-> NoCharge["本轮未选中，不扣计算 Token 预算"]
     Skip -.-> NoCharge
+    style Busy fill:#fde8e8,stroke:#b94a48,color:#752626
     style Wait fill:#fff1d6,stroke:#a96818,color:#603b09
     style Run fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Batch fill:#e5efff,stroke:#4172ae,color:#173a65
@@ -2265,12 +2289,20 @@ Worker 1 和 Worker 3 分别处理本卡的缺口。Worker 0 和 Worker 2 无需
 | --- | --- |
 | [正常调度](../../project/TODO.md#tp-04l21f) | 每轮构建计算批次时，根据最新资源和本轮预算复查暂缓请求。等待队列仍按既定顺序和[有限跳过范围](#head-of-line)检查，运行集合中的请求可直接参与本轮选择 |
 | [没有可执行任务](../../project/TODO.md#tp-04l21g) | 副本空闲时等待事件，避免 CPU 反复扫描。若运行集合非空且所有请求均因缺页无法推进，先[检查是否有任务能释放所需资源](#kv-progress) |
-| [资源归还、新请求到达或请求取消](../../project/TODO.md#tp-04l21h) | 触发重新评估，调度器空闲时将其唤醒。按[生命周期规则](#stop-coordination)处理取消，只有[已确认归还的页](#kv-page-capacity)才重新计入空闲容量 |
+| [新请求、取消、计算完成或资源归还](../../project/TODO.md#tp-04l21h) | 通知调度器重新评估。按[生命周期规则](#stop-coordination)处理取消，计算完成时更新执行进度，只有[已确认归还的页](#kv-page-capacity)才重新计入空闲容量 |
+| [请求时限到达](../../project/TODO.md#tp-04l21i1) | 即使没有通信事件也要处理超时，由[生命周期管理模块](#stop-coordination)裁决该请求的结束原因，其他请求继续调度 |
 | [等待保护计时到期](../../project/TODO.md#tp-04l21i) | 即使没有新请求或资源归还，也唤醒空闲调度器，按[第 8.2.5 节](#request-starvation)更新保护候选资格、选择保护对象并核对逻辑预留 |
 
 **重新调度决定何时复查，防饥饿机制决定谁获得等待保护。** 例如[图 30](#fig-request-starvation)中的 A 需要 8 页。计时到期时若只有 4 页，A 即使获选保护也仍在等待。资源归还后再次评估，满足全部准入条件时才能执行。
 
-[服务通信线程](#coordinator-threads)接收新请求和取消事件，GPU Worker 通信线程接收资源归还确认。两者通过消息通知调度与控制线程。具体唤醒方式待讨论。
+<a id="scheduler-wakeup"></a>
+
+**每个副本独立使用 C++ 条件变量（`std::condition_variable`），结合事件通知和定时唤醒。** 只有[线程 2（调度与控制）](#coordinator-threads)在此条件变量上等待。两个通信线程仍可收发消息，GPU Worker 继续执行在途任务，无需新增跨卡同步屏障。
+
+1. **先记录事件，再通知。** 线程 1 转交新请求和取消事件，线程 3 转交计算完成和资源归还确认。两者在同一把互斥锁保护下写入本副本的待处理事件，释放锁后通知线程 2。事件记录只用于线程间交接，推理排队仍由[本副本唯一的等待队列](#entry-queue-boundary)管理。
+2. **等待前再次检查。** 没有可执行任务且允许等待时，线程 2 持同一把锁检查待处理事件和到期事项。若已有事件或计时已到，取出后解锁处理。否则通过条件变量原子地释放锁并进入等待。这样即使通知早于等待，线程 2 仍能看到已记录的事件。组批和下发计划时不持有这把锁。
+3. **只等到最近的期限。** 从请求时限、[等待保护](#request-starvation)触发时间和[资源归还等待上限](#kv-progress)中选取最近的有效截止时间。没有期限时等待事件通知。新事件可提前唤醒线程，处理后重新计算截止时间。无关通知不能推迟原有期限。
+4. **唤醒后复查。** 线程 2 重新持锁检查等待条件。若没有待处理事件且未到期，继续等待。否则处理事件和到期事项，按最新进度、可用资源和预算决定本轮能否执行。等待超时不能代替资源归还确认。
 
 <a id="fig-kv-reschedule"></a>
 
@@ -2280,15 +2312,15 @@ Worker 1 和 Worker 3 分别处理本卡的缺口。Worker 0 和 Worker 2 无需
 
 ```mermaid
 flowchart TD
-    Round["进入正常调度轮次"] --> Check["按最新资源和预算复查<br/>沿用排队顺序与等待保护规则"]
+    Round["线程 2 处理待办事件和到期事项"] --> Check["按最新资源和预算复查<br/>沿用排队顺序与等待保护规则"]
     Check -->|有可执行任务| Plan["构建并提交本轮计算批次"]
     Plan -->|下一轮| Round
-    Check -->|副本空闲| Idle["调度器空闲等待<br/>停止反复扫描"]
-    Check -->|运行集合非空且全部缺页| Blocked["先检查能否恢复执行<br/>见图 45"]
-    Idle -->|资源归还、新请求到达或请求取消| Wake["处理事件，更新调度信息"]
-    Idle -->|等待保护计时到期| Protect["按防饥饿规则检查保护资格和预留"]
-    Wake --> Check
-    Protect --> Check
+    Check -->|副本空闲| Ready{"持锁检查<br/>有事件或已到期？"}
+    Check -->|运行中请求全部缺页| Blocked["按图 45 检查能否恢复执行"]
+    Blocked -->|可限时等待归还| Ready
+    Ready -->|是| Round
+    Ready -->|否| Idle["线程 2 在条件变量上等待<br/>有期限时只等到最近的截止时间"]
+    Idle -->|事件通知、计时到期或虚假唤醒| Ready
     style Check fill:#e5efff,stroke:#4172ae,color:#173a65
     style Idle fill:#fff1d6,stroke:#a96818,color:#603b09
     style Plan fill:#e1f3ef,stroke:#28776a,color:#133e38
@@ -2801,7 +2833,7 @@ flowchart TD
 | 2. [调度与控制线程](../../project/TODO.md#tp-04l27b) | 请求生命周期管理模块、调度器和协调器控制逻辑共用此线程。维护等待队列与运行集合，核算资源预算，组织批次，汇总反馈并处理异常 | 接收线程 1 和 3 的事件，向线程 3 提交执行计划和收尾指令，向线程 1 提交响应 |
 | 3. [GPU Worker 通信线程](../../project/TODO.md#tp-04l27c) | [独占本副本所有 Worker 控制连接](#worker-connection-ownership)，通过非阻塞 I/O 收发心跳、状态查询和计算指令，接收资源分配与归还确认，监测 Worker 异常 | 将各卡反馈交给线程 2。单卡应答较慢时，继续处理其他连接上已到达的消息 |
 
-**线程间通过消息传递交互。** 只有线程 2 中的[请求生命周期管理模块](#request-state-authority)可以修改公共请求状态。调度器和协调器控制逻辑即使与它共用线程，也须通过该模块处理状态变更。两个通信线程只传递事件和结果。各卡仍独立管理本卡资源，跨卡依赖遵循[最小必要同步原则](#minimal-sync)。
+**线程间通过消息传递交互。** 只有线程 2 中的[请求生命周期管理模块](#request-state-authority)可以修改公共请求状态。调度器和协调器控制逻辑即使与它共用线程，也须通过该模块处理状态变更。两个通信线程只传递事件和结果，按[条件变量唤醒机制](#scheduler-wakeup)通知线程 2。各卡仍独立管理本卡资源，跨卡依赖遵循[最小必要同步原则](#minimal-sync)。
 
 例如[图 57](#fig-thread-events)，GPU 正在为 A 解码时，线程 1 可以接收新请求 B 和取消 C 的指令。线程 2 对 B 做入队检查，并按[中止协调规则](#stop-coordination)处理 C。收到取消事件、设备停止访问和资源归还仍须分别确认。B 何时参与计算由[准入条件](#admission-proposal)决定。
 
@@ -6335,6 +6367,9 @@ flowchart TD
 | 2026-12-27 | 确认[请求优先级字段、授权与 HTTP 响应](#priority-validation)。Python 服务校验权限及参数，C++ 调度器使用校验通过的优先级 |
 | 2026-12-27 | 确认[KV 容量超限的错误反馈](#kv-rejection-next)。返回 HTTP 400、最低需求、容量上限及缩短输入的建议 |
 | 2026-12-27 | 确认[取消接口的兼容与反馈](#cancel-interface-details)。保留 DELETE 入口，唯一定位后异步受理，重复取消按同一提交幂等处理 |
+| 2026-12-27 | 确认[入口限流与推理排队的分工](#entry-queue-boundary)。Python 服务校验、限流并转发，每个副本只保留 C++ 调度器的推理等待队列 |
+| 2026-12-27 | 确认[空闲调度器的唤醒机制](#scheduler-wakeup)。各副本独立使用 C++ 条件变量，收到事件通知或到达最近期限时复查 |
+| 2026-12-27 | 确认[入口按未结束请求总数限流](#entry-request-limit)。默认不限，可配置上限，满额返回 HTTP 503。网关处理客户端配额和 QPS 限制 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6390,6 +6425,8 @@ flowchart TD
 - 请求优先级　[8.2.3 字段、授权与 HTTP 响应](#priority-validation) · [准入顺序示例](#fig-request-priority)
 - KV 容量超限　[8.7.4 请求拒绝后的错误反馈](#kv-rejection-next) · [检查时机](#fig-kv-rejection-timing)
 - 主动取消　[7.9.1 旧客户端兼容与 HTTP 响应](#cancel-interface-details) · [外部 ID 复用示例](#fig-cancel-target)
+- 入口与排队　[8.2.1 入口限流与推理排队的分工](#entry-queue-boundary) · [总数上限与 HTTP 503](#entry-request-limit) · [副本等待队列示例](#fig-request-queues)
+- 调度器空闲等待　[8.6.3 条件变量、事件通知与定时唤醒](#scheduler-wakeup) · [逐轮复查与空闲唤醒](#fig-kv-reschedule)
 
 </details>
 
@@ -6407,7 +6444,7 @@ flowchart TD
 
 | 范围 | 已确定的行为 | 仍需细化或验证 |
 | --- | --- | --- |
-| [入口与排队](#python-service) | [校验优先级与权限](#priority-validation)，抢占后[保留首次入队序号](#preemption-requeue) | 限流衔接、[空闲唤醒方式](#kv-reschedule) |
+| [入口与排队](#entry-queue-boundary) | Python 服务[校验优先级与权限](#priority-validation)，按[未结束请求总数](#entry-request-limit)限流并转发。各副本独立排队和准入，抢占后[保留首次入队序号](#preemption-requeue)，空闲时[通过条件变量等待事件或到期](#scheduler-wakeup) | 验证并发限流、名额归还、等待前后事件不遗漏及定时唤醒。入口 Token 总量限流留作扩展 |
 | [错误与取消](#cancel-interface-details) | 按单次提交异步取消，兼容旧入口，重复取消幂等处理。[确认 KV 容量超限时返回 HTTP 400](#kv-rejection-next) | 唯一标识的字段与交付方式，验证[外部 ID 复用后的取消响应](#fig-cancel-target) |
 | [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段，正式抢占后[默认重算缺失部分](#preemption-resume) | 最小合法分块、尾块处理、[整请求 Swap 的适用条件与开销](#preemption-swap) |
 | [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证 |

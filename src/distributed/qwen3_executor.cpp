@@ -110,7 +110,7 @@ public:
             (p.restore && (!p.restore->sources.empty() || p.restore->tokens != p.input->size() - 1)))
             return reject(Code::UNSUPPORTED, "Qwen3 requires the local prefix lookup plan");
 
-        BeginInfo info{p.key, ++serial, 0, {}};
+        BeginInfo info{p.key, ++serial, 0, {}, false, "qwen3.context"};
         try {
             info.restoredTokens = Layer().PrepareRequest(*p.input, p.capacityTokens, p.positionBegin, p.cancelled);
             info.usage.pages = Pages(info.restoredTokens);
@@ -194,7 +194,7 @@ public:
             isolated = true;
             return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker, e.what(), p.key});
         }
-        released = ReleaseInfo{p.key, {{"qwen3.context", current->begin.context}}, {}};
+        released = ReleaseInfo{p.key, {{current->begin.contextPool, current->begin.context}}, {}};
         current.reset();
         return Completion<ReleaseInfo>(*released);
     }

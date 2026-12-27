@@ -17,6 +17,27 @@ struct ActiveRequest {
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
 /**
+ * 确认本次分配已归还后，撤销 Worker 对其上下文、采样结果和进度的引用。
+ * @param active 本卡活动请求表。只有已收到完整归还凭证的当前代次可以移除。
+ * @param expected 原指令的请求 UUID 和代次。
+ * @param receipt 执行器核实后返回的本次归还或已保存的历史成功记录。
+ * @return 首次移除返回 true。已移除或已换代的重复确认返回 false。回执冲突时保留原表并抛异常。
+ */
+inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, const ReleaseInfo &receipt) {
+    if (!(receipt.key == expected) || !expected.generation || expected.uuid == RequestId{} ||
+        receipt.returned.empty())
+        throw std::runtime_error("invalid release receipt");
+    const auto found = active.find(expected.uuid);
+    if (found == active.end()) return false;
+
+    const auto &begin = found->second.begin;
+    if (begin.key.generation > expected.generation) return false;
+    if (!ContextReturned(begin, receipt)) throw std::runtime_error("release context mismatch");
+    active.erase(found);
+    return true;
+}
+
+/**
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
  * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
  * @param active 控制线程当前持有的请求与本卡上下文。

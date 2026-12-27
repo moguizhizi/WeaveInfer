@@ -153,6 +153,7 @@ struct BeginInfo {
     uint32_t restoredTokens{};  ///< 真实恢复位置，未命中为零。
     ResourceUsage usage;        ///< 初始占用。
     bool cancelled{};           ///< 回载已一致取消，仍须按该键收尾，禁止继续前向。
+    std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {

@@ -25,6 +25,7 @@ namespace {
 using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
+constexpr char kContextPool[] = "qwen35.context";
 
 /**
  * 将请求标识写入本卡诊断记录，与协调器的 32 位小写十六进制格式保持一致。
@@ -407,7 +408,7 @@ public:
                 next->traceSlots.emplace(&kv.second, 2 * i + 1);
             }
         }
-        BeginInfo info{next->params.key, next->handle, 0, {0, 1, 0}};
+        BeginInfo info{next->params.key, next->handle, 0, {0, 1, 0}, false, kContextPool};
         active.emplace(info.key.uuid, std::move(next));
         return Completion<BeginInfo>(info);
     }
@@ -767,7 +768,7 @@ public:
                                             "unconfirmed per-request KV release", p.key});
         }
 
-        ReleaseInfo info{p.key, {{"qwen35.context", handle}}, {}};
+        ReleaseInfo info{p.key, {{kContextPool, handle}}, {}};
         released.emplace(key, info);
         expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
         if (!releaseTraceDir.empty()) {

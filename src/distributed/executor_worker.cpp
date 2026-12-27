@@ -107,7 +107,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             params.accepted = cmd.step;
             auto begin = executor->BeginRequest(std::move(params));
             auto info = Completed(begin);
-            if (!(info.key == cmd.key) || !info.context || info.restoredTokens || info.cancelled)
+            if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
+                info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
             active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt});
@@ -117,10 +118,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             throw std::logic_error("unexpected batch dispatch");
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
-            auto result = Completed(end);
-            if (!(result.key == cmd.key)) throw std::runtime_error("release key mismatch");
-            const auto found = active.find(cmd.key.uuid);
-            if (found != active.end() && found->second.begin.key == cmd.key) active.erase(found);
+            sync_worker::ConfirmRelease(active, cmd.key, Completed(end));
             break;
         }
         case ExecutorOp::ClearCache:

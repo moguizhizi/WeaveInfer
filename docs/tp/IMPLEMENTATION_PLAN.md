@@ -540,3 +540,23 @@ test/distributed/launch_qwen35_process.sh --peer-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-entry-identity"></a>
+
+### 4.18 显式进程入口与进程身份
+
+[TP-04F](../../project/TODO.md#tp-04f) 只覆盖显式启用进程后端的 Qwen3.5 稠密文本 TP1 Eager。命令行和 HTTP 服务共用模型工厂。启动方、C++ 协调器和 GPU Worker 各有独立 PID。默认入口切换仍按[阶段 10](../../project/TODO.md#tp-04j)的验收条件执行。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [协调器](../../tools/src/tp_generate.cpp) | C++ 在模型加载成功后将模型类型和自身 PID 写入报告。Worker 身份来自实际进程组。单次结果、常驻就绪与关闭回执共用这些信息 |
+| [入口校验](../../tools/weaveinfer/qwen3_process_chat.py) | Python 对照本次启动的子进程 PID，检查后端、模型类型、执行模式、唯一 Worker、Rank 0 及逻辑设备编号。仅在常驻启动时核实 Worker 属于协调器进程组。单次调用返回时进程已退出，不再查询旧 PID |
+| [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 核对通过后才发布就绪状态。退出时核对原协调器与 Worker 身份。启动或关闭失败均沿用进程组回收逻辑。旧版 Qwen3.5 协调器缺少身份字段时会显式失败，须配套更新。其他模型的应答要求不变 |
+| [启动与证据](../../test/distributed/launch_qwen35_process.sh) | Bash 后台启动[入口检查](../../test/distributed/run_qwen35_entry.py)。Python 模拟模式通过[独立子进程](../../test/distributed/qwen35_entry_fixture.py)和固定分词器核对协议及错误路径。设备模式只使用已有原生产物、本地模型和实际分词器 |
+
+检查覆盖 `run`、`chat`、`serve`、`server` 和单次生成。两条文本命令检查一个生成 Token 和终端输出。服务命令创建模型及实际服务调度线程，读取监听前的健康状态，随后关闭并检查进程回收。此处不绑定网络端口，不代替 HTTP、SSE 或生成准确性验收。
+
+```bash
+test/distributed/launch_qwen35_process.sh --entry-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

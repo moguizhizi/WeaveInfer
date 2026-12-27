@@ -391,7 +391,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04E2a](#tp-04e2a) | 同批退出记录判定 | Python 合成前向、回收与独立对照记录 | 22/22 通过 | 验收成功 | 仅合成证据，核对三种退出原因、回收时序、错误归属、缓存异常和数值告警 |
 | [TP-04E2b](#tp-04e2b) | 提交前的错误归属 | 已写 10 组 C++ 主机用例 | 待编译及运行 | 未验收 | 仅单项且身份唯一时返回请求键，多项非法、身份歧义或诊断模式错误时整批拒绝 |
 | [TP-04E2c](#tp-04e2c) | 同批退出后的共享前缀引用 | 依赖 [TP-04H](#tp-04h) 与 [TP-04S24](#tp-04s24) | 待实现及验证 | 未验收 | A 退出后 B 仍持有共享完整页和只读快照，私有后缀不发生串写 |
-| [TP-04F](#tp-04f) | Qwen3.5 进程入口选择 | 已确认复用 [Python 服务进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#python-service)和 [C++ 推理协调进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cpp-coordinator)，采用[一卡一进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#one-worker-per-gpu)，已接稠密 TP1 显式入口 | 待验证 | 未验收 | 核对执行模型、协调进程及每张 GPU 对应的工作进程，未支持组合明确拒绝 |
+| [TP-04F](#tp-04f) | [Qwen3.5 稠密 TP1 显式进程入口](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | C++ 协调器已报告模型类型与 PID，Python 入口已接进程组和身份校验 | 待编译及设备验证 | 未验收 | 用实际加载的模型核对单次调用与 CLI 的执行后端、进程身份及退出回收。服务入口见 [TP-04Fb](#tp-04fb) |
+| [TP-04Fa](#tp-04fa) | 进程入口选择与错误握手判定 | Python 子进程模拟与非法应答检查 | 31/31 通过 | 验收成功 | 仅验证 Python 入口与回收，覆盖不支持的组合、错误 PID、代替协调器的 Worker 及进程组不符 |
+| [TP-04Fb](#tp-04fb) | HTTP 监听前的 TP1 身份核对 | 已接正式模型工厂、服务创建和健康状态检查 | 待编译及设备验证 | 未验收 | 使用原生产物检查服务启动、Worker 身份、加载次数和停止回收，不含网络请求 |
 | [TP-04G](#tp-04g) | Qwen3.5-4B 双卡进程文本生成 | 待实现 | 待验证 | 未验收 | 核对两类注意力分片，取得单卡基准后比对 TP2 输出 |
 | [TP-04G1](#tp-04g1) | [16.4 TP 各卡的缓存分片归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-multi-gpu) | 已确认各卡按计算分片独立管理缓存，待实现 | 待验证 | 未验收 | 按层对照各卡分片计划，核对 KV 头、卷积通道和递归矩阵对应的 V 头，覆盖全注意力 KV 头按需复制 |
 | [TP-04G2](#tp-04g2) | [16.4 TP 请求的公共计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-multi-gpu) | 已确认收齐所需结果后每段只计一次，待实现 | 待验证 | 未验收 | 核对所需结果未齐时不确认该段，乱序或重复反馈不重复累计 Token 数 |
@@ -1994,6 +1996,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04f"></a>
 
 **TP-04F｜入口选择**　2026-12-23 用户确认 Qwen3.5 的 HTTP 入口复用现有 Python 服务进程，保留独立的 C++ 推理协调进程，GPU 工作进程采用一卡一进程。核对正式入口的模型、后端及协调进程身份，检查每个 TP 副本内的设备、Rank 和工作进程 PID 一一对应，TP1 的工作进程也须独立于协调进程。未支持的组合显式报错，禁止在工作进程内启动原线程调度。
+
+2026-12-27 补充[显式进程入口检查](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity)。启动时对照实际子进程 PID，常驻会话另核对进程组。结束后检查关闭回执的身份及进程回收。多卡生成仍由 [TP-04G](#tp-04g) 覆盖。
+
+<a id="tp-04fa"></a>
+
+**TP-04Fa｜进程入口选择与错误握手判定**　2026-12-27 本地后台 31 例，退出码 0。证据目录 `test/distributed/results/20261227T110410Z_qwen35_entry_eaddf3f6`。五种入口用 Python 模拟协调器与 Worker，另有 11 组参数或应答拒绝和 15 组单字段及进程组异常。未运行真实推理或网络服务。
+
+<a id="tp-04fb"></a>
+
+**TP-04Fb｜HTTP 监听前的 TP1 身份核对**　分别从 `serve`、`server` 启动，核对[Python 服务进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#python-service)、[C++ 协调进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cpp-coordinator)与[单卡 Worker](../docs/tp/QWEN35_PROCESS_MIGRATION.md#one-worker-per-gpu)身份。比较服务健康信息与会话记录，确认只加载一次且结束后没有残留进程。
 
 <a id="tp-04g"></a>
 

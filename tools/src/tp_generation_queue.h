@@ -144,6 +144,10 @@ class WaitingSubmissions {
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
             {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache()}, {"error", reason}};
+        if (cancelled && events.done) {
+            result["finish_reason"] = "cancelled";
+            result["request"] = message["request"];
+        }
         if (exceeded) {
             // 仅在需求严格超限时构造，页数乘积小于实际输入长度，JSON 整数可精确表示。
             result["kv_rejection"] = Json::object{

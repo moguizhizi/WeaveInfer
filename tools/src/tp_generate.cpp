@@ -383,10 +383,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             if (!error.empty()) {
                 response["status"] = "FAIL";
                 response["cancelled"] = generated.finishReason == "cancelled";
-                if (generated.finishReason == "timeout") {
+                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout")
                     response["finish_reason"] = generated.finishReason;
+                if (generated.finishReason == "timeout")
                     response["deadline_ns"] = frame["deadline_ns"];
-                }
                 response["error"] = error;
                 response["cache_after_error"] = UnallocatedCache();
             } else {

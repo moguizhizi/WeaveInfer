@@ -92,6 +92,42 @@ def _check_cleanup(result, expected_uuid):
     raise GenerationCleanupError(result)
 
 
+def _valid_stopped_progress(result, request):
+    """/**
+     * 校验原生执行端已交付的有效前缀，禁止在终止回执中附带新的生成结果。
+     * @param result 已核对序号与 UUID 的取消或到期应答。
+     * @param request 原始生成参数，供核对步数上限和停止 Token。
+     * @return 仅允许已准入请求保留合法的逐步记录。
+     */"""
+    steps = result.get("steps")
+    return (result.get("status") == "FAIL" and type(result.get("admitted")) is bool
+            and "token_ids" not in result and "kv_rejection" not in result and "cache_after_generate" not in result
+            and isinstance(steps, list) and (result["admitted"] or not steps)
+            and len(steps) <= request.get("max_new_tokens", 32)
+            and all(isinstance(step, dict) and type(step.get("token_id")) is int
+                    and 0 <= step["token_id"] <= 4294967295 for step in steps)
+            and not any(step["token_id"] in request.get("eos_token_ids", []) for step in steps[:-1]))
+
+
+def _check_cancelled(result, request, sent):
+    """/**
+     * 连续批处理仅接受本次提交实际发出的取消。旧版入队前回执可以省略原始请求和结束原因。
+     * @param result 归还故障另行隔离，普通回执随后仍须检查资源已清空和流式记录一致。
+     * @param request 当前调用的生成参数。
+     * @param sent 当前序号和 UUID 的取消帧已成功写入，包含回调异常触发的取消。
+     */"""
+    flag = result.get("cancelled", False)
+    if (flag is False and result.get("finish_reason") != "cancelled"
+            and result.get("error") not in ("generation cancelled", "request cancelled")):
+        return
+    if (flag is not True or not sent or not _valid_stopped_progress(result, request)
+            or result.get("finish_reason", "cancelled") != "cancelled"
+            or result.get("error") not in ("generation cancelled", "request cancelled")
+            or ((result["admitted"] or "request" in result or "finish_reason" in result)
+                and result.get("request") != request)):
+        raise RuntimeError("invalid request cancellation receipt")
+
+
 def _check_timeout(result, request, deadline_ns):
     """/**
      * 核对已关联请求的到期回执。缺失、提前或矛盾的证据会触发会话隔离。
@@ -103,15 +139,9 @@ def _check_timeout(result, request, deadline_ns):
     error = result.get("error") == "request deadline exceeded"
     if not timed_out and not error and "deadline_ns" not in result:
         return
-    steps = result.get("steps")
     if (not timed_out or not error or deadline_ns is None or result.get("deadline_ns") != str(deadline_ns)
-            or time.monotonic_ns() < deadline_ns or result.get("status") != "FAIL"
-            or result.get("cancelled") is not False or type(result.get("admitted")) is not bool
-            or result.get("request") != request or "token_ids" in result or "kv_rejection" in result
-            or not isinstance(steps, list) or (not result["admitted"] and steps)
-            or len(steps) > request.get("max_new_tokens", 32)
-            or any(not isinstance(step, dict) or type(step.get("token_id")) is not int
-                   or not 0 <= step["token_id"] <= 4294967295 for step in steps)):
+            or time.monotonic_ns() < deadline_ns or result.get("cancelled") is not False
+            or result.get("request") != request or not _valid_stopped_progress(result, request)):
         raise RuntimeError("invalid request deadline receipt")
 
 
@@ -266,7 +296,14 @@ class Qwen3ProcessSession:
     def _observe_frame(self, result):
         """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
         if result.get("event") == "result" and result.get("reusable") is True:
-            decodes = len(result["token_ids"]) - 1 if result.get("status") == "PASS" else None
+            decodes = None
+            if result.get("status") == "PASS":
+                if self.ready.get("continuous_batching") and result.get("cancelled") is True:
+                    raise RuntimeError("invalid request cancellation receipt")
+                ids = result.get("token_ids")
+                if not isinstance(ids, list) or not ids:
+                    raise RuntimeError("invalid session generated output")
+                decodes = len(ids) - 1
             self._check_graph(result, decodes=decodes)
         elif result.get("event") == "load":
             self.load_state = validate_load(result, len(self.devices), idle=result.get("phase") == "complete",
@@ -284,6 +321,9 @@ class Qwen3ProcessSession:
 
     def _empty(self, cache):
         if cache != [EMPTY for _ in self.devices]:
+            raise RuntimeError("session returned nonempty or invalid KV state")
+        if self.ready.get("continuous_batching") and any(
+                type(entry[key]) is not type(value) for entry in cache for key, value in EMPTY.items()):
             raise RuntimeError("session returned nonempty or invalid KV state")
 
     def _check_graph(self, report, *, reset=False, decodes=None, cleared=False):
@@ -584,6 +624,8 @@ class Qwen3ProcessSession:
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
                 _check_timeout(result, request, _deadline_ns)
+                if self.ready.get("continuous_batching"):
+                    _check_cancelled(result, request, ticket.cancel_sent)
                 if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":

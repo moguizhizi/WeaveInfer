@@ -426,10 +426,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L3g](#tp-04l3g) | [独立应答的及时转交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-replies) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 本卡确认和异常事件校验后立即转交调度与控制线程，无需等待无关 Worker |
 | [TP-04L3h](#tp-04l3h) | [多卡结果的汇总条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-replies) | 已确认按依赖收齐，待实现 | 待验证 | 未验收 | 必要分片缺失或无效时禁止使用部分结果，无关任务仍可推进 |
 | [TP-04L3i](#tp-04l3i) | [应答乱序下的计算语义与顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-replies) | 已确认保持原有语义，已保留按 Rank 排列的结果 | 待验证 | 未验收 | 变更应答到达顺序，核对集合通信顺序、分片拼接顺序及输出 |
-| [TP-04L3j](#tp-04l3j) | [Worker 控制连接独占收发](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对只有通信线程直接收发心跳、查询和计算指令，其他线程通过消息提交任务 |
-| [TP-04L3k](#tp-04l3k) | [进程组通信锁的持有范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对计算及等待应答期间不持续持有进程组通信锁，其他就绪连接仍可处理 |
-| [TP-04L3l](#tp-04l3l) | [线程间消息交接的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对并发交接期间共享消息内容完整，未发生丢失或重复交付 |
-| [TP-04L3m](#tp-04l3m) | [进程生命周期与连接关闭的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对启停和故障清理期间无关闭后读写或重复回收 |
+| [TP-04L3j](#tp-04l3j) | [Worker 控制连接独占收发](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接[单线程收发](../docs/tp/IMPLEMENTATION_PLAN.md#worker-io-owner)，调用线程只提交任务 | 待编译及验证 | 未验收 | 核对只有通信线程直接收发心跳、查询和计算指令，其他线程通过消息提交任务 |
+| [TP-04L3k](#tp-04l3k) | [进程组通信锁的持有范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已移除跨计算和通信等待的大锁，跨指令并行仍待接入 | 待编译及验证 | 未验收 | 核对计算及等待应答期间不持续持有进程组通信锁，其他就绪连接仍可处理 |
+| [TP-04L3l](#tp-04l3l) | [线程间消息交接的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接有序队列、独立结果和异常通知 | 待编译及验证 | 未验收 | 核对并发交接期间共享消息内容完整，未发生丢失或重复交付 |
+| [TP-04L3m](#tp-04l3m) | [进程生命周期与连接关闭的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接停止拒收、在途收尾和故障回收 | 待编译及验证 | 未验收 | 核对启停和故障清理期间无关闭后读写或重复回收 |
+| [TP-04L3m1](#tp-04l3m1) | Worker 慢响应与故障夹具 | Python 双进程应答顺序、放行与故障注入 | 3/3 通过 | 验收成功 | 只核对控制协议夹具，未运行 C++ 进程组 |
+| [TP-04L3m2](#tp-04l3m2) | 正式进程组的通信交接与退出 | 已接 4 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对慢卡期间提交与快照、并发交接、在途停止、故障清理及重启 |
 | [TP-04L3n](#tp-04l3n) | [正常收尾取消额外全组同步查询](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | Qwen3 普通 TP 的 KV 和 Graph 报告已复用收尾回执 | 未编译 | 未验收 | 核对正常生成后的 KV 检查和 Graph 报告均无需再向全组同步查询请求状态 |
 | [TP-04L3o](#tp-04l3o) | [并发请求的 KV 引用隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-kv-cleanup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | A 收尾时只解除 A 的引用，B 的共享前缀和独占 KV 页继续有效 |
 | [TP-04L3p](#tp-04l3p) | [按需检查请求 KV 泄漏](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 区分 A 未解除的引用、B 正常占用和公共缓存保留的页 |
@@ -543,7 +545,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L27](#tp-04l27) | [每个 C++ 推理协调进程的核心工作线程数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-threads) | 已确认三个核心工作线程，待实现 | 待验证 | 未验收 | 核对不同模型、TP1、TP2、TP4 及不同并发量下均复用三线程分工 |
 | [TP-04L27a](#tp-04l27a) | [服务通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-thread-events) | 已确认进程端设计，待实现 | 待验证 | 未验收 | GPU 计算期间可接收新请求和取消事件，向 Python 回送对应请求的 Token、结束或错误信息 |
 | [TP-04L27b](#tp-04l27b) | [调度与控制线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 生命周期管理、调度器和协调器控制逻辑同线程运行，核对事件处理与[公共状态修改权限](#tp-04v) |
-| [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已确认非阻塞 I/O，待实现 | 待验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
+| [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已复用监控线程收发，逐卡事件及时转交待接入 | 待编译及验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
 | [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认提前准备、提交前复核计划，待实现 | 待验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
 | [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已确认分提交前和执行前检查，待实现 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
 | [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
@@ -2211,6 +2213,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l3m"></a>
 
 **TP-04L3m｜进程生命周期与连接关闭的同步保护**　覆盖进程组启动期间停止、应答在途时正常关闭和 Worker 异常退出。按连接核对最后一次读写、关闭及子进程回收记录，确认无关闭后读写和重复回收。
+
+<a id="tp-04l3m1"></a>
+
+**TP-04L3m1｜Worker 慢响应与故障夹具**　2026-12-27 后台运行[控制协议检查](../test/distributed/run_worker_io.py)的三项 Python 夹具。两进程使用独立连接，先收到 Rank 1 的完整帧，放行 Rank 0 后分别核对正常续发、关闭、故障回复及子进程退出码。记录仅覆盖模拟端。
+
+<a id="tp-04l3m2"></a>
+
+**TP-04L3m2｜正式进程组的通信交接与退出**　用[控制面检查器](../tools/src/tp_check.cpp)和[通信线程](../docs/tp/IMPLEMENTATION_PLAN.md#worker-io-owner)验证在途等待期间能提交下条指令和读取快照，停止和故障时未发任务收到一次错误。用正式控制 Worker 核对四个调用方合计 32 次心跳、重启、描述符和子进程回收。GPU 计算、PD 和真实多卡生成仍按各自范围验收。
 
 <a id="tp-04l3n"></a>
 

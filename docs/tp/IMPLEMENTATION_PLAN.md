@@ -112,7 +112,7 @@ flowchart TD
 | Qwen3 收尾和诊断 | C++ 进程组验证各卡应答，协调器用同一批收尾状态生成 KV 和 Graph 报告。取消及观察回调异常也要收尾 | 借用已加载组和 PD 操作后重新核对活动请求。无法确认的执行或收尾结果隔离，禁止复用或重发 |
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
-| Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。[单卡 Decode](#device-decode-token)读取设备结果，主机回执仍同步。提前下发和多卡采样另行验收。显存管理器先托管采样缓冲，权重和页池独立管理 |
+| Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。[单卡 Decode](#device-decode-token)读取设备结果，[单卡常驻续算](#ahead-decode)可提前排队，设备采样仍同步确认。多卡采样另行验收。显存管理器先托管采样缓冲，权重和页池独立管理 |
 | 批次结果归属 | C++ Worker 按[提交时的请求映射](#qwen35-batch-ownership)核对进度、采样行和上下文，整批成功后更新主机记录 | 同步路径覆盖混排、换序和成员增减，实际异步完成由 [TP-04B11](../../project/TODO.md#tp-04b11) 跟踪 |
 | 资源归还 | C++ 在本卡确认访问结束后核对归属，销毁指定上下文，再核对物理页池后发回执 | Qwen3.5 关闭前缀复用时检查独占的线性状态和 K、V 页，保留其他活动请求的引用。见[单卡请求回收](#qwen35-request-release) |
 | 其他入口与平台 | 旧 Qwen3、Qwen2 MoE 进程指令保留。量化、多模态、CPU 混合、非 CUDA、DP/EP 和 PD 仍依赖各自原有路径 | 覆盖模型工厂、服务、直接调用、打包与动态库依赖后，再按阶段 9、10 切换和删除 |
@@ -422,7 +422,7 @@ test/distributed/launch_qwen35_process.sh --progress-only --build "$BUILD" --mod
 | [稠密执行器](../../src/distributed/qwen35_executor.cpp) | 沿用 C++ 驱动的 CUDA C++ 前向与三类缓存检查。显式诊断时记录执行区间及 Decode 实际消费的 ID，不新增设备同步或状态查询。 |
 | [主机契约](../../test/distributed/executor_contract.cpp)及[事件核对](../../test/distributed/run_qwen35_counts.py) | C++ 注入提前提交、重复、取消、恢复和异常事件。Python 对照两次请求的输出、协调器事件与 Worker 索引首行，Bash 后台启动并记录退出码。 |
 
-设备检查显式启用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`，按提交、前向完成、接受采样三个时点记录协调器快照。正常服务默认关闭。现有生成入口仍同步收取应答。实际提前下发见 [TP-04L28](../../project/TODO.md#tp-04l28)，异步回传见 [TP-04O2a](../../project/TODO.md#tp-04o2a)，多卡分片延迟和乱序汇总见 [TP-04G2](../../project/TODO.md#tp-04g2)。
+设备检查显式启用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`，按提交、前向完成、接受采样三个时点记录协调器快照。正常服务默认关闭。单次生成同步收取应答，常驻路径可[提前下发单步 Decode](#ahead-decode)。调度重叠见 [TP-04L28](../../project/TODO.md#tp-04l28)，异步回传见 [TP-04O2a](../../project/TODO.md#tp-04o2a)，多卡分片延迟和乱序汇总见 [TP-04G2](../../project/TODO.md#tp-04g2)。
 
 下列三条命令分别检查合成记录、已有的 `weaveinfer_executor_check` 和已构建的稠密 TP1 进程入口。仅第一条不需要原生产物。
 
@@ -1084,7 +1084,7 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [主机检查器](../../tools/src/tp_check.cpp)，C++ | 在正式调度器等待时才发布模拟回执，核对试排先于回执、采用晚于回执，以及取消、EOS、抢占重算、错误回执和诊断拆帧的处理 |
 | [预算判定](../../test/distributed/run_generation_budget.py)和[常驻会话检查](../../test/distributed/run_generation_rounds.py)，Python | 复核候选与采用记录的归属及相邻轮次关系，保留原始日志。通过 [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--round-budget-only` 运行合成或主机用例，`--rounds-only` 设备模式记录场景中实际出现的候选 |
 
-**当前边界。** 同步路径、分帧诊断、回执已经就绪或预计有成员达到长度上限时，沿用确认后组批。该阶段最多准备一轮续算，仍在前一批回执确认后下发。设备端输入映射见[第 6.13 节](#device-decode-token)，提前提交到 Worker 排队见 [TP-04O2](../../project/TODO.md#tp-04o2)。主机记录不能证明 GPU 正在计算，需结合设备时间线验收 [TP-04L28](../../project/TODO.md#tp-04l28)，性能另测。
+**当前边界。** 同步路径、分帧诊断、回执已经就绪或预计有成员达到长度上限时，沿用确认后组批。仅准备候选时，前一批确认后再下发。可提前下发的范围见[第 6.14 节](#ahead-decode)。设备端输入映射见[第 6.13 节](#device-decode-token)，提前提交到 Worker 排队见 [TP-04O2](../../project/TODO.md#tp-04o2)。主机记录不能证明 GPU 正在计算，需结合设备时间线验收 [TP-04L28](../../project/TODO.md#tp-04l28)，性能另测。
 
 <a id="device-decode-token"></a>
 
@@ -1100,4 +1100,20 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [稠密执行器](../../src/distributed/qwen35_executor.cpp)与[模型前向](../../src/models/qwen3_5.cpp)，C++ 和 CUDA C++ | C++ 按项区分主机 Prefill 输入和 Decode 只读设备视图。CUDA 嵌入算子直接读取该位置。低显存 CPU 嵌入模式在加载时拒绝。设备地址只在本卡进程内有效。旧模型入口保持各自的输入约定 |
 | [检查器](../../test/distributed/qwen35_index_check.cpp)和[证据核对](../../test/distributed/run_decode_mapping.py)，C++、Python、Bash | [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--decode-mapping-only`。合成模式校验记录判定，主机模式调用正式映射函数，设备模式复用正式进程组混排与独立执行对照。诊断记录读写槽号和前向实际读取位置的 ID，逐步对照独立采样、回执和缓存证据 |
 
-当前单卡 Worker 在整批设备读取完成后才覆盖参批槽，采样同步确认后才接下一批。采样失败时不提交本批主机进度，进程隔离后不得继续读取可能部分更新的设备结果。异步回报和提前排队仍分别按 [TP-04O2a](../../project/TODO.md#tp-04o2a) 和 [TP-04O2](../../project/TODO.md#tp-04o2) 验收。
+当前单卡 Worker 在整批设备读取完成后才覆盖参批槽，采样同步确认后才使用新结果执行下一批，允许提前接收一轮计划。采样失败时不提交本批主机进度，进程隔离后不得继续读取可能部分更新的设备结果。异步回报和提前排队仍分别按 [TP-04O2a](../../project/TODO.md#tp-04o2a) 和 [TP-04O2](../../project/TODO.md#tp-04o2) 验收。
+
+<a id="ahead-decode"></a>
+
+### 6.14 稠密单卡提前下发一轮 Decode
+
+[第 12.3 节](QWEN35_PROCESS_MIGRATION.md#sampling-async)的首条接入路径为 Qwen3.5 稠密 TP1 常驻会话、Eager、贪心采样。A、B 的末块 Prefill 已经下发时，调度器可以同时安排两者的下一步 Decode。若 A 在首轮生成 EOS，Worker 按原位置跳过 A，B 从自己的设备槽读取真实 Token。两轮的回执各自核对，所有涉及该请求的任务排空后才发归还指令。
+
+| 模块 | 实现与职责 |
+| --- | --- |
+| [控制线程](../../src/distributed/generation_round.cpp)，C++ | 仅当运行集合全部入选且本轮都采样时尝试追加。复核代次、位置、停止条件和并发、状态槽、页、Token 预算。计划只推进已提交位置。同步调用、完整词表诊断、中间 Prefill、预计有成员达到长度上限、仍可准入等待请求等场景保留逐轮调度 |
+| [交接区](../../include/distributed/batch_window.h)和[通信线程](../../src/distributed/executor_window.h)，C++ | 同一连接使用两个独立指令序号，控制线程用 Linux eventfd 通知。首轮回执封口时，已接收的计划必须送出，未接收的候选留给下一次正常调度。首帧可以先交付，控制线程收齐两轮才重新选批 |
+| [公共协议](../../src/distributed/executor_protocol.h)，C++ | 初始化帧保留本代 EOS 和单调时钟时限。续算帧仅引用请求、代次、范围和步号，附发送前已知的撤销位。后续撤销使用相同会话、续算序号和原行号，迟到的撤销不得影响下一批 |
+| [工作进程](../../tools/src/tp_worker.cpp)和[批次执行](../../src/distributed/executor_worker.cpp)，C++ | 首轮前向完成、采样前只尝试接收一个完整帧，半帧留在连接中。实际续算前核对输入映射和本卡停止条件。跳过项回显身份，已开始的项按原批次完成。控制线程核实迟到结果后丢弃失效输出，异常仍隔离 |
+| [主机检查器](../../tools/src/tp_ahead_check.h)与[设备检查](../../test/distributed/run_generation_ahead.py)，C++、Python、Bash | [后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--ahead-only`。合成模式检查记录判定，主机模式用本地套接字和受控回执，设备模式调用正式常驻生成。进度诊断中的 `queued` 表示采样前收到续算帧，`completed` 记录该帧行数和跳过掩码 |
+
+**验收边界。** 目前每组两轮，未连续滚动追加。设备计算和采样仍沿用原 CUDA C++ 路径。Worker 向套接字写完首帧后处理续算，无需协调器收到并回送 Token。首帧写阻塞时的独立推进见 [TP-04O2a](../../project/TODO.md#tp-04o2a)。主机收发、调度、日志和设备对照分别见 [TP-04O2b](../../project/TODO.md#tp-04o2b)、[TP-04O2c](../../project/TODO.md#tp-04o2c)、[TP-04O2d](../../project/TODO.md#tp-04o2d)、[TP-04O2e](../../project/TODO.md#tp-04o2e)。

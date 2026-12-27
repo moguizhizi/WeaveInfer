@@ -569,7 +569,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | [稠密单卡已接在途续算试排和回执后复核](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-draft)，提前下发见 [TP-04O2](#tp-04o2) | 待编译及设备时间线验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
 | [TP-04L28e](#tp-04l28e) | 续算候选的主机调度检查 | 已接 8 个 C++ 延迟回执用例 | 待编译及运行 | 未验收 | 检查候选准备、复核、作废及实际生成记录 |
 | [TP-04L28f](#tp-04l28f) | 续算候选记录判定 | Python 合成证据 | 8/8 通过 | 验收成功 | 仅核对计划归属、顺序及非法记录的识别 |
-| [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 单卡已按身份和进度复核续算，设备端提前排队待接入 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
+| [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 稠密单卡已接提前排队和执行前检查，多卡待接入 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
 | [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接单卡独立试算和正式用量复核，多卡待接入 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
 | [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接单卡回执异常后清除候选，多副本待接入 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
 | [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 待实现后测量 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
@@ -588,11 +588,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O1a](#tp-04o1a) | 单卡采样槽主机映射 | 已接 12 项 C++ 主机用例 | 待编译及运行 | 未验收 | 核对换序、暂缓、重入及无效槽位、生成步和资源代次的拒绝 |
 | [TP-04O1b](#tp-04o1b) | 设备结果映射记录判定 | Python 合成输入、槽号和采样证据 | 14/14 通过 | 验收成功 | 只覆盖证据判定，含冲突、错代、错误输入、记录截断和缺失 |
 | [TP-04O1c](#tp-04o1c) | 稠密单卡设备结果续算 | 已接正式进程组和诊断入口 | 待编译及 GPU 验证 | 未验收 | 逐步核对真实槽位、嵌入输入、采样与独立生成结果，复验抢占重入 |
-| [TP-04O2](#tp-04o2) | [12.3 下一轮计算任务的提前提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已确认方案 B，最多提前一轮，待实现 | 待验证 | 未验收 | 核对 Worker 可在第 N 轮采样完成前收到第 N+1 轮计划，且第 N+1 轮开始前不提交第 N+2 轮 |
+| [TP-04O2](#tp-04o2) | [12.3 下一轮计算任务的提前提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[稠密单卡提前一轮 Decode](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-decode)，其他路径待接入 | 待验证 | 未验收 | 核对 Worker 可在第 N 轮采样完成前收到第 N+1 轮计划，且第 N+1 轮开始前不提交第 N+2 轮 |
+| [TP-04O2b](#tp-04o2b) | 提前计划收发与撤销协议 | 已接 7 个 C++ 主机用例 | 待编译及运行 | 未验收 | 验证同一连接两轮序号、半帧、封口、初始与后续撤销及停止边界 |
+| [TP-04O2c](#tp-04o2c) | 提前续算的调度与收尾 | 已接 9 个 C++ 主机用例 | 待编译及运行 | 未验收 | 逐请求核对输出、跳过、取消、错代、迟到结果与归还顺序 |
+| [TP-04O2d](#tp-04o2d) | 提前接收记录判定 | Python 合成日志 | 15/15 通过 | 验收成功 | 仅覆盖日志的顺序、深度、批次匹配及证据缺失判定 |
+| [TP-04O2e](#tp-04o2e) | 稠密单卡常驻会话提前续算 | 已接正式设备对照入口 | 待编译及 GPU 验证 | 未验收 | 核对采样前接收多请求计划、逐步采样回执和独立生成对照 |
 | [TP-04O2a](#tp-04o2a) | [采样结果异步回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已确认普通 TP 仅由组内 Rank 0 异步回报，待实现 | 待验证 | 未验收 | 两条 GPU 路径均按请求和生成步只回报一次，延迟回报时设备端仍可按已提交的计划续算 |
-| [TP-04O3](#tp-04o3) | [12.4 失效任务及结果处理，排队任务撤销](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 已确认沿用请求生命周期框架，待实现 | 待验证 | 未验收 | 核对结束或取消后，可安全撤销的续算被移除或跳过，同批有效请求的输入映射正确 |
+| [TP-04O3](#tp-04o3) | [12.4 失效任务及结果处理，排队任务撤销](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 稠密单卡已接初始撤销、增量通知和本卡停止判断，多卡待接入 | 待验证 | 未验收 | 核对结束或取消后，可安全撤销的续算被移除或跳过，同批有效请求的输入映射正确 |
 | [TP-04O3a](#tp-04o3a) | [12.4 在途任务安全收尾](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-sampling-invalidated) | 已确认按计算和通信依赖处理，待实现 | 待验证 | 未验收 | 在健康 TP 组的共享批次中取消 A，核对各卡保持必要的通信顺序，B 可继续执行，无需等待 A 的资源归还确认 |
-| [TP-04O3b](#tp-04o3b) | [12.4 失效生成结果过滤](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 已确认按请求和生成步核对，待实现 | 待验证 | 未验收 | 核对失效 Token 不输出、不推进生成、不供续算，已确定的结束原因保持不变，仍处理资源确认和故障报告 |
+| [TP-04O3b](#tp-04o3b) | [12.4 失效生成结果过滤](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 单卡已接迟到回执过滤，多卡待接入 | 待验证 | 未验收 | 核对失效 Token 不输出、不推进生成、不供续算，已确定的结束原因保持不变，仍处理资源确认和故障报告 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，已接单卡执行指令，存量链路待迁移 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -2888,6 +2892,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o2"></a>
 
 **TP-04O2｜下一轮计算任务的提前提交**　对齐 CPU 准备计划、Worker 收到第 N+1 轮计划、GPU 完成第 N 轮采样和开始第 N+1 轮计算的时间。核对具备提前提交条件时，Worker 可在采样完成前收到计划，排队不推进实际计算进度。第 N+1 轮开始执行后才允许提交第 N+2 轮。执行条件见 [TP-04L28a](#tp-04l28a)。
+
+<a id="tp-04o2b"></a>
+
+**TP-04O2b｜提前计划收发与撤销协议**　[C++ 检查器](../tools/src/tp_ahead_check.h)用本地流式套接字调用正式收发逻辑。模拟端先收续算再发首帧，确认首帧可独立交付。另查同序撤销、半帧、初始撤销位、截止时刻、零值 EOS 和错误序号。入口见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-decode)。
+
+<a id="tp-04o2c"></a>
+
+**TP-04O2c｜提前续算的调度与收尾**　控制首轮及续算回执的交付顺序，调用正式调度器和续算编码。覆盖完整、部分及全部失效，长度边界、排队与在途取消、异常位置、错误跳过和错代跳过。仅在两轮都已确认后允许归还。
+
+<a id="tp-04o2d"></a>
+
+**TP-04O2d｜提前接收记录判定**　2026-12-27 [Python 证据判定](../test/distributed/run_generation_ahead.py)本地后台 `20261227T163912Z_generation_ahead_d15ba2f9` 退出码 0，15 项合成用例全部通过。仅检查判定逻辑，不代表 C++ 或 GPU 已执行。
+
+<a id="tp-04o2e"></a>
+
+**TP-04O2e｜稠密单卡常驻会话提前续算**　无 EOS、无取消的三请求设备对照必须记录至少一个由 Worker 在首轮采样前取到的多请求续算帧。核对批次预算、原始输入、逐步采样和独立生成三级比对。性能和跨设备时间线分别见 [TP-04L28d](#tp-04l28d)、[TP-04O2](#tp-04o2)。
 
 <a id="tp-04o2a"></a>
 

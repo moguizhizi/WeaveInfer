@@ -620,6 +620,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O4c](#tp-04o4c) | 单卡 GPU 随机采样与 CPU 同输入对照 | 已接设备采样、参考计算和 Python 复算 | 待编译及 GPU 验证 | 未验收 | 逐行核对请求、步号、参数、随机数、设备 ID、CPU ID 和续算槽 |
 | [TP-04O4d](#tp-04o4d) | 单卡随机采样混排自由生成 | 已接 3 组常驻会话对照 | 待编译及 GPU 验证 | 未验收 | 按请求独立比较单独生成与三请求同批 Decode |
 | [TP-04O4e](#tp-04o4e) | 单卡采样显存实测 | 已接启动预算与快照核对 | 待编译及 GPU 验证 | 未验收 | 按词表长度、排序临时空间和结果槽复算预热、扩容及余额 |
+| [TP-04O4f](#tp-04o4f) | 采样重入记录判定 | Python 合成记录 | 新增 11/11 通过 | 验收成功 | 即使输出 ID 相同也能识别错代、取数重置、同卡请求错位及重算中间段额外采样 |
+| [TP-04O4g](#tp-04o4g) | [稠密单卡随机采样抢占重入](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-reentry) | 已接进程组及独立抽样对照 | 待编译及 GPU 验证 | 未验收 | 检查抢占重算与同卡暂缓后各三步真实输出、连续随机数、槽位及采样参数 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，已接单卡执行指令，存量链路待迁移 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -3043,6 +3045,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o4e"></a>
 
 **TP-04O4e｜单卡采样显存实测**　[显存检查](../test/distributed/run_qwen35_memory.py)从本卡日志读取实际键数组跨度与 CUB 临时区，核对托管字节、预热上限和 KV 扩容。单槽及多槽均需设备证据。见[实施计划第 6.23 节](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-random)。
+
+<a id="tp-04o4f"></a>
+
+**TP-04O4f｜采样重入记录判定**　2026-12-27 本地后台运行 [Python 专项](../test/distributed/run_device_sampling.py)，目录 `20261227T180138Z_device_sampling_4c43329f`。43 项中 11 项覆盖重入与暂缓，其中 1 组正常记录，10 组单独破坏随机数、代次、槽位或回执。只验证检测逻辑。
+
+<a id="tp-04o4g"></a>
+
+**TP-04O4g｜稠密单卡随机采样抢占重入**　按[第 6.24 节](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-reentry)使用双槽正式进程组。核对七次前向对应六次采样，第一代重复归还不影响第二代。参考随机流始终连续，设备重入后实际取值逐步与独立推导的 53 位整数比对。
 
 <a id="tp-04p"></a>
 

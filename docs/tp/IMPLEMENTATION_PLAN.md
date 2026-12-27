@@ -1264,3 +1264,16 @@ Qwen3.5 稠密 TP1、FP16、Eager 的显式进程入口支持零温度贪心和�
 - `--device-sampling-only --fixtures-only` 由 [Python 检查器](../../test/distributed/run_device_sampling.py)核对入口和合成记录。见 [TP-04O4a](../../project/TODO.md#tp-04o4a)。
 - `--peak-only --build <已有构建目录>` 由 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)覆盖额外预留、释放和越界。见 [TP-04O4b](../../project/TODO.md#tp-04o4b)。
 - `--device-sampling-only --build <已有构建目录> --model <本地模型目录> --architecture <编译架构>` 通过正式常驻入口先独立再混排，逐步核对随机数、原始分数和实际输出，并用项目三级规则比较两次自由生成。另按 [Python 预算检查](../../test/distributed/run_qwen35_memory.py)复算实际启动余额。见 [TP-04O4c](../../project/TODO.md#tp-04o4c)、[TP-04O4d](../../project/TODO.md#tp-04o4d) 和 [TP-04O4e](../../project/TODO.md#tp-04o4e)。
+
+<a id="sampling-device-reentry"></a>
+
+### 6.24 抢占重算后的采样步号
+
+A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准入时，Worker 以原种子跳过一次取数。A 的第一块只重算 128 个位置，末块计算剩余两个位置并为第二个输出取数。下一轮 Decode 从第二代设备槽读入第二个输出。B 从未换代，即使中途暂缓，下一次仍按原先的步号取数。
+
+| 模块与语言 | 对照方法 |
+| --- | --- |
+| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 向正式 Worker 提交两个请求。按原 UUID 保持两条连续的参考随机流，参考流不随抢占重建。使用 Worker 实际产生的首个 Token 构造重算历史，逐步用回传分数和连续随机流复核设备结果 |
+| [启动](../../test/distributed/run_qwen35_index.py)和[记录核对](../../test/distributed/run_device_sampling.py)，Python | 另行推导两次准入对应的代次、上下文、固定参数和抽样整数。第二代的首次采样来自重算后的 Prefill，不能引用第一代的 Decode 槽。两请求均须取得三次有效结果，中间重算段不得额外取数 |
+
+沿用第 6.23 节的 Bash 后台入口 `--device-sampling-only`。[合成记录](../../project/TODO.md#tp-04o4f)刻意让每步只可能选出 ID 0，检查结果相同但抽样序列已错位的情况。[设备检查](../../project/TODO.md#tp-04o4g)增加 `random_reentry`，依赖已有的 `weaveinfer_qwen35_index_check` 和正式 Worker。该检查由已知计划触发抢占，自动选择抢占对象和端到端生成质量分别验收。

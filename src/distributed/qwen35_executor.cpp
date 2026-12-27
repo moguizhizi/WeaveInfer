@@ -1,11 +1,13 @@
 #include "qwen35_executor.h"
 #include "model.h"
 #include "qwen3_5.h"
+#include "qwen35_conv_history.h"
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cuda_runtime_api.h>
@@ -68,6 +70,8 @@ class DenseExecutor final : public IModelExecutor {
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
     std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
+    qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
+    std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::unique_ptr<Request> current;     ///< 独占当前代次的缓存。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
@@ -91,9 +95,8 @@ class DenseExecutor final : public IModelExecutor {
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto &[key, value] = layers[i];
             if (model->IsLinearAttentionLayer(int(i))) {
-                for (const auto *state : {&key, &value})
-                    if (state->dims.empty() || state->dataDevice != DataDevice::CUDA || !state->cudaData)
-                        return false;
+                if (!convLayout.Valid(key) || value.dims.empty() ||
+                    value.dataDevice != DataDevice::CUDA || !value.cudaData) return false;
                 continue;
             }
 
@@ -145,6 +148,13 @@ public:
         try {
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
+            const auto &config = next.config;
+            const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
+            const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
+            const uint64_t projection = channels + vWidth + 2ULL * config.valueHeads;
+            if (projection > INT32_MAX || channels * config.kernel > INT32_MAX)
+                throw std::invalid_argument("Qwen3.5 convolution dimensions exceed int32");
+
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
@@ -182,6 +192,8 @@ public:
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
+            convLayout = {int(channels), int(config.kernel), int(projection)};
+            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
             plan = info;
             owner = std::move(loaded);
             model = q;
@@ -254,21 +266,33 @@ public:
         else ids = *input.localTokens;
         auto logits = std::make_shared<Data>();
         std::unique_ptr<qwen35::KVProbe> probe;
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
         Qwen3_5Model::ProcessTrace trace;
         try {
+            const auto tracePath = [&](const std::string &dir, const char *prefix) {
+                return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +
+                       std::to_string(item.key.generation) + "_" + std::to_string(item.start) + "_" +
+                       std::to_string(item.count) + (prefill ? "_prefill.bin" : "_decode.bin");
+            };
             if (!kvTraceDir.empty() && int(end) > kvLayout.pageLen - 2 && int(item.start) <= kvLayout.pageLen) {
-                const auto file = kvTraceDir + "/kv_" + std::to_string(req.handle) + "_" +
-                                  std::to_string(item.key.generation) + "_" + std::to_string(item.start) + "_" +
-                                  std::to_string(item.count) + (prefill ? "_prefill.bin" : "_decode.bin");
+                const auto file = tracePath(kvTraceDir, "kv");
                 probe = std::make_unique<qwen35::KVProbe>(file, kvLayout, int(item.start), int(end));
                 trace.beforeAppend = [&probe](int layer, const Data &key, const Data &value) {
                     probe->BeforeAppend(layer, false, key);
                     probe->BeforeAppend(layer, true, value);
                 };
             }
+            if (!convTraceDir.empty()) {
+                convFile.reset(std::fopen(tracePath(convTraceDir, "conv").c_str(), "wbx"));
+                if (!convFile) throw std::runtime_error("cannot create Qwen3.5 convolution trace");
+                trace.convHistory = [this, &convFile, count = int(item.count)](
+                        int layer, const Data &merged, const Data &history, bool fusedPrefill) {
+                    convLayout.Write(convFile.get(), layer, count, merged, history, fusedPrefill);
+                };
+            }
 
             model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample,
-                                        (traceLayers || probe) ? &trace : nullptr);
+                                        (traceLayers || probe || convFile) ? &trace : nullptr);
             if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
                 (sample && (logits->dataDevice != DataDevice::CUDA || !logits->cudaData ||
                  logits->dataType != DataType::FLOAT32 || logits->Count(0) != plan.vocabSize)))
@@ -288,6 +312,8 @@ public:
                 }
                 probe->Finish();
             }
+            if (convFile && std::fclose(convFile.release()) != 0)
+                throw std::runtime_error("cannot close Qwen3.5 convolution trace");
         } catch (const std::exception &e) {
             isolated = true;
             auto status = cudaDeviceSynchronize();
@@ -380,6 +406,8 @@ public:
         plan = {};
         kvLayout = {};
         kvTraceDir.clear();
+        convLayout = {};
+        convTraceDir.clear();
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.reset();

@@ -99,6 +99,8 @@ namespace weaveinfer {
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
             // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
             std::function<void(int, const Data &, const Data &)> beforeAppend;
+            // 线性层完成卷积后借用原始合并投影和活动窗口，末参标记是否实际走融合 Prefill。
+            std::function<void(int, const Data &, const Data &, bool)> convHistory;
         };
 
         /**
@@ -108,7 +110,7 @@ namespace weaveinfer {
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
-         * @param trace 可选的本轮层序与写页诊断，失败时不得使用其结果。
+         * @param trace 可选的本轮层序、写页和卷积窗口诊断，失败时不得使用其结果。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,

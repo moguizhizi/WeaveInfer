@@ -10009,6 +10009,15 @@ namespace weaveinfer {
                 bool batchedConvSequence =
                     batchedSpeculativeSequence || batchedPrefill ||
                     singleFusedConvPrefill;
+                // 稠密进程的短首块也要留下 [1, C, 4] 历史。融合 Prefill 自行建窗，
+                // 其他路径从全零窗口追加，首个单 Token 输入仍需按首次前向初始化递归状态。
+                const bool firstProcessWindow = bound && batch == 1 && pastKey.dims.empty();
+                if (firstProcessWindow && !batchedConvSequence && seqlen < 4) {
+                    pastKey.Resize({1, localQkvDim, 4});
+                    pastKey.Allocate(0.0f);
+                    pastKey.expansionDims = pastKey.dims;
+                }
+
                 bool tokenMajorBatchPrefill =
                     (batchedPrefill || singleFusedConvPrefill) &&
                     !batchedSpeculativeSequence;
@@ -10224,12 +10233,14 @@ namespace weaveinfer {
                     for (int bidx = 0; bidx < batch; bidx++) {
                         Qwen35PrepareLinearAttentionCache(*linearConvCaches[bidx], computeType);
                     }
-                } else if (speculativeCaptureFirstTokenLinearState &&
+                } else if ((speculativeCaptureFirstTokenLinearState || bound) &&
                            batch == 1 && pastKey.dims.size() == 3 &&
                            pastKey.dims[0] == 1 && pastKey.dims[1] == qkvConvInputForConv->dims[1] &&
                            pastKey.dims[2] == 4 && qkvConvInputForConv->dims[2] > 0) {
+                    // 普通分块复用已有的拼接与截尾逻辑。只有推测验证才生成中间快照。
                     bool fusedMultiTokenConvSilu = false;
                     bool canTryFusedMultiTokenConvSilu =
+                        captureLinearState &&
                         qkvConvInputForConv->dims[2] >= 1 &&
                         qkvConvInputForConv->dims[2] <= QWEN35_MTP_FAST_SEQ_MAX &&
                         pastKey.dataDevice == DataDevice::CUDA &&
@@ -10273,7 +10284,7 @@ namespace weaveinfer {
                         Qwen3CudaSplit(cudaRunner, convInputWithCache, -1,
                                        convInputWithCache.dims.back() - 4,
                                        convInputWithCache.dims.back(), pastKey);
-                        int captureTokens = std::min(seqlen, linearStateCaptureSlots);
+                        int captureTokens = captureLinearState ? std::min(seqlen, linearStateCaptureSlots) : 0;
                         for (int tokenIndex = 0; tokenIndex < captureTokens; tokenIndex++) {
                             Data *tokenConvCache = getLinearCaptureSlot(tokenIndex, true);
                             int cacheBegin = tokenIndex + 1;
@@ -10310,6 +10321,10 @@ namespace weaveinfer {
                                                4, 1, 3, conv);
                     Qwen3CudaSplit(cudaRunner, conv, -1, 0, seqlen, convOutput);
                     Qwen35CudaSilu(cudaRunner, convOutput, convOutput);
+                }
+
+                if (trace && trace->convHistory) {
+                    trace->convHistory(i, gdnMerged, pastKey, singleFusedConvPrefill);
                 }
 
                 Data *convOutputForRecurrent = &convOutput;
@@ -10490,7 +10505,8 @@ namespace weaveinfer {
                 }
 #endif
 
-                bool isSingleTokenLinearDecode = bsz == 1 && seqlen == 1 && pastKey.dims.size() > 0;
+                bool isSingleTokenLinearDecode = bsz == 1 && seqlen == 1 &&
+                                                 !firstProcessWindow && !pastKey.dims.empty();
                 bool canTryTwoTokenLinearDecode =
                     speculativeCaptureFirstTokenLinearState &&
                     bsz == 1 && seqlen == 2 && batch == 1 &&

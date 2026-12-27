@@ -778,12 +778,116 @@ void RunQueueCase(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 以固定的加载回执检查 TP1 公共会话的入队前容量判定，不加载模型。
+ * @param mode 覆盖整页边界、分块、输出上限、未知容量、页池重建以及完成请求后的上限。
+ * @param report 保存模拟传输实际收到的初始化次数及拒绝证据。
+ */
+void RunResidentCase(const std::string &mode, json11::Json::object &report) {
+    using Json = json11::Json;
+    const bool fragment = mode == "resident_fragment";
+    const bool unknown = mode == "resident_unknown";
+    const bool used = mode == "resident_after_use";
+    const bool restore = mode == "resident_restore";
+    const bool decode = mode == "resident_decode";
+    const bool over = mode == "resident_over";
+    Require(fragment || unknown || used || restore || decode || over || mode == "resident_below" ||
+            mode == "resident_equal", "unknown KV capacity case");
+
+    const int baseline = OpenFdCount();
+    const uint64_t pages = unknown ? 0 : fragment ? 48 : 16;
+    int begun = 0, ended = 0;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{8};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = pages;
+        else if (cmd.op == ExecutorOp::BeginRequest) ++begun;
+        else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            reply.token = 3;
+            reply.computed = cmd.start + cmd.count;
+        } else if (cmd.op == ExecutorOp::EndRequest) ++ended;
+        else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected capacity query");
+        return reply;
+    };
+
+    const std::string uuid = "00112233445546778899aabbccddeeff";
+    GenerationOptions options;
+    options.maxNewTokens = decode ? 8192 : 1;
+    if (restore) {
+        auto other = backend;
+        other.submit = [](const ExecutorCommand &command, const GenerationInput &) {
+            ExecutorReply reply{8};
+            if (command.op == ExecutorOp::LoadModel) reply.kvPages = 32;
+            return reply;
+        };
+        ProcessGeneration first(std::move(other), "first", "fixture");
+        Require(first.ResidentLimit().pages == 32, "missing previous capacity");
+        first.Unload();
+        Require(!first.ResidentLimit().pages, "unload retained capacity");
+    }
+
+    ProcessGeneration executor(std::move(backend), "current", "fixture", fragment ? 128 : 2048);
+    Require(executor.ResidentLimit().pages == pages, "wrong capacity");
+    if (used) {
+        const auto result = executor.Generate({1}, options, "10112233445546778899aabbccddeeff", false, {}, {});
+        Require(result.tokenIds == std::vector<uint32_t>{3} && ended == 1, "invalid warm request");
+    }
+    bool rejected = false;
+    if (fragment) {
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
+        session::WaitingSubmissions pending(io, executor, metadata);
+        const Json prompt = Json::array(8192, Json(1));
+        stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 1}, {"uuid", uuid},
+            {"request", Json::object{{"token_ids", prompt}, {"max_new_tokens", 1}}}}));
+        stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 2}}));
+        Json message;
+        Require(pending.Read(message) && message["id"].int_value() == 2, "oversized request enqueued");
+        stream.Expect(Json::object{{"event", "result"}, {"id", 1}, {"uuid", uuid},
+            {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}, {"status", "FAIL"},
+            {"admitted", false}, {"cancelled", false}, {"reusable", true}, {"steps", Json::array{}},
+            {"cache_after_error", session::UnallocatedCache()}, {"error", "kv_cache_capacity_exceeded"},
+            {"kv_rejection", Json::object{{"input_tokens", 8192}, {"required_pages", 64},
+                {"max_available_pages", 48}, {"max_supported_input_tokens", 6144}}}});
+        io.Finish();
+        rejected = true;
+    } else {
+        const size_t length = mode == "resident_below" ? 2047 : (over || used || unknown || restore) ? 2049 : 2048;
+        try {
+            const auto order = executor.Enqueue(7, uuid, std::vector<uint32_t>(length, 1), options);
+            Require(order == 1 && executor.NextWaiting() == 7 && executor.CancelWaiting(7), "invalid queue order");
+        } catch (const KVCapacityExceeded &error) {
+            Require(error.requiredPages == 17 && error.limit.pages == 16 && error.inputTokens == 2049,
+                    "bad refusal evidence");
+            rejected = true;
+        }
+    }
+    Require(rejected == (fragment || used || over || restore) && !executor.NextWaiting(), "wrong capacity verdict");
+    Require(executor.Enqueue(8, "20112233445546778899aabbccddeeff", {1}, options) == (rejected ? 1u : 2u) && executor.CancelWaiting(8),
+            "refusal consumed queue order");
+    executor.Unload();
+    Require(begun == int(used) && ended == begun && OpenFdCount() == baseline, "unexpected worker traffic or leak");
+    report["rejected"] = rejected;
+    report["begun"] = begun;
+    report["resident_verified"] = true;
+    report["reaped"] = true;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("resident_", 0) == 0) {
+        Require(options.controlOnly, "capacity checks require control-only");
+        RunResidentCase(caseName, report);
+        return;
+    }
     if (caseName.rfind("queue_", 0) == 0) {
         Require(options.controlOnly, "queue checks require control-only");
         RunQueueCase(caseName, report);

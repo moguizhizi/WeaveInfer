@@ -75,8 +75,13 @@ def serve(args, report):
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
         if Path(args["--model"]).name.startswith("mux_"):
             return concurrent(channel, Path(args["--model"]), report, cache)
+        case = Path(args["--model"]).name
+        capability = {}
+        if case.startswith("kv_http_") and case != "kv_http_legacy":
+            pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
+            capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
         send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                           token_events=True, cancellation="request_id_datagram"))
+                           token_events=True, cancellation="request_id_datagram", **capability))
         with channel.makefile("rb") as reader:
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
@@ -86,6 +91,31 @@ def serve(args, report):
                     send(channel, dict(report, event="shutdown", id=data["id"], cache_after_unload=cache,
                                        shutdown_complete=True))
                     return
+                if case.startswith("kv_http_") and data["id"] == 1 and case not in ("kv_http_equal", "kv_http_legacy"):
+                    result = dict(report, event="result", id=data["id"], uuid=data["uuid"], status="FAIL",
+                                  reusable=True, steps=[], cancelled=False, admitted=False, cache_after_error=cache,
+                                  error="kv_cache_capacity_exceeded")
+                    evidence = dict(input_tokens=2049, required_pages=17, max_available_pages=16,
+                                    max_supported_input_tokens=2048)
+                    if case == "kv_http_context":
+                        result["error"] = "invalid request length"
+                    elif case != "kv_http_missing":
+                        if case == "kv_http_large":
+                            evidence.update(input_tokens=8192, required_pages=64, max_available_pages=48,
+                                            max_supported_input_tokens=6144)
+                        if case == "kv_http_wrong_pages":
+                            evidence["max_available_pages"] = 15
+                        if case == "kv_http_wrong_demand":
+                            evidence["required_pages"] = 16
+                        if case == "kv_http_wrong_length":
+                            evidence["input_tokens"] = 2050
+                        if case == "kv_http_non_integer":
+                            evidence["required_pages"] = 17.0
+                        if case == "kv_http_spurious":
+                            evidence.update(input_tokens=2048, required_pages=16)
+                        result["kv_rejection"] = evidence
+                    send(channel, result)
+                    continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
                 case = Path(args["--model"]).name

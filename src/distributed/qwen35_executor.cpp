@@ -1,11 +1,13 @@
 #include "qwen35_executor.h"
 #include "model.h"
 #include "qwen3_5.h"
+#include "qwen35_cache_state.h"
 #include "qwen35_conv_history.h"
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -120,7 +122,7 @@ class DenseExecutor final : public IModelExecutor {
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
         ResponseContext cache;     ///< 每层分别持有 KV 或卷积历史及递归状态。
-        uint32_t computed{};       ///< 已完成的输入位置数。
+        qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
         uint64_t nextStep{1};      ///< 下一次需要输出分数的生成步。
     };
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
@@ -134,6 +136,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
+    std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::map<RequestId, std::unique_ptr<Request>> active;  ///< 按 UUID 查找，代次和槽位须另行核对。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
@@ -141,7 +144,7 @@ class DenseExecutor final : public IModelExecutor {
     using Clock = std::chrono::steady_clock;
     std::map<ReceiptKey, ReleaseInfo> released;  ///< 最近已确认的各代次回执，不持有设备资源。
     std::deque<std::pair<Clock::time_point, ReceiptKey>> expiry;  ///< 回执按到期时刻排列，卸载后清空。
-    bool isolated{};                      ///< 计算失效后不再接受新任务。
+    bool isolated{};                      ///< 故障后锁定本实例，拒绝续算及按旧页表核销资源，等待进程组回收。
 
     /** 每次生命周期操作顺带清理有限条过期回执，避免一次清扫阻塞当前批次。 */
     void RetireReceipts() {
@@ -171,7 +174,7 @@ class DenseExecutor final : public IModelExecutor {
                     return false;
                 for (const auto &entry : active) {
                     const auto &peer = *entry.second;
-                    if (&peer == &request || !peer.computed) continue;
+                    if (&peer == &request || !peer.position.Confirmed()) continue;
                     const auto &[conv, state] = peer.cache.pastKeyValues[i];
                     if (key.cudaData == conv.cudaData || key.cudaData == state.cudaData ||
                         value.cudaData == conv.cudaData || value.cudaData == state.cudaData) return false;
@@ -307,6 +310,17 @@ public:
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
             convLayout = {int(channels), int(config.kernel), int(projection)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
+            // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
+            if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
+                const std::string_view text(fault);
+                uint32_t start = 0;
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), start);
+                if (indexTraceDir.empty() || !convTraceDir.empty() || parsed.ec != std::errc{} ||
+                    parsed.ptr != text.data() + text.size() || start >= 2048 ||
+                    info.layerPlanId.find("FL") == std::string::npos)
+                    throw std::invalid_argument("invalid Qwen3.5 cache fault probe");
+                faultStart = start;
+            }
             plan = info;
             owner = std::move(loaded);
             model = q;
@@ -403,7 +417,7 @@ private:
      * 仅在验收模式下导出已同步且已校验的本卡状态，不读取尾页中无效的 Token。
      * K、V 按 [位置,头,通道] 输出，卷积为 [通道,窗口]，递归矩阵保留实际 KV 或 VK 顺序。
      * @param path 当前上下文和区间独占的文件，设备读取或落盘失败时中止本次计算。
-     * @param req 仍持有所有页面和线性状态的请求，computed 是本段起点。
+     * @param req 仍持有所有页面和线性状态的请求，上次确认位置为本段起点。
      * @param ids 本段实际前向输入，不包含本轮新采样的 Token。
      */
     void TraceProgress(const std::string &path, const Request &req, const std::vector<uint32_t> &ids) const {
@@ -422,10 +436,10 @@ private:
             write(buffer.data(), bytes);
         };
 
-        const uint64_t end = req.computed + ids.size();
+        const uint64_t end = req.position.Confirmed() + ids.size();
         const auto &key = req.params.key;
         write(key.uuid.data(), key.uuid.size());
-        const uint64_t range[] = {req.handle, key.generation, req.computed, end};
+        const uint64_t range[] = {req.handle, key.generation, req.position.Confirmed(), end};
         write(range, sizeof(range));
         write(ids.data(), ids.size() * sizeof(uint32_t));
 
@@ -459,6 +473,28 @@ private:
     }
 
     /**
+     * 隔离可能已部分覆盖的缓存。各层分页分配可能不同步，保留历史进度供诊断，
+     * 禁止续算、按旧页数确认归还或导出前缀，交由现有进程组故障路径回收。
+     * @param req 出错的请求上下文，仍持有本代次全部描述符。
+     * @param item 失效的输入段，不计入已确认长度。
+     * @param code 原始故障分类，设备访问无法确认时升级为资源未知。
+     * @param reason 原始诊断。
+     * @return 交给批次完成句柄的 Worker 级错误，不交付分数。
+     */
+    ExecutorError Isolate(const Request &req, const BatchItem &item, Code code, const char *reason) {
+        isolated = true;
+        const auto status = cudaDeviceSynchronize();
+        if (status != cudaSuccess) code = Code::RESOURCE_UNKNOWN;
+        std::ostringstream message;
+        message << reason << " context=" << req.handle << " generation=" << item.key.generation
+                << " start=" << item.start << " count=" << item.count
+                << " confirmed=" << req.position.Confirmed()
+                << " usable=" << req.position.UsableAt(item.start) << " isolated=" << isolated;
+        if (status != cudaSuccess) message << " device=" << cudaGetErrorString(status);
+        return ExecutorError{code, Scope::Worker, message.str(), item.key, int(status)};
+    }
+
+    /**
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
@@ -484,9 +520,8 @@ private:
         std::unique_ptr<qwen35::KVProbe> probe;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
         std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
-        Qwen35CacheProgress updates(plan.layerPlanId, item.count);
+        Code failureCode = Code::COMPUTE_FAILED;
         Qwen3_5Model::ProcessTrace trace;
-        trace.progress = &updates;
         trace.recordLayers = traceLayers;
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
@@ -519,53 +554,63 @@ private:
                 };
             }
 
-            model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace);
-            if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
-                           logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
-                throw std::runtime_error("invalid CUDA logits");
-            if (sample && rows > 1) {
-                if (!row) {
-                    scores.dataDevice = DataDevice::CUDA;
-                    scores.dataDeviceIds = logits.dataDeviceIds;
-                    scores.Resize({int(rows), int(plan.vocabSize)});
-                    scores.Allocate();
-                }
-                if (!scores.cudaData ||
-                    cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabSize,
-                                    logits.cudaData, sizeof(float) * plan.vocabSize, cudaMemcpyDeviceToDevice,
-                                    cudaStreamPerThread) != cudaSuccess)
-                    throw std::runtime_error("cannot assemble batch logits");
+            if (faultStart && item.start == *faultStart) {
+                trace.convHistory = [this](int layer, const Data &, const Data &history, bool) {
+                    if (layer > 0 && plan.layerPlanId.at(layer - 1) == 'F') {
+                        if (!convLayout.Valid(history)) throw std::runtime_error("invalid cache fault target");
+                        throw std::runtime_error("injected failure after convolution layer=" + std::to_string(layer));
+                    }
+                };
             }
-            if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
-                throw std::runtime_error("CUDA forward failure");
 
-            // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
-            if (!updates.Complete() || !CacheReady(req, end)) {
-                isolated = true;
-                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
-                                     "inconsistent hybrid cache layout or progress", item.key};
-            }
-            if (!indexTraceDir.empty()) TraceIndex(req, item, token);
-            if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
-            if (probe) {
-                for (int i = 0; i < model->block_cnt; ++i) {
-                    if (model->IsLinearAttentionLayer(i)) continue;
-                    const auto &[key, value] = req.cache.pastKeyValues[i];
-                    probe->AfterAppend(i, false, key);
-                    probe->AfterAppend(i, true, value);
+            req.position.Update(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
+                trace.progress = &updates;
+                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace);
+                trace.progress = nullptr;
+                if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
+                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
+                    throw std::runtime_error("invalid CUDA logits");
+                if (sample && rows > 1) {
+                    if (!row) {
+                        scores.dataDevice = DataDevice::CUDA;
+                        scores.dataDeviceIds = logits.dataDeviceIds;
+                        scores.Resize({int(rows), int(plan.vocabSize)});
+                        scores.Allocate();
+                    }
+                    if (!scores.cudaData ||
+                        cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabSize,
+                                        logits.cudaData, sizeof(float) * plan.vocabSize, cudaMemcpyDeviceToDevice,
+                                        cudaStreamPerThread) != cudaSuccess)
+                        throw std::runtime_error("cannot assemble batch logits");
                 }
-                probe->Finish();
-            }
-            if (recurrentFile && std::fclose(recurrentFile.release()) != 0)
-                throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
-            if (convFile && std::fclose(convFile.release()) != 0)
-                throw std::runtime_error("cannot close Qwen3.5 convolution trace");
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+                    throw std::runtime_error("CUDA forward failure");
+
+                // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
+                if (!updates.Complete() || !CacheReady(req, end)) {
+                    failureCode = Code::RESOURCE_UNKNOWN;
+                    throw std::runtime_error("inconsistent hybrid cache layout or progress");
+                }
+                if (probe) {
+                    for (int i = 0; i < model->block_cnt; ++i) {
+                        if (model->IsLinearAttentionLayer(i)) continue;
+                        const auto &[key, value] = req.cache.pastKeyValues[i];
+                        probe->AfterAppend(i, false, key);
+                        probe->AfterAppend(i, true, value);
+                    }
+                    probe->Finish();
+                }
+                if (recurrentFile && std::fclose(recurrentFile.release()) != 0)
+                    throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
+                if (convFile && std::fclose(convFile.release()) != 0)
+                    throw std::runtime_error("cannot close Qwen3.5 convolution trace");
+                if (!indexTraceDir.empty()) TraceIndex(req, item, token);
+                if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
+            });
         } catch (const std::exception &e) {
-            isolated = true;
-            auto status = cudaDeviceSynchronize();
-            ExecutorError failure{status == cudaSuccess ? Code::COMPUTE_FAILED : Code::RESOURCE_UNKNOWN,
-                                  Scope::Worker, e.what(), item.key, int(status)};
-            return failure;
+            return Isolate(req, item, failureCode, e.what());
+        } catch (...) {
+            return Isolate(req, item, Code::RESOURCE_UNKNOWN, "unknown Qwen3.5 forward failure");
         }
 
         if (traceLayers) {
@@ -573,7 +618,6 @@ private:
                          static_cast<unsigned long long>(req.handle), static_cast<unsigned long long>(item.key.generation),
                          prefill ? "prefill" : "decode", item.start, item.count, trace.visited.c_str());
         }
-        req.computed = end;
         ItemProgress progress{item.start, item.count, {req.pages.size() - before, 0, 0}, {}, std::nullopt};
         if (sample) {
             progress.logitsRow = row;
@@ -604,9 +648,9 @@ public:
             if (auto *error = std::get_if<ExecutorError>(&found)) return *error;
             auto &req = *std::get<Request *>(found);
             const auto length = req.params.input->size();
-            const bool prefill = req.computed < length;
+            const bool prefill = req.position.Confirmed() < length;
             const uint64_t end = uint64_t(item.start) + item.count;
-            if (item.offset != offset || !item.count || item.start != req.computed || item.context != req.handle ||
+            if (item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || end > req.params.capacityTokens ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
@@ -660,6 +704,10 @@ public:
         RetireReceipts();
         const ReceiptKey key{p.key.uuid, p.key.generation};
         if (auto found = released.find(key); found != released.end()) return Completion<ReleaseInfo>(found->second);
+        // 已有回执仍可幂等返回。隔离后不能用最后一次确认的页表证明本轮写入已归还。
+        if (isolated)
+            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                            "isolated Qwen3.5 cache", p.key});
         auto result = Lookup(p.key);
         if (auto *error = std::get_if<ExecutorError>(&result)) return Completion<ReleaseInfo>(*error);
         auto *current = std::get<Request *>(result);
@@ -684,7 +732,8 @@ public:
 
     /** 查询本卡已确认的位置和占用，不触发计算。 */
     Result<StateSnapshot> QueryState(const StateQuery &p) const override {
-        StateSnapshot snapshot{model && !isolated, std::nullopt, std::nullopt};
+        if (isolated) return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache"};
+        StateSnapshot snapshot{model != nullptr, std::nullopt, std::nullopt};
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
             const auto found = active.find(*p.uuid);
@@ -694,7 +743,7 @@ public:
             snapshot.usage = ResourceUsage{current->pages.size(), 1, 0};
             if (p.generation && current->params.key.generation != *p.generation)
                 return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale generation"};
-            snapshot.request = RequestProgress{current->params.key, current->computed};
+            snapshot.request = RequestProgress{current->params.key, current->position.Confirmed()};
         } else if (p.uuid || p.generation) {
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "unexpected request key"};
         }
@@ -704,6 +753,7 @@ public:
 
     /** 跨请求缓存关闭，只接受显式整库清理，不释放在用页。 */
     Result<ClearInfo> ClearCache(const ClearParams &p) override {
+        if (isolated) return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache"};
         if (!std::holds_alternative<AllPrefixes>(p.scope))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "prefix selection disabled"};
         return ClearInfo{0, 0, Usage().pages};
@@ -726,6 +776,7 @@ public:
         convTraceDir.clear();
         recurrentLayout = {};
         recurrentTraceDir.clear();
+        faultStart.reset();
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.clear();

@@ -41,6 +41,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --rounds-only ]]; then
+    shift
+    name=generation_rounds
+    runner=run_generation_rounds.py
 elif [[ ${1:-} == --kv-admission-only ]]; then
     shift
     name=kv_admission

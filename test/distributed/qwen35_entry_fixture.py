@@ -19,9 +19,14 @@ def send(channel, message):
 def concurrent(channel, model, report, cache):
     """/** 收齐两个生成命令才回包，故意打乱应答顺序。未正确关联的取消直接使夹具失败。 */"""
     case = model.name
-    send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                       token_events=True, cancellation="request_id_datagram",
-                       session_multiplex=True if case == "mux_bad_capability" else 1))
+    ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
+                 token_events=True, cancellation="request_id_datagram",
+                 session_multiplex=True if case == "mux_bad_capability" else 1)
+    if case.startswith("mux_round_") and case != "mux_round_no_kv":
+        ready["kv_capacity"] = dict(page_tokens=128, max_available_pages=16)
+    if case == "mux_round_no_mux":
+        ready["session_multiplex"] = 0
+    send(channel, ready)
     with channel.makefile("rb") as reader:
         def receive():
             size = struct.unpack("!I", reader.read(4))[0]
@@ -66,6 +71,8 @@ def concurrent(channel, model, report, cache):
         send(channel, success(a))
         if receive() != dict(op="shutdown", id=3):
             raise ValueError("shutdown sequence or unexpected cancel")
+        if case == "mux_round_changed":
+            report.pop("continuous_batching")
         send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
@@ -164,6 +171,12 @@ def main():
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
+        if model.name.startswith("mux_round_"):
+            report["continuous_batching"] = 1
+            report["chunked_prefill_size"] = 2048
+            report["startup_attempts"] = [
+                dict(max_batch=min(16, batch), max_batched_tokens=tokens, prefill_limit=min(2048, tokens),
+                     worker_pid=child.pid, status="ready")]
         if model.name == "adjust_session":
             report["chunked_prefill_size"] = 2048
             report["startup_attempts"] = [

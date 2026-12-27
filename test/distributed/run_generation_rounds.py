@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Qwen3.5 稠密 TP1 连续批处理。分别检查客户端协商、原生调度器和设备生成，模拟结果不用于设备验收。"""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+
+from run_http_admission import require
+from run_process_tp import run_case
+from run_qwen35_batch import run_suite
+from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, check_qwen35_process, schedule_arguments
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+
+SESSIONS = ("mux_round_auto", "mux_round_pair", "mux_round_one", "mux_round_no_mux", "mux_round_no_kv",
+            "mux_round_changed")
+ARGUMENTS = ("slot_16", "slot_17", "slot_floor", "slot_zero", "slot_legacy")
+STARTUP = ("slot_first", "slot_only", "slot_warmup", "slot_fixed_tokens", "slot_fixed_batch", "slot_out_of_order",
+           "slot_illegal_drop", "slot_wrong_chunk", "slot_bad_flag", "slot_wrong_start", "slot_missing_attempts")
+HOST = ("round_join", "round_mix", "round_chunk", "round_rotation", "round_cancel", "round_sample_cancel",
+        "round_eos", "round_trace", "round_observer", "round_overflow", "round_growth", "round_recompute",
+        "round_requeue_cancel", "round_bad_pages", "round_bad_position", "round_bad_count", "round_end_failure",
+        "round_slot_retry", "round_warmup_retry", "round_fixed", "round_slot_identity")
+
+
+def session_case(directory, name, row):
+    """/** 模拟协调器在两个请求到达后交错应答，核对正式入口参数、绑定身份、最终输出及关闭时的能力。 */"""
+    cfg = dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16))
+    (directory / "config.json").write_text(json.dumps(cfg))
+    binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
+    slots = {"mux_round_auto": -1, "mux_round_one": 1, "mux_round_changed": -1}.get(name, 2)
+    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8,
+                                  environment=dict(os.environ, CUDA_VISIBLE_DEVICES="0"),
+                                  online=True, max_batch=slots, max_batched_tokens=7)
+    expected = {"mux_round_no_mux": "requires multiplex", "mux_round_no_kv": "requires multiplex",
+                "mux_round_changed": "batching changed"}.get(name)
+    try:
+        with session, ThreadPoolExecutor(max_workers=2) as pool:
+            row["ready"] = session.ready
+            require(session.ready["startup_attempts"][-1]["max_batch"] == (7 if slots < 0 else slots),
+                    "wrong active slot count")
+            jobs = [pool.submit(session.generate, dict(token_ids=[token], max_new_tokens=1)) for token in (1, 5)]
+            row["outputs"] = [j.result(timeout=10)["token_ids"] for j in jobs]
+            require(row["outputs"] == [[2], [6]], "response not matched to original input")
+    except RuntimeError as error:
+        if not expected or expected not in str(error):
+            raise
+        row["rejected"] = str(error)
+    else:
+        require(expected is None, "missing capability failure")
+    require(session.process_group_reaped, "fixture process not reaped")
+
+
+def fixture(directory, name, row):
+    """/** 校验公开参数、常驻会话和启动记录。拒绝错误组合同样要保留对应证据。 */"""
+    if name in SESSIONS:
+        return session_case(directory, name, row)
+    if name in ARGUMENTS:
+        slots, tokens = {"slot_16": (16, 16), "slot_17": (17, 18), "slot_floor": (5, 4),
+                         "slot_zero": (0, 8), "slot_legacy": (2, 8)}[name]
+        try:
+            flags = schedule_arguments("legacy" if name == "slot_legacy" else QWEN35_BACKEND,
+                                       slots, tokens, session=True)
+        except ValueError as error:
+            reason = {"slot_17": "capacity", "slot_floor": "cover", "slot_zero": "positive int32",
+                      "slot_legacy": "Qwen3.5 TP1"}.get(name)
+            if not reason or reason not in str(error):
+                raise
+            row["rejected"] = str(error)
+            return
+        require(name == "slot_16" and flags == ["--max-batch", "16", "--max-batched-tokens", "16"], "bad flags")
+        row["flags"] = flags
+        return
+
+    pid = os.getpid() + 1
+    fixed = name == "slot_fixed_batch"
+    first = dict(max_batch=4, max_batched_tokens=10, prefill_limit=10, status="slot_capacity",
+                 reason="insufficient state", worker_pid=pid + 2)
+    last = dict(max_batch=2, max_batched_tokens=10, prefill_limit=10, status="ready", worker_pid=pid + 1)
+    attempts = [first, last]
+    if name == "slot_first":
+        last["max_batch"] = 4
+        attempts = [last]
+    if name == "slot_warmup":
+        first["status"] = "capacity"
+        last.update(max_batch=4, max_batched_tokens=5, prefill_limit=5)
+    if name == "slot_out_of_order":
+        first["status"] = "capacity"
+    if name == "slot_illegal_drop":
+        last["max_batch"] = 1
+    if name == "slot_wrong_chunk":
+        last["prefill_limit"] = 9
+    if name == "slot_wrong_start":
+        first["max_batch"] = 3
+    report = dict(backend=QWEN35_BACKEND, model_type="qwen3_5", execution="eager", coordinator_pid=pid,
+                  workers=[dict(rank=0, device=0, pid=pid + 1)], chunked_prefill_size=2048,
+                  continuous_batching=True if name == "slot_bad_flag" else 1, startup_attempts=attempts,
+                  startup_candidate=dict(mode="online", device_total_bytes=str(24 << 30),
+                                         max_batch=4, max_batched_tokens=10))
+    if name == "slot_missing_attempts":
+        report.pop("startup_attempts")
+    row["report"] = report
+    valid = name in ("slot_first", "slot_only", "slot_warmup", "slot_fixed_tokens")
+    try:
+        check_qwen35_process(report, [0], pid, live=False, online=True, max_batch=4 if fixed else -1,
+                             max_batched_tokens=10 if name == "slot_fixed_tokens" else -1)
+    except RuntimeError as error:
+        if valid or "startup" not in str(error):
+            raise
+        row["rejected"] = str(error)
+        return
+    require(valid, "accepted invalid admission limits")
+
+
+def collect_device(args, directory, row):
+    """/**
+     * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
+     * @param args 已有程序、模型目录和架构参数。
+     * @param directory 本用例独占的证据目录。
+     * @param row 写入各阶段输入、输出、提交身份和设备能力。
+     * @return 本次模型的有效词表和本地分词器。
+     */"""
+    from threading import Barrier
+    from transformers import AutoTokenizer
+
+    model = args.model.resolve()
+    build = args.build.resolve()
+    cfg = json.loads((model / "config.json").read_text())
+    vocab = cfg.get("text_config", cfg)["vocab_size"]
+    tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
+    lengths = [3, 132] if row["case"] == "round_mixed_gpu" else [3, 5, 7]
+    requests = [dict(token_ids=[3 + i + j % 23 for j in range(n)], max_new_tokens=6, temperature=0,
+                     top_k=0, top_p=1, eos_token_ids=[]) for i, n in enumerate(lengths)]
+    env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
+               WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
+    session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model, "0",
+                                  directory / "session", environment=env, online=True, max_batch=len(requests),
+                                  max_batched_tokens=17, chunked_prefill_size=16)
+    gate = Barrier(len(requests), timeout=15)
+
+    def run(i, concurrent):
+        if concurrent:
+            gate.wait()
+        tokens = []
+        result = session.generate(requests[i], on_token=tokens.append)
+        require(result["token_ids"] == tokens and result["request"] == requests[i], "mismatched stream")
+        return result
+
+    with session, ThreadPoolExecutor(max_workers=len(requests)) as pool:
+        row["ready"] = session.ready
+        require(session.ready.get("continuous_batching") == 1 and session.ready["backend"] == QWEN35_BACKEND,
+                "batching unavailable")
+        row["solo"] = [run(i, False) for i in range(len(requests))]
+        jobs = [pool.submit(run, i, True) for i in range(len(requests))]
+        row["batch"] = [job.result() for job in jobs]
+    require(session.process_group_reaped, "native workers not reaped")
+    return vocab, tokenizer
+
+
+def audit_device(directory, vocab, tokenizer, row):
+    """/**
+     * 校验实际批次规格、请求与采样行的一一对应，并逐请求执行生成三级比对。
+     * @param directory 保留本次运行的 FP32 采样行与原生标准错误。
+     * @param vocab 模型配置声明的全局词表长度。
+     * @param tokenizer 本地分词器，只解码已生成的 Token。
+     * @param row 用例结果，保留每个请求独立的判定等级及差异。
+     */"""
+    import numpy as np
+    from generation_alignment import compare_generation_all
+    from qwen35_batch import SAMPLE
+
+    log = (directory / "session" / "native.stderr.log").read_text()
+    frames = row["frames"] = [list(map(int, line.split()[1:])) for line in log.splitlines()
+                              if line.startswith("WEAVEINFER_GENERATION_BATCH ")]
+    require(all(2 <= n <= len(row["batch"]) and 0 <= p <= n and n <= size <= 17 for n, p, size in frames),
+            "invalid native batch evidence")
+    if row["case"] == "round_mixed_gpu":
+        require(any(0 < p < n for n, p, _ in frames), "no mixed frame")
+    else:
+        require(any(n == 3 and p == 0 for n, p, _ in frames), "no three-request Decode")
+
+    samples = {}
+    for path in directory.glob("sample_*.bin"):
+        _, context, generation, index = path.stem.split("_")
+        require(int(context) > 0 and generation == "1" and path.stat().st_size == SAMPLE.size + vocab * 4,
+                f"invalid sample shape or generation: {path}")
+        with path.open("rb") as stream:
+            uuid, token = SAMPLE.unpack(stream.read(SAMPLE.size))
+        key = (uuid.hex(), int(index))
+        require(key not in samples, "duplicate sample")
+        samples[key] = (token, path)
+
+    def record(output):
+        steps = []
+        for i, value in enumerate(output["token_ids"], 1):
+            token, path = samples.pop((output["uuid"], i))
+            require(token == value, f"misdirected output: {path}")
+            scores = np.fromfile(path, dtype=np.float32, offset=SAMPLE.size)
+            steps.append(dict(token_id=token, logits=scores.tolist()))
+        return dict(output, steps=steps, text=tokenizer.decode(output["token_ids"]))
+
+    row["comparisons"] = [compare_generation_all(record(batch), record(solo))
+                          for batch, solo in zip(row["batch"], row["solo"], strict=True)]
+    require(not samples and all(r["status"] == "PASS" for r in row["comparisons"]), "generation mismatch or extra rows")
+
+
+def probe(args, directory, row, *, peer=False):
+    """/** 通过正式 C++ 控制流检查逐轮计划和回执。仅使用独立构建目录中已有的检查器。 */"""
+    if args.model:
+        return collect_device(args, directory, row)
+    name = row["case"]
+    command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
+    result = run_case(name, command, directory, 20)
+    row["result"] = result
+    require(result.get("status") == "PASS" and result.get("case") == name and result.get("reaped") is True and
+            result.get("backend") == "process/control-only" and result.get("round_verified") is True,
+            f"missing scheduling evidence: {result}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_suite("单卡生成运行集合与逐轮批次", SESSIONS + ARGUMENTS + STARTUP, HOST,
+                               ("round_mixed_gpu", "round_decode_gpu"), fixture, audit_device, probe=probe))

@@ -2,6 +2,7 @@
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
+#include "../../src/distributed/executor_protocol.h"
 
 #include <algorithm>
 #include <chrono>
@@ -877,12 +878,236 @@ void RunResidentCase(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 用实际加载应答编码核对预热失败类型、候选回退顺序和显式参数保护。
+ * @param mode 检查槽数、块长、固定配置或错误身份。
+ */
+void CheckRoundStartup(const std::string &mode) {
+    const bool fixed = mode == "round_fixed";
+    const bool mismatch = mode == "round_slot_identity";
+    const bool slots = mode != "round_warmup_retry";
+    int attempts = 0, restarts = 0;
+    auto load = [&](ScheduleCandidate plan, uint32_t limit) {
+        ++attempts;
+        Require(limit == plan.maxBatchedTokens && attempts == restarts + 1, "wrong load order");
+        if (attempts > 1) return;
+        Require(plan.maxBatch == 4 && limit == 10, "wrong initial plan");
+        ExecutorCommand cmd{ExecutorOp::LoadModel};
+        cmd.requestSlots = plan.maxBatch;
+        cmd.prefillLimit = limit;
+        const auto payload = protocol::EncodeWarmupCapacity(cmd, "no space", slots);
+        if (mismatch) --cmd.requestSlots;
+        protocol::CheckWarmupCapacity(cmd, payload);
+    };
+
+    try {
+        const auto plan = SelectSingleSchedule({4, 10}, fixed ? 4 : -1, fixed ? 10 : -1, 10,
+                                               load, [&] { ++restarts; }, 16);
+        Require(!fixed && !mismatch && attempts == 2 && restarts == 1 &&
+                plan.maxBatch == (slots ? 2u : 4u) && plan.maxBatchedTokens == (slots ? 10u : 5u),
+                "unexpected retry candidate");
+    } catch (const WarmupCapacityError &error) {
+        Require(fixed && error.slotsOnly && attempts == 1 && !restarts, "explicit limits changed");
+    } catch (const std::runtime_error &error) {
+        Require(mismatch && std::string(error.what()) == "unexpected warmup capacity report" &&
+                attempts == 1 && !restarts, "wrong capacity identity handling");
+    }
+}
+
+/**
+ * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
+ * @param mode 启动、调度、抢占、诊断或异常路径。
+ * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
+ */
+void RunRoundCase(const std::string &mode, json11::Json::object &report) {
+    if (mode == "round_slot_retry" || mode == "round_warmup_retry" ||
+        mode == "round_fixed" || mode == "round_slot_identity") {
+        CheckRoundStartup(mode);
+        return;
+    }
+    const bool preempt = mode == "round_recompute" || mode == "round_requeue_cancel";
+    const bool growth = mode == "round_growth";
+    const bool shrink = mode == "round_overflow";
+    const bool longInputs = mode == "round_chunk" || mode == "round_rotation";
+    const bool corrupt = mode == "round_bad_pages" || mode == "round_bad_count" || mode == "round_bad_position";
+    const bool endFailure = mode == "round_end_failure";
+    const uint32_t budget = shrink ? 5 : 3;
+    const uint32_t chunk = shrink ? 3 : 2;
+    bool cancelled = false;
+    int releases = 0, restarts = 0, cleanupFailures = 0;
+    std::map<uint32_t, uint64_t> active;
+    std::vector<std::vector<ExecutorCommand>> frames;
+    std::map<uint32_t, GenerationResult> finished;
+    std::map<uint32_t, std::vector<uint32_t>> streamed;
+    std::map<uint32_t, std::string> errors;
+    auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 2;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        const auto id = number(cmd);
+        if (cmd.op == ExecutorOp::LoadModel) {
+            Require(cmd.requestSlots == 2 && cmd.prefillLimit == chunk, "bad model limits");
+            reply.kvPages = preempt || growth || shrink ? 2 : 16;
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Require(active.emplace(id, cmd.key.generation).second, "duplicate begin");
+            if (cmd.key.generation != 1) {
+                Require(preempt && id == 2 && cmd.key.generation == 2 && cmd.step == 2 &&
+                        cmd.prompt == std::vector<uint32_t>{2, 17, 18}, "lost preempted history");
+                ++restarts;
+            }
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::UnloadModel) {
+            Require(active.empty(), "unload with active allocations");
+        } else {
+            Require(active.at(id) == cmd.key.generation, "stale cleanup");
+            if (cmd.release) {
+                Require(preempt && id == 2 && cmd.op == ExecutorOp::ExecuteBatch &&
+                        cmd.release->computed == 2 && cmd.release->accepted == 2, "wrong victim or release point");
+                ++releases;
+            } else {
+                Require(cmd.op == ExecutorOp::EndRequest, "unexpected command");
+                if (endFailure) throw std::runtime_error("injected cleanup failure");
+            }
+            active.erase(id);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        frames.push_back(plans);
+        std::vector<ExecutorReply> replies;
+        uint32_t remaining = budget;
+        for (const auto &cmd : plans) {
+            const auto id = number(cmd);
+            Require(active.at(id) == cmd.key.generation && cmd.count && cmd.count <= chunk &&
+                    cmd.count <= remaining && !cmd.release, "invalid scheduled range");
+            remaining -= cmd.count;
+            ExecutorReply reply{32};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage.pages = (reply.computed + 1) / 2;
+            reply.usage.slots = 1;
+            if (cmd.step) reply.token = uint32_t(id * 8 + cmd.step);
+            if (cmd.trace) reply.logits.resize(32, float(id));
+            replies.push_back(std::move(reply));
+        }
+        if (mode == "round_bad_pages") ++replies.back().usage.pages;
+        if (mode == "round_bad_position") ++replies.back().computed;
+        if (mode == "round_bad_count") replies.pop_back();
+        if (mode == "round_sample_cancel") cancelled = true;
+        return replies;
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "round", chunk, 0.9, {2, budget});
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return id == 2 && cancelled; };
+    events.trace = [&](uint32_t id) { return id == 2 && mode == "round_trace"; };
+    events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
+        Require(logits.size() == (events.trace(id) ? 32u : 0u), "trace not bound to request");
+        if (id == 2 && mode == "round_observer") throw std::runtime_error("observer failed");
+        streamed[id].push_back(token);
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!active.count(id) && finished.emplace(id, result).second, "early or duplicate delivery");
+        if (!error.empty()) errors[id] = error;
+    };
+    events.cleanupFailed = [&](uint32_t id, const std::string &error) {
+        Require(id == 1 && error.empty() && session.CleanupFailure().has_value(), "missing cleanup evidence");
+        ++cleanupFailures;
+    };
+    auto enqueue = [&](uint32_t id, uint32_t length, uint32_t count) {
+        GenerationOptions options;
+        options.maxNewTokens = count;
+        if (id == 2 && mode == "round_eos") options.eosTokenIds = {17};
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(length, id), options);
+    };
+    enqueue(1, longInputs ? 5 : 1, endFailure || shrink ? 1 : 3);
+    const bool join = mode == "round_join" || growth;
+    if (join) session.Advance(events);
+    if (!endFailure) enqueue(2, longInputs ? 5 : shrink || mode == "round_mix" ? 3 : join && !growth ? 2 : 1,
+                             shrink ? 2 : 3);
+
+    if (corrupt || endFailure) {
+        std::string detail;
+        try { session.Advance(events); } catch (const std::runtime_error &error) { detail = error.what(); }
+        const auto expected = endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
+            "invalid generation batch size" : "invalid generation batch progress";
+        Require(detail == expected && finished.empty() && frames.size() == 1, "wrong failure boundary");
+        if (corrupt) Require(streamed.empty() && frames.front().size() == 2, "delivered part of invalid batch");
+        if (endFailure) {
+            const auto failure = session.CleanupFailure().value();
+            Require(cleanupFailures == 1 && failure.error == expected && failure.finishReason == "length" &&
+                    failure.generation == 1 && failure.uuid == "10112233445546778899aabbccddeeff", "lost cleanup error");
+        }
+        bool isolated = false;
+        try { session.RequireIdle(); } catch (const std::runtime_error &) { isolated = true; }
+        Require(isolated, "uncertain resources became available");
+        report["failure"] = detail;
+        return;
+    }
+
+    int rounds = join ? 1 : 0;
+    while (session.NextWaiting() || session.RunningCount()) {
+        Require(++rounds < 25, "generation stalled");
+        session.Advance(events);
+        if (mode == "round_cancel" && rounds == 1) cancelled = true;
+        if (growth && rounds == 2)
+            Require(session.NextWaiting() == 2 && session.RunningCount() == 1, "growth reservation ignored");
+        if (mode == "round_requeue_cancel" && rounds == 3)
+            Require(session.CancelWaiting(2, &events), "victim not requeued");
+    }
+    session.RequireIdle();
+    session.Unload();
+    const bool abort = cancelled || mode == "round_requeue_cancel";
+    const bool observer = mode == "round_observer";
+    Require(finished.size() == 2 && errors.size() == size_t(abort || observer) &&
+            releases == int(preempt) && restarts == int(mode == "round_recompute"), "wrong completion count");
+    for (uint32_t id : {1u, 2u}) {
+        const bool early = id == 2 && (observer || abort || mode == "round_eos");
+        const uint32_t count = id == 1 ? (shrink ? 1 : 3) : mode == "round_sample_cancel" ? 0 :
+            (mode == "round_requeue_cancel" || shrink) ? 2 : early ? 1 : 3;
+        std::vector<uint32_t> expected;
+        for (uint32_t step = 1; step <= count; ++step) expected.push_back(8 * id + step);
+        const auto reason = !early ? "length" : observer ? "error" : abort ? "cancelled" : "eos";
+        Require(finished.at(id).tokenIds == expected && finished.at(id).finishReason == reason,
+                "wrong accepted history or reason");
+        if (observer && id == 2) Require(errors.at(id) == "observer failed", "wrong observer error");
+        else Require(streamed[id] == expected, "duplicate or misdirected stream");
+    }
+    if (mode == "round_mix" || mode == "round_join")
+        Require(frames.at(1).size() == 2 && frames[1][0].phase == Phase::Decode &&
+                frames[1][1].phase == Phase::Prefill && number(frames[1][1]) == 2, "no mixed batch");
+    if (longInputs) {
+        Require(frames.front().size() == 2 && frames[0][0].count == 2 && frames[0][1].count == 1,
+                "wrong prompt split");
+        if (mode == "round_rotation")
+            Require(number(frames.at(1).front()) == 1 && number(frames.at(2).front()) == 2, "no rotation");
+    }
+    if (shrink) Require(frames.at(0).at(1).count == 2 && frames.at(1).front().count == 1, "page limit ignored");
+    if (mode == "round_trace")
+        Require(frames.size() == 6 && std::all_of(frames.begin(), frames.end(),
+                [](const auto &f) { return f.size() == 1; }), "trace framing invalid");
+    report["rounds"] = rounds;
+    report["submissions"] = int(frames.size());
+    report["releases"] = releases;
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName.rfind("round_", 0) == 0) {
+        Require(options.controlOnly, "round checks require control-only");
+        RunRoundCase(caseName, report);
+        report["round_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("resident_", 0) == 0) {
         Require(options.controlOnly, "capacity checks require control-only");
         RunResidentCase(caseName, report);

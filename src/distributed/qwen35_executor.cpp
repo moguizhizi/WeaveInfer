@@ -99,6 +99,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
     const auto &weights = model.weight.weight;
     const auto &root = Qwen3_5Model::language_prefix;
     const auto &c = layout.config;
+    const auto &local = layout.partition;
     for (const auto &target : layout.targets) {
         const auto it = weights.find(target.name);
         if (it == weights.end()) throw std::runtime_error("missing loaded weight: " + target.name);
@@ -117,7 +118,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         throw std::runtime_error("invalid Qwen3.5 weight binding: lm_head.weight");
     const auto &embedding = input.dims;
     if (plan.layerPlanId != c.layers || model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
-        model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
+        model.num_attention_heads != int(local.queries.count) || model.head_dim != int(c.headDim) ||
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
     const auto &v = layout.vocabulary;
@@ -125,10 +126,26 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         embedding.size() != 2 || embedding[0] != int(v.rows) || embedding[1] != int(c.hidden) ||
         head.dims != embedding || input.dataDeviceIds != head.dataDeviceIds || head.dataDevice != DataDevice::CUDA)
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
+    const int hidden = int(c.hidden), mid = int(local.mlp.count);
+    const int q = int(local.queries.count * c.headDim), kv = int(local.kv.count * c.headDim);
+    const int keys = int(local.keys.count * c.keyDim), values = int(local.values.count * c.valueDim);
+    const int channels = 2 * keys + values;
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";
-        if (weights.at(prefix + "mlp.down_proj.weight").dims != std::vector<int>{int(c.hidden), int(c.mlp)})
-            throw std::invalid_argument("Qwen3.5 weight layout mismatch at layer " + std::to_string(i));
+        auto expect = [&](const char *suffix, const std::vector<int> &shape) {
+            if (weights.at(prefix + suffix).dims != shape)
+                throw std::invalid_argument("Qwen3.5 weight layout mismatch: " + prefix + suffix);
+        };
+        expect("mlp.down_proj.weight", {hidden, mid});
+        expect("mlp.gateup_proj.weight", {2 * mid, hidden});
+        if (plan.layerPlanId[i] == 'F') {
+            expect("self_attn.mergeqkv.weight", {2 * (q + kv), hidden});
+            expect("self_attn.o_proj.weight", {hidden, q});
+        } else {
+            expect("linear_attn.in_proj_qkvzba.weight", {channels + values + 2 * int(local.values.count), hidden});
+            expect("linear_attn.conv1d.weight", {channels, 1, int(c.kernel)});
+            expect("linear_attn.out_proj.weight", {hidden, values});
+        }
     }
 }
 
@@ -485,25 +502,16 @@ public:
             auto info = qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
             const auto &config = next.config;
-            const auto minimum = FullHistoryKV::Plan(kServicePositions, p.options.pageSize,
-                CacheBytes(uint64_t(config.kvHeads) * config.headDim, sizeof(uint16_t)),
-                2 * std::count(config.layers.begin(), config.layers.end(), 'F'));
+            const auto &local = next.partition;
+            const auto cache = next.PlanCache(kServicePositions, p.options.pageSize);
+            const auto &minimum = cache.kv;
             if (minimum.totalBytes >= p.options.modelStorageLimit)
                 throw std::runtime_error("Qwen3.5 startup KV minimum not met: pages_per_pool=" +
                     std::to_string(minimum.pages) + " kv_bytes=" + std::to_string(minimum.totalBytes) +
                     " model_limit=" + std::to_string(p.options.modelStorageLimit));
-            const uint64_t vWidth = uint64_t(config.valueHeads) * config.valueDim;
-            const uint64_t channels = 2ULL * config.keyHeads * config.keyDim + vWidth;
-            const uint64_t projection = channels + vWidth + 2ULL * config.valueHeads;
-            if (projection > INT32_MAX || channels * config.kernel > INT32_MAX ||
-                !config.keyDim || vWidth > uint64_t(INT32_MAX) / config.keyDim)
-                throw std::invalid_argument("Qwen3.5 linear attention dimensions exceed int32");
 
-            // TP1 FP16 的普通前向只保留每层一个卷积窗口和一个递归矩阵，没有验证或回滚副本。
-            const auto linear = std::count(config.layers.begin(), config.layers.end(), 'L');
-            const auto layerBytes = CacheBytes(sizeof(uint16_t), linear);
-            info.convolution.perSlot = CacheBytes(channels * config.kernel, layerBytes);
-            info.recurrent.perSlot = CacheBytes(vWidth * config.keyDim, layerBytes);
+            info.convolution.perSlot = cache.convolution;
+            info.recurrent.perSlot = cache.recurrent;
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
             // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
@@ -582,16 +590,16 @@ public:
                 }
             }
 
-            kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
+            kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
                                                 !indexTraceDir.empty());
-            recurrentLayout = {int(config.valueHeads), int(config.keyDim), int(config.valueDim)};
+            recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
-            convLayout = {int(channels), int(config.kernel), int(projection)};
+            convLayout = {cache.channels, int(config.kernel), cache.projection};
             if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {

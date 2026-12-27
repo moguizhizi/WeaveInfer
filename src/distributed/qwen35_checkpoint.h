@@ -2,6 +2,7 @@
 #include "distributed/executor_command.h"
 #include "distributed/vocabulary.h"
 #include "distributed/weight_loading.h"
+#include "startup_cache.h"
 
 namespace weaveinfer::distributed::qwen35 {
 
@@ -36,6 +37,27 @@ struct Slice {
     uint32_t count{}; ///< 本卡连续取用的元素数，不含填充。
 };
 
+/**
+ * 一张卡的稠密层分配结果。加载时按全局头编号确定，权重读取、前向和缓存预算共用。
+ * 头区间按完整头计，投影读取时再乘每头通道数。归一化和残差保留完整宽度。
+ */
+struct DensePartition {
+    Slice queries;   ///< 全注意力 Q 头，与同一编号的门控一起读取。
+    Slice kv;        ///< 全注意力 KV 组，多张卡可复制同一组的 K、V。
+    Slice keys;      ///< 线性注意力 K 头，Q 使用相同区间。
+    Slice values;    ///< 线性注意力 V 头，含本卡各 K 头对应的全部 V 头。
+    Slice mlp;       ///< 稠密 Gate、Up 的输出通道和 Down 的输入列。
+};
+
+/** 本卡普通 FP16 前向的容量下限。只描述加载时的布局，不持有页面或活动请求状态。 */
+struct DenseCachePlan {
+    FullHistoryKV kv;        ///< 本卡全部全注意力层各 K、V 池容纳一个最长请求的下限。
+    int channels;            ///< 每层卷积历史的本卡 Q、K、V 通道总数。
+    int projection;          ///< 线性注意力融合投影的本卡输出宽度，包含 Z、B、A。
+    uint64_t convolution;    ///< 一份请求槽在本卡所有线性层的卷积历史字节数。
+    uint64_t recurrent;      ///< 一份请求槽在本卡所有线性层的递归矩阵字节数。
+};
+
 /** 按配置推导的一份原始张量计划。只持有加载元数据，不持有权重或文件句柄。 */
 struct TensorPlan {
     uint32_t axis{};                 ///< 0 按行或通道读取，1 按输入列读取。
@@ -57,12 +79,24 @@ struct DenseLayout {
     uint32_t rank{};                          ///< 创建计划的组内编号，供本卡加载诊断使用。
     uint32_t world{};                         ///< 本副本的 TP 规模，供加载前复核分片归属。
     VocabularyShard vocabulary;               ///< 输入和输出共用的本地行映射，随权重计划一起发布。
+    DensePartition partition;                 ///< 当前 Rank 使用的投影范围，KV 组按需复制。
     checkpoint::Sources sources;              ///< 只保留参与文本前向的文件索引，供各读取线程共享。
     std::vector<DenseTarget> targets;         ///< 预先确定的目标布局，所有读取任务结束前不可变更。
     DenseConfig config;                       ///< 与权重索引核对过的文本结构与层序。
     std::string prefix;                       ///< 来自实际输入权重名的文本前缀。
     std::string output;                       ///< 输出投影的源张量名，绑定且无独立输出时指向输入词表。
     std::map<std::string, TensorPlan> tensors; ///< 按原始张量名索引，每个源仅列一次。
+
+    /** 在初始化模型或并发读取前，核对头分组、通道与词表区间。错卡或空分片时抛出异常。 */
+    void CheckPartition() const;
+
+    /**
+     * 按已校验的本卡头数计算启动时的缓存布局，复制的 KV 头在持有它的每张卡上均需计入。
+     * @param positions 单请求的服务长度上限，以 Token 计。
+     * @param pageSize 每页的 Token 数。
+     * @return 本卡 KV 下限和线性状态尺寸。布局非法或容量溢出时抛出异常。
+     */
+    DenseCachePlan PlanCache(uint32_t positions, uint32_t pageSize) const;
 };
 
 /**

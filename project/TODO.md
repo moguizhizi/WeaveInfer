@@ -348,12 +348,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C7c](#tp-04c7c) | [15.7 线性注意力三维卷积权重读取](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-loading) | 已按 Q、K、V 通道读取完整卷积核 | 待核对各卡实际数据 | 未验收 | 逐卡对照源张量，核对本卡通道顺序及每个通道的完整卷积核 |
 | [TP-04C7d](#tp-04c7d) | Qwen3.5 权重分片测试输入及独立参考 | Python 生成非零、混合精度的单文件及多文件夹具 | 7/7 通过 | 验收成功 | 仅核对文件区间、元素选取和参考字节数，不含 C++ 读取与设备结果 |
 | [TP-04C7e](#tp-04c7e) | Qwen3.5 读取线程数入口校验 | Python 复用进程读取线程参数 | 6/6 通过 | 验收成功 | 核对默认值、正整数、上限和非法配置拒绝，Worker 实际线程另验 |
-| [TP-04C8](#tp-04c8) | [15.8 Qwen3.5 进程后端的公共加载检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已接文件检查及本卡权重容量检查，待覆盖加载异常 | 待验证 | 未验收 | 覆盖文件缺失或截断、数据区间越界、类型不支持和显存不足 |
+| [TP-04C8](#tp-04c8) | [15.8 Qwen3.5 进程后端的公共加载检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已接加载拒绝与容量检查，实际显存不足待验证 | 待验证 | 未验收 | 覆盖文件缺失或截断、数据区间越界、类型不支持和显存不足 |
 | [TP-04C8h](#tp-04c8h) | Qwen3.5 权重文件与布局的主机侧检查 | 已写 8 个单文件和分片用例 | 未运行 | 未验收 | 执行正式加载前检查，验证合法计划和指定拒绝原因 |
-| [TP-04C8a](#tp-04c8a) | [15.8 Qwen3.5 本卡权重校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已接 TP1 原始权重逐层形状校验，多卡切分校验待补 | 待验证 | 未验收 | 按层类型核对必需权重的名称、形状、精度、切分和布局，不增加逐层同步 |
-| [TP-04C8b](#tp-04c8b) | [15.8 普通 TP 分片一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-weight-validation) | 已确认协调器接单前核对，待实现 | 待验证 | 未验收 | 拒绝分片遗漏、越界和非预期重复，允许计划内复制 |
-| [TP-04C8c](#tp-04c8c) | [15.8 加载错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已确认沿用公共错误接口，待接入 | 待验证 | 未验收 | 核对失败原因、影响范围及适用的 GPU 编号、权重名称、预期值与实际值 |
-| [TP-04C8d](#tp-04c8d) | [15.8 TP 组加载失败后的资源清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-weight-validation) | 已确认整组不接单、各卡安全清理，待实现 | 待验证 | 未验收 | 核对各卡回收本次新增资源，共享存储只释放一次，访问状态不明的资源隔离 |
+| [TP-04C8a](#tp-04c8a) | [15.8 Qwen3.5 本卡权重校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已接本卡形状、精度、融合顺序、分片区间及绑定校验 | 待验证 | 未验收 | 按层类型核对必需权重的名称、形状、精度、切分和布局，不增加逐层同步 |
+| [TP-04C8b](#tp-04c8b) | [15.8 普通 TP 分片一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-weight-validation) | 已接 TP1 协调器复核，TP2/TP4 先用主机模拟回执 | 待验证 | 未验收 | 拒绝分片遗漏、越界和非预期重复，允许计划内复制 |
+| [TP-04C8c](#tp-04c8c) | [15.8 加载错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#weight-validation) | 已补加载错误范围、设备号、分片预期与实际区间、显存字节数 | 待验证 | 未验收 | 核对失败原因、影响范围及适用的 GPU 编号、权重名称、预期值与实际值 |
+| [TP-04C8d](#tp-04c8d) | [15.8 TP 组加载失败后的资源清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-weight-validation) | 已接校验失败卸载和故障隔离，实际多卡清理待联调 | 待验证 | 未验收 | 核对各卡回收本次新增资源，共享存储只释放一次，访问状态不明的资源隔离 |
+| [TP-04C8e](#tp-04c8e) | Qwen3.5 权重校验用例的输入文件 | Python 独立检查有效结构与指定损坏位置 | 10/10 通过 | 验收成功 | 仅限文件构造与检查，不含 C++ 加载 |
+| [TP-04C8f](#tp-04c8f) | Qwen3.5 主机分片回执与异常处理 | 已写 25 个主机用例 | 未运行 | 未验收 | 核对 TP1、TP2、TP4 模拟回执、加载异常与卸载回调 |
+| [TP-04C8g](#tp-04c8g) | Qwen3.5 单卡 Worker 加载拒绝 | 已写 7 个进程用例 | 未运行 | 未验收 | 实际进程拒绝坏文件后组内无残余 Worker |
 | [TP-04D](#tp-04d) | Qwen3.5-4B 单卡进程文本生成 | 已接 TP1 贪心生成，已写独立对照用例 | 待验证 | 未验收 | FP16、Eager、单请求，固定输入逐请求对照 |
 | [TP-04D1](#tp-04d1) | [14.2 加载时生成逐层执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-attention-execution) | 已确认每个模型实例生成一次，已生成逐层类型并核对权重 | 待验证 | 未验收 | 对照配置和本卡权重逐层核对类型与顺序，确认层序由配置决定，连续请求复用同一计划 |
 | [TP-04D2](#tp-04d2) | [14.2 Prefill 与 Decode 的逐层执行顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-attention-execution) | 已确认两阶段沿用相同层序，已接同版单卡前向 | 待验证 | 未验收 | 核对每个 Prefill 分块和每步 Decode 的实际层序及注意力类型与计划一致，允许阶段专用算子 |
@@ -1794,6 +1797,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c8d"></a>
 
 **TP-04C8d｜TP 组加载失败后的资源清理**　按[图 102](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-weight-validation)模拟 TP4 中一张卡加载失败。核对整组未接单，各卡停止新增加载任务，确认在途读取和设备访问结束后清理本次新增资源。已加载成功的卡也须参与清理，[绑定权重共享的显存](#tp-04c6)只释放一次，无法确认访问结束的资源不得复用。
+
+<a id="tp-04c8e"></a>
+
+**TP-04C8e｜权重校验输入文件**　按[校验入口](../docs/tp/IMPLEMENTATION_PLAN.md#weight-validation-delivery)执行仅输入模式。2026-12-27 本地记录 `20261227T074812Z_qwen35_validation_b3700536`，退出码 0。核对 3 组合法结构，以及缺失分片、截断、区间越界、类型不支持、全注意力缺权重、卷积维度错误和 MLP 形状错误 7 组输入。
+
+<a id="tp-04c8f"></a>
+
+**TP-04C8f｜主机分片回执与异常处理**　[主机检查器](../test/distributed/qwen35_validation.cpp)读取各 Rank 的实际小文件并编解码回执。对照合法 KV 复制、归一化复制及非法 Gate 重复、Down 列越界和卷积通道顺序错误，核对清理异常不会覆盖原始诊断。模拟容量检查不替代真实显存不足检查。
+
+<a id="tp-04c8g"></a>
+
+**TP-04C8g｜单卡 Worker 加载拒绝**　[设备模式](../docs/tp/IMPLEMENTATION_PLAN.md#weight-validation-delivery)为每个损坏文件启动独立 TP1 进程组。检查错误包含 Worker 作用域、GPU 编号和故障原因，进程组进入失败状态、无法再加载，全部子进程均回收。TP4 真实故障清理另见 [TP-04C8d](#tp-04c8d)。
 
 <a id="tp-04d"></a>
 

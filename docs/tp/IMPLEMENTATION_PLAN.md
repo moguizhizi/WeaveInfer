@@ -222,3 +222,31 @@ test/distributed/launch_qwen35_process.sh --weights-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --weights-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --weights-only --build "$BUILD" --devices 0,1 --architecture "$ARCH"
 ```
+
+<a id="weight-validation-delivery"></a>
+
+### 4.6 权重校验与加载失败处理
+
+按[设计第 15.8 节](QWEN35_PROCESS_MIGRATION.md#weight-validation)执行。模型目录必须同时可供协调器读取配置、Worker 读取配置与权重。只有加载应答携带分片，后续批次不再传输。新版协调器与 Worker 需配套部署。
+
+| 模块 | 语言、职责和边界 |
+| --- | --- |
+| [公共读取](../../src/distributed/weight_loading.cpp)和[设备复制](../../src/distributed/weight_transfer.cpp) | C++ 校验文件、数据范围和字节预算，CUDA Runtime 提供实际剩余显存并完成复制。已提交的读取任务结束后才能清理 |
+| [稠密模型加载](../../src/distributed/qwen35_checkpoint.cpp)和[执行器](../../src/distributed/qwen35_executor.cpp) | C++ 依据配置检查全局形状、本卡区间、目标精度、融合顺序和词表别名。回调读完并写入成功后才记录区间。以目标顺序合并各读取线程的记录，保留卷积 Q、K、V 的通道次序。失败时调用 CUDA Runtime 确认访问结束，无法确认时隔离到进程退出 |
+| [加载应答](../../src/distributed/executor_protocol.h) | C++ 追加分段数及每段的源张量名和行列半开区间，列按首维以外各维展平。沿用 1 MiB 帧上限，超限、截断或额外尾部均拒绝 |
+| [整组确认](../../src/distributed/weight_validation.cpp)和[进程组](../../src/distributed/process_group.cpp) | C++ 按连接确定 Rank。协调器只读模型配置，按 Rank 和组大小重建各源的计划，允许计划内的 KV 头及归一化复制。收齐有效控制帧后若内容不符，尝试整组卸载，保留原始错误与卸载失败原因。连接中断或 Worker 报错时直接隔离并回收故障组 |
+| [校验入口](../../test/distributed/run_qwen35_validation.py) | Python 生成小型输入、检查落盘故障和汇总结果。Bash [后台启动器](../../test/distributed/launch_qwen35_process.sh)记录命令、PID、输出与退出码。C++ [检查器](../../test/distributed/qwen35_validation.cpp)调用正式读取器、应答编解码和整组确认逻辑，设备模式调用真实进程组加载指令 |
+
+| 检查范围 | 用例数 | 通过条件 |
+| --- | ---: | --- |
+| 仅输入文件 | 10 | 3 组合法结构及 7 组损坏文件均符合指定条件。只验收 [TP-04C8e](../../project/TODO.md#tp-04c8e) |
+| 主机检查器 | 25 | 加载真实小文件，按 Rank 模拟 TP1、TP2、TP4 回执。拒绝范围重复、缺失、越界、目标错配、帧错误和词表不符，验证卸载次数和原始错误。显存边界通过给定字节数检查 |
+| TP1 GPU Worker | 7 | 各文件故障均在推理前失败，核对原始原因、设备号、影响范围和子进程回收 |
+
+以下命令使用已有的检查器。真实生成仍限 TP1。TP2 和 TP4 的联合前向、在途设备访问发生故障时的多卡回收，以及真实显存不足场景仍须在设备上分别验证。
+
+```bash
+test/distributed/launch_qwen35_process.sh --validation-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --validation-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --validation-only --build "$BUILD" --device 0 --architecture "$ARCH"
+```

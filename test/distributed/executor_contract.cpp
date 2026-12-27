@@ -353,7 +353,7 @@ void CheckCounts(const std::string &name) {
     for (size_t rank = 0; rank < 2; ++rank) {
         request.AllocationSubmitted(key, rank);
         request.Allocated(key, rank);
-        request.Execute(rank, Phase::Prefill);
+        request.Execute(key, rank, Phase::Prefill);
     }
     auto check = [&](uint32_t planned, uint32_t computed, uint64_t generated) {
         const auto counts = request.Counts();
@@ -437,7 +437,7 @@ void CheckCounts(const std::string &name) {
         Require(!request.ForwardCompleted(first, 4) && !request.ForwardCompleted(last, 6));
         Require(request.Sampled(key, 1) && !request.Sampled(key, 1));
         check(7, 6, 1);
-        for (size_t rank = 0; rank < 2; ++rank) request.Execute(rank, Phase::Decode);
+        for (size_t rank = 0; rank < 2; ++rank) request.Execute(key, rank, Phase::Decode);
         Require(request.ForwardCompleted(decode, 7) && !request.ForwardCompleted(decode, 7));
         Require(!request.Sampled(key, 1) && request.Sampled(key, 2));
         check(7, 7, 2);
@@ -446,7 +446,7 @@ void CheckCounts(const std::string &name) {
     Require(name == "counts_ahead");
     Require(request.Sampled(key, 1));
     check(7, 6, 1);
-    for (size_t rank = 0; rank < 2; ++rank) request.Execute(rank, Phase::Decode);
+    for (size_t rank = 0; rank < 2; ++rank) request.Execute(key, rank, Phase::Decode);
     Require(request.ForwardCompleted(decode, 7));
     check(7, 7, 1);
     Require(request.Sampled(key, 2));
@@ -626,7 +626,7 @@ void CheckFinish(const std::string &name) {
     request.Admit();
     request.AllocationSubmitted(key, 0);
     request.Allocated(key, 0);
-    request.Execute(0, Phase::Prefill);
+    request.Execute(key, 0, Phase::Prefill);
     if (name == "finish_empty") {
         Require(!request.FinishIfNeeded({}) && !request.FinishIfNeeded({Reason::NONE}));
         Reject([&] { request.Finish(Reason::NONE); });
@@ -748,8 +748,8 @@ void CheckWorkerResource(const std::string &name) {
     Reject([&] { request.Allocated(key, 0); });
     request.AllocationSubmitted(key, 1);
     Reject([&] { request.AllocationSubmitted(key, 1); });
-    request.Execute(0, Phase::Prefill);
-    Reject([&] { request.Execute(1, Phase::Prefill); });
+    request.Execute(key, 0, Phase::Prefill);
+    Reject([&] { request.Execute(key, 1, Phase::Prefill); });
     Reject([&] { request.Lost(stale, 1); });
     Reject([&] { request.Allocated(stale, 1); });
     Require(request.Status() == State::Running && request.Reason() == FinishReason::NONE);
@@ -778,7 +778,7 @@ void CheckWorkerResource(const std::string &name) {
         Reject([&] { request.Allocated(key, 1); });
     } else if (name == "resource_late_allocation") {
         request.Allocated(key, 1);
-        Reject([&] { request.Execute(1, Phase::Prefill); });
+        Reject([&] { request.Execute(key, 1, Phase::Prefill); });
         request.Quiescent(key, 1);
         Require(request.Released(key, 1));
     } else if (name == "resource_draining") {
@@ -864,7 +864,7 @@ void CheckPhase(const std::string &name) {
         Require(request.ForwardCompleted(first, 3));
         Reject([&] { request.Sampled(key, 1); });
         request.Allocated(key, 0);
-        request.Execute(0, Phase::Prefill);
+        request.Execute(key, 0, Phase::Prefill);
         Require(request.Sampled(key, 1));
         return;
     }
@@ -874,10 +874,10 @@ void CheckPhase(const std::string &name) {
     if (name == "phase_direct") {
         Reject([&] { request.Restored(key, 3); });
         request.Restored(key, 2);
-        Reject([&] { request.Execute(0, Phase::Decode); });
+        Reject([&] { request.Execute(key, 0, Phase::Decode); });
         Require(!request.CurrentPhase() && request.Counts().computed == 2);
     } else {
-        request.Execute(0, Phase::Prefill);
+        request.Execute(key, 0, Phase::Prefill);
         if (name == "phase_bounds") {
             auto invalid = first;
             invalid.step = 1;
@@ -891,7 +891,7 @@ void CheckPhase(const std::string &name) {
         Require(request.CurrentPhase() == Phase::Prefill && !request.Counts().generated);
     }
 
-    request.Execute(0, Phase::Prefill);
+    request.Execute(key, 0, Phase::Prefill);
     ExecutorCommand tail{ExecutorOp::ExecuteBatch, key};
     tail.start = 2;
     tail.count = 1;
@@ -905,9 +905,9 @@ void CheckPhase(const std::string &name) {
     decode.step = 2;
     if (name == "phase_ahead") request.Submitted(decode);
     Require(request.ForwardCompleted(tail, 3));
-    Reject([&] { request.Execute(0, Phase::Decode); });
+    Reject([&] { request.Execute(key, 0, Phase::Decode); });
     Require(request.Sampled(key, 1));
-    Reject([&] { request.Execute(0, Phase::Prefill); });
+    Reject([&] { request.Execute(key, 0, Phase::Prefill); });
     if (name == "phase_ahead") {
         Reject([&] { request.ForwardCompleted(decode, 4); });
     } else {
@@ -915,21 +915,145 @@ void CheckPhase(const std::string &name) {
         Reject([&] { request.Submitted(decode); });
     }
 
-    request.Execute(0, Phase::Decode);
+    request.Execute(key, 0, Phase::Decode);
     if (name != "phase_ahead") request.Submitted(decode);
     Require(request.ForwardCompleted(decode, 4));
     if (name == "phase_decode") {
-        Reject([&] { request.Execute(0, Phase::Decode); });
+        Reject([&] { request.Execute(key, 0, Phase::Decode); });
         Require(request.CurrentPhase() == Phase::Decode && request.Counts().generated == 1);
     }
     Require(request.Sampled(key, 2));
-    request.Execute(0, Phase::Decode);
+    request.Execute(key, 0, Phase::Decode);
     request.Finish(FinishReason::LENGTH);
     Require(!request.CurrentPhase());
 }
 
+/**
+ * 驱动普通生成的正式计划与状态模块，核对安全点、两种资源处理方式和续算步号。
+ * @param name 指定分块、保留、重算、迟到确认或等待期间终止场景，不模拟设备计算。
+ */
+void CheckPreemption(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Resource = RequestLifecycle::Resource;
+    RequestLifecycle request({1}, 2, 3);
+    request.Enqueue();
+    request.Admit();
+    const auto original = request.Key();
+    auto allocate = [&](size_t rank) {
+        const auto key = request.Key();
+        request.AllocationSubmitted(key, rank);
+        request.Allocated(key, rank);
+    };
+    auto submit = [&](const ExecutorCommand &cmd) {
+        for (size_t rank = 0; rank < 2; ++rank) request.Execute(cmd.key, rank, cmd.phase);
+        request.Submitted(cmd);
+        Require(request.ForwardCompleted(cmd, cmd.start + cmd.count));
+    };
+    allocate(0);
+    Reject([&] { request.Preempt(original); });
+    allocate(1);
+
+    const bool partial = name == "preempt_chunk";
+    const auto first = PlanGenerationStep(request, partial ? 2 : 3, true);
+    Require(first.count == (partial ? 2u : 3u) && first.step == (partial ? 0u : 1u));
+    submit(first);
+    if (!partial) {
+        Reject([&] { request.Preempt(original); });
+        Reject([&] { PlanGenerationStep(request, 1, false); });
+        Require(request.Sampled(original, 1));
+        const auto next = PlanGenerationStep(request, 1, false);
+        Require(next.phase == Phase::Decode && next.start == 3 && next.step == 2);
+        submit(next);
+        Require(request.Sampled(original, 2));
+    }
+
+    const auto before = request.Counts();
+    request.Preempt(original);
+    Require(request.Status() == State::Waiting && !request.CurrentPhase() &&
+            request.Reason() == FinishReason::NONE && request.Key() == original);
+    Reject([&] { PlanGenerationStep(request, 1, false); });
+    Reject([&] { request.Admit(); });
+    if (name == "preempt_retain" || partial) {
+        Reject([&] { request.ConfirmRetained(original, 0, before.computed + 1, before.generated); });
+        request.ConfirmRetained(original, 0, before.computed, before.generated);
+        Reject([&] { request.Admit(); });
+        request.ConfirmRetained(original, 1, before.computed, before.generated);
+        request.Admit();
+        Require(!request.CurrentPhase() && request.Key() == original);
+        const auto next = PlanGenerationStep(request, 4, false);
+        Require(next.start == before.computed && next.count == 1 && next.step == before.generated + 1 &&
+                next.phase == (partial ? Phase::Prefill : Phase::Decode));
+        submit(next);
+        Require(request.Sampled(original, next.step));
+        request.Preempt(original);
+        Reject([&] { request.Admit(); });
+        return;
+    }
+
+    request.Quiescent(original, 0);
+    Require(request.Released(original, 0));
+    if (name == "preempt_lost") {
+        request.Lost(original, 1);
+        Require(request.Status() == State::Finishing && request.Reason() == FinishReason::ERROR);
+        Reject([&] { request.Admit(); });
+        Require(request.VerifiedReleased(original, 1) && request.Status() == State::Finished);
+        return;
+    }
+    request.ConfirmRetained(original, 1, before.computed, before.generated);
+    Reject([&] { request.Admit(); });
+    request.Draining(original, 1);
+    Reject([&] { request.Admit(); });
+    request.Quiescent(original, 1);
+    Reject([&] { request.Admit(); });
+    if (name == "preempt_cancel") {
+        request.Finish(FinishReason::CANCELLED);
+        Require(request.Released(original, 1) && request.Status() == State::Finished);
+        Require(request.Key() == original && request.Reason() == FinishReason::CANCELLED);
+        Reject([&] { request.Admit(); });
+        return;
+    }
+
+    Require(request.Released(original, 1) && request.Status() == State::Waiting);
+    request.Admit();
+    const auto key = request.Key();
+    Require(key.generation == 2 && key.uuid == original.uuid && !request.CurrentPhase());
+    Require(request.Counts().generated == 2 && !request.Counts().computed && !request.Counts().planned);
+    Require(request.PrefillEnd() == 5 && request.ResourceAt(0) == Resource::Unallocated);
+    allocate(0);
+    Reject([&] { request.Execute(key, 0, Phase::Decode); });
+    Reject([&] { request.Execute(original, 0, Phase::Prefill); });
+    Reject([&] { request.Released(original, 0); });
+    Reject([&] { request.Lost(original, 0); });
+    Reject([&] { request.Sampled(original, 3); });
+    Require(request.Status() == State::Running && request.ResourceAt(0) == Resource::InUse);
+    if (name == "preempt_stale") {
+        request.Execute(key, 0, Phase::Prefill);
+        Reject([&] { request.Execute(key, 1, Phase::Prefill); });
+        return;
+    }
+
+    allocate(1);
+    if (name == "preempt_prefix") request.Restored(key, 3);
+    else Require(name == "preempt_cold");
+    for (uint32_t start = name == "preempt_prefix" ? 3 : 0; start < 5;) {
+        const auto replay = PlanGenerationStep(request, 2, true);
+        const auto count = std::min(2u, 5u - start);
+        start += count;
+        Require(replay.phase == Phase::Prefill && replay.start + count == start && replay.count == count);
+        Require(replay.step == (start == 5 ? 3u : 0u) && replay.trace == (start == 5));
+        submit(replay);
+        Require(request.Counts().generated == 2);
+    }
+    Require(!request.Sampled(key, 2) && request.Sampled(key, 3));
+    const auto next = PlanGenerationStep(request, 2, false);
+    Require(next.phase == Phase::Decode && next.start == 5 && next.step == 4);
+    submit(next);
+    Require(request.Sampled(key, 4));
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("preempt_", 0) == 0) return CheckPreemption(name);
     if (name.rfind("phase_", 0) == 0) return CheckPhase(name);
     if (name == "allocation_split" || name == "allocation_fused")
         return CheckUnconfirmedAllocation(name == "allocation_fused");
@@ -1005,19 +1129,19 @@ void Run(const std::string &name) {
         r.Admit();
         r.AllocationSubmitted(key, 0);
         r.Allocated(key, 0);
-        r.Execute(0, Phase::Prefill);
-        Reject([&] { r.Execute(1, Phase::Prefill); });
+        r.Execute(key, 0, Phase::Prefill);
+        Reject([&] { r.Execute(key, 1, Phase::Prefill); });
         r.AllocationSubmitted(key, 1);
         r.Allocated(key, 1);
-        r.Execute(1, Phase::Prefill);
-        Reject([&] { r.Execute(0, Phase::Decode); });
+        r.Execute(key, 1, Phase::Prefill);
+        Reject([&] { r.Execute(key, 0, Phase::Decode); });
         ExecutorCommand initial{ExecutorOp::ExecuteBatch, key};
         initial.count = 1;
         initial.step = 1;
         r.Submitted(initial);
         Require(r.ForwardCompleted(initial, 1) && r.Sampled(key, 1));
-        r.Execute(0, Phase::Decode);
-        Reject([&] { r.Execute(0, Phase::Prefill); });
+        r.Execute(key, 0, Phase::Decode);
+        Reject([&] { r.Execute(key, 0, Phase::Prefill); });
         r.Finish(FinishReason::EOS);
         Reject([&] { r.Released(key, 0); });
         r.Quiescent(key, 0);

@@ -679,8 +679,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管申请双重检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-allocation-budget)，多卡实测待补 | 待编译及 GPU 验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
 | [TP-04AD3a](#tp-04ad3a) | 本卡托管显存的预算与释放规则 | 已接 C++ 管理器和 11 项主机用例 | 待编译及验证 | 未验收 | 核对每卡独立预算、驱动余量变化、分配失败及释放结果不明时的处理 |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
-| [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已确认默认启用，待实现 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
-| [TP-04AE1](#tp-04ae1) | [各卡启动显存核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已确认按本卡总显存核算，待实现 | 待验证 | 未验收 | 逐卡核对引擎剩余预算和实际空闲显存，常驻资源和预算外安全余量均只扣一次 |
+| [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已接单卡加载前后核算，联合规划待补 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
+| [TP-04AE1](#tp-04ae1) | [各卡启动显存核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[单卡加载前后核算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-memory)，工作区与多卡核验待补 | 待编译及 GPU 验证 | 未验收 | 逐卡核对引擎剩余预算和实际空闲显存，常驻资源和预算外安全余量均只扣一次 |
+| [TP-04AE1a](#tp-04ae1a) | 启动显存记录判定 | Python 合成记录交叉核对 | 3/3 通过 | 验收成功 | 只验收外部占用、重复扣减及启动记录与首次快照不符的判定 |
+| [TP-04AE1b](#tp-04ae1b) | 本卡启动预算核算 | 已接 C++ 管理器与 6 项主机用例 | 待编译及验证 | 未验收 | 核对默认比例、外部占用、下限、异常数据、预热超额和重新加载 |
+| [TP-04AE1c](#tp-04ae1c) | 单卡加载与预热后实测显存 | 已接 Qwen3.5 稠密执行器与设备检查 | 待编译及 GPU 验证 | 未验收 | 对照目标权重回读、启动统计与首个托管显存快照 |
 | [TP-04AE2](#tp-04ae2) | [TP 组共同支持的参数组合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认按副本选择，待实现 | 待验证 | 未验收 | 各卡容量不同时逐卡核对同一组合可行，独立副本互不限制，运行时不新增逐轮全组查询 |
 | [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已确认显式值保持不变，待实现 | 待验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
 | [TP-04AE4](#tp-04ae4) | [候选组合的预热验证与容量不足处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认预热通过后生效，待实现 | 待验证 | 未验收 | 核对实测显存峰值与计划缓存容量能同时满足预算。确认容量不足时仅调低自动项并重新预热，无可行组合或其他故障时报告失败 |
@@ -3210,6 +3213,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae1"></a>
 
 **TP-04AE1｜各卡启动显存核算**　对照[本卡用量统计](#tp-04ad2)和[预算管理接口](#tp-04ad3)，核对加载模型后的余量。以 24 GiB 卡为例，默认预算为 21.6 GiB，常驻占用 14 GiB 后剩余预算为 7.6 GiB，不再扣除 2.4 GiB。另覆盖其他进程占用显存的情况，新增分配不得超过本卡实际空闲量。用相同并发数、不同单轮计算量的组合检查工作区变化对 KV 页容量的影响。
+
+<a id="tp-04ae1a"></a>
+
+**TP-04AE1a｜启动显存记录判定**　2026-12-27 [显存检查入口](../test/distributed/run_qwen35_memory.py)的三项合成启动记录通过。保留在显存检查报告内，另 18 项统计记录判定见 [TP-04AD2a](#tp-04ad2a)。不包含 C++ 或设备执行。
+
+<a id="tp-04ae1b"></a>
+
+**TP-04AE1b｜本卡启动预算核算**　用[主机检查器](../test/distributed/qwen35_index_check.cpp)向正式显存管理器提供模拟设备读数。验证 24 GiB 示例，另检查外部释放掩盖常驻占用、用量溢出、超额、设备总量变化与旧分配残留。
+
+<a id="tp-04ae1c"></a>
+
+**TP-04AE1c｜单卡加载与预热后实测显存**　[权重回读检查](../test/distributed/qwen35_weight_check.cpp)按目标张量核对已计入的字节数。双请求显存用例检查同一 Worker 的加载前后读数与第一次查询结果。设备空闲量差值只能估计占用，预热峰值见 [TP-04AE4](#tp-04ae4)。
 
 <a id="tp-04ae2"></a>
 

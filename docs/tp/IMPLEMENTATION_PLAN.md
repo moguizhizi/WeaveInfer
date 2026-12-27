@@ -694,3 +694,17 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 当前由[单卡 Worker](../../src/distributed/executor_worker.cpp)在加载时申请采样存储，在卸载时归还。专用池保留自己的分配和回收方式。启动时如何核算这些资源见[启动规划](QWEN35_PROCESS_MIGRATION.md#startup-memory-plan)。
 
 [Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)按名称调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)。检查器只替换设备接口，逐项验证生产管理器的分配、拒绝、计费、归还和隔离。真实设备上的托管申请、采样和卸载另行验证。
+
+<a id="worker-startup-memory"></a>
+
+### 5.10 单卡加载前后核算显存
+
+本节接入 Qwen3.5 稠密版单卡进程。公共 C++ [显存管理器](../../src/distributed/worker_budget.h)在模型加载前通过 CUDA Runtime 读取总量和空闲量。默认按总量的 90% 向下取整，得到本卡引擎上限。加载前已存在的外部占用只影响实际空闲量。按两者中较小的值扣除后续采样存储，得到权重上限。
+
+1. [Worker](../../src/distributed/executor_worker.cpp)通过 C++ [运行选项](../../include/distributed/model_executor.h)把字节上限交给[稠密执行器](../../src/distributed/qwen35_executor.cpp)。[权重加载器](../../src/distributed/qwen35_weights.cpp)按目标精度核算设备存储，包含预热时迁移的归一化参数，绑定的输出头与输入权重只算一次。分配目标张量前检查预算和即时可用量。
+2. 预热结束，Worker 从本地执行器读取已建的缓存大小，再查一次本卡空闲量。常驻占用估计取「已知权重与缓存之和」和「加载期间设备空闲量的净减少」中的较大值。两者都包含权重，不能相加。按引擎上限减去估计值确定托管额度，申请采样存储时再检查当前空闲量。采样存储只在申请成功后实际扣费。
+3. 例如总量 24 GiB、常驻占用 14 GiB 时，引擎预算剩余约 7.6 GiB。设备实际空闲 5 GiB 时，当前新分配最多 5 GiB。模型发布前记录本卡加载前后读数、实际额度、权重、缓存及采样存储字节数。
+
+加载期间其他进程的申请和归还也会改变设备读数。外部申请可能抬高估计值，外部归还可能掩盖尚未单独统计的工作区开销。该估计只反映加载前后两个时点。预热峰值、后建的池、每种工作区的独立测量及多卡联合规划仍需分别核验。
+
+[Python 检查入口](../../test/distributed/run_qwen35_memory.py)按启动记录独立计算余额并与首次统计对照。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)覆盖默认比例、外部占用变化、常驻下限、异常容量、预热超额和重新加载。[设备权重检查器](../../test/distributed/qwen35_weight_check.cpp)另按各目标回读字节数核对执行器上报的权重合计。

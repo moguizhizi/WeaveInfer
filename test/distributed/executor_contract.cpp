@@ -341,6 +341,116 @@ void CheckQwen3(const std::string &name) {
     throw std::runtime_error("invalid Qwen3 execution result accepted");
 }
 
+/**
+ * 通过正式生命周期接口注入计划、汇总前向和采样事件。模拟两张卡的同一段结果已在适配层合并。
+ * @param name 指定提前一轮、重复事件、错误归属、收尾丢弃、恢复起点或非法范围检查。
+ */
+void CheckCounts(const std::string &name) {
+    RequestLifecycle request({1}, 2);
+    const auto key = request.Key();
+    request.Enqueue();
+    request.Admit();
+    for (size_t rank = 0; rank < 2; ++rank) {
+        request.Allocated(key, rank);
+        request.Execute(rank, Phase::Prefill);
+    }
+    auto check = [&](uint32_t planned, uint32_t computed, uint64_t generated) {
+        const auto counts = request.Counts();
+        Require(counts.planned == planned && counts.computed == computed && counts.generated == generated);
+    };
+    ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+    first.count = 4;
+    auto last = first;
+    last.start = 4;
+    last.count = 2;
+    last.step = 1;
+    auto decode = last;
+    decode.phase = Phase::Decode;
+    decode.start = 6;
+    decode.count = 1;
+    decode.step = 2;
+
+    if (name == "counts_restore") {
+        request.Restored(key, 4);
+        Reject([&] { request.Restored(key, 4); });
+        check(4, 4, 0);
+        request.Submitted(last);
+        Require(request.ForwardCompleted(last, 6) && request.Sampled(key, 1));
+        check(6, 6, 1);
+        return;
+    }
+    if (name == "counts_range") {
+        Reject([&] { request.Submitted(last); });
+        first.count = 0;
+        Reject([&] { request.Submitted(first); });
+        check(0, 0, 0);
+        request.Restored(key, UINT32_MAX - 1);
+        last.start = UINT32_MAX - 1;
+        Reject([&] { request.Submitted(last); });
+        check(UINT32_MAX - 1, UINT32_MAX - 1, 0);
+        return;
+    }
+
+    request.Submitted(first);
+    check(4, 0, 0);
+    request.Submitted(last);
+    check(6, 0, 0);
+    if (name == "counts_invalid") {
+        Reject([&] { request.Submitted(decode); });
+        Reject([&] { request.ForwardCompleted(last, 6); });
+        Reject([&] { request.ForwardCompleted(first, 3); });
+        Reject([&] { request.Sampled(key, 0); });
+        auto stale = first;
+        stale.phase = Phase::Decode;
+        Reject([&] { request.ForwardCompleted(stale, 4); });
+        stale = first;
+        stale.key.generation++;
+        Reject([&] { request.ForwardCompleted(stale, 4); });
+        check(6, 0, 0);
+        Require(request.ForwardCompleted(first, 4));
+        auto skipped = decode;
+        skipped.step++;
+        Reject([&] { request.Submitted(skipped); });
+        Reject([&] { request.Sampled(key, 1); });
+        Require(request.ForwardCompleted(last, 6));
+        Reject([&] { request.Sampled(stale.key, 1); });
+        Reject([&] { request.Sampled(key, 2); });
+        check(6, 6, 0);
+        return;
+    }
+
+    Require(request.ForwardCompleted(first, 4));
+    check(6, 4, 0);
+    request.Submitted(decode);
+    check(7, 4, 0);
+    Require(request.ForwardCompleted(last, 6));
+    check(7, 6, 0);
+    if (name == "counts_cancel") {
+        request.Finish(FinishReason::CANCELLED);
+        Require(!request.Sampled(key, 1) && !request.ForwardCompleted(decode, 7));
+        Reject([&] { request.Submitted(decode); });
+        check(7, 6, 0);
+        return;
+    }
+    if (name == "counts_duplicate") {
+        Require(!request.ForwardCompleted(first, 4) && !request.ForwardCompleted(last, 6));
+        Require(request.Sampled(key, 1) && !request.Sampled(key, 1));
+        check(7, 6, 1);
+        Require(request.ForwardCompleted(decode, 7) && !request.ForwardCompleted(decode, 7));
+        Require(!request.Sampled(key, 1) && request.Sampled(key, 2));
+        check(7, 7, 2);
+        return;
+    }
+    Require(name == "counts_ahead");
+    Require(request.Sampled(key, 1));
+    check(7, 6, 1);
+    for (size_t rank = 0; rank < 2; ++rank) request.Execute(rank, Phase::Decode);
+    Require(request.ForwardCompleted(decode, 7));
+    check(7, 7, 1);
+    Require(request.Sampled(key, 2));
+    check(7, 7, 2);
+}
+
 /** 通过公共编解码器核对分块计划，仅最后一个 Prefill 分块和 Decode 交付设备采样结果。 */
 void CheckGenerationChunks() {
     GenerationBackend backend;
@@ -489,6 +599,7 @@ void CheckGeneration(const std::string &name, const std::string &worker) {
 
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("counts_", 0) == 0) return CheckCounts(name);
     if (name == "generation_chunks") return CheckGenerationChunks();
     if (name.rfind("qwen3_", 0) == 0) return CheckQwen3(name);
     const RequestKey key{{1}, 1};

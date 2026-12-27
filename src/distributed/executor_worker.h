@@ -1,5 +1,6 @@
 #pragma once
 #include "executor_batch.h"
+#include "executor_sampling.h"
 #include "worker_memory.h"
 #include <functional>
 
@@ -28,16 +29,10 @@ private:
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
+    SamplingWorkspace sampling{};                ///< 本模型单行排序布局，加载期查询，卸载时失效。
+    uint64_t scratch{};                          ///< 公共显存管理器提供的工作区登记编号，逐行复用，卸载时归还。
     std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans,
                                        const std::function<void()> &prefetch);
 };
 
-/**
- * 选择最大分数，平分时取最小 ID。非有限分数或设备错误交给 Worker 隔离。
- * @param view 本卡完整 FP32 词表单行，最多 250000 列，全部整数 ID 可由 FP32 精确表示。
- * @param output 本请求独占的 FP32[1] 设备结果，直接供下一次嵌入读取。
- * @param trace 非空时接收本行有效分数，仅诊断使用。
- * @return 同步确认后的整数 ID，供主机回执使用。
- */
-uint32_t SampleGreedy(const LogitsView &view, float *output, std::vector<float> *trace);
 }

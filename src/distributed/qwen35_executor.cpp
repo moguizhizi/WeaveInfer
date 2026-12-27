@@ -530,7 +530,7 @@ public:
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
-                                            stateBytes, scratch});
+                                            stateBytes, scratch, info.vocabSize});
                 } catch (const WarmupCapacityError &failure) {
                     // 同步已经成功。当前实例尚未发布，重试必须在新的 Worker 中执行。
                     isolated = true;

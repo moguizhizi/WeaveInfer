@@ -286,8 +286,6 @@ class ProcessTPModel:
         validate_request(request, self._text_config['vocab_size'])
         if type(priority) is not int or (priority and self.backend != QWEN35_BACKEND):
             raise ValueError("unsupported request priority")
-        if self.backend == QWEN35_BACKEND and request['temperature'] != 0:
-            raise ValueError('Qwen3.5 process TP1 requires temperature=0')
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         with self._lifecycle_lock:
             if self._closing:

@@ -1,0 +1,39 @@
+#pragma once
+#include "distributed/model_executor.h"
+#include "distributed/sampling_parameters.h"
+
+namespace weaveinfer::distributed {
+
+/** Worker 在当前设备规划一行词表的排序空间，不持有显存。完成本行后下一行复用同一分配。 */
+struct SamplingWorkspace {
+    uint32_t vocab{};   ///< 不含填充的有效列数，必须与传入的分数行一致。
+    size_t stride{};    ///< 单个 64 位键数组向上对齐后的字节数，排序完成后输入数组用作 FP64 权重。
+    size_t temporary{}; ///< 当前设备的 CUB 查询结果，紧随两个键数组。
+
+    /** 返回需要由本卡管理器申请的总字节数。 */
+    size_t Bytes() const { return stride * 2 + temporary; }
+};
+
+/**
+ * 加载时按实际词表查询排序临时空间，不分配设备内存。
+ * @param vocab 当前完整词表的有效列数，范围为 1 至 250000。
+ * @return 两个互不重叠的键数组和临时区布局，查询失败或大小溢出时抛异常。
+ */
+SamplingWorkspace PlanSampling(uint32_t vocab);
+
+/**
+ * 在当前卡上选取单个 Token。零温度取最大分数，同分取最小 ID。
+ * 正温度按分数降序、ID 升序截取 Top-K，再按累计概率截取 Top-P，使用同一随机数选取。
+ * @param view 完整 FP32 词表单行，忽略末尾填充。不得与输出或工作区重叠。
+ * @param output 本请求独占的 FP32[1] 设备结果，直接供下一次嵌入读取。
+ * @param params 本代固定参数，禁止负温度和非法累计概率。
+ * @param uniform 由本请求当前生成步取得的 [0,1) 双精度数，贪心传零。
+ * @param plan 本卡加载时查询的布局。
+ * @param scratch 按布局分配的本卡连续工作区，贪心不使用。
+ * @param trace 非空时接收本行有效分数，仅诊断使用。
+ * @return 同步确认后的整数 ID。非法分数或设备失败抛异常，不回退主机采样。
+ */
+uint32_t SampleDeviceRow(const LogitsView &view, float *output, const SamplingParameters &params, double uniform,
+                         const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace);
+
+} // namespace weaveinfer::distributed

@@ -227,8 +227,6 @@ class ChatService:
             if (not self._priority_auth or len(authorization) != 1 or not authorization[0].isascii()
                     or not hmac.compare_digest(authorization[0], self._priority_auth)):
                 raise HTTPError(403, "not authorized to submit nonzero priority")
-        if getattr(self.session, "backend", None) == QWEN35_BACKEND and payload.get("temperature", 0) != 0:
-            raise HTTPError(400, "Qwen3.5 process TP1 requires temperature=0")
         request_id = request_id or uuid.uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", request_id):
             raise HTTPError(400, "X-Request-ID must contain 1..64 letters, digits, _, . or -")

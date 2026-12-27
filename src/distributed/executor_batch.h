@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "distributed/process_sampling.h"
 #include "executor_result.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@ struct ActiveRequest {
     uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
+    std::optional<RequestSamplingStream> random{}; ///< 正温度按原种子和已接受步数重建。只在实际采样时推进。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -185,7 +187,8 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
 
 /**
  * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
- * 只保护主机记录。前向已写入的设备状态不在此回滚，异常沿用 Worker 隔离流程。
+ * 只在整批成功时提交主机进度。前向已写入的设备状态和已消耗的随机数不在此回滚，
+ * 异常沿用 Worker 隔离流程，禁止在同一随机流上重试失败步。
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
  * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
  * @param report 按提交顺序返回的完成记录，整批消费一次。

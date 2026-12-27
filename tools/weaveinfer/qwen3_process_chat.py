@@ -4,7 +4,6 @@
 import argparse
 from datetime import datetime, timezone
 import json
-import math
 import os
 from pathlib import Path
 import shlex
@@ -210,7 +209,8 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
         if type(token) is not int or not 0 <= token < vocab:
             raise ValueError(f"token ID outside model vocabulary: {token}")
     temperature, top_p = request["temperature"], request["top_p"]
-    if not math.isfinite(temperature) or temperature < 0 or not math.isfinite(top_p) or not 0 < top_p <= 1:
+    if (type(temperature) not in (float, int) or type(top_p) not in (float, int) or
+            not 0 <= temperature <= sys.float_info.max or not 0 < top_p <= 1):
         raise ValueError("temperature must be finite >=0; top_p must be in (0,1]")
 
 
@@ -221,8 +221,6 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
         raise ValueError('unsupported process text model')
-    if config["model_type"] == "qwen3_5" and temperature != 0:
-        raise ValueError("Qwen3.5 process TP1 requires temperature=0")
     config = text_config(config)
     if raw:
         ids = tokenizer.encode(prompt, add_special_tokens=False)

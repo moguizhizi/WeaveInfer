@@ -75,7 +75,7 @@ RequestId RequestUuid(const std::string &input) {
     return id;
 }
 
-/** 公共二进制协议目前由单卡 Worker 执行贪心采样，加载回执提供词表大小。 */
+/** 公共二进制协议由单卡 Worker 执行 GPU 采样，加载回执提供词表大小。 */
 GenerationBackend SingleWorker(ProcessGroup &group) {
     GenerationBackend backend;
     backend.ranks = 1;
@@ -97,8 +97,8 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
-        if (options.temperature != 0 || !ValidSamplingParameters(options))
-            throw std::invalid_argument("TP1 executor requires greedy sampling");
+        if (!ValidSamplingParameters(options))
+            throw std::invalid_argument("invalid TP1 sampling parameters");
         if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
             prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
             throw std::invalid_argument("invalid request length");

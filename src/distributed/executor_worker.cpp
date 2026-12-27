@@ -16,19 +16,20 @@ ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDr
 }
 
 /**
- * 显式采样诊断时，使用同一行有效分数在 CPU 复核 GPU 贪心结果。
+ * 显式采样诊断时，使用同一行有效分数和同一个随机数在 CPU 复核 GPU 结果。
  * 原始分数、请求参数、设备 ID 和参考 ID 均留在本卡进程的诊断目录。分歧时保留证据并报错。
  * @param dir 单次诊断独占的目录，已有同名证据时拒绝覆盖。
  * @param item 所属的提交项，含本卡上下文、UUID、代次和非空生成步。
  * @param token 本行实际采样结果。
  * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
  * @param sampling 当前请求初始化时保存的固定采样参数。
+ * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
                         const std::vector<float> &scores, const SamplingParameters &sampling,
-                        int source, uint32_t slot) {
+                        double uniform, int source, uint32_t slot) {
     const auto stem = std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
     const auto path = dir + "/sample_" + stem + ".bin";
@@ -57,14 +58,27 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
         std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record worker sampling parameters");
 
-    // 当前单卡入口只允许贪心，参考计算无需推进请求的随机数状态。
-    const auto reference = SampleCpuRow(scores, sampling, 0.0);
+    if (sampling.temperature > 0) {
+        // 精确还原本次使用的 53 位抽样整数，便于跨批次和重入核对。
+        record.clear();
+        protocol::PutKey(record, item.key);
+        protocol::Put64(record, item.context);
+        protocol::Put64(record, *item.sampleStep);
+        protocol::Put64(record, uint64_t(uniform * 9007199254740992.0));
+        const auto draw = dir + "/draw_" + stem + ".bin";
+        file.reset(std::fopen(draw.c_str(), "wbx"));
+        if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
+            std::fclose(file.release()) != 0)
+            throw std::runtime_error("cannot record worker sampling draw");
+    }
+
+    const auto reference = SampleCpuRow(scores, sampling, uniform);
     const auto cpu = dir + "/reference_" + stem + ".bin";
     file.reset(std::fopen(cpu.c_str(), "wbx"));
     if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
         std::fwrite(&reference, sizeof(reference), 1, file.get()) != 1 || std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record CPU reference sample");
-    if (token != reference) throw std::runtime_error("GPU greedy sample differs from CPU reference");
+    if (token != reference) throw std::runtime_error("GPU sample differs from CPU reference");
 }
 
 /**
@@ -93,14 +107,19 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
             auto *trace = plans[index].trace ? &reply.logits : (sampleTraceDir.empty() ? nullptr : &local);
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
             const auto &item = submitted.items[index];
-            const auto &request = active.at(item.key.uuid);
+            auto &request = active.at(item.key.uuid);
             const auto slot = request.resultSlot;
             if (slot >= model.capacity.slots || (item.decodeToken && item.decodeToken != results + slot))
                 throw std::runtime_error("changed sample slot before write");
-            const auto token = SampleGreedy(single, results + slot, trace);
+            // 所有进度和采样行已核对。被跳过的请求和中间 Prefill 块不会进入此回调。
+            if (request.random.has_value() != (request.sampling.temperature > 0))
+                throw std::logic_error("unexpected request sampling stream");
+            const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
+            const auto token = SampleDeviceRow(single, results + slot, request.sampling, uniform, sampling,
+                                               request.random ? memory.Address(scratch) : nullptr, trace);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
-                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, source, slot);
+                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
             }
             return token;
         });
@@ -143,7 +162,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
-                startup.RecordWarmup(sample);
+                sampling = PlanSampling(sample.vocab);
+                startup.RecordWarmup(sample, sampling.Bytes());
+                std::fprintf(stderr, "WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
+                             sampling.vocab, sampling.stride, sampling.temporary, sampling.Bytes());
                 std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
                              "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
                              device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
@@ -162,7 +184,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
-                    !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
+                    !next.vocabSize || next.vocabSize != sampling.vocab || next.layerPlanId.empty() || next.weights.empty() ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
 
@@ -173,6 +195,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 const auto pools = StatePoolPlan::Plan(next);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 output = memory.Allocate(resultBytes);
+                scratch = memory.Allocate(sampling.Bytes());
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
@@ -204,7 +227,6 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (cmd.sampling.temperature != 0) throw std::invalid_argument("TP1 executor requires greedy sampling");
             const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
             if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
@@ -220,8 +242,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{
-                info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling});
+            sync_worker::ActiveRequest request{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling};
+            if (cmd.sampling.temperature > 0)
+                request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
+            active.emplace(cmd.key.uuid, std::move(request));
             break;
         }
         case ExecutorOp::ExecuteBatch:
@@ -268,6 +292,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         }
         case ExecutorOp::UnloadModel: {
             Require(executor->UnloadModel());
+            memory.Release(scratch);
+            scratch = 0;
+            sampling = {};
             memory.Release(output);
             output = 0;
             if (memory.AllocatedBytes()) throw std::runtime_error("outstanding worker memory");

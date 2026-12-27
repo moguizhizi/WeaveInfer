@@ -47,8 +47,9 @@ struct WorkerStartupMemory {
      * 用预热期间的最小空闲量限制扩容。设备占用增长与已知布局取较大值，
      * 按预热已经覆盖的基础 KV 和活动状态计算增量，额外槽位和待申请字节只留一次。
      * @param sample 本次加载的单卡观测。读数不一致、重复提交或容量不足时拒绝发布。
+     * @param sampling 预热后待申请的公共采样工作区，单位字节。与托管结果槽分别计入一次。
      */
-    void RecordWarmup(const WarmupMemory &sample) {
+    void RecordWarmup(const WarmupMemory &sample, size_t sampling = 0) {
         if (warmupKVLimit || sample.samples < 3 || sample.total != before.total ||
             sample.minFree > before.total || !sample.weights || !sample.kv ||
             sample.activeState > sample.states || sample.weights > modelStorageLimit ||
@@ -66,12 +67,15 @@ struct WorkerStartupMemory {
                 " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
                 " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
 
-        if (sample.batchScratch > room - pending - extra ||
-            sample.batchScratch > modelStorageLimit - sample.weights - sample.kv - sample.states)
+        const auto available = std::min<uint64_t>(room - pending - extra,
+                                                 modelStorageLimit - sample.weights - sample.kv - sample.states);
+        if (sampling > available)
+            throw WarmupCapacityError("insufficient worker sampling workspace");
+        if (sample.batchScratch > available - sampling)
             throw WarmupCapacityError("insufficient worker batch workspace");
         batchScratch = size_t(sample.batchScratch);
-        pending += batchScratch;
-        modelStorageLimit -= batchScratch;
+        pending += batchScratch + sampling;
+        modelStorageLimit -= batchScratch + sampling;
         warmupKVLimit = size_t(sample.kv) + (room - pending - extra);
     }
 };

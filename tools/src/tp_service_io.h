@@ -23,6 +23,7 @@
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -75,6 +76,7 @@ class ServiceIO {
     std::deque<Json> outgoing; ///< 待发送的不可变响应，保持控制线程提交顺序。
     std::map<uint32_t, Submission> active; ///< 本次会话尚未交付最终结果的生成命令。
     std::set<std::string> uuids; ///< 活动 UUID 去重，空值仅兼容原有按序发送的客户端。
+    std::set<uint32_t> cancellations; ///< 尚未转交控制线程的取消序号，活动请求的标记保留到最终应答。
     std::exception_ptr failure; ///< 通信失败后交给控制线程处理，禁止继续复用连接。
     bool eof = false;           ///< 帧边界收到 EOF 时通知控制线程卸载。
     bool draining = false;      ///< 控制线程已提交最后一个响应，发完后退出。
@@ -112,6 +114,7 @@ class ServiceIO {
         if (uuid && *uuid != it->second.uuid) throw std::runtime_error("session cancellation UUID mismatch");
         if (!it->second.cancelled) {
             it->second.cancelled = true;
+            cancellations.insert(id);
             Notify(interrupt);
         }
     }
@@ -159,6 +162,7 @@ class ServiceIO {
             if (!uuid.empty() && !uuids.insert(uuid).second)
                 throw std::runtime_error("duplicate active session UUID");
             active.emplace(id, Submission{uuid, earlyCancel});
+            if (earlyCancel) cancellations.insert(id);
         }
         earlyCancel = false;
         shutdown = op == "shutdown";
@@ -304,6 +308,22 @@ public:
     }
 
     /**
+     * 在计算步边界提取已经到达的消息，不等待新数据，也不越过清缓存或关闭等管理命令。
+     * @param requests 本轮生成命令，调用者提供空容器，取走后由控制线程完成准入检查。
+     * @param cancelled 本轮待处理的取消序号，调用者提供空容器，运行中请求仍按自身标记检查。
+     */
+    void TakeReady(std::vector<Json> &requests, std::set<uint32_t> &cancelled) {
+        std::lock_guard<std::mutex> lock(mutex);
+        Check();
+        if (eof) throw std::runtime_error("session client disconnected");
+        while (!incoming.empty() && incoming.front()["op"].string_value() == "generate") {
+            requests.push_back(std::move(incoming.front()));
+            incoming.pop_front();
+        }
+        cancelled.swap(cancellations);
+    }
+
+    /**
      * 交付一个响应，生成的最终结果入队时一并解除取消关联。
      * @param response 已由控制线程确定的结果、错误、Token 或控制应答。
      */
@@ -316,6 +336,7 @@ public:
             if (it == active.end() || it->second.uuid != response["uuid"].string_value())
                 throw std::runtime_error("unknown session completion");
             uuids.erase(it->second.uuid);
+            cancellations.erase(it->first);
             active.erase(it);
         }
         if (outgoing.empty()) Notify(wake);

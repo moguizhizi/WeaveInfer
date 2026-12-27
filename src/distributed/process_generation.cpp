@@ -264,15 +264,73 @@ void ProcessGeneration::RequireIdle() const {
 
 void ProcessGeneration::Clear() {
     RequireIdle();
+    if (!waiting.empty()) throw std::logic_error("pending generation before cache clear");
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::ClearCache});
 }
 
 void ProcessGeneration::Unload() {
     RequireIdle();
+    if (!waiting.empty()) throw std::logic_error("pending generation before model unload");
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
+}
+
+RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
+                                            const std::string &uuid) const {
+    if (!loaded) throw std::logic_error("no loaded model");
+    if (uncertain) throw std::logic_error("unconfirmed worker transaction");
+    backend.validate(prompt, options, confirmed.vocab);
+    if (backend.fusedPrefill && prompt.size() > chunkSize)
+        throw std::invalid_argument("fused Prefill requires the full prompt");
+
+    RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
+    request.Enqueue();
+    return request;
+}
+
+uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
+                                    std::vector<uint32_t> prompt, GenerationOptions options) {
+    if (!sequence || uuid.empty() || positions.count(sequence))
+        throw std::invalid_argument("invalid generation submission");
+    if (backend.fusedPrefill) throw std::logic_error("queued admission requires independent request creation");
+    auto request = Prepare(prompt, options, uuid);
+    if (lastOrder == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("queue order exhausted");
+
+    const auto order = lastOrder + 1;
+    auto entry = waiting.emplace(order, Waiting{sequence, std::move(request), std::move(prompt), std::move(options)});
+    try {
+        positions.emplace(sequence, order);
+    } catch (...) {
+        waiting.erase(entry.first);
+        throw;
+    }
+    lastOrder = order;
+    return order;
+}
+
+bool ProcessGeneration::CancelWaiting(uint32_t sequence) {
+    auto position = positions.find(sequence);
+    if (position == positions.end()) return false;
+    auto &request = waiting.at(position->second).request;
+    request.Finish(FinishReason::CANCELLED);
+    if (request.Status() != RequestLifecycle::State::Finished)
+        throw std::logic_error("waiting request still owns resources");
+    waiting.erase(position->second);
+    positions.erase(position);
+    return true;
+}
+
+GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
+        const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+        const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect) {
+    RequireIdle();
+    if (!sequence || NextWaiting() != sequence) throw std::logic_error("unexpected generation head");
+    positions.erase(sequence);
+    auto head = waiting.extract(waiting.begin());
+    auto &item = head.mapped();
+    return Execute(std::move(item.request), item.prompt, item.options, trace, observer, cancelled, cancelFd, collect);
 }
 
 GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
@@ -280,11 +338,14 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
         const std::function<void(uint32_t, const std::vector<float>&)> &observer,
         const std::function<bool()> &cancelled, int cancelFd) {
     RequireIdle();
-    if (!loaded) throw std::logic_error("no loaded model");
-    backend.validate(prompt, options, confirmed.vocab);
-    if (backend.fusedPrefill && prompt.size() > chunkSize)
-        throw std::invalid_argument("fused Prefill requires the full prompt");
+    if (!waiting.empty()) throw std::logic_error("cannot bypass waiting generation");
+    return Execute(Prepare(prompt, options, uuid), prompt, options, trace, observer, cancelled, cancelFd, {});
+}
 
+GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std::vector<uint32_t> &prompt,
+        const GenerationOptions &options, bool trace,
+        const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+        const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect) {
     GenerationInput input;
     input.cancelFd = cancelFd;
     if (cancelled) input.cancelled = std::cref(cancelled);
@@ -293,8 +354,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
     std::exception_ptr error;
-    auto &request = last.emplace(RequestUuid(uuid), backend.ranks, prompt.size());
-    request.Enqueue();
+    auto &request = last.emplace(std::move(prepared));
     const auto key = request.Key();
     auto allocate = [&] {
         for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(key, rank);
@@ -310,6 +370,8 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
         }
 
         while (request.Status() == RequestLifecycle::State::Running) {
+            // 当前事务已确认。只允许控制线程在下一轮提交前修改等待队列。
+            if (collect) collect();
             const auto compute = Plan(prompt, capacity, trace);
             const bool opening = backend.fusedPrefill && !compute.start;
             // 合并启动帧只有一次通信。收到确认后才能认领各卡上下文，回载取消也必须收尾。

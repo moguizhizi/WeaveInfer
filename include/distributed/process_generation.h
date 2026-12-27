@@ -2,6 +2,7 @@
 #include "distributed/process_group.h"
 #include "distributed/request_lifecycle.h"
 #include <exception>
+#include <map>
 
 namespace weaveinfer::distributed {
 
@@ -84,7 +85,7 @@ struct GenerationBackend {
     std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
 };
 
-/** 协调进程内的常驻生成会话。独占一次请求的计划、已确认进度和各参与卡回收记录。 */
+/** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
 class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
@@ -112,6 +113,33 @@ public:
                               const std::string &uuid, bool trace,
                               const std::function<void(uint32_t, const std::vector<float>&)> &observer,
                               const std::function<bool()> &cancelled, int cancelFd = -1);
+    /**
+     * 在控制线程校验并登记普通生成请求。排队期间只持有主机输入，不申请 Worker 资源。
+     * @param sequence 本次连接的生成消息序号，仅关联应答和取消。
+     * @param uuid 在服务端分配的请求标识。通信层已排除同时活动的重复 UUID。
+     * @param prompt 全局词表 Token ID，成功接收后由队列持有。
+     * @param options 本次提交的固定生成参数。
+     * @return 副本内首次入队序号，从 1 开始。入队前拒绝不消耗序号。
+     */
+    uint64_t Enqueue(uint32_t sequence, const std::string &uuid, std::vector<uint32_t> prompt, GenerationOptions options);
+    /** 取最早等待请求的通信序号。空队列返回 0，不转移记录所有权。 */
+    uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.begin()->second.sequence; }
+    /** 仅取消尚未准入的提交。返回 false 表示当前不在等待队列，不能据此判定运行中的请求已结束。 */
+    bool CancelWaiting(uint32_t sequence);
+    /**
+     * 沿用排队时已建立的请求记录，执行并收尾当前队首。
+     * @param sequence 已选队首的通信序号，用于核对调用方响应上下文。
+     * @param trace 是否返回完整词表分数。
+     * @param observer 采样后同步交付 Token 和可选分数。
+     * @param cancelled 本次运行的取消探针。
+     * @param cancelFd 可中止通信监听的通知描述符。
+     * @param collect 在控制线程的计算步边界接收其他提交和取消，不在 Worker 通信线程调用。
+     * @return 已确认资源归还的结果，计算或收尾失败时抛异常。
+     */
+    GenerationResult GenerateNext(uint32_t sequence, bool trace,
+                                  const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+                                  const std::function<bool()> &cancelled, int cancelFd,
+                                  const std::function<void()> &collect);
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -121,6 +149,16 @@ public:
     /** 返回当前被隔离请求的收尾故障。成功归还或未执行收尾时为空。 */
     std::optional<GenerationCleanupFailure> CleanupFailure() const;
 private:
+    /** 未准入请求。控制线程取出队首时转移同一个生命周期记录，原始输入存活至本次执行结束。 */
+    struct Waiting {
+        uint32_t sequence;            ///< 本连接用于交付该请求应答的消息序号，独立于副本排队顺序。
+        RequestLifecycle request;     ///< 入队时建立的 UUID、代次和进度，排队期间无设备分配。
+        std::vector<uint32_t> prompt; ///< 尚未传给 Worker 的输入 Token。
+        GenerationOptions options;    ///< 校验通过的固定采样参数，取消时随记录销毁。
+    };
+    std::map<uint64_t, Waiting> waiting; ///< 本副本唯一等待队列，按首次入队序号执行 FCFS。
+    std::map<uint32_t, uint64_t> positions; ///< 通信序号到排队序号的反查索引，取消或准入时移除。
+    uint64_t lastOrder{}; ///< 本副本最近一次分配的入队序号，取消或取出后不回退。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
@@ -128,6 +166,14 @@ private:
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
+    /** 两种入口共用校验和生命周期登记，禁止在通信结果不明时接收新请求。 */
+    RequestLifecycle Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
+                             const std::string &uuid) const;
+    /** 借用本次输入执行已入队请求，所有路径共用原有取消、采样和归还检查。 */
+    GenerationResult Execute(RequestLifecycle request, const std::vector<uint32_t> &prompt,
+                             const GenerationOptions &options, bool trace,
+                             const std::function<void(uint32_t, const std::vector<float>&)> &observer,
+                             const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect);
     /** 根据已确认进度生成本轮计划，只有末块和 Decode 才携带采样步号。 */
     ExecutorCommand Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const;
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */

@@ -2,7 +2,7 @@
 #include "distributed/startup_schedule.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
-#include "tp_service_io.h"
+#include "tp_generation_queue.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,49 +25,10 @@
 #include <unistd.h>
 
 using namespace weaveinfer::distributed;
+using namespace weaveinfer::distributed::session;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {
-/** 将 JSON 字段读取为 uint32；拒绝隐式类型转换和截断。 */
-uint32_t Integer(const Json &value) {
-    double x = value.number_value();
-    if (!value.is_number() || !std::isfinite(x) || x < 0 || x > 4294967295.0 || x != std::floor(x)) {
-        throw std::runtime_error("generation field must be uint32");
-    }
-    return uint32_t(x);
-}
-
-/** 读取有限浮点采样参数；范围由公开采样接口统一验证。 */
-double Number(const Json &value) {
-    if (!value.is_number() || !std::isfinite(value.number_value())) {
-        throw std::runtime_error("generation field must be finite number");
-    }
-    return value.number_value();
-}
-
-/** 读取 token ID 数组；只负责 JSON 类型，词表范围由模型接口检查。 */
-std::vector<uint32_t> Ids(const Json &value) {
-    if (!value.is_array()) {
-        throw std::runtime_error("generation IDs must be array");
-    }
-    std::vector<uint32_t> ids;
-    for (const auto &item : value.array_items()) {
-        ids.push_back(Integer(item));
-    }
-    return ids;
-}
-
-/**
- * 读取内部候选观测开关；默认关闭，非法类型在执行模型前拒绝。
- * @param request 本地生成或 PD step 请求；trace_top5 仅接受布尔值。
- * @return 是否导出同一步实际采样使用的 Top5，不影响采样参数。
- */
-bool TraceTop5(const Json &request) {
-    if (!request.object_items().count("trace_top5")) return false;
-    if (!request["trace_top5"].is_bool()) throw std::runtime_error("trace_top5 must be boolean");
-    return request["trace_top5"].bool_value();
-}
-
 /**
  * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
  *
@@ -111,9 +72,7 @@ Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
 /** 核对公共会话的回收确认。兼容协议直接复用各卡收尾回执，避免额外全组查询。 */
 Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter *legacy) {
     executor.RequireIdle();
-    if (!legacy) {
-        return {Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}};
-    }
+    if (!legacy) return UnallocatedCache();
     Json::array states;
     for (const auto &info : legacy->States()) {
         if (info.active || info.tokens || info.capacity || info.positionBegin || info.deviceBytes ||
@@ -150,27 +109,19 @@ void ReportCleanup(const ProcessGeneration &executor, Json::object &report) {
  * @param cancelled 可选取消探针，沿用正式生成接口的同步边界和 KV 清理。
  * @param onToken 可选同步 Token 通知，仅发送已采样的 ID；异常沿用 KV 清理路径。
  * @param cancelFd 独立的请求取消通道，-1 表示只在生成边界检查。
+ * @param sequence 已经校验并入队的提交序号，0 表示独立命令或兼容协议直接调用。
+ * @param collect 排队入口在计算步之间交接新请求与取消事件。
  * @return 正常返回表示生成及 KV 释放成功；非法输入或执行失败抛异常。
  */
 void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const std::string &uuid,
               const Json &request, bool trace, Json::object &report,
-              const std::function<bool()> &cancelled = {},
-              const std::function<void(uint32_t)> &onToken = {}, int cancelFd = -1) {
-    if (!request.is_object()) throw std::runtime_error("generation request must be object");
-    const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed", "eos_token_ids", "trace_top5"};
-    for (const auto &item : request.object_items()) {
-        if (!fields.count(item.first)) throw std::runtime_error("unknown generation field: " + item.first);
-    }
+              const std::function<bool()> &cancelled = nullptr,
+              const std::function<void(uint32_t)> &onToken = nullptr, int cancelFd = -1,
+              uint32_t sequence = 0, const std::function<void()> &collect = nullptr) {
     const bool traceTop5 = TraceTop5(request);
-    auto prompt = Ids(request["token_ids"]);
+    std::vector<uint32_t> prompt;
     GenerationOptions sampling;
-    const auto &object = request.object_items();
-    if (object.count("max_new_tokens")) sampling.maxNewTokens = Integer(request["max_new_tokens"]);
-    if (object.count("temperature")) sampling.temperature = Number(request["temperature"]);
-    if (object.count("top_k")) sampling.topK = Integer(request["top_k"]);
-    if (object.count("top_p")) sampling.topP = Number(request["top_p"]);
-    if (object.count("seed")) sampling.seed = Integer(request["seed"]);
-    if (object.count("eos_token_ids")) sampling.eosTokenIds = Ids(request["eos_token_ids"]);
+    if (!sequence) ParseGeneration(request, prompt, sampling);
     report["request"] = request;
     report["trace_logits"] = trace;
 
@@ -193,7 +144,9 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
             steps.push_back(std::move(step));
             if (onToken) onToken(token);
         };
-        auto result = executor.Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled, cancelFd);
+        auto result = sequence
+            ? executor.GenerateNext(sequence, trace || traceTop5, observe, cancelled, cancelFd, collect)
+            : executor.Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled, cancelFd);
         Json::array ids;
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
@@ -353,26 +306,15 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         ready["load"] = LoadState(group);
     }
     socket.Write(ready);
-    uint64_t expected = 1;
-    bool shutdown = false;
+    WaitingSubmissions waiting(socket, executor, report);
+    uint32_t shutdownId = 0;
     Json message;
     std::map<std::string, std::mt19937_64> pdRandom;
-    while (socket.Read(message)) {
-        uint32_t id = Integer(message["id"]);
-        if (id != expected++) throw std::runtime_error("out-of-order session request id");
+    while (legacy ? socket.Read(message) : waiting.Read(message)) {
+        if (legacy) ValidateSessionMessage(message, true);
+        const uint32_t id = Integer(message["id"]);
         const auto op = message["op"].string_value();
-        std::set<std::string> fields = op == "generate" ?
-            std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
-            op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
-        if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
-            fields.insert("uuid");
-            if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
-                throw std::invalid_argument("missing internal UUID");
-        }
-        for (const auto &item : message.object_items()) {
-            if (!fields.count(item.first)) throw std::runtime_error("unknown session field");
-        }
-        if (op == "shutdown") { shutdown = true; break; }
+        if (op == "shutdown") { shutdownId = id; break; }
         if (op == "pd") {
             if (!legacy) throw std::invalid_argument("PD unsupported for TP1 executor");
             legacy->Invalidate();
@@ -390,14 +332,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             continue;
         }
         if (op != "generate") throw std::runtime_error("unknown session operation");
-        if (message.object_items().count("stream_tokens") && !message["stream_tokens"].is_bool()) {
-            throw std::runtime_error("stream_tokens must be boolean");
-        }
-        bool streamTokens = message["stream_tokens"].bool_value();
-        if (message.object_items().count("stream_load") && !message["stream_load"].is_bool())
-            throw std::runtime_error("stream_load must be boolean");
+        const bool streamTokens = message["stream_tokens"].bool_value();
         const bool streamLoad = message["stream_load"].bool_value();
-        if (!legacy && streamLoad) throw std::invalid_argument("load telemetry unsupported");
         uint32_t tokenIndex = 0;
         uint32_t loadSequence = 0;
         auto lastLoad = std::chrono::steady_clock::time_point{};
@@ -430,7 +366,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                     if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
                     socket.Write(std::move(event));
                 }
-            }, socket.Interrupt());
+            }, socket.Interrupt(), legacy ? 0 : id, [&] { waiting.Collect(); });
             result["status"] = "PASS";
             result["reusable"] = true;
         } catch (const std::exception &error) {
@@ -470,10 +406,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     }
     report["shutdown_complete"] = true;
     report["status"] = "PASS";
-    if (shutdown) {
+    if (shutdownId) {
         auto reply = report;
         reply["event"] = "shutdown";
-        reply["id"] = static_cast<long long>(expected - 1);
+        reply["id"] = static_cast<long long>(shutdownId);
         socket.Write(reply);
     }
     socket.Finish();

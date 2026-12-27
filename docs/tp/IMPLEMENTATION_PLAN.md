@@ -1478,3 +1478,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [对照检查](../../test/distributed/run_qwen35_tp_generate.py)，Python 和 [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-generate-only --fixtures-only` 用独立子进程模拟启动与退出。设备模式改传 `--build <已有构建目录> --model <权重目录> --architecture <编译架构> --devices 0,1,2,3`。每个目标都用列表首卡另起 TP1，以相同提示词、每轮 128 Token 上限、关闭 EOS、16 步贪心对比短输入及分块输入，按 exact、top5、top5_near_tie 逐级记录 |
 
 [入口回执](../../project/TODO.md#tp-04ga)、[双卡输出](../../project/TODO.md#tp-04g)和[四卡输出](../../project/TODO.md#tp-04gb)各自验收。入口检查不会切换全项目默认后端。
+
+<a id="tp-dense-session"></a>
+
+### 7.13 稠密多卡常驻会话和服务提交
+
+正式模型工厂在显式选择进程后端、普通 TP 和 Qwen3.5 稠密模型时沿用同一套生成会话。用 `--tp 2` 选择前两张逻辑卡，用 `--tp 1,0` 指定相反顺序。启动时固定设备顺序、Worker 身份和执行后端。多卡会话要求原生协调器声明连续批处理、并发收发和 KV 容量。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [模型工厂适配](../../tools/weaveinfer/process_tp.py)，Python | 区分配置决定的模型种类和实际卡数决定的执行路径。转发请求 UUID、优先级及已协商的单调时钟截止时间，保留分词结果和采样参数检查 |
+| [聊天与服务入口](../../tools/weaveinfer/qwen3_process_server.py)及[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 直接调用独立服务脚本时显式指定稠密模型设备。启动时核对每个 Worker 所属的进程组，计算回执核对请求、后端、逐卡身份与归还状态，关闭时再次比对启动信息。多卡不接受缺失的并发能力或单卡回执 |
+| [生成程序](../../tools/src/tp_generate.cpp) 和 [调度循环](../../src/distributed/generation_round.cpp)，C++ | 在协商过容量的路径中由协调器判断最低 KV 页需求和长度上限。执行准入、调度、到期及结果归还。多卡 Eager 沿用逐卡确认，不开启单卡提前续算 |
+| [入口用例](../../test/distributed/run_qwen35_tp_session.py)，Python 和 [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-session-only --fixtures-only` 通过模拟协调器检查服务提交、同一外部 ID 的多次使用、截止时间、超容量后复用、两请求逆序反馈和错误隔离。未监听外部端口 |
+| [设备对照](../../test/distributed/run_qwen35_tp_generate.py)，Python | 在 7.12 的设备命令中增加 `--resident`。模型工厂只加载一次多卡副本，两个不同 UUID 的独立生成逐次核对流式 Token 和最终输出，每次均与相同输入的 TP1 对照。两次都通过且确认进程组退出才接受 |
+
+[模拟提交](../../project/TODO.md#tp-04gc)、[双卡常驻生成](../../project/TODO.md#tp-04gd)与[四卡常驻生成](../../project/TODO.md#tp-04ge)分别验收。DP、前缀复用、分层缓存、权重卸载、CUDA Graph 和自定义归约仍不在本入口的支持范围内。

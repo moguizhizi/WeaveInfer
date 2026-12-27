@@ -767,3 +767,18 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 4. [C++ 加载回执](../../src/distributed/executor_protocol.h)在权重明细后可附加 KVP1 和 64 位页数。原帧无该字段时容量未知。执行器按确认页数检查整批需求，单请求进度和占用仍受原长度限制。整卡查询及清理反馈按活动槽数校验汇总占用。
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--kv-budget-only` 使用[独立 Python 检查](../../test/distributed/run_qwen35_kv_budget.py)和[C++ 检查器](../../test/distributed/qwen35_index_check.cpp)。合成记录只验证判定逻辑。主机用例覆盖预算、设备读数和协议。设备用例需要每池至少 18 页，在同一正式进程组中交替执行两个 1024 Token 的请求，逐次核对占用 8、16、18、9、0 页，并从实际 FP32 分数核对各请求的两步贪心输出。此项不扩大公开入口的并发范围，候选组合的预热峰值验证另见 [TP-04AE4](../../project/TODO.md#tp-04ae4)。
+
+<a id="worker-schedule-profile"></a>
+
+### 5.15 按单卡硬件与调用场景选择初值
+
+[TP-04AE8](../../project/TODO.md#tp-04ae8)先接入 Qwen3.5 稠密 TP1 的显式进程入口。初始候选用于启动评估，不能据此宣布可同时执行 256 或 1024 个请求。现有公开生成会话仍逐请求执行。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [模型工厂适配](../../tools/weaveinfer/process_tp.py)、[服务入口](../../tools/weaveinfer/qwen3_process_server.py)与[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | `serve` 和 `server` 明确传入在线模式。单次生成、`run` 和 `chat` 使用离线模式。会话持久化不影响场景 |
+| [进程组](../../src/distributed/process_group.cpp)与 [Worker](../../tools/src/tp_worker.cpp)，C++ 和 CUDA Runtime | 需要规划时在创建进程前约定扩展。Worker 复用绑定设备时取得的名称和总显存，在 Hello 的 UUID 和设备名之间追加 GPM1 标记及 64 位总字节数。其余入口沿用原帧，无需额外查询 |
+| [公共选档函数](../../include/distributed/startup_schedule.h)与[协调进程](../../tools/src/tp_generate.cpp)，C++ | 加载前按[单卡分档表](QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults)选取并发及 Token 初值。设备型号按完整单词识别，GB100 不属于 GB10 例外。每轮 Token 候选约束单次 Prefill，分块上限仍单独配置 |
+| [应答检查](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 核对启动报告的 `startup_candidate` 场景、总量字符串及两个候选上限，退出时核对与启动记录一致。离线调用兼容旧应答 |
+
+[选档检查](../../test/distributed/run_qwen35_schedule.py)的合成模式只验收 Python 应答检查。已有产物模式通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)覆盖 70 和 160 GiB 上下一个字节及边界、设备例外和损坏帧。[入口检查](../../test/distributed/run_qwen35_entry.py)在设备模式下再核对真实启动命令、设备信息和显存预算记录。显式上限、自动降档和实测预热分别见 [TP-04AE3](../../project/TODO.md#tp-04ae3)、[TP-04AE9](../../project/TODO.md#tp-04ae9) 和 [TP-04AE4](../../project/TODO.md#tp-04ae4)。

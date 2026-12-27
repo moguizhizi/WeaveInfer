@@ -705,7 +705,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE6b](#tp-04ae6b) | 显存比例加载协议 | 已接 C++ 可选扩展与 12 项主机用例 | 待编译及验证 | 未验收 | 校验帧兼容、组合字段、取值范围、损坏帧及按总量计算 |
 | [TP-04AE6c](#tp-04ae6c) | 单卡启动比例实机核对 | 已接命令行、服务和单次入口的设备用例 | 待编译及 GPU 验证 | 未验收 | 对照协调器应答与本卡日志的总显存、预算上限和设备编号 |
 | [TP-04AE7](#tp-04ae7) | [动态显存安全余量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 对照首版固定比例，评估按实测峰值调整余量对缓存容量及显存溢出风险的影响 |
-| [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已确认对齐 vLLM V1，待实现 | 待验证 | 未验收 | 核对单卡总显存的 70 和 160 GiB 分界、A100 和 GB10 例外，以及两种入口的并发和 Token 初值 |
+| [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已接[稠密 TP1 自动选档](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-profile)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 仅评估初始候选，实际可用上限另行验证 |
+| [TP-04AE8a](#tp-04ae8a) | 使用场景与初值应答判定 | Python 合成应答及入口模拟 | 13/13 和 5 个入口通过 | 验收成功 | 只验收场景传递、字段校验和离线兼容，不含设备选档 |
+| [TP-04AE8b](#tp-04ae8b) | 单卡硬件选档与握手扩展 | 已接 29 项 C++ 主机用例 | 待编译及验证 | 未验收 | 70 和 160 GiB 两侧及边界，A100、GB10 例外和损坏帧 |
+| [TP-04AE8c](#tp-04ae8c) | 正式入口实机初值核对 | 已接 CLI 与服务设备检查 | 待编译及 GPU 验证 | 未验收 | 核对单卡总量、型号、在线与离线场景及启动和退出时的候选 |
 | [TP-04AE9](#tp-04ae9) | [按实际资源调整自动项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已确认优先调低每轮 Token 上限，允许档位之间的值，待实现 | 待验证 | 未验收 | 区分工作区和状态池不足，按占用来源调整自动项，保留显式值。核对各卡下限与预热后生效值 |
 | [TP-04AE10](#tp-04ae10) | [WeaveInfer 初始档位性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已确认后续独立优化 | 待确定验证方案 | 未验收 | 在相同硬件、模型和请求负载下，比较初始档位调整前后的启动耗时、吞吐量与延迟 |
 | [TP-04AE11](#tp-04ae11) | [根据实测性能自动选择参数组合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 后续独立优化，首版不启用 | 待确定验证方案 | 未验收 | 以首个通过的组合为基线，评估自动调优对启动耗时、吞吐量、首 Token 延迟和逐 Token 延迟的影响 |
@@ -3325,6 +3328,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae8"></a>
 
 **TP-04AE8｜在线与离线调度参数初始档位**　2026-12-27 用户确认[第 8.9 节的初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults)对齐 vLLM V1。分别核对在线和离线入口在单卡总显存 70、160 GiB 两侧及边界的初值。对比 A100 80GB 与 H100 80GB，覆盖 GB10 例外。TP4 使用四张 24 GiB 卡时，在线初值为并发 256、每轮 2048 个 Token。只为省略或设为 `-1` 的参数选档。
+
+<a id="tp-04ae8a"></a>
+
+**TP-04AE8a｜使用场景与初值应答判定**　2026-12-27 [后台入口](../test/distributed/launch_qwen35_process.sh)的 `--schedule-only --fixtures-only` 核对 13 项应答。另在 `--entry-only --fixtures-only` 中核对 run、chat、serve、server 和单次调用。报告 `20261227T130225Z_qwen35_schedule_bbc42f20` 和 `20261227T130226Z_qwen35_entry_23d7f57f` 退出码均为 0，原生应答为模拟数据。
+
+<a id="tp-04ae8b"></a>
+
+**TP-04AE8b｜单卡硬件选档与握手扩展**　[选档检查](../test/distributed/run_qwen35_schedule.py)按两种入口分别核对 12 组设备信息。另检查 GPM1 标记、长度、总量为零、缺失名称和嵌入空字符。
+
+<a id="tp-04ae8c"></a>
+
+**TP-04AE8c｜正式入口实机初值核对**　[入口检查](../test/distributed/run_qwen35_entry.py)对照设备名、Worker 实际总显存和调用场景核对第一组候选，分别检查生成或服务监听前状态。TP 组共同选值另见 [TP-04AE2](#tp-04ae2)。
 
 <a id="tp-04ae9"></a>
 

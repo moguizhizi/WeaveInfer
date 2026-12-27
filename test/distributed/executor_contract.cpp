@@ -65,8 +65,9 @@ void CheckCheckpoint(const std::string &name, const std::string &directory) {
 void CheckRanges(const qwen35::DenseLayout &layout, const std::string &name, uint32_t axis,
                  std::initializer_list<qwen35::Slice> expected) {
     const auto &tensor = layout.tensors.at(name);
+    const auto &source = layout.sources.at(name);
     if (tensor.axis != axis || tensor.ranges.size() != expected.size() ||
-        tensor.dtype != "BF16" || tensor.file.empty() || tensor.offset <= 8)
+        source.dtype != "BF16" || source.file.empty() || source.offset <= 8)
         throw std::runtime_error("invalid tensor metadata: " + name);
     size_t i = 0;
     for (const auto &part : expected) {

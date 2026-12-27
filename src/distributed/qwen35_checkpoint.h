@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/model_executor.h"
+#include "distributed/weight_loading.h"
 
 namespace weaveinfer::distributed::qwen35 {
 
@@ -36,16 +37,24 @@ struct Slice {
 
 /** Worker 已经核对的一个原始张量。只持有加载元数据，不持有权重或文件句柄。 */
 struct TensorPlan {
-    std::string file;                ///< 对应的本地 safetensors 文件。
-    uint64_t offset{};               ///< 原始张量在文件内的首字节偏移。
-    std::string dtype;               ///< 磁盘浮点类型，与最终计算精度分开。
-    std::vector<uint64_t> shape;      ///< 未切分的 HF 形状。
     uint32_t axis{};                 ///< 0 按行或通道读取，1 按输入列读取。
     std::vector<Slice> ranges;       ///< 按本卡拼接顺序排列，线性 QKV 和卷积包含三段。
 };
 
+/** 本卡前向使用的一个目标权重。同一目标的各段由一个读取线程按顺序转换并写入。 */
+struct DenseTarget {
+    std::string name;                    ///< 前向所用名称，独立于文件中的文本前缀。
+    std::vector<uint64_t> shape;         ///< 本卡维度，融合时按输出通道顺序拼接。
+    bool fp32{};                         ///< 卷积、状态参数和归一化保留 FP32，其余使用 FP16。
+    bool hostNorm{};                     ///< 需在首次前向执行加一的归一化参数，预热前由 CPU 持有。
+    std::vector<ShardTensorPlan> parts;  ///< 各段独立保留源精度，不要求融合矩阵的源类型相同。
+};
+
 /** 稠密执行器每次成功加载独占的本卡计划，公共协调器只接收 ModelInfo。 */
 struct DenseLayout {
+    uint32_t rank{};                          ///< 创建计划的组内编号，供本卡加载诊断使用。
+    checkpoint::Sources sources;              ///< 只保留参与文本前向的文件索引，供各读取线程共享。
+    std::vector<DenseTarget> targets;         ///< 预先确定的目标布局，所有读取任务结束前不可变更。
     DenseConfig config;                       ///< 与权重索引核对过的文本结构与层序。
     std::string prefix;                       ///< 来自实际输入权重名的文本前缀。
     std::string output;                       ///< 输出投影的源张量名，绑定且无独立输出时指向输入词表。
@@ -66,4 +75,17 @@ DenseConfig ReadDenseConfig(const LoadParams &p);
  * @return 与本卡读取范围一致的公共模型信息，布局非法时抛出带上下文的异常。
  */
 ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout);
+
+/** 写入器只在当前回调内借用读取结果，参数为目标下标、转换后字节偏移、分段计划和原始数据。 */
+using DenseWriter = std::function<void(size_t, uint64_t, const ShardTensorPlan &, const LoadedShardTensor &)>;
+
+/**
+ * 多线程执行本卡计划。不同目标可同时写入，同一目标的各段按前向所需顺序写入。
+ * @param layout 已完成形状和来源校验的本卡布局。
+ * @param readers 读取线程数上限，1 到 32。
+ * @param limit 每段原始数据的暂存字节上限。
+ * @param write 由调用者提供的写入器，异常时等待全部读取线程退出再向上传递。
+ * @return 实际读取的源字节数，不含索引、文件头和重复绑定的输出权重。
+ */
+uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, const DenseWriter &write);
 } // namespace weaveinfer::distributed::qwen35

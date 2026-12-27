@@ -1,7 +1,7 @@
 #include "qwen35_executor.h"
 #include "model.h"
 #include "qwen3_5.h"
-#include "qwen35_checkpoint.h"
+#include "qwen35_weights.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +18,7 @@ using qwen35::DenseLayout;
 /** 对照模型计划检查加载器实际保留的张量，防止缺失输出投影导致层类型误判。 */
 void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseLayout &layout) {
     const auto &weights = model.weight.weight;
-    const auto &root = layout.prefix;
+    const auto &root = Qwen3_5Model::language_prefix;
     const auto &c = layout.config;
     const auto &embedding = weights.at(root + "embed_tokens.weight").dims;
     if (model.block_cnt != int(c.layers.size()) || model.embed_dim != int(c.hidden) ||
@@ -26,8 +26,7 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
     if (embedding.size() != 2 || embedding[0] != int(plan.vocabSize) || embedding[1] != int(c.hidden) ||
-        !weights.count(layout.output) ||
-        (weights.count("lm_head.weight") && weights.at("lm_head.weight").dims != embedding))
+        weights.at("lm_head.weight").dims != embedding)
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";
@@ -123,8 +122,6 @@ public:
         try {
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
-            if (next.prefix != Qwen3_5Model::language_prefix)
-                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported text prefix for TP1 HF loader"};
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
@@ -139,9 +136,10 @@ public:
             SetCudaEmbedding(true);
             SetPageLen(128);
             SetMaxTokens(2048);
-            auto loaded = CreateLLMModelFromHF(p.modelDir, DataType::FLOAT16, -1, true);
-            auto *q = dynamic_cast<Qwen3_5Model*>(loaded.get());
-            if (!q || !q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
+            auto loaded = std::make_unique<Qwen3_5Model>();
+            auto *q = loaded.get();
+            qwen35::LoadWeights(*q, next, p.parallel.device);
+            if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             q->SetDataType(DataType::FLOAT16);
             q->SetKVCacheDataType(DataType::FLOAT16);

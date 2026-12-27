@@ -4907,7 +4907,7 @@ flowchart TD
 
 **WeaveInfer 进程后端的普通 TP 继续沿词表维度切分输出层 LM Head。** 权重矩阵每一行对应一个候选 Token。各卡保留所负责行的全部隐藏维度，使用相同的末位置隐藏向量计算各自范围的 Logits。各卡的有效行合起来完整覆盖词表，同一行只分配一次。见[图 94](#fig-vocab-layout)和 [TP-04AF](../../project/TODO.md#tp-04af)。
 
-现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:139](../../src/distributed/qwen3_shard_loader.cpp#L139) 确定词表范围，在 [qwen3_shard_loader.cpp:218](../../src/distributed/qwen3_shard_loader.cpp#L218) 加载对应的输出层权重行，在 [qwen3_layer.cu:956](../../src/distributed/qwen3_layer.cu#L956-L959) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 12.1 节](#sampling-placement)确定。
+现有 Qwen3 进程后端按 [qwen3_shard_loader.cpp:132](../../src/distributed/qwen3_shard_loader.cpp#L132) 确定词表范围，在 [qwen3_shard_loader.cpp:194](../../src/distributed/qwen3_shard_loader.cpp#L194) 加载对应的输出层权重行，在 [qwen3_layer.cu:956](../../src/distributed/qwen3_layer.cu#L956-L959) 计算本卡分数。Qwen3.5 进程端沿用这一布局，具体采样与同步方式由[第 12.1 节](#sampling-placement)确定。
 
 <a id="fig-vocab-layout"></a>
 
@@ -4939,7 +4939,7 @@ flowchart TD
 
 **显存与通信。** 词表均分且忽略填充时，TP4 每张卡持有原输入表四分之一的权重。实际峰值显存还受缓冲区和权重共享方式影响。查表后的通信开销及端到端性能由 [TP-03](../../project/TODO.md#tp-03) 单独测量。
 
-**适用范围。** 现有 Qwen3 进程后端仍[在各卡完整加载输入表 qwen3_shard_loader.cpp:391](../../src/distributed/qwen3_shard_loader.cpp#L391)，可用作布局对照。普通 TP 的权重绑定、不均分和填充规则见[第 15.6 节](#lm-head-layout)。普通 DP 按副本内的 TP 规模切分词表，Attention DP/EP 在 TP=1 时各卡完整加载词表，见[第 15.9 节](#parallel-weight-layout)。
+**适用范围。** 现有 Qwen3 进程后端仍[在各卡完整加载输入表 qwen3_shard_loader.cpp:189](../../src/distributed/qwen3_shard_loader.cpp#L189)，可用作布局对照。普通 TP 的权重绑定、不均分和填充规则见[第 15.6 节](#lm-head-layout)。普通 DP 按副本内的 TP 规模切分词表，Attention DP/EP 在 TP=1 时各卡完整加载词表，见[第 15.9 节](#parallel-weight-layout)。
 
 <a id="fig-embedding-layout"></a>
 
@@ -4983,7 +4983,7 @@ flowchart TD
 
 **输出合并。** 每张卡用本地注意力结果和 O 分片算出完整隐藏维度的部分和。TP 组直接执行 AllReduce SUM，依赖完整输出的计算在组内各卡的贡献合并完成后继续。遵循[最小必要同步原则](#minimal-sync)，协调器不额外设置逐层屏障。合并结果由 [TP-04C2a](../../project/TODO.md#tp-04c2a) 单独验收。
 
-**移植参考。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:146](../../src/distributed/qwen3_shard_loader.cpp#L146)、[QKV 行切分 qwen3_shard_loader.cpp:241](../../src/distributed/qwen3_shard_loader.cpp#L241)、[O 列切分 qwen3_shard_loader.cpp:256](../../src/distributed/qwen3_shard_loader.cpp#L256)和[输出求和 qwen3_layer.cu:853](../../src/distributed/qwen3_layer.cu#L853)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
+**移植参考。** 现有 Qwen3 进程后端提供[按 KV 头分组与必要复制 qwen3_shard_loader.cpp:144](../../src/distributed/qwen3_shard_loader.cpp#L144-L159)、[QKV 行切分 qwen3_shard_loader.cpp:217](../../src/distributed/qwen3_shard_loader.cpp#L217-L228)、[O 列切分 qwen3_shard_loader.cpp:231](../../src/distributed/qwen3_shard_loader.cpp#L231-L233)和[输出求和 qwen3_layer.cu:853](../../src/distributed/qwen3_layer.cu#L853)。Qwen3.5 的门控布局参考线程后端的[门控与 Q 头分配 qwen3_5.cpp:2407](../../src/models/qwen3_5.cpp#L2407)和[O 分片映射 qwen3_5.cpp:2451](../../src/models/qwen3_5.cpp#L2451)。
 
 <a id="fig-full-attention-layout"></a>
 
@@ -5082,7 +5082,7 @@ flowchart TD
 
 **输出合并。** 每张卡的部分和都覆盖完整隐藏维度。TP 组通过一次 AllReduce SUM 将各卡的部分和逐元素相加，依赖完整输出的计算在求和完成后继续。各卡无需交换中间激活，协调器遵循[最小必要同步原则](#minimal-sync)，不增加逐层屏障。见 [TP-04C4b](../../project/TODO.md#tp-04c4b)。
 
-**移植参考。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:291](../../src/distributed/qwen3_shard_loader.cpp#L291-L299)和[本地计算与求和 qwen3_layer.cu:864](../../src/distributed/qwen3_layer.cu#L864-L871)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12190](../../src/models/qwen3_5.cpp#L12190-L12209)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
+**移植参考。** 参考 Qwen3 进程后端的[权重分片 qwen3_shard_loader.cpp:267](../../src/distributed/qwen3_shard_loader.cpp#L267-L275)和[本地计算与求和 qwen3_layer.cu:864](../../src/distributed/qwen3_layer.cu#L864-L871)，以及 Qwen3.5 线程后端的[配对切分 qwen3_5.cpp:12224](../../src/models/qwen3_5.cpp#L12224-L12242)和[融合计算 qwen3_5.cpp:11370](../../src/models/qwen3_5.cpp#L11370-L11393)。
 
 **适用范围。** 本项仅覆盖稠密 MLP。Qwen3.5 MoE 在 Attention DP/EP 下的专家分配与 Token 路由见[第 15.9 节](#parallel-weight-layout)。
 
@@ -5219,11 +5219,11 @@ flowchart TD
 
 **启动与接单。** 各卡具备本地加载条件后立即独立推进，读取、转换和复制过程中不增加全组屏障。涉及跨卡传输时遵守实际通信依赖。协调器确认所有参与卡加载成功、分片匹配且所需通信可用后，该 TP 组才接单。启动时序沿用[图 4](#fig-worker-lifecycle)和 [TP-04M1](../../project/TODO.md#tp-04m1)。完整性校验与加载失败处理见[第 15.8 节](#weight-validation)。
 
-**复用与适配。** 将下列已有实现中与模型无关的能力提取到公共权重加载模块。Qwen3.5 执行器只依赖公共加载接口，独立制定分片和布局规则。
+**复用与适配。** Qwen3 和 Qwen3.5 的执行器独立制定分片和布局规则。公共 C++ 模块负责通用文件读取、转换与复制。[实施计划第 4.5 节](IMPLEMENTATION_PLAN.md#qwen35-weight-loading)说明当前接入边界与验收入口。
 
-- 公共模块可沿用[索引解析 qwen3_shard_loader.cpp:203](../../src/distributed/qwen3_shard_loader.cpp#L203-L226)和[行列区间读取 qwen3_shard_loader.cpp:553](../../src/distributed/qwen3_shard_loader.cpp#L553-L565)。加载到显存时复用[容量检查 qwen3_device_weights.cpp:141](../../src/distributed/qwen3_device_weights.cpp#L141-L147)和[分块复制 qwen3_device_weights.cpp:192](../../src/distributed/qwen3_device_weights.cpp#L192-L194)。
-- 公共模块优先沿用[多线程读取 qwen3_device_weights.cpp:207](../../src/distributed/qwen3_device_weights.cpp#L207-L213)。已有 [LOAD-01](../../project/TODO.md#load-01) 仅覆盖单卡进程后端，Qwen3.5 各卡的并发读取正确性由 [TP-04C7b](../../project/TODO.md#tp-04c7b) 单独验证。
-- 现有文件头解析[仅接受一维或二维权重 qwen3_shard_loader.cpp:173](../../src/distributed/qwen3_shard_loader.cpp#L173-L174)。Qwen3.5 的[线性注意力卷积权重为三维 qwen3_5.cpp:2725](../../src/models/qwen3_5.cpp#L2725-L2726)。公共模块需支持按计划读取三维分片，执行器按[第 15.3 节](#linear-attention-layout)指定本卡通道并保留完整卷积核。见 [TP-04C7c](../../project/TODO.md#tp-04c7c)。
+- [文件索引 checkpoint_index.h:143](../../src/distributed/checkpoint_index.h#L143)校验张量类型和文件区间。[分片读取 weight_loading.cpp:61](../../src/distributed/weight_loading.cpp#L61)只取本卡计划指定的数据。[容量检查 weight_transfer.cpp:56](../../src/distributed/weight_transfer.cpp#L56)和[分块转换与复制 weight_transfer.cpp:79](../../src/distributed/weight_transfer.cpp#L79)由两个执行器共用。
+- [并行读取 weight_loading.cpp:126](../../src/distributed/weight_loading.cpp#L126)按目标分配任务。已有 [LOAD-01](../../project/TODO.md#load-01) 仅覆盖单卡进程后端，Qwen3.5 各卡的并发读取正确性由 [TP-04C7b](../../project/TODO.md#tp-04c7b) 单独验证。
+- [Qwen3.5 本卡布局 qwen35_checkpoint.cpp:178](../../src/distributed/qwen35_checkpoint.cpp#L178)将[第 15.3 节](#linear-attention-layout)的本卡 Q、K、V 通道映射到三维卷积权重。每个通道保留完整的卷积核，见 [TP-04C7c](../../project/TODO.md#tp-04c7c)。
 
 <a id="fig-weight-loading"></a>
 
@@ -6195,8 +6195,8 @@ Python 服务只负责进程监督、路由和客户端响应，重建后的请�
 | 需要单独处理的差异 | 现有依据 | 设计决定 |
 | --- | --- | --- |
 | 模型识别与嵌套文本配置 | [process_tp.py:187](../../tools/weaveinfer/process_tp.py#L187)、[qwen3_process_chat.py:44](../../tools/weaveinfer/qwen3_process_chat.py#L44)、[process_tp.py:246](../../tools/weaveinfer/process_tp.py#L246)、[qwen3_5.cpp:18543](../../src/models/qwen3_5.cpp#L18543) | 统一解析外层模型与内层文本配置，核对词表、EOS 和部分旋转位置编码。只改模型白名单会漏掉请求校验和本地权重规划 |
-| 权重与层布局 | [qwen3_shard_loader.cpp:230](../../src/distributed/qwen3_shard_loader.cpp#L230)、[qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)、[qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678) | 复用文件读取和校验，独立规划门控全注意力与线性注意力层。先核对合并投影顺序、归一化、卷积及递归权重的布局与精度 |
-| 显存预算 | [qwen3_device_weights.cpp:68](../../src/distributed/qwen3_device_weights.cpp#L68)、[qwen3_5.cpp:7118](../../src/models/qwen3_5.cpp#L7118) | 全注意力按实际层数、分片头数和页容量计算显存。线性层按请求槽位、卷积历史与递归矩阵计算，单列工作区和后续快照预算 |
+| 权重与层布局 | [qwen3_shard_loader.cpp:196](../../src/distributed/qwen3_shard_loader.cpp#L196-L205)、[qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)、[qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678) | 复用文件读取和校验，独立规划门控全注意力与线性注意力层。先核对合并投影顺序、归一化、卷积及递归权重的布局与精度 |
+| 显存预算 | [qwen3_device_weights.cpp:41](../../src/distributed/qwen3_device_weights.cpp#L41-L51)、[qwen3_5.cpp:7118](../../src/models/qwen3_5.cpp#L7118) | 全注意力按实际层数、分片头数和页容量计算显存。线性层按请求槽位、卷积历史与递归矩阵计算，单列工作区和后续快照预算 |
 | 请求范围和结果大小 | [qwen3_generation.cpp:87](../../src/distributed/qwen3_generation.cpp#L87)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:631](../../src/distributed/process_group.cpp#L631) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
 
 <a id="model-validation"></a>

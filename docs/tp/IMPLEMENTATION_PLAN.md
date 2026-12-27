@@ -395,3 +395,38 @@ test/distributed/launch_qwen35_process.sh --progress-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --progress-only --host-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --progress-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-generation-counts"></a>
+
+### 4.13 计划、计算与生成进度分开计数
+
+[TP-04D8](../../project/TODO.md#tp-04d8) 落实[第 16.2 节](QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)的普通自回归计数规则。每次提交记录输入区间 `[start, end)`。计划位置可以领先于有效输入前缀。采样产生的 ID 只有在后续作为输入完成前向时才计入前缀。
+
+以输入 9 个 Token、分块上限 4、输出 3 个 Token 为例，前两块完成后进度为 `(8, 8, 0)`。以下位置均从 0 起算，表中末位置不含该位置。
+
+| 事件 | 计划末位置 | 已确认输入长度 | 已生成数 |
+| --- | ---: | ---: | ---: |
+| 提交最后一块 Prefill | 9 | 8 | 0 |
+| 最后一块前向完成 | 9 | 9 | 0 |
+| 接受第一个采样结果 | 9 | 9 | 1 |
+| 提交第一次 Decode | 10 | 9 | 1 |
+| 用第一个输出完成前向 | 10 | 10 | 1 |
+| 接受第二个采样结果 | 10 | 10 | 2 |
+| 第二次 Decode 完成并接受最后一个输出 | 11 | 11 | 3 |
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 按 UUID 和资源代次保存三项进度，允许登记当前段和提前一段。核对连续范围、阶段和采样步号。收尾时撤销未完成段，保留最后的计数。重复反馈不会再推进进度。 |
+| [公共生成协调器](../../src/distributed/process_generation.cpp) | C++ 根据已确认输入和生成数构造下一轮指令。每段只消费一次适配层汇总结果，设备与主机采样都在输出校验后登记。独立建请求和合并启动帧沿用各自的分配确认顺序。 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp) | 沿用 C++ 驱动的 CUDA C++ 前向与三类缓存检查。显式诊断时记录执行区间及 Decode 实际消费的 ID，不新增设备同步或状态查询。 |
+| [主机契约](../../test/distributed/executor_contract.cpp)及[事件核对](../../test/distributed/run_qwen35_counts.py) | C++ 注入提前提交、重复、取消、恢复和异常事件。Python 对照两次请求的输出、协调器事件与 Worker 索引首行，Bash 后台启动并记录退出码。 |
+
+设备检查显式启用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`，按提交、前向完成、接受采样三个时点记录协调器快照。正常服务默认关闭。现有生成入口仍同步收取应答。实际提前下发见 [TP-04L28](../../project/TODO.md#tp-04l28)，异步回传见 [TP-04O2a](../../project/TODO.md#tp-04o2a)，多卡分片延迟和乱序汇总见 [TP-04G2](../../project/TODO.md#tp-04g2)。
+
+下列三条命令分别检查合成记录、已有的 `weaveinfer_executor_check` 和已构建的稠密 TP1 进程入口。仅第一条不需要原生产物。
+
+```bash
+test/distributed/launch_qwen35_process.sh --counts-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --counts-only --host-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --counts-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

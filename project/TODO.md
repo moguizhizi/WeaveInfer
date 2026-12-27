@@ -373,7 +373,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已接逐层写入检查、段末确认及同前缀对照 | 待编译及设备验证 | 未验收 | 稠密 TP1 对照整段 Prefill、不同长度的分块和连续 Decode 的有效 KV 前缀、卷积窗口与递归矩阵 |
 | [TP-04D7a](#tp-04d7a) | [三类缓存进度记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-progress) | Python 核对七段输入、层级证据及数值告警 | 24/24 通过 | 验收成功 | 仅合成记录，包含错误归属、跨页历史改写和不完整证据 |
 | [TP-04D7b](#tp-04d7b) | [逐层写入顺序与长度](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-progress) | 已补充 C++ 主机检查 | 待编译及运行 | 未验收 | 核对单步与分块的写入顺序、缺失、重复和长度错误 |
-| [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认分别记录，已分开计算位置和采样步 | 待验证 | 未验收 | 核对提前提交不推进实际进度，采样只增加生成数，输出 Token 作为输入完成计算后才增加缓存进度 |
+| [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已接公共生命周期计数和 TP1 事件对照 | 待编译及设备验证 | 未验收 | 对照分块 Prefill、连续 Decode 和下一请求的计数与本卡实际消费的 ID |
+| [TP-04D8a](#tp-04d8a) | [请求进度事件判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-generation-counts) | Python 核对提交、前向、采样与实际输入的关联 | 18/18 通过 | 验收成功 | 仅合成记录，覆盖错代、提前计数、遗漏、重复和跨请求归属 |
+| [TP-04D8b](#tp-04d8b) | [请求生命周期计数契约](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-generation-counts) | 已补充 C++ 主机用例 | 待编译及运行 | 未验收 | 核对提前一轮、重复、取消、恢复起点、非法范围及同步分块生成 |
 | [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已确认隔离受损状态，已接计算失败隔离，待验证故障注入 | 待验证 | 未验收 | 核对部分层已写入后发生故障时不确认失败段，不使用受损状态续算或发布快照 |
 | [TP-04E](#tp-04e) | Qwen3.5 单卡请求状态隔离与回收 | 已接同步归还和逐层页池核对，已写取消与复用用例 | 待验证 | 未验收 | 连续请求、取消及失败后核对 KV、卷积历史和递归状态 |
 | [TP-04E1](#tp-04e1) | [16.3 批次换序与增减后的请求状态归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-request-isolation) | 已确认每轮按请求 UUID 和资源代次建立映射，待实现 | 待验证 | 未验收 | 逐请求对照单独执行时的进度和输出，核对换序、增减请求及异步结果返回时三类缓存的归属 |
@@ -1899,6 +1901,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d8"></a>
 
 **TP-04D8｜计划、计算与生成进度分开计数**　2026-12-26 用户确认[分块 Prefill 接普通 Decode 的计数规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)。对照提交、前向完成和有效采样事件。设输入长度为 N，首次采样后计算进度为 N、生成数为 1。第一次 Decode 完成并再次采样后分别为 N+1 和 2。提前提交、重复反馈及同一段的多卡回报均不得重复累计。异步回传见 [TP-04O2a](#tp-04o2a)。
+
+2026-12-27 补充[普通生成计数与诊断](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-generation-counts)。在正式 TP1 进程会话连续执行两个请求，按请求、资源代次与输入区间对照协调器事件、Worker 索引和最终输出。提前提交在主机用例中注入。实际异步执行和多卡汇总分别见 [TP-04L28](#tp-04l28) 与 [TP-04G2](#tp-04g2)。
+
+<a id="tp-04d8a"></a>
+
+**TP-04D8a｜请求进度事件判定**　2026-12-27 本地 [Python 检查器](../test/distributed/run_qwen35_counts.py)合成记录目录 `20261227T095816Z_qwen35_counts_9499652e`，退出码 0。正常记录包含两条请求、六段输入和十六个事件，其余用例逐项注入错误。未运行原生代码或 GPU。
+
+<a id="tp-04d8b"></a>
+
+**TP-04D8b｜请求生命周期计数契约**　[C++ 主机用例](../test/distributed/executor_contract.cpp)直接驱动[公共生命周期](../include/distributed/request_lifecycle.h)，模拟适配层已汇总的段结果，检查提前一段、重复事件、越序或错代、收尾撤销、前缀恢复和范围溢出。另通过同步生成入口核对分块计划和输出 ID。
 
 <a id="tp-04d9"></a>
 

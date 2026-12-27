@@ -78,6 +78,7 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     if (head.isFake != tied || (input.cudaData == head.cudaData) != tied || head.dims != input.dims)
         throw std::runtime_error("incorrect LM head alias");
 
+    uint64_t observed = 0;
     for (const auto &t : layout.targets) {
         const auto &actual = weights.at(t.name);
         if (actual.dims != std::vector<int>(t.shape.begin(), t.shape.end()) ||
@@ -91,7 +92,9 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
             throw std::runtime_error("device readback failed: " + t.name);
         }
         Save(out, t, bytes);
+        observed += bytes.size();
     }
+    if (!observed || observed != weightBytes) throw std::runtime_error("incorrect resident weight bytes");
     int runtime = 0;
     if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) throw std::runtime_error("CUDA version unavailable");
     std::cout << "{\"status\":\"PASS\",\"backend\":\"process/device-weights\",\"cuda_runtime\":" << runtime

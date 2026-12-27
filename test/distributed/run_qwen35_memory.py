@@ -15,7 +15,9 @@ HOST = ("memory_roundtrip", "memory_legacy", "memory_request", "memory_marker", 
         "memory_truncated", "memory_missing", "memory_extra", "memory_overflow", "memory_budget", "memory_free",
         "memory_limit_exact", "memory_limit_driver", "memory_limit_cards", "memory_limit_resize",
         "memory_limit_zero", "memory_limit_recycle", "memory_limit_failed", "memory_limit_isolated",
-        "memory_limit_device", "memory_limit_reading", "memory_limit_overflow")
+        "memory_limit_device", "memory_limit_reading", "memory_limit_overflow",
+        "memory_limit_startup", "memory_limit_external", "memory_limit_floor",
+        "memory_limit_bounds", "memory_limit_warmup", "memory_limit_reload")
 FIXTURES = {
     "memory_ok": "", "lazy_pool": "", "missing": "missing snapshot", "negative": "invalid snapshot",
     "device": "device readings", "managed": "managed allocation", "budget": "managed allocation",
@@ -23,6 +25,7 @@ FIXTURES = {
     "pages": "logical usage", "conv": "linear storage", "matrix": "linear storage",
     "retained": "linear storage", "overflow": "storage exceeds device", "small_pool": "pool capacity",
     "configured_layout": "", "wrong_layout": "linear storage",
+    "startup_external": "", "startup_double": "startup balance", "startup_mismatch": "startup snapshot",
 }
 
 
@@ -64,6 +67,33 @@ def audit(directory, layout, row):
             raise ValueError(f"linear storage at {i}")
 
 
+def audit_startup(directory, row):
+    """/**
+     * 从 Worker 日志独立核对默认启动预算，和首个托管显存快照交叉检查。
+     * @param directory 本次运行的日志目录。
+     * @param row 含已核对的快照，保存启动字段以便复查。
+     */"""
+    lines = (directory / (row["case"] + ".stderr.log")).read_text().splitlines()
+    records = [line.split()[1:] for line in lines if line.startswith("WORKER_MEMORY ")]
+    fields = ("gpu", "total", "before", "after", "engine", "weights", "kv", "conv", "recurrent", "managed", "remaining")
+    if len(records) != 1 or [x.partition("=")[0] for x in records[0]] != list(fields):
+        raise ValueError("invalid startup evidence")
+    data = {k: int(v.partition("=")[2]) for k, v in zip(fields, records[0])}
+    row["startup"] = data
+    total = data["total"]
+    engine = total * 9 // 10
+    if min(data.values()) < 0 or not total or max(data["before"], data["after"]) > total or data["engine"] != engine:
+        raise ValueError("invalid startup device readings")
+    known = sum(data[k] for k in ("weights", "kv", "conv", "recurrent"))
+    resident = max(known, data["before"] - data["after"])
+    if (not data["weights"] or data["weights"] + data["managed"] > min(engine, data["before"]) or
+            data["remaining"] != engine - resident - data["managed"]):
+        raise ValueError("startup balance")
+    first = row["snapshots"][0]
+    if [first[i] for i in (2, 4, 5)] != [total, data["managed"], data["remaining"]]:
+        raise ValueError("startup snapshot")
+
+
 def check_fixture(directory, name, row):
     """按七个执行边界生成合成记录，每个负例只改变一个字段或删除一个时间点。"""
     samples = [[slots, pages, 32768, 15000 - i, 4, 1024, 16384, active * 128, active * 256]
@@ -95,6 +125,15 @@ def check_fixture(directory, name, row):
             check_device(directory, config, row)
         else:
             audit(directory, (1024, 128, 256), row)
+            if name.startswith("startup_"):
+                remaining = 1023 if name == "startup_mismatch" else 1024
+                if name == "startup_double":
+                    remaining -= 128
+                weight = 29491 - 16384 - 4 - (1023 if name == "startup_mismatch" else 1024)
+                log = (f"WORKER_MEMORY gpu=0 total=32768 before=29000 after=1000 engine=29491 weights={weight} "
+                       f"kv=16384 conv=0 recurrent=0 managed=4 remaining={remaining}\n")
+                (directory / f"{name}.stderr.log").write_text(log)
+                audit_startup(directory, row)
     except ValueError as error:
         if not FIXTURES[name] or FIXTURES[name] not in str(error):
             raise
@@ -144,6 +183,8 @@ def check_device(directory, config, row):
     state = linear * values * config["linear_key_head_dim"] * 2
     row["layout_bytes"] = [page, conv, state]
     audit(directory, row["layout_bytes"], row)
+    if row["case"] == "tp1_memory":
+        audit_startup(directory, row)
     row["compared_steps"] = audit_reentry(directory, config["vocab_size"])
 
 

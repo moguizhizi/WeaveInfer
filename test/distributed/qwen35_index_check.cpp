@@ -581,6 +581,47 @@ void MemoryBudget(const std::string &name) {
         Reject([&] { m.Allocate(2); });
         m.Allocate(1);
         Check(d.allocations == 2 && m.AllocatedBytes() == SIZE_MAX && !m.RemainingBytes(), "budget wrapped");
+    } else if (name == "memory_limit_startup") {
+        constexpr size_t gib = size_t{1} << 30;
+        d.reading = {24 * gib, 24 * gib};
+        const auto plan = m.BeginLoad(4);
+        d.reading.free -= 14 * gib;
+        m.PlanRemaining(plan, 12 * gib, {gib, 0, 0});
+        Check(plan.engineLimit == 216 * gib / 10 && m.RemainingBytes() == 76 * gib / 10,
+              "double counted safety margin or storage");
+    } else if (name == "memory_limit_external") {
+        d.reading = {20, 100};
+        const auto plan = m.BeginLoad(4);
+        Check(plan.engineLimit == 90 && plan.weightLimit == 16, "wrong initial free or budget");
+        d.reading.free = 5;
+        m.PlanRemaining(plan, 15, {});
+        Reject([&] { m.Allocate(6); });
+        m.Allocate(4);
+        Check(d.allocations == 1 && m.RemainingBytes() == 71, "charged external occupancy");
+    } else if (name == "memory_limit_floor") {
+        const auto plan = m.BeginLoad(4);
+        d.reading.free += 10;
+        m.PlanRemaining(plan, 16, {8, 2, 4});
+        Check(m.RemainingBytes() == 85, "lost known resident minimum");
+    } else if (name == "memory_limit_bounds") {
+        const auto plan = m.BeginLoad(4);
+        Reject([&] { m.PlanRemaining(plan, plan.weightLimit + 1, {}); });
+        Reject([&] { m.PlanRemaining(plan, 12, {UINT64_MAX, 0, 0}); });
+        Check(!m.RemainingBytes() && !d.allocations, "budget published after invalid storage");
+    } else if (name == "memory_limit_warmup") {
+        d.reading = {100, 100};
+        const auto plan = m.BeginLoad(4);
+        d.reading.free = 8;
+        Reject([&] { m.PlanRemaining(plan, 72, {}); });
+        Check(!m.RemainingBytes() && !d.allocations, "warmup exceeded engine budget");
+    } else if (name == "memory_limit_reload") {
+        auto id = m.Allocate(4);
+        Reject([&] { m.BeginLoad(4); });
+        m.Release(id);
+        const auto plan = m.BeginLoad(4);
+        ++d.reading.total;
+        Reject([&] { m.PlanRemaining(plan, 12, {}); });
+        Check(!m.RemainingBytes() && !m.AllocatedBytes(), "reused stale budget");
     } else throw std::invalid_argument("unknown memory budget case");
 }
 

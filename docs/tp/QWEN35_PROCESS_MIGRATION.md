@@ -168,7 +168,8 @@ Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 q
 | C++ 协调进程 | [生命周期管理](#request-lifecycle) | 统一修改请求状态，确认进度、结束原因和资源回收情况 |
 | C++ 协调进程 | [请求调度器](#request-scheduler) | 根据队列和资源预算选择本轮请求及每个请求的计算范围 |
 | C++ 协调进程 | [推理协调器](#inference-coordinator) | 管理工作进程组，下发执行计划，汇总结果，协调故障处理 |
-| GPU Worker | [公共资源与缓存管理](#resource-management) | 管理本卡 KV 页、前缀索引和引用，按使用情况回收资源 |
+| GPU Worker | [公共显存管理器](#unified-gpu-memory-manager) | 每个 Worker 独立管理本卡显存，提供 C++ 申请、释放、统计和预算接口 |
+| GPU Worker | [公共缓存管理器](#model-cache-roles) | 管理本卡 KV 页、前缀索引和引用，持有并按策略淘汰只读快照 |
 | GPU Worker | [模型执行器](#model-executor) | 加载本卡权重，安排模型层计算，维护模型特有状态 |
 | GPU Worker | [公共采样模块](#sampling) | 根据模型输出与采样参数选出下一个 Token，供后续计算使用 |
 
@@ -2686,7 +2687,7 @@ flowchart TD
 7. 用户显式指定的上限与可用资源冲突时如何处理？
 8. 如何通过预热验证并发上限、Token 上限和缓存容量可以同时满足？
 
-[是否建立全项目统一的显存管理器](#unified-gpu-memory-manager)仍是独立议题。
+[公共显存管理器](#unified-gpu-memory-manager)提供本卡用量统计和预算管理接口。本节仍需确定如何根据这些信息计算副本的资源上限。
 
 [返回目录](#contents) · [下一章：协调进程内部的线程设计](#coordinator-threading)
 
@@ -3947,7 +3948,7 @@ B 继续生成与 A 的资源回收可以并行。若 A 在第 10 轮正常生�
 
 先确定谁持有资源，再决定何时允许复用。请求结束时归还独占资源的使用权、解除共享引用。缓存管理器可以继续持有可复用的前缀，模型实例也可以保留权重和工作区。物理资源由各 Worker 在本卡确认安全后回收。
 
-[所有权](#resource-ownership) · [归还确认](#release-idempotency) · [分配](#model-resource-allocation) · [回收](#model-resource-release) · [前缀缓存](#model-state-caching) · [工作区](#model-workspace) · [固定缓冲区](#graph-buffers)
+[所有权](#resource-ownership) · [归还确认](#release-idempotency) · [分配](#model-resource-allocation) · [公共显存管理器](#unified-gpu-memory-manager) · [回收](#model-resource-release) · [前缀缓存](#model-state-caching) · [工作区](#model-workspace) · [固定缓冲区](#graph-buffers)
 
 <a id="resource-ownership"></a>
 
@@ -4045,7 +4046,7 @@ sequenceDiagram
 
 ### 13.3 模型特有资源的分配与失败回滚
 
-Qwen3.5 进程化优先复用现有显存管理机制，暂不引入统一显存池。职责划分见[图 81](#fig-model-resource-allocation)，分配和失败回滚分别由 [TP-04S18](../../project/TODO.md#tp-04s18) 和 [TP-04S19](../../project/TODO.md#tp-04s19) 跟踪。
+Qwen3.5 进程后端保留各专用资源池，按需接入[本卡公共显存管理器](#unified-gpu-memory-manager)。职责划分见[图 81](#fig-model-resource-allocation)，分配和失败回滚分别由 [TP-04S18](../../project/TODO.md#tp-04s18) 和 [TP-04S19](../../project/TODO.md#tp-04s19) 跟踪。
 
 1. **模型执行器负责模型特有资源的分配。** 各 GPU Worker 内的执行器根据本卡模型分片和请求需要，确定资源类型、大小及布局。
 2. **公共资源由对应的公共管理器分配。** 例如，公共缓存管理器分配 KV 页，执行器按[资源所有权约定](#resource-ownership)取得使用权。
@@ -4096,9 +4097,38 @@ flowchart TD
 
 <a id="unified-gpu-memory-manager"></a>
 
-#### 是否建立全项目统一的显存管理器（后续独立讨论）
+#### 13.3.1 公共显存管理器与专用资源池
 
-此问题单独跟踪，见 [TP-04AD](../../project/TODO.md#tp-04ad)。后续评估各 GPU Worker 是否需要共用一套本卡显存管理机制，结合显存预算、碎片和复用情况讨论适用范围，以及如何与现有 KV 页池和模型专用池配合。当前不预设采用方案，Qwen3.5 进程化无需等待这项决定。
+**全项目共用一套 C++ 显存管理模块，每个 GPU Worker 独立持有本卡实例。** 管理器提供显存申请、释放、用量统计和预算管理接口。各卡独立处理本卡分配，无需等待其他卡。首版保留现有直接分配路径，暂不强制所有分配经过同一分配器，也不建立覆盖全部资源的统一物理显存池。见 [TP-04AD](../../project/TODO.md#tp-04ad)。
+
+<a id="fig-worker-memory-manager"></a>
+
+**图 81a　本卡显存管理器与资源所有者的分工**
+
+```mermaid
+flowchart TD
+    Worker["GPU Worker"] --> Cache["公共缓存管理器"]
+    Worker --> Model["Qwen3.5 执行器"]
+    Cache --> Pages["KV Cache 页池"]
+    Cache --> Index["前缀索引<br/>只读快照引用"]
+    Model --> States["卷积历史池<br/>递归状态池"]
+    Model --> Buffers["权重与工作区<br/>CUDA Graph<br/>固定缓冲区"]
+    Pages -.-> Manager["公共显存管理器<br/>申请与释放<br/>统计与预算"]
+    States -.-> Manager
+    Buffers -.-> Manager
+    Manager --> Memory["本卡 GPU 显存"]
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+    style Model fill:#fff1d6,stroke:#a96818,color:#603b09
+    style Manager fill:#e5efff,stroke:#4172ae,color:#173a65
+```
+
+虚线表示各类资源可按需使用公共显存接口。**资源所有者仍决定何时可以复用或释放存储。** 公共缓存管理器分配 KV 页，管理前缀索引、只读快照引用和淘汰。模型执行器负责本卡模型特有资源的布局与生命周期，包括更新请求的可写卷积历史和递归状态，以及[生成、校验和恢复前缀快照](#model-cache-roles)。
+
+例如，请求结束时，执行器将递归状态槽位归还给本卡专用池。若池仍保留这块显存，空闲槽位会增加，本卡已分配的物理显存量保持不变。只有池实际释放底层存储后，才相应扣减显存用量。如何据此计算并发上限和每轮 Token 预算，留给[启动显存规划](#startup-memory-plan)讨论。
+
+<a id="hybrid-cache-pool"></a>
+
+**混合注意力统一缓存池留作后续独立优化。** 参考 SGLang 的思路，评估能否让全注意力 KV 页和线性注意力状态按负载动态共享缓存容量。评估范围限于这两类缓存，首版继续使用独立的 KV 页池、卷积历史池和递归状态池。见 [TP-04AD4](../../project/TODO.md#tp-04ad4)。
 
 <a id="model-resource-release"></a>
 
@@ -6210,6 +6240,7 @@ flowchart TD
 | 2026-12-24 | 明确资源归还、模型状态保存与最小必要同步原则。默认连续批处理，采用 FCFS、每轮 Token 预算和分块预填充 |
 | 2026-12-25 | 按整体架构、公共框架、模型接入、高级功能与切换四部分组织讨论。明确按需分配、增长预留、混排与协调进程的线程分工 |
 | 2026-12-26 | 确定 GPU 采样、提前提交、通信与模型接口，明确版本和稠密、MoE 实现隔离。确认权重切分、混合状态、CUDA Graph、MTP、异常恢复与后端切换方案。原 12 项架构讨论完成 |
+| 2026-12-27 | 确认[公共显存管理器](#unified-gpu-memory-manager)按卡独立实例化，保留专用池和直接分配路径。[混合注意力统一缓存池](#hybrid-cache-pool)单独评估 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6257,6 +6288,10 @@ flowchart TD
 - 异常处理与故障恢复　[19.1](#worker-group-recovery) · [19.2](#requests-during-recovery) · [19.3](#coordinator-recovery)
 - 开发、迁移与验收　[20.5](#default-backend) · [20.6](#backend-retirement)
 
+**2026-12-27**
+
+- 公共显存管理器与专用资源池　[13.3.1](#unified-gpu-memory-manager) · [混合注意力统一缓存池的评估范围](#hybrid-cache-pool)
+
 </details>
 
 **讨论与实施约定。** 架构、模块职责和资源安全问题逐项讨论，已确认的原则直接沿用。每次聚焦一个影响架构或行为的决定，记录结论与后续工作。实现细节按接口集中整理。
@@ -6276,7 +6311,8 @@ flowchart TD
 | [入口与排队](#python-service) | 服务转发请求，调度器决定准入 | 限流衔接、[排队序号与抢占后的入队位置](#default-scheduling-policy)、[空闲唤醒方式](#kv-reschedule) |
 | [错误与取消](#cancel-interface-details) | 取消定位到单次请求，且入队前检查副本上限 | 取消接口兼容与返回、[容量超限的错误反馈](#kv-rejection-next) |
 | [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段 | 最小合法分块、尾块处理、[抢占后重算或恢复的选择](#preemption-resume) |
-| [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证、[统一显存管理器的必要性](#unified-gpu-memory-manager) |
+| [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证 |
+| [公共显存管理](#unified-gpu-memory-manager) | 每卡独立管理，保留各专用池和直接分配路径 | 单独评估[混合注意力统一缓存池](#hybrid-cache-pool) |
 | [通信与回收](#ipc-retry-candidates) | 按操作语义重试并保证归还幂等 | 超时与重试参数、[回收记录保留期](#request-retention) |
 | [可选扩展](#model-cache-cow) | 完整 KV 页共享引用，线性状态复制快照 | 写时复制、[休眠与唤醒](#model-sleep)、[大规模 TP 的线性注意力布局](#linear-attention-large-tp) |
 | [高级功能](#graph-batch-selection) | 按可用规格回放，条件不满足时安全回退 | 捕获规格、预热代价、[MTP 与图适配](#mtp-tp-graph)的性能验证 |
@@ -6285,7 +6321,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 125 张图。原有 124 张图保留原锚点，新增一张[请求全流程图](#fig-request-journey)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 126 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6398,13 +6434,14 @@ flowchart TD
 </details>
 
 <details>
-<summary>资源与缓存（13 张）</summary>
+<summary>资源与缓存（14 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
 | [图 79　A 归还独占 KV 页并解除共享前缀引用，B 继续使用共享页](#fig-resource-ownership) | 原图 25 |
 | [图 80　Worker 2 重发归还确认，B 的共享引用保持不变](#fig-release-retry) | 原图 26 |
 | [图 81　TP2 中公共缓存管理器和模型执行器分别在本卡分配资源](#fig-model-resource-allocation) | 原图 28 |
+| [图 81a　本卡显存管理器与资源所有者的分工](#fig-worker-memory-manager) | 新增 |
 | [图 82　请求 A 的结束指令与进程内回收通知](#fig-model-release-notification) | 原图 29 |
 | [图 83　执行器立即反馈，Worker 继续处理独立任务并检查回收进度](#fig-model-release-feedback) | 原图 30 |
 | [图 84　请求 A 结束、请求 B 继续读取和快照存储回收](#fig-prefix-cache-ownership) | 原图 31 |

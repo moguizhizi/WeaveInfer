@@ -829,3 +829,21 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 该观测只覆盖指定采样点，其他进程可能影响设备读数，库内和其他线程的短时申请可能落在采样点之间。多卡、图回放及自动降档后重新预热需另行验证。当前代码不改动默认入口。
 
 [后台检查](../../test/distributed/run_qwen35_peak.py)使用 `--peak-only`。Python 独立复算每次扩容和发布余额。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)通过受控设备读数检查正式预算函数。设备用例从单卡 CLI 分别提交完整、单 Token 和小分块预热，核对真实进度、显存记录和输出。
+
+<a id="worker-startup-adjustment"></a>
+
+### 5.19 稠密单卡按预热结果调整自动预算
+
+[TP-04AE9](../../project/TODO.md#tp-04ae9)先覆盖当前只有一个活动请求的公开入口。比如硬件初值为 256 个请求、每轮 8192 个 Token，当前入口只开放一个请求，预热长度受 2048 个位置和分块上限约束。首次组合满足资源要求就直接采用。配置的并发上限超过当前能力时仍明确拒绝。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [启动参数选择](../../include/distributed/startup_schedule.h)，C++ | 对照状态槽上限与每轮工作区能力，先限制自动 Token 预算，再按最小分块要求和可用槽位收缩自动并发。显式上限不可调低。单槽入口在预热确认容量不足时，将实际预热块长折半作为下一轮自动预算，向下取整，最低为 1。成功后立即停止 |
+| [本卡预算](../../src/distributed/worker_budget.h)与[稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 仅在设备已同步且预热读数可信时区分本次组合的容量不足。读数异常、普通加载失败、协议故障和执行错误不触发重试 |
+| [Worker](../../src/distributed/executor_worker.cpp)、[二进制协议](../../src/distributed/executor_protocol.h)与[进程组](../../src/distributed/process_group.cpp)，C++ | 单槽加载的专用失败应答使用 WMC1、原预热块长及有界诊断文本。先核对会话、序号、块长和完整帧，再隔离失败实例并回收进程。回收未确认时按故障退出，不解析错误文本来决定重试 |
+| [生成协调器](../../tools/src/tp_generate.cpp)，C++ | 新建 Worker，核对逻辑设备、型号及总显存，重新加载和预热。保留初始候选与启动记录，每次记录进程、预算、实际块长和结果。只有最后一个成功的实例可以接收请求 |
+| [单次入口](../../tools/weaveinfer/qwen3_process_chat.py)与[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 核对每次尝试的形状、降档原因和最终 Worker。会话关闭时复核同一组记录，兼容未上报重试历史的旧应答。Python 不选择预算 |
+
+折半是当前单槽路径的试探步长，目的是跳过多次相同的预热形状。以分块上限 7 为例，首次预热 7 个位置，容量不足时依次试 3、1。每次均重新核算基础 KV 和状态池需求。显式每轮预算冲突或最小块仍不可用时保留失败原因。实际多槽状态池和 TP 多卡的联合调整仍需后续接入。
+
+[后台检查](../../test/distributed/run_qwen35_adjust.py)使用 `--adjust-only`。模拟模式核对应答和会话收尾。[C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)覆盖档间取值、协议畸形、同文案的普通错误、回收失败和首个可行值。设备模式分别检查首次通过和受控预算下的真实重试。后者先按本卡观测确定验证区间，再通过公开显存比例参数启动。没有可用区间或未触发预期路径时不能判定通过。

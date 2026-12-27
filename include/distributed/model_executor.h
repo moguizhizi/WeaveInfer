@@ -102,6 +102,7 @@ struct RuntimeOptions {
     uint32_t pageSize{128};            ///< 每个 KV 页的 Token 数。
     bool graph{};                      ///< 是否要求图回放。
     bool prefixCache{};                ///< 是否允许跨请求前缀复用。
+    uint64_t weightLimit{UINT64_MAX};   ///< Worker 按本卡启动预算给出的目标权重字节上限，独立检查器默认不限。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */
@@ -123,6 +124,7 @@ struct ModelInfo {
     ResourceLimits capacity; ///< 可供本实例使用的额度。
     FeatureSet enabled;      ///< 当前实际启用的能力。
     std::vector<ShardSlice> weights; ///< 加载成功后按目标顺序记录已写入的源区间，仅随加载应答上报。
+    uint64_t weightBytes{}; ///< 供本卡启动核算的目标权重字节数。零表示执行器未上报，不随源区间传输。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

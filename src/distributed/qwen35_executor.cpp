@@ -359,7 +359,7 @@ public:
             SetMaxTokens(2048);
             loaded = std::make_unique<Qwen3_5Model>();
             auto *q = loaded.get();
-            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device);
+            auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, p.options.weightLimit, info.weightBytes);
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             q->BindProcessLayerPlan(info.layerPlanId);

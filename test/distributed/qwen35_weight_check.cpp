@@ -68,7 +68,8 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     SetCudaEmbedding(true);
     setenv("WEAVEINFER_WORKER_WEIGHT_READERS", std::to_string(readers).c_str(), 1);
     Qwen3_5Model model;
-    qwen35::LoadWeights(model, layout, device);
+    uint64_t weightBytes = 0;
+    qwen35::LoadWeights(model, layout, device, SIZE_MAX, weightBytes);
     const auto order = CheckLayerPlan(model, layout.config.layers);
     const auto &weights = model.weight.weight;
     const auto &input = weights.at(Qwen3_5Model::language_prefix + "embed_tokens.weight");

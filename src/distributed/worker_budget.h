@@ -17,6 +17,13 @@ struct DeviceMemoryInfo {
     size_t total{}; ///< 绑定设备的总显存字节数。
 };
 
+/** 本卡单次加载计划。只在同一 Worker 的加载和预热之间使用，不能跨模型复用。 */
+struct WorkerStartupMemory {
+    DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
+    size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
+    size_t weightLimit{};    ///< 给后续托管分配留出空间后，允许加载的权重字节上限。
+};
+
 /**
  * GPU Worker 控制线程独占的本卡显存分配记录。专用池可单独管理其子分配。
  * 已登记字节只在底层释放成功后扣减，设备剩余量另从 CUDA 查询，避免将其他进程用量归给本实例。
@@ -45,15 +52,54 @@ public:
         limit = bytes;
     }
 
-    /** 预热之后确定本模块可用余量，既有权重、缓存和外部分配已反映在驱动读数中。 */
-    void PlanRemaining() {
-        const auto [free, total] = DeviceInfo();
-        const size_t reserve = total / 10 + (total % 10 != 0);
-        if (free <= reserve)
-            throw std::runtime_error("no memory left above worker reserve: required_bytes=" +
-                                     std::to_string(reserve + 1) + " free_bytes=" + std::to_string(free));
-        if (used > total - free) throw std::runtime_error("inconsistent worker allocation");
-        SetBudget(used + (free - reserve));
+    /**
+     * 为加载模型计算本卡上限，安全余量仅在这里扣除一次。
+     * @param pending 加载后必须由管理器申请的字节数，尚未计入实际占用。
+     * @return 加载前的本卡计划。拒绝带着上一模型的托管分配重新规划。
+     */
+    WorkerStartupMemory BeginLoad(size_t pending) {
+        if (used) throw std::runtime_error("outstanding worker memory before load");
+        limit = 0;
+        auto before = DeviceInfo();
+        const size_t engine = before.total - before.total / 10 - (before.total % 10 != 0);
+        const size_t available = std::min(engine, before.free);
+        if (available <= pending)
+            throw std::runtime_error("no GPU memory for weights: engine_bytes=" + std::to_string(engine) +
+                                     " free_bytes=" + std::to_string(before.free));
+        return {before, engine, available - pending};
+    }
+
+    /**
+     * 预热结束后核对常驻资源，按权重和已建缓存给出占用下限。
+     * 加载前后的空闲量差值还可能包含工作区和驱动开销，两种口径有重叠，只取较大者。
+     * @param startup 本次加载前生成的计划。
+     * @param weights 执行器确认的目标权重字节数，共享权重只计一次。
+     * @param storage 已经分配的缓存存储，不含托管分配。
+     * @return 预热后的设备读数。超出本卡预算或读数不一致时拒绝发布模型。
+     */
+    DeviceMemoryInfo PlanRemaining(const WorkerStartupMemory &startup, uint64_t weights,
+                                   const CacheStorage &storage) {
+        auto after = DeviceInfo();
+        if (used || limit || after.total != startup.before.total || !weights ||
+            startup.engineLimit > after.total || weights > startup.engineLimit || weights > startup.weightLimit)
+            throw std::runtime_error("inconsistent worker startup memory plan");
+
+        size_t known = size_t(weights);
+        for (auto bytes : {storage.kvPool, storage.convolution, storage.recurrent}) {
+            if (bytes > startup.engineLimit - known)
+                throw std::runtime_error("model storage exceeds worker budget: engine_bytes=" +
+                                         std::to_string(startup.engineLimit) + " counted_bytes=" +
+                                         std::to_string(known) + " storage_bytes=" + std::to_string(bytes));
+            known += size_t(bytes);
+        }
+        const size_t growth = startup.before.free > after.free ? startup.before.free - after.free : 0;
+        const size_t resident = std::max(known, growth);
+        if (resident >= startup.engineLimit)
+            throw std::runtime_error("no worker memory after warmup: engine_bytes=" +
+                                     std::to_string(startup.engineLimit) + " resident_bytes=" +
+                                     std::to_string(resident) + " free_bytes=" + std::to_string(after.free));
+        SetBudget(startup.engineLimit - resident);
+        return after;
     }
 
     size_t AllocatedBytes() const { return used; }

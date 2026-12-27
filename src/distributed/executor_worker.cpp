@@ -72,14 +72,26 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
+            const auto startup = memory.BeginLoad(sizeof(uint32_t));
+            params.options.weightLimit = startup.weightLimit;
             auto next = Require(candidate->LoadModel(params));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
                     !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages != params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
-                memory.PlanRemaining();
+
+                StateQuery query{QueryScope::Resources};
+                query.cacheStorage = true;
+                const auto state = Require(candidate->QueryState(query));
+                if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
+                const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage);
                 output = memory.Allocate(sizeof(uint32_t));
+                std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
+                             "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu\n",
+                             device, after.total, startup.before.free, after.free, startup.engineLimit,
+                             size_t(next.weightBytes), size_t(state.storage->kvPool), size_t(state.storage->convolution),
+                             size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes());
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
                                      " rank=0 " + error.what();

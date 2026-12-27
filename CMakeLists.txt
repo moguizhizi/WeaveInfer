@@ -863,6 +863,9 @@ if (BUILD_PROCESS_TP)
         target_include_directories(weaveinfer_qwen35_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_link_libraries(weaveinfer_qwen35_device_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_vocabulary_check EXCLUDE_FROM_ALL test/distributed/vocabulary_check.cpp)
+        target_include_directories(weaveinfer_vocabulary_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(weaveinfer_vocabulary_check PRIVATE weaveinfer_tp_layer)
         # 单独生成线程路径对照证据，不加入进程推理发行包。
         add_executable(weaveinfer_qwen35_reference EXCLUDE_FROM_ALL test/distributed/hicache_qwen35.cpp)
         target_include_directories(weaveinfer_qwen35_reference PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

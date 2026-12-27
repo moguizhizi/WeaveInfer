@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --embedding-only ]]; then
+    shift
+    name=vocabulary_embedding
+    runner=run_vocabulary_embedding.py
 elif [[ ${1:-} == --device-sampling-only ]]; then
     shift
     name=device_sampling

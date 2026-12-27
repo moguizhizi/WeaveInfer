@@ -1116,4 +1116,19 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [工作进程](../../tools/src/tp_worker.cpp)和[批次执行](../../src/distributed/executor_worker.cpp)，C++ | 首轮前向完成、采样前只尝试接收一个完整帧，半帧留在连接中。实际续算前核对输入映射和本卡停止条件。跳过项回显身份，已开始的项按原批次完成。控制线程核实迟到结果后丢弃失效输出，异常仍隔离 |
 | [主机检查器](../../tools/src/tp_ahead_check.h)与[设备检查](../../test/distributed/run_generation_ahead.py)，C++、Python、Bash | [后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--ahead-only`。合成模式检查记录判定，主机模式用本地套接字和受控回执，设备模式调用正式常驻生成。进度诊断中的 `queued` 表示采样前收到续算帧，`completed` 记录该帧行数和跳过掩码 |
 
-**验收边界。** 目前每组两轮，未连续滚动追加。设备计算和采样仍沿用原 CUDA C++ 路径。Worker 向套接字写完首帧后处理续算，无需协调器收到并回送 Token。首帧写阻塞时的独立推进见 [TP-04O2a](../../project/TODO.md#tp-04o2a)。主机收发、调度、日志和设备对照分别见 [TP-04O2b](../../project/TODO.md#tp-04o2b)、[TP-04O2c](../../project/TODO.md#tp-04o2c)、[TP-04O2d](../../project/TODO.md#tp-04o2d)、[TP-04O2e](../../project/TODO.md#tp-04o2e)。
+**验收边界。** 目前每组两轮，未连续滚动追加。设备计算和采样仍沿用原 CUDA C++ 路径。Worker 可在首帧尚未写完时处理已收到的续算，见[第 6.15 节](#async-worker-reply)。主机收发、调度、日志和设备对照分别见 [TP-04O2b](../../project/TODO.md#tp-04o2b)、[TP-04O2c](../../project/TODO.md#tp-04o2c)、[TP-04O2d](../../project/TODO.md#tp-04o2d)、[TP-04O2e](../../project/TODO.md#tp-04o2e)。
+
+<a id="async-worker-reply"></a>
+
+### 6.15 单卡续算与首轮回执并行推进
+
+在[提前提交](#ahead-decode)的稠密单卡路径中，若首轮结果已经生成而套接字暂时写不下，Worker 保留首轮回执的独立主机副本。只要下一轮计划已到、设备端 Token 可用且请求仍然有效，就能继续计算。两轮回执在同一连接上按原序号写出。
+
+| 模块 | 实现与职责 |
+| --- | --- |
+| [控制协议](../../src/distributed/process_protocol.h)和[收发实现](../../src/distributed/process_group.cpp)，C++ | 非阻塞尝试写入一帧。短写时保存偏移和原始截止时刻。尚未收到续算时同时监听读写，收到半帧必须读完，禁止重放已写部分 |
+| [工作进程](../../tools/src/tp_worker.cpp)，C++ | 沿用单一连接读写者。最多暂存一帧，发送续算回执前必须写完首帧。中途超时或断连时终止受影响会话，半帧后不追加错误帧 |
+| [主机检查](../../tools/src/tp_ahead_check.h)，C++ | 通过小发送缓冲和延迟读端制造短写，对照两帧完整字节和序号。另查反向计划、半帧、禁止覆盖、断开、超时和直接完成 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash 和[记录检查](../../test/distributed/run_generation_ahead.py)，Python | `--ahead-only` 的主机模式共 23 项，合成模式共 21 项。启用进度诊断时，`pending N`、`completed N+1`、`drain N` 分别表示暂存、续算完成和首帧写完。写完只说明已交给套接字，协调器仍须接收并校验 |
+
+**验收边界。** 现有 CUDA C++ 采样仍在本卡确认结果并取得主机副本。此处仅解除控制连接写入对续算的阻塞，未验证设备到主机拷贝重叠或多卡回报。普通设备对照不保证触发短写。受阻场景需实际观察上述三个事件和协调器两轮完整结果，见 [TP-04O2a3](../../project/TODO.md#tp-04o2a3)。

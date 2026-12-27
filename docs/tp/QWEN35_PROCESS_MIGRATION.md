@@ -169,7 +169,7 @@ Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 q
 | C++ 协调进程 | [请求调度器](#request-scheduler) | 维护本副本的等待队列和运行集合，根据资源预算决定准入顺序、本轮请求及计算范围 |
 | C++ 协调进程 | [推理协调器](#inference-coordinator) | 管理工作进程组，下发执行计划，汇总结果，协调故障处理 |
 | GPU Worker | [公共显存管理器](#unified-gpu-memory-manager) | 每个 Worker 独立管理本卡显存，提供 C++ 申请、释放、统计和预算接口 |
-| GPU Worker | [公共缓存管理器](#model-cache-roles) | 管理本卡 KV 页、前缀索引和引用，持有并按策略淘汰只读快照 |
+| GPU Worker | [公共缓存管理器](#model-cache-roles) | 负责本卡的 [KV 页管理、前缀缓存管理和缓存淘汰管理](#fig-cache-manager-functions) |
 | GPU Worker | [模型执行器](#model-executor) | 加载本卡权重，安排模型层计算，维护模型特有状态 |
 | GPU Worker | [公共采样模块](#sampling) | 根据模型输出与采样参数选出下一个 Token，供后续计算使用 |
 
@@ -4558,7 +4558,7 @@ flowchart TD
 
 | 待办 | 设计内容 | 进程后端的设计决定 |
 | --- | --- | --- |
-| [TP-04S26A](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 公共缓存管理器管理缓存，模型执行器解释快照内容，Worker 自行协商共同恢复位置，协调器核对恢复结果 |
+| [TP-04S26A](../../project/TODO.md#tp-04s26a) | [缓存管理职责](#model-cache-roles) | 公共缓存管理器负责[KV 页、前缀缓存和缓存淘汰](#fig-cache-manager-functions)，模型执行器解释快照内容，Worker 自行协商共同恢复位置，协调器核对恢复结果 |
 | [TP-04S26B](../../project/TODO.md#tp-04s26b) | [缓存保存方式](#model-cache-storage) | 已确认完整 KV 页共享引用，卷积历史和递归状态分别复制快照 |
 | [TP-04S26C](../../project/TODO.md#tp-04s26c) | [缓存保存时机](#model-cache-timing) | 已确认显式按 Token 配置时，预填充和解码沿用同一间隔，预填充结束时不补存。新部署推荐 2048 个 Token，兼容按页配置 |
 | [TP-04S26D](../../project/TODO.md#tp-04s26d) | [缓存一致性](#model-cache-consistency) | 已确认只复用所有参与卡都能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
@@ -4612,11 +4612,38 @@ flowchart TD
 
 #### 13.5.1 缓存管理职责
 
+**每个 GPU Worker 的公共缓存管理器承担三类职责。** 前缀索引的登记和查询归入前缀缓存管理，无需单设前缀索引管理器。保留现有 C++ 类结构和对外接口，优先复用已有的 KV 页管理和前缀树实现。
+
+<a id="fig-cache-manager-functions"></a>
+
+**图 85a　公共缓存管理器的三类职责**
+
+```mermaid
+flowchart TD
+    Cache["公共缓存管理器"] --> Pages["KV 页管理"]
+    Cache --> Prefix["前缀缓存管理"]
+    Cache --> Eviction["缓存淘汰管理"]
+    Pages --> Allocate["页分配与归还"]
+    Pages --> References["引用计数"]
+    Prefix --> Index["索引登记与查询"]
+    Prefix --> Reuse["缓存复用"]
+    Prefix --> Snapshots["快照持有与引用"]
+    Eviction --> Candidates["淘汰候选选择"]
+    Eviction --> Reclaim["安全回收"]
+    style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
+```
+
+| 职责 | 本卡如何处理 |
+| --- | --- |
+| [KV 页管理](#kv-page-allocation) | 按需分配和归还 KV 页，维护每页的引用计数。请求结束时解除该请求的引用，其他请求仍可使用共享页 |
+| [前缀缓存管理](#model-cache-storage) | 在前缀索引中登记 Token 前缀对应的完整 KV 页和只读快照，按新请求的输入查找可复用的前缀。管理器独立持有已保存的快照，原请求结束后快照仍可保留 |
+| [缓存淘汰管理](#model-cache-eviction) | [按需选择淘汰候选](#kv-demand-eviction)，淘汰时更新前缀索引。只有条目已淘汰、所有引用已解除且设备访问已结束，才能[回收底层存储](#prefix-cache-ownership) |
+
 **各 Worker 在本卡校验缓存，在 TP 组内自行协商共同恢复位置。** 推理协调器核对各卡恢复结果。见[图 86](#fig-cache-roles)和 [TP-04S26A](../../project/TODO.md#tp-04s26a)。
 
 | 模块 | 已确认的职责 |
 | --- | --- |
-| 本卡公共缓存管理器 | 管理前缀索引、KV 页、存储引用和缓存生命周期，独立持有已保存的快照，负责淘汰管理 |
+| 本卡公共缓存管理器 | 查询前缀索引，向模型执行器提供本卡 KV 覆盖范围和对应的快照引用，维护复用期间的页和快照引用 |
 | 本卡 Qwen3.5 模型执行器 | 生成、保存、校验和恢复卷积历史与递归状态。结合本卡 KV 覆盖范围和模型状态完整性，判断哪些位置可恢复。按需校验 MTP 状态 |
 | Worker 内的公共通信模块 | 在参与同一请求的 Worker 间[协商共同恢复位置](#fig-hybrid-common-position)。各卡保留本地模型状态，直接使用协商结果 |
 | C++ 推理协调器 | 发起请求初始化，核对各卡在同一位置的恢复结果，反馈进度和资源占用，处理异常。无需转发候选集合或决定恢复位置 |
@@ -4625,25 +4652,16 @@ flowchart TD
 
 <a id="fig-cache-roles"></a>
 
-**进程后端如何划分缓存管理职责？**
-
 **图 86　前缀缓存的本卡校验、组内协商与结果反馈**
 
 ```mermaid
 flowchart TD
-    Coordinator["C++ 推理协调器"] -->|发起请求初始化| Worker["GPU Worker"]
-    Worker -->|实际恢复长度、资源占用或错误| Coordinator
-    Worker --> Cache["本卡公共缓存管理器"]
-    Worker --> Executor["Qwen3.5 模型执行器"]
-    Cache --> Index["前缀索引管理"]
-    Cache --> Pages["KV 页管理"]
-    Cache --> Refs["引用与淘汰管理"]
-    Cache --> Snapshot["持有已保存的快照"]
-    Executor --> Conv["卷积历史保存与恢复"]
-    Executor --> Recurrent["递归状态保存与恢复"]
-    Executor --> Validate["模型状态完整性校验"]
-    Validate --> Comm["本卡公共通信模块"]
-    Comm <-->|协商共同恢复位置| Peers["同组其他 Worker 的公共通信模块"]
+    Coordinator["C++ 推理协调器"] -->|通知各 Worker 初始化请求| Cache["公共缓存管理器<br/>查询本卡前缀索引"]
+    Cache -->|KV 覆盖范围与快照引用| Executor["Qwen3.5 执行器<br/>校验本卡模型状态"]
+    Executor -->|本卡可恢复位置| Comm["本卡公共通信模块"]
+    Comm <-->|协商共同恢复位置| Peers["同组其他 Worker<br/>公共通信模块"]
+    Comm -->|选定位置| Restore["各 Worker<br/>在本卡恢复并校验"]
+    Restore -->|实际恢复长度、资源占用或错误| Check["C++ 推理协调器<br/>核对各卡结果"]
     style Cache fill:#e1f3ef,stroke:#28776a,color:#133e38
     style Executor fill:#fff1d6,stroke:#a96818,color:#603b09
 ```
@@ -6560,6 +6578,7 @@ flowchart TD
 | 2026-12-27 | 确认[队首阻塞时的搜索上限](#head-of-line)。每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过，保留跨轮等待保护 |
 | 2026-12-27 | 确认[等待保护](#request-starvation)的首版默认阈值为 5 秒，允许配置。达到阈值时获得保护候选资格 |
 | 2026-12-27 | 确认[请求调度器的五个模块](#scheduler-modules)。准入与组批[共用四类资源预算](#scheduler-shared-budget)，新请求首块只计一次 |
+| 2026-12-27 | 确认[公共缓存管理器的三类职责](#fig-cache-manager-functions)为 KV 页管理、前缀缓存管理和缓存淘汰管理。前缀索引登记与查询归入前缀缓存管理，保留现有代码结构和接口 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6650,7 +6669,7 @@ flowchart TD
 
 ## 附录 D　图示索引与原图号
 
-按正文顺序列出 131 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[调度器模块分工图](#fig-scheduler-modules)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)和[本卡显存管理分工图](#fig-worker-memory-manager)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
+按正文顺序列出 132 张图。原有 124 张图保留原锚点，新增[请求全流程图](#fig-request-journey)、[抢占后重算示例](#fig-preemption-recompute)、[调度器模块分工图](#fig-scheduler-modules)、[重新入队示例](#fig-preemption-requeue)、[Prefill 分块选择图](#fig-prefill-chunk-selection)、[启动显存规划图](#fig-startup-memory-plan)、[本卡显存管理分工图](#fig-worker-memory-manager)和[公共缓存管理器职责图](#fig-cache-manager-functions)。点击图名可跳到正文，展开对应主题后，按“原编号”列查找旧图。
 
 <details>
 <summary>系统架构与进程管理（5 张）</summary>
@@ -6768,7 +6787,7 @@ flowchart TD
 </details>
 
 <details>
-<summary>资源与缓存（14 张）</summary>
+<summary>资源与缓存（15 张）</summary>
 
 | 图号与内容 | 原编号 |
 | --- | --- |
@@ -6780,6 +6799,7 @@ flowchart TD
 | [图 83　执行器立即反馈，Worker 继续处理独立任务并检查回收进度](#fig-model-release-feedback) | 原图 30 |
 | [图 84　请求 A 结束、请求 B 继续读取和快照存储回收](#fig-prefix-cache-ownership) | 原图 31 |
 | [图 85　现有线程后端公共循环如何确定 Qwen3.5 的可复用前缀](#fig-thread-prefix-cache) | 原图 32 |
+| [图 85a　公共缓存管理器的三类职责](#fig-cache-manager-functions) | 新增 |
 | [图 86　前缀缓存的本卡校验、组内协商与结果反馈](#fig-cache-roles) | 原图 33 |
 | [图 87　完整 KV 页共享引用，卷积历史和递归状态分别复制](#fig-model-cache-storage) | 原图 34 |
 | [图 88　相同 Token 间隔在不同 KV 页长下对应的页数](#fig-snapshot-interval) | 原图 35 |

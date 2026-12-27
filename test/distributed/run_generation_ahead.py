@@ -9,12 +9,16 @@ TAG = "WEAVEINFER_AHEAD"
 HOST = ("ahead_pair", "ahead_cancel", "ahead_late", "ahead_eos", "ahead_all_stop", "ahead_length",
         "ahead_bad_position", "ahead_bad_skip", "ahead_stale_skip", "ahead_wire_pair", "ahead_wire_partial",
         "ahead_wire_initial", "ahead_wire_guard", "ahead_wire_closed", "ahead_wire_cancel",
-        "ahead_wire_sequence")
+        "ahead_wire_sequence", "ahead_reply_fast", "ahead_reply_drain", "ahead_reply_duplex",
+        "ahead_reply_partial", "ahead_reply_overwrite", "ahead_reply_disconnect", "ahead_reply_expired")
 FIXTURES = {"pair": "", "partial_coverage": "", "missing": "no early multi-request batch",
             "solo": "no early multi-request batch", "wrong_order": "sequence", "count": "batch mismatch",
             "duplicate": "window depth", "depth": "window depth", "wrong_sequence": "batch mismatch",
             "truncated": "framing", "skipped": "unexpected skip", "unfinished": "unconfirmed",
-            "too_many": "capacity", "unknown": "framing", "overlap": "sequence"}
+            "too_many": "capacity", "unknown": "framing", "overlap": "sequence",
+            "delayed": "", "missing_drain": "missing drain", "early_drain": "unordered drain",
+            "second_pending": "pending overlap", "foreign_drain": "unordered drain",
+            "wrong_dependency": "reply dependency"}
 
 
 def verify(log, row):
@@ -26,7 +30,21 @@ def verify(log, row):
     last = 0
     pending = None
     records = row["ahead"] = []
+    delayed = row["delayed"] = []
+    previous = None
     for line in log.splitlines():
+        if line.startswith("WEAVEINFER_REPLY"):
+            tag, phase, raw = line.split()
+            require(tag == "WEAVEINFER_REPLY" and phase in ("pending", "drain"), "reply framing")
+            seq = int(raw)
+            if phase == "pending":
+                require(previous is None and seq > last, "pending overlap")
+                previous = seq
+            else:
+                require(seq == previous and last == seq + 1, "unordered drain")
+                delayed.append(seq)
+                previous = None
+            continue
         if not line.startswith(TAG):
             continue
         fields = line.split()
@@ -42,15 +60,18 @@ def verify(log, row):
             continue
         require(pending is None or pending == (seq, count), "batch mismatch")
         require(int(fields[4]) == 0, "unexpected skip")
+        require(previous is None or seq == previous + 1, "reply dependency")
         records.append(dict(sequence=seq, rows=count, early=pending is not None))
         last, pending = seq, None
     require(pending is None, "unconfirmed")
+    require(previous is None, "missing drain")
     require(any(item["early"] and item["rows"] > 1 for item in records), "no early multi-request batch")
 
 
 def fixture(directory, name, row):
     """/** 每项只变更一种日志条件，检查拒绝原因和所有提前记录。 */"""
     pair = ["queued 10 2", "completed 10 2 0"]
+    blocked = [pair[0], "reply pending 9", pair[1], "reply drain 9"]
     lines = {
         "pair": pair, "partial_coverage": ["completed 7 1 0", *pair, "completed 12 3 0"],
         "missing": [], "solo": ["queued 10 1", "completed 10 1 0"],
@@ -58,9 +79,13 @@ def fixture(directory, name, row):
         "duplicate": [pair[0], *pair], "depth": [pair[0], "queued 12 2"],
         "wrong_sequence": [pair[0], "completed 12 2 0"], "truncated": ["queued 10"],
         "skipped": [pair[0], "completed 10 2 1"], "unfinished": [*pair, "queued 12 2"],
-        "too_many": ["queued 10 17"], "unknown": ["submitted 10 2"], "overlap": [*pair, "queued 11 2"]
+        "too_many": ["queued 10 17"], "unknown": ["submitted 10 2"], "overlap": [*pair, "queued 11 2"],
+        "delayed": blocked, "missing_drain": blocked[:-1], "early_drain": [*blocked[:2], blocked[3], pair[1]],
+        "second_pending": [*blocked[:2], "reply pending 10"], "foreign_drain": [*blocked[:-1], "reply drain 8"],
+        "wrong_dependency": [pair[0], "reply pending 8", pair[1]]
     }[name]
-    log = "".join(f"{TAG} {line}\n" for line in lines)
+    log = "".join(f"WEAVEINFER_REPLY {line[6:]}\n" if line.startswith("reply ") else f"{TAG} {line}\n"
+                  for line in lines)
     (directory / "native.stderr.log").write_text(log)
     try:
         verify(log, row)

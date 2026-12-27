@@ -5,7 +5,11 @@
 #include "../../src/distributed/executor_window.h"
 #include "json11.hpp"
 
+#include <array>
+#include <future>
+#include <memory>
 #include <sys/socket.h>
+#include <unistd.h>
 
 namespace weaveinfer::distributed::ahead_check {
 
@@ -138,12 +142,95 @@ inline void Wire(const std::string &mode) {
 }
 
 /**
+ * 用小发送缓冲强制首帧短写。延迟读端接收，检查续算仍可到达且回执按序、按原字节交付。
+ * @param mode 选择直接完成、排空、反向收帧、半帧、覆盖、断开或超时。
+ */
+inline void Backpressure(const std::string &mode) {
+    using namespace protocol;
+    int sockets[2];
+    Check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0, "reply socketpair failed");
+    const auto closeBoth = [](int *fds) { close(fds[0]); close(fds[1]); };
+    std::unique_ptr<int, decltype(closeBoth)> cleanup(sockets, closeBoth);
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    const int size = 4096;
+    Check(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)) == 0, "reply buffer limit");
+    PendingReply previous;
+    const bool fast = mode == "ahead_reply_fast";
+    std::vector<uint8_t> expected(fast ? 64 : 256 * 1024);
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = uint8_t(i % 251);
+    Message first{Kind::ExecutorReply, 100, 1, expected};
+    const Message second{Kind::ExecutorReply, 100, 2, {7, 8, 9}};
+    if (mode == "ahead_reply_expired") {
+        try { previous.Start(sockets[0], first, Clock::now()); } catch (const std::runtime_error &error) {
+            Check(std::string(error.what()) == "process TP control timeout", "missing expiry");
+            return;
+        }
+        throw std::runtime_error("sent expired reply");
+    }
+    previous.Start(sockets[0], first, deadline);
+    first.payload.clear();
+    Check(previous.Pending() != fast, "expected short write not observed");
+    if (mode == "ahead_reply_overwrite") {
+        try { previous.Start(sockets[0], second, deadline); } catch (const std::logic_error &error) {
+            Check(std::string(error.what()) == "invalid pending worker reply", "wrong overwrite error");
+            return;
+        }
+        throw std::runtime_error("overwrote pending reply");
+    }
+    if (mode == "ahead_reply_disconnect") {
+        Check(shutdown(sockets[1], SHUT_RDWR) == 0, "peer shutdown failed");
+        try { previous.Drain(); } catch (const std::runtime_error &) {
+            Check(previous.Pending(), "partial reply treated as confirmed");
+            return;
+        }
+        throw std::runtime_error("disconnect unnoticed");
+    }
+
+    const bool duplex = mode == "ahead_reply_duplex";
+    const bool partial = mode == "ahead_reply_partial";
+    const Message reverse{Kind::ExecutorCommand, 100, 2, {1, 3, 5, 7}};
+    Message received{};
+    std::array<uint8_t, 36> frame{};
+    if (duplex || partial) {
+        Send(sockets[1], reverse, deadline);
+        if (partial) {
+            Check(recv(sockets[0], frame.data(), frame.size(), MSG_WAITALL) == 36, "reverse fixture failed");
+            Check(send(sockets[1], frame.data(), 33, MSG_NOSIGNAL) == 33, "short reverse send");
+        } else {
+            // 对端尚未读过首帧。若 Worker 先等首帧写完才接收续算，这里会超时。
+            Check(previous.ReceiveOrDrain(received) && previous.Pending(), "could not read during backpressure");
+        }
+    }
+
+    auto reader = std::async(std::launch::async, [&] {
+        const auto original = Receive(sockets[1], deadline);
+        Validate(original, Kind::ExecutorReply, 100, 1);
+        Check(original.payload == expected, "partial reply corrupted");
+        if (partial) Check(send(sockets[1], frame.data() + 33, 3, MSG_NOSIGNAL) == 3, "reverse suffix failed");
+        const auto more = Receive(sockets[1], deadline);
+        Validate(more, Kind::ExecutorReply, 100, 2);
+        Check(more.payload == second.payload, "second reply corrupted");
+    });
+    if (partial || mode == "ahead_reply_drain")
+        Check(previous.ReceiveOrDrain(received) == partial, "wrong partial receive outcome");
+    if (duplex || partial) {
+        Validate(received, Kind::ExecutorCommand, 100, 2);
+        Check(received.payload == reverse.payload, "wrong reverse command");
+    }
+    previous.Drain();
+    Check(!previous.Pending(), "reply still pending");
+    Send(sockets[0], second, deadline);
+    reader.get();
+}
+
+/**
  * 用先后两次可控回执验证提前登记、交付和归还的边界。
  * @param mode 指定停止事件或注入的单个回执故障。
  * @param report 保存两请求实际交付的 Token 和被撤销行。
  */
 inline void Run(const std::string &mode, json11::Json::object &report) {
     if (mode.rfind("ahead_wire_", 0) == 0) return Wire(mode);
+    if (mode.rfind("ahead_reply_", 0) == 0) return Backpressure(mode);
     const bool eos = mode == "ahead_eos" || mode == "ahead_all_stop";
     const bool cancel = mode == "ahead_cancel";
     const bool late = mode == "ahead_late";

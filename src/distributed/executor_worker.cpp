@@ -9,7 +9,7 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
+ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDriver(device)) {
     RegisterQwen35Dense(registry);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
 }

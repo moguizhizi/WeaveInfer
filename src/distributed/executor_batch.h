@@ -14,8 +14,27 @@ struct ActiveRequest {
     uint32_t computed{};            ///< 已确认的连续输入长度，提交计算时不提前推进。
     std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
     uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
+    uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
+
+/**
+ * 校验本卡已占用的设备采样槽，未参批请求也必须继续独占原位置。
+ * @param active 当前模型实例中尚未确认归还的全部分配。
+ * @param capacity 加载时按最大并发预留的槽数。
+ * @return 首个空槽，满时返回 capacity。重复、越界或容量异常时拒绝整次操作。
+ */
+inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
+    if (!capacity || capacity > kMaxLocalRequests) throw std::runtime_error("invalid sample capacity");
+    std::array<bool, kMaxLocalRequests> used{};
+    for (const auto &entry : active) {
+        const auto slot = entry.second.resultSlot;
+        if (slot >= capacity || used[slot]) throw std::runtime_error("invalid worker sample slot");
+        used[slot] = true;
+    }
+
+    return uint32_t(std::find(used.begin(), used.begin() + capacity, false) - used.begin());
+}
 
 /**
  * 对照本卡活动表核实执行器的按请求查询。只读借用两份记录，不更新进度或归还状态。
@@ -104,12 +123,17 @@ inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, c
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
  * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
  * @param active 控制线程当前持有的请求与本卡上下文。
- * @return 保留到完成时的提交快照。仅 Decode 项按出现顺序携带上轮采样 ID。
+ * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
+ * @param capacity 本卡采样槽总数。
+ * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
-inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active) {
+inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
+                               const float *results, uint32_t capacity) {
+    if (!results) throw std::runtime_error("missing worker sample storage");
+    FirstFreeSlot(active, capacity);
+
     BatchInput batch;
     batch.items.reserve(plans.size());
-    std::vector<uint32_t> tokens;
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
@@ -119,15 +143,18 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
         const auto &req = found->second;
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
-        if (cmd.step) item.sampleStep = cmd.step;
+        if (cmd.step) {
+            if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
+            item.sampleStep = cmd.step;
+        }
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample) throw std::runtime_error("missing per-request decode token");
-            tokens.push_back(*req.sample);
+            if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
+                throw std::runtime_error("missing per-request decode token");
+            item.decodeToken = results + req.resultSlot;
         }
         batch.items.push_back(std::move(item));
         offset += cmd.count;
     }
-    if (!tokens.empty()) batch.localTokens = std::make_shared<const std::vector<uint32_t>>(std::move(tokens));
     return batch;
 }
 
@@ -161,7 +188,8 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     const auto resolve = [&](const BatchItem &item) {
         const auto found = active.find(item.key.uuid);
         if (found == active.end() || !(found->second.begin.key == item.key) ||
-            found->second.begin.context != item.context || found->second.computed != item.start)
+            found->second.begin.context != item.context || found->second.computed != item.start ||
+            (item.sampleStep && (!*item.sampleStep || *item.sampleStep - 1 != found->second.accepted)))
             throw std::runtime_error("stale worker batch result");
         return &found->second;
     };

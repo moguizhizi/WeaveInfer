@@ -128,16 +128,17 @@ namespace weaveinfer {
 
         /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
-         * @param tokens 连续输入 ID，位置由 start 和长度确定。
+         * @param tokens Prefill 的连续输入 ID，借用设备端单步结果时必须为空。
          * @param start 已确认的请求内计算进度。
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
+         * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,
-                                  ProcessTrace *trace = nullptr);
+                                  ProcessTrace *trace = nullptr, const float *deviceToken = nullptr);
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,

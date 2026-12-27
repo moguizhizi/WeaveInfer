@@ -432,6 +432,8 @@ public:
     /** 加载本卡 FP16 文本模型并预热。拒绝将未支持的配置交给其他执行路径。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
+        if (GetLowMemMode())
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "process decode requires CUDA embedding"};
         if (p.parallel.rank || p.parallel.world != 1 || p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph || p.options.prefixCache ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
@@ -735,13 +737,12 @@ private:
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
-     * @param token Decode 时传入本请求的上一轮采样值，Prefill 时忽略。
      * @param scores 本批采样行的 FP32 输出。单行直接使用模型输出，多行按采样顺序存放。
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
      * @return 本项已完成范围及新增页数。提交后出错时隔离本卡，不继续执行后续项。
      */
-    Result<ItemProgress> RunItem(Request &req, const BatchItem &item, uint32_t token, Data &scores,
+    Result<ItemProgress> RunItem(Request &req, const BatchItem &item, Data &scores,
                                  uint32_t row, uint32_t rows) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
@@ -750,7 +751,6 @@ private:
         const auto &prompt = *req.params.input;
         std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
-        else ids.push_back(token);
 
         Data temporary;
         Data &logits = (sample && rows == 1) ? scores : temporary;
@@ -802,7 +802,7 @@ private:
 
             req.position.Update(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
-                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace);
+                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace, item.decodeToken);
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                                logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabSize))
@@ -841,7 +841,15 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
                 if (convFile && std::fclose(convFile.release()) != 0)
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
-                if (!indexTraceDir.empty()) TraceIndex(req, item, token);
+                // 仅诊断时回读实际使用的设备槽，不能用主机回执替代输入证据。
+                if (!prefill && (!indexTraceDir.empty() || !progressTraceDir.empty())) {
+                    float id = -1;
+                    if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
+                        throw std::runtime_error("invalid device decode trace");
+                    ids.push_back(uint32_t(id));
+                }
+                if (!indexTraceDir.empty()) TraceIndex(req, item, prefill ? 0 : ids.front());
                 if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(tracePath(releaseTraceDir, "initial"), req, ids);
@@ -947,12 +955,11 @@ public:
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
         }
         if (input.items.empty() || input.items.size() > plan.capacity.slots ||
-            input.tokens.data || input.positions.data || input.uncachedPosition)
+            input.localTokens || input.tokens.data || input.positions.data || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected local batch items"};
 
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
-        size_t decode = 0;
         uint32_t offset = 0;
         uint64_t pages = Usage().pages;
         for (const auto &item : input.items) {
@@ -970,12 +977,8 @@ public:
                 (!prefill && item.count != 1) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
-            if (!prefill) {
-                if (!input.localTokens || decode >= input.localTokens->size() ||
-                    input.localTokens->at(decode) >= plan.vocabSize)
-                    return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing or invalid decode ID", item.key};
-                ++decode;
-            }
+            if ((prefill && item.decodeToken) || (!prefill && !item.decodeToken))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "invalid device token source", item.key};
             pages += (end + kvLayout.pageLen - 1) / kvLayout.pageLen - req.pages.size();
             if (pages > plan.capacity.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
@@ -983,18 +986,14 @@ public:
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
             offset += item.count;
         }
-        if (input.localTokens && (!decode || decode != input.localTokens->size()))
-            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "unexpected decode IDs"};
 
         BatchReport report;
         report.items.reserve(requests.size());
         auto scores = std::make_shared<Data>(DataType::FLOAT32);
         uint32_t row = 0;
-        decode = 0;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &item = input.items[i];
-            const auto token = item.phase == Phase::Decode ? input.localTokens->at(decode++) : 0;
-            auto result = RunItem(*requests[i], item, token, *scores, row, uint32_t(rows.size()));
+            auto result = RunItem(*requests[i], item, *scores, row, uint32_t(rows.size()));
             if (auto *error = std::get_if<ExecutorError>(&result))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
             report.items.emplace_back(item.key, std::move(result));

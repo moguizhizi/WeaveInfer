@@ -11759,19 +11759,38 @@ namespace weaveinfer {
 
     void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                             ResponseContext &context, Data &logits, bool intermediate,
-                                            ProcessTrace *trace) {
+                                            ProcessTrace *trace, const float *deviceToken) {
         if (processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
-        if (!CanUseGPUForward() || tokens.empty() || tokens.size() > 2048 ||
-            start > 2048 - tokens.size() || context.pastKeyValues.size() != size_t(block_cnt)) {
+        const size_t length = deviceToken ? 1 : tokens.size();
+        if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
+            (deviceToken && (!tokens.empty() || intermediate || !start)) ||
+            context.pastKeyValues.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
         }
 
-        const int count = int(tokens.size());
+        const int count = int(length);
         std::vector<float> positions(count);
         for (int i = 0; i < count; ++i) positions[i] = float(start + i);
-        Data ids(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        Data ids = deviceToken ? Data(DataType::FLOAT32) :
+            Data(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        if (deviceToken) {
+#ifdef USE_CUDA
+            // 只建立本步嵌入输入视图。底层地址由 Worker 的采样槽持有，模型不得释放或改写。
+            ids.isFake = true;
+            ids.Resize({1, 1});
+            ids.dataDevice = DataDevice::CUDA;
+            ids.dataDeviceIds = {FastllmCudaGetDevice()};
+            ids.expansionDims = ids.dims;
+            ids.expansionSize = 1;
+            ids.expansionBytes = sizeof(float);
+            ids.cudaData = const_cast<float *>(deviceToken);
+            ids.cudaDataBorrowed = true;
+#else
+            throw std::logic_error("process decode requires CUDA");
+#endif
+        }
         Data positionIds(DataType::FLOAT32, {1, count}, positions);
         std::vector<std::pair<Data*, Data*>> caches;
         caches.reserve(block_cnt);
@@ -12048,7 +12067,12 @@ namespace weaveinfer {
         Data allPositionIds = gpuTokenHandoffLaunch ?
             Data() : BuildFlattenedPositionIds(positionIds, seqLens, all1);
         Data gpuInputIds;
-        if (gpuTokenHandoffLaunch) {
+        if (processLogits && inputIds.dataDevice == DataDevice::CUDA) {
+            if (gpuTokenHandoffLaunch || !all1 || useCpuEmbedding || inputIds.dataDeviceIds != devices ||
+                inputIds.dataType != DataType::FLOAT32 || inputIds.Count(0) != 1 || !inputIds.cudaData)
+                throw std::runtime_error("invalid Qwen3.5 process decode input");
+            Qwen35BorrowLocalCudaTensor(gpuInputIds, inputIds);
+        } else if (gpuTokenHandoffLaunch) {
             Qwen35GpuTokenHandoffControl &handoff =
                 *qwen35GpuTokenHandoffControl;
             AssertInFastLLM(

@@ -196,6 +196,7 @@ struct BatchItem {
     uint32_t start{};                     ///< 请求内起点。
     std::optional<uint64_t> sampleStep;   ///< 末位置需要采样时指定从 1 起的生成步。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
+    const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {

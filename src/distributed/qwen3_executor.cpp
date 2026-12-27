@@ -130,7 +130,7 @@ public:
         if (input.release || input.items.size() != 1 || input.tokens.data || input.positions.data)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected one local Qwen3 item"};
         const auto &item = input.items.front();
-        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep)
+        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep || item.decodeToken)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid Qwen3 batch layout", item.key};
 
         if (input.uncachedPosition) {

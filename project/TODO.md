@@ -367,7 +367,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D4a](#tp-04d4a) | [卷积历史记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-conv-history) | Python 独立还原窗口并识别损坏记录和数值差异 | 19/19 通过 | 验收成功 | 仅限合成记录，真实设备检查见 TP-04D4 |
 | [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 递归矩阵校验、融合单步布局复用与线程对照 | 待编译及设备验证 | 未验收 | 按相同逻辑坐标核对各层内容、转置前后位模式和连续融合单步的转换次数 |
 | [TP-04D5a](#tp-04d5a) | [递归矩阵记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-recurrent-layout) | Python 核对布局、正反向转换、数值告警与损坏记录 | 25/25 通过 | 验收成功 | 仅限合成记录，实际设备读写见 TP-04D5 |
-| [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已确认独立维护页映射和两类槽位索引，已接 UUID、代次与单槽上下文 | 待验证 | 未验收 | 按请求、资源代次和层号核对三类缓存位置，批次换序后仍对应原请求及本层 |
+| [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已接 TP1 多请求索引、逐项前向、换序与按代次回收 | 待编译及设备验证 | 未验收 | 同一 Worker 交替执行两请求，核对三类缓存、跨页及代次隔离。共享前缀另见 TP-04S26B |
+| [TP-04D6a](#tp-04d6a) | [请求级索引记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-index) | Python 核对请求归属、槽位、页表及采样输入 | 18/18 通过 | 验收成功 | 仅合成记录，不含原生协议和设备执行 |
+| [TP-04D6b](#tp-04d6b) | [多项批次控制帧](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-index) | C++ 主机协议用例已补充 | 待编译及运行 | 未验收 | 单项兼容、批次换序、重复 UUID、应答错配与残缺帧 |
 | [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认按请求核对三类缓存后推进，逐层检查 KV 位置与线性状态存在性，数值待验证 | 待验证 | 未验收 | 对照每段实际完成范围和三类缓存内容，核对普通 Prefill、分块 Prefill 和 Decode 的有效前缀长度 |
 | [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认分别记录，已分开计算位置和采样步 | 待验证 | 未验收 | 核对提前提交不推进实际进度，采样只增加生成数，输出 Token 作为输入完成计算后才增加缓存进度 |
 | [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已确认隔离受损状态，已接计算失败隔离，待验证故障注入 | 待验证 | 未验收 | 核对部分层已写入后发生故障时不确认失败段，不使用受损状态续算或发布快照 |
@@ -1867,6 +1869,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d6"></a>
 
 **TP-04D6｜请求级缓存索引**　2026-12-26 用户确认[图 105 的定位规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout)。在同一 Worker 上交替安排两个请求并交换批内位置，核对各层 KV 页映射、卷积历史槽位和递归状态槽位仍对应当前请求及其资源代次。命中相同前缀时允许共享只读完整 KV 页，核对各自可写状态相互独立。批次输入见 [TP-04B7](#tp-04b7)，前缀复用见 [TP-04S26B](#tp-04s26b)。
+
+2026-12-27 补充[稠密单卡请求级索引和检查步骤](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-index)。C++ 进程组显式启用两个请求槽，按 UUID、资源代次及本地上下文定位缓存。设备用例包含混排、批次换序、跨页、独立归还和旧代次重复收尾。当前关闭前缀复用，默认生成会话保持单请求。
+
+<a id="tp-04d6a"></a>
+
+**TP-04D6a｜请求级索引记录判定**　2026-12-27 本地 [Python 合成用例](../test/distributed/run_qwen35_index.py)记录 `20261227T093435Z_qwen35_index_f1ee4f8f`，退出码 0。核对五轮九项的独立身份、分块偏移、输入与上一轮输出的对应关系，以及层号、页号、槽位、页冲突和缺失记录。未运行 C++ 或 GPU 前向。
+
+<a id="tp-04d6b"></a>
+
+**TP-04D6b｜多项批次控制帧**　[原生协议检查器](../test/distributed/qwen35_index_check.cpp)使用正式 C++ 编解码路径，对照单项帧并检查多项计划、应答身份、长度边界及加载槽位限制。使用已有原生产物运行，无需启动 GPU Worker。
 
 <a id="tp-04d7"></a>
 

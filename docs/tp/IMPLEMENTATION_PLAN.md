@@ -100,7 +100,7 @@ flowchart TD
 
 ### 4.1 入口与依赖
 
-单卡路径要求 Linux、NVIDIA CUDA、NCCL、可读取的本地稠密 Qwen3.5 HF 目录及与其配套的分词器。正式入口显式指定 `--tp-backend process --tp 1`，按模型配置选择执行器。输入和最大输出长度之和减一最多为 2048，页长 128，`--chunked_prefill_size` 控制单次提示词计算上限。未指定时使用 2048。只支持文本、FP16、Eager、单活动请求、贪心采样。模型目录按文本配置识别。其他规模须独立留证。
+单卡路径要求 Linux、NVIDIA CUDA、NCCL、可读取的本地稠密 Qwen3.5 HF 目录及与其配套的分词器。正式入口显式指定 `--tp-backend process --tp 1`，按模型配置选择执行器。输入和最大输出长度之和减一最多为 2048，页长 128，`--chunked_prefill_size` 控制单次提示词计算上限。未指定时使用 2048。当前生成会话只支持文本、FP16、Eager、单活动请求、贪心采样。C++ 进程组的多请求接口见[第 4.11 节](#qwen35-request-index)。模型目录按文本配置识别。其他规模须独立留证。
 
 | 入口或模块 | 实现语言与调用边界 | 继续迁移时需保留的依赖 |
 | --- | --- | --- |
@@ -113,7 +113,7 @@ flowchart TD
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
 | Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。当前 Worker 同步取回 ID，设备端直接衔接和多卡广播属于阶段 7。显存管理器先托管采样缓冲，权重和页池独立管理 |
-| 资源归还 | C++ 在本卡确认访问结束后销毁上下文，核对全注意力层 K、V 页池，再发回执 | 此项核对依赖单请求独占页池和关闭前缀复用。并发路径须按请求及分配代次核对引用，不能要求整池空闲 |
+| 资源归还 | C++ 在本卡确认访问结束后销毁上下文，核对全注意力层 K、V 页池，再发回执 | Qwen3.5 关闭前缀复用时核对本次归还页及其他活动请求的引用，最后一份占用归还后才检查整池空闲。见[请求级缓存索引](#qwen35-request-index) |
 | 其他入口与平台 | 旧 Qwen3、Qwen2 MoE 进程指令保留。量化、多模态、CPU 混合、非 CUDA、DP/EP 和 PD 仍依赖各自原有路径 | 覆盖模型工厂、服务、直接调用、打包与动态库依赖后，再按阶段 9、10 切换和删除 |
 | 构建与验收 | CMake 声明原生目标。Bash 后台启动，Python 调用已有产物、比对并归档 | [主机侧构建](../../project/TODO.md#tp-04a1)与 [CUDA 构建](../../project/TODO.md#tp-04a2)分别留证。任一失败均保留原始日志 |
 
@@ -338,4 +338,30 @@ test/distributed/launch_qwen35_process.sh --conv-only --build "$BUILD" --model "
 ```bash
 test/distributed/launch_qwen35_process.sh --recurrent-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --recurrent-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```
+
+<a id="qwen35-request-index"></a>
+
+### 4.11 稠密模型请求级缓存索引
+
+[TP-04D6](../../project/TODO.md#tp-04d6) 对应[图 105](QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout)。同一张卡上，批内顺序决定本轮的输入偏移和采样行号。请求 UUID、资源代次和本地上下文决定缓存归属。当前范围为 Qwen3.5 稠密 TP1、FP16、Eager，关闭前缀复用、CUDA Graph 和 MTP。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [进程组](../../src/distributed/process_group.cpp)与[协议](../../src/distributed/executor_protocol.h) | C++ 在加载时用 `requestSlots` 指定活动请求数，默认 1，单项沿用原帧。当前 16 个逻辑页共用 2048 个位置，槽位上限 16。多项使用 `ExecuteModelBatch`，每个请求每轮至多出现一次。应答逐项核对身份、生成步和进度。整行词表诊断仅支持单项 |
+| [GPU Worker](../../src/distributed/executor_worker.cpp) | C++ 按 UUID 查找本卡记录，单独核对资源代次。分块 Prefill 从本请求原始输入取值，Decode 按计划顺序读取各请求上次采样的 Token。中间分块不占采样行 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp) | C++ 为每次分配生成独立上下文编号，层号定位本请求的 K、V 页表或卷积与递归状态描述符。提交前检查整批身份、上下文、连续区间、采样步及新增页数。前向后核对页表追加、层间页号、请求间可写页及线性状态隔离 |
+| [模型前向](../../src/models/qwen3_5.cpp)与[采样](../../src/distributed/executor_sampling.cu) | C++ 按计划逐项调用已有单请求 CUDA C++ 前向。仅一行采样时直接引用输出，多行时通过 CUDA Runtime 在设备上按序复制 FP32 分数，沿用 CUDA C++ 单行贪心归约。当前未做融合批量前向，CLI 和服务会话仍按单请求生成 |
+| 资源回收 | C++ 在本卡确认设备访问结束后销毁指定代次的上下文。核对其页引用归零和其他请求仍持有各自的页。回执按 UUID 和代次保留至少 60 秒，当前随初始化、归还操作分批清理，卸载时清空。共享只读完整页和独立写入状态留给[前缀复用](../../project/TODO.md#tp-04s26b)验证 |
+
+[原生检查器](../../test/distributed/qwen35_index_check.cpp)通过 C++ 进程组启动正式 Worker。加载两个请求槽，先执行 A、B，再交换顺序，两个请求都跨过第 128 个位置。归还 A 后，以同一 UUID 的新代次重新准入，并重发旧代次归还。逐轮核对单请求和全卡占用，最后卸载。检查器使用查询指令取证，正常生成无需额外查询。
+
+[Python 检查器](../../test/distributed/run_qwen35_index.py)在设备用例中显式设置 `WEAVEINFER_QWEN35_INDEX_TRACE_DIR`。执行器只读取主机元数据，在受限目录记录 UUID、代次、上下文、批内偏移、计算范围、Decode 输入 ID 及逐层索引。线性槽位以本地上下文和描述符编号共同标识，编号在请求创建时绑定，不导出指针。检查器独立核对五轮九项的归属、实际输入、页表变化和槽位。生成质量及数值对照另行验收。
+
+[Bash 启动器](../../test/distributed/launch_qwen35_process.sh)分别在后台运行[合成记录判定](../../project/TODO.md#tp-04d6a)、[主机协议检查](../../project/TODO.md#tp-04d6b)和设备检查。后两条依赖已有的 `weaveinfer_qwen35_index_check`，设备检查还需要同版本的 `weaveinfer_tp_worker` 和模型。
+
+```bash
+test/distributed/launch_qwen35_process.sh --index-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --index-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --index-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```

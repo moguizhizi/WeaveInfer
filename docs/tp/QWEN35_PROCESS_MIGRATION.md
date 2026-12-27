@@ -1154,11 +1154,22 @@ sequenceDiagram
 
 <a id="cancel-interface-details"></a>
 
-#### 7.9.1 取消接口的兼容与反馈（待细化）
+#### 7.9.1 取消接口的兼容与反馈
 
-1. **主动取消与旧接口兼容。** 额外标识由谁生成，客户端如何在排队或生成期间取得并传回？服务端如何判断仅凭外部 ID 能否唯一定位提交？旧客户端缺少额外标识且目标有歧义时如何反馈？
-2. **重复和迟到的取消。** 同一提交已收到取消或已经结束时，接口分别返回什么？已确定的结束原因保持不变。
-3. **取消结果反馈。** 接口何时返回，如何让调用方区分已收到取消指令、请求已停止生成和资源已归还？
+**保留 `DELETE /v1/requests/{request_id}`，按单次提交异步取消。** Python 服务先核对目标，再将取消事件绑定到该次提交的内部 UUID。接口受理后返回 HTTP 202，无需等待 GPU 完成在途计算或归还资源。
+
+- **旧客户端只传外部 ID。** 能唯一确定提交时沿用原入口。若外部 ID 已复用且无法区分目标，返回 409，提示补充本次提交的唯一标识。即使当前只有一个同名请求在运行，也不能据此认定它就是目标。见 [TP-04S3a](../../project/TODO.md#tp-04s3a)。
+- **客户端携带唯一标识。** 服务入口核对该标识与外部 ID 是否指向同一次提交。查不到匹配记录时，禁止退回到只按外部 ID 查找当前请求。标识的具体字段及排队、生成期间的交付方式在接口实现时细化。见 [TP-04S3](../../project/TODO.md#tp-04s3)。
+
+| 主动取消时的情况 | HTTP 响应 | 服务端处理 |
+| --- | --- | --- |
+| 已定位到排队中或执行中的请求，首次受理取消 | 202 已受理 | 向引擎提交一次取消事件，后台继续收尾。见 [TP-04S3b](../../project/TODO.md#tp-04s3b) |
+| 同一提交的取消已受理，请求尚未结束 | 202 已受理 | 返回原受理结果，不重复中止或回收。见 [TP-04S3c](../../project/TODO.md#tp-04s3c) |
+| 已定位到 `FINISHED` 的请求，仍有结束记录 | 200 已结束 | 保留原结束原因，不再提交取消。见 [TP-04S3d](../../project/TODO.md#tp-04s3d) |
+| 找不到该次提交的记录 | 404 未找到 | 不发送取消事件。见 [TP-04S3e](../../project/TODO.md#tp-04s3e) |
+| 仅凭外部 ID 无法区分多次提交 | 409 目标有歧义 | 要求提供唯一标识，不取消任何请求。见[图 21](#fig-cancel-target) |
+
+**202 只确认服务已受理取消。** C++ 请求生命周期管理模块按[结束事件优先级](#finish-reason-priority)裁决。进入 `FINISHING` 后停止安排新计算，迟到的取消不得改写[已确定的结束原因](#finish-reason-update)。各 Worker 独立完成[在途任务和资源回收](#nonblocking-cleanup)，满足[结束条件](#resource-finish-gate)后才进入 `FINISHED`。
 
 <a id="fig-cancel-target"></a>
 
@@ -1172,17 +1183,23 @@ sequenceDiagram
 flowchart TD
     Late["A 的断连回调迟到"] --> Check["核对原请求对象<br/>原对象绑定 UUID A"]
     Check -->|A 已结束| Skip["不取消 B"]
-    Explicit["主动取消 chat-001<br/>该 ID 已复用"] --> Match["核对本次提交的额外标识"]
-    Match -->|缺失或无法匹配| Skip
-    Match -->|指向已结束的 A| Skip
-    Match -->|明确指向 B| Cancel["向引擎提交取消事件<br/>目标为 UUID B"]
+    Explicit["主动取消 chat-001<br/>该 ID 已复用"] --> Match["核对本次提交的唯一标识"]
+    Match -->|缺失且有歧义| Conflict["409 请提供唯一标识"]
+    Match -->|无匹配记录| Missing["404 未找到该次提交"]
+    Match -->|匹配 A 的结束记录| Done["200 A 已结束"]
+    Conflict --> Skip
+    Missing --> Skip
+    Done --> Skip
+    Match -->|明确指向 B| Accepted["首次受理 B 的取消"]
+    Accepted --> Reply["202 已受理"]
+    Accepted --> Cancel["向引擎提交取消事件<br/>目标为 UUID B"]
     Live["B 的连接中断"] --> Bound["核对 B 的原请求对象"]
     Bound -->|仍是 B| Cancel
     style Skip fill:#fff1d6,stroke:#a96818,color:#603b09
     style Cancel fill:#e1f3ef,stroke:#28776a,color:#133e38
 ```
 
-图中各条路径是独立示例。[第 7.9 节](#cancel-interface)仅确定取消目标的匹配规则，额外标识的形式及接口返回值仍待讨论。
+图中各条路径是独立示例。HTTP 响应仅针对主动取消。断连时直接核对原请求对象，无需客户端再发一次取消。即使 A 的结束记录已清理，携带 A 的标识也不能取消 B。
 
 <a id="lifecycle-stop-scope"></a>
 
@@ -1257,7 +1274,7 @@ flowchart TD
 
 **通信或进程组故障。** 协调器停止下发受影响的任务，协调仍可响应的参与方中止故障通信。生命周期管理模块逐请求裁决，已确定结束原因的请求保留原值，另行记录故障。各 Worker 报告实际清理结果，协调器逐卡异步转交。生命周期管理模块按请求、Worker 和[资源代次](#resource-generation)核对反馈，无法确认安全的资源按 [`UNKNOWN` 规则](#resource-state-unknown)隔离。
 
-收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。消息格式见[第 10.1.1 节](#ipc-message-format)，集合通信故障分工见[第 10.4 节](#ipc-collectives)，接口字段、返回值和错误码留待[集中确认](#cancel-interface-details)。
+收到取消事件、设备停止访问和资源归还是三个不同的时点。只有满足[请求结束条件](#resource-finish-gate)，生命周期管理模块才能将请求转为 `FINISHED`。取消接口的 HTTP 响应见[第 7.9.1 节](#cancel-interface-details)，消息格式见[第 10.1.1 节](#ipc-message-format)，集合通信故障分工见[第 10.4 节](#ipc-collectives)。
 
 <a id="fig-stop-coordination"></a>
 
@@ -1399,7 +1416,7 @@ flowchart TD
 | [现有进程后端的五处等待](#batching-waits) | 五处处理方案均已确认 | A 生成期间[同一会话可提交 B](#session-concurrency)。调度器按[已有状态和预算准入](#multi-request-admission)。通信线程[独占 Worker 连接](#worker-connection-ownership)，[按就绪顺序接收应答](#worker-replies)。正常收尾时[逐卡确认该请求的资源归还](#request-kv-cleanup) |
 | [调度与 GPU 计算的重叠](#scheduling-overlap) | 已确认可提前提交一轮 | GPU 为 A 解码时，CPU 可核算 A 续算和 B 首块的预算，复核后[提前提交计划](#fig-scheduling-overlap)。Worker 在执行 A 的下一步前确认真实 Token 和其他依赖已就绪 |
 
-[请求拒绝后的错误反馈](#kv-rejection-next)随接口细节集中确认。[启动时如何确定资源上限](#startup-memory-plan)仍单独讨论。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
+确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。[启动时如何确定资源上限](#startup-memory-plan)仍单独讨论。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
 **迁移对照。** 当前普通 TP 的 HTTP 服务仍在 Python 中[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:364](../../tools/weaveinfer/qwen3_process_server.py#L364)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。
 
@@ -2607,9 +2624,29 @@ flowchart TD
 
 <a id="kv-rejection-next"></a>
 
-#### 8.7.4 请求拒绝后的错误反馈（待讨论）
+#### 8.7.4 请求拒绝后的错误反馈
 
-按[接口细节集中确认](#decision-history)的方式整理，见 [TP-04L25](../../project/TODO.md#tp-04l25)。建议复用现有错误通道，说明超限原因、请求需求与容量上限，并提示如何调整输入。具体反馈内容尚未确认。暂时缺页仍按[缺页策略](#kv-page-shortage)处理。
+**只有确认某个必需页池的最低驻留需求超过该池上限时，才返回 HTTP 400 和统一错误码 `kv_cache_capacity_exceeded`。** [首次入队前检查和排队期间复查](#fig-kv-rejection-timing)使用同一错误格式。C++ 公共请求调度器提供拒绝原因、实际输入长度和本次检查的容量数据，Python 服务通过现有错误通道返回 JSON。见 [TP-04L25](../../project/TODO.md#tp-04l25)。
+
+以[图 49](#fig-kv-minimum-pages)的完整历史常驻场景为例。每页容纳 128 个 Token，实际输入 8192 个 Token，完成 Prefill 至少需要同时驻留 64 页。若限制该请求的页池最多可供单个请求使用 48 页，其他限制均更宽松，则输入上限为 48 × 128 = 6144 个 Token。
+
+```json
+{
+  "error": {
+    "code": "kv_cache_capacity_exceeded",
+    "message": "输入长度超过当前推理副本的 KV Cache 容量上限，请将输入缩短至 6144 个 Token 以内。",
+    "input_tokens": 8192,
+    "required_pages": 64,
+    "max_available_pages": 48,
+    "max_supported_input_tokens": 6144,
+    "retryable": false
+  }
+}
+```
+
+- `input_tokens` 取套用模板并分词后的实际输入长度。`required_pages` 和 `max_available_pages` 分别取同一限制页池的[最低驻留需求](#kv-minimum-pages)和[单请求容量上限](#kv-maximum-pages)。各卡、各池的页数不能相加，当前空闲页数也不能替代上限。
+- `max_supported_input_tokens` 按当前执行路径及各必需页池的限制确定。模型上下文长度仍单独校验。`retryable` 为 `false` 表示输入和部署配置不变时无需自动重试，客户端可缩短输入后重新提交。
+- 最低需求等于上限时通过容量检查。若同一请求需要 64 页，页池上限为 100 页，即使当前仅空闲 20 页，也应按[缺页策略](#kv-page-shortage)分块执行或等待。暂时缺页、容量尚未确认或 Worker 故障均不得误报为此错误。
 
 模型特有资源预算、多卡准入和分配失败后的额度恢复遵循[已确认的资源准入原则](#admission-proposal)。
 
@@ -3452,7 +3489,7 @@ flowchart TD
 4. **大规模数据优先传引用。** 可通过共享内存、数据引用或[位置映射](#fig-decode-mapping)访问已有数据时，避免逐轮重复序列化。例如，下一轮 Decode 可引用 GPU 已持有的采样结果。见 [TP-04Q15](../../project/TODO.md#tp-04q15)。
 5. **保留第一条链路改用二进制编码的能力。** 后续可根据性能测试评估是否替换 JSON，保持请求和结果的业务语义不变。
 
-现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，取消接口兼容细节见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
+现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
 
 <a id="fig-ipc-encoding"></a>
 
@@ -6296,6 +6333,8 @@ flowchart TD
 | 2026-12-27 | 确认[公共显存管理器](#unified-gpu-memory-manager)按卡独立实例化，保留专用池和直接分配路径。[混合注意力统一缓存池](#hybrid-cache-pool)单独评估 |
 | 2026-12-27 | 确认[抢占后默认重算](#preemption-resume)，优先复用有效前缀，保持输出连续。重新入队时[保留首次入队序号](#preemption-requeue)。整请求 Swap 留作后续扩展 |
 | 2026-12-27 | 确认[请求优先级字段、授权与 HTTP 响应](#priority-validation)。Python 服务校验权限及参数，C++ 调度器使用校验通过的优先级 |
+| 2026-12-27 | 确认[KV 容量超限的错误反馈](#kv-rejection-next)。返回 HTTP 400、最低需求、容量上限及缩短输入的建议 |
+| 2026-12-27 | 确认[取消接口的兼容与反馈](#cancel-interface-details)。保留 DELETE 入口，唯一定位后异步受理，重复取消按同一提交幂等处理 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>
@@ -6349,6 +6388,8 @@ flowchart TD
 - 抢占后的恢复策略　[7.5.1](#preemption-resume) · [重算示例](#fig-preemption-recompute) · [Swap 扩展范围](#preemption-swap)
 - 抢占后的排队顺序　[8.2.2](#preemption-requeue) · [按原序号重新入队示例](#fig-preemption-requeue)
 - 请求优先级　[8.2.3 字段、授权与 HTTP 响应](#priority-validation) · [准入顺序示例](#fig-request-priority)
+- KV 容量超限　[8.7.4 请求拒绝后的错误反馈](#kv-rejection-next) · [检查时机](#fig-kv-rejection-timing)
+- 主动取消　[7.9.1 旧客户端兼容与 HTTP 响应](#cancel-interface-details) · [外部 ID 复用示例](#fig-cancel-target)
 
 </details>
 
@@ -6367,7 +6408,7 @@ flowchart TD
 | 范围 | 已确定的行为 | 仍需细化或验证 |
 | --- | --- | --- |
 | [入口与排队](#python-service) | [校验优先级与权限](#priority-validation)，抢占后[保留首次入队序号](#preemption-requeue) | 限流衔接、[空闲唤醒方式](#kv-reschedule) |
-| [错误与取消](#cancel-interface-details) | 取消定位到单次请求，且入队前检查副本上限 | 取消接口兼容与返回、[容量超限的错误反馈](#kv-rejection-next) |
+| [错误与取消](#cancel-interface-details) | 按单次提交异步取消，兼容旧入口，重复取消幂等处理。[确认 KV 容量超限时返回 HTTP 400](#kv-rejection-next) | 唯一标识的字段与交付方式，验证[外部 ID 复用后的取消响应](#fig-cancel-target) |
 | [分块与抢占](#dynamic-prefill) | 允许动态缩小分块，保留未抢占请求的执行阶段，正式抢占后[默认重算缺失部分](#preemption-resume) | 最小合法分块、尾块处理、[整请求 Swap 的适用条件与开销](#preemption-swap) |
 | [启动显存规划](#startup-memory-plan) | 并发名额、计算预算和资源容量共同限制准入 | 自动计算算法、候选值与预热验证 |
 | [公共显存管理](#unified-gpu-memory-manager) | 每卡独立管理，保留各专用池和直接分配路径 | 单独评估[混合注意力统一缓存池](#hybrid-cache-pool) |

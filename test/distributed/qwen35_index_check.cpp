@@ -444,11 +444,67 @@ void PreemptProtocol(const std::string &name) {
 }
 
 /**
+ * 对照旧资源帧检查显存统计的查询范围、消息完整性和容量边界。
+ * @param name 主机用例名，不加载模型或启动设备进程。
+ */
+void MemoryProtocol(const std::string &name) {
+    using namespace weaveinfer::distributed::protocol;
+    ExecutorCommand plain{ExecutorOp::QueryState};
+    auto cmd = plain;
+    cmd.memoryStats = true;
+    const auto query = DecodeCommand(EncodeCommand(cmd));
+    Check(query.memoryStats && query.key == RequestKey{}, "missing memory query");
+    ExecutorReply reply;
+    reply.vocab = 4096;
+    const auto legacy = EncodeReply(plain, reply);
+    reply.memory = WorkerMemoryStats{8192, 1024, 4, 8000, {2048, 512, 4096}};
+    auto frame = EncodeReply(query, reply);
+    if (name == "memory_roundtrip") {
+        auto result = DecodeReply(cmd, frame);
+        Check(result.memory && result.memory->deviceTotal == 8192 && result.memory->deviceFree == 1024 &&
+              result.memory->managed == 4 && result.memory->remaining == 8000 &&
+              result.memory->storage.kvPool == 2048 && result.memory->storage.convolution == 512 &&
+              result.memory->storage.recurrent == 4096, "memory layout changed");
+    } else if (name == "memory_legacy") {
+        Check(EncodeCommand(plain).size() == 28 && !DecodeCommand(EncodeCommand(plain)).memoryStats &&
+              !DecodeReply(plain, legacy).memory, "unexpected legacy query extension");
+    } else if (name == "memory_request") {
+        cmd.key = {{1}, 1};
+        Reject([&] { EncodeCommand(cmd); });
+    } else if (name == "memory_marker") {
+        auto bytes = EncodeCommand(cmd);
+        bytes.back() ^= 1;
+        Reject([&] { DecodeCommand(bytes); });
+    } else if (name == "memory_batch") {
+        auto item = Item({{1}, 1}, Phase::Prefill, 0, 1, 1);
+        item.memoryStats = true;
+        Reject([&] { EncodePlans({item}); });
+    } else if (name == "memory_truncated") {
+        frame.pop_back();
+        Reject([&] { DecodeReply(cmd, frame); });
+    } else if (name == "memory_missing") {
+        Reject([&] { DecodeReply(cmd, legacy); });
+    } else if (name == "memory_extra") {
+        Reject([&] { DecodeReply(plain, frame); });
+    } else if (name == "memory_overflow") {
+        std::fill(frame.end() - 8, frame.end(), 0xff);
+        Reject([&] { DecodeReply(cmd, frame); });
+    } else if (name == "memory_budget") {
+        reply.memory->remaining = 8189;
+        Reject([&] { EncodeReply(cmd, reply); });
+    } else if (name == "memory_free") {
+        reply.memory->deviceFree = 8193;
+        Reject([&] { EncodeReply(cmd, reply); });
+    } else throw std::invalid_argument("unknown memory protocol case");
+}
+
+/**
  * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
  * @param group 已加载双槽模型的正式进程组。
  * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
+ * @param memory 仅显存验收时写入各边界的独立快照。
  */
-void ExerciseReentry(ProcessGroup &group, std::ofstream &out) {
+void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory = nullptr) {
     RequestLifecycle a({1}, 1, 129), b({2}, 1, 130);
     auto open = [&](RequestLifecycle &request, const std::vector<uint32_t> &history) {
         request.Admit();
@@ -478,15 +534,25 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out) {
         return reply.token;
     };
     auto usage = [&](uint64_t slots, uint64_t pages) {
-        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
+        ExecutorCommand query{ExecutorOp::QueryState};
+        query.memoryStats = memory != nullptr;
+        const auto state = group.ExecuteModel(query);
         Check(state.usage.slots == slots && state.usage.pages == pages, "unexpected TP1 resource usage");
+        if (memory) {
+            const auto &m = state.memory.value();
+            *memory << slots << ' ' << pages << ' ' << m.deviceTotal << ' ' << m.deviceFree << ' '
+                    << m.managed << ' ' << m.remaining << ' ' << m.storage.kvPool << ' '
+                    << m.storage.convolution << ' ' << m.storage.recurrent << std::endl;
+        }
     };
 
     a.Enqueue();
     b.Enqueue();
     open(a, {});
     open(b, {});
+    if (memory) usage(2, 0);
     const auto first = step(a, 129);
+    if (memory) usage(2, 2);
     step(b, 130);
     usage(2, 4);
     a.Preempt(a.Key());
@@ -539,8 +605,14 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
-    if (exitMode == "preempt") {
-        ExerciseReentry(group, out);
+    if (exitMode == "preempt" || exitMode == "memory") {
+        std::ofstream memory;
+        if (exitMode == "memory") {
+            memory.exceptions(std::ios::badbit | std::ios::failbit);
+            memory.open(std::string(path) + ".memory");
+        }
+        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr);
+        if (memory.is_open()) memory.close();
         group.ExecuteModel({ExecutorOp::UnloadModel});
         group.Stop();
         out.close();
@@ -716,6 +788,16 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
+            MemoryProtocol(argv[2]);
+            std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--memory-stats") {
+            Exercise(argv[2], argv[3], argv[4], false, "memory");
+            std::cout << "QWEN35_MEMORY_PASS tp1_memory\n";
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--preempt") {

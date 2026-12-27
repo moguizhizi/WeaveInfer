@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -93,6 +94,13 @@ namespace weaveinfer {
          */
         bool IsLinearAttentionLayer(int layer) const;
 
+        /** 本卡执行器为单次前向提供的可选诊断，模型不持有回调或跨轮保存张量。 */
+        struct ProcessTrace {
+            std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
+            // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
+            std::function<void(int, const Data &, const Data &)> beforeAppend;
+        };
+
         /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
          * @param tokens 连续输入 ID，位置由 start 和长度确定。
@@ -100,11 +108,11 @@ namespace weaveinfer {
          * @param context 本请求独占的逐层 KV 或卷积与递归状态。
          * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
-         * @param visited 可选的本轮层序诊断输出，记录实际分派的层号及类型。失败时不得使用。
+         * @param trace 可选的本轮层序与写页诊断，失败时不得使用其结果。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   ResponseContext &context, Data &logits, bool intermediate,
-                                  std::string *visited = nullptr);
+                                  ProcessTrace *trace = nullptr);
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -194,7 +202,7 @@ namespace weaveinfer {
                 const LastTokensManager &lastTokens,
                 std::vector <std::vector <float>*> *logits,
                 Data *precomputedHiddenStates, Data *processLogits = nullptr,
-                std::string *visited = nullptr);
+                ProcessTrace *trace = nullptr);
 
         std::vector <int> ForwardV2ThreadTensorParallel(
                 int batch,
@@ -221,7 +229,7 @@ namespace weaveinfer {
                 bool firstTensorParallelRank,
                 int pagedCacheLayerOffset,
                 Data &logits,
-                Data *precomputedHiddenStates = nullptr, std::string *visited = nullptr);
+                Data *precomputedHiddenStates = nullptr, ProcessTrace *trace = nullptr);
 
         bool ForwardSingleGPUDecodeGraph(
                 int gpuId,

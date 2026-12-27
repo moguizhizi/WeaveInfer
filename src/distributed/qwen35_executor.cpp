@@ -1,6 +1,7 @@
 #include "qwen35_executor.h"
 #include "model.h"
 #include "qwen3_5.h"
+#include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
 
 #include <algorithm>
@@ -65,6 +66,8 @@ class DenseExecutor final : public IModelExecutor {
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     Qwen3_5Model *model = nullptr;        ///< 借用 owner，卸载时清空。
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
+    qwen35::KVLayout kvLayout;            ///< 来自本次加载配置的 TP1 全注意力页布局。
+    std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::unique_ptr<Request> current;     ///< 独占当前代次的缓存。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
@@ -80,23 +83,27 @@ class DenseExecutor final : public IModelExecutor {
         return usage;
     }
 
-    /** 确认每个全注意力层的 K、V 位置相等，线性层已产生本次请求的两份设备状态。 */
+    /** 确认全注意力缓存能共用本轮 Decode 索引，线性层已产生两份设备状态。 */
     bool CacheReady(uint32_t end) const {
         const auto &layers = current->cache.pastKeyValues;
         if (!end || layers.size() != plan.layerPlanId.size()) return false;
+        const std::vector<int> *decodePages = nullptr;
         for (size_t i = 0; i < layers.size(); ++i) {
-            const bool linear = model->IsLinearAttentionLayer(int(i));
-            for (const auto *state : {&layers[i].first, &layers[i].second}) {
-                if (!linear) {
-                    if (!state->isPagedKVCache || !state->pagedKVCacheData || state->pageLen != 128 ||
-                        state->pageIndex.size() != (end + 127) / 128 ||
-                        state->lastPageLen != int((end - 1) % 128 + 1)) return false;
-                } else if (state->dims.empty() || state->dataDevice != DataDevice::CUDA || !state->cudaData) {
-                    return false;
-                }
+            const auto &[key, value] = layers[i];
+            if (model->IsLinearAttentionLayer(int(i))) {
+                for (const auto *state : {&key, &value})
+                    if (state->dims.empty() || state->dataDevice != DataDevice::CUDA || !state->cudaData)
+                        return false;
+                continue;
             }
+
+            // 当前单卡前向中，所有全注意力层的融合 Decode 复用首层生成的插入页号和页表。
+            if (!kvLayout.Valid(key, int(end)) || !kvLayout.Valid(value, int(end)) ||
+                key.pagedKVCacheData == value.pagedKVCacheData || key.pageIndex != value.pageIndex ||
+                (decodePages && key.pageIndex != *decodePages)) return false;
+            decodePages = &key.pageIndex;
         }
-        return true;
+        return decodePages != nullptr;
     }
 
     /** 首版独占本卡页池，结束回执必须有每层 K、V 两个池的实际归还证据。 */
@@ -173,6 +180,8 @@ public:
             q->AutoWarmup();
             if (cudaDeviceSynchronize() != cudaSuccess || GetPageLen() != 128 || GetMaxTokens() < 2048)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
+            kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};
+            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
             plan = info;
             owner = std::move(loaded);
             model = q;
@@ -244,13 +253,41 @@ public:
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
         else ids = *input.localTokens;
         auto logits = std::make_shared<Data>();
-        std::string visited;
+        std::unique_ptr<qwen35::KVProbe> probe;
+        Qwen3_5Model::ProcessTrace trace;
         try {
-            model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample, traceLayers ? &visited : nullptr);
+            if (!kvTraceDir.empty() && int(end) > kvLayout.pageLen - 2 && int(item.start) <= kvLayout.pageLen) {
+                const auto file = kvTraceDir + "/kv_" + std::to_string(req.handle) + "_" +
+                                  std::to_string(item.key.generation) + "_" + std::to_string(item.start) + "_" +
+                                  std::to_string(item.count) + (prefill ? "_prefill.bin" : "_decode.bin");
+                probe = std::make_unique<qwen35::KVProbe>(file, kvLayout, int(item.start), int(end));
+                trace.beforeAppend = [&probe](int layer, const Data &key, const Data &value) {
+                    probe->BeforeAppend(layer, false, key);
+                    probe->BeforeAppend(layer, true, value);
+                };
+            }
+
+            model->ForwardProcessTokens(ids, item.start, req.cache, *logits, !sample,
+                                        (traceLayers || probe) ? &trace : nullptr);
             if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess ||
                 (sample && (logits->dataDevice != DataDevice::CUDA || !logits->cudaData ||
                  logits->dataType != DataType::FLOAT32 || logits->Count(0) != plan.vocabSize)))
                 throw std::runtime_error("invalid CUDA logits or forward failure");
+
+            if (!CacheReady(uint32_t(end))) {
+                isolated = true;
+                return BatchSubmission{std::nullopt, Completion<BatchReport>(ExecutorError{
+                    Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent hybrid cache layout or progress", item.key})};
+            }
+            if (probe) {
+                for (int i = 0; i < model->block_cnt; ++i) {
+                    if (model->IsLinearAttentionLayer(i)) continue;
+                    const auto &[key, value] = req.cache.pastKeyValues[i];
+                    probe->AfterAppend(i, false, key);
+                    probe->AfterAppend(i, true, value);
+                }
+                probe->Finish();
+            }
         } catch (const std::exception &e) {
             isolated = true;
             auto status = cudaDeviceSynchronize();
@@ -260,7 +297,7 @@ public:
         }
 
         const auto after = Usage();
-        if (after.pages < before.pages || !CacheReady(uint32_t(end))) {
+        if (after.pages < before.pages) {
             isolated = true;
             return BatchSubmission{std::nullopt, Completion<BatchReport>(ExecutorError{
                 Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent hybrid cache progress", item.key})};
@@ -268,7 +305,7 @@ public:
         if (traceLayers) {
             std::fprintf(stderr, "QWEN35_LAYERS context=%llu generation=%llu phase=%s start=%u count=%u layers=%s\n",
                          static_cast<unsigned long long>(req.handle), static_cast<unsigned long long>(item.key.generation),
-                         prefill ? "prefill" : "decode", item.start, item.count, visited.c_str());
+                         prefill ? "prefill" : "decode", item.start, item.count, trace.visited.c_str());
         }
         req.computed = uint32_t(end);
         ItemProgress progress{item.start, item.count, {after.pages - before.pages, 0, 0}, {}, std::nullopt};
@@ -341,6 +378,8 @@ public:
         model = nullptr;
         owner.reset();
         plan = {};
+        kvLayout = {};
+        kvTraceDir.clear();
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.reset();

@@ -4904,7 +4904,8 @@ namespace weaveinfer {
                 bool externalDecodeMeta,
                 bool enableFlashInferCudaGraph = false,
                 int flashInferCudaGraph = -1,
-                Data *inputRmsWeight = nullptr) {
+                Data *inputRmsWeight = nullptr,
+                const Qwen3_5Model::ProcessTrace *trace = nullptr) {
             using namespace qwen3cuda;
             AssertInFastLLM(attenInput != nullptr && mergeQkvWeight != nullptr &&
                             mergeQkvBias != nullptr && qNormWeight != nullptr &&
@@ -5036,6 +5037,7 @@ namespace weaveinfer {
                         cacheLayerIdx * 2, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, kCacheDesc);
                     PagedCacheManager *pagedCacheVManager = AllocatePagedCacheManager(
                         cacheLayerIdx * 2 + 1, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, vCacheDesc);
+                    if (trace && trace->beforeAppend) trace->beforeAppend(layerIdx, *k, *v);
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheKManager, pastKey, *k);
                     Qwen3CudaAppendPagedCache(runner, *pagedCacheVManager, pastValue, *v);
                 } else {
@@ -9449,7 +9451,7 @@ namespace weaveinfer {
             bool firstTensorParallelRank,
             int pagedCacheLayerOffset,
             Data &logits,
-            Data *precomputedHiddenStates, std::string *visited) {
+            Data *precomputedHiddenStates, ProcessTrace *trace) {
 #ifndef USE_CUDA
         ErrorInFastLLM("Qwen3.5 ForwardSingleGPU requires CUDA.\n");
 #else
@@ -9641,9 +9643,9 @@ namespace weaveinfer {
             int bsz = hiddenStates.dims[0];
             int seqlen = hiddenStates.dims[1];
 
-            if (visited) {
-                if (!visited->empty()) *visited += ',';
-                *visited += std::to_string(i) + (isAttentionLayer ? "F" : "L");
+            if (trace) {
+                if (!trace->visited.empty()) trace->visited += ',';
+                trace->visited += std::to_string(i) + (isAttentionLayer ? "F" : "L");
             }
             if (isAttentionLayer) {
                 std::string mergeQkvWeightName = prefix + "self_attn.mergeqkv.weight";
@@ -9690,7 +9692,7 @@ namespace weaveinfer {
                         &hiddenStates,
                         pagedCacheLayerOffset,
                         true, false, false, -1,
-                        &inputRmsWeight);
+                        &inputRmsWeight, trace);
                     Qwen3CudaLinearResidualReduce(
                         cudaRunner, attenOutput,
                         *requireLocal(bound ? *bound->output : weight[oWeightName], oWeightName),
@@ -11660,10 +11662,10 @@ namespace weaveinfer {
 
     void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                             ResponseContext &context, Data &logits, bool intermediate,
-                                            std::string *visited) {
+                                            ProcessTrace *trace) {
         if (processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
-        if (visited) visited->clear();
+        if (trace) trace->visited.clear();
         if (!CanUseGPUForward() || tokens.empty() || tokens.size() > 2048 ||
             start > 2048 - tokens.size() || context.pastKeyValues.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
@@ -11683,7 +11685,7 @@ namespace weaveinfer {
         isIntermediateChunkedPrefill = intermediate;
         try {
             ForwardGPUWithHiddenStates(1, ids, {nullptr}, {&positionIds}, {count}, caches,
-                                       {GenerationConfig()}, LastTokensManager(1, 64), nullptr, nullptr, &logits, visited);
+                                       {GenerationConfig()}, LastTokensManager(1, 64), nullptr, nullptr, &logits, trace);
         } catch (...) {
             isIntermediateChunkedPrefill = previous;
             throw;
@@ -11701,7 +11703,7 @@ namespace weaveinfer {
         const std::vector <GenerationConfig> &generationConfigs,
         const LastTokensManager &lastTokens,
         std::vector <std::vector <float>*> *retLogits,
-        Data *precomputedHiddenStates, Data *processLogits, std::string *visited) {
+        Data *precomputedHiddenStates, Data *processLogits, ProcessTrace *trace) {
 #ifndef USE_CUDA
         (void)precomputedHiddenStates;
         return ForwardV2(batch, inputIds, attentionMask, positionIds, seqLens,
@@ -12582,7 +12584,7 @@ namespace weaveinfer {
             ForwardSingleGPU(devices[0], ratios, batch, gpuInputIds, allPositionIds,
                              seqLens, pastKeyValues, all1, isPrefill,
                              false, true, threadTpPagedCacheBase,
-                             processLogits ? *processLogits : localLogits[0], precomputedHiddenStates, visited);
+                             processLogits ? *processLogits : localLogits[0], precomputedHiddenStates, trace);
             // Worker 负责采样，避免再进入模型自带的采样和 Token 交接逻辑。
             if (processLogits) return {};
             if (pipelineGpuTokenHandoff) {

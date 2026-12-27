@@ -1214,3 +1214,18 @@ A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第�
 | [原生检查器](../../tools/src/tp_sampling_check.cpp)，C++ 和[逐项核对](../../test/distributed/run_process_sampling.py)，Python | 原无参数入口保留 24 个采样用例。按项运行时另有 10 个随机流用例，记录 53 位整数及步号。对照原 MT19937-64 顺序，覆盖种子边界、交错调用、分开取数、恢复及拒绝后继续取数 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-only`。合成检查仅核对样本报告，见 [TP-04Ob2a](../../project/TODO.md#tp-04ob2a)。主机模式直接使用已有产物，不加载模型，分别见 [TP-04Oa2](../../project/TODO.md#tp-04oa2) 和 [TP-04Ob2b](../../project/TODO.md#tp-04ob2b)。请求重入的随机流重建目前仅有主机用例，真实 GPU 随机采样、多卡及 MTP 尚待接入。
+
+<a id="sampling-begin-frame"></a>
+
+### 6.21 单卡请求初始化时传递固定采样参数
+
+按[公共指令消息体](QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles)，每次建立请求上下文时传入固定采样参数。本代其他计算只引用请求键。重新分配时再次下发相同参数，已接受步数独立传递。
+
+| 模块与实现语言 | 已接入的行为 |
+| --- | --- |
+| [公共参数](../../include/distributed/sampling_parameters.h)、[生成计划](../../src/distributed/process_generation.cpp)和[逐轮准入](../../src/distributed/generation_round.cpp)，C++ | 单次请求和常驻批次使用相同的初始化计划。温度、Top-K、Top-P 和种子按值复制，停止条件和已接受进度继续由原字段表达 |
+| [内部协议](../../src/distributed/executor_protocol.h)，C++ | 默认值为温度零、Top-K 零、Top-P 一、种子零，沿用原帧。非默认配置在输入之后携带已接受步数、可选停止条件和固定采样段。遇到未识别或重复的段、截断、非法参数、非法顺序或尾部数据时拒绝消息。单项和批量计算指令都不允许重发采样参数 |
+| [本卡请求表](../../src/distributed/executor_batch.h)和 [Worker](../../src/distributed/executor_worker.cpp)，C++ | 绑定当前资源代次，归还后销毁。按本批请求查找各自的参数，用于[同输入诊断](#sampling-cpu-reference)。协议可表达正温度，当前单卡协调器和 Worker 仍明确拒绝正温度生成。模型专有代码无需解析此段 |
+| [主机检查器](../../test/distributed/sampling_protocol.cpp)，C++ 和 [Python 对照](../../test/distributed/run_sampling_protocol.py) | C++ 调用正式初始化计划和编解码接口。Python 独立构造期望字节，逐项验证正常帧或拒绝原因。Bash 后台入口使用 `--sampling-protocol-only`，主机模式依赖已有的 `weaveinfer_sampling_protocol_check` 产物 |
+
+固定采样段以四字节 `SMP1` 开头，依次为 FP64 温度、uint32 Top-K、FP64 Top-P 和 uint32 种子，均为小端，共 28 字节。计算停止 ID 列表的可用长度时计入该段。新 Worker 支持旧初始化消息，使用扩展时须配套更新 Worker。没有更改兼容模型的专有消息、GPU 算子或默认入口。合成报告、主机协议和设备参数归属分别验收，见 [TP-04Q6a](../../project/TODO.md#tp-04q6a)、[TP-04Q6b](../../project/TODO.md#tp-04q6b) 和 [TP-04Q6c](../../project/TODO.md#tp-04q6c)。

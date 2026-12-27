@@ -366,7 +366,7 @@ flowchart TD
 | 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1556](../../src/distributed/process_group.cpp#L1556)。工作进程[清理资源、应答并退出 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955) |
 | 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:507](../../src/distributed/process_group.cpp#L507)，[尝试终止并限时回收整组工作进程 process_group.cpp:457](../../src/distributed/process_group.cpp#L457) |
 
-Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:171](../../tools/src/tp_generate.cpp#L171) 进入公共协调流程。C++ 协调器在 [process_generation.cpp:209](../../src/distributed/process_generation.cpp#L209) 根据确认进度构造执行计划，在 [process_generation.cpp:468](../../src/distributed/process_generation.cpp#L468) 处理采样、回调、取消和收尾。Qwen3 的[兼容适配层 qwen3_generation.cpp:14](../../src/distributed/qwen3_generation.cpp#L14)将首轮计划映射到原有启动帧。Worker 在[分片识别后选择执行器 tp_worker.cpp:226](../../tools/src/tp_worker.cpp#L226)，通过[统一模型执行接口](#model-executor)完成请求初始化和未命中后缀的计算。Qwen3.5 稠密 TP1 保留独立初始化和分块执行。Qwen3 兼容路径仅支持单个活动请求，Qwen3.5 稠密 TP1 的[多请求调度](IMPLEMENTATION_PLAN.md#device-decode-token)另行验收。兼容路径验收见 [TP-04B18](../../project/TODO.md#tp-04b18)。
+Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:171](../../tools/src/tp_generate.cpp#L171) 进入公共协调流程。C++ 协调器在 [process_generation.cpp:212](../../src/distributed/process_generation.cpp#L212) 根据确认进度构造执行计划，在 [process_generation.cpp:471](../../src/distributed/process_generation.cpp#L471) 处理采样、回调、取消和收尾。Qwen3 的[兼容适配层 qwen3_generation.cpp:14](../../src/distributed/qwen3_generation.cpp#L14)将首轮计划映射到原有启动帧。Worker 在[分片识别后选择执行器 tp_worker.cpp:226](../../tools/src/tp_worker.cpp#L226)，通过[统一模型执行接口](#model-executor)完成请求初始化和未命中后缀的计算。Qwen3.5 稠密 TP1 保留独立初始化和分块执行。Qwen3 兼容路径仅支持单个活动请求，Qwen3.5 稠密 TP1 的[多请求调度](IMPLEMENTATION_PLAN.md#device-decode-token)另行验收。兼容路径验收见 [TP-04B18](../../project/TODO.md#tp-04b18)。
 
 </details>
 
@@ -2857,7 +2857,7 @@ max_batched_tokens >= max_batch - 1 + L
 
 **运行时不固定预留 Token。** 继续按[Decode 优先和动态分块](#mixed-batch-budget)分配，多个续算请求按[轮转规则](#fig-prefill-rotation)使用余量，暂不增加额外的公平调度机制。该下限只保证 Token 预算，实际执行仍须满足[其他资源约束](#round-token-constraints)。[启用 MTP 时沿用同一下限](#mtp-startup-budget)，额外候选只使用保障基本解码和运行中 Prefill 续算后的余量。验证范围见 [TP-04L26c](../../project/TODO.md#tp-04l26c) 和 [TP-04L26f](../../project/TODO.md#tp-04l26f)。
 
-**现有实现边界。** 普通 TP 已共用[生成计划 process_generation.cpp:209](../../src/distributed/process_generation.cpp#L209)。Qwen3 通过 [qwen3_generation.cpp:67](../../src/distributed/qwen3_generation.cpp#L67) 合并初始化与首次 Prefill，通过 [qwen3_generation.cpp:73](../../src/distributed/qwen3_generation.cpp#L73) 提交上一步选中的 Token。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
+**现有实现边界。** 普通 TP 已共用[生成计划 process_generation.cpp:212](../../src/distributed/process_generation.cpp#L212)。Qwen3 通过 [qwen3_generation.cpp:67](../../src/distributed/qwen3_generation.cpp#L67) 合并初始化与首次 Prefill，通过 [qwen3_generation.cpp:73](../../src/distributed/qwen3_generation.cpp#L73) 提交上一步选中的 Token。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
 
 <a id="fig-prefill-rotation"></a>
 
@@ -3428,7 +3428,7 @@ flowchart TD
 | 公共指令 | C++ 推理协调器下发 | GPU Worker 反馈 |
 | --- | --- | --- |
 | `LoadModel` | 模型路径、模型类型、并行配置、资源限制和运行参数 | 加载结果、本卡资源容量和[当前支持的模型能力](#ipc-extensions) |
-| `BeginRequest` | 内部请求 UUID、资源代次、输入 Token 或其引用、固定采样参数及[缓存恢复信息](#model-cache-restore) | 请求上下文创建结果、实际恢复进度和资源使用情况 |
+| `BeginRequest` | 内部请求 UUID、资源代次、输入 Token 或其引用、[固定采样参数](IMPLEMENTATION_PLAN.md#sampling-begin-frame)及[缓存恢复信息](#model-cache-restore) | 请求上下文创建结果、实际恢复进度和资源使用情况 |
 | [`ExecuteBatch`](#ipc-execute-batch) | 本轮请求列表，以及各请求的执行阶段、计算范围、输入来源、生成步和资源代次 | [逐请求执行进度、采样结果、必要的资源变化和异常](#ipc-batch-reply) |
 | `EndRequest` | 内部请求 UUID、资源代次和已确定的结束原因 | 本卡[回收完成、进行中或失败](#model-release-feedback)。未完成时异步反馈后续进度，失败时说明原因 |
 | [`QueryState`](#ipc-query-state) | 选定 Worker 后指定查询对象和范围 | 按范围只读报告本卡运行情况、请求进度和资源占用 |

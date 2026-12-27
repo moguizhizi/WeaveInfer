@@ -79,8 +79,41 @@ def schedule_arguments(backend, max_batch, max_batched_tokens):
     return flags
 
 
+def check_startup_attempts(report, chunk, tokens):
+    """/**
+     * 校验单槽进程入口的预热记录，无权替协调器选择预算或重试。
+     * @param report 协调器的完整加载应答，含已校验的初值和最终 Worker 身份。
+     * @param chunk 用户设置的分块上限，-1 使用部署长度。
+     * @param tokens 显式每轮上限，-1 允许因容量不足缩小实际预热块。
+     */"""
+    attempts = report["startup_attempts"]
+    limit = 2048 if chunk == -1 else chunk
+    if (not isinstance(attempts, list) or not attempts or type(report.get("chunked_prefill_size")) is not int
+            or report["chunked_prefill_size"] != limit):
+        raise RuntimeError("invalid Qwen3.5 startup attempts or Prefill setting")
+    initial = report["startup_candidate"]["max_batched_tokens"]
+    previous = None
+    for i, attempt in enumerate(attempts):
+        if (not isinstance(attempt, dict) or any(type(attempt.get(field)) is not int or
+                not 0 < attempt[field] <= 2147483647
+                for field in ("max_batch", "max_batched_tokens", "prefill_limit", "worker_pid"))):
+            raise RuntimeError("invalid Qwen3.5 startup attempt fields")
+        budget, size = attempt["max_batched_tokens"], attempt["prefill_limit"]
+        if (attempt["max_batch"] != 1 or size != min(limit, 2048, budget) or
+                (previous is None and budget != initial) or
+                (previous is not None and (tokens != -1 or budget >= previous))):
+            raise RuntimeError("invalid Qwen3.5 startup adjustment")
+        previous = size
+        if i == len(attempts) - 1:
+            if attempt.get("status") != "ready" or attempt["worker_pid"] != report["workers"][0]["pid"]:
+                raise RuntimeError("invalid Qwen3.5 startup worker or final result")
+        elif (attempt.get("status") != "capacity" or not isinstance(attempt.get("reason"), str)
+              or not attempt["reason"]):
+            raise RuntimeError("invalid Qwen3.5 startup retry reason")
+
+
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
-                         online=False, max_batch=-1, max_batched_tokens=-1):
+                         online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1):
     """/**
      * 核对稠密 TP1 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
@@ -91,6 +124,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param online 服务入口显式下发在线场景，离线调用兼容没有初始档位的旧应答。
      * @param max_batch 本次指定的并发上限，-1 为自动。
      * @param max_batched_tokens 本次指定的每轮计算上限，-1 为自动。
+     * @param chunked_prefill_size 单请求分块上限，-1 为默认值。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     if (report.get("backend") != QWEN35_BACKEND or report.get("model_type") != "qwen3_5"
@@ -122,7 +156,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         matches = False
     if not matches:
         raise RuntimeError("Qwen3.5 GPU memory utilization mismatch")
-    if online or max_batch != -1 or max_batched_tokens != -1 or "startup_candidate" in report:
+    if online or max_batch != -1 or max_batched_tokens != -1 or "startup_candidate" in report or "startup_attempts" in report:
         candidate = report.get("startup_candidate")
         if not isinstance(candidate, dict) or candidate.get("mode") != ("online" if online else "offline"):
             raise RuntimeError("Qwen3.5 startup schedule mode mismatch")
@@ -136,6 +170,8 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                 (max_batch != -1 and candidate["max_batch"] != max_batch) or
                 (max_batched_tokens != -1 and candidate["max_batched_tokens"] != max_batched_tokens)):
             raise RuntimeError("Qwen3.5 startup schedule limits mismatch")
+        if "startup_attempts" in report:
+            check_startup_attempts(report, chunked_prefill_size, max_batched_tokens)
 
 
 def validate_request(request, vocab):

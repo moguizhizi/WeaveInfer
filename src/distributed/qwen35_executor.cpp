@@ -1,5 +1,6 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/worker_memory_probe.h"
+#include "distributed/startup_schedule.h"
 #include "model.h"
 #include "qwen3_5.h"
 #include "qwen35_cache_state.h"
@@ -510,9 +511,15 @@ public:
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             if (probe) {
                 const auto measured = probe->Finish();
-                p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
-                                        minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
-                                        stateBytes});
+                try {
+                    p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
+                                            minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
+                                            stateBytes});
+                } catch (const WarmupCapacityError &failure) {
+                    // 同步已经成功。当前实例尚未发布，重试必须在新的 Worker 中执行。
+                    isolated = true;
+                    return ExecutorError{Code::WARMUP_CAPACITY, Scope::Worker, failure.what()};
+                }
             }
 
             kvLayout = {int(p.options.pageSize), int(next.config.kvHeads), int(next.config.headDim)};

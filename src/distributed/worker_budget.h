@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "distributed/startup_schedule.h"
 #include "startup_cache.h"
 #include <algorithm>
 #include <utility>
@@ -60,7 +61,7 @@ struct WorkerStartupMemory {
         const size_t extra = size_t(sample.states - sample.activeState);
         const auto room = peak < engineLimit ? std::min(engineLimit - peak, size_t(sample.minFree)) : 0;
         if (peak > engineLimit || room < pending || room - pending < extra)
-            throw std::runtime_error("insufficient worker warmup capacity: peak_bytes=" + std::to_string(peak) +
+            throw WarmupCapacityError("insufficient worker warmup capacity: peak_bytes=" + std::to_string(peak) +
                 " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
                 " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
 

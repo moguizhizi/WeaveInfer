@@ -741,26 +741,58 @@ int main(int argc, char **argv) {
             options.reportDeviceMemory = true;
         }
         group.Start(options);
-        Json::array workers;
-        const auto hardware = group.Workers();
-        for (const auto &worker : hardware) {
-            workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
-                {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
-        }
-        report["workers"] = workers;
+        auto describeWorkers = [&] {
+            auto hardware = group.Workers();
+            Json::array workers;
+            for (const auto &worker : hardware) {
+                workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
+                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
+            }
+            report["workers"] = workers;
+            return hardware;
+        };
+        auto hardware = describeWorkers();
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
             if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
-            const auto &gpu = hardware.front();
+            const auto gpu = hardware.front();
             const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
             // 当前 TP1 Eager 路径允许单 Token 的 Prefill。候选并发数不代表已开放的活动名额。
             const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
-            const auto chunkLimit = std::min(chunk ? chunk : 2048u, candidate.maxBatchedTokens);
-            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunkLimit, utilization);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
                 {"device_total_bytes", std::to_string(gpu.deviceTotal)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
+            const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
+            Json::array attempts;
+            auto load = [&](ScheduleCandidate plan, uint32_t chunkLimit) {
+                Json::object attempt{{"max_batch", int(plan.maxBatch)}, {"max_batched_tokens", int(plan.maxBatchedTokens)},
+                                     {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
+                try {
+                    resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
+                                                                   chunkLimit, utilization);
+                } catch (const WarmupCapacityError &error) {
+                    attempt["status"] = "capacity";
+                    attempt["reason"] = error.what();
+                    attempts.push_back(attempt);
+                    report["startup_attempts"] = attempts;
+                    throw;
+                }
+                attempt["status"] = "ready";
+                attempts.push_back(attempt);
+                report["startup_attempts"] = attempts;
+            };
+            auto restart = [&] {
+                group.Stop();
+                if (group.State() != ProcessGroupState::Stopped || !group.Workers().empty())
+                    throw std::runtime_error("unconfirmed warmup worker cleanup");
+                group.Start(options);
+                hardware = describeWorkers();
+                if (hardware.size() != 1 || hardware.front().device != gpu.device ||
+                    hardware.front().deviceName != gpu.deviceName || hardware.front().deviceTotal != gpu.deviceTotal)
+                    throw std::runtime_error("changed TP1 GPU during warmup retry");
+            };
+            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart);
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
             // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。

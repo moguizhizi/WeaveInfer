@@ -1133,6 +1133,7 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
         auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                                        Clock::now() + std::chrono::milliseconds(timeout));
         if (command.op == ExecutorOp::LoadModel) {
+            protocol::CheckWarmupCapacity(command, messages.at(0).payload);
             // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
             auto replies = ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
                 ExecutorCommand unload{ExecutorOp::UnloadModel};
@@ -1145,6 +1146,11 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
             return std::move(replies.front());
         }
         return protocol::DecodeReply(command, messages.at(0).payload);
+    } catch (const WarmupCapacityError &error) {
+        // 失败实例不可复用。旧进程没有确认退出时按回收故障处理，禁止重试。
+        impl->Fail(error.what());
+        if (!impl->children.empty()) throw std::runtime_error(impl->error);
+        throw;
     } catch (const std::exception &error) {
         impl->Fail(error.what());
         throw std::runtime_error(impl->error);

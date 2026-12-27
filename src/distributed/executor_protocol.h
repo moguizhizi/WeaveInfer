@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/executor_command.h"
+#include "distributed/startup_schedule.h"
 #include "process_protocol.h"
 #include <algorithm>
 #include <cmath>
@@ -265,6 +266,43 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
         throw std::runtime_error("missing executor request identity");
     in.Finish();
     return cmd;
+}
+
+// WMC1 与正常应答首字段的操作码互斥。外层仍核对本次会话和指令序号。
+inline constexpr uint32_t kWarmupCapacity = 0x31434d57;
+
+/**
+ * 编码已经同步确认的单槽预热容量不足，诊断文本仅供报告。
+ * @param cmd 同一 Worker 实际执行的加载指令。
+ * @param reason 非空原始原因，最多 4096 字节。
+ * @return 仅供加载失败使用的帧，不含权重回执或可用资源。
+ */
+inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, const std::string &reason) {
+    if (cmd.op != ExecutorOp::LoadModel || cmd.requestSlots != 1 || !cmd.prefillLimit ||
+        cmd.prefillLimit > 2048 || reason.empty() || reason.size() > 4096 || reason.find('\0') != std::string::npos)
+        throw std::invalid_argument("invalid warmup capacity report");
+    std::vector<uint8_t> out;
+    Put32(out, kWarmupCapacity);
+    Put32(out, cmd.prefillLimit);
+    Put32(out, uint32_t(reason.size()));
+    out.insert(out.end(), reason.begin(), reason.end());
+    return out;
+}
+
+/**
+ * 对已关联会话与序号的本卡回执区分预热失败和普通应答。
+ * @param cmd 本次加载指令，标记与块长都必须匹配。
+ * @param data 本卡回执。完整的容量不足帧抛出专用异常，畸形帧按协议错误终止。
+ */
+inline void CheckWarmupCapacity(const ExecutorCommand &cmd, const std::vector<uint8_t> &data) {
+    BodyReader in(data);
+    if (in.U32() != kWarmupCapacity) return;
+    if (cmd.op != ExecutorOp::LoadModel || cmd.requestSlots != 1 || !cmd.prefillLimit ||
+        cmd.prefillLimit > 2048 || in.U32() != cmd.prefillLimit || data.size() > 4096 + 12)
+        throw std::runtime_error("unexpected warmup capacity report");
+    const auto reason = in.Text();
+    in.Finish();
+    throw WarmupCapacityError(reason);
 }
 
 /** 进度和资源占用随应答返回，正常请求结束无需额外全组查询。 */

@@ -323,6 +323,7 @@ class Qwen3ProcessSession:
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
                                         utilization=self.utilization, online=self.online,
+                                        chunked_prefill_size=self.chunked_prefill_size,
                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
@@ -533,9 +534,12 @@ class Qwen3ProcessSession:
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
                                         utilization=self.utilization, online=self.online,
+                                        chunked_prefill_size=self.chunked_prefill_size,
                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                     if self.shutdown.get("startup_candidate") != self.ready.get("startup_candidate"):
                         raise RuntimeError("Qwen3.5 startup candidate changed during session")
+                    if self.shutdown.get("startup_attempts") != self.ready.get("startup_attempts"):
+                        raise RuntimeError("Qwen3.5 startup attempts changed during session")
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))

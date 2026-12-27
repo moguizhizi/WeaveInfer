@@ -87,7 +87,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 if (!startup.warmupKVLimit) throw std::runtime_error("missing worker warmup measurement");
                 return memory.KVBytes(startup, weights, states, existing);
             };
-            auto next = Require(candidate->LoadModel(params));
+            auto loaded = candidate->LoadModel(params);
+            const auto *error = std::get_if<ExecutorError>(&loaded);
+            if (error && error->code == ExecutorCode::WARMUP_CAPACITY && error->scope == ErrorScope::Worker &&
+                cmd.requestSlots == 1 && cmd.prefillLimit)
+                return protocol::EncodeWarmupCapacity(cmd, error->message);
+            auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
                     !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||

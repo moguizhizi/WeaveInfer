@@ -126,7 +126,7 @@ def audit(directory, layers, channels, chunk, fused):
                 verified_bytes=size * len(layers) * len(plan))
 
 
-def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQUESTS):
+def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQUESTS, progress=False):
     """/**
      * 在正式常驻进程中顺序执行指定请求。卸载后再用线程后端逐段重算，避免同卡同时加载两份模型。
      * @param args 已有原生产物和模型路径。
@@ -136,7 +136,8 @@ def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQ
      * @param fused 多 Token Prefill 是否使用融合卷积。
      * @param recurrent 只采集递归矩阵时为真，默认只采集卷积窗口。
      * @param requests 依次提供起始 Token、输入长度和输出长度。
-     * @return 线性层号列表和按配置独立计算的递归布局或卷积通道数。
+     * @param progress 采集段末三类缓存的有效前缀，参考进程使用各段的真实输入重新计算。
+     * @return 线性层号列表和递归布局或卷积通道数。联合检查时返回层计划、KV、卷积和递归形状。
      */"""
     from run_qwen35_process import QWEN35_BACKEND, require, start_worker
 
@@ -150,9 +151,12 @@ def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQ
     require(text["linear_conv_kernel_dim"] == WINDOW, "unexpected convolution kernel")
     shape = (text["linear_num_value_heads"], text["linear_key_head_dim"], text["linear_value_head_dim"])
     for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_KV_TRACE_DIR",
-                "WEAVEINFER_QWEN35_CONV_TRACE_DIR", "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR"):
+                "WEAVEINFER_QWEN35_CONV_TRACE_DIR", "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR",
+                "WEAVEINFER_QWEN35_INDEX_TRACE_DIR", "WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"):
         os.environ.pop(key, None)
-    trace_key = "WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR" if recurrent else "WEAVEINFER_QWEN35_CONV_TRACE_DIR"
+    require(not (progress and recurrent), "conflicting cache probes")
+    mode = "progress" if progress else "recurrent" if recurrent else "conv"
+    trace_key = f"WEAVEINFER_QWEN35_{mode.upper()}_TRACE_DIR"
     os.environ[trace_key] = str(directory)
     os.environ.update(WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",
                       WEAVEINFER_SKIP_WARMUP="0",
@@ -193,11 +197,14 @@ def collect(args, directory, row, chunk, fused, *, recurrent=False, requests=REQ
     env.pop(trace_key)
     env.pop("WEAVEINFER_QWEN35_DISABLE_SINGLE_PREFILL_FUSED_CONV")
     command = [str(args.build.resolve() / "weaveinfer_qwen35_reference"), "reference",
-               str(args.model.resolve()), str(ref), "recurrent_tp1" if recurrent else "conv_tp1"]
+               str(args.model.resolve()), str(ref), f"{mode}_tp1"]
     row["reference_command"] = shlex.join(command)
     with (ref / "stdout.log").open("x") as stdout, (ref / "stderr.log").open("x") as stderr:
         row["reference_exit_code"] = subprocess.run(command, env=env, stdout=stdout, stderr=stderr, timeout=600).returncode
     require(row["reference_exit_code"] == 0, "thread reference failed")
+    if progress:
+        order = "".join("L" if i in layers else "F" for i in range(text["num_hidden_layers"]))
+        return order, (text["num_key_value_heads"], text["head_dim"]), channels, shape
     return layers, (shape if recurrent else channels)
 
 

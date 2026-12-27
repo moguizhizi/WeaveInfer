@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --progress-only ]]; then
+    shift
+    name=qwen35_progress
+    runner=run_qwen35_progress.py
 elif [[ ${1:-} == --index-only ]]; then
     shift
     name=qwen35_index

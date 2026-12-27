@@ -1,6 +1,7 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
+#include "models/qwen3_5_progress.h"
 
 #include <fstream>
 #include <iostream>
@@ -32,6 +33,35 @@ void Reject(F run) {
         return;
     }
     throw std::runtime_error("invalid batch accepted");
+}
+
+/** 用实际的单段更新检查器验证长度、层序和不完整的线性状态。无需加载模型或使用 GPU。 */
+void Progress() {
+    using Updates = weaveinfer::Qwen35CacheProgress;
+    using Write = Updates::Write;
+    Reject([] { Updates("L", 0); });
+    Reject([] { Updates("", 1); });
+    for (int n : {1, 65}) {
+        Updates segment("LFL", n);
+        Check(!segment.Complete(), "empty segment confirmed");
+        Reject([&] { segment.Record(-1, Write::Conv, n); });
+        Reject([&] { segment.Record(0, Write::KV, n); });
+        Reject([&] { segment.Record(0, Write::Recurrent, n); });
+        Reject([&] { segment.Record(0, Write::Conv, n + 1); });
+        segment.Record(0, Write::Conv, n);
+        Reject([&] { segment.Record(0, Write::Conv, n); });
+        Reject([&] { segment.Record(1, Write::KV, n); });
+        Reject([&] { segment.Record(0, Write::Recurrent, n - 1); });
+        segment.Record(0, Write::Recurrent, n);
+        Reject([&] { segment.Record(1, Write::KV, n + 1); });
+        Reject([&] { segment.Record(1, Write::Conv, n); });
+        segment.Record(1, Write::KV, n);
+        segment.Record(2, Write::Conv, n);
+        Check(!segment.Complete(), "missing last recurrent update");
+        segment.Record(2, Write::Recurrent, n);
+        Check(segment.Complete(), "complete segment rejected");
+        Reject([&] { segment.Record(3, Write::KV, n); });
+    }
 }
 
 /** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
@@ -157,6 +187,11 @@ void Exercise(const char *worker, const char *model, const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--progress") {
+            Progress();
+            std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--protocol") Protocol();
         else if (argc == 4) Exercise(argv[1], argv[2], argv[3]);
         else return 2;

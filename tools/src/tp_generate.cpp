@@ -19,7 +19,6 @@
 #include <limits>
 #include <map>
 #include <numeric>
-#include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -214,7 +213,7 @@ std::string PDHex(const uint8_t *bytes, size_t count) {
  * @param generators 每次交接独立的 D 随机状态；本地抢占重算不会重置。
  * @return 存储 region 或单个实际输出 Token；协议或执行失败交由外层终止会话。
  */
-Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string, std::mt19937_64> &generators) {
+Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string, RequestSamplingStream> &generators) {
     const auto op = request["action"].string_value();
     if (op == "usage") {
         PDCommand initialize;
@@ -257,12 +256,12 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
         if (!request["first"].is_bool()) throw std::runtime_error("PD first must be boolean");
         if (request["first"].bool_value()) {
             if (generators.count(context)) throw std::runtime_error("PD sampling context already started");
-            generators.emplace(context, std::mt19937_64(Integer(options["seed"])));
+            generators.try_emplace(context, Integer(options["seed"]));
         }
         auto found = generators.find(context);
         if (found == generators.end()) throw std::runtime_error("PD sampling context is missing");
         auto logits = group.DecodeQwen3(Integer(request["input"]));
-        const double uniform = double(found->second() >> 11) * (1.0 / 9007199254740992.0);
+        const double uniform = found->second.Draw(found->second.NextStep());
         const auto token = SampleCpuReference(logits, sampling, uniform);
         Json::object result{{"token", static_cast<long long>(token)}};
         if (traceTop5) result["top5"] = Top5Evidence(logits, token);
@@ -418,7 +417,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     }
     uint32_t shutdownId = 0;
     Json message;
-    std::map<std::string, std::mt19937_64> pdRandom;
+    std::map<std::string, RequestSamplingStream> pdRandom;
     while (legacy ? socket.Read(message) : waiting.Read(message)) {
         if (legacy) ValidateSessionMessage(message, true);
         const uint32_t id = Integer(message["id"]);

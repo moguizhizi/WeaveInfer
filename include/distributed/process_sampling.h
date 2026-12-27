@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <random>
 #include <vector>
 
 namespace weaveinfer::distributed {
@@ -13,6 +14,35 @@ struct GenerationOptions {
     double topP = 1.0;                 ///< 累计概率阈值。
     uint32_t seed = 0;                 ///< 请求级随机种子。
     std::vector<uint32_t> eosTokenIds; ///< 实际词表中的停止 ID。
+};
+
+/**
+ * 普通 TP 请求的抽样序列，调用方按请求及步内抽样序号独占一份。
+ * 仅实际采样时取数。请求重入时用原种子和已接受步数重建，批次位置不参与寻址。
+ */
+class RequestSamplingStream {
+public:
+    /**
+     * 还原指定抽样序号的请求随机流。
+     * @param seed 请求的 32 位原始种子。
+     * @param accepted 经过调用方核对的已接受生成步数，不包含输入及已丢弃的候选。
+     * @param ordinal 步内的抽样序号，从零起。普通单次采样固定为零，保留既有序列。
+     */
+    explicit RequestSamplingStream(uint32_t seed, uint32_t accepted = 0, uint32_t ordinal = 0);
+
+    /** 返回尚未抽样的生成步号。只读访问，供未单独传递步号的 PD 兼容入口使用。 */
+    uint64_t NextStep() const { return next; }
+
+    /**
+     * 按顺序取本次实际采样所需的随机数。
+     * @param step 从一开始的生成步号。零、重复或跳步均抛异常且不推进序列。
+     * @return MT19937-64 高 53 位归一化得到的 [0,1) 双精度值。
+     */
+    double Draw(uint64_t step);
+
+private:
+    std::mt19937_64 engine; ///< 种子低 32 位为请求种子，高 32 位区分同一步内的抽样序号。
+    uint64_t next;          ///< 下一合法步号，成功取数后加一，暂缓调度和试排不改变此值。
 };
 
 /**

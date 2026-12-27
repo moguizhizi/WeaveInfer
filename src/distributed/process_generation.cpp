@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <exception>
 #include <limits>
-#include <random>
 #include <sys/random.h>
 
 namespace weaveinfer::distributed {
@@ -482,7 +481,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
     GenerationInput input;
     input.cancelFd = cancelFd;
     if (cancelled) input.cancelled = std::cref(cancelled);
-    std::optional<std::mt19937_64> random;
+    std::optional<RequestSamplingStream> random;
     if (backend.sample) random.emplace(options.seed);
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
@@ -527,8 +526,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
 
             uint32_t token = confirmed.token;
             if (backend.sample) {
-                // 按请求重置随机流，显式取高 53 位，保留协调器采样的可复现语义。
-                const double uniform = double((*random)() >> 11) * (1.0 / 9007199254740992.0);
+                const double uniform = random->Draw(compute.step);
                 token = backend.sample(confirmed.logits, options, uniform);
                 if (token >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
                 input.previous = token;

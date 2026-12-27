@@ -8,6 +8,18 @@
 
 namespace weaveinfer::distributed {
 
+RequestSamplingStream::RequestSamplingStream(uint32_t seed, uint32_t accepted, uint32_t ordinal)
+    : engine((uint64_t(ordinal) << 32) | seed), next(uint64_t(accepted) + 1) {
+    engine.discard(accepted);
+}
+
+double RequestSamplingStream::Draw(uint64_t step) {
+    if (step != next || step == UINT64_MAX) throw std::logic_error("unexpected sampling step");
+    const auto bits = engine() >> 11;
+    ++next;
+    return double(bits) * (1.0 / 9007199254740992.0);
+}
+
 bool ValidSamplingParameters(const GenerationOptions &options) {
     return std::isfinite(options.temperature) && options.temperature >= 0 &&
            options.topP > 0 && options.topP <= 1 && std::isfinite(options.topP);

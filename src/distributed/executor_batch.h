@@ -18,6 +18,43 @@ struct ActiveRequest {
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
 /**
+ * 对照本卡活动表核实执行器的按请求查询。只读借用两份记录，不更新进度或归还状态。
+ * @param active Worker 在初始化、计算和归还回执后维护的本卡活动表。
+ * @param key 原查询目标。零代次只按 UUID 定位当前分配。
+ * @param result 执行器对同一目标返回的快照或错误。
+ * @return 命中并一致时返回空，两份记录均确认未命中时返回操作级错误码。其余差异须隔离。
+ */
+inline std::optional<ExecutorCode> CheckRequestQuery(const ActiveRequests &active, const RequestKey &key,
+                                                     const Result<StateSnapshot> &result) {
+    if (key.uuid == RequestId{}) throw std::invalid_argument("missing query UUID");
+    const auto found = active.find(key.uuid);
+    if (found != active.end() && (found->second.begin.key.uuid != key.uuid ||
+                                  !found->second.begin.key.generation || !found->second.begin.context))
+        throw std::runtime_error("inconsistent request query index");
+    const auto *error = std::get_if<ExecutorError>(&result);
+    if (error && (error->scope != ErrorScope::Operation || error->nativeCode ||
+                  (error->code != ExecutorCode::REQUEST_NOT_FOUND && error->code != ExecutorCode::GENERATION_MISMATCH)))
+        Require(result); // 保留隔离原因及原始诊断，不能降级为一次查询未命中。
+
+    if (found == active.end() || (key.generation && key.generation != found->second.begin.key.generation)) {
+        const auto expected = found == active.end() ? ExecutorCode::REQUEST_NOT_FOUND :
+                                                     ExecutorCode::GENERATION_MISMATCH;
+        if (error && error->code == expected && (!error->key || *error->key == key) && !error->usage)
+            return expected;
+        throw std::runtime_error("inconsistent request query failure");
+    }
+
+    const auto &record = found->second;
+    const auto *state = std::get_if<StateSnapshot>(&result);
+    if (!state || !state->loaded || !state->request || !state->usage || state->storage ||
+        !(state->request->key == record.begin.key) || state->request->tokens != record.computed ||
+        state->usage->slots != 1 || state->usage->slots != record.begin.usage.slots ||
+        state->usage->pages != record.begin.usage.pages || state->usage->bytes != record.begin.usage.bytes)
+        throw std::runtime_error("inconsistent request query snapshot");
+    return std::nullopt;
+}
+
+/**
  * 确认本次分配已归还后，撤销 Worker 对其上下文、采样结果和进度的引用。
  * @param active 本卡活动请求表。只有已收到完整归还凭证的当前代次可以移除。
  * @param expected 原指令的请求 UUID 和代次。

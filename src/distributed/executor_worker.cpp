@@ -177,7 +177,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
                 query = StateQuery{QueryScope::Request, cmd.key.uuid};
                 if (cmd.key.generation) query.generation = cmd.key.generation;
             } else if (cmd.key.generation) throw std::runtime_error("missing query UUID");
-            auto state = Require(executor->QueryState(query));
+            auto result = executor->QueryState(query);
+            if (query.scope == QueryScope::Request) {
+                const auto error = sync_worker::CheckRequestQuery(active, cmd.key, result);
+                if (error) return protocol::EncodeQueryError(cmd, *error);
+            }
+            auto state = Require(std::move(result));
             if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
             reply.usage = *state.usage;
             if (cmd.memoryStats) {

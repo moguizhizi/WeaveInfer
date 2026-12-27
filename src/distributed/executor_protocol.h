@@ -178,6 +178,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             Put32(out, uint32_t(cmd.reason));
             break;
         case ExecutorOp::QueryState:
+            if ((cmd.key.uuid == RequestId{} && cmd.key.generation) || cmd.trace || cmd.step)
+                throw std::invalid_argument("invalid query identity or sampling fields");
             PutKey(out, cmd.key);
             if (cmd.memoryStats) Put32(out, kMemoryStats);
             break;
@@ -251,6 +253,8 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             break;
         case ExecutorOp::QueryState:
             cmd.key = in.Key();
+            if (cmd.key.uuid == RequestId{} && cmd.key.generation)
+                throw std::runtime_error("missing query UUID");
             if (!in.Empty()) {
                 if (!(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
                     throw std::runtime_error("invalid worker query extension");
@@ -313,6 +317,28 @@ inline void CheckWarmupCapacity(const ExecutorCommand &cmd, const std::vector<ui
     const auto reason = in.Text();
     in.Finish();
     throw WarmupCapacityError(reason, tag == kSlotCapacity);
+}
+
+// QER1 与正常词表大小互斥。错误应答只回显原查询身份，不携带进度、采样或占用字段。
+inline constexpr uint32_t kQueryError = 0x31524551;
+
+/**
+ * 仅编码本卡已交叉核实的两种只读查询错误。线上编号独立于内部枚举顺序。
+ * @param cmd 已解码的单请求查询。
+ * @param code 目标不存在或指定代次不匹配。
+ * @return 原操作、请求键和步号之后写入错误标记与编号。其他错误不得降级为查询未命中。
+ */
+inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, ExecutorCode code) {
+    if (cmd.op != ExecutorOp::QueryState || cmd.key.uuid == RequestId{} || cmd.memoryStats || cmd.trace || cmd.step ||
+        (code != ExecutorCode::REQUEST_NOT_FOUND && (code != ExecutorCode::GENERATION_MISMATCH || !cmd.key.generation)))
+        throw std::invalid_argument("invalid query error");
+    std::vector<uint8_t> out;
+    Put32(out, uint32_t(cmd.op));
+    PutKey(out, cmd.key);
+    Put64(out, cmd.step);
+    Put32(out, kQueryError);
+    Put32(out, code == ExecutorCode::REQUEST_NOT_FOUND ? 1u : 2u);
+    return out;
 }
 
 /** 进度和资源占用随应答返回，正常请求结束无需额外全组查询。 */
@@ -379,6 +405,15 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         throw std::runtime_error("executor reply identity mismatch");
     ExecutorReply reply;
     reply.vocab = in.U32();
+    if (reply.vocab == kQueryError) {
+        const auto code = in.U32();
+        in.Finish();
+        if (cmd.op != ExecutorOp::QueryState || cmd.key.uuid == RequestId{} || cmd.memoryStats || cmd.trace ||
+            cmd.step || (code != 1 && (code != 2 || !cmd.key.generation)))
+            throw std::runtime_error("unexpected query error");
+        throw RequestQueryError(cmd.key, code == 1 ? ExecutorCode::REQUEST_NOT_FOUND :
+                                                     ExecutorCode::GENERATION_MISMATCH);
+    }
     reply.computed = in.U32();
     reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
@@ -386,6 +421,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
+        (cmd.op == ExecutorOp::QueryState && (reply.token || (!aggregate && reply.usage.slots != 1))) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||

@@ -1246,6 +1246,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 return std::move(replies.front());
             }
             return protocol::DecodeReply(command, messages.at(0).payload);
+        } catch (const RequestQueryError &) {
+            // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
+            throw;
         } catch (const WarmupCapacityError &error) {
             // 失败实例不可复用。旧进程没有确认退出时按回收故障处理，禁止重试。
             impl->Fail(error.what());

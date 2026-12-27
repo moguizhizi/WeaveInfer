@@ -53,6 +53,20 @@ struct RequestPlanError final : std::invalid_argument {
         : std::invalid_argument("invalid request computation range or phase"), key(request) {}
 };
 
+/**
+ * 按需查询未命中。只有 Worker 与执行器一致确认目标不存在或代次不符时才返回。
+ * 这项诊断不提供任何资源归还证据，不能用于释放原请求或覆盖当前代次。
+ */
+struct RequestQueryError final : std::runtime_error {
+    const RequestKey key;    ///< 原查询的 UUID 和指定代次。零代次表示只按 UUID 查询。
+    const ExecutorCode code; ///< 仅 REQUEST_NOT_FOUND 或 GENERATION_MISMATCH，作用域限于本次操作。
+
+    RequestQueryError(RequestKey requested, ExecutorCode status)
+        : std::runtime_error(status == ExecutorCode::REQUEST_NOT_FOUND ?
+                             "query request not found" : "query generation mismatch"),
+          key(requested), code(status) {}
+};
+
 /** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */
 struct WorkerMemoryStats {
     uint64_t deviceTotal{}; ///< 本次 CUDA 查询取得的设备总量。

@@ -106,14 +106,14 @@ Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
                                                        {"logit", double(logits[token])}}}};
 }
 
-/** 读取真实 KV 状态，生成完成和卸载后都要求完全释放。 */
-Json::array EmptyCache(ProcessGroup &group, ProcessGeneration *executor) {
-    if (executor) {
-        executor->RequireIdle();
+/** 核对公共会话的回收确认。兼容协议直接复用各卡收尾回执，避免额外全组查询。 */
+Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter *legacy) {
+    executor.RequireIdle();
+    if (!legacy) {
         return {Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}};
     }
     Json::array states;
-    for (const auto &info : group.Qwen3Requests()) {
+    for (const auto &info : legacy->States()) {
         if (info.active || info.tokens || info.capacity || info.positionBegin || info.deviceBytes ||
             info.graph.active || info.graph.workspaceBytes) {
             throw std::runtime_error("generation leaked request KV");
@@ -126,8 +126,8 @@ Json::array EmptyCache(ProcessGroup &group, ProcessGeneration *executor) {
 
 /**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
- * @param group 已加载模型、无活动 KV 的进程组。
- * @param executor 公共执行会话，旧进程路径传空。
+ * @param executor 已加载模型的公共生成会话。
+ * @param legacy 旧控制协议的诊断快照来源，公共二进制协议传空。
  * @param uuid 服务分配的请求标识，独立命令留空。
  * @param request JSON 对象，token_ids 为一维无符号整数数组。
  * @param trace 是否记录有界 FP32 [vocab] logits。
@@ -137,7 +137,7 @@ Json::array EmptyCache(ProcessGroup &group, ProcessGeneration *executor) {
  * @param cancelFd 独立的请求取消通道，-1 表示只在生成边界检查。
  * @return 正常返回表示生成及 KV 释放成功；非法输入或执行失败抛异常。
  */
-void Generate(ProcessGroup &group, ProcessGeneration *executor, const std::string &uuid,
+void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const std::string &uuid,
               const Json &request, bool trace, Json::object &report,
               const std::function<bool()> &cancelled = {},
               const std::function<void(uint32_t)> &onToken = {}, int cancelFd = -1) {
@@ -148,7 +148,7 @@ void Generate(ProcessGroup &group, ProcessGeneration *executor, const std::strin
     }
     const bool traceTop5 = TraceTop5(request);
     auto prompt = Ids(request["token_ids"]);
-    Qwen3GenerationOptions sampling;
+    GenerationOptions sampling;
     const auto &object = request.object_items();
     if (object.count("max_new_tokens")) sampling.maxNewTokens = Integer(request["max_new_tokens"]);
     if (object.count("temperature")) sampling.temperature = Number(request["temperature"]);
@@ -178,14 +178,13 @@ void Generate(ProcessGroup &group, ProcessGeneration *executor, const std::strin
             steps.push_back(std::move(step));
             if (onToken) onToken(token);
         };
-        auto result = executor ? executor->Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled)
-                               : GenerateQwen3(group, prompt, sampling, observe, cancelled, cancelFd);
+        auto result = executor.Generate(prompt, sampling, uuid, trace || traceTop5, observe, cancelled, cancelFd);
         Json::array ids;
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
         report["finish_reason"] = result.finishReason;
-        report["cache_after_generate"] = EmptyCache(group, executor);
-        if (!executor) report["graph"] = GraphState(group);
+        report["cache_after_generate"] = EmptyCache(executor, legacy);
+        if (legacy) report["graph"] = GraphState(legacy->States());
     } catch (...) {
         report["steps"] = std::move(steps);
         throw;
@@ -440,25 +439,26 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
 /**
  * 在同一进程组串行处理多次生成；权重只加载一次，每次生成独立释放 KV。
  * @param group 已加载模型的进程组；退出时卸载并停止。
- * @param executor 可选的公共模型会话，持有最近一次的资源确认。
+ * @param executor 常驻公共生成会话，持有最近一次的资源确认。
+ * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
  * @param socket 独立控制通道，id 必须从 1 开始连续递增。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
  * @param cancellation 可选取消通道；不与控制帧混用，迟到取消按请求 ID 隔离。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
-void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &socket, bool trace, Json::object &report,
-           SessionCancellation *cancellation) {
+void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
+           SessionSocket &socket, bool trace, Json::object &report, SessionCancellation *cancellation) {
     auto ready = report;
     ready["event"] = "ready";
     ready["protocol"] = 1;
     ready["status"] = "PASS";
     ready["model_load_count"] = 1;
-    ready["cache"] = EmptyCache(group, executor);
-    if (!executor) ready["graph"] = GraphState(group);
+    ready["cache"] = EmptyCache(executor, legacy);
+    if (legacy) ready["graph"] = GraphState(legacy->States());
     ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
     ready["token_events"] = true;
-    if (!executor) {
+    if (legacy) {
         ready["load_stats"] = 1;
         ready["pd_storage_protocol"] = 1;
         ready["load"] = LoadState(group);
@@ -475,7 +475,7 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         std::set<std::string> fields = op == "generate" ?
             std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
             op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
-        if (executor && op == "generate") {
+        if (!legacy && op == "generate") {
             fields.insert("uuid");
             if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
                 throw std::invalid_argument("missing internal UUID");
@@ -485,18 +485,18 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         }
         if (op == "shutdown") { shutdown = true; break; }
         if (op == "pd") {
-            if (executor) throw std::invalid_argument("PD unsupported for TP1 executor");
+            if (!legacy) throw std::invalid_argument("PD unsupported for TP1 executor");
+            legacy->Invalidate();
             auto response = PDOperation(group, message["request"], pdRandom);
             socket.Write(Json::object{{"event", "pd_result"}, {"id", static_cast<long long>(id)},
                 {"status", "PASS"}, {"result", response}});
             continue;
         }
         if (op == "clear_prefix_cache") {
-            if (executor) executor->Clear();
-            else group.ClearQwen3PrefixCache();
+            executor.Clear();
             Json::object cleared{{"event", "prefix_cache_cleared"}, {"id", static_cast<long long>(id)},
-                {"status", "PASS"}, {"execution", report["execution"]}, {"cache", EmptyCache(group, executor)}};
-            if (!executor) cleared["graph"] = GraphState(group);
+                {"status", "PASS"}, {"execution", report["execution"]}, {"cache", EmptyCache(executor, legacy)}};
+            if (legacy) cleared["graph"] = GraphState(legacy->States());
             socket.Write(cleared);
             continue;
         }
@@ -508,7 +508,7 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         if (message.object_items().count("stream_load") && !message["stream_load"].is_bool())
             throw std::runtime_error("stream_load must be boolean");
         const bool streamLoad = message["stream_load"].bool_value();
-        if (executor && streamLoad) throw std::invalid_argument("load telemetry unsupported");
+        if (!legacy && streamLoad) throw std::invalid_argument("load telemetry unsupported");
         uint32_t tokenIndex = 0;
         uint32_t loadSequence = 0;
         auto lastLoad = std::chrono::steady_clock::time_point{};
@@ -528,9 +528,9 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         Json::object result{{"event", "result"}, {"id", static_cast<long long>(id)},
             {"status", "FAIL"}, {"backend", report["backend"]}, {"workers", report["workers"]},
             {"execution", report["execution"]}};
-        if (executor) result["uuid"] = message["uuid"];
+        if (!legacy) result["uuid"] = message["uuid"];
         try {
-            Generate(group, executor, message["uuid"].string_value(), message["request"], trace, result, [&]() {
+            Generate(executor, legacy, message["uuid"].string_value(), message["request"], trace, result, [&]() {
                 if (socket.Disconnected()) throw std::runtime_error("session client disconnected");
                 return cancellation && cancellation->Requested(id);
             }, [&](uint32_t token) {
@@ -545,12 +545,15 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         } catch (const std::exception &error) {
             result["error"] = error.what();
             if (dynamic_cast<const GenerationCancelled*>(&error) ||
-                dynamic_cast<const Qwen3GenerationCancelled*>(&error)) result["cancelled"] = true;
+                dynamic_cast<const Qwen3GenerationCancelled*>(&error)) {
+                result["cancelled"] = true;
+                if (legacy) result["error"] = Qwen3GenerationCancelled().what();
+            }
             bool reusable = false;
             if (group.State() == ProcessGroupState::Ready && (!cancellation || cancellation->Valid())) {
                 try {
-                    result["cache_after_error"] = EmptyCache(group, executor);
-                    if (!executor) result["graph"] = GraphState(group);
+                    result["cache_after_error"] = EmptyCache(executor, legacy);
+                    if (legacy) result["graph"] = GraphState(legacy->States());
                     reusable = true;
                 } catch (...) {}
             }
@@ -564,10 +567,9 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
         socket.Write(result);
     }
 
-    if (executor) executor->Unload();
-    else group.UnloadQwen3();
-    report["cache_after_unload"] = EmptyCache(group, executor);
-    if (!executor) report["graph_after_unload"] = GraphState(group);
+    executor.Unload();
+    report["cache_after_unload"] = EmptyCache(executor, legacy);
+    if (legacy) report["graph_after_unload"] = GraphState(legacy->States());
     group.Stop();
     if (!group.LastError().empty() || !group.Workers().empty()) {
         throw std::runtime_error("session shutdown failed: " + group.LastError());
@@ -594,8 +596,8 @@ void Serve(ProcessGroup &group, ProcessGeneration *executor, SessionSocket &sock
 int main(int argc, char **argv) {
     ProcessGroup group;
     Json::object report{{"status", "FAIL"}, {"backend", "qwen3_process_generate_cublas_nccl"}};
+    std::unique_ptr<Qwen3GenerationAdapter> compatibility;
     std::unique_ptr<ProcessGeneration> resident;
-    ProcessGeneration *executor = nullptr;
     std::unique_ptr<SessionSocket> session;
     std::unique_ptr<SessionCancellation> cancellation;
     try {
@@ -695,19 +697,20 @@ int main(int argc, char **argv) {
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
             resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048);
-            executor = resident.get();
-        } else if (maxTensorBytes)
-            group.LoadQwen3(model, maxTensorBytes);
-        else
-            group.LoadQwen3(model);
-        if (session) {
-            Serve(group, executor, *session, trace, report, cancellation.get());
         } else {
-            Generate(group, executor, "", request, trace, report);
-            if (executor) executor->Unload();
-            else group.UnloadQwen3();
-            report["cache_after_unload"] = EmptyCache(group, executor);
-            if (!executor) report["graph_after_unload"] = GraphState(group);
+            compatibility = std::make_unique<Qwen3GenerationAdapter>(group, maxTensorBytes);
+            resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");
+        }
+
+        auto &executor = *resident;
+        auto *legacy = compatibility.get();
+        if (session) {
+            Serve(group, executor, legacy, *session, trace, report, cancellation.get());
+        } else {
+            Generate(executor, legacy, "", request, trace, report);
+            executor.Unload();
+            report["cache_after_unload"] = EmptyCache(executor, legacy);
+            if (legacy) report["graph_after_unload"] = GraphState(legacy->States());
             group.Stop();
             if (!group.LastError().empty() || !group.Workers().empty()) {
                 throw std::runtime_error("generation shutdown failed: " + group.LastError());
@@ -722,9 +725,9 @@ int main(int argc, char **argv) {
         auto previous = group.LastError();
         try {
             bool cacheClean = true;
-            if (group.State() == ProcessGroupState::Ready) {
+            if (resident && group.State() == ProcessGroupState::Ready) {
                 try {
-                    report["cache_after_error"] = EmptyCache(group, executor);
+                    report["cache_after_error"] = EmptyCache(*resident, compatibility.get());
                 } catch (const std::exception &cleanup) {
                     cacheClean = false;
                     report["request_cleanup_error"] = cleanup.what();

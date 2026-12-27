@@ -3,10 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
 #include <limits>
 #include <numeric>
-#include <random>
 #include <stdexcept>
 
 namespace weaveinfer {
@@ -77,70 +75,96 @@ uint32_t SampleQwen3(const std::vector<float> &logits,
     return lastPositive; // 浮点累加舍入的尾部保护，不能选到零概率 token。
 }
 
+GenerationBackend Qwen3GenerationAdapter::Bind() & {
+    GenerationBackend backend;
+    backend.ranks = group.Workers().size();
+    backend.fusedPrefill = true;
+    backend.submit = [this](const ExecutorCommand &cmd, const GenerationInput &input) {
+        return Submit(cmd, input);
+    };
+    backend.validate = [this](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t) {
+        ValidateSampling(options);
+        if (prompt.empty() || prompt.size() > kQwen3MaxPromptTokens || !options.maxNewTokens ||
+            uint64_t(prompt.size()) + options.maxNewTokens - 1 > kQwen3MaxContextTokens)
+            throw std::runtime_error("invalid Qwen3 generation length (prompt 1..2048, capacity <=2048)");
+
+        if (checkActive) {
+            for (const auto &state : States()) {
+                if (state.active) throw std::runtime_error("Qwen3 generation requires no active request");
+            }
+            checkActive = false;
+        }
+    };
+    backend.sample = SampleQwen3;
+    return backend;
+}
+
+void Qwen3GenerationAdapter::Invalidate() {
+    states.clear();
+    checkActive = true;
+}
+
+const std::vector<Qwen3RequestInfo> &Qwen3GenerationAdapter::States() {
+    if (group.State() != ProcessGroupState::Ready)
+        throw std::runtime_error("Qwen3 worker group unavailable: " + group.LastError());
+    if (states.empty()) states = group.Qwen3Requests();
+    return states;
+}
+
+std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorCommand &cmd, const GenerationInput &input) {
+    ExecutorReply reply;
+    switch (cmd.op) {
+        case ExecutorOp::LoadModel:
+            if (maxTensorBytes) group.LoadQwen3(cmd.modelDir, maxTensorBytes);
+            else group.LoadQwen3(cmd.modelDir);
+            states.clear();
+            checkActive = false;
+            break;
+        case ExecutorOp::ExecuteBatch:
+            if (cmd.phase == Phase::Prefill) {
+                if (cmd.start || cmd.count != cmd.prompt.size() || cmd.step != 1 || input.previous)
+                    throw std::logic_error("invalid Qwen3 initial batch");
+                states.clear();
+                reply.logits = group.BeginQwen3Request(cmd.prompt, cmd.capacity, 0, 300000,
+                                                      input.cancelFd, input.cancelled);
+                if (reply.logits.empty()) return std::nullopt;
+            } else {
+                if (!input.previous || cmd.count != 1 || cmd.step < 2 || !cmd.prompt.empty())
+                    throw std::logic_error("invalid Qwen3 decode batch");
+                reply.logits = group.DecodeQwen3(*input.previous);
+            }
+            // 原协议按 Rank 校验并拼接完整词表后才返回。首批进度包含已恢复的前缀。
+            reply.vocab = uint32_t(reply.logits.size());
+            reply.computed = cmd.start + cmd.count;
+            break;
+        case ExecutorOp::EndRequest:
+            states = group.EndQwen3RequestWithState();
+            break;
+        case ExecutorOp::ClearCache:
+            group.ClearQwen3PrefixCache();
+            states.clear();
+            break;
+        case ExecutorOp::UnloadModel:
+            group.UnloadQwen3();
+            Invalidate();
+            break;
+        default:
+            throw std::logic_error("unsupported Qwen3 generation command");
+    }
+    return reply;
+}
+
 Qwen3GenerationResult GenerateQwen3(ProcessGroup &group, const std::vector<uint32_t> &prompt,
     const Qwen3GenerationOptions &options,
     const std::function<void(uint32_t, const std::vector<float>&)> &observer,
     const std::function<bool()> &cancelled, int cancelFd) {
-    ValidateSampling(options);
-    if (prompt.empty() || prompt.size() > kQwen3MaxPromptTokens || options.maxNewTokens == 0 ||
-        uint64_t(prompt.size()) + options.maxNewTokens - 1 > kQwen3MaxContextTokens) {
-        throw std::runtime_error("invalid Qwen3 generation length (prompt 1..2048, capacity <=2048)");
-    }
-    for (const auto &state : group.Qwen3Requests()) {
-        if (state.active) {
-            throw std::runtime_error("Qwen3 generation requires no active request");
-        }
-    }
-
-    Qwen3GenerationResult result;
-    std::mt19937_64 random(options.seed);
-    bool ownsRequest = false;
+    Qwen3GenerationAdapter adapter(group);
+    ProcessGeneration session(adapter.Bind());
     try {
-        if (cancelled && cancelled()) throw Qwen3GenerationCancelled();
-        auto logits = group.BeginQwen3Request(prompt, uint32_t(prompt.size() + options.maxNewTokens - 1),
-                                              0, 300000, cancelFd, cancelled);
-        ownsRequest = true;
-        // 空结果仅来自协调器确认的取消，仍走统一 End，不能进入采样。
-        if (logits.empty()) throw Qwen3GenerationCancelled();
-        for (auto eos : options.eosTokenIds) {
-            if (eos >= logits.size()) {
-                throw std::runtime_error("Qwen3 EOS token outside vocabulary");
-            }
-        }
-        for (uint32_t step = 0; step < options.maxNewTokens; ++step) {
-            if (cancelled && cancelled()) throw Qwen3GenerationCancelled();
-            // 显式定义 53-bit 均匀采样，避免 uniform_real_distribution 的标准库差异。
-            double uniform = double(random() >> 11) * (1.0 / 9007199254740992.0);
-            uint32_t token = SampleQwen3(logits, options, uniform);
-            result.tokenIds.push_back(token);
-            if (observer) {
-                observer(token, logits);
-            }
-            if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end()) {
-                result.finishReason = "eos";
-                break;
-            }
-            if (step + 1 == options.maxNewTokens) {
-                result.finishReason = "length";
-                break;
-            }
-            if (cancelled && cancelled()) throw Qwen3GenerationCancelled();
-            logits = group.DecodeQwen3(token);
-        }
-        group.EndQwen3Request();
-        ownsRequest = false;
-    } catch (...) {
-        auto original = std::current_exception();
-        if (ownsRequest && group.State() == ProcessGroupState::Ready) {
-            try {
-                group.EndQwen3Request();
-            } catch (...) {
-                // 保留原错误；End 失败的整组状态由 ProcessGroup 记录，调用者负责 Stop。
-            }
-        }
-        std::rethrow_exception(original);
+        return session.Generate(prompt, options, "", false, observer, cancelled, cancelFd);
+    } catch (const GenerationCancelled &) {
+        throw Qwen3GenerationCancelled();
     }
-    return result;
 }
 
 } // namespace distributed

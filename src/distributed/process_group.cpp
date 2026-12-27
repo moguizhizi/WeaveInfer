@@ -1515,7 +1515,11 @@ void ProcessGroup::PDPrefill(const std::vector<uint32_t> &tokens, uint64_t key, 
 }
 
 void ProcessGroup::EndQwen3Request() {
-    impl->RequestStates(true);
+    EndQwen3RequestWithState();
+}
+
+std::vector<Qwen3RequestInfo> ProcessGroup::EndQwen3RequestWithState() {
+    return impl->RequestStates(true);
 }
 
 void ProcessGroup::ClearQwen3PrefixCache(int rank, int layer) {

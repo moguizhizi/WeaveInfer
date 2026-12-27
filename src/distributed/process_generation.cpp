@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <exception>
+#include <random>
 #include <sys/random.h>
 
 namespace weaveinfer::distributed {
@@ -31,25 +32,101 @@ RequestId RequestUuid(const std::string &input) {
     if ((id[6] >> 4) != 4 || (id[8] >> 6) != 2) throw std::invalid_argument("expected UUID v4");
     return id;
 }
+
+/** 公共二进制协议目前由单卡 Worker 执行贪心采样，加载回执提供词表大小。 */
+GenerationBackend SingleWorker(ProcessGroup &group) {
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
+        return group.ExecuteModel(cmd);
+    };
+    backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
+        if (options.temperature != 0 || !(options.topP > 0 && options.topP <= 1))
+            throw std::invalid_argument("TP1 executor requires greedy sampling");
+        if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
+            prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
+            throw std::invalid_argument("invalid request length");
+        auto outside = [vocab](uint32_t id) { return id >= vocab; };
+        if (std::any_of(prompt.begin(), prompt.end(), outside) ||
+            std::any_of(options.eosTokenIds.begin(), options.eosTokenIds.end(), outside))
+            throw std::invalid_argument("token outside vocabulary");
+    };
+    return backend;
+}
 }
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize)
-    : group(group), chunkSize(chunkSize) {
-    if (!chunkSize) throw std::invalid_argument("prefill chunk size must be positive");
+    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize) {}
+
+ProcessGeneration::ProcessGeneration(GenerationBackend transport)
+    : backend(std::move(transport)), chunkSize(2048), loaded(true) {
+    if (!backend.ranks || !backend.submit || !backend.validate)
+        throw std::invalid_argument("incomplete generation backend");
+}
+
+ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
+                                     const std::string &type, uint32_t chunk)
+    : ProcessGeneration(std::move(transport)) {
+    if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
+    chunkSize = chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = directory;
     load.modelType = type;
     Run(load);
-    loaded = true;
 }
 
-void ProcessGeneration::Run(const ExecutorCommand &cmd) {
+ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity,
+                                        size_t emitted, bool trace) const {
+    ExecutorCommand compute{ExecutorOp::ExecuteBatch, last->Key()};
+    compute.start = confirmed.computed;
+    const bool prefill = compute.start < prompt.size();
+    compute.phase = prefill ? Phase::Prefill : Phase::Decode;
+    compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
+    if (compute.start + compute.count >= prompt.size()) {
+        compute.step = emitted + 1;
+        compute.trace = trace;
+    }
+    if (backend.fusedPrefill && !compute.start) {
+        compute.prompt = prompt;
+        compute.capacity = capacity;
+    }
+    return compute;
+}
+
+bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input) {
     uncertain = true;
-    auto result = group.ExecuteModel(cmd);
-    if (loaded && confirmed.vocab != result.vocab) throw std::runtime_error("changed worker vocabulary");
-    confirmed = std::move(result);
+    auto reply = backend.submit(cmd, input);
+    const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
+    if (!reply) {
+        if (!batch || !backend.fusedPrefill || cmd.phase != Phase::Prefill)
+            throw std::runtime_error("missing generation response");
+        uncertain = false;
+        return false;
+    }
+
+    // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
+    if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
+    if (confirmed.vocab && confirmed.vocab != reply->vocab)
+        throw std::runtime_error("changed worker vocabulary");
+    if (batch) {
+        if (!reply->vocab || reply->computed != uint64_t(cmd.start) + cmd.count ||
+            (cmd.step && !backend.sample && reply->token >= reply->vocab) ||
+            ((cmd.trace || (cmd.step && backend.sample)) && reply->logits.size() != reply->vocab))
+            throw std::runtime_error("invalid generation progress or result");
+    } else if (cmd.op != ExecutorOp::BeginRequest &&
+               (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes)) {
+        throw std::runtime_error("unreleased generation resources");
+    }
+
+    confirmed = std::move(*reply);
     uncertain = false;
+    return true;
+}
+
+void ProcessGeneration::Isolate() {
+    uncertain = true;
+    for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(rank);
 }
 
 void ProcessGeneration::RequireIdle() const {
@@ -60,11 +137,13 @@ void ProcessGeneration::RequireIdle() const {
 
 void ProcessGeneration::Clear() {
     RequireIdle();
+    if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::ClearCache});
 }
 
 void ProcessGeneration::Unload() {
     RequireIdle();
+    if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
 }
@@ -72,79 +151,101 @@ void ProcessGeneration::Unload() {
 GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
         const std::string &uuid, bool trace,
         const std::function<void(uint32_t, const std::vector<float>&)> &observer,
-        const std::function<bool()> &cancelled) {
+        const std::function<bool()> &cancelled, int cancelFd) {
     RequireIdle();
     if (!loaded) throw std::logic_error("no loaded model");
-    if (options.temperature != 0 || !(options.topP > 0 && options.topP <= 1))
-        throw std::invalid_argument("TP1 executor requires greedy sampling");
-    if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
-        prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
-        throw std::invalid_argument("invalid request length");
-    auto outside = [&](uint32_t id) { return id >= confirmed.vocab; };
-    if (std::any_of(prompt.begin(), prompt.end(), outside) ||
-        std::any_of(options.eosTokenIds.begin(), options.eosTokenIds.end(), outside))
-        throw std::invalid_argument("token outside vocabulary");
+    backend.validate(prompt, options, confirmed.vocab);
+    if (backend.fusedPrefill && prompt.size() > chunkSize)
+        throw std::invalid_argument("fused Prefill requires the full prompt");
 
-    auto &request = last.emplace(RequestUuid(uuid), 1);
-    request.Enqueue();
-    const auto key = request.Key();
+    GenerationInput input;
+    input.cancelFd = cancelFd;
+    if (cancelled) input.cancelled = std::cref(cancelled);
+    std::optional<std::mt19937_64> random;
+    if (backend.sample) random.emplace(options.seed);
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
     std::exception_ptr error;
+    auto &request = last.emplace(RequestUuid(uuid), backend.ranks);
+    request.Enqueue();
+    const auto key = request.Key();
+    auto allocate = [&] {
+        for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(key, rank);
+    };
+
     try {
         check();
         request.Admit();
-        ExecutorCommand begin{ExecutorOp::BeginRequest, key};
-        begin.prompt = prompt;
-        begin.capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
-        Run(begin);
-        request.Allocated(key, 0);
+        const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
+        if (!backend.fusedPrefill) {
+            ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+            begin.prompt = prompt;
+            begin.capacity = capacity;
+            Run(begin);
+            allocate();
+        }
 
         while (request.Status() == RequestLifecycle::State::Running) {
-            check();
-            ExecutorCommand compute{ExecutorOp::ExecuteBatch, key};
-            compute.start = confirmed.computed;
-            const bool prefill = compute.start < prompt.size();
-            compute.phase = prefill ? Phase::Prefill : Phase::Decode;
-            compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
-            if (compute.start + compute.count >= prompt.size()) {
-                compute.step = result.tokenIds.size() + 1;
-                compute.trace = trace;
+            const auto compute = Plan(prompt, capacity, result.tokenIds.size(), trace);
+            const bool opening = backend.fusedPrefill && !compute.start;
+            // 合并启动帧只有一次通信。收到确认后才能认领各卡上下文，回载取消也必须收尾。
+            if (opening) {
+                const bool completed = Run(compute, input);
+                allocate();
+                if (!completed) throw GenerationCancelled();
+                // 合并启动时首批才获知全局词表。参数错误仍须归还已分配的资源。
+                for (auto eos : options.eosTokenIds) {
+                    if (eos >= confirmed.vocab) throw std::runtime_error("EOS token outside vocabulary");
+                }
+            } else {
+                check();
             }
-            request.Execute(0, compute.phase);
-            Run(compute);
+
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(rank, compute.phase);
+            if (!opening) Run(compute, input);
             check();
             if (!compute.step) continue;
 
-            auto token = confirmed.token;
+            uint32_t token = confirmed.token;
+            if (backend.sample) {
+                // 按请求重置随机流，显式取高 53 位，保留协调器采样的可复现语义。
+                const double uniform = double((*random)() >> 11) * (1.0 / 9007199254740992.0);
+                token = backend.sample(confirmed.logits, options, uniform);
+                if (token >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
+                input.previous = token;
+            }
             result.tokenIds.push_back(token);
             if (observer) observer(token, confirmed.logits);
-            check();
+            // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
+            if (!backend.sample) check();
             if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end())
                 request.Finish(FinishReason::EOS);
             else if (result.tokenIds.size() == options.maxNewTokens)
                 request.Finish(FinishReason::LENGTH);
         }
     } catch (const GenerationCancelled &) {
-        request.Finish(FinishReason::CANCELLED);
+        if (uncertain) Isolate();
+        else request.Finish(FinishReason::CANCELLED);
         error = std::current_exception();
     } catch (...) {
-        if (uncertain) request.Lost(0);
+        if (uncertain) Isolate();
         else request.Finish(FinishReason::ERROR);
         error = std::current_exception();
     }
 
-    // 结束应答同时证明本卡访问停止和引用解除。断连或回执不明时禁止重发。
-    if (request.ResourceAt(0) == RequestLifecycle::Resource::Draining) {
+    // 组级收尾只有所有参与卡都确认才成功，失联或无效应答不能重发。
+    if (request.Status() == RequestLifecycle::State::Finishing && !uncertain) {
         ExecutorCommand end{ExecutorOp::EndRequest, key};
         end.reason = request.Reason();
         try {
             Run(end);
-            request.Quiescent(key, 0);
-            request.Released(key, 0);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) {
+                request.Quiescent(key, rank);
+                request.Released(key, rank);
+            }
         } catch (...) {
-            request.Lost(0);
-            throw;
+            Isolate();
+            if (!error) throw;
         }
     }
     if (error) std::rethrow_exception(error);

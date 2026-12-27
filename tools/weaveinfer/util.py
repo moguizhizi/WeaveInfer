@@ -502,7 +502,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help = '输出每种Attention静态调用签名首次选择的Backend')
     parser.add_argument('--cuda_embedding', action = 'store_true', help = '在cuda上进行embedding')
     parser.add_argument('--kv_cache_limit', type = str, default = "auto",  help = 'kv缓存最大使用量')
-    parser.add_argument('--max_batch', type = int, default = -1,  help = '每次最多同时推理的询问数量')
+    parser.add_argument('--max_batch', '--max-batch', type=int, default=-1, help='每次最多同时推理的询问数量')
+    parser.add_argument('--max_batched_tokens', '--max-batched-tokens', type=int, default=-1,
+                        help='进程后端每轮计算的 Token 上限，-1 表示自动选档')
     parser.add_argument('--chunked_prefill_size', type = int, default = -1, help = '分块 prefill 的切片大小（首块与后续块相同），如 8192')
     parser.add_argument('--device', type = str, help = '使用的设备')
     parser.add_argument('--dp', type=_positive_int, default=1,
@@ -641,7 +643,8 @@ def load_model_args(args):
                         if "enable_hierarchical_cache" in args_config:
                             raise ValueError("duplicate hierarchical cache switch")
                         args_config["enable_hierarchical_cache"] = args_config.pop(alias)
-                aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages")
+                aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages",
+                           "max_batch", "max_batched_tokens")
                 for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
@@ -681,6 +684,8 @@ def make_normal_llm_model(args, startup_progress = None):
         from .process_tp import ProcessTPModel
         return ProcessTPModel(args)
 
+    if getattr(args, "max_batched_tokens", -1) != -1:
+        raise ValueError("--max_batched_tokens requires --tp_backend process")
     if getattr(args, "custom_allreduce", False):
         raise ValueError("--custom-allreduce requires --tp_backend process")
     if getattr(args, "cuda_graph", False):

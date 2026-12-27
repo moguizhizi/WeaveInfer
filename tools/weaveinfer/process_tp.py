@@ -15,7 +15,7 @@ import threading
 import uuid
 
 from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
-                                 model_backend, prepare_request, text_config, validate_request)
+                                 model_backend, prepare_request, schedule_arguments, text_config, validate_request)
 from . import hicache
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
@@ -86,13 +86,17 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     allowed = {'model', 'path', 'dp', 'attention_dp', 'ep', 'moe_parallel_mode', 'dp_routing', 'tp', 'tp_backend', 'tp_binary', 'tp_worker', 'tp_output', 'tp_timeout',
                'tp_request_timeout', 'tp_queue_size', 'tp_request_log', 'host', 'port', 'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
     utilization = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
+    batch, tokens = getattr(args, 'max_batch', -1), getattr(args, 'max_batched_tokens', -1)
+    if type(batch) is not int or type(tokens) is not int:
+        raise ValueError("--max_batch and --max_batched_tokens must be integers")
     if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
-            utilization != DEFAULT_GPU_MEMORY_UTILIZATION):
+            utilization != DEFAULT_GPU_MEMORY_UTILIZATION or batch not in (-1, 1) or tokens != -1):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
         if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
             weight_reader_count(args)
             gpu_memory_utilization(QWEN35_BACKEND, utilization)
-            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio'})
+            schedule_arguments(QWEN35_BACKEND, batch, tokens)
+            allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batched_tokens'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
     if offload:
@@ -225,6 +229,8 @@ class ProcessTPModel:
             session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
             session_options['online'] = getattr(args, 'command', None) in ('serve', 'server')
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
+            session_options['max_batch'] = getattr(args, 'max_batch', -1)
+            session_options['max_batched_tokens'] = getattr(args, 'max_batched_tokens', -1)
         if moe:
             from contextlib import nullcontext
             from .qwen_moe_process_session import QwenMoeProcessSession

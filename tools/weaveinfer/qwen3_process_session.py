@@ -19,7 +19,7 @@ from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
-                                 check_qwen35_process, gpu_memory_utilization, model_backend)
+                                 check_qwen35_process, gpu_memory_utilization, model_backend, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -79,7 +79,8 @@ class Qwen3ProcessSession:
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
-                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False):
+                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
+                 max_batch=-1, max_batched_tokens=-1):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -92,6 +93,9 @@ class Qwen3ProcessSession:
         if type(online) is not bool:
             raise ValueError("online must be boolean")
         self.online = online  # 仅服务入口置真。离线聊天也可使用常驻会话，不能用是否常驻推断场景。
+        self.max_batch = max_batch  # 本次启动指定的并发上限，-1 让协调器根据硬件计算候选值。
+        self.max_batched_tokens = max_batched_tokens  # 本次启动的每轮 Token 上限，启动和收尾核对同一值。
+        self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens)  # 只传显式设置。
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -270,6 +274,7 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self.backend == QWEN35_BACKEND:
                     command += ["--model-type", "qwen3_5"]
+                    command += self._schedule_flags
                     if self.online:
                         command += ["--schedule-mode", "online"]
                     if self.utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
@@ -317,7 +322,8 @@ class Qwen3ProcessSession:
                 workers = self.ready.get("workers", [])
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
-                                        utilization=self.utilization, online=self.online)
+                                        utilization=self.utilization, online=self.online,
+                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
@@ -526,7 +532,8 @@ class Qwen3ProcessSession:
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
-                                        utilization=self.utilization, online=self.online)
+                                        utilization=self.utilization, online=self.online,
+                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                     if self.shutdown.get("startup_candidate") != self.ready.get("startup_candidate"):
                         raise RuntimeError("Qwen3.5 startup candidate changed during session")
                     if self.shutdown["workers"] != self._workers:

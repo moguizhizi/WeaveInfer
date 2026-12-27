@@ -606,6 +606,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
+ *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -620,11 +621,14 @@ int main(int argc, char **argv) {
     try {
         std::map<std::string, std::string> args;
         for (int i = 1; i < argc; i += 2) {
-            const std::string key = argv[i];
+            std::string key = argv[i];
+            if (key == "--max_batch") key = "--max-batch";
+            if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
+                key != "--max-batch" && key != "--max-batched-tokens" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
@@ -678,6 +682,14 @@ int main(int argc, char **argv) {
         }
 
         ProcessGroupOptions options;
+        const auto batch = args.count("--max-batch") ? ParseScheduleLimit("--max_batch", args.at("--max-batch")) : -1;
+        const auto tokens = args.count("--max-batched-tokens") ?
+            ParseScheduleLimit("--max_batched_tokens", args.at("--max-batched-tokens")) : -1;
+        if (!args.count("--model-type") && (args.count("--max-batch") || args.count("--max-batched-tokens")))
+            throw std::invalid_argument("schedule limits require the Qwen3.5 TP1 process backend");
+        if (batch > 1)
+            throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
+
         auto scheduleMode = ScheduleMode::Offline;
         if (args.count("--schedule-mode")) {
             const auto &mode = args.at("--schedule-mode");
@@ -741,13 +753,14 @@ int main(int argc, char **argv) {
             if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
             const auto &gpu = hardware.front();
             const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
-            // 显式进程入口当前仅调度一个活动请求。初始档位只约束单轮计算量，不提前开放多请求。
-            const auto chunkLimit = std::min(chunk ? chunk : 2048u, initial.maxBatchedTokens);
+            // 当前 TP1 Eager 路径允许单 Token 的 Prefill。候选并发数不代表已开放的活动名额。
+            const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
+            const auto chunkLimit = std::min(chunk ? chunk : 2048u, candidate.maxBatchedTokens);
             resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunkLimit, utilization);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
                 {"device_total_bytes", std::to_string(gpu.deviceTotal)},
-                {"max_batch", int(initial.maxBatch)}, {"max_batched_tokens", int(initial.maxBatchedTokens)}};
+                {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
             // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。

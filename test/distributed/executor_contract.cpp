@@ -351,6 +351,7 @@ void CheckCounts(const std::string &name) {
     request.Enqueue();
     request.Admit();
     for (size_t rank = 0; rank < 2; ++rank) {
+        request.AllocationSubmitted(key, rank);
         request.Allocated(key, rank);
         request.Execute(rank, Phase::Prefill);
     }
@@ -622,6 +623,7 @@ void CheckFinish(const std::string &name) {
     }
 
     request.Admit();
+    request.AllocationSubmitted(key, 0);
     request.Allocated(key, 0);
     request.Execute(0, Phase::Prefill);
     if (name == "finish_empty") {
@@ -728,8 +730,121 @@ void CheckFinishSession(const std::string &name) {
     Require(ends == 1);
 }
 
+/**
+ * 模拟同一请求的两个 Worker 分别返回分配、在途访问与回收证据。只操作正式生命周期记录。
+ * @param name 决定第二张卡的响应时序及故障，第一张卡先行归还。
+ */
+void CheckWorkerResource(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Resource = RequestLifecycle::Resource;
+    RequestLifecycle request({1}, 2);
+    const auto key = request.Key();
+    const RequestKey stale{key.uuid, key.generation + 1};
+    request.Enqueue();
+    request.Admit();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    Reject([&] { request.Allocated(key, 0); });
+    request.AllocationSubmitted(key, 1);
+    Reject([&] { request.AllocationSubmitted(key, 1); });
+    request.Execute(0, Phase::Prefill);
+    Reject([&] { request.Execute(1, Phase::Prefill); });
+    Reject([&] { request.Lost(stale, 1); });
+    Reject([&] { request.Allocated(stale, 1); });
+    Require(request.Status() == State::Running && request.Reason() == FinishReason::NONE);
+
+    if (name == "resource_lost_allocation") {
+        request.Lost(key, 1);
+        Require(request.Reason() == FinishReason::ERROR && request.ResourceAt(1) == Resource::Unknown);
+    } else {
+        if (name != "resource_late_allocation" && name != "resource_rejected") request.Allocated(key, 1);
+        request.Finish(FinishReason::CANCELLED);
+    }
+
+    Require(request.ResourceAt(0) == Resource::InUse && !request.CurrentPhase());
+    Reject([&] { request.Released(key, 0); });
+    Reject([&] { request.VerifiedReleased(key, 0); });
+    request.Quiescent(key, 0);
+    Require(request.ResourceAt(0) == Resource::Quiescent);
+    Require(request.Released(key, 0) && !request.Released(key, 0));
+    request.Lost(key, 0);
+    Require(request.ResourceAt(0) == Resource::Released && request.Status() == State::Finishing);
+    Reject([&] { request.AllocationSubmitted(key, 0); });
+
+    if (name == "resource_rejected") {
+        request.AllocationRejected(key, 1);
+        Require(request.ResourceAt(1) == Resource::Unallocated);
+        Reject([&] { request.Allocated(key, 1); });
+    } else if (name == "resource_late_allocation") {
+        request.Allocated(key, 1);
+        Reject([&] { request.Execute(1, Phase::Prefill); });
+        request.Quiescent(key, 1);
+        Require(request.Released(key, 1));
+    } else if (name == "resource_draining") {
+        request.Draining(key, 1);
+        Require(request.ResourceAt(1) == Resource::Draining);
+        Reject([&] { request.Released(key, 1); });
+        Reject([&] { request.VerifiedReleased(key, 1); });
+        request.Quiescent(key, 1);
+        Reject([&] { request.Draining(key, 1); });
+        Require(request.Released(key, 1));
+    } else {
+        if (name == "resource_lost_release") request.Quiescent(key, 1);
+        request.Lost(key, 1);
+        Require(request.ResourceAt(1) == Resource::Unknown && request.Status() == State::Finishing);
+        Reject([&] { request.Allocated(key, 1); });
+        Reject([&] { request.AllocationRejected(key, 1); });
+        Reject([&] { request.Released(key, 1); });
+        Reject([&] { request.VerifiedReleased(stale, 1); });
+        Reject([&] { request.Quiescent({{2}, 1}, 1); });
+        if (name == "resource_lost_release") {
+            Require(request.VerifiedReleased(key, 1) && !request.VerifiedReleased(key, 1));
+        } else {
+            if (name == "resource_resume_drain") {
+                request.Draining(key, 1);
+                Require(request.ResourceAt(1) == Resource::Draining);
+            } else {
+                Require(name == "resource_lost_allocation");
+            }
+            request.Quiescent(key, 1);
+            Require(request.Released(key, 1));
+        }
+    }
+
+    Require(request.Status() == State::Finished);
+    Require(request.Reason() == (name == "resource_lost_allocation" ? FinishReason::ERROR : FinishReason::CANCELLED));
+}
+
+/** 验证初始化结果未知时无法复用原会话，不自动重试初始化或发送无依据的回收命令。 */
+void CheckUnconfirmedAllocation(bool fused) {
+    GenerationBackend backend;
+    backend.ranks = 2;
+    backend.fusedPrefill = fused;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    unsigned calls = 0;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) -> std::optional<ExecutorReply> {
+        ++calls;
+        Require(cmd.op == (fused ? ExecutorOp::ExecuteBatch : ExecutorOp::BeginRequest));
+        throw std::runtime_error("allocation reply lost");
+    };
+    ProcessGeneration session(std::move(backend));
+    auto start = [&] { session.Generate({1}, GenerationOptions{}, "", false, {}, {}); };
+    try {
+        start();
+        throw std::runtime_error("missing allocation reply accepted");
+    } catch (const std::runtime_error &e) {
+        Require(std::string(e.what()) == "allocation reply lost");
+    }
+
+    Reject([&] { session.RequireIdle(); });
+    Reject(start);
+    Require(calls == 1 && !session.CleanupFailure());
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name == "allocation_split" || name == "allocation_fused") return CheckUnconfirmedAllocation(name == "allocation_fused");
+    if (name.rfind("resource_", 0) == 0) return CheckWorkerResource(name);
     if (name.rfind("finish_", 0) == 0) return CheckFinish(name);
     if (name.rfind("session_", 0) == 0) return CheckFinishSession(name);
     if (name.rfind("counts_", 0) == 0) return CheckCounts(name);
@@ -799,9 +914,11 @@ void Run(const std::string &name) {
         RequestLifecycle r(key.uuid, 2);
         r.Enqueue();
         r.Admit();
+        r.AllocationSubmitted(key, 0);
         r.Allocated(key, 0);
         r.Execute(0, Phase::Prefill);
         Reject([&] { r.Execute(1, Phase::Prefill); });
+        r.AllocationSubmitted(key, 1);
         r.Allocated(key, 1);
         r.Execute(1, Phase::Prefill);
         r.Execute(0, Phase::Decode);
@@ -811,7 +928,7 @@ void Run(const std::string &name) {
         r.Quiescent(key, 0);
         r.Released(key, 0);
         r.Released(key, 0);
-        r.Lost(1);
+        r.Lost(key, 1);
         Require(r.Status() == RequestLifecycle::State::Finishing && r.Reason() == FinishReason::EOS &&
                 r.ResourceAt(1) == RequestLifecycle::Resource::Unknown);
         Reject([&] { r.Quiescent({key.uuid, 2}, 1); });

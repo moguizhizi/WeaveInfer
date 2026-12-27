@@ -113,7 +113,7 @@ flowchart TD
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
 | Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。当前 Worker 同步取回 ID，设备端直接衔接和多卡广播属于阶段 7。显存管理器先托管采样缓冲，权重和页池独立管理 |
-| 资源归还 | C++ 在本卡确认访问结束后销毁上下文，核对全注意力层 K、V 页池，再发回执 | Qwen3.5 关闭前缀复用时核对本次归还页及其他活动请求的引用，最后一份占用归还后才检查整池空闲。见[请求级缓存索引](#qwen35-request-index) |
+| 资源归还 | C++ 在本卡确认访问结束后核对归属，销毁指定上下文，再核对物理页池后发回执 | Qwen3.5 关闭前缀复用时检查独占的线性状态和 K、V 页，保留其他活动请求的引用。见[单卡请求回收](#qwen35-request-release) |
 | 其他入口与平台 | 旧 Qwen3、Qwen2 MoE 进程指令保留。量化、多模态、CPU 混合、非 CUDA、DP/EP 和 PD 仍依赖各自原有路径 | 覆盖模型工厂、服务、直接调用、打包与动态库依赖后，再按阶段 9、10 切换和删除 |
 | 构建与验收 | CMake 声明原生目标。Bash 后台启动，Python 调用已有产物、比对并归档 | [主机侧构建](../../project/TODO.md#tp-04a1)与 [CUDA 构建](../../project/TODO.md#tp-04a2)分别留证。任一失败均保留原始日志 |
 
@@ -129,7 +129,7 @@ test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --ar
 - 主机侧控制契约共 50 例。公共协调流程占 9 例。1 例由 C++ 检查公共协议的分块、设备采样 ID 和收尾顺序。另 8 例由 C++ 正式进程组连接两个 Python 协议对端，覆盖固定种子采样、EOS、回调异常、生成中取消、回载取消、过期应答、收尾异常和借用已有组。对端只模拟控制消息和固定 FP32 分片，不能用来判断 GPU 数值正确性。
 - 其余 41 例中，8 例由 Python 枚举、C++ 通过兼容入口调用记录型执行器，核对七项操作、无状态诊断、回载取消与复用、计算失败、批次代次、分片范围、采样步和回收代次。另有 8 例使用固定的两层小模型文件，覆盖单文件、分片、截断、索引错配、非法类型、三维卷积轴序、缺失输出头和重复配置字段。其余检查消息截断、身份和步号错误、回收确认、重复消费、状态转换与跨卡收包。故障夹具令 Rank 0 只发送部分帧头，Rank 1 发出完整错误后保持存活，检查协调器能否在共同超时前报告 Rank 1 的错误。
 - Qwen3 正式 Worker 另用原有进程解码、前缀和生成回归，核对首个输出、跨页 Decode、图回放、活动请求清缓存、回载取消、重复收尾、卸载及重载。主机夹具不执行 GPU 计算，不能作为 [TP-04B17](../../project/TODO.md#tp-04b17) 和 [TP-04B18](../../project/TODO.md#tp-04b18) 的正式验收。
-- Qwen3.5 GPU 侧共 12 例，含[常驻实例层序检查](#qwen35-layer-plan)。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
+- Qwen3.5 GPU 侧共 14 例，含[常驻实例层序检查](#qwen35-layer-plan)及[逐请求归还和首段状态对照](#qwen35-request-release)。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
 - 报告按运行目录保存，核对 `exit_code`、`summary.json`、原始输出和各用例接受等级。控制用例通过不代表 GPU 通过，单卡通过也不能替代多卡、HTTP、并发、性能或发行包验收。
 
 <a id="qwen2-moe-compat"></a>
@@ -454,4 +454,28 @@ test/distributed/launch_qwen35_process.sh --counts-only --build "$BUILD" --model
 test/distributed/launch_qwen35_process.sh --cache-failure-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --cache-failure-only --host-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --cache-failure-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```
+
+<a id="qwen35-request-release"></a>
+
+### 4.15 单卡请求状态隔离与回收
+
+[TP-04E](../../project/TODO.md#tp-04e) 验证同一常驻 Qwen3.5 稠密 TP1 Worker 串行处理多个请求时的资源归属。每个请求独占可写状态，结束时只归还自己的页和槽位。本卡模型权重和页池继续常驻，卸载后才销毁。前缀共享仍关闭。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp) | C++ 在现有 CUDA 设备完成检查后，核对请求代次、有效长度、每层页表、卷积与递归缓冲区的独占性。检查失败时隔离 Worker，禁止按可疑页表归还。正常时销毁指定上下文，核对剩余占用再发回执。重复收尾沿用原回执 |
+| [页池检查](../../src/distributed/qwen35_cache_state.h) | C++ 在本卡逐池持锁，检查每个物理页都恰好归属一个活动请求或一个空闲列表，引用数分别为 1 或 0。逻辑页数按请求计算，不能累加各层的 K、V 页数 |
+| [常驻会话](../../test/distributed/run_qwen35_process.py) | Python 经正式工厂加载一次。C++ Worker 沿用 CUDA C++ 前向和贪心采样。测试显式设置 `WEAVEINFER_QWEN35_RELEASE_TRACE_DIR`，每个上下文只采集首个分块的有效张量，回收成功后记录 UUID、代次、上下文、结束原因、有效长度、归还页数及剩余占用。正常服务默认关闭 |
+| [记录核对](../../test/distributed/qwen35_release.py) | Python 核对协调器结果、真实层序、回收时点和卸载结果。NumPy 按逻辑形状还原并比较同输入首块的 FP16 K、V、卷积窗口与递归矩阵。张量差异单独报告 WARNING，缺失、错位、非法形状和非有限值判失败。生成结果继续使用三级比对 |
+| [主机检查](../../test/distributed/qwen35_index_check.cpp)和[合成记录](../../test/distributed/run_qwen35_release.py) | C++ 直接检查物理页归属。Python 构造正常和损坏记录，验证判定规则。Bash 分批后台启动，记录退出码和证据 |
+
+常驻会话先执行短 A、跨页长 B、原短 A。然后在准入前取消一次，确认没有分配上下文。再次执行 B，在收到首个输出后发出取消，再运行 A 并检查 EOS 结束。取消时可能刚完成一次尚未交付采样结果的前向，要求实际层序和回收长度一致。每次完成后都应没有活动请求占用，允许后续请求复用已归还的物理页。
+
+下列命令依次验证合成记录、已有的主机检查程序和正式 GPU 常驻入口。计算失败导致 Worker 隔离的独立进程验证见[第 4.14 节](#qwen35-cache-failure)。批次换序和同批退出分别见 [TP-04E1](../../project/TODO.md#tp-04e1)、[TP-04E2](../../project/TODO.md#tp-04e2)。
+
+```bash
+test/distributed/launch_qwen35_process.sh --release-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --release-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```

@@ -379,7 +379,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已接稠密 TP1 缓存失效和 Worker 隔离，已写三组故障注入 | 待编译及设备验证 | 未验收 | 首块、第二块 Prefill 和首次 Decode 部分写入失败后不确认、不重试、不导出失败段。跨请求前缀快照尚未启用 |
 | [TP-04D9a](#tp-04d9a) | [部分写入故障记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-failure) | Python 核对故障位置、执行进度、输入和隔离证据 | 24/24 通过 | 验收成功 | 仅合成记录，含三组预期故障和 21 组错误证据 |
 | [TP-04D9b](#tp-04d9b) | [缓存失效与续算保护](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-failure) | 已补充五组 C++ 主机用例 | 待编译及运行 | 未验收 | 写入前拒绝不损坏原状态，写入中断后不得用旧进度重试 |
-| [TP-04E](#tp-04e) | Qwen3.5 单卡请求状态隔离与回收 | 已接同步归还和逐层页池核对，已写取消与复用用例 | 待验证 | 未验收 | 连续请求、取消及失败后核对 KV、卷积历史和递归状态 |
+| [TP-04E](#tp-04e) | [Qwen3.5 单卡请求状态隔离与回收](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-release) | 已接销毁前后归属核对、常驻会话及取消后复用检查 | 待编译及设备验证 | 未验收 | 核对 A/B/A、取消、EOS 和卸载的逐请求归还记录。执行故障隔离见 [TP-04D9](#tp-04d9) |
+| [TP-04Ea](#tp-04ea) | 单卡请求归还与状态记录判定 | Python 核对合成记录及故障判定 | 36/36 通过 | 验收成功 | 仅合成证据，含取消时在途前向和三组预期张量告警 |
+| [TP-04Eb](#tp-04eb) | 单卡独占 KV 页归属检查 | 已写 12 组 C++ 主机用例 | 待编译及运行 | 未验收 | 核对活动、部分归还、空池、重复归属、遗漏、非法页号和错误引用数 |
+| [TP-04Ec](#tp-04ec) | 连续请求首段缓存对照 | 已接常驻进程首段采集和逐层 FP16 对照 | 待编译及设备验证 | 未验收 | 比较同输入在长请求、取消和复用前后的有效 KV、卷积窗口和递归矩阵 |
 | [TP-04E1](#tp-04e1) | [16.3 批次换序与增减后的请求状态归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-request-isolation) | 已确认每轮按请求 UUID 和资源代次建立映射，待实现 | 待验证 | 未验收 | 逐请求对照单独执行时的进度和输出，核对换序、增减请求及异步结果返回时三类缓存的归属 |
 | [TP-04E2](#tp-04e2) | [16.3 同批请求退出后其他请求续算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-request-isolation) | 已确认按请求隔离清理范围，待实现 | 待验证 | 未验收 | 单个请求结束、取消或发生独立故障时，核对其他请求的共享引用、可写状态及后续输出 |
 | [TP-04F](#tp-04f) | Qwen3.5 进程入口选择 | 已确认复用 [Python 服务进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#python-service)和 [C++ 推理协调进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cpp-coordinator)，采用[一卡一进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#one-worker-per-gpu)，已接稠密 TP1 显式入口 | 待验证 | 未验收 | 核对执行模型、协调进程及每张 GPU 对应的工作进程，未支持组合明确拒绝 |
@@ -1931,6 +1934,20 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04e"></a>
 
 **TP-04E｜状态隔离与回收**　同一常驻工作进程依次执行短、长、原短请求，核对新请求未读取前一请求状态。覆盖取消、执行失败和卸载，区分归还请求引用与释放物理存储。
+
+2026-12-27 补充[单卡回收检查](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-request-release)。在正式会话的 14 个用例中用 `release` 核对逐请求设备执行及归还顺序、剩余页与槽位、取消和卸载结果。涉及已损坏的共享页池时，沿用 [TP-04D9](#tp-04d9) 的独立故障进程验证。
+
+<a id="tp-04ea"></a>
+
+**TP-04Ea｜单卡请求归还与状态记录判定**　2026-12-27 [Python 合成记录](../test/distributed/run_qwen35_release.py)目录 `20261227T102340Z_qwen35_release_fb2bffcc`，退出码 0。覆盖两种取消到达时机、错误归属、进度、页数、提前或重复归还及不完整张量等。三个刻意改动单个元素的用例保留 WARNING，未执行原生或 GPU 推理。
+
+<a id="tp-04eb"></a>
+
+**TP-04Eb｜单卡独占 KV 页归属检查**　[C++ 主机用例](../test/distributed/qwen35_index_check.cpp)直接调用[本卡页归属检查](../src/distributed/qwen35_cache_state.h)，对照活动请求页、两个可分配列表和逐页引用数。范围限关闭共享前缀时的单池检查。
+
+<a id="tp-04ec"></a>
+
+**TP-04Ec｜连续请求首段缓存对照**　[常驻进程入口](../test/distributed/run_qwen35_process.py)的 `initial_state` 用例通过[逐层检查器](../test/distributed/qwen35_release.py)按 UUID、代次、上下文和实际输入核对六份首段记录。只比较相同输入，保留首次分歧及各层数值统计。生成 Token 另按既有规则与线程模型对照。
 
 <a id="tp-04e1"></a>
 

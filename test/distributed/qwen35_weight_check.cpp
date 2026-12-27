@@ -68,7 +68,8 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     SetCudaEmbedding(true);
     setenv("WEAVEINFER_WORKER_WEIGHT_READERS", std::to_string(readers).c_str(), 1);
     Qwen3_5Model model;
-    qwen35::LoadWeights(model, layout, device);
+    uint64_t weightBytes = 0;
+    qwen35::LoadWeights(model, layout, device, SIZE_MAX, weightBytes);
     const auto order = CheckLayerPlan(model, layout.config.layers);
     const auto &weights = model.weight.weight;
     const auto &input = weights.at(Qwen3_5Model::language_prefix + "embed_tokens.weight");
@@ -77,6 +78,7 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
     if (head.isFake != tied || (input.cudaData == head.cudaData) != tied || head.dims != input.dims)
         throw std::runtime_error("incorrect LM head alias");
 
+    uint64_t observed = 0;
     for (const auto &t : layout.targets) {
         const auto &actual = weights.at(t.name);
         if (actual.dims != std::vector<int>(t.shape.begin(), t.shape.end()) ||
@@ -90,7 +92,9 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int device, s
             throw std::runtime_error("device readback failed: " + t.name);
         }
         Save(out, t, bytes);
+        observed += bytes.size();
     }
+    if (!observed || observed != weightBytes) throw std::runtime_error("incorrect resident weight bytes");
     int runtime = 0;
     if (cudaRuntimeGetVersion(&runtime) != cudaSuccess) throw std::runtime_error("CUDA version unavailable");
     std::cout << "{\"status\":\"PASS\",\"backend\":\"process/device-weights\",\"cuda_runtime\":" << runtime

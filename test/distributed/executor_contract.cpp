@@ -1,5 +1,6 @@
 // 公共执行器协议与生命周期的主机侧契约检查。每次只运行指定用例，无需 CUDA 设备。
 #include "distributed/executor_protocol.h"
+#include "distributed/worker_budget.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
@@ -197,7 +198,7 @@ public:
         cancelled = p.cancelled && p.cancelled();
         progress = cancelled ? 0 : 4;
         calls.push_back("begin");
-        return Completion<BeginInfo>(BeginInfo{key, 42, progress, {}, cancelled});
+        return Completion<BeginInfo>(BeginInfo{key, 42, progress, {}, cancelled, "test.context"});
     }
 
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
@@ -242,7 +243,7 @@ public:
         calls.push_back(cancelled ? "cancel" : "end");
         live = false;
         if (test == "qwen3_stale_release") ++p.key.generation;
-        return Completion<ReleaseInfo>(ReleaseInfo{p.key, {}, {}});
+        return Completion<ReleaseInfo>(ReleaseInfo{p.key, {{"test.context", 42}}, {}});
     }
 
     Result<StateSnapshot> QueryState(const StateQuery &q) const override {
@@ -346,13 +347,14 @@ void CheckQwen3(const std::string &name) {
  * @param name 指定提前一轮、重复事件、错误归属、收尾丢弃、恢复起点或非法范围检查。
  */
 void CheckCounts(const std::string &name) {
-    RequestLifecycle request({1}, 2);
+    RequestLifecycle request({1}, 2, name == "counts_range" ? UINT32_MAX : 6);
     const auto key = request.Key();
     request.Enqueue();
     request.Admit();
     for (size_t rank = 0; rank < 2; ++rank) {
+        request.AllocationSubmitted(key, rank);
         request.Allocated(key, rank);
-        request.Execute(rank, Phase::Prefill);
+        request.Execute(key, rank, Phase::Prefill);
     }
     auto check = [&](uint32_t planned, uint32_t computed, uint64_t generated) {
         const auto counts = request.Counts();
@@ -436,6 +438,7 @@ void CheckCounts(const std::string &name) {
         Require(!request.ForwardCompleted(first, 4) && !request.ForwardCompleted(last, 6));
         Require(request.Sampled(key, 1) && !request.Sampled(key, 1));
         check(7, 6, 1);
+        for (size_t rank = 0; rank < 2; ++rank) request.Execute(key, rank, Phase::Decode);
         Require(request.ForwardCompleted(decode, 7) && !request.ForwardCompleted(decode, 7));
         Require(!request.Sampled(key, 1) && request.Sampled(key, 2));
         check(7, 7, 2);
@@ -444,7 +447,7 @@ void CheckCounts(const std::string &name) {
     Require(name == "counts_ahead");
     Require(request.Sampled(key, 1));
     check(7, 6, 1);
-    for (size_t rank = 0; rank < 2; ++rank) request.Execute(rank, Phase::Decode);
+    for (size_t rank = 0; rank < 2; ++rank) request.Execute(key, rank, Phase::Decode);
     Require(request.ForwardCompleted(decode, 7));
     check(7, 7, 1);
     Require(request.Sampled(key, 2));
@@ -464,6 +467,7 @@ void CheckGenerationChunks() {
         const auto cmd = DecodeCommand(EncodeCommand(command));
         calls.push_back(cmd.op);
         Require(!input.previous);
+        Require(cmd.prefillLimit == (cmd.op == ExecutorOp::LoadModel ? 2u : 0u));
         ExecutorReply reply{4};
         if (cmd.op == ExecutorOp::BeginRequest) {
             Require(cmd.capacity == 4 && cmd.prompt == std::vector<uint32_t>({3, 1, 2}));
@@ -597,8 +601,604 @@ void CheckGeneration(const std::string &name, const std::string &worker) {
     Require(group.LastError().empty() && group.Workers().empty());
 }
 
+/**
+ * 核对同一裁决内的优先级，以及不同裁决之间的不可覆盖约束。
+ * @param name 每次只投递一个指定场景，不引入真实设备依赖。
+ */
+void CheckFinish(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Reason = FinishReason;
+    RequestLifecycle request({1}, 1, 1);
+    const auto key = request.Key();
+    Require(request.Status() == State::Created && request.Reason() == Reason::NONE);
+    if (name == "finish_created") {
+        request.Finish(Reason::CANCELLED);
+        Require(request.Status() == State::Finished && request.Reason() == Reason::CANCELLED);
+        return;
+    }
+
+    request.Enqueue();
+    Require(request.Status() == State::Waiting && request.Reason() == Reason::NONE);
+    if (name == "finish_waiting") {
+        request.Finish(Reason::TIMEOUT);
+        Require(request.Status() == State::Finished && request.Reason() == Reason::TIMEOUT);
+        return;
+    }
+
+    request.Admit();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    request.Execute(key, 0, Phase::Prefill);
+    if (name == "finish_empty") {
+        Require(!request.FinishIfNeeded({}) && !request.FinishIfNeeded({Reason::NONE}));
+        Reject([&] { request.Finish(Reason::NONE); });
+        Reject([&] { request.FinishIfNeeded({Reason::ERROR, static_cast<Reason>(99)}); });
+        Require(request.Status() == State::Running && request.Reason() == Reason::NONE &&
+                request.CurrentPhase() == Phase::Prefill &&
+                request.ResourceAt(0) == RequestLifecycle::Resource::InUse);
+        return;
+    }
+
+    const std::map<std::string, Reason> expected{
+        {"finish_error", Reason::ERROR}, {"finish_cancel", Reason::CANCELLED},
+        {"finish_timeout", Reason::TIMEOUT}, {"finish_eos", Reason::EOS},
+        {"finish_stop", Reason::STOP}, {"finish_length", Reason::LENGTH}};
+    const auto selected = expected.at(name);
+    bool changed = false;
+    if (name == "finish_error")
+        changed = request.FinishIfNeeded({Reason::CANCELLED, Reason::ERROR, Reason::TIMEOUT});
+    if (name == "finish_cancel")
+        changed = request.FinishIfNeeded({Reason::TIMEOUT, Reason::CANCELLED, Reason::CANCELLED});
+    if (name == "finish_timeout")
+        changed = request.FinishIfNeeded({Reason::TIMEOUT, Reason::EOS});
+    if (name == "finish_eos")
+        changed = request.FinishIfNeeded({Reason::LENGTH, Reason::STOP, Reason::EOS});
+    if (name == "finish_stop")
+        changed = request.FinishIfNeeded({Reason::STOP, Reason::LENGTH});
+    if (name == "finish_length")
+        changed = request.FinishIfNeeded({Reason::NONE, Reason::LENGTH});
+
+    Require(changed && request.Status() == State::Finishing && request.Reason() == selected);
+    Require(!request.CurrentPhase() && !request.FinishIfNeeded({Reason::ERROR}));
+    request.Quiescent(key, 0);
+    request.Released(key, 0);
+    request.Finish(Reason::CANCELLED);
+    Require(request.Status() == State::Finished && request.Reason() == selected);
+}
+
+/**
+ * 通过正式生成会话核对采样后同时出现的结束事件，以及归还失败时的双重证据。
+ * @param name 决定观察回调和归还确认的故障点，不改变执行器指令的公共编解码。
+ */
+void CheckFinishSession(const std::string &name) {
+    const std::string uuid = "00112233445546778899aabbccddeeff";
+    const bool cancel = name == "session_cancel_eos" || name == "session_cancel_cleanup";
+    const bool failure = name == "session_observer_cleanup";
+    const bool cleanup = name == "session_eos_cleanup" || name == "session_cancel_cleanup" || failure;
+    Require(cleanup || cancel || name == "session_eos_length");
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    FinishReason sent = FinishReason::NONE;
+    unsigned ends = 0;
+    backend.submit = [&](const ExecutorCommand &command, const GenerationInput &) {
+        const auto cmd = DecodeCommand(EncodeCommand(command));
+        ExecutorReply reply{4};
+        if (cmd.op == ExecutorOp::ExecuteBatch) {
+            reply.computed = cmd.start + cmd.count;
+            reply.token = 2;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            sent = cmd.reason;
+            ++ends;
+            if (cleanup) throw std::runtime_error("release rejected");
+        }
+        return reply;
+    };
+    ProcessGeneration session(std::move(backend));
+    GenerationOptions options;
+    options.maxNewTokens = 1;
+    options.eosTokenIds = {2};
+    bool observed = false;
+    auto observe = [&](uint32_t token, const auto &) {
+        Require(token == 2 && !observed);
+        observed = true;
+        if (failure) throw std::runtime_error("observer stopped");
+    };
+
+    std::string error;
+    bool cancelled = false;
+    try {
+        const auto result = session.Generate({1}, options, uuid, false, observe, [&] { return observed && cancel; });
+        Require(result.finishReason == "eos" && result.tokenIds == std::vector<uint32_t>{2});
+    } catch (const GenerationCancelled &) {
+        cancelled = true;
+    } catch (const std::runtime_error &e) {
+        error = e.what();
+    }
+    Require(observed && ends == 1 && cancelled == cancel);
+    Require(error == (failure ? "observer stopped" : cleanup && !cancel ? "release rejected" : ""));
+    Require(sent == (failure ? FinishReason::ERROR : cancel ? FinishReason::CANCELLED : FinishReason::EOS));
+    const auto fault = session.CleanupFailure();
+    if (!cleanup) {
+        Require(!fault);
+        session.RequireIdle();
+        return;
+    }
+
+    Require(fault && fault->uuid == uuid && fault->generation == 1 && fault->error == "release rejected");
+    Require(fault->finishReason == (failure ? "error" : cancel ? "cancelled" : "eos"));
+    Reject([&] { session.RequireIdle(); });
+    Reject([&] { session.Generate({1}, options, uuid, false, {}, {}); });
+    Require(ends == 1);
+}
+
+/**
+ * 模拟同一请求的两个 Worker 分别返回分配、在途访问与回收证据。只操作正式生命周期记录。
+ * @param name 决定第二张卡的响应时序及故障，第一张卡先行归还。
+ */
+void CheckWorkerResource(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Resource = RequestLifecycle::Resource;
+    RequestLifecycle request({1}, 2, 1);
+    const auto key = request.Key();
+    const RequestKey stale{key.uuid, key.generation + 1};
+    request.Enqueue();
+    request.Admit();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    Reject([&] { request.Allocated(key, 0); });
+    request.AllocationSubmitted(key, 1);
+    Reject([&] { request.AllocationSubmitted(key, 1); });
+    request.Execute(key, 0, Phase::Prefill);
+    Reject([&] { request.Execute(key, 1, Phase::Prefill); });
+    Reject([&] { request.Lost(stale, 1); });
+    Reject([&] { request.Allocated(stale, 1); });
+    Require(request.Status() == State::Running && request.Reason() == FinishReason::NONE);
+
+    if (name == "resource_lost_allocation") {
+        request.Lost(key, 1);
+        Require(request.Reason() == FinishReason::ERROR && request.ResourceAt(1) == Resource::Unknown);
+    } else {
+        if (name != "resource_late_allocation" && name != "resource_rejected") request.Allocated(key, 1);
+        request.Finish(FinishReason::CANCELLED);
+    }
+
+    Require(request.ResourceAt(0) == Resource::InUse && !request.CurrentPhase());
+    Reject([&] { request.Released(key, 0); });
+    Reject([&] { request.VerifiedReleased(key, 0); });
+    request.Quiescent(key, 0);
+    Require(request.ResourceAt(0) == Resource::Quiescent);
+    Require(request.Released(key, 0) && !request.Released(key, 0));
+    request.Lost(key, 0);
+    Require(request.ResourceAt(0) == Resource::Released && request.Status() == State::Finishing);
+    Reject([&] { request.AllocationSubmitted(key, 0); });
+
+    if (name == "resource_rejected") {
+        request.AllocationRejected(key, 1);
+        Require(request.ResourceAt(1) == Resource::Unallocated);
+        Reject([&] { request.Allocated(key, 1); });
+    } else if (name == "resource_late_allocation") {
+        request.Allocated(key, 1);
+        Reject([&] { request.Execute(key, 1, Phase::Prefill); });
+        request.Quiescent(key, 1);
+        Require(request.Released(key, 1));
+    } else if (name == "resource_draining") {
+        request.Draining(key, 1);
+        Require(request.ResourceAt(1) == Resource::Draining);
+        Reject([&] { request.Released(key, 1); });
+        Reject([&] { request.VerifiedReleased(key, 1); });
+        request.Quiescent(key, 1);
+        Reject([&] { request.Draining(key, 1); });
+        Require(request.Released(key, 1));
+    } else {
+        if (name == "resource_lost_release") request.Quiescent(key, 1);
+        request.Lost(key, 1);
+        Require(request.ResourceAt(1) == Resource::Unknown && request.Status() == State::Finishing);
+        Reject([&] { request.Allocated(key, 1); });
+        Reject([&] { request.AllocationRejected(key, 1); });
+        Reject([&] { request.Released(key, 1); });
+        Reject([&] { request.VerifiedReleased(stale, 1); });
+        Reject([&] { request.Quiescent({{2}, 1}, 1); });
+        if (name == "resource_lost_release") {
+            Require(request.VerifiedReleased(key, 1) && !request.VerifiedReleased(key, 1));
+        } else {
+            if (name == "resource_resume_drain") {
+                request.Draining(key, 1);
+                Require(request.ResourceAt(1) == Resource::Draining);
+            } else {
+                Require(name == "resource_lost_allocation");
+            }
+            request.Quiescent(key, 1);
+            Require(request.Released(key, 1));
+        }
+    }
+
+    Require(request.Status() == State::Finished);
+    Require(request.Reason() == (name == "resource_lost_allocation" ? FinishReason::ERROR : FinishReason::CANCELLED));
+}
+
+/** 验证初始化结果未知时无法复用原会话，不自动重试初始化或发送无依据的回收命令。 */
+void CheckUnconfirmedAllocation(bool fused) {
+    GenerationBackend backend;
+    backend.ranks = 2;
+    backend.fusedPrefill = fused;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    unsigned calls = 0;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) -> std::optional<ExecutorReply> {
+        ++calls;
+        Require(cmd.op == (fused ? ExecutorOp::ExecuteBatch : ExecutorOp::BeginRequest));
+        throw std::runtime_error("allocation reply lost");
+    };
+    ProcessGeneration session(std::move(backend));
+    auto start = [&] { session.Generate({1}, GenerationOptions{}, "", false, {}, {}); };
+    try {
+        start();
+        throw std::runtime_error("missing allocation reply accepted");
+    } catch (const std::runtime_error &e) {
+        Require(std::string(e.what()) == "allocation reply lost");
+    }
+
+    Reject([&] { session.RequireIdle(); });
+    Reject(start);
+    Require(calls == 1 && !session.CleanupFailure());
+}
+
+/**
+ * 用两段 Prefill 和首个 Decode 区分计划、实际执行及有效输出。
+ * @param name 只注入指定的边界错误，并确认拒绝后可继续执行正确计划。
+ */
+void CheckPhase(const std::string &name) {
+    RequestLifecycle request({1}, 1, 3);
+    const auto key = request.Key();
+    request.Enqueue();
+    request.Admit();
+    ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+    first.count = 2;
+    if (name == "phase_opening") {
+        first.prompt = {2, 3, 4};
+        Reject([&] { request.Submitted(first, true); });
+        first.count = 3;
+        first.step = 1;
+        Reject([&] { request.Submitted(first); });
+        request.Submitted(first, true);
+        request.AllocationSubmitted(key, 0);
+        Require(request.ForwardCompleted(first, 3));
+        Reject([&] { request.Sampled(key, 1); });
+        request.Allocated(key, 0);
+        request.Execute(key, 0, Phase::Prefill);
+        Require(request.Sampled(key, 1));
+        return;
+    }
+
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    if (name == "phase_direct") {
+        Reject([&] { request.Restored(key, 3); });
+        request.Restored(key, 2);
+        Reject([&] { request.Execute(key, 0, Phase::Decode); });
+        Require(!request.CurrentPhase() && request.Counts().computed == 2);
+    } else {
+        request.Execute(key, 0, Phase::Prefill);
+        if (name == "phase_bounds") {
+            auto invalid = first;
+            invalid.step = 1;
+            Reject([&] { request.Submitted(invalid); });
+            invalid.count = 4;
+            Reject([&] { request.Submitted(invalid); });
+            Require(!request.Counts().planned);
+        }
+        request.Submitted(first);
+        Require(request.ForwardCompleted(first, 2));
+        Require(request.CurrentPhase() == Phase::Prefill && !request.Counts().generated);
+    }
+
+    request.Execute(key, 0, Phase::Prefill);
+    ExecutorCommand tail{ExecutorOp::ExecuteBatch, key};
+    tail.start = 2;
+    tail.count = 1;
+    Reject([&] { request.Submitted(tail); });
+    tail.step = 1;
+    request.Submitted(tail);
+    ExecutorCommand decode{ExecutorOp::ExecuteBatch, key};
+    decode.phase = Phase::Decode;
+    decode.start = 3;
+    decode.count = 1;
+    decode.step = 2;
+    if (name == "phase_ahead") request.Submitted(decode);
+    Require(request.ForwardCompleted(tail, 3));
+    Reject([&] { request.Execute(key, 0, Phase::Decode); });
+    Require(request.Sampled(key, 1));
+    Reject([&] { request.Execute(key, 0, Phase::Prefill); });
+    if (name == "phase_ahead") {
+        Reject([&] { request.ForwardCompleted(decode, 4); });
+    } else {
+        Require(name == "phase_direct" || name == "phase_bounds" || name == "phase_decode");
+        Reject([&] { request.Submitted(decode); });
+    }
+
+    request.Execute(key, 0, Phase::Decode);
+    if (name != "phase_ahead") request.Submitted(decode);
+    Require(request.ForwardCompleted(decode, 4));
+    if (name == "phase_decode") {
+        Reject([&] { request.Execute(key, 0, Phase::Decode); });
+        Require(request.CurrentPhase() == Phase::Decode && request.Counts().generated == 1);
+    }
+    Require(request.Sampled(key, 2));
+    request.Execute(key, 0, Phase::Decode);
+    request.Finish(FinishReason::LENGTH);
+    Require(!request.CurrentPhase());
+}
+
+/**
+ * 检查初始化协议只在重新分配且已生成输出后附加步数，旧帧不受影响。
+ * @param name 指定首次初始化、历史内容、非法进度、损坏消息或回执错配。
+ */
+void CheckHistory(const std::string &name) {
+    RequestLifecycle request({1}, 1, 3);
+    const std::vector<uint32_t> prompt{4, 5, 6};
+    request.Enqueue();
+    Reject([&] { PlanGenerationBegin(request, prompt, {}, 6); });
+    request.Admit();
+    const auto first = PlanGenerationBegin(request, prompt, {}, 6);
+    const auto key = first.key;
+    request.AllocationSubmitted(key, 0);
+    Reject([&] { PlanGenerationBegin(request, prompt, {}, 6); });
+    request.Allocated(key, 0);
+    if (name == "history_initial") {
+        const auto bytes = EncodeCommand(first);
+        Require(bytes.size() == 36 + 4 * prompt.size());
+        const auto decoded = DecodeCommand(bytes);
+        Require(decoded.prompt == prompt && !decoded.step && decoded.key == key && decoded.capacity == 6);
+        auto invalid = first;
+        invalid.step = 1;
+        Reject([&] { EncodeCommand(invalid); });
+        auto suffix = bytes;
+        Put64(suffix, 1);
+        Reject([&] { DecodeCommand(suffix); });
+        return;
+    }
+
+    const std::vector<uint32_t> accepted{0, 7};
+    for (size_t i = 0; i < accepted.size(); ++i) {
+        const auto cmd = PlanGenerationStep(request, 3, false);
+        request.Execute(key, 0, cmd.phase);
+        request.Submitted(cmd);
+        Require(request.ForwardCompleted(cmd, cmd.start + cmd.count) && request.Sampled(key, i + 1));
+    }
+    request.Preempt(key);
+    request.Quiescent(key, 0);
+    Require(request.Released(key, 0));
+    request.Admit();
+    const auto begin = PlanGenerationBegin(request, prompt, accepted, 6);
+    const auto bytes = EncodeCommand(begin);
+    const auto decoded = DecodeCommand(bytes);
+    if (name == "history_input") {
+        Require(bytes.size() == 36 + 5 * 4 + 8 && decoded.key == request.Key() && decoded.key.generation == 2);
+        Require(decoded.prompt == std::vector<uint32_t>({4, 5, 6, 0, 7}) && decoded.step == 2 && decoded.capacity == 6);
+        Require(request.Counts().computed == 0 && request.Counts().generated == 2);
+    } else if (name == "history_count") {
+        Reject([&] { PlanGenerationBegin(request, prompt, {0}, 6); });
+        Reject([&] { PlanGenerationBegin(request, {4, 5, 6, 0}, {7}, 6); });
+        Reject([&] { PlanGenerationBegin(request, prompt, accepted, 4); });
+        auto invalid = begin;
+        invalid.step = invalid.prompt.size();
+        Reject([&] { EncodeCommand(invalid); });
+    } else if (name == "history_wire") {
+        auto damaged = bytes;
+        damaged.pop_back();
+        Reject([&] { DecodeCommand(damaged); });
+        damaged = bytes;
+        damaged.push_back(0);
+        Reject([&] { DecodeCommand(damaged); });
+        for (const uint64_t invalid : {0u, 5u, 6u}) {
+            damaged.resize(bytes.size() - 8);
+            Put64(damaged, invalid);
+            Reject([&] { DecodeCommand(damaged); });
+        }
+    } else {
+        Require(name == "history_receipt");
+        const auto reply = EncodeReply(decoded, ExecutorReply{16, 0, 0, {0, 1, 0}});
+        Require(DecodeReply(begin, reply).usage.slots == 1);
+        auto other = begin;
+        --other.step;
+        Reject([&] { DecodeReply(other, reply); });
+        Reject([&] { DecodeReply(first, reply); });
+    }
+}
+
+/**
+ * 驱动普通生成的正式计划与状态模块，核对安全点、两种资源处理方式和续算步号。
+ * @param name 指定分块、保留、重算、迟到确认或等待期间终止场景，不模拟设备计算。
+ */
+void CheckPreemption(const std::string &name) {
+    using State = RequestLifecycle::State;
+    using Resource = RequestLifecycle::Resource;
+    RequestLifecycle request({1}, 2, 3);
+    request.Enqueue();
+    request.Admit();
+    const auto original = request.Key();
+    auto allocate = [&](size_t rank) {
+        const auto key = request.Key();
+        request.AllocationSubmitted(key, rank);
+        request.Allocated(key, rank);
+    };
+    auto submit = [&](const ExecutorCommand &cmd) {
+        for (size_t rank = 0; rank < 2; ++rank) request.Execute(cmd.key, rank, cmd.phase);
+        request.Submitted(cmd);
+        Require(request.ForwardCompleted(cmd, cmd.start + cmd.count));
+    };
+    allocate(0);
+    Reject([&] { request.Preempt(original); });
+    allocate(1);
+
+    const bool partial = name == "preempt_chunk";
+    const auto first = PlanGenerationStep(request, partial ? 2 : 3, true);
+    Require(first.count == (partial ? 2u : 3u) && first.step == (partial ? 0u : 1u));
+    submit(first);
+    if (!partial) {
+        Reject([&] { request.Preempt(original); });
+        Reject([&] { PlanGenerationStep(request, 1, false); });
+        Require(request.Sampled(original, 1));
+        const auto next = PlanGenerationStep(request, 1, false);
+        Require(next.phase == Phase::Decode && next.start == 3 && next.step == 2);
+        submit(next);
+        Require(request.Sampled(original, 2));
+    }
+
+    const auto before = request.Counts();
+    request.Preempt(original);
+    Require(request.Status() == State::Waiting && !request.CurrentPhase() &&
+            request.Reason() == FinishReason::NONE && request.Key() == original);
+    Reject([&] { PlanGenerationStep(request, 1, false); });
+    Reject([&] { request.Admit(); });
+    if (name == "preempt_retain" || partial) {
+        Reject([&] { request.ConfirmRetained(original, 0, before.computed + 1, before.generated); });
+        request.ConfirmRetained(original, 0, before.computed, before.generated);
+        Reject([&] { request.Admit(); });
+        request.ConfirmRetained(original, 1, before.computed, before.generated);
+        request.Admit();
+        Require(!request.CurrentPhase() && request.Key() == original);
+        Reject([&] { PlanGenerationBegin(request, {4, 5, 6}, {}, 6); });
+        const auto next = PlanGenerationStep(request, 4, false);
+        Require(next.start == before.computed && next.count == 1 && next.step == before.generated + 1 &&
+                next.phase == (partial ? Phase::Prefill : Phase::Decode));
+        submit(next);
+        Require(request.Sampled(original, next.step));
+        request.Preempt(original);
+        Reject([&] { request.Admit(); });
+        return;
+    }
+
+    request.Quiescent(original, 0);
+    Require(request.Released(original, 0));
+    if (name == "preempt_lost") {
+        request.Lost(original, 1);
+        Require(request.Status() == State::Finishing && request.Reason() == FinishReason::ERROR);
+        Reject([&] { request.Admit(); });
+        Require(request.VerifiedReleased(original, 1) && request.Status() == State::Finished);
+        return;
+    }
+    request.ConfirmRetained(original, 1, before.computed, before.generated);
+    Reject([&] { request.Admit(); });
+    request.Draining(original, 1);
+    Reject([&] { request.Admit(); });
+    request.Quiescent(original, 1);
+    Reject([&] { request.Admit(); });
+    if (name == "preempt_cancel") {
+        request.Finish(FinishReason::CANCELLED);
+        Require(request.Released(original, 1) && request.Status() == State::Finished);
+        Require(request.Key() == original && request.Reason() == FinishReason::CANCELLED);
+        Reject([&] { request.Admit(); });
+        return;
+    }
+
+    Require(request.Released(original, 1) && request.Status() == State::Waiting);
+    request.Admit();
+    const auto key = request.Key();
+    Require(key.generation == 2 && key.uuid == original.uuid && !request.CurrentPhase());
+    Require(request.Counts().generated == 2 && !request.Counts().computed && !request.Counts().planned);
+    Require(request.PrefillEnd() == 5 && request.ResourceAt(0) == Resource::Unallocated);
+    allocate(0);
+    Reject([&] { request.Execute(key, 0, Phase::Decode); });
+    Reject([&] { request.Execute(original, 0, Phase::Prefill); });
+    Reject([&] { request.Released(original, 0); });
+    Reject([&] { request.Lost(original, 0); });
+    Reject([&] { request.Sampled(original, 3); });
+    Require(request.Status() == State::Running && request.ResourceAt(0) == Resource::InUse);
+    if (name == "preempt_stale") {
+        request.Execute(key, 0, Phase::Prefill);
+        Reject([&] { request.Execute(key, 1, Phase::Prefill); });
+        return;
+    }
+
+    allocate(1);
+    if (name == "preempt_prefix") request.Restored(key, 3);
+    else Require(name == "preempt_cold");
+    for (uint32_t start = name == "preempt_prefix" ? 3 : 0; start < 5;) {
+        const auto replay = PlanGenerationStep(request, 2, true);
+        const auto count = std::min(2u, 5u - start);
+        start += count;
+        Require(replay.phase == Phase::Prefill && replay.start + count == start && replay.count == count);
+        Require(replay.step == (start == 5 ? 3u : 0u) && replay.trace == (start == 5));
+        submit(replay);
+        Require(request.Counts().generated == 2);
+    }
+    Require(!request.Sampled(key, 2) && request.Sampled(key, 3));
+    const auto next = PlanGenerationStep(request, 2, false);
+    Require(next.phase == Phase::Decode && next.start == 5 && next.step == 4);
+    submit(next);
+    Require(request.Sampled(key, 4));
+}
+
+/**
+ * 核对加载帧的可选显存比例和 Worker 侧上限。只在加载时发送，旧帧长度保持不变。
+ * @param name 独立主机用例名称，错误按实际用例归档。
+ */
+void CheckUtilization(const std::string &name) {
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.modelType = "qwen3_5";
+    cmd.modelDir = "/tmp/model";
+    const auto legacy = EncodeCommand(cmd);
+    if (name == "util_default") {
+        auto load = DecodeCommand(legacy);
+        Require(legacy.size() == 12 + cmd.modelType.size() + cmd.modelDir.size() &&
+                load.requestSlots == 1 && load.gpuMemoryUtilization == 0.9 &&
+                WorkerEngineLimit(101, load.gpuMemoryUtilization) == 90);
+    } else if (name == "util_slots") {
+        cmd.requestSlots = 8;
+        auto frame = EncodeCommand(cmd);
+        auto load = DecodeCommand(frame);
+        Require(frame.size() == legacy.size() + 4 && load.requestSlots == 8 && load.gpuMemoryUtilization == 0.9);
+    } else if (name == "util_cards") {
+        Require(WorkerEngineLimit(24, 0.75) == 18 && WorkerEngineLimit(80, 0.75) == 60);
+    } else if (name == "util_full") {
+        Require(WorkerEngineLimit(SIZE_MAX, 1.0) == SIZE_MAX);
+    } else if (name == "util_wrong_operation") {
+        ExecutorCommand item{ExecutorOp::ExecuteBatch, {{1}, 1}};
+        item.count = 1;
+        item.gpuMemoryUtilization = 0.75;
+        Reject([&] { EncodeCommand(item); });
+        Reject([&] { EncodePlans({item}); });
+    } else if (name == "util_invalid") {
+        cmd.gpuMemoryUtilization = 1.01;
+        Reject([&] { EncodeCommand(cmd); });
+        Reject([&] { WorkerEngineLimit(128, cmd.gpuMemoryUtilization); });
+    } else {
+        cmd.gpuMemoryUtilization = 0.8123456789123456;
+        if (name == "util_combined") cmd.requestSlots = 7;
+        auto frame = EncodeCommand(cmd);
+        Require(frame.size() == legacy.size() + 16);
+        if (name == "util_roundtrip" || name == "util_combined") {
+            auto load = DecodeCommand(frame);
+            Require(load.requestSlots == cmd.requestSlots && load.gpuMemoryUtilization == cmd.gpuMemoryUtilization);
+            Require(EncodeCommand(load) == frame);
+            return;
+        }
+        if (name == "util_marker") frame[legacy.size() + 4] ^= 1;
+        else if (name == "util_truncated") frame.pop_back();
+        else if (name == "util_nonfinite") std::fill(frame.end() - 8, frame.end(), 0xff);
+        else if (name == "util_redundant") {
+            frame.resize(frame.size() - 8);
+            uint64_t bits;
+            std::memcpy(&bits, &kDefaultGpuMemoryUtilization, sizeof(bits));
+            Put64(frame, bits);
+        } else throw std::invalid_argument("unknown utilization case");
+        Reject([&] { DecodeCommand(frame); });
+    }
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("util_", 0) == 0) return CheckUtilization(name);
+    if (name.rfind("history_", 0) == 0) return CheckHistory(name);
+    if (name.rfind("preempt_", 0) == 0) return CheckPreemption(name);
+    if (name.rfind("phase_", 0) == 0) return CheckPhase(name);
+    if (name == "allocation_split" || name == "allocation_fused")
+        return CheckUnconfirmedAllocation(name == "allocation_fused");
+    if (name.rfind("resource_", 0) == 0) return CheckWorkerResource(name);
+    if (name.rfind("finish_", 0) == 0) return CheckFinish(name);
+    if (name.rfind("session_", 0) == 0) return CheckFinishSession(name);
     if (name.rfind("counts_", 0) == 0) return CheckCounts(name);
     if (name == "generation_chunks") return CheckGenerationChunks();
     if (name.rfind("qwen3_", 0) == 0) return CheckQwen3(name);
@@ -657,28 +1257,36 @@ void Run(const std::string &name) {
         registry.Register("fixture", create);
         Reject([&] { registry.Register("fixture", create); });
     } else if (name == "cancel_before_admit") {
-        RequestLifecycle r(key.uuid, 1);
+        RequestLifecycle r(key.uuid, 1, 1);
         r.Enqueue();
         r.Finish(FinishReason::CANCELLED);
         Require(r.Status() == RequestLifecycle::State::Finished && !r.CurrentPhase());
         Reject([&] { r.Admit(); });
     } else if (name == "worker_isolation") {
-        RequestLifecycle r(key.uuid, 2);
+        RequestLifecycle r(key.uuid, 2, 1);
         r.Enqueue();
         r.Admit();
+        r.AllocationSubmitted(key, 0);
         r.Allocated(key, 0);
-        r.Execute(0, Phase::Prefill);
-        Reject([&] { r.Execute(1, Phase::Prefill); });
+        r.Execute(key, 0, Phase::Prefill);
+        Reject([&] { r.Execute(key, 1, Phase::Prefill); });
+        r.AllocationSubmitted(key, 1);
         r.Allocated(key, 1);
-        r.Execute(1, Phase::Prefill);
-        r.Execute(0, Phase::Decode);
-        Reject([&] { r.Execute(0, Phase::Prefill); });
+        r.Execute(key, 1, Phase::Prefill);
+        Reject([&] { r.Execute(key, 0, Phase::Decode); });
+        ExecutorCommand initial{ExecutorOp::ExecuteBatch, key};
+        initial.count = 1;
+        initial.step = 1;
+        r.Submitted(initial);
+        Require(r.ForwardCompleted(initial, 1) && r.Sampled(key, 1));
+        r.Execute(key, 0, Phase::Decode);
+        Reject([&] { r.Execute(key, 0, Phase::Prefill); });
         r.Finish(FinishReason::EOS);
         Reject([&] { r.Released(key, 0); });
         r.Quiescent(key, 0);
         r.Released(key, 0);
         r.Released(key, 0);
-        r.Lost(1);
+        r.Lost(key, 1);
         Require(r.Status() == RequestLifecycle::State::Finishing && r.Reason() == FinishReason::EOS &&
                 r.ResourceAt(1) == RequestLifecycle::Resource::Unknown);
         Reject([&] { r.Quiescent({key.uuid, 2}, 1); });

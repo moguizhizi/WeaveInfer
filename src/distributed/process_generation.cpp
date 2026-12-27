@@ -4,11 +4,37 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <random>
 #include <sys/random.h>
 
 namespace weaveinfer::distributed {
 namespace {
+/** 进度日志与收尾故障使用同一内部 UUID 表示，避免额外分配。 */
+std::array<char, 33> UuidText(const RequestId &uuid) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::array<char, 33> id{};
+    for (size_t i = 0; i < uuid.size(); ++i) {
+        id[2 * i] = hex[uuid[i] >> 4];
+        id[2 * i + 1] = hex[uuid[i] & 15];
+    }
+    return id;
+}
+
+/** 将收尾时锁定的原因转换为服务诊断值，禁止将未裁决的状态报告为已结束。 */
+const char *ReasonText(FinishReason reason) {
+    switch (reason) {
+        case FinishReason::EOS: return "eos";
+        case FinishReason::STOP: return "stop";
+        case FinishReason::LENGTH: return "length";
+        case FinishReason::CANCELLED: return "cancelled";
+        case FinishReason::TIMEOUT: return "timeout";
+        case FinishReason::ERROR: return "error";
+        case FinishReason::NONE: break;
+    }
+    throw std::logic_error("missing generation finish reason");
+}
+
 /**
  * 仅在显式诊断时记录协调器的三个计数边界，不增加 Worker 通信。
  * @param event 提交、汇总前向完成或有效采样事件。
@@ -23,16 +49,11 @@ void TraceCounts(const char *event, const RequestLifecycle &request, const Execu
     }();
     if (!enabled) return;
 
-    constexpr char hex[] = "0123456789abcdef";
     const auto &key = request.Key();
-    char id[33]{};
-    for (size_t i = 0; i < key.uuid.size(); ++i) {
-        id[2 * i] = hex[key.uuid[i] >> 4];
-        id[2 * i + 1] = hex[key.uuid[i] & 15];
-    }
+    const auto id = UuidText(key.uuid);
     const auto counts = request.Counts();
     std::fprintf(stderr, "WEAVEINFER_GENERATION_PROGRESS %s %llu %s %s %u %u %llu %u %u %llu %lld\n",
-                 id, static_cast<unsigned long long>(key.generation), event,
+                 id.data(), static_cast<unsigned long long>(key.generation), event,
                  cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
                  static_cast<unsigned long long>(cmd.step), counts.planned, counts.computed,
                  static_cast<unsigned long long>(counts.generated), static_cast<long long>(token));
@@ -87,8 +108,8 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
 }
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
-                                     const std::string &type, uint32_t chunkSize)
-    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize) {}
+                                     const std::string &type, uint32_t chunkSize, double utilization)
+    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -97,27 +118,72 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 }
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
-                                     const std::string &type, uint32_t chunk)
+                                     const std::string &type, uint32_t chunk, double utilization)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
+    if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
     chunkSize = chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = directory;
     load.modelType = type;
+    load.gpuMemoryUtilization = utilization;
+    // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
+    if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
 }
 
-ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
-    ExecutorCommand compute{ExecutorOp::ExecuteBatch, last->Key()};
-    const auto counts = last->Counts();
+void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
+    const auto cmd = request.PlanPreemptRelease();
+    try {
+        // 通信层已逐项核对释放标记、原代次、进度和零占用。没有应答时绝不恢复预算。
+        group.ExecuteModel(cmd);
+        request.Quiescent(cmd.key, 0);
+        request.Released(cmd.key, 0);
+    } catch (...) {
+        request.Lost(cmd.key, 0);
+        throw;
+    }
+}
+
+ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity) {
+    if (!request.CanInitialize()) throw std::logic_error("request is not awaiting a new allocation");
+    const auto end = request.PrefillEnd();
+    if (prompt.empty() || prompt.size() > end || accepted.size() != end - prompt.size() ||
+        accepted.size() != request.Counts().generated || end > capacity)
+        throw std::invalid_argument("inconsistent generation history");
+
+    ExecutorCommand begin{ExecutorOp::BeginRequest, request.Key()};
+    begin.capacity = capacity;
+    begin.step = accepted.size();
+    begin.prompt.reserve(end);
+    begin.prompt.insert(begin.prompt.end(), prompt.begin(), prompt.end());
+    begin.prompt.insert(begin.prompt.end(), accepted.begin(), accepted.end());
+    return begin;
+}
+
+ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace) {
+    if (!chunkSize || request.Status() != RequestLifecycle::State::Running || request.HasPendingStep())
+        throw std::logic_error("no confirmed generation boundary");
+    const auto counts = request.Counts();
+    const auto end = request.PrefillEnd();
+    if (counts.computed == std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("generation position exhausted");
+
+    ExecutorCommand compute{ExecutorOp::ExecuteBatch, request.Key()};
     compute.start = counts.computed;
-    const bool prefill = compute.start < prompt.size();
+    const bool prefill = compute.start < end;
     compute.phase = prefill ? Phase::Prefill : Phase::Decode;
-    compute.count = prefill ? std::min(chunkSize, uint32_t(prompt.size()) - compute.start) : 1;
-    if (compute.start + compute.count >= prompt.size()) {
+    compute.count = prefill ? std::min(chunkSize, end - compute.start) : 1;
+    if (compute.start + compute.count >= end) {
         compute.step = counts.generated + 1;
         compute.trace = trace;
     }
+    return compute;
+}
+
+ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
+    auto compute = PlanGenerationStep(*last, chunkSize, trace);
     if (backend.fusedPrefill && !compute.start) {
         compute.prompt = prompt;
         compute.capacity = capacity;
@@ -127,10 +193,16 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
 
 bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input) {
     const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
+    const bool opening = batch && backend.fusedPrefill && !cmd.start;
     if (batch) {
-        last->Submitted(cmd);
+        last->Submitted(cmd, opening);
         TraceCounts("submit", *last, cmd);
     }
+    // 分离初始化与旧协议合并首批都可能建立上下文。只有返回明确应答才能解除待确认标记。
+    if (cmd.op == ExecutorOp::BeginRequest || opening) {
+        for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationSubmitted(cmd.key, rank);
+    }
+
     uncertain = true;
     auto reply = backend.submit(cmd, input);
     if (!reply) {
@@ -164,9 +236,24 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     return true;
 }
 
-void ProcessGeneration::Isolate() {
+void ProcessGeneration::Isolate(const RequestKey &key) {
     uncertain = true;
-    for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(rank);
+    for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(key, rank);
+}
+
+std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() const {
+    if (!cleanupError) return std::nullopt;
+
+    const auto &key = last->Key();
+    GenerationCleanupFailure failure{UuidText(key.uuid).data(), key.generation, ReasonText(last->Reason()), {}};
+    try {
+        std::rethrow_exception(cleanupError);
+    } catch (const std::exception &error) {
+        failure.error = error.what();
+    } catch (...) {
+        failure.error = "unknown request cleanup failure";
+    }
+    return failure;
 }
 
 void ProcessGeneration::RequireIdle() const {
@@ -206,7 +293,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
     std::exception_ptr error;
-    auto &request = last.emplace(RequestUuid(uuid), backend.ranks);
+    auto &request = last.emplace(RequestUuid(uuid), backend.ranks, prompt.size());
     request.Enqueue();
     const auto key = request.Key();
     auto allocate = [&] {
@@ -218,10 +305,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
         request.Admit();
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
-            ExecutorCommand begin{ExecutorOp::BeginRequest, key};
-            begin.prompt = prompt;
-            begin.capacity = capacity;
-            Run(begin);
+            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity));
             allocate();
         }
 
@@ -241,7 +325,7 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
                 check();
             }
 
-            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(rank, compute.phase);
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(compute.key, rank, compute.phase);
             if (!opening) Run(compute, input);
             check();
             if (!compute.step) continue;
@@ -259,18 +343,21 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
             result.tokenIds.push_back(token);
             if (observer) observer(token, confirmed.logits);
             // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
-            if (!backend.sample) check();
-            if (std::find(options.eosTokenIds.begin(), options.eosTokenIds.end(), token) != options.eosTokenIds.end())
-                request.Finish(FinishReason::EOS);
-            else if (request.Counts().generated == options.maxNewTokens)
-                request.Finish(FinishReason::LENGTH);
+            const bool cancel = !backend.sample && cancelled && cancelled();
+            const auto &eos = options.eosTokenIds;
+            request.FinishIfNeeded({
+                request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
+                std::find(eos.begin(), eos.end(), token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
+                cancel ? FinishReason::CANCELLED : FinishReason::NONE
+            });
+            if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
         }
     } catch (const GenerationCancelled &) {
-        if (uncertain) Isolate();
+        if (uncertain) Isolate(key);
         else request.Finish(FinishReason::CANCELLED);
         error = std::current_exception();
     } catch (...) {
-        if (uncertain) Isolate();
+        if (uncertain) Isolate(key);
         else request.Finish(FinishReason::ERROR);
         error = std::current_exception();
     }
@@ -286,13 +373,14 @@ GenerationResult ProcessGeneration::Generate(const std::vector<uint32_t> &prompt
                 request.Released(key, rank);
             }
         } catch (...) {
-            Isolate();
+            cleanupError = std::current_exception();
+            Isolate(key);
             if (!error) throw;
         }
     }
     if (error) std::rethrow_exception(error);
     RequireIdle();
-    result.finishReason = request.Reason() == FinishReason::EOS ? "eos" : "length";
+    result.finishReason = ReasonText(request.Reason());
     return result;
 }
 }

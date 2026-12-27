@@ -6,6 +6,20 @@
 
 namespace weaveinfer::distributed::qwen35 {
 
+bool KVLayout::ValidPool(const PagedCacheManager &pool) const {
+    // 物理页按 [页号, 页内位置, 本卡头号, 头内通道] 连续存储。
+    if (pageLen <= 0 || heads <= 0 || width <= 0 ||
+        pool.type != PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE ||
+        pool.dataDevice != DataDevice::CUDA || !pool.cudaData || pool.dataType != DataType::FLOAT16 ||
+        pool.maxPages <= 0 || pool.pageLen != pageLen || pool.dims.size() != 4 ||
+        pool.dims[0] != pool.maxPages || pool.dims[1] != pageLen ||
+        pool.dims[2] != heads || pool.dims[3] != width || pool.strides.size() != 4 ||
+        pool.strides[3] != 1 || pool.strides[2] != uint64_t(width) ||
+        pool.strides[1] != uint64_t(heads) * width || pool.strides[0] != uint64_t(pageLen) * heads * width)
+        return false;
+    return true;
+}
+
 bool KVLayout::Valid(const Data &cache, int end) const {
     const auto *pool = cache.pagedKVCacheData;
     if (!pool || end <= 0 || pageLen <= 0 || heads <= 0 || width <= 0 ||
@@ -15,17 +29,9 @@ bool KVLayout::Valid(const Data &cache, int end) const {
         cache.pageIndex.size() != size_t((end - 1) / pageLen + 1) ||
         cache.lastPageLen != (end - 1) % pageLen + 1) return false;
 
-    // 物理页按 [页号, 页内位置, 本卡头号, 头内通道] 连续存储。
-    if (pool->type != PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE ||
-        pool->dataDevice != DataDevice::CUDA || !pool->cudaData || pool->dataType != cache.dataType ||
-        pool->maxPages <= 0 || pool->pageLen != pageLen || pool->dims.size() != 4 ||
-        pool->dims[0] != pool->maxPages || pool->dims[1] != pageLen ||
-        pool->dims[2] != heads || pool->dims[3] != width || pool->strides.size() != 4 ||
-        pool->strides[3] != 1 || pool->strides[2] != uint64_t(width) ||
-        pool->strides[1] != uint64_t(heads) * width || pool->strides[0] != uint64_t(pageLen) * heads * width)
-        return false;
+    if (!ValidPool(*pool)) return false;
 
-    // 当前单卡各请求合计最多 16 个活动页。页号可以不连续，同一张活动页表不能重复指向同一物理页。
+    // 单个请求最多持有 16 页。物理页号可超出该范围，但同一张活动页表不能重复引用。
     for (auto it = cache.pageIndex.begin(); it != cache.pageIndex.end(); ++it) {
         if (*it < 0 || *it >= pool->maxPages || std::find(cache.pageIndex.begin(), it, *it) != it)
             return false;

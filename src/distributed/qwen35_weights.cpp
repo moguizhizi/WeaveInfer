@@ -88,7 +88,8 @@ Data &AllocateTarget(WeightMap &weights, const DenseTarget &target, uint64_t byt
 }
 } // namespace
 
-std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device) {
+std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device,
+                                    uint64_t limit, uint64_t &weightBytes) {
     const auto readers = ReaderCount();
     if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
     Configure(model, layout.config);
@@ -97,7 +98,7 @@ std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layo
     for (const auto &target : layout.targets) {
         const auto before = required;
         for (const auto &part : target.parts)
-            required = checkpoint::ReserveWeight("Qwen3.5", part, required, SIZE_MAX, SIZE_MAX, true, target.fp32);
+            required = checkpoint::ReserveWeight("Qwen3.5", part, required, SIZE_MAX, limit, true, target.fp32);
         capacities.push_back(required - before);
     }
     // 预热还会迁移归一化权重，提前计入常驻总量。绑定的 LM Head 只计一次。
@@ -139,6 +140,7 @@ std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layo
         head.weightType = WeightType::LINEAR;
     }
     model.OnModelWeightsLoaded();
+    weightBytes = required;
     return receipt;
 }
 } // namespace weaveinfer::distributed::qwen35

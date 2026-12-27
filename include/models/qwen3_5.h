@@ -89,6 +89,14 @@ namespace weaveinfer {
         void BindProcessLayerPlan(const std::string &order);
 
         /**
+         * 获取稠密进程单卡正式前向所用的全注意力池编号，供预热后核对和重建页池。
+         * @param layer 当前模型的零基层号。
+         * @param key 为真时取 K 池，否则取 V 池。
+         * @return 本实例在当前 Worker 内的池编号。尚未预热或层类型不符时抛异常。
+         */
+        int ProcessKVPoolIndex(int layer, bool key) const;
+
+        /**
          * 查询本层的注意力类型，进程实例直接读取加载计划，线程实例沿用权重判定。
          * @param layer 从零开始的模型层号。
          * @return 线性注意力返回 true，全注意力返回 false。

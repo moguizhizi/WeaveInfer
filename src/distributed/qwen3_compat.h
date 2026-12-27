@@ -92,7 +92,7 @@ public:
         if (prefixCache) params.restore = RestorePlan{length - 1, {}};
         auto begin = executor->BeginRequest(std::move(params));
         active = sync_worker::Completed(begin);
-        if (!(active->key == key) || !active->context || active->restoredTokens >= length ||
+        if (!(active->key == key) || !active->context || active->contextPool.empty() || active->restoredTokens >= length ||
             (!prefixCache && active->restoredTokens))
             throw std::runtime_error("unexpected Qwen3 initialization result");
         if (active->cancelled) throw Qwen3GenerationCancelled();
@@ -145,7 +145,7 @@ public:
     void End() {
         if (!active) return;
         auto release = executor->EndRequest({active->key, active->cancelled ? FinishReason::CANCELLED : FinishReason::STOP});
-        if (!(sync_worker::Completed(release).key == active->key))
+        if (!sync_worker::ContextReturned(*active, sync_worker::Completed(release)))
             throw std::runtime_error("mismatched Qwen3 release");
         active.reset();
         computed = 0;

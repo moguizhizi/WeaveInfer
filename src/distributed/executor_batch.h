@@ -13,8 +13,55 @@ struct ActiveRequest {
     BeginInfo begin;                ///< 本次分配的身份、上下文和已确认占用，不随批次换序移动。
     uint32_t computed{};            ///< 已确认的连续输入长度，提交计算时不提前推进。
     std::optional<uint32_t> sample; ///< 本请求上一步采样 ID，零也是合法 ID，尚未采样时为空。
+    uint64_t accepted{};           ///< 初始取已接受的历史输出数，采样成功后才更新，重算中间段不变。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
+
+/**
+ * 确认本次分配已归还后，撤销 Worker 对其上下文、采样结果和进度的引用。
+ * @param active 本卡活动请求表。只有已收到完整归还凭证的当前代次可以移除。
+ * @param expected 原指令的请求 UUID 和代次。
+ * @param receipt 执行器核实后返回的本次归还或已保存的历史成功记录。
+ * @return 首次移除返回 true。已移除或已换代的重复确认返回 false。回执冲突时保留原表并抛异常。
+ */
+inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, const ReleaseInfo &receipt) {
+    if (!(receipt.key == expected) || !expected.generation || expected.uuid == RequestId{} ||
+        receipt.returned.empty())
+        throw std::runtime_error("invalid release receipt");
+    const auto found = active.find(expected.uuid);
+    if (found == active.end()) return false;
+
+    const auto &begin = found->second.begin;
+    if (begin.key.generation > expected.generation) return false;
+    if (!ContextReturned(begin, receipt)) throw std::runtime_error("release context mismatch");
+    active.erase(found);
+    return true;
+}
+
+/**
+ * 独立提交一次抢占释放。旧代或已移除的请求只能由执行器的历史回执证明已释放。
+ * @param active 本卡活动上下文，核对成功前不撤销本代引用。
+ * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
+ * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
+ */
+inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
+    const auto found = active.find(release.key.uuid);
+    if (found != active.end()) {
+        const auto &req = found->second;
+        if (req.begin.key.generation < release.key.generation ||
+            (req.begin.key == release.key &&
+             (req.computed != release.point.computed || req.accepted != release.point.accepted)))
+            throw std::runtime_error("unexpected preemption boundary");
+    }
+
+    BatchInput input;
+    input.release = release;
+    auto submission = Require(executor.ExecuteBatch(std::move(input)));
+    auto report = Completed(submission.completion);
+    if (submission.logits || !report.items.empty() || !report.release)
+        throw std::runtime_error("missing or mixed preemption receipt");
+    ConfirmRelease(active, release.key, *report.release);
+}
 
 /**
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
@@ -29,7 +76,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
-        if (found == active.end() || !(found->second.begin.key == cmd.key) ||
+        if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
             !found->second.begin.context || cmd.start != found->second.computed)
             throw std::runtime_error("invalid worker execution key or position");
 
@@ -65,7 +112,8 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
         return item.sampleStep.has_value();
     }));
-    if (items.empty() || items.size() > kMaxLocalRequests || report.items.size() != items.size() ||
+    if (submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
+        report.items.size() != items.size() ||
         bool(logits) != bool(rows))
         throw std::runtime_error("unexpected completed batch");
     if (logits && (!vocab || logits->rows.size() != rows || logits->vocabBegin || logits->vocabCount != vocab ||
@@ -122,7 +170,10 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         auto &req = *targets[i];
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
-        if (items[i].sampleStep) req.sample = replies[i].token;
+        if (items[i].sampleStep) {
+            req.sample = replies[i].token;
+            req.accepted = *items[i].sampleStep;
+        }
     }
     return replies;
 }

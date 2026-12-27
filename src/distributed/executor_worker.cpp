@@ -9,7 +9,7 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
+ExecutorWorker::ExecutorWorker(int device) : device(device), memory(CudaMemoryDriver(device)) {
     RegisterQwen35Dense(registry);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
 }
@@ -58,7 +58,7 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(const std::vector<ExecutorCom
 }
 
 std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payload) {
-    if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch)) {
+    if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw std::runtime_error("no model loaded");
         const auto plans = protocol::DecodePlans(payload);
         return protocol::EncodePlanReplies(plans, Execute(plans));
@@ -72,14 +72,50 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (executor || !active.empty()) throw std::runtime_error("model already loaded");
             auto candidate = Require(registry.Create(cmd.modelType));
             LoadParams params{cmd.modelDir, cmd.modelType, {device, 0, 1}, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            auto next = Require(candidate->LoadModel(params));
+            auto startup = memory.BeginLoad(sizeof(uint32_t), cmd.gpuMemoryUtilization);
+            params.options.modelStorageLimit = startup.modelStorageLimit;
+            params.options.prefillLimit = cmd.prefillLimit;
+            params.options.recordWarmup = [&](const WarmupMemory &sample) {
+                startup.RecordWarmup(sample);
+                std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
+                             "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
+                             device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
+                             size_t(sample.kv), size_t(sample.activeState), size_t(sample.states),
+                             *startup.warmupKVLimit);
+            };
+            params.options.kvBudget = [&](uint64_t weights, uint64_t states, uint64_t existing) {
+                if (!startup.warmupKVLimit) throw std::runtime_error("missing worker warmup measurement");
+                return memory.KVBytes(startup, weights, states, existing);
+            };
+            auto loaded = candidate->LoadModel(params);
+            const auto *error = std::get_if<ExecutorError>(&loaded);
+            if (error && error->code == ExecutorCode::WARMUP_CAPACITY && error->scope == ErrorScope::Worker &&
+                cmd.requestSlots == 1 && cmd.prefillLimit)
+                return protocol::EncodeWarmupCapacity(cmd, error->message);
+            auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || next.vocabBegin || next.vocabCount != next.vocabSize ||
                     !next.vocabSize || next.layerPlanId.empty() || next.weights.empty() ||
-                    next.capacity.slots != params.limits.slots || next.capacity.pages != params.limits.pages)
+                    next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent TP1 model plan");
-                memory.PlanRemaining();
+
+                StateQuery query{QueryScope::Resources};
+                query.cacheStorage = true;
+                const auto state = Require(candidate->QueryState(query));
+                if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
+                const auto pools = StatePoolPlan::Plan(next);
+                const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 output = memory.Allocate(sizeof(uint32_t));
+                std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
+                             "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
+                             "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
+                             "reserved=%zu\n",
+                             device, after.total, startup.before.free, after.free, startup.engineLimit,
+                             size_t(next.weightBytes), size_t(state.storage->kvPool), size_t(state.storage->convolution),
+                             size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes(),
+                             size_t(next.capacity.slots), size_t(next.convolution.perSlot), size_t(next.recurrent.perSlot),
+                             size_t(next.convolution.temporary), size_t(next.recurrent.temporary),
+                             size_t(pools.Additional(*state.storage)));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
                                      " rank=0 " + error.what();
@@ -96,6 +132,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             model = std::move(next);
             executor = std::move(candidate);
             reply.vocab = model.vocabSize;
+            reply.kvPages = model.capacity.pages;
             reply.weights = std::move(model.weights);
             break;
         }
@@ -103,22 +140,26 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             if (active.count(cmd.key.uuid) || active.size() >= model.capacity.slots)
                 throw std::runtime_error("busy TP1 request slot");
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
-            auto begin = executor->BeginRequest({cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt});
+            BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
+            params.accepted = cmd.step;
+            auto begin = executor->BeginRequest(std::move(params));
             auto info = Completed(begin);
-            if (!(info.key == cmd.key) || !info.context || info.restoredTokens || info.cancelled)
+            if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
+                info.restoredTokens || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
             reply.usage = info.usage;
-            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt});
+            active.emplace(cmd.key.uuid, sync_worker::ActiveRequest{info, 0, std::nullopt, cmd.step});
             break;
         }
         case ExecutorOp::ExecuteBatch:
-            throw std::logic_error("unexpected batch dispatch");
+            if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
+                                          "preempt_release") == model.enabled.end())
+                throw std::logic_error("unsupported allocation release");
+            sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release});
+            break;
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
-            auto result = Completed(end);
-            if (!(result.key == cmd.key)) throw std::runtime_error("release key mismatch");
-            const auto found = active.find(cmd.key.uuid);
-            if (found != active.end() && found->second.begin.key == cmd.key) active.erase(found);
+            sync_worker::ConfirmRelease(active, cmd.key, Completed(end));
             break;
         }
         case ExecutorOp::ClearCache:
@@ -131,6 +172,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             break;
         case ExecutorOp::QueryState: {
             StateQuery query{QueryScope::Resources};
+            query.cacheStorage = cmd.memoryStats;
             if (cmd.key.uuid != RequestId{}) {
                 query = StateQuery{QueryScope::Request, cmd.key.uuid};
                 if (cmd.key.generation) query.generation = cmd.key.generation;
@@ -138,6 +180,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             auto state = Require(executor->QueryState(query));
             if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
             reply.usage = *state.usage;
+            if (cmd.memoryStats) {
+                if (!state.storage) throw std::runtime_error("missing executor storage statistics");
+                reply.memory = memory.Snapshot(*state.storage);
+            }
             if (state.request) reply.computed = state.request->tokens;
             else if (active.size() == 1) reply.computed = active.begin()->second.computed;
             return protocol::EncodeReply(cmd, reply);

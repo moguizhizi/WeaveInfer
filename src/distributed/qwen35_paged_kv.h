@@ -16,6 +16,9 @@ struct KVLayout {
     int heads{};    ///< 本卡 KV 头数，TP1 等于配置的 KV 总头数。
     int width{};    ///< 每个头的 FP16 元素数。
 
+    /** 检查单个 K 或 V 物理池的 FP16 设备布局，不依赖请求是否已创建。 */
+    bool ValidPool(const PagedCacheManager &pool) const;
+
     /**
      * 核对单个 K 或 V 的逻辑长度、物理池布局及本请求持有的页号。
      * @param cache 请求借用的逻辑缓存，形状为 [heads, end, width]。

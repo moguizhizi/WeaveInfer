@@ -1,12 +1,21 @@
 #pragma once
 #include "distributed/model_executor.h"
 
+#include <initializer_list>
 #include <stdexcept>
 
 namespace weaveinfer::distributed {
 
-/** 当前 TP1 控制协议的请求数上限。本卡共 16 页，每个可执行请求至少占一页。 */
+/** 当前 TP1 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
+
+/** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
+inline constexpr double kDefaultGpuMemoryUtilization = 0.90;
+
+/** 只接受正比例，比较同时排除非有限值。 */
+inline bool ValidGpuMemoryUtilization(double value) {
+    return value > 0 && value <= 1;
+}
 
 /** 公共模型指令。控制帧内固定使用这些编号，模型专有名称不参与分发。 */
 enum class ExecutorOp : uint32_t {
@@ -19,15 +28,19 @@ struct ExecutorCommand {
     RequestKey key{};                   ///< 初始化、执行、结束时指定，查询时可选。
     std::string modelDir;               ///< 仅加载时提供本机目录。
     std::string modelType;              ///< 精确注册键。
-    std::vector<uint32_t> prompt;       ///< 初始化传输一次，兼容协议合并到首批计划。
+    std::vector<uint32_t> prompt;       ///< 初始化传输一次，重算时为原提示词及已接受输出，兼容协议合并到首批计划。
     uint32_t capacity{};                ///< 请求逻辑位置上限。
     uint32_t start{};                   ///< 本次执行的请求内起点。
     uint32_t count{};                   ///< 单项批次执行长度。
     Phase phase{Phase::Prefill};        ///< 本次计算阶段。
-    uint64_t step{};                    ///< 零表示中间分块不采样。
+    uint64_t step{};                    ///< 初始化时为已接受的输出步数。计算时为本段采样步号，零表示不采样。
     bool trace{};                       ///< 只有显式诊断才回传 FP32 分数。
     FinishReason reason{FinishReason::NONE}; ///< 结束时附带不可变原因。
     uint32_t requestSlots{1};             ///< 仅加载时配置本卡活动请求上限，默认保持单请求帧。
+    std::optional<ReleasePoint> release{}; ///< 仅 ExecuteBatch 可单独归还本代分配，不携带计算或结束原因。
+    bool memoryStats{};                   ///< 仅 QueryState 的本卡资源查询可请求显存统计，默认沿用原帧。
+    double gpuMemoryUtilization{kDefaultGpuMemoryUtilization}; ///< 仅加载时传递，每卡总显存中允许引擎使用的比例。
+    uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
 };
 
 /**
@@ -40,6 +53,27 @@ struct RequestPlanError final : std::invalid_argument {
         : std::invalid_argument("invalid request computation range or phase"), key(request) {}
 };
 
+/** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */
+struct WorkerMemoryStats {
+    uint64_t deviceTotal{}; ///< 本次 CUDA 查询取得的设备总量。
+    uint64_t deviceFree{};  ///< 同次查询的设备可用量，不代表本实例的预算。
+    uint64_t managed{};     ///< 已登记且底层尚未归还的托管分配。
+    uint64_t remaining{};   ///< 本卡托管分配上限扣除在用量后的余额，不叠加设备可用量。
+    CacheStorage storage;   ///< 模型持有的专用存储，不含驱动及其他分配器的额外保留。
+
+    /** 按独立来源逐项扣除，避免损坏的长度相加溢出。 */
+    bool Valid() const {
+        if (!deviceTotal || deviceFree > deviceTotal || managed > deviceTotal ||
+            remaining > deviceTotal - managed) return false;
+        auto left = deviceTotal - managed;
+        for (auto bytes : {storage.kvPool, storage.convolution, storage.recurrent}) {
+            if (bytes > left) return false;
+            left -= bytes;
+        }
+        return true;
+    }
+};
+
 /** 已确认的单卡结果或适配层汇总结果。公共帧核对请求键与步号，旧帧核对会话、指令序号和各卡分片。 */
 struct ExecutorReply {
     uint32_t vocab{};             ///< 实际词表大小，旧协议在首次计算前未知，取零。
@@ -48,5 +82,7 @@ struct ExecutorReply {
     ResourceUsage usage{};        ///< 该卡已确认的请求占用。
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
+    std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
+    uint64_t kvPages{}; ///< 加载时本卡逐池确认的可用页数，区别于当前请求占用。兼容旧帧时零表示未上报。
 };
 }

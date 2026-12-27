@@ -1,4 +1,4 @@
-"""Qwen3 常驻多进程 TP 客户端：串行复用权重，每个请求独立管理 KV。"""
+"""常驻多进程 TP 客户端。支持同一会话提交多个请求，兼容旧版串行协议。"""
 
 from contextlib import ExitStack
 import copy
@@ -18,7 +18,9 @@ import uuid
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .qwen3_process_chat import BACKEND, QWEN35_BACKEND, check_qwen35_process, model_backend
+from .tp_session_io import SessionResponses
+from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
+                                 check_qwen35_process, gpu_memory_utilization, model_backend, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -35,6 +37,36 @@ class GenerationCancelled(GenerationRejected):
     """当前请求已在计算边界取消并释放 KV，模型和 worker 继续驻留。"""
 
 
+class GenerationCleanupError(RuntimeError):
+    """/** 协调器未确认资源归还。保留原始请求报告，调用方不得按普通取消复用会话。 */"""
+
+    def __init__(self, report):
+        self.report = report  # 本次失败的最终应答，同时保留主错误、已确定的结束原因和归还异常。
+        super().__init__(f"session failed: {report['error']} (request cleanup failed)")
+
+
+def _check_cleanup(result, expected_uuid):
+    """/**
+     * 仅解析协调器单独上报的归还故障。故障和格式异常均由会话异常路径隔离。
+     * @param result 已匹配本次会话序号、后端及 Worker 身份的最终应答。
+     * @param expected_uuid 公共协议下发的内部 UUID，旧协议由协调器分配，传入 None。
+     */"""
+    info = result["request_cleanup"]
+    if (not isinstance(info, dict) or result.get("status") != "FAIL" or result.get("reusable") is not False
+            or not isinstance(result.get("error"), str) or not isinstance(info.get("error"), str)
+            or info.get("finish_reason") not in ("eos", "length", "stop", "cancelled", "timeout", "error")
+            or result.get("cancelled", False) is not (info["finish_reason"] == "cancelled")):
+        raise RuntimeError("invalid request cleanup report")
+
+    key, generation = info.get("uuid"), info.get("generation")
+    if (not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key)
+            or uuid.UUID(hex=key).version != 4 or (expected_uuid is not None and key != expected_uuid)
+            or not isinstance(generation, str) or not 1 <= len(generation) <= 20 or generation.startswith("0")
+            or not generation.isascii() or not generation.isdecimal() or int(generation) >= (1 << 64)):
+        raise RuntimeError("invalid request cleanup identity")
+    raise GenerationCleanupError(result)
+
+
 class GenerationObserverError(RuntimeError):
     """Token 回调失败；已取消并读完原生结果，确认 KV 为空后保留会话。"""
 
@@ -44,9 +76,12 @@ class GenerationObserverError(RuntimeError):
 
 
 class Qwen3ProcessSession:
-    """/** 同步会话独占原生进程组和套接字。串行发单，异常时回收整组，不自动重试。 */"""
+    """/** 会话独占原生进程组和套接字。各调用独立等待，通信失败时回收整组，不自动重试。 */"""
 
-    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False, custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1, cache_tokens=-1, chunked_prefill_size=-1):
+    def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
+                 custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
+                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
+                 max_batch=-1, max_batched_tokens=-1):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -55,6 +90,13 @@ class Qwen3ProcessSession:
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
         self.backend = model_backend(self.model)  # 调用与应答都必须命中同一后端。
+        self.utilization = gpu_memory_utilization(self.backend, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
+        if type(online) is not bool:
+            raise ValueError("online must be boolean")
+        self.online = online  # 仅服务入口置真。离线聊天也可使用常驻会话，不能用是否常驻推断场景。
+        self.max_batch = max_batch  # 本次启动指定的并发上限，-1 让协调器根据硬件计算候选值。
+        self.max_batched_tokens = max_batched_tokens  # 本次启动的每轮 Token 上限，启动和收尾核对同一值。
+        self._schedule_flags = schedule_arguments(self.backend, max_batch, max_batched_tokens)  # 只传显式设置。
         if self.backend == QWEN35_BACKEND and (len(device_ids) != 1 or cuda_graph or custom_allreduce or
                 prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires TP1 Eager without prefix cache, page=128, tokens=2048")
@@ -92,8 +134,12 @@ class Qwen3ProcessSession:
         self.process_group_reaped = False
         self.ready = self.shutdown = None
         self._stack = None
-        self._lock = threading.Lock()
-        self._next_id = 1
+        self._lock = threading.Lock()  # 保护提交顺序及会话生命周期，旧版还需独占收发。
+        self._next_id = 1  # 每条连接从 1 开始，只有正常命令消耗序号。
+        self._responses = None  # 原生握手声明支持并发提交后接管接收，关闭时由 ExitStack 收回。
+        self._idle = threading.Condition(self._lock)  # 管理命令等待已提交请求退出。
+        self._active = set()  # 已提交且调用者尚未处理完应答的 UUID。
+        self._barriers = 0  # 等待排空的管理命令数，非零时暂停新的生成提交。
         self._cancel_event = None
         self._cancel_sent = False
         self._observer_error = None
@@ -132,6 +178,10 @@ class Qwen3ProcessSession:
         return result
 
     def _exchange(self, message, on_event=None, on_load=None):
+        if self._responses is not None:
+            ticket = self._responses.submit(message)
+            self._next_id += 1
+            return self._responses.wait(ticket)
         data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(data) > 1024 * 1024:
             raise ValueError("session request exceeds 1 MiB")
@@ -155,6 +205,25 @@ class Qwen3ProcessSession:
             on_event(result)
         self._next_id += 1
         return result
+
+    def _observe_frame(self, result):
+        """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
+        if result.get("event") == "result" and result.get("reusable") is True:
+            decodes = len(result["token_ids"]) - 1 if result.get("status") == "PASS" else None
+            self._check_graph(result, decodes=decodes)
+        elif result.get("event") == "load":
+            self.load_state = validate_load(result, len(self.devices), idle=result.get("phase") == "complete",
+                                            running=result.get("phase") == "running", previous=self.load_state)
+
+    def _wait_idle(self):
+        """/** 调用者持有会话锁。排空已登记的生成请求，等待时允许它们完成退出。 */"""
+        self._barriers += 1
+        try:
+            if not self._idle.wait_for(lambda: not self._active, timeout=self.timeout):
+                raise TimeoutError("session busy: drain timed out")
+        finally:
+            self._barriers -= 1
+            self._idle.notify_all()
 
     def _empty(self, cache):
         if cache != [EMPTY for _ in self.devices]:
@@ -233,6 +302,11 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self.backend == QWEN35_BACKEND:
                     command += ["--model-type", "qwen3_5"]
+                    command += self._schedule_flags
+                    if self.online:
+                        command += ["--schedule-mode", "online"]
+                    if self.utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
+                        command += ["--gpu-memory-utilization", str(self.utilization)]
                     if self.chunked_prefill_size > 0:
                         command += ["--chunked-prefill-size", str(self.chunked_prefill_size)]
                 if self.page_size > 0:
@@ -275,7 +349,10 @@ class Qwen3ProcessSession:
                     raise RuntimeError("invalid session startup response")
                 workers = self.ready.get("workers", [])
                 if self.backend == QWEN35_BACKEND:
-                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True)
+                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
+                                        utilization=self.utilization, online=self.online,
+                                        chunked_prefill_size=self.chunked_prefill_size,
+                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
@@ -299,6 +376,12 @@ class Qwen3ProcessSession:
                 self.load_observer = None
                 if type(self.ready.get('load_stats')) is int and self.ready['load_stats'] == 1:
                     self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True)
+                multiplex = self.ready.get("session_multiplex", 0)
+                if type(multiplex) is not int or multiplex not in (0, 1):
+                    raise RuntimeError("invalid session multiplex capability")
+                if multiplex:
+                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
+                    self._stack.callback(self._responses.stop)
                 (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 self.state = "ready"
                 return self
@@ -314,19 +397,30 @@ class Qwen3ProcessSession:
         """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
+        ticket = None
         try:
+            if not self._idle.wait_for(lambda: not self._barriers, timeout=self.timeout):
+                raise TimeoutError("session busy: management operation in progress")
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
-            if cancel_event is not None and self.ready.get("cancellation") != "request_id_datagram":
+            can_cancel = self._responses is not None or self.ready.get("cancellation") == "request_id_datagram"
+            if cancel_event is not None and not can_cancel:
                 raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
             if on_token is not None and (not callable(on_token) or self.ready.get("token_events") is not True or
-                                        self.ready.get("cancellation") != "request_id_datagram"):
+                                        not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
-            if self.backend == QWEN35_BACKEND:
-                message["uuid"] = _uuid or uuid.uuid4().hex
+            responses = self._responses
+            if self.backend == QWEN35_BACKEND or responses is not None:
+                key = uuid.uuid4().hex if _uuid is None else _uuid
+                parsed = uuid.UUID(key) if isinstance(key, str) else None
+                if parsed is None or parsed.hex != key or parsed.version != 4:
+                    raise ValueError("expected lowercase UUID v4")
+                if key in self._active:
+                    raise ValueError("duplicate active session UUID")
+                message["uuid"] = key
             observer = self.load_observer
             if observer is not None:
                 message['stream_load'] = True
@@ -339,6 +433,7 @@ class Qwen3ProcessSession:
                 path.with_suffix(".json").write_text(json.dumps(request, ensure_ascii=False, indent=2))
             tokens = []
             loads = []
+            observer_error = None
 
             def on_load(event):
                 if (type(event.get('sequence')) is not int or event['sequence'] != len(loads) or
@@ -346,12 +441,15 @@ class Qwen3ProcessSession:
                         (loads and loads[-1]['phase'] == 'complete')):
                     raise RuntimeError('invalid or out-of-order KV load event')
                 state = validate_load(event, len(self.devices), idle=event['phase'] == 'complete',
-                                      running=event['phase'] == 'running', previous=self.load_state)
-                self.load_state = state
+                                      running=event['phase'] == 'running',
+                                      previous=self.load_state if responses is None else None)
+                if responses is None:
+                    self.load_state = state
                 loads.append(dict(state, sequence=event['sequence'], phase=event['phase']))
                 observer(copy.deepcopy(state))
 
             def on_event(event):
+                nonlocal observer_error
                 if observer is not None and (not loads or loads[-1]['phase'] != 'running'):
                     raise RuntimeError('token event outside running KV load phase')
                 token = event.get("token_id")
@@ -361,18 +459,34 @@ class Qwen3ProcessSession:
                         (tokens and tokens[-1] in request.get("eos_token_ids", []))):
                     raise RuntimeError("invalid or out-of-order token event")
                 tokens.append(token)
-                if self._observer_error is None:
+                if observer_error is None:
                     try:
                         on_token(token)
                     except Exception as error:
-                        self._observer_error = error
-                        self._send_cancel()
+                        observer_error = error
+                        if responses is None:
+                            self._observer_error = error
+                            self._send_cancel()
+                        else:
+                            responses.cancel(ticket)
 
             try:
-                self._cancel_event, self._cancel_sent = cancel_event, False
-                result = self._exchange(message, on_event if on_token is not None else None,
-                                        on_load if observer is not None else None)
-                if observer is not None:
+                token_callback = on_event if on_token is not None else None
+                load_callback = on_load if observer is not None else None
+                if responses is None:
+                    self._cancel_event, self._cancel_sent = cancel_event, False
+                    result = self._exchange(message, token_callback, load_callback)
+                else:
+                    ticket = responses.submit(message)
+                    self._active.add(ticket.uuid)
+                    self._next_id += 1
+                    self._lock.release()
+                    try:
+                        result = responses.wait(ticket, token_callback, load_callback, cancel_event)
+                    finally:
+                        self._lock.acquire()
+                # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。
+                if observer is not None and "request_cleanup" not in result:
                     if (not loads or loads[-1]['phase'] != 'complete' or
                             (result.get('status') == 'PASS' and len(loads) < 2)):
                         raise RuntimeError(f'missing final KV load statistics: {result.get("error", "invalid report")}')
@@ -382,7 +496,11 @@ class Qwen3ProcessSession:
                 if self.backend == QWEN35_BACKEND and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                    result.get("workers") != self._workers or result.get("reusable") is not True):
+                        result.get("workers") != self._workers):
+                    raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
+                if "request_cleanup" in result:
+                    _check_cleanup(result, message.get("uuid"))
+                if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
                     self._empty(result.get("cache_after_error"))
@@ -401,7 +519,8 @@ class Qwen3ProcessSession:
                         raise RuntimeError("invalid session stopping condition")
                 else:
                     raise RuntimeError("invalid session result status")
-                self._check_graph(result, decodes=len(result["token_ids"]) - 1 if result["status"] == "PASS" else None)
+                if responses is None:
+                    self._check_graph(result, decodes=len(result["token_ids"]) - 1 if result["status"] == "PASS" else None)
                 if on_token is not None:
                     expected = result.get("token_ids") if result["status"] == "PASS" else [step["token_id"] for step in result.get("steps", [])]
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
@@ -410,21 +529,26 @@ class Qwen3ProcessSession:
             except BaseException:
                 self._dispose("failed")
                 raise
-            if self._observer_error is not None:
-                raise GenerationObserverError(result, self._observer_error) from self._observer_error
+            if observer_error is not None:
+                raise GenerationObserverError(result, observer_error) from observer_error
             if result["status"] == "FAIL":
                 if result.get("cancelled") is True:
                     raise GenerationCancelled(result)
                 raise GenerationRejected(result)
             return result
         finally:
-            self._cancel_event = None
-            self._observer_error = None
+            if ticket is not None:
+                self._active.discard(ticket.uuid)
+                self._idle.notify_all()
+            elif self._responses is None:
+                self._cancel_event = None
+                self._observer_error = None
             self._lock.release()
 
     def pd_command(self, request):
         """/** 调用原生 PD 存储或计算入口；只供持有副本调度权的本地交接服务使用。 */"""
         with self._lock:
+            self._wait_idle()
             if self.state != "ready" or self.ready.get("pd_storage_protocol") != 1:
                 raise RuntimeError("native worker does not support PD storage protocol 1")
             try:
@@ -448,6 +572,7 @@ class Qwen3ProcessSession:
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError('session busy: prefix cache clear timed out')
         try:
+            self._wait_idle()
             if self.state != 'ready':
                 raise RuntimeError(f'session is {self.state}')
             try:
@@ -466,6 +591,11 @@ class Qwen3ProcessSession:
 
     def close(self):
         with self._lock:
+            try:
+                self._wait_idle()
+            except BaseException:
+                self._dispose("failed")
+                raise
             if self.state in ("closed", "failed"):
                 return
             if self.state in ("new", "starting"):
@@ -478,7 +608,14 @@ class Qwen3ProcessSession:
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
                 if self.backend == QWEN35_BACKEND:
-                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False)
+                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
+                                        utilization=self.utilization, online=self.online,
+                                        chunked_prefill_size=self.chunked_prefill_size,
+                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
+                    if self.shutdown.get("startup_candidate") != self.ready.get("startup_candidate"):
+                        raise RuntimeError("Qwen3.5 startup candidate changed during session")
+                    if self.shutdown.get("startup_attempts") != self.ready.get("startup_attempts"):
+                        raise RuntimeError("Qwen3.5 startup attempts changed during session")
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))

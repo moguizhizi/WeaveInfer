@@ -1,6 +1,7 @@
 #pragma once
 #include "distributed/process_group.h"
 #include "distributed/request_lifecycle.h"
+#include <exception>
 
 namespace weaveinfer::distributed {
 
@@ -19,6 +20,41 @@ struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
     std::string finishReason;       ///< 服务协议使用的 eos 或 length。
 };
+
+/** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
+struct GenerationCleanupFailure {
+    std::string uuid;        ///< 协调器内部请求 UUID 的 32 位十六进制表示，含独立 CLI 分配的 UUID。
+    uint64_t generation;     ///< 收尾命令所属资源代次，禁止用该故障恢复其他代次的资源。
+    std::string finishReason; ///< 首次进入收尾时选定的原因，不随归还失败变化。
+    std::string error;       ///< 收尾阶段的异常说明，不能替换取消或推理失败信息。
+};
+
+/**
+ * 在正式抢占后同步归还单卡当前分配，保留逻辑请求及其输出进度。
+ * @param group 具备独立释放能力的 TP1 进程组。
+ * @param request 已在等待队列中的原请求。通信或回执异常时隔离本代占用并向上抛错。
+ */
+void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
+
+/**
+ * 为独立初始化协议构造本代唯一一次历史输入。复用原分配时禁止再次创建上下文。
+ * @param request 已准入且尚未提交分配的请求。
+ * @param prompt 首次接收的提示词 ID。
+ * @param accepted 该请求按生成顺序保存的已接受输出，包含尚未送入模型的最后一个 Token。
+ * @param capacity 原请求允许输入模型的位置总数，不随重算增加。
+ * @return 交给 Worker 的初始化指令。进度、长度或分配状态不一致时抛异常。
+ */
+ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::vector<uint32_t> &prompt,
+                                    const std::vector<uint32_t> &accepted, uint32_t capacity);
+
+/**
+ * 在已确认的输入边界规划下一段普通生成，重算历史时不重复采样。
+ * @param request 正在运行的请求记录，历史输入由本代初始化提供。
+ * @param chunkSize 本轮可用于该请求的最大预填充位置数，必须为正。
+ * @param trace 是否在产生新输出时请求完整分数。
+ * @return 单段执行计划，不修改请求状态。未准入或仍有待确认计划时抛异常。
+ */
+ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
 
 /** 取消探针命中时终止后续计算，由调用者区分普通取消与故障。 */
 class GenerationCancelled : public std::runtime_error {
@@ -52,10 +88,11 @@ struct GenerationBackend {
 class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
-    ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type, uint32_t chunkSize = 2048);
+    ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048);
+                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -81,10 +118,13 @@ public:
     void Unload();
     /** 核对最近一次确认的请求占用，无需追加同步状态查询。 */
     void RequireIdle() const;
+    /** 返回当前被隔离请求的收尾故障。成功归还或未执行收尾时为空。 */
+    std::optional<GenerationCleanupFailure> CleanupFailure() const;
 private:
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
+    std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
@@ -93,6 +133,6 @@ private:
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
-    void Isolate();
+    void Isolate(const RequestKey &key);
 };
 }

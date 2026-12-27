@@ -2,7 +2,11 @@
 #include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
+#include "distributed/process_generation.h"
 #include "distributed/qwen35_cache_state.h"
+#include "distributed/startup_cache.h"
+#include "distributed/startup_schedule.h"
+#include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
 #include <fstream>
@@ -35,6 +39,46 @@ void Reject(F run) {
         return;
     }
     throw std::runtime_error("invalid batch accepted");
+}
+
+/**
+ * 逐项调用 Worker 启动时使用的完整历史页池核算逻辑，不分配设备缓存。
+ * @param name 主机用例名称，每个异常场景单独执行并记录结论。
+ */
+void StartupCapacity(const std::string &name) {
+    const auto kv = FullHistoryKV::Plan(32768, 128, 512, 4);
+    constexpr uint64_t page = 65536;
+    if (name == "capacity_exact") {
+        Check(kv.pages == 256 && kv.pageBytes == page && kv.totalBytes == 4 * 256 * page, "wrong KV floor");
+        kv.CheckPool("K", 256, 0, 256 * page);
+    } else if (name == "capacity_roundup") {
+        Check(FullHistoryKV::Plan(2049, 128, 512, 2).pages == 17, "lost partial page");
+    } else if (name == "capacity_partial") {
+        Check(FullHistoryKV::Plan(1, 128, 512, 2).totalBytes == 2 * page, "wrong single page floor");
+    } else if (name == "capacity_short") {
+        kv.CheckPool("K", 257, 0, 257 * page);
+        Reject([&] { kv.CheckPool("V", 255, 0, 255 * page); });
+    } else if (name == "capacity_reserved") {
+        kv.CheckPool("K", 257, 1, 257 * page);
+    } else if (name == "capacity_unavailable") {
+        Reject([&] { kv.CheckPool("K", 256, 1, 256 * page); });
+    } else if (name == "capacity_underflow") {
+        Reject([&] { kv.CheckPool("K", 1, 2, page); });
+    } else if (name == "capacity_truncated") {
+        Reject([&] { kv.CheckPool("V", 256, 0, 256 * page - 1); });
+    } else if (name == "capacity_empty") {
+        Reject([] { FullHistoryKV::Plan(0, 128, 512, 2); });
+    } else if (name == "capacity_length") {
+        Reject([] { FullHistoryKV::Plan(2048, 0, 512, 2); });
+    } else if (name == "capacity_no_pool") {
+        Reject([] { FullHistoryKV::Plan(2048, 128, 512, 0); });
+    } else if (name == "capacity_overflow") {
+        Reject([] { FullHistoryKV::Plan(UINT64_MAX, 128, 1, 2); });
+    } else if (name == "capacity_product") {
+        Reject([] { FullHistoryKV::Plan(1, 1, UINT64_MAX, 2); });
+    } else {
+        throw std::runtime_error("unknown KV capacity case");
+    }
 }
 
 /** 用实际的单段更新检查器验证长度、层序和不完整的线性状态。无需加载模型或使用 GPU。 */
@@ -148,6 +192,49 @@ void PageOwnership(const std::string &name) {
     else Check(name == "active", "unknown page ownership case");
 
     Check(qwen35::ExclusivePagesMatch(owned, refs, free, cached) == valid, "incorrect page ownership result");
+}
+
+/**
+ * 调用 Worker 正式回执处理，核对归还身份和活动表的修改范围。
+ * @param name 每次仅检查一种归还或拒绝场景。两个请求分别持有独立的采样 ID 和上下文。
+ */
+void Receipt(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 2}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}, false, "model"}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {1, 1, 0}, false, "model"}, 32, 7});
+    ReleaseInfo result{a, {{"model", 11}}, {}};
+
+    if (name == "receipt_repeat") {
+        result.detached.push_back({"prefix", 11});
+        Check(ConfirmRelease(active, a, result) && !ConfirmRelease(active, a, result), "non-idempotent release");
+        Check(active.size() == 1 && !active.count(a.uuid), "released request still active");
+    } else {
+        if (name == "receipt_old") {
+            result.key.generation = 1;
+            result.returned.front().id = 9;
+            Check(!ConfirmRelease(active, result.key, result), "late receipt consumed current allocation");
+        } else {
+            if (name == "receipt_wrong_key") result.key = b;
+            else if (name == "receipt_future") ++result.key.generation;
+            else if (name == "receipt_missing") result.returned.clear();
+            else if (name == "receipt_pool") result.returned.front().pool = "prefix";
+            else if (name == "receipt_peer") result.returned.front().id = 12;
+            else if (name == "receipt_duplicate") result.returned.push_back({"model", 11});
+            else if (name == "receipt_extra") result.returned.push_back({"model", 12});
+            else if (name == "receipt_shared") result.detached.push_back({"model", 11});
+            else throw std::invalid_argument("unknown release receipt case");
+            const auto expected = name == "receipt_future" ? result.key : a;
+            Reject([&] { ConfirmRelease(active, expected, result); });
+        }
+        const auto &left = active.at(a.uuid);
+        Check(active.size() == 2 && left.begin.key == a && left.begin.context == 11 &&
+              left.computed == 128 && left.sample == 0u, "invalid receipt changed request");
+    }
+    const auto &peer = active.at(b.uuid);
+    Check(peer.begin.key == b && peer.begin.context == 12 && peer.computed == 32 &&
+          peer.sample == 7u, "release changed peer");
 }
 
 /**
@@ -331,6 +418,779 @@ void Protocol() {
 }
 
 /**
+ * 逐项检查实际释放帧、回执和调度状态边界，不启动 Worker。
+ * @param name 主机用例名，每次仅运行一个用例。
+ */
+void PreemptProtocol(const std::string &name) {
+    RequestLifecycle request({1}, 1, 2);
+    const auto key = request.Key();
+    request.Enqueue();
+    request.Admit();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    auto plan = PlanGenerationStep(request, 2, false);
+    request.Execute(key, 0, plan.phase);
+    request.Submitted(plan);
+    Check(request.ForwardCompleted(plan, 2) && request.Sampled(key, 1), "missing initial step");
+    if (name == "pause_running") {
+        Reject([&] { request.PlanPreemptRelease(); });
+        return;
+    }
+    request.Preempt(key);
+    if (name == "pause_retained") {
+        request.ConfirmRetained(key, 0, 2, 1);
+        Reject([&] { request.PlanPreemptRelease(); });
+        return;
+    }
+
+    auto cmd = request.PlanPreemptRelease();
+    auto frame = protocol::EncodeCommand(cmd);
+    const auto decoded = protocol::DecodeCommand(frame);
+    Check(decoded.key == key && decoded.release && decoded.release->computed == 2 && decoded.release->accepted == 1 &&
+          !decoded.count && !decoded.step && decoded.reason == FinishReason::NONE, "bad pause plan");
+    ExecutorReply reply;
+    reply.vocab = 4096;
+    auto receipt = protocol::EncodeReply(decoded, reply);
+    if (name == "pause_roundtrip") {
+        const auto result = protocol::DecodeReply(cmd, receipt);
+        Check(!result.usage.slots && !result.computed && !result.token, "unexpected release usage");
+    } else if (name == "pause_mixed") {
+        cmd.count = 1;
+        Reject([&] { protocol::EncodeCommand(cmd); });
+    } else if (name == "pause_batch") {
+        Reject([&] { protocol::EncodePlans({cmd, Item({{2}, 1}, Phase::Prefill, 0, 1, 0)}); });
+    } else if (name == "pause_truncated") {
+        frame.pop_back();
+        Reject([&] { protocol::DecodeCommand(frame); });
+    } else if (name == "pause_marker") {
+        frame.at(frame.size() - 16) ^= 1;
+        Reject([&] { protocol::DecodeCommand(frame); });
+    } else if (name == "pause_limit") {
+        cmd.release->computed = 2049;
+        Reject([&] { protocol::EncodeCommand(cmd); });
+    } else if (name == "pause_generation") {
+        ++cmd.key.generation;
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else if (name == "pause_progress") {
+        ++cmd.release->accepted;
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else if (name == "pause_usage") {
+        reply.usage.pages = 1;
+        Reject([&] { protocol::DecodeReply(cmd, protocol::EncodeReply(cmd, reply)); });
+    } else if (name == "pause_missing") {
+        receipt.resize(receipt.size() - 16);
+        Reject([&] { protocol::DecodeReply(cmd, receipt); });
+    } else throw std::invalid_argument("unknown pause protocol case");
+
+    Check(request.Status() == RequestLifecycle::State::Waiting && request.Reason() == FinishReason::NONE &&
+          request.ResourceAt(0) == RequestLifecycle::Resource::InUse, "planning released allocation early");
+}
+
+/** 为主机用例提供可控设备读数。槽位地址只用于核对归还，不分配真实显存。 */
+struct BudgetDevice {
+    DeviceMemoryInfo reading{64, 128}; ///< 设备可用和总字节数，外部占用可随时改变。
+    size_t slots[4]{};                 ///< 非零为模拟设备实际持有的字节，释放后清零。
+    unsigned allocations{};           ///< 到达底层的申请次数，含失败调用。
+    unsigned releases{};              ///< 到达底层的释放次数，含失败调用。
+    bool bound{true};                  ///< 模拟当前线程是否仍绑定原卡。
+    bool failAllocate{};               ///< 模拟查询成功后底层分配失败。
+    bool failRelease{};                ///< 模拟设备未确认释放。
+};
+
+/** 只替换设备调用，使用与 Worker 相同的预算、编号登记及释放逻辑。 */
+struct BudgetDriver {
+    BudgetDevice &state; ///< 测试持有，生命周期覆盖管理器及其析构。
+
+    void CheckDevice() const { Check(state.bound, "device changed"); }
+    DeviceMemoryInfo Info() const { return state.reading; }
+
+    void *Allocate(size_t bytes) {
+        ++state.allocations;
+        Check(!state.failAllocate && bytes <= state.reading.free, "device refused allocation");
+        for (auto &slot : state.slots) {
+            if (slot) continue;
+            state.reading.free -= bytes;
+            slot = bytes;
+            return &slot;
+        }
+        throw std::runtime_error("no device slots");
+    }
+
+    void Release(void *address) {
+        ++state.releases;
+        Check(!state.failRelease, "device release unconfirmed");
+        for (auto &slot : state.slots) {
+            if (address != &slot || !slot) continue;
+            state.reading.free += slot;
+            slot = 0;
+            return;
+        }
+        throw std::runtime_error("unknown device slot");
+    }
+};
+
+/**
+ * 用可控的预热峰值及发布时读数检查同一份启动计划，不分配真实设备内存。
+ * @param name 独立主机用例名。基础 KV 为 4096 字节，两个活动槽位各 128 字节。
+ */
+void WarmupMemoryBudget(const std::string &name) {
+    BudgetDevice d;
+    d.reading = {10000, 10000};
+    if (name == "driver") d.reading.free = 8500;
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{d}};
+    auto plan = memory.BeginLoad(4);
+    WarmupMemory sample{3, 10000, 2000, 800, 4096, 128, 256};
+    d.reading.free = 5000;
+
+    if (name == "driver") sample.minFree = 500;
+    else if (name == "exact") sample.minFree = 1132;
+    else if (name == "floor") sample.minFree = 9000;
+    else if (name == "single") sample.states = 128;
+    else if (name == "short" || name == "total" || name == "invalid_reading" || name == "few" ||
+             name == "bad_state" || name == "overflow" || name == "above_limit") {
+        if (name == "short") sample.minFree = 1131;
+        if (name == "total") ++sample.total;
+        if (name == "invalid_reading") sample.minFree = 10001;
+        if (name == "few") sample.samples = 2;
+        if (name == "bad_state") sample.activeState = 257;
+        if (name == "overflow") sample.kv = UINT64_MAX;
+        if (name == "above_limit") sample.minFree = 0;
+        Reject([&] { plan.RecordWarmup(sample); });
+        Check(!plan.warmupKVLimit && !memory.RemainingBytes(), "published invalid warmup");
+        return;
+    }
+
+    plan.RecordWarmup(sample);
+    const auto available = memory.KVBytes(plan, 800, sample.states, 4096);
+    if (name == "driver") {
+        Check(available == 4464, "ignored minimum free memory");
+    } else if (name == "exact") {
+        Check(available == 4096, "counted base pool twice");
+    } else if (name == "floor") {
+        Check(plan.warmupKVLimit == 7940 && available == 7836, "ignored floor or steady state");
+    } else if (name == "single") {
+        Check(available == 5092, "counted active state twice");
+    } else if (name == "duplicate") {
+        Reject([&] { plan.RecordWarmup(sample); });
+        Check(plan.warmupKVLimit == 4964, "replaced peak");
+    } else if (name == "resize") {
+        d.reading.free = 4000;
+        Check(available == 4964 && memory.KVBytes(plan, 800, 256, 4864) == 4964, "lost original cap");
+    } else if (name == "overrun") {
+        Reject([&] { memory.PlanRemaining(plan, 800, {4965, 0, 0}, {128, 128}); });
+        Check(!memory.RemainingBytes(), "accepted oversized pool");
+    } else if (name == "managed" || name == "steady" || name == "exhausted") {
+        d.reading.free = name == "steady" ? 1300 : 4000;
+        const uint64_t kv = name == "exhausted" ? 4964 : 4864;
+        memory.PlanRemaining(plan, 800, {kv, 0, 0}, {128, 128});
+        const auto id = memory.Allocate(4);
+        const size_t expected = name == "steady" ? 40 : (name == "managed" ? 100 : 0);
+        Check(memory.RemainingBytes() == expected, "wrong managed balance");
+        memory.Release(id);
+    } else {
+        throw std::invalid_argument("unknown warmup memory case");
+    }
+}
+
+/**
+ * 复用单卡启动选择器和容量帧，核对调低自动项、换进程及停止重试的边界。
+ * @param name 用例名称。只替换实际加载与进程回收，所有决策走正式 C++ 路径。
+ */
+void StartupAdjustment(const std::string &name) {
+    if (name == "slot_cap" || name == "token_cap" || name == "joint_cap") {
+        const ScheduleCandidate capacity = name == "slot_cap" ? ScheduleCandidate{100, 2048} :
+            (name == "token_cap" ? ScheduleCandidate{256, 1031} : ScheduleCandidate{100, 100});
+        const auto fit = FitSchedule({256, 2048}, capacity, -1, -1, 2);
+        const auto expected = name == "joint_cap" ? 99u : capacity.maxBatch;
+        Check(fit.maxBatch == expected && fit.maxBatchedTokens == capacity.maxBatchedTokens, "bad fit");
+        return;
+    }
+    if (name == "fixed_slots" || name == "fixed_tokens" || name == "no_slots" || name == "chunk_short") {
+        Reject([&] { FitSchedule({256, 2048}, {name == "no_slots" ? 0u : 100u, 1024},
+                                name == "fixed_slots" ? 256 : -1, name == "fixed_tokens" ? 2048 : -1,
+                                name == "chunk_short" ? 1025 : 1); });
+        return;
+    }
+
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.prefillLimit = 7;
+    const std::string reason = "insufficient warmup capacity";
+    auto frame = protocol::EncodeWarmupCapacity(cmd, reason);
+    if (name == "ordinary") {
+        ExecutorReply success;
+        success.vocab = 42;
+        protocol::CheckWarmupCapacity(cmd, protocol::EncodeReply(cmd, success));
+        return;
+    }
+    if (name == "missing_reason") {
+        Reject([&] { protocol::EncodeWarmupCapacity(cmd, ""); });
+        return;
+    }
+    if (name == "truncated" || name == "suffix" || name == "wrong_chunk" || name == "wrong_op" ||
+        name == "wrong_slots" || name == "nul" || name == "oversize") {
+        if (name == "truncated") frame.pop_back();
+        if (name == "suffix") frame.push_back(0);
+        if (name == "wrong_chunk") ++cmd.prefillLimit;
+        if (name == "wrong_op") cmd.op = ExecutorOp::QueryState;
+        if (name == "wrong_slots") ++cmd.requestSlots;
+        if (name == "nul") frame.back() = 0;
+        if (name == "oversize") frame.resize(4109, 1);
+        try {
+            protocol::CheckWarmupCapacity(cmd, frame);
+        } catch (const WarmupCapacityError &) {
+            throw std::runtime_error("protocol error allowed retry");
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::runtime_error("malformed capacity accepted");
+    }
+
+    std::vector<uint32_t> limits;
+    size_t restarts = 0;
+    auto restart = [&] {
+        ++restarts;
+        Check(restarts == limits.size(), "duplicate restart");
+        if (name == "cleanup") throw std::runtime_error("cleanup failed");
+    };
+    auto load = [&](ScheduleCandidate plan, uint32_t limit) {
+        Check(plan.maxBatch == 1 && limit <= plan.maxBatchedTokens && limits.size() == restarts,
+              "retry without cleanup");
+        limits.push_back(limit);
+        if (name == "ordinary_error") throw std::runtime_error(reason);
+        if (name == "first" || (name == "second" && limit == 3) || (name == "last" && limit == 1)) return;
+        cmd.prefillLimit = limit;
+        protocol::CheckWarmupCapacity(cmd, protocol::EncodeWarmupCapacity(cmd, reason));
+    };
+    const int explicitTokens = name == "explicit" ? 2048 : -1;
+    try {
+        const auto selected = SelectSingleSchedule({256, 2048}, -1, explicitTokens, 7, load, restart);
+        const auto expected = name == "first" ? 2048u : (name == "second" ? 3u : 1u);
+        Check((name == "first" || name == "second" || name == "last") &&
+              selected.maxBatchedTokens == expected && selected.maxBatch == 1, "unexpected selected budget");
+    } catch (const WarmupCapacityError &error) {
+        Check((name == "exhaust" || name == "explicit") && std::string(error.what()).find(reason) == 0,
+              "wrong terminal capacity failure");
+    } catch (const std::runtime_error &error) {
+        Check((name == "ordinary_error" && error.what() == reason) ||
+              (name == "cleanup" && std::string(error.what()) == "cleanup failed"), "unexpected startup failure");
+    }
+    const auto expected = name == "second" ? std::vector<uint32_t>{7, 3} :
+        (name == "last" || name == "exhaust" ? std::vector<uint32_t>{7, 3, 1} : std::vector<uint32_t>{7});
+    Check(limits == expected && restarts == expected.size() - 1 + (name == "cleanup"), "wrong attempts");
+}
+
+/**
+ * 通过正式预算和编解码路径验证整页容量、预热开销及单请求与整卡的不同上限。
+ * @param name 独立主机用例名，使用可控读数，不触发设备加载。
+ */
+void KVBudget(const std::string &name) {
+    const auto kv = FullHistoryKV::Plan(2048, 128, 1, 2);
+    BudgetDevice d;
+    d.reading = {10000, 10000};
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{d}};
+    const auto plan = memory.BeginLoad(4);
+    // 预热使用 5000 字节，其中已有 4096 字节 KV，实际权重至少占 800 字节。
+    d.reading.free = 5000;
+    auto available = [&] { return memory.KVBytes(plan, 800, 256, 4096); };
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    ExecutorReply reply;
+    reply.vocab = 42;
+    reply.kvPages = 30;
+    auto roundtrip = [&](const ExecutorCommand &cmd) {
+        return protocol::DecodeReply(cmd, protocol::EncodeReply(cmd, reply));
+    };
+
+    if (name == "kv_growth") {
+        Check(available() == 7836 && kv.PagesWithin(available(), 128) == 30, "bad page budget");
+    } else if (name == "kv_driver") {
+        d.reading.free = 500;
+        Check(available() == 3336, "external allocation ignored");
+        Reject([&] { kv.PagesWithin(available(), 128); });
+    } else if (name == "kv_free") {
+        d.reading.free = 128;
+        auto restricted = plan;
+        restricted.before.free = 6000;
+        restricted.modelStorageLimit = 5996;
+        Check(memory.KVBytes(restricted, 800, 256, 4096) == 3964, "free limit ignored");
+    } else if (name == "kv_weight_floor") {
+        d.reading.free = 5800;
+        Check(available() == 7940, "weight undercounted");
+    } else if (name == "kv_stable") {
+        d.reading.free = 5000 + 4096 - 7680;
+        Check(memory.KVBytes(plan, 800, 256, 7680) == 7836, "pool counted twice");
+        memory.PlanRemaining(plan, 800, {7680, 0, 0}, {128, 128});
+        Check(memory.RemainingBytes() == 160, "invalid final balance");
+        Reject(available);
+    } else if (name == "kv_rounding") {
+        d.reading.free = 5000 + 4096 - 7680 - 200;
+        Check(kv.PagesWithin(memory.KVBytes(plan, 800, 256, 7680), 128) == 29, "overhead ignored");
+    } else if (name == "kv_no_state_room") {
+        Check(memory.KVBytes(plan, 800, UINT64_MAX, 4096) == 0, "state reserve wrapped");
+    } else if (name == "kv_bad_total") {
+        ++d.reading.total;
+        Reject(available);
+    } else if (name == "kv_bad_capacity") {
+        d.reading.free = 6000;
+        Reject(available);
+    } else if (name == "kv_min") {
+        Check(kv.PagesWithin(4096, 128) == 16, "minimum rejected");
+    } else if (name == "kv_partial") {
+        Check(kv.PagesWithin(4351, 128) == 16, "partial page counted");
+    } else if (name == "kv_page_limit") {
+        Reject([&] { kv.PagesWithin(UINT64_MAX, 128); });
+    } else if (name == "kv_legacy") {
+        reply.kvPages = 0;
+        Check(!roundtrip(load).kvPages, "invented load capacity");
+    } else if (name == "kv_receipt") {
+        reply.weights.push_back({"q", 0, 1, 0, 2});
+        const auto result = roundtrip(load);
+        Check(result.kvPages == 30 && result.weights.size() == 1, "missing capacity or weight receipt");
+    } else if (name == "kv_corrupt") {
+        auto frame = protocol::EncodeReply(load, reply);
+        frame[frame.size() - 12] ^= 1;
+        Reject([&] { protocol::DecodeReply(load, frame); });
+    } else if (name == "kv_too_small") {
+        auto frame = protocol::EncodeReply(load, reply);
+        frame[frame.size() - 8] = 15;
+        Reject([&] { protocol::DecodeReply(load, frame); });
+    } else if (name == "kv_wrong_op") {
+        Reject([&] { roundtrip({ExecutorOp::QueryState}); });
+    } else if (name == "kv_combined") {
+        reply.kvPages = 0;
+        reply.usage = {18, 2, 0};
+        Check(roundtrip({ExecutorOp::QueryState}).usage.pages == 18, "limited to one request");
+    } else if (name == "kv_combined_max") {
+        reply.kvPages = 0;
+        reply.usage = {33, 2, 0};
+        Reject([&] { roundtrip({ExecutorOp::ClearCache}); });
+    } else if (name == "kv_single_max") {
+        reply.kvPages = 0;
+        reply.usage = {17, 1, 0};
+        Reject([&] { roundtrip({ExecutorOp::QueryState, {{1}, 1}}); });
+    } else throw std::invalid_argument("unknown KV budget case");
+}
+
+/**
+ * 用给定的 Hello 扩展和 CUDA 型号走正式单卡选档逻辑，Python 按独立表格核对应答。
+ * @param name 单个用例名称，标识要构造的异常或设备。
+ * @param gpu 用于模型例外判断的设备名称。
+ * @param bytes 扣除引擎预留之前的设备总量。
+ * @param mode 由测试入口指定的使用场景。
+ */
+void ScheduleProfile(const std::string &name, const std::string &gpu, uint64_t bytes, ScheduleMode mode) {
+    std::vector<uint8_t> payload(40);
+    protocol::Put32(payload, protocol::kHelloDeviceMemory);
+    protocol::Put64(payload, bytes);
+    payload.insert(payload.end(), gpu.begin(), gpu.end());
+    if (name == "bad_marker") payload[40] ^= 1;
+    if (name == "truncated") payload.resize(50);
+    if (name == "embedded_nul") payload.at(53) = 0;
+
+    auto read = [&] {
+        const auto total = protocol::HelloDeviceMemory(payload);
+        return InitialSchedule(std::string(payload.begin() + 52, payload.end()), total, mode);
+    };
+    if (name == "bad_marker" || name == "truncated" || name == "empty" || name == "zero" || name == "embedded_nul") {
+        Reject(read);
+        std::cout << "QWEN35_PROFILE_REJECT " << name << '\n';
+        return;
+    }
+    const auto profile = read();
+    std::cout << "QWEN35_PROFILE " << name << ' ' << profile.maxBatch << ' ' << profile.maxBatchedTokens << '\n';
+}
+
+/**
+ * 通过正式编解码器校验单请求预热上限与原有加载字段的组合。
+ * @param name 只注入一个协议异常或验证一组合法配置。
+ */
+void WarmupProtocol(const std::string &name) {
+    using namespace weaveinfer::distributed::protocol;
+    ExecutorCommand cmd{ExecutorOp::LoadModel};
+    cmd.modelType = "qwen3_5";
+    cmd.modelDir = "model";
+    const auto base = EncodeCommand(cmd);
+    if (name == "old") {
+        Check(base.size() == 12 + cmd.modelDir.size() + cmd.modelType.size() &&
+              !DecodeCommand(base).prefillLimit, "old load frame changed");
+        return;
+    }
+
+    cmd.prefillLimit = name == "one" ? 1 : 2048;
+    if (name == "wide") {
+        cmd.prefillLimit = 2049;
+        Reject([&] { EncodeCommand(cmd); });
+        return;
+    }
+    if (name == "wrong_op" || name == "wrong_batch") {
+        auto plan = Item({{1}, 1}, Phase::Prefill, 0, 1, 1);
+        plan.prefillLimit = 1;
+        if (name == "wrong_op") Reject([&] { EncodeCommand(plan); });
+        else Reject([&] { EncodePlans({plan}); });
+        return;
+    }
+    if (name == "combined" || name == "reversed" || name == "repeat_memory")
+        cmd.gpuMemoryUtilization = 0.75;
+    if (name == "combined" || name == "slots") cmd.requestSlots = 2;
+    if (name == "oversized") {
+        cmd.modelDir.resize(kMaxPayload - cmd.modelType.size() - 23, 'a');
+        Reject([&] { EncodeCommand(cmd); });
+        return;
+    }
+
+    auto frame = EncodeCommand(cmd);
+    if (name == "one" || name == "full" || name == "slots" || name == "combined") {
+        const auto load = DecodeCommand(frame);
+        Check(frame.size() == base.size() + (name == "combined" ? 24 : 12) &&
+              load.requestSlots == cmd.requestSlots && load.prefillLimit == cmd.prefillLimit &&
+              load.gpuMemoryUtilization == cmd.gpuMemoryUtilization && EncodeCommand(load) == frame,
+              "Prefill load roundtrip");
+        return;
+    }
+
+    if (name == "zero" || name == "too_many") {
+        frame.resize(frame.size() - 4);
+        Put32(frame, name == "zero" ? 0 : 2049);
+    } else if (name == "marker") frame[frame.size() - 8] ^= 1;
+    else if (name == "truncated") frame.pop_back();
+    else if (name == "repeat") {
+        Put32(frame, kPrefillLimit);
+        Put32(frame, 1);
+    } else if (name == "reversed") {
+        std::rotate(frame.end() - 20, frame.end() - 8, frame.end());
+    } else if (name == "repeat_memory") {
+        const std::vector<uint8_t> copy(frame.end() - 20, frame.end() - 8);
+        frame.insert(frame.end() - 8, copy.begin(), copy.end());
+    } else throw std::invalid_argument("unknown Prefill protocol case");
+    Reject([&] { DecodeCommand(frame); });
+}
+
+/**
+ * 复用正式的状态池计划和加载预算，分别核对槽位需求、各池缺口和临时空间。
+ * @param name 独立主机用例名，以字节为单位构造边界，不分配设备内存。
+ */
+void StateCapacity(const std::string &name) {
+    ModelInfo model{};
+    model.capacity.slots = 2;
+    model.convolution = {3, 1};
+    model.recurrent = {5, 3};
+    const auto pools = StatePoolPlan::Plan(model);
+    if (name == "state_double") {
+        Check(pools.convolution == 7 && pools.recurrent == 13, "temporary storage scaled by slots");
+    } else if (name == "state_single") {
+        model.capacity.slots = 1;
+        Check(StatePoolPlan::Plan(model).Additional({}) == 12, "wrong single slot capacity");
+    } else if (name == "state_covered") {
+        Check(!pools.Additional({4, 7, 13}), "charged resident pools twice");
+    } else if (name == "state_short_conv") {
+        Check(pools.Additional({4, 6, 14}) == 1, "recurrent storage covered missing convolution");
+    } else if (name == "state_short_matrix") {
+        Check(pools.Additional({4, 8, 12}) == 1, "convolution storage covered missing matrix");
+    } else if (name == "state_no_slots") {
+        model.capacity.slots = 0;
+        Reject([&] { StatePoolPlan::Plan(model); });
+    } else if (name == "state_overflow") {
+        model.recurrent = {UINT64_MAX / 2, 2};
+        Reject([&] { StatePoolPlan::Plan(model); });
+    } else if (name == "state_total") {
+        Reject([] { StatePoolPlan{UINT64_MAX, 1}.Additional({}); });
+    } else if (name == "state_engine" || name == "state_free" || name == "state_exact") {
+        BudgetDevice device;
+        device.reading = {100, 100};
+        if (name == "state_free") device.reading.total = 128;
+        WorkerMemoryManager<BudgetDriver> manager{BudgetDriver{device}};
+        const auto plan = manager.BeginLoad(4);
+        // 已有 2 + 3 字节，两个池还需合计 15 字节，采样另占 4 字节。
+        const CacheStorage storage{6, 2, 3};
+        const auto weights = name == "state_engine" ? 61 : 60;
+        device.reading.free = name == "state_free" ? 18 : 29;
+        if (name == "state_exact") {
+            manager.PlanRemaining(plan, weights, storage, pools);
+            manager.Allocate(4);
+            Check(!manager.RemainingBytes(), "unexpected budget after state reservation");
+        } else {
+            Reject([&] { manager.PlanRemaining(plan, weights, storage, pools); });
+            Check(!manager.RemainingBytes() && !device.allocations, "infeasible plan published");
+        }
+    } else {
+        throw std::runtime_error("unknown state capacity case");
+    }
+}
+
+/**
+ * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
+ * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
+ */
+void MemoryBudget(const std::string &name) {
+    using Manager = WorkerMemoryManager<BudgetDriver>;
+    BudgetDevice d;
+    Manager m{BudgetDriver{d}};
+    m.SetBudget(32);
+    if (name == "memory_limit_exact") {
+        const auto a = m.Allocate(12);
+        const auto b = m.Allocate(20);
+        Reject([&] { m.Allocate(1); });
+        Check(m.RemainingBytes() == 0 && d.allocations == 2, "over budget allocation");
+        m.Release(a);
+        Check(m.RemainingBytes() == 12 && m.AllocatedBytes() == 20, "wrong partial refund");
+        m.Release(b);
+        Check(m.RemainingBytes() == 32 && d.reading.free == 64, "missing credit");
+    } else if (name == "memory_limit_driver") {
+        d.reading.free = 7;
+        Reject([&] { m.Allocate(8); });
+        Check(d.allocations == 0 && m.RemainingBytes() == 32, "free bytes ignored");
+        m.Allocate(7);
+        d.reading.free = 10;
+        m.Allocate(10);
+        auto s = m.Snapshot({});
+        Check(s.deviceFree == 0 && s.managed == 17 && s.remaining == 15, "stale device free bytes");
+    } else if (name == "memory_limit_cards") {
+        BudgetDevice other;
+        Manager b{BudgetDriver{other}};
+        b.SetBudget(4);
+        m.Allocate(16);
+        const auto id = b.Allocate(4);
+        Check(b.RemainingBytes() == 0 && m.RemainingBytes() == 16, "limits crossed devices");
+        b.Release(id);
+        Check(b.RemainingBytes() == 4 && d.reading.free == 48 && m.AllocatedBytes() == 16, "refund crossed devices");
+    } else if (name == "memory_limit_resize") {
+        m.Allocate(8);
+        Reject([&] { m.SetBudget(7); });
+        Check(m.RemainingBytes() == 24, "lost previous limit");
+        m.SetBudget(8);
+        Check(!m.RemainingBytes(), "budget reduction failed");
+        m.SetBudget(40);
+        Check(m.RemainingBytes() == 32, "budget increase reset usage");
+    } else if (name == "memory_limit_zero") {
+        Reject([&] { m.SetBudget(0); });
+        Reject([&] { m.Allocate(0); });
+        Check(!d.allocations && m.RemainingBytes() == 32, "accepted empty allocation");
+    } else if (name == "memory_limit_recycle") {
+        auto old = m.Allocate(8);
+        auto address = m.Address(old);
+        m.Release(old);
+        auto next = m.Allocate(8);
+        Check(old != next && address == m.Address(next), "expected new id for reused slot");
+        Reject([&] { m.Release(old); });
+        Reject([&] { m.Address(old); });
+        Check(d.releases == 1 && m.RemainingBytes() == 24, "duplicate release");
+    } else if (name == "memory_limit_failed") {
+        d.failAllocate = true;
+        Reject([&] { m.Allocate(12); });
+        Check(d.allocations == 1 && !m.AllocatedBytes() && m.RemainingBytes() == 32, "failed allocation charged");
+        d.failAllocate = false;
+        m.Release(m.Allocate(32));
+        Check(d.releases == 1 && m.RemainingBytes() == 32, "lost credit after retry");
+    } else if (name == "memory_limit_isolated") {
+        auto id = m.Allocate(8);
+        d.failRelease = true;
+        Reject([&] { m.Release(id); });
+        d.failRelease = false;
+        Reject([&] { m.Release(id); });
+        Reject([&] { m.Allocate(8); });
+        Reject([&] { m.Address(id); });
+        Check(d.releases == 1 && !m.RemainingBytes() && m.AllocatedBytes() == 8, "unsafe credit on release failure");
+    } else if (name == "memory_limit_device") {
+        auto id = m.Allocate(4);
+        d.bound = false;
+        Reject([&] { m.Release(id); });
+        Reject([&] { m.Allocate(4); });
+        Check(!d.releases && d.allocations == 1 && m.RemainingBytes() == 28, "touched wrong device");
+        d.bound = true;
+        m.Release(id);
+    } else if (name == "memory_limit_reading") {
+        d.reading.free = 129;
+        Reject([&] { m.Allocate(8); });
+        d.reading = {};
+        Reject([&] { m.Allocate(8); });
+        Check(!d.allocations && !m.AllocatedBytes(), "invalid reading accepted");
+    } else if (name == "memory_limit_overflow") {
+        d.reading = {SIZE_MAX, SIZE_MAX};
+        m.SetBudget(SIZE_MAX);
+        m.Allocate(SIZE_MAX - 1);
+        Reject([&] { m.Allocate(2); });
+        m.Allocate(1);
+        Check(d.allocations == 2 && m.AllocatedBytes() == SIZE_MAX && !m.RemainingBytes(), "budget wrapped");
+    } else if (name == "memory_limit_startup") {
+        constexpr size_t gib = size_t{1} << 30;
+        d.reading = {24 * gib, 24 * gib};
+        const auto plan = m.BeginLoad(4);
+        d.reading.free -= 14 * gib;
+        m.PlanRemaining(plan, 12 * gib, {gib, 0, 0}, {});
+        Check(plan.engineLimit == 216 * gib / 10 && m.RemainingBytes() == 76 * gib / 10,
+              "double counted safety margin or storage");
+    } else if (name == "memory_limit_external") {
+        d.reading = {20, 100};
+        const auto plan = m.BeginLoad(4);
+        Check(plan.engineLimit == 90 && plan.modelStorageLimit == 16, "wrong initial free or budget");
+        d.reading.free = 5;
+        m.PlanRemaining(plan, 15, {}, {});
+        Reject([&] { m.Allocate(6); });
+        m.Allocate(4);
+        Check(d.allocations == 1 && m.RemainingBytes() == 71, "charged external occupancy");
+    } else if (name == "memory_limit_floor") {
+        const auto plan = m.BeginLoad(4);
+        d.reading.free += 10;
+        m.PlanRemaining(plan, 16, {8, 2, 4}, {});
+        Check(m.RemainingBytes() == 85, "lost known resident minimum");
+    } else if (name == "memory_limit_bounds") {
+        const auto plan = m.BeginLoad(4);
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit + 1, {}, {}); });
+        Reject([&] { m.PlanRemaining(plan, plan.modelStorageLimit, {1, 0, 0}, {}); });
+        Reject([&] { m.PlanRemaining(plan, 12, {UINT64_MAX, 0, 0}, {}); });
+        Check(!m.RemainingBytes() && !d.allocations, "budget published after invalid storage");
+    } else if (name == "memory_limit_warmup") {
+        d.reading = {100, 100};
+        const auto plan = m.BeginLoad(4);
+        d.reading.free = 8;
+        Reject([&] { m.PlanRemaining(plan, 72, {}, {}); });
+        Check(!m.RemainingBytes() && !d.allocations, "warmup exceeded engine budget");
+    } else if (name == "memory_limit_reload") {
+        auto id = m.Allocate(4);
+        Reject([&] { m.BeginLoad(4); });
+        m.Release(id);
+        const auto plan = m.BeginLoad(4);
+        ++d.reading.total;
+        Reject([&] { m.PlanRemaining(plan, 12, {}, {}); });
+        Check(!m.RemainingBytes() && !m.AllocatedBytes(), "reused stale budget");
+    } else throw std::invalid_argument("unknown memory budget case");
+}
+
+/**
+ * 对照旧资源帧检查显存统计的查询范围、消息完整性和容量边界。
+ * @param name 主机用例名，不加载模型或启动设备进程。
+ */
+void MemoryProtocol(const std::string &name) {
+    using namespace weaveinfer::distributed::protocol;
+    ExecutorCommand plain{ExecutorOp::QueryState};
+    auto cmd = plain;
+    cmd.memoryStats = true;
+    const auto query = DecodeCommand(EncodeCommand(cmd));
+    Check(query.memoryStats && query.key == RequestKey{}, "missing memory query");
+    ExecutorReply reply;
+    reply.vocab = 4096;
+    const auto legacy = EncodeReply(plain, reply);
+    reply.memory = WorkerMemoryStats{8192, 1024, 4, 8000, {2048, 512, 4096}};
+    auto frame = EncodeReply(query, reply);
+    if (name == "memory_roundtrip") {
+        auto result = DecodeReply(cmd, frame);
+        Check(result.memory && result.memory->deviceTotal == 8192 && result.memory->deviceFree == 1024 &&
+              result.memory->managed == 4 && result.memory->remaining == 8000 &&
+              result.memory->storage.kvPool == 2048 && result.memory->storage.convolution == 512 &&
+              result.memory->storage.recurrent == 4096, "memory layout changed");
+    } else if (name == "memory_legacy") {
+        Check(EncodeCommand(plain).size() == 28 && !DecodeCommand(EncodeCommand(plain)).memoryStats &&
+              !DecodeReply(plain, legacy).memory, "unexpected legacy query extension");
+    } else if (name == "memory_request") {
+        cmd.key = {{1}, 1};
+        Reject([&] { EncodeCommand(cmd); });
+    } else if (name == "memory_marker") {
+        auto bytes = EncodeCommand(cmd);
+        bytes.back() ^= 1;
+        Reject([&] { DecodeCommand(bytes); });
+    } else if (name == "memory_batch") {
+        auto item = Item({{1}, 1}, Phase::Prefill, 0, 1, 1);
+        item.memoryStats = true;
+        Reject([&] { EncodePlans({item}); });
+    } else if (name == "memory_truncated") {
+        frame.pop_back();
+        Reject([&] { DecodeReply(cmd, frame); });
+    } else if (name == "memory_missing") {
+        Reject([&] { DecodeReply(cmd, legacy); });
+    } else if (name == "memory_extra") {
+        Reject([&] { DecodeReply(plain, frame); });
+    } else if (name == "memory_overflow") {
+        std::fill(frame.end() - 8, frame.end(), 0xff);
+        Reject([&] { DecodeReply(cmd, frame); });
+    } else if (name == "memory_budget") {
+        reply.memory->remaining = 8189;
+        Reject([&] { EncodeReply(cmd, reply); });
+    } else if (name == "memory_free") {
+        reply.memory->deviceFree = 8193;
+        Reject([&] { EncodeReply(cmd, reply); });
+    } else throw std::invalid_argument("unknown memory protocol case");
+}
+
+/**
+ * 单卡实际分配两份上下文，在第一份抢占并重算时让另一份继续解码。
+ * @param group 已加载双槽模型的正式进程组。
+ * @param out 按提交顺序保留代次、位置、生成步、采样结果和实际分数行的最大值下标。
+ * @param memory 仅显存验收时写入各边界的独立快照。
+ */
+void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memory = nullptr) {
+    RequestLifecycle a({1}, 1, 129), b({2}, 1, 130);
+    auto open = [&](RequestLifecycle &request, const std::vector<uint32_t> &history) {
+        request.Admit();
+        std::vector<uint32_t> prompt(request.PrefillEnd() - history.size());
+        std::iota(prompt.begin(), prompt.end(), 1000u * request.Key().uuid.front());
+        const auto init = PlanGenerationBegin(request, prompt, history, 132);
+        request.AllocationSubmitted(init.key, 0);
+        const auto reply = group.ExecuteModel(init);
+        Check(!reply.computed && reply.usage.slots == 1 && !reply.usage.pages, "dirty reentry context");
+        request.Allocated(init.key, 0);
+    };
+    auto step = [&](RequestLifecycle &request, uint32_t chunk) {
+        const auto plan = PlanGenerationStep(request, chunk, true);
+        request.Execute(plan.key, 0, plan.phase);
+        request.Submitted(plan);
+        const auto reply = group.ExecuteModel(plan);
+        Check(request.ForwardCompleted(plan, reply.computed), "duplicate forward");
+        int greedy = -1;
+        if (plan.step) {
+            Check(!reply.logits.empty(), "missing sampled logits");
+            greedy = int(std::max_element(reply.logits.begin(), reply.logits.end()) - reply.logits.begin());
+            Check(request.Sampled(plan.key, plan.step), "duplicate sample");
+        }
+        out << int(plan.key.uuid.front()) << ' ' << plan.key.generation << ' ' << reply.computed
+            << ' ' << plan.step << ' ' << reply.token << ' ' << greedy << std::endl;
+        Check(plan.step ? reply.token == uint32_t(greedy) : !reply.token, "incorrect worker sample");
+        return reply.token;
+    };
+    auto usage = [&](uint64_t slots, uint64_t pages) {
+        ExecutorCommand query{ExecutorOp::QueryState};
+        query.memoryStats = memory != nullptr;
+        const auto state = group.ExecuteModel(query);
+        Check(state.usage.slots == slots && state.usage.pages == pages, "unexpected TP1 resource usage");
+        if (memory) {
+            const auto &m = state.memory.value();
+            *memory << slots << ' ' << pages << ' ' << m.deviceTotal << ' ' << m.deviceFree << ' '
+                    << m.managed << ' ' << m.remaining << ' ' << m.storage.kvPool << ' '
+                    << m.storage.convolution << ' ' << m.storage.recurrent << std::endl;
+        }
+    };
+
+    a.Enqueue();
+    b.Enqueue();
+    open(a, {});
+    open(b, {});
+    if (memory) usage(2, 0);
+    const auto first = step(a, 129);
+    if (memory) usage(2, 2);
+    step(b, 130);
+    usage(2, 4);
+    a.Preempt(a.Key());
+    const auto old = a.PlanPreemptRelease();
+    ReleasePreemptedAllocation(group, a);
+    Check(a.Status() == RequestLifecycle::State::Waiting && a.Counts().generated == 1 &&
+          a.ResourceAt(0) == RequestLifecycle::Resource::Released, "lost preempted request");
+    usage(1, 2);
+    step(b, 1);
+
+    open(a, {first});
+    step(a, 128);
+    group.ExecuteModel(old);
+    usage(2, 3);
+    step(a, 2);
+    usage(2, 4);
+    step(a, 1);
+    for (const auto key : {a.Key(), b.Key()}) {
+        ExecutorCommand end{ExecutorOp::EndRequest, key};
+        end.reason = FinishReason::LENGTH;
+        group.ExecuteModel(end);
+    }
+    usage(0, 0);
+}
+
+/**
  * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
  * @param worker 已有正式 Worker 的路径。
  * @param model 稠密单卡 FP16 模型目录。
@@ -352,18 +1212,32 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     load.modelDir = model;
     load.modelType = "qwen3_5";
     load.requestSlots = 2;
-    const auto vocab = group.ExecuteModel(load).vocab;
+    const auto loaded = group.ExecuteModel(load);
+    const auto vocab = loaded.vocab;
     Check(vocab > 3500, "test prompt exceeds vocabulary");
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
+    if (exitMode == "preempt" || exitMode == "memory") {
+        std::ofstream memory;
+        if (exitMode == "memory") {
+            memory.exceptions(std::ios::badbit | std::ios::failbit);
+            memory.open(std::string(path) + ".memory");
+        }
+        ExerciseReentry(group, out, memory.is_open() ? &memory : nullptr);
+        if (memory.is_open()) memory.close();
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
 
     auto begin = [&](RequestKey key, uint32_t first, size_t length) {
         ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
-        cmd.capacity = 132;
+        cmd.capacity = exitMode == "kv_budget" ? 1025 : 132;
         cmd.prompt.resize(length);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
-        if (!exitMode.empty() && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         const auto reply = group.ExecuteModel(cmd);
         Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
     };
@@ -392,6 +1266,27 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         out.flush();
     };
 
+    if (exitMode == "kv_budget") {
+        Check(loaded.kvPages >= 18, "device test needs at least 18 pages per pool");
+        const RequestKey a{{1}, 1}, b{{2}, 1};
+        begin(a, 1000, 1024);
+        begin(b, 2000, 1024);
+        batch({Item(a, Phase::Prefill, 0, 512, 0), Item(b, Phase::Prefill, 0, 512, 0)});
+        usage(2, 8);
+        batch({Item(b, Phase::Prefill, 512, 512, 1), Item(a, Phase::Prefill, 512, 512, 1)});
+        usage(2, 16);
+        batch({Item(a, Phase::Decode, 1024, 1, 2), Item(b, Phase::Decode, 1024, 1, 2)});
+        usage(2, 18);
+        end(a);
+        usage(1, 9);
+        end(b);
+        usage(0, 0);
+        std::cout << "QWEN35_KV_PAGES " << loaded.kvPages << '\n';
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (!exitMode.empty()) {
         // A、B 的首个完整页输入相同。当前 TP1 关闭前缀复用，两份物理页均应独占。
         const RequestKey a{{1}, 1}, b{{2}, 1}, solo{{3}, 1};
@@ -494,6 +1389,50 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--startup-adjustment") {
+            StartupAdjustment(argv[2]);
+            std::cout << "QWEN35_ADJUST_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--warmup-memory") {
+            WarmupMemoryBudget(argv[2]);
+            std::cout << "QWEN35_PEAK_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--warmup-protocol") {
+            WarmupProtocol(argv[2]);
+            std::cout << "QWEN35_WARMUP_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--schedule-limits") {
+            const auto chunk = uint32_t(std::stoul(argv[5]));
+            try {
+                const auto batch = ParseScheduleLimit("--max_batch", argv[3]);
+                const auto tokens = ParseScheduleLimit("--max_batched_tokens", argv[4]);
+                const auto plan = ApplyScheduleLimits({256, 2048}, batch, tokens, chunk);
+                std::cout << "QWEN35_LIMITS " << argv[2] << ' ' << plan.maxBatch << ' ' << plan.maxBatchedTokens << '\n';
+            } catch (const std::invalid_argument &e) {
+                std::cout << "QWEN35_LIMITS_REJECT " << argv[2] << ' ' << e.what() << '\n';
+            }
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--schedule-profile") {
+            const std::string mode = argv[5];
+            Check(mode == "online" || mode == "offline", "unknown profile mode");
+            ScheduleProfile(argv[2], argv[3], std::stoull(argv[4]),
+                            mode == "online" ? ScheduleMode::Online : ScheduleMode::Offline);
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--kv-budget") {
+            KVBudget(argv[2]);
+            std::cout << "QWEN35_KV_BUDGET_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--kv-budget-device") {
+            Exercise(argv[2], argv[3], argv[4], false, "kv_budget");
+            std::cout << "QWEN35_KV_BUDGET_PASS tp1_kv_budget\n";
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--rejected-plan") {
             RejectedPlan(argv[2]);
             std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';
@@ -527,6 +1466,38 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--startup-capacity") {
+            if (std::string(argv[2]).find("state_") == 0) StateCapacity(argv[2]);
+            else StartupCapacity(argv[2]);
+            std::cout << "QWEN35_CAPACITY_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
+            if (std::string(argv[2]).find("memory_limit_") == 0) MemoryBudget(argv[2]);
+            else MemoryProtocol(argv[2]);
+            std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--memory-stats") {
+            Exercise(argv[2], argv[3], argv[4], false, "memory");
+            std::cout << "QWEN35_MEMORY_PASS tp1_memory\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--preempt") {
+            PreemptProtocol(argv[2]);
+            std::cout << "QWEN35_PREEMPT_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--preempt-reentry") {
+            Exercise(argv[2], argv[3], argv[4], false, "preempt");
+            std::cout << "QWEN35_REENTRY_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--receipt") {
+            Receipt(argv[2]);
+            std::cout << "QWEN35_RECEIPT_PASS " << argv[2] << '\n';
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--protocol") Protocol();

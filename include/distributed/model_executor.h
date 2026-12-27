@@ -40,7 +40,8 @@ enum class ExecutorCode {
     INVALID_ARGUMENT, UNSUPPORTED, MODEL_NOT_REGISTERED, LOAD_FAILED, NOT_READY,
     REQUEST_EXISTS, REQUEST_NOT_FOUND, GENERATION_MISMATCH, BUSY, RESOURCE_EXHAUSTED,
     RESTORE_FAILED, INVALID_STATE, COMPUTE_FAILED, COLLECTIVE_FAILED, RELEASE_FAILED,
-    RESOURCE_UNKNOWN, INTERNAL_ERROR
+    RESOURCE_UNKNOWN, INTERNAL_ERROR,
+    WARMUP_CAPACITY ///< 预热已经同步，显存读数可信但装不下当前组合。仅用于加载期间的资源核算。
 };
 
 /** 各池独立统计，容量和占用均以本卡为单位。 */
@@ -96,12 +97,31 @@ struct ParallelConfig {
     uint32_t rank{};    ///< 通信组内编号。
     uint32_t world{1};  ///< 参与该模型副本的 Rank 数。
 };
+
+/** 执行器在单卡预热结束后同步提交的显存观测和布局，单位均为字节，不跨进程保存。 */
+struct WarmupMemory {
+    uint64_t samples{};     ///< 本次预热的设备采样次数，至少包含开始、实际前向和结束。
+    uint64_t total{};       ///< 同一绑定设备在采样期间报告的总显存。
+    uint64_t minFree{};     ///< 采样点中最小的设备空闲量，可能受同卡其他进程影响。
+    uint64_t weights{};     ///< 本次常驻权重，已对共享地址去重。
+    uint64_t kv{};          ///< 预热时的基础 KV 池容量，不含后续扩容。
+    uint64_t activeState{}; ///< 预热前向已经覆盖的活动请求状态。
+    uint64_t states{};      ///< 计划中的全部状态容量，含活动请求和额外槽位。
+};
+
 /** 加载时固定的运行参数。 */
 struct RuntimeOptions {
     std::string precision{"float16"};  ///< 权重与激活计算精度。
     uint32_t pageSize{128};            ///< 每个 KV 页的 Token 数。
     bool graph{};                      ///< 是否要求图回放。
     bool prefixCache{};                ///< 是否允许跨请求前缀复用。
+    uint64_t modelStorageLimit{UINT64_MAX};   ///< Worker 按本卡启动预算给出的权重及必需缓存字节上限，独立检查器默认不限。
+    /// 本地同步加载期间借用，参数为权重、未建状态池和已建 KV 的字节数。返回含已建部分的 KV 总预算。
+    /// 不跨进程传递或由执行器保存。独立检查器未提供回调时只建最低保障页数。
+    std::function<uint64_t(uint64_t, uint64_t, uint64_t)> kvBudget{};
+    uint32_t prefillLimit{}; ///< 当前部署单请求的预热和运行块长上限，单位 Token。零使用执行器默认值。
+    /// 仅在本地同步加载期间借用一次。先提交实测值，再询问 KV 预算，独立检查器可省略。
+    std::function<void(const WarmupMemory &)> recordWarmup{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */
@@ -113,6 +133,12 @@ struct LoadParams {
     RuntimeOptions options;     ///< 模型实例的固定选项。
     FeatureSet required;        ///< 缺失时拒绝加载的能力。
 };
+/** 执行器按本卡实际布局上报一种可写状态的需求，供本次加载计算容量，不持有设备内存。 */
+struct StatePoolDemand {
+    uint64_t perSlot{};    ///< 单请求在本卡全部相关层的常驻字节。无此类状态时为零。
+    uint64_t temporary{};  ///< 整个候选批次验证与回滚的额外峰值字节，已经按执行方式汇总。
+};
+
 /** 模型加载后向协调器报告的实际布局。 */
 struct ModelInfo {
     std::string modelType;   ///< 已绑定的执行器类型。
@@ -123,6 +149,9 @@ struct ModelInfo {
     ResourceLimits capacity; ///< 可供本实例使用的额度。
     FeatureSet enabled;      ///< 当前实际启用的能力。
     std::vector<ShardSlice> weights; ///< 加载成功后按目标顺序记录已写入的源区间，仅随加载应答上报。
+    uint64_t weightBytes{}; ///< 供本卡启动核算的目标权重字节数。零表示执行器未上报，不随源区间传输。
+    StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
+    StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;
@@ -139,11 +168,12 @@ struct RestorePlan {
 /** 初始化时移交输入的只读引用，不触发前向。 */
 struct BeginParams {
     RequestKey key;                    ///< 本次分配身份。
-    TokenBufferRef input;              ///< 保留至最后一次计算使用完毕。
+    TokenBufferRef input;              ///< 保留至最后一次计算使用完毕。重算时按顺序拼接原提示词和已接受的输出。
     uint32_t positionBegin{};          ///< 绝对位置起点。
     uint32_t capacityTokens{};         ///< 请求逻辑位置上限。
     std::optional<RestorePlan> restore; ///< 未指定时从头计算。
     std::function<bool()> cancelled{}; ///< 仅在本次同步回载中检查取消，不得保存或跨进程传递。
+    uint64_t accepted{};               ///< 输入末尾已确认的输出数。重算时据此续接采样步号，不计作已恢复的缓存。
 };
 /** 仅报告已经确认的本卡恢复进度。 */
 struct BeginInfo {
@@ -152,6 +182,7 @@ struct BeginInfo {
     uint32_t restoredTokens{};  ///< 真实恢复位置，未命中为零。
     ResourceUsage usage;        ///< 初始占用。
     bool cancelled{};           ///< 回载已一致取消，仍须按该键收尾，禁止继续前向。
+    std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {
@@ -170,6 +201,21 @@ struct DeviceBuffer {
     uint64_t bytes{};                 ///< 有效字节长度。
     std::function<void()> wait;       ///< 读取前建立依赖，已就绪时可省略。
 };
+/** 正式抢占时的已确认边界。重算途中已接受的输出可能多于本代已处理的输入。 */
+struct ReleasePoint {
+    uint32_t computed{}; ///< 当前代已确认的连续输入长度，不计下一步待送入的 Token。
+    uint64_t accepted{}; ///< 请求所有代次累计接受的采样步数，重算历史不递增。
+
+    /** 同一代的重复回收只接受相同的进度。 */
+    bool operator==(const ReleasePoint &other) const {
+        return computed == other.computed && accepted == other.accepted;
+    }
+};
+/** 调度器已保留历史后，Worker 仅归还指定的一次分配，不结束逻辑请求。 */
+struct AllocationRelease {
+    RequestKey key;     ///< 本次抢占涉及的 UUID 和分配代次。
+    ReleasePoint point; ///< 执行器释放前必须核对的进度副本。
+};
 /** 有序执行计划。显式设备输入为空时由执行器从本卡请求记录组装。 */
 struct BatchInput {
     std::vector<BatchItem> items; ///< 覆盖批内所有输入位置。
@@ -177,6 +223,7 @@ struct BatchInput {
     DeviceBuffer tokens{};        ///< 可选 uint32[T]。
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
+    std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -200,9 +247,16 @@ struct ItemProgress {
     ResourceUsage released;            ///< 已归还资源。
     std::optional<uint32_t> logitsRow; ///< 在分数矩阵内的行号。
 };
+/** 本卡实际完成的归还与解除引用。 */
+struct ReleaseInfo {
+    RequestKey key;                     ///< 已完成的代次。
+    std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
+    std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
+};
 /** 原任务顺序下的结果，允许独立报告单项故障。 */
 struct BatchReport {
     std::vector<std::pair<RequestKey, Result<ItemProgress>>> items; ///< 逐项已确认进度。
+    std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {
@@ -214,12 +268,6 @@ struct EndParams {
     RequestKey key;       ///< 待释放分配。
     FinishReason reason;  ///< 已确定的结束原因。
 };
-/** 本卡实际完成的归还与解除引用。 */
-struct ReleaseInfo {
-    RequestKey key;                     ///< 已完成的代次。
-    std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
-    std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
-};
 /** 明确指定查询范围，避免正常执行隐式查询全组。 */
 enum class QueryScope { Model, Request, Resources };
 /** 指定本卡只读查询目标。 */
@@ -227,6 +275,13 @@ struct StateQuery {
     QueryScope scope;                    ///< 查询对象。
     std::optional<RequestId> uuid{};      ///< 查请求时必填。
     std::optional<uint64_t> generation{}; ///< 需要限定代次时指定。
+    bool cacheStorage{};                 ///< 仅查询本卡资源时按需统计缓存存储，不在前向过程中采集。
+};
+/** 当前执行器独立持有的设备存储字节数。池容量不随槽位借还变化，不包含公共管理器已登记的分配。 */
+struct CacheStorage {
+    uint64_t kvPool{};    ///< 所有本地物理 K/V 页池的底层容量，含池内空闲页。
+    uint64_t convolution{}; ///< 当前持有的卷积历史存储。
+    uint64_t recurrent{};   ///< 当前持有的递归矩阵存储。
 };
 /** 只读的已完成位置，禁止据此覆盖协调器状态。 */
 struct RequestProgress {
@@ -238,6 +293,7 @@ struct StateSnapshot {
     bool loaded{};                           ///< 实例是否已就绪。
     std::optional<RequestProgress> request;   ///< 指定请求的进度。
     std::optional<ResourceUsage> usage;       ///< 所查询的占用。
+    std::optional<CacheStorage> storage{};    ///< 仅显式查询时返回，未采集和零占用分别表示。
 };
 /** 明确选择整库。 */
 struct AllPrefixes {};

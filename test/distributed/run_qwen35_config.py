@@ -21,6 +21,11 @@ CASES = (
     "cfg_extra_layer", "cfg_mixed_prefix", "cfg_conflict_theta", "cfg_tp2_limit", "cfg_bad_rank",
 )
 
+# 使用同一个主机检查器验证加载帧和逐卡限额，无需创建权重文件。
+UTILIZATION = ("util_default", "util_slots", "util_roundtrip", "util_combined", "util_cards",
+               "util_full", "util_marker", "util_truncated", "util_invalid", "util_nonfinite",
+               "util_redundant", "util_wrong_operation")
+
 # 文本配置、外层配置、生成配置、期望的 EOS 列表或拒绝原因。分词固定返回词表最后一个 ID。
 SERVICE_CASES = {
     "service_nested": ({"eos_token_id": 2}, {"eos_token_id": 8}, {}, [2]),
@@ -168,7 +173,9 @@ def main():
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要全新的结果目录")
-    cases = SERVICE_CASES if args.service_only else CASES
+    if len(CASES) + len(UTILIZATION) + len(SERVICE_CASES) > 50:
+        parser.error("配置用例超过 50 项")
+    cases = SERVICE_CASES if args.service_only else (*CASES, *UTILIZATION)
     title = "Qwen3.5 服务入口配置" if args.service_only else "Qwen3.5 稠密模型配置与本卡加载计划"
     meta = dict(report_title=title, expected_case_count=len(cases),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
@@ -182,8 +189,11 @@ def main():
                 rows.append(check_service(directory, name))
             else:
                 binary = args.build.resolve() / "weaveinfer_executor_check"
-                write_case(directory, name)
-                rows.append(run_case(name, [str(binary), name, str(directory)], out, 10))
+                cmd = [str(binary), name]
+                if name not in UTILIZATION:
+                    write_case(directory, name)
+                    cmd.append(str(directory))
+                rows.append(run_case(name, cmd, out, 10))
         except Exception:
             backend = "process/python-config" if args.service_only else "process/contract"
             rows.append(dict(case=name, backend=backend, status="FAIL", reason=traceback.format_exc()))

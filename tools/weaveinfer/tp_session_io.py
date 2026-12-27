@@ -1,0 +1,138 @@
+"""进程会话的 JSON 帧适配。只按已提交请求分发事件，调度和资源决策留在 C++。"""
+
+import json
+import queue
+import socket
+import struct
+import threading
+import time
+
+
+class _Pending:
+    """/** 调用者持有的单次提交。接收线程投递消息，调用者独立消费至最终应答或断连。 */"""
+
+    def __init__(self, message, timeout):
+        self.sequence = message["id"]  # 当前连接递增序号，取消引用同一值。
+        self.uuid = message.get("uuid")  # 生成命令的内部请求标识，控制命令为空。
+        self.deadline = time.monotonic() + timeout  # 绝对截止时间，收到中间事件不续期。
+        self.events = queue.Queue()  # 单读者按线序接收 Token、负载和最终应答。
+        self.cancel_sent = False  # 仅调用线程置位，回调异常和外部取消共用一次通知。
+
+
+class SessionResponses:
+    """/** 一条常驻连接只有一个读者。按序号及 UUID 双重校验，协议损坏时唤醒全部等待者。 */"""
+
+    def __init__(self, channel, timeout, observe):
+        self._socket = channel  # 借用会话套接字，关闭由外层的 ExitStack 负责。
+        self._socket.settimeout(timeout)
+        self._timeout = timeout  # 单次请求期限，单位为秒。
+        self._observe = observe  # 按应答到达顺序核对原生累计计数，不执行用户回调。
+        self._writer = threading.Lock()  # 只保护一帧的写入，避免取消和新请求交错。
+        self._lock = threading.Lock()  # 仅保护提交表和连接失败状态。
+        self._pending = {}  # 序号到尚未收到最终应答的提交，出错时统一清空。
+        self._error = None  # 首次接收失败后拒绝新提交。
+        self._reader = threading.Thread(target=self._run, name="tp-session-reader", daemon=True)
+        self._reader.start()  # ready 握手完成后接管全部响应，资源回收前必须退出。
+
+    def _send(self, message):
+        data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(data) > 1024 * 1024:
+            raise ValueError("session request exceeds 1 MiB")
+        with self._writer:
+            self._socket.sendall(struct.pack("!I", len(data)) + data)
+
+    def submit(self, message):
+        """/** 会话持有提交锁时调用。先登记再发送，避免小应答早于登记返回。 */"""
+        ticket = _Pending(message, self._timeout)
+        with self._lock:
+            if self._error is not None:
+                raise RuntimeError(self._error)
+            if ticket.sequence in self._pending:
+                raise RuntimeError("duplicate session request id")
+            self._pending[ticket.sequence] = ticket
+        self._send(message)
+        return ticket
+
+    def cancel(self, ticket):
+        """/** 只取消原提交，迟到的事件不得复用新命令序号。 */"""
+        if ticket.cancel_sent:
+            return
+        with self._lock:
+            if ticket.sequence not in self._pending:
+                return
+        self._send(dict(op="cancel", id=ticket.sequence, uuid=ticket.uuid))
+        ticket.cancel_sent = True
+
+    def wait(self, ticket, on_event=None, on_load=None, cancel_event=None):
+        """/** 在调用线程执行该请求的回调，慢回调不会占用连接读写锁。 */"""
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                self.cancel(ticket)
+            remaining = ticket.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("session response deadline exceeded")
+            watch = cancel_event is not None and not ticket.cancel_sent
+            try:
+                result = ticket.events.get(timeout=min(0.001, remaining) if watch else remaining)
+            except queue.Empty:
+                continue
+            if isinstance(result, Exception):
+                raise result
+            event = result.get("event")
+            if event not in ("token", "load"):
+                return result
+            callback = on_event if event == "token" else on_load
+            if callback is None:
+                raise RuntimeError(f"unexpected {event} event")
+            callback(result)
+
+    def _exact(self, size):
+        data = bytearray()
+        while len(data) < size:
+            try:
+                part = self._socket.recv(min(65536, size - len(data)))
+            except socket.timeout:
+                continue  # 空闲连接没有提交期限，活跃请求由调用线程独立计时。
+            if not part:
+                raise RuntimeError("session disconnected")
+            data.extend(part)
+        return data
+
+    def _run(self):
+        """/** 从字节流读取完整帧。出现未知序号或身份冲突时禁止猜测事件归属。 */"""
+        try:
+            while True:
+                size = struct.unpack("!I", self._exact(4))[0]
+                if not 0 < size <= 512 * 1024 * 1024:
+                    raise RuntimeError("invalid session response size")
+                result = json.loads(self._exact(size))
+                if not isinstance(result, dict) or type(result.get("id")) is not int:
+                    raise RuntimeError("invalid session response id")
+                with self._lock:
+                    ticket = self._pending.get(result["id"])
+                if ticket is None or result.get("uuid") != ticket.uuid:
+                    raise RuntimeError("session response ID or UUID mismatch")
+                event = result.get("event")
+                if ticket.uuid is not None and event not in ("token", "load", "result"):
+                    raise RuntimeError("unexpected generation event")
+                self._observe(result)
+                if event not in ("token", "load"):
+                    with self._lock:
+                        del self._pending[ticket.sequence]
+                ticket.events.put(result)
+                if event == "shutdown":
+                    return
+        except BaseException as error:
+            with self._lock:
+                self._error = f"session receive failed: {error}"
+                for ticket in self._pending.values():
+                    ticket.events.put(RuntimeError(self._error))
+                self._pending.clear()
+
+    def stop(self):
+        """/** 回收进程前解除阻塞读取并等待唯一读者退出。 */"""
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self._reader.join()

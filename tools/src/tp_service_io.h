@@ -1,0 +1,355 @@
+#pragma once
+
+#include "json11.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <fcntl.h>
+#include <map>
+#include <mutex>
+#include <poll.h>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+
+namespace weaveinfer::distributed {
+
+/** 接管 Python 传入的控制连接，在启动 Worker 前禁止继承，退出通信线程后关闭。 */
+class SessionEndpoint {
+    int fd; ///< 会话独占的流或数据报描述符，构造成功后不再替换。
+public:
+    /**
+     * 核对描述符及套接字类型。失败时不接管描述符。
+     * @param value 启动参数中的十进制描述符，不能占用标准流。
+     * @param expected 生成通道使用 SOCK_STREAM，兼容取消通道使用 SOCK_DGRAM。
+     */
+    SessionEndpoint(const std::string &value, int expected) {
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+            throw std::runtime_error("invalid session fd");
+        fd = std::stoi(value);
+        int type = 0;
+        socklen_t size = sizeof(type);
+        if (fd < 3 || getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
+            type != expected || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0)
+            throw std::runtime_error("invalid session socket type or descriptor");
+    }
+    SessionEndpoint(const SessionEndpoint &) = delete;
+    SessionEndpoint &operator=(const SessionEndpoint &) = delete;
+    ~SessionEndpoint() { close(fd); }
+    int Descriptor() const { return fd; }
+};
+
+/**
+ * 常驻协调进程的服务通信线程。独占 Python 控制流与兼容取消通道，只负责消息交接。
+ * 请求状态、资源和调度决策仍归控制线程。每帧为网络序 uint32 长度和 UTF-8 JSON。
+ * 接收、发送分别保存进度，等待半帧或发送空间时仍可处理反向消息。
+ */
+class ServiceIO {
+    using Json = json11::Json;
+    /** 仅在本次会话中有效的提交记录，最终应答入队时移除。 */
+    struct Submission {
+        std::string uuid;       ///< 外部服务分配的内部 UUID，旧客户端可能留空。
+        bool cancelled = false; ///< 已收到有效取消事件，不代表在途计算停止或资源归还。
+    };
+
+    const int stream;          ///< 借用会话字节流，外层保证存活到线程退出。
+    const int legacyCancel;    ///< 借用旧数据报通道，-1 表示未提供。
+    int wake = -1;             ///< 响应入队、排空或中止时通知 poll。
+    int interrupt = -1;        ///< 本地取消提示，供可中止的 Worker 事务监听，不承载请求内容。
+    std::thread io;            ///< 本进程内唯一直接收发 Python 会话数据的线程。
+    mutable std::mutex mutex;  ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
+    std::condition_variable available; ///< 控制线程空闲时等待完整消息、断连或异常。
+    std::deque<Json> incoming; ///< 已收齐的命令，按会话序号交给控制线程。
+    std::deque<Json> outgoing; ///< 待发送的不可变响应，保持控制线程提交顺序。
+    std::map<uint32_t, Submission> active; ///< 本次会话尚未交付最终结果的生成命令。
+    std::set<std::string> uuids; ///< 活动 UUID 去重，空值仅兼容原有按序发送的客户端。
+    std::exception_ptr failure; ///< 通信失败后交给控制线程处理，禁止继续复用连接。
+    bool eof = false;           ///< 帧边界收到 EOF 时通知控制线程卸载。
+    bool draining = false;      ///< 控制线程已提交最后一个响应，发完后退出。
+    bool aborting = false;      ///< 析构强制唤醒，放弃未发送数据并退出。
+
+    // 以下字段只在服务通信线程内读写。
+    uint64_t next = 1;          ///< 下一条命令的期望序号，不允许 uint32 回绕。
+    bool earlyCancel = false;   ///< 旧客户端可能在下一条生成帧之前先发对应数据报。
+    bool shutdown = false;      ///< 收到关闭命令后不再接收新命令。
+    uint32_t header = 0;        ///< 网络序帧长，完整接收后才分配消息体。
+    size_t received = 0;        ///< 当前头部或消息体已读取的字节数。
+    std::string body;           ///< 正在接收的 JSON，空时表示下一段是头部。
+    std::string frame;          ///< 正在发送的完整帧，包含四字节头。
+    size_t sent = 0;            ///< 已成功写入的帧字节数，短写后从此位置续发。
+
+    /** 非阻塞 eventfd 合并通知。句柄存活到线程退出，计数饱和时已有可读通知。 */
+    static void Notify(int fd) noexcept {
+        const uint64_t one = 1;
+        ssize_t n;
+        do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    }
+
+    /** 读空一次本地通知，未收到通知时保持非阻塞。 */
+    static void Consume(int fd) {
+        uint64_t count;
+        ssize_t n;
+        do { n = read(fd, &count, sizeof(count)); } while (n < 0 && errno == EINTR);
+        if (n < 0 && errno != EAGAIN) throw std::runtime_error("session notification read failed");
+    }
+
+    /** 在交接锁内记录一次取消，迟到的取消不再匹配后续命令。 */
+    void Cancel(uint32_t id, const std::string *uuid) {
+        const auto it = active.find(id);
+        if (it == active.end()) return;
+        if (uuid && *uuid != it->second.uuid) throw std::runtime_error("session cancellation UUID mismatch");
+        if (!it->second.cancelled) {
+            it->second.cancelled = true;
+            Notify(interrupt);
+        }
+    }
+
+    /** 兼容原有网络序 uint32 数据报，允许下一条旧客户端命令先到达取消。 */
+    void Datagram() {
+        uint32_t message;
+        const auto n = recv(legacyCancel, &message, sizeof(message), MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n != ssize_t(sizeof(message)) || !ntohl(message) || ntohl(message) > next)
+            throw std::runtime_error("invalid cancellation message");
+        const auto id = ntohl(message);
+        if (id == next) {
+            earlyCancel = true;
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        Cancel(id, nullptr);
+    }
+
+    /** 从请求或应答中提取本连接的正整数序号，先检查范围再转换。 */
+    static uint32_t Sequence(const Json &message) {
+        const auto &number = message["id"];
+        const auto value = number.number_value();
+        if (!number.is_number() || !std::isfinite(value) || value < 1 || value > UINT32_MAX || std::floor(value) != value)
+            throw std::runtime_error("invalid session request id");
+        return static_cast<uint32_t>(value);
+    }
+
+    /** 解析完整帧。取消引用原生成命令，不消耗新命令序号，也不进入执行队列。 */
+    void Route(Json message) {
+        const auto id = Sequence(message);
+        const auto &op = message["op"].string_value();
+        const auto &uuid = message["uuid"].string_value();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (op == "cancel") {
+            if (message.object_items().size() != 3 || uuid.empty() || id >= next)
+                throw std::runtime_error("invalid session cancellation");
+            Cancel(id, &uuid);
+            return;
+        }
+        if (id != next) throw std::runtime_error("out-of-order session request id");
+        ++next;
+        if (op == "generate") {
+            if (!uuid.empty() && !uuids.insert(uuid).second)
+                throw std::runtime_error("duplicate active session UUID");
+            active.emplace(id, Submission{uuid, earlyCancel});
+        }
+        earlyCancel = false;
+        shutdown = op == "shutdown";
+        incoming.push_back(std::move(message));
+        available.notify_one();
+    }
+
+    /** 推进头部或消息体一段。截断帧是协议错误，干净 EOF 终止会话。 */
+    void Receive() {
+        const size_t size = body.empty() ? sizeof(header) : body.size();
+        char *target = body.empty() ? reinterpret_cast<char *>(&header) : body.data();
+        const auto n = recv(stream, target + received, size - received, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n < 0) throw std::runtime_error("session receive failed");
+        if (!n) {
+            if (received || !body.empty()) throw std::runtime_error("truncated session request");
+            std::lock_guard<std::mutex> lock(mutex);
+            eof = true;
+            Notify(interrupt);
+            available.notify_all();
+            return;
+        }
+        received += size_t(n);
+        if (received < size) return;
+        received = 0;
+        if (body.empty()) {
+            const auto length = ntohl(header);
+            if (!length || length > 1024 * 1024) throw std::runtime_error("session request exceeds 1 MiB or is empty");
+            body.resize(length);
+            return;
+        }
+        std::string error;
+        auto json = Json::parse(body, error);
+        body.clear();
+        if (!error.empty() || !json.is_object()) throw std::runtime_error("invalid session JSON");
+        Route(std::move(json));
+    }
+
+    /** 从控制线程取得下一帧，只在消息交接时加锁。 */
+    bool Prepare() {
+        Json message;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (aborting || eof) return false;
+            if (!frame.empty()) return true;
+            if (outgoing.empty()) return !draining;
+            message = std::move(outgoing.front());
+            outgoing.pop_front();
+        }
+        frame.resize(sizeof(uint32_t));
+        message.dump(frame);
+        const auto length = frame.size() - sizeof(uint32_t);
+        if (length > 512ULL * 1024 * 1024) throw std::runtime_error("session response exceeds 512 MiB");
+        const uint32_t net = htonl(static_cast<uint32_t>(length));
+        std::memcpy(frame.data(), &net, sizeof(net));
+        sent = 0;
+        return true;
+    }
+
+    /** 推进当前响应，遇到背压时交回 poll 等待，不阻塞收件。 */
+    void Send() {
+        const auto n = send(stream, frame.data() + sent, frame.size() - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n <= 0) throw std::runtime_error("session send failed");
+        sent += size_t(n);
+        if (sent == frame.size()) frame.clear();
+    }
+
+    /** 服务线程持续收发和检查取消，异常只通过交接区通知控制线程。 */
+    void Run() {
+        try {
+            while (Prepare()) {
+                const short events = short((shutdown ? 0 : POLLIN) | (frame.empty() ? 0 : POLLOUT));
+                pollfd fds[]{{wake, POLLIN, 0}, {stream, events, 0}, {legacyCancel, POLLIN, 0}};
+                const int count = poll(fds, 3, -1);
+                if (count < 0 && errno == EINTR) continue;
+                if (count < 0) throw std::runtime_error("session poll failed");
+                for (const auto &item : fds) {
+                    if (item.revents & (POLLERR | POLLNVAL)) throw std::runtime_error("session descriptor failed");
+                }
+                if (fds[0].revents) Consume(wake);
+                if (fds[2].revents & POLLHUP) throw std::runtime_error("cancellation socket disconnected");
+                if (fds[2].revents & POLLIN) Datagram();
+                if (shutdown && (fds[1].revents & POLLHUP))
+                    throw std::runtime_error("session closed before shutdown response");
+                if (fds[1].revents & (POLLIN | POLLHUP)) Receive();
+                if (fds[1].revents & POLLOUT) Send();
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex);
+            failure = std::current_exception();
+            Notify(interrupt);
+            available.notify_all();
+        }
+    }
+
+    /** 持有交接锁时检查通信异常。 */
+    void Check() const {
+        if (failure) std::rethrow_exception(failure);
+    }
+
+public:
+    /**
+     * 启动本副本服务线程，借用描述符到会话结束。
+     * @param fd Python 会话流。
+     * @param cancel 旧客户端取消数据报，可传 -1。
+     */
+    ServiceIO(int fd, int cancel) : stream(fd), legacyCancel(cancel) {
+        wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        interrupt = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        try {
+            if (wake < 0 || interrupt < 0) throw std::runtime_error("session eventfd creation failed");
+            io = std::thread(&ServiceIO::Run, this);
+        } catch (...) {
+            if (wake >= 0) close(wake);
+            if (interrupt >= 0) close(interrupt);
+            throw;
+        }
+    }
+
+    ~ServiceIO() {
+        if (io.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                aborting = true;
+                Notify(wake);
+            }
+            io.join();
+        }
+        close(wake);
+        close(interrupt);
+    }
+
+    /** 等待下一条完整命令。只有控制线程消费命令，干净断连时返回 false。 */
+    bool Read(Json &message) {
+        std::unique_lock<std::mutex> lock(mutex);
+        available.wait(lock, [&] { return failure || eof || !incoming.empty(); });
+        Check();
+        if (eof) return false;
+        message = std::move(incoming.front());
+        incoming.pop_front();
+        return true;
+    }
+
+    /**
+     * 交付一个响应，生成的最终结果入队时一并解除取消关联。
+     * @param response 已由控制线程确定的结果、错误、Token 或控制应答。
+     */
+    void Write(Json response) {
+        std::lock_guard<std::mutex> lock(mutex);
+        Check();
+        if (eof || draining) throw std::runtime_error("session client disconnected");
+        if (response["event"].string_value() == "result") {
+            const auto it = active.find(Sequence(response));
+            if (it == active.end() || it->second.uuid != response["uuid"].string_value())
+                throw std::runtime_error("unknown session completion");
+            uuids.erase(it->second.uuid);
+            active.erase(it);
+        }
+        if (outgoing.empty()) Notify(wake);
+        outgoing.push_back(std::move(response));
+    }
+
+    /** 返回内部通知描述符，Worker 通信线程只监听，本函数不转移所有权。 */
+    int Interrupt() const { return interrupt; }
+
+    /** 按原命令查询取消，消费唤醒计数不会移除其他请求的取消标记。 */
+    bool Cancelled(uint32_t id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        Consume(interrupt);
+        Check();
+        if (eof) throw std::runtime_error("session client disconnected");
+        return active.at(id).cancelled;
+    }
+
+    /** 通信协议损坏或客户端已离开时不可复用会话。 */
+    bool Connected() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return !failure && !eof;
+    }
+
+    /** 控制线程结束后排空最终应答，传播剩余写入错误。 */
+    void Finish() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            draining = true;
+            Notify(wake);
+        }
+        io.join();
+        Check();
+    }
+};
+
+} // namespace weaveinfer::distributed

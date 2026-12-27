@@ -97,6 +97,7 @@ public:
             return Completion<BeginInfo>(ExecutorError{code, Scope::Request, why, p.key});
         };
         if (!io.weights || isolated) return reject(Code::NOT_READY, "model unavailable");
+        if (p.accepted) return reject(Code::UNSUPPORTED, "Qwen3 compatibility path cannot replay generated history");
         if (current) return reject(current->begin.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
                                    "Qwen3 request already active");
         if (released && p.key.uuid == released->key.uuid && p.key.generation <= released->key.generation)
@@ -109,7 +110,7 @@ public:
             (p.restore && (!p.restore->sources.empty() || p.restore->tokens != p.input->size() - 1)))
             return reject(Code::UNSUPPORTED, "Qwen3 requires the local prefix lookup plan");
 
-        BeginInfo info{p.key, ++serial, 0, {}};
+        BeginInfo info{p.key, ++serial, 0, {}, false, "qwen3.context"};
         try {
             info.restoredTokens = Layer().PrepareRequest(*p.input, p.capacityTokens, p.positionBegin, p.cancelled);
             info.usage.pages = Pages(info.restoredTokens);
@@ -126,7 +127,7 @@ public:
     /** 诊断使用独立身份和输入。普通 TP 只接受完整的未命中后缀或单步解码。 */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !io.weights) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
-        if (input.items.size() != 1 || input.tokens.data || input.positions.data)
+        if (input.release || input.items.size() != 1 || input.tokens.data || input.positions.data)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected one local Qwen3 item"};
         const auto &item = input.items.front();
         if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep)
@@ -193,13 +194,15 @@ public:
             isolated = true;
             return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker, e.what(), p.key});
         }
-        released = ReleaseInfo{p.key, {{"qwen3.context", current->begin.context}}, {}};
+        released = ReleaseInfo{p.key, {{current->begin.contextPool, current->begin.context}}, {}};
         current.reset();
         return Completion<ReleaseInfo>(*released);
     }
 
     /** 返回已确认的请求进度或本卡最紧张的页池占用，不为查询建立页池。 */
     Result<StateSnapshot> QueryState(const StateQuery &p) const override {
+        if (p.cacheStorage)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "legacy storage statistics unavailable"};
         StateSnapshot state{io.weights && !isolated, std::nullopt, std::nullopt};
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};

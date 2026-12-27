@@ -115,12 +115,15 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
     ExecutorReply reply;
     switch (cmd.op) {
         case ExecutorOp::LoadModel:
+            if (cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization)
+                throw std::invalid_argument("legacy protocol cannot set GPU memory utilization");
             if (maxTensorBytes) group.LoadQwen3(cmd.modelDir, maxTensorBytes);
             else group.LoadQwen3(cmd.modelDir);
             states.clear();
             checkActive = false;
             break;
         case ExecutorOp::ExecuteBatch:
+            if (cmd.release) throw std::logic_error("legacy protocol cannot release a preempted allocation");
             if (cmd.phase == Phase::Prefill) {
                 if (cmd.start || cmd.count != cmd.prompt.size() || cmd.step != 1 || input.previous)
                     throw std::logic_error("invalid Qwen3 initial batch");

@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <string>
@@ -16,30 +17,34 @@ namespace distributed {
 
 enum class ProcessGroupState { Stopped, Starting, Ready, Failed, Stopping };
 
+/** 协调进程在创建进程组时复制的启动配置，整个组运行期间固定使用同一份。 */
 struct ProcessGroupOptions {
-    std::string workerPath;
+    std::string workerPath; ///< 本地 Worker 可执行文件路径。
     // CUDA_VISIBLE_DEVICES 生效后的逻辑设备编号，顺序决定 rank。
     std::vector<int> devices;
-    bool controlOnly = false;
-    int startupTimeoutMs = 60000;
-    int operationTimeoutMs = 10000;
-    int shutdownTimeoutMs = 3000;
-    int heartbeatIntervalMs = 1000;
+    bool controlOnly = false; ///< 仅检查协议，不绑定设备或创建通信组。
+    int startupTimeoutMs = 60000; ///< 全组启动超时，毫秒。
+    int operationTimeoutMs = 10000; ///< 普通指令超时，毫秒。
+    int shutdownTimeoutMs = 3000; ///< 退出确认超时，毫秒。
+    int heartbeatIntervalMs = 1000; ///< 两次存活探测的间隔，毫秒。
     // 组内全部 worker 使用相同 Decode Graph 模式；不支持与 controlOnly 组合。
     bool cudaGraph = false;
     bool customAllReduce = false; // 严格要求双卡 P2P；大消息显式走 NCCL。
     bool prefixCache = false; // TP 组或独立 Attention 副本复用 FT 完整页。
     bool batchInvariant = false; // 固定 SM70 专家 GEMM，组生命周期内不可切换。
     uint32_t pageSize = 0, cacheTokens = 0; // 0 沿用默认页长和容量，EP 默认按上下文上限建池。
+    bool reportDeviceMemory = false; ///< 启动规划需要逐卡总量时启用 Hello 扩展，不影响旧入口。
 };
 
+/** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
 struct ProcessWorkerInfo {
-    int rank;
-    int device;
-    int pid;
-    int cudaRuntimeVersion = 0;
-    int ncclVersion = 0;
-    std::string deviceName;
+    int rank;                    ///< 该 Worker 在当前组内的编号。
+    int device;                  ///< Worker 绑定的可见 CUDA 设备编号。
+    int pid;                     ///< 当前子进程的本机 PID，重启后重新分配。
+    int cudaRuntimeVersion = 0;  ///< 设备绑定后取得的 CUDA Runtime 版本，控制模式为零。
+    int ncclVersion = 0;         ///< Worker 使用的 NCCL 版本，控制模式为零。
+    std::string deviceName;      ///< CUDA 设备名称或控制模式说明。
+    uint64_t deviceTotal{};      ///< 按需上报的单卡总显存字节数，未请求时为零。
 };
 
 struct ProcessModelInfo {
@@ -122,7 +127,10 @@ struct QwenMoeLayerResult {
     bool indexedDecode = false;
 };
 
-// Linux 单机控制面。Ready 仅代表 worker/通信就绪，不代表模型已加载。
+/**
+ * Linux 单机控制面。每个进程组独占一个 Worker 通信线程和一组连接。
+ * Ready 表示握手完成，模型是否已加载由加载结果确定。同步调用只等待本次提交的结果。
+ */
 class ProcessGroup {
 public:
     ProcessGroup();
@@ -147,11 +155,24 @@ public:
     void Ping();
 
     /**
+     * 向本组的通信线程提交一次心跳，不等待其他事务返回。
+     * @return 整组应答的完成事件。停止后拒绝新提交，尚未下发的任务通过事件报告取消。
+     */
+    std::future<void> PingAsync();
+
+    /**
      * 在单卡组提交一条公共模型命令并核对实际应答。
      * @param command 模型或请求操作，按值编码，设备引用留在 Worker 内。
      * @return 本卡确认的进度。协议或设备故障时终止组，禁止重放计算。
      */
     ExecutorReply ExecuteModel(const ExecutorCommand &command);
+
+    /**
+     * 提交一条独立持有输入的单卡公共指令。编码失败时不入队。
+     * @param command 当前会话的指令，按值交接后不再借用调用线程的数据。
+     * @return 本条指令的应答或错误。放弃读取结果不会撤销已经提交的操作。
+     */
+    std::future<ExecutorReply> ExecuteModelAsync(ExecutorCommand command);
 
     /**
      * 向单卡 Worker 提交一轮有序的公共执行计划。
@@ -161,6 +182,13 @@ public:
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
      */
     std::vector<ExecutorReply> ExecuteModelBatch(const std::vector<ExecutorCommand> &plans);
+
+    /**
+     * 将整轮执行计划作为一个有序事务交给通信线程，入队前检查计划是否合法。
+     * @param plans 调用方交付的批次副本，返回后可以立即准备下一轮。
+     * @return 所有计划的应答按输入顺序返回，未发送或应答校验失败时报告异常。
+     */
+    std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(std::vector<ExecutorCommand> plans);
 
     /**
      * 执行通信自检，经生产 Sum 路径规约 FP32[count]，按 rank 拼接读回。
@@ -285,7 +313,7 @@ public:
      * @param positionBegin RoPE 起点，整个容量的位置必须不超过 1048576。
      * @param timeoutMs 整组截止时间，必须为正。
      * @param cancelFd 借用会话取消通道，仅在本次等待期间监听，-1 表示禁用。
-     * @param cancelled 通道可读时消费数据报，只在当前请求命中时返回 true。
+     * @param cancelled 通信线程在通道可读时调用，仅命中当前请求才返回 true，不得重入本组通信。
      * @return Prompt 末 token 的完整 FP32 logits。已转发取消时返回空，仍须调用 End。
      */
     std::vector<float> BeginQwen3Request(const std::vector<uint32_t> &tokenIds,
@@ -324,7 +352,7 @@ public:
     std::vector<Qwen3KVUsage> Qwen3KVUsages();
 
     /**
-     * 停止监控、请求正常退出并回收全部 worker。
+     * 拒绝新提交，通知未下发的任务终止，等待当前事务结束后由通信线程关闭并回收 Worker。
      *
      * 正常退出超时后发送 SIGKILL，在限定时间内轮询回收，不无限 waitpid。
      * 可重复调用；退出异常保留在 LastError，未能回收的进程阻止再次 Start。
@@ -341,7 +369,7 @@ private:
     std::vector<ProcessModelInfo> LoadModel(const std::string &directory,
         uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int timeoutMs, bool moe);
     struct Impl;
-    std::unique_ptr<Impl> impl;
+    std::unique_ptr<Impl> impl; ///< 独占进程组状态，析构前先停止通信线程。
 };
 
 } // namespace distributed

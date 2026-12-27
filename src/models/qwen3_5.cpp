@@ -6552,6 +6552,14 @@ namespace weaveinfer {
     const std::string Qwen3_5Model::language_prefix = "model.language_model.";
     const std::string Qwen3_5Model::visual_prefix = "model.visual.";
 
+    int Qwen3_5Model::ProcessKVPoolIndex(int layer, bool key) const {
+        if (layer < 0 || layer >= block_cnt || processLayers.size() != size_t(block_cnt) ||
+            IsLinearAttentionLayer(layer) || threadTpPagedCacheBase < 0 ||
+            threadTpPagedCacheBase > (INT_MAX - 1) / 2 - layer)
+            throw std::logic_error("invalid Qwen3.5 process KV layer or cache base");
+        return (threadTpPagedCacheBase + layer) * 2 + (key ? 0 : 1);
+    }
+
     void Qwen3_5Model::BindProcessLayerPlan(const std::string &order) {
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))

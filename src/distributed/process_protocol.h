@@ -40,12 +40,12 @@ struct Message {
     std::vector<uint8_t> payload;
 };
 
-/** 父进程借用的 worker 句柄；仅在进程组互斥锁保护下使用，不负责关闭或回收。 */
+/** 通信线程为本次事务借用的 Worker 身份和句柄，事务结束后才可关闭或回收。 */
 struct WorkerWatch {
-    int rank;
-    int fd;
-    int pidfd;
-    int pid;
+    int rank;   ///< 本次启动的组内编号，按此编号归属响应。
+    int fd;     ///< 当前会话的非阻塞控制连接。
+    int pidfd;  ///< 对应子进程的 Linux 退出监听句柄。
+    int pid;    ///< 本次创建的子进程号，用于读取退出诊断。
 };
 
 /** 单次控制事务的退出监控上下文；session/sequence 用于识别退出前留下的错误回复。 */
@@ -67,6 +67,19 @@ void Put32(std::vector<uint8_t> &bytes, uint32_t value);
 uint32_t Get32(const std::vector<uint8_t> &bytes, size_t offset);
 void Put64(std::vector<uint8_t> &bytes, uint64_t value);
 uint64_t Get64(const std::vector<uint8_t> &bytes, size_t offset);
+/** 在双方约定扩展后，Hello 的 UUID 和设备名之间包含此标记及总显存字节数。 */
+inline constexpr uint32_t kHelloDeviceMemory = 0x314d5047; // GPM1
+
+/**
+ * 在已核对身份的启动帧中读取单卡硬件信息，不允许用缺失的读数选择默认档位。
+ * @param payload 含固定 40 字节身份与设备 UUID 的完整 Hello 消息体。
+ * @return 本卡设备总显存字节数。无设备名、标记错误或总量无效时拒绝启动。
+ */
+inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
+    if (payload.size() <= 52 || Get32(payload, 40) != kHelloDeviceMemory || !Get64(payload, 44))
+        throw std::runtime_error("missing worker GPU memory capacity");
+    return Get64(payload, 44);
+}
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
 Message Receive(int fd, Deadline deadline, const WaitContext *context = nullptr);
 void CheckWorkerExits(const WaitContext &context);

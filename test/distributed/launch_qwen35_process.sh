@@ -9,6 +9,10 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --lifecycle-only ]]; then
+    shift
+    name=request_lifecycle
+    runner=run_request_lifecycle.py
 elif [[ ${1:-} == --entry-only ]]; then
     shift
     name=qwen35_entry
@@ -37,6 +41,46 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --session-io-only ]]; then
+    shift
+    name=session_io
+    runner=run_session_io.py
+elif [[ ${1:-} == --worker-io-only ]]; then
+    shift
+    name=worker_io
+    runner=run_worker_io.py
+elif [[ ${1:-} == --adjust-only ]]; then
+    shift
+    name=qwen35_adjust
+    runner=run_qwen35_adjust.py
+elif [[ ${1:-} == --peak-only ]]; then
+    shift
+    name=qwen35_peak
+    runner=run_qwen35_peak.py
+elif [[ ${1:-} == --warmup-only ]]; then
+    shift
+    name=qwen35_warmup
+    runner=run_qwen35_warmup.py
+elif [[ ${1:-} == --limits-only ]]; then
+    shift
+    name=qwen35_limits
+    runner=run_qwen35_limits.py
+elif [[ ${1:-} == --schedule-only ]]; then
+    shift
+    name=qwen35_schedule
+    runner=run_qwen35_schedule.py
+elif [[ ${1:-} == --kv-budget-only ]]; then
+    shift
+    name=qwen35_kv_budget
+    runner=run_qwen35_kv_budget.py
+elif [[ ${1:-} == --capacity-only ]]; then
+    shift
+    name=qwen35_capacity
+    runner=run_qwen35_capacity.py
+elif [[ ${1:-} == --memory-only ]]; then
+    shift
+    name=qwen35_memory
+    runner=run_qwen35_memory.py
 elif [[ ${1:-} == --index-only ]]; then
     shift
     name=qwen35_index

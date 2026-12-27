@@ -1,6 +1,8 @@
 #include "distributed/qwen3_generation.h"
+#include "distributed/startup_schedule.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
+#include "tp_service_io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -125,6 +127,19 @@ Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter
 }
 
 /**
+ * 单独附带请求归还失败的证据，保留原始错误和已锁定的结束原因。
+ * @param executor 已隔离的会话保留故障，未触发收尾故障时不写字段。
+ * @param report 当前请求或退出报告。资源代次使用十进制字符串以保留完整精度。
+ */
+void ReportCleanup(const ProcessGeneration &executor, Json::object &report) {
+    if (const auto failure = executor.CleanupFailure()) {
+        report["request_cleanup"] = Json::object{
+            {"uuid", failure->uuid}, {"generation", std::to_string(failure->generation)},
+            {"finish_reason", failure->finishReason}, {"error", failure->error}};
+    }
+}
+
+/**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
  * @param executor 已加载模型的公共生成会话。
  * @param legacy 旧控制协议的诊断快照来源，公共二进制协议传空。
@@ -187,139 +202,11 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         if (legacy) report["graph"] = GraphState(legacy->States());
     } catch (...) {
         report["steps"] = std::move(steps);
+        ReportCleanup(executor, report);
         throw;
     }
     report["steps"] = std::move(steps);
 }
-
-/**
- * 常驻协调器的独立控制 socket；stdout/stderr 只承载日志，避免 NCCL 输出污染协议。
- * 每条 JSON 前置网络字节序 uint32 长度；输入上限 1 MiB，断连触发整组关闭。
- */
-class SessionSocket {
-    int fd;
-public:
-    /** 接管父进程传入的 socket，并禁止 worker 继承；描述符非法时拒绝启动。 */
-    explicit SessionSocket(const std::string &value) : fd(-1) {
-        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::runtime_error("invalid session fd");
-        }
-        int candidate = std::stoi(value), type = 0;
-        socklen_t size = sizeof(type);
-        if (candidate < 3 || getsockopt(candidate, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
-            type != SOCK_STREAM || fcntl(candidate, F_SETFD, FD_CLOEXEC) != 0) {
-            throw std::runtime_error("session fd must be a stream socket");
-        }
-        fd = candidate;
-    }
-    ~SessionSocket() { if (fd >= 0) close(fd); }
-
-    /** 非阻塞检查控制端是否退出；不消费下一条消息，也不改变 socket 阻塞模式。 */
-    bool Disconnected() const {
-        char byte;
-        ssize_t count;
-        do { count = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); } while (count < 0 && errno == EINTR);
-        if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            throw std::runtime_error("session connection check failed");
-        }
-        return count == 0;
-    }
-
-    /** 精确读取指定字节数；仅帧头起始处允许干净 EOF，其余断连均拒绝。 */
-    bool ReadBytes(char *buffer, size_t size, bool allowEof = false) {
-        size_t offset = 0;
-        while (offset < size) {
-            ssize_t count = recv(fd, buffer + offset, size - offset, 0);
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0) throw std::runtime_error("session receive failed");
-            if (count == 0) {
-                if (offset == 0 && allowEof) return false;
-                throw std::runtime_error("truncated session request");
-            }
-            offset += size_t(count);
-        }
-        return true;
-    }
-
-    /** 读取有界 JSON 对象；干净 EOF 返回 false，截断帧和非法 JSON 抛异常。 */
-    bool Read(Json &message) {
-        uint32_t header = 0;
-        if (!ReadBytes(reinterpret_cast<char*>(&header), sizeof(header), true)) return false;
-        uint32_t length = ntohl(header);
-        if (!length || length > 1024 * 1024) throw std::runtime_error("session request exceeds 1 MiB or is empty");
-        std::string text(length, '\0'), error;
-        ReadBytes(&text[0], text.size());
-        message = Json::parse(text, error);
-        if (!error.empty() || !message.is_object()) throw std::runtime_error("invalid session JSON");
-        return true;
-    }
-
-    /** 完整发送缓冲区，禁用 SIGPIPE；客户端断连由外层统一回收所有 worker。 */
-    void WriteBytes(const char *data, size_t size) {
-        size_t offset = 0;
-        while (offset < size) {
-            ssize_t count = send(fd, data + offset, size - offset, MSG_NOSIGNAL);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) throw std::runtime_error("session send failed");
-            offset += size_t(count);
-        }
-    }
-
-    /** 发送带长度头的 JSON，兼容仓库 json11 的多行输出；响应最多 512 MiB。 */
-    void Write(const Json &message) {
-        std::string text = message.dump();
-        if (text.size() > 512ULL * 1024 * 1024) throw std::runtime_error("session response exceeds 512 MiB");
-        uint32_t header = htonl(uint32_t(text.size()));
-        WriteBytes(reinterpret_cast<const char*>(&header), sizeof(header));
-        WriteBytes(text.data(), text.size());
-    }
-};
-
-/**
- * 独立数据报取消通道；消息只携带网络字节序 uint32 请求 ID。
- * 旧请求的迟到取消直接丢弃，不能取消下一请求；消息格式错误使整组失败。
- */
-class SessionCancellation {
-    int fd = -1; // 协调器独占，等待 worker 回复时只借给本次控制事务。
-    bool valid = true; // 协议损坏后置为 false，禁止后续请求复用该会话。
-public:
-    /** 接管父进程传入的 datagram socket，禁止 worker 继承。 */
-    explicit SessionCancellation(const std::string &value) {
-        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::runtime_error("invalid cancellation fd");
-        }
-        int candidate = std::stoi(value), type = 0;
-        socklen_t size = sizeof(type);
-        if (candidate < 3 || getsockopt(candidate, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
-            type != SOCK_DGRAM || fcntl(candidate, F_SETFD, FD_CLOEXEC) != 0) {
-            throw std::runtime_error("cancellation fd must be a datagram socket");
-        }
-        fd = candidate;
-    }
-    ~SessionCancellation() { if (fd >= 0) close(fd); }
-
-    /** 仅供同线程等待可读事件，数据报仍统一由 Requested 校验并消费。 */
-    int Descriptor() const { return fd; }
-
-    /** 协议损坏后不可继续复用会话。 */
-    bool Valid() const { return valid; }
-
-    /** 消费已到达的取消 ID；只有当前 ID 命中时返回 true，未来 ID 属于协议错误。 */
-    bool Requested(uint32_t id) {
-        bool cancelled = false;
-        for (;;) {
-            uint32_t message = 0;
-            ssize_t count = recv(fd, &message, sizeof(message), MSG_DONTWAIT | MSG_TRUNC);
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return cancelled;
-            if (count != static_cast<ssize_t>(sizeof(message)) || ntohl(message) > id || ntohl(message) == 0) {
-                valid = false;
-                throw std::runtime_error("invalid cancellation message");
-            }
-            cancelled = cancelled || ntohl(message) == id;
-        }
-    }
-};
 
 /** 汇总各worker最紧张页池的计数；计算步外仅读CPU状态，不触发GPU同步。 */
 Json::object LoadState(ProcessGroup &group) {
@@ -437,21 +324,23 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
 }
 
 /**
- * 在同一进程组串行处理多次生成；权重只加载一次，每次生成独立释放 KV。
+ * 独立服务线程持续收发请求和取消事件，控制线程逐条执行生成并交付结果。
  * @param group 已加载模型的进程组；退出时卸载并停止。
  * @param executor 常驻公共生成会话，持有最近一次的资源确认。
  * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
- * @param socket 独立控制通道，id 必须从 1 开始连续递增。
+ * @param endpoint 独立控制通道，id 必须从 1 开始连续递增。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
- * @param cancellation 可选取消通道；不与控制帧混用，迟到取消按请求 ID 隔离。
+ * @param cancellation 兼容旧客户端的取消数据报通道，新客户端按序号及 UUID 发送取消帧。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
-           SessionSocket &socket, bool trace, Json::object &report, SessionCancellation *cancellation) {
+           SessionEndpoint &endpoint, bool trace, Json::object &report, SessionEndpoint *cancellation) {
+    ServiceIO socket(endpoint.Descriptor(), cancellation ? cancellation->Descriptor() : -1);
     auto ready = report;
     ready["event"] = "ready";
     ready["protocol"] = 1;
+    ready["session_multiplex"] = 1;
     ready["status"] = "PASS";
     ready["model_load_count"] = 1;
     ready["cache"] = EmptyCache(executor, legacy);
@@ -475,7 +364,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         std::set<std::string> fields = op == "generate" ?
             std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
             op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
-        if (!legacy && op == "generate") {
+        if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
             fields.insert("uuid");
             if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
                 throw std::invalid_argument("missing internal UUID");
@@ -518,6 +407,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             if (!complete && loadSequence && now - lastLoad < std::chrono::milliseconds(100)) return;
             auto event = LoadState(group);
             event["event"] = "load";
+            if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
             event["id"] = static_cast<long long>(id);
             event["sequence"] = static_cast<long long>(loadSequence++);
             event["phase"] = complete ? "complete" : "running";
@@ -528,18 +418,19 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         Json::object result{{"event", "result"}, {"id", static_cast<long long>(id)},
             {"status", "FAIL"}, {"backend", report["backend"]}, {"workers", report["workers"]},
             {"execution", report["execution"]}};
-        if (!legacy) result["uuid"] = message["uuid"];
+        if (message.object_items().count("uuid")) result["uuid"] = message["uuid"];
         try {
             Generate(executor, legacy, message["uuid"].string_value(), message["request"], trace, result, [&]() {
-                if (socket.Disconnected()) throw std::runtime_error("session client disconnected");
-                return cancellation && cancellation->Requested(id);
+                return socket.Cancelled(id);
             }, [&](uint32_t token) {
                 emitLoad(false);
                 if (streamTokens) {
-                    socket.Write(Json::object{{"event", "token"}, {"id", static_cast<long long>(id)},
-                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}});
+                    Json::object event{{"event", "token"}, {"id", static_cast<long long>(id)},
+                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}};
+                    if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
+                    socket.Write(std::move(event));
                 }
-            }, cancellation ? cancellation->Descriptor() : -1);
+            }, socket.Interrupt());
             result["status"] = "PASS";
             result["reusable"] = true;
         } catch (const std::exception &error) {
@@ -550,7 +441,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 if (legacy) result["error"] = Qwen3GenerationCancelled().what();
             }
             bool reusable = false;
-            if (group.State() == ProcessGroupState::Ready && (!cancellation || cancellation->Valid())) {
+            if (group.State() == ProcessGroupState::Ready && socket.Connected()) {
                 try {
                     result["cache_after_error"] = EmptyCache(executor, legacy);
                     if (legacy) result["graph"] = GraphState(legacy->States());
@@ -560,7 +451,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             result["reusable"] = reusable;
             if (reusable) emitLoad(true);
             socket.Write(result);
-            if (!reusable) throw;
+            if (!reusable) {
+                socket.Finish();
+                throw;
+            }
             continue;
         }
         emitLoad(true);
@@ -582,6 +476,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         reply["id"] = static_cast<long long>(expected - 1);
         socket.Write(reply);
     }
+    socket.Finish();
 }
 }
 
@@ -589,6 +484,9 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
  *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
+ *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
+ *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
+ *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -598,16 +496,20 @@ int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "qwen3_process_generate_cublas_nccl"}};
     std::unique_ptr<Qwen3GenerationAdapter> compatibility;
     std::unique_ptr<ProcessGeneration> resident;
-    std::unique_ptr<SessionSocket> session;
-    std::unique_ptr<SessionCancellation> cancellation;
+    std::unique_ptr<SessionEndpoint> session;
+    std::unique_ptr<SessionEndpoint> cancellation;
     try {
         std::map<std::string, std::string> args;
         for (int i = 1; i < argc; i += 2) {
-            const std::string key = argv[i];
+            std::string key = argv[i];
+            if (key == "--max_batch") key = "--max-batch";
+            if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
-                key != "--chunked-prefill-size" && key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
+                key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
+                key != "--max-batch" && key != "--max-batched-tokens" &&
+                key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
             }
@@ -641,11 +543,11 @@ int main(int argc, char **argv) {
         }
         if (args.count("--cancel-fd")) {
             if (!args.count("--session-fd")) throw std::runtime_error("cancel-fd requires session-fd");
-            cancellation.reset(new SessionCancellation(args.at("--cancel-fd")));
+            cancellation.reset(new SessionEndpoint(args.at("--cancel-fd"), SOCK_DGRAM));
         }
         Json request;
         if (args.count("--session-fd")) {
-            session.reset(new SessionSocket(args.at("--session-fd")));
+            session.reset(new SessionEndpoint(args.at("--session-fd"), SOCK_STREAM));
         } else {
             auto path = fs::path(args.at("--request"));
             if (fs::file_size(path) > 1024 * 1024) {
@@ -660,11 +562,41 @@ int main(int argc, char **argv) {
         }
 
         ProcessGroupOptions options;
+        const auto batch = args.count("--max-batch") ? ParseScheduleLimit("--max_batch", args.at("--max-batch")) : -1;
+        const auto tokens = args.count("--max-batched-tokens") ?
+            ParseScheduleLimit("--max_batched_tokens", args.at("--max-batched-tokens")) : -1;
+        if (!args.count("--model-type") && (args.count("--max-batch") || args.count("--max-batched-tokens")))
+            throw std::invalid_argument("schedule limits require the Qwen3.5 TP1 process backend");
+        if (batch > 1)
+            throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
+
+        auto scheduleMode = ScheduleMode::Offline;
+        if (args.count("--schedule-mode")) {
+            const auto &mode = args.at("--schedule-mode");
+            if (!args.count("--model-type") || (mode != "online" && mode != "offline") ||
+                (mode == "online" && !session))
+                throw std::invalid_argument("invalid --schedule-mode for model executor");
+            if (mode == "online") scheduleMode = ScheduleMode::Online;
+        }
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
         const uint32_t chunk = ParsePagedSize(args, "--chunked-prefill-size");
         if (chunk && !args.count("--model-type")) throw std::invalid_argument("chunking requires model executor");
+        double utilization = kDefaultGpuMemoryUtilization;
+        if (args.count("--gpu-memory-utilization")) {
+            const auto &text = args.at("--gpu-memory-utilization");
+            if (!args.count("--model-type") || text.empty() || text.find_first_not_of("0123456789.+-eE") != std::string::npos)
+                throw std::invalid_argument("invalid --gpu-memory-utilization for model executor");
+            size_t consumed = 0;
+            try {
+                utilization = std::stod(text, &consumed);
+            } catch (const std::logic_error &) {
+                throw std::invalid_argument("invalid --gpu-memory-utilization value");
+            }
+            if (consumed != text.size() || !ValidGpuMemoryUtilization(utilization))
+                throw std::invalid_argument("--gpu-memory-utilization must be in (0, 1]");
+        }
         options.pageSize = ParsePagedSize(args, "--page-size");
         options.cacheTokens = ParsePagedSize(args, "--tokens");
         report["execution"] = options.cudaGraph ? "decode_cuda_graph" : "eager";
@@ -686,19 +618,66 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("expected Qwen3.5 TP1 FP16 Eager, page size 128 and capacity 2048");
             report["backend"] = "qwen35_process_tp1_eager";
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
+            options.reportDeviceMemory = true;
         }
         group.Start(options);
-        Json::array workers;
-        for (const auto &worker : group.Workers()) {
-            workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
-                {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
-        }
-        report["workers"] = workers;
+        auto describeWorkers = [&] {
+            auto hardware = group.Workers();
+            Json::array workers;
+            for (const auto &worker : hardware) {
+                workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
+                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
+            }
+            report["workers"] = workers;
+            return hardware;
+        };
+        auto hardware = describeWorkers();
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
-            resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"), chunk ? chunk : 2048);
+            if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
+            const auto gpu = hardware.front();
+            const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
+            // 当前 TP1 Eager 路径允许单 Token 的 Prefill。候选并发数不代表已开放的活动名额。
+            const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
+            report["startup_candidate"] = Json::object{
+                {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
+                {"device_total_bytes", std::to_string(gpu.deviceTotal)},
+                {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
+            const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
+            Json::array attempts;
+            auto load = [&](ScheduleCandidate plan, uint32_t chunkLimit) {
+                Json::object attempt{{"max_batch", int(plan.maxBatch)}, {"max_batched_tokens", int(plan.maxBatchedTokens)},
+                                     {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
+                try {
+                    resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
+                                                                   chunkLimit, utilization);
+                } catch (const WarmupCapacityError &error) {
+                    attempt["status"] = "capacity";
+                    attempt["reason"] = error.what();
+                    attempts.push_back(attempt);
+                    report["startup_attempts"] = attempts;
+                    throw;
+                }
+                attempt["status"] = "ready";
+                attempts.push_back(attempt);
+                report["startup_attempts"] = attempts;
+            };
+            auto restart = [&] {
+                group.Stop();
+                if (group.State() != ProcessGroupState::Stopped || !group.Workers().empty())
+                    throw std::runtime_error("unconfirmed warmup worker cleanup");
+                group.Start(options);
+                hardware = describeWorkers();
+                if (hardware.size() != 1 || hardware.front().device != gpu.device ||
+                    hardware.front().deviceName != gpu.deviceName || hardware.front().deviceTotal != gpu.deviceTotal)
+                    throw std::runtime_error("changed TP1 GPU during warmup retry");
+            };
+            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart);
             // 仅加载成功后向启动方报告本次模型和协调进程身份。单次与常驻入口共用。
             report["model_type"] = args.at("--model-type");
+            // JSON 浮点输出会舍入到小数点后 12 位，保留已校验的输入文本供会话精确核对。
+            report["gpu_memory_utilization"] = args.count("--gpu-memory-utilization") ?
+                args.at("--gpu-memory-utilization") : "0.9";
             report["coordinator_pid"] = static_cast<int>(getpid());
         } else {
             compatibility = std::make_unique<Qwen3GenerationAdapter>(group, maxTensorBytes);
@@ -725,6 +704,7 @@ int main(int argc, char **argv) {
         report["status"] = "FAIL";
         report["error"] = error.what();
         report["group_failed"] = group.State() == ProcessGroupState::Failed;
+        if (resident) ReportCleanup(*resident, report);
         auto previous = group.LastError();
         try {
             bool cacheClean = true;

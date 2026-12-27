@@ -212,7 +212,7 @@ def native(args, directory, row, *, peer=False):
         return layout, text["vocab_size"], lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
 
 
-def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False):
+def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
@@ -222,6 +222,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param verify_fixture 生成并核对单个合成用例。
      * @param verify_device 核对实际前向记录和输出。
      * @param peer 将检查器切换到同批退出场景。
+     * @param probe 已有产物的执行入口，返回设备验收所需的参数。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -257,7 +258,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
             if args.fixtures_only:
                 verify_fixture(directory, name, row)
             else:
-                spec = native(args, directory, row, peer=peer)
+                spec = probe(args, directory, row, peer=peer)
                 if args.model:
                     verify_device(directory, *spec, row)
             row["status"] = "PASS"

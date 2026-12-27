@@ -811,3 +811,21 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 | [通用预热](../../src/models/basellm.cpp)，C++ 调用 CUDA 前向 | 进程入口按计划长度建立独立预热上下文，执行后不向其中追加 Decode。允许完整的 2048 Token，避免沿用预留一页后只跑 1920 Token 的通用裁剪。原有无参数预热保留原行为 |
 
 [后台检查](../../test/distributed/run_qwen35_warmup.py)使用 `--warmup-only`。模拟模式单独检查记录完整性、实际长度和先后顺序。主机模式由 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)校验协议。设备模式通过正式 CLI 核对单 Token、1921、2048、预算与分块分别生效、两者均超过上下文的情形。核对前向记录、预算计算、加载完成和真实输出后才能判定结果。
+
+<a id="worker-warmup-memory"></a>
+
+### 5.18 以预热期间的显存读数限制 KV 扩容
+
+[TP-04AE4](../../project/TODO.md#tp-04ae4)在稠密 TP1 Eager 预热期间记录本卡最小空闲显存。只用结束时的读数可能漏掉执行后已经释放的临时工作区。新上限与第 5.14 节的常驻量核算同时生效，取较小值。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [预热采样](../../include/devices/cuda/worker_memory_probe.h)和 [CUDA 分配路径](../../src/devices/cuda/fastllm-cuda.cu)，CUDA C++ | 在调用线程登记单次预热的采样器。进入、成功执行受检分配、[目标前向完成](../../src/models/basellm.cpp)以及设备同步后分别读取显存。前向结束时活动状态仍在，即使全部复用内存池也能采样。异常退出时注销，采样故障不得改变分配返回值 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)和[本地加载接口](../../include/distributed/model_executor.h)，C++ | 只在本卡同步加载期间传递观测、权重和缓存布局。执行器预热一个请求，计算单槽卷积历史与递归状态，以及所有槽位需要的状态容量 |
+| [Worker](../../src/distributed/executor_worker.cpp)和[显存管理器](../../src/distributed/worker_budget.h)，C++ | 在首次规划 KV 之前检查采样结果。每次重新核算页数都保留同一上限，发布模型时再核对实占与托管余额。读数不可信或容量不足时停止加载 |
+
+以字节为单位，取加载前空闲量与预热最小空闲量之差、权重加基础 KV 池和一个活动槽位之和，两者较大值作为预热占用估计。引擎预算减去该值后，与最小空闲量取较小值。从中扣除额外状态槽和待申请的采样输出，所得余量允许扩充基础 KV 池。余量为负时不可发布。基础 KV 和已覆盖的单槽状态不会再扣一次。最终托管余额也受扩容后剩余空间约束。
+
+该观测只覆盖指定采样点，其他进程可能影响设备读数，库内和其他线程的短时申请可能落在采样点之间。多卡、图回放及自动降档后重新预热需另行验证。当前代码不改动默认入口。
+
+[后台检查](../../test/distributed/run_qwen35_peak.py)使用 `--peak-only`。Python 独立复算每次扩容和发布余额。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)通过受控设备读数检查正式预算函数。设备用例从单卡 CLI 分别提交完整、单 Token 和小分块预热，核对真实进度、显存记录和输出。

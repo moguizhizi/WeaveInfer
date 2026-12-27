@@ -342,6 +342,14 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         if (diagnostics && std::string(diagnostics) == "1") {
+            events.continuation = [](uint32_t id, const ExecutorCommand &cmd, bool adopted) {
+                const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                std::fprintf(stderr, "WEAVEINFER_CONTINUATION %s %u %llu %s %u %u %llu %lld\n",
+                             adopted ? "adopt" : "draft", id, static_cast<unsigned long long>(cmd.key.generation),
+                             cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
+                             static_cast<unsigned long long>(cmd.step), static_cast<long long>(ns));
+            };
             events.budget = [](BudgetPoint point, uint32_t id, AdmissionRoom free) {
                 const char *stage = "submit";
                 switch (point) {

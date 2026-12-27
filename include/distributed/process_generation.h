@@ -40,6 +40,8 @@ struct GenerationEvents {
     std::shared_ptr<SchedulerWake> wake; ///< 常驻服务的副本交接区。与 wait 配套使用，独立同步调用留空。
     /** 控制线程等待本次事务、服务消息或绝对期限。交接服务消息后返回 false，只有事务就绪才返回 true。 */
     std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
+    /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
+    std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
 };
 
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
@@ -224,6 +226,17 @@ private:
     std::map<uint64_t, Waiting> running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。
     uint64_t lastAdmission{}; ///< 副本实际准入序号，抢占后重新准入分配新值。
     uint64_t prefillCursor{}; ///< 上次首先获得续算机会的 Prefill 原入队号，下一轮从后继开始。
+    /**
+     * 控制线程为下一轮保存的续算候选。只持有位置和身份副本，不持有请求对象、真实 Token 或资源。
+     * 全部活动请求均有一项，未取得本轮预算的项也参与复核。正式选取或故障时整份失效。
+     */
+    struct Continuation {
+        uint64_t order;      ///< 本副本首次入队序号，用于在重新排序后查找活动记录。
+        uint64_t generated;  ///< 预计已接受的输出数。真实步数必须以本轮采样回执为准。
+        uint32_t allowance;  ///< 按候选顺序试算的块长上限。零表示未选中，只核对该请求的占用。
+        ExecutorCommand cmd; ///< 已绑定 UUID、代次和下一输入起点，零额度项不得提交。
+    };
+    std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
@@ -252,6 +265,12 @@ private:
     GenerationBudget NewBudget() const {
         return {limit, budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
     }
+    /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
+    std::vector<uint64_t> ContinuationOrder(bool projected) const;
+    /** 在当前单帧批次提交后，只用私有预算准备续算项，禁止推进真实生命周期或发出指令。 */
+    void PrepareNext(const GenerationEvents &events);
+    /** 核对候选覆盖的整个运行集合。成员、代次或已确认进度变化时重新排序和规划。 */
+    bool MatchesNext() const;
     /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
     std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
                                       GenerationBudget &room);

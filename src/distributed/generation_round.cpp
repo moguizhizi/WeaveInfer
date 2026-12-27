@@ -1,6 +1,7 @@
 #include "distributed/process_generation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -145,7 +146,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                                                       std::vector<ExecutorCommand> &commands,
                                                       GenerationBudget &room) {
     std::vector<uint64_t> selected;
-    auto plan = [&](uint64_t order, const AdmissionRoom *available) {
+    auto plan = [&](uint64_t order, const AdmissionRoom *available, Continuation *candidate) {
         auto &item = running.at(order);
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
@@ -154,8 +155,12 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             room.Debit(start, 0, capacity, available != nullptr);
             return;
         }
-        auto cmd = PlanGenerationStep(item.request, size, events.trace && events.trace(item.sequence));
+        const bool trace = events.trace && events.trace(item.sequence);
+        const bool reuse = candidate && candidate->allowance == size;
+        auto cmd = reuse ? std::move(candidate->cmd) : PlanGenerationStep(item.request, size, trace);
+        if (reuse) cmd.trace = cmd.step && trace;
         room.Debit(start, cmd.count, capacity, available != nullptr);
+        if (reuse && events.continuation) events.continuation(item.sequence, cmd, true);
         if (available && events.budget) events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
         selected.push_back(order);
         commands.push_back(std::move(cmd));
@@ -163,21 +168,20 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
     };
 
     for (unsigned attempt = 0; attempt < 2; ++attempt) {
-        std::vector<uint64_t> prefills;
-        for (const auto &entry : running) {
-            const auto &request = entry.second.request;
-            room.Hold(request.Counts().computed);
-            if (request.Counts().computed < request.PrefillEnd()) prefills.push_back(entry.first);
-        }
+        for (const auto &entry : running) room.Hold(entry.second.request.Counts().computed);
 
-        for (const auto &entry : running) {
-            const auto &request = entry.second.request;
-            if (request.Counts().computed >= request.PrefillEnd()) plan(entry.first, nullptr);
+        // 候选只替代续算顺序和指令构造。重新核算本轮预算，准入始终扫描当前等待队列。
+        if (MatchesNext()) {
+            for (auto &row : nextRound) plan(row.order, nullptr, &row);
+        } else {
+            for (auto order : ContinuationOrder(false)) plan(order, nullptr, nullptr);
         }
-        std::rotate(prefills.begin(), std::upper_bound(prefills.begin(), prefills.end(), prefillCursor), prefills.end());
-        const auto decodes = selected.size();
-        for (auto order : prefills) plan(order, nullptr);
-        if (selected.size() > decodes) prefillCursor = selected[decodes];
+        nextRound.clear();
+        for (size_t i = 0; i < commands.size(); ++i) {
+            if (commands[i].phase != Phase::Prefill) continue;
+            prefillCursor = selected[i];
+            break;
+        }
 
         if (!running.empty() && selected.empty()) {
             if (attempt) throw std::runtime_error("no progress after KV reclamation");
@@ -211,7 +215,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             request.AllocationSubmitted(begin.key, 0);
             Control(begin, events);
             request.Allocated(begin.key, 0);
-            plan(order, &available);
+            plan(order, &available, nullptr);
             return true;
         });
         return selected;
@@ -272,17 +276,19 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         std::vector<ExecutorCommand> plans;
         std::vector<uint64_t> orders;
         std::vector<ExecutorReply> replies;
+        const bool split = commands.size() > 1 &&
+            std::any_of(commands.begin(), commands.end(), [](const auto &p) { return p.trace; });
         auto execute = [&](const std::vector<ExecutorCommand> &batch) {
             if (!events.wait || !backend.batchAsync) return backend.batch(batch);
             auto receipt = std::make_shared<WorkerReceipt>(events.wake);
             auto pending = backend.batchAsync(batch, receipt);
+            if (!split && pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
+                PrepareNext(events);
             Await(events, *receipt);
             return pending.get();
         };
 
         // 诊断词表逐帧提交。等待上一帧时后续请求可能到期，逐帧复查后再登记实际提交。
-        const bool split = commands.size() > 1 &&
-            std::any_of(commands.begin(), commands.end(), [](const auto &p) { return p.trace; });
         for (size_t i = 0; i < selected.size(); ++i) {
             auto &item = running.at(selected[i]);
             const auto &cmd = commands[i];
@@ -355,8 +361,10 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             Stopped(item, events, stop, cmd.step == item.options.maxNewTokens);
         }
         FinishRound(events);
+        if (nextRound.size() != running.size()) nextRound.clear();
         uncertain = false;
     } catch (...) {
+        nextRound.clear();
         for (auto &entry : running) entry.second.request.Lost(entry.second.request.Key(), 0);
         throw;
     }

@@ -189,24 +189,97 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
     return begin;
 }
 
-ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace) {
-    if (!chunkSize || request.Status() != RequestLifecycle::State::Running || request.HasPendingStep())
-        throw std::logic_error("no confirmed generation boundary");
-    const auto counts = request.Counts();
-    const auto end = request.PrefillEnd();
-    if (counts.computed == std::numeric_limits<uint32_t>::max())
+/**
+ * 由显式位置描述一次连续输入。正式计划与候选共用同一套分块、重算和采样步号规则。
+ * @param request 只读取本代身份和历史边界，不推进进度。
+ * @param start 第一个尚需计算的位置。
+ * @param generated 该位置对应的已有输出数，试算时可包含本轮待确认的一步。
+ * @param chunkSize 本次允许计算的最大位置数，调用方保证为正。
+ * @param trace 是否需要完整采样分数，仅在最终选取时确定。
+ * @return 一条尚未登记或提交的计算指令。
+ */
+static ExecutorCommand GenerationRange(const RequestLifecycle &request, uint32_t start, uint64_t generated,
+                                       uint32_t chunkSize, bool trace) {
+    if (start == std::numeric_limits<uint32_t>::max())
         throw std::overflow_error("generation position exhausted");
 
+    const auto end = request.PrefillEnd();
     ExecutorCommand compute{ExecutorOp::ExecuteBatch, request.Key()};
-    compute.start = counts.computed;
+    compute.start = start;
     const bool prefill = compute.start < end;
     compute.phase = prefill ? Phase::Prefill : Phase::Decode;
     compute.count = prefill ? std::min(chunkSize, end - compute.start) : 1;
     if (compute.start + compute.count >= end) {
-        compute.step = counts.generated + 1;
+        compute.step = generated + 1;
         compute.trace = trace;
     }
     return compute;
+}
+
+ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace) {
+    if (!chunkSize || request.Status() != RequestLifecycle::State::Running || request.HasPendingStep())
+        throw std::logic_error("no confirmed generation boundary");
+    const auto counts = request.Counts();
+    return GenerationRange(request, counts.computed, counts.generated, chunkSize, trace);
+}
+
+std::vector<uint64_t> ProcessGeneration::ContinuationOrder(bool projected) const {
+    std::vector<uint64_t> order, prefills;
+    order.reserve(running.size());
+    for (const auto &entry : running) {
+        const auto &request = entry.second.request;
+        const auto progress = request.Counts();
+        const auto start = projected ? progress.planned : progress.computed;
+        (start < request.PrefillEnd() ? prefills : order).push_back(entry.first);
+    }
+    const auto pivot = std::upper_bound(prefills.begin(), prefills.end(), prefillCursor);
+    order.insert(order.end(), pivot, prefills.end());
+    order.insert(order.end(), prefills.begin(), pivot);
+    return order;
+}
+
+void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
+    auto trial = NewBudget();
+    for (const auto &entry : running) {
+        const auto &item = entry.second;
+        const auto &request = item.request;
+        const auto start = request.Counts().planned;
+        // 已知有成员将退出时，等实际归还后重新组批，不推测哪些页可以复用。
+        if (request.Status() != RequestLifecycle::State::Running ||
+            start >= item.prompt.size() + item.options.maxNewTokens - 1) return;
+        trial.Hold(start);
+    }
+
+    nextRound.reserve(running.size());
+    for (auto order : ContinuationOrder(true)) {
+        const auto &item = running.at(order);
+        const auto &request = item.request;
+        const auto progress = request.Counts();
+        const auto start = progress.planned;
+        // 本路径一次只有一个在途段。中间 Prefill 块不采样，未入选的请求沿用原输出数。
+        const auto generated = progress.generated + (start > progress.computed && start >= request.PrefillEnd());
+        const auto size = trial.Continuation(start);
+        ExecutorCommand cmd{ExecutorOp::ExecuteBatch, request.Key()};
+        cmd.start = start;
+        if (size) cmd = GenerationRange(request, start, generated, size, false);
+        trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1, false);
+        nextRound.push_back({order, generated, size, std::move(cmd)});
+        if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
+    }
+}
+
+bool ProcessGeneration::MatchesNext() const {
+    if (nextRound.empty() || nextRound.size() != running.size()) return false;
+    for (const auto &row : nextRound) {
+        const auto found = running.find(row.order);
+        if (found == running.end()) return false;
+        const auto &request = found->second.request;
+        const auto counts = request.Counts();
+        if (request.Status() != RequestLifecycle::State::Running || request.HasPendingStep() ||
+            request.ResourceAt(0) != RequestLifecycle::Resource::InUse || !(request.Key() == row.cmd.key) ||
+            counts.computed != row.cmd.start || counts.generated != row.generated) return false;
+    }
+    return true;
 }
 
 ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {

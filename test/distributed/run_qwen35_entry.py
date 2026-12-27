@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Qwen3.5 稠密单卡进程入口。区分模拟握手和已有原生产物，服务检查止于监听前。"""
+
+import argparse
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import traceback
+from unittest.mock import patch
+from types import SimpleNamespace
+
+from run_process_tp import capture, save_report
+from weaveinfer import cli, qwen3_process_server
+from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, check_qwen35_process, prepare_request, run_native
+
+ENTRY = ("run", "chat", "serve", "server", "single")
+REJECT = {
+    "same_pid": ([], "worker identity"),
+    "wrong_coordinator": ([], "coordinator identity"),
+    "switched_worker": ([], "worker changed during shutdown"),
+    "tp2": (["--tp", "2"], "requires TP1"),
+    "graph": (["--cuda-graph"], "requires TP1"),
+    "prefix": (["--prefix-cache", "true"], "requires TP1"),
+    "page": (["--page_size", "16"], "requires TP1"),
+    "capacity": (["--tokens", "4096"], "requires TP1"),
+    "moe": ([], "expected unquantized dense"),
+    "quant": ([], "expected unquantized dense"),
+}
+# 每次只替换握手的一个字段。设备 ID 0 与布尔值 False 必须区分。
+INVALID = {
+    "mode": (dict(execution="decode_cuda_graph"), "execution mode"),
+    "backend": (dict(backend="thread"), "execution mode"),
+    "executor": (dict(model_type="qwen3_5_moe"), "execution mode"),
+    "no_coordinator": (dict(coordinator_pid=None), "coordinator identity"),
+    "no_worker": (dict(workers=[]), "expected one"),
+    "two_workers": (dict(workers=[{}, {}]), "expected one"),
+    "wrong_rank": (dict(rank=1), "worker identity"),
+    "bool_rank": (dict(rank=False), "worker identity"),
+    "wrong_device": (dict(device=1), "worker identity"),
+    "bool_device": (dict(device=False), "worker identity"),
+    "bool_pid": (dict(pid=True), "worker identity"),
+    "zero_pid": (dict(pid=0), "worker identity"),
+    "service_pid": (dict(pid=os.getpid()), "worker identity"),
+    "other_group": ({}, "outside coordinator"),
+    "vanished": ({}, "process unavailable"),
+}
+
+
+def invalid_identity(name):
+    """/** 只向正式入口检查函数注入无效握手，不向实际进程发送任何信号。 */"""
+    fields, reason = INVALID[name]
+    coordinator = os.getpid() + 1
+    worker = dict(rank=0, device=0, pid=coordinator + 1)
+    report = dict(backend=QWEN35_BACKEND, model_type="qwen3_5", execution="eager",
+                  coordinator_pid=coordinator, workers=[worker])
+    target = worker if fields.keys() & worker.keys() else report
+    target.update(fields)
+    with patch.object(os, "getpgid", return_value=0 if name == "other_group" else coordinator,
+                      side_effect=ProcessLookupError() if name == "vanished" else None):
+        try:
+            check_qwen35_process(report, [0], coordinator, live=True)
+        except RuntimeError as error:
+            if reason in str(error):
+                return dict(observed_error=str(error))
+            raise
+    raise AssertionError("accepted invalid process identity")
+
+
+def exercise(name, root, model, binary, worker, tokenizer, simulated):
+    """/**
+     * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
+     * @param name 入口名称或提前拒绝场景。
+     * @param root 独占日志目录。
+     * @param model 本地模型路径。
+     * @param binary 已有协调器或模拟程序。
+     * @param worker 已有 Worker 或模拟程序。
+     * @param tokenizer 本地分词器或固定 ID 的替身。
+     * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
+     * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
+     */"""
+    if name in ("single", "single_wrong_coordinator"):
+        request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
+        try:
+            report = run_native(binary, worker, model, request, "0", root, timeout=600)
+        except RuntimeError as error:
+            if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
+                return dict(observed_error=str(error))
+            raise
+        if name != "single":
+            raise AssertionError("single-shot coordinator mismatch accepted")
+        if len(report.get("token_ids", [])) != 1 or (simulated and report["token_ids"] != [3]):
+            raise ValueError("unexpected single-shot output")
+        return report
+
+    def health(session, tok, path, display, output, **kwargs):
+        # 仅在监听边界替换网络循环。实际模型、会话、调度线程及健康检查都使用正式实现。
+        service = qwen3_process_server.ChatService(session, tok, path, display, output,
+                                                  queue_size=kwargs["queue_size"],
+                                                  request_timeout=kwargs["request_timeout"])
+        try:
+            return service.health()
+        finally:
+            service.close()
+
+    command = name if name in ENTRY else ("run" if name in ("graph", "tp2", "capacity", "moe", "switched_worker") else "serve")
+    flags, reason = REJECT.get(name, ([], None))
+    argv = ["weaveinfer", command, str(model), "--tp-backend", "process", "--tp", "1",
+            "--tp-binary", str(binary), "--tp-worker", str(worker), "--tp-output", str(root / "logs"),
+            "--tp-timeout", "600", *flags]
+    if command in ("run", "chat"):
+        argv.extend(["--prompt", "你好", "--max-new-tokens", "1"])
+    (root / "entry.txt").write_text(shlex.join(argv))
+    try:
+        with patch.object(sys, "argv", argv), patch.object(qwen3_process_server, "serve_model", health):
+            result = cli.main()
+    except (RuntimeError, ValueError) as error:
+        if not reason or reason not in str(error):
+            raise
+        if (model / "started.json").exists() != (name in ("same_pid", "wrong_coordinator", "switched_worker")):
+            raise AssertionError("unexpected launch before rejection") from error
+        if bool(list(root.glob("logs/*/session/ready.json"))) != (name == "switched_worker"):
+            raise AssertionError("unexpected readiness before rejection") from error
+        if list(root.glob("logs/*/session/shutdown.json")):
+            raise AssertionError("accepted incorrect shutdown") from error
+        return dict(observed_error=str(error))
+    if reason:
+        raise AssertionError("invalid entry accepted")
+
+    session, = root.glob("logs/*/session")
+    report = json.loads((session / "ready.json").read_text())
+    shutdown = json.loads((session / "shutdown.json").read_text())
+    if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
+            or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != QWEN35_BACKEND
+            or report["model_type"] != "qwen3_5" or report["execution"] != "eager"):
+        raise ValueError("wrong execution or incomplete shutdown")
+    if command in ("serve", "server"):
+        if (result["status"] != "ready" or result["backend"] != QWEN35_BACKEND
+                or result["workers"] != report["workers"] or result["model_load_count"] != 1):
+            raise ValueError("different workers in health response")
+        report["health"] = result
+    else:
+        generated = json.loads((session / "request-000001.response.json").read_text())
+        if (generated["workers"] != report["workers"] or len(generated["token_ids"]) != 1
+                or (simulated and generated["token_ids"] != [3])):
+            raise ValueError("wrong CLI output or worker")
+        text = tokenizer.decode(generated["token_ids"], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        sys.stdout.flush()
+        if not (root / "stdout.log").read_text().endswith(text + "\n"):
+            raise ValueError("CLI output differs from recorded token")
+        report["token_ids"] = generated["token_ids"]
+    return report
+
+
+def run_entry(args, root, name):
+    """/** 隔离各次启动环境。模拟只替换分词器和原生应答，设备模式使用本地模型与已有产物。 */"""
+    with ExitStack() as scope:
+        scope.enter_context(patch.dict(os.environ, WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
+                                       WEAVEINFER_QWEN35_ENABLE_MTP="0", WEAVEINFER_SKIP_WARMUP="0", USE_TORCH="0"))
+        if args.fixtures_only:
+            model = root
+            binary = worker = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+            text = dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15)
+            if name == "moe":
+                text["num_experts"] = 16
+            if name == "quant":
+                text["quantization_config"] = {}
+            (model / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", text_config=text)))
+            tokenizer = SimpleNamespace(chat_template="fixture", eos_token_id=15, decode=lambda *a, **kw: "答",
+                                        apply_chat_template=lambda *a, **kw: [1, 2])
+            factory = SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer)
+            scope.enter_context(patch.dict(sys.modules, transformers=SimpleNamespace(AutoTokenizer=factory)))
+        else:
+            model = args.model.resolve()
+            binary = args.build.resolve() / "weaveinfer_tp_generate"
+            worker = args.build.resolve() / "weaveinfer_tp_worker"
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, trust_remote_code=False)
+
+        result = exercise(name, root, model, binary, worker, tokenizer, args.fixtures_only)
+        launched = model / "started.json"
+        evidence = json.loads(launched.read_text()) if args.fixtures_only and launched.exists() else result
+        if "coordinator_pid" in evidence:
+            pids = [evidence["coordinator_pid"], evidence["workers"][0]["pid"]]
+            if len({os.getpid(), *pids}) != 3 or any(Path(f"/proc/{pid}").exists() for pid in pids):
+                raise ValueError("process identity collision or leaked process")
+            result.update(service_pid=os.getpid(), reaped_processes=pids)
+        return result
+
+
+def main():
+    """/** 每个入口单独保留证据。参数错误、PID 冲突或退出不完整均返回非零。 */"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixtures-only", action="store_true")
+    mode.add_argument("--build", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--architecture")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.build and not (args.model and args.architecture):
+        parser.error("设备检查需要本地模型和实际编译架构")
+    out = args.output.resolve()
+    if not out.is_dir() or (out / "summary.json").exists():
+        parser.error("请使用独立目录")
+    cases = (*ENTRY, "single_wrong_coordinator", *REJECT, *INVALID) if args.fixtures_only else ENTRY
+    meta = dict(report_title="Qwen3.5 稠密单卡进程入口", expected_case_count=len(cases),
+                report_description="CLI、HTTP 监听前健康状态和单次入口。模拟应答不代表原生验收。",
+                command=shlex.join([sys.executable, *sys.argv]), git=capture(["git", "rev-parse", "HEAD"]),
+                model=str(args.model), gpu=capture(["nvidia-smi", "-L"]) if args.build else "未使用",
+                cuda=capture(["nvidia-smi"]) if args.build else "未使用", architecture=args.architecture or "未编译",
+                warmup=int(bool(args.build)), iterations=1, repeats=1, seed=0)
+    rows = []
+    for name in cases:
+        root = out / name
+        root.mkdir()
+        row = dict(case=name, status="FAIL", backend="python/fixture" if args.fixtures_only else "process/TP1")
+        try:
+            with (root / "stdout.log").open("w") as stdout, (root / "stderr.log").open("w") as stderr:
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    result = invalid_identity(name) if name in INVALID else run_entry(args, root, name)
+            row.update(status="PASS", result=result)
+        except (Exception, SystemExit):
+            row["reason"] = traceback.format_exc()
+            traceback.print_exc()
+        rows.append(row)
+        (root / "result.json").write_text(json.dumps(row, indent=2, ensure_ascii=False))
+        status = save_report(out, rows, meta)
+    return int(status != "PASS")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

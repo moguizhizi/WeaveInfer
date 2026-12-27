@@ -5,6 +5,7 @@
 #include "distributed/process_generation.h"
 #include "distributed/qwen35_cache_state.h"
 #include "distributed/startup_cache.h"
+#include "distributed/startup_schedule.h"
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
@@ -620,6 +621,35 @@ void KVBudget(const std::string &name) {
 }
 
 /**
+ * 用给定的 Hello 扩展和 CUDA 型号走正式单卡选档逻辑，Python 按独立表格核对应答。
+ * @param name 单个用例名称，标识要构造的异常或设备。
+ * @param gpu 用于模型例外判断的设备名称。
+ * @param bytes 扣除引擎预留之前的设备总量。
+ * @param mode 由测试入口指定的使用场景。
+ */
+void ScheduleProfile(const std::string &name, const std::string &gpu, uint64_t bytes, ScheduleMode mode) {
+    std::vector<uint8_t> payload(40);
+    protocol::Put32(payload, protocol::kHelloDeviceMemory);
+    protocol::Put64(payload, bytes);
+    payload.insert(payload.end(), gpu.begin(), gpu.end());
+    if (name == "bad_marker") payload[40] ^= 1;
+    if (name == "truncated") payload.resize(50);
+    if (name == "embedded_nul") payload.at(53) = 0;
+
+    auto read = [&] {
+        const auto total = protocol::HelloDeviceMemory(payload);
+        return InitialSchedule(std::string(payload.begin() + 52, payload.end()), total, mode);
+    };
+    if (name == "bad_marker" || name == "truncated" || name == "empty" || name == "zero" || name == "embedded_nul") {
+        Reject(read);
+        std::cout << "QWEN35_PROFILE_REJECT " << name << '\n';
+        return;
+    }
+    const auto profile = read();
+    std::cout << "QWEN35_PROFILE " << name << ' ' << profile.maxBatch << ' ' << profile.maxBatchedTokens << '\n';
+}
+
+/**
  * 复用正式的状态池计划和加载预算，分别核对槽位需求、各池缺口和临时空间。
  * @param name 独立主机用例名，以字节为单位构造边界，不分配设备内存。
  */
@@ -1144,6 +1174,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 6 && std::string(argv[1]) == "--schedule-profile") {
+            const std::string mode = argv[5];
+            Check(mode == "online" || mode == "offline", "unknown profile mode");
+            ScheduleProfile(argv[2], argv[3], std::stoull(argv[4]),
+                            mode == "online" ? ScheduleMode::Online : ScheduleMode::Offline);
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--kv-budget") {
             KVBudget(argv[2]);
             std::cout << "QWEN35_KV_BUDGET_PASS " << argv[2] << '\n';

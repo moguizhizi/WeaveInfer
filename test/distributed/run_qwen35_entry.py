@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import sys
@@ -82,9 +83,24 @@ def invalid_identity(name):
     raise AssertionError("accepted invalid process identity")
 
 
-def check_budget(report, root, expected, simulated):
+def check_budget(report, root, expected, simulated, *, online=False):
     """/** 核对应答、实际启动参数和 Worker 执行的本卡比例，默认配置保留无扩展命令。 */"""
     command = shlex.split((root / "command.txt").read_text())
+    mode = "online" if online else "offline"
+    candidate = report["startup_candidate"]
+    if (command.count("--schedule-mode") != int(online) or
+            (online and command[command.index("--schedule-mode") + 1] != mode) or candidate["mode"] != mode):
+        raise ValueError("incorrect scheduling mode")
+    total = int(candidate["device_total_bytes"])
+    models = set(re.findall(r"[A-Z0-9]+", report["workers"][0]["gpu"].upper()))
+    if total >= 160 << 30:
+        limits = (1024, 16384)
+    elif total >= 70 << 30 and not models.intersection({"A100", "GB10"}):
+        limits = (1024, 8192 if online else 16384)
+    else:
+        limits = (256, 2048 if online else 8192)
+    if (candidate["max_batch"], candidate["max_batched_tokens"]) != limits:
+        raise ValueError("wrong initial schedule")
     option = "--gpu-memory-utilization"
     if (float(report["gpu_memory_utilization"]) != expected or command.count(option) != int(expected != 0.9)
             or (option in command and float(command[command.index(option) + 1]) != expected)):
@@ -94,7 +110,8 @@ def check_budget(report, root, expected, simulated):
     lines = (root / "native.stderr.log").read_text(errors="replace").splitlines()
     record, = [line for line in lines if line.startswith("WORKER_MEMORY ")]
     data = {k: int(v) for k, v in (field.split("=") for field in record.split()[1:])}
-    total = data["total"]
+    if total != data["total"]:
+        raise ValueError("wrong single-device total")
     numerator, denominator = (9, 10) if expected == 0.9 else expected.as_integer_ratio()
     if total <= 0 or data["gpu"] != 0 or data["engine"] != total * numerator // denominator:
         raise ValueError("wrong worker memory budget")
@@ -169,7 +186,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated):
     session, = root.glob("logs/*/session")
     report = json.loads((session / "ready.json").read_text())
     shutdown = json.loads((session / "shutdown.json").read_text())
-    check_budget(report, session, ratio, simulated)
+    check_budget(report, session, ratio, simulated, online=command in ("serve", "server"))
     if float(shutdown["gpu_memory_utilization"]) != ratio:
         raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]

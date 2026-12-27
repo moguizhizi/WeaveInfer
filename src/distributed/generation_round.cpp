@@ -30,9 +30,11 @@ bool ProcessGeneration::Stopped(Waiting &item, const GenerationEvents &events, b
 /**
  * 直接按时限索引处理等待项，只遍历有实际槽位的少量活动项。到期后不再用该时刻唤醒。
  * @param events 排队请求可立即交付，活动请求及归还中的抢占请求仍须等原回执。
+ * @param checkActive 交接服务事件后同时处理取消，避免等待已取消请求的截止时刻。
  * @return 尚未结束的最近请求时限。没有时限时返回最大时刻。
  */
-AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const GenerationEvents &events) {
+AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const GenerationEvents &events,
+                                                                       bool checkActive) {
     const auto now = AdmissionTicket::Clock::now();
     auto next = queue.Earliest();
     while (next.second && next.first <= now) {
@@ -43,8 +45,8 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
     for (auto &entry : running) {
         auto &item = entry.second;
         if (item.request.Reason() != FinishReason::NONE) continue;
-        if (item.ticket.deadline <= now) Stopped(item, events);
-        else deadline = std::min(deadline, item.ticket.deadline);
+        if ((checkActive || item.ticket.deadline <= now) && Stopped(item, events)) continue;
+        deadline = std::min(deadline, item.ticket.deadline);
     }
     return deadline;
 }
@@ -57,12 +59,13 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
  */
 void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window) {
     using Clock = AdmissionTicket::Clock;
+    bool checkActive = window != nullptr;
     for (;;) {
-        const auto deadline = RefreshDeadlines(events);
+        const auto deadline = RefreshDeadlines(events, checkActive);
         if (window) {
             uint32_t mask = 0;
             for (size_t i = 0; i < nextRound.size(); ++i)
-                if (Stopped(running.at(nextRound[i].order), events)) mask |= 1u << i;
+                if (running.at(nextRound[i].order).request.Reason() != FinishReason::NONE) mask |= 1u << i;
             window->Revoke(mask);
         }
         queue.RefreshProtection(Clock::now());
@@ -79,6 +82,8 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
             queue.RefreshProtection(Clock::now());
             return;
         }
+        // 交接层已取走本次取消通知。先裁决活动请求，再继续等原事务，不能把取消当作归还。
+        checkActive = true;
     }
 }
 

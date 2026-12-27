@@ -289,8 +289,8 @@ private:
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                      bool split, bool ahead);
-    /** 仅在控制线程交接安全点处理到期请求，返回下一次必须复查的请求时限。 */
-    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events);
+    /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
+    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */

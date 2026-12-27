@@ -7,7 +7,7 @@
 
 namespace weaveinfer::distributed {
 
-/** 当前 TP1 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
+/** 当前普通 TP 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
 
 /** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
@@ -29,7 +29,7 @@ struct ContinuationGuard {
     std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
 };
 
-/** 协调进程的文本命令。公共 TP1 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
+/** 协调进程的文本命令。公共 TP 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
 struct ExecutorCommand {
     ExecutorOp op;                      ///< 指令名。
     RequestKey key{};                   ///< 初始化、执行、结束时指定，查询时可选。

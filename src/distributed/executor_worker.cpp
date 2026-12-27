@@ -245,9 +245,11 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
+            if (parallel.world > 1 && cmd.guard)
+                throw std::runtime_error("continuation guard requires a single worker");
             const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
             if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
-                throw std::runtime_error("busy TP1 request slot");
+                throw std::runtime_error("busy worker request slot");
             if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
                     [&](uint32_t id) { return id >= model.vocabSize; }))
                 throw std::runtime_error("invalid continuation EOS");

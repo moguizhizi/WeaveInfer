@@ -1352,8 +1352,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodeCommand(command);
     return impl->Submit([this, command = std::move(command), payload = std::move(payload)]() -> ExecutorReply {
-        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
-            throw std::logic_error("executor requires a ready TP1 GPU group");
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
+            throw std::logic_error("executor requires a ready GPU group");
+        if (impl->children.size() > 1 && (command.op == ExecutorOp::QueryState || command.guard))
+            throw std::invalid_argument("group query or multi-worker continuation unsupported");
         try {
             const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
             auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
@@ -1390,6 +1392,32 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
     }, std::move(receipt));
 }
 
+ExecutorReply ProcessGroup::QueryWorker(size_t rank, const ExecutorCommand &query) {
+    if (query.op != ExecutorOp::QueryState) throw std::invalid_argument("expected read-only worker query");
+    auto payload = protocol::EncodeCommand(query);
+    return impl->Submit([this, rank, query, payload = std::move(payload)]() -> ExecutorReply {
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || rank >= impl->children.size())
+            throw std::invalid_argument("invalid query worker or group state");
+        auto &child = impl->children[rank];
+        try {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
+            // 全组指令序号单调递增。未查询的连接下次收到更大的序号，不需要补发空帧。
+            const auto sequence = ++impl->sequence;
+            auto watch = impl->WatchWorkers();
+            Send(child.fd, {Kind::ExecutorCommand, impl->session, sequence, payload}, deadline, &watch);
+            auto reply = Receive(child.fd, deadline, &watch);
+            Validate(reply, Kind::ExecutorReply, impl->session, sequence);
+            CheckWorkerExits(watch);
+            return protocol::DecodeReply(query, reply.payload, rank);
+        } catch (const RequestQueryError &) {
+            throw;
+        } catch (const std::exception &error) {
+            impl->Fail("query rank " + std::to_string(rank) + ": " + error.what());
+            throw std::runtime_error(impl->error);
+        }
+    }).get();
+}
+
 std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {
     return ExecuteModelBatchAsync(plans).get();
 }
@@ -1398,8 +1426,8 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
     auto payload = protocol::EncodePlans(plans);
     return impl->Submit([this, plans = std::move(plans), payload = std::move(payload)]() -> std::vector<ExecutorReply> {
-        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
-            throw std::logic_error("executor requires a ready TP1 GPU group");
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
+            throw std::logic_error("executor requires a ready GPU group");
         try {
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));

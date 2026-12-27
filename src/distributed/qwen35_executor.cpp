@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
+#include <filesystem>
 #include <map>
 #include <cstdint>
 #include <cstdio>
@@ -35,6 +36,21 @@ using Scope = ErrorScope;
 using qwen35::DenseLayout;
 constexpr char kContextPool[] = "qwen35.context";
 constexpr int kServicePositions = 2048;
+
+/**
+ * 为本卡独占的诊断文件选择目录。单卡沿用原目录，多卡按组内编号隔离同名请求。
+ * @param name 显式指定本轮诊断根目录的环境变量。
+ * @param parallel 当前 Worker 的不可变设备与进程组信息。
+ * @return 未开启时返回空串，无法建立独立目录时终止诊断加载。
+ */
+std::string TraceDirectory(const char *name, const ParallelConfig &parallel) {
+    const auto *root = std::getenv(name);
+    if (!root || !*root) return {};
+    if (parallel.world == 1) return root;
+    const auto dir = std::filesystem::path(root) / ("rank_" + std::to_string(parallel.rank));
+    std::filesystem::create_directory(dir);
+    return dir.string();
+}
 
 /**
  * 将请求标识写入本卡诊断记录，与协调器的 32 位小写十六进制格式保持一致。
@@ -611,16 +627,16 @@ public:
             }
 
             kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_INDEX_TRACE_DIR")) indexTraceDir = dir;
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR")) progressTraceDir = dir;
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR")) releaseTraceDir = dir;
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_KV_TRACE_DIR")) kvTraceDir = dir;
+            indexTraceDir = TraceDirectory("WEAVEINFER_QWEN35_INDEX_TRACE_DIR", p.parallel);
+            progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
+            releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
+            kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
                                                 !indexTraceDir.empty());
             recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR")) recurrentTraceDir = dir;
+            recurrentTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR", p.parallel);
             convLayout = {cache.channels, int(config.kernel), cache.projection};
-            if (const auto *dir = std::getenv("WEAVEINFER_QWEN35_CONV_TRACE_DIR")) convTraceDir = dir;
+            convTraceDir = TraceDirectory("WEAVEINFER_QWEN35_CONV_TRACE_DIR", p.parallel);
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
                 const std::string_view text(fault);

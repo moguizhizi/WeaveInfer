@@ -870,7 +870,7 @@ int main(int argc, char **argv) {
             switch (message.kind) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
                 case Kind::ExecutorCommand:
-                    if (!initialized || runtime.controlOnly || world != 1 || rank != 0 || runtime.weights ||
+                    if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
                         runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant || runtime.hierarchicalCache ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||

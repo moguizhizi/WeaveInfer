@@ -163,14 +163,14 @@ public:
     std::future<void> PingAsync();
 
     /**
-     * 在单卡组提交一条公共模型命令并核对实际应答。
+     * 向本副本提交一条公共模型命令并核对所有参与卡的应答。多卡按需查询使用 QueryWorker。
      * @param command 模型或请求操作，按值编码，设备引用留在 Worker 内。
-     * @return 本卡确认的进度。协议或设备故障时终止组，禁止重放计算。
+     * @return 本副本确认的进度。协议或设备故障时终止组，禁止重放计算。
      */
     ExecutorReply ExecuteModel(const ExecutorCommand &command);
 
     /**
-     * 提交一条独立持有输入的单卡公共指令。编码失败时不入队。
+     * 提交一条独立持有输入的公共指令。编码失败时不入队。
      * @param command 当前会话的指令，按值交接后不再借用调用线程的数据。
      * @param receipt 可选的本次事务唤醒凭据。事务入队后由通信线程持有到结果就绪。
      * @return 本条指令的应答或错误。放弃读取结果不会撤销已经提交的操作。
@@ -179,7 +179,15 @@ public:
                                                  std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
-     * 向单卡 Worker 提交一轮有序的公共执行计划。
+     * 由本组通信线程向指定 Worker 发送只读查询，其他卡无需回传状态。
+     * @param rank 当前副本内的编号，不是 CUDA 可见设备号。
+     * @param query 仅接受 QueryState，可指定请求及代次或查询本卡资源。
+     * @return 本卡确认的快照。请求不存在或代次不匹配由 RequestQueryError 报告。
+     */
+    ExecutorReply QueryWorker(size_t rank, const ExecutorCommand &query);
+
+    /**
+     * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后失败仍走进程组隔离。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。

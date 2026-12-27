@@ -173,8 +173,19 @@ def make_case(directory, spec, world):
     return config, tensors, tasks
 
 
-def verify(report, directory, devices, config, tensors, tasks, metrics):
-    """/** 检查真实 GPU 权重、各 rank 数值、通信路径与专家工作量；缺任一证据即失败。 */"""
+def verify(report, directory, devices, config, tensors, tasks, metrics, *, compare_numeric=compare):
+    """/**
+     * 检查 GPU 权重、各 rank 输出、通信路径与专家工作量，缺任一证据即失败。
+     * @param report 专家层检查器返回的原始 JSON 对象。
+     * @param directory 本次运行的目录，包含各卡导出的权重。
+     * @param devices 按 rank 排列的设备编号。
+     * @param config 小模型的 HF 配置。
+     * @param tensors 生成模型时保留的原始权重，用于独立计算分片和路由。
+     * @param tasks 按提交顺序排列的分层计算输入。
+     * @param metrics 由调用方持有的本次比较统计。
+     * @param compare_numeric 浮点输出的对照函数，默认沿用原数学参考检查。版本回归可单独
+     *                        收集浮点输出与旧版本比对，权重和专家编号始终严格检查。
+     */"""
     require(report.get("status") == "PASS" and report.get("backend") == BACKEND, str(report))
     workers = report["workers"]
     world = len(devices)
@@ -210,7 +221,10 @@ def verify(report, directory, devices, config, tensors, tasks, metrics):
         for rank, (actual, ref) in enumerate(zip(result["ranks"], refs)):
             label = f"{task['name']} rank={rank} shape=({len(task['inputs'][rank]['hidden'])//8},8)"
             for key, values in ref.items():
-                compare(actual[key], values, metrics, label + " " + key, exact=key == "selected_experts")
+                if key == "selected_experts":
+                    compare(actual[key], values, metrics, label + " " + key, exact=True)
+                else:
+                    compare_numeric(actual[key], values, metrics, label + " " + key)
             is_moe = task["stage"] != 1
             require(actual["allgather_calls"] == (3 if is_moe else 0) and actual["reduce_scatter_calls"] == int(is_moe), label + " wrong NCCL path")
             require(actual["indexed_decode"] == (is_moe and capacity == 1), label + " wrong expert kernel path")

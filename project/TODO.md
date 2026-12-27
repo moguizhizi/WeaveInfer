@@ -329,13 +329,17 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C](#tp-04c) | Qwen3.5-4B 单卡进程权重加载 | 已接公共权重加载和同版单卡预热 | 待验证 | 未验收 | 根据[模型配置解析结果](#tp-04c1)核对逐层权重、精度和本地布局，缺失或不兼容的权重须在接单前拒绝 |
 | [TP-04C1](#tp-04c1) | [14.1 Qwen3.5 进程后端模型配置解析](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-config-parsing) | C++ 已接公共配置读取、稠密适配器与本卡分片计划 | 30 份输入已检查，待编译并运行 C++ 用例 | 未验收 | 对照原始配置和文件头核对文本参数、RoPE、层序、前缀、绑定和本卡范围，异常须明确拒绝 |
 | [TP-04C1a](#tp-04c1a) | Qwen3.5 稠密文本服务入口配置 | Python 共用文本配置和请求检查 | 8/8 通过 | 验收成功 | 固定分词结果，验证 EOS 来源、越界和架构误用拒绝，不含真实分词、C++ 加载或 GPU 生成 |
-| [TP-04C2](#tp-04c2) | [15.2 普通 TP 的全注意力层权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#full-attention-layout) | 已接 Q 与门控、KV 行和 O 列的分片读取 | 待验证 | 未验收 | 对照原始权重核对 Q、K、V 和门控的行范围及 O 的输入列，覆盖卡数超过 KV 头数的情况 |
+| [TP-04C1b](#tp-04c1b) | 稠密投影分片与缓存尺寸参考 | 已编写 TP2、TP4 独立参考 | 12/12 本地夹具通过 | 验收成功 | 逐卡核对原文件位置、融合形状和缓存尺寸，仅限 Python 参考 |
+| [TP-04C1c](#tp-04c1c) | 稠密分片加载计划与本卡缓存预算 | 已接 C++ 主机检查 | 待编译运行 12 例 | 未验收 | 对照逐卡分片、读取范围、目标字节和本卡 KV、卷积、递归状态容量 |
+| [TP-04C1d](#tp-04c1d) | 稠密分片归属异常 | 已补五类故障注入 | 待编译运行 5 例 | 未验收 | 逐一改错 Q、KV、线性 K、线性 V、MLP 区间起点，检查具体错误和零写入 |
+| [TP-04C1e](#tp-04c1e) | 稠密模型按本卡尺寸初始化 | 已接本卡头数和中间层宽度 | 待编译及 GPU 检查 | 未验收 | TP2、TP4 逐卡核对初始化参数及设备加载后的形状和完整字节 |
+| [TP-04C2](#tp-04c2) | [15.2 普通 TP 的全注意力层权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#full-attention-layout) | 已接本卡 Q 和 KV 头数、门控行与 O 列 | 待验证 | 未验收 | 对照原始权重核对 Q、K、V 和门控的行范围及 O 的输入列，覆盖卡数超过 KV 头数的情况 |
 | [TP-04C2a](#tp-04c2a) | [15.2 全注意力输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-full-attention-layout) | 已确认组内 AllReduce SUM，待实现 | 待验证 | 未验收 | 用相同输入对照单卡完整 O 投影，核对组内各卡合并后的输出，复制 KV 头时不得重复累加 |
-| [TP-04C3](#tp-04c3) | [15.3 普通 TP 的线性注意力层权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-layout) | 已按 K 头分组读取线性投影与卷积通道 | 待验证 | 未验收 | 组内卡数不超过 K 头数时，核对投影、门控、卷积通道、递归参数、归一化副本和输出投影列 |
+| [TP-04C3](#tp-04c3) | [15.3 普通 TP 的线性注意力层权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-layout) | 已按本卡 K、V 分组读取投影并计算卷积和递归容量 | 待验证 | 未验收 | 组内卡数不超过 K 头数时，核对投影、门控、卷积通道、递归参数、归一化副本和输出投影列 |
 | [TP-04C3a](#tp-04c3a) | [15.3 线性注意力输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-linear-attention-layout) | 已确认组内 AllReduce SUM，待实现 | 待验证 | 未验收 | 相同输入和初始状态下，将各卡合并后的输出与单卡完整输出投影对照 |
 | [TP-04C3b](#tp-04c3b) | [15.3 线性注意力的 TP 规模与分片检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-tp-limit) | 已接 K 头数量限制与范围检查，正式多卡入口待接入 | 待验证 | 未验收 | 检查合法分片能通过，组内卡数超过 K 头数或分片无效时在加载权重前拒绝并说明原因 |
 | [TP-04C3c](#tp-04c3c) | [线性注意力支持 TP 规模超过 K 头数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-large-tp) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估更大 TP 规模下的头分配与计算方式，单独验证正确性和开销 |
-| [TP-04C4](#tp-04c4) | [15.4 普通 TP 的稠密 MLP 权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已接 Gate、Up 配对行与 Down 列的分片读取 | 待验证 | 未验收 | 对照原始权重核对 Gate、Up 输出行与 Down 输入列同卡同序，所有通道完整覆盖且无重叠 |
+| [TP-04C4](#tp-04c4) | [15.4 普通 TP 的稠密 MLP 权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已接 Gate、Up 配对行、Down 列和本卡中间层宽度 | 待验证 | 未验收 | 对照原始权重核对 Gate、Up 输出行与 Down 输入列同卡同序，所有通道完整覆盖且无重叠 |
 | [TP-04C4a](#tp-04c4a) | [15.4 本卡 Gate、Up 融合计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已确认支持合并存储和融合计算，待实现 | 待验证 | 未验收 | 核实实际执行融合路径，逐通道对照独立投影与门控计算结果 |
 | [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已确认组内 AllReduce SUM，待实现 | 待验证 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
 | [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认按专家编号对 EP 组大小取余，待实现 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
@@ -1824,6 +1828,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c1a"></a>
 
 **TP-04C1a｜稠密文本服务入口配置**　2026-12-27 接入公共加载后复查，记录目录为 `20261227T073150Z_qwen35_config_6a6b5a48`，8 例退出码 0。2026-12-27 本地通过[服务入口检查](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-config)调用 Python 正式请求准备逻辑，固定分词结果为 ID 15。核对生成配置、文本配置及外层 EOS 的优先关系与去重，拒绝越界输入、越界 EOS、内外层专家配置和量化配置。记录目录为 `test/distributed/results/20261227T070721Z_qwen35_config_8fc2d001`，退出码 0，保留逐例 JSON 和四种汇总报告。
+
+<a id="tp-04c1b"></a>
+
+**TP-04C1b｜稠密投影分片与缓存尺寸参考**　2026-12-27 通过[分片夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-partition)的 12 份本卡对照。两层分别使用线性和全注意力。13 个 MLP 通道无法均分，Gate、Up 和 Down 使用同一段。记录目录为 `test/distributed/results/20261227T182432Z_qwen35_partition_8469ce2f`，退出码 0。未运行原生加载器或 GPU。
+
+<a id="tp-04c1c"></a>
+
+**TP-04C1c｜稠密分片加载计划与本卡缓存预算**　沿用 [TP-04C1b](#tp-04c1b) 的手工分配，核对 C++ 分片计划、实际读取位置和融合结果。按 2048 个位置、每页 128 个位置核对 FP16 KV 总字节数及一份卷积历史和递归矩阵的大小。检查计算结果，实际建池另验。
+
+<a id="tp-04c1d"></a>
+
+**TP-04C1d｜稠密分片归属异常**　对有效 TP2 计划逐次只更改一个字段。主机检查器要求加载器报告分片归属错误，且未向写入回调交付任何数据。
+
+<a id="tp-04c1e"></a>
+
+**TP-04C1e｜稠密模型按本卡尺寸初始化**　设备检查器在预热前核对实际模型配置、层序、精度、形状、占用和张量内容。两卡可执行 TP2 的 4 例，四卡覆盖全部 12 例。各卡分别加载，不涉及集合通信和多卡生成。
 
 <a id="tp-04c2"></a>
 

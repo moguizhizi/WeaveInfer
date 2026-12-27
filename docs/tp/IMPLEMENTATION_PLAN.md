@@ -1311,3 +1311,23 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 
 - `--fixtures-only` 使用 [Python](../../test/distributed/run_vocabulary_embedding.py) 按指定行数切分文件、模拟本地查表和合并，另用全局词表独立计算参考值。[TP-01a](../../project/TODO.md#tp-01a) 覆盖 18 个普通和边界输入、7 个检查器故障用例。人为修改一项数值时应报告 WARNING。
 - `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 使用 [C++ 设备检查器](../../test/distributed/vocabulary_check.cpp) 和 CUDA Runtime 驱动同一查表与 SUM。先保存每卡贡献，再重新查表并在无中间主机同步时执行规约。Python 分别核对两份输出、非法 ID 拒绝和填充隔离。单卡运行 8 例，两卡累计 13 例，四卡累计 18 例。每个用例进程只负责这一组卡的算子验证。见 [TP-01b](../../project/TODO.md#tp-01b)、[TP-01c](../../project/TODO.md#tp-01c)、[TP-01d](../../project/TODO.md#tp-01d)。
+
+<a id="tp-dense-partition"></a>
+
+### 7.3 稠密投影分片与本卡缓存尺寸
+
+同一份加载计划决定本卡读取的张量、模型初始化时看到的头数和启动缓存预算。以 6 个 Q 头、3 个 KV 头的 TP4 为例，前两卡各拿一个 Q 头，共用编号 0 的 KV 头。后两卡各拿两个 Q 头，分别使用 KV 头 1 和 2。四卡都要为本卡持有的 KV 头留足缓存。门控跟随 Q 头，O 投影只读取对应的输入列。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [稠密分片计划](../../src/distributed/qwen35_checkpoint.cpp)，C++ | 保存全注意力 Q 与 KV、线性注意力 K 与 V、稠密 MLP 的全局起点和数量。写权重前按 Rank 和 TP 规模复核各区间。线性 K 头对应的 V 头始终一起分配 |
+| [模型初始化](../../src/distributed/qwen35_weights.cpp)，C++ | 使用本卡头数和中间层通道数，保留全局隐藏维度、词表、单头宽度和位置参数 |
+| [执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 加载前按本卡的 FP16 布局计算 KV 页池下限、每槽卷积历史和递归状态大小。加载后复核融合投影、卷积和输出列，预热后用同一局部尺寸检查页池和活动状态 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 的 `--partition-only` 模式运行 [Python 对照](../../test/distributed/run_qwen35_partition.py)。四种分配分别覆盖整组切分、复制 KV、同一组内不等宽的 Q 头和跨组不均匀分配。每个 Rank 独立报告。
+
+- `--fixtures-only` 逐元素读取两层夹具，以手工列出的 12 份本卡区间生成独立参考，并从实际切片尺寸反推缓存字节数。
+- `--build <已有构建目录>` 调用 [C++ 主机检查器](../../test/distributed/qwen35_weight_check.cpp) 对照实际读取位置、目标数据、各投影区间及缓存预算。另有 5 例分别破坏分片起点，要求在任何写入前拒绝。
+- 追加 `--devices 0,1,2,3 --architecture <编译架构>` 调用同一源文件的设备检查器，逐卡回读模型配置和转换后的设备张量。只提供两张卡时覆盖 TP2 的 4 例。
+
+[验收范围](../../project/TODO.md#tp-04c1b)限定为分片计划和加载，各层输出合并、真实缓存分配和多卡生成仍需单独验证。

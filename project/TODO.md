@@ -607,7 +607,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
 | [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
-| [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已确认全项目采用幂等回收，待落实 | 待验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
+| [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已接[本卡上下文归还校验](../docs/tp/IMPLEMENTATION_PLAN.md#context-receipt)，在途重试与协调器异步跟踪待接入 | 待编译及验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
 | [TP-04S16](#tp-04s16) | [公共请求对象销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention) | 已确认销毁条件，待落实 | 待验证 | 未验收 | 仅在请求已进入 `FINISHED`、结果或结束通知已移交且无其他引用时销毁，不等待本卡回收记录过期 |
 | [TP-04S17](#tp-04s17) | [本卡回收记录保留与清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-retention) | 已确认覆盖重试窗口及在途消息处理时间，各卡异步清理，待落实 | [候选保留期 60 秒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-retry-candidates)待验证 | 未验收 | 保留期届满且记录不再使用才可清理。迟到指令不得影响新使用者，无法核实时禁止盲目归还 |
 | [TP-04S18](#tp-04s18) | [模型特有资源的分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation) | 已确认分配职责，待落实 | 待验证 | 未验收 | 执行器优先复用本卡专用池，可直接申请本卡显存。公共资源由对应管理器分配，各卡独立推进，不新增全组同步屏障 |
@@ -2897,6 +2897,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s15"></a>
 
 **TP-04S15｜资源归还确认与重复回收防护**　2026-12-24 用户确认[全项目统一采用幂等资源回收机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency)。按[图 80](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-release-retry)核对同一请求 UUID、Worker、资源代次下的具体使用权或引用。回收中重试不重复启动，已归还后重试只补发确认。检查[独占页](#tp-04s13)只入池一次、[共享引用](#tp-04s14)只扣减一次。重复确认不得代替其他卡的确认，[旧代次](#tp-04ab2)的消息不得改变新分配。无法核实时按[异常回收规则](#tp-04ab1)隔离。其他卡仍可推进[独立任务](#tp-04s1)，不得增加跨卡同步屏障。
+
+[上下文回执契约](../docs/tp/IMPLEMENTATION_PLAN.md#context-receipt)以两个并存请求核对本卡的资源池、上下文编号和资源代次。重复或旧代次确认不得移除新分配，归还明细不符时不得撤销活动索引。此处不替代设备释放与通信重试验收。
 
 <a id="tp-04s16"></a>
 

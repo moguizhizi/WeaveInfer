@@ -636,3 +636,15 @@ test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"
 3. C++ [Worker](../../src/distributed/executor_worker.cpp)把历史及计数交给 [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)。首个新采样步为已接受输出数加一。缓存进度仍从实际恢复位置开始，当前单卡路径从零重算。旧版兼容执行器拒绝非零历史输出计数。
 
 第 5.1 节的 Python 入口登记 5 个 C++ 主机用例，覆盖原帧、历史顺序及零值 Token、进度冲突、损坏消息和应答关联。当前同步入口使用同一初始化函数启动普通请求。带有历史输出的重新准入还需抢占调度器驱动，GPU 生成与客户端交付连续性单独验收。
+
+<a id="context-receipt"></a>
+
+### 5.6 本卡上下文归还确认
+
+C++ [公共 Worker](../../src/distributed/executor_batch.h) 在本卡按请求 UUID 和资源代次跟踪活动上下文。初始化时执行器同时提供上下文编号和所属资源池，两个值仅在本卡模型实例内有效。回收时按以下顺序处理。
+
+1. [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)和 [Qwen3 兼容执行器](../../src/distributed/qwen3_executor.cpp)各自确认本卡资源已归还后返回明细。已回收的分配只返回保留期内可核实的原回执。
+2. [公共回执检查](../../src/distributed/executor_result.h)核对请求身份及独占上下文。上下文池只能归还本次取得的一个编号，不能同时记录为解除共享引用。其他池可以使用相同的数字编号。
+3. 只有当前代次的明细匹配时，Worker 才移除本卡对应的活动记录。已完成分配的重复回执不能删除新代次。身份或明细冲突时保留活动记录并沿用故障隔离路径。此检查不改变进程间帧格式，不触发新的全组查询。
+
+[Python 索引检查入口](../../test/distributed/run_qwen35_index.py)在主机模式下调用 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)，分 10 项核对重复、迟到、错代、错池、错号、缺失、重复明细、夹带其他请求和共享引用冲突。另保留原有协议检查。此处只验证本卡回执与活动索引，设备实际释放、在途重试及抢占触发单独验证。

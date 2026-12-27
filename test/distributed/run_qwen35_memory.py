@@ -12,7 +12,10 @@ from run_qwen35_index import audit_reentry, reentry_fixture
 # (活动槽位、逻辑页数、已经完成前向的上下文数)。物理页池只计算一次。
 POINTS = ((2, 0, 0), (2, 2, 1), (2, 4, 2), (1, 2, 1), (2, 3, 2), (2, 4, 2), (0, 0, 0))
 HOST = ("memory_roundtrip", "memory_legacy", "memory_request", "memory_marker", "memory_batch",
-        "memory_truncated", "memory_missing", "memory_extra", "memory_overflow", "memory_budget", "memory_free")
+        "memory_truncated", "memory_missing", "memory_extra", "memory_overflow", "memory_budget", "memory_free",
+        "memory_limit_exact", "memory_limit_driver", "memory_limit_cards", "memory_limit_resize",
+        "memory_limit_zero", "memory_limit_recycle", "memory_limit_failed", "memory_limit_isolated",
+        "memory_limit_device", "memory_limit_reading", "memory_limit_overflow")
 FIXTURES = {
     "memory_ok": "", "lazy_pool": "", "missing": "missing snapshot", "negative": "invalid snapshot",
     "device": "device readings", "managed": "managed allocation", "budget": "managed allocation",

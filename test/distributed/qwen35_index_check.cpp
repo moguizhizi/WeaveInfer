@@ -4,6 +4,7 @@
 #include "distributed/process_group.h"
 #include "distributed/process_generation.h"
 #include "distributed/qwen35_cache_state.h"
+#include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
 #include <fstream>
@@ -443,6 +444,146 @@ void PreemptProtocol(const std::string &name) {
           request.ResourceAt(0) == RequestLifecycle::Resource::InUse, "planning released allocation early");
 }
 
+/** 为主机用例提供可控设备读数。槽位地址只用于核对归还，不分配真实显存。 */
+struct BudgetDevice {
+    DeviceMemoryInfo reading{64, 128}; ///< 设备可用和总字节数，外部占用可随时改变。
+    size_t slots[4]{};                 ///< 非零为模拟设备实际持有的字节，释放后清零。
+    unsigned allocations{};           ///< 到达底层的申请次数，含失败调用。
+    unsigned releases{};              ///< 到达底层的释放次数，含失败调用。
+    bool bound{true};                  ///< 模拟当前线程是否仍绑定原卡。
+    bool failAllocate{};               ///< 模拟查询成功后底层分配失败。
+    bool failRelease{};                ///< 模拟设备未确认释放。
+};
+
+/** 只替换设备调用，使用与 Worker 相同的预算、编号登记及释放逻辑。 */
+struct BudgetDriver {
+    BudgetDevice &state; ///< 测试持有，生命周期覆盖管理器及其析构。
+
+    void CheckDevice() const { Check(state.bound, "device changed"); }
+    DeviceMemoryInfo Info() const { return state.reading; }
+
+    void *Allocate(size_t bytes) {
+        ++state.allocations;
+        Check(!state.failAllocate && bytes <= state.reading.free, "device refused allocation");
+        for (auto &slot : state.slots) {
+            if (slot) continue;
+            state.reading.free -= bytes;
+            slot = bytes;
+            return &slot;
+        }
+        throw std::runtime_error("no device slots");
+    }
+
+    void Release(void *address) {
+        ++state.releases;
+        Check(!state.failRelease, "device release unconfirmed");
+        for (auto &slot : state.slots) {
+            if (address != &slot || !slot) continue;
+            state.reading.free += slot;
+            slot = 0;
+            return;
+        }
+        throw std::runtime_error("unknown device slot");
+    }
+};
+
+/**
+ * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
+ * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
+ */
+void MemoryBudget(const std::string &name) {
+    using Manager = WorkerMemoryManager<BudgetDriver>;
+    BudgetDevice d;
+    Manager m{BudgetDriver{d}};
+    m.SetBudget(32);
+    if (name == "memory_limit_exact") {
+        const auto a = m.Allocate(12);
+        const auto b = m.Allocate(20);
+        Reject([&] { m.Allocate(1); });
+        Check(m.RemainingBytes() == 0 && d.allocations == 2, "over budget allocation");
+        m.Release(a);
+        Check(m.RemainingBytes() == 12 && m.AllocatedBytes() == 20, "wrong partial refund");
+        m.Release(b);
+        Check(m.RemainingBytes() == 32 && d.reading.free == 64, "missing credit");
+    } else if (name == "memory_limit_driver") {
+        d.reading.free = 7;
+        Reject([&] { m.Allocate(8); });
+        Check(d.allocations == 0 && m.RemainingBytes() == 32, "free bytes ignored");
+        m.Allocate(7);
+        d.reading.free = 10;
+        m.Allocate(10);
+        auto s = m.Snapshot({});
+        Check(s.deviceFree == 0 && s.managed == 17 && s.remaining == 15, "stale device free bytes");
+    } else if (name == "memory_limit_cards") {
+        BudgetDevice other;
+        Manager b{BudgetDriver{other}};
+        b.SetBudget(4);
+        m.Allocate(16);
+        const auto id = b.Allocate(4);
+        Check(b.RemainingBytes() == 0 && m.RemainingBytes() == 16, "limits crossed devices");
+        b.Release(id);
+        Check(b.RemainingBytes() == 4 && d.reading.free == 48 && m.AllocatedBytes() == 16, "refund crossed devices");
+    } else if (name == "memory_limit_resize") {
+        m.Allocate(8);
+        Reject([&] { m.SetBudget(7); });
+        Check(m.RemainingBytes() == 24, "lost previous limit");
+        m.SetBudget(8);
+        Check(!m.RemainingBytes(), "budget reduction failed");
+        m.SetBudget(40);
+        Check(m.RemainingBytes() == 32, "budget increase reset usage");
+    } else if (name == "memory_limit_zero") {
+        Reject([&] { m.SetBudget(0); });
+        Reject([&] { m.Allocate(0); });
+        Check(!d.allocations && m.RemainingBytes() == 32, "accepted empty allocation");
+    } else if (name == "memory_limit_recycle") {
+        auto old = m.Allocate(8);
+        auto address = m.Address(old);
+        m.Release(old);
+        auto next = m.Allocate(8);
+        Check(old != next && address == m.Address(next), "expected new id for reused slot");
+        Reject([&] { m.Release(old); });
+        Reject([&] { m.Address(old); });
+        Check(d.releases == 1 && m.RemainingBytes() == 24, "duplicate release");
+    } else if (name == "memory_limit_failed") {
+        d.failAllocate = true;
+        Reject([&] { m.Allocate(12); });
+        Check(d.allocations == 1 && !m.AllocatedBytes() && m.RemainingBytes() == 32, "failed allocation charged");
+        d.failAllocate = false;
+        m.Release(m.Allocate(32));
+        Check(d.releases == 1 && m.RemainingBytes() == 32, "lost credit after retry");
+    } else if (name == "memory_limit_isolated") {
+        auto id = m.Allocate(8);
+        d.failRelease = true;
+        Reject([&] { m.Release(id); });
+        d.failRelease = false;
+        Reject([&] { m.Release(id); });
+        Reject([&] { m.Allocate(8); });
+        Reject([&] { m.Address(id); });
+        Check(d.releases == 1 && !m.RemainingBytes() && m.AllocatedBytes() == 8, "unsafe credit on release failure");
+    } else if (name == "memory_limit_device") {
+        auto id = m.Allocate(4);
+        d.bound = false;
+        Reject([&] { m.Release(id); });
+        Reject([&] { m.Allocate(4); });
+        Check(!d.releases && d.allocations == 1 && m.RemainingBytes() == 28, "touched wrong device");
+        d.bound = true;
+        m.Release(id);
+    } else if (name == "memory_limit_reading") {
+        d.reading.free = 129;
+        Reject([&] { m.Allocate(8); });
+        d.reading = {};
+        Reject([&] { m.Allocate(8); });
+        Check(!d.allocations && !m.AllocatedBytes(), "invalid reading accepted");
+    } else if (name == "memory_limit_overflow") {
+        d.reading = {SIZE_MAX, SIZE_MAX};
+        m.SetBudget(SIZE_MAX);
+        m.Allocate(SIZE_MAX - 1);
+        Reject([&] { m.Allocate(2); });
+        m.Allocate(1);
+        Check(d.allocations == 2 && m.AllocatedBytes() == SIZE_MAX && !m.RemainingBytes(), "budget wrapped");
+    } else throw std::invalid_argument("unknown memory budget case");
+}
+
 /**
  * 对照旧资源帧检查显存统计的查询范围、消息完整性和容量边界。
  * @param name 主机用例名，不加载模型或启动设备进程。
@@ -791,7 +932,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
-            MemoryProtocol(argv[2]);
+            if (std::string(argv[2]).find("memory_limit_") == 0) MemoryBudget(argv[2]);
+            else MemoryProtocol(argv[2]);
             std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
             return 0;
         }

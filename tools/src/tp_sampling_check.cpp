@@ -4,6 +4,7 @@
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -12,19 +13,89 @@ using namespace weaveinfer::distributed;
 using json11::Json;
 
 /**
+ * 对照原普通 TP 逐步从 MT19937-64 取高 53 位的实现，核对恢复、换序及错误步号。
+ * @param name 单项名称，未知用例或序列偏差返回失败，逐次记录原始整数以避免小数舍入。
+ * @return 零表示有效抽样、拒绝路径和参考序列均符合预期。
+ */
+static int CheckStream(const std::string &name) {
+    Json::array draws;
+    std::string error;
+    try {
+        const uint32_t seed = name == "seed_max" ? UINT32_MAX : name == "seed_zero" ? 0 : 42;
+        RequestSamplingStream target(seed);
+        std::mt19937_64 baseline(seed);
+        auto compare = [&](RequestSamplingStream &stream, uint64_t step) {
+            const auto before = stream.NextStep();
+            const auto expected = baseline() >> 11;
+            const double actual = stream.Draw(step);
+            if (!(actual >= 0 && actual < 1)) throw std::runtime_error("invalid draw range");
+            draws.emplace_back(Json::object{{"step", std::to_string(step)}, {"expected", std::to_string(expected)},
+                {"actual", std::to_string(uint64_t(std::ldexp(actual, 53)))}});
+            if (before != step || stream.NextStep() != step + 1 || actual != std::ldexp(double(expected), -53))
+                throw std::runtime_error("changed request stream");
+        };
+
+        compare(target, 1);
+        if (name == "seed_max" || name == "seed_zero" || name == "legacy") {
+            compare(target, 2);
+        } else if (name == "resume" || name == "resume_last") {
+            const uint32_t accepted = name == "resume" ? 1 : 2047;
+            baseline.discard(accepted - 1);
+            RequestSamplingStream resumed(seed, accepted);
+            compare(resumed, accepted + 1);
+        } else if (name == "reorder") {
+            RequestSamplingStream peer(77);
+            peer.Draw(1);
+            peer.Draw(2);
+            compare(target, 2);
+            compare(target, 3);
+            peer.Draw(3);
+        } else if (name == "ordinal") {
+            RequestSamplingStream second(seed, 0, 1);
+            std::mt19937_64 oracle((uint64_t{1} << 32) | seed);
+            if (second.Draw(1) != std::ldexp(double(oracle() >> 11), -53))
+                throw std::runtime_error("wrong draw ordinal");
+            compare(target, 2);
+        } else if (name == "zero_step" || name == "repeat" || name == "skip_step") {
+            const uint64_t invalid = name == "repeat" ? 1 : name == "skip_step" ? 3 : 0;
+            bool rejected = false;
+            try {
+                target.Draw(invalid);
+            } catch (const std::logic_error &) {
+                rejected = true;
+            }
+            if (!rejected) throw std::runtime_error("accepted wrong step");
+            compare(target, 2);
+        } else {
+            throw std::invalid_argument("unknown stream check");
+        }
+    } catch (const std::exception &e) {
+        error = e.what();
+    }
+    std::cout << Json(Json::object{{"status", error.empty() ? "PASS" : "FAIL"}, {"reason", error},
+        {"stream", name}, {"draws", std::move(draws)}}).dump() << std::endl;
+    return error.empty() ? 0 : 1;
+}
+
+/**
  * 用确定的概率边界验证正式 CPU 采样入口，不启动 worker 或 CUDA。
+ * @param argc 无参数时保留旧版全部黄金用例，指定单项时传入两个附加参数。
+ * @param argv --case 选择采样用例，--stream 选择随机数状态用例。
  * @return 所有黄金输出和拒绝路径符合预期时为 0，否则为 1；输出逐例 JSON。
  */
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--stream") return CheckStream(argv[2]);
+    if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--case")) return 2;
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
                      GenerationOptions options, double draw, int expected) {
+        if (argc == 3 && name != argv[2]) return;
         Json::object row{{"case", name}, {"expected", expected}, {"backend", "coordinator_cpu_sampler"}};
         bool correct = false;
         try {
             auto token = SampleCpuReference(logits, options, draw);
-            row["actual"] = double(token);
+            row["actual"] = static_cast<long long>(token);
             correct = expected >= 0 && token == uint32_t(expected);
         } catch (const std::exception &error) {
             row["error"] = error.what();
@@ -80,6 +151,7 @@ int main() {
     check("large_top_p", {0}, options, 0, -1);
     options.topP = std::numeric_limits<double>::quiet_NaN();
     check("nan_top_p", {0}, options, 0, -1);
+    if (argc == 3 && cases.size() != 1) passed = false;
     std::cout << Json(Json::object{{"status", passed ? "PASS" : "FAIL"}, {"cases", cases}}).dump() << std::endl;
     return passed ? 0 : 1;
 }

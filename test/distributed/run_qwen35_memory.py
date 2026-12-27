@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import sys
 
 from run_process_tp import run_case
@@ -66,13 +67,62 @@ def audit(directory, layout, row):
             raise ValueError(f"linear storage at {i}")
 
 
-def audit_budget(log, layout, slots, row):
+def peak_balance(lines, data, layout, row):
+    """/**
+     * 以实测最低空闲量和活动状态推导预热时允许的最大 KV 容量，检查每次扩容。
+     * @param lines 单卡进程一次加载的日志，按实际顺序排列。
+     * @param data 已核对基础布局及设备容量的启动记录。
+     * @param layout 独立推导的单页与单槽状态字节。
+     * @param row 保存观测及复算结果。
+     * @return 扣除最终 KV 池和托管用量后的预热余额。
+     */"""
+    records = [s for s in lines if s.startswith(("WORKER_WARMUP_MEMORY", "WORKER_KV_BUDGET", "WORKER_MEMORY "))]
+    if (len(records) < 3 or not records[0].startswith("WORKER_WARMUP_MEMORY ") or
+            not records[-1].startswith("WORKER_MEMORY ") or
+            not all(s.startswith("WORKER_KV_BUDGET ") for s in records[1:-1])):
+        raise ValueError("warmup peak sequence")
+    record = re.fullmatch(r"WORKER_WARMUP_MEMORY gpu=(\d+) samples=(\d+) total=(\d+) min_free=(\d+) "
+                          r"base_kv=(\d+) active_state=(\d+) states=(\d+) kv_limit=(\d+)", records[0])
+    if not record:
+        raise ValueError("warmup peak record")
+    gpu, samples, total, free, base, active, states, cap = map(int, record.groups())
+    row["peak_record"] = records[0]
+    page, conv, recurrent = layout
+    if gpu != data["gpu"] or samples < 3 or total != data["total"] or free > total:
+        raise ValueError("warmup peak readings")
+    if base != page * 16 or active != conv + recurrent or states != active * data["slots"]:
+        raise ValueError("warmup peak layout")
+
+    peak = max(data["before"] - free, data["weights"] + base + active)
+    available = min(data["engine"] - peak, free) - data["managed"] - (states - active)
+    row.update(peak_bytes=peak, expected_kv_limit=base + available)
+    if available < 0 or cap != base + available or data["kv"] > cap:
+        raise ValueError("warmup peak capacity")
+
+    current = 16
+    previous = cap
+    for i, line in enumerate(records[1:-1], 1):
+        plan = re.fullmatch(r"WORKER_KV_BUDGET gpu=(\d+) current=(\d+) page_bytes=(\d+) available=(\d+) target=(\d+)", line)
+        if not plan:
+            raise ValueError("warmup peak plan")
+        device, old, size, amount, target = map(int, plan.groups())
+        if (device != gpu or old != current or size != page or amount > previous or target < 16 or
+                target != amount // page or (old == target) != (i == len(records) - 2)):
+            raise ValueError("warmup peak resize")
+        previous, current = amount, target
+    if current * page != data["kv"]:
+        raise ValueError("warmup peak final pool")
+    return cap - data["kv"]
+
+
+def audit_budget(log, layout, slots, row, *, require_peak=False):
     """/**
      * 从本卡启动日志独立核对权重、各池预算及托管余额。仅用于默认比例的 TP1 Eager 普通推理。
      * @param log 包含实际 Worker 记录的文件。
      * @param layout 一个逻辑页和两类状态的单槽字节数，按模型配置推导。
      * @param slots 本次加载指定的请求槽位数。
      * @param row 保存原始读数和独立核算结果。
+     * @param require_peak 要求预热采样证据，历史合成记录可省略。
      */"""
     lines = log.read_text().splitlines()
     records = [line.split()[1:] for line in lines if line.startswith("WORKER_MEMORY ")]
@@ -97,8 +147,11 @@ def audit_budget(log, layout, slots, row):
         raise ValueError("state reserve")
     known = sum(data[k] for k in ("weights", "kv", "conv", "recurrent"))
     resident = max(known, data["before"] - data["after"])
+    remaining = engine - resident - reserve - data["managed"]
+    if require_peak or any(line.startswith("WORKER_WARMUP_MEMORY") for line in lines):
+        remaining = min(remaining, peak_balance(lines, data, layout, row))
     if (not data["weights"] or data["managed"] != 4 or known + reserve + data["managed"] > min(engine, data["before"]) or
-            data["remaining"] != engine - resident - reserve - data["managed"]):
+            data["remaining"] != remaining):
         raise ValueError("startup balance")
 
 

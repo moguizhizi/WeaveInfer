@@ -530,6 +530,69 @@ struct BudgetDriver {
 };
 
 /**
+ * 用可控的预热峰值及发布时读数检查同一份启动计划，不分配真实设备内存。
+ * @param name 独立主机用例名。基础 KV 为 4096 字节，两个活动槽位各 128 字节。
+ */
+void WarmupMemoryBudget(const std::string &name) {
+    BudgetDevice d;
+    d.reading = {10000, 10000};
+    if (name == "driver") d.reading.free = 8500;
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{d}};
+    auto plan = memory.BeginLoad(4);
+    WarmupMemory sample{3, 10000, 2000, 800, 4096, 128, 256};
+    d.reading.free = 5000;
+
+    if (name == "driver") sample.minFree = 500;
+    else if (name == "exact") sample.minFree = 1132;
+    else if (name == "floor") sample.minFree = 9000;
+    else if (name == "single") sample.states = 128;
+    else if (name == "short" || name == "total" || name == "invalid_reading" || name == "few" ||
+             name == "bad_state" || name == "overflow" || name == "above_limit") {
+        if (name == "short") sample.minFree = 1131;
+        if (name == "total") ++sample.total;
+        if (name == "invalid_reading") sample.minFree = 10001;
+        if (name == "few") sample.samples = 2;
+        if (name == "bad_state") sample.activeState = 257;
+        if (name == "overflow") sample.kv = UINT64_MAX;
+        if (name == "above_limit") sample.minFree = 0;
+        Reject([&] { plan.RecordWarmup(sample); });
+        Check(!plan.warmupKVLimit && !memory.RemainingBytes(), "published invalid warmup");
+        return;
+    }
+
+    plan.RecordWarmup(sample);
+    const auto available = memory.KVBytes(plan, 800, sample.states, 4096);
+    if (name == "driver") {
+        Check(available == 4464, "ignored minimum free memory");
+    } else if (name == "exact") {
+        Check(available == 4096, "counted base pool twice");
+    } else if (name == "floor") {
+        Check(plan.warmupKVLimit == 7940 && available == 7836, "ignored floor or steady state");
+    } else if (name == "single") {
+        Check(available == 5092, "counted active state twice");
+    } else if (name == "duplicate") {
+        Reject([&] { plan.RecordWarmup(sample); });
+        Check(plan.warmupKVLimit == 4964, "replaced peak");
+    } else if (name == "resize") {
+        d.reading.free = 4000;
+        Check(available == 4964 && memory.KVBytes(plan, 800, 256, 4864) == 4964, "lost original cap");
+    } else if (name == "overrun") {
+        Reject([&] { memory.PlanRemaining(plan, 800, {4965, 0, 0}, {128, 128}); });
+        Check(!memory.RemainingBytes(), "accepted oversized pool");
+    } else if (name == "managed" || name == "steady" || name == "exhausted") {
+        d.reading.free = name == "steady" ? 1300 : 4000;
+        const uint64_t kv = name == "exhausted" ? 4964 : 4864;
+        memory.PlanRemaining(plan, 800, {kv, 0, 0}, {128, 128});
+        const auto id = memory.Allocate(4);
+        const size_t expected = name == "steady" ? 40 : (name == "managed" ? 100 : 0);
+        Check(memory.RemainingBytes() == expected, "wrong managed balance");
+        memory.Release(id);
+    } else {
+        throw std::invalid_argument("unknown warmup memory case");
+    }
+}
+
+/**
  * 通过正式预算和编解码路径验证整页容量、预热开销及单请求与整卡的不同上限。
  * @param name 独立主机用例名，使用可控读数，不触发设备加载。
  */
@@ -1239,6 +1302,11 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--warmup-memory") {
+            WarmupMemoryBudget(argv[2]);
+            std::cout << "QWEN35_PEAK_PASS " << argv[2] << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--warmup-protocol") {
             WarmupProtocol(argv[2]);
             std::cout << "QWEN35_WARMUP_PASS " << argv[2] << '\n';

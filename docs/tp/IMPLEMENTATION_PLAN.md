@@ -430,3 +430,28 @@ test/distributed/launch_qwen35_process.sh --counts-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --counts-only --host-only --build "$BUILD"
 test/distributed/launch_qwen35_process.sh --counts-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-cache-failure"></a>
+
+### 4.14 计算失败后的缓存保护
+
+[TP-04D9](../../project/TODO.md#tp-04d9) 落实[图 106](QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress)的失败分支。以 Qwen3.5 稠密 TP1 的第二个 Prefill 分块为例，前 128 个 Token 已经完成。即使下一块只更新了部分层，旧卷积窗口也可能已被覆盖。此时保留 128 供诊断，禁止从 128 继续使用这份缓存。
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| [请求缓存位置](../../src/distributed/qwen35_cache_state.h) | C++ 在写入前检查起点和长度。通过检查后立即撤销旧前缀的可用性。前向、设备完成和各层写入检查全部成功后，再同时确认新长度和可用性。中途失败的请求代次不可重新启用。 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp) | C++ 调用原有 CUDA C++ 前向并核对 KV 页、卷积历史和递归矩阵。部分写入后无法证明各层页池一致时，隔离本 Worker，交给进程组回收。禁止继续执行、查询旧占用或凭旧页表确认归还。已确认的归还回执仍允许重复读取。 |
+| [主机检查](../../test/distributed/qwen35_index_check.cpp) | C++ 直接驱动请求缓存位置，覆盖写入前拒绝、KV 追加后中断、卷积更新后中断、缺失递归写入和设备完成失败。检查原代次无法重试，独立新上下文可从头计算。 |
+| [故障判定](../../test/distributed/run_qwen35_cache_failure.py)与[后台入口](../../test/distributed/launch_qwen35_process.sh) | Bash 分次启动并保存退出码。Python 核对故障位置、实际输入、协调器事件、诊断文件、采样输出和进程组退出状态。 |
+
+设备检查通过正式生成入口分别在首块 Prefill、第二块 Prefill、首次 Decode 注入故障。仅显式开启索引诊断并设置 `WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV` 时启用，值为目标段起点。选取全注意力层之后首个线性层，更新卷积窗口后、写入该层递归状态前中断。每例要求命中指定层和输入区间，失败段只有提交事件，不能再确认前向、返回采样或导出该段的索引与进度记录。正常推理默认关闭注入。
+
+当前稠密 TP1 未启用跨请求前缀缓存和故障恢复。诊断记录只能验证进度与输入，实际快照发布及从完整快照恢复仍需在相应能力接入后验证。
+
+以下命令分别运行合成记录检查、已构建的主机检查程序和已构建的 TP1 设备用例。
+
+```bash
+test/distributed/launch_qwen35_process.sh --cache-failure-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --cache-failure-only --host-only --build "$BUILD"
+test/distributed/launch_qwen35_process.sh --cache-failure-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

@@ -376,7 +376,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已接公共生命周期计数和 TP1 事件对照 | 待编译及设备验证 | 未验收 | 对照分块 Prefill、连续 Decode 和下一请求的计数与本卡实际消费的 ID |
 | [TP-04D8a](#tp-04d8a) | [请求进度事件判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-generation-counts) | Python 核对提交、前向、采样与实际输入的关联 | 18/18 通过 | 验收成功 | 仅合成记录，覆盖错代、提前计数、遗漏、重复和跨请求归属 |
 | [TP-04D8b](#tp-04d8b) | [请求生命周期计数契约](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-generation-counts) | 已补充 C++ 主机用例 | 待编译及运行 | 未验收 | 核对提前一轮、重复、取消、恢复起点、非法范围及同步分块生成 |
-| [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已确认隔离受损状态，已接计算失败隔离，待验证故障注入 | 待验证 | 未验收 | 核对部分层已写入后发生故障时不确认失败段，不使用受损状态续算或发布快照 |
+| [TP-04D9](#tp-04d9) | [16.2 计算失败后的缓存保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress) | 已接稠密 TP1 缓存失效和 Worker 隔离，已写三组故障注入 | 待编译及设备验证 | 未验收 | 首块、第二块 Prefill 和首次 Decode 部分写入失败后不确认、不重试、不导出失败段。跨请求前缀快照尚未启用 |
+| [TP-04D9a](#tp-04d9a) | [部分写入故障记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-failure) | Python 核对故障位置、执行进度、输入和隔离证据 | 24/24 通过 | 验收成功 | 仅合成记录，含三组预期故障和 21 组错误证据 |
+| [TP-04D9b](#tp-04d9b) | [缓存失效与续算保护](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-failure) | 已补充五组 C++ 主机用例 | 待编译及运行 | 未验收 | 写入前拒绝不损坏原状态，写入中断后不得用旧进度重试 |
 | [TP-04E](#tp-04e) | Qwen3.5 单卡请求状态隔离与回收 | 已接同步归还和逐层页池核对，已写取消与复用用例 | 待验证 | 未验收 | 连续请求、取消及失败后核对 KV、卷积历史和递归状态 |
 | [TP-04E1](#tp-04e1) | [16.3 批次换序与增减后的请求状态归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-request-isolation) | 已确认每轮按请求 UUID 和资源代次建立映射，待实现 | 待验证 | 未验收 | 逐请求对照单独执行时的进度和输出，核对换序、增减请求及异步结果返回时三类缓存的归属 |
 | [TP-04E2](#tp-04e2) | [16.3 同批请求退出后其他请求续算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-request-isolation) | 已确认按请求隔离清理范围，待实现 | 待验证 | 未验收 | 单个请求结束、取消或发生独立故障时，核对其他请求的共享引用、可写状态及后续输出 |
@@ -1915,6 +1917,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d9"></a>
 
 **TP-04D9｜计算失败后的缓存保护**　2026-12-26 用户确认[图 106 的失败处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-progress)。在部分层已写入后模拟该请求的计算失败，检查失败段未计入有效进度、未发布快照，执行器不会仅凭旧进度记录继续使用已覆盖的状态。若允许恢复，核对续算起点对应完整有效的三类状态。故障反馈见 [TP-04B10](#tp-04b10)，失效结果过滤见 [TP-04O3b](#tp-04o3b)。
+
+2026-12-27 补充[稠密 TP1 故障注入](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-cache-failure)。全注意力层已追加 KV、下一线性层已更新卷积窗口但尚未更新递归矩阵时中断。要求命中指定位置，历史长度只供诊断，失败段不得产生新进度和采样结果。核对进程组确已隔离并退出。当前关闭跨请求前缀缓存，诊断记录不能替代实际快照发布和恢复验证。
+
+<a id="tp-04d9a"></a>
+
+**TP-04D9a｜部分写入故障记录判定**　2026-12-27 本地 [Python 检查器](../test/distributed/run_qwen35_cache_failure.py)合成记录目录 `20261227T101014Z_qwen35_cache_failure_7efdd53b`，退出码 0。分别检查首块、跨页分块和解码失败，另逐项篡改退出码、层号、输入、请求归属、事件、输出或隔离证据。未运行原生代码或 GPU。
+
+<a id="tp-04d9b"></a>
+
+**TP-04D9b｜缓存失效与续算保护**　[C++ 主机用例](../test/distributed/qwen35_index_check.cpp)直接驱动[请求缓存位置](../src/distributed/qwen35_cache_state.h)，区分写入前拒绝、KV 写入中断、卷积更新中断、缺失写入和设备完成失败。核对未成功的区间不能推进位置，失效后的旧上下文不可复用。
 
 <a id="tp-04e"></a>
 

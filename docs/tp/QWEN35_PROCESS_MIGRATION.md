@@ -144,7 +144,7 @@ flowchart TD
 
 Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。
 
-Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 qwen3_process_session.py:238](../../tools/weaveinfer/qwen3_process_session.py#L238)，协调器[启动进程组 tp_generate.cpp:651](../../tools/src/tp_generate.cpp#L651)，由进程组[按设备创建 GPU 工作进程 process_group.cpp:929](../../src/distributed/process_group.cpp#L929)。
+Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 qwen3_process_session.py:238](../../tools/weaveinfer/qwen3_process_session.py#L238)，协调器[启动进程组 tp_generate.cpp:690](../../tools/src/tp_generate.cpp#L690)，由进程组[按设备创建 GPU 工作进程 process_group.cpp:1034](../../src/distributed/process_group.cpp#L1034)。
 
 </details>
 
@@ -357,16 +357,16 @@ flowchart TD
 <details>
 <summary>迁移对照：现有普通 TP 的启动、监控与回收路径</summary>
 
-**现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:651](../../tools/src/tp_generate.cpp#L651)，等待全组初始化后才发起 [Qwen3 权重加载 tp_generate.cpp:660](../../tools/src/tp_generate.cpp#L660)。图 4 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
+**现有实现与迁移范围**　当前普通 TP [启动进程组 tp_generate.cpp:690](../../tools/src/tp_generate.cpp#L690)，等待全组初始化后才发起 Qwen3 权重加载，见 [qwen3_generation.cpp:118](../../src/distributed/qwen3_generation.cpp#L118)。图 4 展示的独立准备流程尚待实现。此次调整只涉及启动时序。
 
 | 环节 | 现有实现 |
 | --- | --- |
 | 创建与初始化 | C++ 协调进程[按设备遍历 process_group.cpp:1033](../../src/distributed/process_group.cpp#L1033)，通过 [posix_spawn 创建工作进程 process_group.cpp:885](../../src/distributed/process_group.cpp#L885)。各工作进程[绑定 GPU tp_worker.cpp:80](../../tools/src/tp_worker.cpp#L80)，协调进程[等待全组初始化完成 process_group.cpp:1066](../../src/distributed/process_group.cpp#L1066) |
 | 运行监控 | 协调进程[检查工作进程退出和心跳 process_group.cpp:962](../../src/distributed/process_group.cpp#L962)。工作进程[监控父进程及控制连接 tp_worker.cpp:700](../../tools/src/tp_worker.cpp#L700)，父进程消失或连接断开时自行退出 |
-| 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1552](../../src/distributed/process_group.cpp#L1552)。工作进程[清理资源、应答并退出 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955) |
-| 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:411](../../src/distributed/process_group.cpp#L411)，[尝试终止并限时回收整组工作进程 process_group.cpp:361](../../src/distributed/process_group.cpp#L361) |
+| 正常关闭 | 协调进程[通知全组关闭并回收子进程 process_group.cpp:1556](../../src/distributed/process_group.cpp#L1556)。工作进程[清理资源、应答并退出 tp_worker.cpp:955](../../tools/src/tp_worker.cpp#L955) |
+| 异常回收 | 监测到工作进程异常退出或心跳失败时，[标记进程组失败 process_group.cpp:507](../../src/distributed/process_group.cpp#L507)，[尝试终止并限时回收整组工作进程 process_group.cpp:457](../../src/distributed/process_group.cpp#L457) |
 
-Qwen3 协调入口仍使用[原生成循环 tp_generate.cpp:182](../../tools/src/tp_generate.cpp#L182)。普通 TP 的 C++ Worker 在[分片识别后选择执行器 tp_worker.cpp:197](../../tools/src/tp_worker.cpp#L197)，通过[统一模型执行接口](#model-executor)执行七项操作。旧控制帧和 CPU 采样保持兼容，公共协调流程的迁移由 [TP-04B18](../../project/TODO.md#tp-04b18) 单独跟踪。
+Qwen3 普通 TP 的单次命令和常驻会话均从 [tp_generate.cpp:181](../../tools/src/tp_generate.cpp#L181) 进入公共协调流程。C++ 协调器在 [process_generation.cpp:79](../../src/distributed/process_generation.cpp#L79) 根据确认进度构造执行计划，在 [process_generation.cpp:151](../../src/distributed/process_generation.cpp#L151) 处理采样、回调、取消和收尾。Qwen3 的[兼容适配层 qwen3_generation.cpp:78](../../src/distributed/qwen3_generation.cpp#L78)将首轮计划映射到原有启动帧。Worker 在[分片识别后选择执行器 tp_worker.cpp:197](../../tools/src/tp_worker.cpp#L197)，通过[统一模型执行接口](#model-executor)完成请求初始化和未命中后缀的计算。Qwen3.5 稠密 TP1 保留独立初始化和分块执行。两条路径都只支持单活动请求。验收见 [TP-04B18](../../project/TODO.md#tp-04b18)。
 
 </details>
 
@@ -438,7 +438,7 @@ flowchart TD
 | 范围 | 正常结束时机 | 资源处理 |
 | --- | --- | --- |
 | 请求 | 生成完成或取消 | 解除本次请求的页引用，归还线性状态槽。常驻服务保留模型权重，空闲时也可继续接单。参考 [qwen3_layer.cu:1539](../../src/distributed/qwen3_layer.cu#L1539) |
-| 模型 | 常驻会话关闭，或一次性推理任务完成 | 先清理执行器，再释放权重。现有流程见 [tp_generate.cpp:568](../../tools/src/tp_generate.cpp#L568)、[tp_generate.cpp:708](../../tools/src/tp_generate.cpp#L708) 和 [tp_worker.cpp:250](../../tools/src/tp_worker.cpp#L250) |
+| 模型 | 常驻会话关闭，或一次性推理任务完成 | 先清理执行器，再释放权重。现有流程见 [tp_generate.cpp:570](../../tools/src/tp_generate.cpp#L570)、[tp_generate.cpp:711](../../tools/src/tp_generate.cpp#L711) 和 [tp_worker.cpp:250](../../tools/src/tp_worker.cpp#L250) |
 | 工作进程 | 协调器关闭进程组 | 确认模型已卸载，销毁通信资源并退出。参考 [tp_worker.cpp:146](../../tools/src/tp_worker.cpp#L146) |
 
 正常停服依次结束请求、[卸载模型](#ipc-unload)、关闭进程组。强制终止时无法保证执行清理逻辑，验收需另查进程残留。首轮每个工作进程只服务一个模型，在线更新权重以及保留工作进程跨架构切换模型均留作可选扩展。
@@ -1419,7 +1419,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 当前普通 TP 的 HTTP 服务通过 [`--tp-queue-size` 控制等待数，默认 8，见 util.py:533](../../tools/weaveinfer/util.py#L533)，[队列满时返回 HTTP 429，见 qwen3_process_server.py:196](../../tools/weaveinfer/qwen3_process_server.py#L196-L198)。Python 仍负责[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:373](../../tools/weaveinfer/qwen3_process_server.py#L373)。C++ 协调器负责[单个请求的生成循环 qwen3_generation.cpp:110](../../src/distributed/qwen3_generation.cpp#L110)。迁移后按[未结束请求总数限流](#entry-request-limit)，推理排队交给各副本的 C++ 调度器。
+**迁移对照。** 当前普通 TP 的 HTTP 服务通过 [`--tp-queue-size` 控制等待数，默认 8，见 util.py:533](../../tools/weaveinfer/util.py#L533)，[队列满时返回 HTTP 429，见 qwen3_process_server.py:196](../../tools/weaveinfer/qwen3_process_server.py#L196-L198)。Python 仍负责[接收请求入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)并[取出请求 qwen3_process_server.py:373](../../tools/weaveinfer/qwen3_process_server.py#L373)。C++ 协调器负责[单个请求的生成循环 process_generation.cpp:188](../../src/distributed/process_generation.cpp#L188)。迁移后按[未结束请求总数限流](#entry-request-limit)，推理排队交给各副本的 C++ 调度器。
 
 <a id="continuous-batching"></a>
 
@@ -2577,7 +2577,7 @@ flowchart TD
 
 **图 49　分块 Prefill 的最低 KV 页需求**
 
-按[第 8.7.1 节](#kv-minimum-pages)，假设输入 8192 个 Token，每块 2048 个 Token，每页 128 个 Token，未命中前缀缓存。以下展示一个完整历史 KV 常驻 GPU 的全注意力页池。示例假设上下文长度允许该请求，当前 Qwen3 进程入口仍有独立的 [2048 Token 限制，见 qwen3_generation.cpp:85](../../src/distributed/qwen3_generation.cpp#L85)。
+按[第 8.7.1 节](#kv-minimum-pages)，假设输入 8192 个 Token，每块 2048 个 Token，每页 128 个 Token，未命中前缀缓存。以下展示一个完整历史 KV 常驻 GPU 的全注意力页池。示例假设上下文长度允许该请求，当前 Qwen3 进程入口仍有独立的 [2048 Token 限制，见 qwen3_generation.cpp:87](../../src/distributed/qwen3_generation.cpp#L87)。
 
 ```mermaid
 flowchart TD
@@ -2813,7 +2813,7 @@ max_batched_tokens >= max_batch - 1 + L
 
 **运行时不固定预留 Token。** 继续按[Decode 优先和动态分块](#mixed-batch-budget)分配，多个续算请求按[轮转规则](#fig-prefill-rotation)使用余量，暂不增加额外的公平调度机制。该下限只保证 Token 预算，实际执行仍须满足[其他资源约束](#round-token-constraints)。[启用 MTP 时沿用同一下限](#mtp-startup-budget)，额外候选只使用保障基本解码和运行中 Prefill 续算后的余量。验证范围见 [TP-04L26c](../../project/TODO.md#tp-04l26c) 和 [TP-04L26f](../../project/TODO.md#tp-04l26f)。
 
-**现有实现边界。** 普通 TP 进程路径在[启动 Qwen3 生成时检查活动请求 qwen3_generation.cpp:89](../../src/distributed/qwen3_generation.cpp#L89)，分别提交[请求开始 process_group.cpp:1328](../../src/distributed/process_group.cpp#L1328)和[单步解码 process_group.cpp:1346](../../src/distributed/process_group.cpp#L1346)。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
+**现有实现边界。** 普通 TP 已共用[生成计划 process_generation.cpp:79](../../src/distributed/process_generation.cpp#L79)。Qwen3 通过 [qwen3_generation.cpp:128](../../src/distributed/qwen3_generation.cpp#L128) 合并初始化与首次 Prefill，通过 [qwen3_generation.cpp:134](../../src/distributed/qwen3_generation.cpp#L134) 提交上一步选中的 Token。该路径仍只允许单个活动请求。混排能力、预算分配和跨轮公平性分别见 [TP-04L26](../../project/TODO.md#tp-04l26)、[TP-04L26a](../../project/TODO.md#tp-04l26a) 和 [TP-04L26b](../../project/TODO.md#tp-04l26b)。
 
 <a id="fig-prefill-rotation"></a>
 
@@ -3035,11 +3035,11 @@ sequenceDiagram
 
 | 环节 | 当前行为 | 进程后端的设计决定 |
 | --- | --- | --- |
-| 1. 请求准入 | [开始生成前查询所有 Worker 的请求状态 qwen3_generation.cpp:89](../../src/distributed/qwen3_generation.cpp#L89)，存在活动请求就拒绝启动 | 已确认[取消正常准入前的全组同步状态查询](#multi-request-admission)，允许多个请求在同一副本内运行 |
-| 2. Worker 应答 | 协调器[先向各卡发指令 process_group.cpp:455](../../src/distributed/process_group.cpp#L455)，再[按顺序接收应答 process_group.cpp:478](../../src/distributed/process_group.cpp#L478) | 已确认[允许跨 Worker 乱序接收](#worker-replies)，独立事件立即转交，依赖多卡的结果收齐所需应答后再汇总 |
-| 3. 进程组加锁 | Prefill、Decode 在[持有进程组锁 process_group.cpp:505](../../src/distributed/process_group.cpp#L505)期间[发送指令并等待应答 process_group.cpp:513](../../src/distributed/process_group.cpp#L513) | 已确认[由通信线程独占连接](#worker-connection-ownership)，取消覆盖计算和通信等待的大锁，保留共享数据与进程生命周期的必要同步 |
-| 4. 请求收尾 | [生成完成后 tp_generate.cpp:178](../../tools/src/tp_generate.cpp#L178)再次[查询全组并检查请求 KV 是否清空 tp_generate.cpp:112](../../tools/src/tp_generate.cpp#L112) | 已确认[取消正常收尾的额外全组同步 KV 查询](#request-kv-cleanup)，保留逐卡异步归还确认和按需诊断 |
-| 5. 常驻会话 | C++ 协调进程[读取命令 tp_generate.cpp:459](../../tools/src/tp_generate.cpp#L459)后[同步执行生成 tp_generate.cpp:511](../../tools/src/tp_generate.cpp#L511)，返回后才读取下一条命令 | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，C++ 持续接收并交给调度器，响应按请求分别返回 |
+| 1. 请求准入 | 常驻生成复用协调器记录。借用已加载的组或 PD 操作后，[qwen3_generation.cpp:91](../../src/distributed/qwen3_generation.cpp#L91) 才核对是否存在其他活动请求 | 已确认[取消正常准入前的全组同步状态查询](#multi-request-admission)，允许多个请求在同一副本内运行 |
+| 2. Worker 应答 | 协调器向各卡[下发指令 process_group.cpp:553](../../src/distributed/process_group.cpp#L553)，多卡事务[按连接就绪情况接收 process_group.cpp:585](../../src/distributed/process_group.cpp#L585)，仍需整组完成才交付 | 已确认[允许跨 Worker 乱序接收](#worker-replies)，独立事件立即转交，依赖多卡的结果收齐所需应答后再汇总 |
+| 3. 进程组加锁 | Prefill、Decode 在[持有进程组锁 process_group.cpp:609](../../src/distributed/process_group.cpp#L609)期间[发送指令并等待应答 process_group.cpp:617](../../src/distributed/process_group.cpp#L617) | 已确认[由通信线程独占连接](#worker-connection-ownership)，取消覆盖计算和通信等待的大锁，保留共享数据与进程生命周期的必要同步 |
+| 4. 请求收尾 | [qwen3_generation.cpp:141](../../src/distributed/qwen3_generation.cpp#L141) 保存全组收尾回执，[tp_generate.cpp:186](../../tools/src/tp_generate.cpp#L186) 用同一份状态生成 KV 和 Graph 报告 | 已确认[取消正常收尾的额外全组同步 KV 查询](#request-kv-cleanup)，保留逐卡异步归还确认和按需诊断 |
+| 5. 常驻会话 | C++ 协调进程[读取命令 tp_generate.cpp:471](../../tools/src/tp_generate.cpp#L471)后[同步执行生成 tp_generate.cpp:533](../../tools/src/tp_generate.cpp#L533)，返回后才读取下一条命令 | 已确认[同一会话并发收发](#session-concurrency)。A 生成期间 Python 可提交 B，C++ 持续接收并交给调度器，响应按请求分别返回 |
 
 评审时按[最小必要同步原则](#minimal-sync)逐项说明等待对象、原因和解除条件，并核对[协调器与 Worker 的执行约定](#coordinator-execution-scope)和[请求收尾期间继续处理独立任务的约定](#nonblocking-cleanup)。
 
@@ -3126,7 +3126,7 @@ flowchart TD
 
 **由 GPU Worker 通信线程独占本副本的 Worker 控制连接，取消覆盖整个计算及通信等待过程的进程组互斥锁。** 这项约定适用于 C++ 协调进程与 GPU Worker 之间的通信。Python 服务连接和 Worker 之间的集合通信沿用原有分工。见[图 60](#fig-worker-connection-ownership)。
 
-当前进程组[分别保护启停和连接操作 process_group.cpp:300](../../src/distributed/process_group.cpp#L300)。计算指令[持锁等待应答 process_group.cpp:513](../../src/distributed/process_group.cpp#L513)时，监控线程也需要[取得同一把锁 process_group.cpp:842](../../src/distributed/process_group.cpp#L842)才能[发送心跳 process_group.cpp:860](../../src/distributed/process_group.cpp#L860)。迁移时按以下五条规则处理。
+当前进程组[分别保护启停和连接操作 process_group.cpp:397](../../src/distributed/process_group.cpp#L397)。计算指令[持锁等待应答 process_group.cpp:617](../../src/distributed/process_group.cpp#L617)时，监控线程也需要[取得同一把锁 process_group.cpp:946](../../src/distributed/process_group.cpp#L946)才能[发送心跳 process_group.cpp:964](../../src/distributed/process_group.cpp#L964)。迁移时按以下五条规则处理。
 
 1. **通信线程独占连接。** 协调进程中只有[线程 3](#coordinator-threads)可以读写本副本所有 Worker 的控制连接。见 [TP-04L3j](../../project/TODO.md#tp-04l3j)。
 2. **其他线程通过消息提交通信任务。** 调度与控制线程提交执行计划、查询或收尾任务，通过返回的事件取得结果，不直接读取 Worker 应答。
@@ -3160,7 +3160,7 @@ flowchart TD
 
 **WeaveInfer 进程后端取消正常请求结束后的额外全组同步 KV 查询。** 判断 A 能否结束时，只核对 A 在各参与卡上的资源归还情况和其余清理工作。B 可以继续持有自己的 KV，公共缓存也可以保留可复用的前缀。见[图 61](#fig-request-kv-cleanup)。
 
-当前普通 TP 生成路径先[下发结束指令 qwen3_generation.cpp:130](../../src/distributed/qwen3_generation.cpp#L130)并[校验应答中的请求状态 process_group.cpp:640](../../src/distributed/process_group.cpp#L640)。随后还有两次全组请求状态查询，一次用于[检查请求 KV 是否清空 tp_generate.cpp:178](../../tools/src/tp_generate.cpp#L178)，另一次由[生成 Graph 报告 tp_generate.cpp:179](../../tools/src/tp_generate.cpp#L179)时[读取 Worker 状态 tp_graph_report.h:57](../../tools/src/tp_graph_report.h#L57)触发。迁移时核对这两个入口，避免报告采集让正常收尾继续等待全组查询。见 [TP-04L3n](../../project/TODO.md#tp-04l3n)。
+当前普通 TP 通过 [process_generation.cpp:241](../../src/distributed/process_generation.cpp#L241) 提交一次收尾。进程组在 [process_group.cpp:669](../../src/distributed/process_group.cpp#L669) 接收并校验各卡状态，Qwen3 适配层保留这份回执。[tp_generate.cpp:186](../../tools/src/tp_generate.cpp#L186) 用它核对请求占用和生成 Graph 报告，正常生成结束后不再追加两次全组查询。启动诊断、外部 PD 操作、显式清理与卸载后仍按需查询。等待整组收尾应答期间，当前会话尚不能处理下一次生成。见 [TP-04L3n](../../project/TODO.md#tp-04l3n)。
 
 1. **按请求独立回收。** 各 Worker 确认相关设备访问结束后，归还 A 的独占资源使用权，解除 A 对[共享前缀](#prefix-cache-ownership)的引用。B 的引用和独占页保持有效。见 [TP-04L3o](../../project/TODO.md#tp-04l3o)。
 2. **逐卡异步确认。** 通信线程转交回收事件，生命周期管理模块按[请求 UUID、Worker 和资源代次](#release-idempotency)核对。只有 A 的所有参与卡均为 `UNALLOCATED` 或 `RELEASED` 且其余清理完成，A 才能[进入 `FINISHED`](#resource-finish-gate)。
@@ -3196,7 +3196,7 @@ flowchart TD
 
 **同一推理副本内，A 的生成过程不得阻塞 B 的提交、接收和调度。** B 通过入队检查后，即使本轮资源不足也能进入等待队列。何时加入计算批次由调度器决定。见[图 62](#fig-session-concurrency)。
 
-当前普通 TP 的 Python 服务可以[接收 B 入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)，但取出 A 的线程会[同步等待生成完成 qwen3_process_server.py:382](../../tools/weaveinfer/qwen3_process_server.py#L382)。同一 Python 会话从[生成前加锁 qwen3_process_session.py:300](../../tools/weaveinfer/qwen3_process_session.py#L300)到[生成后释放锁 qwen3_process_session.py:404](../../tools/weaveinfer/qwen3_process_session.py#L404)，期间[只接受当前命令的应答 qwen3_process_session.py:135](../../tools/weaveinfer/qwen3_process_session.py#L135)。C++ 端也要[写回 A 的最终结果 tp_generate.cpp:541](../../tools/src/tp_generate.cpp#L541)后才[读取下一条生成指令 tp_generate.cpp:459](../../tools/src/tp_generate.cpp#L459)。迁移时两端都要支持同一会话中有多个尚未结束的请求。
+当前普通 TP 的 Python 服务可以[接收 B 入队 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)，但取出 A 的线程会[同步等待生成完成 qwen3_process_server.py:382](../../tools/weaveinfer/qwen3_process_server.py#L382)。同一 Python 会话从[生成前加锁 qwen3_process_session.py:300](../../tools/weaveinfer/qwen3_process_session.py#L300)到[生成后释放锁 qwen3_process_session.py:404](../../tools/weaveinfer/qwen3_process_session.py#L404)，期间[只接受当前命令的应答 qwen3_process_session.py:135](../../tools/weaveinfer/qwen3_process_session.py#L135)。C++ 端也要[写回 A 的最终结果 tp_generate.cpp:567](../../tools/src/tp_generate.cpp#L567)后才[读取下一条生成指令 tp_generate.cpp:471](../../tools/src/tp_generate.cpp#L471)。迁移时两端都要支持同一会话中有多个尚未结束的请求。
 
 1. **保留常驻进程和模型权重。** 同一副本复用已启动的 C++ 协调进程、GPU Worker 和已加载权重。普通请求结束时只[回收该请求的资源](#request-kv-cleanup)。见 [TP-04L3q](../../project/TODO.md#tp-04l3q)。
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。
@@ -3345,7 +3345,7 @@ flowchart TD
 
 **请求信息按条目放入消息体。** 同一批次的各请求共用指令序号，各自的记录携带[内部请求 UUID](#request-id)，涉及生成时记录生成步，涉及资源时记录[资源代次](#resource-generation)。例如 A 解码一步、B 继续预填充时，两者的进度可以不同，见[图 64](#fig-ipc-header)。
 
-**协调器通过已校验的独立连接识别 Worker。** 沿用[启动时的身份校验 process_group.cpp:935](../../src/distributed/process_group.cpp#L935)，按当前会话中接收消息的连接确定来源 Rank，公共消息头不另设 Worker 编号。处理[乱序应答](#worker-replies)时仍须核对来源。
+**协调器通过已校验的独立连接识别 Worker。** 沿用[启动时的身份校验 process_group.cpp:1040](../../src/distributed/process_group.cpp#L1040)，按当前会话中接收消息的连接确定来源 Rank，公共消息头不另设 Worker 编号。处理[乱序应答](#worker-replies)时仍须核对来源。
 
 <a id="fig-ipc-header"></a>
 
@@ -3649,7 +3649,7 @@ flowchart TD
 4. **大规模数据优先传引用。** 可通过共享内存、数据引用或[位置映射](#fig-decode-mapping)访问已有数据时，避免逐轮重复序列化。例如，下一轮 Decode 可引用 GPU 已持有的采样结果。见 [TP-04Q15](../../project/TODO.md#tp-04q15)。
 5. **保留第一条链路改用二进制编码的能力。** 后续可根据性能测试评估是否替换 JSON，保持请求和结果的业务语义不变。
 
-现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:228](../../src/distributed/process_group.cpp#L228)消息。
+现有 Qwen3 进程后端的 Python 会话使用[长度前缀和 UTF-8 JSON 发送请求 qwen3_process_session.py:126](../../tools/weaveinfer/qwen3_process_session.py#L126)，并[读取 JSON 应答 qwen3_process_session.py:116](../../tools/weaveinfer/qwen3_process_session.py#L116)。[独立取消通道 qwen3_process_session.py:113](../../tools/weaveinfer/qwen3_process_session.py#L113)当前单独发送二进制编号，对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 已通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:245](../../src/distributed/process_group.cpp#L245)消息。
 
 <a id="fig-ipc-encoding"></a>
 
@@ -4049,7 +4049,7 @@ Worker 跟踪输入、分数及其所有消费者的最后一次访问。前向�
 
 普通 TP 需要统一下一步的输入 Token。通过一致性验证时，各卡可分别采样。无法保证一致时，由 Rank 0 采样并广播。两种方式都允许下一轮直接使用设备端的结果。
 
-现有[普通 TP 生成流程 qwen3_generation.cpp:114](../../src/distributed/qwen3_generation.cpp#L114)和 [MoE 生成流程 moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)已调用[同一采样函数 qwen3_generation.cpp:24](../../src/distributed/qwen3_generation.cpp#L24)。两条路径目前分别生成随机数。公共模块将按[请求级随机数规则](#tp-sampling)管理抽样状态。
+普通 TP 由[公共生成流程 process_generation.cpp:213](../../src/distributed/process_generation.cpp#L213)调用适配层绑定的主机采样函数，Qwen3 与 [MoE 生成流程 moe_generate.cpp:188](../../tools/src/moe_generate.cpp#L188)沿用 [qwen3_generation.cpp:22](../../src/distributed/qwen3_generation.cpp#L22) 的分数处理规则。两条路径分别维护随机流。Qwen3.5 稠密 TP1 直接使用 Worker 返回的设备贪心结果。后续按[请求级随机数规则](#tp-sampling)管理抽样状态。
 
 <a id="sampling-placement"></a>
 
@@ -4103,7 +4103,7 @@ flowchart TD
 
 #### 每轮回传给协调器的数据量示例
 
-Qwen3 普通 TP 兼容路径中，[Worker 将本卡分片编码为 FP32 分数 tp_worker.cpp:489](../../tools/src/tp_worker.cpp#L489)，[协调器汇总完整词表 process_group.cpp:621](../../src/distributed/process_group.cpp#L621)后在 CPU 上采样。默认 GPU 采样方案让分数留在设备端，普通生成只需向协调器报告选中的 Token 和必要的控制信息。
+Qwen3 普通 TP 兼容路径中，[Worker 将本卡分片编码为 FP32 分数 tp_worker.cpp:489](../../tools/src/tp_worker.cpp#L489)，[协调器汇总完整词表 process_group.cpp:627](../../src/distributed/process_group.cpp#L627)后在 CPU 上采样。默认 GPU 采样方案让分数留在设备端，普通生成只需向协调器报告选中的 Token 和必要的控制信息。
 
 假设词表有 150,000 项，每个请求本轮采样一次。下表只统计 Worker 到协调器的结果数据。CPU 路径按每个词表分数 4 字节计算，GPU 路径假设每个请求只回报一次 32 位 Token ID。采用十进制单位，1 KB 为 1,000 B，1 MB 为 1,000,000 B。
 
@@ -6197,7 +6197,7 @@ Python 服务只负责进程监督、路由和客户端响应，重建后的请�
 | 模型识别与嵌套文本配置 | [process_tp.py:187](../../tools/weaveinfer/process_tp.py#L187)、[qwen3_process_chat.py:44](../../tools/weaveinfer/qwen3_process_chat.py#L44)、[process_tp.py:246](../../tools/weaveinfer/process_tp.py#L246)、[qwen3_5.cpp:18543](../../src/models/qwen3_5.cpp#L18543) | 统一解析外层模型与内层文本配置，核对词表、EOS 和部分旋转位置编码。只改模型白名单会漏掉请求校验和本地权重规划 |
 | 权重与层布局 | [qwen3_shard_loader.cpp:230](../../src/distributed/qwen3_shard_loader.cpp#L230)、[qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)、[qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678) | 复用文件读取和校验，独立规划门控全注意力与线性注意力层。先核对合并投影顺序、归一化、卷积及递归权重的布局与精度 |
 | 显存预算 | [qwen3_device_weights.cpp:68](../../src/distributed/qwen3_device_weights.cpp#L68)、[qwen3_5.cpp:7118](../../src/models/qwen3_5.cpp#L7118) | 全注意力按实际层数、分片头数和页容量计算显存。线性层按请求槽位、卷积历史与递归矩阵计算，单列工作区和后续快照预算 |
-| 请求范围和结果大小 | [qwen3_generation.cpp:85](../../src/distributed/qwen3_generation.cpp#L85)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:523](../../src/distributed/process_group.cpp#L523) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
+| 请求范围和结果大小 | [qwen3_generation.cpp:87](../../src/distributed/qwen3_generation.cpp#L87)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:631](../../src/distributed/process_group.cpp#L631) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
 
 <a id="model-validation"></a>
 

@@ -174,16 +174,18 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             check_startup_attempts(report, chunked_prefill_size, max_batched_tokens)
 
 
-def validate_request(request, vocab):
+def validate_request(request, vocab, *, coordinator_length_check=False):
     """拒绝越界输入；不截断 Prompt，不改变 EOS 或采样参数。"""
     for name in ("max_new_tokens", "top_k", "seed"):
         value = request[name]
         if type(value) is not int or not 0 <= value <= 4294967295:
             raise ValueError(f"{name} must be uint32")
     ids = request["token_ids"]
-    if not 1 <= len(ids) <= MAX_PROMPT_TOKENS:
+    # 协商了容量回执的会话交给 C++ 依次检查最低驻留量和上下文，保留两种错误的区别。
+    if not ids or (not coordinator_length_check and len(ids) > MAX_PROMPT_TOKENS):
         raise ValueError(f"Prompt contains {len(ids)} tokens including chat template; supported range is 1..{MAX_PROMPT_TOKENS}")
-    if request["max_new_tokens"] < 1 or len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS:
+    if request["max_new_tokens"] < 1 or (not coordinator_length_check and
+                                         len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS):
         raise ValueError("max_new_tokens must be positive and prompt + max_new_tokens - 1 <= 2048")
     for token in ids + request["eos_token_ids"]:
         if type(token) is not int or not 0 <= token < vocab:
@@ -195,7 +197,7 @@ def validate_request(request, vocab):
 
 def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_new_tokens=32,
                     temperature=0.0, top_k=0, top_p=1.0, seed=0, eos_ids=None, ignore_eos=False,
-                    messages=None):
+                    messages=None, coordinator_length_check=False):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
@@ -233,7 +235,7 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                 raise ValueError("model has no EOS ID; specify --eos-token-id or --ignore-eos")
     request = dict(token_ids=list(ids), max_new_tokens=max_new_tokens, temperature=temperature,
         top_k=top_k, top_p=top_p, seed=seed, eos_token_ids=list(dict.fromkeys(eos)))
-    validate_request(request, config["vocab_size"])
+    validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
     return request
 
 

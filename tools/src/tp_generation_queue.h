@@ -115,11 +115,21 @@ class WaitingSubmissions {
     std::map<uint32_t, Json> envelopes; ///< 从成功入队到取消或取出，按连接序号查找原始消息。
 
     /** 本请求从未提交给 Worker，无需查询或回收正在执行的其他请求。 */
-    void Reject(const Json &message, const std::string &reason, bool cancelled) {
-        socket.Write(Json::object{{"event", "result"}, {"id", message["id"]}, {"uuid", message["uuid"]},
+    void Reject(const Json &message, const std::string &reason, bool cancelled,
+                const KVCapacityExceeded *exceeded = nullptr) {
+        Json::object result{{"event", "result"}, {"id", message["id"]}, {"uuid", message["uuid"]},
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
-            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache()}, {"error", reason}});
+            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache()}, {"error", reason}};
+        if (exceeded) {
+            // 仅在需求严格超限时构造，页数乘积小于实际输入长度，JSON 整数可精确表示。
+            result["kv_rejection"] = Json::object{
+                {"input_tokens", static_cast<long long>(exceeded->inputTokens)},
+                {"required_pages", static_cast<long long>(exceeded->requiredPages)},
+                {"max_available_pages", static_cast<long long>(exceeded->limit.pages)},
+                {"max_supported_input_tokens", static_cast<long long>(exceeded->limit.pages * exceeded->limit.pageTokens)}};
+        }
+        socket.Write(std::move(result));
     }
 
     /** 运行中的取消保留给本请求的取消探针，迟到或重复事件不再次交付。 */
@@ -144,6 +154,9 @@ public:
             TraceTop5(request);
             ParseGeneration(request, prompt, options);
             executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options));
+        } catch (const KVCapacityExceeded &error) {
+            Reject(message, error.what(), false, &error);
+            return;
         } catch (const std::invalid_argument &error) {
             Reject(message, error.what(), false);
             return;

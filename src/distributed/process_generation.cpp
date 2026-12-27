@@ -89,6 +89,8 @@ RequestId RequestUuid(const std::string &input) {
 GenerationBackend SingleWorker(ProcessGroup &group) {
     GenerationBackend backend;
     backend.ranks = 1;
+    // 当前单卡公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
+    backend.residentPageTokens = 128;
     backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
         return group.ExecuteModel(cmd);
     };
@@ -130,6 +132,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
+    if (backend.residentPageTokens && confirmed.kvPages)
+        limit = {confirmed.kvPages, backend.residentPageTokens};
 }
 
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
@@ -275,17 +279,29 @@ void ProcessGeneration::Unload() {
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
+    limit = {};
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
                                             const std::string &uuid) const {
     if (!loaded) throw std::logic_error("no loaded model");
     if (uncertain) throw std::logic_error("unconfirmed worker transaction");
+    RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
+    if (limit.pages) {
+        const auto required = limit.Required(prompt.size());
+        if (required > limit.pages) {
+            request.Finish(FinishReason::ERROR);
+            if (request.Status() != RequestLifecycle::State::Finished)
+                throw std::logic_error("rejected request owns resources");
+            throw KVCapacityExceeded(static_cast<uint32_t>(prompt.size()), required, limit);
+        }
+    }
+
+    // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
     if (backend.fusedPrefill && prompt.size() > chunkSize)
         throw std::invalid_argument("fused Prefill requires the full prompt");
 
-    RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
     request.Enqueue();
     return request;
 }

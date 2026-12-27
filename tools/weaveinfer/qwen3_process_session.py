@@ -45,6 +45,26 @@ class GenerationCleanupError(RuntimeError):
         super().__init__(f"session failed: {report['error']} (request cleanup failed)")
 
 
+def _check_kv_rejection(result, request, capacity):
+    """/** 核对协调器的容量拒绝证据，禁止把缺页等待、一般参数错误或协议损坏当作永久超限。 */"""
+    exceeded = result.get("error") == "kv_cache_capacity_exceeded"
+    if not exceeded and "kv_rejection" not in result:
+        return
+    evidence = result.get("kv_rejection")
+    if (not exceeded or not capacity or not isinstance(evidence, dict) or result.get("admitted") is not False
+            or result.get("cancelled") is not False or result.get("steps") != [] or result.get("status") != "FAIL"
+            or result.get("reusable") is not True or "request_cleanup" in result):
+        raise RuntimeError("invalid KV rejection result")
+    tokens = len(request["token_ids"])
+    size = capacity["page_tokens"]
+    maximum = capacity["max_available_pages"]
+    expected = dict(input_tokens=tokens, required_pages=(tokens + size - 1) // size,
+                    max_available_pages=maximum, max_supported_input_tokens=maximum * size)
+    if (evidence != expected or any(type(value) is not int for value in evidence.values())
+            or evidence["required_pages"] <= maximum):
+        raise RuntimeError("inconsistent KV rejection evidence")
+
+
 def _check_cleanup(result, expected_uuid):
     """/**
      * 仅解析协调器单独上报的归还故障。故障和格式异常均由会话异常路径隔离。
@@ -347,6 +367,13 @@ class Qwen3ProcessSession:
                     self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
+                if "kv_capacity" in self.ready:
+                    capacity = self.ready["kv_capacity"]
+                    if (self.backend != QWEN35_BACKEND or not isinstance(capacity, dict)
+                            or type(capacity.get("max_available_pages")) is not int
+                            or not 16 <= capacity["max_available_pages"] <= (2**31 - 1) // 128
+                            or type(capacity.get("page_tokens")) is not int or capacity["page_tokens"] != 128):
+                        raise RuntimeError("invalid TP1 KV capacity")
                 workers = self.ready.get("workers", [])
                 if self.backend == QWEN35_BACKEND:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
@@ -498,6 +525,7 @@ class Qwen3ProcessSession:
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
                         result.get("workers") != self._workers):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
+                _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
                 if result.get("reusable") is not True:

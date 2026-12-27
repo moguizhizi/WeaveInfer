@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 
+from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
 from .qwen3_process_session import BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected, Qwen3ProcessSession
 
@@ -32,6 +33,14 @@ class HTTPError(ValueError):
 
 
 def error_body(message):
+    if isinstance(message, GenerationRejected) and "kv_rejection" in message.report:
+        # 会话已将拒绝证据与请求、加载回执逐项核对。这里只适配 HTTP 格式。
+        evidence = message.report["kv_rejection"]
+        maximum = evidence["max_supported_input_tokens"]
+        hint = f"输入长度超过当前推理副本的 KV Cache 容量上限，请将输入缩短至 {maximum} 个 Token 以内。"
+        if maximum > MAX_CONTEXT_TOKENS:
+            hint += f"当前入口的上下文另限 {MAX_CONTEXT_TOKENS} 个 Token，请同时为生成留出空间。"
+        return dict(error=dict(code="kv_cache_capacity_exceeded", retryable=False, message=hint, **evidence))
     return dict(error=dict(message=str(message), type="request_error"))
 
 
@@ -332,7 +341,8 @@ class ChatService:
         with self._tokenizer_lock:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
-                top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0))
+                top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
+                coordinator_length_check=self._direct and "kv_capacity" in self.session.ready)
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
                             job.cancel_reason if job.cancel.is_set() else "request deadline exceeded")

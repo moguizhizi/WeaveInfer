@@ -57,6 +57,32 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
  */
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
 
+/**
+ * 完整历史常驻的页池上限。协调器只在加载确认后保存，不随分配、归还和临时预留改变。
+ * 同一组页池规格一致且均已确认时，保存各池共同可用的上限，不汇总不同层的页数。
+ */
+struct ResidentKVLimit {
+    uint64_t pages{};      ///< 单个必需页池扣除固定保留后的页数，零表示未确认。
+    uint32_t pageTokens{}; ///< 每页可容纳的 Token 数，零表示当前路径不按完整历史检查。
+
+    /** 计算完整输入最低驻留页数，避免向上取整时加法溢出。 */
+    uint64_t Required(uint64_t tokens) const {
+        if (!pageTokens) throw std::logic_error("missing KV page size");
+        return tokens / pageTokens + (tokens % pageTokens != 0);
+    }
+};
+
+/** 入队前已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
+struct KVCapacityExceeded final : std::invalid_argument {
+    const uint32_t inputTokens;  ///< 套用模板后的实际输入长度，不含最大生成量。
+    const uint64_t requiredPages; ///< 完成整个输入所需的最低同时驻留页数，含共享前缀。
+    const ResidentKVLimit limit; ///< 与需求对应的同一页池上限快照。
+
+    KVCapacityExceeded(uint32_t tokens, uint64_t required, ResidentKVLimit pool)
+        : std::invalid_argument("kv_cache_capacity_exceeded"), inputTokens(tokens), requiredPages(required),
+          limit(pool) {}
+};
+
 /** 取消探针命中时终止后续计算，由调用者区分普通取消与故障。 */
 class GenerationCancelled : public std::runtime_error {
 public:
@@ -83,6 +109,7 @@ struct GenerationBackend {
     std::function<void(const std::vector<uint32_t> &, const GenerationOptions &, uint32_t)> validate;
     /** 可选的主机采样函数，接收完整 FP32 词表和本步均匀随机数。空时沿用 Worker 采样 ID。 */
     std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
+    uint32_t residentPageTokens{}; ///< 已知完整历史常驻协议的页长，单位 Token。旧协议无上报时为零。
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -140,6 +167,8 @@ public:
                                   const std::function<void(uint32_t, const std::vector<float>&)> &observer,
                                   const std::function<bool()> &cancelled, int cancelFd,
                                   const std::function<void()> &collect);
+    /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
+    ResidentKVLimit ResidentLimit() const { return limit; }
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -163,6 +192,7 @@ private:
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
+    ResidentKVLimit limit;         ///< 仅加载成功后建立，卸载成功后失效。计算回执不覆盖。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。

@@ -300,6 +300,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     if (legacy) ready["graph"] = GraphState(legacy->States());
     ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
     ready["token_events"] = true;
+    if (const auto limit = executor.ResidentLimit(); limit.pages) {
+        ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
+                                             {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+    }
     if (legacy) {
         ready["load_stats"] = 1;
         ready["pd_storage_protocol"] = 1;

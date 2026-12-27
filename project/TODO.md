@@ -606,6 +606,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O3d](#tp-04o3d) | 单行 EOS、同伴及设备槽的证据判定 | Python 合成记录 | 30/30 通过 | 验收成功 | 仅验证回执、进度、掩码、预算、槽位及校准记录的检查逻辑 |
 | [TP-04O3e](#tp-04o3e) | 首步 EOS 专项与定长生成比对兼容性 | Python 比对回归 | 18/18 通过 | 验收成功 | 检查首步停止专项和原定长比对的证据要求与三级接受规则 |
 | [TP-04O3f](#tp-04o3f) | [连续批处理取消应答](../docs/tp/IMPLEMENTATION_PLAN.md#cancel-receipt-tp1) | Python 客户端与模拟进程 | 28/28 通过 | 验收成功 | 仅验收取消归属、有效前缀、旧应答兼容与连接隔离 |
+| [TP-04O3g](#tp-04o3g) | [续算迟到证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-late) | Python 合成记录 | 35/35 通过 | 验收成功 | 仅验收计算与撤销次序、行号、进度、设备槽和归还记录的判定 |
+| [TP-04O3h](#tp-04o3h) | 续算迟到时限与坏回执隔离 | 已接 3 项 C++ 主机检查 | 待编译及验证 | 未验收 | 在首帧与末帧之间到期，取消后仍识别位置错误和 KV 页数错误 |
+| [TP-04O3i](#tp-04o3i) | 稠密单卡续算完成后取消 | 已接常驻会话对照 | 待编译及 GPU 验证 | 未验收 | 首步已交付，第二步已计算，在收到第二步回执前取消，核对同批有效输出和资源归还 |
+| [TP-04O3j](#tp-04o3j) | 稠密单卡续算完成后到期 | 已接常驻会话对照 | 待编译及 GPU 验证 | 未验收 | 第二步已计算，在收到回执前到期，校验原时限、结束原因和同批有效结果 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已确认[全项目共用进程通信协议](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-protocol)，已接单卡执行指令，存量链路待迁移 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -2969,6 +2973,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o3f"></a>
 
 **TP-04O3f｜连续批处理取消应答**　2026-12-27 [协议检查](../test/distributed/run_generation_cancel.py)后台 `20261227T171213Z_generation_cancel_c4937c1d` 退出码 0。首次检查发现成功与取消同时置位时先读取了缺失的 Token 列表，已修复并新增缺失成功输出的独立用例。6 项正常或兼容时序与 22 项异常均按预期处理。排队和在途的 C++ 回执、真实设备结果另验。
+
+<a id="tp-04o3g"></a>
+
+**TP-04O3g｜续算迟到证据判定**　2026-12-27 [合成检查](../test/distributed/run_generation_late.py)后台 `20261227T171846Z_generation_late_90615957` 退出码 0。三组有效记录及 32 组缺失、错配或相互矛盾的记录均得到预期判定。仅验证 Python 证据检查。
+
+<a id="tp-04o3h"></a>
+
+**TP-04O3h｜续算迟到时限与坏回执隔离**　[主机检查器](../tools/src/tp_ahead_check.h)通过公共调度与生命周期入口核对到期唤醒、原原因归还、同批有效输出。故障用例只破坏已取消行的返回位置或页数，须拒绝整批续算，保留此前已确认输出。
+
+<a id="tp-04o3i"></a>
+
+**TP-04O3i｜稠密单卡续算完成后取消**　按[第 6.18 节](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-late)运行 `late_cancel_gpu`。必须先有第二步已完成的证据，再发出第一步之后的取消。原批次完整返回，目标行未再次交付且归还时另外两行仍有独立占用。
+
+<a id="tp-04o3j"></a>
+
+**TP-04O3j｜稠密单卡续算完成后到期**　同一[设备入口](../test/distributed/run_generation_late.py)的 `late_timeout_gpu` 只发送绝对时限，不发客户端取消。设备计算必须先于该时限结束，服务收到到期应答。本代归还与同批两个有效请求的完整输出均独立核实。
 
 <a id="tp-04p"></a>
 

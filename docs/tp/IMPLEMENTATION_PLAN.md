@@ -1167,3 +1167,19 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | [Python 协议检查](../../test/distributed/run_generation_cancel.py)与[模拟端](../../test/distributed/qwen35_entry_fixture.py) | [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--cancel-receipt-only --fixtures-only`。以真实取消帧安排回包，检查结果先确定、回调异常、旧版应答、错误隔离和后续请求复用 |
 
 [TP-04O3f](../../project/TODO.md#tp-04o3f)只覆盖 Python 协议。原生执行和多卡回收仍分别按 [TP-04O3a](../../project/TODO.md#tp-04o3a) 和 [TP-04O3b](../../project/TODO.md#tp-04o3b) 验收。
+
+<a id="ahead-late"></a>
+
+### 6.18 续算已完成，回执到达前取消或超时
+
+A、B、C 在同一稠密单卡批次执行。A 的第一步可以交付。第二步已在设备上执行，协调器在收到第二步回执前裁决 A 取消或到期。Worker 照常回传原批次，协调器先校验全部行，再丢弃 A 的第二步。此时 A 的设备已计算输入数比协调器接受的输入数多一，生成数仍为一。归还按实际设备占用核对，同伴继续生成。
+
+| 模块与技术 | 检查边界 |
+| --- | --- |
+| [C++ 公共请求标识](../../include/distributed/model_executor.h)、[协调器](../../src/distributed/process_generation.cpp)与[稠密执行器](../../src/distributed/qwen35_executor.cpp) | 使用相同的 UUID 文本格式关联提交、丢弃和本代实际归还记录。保留设备真实进度和协调器已接受进度 |
+| [C++ Worker](../../tools/src/tp_worker.cpp) | 仅进度跟踪开启且指定测试目标 UUID 时，在前一帧写完和本批真实计算完成后，暂缓发送包含该请求第二步的多请求续算应答。按原时限接收并校验本批撤销消息，随后发送原始结果。无目标时不增加等待 |
+| [C++ 主机检查](../../tools/src/tp_ahead_check.h) | 用受控回执验证两个结果之间到期的请求不能再交付，及取消后进度或资源证据损坏仍须中止本批。独立于设备验收 |
+| [Python 常驻会话检查](../../test/distributed/run_generation_late.py) | 用单独的子进程环境设置 `WEAVEINFER_TEST_LATE_REPLY_UUID`。取消时收到 Worker 已算完的标记后才发出通知。到期时要求 Worker 已算完的时间早于原始截止时间。未复现规定顺序则失败 |
+| [Python 设备槽检查](../../test/distributed/run_generation_stops.py)和[采样检查](../../test/distributed/run_generation_rounds.py) | A 的两次真实采样都须有完整词表和设备映射。只允许第一步进入输出。B、C 各自与同输入的独立生成按三级规则比对。核对 A 释放时同伴仍持有各自的页和槽位 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--ahead-late-only`。按[记录判定](../../project/TODO.md#tp-04o3g)、[主机控制流](../../project/TODO.md#tp-04o3h)、[设备取消](../../project/TODO.md#tp-04o3i)和[设备超时](../../project/TODO.md#tp-04o3j)分别验收。设备实际前向与采样沿用原 CUDA C++ 路径。该场景只延迟结果交付，不证明取消时 GPU 仍处于计算中，也不覆盖多卡集合通信。

@@ -107,7 +107,10 @@ void PlanSources(const ParallelConfig &p, DenseLayout &layout) {
     Require(p.world && p.rank < p.world, "invalid Qwen3.5 rank/world");
     Require(p.world <= c.keyHeads, "TP=" + std::to_string(p.world) + " exceeds linear K heads=" +
             std::to_string(c.keyHeads) + " (replication unsupported)");
-    const auto vocab = Split(c.vocab, p.rank, p.world);
+    layout.rank = p.rank;
+    layout.world = p.world;
+    layout.vocabulary = VocabularyShard::Plan(c.vocab, p.rank, p.world);
+    const Slice vocab{layout.vocabulary.begin, layout.vocabulary.count};
     Add(layout, layout.prefix + "embed_tokens.weight", {c.vocab, c.hidden}, {vocab});
     Add(layout, layout.prefix + "norm.weight", {c.hidden});
     if (layout.output == "lm_head.weight") Add(layout, layout.output, {c.vocab, c.hidden}, {vocab});
@@ -252,6 +255,10 @@ void PlanTargets(DenseLayout &layout) {
 
 /** 在并发读取前核对目标与各源的绑定，阻止形状相同的 Gate、Up 或 Q、K 被互换。 */
 void CheckBindings(const DenseLayout &layout) {
+    const auto expected = VocabularyShard::Plan(layout.config.vocab, layout.rank, layout.world);
+    const auto &v = layout.vocabulary;
+    Require(v.total == expected.total && v.begin == expected.begin && v.count == expected.count &&
+            v.rows == expected.rows, "invalid Qwen3.5 vocabulary layout");
     size_t index = 0;
     VisitTargets(layout, [&](const std::string &name, const std::vector<std::string> &parts,
                              bool fp32, bool hostNorm) {
@@ -265,6 +272,13 @@ void CheckBindings(const DenseLayout &layout) {
             const auto &part = target.parts[i];
             Require(part.name == parts[i], "weight binding mismatch: " + name + " expected=" +
                     parts[i] + " actual=" + part.name);
+            if (part.name == layout.prefix + "embed_tokens.weight" || part.name == "lm_head.weight") {
+                Require(part.slices.size() == 1 && target.shape == std::vector<uint64_t>{v.rows, layout.config.hidden},
+                        "invalid vocabulary target: " + name);
+                const auto &s = part.slices.front();
+                Require(s.rowBegin == v.begin && s.rowEnd == v.begin + v.count &&
+                        !s.columnBegin && s.columnEnd == layout.config.hidden, "invalid slice for vocabulary: " + name);
+            }
             for (const auto &slice : part.slices)
                 Require(slice.source == part.name, "weight source mismatch: expected=" + part.name +
                         " actual=" + slice.source);
@@ -339,10 +353,9 @@ ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
             name == next.prefix + "norm.bias")
             Require(next.tensors.count(name), "unsupported Qwen3.5 text tensor: " + name);
     }
-    next.rank = tp.rank;
     PlanTargets(next);
 
-    const auto vocab = Split(c.vocab, tp.rank, tp.world);
+    const auto &vocab = next.vocabulary;
     ModelInfo result{p.modelType, c.layers, c.vocab, vocab.begin, vocab.count, p.limits,
                      {"text", "greedy", "chunked_prefill"}};
     layout = std::move(next);

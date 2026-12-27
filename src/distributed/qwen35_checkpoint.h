@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/executor_command.h"
+#include "distributed/vocabulary.h"
 #include "distributed/weight_loading.h"
 
 namespace weaveinfer::distributed::qwen35 {
@@ -54,6 +55,8 @@ struct DenseTarget {
 /** 稠密执行器每次成功加载独占的本卡计划，公共协调器只接收 ModelInfo。 */
 struct DenseLayout {
     uint32_t rank{};                          ///< 创建计划的组内编号，供本卡加载诊断使用。
+    uint32_t world{};                         ///< 本副本的 TP 规模，供加载前复核分片归属。
+    VocabularyShard vocabulary;               ///< 输入和输出共用的本地行映射，随权重计划一起发布。
     checkpoint::Sources sources;              ///< 只保留参与文本前向的文件索引，供各读取线程共享。
     std::vector<DenseTarget> targets;         ///< 预先确定的目标布局，所有读取任务结束前不可变更。
     DenseConfig config;                       ///< 与权重索引核对过的文本结构与层序。

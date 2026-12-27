@@ -119,8 +119,10 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
         model.num_attention_heads != int(c.qHeads) || model.head_dim != int(c.headDim) ||
         model.max_positions != int(c.maxPositions) || model.rotary_dim != int(c.rotaryDim))
         throw std::invalid_argument("loaded Qwen3.5 model differs from text configuration");
-    if (embedding.size() != 2 || embedding[0] != int(plan.vocabSize) || embedding[1] != int(c.hidden) ||
-        weights.at("lm_head.weight").dims != embedding)
+    const auto &v = layout.vocabulary;
+    if (!v.Valid() || v.total != plan.vocabSize || v.begin != plan.vocabBegin || v.count != plan.vocabCount ||
+        embedding.size() != 2 || embedding[0] != int(v.rows) || embedding[1] != int(c.hidden) ||
+        head.dims != embedding || input.dataDeviceIds != head.dataDeviceIds || head.dataDevice != DataDevice::CUDA)
         throw std::invalid_argument("invalid Qwen3.5 embedding or LM head");
     for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
         const auto prefix = root + "layers." + std::to_string(i) + ".";

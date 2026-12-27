@@ -140,6 +140,7 @@ struct BeginParams {
     uint32_t positionBegin{};          ///< 绝对位置起点。
     uint32_t capacityTokens{};         ///< 请求逻辑位置上限。
     std::optional<RestorePlan> restore; ///< 未指定时从头计算。
+    std::function<bool()> cancelled{}; ///< 仅在本次同步回载中检查取消，不得保存或跨进程传递。
 };
 /** 仅报告已经确认的本卡恢复进度。 */
 struct BeginInfo {
@@ -147,6 +148,7 @@ struct BeginInfo {
     ContextRef context{};       ///< 执行器内的非零上下文编号。
     uint32_t restoredTokens{};  ///< 真实恢复位置，未命中为零。
     ResourceUsage usage;        ///< 初始占用。
+    bool cancelled{};           ///< 回载已一致取消，仍须按该键收尾，禁止继续前向。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {
@@ -171,6 +173,7 @@ struct BatchInput {
     TokenBufferRef localTokens{}; ///< 本卡已采样的输入 ID，单卡同步路径使用。
     DeviceBuffer tokens{};        ///< 可选 uint32[T]。
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
+    std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -184,6 +187,7 @@ struct LogitsView {
     uint32_t vocabBegin{};       ///< 全局起始 ID。
     uint32_t vocabCount{};       ///< 本地有效列数。
     std::vector<SampleRow> rows; ///< 逐行身份与生成步。
+    std::vector<float> hostCopy{}; ///< 旧协议需要回传分数时保留已校验的同布局副本，设备采样路径留空。
 };
 /** 仅在前向结束时报告的计算进度，采样进度另计。 */
 struct ItemProgress {
@@ -234,6 +238,10 @@ struct StateSnapshot {
 };
 /** 明确选择整库。 */
 struct AllPrefixes {};
+/** 仅清除本卡指定层的前缀索引，不能扩大为整库清理。 */
+struct LayerPrefixes {
+    uint32_t layer; ///< 从零开始的模型层号，超出实际层数必须报错。
+};
 /** 只对指定命名空间和前缀清理。 */
 struct PrefixRange {
     std::string name;     ///< 前缀命名空间。
@@ -244,7 +252,7 @@ enum class CacheKind { Prefix };
 /** 显式清理范围，缺少选择时不允许扩大为全部。 */
 struct ClearParams {
     CacheKind kind;                               ///< 要清理的缓存类型。
-    std::variant<PrefixRange, AllPrefixes> scope;  ///< 默认空范围无效。
+    std::variant<PrefixRange, AllPrefixes, LayerPrefixes> scope; ///< 默认空范围无效。
 };
 /** 本卡清理的实际结果。 */
 struct ClearInfo {

@@ -78,7 +78,9 @@ def main():
         parser.error("需要全新的结果目录")
     contracts = ("decode_roundtrip", "truncated_frame", "unexpected_tail", "stale_generation",
                  "stale_step", "bad_progress", "stale_cleanup", "single_consumer", "unregistered_model",
-                 "duplicate_registration", "cancel_before_admit", "worker_isolation")
+                 "duplicate_registration", "cancel_before_admit", "worker_isolation",
+                 "qwen3_lifecycle", "qwen3_stateless", "qwen3_cancel_reuse", "qwen3_failed_batch", "qwen3_stale_batch",
+                 "qwen3_wrong_shard", "qwen3_stale_sample", "qwen3_stale_release")
     weights = ("weights_single", "weights_sharded", "weights_truncated", "weights_index", "weights_dtype",
                "weights_conv", "weights_missing", "weights_duplicate")
     controls = ("out_of_order_error", "wait_peer_exit", "partial_header_peer_exit", "partial_payload_peer_exit",

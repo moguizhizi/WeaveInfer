@@ -28,6 +28,8 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "distributed/qwen3_compat.h"
+#include "distributed/qwen3_executor.h"
 #endif
 
 using namespace weaveinfer::distributed::protocol;
@@ -54,18 +56,20 @@ void CheckNccl(ncclResult_t result) {
  * 不在异常析构路径进入可能阻塞的 NCCL 清理，由父进程负责超时终止。
  */
 struct DeviceRuntime {
-    bool controlOnly;
-    bool cudaGraph;
-    bool customAllReduce;
-    bool prefixCache;
-    bool batchInvariant = false;
+    bool controlOnly;       ///< 纯控制进程不绑定设备，不能加载权重。
+    bool cudaGraph;         ///< 是否为本卡解码启用图回放。
+    bool customAllReduce;   ///< 进程组初始化时选择归约后端。
+    bool prefixCache;       ///< 允许跨请求复用完整前缀页。
+    bool batchInvariant = false; ///< 仅用于现有 MoE 专用模式。
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-    cudaStream_t stream = nullptr;
-    ncclComm_t comm = nullptr;
-    std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce;
+    cudaStream_t stream = nullptr; ///< 本线程默认流，模型卸载后仍可复用。
+    ncclComm_t comm = nullptr;     ///< 进程组通信句柄，最后一个模型卸载后才可销毁。
+    std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce; ///< 本组归约服务。
     std::unique_ptr<weaveinfer::hicache::Runtime> hierarchicalCache; // 本 Rank 预算，生命周期覆盖执行器与权重。
-    std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights;
-    std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor;
+    std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights; ///< 本卡权重，后于层实例释放。
+    std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor; ///< 诊断及 PD 共用本卡唯一层实例。
+    std::unique_ptr<weaveinfer::distributed::Qwen3Compat> dense; ///< 仅普通稠密 Qwen3 加载后持有。
+    bool pdRequest = false; ///< PD 接收端已成功准备独立上下文，直到收尾或卸载。
 #endif
 
     void Bind(int device) {
@@ -182,10 +186,24 @@ struct DeviceRuntime {
         }
         if (batchInvariant && !moe)
             throw std::runtime_error("batch-invariant currently supports Qwen2 MoE only");
-        weaveinfer::distributed::Qwen3ShardLoader loader(directory, rank, world,
-            moe ? weaveinfer::distributed::ShardModel::Qwen2Moe : weaveinfer::distributed::ShardModel::DenseQwen3);
-        weights = std::make_unique<weaveinfer::distributed::Qwen3DeviceWeights>(
-            loader, stream, Get64(payload, 0), Get64(payload, 8), weaveinfer::GetPageLen(), weaveinfer::GetMaxTokens());
+        // 同一个旧加载指令也能解析出 Qwen2 MoE TP，必须根据已校验的分片计划分流。
+        using namespace weaveinfer::distributed;
+        auto loader = std::make_shared<Qwen3ShardLoader>(directory, rank, world,
+            moe ? ShardModel::Qwen2Moe : ShardModel::DenseQwen3);
+        if (loader->Plan().model == ShardModel::DenseQwen3) {
+            int device = -1;
+            CheckCuda(cudaGetDevice(&device));
+            ExecutorRegistry registry;
+            RegisterQwen3Dense(registry, {weights, layerExecutor, stream, comm, *allReduce, hierarchicalCache.get(),
+                                           Get64(payload, 0), Get64(payload, 8)}, directory, std::move(loader));
+            LoadParams params{directory, "qwen3", {device, uint32_t(rank), uint32_t(world)}, {},
+                              {"float16", uint32_t(weaveinfer::GetPageLen()), cudaGraph, prefixCache}, {"text"}};
+            dense = std::make_unique<Qwen3Compat>(registry, params);
+        } else {
+            weights = std::make_unique<Qwen3DeviceWeights>(*loader, stream, Get64(payload, 0), Get64(payload, 8),
+                                                            weaveinfer::GetPageLen(), weaveinfer::GetMaxTokens());
+        }
+
         std::vector<uint8_t> result;
         Put32(result, weights->TensorCount());
         Put64(result, weights->DeviceBytes());
@@ -234,6 +252,12 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if (dense) {
+            dense->Unload();
+            dense.reset();
+            pdRequest = false;
+            return;
+        }
         if (layerExecutor) {
             layerExecutor->Clear();
             layerExecutor.reset();
@@ -414,10 +438,12 @@ struct DeviceRuntime {
      * 解码无状态 Prefill、请求初始化或单 token Decode，统一打包词表分片。
      * @param payload 前两项为 position/token、timeout；Begin 另有 capacity，之后为 Prompt ID。
      * @param kind PrefillQwen3、BeginQwen3Request 或 DecodeQwen3。
+     * @param session 当前进程组会话，用于建立兼容请求键。
+     * @param sequence 已验证的当前指令序号，仅 Begin 和无状态诊断用于建立请求键。
      * @param cancelled 仅可取消的 Begin 提供，借用本次控制事务的收帧回调。
      * @return 三个 uint64（词表起点、长度、总长）及 FP32 logits；失败由 worker 终止整组。
      */
-    std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind,
+    std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind, uint64_t session, uint64_t sequence,
                                  const std::function<bool()> &cancelled = {}) {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
@@ -434,20 +460,31 @@ struct DeviceRuntime {
         for (size_t offset = header; offset < payload.size(); offset += 4) {
             ids.push_back(Get32(payload, offset));
         }
-        if (!layerExecutor) {
-            layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(*weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
-        }
         std::vector<float> logits;
-        if (decode) {
-            logits = layerExecutor->Decode(Get32(payload, 0));
-        } else if (begin) {
-            // 旧协议只发送一次指令，Worker 内部分开准备请求和执行首个前向。
-            layerExecutor->PrepareRequest(std::move(ids), Get32(payload, 8), Get32(payload, 0), cancelled);
-            logits = layerExecutor->ExecutePrefill();
+        if (dense && begin) {
+            logits = dense->Begin(dense->Key(session, sequence), std::move(ids), Get32(payload, 8),
+                                  Get32(payload, 0), cancelled);
+        } else if (dense && kind == Kind::PrefillQwen3) {
+            logits = dense->Prefill(dense->Key(session, sequence), std::move(ids), Get32(payload, 0));
+        } else if (dense && decode && !pdRequest) {
+            logits = dense->Decode(Get32(payload, 0));
         } else {
-            logits = layerExecutor->Prefill(ids, Get32(payload, 0));
+            // PD 接收端用交接键建上下文，MoE 保持原专用路径。
+            if (!layerExecutor) {
+                layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
+                    *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
+            }
+            if (decode) {
+                logits = layerExecutor->Decode(Get32(payload, 0));
+            } else if (begin) {
+                layerExecutor->PrepareRequest(std::move(ids), Get32(payload, 8), Get32(payload, 0), cancelled);
+                logits = layerExecutor->ExecutePrefill();
+            } else {
+                logits = layerExecutor->Prefill(ids, Get32(payload, 0));
+            }
         }
 
+        if (dense) layerExecutor->CheckScoreRelease();
         std::vector<uint8_t> result;
         Put64(result, weights->Plan().vocabBegin);
         Put64(result, logits.size());
@@ -473,7 +510,10 @@ struct DeviceRuntime {
         if (command.targetRank >= 0 && command.targetRank != weights->Plan().rank) return EncodePDRegions({});
         if (!layerExecutor) layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
             *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
-        return EncodePDRegions(layerExecutor->PDStorage(command));
+        auto regions = layerExecutor->PDStorage(command);
+        if (dense && command.action == weaveinfer::distributed::PDAction::Prepare && !regions.empty())
+            pdRequest = true;
+        return EncodePDRegions(regions);
 #else
         throw std::runtime_error("PD storage requires CUDA");
 #endif
@@ -503,7 +543,8 @@ struct DeviceRuntime {
     std::vector<uint8_t> KVUsage() {
         if (controlOnly) throw std::runtime_error("KV pressure requires CUDA");
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        auto info = layerExecutor ? layerExecutor->KVUsage() : weaveinfer::distributed::Qwen3KVUsage{};
+        auto info = dense ? dense->Usage(bool(layerExecutor)) :
+            (layerExecutor ? layerExecutor->KVUsage() : weaveinfer::distributed::Qwen3KVUsage{});
         std::vector<uint8_t> result;
         Put32(result, info.totalPages);
         Put32(result, info.freePages);
@@ -523,11 +564,23 @@ struct DeviceRuntime {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
-        if (end && layerExecutor) {
-            layerExecutor->EndRequest();
+        if (end) {
+            if (dense && !pdRequest) dense->End();
+            else if (layerExecutor) layerExecutor->EndRequest();
+            pdRequest = false;
         }
-        if (clearPrefix && layerExecutor) layerExecutor->ClearPrefixCache(clearLayer);
+        if (clearPrefix) {
+            if (dense) dense->Clear(clearLayer);
+            else if (layerExecutor) layerExecutor->ClearPrefixCache(clearLayer);
+        }
+
+        // 公共状态负责进度，原生诊断补齐旧报文中的图、页池、前缀目录及归约统计。
         auto info = layerExecutor ? layerExecutor->RequestInfo() : weaveinfer::distributed::Qwen3RequestInfo{};
+        if (dense && !pdRequest) {
+            auto progress = dense->Query();
+            if (bool(progress) != info.active || (progress && progress->tokens != info.tokens))
+                throw std::runtime_error("Qwen3 execution state disagrees with KV progress");
+        }
         if (!layerExecutor) info.graph.enabled = cudaGraph;
         if (!layerExecutor) info.prefix.enabled = prefixCache;
         std::vector<uint8_t> result;
@@ -827,7 +880,7 @@ int main(int argc, char **argv) {
                         };
                     }
                     try {
-                        payload = runtime.Prefill(message.payload, message.kind, cancelled);
+                        payload = runtime.Prefill(message.payload, message.kind, session, sequence, cancelled);
                         response = Kind::PrefillLogits;
                     } catch (const weaveinfer::distributed::Qwen3GenerationCancelled &) {
                         if (!cancelled) throw;

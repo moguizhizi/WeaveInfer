@@ -160,7 +160,7 @@ public:
         if (!model || isolated) return reject(Code::NOT_READY, "model unavailable");
         if (current) return reject(current->params.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
                                    "request slot in use");
-        if (p.restore || p.positionBegin) return reject(Code::UNSUPPORTED, "restore not enabled");
+        if (p.restore || p.positionBegin || p.cancelled) return reject(Code::UNSUPPORTED, "restore not enabled");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
             p.input->size() > p.capacityTokens || p.capacityTokens > 2048 ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t t) { return t >= plan.vocabSize; }))
@@ -179,7 +179,7 @@ public:
     /** 核对连续区间后执行整段或分块 Prefill、单步 Decode。提交后的错误经完成句柄报告。 */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
-        if (input.items.size() != 1 || input.tokens.data || input.positions.data)
+        if (input.items.size() != 1 || input.tokens.data || input.positions.data || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected one local item"};
         const auto &item = input.items.front();
         if (auto error = Check(item.key)) return *error;

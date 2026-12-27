@@ -112,6 +112,8 @@ namespace weaveinfer {
     int GetMaxTokens();
     void SetPageLen(int pageLen);
     int GetPageLen();
+    /** 按当前 Token 配额和实际页长计算每层默认页数，未设置配额时沿用固定默认值。 */
+    int DefaultKVPageCount(int pageLen);
     /** 设置支持双KV布局模型使用的Cache布局；应在模型加载前调用。 */
     void SetKVCacheLayout(const std::string &layout);
     /** 返回请求的KV Cache布局名称。 */

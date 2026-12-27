@@ -1,24 +1,12 @@
 #include "executor_worker.h"
+#include "executor_result.h"
 #include "executor_protocol.h"
 #include "qwen35_executor.h"
 #include <cuda_runtime_api.h>
 
 namespace weaveinfer::distributed {
-namespace {
-/** 单卡先行路径无法继续执行的错误由进程组统一隔离，保留原始错误码和说明。 */
-template<class T> T Require(Result<T> result) {
-    if (auto *e = std::get_if<ExecutorError>(&result))
-        throw std::runtime_error("executor error " + std::to_string(int(e->code)) + " " + e->message);
-    return std::move(std::get<T>(result));
-}
-
-/** 当前只注册同步完成的单卡执行器，禁止把未完成的提交当作成功。 */
-template<class T> T Completed(Completion<T> &operation) {
-    auto value = operation.TryTake();
-    if (!value) throw std::logic_error("pending operation on synchronous worker");
-    return Require(std::move(*value));
-}
-}
+using sync_worker::Completed;
+using sync_worker::Require;
 
 ExecutorWorker::ExecutorWorker(int device) : device(device), memory(device) {
     RegisterQwen35Dense(registry);
@@ -49,7 +37,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(const std::vector<uint8_t> &payloa
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
             auto begin = executor->BeginRequest({cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt});
             active = Completed(begin);
-            if (!(active->key == cmd.key) || !active->context || active->restoredTokens)
+            if (!(active->key == cmd.key) || !active->context || active->restoredTokens || active->cancelled)
                 throw std::runtime_error("unexpected initialized context");
             computed = 0;
             sample.reset();

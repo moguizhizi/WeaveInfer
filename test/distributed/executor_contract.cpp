@@ -2,6 +2,7 @@
 #include "distributed/executor_protocol.h"
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
+#include "distributed/qwen3_compat.h"
 #include <iostream>
 
 namespace {
@@ -49,8 +50,182 @@ void CheckCheckpoint(const std::string &name, const std::string &directory) {
     if (!reason.empty()) throw std::runtime_error("invalid checkpoint accepted");
 }
 
+/**
+ * 主机契约夹具，仅记录正式兼容适配器发出的调用。分数行使用不可解引用的测试身份，
+ * 不进入采样或任何 CUDA 操作，模型数值及设备地址有效性由正式 Worker 回归负责。
+ */
+class Qwen3Probe final : public IModelExecutor {
+    std::string test;                         ///< 当前用例指定的应答故障，其他用例按计划反馈。
+    std::vector<std::string> &calls;          ///< 调用方持有的顺序记录。
+    RequestKey key{};                         ///< 最近一次 Begin 收到的组内身份。
+    uint32_t progress{};                      ///< 该请求已确认的前缀或执行位置。
+    bool live{};                              ///< 取消后仍为真，直至匹配的 End。
+    bool cancelled{};                         ///< 本次 Begin 探针命中时禁止批次执行。
+
+public:
+    Qwen3Probe(std::string name, std::vector<std::string> &events) : test(std::move(name)), calls(events) {}
+
+    Result<ModelInfo> LoadModel(const LoadParams &p) override {
+        Require(p.modelType == "qwen3" && p.parallel.rank == 1 && p.parallel.world == 2);
+        calls.push_back("load");
+        return ModelInfo{"qwen3", "FF", 8, 4, 4, {8, 0, 0}, {"text"}};
+    }
+
+    Completion<BeginInfo> BeginRequest(BeginParams p) override {
+        Require(!live && p.positionBegin == 7 && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
+                p.restore && p.restore->tokens == 4 && p.restore->sources.empty());
+        key = p.key;
+        live = true;
+        cancelled = p.cancelled && p.cancelled();
+        progress = cancelled ? 0 : 4;
+        calls.push_back("begin");
+        return Completion<BeginInfo>(BeginInfo{key, 42, progress, {}, cancelled});
+    }
+
+    Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
+        Require(live && !cancelled && input.items.size() == 1);
+        const auto &item = input.items[0];
+        if (input.uncachedPosition) {
+            Require(test == "qwen3_stateless" && *input.uncachedPosition == 0 &&
+                    item.key == Qwen3Compat::Key(12, 2) && !item.context && item.phase == Phase::Prefill &&
+                    !item.start && item.count == 2 && item.sampleStep == 1 &&
+                    input.localTokens && *input.localTokens == std::vector<uint32_t>({2, 3}));
+            calls.push_back("diagnostic");
+            BatchReport result;
+            result.items.emplace_back(item.key, ItemProgress{0, 2, {}, {}, 0});
+            DeviceBuffer sentinel{std::make_shared<RequestKey>(item.key), 4 * sizeof(float), {}};
+            LogitsView view{std::move(sentinel), 4, 4, 4, {{item.key, 1}}, {4, 3, 2, 1}};
+            return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(result))};
+        }
+        const bool prefill = progress == 4;
+        Require(item.key == key && item.context == 42 && item.offset == 0 && item.start == progress &&
+                item.count == 1 && item.sampleStep == (prefill ? 1u : 2u) &&
+                item.phase == (prefill ? Phase::Prefill : Phase::Decode));
+        if (prefill) Require(!input.localTokens);
+        else Require(input.localTokens && *input.localTokens == std::vector<uint32_t>{6});
+        calls.push_back(prefill ? "prefill" : "decode");
+        if (test == "qwen3_failed_batch") {
+            ExecutorError error{ExecutorCode::COMPUTE_FAILED, ErrorScope::Group, "injected compute error", key};
+            return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(error))};
+        }
+
+        BatchReport result;
+        result.items.emplace_back(key, ItemProgress{progress++, 1, {}, {}, 0});
+        if (test == "qwen3_stale_batch") ++result.items.front().first.generation;
+        DeviceBuffer sentinel{std::make_shared<RequestKey>(key), 4 * sizeof(float), {}};
+        LogitsView view{std::move(sentinel), 4, 4, 4, {{key, *item.sampleStep}}, {1, 2, 3, 4}};
+        if (test == "qwen3_wrong_shard") view.vocabBegin = 0;
+        if (test == "qwen3_stale_sample") ++view.rows.front().step;
+        return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(result))};
+    }
+
+    Completion<ReleaseInfo> EndRequest(EndParams p) override {
+        Require(live && p.key == key && p.reason == (cancelled ? FinishReason::CANCELLED : FinishReason::STOP));
+        calls.push_back(cancelled ? "cancel" : "end");
+        live = false;
+        if (test == "qwen3_stale_release") ++p.key.generation;
+        return Completion<ReleaseInfo>(ReleaseInfo{p.key, {}, {}});
+    }
+
+    Result<StateSnapshot> QueryState(const StateQuery &q) const override {
+        if (q.scope == QueryScope::Resources) {
+            calls.push_back("usage");
+            return StateSnapshot{true, {}, ResourceUsage{3, 0, 0}};
+        }
+        Require(live && q.scope == QueryScope::Request && q.uuid == key.uuid && q.generation == key.generation);
+        calls.push_back("query");
+        return StateSnapshot{true, RequestProgress{key, progress}, {}};
+    }
+
+    Result<ClearInfo> ClearCache(const ClearParams &p) override {
+        Require(p.kind == CacheKind::Prefix);
+        if (const auto *layer = std::get_if<LayerPrefixes>(&p.scope)) {
+            Require(layer->layer == 1);
+            calls.push_back("layer");
+        } else {
+            Require(std::holds_alternative<AllPrefixes>(p.scope));
+            calls.push_back("all");
+        }
+        return ClearInfo{};
+    }
+
+    Result<Done> UnloadModel() override {
+        Require(!live);
+        calls.push_back("unload");
+        return Done{};
+    }
+};
+
+/** 经生产兼容入口核对七项操作的参数与回执，单独区分取消、过期应答和执行失败。 */
+void CheckQwen3(const std::string &name) {
+    std::vector<std::string> calls;
+    ExecutorRegistry registry;
+    registry.Register("qwen3", [&] { return std::make_unique<Qwen3Probe>(name, calls); });
+    Qwen3Compat worker(registry, {"fixture", "qwen3", {1, 1, 2}, {}, {"float16", 4, false, true}, {}});
+    auto begin = [&](uint64_t sequence, bool cancel) {
+        return worker.Begin(Qwen3Compat::Key(12, sequence), {1, 2, 3, 4, 5}, 8, 7, [cancel] { return cancel; });
+    };
+
+    if (name == "qwen3_lifecycle") {
+        Require(begin(1, false) == std::vector<float>({1, 2, 3, 4}));
+        Require(worker.Query().value().tokens == 5);
+        worker.Clear(1);
+        Require(worker.Decode(6) == std::vector<float>({1, 2, 3, 4}));
+        Require(worker.Query().value().tokens == 6 && worker.Usage(true).freePages == 5);
+        worker.End();
+        worker.End();
+        worker.Clear(-1);
+        worker.Unload();
+        Require(calls == std::vector<std::string>({"load", "begin", "prefill", "query", "layer", "decode",
+                                                   "query", "usage", "end", "all", "unload"}));
+        return;
+    }
+    if (name == "qwen3_stateless") {
+        begin(1, false);
+        Require(worker.Prefill(Qwen3Compat::Key(12, 2), {2, 3}, 0) == std::vector<float>({4, 3, 2, 1}));
+        Require(worker.Query().value().tokens == 5);
+        worker.Decode(6);
+        Require(worker.Query().value().tokens == 6);
+        worker.Unload();
+        Require(calls == std::vector<std::string>({"load", "begin", "prefill", "diagnostic", "query",
+                                                   "decode", "query", "end", "unload"}));
+        return;
+    }
+    if (name == "qwen3_cancel_reuse") {
+        try {
+            begin(1, true);
+            throw std::runtime_error("cancelled reload unexpectedly computed");
+        } catch (const Qwen3GenerationCancelled &) {}
+        Reject([&] { worker.Decode(6); });
+        worker.End();
+        begin(2, false);
+        Require(worker.Query().value().key == Qwen3Compat::Key(12, 2));
+        worker.Unload();
+        Require(calls == std::vector<std::string>({"load", "begin", "cancel", "begin", "prefill", "query",
+                                                   "end", "unload"}));
+        return;
+    }
+
+    const std::map<std::string, std::string> expected{
+        {"qwen3_failed_batch", "injected compute error"}, {"qwen3_stale_batch", "mismatched Qwen3 batch response"},
+        {"qwen3_wrong_shard", "mismatched Qwen3 logits shard"}, {"qwen3_stale_sample", "mismatched Qwen3 logits shard"},
+        {"qwen3_stale_release", "mismatched Qwen3 release"}
+    };
+    const auto &reason = expected.at(name);
+    try {
+        begin(1, false);
+        if (name == "qwen3_stale_release") worker.End();
+    } catch (const std::exception &e) {
+        if (std::string(e.what()).find(reason) == std::string::npos) throw;
+        std::cerr << "expected rejection: " << e.what() << std::endl;
+        return;
+    }
+    throw std::runtime_error("invalid Qwen3 execution result accepted");
+}
+
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("qwen3_", 0) == 0) return CheckQwen3(name);
     const RequestKey key{{1}, 1};
     ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
     cmd.phase = Phase::Decode;

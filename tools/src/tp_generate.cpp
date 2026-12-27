@@ -2,6 +2,7 @@
 #include "distributed/startup_schedule.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
+#include "tp_service_io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -207,135 +208,6 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
     report["steps"] = std::move(steps);
 }
 
-/**
- * 常驻协调器的独立控制 socket；stdout/stderr 只承载日志，避免 NCCL 输出污染协议。
- * 每条 JSON 前置网络字节序 uint32 长度；输入上限 1 MiB，断连触发整组关闭。
- */
-class SessionSocket {
-    int fd;
-public:
-    /** 接管父进程传入的 socket，并禁止 worker 继承；描述符非法时拒绝启动。 */
-    explicit SessionSocket(const std::string &value) : fd(-1) {
-        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::runtime_error("invalid session fd");
-        }
-        int candidate = std::stoi(value), type = 0;
-        socklen_t size = sizeof(type);
-        if (candidate < 3 || getsockopt(candidate, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
-            type != SOCK_STREAM || fcntl(candidate, F_SETFD, FD_CLOEXEC) != 0) {
-            throw std::runtime_error("session fd must be a stream socket");
-        }
-        fd = candidate;
-    }
-    ~SessionSocket() { if (fd >= 0) close(fd); }
-
-    /** 非阻塞检查控制端是否退出；不消费下一条消息，也不改变 socket 阻塞模式。 */
-    bool Disconnected() const {
-        char byte;
-        ssize_t count;
-        do { count = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT); } while (count < 0 && errno == EINTR);
-        if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-            throw std::runtime_error("session connection check failed");
-        }
-        return count == 0;
-    }
-
-    /** 精确读取指定字节数；仅帧头起始处允许干净 EOF，其余断连均拒绝。 */
-    bool ReadBytes(char *buffer, size_t size, bool allowEof = false) {
-        size_t offset = 0;
-        while (offset < size) {
-            ssize_t count = recv(fd, buffer + offset, size - offset, 0);
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0) throw std::runtime_error("session receive failed");
-            if (count == 0) {
-                if (offset == 0 && allowEof) return false;
-                throw std::runtime_error("truncated session request");
-            }
-            offset += size_t(count);
-        }
-        return true;
-    }
-
-    /** 读取有界 JSON 对象；干净 EOF 返回 false，截断帧和非法 JSON 抛异常。 */
-    bool Read(Json &message) {
-        uint32_t header = 0;
-        if (!ReadBytes(reinterpret_cast<char*>(&header), sizeof(header), true)) return false;
-        uint32_t length = ntohl(header);
-        if (!length || length > 1024 * 1024) throw std::runtime_error("session request exceeds 1 MiB or is empty");
-        std::string text(length, '\0'), error;
-        ReadBytes(&text[0], text.size());
-        message = Json::parse(text, error);
-        if (!error.empty() || !message.is_object()) throw std::runtime_error("invalid session JSON");
-        return true;
-    }
-
-    /** 完整发送缓冲区，禁用 SIGPIPE；客户端断连由外层统一回收所有 worker。 */
-    void WriteBytes(const char *data, size_t size) {
-        size_t offset = 0;
-        while (offset < size) {
-            ssize_t count = send(fd, data + offset, size - offset, MSG_NOSIGNAL);
-            if (count < 0 && errno == EINTR) continue;
-            if (count <= 0) throw std::runtime_error("session send failed");
-            offset += size_t(count);
-        }
-    }
-
-    /** 发送带长度头的 JSON，兼容仓库 json11 的多行输出；响应最多 512 MiB。 */
-    void Write(const Json &message) {
-        std::string text = message.dump();
-        if (text.size() > 512ULL * 1024 * 1024) throw std::runtime_error("session response exceeds 512 MiB");
-        uint32_t header = htonl(uint32_t(text.size()));
-        WriteBytes(reinterpret_cast<const char*>(&header), sizeof(header));
-        WriteBytes(text.data(), text.size());
-    }
-};
-
-/**
- * 独立数据报取消通道；消息只携带网络字节序 uint32 请求 ID。
- * 旧请求的迟到取消直接丢弃，不能取消下一请求；消息格式错误使整组失败。
- */
-class SessionCancellation {
-    int fd = -1; // 协调器独占，等待 worker 回复时只借给本次控制事务。
-    bool valid = true; // 协议损坏后置为 false，禁止后续请求复用该会话。
-public:
-    /** 接管父进程传入的 datagram socket，禁止 worker 继承。 */
-    explicit SessionCancellation(const std::string &value) {
-        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::runtime_error("invalid cancellation fd");
-        }
-        int candidate = std::stoi(value), type = 0;
-        socklen_t size = sizeof(type);
-        if (candidate < 3 || getsockopt(candidate, SOL_SOCKET, SO_TYPE, &type, &size) != 0 ||
-            type != SOCK_DGRAM || fcntl(candidate, F_SETFD, FD_CLOEXEC) != 0) {
-            throw std::runtime_error("cancellation fd must be a datagram socket");
-        }
-        fd = candidate;
-    }
-    ~SessionCancellation() { if (fd >= 0) close(fd); }
-
-    /** 仅供同线程等待可读事件，数据报仍统一由 Requested 校验并消费。 */
-    int Descriptor() const { return fd; }
-
-    /** 协议损坏后不可继续复用会话。 */
-    bool Valid() const { return valid; }
-
-    /** 消费已到达的取消 ID；只有当前 ID 命中时返回 true，未来 ID 属于协议错误。 */
-    bool Requested(uint32_t id) {
-        bool cancelled = false;
-        for (;;) {
-            uint32_t message = 0;
-            ssize_t count = recv(fd, &message, sizeof(message), MSG_DONTWAIT | MSG_TRUNC);
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return cancelled;
-            if (count != static_cast<ssize_t>(sizeof(message)) || ntohl(message) > id || ntohl(message) == 0) {
-                valid = false;
-                throw std::runtime_error("invalid cancellation message");
-            }
-            cancelled = cancelled || ntohl(message) == id;
-        }
-    }
-};
-
 /** 汇总各worker最紧张页池的计数；计算步外仅读CPU状态，不触发GPU同步。 */
 Json::object LoadState(ProcessGroup &group) {
     Json::array workers;
@@ -452,21 +324,23 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
 }
 
 /**
- * 在同一进程组串行处理多次生成；权重只加载一次，每次生成独立释放 KV。
+ * 独立服务线程持续收发请求和取消事件，控制线程逐条执行生成并交付结果。
  * @param group 已加载模型的进程组；退出时卸载并停止。
  * @param executor 常驻公共生成会话，持有最近一次的资源确认。
  * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
- * @param socket 独立控制通道，id 必须从 1 开始连续递增。
+ * @param endpoint 独立控制通道，id 必须从 1 开始连续递增。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
- * @param cancellation 可选取消通道；不与控制帧混用，迟到取消按请求 ID 隔离。
+ * @param cancellation 兼容旧客户端的取消数据报通道，新客户端按序号及 UUID 发送取消帧。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
-           SessionSocket &socket, bool trace, Json::object &report, SessionCancellation *cancellation) {
+           SessionEndpoint &endpoint, bool trace, Json::object &report, SessionEndpoint *cancellation) {
+    ServiceIO socket(endpoint.Descriptor(), cancellation ? cancellation->Descriptor() : -1);
     auto ready = report;
     ready["event"] = "ready";
     ready["protocol"] = 1;
+    ready["session_multiplex"] = 1;
     ready["status"] = "PASS";
     ready["model_load_count"] = 1;
     ready["cache"] = EmptyCache(executor, legacy);
@@ -490,7 +364,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         std::set<std::string> fields = op == "generate" ?
             std::set<std::string>{"id", "op", "request", "stream_tokens", "stream_load"} :
             op == "pd" ? std::set<std::string>{"id", "op", "request"} : std::set<std::string>{"id", "op"};
-        if (!legacy && op == "generate") {
+        if (op == "generate" && (!legacy || message.object_items().count("uuid"))) {
             fields.insert("uuid");
             if (!message["uuid"].is_string() || message["uuid"].string_value().empty())
                 throw std::invalid_argument("missing internal UUID");
@@ -533,6 +407,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             if (!complete && loadSequence && now - lastLoad < std::chrono::milliseconds(100)) return;
             auto event = LoadState(group);
             event["event"] = "load";
+            if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
             event["id"] = static_cast<long long>(id);
             event["sequence"] = static_cast<long long>(loadSequence++);
             event["phase"] = complete ? "complete" : "running";
@@ -543,18 +418,19 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         Json::object result{{"event", "result"}, {"id", static_cast<long long>(id)},
             {"status", "FAIL"}, {"backend", report["backend"]}, {"workers", report["workers"]},
             {"execution", report["execution"]}};
-        if (!legacy) result["uuid"] = message["uuid"];
+        if (message.object_items().count("uuid")) result["uuid"] = message["uuid"];
         try {
             Generate(executor, legacy, message["uuid"].string_value(), message["request"], trace, result, [&]() {
-                if (socket.Disconnected()) throw std::runtime_error("session client disconnected");
-                return cancellation && cancellation->Requested(id);
+                return socket.Cancelled(id);
             }, [&](uint32_t token) {
                 emitLoad(false);
                 if (streamTokens) {
-                    socket.Write(Json::object{{"event", "token"}, {"id", static_cast<long long>(id)},
-                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}});
+                    Json::object event{{"event", "token"}, {"id", static_cast<long long>(id)},
+                        {"index", static_cast<long long>(tokenIndex++)}, {"token_id", static_cast<long long>(token)}};
+                    if (message.object_items().count("uuid")) event["uuid"] = message["uuid"];
+                    socket.Write(std::move(event));
                 }
-            }, cancellation ? cancellation->Descriptor() : -1);
+            }, socket.Interrupt());
             result["status"] = "PASS";
             result["reusable"] = true;
         } catch (const std::exception &error) {
@@ -565,7 +441,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 if (legacy) result["error"] = Qwen3GenerationCancelled().what();
             }
             bool reusable = false;
-            if (group.State() == ProcessGroupState::Ready && (!cancellation || cancellation->Valid())) {
+            if (group.State() == ProcessGroupState::Ready && socket.Connected()) {
                 try {
                     result["cache_after_error"] = EmptyCache(executor, legacy);
                     if (legacy) result["graph"] = GraphState(legacy->States());
@@ -575,7 +451,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             result["reusable"] = reusable;
             if (reusable) emitLoad(true);
             socket.Write(result);
-            if (!reusable) throw;
+            if (!reusable) {
+                socket.Finish();
+                throw;
+            }
             continue;
         }
         emitLoad(true);
@@ -597,6 +476,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         reply["id"] = static_cast<long long>(expected - 1);
         socket.Write(reply);
     }
+    socket.Finish();
 }
 }
 
@@ -616,8 +496,8 @@ int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "qwen3_process_generate_cublas_nccl"}};
     std::unique_ptr<Qwen3GenerationAdapter> compatibility;
     std::unique_ptr<ProcessGeneration> resident;
-    std::unique_ptr<SessionSocket> session;
-    std::unique_ptr<SessionCancellation> cancellation;
+    std::unique_ptr<SessionEndpoint> session;
+    std::unique_ptr<SessionEndpoint> cancellation;
     try {
         std::map<std::string, std::string> args;
         for (int i = 1; i < argc; i += 2) {
@@ -663,11 +543,11 @@ int main(int argc, char **argv) {
         }
         if (args.count("--cancel-fd")) {
             if (!args.count("--session-fd")) throw std::runtime_error("cancel-fd requires session-fd");
-            cancellation.reset(new SessionCancellation(args.at("--cancel-fd")));
+            cancellation.reset(new SessionEndpoint(args.at("--cancel-fd"), SOCK_DGRAM));
         }
         Json request;
         if (args.count("--session-fd")) {
-            session.reset(new SessionSocket(args.at("--session-fd")));
+            session.reset(new SessionEndpoint(args.at("--session-fd"), SOCK_STREAM));
         } else {
             auto path = fs::path(args.at("--request"));
             if (fs::file_size(path) > 1024 * 1024) {

@@ -1,4 +1,4 @@
-"""Qwen3 常驻多进程 TP 客户端：串行复用权重，每个请求独立管理 KV。"""
+"""常驻多进程 TP 客户端。支持同一会话提交多个请求，兼容旧版串行协议。"""
 
 from contextlib import ExitStack
 import copy
@@ -18,6 +18,7 @@ import uuid
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
+from .tp_session_io import SessionResponses
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, schedule_arguments)
 
@@ -75,7 +76,7 @@ class GenerationObserverError(RuntimeError):
 
 
 class Qwen3ProcessSession:
-    """/** 同步会话独占原生进程组和套接字。串行发单，异常时回收整组，不自动重试。 */"""
+    """/** 会话独占原生进程组和套接字。各调用独立等待，通信失败时回收整组，不自动重试。 */"""
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
@@ -133,8 +134,12 @@ class Qwen3ProcessSession:
         self.process_group_reaped = False
         self.ready = self.shutdown = None
         self._stack = None
-        self._lock = threading.Lock()
-        self._next_id = 1
+        self._lock = threading.Lock()  # 保护提交顺序及会话生命周期，旧版还需独占收发。
+        self._next_id = 1  # 每条连接从 1 开始，只有正常命令消耗序号。
+        self._responses = None  # 原生握手声明支持并发提交后接管接收，关闭时由 ExitStack 收回。
+        self._idle = threading.Condition(self._lock)  # 管理命令等待已提交请求退出。
+        self._active = set()  # 已提交且调用者尚未处理完应答的 UUID。
+        self._barriers = 0  # 等待排空的管理命令数，非零时暂停新的生成提交。
         self._cancel_event = None
         self._cancel_sent = False
         self._observer_error = None
@@ -173,6 +178,10 @@ class Qwen3ProcessSession:
         return result
 
     def _exchange(self, message, on_event=None, on_load=None):
+        if self._responses is not None:
+            ticket = self._responses.submit(message)
+            self._next_id += 1
+            return self._responses.wait(ticket)
         data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(data) > 1024 * 1024:
             raise ValueError("session request exceeds 1 MiB")
@@ -196,6 +205,25 @@ class Qwen3ProcessSession:
             on_event(result)
         self._next_id += 1
         return result
+
+    def _observe_frame(self, result):
+        """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
+        if result.get("event") == "result" and result.get("reusable") is True:
+            decodes = len(result["token_ids"]) - 1 if result.get("status") == "PASS" else None
+            self._check_graph(result, decodes=decodes)
+        elif result.get("event") == "load":
+            self.load_state = validate_load(result, len(self.devices), idle=result.get("phase") == "complete",
+                                            running=result.get("phase") == "running", previous=self.load_state)
+
+    def _wait_idle(self):
+        """/** 调用者持有会话锁。排空已登记的生成请求，等待时允许它们完成退出。 */"""
+        self._barriers += 1
+        try:
+            if not self._idle.wait_for(lambda: not self._active, timeout=self.timeout):
+                raise TimeoutError("session busy: drain timed out")
+        finally:
+            self._barriers -= 1
+            self._idle.notify_all()
 
     def _empty(self, cache):
         if cache != [EMPTY for _ in self.devices]:
@@ -348,6 +376,12 @@ class Qwen3ProcessSession:
                 self.load_observer = None
                 if type(self.ready.get('load_stats')) is int and self.ready['load_stats'] == 1:
                     self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True)
+                multiplex = self.ready.get("session_multiplex", 0)
+                if type(multiplex) is not int or multiplex not in (0, 1):
+                    raise RuntimeError("invalid session multiplex capability")
+                if multiplex:
+                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
+                    self._stack.callback(self._responses.stop)
                 (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 self.state = "ready"
                 return self
@@ -363,19 +397,30 @@ class Qwen3ProcessSession:
         """同步生成；on_token 必须快速返回，回调异常会取消并排空结果后保留已清理的会话。"""
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError("session busy: waiting for previous request timed out")
+        ticket = None
         try:
+            if not self._idle.wait_for(lambda: not self._barriers, timeout=self.timeout):
+                raise TimeoutError("session busy: management operation in progress")
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
-            if cancel_event is not None and self.ready.get("cancellation") != "request_id_datagram":
+            can_cancel = self._responses is not None or self.ready.get("cancellation") == "request_id_datagram"
+            if cancel_event is not None and not can_cancel:
                 raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
             if on_token is not None and (not callable(on_token) or self.ready.get("token_events") is not True or
-                                        self.ready.get("cancellation") != "request_id_datagram"):
+                                        not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
             request = json.loads(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
-            if self.backend == QWEN35_BACKEND:
-                message["uuid"] = _uuid or uuid.uuid4().hex
+            responses = self._responses
+            if self.backend == QWEN35_BACKEND or responses is not None:
+                key = uuid.uuid4().hex if _uuid is None else _uuid
+                parsed = uuid.UUID(key) if isinstance(key, str) else None
+                if parsed is None or parsed.hex != key or parsed.version != 4:
+                    raise ValueError("expected lowercase UUID v4")
+                if key in self._active:
+                    raise ValueError("duplicate active session UUID")
+                message["uuid"] = key
             observer = self.load_observer
             if observer is not None:
                 message['stream_load'] = True
@@ -388,6 +433,7 @@ class Qwen3ProcessSession:
                 path.with_suffix(".json").write_text(json.dumps(request, ensure_ascii=False, indent=2))
             tokens = []
             loads = []
+            observer_error = None
 
             def on_load(event):
                 if (type(event.get('sequence')) is not int or event['sequence'] != len(loads) or
@@ -395,12 +441,15 @@ class Qwen3ProcessSession:
                         (loads and loads[-1]['phase'] == 'complete')):
                     raise RuntimeError('invalid or out-of-order KV load event')
                 state = validate_load(event, len(self.devices), idle=event['phase'] == 'complete',
-                                      running=event['phase'] == 'running', previous=self.load_state)
-                self.load_state = state
+                                      running=event['phase'] == 'running',
+                                      previous=self.load_state if responses is None else None)
+                if responses is None:
+                    self.load_state = state
                 loads.append(dict(state, sequence=event['sequence'], phase=event['phase']))
                 observer(copy.deepcopy(state))
 
             def on_event(event):
+                nonlocal observer_error
                 if observer is not None and (not loads or loads[-1]['phase'] != 'running'):
                     raise RuntimeError('token event outside running KV load phase')
                 token = event.get("token_id")
@@ -410,17 +459,32 @@ class Qwen3ProcessSession:
                         (tokens and tokens[-1] in request.get("eos_token_ids", []))):
                     raise RuntimeError("invalid or out-of-order token event")
                 tokens.append(token)
-                if self._observer_error is None:
+                if observer_error is None:
                     try:
                         on_token(token)
                     except Exception as error:
-                        self._observer_error = error
-                        self._send_cancel()
+                        observer_error = error
+                        if responses is None:
+                            self._observer_error = error
+                            self._send_cancel()
+                        else:
+                            responses.cancel(ticket)
 
             try:
-                self._cancel_event, self._cancel_sent = cancel_event, False
-                result = self._exchange(message, on_event if on_token is not None else None,
-                                        on_load if observer is not None else None)
+                token_callback = on_event if on_token is not None else None
+                load_callback = on_load if observer is not None else None
+                if responses is None:
+                    self._cancel_event, self._cancel_sent = cancel_event, False
+                    result = self._exchange(message, token_callback, load_callback)
+                else:
+                    ticket = responses.submit(message)
+                    self._active.add(ticket.uuid)
+                    self._next_id += 1
+                    self._lock.release()
+                    try:
+                        result = responses.wait(ticket, token_callback, load_callback, cancel_event)
+                    finally:
+                        self._lock.acquire()
                 # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。
                 if observer is not None and "request_cleanup" not in result:
                     if (not loads or loads[-1]['phase'] != 'complete' or
@@ -455,7 +519,8 @@ class Qwen3ProcessSession:
                         raise RuntimeError("invalid session stopping condition")
                 else:
                     raise RuntimeError("invalid session result status")
-                self._check_graph(result, decodes=len(result["token_ids"]) - 1 if result["status"] == "PASS" else None)
+                if responses is None:
+                    self._check_graph(result, decodes=len(result["token_ids"]) - 1 if result["status"] == "PASS" else None)
                 if on_token is not None:
                     expected = result.get("token_ids") if result["status"] == "PASS" else [step["token_id"] for step in result.get("steps", [])]
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
@@ -464,21 +529,26 @@ class Qwen3ProcessSession:
             except BaseException:
                 self._dispose("failed")
                 raise
-            if self._observer_error is not None:
-                raise GenerationObserverError(result, self._observer_error) from self._observer_error
+            if observer_error is not None:
+                raise GenerationObserverError(result, observer_error) from observer_error
             if result["status"] == "FAIL":
                 if result.get("cancelled") is True:
                     raise GenerationCancelled(result)
                 raise GenerationRejected(result)
             return result
         finally:
-            self._cancel_event = None
-            self._observer_error = None
+            if ticket is not None:
+                self._active.discard(ticket.uuid)
+                self._idle.notify_all()
+            elif self._responses is None:
+                self._cancel_event = None
+                self._observer_error = None
             self._lock.release()
 
     def pd_command(self, request):
         """/** 调用原生 PD 存储或计算入口；只供持有副本调度权的本地交接服务使用。 */"""
         with self._lock:
+            self._wait_idle()
             if self.state != "ready" or self.ready.get("pd_storage_protocol") != 1:
                 raise RuntimeError("native worker does not support PD storage protocol 1")
             try:
@@ -502,6 +572,7 @@ class Qwen3ProcessSession:
         if not self._lock.acquire(timeout=self.timeout):
             raise TimeoutError('session busy: prefix cache clear timed out')
         try:
+            self._wait_idle()
             if self.state != 'ready':
                 raise RuntimeError(f'session is {self.state}')
             try:
@@ -520,6 +591,11 @@ class Qwen3ProcessSession:
 
     def close(self):
         with self._lock:
+            try:
+                self._wait_idle()
+            except BaseException:
+                self._dispose("failed")
+                raise
             if self.state in ("closed", "failed"):
                 return
             if self.state in ("new", "starting"):

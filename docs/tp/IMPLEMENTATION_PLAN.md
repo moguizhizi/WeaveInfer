@@ -131,3 +131,37 @@ test/distributed/launch_qwen35_process.sh --build "$BUILD" --model "$MODEL" --ar
 - Qwen3 正式 Worker 另用原有进程解码、前缀和生成回归，核对首个输出、跨页 Decode、图回放、活动请求清缓存、回载取消、重复收尾、卸载及重载。主机夹具不执行 GPU 计算，不能作为 [TP-04B17](../../project/TODO.md#tp-04b17) 和 [TP-04B18](../../project/TODO.md#tp-04b18) 的正式验收。
 - Qwen3.5 GPU 侧共 11 例。单独运行线程对照程序，随后通过模型工厂加载一次，连续执行短、长、短输入。长输入跨页，进程侧按 128 个 Token 分块，对照侧整段执行。另查提交前取消、运行中取消、取消后复用、EOS 与长度同时命中、非法输入及卸载。
 - 报告按运行目录保存，核对 `exit_code`、`summary.json`、原始输出和各用例接受等级。控制用例通过不代表 GPU 通过，单卡通过也不能替代多卡、HTTP、并发、性能或发行包验收。
+
+<a id="qwen2-moe-compat"></a>
+
+### 4.3 Qwen2 MoE 兼容性回归
+
+第 1.6 项调整了普通 TP 的请求准备、执行器和生成协调流程。Qwen2 MoE 沿用原有普通 TP 指令和专用专家指令，两条路径都要和迁移前的进程程序对照。验收状态见[项目主表](../../project/TODO.md#tp-04b19)。
+
+| 模块 | 实现及职责 |
+| --- | --- |
+| [后台启动](../../test/distributed/launch_qwen2_moe_compat.sh) | Bash 使用 nohup 和 setsid 启动独立会话，保留命令、PID、标准输出、标准错误和退出码 |
+| [版本对照](../../test/distributed/run_qwen2_moe_compat.py) | Python 固定输入、依次启动两个版本的正式进程会话、检查执行证据并归档。复用同一份 Python 会话代码，仅切换原生程序 |
+| 普通 TP 与 Attention DP/EP | 已有 C++ 协调器分别负责普通 TP 生成和多副本联合步进。Worker 使用 CUDA C++、cuBLAS 和 NCCL 运行实际模型与通信 |
+| [专家层检查](../../test/distributed/run_qwen_moe_layer.py) | 已有 C++ 检查器通过进程组下发专用操作。Python 复用权重、专家编号、通信及生命周期检查，在版本对照时收集两版浮点输出 |
+
+使用两套已有的同架构 CUDA 构建，分别指定迁移前的 `BASELINE_BUILD` 和待测的 `BUILD`。两边均需包含 CMake 缓存、`weaveinfer_tp_worker`、`weaveinfer_tp_generate`、`weaveinfer_moe_generate` 和 `weaveinfer_moe_layer_check`。建议使用首次拆分请求准备前的提交 `246d9802` 作为基线。基线版本由运行者声明，报告另存当前仓库提交、程序路径及 SHA-256 摘要，无法仅凭文件名确认产物对应的源码版本。
+
+```bash
+test/distributed/launch_qwen2_moe_compat.sh \
+    --baseline-build "$BASELINE_BUILD" --baseline-revision 246d9802 \
+    --build "$BUILD" --devices 0,1
+```
+
+两个版本共用固定种子生成的两层 FP16 小模型，含 5 个路由专家，每个 Token 选择 2 个。共 19 对、含基线 38 例。
+
+| 验收对象 | 对数 | 核对内容 |
+| --- | ---: | --- |
+| [普通 TP](../../project/TODO.md#tp-04b19) | 9 | TP1 Eager、TP2 Eager、TP2 Graph 加前缀缓存，各执行 A、B、A |
+| [Attention DP/EP](../../project/TODO.md#tp-04b19a) | 6 | 双卡 Eager 和 Graph 加前缀缓存，两组都按副本 0、1、0 执行 A、B、A |
+| [专家层](../../project/TODO.md#tp-04b19b) | 3 | 完整层、单卡 3 个 Token 另一卡空闲的专家层、两卡各 1 个 Token 的索引路径 |
+| [异常拒绝](../../project/TODO.md#tp-04b19c) | 1 | 加载专家并行权重后误用稠密层接口，核对拒绝原因和进程组清理 |
+
+A、B 分别输入 33、17 个 Token，每次贪心生成 4 个 Token，关闭 EOS 截断。页长为 16，启用前缀缓存时第 3 次应恢复 32 个 Token。夹具没有文本分词器，使用可逆的十进制 Token 串对照。逐请求按 exact、top5、top5_near_tie 顺序判定，保留首次分歧与告警。专家张量单独比较最大绝对误差、平均绝对误差和超差元素数，阈值为 `0.008 + 0.008 × |基线值|`，超差单列 WARNING。
+
+在启动脚本输出的目录中检查 `exit_code`、`summary.json`、Markdown、CSV、XLSX 以及各组的 `baseline` 和 `candidate` 原始记录。缺少一侧结果、路径不符、生成三级均未通过或资源未回收均导致非零退出。通过范围仅限上述小模型与配置，不覆盖真实大模型、并发压力和性能。

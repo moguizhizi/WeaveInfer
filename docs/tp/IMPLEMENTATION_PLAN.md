@@ -316,3 +316,26 @@ test/distributed/launch_qwen35_process.sh --kv-only --build "$BUILD" --model "$M
 test/distributed/launch_qwen35_process.sh --conv-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --conv-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
 ```
+
+<a id="qwen35-recurrent-layout"></a>
+
+### 4.10 稠密模型线性注意力的递归矩阵布局
+
+[TP-04D5](../../project/TODO.md#tp-04d5) 对应[设计第 16.1 节](QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)。本轮范围为 Qwen3.5 稠密进程后端的 TP1、FP16、Eager 单请求。每个线性层独立保存一份活动矩阵。令 H 为本卡 V 头数，K、V 分别为键和值的头维度，单层活动矩阵占用 H × K × V × 2 字节，转置期间的临时空间另计。
+
+| 模块 | 实现及边界 |
+| --- | --- |
+| [进程执行器](../../src/distributed/qwen35_executor.cpp) | C++ 按模型配置确定 H、K、V，每次前向后检查逐层设备指针、FP16 类型、逻辑形状、步长和容量。仅显式设置 `WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR` 时，通过 CUDA Runtime 同步并导出转换前后和本步更新后的原始矩阵。记录包含请求派生数据，使用独立的受限目录 |
+| [稠密模型前向](../../src/models/qwen3_5.cpp) | C++ 保留逻辑形状 `[1,H,K,V]` 和对应步长，另用转置标记表示物理顺序。分块和普通单步读写 `[K,V]`，融合单步读写 `[V,K]`。两个融合候选之间及连续融合步复用相同顺序。可选转置未完成时沿用原布局走普通路径，必需的反向转换失败则终止本次前向 |
+| [设备算子](../../src/devices/cuda/fastllm-cuda.cu) | 复用 CUDA C++ 的 FP16 转置和融合单步计算。每头逻辑坐标 `(k,v)` 在两种物理顺序下的元素偏移分别为 `k × V + v` 和 `v × K + k`。即使 K 等于 V，也要按标记解释数据 |
+| [线程对照](../../test/distributed/hicache_qwen35.cpp) | C++ 在进程模型卸载后使用同版线程模型，每个实际消费的前缀使用新上下文做一次完整 Prefill。通过 CUDA Runtime 读取各层原始 `[K,V]`，不复用进程端的布局转换 |
+| [判定与报告](../../test/distributed/run_qwen35_recurrent.py) | Python 复用[正式进程入口的采集流程](../../test/distributed/run_qwen35_conv.py)，用 NumPy 按头号和逻辑坐标还原 FP16 位模式。转换前须与上步结果逐位相同，转换后须与转换前逐位相同。路径、层号、布局、转换次数、非有限值或证据完整性出错均判失败。与线程整段前向的数值对照单列最大和平均绝对误差、超零阈值元素数及首次差异，超差记 WARNING |
+
+设备用例将 4 个输入 Token 分成两块，随后执行两次单步 Decode，分别对照前缀长度 2、4、5、6。关闭前缀缓存、CUDA Graph 和 MTP。对 Qwen3.5-4B 的 K 维度 128 路径，要求各层首次融合单步只转换一次，下一步直接复用。反向转换及可选转置未执行的记录另用合成样本检查，正常设备用例不强制制造算子失败。
+
+[Bash 启动器](../../test/distributed/launch_qwen35_process.sh)在后台执行。第一条只检查 [TP-04D5a](../../project/TODO.md#tp-04d5a) 的合成记录，第二条使用已有的协调器、Worker 与线程对照产物。
+
+```bash
+test/distributed/launch_qwen35_process.sh --recurrent-only --fixtures-only
+test/distributed/launch_qwen35_process.sh --recurrent-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"
+```

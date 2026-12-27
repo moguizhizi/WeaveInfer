@@ -365,7 +365,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04D3a](#tp-04d3a) | [分页 KV 边界记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-kv-boundary) | Python 校验正常记录、数值告警与损坏记录 | 13/13 通过 | 验收成功 | 仅限合成记录，真实设备读写见 TP-04D3 |
 | [TP-04D4](#tp-04d4) | [16.1 线性注意力卷积历史布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 固定窗口校验、短首块和跨块更新及线程对照 | 待编译及设备验证 | 未验收 | 核对各层实际通道和时间顺序、活动窗口占用及相同前缀的线程结果 |
 | [TP-04D4a](#tp-04d4a) | [卷积历史记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-conv-history) | Python 独立还原窗口并识别损坏记录和数值差异 | 19/19 通过 | 验收成功 | 仅限合成记录，真实设备检查见 TP-04D4 |
-| [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已确认优先适配现有 CUDA 算子，已接单请求递归状态 | 待验证 | 未验收 | 核对矩阵内容与实际维度顺序，兼容路径直接读写，必要转换保留原有数值语义 |
+| [TP-04D5](#tp-04d5) | [16.1 线性注意力递归矩阵布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout) | 已接 TP1 递归矩阵校验、融合单步布局复用与线程对照 | 待编译及设备验证 | 未验收 | 按相同逻辑坐标核对各层内容、转置前后位模式和连续融合单步的转换次数 |
+| [TP-04D5a](#tp-04d5a) | [递归矩阵记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-recurrent-layout) | Python 核对布局、正反向转换、数值告警与损坏记录 | 25/25 通过 | 验收成功 | 仅限合成记录，实际设备读写见 TP-04D5 |
 | [TP-04D6](#tp-04d6) | [16.1 请求级缓存索引](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-cache-layout) | 已确认独立维护页映射和两类槽位索引，已接 UUID、代次与单槽上下文 | 待验证 | 未验收 | 按请求、资源代次和层号核对三类缓存位置，批次换序后仍对应原请求及本层 |
 | [TP-04D7](#tp-04d7) | [16.2 三类缓存的有效计算进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认按请求核对三类缓存后推进，逐层检查 KV 位置与线性状态存在性，数值待验证 | 待验证 | 未验收 | 对照每段实际完成范围和三类缓存内容，核对普通 Prefill、分块 Prefill 和 Decode 的有效前缀长度 |
 | [TP-04D8](#tp-04d8) | [16.2 计划、计算与生成进度分开计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress) | 已确认分别记录，已分开计算位置和采样步 | 待验证 | 未验收 | 核对提前提交不推进实际进度，采样只增加生成数，输出 Token 作为输入完成计算后才增加缓存进度 |
@@ -1856,6 +1857,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04d5"></a>
 
 **TP-04D5｜线性注意力递归矩阵布局**　2026-12-26 用户确认[第 16.1 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-layout)。逐层核对实际矩阵形状、数据类型、维度顺序与读写算子的要求。对照相同前缀的参考矩阵，按相同逻辑坐标比较元素，检查布局兼容时不重复转置。若执行路径需要转换，核对转换前后的逻辑矩阵一致。
+
+2026-12-27 补充[单卡递归矩阵的布局切换与对照步骤](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-recurrent-layout)。按模型配置核对每个线性层的 FP16 矩阵和存储容量。设备用例对照两次分块和两次连续 Decode，核对首个融合单步转换及后续复用。
+
+<a id="tp-04d5a"></a>
+
+**TP-04D5a｜递归矩阵记录判定**　2026-12-27 本地 [Python 合成用例](../test/distributed/run_qwen35_recurrent.py)记录 `20261227T092058Z_qwen35_recurrent_e5d36608`，退出码 0。覆盖方阵、非方阵、正反向转置、可选转置未执行、兼容布局复用、只改标记未转置、重复转换、正负零位差异、前缀错配和记录损坏。单元素数值偏差按 WARNING 保留。未执行 C++ 或 GPU 前向。
 
 <a id="tp-04d6"></a>
 

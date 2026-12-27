@@ -20,17 +20,22 @@ BATCHES = (((1, 0, 127), (2, 0, 64)), ((2, 64, 64), (1, 127, 1)),
 LAYERS = "LLFLF"
 
 
-def audit(directory, layers, vocab):
+def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
     """/**
      * 对照进程组逐项回执与 Worker 在前向完成后采集的索引，检查请求和代次隔离。
      * @param directory 只包含一次运行的原始记录。
      * @param layers 模型配置给出的逐层类型。
      * @param vocab 有效词表大小，用于检查 Worker 反馈的 ID。
+     * @param batches 各轮按提交顺序排列的上下文、起点与长度。
+     * @param requests 以本次运行的上下文编号索引请求身份、代次和输入长度。
+     * @param retire 在指定轮次开始前已归还的上下文编号，轮次从零开始。
      * @return 实际核对步数。覆盖错误、身份混淆和引用冲突直接失败。
      */"""
     if not {"L", "F"} == set(layers):
         raise ValueError("invalid layer plan")
-    expected = {f"index_{ctx}_{start}.txt" for batch in BATCHES for ctx, start, _ in batch}
+    if retire is None:
+        retire = {3: 1, 4: 2}
+    expected = {f"index_{ctx}_{start}.txt" for batch in batches for ctx, start, _ in batch}
     if expected != {p.name for p in directory.glob("index_*.txt")}:
         raise ValueError("missing or extra index records")
     results = (directory / "results.txt").read_text().splitlines()
@@ -39,17 +44,16 @@ def audit(directory, layers, vocab):
 
     previous, sampled = {}, {}
     checked = 0
-    for rnd, batch in enumerate(BATCHES):
-        # 第三轮结束后释放请求 1，第四轮结束后释放请求 2。此后原页面允许再次分配。
-        if rnd in (3, 4):
-            del previous[rnd - 2]
+    for rnd, batch in enumerate(batches):
+        if rnd in retire:
+            del previous[retire[rnd]]
         offset = 0
         for ctx, start, count in batch:
             name = f"index_{ctx}_{start}.txt"
             lines = (directory / name).read_text().splitlines()
             if len(lines) != 1 + len(layers):
                 raise ValueError(f"wrong layer count {name}")
-            tag, generation, prompt = REQUESTS[ctx]
+            tag, generation, prompt = requests[ctx]
             end = start + count
             identity = f"{tag:02x}" + "00" * 15
             header = lines[0].split()

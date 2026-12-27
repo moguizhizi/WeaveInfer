@@ -1,4 +1,5 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
 #include "distributed/qwen35_cache_state.h"
@@ -149,6 +150,110 @@ void PageOwnership(const std::string &name) {
     Check(qwen35::ExclusivePagesMatch(owned, refs, free, cached) == valid, "incorrect page ownership result");
 }
 
+/**
+ * 通过正式提交与回填函数模拟迟到完成、换序及末项失败。主机采样替身只返回固定 ID。
+ * @param name 单一检查场景，不创建 CUDA 上下文。
+ */
+void Mapping(const std::string &name) {
+    using namespace sync_worker;
+    const RequestKey a{{1}, 1}, b{{2}, 1};
+    ActiveRequests active;
+    active.emplace(a.uuid, ActiveRequest{{a, 11, 0, {1, 1, 0}}, 128, 0});
+    active.emplace(b.uuid, ActiveRequest{{b, 12, 0, {0, 1, 0}}, 0, std::nullopt});
+    auto first = Item(b, Phase::Prefill, 0, 64, name == "compact" ? 0 : 1);
+    auto last = Item(a, Phase::Decode, 128, 1, 2);
+    if (name == "no_sample") {
+        first.step = 0;
+        const auto segment = PrepareBatch({first}, active);
+        BatchReport partial;
+        partial.items.emplace_back(b, ItemProgress{0, 64, {1, 0, 0}, {}, std::nullopt});
+        const auto replies = FinishBatch(active, segment, std::move(partial), std::nullopt, 8,
+            [](size_t, size_t, ExecutorReply &) -> uint32_t { throw std::runtime_error("unexpected sample"); });
+        Check(!segment.localTokens && replies.size() == 1 && !replies[0].token &&
+              active.at(b.uuid).computed == 64 && !active.at(b.uuid).sample &&
+              active.at(a.uuid).computed == 128 && active.at(a.uuid).sample == 0u, "invalid intermediate result");
+        return;
+    }
+    if (name == "missing_token" || name == "bad_start" || name == "bad_key") {
+        if (name == "missing_token") active.at(a.uuid).sample.reset();
+        if (name == "bad_start") ++last.start;
+        if (name == "bad_key") ++last.key.generation;
+        Reject([&] { PrepareBatch({first, last}, active); });
+        return;
+    }
+
+    const auto submitted = PrepareBatch({first, last}, active);
+    Check(submitted.items[0].context == 12 && submitted.items[1].context == 11 &&
+          submitted.items[1].offset == 64 && submitted.localTokens &&
+          *submitted.localTokens == std::vector<uint32_t>{0}, "wrong submitted context or zero ID");
+    BatchReport report;
+    std::optional<LogitsView> view(std::in_place);
+    auto scores = std::make_shared<std::array<float, 16>>();
+    view->buffer = {std::shared_ptr<const void>(scores, scores->data()), sizeof(*scores), {}};
+    view->stride = view->vocabCount = 8;
+    for (const auto &item : submitted.items) {
+        ItemProgress progress{item.start, item.count, {1, 0, 0}, {}, std::nullopt};
+        if (item.sampleStep) {
+            progress.logitsRow = uint32_t(view->rows.size());
+            view->rows.push_back({item.key, *item.sampleStep});
+        }
+        report.items.emplace_back(item.key, progress);
+    }
+
+    auto &end = report.items.back();
+    if (name == "late_generation") ++active.at(a.uuid).begin.key.generation;
+    else if (name == "late_context") ++active.at(a.uuid).begin.context;
+    else if (name == "advanced") ++active.at(a.uuid).computed;
+    else if (name == "removed") active.erase(a.uuid);
+    else if (name == "executor_error")
+        end.second = ExecutorError{ExecutorCode::COMPUTE_FAILED, ErrorScope::Batch, "last item failed", a};
+    else if (name == "wrong_key") end.first = b;
+    else if (name == "wrong_position") ++std::get<ItemProgress>(end.second).start;
+    else if (name == "wrong_row") std::get<ItemProgress>(end.second).logitsRow = 0;
+    else if (name == "wrong_step") ++view->rows.back().step;
+    else if (name == "wrong_owner") view->rows.back().key = b;
+    else if (name == "truncated") report.items.pop_back();
+    else if (name == "short_scores") --view->buffer.bytes;
+    else Check(name == "reorder" || name == "compact" || name == "sample_error" ||
+               name == "bad_id" || name == "replace_during_sample", "unknown mapping case");
+
+    size_t calls = 0;
+    auto finish = [&] {
+        return FinishBatch(active, submitted, report, view, 8, [&](size_t index, size_t row, ExecutorReply &) {
+            ++calls;
+            if (index == 1 && name == "sample_error") throw std::runtime_error("last sample failed");
+            if (index == 1 && name == "bad_id") return 8u;
+            if (index == 1 && name == "replace_during_sample") ++active.at(a.uuid).begin.key.generation;
+            return uint32_t(row + 3);
+        });
+    };
+    if (name == "reorder" || name == "compact") {
+        const auto replies = finish();
+        const auto &left = active.at(b.uuid);
+        const auto &right = active.at(a.uuid);
+        Check(replies.size() == 2 && left.computed == 64 && right.computed == 129 &&
+              left.begin.usage.pages == 1 && right.begin.usage.pages == 2 &&
+              replies[0].computed == 64 && replies[1].computed == 129 &&
+              left.sample == (first.step ? std::optional<uint32_t>(3) : std::nullopt) &&
+              right.sample == (first.step ? 4u : 3u) && right.sample == replies[1].token, "wrong result mapping");
+        Reject(finish);
+        Check(calls == view->rows.size() && active.at(a.uuid).computed == 129, "duplicate commit");
+        return;
+    }
+
+    Reject(finish);
+    const bool attempted = name == "sample_error" || name == "bad_id" || name == "replace_during_sample";
+    const auto &left = active.at(b.uuid);
+    Check(calls == (attempted ? 2u : 0u) && !left.computed && !left.sample && !left.begin.usage.pages,
+          "partial update of first request");
+    if (name == "removed") Check(!active.count(a.uuid), "removed request recreated");
+    else {
+        const auto &right = active.at(a.uuid);
+        Check(right.computed == (name == "advanced" ? 129u : 128u) && right.sample == 0u &&
+              right.begin.usage.pages == 1, "updated stale request");
+    }
+}
+
 /** 检查旧单项帧兼容性、批次身份、帧边界和响应关联，不启动 Worker。 */
 void Protocol() {
     using namespace weaveinfer::distributed::protocol;
@@ -193,8 +298,9 @@ void Protocol() {
  * @param worker 已有正式 Worker 的路径。
  * @param model 稠密单卡 FP16 模型目录。
  * @param path 由检查器独占的逐项进度和采样 ID 文件。
+ * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  */
-void Exercise(const char *worker, const char *model, const char *path) {
+void Exercise(const char *worker, const char *model, const char *path, bool compare = false) {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
@@ -223,7 +329,7 @@ void Exercise(const char *worker, const char *model, const char *path) {
     };
     auto end = [&](RequestKey key) {
         ExecutorCommand cmd{ExecutorOp::EndRequest, key};
-        cmd.reason = FinishReason::CANCELLED;
+        cmd.reason = compare ? FinishReason::LENGTH : FinishReason::CANCELLED;
         group.ExecuteModel(cmd);
     };
     auto usage = [&](uint32_t slots, uint32_t pages) {
@@ -248,12 +354,23 @@ void Exercise(const char *worker, const char *model, const char *path) {
 
     const RequestKey a{{1}, 1}, b{{2}, 1}, again{{1}, 2};
     begin(a, 1000, 127);
-    begin(b, 2000, 128);
-    batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 64, 0)});
-    batch({Item(b, Phase::Prefill, 64, 64, 1), Item(a, Phase::Decode, 127, 1, 2)});
-    batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 128, 1, 2)});
-    usage(2, 4);
-    end(a);
+    if (compare) {
+        batch({Item(a, Phase::Prefill, 0, 127, 1)});
+        begin(b, 2000, 128);
+        batch({Item(b, Phase::Prefill, 0, 64, 0), Item(a, Phase::Decode, 127, 1, 2)});
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Prefill, 64, 64, 1)});
+        usage(2, 3);
+        end(a);
+        usage(1, 1);
+        batch({Item(b, Phase::Decode, 128, 1, 2)});
+    } else {
+        begin(b, 2000, 128);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 64, 0)});
+        batch({Item(b, Phase::Prefill, 64, 64, 1), Item(a, Phase::Decode, 127, 1, 2)});
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 128, 1, 2)});
+        usage(2, 4);
+        end(a);
+    }
     usage(1, 2);
     begin(again, 3000, 127);
     end(a);
@@ -264,6 +381,23 @@ void Exercise(const char *worker, const char *model, const char *path) {
     batch({Item(again, Phase::Decode, 127, 1, 2)});
     end(again);
     usage(0, 0);
+    if (compare) {
+        for (uint8_t tag : {4, 5, 6}) {
+            const RequestKey solo{{tag}, 1};
+            const uint32_t length = tag == 5 ? 128 : 127;
+            begin(solo, (tag - 3) * 1000, length);
+            if (tag == 5) {
+                batch({Item(solo, Phase::Prefill, 0, 64, 0)});
+                batch({Item(solo, Phase::Prefill, 64, 64, 1)});
+            } else {
+                batch({Item(solo, Phase::Prefill, 0, length, 1)});
+            }
+            batch({Item(solo, Phase::Decode, length, 1, 2)});
+            if (tag != 6) batch({Item(solo, Phase::Decode, length + 1, 1, 3)});
+            end(solo);
+            usage(0, 0);
+        }
+    }
     group.ExecuteModel({ExecutorOp::UnloadModel});
     group.Stop();
     out.close();
@@ -272,6 +406,16 @@ void Exercise(const char *worker, const char *model, const char *path) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--mapping") {
+            Mapping(argv[2]);
+            std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 5 && std::string(argv[1]) == "--batch-isolation") {
+            Exercise(argv[2], argv[3], argv[4], true);
+            std::cout << "QWEN35_BATCH_PASS\n";
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--page-ownership") {
             PageOwnership(argv[2]);
             std::cout << "QWEN35_OWNERSHIP_PASS " << argv[2] << '\n';

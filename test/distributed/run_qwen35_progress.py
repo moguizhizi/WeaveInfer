@@ -62,6 +62,23 @@ def tensor(stream, fmt, expected, shape, where, *, allow_vk=False):
     return values.reshape(shape)
 
 
+def cache_parts(kind, layer, end, kv, channels, matrix):
+    """/**
+     * 按模型层类型列出当前有效缓存的文件头和 FP16 逻辑形状。
+     * @param kind 全注意力 F 或线性注意力 L。
+     * @param layer 从零开始的模型层号。
+     * @param end 已计算的前缀长度，单位为 Token。
+     * @param kv 本卡 KV 头数和头维度。
+     * @param channels 卷积通道数，窗口长度为四。
+     * @param matrix 递归状态的逻辑形状 [头,K,V]。
+     * @return 按设备记录顺序排列的各分量描述。
+     */"""
+    if kind == "F":
+        return [(label, KV, (layer, end, n, *kv), (end, *kv)) for n, label in enumerate(("K", "V"))]
+    return [("conv", CONV, (layer, end, channels, 4), (channels, 4)),
+            ("state", MATRIX, (layer, end, *matrix, 0), matrix)]
+
+
 def audit(directory, layout, results):
     """/**
      * 按实际执行输入核对每段的三类缓存，参考端从零开始整段前向。
@@ -110,13 +127,7 @@ def audit(directory, layout, results):
                 raise ValueError(f"wrong input tokens {name}")
 
             for layer, kind in enumerate(layers):
-                if kind == "F":
-                    parts = [(label, KV, (layer, end, n, *kv), (end, *kv))
-                             for n, label in enumerate(("K", "V"))]
-                else:
-                    parts = [("conv", CONV, (layer, end, channels, 4), (channels, 4)),
-                             ("state", MATRIX, (layer, end, *matrix, 0), matrix)]
-                for label, fmt, header, shape in parts:
+                for label, fmt, header, shape in cache_parts(kind, layer, end, kv, channels, matrix):
                     where = f"{name} layer={layer} {label} shape={shape}"
                     actual = tensor(proc, fmt, header, shape, where, allow_vk=label == "state")
                     target = tensor(thread, fmt, header, shape, "reference " + where)

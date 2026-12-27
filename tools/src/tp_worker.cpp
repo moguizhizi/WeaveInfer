@@ -1041,7 +1041,11 @@ int main(int argc, char **argv) {
             const auto deadline = Clock::now() + responseTimeout;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             if (allowAhead) {
-                previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);
+                const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
+                                                    deadline, probe);
+                if (probe && blocked)
+                    std::fprintf(stderr, "WEAVEINFER_REPLY saturated %llu\n", static_cast<unsigned long long>(sequence));
                 if (previous.Pending() && !queued) {
                     Message next{};
                     if (previous.ReceiveOrDrain(next)) {

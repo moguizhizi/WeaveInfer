@@ -418,13 +418,37 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 }
 } // namespace
 
+bool TestReplyPressure() {
+    static const bool enabled = [] {
+        const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        const auto *probe = std::getenv("WEAVEINFER_TEST_REPLY_PRESSURE");
+        return trace && probe && std::strcmp(trace, "1") == 0 && std::strcmp(probe, "1") == 0;
+    }();
+    return enabled;
+}
+
+/**
+ * 仅在续算已发出的压力测试中等待首字节并暂缓读取，避免小帧被立即排空。
+ * @param fd 正式 Worker 套接字，不读写或替换任何帧。
+ * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 20 毫秒。
+ */
+void HoldReplyReader(int fd, Deadline deadline) {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+    if (ms <= 0) return;
+    pollfd item{fd, POLLIN, 0};
+    if (poll(&item, 1, int(std::min<int64_t>(ms, 1000))) == 1 && item.revents == POLLIN)
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
+}
+
 /**
  * 提交一帧本卡计算结果，快路径一次写完头和消息体。禁止覆盖尚在回传的前序结果。
  * @param connection 当前 Worker 的流式控制连接，生命周期长于本次发送。
  * @param reply 仅接受公共执行应答，调用后原消息可立即销毁。
  * @param until 单调时钟下的绝对写入时限，超时沿用 Worker 会话隔离。
+ * @param pressureProbe 仅限独立测试会话。缩小本连接发送缓冲并逐字节写入原帧直到受阻。
+ * @return 只有 send 实际返回 EAGAIN 或 EWOULDBLOCK 时返回真。剩余数据仍由 Pending 判断。
  */
-void PendingReply::Start(int connection, const Message &reply, Deadline until) {
+bool PendingReply::Start(int connection, const Message &reply, Deadline until, bool pressureProbe) {
     if (Pending() || connection < 0 || reply.kind != Kind::ExecutorReply || reply.payload.empty())
         throw std::logic_error("invalid pending worker reply");
     auto frame = Header(reply);
@@ -433,16 +457,28 @@ void PendingReply::Start(int connection, const Message &reply, Deadline until) {
     sent = 0;
     fd = connection;
     deadline = until;
-    Progress();
+    if (!pressureProbe) return !Progress();
+
+    const int limit = 4096;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &limit, sizeof(limit)) != 0)
+        throw std::runtime_error("cannot constrain worker reply buffer");
+    while (Pending()) {
+        if (!Progress(true)) return true;
+    }
+    return false;
 }
 
-void PendingReply::Progress() {
-    if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
-    const auto n = send(fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+bool PendingReply::Progress(bool fragment) {
+    ssize_t n;
+    do {
+        if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
+        n = send(fd, bytes.data() + sent, fragment ? 1 : bytes.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return false;
     if (n <= 0) throw std::runtime_error("process TP worker reply failed");
     sent += size_t(n);
     if (sent == bytes.size()) bytes.clear();
+    return true;
 }
 
 void PendingReply::Drain() {

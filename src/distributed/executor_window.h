@@ -36,6 +36,7 @@ inline BatchWindow::Tail ExchangeWindow(int fd, WaitContext watch, uint64_t &seq
             const auto seq = ++sequence;
             // 同一次唤醒携带的撤销位和计划原子交付，避免 Worker 抢先执行已失效的位置。
             Send(fd, {Kind::ExecutorCommand, session, seq, EncodePlans(tail, true, delta)}, deadline, &watch);
+            if (tail.size() > 1 && TestReplyPressure()) HoldReplyReader(fd, deadline);
             return;
         }
         if (delta) {

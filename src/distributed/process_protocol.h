@@ -92,8 +92,8 @@ class PendingReply {
     Deadline deadline{}; ///< 首次发送前确定，执行续算不会重置该时限。
     int fd = -1; ///< 仅在帧未完成期间借用 Worker 的控制连接，不负责关闭。
 
-    /** 尝试一次非阻塞写入，未就绪时保留原偏移。 */
-    void Progress();
+    /** 尝试非阻塞写入，只有内核明确报告暂不可写时返回假。 */
+    bool Progress(bool fragment = false);
 
 public:
     PendingReply() = default;
@@ -101,12 +101,17 @@ public:
     PendingReply &operator=(const PendingReply &) = delete;
     bool Pending() const { return !bytes.empty(); }
     /** 将完整结果复制到独立缓冲并尝试发送，不等待对端读取。 */
-    void Start(int connection, const Message &reply, Deadline until);
+    bool Start(int connection, const Message &reply, Deadline until, bool pressureProbe = false);
     /** 仅在没有已排队的续算时调用，接收先到达的下一帧或写完上一轮结果。 */
     bool ReceiveOrDrain(Message &incoming);
     /** 发送下一个应答之前按原时限写完上一帧，禁止交错两个消息体。 */
     void Drain();
 };
+
+/** 仅在进度跟踪与独立故障注入同时启用时，对多请求续算制造写端压力。 */
+bool TestReplyPressure();
+/** 诊断模式下短暂延迟读端，保持原事务时限和校验不变。 */
+void HoldReplyReader(int fd, Deadline deadline);
 
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
 /** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */

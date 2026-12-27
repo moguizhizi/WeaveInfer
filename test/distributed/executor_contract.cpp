@@ -929,6 +929,83 @@ void CheckPhase(const std::string &name) {
 }
 
 /**
+ * 检查初始化协议只在重新分配且已生成输出后附加步数，旧帧不受影响。
+ * @param name 指定首次初始化、历史内容、非法进度、损坏消息或回执错配。
+ */
+void CheckHistory(const std::string &name) {
+    RequestLifecycle request({1}, 1, 3);
+    const std::vector<uint32_t> prompt{4, 5, 6};
+    request.Enqueue();
+    Reject([&] { PlanGenerationBegin(request, prompt, {}, 6); });
+    request.Admit();
+    const auto first = PlanGenerationBegin(request, prompt, {}, 6);
+    const auto key = first.key;
+    request.AllocationSubmitted(key, 0);
+    Reject([&] { PlanGenerationBegin(request, prompt, {}, 6); });
+    request.Allocated(key, 0);
+    if (name == "history_initial") {
+        const auto bytes = EncodeCommand(first);
+        Require(bytes.size() == 36 + 4 * prompt.size());
+        const auto decoded = DecodeCommand(bytes);
+        Require(decoded.prompt == prompt && !decoded.step && decoded.key == key && decoded.capacity == 6);
+        auto invalid = first;
+        invalid.step = 1;
+        Reject([&] { EncodeCommand(invalid); });
+        auto suffix = bytes;
+        Put64(suffix, 1);
+        Reject([&] { DecodeCommand(suffix); });
+        return;
+    }
+
+    const std::vector<uint32_t> accepted{0, 7};
+    for (size_t i = 0; i < accepted.size(); ++i) {
+        const auto cmd = PlanGenerationStep(request, 3, false);
+        request.Execute(key, 0, cmd.phase);
+        request.Submitted(cmd);
+        Require(request.ForwardCompleted(cmd, cmd.start + cmd.count) && request.Sampled(key, i + 1));
+    }
+    request.Preempt(key);
+    request.Quiescent(key, 0);
+    Require(request.Released(key, 0));
+    request.Admit();
+    const auto begin = PlanGenerationBegin(request, prompt, accepted, 6);
+    const auto bytes = EncodeCommand(begin);
+    const auto decoded = DecodeCommand(bytes);
+    if (name == "history_input") {
+        Require(bytes.size() == 36 + 5 * 4 + 8 && decoded.key == request.Key() && decoded.key.generation == 2);
+        Require(decoded.prompt == std::vector<uint32_t>({4, 5, 6, 0, 7}) && decoded.step == 2 && decoded.capacity == 6);
+        Require(request.Counts().computed == 0 && request.Counts().generated == 2);
+    } else if (name == "history_count") {
+        Reject([&] { PlanGenerationBegin(request, prompt, {0}, 6); });
+        Reject([&] { PlanGenerationBegin(request, {4, 5, 6, 0}, {7}, 6); });
+        Reject([&] { PlanGenerationBegin(request, prompt, accepted, 4); });
+        auto invalid = begin;
+        invalid.step = invalid.prompt.size();
+        Reject([&] { EncodeCommand(invalid); });
+    } else if (name == "history_wire") {
+        auto damaged = bytes;
+        damaged.pop_back();
+        Reject([&] { DecodeCommand(damaged); });
+        damaged = bytes;
+        damaged.push_back(0);
+        Reject([&] { DecodeCommand(damaged); });
+        for (const uint64_t invalid : {0u, 5u, 6u}) {
+            damaged.resize(bytes.size() - 8);
+            Put64(damaged, invalid);
+            Reject([&] { DecodeCommand(damaged); });
+        }
+    } else {
+        Require(name == "history_receipt");
+        const auto reply = EncodeReply(decoded, ExecutorReply{16, 0, 0, {0, 1, 0}});
+        Require(DecodeReply(begin, reply).usage.slots == 1);
+        auto other = begin;
+        --other.step;
+        Reject([&] { DecodeReply(other, reply); });
+        Reject([&] { DecodeReply(first, reply); });
+    }
+}
+
+/**
  * 驱动普通生成的正式计划与状态模块，核对安全点、两种资源处理方式和续算步号。
  * @param name 指定分块、保留、重算、迟到确认或等待期间终止场景，不模拟设备计算。
  */
@@ -980,6 +1057,7 @@ void CheckPreemption(const std::string &name) {
         request.ConfirmRetained(original, 1, before.computed, before.generated);
         request.Admit();
         Require(!request.CurrentPhase() && request.Key() == original);
+        Reject([&] { PlanGenerationBegin(request, {4, 5, 6}, {}, 6); });
         const auto next = PlanGenerationStep(request, 4, false);
         Require(next.start == before.computed && next.count == 1 && next.step == before.generated + 1 &&
                 next.phase == (partial ? Phase::Prefill : Phase::Decode));
@@ -1053,6 +1131,7 @@ void CheckPreemption(const std::string &name) {
 
 /** 使用正式编解码器和生命周期模块检查边界，失败时由外部报告按用例归档。 */
 void Run(const std::string &name) {
+    if (name.rfind("history_", 0) == 0) return CheckHistory(name);
     if (name.rfind("preempt_", 0) == 0) return CheckPreemption(name);
     if (name.rfind("phase_", 0) == 0) return CheckPhase(name);
     if (name == "allocation_split" || name == "allocation_fused")

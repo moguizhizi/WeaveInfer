@@ -21,6 +21,7 @@ HOST = (
     "phase_direct", "phase_bounds", "phase_opening", "phase_decode", "phase_ahead",
     "preempt_retain", "preempt_chunk", "preempt_stale", "preempt_cancel", "preempt_lost",
     "preempt_prefix", "preempt_cold",
+    "history_initial", "history_input", "history_count", "history_wire", "history_receipt",
 )
 # 每个有效报告分别核对触发收尾的原因和上层异常。非法报告不能进入普通取消路径。
 VALID = {

@@ -1432,3 +1432,18 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [主机检查器](../../tools/src/tp_check.cpp)，C++ 与[报告检查](../../test/distributed/run_replica_control.py)，Python | C++ 用合成回执驱动正式编解码、调度器与生命周期。Python 分别检查参与卡数、故障位置、重入和释放次数。用 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 选择 `--replica-control-only`，加 `--fixtures-only` 或 `--build <已有构建目录>` 分开验证 |
 
 [报告判定](../../project/TODO.md#tp-04ab2d)与[主机调度用例](../../project/TODO.md#tp-04ab2e)分开验收。这里仅接入副本控制逻辑。多卡预热与真实进程入口尚未开放，实卡回收、故障恢复和提前续算仍需单独验证。
+
+<a id="tp-warmup-slots"></a>
+
+### 7.10 普通 TP 预热前确认各卡并发槽位
+
+假设同一副本申请四个并发槽位，Rank 2 确认能容纳单请求和基础 KV 池，但无法容纳额外状态。若 Rank 2 直接向协调器返回，其他卡可能已经开始等待它参与预热的集合通信。以下检查只在多卡且申请多个槽位时执行一次。
+
+| 模块与语言 | 职责 |
+| --- | --- |
+| [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 每卡独立读取分片规划、核算权重、最低 KV 容量、状态池与批次工作区。明确缺少额外槽位的卡直接提交不足编号。其他卡继续本地加载及权重校验，直到首次联合预热前才参加同一次确认 |
+| [Worker 通信](../../src/distributed/worker_collective.h)，C++ 调用 CUDA Runtime 和 NCCL | 借用本组通信句柄。槽位不足时提交 Rank，否则提交组大小。对一个 32 位无符号整数取最小值，在本次加载流上确认结果和临时空间释放。正常计算不重复执行 |
+| [协调器](../../src/distributed/weight_validation.cpp)，C++ | 全组收到相同的首个不足编号后，各自返回固定槽位不足，禁止进入模型预热。沿用现有容量回执及进程回收流程。设备或通信异常不能按槽位不足重试 |
+| [设备检查器](../../test/distributed/warmup_slots_check.cpp)，C++ 调用 CUDA Runtime 和 NCCL，与 [Python 判定器](../../test/distributed/run_warmup_slots.py) | 覆盖 TP1、TP2、TP4 各卡充足与不足的全部分布。若全部满足，再用每卡编号加一做求和，检查下一次集合通信结果。没有获得许可时必须没有求和结果 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 选择 `--warmup-slots-only`。[合成报告](../../project/TODO.md#tp-04l23h)使用 `--fixtures-only`。[设备确认](../../project/TODO.md#tp-04l23i)使用 `--build <已有构建目录> --architecture <编译架构> --devices 0,1,2,3`。本项覆盖执行器进入预热的条件。真实多卡模型加载和生成仍需接通进程组与服务入口并单独验收。

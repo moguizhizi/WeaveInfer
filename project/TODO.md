@@ -556,6 +556,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 单卡加载与卸载已接，在线变化待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
 | [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接逐卡等于放行、超过拒绝，多卡入口待接 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
 | [TP-04L23g](#tp-04l23g) | 副本逐卡容量与预热失败回执 | [已接 8 个 C++ 主机用例](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity) | 待编译及运行 | 未验收 | TP2、TP4 核对容量来源、需求边界、预热不足与协议或分片错误的处理 |
+| [TP-04L23h](#tp-04l23h) | 预热槽位裁决报告检查 | Python 合成记录 | 28/28 通过 | 验收成功 | 仅检查逐卡报告及异常识别 |
+| [TP-04L23i](#tp-04l23i) | 多槽位预热前的组内容量确认 | [已接执行器与 NCCL 裁决](../docs/tp/IMPLEMENTATION_PLAN.md#tp-warmup-slots) | 待编译及 GPU 验证 | 未验收 | TP1、TP2、TP4 共 22 种分布。逐卡核对首个槽位不足编号，只有全组可用才执行下一次归约 |
 | [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡首次入队前检查已接，容量变更复查待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
@@ -2805,6 +2807,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l23g"></a>
 
 **TP-04L23g｜副本逐卡容量与预热失败回执**　[主机检查器](../test/distributed/qwen35_validation.cpp)沿用 [TP-04C8f](#tp-04c8f) 的 25 项，新增各卡需求不同、恰好相等、超过一页、漏报上限、非根卡预热不足、固定槽位不足、容量与权重错误并存和错误槽数回显，共 33 项主机用例。2026-12-27 后台 `20261227T225002Z_qwen35_validation_647fb671` 仅检查 10 组 Python 输入文件，退出码 0，不计作主机或设备验收。
+
+<a id="tp-04l23h"></a>
+
+**TP-04L23h｜预热槽位裁决报告检查**　2026-12-27 本地后台 `20261227T230656Z_warmup_slots_e1111a26` 核对 22 种模拟分布及缺行、错卡、错判、违规继续、错误输入标记和执行失败 6 种故障。范围限 [Python 判定器](../test/distributed/run_warmup_slots.py)。
+
+<a id="tp-04l23i"></a>
+
+**TP-04L23i｜多槽位预热前的组内容量确认**　[设备检查器](../test/distributed/warmup_slots_check.cpp)调用正式槽位裁决，按[预热流程](../docs/tp/IMPLEMENTATION_PLAN.md#tp-warmup-slots)验证单卡本地结果、双卡和四卡集合通信以及裁决后允许执行的归约。额外槽位不足不能只缩小 Prefill 块，实际模型预热失败重启另验。
 
 <a id="tp-04l24"></a>
 

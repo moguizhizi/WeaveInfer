@@ -10,6 +10,7 @@
 #include "qwen35_cache_state.h"
 #include "qwen35_conv_history.h"
 #include "qwen35_paged_kv.h"
+#include "qwen35_state_slots.h"
 #include "qwen35_weights.h"
 #include "release_history.h"
 #include "startup_cache.h"
@@ -377,7 +378,7 @@ class DenseExecutor final : public IModelExecutor {
     std::function<void(uint8_t *, size_t)> intersectPrefixes; ///< 仅启用前缀的多卡实例借用，随模型卸载清空。
     qwen35::SnapshotPolicy policy;      ///< 在本次模型加载时按实际页长确定，禁用缓存时不使用。
 
-    /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
+    /** 当前请求代次独占一个本卡状态槽。确认设备停止访问后才可销毁并解除分页缓存引用。 */
     struct Request {
         BeginParams params;        ///< 持有 Prompt，直到收尾完成。
         std::shared_ptr<hicache::Request> hostAccess; ///< 持有本代主机访问记录，不持有设备数据。
@@ -389,7 +390,7 @@ class DenseExecutor final : public IModelExecutor {
         bool saved{};              ///< 本代是否已经成功发布过快照，用于按页间隔的首次保存。
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
-        ResponseContext cache;     ///< 每层分别持有 KV 或卷积历史及递归状态。
+        qwen35::DenseStateSlots::Lease cache; ///< 持有成对的卷积与递归状态和对应的 KV 页描述符。
         qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
         uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
@@ -431,6 +432,7 @@ class DenseExecutor final : public IModelExecutor {
     uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
     uint32_t evictSnapshot{};             ///< 索引诊断中只淘汰一次本卡指定位置的新快照。零表示禁用或已完成。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
+    std::unique_ptr<qwen35::DenseStateSlots> stateSlots; ///< 仅本卡使用，所有请求归还后才随模型卸载。
     std::map<RequestId, std::unique_ptr<Request>> active;  ///< 按 UUID 查找，代次和槽位须另行核对。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
     ReleaseHistory released;              ///< 本卡已核实的各代次回执，定时清理，不持有设备存储。
@@ -467,18 +469,23 @@ class DenseExecutor final : public IModelExecutor {
 
     /** 确认全注意力缓存能共用本轮 Decode 索引，线性层已产生两份设备状态。 */
     bool CacheReady(Request &request, uint32_t end) const {
-        const auto &layers = request.cache.pastKeyValues;
+        if (!stateSlots->Owns(request.cache, request.params.key, request.handle)) return false;
+        const auto &layers = request.cache->layers;
         if (!end || layers.size() != plan.layerPlanId.size()) return false;
+        uint64_t historyLeft = plan.convolution.perSlot, stateLeft = plan.recurrent.perSlot;
         const std::vector<int> *decodePages = nullptr;
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto &[key, value] = layers[i];
             if (model->IsLinearAttentionLayer(int(i))) {
-                if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) || key.cudaData == value.cudaData)
-                    return false;
+                if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) || key.cudaData == value.cudaData ||
+                    key.isFake || value.isFake || key.cudaDataBorrowed || value.cudaDataBorrowed ||
+                    key.expansionBytes > historyLeft || value.expansionBytes > stateLeft) return false;
+                historyLeft -= key.expansionBytes;
+                stateLeft -= value.expansionBytes;
                 for (const auto &entry : active) {
                     const auto &peer = *entry.second;
                     if (&peer == &request || !peer.position.Confirmed()) continue;
-                    const auto &[conv, state] = peer.cache.pastKeyValues[i];
+                    const auto &[conv, state] = peer.cache->layers[i];
                     if (key.cudaData == conv.cudaData || key.cudaData == state.cudaData ||
                         value.cudaData == conv.cudaData || value.cudaData == state.cudaData) return false;
                 }
@@ -493,7 +500,7 @@ class DenseExecutor final : public IModelExecutor {
                 (decodePages && key.pageIndex != *decodePages)) return false;
             decodePages = &key.pageIndex;
         }
-        if (!decodePages || decodePages->size() < request.pages.size() ||
+        if (historyLeft || stateLeft || !decodePages || decodePages->size() < request.pages.size() ||
             !std::equal(request.pages.begin(), request.pages.end(), decodePages->begin())) return false;
         if (request.readOnly > end / kvLayout.pageLen) return false;
         for (const auto &entry : active) {
@@ -513,13 +520,14 @@ class DenseExecutor final : public IModelExecutor {
      * @return 仅当有效进度、线性状态归属及每个 K、V 页池的引用一致时返回 true。
      */
     bool CheckOwnership(bool checkEmpty, const Request *pending = nullptr) const {
-        if (kvLayout.pageLen <= 0) return false;
+        if (kvLayout.pageLen <= 0 || !stateSlots) return false;
         std::vector<int> owned;
         std::unordered_set<const void *> privateBuffers;
         if (pending) {
+            if (!stateSlots->Owns(pending->cache, pending->params.key, pending->handle)) return false;
             if (!prefixes || !pending->selectedPrefix || pending->position.Confirmed() ||
                 !pending->pages.empty() || active.count(pending->params.key.uuid)) return false;
-            const auto &layers = pending->cache.pastKeyValues;
+            const auto &layers = pending->cache->layers;
             if (layers.size() != plan.layerPlanId.size()) return false;
             for (size_t i = 0; i < layers.size(); ++i) {
                 const auto &[key, value] = layers[i];
@@ -542,8 +550,9 @@ class DenseExecutor final : public IModelExecutor {
 
         for (const auto &entry : active) {
             const auto &request = *entry.second;
+            if (!stateSlots->Owns(request.cache, request.params.key, request.handle)) return false;
             const auto end = request.position.Confirmed();
-            const auto &layers = request.cache.pastKeyValues;
+            const auto &layers = request.cache->layers;
             if (!request.position.UsableAt(end) || layers.size() != plan.layerPlanId.size() ||
                 request.pages.size() != (end + kvLayout.pageLen - 1) / kvLayout.pageLen ||
                 request.readOnly > end / kvLayout.pageLen || (prefixes && request.inputs.size() != end)) return false;
@@ -638,7 +647,7 @@ class DenseExecutor final : public IModelExecutor {
             for (const auto &entry : active) {
                 const auto &request = *entry.second;
                 if (!request.position.Confirmed()) continue;
-                const auto &[history, state] = request.cache.pastKeyValues[i];
+                const auto &[history, state] = request.cache->layers[i];
                 if (!add(history, storage.convolution) || !add(state, storage.recurrent)) return std::nullopt;
             }
             if (prefixes) {
@@ -797,7 +806,7 @@ class DenseExecutor final : public IModelExecutor {
         isolated = true;
         if (!RestoreDeviceIdle() || !CheckOwnership(true, &req))
             throw std::runtime_error("unconfirmed restore allocation ownership");
-        auto &layers = req.cache.pastKeyValues;
+        auto &layers = req.cache->layers;
         size_t parts = 0;
         for (size_t i = 0; i < layers.size(); ++i) {
             for (auto *part : {&layers[i].first, &layers[i].second}) {
@@ -828,7 +837,7 @@ class DenseExecutor final : public IModelExecutor {
     /** 在完整快照发布或选择性写穿的二次命中时备份，原始输入不包含已接受的生成位置。 */
     void BackupPrefix(const Request &req) const {
         auto flags = std::make_shared<Transposes>();
-        auto parts = LinearParts(req.cache.pastKeyValues, flags.get());
+        auto parts = LinearParts(req.cache->layers, flags.get());
         host->Save(req.hostAccess, req.inputs, req.pages, req.params.input->size() - req.params.accepted,
                    std::move(parts), std::move(flags));
     }
@@ -880,7 +889,7 @@ class DenseExecutor final : public IModelExecutor {
             expireClaim = 0;
             return;
         }
-        auto &layers = req.cache.pastKeyValues;
+        auto &layers = req.cache->layers;
         std::vector<Data *> targets;
         for (size_t i = 0; i < layers.size(); ++i) {
             if (model->IsLinearAttentionLayer(int(i))) continue;
@@ -958,7 +967,7 @@ class DenseExecutor final : public IModelExecutor {
         if (prefixes->Publish(req.handle, req.inputs, req.pages, [&] {
                 auto copy = std::make_unique<Layers>(plan.layerPlanId.size());
                 try {
-                    CopyLinear(req.cache.pastKeyValues, *copy);
+                    CopyLinear(req.cache->layers, *copy);
                 } catch (...) {
                     // 只在设备已停止访问时析构临时副本，否则交给故障进程退出回收。
                     if (cudaDeviceSynchronize() != cudaSuccess) copy.release();
@@ -988,6 +997,10 @@ class DenseExecutor final : public IModelExecutor {
             return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown request", key};
         if (!(key == found->second->params.key))
             return ExecutorError{Code::GENERATION_MISMATCH, Scope::Request, "stale generation", key};
+        if (!stateSlots->Owns(found->second->cache, key, found->second->handle)) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "stale Qwen3.5 state slot", key};
+        }
         return found->second.get();
     }
 
@@ -1203,6 +1216,7 @@ public:
             } else {
                 exclusivePools = std::move(pools);
             }
+            stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             plan = info;
             embedding = std::move(lookup);
             owner = std::move(loaded);
@@ -1258,7 +1272,7 @@ public:
             }
             const auto retired = old.handle;
             active.erase(it);
-            if (!CheckOwnership(true)) {
+            if (stateSlots->Used() != active.size() || !CheckOwnership(true)) {
                 isolated = true;
                 return ExecutorError{Code::RELEASE_FAILED, Scope::Worker, "unconfirmed prefix rollback", p.key};
             }
@@ -1291,10 +1305,14 @@ public:
         next->params = std::move(p);
         next->handle = ++serial;
         if (host) next->hostAccess = host->Begin();
-        next->cache.Init(model->block_cnt, DataType::FLOAT16, DataType::FLOAT16);
+        next->cache = stateSlots->Acquire(next->params.key, next->handle, plan.layerPlanId.size());
+        if (!next->cache) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent Qwen3.5 state slots", next->params.key};
+        }
         if (!indexTraceDir.empty()) {
-            for (size_t i = 0; i < next->cache.pastKeyValues.size(); ++i) {
-                const auto &kv = next->cache.pastKeyValues[i];
+            for (size_t i = 0; i < next->cache->layers.size(); ++i) {
+                const auto &kv = next->cache->layers[i];
                 next->traceSlots.emplace(&kv.first, 2 * i);
                 next->traceSlots.emplace(&kv.second, 2 * i + 1);
             }
@@ -1346,8 +1364,8 @@ private:
         WriteRequestId(record, request.params.key.uuid);
         record << ' ' << request.params.key.generation << ' ' << request.handle << ' ' << item.offset
                << ' ' << item.start << ' ' << item.count << ' ' << token << '\n';
-        for (size_t i = 0; i < request.cache.pastKeyValues.size(); ++i) {
-            const auto &[key, value] = request.cache.pastKeyValues[i];
+        for (size_t i = 0; i < request.cache->layers.size(); ++i) {
+            const auto &[key, value] = request.cache->layers[i];
             record << i;
             if (key.isLinearAttention) {
                 record << " L " << request.traceSlots.at(&key) << ' ' << request.traceSlots.at(&value);
@@ -1364,8 +1382,8 @@ private:
         WriteIndexRecord(path, record.str());
         if (tracePageRoom) {
             std::ostringstream room;
-            for (size_t i = 0; i < request.cache.pastKeyValues.size(); ++i) {
-                const auto &[key, value] = request.cache.pastKeyValues[i];
+            for (size_t i = 0; i < request.cache->layers.size(); ++i) {
+                const auto &[key, value] = request.cache->layers[i];
                 if (key.isLinearAttention) continue;
                 if (!key.pagedKVCacheData || !value.pagedKVCacheData || key.pagedKVCacheData == value.pagedKVCacheData)
                     throw std::runtime_error("invalid traced KV pools");
@@ -1411,8 +1429,8 @@ private:
         write(range, sizeof(range));
         write(ids.data(), ids.size() * sizeof(uint32_t));
 
-        for (size_t i = 0; i < req.cache.pastKeyValues.size(); ++i) {
-            const auto &[k, v] = req.cache.pastKeyValues[i];
+        for (size_t i = 0; i < req.cache->layers.size(); ++i) {
+            const auto &[k, v] = req.cache->layers[i];
             if (k.isLinearAttention) {
                 const uint64_t conv[] = {i, end, uint64_t(convLayout.channels), uint64_t(convLayout.window)};
                 write(conv, sizeof(conv));
@@ -1542,7 +1560,7 @@ private:
 
             req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
-                model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace, item.decodeToken);
+                model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace, item.decodeToken);
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                                logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabCount))
@@ -1575,7 +1593,7 @@ private:
                     const size_t width = size_t(kvLayout.heads) * kvLayout.width;
                     for (int i = 0; i < model->block_cnt; ++i) {
                         if (model->IsLinearAttentionLayer(i)) continue;
-                        const auto &key = req.cache.pastKeyValues[i].first;
+                        const auto &key = req.cache->layers[i].first;
                         const auto *pool = key.pagedKVCacheData;
                         for (uint32_t pos = item.start; pos < end; ++pos) {
                             const auto page = key.pageIndex.at(pos / kvLayout.pageLen);
@@ -1590,7 +1608,7 @@ private:
                 if (probe) {
                     for (int i = 0; i < model->block_cnt; ++i) {
                         if (model->IsLinearAttentionLayer(i)) continue;
-                        const auto &[key, value] = req.cache.pastKeyValues[i];
+                        const auto &[key, value] = req.cache->layers[i];
                         probe->AfterAppend(i, false, key);
                         probe->AfterAppend(i, true, value);
                     }
@@ -1782,11 +1800,12 @@ private:
             auto &list = i < current->readOnly ? info.detached : info.returned;
             list.push_back({kPagePool, uint64_t(current->pages[i])});
         }
+        const auto slot = current->cache->index;
         active.erase(request.uuid);
-        if (pages && !CheckOwnership(true)) {
+        if (stateSlots->Used() != active.size() || (pages && !CheckOwnership(true))) {
             isolated = true;
             return ExecutorError{Code::RELEASE_FAILED, Scope::Worker,
-                                 "unconfirmed per-request KV release", request};
+                                 "unconfirmed per-request cache release", request};
         }
 
         ReportPageRoom(info);
@@ -1810,6 +1829,13 @@ private:
                 }
             }
             WriteIndexRecord(indexTraceDir + "/ownership_" + std::to_string(handle) + ".txt", record.str());
+
+            // 仅输出已核实的槽号、有效进度及归还后的占用，不传递设备地址。
+            std::ostringstream slots;
+            WriteRequestId(slots, request.uuid);
+            slots << ' ' << request.generation << ' ' << handle << ' ' << slot << ' ' << confirmed
+                  << ' ' << stateSlots->Used() << ' ' << plan.capacity.slots << '\n';
+            WriteIndexRecord(indexTraceDir + "/state_slot_" + std::to_string(handle) + ".txt", slots.str());
         }
         if (!releaseTraceDir.empty()) {
             const auto remaining = Usage();
@@ -2056,7 +2082,8 @@ public:
 
     /** 模型卸载只在 Worker 独占设备池且没有活跃请求时进行。 */
     Result<Done> UnloadModel() override {
-        if (!active.empty() || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "model still in use"};
+        if (!active.empty() || isolated || (stateSlots && stateSlots->Used()))
+            return ExecutorError{Code::BUSY, Scope::Worker, "model still in use"};
         if (!model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model not loaded"};
         const auto status = cudaDeviceSynchronize();
         if (status != cudaSuccess) {
@@ -2068,6 +2095,7 @@ public:
         host.reset();
         device = -1;
         prefixes.reset();
+        stateSlots.reset();
         exclusivePools.clear();
         intersectPrefixes = {};
         model = nullptr;

@@ -11851,7 +11851,7 @@ namespace weaveinfer {
     }
 
     void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
-                                            ResponseContext &context, Data &logits, bool intermediate,
+                                            std::vector<std::pair<Data, Data>> &layers, Data &logits, bool intermediate,
                                             ProcessTrace *trace, const float *deviceToken) {
         if (processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
@@ -11859,7 +11859,7 @@ namespace weaveinfer {
         const size_t length = deviceToken ? 1 : tokens.size();
         if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
             (deviceToken && (!tokens.empty() || intermediate || !start)) ||
-            context.pastKeyValues.size() != size_t(block_cnt)) {
+            layers.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
         }
 
@@ -11887,7 +11887,7 @@ namespace weaveinfer {
         Data positionIds(DataType::FLOAT32, {1, count}, positions);
         std::vector<std::pair<Data*, Data*>> caches;
         caches.reserve(block_cnt);
-        for (auto &kv : context.pastKeyValues) caches.emplace_back(&kv.first, &kv.second);
+        for (auto &kv : layers) caches.emplace_back(&kv.first, &kv.second);
 
         // 单卡实例由本 Worker 串行调用，异常退出也恢复模型上的临时分块标记。
         const bool previous = isIntermediateChunkedPrefill;

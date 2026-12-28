@@ -129,6 +129,10 @@ elif [[ ${1:-} == --decode-graph-plan-only ]]; then
     shift
     name=decode_graph_plan
     runner=run_decode_graph_plan.py
+elif [[ ${1:-} == --qwen35-graph-only ]]; then
+    shift
+    name=qwen35_graph
+    runner=run_qwen35_graph.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

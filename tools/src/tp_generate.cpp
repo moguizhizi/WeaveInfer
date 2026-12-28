@@ -757,6 +757,12 @@ int main(int argc, char **argv) {
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
                                                                    chunkLimit, utilization, plan, admission, prefix);
+                } catch (const PrefillBudgetError &error) {
+                    attempt["status"] = "prefill_budget";
+                    attempt["reason"] = error.what();
+                    attempts.push_back(attempt);
+                    report["startup_attempts"] = attempts;
+                    throw;
                 } catch (const WarmupCapacityError &error) {
                     attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
                     attempt["reason"] = error.what();

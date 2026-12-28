@@ -253,6 +253,7 @@ private:
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
+    PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。
@@ -276,7 +277,7 @@ private:
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages};
+                sharedPages, readyPages, prefill};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;

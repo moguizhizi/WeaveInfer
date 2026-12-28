@@ -15,6 +15,15 @@ public:
         : std::runtime_error(reason), slotsOnly(slots) {}
 };
 
+/** 已加载执行器上报的必要步长。协调器仅可据此重新核算自动参数，显式约束不变。 */
+class PrefillBudgetError final : public std::runtime_error {
+public:
+    const uint64_t minimum; ///< 覆盖本副本输入起点及尾块约束的长度下限，单位 Token。
+    explicit PrefillBudgetError(uint64_t length)
+        : std::runtime_error("insufficient Prefill budget for minimum chunk " + std::to_string(length)),
+          minimum(length) {}
+};
+
 /** 协调器按调用入口确定使用场景，常驻的离线会话仍按离线推理选档。 */
 enum class ScheduleMode { Offline, Online };
 
@@ -139,16 +148,24 @@ template<class Load, class Restart>
 ScheduleCandidate SelectSingleSchedule(ScheduleCandidate candidate, int32_t batch, int32_t tokens,
                                        uint32_t chunk, Load load, Restart restart, uint32_t slotLimit = 1) {
     if (!chunk) throw std::invalid_argument("zero startup Prefill limit");
-    auto plan = FitSchedule(candidate, {slotLimit, candidate.maxBatchedTokens}, batch, tokens, 1);
+    uint32_t minimum = 1;
+    auto plan = FitSchedule(candidate, {slotLimit, candidate.maxBatchedTokens}, batch, tokens, minimum);
     for (;;) {
         const auto limit = std::min(chunk, plan.maxBatchedTokens);
         try {
             load(plan, limit);
             return plan;
+        } catch (const PrefillBudgetError &error) {
+            // 执行器第一次完成加载后才知道真实下限。只接收更严格且能被单块覆盖的要求。
+            if (error.minimum <= minimum || error.minimum > chunk) throw;
+            minimum = uint32_t(error.minimum);
+            plan = ApplyScheduleLimits(plan, batch, tokens, minimum);
+            restart();
         } catch (const WarmupCapacityError &error) {
-            if (!error.slotsOnly && tokens == -1 && limit > plan.maxBatch) {
+            const auto floor = plan.maxBatch - 1 + minimum;
+            if (!error.slotsOnly && tokens == -1 && limit > floor) {
                 // 以实际预热长度折半，不能越过其他请求各一步 Decode 加最小 Prefill 的下限。
-                plan.maxBatchedTokens = std::max(plan.maxBatch, limit / 2);
+                plan.maxBatchedTokens = std::max(floor, limit / 2);
             } else if (batch == -1 && plan.maxBatch > 1) {
                 plan.maxBatch /= 2;
             } else {

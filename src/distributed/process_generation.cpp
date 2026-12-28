@@ -157,6 +157,13 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
+    prefill = confirmed.prefill.value_or(PrefillLimits{});
+    const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
+    if (!backend.fusedPrefill && (required > load.prefillLimit ||
+        required + budget.maxBatch - 1 > budget.maxBatchedTokens)) {
+        Run({ExecutorOp::UnloadModel});
+        throw PrefillBudgetError(required);
+    }
     if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
         pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
                                 std::move(confirmed.rankKVPages));
@@ -268,11 +275,12 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         const auto start = progress.planned;
         // 本路径一次只有一个在途段。中间 Prefill 块不采样，未入选的请求沿用原输出数。
         const auto generated = progress.generated + (start > progress.computed && start >= request.PrefillEnd());
-        const auto size = trial.Continuation(start);
+        const auto size = trial.Continuation(start, request.PrefillEnd());
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, request.Key()};
         cmd.start = start;
         if (size) cmd = GenerationRange(request, start, generated, size, false);
-        trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1, false);
+        trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
+                    false, request.PrefillEnd());
         nextRound.push_back({order, generated, size, std::move(cmd)});
         if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
     }
@@ -294,11 +302,14 @@ bool ProcessGeneration::MatchesNext() const {
 
 ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
     auto allowed = chunkSize;
+    const auto start = last->Counts().computed;
+    const auto end = last->PrefillEnd();
     if (readyPages) {
         auto room = NewBudget();
-        const auto start = last->Counts().computed;
         room.Hold(start);
-        allowed = room.Continuation(start);
+        allowed = room.Continuation(start, end);
+    } else if (!backend.fusedPrefill && start < end) {
+        allowed = prefill.Largest(start, end, chunkSize);
     }
     auto compute = PlanGenerationStep(*last, allowed, trace);
     if (backend.fusedPrefill && !compute.start) {
@@ -345,7 +356,8 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
     } else if (cmd.op == ExecutorOp::BeginRequest) {
-        if (reply->declinedPrefix || reply->computed >= cmd.prompt.size())
+        if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
+            reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
             throw std::runtime_error("invalid restored prefix");
         if (reply->computed) last->Restored(cmd.key, reply->computed);
     } else if (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes) {
@@ -441,6 +453,8 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
+    if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
+        throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)
         throw std::invalid_argument("fused Prefill requires the full prompt");
 
@@ -555,7 +569,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         if (!backend.fusedPrefill) {
             auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
             if (prefix) {
-                begin.restorePages = uint32_t((prompt.size() - 1) / backend.residentPageTokens);
+                begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
                 begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
             }
             Run(begin);

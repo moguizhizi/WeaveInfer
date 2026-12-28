@@ -179,9 +179,10 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     }
     if (recompute) {
         if (Stopped(item, events)) return initialize();
-        auto first = PlanGenerationStep(request, room.Allowance(0, available), events.trace && events.trace(item.sequence));
+        auto first = PlanGenerationStep(request, room.Allowance(0, available, request.PrefillEnd()),
+                                        events.trace && events.trace(item.sequence));
         if (first.trace) return initialize();
-        room.Debit(0, first.count, begin.capacity, true);
+        room.Debit(0, first.count, begin.capacity, true, request.PrefillEnd());
         commands.push_back(std::move(first));
         orders.push_back(order);
     }
@@ -252,7 +253,7 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
         const auto &item = entry.second;
         const auto &request = item.request;
         const auto counts = request.Counts();
-        const auto step = PlanGenerationStep(request, 1, false);
+        const auto step = PlanGenerationStep(request, prefill.Next(counts.computed, request.PrefillEnd()), false);
         const auto held = limit.Required(counts.computed);
         logical += held;
         const auto extra = limit.Required(uint64_t(step.start) + step.count) - held;
@@ -299,7 +300,8 @@ void ProcessGeneration::DiagnoseKVBlockage() {
     for (auto &entry : running) {
         auto &item = entry.second;
         const auto counts = item.request.Counts();
-        const auto status = pools.CheckNext(counts.computed, logical - sharedPages);
+        const auto count = prefill.Next(counts.computed, item.request.PrefillEnd());
+        const auto status = pools.CheckNext(counts.computed, logical - sharedPages, count);
         if (status == KVStepAvailability::Busy) continue;
         if (status == KVStepAvailability::Writable)
             throw std::logic_error("writable request omitted from generation batch");
@@ -364,16 +366,17 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         auto &item = running.at(order);
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-        const auto size = available ? room.Allowance(start, *available) : room.Continuation(start);
+        const auto end = item.request.PrefillEnd();
+        const auto size = available ? room.Allowance(start, *available, end) : room.Continuation(start, end);
         if (!size) {
-            room.Debit(start, 0, capacity, available != nullptr);
+            room.Debit(start, 0, capacity, available != nullptr, end);
             return;
         }
         const bool trace = events.trace && events.trace(item.sequence);
         const bool reuse = candidate && candidate->allowance == size;
         auto cmd = reuse ? std::move(candidate->cmd) : PlanGenerationStep(item.request, size, trace);
         if (reuse) cmd.trace = cmd.step && trace;
-        room.Debit(start, cmd.count, capacity, available != nullptr);
+        room.Debit(start, cmd.count, capacity, available != nullptr, end);
         if (reuse && events.continuation) events.continuation(item.sequence, cmd, true);
         if (available && events.budget) events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
         selected.push_back(order);
@@ -419,7 +422,9 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         auto remaining = [&] { return room.Available(); };
         auto minimum = [&](uint64_t order) {
             if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, room.Available());
-            return room.Minimum();
+            const auto &item = waiting.at(order);
+            // 抢占后的输入边界在 Admit 时才更新，此时按已接受的历史试算。
+            return room.Minimum(uint32_t(item.prompt.size() + item.result.tokenIds.size()));
         };
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
@@ -446,9 +451,14 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             if (prefix) {
                 if (!available.pages) throw std::logic_error("missing room for first prefix input");
                 const auto page = ResidentLimit().pageTokens;
-                const auto pages = uint32_t((begin.prompt.size() - 1) / page);
-                begin.restoreLimit = pages * page;
-                begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - 1));
+                // 缓存可能返回任意更短的整页前缀。为首块留下足够额度，未命中时按零起点试算。
+                const auto pages = uint32_t((begin.prompt.size() - prefill.tailMinimum) / page);
+                const auto first = prefill.StartupMinimum(page);
+                const auto need = ResidentLimit().Required(first);
+                if (available.tokens >= first && available.pages >= need) {
+                    begin.restoreLimit = pages * page;
+                    begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - need));
+                }
             }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
             const auto init = BeginRound(order, begin, events, commands, selected, room, available);
@@ -529,8 +539,9 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
     std::vector<AdmissionRoom> snapshots;
     for (const auto &row : nextRound) {
         const auto &item = running.at(row.order);
-        if (row.allowance != room.Continuation(row.cmd.start)) return false;
-        room.Debit(row.cmd.start, row.cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1, false);
+        if (row.allowance != room.Continuation(row.cmd.start, item.request.PrefillEnd())) return false;
+        room.Debit(row.cmd.start, row.cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
+                   false, item.request.PrefillEnd());
         plans.push_back(row.cmd);
         snapshots.push_back(room.Available());
     }
@@ -688,7 +699,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             auto &item = running.at(selected[i]);
             const auto &cmd = commands[i];
             if (Stopped(item, events)) {
-                room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1);
+                room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
+                              item.request.PrefillEnd());
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }

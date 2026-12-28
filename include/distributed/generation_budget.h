@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/admission_queue.h"
+#include "distributed/prefill_limits.h"
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -68,11 +69,13 @@ public:
      * 抢占试算无解时分别核对下一位置的最低驻留量和实际增量，不扩大首次准入的检查范围。
      * @param computed 当前分配已确认的输入长度，包含已恢复的前缀。
      * @param occupied 副本内每个等价池的已占用物理页数，已扣除重复引用，不含逻辑预留。
+     * @param count 最小可执行的实际输入数，普通 Decode 默认为一步。
      * @return 单步可执行性。未加载或账目矛盾时抛出异常，不能误报为容量超限。
      */
-    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied) const {
+    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied, uint32_t count = 1) const {
+        if (!count) throw std::logic_error("missing minimum KV step");
         const auto held = common.Required(computed);
-        const auto next = common.Required(uint64_t(computed) + 1);
+        const auto next = common.Required(uint64_t(computed) + count);
         if (occupied < held || occupied > common.pages)
             throw std::logic_error("inconsistent KV occupancy");
         if (FirstExceeded([next](size_t) { return next; })) return KVStepAvailability::Exceeded;
@@ -115,12 +118,14 @@ class GenerationBudget {
     AdmissionRoom limits; ///< 预热确认的本轮上限，提交前撤回计算时用于防止额度溢出。
     AdmissionRoom free;   ///< 未被实际占用和本轮计划占用的余量，包含仅为运行请求逻辑预留的页。
     uint32_t chunk;       ///< 本轮单请求最大计算位置数，受预热和分块配置约束。
-    uint64_t reserved{};  ///< 下一步跨页的运行请求数，按已安排计划的结束位置计算，轮末作废。
+    uint64_t reserved{};  ///< 下一步最小合法计算还需的页数，按已安排计划的结束位置计算，轮末作废。
 
     uint64_t overlap{};   ///< 登记本轮全部运行项时待抵扣的重复引用数，每个共享物理页只收取一次。
     uint32_t restored{};  ///< 正在准入的已领前缀长度，首次安排实际输入后清零。
     std::optional<uint32_t> immediate; ///< 上次整批或归还后各卡共同空闲量。无回执时沿用旧上限。
     uint64_t appended{}; ///< 快照之后本轮新增物理页数，含在途候选的预计增长。撤回未提交的新增页时扣回。
+
+    PrefillLimits rules; ///< 加载时核实的分块约束，作用于本轮及下一步增长，普通 Decode 不受限制。
 
     /** 精确计算新增页。已经占用的独占尾页有空位时先用尽空位。 */
     uint64_t Additional(uint32_t start, uint32_t count, uint32_t capacity) const {
@@ -129,16 +134,20 @@ class GenerationBudget {
         return pool.Required(start + count) - pool.Required(start);
     }
 
-    bool Grows(uint32_t end, uint32_t capacity) const {
-        return end < capacity && end % pool.pageTokens == 0;
+    /** 按下一合法输入计算跨页缺口，未调度的运行项仍保留原增长需求。 */
+    uint64_t Growth(uint32_t end, uint32_t capacity, uint32_t prefillEnd) const {
+        if (end == capacity) return 0;
+        return Additional(end, rules.Next(end, prefillEnd), capacity);
     }
 
 public:
     GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize,
-                     uint64_t shared = 0, std::optional<uint32_t> ready = std::nullopt)
+                     uint64_t shared = 0, std::optional<uint32_t> ready = std::nullopt,
+                     PrefillLimits prefill = PrefillLimits{})
         : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared),
-          immediate(ready) {
-        if (!pool.pageTokens || !chunk || (ready && *ready > pool.pages)) throw std::logic_error("incomplete generation budget");
+          immediate(ready), rules(prefill) {
+        if (!rules.Valid() || !pool.pageTokens || !chunk || (ready && *ready > pool.pages))
+            throw std::logic_error("incomplete generation budget");
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
@@ -195,12 +204,25 @@ public:
     }
 
     /** 试算本路径的最小首块，抢占后重算也从空的本代资源开始。 */
-    AdmissionRoom Minimum() const { return {1, 1, pool.Required(1), 1}; }
+    AdmissionRoom Minimum(uint32_t end = 1) const {
+        const auto count = rules.Next(0, end);
+        return {1, count, pool.Required(count), 1};
+    }
 
-    /** 返回满足本次调用可用量的连续位置上限，调用本身不改预算。 */
-    uint32_t Allowance(uint32_t start, const AdmissionRoom &room) const {
+    /**
+     * 先核对 Token 和全部可用页，再尝试仅用尾页及空闲页推进。
+     * @param start 本代实际或试算位置。
+     * @param room 该请求在本轮可使用的额度，已扣其他请求的保护量。
+     * @param end 本代 Prefill 结束位置。已进入 Decode 或只查原始预算时无需传入。
+     * @return 最大合法块长。空闲量放不下最小块时，最多为最小块申请淘汰。
+     */
+    uint32_t Allowance(uint32_t start, const AdmissionRoom &room, uint32_t end = 0) const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
+        const auto minimum = rules.Next(start, end);
+        if (maximum < minimum || pool.Required(uint64_t(start) + minimum) - pool.Required(start) > room.pages)
+            return 0;
+
         auto pages = room.pages;
         if (immediate) {
             // 恢复只读前缀不消耗空闲栈。实际追加、增长预留及其他请求的等待保护均须扣除。
@@ -208,15 +230,14 @@ public:
             const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
             pages = std::min(pages, ready - std::min(ready, protectedPages));
         }
-        if (pages >= pool.Required(maximum)) return maximum;
         const auto tail = (pool.pageTokens - start % pool.pageTokens) % pool.pageTokens;
-        const auto fit = tail + pages * pool.pageTokens;
-        // 当前普通文本允许最小一步。只有尾页和空闲页都无法推进时才为这一步申请回收。
-        if (!fit && room.pages) return 1;
-        return uint32_t(std::min<uint64_t>(maximum, fit));
+        const auto fit = pages >= pool.Required(maximum) ? maximum :
+            uint32_t(std::min<uint64_t>(maximum, tail + pages * pool.pageTokens));
+        if (fit < minimum) return minimum;
+        return start < end ? rules.Largest(start, end, fit) : fit;
     }
 
-    uint32_t Continuation(uint32_t start) const { return Allowance(start, free); }
+    uint32_t Continuation(uint32_t start, uint32_t end = 0) const { return Allowance(start, free, end); }
 
     /**
      * 一次计入确认选中的计算范围，所有维度检查通过后才改变余量。
@@ -224,30 +245,35 @@ public:
      * @param count 本次安排的计算位置数，零只用于未选中的运行请求。
      * @param capacity 当前请求的最大驻留长度，含后续需要输入的生成位置。
      * @param newcomer 是否新准入。只有新准入需要同时计入并发名额和模型状态槽。
+     * @param prefillEnd 本代提示词及重算历史的结束位置，用于下一步增长预留。
      */
-    void Debit(uint32_t start, uint32_t count, uint32_t capacity, bool newcomer) {
+    void Debit(uint32_t start, uint32_t count, uint32_t capacity, bool newcomer, uint32_t prefillEnd = 0) {
         const uint32_t extra = newcomer ? 1 : 0;
         const AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
         if ((newcomer ? (start != restored || !count) : restored != 0) ||
             !(newcomer ? Available() : free).Fits(need))
             throw std::logic_error("generation budget exceeded");
+        if (prefillEnd > capacity ||
+            (count && start < prefillEnd && rules.Largest(start, prefillEnd, count) != count))
+            throw std::logic_error("invalid Prefill budget debit");
+        const auto growth = Growth(start + count, capacity, prefillEnd);
         free.Withhold(need);
         appended += need.pages;
         restored = 0;
-        if (Grows(start + count, capacity)) ++reserved;
+        reserved += growth;
     }
 
     /** 提交前撤回尚未发出的计算。保留旧页、并发名额和模型状态槽，直到本卡确认归还。 */
-    void Withdraw(uint32_t start, uint32_t count, uint32_t capacity) {
+    void Withdraw(uint32_t start, uint32_t count, uint32_t capacity, uint32_t prefillEnd = 0) {
         const auto pages = Additional(start, count, capacity);
-        const bool growth = Grows(start + count, capacity);
+        const auto growth = Growth(start + count, capacity, prefillEnd);
         if (!count || count > limits.tokens - free.tokens || pages > limits.pages - free.pages ||
-            pages > appended || (growth && !reserved))
+            pages > appended || growth > reserved)
             throw std::logic_error("invalid generation budget withdrawal");
         free.tokens += count;
         free.pages += pages;
         appended -= pages;
-        if (growth) --reserved;
+        reserved -= growth;
     }
 };
 

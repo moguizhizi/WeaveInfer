@@ -13,6 +13,10 @@ elif [[ ${1:-} == --prefix-only ]]; then
     shift
     name=qwen35_prefix
     runner=run_qwen35_prefix.py
+elif [[ ${1:-} == --tp-prefix-only ]]; then
+    shift
+    name=qwen35_tp_prefix
+    runner=run_qwen35_tp_prefix.py
 elif [[ ${1:-} == --tp-session-only ]]; then
     shift
     name=qwen35_tp_session

@@ -32,17 +32,18 @@ def request(ids, count=1):
     return dict(token_ids=ids, max_new_tokens=count, temperature=0, top_k=0, top_p=1, seed=0, eos_token_ids=[])
 
 
-def options(directory, model, binary, worker, flags):
-    """/** 经正式解析器指定单卡进程执行，实际分块可跨越多个快照边界。 */"""
+def options(directory, model, binary, worker, flags, devices=(0,)):
+    """/** 经正式解析器指定进程组及设备顺序，实际分块可跨越多个快照边界。 */"""
+    spec = "1" if devices == (0,) else ",".join(map(str, devices))
     args = make_normal_parser("process").parse_args([
-        str(model), "--tp-backend", "process", "--tp", "1", "--tp-binary", str(binary),
+        str(model), "--tp-backend", "process", "--tp", spec, "--tp-binary", str(binary),
         "--tp-worker", str(worker), "--tp-output", str(directory), "--tp-timeout", "600",
         "--max_batch", "2", "--max_batched_tokens", "512", "--chunked_prefill_size", "320", *flags])
     args.command = "serve"
     return args
 
 
-def fixture(directory, name, row):
+def fixture(directory, name, row, *, devices=(0,)):
     """/** 模拟协调器只用于验证参数传递、会话清理及不可信回执的拒绝。 */"""
     key = name.removeprefix("resident_prefix_")
     (directory / "config.json").write_text(json.dumps(
@@ -55,13 +56,15 @@ def fixture(directory, name, row):
         flags += ["--prefix-cache-snapshot-interval-tokens", {"misaligned": "127", "wrong_step": "256"}.get(key, "128")]
     if key == "metrics":
         flags += ["--enable-metrics"]
-    args = options(directory / "logs", directory, binary, binary, flags)
+    args = options(directory / "logs", directory, binary, binary, flags, devices)
     module = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: SimpleNamespace()))
-    with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0"), \
+    visible = ",".join(map(str, range(len(devices))))
+    with patch.dict(os.environ, CUDA_VISIBLE_DEVICES=visible, WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0"), \
             patch.dict(sys.modules, transformers=module):
         try:
             with make_normal_llm_model(args) as model:
                 row["ready"] = model.ready
+                require([worker["device"] for worker in model.ready["workers"]] == list(devices), "wrong TP group")
                 expected = dict(snapshot_tokens=0 if key in ("pages", "default") else 256 if key == "wrong_step" else 128,
                                 snapshot_pages=2 if key == "pages" else 0)
                 require(model.ready["prefix_cache"] == expected, "interval not forwarded")
@@ -91,7 +94,7 @@ def probe(args, directory, row, *, peer=False):
             (directory / f"{name}.stdout.log").read_text().splitlines(), "missing native verdict")
 
 
-def device(directory, args, row):
+def device(directory, args, row, *, devices=(0,)):
     """/** 同一常驻进程内通过清空快照建立冷对照，逐请求核对恢复边界、原始输出及三级证据。 */"""
     os.environ.update(WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", USE_TORCH="0",
                       WEAVEINFER_QWEN35_ENABLE_MTP="0", WEAVEINFER_SKIP_WARMUP="0")
@@ -99,11 +102,12 @@ def device(directory, args, row):
     flags = ["--prefix-cache", "true", "--prefix-cache-snapshot-interval-tokens", "128"]
     build = args.build.resolve()
     config = options(directory / "logs", args.model.resolve(), build / "weaveinfer_tp_generate",
-                     build / "weaveinfer_tp_worker", flags)
+                     build / "weaveinfer_tp_worker", flags, devices)
     with make_normal_llm_model(config) as model:
         row["ready"] = model.ready
-        require(model.backend == "qwen35_process_tp1_eager" and model.ready["prefix_cache"]["snapshot_tokens"] == 128,
-                "unexpected or disabled execution path")
+        require(model.backend == f"qwen35_process_tp{len(devices)}_eager" and
+                [worker["device"] for worker in model.ready["workers"]] == list(devices) and
+                model.ready["prefix_cache"]["snapshot_tokens"] == 128, "unexpected or disabled execution path")
         source = [11 + i % 27 for i in range(257)]
         seed = source[:127] if name == "decode" else source
         row["seed"] = model.generate(request(seed, 2 if name == "decode" else 1))

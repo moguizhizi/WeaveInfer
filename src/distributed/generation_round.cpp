@@ -218,7 +218,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         // 不推进请求进度，也不提前交付该批次的输出。
         if (recompute || !prefix || result.initialization.computed >= begin.restoreLimit)
             throw std::runtime_error("invalid restore retry");
-        CheckRoundProgress(commands, result.batch);
+        CheckRoundProgress(commands, orders, result.batch);
         for (size_t i = 0; i < commands.size(); ++i)
             prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
     }
@@ -732,16 +732,22 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
 /**
  * 核实每条实际提交记录的进度、占用与输出，任何一项不完整时拒绝整批。
  * @param plans 按提交顺序保存的执行行。
+ * @param orders 原始入队序号，逐行核对运行集合中的 UUID 和资源代次。
  * @param replies 进程组已按行汇总的设备回执。
  * @param allowInputRejection 仅独立的普通单卡多请求批次可确认单项未执行。
  */
 void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
+                                            const std::vector<uint64_t> &orders,
                                             const std::vector<ExecutorReply> &replies,
                                             bool allowInputRejection) const {
+    if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
     if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        // 通信层已核对回执和指令。取消行不再经过前向确认，在记账前仍须核实请求和资源代次。
+        if (!(running.at(orders[i]).request.Key() == cmd.key))
+            throw std::runtime_error("generation batch owner mismatch");
         const bool rejected = !reply.rejectedInput.empty();
         if (rejected && (!allowInputRejection || backend.ranks != 1 || plans.size() < 2 ||
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
@@ -768,8 +774,7 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead, bool ordinary) {
-    if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
-    CheckRoundProgress(plans, replies, ordinary && !split && !ahead);
+    CheckRoundProgress(plans, orders, replies, ordinary && !split && !ahead);
     if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {
@@ -812,9 +817,21 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             continue;
         }
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
-        // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
-        if (Stopped(item, events)) {
+        // 多卡共用的执行帧不能按请求撤销。保留各卡已执行区间和实际占页，丢弃这一行的输出。
+        auto discard = [&] {
             TraceCounts("discard", request, cmd);
+            if (!traceBatches || backend.ranks < 2) return;
+            const auto id = RequestIdText(cmd.key.uuid);
+            for (size_t rank = 0; rank < reply.rankUsage.size(); ++rank) {
+                const auto &usage = reply.rankUsage[rank];
+                std::fprintf(stderr, "WEAVEINFER_TP_DISCARD %s %llu %llu %zu %u %llu %u\n", id.data(),
+                             static_cast<unsigned long long>(cmd.key.generation),
+                             static_cast<unsigned long long>(cmd.step), rank, reply.computed,
+                             static_cast<unsigned long long>(usage.pages), unsigned(usage.slots));
+            }
+        };
+        if (Stopped(item, events)) {
+            discard();
             continue;
         }
         if (ahead) request.Execute(cmd.key, 0, cmd.phase);
@@ -822,7 +839,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             throw std::runtime_error("obsolete generation batch response");
         TraceCounts("forward", request, cmd);
         if (Stopped(item, events)) {
-            TraceCounts("discard", request, cmd);
+            discard();
             continue;
         }
         if (!cmd.step) continue;

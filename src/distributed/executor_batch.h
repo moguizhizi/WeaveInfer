@@ -104,9 +104,10 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
  * @param active 本卡活动上下文，核对成功前不撤销本代引用。
  * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
  * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
- * @return 实际移除时仍被其他请求持有的页数。重复收尾不再扣减共享计数。
+ * @param reply 仅首次完成归还时转交共享引用数和空闲页数。重复收尾不得发布旧容量。
  */
-inline uint32_t ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
+inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release,
+                             ExecutorReply &reply) {
     const auto found = active.find(release.key.uuid);
     if (found != active.end()) {
         const auto &req = found->second;
@@ -120,9 +121,12 @@ inline uint32_t ReleasePreempted(ActiveRequests &active, IModelExecutor &executo
     input.release = release;
     auto submission = Require(executor.ExecuteBatch(std::move(input)));
     auto report = Completed(submission.completion);
-    if (submission.logits || !report.items.empty() || !report.release)
+    if (submission.logits || !report.items.empty() || !report.release || report.readyPages)
         throw std::runtime_error("missing or mixed preemption receipt");
-    return ConfirmRelease(active, release.key, *report.release) ? report.release->sharedPages : 0;
+    if (ConfirmRelease(active, release.key, *report.release)) {
+        reply.sharedPages = report.release->sharedPages;
+        reply.readyPages = report.release->readyPages;
+    }
 }
 
 /**
@@ -272,6 +276,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             req.accepted = *items[i].sampleStep;
         }
     }
+    replies.back().readyPages = report.readyPages;
     return replies;
 }
 

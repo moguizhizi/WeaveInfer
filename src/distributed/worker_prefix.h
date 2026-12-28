@@ -58,6 +58,24 @@ public:
     }
 
     /**
+     * 读取本卡所有必需池都能直接分配的页数，不扫描前缀树或等待传输完成。
+     * @param limit 执行器在加载后确认的单池上限。
+     * @return 各池空闲量的最小值，传输中的空闲页不计入。异常时禁止发布容量。
+     */
+    uint32_t ReadyPages(uint64_t limit) const {
+        for (auto *pool : pools) {
+            std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+            auto ready = pool->freePages.size();
+            if (ready != pool->freePagesSet.size() || pool->maxPages < 0 || ready > size_t(pool->maxPages))
+                throw std::runtime_error("inconsistent worker free capacity");
+            for (const auto &transfer : pool->transfers)
+                if (pool->freePagesSet.count(transfer.first)) --ready;
+            limit = std::min<uint64_t>(limit, ready);
+        }
+        return uint32_t(limit);
+    }
+
+    /**
      * 在本卡首次写入前检查整批新增页。只有每个 K/V 池都能满足且领页顺序一致才兑现。
      * 仅由串行执行入口调用，已领取的前缀及已分配的尾页不计入新增页。
      * @param count 每个池需要新增的物理页数，零表示本轮不增加页。

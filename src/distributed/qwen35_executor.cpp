@@ -511,6 +511,17 @@ class DenseExecutor final : public IModelExecutor {
         return true;
     }
 
+    /** 设备访问确认后才上报可直接使用的空闲页。归属异常时禁止后续使用该实例。 */
+    std::optional<uint32_t> ReadyPages() {
+        if (!prefixes) return std::nullopt;
+        try {
+            return prefixes->ReadyPages(plan.capacity.pages);
+        } catch (...) {
+            isolated = true;
+            throw;
+        }
+    }
+
     /**
      * 读取当前单卡实例所持有的设备缓存，按底层分配地址核对独占关系。
      * 逐层统计常驻页池，不遍历请求的页表累加物理字节。分别核对快照及已恢复或计算的私有状态。
@@ -1371,6 +1382,7 @@ private:
         }
 
         ReleaseInfo info{request, {{kContextPool, handle}}, {}, shared};
+        info.readyPages = ReadyPages();
         released.emplace(key, Receipt{info, preempt});
         expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
         if (!releaseTraceDir.empty()) {
@@ -1464,6 +1476,7 @@ public:
             if (item.sampleStep) ++row;
         }
 
+        report.readyPages = ReadyPages();
         std::optional<LogitsView> view;
         if (!rows.empty()) {
             const auto vocab = plan.vocabCount;

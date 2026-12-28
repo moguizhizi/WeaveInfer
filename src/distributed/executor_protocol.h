@@ -39,6 +39,8 @@ public:
         return key;
     }
     bool Empty() const { return offset == data.size(); }
+    /** 只查看下一扩展标记，截断时由有界读取报错。 */
+    bool NextIs(uint32_t tag) const { return !Empty() && Get32(data, offset) == tag; }
     /** 提取一份有长度前缀的单项应答，禁止越界或空帧。 */
     std::vector<uint8_t> ReplyFrame() {
         const auto size = U32();
@@ -118,6 +120,7 @@ inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 /** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
+inline constexpr uint32_t kReadyPages = 0x3152564b; // KVR1，批末或归还后可直接领取的本卡页数。
 inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
 inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享时另附本卡活动请求键。
 inline constexpr uint32_t kRetryPrefix = 0x32545352; // RST2，撤销一次已确认失效的恢复，沿用原请求输入。
@@ -542,6 +545,13 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         Put32(out, kSharedPages);
         Put32(out, reply.sharedPages);
     }
+    if (reply.readyPages) {
+        if ((cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest) ||
+            *reply.readyPages > INT32_MAX / 128 || out.size() > kMaxPayload - 8)
+            throw std::invalid_argument("invalid available KV pages");
+        Put32(out, kReadyPages);
+        Put32(out, *reply.readyPages);
+    }
     if (cmd.memoryStats != reply.memory.has_value())
         throw std::invalid_argument("unexpected memory statistics");
     if (reply.memory) {
@@ -622,7 +632,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
-    if (cmd.restoreLimit || (!in.Empty() && (cmd.op == ExecutorOp::EndRequest || cmd.release))) {
+    if (cmd.restoreLimit || ((cmd.op == ExecutorOp::EndRequest || cmd.release) && !in.Empty() &&
+                             !in.NextIs(kReadyPages))) {
         const auto tag = in.U32();
         if (tag == kDeclinedPrefix) {
             reply.declinedPrefix = in.U32();
@@ -647,6 +658,11 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.sharedWith.push_back(source);
         }
     }
+    if ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch) && in.NextIs(kReadyPages)) {
+        in.U32();
+        reply.readyPages = in.U32();
+        if (*reply.readyPages > INT32_MAX / 128) throw std::runtime_error("invalid available KV pages");
+    }
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
             throw std::runtime_error("missing memory statistics");
@@ -656,6 +672,20 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     in.Finish();
     return reply;
+}
+
+/**
+ * 在已按连接确定顺序的组内收齐本次空闲量。各卡可以不同，禁止混用带证据与无证据的回执。
+ * @param result 首卡结果，逐步写入各卡实测余量和共同下限。
+ * @param peer 后续卡的本次应答。缺少扩展仅用于兼容全组旧帧。
+ */
+inline void MergeReadyPages(ExecutorReply &result, const ExecutorReply &peer) {
+    if (result.readyPages.has_value() != peer.readyPages.has_value())
+        throw std::runtime_error("incomplete TP available KV pages");
+    if (!peer.readyPages) return;
+    if (result.rankReadyPages.empty()) result.rankReadyPages.push_back(*result.readyPages);
+    result.rankReadyPages.push_back(*peer.readyPages);
+    result.readyPages = std::min(*result.readyPages, *peer.readyPages);
 }
 
 /**
@@ -698,6 +728,7 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
             }
             if (peer.sharedPages != result.sharedPages || peer.sharedWith.empty() != result.sharedWith.empty())
                 throw std::runtime_error("inconsistent TP control progress");
+            MergeReadyPages(result, peer);
             result.rankUsage.push_back(peer.usage);
             if (!peer.sharedWith.empty()) result.sharedWith.push_back(peer.sharedWith.front());
         } catch (const std::exception &error) {
@@ -832,6 +863,8 @@ inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand>
     std::vector<uint8_t> out;
     Put32(out, uint32_t(plans.size()));
     for (size_t i = 0; i < plans.size(); ++i) {
+        if (replies[i].readyPages && i + 1 != plans.size())
+            throw std::invalid_argument("KV pages before end of batch");
         const auto frame = EncodeReply(plans[i], replies[i], rank);
         if (out.size() + 4 + frame.size() > kMaxPayload) throw std::invalid_argument("oversized batch reply");
         Put32(out, uint32_t(frame.size()));
@@ -859,6 +892,8 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
     replies.reserve(plans.size());
     for (const auto &cmd : plans) {
         auto reply = DecodeReply(cmd, in.ReplyFrame(), rank);
+        if (reply.readyPages && replies.size() + 1 != plans.size())
+            throw std::runtime_error("KV pages before end of batch");
         if (!replies.empty() && reply.vocab != replies.front().vocab)
             throw std::runtime_error("inconsistent batch vocabulary");
         replies.push_back(std::move(reply));
@@ -892,6 +927,7 @@ inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<Execu
             if (item.vocab != result.vocab || item.computed != result.computed ||
                 item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
                 throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
+            MergeReadyPages(result, item);
             result.rankUsage.push_back(item.usage);
         }
     }
@@ -936,7 +972,10 @@ inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand
         if (skipped & (1u << i)) {
             PutPlan(out, cmd);
         } else {
-            auto frame = EncodeReply(cmd, replies.at(executed++));
+            const auto &reply = replies.at(executed++);
+            if (reply.readyPages && executed != replies.size())
+                throw std::runtime_error("KV pages before end of continuation");
+            auto frame = EncodeReply(cmd, reply);
             Put32(out, uint32_t(frame.size()));
             out.insert(out.end(), frame.begin(), frame.end());
         }
@@ -960,6 +999,7 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
     const auto skipped = in.U32();
     if (skipped >> plans.size()) throw std::runtime_error("invalid continuation mask");
     std::vector<std::optional<ExecutorReply>> replies(plans.size());
+    bool receivedPages = false;
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         if (skipped & (1u << i)) {
@@ -968,7 +1008,9 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
                 row.phase != cmd.phase || row.step != cmd.step || row.trace != cmd.trace)
                 throw std::runtime_error("skipped continuation identity mismatch");
         } else {
+            if (receivedPages) throw std::runtime_error("KV pages before end of continuation");
             replies[i] = DecodeReply(cmd, in.ReplyFrame());
+            receivedPages = replies[i]->readyPages.has_value();
         }
     }
     in.Finish();

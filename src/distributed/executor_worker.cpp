@@ -328,12 +328,15 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
                                           "preempt_release") == model.enabled.end())
                 throw std::logic_error("unsupported allocation release");
-            reply.sharedPages = sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release});
+            sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release}, reply);
             break;
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             const auto receipt = Completed(end);
-            if (sync_worker::ConfirmRelease(active, cmd.key, receipt)) reply.sharedPages = receipt.sharedPages;
+            if (sync_worker::ConfirmRelease(active, cmd.key, receipt)) {
+                reply.sharedPages = receipt.sharedPages;
+                reply.readyPages = receipt.readyPages;
+            }
             break;
         }
         case ExecutorOp::ClearCache: {

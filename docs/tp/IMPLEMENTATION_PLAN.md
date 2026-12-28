@@ -353,7 +353,7 @@ test/distributed/launch_qwen35_process.sh --recurrent-only --build "$BUILD" --mo
 | [GPU Worker](../../src/distributed/executor_worker.cpp) | C++ 按 UUID 查找本卡记录，单独核对资源代次。分块 Prefill 从本请求原始输入取值，Decode 按计划顺序读取各请求上次采样的 Token。中间分块不占采样行 |
 | [稠密执行器](../../src/distributed/qwen35_executor.cpp) | C++ 为每次分配生成独立上下文编号，层号定位本请求的 K、V 页表或卷积与递归状态描述符。提交前检查整批身份、上下文、连续区间、采样步及新增页数。前向后核对页表追加、层间页号、请求间可写页及线性状态隔离 |
 | [模型前向](../../src/models/qwen3_5.cpp)与[采样](../../src/distributed/executor_sampling.cu) | C++ 按计划逐项调用已有单请求 CUDA C++ 前向。仅一行采样时直接引用输出，多行时通过 CUDA Runtime 在设备上按序复制 FP32 分数，沿用 CUDA C++ 单行贪心归约。当前未做融合批量前向，CLI 和服务会话仍按单请求生成 |
-| 资源回收 | C++ 在本卡确认设备访问结束后销毁指定代次的上下文。核对其页引用归零和其他请求仍持有各自的页。回执按 UUID 和代次保留至少 60 秒，当前随初始化、归还操作分批清理，卸载时清空。共享只读完整页和独立写入状态留给[前缀复用](../../project/TODO.md#tp-04s26b)验证 |
+| 资源回收 | C++ 在本卡确认设备访问结束后销毁指定代次的上下文。核对其页引用归零和其他请求仍持有各自的页。回执按 UUID 和代次保留至少 60 秒，由[本卡后台清理](#tp-release-history)，卸载时清空。共享只读完整页和独立写入状态留给[前缀复用](../../project/TODO.md#tp-04s26b)验证 |
 
 [原生检查器](../../test/distributed/qwen35_index_check.cpp)通过 C++ 进程组启动正式 Worker。加载两个请求槽，先执行 A、B，再交换顺序，两个请求都跨过第 128 个位置。归还 A 后，以同一 UUID 的新代次重新准入，并重发旧代次归还。逐轮核对单请求和全卡占用，最后卸载。检查器使用查询指令取证，正常生成无需额外查询。
 
@@ -1805,3 +1805,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [稠密多卡检查](../../test/distributed/qwen35_group_check.cpp)，C++ 与真实 GPU Worker | 对 TP2、TP4 显式使用候选配置，核对查询、未命中、归还和继续计算。正常回执成功不能证明丢失应答时的设备行为 |
 
 当前 Worker 同步提供最终归还结果。显式进行中反馈、同副本在等待确认期间跨事务交错执行独立计算和故障恢复后的状态核对仍需单独接入。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。
+
+<a id="tp-release-history"></a>
+
+### 7.26 本卡已完成回执的保留与清理
+
+[各卡回执索引](../../src/distributed/release_history.h)由 C++ 实现。每个模型实例独立计时，只有核对设备访问和资源归属成功后才登记。索引键为内部 UUID 和资源代次，值为具体归还凭证、可选抢占边界和本卡单调时刻。索引不持有请求对象、缓存页或设备地址。保留期沿用 [60 秒候选值](../../include/distributed/control_retry.h)，启用补发时与总超时使用同一校验上限。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [Qwen3](../../src/distributed/qwen3_executor.cpp) 和 [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 各自核对本卡占用。重复归还借用原回执，不能延长保留期或再次释放。记录缺失时检查活动 UUID 和代次，拒绝陌生或过时的请求。登记失败时隔离本实例，清理线程无权解除隔离 |
+| 本卡后台线程，C++ | 空表休眠，有记录时等待最近到期时刻。逐条清理，已有借用时等最后一次归还借用再删除，不耽误后续条目。卸载摘除旧索引，存量借用仍可读，退出唤醒线程。计时和清理不调用 GPU 或跨卡通信 |
+| [活动表核销](../../src/distributed/executor_batch.h)与[通信重放](../../src/distributed/control_replay.h)，C++ | 复制回执后即可结束借用。只核销同代且上下文相符的活动项，旧代确认不得覆盖当前空闲量。同一控制事务的补发使用独立保存的响应字节 |
+| [主机契约检查](../../test/distributed/release_history_check.cpp)，C++ | `--release-history-only --build <已有产物目录>` 运行 11 例。10 例覆盖空闲清理、读者跨期、重载、编号复用、代次和实例隔离等，另 1 例在 30 秒读取并实测 60 秒保留期 |
+| [报告校验](../../test/distributed/run_release_history.py)，Python | `--release-history-only --fixtures-only` 核对 10 份模拟报告的字段、时间及异常判定。没有调用主机计时线程，无法证明设备实际归还 |
+
+主机和设备验收分别见 [TP-04S17](../../project/TODO.md#tp-04s17)。其他架构、未知资源的故障恢复与公共请求对象的销毁分别跟踪。

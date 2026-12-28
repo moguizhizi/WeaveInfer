@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import socket
@@ -227,6 +228,8 @@ class Qwen3ProcessSession:
             raise ValueError("chunked_prefill_size must be -1 or positive int32")
         self.chunked_prefill_size = chunked_prefill_size  # 单次 Prefill 的上限，-1 沿用协调器默认值。
         self.environment = dict(environment) if environment is not None else None
+        self._model_features = None  # 当前会话加载时的能力快照，卸载时核对，旧协议无此字段。
+        self._host_prefix = False  # 创建子进程时从实际传入的配置固定，父进程后续环境变化不影响本会话。
         self.output = Path(output).resolve()
         if self.environment is not None:
             from .hicache import WORKER_CONFIG
@@ -361,9 +364,37 @@ class Qwen3ProcessSession:
                 type(entry[key]) is not type(value) for entry in cache for key, value in EMPTY.items()):
             raise RuntimeError("session returned nonempty or invalid KV state")
 
+    def _check_features(self, report, *, reset):
+        """/** 核对逐卡能力和有序交集。旧版协调器仅允许在未启用主机缓存时省略能力报告。 */"""
+        if "model_features" not in report and not self._host_prefix and (not reset or self._model_features is None):
+            return
+
+        info = report.get("model_features")
+        if (not isinstance(info, dict) or info.keys() != {"common", "ranks"} or
+                not isinstance(info["ranks"], list) or len(info["ranks"]) != len(self.devices)):
+            raise RuntimeError("invalid model feature report")
+
+        required = {"text", "greedy", "gpu_sampling", "chunked_prefill"}
+        for rank, names in enumerate(info["ranks"]):
+            if (not isinstance(names, list) or not 1 <= len(names) <= 64 or
+                    any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names) or
+                    len(set(names)) != len(names) or not required.issubset(names) or
+                    ("prefix_cache" in names) != (self._prefix_options is not None) or
+                    ("host_prefix" in names) != self._host_prefix):
+                raise RuntimeError(f"invalid model features at rank {rank}")
+        common = set.intersection(*(set(names) for names in info["ranks"]))
+        if info["common"] != [name for name in info["ranks"][0] if name in common]:
+            raise RuntimeError("inconsistent common model features")
+        if reset:
+            if info != self._model_features:
+                raise RuntimeError("model features changed during session")
+        else:
+            self._model_features = copy.deepcopy(info)
+
     def _check_graph(self, report, *, reset=False, decodes=None, cleared=False):
         key = "graph_after_unload" if reset else "graph"
         if self._dense_qwen35 and report.get("event") in ("ready", "shutdown"):
+            self._check_features(report, reset=reset)
             actual = report.get("prefix_cache")
             if (actual != self._prefix_options or (actual is not None and (
                     any(type(value) is not int for value in actual.values()) or
@@ -470,6 +501,10 @@ class Qwen3ProcessSession:
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
                 environment = dict(self.environment if self.environment is not None else os.environ)
                 environment.pop(process_admission.PRIORITY_KEY, None)
+                if self._dense_qwen35:
+                    from .hicache import WORKER_CONFIG
+                    native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))
+                    self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(
                     command, pass_fds=(child.fileno(), cancel_child.fileno()), stdout=stdout, stderr=stderr,
                     env=environment))

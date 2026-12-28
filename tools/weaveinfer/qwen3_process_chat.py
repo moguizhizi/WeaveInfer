@@ -250,6 +250,15 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
         raise ValueError('unsupported process text model')
     config = text_config(config)
+    # 当前进程入口只把文本编码成 Token。先检查原始消息，避免模板跳过图片等未支持的输入。
+    if messages is not None:
+        if (raw or not isinstance(messages, (tuple, list)) or not messages or
+                any(not isinstance(item, dict) or set(item) != {"role", "content"} or
+                    not isinstance(item["content"], str) for item in messages)):
+            raise ValueError("process text model requires text-only chat messages")
+    elif not isinstance(prompt, str):
+        raise ValueError("process text model requires a text prompt")
+
     if raw:
         ids = tokenizer.encode(prompt, add_special_tokens=False)
     else:

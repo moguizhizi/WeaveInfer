@@ -236,6 +236,7 @@ private:
         AdmissionTicket ticket{};     ///< 保留原始优先级、首次顺序和时限。运行期间只暂停累计排队时长。
         GenerationResult result{};    ///< 已确认的输出历史。重算时作为输入，不产生重复输出。
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
+        uint32_t residentTokens{};    ///< 本代各卡已证实占页的输入位置数。迟到计算也计入，撤销未执行行不计，抢占归还后清零。
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
     };
     AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
@@ -342,9 +343,9 @@ private:
     std::optional<ExecutorReply> BeginRound(uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,
                                             GenerationBudget &room, const AdmissionRoom &available);
-    /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
-    void FinishRound(const GenerationEvents &events, bool allowBatch = false);
-    /** 只在正常轮末尝试一次独立续算，归还方的页和槽位全程按仍在使用计入预算。 */
+    /** 按请求归还已结束的分配。返回是否已在本次收尾中执行一批独立续算。 */
+    bool FinishRound(const GenerationEvents &events, bool allowBatch = false);
+    /** 只在调度轮边界尝试一次独立续算，归还方的页和槽位全程按仍在使用计入预算。 */
     bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
                            bool &released);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

@@ -167,6 +167,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     };
     auto initialize = [&] {
         auto init = Control(begin, events);
+        item.residentTokens = init.computed;
         allocated();
         return init;
     };
@@ -208,6 +209,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
             prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
     }
     ConfirmControl(begin, result.initialization);
+    item.residentTokens = result.initialization.computed;
     allocated();
     if (recompute) {
         // 即使期间已取消，首块也已发出。保留本轮开销，丢弃迟到结果并按本代正常归还。
@@ -341,6 +343,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
     request.Preempt(key);
     Control(request.PlanPreemptRelease(), events);
     request.GroupReleased(key);
+    item.residentTokens = 0;
     if (Stopped(item, events)) {
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
         if (request.Status() != RequestLifecycle::State::Finished)
@@ -494,15 +497,17 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
  */
 bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end,
                                           const GenerationEvents &events, bool &released) {
-    if (!backend.releaseBatchAsync || !events.wait || running.size() < 2 || !waiting.empty() ||
-        (end.reason != FinishReason::EOS && end.reason != FinishReason::LENGTH)) return false;
+    if (!backend.releaseBatchAsync || !events.wait || running.size() < 2 ||
+        (!waiting.empty() && running.size() < budget.maxBatch)) return false;
     auto room = NewBudget();
     for (auto &entry : running) {
         auto &item = entry.second;
         const auto counts = item.request.Counts();
-        if (!item.request.AllInUse() || counts.computed != counts.planned || item.request.HasPendingStep() ||
-            (entry.first != order && Stopped(item, events))) return false;
-        room.Hold(counts.computed);
+        if (!item.request.AllInUse() || item.request.HasPendingStep()) return false;
+        if (!Stopped(item, events) &&
+            (counts.computed != counts.planned || item.residentTokens != counts.computed)) return false;
+        // 取消、超时或交付失败时，已执行但被丢弃的输入仍然占页。未执行的撤销行不占新页。
+        room.Hold(item.residentTokens);
     }
 
     std::vector<uint64_t> orders;
@@ -511,6 +516,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     for (auto candidate : ContinuationOrder(false)) {
         if (candidate == order) continue;
         auto &item = running.at(candidate);
+        if (Stopped(item, events)) continue;
         if (events.trace && events.trace(item.sequence)) return false;
         const auto start = item.request.Counts().computed;
         const auto until = item.request.PrefillEnd();
@@ -569,14 +575,15 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
 }
 
 /** 只有本请求的资源收尾成功后才向调用方交付结果，不查询其他请求的空闲状态。 */
-void ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBatch) {
+bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBatch) {
+    bool advanced = false;
     for (;;) {
         // 等待一次归还时更早遍历过的请求也可能过期，从头复查并逐个确认，避免遗留收尾项。
         RefreshDeadlines(events);
         auto it = std::find_if(running.begin(), running.end(), [&](auto &entry) {
             return Stopped(entry.second, events);
         });
-        if (it == running.end()) return;
+        if (it == running.end()) return advanced;
         auto &item = it->second;
         auto &request = item.request;
         if (request.Reason() == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
@@ -585,8 +592,8 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
         end.reason = request.Reason();
         bool released = false;
         try {
-            if (allowBatch && ReleaseAndAdvance(it->first, end, events, released)) {
-                allowBatch = false;
+            if (allowBatch && !advanced && ReleaseAndAdvance(it->first, end, events, released)) {
+                advanced = true;
                 continue;
             }
             Control(end, events);
@@ -706,6 +713,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         auto &request = item.request;
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        item.residentTokens = reply.computed;
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
         // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
         if (Stopped(item, events)) {
@@ -748,7 +756,11 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
 
     uncertain = true;
     try {
-        FinishRound(events);
+        // 轮间到达的取消和超时也可以与本轮独立计算并行。已经实际执行一批就交还控制权。
+        if (FinishRound(events, true)) {
+            uncertain = false;
+            return;
+        }
         std::vector<ExecutorCommand> commands;
         auto room = NewBudget();
         const auto selected = SelectRound(events, commands, room);

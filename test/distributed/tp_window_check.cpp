@@ -103,8 +103,26 @@ void Wire(const std::string &mode) {
         Send(fd[2 * rank + 1], {Kind::ExecutorReply, 17, seq, EncodeAheadReplies(tail, skip, Results(tail, rank, skip), rank)},
              deadline);
     };
+    const auto beforeRoot = [&](const WorkerReceipt &sink, const Plans &batch, uint32_t mask) {
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Check(wake->available.wait_until(lock, deadline, [&] { return sink.HasBatches(lock); }) &&
+              !sink.Ready(lock), "fast worker blocked by root");
+        lock.unlock();
+        const auto events = sink.TakeBatches();
+        Check(events.size() == 1 && events.front().rank == 1 &&
+              events.front().vocab == (mask == 3 ? 0u : 64u) &&
+              events.front().rows.size() == batch.size(), "wrong progress batch");
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto &row = events.front().rows[i];
+            const bool omitted = mask & (1u << i);
+            Check(row.key == batch[i].key && row.start == batch[i].start && row.skipped == omitted &&
+                  row.computed == row.start + !omitted && row.usage.pages == !omitted &&
+                  row.usage.slots == !omitted, "wrong rank or row");
+        }
+    };
     sendFirst(1);
     if (mode == "skew") sendTail(1);
+    beforeRoot(*window.first, first, 0);
     sendFirst(0);
     {
         std::unique_lock<std::mutex> lock(wake->mutex);
@@ -113,9 +131,11 @@ void Wire(const std::string &mode) {
     Check(window.replies.size() == 2 && window.replies[0].token == 12 &&
           window.replies[1].rankUsage.size() == 2 && !window.Offer(tail), "first progress");
     if (mode != "skew") sendTail(1);
+    if (mode != "stale") beforeRoot(*window.done, tail, skip);
     sendTail(0);
 
     const auto replies = job.get();
+    Check(window.first->TakeBatches().empty() && window.done->TakeBatches().empty(), "duplicate early event");
     Check(sequence == 10 && replies.size() == 2, "continuation size");
     for (size_t i = 0; i < replies.size(); ++i) {
         Check(bool(replies[i]) == !(skip & (1u << i)), "wrong skip");
@@ -177,7 +197,12 @@ void Run(const std::string &mode) {
         frames.push_back({Kind::ExecutorReply, 17, 10, EncodeAheadReplies(copy, mask, local, rank)});
     }
     if (mode == "missing") frames.pop_back();
-    auto replies = DecodeGroupAheadReplies(plans, frames, 4);
+    WorkerReceipt receipt(std::make_shared<SchedulerWake>());
+    RankBatchReplies<std::optional<ExecutorReply>> arrivals(plans, 4);
+    for (size_t rank = frames.size(); rank-- > 0;) arrivals.Observe(rank, frames[rank], &receipt);
+    auto replies = DecodeGroupAheadReplies(plans, frames, 4, &arrivals);
+    const auto early = receipt.TakeBatches();
+    Check(early.size() == 3 && early.front().rank == 3 && early.back().rank == 1, "wrong arrival order");
     Check(mode == "four" && !replies[0] && replies[1] && replies[1]->token == 13 &&
           replies[1]->rankUsage.size() == 4 && replies[1]->readyPages == 7 && replies[1]->safePages == 9, "TP4");
 }

@@ -62,10 +62,11 @@ ExecutorReply Compute(const ExecutorCommand &plan) {
  * @param plans 请求 B 的独立计算。
  * @param delivered 主线程已经交付先到的结果后才解除的等待，避免靠睡眠推断先后。
  * @param registered 调度线程核实第一张卡的归还时置位，才允许其他卡提交最终回执。
+ * @param reported 四卡时确认末号卡的计算进度后才让其余卡返回。
  */
 void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
              const std::vector<ExecutorCommand> &plans, std::future<void> &delivered,
-             std::future<void> &registered) {
+             std::future<void> &registered, std::future<void> &reported) {
     const auto limit = Clock::now() + 4s;
     const auto world = peers.endpoints.size();
     const bool retry = mode == "retry";
@@ -112,9 +113,13 @@ void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
         Check(next.payload == EncodePlans(plans), "changed batch or duplicate retry");
     }
 
+    if (mode == "tp4") {
+        compute(world - 1, false);
+        Check(reported.wait_until(limit) == std::future_status::ready, "blocked individual computation");
+    }
     for (size_t rank = 0; rank < world; ++rank) {
         if (reverse) finish(rank, false);
-        else compute(rank, false);
+        else if (mode != "tp4" || rank + 1 < world) compute(rank, false);
     }
     if (reverse || mode == "batch_first" || mode == "bad_release" || mode == "tp4")
         Check(delivered.wait_until(limit) == std::future_status::ready, "first result blocked");
@@ -140,14 +145,17 @@ void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
  * @param window 两次交付共用的结果区。
  * @param delivered 控制线程交付首项后的通知，仅由模拟对端等待。
  * @param registered 控制线程独立登记单卡确认后的通知，仅由模拟对端等待。
+ * @param reported 第一张卡的计算反馈已经过控制线程检查，尚未交付批次结果。
  */
 void Exchange(const std::string &mode, size_t world, const ExecutorCommand &end,
               const std::vector<ExecutorCommand> &plans, ReleaseBatchWindow &window,
-              std::future<void> &delivered, std::future<void> &registered) {
+              std::future<void> &delivered, std::future<void> &registered, std::future<void> &reported) {
     Peers peers;
     peers.Open(world);
     uint64_t sequence = first - 1;
-    auto response = std::async(std::launch::async, [&] { Respond(peers, mode, end, plans, delivered, registered); });
+    auto response = std::async(std::launch::async, [&] {
+        Respond(peers, mode, end, plans, delivered, registered, reported);
+    });
     try {
         const auto policy = mode == "retry" ? ControlRetryPolicy{300, 1} : ControlRetryPolicy{};
         ExchangeReleaseBatch(peers.watch, sequence, mode == "timeout" ? 500 : 3000, policy, end, plans, window);
@@ -180,7 +188,10 @@ void Drive(const std::string &mode) {
     auto delivered = firstDelivery.get_future();
     std::promise<void> firstRank;
     auto registered = firstRank.get_future();
-    std::vector<size_t> partial, draining;
+    std::promise<void> firstProgress;
+    auto reported = firstProgress.get_future();
+    std::vector<size_t> partial, draining, early;
+    ExecutorCommand independent{ExecutorOp::ExecuteBatch};
     RequestKey retiring{};
     int submitted = 0, cleanup = 0, done = 0, ordinary = 0;
     std::string order;
@@ -232,9 +243,10 @@ void Drive(const std::string &mode) {
             Check(end.reason == reason, "wrong ending request");
         }
         retiring = end.key;
+        independent = plans.front();
         return std::async(std::launch::async, [&, end, plans, window] {
             try {
-                Exchange(mode, world, end, plans, *window, delivered, registered);
+                Exchange(mode, world, end, plans, *window, delivered, registered, reported);
             } catch (...) {
                 window->first->Publish();
                 window->done->Publish();
@@ -270,8 +282,20 @@ void Drive(const std::string &mode) {
     events.wait = [&](const WorkerReceipt &receipt, auto until) {
         std::unique_lock<std::mutex> lock(events.wake->mutex);
         events.wake->available.wait_until(lock, std::min(until, Clock::now() + 5s),
-                                          [&] { return receipt.Ready(lock) || receipt.HasReleases(lock); });
+                                          [&] { return receipt.Ready(lock) || receipt.HasReleases(lock) || receipt.HasBatches(lock); });
         return receipt.Ready(lock);
+    };
+    events.rankProgress = [&](const RankBatchProgress &progress) {
+        Check(progress.rank < world && progress.vocab == 32 && progress.rows.size() == 1 &&
+              std::find(early.begin(), early.end(), progress.rank) == early.end(), "duplicate early reply");
+        const auto &row = progress.rows.front();
+        Check(row.key == independent.key && row.start == independent.start && !row.skipped &&
+              row.computed == row.start + independent.count, "wrong independent row");
+        if (mode == "tp4" && early.empty())
+            Check(progress.rank == world - 1 && !done && engine.ActivePages() == 2 && order.empty(),
+                  "partial result delivered");
+        early.push_back(progress.rank);
+        if (early.size() == 1) firstProgress.set_value();
     };
     events.rankDraining = [&](const RequestKey &key, size_t rank) {
         Check(key == retiring && rank < world && engine.ActivePages() &&
@@ -350,6 +374,8 @@ void Drive(const std::string &mode) {
         broken ? "invalid executor progress or usage" : "";
     Check(broken ? failure.find(expectedFailure) != std::string::npos : failure.empty(), "wrong failure");
     const bool noRank = skip || mode == "stale" || mode == "forged";
+    if (mode == "bad_batch") Check(early.empty() || early == std::vector<size_t>{1}, "invalid progress");
+    else Check(early.size() == (noRank ? 0 : world - 1), "wrong number of early replies");
     const auto expectedDraining = noRank ? 0 : world - (mode == "mixed" || mode == "prefix");
     Check(draining.size() == expectedDraining, "missing in-flight notification");
     // 无效归还前若另一张卡先返回，其独立确认仍有效。
@@ -361,6 +387,7 @@ void Drive(const std::string &mode) {
     if (mode == "batch_first" || mode == "tp4") Check(order == "BA", "late B");
     if (mode == "release_first" || skip) Check(order == "AB", "late A");
     std::cout << ",\"order\":\"" << order << "\",\"paired\":" << submitted << ",\"done\":" << done
+              << ",\"early_workers\":" << early.size()
               << ",\"draining\":" << draining.size()
               << ",\"partial\":" << partial.size() << ",\"cleanup\":" << cleanup << ",\"tokens\":" << tokens.size() << ",\"world\":" << world;
 }

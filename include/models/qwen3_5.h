@@ -166,7 +166,7 @@ namespace weaveinfer {
         /**
          * 对整个稠密 Decode 批次回放一次指定规格的进程图，提交后不允许切换到普通前向。
          * @param rows 按指令顺序排列的独立请求，全部为单步解码。
-         * @param logits 输出连续 FP32 [1,B,V]，第 b 行对应 rows[b]。
+         * @param logits 输出连续 FP32 [1,B,V]，V 为本卡词表分片宽度，第 b 行对应 rows[b]。
          * @param writes 所有行共享的逐层写入证明，只有回放和状态回写完成才记录。
          * @param paddingPage 精确命中时为 -1。需要补齐一行时，传入执行器独占的公共页号。
          */
@@ -175,7 +175,7 @@ namespace weaveinfer {
 
         /**
          * 使用临时前缀捕获本实例的稠密 Decode，仅在本卡 KV 池建好且尚未接受请求时调用。
-         * @param rows 单次回放的真实请求数，同一规格不得重复捕获。
+         * @param rows 捕获行数，包含未来可能补齐的位置。多卡按相同次序捕获，每次重建前先销毁旧图。
          */
         void CaptureProcessGraph(int rows);
 

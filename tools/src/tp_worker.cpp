@@ -1007,7 +1007,7 @@ int main(int argc, char **argv) {
                     execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
                         static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
-                        (runtime.cudaGraph && world != 1) || runtime.customAllReduce || runtime.prefixCache ||
+                        runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||

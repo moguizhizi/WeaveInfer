@@ -58,6 +58,36 @@ inline void IntersectPrefixPositions(ncclComm_t group, uint8_t *flags, size_t co
 }
 
 /**
+ * 在模型启动的必要决策点对本副本取最小值。调用方须保证各卡以相同顺序进入。
+ * @param group Worker 已核对身份的多卡通信组，仅在此调用期间借用。
+ * @param local 本卡提供的无符号状态值或页数。
+ * @return 全组最小值。设备访问或通信未确认时抛出异常，禁止继续捕获或降档。
+ */
+inline uint32_t WorkerWarmupMin(ncclComm_t group, uint32_t local) {
+    if (!group) throw std::invalid_argument("missing warmup communicator");
+    uint32_t value = local;
+    void *buffer = nullptr;
+    if (cudaMalloc(&buffer, sizeof(value)) != cudaSuccess)
+        throw std::runtime_error("cannot allocate warmup scalar status");
+    const auto stream = cudaStreamPerThread;
+    const bool copied = cudaMemcpyAsync(buffer, &value, sizeof(value), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    const auto reduction = copied ? ncclAllReduce(buffer, buffer, 1, ncclUint32, ncclMin, group, stream)
+                                  : ncclSuccess;
+    const bool submitted = copied && reduction == ncclSuccess &&
+        cudaMemcpyAsync(&value, buffer, sizeof(value), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
+
+    // 只在本次启动裁决等待设备。访问状态不明时保留缓冲区，由故障进程退出清理。
+    const auto done = cudaStreamSynchronize(stream);
+    RequireNccl(reduction, "NCCL warmup capacity");
+    if (done != cudaSuccess)
+        throw std::runtime_error("unconfirmed warmup scalar exchange");
+    ConfirmWorkerCollective(group);
+    if (cudaFree(buffer) != cudaSuccess || !submitted || value > local)
+        throw std::runtime_error("invalid warmup scalar exchange");
+    return value;
+}
+
+/**
  * 多槽位加载时，在首次模型集合通信前确认是否有卡需要降低并发上限。
  *
  * 本卡已确认槽位不足时直接参与裁决，其余卡先独立完成本卡准备。使用一个设备
@@ -73,27 +103,9 @@ inline void IntersectPrefixPositions(ncclComm_t group, uint8_t *flags, size_t co
 inline uint32_t FirstInsufficientSlotRank(int device, uint32_t rank, uint32_t world, ncclComm_t comm,
                                           bool insufficient) {
     const auto group = WorkerCollective(device, rank, world, comm);
-    uint32_t value = insufficient ? rank : world;
+    const uint32_t value = insufficient ? rank : world;
     if (!group) return value;
 
-    void *buffer = nullptr;
-    if (cudaMalloc(&buffer, sizeof(value)) != cudaSuccess)
-        throw std::runtime_error("cannot allocate warmup slot status");
-    const auto stream = cudaStreamPerThread;
-    const bool copied = cudaMemcpyAsync(buffer, &value, sizeof(value), cudaMemcpyHostToDevice, stream) == cudaSuccess;
-    const auto reduction = copied ? ncclAllReduce(buffer, buffer, 1, ncclUint32, ncclMin, group, stream)
-                                  : ncclSuccess;
-    const bool submitted = copied && reduction == ncclSuccess &&
-        cudaMemcpyAsync(&value, buffer, sizeof(value), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-
-    // 只在本次启动裁决等待设备。访问状态不明时保留缓冲区，由故障进程退出清理。
-    const auto done = cudaStreamSynchronize(stream);
-    RequireNccl(reduction, "NCCL warmup capacity");
-    if (done != cudaSuccess)
-        throw std::runtime_error("unconfirmed warmup slot exchange");
-    ConfirmWorkerCollective(group);
-    if (cudaFree(buffer) != cudaSuccess || !submitted || value > world || (insufficient && value > rank))
-        throw std::runtime_error("invalid warmup slot exchange");
-    return value;
+    return WorkerWarmupMin(group, value);
 }
 } // namespace weaveinfer::distributed

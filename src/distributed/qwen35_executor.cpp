@@ -280,7 +280,7 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
 /**
  * 预热后在单模型、无活动请求的本卡 Worker 内确定最终共享页池。
  * 先保留预热工作区的实测占用。替换页池时先解除旧地址依赖，再释放并整池重建。
- * @param model 已同步的稠密 Eager 模型，禁止用于已有回放图的实例。
+ * @param model 已完成普通预热的稠密模型，禁止用于已有回放图的实例。
  * @param layout 本卡每个 K/V 池的页布局。
  * @param minimum 已由模型配置计算的单请求最低保障。
  * @param params 仅在加载期间有效的 Worker 规划接口。
@@ -288,11 +288,12 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @param states 未分配的线性状态池所需字节数。
  * @param trace 是否逐池记录最终可用页数。
  * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
+ * @param graphGroup 多卡图使用的本副本通信组。其他路径为空，不参与图规格或页数协商。
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
                        const LoadParams &params, const ModelInfo &info, uint64_t states, bool trace,
-                       uint32_t diagnosticLimit) {
+                       uint32_t diagnosticLimit, ncclComm_t graphGroup) {
     const auto device = params.parallel.device;
     const auto &budget = params.options.kvBudget;
     const auto perPage = minimum.totalBytes / minimum.pages;
@@ -319,7 +320,18 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
         if (diagnosticLimit && perPage && available / perPage >= diagnosticLimit)
             available = diagnosticLimit * perPage;
         for (;;) {
-            const auto target = minimum.PagesWithin(available, layout.pageLen);
+            // 本卡不足时也要参加本轮裁决，不能在其他卡进入归约前单独退出。
+            const auto local = graphGroup && available < minimum.totalBytes
+                ? uint64_t(0) : minimum.PagesWithin(available, layout.pageLen);
+            // 重建页池会触发整组重新捕获。每轮取各卡能容纳的共同页数后才能决定退出。
+            const auto target = graphGroup ? WorkerWarmupMin(graphGroup, uint32_t(local)) : local;
+            if (!target)
+                throw std::runtime_error("insufficient TP graph KV capacity after capture");
+            if (target < minimum.pages || target > local)
+                throw std::runtime_error("invalid graph KV page consensus");
+            if (graphGroup)
+                std::fprintf(stderr, "QWEN35_GRAPH_KV rank=%u current=%zu local=%zu target=%zu\n",
+                             params.parallel.rank, size_t(pages), size_t(local), size_t(target));
             std::fprintf(stderr, "WORKER_KV_BUDGET gpu=%d current=%zu page_bytes=%zu available=%zu target=%zu\n",
                          device, size_t(pages), size_t(perPage), size_t(available), size_t(target));
             if (target == pages) break;
@@ -1052,13 +1064,13 @@ public:
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "process decode requires CUDA embedding"};
         if (!p.parallel.world || p.parallel.rank >= p.parallel.world || (p.parallel.world > 1 && !comm) ||
             p.modelType != "qwen3_5" ||
-            p.options.precision != "float16" || (p.options.graph && p.parallel.world != 1) ||
+            p.options.precision != "float16" ||
             (p.options.prefixCache && p.parallel.world > 1 && !p.options.intersectPrefixes) ||
             (!p.options.prefixCache && (p.options.snapshotTokens || p.options.snapshotPages)) ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
             !p.limits.slots || p.limits.slots > p.limits.pages || p.options.prefillLimit > kServicePositions ||
             p.limits.bytes || GetWeaveInferEnv().cudaGraph || GetWeaveInferEnv().skipWarmup)
-            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires FP16, 2048 positions and TP1 for graph execution"};
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 FP16 and 2048 positions"};
         std::unique_ptr<Qwen3_5Model> loaded;
         try {
             DenseLayout next;
@@ -1175,6 +1187,8 @@ public:
                 GetPageLen() != 128 || GetMaxTokens() < kServicePositions)
                 throw std::runtime_error("Qwen3.5 warmup or capacity check failed");
             lookup->Check();
+            const auto graphGroup = p.options.graph && next.world > 1 ? comm : nullptr;
+            std::optional<std::string> capacityError;
             if (probe) {
                 const auto measured = probe->Finish();
                 try {
@@ -1182,10 +1196,18 @@ public:
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
                                             stateBytes, scratch, info.vocabSize});
                 } catch (const WarmupCapacityError &failure) {
-                    // 同步已经成功。当前实例尚未发布，重试必须在新的 Worker 中执行。
-                    isolated = true;
-                    return ExecutorError{Code::WARMUP_CAPACITY, Scope::Worker, failure.what()};
+                    capacityError = failure.what();
                 }
+            }
+            // 单卡容量不足时所有参与者都须退出本轮预热，否则其他卡会独自进入图内 SUM。
+            if (graphGroup) {
+                const auto first = WorkerWarmupMin(graphGroup, !capacityError ? next.world : next.rank);
+                if (first < next.world && !capacityError)
+                    capacityError = "insufficient graph warmup capacity on rank " + std::to_string(first);
+            }
+            if (capacityError) {
+                isolated = true;
+                return ExecutorError{Code::WARMUP_CAPACITY, Scope::Worker, std::move(*capacityError)};
             }
 
             kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
@@ -1211,8 +1233,9 @@ public:
                 !convTraceDir.empty() || !recurrentTraceDir.empty()))
                 throw std::invalid_argument("graph cannot run per-layer diagnostics");
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info, stateBytes,
-                                                !indexTraceDir.empty(), pageLimit);
+                                                !indexTraceDir.empty(), pageLimit, graphGroup);
             if (p.options.graph) {
+                if (graphGroup) ConfirmWorkerCollective(graphGroup);
                 lookup->Check();
                 paddingPage = qwen35::PlanPaddingPage(info.capacity.pages,
                     std::max<uint64_t>(minimum.pages, p.limits.pages), info.capacity.slots, p.options.graphPadding);
@@ -1617,6 +1640,7 @@ private:
                 failure = Code::COMPUTE_FAILED;
                 model->ForwardProcessDecodeGraph(rows, scores, writes,
                                                  input.graphRows == rows.size() ? -1 : paddingPage);
+                if (parallel.world > 1) ConfirmWorkerCollective(comm);
                 embedding->Check();
                 if (scores.dataDevice != DataDevice::CUDA || !scores.cudaData ||
                     scores.dataType != DataType::FLOAT32 || scores.Count(0) != rows.size() * plan.vocabCount)

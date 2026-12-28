@@ -331,7 +331,7 @@ def dp_pair(channel, reader, model, report, cache):
         send(channel, result)
 
 
-def replace_workers(channel, root, report, ready, children, stack):
+def replace_workers(channel, root, report, ready, children, stack, during=None):
     """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
     mode = root.name.removeprefix("resident_load_dp_wr_")
     if report["workers"][0]["device"] and mode != "all":
@@ -365,6 +365,8 @@ def replace_workers(channel, root, report, ready, children, stack):
         send(channel, dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, reason="load failed"))
         return
 
+    if during is not None:
+        during()
     wait("resume")
     new = [stack.enter_context(subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
                                                 stdin=subprocess.PIPE)) for _ in children]
@@ -388,6 +390,38 @@ def replace_workers(channel, root, report, ready, children, stack):
     send(channel, fresh)
     if mode == "old_result":
         report["workers"] = report["initial_workers"]
+
+
+def stop_in_rebuild(channel, reader, root, report, ready, children, stack, cache, data):
+    """/** 在新组尚未就绪时，仅交付收到取消或到期的原提交。等待测试端放行后才启动新组。 */"""
+    name = root.name.removeprefix("resident_load_dp_wr_stop_")
+    key = dict(id=data["id"], uuid=data["uuid"])
+    prefill = name.startswith("prefill")
+    if prefill:
+        send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+
+    def stop():
+        timeout = "deadline_ns" in data
+        if not timeout and name != "unsent":
+            cancel = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
+            if cancel != dict(key, op="cancel"):
+                raise RuntimeError("unexpected cancellation frame")
+        if timeout and name != "early":
+            time.sleep(max(0, (int(data["deadline_ns"]) - time.monotonic_ns()) / 1e9))
+        info = dict(kind="stopped", worker_epoch=0, old_group_reaped=name != "unreaped")
+        result = dict(report, event="result", **key, admitted=prefill, reusable=True, worker_recovery=info,
+                      request=data["request"], status="FAIL", cancelled=not timeout, steps=[], cache_after_error=cache,
+                      finish_reason="timeout" if timeout else "cancelled",
+                      error="request deadline exceeded" if timeout else "generation cancelled")
+        if timeout:
+            result["deadline_ns"] = "1" if name == "wrong_deadline" else data["deadline_ns"]
+        if name == "output":
+            result["steps"] = [dict(token_id=3)]
+        if name == "epoch":
+            info["worker_epoch"] = 1
+        send(channel, result)
+
+    replace_workers(channel, root, report, ready, children, stack, during=stop)
 
 
 def fail_group(channel, reader, mode):
@@ -575,7 +609,8 @@ def serve(args, report, children, stack):
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
         send(channel, ready)
-        midflight = case in {"resident_load_dp_wr_" + name for name in (
+        stopping = case.startswith("resident_load_dp_wr_stop_")
+        midflight = stopping or case in {"resident_load_dp_wr_" + name for name in (
             "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
         if case.startswith("resident_load_dp_wr_") and not midflight and not case.endswith(("_no_ack", "_slow", "_probe")):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
@@ -636,6 +671,9 @@ def serve(args, report, children, stack):
                             evidence.update(input_tokens=2048, required_pages=16)
                         result["kv_rejection"] = evidence
                     send(channel, result)
+                    continue
+                if stopping and data["id"] == 1:
+                    stop_in_rebuild(channel, reader, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
                 if midflight and data["id"] == 1:
                     handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)

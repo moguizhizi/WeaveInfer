@@ -2031,8 +2031,10 @@ void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) 
     using Clock = AdmissionTicket::Clock;
     const bool cleanup = mode == "handoff_cleanup";
     const bool decode = mode == "handoff_decode";
-    const bool cancel = mode == "handoff_cancel";
-    const bool timeout = mode == "handoff_timeout";
+    const bool loading = mode == "handoff_stop_cancel" || mode == "handoff_stop_deadline";
+    const bool race = mode == "handoff_stop_race";
+    const bool cancel = mode == "handoff_cancel" || mode == "handoff_stop_cancel" || race;
+    const bool timeout = mode == "handoff_timeout" || mode == "handoff_stop_deadline";
     const bool priority = mode == "handoff_priority";
     const bool missing = mode == "handoff_unknown";
     const bool begin = mode == "handoff_begin";
@@ -2101,7 +2103,7 @@ void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) 
         old.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
                     std::vector<uint32_t>(id == 1 ? length : 1, id), options,
                     RequestPriority(priority && id == 2 ? "1" : "0"),
-                    timeout && id == 2 ? until : Clock::time_point::max());
+                    (timeout && id == 2) || (race && id == 1) ? until : Clock::time_point::max());
     }
     try {
         for (int step = 0; step < 2; ++step) old.Advance(events);
@@ -2122,7 +2124,40 @@ void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) 
                 item.finishReason == (first && cleanup ? "length" : "error"), "wrong group failure detail");
     }
     replacing = true;
-    if (timeout) std::this_thread::sleep_until(until);
+    if (loading) {
+        // 启动任务必须在原请求停止以后才能完成。若控制线程同步等待启动，独立的三秒保护会报错。
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        using Json = json11::Json;
+        for (int id = 1; id <= 3; ++id) {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", id}, {"uuid", std::to_string(id)}}));
+            Json frame;
+            Require(io.Read(frame) && frame["id"].int_value() == id, "invalid test submission");
+        }
+        std::promise<void> stopped;
+        auto signal = stopped.get_future();
+        auto handlers = events;
+        handlers.cancelled = [&](uint32_t id) { return io.Cancelled(id); };
+        handlers.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+            events.done(id, result, error);
+            io.Write(Json::object{{"event", "result"}, {"id", int(id)}, {"uuid", std::to_string(id)}});
+            stopped.set_value();
+        };
+        io.StartDuringRecovery([&] {
+            if (cancel) stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "1"}}));
+            Require(signal.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                    "worker loading blocked recovery stop");
+        }, [&] { return old.PollRecovery(handlers); });
+        io.Finish();
+    } else if (race) {
+        std::this_thread::sleep_until(until);
+        old.PollRecovery(events);
+    } else if (timeout) std::this_thread::sleep_until(until);
+    if (loading || race) {
+        Require(results.size() == 1 && results.at(cancel ? 1 : 2).admitted == cancel &&
+                old.RecoveryRequests().size() == 2, "missing stop before replacement");
+        report["before_load"] = int(results.size());
+    }
     ProcessGeneration next(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});
     next.RecoverFrom(old, events);
     Require(!old.Interrupted(), "repeat handoff possible");

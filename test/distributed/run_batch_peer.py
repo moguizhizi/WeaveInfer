@@ -14,6 +14,10 @@ from test_control_exit_worker import workers
 
 CASES = tuple(f"{mode}_{rank}" for mode in ("ok", "exit", "short", "cuda", "nccl", "mixed", "stale")
               for rank in (0, 1))
+# 主机检查器的实际通信确认次数和调用采样的行数。无设备上下文。
+CHECKS = {"check_prefill": (1, 0), "check_prefill_error": (1, 0), "check_forward_error": (1, 0),
+          "check_sample": (2, 2), "check_sample_error": (2, 2), "check_invalid": (2, 2),
+          "check_invalid_error": (2, 2)}
 
 
 def verify_reply(packet, rank, mode, directory):
@@ -100,19 +104,25 @@ def probe(args, directory, row, *, peer=False):
     """/** 使用现有 C++ 产物，只有两个协议对端由 Python 提供。 */"""
     name = row["case"]
     source = Path(__file__).resolve().parent
-    worker = directory / "worker"
-    shutil.copyfile(source / "batch_peer_worker.py", worker)
-    worker.chmod(0o700)
+    if name not in CHECKS:
+        worker = directory / "worker"
+        shutil.copyfile(source / "batch_peer_worker.py", worker)
+        worker.chmod(0o700)
     env = dict(os.environ, WEAVEINFER_TEST_EXIT_MODE=name, WEAVEINFER_TEST_EXIT_DIR=str(directory),
                PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1")
     command = [str(args.build.resolve() / "weaveinfer_batch_peer_check"), str(directory), name]
     result = row["native"] = run_case(name, command, directory, 35, parse_json=False, environment=env)
     require(result["status"] == "PASS", result.get("reason", "native failed"))
     status, actual, first, second = (directory / f"{name}.stdout.log").read_text().split()
+    if name in CHECKS:
+        require(status == "CHECKED" and name == actual and (int(first), int(second)) == CHECKS[name],
+                "wrong confirmation boundary")
+        row.update(confirmations=int(first), samples=int(second))
+        return
     require(status == "CHECKED" and name == actual and int(first) > 0 and int(second) > 0 and first != second,
             "missing peer identity")
     row.update(pids=[int(first), int(second)], reaped=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("多卡部分成功与故障组隔离", CASES, CASES, (), fixture, None, probe=probe))
+    raise SystemExit(run_suite("多卡部分成功与故障组隔离", CASES, CASES + tuple(CHECKS), (), fixture, None, probe=probe))

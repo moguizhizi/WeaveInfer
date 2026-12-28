@@ -1,5 +1,6 @@
 // 主机专项只以 Python 对端代替 Worker。正式进程组仍负责握手、下发、收帧、隔离和子进程回收。
 #include "distributed/process_group.h"
+#include "distributed/executor_batch.h"
 
 #include <cerrno>
 #include <chrono>
@@ -16,6 +17,82 @@ namespace fs = std::filesystem;
 /** 检查器失败与正式接口报告的运行异常分开。 */
 void Require(bool ok, const std::string &reason) {
     if (!ok) throw std::logic_error(reason);
+}
+
+/**
+ * 用生产完成入口注入本地通信检查结果，覆盖无采样、正常采样以及非法分数已广播的情况。
+ * @param name 本轮批次模式，故障必须在回填活动表或报告局部采样错误前传播。
+ */
+void CompletionCheck(const std::string &name) {
+    using namespace sync_worker;
+    const bool sampled = name != "check_prefill" && name != "check_prefill_error";
+    const bool nonfinite = name == "check_invalid" || name == "check_invalid_error";
+    const int failAt = name == "check_prefill_error" || name == "check_forward_error" ? 1 :
+                       name == "check_sample_error" || name == "check_invalid_error" ? 2 : 0;
+    ActiveRequests active;
+    BatchReport report;
+    std::vector<ExecutorCommand> plans;
+    std::optional<LogitsView> scores;
+    if (sampled) {
+        scores.emplace();
+        scores->stride = scores->vocabCount = 4;
+        auto buffer = std::make_shared<std::array<float, 8>>();
+        scores->buffer = {std::shared_ptr<const void>(buffer, buffer->data()), sizeof(*buffer), {}};
+    }
+    for (uint32_t id = 1; id <= 2; ++id) {
+        const RequestKey key{{uint8_t(id)}, 7};
+        const BeginInfo begin{key, id, 0, {0, 1, 0}, false, "test"};
+        active.emplace(key.uuid, ActiveRequest{begin, 0, {}, 0, id - 1});
+        ExecutorCommand plan{ExecutorOp::ExecuteBatch, key};
+        plan.count = 2;
+        ItemProgress progress{0, 2, {1, 0, 0}, {}, std::nullopt};
+        if (sampled) {
+            plan.step = 1;
+            progress.logitsRow = id - 1;
+            scores->rows.push_back({key, 1});
+        }
+        plans.push_back(plan);
+        report.items.emplace_back(key, progress);
+    }
+
+    float slots[2]{};
+    const auto submitted = PrepareBatch(plans, active, slots, 2);
+    int checks = 0;
+    size_t samples = 0;
+    auto confirm = [&] {
+        for (const auto &entry : active)
+            Require(!entry.second.computed && !entry.second.accepted && !entry.second.begin.usage.pages &&
+                    !entry.second.sample && !entry.second.outputInvalid, "progress before confirmation");
+        Require(samples == (checks ? 2u : 0u), "confirmation in wrong phase");
+        if (++checks == failAt)
+            throw ExecutorFailure({ExecutorCode::COLLECTIVE_FAILED, ErrorScope::Group, "mock NCCL",
+                                   std::nullopt, 3});
+    };
+    try {
+        auto result = FinishBatch(active, submitted, std::move(report), scores, VocabularyShard::Plan(8, 0, 2),
+            [&](size_t i, size_t row, ExecutorReply &) -> uint32_t {
+                Require(i == samples && i == row && checks == 1, "unconfirmed sample");
+                ++samples;
+                if (i && nonfinite) throw NonfiniteLogits();
+                return 5 + uint32_t(i);
+            }, true, confirm);
+        Require(!failAt && result.size() == 2 && checks == (sampled ? 2 : 1), "missing confirmation");
+        for (size_t i = 0; i < result.size(); ++i) {
+            const auto &req = active.at(plans[i].key.uuid);
+            Require(req.computed == 2 && req.begin.usage.pages == 1 && req.outputInvalid == nonfinite &&
+                    result[i].failedSample == (nonfinite ? 2u : 0u), "bad local progress");
+            if (!sampled || nonfinite) Require(!req.sample && !req.accepted, "unexpected sample");
+            else Require(req.sample == 5 + i && req.accepted == 1, "wrong confirmed sample");
+        }
+    } catch (const ExecutorFailure &error) {
+        Require(failAt && checks == failAt && error.detail.nativeCode == 3 &&
+                error.detail.code == ExecutorCode::COLLECTIVE_FAILED && error.detail.scope == ErrorScope::Group,
+                "missing group failure");
+        for (const auto &entry : active)
+            Require(!entry.second.computed && !entry.second.sample && !entry.second.accepted &&
+                    !entry.second.outputInvalid && !entry.second.begin.usage.pages, "committed failed result");
+    }
+    std::cout << "CHECKED " << name << ' ' << checks << ' ' << samples << '\n';
 }
 
 /** 在一张卡已经回复时排队第二批，故障后不能交付第一批或下发第二批。 */
@@ -125,7 +202,8 @@ void Exercise(const fs::path &root, const std::string &name) {
 int main(int argc, char **argv) {
     try {
         Require(argc == 3 && *argv[2], "expected directory and case");
-        Exercise(argv[1], argv[2]);
+        if (std::string(argv[2]).rfind("check_", 0) == 0) CompletionCheck(argv[2]);
+        else Exercise(argv[1], argv[2]);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

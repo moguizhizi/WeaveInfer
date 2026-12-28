@@ -65,6 +65,10 @@ elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry
     runner=run_control_retry.py
+elif [[ ${1:-} == --executor-pending-only ]]; then
+    shift
+    name=executor_pending
+    runner=run_executor_pending.py
 elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime

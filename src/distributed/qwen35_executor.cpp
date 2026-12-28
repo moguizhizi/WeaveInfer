@@ -3,6 +3,7 @@
 #include "devices/cuda/worker_restore.h"
 #include "distributed/kv_page_demand.h"
 #include "distributed/startup_schedule.h"
+#include "batch_workspace.h"
 #include "fp16_sum.h"
 #include "hicache.h"
 #include "model.h"
@@ -409,6 +410,7 @@ class DenseExecutor final : public IModelExecutor {
         std::thread::id thread = std::this_thread::get_id(); ///< 只有提交线程可检查其每线程流。
         bool waited{};                 ///< 曾观察到设备未就绪，仅供验收区分立即完成。
     };
+    std::optional<BatchWorkspace<Data>> scoreWorkspace; ///< 本卡多行 FP32 结果按行计费，输出消费者和末段共同持有。
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
     bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
@@ -1216,6 +1218,7 @@ public:
             } else {
                 exclusivePools = std::move(pools);
             }
+            scoreWorkspace.emplace(info.capacity.slots > 1 ? info.capacity.slots : 0);
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             plan = info;
             embedding = std::move(lookup);
@@ -1567,12 +1570,19 @@ private:
                     throw std::runtime_error("invalid CUDA logits");
                 if (sample && rows > 1) {
                     if (!row) {
+                        const auto *previous = scores.cudaData;
                         scores.dataDevice = DataDevice::CUDA;
                         scores.dataDeviceIds = logits.dataDeviceIds;
                         scores.Resize({int(rows), int(plan.vocabCount)});
                         scores.Allocate();
+                        if (!scores.cudaData || (previous && previous != scores.cudaData) ||
+                            scores.expansionBytes < uint64_t(rows) * plan.vocabCount * sizeof(float))
+                            throw std::runtime_error("invalid batch logits workspace");
+                        if (!indexTraceDir.empty())
+                            std::fprintf(stderr, "QWEN35_WORKSPACE %u %llu %u %u %u %d\n", parallel.rank,
+                                         static_cast<unsigned long long>(req.handle), item.start, rows,
+                                         plan.vocabCount, int(previous != nullptr));
                     }
-                    if (!scores.cudaData) throw std::runtime_error("cannot assemble batch logits");
                     RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
                                                        logits.cudaData, sizeof(float) * plan.vocabCount,
                                                        cudaMemcpyDeviceToDevice, cudaStreamPerThread),
@@ -1919,6 +1929,13 @@ public:
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
         }
 
+        // 单行直接由模型输出，只有多行拼接占用启动预算中的临时区。
+        // 输出视图与异步末段共享本次租约。尚未取得区域时不能淘汰前缀或提交前向。
+        auto scores = rows.size() > 1 ? scoreWorkspace->Acquire(rows.size(), [](size_t) {
+            return std::make_shared<Data>(DataType::FLOAT32);
+        }) : std::make_shared<Data>(DataType::FLOAT32);
+        if (!scores) return ExecutorError{Code::BUSY, Scope::Batch, "batch workspace still in use"};
+
         if (pages > heldPages) {
             try {
                 const auto additional = size_t(pages - heldPages);
@@ -1934,7 +1951,6 @@ public:
 
         BatchReport report;
         report.items.reserve(requests.size());
-        auto scores = std::make_shared<Data>(DataType::FLOAT32);
         // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
         const bool defer = !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
                            kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
@@ -2082,7 +2098,8 @@ public:
 
     /** 模型卸载只在 Worker 独占设备池且没有活跃请求时进行。 */
     Result<Done> UnloadModel() override {
-        if (!active.empty() || isolated || (stateSlots && stateSlots->Used()))
+        if (!active.empty() || isolated || tail || (stateSlots && stateSlots->Used()) ||
+            (scoreWorkspace && scoreWorkspace->Busy()))
             return ExecutorError{Code::BUSY, Scope::Worker, "model still in use"};
         if (!model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model not loaded"};
         const auto status = cudaDeviceSynchronize();
@@ -2096,6 +2113,7 @@ public:
         device = -1;
         prefixes.reset();
         stateSlots.reset();
+        scoreWorkspace.reset();
         exclusivePools.clear();
         intersectPrefixes = {};
         model = nullptr;

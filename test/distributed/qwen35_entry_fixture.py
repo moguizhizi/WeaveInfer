@@ -649,7 +649,7 @@ def serve(args, report, children, stack):
                 report.pop("prefix_cache")
             if case == "resident_prefix_bool":
                 report["prefix_cache"]["snapshot_pages"] = False
-        if case.startswith("resident_"):
+        if case.startswith("resident_") or (args.get("--cuda-graph") == "1" and len(cache) > 1):
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
                               request_deadline="monotonic_ns")
             if case.startswith("resident_load_"):
@@ -711,6 +711,8 @@ def serve(args, report, children, stack):
                 if data["op"] == "shutdown":
                     if case == "exact_changed":
                         report["cuda_graph_padding"] = True
+                    if case == "tp_changed_peer":
+                        report["model_features"]["ranks"][-1].append("private_extension")
                     if case == "graph_lost_at_shutdown":
                         report.pop("model_features")
                     if case == "resident_prefix_caps_lost":
@@ -851,11 +853,35 @@ def main():
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=workers)
         if args.get("--cuda-graph") == "1":
-            if len(devices) != 1:
-                raise ValueError("unexpected graph world")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"]
-            report.update(backend="qwen35_process_tp1_decode_graph", execution="decode_cuda_graph",
-                          model_features=dict(common=list(names), ranks=[list(names)]))
+            ranks = [list(names) for _ in devices]
+            common = list(names)
+            report.update(backend=f"qwen35_process_tp{len(devices)}_decode_graph", execution="decode_cuda_graph",
+                          model_features=dict(common=common, ranks=ranks))
+            if model.name == "tp_missing_peer":
+                ranks.pop()
+            if model.name == "tp_peer_no_graph":
+                ranks[-1].pop()
+            if model.name == "tp_bad_union":
+                ranks[0].append("private_extension")
+                common.append("private_extension")
+            if model.name == "tp_above_slots":
+                ranks[0].append("decode_graph_2")
+            if model.name == "tp_reversed":
+                common.reverse()
+            if model.name == "tp_duplicate_size":
+                ranks[-1].append("decode_graph_1")
+            if model.name == "tp_bad_size":
+                ranks[-1].append("decode_graph_01")
+            if model.name == "tp_large_size":
+                ranks[-1].append("decode_graph_17")
+            if model.name == "tp_unpaired":
+                ranks[-1].append("decode_graph_pad_4")
+            if model.name in ("tp_private", "tp_no_pad"):
+                ranks[-1].extend(["decode_graph_4", "decode_graph_pad_4"])
+            if model.name == "tp_common_pad":
+                for features in [common, *ranks]:
+                    features.extend(["decode_graph_4", "decode_graph_pad_4"])
             report["cuda_graph_padding"] = args.get("--cuda-graph-padding", "1") == "1"
             if model.name == "exact_missing":
                 report.pop("cuda_graph_padding")

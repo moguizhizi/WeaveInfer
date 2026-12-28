@@ -181,6 +181,10 @@ elif [[ ${1:-} == --dp-identity-only ]]; then
     shift
     name=dp_identity
     runner=run_dp_identity.py
+elif [[ ${1:-} == --dp-isolation-only ]]; then
+    shift
+    name=dp_isolation
+    runner=run_dp_isolation.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

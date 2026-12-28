@@ -321,15 +321,19 @@ class ProcessDPTests(unittest.TestCase):
         self.assertTrue((output / 'startup.failure.json').exists())
         self.assertTrue(next((output / 'replica-0').glob('*/session/shutdown.json')).is_file())
 
-    def test_worker_failure_blocks_new_dispatch_without_retry(self):
+    def test_coordinator_exit_keeps_independent_replica_ready(self):
         with make_normal_llm_model(self.args()) as model:
-            os.kill(model.replicas[0].session._process.pid, signal.SIGKILL)
-            with self.assertRaises((RuntimeError, OSError)):
-                model.generate(self.request)
-            self.assertEqual(model.state, 'failed')
-            with self.assertRaisesRegex(RuntimeError, 'DP pool is failed'):
-                model.generate(self.request)
-            self.assertEqual(model.replicas[1].session._next_id, 1)
+            lost = model.replicas[0].session
+            os.kill(lost._process.pid, signal.SIGKILL)
+            deadline = time.monotonic() + 4
+            while not lost.process_group_reaped:
+                self.assertLess(time.monotonic(), deadline, 'idle coordinator was not reaped')
+                time.sleep(0.01)
+            self.assertEqual(model.state, 'ready')
+            self.assertEqual(model.replica_faults()[0]['dp_rank'], 0)
+            result = model.generate(self.request)
+            self.assertEqual((result['dp_rank'], result['token_ids']), (1, [1]))
+            self.assertEqual(lost._next_id, 1)
 
     def test_cli_termination_during_startup_reaps_and_restores_handler(self):
         from weaveinfer import process_dp

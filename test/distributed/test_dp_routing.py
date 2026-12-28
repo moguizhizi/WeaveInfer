@@ -166,12 +166,16 @@ class RoutingTests(unittest.TestCase):
                     with self.assertRaises(GenerationCancelled):
                         future.result(timeout=5)
 
-    def test_missing_directory_refuses_policy_and_corruption_fails_pool(self):
+    def test_missing_directory_refuses_policy_and_corruption_isolates_its_replica(self):
         self.fixture.rename_model('dp_routing_missing')
         with self.assertRaisesRegex(RuntimeError, 'directory'):
             make_normal_llm_model(self.args())
         self.fixture.rename_model('dp_routing_corrupt')
         with make_normal_llm_model(self.args()) as model:
+            with self.assertRaisesRegex(RuntimeError, 'directory'):
+                model.generate(self.request)
+            self.assertEqual(model.state, 'ready')
+            self.assertEqual([v['dp_rank'] for v in model.replica_faults()], [0])
             with self.assertRaisesRegex(RuntimeError, 'directory'):
                 model.generate(self.request)
             self.assertEqual(model.state, 'failed')

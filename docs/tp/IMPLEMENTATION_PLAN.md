@@ -2079,3 +2079,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CUDA C++ 通信模块](../../src/distributed/process_allreduce.cu)统一提交 FP16、FP32 原地 SUM。Qwen3 稠密层沿用 FP32，按已选配置和元素上限使用共享显存或 NCCL。[Qwen3.5 的 C++ 适配器](../../src/distributed/fp16_sum.h)在加载时校验本卡通信组，查表、注意力输出及 MLP 下投影沿用 FP16 和同流 NCCL。单卡查表只校验输入。模型执行器仍决定各次调用和结果消费顺序。
 - [C++ Worker](../../tools/src/tp_worker.cpp)只在显式设置 `WEAVEINFER_WORKER_SUM_TRACE_DIR` 时启用[短请求诊断](../../tools/src/tp_sum_trace.h)。仅支持多卡 Eager，按进程号和指令序号分别保存布局与原始向量，每卡复用 32 MiB 页锁定主机存储。CUDA Runtime 在计算流上依次复制本卡贡献和全组结果，每条诊断命令结束时等复制完成再落盘。禁止将这些数据发送给协调器，禁止截断超限记录。此模式用于功能验证，不能用于测速。
 - [Python 专项](../../test/distributed/run_worker_sum.py)通过[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--worker-sum-only` 进入。[模拟模式](../../project/TODO.md#tp-04q16a)添加 `--fixtures-only`，设备模式指定已有构建目录、编译架构和模型目录，分别运行 [Qwen3](../../project/TODO.md#tp-04q16b) 和 [Qwen3.5](../../project/TODO.md#tp-04q16c) 稠密快照。对相同三个输入位置和三步生成，核对同一命令两卡贡献之和、各卡输出、精度、形状、实际后端和调用次数。张量非零误差记 WARNING，缺失或非法证据判失败。模型最终输出另与 TP1 逐请求分级比对。
+
+<a id="forward-plan"></a>
+
+### 7.51 协调器下发与本卡逐层执行
+
+- [C++ 通信线程](../../src/distributed/process_group.cpp)在上一节的短请求诊断开启时，按连接记录已发出的控制帧类型、区间、字节数、进程与序号。诊断不传输激活或逐层等待回执。退出帧不参与核对。
+- [C++ Worker](../../tools/src/tp_sum_trace.h)按前向指令绑定[线程内的记录流](../../src/distributed/worker_forward_trace.h)，与归约记录一同落盘。[Qwen3 的 CUDA C++ 执行器](../../src/distributed/qwen3_layer.cu)记录各层的实际提交顺序，[Qwen3.5 的 C++ 执行器](../../src/distributed/qwen35_executor.cpp)复用混合注意力前向的层序。提交记录不能单独证明设备计算成功。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--forward-plan-only`，加 `--fixtures-only` 运行[合成证据检查](../../project/TODO.md#tp-04m2a)。设备模式按上一节分别指定 [Qwen3](../../project/TODO.md#tp-04m2b) 或 [Qwen3.5](../../project/TODO.md#tp-04m2c) 模型目录、已有构建目录和架构。[Python 检查器](../../test/distributed/run_forward_plan.py)先检查归约张量和生成结果，再按各卡指令序号核对三次前向，允许跨卡日志交错。额外逐层指令、区间不符或层序不完整均失败。该检查限于双卡单请求 Eager，不能替代混合批次或计算图验收。

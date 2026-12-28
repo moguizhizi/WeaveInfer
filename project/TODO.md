@@ -621,7 +621,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | Qwen3.5 稠密已接独立预读和 TP4 延迟启动入口 | 待编译及 TP4 实机验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
 | [TP-04M1a](#tp-04m1a) | [启动预读时序证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | Python 模拟 | 10/10 通过 | 验收成功 | 只验延迟放行条件和合成轨迹 |
 | [TP-04M1b](#tp-04m1b) | [本卡分片预读与正式加载交接](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | C++ 主机检查已接 | 待编译及主机验证 | 未验收 | 逐字节核对 TP1、TP2，身份不符或快照失效时拒绝 |
-| [TP-04M2](#tp-04m2) | [协调器按任务下发计划，Worker 自行推进各层计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope) | 已确认六条执行约定，待实现 | 待验证 | 未验收 | 核对一次前向中的指令与通信顺序。各卡直接执行必要的集合通信，协调器按需等待相关结果，不得在层间增加全组确认或逐层发令 |
+| [TP-04M2](#tp-04m2) | [协调器按任务下发计划，Worker 自行推进各层计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope) | 已接按指令核验本卡前向和归约 | 待编译和设备验证 | 未验收 | 核对一次前向中的指令与通信顺序。各卡直接执行必要的集合通信，协调器按需等待相关结果，不得在层间增加全组确认或逐层发令 |
+| [TP-04M2a](#tp-04m2a) | [指令与本卡前向的关联检查](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | Python 合成记录 | 26/26 通过 | 验收成功 | 仅验证检查器对合法和错误记录的判定 |
+| [TP-04M2b](#tp-04m2b) | [Qwen3 稠密双卡前向边界](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | 已接兼容指令和逐层记录 | 待 TP2 Eager 验证 | 未验收 | 一次 Prefill、两次 Decode 的区间、层序及各卡归约 |
+| [TP-04M2c](#tp-04m2c) | [Qwen3.5 稠密双卡前向边界](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | 已接公共批次与混合层序 | 待 TP2 Eager 验证 | 未验收 | 每个计算区间各卡均按配置执行完整层序，不逐层发令 |
 | [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已抽取 [C++ 公共 CPU 规则](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)，普通 TP、MoE 及两条 PD 路径已接入，稠密 TP1 已接公共 GPU 采样器 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
 | [TP-04O](#tp-04o) | [12.1 默认 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接[稠密单卡贪心和随机采样](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-random)，多卡待接 | 待验证 | 未验收 | 核对 C++ 协调器管理采样参数并接收结果，普通生成在设备端选出 Token |
 | [TP-04Oa](#tp-04oa) | [CPU 参考采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接公共参考模块和单卡贪心、随机采样的同输入诊断 | 待验证 | 未验收 | 在相同输入、采样参数和随机数条件下核对 GPU 与 CPU 结果 |
@@ -3178,6 +3181,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04m2"></a>
 
 **TP-04M2｜协调器与 GPU Worker 的执行边界**　2026-12-24 用户确认[协调器下发任务与 Worker 执行模型的六条约定](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope)。沿正式推理入口对照[图 20](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-decode-coordination)，关联同一轮计划、协调器与各卡之间的指令、各卡本地前向和集合通信记录。核对调度器生成计划，协调器按 Prefill 或 Decode 任务下发，Worker 自行推进各层计算。检查模型层间没有等待协调器收齐各卡完成通知并逐层放行的过程。各卡须直接按约定顺序参与必要通信，协调器只等待本轮所需结果。采样位置另见 [TP-04O](#tp-04o)。
+
+<a id="tp-04m2a"></a>
+
+**TP-04M2a｜指令与本卡前向的关联检查**　2026-12-28 [Python 专项](../test/distributed/run_forward_plan.py) 20261228T071857Z_forward_plan_77af42ea 覆盖两种模型、显式及间隔层序、跨卡交错、错误会话或进程、指令缺失、逐层下发、错误区间及层序。另有 241 项兼容模拟，仅检查合成证据。
+
+<a id="tp-04m2b"></a>
+
+**TP-04M2b｜Qwen3 稠密双卡前向边界**　按协调器、会话、进程和指令序号关联兼容请求、本卡层序和 FP32 归约。Decode 的位置由各 Worker 维护，核对连续两步起点。
+
+<a id="tp-04m2c"></a>
+
+**TP-04M2c｜Qwen3.5 稠密双卡前向边界**　对照公共批次的区间、层类型和 FP16 归约，关联混合注意力实际执行顺序。两种设备用例均须先满足 [TP-04Q16](#tp-04q16) 的证据要求。
 
 <a id="tp-04n"></a>
 

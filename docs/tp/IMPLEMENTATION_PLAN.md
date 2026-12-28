@@ -2569,3 +2569,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 选图规则](../../src/distributed/decode_graph_plan.h)把普通单步图限定在全批 K 均为零、每行只消费一个位置的 Decode。当前尚未发布主模型验证图。只要计划中有候选，整个 TP 组保留各请求的 K、顺序和范围，按原计划执行 Eager 验证。即使所有行长度相同，也不能套用同请求数的普通图。已下发的图若失效仍按故障中止。
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)允许同时配置 MTP 和普通解码图。预算只允许普通解码时，[C++ 模型](../../src/models/qwen3_5.cpp)在图外使用本卡真实输入推进该请求的预测 KV。普通图回放成功后从固定 FP16 缓冲区按真实行提取归一化隐状态，确认复制完成后才提交进度及下一轮可预测上限。填充行和没有预测历史的请求均跳过。CUDA C++ 前向和设备采样沿用现有实现。
 - [主机计划检查](../../test/distributed/mtp_plan_check.cpp)补齐等长验证、不等长验证和普通解码共用同一张三行普通图能力的边界。[Python 对照工具](../../test/distributed/run_mtp_graph.py)通过 --mtp-graph-only 在 TP1、TP2、TP4 上检查各卡回放、实际设备输入、预测 KV 和生成结果。每个输入位置必须恰好由一次验证保留或一次普通回放覆盖。证据判读与设备验收见 [TP-04AQ6a](../../project/TODO.md#tp-04aq6a)、[TP-04AQ6b](../../project/TODO.md#tp-04aq6b)。主模型验证图的捕获和匹配仍按 [TP-04AQ4](../../project/TODO.md#tp-04aq4)、[TP-04AQ5](../../project/TODO.md#tp-04aq5)独立推进。
+
+<a id="mtp-stop-evidence"></a>
+
+### 7.108 预测验证中的逐 Token 停止对照
+
+- [Python 设备对照](../../test/distributed/run_mtp_stop.py)通过 --mtp-stop-only 选择 TP1、TP2 或 TP4 组。先在关闭 EOS 和预测的普通进程入口生成 12 个 Token，选定从指定位置起首次出现且早于长度上限的一个 ID。随后两侧重新启动，各自按相同提示、停止 ID 和原长度上限独立生成。缺少可用停止 ID 时保留证据并报告失败。
+- [公共 Python 比对](../../test/distributed/generation_alignment.py)要求两侧在指定位置首次命中 EOS，逐步核对采样文件、完整词表分数和三级生成结论。原有定长和首步停止检查保持独立。[验证记录检查](../../test/distributed/run_mtp_process.py)按原计划的长度上限确定候选数量，按实际输出确定保留范围。若停止词本身就是匹配候选，接受数包含该词。[多卡检查](../../test/distributed/run_mtp_tp.py)按实际保留终点定位末次输出，逐卡检查设备槽，防止多取一个 Token。
+- 沿用进程后端 C++ 停止与回收流程及 CUDA C++ 采样。模拟判读见 [TP-04AN7a](../../project/TODO.md#tp-04an7a)，设备对照见 [TP-04AN7b](../../project/TODO.md#tp-04an7b)。设备运行只记录实际命中的停止分支，长度与上下文边界仍由 [TP-04AN7](../../project/TODO.md#tp-04an7) 单独跟踪。

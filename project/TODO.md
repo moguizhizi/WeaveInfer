@@ -1065,6 +1065,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AN6](#tp-04an6) | [18.2 贪心采样的接受与输出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 稠密单卡及 TP 贪心接受和缓存回退已接入 | 待验证 | 未验收 | 覆盖首个拒绝、中途拒绝和全部接受，核对替换或额外输出 |
 | [TP-04AN6a](#tp-04an6a) | [贪心验证与进度回执主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-greedy-output) | 已增加进度、回退及页容量核对 | 待编译运行 0/39 | 未验收 | 核对连续接受、跨页回退、混排、停止和多卡应答拒绝 |
 | [TP-04AN7](#tp-04an7) | [18.2 MTP 逐 Token 停止](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 公共验证行按停止 ID 截断，协调端核对长度并逐个交付，待设备联调 | 待验证 | 未验收 | 核对 EOS、指定停止 Token、输出及上下文长度限制 |
+| [TP-04AN7a](#tp-04an7a) | [MTP 提前停止证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-stop-evidence) | 已完成 | 模拟 24/24 | 验收成功 | 仅验证停止位置、各卡实际输出和保留范围的判读 |
+| [TP-04AN7b](#tp-04an7b) | [MTP 提前停止设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-stop-evidence) | 正式生成对照已编码 | 待运行 0/6 | 未验收 | TP1、TP2、TP4 按同组普通生成校准指定停止 ID |
 | [TP-04AN8](#tp-04an8) | [18.2 MTP 随机采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认保持目标分布，具体算法待评估 | 待确定验证方案 | 未验收 | 评估接受和拒绝后的补采样对主模型目标分布的影响 |
 | [TP-04AN9a](#tp-04an9a) | [单卡预测与回退证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | Python 模拟 | 24/24 通过 | 验收成功 | 限模拟证据规则，未运行模型 |
 | [TP-04AN9b](#tp-04an9b) | [稠密单卡 MTP 生成对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | 正式入口成对检查已编码 | 待运行 0/8 | 未验收 | 对照普通 Decode 的输出、执行轨迹、缓存长度及资源收尾 |
@@ -5132,6 +5134,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04an7"></a>
 
 **TP-04AN7｜MTP 逐 Token 停止**　2026-12-26 用户在[第 18.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认逐个 Token 检查停止条件。分别在已接受前缀、替换 Token 和全部接受后的额外 Token 处触发停止条件。按普通生成规则核对有效输出、生成进度和结束原因，停止位置之后的结果不得提交。
+
+<a id="tp-04an7a"></a>
+
+**TP-04AN7a｜MTP 提前停止证据判读**　[Python 夹具](../test/distributed/run_mtp_stop.py)构造候选内、纠正处、额外输出和第二次验证中停止的轨迹，覆盖停止过早、越过停止词、额外采样、缺失候选、跨卡末次输出不一致等错误。只验证证据判读。
+
+<a id="tp-04an7b"></a>
+
+**TP-04AN7b｜MTP 提前停止设备对照**　[正式生成对照](../test/distributed/run_mtp_stop.py)在相同设备组内选择第 2 步或第 4 步起首次出现的 ID，分别运行普通生成与预测验证。两侧必须恰好在预期步首次命中并回报 EOS，逐卡检查保留范围与预测历史。按实测记录停止分支，未命中的分支不能据此认定通过。
 
 <a id="tp-04an8"></a>
 

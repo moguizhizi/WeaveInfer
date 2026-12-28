@@ -13,7 +13,8 @@ from tp_process_utils import isolated_process, wait_case
 ACTIVE = {"single": (3,), "split": (3, 2), "packed": (1, 3), "idle": (0, 3), "idle_last": (1, 0),
           "uneven": (3, 0, 1, 2), "remote": (0, 0, 0, 2), "tied": (2, 3), "raw": (1, 2),
           "all_idle": (0, 0), "fault": (1, 2), "mixed": (1, 3), "repeat": (1, 2)}
-BAD = ("state_index", "layer_kind", "feed_forward", "owner", "duplicate", "invalid", "padding", "write", "input", "missing", "extra", "error", "nonfinite")
+BAD = ("state_index", "layer_kind", "feed_forward", "owner", "duplicate", "invalid", "padding", "write", "input", "missing", "extra", "error", "nonfinite",
+       "slot_alias", "changed_state", "stale_state", "page_leak", "failed_progress", "overbudget")
 WARN = ("probability", "expert_value", "merged")
 FORMAT = struct.Struct("<I6i6f48e24e48s")
 
@@ -138,6 +139,21 @@ def bindings(name):
     return lines + (["2 L 1 0 S", "3 F 1 0 S"] if name == "repeat" else [])
 
 
+def cache_trace(name, rank):
+    """/** 独立推算每卡的常驻字节、槽位和页数。换序前后均按 B、A 检查各层的 K、V、窗口和矩阵。 */"""
+    layers = 2 if name == "repeat" else 1
+    data = [8192 * layers, 384 * layers, 192 * layers, 4, 0, 127, 1, 1, 1, 1]
+    for _ in range(2):
+        for tag in (32 + rank, 16 + rank):
+            for first in (0, 2):
+                for i in range(layers):
+                    data.extend((tag + 4 * i + first, tag + 4 * i + first + 1))
+    data.extend((1, 2, 1, 0, 129, 2, 1))
+    data.extend([0] * (2 * layers))
+    data.extend((0, 0, 1, 4))
+    return data
+
+
 def audit(directory, name, row):
     """/** 将位置错误、越界写和缺失记录判为功能故障，单独统计有效张量误差。 */"""
     samples = []
@@ -145,6 +161,9 @@ def audit(directory, name, row):
     for rank, active in enumerate(ACTIVE[name]):
         if (directory / f"{rank}.layers").read_text().splitlines() != bindings(name):
             raise ValueError("invalid MoE layer binding")
+        trace = list(map(int, (directory / f"{rank}.cache").read_text().split()))
+        if trace != cache_trace(name, rank):
+            raise ValueError(f"rank {rank} invalid MoE cache {trace}")
         data = (directory / f"{rank}.output").read_bytes()
         if len(data) != FORMAT.size:
             raise ValueError("wrong result length")
@@ -164,7 +183,7 @@ def audit(directory, name, row):
                     raise ValueError("nonfinite output")
                 samples.append(abs(observed[index] - target[index]))
         row["ranks"].append(dict(rank=rank, active=active, ids=observed[1:7], scores=observed[7:13],
-                                 failure=observed[0]))
+                                 failure=observed[0], cache=trace))
     threshold = 0.0005
     failures = sum(v > threshold for v in samples)
     row.update(compared_elements=len(samples), max_abs=max(samples, default=0), mean_abs=sum(samples) / max(1, len(samples)), threshold=threshold,
@@ -181,6 +200,13 @@ def fixture(directory, case, row):
             lines[1] = {"state_index": "1 F 1 0 S", "layer_kind": "1 L 0 0 S",
                         "feed_forward": "1 F 0 0 D"}.get(case, lines[1])
         (directory / f"{rank}.layers").write_text("\n".join(lines) + "\n")
+        trace = cache_trace(name, rank)
+        if rank == 2:
+            damage = {"slot_alias": 7, "changed_state": 21, "stale_state": -5, "page_leak": -1,
+                      "failed_progress": -3, "overbudget": 0}
+            if case in damage:
+                trace[damage[case]] ^= 1
+        (directory / f"{rank}.cache").write_text(" ".join(map(str, trace)) + "\n")
         result = reference(directory, name, rank, active)
         if rank == 2:
             changes = {"owner": (1, 3), "duplicate": (2, result[1]), "invalid": (1, 7), "padding": (9, 1),

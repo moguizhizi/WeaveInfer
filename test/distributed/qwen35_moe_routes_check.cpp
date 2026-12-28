@@ -1,6 +1,8 @@
 #include "distributed/qwen35_moe_model.h"
+#include "distributed/qwen35_moe_cache.h"
 #include "distributed/worker_cuda.h"
 #include "distributed/worker_nccl.h"
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -51,6 +53,129 @@ void Save(std::ofstream &file, const void *data, size_t bytes) {
     file.write(reinterpret_cast<const char *>(host.data()), bytes);
 }
 
+/** 仅在测试边界检查非法操作确实被拒绝，不接受其他类别的失败。 */
+template<class Error, class Action>
+void Reject(Action action) {
+    try {
+        action();
+    } catch (const Error &) {
+        return;
+    }
+    throw std::runtime_error("accepted invalid MoE cache access");
+}
+
+/** 在所有层的首个 KV 页和两个线性状态区写入或核对独立字节。仅在回读时等待本卡流。 */
+void Mark(qwen35_moe::Cache &cache, const Qwen35MoeText &cfg, const BatchItem &item, cudaStream_t stream,
+          uint8_t tag, bool write, std::ostream &out) {
+    auto visit = [&](void *base, size_t bytes, uint8_t value) {
+        if (write) {
+            RequireWorkerCuda(cudaMemsetAsync(base, value, bytes, stream), "mark MoE cache");
+            return;
+        }
+        std::vector<uint8_t> copy(bytes);
+        RequireWorkerCuda(cudaMemcpyAsync(copy.data(), base, bytes, cudaMemcpyDeviceToHost, stream), "read MoE cache");
+        RequireWorkerCuda(cudaStreamSynchronize(stream), "check MoE cache");
+        if (!std::all_of(copy.begin(), copy.end(), [value](auto v) { return v == value; }))
+            throw std::runtime_error("modified MoE request cache");
+        out << ' ' << unsigned(copy.front());
+    };
+    for (size_t i = 0; i < cfg.fullLayers && tag; ++i) {
+        const auto kv = cache.KV(item, i);
+        const auto bytes = 128 * cfg.kv * cfg.headDim * 2;
+        visit(static_cast<uint8_t *>(kv.key) + kv.keys.at(0) * bytes, bytes, tag + 4 * i);
+        visit(static_cast<uint8_t *>(kv.value) + kv.values.at(0) * bytes, bytes, tag + 4 * i + 1);
+    }
+    for (size_t i = 0; i < cfg.linearLayers; ++i) {
+        const auto linear = cache.LinearState(item, i);
+        const auto bytes = qwen35_moe::Cache::Storage(cfg, 128, 1, 1);
+        visit(linear.conv, bytes.convolution / cfg.linearLayers, tag ? tag + 4 * i + 2 : 0);
+        visit(linear.state, bytes.recurrent / cfg.linearLayers, tag ? tag + 4 * i + 3 : 0);
+    }
+}
+
+/** 把实际专家通信放在第二轮写入期间。测试请求只提供缓存归属标记，不作为模型前向输入。 */
+template<class Submit>
+auto CheckCache(int rank, const Qwen35MoeText &cfg, cudaStream_t stream, Submit submit) {
+    using qwen35_moe::Cache;
+    const auto storage = Cache::Storage(cfg, 128, 4, 3);
+    const auto budget = storage.kvPool + storage.convolution + storage.recurrent;
+    Reject<std::length_error>([&] { Cache shortPool(cfg, rank, 128, 4, 3, budget - 1); });
+    Cache cache(cfg, rank, 128, 4, 3, budget);
+    std::ofstream out(std::to_string(rank) + ".cache");
+    out << storage.kvPool << ' ' << storage.convolution << ' ' << storage.recurrent;
+    auto acquire = [&](uint8_t id, uint32_t count, uint64_t generation) {
+        BatchItem item{};
+        item.key.uuid[0] = id;
+        item.key.generation = generation;
+        item.context = cache.Acquire(item.key, 512);
+        item.count = count;
+        return item;
+    };
+    auto a = acquire(1, 127, 1), b = acquire(2, 1, 1), c = acquire(3, 257, 1);
+    Reject<std::logic_error>([&] { cache.Reserve({a, a}); });
+    Reject<std::length_error>([&] { cache.Reserve({a, b, c}); });
+    cache.Release(c.key, c.context);
+    cache.Reserve({a, b});
+    cache.Rollback(a);
+    cache.Rollback(b);
+    out << ' ' << cache.ReadyPages();
+
+    auto finish = [&](const BatchItem &item, bool success) {
+        if (!cache.Complete(item, success)) throw std::runtime_error("missing MoE completion");
+        const auto status = cache.Query(item.key, item.context);
+        if (status.busy) throw std::runtime_error("busy after completion");
+        out << ' ' << status.slot << ' ' << status.completed << ' ' << status.pages;
+    };
+    cache.Reserve({a, b});
+    for (auto &item : {a, b}) {
+        cache.Start(item, stream);
+        Mark(cache, cfg, item, stream, 16 * item.key.uuid[0] + rank, true, out);
+        cache.Record(item);
+    }
+    RequireWorkerCuda(cudaStreamSynchronize(stream), "complete initial MoE append");
+    finish(a, true);
+    finish(b, true);
+
+    a.start = a.count;
+    a.count = 2;
+    b.start = b.count;
+    cache.Reserve({b, a});
+    for (auto &item : {b, a}) {
+        cache.Start(item, stream);
+        Reject<std::logic_error>([&] { cache.Release(item.key, item.context); });
+        Mark(cache, cfg, item, stream, 16 * item.key.uuid[0] + rank, false, out);
+    }
+    const auto routes = submit();
+    for (auto &item : {b, a}) {
+        Mark(cache, cfg, item, stream, 16 * item.key.uuid[0] + rank, false, out);
+        cache.Record(item);
+        Reject<std::logic_error>([&] { cache.Release(item.key, item.context); });
+    }
+    RequireWorkerCuda(cudaStreamSynchronize(stream), "complete reordered MoE append");
+    finish(b, true);
+    finish(a, true);
+    out << ' ' << cache.ReadyPages();
+    cache.Release(a.key, a.context);
+
+    auto next = acquire(1, 1, 2);
+    if (next.context == a.context) throw std::runtime_error("reused MoE context");
+    Reject<std::invalid_argument>([&] { cache.Release(a.key, a.context); });
+    Reject<std::invalid_argument>([&] { cache.Release(a.key, next.context); });
+    cache.Reserve({next});
+    cache.Start(next, stream);
+    Mark(cache, cfg, next, stream, 0, false, out);
+    cache.Record(next);
+    RequireWorkerCuda(cudaStreamSynchronize(stream), "complete failed MoE append");
+    finish(next, false);
+    Reject<std::logic_error>([&] { cache.Reserve({next}); });
+    cache.Release(next.key, next.context);
+    cache.Release(b.key, b.context);
+    out << ' ' << cache.ReadyPages() << '\n';
+    out.close();
+    if (!out) throw std::runtime_error("write MoE cache evidence");
+    return routes;
+}
+
 /** 本卡无活动行时也要参加路由，非活动行的输出应保留原有字节。 */
 void Run(int rank, int world, size_t active, ncclComm_t comm) {
     const Qwen35MoeShardLoader loader("model", rank, world);
@@ -93,7 +218,7 @@ void Run(int rank, int world, size_t active, ncclComm_t comm) {
     } catch (const std::invalid_argument &) {
         // 所有卡都在进入第一条集合通信之前拒绝。
     }
-    const auto routes = submit(size);
+    const auto routes = CheckCache(rank, model.Config(), stream, [&] { return submit(size); });
     RequireWorkerCuda(cudaStreamSynchronize(stream), "EP completion");
     if (comm) ConfirmWorkerCollective(comm);
 

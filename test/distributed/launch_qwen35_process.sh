@@ -213,6 +213,10 @@ elif [[ ${1:-} == --tp-window-only ]]; then
     shift
     name=tp_window
     runner=run_tp_window.py
+elif [[ ${1:-} == --replica-schedule-only ]]; then
+    shift
+    name=replica_schedule
+    runner=run_replica_schedule.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

@@ -2224,3 +2224,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 通知凭据](../../include/distributed/scheduler_wake.h)在本副本交接锁内传递值。独立批次先完成时，后续归还事件转到第二个凭据。[服务通信](../../tools/src/tp_service_io.h)复用原条件变量，单卡事件只唤醒控制线程，不能使事务提前成功。
 - [C++ 控制线程](../../src/distributed/generation_round.cpp)取走记录后在锁外更新[本代生命周期](../../include/distributed/request_lifecycle.h)，同一卡只归还一次。末卡必须通过整组核对，之后才更新共享引用、页池和名额。失败时保留已归还的卡，其他占用按未知处理。开启原有生成进度跟踪后可观察 `WEAVEINFER_RANK_RELEASED`，仅包含提前登记的卡。
 - [Python 报告核验](../../test/distributed/run_release_batch.py)分别检查合成和实际主机证据。[普通归还](../../test/distributed/release_progress_check.cpp)与[独立批次](../../test/distributed/release_batch_check.cpp)使用 C++ 本地套接字和正式编解码。按 [TP-04L3g](../../project/TODO.md#tp-04l3g) 和 [TP-04L3h](../../project/TODO.md#tp-04l3h) 分别验证独立通知与汇总条件。
+
+<a id="kv-release-progress"></a>
+
+### 7.68 常驻 KV 页归还与独立续算
+
+1. [C++ 预算](../../include/distributed/generation_budget.h)沿用每张卡各必需池等量增长的约束。先检查 Token、最低合法分块和已有尾页，再核对最近一次各卡共同空闲量并扣除本轮已安排的新增页。仅将同副本正在归还的另一个请求未写满的一页作为可预期的空闲来源。完整页可能继续由前缀索引或其他请求持有。
+2. [C++ 调度](../../src/distributed/generation_round.cpp)在普通归还与一批独立计算交错时，若该尾页恰能补足追加的最低缺口，暂缓这一项，其他可执行项仍可提交。已有空闲页足够时立即继续。整页、没有空闲量证据或一页仍不足时沿用原容量判断及安全淘汰规则。试算不预支容量。
+3. 当前每次交错只关联一个实际归还事务。[进程组](../../src/distributed/process_group.cpp)用既有绝对时限约束归还与补发。控制线程仍交接请求、取消、时限和逐卡确认。整组归还后按实际回执复核，仍无空闲页时按正常调度重新评估，不能再等已结束的归还。通信超时按资源状态未知处理。独立调度等待上限尚未指定，异构页池及等待中追加更多批次另行覆盖。
+4. 后台入口 `--kv-release-only` 由 [Python](../../test/distributed/run_kv_release.py)核对合成报告或调用已有 [C++ 主机检查器](../../test/distributed/kv_release_check.cpp)。主机模拟回执与正式多卡验收分别记录，见 [TP-04L21k](../../project/TODO.md#tp-04l21k) 和 [TP-04L21l](../../project/TODO.md#tp-04l21l)。

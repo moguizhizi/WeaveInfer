@@ -169,6 +169,10 @@ elif [[ ${1:-} == --qwen35-tp-graph-entry-only ]]; then
     shift
     name=qwen35_tp_graph_entry
     runner=run_qwen35_tp_graph_entry.py
+elif [[ ${1:-} == --mtp-capability-only ]]; then
+    shift
+    name=mtp_capability
+    runner=run_mtp_capability.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

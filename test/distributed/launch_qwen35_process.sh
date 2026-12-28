@@ -129,6 +129,10 @@ elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies
     runner=run_group_replies.py
+elif [[ ${1:-} == --sample-failure-only ]]; then
+    shift
+    name=sample_failure
+    runner=run_sample_failure.py
 elif [[ ${1:-} == --sampling-group-only ]]; then
     shift
     name=sampling_group

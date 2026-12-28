@@ -279,6 +279,58 @@ def resident_events(channel, report, data, case):
         send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=1, phase="complete", **final))
 
 
+def dp_pair(channel, reader, model, report, cache):
+    """/** 两个请求均已送达本组后再逆序应答，逐项释放。用于检查另一个请求仍在执行时的归属和占用。 */"""
+    device = report["workers"][0]["device"]
+
+    def read():
+        header = reader.read(4)
+        if not header:
+            raise RuntimeError("DP session closed during batch")
+        return json.loads(reader.read(struct.unpack("!I", header)[0]))
+
+    def load(data, active, final):
+        if data.get("stream_load"):
+            send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=int(final),
+                               phase="complete" if final else "running", **resident_load(report, active)))
+
+    frames = []
+    for index in (1, 2):
+        data = read()
+        if data["op"] != "generate" or data["id"] != index or data["request"]["max_new_tokens"] != 1:
+            raise RuntimeError("expected multiplexed DP submissions")
+        frames.append(data)
+        load(data, index, False)
+        path = model / f"dev{device}-frame-{index}.json"
+        path.with_suffix(".tmp").write_text(json.dumps(data))
+        path.with_suffix(".tmp").replace(path)
+
+    for data in reversed(frames):
+        index = data["id"]
+        cancel = device == 0 and index == 2 and model.name.endswith("_cancel")
+        if cancel:
+            if read() != dict(id=index, uuid=data["uuid"], op="cancel"):
+                raise RuntimeError("misdirected DP cancellation")
+        else:
+            end = time.monotonic() + 6
+            while not (model / f"release-{index}").exists():
+                if time.monotonic() >= end:
+                    raise TimeoutError("missing release notification")
+                time.sleep(0.005)
+
+        result = dict(report, event="result", id=index, uuid=data["uuid"], request=data["request"], reusable=True)
+        if cancel:
+            result.update(status="FAIL", cancelled=True, admitted=True, steps=[], cache_after_error=cache,
+                          finish_reason="cancelled", error="generation cancelled")
+        else:
+            token = data["request"]["token_ids"][0] + index + device
+            if data.get("stream_tokens"):
+                send(channel, dict(event="token", id=index, uuid=data["uuid"], index=0, token_id=token))
+            result.update(token_ids=[token], finish_reason="length", cache_after_generate=cache)
+        load(data, index - 1, True)
+        send(channel, result)
+
+
 def serve(args, report):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
     cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
@@ -355,6 +407,8 @@ def serve(args, report):
             if case.startswith("resident_load_"):
                 capability.update(load_stats=2, load=resident_load(report, 0))
                 if case.startswith("resident_load_dp_") and report["workers"][0]["device"] != 0:
+                    if case.endswith("_fallback"):
+                        capability.pop("request_deadline")
                     if case.endswith("_legacy"):
                         capability["load_stats"] = 1
                     if case.endswith("_missing"):
@@ -384,6 +438,8 @@ def serve(args, report):
         send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                            token_events=True, cancellation="request_id_datagram", **capability))
         with channel.makefile("rb") as reader:
+            if case.startswith("resident_load_dp_pair_"):
+                dp_pair(channel, reader, Path(args["--model"]), report, cache)
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":

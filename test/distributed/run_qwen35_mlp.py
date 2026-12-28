@@ -22,8 +22,8 @@ REJECT = ("reject_odd", "reject_fp32", "reject_bias", "reject_stride", "reject_s
 DEVICE = ("prefill_7", "prefill_8", "prefill_9") + REJECT
 
 
-def sources(model):
-    """/** 独立读取本地 HF 索引与文件头，仅在需要本层时映射原文件的二维矩阵。 */"""
+def checkpoint(model):
+    """/** 按需映射本地 HF 权重，保留归一化向量的原始精度。 */"""
     index = model / "model.safetensors.index.json"
     mapping = json.loads(index.read_text())["weight_map"] if index.exists() else {}
     headers = {}
@@ -41,8 +41,8 @@ def sources(model):
     prefixes = [p for p in ("model.language_model.", "model.") if p + "layers.0.mlp.gate_proj.weight" in names]
     require(len(prefixes) == 1, "unknown or mixed checkpoint prefixes")
 
-    def get(layer, part, shape):
-        key = f"{prefixes[0]}layers.{layer}.mlp.{part}_proj.weight"
+    def get(name, shape, *, half=False):
+        key = prefixes[0] + name
         filename = mapping[key] if mapping else "model.safetensors"
         offset, info = header(filename)
         spec = info[key]
@@ -53,10 +53,20 @@ def sources(model):
         raw = np.memmap(model / filename, mode="r", dtype=dtype, shape=shape, offset=offset + start)
         if dtype == "<u2":
             raw = (raw.astype(np.uint32) << 16).view(np.float32)
-        # 正式稠密模型加载为 FP16，独立投影用 FP32 累加。
-        result = raw.astype(np.float16, copy=False).astype(np.float32)
+        if half:
+            raw = raw.astype(np.float16, copy=False)
+        result = raw.astype(np.float32)
         require(np.isfinite(result).all(), f"nonfinite weight: {key}")
         return result
+    return get
+
+
+def sources(model):
+    """/** 按正式权重加载精度将门控及输出矩阵先舍入为 FP16，参考投影用 FP32 累加。 */"""
+    read = checkpoint(model)
+
+    def get(layer, part, shape):
+        return read(f"layers.{layer}.mlp.{part}_proj.weight", shape, half=True)
     return get
 
 

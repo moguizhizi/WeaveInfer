@@ -333,6 +333,10 @@ elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --norm-only ]]; then
+    shift
+    name=qwen35_norm
+    runner=run_qwen35_norm.py
 elif [[ ${1:-} == --mlp-output-only ]]; then
     shift
     name=qwen35_mlp_output

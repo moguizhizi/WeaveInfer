@@ -66,12 +66,14 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
         info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "unconfirmed prefix rollback", cmd.key});
-    if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
-        uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
+    if ((info.safePages && (!info.readyPages || *info.safePages < *info.readyPages)) ||
+        (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+         uint64_t(info.safePages.value_or(*info.readyPages)) + info.usage.pages > model.capacity.pages)))
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "invalid post-restore KV capacity", cmd.key});
     reply.declinedPrefix = info.declinedPrefix;
     reply.readyPages = info.readyPages;
+    reply.safePages = info.safePages;
     reply.computed = info.restoredTokens;
     reply.sharedPages = info.sharedPages;
     if (info.sharedPages) {
@@ -204,6 +206,7 @@ public:
         if (ConfirmRelease(active, command.key, receipt)) {
             reply.sharedPages = receipt.sharedPages;
             reply.readyPages = receipt.readyPages;
+            reply.safePages = receipt.safePages;
         }
         return reply;
     }
@@ -242,11 +245,12 @@ inline BatchSubmission SubmitPreempted(const ActiveRequests &active, IModelExecu
  */
 inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const BatchReport &report,
                             const std::optional<LogitsView> &logits, ExecutorReply &reply) {
-    if (logits || !report.items.empty() || !report.release || report.readyPages)
+    if (logits || !report.items.empty() || !report.release || report.readyPages || report.safePages)
         throw std::runtime_error("missing or mixed preemption receipt");
     if (ConfirmRelease(active, key, *report.release)) {
         reply.sharedPages = report.release->sharedPages;
         reply.readyPages = report.release->readyPages;
+        reply.safePages = report.release->safePages;
     }
 }
 
@@ -419,6 +423,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
     }
     replies.back().readyPages = report.readyPages;
+    replies.back().safePages = report.safePages;
     return replies;
 }
 

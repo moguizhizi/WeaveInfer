@@ -212,6 +212,7 @@ struct BeginInfo {
     RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
     uint32_t declinedPrefix{}; ///< 非零表示本卡选中该位置后确认失效，未持页、无有效进度，等待协调器撤销本次恢复。
     std::optional<uint32_t> readyPages{}; ///< 核实前缀恢复后本卡直接可分配的页数，已包含本次回载的物理影响。
+    std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {
@@ -286,12 +287,14 @@ struct ReleaseInfo {
     std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
     uint32_t sharedPages{};              ///< 本代解除后仍由其他活动请求引用的 KV 页数，不可计为新可用页。
     std::optional<uint32_t> readyPages{}; ///< 本次归还确认后本卡可直接领取的 KV 页数。历史回执不得刷新调度预算。
+    std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
 };
 /** 原任务顺序下的结果，允许独立报告单项故障。 */
 struct BatchReport {
     std::vector<std::pair<RequestKey, Result<ItemProgress>>> items; ///< 逐项已确认进度。
     std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
     std::optional<uint32_t> readyPages{}; ///< 普通批次完成后的本卡直接可用页数。未上报与没有空闲页分开表示。
+    std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {

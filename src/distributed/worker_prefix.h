@@ -58,21 +58,19 @@ public:
     }
 
     /**
-     * 读取本卡所有必需池都能直接分配的页数，不扫描前缀树或等待传输完成。
-     * @param limit 执行器在加载后确认的单池上限。
-     * @return 各池空闲量的最小值，传输中的空闲页不计入。异常时禁止发布容量。
+     * 逐池分别取立即可用量和回收后总量的最小值，两项的瓶颈可以是不同池。
+     * @param limit 已确认的本卡逻辑页上限，适用于所有同规格 K/V 池。
+     * @return 可直接分配页数及含安全淘汰的总页数。只估算容量，实际领页仍须逐池预检。
      */
-    uint32_t ReadyPages(uint64_t limit) const {
+    std::pair<uint32_t, uint32_t> PageRoom(uint64_t limit) const {
+        if (!limit || limit > UINT32_MAX) throw std::runtime_error("invalid worker KV page limit");
+        uint64_t ready = limit, safe = limit;
         for (auto *pool : pools) {
-            std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
-            auto ready = pool->freePages.size();
-            if (ready != pool->freePagesSet.size() || pool->maxPages < 0 || ready > size_t(pool->maxPages))
-                throw std::runtime_error("inconsistent worker free capacity");
-            for (const auto &transfer : pool->transfers)
-                if (pool->freePagesSet.count(transfer.first)) --ready;
-            limit = std::min<uint64_t>(limit, ready);
+            const auto room = pool->WorkerPageRoom(size_t(limit));
+            ready = std::min<uint64_t>(ready, room.immediate);
+            safe = std::min<uint64_t>(safe, room.immediate + room.reclaimable);
         }
-        return uint32_t(limit);
+        return {uint32_t(ready), uint32_t(safe)};
     }
 
     /**

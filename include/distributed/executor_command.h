@@ -243,6 +243,15 @@ struct ExecutorReply {
     std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
     std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
 
+    std::optional<uint32_t> safePages{}; ///< 与空闲量同帧，已含立即可用页的安全回收后总量，旧帧为空。
+    std::vector<uint32_t> rankSafePages{}; ///< 本副本逐卡安全总量。仅协调器汇总时填入，不能与其他卡相加。
+
+    /** 本卡的两项容量有序，缺少总量仅用于兼容旧回执。 */
+    bool ValidPageRoom() const {
+        return (!readyPages || *readyPages <= INT32_MAX / 128) &&
+               (!safePages || (readyPages && *readyPages <= *safePages && *safePages <= INT32_MAX / 128));
+    }
+
     /**
      * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
      * @param cmd 本卡已解码或协调器已提交的对应计划。
@@ -253,7 +262,7 @@ struct ExecutorReply {
                !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
-               (!readyPages || *readyPages <= INT32_MAX / 128) && weights.empty() && !memory && !kvPages &&
+               rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&
                rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
                !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
     }

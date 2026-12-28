@@ -137,7 +137,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
-        if (reply.readyPages) ObserveReadyPages(reply, reply.usage.pages);
+        if (reply.readyPages || (safePages && reply.computed)) ObserveReadyPages(reply, reply.usage.pages);
         if (prefix) prefixRefs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
                                       reply.sharedPages, reply.sharedWith);
         sharedPages += reply.sharedPages;
@@ -239,7 +239,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     // 常规顺序为初始化后计算，撤销重试则最后完成初始化。采用实际最后完成的页池证据。
     if (result.retried && result.initialization.readyPages)
         ObserveReadyPages(result.initialization, result.initialization.usage.pages);
-    room.RefreshReady(readyPages, true);
+    room.RefreshReady(readyPages, true, safePages);
     commands.clear();
     orders.clear();
     if (recompute) return std::nullopt;
@@ -285,8 +285,12 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
     if (logical < sharedPages || logical - sharedPages > limit.pages)
         throw std::logic_error("inconsistent KV occupancy");
     std::vector<uint64_t> available;
-    for (size_t rank = 0; rank < backend.ranks; ++rank)
-        available.push_back(pools.Capacity(rank) - (logical - sharedPages));
+    for (size_t rank = 0; rank < backend.ranks; ++rank) {
+        auto pages = pools.Capacity(rank) - (logical - sharedPages);
+        if (safePages)
+            pages = std::min<uint64_t>(pages, backend.ranks == 1 ? *safePages : rankSafePages.at(rank));
+        available.push_back(pages);
+    }
 
     return PlanKVPreemption(rows, std::move(available), [&](const KVPreemptionRow &row, size_t rank,
                                                            const std::set<RequestId> &excluded) {
@@ -324,6 +328,9 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         const auto count = prefill.Next(counts.computed, item.request.PrefillEnd());
         const auto status = pools.CheckNext(counts.computed, logical - sharedPages, count);
         if (status == KVStepAvailability::Busy) continue;
+        const auto extra = ResidentLimit().Required(uint64_t(counts.computed) + count) -
+                           ResidentLimit().Required(counts.computed);
+        if (status == KVStepAvailability::Writable && safePages && extra > *safePages) continue;
         if (status == KVStepAvailability::Writable)
             throw std::logic_error("writable request omitted from generation batch");
         if (!counts.generated || uint64_t(counts.computed) + 1 != item.prompt.size() + counts.generated)
@@ -439,6 +446,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
         if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;
         const auto now = AdmissionTicket::Clock::now();
+        bool attempted = false;
         auto remaining = [&] { return room.Available(); };
         auto minimum = [&](uint64_t order) {
             if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, room.Available());
@@ -447,6 +455,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             return room.Minimum(uint32_t(item.prompt.size() + item.result.tokenIds.size()));
         };
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
+            attempted = true;
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
             auto it = waiting.find(order);
             if (it->second.ticket.deadline <= AdmissionTicket::Clock::now() ||
@@ -523,7 +532,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             }
             if (initial) request.ResolveInitialAdmission(true);
             if (!init) return true;
-            room.RefreshReady(readyPages);
+            room.RefreshReady(readyPages, false, safePages);
             if (init->computed) room.Restore(init->computed, init->sharedPages, available);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
             if (Stopped(item, events)) {
@@ -535,6 +544,12 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             plan(order, &available, nullptr);
             return true;
         }, lastOrder);
+        // 此路径没有独立在途传输或归还。空副本仍不能容纳任何候选的最小一步时，
+        // 保留等待项并报告动态资源异常，不空转，也不当成输入超出静态上限。
+        if (!attempted && running.empty() && !waiting.empty() && safePages && *safePages < ResidentLimit().pages) {
+            uncertain = false;
+            throw std::runtime_error("no safe KV admission on idle replica");
+        }
         return selected;
     }
     throw std::logic_error("unreachable generation retry");
@@ -627,6 +642,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
 
     // 终态交付期间不能启动新一轮，直到两组证据均已核实并完成最后的逐卡核算。
     readyPages = window->LatestReadyPages(backend.ranks);
+    safePages = window->LatestSafePages(backend.ranks, rankSafePages);
     return true;
 }
 

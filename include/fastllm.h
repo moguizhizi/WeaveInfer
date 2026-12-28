@@ -830,6 +830,8 @@ namespace weaveinfer {
             std::vector<int> PrepareAppendPages(int count);
             /** 在本卡已确认前一次设备访问完成后，只读试算可用容量及领页顺序。 */
             KVAppendPlan PlanWorkerAppend(size_t count);
+            /** 只读统计本池当前可用容量，不生成领页顺序，不等待传输。 */
+            KVAppendPlan WorkerPageRoom(size_t limit);
             /** 确认预选结果未变后，只把本次确实需要的缓存页移入空闲池，不领取活动引用。 */
             void ConfirmWorkerAppend(const KVAppendPlan &plan);
             void EvictTrieSubtree(CacheTrieNode *node);

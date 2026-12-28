@@ -313,6 +313,8 @@ private:
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
     std::optional<uint32_t> readyPages; ///< 控制线程在整组批次或归还确认后更新的直接可用页数。清缓存或卸载后撤销。
+    std::optional<uint32_t> safePages; ///< 最近完整回执中各卡安全回收后余量最小值，缺少新版证据时为空。
+    std::vector<uint32_t> rankSafePages; ///< 与上项同一快照，按卡保留供抢占试算。仅多卡新版回执使用。
     PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
@@ -345,7 +347,7 @@ private:
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill};
+                sharedPages, readyPages, prefill, safePages};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;

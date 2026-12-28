@@ -550,11 +550,17 @@ class DenseExecutor final : public IModelExecutor {
         return true;
     }
 
-    /** 设备访问确认后才上报可直接使用的空闲页。归属异常时禁止后续使用该实例。 */
-    std::optional<uint32_t> ReadyPages() {
-        if (!prefixes) return std::nullopt;
+    /**
+     * 在设备访问结束后一次取得两种容量。计数异常时禁止发布并隔离本卡。
+     * @param report 本次已确认的恢复、批次或归还报告。未启用前缀时沿用原有预算路径。
+     */
+    template<class Report>
+    void ReportPageRoom(Report &report) {
+        if (!prefixes) return;
         try {
-            return prefixes->ReadyPages(plan.capacity.pages);
+            const auto room = prefixes->PageRoom(plan.capacity.pages);
+            report.readyPages = room.first;
+            report.safePages = room.second;
         } catch (...) {
             isolated = true;
             throw;
@@ -1197,7 +1203,7 @@ public:
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
                        {next->pages.size(), 1, 0}, false, kContextPool};
         if (!info.restoredTokens) info.declinedPrefix = next->selectedPrefix;
-        if (next->params.restore && !info.declinedPrefix) info.readyPages = ReadyPages();
+        if (next->params.restore && !info.declinedPrefix) ReportPageRoom(info);
         if (prefixes && !next->pages.empty()) {
             // CacheReady 已确认所有交集都从第零页开始。最长交集即可描述整段共享关系，
             // 长度相同时按活动表的 UUID 顺序取首个来源，不把本卡物理编号交给协调器。
@@ -1591,7 +1597,7 @@ private:
                                   {req.pages.size() - tail->initialPages, 0, 0}, {}, std::nullopt};
             if (item.sampleStep) progress.logitsRow = tail->row;
             report.items.emplace_back(item.key, std::move(progress));
-            report.readyPages = ReadyPages();
+            ReportPageRoom(report);
             if (item.sampleStep) ++req.nextStep;
             if (traceCompletion)
                 std::fprintf(stderr, "QWEN35_COMPLETED %u %llu %llu %u %u %u %d\n", parallel.rank,
@@ -1654,7 +1660,7 @@ private:
         }
 
         ReleaseInfo info{request, {{kContextPool, handle}}, {}, shared};
-        info.readyPages = ReadyPages();
+        ReportPageRoom(info);
         if (!released.Remember(info, preempt)) {
             isolated = true;
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed release receipt", request};
@@ -1788,7 +1794,7 @@ public:
             auto poll = [this, report = std::move(report)]() mutable { return PollTail(report); };
             return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(poll))};
         }
-        report.readyPages = ReadyPages();
+        ReportPageRoom(report);
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }
 

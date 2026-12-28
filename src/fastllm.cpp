@@ -6128,6 +6128,36 @@ namespace weaveinfer {
     }
 
     /**
+     * 在同一次持锁期间统计可直接领取和可安全回收的物理页，不改变传输、索引或淘汰顺序。
+     * @param limit 本卡执行器确认的逻辑页上限，可能小于底层物理池。
+     * @return 两项容量互斥。先满足空闲页，再将剩余逻辑额度用于可淘汰页，不生成预选。
+     */
+    KVAppendPlan PagedCacheManager::WorkerPageRoom(size_t limit) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        if (maxPages < 0 || limit > size_t(maxPages) || pageRefCount.size() != size_t(maxPages) ||
+            freePages.size() != freePagesSet.size() || triePages.size() != triePagesSet.size() ||
+            triePages.size() > pageToTrieNode.size() || freePages.size() + triePages.size() > size_t(maxPages))
+            throw std::runtime_error("inconsistent worker page counts");
+        const auto held = size_t(maxPages) - freePages.size() - triePages.size();
+        if (held > limit) throw std::runtime_error("worker page usage exceeds limit");
+
+        KVAppendPlan room;
+        size_t ready = freePages.size();
+        for (const auto &transfer : transfers)
+            if (freePagesSet.count(transfer.first)) --ready;
+        room.immediate = std::min(ready, limit - held);
+
+        // 全树均无活动引用且没有在途传输时，每个节点最终都可以按叶序移出。
+        // 存在受保护节点时须逐层确认，不能把其仍需保留的祖先算入可回收页。
+        if (!triePages.empty() && room.immediate < limit - held) {
+            const auto cached = transfers.empty() && triePages.size() == pageToTrieNode.size()
+                              ? triePages.size() : ReclaimablePrefixPages(*this);
+            room.reclaimable = std::min(cached, limit - held - room.immediate);
+        }
+        return room;
+    }
+
+    /**
      * 在进程端批次写入前预选，预选期间不改变任何引用、淘汰次序或传输状态。
      * @param count 本次追加页数，也可传零单独读取两项容量。
      * @return 本池预选快照，不能跨页池使用。

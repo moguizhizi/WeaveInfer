@@ -313,6 +313,8 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
         auto room = NewBudget();
         room.Hold(start);
         allowed = room.Continuation(start, end);
+        if (!allowed && safePages)
+            throw std::runtime_error("no safe KV growth at confirmed generation boundary");
     } else if (!backend.fusedPrefill && start < end) {
         allowed = prefill.Largest(start, end, chunkSize);
     }
@@ -384,7 +386,8 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     if (batch || cmd.op == ExecutorOp::EndRequest) ObserveReadyPages(*reply);
-    if (cmd.op == ExecutorOp::BeginRequest && reply->readyPages) ObserveReadyPages(*reply, reply->usage.pages);
+    if (cmd.op == ExecutorOp::BeginRequest && (reply->readyPages || (safePages && reply->computed)))
+        ObserveReadyPages(*reply, reply->usage.pages);
     confirmed = std::move(*reply);
     uncertain = false;
     return true;
@@ -397,19 +400,30 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
  */
 void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t restored) {
     const auto &ranks = reply.rankReadyPages;
+    const auto &totals = reply.rankSafePages;
+    if (!reply.ValidPageRoom() || (safePages && !reply.safePages) ||
+        (reply.safePages ? totals.size() != ranks.size() : !totals.empty()))
+        throw std::runtime_error("incomplete safe KV capacity");
     if (!reply.readyPages) {
         if (readyPages || !ranks.empty()) throw std::runtime_error("missing available KV pages");
         return;
     }
-    if (!prefix || restored > ResidentLimit().pages || *reply.readyPages > ResidentLimit().pages - restored ||
+    if (!prefix || restored > ResidentLimit().pages ||
+        reply.safePages.value_or(*reply.readyPages) > ResidentLimit().pages - restored ||
         (backend.ranks == 1 ? !ranks.empty() : ranks.size() != backend.ranks))
         throw std::runtime_error("invalid available KV pages");
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
-        if (ranks[rank] > pools.Capacity(rank) - restored) throw std::runtime_error("worker KV capacity exceeded");
+        const auto available = totals.empty() ? ranks[rank] : totals[rank];
+        if (ranks[rank] > available || available > pools.Capacity(rank) - restored)
+            throw std::runtime_error("worker KV capacity exceeded");
     }
     if (!ranks.empty() && *std::min_element(ranks.begin(), ranks.end()) != *reply.readyPages)
         throw std::runtime_error("inconsistent available KV pages");
+    if (!totals.empty() && *std::min_element(totals.begin(), totals.end()) != *reply.safePages)
+        throw std::runtime_error("inconsistent safe KV capacity");
     readyPages = reply.readyPages;
+    safePages = reply.safePages;
+    rankSafePages = totals;
 }
 
 /**
@@ -465,6 +479,8 @@ void ProcessGeneration::Clear() {
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::ClearCache});
     readyPages.reset();
+    safePages.reset();
+    rankSafePages.clear();
 }
 
 void ProcessGeneration::Unload() {
@@ -477,6 +493,8 @@ void ProcessGeneration::Unload() {
     rankFeatures.clear();
     pools = {};
     readyPages.reset();
+    safePages.reset();
+    rankSafePages.clear();
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
@@ -639,6 +657,15 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
                 begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
+                if (safePages && begin.restoreLimit) {
+                    // 单活动请求没有可重叠的其他请求引用，先保护恢复后首个实际分块。
+                    const auto need = ResidentLimit().Required(prefill.StartupMinimum(backend.residentPageTokens));
+                    if (*safePages <= need) {
+                        begin.restorePages = begin.restoreLimit = 0;
+                    } else {
+                        begin.restorePages = uint32_t(std::min<uint64_t>(begin.restorePages, *safePages - need));
+                    }
+                }
             }
             Run(begin);
             result.restoredTokens = confirmed.computed;

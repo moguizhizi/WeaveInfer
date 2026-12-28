@@ -138,6 +138,29 @@ inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
 inline constexpr uint32_t kReadyPages = 0x3152564b; // KVR1，批末或归还后可直接领取的本卡页数。
+inline constexpr uint32_t kPageRoom = 0x3252564b; // KVR2，空闲页和回收后总量同帧，不允许截断为旧回执。
+
+/** 写入本卡的单次观测。整组汇总仅留在协调器，不能反向编码为本卡回执。 */
+inline void PutPageRoom(std::vector<uint8_t> &out, const ExecutorReply &reply) {
+    if (!reply.ValidPageRoom() || !reply.rankReadyPages.empty() || !reply.rankSafePages.empty())
+        throw std::invalid_argument("invalid local KV page evidence");
+    if (!reply.readyPages) return;
+    if (out.size() > kMaxPayload - (reply.safePages ? 12 : 8))
+        throw std::invalid_argument("KV page evidence exceeds payload");
+    Put32(out, reply.safePages ? kPageRoom : kReadyPages);
+    Put32(out, *reply.readyPages);
+    if (reply.safePages) Put32(out, *reply.safePages);
+}
+
+/** 解码本卡旧版空闲量或新版双指标。缺字段、倒置和越界均按协议故障处理。 */
+inline void ReadPageRoom(BodyReader &in, ExecutorReply &reply) {
+    if (!in.NextIs(kReadyPages) && !in.NextIs(kPageRoom)) return;
+    const bool both = in.U32() == kPageRoom;
+    reply.readyPages = in.U32();
+    if (both) reply.safePages = in.U32();
+    if (!reply.ValidPageRoom()) throw std::runtime_error("invalid available KV pages");
+}
+
 inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
 inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享时另附本卡活动请求键。
 inline constexpr uint32_t kRetryPrefix = 0x32545352; // RST2，撤销一次已确认失效的恢复，沿用原请求输入。
@@ -610,12 +633,10 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
     }
     if (reply.readyPages) {
         const bool restore = cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit && !reply.declinedPrefix;
-        if ((!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest) ||
-            *reply.readyPages > INT32_MAX / 128 || out.size() > kMaxPayload - 8)
+        if (!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest)
             throw std::invalid_argument("invalid available KV pages");
-        Put32(out, kReadyPages);
-        Put32(out, *reply.readyPages);
     }
+    PutPageRoom(out, reply);
     if (cmd.memoryStats != reply.memory.has_value())
         throw std::invalid_argument("unexpected memory statistics");
     if (reply.memory) {
@@ -709,7 +730,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
     if (cmd.restoreLimit || ((cmd.op == ExecutorOp::EndRequest || cmd.release) && !in.Empty() &&
-                             !in.NextIs(kReadyPages))) {
+                             !in.NextIs(kReadyPages) && !in.NextIs(kPageRoom))) {
         const auto tag = in.U32();
         if (tag == kDeclinedPrefix) {
             reply.declinedPrefix = in.U32();
@@ -734,12 +755,9 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.sharedWith.push_back(source);
         }
     }
-    if ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
-         (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit)) && in.NextIs(kReadyPages)) {
-        in.U32();
-        reply.readyPages = in.U32();
-        if (*reply.readyPages > INT32_MAX / 128) throw std::runtime_error("invalid available KV pages");
-    }
+    if (cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
+        (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit))
+        ReadPageRoom(in, reply);
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
             throw std::runtime_error("missing memory statistics");
@@ -790,12 +808,19 @@ inline std::vector<RequestReference> DecodeRequestReferences(const RequestKey &k
  * @param peer 后续卡的本次应答。缺少扩展仅用于兼容全组旧帧。
  */
 inline void MergeReadyPages(ExecutorReply &result, const ExecutorReply &peer) {
-    if (result.readyPages.has_value() != peer.readyPages.has_value())
+    if (!result.ValidPageRoom() || !peer.ValidPageRoom() ||
+        result.safePages.has_value() != peer.safePages.has_value() ||
+        result.readyPages.has_value() != peer.readyPages.has_value())
         throw std::runtime_error("incomplete TP available KV pages");
     if (!peer.readyPages) return;
     if (result.rankReadyPages.empty()) result.rankReadyPages.push_back(*result.readyPages);
     result.rankReadyPages.push_back(*peer.readyPages);
     result.readyPages = std::min(*result.readyPages, *peer.readyPages);
+    if (peer.safePages) {
+        if (result.rankSafePages.empty()) result.rankSafePages.push_back(*result.safePages);
+        result.rankSafePages.push_back(*peer.safePages);
+        result.safePages = std::min(*result.safePages, *peer.safePages);
+    }
 }
 
 /**
@@ -981,10 +1006,7 @@ inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, cons
     Put64(out, reply.usage.bytes);
     Put32(out, uint32_t(reply.rejectedInput.size()));
     out.insert(out.end(), reply.rejectedInput.begin(), reply.rejectedInput.end());
-    if (reply.readyPages) {
-        Put32(out, kReadyPages);
-        Put32(out, *reply.readyPages);
-    }
+    PutPageRoom(out, reply);
     return out;
 }
 
@@ -1007,10 +1029,7 @@ inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::
     reply.vocab = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     reply.rejectedInput = in.Text(4096);
-    if (in.NextIs(kReadyPages)) {
-        in.U32();
-        reply.readyPages = in.U32();
-    }
+    ReadPageRoom(in, reply);
     in.Finish();
     // 本版普通协议沿用初始化帧的 128 Token 页长，拒绝项保留原尾页。
     if (!reply.ValidInputRejection(cmd) || reply.usage.pages != (row.start + 127) / 128)

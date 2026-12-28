@@ -73,6 +73,14 @@ def inspect_run(path, request, vocab, decode, record, graph):
     else:
         require(not logs, "unexpected graph")
 
+    context = sample_output(path, report, vocab, decode)
+    check_inputs(path, request, report, record, context, int(ready[1]) if graph else 0)
+    return report
+
+
+def sample_output(path, report, vocab, decode):
+    """/** 校验 Rank 0 汇总后的全词表分数、采样身份与结果槽，返回用于逐卡查找记录的上下文编号。 */"""
+    count = len(report["token_ids"])
     files = sorted(path.glob("sample_*"))
     first = re.fullmatch(r"sample_([1-9]\d*)_1_1[.]bin", files[0].name) if files else None
     require(first and len(files) == count, "sample files")
@@ -94,11 +102,18 @@ def inspect_run(path, request, vocab, decode, record, graph):
         require(token == observed, "sample token")
         require(source == (-1 if index == 1 else slot) and target == slot and slot >= 0, "mapping")
         steps.append(dict(token_id=observed, logits=scores.tolist()))
+    report.update(steps=steps, text=decode(report["token_ids"]))
+    validate_output(report, 5)
+    return context
+
+
+def check_inputs(path, request, report, record, context, capacity):
+    """/** 仅按本卡容量检查每步页表，通过全组一致的生成结果核对设备输入。容量为零时禁止回放。 */"""
     # 首次采样使用 Prefill 输出，后续才消费上一步的 Token 和本请求的物理页。
     files = set(path.glob("graph_*"))
     pages = []
     inputs = record["graph_inputs"] = []
-    if graph:
+    if capacity:
         for index, token in enumerate(report["token_ids"][:-1]):
             start = len(request["token_ids"]) + index
             trace = path / f"graph_{context}_1_{start}_1_decode.bin"
@@ -107,13 +122,10 @@ def inspect_run(path, request, vocab, decode, record, graph):
             ident, position, page, offset, *table = struct.unpack(f"=ffii{start // 128 + 1}i", trace.read_bytes())
             require(ident == token and position == start and offset == start % 128, "graph input")
             require(page == table[-1] and table[:len(pages)] == pages and len(set(table)) == len(table) and
-                    min(table) >= 0 and max(table) < int(ready[1]), "graph pages")
+                    min(table) >= 0 and max(table) < capacity, "graph pages")
             pages = table
             inputs.append(dict(token=token, position=start, offset=offset, pages=pages))
     require(not files, "graph steps")
-    report.update(steps=steps, text=decode(report["token_ids"]))
-    validate_output(report, 5)
-    return report
 
 
 def audit(directory, request, vocab, decode, row):
@@ -126,13 +138,18 @@ def audit(directory, request, vocab, decode, row):
 
 def probe(args, directory, row, *, peer=False):
     """/** 使用已有命令行产物独立启动两次，不更改设备选择、缓存容量或分块上限。 */"""
+    return generate(args, directory, row, DEVICE[row["case"]], "0")
+
+
+def generate(args, directory, row, shape, devices):
+    """/** 两次生成共用同一输入、设备顺序及分块设置，分别保留两组进程的原始日志。 */"""
     from transformers import AutoTokenizer
 
     model = args.model.resolve()
     config = json.loads((model / "config.json").read_text())
     vocab = config.get("text_config", config)["vocab_size"]
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
-    length, count = DEVICE[row["case"]]
+    length, count = shape
     request = dict(token_ids=[3 + i % 23 for i in range(length)], max_new_tokens=count,
                    temperature=0, top_k=0, top_p=1, eos_token_ids=[])
     prompt = directory / "request.json"
@@ -142,7 +159,7 @@ def probe(args, directory, row, *, peer=False):
         path = directory / label
         path.mkdir(mode=0o700)
         cmd = [str(build / "weaveinfer_tp_generate"), "--worker", str(build / "weaveinfer_tp_worker"),
-               "--model", str(model), "--model-type", "qwen3_5", "--devices", "0", "--request", str(prompt),
+               "--model", str(model), "--model-type", "qwen3_5", "--devices", devices, "--request", str(prompt),
                "--page-size", "128", "--tokens", "2048", "--chunked-prefill-size", "128",
                "--prefix-cache", "0", "--cuda-graph", str(flag)]
         env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
@@ -160,6 +177,20 @@ def probe(args, directory, row, *, peer=False):
 
 def fixture(directory, name, row):
     """/** 合成单个完整证据目录，每次只更改一个检查对象，不能替代设备执行。 */"""
+    request = build_fixture(directory, name, row)
+    try:
+        audit(directory, request, 8, str, row)
+    except ValueError as error:
+        if not FIXTURES[name] or FIXTURES[name] not in str(error):
+            raise
+        row["expected_error"] = str(error)
+    else:
+        require(not FIXTURES[name], "missed invalid evidence")
+        require(row["alignment"]["accepted_by"] == ("top5" if name == "top5" else "exact"), "level")
+
+
+def build_fixture(directory, name, row):
+    """/** 写入模拟的完整生成及回放证据，供单卡和多卡故障注入共用。 */"""
     count = 1 if name == "prefill_only" else 3
     request = dict(token_ids=[2], max_new_tokens=count, temperature=0, top_k=0, top_p=1, eos_token_ids=[])
     for label in ("eager", "graph"):
@@ -210,15 +241,7 @@ def fixture(directory, name, row):
             raw = SAMPLE.pack(bytes([owner]) * 16, token + int(fault == "wrong_id")) + scores.tobytes()
             (path / f"sample_{stem}.bin").write_bytes(raw[:-1] if fault == "short_scores" else raw)
             (path / f"mapping_{stem}.txt").write_text(f"{-1 if i == 1 else int(fault == 'wrong_slot')} 0")
-    try:
-        audit(directory, request, 8, str, row)
-    except ValueError as error:
-        if not FIXTURES[name] or FIXTURES[name] not in str(error):
-            raise
-        row["expected_error"] = str(error)
-    else:
-        require(not FIXTURES[name], "missed invalid evidence")
-        require(row["alignment"]["accepted_by"] == ("top5" if name == "top5" else "exact"), "level")
+    return request
 
 
 if __name__ == "__main__":

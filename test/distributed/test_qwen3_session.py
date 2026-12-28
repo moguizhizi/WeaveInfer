@@ -219,7 +219,11 @@ def fixture():
         request = message["request"]
         if mode == 'dp_routing_uuid':
             root = Path(args['--model'])
-            (root / f'uuid-{devices[0]}-{message["id"]}.json').write_text(json.dumps(message))
+            # 故障用例以 JSON 出现为终止进程的信号，必须先完成写入再发布。
+            target = root / f'uuid-{devices[0]}-{message["id"]}.json'
+            pending = target.with_suffix(".tmp")
+            pending.write_text(json.dumps(message))
+            pending.replace(target)
         load_sequence = 0
 
         def emit_load(complete=False):

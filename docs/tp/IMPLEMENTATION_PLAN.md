@@ -2756,3 +2756,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ MoE 读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)保留单卡回执格式。EP 回执按每层每种投影合并，`[1:7:4]` 表示编号 1、5。打包权重按压缩后的逻辑行数和展平列宽核对，独立矩阵保留各自的行列范围。没有路由专家的卡仅报告复制权重。标记只用于加载回执，不参与文件寻址。
 - [C++ 协调器](../../src/distributed/weight_validation.cpp)仅打开一次完整索引，按连接对应的 Rank 和原组大小复算每卡回执，要求多卡明确声明专家并行能力。部分卡容量不足仍检查其他成功回执，防止错误被容量重试掩盖。沿用公共协议和消息上限，未开放多卡生成入口。
 - [Python 专项](../../test/distributed/run_qwen35_moe_ep_report.py)用 `--qwen35-moe-ep-report-only --fixtures-only` 校验判读器。指定已有构建目录后使用 [C++ 检查器](../../test/distributed/qwen35_moe_report_check.cpp)核验真实消息和回滚次数，独立于 CUDA 计算。
+
+<a id="tp-moe-ep-executor"></a>
+
+### 7.130 Qwen3.5 MoE 统一执行器的多卡专家通信
+
+- [C++ 模型执行器](../../src/distributed/qwen35_moe_executor.cpp) 在 Attention TP=1 时借用 Worker 持有的 NCCL 专家组。按目录、Rank 和组规模匹配预读索引，逐卡加载复制权重与本卡专家，设备完成时核对本卡通信状态。释放请求不发起集合通信。
+- [批次输入](../../include/distributed/model_executor.h) 用 expertRows 表达本轮每卡相同的通信行数。本卡真实 Token 数可小于该值或为零，非 EP 计算与释放均要求零。超出工作区或不足以容纳本卡输入的通信规格在写入前拒绝。各卡仍独立持有本地请求、采样行和缓存。
+- [CUDA C++ 前向](../../src/distributed/qwen35_moe_forward.cu) 只对真实位置执行注意力和词表投影。无本地请求的卡仍按相同层序参与路由、专家计算和结果回传，不分配虚拟请求。
+- [Python 判读](../../test/distributed/run_qwen35_moe_ep_executor.py) 通过 --qwen35-moe-ep-executor-only 运行，区分模拟记录和 4 组真实设备用例。按卡比较 FP32 张量，记录最大、平均绝对误差与超出 0.005 的元素数，数值超差记 WARNING，缺失、行数错误、非有限值及资源故障判 FAIL。这一步只覆盖执行器，协调器的逐卡批次与服务入口另行接入。

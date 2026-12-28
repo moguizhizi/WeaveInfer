@@ -2461,3 +2461,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 单次入口](../../tools/weaveinfer/qwen3_process_chat.py)与[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)使用指定的设备序列和图参数。确认启动报告中的实际槽数，逐卡核对图规格及补齐所依赖的精确规格。共同能力须等于按 Rank 0 顺序计算的交集，单卡私有能力不进入共同计划。检查不需要新增一次状态查询。
 - 常驻会话检查回收时的逐卡能力与启动快照是否一致。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)保留相同开关语义。Python 负责配置及回执，选图和回放仍分别由 C++ 协调器和 GPU Worker 执行。
 - [Python 验收](../../test/distributed/run_qwen35_tp_graph_entry.py)使用 `--qwen35-tp-graph-entry-only`，按 TP2 和 TP4 分别验证单次生成、run、chat、serve 和 server，包含关闭补齐的路径。单 Token 请求只经过 Prefill，这组用例核对进程身份、能力、结果和卸载，不计作 Decode 实测。详见 [TP-04AL1e](../../project/TODO.md#tp-04al1e)、[TP-04AL1f](../../project/TODO.md#tp-04al1f)、[TP-04AL1g](../../project/TODO.md#tp-04al1g)。
+
+<a id="dense-tp-graph-order"></a>
+
+### 7.95 多卡解码批次缩小与补入
+
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在显式开启多卡图诊断时，按 Worker 分目录记录多请求前向完成后的图规格、真实行数和逐行身份、位置。普通前向的图规格为零。诊断时等待本卡末项完成后再写文件，正常调度不增加查询或屏障。
+- [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)在 TP2、TP4 各以相同输入执行两种模式。首轮四行回放后移除 D，把 C、A、B 重新排列。关闭补齐时三行执行普通前向，开启时第四行使用独立页。补入 E 后以 B、C、A、E 再次精确回放。每轮从批次回执核对各卡占用，仅在全部请求结束后逐卡检查归零。
+- [Python 验收](../../test/distributed/run_qwen35_tp_graph_padding.py)由后台启动器的 --qwen35-tp-graph-padding-only 选择。核对每张卡的实际输入、页表、补齐元数据和回放次数。允许不同卡的物理页编号不同。分别执行全贪心和混合随机采样，对照根卡的逐步采样记录及结果槽，按请求比较两种模式。模拟范围见 [TP-04AL2a](../../project/TODO.md#tp-04al2a)，设备范围见 [TP-04AL2b](../../project/TODO.md#tp-04al2b) 和 [TP-04AL2c](../../project/TODO.md#tp-04al2c)。单卡延迟下的独立推进仍需单独验证。

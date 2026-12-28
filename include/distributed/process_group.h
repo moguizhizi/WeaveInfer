@@ -2,6 +2,7 @@
 #define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
 #include "distributed/batch_window.h"
+#include "distributed/release_window.h"
 #include "distributed/scheduler_wake.h"
 #include "distributed/executor_command.h"
 #include "distributed/control_retry.h"
@@ -216,6 +217,10 @@ public:
      */
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /** 每张卡确认收到归还后即可接收独立计划。整组归还确认与批次结果分别交付。 */
+    std::future<void> ExecuteReleaseBatchAsync(ExecutorCommand end, std::vector<ExecutorCommand> plans,
+                                                std::shared_ptr<ReleaseBatchWindow> window);
 
     /** 多卡重新准入时，各卡确认本地分配后即可接收独立请求或重算首块。 */
     std::future<RestoreBatchReply> ExecuteRestoreBatchAsync(

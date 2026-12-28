@@ -391,6 +391,22 @@ struct ControlAttempts {
         frozen[rank] = sent.size();
     }
 
+    /** 核对本卡实际发送范围，仅对有效的最终控制应答登记在途的重复序号。 */
+    void Confirm(WaitContext &watch, size_t rank, const ExecutorCommand &cmd, const Message &reply) const {
+        const auto count = frozen[rank] ? frozen[rank] : sent.size();
+        const auto limit = sent.begin() + count;
+        const auto accepted = std::find(sent.begin(), limit, reply.sequence);
+        if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
+        Validate(reply, Kind::ExecutorReply, watch.session, *accepted);
+        // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
+        if (!target) DecodeReply(cmd, reply.payload, rank);
+        if (count == 1) return;
+        auto &tail = *watch.workers[rank].tail;
+        tail.accepted = reply;
+        tail.outstanding.assign(sent.begin(), limit);
+        tail.outstanding.erase(tail.outstanding.begin() + (accepted - sent.begin()));
+    }
+
     /** 补发只针对未确认且未报告进行中的卡，绝不重置总时限。 */
     void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds) {
         const auto now = Clock::now();
@@ -417,12 +433,14 @@ struct ControlAttempts {
  * @param context 当前指令借用的连接、退出监听及可选取消通知。
  * @param deadline 包含发送和接收时间的统一截止时间。
  * @param validate 一帧收齐即传入连接下标和完整应答，检查序号与响应类型，错误不等待慢卡。
- * @param attempts 仅可重试控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
+ * @param attempts 仅控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
+ * @param paired 归还和独立计算交错时负责两种帧的校验。返回真才停止本卡接收。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                                   const std::function<void(size_t, const Message&)> &validate,
-                                  ControlAttempts *attempts = nullptr) {
+                                  ControlAttempts *attempts = nullptr,
+                                  const std::function<bool(size_t, Message&)> &paired = nullptr) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -463,6 +481,13 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                     if (pending[i].Read(worker.fd, messages[i])) {
                         if (worker.tail && worker.tail->Consume(messages[i])) {
                             pending[i] = PendingFrame{};
+                        } else if (paired) {
+                            if (paired(i, messages[i])) {
+                                fds[i].fd = -1;
+                                --remaining;
+                            } else {
+                                pending[i] = PendingFrame{};
+                            }
                         } else if (attempts && messages[i].kind == Kind::ReleasePending) {
                             attempts->Progress(i, messages[i], context.session);
                             pending[i] = PendingFrame{};
@@ -512,6 +537,76 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
     }
 }
 
+/**
+ * 每卡第一次确认归还已收到时发送同一独立批次。批次序号高于所有预留的归还补发序号，
+ * 未反馈的卡可继续补发，已经收到批次的卡绝不会再收到较小的指令号。
+ * @param watch 同组有序连接和退出监听，通信线程独占。
+ * @param sequence 当前指令号，成功后推进到统一的独立批次号。
+ * @param timeoutMs 从开始发送归还起计算的总时限，毫秒。
+ * @param policy 归还的重试策略，不重放独立批次。
+ * @param end 只针对正在退出的请求。
+ * @param plans 已扣除原请求占用的独立计算计划。
+ * @param window 首项通过整组校验即可通知控制线程。错误向调用者抛出，由进程组隔离。
+ */
+void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
+                          const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
+                          ReleaseBatchWindow &window) {
+    const auto size = watch.workers.size();
+    if (!size || !watch.session || watch.cancelFd >= 0 || !policy.Valid(timeoutMs) ||
+        sequence > UINT64_MAX - policy.retries - 2 || end.op != ExecutorOp::EndRequest ||
+        window.published != ReleaseBatchWindow::First::None || !window.batchLast.empty() ||
+        std::any_of(plans.begin(), plans.end(), [&](const auto &plan) {
+            return plan.key.uuid == end.key.uuid || plan.trace || plan.release;
+        })) throw std::invalid_argument("invalid release batch");
+    for (const auto &worker : watch.workers)
+        if (!worker.tail) throw std::invalid_argument("missing control reply tracker");
+
+    const auto body = EncodeCommand(end);
+    DecodeCommand(body);
+    const Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2, EncodePlans(plans)};
+    ControlAttempts attempts{sequence, policy, std::nullopt, policy.retries ? WrapControl(sequence + 1, body) : body,
+                             {}, Clock::now(), std::vector<size_t>(size)};
+    const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
+    std::vector<Message> releases(size), results(size);
+    size_t released = 0, computed = 0;
+    window.batchLast.resize(size);
+
+    ReceiveGroup(watch, deadline, {}, &attempts, [&](size_t rank, Message &message) {
+        auto &release = releases[rank];
+        auto &result = results[rank];
+        const bool sent = attempts.frozen[rank] != 0;
+        if (message.sequence == batch.sequence) {
+            if (!sent || result.sequence) throw std::runtime_error("unexpected independent batch reply");
+            Validate(message, Kind::ExecutorReply, watch.session, batch.sequence);
+            result = std::move(message);
+            window.batchLast[rank] = release.sequence != 0;
+            if (++computed == size) {
+                window.batch = DecodeGroupPlanReplies(plans, results, size);
+                CheckWorkerExits(watch);
+                window.Publish(ReleaseBatchWindow::First::Batch);
+            }
+        } else if (message.kind == Kind::ReleasePending) {
+            attempts.Progress(rank, message, watch.session);
+        } else {
+            if (release.sequence) throw std::runtime_error("duplicate final release");
+            attempts.Confirm(watch, rank, end, message);
+            release = std::move(message);
+            if (++released == size) {
+                window.released = DecodeGroupControlReply(end, releases, size);
+                CheckWorkerExits(watch);
+                window.Publish(ReleaseBatchWindow::First::Release);
+            }
+        }
+
+        if (!sent) {
+            attempts.frozen[rank] = attempts.sent.size();
+            Send(watch.workers[rank].fd, batch, deadline, &watch);
+        }
+        return release.sequence && result.sequence;
+    });
+    sequence = batch.sequence;
+}
+
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
                                           std::optional<size_t> target) {
@@ -528,18 +623,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     const auto end = attempts.next + std::chrono::milliseconds(timeoutMs);
     auto replies = ReceiveGroup(watch, end, [&](size_t rank, const Message &reply) {
-        const auto count = attempts.frozen[rank] ? attempts.frozen[rank] : attempts.sent.size();
-        const auto limit = attempts.sent.begin() + count;
-        const auto accepted = std::find(attempts.sent.begin(), limit, reply.sequence);
-        if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
-        Validate(reply, Kind::ExecutorReply, watch.session, *accepted);
-        // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
-        if (!target) DecodeReply(cmd, reply.payload, rank);
-        if (count == 1) return;
-        auto &tail = *watch.workers[rank].tail;
-        tail.accepted = reply;
-        tail.outstanding.assign(attempts.sent.begin(), limit);
-        tail.outstanding.erase(tail.outstanding.begin() + (accepted - attempts.sent.begin()));
+        attempts.Confirm(watch, rank, cmd, reply);
     }, &attempts);
     if (!target) return replies;
     std::vector<Message> single;
@@ -1649,6 +1733,23 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
             throw std::runtime_error(impl->error);
         }
     }, std::move(receipt));
+}
+
+std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
+        ExecutorCommand end, std::vector<ExecutorCommand> plans, std::shared_ptr<ReleaseBatchWindow> window) {
+    if (!window) throw std::invalid_argument("missing release batch window");
+    ValidatePlans(plans);
+    return impl->Submit([this, end = std::move(end), plans = std::move(plans), window] {
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
+            throw std::logic_error("release batch requires a ready GPU group");
+        try {
+            protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
+                                           impl->options.releaseRetry, end, plans, *window);
+        } catch (const std::exception &error) {
+            impl->Fail(error.what());
+            throw std::runtime_error(impl->error);
+        }
+    }, window->done, window->first);
 }
 
 /**

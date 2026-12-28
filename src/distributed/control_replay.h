@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/control_retry.h"
+#include "distributed/release_window.h"
 #include "executor_protocol.h"
 
 namespace weaveinfer::distributed::protocol {
@@ -171,5 +172,10 @@ struct ControlTail {
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
                                           std::optional<size_t> target);
+
+/** 同一通信线程按本卡进度下发一批独立计算，两个事务分别汇总，不把补发应用于计算。 */
+void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
+                          const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
+                          ReleaseBatchWindow &window);
 
 } // namespace weaveinfer::distributed::protocol

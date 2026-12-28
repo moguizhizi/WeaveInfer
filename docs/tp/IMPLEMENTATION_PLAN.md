@@ -2243,3 +2243,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 调度预算](../../include/distributed/generation_budget.h)取静态上限扣除实际占用后的剩余量与回收后总量的较小值。对后一项只扣快照后计划新增的页。前缀恢复按真实引用记账，已提交的追加随新回执结清，撤回时仅取消尚未提交的增量。新请求另扣增长预留和等待保护。最小分块需要 4 页，空闲 2 页、可回收 1 页时暂缓，另有可写尾页的请求可以继续。可回收增至 2 页才允许按最低需求执行。
 - [常驻调度器](../../src/distributed/generation_round.cpp)按卡试算抢占，归还与计算交错时采用各卡最后完成的操作。动态不足不能改变首次入队时的容量上限。当前同步轮次中，无在途归还且空副本仍无候选能推进时报告资源异常，避免空转。未来异步传输的独立完成通知及异构池布局不在本项内。
 - [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-safe-only 配合 --fixtures-only 检查 [Python 合成记录](../../test/distributed/run_kv_safe.py)。使用 --build 指向已有产物时分别执行 [C++ 物理页池](../../test/distributed/worker_kv_room_check.cpp)和 [C++ 协议与调度](../../test/distributed/kv_prefill_check.cpp)用例，按 [TP-04L17b](../../project/TODO.md#tp-04l17b) 和 [TP-04L20c](../../project/TODO.md#tp-04l20c) 记录。真实多卡淘汰量和吞吐量须另行测量。
+
+<a id="tp-kv-inventory"></a>
+
+### 7.70 从已初始化的 KV 页池确定本卡上限
+
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)按层计划列出需要 K、V 的全注意力层。初次建池和按启动预算调整页数后，[C++ 容量核对](../../src/distributed/startup_cache.h)逐层检查两池的标识、页数与存储字节数。缺池、重复、层号不符或任一池不足时加载失败。当前稠密执行器另要求池的物理页数和页号分配顺序一致。
+- 对同规格、同需求的池，本卡仅上报各池可用上限的最小值。仅扣除仍计入物理页数的固定不可用页。稠密路径目前池内固定页为零。运行中占用、可淘汰页和下一步增长预留只改变当轮预算。[C++ 副本调度器](../../include/distributed/generation_budget.h)继续复用加载时各卡的上限。异构需求需另传逐池数据。
+- [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-inventory-only 通过 [Python](../../test/distributed/run_kv_inventory.py)核验回执。--fixtures-only 只检查合成报告。已有产物路径调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)，比较含 20 页固定保留的 1000 页与预先扣除后的 980 页，并检查四卡最小容量和临时无可用页的边界。见 [TP-04L23a](../../project/TODO.md#tp-04l23a)。

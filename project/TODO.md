@@ -626,9 +626,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L22f](#tp-04l22f) | [8.7.1 模型特有状态单独核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独核算模型状态槽及各池 KV 页 | 待验证 | 未验收 | 卷积历史与递归状态单独计入模型特有资源预算 |
 | [TP-04L22g](#tp-04l22g) | [8.7.1 上下文长度独立校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独检查服务上下文，待验证 | 待验证 | 未验收 | 最低 KV 页检查与上下文长度限制分别生效 |
 | [TP-04L23](#tp-04l23) | [8.7.2 副本最大可用 KV 页容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密同规格池已接[逐卡容量快照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity)，正式多卡待接 | 待验证 | 未验收 | 分别维护立即可用容量、回收后可用容量与单个请求可使用的上限 |
-| [TP-04L23a](#tp-04l23a) | [8.7.2 固定不可用页的扣除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-maximum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 按实际初始化容量扣除固定不可用页，避免重复扣减 |
-| [TP-04L23b](#tp-04l23b) | [8.7.2 临时占用与容量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 静态上限与运行回执分开记录，预留与淘汰待接 | 待验证 | 未验收 | 运行中请求、可淘汰缓存、回收中页面和逻辑预留不降低上限 |
-| [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接稠密同规格池回执及逐卡容量校验，多卡入口待接 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
+| [TP-04L23a](#tp-04l23a) | [8.7.2 固定不可用页的扣除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-maximum-pages) | 已接[同规格池核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-inventory)，稠密池内固定页为零 | 待验证 | 未验收 | 按实际初始化容量扣除固定不可用页，避免重复扣减 |
+| [TP-04L23a1](#tp-04l23a1) | 启动页池容量模拟报告 | Python | 22/22 | 验收成功 | 仅覆盖合成报告及异常记录判定 |
+| [TP-04L23a2](#tp-04l23a2) | 主机逐层核对与逐卡准入 | C++ 检查器已接 | 待编译运行 | 未验收 | 13 项，含非零固定页、缺失和重复池 |
+| [TP-04L23b](#tp-04l23b) | [8.7.2 临时占用与容量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 同规格池已分开加载上限和运行期占用、预留及可回收量 | 待验证 | 未验收 | 运行中请求、可淘汰缓存、回收中页面和逻辑预留不降低上限 |
+| [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 稠密路径核对各层后上报最小值，异构池明细待接 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
 | [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接稠密同规格池逐卡比较，异构池和正式多卡待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
 | [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接加载、卸载和整组重建，同组在线扩缩容待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
 | [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接逐卡等于放行、超过拒绝，多卡入口待接 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
@@ -3259,6 +3261,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l23a"></a>
 
 **TP-04L23a｜固定不可用页的扣除**　分别以包含 20 个固定保留页的 1000 页和已经排除保留页的 980 页为输入，两种情况下上限均应为 980 页。仅增加 CPU 或磁盘缓存容量时，GPU 页池上限保持不变。
+
+<a id="tp-04l23a1"></a>
+
+**TP-04L23a1｜启动页池模拟报告**　后台 --kv-inventory-only --fixtures-only 的 20261228T102037Z_kv_inventory_6c73d94a 核对 13 份预期记录及 9 份损坏记录，无设备执行。
+
+<a id="tp-04l23a2"></a>
+
+**TP-04L23a2｜逐层核对与逐卡准入**　[主机检查器](../test/distributed/qwen35_index_check.cpp)调用正式容量计算和预算逻辑。四卡容量分别为 1000、980、960、1000 时，960 页可通过，961 页定位第三张卡。动态可用页降至零不得改写该上限。
 
 <a id="tp-04l23b"></a>
 

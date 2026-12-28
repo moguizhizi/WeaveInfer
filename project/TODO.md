@@ -523,9 +523,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L17b](#tp-04l17b) | [8.5.3 KV 页回收后可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已确认，待实现 | 待验证 | 未验收 | 核对空闲页与可安全回收的缓存页合计，排除受保护的页和重复引用 |
 | [TP-04L17c](#tp-04l17c) | [8.5.3 回收确认与容量更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) | 已确认，待实现 | 待验证 | 未验收 | 归入空闲池后才允许分配，回收前后同一页不重复计数 |
 | [TP-04L17d](#tp-04l17d) | [8.5.3 逻辑预留对准入容量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对准入时排除当前请求无权使用的额度，物理页统计不因预留改变 |
-| [TP-04L18a](#tp-04l18a) | [8.5.4 GPU 前缀页只读引用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对引用计数、物理页复用和后续追加页的写入范围 |
+| [TP-04L18a](#tp-04l18a) | [8.5.4 GPU 前缀页只读引用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接 Qwen3.5 稠密完整页共享及逐卡来源核对 | 待编译及 GPU 验证 | 未验收 | 核对引用计数、物理页复用和后续追加页的写入范围 |
 | [TP-04L18b](#tp-04l18b) | [8.5.4 前缀回载的 GPU 页预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 分别从 CPU、磁盘回载，逐池核对新增目标页只计一次 |
-| [TP-04L18c](#tp-04l18c) | [8.5.4 前缀引用与可回收容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 核对共享页被引用时立即排除且不重复扣减，持有期间禁止淘汰 |
+| [TP-04L18c](#tp-04l18c) | [8.5.4 前缀引用与可回收容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接常驻请求[领取和归还记账](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-references)，分层回载另验 | 待编译及 GPU 验证 | 未验收 | 核对共享页被引用时立即排除且不重复扣减，持有期间禁止淘汰 |
+| [TP-04L18c1](#tp-04l18c1) | 共享前缀来源与逐卡引用记录 | 已接 14 项 C++ 主机检查 | 待编译及主机执行 | 未验收 | 核对共享来源、活动代次、连续范围、解除顺序及错误帧拒绝 |
 | [TP-04L18d](#tp-04l18d) | [8.5.4 缓存失效或恢复失败后的预算重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 安全清理后按有效前缀重算本轮 KV 页和 Token 预算，重新检查准入 |
 | [TP-04L19a](#tp-04l19a) | [8.6.1 KV 页不足时优先缩小 Prefill 分块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对最大合法块长，能缩块执行时保留缓存 |
 | [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
@@ -2707,6 +2708,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l18c"></a>
 
 **TP-04L18c｜前缀引用与可回收容量**　假设 32 个前缀页原先全部可回收。单独观察引用变化，首个请求取得引用时可回收页数立即减少 32，空闲页数不变。第二个请求引用相同页时不再扣减。任一请求仍持有引用时不得淘汰，最后一个请求解除引用后按[安全回收条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership)重新核对。
+
+<a id="tp-04l18c1"></a>
+
+**TP-04L18c1｜共享前缀来源与逐卡引用记录**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-references)通过正式二进制编解码和引用记录核对各卡共享来源。首个请求归还后，其他活动请求间的共同引用仍须保留。错误代次、缺卡和截断帧不能改变已登记关系。实际设备引用由 [TP-04L18a](#tp-04l18a) 核对。
 
 <a id="tp-04l18d"></a>
 

@@ -1615,3 +1615,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [报告检查](../../test/distributed/run_tp_recompute.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--tp-recompute-only --fixtures-only` 核对 28 个合成报告。用 `--tp-recompute-only --build <已有产物目录>` 执行六项收发和五项保护检查 |
 
 抢占时已有两个输出，重算的历史共 1025 个位置。完整首块只采样第 3 步。若上限为 1023，首块不采样，后续 2 个位置处理完才采样第 3 步。取消后只保留已交付的两步。主机检查使用合成 Token，设备仍需按 [TP-04W1](../../project/TODO.md#tp-04w1) 验证实际本地计算与必要的跨卡等待。
+
+<a id="tp-prefix-references"></a>
+
+### 7.21 活动请求的共享前缀引用
+
+[共享页预算](QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget)要求同一物理页只扣一次。假设 A 持有三个完整页，B 复用了全部三页，C 复用了前两页。A 归还时仍有三个页被引用。接着 B 归还，只剩 C 的两页受保护。各次归还需要核对实际仍被引用的范围，不能沿用最初领取时的数字。
+
+| 模块和技术 | 职责 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)和[本卡 Worker](../../src/distributed/executor_worker.cpp)，C++ | 复用已有页表与只读范围校验。因为每对活动请求仅允许共享从零开始的连续整页，选择本卡重叠最长的活动请求即可覆盖所有共享页。核对来源代次及已确认范围 |
+| [公共协议](../../src/distributed/executor_protocol.h)，C++ | 初始化实际复用活动页时使用 SHR2，附加一个来源 UUID 和代次，共 24 字节。按连接编号保存来源，物理页号不离开本卡。无重叠和解除引用沿用原格式。仍能解码 SHR1 计数，但调度器不接受缺少来源的非零共享初始化。协调器与 Worker 需使用匹配的构建版本 |
+| [引用记录](../../include/distributed/prefix_references.h)和[调度器](../../src/distributed/generation_round.cpp)，C++ | 按卡和逻辑位置继承来源键。来源请求归还或以新代次重新准入不影响其他持有者。完成一批后按物理进度登记完整页数，取消导致输出丢弃也需登记。归还时核对各卡仍被其他请求持有的页数，再扣减重复引用。独立快照及其淘汰仍由本卡管理 |
+| [主机检查器](../../test/distributed/prefix_check.cpp)和[设备检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 主机检查共享链、不同卡的不同来源、重复归还、错代和协议错误。单卡设备检查在原共享流程中核对首次复用及首个持有者退出后的新来源 |
+| [多卡前缀检查](../../test/distributed/run_qwen35_tp_prefix.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-prefix-only --build <已有产物目录>` 运行原有 17 项及新增 14 项主机用例。单卡设备检查仍用 `--shared-prefix-only`。入口合成报告不验证 C++ 账目 |
+
+本节只提供活动引用证据。评估抢占名单时仍须核对受限卡的各个必需页池，不能直接把逻辑页数当作预计回收量。

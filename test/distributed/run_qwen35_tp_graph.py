@@ -62,14 +62,14 @@ def lifecycle(logs, world, count, record):
     return pages
 
 
-def inspect(path, request, world, vocab, decode, record, graph, *, replay=None):
+def inspect(path, request, world, vocab, decode, record, graph, *, replay=None, eos_step=None):
     """/** 核对正式单请求入口的参与者、每卡规格、设备端 Token 和页表，收集全词表生成证据。 */"""
     require(record["exit_code"] == 0, "exit")
     report = parse_report((path / "stdout.log").read_text())
     backend = f"qwen35_process_tp{world}_" + ("decode_graph" if graph else "eager")
     require(report["backend"] == backend and report["execution"] == ("decode_cuda_graph" if graph else "eager")
             and report["model_type"] == "qwen3_5" and report["trace_logits"] is False, "mode")
-    count = request["max_new_tokens"]
+    count = request["max_new_tokens"] if eos_step is None else eos_step
     require(report["request"] == request and report["chunked_prefill_size"] == 128 and
             len(report["token_ids"]) == count, "request")
     require([(w["rank"], w["device"]) for w in report["workers"]] == [(i, i) for i in range(world)], "workers")
@@ -83,7 +83,7 @@ def inspect(path, request, world, vocab, decode, record, graph, *, replay=None):
     require(graph or not logs, "unexpected graph")
     calls = count - 1 if replay is None else len(replay)
     pages = lifecycle(logs, world, calls + 1, record) if graph else 0
-    context = sample_output(path, report, vocab, decode)
+    context = sample_output(path, report, vocab, decode, eos_step=eos_step)
     require(set(path.glob("rank_*")) == {path / f"rank_{i}" for i in range(world)}, "directories")
     record["ranks"] = [{} for _ in range(world)]
     for rank, entry in enumerate(record["ranks"]):

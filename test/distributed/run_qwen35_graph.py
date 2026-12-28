@@ -38,7 +38,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def inspect_run(path, request, vocab, decode, record, graph, *, replay=None):
+def inspect_run(path, request, vocab, decode, record, graph, *, replay=None, eos_step=None):
     """/**
      * 逐项核对实际路径、释放、采样身份和设备端输入槽，返回可供生成三级比较的完整输出。
      * @param path 单侧原始日志目录。
@@ -48,10 +48,11 @@ def inspect_run(path, request, vocab, decode, record, graph, *, replay=None):
      * @param record 当前子进程记录，保存退出码和可追溯的路径信息。
      * @param graph 是否要求所有普通 Decode 都发生回放。
      * @param replay 指定普通解码在输出序列中的输入下标，默认每步都回放。
+     * @param eos_step 停止专项要求的实际输出长度，常规对照按最大生成步数验收。
      */"""
     require(record["exit_code"] == 0, "process exit")
     report = parse_report((path / "stdout.log").read_text())
-    count = request["max_new_tokens"]
+    count = request["max_new_tokens"] if eos_step is None else eos_step
     mode = "decode_cuda_graph" if graph else "eager"
     backend = "qwen35_process_tp1_" + ("decode_graph" if graph else "eager")
     require(report["execution"] == mode and report["backend"] == backend and
@@ -75,12 +76,12 @@ def inspect_run(path, request, vocab, decode, record, graph, *, replay=None):
     else:
         require(not logs, "unexpected graph")
 
-    context = sample_output(path, report, vocab, decode)
+    context = sample_output(path, report, vocab, decode, eos_step=eos_step)
     check_inputs(path, request, report, record, context, int(ready[1]) if graph else 0, replay=replay)
     return report
 
 
-def sample_output(path, report, vocab, decode):
+def sample_output(path, report, vocab, decode, *, eos_step=None):
     """/** 校验 Rank 0 汇总后的全词表分数、采样身份与结果槽，返回用于逐卡查找记录的上下文编号。 */"""
     count = len(report["token_ids"])
     files = sorted(path.glob("sample_*"))
@@ -105,7 +106,7 @@ def sample_output(path, report, vocab, decode):
         require(source == (-1 if index == 1 else slot) and target == slot and slot >= 0, "mapping")
         steps.append(dict(token_id=observed, logits=scores.tolist()))
     report.update(steps=steps, text=decode(report["token_ids"]))
-    validate_output(report, 5)
+    validate_output(report, 5, eos_step=eos_step)
     return context
 
 

@@ -24,19 +24,20 @@ FIXTURES = {"tp2": "", "tp4": "", "reject": "", "reordered": "", "remote_id": ""
             "too_many": "draft", "over_limit": "draft", "no_verification": "missing verification"}
 
 
-def audit(directory, request, world, vocab, decode, row, *, replay=None):
+def audit(directory, request, world, vocab, decode, row, *, replay=None, eos_step=None):
     """/**
      * 各卡日志允许交错，但同卡必须按生成步推进，所有卡的候选序列及本地槽中的最终输出均应一致。
      * @param directory 本次单请求的普通解码和 MTP 两侧目录。
-     * @param request 两侧共用的贪心输入。关闭 EOS，固定生成步数。
+     * @param request 两侧共用的贪心输入。默认关闭 EOS，停止专项指定相同停止 ID。
      * @param world 预期的实际参加卡数。
      * @param vocab 完整词表长度，不按本卡投影宽度限制候选 ID。
      * @param decode 模型本地分词器。
      * @param row 保存分卡证据和逐级生成比对结论。
+     * @param eos_step 指定多步停止专项的实际输出长度。
      * @param replay 仅在启用普通图时传入已回放的输出下标，验证前向仍逐卡核对。
      */"""
-    eager = inspect(directory / "eager", request, world, vocab, decode, row["eager"], False)
-    mtp = inspect(directory / "mtp", request, world, vocab, decode, row["mtp"], replay is not None, replay=replay)
+    eager = inspect(directory / "eager", request, world, vocab, decode, row["eager"], False, eos_step=eos_step)
+    mtp = inspect(directory / "mtp", request, world, vocab, decode, row["mtp"], replay is not None, replay=replay, eos_step=eos_step)
     check_mtp_report(eager, 0)
     check_mtp_report(mtp, row["requested"])
     limit = min(row["requested"], 5)
@@ -60,9 +61,9 @@ def audit(directory, request, world, vocab, decode, row, *, replay=None):
         process.history("\n".join(record for _, record in records), request, tokens, limit, vocab, info)
         for (result, _), item in zip(records, info["retention"]):
             item["last"] = result
-            require(result == tokens[item["step"] + item["accepted"] - 1], "final token")
+            require(result == tokens[item["end"] - len(request["token_ids"])], "final token")
         require(info["retention"] == histories[0]["retention"], f"inconsistent verification rank={rank}")
-    row["alignment"] = compare_generation_all(mtp, eager)
+    row["alignment"] = compare_generation_all(mtp, eager, eos_step=eos_step)
     require(row["alignment"]["status"] == "PASS", "alignment")
 
 

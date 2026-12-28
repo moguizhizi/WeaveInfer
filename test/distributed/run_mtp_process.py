@@ -26,30 +26,35 @@ FIXTURES = {"accept": "", "reject": "", "middle": "", "successive": "", "limit":
 def history(logs, request, tokens, limit, vocab, row):
     """/** 依据设备实际候选和采样输出，独立还原每次验证保留的前缀及下一次输入位置。 */"""
     step = 2
+    # 预测数量只受事先知道的预算限制，不能从提前结束后的输出长度倒推候选数量。
+    maximum = request.get("max_new_tokens", len(tokens))
+    eos = request.get("eos_token_ids", [])
     records = row["retention"] = []
     for line in logs.splitlines():
         if not line.startswith("QWEN35_MTP "):
             continue
         context, generation, actual, start, end, pages, draft_kv, x, *drafts = map(int, line.split()[1:])
-        require((context, generation, actual) == (1, 1, step) and step < len(tokens), "identity")
+        require((context, generation, actual) == (1, 1, step) and step <= len(tokens) and step < maximum, "identity")
         require(start == len(request["token_ids"]) + step - 2 and 1 <= end - start <= len(drafts) + 1, "range")
-        require(len(drafts) == min(limit, len(tokens) - step) and drafts and
+        require(len(drafts) == min(limit, maximum - step) and drafts and
                 all(0 <= i < vocab for i in drafts), "draft")
         require(x == tokens[step - 2], "input")
         keep = end - start
-        require(tokens[step - 1:step - 2 + keep] == drafts[:keep - 1] and
-                (keep > len(drafts) or tokens[step + keep - 2] != drafts[keep - 1]), "accepted")
+        last = step + keep - 2
+        require(last < len(tokens), "range")
+        match = keep <= len(drafts) and tokens[last] == drafts[keep - 1]
+        require(tokens[step - 1:last] == drafts[:keep - 1] and (not match or tokens[last] in eos), "accepted")
         require(pages == (end + 127) // 128 and draft_kv == end - 1, "KV")
-        records.append(dict(step=step, start=start, x=x, candidates=drafts, end=end, accepted=keep - 1,
+        records.append(dict(step=step, start=start, x=x, candidates=drafts, end=end, accepted=keep - 1 + int(match),
                             main_pages=pages, draft_kv=draft_kv))
         step += keep
-    require(step >= len(tokens), "missing verification")
+    require(step == len(tokens) + 1 if eos else step >= len(tokens), "missing verification")
 
 
-def audit(directory, request, vocab, decode, row, *, replay=None):
+def audit(directory, request, vocab, decode, row, *, replay=None, eos_step=None):
     """/** 两侧都要求正式进程后端、采样证据、回收和卸载成功，再执行逐级比对。 */"""
-    eager = inspect_run(directory / "eager", request, vocab, decode, row["eager"], False)
-    mtp = inspect_run(directory / "mtp", request, vocab, decode, row["mtp"], replay is not None, replay=replay)
+    eager = inspect_run(directory / "eager", request, vocab, decode, row["eager"], False, eos_step=eos_step)
+    mtp = inspect_run(directory / "mtp", request, vocab, decode, row["mtp"], replay is not None, replay=replay, eos_step=eos_step)
     check_mtp_report(eager, 0)
     check_mtp_report(mtp, row["requested"])
     limit = min(row["requested"], 5)
@@ -59,7 +64,7 @@ def audit(directory, request, vocab, decode, row, *, replay=None):
             "unexpected multi-rank or graph evidence")
     require("QWEN35_MTP" not in (directory / "eager/stderr.log").read_text(), "unexpected prediction")
     history(logs, request, mtp["token_ids"], limit, vocab, row)
-    row["alignment"] = compare_generation_all(mtp, eager)
+    row["alignment"] = compare_generation_all(mtp, eager, eos_step=eos_step)
     require(row["alignment"]["status"] == "PASS", "alignment")
 
 
@@ -118,39 +123,57 @@ def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, wor
     """/** 使用同一输入、分块和页策略，显式启停公共预测参数。 */"""
     from transformers import AutoTokenizer
 
-    model, build = args.model.resolve(), args.build.resolve()
+    model = args.model.resolve()
     config = json.loads((model / "config.json").read_text())
     vocab = config.get("text_config", config)["vocab_size"]
     decoder = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True).decode
     length, count, requested, prefix = cases[row["case"]]
     request = dict(token_ids=[3 + i % 23 for i in range(length)], max_new_tokens=count,
                    temperature=0, top_k=0, top_p=1, eos_token_ids=[])
-    devices = ",".join(map(str, range(world)))
     row["requested"] = requested
-    prompt = directory / "request.json"
-    prompt.write_text(json.dumps(request))
     for label in ("eager", "mtp"):
-        path = directory / label
-        path.mkdir(mode=0o700)
-        command = [str(build / "weaveinfer_tp_generate"), "--worker", str(build / "weaveinfer_tp_worker"),
-                   "--model", str(model), "--model-type", "qwen3_5", "--devices", devices, "--request", str(prompt),
-                   "--page-size", "128", "--tokens", "2048", "--chunked-prefill-size", "128",
-                   "--prefix-cache", str(prefix), "--cuda-graph", str(int(graph and label == "mtp"))]
-        if label == "mtp":
-            command.extend(["--mtp", str(requested)])
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
-        settings = dict(WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_QWEN35_MTP_TRACE="1",
-                        WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
-        if world > 1 or graph:
-            settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
-        if progress:
-            settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
-        info = row[label] = dict(command=shlex.join(command), environment=settings)
-        with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:
-            with case_process(command, stdout=stdout, stderr=stderr, env={**clean, **settings}) as proc:
-                info["exit_code"] = wait_case(proc, 600)
-        require(info["exit_code"] == 0, f"{label} process exit")
+        generate(args, directory, row, request, label, world, prefix, graph=graph, progress=progress)
     return request, vocab, decoder
+
+
+def generate(args, directory, row, request, label, world, prefix, *, graph=False, progress=False):
+    """/**
+     * 以独立的输入文件和日志启动一次正式进程，停止校准和两侧验收之间不共享设备上下文。
+     * @param args 已有产物及本地模型目录。
+     * @param directory 当前用例的独占目录。
+     * @param row 保存每次运行的命令、环境和状态。
+     * @param request 实际传入的提示 ID、停止条件和采样参数。
+     * @param label 仅 mtp 启用预测，其他运行均为普通解码。
+     * @param world 同一用例全部运行的 TP 规模。
+     * @param prefix 前缀缓存开关。
+     * @param graph 预测侧是否同时启用普通图。
+     * @param progress 是否记录每层实际缓存。
+     */"""
+    devices = ",".join(map(str, range(world)))
+    model, build = args.model.resolve(), args.build.resolve()
+    requested = row["requested"]
+    prompt = directory / f"{label}.request.json"
+    prompt.write_text(json.dumps(request))
+    path = directory / label
+    path.mkdir(mode=0o700)
+    command = [str(build / "weaveinfer_tp_generate"), "--worker", str(build / "weaveinfer_tp_worker"),
+               "--model", str(model), "--model-type", "qwen3_5", "--devices", devices, "--request", str(prompt),
+               "--page-size", "128", "--tokens", "2048", "--chunked-prefill-size", "128",
+               "--prefix-cache", str(prefix), "--cuda-graph", str(int(graph and label == "mtp"))]
+    if label == "mtp":
+        command.extend(["--mtp", str(requested)])
+    clean = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
+    settings = dict(WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_QWEN35_MTP_TRACE="1",
+                    WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
+    if world > 1 or graph:
+        settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
+    if progress:
+        settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
+    info = row[label] = dict(command=shlex.join(command), environment=settings)
+    with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:
+        with case_process(command, stdout=stdout, stderr=stderr, env={**clean, **settings}) as proc:
+            info["exit_code"] = wait_case(proc, 600)
+    require(info["exit_code"] == 0, f"{label} process exit")
 
 
 if __name__ == "__main__":

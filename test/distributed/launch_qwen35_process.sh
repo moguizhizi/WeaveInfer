@@ -65,6 +65,10 @@ elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry
     runner=run_control_retry.py
+elif [[ ${1:-} == --model-lifetime-only ]]; then
+    shift
+    name=model_lifetime
+    runner=run_model_lifetime.py
 elif [[ ${1:-} == --begin-rejection-only ]]; then
     shift
     name=begin_rejection

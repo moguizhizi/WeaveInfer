@@ -2492,3 +2492,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)使用五个请求槽，分别构造关闭补齐的三行批次和超过四行捕获范围的五行批次。先核对共同规格和下发前的选图结果，再通过正式批次接口执行一次 Prefill、倒序和正序各一次 Decode。结束后逐卡核对请求槽和 KV 页归零。
 - [Python 专项](../../test/distributed/run_qwen35_tp_graph_fallback.py)通过 --qwen35-tp-graph-fallback-only 在 TP2、TP4 对照显式 Eager 与开启图后回退。各卡须按原排列收到完整批次，图回放计数均为零。按各卡的实际头数核对输入、进度、KV、卷积及递归状态，根卡核对采样和结果槽。生成采用三级比较，同一历史的张量差异单独记录，重复推进、历史覆写和证据缺失判失败。见 [TP-04AL4a](../../project/TODO.md#tp-04al4a)、[TP-04AL4b](../../project/TODO.md#tp-04al4b)、[TP-04AL4c](../../project/TODO.md#tp-04al4c)。
+
+<a id="mtp-load"></a>
+
+### 7.99 进程 MTP 配置与加载协商
+
+- Python [模型入口](../../tools/weaveinfer/process_tp.py)、[单次生成](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)沿用 --mtp。省略和零沿用普通解码。正数表示每请求每轮候选上限，按无符号 32 位数传递。旧协议不支持时拒绝。重建、关闭和加载时都核对原始配置、逐卡报告和有效上限。
+- [C++ 协调器](../../tools/src/tp_generate.cpp)在首次启动、容量重试及故障重建时使用同一上限。[加载协议](../../src/distributed/executor_protocol.h)仅在开启时于分块配置后、前缀配置前追加 MTP1 及上限。重复、零值、乱序、截断及误用于其他指令的配置均拒绝。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)把预测列为加载必需能力。执行器需要确认当前路径支持预测并报告 mtp 和唯一的 mtp_max_N。各卡通过 CAP1 报告各自的 N。[公共检查](../../include/distributed/mtp.h)在求交前逐卡验证，[生成控制](../../src/distributed/process_generation.cpp)取原始配置和各卡上限的最小值。候选上限不提高基本解码的启动门槛。尚未提供预测网络的执行器不得声明已启用，也不得忽略正数配置。
+- [Python 参数和回执检查](../../test/distributed/run_mtp_capability.py)与[C++ 主机协议检查](../../test/distributed/mtp_capability_check.cpp)通过 --mtp-capability-only 分开执行。对应 [TP-04AM6a](../../project/TODO.md#tp-04am6a)、[TP-04AM6b](../../project/TODO.md#tp-04am6b)。实际权重、预测、验证和回退另行验收。

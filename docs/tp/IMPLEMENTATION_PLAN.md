@@ -2444,3 +2444,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)复用 4 → 3 → 4 的独立上下文。第二个请求保持贪心，其余四个按请求指定不同种子。在同一配置下对比关闭补齐和开启补齐的实际采样。第四个请求归还后，第五个请求复用其结果槽并从自己的第一步开始。
 - [Python 验收](../../test/distributed/run_qwen35_graph_padding.py)在 `--qwen35-graph-padding-only` 设备模式中增加 `random_four`。每次执行包含 16 次真实采样，其中 12 次抽取随机数。逐步核对请求、资源代次、上下文、输入与输出槽位，复算独立随机流，并按本次 FP32 分数核对选中 Token 与 CPU 参考值。贪心请求及补齐行不得产生抽样记录。
 - 同一请求跨配置按生成三级规则比较，同输入历史下另核对三类缓存。模拟证据校验和设备执行分别见 [TP-04AK2e](../../project/TODO.md#tp-04ak2e) 和 [TP-04AK2d](../../project/TODO.md#tp-04ak2d)。
+
+<a id="dense-tp-graph"></a>
+
+### 7.93 稠密 TP 组的 CUDA Graph 预热与执行
+
+- [C++ 生成入口](../../tools/src/tp_generate.cpp)和[工作进程](../../tools/src/tp_worker.cpp)允许显式启用进程 TP 普通 Decode 图。使用预先校验的稠密 FP16 分片和本副本 NCCL 组。默认开关保持关闭。自定义归约和逐层诊断仍不能与本路径组合。
+- [执行器](../../src/distributed/qwen35_executor.cpp)和[公共启动归约](../../src/distributed/worker_collective.h)使用 C++、CUDA Runtime 和 NCCL。各卡完成常规预热后，先确认是否有卡报告容量不足，避免同组其他卡独自进入捕获。初次捕获使用最低页数，之后按包含图开销的本地预算逐轮取每池页数的组内最小值。所有卡使用同一目标作出保留或重建决定。重建时先销毁图，再替换页池、按相同顺序重新捕获。复核只能维持或收缩。仅在启动期进行这些确认，普通推理沿用已加载的能力交集。
+- [Qwen3.5 稠密模型](../../src/models/qwen3_5.cpp)由 C++ 组织固定地址和回放，CUDA C++ 算子负责本卡计算。与进程 Eager 相同，词表分片查表和每层注意力、MLP 输出投影均在当前流调用进程组 FP16 SUM，投影先求和再加残差。按本卡头数维护缓存，输出本卡词表分数。分数汇总、公共采样和结果广播保留在图外。已提交的图失败后禁止本地重算。
+- [Python 专项](../../test/distributed/run_qwen35_tp_graph.py)通过 `--qwen35-tp-graph-only` 在同一 TP 组对照 Eager 和 Graph，分别覆盖短输入、跨页、分块及只做 Prefill。逐卡检查启动页数收敛、共同能力、回放次数、设备输入、各自页表和退出回执，使用 Rank 0 汇总的分数核对生成结果。模拟范围见 [TP-04AL1b](../../project/TODO.md#tp-04al1b)，设备范围见 [TP-04AL1c](../../project/TODO.md#tp-04al1c)、[TP-04AL1d](../../project/TODO.md#tp-04al1d)。逐次通信张量的对照另见 [TP-04AL3](../../project/TODO.md#tp-04al3)。

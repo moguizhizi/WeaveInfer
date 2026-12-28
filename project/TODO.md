@@ -1018,9 +1018,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AK3a](#tp-04ak3a) | 关闭图补齐的入口与应答 | Python 模拟 | 10/10 | 验收成功 | 五种入口及选项冲突、回执缺失或变化 |
 | [TP-04AK3b](#tp-04ak3b) | 关闭补齐的原生参数传递 | Python 入口与 C++ 协调器 | 待编译及设备运行 5 例 | 未验收 | 检查真实原生回执和单行图生命周期 |
 | [TP-04AK4](#tp-04ak4) | [17.2 捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 具体规格待实测确定 | 待验证 | 未验收 | 比较候选规格的显存占用、预热时间、回放覆盖率、延迟和吞吐量 |
-| [TP-04AL1](#tp-04al1) | [17.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 逐卡规格校验和交集已接入，待实际预热捕获 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
+| [TP-04AL1](#tp-04al1) | [17.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已接入原生多卡预热、页数确认和规格交集 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
+| [TP-04AL1b](#tp-04al1b) | 多卡图预热和回放证据检查 | Python 模拟 | 33/33 | 验收成功 | 包含页数收缩、错误协商、缺卡、错步及跨卡输入不一致 |
+| [TP-04AL1c](#tp-04al1c) | TP2 单请求普通解码图 | 原生 C++ 生成入口已接入 | 待编译及设备运行 4 例 | 未验收 | 逐卡预热、回放与同组 Eager 生成对照 |
+| [TP-04AL1d](#tp-04al1d) | TP4 单请求普通解码图 | 原生 C++ 生成入口已接入 | 待编译及设备运行 4 例 | 未验收 | 逐卡预热、回放与同组 Eager 生成对照 |
 | [TP-04AL2](#tp-04al2) | [17.3 TP 组统一执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 按共同规格统一下发，待设备回放验证 | 待验证 | 未验收 | 核对各卡模式、批次规格和请求排列一致，无逐轮全组查询或额外同步屏障 |
-| [TP-04AL3](#tp-04al3) | [17.3 图内集合通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认支持捕获满足条件的集合通信，待实现 | 待验证 | 未验收 | 核对各卡回放对应同一次集合捕获，通信顺序及归约结果正确 |
+| [TP-04AL3](#tp-04al3) | [17.3 图内集合通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 稠密 TP 已接入图内查表和投影 SUM，待逐次张量对照 | 待验证 | 未验收 | 核对各卡回放对应同一次集合捕获，通信顺序及归约结果正确 |
 | [TP-04AL4](#tp-04al4) | [17.3 TP 组执行前回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 下发前缺少共同规格时统一使用 Eager，待设备验证 | 待验证 | 未验收 | 无共同兼容图且允许回退时，核对全组尚未提交前向，各卡用原始批次执行一次 |
 | [TP-04AL5](#tp-04al5) | [17.3 执行计划下发后图失效](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已拒绝本卡未确认规格，待实际图失效注入 | 待验证 | 未验收 | 模拟其他卡可能已提交的情况，核对故障上报、中止及防止重复写入 |
 | [TP-04AL6](#tp-04al6) | [分段 CUDA Graph 的本地模式选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 后续评估，待讨论 | 待确定验证方案 | 未验收 | 集合通信放在图外时，评估各卡独立选择本地计算模式的可行性 |
@@ -4912,6 +4915,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04al1"></a>
 
 **TP-04AL1｜TP 组预热捕获**　2026-12-26 用户确认[普通 TP 预热阶段的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution)。在[本卡预热捕获](#tp-04aj2)基础上，核对各卡分别持有图和固定缓冲区。对照各 Rank 的捕获记录与协调器保存的共同规格，检查缺少任一卡确认的规格不会进入执行计划。捕获异常按[公共错误处置](#tp-04b12)核对。
+
+<a id="tp-04al1b"></a>
+
+**TP-04AL1b｜多卡图模拟证据**　[Python 专项](../test/distributed/run_qwen35_tp_graph.py)于 20261228T132615Z_qwen35_tp_graph_a1064ac9 运行。首次收缩样本末轮的最小候选值与目标不符，修正样本后重新运行。模拟覆盖本卡页号不同、协商次数和结果、生成身份、生命周期及缺失回放，不包含设备执行。
+
+<a id="tp-04al1c"></a>
+
+**TP-04AL1c｜TP2 单请求**　按[多卡图执行方案](../docs/tp/IMPLEMENTATION_PLAN.md#dense-tp-graph)使用两卡同组的普通解码与回放，核对短输入、跨页、分块和无需 Decode 的请求。
+
+<a id="tp-04al1d"></a>
+
+**TP-04AL1d｜TP4 单请求**　使用四卡独立复验同一组输入，检查全部四卡的能力、真实设备输入和退出记录，不以双卡结果替代。
 
 <a id="tp-04al2"></a>
 

@@ -120,12 +120,17 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         reply.usage.slots != (begin ? 1u : 0u) || (!begin && reply.usage.bytes))
         throw std::runtime_error("unconfirmed request resource change");
     if (begin) {
-        if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages)
+        if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
+            (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
+        if (prefix) prefixRefs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
+                                      reply.sharedPages, reply.sharedWith);
         sharedPages += reply.sharedPages;
     } else {
-        if (reply.sharedPages > sharedPages || (running.size() == 1 && reply.sharedPages != sharedPages))
+        if (!reply.sharedWith.empty() || reply.sharedPages > sharedPages ||
+            (running.size() == 1 && reply.sharedPages != sharedPages))
             throw std::runtime_error("invalid detached page accounting");
+        if (prefix) prefixRefs.Detach(cmd.key, reply.sharedPages);
         sharedPages -= reply.sharedPages;
     }
 }
@@ -480,6 +485,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         auto &request = item.request;
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
         // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
         if (Stopped(item, events)) {
             TraceCounts("discard", request, cmd);

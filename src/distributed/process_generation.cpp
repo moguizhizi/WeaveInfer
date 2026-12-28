@@ -370,7 +370,8 @@ std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() cons
 }
 
 void ProcessGeneration::RequireIdle() const {
-    if (uncertain || !running.empty() || (last && last->Status() != RequestLifecycle::State::Finished) ||
+    if (uncertain || !running.empty() || sharedPages || !prefixRefs.Empty() ||
+        (last && last->Status() != RequestLifecycle::State::Finished) ||
         confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
         throw std::runtime_error("unconfirmed or active request resources");
 }

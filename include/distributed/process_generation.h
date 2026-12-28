@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/generation_budget.h"
+#include "distributed/prefix_references.h"
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
 #include "distributed/request_lifecycle.h"
@@ -245,6 +246,7 @@ private:
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
+    PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。

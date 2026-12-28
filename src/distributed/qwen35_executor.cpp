@@ -968,7 +968,19 @@ public:
         }
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
                        {next->pages.size(), 1, 0}, false, kContextPool};
-        if (prefixes) info.sharedPages = SharedPages(next->pages);
+        if (prefixes && !next->pages.empty()) {
+            // CacheReady 已确认所有交集都从第零页开始。最长交集即可描述整段共享关系，
+            // 长度相同时按活动表的 UUID 顺序取首个来源，不把本卡物理编号交给协调器。
+            for (const auto &entry : active) {
+                const auto &peer = *entry.second;
+                const auto end = std::mismatch(next->pages.begin(), next->pages.end(),
+                                               peer.pages.begin(), peer.pages.end()).first;
+                const auto common = uint32_t(end - next->pages.begin());
+                if (common <= info.sharedPages) continue;
+                info.sharedPages = common;
+                info.sharedWith = peer.params.key;
+            }
+        }
         active.emplace(info.key.uuid, std::move(next));
         return Completion<BeginInfo>(info);
     }

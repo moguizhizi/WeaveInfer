@@ -205,6 +205,7 @@ struct BeginInfo {
     bool cancelled{};           ///< 回载已一致取消，仍须按该键收尾，禁止继续前向。
     std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
     uint32_t sharedPages{};    ///< 已由其他活动请求持有的物理页数，每页只计一次。
+    RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {

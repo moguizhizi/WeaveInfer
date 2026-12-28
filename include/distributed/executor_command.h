@@ -140,6 +140,7 @@ struct ExecutorReply {
     std::vector<uint64_t> rankKVPages; ///< 仅多卡加载汇总时按组内编号保存各卡同规格池上限，交给本副本调度器。
 
     uint32_t sharedPages{}; ///< 初始化或收尾时与其他活动请求重合的逻辑页数。逐卡核对，不传物理地址。
+    std::vector<RequestKey> sharedWith{}; ///< 仅初始化共享时有效。本卡回复一个来源键，汇总后按 Rank 保存。
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。

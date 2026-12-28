@@ -119,6 +119,7 @@ inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
 inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
+inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享时另附本卡活动请求键。
 inline constexpr uint32_t kRestoreLimit = 0x31545352; // RST1，初始化时声明整页恢复上限。
 /** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
@@ -496,7 +497,15 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
-    if (cmd.restoreLimit || reply.sharedPages) {
+    if (!reply.sharedWith.empty()) {
+        const auto &source = reply.sharedWith.front();
+        if (cmd.op != ExecutorOp::BeginRequest || !cmd.restoreLimit || !reply.sharedPages ||
+            reply.sharedWith.size() != 1 || !source.generation || source.uuid == RequestId{} ||
+            source.uuid == cmd.key.uuid) throw std::invalid_argument("invalid shared prefix source");
+        Put32(out, kSharedSource);
+        Put32(out, reply.sharedPages);
+        PutKey(out, source);
+    } else if (cmd.restoreLimit || reply.sharedPages) {
         if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest && !cmd.release)
             throw std::invalid_argument("unexpected shared page receipt");
         Put32(out, kSharedPages);
@@ -583,12 +592,20 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
     if (cmd.restoreLimit || (!in.Empty() && (cmd.op == ExecutorOp::EndRequest || cmd.release))) {
-        if (in.U32() != kSharedPages) throw std::runtime_error("missing shared page receipt");
+        const auto tag = in.U32();
+        if (tag != kSharedPages && tag != kSharedSource) throw std::runtime_error("missing shared page receipt");
         reply.sharedPages = in.U32();
         if (reply.sharedPages > 16 || (!cmd.restoreLimit && !reply.sharedPages) ||
             (cmd.restoreLimit && (reply.sharedPages > reply.usage.pages ||
                                   reply.usage.pages - reply.sharedPages > cmd.restorePages)))
             throw std::runtime_error("invalid shared page receipt");
+        if (tag == kSharedSource) {
+            const auto source = in.Key();
+            if (cmd.op != ExecutorOp::BeginRequest || !cmd.restoreLimit || !reply.sharedPages ||
+                !source.generation || source.uuid == RequestId{} || source.uuid == cmd.key.uuid)
+                throw std::runtime_error("invalid shared prefix source");
+            reply.sharedWith.push_back(source);
+        }
     }
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
@@ -624,9 +641,10 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
         try {
             const auto peer = DecodeReply(cmd, messages[rank].payload);
             if (peer.vocab != result.vocab || peer.computed != result.computed ||
-                peer.sharedPages != result.sharedPages)
+                peer.sharedPages != result.sharedPages || peer.sharedWith.empty() != result.sharedWith.empty())
                 throw std::runtime_error("inconsistent TP control progress");
             result.rankUsage.push_back(peer.usage);
+            if (!peer.sharedWith.empty()) result.sharedWith.push_back(peer.sharedWith.front());
         } catch (const std::exception &error) {
             throw std::runtime_error("rank=" + std::to_string(rank) + " " + error.what());
         }

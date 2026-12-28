@@ -281,6 +281,15 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw std::runtime_error("unexpected prefix page usage");
             reply.computed = info.restoredTokens;
             reply.sharedPages = info.sharedPages;
+            if (info.sharedPages) {
+                const auto source = active.find(info.sharedWith.uuid);
+                if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
+                    info.sharedPages > source->second.computed / 128)
+                    throw std::runtime_error("unknown shared prefix source");
+                reply.sharedWith.push_back(info.sharedWith);
+            } else if (!(info.sharedWith == RequestKey{})) {
+                throw std::runtime_error("unexpected shared prefix source");
+            }
             reply.usage = info.usage;
             sync_worker::ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                                std::move(cmd.guard), cmd.sampling};

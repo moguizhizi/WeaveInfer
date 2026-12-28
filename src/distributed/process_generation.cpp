@@ -257,7 +257,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         // 已知有成员将退出时，等实际归还后重新组批，不推测哪些页可以复用。
         if (request.Status() != RequestLifecycle::State::Running ||
             start >= item.prompt.size() + item.options.maxNewTokens - 1) return;
-        trial.Hold(start);
+        trial.HoldPlanned(request.Counts().computed, start);
     }
 
     nextRound.reserve(running.size());
@@ -293,7 +293,14 @@ bool ProcessGeneration::MatchesNext() const {
 }
 
 ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
-    auto compute = PlanGenerationStep(*last, chunkSize, trace);
+    auto allowed = chunkSize;
+    if (readyPages) {
+        auto room = NewBudget();
+        const auto start = last->Counts().computed;
+        room.Hold(start);
+        allowed = room.Continuation(start);
+    }
+    auto compute = PlanGenerationStep(*last, allowed, trace);
     if (backend.fusedPrefill && !compute.start) {
         compute.prompt = prompt;
         compute.capacity = capacity;
@@ -345,9 +352,31 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         throw std::runtime_error("unreleased generation resources");
     }
 
+    if (batch || cmd.op == ExecutorOp::EndRequest) ObserveReadyPages(*reply);
     confirmed = std::move(*reply);
     uncertain = false;
     return true;
+}
+
+/**
+ * 只消费已确认的整批或本代归还回执。逐卡核对上限，绝不以总和或根卡值替代共同余量。
+ * @param reply 本次操作的最终回执。旧实现允许一直无扩展，启用后缺少任一卡的证据则拒绝续算。
+ */
+void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply) {
+    const auto &ranks = reply.rankReadyPages;
+    if (!reply.readyPages) {
+        if (readyPages || !ranks.empty()) throw std::runtime_error("missing available KV pages");
+        return;
+    }
+    if (!prefix || *reply.readyPages > ResidentLimit().pages ||
+        (backend.ranks == 1 ? !ranks.empty() : ranks.size() != backend.ranks))
+        throw std::runtime_error("invalid available KV pages");
+    for (size_t rank = 0; rank < ranks.size(); ++rank) {
+        if (ranks[rank] > pools.Capacity(rank)) throw std::runtime_error("worker KV capacity exceeded");
+    }
+    if (!ranks.empty() && *std::min_element(ranks.begin(), ranks.end()) != *reply.readyPages)
+        throw std::runtime_error("inconsistent available KV pages");
+    readyPages = reply.readyPages;
 }
 
 void ProcessGeneration::Isolate(const RequestKey &key) {
@@ -382,6 +411,7 @@ void ProcessGeneration::Clear() {
     if (!waiting.empty()) throw std::logic_error("pending generation before cache clear");
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::ClearCache});
+    readyPages.reset();
 }
 
 void ProcessGeneration::Unload() {
@@ -391,6 +421,7 @@ void ProcessGeneration::Unload() {
     Run({ExecutorOp::UnloadModel});
     loaded = false;
     pools = {};
+    readyPages.reset();
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,

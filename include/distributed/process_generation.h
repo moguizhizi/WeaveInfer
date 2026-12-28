@@ -246,6 +246,7 @@ private:
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
+    std::optional<uint32_t> readyPages; ///< 控制线程在整组批次或归还确认后更新的直接可用页数。清缓存或卸载后撤销。
     PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
@@ -270,9 +271,12 @@ private:
     bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
+    /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
+    void ObserveReadyPages(const ExecutorReply &reply);
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
-        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize, sharedPages};
+        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
+                sharedPages, readyPages};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;

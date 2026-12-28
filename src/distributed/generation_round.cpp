@@ -131,6 +131,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (!reply.sharedWith.empty() || reply.sharedPages > sharedPages ||
             (running.size() == 1 && reply.sharedPages != sharedPages))
             throw std::runtime_error("invalid detached page accounting");
+        ObserveReadyPages(reply);
         if (prefix) prefixRefs.Detach(cmd.key, reply.sharedPages);
         sharedPages -= reply.sharedPages;
     }
@@ -521,7 +522,7 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
             row.cmd.start != request.Counts().planned || row.cmd.step != row.generated + 1 ||
             row.cmd.step > item.options.maxNewTokens || (events.trace && events.trace(item.sequence)) ||
             Stopped(item, events)) return false;
-        room.Hold(row.cmd.start);
+        room.HoldPlanned(request.Counts().computed, row.cmd.start);
     }
 
     std::vector<ExecutorCommand> plans;
@@ -580,6 +581,11 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead) {
     CheckRoundProgress(plans, replies);
+    if (split) {
+        for (const auto &reply : replies) ObserveReadyPages(reply);
+    } else if (!replies.empty()) {
+        ObserveReadyPages(replies.back());
+    }
 
     // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
     static const bool traceBatches = [] {

@@ -119,6 +119,8 @@ class GenerationBudget {
 
     uint64_t overlap{};   ///< 登记本轮全部运行项时待抵扣的重复引用数，每个共享物理页只收取一次。
     uint32_t restored{};  ///< 正在准入的已领前缀长度，首次安排实际输入后清零。
+    std::optional<uint32_t> immediate; ///< 上次整批或归还后各卡共同空闲量。无回执时沿用旧上限。
+    uint64_t appended{}; ///< 快照之后本轮新增物理页数，含在途候选的预计增长。撤回未提交的新增页时扣回。
 
     /** 精确计算新增页。已经占用的独占尾页有空位时先用尽空位。 */
     uint64_t Additional(uint32_t start, uint32_t count, uint32_t capacity) const {
@@ -133,9 +135,10 @@ class GenerationBudget {
 
 public:
     GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize,
-                     uint64_t shared = 0)
-        : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared) {
-        if (!pool.pageTokens || !chunk) throw std::logic_error("incomplete generation budget");
+                     uint64_t shared = 0, std::optional<uint32_t> ready = std::nullopt)
+        : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared),
+          immediate(ready) {
+        if (!pool.pageTokens || !chunk || (ready && *ready > pool.pages)) throw std::logic_error("incomplete generation budget");
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
@@ -145,6 +148,17 @@ public:
         if (!free.Fits(held)) throw std::logic_error("inconsistent active generation usage");
         free.Withhold(held);
         overlap -= skip;
+    }
+
+    /**
+     * 预排下一轮时本轮尚在执行，当前空闲量还没有反映本轮新增页。
+     * @param confirmed 提交前已确认的位置。
+     * @param planned 已提交的结束位置。仅扣本轮增量，原占用已在空闲量中排除。
+     */
+    void HoldPlanned(uint32_t confirmed, uint32_t planned) {
+        if (planned < confirmed) throw std::logic_error("invalid in-flight KV interval");
+        Hold(planned);
+        appended += pool.Required(planned) - pool.Required(confirmed);
     }
 
     /**
@@ -187,9 +201,19 @@ public:
     uint32_t Allowance(uint32_t start, const AdmissionRoom &room) const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
-        if (room.pages >= pool.Required(maximum)) return maximum;
+        auto pages = room.pages;
+        if (immediate) {
+            // 恢复只读前缀不消耗空闲栈。实际追加、增长预留及其他请求的等待保护均须扣除。
+            const auto protectedPages = free.pages - std::min(free.pages, room.pages);
+            const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
+            pages = std::min(pages, ready - std::min(ready, protectedPages));
+        }
+        if (pages >= pool.Required(maximum)) return maximum;
         const auto tail = (pool.pageTokens - start % pool.pageTokens) % pool.pageTokens;
-        return uint32_t(std::min<uint64_t>(maximum, tail + room.pages * pool.pageTokens));
+        const auto fit = tail + pages * pool.pageTokens;
+        // 当前普通文本允许最小一步。只有尾页和空闲页都无法推进时才为这一步申请回收。
+        if (!fit && room.pages) return 1;
+        return uint32_t(std::min<uint64_t>(maximum, fit));
     }
 
     uint32_t Continuation(uint32_t start) const { return Allowance(start, free); }
@@ -208,6 +232,7 @@ public:
             !(newcomer ? Available() : free).Fits(need))
             throw std::logic_error("generation budget exceeded");
         free.Withhold(need);
+        appended += need.pages;
         restored = 0;
         if (Grows(start + count, capacity)) ++reserved;
     }
@@ -217,10 +242,11 @@ public:
         const auto pages = Additional(start, count, capacity);
         const bool growth = Grows(start + count, capacity);
         if (!count || count > limits.tokens - free.tokens || pages > limits.pages - free.pages ||
-            (growth && !reserved))
+            pages > appended || (growth && !reserved))
             throw std::logic_error("invalid generation budget withdrawal");
         free.tokens += count;
         free.pages += pages;
+        appended -= pages;
         if (growth) --reserved;
     }
 };

@@ -380,7 +380,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已实现稀疏层路由及 NCCL 回传，待接入完整模型 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4d1](#tp-04c4d1) | [专家回传记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | Python 合成证据 | 24/24 模拟通过 | 验收成功 | 仅验证位置、填充、故障判定和张量告警 |
 | [TP-04C4d2](#tp-04c4d2) | [单层专家路由与多进程回传](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | 已接 C++、CUDA C++、NCCL 单层实现和独立进程检查 | 待编译及 GPU 验证 | 未验收 | 核对 EP1、EP2、EP4 下本地与远端贡献、空闲卡、共享分支及数值故障 |
-| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 稀疏层接口只传隐藏行及路由，待整模型验证 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
+| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接本卡缓存和独立稀疏层，待整模型联调 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
+| [TP-04C4e1](#tp-04c4e1) | [MoE 归属记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | Python 合成记录 | 35/35 模拟通过 | 验收成功 | 仅核对缓存、层绑定和专家路由证据，含 6 种缓存损坏记录 |
+| [TP-04C4e2](#tp-04c4e2) | [MoE 本卡分配和专家通信前后缓存隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | 已接 C++ 页池与状态槽、CUDA 事件和设备检查 | 待编译及 GPU 验证 | 未验收 | 检查请求换序、跨页、失败冻结、旧代次拒绝和原卡回收 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2323,6 +2325,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e"></a>
 
 **TP-04C4e｜专家计算期间的请求与缓存归属**　2026-12-26 用户确认[第 15.9 节的本卡归属规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout)。跨卡专家计算前后核对请求标识、所属 Rank 和各类缓存的持有者。检查专家通信仅交换所需的 Token 隐藏状态、路由信息及计算结果，后续计算继续使用归属卡的请求上下文、KV、卷积历史和递归状态。
+
+<a id="tp-04c4e1"></a>
+
+**TP-04C4e1｜MoE 归属记录判读**　20261228T170743Z_qwen35_moe_routes_ceeb7bd6 由 [Python 检查](../test/distributed/run_qwen35_moe_routes.py)构造并核对各卡记录。缓存部分单独注入槽位冲突、通信后数据变化、旧状态残留、遗漏归还、失败推进和错误字节数。只覆盖记录判读。
+
+<a id="tp-04c4e2"></a>
+
+**TP-04C4e2｜MoE 本卡分配和专家通信前后缓存隔离**　[设备检查](../test/distributed/qwen35_moe_routes_check.cpp)在每卡预留两个请求的独立缓存，换序追加后核对全部层的标记、进度和空闲页。使用人工标记验证隔离，真实模型计算产生的缓存仍在 [TP-04C4e](#tp-04c4e) 核对。
 
 <a id="tp-04c5"></a>
 

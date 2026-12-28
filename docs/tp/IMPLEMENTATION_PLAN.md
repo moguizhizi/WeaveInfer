@@ -2680,3 +2680,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [MoE 配置与层计划](../../include/distributed/qwen35_moe_shard_loader.h)由[专用 C++ 读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)解析。先核对头分组、投影宽度、位置编码和归一化参数。显式层序优先，否则按全注意力周期展开。稠密前馈名单和稀疏间隔独立于注意力类型。
 - [C++ 本卡模型](../../src/distributed/qwen35_moe_model.cpp)持有常驻权重并建立[逐层只读视图](../../src/distributed/qwen35_moe_model.h)。每层选择全注意力或线性注意力，再选择本地稠密前馈或已核对通信组的稀疏前馈。全注意力和线性注意力各自从零分配层内状态下标。例如线性、全、线性、全四层依次使用线性状态 0、KV 层 0、线性状态 1、KV 层 1。请求的页号与状态槽留在各自上下文。
 - [多进程 C++ 检查](../../test/distributed/qwen35_moe_routes_check.cpp)改由完整模型绑定后调用第一层的稀疏前馈，并导出每层实际绑定。[Python 专项](../../test/distributed/run_qwen35_moe_routes.py)核对各卡顺序、类型、下标和稠密前馈例外。[主机读取专项](../../test/distributed/run_qwen35_moe_shards.py)另检查冲突的位置参数、奇数旋转宽度和不兼容的头数。此步不代表已执行所有注意力层。
+
+<a id="tp-moe-cache"></a>
+
+### 7.121 Qwen3.5 MoE 本卡缓存的分配与回收
+
+- [C++ 缓存对象](../../src/distributed/qwen35_moe_cache.h)由本卡执行线程独占。[实现](../../src/distributed/qwen35_moe_cache.cpp)分别为每层 K、V 建立公共分页池，每个请求按槽独占线性注意力各层的卷积历史和递归矩阵。按实际 FP16 布局核算常驻字节，整个批次预检页数，提交前可以撤销增量。
+- 首次使用槽时由 CUDA Runtime 在原流上清零线性状态。开始访问后禁止撤销和归还，直到本卡事件完成才一次性确认该请求的连续进度。失败时冻结该代次，事件结果未知时隔离资源。归还同时核对请求 UUID、代次和上下文句柄。Worker 卸载前必须确认本卡已停止访问。
+- [C++ 进程检查](../../test/distributed/qwen35_moe_routes_check.cpp)在专家计算前后回读各层的设备标记，检查换序跨页、重复占用、超额预留、在途归还、失败冻结及复用槽清零。[Python 判读](../../test/distributed/run_qwen35_moe_routes.py)按 Rank 独立推算状态和页数，沿用后台启动器的 `--qwen35-moe-routes-only`。该检查覆盖缓存隔离，完整模型生成及前缀快照复用另行验证。

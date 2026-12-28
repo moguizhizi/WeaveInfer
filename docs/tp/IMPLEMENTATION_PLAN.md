@@ -2053,3 +2053,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. [执行服务](../../src/distributed/executor_worker.cpp)持有预读任务。[C++ 稠密读取器](../../src/distributed/qwen35_checkpoint.cpp)检查模型配置、[分片索引](../../src/distributed/checkpoint_index.h)和本卡区间，按目标顺序预读可完整容纳的原始分段。每个 Worker 最多暂存 16 MiB 原始权重，不占 GPU 页池。大段留到正式加载，预读线程不操作 CUDA 或 NCCL。
 3. [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)收到正式加载指令后才消费本卡任务，复核路径、模型、设备、Rank 和组规模，使用实际容量规划。文件号、大小及时间戳在交接和发布分片回执前分别核验，异常按加载失败处理。已读分段直接交给原转换和复制流程。首轮暂存在装载结束或失败时释放，容量重试重新建计划。整组仍需通信就绪、加载、预热与分片核对通过才接单。
 4. [Python 后台专项](../../test/distributed/run_startup_weights.py)经公共启动脚本的 \`--startup-weights-only\` 选择。附加 \`--fixtures-only\` 仅验[合成时序](../../project/TODO.md#tp-04m1a)，指定已有构建目录可验[主机交接](../../project/TODO.md#tp-04m1b)。设备模式另指定模型与架构。[延迟启动器](../../test/distributed/delayed_weight_worker.py)在三卡预读证据齐备后才原位启动 Rank 2，逐卡检查读取、建组和正式装载时序。与同配置正常 TP4 启动的实际生成按 exact、top5、top5_near_tie 逐级比较，设备结果见 [TP-04M1](../../project/TODO.md#tp-04m1)。
+
+<a id="communicator-startup"></a>
+
+### 7.48 通信组初始化与成员核验
+
+- [C++ 协调器](../../src/distributed/process_group.cpp)按连接就绪顺序接收首帧，在组内编号对应的连接上核对设备、进程、会话与能力。每张卡独立保留未读完的消息，启动错误帧最多 4096 字节。身份全部有效才创建通信组标识。握手及建组共用原启动时限。
+- [C++ Worker](../../tools/src/tp_worker.cpp)在 NCCL 建组后调用[公共校验](../../src/distributed/worker_collective.h)，核实当前设备、通信组实际设备、组规模和 Rank。创建归约服务前后检查本卡异步错误，失败时中止本组。纯控制检查不调用 CUDA 或 NCCL。整个过程不增加逐层或每轮同步。
+- [Python 专项](../../test/distributed/run_communicator_startup.py)使用后台入口 `--communicator-startup-only`，分别提供[协议夹具](../../project/TODO.md#tp-04q17a)、[原生控制检查](../../project/TODO.md#tp-04q17b)及[单卡绑定故障](../../project/TODO.md#tp-04q17c)。[正常及延迟启动](#startup-weights)逐卡比对通信成员和服务握手中的 Rank、设备与 PID，分别验证可用性与生成结果。成员检查不替代通信算子的准确性验证。

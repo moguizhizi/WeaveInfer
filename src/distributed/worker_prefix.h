@@ -25,7 +25,7 @@ public:
     struct Entry {
         std::vector<int> tokens;           ///< 从位置零开始的完整输入，只含实际写入 KV 的位置。
         std::vector<int> pages;            ///< 本卡每个池中相同的物理页号，按前缀位置排列。
-        uint64_t owner;                    ///< 本次加载内不重用的上下文号，只用于限制单请求保留条数。
+        uint64_t owner;                    ///< 本次加载内不重用的上下文号，用于限制单请求保留条数和定位单条快照。
         std::unique_ptr<const State> state; ///< 所有模型特有状态的只读副本，移除条目时整体销毁。
     };
 
@@ -159,6 +159,21 @@ public:
 
     /** 仅供本卡资源统计遍历，返回的引用不得跨操作保存。 */
     const std::list<Entry> &Entries() const { return records; }
+
+    /**
+     * 淘汰已发布的独立状态快照。KV 完整页仍由各层页池管理，不减少任何活动请求的引用。
+     * @param owner 本次模型实例中发布该快照的上下文号。
+     * @param tokens 从序列起点计的完整前缀长度。
+     * @return 找到并移除指定快照返回 true，未找到时不改变索引。
+     */
+    bool EvictSnapshot(uint64_t owner, size_t tokens) {
+        const auto found = std::find_if(records.begin(), records.end(), [&](const Entry &entry) {
+            return entry.owner == owner && entry.tokens.size() == tokens;
+        });
+        if (found == records.end()) return false;
+        records.erase(found);
+        return true;
+    }
 
     /** 串行清理所有前缀，保留已领取的活动引用。返回移除的快照条数。 */
     size_t Clear() {

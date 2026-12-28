@@ -55,6 +55,17 @@ std::string TraceDirectory(const char *name, const ParallelConfig &parallel) {
 }
 
 /**
+ * 独占写入单条索引诊断。拒绝覆盖已有记录，确保重复选择和重复前向能被发现。
+ * @param path 本卡独立目录中的文件路径。
+ * @param text 完整的主机诊断数据。创建、写入或关闭失败时抛出异常。
+ */
+void WriteIndexRecord(const std::string &path, const std::string &text) {
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wx"), std::fclose);
+    if (!file || std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() ||
+        std::fclose(file.release()) != 0) throw std::runtime_error("cannot write Qwen3.5 request index");
+}
+
+/**
  * 将请求标识写入本卡诊断记录，与协调器的 32 位小写十六进制格式保持一致。
  * @param record 当前请求的独立输出流。
  * @param id 内部请求 UUID，不包含资源代次或槽位编号。
@@ -343,6 +354,7 @@ class DenseExecutor final : public IModelExecutor {
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    uint32_t evictSnapshot{};             ///< 索引诊断中只淘汰一次本卡指定位置的新快照。零表示禁用或已完成。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::map<RequestId, std::unique_ptr<Request>> active;  ///< 按 UUID 查找，代次和槽位须另行核对。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
@@ -604,9 +616,23 @@ class DenseExecutor final : public IModelExecutor {
         // 使用固定的逻辑页上限。各卡页池容量、快照集合或活动引用数可能不同。
         const auto positions = prefixes->Candidates<kServicePositions / 128>(
             *req.params.input, maximum, fits, [&](const Layers &layers) { return ValidLinear(layers); });
+        std::optional<std::ostringstream> trace;
         const auto *hit = positions.Select([&](auto &flags) {
+            if (!indexTraceDir.empty()) {
+                WriteRequestId(trace.emplace(), req.params.key.uuid);
+                *trace << ' ' << req.params.key.generation << ' ' << maximum << ' ';
+                for (auto flag : flags) *trace << unsigned(flag);
+            }
             if (intersectPrefixes) intersectPrefixes(flags.data(), flags.size());
+            if (trace) {
+                *trace << ' ';
+                for (auto flag : flags) *trace << unsigned(flag);
+            }
         });
+        if (trace) {
+            *trace << ' ' << (hit ? hit->tokens.size() : 0) << '\n';
+            WriteIndexRecord(indexTraceDir + "/prefix_" + std::to_string(req.handle) + ".txt", trace->str());
+        }
         if (!hit) return;
         auto &layers = req.cache.pastKeyValues;
         std::vector<Data *> targets;
@@ -662,6 +688,15 @@ class DenseExecutor final : public IModelExecutor {
             })) {
             req.readOnly = req.pages.size();
             req.saved = true;
+            if (evictSnapshot == end) {
+                if (!prefixes->EvictSnapshot(req.handle, end))
+                    throw std::runtime_error("missing published Qwen3.5 snapshot");
+                std::ostringstream record;
+                WriteRequestId(record, req.params.key.uuid);
+                record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << '\n';
+                WriteIndexRecord(indexTraceDir + "/evicted.txt", record.str());
+                evictSnapshot = 0;
+            }
         }
     }
 
@@ -835,6 +870,24 @@ public:
                     throw std::invalid_argument("invalid Qwen3.5 cache fault probe");
                 faultStart = start;
             }
+            // 仅在显式多卡索引诊断中模拟各卡独立淘汰。不能注入命中、改写页号或指定恢复结果。
+            if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT")) {
+                std::string_view remaining(fault);
+                if (indexTraceDir.empty() || !p.options.prefixCache || next.world < 2)
+                    throw std::invalid_argument("snapshot probe requires TP prefix and index tracing");
+                for (uint32_t i = 0; i < next.world; ++i) {
+                    const auto comma = remaining.find(',');
+                    const auto part = remaining.substr(0, comma);
+                    uint32_t end = 0;
+                    const auto parsed = std::from_chars(part.data(), part.data() + part.size(), end);
+                    if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() ||
+                        end >= kServicePositions || end % policy.page ||
+                        (comma == remaining.npos) != (i + 1 == next.world))
+                        throw std::invalid_argument("invalid per-rank snapshot probe");
+                    if (i == next.rank) evictSnapshot = end;
+                    if (comma != remaining.npos) remaining.remove_prefix(comma + 1);
+                }
+            }
             if (p.options.prefixCache) {
                 std::vector<PagedCacheManager *> pools;
                 for (int i = 0; i < q->block_cnt; ++i) {
@@ -947,10 +1000,7 @@ private:
 
         const auto path = indexTraceDir + "/index_" + std::to_string(request.handle) + "_" +
                           std::to_string(item.start) + ".txt";
-        const auto text = record.str();
-        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wx"), std::fclose);
-        if (!file || std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() ||
-            std::fclose(file.release()) != 0) throw std::runtime_error("cannot write Qwen3.5 request index");
+        WriteIndexRecord(path, record.str());
     }
 
     /**
@@ -1421,6 +1471,7 @@ public:
         recurrentLayout = {};
         recurrentTraceDir.clear();
         faultStart.reset();
+        evictSnapshot = 0;
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.clear();

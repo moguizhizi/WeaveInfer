@@ -1594,6 +1594,8 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 - [Worker](../../src/distributed/executor_worker.cpp)、[批次处理](../../src/distributed/executor_batch.h)和[二进制协议](../../src/distributed/executor_protocol.h)使用 C++ 在最后一个实际执行项或首次有效归还回执末尾附加 `KVR1` 和 32 位无符号页数。不改变旧帧的共享页字段。保留逐卡值并取最小值，零是有效值。全组旧帧兼容，缺卡、越界、扩展截断和重复均报错。
 - [会话](../../src/distributed/process_generation.cpp)、[组批](../../src/distributed/generation_round.cpp)与[预算](../../include/distributed/generation_budget.h)使用 C++ 核对逐卡上限，按独占尾页和扣除本轮追加、预留及保护的空闲量确定块长。候选预排先扣除尚未反馈的在途增长，实际提交前复核。普通文本无可写位置时，只在 Token 和可回收额度均允许时安排最小一步。普通 Decode 保持单步。清空闲置会话的缓存或卸载后丢弃旧快照。
 
+[前缀回载预算](../../project/TODO.md#tp-04l18b)沿用上述 C++ 模块和同一条初始化应答。Worker 确认前缀后附带直接可分配的页数，协调器先逐卡核对空闲量与已恢复页数之和不超过各自上限，再取最小空闲量。已领取前缀从可回收总量中扣除一次，不能从更新后的空闲量中再次扣减。尚未发出的计划仍须预扣追加页，随初始化已执行的独立批次只计入一次。撤销重试时采用重试完成后的实测量，不用更早的批末回执覆盖。
+
 [后台脚本](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--kv-prefill-only`。[合成轨迹与判定器](../../test/distributed/run_kv_prefill.py)（Python）使用 `--fixtures-only`，[主机检查器](../../test/distributed/kv_prefill_check.cpp)（C++）使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_prefill_check`。主机案例使用合成执行器回执，不能代替 GPU 验收。
 
 <a id="tp-kv-pressure"></a>

@@ -440,8 +440,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
         if (report.count("worker_restart_limit")) {
-            events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
             events.noOutput = [&](uint32_t id) {
                 const auto it = outputs.find(id);
                 return handoff.frames.count(id) && (it == outputs.end() || it->second.steps.empty());

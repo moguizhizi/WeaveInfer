@@ -44,8 +44,8 @@ struct GenerationEvents {
     std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
     /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
     std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
-    std::function<bool()> groupFailed; ///< 仅启用整组重建时提供，区分已确认的组失效与本地交付异常。
-    std::function<bool(uint32_t)> noOutput; ///< 由同一控制线程核对服务侧提交尚未交付任何 Token。未知时禁止重算。
+    std::function<bool()> groupFailed; ///< 控制线程读取本地已公布的进程组故障，不发起 Worker 查询。
+    std::function<bool(uint32_t)> noOutput; ///< 仅启用重建时提供。核对服务侧提交从未交付 Token，未知时禁止重算。
     /** 控制线程已登记单卡最终归还。只供诊断，不能据此交付请求或增加副本可用额度。 */
     std::function<void(const RequestKey &, size_t)> rankReleased;
 };
@@ -381,7 +381,8 @@ private:
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                      bool split, bool ahead, bool ordinary = false);
     /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
-    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
+    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false,
+                                                        bool awaiting = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 脱离调度集合，持有原对象直至同步通知完成，禁止重复交付或重新释放资源。 */

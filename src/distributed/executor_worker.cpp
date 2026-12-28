@@ -179,7 +179,9 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                                                sampling, request.random ? memory.Address(scratch) : nullptr, trace);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
-                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
+                auto sampled = item;
+                sampled.sampleStep = view.rows[row].step;
+                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot);
             }
             return token;
         }, isolateSampling, [this] {
@@ -356,7 +358,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (parallel.world > 1 && cmd.guard)
+            if (parallel.world > 1 && cmd.guard && !mtpLimit)
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request,
                                        "continuation guard requires a single worker", cmd.key});
             const auto current = active.find(cmd.key.uuid);

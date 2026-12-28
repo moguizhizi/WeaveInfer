@@ -278,13 +278,24 @@ struct LogitsView {
     std::vector<SampleRow> rows; ///< 逐行身份与生成步。
     std::vector<float> hostCopy{}; ///< 旧协议需要回传分数时保留已校验的同布局副本，设备采样路径留空。
 };
+/**
+ * 模型执行器在验证前向结束时交给本卡 Worker 的临时状态。只在当前批次的完成阶段有效。
+ * 预测历史和快照的实际布局由模型持有，异常时禁止再次使用该上下文。
+ */
+struct MtpVerification {
+    std::vector<uint32_t> candidates; ///< 与验证输入顺序一致的 K 个候选 ID，不含上轮已交付的 X。
+    /// 采样确认后调用一次。按请求内绝对长度提交所有缓存，返回实际保留的总占用，失败抛异常。
+    std::function<ResourceUsage(uint32_t)> retain;
+};
+
 /** 仅在前向结束时报告的计算进度，采样进度另计。 */
 struct ItemProgress {
     uint32_t start{};                  ///< 请求内起点。
     uint32_t count{};                  ///< 完成的位置数。
     ResourceUsage allocated;           ///< 新增资源。
     ResourceUsage released;            ///< 已归还资源。
-    std::optional<uint32_t> logitsRow; ///< 在分数矩阵内的行号。
+    std::optional<uint32_t> logitsRow; ///< 本项首个采样行，验证批次连续占用 K+1 行。
+    std::optional<MtpVerification> verification{}; ///< 仅本轮预测验证提供，普通行不得附带。
 };
 /** 本卡实际完成的归还与解除引用。 */
 struct ReleaseInfo {

@@ -306,7 +306,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             item.sampleStep = cmd.step;
         }
         if (cmd.draftCount) {
-            if (cmd.draftCount > mtpLimit || cmd.phase != Phase::Decode || cmd.trace ||
+            if (cmd.draftCount > mtpLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
                 req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
                 throw std::runtime_error("unsupported worker mtp plan");
             item.draftCount = cmd.draftCount;
@@ -347,6 +347,34 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
 }
 
 /**
+ * 逐行应用主模型的贪心结果。首次不同即采用主模型输出，全部通过时再采样最后一行。
+ * @param verification 当前模型本卡持有的候选和提交回调。候选须已在参与卡间保持一致。
+ * @param eos 该代请求的停止词，命中后不再改写设备结果槽。
+ * @param first 本请求在主模型分数矩阵中的首行。
+ * @param sample 按绝对行号执行已有的本卡采样及必要广播。
+ * @param reply 暂存输出及保留位置。实际资源确认后才可交付。
+ */
+template<class Draw>
+void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_t> &eos, size_t first,
+                  Draw sample, ExecutorReply &reply) {
+    const auto &drafts = verification.candidates;
+    auto &output = reply.verified.emplace();
+    output.prefix.reserve(drafts.size());
+    for (size_t j = 0; j <= drafts.size(); ++j) {
+        const uint32_t token = sample(first + j);
+        if (token >= reply.vocab) throw std::runtime_error("invalid verified token");
+        const bool match = j < drafts.size() && drafts[j] == token;
+        if (match) ++output.accepted;
+        if (!match || std::find(eos.begin(), eos.end(), token) != eos.end()) {
+            reply.token = token;
+            reply.computed -= uint32_t(drafts.size() - j);
+            return;
+        }
+        output.prefix.push_back(token);
+    }
+}
+
+/**
  * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
  * 对已同步且可隔离的非有限分数仅保留实际占用，全批禁止重试。设备状态和已消耗的随机数
  * 不在此回滚，其他异常沿用 Worker 隔离流程。
@@ -379,7 +407,12 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
                 error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
                 throw ExecutorFailure(*error);
-        } else if (item.sampleStep) ++rows;
+        } else if (item.sampleStep) {
+            if (item.draftCount && (item.phase != Phase::Decode || !item.start ||
+                uint64_t(item.draftCount) + 1 != item.count || uint64_t(item.start) + item.count > 2048))
+                throw std::runtime_error("invalid verification range");
+            rows += 1 + item.draftCount;
+        } else if (item.draftCount) throw std::runtime_error("missing verification step");
     }
     if (!vocab.Valid() || submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
         bool(logits) != bool(rows))
@@ -412,7 +445,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             replies[i].vocab = vocab.total;
             continue;
         }
-        const auto progress = Require(std::move(report.items[i].second));
+        const auto &progress = std::get<ItemProgress>(report.items[i].second);
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
             throw std::runtime_error("unexpected executor progress");
@@ -420,11 +453,28 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
             isolateSampling = false;
+        if (bool(progress.verification) != bool(item.draftCount))
+            throw std::runtime_error("missing or unexpected verification");
+        if (progress.verification) {
+            const auto &verified = *progress.verification;
+            if (!req.guard || req.sampling.temperature != 0 || !verified.retain ||
+                verified.candidates.size() != item.draftCount ||
+                std::any_of(verified.candidates.begin(), verified.candidates.end(),
+                            [&](auto id) { return id >= vocab.total; }))
+                throw std::runtime_error("invalid verification candidates");
+            if (progress.allocated.bytes || progress.allocated.slots || progress.released.pages ||
+                progress.released.slots || progress.released.bytes ||
+                req.begin.usage.pages != (item.start + 127) / 128 ||
+                progress.allocated.pages != (item.start + item.count + 127) / 128 - req.begin.usage.pages)
+                throw std::runtime_error("invalid verification allocation");
+            isolateSampling = false;
+        }
         if (item.sampleStep) {
-            if (*progress.logitsRow != row || !(logits->rows[row].key == item.key) ||
-                logits->rows[row].step != *item.sampleStep)
-                throw std::runtime_error("sample row mismatch");
-            ++row;
+            if (*progress.logitsRow != row) throw std::runtime_error("sample row mismatch");
+            for (uint32_t n = 0; n <= item.draftCount; ++n, ++row) {
+                if (!(logits->rows[row].key == item.key) || logits->rows[row].step != *item.sampleStep + n)
+                    throw std::runtime_error("sample row mismatch");
+            }
         }
         replies[i].computed = item.start + item.count;
         replies[i].usage.pages = progress.allocated.pages;
@@ -438,7 +488,16 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     for (size_t i = 0; i < items.size(); ++i) {
         if (!items[i].sampleStep || !replies[i].rejectedInput.empty()) continue;
         try {
-            replies[i].token = sample(i, row++, replies[i]);
+            if (items[i].draftCount) {
+                const auto &verified = *std::get<ItemProgress>(report.items[i].second).verification;
+                const auto &guard = resolve(items[i])->guard;
+                if (!guard) throw std::runtime_error("lost verification stop conditions");
+                const auto eos = guard->eos;
+                AcceptGreedy(verified, eos, row, [&](size_t source) { return sample(i, source, replies[i]); }, replies[i]);
+                row += items[i].count;
+            } else {
+                replies[i].token = sample(i, row++, replies[i]);
+            }
         } catch (const NonfiniteLogits &) {
             // 当前行保留值已随原广播抵达所有卡。不能再读取同批其他分数或交付已暂存的结果。
             if (!isolateSampling || items.size() < 2 || report.readyPages || report.safePages ||
@@ -452,6 +511,20 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
 
     // 非有限分数标记也依赖广播。通信失败时不得把整组故障降为可隔离的采样失败。
     if (row && confirm) confirm();
+
+    // 整批采样成功才允许模型提交缓存。任何回退失败均令本批失效，不发布部分进度。
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!replies[i].verified) continue;
+        auto &reply = replies[i];
+        const auto &req = *resolve(items[i]);
+        const auto previous = req.begin.usage;
+        auto &verification = *std::get<ItemProgress>(report.items[i].second).verification;
+        const auto final = verification.retain(reply.computed);
+        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != (reply.computed + 127) / 128 ||
+            final.pages < previous.pages || final.pages - previous.pages > reply.usage.pages)
+            throw std::runtime_error("unconfirmed retained verification prefix");
+        reply.usage.pages = final.pages - previous.pages;
+    }
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。
     std::array<ActiveRequest *, kMaxLocalRequests> targets{};
@@ -483,6 +556,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (items[i].sampleStep) {
             req.sample = replies[i].token;
             req.accepted = *items[i].sampleStep;
+            if (replies[i].verified) req.accepted += replies[i].verified->prefix.size();
         }
     }
     replies.back().readyPages = report.readyPages;

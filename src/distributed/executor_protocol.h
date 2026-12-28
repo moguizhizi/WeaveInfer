@@ -97,6 +97,7 @@ inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 /** 仅在显式开启 MTP 时追加，位于可选分块上限之后、前缀配置之前。 */
 inline constexpr uint32_t kMtpLimit = 0x3150544d; // MTP1
+inline constexpr uint32_t kMtpResult = 0x31524d56; // VMR1，前缀恢复后回传的验证范围与接受数。
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
@@ -559,6 +560,7 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
  * @return 不含外层控制头的消息体。
  */
 inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
+    if (!reply.ValidVerification(cmd)) throw std::invalid_argument("invalid local mtp result");
     if (reply.failedSample || !reply.rejectedInput.empty())
         throw std::invalid_argument("unexpected single execution failure");
     const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
@@ -622,6 +624,13 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         }
     } else if (!reply.weights.empty() || reply.kvPages || reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
+    }
+    if (reply.verified) {
+        Put32(out, kMtpResult);
+        Put32(out, cmd.start);
+        Put32(out, cmd.draftCount);
+        Put32(out, reply.verified->accepted);
+        if (!rank) for (auto id : reply.verified->prefix) Put32(out, id);
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
     if (reply.declinedPrefix) {
@@ -698,7 +707,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
-        (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
+        (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && ((!cmd.draftCount && reply.computed != uint64_t(cmd.start) + cmd.count) ||
          reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
@@ -740,6 +749,17 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             for (uint32_t i = 0; i < count; ++i) reply.enabled.push_back(in.Text(64));
             if (!ValidFeatures(reply.enabled)) throw std::runtime_error("invalid model features");
         }
+    }
+    if (cmd.draftCount) {
+        if (in.U32() != kMtpResult || in.U32() != cmd.start || in.U32() != cmd.draftCount ||
+            reply.computed <= cmd.start || reply.computed > uint64_t(cmd.start) + cmd.count)
+            throw std::runtime_error("unexpected mtp result range");
+        auto &output = reply.verified.emplace();
+        output.accepted = in.U32();
+        if (!rank) {
+            for (uint32_t pos = cmd.start + 1; pos < reply.computed; ++pos) output.prefix.push_back(in.U32());
+        }
+        if (!reply.ValidVerification(cmd, rank != 0)) throw std::runtime_error("invalid mtp result");
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
@@ -1281,6 +1301,7 @@ inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<Execu
             auto &result = results[i];
             const auto &item = peer[i];
             if (item.vocab != result.vocab || item.computed != result.computed ||
+                (result.verified && (!item.verified || item.verified->accepted != result.verified->accepted)) ||
                 item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
                 throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
             MergeReadyPages(result, item);

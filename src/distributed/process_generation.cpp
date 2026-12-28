@@ -45,7 +45,7 @@ void ProcessGeneration::TraceCounts(const char *event, const RequestLifecycle &r
     std::fprintf(stderr, "WEAVEINFER_GENERATION_PROGRESS %s %llu %s %s %u %u %llu %u %u %llu %lld\n",
                  id.data(), static_cast<unsigned long long>(key.generation), event,
                  cmd.phase == Phase::Prefill ? "prefill" : "decode", cmd.start, cmd.count,
-                 static_cast<unsigned long long>(cmd.step), counts.planned, counts.computed,
+                 static_cast<unsigned long long>(token >= 0 ? counts.generated : cmd.step), counts.planned, counts.computed,
                  static_cast<unsigned long long>(counts.generated), static_cast<long long>(token));
 }
 

@@ -479,7 +479,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
                                              item.options.Sampling());
-            if (events.wait && backend.windowAsync) {
+            if (mtpLimit || (events.wait && backend.windowAsync)) {
                 auto &guard = begin.guard.emplace();
                 guard.eos = item.options.eosTokenIds;
                 if (item.ticket.deadline != AdmissionTicket::Clock::time_point::max())
@@ -764,11 +764,22 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
             throw std::runtime_error("unexpected generation input rejection");
         if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
-            (!rejected && reply.computed != cmd.start + cmd.count) ||
+            !reply.ValidVerification(cmd) || (!rejected && !cmd.draftCount && reply.computed != cmd.start + cmd.count) ||
             reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
             throw std::runtime_error("invalid generation batch progress");
+        if (reply.verified) {
+            const auto &options = running.at(orders[i]).options;
+            const auto &ids = options.eosTokenIds;
+            auto stop = [&](uint32_t token) { return std::find(ids.begin(), ids.end(), token) != ids.end(); };
+            const auto &out = *reply.verified;
+            if (options.temperature != 0 || cmd.step > options.maxNewTokens ||
+                out.prefix.size() > options.maxNewTokens - cmd.step ||
+                std::any_of(out.prefix.begin(), out.prefix.end(), stop) ||
+                (out.accepted > out.prefix.size() && !stop(reply.token)))
+                throw std::runtime_error("invalid verified stop boundary");
+        }
     }
 }
 
@@ -866,19 +877,23 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             continue;
         }
         if (!cmd.step) continue;
-        if (!request.Sampled(cmd.key, cmd.step)) throw std::logic_error("obsolete generation sample");
-        TraceCounts("sample", request, cmd, reply.token);
-        item.result.tokenIds.push_back(reply.token);
-        try {
-            if (events.token) events.token(item.sequence, reply.token, reply.logits);
-        } catch (const std::exception &error) {
-            item.error = error.what();
-            request.Finish(FinishReason::ERROR);
-            continue;
-        }
         const auto &eos = item.options.eosTokenIds;
-        const bool stop = std::find(eos.begin(), eos.end(), reply.token) != eos.end();
-        Stopped(item, events, stop, cmd.step == item.options.maxNewTokens);
+        const size_t lastIndex = reply.verified ? reply.verified->prefix.size() : 0;
+        for (size_t j = 0; j <= lastIndex; ++j) {
+            const auto token = j == lastIndex ? reply.token : reply.verified->prefix[j];
+            if (!request.Sampled(cmd.key, cmd.step + j)) throw std::logic_error("obsolete generation sample");
+            TraceCounts("sample", request, cmd, token);
+            item.result.tokenIds.push_back(token);
+            try {
+                if (events.token) events.token(item.sequence, token, reply.logits);
+            } catch (const std::exception &error) {
+                item.error = error.what();
+                request.Finish(FinishReason::ERROR);
+                break;
+            }
+            const bool stop = std::find(eos.begin(), eos.end(), token) != eos.end();
+            if (Stopped(item, events, stop, cmd.step + j == item.options.maxNewTokens)) break;
+        }
     }
 }
 

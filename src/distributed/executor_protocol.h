@@ -881,7 +881,7 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
 }
 
 /**
- * 仅在组内一致选中位置且至少一张卡确认该位置失效时缩短恢复范围。
+ * 仅在组内一致选中位置且至少一张卡确认快照失效或恢复分配已撤销时缩短恢复范围。
  * @param begin 本次初始化命令，已知其输入和原始物理页预算。
  * @param result 已按连接核验的组内控制回执。
  * @param exchange 发送新序号的撤销指令并收齐全部响应，沿用原截止时间，任何异常直接上抛。

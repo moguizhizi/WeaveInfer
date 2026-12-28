@@ -210,7 +210,7 @@ struct BeginInfo {
     std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
     uint32_t sharedPages{};    ///< 已由其他活动请求持有的物理页数，每页只计一次。
     RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
-    uint32_t declinedPrefix{}; ///< 非零表示本卡选中该位置后确认失效，未持页、无有效进度，等待协调器撤销本次恢复。
+    uint32_t declinedPrefix{}; ///< 非零表示选中后失效或分配不足已回滚，未持页、无有效进度，等待协调器撤销本次恢复。
     std::optional<uint32_t> readyPages{}; ///< 核实前缀恢复后本卡直接可分配的页数，已包含本次回载的物理影响。
     std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
 };

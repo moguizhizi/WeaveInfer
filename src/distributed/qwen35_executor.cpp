@@ -1,5 +1,6 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/worker_memory_probe.h"
+#include "devices/cuda/worker_restore.h"
 #include "distributed/kv_page_demand.h"
 #include "distributed/startup_schedule.h"
 #include "fp16_sum.h"
@@ -381,7 +382,7 @@ class DenseExecutor final : public IModelExecutor {
         std::vector<int> pages;    ///< 已核对的本请求物理页号，所有全注意力层的 K、V 共用编号，各池独立。
         size_t readOnly{};         ///< 已恢复或发布的只读前缀页数，未写满尾页永远不包含在内。
         std::vector<int> inputs;   ///< 启用前缀时按实际计算顺序追加，采样尚未输入模型的 ID 不登记。
-        uint32_t selectedPrefix{}; ///< 初始化时协商的快照长度。零表示未命中，非零且进度为零表示领取前明确失效。
+        uint32_t selectedPrefix{}; ///< 初始化时协商的快照长度。零表示未命中，非零且进度为零表示快照失效或本次领取已撤销。
         bool saved{};              ///< 本代是否已经成功发布过快照，用于按页间隔的首次保存。
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
@@ -423,6 +424,7 @@ class DenseExecutor final : public IModelExecutor {
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    uint32_t failRestoreState{};          ///< 仅逐卡诊断，在指定前缀首次领取卷积历史后拒绝递归分配，回滚或卸载后清零。
     uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
     uint32_t evictSnapshot{};             ///< 索引诊断中只淘汰一次本卡指定位置的新快照。零表示禁用或已完成。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
@@ -504,12 +506,37 @@ class DenseExecutor final : public IModelExecutor {
      * 收尾时核对本卡活动请求的页引用和独占状态，避免先析构错误描述符再检查引用数。
      * 设备访问已结束，执行器串行处理本卡指令。逐池持锁，不跨层持锁。
      * @param checkEmpty 销毁有页请求后仍需检查空池。未执行过前向的请求没有持有页。
+     * @param pending 尚未发布的恢复上下文，只在已领取完整页且复制前分配失败时传入。
      * @return 仅当有效进度、线性状态归属及每个 K、V 页池的引用一致时返回 true。
      */
-    bool CheckOwnership(bool checkEmpty) const {
+    bool CheckOwnership(bool checkEmpty, const Request *pending = nullptr) const {
         if (kvLayout.pageLen <= 0) return false;
         std::vector<int> owned;
         std::unordered_set<const void *> privateBuffers;
+        if (pending) {
+            if (!prefixes || !pending->selectedPrefix || pending->position.Confirmed() ||
+                !pending->pages.empty() || active.count(pending->params.key.uuid)) return false;
+            const auto &layers = pending->cache.pastKeyValues;
+            if (layers.size() != plan.layerPlanId.size()) return false;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                const auto &[key, value] = layers[i];
+                if (model->IsLinearAttentionLayer(int(i))) {
+                    for (auto *part : {&key, &value}) {
+                        if (part->isPagedKVCache || part->isFake || part->cudaDataBorrowed ||
+                            (part->cudaData && !privateBuffers.insert(part->cudaData).second)) return false;
+                    }
+                    continue;
+                }
+                if (!kvLayout.Valid(key, int(pending->selectedPrefix)) ||
+                    !kvLayout.Valid(value, int(pending->selectedPrefix)) ||
+                    key.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), true) ||
+                    value.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), false) ||
+                    key.pageIndex != value.pageIndex || (!owned.empty() && key.pageIndex != owned)) return false;
+                if (owned.empty()) owned = key.pageIndex;
+            }
+            if (owned.empty()) return false;
+        }
+
         for (const auto &entry : active) {
             const auto &request = *entry.second;
             const auto end = request.position.Confirmed();
@@ -635,11 +662,24 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
+     * 只为尚未发布的恢复上下文分配线性状态。故障注入位于真实卷积历史分配之后。
+     * @param part 本卡新建的 FP16 状态描述符，四维时为递归矩阵。
+     * @param position 选定的前缀长度，单位 Token。
+     * @return 明确的容量不足返回 false，其他异常不能当作可撤销的缺额。
+     */
+    bool AllocateRestorePart(Data &part, uint32_t position) const {
+        if (failRestoreState && failRestoreState == position && part.dims.size() == 4) return false;
+        return TryAllocateRestoreState(part);
+    }
+
+    /**
      * 复制所有线性层在同一位置的卷积窗口和递归矩阵。先分配全部独立缓冲，再成组提交复制。
      * @param src 本卡已确认的 FP16 状态，窗口 [1,C,4]，矩阵 [1,H,K,V]，原样保留物理转置标记。
      * @param dst 预先按模型层数建立的空描述符，成功返回后可独立写入。全注意力层不复制。
+     * @param restoreAt 恢复时传入前缀长度。零表示发布快照，使用原分配路径。
+     * @return 恢复分配缺少容量时返回 false，此时尚未提交任何复制。
      */
-    void CopyLinear(const Layers &src, Layers &dst) const {
+    bool CopyLinear(const Layers &src, Layers &dst, uint32_t restoreAt = 0) const {
         if (!ValidLinear(src) || dst.size() != src.size())
             throw std::runtime_error("incomplete Qwen3.5 snapshot");
         std::vector<std::pair<const Data *, Data *>> copies;
@@ -647,20 +687,22 @@ class DenseExecutor final : public IModelExecutor {
             if (to.cudaData || to.cpuData || to.isPagedKVCache)
                 throw std::logic_error("nonempty snapshot buffer");
             to.dataDevice = DataDevice::CUDA;
-            to.dataDeviceIds = from.dataDeviceIds;
+            if (restoreAt) to.dataDeviceIds = {parallel.device};
+            else to.dataDeviceIds = from.dataDeviceIds;
             to.dataType = DataType::FLOAT16;
             to.isKVCache = to.isLinearAttention = true;
             to.isLinearAttentionTransposed = from.isLinearAttentionTransposed;
             to.Resize(from.dims);
-            to.Allocate(false);
+            if (!restoreAt) to.Allocate(false);
+            else if (!AllocateRestorePart(to, restoreAt)) return false;
             if (!to.cudaData || to.cudaData == from.cudaData || to.GetBytes() != from.GetBytes())
                 throw std::runtime_error("invalid Qwen3.5 snapshot buffer");
             copies.emplace_back(&from, &to);
+            return true;
         };
         for (size_t i = 0; i < src.size(); ++i) {
             if (!model->IsLinearAttentionLayer(int(i))) continue;
-            prepare(src[i].first, dst[i].first);
-            prepare(src[i].second, dst[i].second);
+            if (!prepare(src[i].first, dst[i].first) || !prepare(src[i].second, dst[i].second)) return false;
         }
         if (!ValidLinear(dst)) throw std::runtime_error("invalid Qwen3.5 snapshot layout");
 
@@ -672,6 +714,7 @@ class DenseExecutor final : public IModelExecutor {
         }
         if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess || status != cudaSuccess)
             throw std::runtime_error("Qwen3.5 snapshot transfer failed");
+        return true;
     }
 
     /**
@@ -714,8 +757,10 @@ class DenseExecutor final : public IModelExecutor {
      * 为 CPU 回载建立独立可写的 FP16 状态，卷积 [1,C,4]、递归 [1,H,K,V]。
      * @param hit 本次加载中已通过尺寸检查的只读状态快照。
      * @param layers 新请求上下文，各线性层此前未分配，异常时由初始化失败路径统一回收。
+     * @param position 已协商的回载位置，单位 Token。
+     * @return 容量不足返回 false，禁止在分配不全时发起传输。
      */
-    void AllocateHostLinear(const hicache::Hit &hit, Layers &layers) const {
+    bool AllocateHostLinear(const hicache::Hit &hit, Layers &layers, uint32_t position) const {
         const auto flags = std::static_pointer_cast<Transposes>(hit.layout);
         size_t index = 0;
         auto allocate = [&](Data &to, const std::vector<int> &dims) {
@@ -727,12 +772,50 @@ class DenseExecutor final : public IModelExecutor {
             to.isKVCache = to.isLinearAttention = true;
             to.isLinearAttentionTransposed = flags->at(index++);
             to.Resize(dims);
-            to.Allocate(false);
+            return AllocateRestorePart(to, position);
         };
         for (size_t i = 0; i < layers.size(); ++i) {
             if (!model->IsLinearAttentionLayer(int(i))) continue;
-            allocate(layers[i].first, {1, convLayout.channels, convLayout.window});
-            allocate(layers[i].second, {1, recurrentLayout.heads, recurrentLayout.keyDim, recurrentLayout.valueDim});
+            if (!allocate(layers[i].first, {1, convLayout.channels, convLayout.window}) ||
+                !allocate(layers[i].second, {1, recurrentLayout.heads, recurrentLayout.keyDim, recurrentLayout.valueDim}))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * 按当前未发布的恢复尝试撤销设备状态及 KV 引用。保留上下文位置供组内缩短重试。
+     * @param req 仅在显存或主机前缀领取后、复制发出前的明确分配不足时传入。
+     */
+    void RollbackRestore(Request &req) {
+        // 未确认归属时禁用本卡，禁止失败出口再次析构这些描述符。
+        isolated = true;
+        if (!RestoreDeviceIdle() || !CheckOwnership(true, &req))
+            throw std::runtime_error("unconfirmed restore allocation ownership");
+        auto &layers = req.cache.pastKeyValues;
+        size_t parts = 0;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            for (auto *part : {&layers[i].first, &layers[i].second}) {
+                if (!model->IsLinearAttentionLayer(int(i))) {
+                    ReleasePagedCacheReferences(*part, true);
+                } else if (part->cudaData) {
+                    part->FreeSpace();
+                    ++parts;
+                }
+                if (part->cudaData || !part->pageIndex.empty())
+                    throw std::runtime_error("incomplete restore resource rollback");
+            }
+        }
+        if (!RestoreDeviceIdle() || !CheckOwnership(true))
+            throw std::runtime_error("unconfirmed restore resource rollback");
+        isolated = false;
+        if (failRestoreState == req.selectedPrefix) failRestoreState = 0;
+        if (!indexTraceDir.empty()) {
+            std::ostringstream record;
+            WriteRequestId(record, req.params.key.uuid);
+            record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << req.selectedPrefix
+                   << ' ' << req.selectedPrefix / policy.page << ' ' << parts << ' ' << Usage().pages << '\n';
+            WriteIndexRecord(indexTraceDir + "/restore_release_" + std::to_string(req.handle) + ".txt", record.str());
         }
     }
 
@@ -745,7 +828,7 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
-     * 领取最长有效快照对应的完整页，再复制私有线性状态。仅领取前明确失效允许缩短重试。
+     * 领取最长有效快照对应的完整页，再复制私有线性状态。失效或分配缺额已确认回滚时允许缩短重试。
      * @param req 新建的空请求，尚未向 Worker 发布上下文。
      * @param maximum 由准入预算和请求边界限制的可恢复长度，单位 Token。
      */
@@ -801,11 +884,11 @@ class DenseExecutor final : public IModelExecutor {
         const auto end = req.selectedPrefix;
         if (hit) {
             if (!prefixes->Claim(*hit, targets)) return;
-            CopyLinear(*hit->state, layers);
+            if (!CopyLinear(*hit->state, layers, end)) return RollbackRestore(req);
         } else {
             if (!host->Claim(reload, count, targets, [&](size_t pages) { return prefixes->PrepareAppend(pages); }))
                 return;
-            AllocateHostLinear(reload.snapshots.at(count - 1), layers);
+            if (!AllocateHostLinear(reload.snapshots.at(count - 1), layers, end)) return RollbackRestore(req);
             host->Load(req.hostAccess, reload, targets.front()->pageIndex, LinearParts(layers));
         }
 
@@ -1078,8 +1161,8 @@ public:
                     throw std::invalid_argument("invalid Qwen3.5 cache fault probe");
                 faultStart = start;
             }
-            // 仅在显式多卡索引诊断中模拟各卡独立淘汰。不能注入命中、改写页号或指定恢复结果。
-            auto configureEviction = [&](const char *fault, uint32_t &target) {
+            // 仅在显式多卡索引诊断中模拟各卡独立淘汰或状态分配失败。不能注入命中、改写页号或指定恢复结果。
+            auto configurePrefixProbe = [&](const char *fault, uint32_t &target) {
                 if (!fault) return;
                 if (indexTraceDir.empty() || !p.options.prefixCache || next.world < 2)
                     throw std::invalid_argument("snapshot probe requires TP prefix and index tracing");
@@ -1087,8 +1170,9 @@ public:
                     return end < kServicePositions && end % policy.page == 0;
                 });
             };
-            configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"), evictSnapshot);
-            configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM"), expireClaim);
+            configurePrefixProbe(std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"), evictSnapshot);
+            configurePrefixProbe(std::getenv("WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM"), expireClaim);
+            configurePrefixProbe(std::getenv("WEAVEINFER_QWEN35_TEST_RESTORE_STATE"), failRestoreState);
             std::vector<PagedCacheManager *> pools;
             for (int i = 0; i < q->block_cnt; ++i) {
                 if (q->IsLinearAttentionLayer(i)) continue;
@@ -1207,10 +1291,11 @@ public:
             try {
                 RestorePrefix(*next, next->params.restore->tokens);
             } catch (const std::exception &e) {
-                // 已核实的布局缺失在查找阶段退到短前缀。设备或实际归属异常不能作为普通未命中。
+                // 回滚中途失败时即使同步成功，仍不能假定页归属正确。保留至故障进程退出。
+                const bool uncertain = isolated;
                 isolated = true;
                 const auto status = cudaDeviceSynchronize();
-                if (status != cudaSuccess) next.release();
+                if (uncertain || status != cudaSuccess) next.release();
                 return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what(), key, int(status)};
             }
         }
@@ -1951,6 +2036,7 @@ public:
         faultStart.reset();
         evictSnapshot = 0;
         expireClaim = 0;
+        failRestoreState = 0;
         traceLayers = false;
         parallel = {};
         traceCompletion = false;

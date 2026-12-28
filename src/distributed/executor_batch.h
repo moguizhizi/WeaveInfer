@@ -144,7 +144,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
         if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
-            !found->second.begin.context || cmd.start != found->second.computed)
+            !found->second.begin.context || found->second.begin.declinedPrefix || cmd.start != found->second.computed)
             throw std::runtime_error("invalid worker execution key or position");
 
         const auto &req = found->second;

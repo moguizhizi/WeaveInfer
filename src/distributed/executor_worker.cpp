@@ -261,14 +261,29 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::BeginRequest: {
             if (parallel.world > 1 && cmd.guard)
                 throw std::runtime_error("continuation guard requires a single worker");
-            const auto slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
-            if (active.count(cmd.key.uuid) || slot == model.capacity.slots)
-                throw std::runtime_error("busy worker request slot");
+            const auto current = active.find(cmd.key.uuid);
+            uint32_t slot = 0;
+            if (cmd.retryPrefix) {
+                if (current == active.end() || !(current->second.begin.key == cmd.key) ||
+                    current->second.computed != current->second.begin.restoredTokens || current->second.sample)
+                    throw std::runtime_error("stale worker prefix retry");
+                const auto &last = current->second.begin;
+                if (cmd.retryPrefix != (last.declinedPrefix ? last.declinedPrefix : last.restoredTokens))
+                    throw std::runtime_error("worker prefix position mismatch");
+                slot = current->second.resultSlot;
+            } else {
+                slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
+                if (current != active.end() || slot == model.capacity.slots)
+                    throw std::runtime_error("busy worker request slot");
+            }
+
             if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
                     [&](uint32_t id) { return id >= model.vocabSize; }))
                 throw std::runtime_error("invalid continuation EOS");
-            auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
-            BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
+            BeginParams params{cmd.key, {}, 0, cmd.capacity, std::nullopt};
+            if (!cmd.retryPrefix)
+                params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
+            params.retryPrefix = cmd.retryPrefix;
             params.accepted = cmd.step;
             if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
             auto begin = executor->BeginRequest(std::move(params));
@@ -279,6 +294,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw std::runtime_error("unexpected initialized context");
             if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
                 throw std::runtime_error("unexpected prefix page usage");
+            if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
+                info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
+                throw std::runtime_error("unconfirmed prefix rollback");
+            reply.declinedPrefix = info.declinedPrefix;
             reply.computed = info.restoredTokens;
             reply.sharedPages = info.sharedPages;
             if (info.sharedPages) {
@@ -291,6 +310,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw std::runtime_error("unexpected shared prefix source");
             }
             reply.usage = info.usage;
+
+            if (cmd.retryPrefix) {
+                // 本次尚未进行任何前向，保留原槽位、停止条件、已接受步数和随机流。
+                current->second.begin = std::move(info);
+                current->second.computed = reply.computed;
+                break;
+            }
             sync_worker::ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                                std::move(cmd.guard), cmd.sampling};
             if (group.NeedsDraw(cmd.sampling))

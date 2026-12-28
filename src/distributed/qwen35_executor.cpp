@@ -332,6 +332,7 @@ class DenseExecutor final : public IModelExecutor {
         std::vector<int> pages;    ///< 已核对的本请求物理页号，所有全注意力层的 K、V 共用编号，各池独立。
         size_t readOnly{};         ///< 已恢复或发布的只读前缀页数，未写满尾页永远不包含在内。
         std::vector<int> inputs;   ///< 启用前缀时按实际计算顺序追加，采样尚未输入模型的 ID 不登记。
+        uint32_t selectedPrefix{}; ///< 初始化时协商的快照长度。零表示未命中，非零且进度为零表示领取前明确失效。
         bool saved{};              ///< 本代是否已经成功发布过快照，用于按页间隔的首次保存。
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
@@ -354,6 +355,7 @@ class DenseExecutor final : public IModelExecutor {
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
     uint32_t evictSnapshot{};             ///< 索引诊断中只淘汰一次本卡指定位置的新快照。零表示禁用或已完成。
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::map<RequestId, std::unique_ptr<Request>> active;  ///< 按 UUID 查找，代次和槽位须另行核对。
@@ -605,7 +607,7 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
-     * 从最长有效快照初始化私有线性状态，然后领取同一位置的完整页。
+     * 领取最长有效快照对应的完整页，再复制私有线性状态。仅领取前明确失效允许缩短重试。
      * @param req 新建的空请求，尚未向 Worker 发布上下文。
      * @param maximum 由准入预算和请求边界限制的可恢复长度，单位 Token。
      */
@@ -634,6 +636,14 @@ class DenseExecutor final : public IModelExecutor {
             WriteIndexRecord(indexTraceDir + "/prefix_" + std::to_string(req.handle) + ".txt", trace->str());
         }
         if (!hit) return;
+        req.selectedPrefix = uint32_t(hit->tokens.size());
+        if (expireClaim == req.selectedPrefix) {
+            // 验收时只移除选中的本卡快照。删除后禁止使用借用指针，也不删除其他请求的页。
+            if (!prefixes->EvictSnapshot(hit->owner, expireClaim))
+                throw std::runtime_error("missing selected snapshot");
+            expireClaim = 0;
+            return;
+        }
         auto &layers = req.cache.pastKeyValues;
         std::vector<Data *> targets;
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -641,8 +651,8 @@ class DenseExecutor final : public IModelExecutor {
             targets.push_back(&layers[i].first);
             targets.push_back(&layers[i].second);
         }
+        if (!prefixes->Claim(*hit, targets)) return;
         CopyLinear(*hit->state, layers);
-        prefixes->Claim(*hit, targets);
         req.readOnly = hit->pages.size();
         req.inputs = hit->tokens;
         const auto end = uint32_t(req.inputs.size());
@@ -871,7 +881,8 @@ public:
                 faultStart = start;
             }
             // 仅在显式多卡索引诊断中模拟各卡独立淘汰。不能注入命中、改写页号或指定恢复结果。
-            if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT")) {
+            auto configureEviction = [&](const char *fault, uint32_t &target) {
+                if (!fault) return;
                 std::string_view remaining(fault);
                 if (indexTraceDir.empty() || !p.options.prefixCache || next.world < 2)
                     throw std::invalid_argument("snapshot probe requires TP prefix and index tracing");
@@ -884,10 +895,12 @@ public:
                         end >= kServicePositions || end % policy.page ||
                         (comma == remaining.npos) != (i + 1 == next.world))
                         throw std::invalid_argument("invalid per-rank snapshot probe");
-                    if (i == next.rank) evictSnapshot = end;
+                    if (i == next.rank) target = end;
                     if (comma != remaining.npos) remaining.remove_prefix(comma + 1);
                 }
-            }
+            };
+            configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"), evictSnapshot);
+            configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM"), expireClaim);
             if (p.options.prefixCache) {
                 std::vector<PagedCacheManager *> pools;
                 for (int i = 0; i < q->block_cnt; ++i) {
@@ -925,6 +938,46 @@ public:
             return Completion<BeginInfo>(ExecutorError{code, Scope::Request, why, p.key});
         };
         if (!model || isolated) return reject(Code::NOT_READY, "model unavailable");
+        if (p.retryPrefix) {
+            const auto it = active.find(p.key.uuid);
+            if (it == active.end() || !(it->second->params.key == p.key) || !prefixes ||
+                p.input || p.capacityTokens || p.accepted || p.positionBegin || p.cancelled)
+                return reject(Code::INVALID_STATE, "invalid prefix rollback");
+            const auto &old = *it->second;
+            const auto end = old.position.Confirmed();
+            if (!old.params.restore || old.selectedPrefix != p.retryPrefix || p.retryPrefix % policy.page ||
+                (end && end != p.retryPrefix) || old.saved || old.readOnly != old.pages.size())
+                return reject(Code::INVALID_STATE, "cannot roll back active prefix");
+            const auto shorter = p.retryPrefix - policy.page;
+            const auto budget = std::min(old.params.restore->pageBudget, uint32_t(shorter / policy.page));
+            if (bool(p.restore) != bool(shorter) || (p.restore && (p.restore->tokens != shorter ||
+                !p.restore->sources.empty() || p.restore->pageBudget != budget)))
+                return reject(Code::INVALID_ARGUMENT, "invalid reduced prefix budget");
+
+            // 只撤销初始化，不能登记本代已经归还。旧槽的输入与已接受步数仍属于原请求。
+            auto retry = old.params;
+            retry.restore = std::move(p.restore);
+            const auto status = cudaDeviceSynchronize();
+            if (status != cudaSuccess || !CheckOwnership(true)) {
+                isolated = true;
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                     "unconfirmed prefix ownership before rollback", p.key, int(status)};
+            }
+            const auto retired = old.handle;
+            active.erase(it);
+            if (!CheckOwnership(true)) {
+                isolated = true;
+                return ExecutorError{Code::RELEASE_FAILED, Scope::Worker, "unconfirmed prefix rollback", p.key};
+            }
+            if (!indexTraceDir.empty()) {
+                std::ostringstream record;
+                WriteRequestId(record, p.key.uuid);
+                record << ' ' << p.key.generation << ' ' << retired << ' ' << p.retryPrefix << ' ' << end << '\n';
+                WriteIndexRecord(indexTraceDir + "/rollback_" + std::to_string(retired) + ".txt", record.str());
+            }
+            p = std::move(retry);
+        }
+
         if (active.count(p.key.uuid)) return reject(Code::REQUEST_EXISTS, "request already active");
         if (active.size() >= plan.capacity.slots) return reject(Code::BUSY, "no free request slot");
         if (p.positionBegin || p.cancelled || (p.restore && (!prefixes || !p.restore->sources.empty())))
@@ -968,6 +1021,7 @@ public:
         }
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
                        {next->pages.size(), 1, 0}, false, kContextPool};
+        if (!info.restoredTokens) info.declinedPrefix = next->selectedPrefix;
         if (prefixes && !next->pages.empty()) {
             // CacheReady 已确认所有交集都从第零页开始。最长交集即可描述整段共享关系，
             // 长度相同时按活动表的 UUID 顺序取首个来源，不把本卡物理编号交给协调器。
@@ -1366,7 +1420,8 @@ public:
             const auto length = req.params.input->size();
             const bool prefill = req.position.Confirmed() < length;
             const uint64_t end = uint64_t(item.start) + item.count;
-            if (item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
+            if ((req.selectedPrefix && !req.position.Confirmed()) ||
+                item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || end > req.params.capacityTokens ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
@@ -1484,6 +1539,7 @@ public:
         recurrentTraceDir.clear();
         faultStart.reset();
         evictSnapshot = 0;
+        expireClaim = 0;
         traceLayers = false;
         ClearAllPagedCacheManagers();
         released.clear();

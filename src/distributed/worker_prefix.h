@@ -129,10 +129,11 @@ public:
      * 领取已确认的完整页。每个池各增加一次活动引用，描述符随请求归还。
      * @param row 最近一次查询借用的本卡条目。
      * @param targets 按登记顺序提供全新的空 K/V 描述符，形状为 [本卡头数, 前缀长度, 头维度]。
+     * @return 唯有页索引已失效且还未领取任何引用时返回 false。描述符错误或部分领取异常上抛。
      */
-    void Claim(const Entry &row, const std::vector<Data *> &targets) {
+    bool Claim(const Entry &row, const std::vector<Data *> &targets) {
         auto current = std::find_if(records.begin(), records.end(), [&](const Entry &r) { return &r == &row; });
-        if (current == records.end() || targets.size() != pools.size() || !Resident(row.tokens, row.pages))
+        if (current == records.end() || targets.size() != pools.size())
             throw std::logic_error("invalid worker prefix claim");
         for (size_t i = 0; i < targets.size(); ++i) {
             const auto *dst = targets[i];
@@ -140,6 +141,7 @@ public:
                 pools[i]->dims.size() != 4 || std::find(targets.begin(), targets.begin() + i, dst) != targets.begin() + i)
                 throw std::logic_error("invalid worker prefix destination");
         }
+        if (!Resident(row.tokens, row.pages)) return false;
         for (size_t i = 0; i < targets.size(); ++i) {
             auto &dst = *targets[i];
             auto *pool = pools[i];
@@ -155,6 +157,7 @@ public:
             dst.isKVCache = dst.isPagedKVCache = true;
         }
         records.splice(records.begin(), records, current);
+        return true;
     }
 
     /** 仅供本卡资源统计遍历，返回的引用不得跨操作保存。 */

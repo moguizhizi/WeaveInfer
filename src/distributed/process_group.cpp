@@ -431,7 +431,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
                                        const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans) {
     if (watch.workers.size() < 2 || sequence > UINT64_MAX - 2 || begin.op != ExecutorOp::BeginRequest ||
-        begin.key.generation < 2 || begin.guard ||
+        begin.key.generation < 2 || begin.guard || begin.retryPrefix ||
         std::any_of(plans.begin(), plans.end(), [&](const auto &cmd) {
             return cmd.trace || (cmd.key.uuid == begin.key.uuid && !IsRecomputeStart(begin, cmd));
         })) throw std::invalid_argument("invalid independent restore batch");
@@ -451,13 +451,27 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
         if (batchDeadline == Deadline::max()) batchDeadline = Clock::now() + timeout;
         Send(watch.workers[rank].fd, batch, batchDeadline, &watch);
     });
-    auto result = DecodeGroupControlReply(begin, initialized, watch.workers.size());
+    auto result = DecodeGroupControlReply(begin, initialized, watch.workers.size(), true);
 
     watch.sequence = batch.sequence;
     auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t, const Message &message) {
         Validate(message, Kind::ExecutorReply, watch.session, batch.sequence);
     });
-    return {std::move(result), DecodeGroupPlanReplies(plans, completed, watch.workers.size())};
+    auto replies = DecodeGroupPlanReplies(plans, completed, watch.workers.size());
+    const bool retried = result.declinedPrefix != 0;
+    // 先收完已经发出的独立批次。即使需要多次撤销恢复，也不得重放其中任何一行。
+    auto restored = CompletePrefixRestore(begin, std::move(result), [&](const ExecutorCommand &next) {
+        if (sequence == UINT64_MAX || Clock::now() >= initDeadline)
+            throw std::runtime_error("prefix recovery expired");
+        watch.sequence = ++sequence;
+        Message retry{Kind::ExecutorCommand, watch.session, sequence, EncodeCommand(next)};
+        for (const auto &worker : watch.workers) Send(worker.fd, retry, initDeadline, &watch);
+        auto received = ReceiveGroup(watch, initDeadline, [&](size_t, const Message &message) {
+            Validate(message, Kind::ExecutorReply, watch.session, retry.sequence);
+        });
+        return DecodeGroupControlReply(next, received, watch.workers.size(), true);
+    });
+    return {std::move(restored), std::move(replies), retried};
 }
 
 bool TestReplyPressure() {
@@ -1393,6 +1407,7 @@ ExecutorReply ProcessGroup::ExecuteModel(const ExecutorCommand &command) {
 
 std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
+    if (command.retryPrefix) throw std::invalid_argument("prefix retry requires an active restore");
     auto payload = protocol::EncodeCommand(command);
     return impl->Submit([this, command = std::move(command), payload = std::move(payload)]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
@@ -1401,8 +1416,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             throw std::invalid_argument("group query or multi-worker continuation unsupported");
         try {
             const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
-            auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
-                                           Clock::now() + std::chrono::milliseconds(timeout));
+            const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
+            auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
             if (command.op == ExecutorOp::LoadModel) {
                 // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
                 return ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
@@ -1419,7 +1434,14 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             }
             if (command.op == ExecutorOp::QueryState)
                 return protocol::DecodeReply(command, messages.at(0).payload);
-            return protocol::DecodeGroupControlReply(command, messages, impl->children.size());
+            auto result = protocol::DecodeGroupControlReply(command, messages, impl->children.size(), true);
+            return protocol::CompletePrefixRestore(command, std::move(result), [&](const ExecutorCommand &next) {
+                if (impl->sequence == UINT64_MAX || Clock::now() >= deadline)
+                    throw std::runtime_error("prefix recovery expired");
+                auto received = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply,
+                                               protocol::EncodeCommand(next), deadline);
+                return protocol::DecodeGroupControlReply(next, received, impl->children.size(), true);
+            });
         } catch (const RequestQueryError &) {
             // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
             throw;

@@ -114,7 +114,7 @@ ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const Gener
 /** 分离提交和核对，保证普通控制帧与带独立计算的恢复帧使用完全相同的记账条件。 */
 void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
-    if (!reply.HasUsageFrom(backend.ranks) ||
+    if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) ||
         ((backend.ranks > 1 || reply.vocab) && reply.vocab != confirmed.vocab) ||
         reply.computed > cmd.restoreLimit || reply.computed % ResidentLimit().pageTokens ||
         reply.usage.pages != ResidentLimit().Required(reply.computed) ||
@@ -195,6 +195,15 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     auto pending = backend.restoreBatchAsync(begin, commands, receipt);
     Await(events, *receipt);
     auto result = pending.get();
+    if (result.retried) {
+        // 独立批次先于恢复重试完成，新发布的整页可能成为恢复来源。先复核物理增长，
+        // 不推进请求进度，也不提前交付该批次的输出。
+        if (recompute || !prefix || result.initialization.computed >= begin.restoreLimit)
+            throw std::runtime_error("invalid restore retry");
+        CheckRoundProgress(commands, result.batch);
+        for (size_t i = 0; i < commands.size(); ++i)
+            prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
+    }
     ConfirmControl(begin, result.initialization);
     allocated();
     if (recompute) {
@@ -539,6 +548,26 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
 }
 
 /**
+ * 核实每条实际提交记录的进度、占用与输出，任何一项不完整时拒绝整批。
+ * @param plans 按提交顺序保存的执行行。
+ * @param replies 进程组已按行汇总的设备回执。
+ */
+void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
+                                            const std::vector<ExecutorReply> &replies) const {
+    if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &cmd = plans[i];
+        const auto &reply = replies[i];
+        if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
+            reply.computed != cmd.start + cmd.count ||
+            reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
+            (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
+            reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
+            throw std::runtime_error("invalid generation batch progress");
+    }
+}
+
+/**
  * 先校验整批再交付单个请求。已失效的结果仍核实资源证据，不能推进进度。
  * @param events 本次调用的控制线程回调。
  * @param plans 实际执行的指令，已排除明确跳过的位置。
@@ -550,17 +579,8 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead) {
-    if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
-    for (size_t i = 0; i < plans.size(); ++i) {
-        const auto &cmd = plans[i];
-        const auto &reply = replies[i];
-        if (!reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
-            reply.computed != cmd.start + cmd.count ||
-            reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
-            (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
-            reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
-            throw std::runtime_error("invalid generation batch progress");
-    }
+    CheckRoundProgress(plans, replies);
+
     // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
     static const bool traceBatches = [] {
         const auto value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");

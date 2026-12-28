@@ -338,7 +338,8 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
     } else if (cmd.op == ExecutorOp::BeginRequest) {
-        if (reply->computed >= cmd.prompt.size()) throw std::runtime_error("invalid restored prefix");
+        if (reply->declinedPrefix || reply->computed >= cmd.prompt.size())
+            throw std::runtime_error("invalid restored prefix");
         if (reply->computed) last->Restored(cmd.key, reply->computed);
     } else if (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes) {
         throw std::runtime_error("unreleased generation resources");

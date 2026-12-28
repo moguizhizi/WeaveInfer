@@ -65,6 +65,7 @@ struct ExecutorCommand {
     std::optional<PrefixOptions> prefix{}; ///< 仅加载时指定，未设置时沿用原帧。
     uint32_t restoreLimit{}; ///< 初始化时最多可恢复的整页 Token 数，零表示本次不领取。
     uint32_t restorePages{}; ///< 允许领取的原零引用页数，剩余页留给本轮的实际输入。
+    uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
 };
 
 /**
@@ -75,7 +76,7 @@ struct ExecutorCommand {
  */
 inline bool IsRecomputeStart(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
     return begin.op == ExecutorOp::BeginRequest && begin.key.generation > 1 && !begin.restoreLimit &&
-           !begin.restorePages && !begin.guard && begin.step < begin.prompt.size() &&
+           !begin.restorePages && !begin.retryPrefix && !begin.guard && begin.step < begin.prompt.size() &&
            cmd.op == ExecutorOp::ExecuteBatch && cmd.key == begin.key && !cmd.release && !cmd.trace &&
            cmd.phase == Phase::Prefill && !cmd.start && cmd.count && cmd.count <= begin.prompt.size() &&
            cmd.step == (cmd.count == begin.prompt.size() ? begin.step + 1 : 0);
@@ -141,6 +142,7 @@ struct ExecutorReply {
 
     uint32_t sharedPages{}; ///< 初始化或收尾时与其他活动请求重合的逻辑页数。逐卡核对，不传物理地址。
     std::vector<RequestKey> sharedWith{}; ///< 仅初始化共享时有效。本卡回复一个来源键，汇总后按 Rank 保存。
+    uint32_t declinedPrefix{}; ///< 仅单卡初始化应答。选中后确认失效的位置，单位 Token。非零时禁止使用本次结果。
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。
@@ -148,6 +150,7 @@ struct ExecutorReply {
      * @return 各卡逻辑页、槽位与汇总一致，且完全释放时各卡均无工作区占用。
      */
     bool HasUsageFrom(size_t ranks) const {
+        if (declinedPrefix) return false;
         if (ranks == 1) return rankUsage.empty();
         if (!ranks || rankUsage.size() != ranks || rankUsage.front().bytes != usage.bytes) return false;
         for (const auto &local : rankUsage) {
@@ -160,10 +163,11 @@ struct ExecutorReply {
 
 /**
  * 通信线程交给调度器的一次多卡重新准入及首批计算的结果。两帧分别校验，不改变线上消息布局。
- * 只有两次组内通信都已确认才发布，失败时由进程组隔离，禁止重放可能已经计算的行。
+ * 初始化（含必要的缩短重试）及独立批次均已确认才发布，失败时由进程组隔离，禁止重放可能已经计算的行。
  */
 struct RestoreBatchReply {
     ExecutorReply initialization;       ///< 恢复请求的新代次、位置和资源核对结果，不能替代其他请求的回执。
     std::vector<ExecutorReply> batch;    ///< 原计划顺序下的计算结果。仅从零重算时允许包含新代次的首块。
+    bool retried{}; ///< 仅协调进程内部使用。为真时最终恢复在独立批次之后，可能引用该批新发布的前缀。
 };
 }

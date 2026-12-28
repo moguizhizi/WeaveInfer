@@ -195,8 +195,9 @@ struct BeginParams {
     std::optional<RestorePlan> restore; ///< 未指定时从头计算。
     std::function<bool()> cancelled{}; ///< 仅在本次同步回载中检查取消，不得保存或跨进程传递。
     uint64_t accepted{};               ///< 输入末尾已确认的输出数。重算时据此续接采样步号，不计作已恢复的缓存。
+    uint32_t retryPrefix{}; ///< 非零时仅撤销本代尚未使用的该长度快照，沿用原输入与采样进度。单位 Token。
 };
-/** 仅报告已经确认的本卡恢复进度。 */
+/** 本卡恢复结果。确认失效的占位上下文只能重新协商或收尾。 */
 struct BeginInfo {
     RequestKey key;             ///< 原初始化身份。
     ContextRef context{};       ///< 执行器内的非零上下文编号。
@@ -206,6 +207,7 @@ struct BeginInfo {
     std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
     uint32_t sharedPages{};    ///< 已由其他活动请求持有的物理页数，每页只计一次。
     RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
+    uint32_t declinedPrefix{}; ///< 非零表示本卡选中该位置后确认失效，未持页、无有效进度，等待协调器撤销本次恢复。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {

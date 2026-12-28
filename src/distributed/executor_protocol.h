@@ -120,6 +120,8 @@ inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
 inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
 inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享时另附本卡活动请求键。
+inline constexpr uint32_t kRetryPrefix = 0x32545352; // RST2，撤销一次已确认失效的恢复，沿用原请求输入。
+inline constexpr uint32_t kDeclinedPrefix = 0x314c4344; // DCL1，领取前确认该位置失效，不代表设备故障。
 inline constexpr uint32_t kRestoreLimit = 0x31545352; // RST1，初始化时声明整页恢复上限。
 /** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
@@ -160,8 +162,14 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     const bool withSampling = !cmd.sampling.IsDefault();
     if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
         throw std::invalid_argument("invalid prefix cache options");
-    if (cmd.restorePages > cmd.restoreLimit / 128 || (cmd.restoreLimit && (cmd.op != ExecutorOp::BeginRequest || cmd.restoreLimit % 128 ||
-                             cmd.restoreLimit >= cmd.prompt.size())))
+    if (cmd.retryPrefix && (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix >= 2048 ||
+        cmd.key.uuid == RequestId{} || !cmd.key.generation || cmd.requestSlots != 1 || cmd.phase != Phase::Prefill ||
+        !cmd.modelType.empty() || !cmd.modelDir.empty() ||
+        cmd.retryPrefix % 128 || cmd.restoreLimit != cmd.retryPrefix - 128 || cmd.capacity || !cmd.prompt.empty() ||
+        cmd.step || cmd.guard || withSampling || cmd.trace || cmd.count || cmd.start || cmd.reason != FinishReason::NONE))
+        throw std::invalid_argument("invalid prefix retry");
+    if (cmd.restorePages > cmd.restoreLimit / 128 || (cmd.restoreLimit && (cmd.op != ExecutorOp::BeginRequest ||
+        cmd.restoreLimit % 128 || (!cmd.retryPrefix && cmd.restoreLimit >= cmd.prompt.size()))))
         throw std::invalid_argument("invalid prefix restore limit");
     if (withSampling && (cmd.op != ExecutorOp::BeginRequest || !cmd.sampling.Valid()))
         throw std::invalid_argument("invalid request sampling parameters");
@@ -219,6 +227,12 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             break;
         case ExecutorOp::BeginRequest:
             PutKey(out, cmd.key);
+            if (cmd.retryPrefix) {
+                Put32(out, kRetryPrefix); // 与首帧合法的容量范围互斥，不重传 Prompt 和采样参数。
+                Put32(out, cmd.retryPrefix);
+                Put32(out, cmd.restorePages);
+                break;
+            }
             Put32(out, cmd.capacity);
             if (cmd.prompt.empty() || cmd.prompt.size() > cmd.capacity || cmd.capacity > 2048 ||
                 cmd.step >= cmd.prompt.size() || (cmd.step && cmd.key.generation <= 1))
@@ -303,6 +317,16 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
         case ExecutorOp::BeginRequest: {
             cmd.key = in.Key();
             cmd.capacity = in.U32();
+            if (cmd.capacity == kRetryPrefix) {
+                cmd.capacity = 0;
+                cmd.retryPrefix = in.U32();
+                cmd.restorePages = in.U32();
+                if (!cmd.retryPrefix || cmd.retryPrefix >= 2048 || cmd.retryPrefix % 128 ||
+                    cmd.restorePages >= cmd.retryPrefix / 128)
+                    throw std::runtime_error("invalid prefix retry");
+                cmd.restoreLimit = cmd.retryPrefix - 128;
+                break;
+            }
             auto n = in.U32();
             if (!n || n > cmd.capacity || cmd.capacity > 2048) throw std::runtime_error("invalid prompt length");
             while (n--) cmd.prompt.push_back(in.U32());
@@ -497,7 +521,14 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
-    if (!reply.sharedWith.empty()) {
+    if (reply.declinedPrefix) {
+        if (cmd.op != ExecutorOp::BeginRequest || reply.declinedPrefix > cmd.restoreLimit ||
+            reply.declinedPrefix % 128 || reply.computed || reply.usage.pages || reply.usage.slots != 1 ||
+            reply.usage.bytes || reply.sharedPages || !reply.sharedWith.empty())
+            throw std::invalid_argument("invalid declined prefix");
+        Put32(out, kDeclinedPrefix);
+        Put32(out, reply.declinedPrefix);
+    } else if (!reply.sharedWith.empty()) {
         const auto &source = reply.sharedWith.front();
         if (cmd.op != ExecutorOp::BeginRequest || !cmd.restoreLimit || !reply.sharedPages ||
             reply.sharedWith.size() != 1 || !source.generation || source.uuid == RequestId{} ||
@@ -562,7 +593,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
          reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
-            (reply.computed && reply.computed >= cmd.prompt.size()) ||
+            (reply.computed && !cmd.retryPrefix && reply.computed >= cmd.prompt.size()) ||
             reply.usage.pages != reply.computed / 128 || reply.usage.slots != 1)) ||
         ((cmd.release || cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
           cmd.op == ExecutorOp::LoadModel) && (reply.computed || reply.usage.pages ||
@@ -593,6 +624,15 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         throw std::runtime_error("allocation release progress mismatch");
     if (cmd.restoreLimit || (!in.Empty() && (cmd.op == ExecutorOp::EndRequest || cmd.release))) {
         const auto tag = in.U32();
+        if (tag == kDeclinedPrefix) {
+            reply.declinedPrefix = in.U32();
+            if (cmd.op != ExecutorOp::BeginRequest || !reply.declinedPrefix ||
+                reply.declinedPrefix > cmd.restoreLimit || reply.declinedPrefix % 128 ||
+                reply.computed || reply.usage.bytes)
+                throw std::runtime_error("invalid declined prefix");
+            in.Finish();
+            return reply;
+        }
         if (tag != kSharedPages && tag != kSharedSource) throw std::runtime_error("missing shared page receipt");
         reply.sharedPages = in.U32();
         if (reply.sharedPages > 16 || (!cmd.restoreLimit && !reply.sharedPages) ||
@@ -623,25 +663,40 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
  * @param cmd 原指令，抢占归还必须携带已确认的输入进度及生成步。
  * @param messages 通信线程按连接编号收齐并检查会话与指令序号后的结果。
  * @param world 参与本次操作的组内卡数。
- * @return 每卡确认后返回汇总。缺失、过期或任一卡仍占用已归还资源均拒绝整次操作。
+ * @param allowDeclined 仅恢复事务内部允许接收失效回执。先核实所有卡均选择了同一位置。
+ * @return 完整汇总或仅含词表和待撤销位置的内部结果。未确认的占用不得用于准入。
  */
 inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const std::vector<Message> &messages,
-                                              size_t world) {
+                                              size_t world, bool allowDeclined = false) {
     if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest &&
         cmd.op != ExecutorOp::ClearCache && cmd.op != ExecutorOp::UnloadModel &&
         !(cmd.op == ExecutorOp::ExecuteBatch && cmd.release))
         throw std::invalid_argument("expected group control command");
     if (!world || messages.size() != world) throw std::runtime_error("incomplete TP control replies");
-    auto result = DecodeReply(cmd, messages.front().payload);
-    if (world == 1) return result;
-
-    result.rankUsage.reserve(world);
-    result.rankUsage.push_back(result.usage);
-    for (size_t rank = 1; rank < world; ++rank) {
+    ExecutorReply result;
+    uint32_t selected = 0;
+    bool declined = false, restored = false;
+    for (size_t rank = 0; rank < world; ++rank) {
         try {
-            const auto peer = DecodeReply(cmd, messages[rank].payload);
-            if (peer.vocab != result.vocab || peer.computed != result.computed ||
-                peer.sharedPages != result.sharedPages || peer.sharedWith.empty() != result.sharedWith.empty())
+            auto peer = DecodeReply(cmd, messages[rank].payload, rank);
+            const auto position = peer.declinedPrefix ? peer.declinedPrefix : peer.computed;
+            if (rank && (peer.vocab != result.vocab || position != selected))
+                throw std::runtime_error("inconsistent TP control progress");
+            selected = position;
+            if (peer.declinedPrefix) {
+                if (!allowDeclined) throw std::runtime_error("unresolved prefix claim");
+                declined = true;
+                result.vocab = peer.vocab;
+                continue;
+            }
+
+            if (!restored) {
+                result = std::move(peer);
+                restored = true;
+                if (world > 1) result.rankUsage.push_back(result.usage);
+                continue;
+            }
+            if (peer.sharedPages != result.sharedPages || peer.sharedWith.empty() != result.sharedWith.empty())
                 throw std::runtime_error("inconsistent TP control progress");
             result.rankUsage.push_back(peer.usage);
             if (!peer.sharedWith.empty()) result.sharedWith.push_back(peer.sharedWith.front());
@@ -649,7 +704,41 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
             throw std::runtime_error("rank=" + std::to_string(rank) + " " + error.what());
         }
     }
+    if (declined) {
+        ExecutorReply rejected;
+        rejected.vocab = result.vocab;
+        rejected.declinedPrefix = selected;
+        return rejected;
+    }
     if (!result.HasUsageFrom(world)) throw std::runtime_error("inconsistent TP control usage");
+    return result;
+}
+
+/**
+ * 仅在组内一致选中位置且至少一张卡确认该位置失效时缩短恢复范围。
+ * @param begin 本次初始化命令，已知其输入和原始物理页预算。
+ * @param result 已按连接核验的组内控制回执。
+ * @param exchange 发送新序号的撤销指令并收齐全部响应，沿用原截止时间，任何异常直接上抛。
+ * @return 最终共同恢复结果。每轮上限至少减少一页，零上限仅清理，不再查询快照。
+ */
+template<class Exchange>
+ExecutorReply CompletePrefixRestore(const ExecutorCommand &begin, ExecutorReply result, Exchange exchange) {
+    if (result.declinedPrefix && (begin.op != ExecutorOp::BeginRequest ||
+        result.declinedPrefix > begin.restoreLimit || result.declinedPrefix % 128))
+        throw std::runtime_error("invalid initial prefix rejection");
+    while (result.declinedPrefix) {
+        ExecutorCommand next{ExecutorOp::BeginRequest};
+        next.key = begin.key;
+        next.retryPrefix = result.declinedPrefix;
+        next.restoreLimit = next.retryPrefix - 128;
+        next.restorePages = std::min(begin.restorePages, next.restoreLimit / 128);
+
+        auto reduced = exchange(next);
+        if (result.vocab != reduced.vocab || reduced.declinedPrefix > next.restoreLimit || reduced.declinedPrefix % 128 ||
+            reduced.computed > next.restoreLimit)
+            throw std::runtime_error("inconsistent prefix retry");
+        result = std::move(reduced);
+    }
     return result;
 }
 
@@ -662,7 +751,7 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages ||
+            it->memoryStats || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||

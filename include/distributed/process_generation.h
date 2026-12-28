@@ -297,6 +297,9 @@ private:
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr);
     /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
+    /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
+    void CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
+                            const std::vector<ExecutorReply> &replies) const;
     /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,

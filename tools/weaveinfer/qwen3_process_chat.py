@@ -136,6 +136,7 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
     initial = report["startup_candidate"]
     expected_slots = min(16 if continuous else 1, initial["max_batch"])
     expected_budget = initial["max_batched_tokens"]
+    minimum = 1
     for i, attempt in enumerate(attempts):
         if (not isinstance(attempt, dict) or any(type(attempt.get(field)) is not int or
                 not 0 < attempt[field] <= 2147483647
@@ -154,20 +155,35 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
         if (slots != expected_slots or budget != expected_budget or slots > budget or
                 size != min(limit, 2048, budget) or (batch != -1 and batch != slots)):
             raise RuntimeError("invalid Qwen3.5 startup adjustment")
+        status = attempt.get("status")
+        floor = slots - 1 + minimum
+        if size < minimum or budget < floor or ("minimum_prefill_tokens" in attempt and status != "prefill_budget"):
+            raise RuntimeError("invalid Qwen3.5 startup minimum")
         if i == len(attempts) - 1:
-            if attempt.get("status") != "ready" or attempt["worker_pid"] != report["workers"][0]["pid"]:
+            if status != "ready" or attempt["worker_pid"] != report["workers"][0]["pid"]:
                 raise RuntimeError("invalid Qwen3.5 startup worker or final result")
+            continue
+
+        if (status not in ("capacity", "slot_capacity", "prefill_budget") or
+                not isinstance(attempt.get("reason"), str) or not attempt["reason"]):
+            raise RuntimeError("invalid Qwen3.5 startup retry reason")
+        if status == "prefill_budget":
+            # 加载后才知道副本的最小分块。下限必须严格提高，且确实使上一组参数不可行。
+            required = attempt.get("minimum_prefill_tokens")
+            if (type(required) is not int or not minimum < required <= min(limit, 2048)
+                    or slots - 1 + required <= budget):
+                raise RuntimeError("invalid Qwen3.5 startup minimum change")
+            minimum = required
+            if batch == -1:
+                expected_slots = max(1, budget - minimum + 1)
+            if tokens == -1:
+                expected_budget = max(budget, expected_slots - 1 + minimum)
+        elif status == "capacity" and tokens == -1 and size > floor:
+            expected_budget = max(floor, size // 2)
+        elif batch == -1 and slots > 1:
+            expected_slots = slots // 2
         else:
-            status = attempt.get("status")
-            if (status not in ("capacity", "slot_capacity") or not isinstance(attempt.get("reason"), str)
-                    or not attempt["reason"] or (status == "slot_capacity" and slots == 1)):
-                raise RuntimeError("invalid Qwen3.5 startup retry reason")
-            if status == "capacity" and tokens == -1 and size > slots:
-                expected_budget = max(slots, size // 2)
-            elif batch == -1 and slots > 1:
-                expected_slots = slots // 2
-            else:
-                raise RuntimeError("invalid Qwen3.5 startup adjustment")
+            raise RuntimeError("invalid Qwen3.5 startup adjustment")
 
 
 def check_model_features(info, world, *, graph=False, padding=True, slots=16):

@@ -894,20 +894,11 @@ int main(int argc, char **argv) {
         uint32_t acceptedChunk = 0;
         if (args.count("--model-type")) {
             const auto original = hardware;
-            // 按实际型号和本卡总量分别选档。同一批计划需在每张卡上成立，不能累加显存或预算。
-            auto total = original.front().deviceTotal;
-            auto initial = InitialSchedule(original.front().deviceName, total, scheduleMode);
-            for (size_t rank = 1; rank < original.size(); ++rank) {
-                const auto &gpu = original[rank];
-                const auto local = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
-                total = std::min(total, gpu.deviceTotal);
-                initial.maxBatch = std::min(initial.maxBatch, local.maxBatch);
-                initial.maxBatchedTokens = std::min(initial.maxBatchedTokens, local.maxBatchedTokens);
-            }
-            const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
+            const auto initial = InitialReplicaSchedule(original, scheduleMode);
+            const auto candidate = ApplyScheduleLimits(initial.common, batch, tokens, 1);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
-                {"device_total_bytes", std::to_string(total)},
+                {"device_total_bytes", std::to_string(initial.minimumBytes)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
             const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
             Json::array attempts;
@@ -924,6 +915,8 @@ int main(int argc, char **argv) {
                                                                    chunkLimit, utilization, plan, admission, prefix, mtp);
                 } catch (const PrefillBudgetError &error) {
                     attempt["status"] = "prefill_budget";
+                    // 可重试的下限一定不超过部署长度，失败报告也保留超出上限的原值。
+                    attempt["minimum_prefill_tokens"] = static_cast<long long>(error.minimum);
                     attempt["reason"] = error.what();
                     attempts.push_back(attempt);
                     report["startup_attempts"] = attempts;

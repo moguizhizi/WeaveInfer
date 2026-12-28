@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -62,6 +64,37 @@ inline ScheduleCandidate InitialSchedule(const std::string &name, uint64_t total
     if (total >= 70 * gib && !exception && part != "A100" && part != "GB10")
         return {1024, online ? 8192u : 16384u};
     return {256, online ? 2048u : 8192u};
+}
+
+/** 单个副本启动时的硬件评估结果。各卡实测可用容量仍由加载和预热确认。 */
+struct ReplicaSchedule {
+    ScheduleCandidate common; ///< 同一副本各卡候选值的交集，尚未合入显式上限。
+    uint64_t minimumBytes;    ///< 最小单卡总显存字节数，仅用于回执，不能据此推断其他卡的型号。
+};
+
+/**
+ * 独立计算当前副本的公共初值。按设备型号逐卡选档，最小显存的卡未必给出最小档位。
+ * @param workers 本次启动确认的完整 Worker 快照，按组内 Rank 排序。
+ * @param mode 当前调用场景，所有卡一致。
+ * @return 本副本的候选上限和最小总量，缺卡、乱序或硬件信息无效时中止启动。
+ */
+template<class Worker>
+ReplicaSchedule InitialReplicaSchedule(const std::vector<Worker> &workers, ScheduleMode mode) {
+    if (workers.empty()) throw std::invalid_argument("empty startup worker group");
+    ReplicaSchedule result{};
+    for (std::size_t rank = 0; rank < workers.size(); ++rank) {
+        const auto &gpu = workers[rank];
+        if (gpu.rank != static_cast<int>(rank)) throw std::invalid_argument("unexpected startup rank");
+        const auto local = InitialSchedule(gpu.deviceName, gpu.deviceTotal, mode);
+        if (!rank) {
+            result = {local, gpu.deviceTotal};
+            continue;
+        }
+        result.minimumBytes = std::min(result.minimumBytes, gpu.deviceTotal);
+        result.common.maxBatch = std::min(result.common.maxBatch, local.maxBatch);
+        result.common.maxBatchedTokens = std::min(result.common.maxBatchedTokens, local.maxBatchedTokens);
+    }
+    return result;
 }
 
 /**

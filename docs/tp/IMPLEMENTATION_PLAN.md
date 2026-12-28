@@ -2061,3 +2061,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../src/distributed/process_group.cpp)按连接就绪顺序接收首帧，在组内编号对应的连接上核对设备、进程、会话与能力。每张卡独立保留未读完的消息，启动错误帧最多 4096 字节。身份全部有效才创建通信组标识。握手及建组共用原启动时限。
 - [C++ Worker](../../tools/src/tp_worker.cpp)在 NCCL 建组后调用[公共校验](../../src/distributed/worker_collective.h)，核实当前设备、通信组实际设备、组规模和 Rank。创建归约服务前后检查本卡异步错误，失败时中止本组。纯控制检查不调用 CUDA 或 NCCL。整个过程不增加逐层或每轮同步。
 - [Python 专项](../../test/distributed/run_communicator_startup.py)使用后台入口 `--communicator-startup-only`，分别提供[协议夹具](../../project/TODO.md#tp-04q17a)、[原生控制检查](../../project/TODO.md#tp-04q17b)及[单卡绑定故障](../../project/TODO.md#tp-04q17c)。[正常及延迟启动](#startup-weights)逐卡比对通信成员和服务握手中的 Rank、设备与 PID，分别验证可用性与生成结果。成员检查不替代通信算子的准确性验证。
+
+<a id="communicator-shutdown"></a>
+
+### 7.49 通信组正常关闭
+
+1. [C++ 协调器](../../src/distributed/process_group.cpp)关闭提交入口，通知未出队的任务撤销。已出队事务沿用原截止时间，完成后才向全组发送关闭命令。各连接独立接收回执，继续核验重试尾帧、会话和序号。已回复的进程可以先退出，所有成员都要核对回执和退出情况。半帧、超时或错误回执无法证明正常退出。
+2. [C++ 执行服务](../../src/distributed/executor_worker.cpp)在解除通信组借用前检查活动请求和未完成的归还，复用模型卸载与显存核对。[C++ Worker](../../tools/src/tp_worker.cpp)检查 NCCL 异步错误，确认本卡流完成并卸载兼容路径资源，再释放规约工作区、销毁通信句柄，最后回复。失败进入[故障处理](QWEN35_PROCESS_MIGRATION.md#ipc-collectives)，不以退出代替正常释放。
+3. [CUDA C++ 规约模块](../../src/distributed/process_allreduce.cu)在普通 NCCL 路径只等待本卡流。共享显存规约先确认组内所有卡结束访问，再各自关闭导入的 IPC 映射，确认所有映射关闭后才释放本卡导出的存储。两次跨卡确认仅用于共享映射的生命周期。
+4. [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--communicator-shutdown-only`。[Python 检查器](../../test/distributed/run_communicator_shutdown.py)用 `--fixtures-only` 核对[协议与合成轨迹](../../project/TODO.md#tp-04q18a)，用 `--build` 调用[已构建的 C++ 检查器](../../tools/src/tp_check.cpp)执行[主机关闭测试](../../project/TODO.md#tp-04q18b)。再指定 `--architecture` 时运行两项 TP2 真机规约，无需模型。预热一次，正式自检中 Rank 0 提交后才关闭入口，Rank 1 在已拒绝新工作后才提交。逐卡核对 FP32 输出、后端与计数，保留数值告警。规约失败、证据缺失、释放乱序或进程未回收均为功能失败。该时序控制仅用于固定输入通信自检。
+5. [TP4 模型入口](../../test/distributed/run_startup_weights.py)在常规启动与延迟启动两组真实生成结束后，按启动时的成员身份核对[四卡释放记录](../../project/TODO.md#tp-04q18d)。设备记录需显式启用诊断，正常请求不附加控制往返。

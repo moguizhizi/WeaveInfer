@@ -711,7 +711,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q17a](#tp-04q17a) | [通信组启动协议夹具与成员判定](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | Python 模拟 | 17/17 通过 | 验收成功 | 双进程故障帧和合成成员记录，不含原生控制端 |
 | [TP-04Q17b](#tp-04q17b) | [慢卡半帧期间的启动失败反馈](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | 复用 C++ 进程组主机检查 | 待编译及主机验证 | 未验收 | 有效错误立即中止，错误归属正确，已启动的进程全部回收 |
 | [TP-04Q17c](#tp-04q17c) | [TP4 单卡绑定失败时禁止整组接单](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | 已补设备故障入口 | 待实机验证 | 未验收 | 其他三卡完成预读，目标卡绑定失败，确认整组未发布且完成清理 |
-| [TP-04Q18](#tp-04q18) | [10.4 GPU 通信组正常销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 已确认协调器组织销毁，各 Worker 释放本卡通信资源，待落实 | 待验证 | 未验收 | 核对停止新提交、在途访问结束与本卡通信资源释放的顺序。故障中止见 [TP-04S8](#tp-04s8) |
+| [TP-04Q18](#tp-04q18) | [10.4 GPU 通信组正常销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 已接关闭回执、执行器解绑定及通信句柄释放 | 待编译及 TP2 NCCL 在途规约验证 | 未验收 | 核对停止新提交、在途访问结束与本卡通信资源释放的顺序。故障中止见 [TP-04S8](#tp-04s8) |
+| [TP-04Q18a](#tp-04q18a) | [关闭协议夹具与释放顺序判定](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | Python 模拟 | 20/20 通过 | 验收成功 | 双进程关闭报文与合成证据，未运行 C++ |
+| [TP-04Q18b](#tp-04q18b) | [停止接单和回执异常处理](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已补原生主机测试 | 待编译及主机验证 | 未验收 | 队列撤销、慢卡半帧、错误归属、异常退出及重复关闭 |
+| [TP-04Q18c](#tp-04q18c) | [TP2 共享显存规约关闭](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已补在途规约设备入口 | 待编译及双卡验证 | 未验收 | 确认实际使用 IPC 映射，关闭导入后才释放导出资源 |
+| [TP-04Q18d](#tp-04q18d) | [TP4 生成结束后逐卡释放通信资源](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已接模型验收入口 | 待编译及 TP4 验证 | 未验收 | 分别核对常规启动与延迟启动的成员身份和销毁顺序 |
 | [TP-04R](#tp-04r) | 全项目共用一套请求生命周期管理框架 | 已确认[请求生命周期管理与调度器、协调器同进程部署](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle)，已接稠密 TP1 请求记录，其他路径待接入 | 待验证 | 未验收 | 核对各模型是否复用公共框架，且每个副本的三个模块均在其 C++ 推理协调进程中运行 |
 | [TP-04S](#tp-04s) | [请求生命周期管理的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-lifecycle-design) | [7.1 请求 ID](#tp-04t)、[7.2 请求状态定义](#tp-04u)、[7.3 状态修改权限](#tp-04v)、[7.4 主状态转换](#tp-04y)、[7.5 执行阶段转换](#tp-04z) 已确认。7.6 已确认[写入时机](#tp-04aa)、[不可修改规则](#tp-04aa1)和[事件优先级](#tp-04aa2)。7.7 已确认[正常转换](#tp-04ab)、[异常转换](#tp-04ab1)和[资源代次](#tp-04ab2)。7.8 已确认[主状态与执行阶段](#tp-04z1)、[主状态与结束原因](#tp-04z2)、[主状态与资源回收状态](#tp-04z3)和[执行阶段与资源回收状态](#tp-04z4)。7.9 已确认[断连取消](#tp-04s2)、[主动取消的目标匹配](#tp-04s3)、[旧入口兼容](#tp-04s3a)、[异步受理](#tp-04s3b)、[重复取消](#tp-04s3c)、[已结束](#tp-04s3d)和[未找到](#tp-04s3e)的响应。已确认[故障影响范围最小化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope)和[事件传递与中止协调的职责](#tp-04s11)。请求结束与资源回收已确认[收尾期间继续处理独立任务](#tp-04s1)、[七条资源所有权原则](#tp-04s12)、[幂等回收机制](#tp-04s15)、[请求对象销毁条件](#tp-04s16)和[回收记录保留原则](#tp-04s17)。13.3 已确认[模型特有资源分配](#tp-04s18)和[分配失败回滚](#tp-04s19)。13.4.1 已确认[回收通知机制](#tp-04s20)。13.4.2 已确认[回收结果反馈](#tp-04s21)和[未完成回收的跟踪方式](#tp-04s22)。13.4.3 已确认[请求结束与快照保留](#tp-04s23)、[共享快照只读](#tp-04s24)和[存储回收条件](#tp-04s25)。13.5 已确认[六项缓存讨论范围和优先复用原则](#tp-04s26)、[13.5.1 缓存管理职责](#tp-04s26a)、[13.5.2 缓存保存方式](#tp-04s26b)、[13.5.3 缓存保存时机](#tp-04s26c)、[13.5.4 缓存一致性](#tp-04s26d)、[13.5.5 缓存恢复机制](#tp-04s26e)和[13.5.6 缓存淘汰机制](#tp-04s26f)。已确认[13.6 模型计算工作区的并发复用](#tp-04s27)和[13.7 CUDA Graph 固定缓冲区的生命周期](#tp-04s28) | 待确定验证方案 | 未验收 | [取消接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)实现时细化唯一标识的字段与交付方式。[回收记录保留期](#tp-04s17)覆盖重试窗口和在途消息处理时间，候选时长待验证。调度设计与等待评审见 [TP-04L](#tp-04l) |
 | [TP-04S1](#tp-04s1) | [请求收尾期间继续处理独立任务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#nonblocking-cleanup) | 已接[常驻生成轮间和轮末的单批独立续算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-batch)，含取消与超时，多批推进待接 | 待验证 | 未验收 | 延迟一张卡归还 A 的资源，核对 A 保持 `FINISHING` 时 B 可使用独立资源执行，不得提前复用 A 的资源或跳过集合通信依赖 |
@@ -3532,7 +3536,23 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04q18"></a>
 
-**TP-04Q18｜GPU 通信组正常销毁**　2026-12-26 用户确认[协调器组织销毁，各 Worker 释放本卡通信资源](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives)。在仍有集合通信进行时发起正常关闭，核对协调器停止下发依赖该组的新任务，参与卡完成约定的在途通信，各 Worker 在相关访问结束后释放本卡通信资源。通信失败时按[故障中止](#tp-04s8)与[事件传递](#tp-04s11)核对处理范围。
+**TP-04Q18｜GPU 通信组正常销毁**　2026-12-26 用户确认[协调器组织销毁，各 Worker 释放本卡通信资源](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives)。在仍有集合通信进行时发起正常关闭，核对协调器停止下发依赖该组的新任务，参与卡完成约定的在途通信，各 Worker 在相关访问结束后释放本卡通信资源。通信失败时按[故障中止](#tp-04s8)与[事件传递](#tp-04s11)核对处理范围。 [TP2 NCCL 入口](../test/distributed/run_communicator_shutdown.py)要求在途 SUM 正常返回，逐卡核对两次规约计数和 257 个元素，确认进程回收。
+
+<a id="tp-04q18a"></a>
+
+**TP-04Q18a｜关闭协议夹具与释放顺序判定**　2026-12-28 [Python 专项](../test/distributed/run_communicator_shutdown.py) 20261228T070240Z_communicator_shutdown_3e1a5d44 包含 7 项双进程报文和 13 项合成释放轨迹。另核对 1269 项启动、故障及兼容模拟，不包含真实规约或模型运行。
+
+<a id="tp-04q18b"></a>
+
+**TP-04Q18b｜停止接单和回执异常处理**　使用[原生检查器](../tools/src/tp_check.cpp)与[控制夹具](../test/distributed/control_exit_worker.py)核对在途心跳正常返回、排队心跳撤销、后续提交被拒，另查乱序关闭、错误帧、错误会话与序号、非空回执、提前断连和回复后异常退出。
+
+<a id="tp-04q18c"></a>
+
+**TP-04Q18c｜TP2 共享显存规约关闭**　使用具备双向 P2P、原生原子能力的卡。核对两次实际共享显存规约及本卡[规约工作区](../src/distributed/process_allreduce.cu)释放、通信组销毁与全部进程回收。不得静默改走 NCCL。
+
+<a id="tp-04q18d"></a>
+
+**TP-04Q18d｜TP4 生成结束后逐卡释放通信资源**　复用[独立准备权重专项](../test/distributed/run_startup_weights.py)两次真实生成。核对每张卡的 Rank、设备与进程身份，确认结束访问、释放规约服务、销毁通信句柄依次完成，再检查服务退出。
 
 <a id="tp-04r"></a>
 

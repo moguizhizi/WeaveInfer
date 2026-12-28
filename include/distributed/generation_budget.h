@@ -249,7 +249,23 @@ public:
         return start < end ? rules.Largest(start, end, fit) : fit;
     }
 
-    uint32_t Continuation(uint32_t start, uint32_t end = 0) const { return Allowance(start, free, end); }
+    /**
+     * 试算续算量。归还与独立批次并行时，优先沿用已有尾页和已空闲页。
+     * @param start 当前请求已确认的计算位置。
+     * @param end 当前请求的 Prefill 终点，零表示只检查普通追加。
+     * @param retiring 同一副本本次即将正常归还的另一请求的实际驻留长度，无归还时为零。
+     * @return 可提交的预算上限。只有独占尾页恰好能补足最低需求时才暂缓本次淘汰。
+     */
+    uint32_t Continuation(uint32_t start, uint32_t end = 0, uint32_t retiring = 0) const {
+        const auto size = Allowance(start, free, end);
+        if (!size || !immediate || retiring % pool.pageTokens == 0) return size;
+
+        // 各卡同布局，未满的尾页不可共享。整页可能仍由其他请求或前缀索引持有。
+        // 这里只预测是否值得等本次归还，不增加预算。归还后必须用新回执重新计算。
+        const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
+        const auto minimum = pool.Required(uint64_t(start) + rules.Next(start, end)) - pool.Required(start);
+        return minimum == ready + 1 ? 0 : size;
+    }
 
     /**
      * 一次计入确认选中的计算范围，所有维度检查通过后才改变余量。

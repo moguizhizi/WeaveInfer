@@ -567,6 +567,8 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     std::vector<uint64_t> orders;
     std::vector<ExecutorCommand> plans;
     std::vector<AdmissionRoom> snapshots;
+    // 独立续算可以和本次归还交错；需要尾页的行留到确认后，其他候选仍可入选。
+    const auto retiring = running.at(order).residentTokens;
     for (auto candidate : ContinuationOrder(false)) {
         if (candidate == order) continue;
         auto &item = running.at(candidate);
@@ -575,7 +577,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         const auto start = item.request.Counts().computed;
         const auto until = item.request.PrefillEnd();
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-        const auto size = room.Continuation(start, until);
+        const auto size = room.Continuation(start, until, retiring);
         if (!size) {
             room.Debit(start, 0, capacity, false, until);
             continue;

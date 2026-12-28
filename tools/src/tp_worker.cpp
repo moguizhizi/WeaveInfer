@@ -851,7 +851,8 @@ int main(int argc, char **argv) {
             if (runtime.controlOnly || runtime.cudaGraph || world < 2)
                 throw std::invalid_argument("sum trace requires multi-GPU Eager");
             const auto *mlp = std::getenv("WEAVEINFER_WORKER_MLP_TRACE");
-            sums.emplace(root, mlp && std::string(mlp) == "1");
+            const auto *norm = std::getenv("WEAVEINFER_WORKER_NORM_TRACE");
+            sums.emplace(root, mlp && std::string(mlp) == "1", norm && std::string(norm) == "1");
         }
         ControlReplay replay;
         std::optional<DeferredRelease> deferred;

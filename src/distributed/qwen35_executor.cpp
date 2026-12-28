@@ -1348,7 +1348,10 @@ private:
         Qwen3_5Model::ProcessTrace trace;
         auto *forwardTrace = ForwardTrace();
         trace.recordLayers = traceLayers || forwardTrace;
-        if (forwardTrace) trace.activation = ForwardActivationTrace();
+        if (forwardTrace) {
+            trace.activation = ForwardActivationTrace();
+            trace.normalization = ForwardNormTrace();
+        }
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
                 return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +

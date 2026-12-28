@@ -4939,6 +4939,11 @@ namespace weaveinfer {
                     Qwen3CudaRMSNorm(
                         runner, *hiddenStates, *inputRmsWeight,
                         rmsNormEps, *attenInput);
+                    if (trace && trace->normalization) {
+                        trace->normalization(layerIdx, "attention_out", *attenInput);
+                        trace->normalization(layerIdx, "query_weight", *qNormWeight);
+                        trace->normalization(layerIdx, "key_weight", *kNormWeight);
+                    }
                 }
                 Qwen3CudaLinear(
                     runner, *attenInput,
@@ -9738,6 +9743,10 @@ namespace weaveinfer {
                 if (!trace->visited.empty()) trace->visited += ',';
                 trace->visited += std::to_string(i) + (isAttentionLayer ? "F" : "L");
             }
+            if (trace && trace->normalization) {
+                trace->normalization(i, "attention_in", hiddenStates);
+                trace->normalization(i, "attention_weight", inputRmsWeight);
+            }
             if (isAttentionLayer) {
                 std::string mergeQkvWeightName = prefix + "self_attn.mergeqkv.weight";
                 std::string mergeQkvBiasName = prefix + "self_attn.mergeqkv.bias";
@@ -9863,6 +9872,10 @@ namespace weaveinfer {
                     Qwen3CudaRMSNorm(
                         cudaRunner, hiddenStates, inputRmsWeight,
                         rms_norm_eps, attenInput);
+                    if (trace && trace->normalization) {
+                        trace->normalization(i, "attention_out", attenInput);
+                        trace->normalization(i, "value_weight", *requireLocal(weight[outNormWeightName], outNormWeightName));
+                    }
                 }
                 if (!fusedInputProjection && hasMergedGdnInLinear) {
                     Qwen3CudaLinear(
@@ -11503,9 +11516,13 @@ namespace weaveinfer {
                     continue;
                 }
             }
-            Qwen3CudaRMSNorm(cudaRunner, hiddenStates,
-                             *requireLocal(weight[postRmsName], postRmsName),
-                             rms_norm_eps, attenInput);
+            Data &postWeight = *requireLocal(weight[postRmsName], postRmsName);
+            if (trace && trace->normalization) {
+                trace->normalization(i, "mlp_in", hiddenStates);
+                trace->normalization(i, "mlp_weight", postWeight);
+            }
+            Qwen3CudaRMSNorm(cudaRunner, hiddenStates, postWeight, rms_norm_eps, attenInput);
+            if (trace && trace->normalization) trace->normalization(i, "mlp_out", attenInput);
             if (hasDenseMlp) {
                 Data &gateUpWeight = *requireLocal(weight[swigluWeightName], swigluWeightName);
                 Data &gateUpBias = *requireLocal(GetThreadTensorParallelBias(swigluWeightName + ".tp_bias"),
@@ -11745,10 +11762,13 @@ namespace weaveinfer {
             Qwen3CudaCatBatch(cudaRunner, lastTokPointers, 1, lastHiddenStates);
             headInput = &lastHiddenStates;
         }
-        Qwen3CudaRMSNorm(cudaRunner, *headInput,
-                         *requireLocal(weight[language_prefix + "norm.weight"],
-                                       language_prefix + "norm.weight"),
-                         rms_norm_eps, *headInput);
+        Data &headWeight = *requireLocal(weight[language_prefix + "norm.weight"], language_prefix + "norm.weight");
+        if (trace && trace->normalization) {
+            trace->normalization(block_cnt, "final_in", *headInput);
+            trace->normalization(block_cnt, "final_weight", headWeight);
+        }
+        Qwen3CudaRMSNorm(cudaRunner, *headInput, headWeight, rms_norm_eps, *headInput);
+        if (trace && trace->normalization) trace->normalization(block_cnt, "final_out", *headInput);
         if (keepAllRowsForSpeculative && (!tensorParallel || firstTensorParallelRank)) {
             speculativeHiddenStates.CopyFrom(*headInput);
         }

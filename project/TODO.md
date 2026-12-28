@@ -813,7 +813,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S7](#tp-04s7) | [Worker 崩溃时停止受影响 TP 组](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接进程组隔离和半帧退出诊断 | 待编译及多卡验证 | 未验收 | 停止故障组接单、提交和使用不完整的分片结果 |
 | [TP-04S7a](#tp-04s7a) | 部分返回时双进程对端报文与退出行为 | Python 子进程模拟 | 14/14 通过 | 验收成功 | 两个故障方向分别核对报文、断帧和退出码 |
 | [TP-04S7b](#tp-04s7b) | TP2 在途失败、排队撤销和进程回收 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 不交付部分批次，保留原始退出或故障证据 |
-| [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对受影响的通信组协调中止，依赖该通信的任务停止 |
+| [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接批次交付前的本卡通信检查及故障组隔离 | 待编译及多卡故障注入 | 未验收 | 确认各卡终止记录、故障组不再使用部分结果和健康副本续算 |
+| [TP-04S8a](#tp-04s8a) | 本卡通信检查与批次进度提交的先后顺序 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 7 个用例覆盖纯前向、正常采样和非有限分数 |
 | [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 已接失联隔离及重建后恢复，待实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
 | [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
@@ -4040,6 +4041,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s8"></a>
 
 **TP-04S8｜NCCL 故障时中止受影响的通信**　2026-12-26 用户确认[第 10.4 节的故障处理分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives)。在集合通信失败时核对可响应 Worker 的故障上报、协调器对受影响通信组的中止安排及各参与卡的中止记录，确认没有使用未完成的归约结果或继续等待失效的参与卡。资源无法核实时按[异常回收规则](#tp-04ab1)隔离，健康副本继续服务见 [TP-04S10](#tp-04s10)。
+
+<a id="tp-04s8a"></a>
+
+**TP-04S8a｜通信故障优先于局部采样故障**　[主机检查器](../test/distributed/batch_peer_check.cpp)经正式批次完成入口注入检查异常。确认前向异常阻止采样，采样后通信异常阻止整批回填，包括收到非有限分数标记的情况。控制组逐行核对 Token、位置和占用。详见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#batch-collective-check)，真实通信故障另验。
 
 <a id="tp-04s9"></a>
 

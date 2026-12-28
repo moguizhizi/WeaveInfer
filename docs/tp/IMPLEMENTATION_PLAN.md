@@ -2304,3 +2304,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程组](../../src/distributed/process_group.cpp)逐连接区分“帧头已解析”和“整帧已接收”。成员退出时，即使只差正文最后一个字节，也不发布本批次。已确认退出时附带实际 Rank、PID、原指令序号及退出状态。完整错误帧仍按原会话、指令和请求归属核对。旧组关闭提交入口，唤醒控制线程，未发批次不再下发，回收旧进程后才可尝试重建。
 - [C++ 主机专项](../../test/distributed/batch_peer_check.cpp)走正式通信线程和异步批次接口。[Python 对端](../../test/distributed/batch_peer_worker.py)仅模拟组初始化及执行应答。先让一张卡完成，再放行另一张卡的故障。在途批次须报错、排队批次须以未下发结束、后续提交须拒绝。正常对照必须返回两个实际 ID 和两份逐卡占用。主机模式还核对故障通知和子进程回收。
 - [Bash 启动入口](../../test/distributed/launch_qwen35_process.sh)的 --batch-peer-only 由[Python 验证脚本](../../test/distributed/run_batch_peer.py)管理两种测试。--fixtures-only 通过真实子进程验证报文与退出行为，--build 指向已有 C++ 主机产物。两种模式均无 GPU 和实际权重，结构化 CUDA 和 NCCL 错误帧只用于验证故障传播。设备接单及重建另验，见 [TP-04S7](../../project/TODO.md#tp-04s7)。
+
+<a id="batch-collective-check"></a>
+
+### 7.77 批次结果交付前的通信状态检查
+
+- [C++ 公共 Worker](../../src/distributed/executor_worker.cpp)借用本卡已经初始化的通信组。[批次完成入口](../../src/distributed/executor_batch.h)在前向完成且分数就绪后核对一次，本批提交过采样时在写回请求进度前再核对一次。纯中间分块只查一次，单卡不查。非有限分数标记也依赖广播，通信异常时不得进入局部采样失败路径。任何已写的设备结果槽随故障组隔离，不尝试回滚设备计算或复用随机流。
+- [C++ 通信检查](../../src/distributed/worker_nccl.h)区分 NCCL 查询自身的错误和通信组已报告的异步错误，记录原生错误码。分数汇总、Token 广播、前缀交集和启动容量归约在提交失败时同样停止交付。沿用原有设备完成条件，不增加集合通信或协调器轮询。本卡查询只反映当前已知故障，仍依赖指令超时和进程退出监测处理无响应。兼容入口在发送计算结果前也检查本地组状态。
+- [Python 测试入口](../../test/distributed/run_batch_peer.py)的 --build 模式另含 7 个 [C++ 主机用例](../../test/distributed/batch_peer_check.cpp)，通过回调模拟本卡通信状态，核对采样次数、错误作用域及活动表。--fixtures-only 仍只验证 14 个双进程对端用例。真实多卡故障验收见 [TP-04S8](../../project/TODO.md#tp-04s8)。

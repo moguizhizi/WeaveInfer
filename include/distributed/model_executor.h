@@ -267,6 +267,7 @@ struct BatchInput {
     std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
     bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
     uint32_t graphRows{}; ///< 零为普通前向。非零为协调器确定的图行数，仅前 items.size() 行可访问请求状态。
+    uint32_t expertRows{}; ///< EP 本轮每卡通信行数上限。空卡也使用相同正值，实际请求只取 items。非 EP 和回收均为零。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {

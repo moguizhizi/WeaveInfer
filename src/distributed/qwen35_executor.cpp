@@ -2337,6 +2337,8 @@ public:
      * @return 校验不通过时不触碰任何缓存。执行故障由完成句柄反馈，整批禁止重放。
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
+        if (input.expertRows)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "unexpected expert parallel input"};
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
         const bool padded = input.graphRows == 4 && input.items.size() == 3 && paddingPage >= 0;
         if (input.graphRows && (!graphReady || input.graphRows > plan.capacity.slots || input.release ||

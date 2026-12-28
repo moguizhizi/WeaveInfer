@@ -3,10 +3,12 @@
 #include "distributed/startup_schedule.h"
 #include "distributed/kv_page_demand.h"
 #include "worker_cuda.h"
+#include "worker_nccl.h"
 #include "release_history.h"
 #include "worker_memory.h"
 #include "weight_transfer.h"
 #include <algorithm>
+#include <climits>
 #include <limits>
 
 namespace weaveinfer::distributed::qwen35_moe {
@@ -31,6 +33,7 @@ struct Request {
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
 struct Runtime {
     CudaMemoryDriver driver;                ///< 只操作本 Worker 已绑定设备。
+    ncclComm_t experts;                     ///< 借用 Worker 的 EP 组至最后一次设备完成，单卡为空。
     Model model;                            ///< 本次加载的所有权重和逐层执行参数。
     ModelInfo info;                         ///< 已发布能力及容量，加载完成后不变。
     CacheStorage storage{};                 ///< 当前实际的三个常驻池字节数。
@@ -48,9 +51,9 @@ struct Runtime {
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
 
-    Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader)
-        : driver(p.parallel.device),
-          model(loader, p.parallel.device, nullptr, checkpoint::WorkerReaderCount(), SIZE_MAX,
+    Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader, ncclComm_t group)
+        : driver(p.parallel.device), experts(group),
+          model(loader, p.parallel.device, group, checkpoint::WorkerReaderCount(), SIZE_MAX,
                 p.options.modelStorageLimit) {}
 
     ~Runtime() {
@@ -65,13 +68,14 @@ struct Runtime {
     uint32_t *Failure() const { return reinterpret_cast<uint32_t *>(Logits() + scores); }
 
     /** 在所有可恢复的主机预检查之后，才允许给本轮请求写入状态。 */
-    void Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens) {
+    void Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
         driver.CheckDevice();
         cache->Reserve(items);
         pending = true;
         for (const auto &item : items) cache->Start(item, stream);
         index->Prepare(items, stream, &tokens);
-        Forward(model, *index, index->Rows(), blas, workspace, scratch, Logits(), scores, Failure());
+        Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
+                Logits(), scores, Failure());
         RequireWorkerCuda(cudaMemcpyAsync(status, Failure(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
                           "read MoE batch status");
         for (const auto &item : items) cache->Record(item);
@@ -81,6 +85,7 @@ struct Runtime {
     /** 由 Worker 轮询一次。未完成不阻塞，设备异常或标记异常均禁止推进请求。 */
     bool Poll(const std::vector<BatchItem> &items) {
         const auto rc = cudaEventQuery(done);
+        if (experts) ConfirmWorkerCollective(experts);
         if (rc == cudaErrorNotReady) return false;
         RequireWorkerCuda(rc, "check MoE batch completion");
         for (const auto &item : items)
@@ -103,6 +108,7 @@ struct Runtime {
         info.vocabSize = info.vocabCount = c.vocab;
         info.capacity = p.limits;
         info.enabled = {"text", "greedy", "chunked_prefill", "preempt_release"};
+        if (experts) info.enabled.push_back("expert_parallel");
         info.weightBytes = model.WeightBytes();
         info.layerPlanId = "qwen3_5_moe:";
         for (const auto &layer : c.layers) {
@@ -160,7 +166,7 @@ struct Runtime {
         item.count = 1;
         item.sampleStep = 1;
         observe();
-        Start({item}, {0});
+        Start({item}, {0}, experts ? 1 : 0);
         observe();
         RequireWorkerCuda(cudaEventSynchronize(done), "warm up MoE forward");
         if (!Poll({item})) throw std::logic_error("missing MoE warmup");
@@ -187,8 +193,9 @@ struct Runtime {
     }
 };
 
-/** 单卡文本模型执行器。异步前向只有一个写入批次，各请求独立维护位置和代次。 */
+/** 本卡文本模型执行器。异步前向只有一个写入批次，各请求独立维护位置和代次。 */
 class Executor final : public IModelExecutor {
+    ncclComm_t experts;                  ///< 本地注册时借用的专用 EP 组。空值禁止多卡加载。
     std::shared_ptr<Prepared> prepared;  ///< 同一 Worker 预读的可选索引，首次匹配后消费。
     std::shared_ptr<Runtime> runtime;    ///< 已发布的运行环境，卸载前确认无使用者。
     ReleaseHistory released;            ///< 本实例的历史回执，仅保存主机元数据。
@@ -232,7 +239,7 @@ class Executor final : public IModelExecutor {
     Result<BatchSubmission> Submit(BatchInput input) {
         auto &r = *runtime;
         const auto slots = r.info.capacity.slots;
-        if (input.items.empty() || input.items.size() > slots || r.pending || runtime.use_count() != 1)
+        if ((input.items.empty() && !experts) || input.items.size() > slots || r.pending || runtime.use_count() != 1)
             return ExecutorError{Code::BUSY, Scope::Batch, "invalid or busy MoE batch"};
         std::set<ContextRef> owners;
         std::vector<uint32_t> tokens;
@@ -273,6 +280,8 @@ class Executor final : public IModelExecutor {
             }
             report.items.emplace_back(item.key, std::move(progress));
         }
+        if (experts && (tokens.size() > input.expertRows || input.expertRows > slots * r.chunk))
+            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE communication rows"};
         if (demand > r.cache->ReadyPages())
             return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
 
@@ -282,7 +291,7 @@ class Executor final : public IModelExecutor {
             scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
             output.emplace(std::move(scores));
         }
-        r.Start(input.items, tokens);
+        r.Start(input.items, tokens, input.expertRows);
         Completion<BatchReport> complete([held = runtime, items = std::move(input.items), report = std::move(report)]()
             mutable -> std::optional<Result<BatchReport>> {
             try {
@@ -290,6 +299,9 @@ class Executor final : public IModelExecutor {
                 for (const auto &item : items)
                     if (item.sampleStep) ++held->active.at(item.key.uuid).step;
                 return std::move(report);
+            } catch (const ExecutorFailure &e) {
+                held->isolated = true;
+                return e.detail;
             } catch (const std::exception &e) {
                 held->isolated = true;
                 return ExecutorError{Code::COMPUTE_FAILED, Scope::Worker, e.what()};
@@ -299,28 +311,35 @@ class Executor final : public IModelExecutor {
     }
 
 public:
-    explicit Executor(std::shared_ptr<Prepared> startup) : prepared(std::move(startup)) {}
+    Executor(std::shared_ptr<Prepared> startup, ncclComm_t group) : experts(group), prepared(std::move(startup)) {}
 
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (runtime) return ExecutorError{Code::BUSY, Scope::Worker, "MoE model already loaded"};
-        if (p.modelType != "qwen3_5_moe" || p.parallel.world != 1 || p.parallel.rank || p.parallel.device < 0 ||
+        const auto &group = p.parallel;
+        if (p.modelType != "qwen3_5_moe" || group.rank >= group.world || group.world > uint32_t(INT_MAX) ||
+            bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
             p.limits.bytes || p.options.graph || p.options.precision != "float16" || p.options.prefixCache ||
             p.options.snapshotPages || p.options.snapshotTokens || p.options.mtp || p.options.pageSize != pageSize ||
             p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
-            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires single GPU Qwen3.5 MoE FP16 eager"};
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 eager with a matching expert group"};
         for (const auto &feature : p.required)
             if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
-                feature != "preempt_release")
+                feature != "preempt_release" && !(experts && feature == "expert_parallel"))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
         try {
-            auto loader = prepared && prepared->directory == p.modelDir ? std::move(prepared->loader) : nullptr;
-            if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, 0, 1);
-            auto next = std::make_shared<Runtime>(p, *loader);
+            std::unique_ptr<Qwen35MoeShardLoader> loader;
+            if (prepared && prepared->loader && prepared->directory == p.modelDir &&
+                prepared->loader->Plan().rank == int(group.rank) && prepared->loader->Plan().world == int(group.world))
+                loader = std::move(prepared->loader);
+            if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world);
+            auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
             ModelInfo response = next->info;
             runtime = std::move(next);
             return response;
+        } catch (const ExecutorFailure &e) {
+            return e.detail;
         } catch (const WarmupCapacityError &e) {
             return ExecutorError{e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
         } catch (const std::exception &e) {
@@ -363,6 +382,9 @@ public:
 
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (!runtime || runtime->isolated) return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable"};
+        if ((input.release && input.expertRows) || (!input.release && bool(input.expertRows) != bool(experts)) ||
+            (experts && input.allowInputRejection))
+            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "inconsistent MoE expert participation"};
         if (input.localTokens || input.tokens.data || input.tokens.bytes || input.tokens.wait ||
             input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition || input.graphRows)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE input"};
@@ -376,6 +398,9 @@ public:
         }
         try {
             return Submit(std::move(input));
+        } catch (const ExecutorFailure &e) {
+            runtime->isolated = true;
+            return e.detail;
         } catch (const std::exception &e) {
             runtime->isolated = true;
             return ExecutorError{Code::COMPUTE_FAILED, Scope::Worker, e.what()};
@@ -437,17 +462,18 @@ public:
 } // namespace
 
 std::shared_ptr<Prepared> Prepare(const LoadParams &hint) {
-    if (hint.modelType != "qwen3_5_moe" || hint.parallel.world != 1 || hint.parallel.rank)
+    if (hint.modelType != "qwen3_5_moe" || hint.parallel.rank >= hint.parallel.world ||
+        hint.parallel.world > uint32_t(INT_MAX))
         throw std::invalid_argument("unsupported MoE startup");
     auto prepared = std::make_shared<Prepared>();
     prepared->directory = hint.modelDir;
-    prepared->loader = std::make_unique<Qwen35MoeShardLoader>(hint.modelDir, 0, 1);
+    prepared->loader = std::make_unique<Qwen35MoeShardLoader>(hint.modelDir, hint.parallel.rank, hint.parallel.world);
     return prepared;
 }
 
-void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared) {
-    registry.Register("qwen3_5_moe", [prepared = std::move(prepared)] {
-        return std::make_unique<Executor>(prepared);
+void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared, ncclComm_t experts) {
+    registry.Register("qwen3_5_moe", [prepared = std::move(prepared), experts] {
+        return std::make_unique<Executor>(prepared, experts);
     });
 }
 

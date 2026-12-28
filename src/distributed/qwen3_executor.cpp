@@ -128,6 +128,8 @@ public:
 
     /** 诊断使用独立身份和输入。普通 TP 只接受完整的未命中后缀或单步解码。 */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
+        if (input.expertRows)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "unexpected expert parallel input"};
         if (isolated || !io.weights) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
         if (input.graphRows)
             return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};

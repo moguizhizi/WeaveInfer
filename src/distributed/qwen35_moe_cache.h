@@ -70,8 +70,66 @@ public:
     LinearView LinearState(const BatchItem &item, size_t state) const;
 
 private:
+    friend class BatchIndex;
     struct Impl;
     std::unique_ptr<Impl> impl; ///< 独占本卡页池、状态区和每槽事件，通信层不持有这些地址。
+};
+
+/** 展平的 Token 位置。所有全注意力层共享逻辑映射，实际 K、V 页按层独立解析。 */
+struct Position {
+    uint32_t pageBase;  ///< 该请求的逻辑零号页在一层映射中的起始下标。
+    uint32_t position;  ///< 请求内绝对位置，用于因果掩码和位置编码。
+};
+
+/** 一对已解析的物理页首地址，仅本卡设备使用。 */
+struct Page {
+    void *key;    ///< FP16 [页长, KV 头数, 头宽] 的 K 页。
+    void *value;  ///< 同布局 V 页，不要求两个物理页号相同。
+};
+
+/** 一条请求在本批次内的连续行及本层独占的可写线性状态。 */
+struct Span {
+    LinearView state;  ///< 借用当前请求所属槽的卷积历史和递归矩阵。
+    uint32_t offset;   ///< 首个有效行的零起始下标。
+    uint32_t count;    ///< 连续追加的行数，大于零。
+};
+
+/**
+ * 一份在途批次的本卡位置映射。调用方保留缓存和本对象直到批次完成，才能重用或销毁。
+ * 设备侧按有效行打包，不为 EP 其他卡的填充行分配位置或借用请求状态。
+ */
+class BatchIndex {
+public:
+    /** 绑定本卡缓存，预先分配主机锁页缓冲区和同容量的设备区。 */
+    BatchIndex(const Cache &cache, uint32_t maxRows);
+    ~BatchIndex();
+    BatchIndex(const BatchIndex &) = delete;
+    BatchIndex &operator=(const BatchIndex &) = delete;
+
+    /** 校验各请求的提交阶段、流和位置范围，在本批次首层执行前仅传输一次映射。 */
+    void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream);
+    /** 在读写前核对层数、每页宽度和线性状态字节，防止不兼容的缓存布局越界。 */
+    bool Compatible(const Qwen35MoeText &config) const;
+    const Position *Positions() const { return reinterpret_cast<const Position *>(device); }
+    const Page *Pages(size_t layer) const;
+    const Span *Spans(size_t layer) const;
+    uint32_t Rows() const { return rows; }
+    uint32_t Requests() const { return requests; }
+    uint32_t PageSize() const { return pageSize; }
+    size_t DeviceBytes() const { return bytes; }
+    cudaStream_t Stream() const { return stream; }
+
+private:
+    const Cache &cache;             ///< 只借用本实例的页和槽，禁止跨模型复用。
+    uint32_t capacity;              ///< 本卡最大有效 Token 行数。
+    uint32_t pageSize;              ///< 单页 Token 容量，由创建页池时的设置确定。
+    size_t bytes;                   ///< 两端各自持有的最大字节数。
+    uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。
+    uint8_t *device = nullptr;      ///< 本卡映射，依次为位置、分层 KV 页对和线性区间。
+    uint32_t rows = 0;              ///< 已提交的有效行数，空闲卡为零。
+    uint32_t requests = 0;          ///< 已提交的请求数，每个请求每层只有一个区间。
+    uint32_t pages = 0;             ///< 每层已提交的页对数，包含历史页。
+    cudaStream_t stream = nullptr;  ///< 唯一消费映射的流，准备失败时为空。
 };
 
 } // namespace weaveinfer::distributed::qwen35_moe

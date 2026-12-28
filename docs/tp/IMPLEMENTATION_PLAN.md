@@ -1804,7 +1804,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [主机连接检查](../../test/distributed/control_retry_check.cpp)，C++ | `--control-retry-only --build <已有产物目录>` 调用已构建的 `weaveinfer_control_retry_check`，16 例用四对 Unix 套接字覆盖丢失、先后顺序、截断到半帧再续读、断连及超时。其中一例按候选时限实际等待。另 11 例核对策略、只允许两种操作及拒绝冲突重放 |
 | [稠密多卡检查](../../test/distributed/qwen35_group_check.cpp)，C++ 与真实 GPU Worker | 对 TP2、TP4 显式使用候选配置，核对查询、未命中、归还和继续计算。正常回执成功不能证明丢失应答时的设备行为 |
 
-当前 Worker 同步提供最终归还结果。显式进行中反馈、同副本在等待确认期间跨事务交错执行独立计算和故障恢复后的状态核对仍需单独接入。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。
+[进行中反馈与最终回执](#tp-release-progress)由同一连接跟踪。同副本在等待确认期间跨事务交错下发独立计算、故障恢复后的状态核对仍需单独接入。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。
 
 <a id="tp-release-history"></a>
 
@@ -1836,3 +1836,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [主机测试](../../test/distributed/request_delivery_check.cpp)，C++ 与[报告核对](../../test/distributed/run_request_delivery.py)，Python | 用已有产物执行 `--request-delivery-only --build <目录>`。12 例使用双卡内存回执驱动正式调度和收尾，核对回调期间对象存续、完成后能否卸载、取消、超时、输出、异常、缺卡和重复归还次数。另由[抢占回载检查](../../tools/src/tp_check.cpp)核对等待取消先于重载完成 |
 
 真实服务与逐卡延迟验收见 [TP-04S16](../../project/TODO.md#tp-04s16)。
+
+<a id="tp-release-progress"></a>
+
+### 7.28 归还进行中的逐卡反馈
+
+普通归还可以直接完成、返回进行中后再完成，或在任一阶段报错。只有已核对的最终回执能恢复该请求本代的额度。抢占释放仍使用独立计划。对应[协议](../../project/TODO.md#tp-04q9e)和[设备跟踪](../../project/TODO.md#tp-04s22)分开验收。
+
+| 模块与技术 | 处理边界 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ 调用 CUDA Runtime | 先匹配本卡已完成的历史。执行流空闲时沿用原归还路径，否则在本线程流记录事件并由原句柄查询。事件就绪后仍须核实设备访问和实际页归属。查询错误保留上下文并隔离 |
+| [执行服务](../../src/distributed/executor_worker.cpp)与[本卡活动表](../../src/distributed/executor_batch.h)，C++ | 保存原指令和完成句柄。未完成前保留采样槽和活动项，禁止对该请求继续计算。核对本代上下文凭证后只撤销一次。无效应答和设备错误进入故障路径 |
+| [Worker 事件循环](../../tools/src/tp_worker.cpp)和[控制重放](../../src/distributed/control_replay.h)，C++ | 一条连接跟踪一次普通归还，不另起归还线程。没有输入时也继续检查。首次未完成回显原序号和消息体，同一事务在途补发只登记序号。最终回执补入重放记录，归并的所有序号使用同一结果 |
+| [控制协议](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 追加 `ReleasePending` 帧，既有编号不变。按原会话、首发序号、连接和完整消息体核对，无补发配置时仍支持进度。每张卡最多一次进度，暂停该卡补发并保存已发送范围。其他卡仍可按时补发。最终结果须来自该连接真正发送过的序号，进度不延长总时限 |
+| [主机检查](../../test/distributed/release_progress_check.cpp)，C++ 和[报告核对](../../test/distributed/run_release_progress.py)，Python | `--release-progress-only --build <已有产物目录>` 驱动 4 例完成句柄和 11 例双连接检查。`--fixtures-only` 单独检查 18 份模拟报告 |
+
+Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。现有协调器仍按同组事务串行下发，最终归还保留设备同步，端到端交错执行及其收益尚未验证。当前事件循环在进行中时最多等待约 1 毫秒再检查一次，遇到半帧时短暂退让，不在空闲无归还任务时轮询。

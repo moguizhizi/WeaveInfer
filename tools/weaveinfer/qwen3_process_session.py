@@ -203,7 +203,7 @@ class Qwen3ProcessSession:
         self.devices = device_ids
         family = model_backend(self.model)
         self._dense_qwen35 = family == QWEN35_BACKEND  # 模型配置决定协议能力，不能按返回的后端名放宽检查。
-        self.backend = qwen35_backend(device_ids) if self._dense_qwen35 else family  # 绑定预期的卡数与执行路径。
+        self.backend = qwen35_backend(device_ids, cuda_graph=cuda_graph) if self._dense_qwen35 else family  # 绑定预期的卡数与执行路径。
         if worker_restart_limit is not None or worker_restart_interval_ms is not None:
             worker_recovery.validate(worker_restart_limit, worker_restart_interval_ms)
             if not self._dense_qwen35:
@@ -228,9 +228,9 @@ class Qwen3ProcessSession:
             self._schedule_flags += ["--scheduling-policy", scheduling_policy,
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
-        if self._dense_qwen35 and (cuda_graph or custom_allreduce or
+        if self._dense_qwen35 and (custom_allreduce or
                 page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
-            raise ValueError("Qwen3.5 process requires FP16 Eager, page=128, tokens=2048")
+            raise ValueError("Qwen3.5 process requires FP16, page=128, tokens=2048 and no custom allreduce")
         self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
         if (type(snapshot_pages) is not int or
                 (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or
@@ -361,7 +361,7 @@ class Qwen3ProcessSession:
         with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(frame, ensure_ascii=False) + "\n")
         if worker_recovery.check_transition(self.ready, frame, self.worker_recovering):
-            check_qwen35_process(frame, self.devices, self._process.pid, live=True, utilization=self.utilization,
+            check_qwen35_process(frame, self.devices, self._process.pid, cuda_graph=self.cuda_graph, live=True, utilization=self.utilization,
                                   online=self.online, chunked_prefill_size=self.chunked_prefill_size,
                                   max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
                                   initial_workers=self._initial_workers)
@@ -484,9 +484,12 @@ class Qwen3ProcessSession:
                     any(type(value) is not int for value in actual.values()) or
                     report.get("continuous_batching") != 1))):
                 raise RuntimeError("Qwen3.5 prefix cache configuration mismatch")
-        if self._prefix_options is not None:
-            if report.get("execution") != "eager" or key in report:
-                raise RuntimeError("invalid Qwen3.5 prefix execution mode")
+        if self._dense_qwen35:
+            # 会话图随模型持有。混排等批次可能执行 Eager，不能用输出长度推断图回放次数。
+            expected = "decode_cuda_graph" if self.cuda_graph else "eager"
+            required = self.cuda_graph or self._prefix_options is not None or len(self.devices) > 1
+            if key in report or report.get("execution", None if required else "eager") != expected:
+                raise RuntimeError("invalid Qwen3.5 execution mode")
             return
         if not self.cuda_graph and not self.custom_allreduce and not self.prefix_cache and key not in report:
             return  # Eager 客户端兼容旧原生报告；Graph 必须具有执行证据。
@@ -666,7 +669,7 @@ class Qwen3ProcessSession:
                         raise RuntimeError(f"invalid TP{len(self.devices)} KV capacity")
                 workers = self.ready.get("workers", [])
                 if self._dense_qwen35:
-                    check_qwen35_process(self.ready, self.devices, self._process.pid, live=True,
+                    check_qwen35_process(self.ready, self.devices, self._process.pid, cuda_graph=self.cuda_graph, live=True,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,
                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
@@ -854,8 +857,8 @@ class Qwen3ProcessSession:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
                         (self._restart_limit is None and result.get("workers") != self._workers) or
-                        (self._dense_qwen35 and len(self.devices) > 1 and (
-                            result.get("execution") != "eager" or any(
+                        (self._dense_qwen35 and (self.cuda_graph or len(self.devices) > 1) and (
+                            result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager") or any(
                                 type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 _check_kv_rejection(result, request, capacity)
@@ -1007,7 +1010,7 @@ class Qwen3ProcessSession:
                     for name in ("worker_epoch", "initial_workers", "worker_restart_limit", "worker_restart_interval_ms"):
                         if not worker_recovery.same(self.shutdown.get(name), self.ready.get(name)):
                             raise RuntimeError("worker recovery changed during shutdown")
-                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
+                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, cuda_graph=self.cuda_graph, live=False,
                                         initial_workers=self._initial_workers,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,

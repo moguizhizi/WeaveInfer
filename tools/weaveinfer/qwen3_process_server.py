@@ -480,7 +480,8 @@ class ChatService:
         try:
             if self._dp_identity and job.reservation is None:
                 job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
-            identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
+            identified = (self._direct or self._dp_identity or getattr(self.session, "_dense_qwen35", False)
+                          or getattr(self.session, "backend", None) == QWEN35_BACKEND)
             extra = {"_uuid": job.internal_uuid} if identified else {}
             if job.payload.get("priority", 0):
                 extra["priority"] = job.payload["priority"]
@@ -947,6 +948,7 @@ def main():
     parser.add_argument("--model-name", default="qwen3")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
+    parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 仅支持 TP1")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
@@ -977,7 +979,7 @@ def main():
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
-                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization,
+                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
                                 online=True, max_batch=args.max_batch,
                                 max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,

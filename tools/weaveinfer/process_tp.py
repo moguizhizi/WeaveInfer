@@ -232,7 +232,8 @@ class ProcessTPModel:
                 raise ValueError('invalid Qwen3.5 replica assignment')
             if getattr(args, 'enable_cpu_weight_offload', False) or configuration(args):
                 raise ValueError('Qwen3.5 process TP does not support weight offload')
-            self.backend = qwen35_backend([int(d) for d in self.devices.split(",")])
+            self.backend = qwen35_backend([int(d) for d in self.devices.split(",")],
+                                          cuda_graph=getattr(args, "cuda_graph", False))
         self._text_config = text_config(self.config)  # 嵌套文本词表与视觉配置分开校验。
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
         worker = native_binary(getattr(args, 'tp_worker', ''), 'weaveinfer_tp_worker')
@@ -289,7 +290,7 @@ class ProcessTPModel:
                 for key in ('WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR', 'WEAVEINFER_QWEN35_INDEX_TRACE_DIR',
                             'WEAVEINFER_QWEN35_RELEASE_TRACE_DIR', 'WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR',
                             'WEAVEINFER_QWEN35_KV_TRACE_DIR', 'WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR',
-                            'WEAVEINFER_QWEN35_CONV_TRACE_DIR'):
+                            'WEAVEINFER_QWEN35_CONV_TRACE_DIR', 'WEAVEINFER_QWEN35_GRAPH_TRACE_DIR'):
                     if environment.get(key):
                         folder = Path(environment[key]) / self.output.parent.name / self.output.name
                         folder.mkdir(parents=True, exist_ok=True)

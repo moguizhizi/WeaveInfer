@@ -141,7 +141,7 @@ def probe(args, directory, row, *, peer=False):
     return generate(args, directory, row, DEVICE[row["case"]], "0")
 
 
-def generate(args, directory, row, shape, devices, *, sums=False):
+def generate(args, directory, row, shape, devices, *, sums=False, peer_mode=None):
     """/** 两次生成共用同一输入、设备顺序及分块设置，分别保留两组进程的原始日志。 */"""
     from transformers import AutoTokenizer
 
@@ -168,12 +168,15 @@ def generate(args, directory, row, shape, devices, *, sums=False):
                         WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
         if sums:
             settings["WEAVEINFER_QWEN35_DECODE_SUM_DIR"] = str(path)
+        if peer_mode and flag:
+            settings["WEAVEINFER_QWEN35_TEST_GRAPH_PEER"] = peer_mode
         env.update(settings)
         row[label] = dict(command=shlex.join(cmd), environment=settings)
         with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:
             with case_process(cmd, stdout=stdout, stderr=stderr, env=env) as proc:
                 row[label]["exit_code"] = wait_case(proc, 600)
-        require(row[label]["exit_code"] == 0, f"{label} process exit")
+        expected = int(flag and peer_mode == "missing")
+        require(row[label]["exit_code"] == expected, f"{label} process exit")
     return request, vocab, tokenizer.decode
 
 

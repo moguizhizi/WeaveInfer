@@ -2179,3 +2179,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 生命周期](../../include/distributed/request_lifecycle.h)在连续调度的首次申请期间保留等待状态并跟踪在途分配，确认成功才能进入运行。若申请期间已取消或到期，成功的分配转入归还，明确没有占用的申请直接完成收尾。此时不触发抢占，也不发送多余归还。
 - [C++ 连续调度](../../src/distributed/generation_round.cpp)将明确未占槽的请求放回[原等待索引](../../include/distributed/admission_queue.h)，保留 UUID、代次、优先级、原序号、累计等待、截止时间和原有保护。本轮不扣计算预算，已有任务继续计算。普通归还或抢占释放经全部核验后才重新评估等待项。若没有任何已知持有者，按组级资源账目异常处理，禁止空转。独立调用者收到明确忙碌回执，自行决定何时重新发起申请。
 - [Python 合成回执检查](../../test/distributed/run_begin_rejection.py)通过后台入口的 `--begin-rejection-only` 和 `--fixtures-only` 运行。[C++ 主机及真实进程检查](../../test/distributed/begin_rejection_check.cpp)分别验证原顺序、取消、无归还来源和单槽 TP1、TP2 的原进程续算与重新申请。用例总数为 17 个合成、26 个主机、7 个设备，验收各自独立。见 [TP-04S4e](../../project/TODO.md#tp-04s4e) 至 [TP-04S4h](../../project/TODO.md#tp-04s4h)。
+
+<a id="batch-input-rejection"></a>
+
+### 7.63 单卡批次中独立拒绝未执行的输入
+
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)在 C++ 中先核实全批身份、上下文、位置及采样步。仅普通单卡多请求批次中超出已知输入或合法分块范围的 Prefill 行允许单独拒绝。拒绝行不提交设备计算、不新增页、不写缓存、不占分数行。例子中 A、B、C 都要采样，B 越界时 A、C 分别使用第 0、1 行分数，仍写自己的结果槽。
+- [Worker](../../src/distributed/executor_worker.cpp)和[批次完成处理](../../src/distributed/executor_batch.h)用 C++ 逐项检查请求级错误类别、未写入声明、原始代次与原占用。完整校验后只采样成功行。拒绝行不消耗随机数。全部被拒绝时不读取分数。末行被拒绝也能携带批末可用页数。
+- [进程通信](../../src/distributed/executor_protocol.h)保留成功帧格式。拒绝项以小端标记 `BRI1`、原计划、词表大小、已有占用、带长度的诊断和可选末项页数表示，固定语义为请求级 `INVALID_ARGUMENT`。仅[普通批次入口](../../src/distributed/process_group.cpp)启用单卡解码。多卡、提前续算、复合窗口或结果不明仍按原故障边界处理。
+- [C++ 连续调度](../../src/distributed/generation_round.cpp)核实整批后对被拒绝的请求保留旧进度，按已裁定的终止原因收尾，新发现的拒绝记为错误。原资源经归还确认后才重新计入可用量。同批其他请求继续交付。
+- [Python 证据检查](../../test/distributed/run_input_rejection.py)和[C++ 主机及设备检查](../../test/distributed/input_rejection_check.cpp)由后台入口 `--input-rejection-only` 分别执行。合成帧 24 项，主机 23 项，单卡进程 1 项。验证范围见 [TP-04B10b](../../project/TODO.md#tp-04b10b) 至 [TP-04B10e](../../project/TODO.md#tp-04b10e)。

@@ -1470,9 +1470,10 @@ void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
+ * @param draws 四行图专项使用独立随机流，第二个请求保持贪心以检查混合采样。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
-              const std::string &exitMode = "", bool shared = false) {
+              const std::string &exitMode = "", bool shared = false, bool draws = false) {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
@@ -1516,6 +1517,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
         // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
+        if (draws && key.uuid.front() != 2)
+            cmd.sampling = {0.75, 32, 0.875, uint32_t(key.uuid.front()) * 17u};
         if (!four && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         if (shared) {
             cmd.restoreLimit = 128;
@@ -1812,10 +1815,10 @@ int main(int argc, char **argv) {
             std::cout << "QWEN35_PAGE_PASS " << name << '\n';
             return 0;
         }
-        if (argc == 6 && std::string(argv[1]) == "--decode-four") {
+        if (argc == 6 && (std::string(argv[1]) == "--decode-four" || std::string(argv[1]) == "--draw-four")) {
             const std::string mode = argv[2];
             Check(mode == "exact" || mode == "padded", "invalid four-row mode");
-            Exercise(argv[3], argv[4], argv[5], false, mode + "_four");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_four", false, std::string(argv[1]) == "--draw-four");
             std::cout << "QWEN35_FOUR_PASS " << mode << '\n';
             return 0;
         }

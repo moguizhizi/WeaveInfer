@@ -101,7 +101,10 @@ def run_checks(args, directory, row, *, four=False):
         cmd = [str(build / "weaveinfer_qwen35_index_check")]
         settings = {}
         if args.model:
-            cmd += ["--decode-four" if four else "--decode-pair", label, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
+            option = "--decode-four" if four else "--decode-pair"
+            if four and row["case"] == "random_four":
+                option = "--draw-four"
+            cmd += [option, label, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
                     str(path / "results.txt")]
             settings.update(WEAVEINFER_QWEN35_GRAPH_TRACE_DIR=str(path), WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path),
                             WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",

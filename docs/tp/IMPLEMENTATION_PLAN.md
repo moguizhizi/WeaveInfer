@@ -2587,3 +2587,9 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ GPU Worker](../../src/distributed/executor_worker.cpp)在前一轮本卡样本就绪后复核设备结果槽，合并撤销、到期和 EOS。此时各卡可能收到不同的撤销消息。[CUDA Runtime 与 NCCL](../../src/distributed/worker_collective.h)借用上一步已用完的词表汇总区，对每个原始行的一个有效标记取最小值。包括本卡全部跳过的情况，所有参与卡得到相同排列后才能执行依赖这些行的集合通信。只在已提交的多卡续算中协商一次，普通首轮不增加屏障。
 - 开始协商后到达的撤销由协调器在交付前复核。已执行的失效行仍要确认本卡占用和收尾，不推进输出。首轮按已确认的共同规格选图，续算行可能缩减，沿用 Eager 路径。
 - [Python 后台入口](../../test/distributed/run_tp_window.py)通过 --tp-window-only 区分 [C++ 主机协议](../../project/TODO.md#tp-04o2f)、[合成记录判读](../../project/TODO.md#tp-04o2g)与[常驻设备对照](../../project/TODO.md#tp-04o2h)。排队记录只能证明提前接收，性能收益须另行测量。
+
+### 7.110 副本启动选档与最小分块重试
+
+- [C++ 协调器](../../tools/src/tp_generate.cpp)把同一副本的有序设备快照传给[公共选择器](../../include/distributed/startup_schedule.h)。每张卡按自身型号和总显存分别选档，再分别取并发数与每轮预算的最小值。独立副本各自计算。显式配置优先，硬件初值仍须通过本组各卡实际加载和预热。
+- [C++ 生成流程](../../src/distributed/process_generation.cpp)加载后核对一个最小 Prefill 块和其余槽各一步 Decode 的总预算。若要重算，协调器记录执行器要求的最小块长，先调整自动项，再按原设备重建。后续工作区不足时不越过这个下限。显式参数冲突或重复报告相同缺口时停止重试。
+- [Python 服务适配](../../tools/weaveinfer/qwen3_process_chat.py)按回执顺序核对调整原因、组内进程身份和最低预算，不从错误字符串解析块长。推理轮次不新增状态查询。后台入口 --replica-schedule-only 分别覆盖 [C++ 选择](../../project/TODO.md#tp-04ae2a)、[模拟应答](../../project/TODO.md#tp-04ae2b)和[启动实测](../../project/TODO.md#tp-04ae2c)。

@@ -16,6 +16,8 @@ struct GenerationResult {
     std::string finishReason;       ///< 生命周期首次裁决的原因，包括超时和取消。
     bool admitted = true;           ///< 初次等待期间已结束时为假。抢占后仍保留首次准入事实。
     uint32_t restoredTokens{}; ///< 最近一次实际准入确认的前缀长度，包含抢占前已接受并用于重建的输入。
+    uint64_t interruptedGeneration{}; ///< 非零表示该代在组故障时终止，不得重放已经交付的输出。
+    uint64_t cleanupGeneration{}; ///< 非零表示该代进入收尾后组失效，原原因保留，清理另报。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -37,6 +39,8 @@ struct GenerationEvents {
     std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
     /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
     std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
+    std::function<bool()> groupFailed; ///< 仅启用整组重建时提供，区分已确认的组失效与本地交付异常。
+    std::function<bool(uint32_t)> noOutput; ///< 由同一控制线程核对服务侧提交尚未交付任何 Token。未知时禁止重算。
 };
 
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
@@ -190,6 +194,14 @@ public:
     bool CancelWaiting(uint32_t sequence, const GenerationEvents *events = nullptr);
     /** 一次调度只推进一轮。仅在等待或运行集合非空时调用，失败时隔离未确认的资源。 */
     void Advance(const GenerationEvents &events);
+    /** 仅已确认进程组故障、并完整保留请求与交付记录时允许进入重建。 */
+    bool Interrupted() const { return interrupted; }
+    /**
+     * 在旧组回收和新组加载全部通过后接收原控制线程保管的请求，不重发旧批次。
+     * @param old 已完成故障分类的旧会话。转交一次后不可再使用。
+     * @param events 新组的服务回调，按原提交序号交付已终止请求。
+     */
+    void RecoverFrom(ProcessGeneration &old, const GenerationEvents &events);
     /** 包含本轮未选中的运行请求。等待与收尾不占运行名额。 */
     size_t RunningCount() const {
         return std::count_if(running.begin(), running.end(), [](const auto &entry) {
@@ -246,6 +258,9 @@ private:
         uint32_t residentTokens{};    ///< 本代各卡已证实占页的输入位置数。迟到计算也计入，撤销未执行行不计，抢占归还后清零。
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
     };
+    bool interrupted{}; ///< 仅在故障分类完成后置位，移交至新组时清除，旧会话始终禁止执行。
+    AdmissionTicket::Clock::time_point interruptedAt{}; ///< 进入等待重建的时刻，用于累计可重算请求的等待时长。
+    void InterruptRound(const GenerationEvents &events);
     AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
     using Requests = std::map<uint64_t, Waiting>;
     Requests waiting; ///< 按副本首次入队号查找唯一请求记录。

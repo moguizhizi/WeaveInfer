@@ -37,6 +37,10 @@ class GenerationRejected(RuntimeError):
         super().__init__(report.get("error", "generation rejected"))
 
 
+class GenerationInterrupted(GenerationRejected):
+    """/** 故障前的生成被中断，原始回执记录已输出的步骤。已恢复的会话仍可接单。 */"""
+
+
 class GenerationCancelled(GenerationRejected):
     """当前请求已在计算边界取消并释放 KV，模型和 worker 继续驻留。"""
 
@@ -386,9 +390,14 @@ class Qwen3ProcessSession:
         # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
         if self.worker_recovering:
             raise RuntimeError("unexpected response during worker recovery")
-        if (self._restart_limit is not None and result.get("event") == "result" and
-                not worker_recovery.same(result.get("workers"), self._workers)):
-            raise RuntimeError("wrong worker generation in response")
+        if result.get("event") == "result":
+            if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
+                raise RuntimeError("wrong worker generation in response")
+            worker_recovery.check_outcome(result, self.ready.get("worker_epoch"))
+            if "worker_recovery" in result:
+                detail = {key: result[key] for key in ("id", "uuid", "worker_recovery", "finish_reason")}
+                with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps(dict(detail, event="request_recovery")) + "\n")
         if result.get("event") == "result" and result.get("reusable") is True:
             decodes = None
             if result.get("status") == "PASS":
@@ -831,6 +840,9 @@ class Qwen3ProcessSession:
                 _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
+                if ("worker_recovery" in result and result.get("status") == "FAIL" and
+                        (result.get("request") != request or not _valid_stopped_progress(result, request))):
+                    raise RuntimeError("invalid interrupted generation progress")
                 _check_kv_growth(result, request, self.ready.get("kv_capacity"))
                 _check_timeout(result, request, _deadline_ns)
                 if self.ready.get("continuous_batching"):
@@ -876,6 +888,8 @@ class Qwen3ProcessSession:
             if result["status"] == "FAIL":
                 if result.get("cancelled") is True:
                     raise GenerationCancelled(result)
+                if result.get("error") == worker_recovery.INTERRUPTED:
+                    raise GenerationInterrupted(result)
                 if result.get("finish_reason") == "timeout":
                     raise GenerationTimedOut(result)
                 raise GenerationRejected(result)

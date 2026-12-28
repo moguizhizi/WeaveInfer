@@ -177,7 +177,8 @@ class WaitingSubmissions {
     ServiceIO &socket;                  ///< 借用外层会话的非阻塞通信线程，析构前不关闭连接。
     ProcessGeneration &executor;        ///< 持有请求及其输入，只有正式准入时才申请设备资源。
     const Json::object &report;         ///< 启动时确认的后端和 Worker 身份，响应时逐项复制。
-    std::map<uint32_t, Json> envelopes; ///< 连续批处理保留原消息到最终回执，单项调用取出时交给外层。
+    std::map<uint32_t, Json> local; ///< 单次服务或控制检查使用的原始消息。
+    std::map<uint32_t, Json> &envelopes; ///< 有重建能力时借用协调器保存的原始消息，最终交付后才移除。
     GenerationEvents events; ///< 仅连续批处理使用。回调借用外层服务的逐请求输出对象。
 
     /** 本请求从未提交给 Worker，无需查询或回收正在执行的其他请求。 */
@@ -217,14 +218,15 @@ class WaitingSubmissions {
     }
 
 public:
-    WaitingSubmissions(ServiceIO &io, ProcessGeneration &generation, const Json::object &metadata)
-        : socket(io), executor(generation), report(metadata) {}
+    WaitingSubmissions(ServiceIO &io, ProcessGeneration &generation, const Json::object &metadata,
+                       std::map<uint32_t, Json> *pending = nullptr)
+        : socket(io), executor(generation), report(metadata), envelopes(pending ? *pending : local) {}
 
     /** 借用尚未交付最终响应的消息，禁止在跨轮计算中保存引用。 */
     const Json &Message(uint32_t id) const { return envelopes.at(id); }
 
     /** 由服务入口提供逐请求输出处理。收尾成功后才解除原消息的持有关系。 */
-    void EnableRounds(GenerationEvents handlers) {
+    void EnableRounds(GenerationEvents handlers, ProcessGeneration *previous = nullptr) {
         if (!handlers.done) throw std::logic_error("missing round delivery");
         events = std::move(handlers);
         events.wake = socket.Signal();
@@ -238,6 +240,7 @@ public:
             done(id, result, error);
             envelopes.erase(id);
         };
+        if (previous) executor.RecoverFrom(*previous, events);
     }
 
     /** 仅在控制线程处理完整生成帧。校验失败不影响已有队首，也不消耗设备资源。 */

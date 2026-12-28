@@ -600,6 +600,7 @@ bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
             request.GroupReleased(end.key);
         } catch (...) {
             if (released) throw;
+            if (events.groupFailed && events.groupFailed()) throw;
             cleanupError = std::current_exception();
             request.GroupLost();
             last.emplace(request);
@@ -857,10 +858,105 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         uncertain = false;
     } catch (...) {
         nextRound.clear();
-        if (uncertain)
+        if (uncertain && !delivery && !cleanupError && events.groupFailed && events.groupFailed())
+            InterruptRound(events);
+        else if (uncertain)
             for (auto &entry : running) entry.second.request.GroupLost();
         throw;
     }
+}
+
+/**
+ * 故障边界只保留控制线程已核实的进度。输出记录或完整输入无法核实时不重算。
+ * @param events 持有服务交付证据。旧组仍可能占有资源，不能在这里增加可用额度。
+ */
+void ProcessGeneration::InterruptRound(const GenerationEvents &events) {
+    const auto intact = [&](const Waiting &item) {
+        const auto &request = item.request;
+        return request.Reason() == FinishReason::NONE && request.CurrentPhase() != Phase::Decode &&
+               request.Counts().generated == 0 && item.result.tokenIds.empty() &&
+               request.PrefillEnd() == item.prompt.size() && !item.prompt.empty() &&
+               request.Key().generation != std::numeric_limits<uint64_t>::max() &&
+               events.noOutput && events.noOutput(item.sequence);
+    };
+    const auto now = AdmissionTicket::Clock::now();
+    // 抢占重排项不能按初次等待处理。已经有输出的历史不得经新组再次执行。
+    for (auto it = waiting.begin(); it != waiting.end();) {
+        auto current = it++;
+        auto &item = current->second;
+        if (!item.admission || intact(item)) continue;
+        queue.Remove(item.ticket, now);
+        positions.erase(item.sequence);
+        running.insert(waiting.extract(current));
+    }
+
+    interruptedAt = now;
+    for (auto &entry : running) {
+        auto &item = entry.second;
+        auto &request = item.request;
+        const auto key = request.Key();
+        if (request.Reason() != FinishReason::NONE) {
+            item.result.cleanupGeneration = key.generation;
+        } else if (!intact(item)) {
+            item.result.interruptedGeneration = key.generation;
+            item.error = "generation interrupted by worker group failure";
+        }
+        request.GroupLost();
+        request.Finish(FinishReason::ERROR);
+    }
+    interrupted = true;
+}
+
+void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEvents &events) {
+    RequireIdle();
+    if (!old.interrupted || !events.done || !loaded || lastOrder || !waiting.empty() ||
+        old.delivery || old.backend.ranks != backend.ranks || old.confirmed.vocab != confirmed.vocab ||
+        old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
+        throw std::logic_error("invalid generation handoff");
+    for (size_t i = 0; i < backend.ranks; ++i)
+        if (old.ResidentCapacity(i) != ResidentCapacity(i)) throw std::logic_error("changed recovery capacity");
+
+    // 完整移动排队、年龄、时限和保护索引。没有队列重建、重新编号或延长期限。
+    old.interrupted = false;
+    queue = std::move(old.queue);
+    positions = std::move(old.positions);
+    waiting = std::move(old.waiting);
+    lastOrder = old.lastOrder;
+    lastAdmission = old.lastAdmission;
+    for (auto it = old.running.begin(); it != old.running.end();) {
+        auto current = it++;
+        auto &item = current->second;
+        auto &request = item.request;
+        for (size_t rank = 0; rank < backend.ranks; ++rank) {
+            if (request.ResourceAt(rank) == RequestLifecycle::Resource::Unknown)
+                request.VerifiedReleased(request.Key(), rank);
+        }
+        if (request.Status() != RequestLifecycle::State::Finished)
+            throw std::logic_error("incomplete recovery cleanup");
+
+        if (!item.result.interruptedGeneration && !item.result.cleanupGeneration) {
+            auto fresh = request.RestartPrompt(item.prompt.size());
+            queue.Insert(item.ticket, old.interruptedAt);
+            if (!positions.emplace(item.sequence, current->first).second)
+                throw std::logic_error("duplicate submission during recovery");
+            if (!waiting.emplace(current->first, Waiting{item.sequence, std::move(fresh), std::move(item.prompt),
+                    std::move(item.options), std::move(item.ticket), {}, item.admission}).second)
+                throw std::logic_error("duplicate prompt during recovery");
+            old.running.erase(current);
+            continue;
+        }
+        if (request.Reason() == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
+        if (request.Reason() == FinishReason::TIMEOUT) item.error = "request deadline exceeded";
+        if (request.Reason() == FinishReason::ERROR && item.error.empty()) item.error = "generation failed";
+        old.Deliver(old.running, current->first, &events);
+    }
+    // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
+    for (auto it = waiting.begin(); it != waiting.end();) {
+        auto current = it++;
+        if (events.cancelled && events.cancelled(current->second.sequence))
+            FinishWaiting(current->first, FinishReason::CANCELLED, &events);
+    }
+    RefreshDeadlines(events);
 }
 
 } // namespace weaveinfer::distributed

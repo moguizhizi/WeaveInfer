@@ -371,6 +371,25 @@ public:
     }
 
 private:
+    friend class ProcessGeneration; ///< 只有控制线程核实旧组退出及服务交付记录后，才能为原始输入建立新代。
+
+    /**
+     * 在旧组完全退出、新组重新核验成功后，为未产生输出的原始输入建立新一代执行记录。
+     * 只从已隔离且完成清理的旧执行记录继承 UUID 和输入长度，不复用在途区间或设备位置。
+     * @param input 原始输入实际保留的 Token 数。执行器另行核对故障前没有任何对外交付。
+     * @return 处于等待状态的全新执行记录。旧代仍保留自己的终止原因，禁止再次执行。
+     */
+    RequestLifecycle RestartPrompt(size_t input) const {
+        Require(State::Finished);
+        if (reason != FinishReason::ERROR || input != promptLength || progress.generated ||
+            key.generation == std::numeric_limits<uint64_t>::max())
+            throw std::logic_error("unsafe prompt recovery");
+        RequestLifecycle replacement(key.uuid, resources.size(), input);
+        replacement.key.generation = key.generation + 1;
+        replacement.Enqueue();
+        return replacement;
+    }
+
     /** 协调器按当前代次跟踪本卡的分配应答和回收进度，不持有 Worker 的物理资源。 */
     struct WorkerResource {
         Resource status{Resource::Unallocated}; ///< 已确认的状态，故障后需核实才能离开 Unknown。

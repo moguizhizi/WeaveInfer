@@ -80,3 +80,36 @@ def check_transition(current, frame, recovering):
             not same(profiles(current), profiles(frame))):
         raise RuntimeError("worker recovery changed session capabilities")
     return True
+
+
+INTERRUPTED = "generation interrupted by worker group failure"
+
+
+def check_outcome(frame, epoch):
+    """/**
+     * 按接收顺序检查故障前提交的终止回执。正常重算成功沿用普通生成结果。
+     * @param frame 通过原请求编号和 UUID 核对的最终应答。
+     * @param epoch 已核验的新组尝试号，未启用重建时为 None。
+     */"""
+    if "worker_recovery" not in frame:
+        if frame.get("error") == INTERRUPTED:
+            raise RuntimeError("missing interrupted generation identity")
+        return
+    info = frame["worker_recovery"]
+    if (not isinstance(info, dict) or set(info) != {"kind", "generation", "worker_epoch"} or
+            type(epoch) is not int or epoch <= 0 or type(info["worker_epoch"]) is not int or
+            info["worker_epoch"] != epoch or frame.get("admitted") is not True or
+            frame.get("reusable") is not True or frame.get("event") != "result"):
+        raise RuntimeError("invalid worker recovery outcome")
+    generation = info["generation"]
+    if (not isinstance(generation, str) or not 1 <= len(generation) <= 20 or generation.startswith("0")
+            or not generation.isascii() or not generation.isdecimal() or int(generation) >= 1 << 64):
+        raise RuntimeError("invalid interrupted resource generation")
+    if info["kind"] == "interrupted":
+        if (frame.get("error") != INTERRUPTED or frame.get("finish_reason") != "error" or
+                frame.get("status") != "FAIL" or frame.get("cancelled") is not False):
+            raise RuntimeError("invalid interruption reason")
+    elif (info["kind"] != "cleanup" or frame.get("error") == INTERRUPTED or
+          frame.get("finish_reason") not in ("length", "eos", "error", "cancelled", "timeout") or
+          (frame.get("status") == "PASS") != (frame["finish_reason"] in ("eos", "length"))):
+        raise RuntimeError("invalid cleanup recovery reason")

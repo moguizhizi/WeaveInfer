@@ -16,6 +16,7 @@ class _Pending:
         self.uuid = message.get("uuid")  # 生成命令的内部请求标识，控制命令为空。
         self.deadline = time.monotonic() + timeout  # 绝对截止时间，收到中间事件不续期。
         self.events = queue.Queue()  # 单读者按线序接收 Token、负载和最终应答。
+        self.exposed = False  # 隔离事件到达时已在提交表内，只有这类请求可以收到重建后的故障回执。
         self.cancel_sent = False  # 仅调用线程置位，回调异常和外部取消共用一次通知。
 
 
@@ -114,6 +115,10 @@ class SessionResponses:
                 result = json.loads(self._exact(size))
                 if (isinstance(result, dict) and "id" not in result and "uuid" not in result and
                         result.get("event") in ("worker_group_unavailable", "worker_group_ready", "worker_group_failed")):
+                    if result["event"] == "worker_group_unavailable":
+                        with self._lock:
+                            for ticket in self._pending.values():
+                                ticket.exposed = True
                     self._observe(result)
                     continue
                 if not isinstance(result, dict) or type(result.get("id")) is not int:
@@ -123,6 +128,8 @@ class SessionResponses:
                 if ticket is None or result.get("uuid") != ticket.uuid:
                     raise RuntimeError("session response ID or UUID mismatch")
                 event = result.get("event")
+                if "worker_recovery" in result and (not ticket.exposed or not ticket.uuid or event != "result"):
+                    raise RuntimeError("unexpected worker recovery result")
                 if ticket.uuid is not None and event not in ("token", "load", "result"):
                     raise RuntimeError("unexpected generation event")
                 self._observe(result)

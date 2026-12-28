@@ -136,6 +136,13 @@ struct SessionOutput {
     uint64_t recorded{}; ///< 已保留的完整词表元素数，各请求分别限额。
 };
 
+/** 单个服务连接在组切换期间保管的主机记录，由调度线程独占。禁止移交旧组的通信对象和设备句柄。 */
+struct SessionHandoff {
+    std::map<uint32_t, Json> frames; ///< 原始生成消息，按连接内单调编号保留至最终响应。
+    std::map<uint32_t, SessionOutput> outputs; ///< 已交付的步骤与负载事件序号，恢复后不能重新从零发送。
+    std::unique_ptr<ProcessGeneration> previous; ///< 旧组隔离后的请求记录，仅在完整重建成功后转交一次。
+};
+
 /**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
  * @param executor 已加载模型的公共生成会话。
@@ -312,11 +319,12 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
  * @param socket 当前协调器独占的服务通信线程，重建时保留命令序号、收发队列和取消标记。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
- * @param rebuilt 已完成空闲组重建时只发送新组就绪事件，不重复初始握手。
+ * @param rebuilt 重建后只发送新组就绪事件，不重复初始握手。
+ * @param handoff 服务连接持有的跨组交付记录，不持有通信线程的回调。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
-           ServiceIO &socket, bool trace, Json::object &report, bool rebuilt) {
+           ServiceIO &socket, bool trace, Json::object &report, bool rebuilt, SessionHandoff &handoff) {
     group.WatchFailure(socket.NewGroupWatch());
     auto ready = report;
     ready["event"] = rebuilt ? "worker_group_ready" : "ready";
@@ -345,10 +353,17 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     if (group.State() != ProcessGroupState::Ready)
         throw std::runtime_error("worker group lost before ready: " + group.LastError());
     socket.Write(ready);
-    WaitingSubmissions waiting(socket, executor, report);
-    std::map<uint32_t, SessionOutput> outputs;
+    WaitingSubmissions waiting(socket, executor, report, &handoff.frames);
+    auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        if (report.count("worker_restart_limit")) {
+            events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
+            events.noOutput = [&](uint32_t id) {
+                const auto it = outputs.find(id);
+                return handoff.frames.count(id) && (it == outputs.end() || it->second.steps.empty());
+            };
+        }
         events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
@@ -400,6 +415,11 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
+            if (generated.interruptedGeneration || generated.cleanupGeneration) {
+                const auto gen = generated.interruptedGeneration ? generated.interruptedGeneration : generated.cleanupGeneration;
+                response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
+                    {"generation", std::to_string(gen)}, {"kind", generated.interruptedGeneration ? "interrupted" : "cleanup"}};
+            }
             if (frame["stream_load"].bool_value())
                 SendResidentLoad(socket, executor, frame, outputs[id].loadSequence, true);
             outputs.erase(id);
@@ -438,7 +458,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             socket.Write(std::move(response));
             socket.Finish();
         };
-        waiting.EnableRounds(std::move(events));
+        waiting.EnableRounds(std::move(events), handoff.previous.get());
+        handoff.previous.reset();
     }
     uint32_t shutdownId = 0;
     Json message;
@@ -852,18 +873,21 @@ int main(int argc, char **argv) {
         if (session) {
             ServiceIO socket(session->Descriptor(), cancellation ? cancellation->Descriptor() : -1);
             WorkerRebuilds recovery(options, restartLimit, restartInterval);
+            SessionHandoff handoff;
             if (restartLimit) report["initial_workers"] = report.at("workers");
             for (;;) {
                 try {
-                    Serve(group, *resident, legacy, socket, trace, report, recovery.Attempts() != 0);
+                    Serve(group, *resident, legacy, socket, trace, report, recovery.Attempts() != 0, handoff);
                     break;
                 } catch (const IdleGroupFailure &) {
-                    if (!restartLimit || legacy || !socket.Connected()) throw;
+                    if (!restartLimit || legacy || !socket.Connected() || resident->NextWaiting()) throw;
+                    resident->RequireIdle();
+                } catch (...) {
+                    // 只处理已完成请求分类的故障。协议、交付或本地调度异常不能触发批次重发。
+                    if (!restartLimit || legacy || !socket.Connected() || !resident->Interrupted()) throw;
                 }
 
-                // 只有服务线程尚未取走下一条命令时才到这里。旧组不再执行任何查询、卸载或请求。
-                if (resident->NextWaiting()) throw std::logic_error("worker recovery would lose waiting requests");
-                resident->RequireIdle();
+                std::unique_ptr<ProcessGeneration> replacement;
                 socket.Write(Json::object{{"event", "worker_group_unavailable"},
                     {"worker_epoch", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
                     {"reason", group.LastError()}});
@@ -876,7 +900,7 @@ int main(int argc, char **argv) {
                             a.cudaRuntimeVersion != b.cudaRuntimeVersion || a.ncclVersion != b.ncclVersion)
                             throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
                     }
-                    auto replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
+                    replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
                         acceptedChunk, utilization, accepted, admission, prefix);
                     replacement->RequireIdle();
                     if (replacement->RankFeatures() != resident->RankFeatures() ||
@@ -885,7 +909,6 @@ int main(int argc, char **argv) {
                     for (size_t i = 0; i < next.size(); ++i)
                         if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
                             throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
-                    resident = std::move(replacement);
                 };
                 try {
                     recovery.Restore(group, [&](auto delay) { return socket.WaitRebuild(delay); }, reload,
@@ -903,6 +926,9 @@ int main(int argc, char **argv) {
                     }
                     throw;
                 }
+                // 创建或握手失败仍可能重试。只有最后一次装载和组状态检查都成功，才转移请求。
+                if (resident->Interrupted()) handoff.previous = std::move(resident);
+                resident = std::move(replacement);
                 report["worker_epoch"] = int(recovery.Attempts());
             }
         } else {

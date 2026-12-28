@@ -2001,3 +2001,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [单卡及双卡](../../project/TODO.md#tp-04ar4b)先完成一轮生成，再让末卡退出。C++ 协调器负责整组替换和模型重载，Python 在故障期间检查拒绝接单，恢复后复用原连接提交相同请求。
 - [普通双副本](../../project/TODO.md#tp-04s10c)检查另一组能在重建期间持续生成，随后检查恢复组重新进入负载路由。用例显式选择重建间隔以观察隔离窗口，不设产品默认值。
 - Python 分别保存逐步输出、最终 Token、解码文本、候选证据、成员与清理记录。每个请求按 exact、top5、top5_near_tie 依次判断，身份或清理异常单独判失败。模拟模式只验证脚本与服务交接。
+
+<a id="worker-request-handoff"></a>
+
+### 7.43 Worker 组重建成功后的请求交接
+
+常驻 Qwen3.5 稠密进程后端启用[整组重建](#worker-recovery-service)后，仅在服务连接仍有效且进程组确认失败时交接请求。协议校验、调用方回调等局部异常不得触发旧批次重发。
+
+1. [C++ 生成调度](../../src/distributed/generation_round.cpp)隔离旧组未核实的资源。[控制线程](../../tools/src/tp_generate.cpp)在组切换期间保留原始提交、输出记录和负载序号。旧组全部退出、新组配置和各卡容量核验通过后才接管原队列、等待保护和绝对时限，重新执行准入检查。
+2. 未生成且原始输入完整、服务确认未交付的 Prefill 使用[原 UUID 的新执行记录](../../include/distributed/request_lifecycle.h)，资源代次递增，从输入起点重算。已输出的抢占重排请求、Decode 和输出情况不明的请求交付中断。收尾中的请求保留原原因，单独记录发生清理故障的代次。
+3. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)只为隔离时已登记的请求接受恢复回执。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)核对新组身份、资源代次和交付进度，保存请求级故障记录。[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将生成中断映射为 503，不把部分输出当作成功。
+4. [C++ 调度检查](../../project/TODO.md#tp-04as1a)、[Python 模拟协调器](../../project/TODO.md#tp-04as3a)和真实设备分别验收。重建期间及时处理取消与到期、最终失败时逐请求反馈分别见 [TP-04AS6](../../project/TODO.md#tp-04as6) 和 [TP-04AS7](../../project/TODO.md#tp-04as7)。

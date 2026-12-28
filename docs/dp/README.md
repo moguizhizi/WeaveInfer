@@ -22,7 +22,7 @@
 | 入口与配置 | 选择进程后端、规划副本与 GPU 分配 | Python；模型工厂创建副本池 | [util.py:691](../../tools/weaveinfer/util.py#L691)、[parallel_config.py:264](../../tools/weaveinfer/parallel_config.py#L264) |
 | 路由与队列 | 选择副本、固定请求归属、维护副本 FIFO 与执行位 | Python；在同一调度锁内登记预约 | [process_dp.py:459](../../tools/weaveinfer/process_dp.py#L459)、[process_dp.py:569](../../tools/weaveinfer/process_dp.py#L569) |
 | 副本监督 | 监视协调器退出和连接挂断，隔离故障并核实进程组回收 | Python 服务线程只观察连接事件，正式应答仍由会话读取 | [process_dp.py:367](../../tools/weaveinfer/process_dp.py#L367) |
-| 会话适配 | 启动独立原生协调器，传递请求及取消信号 | Python；通过 Unix socket 与 C++ 协调器通信 | [qwen3_process_session.py:183](../../tools/weaveinfer/qwen3_process_session.py#L183) |
+| 会话适配 | 启动独立原生协调器，传递请求及取消信号 | Python；通过 Unix socket 与 C++ 协调器通信 | [qwen3_process_session.py:187](../../tools/weaveinfer/qwen3_process_session.py#L187) |
 | 原生控制 | 管理 worker 进程组，执行 Prefill、采样、Decode 和请求结束 | C++；将前向工作提交给 GPU worker | [process_group.cpp:829](../../src/distributed/process_group.cpp#L829)、[qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80) |
 | GPU 计算 | 执行模型层计算并使用本副本 KV | CUDA C++；由原生执行器管理计算与同步 | [qwen3_layer.h:85](../../include/distributed/qwen3_layer.h#L85)、[qwen3_layer.h:89](../../include/distributed/qwen3_layer.h#L89) |
 | 负载反馈 | 校验原生 worker 的 KV 页统计，更新路由负载快照 | Python；使用原生统计，不以请求长度代替页占用 | [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)、[process_dp.py:446](../../tools/weaveinfer/process_dp.py#L446) |
@@ -64,7 +64,7 @@
 
 [协调器失联](../tp/IMPLEMENTATION_PLAN.md#dp-isolation)时，三种策略都剔除失联副本。只有仍在 Python 排队、尚未取得执行位的预约可以改派，保留原 UUID、取消关系与时限，调度记录保存原副本编号。已交付执行且结果不明的请求报告中断。健康检查通过 `replica_faults` 区分失联、完成回收与回收失败。无健康副本时拒绝新请求。
 
-常驻 Qwen3.5 稠密模型可在协调进程存活时[重建空闲 Worker 组](../tp/IMPLEMENTATION_PLAN.md#worker-recovery-service)。同时指定 `--worker-restart-limit` 和 `--worker-restart-interval-ms` 才启用。Python 在故障期间停止向该组派发，其他副本继续服务。仅在新组身份和容量核验通过后恢复路由。若原生协调器退出或会话失败，才按下面的副本策略处理。
+常驻 Qwen3.5 稠密模型可在协调进程存活时[重建 Worker 组](../tp/IMPLEMENTATION_PLAN.md#worker-recovery-service)并[按请求进度交接](../tp/IMPLEMENTATION_PLAN.md#worker-request-handoff)。同时指定 `--worker-restart-limit` 和 `--worker-restart-interval-ms` 才启用。Python 在故障期间停止向该组派发，其他副本继续服务。仅在新组身份和容量核验通过后恢复路由。若原生协调器退出或会话失败，才按下面的副本策略处理。
 
 普通进程 DP 支持[有限次重建](../tp/IMPLEMENTATION_PLAN.md#dp-recovery)。同时指定 `--dp-restart-limit` 和 `--dp-restart-interval-ms` 启用。前者是每个副本在本次服务期间可尝试重建的总次数，须为正整数。后者从旧组回收确认后计时，单位为毫秒，允许为零。未指定时维持故障隔离，单独配置一项会报错。重建不会重置已消耗的次数。仅对普通 DP 生效。
 

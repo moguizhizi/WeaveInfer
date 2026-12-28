@@ -89,6 +89,10 @@ elif [[ ${1:-} == --capacity-recheck-only ]]; then
     shift
     name=capacity_recheck
     runner=run_capacity_recheck.py
+elif [[ ${1:-} == --kv-inventory-only ]]; then
+    shift
+    name=kv_inventory
+    runner=run_kv_inventory.py
 elif [[ ${1:-} == --kv-safe-only ]]; then
     shift
     name=kv_safe

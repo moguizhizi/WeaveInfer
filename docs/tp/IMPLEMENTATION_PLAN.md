@@ -2119,3 +2119,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型前向](../../src/models/qwen3_5.cpp)沿用 CUDA C++ 归一化算子。在注意力前、MLP 前和 LM Head 前，通过[执行器](../../src/distributed/qwen35_executor.cpp)借用的诊断回调记录实际 FP16 输入输出和 FP32 权重。全注意力层分别记录 Q、K 向量，线性层记录 V 头共用向量。末次原地归一化前先保留选中的末行。
 - [C++ Worker](../../tools/src/tp_sum_trace.h)仅在多卡 Eager 归约诊断下开启 `WEAVEINFER_WORKER_NORM_TRACE=1`，与门控专项互斥。复用 7.53 的同流异步复制、命令级完成确认和容量限制，保存逐次归约计数。正常执行不绑定观察器。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--norm-only`。追加 `--fixtures-only` 运行 [NumPy 合成检查](../../project/TODO.md#tp-04c5a1)。[Python 设备专项](../../test/distributed/run_qwen35_norm.py)在正式进程退出后，独立解析原始模型文件，除线性 V 权重外均按 FP32 加一，逐卡核对实际权重。用嵌入归约结果和每次投影归约后的残差确定输入，再用单卡 PyTorch FP32 复算[完整隐藏向量归一化](../../project/TODO.md#tp-04c5a2)，结果舍入为 FP16。张量参考计算的非零误差记 WARNING。权重加载或数据依赖错误、记录缺失和额外归约均判失败。另按 7.51 检查协调器指令与生成结果。此项不覆盖逐头归一化输出。
+
+<a id="head-norm"></a>
+
+### 7.56 按全局头号核对 Q、K 和线性 V
+
+- [C++ 模型前向](../../src/models/qwen3_5.cpp)通过指令内回调提供本卡投影、旋转后的 Q、线性 V 的门控输入和实际输出。保留 CUDA C++ 的融合路径。门控前若数据尚未转置，按头借用有效前缀并跳过填充。[进程执行器](../../src/distributed/qwen35_executor.cpp)在缓存校验通过后从真实页表读取本轮每个位置的 K，覆盖直接写页的 Decode。
+- [C++ Worker](../../tools/src/tp_sum_trace.h)在已有多卡 Eager 归约诊断下设置 `WEAVEINFER_WORKER_HEAD_TRACE=1`，与 7.53、7.55 的额外采集模式互斥。记录层号、阶段、已提交归约次数和连续 FP16 形状。借用视图只用于同流复制，沿用有界缓冲区和原命令完成确认。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--head-norm-only`，追加 `--fixtures-only` 运行 [NumPy 合成检查](../../project/TODO.md#tp-04c5a3)。[Python 设备专项](../../test/distributed/run_qwen35_head_norm.py)使用单卡 PyTorch 和全宽权重对照各卡的 Q、K 和 Z 投影，再基于实际投影和门控前输入逐头复算归一化、部分旋转位置编码和 SiLU 门控。逐头报告误差，数值偏差保留 WARNING，证据不完整或布局、执行位置错误判失败。分别核对[普通分片](../../project/TODO.md#tp-04c5a4)和[复制 K 头](../../project/TODO.md#tp-04c5a5)，保留生成对照。

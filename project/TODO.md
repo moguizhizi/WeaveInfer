@@ -356,9 +356,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已确认按专家归属计算并回传，待实现 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认请求和缓存保留在归属卡，待实现 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
-| [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 隐藏向量已接逐卡对照，按头输出待补 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
+| [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
 | [TP-04C5a2](#tp-04c5a2) | [双卡完整隐藏向量归一化](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | 已接三处同输入单卡参考计算 | 待 TP2 设备验证 | 未验收 | 逐层检查注意力前、MLP 前及最终输出层前的实际位置 |
+| [TP-04C5a3](#tp-04c5a3) | [逐头证据与全局头号检查](../docs/tp/IMPLEMENTATION_PLAN.md#head-norm) | Python 合成两类头布局与 K 页 | 28/28 通过 | 验收成功 | 仅验等分、非均分、复制头和错误证据处理 |
+| [TP-04C5a4](#tp-04c5a4) | [TP2 逐头旋转与线性门控](../docs/tp/IMPLEMENTATION_PLAN.md#head-norm) | 已接正式前向与独立单卡对照 | 待设备验证 | 未验收 | 按全局头号核对 Q、实际写页 K 和门控后的 V |
+| [TP-04C5a5](#tp-04c5a5) | [TP2 复制 K 头单独验证](../docs/tp/IMPLEMENTATION_PLAN.md#head-norm) | 已接相同 K 头的双卡对照 | 待单 KV 头模型验证 | 未验收 | 同一全局 K 头须保留两卡各自的投影、写页和比较记录 |
 | [TP-04C5b](#tp-04c5b) | [15.5 归一化的同步边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接各层输入依赖和归约次数核对 | 待 TP2 设备验证 | 未验收 | 核对上游数据就绪后各卡独立推进，保留前后投影的必要通信 |
 | [TP-04C6](#tp-04c6) | [15.6 输入 Embedding 与 LM Head 的本卡存储](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lm-head-layout) | 已接无独立输出头时的绑定别名，待核对显存 | 待验证 | 未验收 | 核对实际显存分配，绑定且兼容时共用一份分片，未绑定时独立加载和管理 |
 | [TP-04C6a](#tp-04c6a) | [15.6 输入输出词表分片边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-tied-vocab) | 输入输出共用行映射，加载紧凑分片，填充路径待验证 | 待验证 | 未验收 | 核对输入输出的全局起点和有效行数，填充行不占用 Token ID |
@@ -2074,6 +2077,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c5a2"></a>
 
 **TP-04C5a2｜双卡完整隐藏向量归一化**　稠密 FP16 模型分别用 7、8、9 个输入位置执行 Prefill，各跟两次 Decode。每次记录两卡实际输入、模型执行时的权重和输出。用单卡单独复算每个位置，核对 [TP-04C5](#tp-04c5) 的全部权重和 [TP-04C5b](#tp-04c5b) 的归约顺序。逐头计算另验。
+
+<a id="tp-04c5a3"></a>
+
+**TP-04C5a3｜逐头证据与全局头号检查**　2026-12-28 [Python 专项](../test/distributed/run_qwen35_head_norm.py) 20261228T075259Z_qwen35_head_norm_1b35626e，覆盖全局头区间、按位置或按头读取、重复 K 头差异归属、旋转位置、无效填充和归约次序。另有 382 项兼容模拟。
+
+<a id="tp-04c5a4"></a>
+
+**TP-04C5a4｜TP2 逐头旋转与线性门控**　保留融合算子，分别用 7、8、9 个位置 Prefill 后连续 Decode 两步。对照实际 Q、K、Z 投影和逐头 RMSNorm 后的旋转或门控结果，生成另按三级规则核对。覆盖实际到达的布局，未执行的路径不计入结论。
+
+<a id="tp-04c5a5"></a>
+
+**TP-04C5a5｜TP2 复制 K 头单独验证**　[专项](../test/distributed/run_qwen35_head_norm.py)须使用全注意力仅一个 KV 头、Q 和线性 K 均能分给两卡的模型。核对报告中的 `replicated_k` 及每次两卡同头 `replica_k`、`replica_key`。常规多 KV 头模型不能覆盖本项。
 
 <a id="tp-04c5b"></a>
 

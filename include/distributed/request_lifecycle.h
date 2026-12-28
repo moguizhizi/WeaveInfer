@@ -356,7 +356,8 @@ public:
             })) return;
         // 先检查整个集合，防止发现未知占用前已经部分写入。已独立确认的卡不再归还。
         for (const auto &entry : resources)
-            if (entry.pending || (entry.status != Resource::InUse && entry.status != Resource::Released))
+            if (entry.pending || (entry.status != Resource::InUse && entry.status != Resource::Draining &&
+                                  entry.status != Resource::Released))
                 throw std::logic_error("incomplete group release");
         for (size_t rank = 0; rank < resources.size(); ++rank) {
             if (resources[rank].status == Resource::Released) continue;
@@ -396,9 +397,12 @@ private:
      */
     void PartialRelease(const RequestKey &ack, size_t rank) {
         const auto &entry = Match(ack, rank);
-        if (entry.pending || entry.status != Resource::InUse ||
+        const auto outstanding = [](const WorkerResource &card) {
+            return !card.pending && (card.status == Resource::InUse || card.status == Resource::Draining);
+        };
+        if (!outstanding(entry) ||
             std::none_of(resources.begin(), resources.end(), [&](const WorkerResource &other) {
-                return &other != &entry && other.status == Resource::InUse && !other.pending;
+                return &other != &entry && outstanding(other);
             }))
             throw std::runtime_error("invalid independent release receipt");
         Quiescent(ack, rank);

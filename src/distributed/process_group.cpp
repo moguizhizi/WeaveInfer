@@ -469,12 +469,15 @@ struct ControlAttempts {
 
     std::vector<size_t> frozen; ///< 各卡反馈进行中时已发出的序号个数，零表示仍允许补发。
 
+    std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
+
     /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
     void Progress(size_t rank, const Message &reply, uint64_t session) {
         if (target || sent.empty() || frozen.at(rank) || reply.payload != body)
             throw std::runtime_error("invalid release progress");
         Validate(reply, Kind::ReleasePending, session, sent.front());
         frozen[rank] = sent.size();
+        if (onDraining) onDraining(rank);
     }
 
     /**
@@ -677,6 +680,10 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
                         EncodeScheduledPlans(plans, graphs)};
     ControlAttempts attempts{sequence, policy, std::nullopt, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(size)};
+    attempts.onDraining = [&](size_t rank) {
+        // 本卡报告在途或归还后才会下发独立计算，故此时两个操作都尚未收齐整组回执。
+        window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
+    };
     const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
     std::vector<Message> releases(size), results(size);
     size_t released = 0, computed = 0;
@@ -736,6 +743,11 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
 
     ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
+    if (!target && progress) {
+        attempts.onDraining = [&](size_t rank) {
+            progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Draining});
+        };
+    }
     const auto end = attempts.next + std::chrono::milliseconds(timeoutMs);
     size_t completed = 0;
     auto replies = ReceiveGroup(watch, end, [&](size_t rank, const Message &reply) {

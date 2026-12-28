@@ -16,11 +16,14 @@ struct SchedulerWake {
     std::condition_variable available; ///< 只唤醒控制线程，通知本身不承载事件，不能视为资源归还。
 };
 
-/** 由通信线程核实且尚未由控制线程登记的单卡归还。只保留值，不持有请求对象。 */
+/** 通信线程按连接核实的单卡归还事件。进行中和最终确认共用有序队列，不持有请求对象。 */
 struct RankRelease {
     RequestKey key;  ///< 归还指令对应的请求 UUID 和资源代次，控制线程据此拒绝迟到回执。
     size_t rank;     ///< 已核对连接的组内编号，不依赖回执到达次序。
-    uint32_t vocab;  ///< 本卡最终回执中的词表大小，必须与当前加载记录相同。
+    uint32_t vocab;  ///< 最终回执中的词表大小，必须与加载记录相同。在途通知不携带词表，填零。
+    /** 本代归还只允许一次在途报告。确认后才可解除本卡占用。 */
+    enum class Stage { Draining, Released };
+    Stage stage = Stage::Released; ///< 通信线程按实际消息类型设置，末卡最终确认仍由整组结果交付。
 };
 
 /**
@@ -37,7 +40,7 @@ public:
         if (!wake) throw std::invalid_argument("missing scheduler signal");
     }
 
-    /** 交接已核实的本卡零占用。最后一张卡由整组结果交付，单卡事件不兑现整组预算。 */
+    /** 交接已核实的本卡进度或零占用。任一单卡事件都不能兑现整组预算。 */
     void PublishRelease(RankRelease record) {
         {
             std::lock_guard<std::mutex> lock(wake->mutex);

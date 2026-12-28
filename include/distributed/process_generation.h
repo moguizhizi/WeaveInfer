@@ -49,6 +49,8 @@ struct GenerationEvents {
     std::function<bool(uint32_t)> noOutput; ///< 仅启用重建时提供。核对服务侧提交从未交付 Token，未知时禁止重算。
     /** 控制线程已登记单卡最终归还。只供诊断，不能据此交付请求或增加副本可用额度。 */
     std::function<void(const RequestKey &, size_t)> rankReleased;
+    /** 控制线程已确认本代停止新提交且仍有在途访问。只供诊断，不改变额度和结束原因。 */
+    std::function<void(const RequestKey &, size_t)> rankDraining;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */

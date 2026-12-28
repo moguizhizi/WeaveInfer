@@ -87,10 +87,19 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
             throw;
         }
         receiving = false;
-        if (reclaiming && backend.ranks > 1) {
+        if (reclaiming) {
             // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
             for (const auto &ack : receipt.TakeReleases()) {
-                if (ack.vocab != confirmed.vocab || ack.rank >= backend.ranks)
+                if (ack.stage == RankRelease::Stage::Draining) {
+                    if (ack.vocab || ack.rank >= backend.ranks ||
+                        reclaiming->ResourceAt(ack.rank) != RequestLifecycle::Resource::InUse)
+                        throw std::runtime_error("invalid independent release progress");
+                    reclaiming->Draining(ack.key, ack.rank);
+                    if (events.rankDraining) events.rankDraining(ack.key, ack.rank);
+                    continue;
+                }
+                if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab ||
+                    ack.rank >= backend.ranks || backend.ranks == 1)
                     throw std::runtime_error("invalid independent release receipt");
                 reclaiming->PartialRelease(ack.key, ack.rank);
                 if (events.rankReleased) events.rankReleased(ack.key, ack.rank);

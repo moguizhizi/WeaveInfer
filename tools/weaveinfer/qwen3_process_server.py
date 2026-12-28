@@ -3,7 +3,7 @@
 
 import argparse
 import hmac
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +17,7 @@ import select
 import shlex
 import signal
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -154,6 +155,57 @@ class IncrementalTextDecoder:
         return delta
 
 
+class SubmissionHistory:
+    """/** 保存单个 HTTP 服务实例内的取消定位信息，由 ChatService 的条件锁串行访问。
+
+    最近的结束记录仅保存 UUID 与外部 ID。更早的提交只保留外部 ID 的歧义信息，
+    不让结束记录的淘汰使旧客户端误取消同名新请求。实例关闭时释放临时索引。
+    */"""
+
+    def __init__(self, capacity=4096):
+        self._capacity = capacity  # 内存中最多保留的结束记录数，按完成顺序淘汰。
+        self._recent = OrderedDict()  # 已结束提交的 UUID -> 外部 ID，不持有请求或生成结果。
+        # 空文件名表示 SQLite 私有临时库。只记录是否发生过多次提交，避免常驻所有历史请求。
+        self._index = sqlite3.connect("", isolation_level=None, check_same_thread=False)  # 服务独占，仅在条件锁内访问。
+        self._index.execute("CREATE TABLE submitted(id TEXT PRIMARY KEY, reused INTEGER) WITHOUT ROWID")
+        self._available = True  # 索引出错后只允许精确匹配，禁止用残缺记录推断目标唯一。
+
+    def contains(self, submission_id):
+        return submission_id in self._recent
+
+    def finish(self, job):
+        self._recent[job.internal_uuid] = job.id
+        if len(self._recent) > self._capacity:
+            self._recent.popitem(last=False)
+        if self._available:
+            try:
+                self._index.execute("INSERT INTO submitted VALUES (?, 0) ON CONFLICT(id) DO UPDATE SET reused=1",
+                                    (job.id,))
+            except sqlite3.Error:
+                self._available = False
+
+    def finished(self, request_id, submission_id, active):
+        """/** 精确标识失配时只查原提交。旧入口必须同时排除已淘汰的同名历史。 */"""
+        if submission_id is not None:
+            return self._recent.get(submission_id) == request_id
+
+        row = None
+        if self._available:
+            try:
+                row = self._index.execute("SELECT reused FROM submitted WHERE id=?", (request_id,)).fetchone()
+            except sqlite3.Error:
+                self._available = False
+        if not self._available:
+            raise HTTPError(503, "submission history unavailable; provide X-Submission-ID")
+        if row and (active or row[0]):
+            raise HTTPError(409, "ambiguous request ID; provide X-Submission-ID")
+        return bool(row) and request_id in self._recent.values()
+
+    def close(self):
+        self._available = False
+        self._index.close()
+
+
 class ChatService:
     """/** 按服务进程统计未结束请求。支持并发的会话直接转发，旧协议沿用有界队列。 */"""
 
@@ -181,6 +233,7 @@ class ChatService:
         self.max_inflight_requests = max_inflight_requests  # 全部副本共用，None 时不限制未结束请求数。
         self._jobs = {}  # 本服务持有的单次提交，外部 ID 仅用于当前活动记录的检索。
         self._inflight = set()  # 已占名额的内部 UUID，收到最终结果或提交前失败才移除。
+        self._history = SubmissionHistory()  # 结束记录和复用标记随服务实例销毁，由条件锁保护。
         self._active = {}  # 已转发或准备输入的请求，取消事件只通知对应调用者。
         self._queue = deque()  # 仅旧协议及未迁移的副本池使用，支持并发收发时保持为空。
         # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
@@ -239,7 +292,7 @@ class ChatService:
                 raise HTTPError(409, "request ID is already active or queued")
             if self.max_inflight_requests is not None and len(self._inflight) >= self.max_inflight_requests:
                 raise HTTPError(503, "in-flight request limit reached")
-            if job.internal_uuid in self._inflight:
+            if job.internal_uuid in self._inflight or self._history.contains(job.internal_uuid):
                 raise HTTPError(503, "internal request identity collision")
             if not self._direct:
                 waiting = (sum(item.reservation['state'] == 'queued' for item in self._jobs.values())
@@ -313,26 +366,39 @@ class ChatService:
             self.failure = f"cannot persist HTTP result: {error}"
             status, response = 503, error_body("cannot persist request result")
         job.status, job.response = status, response
+        self._history.finish(job)
         self._jobs.pop(job.id)
         self._inflight.remove(job.internal_uuid)
         job.done.set()
         self._condition.notify_all()
+
+    def cancel_submission(self, request_id, submission_id=None):
+        """/** 在同一临界区内核对提交身份和受理取消，返回 HTTP 状态及响应，不等待原生回执。 */"""
+        with self._condition:
+            job = self._jobs.get(request_id)
+            if self._history.finished(request_id, submission_id, job is not None):
+                return 200, dict(id=request_id, status="finished", cancellation_requested=False)
+            if job is None or (submission_id is not None and job.internal_uuid != submission_id):
+                raise HTTPError(404, "submission not found")
+            self.cancel(request_id, expected_job=job)
+            return 202, dict(id=request_id, cancellation_requested=True)
 
     def cancel(self, request_id, status=499, reason="request cancelled", *, expected_job=None):
         with self._condition:
             job = self._jobs.get(request_id)
             if job is None or (expected_job is not None and job is not expected_job):
                 return False
-            if not job.cancel.is_set():
-                job.cancel_status, job.cancel_reason = status, reason
-                job.cancel.set()
-                if status != 504:
-                    job.native_cancel.set()
-            if job.reservation is not None:
-                self.session._withdraw(job.reservation)
+            if job.cancel.is_set():
+                return True
+            job.cancel_status, job.cancel_reason = status, reason
+            job.cancel.set()
+            if status != 504:
+                job.native_cancel.set()
             if self._active.get(job.id) is not job:
                 self._queue.remove(job)
                 self._finish(job, job.cancel_status, error_body(job.cancel_reason))
+            elif job.reservation is not None:
+                self.session._withdraw(job.reservation)
             return True
 
     def health(self):
@@ -552,6 +618,8 @@ class ChatService:
         if (any(thread.is_alive() for thread in self._threads + relays)
                 or (self._deadline_thread is not None and self._deadline_thread.is_alive())):
             raise RuntimeError("scheduler did not stop within session timeout")
+        with self._condition:
+            self._history.close()
         if not self._threads:
             self.session.close()
         if self.failure is not None or self.session.state != "closed":
@@ -559,7 +627,9 @@ class ChatService:
 
 
 class ChatHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    """/** 每条连接只处理一次 HTTP 请求。可选中间回执和最终响应绑定同一个服务端提交。 */"""
+
+    protocol_version = "HTTP/1.1"  # 允许客户端明确请求 102 回执，不复用连接。
 
     def log_message(self, format, *args):
         pass  # 每个已提交请求单独保存 JSON，避免并发 stderr 混入文本输出。
@@ -568,14 +638,18 @@ class ChatHandler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(10)
 
-    def _reply(self, status, body, request_id=None):
+    def _submission_headers(self, job):
+        self.send_header("X-Request-ID", job.id)
+        self.send_header("X-Submission-ID", job.internal_uuid)
+
+    def _reply(self, status, body, job=None):
         data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
-        if request_id:
-            self.send_header("X-Request-ID", request_id)
+        if job is not None:
+            self._submission_headers(job)
         if status == 429:
             self.send_header("Retry-After", "1")
         self.end_headers()
@@ -608,7 +682,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
-            self.send_header("X-Request-ID", job.id)
+            self._submission_headers(job)
             self.end_headers()
             self._sse_data(chunk(dict(role="assistant", content="")))
 
@@ -642,7 +716,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             if started:
                 self._sse_data(dict(error=dict(job.response["error"], code=job.status)))
             else:
-                self._reply(job.status, job.response, job.id)
+                self._reply(job.status, job.response, job)
             return
         if not started:
             start()
@@ -675,9 +749,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             return self._reply(200, dict(object="list", data=[dict(id=service.model_name, object="model", owned_by="weaveinfer")]))
         if self.command == "DELETE" and self.path.startswith("/v1/requests/"):
             request_id = self.path[len("/v1/requests/"):]
-            if not service.cancel(request_id):
-                raise HTTPError(404, "request not active or queued")
-            return self._reply(202, dict(id=request_id, cancellation_requested=True))
+            keys = self.headers.get_all("X-Submission-ID", [])
+            if len(keys) > 1:
+                raise HTTPError(400, "only one X-Submission-ID is allowed")
+            status, body = service.cancel_submission(request_id, keys[0] if keys else None)
+            return self._reply(status, body)
         if self.command != "POST" or self.path != "/v1/chat/completions":
             raise HTTPError(404, "unknown endpoint")
         lengths = self.headers.get_all("Content-Length", [])
@@ -704,11 +780,22 @@ class ChatHandler(BaseHTTPRequestHandler):
             payload = json.loads(raw, object_pairs_hook=pairs)
         except (ValueError, UnicodeError, RecursionError) as error:
             raise HTTPError(400, "invalid JSON body") from error
+        receipts = self.headers.get_all("X-Request-Receipt", [])
+        if receipts and (receipts != ["1"] or self.request_version != "HTTP/1.1"):
+            raise HTTPError(400, "early receipt requires HTTP/1.1 and X-Request-Receipt: 1")
+        if "X-Submission-ID" in self.headers or len(self.headers.get_all("X-Request-ID", [])) > 1:
+            raise HTTPError(400, "only one external X-Request-ID may be specified")
         request_id = self.headers.get("X-Request-ID")
         job = service.submit(payload, request_id, authorization=self.headers.get_all("Authorization", []))
         try:
             if service._direct:
                 self.server.release_input(self.connection)
+            if receipts:
+                # 仅按需发送中间回执，在排队期间即可精确取消。最终 HTTP 状态仍由生成结果决定。
+                self.send_response_only(102, "Processing")
+                self._submission_headers(job)
+                self.end_headers()
+                self.wfile.flush()
             if payload.get("stream"):
                 return self._stream_reply(service, job)
             while not job.done.wait(0.05):
@@ -717,7 +804,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     return
                 if time.monotonic() >= job.deadline:
                     service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
-            self._reply(job.status, job.response, job.id)
+            self._reply(job.status, job.response, job)
         finally:
             if not job.done.is_set():
                 service.cancel(job.id, 499, "client disconnected", expected_job=job)

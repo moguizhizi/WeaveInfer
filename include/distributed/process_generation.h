@@ -121,6 +121,8 @@ struct GenerationBackend {
                                                   std::shared_ptr<BatchWindow>)> windowAsync;
     /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
+    /** 常驻服务初始化时交接排队、到期与取消事件。整组回执校验前不能使用任何已恢复状态。 */
+    std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> beginAsync;
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -292,7 +294,7 @@ private:
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
-    /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */
+    /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
     ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
     void FinishRound(const GenerationEvents &events);

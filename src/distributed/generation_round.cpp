@@ -89,15 +89,16 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
 
 /**
  * 严格核实本副本所有参与卡的初始化或归还证据。提交失败或回执不完整时隔离会话。
- * @param cmd 首块准入或已结束代次的归还命令。准入时仍在遍历等待队列，不能重入交接。
- * @param events 归还期间接收本副本的新事件，不重新组批。
+ * @param cmd 首块准入或已结束代次的归还命令。初始化前已将该请求移出等待队列。
+ * @param events 等待期间接收本副本的新事件，不重入组批或提前发布已恢复前缀。
  */
 ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     std::optional<ExecutorReply> reply;
-    if (!begin && events.wait && backend.releaseAsync) {
+    const auto &submitAsync = begin ? backend.beginAsync : backend.releaseAsync;
+    if (events.wait && submitAsync) {
         auto receipt = std::make_shared<WorkerReceipt>(events.wake);
-        auto pending = backend.releaseAsync(cmd, receipt);
+        auto pending = submitAsync(cmd, receipt);
         Await(events, *receipt);
         reply = pending.get();
     } else {
@@ -257,14 +258,17 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
             const auto init = Control(begin, events);
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
-            item.result.restoredTokens = init.computed;
-            if (init.computed) {
-                room.Restore(init.computed, init.sharedPages, available);
-                request.Restored(begin.key, init.computed);
+            if (init.computed) room.Restore(init.computed, init.sharedPages, available);
+            // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
+            if (Stopped(item, events)) {
+                room.HoldCancelledAdmission();
+                return true;
             }
+            item.result.restoredTokens = init.computed;
+            if (init.computed) request.Restored(begin.key, init.computed);
             plan(order, &available, nullptr);
             return true;
-        });
+        }, lastOrder);
         return selected;
     }
     throw std::logic_error("unreachable generation retry");

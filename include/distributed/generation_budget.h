@@ -79,7 +79,7 @@ enum class BudgetPoint {
 
 /**
  * 单个副本一次组批的共享预算。由协调器控制线程独占，不直接分配或释放设备资源。
- * 当前适用于所有必需 KV 池同页长、无共享前缀、每个活动请求独占一份模型状态的常驻路径。
+ * 必需 KV 池同页长，各活动请求独占一份模型状态，共享前缀按已确认的物理占用扣账。
  * 试算读取快照，只有确认的占用与选定的计划可扣账。发生抢占并确认归还后重新建账。
  */
 class GenerationBudget {
@@ -134,6 +134,14 @@ public:
         available.pages -= charge;
         free.pages -= charge;
         restored = end;
+    }
+
+    /** 初始化期间请求已结束。保留已领取的前缀、名额和状态槽，未发出计算不扣 Token。 */
+    void HoldCancelledAdmission() {
+        const AdmissionRoom held{1, 0, 0, 1};
+        if (!Available().Fits(held)) throw std::logic_error("missing cancelled admission slot");
+        free.Withhold(held);
+        restored = 0;
     }
 
     /** 返回准入可用量。运行请求仍可使用逻辑预留，普通候选和等待保护均不能重复占用。 */

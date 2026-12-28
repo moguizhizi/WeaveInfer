@@ -431,6 +431,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         if (diagnostics && std::string(diagnostics) == "1") {
+            events.rankReleased = [](const RequestKey &key, size_t rank) {
+                std::fprintf(stderr, "WEAVEINFER_RANK_RELEASED %s %llu %zu\n", RequestIdText(key.uuid).data(),
+                             static_cast<unsigned long long>(key.generation), rank);
+            };
             events.continuation = [](uint32_t id, const ExecutorCommand &cmd, bool adopted) {
                 const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
                 const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();

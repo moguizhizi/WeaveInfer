@@ -476,20 +476,28 @@ struct ControlAttempts {
         frozen[rank] = sent.size();
     }
 
-    /** 核对本卡实际发送范围，仅对有效的最终控制应答登记在途的重复序号。 */
-    void Confirm(WaitContext &watch, size_t rank, const ExecutorCommand &cmd, const Message &reply) const {
+    /**
+     * 核对本卡实际发送范围，仅对有效的最终控制应答登记在途的重复序号。
+     * @param watch 本组连接和会话，补发序号记录保留至对应尾帧到达。
+     * @param rank 由本次可读连接确定的卡号。
+     * @param cmd 归还或只读查询的原始指令。
+     * @param reply 当前连接收到的完整应答。
+     * @return 归还成功时返回本卡词表大小，查询返回零。归还身份或占用不符时抛出异常。
+     */
+    uint32_t Confirm(WaitContext &watch, size_t rank, const ExecutorCommand &cmd, const Message &reply) const {
         const auto count = frozen[rank] ? frozen[rank] : sent.size();
         const auto limit = sent.begin() + count;
         const auto accepted = std::find(sent.begin(), limit, reply.sequence);
         if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
         ValidateExecution(reply, watch.session, *accepted, uint32_t(watch.workers[rank].rank), cmd);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
-        if (!target) DecodeReply(cmd, reply.payload, rank);
-        if (count == 1) return;
+        const auto vocab = target ? 0u : DecodeReply(cmd, reply.payload, rank).vocab;
+        if (count == 1) return vocab;
         auto &tail = *watch.workers[rank].tail;
         tail.accepted = reply;
         tail.outstanding.assign(sent.begin(), limit);
         tail.outstanding.erase(tail.outstanding.begin() + (accepted - sent.begin()));
+        return vocab;
     }
 
     /** 补发只针对未确认且未报告进行中的卡，绝不重置总时限。 */
@@ -680,12 +688,16 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
             attempts.Progress(rank, message, watch.session);
         } else {
             if (release.sequence) throw std::runtime_error("duplicate final release");
-            attempts.Confirm(watch, rank, end, message);
+            const auto vocab = attempts.Confirm(watch, rank, end, message);
             release = std::move(message);
             if (++released == size) {
                 window.released = DecodeGroupControlReply(end, releases, size);
                 CheckWorkerExits(watch);
                 window.Publish(ReleaseBatchWindow::First::Release);
+            } else {
+                // 独立批次可能已经完成，不能再向控制线程已取走的首个凭据投递。
+                const auto &signal = window.published == ReleaseBatchWindow::First::None ? window.first : window.done;
+                signal->PublishRelease({end.key, rank, vocab});
             }
         }
 
@@ -700,7 +712,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
 
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
-                                          std::optional<size_t> target) {
+                                          std::optional<size_t> target, WorkerReceipt *progress) {
     const auto cmd = DecodeCommand(body);
     if (watch.workers.empty() || !watch.session || !policy.Valid(timeoutMs) ||
         !Replayable(cmd.op) || (target && !policy.retries) ||
@@ -713,8 +725,11 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
     ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     const auto end = attempts.next + std::chrono::milliseconds(timeoutMs);
+    size_t completed = 0;
     auto replies = ReceiveGroup(watch, end, [&](size_t rank, const Message &reply) {
-        attempts.Confirm(watch, rank, cmd, reply);
+        const auto vocab = attempts.Confirm(watch, rank, cmd, reply);
+        if (!target && progress && ++completed < watch.workers.size())
+            progress->PublishRelease({cmd.key, rank, vocab});
     }, &attempts);
     if (!target) return replies;
     std::vector<Message> single;
@@ -1104,11 +1119,13 @@ struct ProcessGroup::Impl {
      * @param cancelFd 可取消 Begin 借用的数据报描述符，其他命令为 -1。
      * @param cancelled 由会话过滤过期 ID，命中本请求才转发给全组。
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
+     * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
                                   Deadline deadline, int cancelFd = -1,
-                                  const std::function<bool()> &cancelled = {}, bool *forwarded = nullptr) {
+                                  const std::function<bool()> &cancelled = nullptr, bool *forwarded = nullptr,
+                                  const std::function<void(size_t, const Message &)> &onValidated = nullptr) {
         if (owner != this) throw std::logic_error("process TP control connection used outside I/O thread");
         ++sequence;
         auto context = WatchWorkers();
@@ -1161,6 +1178,7 @@ struct ProcessGroup::Impl {
         if (children.size() > 1)
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
+                if (onValidated) onValidated(i, message);
             }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown);
 
         // 单连接仍须先核对重试尾帧。
@@ -1750,7 +1768,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     if (command.retryPrefix) throw std::invalid_argument("prefix retry requires an active restore");
     auto payload = protocol::EncodeCommand(command);
-    return impl->Submit([this, command = std::move(command), payload = std::move(payload)]() -> ExecutorReply {
+    const auto progress = receipt;
+    return impl->Submit([this, command = std::move(command), payload = std::move(payload), progress]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("executor requires a ready GPU group");
         if (impl->children.size() > 1 && (command.op == ExecutorOp::QueryState || command.guard))
@@ -1762,9 +1781,21 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                                 command.op == ExecutorOp::QueryState ? impl->options.queryRetry : ControlRetryPolicy{};
             const std::optional<size_t> target = command.op == ExecutorOp::QueryState ?
                                                  std::optional<size_t>(0) : std::nullopt;
+            // 抢占释放使用批次指令，不允许重发，仍需在逐卡核实后尽早转交控制线程。
+            size_t received = 0;
+            std::function<void(size_t, const Message &)> partial;
+            if (command.release && progress && impl->children.size() > 1) {
+                partial = [&](size_t rank, const Message &message) {
+                    const auto ack = protocol::DecodeReply(command, message.payload, rank);
+                    if (++received < impl->children.size())
+                        progress->PublishRelease({command.key, rank, ack.vocab});
+                };
+            }
+
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
-                protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload, target) :
-                impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
+                protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
+                                               target, progress.get()) :
+                impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline, -1, {}, nullptr, partial);
             if (!messages.empty() && messages.front().kind == Kind::ExecutorRejected) {
                 if (command.op == ExecutorOp::BeginRequest)
                     throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());

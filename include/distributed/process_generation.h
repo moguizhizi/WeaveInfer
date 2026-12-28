@@ -40,12 +40,14 @@ struct GenerationEvents {
     /** 可选的同步预算观察器。按阶段、会话内通信序号交付只读快照，零号表示整批提交前的最终复核。 */
     std::function<void(BudgetPoint, uint32_t, AdmissionRoom)> budget;
     std::shared_ptr<SchedulerWake> wake; ///< 常驻服务的副本交接区。与 wait 配套使用，独立同步调用留空。
-    /** 控制线程等待本次事务、服务消息或绝对期限。交接服务消息后返回 false，只有事务就绪才返回 true。 */
+    /** 控制线程等待本次事务、服务消息或绝对期限。服务消息、单卡归还或到期返回 false，只有事务就绪才返回 true。 */
     std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
     /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
     std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
     std::function<bool()> groupFailed; ///< 仅启用整组重建时提供，区分已确认的组失效与本地交付异常。
     std::function<bool(uint32_t)> noOutput; ///< 由同一控制线程核对服务侧提交尚未交付任何 Token。未知时禁止重算。
+    /** 控制线程已登记单卡最终归还。只供诊断，不能据此交付请求或增加副本可用额度。 */
+    std::function<void(const RequestKey &, size_t)> rankReleased;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */
@@ -365,7 +367,8 @@ private:
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
-    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr);
+    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
+               RequestLifecycle *reclaiming = nullptr);
     /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
@@ -382,7 +385,8 @@ private:
     /** 脱离调度集合，持有原对象直至同步通知完成，禁止重复交付或重新释放资源。 */
     void Deliver(Requests &source, uint64_t order, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
-    ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
+    ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events,
+                          RequestLifecycle *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
     /** 校验整组控制回执，成功后才更新公共共享页数。 */

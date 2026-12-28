@@ -57,8 +57,10 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
  * @param events 持有本副本的交接区和服务事件处理入口。
  * @param window 已提交续算时，按预排位置异步转发控制线程确认的撤销。
  * @param receipt 只对应本次事务。唤醒后仍由调用方取得原 future 的应答或异常。
+ * @param reclaiming 当前等待归还的请求，控制线程在等待期间独占。整组确认前不解除副本占用。
  */
-void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window) {
+void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window,
+                              RequestLifecycle *reclaiming) {
     using Clock = AdmissionTicket::Clock;
     bool checkActive = window != nullptr;
     for (;;) {
@@ -79,6 +81,15 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
             throw;
         }
         receiving = false;
+        if (reclaiming && backend.ranks > 1) {
+            // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
+            for (const auto &ack : receipt.TakeReleases()) {
+                if (ack.vocab != confirmed.vocab || ack.rank >= backend.ranks)
+                    throw std::runtime_error("invalid independent release receipt");
+                reclaiming->PartialRelease(ack.key, ack.rank);
+                if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
+            }
+        }
         if (ready) {
             queue.RefreshProtection(Clock::now());
             return;
@@ -92,15 +103,17 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
  * 严格核实本副本所有参与卡的初始化或归还证据。提交失败或回执不完整时隔离会话。
  * @param cmd 首块准入或已结束代次的归还命令。初始化前已将该请求移出等待队列。
  * @param events 等待期间接收本副本的新事件，不重入组批或提前发布已恢复前缀。
+ * @param reclaiming 普通归还或抢占释放的所属请求，初始化时为空。
  */
-ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events) {
+ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events,
+                                         RequestLifecycle *reclaiming) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     std::optional<ExecutorReply> reply;
     const auto &submitAsync = begin ? backend.beginAsync : backend.releaseAsync;
     if (events.wait && submitAsync) {
         auto receipt = std::make_shared<WorkerReceipt>(events.wake);
         auto pending = submitAsync(cmd, receipt);
-        Await(events, *receipt);
+        Await(events, *receipt, nullptr, reclaiming);
         reply = pending.get();
     } else {
         reply = backend.submit(cmd, GenerationInput{});
@@ -342,7 +355,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
         throw std::logic_error("unrecoverable preemption history");
 
     request.Preempt(key);
-    Control(request.PlanPreemptRelease(), events);
+    Control(request.PlanPreemptRelease(), events, &request);
     request.GroupReleased(key);
     item.residentTokens = 0;
     if (Stopped(item, events)) {
@@ -599,11 +612,11 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         Deliver(running, order, &events);
     };
     auto advance = [&] { AcceptRound(events, plans, orders, window->batch, false, false); };
-    Await(events, *window->first);
+    Await(events, *window->first, nullptr, &running.at(order).request);
     const auto first = window->published;
     if (first == ReleaseBatchWindow::First::Release) deliver();
     else if (first == ReleaseBatchWindow::First::Batch) advance();
-    Await(events, *window->done);
+    Await(events, *window->done, nullptr, released ? nullptr : &running.at(order).request);
     pending.get();
     if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
         throw std::runtime_error("incomplete release batch");
@@ -637,7 +650,7 @@ bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
                 advanced = true;
                 continue;
             }
-            Control(end, events);
+            Control(end, events, &request);
             request.GroupReleased(end.key);
         } catch (...) {
             if (released) throw;

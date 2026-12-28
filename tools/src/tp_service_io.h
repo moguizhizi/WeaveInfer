@@ -328,7 +328,7 @@ public:
     bool WaitWorker(const WorkerReceipt &receipt, std::chrono::steady_clock::time_point deadline) {
         std::unique_lock<std::mutex> lock(mutex);
         const auto ready = [&] {
-            return receipt.Ready(lock) || failure || eof || !cancellations.empty() ||
+            return receipt.Ready(lock) || receipt.HasReleases(lock) || failure || eof || !cancellations.empty() ||
                    (!incoming.empty() && incoming.front()["op"].string_value() == "generate");
         };
         if (deadline == std::chrono::steady_clock::time_point::max()) available.wait(lock, ready);

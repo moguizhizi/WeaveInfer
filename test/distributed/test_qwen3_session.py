@@ -180,7 +180,8 @@ def fixture():
         return result
 
     # 启动闸门由正式工厂的 DP 测试控制；发送 ready 前登记真实进程，验证加载重叠及回收。
-    if mode.startswith('dp_startup_gate'):
+    if mode.startswith('dp_startup_gate') or (
+            mode == 'dp_routing_uuid' and (Path(args['--model']) / 'hold-restart').exists()):
         model = Path(args['--model'])
         launch = model / f'launch-{devices[0]}.json'
         pending = launch.with_suffix('.tmp')

@@ -185,6 +185,10 @@ elif [[ ${1:-} == --dp-isolation-only ]]; then
     shift
     name=dp_isolation
     runner=run_dp_isolation.py
+elif [[ ${1:-} == --dp-recovery-only ]]; then
+    shift
+    name=dp_recovery
+    runner=run_dp_recovery.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

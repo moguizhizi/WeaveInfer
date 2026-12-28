@@ -303,19 +303,20 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04A](#tp-04a) | 线程后端依赖清单 | 已列首轮入口依赖，仍需逐平台盘点 | 待核对 | 未验收 | 按模型、格式、平台、设备与入口登记进程替代路径，保留范围待确认 |
 | [TP-04A1](#tp-04a1) | 进程迁移主机侧构建 | 已接构建目标 | 未编译 | 未验收 | 构建控制工具与执行器契约检查程序 |
 | [TP-04A2](#tp-04a2) | 稠密 Qwen3.5 单卡 CUDA 构建 | 已接构建目标 | 未编译 | 未验收 | 核对协调器、Worker 和独立对照程序链接 |
-| [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 第 11 章设计已确认，已接入 Qwen3 普通 TP 和 Qwen3.5 稠密 TP1，两者共用单活动请求的生成流程。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | 待回归 | 未验收 | 用现有 Qwen3 核对七项操作及异常处理，回归期间可继续接入 Qwen3.5 |
-| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 接入原有前缀恢复，Qwen3.5 恢复待接入 | 待验证 | 未验收 | 核对缓存未命中和部分命中时的实际恢复进度，初始化期间不执行模型前向或采样 |
-| [TP-04B2](#tp-04b2) | [11.1 统一批次计算入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已确认由 `ExecuteBatch` 取代单步 `Decode` 接口，已接单项批次，混排待实现 | 待验证 | 未验收 | 核对首次及后续 Prefill 分块、Decode 和混合批次统一按计划执行，首块只计算一次。混排结果见 [TP-04L26](#tp-04l26) |
+| [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3 普通 TP 兼容路径与 Qwen3.5 稠密 TP 公共执行路径，后者支持多请求批次。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | 待回归 | 未验收 | 用现有 Qwen3 核对七项操作及异常处理，回归期间可继续接入 Qwen3.5 |
+| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | 待验证 | 未验收 | 核对缓存未命中和部分命中时的实际恢复进度，初始化期间不执行模型前向或采样 |
+| [TP-04B2](#tp-04b2) | [11.1 统一批次计算入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已接单项批次与稠密 Qwen3.5 多请求混排 | 待验证 | 未验收 | 核对首次及后续 Prefill 分块、Decode 和混合批次统一按计划执行，首块只计算一次。混排结果见 [TP-04L26](#tp-04l26) |
 | [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | 待验证 | 未验收 | 核对各架构版本的稠密模型与 MoE 模型分别注册创建函数，Worker 按加载指令中的模型类型选择，无需在公共流程添加专属分支 |
-| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已确认每个 Worker 在加载时创建一个本卡实例，已接单卡常驻实例 | 待验证 | 未验收 | 核对各卡独立创建，连续及并发请求复用各自卡上的实例。请求上下文隔离见 [TP-04L3b](#tp-04l3b) |
-| [TP-04B5](#tp-04b5) | [11.2 卸载时销毁执行器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认实例随模型卸载销毁，已接空闲卸载与销毁 | 待验证 | 未验收 | 核对安全卸载后实例已销毁，重新加载时创建新实例。卸载指令和 Worker 存活见 [TP-04Q3](#tp-04q3) |
+| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | 待验证 | 未验收 | 核对各卡独立创建，连续及并发请求复用各自卡上的实例。请求上下文隔离见 [TP-04L3b](#tp-04l3b) |
+| [TP-04B5](#tp-04b5) | [11.2 卸载时销毁执行器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接空闲销毁与原进程重载检查 | 待验证 | 未验收 | 核对安全卸载后实例已销毁，重新加载时创建新实例。卸载指令和 Worker 存活见 [TP-04Q3](#tp-04q3) |
+| [TP-04B5a](#tp-04b5a) | 原进程两次加载与请求隔离 | 已补 TP1、TP2 设备专项 | 未编译 | 未验收 | 重用请求键，检查第二次加载后无旧状态，逐步核对真实采样 |
 | [TP-04B6](#tp-04b6) | [11.2 未注册模型的加载错误](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接未注册终止错误与真实单卡检查入口 | 待验证 | 未验收 | 核对错误指明模型类型，不创建其他类型的执行器，故障组不得报告就绪或接单 |
-| [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已确认由 Worker 准备，已接单项输入，多请求映射待接入 | 待验证 | 未验收 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
-| [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已确认按需提供本卡分片，已接单卡有效词表行 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
-| [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已确认区分提交与完成，已接同步单项进度 | 待验证 | 未验收 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
+| [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本卡多请求的输入映射与采样槽位 | 待验证 | 未验收 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
+| [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已接各卡有效词表分片和按行采样 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
+| [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接逐请求进度核对，批次使用同步完成结果 | 待验证 | 未验收 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
 | [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，局部结果保留待补 | 待验证 | 未验收 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
 | [TP-04B10a](#tp-04b10a) | 真实进程执行终止错误 | 已接工作进程和协调器 | 待进程验证 | 未验收 | 核对来源、交错归还序号、异步异常和故障隔离 |
-| [TP-04B11](#tp-04b11) | [11.4 异步完成句柄](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-completion) | 已确认 Worker 非阻塞跟踪，已定义单次消费句柄，Worker 当前只取同步结果 | 待验证 | 未验收 | 核对初始化、批次计算和请求回收的立即完成、延迟完成与失败分支，最终结果只消费一次 |
+| [TP-04B11](#tp-04b11) | [11.4 异步完成句柄](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-completion) | 已接请求归还的非阻塞跟踪，初始化和批次仍取同步结果 | 待验证 | 未验收 | 核对初始化、批次计算和请求回收的立即完成、延迟完成与失败分支，最终结果只消费一次 |
 | [TP-04B12](#tp-04b12) | [11.4 公共执行错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-errors) | 已接 17 码跨进程映射及部分操作分类，待核对各执行器触发条件 | 待验证 | 未验收 | 对照各错误条件核对错误码、影响范围与关联信息，各模型按相同语义反馈 |
 | [TP-04B12a](#tp-04b12a) | 公共执行错误报文合成检查 | Python 独立构造与解析 | 25/25 通过 | 验收成功 | 仅覆盖合成报文 |
 | [TP-04B12b](#tp-04b12b) | 公共执行错误主机编解码 | 已补 C++ 主机检查器与后台入口 | 待编译运行 | 未验收 | 对照逐字段往返及拒绝原因 |
@@ -697,7 +698,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
 | [TP-04Q2](#tp-04q2) | [10.1.1 协调器与 GPU Worker 的公共消息头](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-message-format) | 已确认各模型沿用现有六个字段，待接入公共指令 | 待验证 | 未验收 | 核对同批请求共用消息头，UUID、生成步和资源代次按请求放入消息体。通过已校验的连接识别 Worker，乱序应答归属见 [TP-04L3f](#tp-04l3f) |
-| [TP-04Q3](#tp-04q3) | [10.1.3 独立卸载当前模型](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-unload) | 已确认 `UnloadModel` 使用空消息体，已接单卡空消息体卸载 | 待验证 | 未验收 | 核对成功卸载后释放模型资源、Worker 仍存活，失败应答带原因。关闭进程另发 `Shutdown` |
+| [TP-04Q3](#tp-04q3) | [10.1.3 独立卸载当前模型](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-unload) | 已接空消息体、忙碌拒绝和卸载后存活检查 | 待验证 | 未验收 | 核对成功卸载后释放模型资源、Worker 仍存活，失败应答带原因。关闭进程另发 `Shutdown` |
+| [TP-04Q3a](#tp-04q3a) | 独立卸载的合成证据 | 已补 Python 报文模型与重载记录检查 | 27/27 通过 | 验收成功 | 只覆盖合成边界和异常证据识别 |
+| [TP-04Q3b](#tp-04q3b) | 主机卸载控制帧和忙碌拒绝 | 已补 C++ 协议检查 | 未编译 | 未验收 | 验证线上零字节正文、冗余参数与异常回执 |
+| [TP-04Q3c](#tp-04q3c) | 模型忙碌拒绝后续算 | 已补 TP1、TP2 设备专项 | 未编译 | 未验收 | 核对重复加载、活动中卸载均明确拒绝，原请求继续生成 |
 | [TP-04Q4](#tp-04q4) | [10.1.3 按需查询指定 Worker 或请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-query-state) | 已接[单卡和多卡定向查询](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-group)、异步查询和未命中反馈 | 待验证 | 未验收 | 核对查询目标与应答范围，正常推理不主动查询，定向查询不引入全组同步等待。执行器只读行为见 [TP-04L3d](#tp-04l3d) |
 | [TP-04Q5](#tp-04q5) | [10.1.3 批次执行计划的下发内容](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-execute-batch) | 已确认 `ExecuteBatch` 六项下发信息，已接单项批次 | 待验证 | 未验收 | 对照调度计划核对 Worker 解析出的请求列表、执行阶段、计算范围、输入来源、生成步和资源代次。执行反馈见 [TP-04Q7](#tp-04q7) |
 | [TP-04Q6](#tp-04q6) | [10.1.3 七条公共指令的消息体定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles) | 已确认六条设计原则和各指令的下发与应答职责，已接 TP1 消息子集 | 待验证 | 未验收 | 核对各模型共用同一套定义，每条指令独立描述所需信息。初始化传递固定参数，后续批次优先引用 GPU 已持有的数据 |
@@ -1876,6 +1880,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b5"></a>
 
 **TP-04B5｜卸载时销毁执行器**　对照[模型卸载](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-unload)与普通请求结束。检查请求结束后执行器仍可复用，模型安全卸载时各卡销毁本卡实例。随后在原 Worker 中重新加载模型，核对新实例独立初始化，未沿用上一次加载的请求状态。卸载应答和进程存活见 [TP-04Q3](#tp-04q3)。
+
+<a id="tp-04b5a"></a>
+
+**TP-04B5a｜原进程两次加载与请求隔离**　[重载专项](../docs/tp/IMPLEMENTATION_PLAN.md#model-lifetime)用两组不同提示词复用同一请求键。逐次检查初始空占用、上下文进度、两步贪心采样和完整归还。两轮在同一组进程中完成，检查各卡 PID、设备不变和最终独立关停。
 
 <a id="tp-04b6"></a>
 
@@ -3505,6 +3513,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q3"></a>
 
 **TP-04Q3｜独立卸载当前模型**　2026-12-26 用户确认保留[独立卸载指令](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-unload)，沿用现有 Qwen3 进程后端的空消息体。首轮每个 Worker 同时只服务一个模型。核对协调器仅发送公共消息头，消息体长度为 0。确认请求收尾和在途访问结束后，检查本卡模型资源已释放且原 Worker 仍能响应心跳。失败时检查应答附带原因。按[图 4](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-lifecycle)区分卸载成功和后续正常关闭进程组。
+
+<a id="tp-04q3a"></a>
+
+**TP-04Q3a｜独立卸载的合成证据**　[Python 检查](../test/distributed/run_model_lifetime.py)覆盖 20 个协议模型和 7 个重载记录，包含缺失、错序身份、越界采样、词表改变及缺少关停记录。后台目录 `20261228T082534Z_model_lifetime_4d3e6a1e`，退出码 0，未执行原生代码。
+
+<a id="tp-04q3b"></a>
+
+**TP-04Q3b｜主机卸载控制帧和忙碌拒绝**　[C++ 主机检查](../test/distributed/model_lifetime_check.cpp)使用本地连接核实卸载消息体为零。校验发送前的非法字段、收发两端的多余字节、单卡和四卡忙碌确认，以及混合结果、过期指令、操作或拒绝范围错误。
+
+<a id="tp-04q3c"></a>
+
+**TP-04Q3c｜模型忙碌拒绝后续算**　[设备专项](../docs/tp/IMPLEMENTATION_PLAN.md#model-lifetime)在首轮加载后重复加载，首个采样后发起卸载。核对每次拒绝来源、操作、参与卡数和原因，组不转故障，原请求可继续 Decode。与成功卸载后的重载分开验收。
 
 <a id="tp-04q4"></a>
 

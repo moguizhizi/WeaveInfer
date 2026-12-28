@@ -2144,3 +2144,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。临时容量不足、前缀回退、重算、模型内失败均不得套用此证明。
 - [C++ 协调器](../../src/distributed/process_group.cpp)用已有初始化回执核对所有参与卡的身份、代次、范围和错误码，不追加查询或同步。收齐一致证据后，[同步生成](../../src/distributed/process_generation.cpp)或[连续批处理](../../src/distributed/generation_round.cpp)解除本次分配待确认标记，不发归还或扣除计算预算。已裁决的结束原因保持不变，同次裁决错误优先。成功与拒绝混杂、超时或来源不可信时隔离。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--begin-rejection-only`。[Python](../../test/distributed/run_begin_rejection.py) 的 `--fixtures-only` 只核对合成证据。`--build` 指向已有产物，运行 [C++ 主机协议和调度检查](../../test/distributed/begin_rejection_check.cpp)。追加 `--model` 与 `--architecture` 进入真实进程专项，使用可见设备 0 和 1。单卡检查未注册类型的终止与隔离。TP1 和 TP2 各用重复身份与越界 Token 检查旧请求仍可 Decode，并核对两个采样位置与对应词表的贪心结果。
+
+<a id="model-lifetime"></a>
+
+### 7.59 独立卸载与原进程重载
+
+- [C++ 协调器](../../src/distributed/process_group.cpp)将[卸载操作](../../src/distributed/executor_protocol.h)放在公共控制帧头，线上正文长度为零。加载回滚也走该帧。正常卸载前停止接单并完成请求收尾，卸载和关闭进程分两步执行。
+- [C++ Worker](../../tools/src/tp_worker.cpp)仅在本卡把卸载帧转换为执行器操作。[本卡执行器管理](../../src/distributed/executor_worker.cpp)在修改状态前拒绝重复加载及仍有活动请求的卸载。所有参与卡在原指令上[一致确认忙碌](../../src/distributed/executor_failure.h)后，保留原模型和请求。应答不齐、部分成功、卸载中途出错或回滚不确定均隔离，禁止自动重发。空闲卸载在本卡执行器和托管资源清理后确认，后续加载创建新实例。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--model-lifetime-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_model_lifetime.py) 验证合成报文和重载记录。用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/model_lifetime_check.cpp)。再提供 `--model` 与 `--architecture` 使用可见设备 0 和 1，分别在单卡和双卡执行[忙碌后续算](../../project/TODO.md#tp-04q3c)、[重载隔离](../../project/TODO.md#tp-04b5a)和卸载后心跳检查。C++ 以实际返回的各行分数复核贪心采样，Python 核对两轮进度记录、词表、逐卡 PID 和关闭结果。

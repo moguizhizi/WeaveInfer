@@ -49,7 +49,7 @@ void VerifyReceipts(const std::string &mode) {
         ExecutorError detail{ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request, "bad token", cmd.key};
         detail.usage = ResourceUsage{};
         last = EncodeExecutorFailure(detail, {19, 8, uint32_t(ranks-1), cmd.op});
-        last.kind = Kind::BeginRejected;
+        last.kind = Kind::ExecutorRejected;
     } else Check(mode == "tp1" || mode == "tp4", "unknown case");
 
     const bool valid = mode == "tp1" || mode == "tp4";

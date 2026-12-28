@@ -47,7 +47,7 @@ struct ExecutorOrigin {
  * 将模型局部失败保留到协调器的异步调用方。复制错误详情，不借用设备对象。
  * 作用域只描述已知影响，通信中断或执行状态不可信时仍需隔离进程组。
  */
-class ExecutorFailure final : public std::runtime_error {
+class ExecutorFailure : public std::runtime_error {
     /** 保留已有诊断格式供运维查看。调用方通过结构字段决定处置。 */
     static std::string Describe(const ExecutorError &detail, const std::optional<ExecutorOrigin> &origin) {
         const char *scope = "Unknown";
@@ -68,6 +68,19 @@ public:
 
     explicit ExecutorFailure(ExecutorError error, std::optional<ExecutorOrigin> source = std::nullopt)
         : std::runtime_error(Describe(error, source)), detail(std::move(error)), origin(source) {}
+};
+
+/**
+ * 模型加载或卸载在修改本卡状态前被拒绝，原执行器及活动请求仍然有效。
+ * 仅全部连接确认操作未开始后才允许协调器继续使用该模型。
+ */
+class ModelBusy final : public ExecutorFailure {
+public:
+    const size_t confirmedRanks; ///< 协调器收齐的拒绝数，本地预检时为零。来源保留第一个 Rank 的诊断。
+
+    explicit ModelBusy(std::string reason, std::optional<ExecutorOrigin> source = std::nullopt, size_t ranks = 0)
+        : ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, std::move(reason)}, source),
+          confirmedRanks(ranks) {}
 };
 
 /**

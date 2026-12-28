@@ -35,7 +35,8 @@ enum class Kind : uint32_t {
     CancelAhead, ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
     ReleasePending, ///< 原归还尚在进行，回显首发序号和消息体。本帧不确认释放或恢复容量。
     ExecutorFailure, ///< 公共执行器的终止错误，原会话、指令序号和来源卡必须匹配。
-    BeginRejected    ///< 首次初始化预检拒绝。未触发新分配，在用的请求不受影响。
+    ExecutorRejected, ///< 执行前拒绝，未修改已有执行器或请求资源。各操作独立核对拒绝依据。
+    ExecutorUnload   ///< 独立的公共模型卸载，操作由帧头标识，线上消息体必须为空。
 };
 struct Message {
     Kind kind;

@@ -936,6 +936,7 @@ int main(int argc, char **argv) {
             }
             auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
             queued.reset();
+            ExpandUnload(message);
             if (message.kind == Kind::CancelAhead) {
                 // 已开始计算的批次仍需完整返回，迟到通知不得撤销后面的同位置请求。
                 revoked = ReadRevocation(message, session, sequence, aheadCount, revoked);
@@ -1010,10 +1011,16 @@ int main(int argc, char **argv) {
                         response = Kind::ExecutorReply;
                         break;
                     }
-                    if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest) {
+                    if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::LoadModel ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::UnloadModel) {
                         try {
                             payload = executor->Dispatch(message.payload);
                             response = Kind::ExecutorReply;
+                        } catch (const weaveinfer::distributed::ModelBusy &busy) {
+                            auto frame = EncodeModelBusy(busy, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
                         } catch (const weaveinfer::distributed::BeginRejected &rejection) {
                             auto frame = EncodeBeginRejection(rejection, *execution);
                             response = frame.kind;

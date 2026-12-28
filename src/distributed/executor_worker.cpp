@@ -192,14 +192,18 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel)
         throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
+    // 只有在调用模型或改变资源所有权之前，才能明确反馈原实例仍可用。
+    if (cmd.op == ExecutorOp::LoadModel && executor) throw ModelBusy("model already loaded");
+    if (cmd.op == ExecutorOp::UnloadModel && (releasing || !active.empty()))
+        throw ModelBusy("worker requests still in use");
     if (releasing && cmd.op != ExecutorOp::QueryState)
         throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "control conflicts with pending release"});
     ExecutorReply reply;
     reply.vocab = model.vocabSize;
     switch (cmd.op) {
         case ExecutorOp::LoadModel: {
-            if (executor || !active.empty())
-                throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "model already loaded"});
+            if (!active.empty())
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
@@ -463,14 +467,20 @@ void ExecutorWorker::Unload() {
     if (!executor) return;
 
     Require(executor->UnloadModel());
-    if (gathered) memory.Release(gathered);
-    gathered = 0;
-    vocabulary.reset();
-    if (scratch) memory.Release(scratch);
-    scratch = 0;
-    sampling = {};
-    memory.Release(output);
-    output = 0;
+    try {
+        if (gathered) memory.Release(gathered);
+        gathered = 0;
+        vocabulary.reset();
+        if (scratch) memory.Release(scratch);
+        scratch = 0;
+        sampling = {};
+        memory.Release(output);
+        output = 0;
+    } catch (const std::exception &error) {
+        // 模型已卸载，托管区仍可能有残留。不得按操作忙碌保留此实例或自动再次释放。
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, error.what()});
+    }
+
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();

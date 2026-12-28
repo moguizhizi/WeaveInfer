@@ -340,6 +340,11 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     std::optional<ExecutorReply> reply;
     try {
         reply = backend.submit(cmd, input);
+    } catch (const ModelBusy &busy) {
+        if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
+            busy.confirmedRanks == backend.ranks)
+            uncertain = false;
+        throw;
     } catch (const BeginRejected &rejection) {
         if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || !rejection.Confirmed(cmd.key, backend.ranks))
             throw;

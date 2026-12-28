@@ -292,11 +292,38 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             PutKey(out, cmd.key);
             if (cmd.memoryStats) Put32(out, kMemoryStats);
             break;
-        case ExecutorOp::ClearCache:
-        case ExecutorOp::UnloadModel: break;
+        case ExecutorOp::ClearCache: break;
+        case ExecutorOp::UnloadModel:
+            if (!(cmd.key == RequestKey{}) || !cmd.modelType.empty() || !cmd.modelDir.empty() ||
+                !cmd.prompt.empty() || cmd.capacity || cmd.start || cmd.count || cmd.phase != Phase::Prefill ||
+                cmd.step || cmd.trace || cmd.reason != FinishReason::NONE || cmd.requestSlots != 1)
+                throw std::invalid_argument("unload accepts no parameters");
+            break;
         default: throw std::invalid_argument("unknown executor operation");
     }
     return out;
+}
+
+/**
+ * 封装组内下发帧。公共卸载的操作号只占用帧头，不发送模型名、策略或额外的操作字。
+ * @param command 已经由本地控制编码器校验的命令，非执行器消息原样返回。
+ * @return 可直接提交给各卡的消息，卸载携带多余字节时拒绝下发。
+ */
+inline Message WireCommand(Message command) {
+    if (command.kind == Kind::ExecutorCommand && Get32(command.payload, 0) == uint32_t(ExecutorOp::UnloadModel)) {
+        if (command.payload.size() != 4) throw std::invalid_argument("unexpected unload body");
+        command.kind = Kind::ExecutorUnload;
+        command.payload.clear();
+    }
+    return command;
+}
+
+/** 本卡检查独立卸载帧，再转成执行器的本地操作号，复用既有权限检查和执行入口。 */
+inline void ExpandUnload(Message &command) {
+    if (command.kind != Kind::ExecutorUnload) return;
+    if (!command.payload.empty()) throw std::runtime_error("unexpected unload body");
+    command.kind = Kind::ExecutorCommand;
+    Put32(command.payload, uint32_t(ExecutorOp::UnloadModel));
 }
 
 /** 对称解码，在分配请求缓存或提交设备操作前完成整帧校验。 */

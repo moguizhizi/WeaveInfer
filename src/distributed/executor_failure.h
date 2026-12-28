@@ -73,12 +73,12 @@ inline Message EncodeExecutorFailure(const ExecutorError &error, ExecutorOrigin 
  * @param session 当前进程组启动会话。
  * @param sequence 此次事务允许的控制序号。
  * @param rank 收到帧的连接对应的组内 Rank。
- * @param expected 必须由当前事务决定是否允许接收初始化拒绝。
+ * @param expected 必须由当前事务决定是否允许接收预检拒绝。
  * @return 结构化错误，协议错误一律抛出普通异常，不能作为有效的任务反馈。
  */
 inline ExecutorFailure DecodeExecutorFailure(const Message &frame, uint64_t session, uint64_t sequence,
                                              uint32_t rank, Kind expected = Kind::ExecutorFailure) {
-    if ((expected != Kind::ExecutorFailure && expected != Kind::BeginRejected) ||
+    if ((expected != Kind::ExecutorFailure && expected != Kind::ExecutorRejected) ||
         frame.kind != expected || !session || !sequence || frame.session != session ||
         frame.sequence != sequence || frame.payload.size() > kExecutorFailureLimit)
         throw std::runtime_error("invalid executor failure frame");
@@ -105,13 +105,50 @@ inline ExecutorFailure DecodeExecutorFailure(const Message &frame, uint64_t sess
     return ExecutorFailure(std::move(error), ExecutorOrigin{session, sequence, rank, op});
 }
 
+/** 仅在加载或卸载尚未修改现有实例时，允许本卡反馈可继续使用的忙碌状态。 */
+inline Message EncodeModelBusy(const ModelBusy &busy, ExecutorOrigin origin) {
+    if ((origin.op != ExecutorOp::LoadModel && origin.op != ExecutorOp::UnloadModel) ||
+        busy.origin || busy.confirmedRanks)
+        throw std::invalid_argument("unexpected model busy response");
+    auto frame = EncodeExecutorFailure(busy.detail, origin);
+    frame.kind = Kind::ExecutorRejected;
+    return frame;
+}
+
+/**
+ * 按原始操作核实整组均未开始模型变更。卸载已开始或清理失败时不得走此路径。
+ * @param op 请求的加载或卸载。
+ * @param replies 按连接排列的拒绝帧。
+ * @param session 当前进程组的启动会话号。
+ * @param sequence 本次变更的指令号。
+ * @param ranks 参与卡数。
+ * @return 全组确认的操作级忙碌异常，任何信息缺失或不一致时抛出协议故障。
+ */
+inline ModelBusy ConfirmModelBusy(ExecutorOp op, const std::vector<Message> &replies,
+                                  uint64_t session, uint64_t sequence, size_t ranks) {
+    if ((op != ExecutorOp::LoadModel && op != ExecutorOp::UnloadModel) ||
+        !ranks || ranks > UINT32_MAX || replies.size() != ranks)
+        throw std::runtime_error("incomplete model busy response");
+
+    std::string reason;
+    for (size_t i = 0; i < ranks; ++i) {
+        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::ExecutorRejected);
+        const auto &detail = failure.detail;
+        if (failure.origin->op != op || detail.code != ExecutorCode::BUSY || detail.scope != ErrorScope::Operation ||
+            detail.usage || detail.nativeCode || detail.key || detail.message.empty())
+            throw std::runtime_error("inconsistent model busy response");
+        if (!i) reason = detail.message;
+    }
+    return ModelBusy(std::move(reason), ExecutorOrigin{session, sequence, 0, op}, ranks);
+}
+
 /** 将工作进程确认未分配的预检错误编码为独立帧，终止错误与请求拒绝不可混用。 */
 inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
     if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks ||
         rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code))
         throw std::invalid_argument("invalid initial request rejection");
     auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key}, origin);
-    frame.kind = Kind::BeginRejected;
+    frame.kind = Kind::ExecutorRejected;
     return frame;
 }
 
@@ -132,7 +169,7 @@ inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std
 
     std::optional<ExecutorError> first;
     for (size_t i = 0; i < ranks; ++i) {
-        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::BeginRejected);
+        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::ExecutorRejected);
         const auto &detail = failure.detail;
         if (failure.origin->op != cmd.op || !detail.key || !(*detail.key == cmd.key) ||
             detail.scope != ErrorScope::Request || detail.usage || detail.nativeCode || detail.message.empty() ||

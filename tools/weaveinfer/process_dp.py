@@ -91,6 +91,15 @@ class ProcessDPModel:
             for rank in range(self.dp_size):
                 replica = self._create_replica(rank)
                 self.replicas.append(replica)
+                if rank == 0:
+                    self.backend = replica.backend  # 固定为本副本的模型及 TP 规模，所有后续握手均须匹配。
+                    self._dense_qwen35 = replica._dense_qwen35  # 只启用已具备常驻批处理协议的稠密路径。
+                    self._text_config = replica._text_config  # 词表与特殊 Token 由文本配置给出。
+                    if self._dense_qwen35 and self.routing == 'prefix':
+                        raise ValueError('Qwen3.5 DP prefix routing requires a native prefix directory')
+                elif (replica.model_path != self.replicas[0].model_path or
+                      replica.config != self.replicas[0].config or replica.backend != self.backend):
+                    raise RuntimeError('inconsistent DP replica model configuration')
                 replica.session.start()
 
             # 先让全部原生进程开始加载，再按固定 rank 收集 ready；完成顺序不改变设备映射。
@@ -143,7 +152,7 @@ class ProcessDPModel:
                    for worker in replica.ready['workers']]
         if len({worker['pid'] for worker in workers}) != self.dp_size * self.tp_size:
             raise RuntimeError('DP replicas share worker PIDs')
-        return dict(event='ready', status='PASS', backend=BACKEND, dp_size=self.dp_size,
+        return dict(event='ready', status='PASS', backend=self.backend, dp_size=self.dp_size,
                     tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
                     cancellation='request_id_datagram', token_events=True, workers=workers,
                     replicas=[dict(dp_rank=rank, devices=replica.session.devices,
@@ -155,6 +164,12 @@ class ProcessDPModel:
         if (replica.ready.get('cancellation') != 'request_id_datagram' or
                 replica.ready.get('token_events') is not True):
             raise RuntimeError('all DP replicas require cancellation and token events')
+        if self._dense_qwen35:
+            if (replica.ready.get('backend') != self.backend or replica.ready.get('session_multiplex') != 1 or
+                    'kv_capacity' not in replica.ready or replica.ready.get('continuous_batching') != 1):
+                raise RuntimeError('missing Qwen3.5 resident replica capabilities')
+            if self.routing == 'load' and replica.ready.get('load_stats') != 2:
+                raise RuntimeError('Qwen3.5 load routing requires native load_stats=2')
         if self.routing == 'load' and replica.session.load_state is None:
             raise RuntimeError('load routing requires native load_stats=1; rebuild coordinator and worker')
 
@@ -597,7 +612,7 @@ class ProcessDPModel:
             raise ValueError("DP reservation UUID mismatch")
         try:
             request = copy.deepcopy(request)
-            validate_request(request, self.config['vocab_size'])
+            validate_request(request, self._text_config['vocab_size'], coordinator_length_check=self._dense_qwen35)
         except BaseException:
             if reservation is not None:
                 self._withdraw(reservation)

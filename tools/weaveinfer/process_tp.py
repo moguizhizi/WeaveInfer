@@ -220,9 +220,11 @@ class ProcessTPModel:
         self._dense_qwen35 = self.config['model_type'] == 'qwen3_5'  # 固定稠密执行器能力，保持 MoE 和旧协议独立。
         if self._dense_qwen35:
             from .weight_offload import configuration
-            if (_device_ids is not None or _defer_startup or getattr(args, 'dp', 1) > 1 or
-                    getattr(args, 'enable_cpu_weight_offload', False) or configuration(args)):
-                raise ValueError('Qwen3.5 process TP does not support DP or weight offload')
+            # 仅由普通 DP 工厂同时交付逻辑设备和延迟启动标志。单副本仍按公开 TP 参数选卡。
+            if (_device_ids is not None) != _defer_startup or getattr(args, 'dp', 1) != 1:
+                raise ValueError('invalid Qwen3.5 replica assignment')
+            if getattr(args, 'enable_cpu_weight_offload', False) or configuration(args):
+                raise ValueError('Qwen3.5 process TP does not support weight offload')
             self.backend = qwen35_backend([int(d) for d in self.devices.split(",")])
         self._text_config = text_config(self.config)  # 嵌套文本词表与视觉配置分开校验。
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')

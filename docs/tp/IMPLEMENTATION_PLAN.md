@@ -1961,3 +1961,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [分片检查](../../project/TODO.md#tp-04ah)开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`。[C++ 加载检查](../../src/distributed/qwen35_checkpoint.cpp)在各卡权重源区间全部通过核验后，记录两张词表的实际有效区间、绑定方式和分片数。Python 按模型配置独立复算起止行，逐组检查组员身份、无重叠完整覆盖和相同 Rank 布局。此记录不验证逐元素数值。
 - [组批检查](../../project/TODO.md#tp-04ahe)通过正式服务模型工厂并发生成四个请求，要求每个副本的 C++ 调度预算与多请求成功回执吻合。再将相同输入逐一送回原副本，以 [Rank 0 的采样记录](../../src/distributed/executor_worker.cpp)按 UUID 和步号对照回调及输出，逐请求按项目三级规则检查。结束后核对活动页、在途数和进程退出。HTTP 交接仍由[入口专项](../../project/TODO.md#tp-04ahd)检查。
 - [Python TP 适配器](../../tools/weaveinfer/process_tp.py)仅在指定诊断目录时按副本和会话分目录保存。使用 Worker 本地分数记录，保持组批路径。诊断含额外数据搬运，不用于计时。
+
+<a id="idle-group-failure"></a>
+
+### 7.39 空闲会话故障与进程回收
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)关闭故障组的收件队列，按原超时终止和回收整组，发布进程快照后在锁外通知控制线程。强制回收未按时完成会阻止该会话自动重建，后续清理可以继续收尾。预热重试也遵守此限制。进程回收只说明旧进程退出，设备资源的可用性仍要重新核验。
+- [C++ 服务通信](../../tools/src/tp_service_io.h)沿用本副本的调度通知。空闲时进程组故障直接唤醒服务读取，不取走下一条命令。新组单独登记，正常关闭不发故障通知。[常驻协调器](../../tools/src/tp_generate.cpp)保留故障原因，未启用重建时按原失败路径关闭连接。
+- [Python 后台入口](../../test/distributed/run_session_io.py)在 \`--session-io-only\` 主机模式使用已有的 [C++ 控制检查器](../../tools/src/tp_check.cpp)和 Worker，核对[故障通知、回收与独立组隔离](../../project/TODO.md#tp-04ar1a)。该控制模式不加载模型，设备资源和重建验收分别见 [TP-04AR1](../../project/TODO.md#tp-04ar1) 和 [TP-04AR2](../../project/TODO.md#tp-04ar2)。

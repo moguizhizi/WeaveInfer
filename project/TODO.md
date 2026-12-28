@@ -827,8 +827,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S11a](#tp-04s11a) | 在途事务同时收到组隔离与终止事件 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 6 个用例核对首次裁决、独立等待项、旧代收尾和原事务异常 |
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已接公共 Worker 归属核对和稠密模型独立收尾 | 待编译及连续请求验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
 | [TP-04S12a](#tp-04s12a) | 本卡上下文持有与归还清单 | 已写 C++ 主机检查器 | 10 例待编译运行 | 未验收 | 区分跨池同号、抢用、重试、回执重复与跨请求误归还 |
-| [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
-| [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
+| [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已接稠密本卡上下文与独占页的归还清单 | 待编译及设备复用验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
+| [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已接稠密只读前缀解除清单及剩余持有者核对 | 待编译及设备续算验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
+| [TP-04S14a](#tp-04s14a) | 逐卡独占与共享页归还证据判定 | Python 合成记录 | 20/20 通过 | 验收成功 | 仅验证判定器，按卡检查旧代、重扣、错页、覆盖同伴和输入错配 |
+| [TP-04S14b](#tp-04s14b) | 旧归还重发后两条存活请求的生成 | 已写 TP1、TP2、TP4 独立对照 | 待编译及设备验证 | 未验收 | B 沿用共享前缀，C 复用原独占页，均执行两步并分别核对 |
 | [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已接[本卡上下文归还校验](../docs/tp/IMPLEMENTATION_PLAN.md#context-receipt)和[普通 TP 整代归还核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，已接[按卡补发和迟到确认核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-control-retry)，已接按卡跟踪进行中的普通归还 | 待编译及验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
 | [TP-04S16](#tp-04s16) | [公共请求对象销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention) | [公共生成会话与服务交付](../docs/tp/IMPLEMENTATION_PLAN.md#tp-request-delivery)已接入 | 待编译与真实会话验证 | 未验收 | 进入终态、通知已移交、无回调借用后销毁，缺少资源确认时保留隔离信息 |
 | [TP-04S16a](#tp-04s16a) | 双卡内存回执与终态交付 | C++ 主机检查和 Python 报告核对已编写 | 12 例待编译运行 | 未验收 | 覆盖原请求在回调期间的持有、同步入口、未准入取消、缺卡及移交失败 |
@@ -4107,6 +4109,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s14"></a>
 
 **TP-04S14｜请求共享引用解除**　按[图 79](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership)跟踪 A、B 共同使用的前缀页 S。A 解除引用后，页 S 的请求引用数由 2 降为 1。重复处理 A 的归还消息后引用数仍为 1，B 的读取和生成结果应保持正确。全部请求解除引用后，缓存管理器可按缓存策略继续持有该页。
+
+<a id="tp-04s14a"></a>
+
+**TP-04S14a｜逐卡归还证据判定**　2026-12-28 的 20261228T115255Z_page_ownership_5acdf2c6 用[独立合成记录](../test/distributed/run_page_ownership.py)核对三个正常组规模和十七个损坏场景。各卡物理编号允许不同。此项不涉及设备计算、真实页池或实际 IPC。
+
+<a id="tp-04s14b"></a>
+
+**TP-04S14b｜页复用与同伴续算**　[设备检查](../docs/tp/IMPLEMENTATION_PLAN.md#page-ownership-replay)扩展[按代次查询](#tp-04l3p4)。逐卡证实 A、B 共有同一只读页，C 领取 A 刚归还的尾页。重发 A 的收尾命令后，每张卡仍持有 B 和 C 的正确使用权，B 结束时最后一个活动引用解除，后续请求仍能命中。B、C 分别与单独运行的两步自由生成比对，不能以某一条通过代替另一条。
 
 <a id="tp-04s15"></a>
 

@@ -2349,3 +2349,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 | 历史确认 | [本卡回执索引](../../src/distributed/release_history.h)仅保留 C++ 元数据。归还与解引用两份清单中同一池的同一个分配记录只能出现一次。不能核销其他请求的上下文，解除后仍共享的页数不能超过本代持有页数。 |
 
 [Python 检查入口](../../test/distributed/run_release_history.py)在 --build 模式运行 [C++ 主机用例](../../test/distributed/release_history_check.cpp)。[TP-04S12a](../../project/TODO.md#tp-04s12a)检查资源身份和回执，连续请求的模型复用还需真实设备验证。未改变 CUDA C++ 算子或通信消息格式。
+
+<a id="page-ownership-replay"></a>
+
+### 7.82 独占尾页复用与共享前缀解除
+
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)用 C++ 在确认本卡设备访问结束、核实页池后记录本代使用权。各层 K 和 V 的同号页构成一项。上下文与可写页列入归还清单，冻结的前缀页列入解除清单，另计仍有活动持有者的页数。销毁请求上下文后再核对各层实际引用，成功才登记回执。物理编号只在本卡解释，历史回执不重复操作页池或刷新预算。
+- [C++ 设备检查](../../test/distributed/request_references_check.cpp)在一个常驻模型实例内让 A、B 领取相同前缀，A 退出后 C 复用其尾页。重发 A 的归还指令并核实各卡占用。B 和 C 均继续生成，随后在同一实例上按相同前缀条件分别运行独立对照。只在显式索引诊断下导出首次归还清单，沿用原 CUDA C++ 前向和采样路径。
+- [Python 设备入口](../../test/distributed/run_request_references.py)通过 --request-references-only 逐卡核对页表、解码输入、重复归还后的持有者和缓存再次领取，再按每条请求自己的采样记录依次执行 exact、top5、top5_near_tie。独立的 [Python 模拟检查](../../test/distributed/run_page_ownership.py)通过 --page-ownership-only --fixtures-only 只验证证据判定。验收范围分列于[主表](../../project/TODO.md#tp-04s14a)。

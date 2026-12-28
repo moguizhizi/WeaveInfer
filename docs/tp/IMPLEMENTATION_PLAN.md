@@ -1599,3 +1599,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [报告检查](../../test/distributed/run_request_deadline.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--deadline-only --build <已有产物目录>` 运行本节五项和前节十五项主机检查。核对提前收到任务的三张卡、两个请求的结束原因或故障归属。`--fixtures-only` 不执行 C++ 套接字检查 |
 
 主机检查只证明下发顺序和回执处理。设备验收还需在 TP4 延迟一张卡，核对其他卡实际推进了独立计算，恢复请求在全组确认前没有读取共同状态。性能收益需另行实测。
+
+<a id="tp-recompute-first"></a>
+
+### 7.20 抢占后从零重算的首块
+
+[图 19](QWEN35_PROCESS_MIGRATION.md#fig-worker-overlap)适用于已经确定从头重算的请求。常驻 TP 服务重新准入时，如果本次初始化明确不申请前缀，协调器可将首个 Prefill 分块加入[上一节](#tp-restore-peers)的第二帧。即使没有其他请求，先完成分配的卡也可先收到任务。若还需协商前缀，即使最终命中长度为零，也要按共同恢复流程确认本次起点。
+
+| 模块和技术 | 职责 |
+| --- | --- |
+| [请求生命周期](../../include/distributed/request_lifecycle.h)和[指令检查](../../include/distributed/executor_command.h)，C++ | 保留 UUID、原提示词和已接受的输出。仅在新代次、从位置零开始、输入历史及采样步匹配时允许登记首块。登记不代表任何卡已完成计算 |
+| [调度器](../../src/distributed/generation_round.cpp)，C++ | 沿用候选实际可用的 Token 和 KV 页，以及原分块上限。已发出的首块即使在等待中取消也保留本轮扣账，确认实际占用后归还，迟到的结果不交付。诊断需要完整词表时保留原逐帧路径 |
+| [通信线程](../../src/distributed/process_group.cpp)和[本卡执行入口](../../src/distributed/executor_worker.cpp)，C++ | 发送前再次检查首块。各卡初始化成功后按连接发送同一批次，沿用本卡执行器、设备采样和原有集合通信。协调器核对两帧回执后才提交结果，未启用新的 GPU 算子 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++ | 两个请求各输入 1023 个 Token，第二轮写满 16 页。下一轮抢占后准入的请求。再次准入时按 0、3、1、2 的顺序确认，前三卡须在末卡确认前收到首块。另检查非法首块与部分确认 |
+| [报告检查](../../test/distributed/run_tp_recompute.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--tp-recompute-only --fixtures-only` 核对 28 个合成报告。用 `--tp-recompute-only --build <已有产物目录>` 执行六项收发和五项保护检查 |
+
+抢占时已有两个输出，重算的历史共 1025 个位置。完整首块只采样第 3 步。若上限为 1023，首块不采样，后续 2 个位置处理完才采样第 3 步。取消后只保留已交付的两步。主机检查使用合成 Token，设备仍需按 [TP-04W1](../../project/TODO.md#tp-04w1) 验证实际本地计算与必要的跨卡等待。

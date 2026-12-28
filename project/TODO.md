@@ -729,7 +729,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04U](#tp-04u) | [全项目统一请求状态定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state) | 已接 C++ 四维记录与抢占重入，实际调度触发待接入 | 待编译及验证 | 未验收 | 核对同一请求的主状态、执行阶段、结束原因及各卡资源回收状态能否同时准确表达 |
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，已接单卡生命周期模块 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已接[安全暂停和重入状态](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，原序排队与输出交付待接入 | 待编译及验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
-| [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接逐卡核对、重新分配及本卡就绪检查，多卡实际恢复待接入 | 待编译及验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
+| [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接本卡就绪检查及[从零重算的逐卡下发](../docs/tp/IMPLEMENTATION_PLAN.md#tp-recompute-first)，需要前缀协商时仍走共同确认 | 待编译及 GPU 验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
+| [TP-04W1a](#tp-04w1a) | 四卡重算报告判定 | Python 合成证据 | 28/28 模拟通过 | 验收成功 | 只验证重算与异常证据的接收和拒绝，不代替 C++ 调度或多卡运行 |
+| [TP-04W1b](#tp-04w1b) | 四卡重算首块的实际下发顺序 | 已接六项 C++ 套接字用例 | 待编译及主机执行 | 未验收 | 核对逐卡下发、历史续算、同批独立任务、撤销、预算和过期回执 |
+| [TP-04W1c](#tp-04w1c) | 重算指令和完成进度的保护 | 已接五项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 非法命令在发帧前拒绝，资源占用未齐时不能确认整组进度 |
 | [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已接逐卡核对、[服务事件交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-handoff)和[分卡下发独立批次](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-peers) | 待编译及 GPU 验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
 | [TP-04W2a](#tp-04w2a) | 四卡重新准入回执的报告判定 | Python 合成证据 | 10/10 模拟通过 | 验收成功 | 只核对报告中的结束原因、恢复位置及异常归属，不代替实际调度 |
 | [TP-04W2b](#tp-04w2b) | 四卡重新准入期间的事件交接与预算 | 已接五项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 验证排队变化、原时限、取消、迟到的占用确认、续算和异常隔离 |
@@ -3527,6 +3530,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04w1"></a>
 
 **TP-04W1｜抢占后重新准入时各卡独立准备与计算**　2026-12-24 用户确认[重新准入后的跨卡等待规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync)。对照[图 16](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-preemption-resources)检查原资源的保留或归还条件。重新准入后，在 TP4 中延迟 Worker 2 的资源准备，核对其余卡可独立申请显存、分配 KV Cache 和执行无跨卡依赖的回载。若已选定从头重算，核对本地输入和资源就绪的卡可先计算，直到遇到必要的数据依赖。恢复策略选择仍由 [TP-04X1](#tp-04x1) 跟踪。
+
+<a id="tp-04w1a"></a>
+
+**TP-04W1a｜四卡重算报告判定**　2026-12-28 通过[后台入口](../test/distributed/launch_qwen35_process.sh)运行 `--tp-recompute-only --fixtures-only`。目录 `20261228T014005Z_tp_recompute_244a0c3a` 的 11 项有效报告和 17 项错误报告覆盖下发次序、首块位置数、尾块和生成步、取消、错误序号、同批归属和保护时机。详见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-recompute-first)。
+
+<a id="tp-04w1b"></a>
+
+**TP-04W1b｜四卡重算首块的实际下发顺序**　[主机检查器](../tools/src/tp_check.cpp)通过正式调度器和四对本地套接字延迟第 2 号连接。整段、同批、分块、整段取消、分块取消和回执过期分别核对下发次数、历史长度、预算和输出。设备执行另由 [TP-04W1](#tp-04w1) 核对。
+
+<a id="tp-04w1c"></a>
+
+**TP-04W1c｜重算指令和完成进度的保护**　仍有前缀待协商、资源代次过期、首块起点非零、中间块请求采样时拒绝登记，通信层不得占用序号。另核对前三卡已就绪时保留在途计划，末卡确认后才可接受整组进度。
 
 <a id="tp-04w2"></a>
 

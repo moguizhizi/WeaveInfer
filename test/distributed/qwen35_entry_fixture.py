@@ -287,7 +287,7 @@ def serve(args, report):
             return concurrent(channel, Path(args["--model"]), report, cache)
         case = Path(args["--model"]).name
         capability = {}
-        if case.startswith("resident_prefix_"):
+        if case.startswith("resident_prefix_") or case == "resident_load_dp_cache":
             if args.get("--prefix-cache") != "1":
                 raise ValueError("expected native prefix cache")
             if case.startswith("resident_prefix_host_"):
@@ -354,6 +354,14 @@ def serve(args, report):
                               request_deadline="monotonic_ns")
             if case.startswith("resident_load_"):
                 capability.update(load_stats=2, load=resident_load(report, 0))
+                if case.startswith("resident_load_dp_") and report["workers"][0]["device"] != 0:
+                    if case.endswith("_legacy"):
+                        capability["load_stats"] = 1
+                    if case.endswith("_missing"):
+                        capability.pop("kv_capacity")
+                        capability.pop("load_stats")
+                    if case.endswith("_device"):
+                        report["workers"][0]["device"] = 0
                 if case == "resident_load_version":
                     capability["load_stats"] = 3
                 if case == "resident_load_bool":
@@ -395,7 +403,8 @@ def serve(args, report):
                                        shutdown_complete=True))
                     return
                 if case.startswith("resident_"):
-                    (Path(args["--model"]) / f'frame-{data["id"]}.json').write_text(json.dumps(data))
+                    marker = f'dev{report["workers"][0]["device"]}-' if case.startswith("resident_load_dp_") else ""
+                    (Path(args["--model"]) / f'{marker}frame-{data["id"]}.json').write_text(json.dumps(data))
                     if case.startswith("resident_growth_") and data["id"] == 1:
                         growth_response(channel, case, report, cache, data)
                         continue
@@ -430,7 +439,7 @@ def serve(args, report):
                     continue
                 if case.startswith("resident_load_"):
                     resident_events(channel, report, data, case)
-                if case.startswith("resident_prefix_") and data["op"] == "clear_prefix_cache":
+                if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution="eager", cache=cache))
                     continue
@@ -465,6 +474,9 @@ def serve(args, report):
                     return
                 result = dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
                               token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
+                if case == "resident_load_dp_cache":
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = 0 if data["id"] == 1 else 128
                 if case.startswith("resident_prefix_"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = {
@@ -492,6 +504,10 @@ def main():
         report = dict(status="PASS", backend=f"qwen35_process_tp{len(devices)}_eager", execution="eager", model_type="qwen3_5",
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=workers)
+        if model.name.startswith("resident_load_dp_"):
+            # 保留每次启动的真实 PID，启动在最后一个副本失败时也能逐组核实清理。
+            (model / f"startup-{os.getpid()}.json").write_text(
+                json.dumps([os.getpid(), *(w["pid"] for w in workers)]))
         mode = args.get("--schedule-mode", "offline")
         tokens = int(args.get("--max-batched-tokens", 2048 if mode == "online" else 8192))
         batch = int(args.get("--max-batch", min(256, tokens)))

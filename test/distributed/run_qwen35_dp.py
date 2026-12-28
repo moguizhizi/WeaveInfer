@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""通过普通 DP 工厂启动多个独立的稠密模拟进程组，核验设备、路由和实际返回结果。"""
+
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+from run_dp_isolation import terminate
+from run_dp_recovery import wait_replacement
+from run_http_admission import require
+from run_qwen35_batch import run_suite
+from run_resident_load import factory, tokenizer_module
+from test_parallel_config import inventory
+from weaveinfer import parallel_config
+from weaveinfer.util import make_normal_llm_model
+
+ERRORS = {
+    "legacy": "requires native load_stats=2",
+    "missing": "continuous batching requires multiplex and KV capacity",
+    "device": "invalid Qwen3.5 worker identity",
+    "prefix": "requires a native prefix directory",
+    "short": "not enough visible CUDA devices",
+}
+CASES = tuple("resident_load_dp_" + kind for kind in (
+    "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "text", "stream", "vocab", "cache", "restart", *ERRORS))
+
+
+def environment():
+    """/** 只替换硬件枚举与分词器，保留正式参数校验、进程组、会话和负载协议。 */"""
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ, CUDA_VISIBLE_DEVICES="3,2,1,0"))
+        stack.enter_context(patch.object(parallel_config, "cuda_inventory", return_value=inventory((3, 2, 1, 0))))
+        stack.enter_context(patch.dict(sys.modules, transformers=tokenizer_module()))
+        return stack.pop_all()
+
+
+def request():
+    """/** 采用跨两页的固定输入，EOS 取自模拟模型的嵌套文本词表。 */"""
+    return dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[15])
+
+
+def check_pool(model, dp, tp, policy, row):
+    """/** 核实每个副本独立建组、组内 Rank 从零编号、模型与逻辑卡映射一致。 */"""
+    report = row["ready"] = model.ready
+    backend = f"qwen35_process_tp{tp}_eager"
+    # 首次启动存档必须保留，重建后的实时身份由内存快照提供，另查每次恢复的记录。
+    initial = row.setdefault("initial_ready", report)
+    require(json.loads((model.output / "replicas.ready.json").read_text()) == initial, "wrong startup evidence")
+    require(model.backend == report["backend"] == backend and report["model_load_count"] == dp and
+            report["dp_routing"] == policy and len(report["replicas"]) == dp, "wrong pool identity")
+    groups = set()
+    for rank, entry in enumerate(report["replicas"]):
+        ready = entry["ready"]
+        groups.add(ready["coordinator_pid"])
+        require(entry["dp_rank"] == rank and ready["model_load_count"] == 1 and ready["backend"] == backend,
+                "wrong replica identity")
+        require(Path(entry["output"]).is_relative_to(model.output / f"replica-{rank}"), "shared output")
+        require([(w["rank"], w["device"]) for w in ready["workers"]] ==
+                [(i, rank * tp + i) for i in range(tp)], "wrong device binding")
+        require(all(os.getpgid(w["pid"]) == ready["coordinator_pid"] for w in ready["workers"]), "foreign worker")
+    require(len(groups) == dp and len({w["pid"] for w in report["workers"]}) == dp * tp, "shared process")
+
+
+def exercise(directory, model, kind, dp, tp, policy, row):
+    """/** 核对嵌套词表、生成回调、跨副本身份以及本地缓存清理，错误输入不得提交。 */"""
+    if kind == "vocab":
+        try:
+            model.generate(dict(request(), token_ids=[16]))
+        except ValueError as error:
+            row["error"] = str(error)
+            require("outside model vocabulary" in str(error) and not list(directory.glob("dev*frame-*")),
+                    "bad vocabulary rejection")
+        else:
+            raise RuntimeError("invalid Token reached a replica")
+    if kind == "text":
+        row["response"] = model.response("测试", max_length=1)
+        require(row["response"] == "答", "wrong decoded response")
+        return
+
+    if kind == "restart":
+        old, peer = model.replicas
+        terminate(model)
+        wait_replacement(model, old)
+        row["recovery_file"] = str(model.output / "recovery-0-1.json")
+        require(model.replicas[1] is peer and model.replicas[0].session.devices == old.session.devices,
+                "recovery moved a TP group")
+        check_pool(model, dp, tp, policy, row)
+
+    outputs = row["outputs"] = []
+    for i in range(dp * 2):
+        tokens = []
+        key = f"00000000000040008000{i:012x}"
+        result = model.generate(request(), _uuid=key, on_token=tokens.append if kind == "stream" else None)
+        outputs.append(result)
+        rank = i % dp
+        require(result["dp_rank"] == rank and result["token_ids"] == [3] and
+                result["uuid"] == key and result["request"] == request(), "wrong request result")
+        require(tokens == ([3] if kind == "stream" else []), "wrong stream")
+        frame = json.loads((directory / f'dev{rank * tp}-frame-{result["id"]}.json').read_text())
+        require(frame["uuid"] == key and bool(frame.get("stream_load")) == (policy == "load"),
+                "wrong routing or telemetry subscription")
+        if policy == "load":
+            require([s["kv_cache_usage"] for s in result["load_samples"]] == [0.125, 0.0], "stale load")
+    if kind == "cache":
+        require([r["restored_tokens"] for r in outputs] == [0] * dp + [128] * dp, "mixed cache histories")
+        row["clear"] = model.clear_prefix_cache()
+        require(len(row["clear"]) == dp and all(x["status"] == "PASS" for x in row["clear"]), "cache clear failed")
+
+
+def fixture(directory, name, row):
+    """/** 验证正式工厂能正确接入或明确拒绝每种配置，并检查关闭时无残留进程。 */"""
+    kind = name.removeprefix("resident_load_dp_")
+    dp = 4 if kind == "four" else 2
+    tp = 3 if kind == "short" else 1 if kind.startswith("tp1") or dp == 4 else 2
+    policy = "round_robin" if kind.endswith("_rr") else "prefix" if kind == "prefix" else "load"
+    flags = [] if policy == "load" else ["--dp-routing", policy]
+    if kind in ("cache", "prefix"):
+        flags += ["--prefix-cache", "true"]
+    if kind == "restart":
+        flags += ["--dp-restart-limit", "1", "--dp-restart-interval-ms", "0"]
+    args = factory(directory, tp, "--dp", str(dp), *flags)
+    with environment():
+        try:
+            with make_normal_llm_model(args) as model:
+                require(kind not in ERRORS, "invalid group accepted")
+                check_pool(model, dp, tp, policy, row)
+                exercise(directory, model, kind, dp, tp, policy, row)
+        except (ValueError, RuntimeError) as error:
+            row["error"] = str(error)
+            if kind not in ERRORS or ERRORS[kind] not in str(error):
+                raise
+
+    if kind == "restart":
+        evidence = row["recovery"] = json.loads(Path(row["recovery_file"]).read_text())
+        require(evidence["installed"] and evidence["old_group_reaped"] and
+                evidence["old_pid"] == row["initial_ready"]["replicas"][0]["ready"]["coordinator_pid"] and
+                evidence["pid"] == row["ready"]["replicas"][0]["ready"]["coordinator_pid"] and
+                evidence["pid"] != evidence["old_pid"], "wrong replacement evidence")
+    started = row["processes"] = [json.loads(p.read_text()) for p in sorted(directory.glob("startup-*.json"))]
+    expected = 0 if kind in ("prefix", "short") else dp + int(kind == "restart")
+    require(len(started) == expected and all(len(pids) == tp + 1 for pids in started), "wrong startup count")
+    require(all(not Path(f"/proc/{pid}").exists() for group in started for pid in group), "unreaped group")
+
+
+if __name__ == "__main__":
+    if "--fixtures-only" not in sys.argv:
+        sys.exit("仅使用本地模拟协调器")
+    sys.exit(run_suite("Qwen3.5 普通 DP 启动和分发", CASES, (), (), fixture, None))

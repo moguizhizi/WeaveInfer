@@ -193,6 +193,10 @@ elif [[ ${1:-} == --resident-load-only ]]; then
     shift
     name=resident_load
     runner=run_resident_load.py
+elif [[ ${1:-} == --qwen35-dp-only ]]; then
+    shift
+    name=qwen35_dp
+    runner=run_qwen35_dp.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

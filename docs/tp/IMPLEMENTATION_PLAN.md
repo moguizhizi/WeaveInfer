@@ -2427,3 +2427,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型层](../../src/models/qwen3_5.cpp)通过 CUDA Runtime 从真实采样槽收集设备 Token，按本轮顺序重填位置和各行的实际页表。复用已有 CUDA C++ 的批量查表、全注意力、卷积和递归算子。线性状态按请求拷入图专用 FP16 张量，回放后按相同映射回写。输出按原顺序交给公共采样模块。图工作区和输出租约分别计入启动预算。
 - [C++ 进度管理](../../src/distributed/qwen35_cache_state.h)在提交前同时撤销各行旧位置的可用性，只有设备完成、每层写入完整且所有行布局有效时才一起推进。图内失败则隔离本卡，不允许部分交付。诊断按请求导出各自页表切片，插入位置为追加后的尾页有效长度减一。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--qwen35-batch-graph-only`。[C++ 检查器](../../test/distributed/qwen35_index_check.cpp)单独核验整批位置失效与确认，设备模式通过正式进程组依次执行 127 和 128 Token 的两条输入、两轮换序解码和单请求续算。[Python 检查器](../../test/distributed/run_qwen35_batch_graph.py)读取实际回放次数、输入、页表、回执、采样和分数，按请求与相同计划的 Eager 结果逐级比较。`--fixtures-only` 仅检验报告判定。分项见 [TP-04AK1c](../../project/TODO.md#tp-04ak1c)、[TP-04AK1d](../../project/TODO.md#tp-04ak1d)、[TP-04AK1e](../../project/TODO.md#tp-04ak1e)。
+
+<a id="dense-four-graph"></a>
+
+### 7.91 稠密单卡四行图及三请求补齐
+
+- [C++ 协调器](../../src/distributed/process_group.cpp)将关闭补齐的配置传给 [GPU 工作进程](../../tools/src/tp_worker.cpp)和[公共执行入口](../../src/distributed/executor_worker.cpp)。选图和接收指令时都要核对能力。关闭后保留精确四行图，三行走 Eager。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)在容量至少为四槽时捕获四行图。开启补齐且每池可用页数大于已承诺的最低容量时，各全注意力层 K、V 池单独持有相同末页号，将可分配页数减一后上报。预留页不参与请求分配、前缀命中和淘汰。物理存储统计仍包含该页，计算空闲量时仅扣除一次。余量不足时只声明精确规格。卸载时先确认设备访问结束，销毁图后归还末页。
+- [C++ 模型实现](../../src/models/qwen3_5.cpp)使用 CUDA Runtime 和原有 CUDA C++ 算子。补齐时真实行只读写本请求状态，尾行输入、位置、卷积与递归中转区先清零，全注意力只使用专属页的第一个位置。回放后只复制前三行 FP32 分数与对应状态，公共采样器只接收三个真实请求。再次切到完整四行时，第四条请求使用自己的状态和设备输入。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-graph-padding-only` 使用[C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)执行 4 → 3 → 4。第四个请求退出，新请求在第三轮加入。[Python 验收](../../test/distributed/run_qwen35_graph_padding.py)分别运行精确模式和允许补齐模式，核对真实输入与补齐页、请求回执、贪心采样参数和结果槽，逐请求比较生成和同输入的三种缓存。设备用例需要实测容量至少多出一页，不能以 Eager 代替补齐回放。模拟和主机检查分别见 [TP-04AK2a](../../project/TODO.md#tp-04ak2a)、[TP-04AK2b](../../project/TODO.md#tp-04ak2b)，随机采样另验。

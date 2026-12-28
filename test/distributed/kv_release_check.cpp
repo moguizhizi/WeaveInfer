@@ -1,0 +1,202 @@
+// 常驻调度主机检查。用模拟的逐卡容量和回执驱动公共调度器，不创建 CUDA 上下文。
+#include "distributed/process_generation.h"
+
+#include <future>
+#include <iostream>
+#include <set>
+
+namespace {
+using namespace weaveinfer::distributed;
+
+/** 报告首个不符合预期的预算、身份或时序。 */
+void Require(bool ok, const char *reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+/**
+ * 在本轮已有两项占用的前提下计算可与归还交错的最小进度。
+ * @param mode 每例独立改变一项空闲量、待归还位置或最小分块限制。
+ */
+void Budget(const std::string &mode) {
+    const uint32_t retiring = mode == "full" ? 128 : mode == "none" ? 0 : mode == "partial" ? 129 : 1;
+    const uint32_t current = mode == "tail" ? 127 : 128;
+    const uint32_t minChunk = mode == "two_pages" || mode == "one_short" ? 129 : 1;
+    const bool consumed = mode == "consumed";
+    const bool ready = consumed || mode == "one_short" || mode == "ready";
+    const auto free = mode == "legacy" ? std::nullopt : std::optional<uint32_t>(ready ? 1 : 0);
+    GenerationBudget room({16, 128}, 3, 2048, 3, 512, 0, free, {minChunk, 1, 1});
+    room.Hold(retiring);
+    room.Hold(current);
+    if (consumed) {
+        room.Hold(128);
+        room.Debit(128, 1, 129, false, 128);
+    }
+
+    const auto before = room.Available();
+    const auto count = room.Continuation(current, 640, retiring);
+    const auto after = room.Available();
+    Require(before.slots == after.slots && before.pages == after.pages && before.tokens == after.tokens &&
+            before.stateSlots == after.stateSlots, "trial changed budget");
+    std::cout << ",\"count\":" << count << ",\"pages\":" << after.pages << ",\"tokens\":" << after.tokens;
+}
+
+/**
+ * 用真实常驻队列核对 A 归还时 B 的跨页追加、C 的尾页追加及实际交付。
+ * @param mode 选择单卡、跨卡、超时、分块、空闲页及整页保留路径。
+ */
+void Run(const std::string &mode) {
+    const bool prefill = mode == "flow_prefill";
+    const bool third = mode == "flow_peer";
+    const bool full = mode == "flow_full";
+    const bool ready = mode == "flow_ready";
+    const bool timeout = mode == "flow_timeout";
+    const bool paired = full || ready || third;
+    const size_t world = mode == "flow_single" ? 1 : 2;
+    const size_t rows = third ? 3 : 2;
+    size_t batches = 0, pairs = 0, failures = 0;
+    std::set<uint32_t> done;
+    std::vector<size_t> partial;
+    RequestKey first{};
+    GenerationBackend backend;
+    backend.ranks = world;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    auto group = [&](ExecutorReply reply, std::optional<uint32_t> available) {
+        reply.readyPages = available;
+        if (world > 1) {
+            reply.rankUsage.assign(world, reply.usage);
+            if (available) {
+                reply.rankReadyPages = {*available + 1, *available};
+            }
+        }
+        return reply;
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 16;
+            if (world > 1) reply.rankKVPages.assign(world, 16);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            if (!first.generation) first = cmd.key;
+            reply.usage.slots = 1;
+        } else {
+            Require(cmd.op == ExecutorOp::UnloadModel, "unexpected synchronous operation");
+        }
+        return group(reply, std::nullopt);
+    };
+
+    auto compute = [&](const ExecutorCommand &cmd, std::optional<uint32_t> available) {
+        ExecutorReply reply{32};
+        reply.computed = cmd.start + cmd.count;
+        reply.token = cmd.step ? 6 + cmd.step : 0;
+        reply.usage = {(reply.computed + 127) / 128, 1, 0};
+        return group(reply, available);
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        std::vector<ExecutorReply> results;
+        if (++batches == 1) {
+            Require(plans.size() == rows && plans.front().key == first && plans[1].count == 128,
+                    "unexpected first batch");
+        } else {
+            Require(batches == 2 && done.count(1) && !timeout && plans.size() == 1 && plans[0].start == 128 &&
+                    plans[0].count == 1 && plans[0].phase == (prefill ? Phase::Prefill : Phase::Decode),
+                    "did not recheck after release");
+        }
+        for (size_t i = 0; i < plans.size(); ++i) {
+            const auto free = i + 1 == plans.size() ?
+                std::optional<uint32_t>(ready && batches == 1 ? 1 : 0) : std::nullopt;
+            results.push_back(compute(plans[i], free));
+        }
+        return results;
+    };
+    backend.releaseAsync = [&](const ExecutorCommand &cmd, const std::shared_ptr<WorkerReceipt> &signal) {
+        std::promise<ExecutorReply> promise;
+        auto future = promise.get_future();
+        if (world > 1) signal->PublishRelease({cmd.key, 1, 32});
+        if (timeout && cmd.key == first) {
+            promise.set_exception(std::make_exception_ptr(std::runtime_error("process TP control timeout")));
+        } else {
+            promise.set_value(group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1));
+        }
+        signal->Publish();
+        return future;
+    };
+    backend.releaseBatchAsync = [&](const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
+                                    const std::shared_ptr<ReleaseBatchWindow> &window) {
+        Require(paired && ++pairs == 1 && end.key == first && plans.size() == 1 &&
+                plans[0].phase == Phase::Decode && plans[0].start == (third ? 1u : 128u),
+                "invalid independent continuation");
+        window->batch.push_back(compute(plans[0], 0));
+        window->batchLast.assign(world, 0);
+        window->released = group(ExecutorReply{32}, 1);
+        window->Publish(ReleaseBatchWindow::First::Batch);
+        window->done->PublishRelease({end.key, 1, 32});
+        std::promise<void> promise;
+        auto future = promise.get_future();
+        promise.set_value();
+        window->done->Publish();
+        return future;
+    };
+
+    ProcessGeneration engine(std::move(backend), "host", "text", 128, 0.9, {3, 2048}, {}, PrefixOptions{128});
+    GenerationOptions options;
+    options.maxNewTokens = 1;
+    engine.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(full ? 128 : 1, 1), options);
+    options.maxNewTokens = prefill ? 1 : 2;
+    engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(prefill ? 129 : 128, 2), options);
+    if (third) engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
+
+    GenerationEvents events;
+    events.wake = std::make_shared<SchedulerWake>();
+    events.wait = [&](const WorkerReceipt &receipt, auto) {
+        std::unique_lock<std::mutex> lock(events.wake->mutex);
+        Require(receipt.Ready(lock), "fixture omitted receipt");
+        return true;
+    };
+    events.rankReleased = [&](const RequestKey &key, size_t rank) {
+        if (key == first) {
+            // 独立批次先确认时，跨页 Decode 已增加 B 的一页，A 的旧页此时仍须计入。
+            const auto expected = rows + (ready || full ? 1u : 0u);
+            Require(engine.ActivePages() == expected && done.empty(), "early credit");
+            partial.push_back(rank);
+        }
+    };
+    events.cleanupFailed = [&](uint32_t id, const auto &) {
+        Require(timeout && id == 1 && engine.CleanupFailure().has_value(), "unexpected cleanup failure");
+        ++failures;
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        const auto expected = id == 1 || prefill ? std::vector<uint32_t>{7} : std::vector<uint32_t>{7, 8};
+        Require(!timeout && id && id <= rows && done.insert(id).second && error.empty() &&
+                result.finishReason == "length" && result.tokenIds == expected, "incorrect final output");
+    };
+    try {
+        engine.Advance(events);
+        if (done.size() != rows) engine.Advance(events);
+        engine.RequireIdle();
+        Require(!timeout && done.size() == rows && !engine.ActivePages(), "incomplete delivery");
+    } catch (const std::runtime_error &error) {
+        if (!timeout || std::string(error.what()) != "process TP control timeout") throw;
+        Require(failures == 1 && done.empty() && batches == 1 && engine.ActivePages() == 2, "timeout credited pages");
+    }
+    Require(partial == (world == 1 ? std::vector<size_t>{} : std::vector<size_t>{1}), "wrong rank progress");
+    std::cout << ",\"batches\":" << batches << ",\"paired\":" << pairs << ",\"done\":" << done.size()
+              << ",\"failures\":" << failures << ",\"partial\":" << partial.size();
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        Require(argc == 2, "missing scenario");
+        const std::string mode = argv[1];
+        std::cout << "{\"backend\":\"scheduler/kv-release\"";
+        if (mode.rfind("flow_", 0) == 0) Run(mode);
+        else Budget(mode);
+        std::cout << ",\"status\":\"PASS\"}\n";
+        return 0;
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        std::cout << ",\"status\":\"FAIL\"}\n";
+        return 1;
+    }
+}

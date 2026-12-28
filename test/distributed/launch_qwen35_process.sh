@@ -89,6 +89,10 @@ elif [[ ${1:-} == --capacity-recheck-only ]]; then
     shift
     name=capacity_recheck
     runner=run_capacity_recheck.py
+elif [[ ${1:-} == --kv-release-only ]]; then
+    shift
+    name=kv_release
+    runner=run_kv_release.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

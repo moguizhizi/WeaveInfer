@@ -1787,7 +1787,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [协调器](../../tools/src/tp_generate.cpp)，C++ 与[会话适配](../../tools/weaveinfer/qwen3_process_session.py)，Python | 单次和常驻报告携带 model_features，含 ranks 和 common。Python 核对每卡配置、交集和卸载前后快照。未请求主机缓存且旧版会话始终省略该段时仍可连接。兼容模型的专有协议保持独立 |
 | [文本请求准备](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 在调用模板或分词器前检查输入，避免模板忽略图片后仍产生正常文本。HTTP 已在消息校验时拒绝非文本输入。新增模型能力须在对应请求入口明确检查，未知可选名称不会自动开放新输入形式 |
 
-[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 17 例检查分片、能力帧、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。
+[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 20 例检查分片、能力帧、磁盘依赖、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。
 
 <a id="tp-control-retry"></a>
 
@@ -2601,3 +2601,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 调度器](../../src/distributed/generation_round.cpp)沿用先基本计算、再追加预测的顺序。开启进度诊断时，按请求记录每次追加 K 个验证位置后的余额。普通批次、重算首块与归还期间的独立续算均先报告基本任务。提交前撤回按完整宽度退账，执行后拒绝候选只修正保留位置。
 - [C++ 协调入口](../../tools/src/tp_generate.cpp)把预测事件写入现有诊断流。记录不增加 Worker 指令或 GPU 同步。[主机检查](../../test/distributed/mtp_budget_check.cpp)用同一请求的余额差核对下发的候选数，整批再核对提交总量。
 - [Python 后台检查](../../test/distributed/run_mtp_rounds.py)使用 --mtp-rounds-only。按会话内序号、UUID、上下文和生成步关联预算、实际提交与各卡保留记录。逐请求确认真实输入、接受前缀和缓存位置，对照同一常驻会话的独立和并发输出。分别记录[模拟判读](../../project/TODO.md#tp-04ap1b)与[正式设备对照](../../project/TODO.md#tp-04ap1c)。
+
+<a id="tp-disk-prefix"></a>
+
+### 7.112 稠密 Qwen3.5 进程的磁盘前缀回载
+
+- [Python 启动配置](../../tools/weaveinfer/hicache.py)默认关闭磁盘层。开启分层缓存后，同时提供 `--hicache-disk-dir` 和 `--hicache-disk-bytes`，指向已有的本机绝对目录并限制实例在本机写入的缓存数据总字节数。沿用写穿或选择性写穿，保留 CPU 驻留层。[C++ 启动解析](../../src/hicache.cpp)按本机 Worker 总数均分，普通 DP 使用所有副本的总卡数。不能用磁盘空间增大 GPU 常驻容量或降低请求最低需求。
+- [C++ 磁盘目录](../../src/distributed/worker_disk_prefix.h)只在本卡本次模型加载期间有效。临时文件创建后立即解除目录项，完整页与快照分别按完整 Token 历史和位置检索。只备份已经完成写穿的对象。文件按容量循环写，先撤销重叠索引再写入，全部写完才发布。清空时撤销目录并截断文件，卸载或进程退出时关闭。损坏检测只用于临时文件的意外错误。此路径使用同步文件读写，未验证延迟收益，不提供重启复用。
+- [C++ 公共前缀恢复](../../src/distributed/worker_host_prefix.h)优先使用显存和 CPU，按需从磁盘读入[共用主机预算的槽位](../../src/hicache_store.cpp)。预算锁仅用于取得槽位，读文件不持锁。缺页、短读、校验失败或中转空间不足时不发布该对象。KV 段遇缺口停止延长，快照缺失时仍可检查其他完整位置。模型布局留在执行器进程内，不从磁盘读取指针。
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)沿用同一次 TP 恢复位置协商。已驻留页借用引用，CPU 与磁盘来源只为缺少的物理页领取一次目标页。线性状态按共同位置恢复到请求私有空间。[CUDA C++ 传输](../../src/devices/cuda/hicache_transfer.cu)沿用现有主机到设备路径，完成后才更新恢复进度。
+- [Python 后台入口](../../test/distributed/run_disk_prefix.py)使用 `--disk-prefix-only`。分别跟踪[模拟启动与记录判定](../../project/TODO.md#tp-04l18b4a)、[原生文件与中转预算](../../project/TODO.md#tp-04l18b4b)和[实际 TP2 恢复](../../project/TODO.md#tp-04l18b4)。真机用异前缀挤出种子副本，逐卡检查来源、页表和同位置快照，并对比清空后的生成。若压力未触发预期的磁盘读取，该用例失败。

@@ -110,7 +110,7 @@ def fixture(directory, name, row):
         require(not FIXTURES[name], "missed invalid evidence")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False):
     """/** 使用同一输入、分块和页策略，显式启停公共预测参数。 */"""
     from transformers import AutoTokenizer
 
@@ -118,7 +118,7 @@ def probe(args, directory, row, *, peer=False):
     config = json.loads((model / "config.json").read_text())
     vocab = config.get("text_config", config)["vocab_size"]
     decoder = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True).decode
-    length, count, requested, prefix = DEVICE[row["case"]]
+    length, count, requested, prefix = cases[row["case"]]
     request = dict(token_ids=[3 + i % 23 for i in range(length)], max_new_tokens=count,
                    temperature=0, top_k=0, top_p=1, eos_token_ids=[])
     row["requested"] = requested
@@ -136,6 +136,8 @@ def probe(args, directory, row, *, peer=False):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
         settings = dict(WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_QWEN35_MTP_TRACE="1",
                         WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
+        if progress:
+            settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
         info = row[label] = dict(command=shlex.join(command), environment=settings)
         with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:
             with case_process(command, stdout=stdout, stderr=stderr, env={**clean, **settings}) as proc:

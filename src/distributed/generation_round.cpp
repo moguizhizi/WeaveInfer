@@ -483,8 +483,93 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
     throw std::logic_error("unreachable generation retry");
 }
 
+/**
+ * 归还一项已结束的分配，并允许其他活动请求独立执行一轮。
+ * 不依赖待归还资源，不接纳新项，不在该批次上叠加提前续算。只有实际下发才消耗本轮预算。
+ * @param order 即将归还的原始入队号。
+ * @param end 本代最终归还指令。
+ * @param events 控制线程的交接和输出回调。
+ * @param released 完整确认后、交付原请求前置真，后续的计算故障不得再上报为该请求回收失败。
+ * @return 已交给双帧事务时返回真。条件不足时保留普通归还路径，提交后任何错误均不得重发。
+ */
+bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end,
+                                          const GenerationEvents &events, bool &released) {
+    if (!backend.releaseBatchAsync || !events.wait || running.size() < 2 || !waiting.empty() ||
+        (end.reason != FinishReason::EOS && end.reason != FinishReason::LENGTH)) return false;
+    auto room = NewBudget();
+    for (auto &entry : running) {
+        auto &item = entry.second;
+        const auto counts = item.request.Counts();
+        if (!item.request.AllInUse() || counts.computed != counts.planned || item.request.HasPendingStep() ||
+            (entry.first != order && Stopped(item, events))) return false;
+        room.Hold(counts.computed);
+    }
+
+    std::vector<uint64_t> orders;
+    std::vector<ExecutorCommand> plans;
+    std::vector<AdmissionRoom> snapshots;
+    for (auto candidate : ContinuationOrder(false)) {
+        if (candidate == order) continue;
+        auto &item = running.at(candidate);
+        if (events.trace && events.trace(item.sequence)) return false;
+        const auto start = item.request.Counts().computed;
+        const auto until = item.request.PrefillEnd();
+        const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
+        const auto size = room.Continuation(start, until);
+        if (!size) {
+            room.Debit(start, 0, capacity, false, until);
+            continue;
+        }
+        auto plan = PlanGenerationStep(item.request, size, false);
+        room.Debit(start, plan.count, capacity, false, until);
+        orders.push_back(candidate);
+        plans.push_back(std::move(plan));
+        snapshots.push_back(room.Available());
+    }
+    if (plans.empty()) return false;
+    for (auto candidate : orders)
+        if (Stopped(running.at(candidate), events)) return false;
+
+    nextRound.clear();
+    bool rotated = false;
+    for (size_t i = 0; i < orders.size(); ++i) {
+        auto &item = running.at(orders[i]);
+        SubmitRow(item, plans[i]);
+        if (!rotated && plans[i].phase == Phase::Prefill) {
+            prefillCursor = orders[i];
+            rotated = true;
+        }
+        if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, snapshots[i]);
+    }
+    if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
+
+    auto window = std::make_shared<ReleaseBatchWindow>(events.wake);
+    auto pending = backend.releaseBatchAsync(end, plans, window);
+    auto deliver = [&] {
+        ConfirmControl(end, window->released);
+        running.at(order).request.GroupReleased(end.key);
+        released = true;
+        Deliver(running, order, &events);
+    };
+    auto advance = [&] { AcceptRound(events, plans, orders, window->batch, false, false); };
+    Await(events, *window->first);
+    const auto first = window->published;
+    if (first == ReleaseBatchWindow::First::Release) deliver();
+    else if (first == ReleaseBatchWindow::First::Batch) advance();
+    Await(events, *window->done);
+    pending.get();
+    if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
+        throw std::runtime_error("incomplete release batch");
+    if (released) advance();
+    else deliver();
+
+    // 终态交付期间不能启动新一轮，直到两组证据均已核实并完成最后的逐卡核算。
+    readyPages = window->LatestReadyPages(backend.ranks);
+    return true;
+}
+
 /** 只有本请求的资源收尾成功后才向调用方交付结果，不查询其他请求的空闲状态。 */
-void ProcessGeneration::FinishRound(const GenerationEvents &events) {
+void ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBatch) {
     for (;;) {
         // 等待一次归还时更早遍历过的请求也可能过期，从头复查并逐个确认，避免遗留收尾项。
         RefreshDeadlines(events);
@@ -498,10 +583,16 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events) {
         if (request.Reason() == FinishReason::TIMEOUT) item.error = "request deadline exceeded";
         ExecutorCommand end{ExecutorOp::EndRequest, request.Key()};
         end.reason = request.Reason();
+        bool released = false;
         try {
+            if (allowBatch && ReleaseAndAdvance(it->first, end, events, released)) {
+                allowBatch = false;
+                continue;
+            }
             Control(end, events);
             request.GroupReleased(end.key);
         } catch (...) {
+            if (released) throw;
             cleanupError = std::current_exception();
             request.GroupLost();
             last.emplace(request);
@@ -743,7 +834,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 AcceptRound(events, plans, orders, replies, false, true);
             }
         }
-        FinishRound(events);
+        FinishRound(events, true);
         if (nextRound.size() != running.size()) nextRound.clear();
         uncertain = false;
     } catch (...) {

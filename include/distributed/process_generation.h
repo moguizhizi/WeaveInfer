@@ -127,6 +127,9 @@ struct GenerationBackend {
     /** 多卡常驻路径借用独立请求和可选的从零重算首块。入队时复制两条指令，完成通知覆盖两次组内通信。 */
     std::function<std::future<RestoreBatchReply>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                                  std::shared_ptr<WorkerReceipt>)> restoreBatchAsync;
+    /** 普通归还与独立续算各发布一次整组结果。仅支持逐卡进度的常驻后端设置。 */
+    std::function<std::future<void>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
+                                    std::shared_ptr<ReleaseBatchWindow>)> releaseBatchAsync;
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -340,7 +343,10 @@ private:
                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,
                                             GenerationBudget &room, const AdmissionRoom &available);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
-    void FinishRound(const GenerationEvents &events);
+    void FinishRound(const GenerationEvents &events, bool allowBatch = false);
+    /** 只在正常轮末尝试一次独立续算，归还方的页和槽位全程按仍在使用计入预算。 */
+    bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
+                           bool &released);
     /** 统一记录普通生成和连续批处理的已确认进度。 */
     static void TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd,
                             int64_t token = -1);

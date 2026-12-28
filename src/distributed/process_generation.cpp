@@ -99,6 +99,9 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
     backend.beginAsync = backend.releaseAsync;
+    backend.releaseBatchAsync = [&group](const auto &end, const auto &plans, auto window) {
+        return group.ExecuteReleaseBatchAsync(end, plans, std::move(window));
+    };
     if (backend.ranks > 1) {
         backend.restoreBatchAsync = [&group](const auto &begin, const auto &plans, auto receipt) {
             return group.ExecuteRestoreBatchAsync(begin, plans, std::move(receipt));

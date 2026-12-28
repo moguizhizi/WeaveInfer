@@ -45,6 +45,10 @@ elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control
     runner=run_replica_control.py
+elif [[ ${1:-} == --release-batch-only ]]; then
+    shift
+    name=release_batch
+    runner=run_release_batch.py
 elif [[ ${1:-} == --release-progress-only ]]; then
     shift
     name=release_progress

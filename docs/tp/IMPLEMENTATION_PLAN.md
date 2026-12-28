@@ -2765,3 +2765,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [批次输入](../../include/distributed/model_executor.h) 用 expertRows 表达本轮每卡相同的通信行数。本卡真实 Token 数可小于该值或为零，非 EP 计算与释放均要求零。超出工作区或不足以容纳本卡输入的通信规格在写入前拒绝。各卡仍独立持有本地请求、采样行和缓存。
 - [CUDA C++ 前向](../../src/distributed/qwen35_moe_forward.cu) 只对真实位置执行注意力和词表投影。无本地请求的卡仍按相同层序参与路由、专家计算和结果回传，不分配虚拟请求。
 - [Python 判读](../../test/distributed/run_qwen35_moe_ep_executor.py) 通过 --qwen35-moe-ep-executor-only 运行，区分模拟记录和 4 组真实设备用例。按卡比较 FP32 张量，记录最大、平均绝对误差与超出 0.005 的元素数，数值超差记 WARNING，缺失、行数错误、非有限值及资源故障判 FAIL。这一步只覆盖执行器，协调器的逐卡批次与服务入口另行接入。
+
+<a id="tp-moe-ep-group"></a>
+
+### 7.131 Attention DP/EP 逐卡控制、通信与采样
+
+- [C++ 进程组](../../src/distributed/process_group.cpp) 显式启用 expertParallel 后才使用本路径。组内统一加载、卸载，按 UUID、代次、归属卡核对单请求初始化、抢占归还和结束，成功确认前不移除归属。普通归还复用有界重试和迟到回执处理。任何卡预热容量不足时及时隔离该组，避免未开始预热的卡使其他卡持续等待专家通信。
+- [C++ 批次协议](../../src/distributed/expert_batch.h) 用每卡实际 Token 数的最大值确定本轮通信行数，发送前检查整轮重复归属和尺寸。EPB1 只下发本卡计划。EPR1 回显卡号、组规模、通信行数和实际请求数，空闲卡只报告参加完成。各连接按就绪顺序接收，原始组内编号与本地请求顺序决定输出位置。每卡拥有完整词表，所有卡都返回各自请求的采样结果。
+- [C++ Worker](../../src/distributed/executor_worker.cpp) 为当前 Qwen3.5 MoE 的 Attention TP=1 配置独立本地词表和 GPU 采样。只借用 NCCL 组做专家计算，CUDA C++ 仍用公共设备采样路径。本阶段限定 FP16 Eager，拒绝普通 TP 计划混入，不允许使用 Graph、MTP、前缀缓存或提前续算协议。
+- [Python 验收入口](../../test/distributed/run_expert_group.py) 用 --expert-group-only 区分模拟、主机和设备模式。设备模式启动已构建的 C++ 进程组和 Worker，每卡独立贪心生成两步。对照按输入独立计算的标量参考，微型模型用十进制 ID 表示词表符号。逐请求按 exact、top5、top5_near_tie 接受，身份、输出形状、资源和退出错误均判失败。

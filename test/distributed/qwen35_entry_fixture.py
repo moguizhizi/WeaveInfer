@@ -344,7 +344,7 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
                 raise TimeoutError(name)
             time.sleep(0.01)
 
-    if mode == "probe":
+    if mode == "probe" or mode.startswith("flight_"):
         if children[-1].wait(timeout=8) != -9:
             raise RuntimeError("test worker did not exit as expected")
     else:
@@ -390,6 +390,34 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
     send(channel, fresh)
     if mode == "old_result":
         report["workers"] = report["initial_workers"]
+
+
+def inflight_probe(channel, root, report, ready, children, stack, cache, data):
+    """/** 验证专用检查器的注入时刻与服务事件。只处理模拟提交，不产生原生进度证据。 */"""
+    key = dict(id=data["id"], uuid=data["uuid"])
+    inject = data["id"] == 2
+    decode = "flight_decode_" in root.name
+    send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+    if inject and not decode:
+        replace_workers(channel, root, report, ready, children, stack)
+    top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
+               candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
+    count = 2 if inject and decode else data["request"]["max_new_tokens"]
+    if data.get("stream_tokens"):
+        for step in range(count):
+            send(channel, dict(key, event="token", index=step, token_id=3))
+    if inject and decode:
+        replace_workers(channel, root, report, ready, children, stack)
+    send(channel, dict(key, event="load", sequence=1, phase="complete", **resident_load(report, 0)))
+    result = dict(report, event="result", **key, admitted=True, request=data["request"],
+                  steps=[dict(token_id=3, top5=top)] * count, reusable=True)
+    if inject and decode:
+        result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
+                      error="generation interrupted by worker group failure",
+                      worker_recovery=dict(generation="1", worker_epoch=1, kind="interrupted"))
+    else:
+        result.update(token_ids=[3] * count, finish_reason="length", cache_after_generate=cache)
+    send(channel, result)
 
 
 def stop_in_rebuild(channel, reader, root, report, ready, children, stack, cache, data):
@@ -671,6 +699,9 @@ def serve(args, report, children, stack):
                             evidence.update(input_tokens=2048, required_pages=16)
                         result["kv_rejection"] = evidence
                     send(channel, result)
+                    continue
+                if case.startswith("resident_load_dp_wr_flight_"):
+                    inflight_probe(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
                 if stopping and data["id"] == 1:
                     stop_in_rebuild(channel, reader, Path(args["--model"]), report, ready, children, stack, cache, data)

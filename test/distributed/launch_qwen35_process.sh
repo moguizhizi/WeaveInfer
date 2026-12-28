@@ -201,6 +201,10 @@ elif [[ ${1:-} == --qwen35-dp-batch-only ]]; then
     shift
     name=qwen35_dp_batch
     runner=run_qwen35_dp_batch.py
+elif [[ ${1:-} == --inflight-recovery-only ]]; then
+    shift
+    name=inflight_recovery
+    runner=run_inflight_recovery.py
 elif [[ ${1:-} == --recovery-failure-only ]]; then
     shift
     name=recovery_failure

@@ -23,8 +23,9 @@ std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParam
 }
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
-                               std::shared_ptr<Startup> startup)
-    : parallel(parallel), comm(comm), group(parallel, comm), memory(CudaMemoryDriver(parallel.device)) {
+                               std::shared_ptr<Startup> startup, bool graph)
+    : parallel(parallel), comm(comm), graphRequested(graph), group(parallel, comm),
+      memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
     if (!parallel.rank) {
         if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
@@ -249,6 +250,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            params.options.graph = graphRequested;
             if (cmd.prefix) {
                 params.options.prefixCache = true;
                 params.options.snapshotTokens = cmd.prefix->tokens;
@@ -297,6 +299,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     throw std::runtime_error("inconsistent worker model plan");
 
                 graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots);
+                if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;
                 const auto state = Require(candidate->QueryState(query));

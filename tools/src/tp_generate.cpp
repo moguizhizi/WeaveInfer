@@ -839,10 +839,11 @@ int main(int argc, char **argv) {
         }
         if (args.count("--model-type")) {
             if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
-                options.cudaGraph || options.customAllReduce || maxTensorBytes ||
+                (options.cudaGraph && options.devices.size() != 1) || options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
-            report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";
+                throw std::invalid_argument("expected Qwen3.5 FP16 with explicit devices, TP1 for graphs, page size 128 and capacity 2048");
+            report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) +
+                                (options.cudaGraph ? "_decode_graph" : "_eager");
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
             if (options.prefixCache) {
                 prefix = interval;

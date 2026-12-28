@@ -30,9 +30,10 @@ public:
      * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
      * @param host 可选的本进程主机缓存预算，寿命覆盖注册表和模型实例。
      * @param startup 本卡可选的预读任务，首次加载移交后不再复用旧数据。
+     * @param graph 本进程组的图选项，决定是否要求执行器在启动时捕获。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
-                   std::shared_ptr<Startup> startup = nullptr);
+                   std::shared_ptr<Startup> startup = nullptr, bool graph = false);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -54,6 +55,7 @@ public:
 private:
     const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
     ncclComm_t comm;                            ///< 借用到 Worker 退出，公共采样和执行器使用同一组。
+    const bool graphRequested;                   ///< 进程组创建后保持不变，重载时需再次确认图规格。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。

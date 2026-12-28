@@ -1005,7 +1005,7 @@ int main(int argc, char **argv) {
                     execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
                         static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
-                        runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
+                        (runtime.cudaGraph && world != 1) || runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
@@ -1013,7 +1013,8 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
-                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup));
+                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
+                                         runtime.cudaGraph);
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;

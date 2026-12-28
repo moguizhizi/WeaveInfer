@@ -14,6 +14,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -124,6 +125,7 @@ namespace weaveinfer {
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
         struct ProcessTrace {
             Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
+            std::string graphInputPath; ///< 非空时在本步回放完成后导出实际设备输入，仅用于进程图验收。
             bool recordLayers = true;  ///< 执行器仅在请求层序诊断时打开，避免常规推理逐层拼接字符串。
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
             // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
@@ -149,10 +151,18 @@ namespace weaveinfer {
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。
+         * @param scheduledGraph 仅由已选定单行图的进程批次设置。失败后禁止切换到普通前向。
          */
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   std::vector<std::pair<Data, Data>> &layers, Data &logits, bool intermediate,
-                                  ProcessTrace *trace = nullptr, const float *deviceToken = nullptr);
+                                  ProcessTrace *trace = nullptr, const float *deviceToken = nullptr,
+                                  bool scheduledGraph = false);
+
+        /** 使用临时前缀捕获本实例的单行稠密 Decode。仅在本卡 KV 池建好且尚未接受请求时调用。 */
+        void CaptureProcessGraph();
+
+        /** 在设备访问确认结束后，先销毁图实例再解除固定地址，必须早于重建页池或卸载。 */
+        void ReleaseProcessGraph();
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -226,6 +236,8 @@ namespace weaveinfer {
             Data *input;         ///< 全注意力的合并 QKV 或线性注意力的合并 QKVZBA 投影。
             Data *output;        ///< 本层注意力输出投影，不缓存可能迁移的显存地址。
         };
+        struct DenseProcessGraph;
+        std::shared_ptr<DenseProcessGraph> processGraph; ///< 仅本进程稠密执行器持有，跨请求复用，禁止跨模型复用。
         std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
         ProcessProjectionSum processProjectionSum; ///< 进程 TP 模型加载时绑定，单卡及线程实例保持为空。
         ProcessEmbedding processEmbedding;  ///< 与层计划一起发布，预热和实际推理共用，模型卸载时释放。
@@ -287,7 +299,8 @@ namespace weaveinfer {
                 bool firstTensorParallelRank,
                 int pagedCacheLayerOffset,
                 Data &logits,
-                Data *precomputedHiddenStates = nullptr);
+                Data *precomputedHiddenStates = nullptr,
+                bool scheduledGraph = false);
 
         void PrepareMtpCudaServingWarmup();
         void PrepareCudaServingAfterWarmup(bool highWaterOnly = false,

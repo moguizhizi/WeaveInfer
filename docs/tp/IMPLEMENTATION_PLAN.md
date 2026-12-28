@@ -2233,3 +2233,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. [C++ 调度](../../src/distributed/generation_round.cpp)在普通归还与一批独立计算交错时，若该尾页恰能补足追加的最低缺口，暂缓这一项，其他可执行项仍可提交。已有空闲页足够时立即继续。整页、没有空闲量证据或一页仍不足时沿用原容量判断及安全淘汰规则。试算不预支容量。
 3. 当前每次交错只关联一个实际归还事务。[进程组](../../src/distributed/process_group.cpp)用既有绝对时限约束归还与补发。控制线程仍交接请求、取消、时限和逐卡确认。整组归还后按实际回执复核，仍无空闲页时按正常调度重新评估，不能再等已结束的归还。通信超时按资源状态未知处理。独立调度等待上限尚未指定，异构页池及等待中追加更多批次另行覆盖。
 4. 后台入口 `--kv-release-only` 由 [Python](../../test/distributed/run_kv_release.py)核对合成报告或调用已有 [C++ 主机检查器](../../test/distributed/kv_release_check.cpp)。主机模拟回执与正式多卡验收分别记录，见 [TP-04L21k](../../project/TODO.md#tp-04l21k) 和 [TP-04L21l](../../project/TODO.md#tp-04l21l)。
+
+<a id="tp-kv-safe"></a>
+
+### 7.69 按各卡回收后的可用页数安排计算
+
+- [本卡物理页池](../../src/fastllm.cpp)和[公共前缀索引](../../src/distributed/worker_prefix.h)使用 C++。每个必需 K、V 池在一次持锁期间分别统计空闲页、可以安全移出的缓存页。受传输保护的空闲页、仍有引用的页及不能移出的祖先页均排除。无传输且整棵树均无活动引用时直接使用缓存页计数。先扣本池活动占用，再按执行器逻辑上限裁剪。统计不淘汰缓存，实际写入前仍由本卡逐池预检并确认。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)在前缀初始化、批次或归还确认后发布同一时点的两项容量。[Worker](../../src/distributed/executor_batch.h)和[二进制协议](../../src/distributed/executor_protocol.h)使用 C++。KVR2 回执按顺序写入空闲页数和含空闲页的回收后总量。各项分别在卡内及 TP 组内取最小值，保留各卡原始值。保留全组旧帧读取路径，同次操作中缺卡、混用版本、总量低于空闲量或超过本卡容量均报错。新格式需协调器和 Worker 同步升级。
+- [C++ 调度预算](../../include/distributed/generation_budget.h)取静态上限扣除实际占用后的剩余量与回收后总量的较小值。对后一项只扣快照后计划新增的页。前缀恢复按真实引用记账，已提交的追加随新回执结清，撤回时仅取消尚未提交的增量。新请求另扣增长预留和等待保护。最小分块需要 4 页，空闲 2 页、可回收 1 页时暂缓，另有可写尾页的请求可以继续。可回收增至 2 页才允许按最低需求执行。
+- [常驻调度器](../../src/distributed/generation_round.cpp)按卡试算抢占，归还与计算交错时采用各卡最后完成的操作。动态不足不能改变首次入队时的容量上限。当前同步轮次中，无在途归还且空副本仍无候选能推进时报告资源异常，避免空转。未来异步传输的独立完成通知及异构池布局不在本项内。
+- [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-safe-only 配合 --fixtures-only 检查 [Python 合成记录](../../test/distributed/run_kv_safe.py)。使用 --build 指向已有产物时分别执行 [C++ 物理页池](../../test/distributed/worker_kv_room_check.cpp)和 [C++ 协议与调度](../../test/distributed/kv_prefill_check.cpp)用例，按 [TP-04L17b](../../project/TODO.md#tp-04l17b) 和 [TP-04L20c](../../project/TODO.md#tp-04l20c) 记录。真实多卡淘汰量和吞吐量须另行测量。

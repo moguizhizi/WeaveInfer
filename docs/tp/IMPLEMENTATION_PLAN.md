@@ -2206,3 +2206,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程调度器](../../src/distributed/generation_round.cpp)按各卡共同确认的恢复位置生成执行区间。命中上限只约束尝试恢复的范围。实际恢复 128 个位置的 1152 Token 输入还要计算 1024 个位置，TP1、TP2、TP4 每个副本均计 1024。
 - [C++ 单轮预算](../../include/distributed/generation_budget.h)分别记录计算量和驻留量。页长 128 时，上例占用 9 页，其中 1 页来自缓存。提交前撤销只退本次计划的 1024 个位置和 8 个新页，已领的 1 页、请求名额和模型状态槽保留到归还确认。
 - [Python 证据校验](../../test/distributed/run_prefix_budget.py)使用后台入口 `--prefix-budget-only`。[C++ 检查器](../../test/distributed/prefix_budget_check.cpp)在主机核对混合预算及逐卡回执，设备模式通过两个真实请求先发布再复用一页，按加载回执核对余量并按实际词表分数复核贪心输出。合成、主机和进程验收分别见 [TP-04L12e](../../project/TODO.md#tp-04l12e) 与 [TP-04L13c](../../project/TODO.md#tp-04l13c)。
+
+<a id="capacity-recheck"></a>
+
+### 7.66 进程组重建后的容量复查
+
+1. [C++ 常驻协调器](../../tools/src/tp_generate.cpp)保留模型能力、设备、页长和最低容量校验。新组就绪事件在 `kv_capacity.rank_pages` 中按 Rank 携带本次装载确认的单池上限，同时报告共同上限和空闲量。上限来自新组自己的装载回执，正常调度不新增 Worker 查询。
+2. [C++ 请求调度](../../src/distributed/generation_round.cpp)交接原队列及符合重算条件的无输出请求。当前各卡等量驻留，只有共同上限下降才需逐请求复查。满足上限的请求保留原序号、优先级、保护资格和期限。超限项直接从等待状态收尾，未执行的计算不申请 GPU 页。已有输出的中断请求沿用原处理。
+3. [C++ 应答](../../tools/src/tp_generation_queue.h)复用首次拒绝的输入长度、最低页数和上限。曾准入但还没有输出的恢复项另带本次等待代次和新组序号，保留原准入事实。[Python 服务](../../tools/weaveinfer/qwen3_process_session.py)用接收当时的容量核实应答和负载，避免慢回调跨过重建后引用新上限。[组事件校验](../../tools/weaveinfer/worker_recovery.py)要求逐卡数据、共同上限与新组空闲快照一致。旧版未给逐卡证明时只能沿用原容量。
+4. 后台入口 `--capacity-recheck-only` 分开执行 [Python 会话模拟](../../test/distributed/run_capacity_recheck.py)和 [C++ 主机调度检查](../../test/distributed/capacity_recheck.cpp)。当前 Qwen3.5 稠密入口上下文限制为 2048，启动至少保障 16 页。长输入的复查拒绝在主机调度和模拟协议中构造。实机只验证实际可达的容量交接和生成，不为制造超限而降低启动保障。验收见 [TP-04L24c](../../project/TODO.md#tp-04l24c)。

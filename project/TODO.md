@@ -622,17 +622,19 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23b](#tp-04l23b) | [8.7.2 临时占用与容量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 静态上限与运行回执分开记录，预留与淘汰待接 | 待验证 | 未验收 | 运行中请求、可淘汰缓存、回收中页面和逻辑预留不降低上限 |
 | [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接稠密同规格池回执及逐卡容量校验，多卡入口待接 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
 | [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接稠密同规格池逐卡比较，异构池和正式多卡待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
-| [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 单卡加载与卸载已接，在线变化待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
+| [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接加载、卸载和整组重建，同组在线扩缩容待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
 | [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接逐卡等于放行、超过拒绝，多卡入口待接 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
 | [TP-04L23g](#tp-04l23g) | 副本逐卡容量与预热失败回执 | [已接 8 个 C++ 主机用例](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity) | 待编译及运行 | 未验收 | TP2、TP4 核对容量来源、需求边界、预热不足与协议或分片错误的处理 |
 | [TP-04L23h](#tp-04l23h) | 预热槽位裁决报告检查 | Python 合成记录 | 28/28 通过 | 验收成功 | 仅检查逐卡报告及异常识别 |
 | [TP-04L23i](#tp-04l23i) | 多槽位预热前的组内容量确认 | [已接执行器与 NCCL 裁决](../docs/tp/IMPLEMENTATION_PLAN.md#tp-warmup-slots) | 待编译及 GPU 验证 | 未验收 | TP1、TP2、TP4 共 22 种分布。逐卡核对首个槽位不足编号，只有全组可用才执行下一次归约 |
-| [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡首次入队前检查已接，容量变更复查待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
+| [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 已接首次入队和重建后复查，同组在线变化待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
-| [TP-04L24c](#tp-04l24c) | [8.7.3 排队期间容量变化复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 上限变化时复查，仍满足则保留原排队位置，确认超限则移出队列收尾 |
+| [TP-04L24c](#tp-04l24c) | [8.7.3 排队期间容量变化复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 已接重建后等待复查和原序保留 | 待主机验证 | 未验收 | 上限变化时复查，仍满足则保留原排队位置，确认超限则移出队列收尾 |
+| [TP-04L24c1](#tp-04l24c1) | 进程组重建后容量和拒绝证据 | 已接 Python 会话与模拟协调器 | 模拟 15/15 | 验收成功 | 只验协议、负载、历史应答和错误内容 |
+| [TP-04L24c2](#tp-04l24c2) | 新组加载后的实际容量交接 | 已接逐卡数据和负载复核 | 待设备验证 | 未验收 | 同一连接核实新容量及正常恢复生成 |
 | [TP-04L24d](#tp-04l24d) | [8.7.3 逐轮资源检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡按确认进度逐轮核算，无额外全组查询 | 待验证 | 未验收 | 每轮核对实际可用资源和预算，无需重复向全部 Worker 查询上限 |
-| [TP-04L25](#tp-04l25) | [8.7.4 请求拒绝后的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-next) | 单卡已接入队前 HTTP 400，排队复查待接 | 待验证 | 未验收 | 确认 KV 容量超限时返回 HTTP 400 和 `kv_cache_capacity_exceeded`，说明需求、上限、缩短输入的建议和重试条件 |
+| [TP-04L25](#tp-04l25) | [8.7.4 请求拒绝后的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-next) | 已接入队前和重建复查的统一超限应答 | 待验证 | 未验收 | 确认 KV 容量超限时返回 HTTP 400 和 `kv_cache_capacity_exceeded`，说明需求、上限、缩短输入的建议和重试条件 |
 | [TP-04L25a](#tp-04l25a) | [单卡 KV 拒绝反馈的 HTTP 模拟](../docs/tp/IMPLEMENTATION_PLAN.md#kv-admission) | 正式 Python 会话和 HTTP 入口对接模拟协调器 | 13/13 通过 | 验收成功 | 覆盖 JSON、首个 SSE 事件前拒绝、等值放行、旧协议、上下文限制和错误证据隔离 |
 | [TP-04L25b](#tp-04l25b) | [单卡入队前 KV 上限的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#kv-admission) | C++ 路径及 8 项主机用例已编写 | 待编译与主机运行 | 未验收 | 核对需求、上限、排队序号、资源申请次数和正式拒绝回执 |
 | [TP-04L26](#tp-04l26) | [8.8 Prefill 与 Decode 同批混排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mixed-batch) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 检查同一批次中的 Decode 步和动态 Prefill 分块，核对各卡计划和逐请求结果 |
@@ -3263,6 +3265,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l24c"></a>
 
 **TP-04L24c｜排队期间容量变化复查**　最低需求为 960 页，初始上限为 980 页。排队期间上限改为 960 页时应保留原排队位置，降至 950 页时应移出队列并从 WAITING 进入 FINISHING。核对未进入运行集合。
+
+[C++ 主机调度检查](../test/distributed/capacity_recheck.cpp)共 10 项。核对两张卡中限制较小的一张变化、等于上限、重复超限、恢复重算、取消、超时和优先级。原提交在等待时超限，不向新组发出初始化或归还。
+
+<a id="tp-04l24c1"></a>
+
+**TP-04L24c1｜服务容量切换**　[会话模拟](../test/distributed/run_capacity_recheck.py)通过正式 Python 会话和错误体适配检查新旧组容量、迟到消费、已准入但无输出的复查失败、缺卡及伪造证据。后台记录 `20261228T093614Z_capacity_recheck_41457568`，15 项通过，退出码 0。未执行原生调度或设备测试。
+
+<a id="tp-04l24c2"></a>
+
+**TP-04L24c2｜实际新组容量交接**　结合[重建进程验收](#tp-04ar4b)逐卡对照新组页数、共同上限和首个负载样本，检查恢复生成。稠密入口上下文限制和超限覆盖边界见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#capacity-recheck)。
 
 <a id="tp-04l24d"></a>
 

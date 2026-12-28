@@ -1936,7 +1936,12 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         try {
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
-            return protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true);
+            auto replies = protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true);
+            if (replies.front().failedSample) throw BatchSamplingFailure(std::move(replies));
+            return replies;
+        } catch (const BatchSamplingFailure &) {
+            // 只有整组同一位置报告非有限分数且所有资源凭据完整时，才保留其余请求和通信组。
+            throw;
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;

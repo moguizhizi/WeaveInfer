@@ -24,6 +24,9 @@ public:
         local = !broadcast || parallel.rank == 0;
     }
 
+    /** 多卡是否在同一广播中共享最终结果和非法分数标记。独立采样不能单卡提前终止本批次。 */
+    bool Broadcasts() const { return broadcast != nullptr; }
+
     /** 本卡是否需要随机流、排序工作区和最终采样计算。 */
     bool Samples() const { return local; }
 

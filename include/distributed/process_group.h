@@ -216,6 +216,7 @@ public:
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
      * 通过 rejectedInput 报告已证明未执行的 Prefill 拒绝。该行须另行收尾，不得读取 token。
+     * 多请求的非有限分数经全组核实后抛出 BatchSamplingFailure，仅能按原代次归还这一批。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
      */
@@ -225,7 +226,8 @@ public:
      * 将整轮执行计划作为一个有序事务交给通信线程，入队前检查计划是否合法。
      * @param plans 调用方交付的批次副本，返回后可以立即准备下一轮。
      * @param receipt 可选的本次事务唤醒凭据。异常也触发通知，调用方仍须核对 future。
-     * @return 所有计划的应答按输入顺序返回，逐行检查 rejectedInput。未发送或应答校验失败时报告异常。
+     * @return 成功时逐行检查 rejectedInput。整批采样失效时 future 抛出 BatchSamplingFailure。
+     *         未发送或无法核实完整占用时禁止按已隔离的批次故障处理。
      */
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);

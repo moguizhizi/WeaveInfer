@@ -200,13 +200,15 @@ uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, flo
     // 直接从设备槽广播，不能先等 Rank 0 回读，再由协调器回传 ID。
     group.Publish(output);
 
-    float id = -1.0f;
+    float id = -2.0f;
     Check(cudaMemcpyAsync(&id, output, sizeof(id), cudaMemcpyDeviceToHost, cudaStreamPerThread));
     if (trace) {
         Check(cudaMemcpyAsync(trace->data(), scores, sizeof(float) * view.vocabCount,
                               cudaMemcpyDeviceToHost, cudaStreamPerThread));
     }
     Check(cudaStreamSynchronize(cudaStreamPerThread));
+    // 两种采样核只在发现非有限输入时写 -1。必须先确认广播、回读与流同步成功。
+    if (id == -1.0f) throw NonfiniteLogits();
     if (!(id >= 0 && id < view.vocabCount) || id != float(uint32_t(id)))
         throw std::runtime_error("invalid sampled token or nonfinite model logits");
     return uint32_t(id);

@@ -127,7 +127,7 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
 }
 
 /**
- * 前向完成后核对原始上下文并按行采样。仅整批校验及采样成功才推进本卡请求进度。
+ * 前向完成后核对原始上下文并按行采样。仅整批校验及采样成功才提交新 Token。
  * @param plans 提交时的实际任务列表。
  * @param submitted 本轮原始映射，设备采样槽由本卡持续持有。
  * @param report 已消费一次的逐请求完成结果。
@@ -138,6 +138,9 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                                                    const BatchInput &submitted, BatchReport report,
                                                    const std::optional<LogitsView> &logits) {
     auto *results = static_cast<float *>(memory.Address(output));
+    // 共享前缀可能已经发布，提前计划也可能已引用设备槽。两种情况均不能单独隔离当前批次。
+    const bool isolateSampling = plans.size() > 1 && !releasing && (parallel.world == 1 || group.Broadcasts()) &&
+        std::find(model.enabled.begin(), model.enabled.end(), "prefix_cache") == model.enabled.end();
     return sync_worker::FinishBatch(active, submitted, std::move(report), logits, vocabulary->Local(),
         [&](size_t index, size_t row, ExecutorReply &reply) {
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
@@ -169,7 +172,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
             }
             return token;
-        });
+        }, isolateSampling);
 }
 
 /**
@@ -342,6 +345,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 if (current == active.end())
                     throw ExecutorFailure({ExecutorCode::REQUEST_NOT_FOUND, ErrorScope::Request,
                                            "stale worker prefix retry", cmd.key});
+                if (current->second.outputInvalid)
+                    throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
+                                           "cannot retry after sampling failure", cmd.key});
                 if (!(current->second.begin.key == cmd.key))
                     throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
                                            "stale worker prefix retry", cmd.key});

@@ -546,7 +546,8 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
  * @return 不含外层控制头的消息体。
  */
 inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
-    if (!reply.rejectedInput.empty()) throw std::invalid_argument("unexpected single input rejection");
+    if (reply.failedSample || !reply.rejectedInput.empty())
+        throw std::invalid_argument("unexpected single execution failure");
     const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
@@ -1037,6 +1038,84 @@ inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::
     return reply;
 }
 
+/** BSF1 只用于无共享前缀、未提前续算的普通多请求批次。原有成功帧保持不变。 */
+inline constexpr uint32_t kFailedSampleBatch = 0x31465342;
+
+/**
+ * 将非有限分数导致的整批失败单独编码，帧内不存在 Token 或分数行。
+ * @param plans 原始计划，保留未采样的中间 Prefill 行。
+ * @param replies 所有请求已确认的前向位置、占用和同一个失败行号。
+ * @param rank 本卡编号，接收时再次与连接核对。
+ * @return 包含原始计划的整批故障证据，禁止单项、错行和部分成功。
+ */
+inline std::vector<uint8_t> EncodeFailedSampleBatch(const std::vector<ExecutorCommand> &plans,
+                                                     const std::vector<ExecutorReply> &replies, size_t rank) {
+    ValidatePlans(plans);
+    if (rank > UINT32_MAX || plans.size() < 2 || replies.size() != plans.size())
+        throw std::invalid_argument("invalid failed sample batch");
+    const auto failed = replies.front().failedSample;
+    if (!failed || failed > plans.size() || !plans[failed - 1].step)
+        throw std::invalid_argument("invalid failed sample position");
+    std::vector<uint8_t> out;
+    Put32(out, kFailedSampleBatch);
+    Put32(out, uint32_t(rank));
+    Put32(out, uint32_t(plans.size()));
+    Put32(out, failed);
+    Put32(out, replies.front().vocab);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto &reply = replies[i];
+        if (reply.failedSample != failed || reply.vocab != replies.front().vocab ||
+            !reply.ValidFailedSample(plans[i], 1))
+            throw std::invalid_argument("inconsistent failed sample batch");
+        PutPlan(out, plans[i]);
+        Put32(out, reply.computed);
+        Put64(out, reply.usage.pages);
+        Put64(out, reply.usage.slots);
+        Put64(out, reply.usage.bytes);
+    }
+    return out;
+}
+
+/**
+ * 逐卡核实批次的执行范围与失败位置。任何一张卡返回成功或未经确认的状态均拒绝整组结果。
+ * @param plans 按原顺序保存的计划，外层已核对会话和指令序号。
+ * @param messages 每张卡恰好一个回执，按连接编号保存。
+ * @return 各行无输出的占用凭据，仅能用于收尾。
+ */
+inline std::vector<ExecutorReply> DecodeFailedSampleBatch(const std::vector<ExecutorCommand> &plans,
+                                                          const std::vector<Message> &messages) {
+    ValidatePlans(plans);
+    if (plans.size() < 2 || messages.empty()) throw std::runtime_error("invalid failed batch size");
+    std::vector<ExecutorReply> results(plans.size());
+    for (size_t rank = 0; rank < messages.size(); ++rank) {
+        BodyReader in(messages[rank].payload);
+        if (in.U32() != kFailedSampleBatch || in.U32() != rank || in.U32() != plans.size())
+            throw std::runtime_error("invalid failed batch origin");
+        const auto failed = in.U32(), vocab = in.U32();
+        if (!failed || failed > plans.size() || !plans[failed - 1].step ||
+            (rank && (failed != results.front().failedSample || vocab != results.front().vocab)))
+            throw std::runtime_error("inconsistent failed sample position");
+        for (size_t i = 0; i < plans.size(); ++i) {
+            const auto &cmd = plans[i];
+            const auto row = ReadPlan(in);
+            if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count || row.step != cmd.step ||
+                row.phase != cmd.phase || row.trace != cmd.trace)
+                throw std::runtime_error("mismatched failed sample plan");
+            ExecutorReply reply{vocab};
+            reply.failedSample = failed;
+            reply.computed = in.U32();
+            reply.usage = {in.U64(), in.U64(), in.U64()};
+            if (!reply.ValidFailedSample(cmd, 1))
+                throw std::runtime_error("invalid failed sample usage");
+            const auto usage = reply.usage;
+            if (!rank) results[i] = std::move(reply);
+            if (messages.size() > 1) results[i].rankUsage.push_back(usage);
+        }
+        in.Finish();
+    }
+    return results;
+}
+
 /**
  * 按提交顺序封装批次回执，单项无需长度前缀。
  * @param plans 实际执行的请求计划。
@@ -1047,6 +1126,7 @@ inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::
 inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand> &plans,
                                              const std::vector<ExecutorReply> &replies, size_t rank = 0) {
     if (plans.empty() || replies.size() != plans.size()) throw std::invalid_argument("invalid batch results");
+    if (replies.front().failedSample) return EncodeFailedSampleBatch(plans, replies, rank);
     if (plans.size() == 1) return EncodeReply(plans.front(), replies.front(), rank);
     std::vector<uint8_t> out;
     Put32(out, uint32_t(plans.size()));
@@ -1101,14 +1181,16 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
  * @param plans 已下发的非空执行计划，各卡顺序相同。
  * @param messages 当前指令已收齐的控制帧，索引即组内编号。
  * @param world 提交时参与执行的 Worker 数量。
- * @param allowInputRejection 普通批次可申请单卡输入隔离，提前续算及复合操作默认禁用。
+ * @param standalone 只在独立执行时允许单卡输入拒绝或全组一致的整批采样失败。
  * @return 仅发布根卡的采样结果。逻辑进度或页数不一致时整批失败，不发布部分结果。
  */
 inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<ExecutorCommand> &plans,
                                                         const std::vector<Message> &messages, size_t world,
-                                                        bool allowInputRejection = false) {
+                                                        bool standalone = false) {
     if (!world || messages.size() != world) throw std::runtime_error("incomplete TP batch replies");
-    auto results = DecodePlanReplies(plans, messages.front().payload, 0, world == 1 && allowInputRejection);
+    if (standalone && Get32(messages.front().payload, 0) == kFailedSampleBatch)
+        return DecodeFailedSampleBatch(plans, messages);
+    auto results = DecodePlanReplies(plans, messages.front().payload, 0, world == 1 && standalone);
     if (world == 1) return results;
 
     for (auto &result : results) {

@@ -734,22 +734,27 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
  * @param plans 按提交顺序保存的执行行。
  * @param orders 原始入队序号，逐行核对运行集合中的 UUID 和资源代次。
  * @param replies 进程组已按行汇总的设备回执。
- * @param allowInputRejection 仅独立的普通单卡多请求批次可确认单项未执行。
+ * @param standalone 独立批次允许单卡输入拒绝或经全组核实的采样故障。
  */
 void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
                                             const std::vector<uint64_t> &orders,
                                             const std::vector<ExecutorReply> &replies,
-                                            bool allowInputRejection) const {
+                                            bool standalone) const {
     if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
     if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
+    const auto failed = replies.empty() ? 0u : replies.front().failedSample;
+    if (failed && (!standalone || prefix || plans.size() < 2 || failed > plans.size() || !plans[failed - 1].step))
+        throw std::runtime_error("unexpected batch sampling failure");
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
         // 通信层已核对回执和指令。取消行不再经过前向确认，在记账前仍须核实请求和资源代次。
         if (!(running.at(orders[i]).request.Key() == cmd.key))
             throw std::runtime_error("generation batch owner mismatch");
+        if (reply.failedSample != failed || (failed && !reply.ValidFailedSample(cmd, backend.ranks)))
+            throw std::runtime_error("unconfirmed sample failure");
         const bool rejected = !reply.rejectedInput.empty();
-        if (rejected && (!allowInputRejection || backend.ranks != 1 || plans.size() < 2 ||
+        if (rejected && (!standalone || backend.ranks != 1 || plans.size() < 2 ||
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
             throw std::runtime_error("unexpected generation input rejection");
         if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
@@ -785,6 +790,18 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
     for (size_t i = 0; i < orders.size(); ++i) running.at(orders[i]).residentTokens = replies.at(i).computed;
     if (events.resident) {
         for (auto order : orders) events.resident(running.at(order).sequence);
+    }
+
+    if (!replies.empty() && replies.front().failedSample) {
+        // 设备已写入的页仍由原请求持有，只有归还回执才能释放。已裁定的取消或超时不可改写。
+        nextRound.clear();
+        for (size_t i = 0; i < orders.size(); ++i) {
+            auto &item = running.at(orders[i]);
+            item.request.Finish(FinishReason::ERROR);
+            if (item.request.Reason() == FinishReason::ERROR) item.error = "nonfinite logits in generation batch";
+            TraceCounts("batch_error", item.request, plans[i]);
+        }
+        return;
     }
 
     // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
@@ -931,7 +948,14 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         }
 
         if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
-        if (!split && !plans.empty()) replies = execute(plans);
+        if (!split && !plans.empty()) {
+            try {
+                replies = execute(plans);
+            } catch (const BatchSamplingFailure &failure) {
+                if (window || failure.rows.empty() || !failure.rows.front().failedSample) throw;
+                replies = failure.rows;
+            }
+        }
         AcceptRound(events, plans, orders, replies, split, false, !window);
         if (window) {
             Await(events, *window->done, offered ? window.get() : nullptr);

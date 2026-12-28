@@ -20,6 +20,7 @@ struct ActiveRequest {
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
+    bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -224,7 +225,8 @@ inline BatchSubmission SubmitPreempted(const ActiveRequests &active, IModelExecu
     const auto found = active.find(release.key.uuid);
     if (found != active.end()) {
         const auto &req = found->second;
-        if (req.begin.key.generation < release.key.generation ||
+        if ((req.begin.key == release.key && req.outputInvalid) ||
+            req.begin.key.generation < release.key.generation ||
             (req.begin.key == release.key &&
              (req.computed != release.point.computed || req.accepted != release.point.accepted)))
             throw std::runtime_error("unexpected preemption boundary");
@@ -273,7 +275,8 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
         if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
-            !found->second.begin.context || found->second.begin.declinedPrefix || cmd.start != found->second.computed)
+            found->second.outputInvalid || !found->second.begin.context || found->second.begin.declinedPrefix ||
+            cmd.start != found->second.computed)
             throw std::runtime_error("invalid worker execution key or position");
 
         const auto &req = found->second;
@@ -319,20 +322,21 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
 
 /**
  * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
- * 只在整批成功时提交主机进度。前向已写入的设备状态和已消耗的随机数不在此回滚，
- * 异常沿用 Worker 隔离流程，禁止在同一随机流上重试失败步。
+ * 对已同步且可隔离的非有限分数仅保留实际占用，全批禁止重试。设备状态和已消耗的随机数
+ * 不在此回滚，其他异常沿用 Worker 隔离流程。
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
  * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
  * @param report 按提交顺序返回的完成记录，整批消费一次。
  * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，有效列从本卡分片起点开始。
  * @param vocab 本卡应返回的词表范围。回复和采样 ID 使用全局词表。
  * @param sample 接收批内序号、紧凑采样行号和暂存应答，返回实际采样 ID。
- * @return 按原计划排列的应答。异常时本次调用不提交任何主机进度。
+ * @param isolateSampling 仅独立多请求批次可在设备已同步且无共享缓存时报告非有限分数。
+ * @return 按原计划排列的应答。已隔离的采样故障只登记实际前向占用，不提交任何输出。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
                                        const std::optional<LogitsView> &logits,
-                                       const VocabularyShard &vocab, Sample sample) {
+                                       const VocabularyShard &vocab, Sample sample, bool isolateSampling = false) {
     const auto &items = submitted.items;
     // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
     size_t rows = 0;
@@ -383,6 +387,10 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
             throw std::runtime_error("unexpected executor progress");
+        // 故障回执只描述新增私有页。其他类型的资源变化无法据此安全归还。
+        if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
+            progress.released.slots || progress.released.bytes)
+            isolateSampling = false;
         if (item.sampleStep) {
             if (*progress.logitsRow != row || !(logits->rows[row].key == item.key) ||
                 logits->rows[row].step != *item.sampleStep)
@@ -395,10 +403,20 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     }
 
     if (logits && logits->buffer.wait) logits->buffer.wait();
+    uint32_t failed = 0;
     row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         if (!items[i].sampleStep || !replies[i].rejectedInput.empty()) continue;
-        replies[i].token = sample(i, row++, replies[i]);
+        try {
+            replies[i].token = sample(i, row++, replies[i]);
+        } catch (const NonfiniteLogits &) {
+            // 当前行保留值已随原广播抵达所有卡。不能再读取同批其他分数或交付已暂存的结果。
+            if (!isolateSampling || items.size() < 2 || report.readyPages || report.safePages ||
+                std::any_of(replies.begin(), replies.end(), [](const auto &r) { return !r.rejectedInput.empty(); }))
+                throw;
+            failed = uint32_t(i + 1);
+            break;
+        }
         if (replies[i].token >= vocab.total) throw std::runtime_error("invalid sampled token");
     }
 
@@ -411,12 +429,24 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         replies[i].usage = targets[i]->begin.usage;
         if (pages > UINT64_MAX - replies[i].usage.pages) throw std::runtime_error("invalid page increment");
         replies[i].usage.pages += pages;
+        if (failed) {
+            if (targets[i]->guard || targets[i]->begin.sharedPages || !replies[i].logits.empty() ||
+                replies[i].usage.pages != (replies[i].computed + 127) / 128 || replies[i].usage.slots != 1)
+                throw std::runtime_error("unsafe batch sampling failure");
+            replies[i].token = 0;
+            replies[i].failedSample = failed;
+        }
     }
     for (size_t i = 0; i < items.size(); ++i) {
         if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
+        if (failed) {
+            req.outputInvalid = true;
+            req.sample.reset();
+            continue;
+        }
         if (items[i].sampleStep) {
             req.sample = replies[i].token;
             req.accepted = *items[i].sampleStep;

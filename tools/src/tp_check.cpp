@@ -1311,6 +1311,10 @@ ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &lo
         auto reply = local;
         if (cmd.op == ExecutorOp::BeginRequest) reply.usage.bytes = 64 + rank;
         if (rank + 1 == world) {
+            if (fault == "restore") {
+                reply.computed = 256;
+                reply.usage.pages = 2;
+            }
             if (fault == "missing") break;
             if (fault == "occupied") reply.usage.bytes = 1;
             if (fault == "stale") --sent.key.generation;
@@ -1322,6 +1326,184 @@ ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &lo
         messages.push_back({protocol::Kind::ExecutorReply, 11, 8, protocol::EncodeReply(sent, reply, rank)});
     }
     return protocol::DecodeGroupControlReply(cmd, messages, world);
+}
+
+/**
+ * 通过正式调度器将 511 个输入和两步输出推进到跨页抢占，再延迟第二代的 TP4 初始化回执。
+ * 交接期间取消后继排队项、插入新请求、处理过期项，验证只有完整确认才能使用第 512 个位置。
+ * @param mode 本测试覆盖正常恢复、取消、超时、缺卡和最后一张卡位置不一致。
+ * @param report 只记录四卡主机协议和调度证据，不代表实际 NCCL 或模型计算。
+ */
+void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    constexpr size_t world = 4;
+    const bool cancel = mode == "deadline_restore_cancel";
+    const bool timeout = mode == "deadline_restore_timeout";
+    const bool missing = mode == "deadline_restore_missing";
+    const bool mismatch = mode == "deadline_restore_mismatch";
+    Require(mode == "deadline_restore_ok" || cancel || timeout || missing || mismatch, "unknown restore case");
+
+    std::map<uint32_t, uint64_t> allocations;
+    std::map<uint32_t, GenerationResult> results;
+    std::optional<ExecutorCommand> pending;
+    std::shared_ptr<WorkerReceipt> signal;
+    std::promise<ExecutorReply> response;
+    bool interrupted = false, acknowledged = false, resumed = false, preempted = false;
+    auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
+    GenerationBackend backend;
+    backend.ranks = world;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{64};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 16;
+            reply.rankKVPages.assign(world, reply.kvPages);
+            return reply;
+        }
+        if (cmd.op == ExecutorOp::UnloadModel) {
+            Require(allocations.empty(), "unload before release");
+        } else {
+            const auto id = number(cmd);
+            Require(!pending && allocations.at(id) == cmd.key.generation, "unexpected control or premature release");
+            if (cmd.release) {
+                Require(!preempted && id == 2 && cmd.release->computed == 512 && cmd.release->accepted == 2,
+                        "unexpected preemption");
+                preempted = true;
+            } else Require(cmd.op == ExecutorOp::EndRequest, "synchronous begin");
+            allocations.erase(id);
+        }
+        return ReplicaControl(cmd, reply, world);
+    };
+    backend.beginAsync = [&](const ExecutorCommand &cmd, auto receipt) {
+        Require(cmd.op == ExecutorOp::BeginRequest && !pending &&
+                allocations.emplace(number(cmd), cmd.key.generation).second, "overlapping initialization");
+        pending = cmd;
+        signal = std::move(receipt);
+        response = std::promise<ExecutorReply>();
+        return response.get_future();
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        Require(!pending, "submitted before confirmation");
+        std::vector<ExecutorReply> replies;
+        for (const auto &cmd : plans) {
+            const auto id = number(cmd);
+            Require(allocations.at(id) == cmd.key.generation && id != 3 && id != 6, "invalid batch membership");
+            if (cmd.key.generation == 2) {
+                Require(id == 2 && acknowledged && !cancel && !timeout && !resumed && cmd.start == 512 &&
+                        cmd.count == 1 && cmd.step == 3, "invalid restored continuation");
+                resumed = true;
+            }
+            ExecutorReply reply{64};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage.slots = 1;
+            reply.usage.pages = (reply.computed + 127) / 128;
+            if (cmd.step) reply.token = id * 8 + cmd.step;
+            replies.push_back(reply);
+        }
+        std::vector<protocol::Message> messages;
+        for (size_t rank = 0; rank < world; ++rank)
+            messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
+        return protocol::DecodeGroupPlanReplies(plans, messages, world);
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "restore", 2048, 0.9, {3, 2048}, {}, PrefixOptions{256});
+    GenerationEvents events;
+    events.wake = std::make_shared<SchedulerWake>();
+    const auto due = timeout ? Clock::now() + std::chrono::seconds(1) : Clock::time_point::max();
+    auto enqueue = [&](uint32_t id) {
+        GenerationOptions options;
+        options.maxNewTokens = id <= 2 ? 3 : 1;
+        const auto deadline = id == 6 ? Clock::now() : id == 2 ? due : Clock::time_point::max();
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                           std::vector<uint32_t>(id == 1 ? 1535 : id == 2 ? 511 : 1, id), options, RequestPriority{}, deadline);
+    };
+    events.cancelled = [&](uint32_t id) { return id == 2 && cancel && interrupted; };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!allocations.count(id) && results.emplace(id, result).second, "duplicate or premature completion");
+        Require(error.empty() == (id != 6 && !(id == 2 && (timeout || cancel))), "wrong terminal error");
+        if (id == 6) Require(!acknowledged && !result.admitted && result.finishReason == "timeout",
+                             "waiting expiry blocked by initialization");
+    };
+    events.wait = [&](const WorkerReceipt &receipt, Clock::time_point deadline) {
+        Require(pending && signal.get() == &receipt, "wrong transaction");
+        const auto &cmd = *pending;
+        const bool restore = cmd.key.generation == 2;
+        if (restore && !interrupted) {
+            Require(preempted && number(cmd) == 2 && cmd.restoreLimit == 512 && cmd.restorePages == 4 &&
+                    cmd.prompt.size() == 513 && cmd.prompt[511] == 17 && cmd.prompt[512] == 18,
+                    "reentry lost request history");
+            Require(generation.CancelWaiting(3, &events), "next waiting request not cancellable");
+            enqueue(5);
+            enqueue(6);
+            if (timeout) {
+                Require(deadline == due, "restore deadline lost");
+                std::this_thread::sleep_until(due);
+            }
+            interrupted = true;
+            return false;
+        }
+        if (restore) Require(results.count(6) && !results.count(2) && !resumed, "wrong delayed handoff");
+        ExecutorReply reply{64};
+        reply.usage.slots = 1;
+        if (restore) {
+            reply.computed = 512;
+            reply.usage.pages = 4;
+        }
+        try {
+            response.set_value(ReplicaControl(cmd, reply, world, restore && missing ? "missing" :
+                                              restore && mismatch ? "restore" : ""));
+            if (restore) acknowledged = true;
+        } catch (...) {
+            response.set_exception(std::current_exception());
+        }
+        pending.reset();
+        signal->Publish();
+        return true;
+    };
+
+    // 首轮分别占 12 页和 4 页，下一步恰好写满尾页。再推进时两项均需新页。
+    enqueue(1);
+    enqueue(2);
+    for (int i = 0; i < 3; ++i) generation.Advance(events);
+    Require(preempted && results.at(1).tokenIds == std::vector<uint32_t>{9, 10, 11} &&
+            generation.NextWaiting() == 2, "expected preempted request");
+    enqueue(3);
+    enqueue(4);
+    bool budgetChecked = false;
+    events.budget = [&](BudgetPoint point, uint32_t id, AdmissionRoom room) {
+        if (point != BudgetPoint::Candidate || id != 4) return;
+        const bool stopped = cancel || timeout;
+        Require(acknowledged && room.slots == 2 && room.stateSlots == 2 && room.tokens == (stopped ? 2048u : 2047u)
+                && room.pages == (stopped ? 12u : 11u), "unconfirmed resource reuse or incorrect token charge");
+        budgetChecked = true;
+    };
+    try {
+        generation.Advance(events);
+    } catch (const std::runtime_error &error) {
+        const std::string expected = missing ? "incomplete TP control replies" :
+                                               "rank=3 inconsistent TP control progress";
+        Require((missing || mismatch) && error.what() == expected && interrupted && !acknowledged &&
+                !resumed && allocations.count(2) && !results.count(2), "unsafe partial recovery");
+        report["failure"] = error.what();
+        return;
+    }
+    Require(!missing && !mismatch && interrupted && acknowledged && budgetChecked && results.count(4) &&
+            generation.NextWaiting() == 5 && !results.count(5), "unexpected admission during restore");
+    const auto &result = results.at(2);
+    const bool stopped = cancel || timeout;
+    const std::vector<uint32_t> expected = stopped ? std::vector<uint32_t>{17, 18} : std::vector<uint32_t>{17, 18, 19};
+    Require(resumed == !stopped && result.tokenIds == expected && result.restoredTokens == (stopped ? 0u : 512u)
+            && result.finishReason == (cancel ? "cancelled" : timeout ? "timeout" : "length"), "bad restore output");
+    events.budget = {};
+    generation.Advance(events);
+    generation.RequireIdle();
+    generation.Unload();
+    Require(results.at(4).tokenIds == std::vector<uint32_t>{33} && results.at(5).tokenIds == std::vector<uint32_t>{41},
+            "unrelated output lost");
+    report["restored_tokens"] = int(result.restoredTokens);
+    report["finish_reason"] = result.finishReason;
+    report["handoff_verified"] = true;
 }
 
 /**
@@ -1826,7 +2008,8 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         Require(options.controlOnly, "deadline checks require control-only");
         const int baseline = OpenFdCount();
         report["shape"] = "host monotonic deadline and worker receipts; no tensor output";
-        CheckDeadline(caseName, report);
+        if (caseName.rfind("deadline_restore_", 0) == 0) CheckRestoreWait(caseName, report);
+        else CheckDeadline(caseName, report);
         Require(OpenFdCount() == baseline, "deadline check leaked descriptors");
         report["deadline_verified"] = true;
         report["reaped"] = true;

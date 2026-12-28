@@ -19,8 +19,29 @@ FAULTS = ("capability", "mismatch", "early", "missing", "conflict", "unallocated
           "unsolicited", "cleanup", "no_cache")
 FIXTURES = tuple("mux_round_deadline_" + mode for mode in ("http", "legacy", "cancel", "partial",
                  *FAULTS, *("invalid_" + name for name in BAD_INPUTS)))
+RESTORE = {
+    "deadline_restore_ok": ("length", 512),
+    "deadline_restore_cancel": ("cancelled", 0),
+    "deadline_restore_timeout": ("timeout", 0),
+    "deadline_restore_missing": "incomplete TP control replies",
+    "deadline_restore_mismatch": "rank=3 inconsistent TP control progress",
+}
+# 逐项模拟主机检查器的证据，独立验证正常交付与故障隔离均不能仅凭退出码通过。
+EVIDENCE = {
+    "resumed": ("ok", {"finish_reason": "length", "restored_tokens": 512, "handoff_verified": True}, True),
+    "cancelled": ("cancel", {"finish_reason": "cancelled", "restored_tokens": 0, "handoff_verified": True}, True),
+    "expired": ("timeout", {"finish_reason": "timeout", "restored_tokens": 0, "handoff_verified": True}, True),
+    "missing_rank": ("missing", {"failure": "incomplete TP control replies"}, True),
+    "bad_position": ("mismatch", {"failure": "rank=3 inconsistent TP control progress"}, True),
+    "early": ("ok", {"finish_reason": "length", "restored_tokens": 512}, False),
+    "stale": ("cancel", {"finish_reason": "cancelled", "restored_tokens": 512, "handoff_verified": True}, False),
+    "conflict": ("missing", {"failure": "incomplete TP control replies", "restored_tokens": 0}, False),
+    "wrong_rank": ("mismatch", {"failure": "rank=1 inconsistent TP control progress"}, False),
+    "wrong_reason": ("timeout", {"finish_reason": "length", "restored_tokens": 0, "handoff_verified": True}, False),
+}
+FIXTURES += tuple("restore_evidence_" + key for key in EVIDENCE)
 HOST = ("deadline_wait", "deadline_running", "deadline_expired", "deadline_cancel", "deadline_index",
-        "deadline_wire", "deadline_trace", "deadline_cleanup", "deadline_running_cancel", "deadline_trace_cancel")
+        "deadline_wire", "deadline_trace", "deadline_cleanup", "deadline_running_cancel", "deadline_trace_cancel", *RESTORE)
 
 
 def http_case(directory, mode, session, row):
@@ -53,6 +74,19 @@ def http_case(directory, mode, session, row):
 
 def fixture(directory, name, row):
     """/** 模拟执行端仅收发协议，实际 HTTP 入口和客户端负责验证应答、交付结果及隔离异常。 */"""
+    if name.startswith("restore_evidence_"):
+        case, result, accepted = EVIDENCE[name.removeprefix("restore_evidence_")]
+        row["result"] = result
+        try:
+            verify_restore("deadline_restore_" + case, result)
+        except AssertionError:
+            if accepted:
+                raise
+            row["rejected"] = True
+        else:
+            require(accepted, "accepted invalid restore report")
+        return
+
     mode = name.removeprefix("mux_round_deadline_")
     config = dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15))
     (directory / "config.json").write_text(json.dumps(config))
@@ -111,6 +145,19 @@ def probe(args, directory, row, *, peer=False):
     require(result.get("status") == "PASS" and result.get("case") == name and result.get("reaped") is True
             and result.get("backend") == "process/control-only" and result.get("deadline_verified") is True,
             str(result))
+    if name in RESTORE:
+        verify_restore(name, result)
+
+
+def verify_restore(name, result):
+    """/** 逐项核对 TP4 主机回执，确认正常续算、结束后收尾和整组隔离互不替代。 */"""
+    expected = RESTORE[name]
+    if isinstance(expected, str):
+        require(result.get("failure") == expected and "restored_tokens" not in result
+                and "handoff_verified" not in result, str(result))
+    else:
+        require(result.get("handoff_verified") is True and "failure" not in result
+                and (result.get("finish_reason"), result.get("restored_tokens")) == expected, str(result))
 
 
 if __name__ == "__main__":

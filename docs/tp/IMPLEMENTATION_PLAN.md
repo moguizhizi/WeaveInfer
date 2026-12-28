@@ -1567,6 +1567,23 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--kv-room-only`。[Python 判定器](../../test/distributed/run_kv_room.py)的 `--fixtures-only` 只验证合成证据。[C++ 主机用例](../../test/distributed/worker_kv_room_check.cpp)使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_room_check`。实际设备写入、跨卡通信与模型输出仍由正式进程用例验证。
 
+<a id="tp-prefill-limits"></a>
+
+#### 加载回执、最小合法分块与短尾块
+
+[第 8.4 节](QWEN35_PROCESS_MIGRATION.md#prefill-chunk-limits)在普通 TP 文本入口按以下顺序执行。Qwen3.5 稠密文本目前允许单个 Token，不要求页对齐。128 对齐仅用于检查受限执行器的调度规则。
+
+| 环节和实现 | 职责 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)与 [Worker](../../src/distributed/executor_worker.cpp)，C++ | 声明中间块最小长度、结束位置对齐粒度及尾块下限。接收输入和执行整批前核对边界，沿用既有 CUDA 算子 |
+| [加载协议](../../src/distributed/executor_protocol.h)与[跨卡核对](../../src/distributed/weight_validation.cpp)，C++ | 在 KV 容量之后携带可选的 PFR1 扩展。各卡下限取最大值，对齐取最小公倍数。全部缺省时按旧文本处理，拒绝不完整的多卡上报、零值、溢出和异常帧 |
+| [分块规则](../../include/distributed/prefill_limits.h)与[启动选档](../../include/distributed/startup_schedule.h)，C++ | 根据普通对齐点及允许恢复的页边界计算最坏情况下的最小合法步长 L。单块上限需覆盖 L，每轮预算需覆盖其余名额各一步 Decode 和这一个 Prefill 步。若首次加载发现冲突，确认卸载后仅重算自动项，显式冲突报错 |
+| [预算](../../include/distributed/generation_budget.h)、[单请求和预排](../../src/distributed/process_generation.cpp)与[组批](../../src/distributed/generation_round.cpp)，C++ | 先检查实际剩余输入能否作为尾块一次完成，再选最大合法中间块。普通 Decode 仍只追加一个位置。等待保护、增长预留、撤回、抢占试算和阻塞诊断使用同一输入边界 |
+
+例如一个请求需处理 260 个位置，中间块结束位置按 128 对齐，尾块至少 8 个位置。首轮预算 256 时只算 128，避免只剩 4 个位置。下一轮需等到至少有 132 个位置可用，才一次完成尾块。命中整页前缀时限制恢复上限，以便为实际输入留出合法尾块。当前余量不能保证任意更短命中都能推进时，从零起点按该请求实际需求试算。
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--prefill-limits-only`。[Python 模拟与证据检查](../../test/distributed/run_prefill_limits.py)通过 `--fixtures-only` 核对 19 组正常或拒绝轨迹及 12 份损坏证据。[C++ 主机检查](../../test/distributed/prefill_limits_check.cpp)需另行构建后运行 19 项，覆盖实际协议、预算、启动重选和单请求及常驻调度。[分片复核](../../test/distributed/qwen35_validation.cpp)另在 TP2 和 TP4 核对约束交集。主机用例使用模拟设备回执，真实生成仍需设备验收。
+
 <a id="tp-kv-prefill"></a>
 
 #### 先用空闲页缩块，再按最小一步申请回收

@@ -437,9 +437,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L2b](#tp-04l2b) | [复用 Prefill 分块大小参数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#chunked-prefill-policy) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对分块大小与副本每轮 Token 预算可独立配置 |
 | [TP-04L2c](#tp-04l2c) | [Qwen3.5 跨轮续算正确性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-chunked-prefill-scheduling) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对块间跳过调度时进度不变，恢复调度后各卡从同一有效位置续算，无遗漏或重复计算 |
 | [TP-04L2d](#tp-04l2d) | [Prefill 动态分块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#dynamic-prefill) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对实际块长随本轮余量变化，按实际安排量扣减预算且不改变单块上限 |
-| [TP-04L2e](#tp-04l2e) | [剩余额度不足最小合法分块时延后](../docs/tp/QWEN35_PROCESS_MIGRATION.md#dynamic-prefill) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 核对延后时不扣减预算、不推进进度，下一轮重新评估 |
-| [TP-04L2f](#tp-04l2f) | [最小合法分块与中间块对齐](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefill-chunk-limits) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 普通文本无额外限制时最小为 1 个 Token。执行器上报限制，C++ 调度器选最大合法中间块。[启动预算下限](#tp-04l26c)单独校验 |
-| [TP-04L2g](#tp-04l2g) | [Prefill 短尾块处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefill-chunk-selection) | 稠密单卡常驻会话已接分块、动态缩块与逐轮续算 | 待验证 | 未验收 | 剩余输入短于常规中间块最小长度时，按尾块限制和预算判断能否完成，核对最终进度和实际生成结果 |
+| [TP-04L2e](#tp-04l2e) | [剩余额度不足最小合法分块时延后](../docs/tp/QWEN35_PROCESS_MIGRATION.md#dynamic-prefill) | 准入、续算及预排均按实际最小步长判断 | 待编译及进程验证 | 未验收 | 核对延后时不扣减预算、不推进进度，下一轮重新评估 |
+| [TP-04L2f](#tp-04l2f) | [最小合法分块与中间块对齐](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefill-chunk-limits) | 已接加载上报、TP 约束合并与结束位置对齐 | 待编译及进程验证 | 未验收 | 普通文本无额外限制时最小为 1 个 Token。执行器上报限制，C++ 调度器选最大合法中间块。[启动预算下限](#tp-04l26c)单独校验 |
+| [TP-04L2g](#tp-04l2g) | [Prefill 短尾块处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefill-chunk-selection) | 已接尾块下限、避免非法余量和恢复长度限制 | 待编译及进程验证 | 未验收 | 剩余输入短于常规中间块最小长度时，按尾块限制和预算判断能否完成，核对最终进度和实际生成结果 |
+| [TP-04L2g1](#tp-04l2g1) | 分块限制与预算轨迹判定 | 已接 Python 模拟与异常证据 | 31/31 通过 | 验收成功 | 仅核对合法位置枚举与损坏记录拒绝 |
+| [TP-04L2g2](#tp-04l2g2) | 分块约束的主机调度回归 | 已接 C++ 加载、选档和跨轮调度 | 待编译及主机验证 | 未验收 | 逐项核对 19 个场景的实际返回、命令次序和额度 |
 | [TP-04L3](#tp-04l3) | [连续批处理下的五处等待](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-waits) | 已调整普通 TP 生成前后的查询及跨卡收包，其他分项继续迁移 | 分项验证 | 未验收 | 分别核对[多请求准入](#tp-04l3a)、[应答乱序接收](#tp-04l3e)、[进程组加锁范围](#tp-04l3k)、[正常收尾取消额外全组 KV 查询](#tp-04l3n)和[常驻会话并发收发](#tp-04l3r) |
 | [TP-04L3a](#tp-04l3a) | [正常准入前取消全组同步状态查询](../docs/tp/QWEN35_PROCESS_MIGRATION.md#multi-request-admission) | 稠密单卡已接多请求上下文及本卡准入检查 | 待验证 | 未验收 | 核对 C++ 调度器按已维护的状态和资源预算准入，无需逐请求查询全组是否空闲 |
 | [TP-04L3b](#tp-04l3b) | [同一副本的多请求执行上下文](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-multi-request-admission) | 稠密单卡已接多请求上下文及本卡准入检查 | 待验证 | 未验收 | Worker 按请求独立维护状态。并发上限为 1 时仍沿用同一框架 |
@@ -594,7 +596,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L26](#tp-04l26) | [8.8 Prefill 与 Decode 同批混排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mixed-batch) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 检查同一批次中的 Decode 步和动态 Prefill 分块，核对各卡计划和逐请求结果 |
 | [TP-04L26a](#tp-04l26a) | [8.8 混合批次的预算分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mixed-batch-budget) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 普通 Decode 优先，Prefill 动态使用余量，不设固定比例。核对预算竞争、只有 Prefill 及余量不足时的计划用量 |
 | [TP-04L26b](#tp-04l26b) | [8.8 运行中的 Prefill 请求跨轮轮转](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefill-rotation) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 多个已准入的 Prefill 请求竞争余量时轮换优先顺序，核对各请求实际推进的进度 |
-| [TP-04L26c](#tp-04l26c) | [8.8 普通 Decode 的启动预算下限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-prefill-gap) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 显式和自动配置均按有效值校验，每轮 Token 上限 ≥ 最大并发数 − 1 + L。L 取副本支持的各类请求最小合法块长的最大值 |
+| [TP-04L26c](#tp-04l26c) | [8.8 普通 Decode 的启动预算下限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-prefill-gap) | 已接加载后复核最小步长、自动重选及显式冲突拒绝 | 待编译及进程验证 | 未验收 | 显式和自动配置均按有效值校验，每轮 Token 上限 ≥ 最大并发数 − 1 + L。L 取副本支持的各类请求最小合法块长的最大值 |
 | [TP-04L26d](#tp-04l26d) | [8.8 Prefill 续算与新请求首块的顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-fairness) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 优先安排可执行的续算分块，再用余量评估新请求首块 |
 | [TP-04L26e](#tp-04l26e) | [8.8 运行集合内的轮转条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-fairness) | 已确认暂不新增计时或跳过次数统计 | 待验证 | 未验收 | 核对轮转不依赖请求等待时长或跳过次数，保留等待队列原有计时保护 |
 | [TP-04L26f](#tp-04l26f) | [8.8 普通 Decode 后的 Prefill 可用预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#running-prefill-gap) | 稠密单卡已接 Decode 优先、Prefill 轮转及混排提交 | 待验证 | 未验收 | 按实际 Decode 用量分配余量，核对最小分块能推进且不固定预留 Token。MTP 另见 [TP-04L12g](#tp-04l12g) |
@@ -2360,6 +2362,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l2g"></a>
 
 **TP-04L2g｜Prefill 短尾块处理**　按[图 37a](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefill-chunk-selection)，选择中间块结束位置须按 128 对齐、尾块支持实际长度的执行路径。输入 276 个 Token，已完成 256 个，分别以 19、20、32 个 Token 的余量检查最后 20 个位置。余量 19 时本轮暂缓，下一轮预算充足时完成。余量 20 和 32 时均一次完成，按[分块计数规则](#tp-04l12c)扣减 20 个 Token。核对最终有效进度为 276，各卡缓存状态与进度一致，实际生成结果与相同输入的完整 Prefill 对照。若执行器对尾块仍有硬性约束，核对调度器不会下发违反约束的分块。
+
+<a id="tp-04l2g1"></a>
+
+**TP-04L2g1｜分块约束合成证据**　[Python 检查器](../test/distributed/run_prefill_limits.py)枚举受限起点、合法结束位置和尾块长度，核对 19 组预期及 12 组刻意损坏的证据。仅验证模拟判定。
+
+<a id="tp-04l2g2"></a>
+
+**TP-04L2g2｜执行器约束与主机调度**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefill-limits)驱动正式 C++ 选择器和生成会话。每轮额度 300 时，首个输入长 320，先执行 256，余下 44 放不下第二个请求的最小 128，第三个请求以 20 个位置完成。第二轮分别核对 64 和 129。启动选档核对自动调整和显式拒绝，独立检查加载回执及 KV 增长撤回。设备生成沿用 [TP-04L2g](#tp-04l2g) 验收。
 
 <a id="tp-04l3"></a>
 

@@ -239,6 +239,9 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     };
     auto initialize = [&] {
         auto init = Control(begin, events);
+        if (backend.expertWorld && (!init.expertOwner || *init.expertOwner >= backend.expertWorld))
+            throw std::runtime_error("missing expert request owner");
+        item.expertOwner = init.expertOwner;
         item.residentTokens = init.computed;
         allocated();
         return init;
@@ -429,6 +432,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
     Control(request.PlanPreemptRelease(), events, &request);
     request.GroupReleased(key);
     item.residentTokens = 0;
+    item.expertOwner.reset();
     item.nextDraftLimit = 0;
     if (Stopped(item, events)) {
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
@@ -1192,7 +1196,8 @@ AdmissionTicket::Clock::time_point ProcessGeneration::PollRecovery(const Generat
 void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEvents &events) {
     RequireIdle();
     if (!old.interrupted || !events.done || !loaded || lastOrder || !waiting.empty() ||
-        old.delivery || old.backend.ranks != backend.ranks || old.confirmed.vocab != confirmed.vocab ||
+        old.delivery || old.backend.ranks != backend.ranks || old.backend.expertWorld != backend.expertWorld ||
+        old.confirmed.vocab != confirmed.vocab ||
         old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
         throw std::logic_error("invalid generation handoff");
     // 该执行路径每卡需要相同的整段历史。共同上限未降低时，旧的通过结论仍然成立。

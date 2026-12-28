@@ -131,7 +131,7 @@ struct GenerationInput {
  * 下层负责校验应答身份及各卡分片，只有全组确认的结果才能交付协调器。
  */
 struct GenerationBackend {
-    size_t ranks{};                    ///< 参与同一生成计划的 Worker 数，加载后不变。
+    size_t ranks{};                    ///< 单个请求持有状态的卡数，专家并行 TP=1 时仅归属卡持有。
     bool fusedPrefill{};               ///< 首批执行同时创建请求，要求整段提示词一次提交。
     /** 空值仅表示首批回载已确认取消，仍需收尾。无法确认的通信错误必须抛异常。 */
     std::function<std::optional<ExecutorReply>(const ExecutorCommand &, const GenerationInput &)> submit;
@@ -158,6 +158,7 @@ struct GenerationBackend {
     /** 普通归还与独立续算各发布一次整组结果。仅支持逐卡进度的常驻后端设置。 */
     std::function<std::future<void>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                     std::shared_ptr<ReleaseBatchWindow>)> releaseBatchAsync;
+    size_t expertWorld{}; ///< 参与专家交换的物理卡数，零表示普通 TP 或单卡。
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -258,12 +259,16 @@ public:
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
 
     /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
-    uint64_t ResidentCapacity(size_t rank) const { return pools.Capacity(rank); }
+    uint64_t ResidentCapacity(size_t rank) const {
+        return expertPages.empty() ? pools.Capacity(rank) : expertPages.at(rank);
+    }
     /** 当前副本已确认的每个同布局页池的活动占用。共享前缀只计一次，不扣除下一轮增长预算。 */
     uint64_t ActivePages() const;
+    /** EP 按本代归属统计各卡已确认活动页，普通 TP 沿用同布局单池占用。 */
+    uint64_t WorkerPages(size_t rank) const;
 
     /** 返回当前副本绑定的 Worker 数。卸载后仍用于校验本次退出回执。 */
-    size_t Participants() const { return backend.ranks; }
+    size_t Participants() const { return backend.expertWorld ? backend.expertWorld : backend.ranks; }
 
     /** 加载完成后可供本副本使用的共同能力，旧适配器无上报时为空。 */
     const FeatureSet &Features() const { return features; }
@@ -291,6 +296,7 @@ private:
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
         uint32_t residentTokens{};    ///< 本代各卡已证实占页的输入位置数。迟到计算也计入，撤销未执行行不计，抢占归还后清零。
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
+        std::optional<size_t> expertOwner; ///< 初始化回执确认的归属卡，抢占后清空，重新准入时重新绑定。
         uint32_t nextDraftLimit{}; ///< 最近确认的预测额度，按请求代次保存。普通回执也须刷新，抢占后清零。
     };
     bool interrupted{}; ///< 仅在故障分类完成后置位，移交至新组时清除，旧会话始终禁止执行。
@@ -334,6 +340,7 @@ private:
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
     FeatureSet features;                  ///< 仅在加载时写入的组内能力交集，不被后续的计算回执覆盖。
+    std::vector<uint64_t> expertPages; ///< 仅 EP 加载时保留逐卡上限，调度器按最小池控制总占用。
     std::vector<FeatureSet> rankFeatures;  ///< 本次加载的逐卡能力，与进程组顺序一致。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。

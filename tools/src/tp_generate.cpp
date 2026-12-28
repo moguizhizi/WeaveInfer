@@ -677,6 +677,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
 /**
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
+ *                 多卡 MoE 必须显式给出相同的 --attention-dp 和 --ep，--dp-routing 默认 load。
  *                 --model-type qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
@@ -701,6 +702,7 @@ int main(int argc, char **argv) {
             if (key == "--max_batch") key = "--max-batch";
             if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
+                key != "--attention-dp" && key != "--ep" && key != "--dp-routing" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--mtp" && key != "--cuda-graph" && key != "--cuda-graph-padding" &&
                 key != "--custom-allreduce" && key != "--prefix-cache" &&
@@ -862,15 +864,33 @@ int main(int argc, char **argv) {
             }
             options.devices.push_back(std::stoi(item));
         }
+        if (args.count("--attention-dp") || args.count("--ep") || args.count("--dp-routing")) {
+            const auto world = std::to_string(options.devices.size());
+            const auto policy = args.count("--dp-routing") ? args.at("--dp-routing") : "load";
+            if (!args.count("--model-type") || args.at("--model-type") != "qwen3_5_moe" ||
+                !args.count("--devices") || options.devices.size() < 2 ||
+                !args.count("--attention-dp") || args.at("--attention-dp") != world ||
+                !args.count("--ep") || args.at("--ep") != world ||
+                (policy != "load" && policy != "round_robin"))
+                throw std::invalid_argument("expected Qwen3.5 MoE attention-dp=ep=device count > 1 with load or round_robin");
+            options.expertParallel = true;
+            options.expertRoundRobin = policy == "round_robin";
+            report["attention_dp"] = int(options.devices.size());
+            report["ep"] = int(options.devices.size());
+            report["dp_routing"] = policy;
+        }
         if (args.count("--model-type")) {
             const bool moe = args.at("--model-type") == "qwen3_5_moe";
-            if (moe && (options.devices.size() != 1 || options.cudaGraph || options.prefixCache || mtp))
-                throw std::invalid_argument("Qwen3.5 MoE requires single GPU Eager without prefix cache or MTP");
+            if (moe && ((!options.expertParallel && options.devices.size() != 1) ||
+                        options.cudaGraph || options.prefixCache || mtp))
+                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or explicit EP Eager without prefix cache or MTP");
             if ((!moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
                 options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
                 throw std::invalid_argument("expected Qwen3.5 FP16 with explicit devices, page size 128 and capacity 2048");
-            report["backend"] = (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp") +
+            const char *path = options.expertParallel ? "qwen35_moe_process_ep" :
+                               (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp");
+            report["backend"] = path +
                                 std::to_string(options.devices.size()) +
                                 (options.cudaGraph ? "_decode_graph" : "_eager");
             if (options.cudaGraph) report["cuda_graph_padding"] = options.graphPadding;

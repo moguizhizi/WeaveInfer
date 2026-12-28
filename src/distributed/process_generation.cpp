@@ -87,29 +87,54 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
     backend.ranks = group.Workers().size();
     // 当前公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
     backend.residentPageTokens = 128;
-    backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
-        return group.ExecuteModel(cmd);
-    };
-    backend.batch = [&group](const std::vector<ExecutorCommand> &plans) {
-        return group.ExecuteModelBatch(plans);
-    };
-    backend.batchAsync = [&group](const auto &plans, auto receipt) {
-        return group.ExecuteModelBatchAsync(plans, std::move(receipt));
-    };
-    backend.windowAsync = [&group](const auto &plans, auto window) {
-        return group.ExecuteWindowAsync(plans, std::move(window));
-    };
-    backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
-        return group.ExecuteModelAsync(cmd, std::move(receipt));
-    };
-    backend.beginAsync = backend.releaseAsync;
-    backend.releaseBatchAsync = [&group](const auto &end, const auto &plans, auto window) {
-        return group.ExecuteReleaseBatchAsync(end, plans, std::move(window));
-    };
-    if (backend.ranks > 1) {
-        backend.restoreBatchAsync = [&group](const auto &begin, const auto &plans, auto receipt) {
-            return group.ExecuteRestoreBatchAsync(begin, plans, std::move(receipt));
+    if (group.ExpertParallel()) {
+        // 请求状态只在本地 Attention 卡上占一份，模型加载及每轮专家通信仍覆盖全组。
+        backend.expertWorld = backend.ranks;
+        backend.ranks = 1;
+        backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
+            if (cmd.op == ExecutorOp::LoadModel || cmd.op == ExecutorOp::UnloadModel)
+                return group.ExecuteModel(cmd);
+            if (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release) {
+                auto rows = group.ExecuteRoutedBatchAsync({cmd}).get();
+                return std::move(rows.at(0));
+            }
+            return group.ExecuteExpertControlAsync(std::nullopt, cmd).get();
         };
+        backend.batch = [&group](const auto &plans) {
+            return group.ExecuteRoutedBatchAsync(plans).get();
+        };
+        backend.batchAsync = [&group](const auto &plans, auto receipt) {
+            return group.ExecuteRoutedBatchAsync(plans, std::move(receipt));
+        };
+        backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
+            return group.ExecuteExpertControlAsync(std::nullopt, cmd, std::move(receipt));
+        };
+        backend.beginAsync = backend.releaseAsync;
+    } else {
+        backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
+            return group.ExecuteModel(cmd);
+        };
+        backend.batch = [&group](const std::vector<ExecutorCommand> &plans) {
+            return group.ExecuteModelBatch(plans);
+        };
+        backend.batchAsync = [&group](const auto &plans, auto receipt) {
+            return group.ExecuteModelBatchAsync(plans, std::move(receipt));
+        };
+        backend.windowAsync = [&group](const auto &plans, auto window) {
+            return group.ExecuteWindowAsync(plans, std::move(window));
+        };
+        backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
+            return group.ExecuteModelAsync(cmd, std::move(receipt));
+        };
+        backend.beginAsync = backend.releaseAsync;
+        backend.releaseBatchAsync = [&group](const auto &end, const auto &plans, auto window) {
+            return group.ExecuteReleaseBatchAsync(end, plans, std::move(window));
+        };
+        if (backend.ranks > 1) {
+            backend.restoreBatchAsync = [&group](const auto &begin, const auto &plans, auto receipt) {
+                return group.ExecuteRestoreBatchAsync(begin, plans, std::move(receipt));
+            };
+        }
     }
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (!ValidSamplingParameters(options))
@@ -179,6 +204,15 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         Run({ExecutorOp::UnloadModel});
         throw PrefillBudgetError(required);
     }
+    if (backend.expertWorld) {
+        const auto &pages = confirmed.rankKVPages;
+        if (backend.expertWorld < 2 || backend.ranks != 1 || pages.size() != backend.expertWorld ||
+            rankFeatures.size() != pages.size() || !confirmed.kvPages ||
+            *std::min_element(pages.begin(), pages.end()) != confirmed.kvPages)
+            throw std::runtime_error("incomplete expert capacity");
+        // 总准入上限取各卡最小值。保留各卡真实容量，绝不把其他卡的空余页算成本卡可用。
+        expertPages.swap(confirmed.rankKVPages);
+    }
     if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
         pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
                                 std::move(confirmed.rankKVPages));
@@ -188,11 +222,12 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
 
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
     const auto cmd = request.PlanPreemptRelease();
-    if (group.Workers().size() != request.Participants())
+    const bool expert = group.ExpertParallel();
+    if ((expert ? 1 : group.Workers().size()) != request.Participants())
         throw std::logic_error("preempted request group size mismatch");
     try {
         // 通信层已逐项核对释放标记、原代次、进度和零占用。没有应答时绝不恢复预算。
-        const auto result = group.ExecuteModel(cmd);
+        const auto result = expert ? group.ExecuteExpertControlAsync(std::nullopt, cmd).get() : group.ExecuteModel(cmd);
         if (!result.HasUsageFrom(request.Participants())) throw std::runtime_error("incomplete release");
         request.GroupReleased(cmd.key);
     } catch (...) {
@@ -370,6 +405,8 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationSubmitted(cmd.key, rank);
     }
 
+    // 卸载属于整个模型组。即使每个请求只绑定一张卡，也必须核对全部物理卡。
+    const auto participants = cmd.op == ExecutorOp::UnloadModel ? Participants() : backend.ranks;
     uncertain = true;
     std::optional<ExecutorReply> reply;
     try {
@@ -380,7 +417,7 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         } else reply = backend.submit(cmd, input);
     } catch (const ModelBusy &busy) {
         if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
-            busy.confirmedRanks == backend.ranks)
+            busy.confirmedRanks == participants)
             uncertain = false;
         throw;
     } catch (const BeginRejected &rejection) {
@@ -398,8 +435,8 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
-    if (backend.residentPageTokens && backend.ranks > 1 && cmd.op != ExecutorOp::LoadModel &&
-        !reply->HasUsageFrom(backend.ranks))
+    if (backend.residentPageTokens && participants > 1 && cmd.op != ExecutorOp::LoadModel &&
+        !reply->HasUsageFrom(participants))
         throw std::runtime_error("missing worker resource receipts");
     if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
@@ -464,6 +501,28 @@ void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t r
 }
 
 /**
+ * 返回单张卡已确认的活动页数，不把其他卡的请求计入本地占用。
+ * @param rank 进程组内的物理卡编号。
+ * @return 归属不明或超出加载容量时拒绝发布负载。
+ */
+uint64_t ProcessGeneration::WorkerPages(size_t rank) const {
+    if (!backend.expertWorld) return ActivePages();
+    const auto total = expertPages.at(rank);
+    uint64_t used = 0;
+    for (const auto &entry : running) {
+        const auto &item = entry.second;
+        if (!item.residentTokens) continue;
+        if (!item.expertOwner || *item.expertOwner >= backend.expertWorld)
+            throw std::logic_error("unassigned active expert request");
+        if (*item.expertOwner != rank) continue;
+        const auto pages = ResidentLimit().Required(item.residentTokens);
+        if (pages > total - used) throw std::logic_error("invalid expert KV usage");
+        used += pages;
+    }
+    return used;
+}
+
+/**
  * 从已核实的逐请求占页进度计算当前活动页数。每个请求独立向上取整，再去掉共享页的重复引用。
  * 已收到计算回执但尚未确认归还的页仍占用容量。可安全淘汰的未引用前缀不算活动页。
  * @return 各卡同布局单池的活动占用。缺少容量或计数不一致时拒绝发布负载。
@@ -514,6 +573,7 @@ void ProcessGeneration::Clear() {
     RequireIdle();
     if (!waiting.empty()) throw std::logic_error("pending generation before cache clear");
     if (!loaded) throw std::logic_error("no loaded model");
+    if (backend.expertWorld) throw std::logic_error("expert group prefix cache disabled");
     Run({ExecutorOp::ClearCache});
     readyPages.reset();
     safePages.reset();
@@ -528,6 +588,7 @@ void ProcessGeneration::Unload() {
     loaded = false;
     features.clear();
     rankFeatures.clear();
+    expertPages.clear();
     mtpLimit = 0;
     pools = {};
     readyPages.reset();

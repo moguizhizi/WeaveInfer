@@ -260,6 +260,7 @@ struct ExecutorReply {
 
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
     uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
+    std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
 
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。

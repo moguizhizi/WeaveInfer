@@ -941,6 +941,10 @@ struct ProcessGroup::Impl {
         ControlTail tail{};     ///< 仅本连接在途重试对应的历史应答，重启后重新创建。
     };
 
+    /** 执行逐卡协议，通信线程独占，显式分组和调度器自动分发共用。 */
+    std::vector<std::vector<ExecutorReply>> ExpertRound(
+        const std::vector<std::vector<ExecutorCommand>> &plans, uint32_t width);
+
     // Start/Stop 持有 lifecycle，通信线程不获取它。交接锁不跨越通信、回收或 future 等待。
     std::mutex lifecycle;                    ///< 保护创建、加入线程及跨会话复用。
     mutable std::mutex mailbox;              ///< 仅保护待办队列、停止标志和对外快照。
@@ -960,6 +964,7 @@ struct ProcessGroup::Impl {
     ProcessGroupOptions options;             ///< 启动时复制，整个会话内不变。
     /// 仅通信线程持有。初始化成功后绑定 UUID 到本卡和资源代次，归还确认前禁止重新分配。
     std::map<RequestId, std::pair<size_t, uint64_t>> expertOwners;
+    size_t expertCursor{}; ///< 仅通信线程在自动准入成功时前移，下次加载从首卡开始。
     uint32_t expertVocab{}; ///< 仅通信线程在 EP 整组加载确认后设置，卸载或重新启动时归零。
     uint32_t mtpLimit{}; ///< 仅通信线程维护当前模型的共同候选上限。未加载或已卸载时为零。
     DecodeGraphs graphs;                     ///< 仅通信线程在模型加载确认后发布。跨控制事务不复用失效规格。
@@ -1700,6 +1705,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         options.startupTimeoutMs <= 0 || options.operationTimeoutMs <= 0 ||
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
         !options.releaseRetry.Valid(options.operationTimeoutMs) || !options.queryRetry.Valid(options.operationTimeoutMs) ||
+        (options.expertRoundRobin && !options.expertParallel) ||
         (options.expertParallel && (options.controlOnly || options.cudaGraph || options.prefixCache ||
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
             options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||
@@ -1921,7 +1927,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 impl->mtpLimit = ReplicaMtpLimit(command.mtp, loaded.rankFeatures, impl->children.size());
                 impl->graphs = impl->options.cudaGraph ?
                     DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding) : DecodeGraphs{};
-                if (impl->options.expertParallel) impl->expertVocab = loaded.vocab;
+                if (impl->options.expertParallel) {
+                    impl->expertVocab = loaded.vocab;
+                    impl->expertCursor = 0;
+                }
                 return loaded;
             }
             if (command.op == ExecutorOp::ExecuteBatch && !command.release) {
@@ -1967,18 +1976,36 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
     }, std::move(receipt));
 }
 
-std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(size_t rank, ExecutorCommand command) {
+bool ProcessGroup::ExpertParallel() const {
+    std::lock_guard<std::mutex> lock(impl->lifecycle);
+    return impl->options.expertParallel;
+}
+
+std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
+        std::optional<size_t> target, ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     const bool begin = command.op == ExecutorOp::BeginRequest;
     if ((!begin && command.op != ExecutorOp::EndRequest &&
          !(command.op == ExecutorOp::ExecuteBatch && command.release)) ||
         command.retryPrefix || command.restoreLimit || command.restorePages)
         throw std::invalid_argument("expected request-local expert control");
     auto body = protocol::EncodeCommand(command);
-    return impl->Submit([this, rank, begin, cmd = std::move(command), body = std::move(body)] {
+    return impl->Submit([this, target, begin, cmd = std::move(command), body = std::move(body)] {
+        const auto world = impl->children.size();
         if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
-            rank >= impl->children.size() || impl->sequence == UINT64_MAX)
+            world < 2 || (target && *target >= world) || impl->sequence == UINT64_MAX)
             throw std::logic_error("no active expert worker");
         const auto owner = impl->expertOwners.find(cmd.key.uuid);
+        auto rank = target.value_or(impl->expertCursor);
+        if (!target && !begin && owner != impl->expertOwners.end()) rank = owner->second.first;
+        if (!target && begin && !impl->options.expertRoundRobin) {
+            // 等待队列归调度器统一持有，准入前没有分配到各卡的排队请求。
+            std::vector<size_t> active(world);
+            for (const auto &entry : impl->expertOwners) ++active.at(entry.second.first);
+            for (size_t i = 1; i < world; ++i) {
+                const auto other = (impl->expertCursor + i) % world;
+                if (active[other] < active[rank]) rank = other;
+            }
+        }
         if (begin) {
             if (owner != impl->expertOwners.end())
                 throw std::invalid_argument("expert request already assigned");
@@ -2009,8 +2036,13 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(size_t rank, 
 
             auto result = protocol::DecodeReply(cmd, reply.payload, rank);
             if (result.vocab != impl->expertVocab) throw std::runtime_error("expert vocabulary mismatch");
-            if (begin) impl->expertOwners.emplace(cmd.key.uuid, std::make_pair(rank, cmd.key.generation));
-            else impl->expertOwners.erase(owner);
+            if (begin) {
+                result.expertOwner = rank;
+                impl->expertOwners.emplace(cmd.key.uuid, std::make_pair(rank, cmd.key.generation));
+                if (!target) impl->expertCursor = (rank + 1) % world;
+            } else {
+                impl->expertOwners.erase(owner);
+            }
             return result;
         } catch (const BeginRejected &) {
             throw;
@@ -2018,53 +2050,80 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(size_t rank, 
             impl->Fail(error.what());
             throw;
         }
-    });
+    }, std::move(receipt));
+}
+
+std::vector<std::vector<ExecutorReply>> ProcessGroup::Impl::ExpertRound(
+        const std::vector<std::vector<ExecutorCommand>> &plans, uint32_t width) {
+    if (state != ProcessGroupState::Ready || !options.expertParallel || !expertVocab ||
+        plans.size() != children.size() || this->sequence == UINT64_MAX)
+        throw std::logic_error("invalid expert batch group");
+
+    // 先核对整轮身份并生成全部帧，避免本地编码错误导致只有部分卡进入专家通信。
+    const auto world = uint32_t(plans.size());
+    const auto nextSequence = sequence + 1;
+    std::vector<Message> frames(world);
+    std::vector<std::vector<ExecutorReply>> replies(world);
+    for (uint32_t rank = 0; rank < world; ++rank) {
+        for (const auto &plan : plans[rank]) {
+            const auto owner = expertOwners.find(plan.key.uuid);
+            if (owner == expertOwners.end() || owner->second.first != rank ||
+                owner->second.second != plan.key.generation)
+                throw std::invalid_argument("incorrect expert plan owner or generation");
+        }
+        frames[rank] = {Kind::ExecutorCommand, session, nextSequence,
+                        protocol::EncodeExpertBatch({rank, world, width}, plans[rank])};
+    }
+
+    try {
+        sequence = nextSequence;
+        auto watch = WatchWorkers();
+        const auto deadline = Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs);
+        for (uint32_t rank = 0; rank < world; ++rank)
+            Send(children[rank].fd, frames[rank], deadline, &watch);
+        ReceiveGroup(watch, deadline, [&](size_t rank, const Message &message) {
+            ValidateExecution(message, session, nextSequence, uint32_t(rank), frames[rank].payload);
+            replies[rank] = protocol::DecodeExpertReplies({uint32_t(rank), world, width}, plans[rank],
+                                                         message.payload);
+            for (const auto &reply : replies[rank])
+                if (reply.vocab != expertVocab || reply.nextDraftLimit)
+                    throw std::runtime_error("unexpected expert execution capability");
+        });
+        return replies;
+    } catch (const std::exception &error) {
+        Fail(error.what());
+        throw;
+    }
 }
 
 std::future<std::vector<std::vector<ExecutorReply>>> ProcessGroup::ExecuteExpertBatchAsync(
         std::vector<std::vector<ExecutorCommand>> plans) {
     const auto width = protocol::ExpertRows(plans);
-    return impl->Submit([this, width, plans = std::move(plans)] {
-        if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
-            plans.size() != impl->children.size() || impl->sequence == UINT64_MAX)
-            throw std::logic_error("invalid expert batch group");
+    return impl->Submit([this, width, plans = std::move(plans)] { return impl->ExpertRound(plans, width); });
+}
 
-        // 先核对整轮身份并生成全部帧，避免本地编码错误导致只有部分卡进入专家通信。
-        const auto world = uint32_t(plans.size());
-        const auto sequence = impl->sequence + 1;
-        std::vector<Message> frames(world);
-        std::vector<std::vector<ExecutorReply>> replies(world);
-        for (uint32_t rank = 0; rank < world; ++rank) {
-            for (const auto &plan : plans[rank]) {
-                const auto owner = impl->expertOwners.find(plan.key.uuid);
-                if (owner == impl->expertOwners.end() || owner->second.first != rank ||
-                    owner->second.second != plan.key.generation)
-                    throw std::invalid_argument("incorrect expert plan owner or generation");
-            }
-            frames[rank] = {Kind::ExecutorCommand, impl->session, sequence,
-                            protocol::EncodeExpertBatch({rank, world, width}, plans[rank])};
+std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteRoutedBatchAsync(
+        std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
+    protocol::ValidatePlans(plans);
+    protocol::CheckMtpPlans(plans, 0);
+    return impl->Submit([this, plans = std::move(plans)] {
+        const auto world = impl->children.size();
+        std::vector<std::vector<ExecutorCommand>> local(world);
+        std::vector<std::pair<size_t, size_t>> order;
+        for (const auto &cmd : plans) {
+            const auto owner = impl->expertOwners.find(cmd.key.uuid);
+            if (owner == impl->expertOwners.end()) throw std::invalid_argument("missing expert owner");
+            const auto rank = owner->second.first;
+            order.emplace_back(rank, local.at(rank).size());
+            local[rank].push_back(cmd);
         }
 
-        try {
-            impl->sequence = sequence;
-            auto watch = impl->WatchWorkers();
-            const auto deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
-            for (uint32_t rank = 0; rank < world; ++rank)
-                Send(impl->children[rank].fd, frames[rank], deadline, &watch);
-            ReceiveGroup(watch, deadline, [&](size_t rank, const Message &message) {
-                ValidateExecution(message, impl->session, sequence, uint32_t(rank), frames[rank].payload);
-                replies[rank] = protocol::DecodeExpertReplies({uint32_t(rank), world, width}, plans[rank],
-                                                             message.payload);
-                for (const auto &reply : replies[rank])
-                    if (reply.vocab != impl->expertVocab || reply.nextDraftLimit)
-                        throw std::runtime_error("unexpected expert execution capability");
-            });
-            return replies;
-        } catch (const std::exception &error) {
-            impl->Fail(error.what());
-            throw;
-        }
-    });
+        auto replies = impl->ExpertRound(local, protocol::ExpertRows(local));
+        std::vector<ExecutorReply> result;
+        result.reserve(order.size());
+        for (const auto &pos : order) result.push_back(std::move(replies.at(pos.first).at(pos.second)));
+        return result;
+    }, std::move(receipt));
 }
 
 ExecutorReply ProcessGroup::QueryWorker(size_t rank, const ExecutorCommand &query) {

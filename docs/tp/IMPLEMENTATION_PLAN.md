@@ -1567,6 +1567,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--kv-room-only`。[Python 判定器](../../test/distributed/run_kv_room.py)的 `--fixtures-only` 只验证合成证据。[C++ 主机用例](../../test/distributed/worker_kv_room_check.cpp)使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_room_check`。实际设备写入、跨卡通信与模型输出仍由正式进程用例验证。
 
+<a id="tp-kv-prefill"></a>
+
+#### 先用空闲页缩块，再按最小一步申请回收
+
+[图 42](QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink)对应当前普通文本路径。上次实测的空闲量用于控制 Prefill 长度，已确认的总容量和实际占用仍约束硬上限。执行前仍做[本卡预检](#tp-kv-room)。
+
+- [执行器](../../src/distributed/qwen35_executor.cpp)与[公共前缀索引](../../src/distributed/worker_prefix.h)使用 C++ 在批末、结束或抢占归还后读取本卡各池最小空闲量。排除仍受传输保护的页，活动请求重新引用已驻留前缀不扣空闲栈。
+- [Worker](../../src/distributed/executor_worker.cpp)、[批次处理](../../src/distributed/executor_batch.h)和[二进制协议](../../src/distributed/executor_protocol.h)使用 C++ 在最后一个实际执行项或首次有效归还回执末尾附加 `KVR1` 和 32 位无符号页数。不改变旧帧的共享页字段。保留逐卡值并取最小值，零是有效值。全组旧帧兼容，缺卡、越界、扩展截断和重复均报错。
+- [会话](../../src/distributed/process_generation.cpp)、[组批](../../src/distributed/generation_round.cpp)与[预算](../../include/distributed/generation_budget.h)使用 C++ 核对逐卡上限，按独占尾页和扣除本轮追加、预留及保护的空闲量确定块长。候选预排先扣除尚未反馈的在途增长，实际提交前复核。普通文本无可写位置时，只在 Token 和可回收额度均允许时安排最小一步。普通 Decode 保持单步。清空闲置会话的缓存或卸载后丢弃旧快照。
+
+[后台脚本](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--kv-prefill-only`。[合成轨迹与判定器](../../test/distributed/run_kv_prefill.py)（Python）使用 `--fixtures-only`，[主机检查器](../../test/distributed/kv_prefill_check.cpp)（C++）使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_prefill_check`。主机案例使用合成执行器回执，不能代替 GPU 验收。
+
 <a id="tp-prefix-retry"></a>
 
 #### 选定共同位置后有卡无法领取

@@ -183,6 +183,22 @@ struct RequestQueryError final : std::runtime_error {
           key(requested), code(status) {}
 };
 
+/** 协调器按卡保留的只读查询结论。缺失或损坏的应答直接报错，不产生未命中结论。 */
+enum class RequestPresence {
+    Held,               ///< 该 UUID 和代次仍持有请求上下文，即使尚未占用 KV 页也算持有。
+    Absent,             ///< 本卡活动表和执行器均未找到该 UUID，不等同于已收到归还回执。
+    DifferentGeneration ///< 同一 UUID 对应其他代次，本次查询不读取或修改它的进度。
+};
+
+/** 按需核查指定请求的本卡引用。值由通信线程复制给调用方，仅描述本次查询时刻。 */
+struct RequestReference {
+    RequestKey key;           ///< 查询目标的 UUID 和资源代次，始终保留调用方指定的身份。
+    size_t rank;              ///< 来源连接在当前组中的编号，独立于响应先后。
+    RequestPresence presence; ///< 本卡是否仍持有目标代次，不改变调度器的资源账目。
+    uint32_t computed{};      ///< 仅持有时有效，单位为已确认的 Token 数。
+    ResourceUsage usage{};    ///< 仅持有时有效，页数包含该请求引用的共享前缀，不能跨请求或跨卡相加。
+};
+
 /** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */
 struct WorkerMemoryStats {
     uint64_t deviceTotal{}; ///< 本次 CUDA 查询取得的设备总量。

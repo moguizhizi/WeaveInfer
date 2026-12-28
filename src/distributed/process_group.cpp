@@ -1859,6 +1859,31 @@ std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
     }, std::move(receipt));
 }
 
+/**
+ * 将各卡按需查询组成单次通信事务，避免其他计算或重新分配穿插到同一组证据中。
+ * @param key 必须同时指定请求及代次，禁止用 UUID 当前指向的请求代替旧代次。
+ * @param receipt 由调度线程选用的完成通知。
+ * @return 只读的逐卡查询结果或组故障，未找到目标不触发清理，也不增加调度额度。
+ */
+std::future<std::vector<RequestReference>> ProcessGroup::QueryRequestReferencesAsync(
+        RequestKey key, std::shared_ptr<WorkerReceipt> receipt) {
+    if (key.uuid == RequestId{} || !key.generation)
+        throw std::invalid_argument("request reference query requires UUID and generation");
+    auto payload = protocol::EncodeCommand({ExecutorOp::QueryState, key});
+    return impl->Submit([this, key, payload = std::move(payload)]() {
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
+            throw std::logic_error("request reference query requires a ready GPU group");
+        try {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
+            auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
+            return protocol::DecodeRequestReferences(key, messages, impl->session, impl->sequence, impl->children.size());
+        } catch (const std::exception &error) {
+            impl->Fail(error.what());
+            throw;
+        }
+    }, std::move(receipt));
+}
+
 std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {
     return ExecuteModelBatchAsync(plans).get();
 }

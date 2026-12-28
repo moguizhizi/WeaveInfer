@@ -1849,6 +1849,10 @@ public:
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "expected worker storage query"};
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
+            // 显式按代次诊断时，即使所有请求已离开，也要排除页池中无法解释的残留引用。
+            // 允许只读前缀仍被其他请求持有，或由缓存索引保留为零活动引用的可淘汰页。
+            if (p.generation && (!model || !CheckOwnership(true)))
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed query ownership"};
             const auto found = active.find(*p.uuid);
             if (found == active.end())
                 return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown UUID"};

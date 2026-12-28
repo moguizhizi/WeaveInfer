@@ -752,6 +752,39 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 }
 
 /**
+ * 汇总按需查询的逐卡证据。允许只在部分卡发现残留，不能以首卡结果代替全组。
+ * @param key 原始目标，要求指定完整代次。
+ * @param messages 按已验证的连接编号存放，外层接收器负责去重。
+ * @param session 本组当前通信会话。
+ * @param sequence 本次只读事务的指令序号。
+ * @param world 本副本参与查询的卡数。
+ * @return 每卡一条结论。只接受明确的未找到或代次不同，其他异常一律交给组故障处理。
+ */
+inline std::vector<RequestReference> DecodeRequestReferences(const RequestKey &key, const std::vector<Message> &messages,
+                                                             uint64_t session, uint64_t sequence, size_t world) {
+    if (key.uuid == RequestId{} || !key.generation || !world || messages.size() != world)
+        throw std::runtime_error("invalid request reference query");
+    const ExecutorCommand cmd{ExecutorOp::QueryState, key};
+    std::vector<RequestReference> result;
+    result.reserve(world);
+    for (size_t rank = 0; rank < world; ++rank) {
+        const auto &message = messages[rank];
+        Validate(message, Kind::ExecutorReply, session, sequence);
+        try {
+            const auto reply = DecodeReply(cmd, message.payload, rank);
+            result.push_back({key, rank, RequestPresence::Held, reply.computed, reply.usage});
+        } catch (const RequestQueryError &error) {
+            if (!(error.key == key) || (error.code != ExecutorCode::REQUEST_NOT_FOUND &&
+                                       error.code != ExecutorCode::GENERATION_MISMATCH)) throw;
+            const auto presence = error.code == ExecutorCode::REQUEST_NOT_FOUND ?
+                                  RequestPresence::Absent : RequestPresence::DifferentGeneration;
+            result.push_back({key, rank, presence});
+        }
+    }
+    return result;
+}
+
+/**
  * 在已按连接确定顺序的组内收齐本次空闲量。各卡可以不同，禁止混用带证据与无证据的回执。
  * @param result 首卡结果，逐步写入各卡实测余量和共同下限。
  * @param peer 后续卡的本次应答。缺少扩展仅用于兼容全组旧帧。

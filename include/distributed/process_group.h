@@ -203,6 +203,15 @@ public:
                                                 std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
+     * 显式诊断本组各卡对同一代次的持有情况，复用只读查询，不参与正常推理和回收确认。
+     * @param key 待核查的请求 UUID 和非零资源代次。
+     * @param receipt 可选的通信事务完成通知。诊断期间可继续处理无关调度。
+     * @return 按 Rank 排列的逐卡证据。任一卡无法核实则整次查询异常并隔离，不返回部分结论。
+     */
+    std::future<std::vector<RequestReference>> QueryRequestReferencesAsync(
+        RequestKey key, std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /**
      * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许

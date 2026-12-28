@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <utility>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace weaveinfer::distributed;
@@ -33,6 +34,25 @@ using namespace weaveinfer::distributed::session;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {
+/**
+ * 向协调器诊断日志输出故障会话每一张卡的终止证据。只在回收后读取，不向服务协议添加字段。
+ * @param group 尚未再次启动的进程组，正常退出没有强制回收记录。
+ */
+void ReportWorkerStops(const ProcessGroup &group) {
+    for (const auto &stop : group.ForcedStops()) {
+        Json::object item{{"session", std::to_string(stop.session)}, {"rank", stop.rank},
+                          {"device", stop.device}, {"pid", stop.pid}, {"reaped", stop.reaped},
+                          {"timed_out", stop.timedOut}};
+        if (stop.signalError) item["signal_errno"] = *stop.signalError;
+        if (stop.waitStatus) {
+            const auto status = *stop.waitStatus;
+            if (WIFEXITED(status)) item["exit_code"] = WEXITSTATUS(status);
+            if (WIFSIGNALED(status)) item["signal"] = WTERMSIG(status);
+        }
+        std::cerr << ("WEAVEINFER_WORKER_STOP " + Json(item).dump() + "\n");
+    }
+}
+
 /**
  * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
  *
@@ -907,6 +927,7 @@ int main(int argc, char **argv) {
             };
             auto restart = [&] {
                 group.StopForRebuild();
+                ReportWorkerStops(group);
                 group.Start(options);
                 hardware = describeWorkers();
                 for (size_t rank = 0; rank < original.size(); ++rank) {
@@ -991,6 +1012,8 @@ int main(int argc, char **argv) {
                     return socket.WaitRecovery(AdmissionTicket::Clock::now() + delay, nullptr, poll);
                 };
                 const auto run = [&](auto start) {
+                    // 记录旧会话，再允许启动线程覆盖逐卡快照。首次及后续失败尝试都经过此处。
+                    ReportWorkerStops(group);
                     if (resident->Interrupted() && !handoff.frames.empty())
                         socket.StartDuringRecovery(start, poll);
                     else start();
@@ -1055,6 +1078,7 @@ int main(int argc, char **argv) {
             report["cleanup_error"] = cleanup.what();
         }
     }
+    ReportWorkerStops(group);
     if (!report.count("steps")) report["steps"] = Json::array{};
     std::cout << Json(report).dump() << std::endl;
     return report["status"].string_value() == "PASS" ? 0 : 1;

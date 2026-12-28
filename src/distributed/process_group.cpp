@@ -897,7 +897,9 @@ struct ProcessGroup::Impl {
         int fd = -1;            ///< 非阻塞控制连接，强制清理时先关闭。
         int pidfd = -1;         ///< Linux 进程句柄，回收前用于监听退出和发送信号。
         bool reaped = false;    ///< 确认退出或已由外部回收后置位，禁止再次发信号。
-        int exitStatus = 0;     ///< waitpid 返回的原始退出状态，仅在已回收后使用。
+        std::optional<int> exitStatus{}; ///< waitpid 取得的原始状态，外部回收时不可用。
+        std::optional<int> signalError{}; ///< 强制终止时记录 pidfd 发信结果，不作为进程已退出的证明。
+        bool timedOut = false;  ///< 首次强制回收超时时仍未退出，后续回收保留该记录。
         ControlTail tail{};     ///< 仅本连接在途重试对应的历史应答，重启后重新创建。
     };
 
@@ -910,6 +912,7 @@ struct ProcessGroup::Impl {
     ProcessGroupState visibleState = ProcessGroupState::Stopped; ///< 已公布的生命周期状态。
     std::string visibleError;                ///< 最近一次故障或退出诊断，重新启动时清空。
     std::vector<ProcessWorkerInfo> visibleWorkers; ///< 已公布的进程身份，不含文件描述符。
+    std::vector<WorkerStopInfo> visibleStops; ///< 强制回收结束或超时后整体发布，下一次启动清空。
     std::shared_ptr<WorkerReceipt> failureWatch; ///< 交接锁内登记，发布故障时取走，正常停止时丢弃。
     bool reapTimedOut = false;                ///< 仅通信线程和加入线程后的生命周期所有者写，下一次显式启动时清除。
     int wakeFd = -1;                         ///< 当前会话的 eventfd，线程退出后才可关闭。
@@ -1012,6 +1015,7 @@ struct ProcessGroup::Impl {
         {
             std::lock_guard<std::mutex> lock(mailbox);
             visibleWorkers.swap(workers);
+            if (state == ProcessGroupState::Starting) visibleStops.clear();
             visibleError = error;
             visibleState = state;
             closing = state != ProcessGroupState::Ready;
@@ -1041,9 +1045,25 @@ struct ProcessGroup::Impl {
         pid_t result = waitpid(child.info.pid, &status, WNOHANG);
         if (result == child.info.pid || (result < 0 && errno == ECHILD)) {
             child.reaped = true;
-            child.exitStatus = result == child.info.pid ? status : 0;
+            if (result == child.info.pid) child.exitStatus = status;
         }
         return child.reaped;
+    }
+
+    /**
+     * 在清空进程句柄前保留当前会话的逐卡退出证据。回收超时后重试只刷新本次会话。
+     * 只在强制回收路径调用，交接锁不覆盖信号发送和 waitpid。
+     */
+    void PublishStops() {
+        std::vector<WorkerStopInfo> stops;
+        stops.reserve(children.size());
+        for (auto &child : children) {
+            child.timedOut |= !child.reaped;
+            stops.push_back({session, child.info.rank, child.info.device, child.info.pid, child.signalError,
+                             child.reaped, child.exitStatus, child.timedOut});
+        }
+        std::lock_guard<std::mutex> lock(mailbox);
+        visibleStops.swap(stops);
     }
 
     /**
@@ -1058,8 +1078,12 @@ struct ProcessGroup::Impl {
                     close(child.fd);
                     child.fd = -1;
                 }
-                if (!Reap(child) && child.pidfd >= 0) {
-                    syscall(SYS_pidfd_send_signal, child.pidfd, SIGKILL, nullptr, 0);
+                if (!Reap(child) && child.pidfd >= 0 && (!child.signalError || *child.signalError != 0)) {
+                    long result;
+                    do {
+                        result = syscall(SYS_pidfd_send_signal, child.pidfd, SIGKILL, nullptr, 0);
+                    } while (result < 0 && errno == EINTR);
+                    child.signalError = result == 0 ? 0 : errno;
                 }
             }
         }
@@ -1070,8 +1094,9 @@ struct ProcessGroup::Impl {
                 complete = Reap(child) && complete;
             }
             if (complete) {
+                if (force) PublishStops();
                 for (auto &child : children) {
-                    if (!force && child.exitStatus != 0 && error.empty()) {
+                    if (!force && child.exitStatus.value_or(0) != 0 && error.empty()) {
                         error = "rank " + std::to_string(child.info.rank) + " exited abnormally after shutdown";
                     }
                     if (child.fd >= 0) {
@@ -1086,7 +1111,10 @@ struct ProcessGroup::Impl {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         } while (Clock::now() < deadline);
-        if (force) reapTimedOut = true;
+        if (force) {
+            reapTimedOut = true;
+            PublishStops();
+        }
         return false;
     }
 
@@ -2511,6 +2539,11 @@ std::string ProcessGroup::LastError() const {
 std::vector<ProcessWorkerInfo> ProcessGroup::Workers() const {
     std::lock_guard<std::mutex> lock(impl->mailbox);
     return impl->visibleWorkers;
+}
+
+std::vector<WorkerStopInfo> ProcessGroup::ForcedStops() const {
+    std::lock_guard<std::mutex> lock(impl->mailbox);
+    return impl->visibleStops;
 }
 
 } // namespace distributed

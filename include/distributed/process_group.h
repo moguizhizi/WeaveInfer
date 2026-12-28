@@ -12,6 +12,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +54,21 @@ struct ProcessWorkerInfo {
     int ncclVersion = 0;         ///< Worker 使用的 NCCL 版本，控制模式为零。
     std::string deviceName;      ///< CUDA 设备名称或控制模式说明。
     uint64_t deviceTotal{};      ///< 按需上报的单卡总显存字节数，未请求时为零。
+};
+
+/**
+ * 协调器对故障会话内单个 Worker 的终止及回收记录。
+ * 按会话与 Rank 关联，快照不占有子进程或通信句柄，不能据此判定设备资源已可复用。
+ */
+struct WorkerStopInfo {
+    uint64_t session;                 ///< 创建本组时生成的会话号，区别同一副本的重建前后。
+    int rank;                         ///< 故障会话内的组员编号。
+    int device;                       ///< 创建时指定的可见设备编号，握手未完成时也可用。
+    int pid;                          ///< 本次创建的子进程标识，只用于记录，不能据此补发信号。
+    std::optional<int> signalError;   ///< 未尝试时为空，零表示通过 pidfd 发出信号，正数为失败的 errno。
+    bool reaped;                      ///< 已确认进程退出且不再持有待回收的子进程。
+    std::optional<int> waitStatus;    ///< waitpid 原始状态，未回收或外部已回收时为空。
+    bool timedOut;                    ///< 曾超过强制回收期限，后续即使回收成功也不得自动重建。
 };
 
 struct ProcessModelInfo {
@@ -430,6 +446,9 @@ public:
     ProcessGroupState State() const;
     std::string LastError() const;
     std::vector<ProcessWorkerInfo> Workers() const;
+
+    /** 当前会话最后一次强制回收的逐卡快照。正常关闭为空，停止后仍可读，下一次启动时清空。 */
+    std::vector<WorkerStopInfo> ForcedStops() const;
 
 private:
     void StopSession(bool rebuilding);

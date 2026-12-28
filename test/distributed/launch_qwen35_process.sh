@@ -85,6 +85,10 @@ elif [[ ${1:-} == --prefix-budget-only ]]; then
     shift
     name=prefix_budget
     runner=run_prefix_budget.py
+elif [[ ${1:-} == --capacity-recheck-only ]]; then
+    shift
+    name=capacity_recheck
+    runner=run_capacity_recheck.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

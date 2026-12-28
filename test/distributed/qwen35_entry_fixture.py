@@ -250,9 +250,9 @@ def concurrent(channel, model, report, cache):
 
 def resident_load(report, active):
     """/** 模拟各卡有效单池上限不同、同一请求占用的活动页数相同。 */"""
-    workers = [dict(rank=w["rank"], total_pages=16 + w["rank"], free_pages=16 + w["rank"] - active)
-               for w in report["workers"]]
-    return dict(workers=workers, kv_cache_usage=active / 16)
+    pages = report.get("kv_capacity", {}).get("rank_pages") or [16 + w["rank"] for w in report["workers"]]
+    workers = [dict(rank=i, total_pages=n, free_pages=n - active) for i, n in enumerate(pages)]
+    return dict(workers=workers, kv_cache_usage=active / min(pages))
 
 
 def resident_events(channel, report, data, case):
@@ -387,9 +387,52 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         fresh["load"] = resident_load(report, 2)
     if mode == "drift":
         fresh["load"]["workers"][1].update(total_pages=18, free_pages=18)
+    if mode.startswith("resize_"):
+        name = mode.removeprefix("resize_")
+        totals = [20, 18] if name in ("grow", "slow", "old_reject") else [19, 16]
+        capacity = dict(page_tokens=128, max_available_pages=min(totals), rank_pages=totals)
+        fresh.update(kv_capacity=capacity)
+        fresh["load"] = resident_load(fresh, 0)
+        ready.update(kv_capacity=capacity)
+        if name == "mismatch":
+            fresh["load"]["workers"][0].update(total_pages=18, free_pages=18)
+        if name == "missing":
+            totals.pop()
+        if name == "fraction":
+            totals[0] = 19.0
+        if name == "too_small":
+            totals[1] = capacity["max_available_pages"] = 15
+        if name == "length":
+            capacity["page_tokens"] = 64
+        if name == "wrong_min":
+            capacity["max_available_pages"] += 1
     send(channel, fresh)
     if mode == "old_result":
         report["workers"] = report["initial_workers"]
+
+
+def reject_resize(channel, root, report, ready, children, stack, cache, data):
+    """/** 复查超限发生在新组就绪后。旧组拒绝的用例让调用线程在负载回调中跨过重建。 */"""
+    mode = root.name.removeprefix("resident_load_dp_wr_resize_")
+    old = mode == "old_reject"
+    if not old:
+        replace_workers(channel, root, report, ready, children, stack)
+    key = dict(id=data["id"], uuid=data["uuid"])
+    send(channel, dict(key, event="load", sequence=0, phase="complete", **resident_load(ready, 0)))
+    evidence = dict(input_tokens=2049, required_pages=17, max_available_pages=16, max_supported_input_tokens=2048)
+    if mode == "stale":
+        evidence.update(max_available_pages=18, max_supported_input_tokens=2304)
+    result = dict(report, **key, event="result", request=data["request"], status="FAIL", steps=[],
+                  cancelled=False, admitted=mode in ("retry", "leak", "unmarked"), reusable=True,
+                  error="kv_cache_capacity_exceeded", finish_reason="error", kv_rejection=evidence,
+                  cache_after_error=cache)
+    if mode in ("retry", "leak"):
+        result.update(worker_recovery=dict(kind="capacity", generation="2", worker_epoch=1))
+    if mode == "leak":
+        result["steps"] = [dict(token_id=3)]
+    send(channel, result)
+    if old:
+        replace_workers(channel, root, report, ready, children, stack)
 
 
 def inflight_probe(channel, root, report, ready, children, stack, cache, data):
@@ -636,11 +679,17 @@ def serve(args, report, children, stack):
                           initial_workers=report["workers"])
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
+        resize = case.removeprefix("resident_load_dp_wr_resize_") if case.startswith("resident_load_dp_wr_resize_") else ""
+        if resize in ("waiting", "retry", "leak", "stale", "unmarked"):
+            ready["kv_capacity"]["max_available_pages"] = 18
+            ready["load"] = resident_load({"kv_capacity": {"rank_pages": [18, 21]}, "workers": report["workers"]}, 0)
         send(channel, ready)
         stopping = case.startswith("resident_load_dp_wr_stop_")
         midflight = stopping or case in {"resident_load_dp_wr_" + name for name in (
             "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
-        if case.startswith("resident_load_dp_wr_") and not midflight and not case.endswith(("_no_ack", "_slow", "_probe")):
+        deferred = resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
+        if (case.startswith("resident_load_dp_wr_") and not midflight and not deferred
+                and not case.endswith(("_no_ack", "_slow", "_probe"))):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_final_") and not report["workers"][0]["device"]:
@@ -710,7 +759,10 @@ def serve(args, report, children, stack):
                     handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
                 if case.startswith("resident_load_"):
-                    resident_events(channel, report, data, case)
+                    if deferred and data["id"] == 1:
+                        reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
+                        continue
+                    resident_events(channel, ready if resize else report, data, case)
                 if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution="eager", cache=cache))
@@ -763,7 +815,7 @@ def serve(args, report, children, stack):
                                candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
                     result["steps"] = [dict(token_id=3, top5=top)]
                 send(channel, result)
-                if case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") and data["id"] == 1:
+                if (case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") or resize == "slow") and data["id"] == 1:
                     replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 

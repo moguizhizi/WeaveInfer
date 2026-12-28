@@ -799,6 +799,10 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_prefix_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_prefix_budget_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_capacity_recheck EXCLUDE_FROM_ALL test/distributed/capacity_recheck.cpp)
+    target_include_directories(weaveinfer_capacity_recheck PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_capacity_recheck PRIVATE weaveinfer_process_tp)
+
     add_executable(weaveinfer_input_rejection_check EXCLUDE_FROM_ALL test/distributed/input_rejection_check.cpp)
     target_include_directories(weaveinfer_input_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_input_rejection_check PRIVATE weaveinfer_process_tp)

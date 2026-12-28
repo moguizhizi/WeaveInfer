@@ -65,6 +65,10 @@ elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry
     runner=run_control_retry.py
+elif [[ ${1:-} == --begin-rejection-only ]]; then
+    shift
+    name=begin_rejection
+    runner=run_begin_rejection.py
 elif [[ ${1:-} == --executor-failure-only ]]; then
     shift
     name=executor_failure

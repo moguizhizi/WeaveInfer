@@ -779,6 +779,10 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_sampling_protocol_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_sampling_protocol_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_begin_rejection_check EXCLUDE_FROM_ALL test/distributed/begin_rejection_check.cpp)
+    target_include_directories(weaveinfer_begin_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_begin_rejection_check PRIVATE weaveinfer_process_tp)
+
     add_executable(weaveinfer_executor_failure_check EXCLUDE_FROM_ALL test/distributed/executor_failure_check.cpp)
     target_include_directories(weaveinfer_executor_failure_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_executor_failure_check PRIVATE weaveinfer_process_tp)

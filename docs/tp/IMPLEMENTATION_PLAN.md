@@ -1925,3 +1925,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)复用正式 C++ 启动和就绪协议。握手后核对模型配置、设备、进程组、能力、缓存和负载，再原子更新路由与就绪记录。负载回调按会话实例核验。失败时先清理候选组，清理不明或次数耗尽则保持隔离。停服解除启动等待，禁止再发布新会话。
 - [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)在全部副本重建时拒绝新请求，保留可确认未交付的原请求、UUID、时限和取消关系。已提交且结果未知的请求报告中断，已完成结果保持不变。
 - [重建测试](../../test/distributed/run_dp_recovery.py)使用 `--dp-recovery-only --fixtures-only`，以真实子进程和模拟握手核对[重建流程](../../project/TODO.md#tp-04at3a)、[配置约束](../../project/TODO.md#tp-04at5a)。没有变更 C++ 模型执行和 CUDA 算子。原生多卡就绪、权重、通信、预热与显存释放仍待实机验收。
+
+<a id="resident-load"></a>
+
+### 7.35 常驻副本的 KV 页负载反馈
+
+- [C++ 批次调度](../../src/distributed/generation_round.cpp)核对整批进度和用量后统一更新占页记录。[C++ 协调器](../../src/distributed/process_generation.cpp)逐请求按页取整，扣除共享前缀的重复引用。已提交未确认的增长不参与统计，归还也须确认后才能减记。
+- [C++ 常驻服务](../../tools/src/tp_generate.cpp)在握手时给出各卡容量。订阅后首批立即反馈，后续运行事件相隔至少 100 毫秒，最多 4095 次，结束事件另发。使用[已有 JSON 写队列](../../tools/src/tp_generation_queue.h)，不新增全组查询。版本 2 的 complete 只结束该请求的事件流，free_pages 包含可回收空间，不能取代准入预算。
+- [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)按请求校验事件顺序，[协议校验](../../tools/weaveinfer/tp_load.py)核对最小容量、各卡有效占用一致和最大压力。[Python 副本池](../../tools/weaveinfer/process_dp.py)按会话和接收时刻过滤迟到回调。兼容协议仍要求完成时完全空闲。
+- [Python 模拟](../../test/distributed/run_resident_load.py)由 --resident-load-only --fixtures-only 启动。验收分为[负载协议](../../project/TODO.md#tp-04aha)与[原生页核算](../../project/TODO.md#tp-04ahb)，后者需单独核实原生执行和资源归还。

@@ -1090,9 +1090,9 @@ public:
             auto info = startup ? startup(p, next) : qwen35::ReadPlan(p, next);
             const auto &config = next.config;
             if (p.options.mtp) {
-                if (!config.mtp || !p.options.selectDraft || p.options.graph || config.keyDim != 128 ||
+                if (!config.mtp || !p.options.selectDraft || config.keyDim != 128 ||
                     config.kernel != 4 || !p.options.recordWarmup)
-                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "Qwen3.5 MTP requires dense eager with worker sampling"};
+                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "Qwen3.5 MTP requires dense verification with worker sampling"};
                 draftLimit = std::min<uint32_t>(p.options.mtp, Qwen3_5Model::ProcessVerification::maxDrafts);
                 info.enabled.emplace_back("mtp");
                 info.enabled.emplace_back("mtp_max_" + std::to_string(draftLimit));
@@ -1693,6 +1693,7 @@ private:
                 before.push_back(req.pages.size());
                 rows.push_back({item.start, item.decodeToken, &req.cache->layers,
                                 graphTraceDir.empty() ? std::string{} : ItemPath(req, item, graphTraceDir, "graph")});
+                rows.back().draft = req.draft.get();
             }
 
             current = 0;
@@ -1735,6 +1736,14 @@ private:
                 const auto &item = input.items[i];
                 if (prefixes) PublishPrefix(req, item, before[i]);
                 ItemProgress progress{item.start, 1, {req.pages.size() - before[i], 0, 0}, {}, uint32_t(i)};
+                if (req.draft) {
+                    progress.nextDraftLimit = draftLimit;
+                    if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE"))
+                        std::fprintf(stderr, "QWEN35_MTP_DECODE %u %llu %llu %u %d %u\n", parallel.rank,
+                                     static_cast<unsigned long long>(req.handle),
+                                     static_cast<unsigned long long>(item.key.generation), item.start,
+                                     req.draft->kv.tokens, draftLimit);
+                }
                 report.items.emplace_back(item.key, std::move(progress));
                 ++req.nextStep;
             }
@@ -2324,7 +2333,9 @@ public:
                                 (input.graphRows != 1 && input.graphRows != 2 && input.graphRows != 4) ||
                                 (!padded && input.graphRows != input.items.size()) || input.allowInputRejection ||
                                 std::any_of(input.items.begin(), input.items.end(),
-                                            [](const auto &item) { return item.phase != Phase::Decode; })))
+                                            [](const auto &item) {
+                                                return item.phase != Phase::Decode || item.draftCount || item.count != 1;
+                                            })))
             return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};
         if (tail) return ExecutorError{Code::BUSY, Scope::Batch, "batch in flight"};
         if (input.release) {

@@ -213,6 +213,7 @@ namespace weaveinfer {
             std::string tracePath; ///< 非空时在本步回放完成后导出本行实际设备输入，仅用于验收。
             bool traceLaunch{}; ///< 仅多卡时序验收记录本轮就绪和提交事件，默认关闭。
             bool unavailable{}; ///< 仅故障验收在本卡模拟图失效，仍走正式的不可用检查。
+            ProcessDraft *draft{}; ///< 仅回放期间借用。已有预测历史时在图外推进一个真实位置，填充行无此上下文。
         };
 
         /**

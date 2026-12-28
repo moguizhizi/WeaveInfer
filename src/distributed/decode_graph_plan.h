@@ -51,7 +51,7 @@ public:
     /** 普通单步解码才可回放。重算、无采样、诊断和释放指令沿用原路径。 */
     static bool Eligible(const ExecutorCommand &plan) {
         return plan.op == ExecutorOp::ExecuteBatch && !plan.release && !plan.trace &&
-               plan.phase == Phase::Decode && plan.count == 1 && plan.step;
+               plan.phase == Phase::Decode && !plan.draftCount && plan.count == 1 && plan.step;
     }
 
     /** 按协调器指定的精确规格核对本卡能力。禁止自行改选更小的图或重试。 */

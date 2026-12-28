@@ -12197,6 +12197,14 @@ namespace weaveinfer {
             for (auto &layer : *row.layers) inputs.emplace_back(&layer.first, &layer.second);
         }
 
+        // 本轮只执行普通 Decode。用已确认的 X 补上预测层缺少的位置，禁止为填充行分配历史。
+        bool hasDraft = false;
+        for (const auto &row : rows) {
+            if (!row.draft) continue;
+            PredictProcessTokens(*row.draft, row.start, row.token, 0);
+            hasDraft = true;
+        }
+
         // 采样槽属于请求，不依赖上一批的行号。按本次计划直接在设备端收集各行。
         if (paddingPage >= 0) {
             positions.push_back(0);
@@ -12211,6 +12219,24 @@ namespace weaveinfer {
                                          std::vector<int>(batch, 1), inputs, true, false, false, true,
                                          threadTpPagedCacheBase, logits, nullptr, true, paddingPage))
             throw std::runtime_error("scheduled Qwen3.5 decode graph failed");
+
+        if (hasDraft) {
+            // 回放已经完成。最后一层归一化结果按本批行序排列，只在固定缓冲区再次使用前借读。
+            auto &hidden = spec.buffers.buffers.hiddenStates;
+            const auto device = FastllmCudaGetDevice();
+            if (!Qwen35LocalMatrix(hidden, device) || hidden.dims != std::vector<int>{1, batch, embed_dim})
+                throw std::runtime_error("invalid Qwen3.5 decode graph hidden state");
+            for (size_t b = 0; b < rows.size(); ++b) {
+                if (!rows[b].draft) continue;
+                auto *address = static_cast<uint16_t *>(hidden.cudaData) + b * embed_dim;
+                Data view(DataType::FLOAT16, {1, 1, embed_dim}, DataDevice::CUDA, address);
+                view.dataDeviceIds = {device};
+                AlignProcessDraft(*rows[b].draft, rows[b].start, view, {}, true);
+            }
+            distributed::RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread),
+                                            "confirm Qwen3.5 graph draft alignment");
+        }
+
         for (size_t i = 0; i < rows.size(); ++i)
             if (!rows[i].tracePath.empty()) spec.TraceInput(rows[i].tracePath, i);
         if (paddingPage >= 0 && !rows.front().tracePath.empty())

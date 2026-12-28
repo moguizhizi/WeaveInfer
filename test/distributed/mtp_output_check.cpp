@@ -28,6 +28,7 @@ std::string Verify(const std::string &name) {
         BeginInfo begin{id, id.uuid.front(), 0, {1, 1, 0}, false, "test"};
         ActiveRequest req{begin, 127, 0, 1, uint32_t(id.uuid.front() - 1)};
         auto &eos = req.guard.emplace().eos;
+        req.nextDraftLimit = 4;
         if (name == "eos_first") eos.push_back(1);
         if (name == "eos_second" || name == "peer_accept") eos.push_back(2);
         if (name == "eos_last") eos.push_back(4);

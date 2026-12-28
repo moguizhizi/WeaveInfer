@@ -85,6 +85,7 @@ int Verify(const std::string &name) {
             const BeginInfo begin{cmd.key, id, 0, {0, 1, 0}, false, "test"};
             ActiveRequest entry{begin, cmd.start, id - 1, 2, id - 1};
             entry.guard.emplace();
+            entry.nextDraftLimit = 4;
             if (name == "lost_sample") entry.sample.reset();
             if (name == "generation") ++entry.begin.key.generation;
             if (name == "wrong_step") ++entry.accepted;

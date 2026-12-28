@@ -181,6 +181,10 @@ elif [[ ${1:-} == --mtp-output-only ]]; then
     shift
     name=mtp_output
     runner=run_mtp_output.py
+elif [[ ${1:-} == --mtp-budget-only ]]; then
+    shift
+    name=mtp_budget
+    runner=run_mtp_budget.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

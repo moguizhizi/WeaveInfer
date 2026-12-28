@@ -70,16 +70,15 @@ def compare(actual, reference):
                 threshold=0.0, failed_elements=misses, numeric_status="WARNING" if misses else "PASS")
 
 
-def inspect(root, model, config, workers, sequences, lengths):
+def read_steps(root, config, workers, sequences, lengths):
     """/**
      * 根据每层两次输出归约与首个嵌入归约，核对两卡门控实际位置和融合路径。
      * @param root 同次运行各卡归约与门控原始记录目录。
-     * @param model 独立读取 Gate、Up 全宽权重的原始目录。
      * @param config 全局文本模型维度。
      * @param workers 按 Rank 排列的两个进程身份。
      * @param sequences 本次前向所用控制序号，与归约检查共用。
      * @param lengths 各次实际执行位置数。
-     * @return 每卡、每层、每条指令的实际路径和逐通道误差。
+     * @return 依照指令顺序保存的两卡门控前后张量及实际路径。
      */"""
     h, k, layers = (config[key] for key in ("hidden_size", "intermediate_size", "num_hidden_layers"))
     require(len(workers) == 2 and len(lengths) == len(sequences) > 0 and k >= 2 and h > 0 and layers > 0,
@@ -104,6 +103,15 @@ def inspect(root, model, config, workers, sequences, lengths):
                             raw[:, rows*h:].reshape(layers, rows, local)))
         steps.append((seq, backend, current))
 
+    return steps
+
+
+def inspect(root, model, config, workers, sequences, lengths):
+    """/** 按每条指令在两卡上的实际输入，以独立的全宽权重分别复算各卡门控。 */"""
+    steps = read_steps(root, config, workers, sequences, lengths)
+    h, k, layers = (config[key] for key in ("hidden_size", "intermediate_size", "num_hidden_layers"))
+    split = (k + 1) // 2
+    width = (split, k - split)
     get = sources(model)
     checks = []
     for layer in range(layers):

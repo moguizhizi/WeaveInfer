@@ -786,8 +786,9 @@ class DenseExecutor final : public IModelExecutor {
     /**
      * 按当前未发布的恢复尝试撤销设备状态及 KV 引用。保留上下文位置供组内缩短重试。
      * @param req 仅在显存或主机前缀领取后、复制发出前的明确分配不足时传入。
+     * @param hostTargets 主机回载新领的页数，零表示只回载线性状态，空值表示显存命中。
      */
-    void RollbackRestore(Request &req) {
+    void RollbackRestore(Request &req, std::optional<size_t> hostTargets) {
         // 未确认归属时禁用本卡，禁止失败出口再次析构这些描述符。
         isolated = true;
         if (!RestoreDeviceIdle() || !CheckOwnership(true, &req))
@@ -814,7 +815,8 @@ class DenseExecutor final : public IModelExecutor {
             std::ostringstream record;
             WriteRequestId(record, req.params.key.uuid);
             record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << req.selectedPrefix
-                   << ' ' << req.selectedPrefix / policy.page << ' ' << parts << ' ' << Usage().pages << '\n';
+                   << ' ' << req.selectedPrefix / policy.page << ' ' << parts << ' ' << Usage().pages
+                   << (hostTargets ? " cpu " : " gpu ") << hostTargets.value_or(0) << '\n';
             WriteIndexRecord(indexTraceDir + "/restore_release_" + std::to_string(req.handle) + ".txt", record.str());
         }
     }
@@ -884,11 +886,19 @@ class DenseExecutor final : public IModelExecutor {
         const auto end = req.selectedPrefix;
         if (hit) {
             if (!prefixes->Claim(*hit, targets)) return;
-            if (!CopyLinear(*hit->state, layers, end)) return RollbackRestore(req);
+            if (!CopyLinear(*hit->state, layers, end)) return RollbackRestore(req, std::nullopt);
         } else {
             if (!host->Claim(reload, count, targets, [&](size_t pages) { return prefixes->PrepareAppend(pages); }))
                 return;
-            if (!AllocateHostLinear(reload.snapshots.at(count - 1), layers, end)) return RollbackRestore(req);
+            if (!AllocateHostLinear(reload.snapshots.at(count - 1), layers, end))
+                return RollbackRestore(req, reload.ReloadPages(count));
+            if (!indexTraceDir.empty()) {
+                std::ostringstream record;
+                WriteRequestId(record, req.params.key.uuid);
+                record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end
+                       << ' ' << reload.ReloadPages(count) << '\n';
+                WriteIndexRecord(indexTraceDir + "/reload_start_" + std::to_string(req.handle) + ".txt", record.str());
+            }
             host->Load(req.hostAccess, reload, targets.front()->pageIndex, LinearParts(layers));
         }
 

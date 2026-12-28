@@ -23,6 +23,79 @@ std::vector<ExecutorCommand> Plans(unsigned count) {
 }
 
 /**
+ * 核对验证图在正式批次编解码中的规格与回退。真实行顺序和候选数在选图前后必须完全一致。
+ * @param mode 每次只运行一个能力或计划场景。
+ * @return 验证长度，零表示 Eager，负一表示确认拒绝了非法能力或帧。
+ */
+int VerifyMtp(const std::string &mode) {
+    const std::map<std::string, std::string> invalid{
+        {"mtp_empty", ""}, {"mtp_zero", "0_5"}, {"mtp_alias", "04_5"}, {"mtp_orphan", "4"},
+        {"mtp_slots", "5_2"}, {"mtp_off", "4_2"}, {"mtp_long", "4_6"}, {"mtp_ordinary", "4_1"},
+        {"mtp_suffix", "4_2_1"}, {"mtp_leading", "4_02"}, {"mtp_repeat", "4_3"}, {"mtp_short", "4_"}
+    };
+    FeatureSet names{"decode_graph_4", "decode_graph_pad_4", "mtp_graph_4_3"};
+    if (invalid.count(mode)) {
+        if (mode == "mtp_off") names.clear();
+        names.push_back("mtp_graph_" + invalid.at(mode));
+        try {
+            DecodeGraphs::Read(names, 4, true, mode == "mtp_off" ? 0 : 4);
+        } catch (const std::invalid_argument &) {
+            return -1;
+        }
+        throw std::logic_error("invalid mtp graph capability accepted");
+    }
+
+    if (mode != "mtp_missing") names.emplace_back("mtp_graph_4_5");
+    const auto graphs = DecodeGraphs::Read(names, 4, mode != "mtp_no_padding", 4);
+    auto plans = Plans(mode == "mtp_three" ? 3 : 4);
+    for (auto &cmd : plans) {
+        cmd.count = mode == "mtp_width3" ? 3 : 5;
+        cmd.draftCount = cmd.count - 1;
+    }
+    if (mode == "mtp_ragged" || mode == "mtp_force") {
+        plans.back().draftCount = 2;
+        plans.back().count = 3;
+    }
+    if (mode == "mtp_mixed" || mode == "mtp_prefill") {
+        plans.back().draftCount = 0;
+        plans.back().count = 1;
+        if (mode == "mtp_prefill") plans.back().phase = Phase::Prefill;
+    }
+
+    const auto plain = EncodePlans(plans);
+    auto body = EncodeScheduledPlans(plans, graphs);
+    if (mode == "mtp_force" || mode == "mtp_swap" || mode == "mtp_extra" || mode == "mtp_truncated" ||
+        mode == "mtp_dgr" || mode == "mtp_without_drafts") {
+        if (mode == "mtp_extra") Put32(body, 1);
+        else if (mode == "mtp_truncated") body.pop_back();
+        else {
+            body = mode == "mtp_without_drafts" ? EncodePlans(Plans(4)) : plain;
+            Put32(body, mode == "mtp_dgr" ? kDecodeGraphRows : kMtpGraphWidth);
+            Put32(body, mode == "mtp_swap" ? 3 : 5);
+        }
+        try {
+            DecodePlans(body);
+        } catch (const std::runtime_error &) {
+            return -1;
+        }
+        throw std::logic_error("invalid mtp graph frame accepted");
+    }
+
+    uint32_t rows = 99;
+    const auto decoded = DecodePlans(body, false, &rows);
+    const auto width = graphs.SelectVerification(decoded);
+    if (EncodePlans(decoded) != plain || graphs.Select(decoded) ||
+        (width ? rows != plans.size() || body.size() != plain.size() + 8 : rows || body != plain))
+        throw std::logic_error("changed mtp graph mapping");
+    if (mode == "mtp_stale") {
+        const auto local = DecodeGraphs::Read({"decode_graph_4", "mtp_graph_4_3"}, 4, true, 4);
+        if (!rows || local.SelectVerification(decoded)) throw std::logic_error("missed stale graph");
+        return -1;
+    }
+    return int(width);
+}
+
+/**
  * 检查生产入口选图和帧解析。对非法输入只接受预期错误类型及原因。
  * @param mode 单个场景名称。
  * @return 实际规格，零为普通前向，负一表示异常路径通过。
@@ -95,7 +168,8 @@ int Verify(const std::string &mode) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     try {
-        const auto rows = Verify(argv[1]);
+        const std::string mode = argv[1];
+        const auto rows = mode.rfind("mtp_", 0) == 0 ? VerifyMtp(mode) : Verify(mode);
         std::cout << "DECODE " << argv[1] << ' ' << rows << '\n';
         return 0;
     } catch (const std::exception &error) {

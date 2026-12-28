@@ -17,6 +17,10 @@ from .tp_process_utils import isolated_process, wait_case
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
 QWEN35_BACKEND = "qwen35_process_tp1_eager"
+QWEN35_MOE_BACKEND = "qwen35_moe_process_tp1_eager"
+# 仅表示公共进程协议和原生工厂键。前向、加载、缓存布局由各自的执行器负责。
+QWEN35_EXECUTORS = {QWEN35_BACKEND: "qwen3_5", QWEN35_MOE_BACKEND: "qwen3_5_moe"}
+MOE_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
 
@@ -24,6 +28,8 @@ def mtp_arguments(family, mtp):
     """/** 旧协议不能传递本轮候选上限。零值不改变启动参数，能力由加载时逐卡确认。 */"""
     if type(mtp) is not int or not 0 <= mtp <= 0xffffffff:
         raise ValueError("--mtp must be a nonnegative uint32")
+    if mtp and family == QWEN35_MOE_BACKEND:
+        raise ValueError("Qwen3.5 MoE does not support MTP")
     if mtp and family != QWEN35_BACKEND:
         raise ValueError("--mtp requires the public GPU executor")
     return ["--mtp", str(mtp)] if mtp else []
@@ -45,18 +51,38 @@ def graph_arguments(family, cuda_graph, padding):
     return flags if padding else flags + ["--cuda-graph-padding", "0"]
 
 
-def qwen35_backend(devices, *, cuda_graph=False):
-    """/** 根据调用方指定的逻辑设备顺序确定预期的稠密 TP 后端，禁止重复绑定同一设备。 */"""
+def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND):
+    """/** 根据调用方指定的逻辑设备顺序和模型架构确定预期的进程后端，禁止重复绑定同一设备。 */"""
     if (not devices or len(devices) > 1024 or any(type(d) is not int or not 0 <= d <= 2147483647 for d in devices)
             or len(set(devices)) != len(devices)):
         raise ValueError("devices must be distinct nonnegative indices")
     if type(cuda_graph) is not bool:
         raise ValueError("cuda_graph must be boolean")
+    if family == QWEN35_MOE_BACKEND:
+        if len(devices) != 1 or cuda_graph:
+            raise ValueError("Qwen3.5 MoE requires single GPU Eager")
+        return QWEN35_MOE_BACKEND
+    if family != QWEN35_BACKEND:
+        raise ValueError("unsupported Qwen3.5 executor")
     return f"qwen35_process_tp{len(devices)}_" + ("decode_graph" if cuda_graph else "eager")
 
 
 def text_config(config):
     """按架构取出文本配置，拒绝误将 MoE、量化或非法嵌套配置作为稠密模型。"""
+    if config.get("model_type") in MOE_TYPES:
+        text = config.get("text_config", config)
+        if (not isinstance(text, dict) or ("text_config" in config and (
+                config["model_type"] != "qwen3_5_moe" or text.get("model_type") != "qwen3_5_moe_text")) or
+                any(source.get("quantization_config") is not None for source in (text, config)) or
+                any(type(text.get(k)) is not int or text[k] <= 0 for k in
+                    ("vocab_size", "num_experts", "num_experts_per_tok", "moe_intermediate_size")) or
+                text["vocab_size"] > 250000 or text["num_experts_per_tok"] > text["num_experts"] or
+                any(k in config and config[k] != text[k] for k in
+                    ("vocab_size", "num_experts", "num_experts_per_tok", "moe_intermediate_size"))):
+            raise ValueError("expected unquantized Qwen3.5 MoE text config")
+        if "eos_token_id" not in text and "eos_token_id" in config:
+            return dict(text, eos_token_id=config["eos_token_id"])
+        return text
     if config.get("model_type") != "qwen3_5":
         return config
     text = config.get("text_config", config)
@@ -78,6 +104,9 @@ def model_backend(model):
         config = json.loads(path.read_text())
         if not isinstance(config, dict):
             raise ValueError("invalid model configuration")
+        if config.get("model_type") in MOE_TYPES:
+            text_config(config)
+            return QWEN35_MOE_BACKEND
         if config.get("model_type") == "qwen3_5":
             text_config(config)
             return QWEN35_BACKEND
@@ -88,7 +117,7 @@ def gpu_memory_utilization(backend, value):
     """/** 校验本次加载的显存比例。尚未接入本卡预算的旧协议拒绝非默认配置。 */"""
     if type(value) not in (float, int) or not 0 < value <= 1:
         raise ValueError("--gpu-memory-utilization must be in (0, 1]")
-    if backend != QWEN35_BACKEND and value != DEFAULT_GPU_MEMORY_UTILIZATION:
+    if backend not in QWEN35_EXECUTORS and value != DEFAULT_GPU_MEMORY_UTILIZATION:
         raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 process backend")
     return float(value)
 
@@ -110,7 +139,7 @@ def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False)
             flags.extend(["--" + key.replace("_", "-"), str(value)])
     if not session and max_batch > 1:
         raise ValueError("single-request generation requires --max_batch=1 or -1")
-    if flags and backend != QWEN35_BACKEND:
+    if flags and backend not in QWEN35_EXECUTORS:
         raise ValueError("schedule limits require the Qwen3.5 process backend")
     if max_batch > 16:
         raise ValueError("--max_batch exceeds replica request slot capacity (16)")
@@ -248,9 +277,10 @@ def check_mtp_report(report, requested):
 
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                          online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1,
-                         initial_workers=None, cuda_graph=False, cuda_graph_padding=True, mtp=0):
+                         initial_workers=None, cuda_graph=False, cuda_graph_padding=True, mtp=0,
+                         family=QWEN35_BACKEND):
     """/**
-     * 核对稠密 TP 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
+     * 核对 Qwen3.5 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
      * @param devices 调用方指定的逻辑设备编号列表。
      * @param coordinator_pid 本次启动的原生子进程 PID，不能使用应答值代替。
@@ -263,12 +293,13 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param cuda_graph_padding 默认允许安全补齐，关闭时不接受缺少配置回执的旧版应答。
      * @param cuda_graph 来自调用方的图开关，启用后必须有与设备布局相符的预热能力。
      * @param mtp 本次加载配置的预测数量上限。
+     * @param family 从本地配置固定的执行器类型，不允许从远端应答推断。
      * @param initial_workers 已确认的原始成员，仅用于核对不变的预热记录。当前组仍逐卡检查。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     expected = "decode_cuda_graph" if cuda_graph else "eager"
-    if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph)
-            or report.get("model_type") != "qwen3_5" or report.get("execution") != expected):
+    if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph, family=family)
+            or report.get("model_type") != QWEN35_EXECUTORS[family] or report.get("execution") != expected):
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     if cuda_graph:
         if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
@@ -333,6 +364,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             startup = report if initial_workers is None else dict(report, workers=initial_workers)
             check_startup_attempts(startup, chunked_prefill_size, max_batched_tokens, max_batch)
 
+    if family == QWEN35_MOE_BACKEND and ("startup_attempts" not in report or "model_features" not in report or
+                                       "prefix_cache" in report or mtp):
+        raise RuntimeError("incomplete or unsupported Qwen3.5 MoE startup report")
     if cuda_graph or mtp or "mtp" in report or "mtp_limit" in report or "model_features" in report:
         slots = report["startup_attempts"][-1]["max_batch"] if "startup_attempts" in report else 1
         try:
@@ -343,6 +377,11 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                 raise RuntimeError("missing or inconsistent Qwen3.5 Decode Graph capability") from error
             raise
         check_mtp_report(report, mtp)
+        if family == QWEN35_MOE_BACKEND:
+            features = set(report["model_features"]["common"])
+            if (features.intersection({"prefix_cache", "host_prefix", "disk_prefix", "mtp"}) or
+                    (slots > 1 and "preempt_release" not in features)):
+                raise RuntimeError("invalid Qwen3.5 MoE capability report")
 
 
 def validate_request(request, vocab, *, coordinator_length_check=False):
@@ -372,7 +411,7 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                     messages=None, coordinator_length_check=False):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
-    if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5'):
+    if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5', *MOE_TYPES):
         raise ValueError('unsupported process text model')
     config = text_config(config)
     # 当前进程入口只把文本编码成 Token。先检查原始消息，避免模板跳过图片等未支持的输入。
@@ -445,10 +484,10 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     command += schedule_arguments(family, max_batch, max_batched_tokens)
     command += graph_arguments(family, cuda_graph, cuda_graph_padding)
     command += mtp_arguments(family, mtp)
-    if family == QWEN35_BACKEND:
+    if family in QWEN35_EXECUTORS:
         selected = list(map(int, devices.split(",")))
-        expected = qwen35_backend(selected, cuda_graph=cuda_graph)
-        command += ["--model-type", "qwen3_5"]
+        expected = qwen35_backend(selected, cuda_graph=cuda_graph, family=family)
+        command += ["--model-type", QWEN35_EXECUTORS[family]]
         if utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
             command += ["--gpu-memory-utilization", str(utilization)]
     (output / "command.txt").write_text(shlex.join(command) + "\n")
@@ -458,11 +497,11 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     report = parse_report((output / "native.stdout.log").read_text())
     if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
-    if family == QWEN35_BACKEND:
-        check_qwen35_process(report, selected, process.pid, live=False, cuda_graph=cuda_graph,
+    if family in QWEN35_EXECUTORS:
+        check_qwen35_process(report, selected, process.pid, live=False, family=family, cuda_graph=cuda_graph,
                             cuda_graph_padding=cuda_graph_padding, mtp=mtp,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
-        if cuda_graph or len(selected) > 1:
+        if family == QWEN35_MOE_BACKEND or cuda_graph or len(selected) > 1:
             empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
             for key in ("cache_after_generate", "cache_after_unload"):
                 states = report.get(key)
@@ -557,7 +596,7 @@ def main():
                   raw=args.raw, thinking=args.thinking, model=str(args.model.resolve()))
     try:
         if args.devices is None:
-            if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+            if model_backend(args.model.resolve()) in QWEN35_EXECUTORS:
                 raise ValueError("Qwen3.5 requires explicit --devices")
             args.devices = "0,1"
         # 只需要 tokenizer；禁止由此加载 torch 模型或下载远程代码。

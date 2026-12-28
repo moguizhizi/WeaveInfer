@@ -1,8 +1,24 @@
 #pragma once
 #include "distributed/weight_loading.h"
 #include <cuda_runtime_api.h>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace weaveinfer::distributed::checkpoint {
+
+/** 只读取当前 Worker 的加载参数，直接启动未指定时也使用两个读取线程。 */
+inline size_t WorkerReaderCount() {
+    const char *value = std::getenv("WEAVEINFER_WORKER_WEIGHT_READERS");
+    if (!value) return 2;
+    size_t readers = 0;
+    const auto *end = value + std::strlen(value);
+    const auto result = std::from_chars(value, end, readers);
+    if (result.ec != std::errc{} || result.ptr != end || !readers || readers > 32)
+        throw std::invalid_argument("invalid Qwen3.5 weight reader count");
+    return readers;
+}
 
 /**
  * 全部权重读取前累计本卡常驻字节，已放在 CPU 或分页池的张量只核对源预算。

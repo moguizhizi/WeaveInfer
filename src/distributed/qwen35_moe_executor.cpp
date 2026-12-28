@@ -5,6 +5,7 @@
 #include "worker_cuda.h"
 #include "release_history.h"
 #include "worker_memory.h"
+#include "weight_transfer.h"
 #include <algorithm>
 #include <limits>
 
@@ -49,7 +50,8 @@ struct Runtime {
 
     Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader)
         : driver(p.parallel.device),
-          model(loader, p.parallel.device, nullptr, 2, SIZE_MAX, p.options.modelStorageLimit) {}
+          model(loader, p.parallel.device, nullptr, checkpoint::WorkerReaderCount(), SIZE_MAX,
+                p.options.modelStorageLimit) {}
 
     ~Runtime() {
         if (pending || isolated) cudaStreamSynchronize(stream);

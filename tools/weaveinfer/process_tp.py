@@ -14,7 +14,8 @@ import sys
 import threading
 import uuid
 
-from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
+from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, MOE_TYPES, QWEN35_BACKEND,
+                                 QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, gpu_memory_utilization,
                                  model_backend, mtp_arguments, prepare_request, qwen35_backend, schedule_arguments, text_config,
                                  validate_request)
 from . import hicache, process_admission
@@ -109,22 +110,23 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     recovery = worker_recovery.options(args)
     if recovery:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND:
+        if allow_pd or is_attention_ep(args) or model_backend(path) not in QWEN35_EXECUTORS:
             raise ValueError("worker restart requires the resident Qwen3.5 process executor")
         allowed.update(recovery)
     admission = process_admission.options(args)
     if process_admission.settings(**admission) != process_admission.DEFAULT_POLICY:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND:
+        if allow_pd or is_attention_ep(args) or model_backend(path) not in QWEN35_EXECUTORS:
             raise ValueError("admission policy requires the Qwen3.5 process backend")
         allowed.update(admission)
     if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
             utilization != DEFAULT_GPU_MEMORY_UTILIZATION or batch not in (-1, 1) or tokens != -1):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if model_backend(path) == QWEN35_BACKEND and not allow_pd and not is_attention_ep(args):
+        family = model_backend(path)
+        if family in QWEN35_EXECUTORS and not allow_pd and not is_attention_ep(args):
             weight_reader_count(args)
-            gpu_memory_utilization(QWEN35_BACKEND, utilization)
-            schedule_arguments(QWEN35_BACKEND, batch, tokens, session=True)
+            gpu_memory_utilization(family, utilization)
+            schedule_arguments(family, batch, tokens, session=True)
             allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batch', 'max_batched_tokens'})
     allowed.update(OPTIONS)
     if any(getattr(args, key, None) is not None for key in hicache.DISK_OPTIONS):
@@ -237,20 +239,28 @@ class ProcessTPModel:
         if not self.model_path.is_dir() or not (self.model_path / 'config.json').is_file():
             raise ValueError('process TP requires a local HF model directory; no automatic download')
         self.config = json.loads((self.model_path / 'config.json').read_text())
-        expected_types = ('qwen2_moe',) if moe else ('qwen3', 'qwen2_moe', 'qwen3_5')
+        expected_types = ('qwen2_moe',) if moe else ('qwen3', 'qwen2_moe', 'qwen3_5', *MOE_TYPES)
         if self.config.get('model_type') not in expected_types or self.config.get('quantization_config'):
             raise ValueError('process backend requires unquantized Qwen2 MoE' if moe else
-                             'process TP requires unquantized dense Qwen3, Qwen3.5 or Qwen2 MoE')
+                             'process TP requires unquantized Qwen3, Qwen3.5 dense/MoE or Qwen2 MoE')
         self._dense_qwen35 = self.config['model_type'] == 'qwen3_5'  # 固定稠密执行器能力，保持 MoE 和旧协议独立。
-        if self._dense_qwen35:
+        self._uses_executor = self._dense_qwen35 or self.config['model_type'] in MOE_TYPES  # 两套执行器共享调度协议。
+        if self._uses_executor:
             from .weight_offload import configuration
+            family = QWEN35_BACKEND if self._dense_qwen35 else QWEN35_MOE_BACKEND
+            if not self._dense_qwen35:
+                if _device_ids is not None or _defer_startup:
+                    raise ValueError('Qwen3.5 MoE requires a single process replica')
+                if (getattr(args, 'prefix_cache', '') == 'true' or getattr(args, 'enable_hierarchical_cache', False)
+                        or _cache_config or self.enable_metrics):
+                    raise ValueError('Qwen3.5 MoE does not support prefix cache or HiCache')
             # 仅由普通 DP 工厂同时交付逻辑设备和延迟启动标志。单副本仍按公开 TP 参数选卡。
             if (_device_ids is not None) != _defer_startup or getattr(args, 'dp', 1) != 1:
                 raise ValueError('invalid Qwen3.5 replica assignment')
             if getattr(args, 'enable_cpu_weight_offload', False) or configuration(args):
                 raise ValueError('Qwen3.5 process TP does not support weight offload')
             self.backend = qwen35_backend([int(d) for d in self.devices.split(",")],
-                                          cuda_graph=getattr(args, "cuda_graph", False))
+                                          cuda_graph=getattr(args, "cuda_graph", False), family=family)
         self._text_config = text_config(self.config)  # 嵌套文本词表与视觉配置分开校验。
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
         worker = native_binary(getattr(args, 'tp_worker', ''), 'weaveinfer_tp_worker')
@@ -268,7 +278,7 @@ class ProcessTPModel:
         self._closing = False
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
-        if self._dense_qwen35:
+        if self._uses_executor:
             from . import worker_recovery
             if getattr(args, 'mtp', 0):
                 session_options['mtp'] = args.mtp
@@ -306,7 +316,7 @@ class ProcessTPModel:
             elif cache_config["hicache_write_policy"] == "write_back":
                 raise ValueError("Qwen3.5 process TP requires a write-through HiCache policy")
         environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
-        if self._dense_qwen35:
+        if self._uses_executor:
             environment['WEAVEINFER_WORKER_WEIGHT_READERS'] = str(weight_reader_count(args))
             if _defer_startup:
                 # 本卡上下文编号只在本次会话内唯一。各副本和重建后的新进程都要使用独占的诊断目录。
@@ -350,11 +360,11 @@ class ProcessTPModel:
     def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0, _deadline_ns=None):
         """提交已编码请求；采样和循环留在 C++，on_token 不得重入生成或关闭模型。"""
         # 通过正式模型工厂时也将容量拒绝与时限判定交还给已声明相应能力的原生协调器。
-        native_limits = self._dense_qwen35 and "kv_capacity" in self.session.ready
+        native_limits = self._uses_executor and "kv_capacity" in self.session.ready
         validate_request(request, self._text_config['vocab_size'], coordinator_length_check=native_limits)
         if _deadline_ns is not None and (not native_limits or self.session.ready.get("request_deadline") != "monotonic_ns"):
             raise ValueError("unsupported request deadline")
-        if type(priority) is not int or (priority and not self._dense_qwen35):
+        if type(priority) is not int or (priority and not self._uses_executor):
             raise ValueError("unsupported request priority")
         cancel_event = cancel_event if cancel_event is not None else threading.Event()
         with self._lifecycle_lock:
@@ -362,7 +372,7 @@ class ProcessTPModel:
                 raise RuntimeError('process TP model is closed')
             self._pending_cancels.append(cancel_event)
         try:
-            if self._dense_qwen35 or self.session.ready.get("session_multiplex") == 1:
+            if self._uses_executor or self.session.ready.get("session_multiplex") == 1:
                 extra = {"priority": priority} if priority else {}
                 if _deadline_ns is not None:
                     extra["_deadline_ns"] = _deadline_ns
@@ -385,7 +395,7 @@ class ProcessTPModel:
         messages.append(dict(role='user', content=query))
         return prepare_request(self.model_path, self.hf_tokenizer, None, messages=messages,
                                max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed,
-                               coordinator_length_check=self._dense_qwen35 and "kv_capacity" in self.ready)
+                               coordinator_length_check=self._uses_executor and "kv_capacity" in self.ready)
 
     def response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                  temperature=0.0, repeat_penalty=1.0, seed=0):

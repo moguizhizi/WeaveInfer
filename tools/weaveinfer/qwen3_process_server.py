@@ -27,7 +27,7 @@ from . import process_admission
 from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
@@ -481,7 +481,7 @@ class ChatService:
             if self._dp_identity and job.reservation is None:
                 job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
             identified = (self._direct or self._dp_identity or getattr(self.session, "_dense_qwen35", False)
-                          or getattr(self.session, "backend", None) == QWEN35_BACKEND)
+                          or getattr(self.session, "backend", None) in QWEN35_EXECUTORS)
             extra = {"_uuid": job.internal_uuid} if identified else {}
             if job.payload.get("priority", 0):
                 extra["priority"] = job.payload["priority"]
@@ -966,7 +966,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if args.devices is None:
-        if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+        if model_backend(args.model.resolve()) in QWEN35_EXECUTORS:
             parser.error("Qwen3.5 requires explicit --devices")
         args.devices = "0,1"
     if (not 0 <= args.port <= 65535 or args.queue_size < 1 or not args.model_name or

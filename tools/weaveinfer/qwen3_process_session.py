@@ -21,7 +21,7 @@ from .tp_graph import validate_graph, validate_allreduce, validate_prefix, valid
 from .tp_load import validate_load
 from .tp_session_io import SessionResponses
 from . import worker_recovery
-from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
+from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
@@ -201,11 +201,15 @@ class Qwen3ProcessSession:
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
         family = model_backend(self.model)
-        self._dense_qwen35 = family == QWEN35_BACKEND  # 模型配置决定协议能力，不能按返回的后端名放宽检查。
-        self.backend = qwen35_backend(device_ids, cuda_graph=cuda_graph) if self._dense_qwen35 else family  # 绑定预期的卡数与执行路径。
+        self._family = family  # 从模型配置固定，启动、重建和关停都要核对。
+        self._uses_executor = family in QWEN35_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
+        self.backend = (qwen35_backend(device_ids, cuda_graph=cuda_graph, family=family)
+                        if self._uses_executor else family)
+        if family == QWEN35_MOE_BACKEND and prefix_cache:
+            raise ValueError("Qwen3.5 MoE does not support prefix cache")
         if worker_restart_limit is not None or worker_restart_interval_ms is not None:
             worker_recovery.validate(worker_restart_limit, worker_restart_interval_ms)
-            if not self._dense_qwen35:
+            if not self._uses_executor:
                 raise ValueError("worker restart requires the resident Qwen3.5 process executor")
         self._restart_limit = worker_restart_limit  # 由原生协调器累计执行，服务只核验已协商的上限。
         self._restart_interval = worker_restart_interval_ms  # 毫秒，未开启重建时为 None。
@@ -222,12 +226,12 @@ class Qwen3ProcessSession:
         # 启动期固定的策略。非默认值必须由原生协调器确认，不能仅在服务端记账。
         self._admission = process_admission.settings(scheduling_policy, admission_lookahead, waiting_protection_ms)
         if self._admission != process_admission.DEFAULT_POLICY:
-            if not self._dense_qwen35:
+            if not self._uses_executor:
                 raise ValueError("admission policy requires the Qwen3.5 process backend")
             self._schedule_flags += ["--scheduling-policy", scheduling_policy,
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
-        if self._dense_qwen35 and (custom_allreduce or
+        if self._uses_executor and (custom_allreduce or
                 page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires FP16, page=128, tokens=2048 and no custom allreduce")
         self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
@@ -236,7 +240,7 @@ class Qwen3ProcessSession:
                 (snapshot_tokens is not None and (type(snapshot_tokens) is not int or
                     not 1 <= snapshot_tokens <= 2147483647 or snapshot_tokens % 128 or snapshot_pages != -1))):
             raise ValueError("invalid Qwen3.5 snapshot interval")
-        if self._dense_qwen35 and prefix_cache:
+        if self._uses_executor and prefix_cache:
             self._prefix_options = dict(snapshot_tokens=snapshot_tokens or 0,
                                         snapshot_pages=0 if snapshot_pages == -1 else snapshot_pages)
         elif snapshot_tokens is not None or snapshot_pages != -1:
@@ -363,11 +367,12 @@ class Qwen3ProcessSession:
         with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps(frame, ensure_ascii=False) + "\n")
         if worker_recovery.check_transition(self.ready, frame, self.worker_recovering):
-            check_qwen35_process(frame, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
+            check_qwen35_process(frame, self.devices, self._process.pid, family=self._family,
+                                 cuda_graph=self.cuda_graph,
                                  cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True, utilization=self.utilization,
-                                  online=self.online, chunked_prefill_size=self.chunked_prefill_size,
-                                  max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
-                                  initial_workers=self._initial_workers)
+                                 online=self.online, chunked_prefill_size=self.chunked_prefill_size,
+                                 max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
+                                 initial_workers=self._initial_workers)
             self._empty(frame["cache"])
             capacity = frame["kv_capacity"]
             pages = capacity.get("rank_pages")
@@ -471,14 +476,14 @@ class Qwen3ProcessSession:
 
     def _check_graph(self, report, *, reset=False, decodes=None, cleared=False):
         key = "graph_after_unload" if reset else "graph"
-        if self._dense_qwen35 and report.get("event") in ("ready", "shutdown"):
+        if self._uses_executor and report.get("event") in ("ready", "shutdown"):
             self._check_features(report, reset=reset)
             actual = report.get("prefix_cache")
             if (actual != self._prefix_options or (actual is not None and (
                     any(type(value) is not int for value in actual.values()) or
                     report.get("continuous_batching") != 1))):
                 raise RuntimeError("Qwen3.5 prefix cache configuration mismatch")
-        if self._dense_qwen35:
+        if self._uses_executor:
             # 会话图随模型持有。混排等批次可能执行 Eager，不能用输出长度推断图回放次数。
             expected = "decode_cuda_graph" if self.cuda_graph else "eager"
             required = self.cuda_graph or self._prefix_options is not None or len(self.devices) > 1
@@ -591,8 +596,8 @@ class Qwen3ProcessSession:
                 command = [str(self.binary), "--worker", str(self.worker), "--model", str(self.model),
                            "--devices", ",".join(map(str, self.devices)), "--session-fd", str(child.fileno()),
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
-                if self._dense_qwen35:
-                    command += ["--model-type", "qwen3_5"]
+                if self._uses_executor:
+                    command += ["--model-type", QWEN35_EXECUTORS[self._family]]
                     if self._restart_limit is not None:
                         command += ["--worker-restart-limit", str(self._restart_limit),
                                     "--worker-restart-interval-ms", str(self._restart_interval)]
@@ -622,9 +627,11 @@ class Qwen3ProcessSession:
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
                 environment = dict(self.environment if self.environment is not None else os.environ)
                 environment.pop(process_admission.PRIORITY_KEY, None)
-                if self._dense_qwen35:
+                if self._uses_executor:
                     from .hicache import WORKER_CONFIG
                     native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))
+                    if self._family == QWEN35_MOE_BACKEND and native_config:
+                        raise ValueError("Qwen3.5 MoE does not support HiCache")
                     self._disk_prefix = "hicache_disk_dir" in native_config
                     self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(
@@ -652,23 +659,28 @@ class Qwen3ProcessSession:
                     self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
-                if self._dense_qwen35 and len(self.devices) > 1 and not self.ready.get("continuous_batching"):
+                if self._family == QWEN35_MOE_BACKEND and (
+                        not self.ready.get("continuous_batching") or "kv_capacity" not in self.ready or
+                        not self.ready.get("session_multiplex")):
+                    raise RuntimeError("incomplete Qwen3.5 MoE resident capabilities")
+                if self._uses_executor and len(self.devices) > 1 and not self.ready.get("continuous_batching"):
                     raise RuntimeError("missing Qwen3.5 multi-worker batching capability")
                 process_admission.check_receipt(self.ready, self._admission)
                 if "kv_capacity" in self.ready:
                     capacity = self.ready["kv_capacity"]
-                    if (not self._dense_qwen35 or not isinstance(capacity, dict)
+                    if (not self._uses_executor or not isinstance(capacity, dict)
                             or type(capacity.get("max_available_pages")) is not int
                             or not 16 <= capacity["max_available_pages"] <= (2**31 - 1) // 128
                             or type(capacity.get("page_tokens")) is not int or capacity["page_tokens"] != 128):
                         raise RuntimeError(f"invalid TP{len(self.devices)} KV capacity")
                 workers = self.ready.get("workers", [])
-                if self._dense_qwen35:
-                    check_qwen35_process(self.ready, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
+                if self._uses_executor:
+                    check_qwen35_process(self.ready, self.devices, self._process.pid, family=self._family,
+                                         cuda_graph=self.cuda_graph,
                                          cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True,
-                                        utilization=self.utilization, online=self.online,
-                                        chunked_prefill_size=self.chunked_prefill_size,
-                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
+                                         utilization=self.utilization, online=self.online,
+                                         chunked_prefill_size=self.chunked_prefill_size,
+                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                 elif (len(workers) != len(self.devices) or
                     any(w.get("rank") != rank or w.get("device") != device or
                         type(w.get("pid")) is not int or w["pid"] <= 0
@@ -695,7 +707,7 @@ class Qwen3ProcessSession:
                     if type(version) is not int or version not in (1, 2):
                         raise RuntimeError("invalid load telemetry version")
                     if version == 2:
-                        if not self._dense_qwen35 or not self.ready.get("session_multiplex") or "kv_capacity" not in self.ready:
+                        if not self._uses_executor or not self.ready.get("session_multiplex") or "kv_capacity" not in self.ready:
                             raise RuntimeError("missing resident load capability")
                         self._resident_load_limit = self.ready["kv_capacity"]["max_available_pages"]
                     self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True,
@@ -707,7 +719,7 @@ class Qwen3ProcessSession:
                     raise RuntimeError("continuous batching requires multiplex and KV capacity")
                 if "request_deadline" in self.ready and (
                         self.ready["request_deadline"] != "monotonic_ns" or not multiplex
-                        or not self._dense_qwen35 or "kv_capacity" not in self.ready):
+                        or not self._uses_executor or "kv_capacity" not in self.ready):
                     raise RuntimeError("invalid request deadline capability")
                 worker_recovery.check_initial(self.ready, self._restart_limit, self._restart_interval)
                 if self._restart_limit is not None:
@@ -757,7 +769,7 @@ class Qwen3ProcessSession:
             if priority:
                 message["priority"] = str(priority)
             responses = self._responses
-            if self._dense_qwen35 or responses is not None:
+            if self._uses_executor or responses is not None:
                 key = uuid.uuid4().hex if _uuid is None else _uuid
                 parsed = uuid.UUID(key) if isinstance(key, str) else None
                 if parsed is None or parsed.hex != key or parsed.version != 4:
@@ -849,11 +861,11 @@ class Qwen3ProcessSession:
                     result['load_samples'] = loads
                 if self.request_log:
                     path.with_suffix(".response.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
-                if self._dense_qwen35 and result.get("uuid") != message["uuid"]:
+                if self._uses_executor and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
                         (self._restart_limit is None and result.get("workers") != self._workers) or
-                        (self._dense_qwen35 and (self.cuda_graph or len(self.devices) > 1) and (
+                        (self._uses_executor and (self.cuda_graph or len(self.devices) > 1) and (
                             result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager") or any(
                                 type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
@@ -997,7 +1009,7 @@ class Qwen3ProcessSession:
                 if (self.shutdown.get("event") != "shutdown" or self.shutdown.get("status") != "PASS" or
                     self.shutdown.get("shutdown_complete") is not True):
                     raise RuntimeError("session shutdown failed")
-                if self._dense_qwen35:
+                if self._uses_executor:
                     process_admission.check_receipt(self.shutdown, self._admission)
                     if self.shutdown.get("admission_policy") != self.ready.get("admission_policy"):
                         raise RuntimeError("admission policy changed during session")
@@ -1006,12 +1018,13 @@ class Qwen3ProcessSession:
                     for name in ("worker_epoch", "initial_workers", "worker_restart_limit", "worker_restart_interval_ms"):
                         if not worker_recovery.same(self.shutdown.get(name), self.ready.get(name)):
                             raise RuntimeError("worker recovery changed during shutdown")
-                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
+                    check_qwen35_process(self.shutdown, self.devices, self._process.pid, family=self._family,
+                                         cuda_graph=self.cuda_graph,
                                          cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=False,
-                                        initial_workers=self._initial_workers,
-                                        utilization=self.utilization, online=self.online,
-                                        chunked_prefill_size=self.chunked_prefill_size,
-                                        max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
+                                         initial_workers=self._initial_workers,
+                                         utilization=self.utilization, online=self.online,
+                                         chunked_prefill_size=self.chunked_prefill_size,
+                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
                     if self.shutdown.get("startup_candidate") != self.ready.get("startup_candidate"):
                         raise RuntimeError("Qwen3.5 startup candidate changed during session")
                     if self.shutdown.get("startup_attempts") != self.ready.get("startup_attempts"):

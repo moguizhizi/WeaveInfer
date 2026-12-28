@@ -35,6 +35,9 @@ public:
     /** @return 与本读取器同生命周期的只读计划。 */
     const Qwen35MoeShardPlan &Plan() const { return plan; }
 
+    /** @return 按源文件交替派发的任务下标，单文件为空，目标物理布局不受读取次序影响。 */
+    std::vector<size_t> ParallelReadOrder() const { return checkpoint::ReadOrder(sources, plan.tensors); }
+
     /**
      * 读取一份完整的本地目标，原始形状及精度由计划给出。
      * @param name 计划中的目标权重名，禁止按其他卡的专家编号读取。

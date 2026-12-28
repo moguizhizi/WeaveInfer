@@ -2012,3 +2012,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. 未生成且原始输入完整、服务确认未交付的 Prefill 使用[原 UUID 的新执行记录](../../include/distributed/request_lifecycle.h)，资源代次递增，从输入起点重算。已输出的抢占重排请求、Decode 和输出情况不明的请求交付中断。收尾中的请求保留原原因，单独记录发生清理故障的代次。
 3. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)只为隔离时已登记的请求接受恢复回执。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)核对新组身份、资源代次和交付进度，保存请求级故障记录。[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将生成中断映射为 503，不把部分输出当作成功。
 4. [C++ 调度检查](../../project/TODO.md#tp-04as1a)、[Python 模拟协调器](../../project/TODO.md#tp-04as3a)和真实设备分别验收。重建期间及时处理取消与到期、最终失败时逐请求反馈分别见 [TP-04AS6](../../project/TODO.md#tp-04as6) 和 [TP-04AS7](../../project/TODO.md#tp-04as7)。
+
+<a id="worker-final-failure"></a>
+
+### 7.44 重建最终失败时交付请求错误
+
+- [C++ 调度器](../../src/distributed/generation_round.cpp)在旧组无法安全回收或尝试次数耗尽时提供尚未交付的提交快照。[协调器](../../tools/src/tp_generate.cpp)核实原输出步数，将序号、UUID、原代次、准入事实、执行阶段和收尾原因随最终故障一次发出。只报告已知进度，不重发 Token，不恢复旧组额度。
+- [Python 服务读者](../../tools/weaveinfer/tp_session_io.py)先[核对整组记录](../../tools/weaveinfer/worker_recovery.py)，再分发给本连接中仍在等待的每个调用者。重复记录、串号或步数矛盾导致整帧拒绝。未见调度记录且没有输出的提交只报告未确认，不猜测执行或清理状态。
+- [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)保留已转交的流式片段并关闭失败会话。[副本池](../../tools/weaveinfer/process_dp.py)附加原路由信息，不重试已下发请求。HTTP 入口返回 503，隐藏内部进程与失败细节。
+- [专项](../../test/distributed/run_recovery_failure.py)使用后台入口的 --recovery-failure-only --fixtures-only，模拟错序故障记录、并发唤醒、旧组回收失败、耗尽尝试次数、协议拒绝及健康副本继续生成。[原生故障注入](../../project/TODO.md#tp-04as7)仍需单独验收。

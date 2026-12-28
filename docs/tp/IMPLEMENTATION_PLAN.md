@@ -2416,5 +2416,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.89 关闭普通 Decode 图的批次补齐
 
 - [Python 参数](../../tools/weaveinfer/util.py)默认允许安全补齐。[工厂](../../tools/weaveinfer/process_tp.py)、[单次与交互](../../tools/weaveinfer/qwen3_process_chat.py)、[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)可对支持公共图的执行器同时指定 `--cuda-graph --no-cuda-graph-padding`。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)使用 `cuda_graph=True, cuda_graph_padding=False`，启动、重建和关闭时核对布尔回执。未开启图或走旧专有协议时拒绝关闭补齐。
-- [C++ 协调器](../../tools/src/tp_generate.cpp)接收原生参数 `--cuda-graph-padding 0`，将组配置交给[选图逻辑](../../src/distributed/process_group.cpp)。关闭时只允许实际请求数精确匹配的规格。默认允许补齐也需要所有参与卡具备隔离能力。当前单行规格没有可补齐的尾行。
+- [C++ 协调器](../../tools/src/tp_generate.cpp)接收原生参数 `--cuda-graph-padding 0`，将组配置交给[选图逻辑](../../src/distributed/process_group.cpp)。关闭时只允许实际请求数精确匹配的规格。默认允许补齐也需要所有参与卡具备隔离能力。单行和双行精确规格均不声明尾行隔离能力。
 - [检查入口](../../test/distributed/run_qwen35_graph_entry.py)复用 `--qwen35-graph-entry-only`。分别检查默认值与显式关闭、启动前拒绝不兼容选项、原生回执缺失或变化。检查范围见 [TP-04AK3a](../../project/TODO.md#tp-04ak3a) 和 [TP-04AK3b](../../project/TODO.md#tp-04ak3b)。多行批次的实际选择仍由 [TP-04AK3](../../project/TODO.md#tp-04ak3) 验收。
+
+<a id="dense-pair-graph"></a>
+
+### 7.90 稠密单卡双请求 Decode 图
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)开启普通 Decode 图且启动容量至少为两槽时，分别预热单行与双行图。各规格独占固定张量，临时 KV 页必须归还，重建池前统一销毁。最终核验后才上报 `decode_graph_2`。协调器按本轮真实计算行数选择规格。两行普通 Decode 只提交一次图，缩至一行改用单行图。
+- [C++ 模型层](../../src/models/qwen3_5.cpp)通过 CUDA Runtime 从真实采样槽收集设备 Token，按本轮顺序重填位置和各行的实际页表。复用已有 CUDA C++ 的批量查表、全注意力、卷积和递归算子。线性状态按请求拷入图专用 FP16 张量，回放后按相同映射回写。输出按原顺序交给公共采样模块。图工作区和输出租约分别计入启动预算。
+- [C++ 进度管理](../../src/distributed/qwen35_cache_state.h)在提交前同时撤销各行旧位置的可用性，只有设备完成、每层写入完整且所有行布局有效时才一起推进。图内失败则隔离本卡，不允许部分交付。诊断按请求导出各自页表切片，插入位置为追加后的尾页有效长度减一。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--qwen35-batch-graph-only`。[C++ 检查器](../../test/distributed/qwen35_index_check.cpp)单独核验整批位置失效与确认，设备模式通过正式进程组依次执行 127 和 128 Token 的两条输入、两轮换序解码和单请求续算。[Python 检查器](../../test/distributed/run_qwen35_batch_graph.py)读取实际回放次数、输入、页表、回执、采样和分数，按请求与相同计划的 Eager 结果逐级比较。`--fixtures-only` 仅检验报告判定。分项见 [TP-04AK1c](../../project/TODO.md#tp-04ak1c)、[TP-04AK1d](../../project/TODO.md#tp-04ak1d)、[TP-04AK1e](../../project/TODO.md#tp-04ak1e)。

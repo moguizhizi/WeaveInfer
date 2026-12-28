@@ -993,10 +993,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
 | [TP-04AJ1b](#tp-04aj1b) | 本卡图状态与失败保护 | C++ 主机检查已编写 | 待编译运行 17 例 | 未验收 | 覆盖持有、销毁、调用顺序和故障注入 |
 | [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
-| [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已接入[稠密单卡单行捕获](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)，待编译与设备验证 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
+| [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已接入[单行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)及[双行捕获](../docs/tp/IMPLEMENTATION_PLAN.md#dense-pair-graph)，待编译与设备验证 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
 | [TP-04AJ2a](#tp-04aj2a) | 单行图参数和进程应答核对 | Python 模拟 | 12/12 | 验收成功 | 单次、命令行、服务和错误应答 |
 | [TP-04AJ2b](#tp-04aj2b) | 单行图入口实际加载和关闭 | Python 入口与 C++ 进程组 | 待编译及设备运行 5 例 | 未验收 | 核对首步结束或仅加载时的捕获及零回放 |
-| [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 稠密单卡单行图已接入，待其他规格及设备验证 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
+| [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 稠密单卡单行及双行图已接入，待其他规格及设备验证 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
 | [TP-04AJ3a](#tp-04aj3a) | 单行图验收证据判定 | Python 模拟 | 32/32 | 验收成功 | 仅生成比对、回放记录与异常证据检查 |
 | [TP-04AJ3b](#tp-04aj3b) | 单行图实际生成 | C++ 与 CUDA，Python 对照 | 待编译及设备运行 5 例 | 未验收 | 短输入、跨页、分块和首步结束 |
 | [TP-04AJ4](#tp-04aj4) | [17.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 协调器下发前选择普通前向已接入，待设备验证 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
@@ -1004,6 +1004,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AK1](#tp-04ak1) | [17.2 普通 Decode 动态批次选图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection) | C++ 精确优先及最小安全补齐已接入，待原生检查 | 待验证 | 未验收 | 核对实际请求数、可用规格与选中的图，跳过不兼容的规格 |
 | [TP-04AK1a](#tp-04ak1a) | 会话图规格交集报告 | Python 模拟 | 7/7 | 验收成功 | 单卡、双卡、四卡及不一致的报告 |
 | [TP-04AK1b](#tp-04ak1b) | 普通 Decode 选图和批次报文 | C++ 主机检查已编写 | 待编译运行 29 例 | 未验收 | 覆盖选图、原序回读、非法规格与协议拒绝 |
+| [TP-04AK1c](#tp-04ak1c) | 双行图换序证据判定 | Python 模拟 | 24/24 | 验收成功 | 只覆盖回放计数、页表、位置、输出归属和逐级接受规则 |
+| [TP-04AK1d](#tp-04ak1d) | 整批解码位置确认 | C++ 主机检查已编写 | 待编译运行 7 例 | 未验收 | 非法输入不改进度，提交后任一行失败使整批失效 |
+| [TP-04AK1e](#tp-04ak1e) | [稠密 TP1 双行图回放](../docs/tp/IMPLEMENTATION_PLAN.md#dense-pair-graph) | C++ 与已有 CUDA C++ 算子已接入 | 待编译及设备运行 1 例 | 未验收 | 两次换序分别跨页，退出后缩至单行，逐请求对照 Eager |
 | [TP-04AL1a](#tp-04al1a) | 两卡加载应答中的补齐能力交集 | C++ 加载校验已补用例 | 待编译运行 | 未验收 | 只有根卡允许补齐时仍保留共同精确规格 |
 | [TP-04AK2](#tp-04ak2) | [17.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认填充位置与真实请求隔离，待实现 | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
 | [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | [服务和协调器配置](../docs/tp/IMPLEMENTATION_PLAN.md#graph-exact-entry)已接入，待多行设备验证 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
@@ -4844,6 +4847,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ak1b"></a>
 
 **TP-04AK1b｜协议与选图**　--decode-graph-plan-only 主机模式用实际 C++ 编解码回读真实请求顺序和规格，覆盖禁用补齐、跳过不安全规格、畸形能力、提前续算拒绝选图及本卡能力失效。见[下发流程](../docs/tp/IMPLEMENTATION_PLAN.md#decode-graph-plan)。
+
+<a id="tp-04ak1c"></a>
+
+**TP-04AK1c｜双行图模拟证据**　[Python 检查器](../test/distributed/run_qwen35_batch_graph.py)在 20261228T130429Z_qwen35_batch_graph_a5be0416 完成。覆盖换序、页别名、跨页写入位置、缩批、回放缺失及逐请求三级接受。首轮异常样本仍可按近似并列规则接受，保留该样本并另加超出容差的负例。
+
+<a id="tp-04ak1d"></a>
+
+**TP-04AK1d｜整批位置确认**　--qwen35-batch-graph-only 主机模式核对正常换序、重复请求、空批、空指针、位置溢出、缺失递归写入和第二行核验失败。检查提交前后各行是否可用。
+
+<a id="tp-04ak1e"></a>
+
+**TP-04AK1e｜双行回放与单行续算**　同一检查入口的设备模式独立启动两次正式进程组，核对两次双行和一次单行回放，逐行比对设备输入、页表、分数与生成结果，并核实请求退出后页数和槽数。多卡与补齐另行验收。
 
 <a id="tp-04al1a"></a>
 

@@ -1,3 +1,5 @@
+#include "distributed/kv_page_demand.h"
+#include "distributed/worker_host_prefix.h"
 #include "distributed/worker_prefix.h"
 #include "hicache_store.h"
 #include <iostream>
@@ -20,6 +22,73 @@ std::vector<int> Seed(PagedCacheManager &pool, int count, int token = 7) {
     pool.Record(std::vector<int>(count, token), ids);
     pool.ReleasePageIndices(ids);
     return ids;
+}
+
+/**
+ * 对照本卡新增页数和各必需池的分配顺序，独占模式不能从另一层借页。
+ * @param mode 对应独立的尾页、前缀、分层回载或物理池预检用例。
+ * @return 增量或按逻辑层 K、V 排列的实际空闲页数，交由外部核对。
+ */
+std::vector<size_t> Demand(const std::string &mode) {
+    const distributed::ResidentKVLimit limit{64, 128};
+    if (mode == "tail_exact" || mode == "tail_cross" || mode == "tail_two") {
+        const uint32_t count = mode == "tail_exact" ? 84 : mode == "tail_cross" ? 85 : 213;
+        return {size_t(limit.Required(300)), size_t(limit.Additional(300, count))};
+    }
+    if (mode == "max_position")
+        return {size_t(limit.Additional(UINT32_MAX, 2))};
+    if (mode == "partial_shared" || mode == "missing_tail" || mode == "private_tail") {
+        const bool valid = limit.Matches(300, mode == "missing_tail" ? 2 : 3, mode == "partial_shared" ? 3 : 2);
+        return {size_t(valid)};
+    }
+    if (mode == "resident" || mode == "reload" || mode == "partial" || mode == "shorter") {
+        distributed::WorkerHostPrefix::Plan plan;
+        plan.resident.resize(mode == "resident" ? 32 : mode == "reload" ? 0 : mode == "partial" ? 12 : 40);
+        const size_t targets = plan.ReloadPages(32);
+        const size_t appended = limit.Additional(4096, 2048);
+        if (!limit.Matches(4096, 32, 32)) throw std::logic_error("rejected complete shared pages");
+        return {targets, appended, targets + appended, size_t(limit.Required(8192))};
+    }
+
+    PagedCacheManager k0, v0, k1, v1;
+    std::vector<PagedCacheManager *> pools{&k0, &v0, &k1, &v1};
+    for (auto *pool : pools) {
+        pool->type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        pool->pageLen = 128;
+        pool->SetMaxPages(4);
+        Take(*pool, 2);
+    }
+    const size_t needed = limit.Additional(128, 1) + limit.Additional(128, 1);
+    if (mode == "short_v") {
+        Take(v1, 1);
+    } else if (mode == "order") {
+        std::swap(k1.freePages.front(), k1.freePages.back());
+    } else if (mode == "in_use") {
+        v1.pageRefCount.at(v1.freePages.back()) = 1;
+    } else if (mode == "transfer") {
+        v1.transfers[v1.freePages.back()] = std::make_shared<hicache::Fence>([] {
+            throw std::runtime_error("unexpected transfer wait");
+        });
+    } else if (mode != "pair") {
+        throw std::invalid_argument("unknown KV demand case");
+    }
+
+    bool ready;
+    try {
+        ready = distributed::WorkerFreePages(pools, needed);
+    } catch (const std::runtime_error &error) {
+        const std::string why(error.what());
+        if ((mode == "order" && why == "inconsistent worker free page order") ||
+            (mode == "in_use" && why == "unsafe worker free page"))
+            return {needed, 2, k0.freePages.size(), v0.freePages.size(), k1.freePages.size(), v1.freePages.size()};
+        throw;
+    }
+    if (ready) {
+        const auto ids = Take(k0, int(needed));
+        for (auto *pool : {&v0, &k1, &v1})
+            if (Take(*pool, int(needed)) != ids) throw std::runtime_error("unexpected KV page order");
+    }
+    return {needed, size_t(ready), k0.freePages.size(), v0.freePages.size(), k1.freePages.size(), v1.freePages.size()};
 }
 
 /** 检查容量统计、试算和实际领页顺序。返回各阶段的物理页计数供外部独立比对。 */
@@ -146,7 +215,8 @@ std::vector<size_t> Observe(const std::string &mode) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     try {
-        const auto counts = Observe(argv[1]);
+        const std::string name(argv[1]);
+        const auto counts = name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
         std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[1] << R"(","pages":[)";
         for (size_t i = 0; i < counts.size(); ++i) std::cout << (i ? "," : "") << counts[i];
         std::cout << "]}" << std::endl;

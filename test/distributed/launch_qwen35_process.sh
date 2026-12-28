@@ -165,6 +165,10 @@ elif [[ ${1:-} == --kv-room-only ]]; then
     shift
     name=kv_room
     runner=run_kv_room.py
+elif [[ ${1:-} == --model-features-only ]]; then
+    shift
+    name=model_features
+    runner=run_model_features.py
 elif [[ ${1:-} == --host-prefix-only ]]; then
     shift
     name=host_prefix

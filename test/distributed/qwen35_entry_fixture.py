@@ -271,6 +271,46 @@ def serve(args, report):
                     raise ValueError("wrong worker host cache configuration")
             elif "WEAVEINFER_WORKER_HICACHE" in os.environ:
                 raise ValueError("unexpected worker host cache configuration")
+            if case.startswith(("resident_prefix_host_", "resident_prefix_caps_")):
+                base = ["text", "greedy", "gpu_sampling", "chunked_prefill", "prefix_cache", "preempt_release"]
+                if case.startswith("resident_prefix_host_"):
+                    base.append("host_prefix")
+                ranks = [list(base) for _ in report["workers"]]
+                report["model_features"] = dict(common=list(base), ranks=ranks)
+                if len(ranks) > 1:
+                    ranks[0].append("optional_on_root")
+                    ranks[-1].reverse()
+                fault = case.removeprefix("resident_prefix_caps_")
+                if fault == "count":
+                    ranks.pop()
+                elif fault == "null":
+                    report["model_features"] = None
+                elif fault == "extra":
+                    report["model_features"]["extra"] = []
+                elif fault == "missing":
+                    ranks[-1].remove("gpu_sampling")
+                elif fault == "prefix":
+                    ranks[-1].remove("prefix_cache")
+                elif fault == "host":
+                    ranks[0].append("host_prefix")
+                elif fault == "duplicate":
+                    ranks[0].append("text")
+                elif fault == "invalid":
+                    ranks[0].append("Bad")
+                elif fault == "overlong":
+                    ranks[0].append("a" * 65)
+                elif fault == "oversized":
+                    ranks[0].extend("a" + str(i) for i in range(64))
+                elif fault == "empty":
+                    ranks[0].clear()
+                elif fault == "wrong_common":
+                    report["model_features"]["common"].append("optional_on_root")
+                elif fault == "order":
+                    report["model_features"]["common"].reverse()
+                elif fault == "not_string":
+                    ranks[0].append([])
+                elif case == "resident_prefix_host_missing":
+                    report.pop("model_features")
             report["prefix_cache"] = {
                 "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
                 for unit in ("tokens", "pages")}
@@ -296,6 +336,10 @@ def serve(args, report):
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "resident_prefix_caps_lost":
+                        report.pop("model_features")
+                    if case == "resident_prefix_caps_changed":
+                        report["model_features"]["ranks"][0].append("changed")
                     if case == "resident_prefix_changed":
                         report["prefix_cache"]["snapshot_tokens"] = 256
                     if case == "resident_bad_close":

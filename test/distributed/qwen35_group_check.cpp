@@ -3,6 +3,7 @@
 #include "json11.hpp"
 
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -56,6 +57,17 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.rankKVPages.size() == world && loaded.vocab > 1003 && loaded.kvPages >= 16,
           "missing TP model or capacity");
+    const std::set<std::string> required{"text", "greedy", "chunked_prefill", "preempt_release",
+                                         "gpu_sampling", "random_sampling"};
+    Check(loaded.rankFeatures.size() == world &&
+          std::set<std::string>(loaded.enabled.begin(), loaded.enabled.end()) == required,
+          "unexpected TP features");
+    Json::array ranks;
+    for (const auto &names : loaded.rankFeatures) {
+        Check(std::set<std::string>(names.begin(), names.end()) == required, "unexpected worker features");
+        ranks.emplace_back(Json::array(names.begin(), names.end()));
+    }
+    report["rank_features"] = std::move(ranks);
     report["vocab"] = int(loaded.vocab);
     Json::array capacity;
     for (auto pages : loaded.rankKVPages) capacity.push_back(int(pages));

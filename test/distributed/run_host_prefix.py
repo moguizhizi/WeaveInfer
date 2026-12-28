@@ -137,6 +137,7 @@ def device(directory, args, row):
             row["ready"] = model.ready
             if (model.backend != "qwen35_process_tp2_eager" or
                     [w["device"] for w in model.ready["workers"]] != [0, 1] or
+                    "host_prefix" not in model.ready["model_features"]["common"] or
                     model.ready["prefix_cache"]["snapshot_tokens"] != 256):
                 raise ValueError("wrong TP2 host prefix path")
             row["seed"] = model.generate(request(SEED))

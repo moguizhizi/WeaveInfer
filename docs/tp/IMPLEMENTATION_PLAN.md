@@ -2577,3 +2577,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 设备对照](../../test/distributed/run_mtp_stop.py)通过 --mtp-stop-only 选择 TP1、TP2 或 TP4 组。先在关闭 EOS 和预测的普通进程入口生成 12 个 Token，选定从指定位置起首次出现且早于长度上限的一个 ID。随后两侧重新启动，各自按相同提示、停止 ID 和原长度上限独立生成。缺少可用停止 ID 时保留证据并报告失败。
 - [公共 Python 比对](../../test/distributed/generation_alignment.py)要求两侧在指定位置首次命中 EOS，逐步核对采样文件、完整词表分数和三级生成结论。原有定长和首步停止检查保持独立。[验证记录检查](../../test/distributed/run_mtp_process.py)按原计划的长度上限确定候选数量，按实际输出确定保留范围。若停止词本身就是匹配候选，接受数包含该词。[多卡检查](../../test/distributed/run_mtp_tp.py)按实际保留终点定位末次输出，逐卡检查设备槽，防止多取一个 Token。
 - 沿用进程后端 C++ 停止与回收流程及 CUDA C++ 采样。模拟判读见 [TP-04AN7a](../../project/TODO.md#tp-04an7a)，设备对照见 [TP-04AN7b](../../project/TODO.md#tp-04an7b)。设备运行只记录实际命中的停止分支，长度与上下文边界仍由 [TP-04AN7](../../project/TODO.md#tp-04an7) 单独跟踪。
+
+<a id="tp-ahead-window"></a>
+
+### 7.109 普通 TP 提前一轮 Decode
+
+- [C++ 常驻调度](../../src/distributed/generation_round.cpp)复核每行的请求、代次、全部参与卡的已知资源状态和副本预算。只在本轮全体都有采样输出且下一轮均可单步 Decode 时提前提交。初始分配及抢占重算均保留停止 ID 和原期限。开启 MTP 时继续等待实际保留范围。
+- [C++ 通信线程](../../src/distributed/executor_window.h)向同组连接发相同的两轮计划，按就绪顺序读取，首轮通过整组核对后即可交付。提前计划与随后撤销都引用原始续算行号。[回执协议](../../src/distributed/executor_protocol.h)逐卡核对身份、位置、跳过掩码和用量，只有根卡回传 Token。整组校验失败时隔离该组。
+- [C++ GPU Worker](../../src/distributed/executor_worker.cpp)在前一轮本卡样本就绪后复核设备结果槽，合并撤销、到期和 EOS。此时各卡可能收到不同的撤销消息。[CUDA Runtime 与 NCCL](../../src/distributed/worker_collective.h)借用上一步已用完的词表汇总区，对每个原始行的一个有效标记取最小值。包括本卡全部跳过的情况，所有参与卡得到相同排列后才能执行依赖这些行的集合通信。只在已提交的多卡续算中协商一次，普通首轮不增加屏障。
+- 开始协商后到达的撤销由协调器在交付前复核。已执行的失效行仍要确认本卡占用和收尾，不推进输出。首轮按已确认的共同规格选图，续算行可能缩减，沿用 Eager 路径。
+- [Python 后台入口](../../test/distributed/run_tp_window.py)通过 --tp-window-only 区分 [C++ 主机协议](../../project/TODO.md#tp-04o2f)、[合成记录判读](../../project/TODO.md#tp-04o2g)与[常驻设备对照](../../project/TODO.md#tp-04o2h)。排队记录只能证明提前接收，性能收益须另行测量。

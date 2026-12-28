@@ -80,7 +80,8 @@ struct Connections {
 };
 
 /** 对端用正式重放缓存及延迟回执关联序号。只有尚未反馈进度的卡才应继续收到补发。 */
-void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mode) {
+void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mode,
+             const std::shared_ptr<SchedulerWake> &wake, const WorkerReceipt &receipt) {
     const bool plain = mode == "plain";
     const bool race = mode == "race";
     const auto end = Clock::now() + 4s;
@@ -125,6 +126,15 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
     } else {
         Send(io.remote[1], {Kind::ExecutorReply, session, original, EncodeReply(cmd, reply, 1)}, end);
     }
+    if (plain || mode == "mixed" || mode == "silent" || mode == "error") {
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Check(wake->available.wait_until(lock, end, [&] { return receipt.HasReleases(lock); }) &&
+              !receipt.Ready(lock), "missing independent final reply");
+        lock.unlock();
+        const auto records = receipt.TakeReleases();
+        Check(records.size() == 1 && records[0].rank == 1 && records[0].key == cmd.key && records[0].vocab == 32,
+              "pending worker credited or wrong receipt");
+    }
     if (mode == "silent") return;
     if (mode == "unsent") {
         Send(fd, {Kind::ExecutorReply, session, original + 1, EncodeReply(cmd, reply)}, end);
@@ -149,12 +159,14 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     Connections io;
     io.Open();
     const auto start = Clock::now();
-    auto remote = std::async(std::launch::async, [&] { Respond(io, cmd, mode); });
+    auto wake = std::make_shared<SchedulerWake>();
+    WorkerReceipt receipt(wake);
+    auto remote = std::async(std::launch::async, [&] { Respond(io, cmd, mode, wake, receipt); });
     uint64_t sequence = original - 1;
     std::string failure;
     const auto policy = mode == "plain" ? ControlRetryPolicy{} : ControlRetryPolicy{200, 2};
     try {
-        auto replies = ExchangeRetryControl(io.group, sequence, 700, policy, EncodeCommand(cmd), std::nullopt);
+        auto replies = ExchangeRetryControl(io.group, sequence, 700, policy, EncodeCommand(cmd), std::nullopt, &receipt);
         auto result = DecodeGroupControlReply(cmd, replies, 2);
         Check(result.readyPages == 18 && result.rankReadyPages == std::vector<uint32_t>{18, 18}, "lost final reply");
     } catch (const std::runtime_error &error) {
@@ -162,6 +174,11 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     remote.get();
+    const auto remaining = receipt.TakeReleases();
+    if (mode == "plain" || mode == "mixed" || mode == "silent" || mode == "error" ||
+        mode == "duplicate" || mode == "identity" || mode == "session" || mode == "sequence")
+        Check(remaining.empty(), "unexpected independent release");
+    if (mode == "delayed" || mode == "race") Check(remaining.size() == 1, "missing rank receipt");
     const bool second = mode == "mixed" || mode == "race" || mode == "unsent";
     Check(sequence == original + second, "unexpected retry for pending release");
     if (mode == "silent") {

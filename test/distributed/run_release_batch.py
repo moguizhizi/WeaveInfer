@@ -30,6 +30,11 @@ def verify(mode, data):
     for key, expected in values.items():
         if type(data.get(key)) is not int or data[key] != expected:
             raise ValueError(f"invalid {key}")
+    partial = data.get("partial")
+    count = 0 if not values["paired"] or mode in {"stale", "forged"} else values["world"] - 1
+    allowed_counts = (0, 1) if mode == "bad_release" else (count,)
+    if type(partial) is not int or partial not in allowed_counts:
+        raise ValueError("wrong individual confirmations")
     if mode in {"stale", "forged"}:
         allowed = ("",)
     elif mode in {"bad_batch", "cancel"}:
@@ -66,9 +71,10 @@ def fixture(directory, name, row):
         "stale": dict(order="", tokens=1, done=0, cleanup=1), "bad_batch": dict(order="A", done=1, tokens=1),
         "bad_release": dict(order="B", done=0, cleanup=1), "timeout": dict(order="B", done=0, cleanup=1),
     }.get(mode, {}))
+    data["partial"] = 0 if not data["paired"] or mode in {"stale", "bad_release"} else data["world"] - 1
     data.update(damage)
     if name == "missing":
-        del data["order"]
+        del data["partial"]
     row["evidence"] = data
     (directory / "native.json").write_text(json.dumps(data))
     try:

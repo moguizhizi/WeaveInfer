@@ -2296,3 +2296,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 编解码](../../src/distributed/executor_protocol.h)仅在失败时发送 BSF1，保留失败行号、原计划和本卡占用，不传 Token。各卡必须报告相同的失败行和执行位置。[进程组](../../src/distributed/process_group.cpp)对缺卡、部分成功或错代次按原故障路径处理。[请求调度](../../src/distributed/generation_round.cpp)在整批确认后保留已有终止原因，其他批内请求按错误收尾，归还确认前继续计入页预算。批外请求可继续执行。
 - [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)使用 --batch-isolation-only。[Python](../../test/distributed/run_batch_isolation.py)的 --fixtures-only 只检查独立构造的帧，[C++ 主机检查器](../../test/distributed/batch_isolation_check.cpp)使用正式完成入口、协议和调度器，模拟采样及进程通信。模型设备故障与实际复用仍需单独验收，见 [TP-04S6](../../project/TODO.md#tp-04s6)。
 - [采样器专项](../../test/distributed/run_sample_failure.py)由 Bash 的 --sample-failure-only 入口启动。Python 构造两行 FP32 分片，第一行末列分别覆盖 NaN、正无穷和负无穷。第二行对应独立请求，重新以种子 42 计算参考 ID。[C++ 检查器](../../test/distributed/vocabulary_logits_check.cpp)在原通信组复用工作区，调用正式 CUDA C++ 汇总和采样路径，仅将首行的专用异常写为检查文件中的无效 ID。设备模式使用已有产物和 --devices 指定可见卡，逐位核对有效词表、广播接收、抽样流和下一行结果。该专项不覆盖真实模型的批次调度与资源回收。
+
+<a id="batch-peer-failure"></a>
+
+### 7.76 TP2 已收到部分计算结果时的成员故障
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)逐连接区分“帧头已解析”和“整帧已接收”。成员退出时，即使只差正文最后一个字节，也不发布本批次。已确认退出时附带实际 Rank、PID、原指令序号及退出状态。完整错误帧仍按原会话、指令和请求归属核对。旧组关闭提交入口，唤醒控制线程，未发批次不再下发，回收旧进程后才可尝试重建。
+- [C++ 主机专项](../../test/distributed/batch_peer_check.cpp)走正式通信线程和异步批次接口。[Python 对端](../../test/distributed/batch_peer_worker.py)仅模拟组初始化及执行应答。先让一张卡完成，再放行另一张卡的故障。在途批次须报错、排队批次须以未下发结束、后续提交须拒绝。正常对照必须返回两个实际 ID 和两份逐卡占用。主机模式还核对故障通知和子进程回收。
+- [Bash 启动入口](../../test/distributed/launch_qwen35_process.sh)的 --batch-peer-only 由[Python 验证脚本](../../test/distributed/run_batch_peer.py)管理两种测试。--fixtures-only 通过真实子进程验证报文与退出行为，--build 指向已有 C++ 主机产物。两种模式均无 GPU 和实际权重，结构化 CUDA 和 NCCL 错误帧只用于验证故障传播。设备接单及重建另验，见 [TP-04S7](../../project/TODO.md#tp-04s7)。

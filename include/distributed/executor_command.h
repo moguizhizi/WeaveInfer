@@ -147,6 +147,7 @@ struct ExecutorCommand {
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
+    std::vector<bool> expertEligible{}; ///< 仅协调器内部首块试算的可选卡，传给通信线程后失效，不写入 Worker 消息。
 };
 
 /**

@@ -26,9 +26,9 @@ def validate_load(value, world, *, idle=False, running=False, previous=None, res
     if resident_limit is not None:
         # 每个 TP 分片覆盖同一段 Token。单池上限可不同，已确认的活动页数必须相同。
         totals = [worker['total_pages'] for worker in workers]
-        # 专家组只在请求归属卡保留 KV，首版以最小池限制全组活动总量。
+        # 专家组只在归属卡保留 KV，允许各卡独立占用至自身上限。
         occupied = [w['total_pages'] - w['free_pages'] for w in workers]
-        invalid = sum(occupied) > resident_limit if expert_parallel else len(set(occupied)) != 1
+        invalid = not expert_parallel and len(set(occupied)) != 1
         if (not totals or min(totals) != resident_limit or invalid or (running and not any(occupied)) or
                 (previous and totals != [w['total_pages'] for w in previous['workers']])):
             raise RuntimeError('inconsistent resident KV load')

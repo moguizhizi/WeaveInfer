@@ -210,7 +210,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
             rankFeatures.size() != pages.size() || !confirmed.kvPages ||
             *std::min_element(pages.begin(), pages.end()) != confirmed.kvPages)
             throw std::runtime_error("incomplete expert capacity");
-        // 总准入上限取各卡最小值。保留各卡真实容量，绝不把其他卡的空余页算成本卡可用。
+        // 静态长度下限不变。组批按归属卡独立扣页，无需让空闲卡保留其他请求的 KV。
         expertPages.swap(confirmed.rankKVPages);
     }
     if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
@@ -314,7 +314,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         // 已知有成员将退出时，等实际归还后重新组批，不推测哪些页可以复用。
         if (request.Status() != RequestLifecycle::State::Running ||
             start >= item.prompt.size() + item.options.maxNewTokens - 1) return;
-        trial.HoldPlanned(request.Counts().computed, start);
+        trial.HoldPlanned(request.Counts().computed, start, item.expertOwner);
     }
 
     nextRound.reserve(running.size());
@@ -325,12 +325,12 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         const auto start = progress.planned;
         // 本路径一次只有一个在途段。中间 Prefill 块不采样，未入选的请求沿用原输出数。
         const auto generated = progress.generated + (start > progress.computed && start >= request.PrefillEnd());
-        const auto size = trial.Continuation(start, request.PrefillEnd());
+        const auto size = trial.Continuation(start, request.PrefillEnd(), 0, item.expertOwner);
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, request.Key()};
         cmd.start = start;
         if (size) cmd = GenerationRange(request, start, generated, size, false);
         trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
-                    false, request.PrefillEnd());
+                    false, request.PrefillEnd(), item.expertOwner);
         nextRound.push_back({order, generated, size, std::move(cmd)});
         if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
     }
@@ -528,6 +528,7 @@ uint64_t ProcessGeneration::WorkerPages(size_t rank) const {
  * @return 各卡同布局单池的活动占用。缺少容量或计数不一致时拒绝发布负载。
  */
 uint64_t ProcessGeneration::ActivePages() const {
+    if (backend.expertWorld) throw std::logic_error("expert KV usage requires an owner");
     const auto limit = ResidentLimit();
     if (!limit.pages) throw std::logic_error("missing resident KV capacity");
     uint64_t logical = 0;

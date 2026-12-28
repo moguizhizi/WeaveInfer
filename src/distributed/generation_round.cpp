@@ -239,7 +239,8 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     };
     auto initialize = [&] {
         auto init = Control(begin, events);
-        if (backend.expertWorld && (!init.expertOwner || *init.expertOwner >= backend.expertWorld))
+        if (backend.expertWorld && (!init.expertOwner || *init.expertOwner >= backend.expertWorld ||
+                                    !begin.expertEligible.at(*init.expertOwner)))
             throw std::runtime_error("missing expert request owner");
         item.expertOwner = init.expertOwner;
         item.residentTokens = init.computed;
@@ -345,15 +346,18 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
         const auto held = limit.Required(counts.computed);
         logical += held;
         const auto extra = limit.Required(uint64_t(step.start) + step.count) - held;
+        std::vector<uint64_t> need(Participants(), backend.expertWorld ? 0 : extra);
+        if (backend.expertWorld) need.at(item.expertOwner.value()) = extra;
         rows.push_back({entry.first, request.Key(), item.admission, item.ticket.priority, CanRebuildHistory(item),
-                        std::vector<uint64_t>(backend.ranks, extra)});
+                        std::move(need)});
     }
 
-    if (logical < sharedPages || logical - sharedPages > limit.pages)
+    if (logical < sharedPages || (!backend.expertWorld && logical - sharedPages > limit.pages))
         throw std::logic_error("inconsistent KV occupancy");
     std::vector<uint64_t> available;
-    for (size_t rank = 0; rank < backend.ranks; ++rank) {
-        auto pages = pools.Capacity(rank) - (logical - sharedPages);
+    for (size_t rank = 0; rank < Participants(); ++rank) {
+        const auto occupied = backend.expertWorld ? WorkerPages(rank) : logical - sharedPages;
+        auto pages = ResidentCapacity(rank) - occupied;
         if (safePages)
             pages = std::min<uint64_t>(pages, backend.ranks == 1 ? *safePages : rankSafePages.at(rank));
         available.push_back(pages);
@@ -361,7 +365,9 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
 
     return PlanKVPreemption(rows, std::move(available), [&](const KVPreemptionRow &row, size_t rank,
                                                            const std::set<RequestId> &excluded) {
-        const auto held = limit.Required(running.at(row.order).request.Counts().computed);
+        const auto &item = running.at(row.order);
+        if (backend.expertWorld && item.expertOwner != rank) return uint64_t{0};
+        const auto held = limit.Required(item.request.Counts().computed);
         const auto remaining = prefix ? prefixRefs.Shared(row.key, rank, excluded) : 0;
         if (remaining > held) throw std::logic_error("invalid KV reference range");
         return held - remaining;
@@ -393,7 +399,14 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         auto &item = entry.second;
         const auto counts = item.request.Counts();
         const auto count = prefill.Next(counts.computed, item.request.PrefillEnd());
-        const auto status = pools.CheckNext(counts.computed, logical - sharedPages, count);
+        // EP 的下一位置只受本卡状态池约束，其他卡无须为这个请求分配页。
+        auto check = [&] {
+            if (!backend.expertWorld) return pools.CheckNext(counts.computed, logical - sharedPages, count);
+            const auto owner = item.expertOwner.value();
+            ResidentKVPools local(1, {ResidentCapacity(owner), ResidentLimit().pageTokens}, {});
+            return local.CheckNext(counts.computed, WorkerPages(owner), count);
+        };
+        const auto status = check();
         if (status == KVStepAvailability::Busy) continue;
         const auto extra = ResidentLimit().Required(uint64_t(counts.computed) + count) -
                            ResidentLimit().Required(counts.computed);
@@ -463,16 +476,17 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
         const auto end = item.request.PrefillEnd();
-        const auto size = available ? room.Allowance(start, *available, end) : room.Continuation(start, end);
+        const auto size = available ? room.Allowance(start, *available, end, item.expertOwner, true) :
+                                      room.Continuation(start, end, 0, item.expertOwner);
         if (!size) {
-            room.Debit(start, 0, capacity, available != nullptr, end);
+            room.Debit(start, 0, capacity, available != nullptr, end, item.expertOwner);
             return;
         }
         const bool trace = events.trace && events.trace(item.sequence);
         const bool reuse = candidate && candidate->allowance == size;
         auto cmd = reuse ? std::move(candidate->cmd) : PlanGenerationStep(item.request, size, trace);
         if (reuse) cmd.trace = cmd.step && trace;
-        room.Debit(start, cmd.count, capacity, available != nullptr, end);
+        room.Debit(start, cmd.count, capacity, available != nullptr, end, item.expertOwner);
         if (reuse && events.continuation) events.continuation(item.sequence, cmd, true);
         if (available && events.budget) events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
         selected.push_back(order);
@@ -483,7 +497,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
     // 每次重试前至少有一项已确认归还。禁止预支计划中的页或抢占最后一个请求。
     const size_t attempts = std::max<size_t>(1, running.size());
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        for (const auto &entry : running) room.Hold(entry.second.request.Counts().computed);
+        for (const auto &entry : running)
+            room.Hold(entry.second.request.Counts().computed, entry.second.expertOwner);
 
         // 候选只替代续算顺序和指令构造。重新核算本轮预算，准入始终扫描当前等待队列。
         if (MatchesNext()) {
@@ -543,6 +558,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
                                              item.options.Sampling());
+            if (backend.expertWorld)
+                begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages);
             if (mtpLimit || (events.wait && backend.windowAsync)) {
                 auto &guard = begin.guard.emplace();
                 guard.eos = item.options.eosTokenIds;
@@ -1019,7 +1036,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             const auto &cmd = commands[i];
             if (Stopped(item, events)) {
                 room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
-                              item.request.PrefillEnd(), cmd.draftCount);
+                              item.request.PrefillEnd(), cmd.draftCount, item.expertOwner);
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }

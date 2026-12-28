@@ -115,6 +115,23 @@ class GenerationBudget {
 
     PrefillLimits rules; ///< 加载时核实的分块约束，作用于本轮及下一步增长，普通 Decode 不受限制。
 
+    /** TP=1 专家组各卡在一次组批内独立维护页预算，控制线程逐轮从已确认的占用重建。 */
+    struct ExpertPool {
+        uint64_t remaining;   ///< 扣除运行项及本轮实际计划的物理余量，不含其他卡。
+        uint64_t growth{};    ///< 已核算的下一次最小增长，仅限制新请求预占。
+        uint64_t scheduled{}; ///< 仅本轮可撤回的新增页数，不能撤回已提交或原有占用。
+
+        /** 返回可分给新请求的页数，增长缺口不向其他卡借用。 */
+        uint64_t Available() const { return remaining - std::min(remaining, growth); }
+    };
+    std::vector<ExpertPool> experts; ///< EP 才有，索引采用本组物理 Rank。并发名额和 Token 仍由 free 统一扣除。
+
+    /** 普通副本不携带归属卡，专家组每项真实占用都必须绑定一张卡。 */
+    void CheckOwner(std::optional<size_t> owner) const {
+        if (owner ? *owner >= experts.size() : !experts.empty())
+            throw std::logic_error("invalid KV budget owner");
+    }
+
     /** 取本轮物理上限和已确认回收后余量的交集。两者都只扣一次本轮追加。 */
     AdmissionRoom Spendable() const {
         auto room = free;
@@ -138,19 +155,44 @@ class GenerationBudget {
 public:
     GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize,
                      uint64_t shared = 0, std::optional<uint32_t> ready = std::nullopt,
-                     PrefillLimits prefill = PrefillLimits{}, std::optional<uint32_t> afterReclaim = std::nullopt)
+                     PrefillLimits prefill = PrefillLimits{}, std::optional<uint32_t> afterReclaim = std::nullopt,
+                     const std::vector<uint64_t> &expertPages = std::vector<uint64_t>{})
         : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared),
           immediate(ready), safe(afterReclaim), rules(prefill) {
         if (!rules.Valid() || !pool.pageTokens || !chunk || (ready && *ready > pool.pages) ||
             (safe && (!ready || *safe < *ready || *safe > pool.pages)))
             throw std::logic_error("incomplete generation budget");
+        if (!expertPages.empty()) {
+            if (shared || ready || afterReclaim || expertPages.size() < 2 || !pool.pages ||
+                *std::min_element(expertPages.begin(), expertPages.end()) != pool.pages)
+                throw std::logic_error("invalid expert pool capacities");
+            for (auto pages : expertPages) experts.push_back({pages});
+        }
+    }
+
+    /**
+     * 在请求尚未绑定时筛选可容纳首块的卡，选卡仍由持有归属表的通信线程执行。
+     * @param minimum 首个合法 Prefill 块需要的完整页数。
+     * @return 按物理 Rank 排列的可选标记，普通 TP 返回空数组。
+     */
+    std::vector<bool> Eligible(uint64_t minimum) const {
+        std::vector<bool> mask;
+        for (const auto &local : experts) mask.push_back(local.Available() >= minimum);
+        return mask;
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
-    void Hold(uint32_t computed) {
+    void Hold(uint32_t computed, std::optional<size_t> owner = std::nullopt) {
+        CheckOwner(owner);
         const auto skip = std::min<uint64_t>(overlap, computed / pool.pageTokens);
-        const AdmissionRoom held{1, 0, pool.Required(computed) - skip, 1};
-        if (!free.Fits(held)) throw std::logic_error("inconsistent active generation usage");
+        AdmissionRoom held{1, 0, pool.Required(computed) - skip, 1};
+        auto available = free;
+        if (owner) available.pages = experts[*owner].remaining;
+        if (!available.Fits(held)) throw std::logic_error("inconsistent active generation usage");
+        if (owner) {
+            experts[*owner].remaining -= held.pages;
+            held.pages = 0;
+        }
         free.Withhold(held);
         overlap -= skip;
     }
@@ -159,11 +201,12 @@ public:
      * 预排下一轮时本轮尚在执行，当前空闲量还没有反映本轮新增页。
      * @param confirmed 提交前已确认的位置。
      * @param planned 已提交的结束位置。仅扣本轮增量，原占用已在空闲量中排除。
+     * @param owner 专家组预排沿用原请求的归属卡，普通副本留空。
      */
-    void HoldPlanned(uint32_t confirmed, uint32_t planned) {
+    void HoldPlanned(uint32_t confirmed, uint32_t planned, std::optional<size_t> owner = std::nullopt) {
         if (planned < confirmed) throw std::logic_error("invalid in-flight KV interval");
-        Hold(planned);
-        appended += pool.Additional(confirmed, planned - confirmed);
+        Hold(planned, owner);
+        if (!owner) appended += pool.Additional(confirmed, planned - confirmed);
     }
 
     /**
@@ -173,7 +216,7 @@ public:
      * @param available 当前候选可见的剩余预算，可能已扣除等待保护。
      */
     void Restore(uint32_t end, uint32_t shared, AdmissionRoom &available) {
-        if (restored || !end || end % pool.pageTokens || shared > pool.Required(end))
+        if (!experts.empty() || restored || !end || end % pool.pageTokens || shared > pool.Required(end))
             throw std::logic_error("invalid generation restore");
         const auto charge = pool.Required(end) - shared;
         // available 来自恢复前。当前快照已扣除新领取的页，仅在静态账本再扣一次。
@@ -194,7 +237,7 @@ public:
     void RefreshReady(std::optional<uint32_t> ready, bool submitted = false,
                       std::optional<uint32_t> afterReclaim = std::nullopt) {
         if (!ready && !afterReclaim) return;
-        if (!ready || *ready > pool.pages || (safe && !afterReclaim) ||
+        if (!experts.empty() || !ready || *ready > pool.pages || (safe && !afterReclaim) ||
             (afterReclaim && (*afterReclaim < *ready || *afterReclaim > pool.pages ||
                               (!submitted && *afterReclaim < appended))))
             throw std::logic_error("unconfirmed ready pages");
@@ -215,7 +258,13 @@ public:
     AdmissionRoom Available() const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
         auto room = Spendable();
-        room.pages -= std::min(room.pages, reserved);
+        if (experts.empty()) {
+            room.pages -= std::min(room.pages, reserved);
+        } else {
+            // 仅供等待队列试算能否放入一个候选。真正分配前按选中卡再次限幅。
+            room.pages = 0;
+            for (const auto &local : experts) room.pages = std::max(room.pages, local.Available());
+        }
         return room;
     }
 
@@ -230,13 +279,18 @@ public:
      * @param start 本代实际或试算位置。
      * @param room 该请求在本轮可使用的额度，已扣其他请求的保护量。
      * @param end 本代 Prefill 结束位置。已进入 Decode 或只查原始预算时无需传入。
+     * @param owner 专家组的本代归属卡，普通 TP 为空。
+     * @param newcomer 新准入时还须保护当前卡已有运行请求的增长预留。
      * @return 最大合法块长。空闲量放不下最小块时，最多为最小块申请淘汰。
      */
-    uint32_t Allowance(uint32_t start, const AdmissionRoom &room, uint32_t end = 0) const {
+    uint32_t Allowance(uint32_t start, const AdmissionRoom &room, uint32_t end = 0,
+                       std::optional<size_t> owner = std::nullopt, bool newcomer = false) const {
+        CheckOwner(owner);
         if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
         const auto minimum = rules.Next(start, end);
-        const auto ceiling = Spendable().pages;
+        const auto ceiling = owner ? (newcomer ? experts[*owner].Available() : experts[*owner].remaining) :
+                                     Spendable().pages;
         auto pages = std::min(room.pages, ceiling);
         if (maximum < minimum || pool.Additional(start, minimum) > pages)
             return 0;
@@ -259,10 +313,14 @@ public:
      * @param start 当前请求已确认的计算位置。
      * @param end 当前请求的 Prefill 终点，零表示只检查普通追加。
      * @param retiring 同一副本本次即将正常归还的另一请求的实际驻留长度，无归还时为零。
+     * @param owner 绑定本次续算的专家组归属卡。
      * @return 可提交的预算上限。只有独占尾页恰好能补足最低需求时才暂缓本次淘汰。
      */
-    uint32_t Continuation(uint32_t start, uint32_t end = 0, uint32_t retiring = 0) const {
-        const auto size = Allowance(start, free, end);
+    uint32_t Continuation(uint32_t start, uint32_t end = 0, uint32_t retiring = 0,
+                          std::optional<size_t> owner = std::nullopt) const {
+        auto active = free;
+        if (owner) active.pages = experts.at(*owner).remaining;
+        const auto size = Allowance(start, active, end, owner);
         if (!size || !immediate || retiring % pool.pageTokens == 0) return size;
 
         // 各卡同布局，未满的尾页不可共享。整页可能仍由其他请求或前缀索引持有。
@@ -279,21 +337,33 @@ public:
      * @param capacity 当前请求的最大驻留长度，含后续需要输入的生成位置。
      * @param newcomer 是否新准入。只有新准入需要同时计入并发名额和模型状态槽。
      * @param prefillEnd 本代提示词及重算历史的结束位置，用于下一步增长预留。
+     * @param owner 本轮唯一允许扣减该请求 KV 的卡，普通 TP 为空。
      */
-    void Debit(uint32_t start, uint32_t count, uint32_t capacity, bool newcomer, uint32_t prefillEnd = 0) {
+    void Debit(uint32_t start, uint32_t count, uint32_t capacity, bool newcomer, uint32_t prefillEnd = 0,
+               std::optional<size_t> owner = std::nullopt) {
+        CheckOwner(owner);
         const uint32_t extra = newcomer ? 1 : 0;
-        const AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
-        if ((newcomer ? (start != restored || !count) : restored != 0) ||
-            !(newcomer ? Available() : Spendable()).Fits(need))
+        AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
+        auto available = newcomer ? Available() : Spendable();
+        if (owner) available.pages = newcomer ? experts[*owner].Available() : experts[*owner].remaining;
+        if ((newcomer ? (start != restored || !count) : restored != 0) || !available.Fits(need))
             throw std::logic_error("generation budget exceeded");
         if (prefillEnd > capacity ||
             (count && start < prefillEnd && rules.Largest(start, prefillEnd, count) != count))
             throw std::logic_error("invalid Prefill budget debit");
         const auto growth = Growth(start + count, capacity, prefillEnd);
+        if (owner) {
+            auto &local = experts[*owner];
+            local.remaining -= need.pages;
+            local.scheduled += need.pages;
+            local.growth += growth;
+            need.pages = 0;
+        } else {
+            appended += need.pages;
+            reserved += growth;
+        }
         free.Withhold(need);
-        appended += need.pages;
         restored = 0;
-        reserved += growth;
     }
 
     /**
@@ -306,7 +376,7 @@ public:
      * @return 已额外扣账的 K。零表示保留已安排的一步普通 Decode。
      */
     uint32_t ExtendDecode(uint32_t start, uint32_t capacity, uint32_t limit) {
-        if (start >= capacity || overlap || restored || free.tokens == limits.tokens)
+        if (!experts.empty() || start >= capacity || overlap || restored || free.tokens == limits.tokens)
             throw std::logic_error("missing basic decode debit");
         const uint32_t end = start + 1;
         uint32_t upper = std::min({limit, free.tokens, capacity - end});
@@ -339,19 +409,30 @@ public:
 
     /** 提交前撤回尚未发出的计算。保留旧页、并发名额和模型状态槽，直到本卡确认归还。 */
     void Withdraw(uint32_t start, uint32_t count, uint32_t capacity, uint32_t prefillEnd = 0,
-                  uint32_t drafts = 0) {
+                  uint32_t drafts = 0, std::optional<size_t> owner = std::nullopt) {
+        CheckOwner(owner);
         if (start > capacity || count > capacity - start ||
             (drafts ? (start < prefillEnd || uint64_t(drafts) + 1 != count) : count > chunk))
             throw std::logic_error("invalid generation budget range");
         const auto pages = pool.Additional(start, count);
         const auto growth = Growth(start + count, capacity, prefillEnd);
-        if (!count || count > limits.tokens - free.tokens || pages > limits.pages - free.pages ||
-            pages > appended || growth > reserved)
+        if (!count || count > limits.tokens - free.tokens)
             throw std::logic_error("invalid generation budget withdrawal");
+        if (owner) {
+            auto &local = experts[*owner];
+            if (drafts || pages > local.scheduled || growth > local.growth)
+                throw std::logic_error("invalid expert withdrawal");
+            local.remaining += pages;
+            local.scheduled -= pages;
+            local.growth -= growth;
+        } else {
+            if (pages > limits.pages - free.pages || pages > appended || growth > reserved)
+                throw std::logic_error("invalid generation budget withdrawal");
+            free.pages += pages;
+            appended -= pages;
+            reserved -= growth;
+        }
         free.tokens += count;
-        free.pages += pages;
-        appended -= pages;
-        reserved -= growth;
     }
 };
 

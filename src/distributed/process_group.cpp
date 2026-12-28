@@ -1997,14 +1997,20 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
         const auto owner = impl->expertOwners.find(cmd.key.uuid);
         auto rank = target.value_or(impl->expertCursor);
         if (!target && !begin && owner != impl->expertOwners.end()) rank = owner->second.first;
-        if (!target && begin && !impl->options.expertRoundRobin) {
-            // 等待队列归调度器统一持有，准入前没有分配到各卡的排队请求。
+        if (!cmd.expertEligible.empty() && (!begin || target || cmd.expertEligible.size() != world))
+            throw std::invalid_argument("invalid expert eligibility");
+        if (!target && begin) {
+            // 等待队列归调度器统一持有。仅在本轮确实能容纳首块的卡中比较负载，同分按游标轮转。
             std::vector<size_t> active(world);
             for (const auto &entry : impl->expertOwners) ++active.at(entry.second.first);
-            for (size_t i = 1; i < world; ++i) {
+            rank = world;
+            for (size_t i = 0; i < world; ++i) {
                 const auto other = (impl->expertCursor + i) % world;
-                if (active[other] < active[rank]) rank = other;
+                if (!cmd.expertEligible.empty() && !cmd.expertEligible[other]) continue;
+                if (rank == world || active[other] < active[rank]) rank = other;
+                if (impl->options.expertRoundRobin) break;
             }
+            if (rank == world) throw std::invalid_argument("no eligible expert worker");
         }
         if (begin) {
             if (owner != impl->expertOwners.end())

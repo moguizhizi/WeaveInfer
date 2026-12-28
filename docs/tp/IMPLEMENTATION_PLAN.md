@@ -1942,3 +1942,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 模型工厂](../../tools/weaveinfer/util.py)按[普通 DP 设备规划](../../tools/weaveinfer/parallel_config.py)拆分有序逻辑卡号。[副本池](../../tools/weaveinfer/process_dp.py)逐组发起启动，核对模型配置、组内 TP 规模、常驻批处理、容量、取消和流式能力，默认负载策略另需版本 2 页统计。任何副本首次启动失败均关闭整个池。重建仅替换失联组。
 - [Python TP 适配器](../../tools/weaveinfer/process_tp.py)沿用文本配置和真实设备顺序，按分配的设备列表启动独立的 [C++ 协调器](../../tools/src/tp_generate.cpp)。组内复用 [Qwen3.5 C++ 执行器](../../src/distributed/qwen35_executor.cpp)及其 CUDA 计算路径，组间不交换权重和 KV。未改动算子、MoE 入口或默认后端。
 - [启动与请求模拟](../../test/distributed/run_qwen35_dp.py)使用 --qwen35-dp-only --fixtures-only，核对[入口与分组](../../project/TODO.md#tp-04ahc)。真实加载另需核对[逐副本分片覆盖](../../project/TODO.md#tp-04ah)和实际生成。策略适用范围见[普通 DP 说明](../dp/README.md)。
+
+<a id="dense-dp-batch"></a>
+
+### 7.37 稠密普通 DP 的同副本并发转交
+
+- [Python HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)在全组支持并发时使用已有的直接转发路径。所有副本共用未结束请求上限，透明传递服务 UUID、经过授权的优先级和共同支持的原始截止时间。线程创建失败或提交前拒绝时撤销预约。
+- [Python 副本池](../../tools/weaveinfer/process_dp.py)对每张预约分别记账。等待数是入口尚未交接的预约数，运行数是已取得执行资格并等待收尾的调用数。按预约号归还，同一副本最后一项收尾后才允许维护或重建。已移交的调用在失联时中断，不向其他副本重放。
+- [Python TP 适配器](../../tools/weaveinfer/process_tp.py)复用本组并发会话和取消协议。请求的最低驻留量、准入顺序、每轮资源与混合批次仍由各组 [C++ 调度器](../../src/distributed/generation_round.cpp)决定。兼容副本保留单请求串行交接。
+- [Python 并发模拟](../../test/distributed/run_qwen35_dp_batch.py)通过 --qwen35-dp-batch-only --fixtures-only 运行，见[转交回归](../../project/TODO.md#tp-04ahd)。真实多副本组批和生成另列[原生执行](../../project/TODO.md#tp-04ahe)。

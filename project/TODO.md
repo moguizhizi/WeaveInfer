@@ -880,6 +880,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AHa](#tp-04aha) | [常驻会话 KV 页负载协议](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | Python 会话接入版本 2 | 17/17 后台模拟通过 | 验收成功 | 仅握手、流式反馈与拒绝路径 |
 | [TP-04AHb](#tp-04ahb) | [常驻批次活动页核算](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | C++ 已接入并补主机断言 | 待编译及运行 | 未验收 | 核实批内占用、共享页去重与归还次序 |
 | [TP-04AHc](#tp-04ahc) | [Qwen3.5 稠密普通 DP 入口与分组](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp) | Python 工厂、会话和路由接入 | 15/15 后台模拟通过 | 验收成功 | 含启动失败清理和独立副本重建，不含 GPU 加载 |
+| [TP-04AHd](#tp-04ahd) | [稠密 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | Python 入口与副本池已接入 | 13/13 后台模拟通过 | 验收成功 | 核对在途数、逆序应答、取消、故障和权限 |
+| [TP-04AHe](#tp-04ahe) | [稠密 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | 多副本独立交接已接入 | 待实机验证 | 未验收 | 分别检查每个副本实际收到多请求批次和逐请求输出 |
 | [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认 TP=1 时各卡完整复制路由专家以外的权重，待实现 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
 | [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 沿用公共框架分工，待接入进程后端 | 待验证 | 未验收 | 核对公共流程与模型专有前向分离，图和固定缓冲区归属本卡模型实例 |
@@ -4198,6 +4200,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ahc"></a>
 
 **TP-04AHc｜Qwen3.5 稠密普通 DP 入口与分组**　2026-12-28 的 `20261228T052351Z_qwen35_dp_7a0716df` 覆盖 DP2×TP1、DP2×TP2、DP4×TP1、轮转和负载分发、嵌套词表、流式输出、前缀恢复及清理、设备错配和容量能力拒绝、组长失联后重建。核对模拟进程组的实际 PID 与退出，首次存档和重建记录分别核对。同期另有 16 组 349 项入口与兼容模拟通过。真实权重按 [TP-04AH](#tp-04ah) 单独检查。
+
+<a id="tp-04ahd"></a>
+
+**TP-04AHd｜稠密 DP 同副本并发转交**　2026-12-28 的 `20261228T052931Z_qwen35_dp_batch_6c3e811d` 使用两个独立模拟进程组。每组收到两个提交后才逆序答复，逐次核对 UUID、绝对时限、授权优先级、输出、活动页、在途数及服务总上限。另覆盖单项取消、同组失联后两个请求中断而另一组继续执行、转发线程创建失败回收预约等。同期 17 组 364 项兼容回归通过。
+
+<a id="tp-04ahe"></a>
+
+**TP-04AHe｜稠密 DP 实机批次执行**　分别使用两个单卡副本和两个双卡副本，从正式服务并发提交，核实每组原生执行计划中有多个请求、保持请求隔离、每次生成结果满足项目准确性标准，结束后各组独立回到空闲。仅模拟端收齐两次提交不能证明原生组批。
 
 <a id="tp-04ah1"></a>
 

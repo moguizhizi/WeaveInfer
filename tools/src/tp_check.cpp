@@ -1333,13 +1333,15 @@ ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &lo
  * 在四条套接字上执行正式恢复交换。前三张卡必须先收到可用批次，最后一张卡才会发出初始化回执。
  * @param begin 由正式抢占后产生的第二代初始化指令。
  * @param plans 前缀恢复期间只有独立任务，从零重算可带首块。
+ * @param mode 在恢复重试用例中指定需模拟的位置失效、通信错误或同批共享来源。
  * @param mismatch 最后一个恢复位置与其余卡不一致。
  * @param stale 最后一个批次回执沿用上一条指令的序号。
  * @param report 保留在最后一张卡确认前收到任务的真实连接序号。
  * @return 正式协议解码结果。任何等待顺序错误均在有界期限内失败。
  */
 RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
-                                            bool mismatch, bool stale, json11::Json::object &report) {
+                                            const std::string &mode, bool mismatch, bool stale,
+                                            json11::Json::object &report) {
     using namespace protocol;
     using namespace std::chrono_literals;
     std::vector<std::unique_ptr<SessionPair>> channels;
@@ -1363,6 +1365,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
 
     json11::Json::array early;
     const bool restart = !begin.restoreLimit;
+    const bool retry = mode.rfind("tp_retry_", 0) == 0;
     const std::vector<int> order = restart ? std::vector<int>{0, 3, 1, 2} : std::vector<int>{2, 0, 1, 3};
     for (int rank : order) {
         const int fd = channels[rank]->fds[1];
@@ -1370,6 +1373,10 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
         Require(!TryReceive(fd, unsolicited), "sent before local confirmation");
         ExecutorReply local{64};
         local.computed = restart ? 0 : (rank == order.back() && mismatch ? 256 : 512);
+        if (retry && rank == 1) {
+            local.declinedPrefix = local.computed;
+            local.computed = 0;
+        }
         local.usage.pages = local.computed / 128;
         local.usage.slots = 1;
         Send(fd, {Kind::ExecutorReply, watch.session, 51, EncodeReply(begin, local, rank)}, deadline);
@@ -1392,8 +1399,62 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
              deadline);
     }
     report["early_ranks"] = early;
-    auto result = transaction.get();
-    Require(sequence == 52, "wrong restore command sequence");
+    json11::Json::array limits;
+    if (retry && !stale) {
+        // 独立批次不能再次出现。每张卡仅接收带相同代次的缩短指令，第二次故障换一张卡。
+        const bool twice = mode == "tp_retry_cold";
+        for (uint32_t i = 0; i < (twice ? 2u : 1u); ++i) {
+            const uint64_t serial = 53 + i;
+            const uint32_t position = i ? 256 : 512;
+            for (int rank : order) {
+                const auto fd = channels[rank]->fds[1];
+                const auto frame = Receive(fd, deadline);
+                Validate(frame, Kind::ExecutorCommand, watch.session, serial);
+                const auto next = DecodeCommand(frame.payload);
+                Require(next.op == ExecutorOp::BeginRequest && next.key == begin.key && next.prompt.empty() &&
+                        next.retryPrefix == position && next.restoreLimit == position - 128 &&
+                        next.restorePages == next.restoreLimit / 128, "invalid reduced restore frame");
+                if (rank == order.front()) {
+                    limits.emplace_back(int(next.restoreLimit));
+                    report["retry_limits"] = limits;
+                }
+
+                ExecutorReply local{64};
+                local.computed = i ? 0 : 256;
+                if (twice && !i && rank == 0) {
+                    local.declinedPrefix = 256;
+                    local.computed = 0;
+                }
+                if (mode == "tp_retry_mismatch" && rank == order.back()) local.computed = 128;
+                if (mode == "tp_retry_shared") {
+                    // 独立批次恰好发布本次领取的两页。控制端须先验证该批，再接受共享来源。
+                    local.sharedPages = 2;
+                    local.sharedWith = {plans.front().key};
+                }
+                local.usage = {local.computed / 128, 1, 0};
+                const bool wrong = mode == "tp_retry_stale" && rank == order.back();
+                Send(fd, {Kind::ExecutorReply, watch.session, wrong ? serial - 1 : serial,
+                          EncodeReply(next, local, rank)}, deadline);
+            }
+        }
+    }
+
+    auto drained = [&] {
+        Require(sequence == 52 + limits.size(), "wrong restore command sequence");
+        for (const auto &pair : channels) {
+            Message extra{};
+            Require(!TryReceive(pair->fds[1], extra), "duplicate batch after recovery");
+        }
+    };
+    RestoreBatchReply result;
+    try {
+        result = transaction.get();
+    } catch (...) {
+        drained();
+        throw;
+    }
+    drained();
+    Require(result.retried == retry, "incorrect retry marker");
     return result;
 }
 
@@ -1408,19 +1469,25 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     constexpr size_t world = 4;
     const bool restart = mode.rfind("tp_recompute_", 0) == 0;
     const bool split = mode == "tp_recompute_split" || mode == "tp_recompute_split_cancel";
-    const bool paired = mode.rfind("deadline_restore_peer_", 0) == 0 || mode == "tp_recompute_peer";
+    const bool retry = mode.rfind("tp_retry_", 0) == 0;
+    const bool shared = mode == "tp_retry_shared";
+    const bool failedRetry = mode == "tp_retry_mismatch" || mode == "tp_retry_stale";
+    const bool paired = retry || mode.rfind("deadline_restore_peer_", 0) == 0 || mode == "tp_recompute_peer";
     const uint32_t boundary = restart ? 1024 : 512;
     const uint32_t firstCount = split ? boundary - 1 : boundary + 1;
-    const bool cancelPeer = mode == "deadline_restore_peer_discard";
-    const bool stale = mode == "deadline_restore_peer_stale" || mode == "tp_recompute_stale";
+    const auto restored = retry ? (mode == "tp_retry_cold" ? 0u : 256u) : boundary;
+    const bool cancelPeer = mode == "deadline_restore_peer_discard" || mode == "tp_retry_discard";
+    const bool stale = mode == "deadline_restore_peer_stale" || mode == "tp_recompute_stale" ||
+                       mode == "tp_retry_batch_stale";
     const bool cancel = mode == "deadline_restore_cancel" || mode == "deadline_restore_peer_cancel" ||
-                        mode == "tp_recompute_cancel" || mode == "tp_recompute_split_cancel";
+                        mode == "tp_recompute_cancel" || mode == "tp_recompute_split_cancel" || mode == "tp_retry_cancel";
     const bool timeout = mode == "deadline_restore_timeout";
     const bool missing = mode == "deadline_restore_missing";
     const bool mismatch = mode == "deadline_restore_mismatch" || mode == "deadline_restore_peer_mismatch";
     Require(mode == "deadline_restore_ok" || mode == "deadline_restore_peer_ok" || cancel || timeout ||
             missing || mismatch || stale || cancelPeer || split || mode == "tp_recompute_ok" ||
-            mode == "tp_recompute_peer", "unknown restore case");
+            mode == "tp_recompute_peer" || mode == "tp_retry_short" || mode == "tp_retry_cold" ||
+            shared || failedRetry, "unknown restore case");
 
     std::map<uint32_t, uint64_t> allocations;
     std::map<uint32_t, GenerationResult> results;
@@ -1452,6 +1519,8 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
                         "unexpected preemption");
                 preempted = true;
             } else Require(cmd.op == ExecutorOp::EndRequest, "synchronous begin");
+            if (shared && (id == 2 || id == 7) && allocations.count(7) && allocations.count(2))
+                reply.sharedPages = 2;
             allocations.erase(id);
         }
         return ReplicaControl(cmd, reply, world);
@@ -1470,7 +1539,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
                     allocations.emplace(2, 2).second, "unexpected paired initialization");
             Require(plans.size() == size_t(paired) + size_t(restart), "wrong readmission batch size");
             if (paired) Require(number(plans.front()) == 7 && plans.front().step == 1 && !plans.front().start &&
-                                plans.front().count == 1, "incorrect independent batch");
+                                plans.front().count == (shared ? 256u : 1u), "incorrect independent batch");
             if (restart) {
                 const auto &first = plans.back();
                 Require(first.key == cmd.key && !first.start && first.phase == Phase::Prefill &&
@@ -1492,9 +1561,10 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
             Require(allocations.at(id) == cmd.key.generation && id != 3 && id != 6 && id != 7, "invalid batch membership");
             if (cmd.key.generation == 2) {
                 Require(id == 2 && acknowledged && !cancel && !timeout && !resumed && (!restart || split) &&
-                        cmd.start == (split ? firstCount : boundary) && cmd.count == (split ? 2u : 1u) &&
+                        cmd.start == (split ? firstCount : restored) && cmd.count == (split ? 2u : boundary + 1 - restored) &&
                         cmd.step == 3, "invalid restored continuation");
                 resumed = true;
+                if (retry) report["resume_count"] = int(cmd.count);
             }
             ExecutorReply reply{64};
             reply.computed = cmd.start + cmd.count;
@@ -1521,8 +1591,10 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
         options.maxNewTokens = id <= 2 ? 3 : 1;
         const auto deadline = id == 6 ? Clock::now() : id == 2 ? due : Clock::time_point::max();
         const RequestPriority priority(id == 7 ? "-1" : "0");
+        const bool source = shared && id == 7;
+        const auto length = id == 1 ? 2047 - boundary : id == 2 ? boundary - 1 : source ? 256u : 1u;
         generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
-                           std::vector<uint32_t>(id == 1 ? 2047 - boundary : id == 2 ? boundary - 1 : 1, id), options, priority, deadline);
+                           std::vector<uint32_t>(length, source ? 2u : id), options, priority, deadline);
     };
     events.cancelled = [&](uint32_t id) {
         return interrupted && ((id == 2 && cancel) || (id == 7 && cancelPeer));
@@ -1556,7 +1628,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
         if (restore && (paired || restart)) {
             Require(!dispatched.empty(), "missing readmission batch");
             try {
-                combined.set_value(CheckIndependentExchange(cmd, dispatched, mismatch, stale, report));
+                combined.set_value(CheckIndependentExchange(cmd, dispatched, mode, mismatch, stale, report));
                 acknowledged = true;
             } catch (...) {
                 combined.set_exception(std::current_exception());
@@ -1598,10 +1670,17 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
         if (point != BudgetPoint::Candidate || id != 4) return;
         const bool stopped = cancel || timeout;
         const uint32_t extra = paired ? 1 : 0;
-        const auto charged = restart ? firstCount : (stopped ? 0u : 1u);
-        const auto pages = restart ? (firstCount + 127) / 128 : (stopped ? 4u : 5u);
+        const auto charged = restart ? firstCount : (stopped ? 0u : boundary + 1 - restored);
+        const auto pages = restart ? (firstCount + 127) / 128 : (stopped ? restored / 128 : 5u);
+        // 已共享的两页由独立请求首次领取，恢复不重复计费。
+        const auto peerTokens = shared ? 256u : extra;
+        const auto extraPages = shared ? 0u : extra;
+        if (retry) {
+            report["remaining_tokens"] = int(room.tokens);
+            report["remaining_pages"] = int(room.pages);
+        }
         Require(acknowledged && room.slots == 2 - extra && room.stateSlots == 2 - extra &&
-                room.tokens == 2048 - charged - extra && room.pages == 16 - pages - extra,
+                room.tokens == 2048 - charged - peerTokens && room.pages == 16 - pages - extraPages,
                 "unconfirmed resource reuse or incorrect token charge");
         budgetChecked = true;
     };
@@ -1609,15 +1688,15 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
         generation.Advance(events);
     } catch (const std::runtime_error &error) {
         const std::string expected = stale && restart ? "rank 2: process TP session/sequence mismatch" :
-                                     stale ? "rank 3: process TP session/sequence mismatch" :
+                                     (stale || mode == "tp_retry_stale") ? "rank 3: process TP session/sequence mismatch" :
                                      missing ? "incomplete TP control replies" :
                                                "rank=3 inconsistent TP control progress";
-        Require((missing || mismatch || stale) && error.what() == expected && interrupted && !acknowledged &&
+        Require((missing || mismatch || stale || failedRetry) && error.what() == expected && interrupted && !acknowledged &&
                 !resumed && allocations.count(2) && !results.count(2) && !results.count(7), "unsafe partial recovery");
         report["failure"] = error.what();
         return;
     }
-    Require(!missing && !mismatch && !stale && interrupted && acknowledged && budgetChecked && results.count(4) &&
+    Require(!missing && !mismatch && !stale && !failedRetry && interrupted && acknowledged && budgetChecked && results.count(4) &&
             generation.NextWaiting() == 5 && !results.count(5), "unexpected admission during restore");
     if (paired) {
         const auto &peer = results.at(7);
@@ -1633,7 +1712,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     const auto &result = results.at(2);
     const std::vector<uint32_t> expected = stopped ? std::vector<uint32_t>{17, 18} : std::vector<uint32_t>{17, 18, 19};
     Require(resumed == (!stopped && (!restart || split)) && result.tokenIds == expected &&
-            result.restoredTokens == ((restart || stopped) ? 0u : boundary)
+            result.restoredTokens == ((restart || stopped) ? 0u : restored)
             && result.finishReason == (cancel ? "cancelled" : timeout ? "timeout" : "length"), "bad restore output");
     generation.RequireIdle();
     generation.Unload();
@@ -2230,6 +2309,15 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         if (mode.rfind("flow_", 0) == 0) preemption_check::CheckFlow(mode, report, ReplicaControl);
         else preemption_check::CheckPlan(mode, report);
         Require(OpenFdCount() == baseline, "preemption check leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("tp_retry_", 0) == 0) {
+        Require(options.controlOnly, "retry checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "TP4 prefix retry after independent batch; no tensor output";
+        CheckRestoreWait(caseName, report);
+        Require(OpenFdCount() == baseline, "prefix retry leaked descriptors");
         report["reaped"] = true;
         return;
     }

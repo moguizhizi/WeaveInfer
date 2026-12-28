@@ -1,4 +1,6 @@
 #include "distributed/process_allreduce.h"
+#include "worker_cuda.h"
+#include "worker_nccl.h"
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -24,11 +26,11 @@ static_assert(kDataOffset + kMaxElements * sizeof(float) <= kAllocation, "IPC pa
 
 /** CUDA/NCCL 失败交由 worker 的退出路径回收；不继续使用半初始化通信器。 */
 void Cuda(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(std::string("process AllReduce CUDA: ") + cudaGetErrorString(status));
+    RequireWorkerCuda(status, "process AllReduce CUDA");
 }
 /** NCCL 错误必须终止整组，不能在单个 rank 上重试同一次集体操作。 */
 void Nccl(ncclResult_t status) {
-    if (status != ncclSuccess) throw std::runtime_error(std::string("process AllReduce NCCL: ") + ncclGetErrorString(status));
+    RequireNccl(status, "process AllReduce NCCL");
 }
 
 /** 系统作用域 acquire/release；仅在通过 SM70+ 与 P2P 能力检查后执行。 */

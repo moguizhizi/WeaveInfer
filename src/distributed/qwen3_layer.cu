@@ -3,6 +3,8 @@
 #include "distributed/qwen3_layer.h"
 #include "distributed/sm70_expert_gemm.h"
 #include "process_protocol.h"
+#include "worker_cuda.h"
+#include "worker_nccl.h"
 #include "worker_forward_trace.h"
 #include "qwen_moe_qkv.cuh"
 #include "qwen_moe_trace.cuh"
@@ -55,9 +57,7 @@ __global__ void Embed(const uint32_t *ids, const half *embedding, half *x, int c
 }
 
 void Cuda(cudaError_t result) {
-    if (result != cudaSuccess) {
-        throw std::runtime_error(std::string("Qwen3 layer CUDA: ") + cudaGetErrorString(result));
-    }
+    RequireWorkerCuda(result, "Qwen3 layer CUDA");
 }
 void Blas(cublasStatus_t result) {
     if (result != CUBLAS_STATUS_SUCCESS) {
@@ -86,9 +86,7 @@ __global__ void PackMoeQkv(const half *q, const half *k, const half *v, half *qk
 }
 
 void Nccl(ncclResult_t result) {
-    if (result != ncclSuccess) {
-        throw std::runtime_error(std::string("Qwen3 layer NCCL: ") + ncclGetErrorString(result));
-    }
+    RequireNccl(result, "Qwen3 layer NCCL");
 }
 
 /**

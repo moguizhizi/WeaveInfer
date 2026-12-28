@@ -31,6 +31,7 @@
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
 #include "distributed/worker_collective.h"
+#include "distributed/worker_cuda.h"
 #include "tp_sum_trace.h"
 #include "weight_trace.h"
 #include "distributed/executor_protocol.h"
@@ -733,7 +734,12 @@ struct DeviceRuntime {
 
     void CheckHealth() {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        if (!controlOnly) weaveinfer::distributed::ConfirmWorkerCollective(comm);
+        if (!controlOnly) {
+            // 心跳和既有检查点只探测本卡，不阻塞在途工作。其他错误禁止再报告就绪。
+            const auto status = cudaStreamQuery(stream);
+            if (status != cudaErrorNotReady) weaveinfer::distributed::RequireWorkerCuda(status, "CUDA worker stream");
+            weaveinfer::distributed::ConfirmWorkerCollective(comm);
+        }
 #endif
     }
 };

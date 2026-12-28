@@ -1,4 +1,5 @@
 #include "executor_sampling.h"
+#include "worker_cuda.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -144,7 +145,7 @@ __global__ void SelectCandidate(const uint64_t *sorted, double *weights, uint32_
 
 /** 设备错误交给 Worker，禁止继续使用未经确认的 ID。 */
 void Check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    RequireWorkerCuda(status, "CUDA sampling");
 }
 } // namespace
 

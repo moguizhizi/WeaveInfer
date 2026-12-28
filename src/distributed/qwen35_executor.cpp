@@ -16,6 +16,8 @@
 #include "vocabulary_embedding.h"
 #include "weight_transfer.h"
 #include "worker_collective.h"
+#include "worker_cuda.h"
+#include "executor_result.h"
 #include "worker_forward_trace.h"
 #include "worker_prefix.h"
 #include "worker_host_prefix.h"
@@ -712,8 +714,9 @@ class DenseExecutor final : public IModelExecutor {
                                      cudaMemcpyDeviceToDevice, cudaStreamPerThread);
             if (status != cudaSuccess) break;
         }
-        if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess || status != cudaSuccess)
-            throw std::runtime_error("Qwen3.5 snapshot transfer failed");
+        const auto done = cudaStreamSynchronize(cudaStreamPerThread);
+        RequireWorkerCuda(status, "Qwen3.5 snapshot transfer failed");
+        RequireWorkerCuda(done, "Qwen3.5 snapshot completion failed");
         return true;
     }
 
@@ -1210,14 +1213,13 @@ public:
             std::string reason = "LOAD_FAILED gpu=" + std::to_string(p.parallel.device) +
                                  " rank=" + std::to_string(p.parallel.rank) + " " + e.what();
             // 读取线程已全部退出。若无法确认设备静止，禁止析构复用，交给故障 Worker 退出时销毁。
-            if (loaded) {
-                const auto status = cudaDeviceSynchronize();
-                if (status != cudaSuccess) {
-                    loaded.release();
-                    reason += std::string("; device access unconfirmed: ") + cudaGetErrorString(status);
-                }
+            const auto status = loaded ? cudaDeviceSynchronize() : cudaSuccess;
+            if (status != cudaSuccess) {
+                loaded.release();
+                reason += std::string("; device access unconfirmed: ") + cudaGetErrorString(status);
             }
-            return ExecutorError{Code::LOAD_FAILED, Scope::Worker, std::move(reason)};
+            auto error = sync_worker::DeviceError(e, {Code::LOAD_FAILED, Scope::Worker, std::move(reason)});
+            return sync_worker::IsolatedError(std::move(error), int(status));
         }
     }
 
@@ -1250,8 +1252,8 @@ public:
             const auto status = cudaDeviceSynchronize();
             if (status != cudaSuccess || !CheckOwnership(true)) {
                 isolated = true;
-                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
-                                     "unconfirmed prefix ownership before rollback", p.key, int(status)};
+                return sync_worker::IsolatedError({Code::RESOURCE_UNKNOWN, Scope::Worker,
+                    "unconfirmed prefix ownership before rollback", p.key}, int(status));
             }
             const auto retired = old.handle;
             active.erase(it);
@@ -1306,7 +1308,8 @@ public:
                 isolated = true;
                 const auto status = cudaDeviceSynchronize();
                 if (uncertain || status != cudaSuccess) next.release();
-                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what(), key, int(status)};
+                auto error = sync_worker::DeviceError(e, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what(), key});
+                return sync_worker::IsolatedError(std::move(error), int(status));
             }
         }
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
@@ -1441,21 +1444,21 @@ private:
      * 禁止续算、按旧页数确认归还或导出前缀，交由现有进程组故障路径回收。
      * @param req 出错的请求上下文，仍持有本代次全部描述符。
      * @param item 失效的输入段，不计入已确认长度。
-     * @param code 原始故障分类，设备访问无法确认时升级为资源未知。
-     * @param reason 原始诊断。
-     * @return 交给批次完成句柄的 Worker 级错误，不交付分数。
+     * @param error 首次失败的分类、原生码和诊断。后续设备同步只补充清理证据。
+     * @return 交给批次完成句柄的 Worker 或通信组错误，不交付分数。
      */
-    ExecutorError Isolate(const Request &req, const BatchItem &item, Code code, const char *reason) {
+    ExecutorError Isolate(const Request &req, const BatchItem &item, ExecutorError error) {
         isolated = true;
         const auto status = cudaDeviceSynchronize();
-        if (status != cudaSuccess) code = Code::RESOURCE_UNKNOWN;
         std::ostringstream message;
-        message << reason << " context=" << req.handle << " generation=" << item.key.generation
+        message << error.message << " context=" << req.handle << " generation=" << item.key.generation
                 << " start=" << item.start << " count=" << item.count
                 << " confirmed=" << req.position.Confirmed()
                 << " usable=" << req.position.UsableAt(item.start) << " isolated=" << isolated;
         if (status != cudaSuccess) message << " device=" << cudaGetErrorString(status);
-        return ExecutorError{code, Scope::Worker, message.str(), item.key, int(status)};
+        error.message = message.str();
+        error.key = item.key;
+        return sync_worker::IsolatedError(std::move(error), int(status));
     }
 
     /**
@@ -1550,15 +1553,14 @@ private:
                         scores.Resize({int(rows), int(plan.vocabCount)});
                         scores.Allocate();
                     }
-                    if (!scores.cudaData ||
-                        cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
-                                        logits.cudaData, sizeof(float) * plan.vocabCount, cudaMemcpyDeviceToDevice,
-                                        cudaStreamPerThread) != cudaSuccess)
-                        throw std::runtime_error("cannot assemble batch logits");
+                    if (!scores.cudaData) throw std::runtime_error("cannot assemble batch logits");
+                    RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
+                                                       logits.cudaData, sizeof(float) * plan.vocabCount,
+                                                       cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+                                      "cannot assemble batch logits");
                 }
                 if (pending) return;
-                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
-                    throw std::runtime_error("CUDA forward failure");
+                RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
                 embedding->Check();
 
                 // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
@@ -1613,10 +1615,12 @@ private:
             if (pending) return std::nullopt;
             req.position.Confirm(end);
             if (prefixes) PublishPrefix(req, item, before);
+        } catch (const ExecutorFailure &e) {
+            return Isolate(req, item, e.detail);
         } catch (const std::exception &e) {
-            return Isolate(req, item, failureCode, e.what());
+            return Isolate(req, item, {failureCode, Scope::Worker, e.what()});
         } catch (...) {
-            return Isolate(req, item, Code::RESOURCE_UNKNOWN, "unknown Qwen3.5 forward failure");
+            return Isolate(req, item, {Code::RESOURCE_UNKNOWN, Scope::Worker, "unknown Qwen3.5 forward failure"});
         }
 
         if (forwardTrace) *forwardTrace << item.start << ' ' << item.count << ' ' << trace.visited << '\n';
@@ -1691,7 +1695,8 @@ private:
             return std::nullopt;
         }
         if (status != cudaSuccess)
-            return Isolate(req, item, Code::COMPUTE_FAILED, cudaGetErrorString(status));
+            return Isolate(req, item, {Code::COMPUTE_FAILED, Scope::Worker, cudaGetErrorString(status),
+                                       item.key, int(status)});
 
         const auto end = item.start + item.count;
         Code failure = Code::COMPUTE_FAILED;
@@ -1713,10 +1718,12 @@ private:
                              static_cast<unsigned long long>(req.handle),
                              static_cast<unsigned long long>(item.key.generation), tail->start, item.start, end,
                              int(tail->waited));
+        } catch (const ExecutorFailure &e) {
+            return Isolate(req, item, e.detail);
         } catch (const std::exception &e) {
-            return Isolate(req, item, failure, e.what());
+            return Isolate(req, item, {failure, Scope::Worker, e.what()});
         } catch (...) {
-            return Isolate(req, item, Code::RESOURCE_UNKNOWN, "unknown Qwen3.5 completion failure");
+            return Isolate(req, item, {Code::RESOURCE_UNKNOWN, Scope::Worker, "unknown Qwen3.5 completion failure"});
         }
 
         tail.reset();
@@ -2021,8 +2028,12 @@ public:
     Result<Done> UnloadModel() override {
         if (!active.empty() || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "model still in use"};
         if (!model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model not loaded"};
-        if (cudaDeviceSynchronize() != cudaSuccess)
-            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
+        const auto status = cudaDeviceSynchronize();
+        if (status != cudaSuccess) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed",
+                                 std::nullopt, int(status)};
+        }
         if (host) host->Clear();
         host.reset();
         device = -1;

@@ -3,6 +3,9 @@
 
 namespace weaveinfer::distributed {
 
+/** 本卡已完成回执的候选保留期（毫秒）。启用重试时操作总时限必须严格小于此值。 */
+inline constexpr int kReleaseHistoryMs = 60000;
+
 /**
  * 进程组内一次只读查询或归还的有界重试配置。启动后固定，两个操作分别配置。
  * 间隔和次数同时为零时保持原协议。总时限沿用本组操作超时，不能靠重发延长。
@@ -18,7 +21,7 @@ struct ControlRetryPolicy {
      */
     bool Valid(int timeoutMs) const {
         if (!intervalMs && !retries) return timeoutMs > 0;
-        return intervalMs && retries && timeoutMs > 0 && timeoutMs < 60000 &&
+        return intervalMs && retries && timeoutMs > 0 && timeoutMs < kReleaseHistoryMs &&
                uint64_t(intervalMs) * retries < uint64_t(timeoutMs);
     }
 };

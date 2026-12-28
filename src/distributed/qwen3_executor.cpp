@@ -1,6 +1,7 @@
 #include "qwen3_executor.h"
 #include "distributed/qwen3_generation.h"
 #include "fastllm.h"
+#include "release_history.h"
 #include <algorithm>
 #include <climits>
 
@@ -26,7 +27,7 @@ class Qwen3Executor final : public IModelExecutor {
     RuntimeOptions options;                       ///< 加载后固定的页长、前缀和图选项。
     ModelInfo model;                              ///< 本 Rank 的词表及逻辑页容量。
     std::optional<Request> current;                ///< 旧 TP 协议同时只允许一条活动请求。
-    std::optional<ReleaseInfo> released;           ///< 保留最近一次成功收尾确认，用于重复指令。
+    ReleaseHistory released;                      ///< 各代次已完成的本卡回执，卸载时脱离本实例。
     ContextRef serial{};                          ///< 实例内递增的上下文编号，零无效。
     bool isolated{};                              ///< 设备失败后禁止复用，交由进程组隔离。
 
@@ -100,7 +101,7 @@ public:
         if (p.accepted) return reject(Code::UNSUPPORTED, "Qwen3 compatibility path cannot replay generated history");
         if (current) return reject(current->begin.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
                                    "Qwen3 request already active");
-        if (released && p.key.uuid == released->key.uuid && p.key.generation <= released->key.generation)
+        if (released.AlreadyReleased(p.key))
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
             p.input->size() > p.capacityTokens || p.capacityTokens > io.weights->ContextLimit() ||
@@ -186,7 +187,7 @@ public:
     Completion<ReleaseInfo> EndRequest(EndParams p) override {
         if (p.reason == FinishReason::NONE)
             return Completion<ReleaseInfo>(ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing reason", p.key});
-        if (released && released->key == p.key) return Completion<ReleaseInfo>(*released);
+        if (auto found = released.Find(p.key)) return Completion<ReleaseInfo>(found->info);
         if (auto error = Check(p.key)) return Completion<ReleaseInfo>(*error);
         try {
             Layer().EndRequest();
@@ -194,9 +195,14 @@ public:
             isolated = true;
             return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker, e.what(), p.key});
         }
-        released = ReleaseInfo{p.key, {{current->begin.contextPool, current->begin.context}}, {}};
+        ReleaseInfo info{p.key, {{current->begin.contextPool, current->begin.context}}, {}};
         current.reset();
-        return Completion<ReleaseInfo>(*released);
+        if (!released.Remember(info)) {
+            isolated = true;
+            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                          "unconfirmed release receipt", p.key});
+        }
+        return Completion<ReleaseInfo>(std::move(info));
     }
 
     /** 返回已确认的请求进度或本卡最紧张的页池占用，不为查询建立页池。 */
@@ -264,6 +270,7 @@ public:
             }
             io.weights->Clear();
             io.weights.reset();
+            released.Clear();
             return Done{};
         } catch (const std::exception &e) {
             isolated = true;

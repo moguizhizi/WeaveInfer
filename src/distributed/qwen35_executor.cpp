@@ -9,6 +9,7 @@
 #include "qwen35_conv_history.h"
 #include "qwen35_paged_kv.h"
 #include "qwen35_weights.h"
+#include "release_history.h"
 #include "startup_cache.h"
 #include "vocabulary_embedding.h"
 #include "weight_transfer.h"
@@ -18,9 +19,7 @@
 
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <cmath>
-#include <deque>
 #include <filesystem>
 #include <map>
 #include <cstdint>
@@ -396,25 +395,8 @@ class DenseExecutor final : public IModelExecutor {
     bool traceLayers{};                   ///< 加载时按环境开关启用本实例层序诊断，卸载时清空。
     std::map<RequestId, std::unique_ptr<Request>> active;  ///< 按 UUID 查找，代次和槽位须另行核对。
     ContextRef serial{};                  ///< 实例生命期内不复用编号。
-    using ReceiptKey = std::pair<RequestId, uint64_t>;
-    using Clock = std::chrono::steady_clock;
-    /** 实例内按 UUID 和资源代次短期保存一次释放结果，拒绝冲突的抢占重放。 */
-    struct Receipt {
-        ReleaseInfo info;                     ///< 本代已归还的上下文标识，不再引用设备存储。
-        std::optional<ReleasePoint> preempt;  ///< 仅抢占时保存暂停边界，空值表示正常收尾。
-    };
-    std::map<ReceiptKey, Receipt> released;  ///< 最近已确认的各代次回执，不持有设备资源。
-    std::deque<std::pair<Clock::time_point, ReceiptKey>> expiry;  ///< 回执按到期时刻排列，卸载后清空。
+    ReleaseHistory released;              ///< 本卡已核实的各代次回执，定时清理，不持有设备存储。
     bool isolated{};                      ///< 故障后锁定本实例，拒绝续算及按旧页表核销资源，等待进程组回收。
-
-    /** 每次生命周期操作顺带清理有限条过期回执，避免一次清扫阻塞当前批次。 */
-    void RetireReceipts() {
-        const auto now = Clock::now();
-        for (size_t i = 0; i < 16 && !expiry.empty() && expiry.front().first <= now; ++i) {
-            released.erase(expiry.front().second);
-            expiry.pop_front();
-        }
-    }
 
     /**
      * 按本卡物理页号核对一份页表与其他活动请求的交集，同一页有多个同伴也只记一次。
@@ -1156,9 +1138,7 @@ public:
             p.accepted >= p.input->size() || (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t t) { return t >= plan.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid request shape or token");
-        RetireReceipts();
-        const auto prior = released.lower_bound({p.key.uuid, p.key.generation});
-        if (prior != released.end() && prior->first.first == p.key.uuid)
+        if (released.AlreadyReleased(p.key))
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (serial == UINT64_MAX) return reject(Code::RESOURCE_EXHAUSTED, "context serial exhausted");
 
@@ -1518,12 +1498,10 @@ private:
      */
     Result<ReleaseInfo> ReleaseAllocation(const RequestKey &request, FinishReason reason,
                                           std::optional<ReleasePoint> preempt) {
-        RetireReceipts();
-        const ReceiptKey key{request.uuid, request.generation};
-        if (auto found = released.find(key); found != released.end()) {
-            if (preempt && !(preempt == found->second.preempt))
+        if (auto found = released.Find(request)) {
+            if (preempt && !(preempt == found->preempt))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "conflicting release boundary", request};
-            return found->second.info;
+            return found->info;
         }
         if (isolated)
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache", request};
@@ -1558,8 +1536,10 @@ private:
 
         ReleaseInfo info{request, {{kContextPool, handle}}, {}, shared};
         info.readyPages = ReadyPages();
-        released.emplace(key, Receipt{info, preempt});
-        expiry.emplace_back(Clock::now() + std::chrono::seconds(60), key);
+        if (!released.Remember(info, preempt)) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed release receipt", request};
+        }
         if (!releaseTraceDir.empty()) {
             const auto remaining = Usage();
             std::ostringstream record;
@@ -1747,8 +1727,7 @@ public:
         expireClaim = 0;
         traceLayers = false;
         ClearAllPagedCacheManagers();
-        released.clear();
-        expiry.clear();
+        released.Clear();
         return Done{};
     }
 };

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "distributed/model_executor.h"
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -104,15 +107,69 @@ struct FullHistoryKV {
      * 单独核对每个池，不允许用其他池的余量弥补不足。
      * @param name 用于定位失败的层号及 K 或 V。
      * @param capacity 物理页数。
-     * @param unavailable 固定不可用于请求的页数。
+     * @param unavailable 仍包含在 capacity 中的固定不可用页数。建池时已排除的页填零。
      * @param allocated 本池的真实分配字节数。
+     * @return 扣除固定保留后的请求容量，动态占用和增长预留不参与计算。
      */
-    void CheckPool(const std::string &name, uint64_t capacity, uint64_t unavailable, uint64_t allocated) const {
+    uint64_t CheckPool(const std::string &name, uint64_t capacity, uint64_t unavailable, uint64_t allocated) const {
         if (!pages || !pageBytes || unavailable > capacity || capacity - unavailable < pages ||
             capacity > allocated / pageBytes)
             throw std::runtime_error("insufficient KV pool " + name + " required_pages=" + std::to_string(pages) +
                                      " capacity=" + std::to_string(capacity) + " unavailable=" +
                                      std::to_string(unavailable) + " bytes=" + std::to_string(allocated));
+        return capacity - unavailable;
+    }
+};
+
+/**
+ * 一张卡一次建池期间的完整历史 KV 容量核对。仅适用于所有必需池页长、页大小和需求相同的路径。
+ * 本对象持有本次布局副本，按模型规划的逻辑层号依次核实 K、V，不接管物理页或运行期引用。
+ * 调整页池大小后重新构造，禁止沿用上一次记录。
+ */
+class StartupKVPools {
+    FullHistoryKV minimum;         ///< 本卡每池最低页数、页字节数和所有必需池的总字节下限。
+    std::vector<uint32_t> layers;  ///< 由模型配置给出的严格递增的逻辑层号，允许跳过不持有 KV 的层。
+    std::size_t checked{};         ///< 已确认的物理池数，偶数时期待 K，奇数时期待同层 V。
+    uint64_t available{};          ///< 已核实池的可用页数最小值，收齐前不可用于请求准入。
+
+public:
+    /**
+     * 核实层数与预算覆盖的物理池数，避免同一层缺一池时由其他层多报补齐。
+     * @param plan 本卡的静态下限，不包含当前空闲量。
+     * @param expected 每个持有一对 K/V 的模型层各记录一次。
+     */
+    StartupKVPools(FullHistoryKV plan, const std::vector<uint32_t> &expected)
+        : minimum(plan), layers(expected) {
+        if (layers.empty() || layers.size() > SIZE_MAX / 2 ||
+            CacheBytes(CacheBytes(plan.pages, plan.pageBytes), 2 * layers.size()) != plan.totalBytes)
+            throw std::invalid_argument("invalid startup KV pool count");
+        for (std::size_t i = 1; i < layers.size(); ++i)
+            if (layers[i] <= layers[i - 1]) throw std::invalid_argument("invalid startup KV layer order");
+    }
+
+    /**
+     * 在本池存储和引用归属已核实后登记一次。错误时不推进到下一个池。
+     * @param layer 本次实际检查的模型层号。
+     * @param key 为真表示 K，为假表示 V。
+     * @param capacity 本池已初始化页数。
+     * @param unavailable 仍计入已初始化页数的固定保留页。
+     * @param allocated 本池物理存储字节数。
+     * @return 当前池的可用上限，供逐池诊断。
+     */
+    uint64_t Record(uint32_t layer, bool key, uint64_t capacity, uint64_t unavailable, uint64_t allocated) {
+        const auto name = "layer=" + std::to_string(layer) + (key ? " part=K" : " part=V");
+        if (checked / 2 >= layers.size() || layer != layers[checked / 2] || key != (checked % 2 == 0))
+            throw std::runtime_error("unexpected startup KV pool " + name);
+        const auto usable = minimum.CheckPool(name, capacity, unavailable, allocated);
+        available = checked ? std::min(available, usable) : usable;
+        ++checked;
+        return usable;
+    }
+
+    /** 只在所有层的 K、V 都确认后给出本卡的共同上限。 */
+    uint64_t Capacity() const {
+        if (checked != 2 * layers.size()) throw std::runtime_error("incomplete startup KV pools");
+        return available;
     }
 };
 

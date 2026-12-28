@@ -188,12 +188,15 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
  * @param model 本次独占 Worker 的稠密模型，已完成设备同步。
  * @param layout K 和 V 各自的 FP16 布局 [页数, 页长, KV 头数, 头维度]。
  * @param minimum 每池需要支持的最大服务上下文。
+ * @param layers 本卡模型配置中持有 K、V 页池的层号，独立于实际分配结果。
  * @param pages 按本卡预算确定的每池物理页数，可以大于单请求的最低保障。
  * @param device 本 Worker 绑定的可见设备号。
  * @param trace 启用索引验收时逐池记录可用页数及物理容量。
+ * @return 所有必需池实际初始化后共同支持的请求页数。
  */
-void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
-                      const FullHistoryKV &minimum, uint64_t pages, int device, bool trace) {
+uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
+                          const std::vector<uint32_t> &layers, uint64_t pages, int device, bool trace) {
+    StartupKVPools inventory(minimum, layers);
     Data desc(DataType::FLOAT16);
     desc.dims = {layout.heads, 1, layout.width};
     desc.dataDevice = DataDevice::CUDA;
@@ -218,14 +221,15 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
                 cudaPointerGetAttributes(&attrs, pool->cudaData) != cudaSuccess || attrs.device != device)
                 throw std::runtime_error("invalid Qwen3.5 startup KV storage " + name);
 
+            uint64_t usable;
             {
                 std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
-                // 当前稠密执行器不留固定保留页。预热结束后每个页号都应可分配。
-                minimum.CheckPool(name, pool->maxPages, 0, pool->expansionBytes);
                 if (pool->maxPages != int(pages) || pool->expansionBytes != pages * minimum.pageBytes ||
                     pool->pageRefCount.size() != size_t(pool->maxPages) ||
                     !qwen35::ExclusivePagesMatch({}, pool->pageRefCount, pool->freePages, pool->triePages))
                     throw std::runtime_error("unconfirmed Qwen3.5 startup KV pages " + name);
+                // 当前稠密执行器建池前已排除不可用于 KV 的预算，池内不另留固定页。
+                usable = inventory.Record(uint32_t(i), key, pool->maxPages, 0, pool->expansionBytes);
             }
 
             // 融合 Decode 共用插入页号。按正式分配顺序预览，预览函数内部自行加锁。
@@ -235,10 +239,11 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
             if (common.empty()) common = std::move(order);
             if (trace)
                 std::fprintf(stderr, "QWEN35_KV_POOL %s required=%zu available=%zu bytes=%zu\n",
-                             name.c_str(), size_t(minimum.pages), size_t(pool->maxPages),
+                             name.c_str(), size_t(minimum.pages), size_t(usable),
                              size_t(pool->expansionBytes));
         }
     }
+    return inventory.Capacity();
 }
 
 /**
@@ -272,20 +277,25 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @param layout 本卡每个 K/V 池的页布局。
  * @param minimum 已由模型配置计算的单请求最低保障。
  * @param params 仅在加载期间有效的 Worker 规划接口。
- * @param weights 已去重的权重字节数。
+ * @param info 包含按模型配置确认的层计划和已去重的权重字节数。
  * @param states 未分配的线性状态池所需字节数。
  * @param trace 是否逐池记录最终可用页数。
  * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
-                       const LoadParams &params, uint64_t weights, uint64_t states, bool trace,
+                       const LoadParams &params, const ModelInfo &info, uint64_t states, bool trace,
                        uint32_t diagnosticLimit) {
     const auto device = params.parallel.device;
     const auto &budget = params.options.kvBudget;
     const auto perPage = minimum.totalBytes / minimum.pages;
+    const auto weights = info.weightBytes;
+    std::vector<uint32_t> layers;
+    for (size_t i = 0; i < info.layerPlanId.size(); ++i)
+        if (info.layerPlanId[i] == 'F') layers.push_back(uint32_t(i));
+
     auto pages = minimum.pages;
-    PrepareStartupKV(model, layout, minimum, pages, device, false);
+    auto verified = PrepareStartupKV(model, layout, minimum, layers, pages, device, false);
     if (budget) {
         auto available = budget(weights, states, minimum.totalBytes);
         if (diagnosticLimit && perPage && available / perPage >= diagnosticLimit)
@@ -301,15 +311,15 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
                 throw std::runtime_error("Qwen3.5 cannot confirm KV resize safety");
             ClearAllPagedCacheManagers();
             SetMaxTokens(int(target * layout.pageLen));
-            PrepareStartupKV(model, layout, minimum, target, device, false);
+            verified = PrepareStartupKV(model, layout, minimum, layers, target, device, false);
             pages = target;
 
             // 设备分配粒度可能额外消耗预算。保留预热时的上限，复核后只能下调，不来回扩缩。
             available = std::min(available, budget(weights, states, pages * perPage));
         }
     }
-    if (trace) PrepareStartupKV(model, layout, minimum, pages, device, true);
-    return pages;
+    if (trace) verified = PrepareStartupKV(model, layout, minimum, layers, pages, device, true);
+    return verified;
 }
 
 /**
@@ -1049,7 +1059,7 @@ public:
                 });
                 tracePageRoom = true;
             }
-            info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
+            info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info, stateBytes,
                                                 !indexTraceDir.empty(), pageLimit);
             recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
             recurrentTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR", p.parallel);

@@ -369,9 +369,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 }
 
                 slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
-                if (slot == model.capacity.slots)
+                if (slot == model.capacity.slots) {
+                    if (cmd.key.generation == 1)
+                        throw BeginRejected(cmd.key, ExecutorCode::BUSY, "no free worker request slot");
                     throw ExecutorFailure({ExecutorCode::RESOURCE_EXHAUSTED, ErrorScope::Request,
                                            "busy worker request slot", cmd.key});
+                }
             }
 
             BeginParams params{cmd.key, {}, 0, cmd.capacity, std::nullopt};

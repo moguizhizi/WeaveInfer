@@ -134,8 +134,8 @@ public:
         }
     }
 
-    /** 准入或撤销时同步移除全部排队索引，保护至此解除。 */
-    void Remove(AdmissionTicket &ticket, Clock::time_point now) {
+    /** 准入或撤销时同步移除排队索引。返回此前是否持有等待保护，便于准入未执行时恢复。 */
+    bool Remove(AdmissionTicket &ticket, Clock::time_point now) {
         const auto rank = ranked.find({ticket.priority, ticket.order});
         const auto age = ages.find({ticket.since, ticket.order});
         if (now < ticket.since || rank == ranked.end() || age == ages.end())
@@ -145,7 +145,20 @@ public:
         ranked.erase(rank);
         ages.erase(age);
         ticket.elapsed = now - ticket.since;
-        if (protectedOrder == ticket.order) protectedOrder = 0;
+        if (protectedOrder != ticket.order) return false;
+        protectedOrder = 0;
+        return true;
+    }
+
+    /**
+     * 首次申请明确未占槽时撤销本次出队，保留等待原点、时限和已取得的保护。
+     * @param ticket 原始登记记录，优先级与序号均不变。
+     * @param removed 移出索引的时刻。使用同一时刻复原，预检期间继续累计等待。
+     * @param protectedBefore 原请求是否已持有等待保护。
+     */
+    void Restore(AdmissionTicket &ticket, Clock::time_point removed, bool protectedBefore) {
+        Insert(ticket, removed);
+        if (protectedBefore) protectedOrder = ticket.order;
     }
 
     /**

@@ -56,7 +56,8 @@ public:
     bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
     /** 仅全新分配可以提交整份输入。单卡分配已发出后不再允许重复构造组级初始化。 */
     bool CanInitialize() const {
-        return state == State::Running && !progress.planned && !phase &&
+        return (state == State::Running || (state == State::Waiting && admitting)) &&
+               !progress.planned && !phase &&
                std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
                    return entry.status == Resource::Unallocated && !entry.pending;
                });
@@ -74,6 +75,7 @@ public:
      */
     void Admit() {
         Require(State::Waiting);
+        if (admitting) throw std::logic_error("initial admission in progress");
         bool retained = false;
         bool released = false;
         for (const auto &entry : resources) {
@@ -158,7 +160,7 @@ public:
      * @param rank 参与本次分配的 Worker 编号，不等待其他卡。
      */
     void AllocationSubmitted(const RequestKey &command, size_t rank) {
-        Require(State::Running);
+        Require(admitting ? State::Waiting : State::Running);
         auto &entry = Match(command, rank);
         if (entry.status != Resource::Unallocated || entry.pending)
             throw std::logic_error("duplicate allocation submission");
@@ -371,7 +373,34 @@ public:
     }
 
 private:
-    friend class ProcessGeneration; ///< 只有控制线程核实旧组退出及服务交付记录后，才能为原始输入建立新代。
+    friend class ProcessGeneration; ///< 仅控制线程可依据全组回执裁定首次准入，或在核实旧组退出后建立新代。
+
+    /**
+     * 连续调度首次准入时保留原等待状态，仅允许登记本次初始化。
+     * 已经抢占、恢复或仍有分配记录的请求不能走这条路径。
+     */
+    void PrepareInitialAdmission() {
+        Require(State::Waiting);
+        if (admitting || key.generation != 1 || progress.planned || progress.computed || progress.generated ||
+            std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.pending || entry.status != Resource::Unallocated;
+            }))
+            throw std::logic_error("invalid initial admission");
+        admitting = true;
+    }
+
+    /**
+     * 消费全组首次初始化结果。期间已取消或到期时保留原裁决，即使迟到的分配成功也只做收尾。
+     * @param allocated 全部参与卡已确认占用为真，全部明确未分配为假。
+     */
+    void ResolveInitialAdmission(bool allocated) {
+        if (!admitting || std::any_of(resources.begin(), resources.end(), [&](const WorkerResource &entry) {
+                return entry.pending || entry.status != (allocated ? Resource::InUse : Resource::Unallocated);
+            }))
+            throw std::logic_error("unconfirmed initial admission");
+        admitting = false;
+        if (allocated && state == State::Waiting) state = State::Running;
+    }
 
     /**
      * 旧组完全退出后，为未产生输出的原始输入建立新一代等待记录。新组核验通过前只能取消或到期。
@@ -448,6 +477,7 @@ private:
     std::optional<Range> current;         ///< 等待汇总前向结果或有效采样的当前段。
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。
     RequestKey key;                       ///< 本请求当前有效分配身份。
+    bool admitting{};                    ///< 首次准入预检期间置位，全组明确分配或无占用后清除，等待期间禁止重复准入。
     State state{State::Created};           ///< 调度归属与收尾进度。
     std::optional<Phase> phase;           ///< 空表示当前无计算阶段。
     FinishReason reason{FinishReason::NONE}; ///< 在首次进入收尾时确定。

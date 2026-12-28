@@ -96,11 +96,14 @@ public:
     BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0)
         : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks) {}
 
-    /** 仅允许不可重试的输入或身份冲突，资源暂缺不按永久拒绝处理。 */
+    /** 只有首次预检的槽位忙碌可以暂缓。模型内资源不足和提交后的失败不在此列。 */
     static bool Supported(ExecutorCode status) {
         return status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
-               status == ExecutorCode::GENERATION_MISMATCH;
+               status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY;
     }
+
+    /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
+    bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
 
     /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {

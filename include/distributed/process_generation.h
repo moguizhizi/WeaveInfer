@@ -70,7 +70,7 @@ void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request);
 
 /**
  * 为独立初始化协议构造本代唯一一次历史输入。复用原分配时禁止再次创建上下文。
- * @param request 已准入且尚未提交分配的请求。
+ * @param request 正在首次申请执行资格或已重新准入且尚未提交分配的请求。
  * @param prompt 首次接收的提示词 ID。
  * @param accepted 该请求按生成顺序保存的已接受输出，包含尚未送入模型的最后一个 Token。
  * @param capacity 原请求允许输入模型的位置总数，不随重算增加。
@@ -286,7 +286,8 @@ private:
     Requests waiting; ///< 按副本首次入队号查找唯一请求记录。
     std::map<uint32_t, uint64_t> positions; ///< 通信序号到排队序号的反查索引，取消或准入时移除。
     uint64_t lastOrder{}; ///< 本副本最近一次分配的入队序号，取消或取出后不回退。
-    Requests running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。
+    Requests running; ///< 按原顺序持有活动记录和当前申请中的候选。首次申请确认后才允许该请求参与计算。
+    bool slotsBlocked{}; ///< 全组预检确认无空槽时暂停准入，现有请求继续执行，首次确认归还后解除。
     std::optional<Requests::node_type> delivery; ///< 同步结束回调借用的唯一终态记录。移交失败时保留至会话退出。
     uint64_t lastAdmission{}; ///< 副本实际准入序号，抢占后重新准入分配新值。
     uint64_t prefillCursor{}; ///< 上次首先获得续算机会的 Prefill 原入队号，下一轮从后继开始。

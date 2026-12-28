@@ -135,6 +135,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         ObserveReadyPages(reply);
         if (prefix) prefixRefs.Detach(cmd.key, reply.sharedPages);
         sharedPages -= reply.sharedPages;
+        slotsBlocked = false;
     }
 }
 
@@ -423,7 +424,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         }
 
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
-        if (attempt || waiting.empty() || running.size() == budget.maxBatch) return selected;
+        if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;
         const auto now = AdmissionTicket::Clock::now();
         auto remaining = [&] { return room.Available(); };
         auto minimum = [&](uint64_t order) {
@@ -437,12 +438,15 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             auto it = waiting.find(order);
             if (it->second.ticket.deadline <= AdmissionTicket::Clock::now() ||
                 (events.cancelled && events.cancelled(it->second.sequence))) return false;
-            queue.Remove(it->second.ticket, now);
+            const bool protectedBefore = queue.Remove(it->second.ticket, now);
             auto &item = running.insert(waiting.extract(it)).position->second;
             positions.erase(item.sequence);
-            item.admission = ++lastAdmission;
             auto &request = item.request;
-            request.Admit();
+            const bool initial = !item.admission && request.Key().generation == 1;
+            if (initial) request.PrepareInitialAdmission();
+            else request.Admit();
+            // 仍有可能在途时保留原申请记录，故障恢复不能把已提交的请求当作从未发送。
+            item.admission = ++lastAdmission;
             item.result.restoredTokens = 0; // 只记录本代已确认的恢复位置。
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
@@ -471,10 +475,32 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             try {
                 init = BeginRound(order, begin, events, commands, selected, room, available);
             } catch (const BeginRejected &rejection) {
-                if (!rejection.Confirmed(begin.key, backend.ranks)) throw;
+                if (!initial || !rejection.Confirmed(begin.key, backend.ranks)) throw;
                 // 只撤销本次申请。旧的同名上下文仍在使用，不能发送 EndRequest 或增加可用额度。
                 for (size_t rank = 0; rank < backend.ranks; ++rank)
                     request.AllocationRejected(begin.key, rank);
+                request.ResolveInitialAdmission(false);
+                if (rejection.SlotsBusy()) {
+                    // 所有卡都没有空槽，本轮不再探测后继请求。只等待已知占用的真实归还。
+                    if (running.size() == 1)
+                        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group,
+                                               "no tracked owner for busy worker slots", begin.key});
+                    slotsBlocked = true;
+                    item.admission = 0;
+                    if (Stopped(item, events)) {
+                        item.result.admitted = false;
+                        item.error = request.Reason() == FinishReason::CANCELLED ? GenerationCancelled().what() :
+                                                                                 "request deadline exceeded";
+                        Deliver(running, order, &events);
+                        return false;
+                    }
+
+                    queue.Restore(item.ticket, now, protectedBefore);
+                    if (!positions.emplace(item.sequence, order).second ||
+                        !waiting.insert(running.extract(order)).inserted)
+                        throw std::logic_error("duplicate deferred admission");
+                    return false;
+                }
                 // 已在等待期间裁定的取消或超时不可改写。同一轮首次发现错误时按最高优先级收尾。
                 request.Finish(FinishReason::ERROR);
                 item.error = request.Reason() == FinishReason::CANCELLED ? GenerationCancelled().what() :
@@ -482,6 +508,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 Deliver(running, order, &events);
                 return true;
             }
+            if (initial) request.ResolveInitialAdmission(true);
             if (!init) return true;
             room.RefreshReady(readyPages);
             if (init->computed) room.Restore(init->computed, init->sharedPages, available);

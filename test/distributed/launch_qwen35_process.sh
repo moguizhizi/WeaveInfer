@@ -81,6 +81,10 @@ elif [[ ${1:-} == --request-references-only ]]; then
     shift
     name=request_references
     runner=run_request_references.py
+elif [[ ${1:-} == --prefix-budget-only ]]; then
+    shift
+    name=prefix_budget
+    runner=run_prefix_budget.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

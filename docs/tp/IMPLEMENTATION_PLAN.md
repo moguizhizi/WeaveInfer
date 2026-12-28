@@ -2527,3 +2527,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调端](../../src/distributed/generation_round.cpp)先安排基本解码、预填充和首块，再按执行顺序分配余量。[预算账本](../../include/distributed/generation_budget.h)只追加 K 个验证位置，优先使用尾页及已空闲页，并更新本请求的下一步增长预留。已开始验证的未匹配后缀仍计入本轮计算。提交前取消才撤回完整计划。启动下限沿用最大并发数减一加最小合法预填充长度。
 - [同步生成入口](../../src/distributed/process_generation.cpp)复用同一账本和结果校验。逐请求上限同时受用户配置、执行器能力、回执、长度和剩余资源限制。当前预测验证只支持贪心，完整分数诊断和随机采样沿用普通解码。验证结果确认前不提前提交后继批次。多卡恢复与首块并行且恢复页数还未确认时，保留恢复额度。
 - [C++ 预算检查器](../../test/distributed/mtp_budget_check.cpp)和 [Python 运行器](../../test/distributed/run_mtp_budget.py)通过 --mtp-budget-only 检查主机侧预算、主模型计数、连续生成和真实协议帧的多卡合并。模拟回执只用于驱动公共调度，不代表设备预测资源已可用。见 [TP-04AP1a](../../project/TODO.md#tp-04ap1a)。
+
+<a id="mtp-dense-weights"></a>
+
+### 7.103 Qwen3.5 稠密预测层的权重布局
+
+- [C++ 文本配置](../../src/distributed/qwen35_config.cpp)只在显式启用预测时要求一层稠密预测网络，层数与可连续预测的候选数分开处理。[C++ 加载计划](../../src/distributed/qwen35_checkpoint.cpp)将 15 个预测源张量组装为 12 个目标。输入投影按 [H, 2H] 和各归一化参数完整复制，预测层的全注意力和 MLP 按本卡头及通道切分，沿用同版的 QKV 与 Gate/Up 融合顺序。主干层序列、输入词表与输出头的绑定保持不变。
+- 预读时未获得预测开关的 Worker 收到正式配置后重新核对文件身份和源计划，只复用仍然匹配的预读数据。协调器据配置复核每张卡实际读取的分片。[C++ 设备装载](../../src/distributed/qwen35_weights.cpp)沿用 FP16 投影与 FP32 归一化的分配和容量检查。只有预测前向、状态与验证都已接通的执行器才能声明可执行能力。
+- [Python 权重夹具](../../test/distributed/run_mtp_weights.py)通过 --mtp-weights-only 独立枚举文件区间和目标数据。[C++ 权重检查器](../../test/distributed/qwen35_weight_check.cpp)分别支持主机原始字节和 CUDA 单卡回读指定分片。后者不执行多卡计算。验收拆分见 [TP-04AM5a](../../project/TODO.md#tp-04am5a)、[TP-04AM5b](../../project/TODO.md#tp-04am5b)、[TP-04AM5c](../../project/TODO.md#tp-04am5c)。

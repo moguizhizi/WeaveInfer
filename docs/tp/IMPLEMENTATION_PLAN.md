@@ -447,7 +447,7 @@ test/distributed/launch_qwen35_process.sh --counts-only --build "$BUILD" --model
 
 设备检查通过正式生成入口分别在首块 Prefill、第二块 Prefill、首次 Decode 注入故障。仅显式开启索引诊断并设置 `WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV` 时启用，值为目标段起点。选取全注意力层之后首个线性层，更新卷积窗口后、写入该层递归状态前中断。每例要求命中指定层和输入区间，失败段只有提交事件，不能再确认前向、返回采样或导出该段的索引与进度记录。正常推理默认关闭注入。
 
-当前稠密 TP1 未启用跨请求前缀缓存和故障恢复。诊断记录只能验证进度与输入，实际快照发布及从完整快照恢复仍需在相应能力接入后验证。
+本组诊断关闭跨请求前缀缓存和故障恢复，只验证进度与输入。实际快照发布和恢复分别见[单卡](#tp-dense-prefix)与[普通 TP](#tp-common-prefix)的独立对照。
 
 以下命令分别运行合成记录检查、已构建的主机检查程序和已构建的 TP1 设备用例。
 
@@ -1531,3 +1531,26 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 选择 `--shared-prefix-only`，搭配 `--fixtures-only` 验证合成记录判定。设备验证使用 `--build <已有产物目录> --model <模型目录> --architecture <编译架构>`，需要已构建的检查器和 Worker |
 
 模拟证据只验证判定逻辑。设备侧共享须由实际命中的完整页、存储统计和续算结果共同证明。提交前拒绝不覆盖 GPU 执行中发生的设备故障。
+
+<a id="tp-common-prefix"></a>
+
+### 7.16 普通 TP 的共同前缀恢复
+
+[TP-04I](../../project/TODO.md#tp-04i) 对应[图 108](QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)。稠密 Qwen3.5 的普通 TP 进程入口沿用单卡的显式缓存开关、快照间隔和 FP16 Eager 约束。当前请求上限为 2048，页长为 128。各卡使用相同的 16 个整页边界，实际可恢复位置必须小于本次输入长度。即使各卡的物理页号、页池容量、快照淘汰顺序不同，也能按逻辑位置比较。
+
+| 模块和技术 | 职责 |
+| --- | --- |
+| [会话入口](../../tools/weaveinfer/qwen3_process_session.py)，Python | 传入设备列表、前缀开关和保存间隔，核对进程组、启动与收尾配置及本次恢复的长度 |
+| [协调器入口](../../tools/src/tp_generate.cpp)和[公共生成流程](../../src/distributed/process_generation.cpp)，C++ | 按副本下发一致的加载选项。请求初始化时给出允许恢复的输入范围及本轮新增页额度，候选集合留在 Worker |
+| [缓存索引](../../src/distributed/worker_prefix.h)和[位置选择](../../src/distributed/prefix_positions.h)，C++ | 逐个检查所有匹配位置，排除输入不同、缺页、状态不完整和新增页超额的候选。每个位置持有一个本地只读条目引用，选择完成前不领取页 |
+| [Worker](../../src/distributed/executor_worker.cpp)和[公共通信模块](../../src/distributed/worker_collective.h)，C++、CUDA Runtime 和 NCCL | 单卡在本地选择。多卡仅在初始化允许恢复时，同流借用当前空闲的词表汇总区，传入每位置一个字节的 0/1 标记。各卡一次逐元素最小值归约得到交集，完成回读和错误检查后才能复用该区域。未命中的卡也参加，不新增逐轮查询或逐层同步 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ 和 CUDA Runtime | 选交集中最大的位置，引用本卡对应的 KV 整页，复制本卡线性状态。空交集从头计算。通信失败或无法确认实际恢复时隔离故障，不采用单卡结果 |
+| [控制回执](../../src/distributed/executor_protocol.h)和[调度器](../../src/distributed/generation_round.cpp)，C++ | 逐卡核对恢复位置、共享页数、逻辑页数和槽位。全组一致后才更新公共进度。缺失或矛盾的回执不能进入续算 |
+
+例如两卡分别持有第 2、6 页和第 2、4 页处的完整快照。归约后仅第 2 页标记有效，两卡各自恢复前 256 个 Token。第 4 页不能仅凭第一张卡保存了第 6 页的快照推断可用。
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)（Bash）用 `--tp-prefix-only` 调用[多卡检查脚本](../../test/distributed/run_qwen35_tp_prefix.py)（Python）。三种范围分开记录。
+
+- `--fixtures-only` 验证 TP2、TP4 会话的设备顺序、传参、清理、回执与拒绝路径。
+- `--build <已有产物目录>` 使用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)模拟各卡标志取交集，核实离散位置、空交集、异常与逐卡回执判定。
+- 增加 `--model <模型目录> --architecture <编译架构>` 在两个可见设备上实际加载模型，比较命中、部分命中、清空和淘汰后的输出与同组冷启动请求。该组不强制制造两卡不同的淘汰时序，不能单独作为离散交集的设备验收。

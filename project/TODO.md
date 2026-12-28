@@ -418,7 +418,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04H](#tp-04h) | [稠密单卡混合前缀恢复](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-prefix) | 已接 FP16 Eager 常驻入口及设备对照 | 待编译及 GPU 验证 | 未验收 | 实际恢复位置符合预期且通过清缓存后同输入的生成对照 |
 | [TP-04Ha](#tp-04ha) | 单卡前缀参数及会话回执 | 已接模型工厂、启动与收尾检查 | 17/17 模拟通过 | 验收成功 | 只验 Python 会话及模拟应答，不覆盖实际缓存 |
 | [TP-04Hb](#tp-04hb) | 混合前缀主机契约 | 已补 C++ 检查器 | 待编译及主机执行 | 未验收 | 核对间隔、引用、页预算和协议拒绝 |
-| [TP-04I](#tp-04i) | [16.4 Qwen3.5 多卡前缀恢复位置协商](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已确认由同一 TP 组的 Worker 自行协商最大共同有效位置，待实现 | 待验证 | 未验收 | 核对 TP2 离散快照交集、请求边界和空交集，确认选取位置无需经协调器往返。关联 [KV-17A](#kv-17a) |
+| [TP-04I](#tp-04i) | [16.4 Qwen3.5 多卡前缀恢复位置协商](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已接[普通 TP 组内逐位置求交集](../docs/tp/IMPLEMENTATION_PLAN.md#tp-common-prefix) | 待编译及 GPU 验证 | 未验收 | 核对 TP2 离散快照交集、请求边界和空交集，确认选取位置无需经协调器往返。关联 [KV-17A](#kv-17a) |
+| [TP-04Ia](#tp-04ia) | 多卡前缀会话配置与回执 | 已接 TP2、TP4 模拟会话 | 9/9 通过 | 验收成功 | 只验证 Python 入口和模拟收发，未执行 NCCL 或模型计算 |
+| [TP-04Ib](#tp-04ib) | 多卡离散候选与回执判定 | 已补 C++ 主机检查器 | 待编译及主机执行 | 未验收 | 核对逐位置求交集、空集合、通信异常传播及不完整或矛盾的恢复回执 |
+| [TP-04Ic](#tp-04ic) | TP2 缓存冷热生成对照 | 已接常驻设备入口 | 待编译及 GPU 验证 | 未验收 | 真实命中、部分命中、清空、淘汰及 Decode 保存后，对照同组冷请求生成 |
 | [TP-04J](#tp-04j) | [20.5 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
 | [TP-04J1](#tp-04j1) | [20.5 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
 | [TP-04J2](#tp-04j2) | [20.5 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
@@ -707,18 +710,18 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S23](#tp-04s23) | [请求结束与前缀快照保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已接 TP1 请求退出后保留索引和快照 | 待编译及 GPU 验证 | 未验收 | A 仅归还自身使用权和引用，满足结束条件后无需等待缓存淘汰。缓存管理器和 B 的引用仍有效 |
 | [TP-04S24](#tp-04s24) | [共享前缀快照只读](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已接 TP1 只读完整页和私有线性状态 | 待编译及 GPU 验证 | 未验收 | 不同请求从同一前缀继续生成时，各自的写入不得改变共享快照中的 KV、卷积历史和递归状态 |
 | [TP-04S25](#tp-04s25) | [前缀快照底层存储回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefix-cache-ownership) | 已接 TP1 页引用及同步复制后淘汰 | 待编译及 GPU 验证 | 未验收 | 只有条目已淘汰、全部引用已解除且相关设备访问已结束，本卡才能回收快照存储 |
-| [TP-04S26](#tp-04s26) | [模型特有资源的缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-state-caching) | 已接稠密 TP1 的 GPU 路径，多卡、分层另验。涵盖[管理职责](#tp-04s26a)、[保存方式](#tp-04s26b)、[保存时机](#tp-04s26c)、[一致性](#tp-04s26d)、[恢复](#tp-04s26e)和[淘汰](#tp-04s26f) | 待验证 | 未验收 | [写时复制](#tp-04s26b1)另行讨论。单卡和跨进程恢复分别见 [TP-04H](#tp-04h)、[TP-04I](#tp-04i) |
+| [TP-04S26](#tp-04s26) | [模型特有资源的缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-state-caching) | 已接稠密单卡和普通 TP 的 GPU 路径，分层另验。涵盖[管理职责](#tp-04s26a)、[保存方式](#tp-04s26b)、[保存时机](#tp-04s26c)、[一致性](#tp-04s26d)、[恢复](#tp-04s26e)和[淘汰](#tp-04s26f) | 待验证 | 未验收 | [写时复制](#tp-04s26b1)另行讨论。单卡和跨进程恢复分别见 [TP-04H](#tp-04h)、[TP-04I](#tp-04i) |
 | [TP-04S26A](#tp-04s26a) | [13.5.1 缓存管理职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-roles) | 已接本卡管理和校验，组内协商见 TP-04I | 待编译及 GPU 验证 | 未验收 | 核对缓存管理器维护索引、引用和淘汰，执行器校验快照，Worker [自行协商位置](#tp-04i)，协调器核对实际恢复结果 |
-| [TP-04S26B](#tp-04s26b) | [13.5.2 缓存保存方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-storage) | 已接 TP1 完整页引用及两类状态独立复制 | 待编译及 GPU 验证 | 未验收 | 命中本卡已有完整 KV 页时共享引用。卷积历史和递归状态分别复制快照，恢复到请求独立的可写状态 |
+| [TP-04S26B](#tp-04s26b) | [13.5.2 缓存保存方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-storage) | 已接稠密单卡和普通 TP 完整页引用及两类状态独立复制 | 待编译及 GPU 验证 | 未验收 | 命中本卡已有完整 KV 页时共享引用。卷积历史和递归状态分别复制快照，恢复到请求独立的可写状态 |
 | [TP-04S26B1](#tp-04s26b1) | [线性状态的写时复制优化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-cow) | 后续待讨论 | 待确定验证方案 | 未验收 | 评估卷积历史和递归状态是否适合写时复制。当前迁移沿用独立复制快照 |
-| [TP-04S26C](#tp-04s26c) | [13.5.3 快照间隔单位与页对齐](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing) | 已接 TP1 Token 及按页参数校验 | 待编译及 GPU 验证 | 未验收 | 按实际 KV 页长校验，核对两种单位换算和未对齐输入 |
-| [TP-04S26C1](#tp-04s26c1) | [13.5.3 Prefill 定期保存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接 TP1 在绝对位置切分并发布 | 待编译及 GPU 验证 | 未验收 | 核对分块、命中前缀后仍按原序列位置计数 |
-| [TP-04S26C2](#tp-04s26c2) | [13.5.3 Prefill 结束时的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接 TP1 无额外末尾快照 | 待编译及 GPU 验证 | 未验收 | 显式 Token 间隔下，末尾在间隔倍数时只保存一次，其余位置不补存 |
-| [TP-04S26C3](#tp-04s26c3) | [13.5.3 Decode 期间的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接 TP1 按实际写入计数 | 待编译及 GPU 验证 | 未验收 | 仅计入已完成 KV 计算的 Token，独立核对 CPU 卸载范围 |
-| [TP-04S26C4](#tp-04s26c4) | [13.5.3 间隔配置与默认值](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接 TP1 默认 16 页及显式 Token 间隔 | 待编译及 GPU 验证 | 未验收 | 省略 Token 参数时保留按页配置和首次快照规则，未指定页数时默认 16 页 |
-| [TP-04S26D](#tp-04s26d) | [13.5.4 缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-consistency) | 已接 TP1 各层页和快照一致性检查 | 待编译及 GPU 验证 | 未验收 | 仅复用各参与卡均能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
-| [TP-04S26E](#tp-04s26e) | [13.5.5 缓存恢复机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore) | 已接 TP1 失效回退与设备故障隔离 | 待编译及 GPU 验证 | 未验收 | 禁止使用部分恢复结果，安全清理本次恢复产生的状态后再回退或重算 |
-| [TP-04S26F](#tp-04s26f) | [13.5.6 缓存淘汰机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-eviction) | 已接 TP1 页池淘汰和失效索引清理 | 待编译及 GPU 验证 | 未验收 | 更新本卡索引，保留可完整恢复的位置，禁止命中失效位置。存储回收见 [TP-04S25](#tp-04s25) |
+| [TP-04S26C](#tp-04s26c) | [13.5.3 快照间隔单位与页对齐](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing) | 已接稠密单卡和普通 TP Token 及按页参数校验 | 待编译及 GPU 验证 | 未验收 | 按实际 KV 页长校验，核对两种单位换算和未对齐输入 |
+| [TP-04S26C1](#tp-04s26c1) | [13.5.3 Prefill 定期保存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 在绝对位置切分并发布 | 待编译及 GPU 验证 | 未验收 | 核对分块、命中前缀后仍按原序列位置计数 |
+| [TP-04S26C2](#tp-04s26c2) | [13.5.3 Prefill 结束时的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 无额外末尾快照 | 待编译及 GPU 验证 | 未验收 | 显式 Token 间隔下，末尾在间隔倍数时只保存一次，其余位置不补存 |
+| [TP-04S26C3](#tp-04s26c3) | [13.5.3 Decode 期间的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 按实际写入计数 | 待编译及 GPU 验证 | 未验收 | 仅计入已完成 KV 计算的 Token，独立核对 CPU 卸载范围 |
+| [TP-04S26C4](#tp-04s26c4) | [13.5.3 间隔配置与默认值](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 默认 16 页及显式 Token 间隔 | 待编译及 GPU 验证 | 未验收 | 省略 Token 参数时保留按页配置和首次快照规则，未指定页数时默认 16 页 |
+| [TP-04S26D](#tp-04s26d) | [13.5.4 缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-consistency) | 已接稠密单卡和普通 TP 各层页和快照一致性检查 | 待编译及 GPU 验证 | 未验收 | 仅复用各参与卡均能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
+| [TP-04S26E](#tp-04s26e) | [13.5.5 缓存恢复机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore) | 已接稠密单卡和普通 TP 失效回退与设备故障隔离 | 待编译及 GPU 验证 | 未验收 | 禁止使用部分恢复结果，安全清理本次恢复产生的状态后再回退或重算 |
+| [TP-04S26F](#tp-04s26f) | [13.5.6 缓存淘汰机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-eviction) | 已接稠密单卡和普通 TP 页池淘汰和失效索引清理 | 待编译及 GPU 验证 | 未验收 | 更新本卡索引，保留可完整恢复的位置，禁止命中失效位置。存储回收见 [TP-04S25](#tp-04s25) |
 | [TP-04S27](#tp-04s27) | [13.6 模型计算工作区的并发复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-workspace) | 已确认七条原则，待落实 | 待验证 | 未验收 | 各卡执行器按需管理工作区。同批请求可共享，并发读写冲突须隔离，确认设备访问结束后方可覆盖，不增加跨卡同步屏障 |
 | [TP-04S28](#tp-04s28) | [13.7 CUDA Graph 固定缓冲区的生命周期](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers) | 已确认六条原则，待落实 | 待验证 | 未验收 | 请求结束保留仍需回放的缓冲区，并发冲突须隔离。换址前使相关旧图失效，无使用者且设备访问结束后才释放 |
 | [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已确认保留外部 ID，内部统一使用 UUID v4，已接稠密 TP1 内部 UUID v4 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
@@ -726,7 +729,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，已接单卡生命周期模块 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已接[安全暂停和重入状态](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，原序排队与输出交付待接入 | 待编译及验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
 | [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接逐卡核对、重新分配及本卡就绪检查，多卡实际恢复待接入 | 待编译及验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
-| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已确认各卡在共同位置恢复成功后才启用，待实现 | 待验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
+| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已接稠密普通 TP 逐卡回执核对，延迟确认期间的独立推进待验证 | 待编译及 GPU 验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
 | [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
 | [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
@@ -2239,6 +2242,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 **TP-04I｜Qwen3.5 多卡前缀恢复位置协商**　2026-12-26 用户确认[第 16.4 节的共同恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)。2026-12-27 用户确认由同一 TP 组的 Worker 自行协商共同恢复位置。沿正式进程入口核对各 Worker 的候选集合、协商结果及进程间指令，确认无需向协调器提交候选集合或等待其下发选定位置。协调器仍核对各卡实际恢复结果。
 
 按[图 108](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position)构造 TP2 请求，两卡 KV 均覆盖前 768 个 Token，可恢复位置分别为 {256, 768} 和 {256, 512}。核对两卡均选定 256，从第 257 个 Token 续算。另覆盖多个共同位置时选取请求边界内的最大值、单卡无命中仍参与协商和交集为空时从头计算。通信异常按 [TP-04S8](#tp-04s8) 处理，不得当作空交集。各卡恢复成功后共同启用见 [TP-04W2](#tp-04w2)，恢复失败后的清理见 [TP-04S26E](#tp-04s26e)，执行中回载失败另见 [KV-19B](#kv-19b)。
+
+<a id="tp-04ia"></a>
+
+**TP-04Ia｜多卡前缀会话配置与回执**　2026-12-28 使用[多卡入口](../test/distributed/run_qwen35_tp_prefix.py)后台执行 `--tp-prefix-only --fixtures-only`，证据目录 `20261228T002441Z_qwen35_tp_prefix_be718037`。检查非默认设备顺序、显式间隔、恢复位置、清空及握手异常。模拟子进程不承载 GPU 通信。
+
+<a id="tp-04ib"></a>
+
+**TP-04Ib｜多卡离散候选与回执判定**　[主机用例](../test/distributed/prefix_check.cpp)覆盖两卡离散集合、多个共同点、空集合、四卡、非法标志和页数、通信异常及恢复应答。每卡必须取回自己的精确位置和快照引用。该组使用主机模拟归约。
+
+<a id="tp-04ic"></a>
+
+**TP-04Ic｜TP2 缓存冷热生成对照**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-common-prefix)运行八组实际设备对照。逐个核对恢复长度，保留冷、热请求的原始 Token 和三级比较结果，单独核对退出。两卡候选不同的设备验证仍归 TP-04I。
 
 <a id="tp-04j"></a>
 

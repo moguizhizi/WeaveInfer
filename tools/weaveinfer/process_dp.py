@@ -71,7 +71,8 @@ class ProcessDPModel:
         self._recovery_log_errors = {}  # 按副本保留日志写入失败，诊断异常不能触发再次重建。
         self._recovery_errors = {}  # 最近一次重建失败原因，新实例通过就绪检查后清除。
         self._recovery_pool = None  # 仅在监测到故障时创建清理线程，停服时等待在途任务退出。
-        self._busy, self._next_rank, self._next_id = set(), 0, 1
+        self._executing = {}  # 副本编号 -> 已交付且未收尾的预约号集合。最后一个调用归还才允许维护或重建。
+        self._next_rank, self._next_id = 0, 1
         self.replicas = []
         self._prefixes = [[] for _ in range(self.dp_size)]
         self._queues = [deque() for _ in range(self.dp_size)]
@@ -152,12 +153,20 @@ class ProcessDPModel:
                    for worker in replica.ready['workers']]
         if len({worker['pid'] for worker in workers}) != self.dp_size * self.tp_size:
             raise RuntimeError('DP replicas share worker PIDs')
-        return dict(event='ready', status='PASS', backend=self.backend, dp_size=self.dp_size,
-                    tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
-                    cancellation='request_id_datagram', token_events=True, workers=workers,
-                    replicas=[dict(dp_rank=rank, devices=replica.session.devices,
-                                   output=str(replica.output), ready=replica.ready)
-                              for rank, replica in enumerate(replicas)])
+        ready = dict(event='ready', status='PASS', backend=self.backend, dp_size=self.dp_size,
+                     tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
+                     cancellation='request_id_datagram', token_events=True, workers=workers,
+                     replicas=[dict(dp_rank=rank, devices=replica.session.devices,
+                                    output=str(replica.output), ready=replica.ready)
+                               for rank, replica in enumerate(replicas)])
+        if self._dense_qwen35:
+            # 各副本单独进行容量判断。只对外公布所有副本都能处理的控制能力。
+            ready['session_multiplex'] = 1
+            if all(r.ready.get('request_deadline') == 'monotonic_ns' for r in replicas):
+                ready['request_deadline'] = 'monotonic_ns'
+            if all('admission_policy' in r.ready for r in replicas):
+                ready['admission_policy'] = copy.deepcopy(replicas[0].ready['admission_policy'])
+        return ready
 
     def _check_replica(self, replica):
         """/** 首次启动和重建共用相同的入口能力检查，模型及通信就绪由原生握手校验。 */"""
@@ -179,6 +188,7 @@ class ProcessDPModel:
         session = candidate.session
         if (session.devices != old.session.devices or
                 candidate.ready.get('session_multiplex', 0) != old.ready.get('session_multiplex', 0) or
+                candidate.ready.get('request_deadline') != old.ready.get('request_deadline') or
                 any(os.getpgid(w['pid']) != session._process.pid for w in candidate.ready['workers'])):
             raise RuntimeError('replacement process group or capabilities mismatch')
         prefixes = self._validated_prefixes(candidate) if self.routing == 'prefix' else []
@@ -389,12 +399,17 @@ class ProcessDPModel:
                 if self._loads[rank] is None or self._loads[rank]['sampled_at'] <= state['sampled_at']:
                     self._loads[rank] = copy.deepcopy(state)
 
+    @property
+    def _busy(self):
+        """/** 只读的占用副本集合，在条件锁内随最后一项执行结束而缩小。 */"""
+        return self._executing.keys()
+
     def load_snapshot(self):
         """/** 在同一锁内读取等待/运行数和最近KV压力，供路由、日志和健康接口使用。 */"""
         with self._condition:
             result = []
             for rank in range(self.dp_size):
-                waiting, running = len(self._queues[rank]), int(rank in self._busy)
+                waiting, running = len(self._queues[rank]), len(self._executing.get(rank, ()))
                 load = self._loads[rank]
                 usage = load['kv_cache_usage'] if load else 0.0
                 result.append(dict(dp_rank=rank, waiting=waiting, running=running,
@@ -553,9 +568,13 @@ class ProcessDPModel:
                         ticket.update(rank=rank, decision=decision)
                         record.update(dp_rank=rank, dp_routing=decision)
                         self._condition.notify_all()
-                    if not self._maintenance and rank not in self._busy and self._queues[rank][0] is ticket:
+                    # 兼容会话每次只能处理一个请求。稠密常驻会话由本副本 C++ 调度器决定实际准入批次。
+                    available = self._dense_qwen35 or rank not in self._busy
+                    if not self._maintenance and available and self._queues[rank][0] is ticket:
                         self._queues[rank].popleft()
-                        self._busy.add(rank)
+                        self._executing.setdefault(rank, set()).add(request_id)
+                        if self._dense_qwen35 and self._queues[rank]:
+                            self._condition.notify_all()
                         ticket['state'] = 'running'
                         acquired = True
                         ticket['decision']['wait_ms'] = (time.monotonic() - ticket['started']) * 1000
@@ -582,9 +601,13 @@ class ProcessDPModel:
                     raise
                 finally:
                     if acquired:
-                        self._busy.discard(rank)
-                        if rank in self._isolated:
-                            self._notify_monitor()
+                        active = self._executing.get(rank)
+                        if active is not None:
+                            active.remove(request_id)
+                            if not active:
+                                del self._executing[rank]
+                                if rank in self._isolated:
+                                    self._notify_monitor()
                         self._reservations.pop(request_id, None)
                         self._reserved_uuids.discard(ticket['uuid'])
                         ticket['state'] = 'finished'
@@ -600,17 +623,23 @@ class ProcessDPModel:
         with self._load_lease(cancel_event, reservation, request) as lease:
             yield lease
 
-    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
         """/** 生成已编码请求；返回原生结果及全局 DP 请求编号、副本编号。 */"""
-        return self._generate_reserved(None, request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
+        return self._generate_reserved(None, request, cancel_event=cancel_event, on_token=on_token,
+                                       _uuid=_uuid, priority=priority)
 
-    def _generate_reserved(self, reservation, request, *, cancel_event=None, on_token=None, _uuid=None):
+    def _generate_reserved(self, reservation, request, *, cancel_event=None, on_token=None, _uuid=None,
+                           priority=0, _deadline_ns=None):
         """/** HTTP复用入队时的预约；直接调用在校验Token后预约。仅在未提交且原副本失联时改派。 */"""
         if reservation is not None and (not isinstance(reservation, dict) or reservation.get('owner') is not self):
             raise ValueError('foreign DP reservation')
         if reservation is not None and _uuid is not None and _uuid != reservation.get('uuid'):
             raise ValueError("DP reservation UUID mismatch")
         try:
+            if type(priority) is not int or (priority and self.ready.get('admission_policy', {}).get('policy') != 'priority'):
+                raise ValueError("invalid request priority for DP scheduling policy")
+            if _deadline_ns is not None and self.ready.get('request_deadline') != 'monotonic_ns':
+                raise ValueError("unsupported DP request deadline")
             request = copy.deepcopy(request)
             validate_request(request, self._text_config['vocab_size'], coordinator_length_check=self._dense_qwen35)
         except BaseException:
@@ -621,7 +650,8 @@ class ProcessDPModel:
             reservation = self._reserve(cancel_event, request=request, _uuid=_uuid)
         with self._lease(cancel_event, request, reservation) as (rank, request_id, replica, decision, key):
             try:
-                result = replica.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=key)
+                extra = dict(priority=priority, _deadline_ns=_deadline_ns) if self._dense_qwen35 else {}
+                result = replica.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=key, **extra)
             except Exception as error:
                 if hasattr(error, 'report'):
                     error.report = dict(error.report, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
@@ -737,7 +767,7 @@ class ProcessDPModel:
                             errors.append(f'{type(error).__name__}: {error}')
             with self._condition:
                 # 原生工作已回收；暂停在 yield 的调用者可稍后关闭迭代器，不能阻塞停服。
-                self._busy.clear()
+                self._executing.clear()
                 for ticket in self._reservations.values():
                     ticket['state'] = 'finished'
                 self._reservations.clear()

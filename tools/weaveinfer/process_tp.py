@@ -95,7 +95,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     admission = process_admission.options(args)
     if process_admission.settings(**admission) != process_admission.DEFAULT_POLICY:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if allow_pd or is_attention_ep(args) or getattr(args, 'dp', 1) != 1 or model_backend(path) != QWEN35_BACKEND:
+        if allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND:
             raise ValueError("admission policy requires the Qwen3.5 process backend")
         allowed.update(admission)
     if (getattr(args, 'chunked_prefill_size', -1) != -1 or getattr(args, 'threads', -1) != -1 or
@@ -336,7 +336,8 @@ class ProcessTPModel:
             messages.extend([dict(role='user', content=pair[0]), dict(role='assistant', content=pair[1])])
         messages.append(dict(role='user', content=query))
         return prepare_request(self.model_path, self.hf_tokenizer, None, messages=messages,
-                               max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed)
+                               max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed,
+                               coordinator_length_check=self._dense_qwen35 and "kv_capacity" in self.ready)
 
     def response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                  temperature=0.0, repeat_penalty=1.0, seed=0):

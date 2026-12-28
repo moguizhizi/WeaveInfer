@@ -250,8 +250,8 @@ class ChatService:
         self._dp_identity = getattr(session, "accepts_submission_uuid", False) is True  # 普通 DP 预约和执行沿用入口 UUID。
         self._load_routing = (getattr(session, 'routing', None) == 'load' and
                               callable(getattr(session, '_reserve', None)))
-        # 只有明确声明并发协议的会话可绕过旧版 Python 排队。副本池保留原预约协议。
-        self._direct = (session.ready.get("session_multiplex") == 1 and not self._load_routing)
+        # 普通 DP 只有全组确认并发能力才直接转交。仍复用负载预约和 UUID，无需等待前一个请求结束。
+        self._direct = (session.ready.get("session_multiplex") == 1 and (not self._load_routing or self._dp_identity))
         # 会话握手后固定。支持截止时间时，服务仍抑制过期输出，但不把超时转成显式取消。
         self._native_deadlines = self._direct and session.ready.get("request_deadline") == "monotonic_ns"
         self._relays = set()  # 直接转发模式下尚未退出的调用线程，停服时与会话一同排空。
@@ -324,6 +324,8 @@ class ChatService:
                     self._jobs.pop(job.id)
                     self._inflight.remove(job.internal_uuid)
                     self._relays.discard(relay)
+                    if job.reservation is not None:
+                        self.session._withdraw(job.reservation)
                     raise HTTPError(503, "cannot forward request") from error
             else:
                 self._queue.append(job)
@@ -440,7 +442,7 @@ class ChatService:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
                 top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
-                coordinator_length_check=self._direct and "kv_capacity" in self.session.ready)
+                coordinator_length_check=self._direct and (self._dp_identity or "kv_capacity" in self.session.ready))
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
                             job.cancel_reason if job.cancel.is_set() else "request deadline exceeded")
@@ -477,21 +479,20 @@ class ChatService:
         try:
             if self._dp_identity and job.reservation is None:
                 job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
+            identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
+            extra = {"_uuid": job.internal_uuid} if identified else {}
+            if job.payload.get("priority", 0):
+                extra["priority"] = job.payload["priority"]
+            if self._native_deadlines:
+                # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
+                extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
+            cancel_event = job.native_cancel if self._native_deadlines else job.cancel
+            callback = on_token if decoder or self._metrics is not None else None
             if job.reservation is not None:
-                identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
-                report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
-                    on_token=on_token if decoder or self._metrics is not None else None, **identity)
+                report = self.session._generate_reserved(job.reservation, request, cancel_event=cancel_event,
+                                                         on_token=callback, **extra)
             else:
-                identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
-                extra = {"_uuid": job.internal_uuid} if identified else {}
-                if job.payload.get("priority", 0):
-                    extra["priority"] = job.payload["priority"]
-                if self._native_deadlines:
-                    # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
-                    extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
-                cancel_event = job.native_cancel if self._native_deadlines else job.cancel
-                report = self.session.generate(request, cancel_event=cancel_event,
-                    on_token=on_token if decoder or self._metrics is not None else None, **extra)
+                report = self.session.generate(request, cancel_event=cancel_event, on_token=callback, **extra)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
         except (GenerationRejected, GenerationObserverError) as error:

@@ -121,6 +121,10 @@ elif [[ ${1:-} == --batch-peer-only ]]; then
     shift
     name=batch_peer
     runner=run_batch_peer.py
+elif [[ ${1:-} == --worker-graph-only ]]; then
+    shift
+    name=worker_graph
+    runner=run_worker_graph.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

@@ -819,6 +819,10 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_batch_peer_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_batch_peer_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_worker_graph_check EXCLUDE_FROM_ALL test/distributed/worker_graph_check.cpp)
+    target_include_directories(weaveinfer_worker_graph_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_worker_graph_check PRIVATE weaveinfer_process_tp)
+
     add_executable(weaveinfer_input_rejection_check EXCLUDE_FROM_ALL test/distributed/input_rejection_check.cpp)
     target_include_directories(weaveinfer_input_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_input_rejection_check PRIVATE weaveinfer_process_tp)

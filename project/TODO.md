@@ -706,7 +706,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q13](#tp-04q13) | [10.3 Python 服务与 C++ 协调器的请求和结果编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已确认沿用 JSON，待接入公共协议 | 待验证 | 未验收 | 核对各模型的请求、流式结果、最终结果和错误均可正确解析并关联原请求，保留后续切换二进制编码的能力 |
 | [TP-04Q14](#tp-04q14) | [10.3 C++ 协调器与 GPU Worker 的指令和应答编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已确认沿用二进制编码，待接入公共协议 | 待验证 | 未验收 | 核对各模型共用编解码逻辑，收发双方对指令、请求归属及应答内容的解释一致 |
 | [TP-04Q15](#tp-04q15) | [10.3 大规模数据的引用传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已确认优先复用已有数据，待落实 | 待验证 | 未验收 | 核对接收方能按引用或位置映射读取正确数据，避免逐轮重复序列化 |
-| [TP-04Q16](#tp-04q16) | [10.4 公共 GPU 集合通信模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 已确认全项目共用，独立于进程控制协议，待落实 | 待验证 | 未验收 | 核对各模型执行器按依赖调用同一套公共通信接口，卡间中间张量无需协调器转发。层间执行顺序见 [TP-04M2](#tp-04m2) |
+| [TP-04Q16](#tp-04q16) | [10.4 公共 GPU 集合通信模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 普通 TP 稠密层内归约已接公共通信模块 | 待编译及原生链路验证 | 未验收 | 核对各模型执行器按依赖调用同一套公共通信接口，卡间中间张量无需协调器转发。层间执行顺序见 [TP-04M2](#tp-04m2) |
+| [TP-04Q16a](#tp-04q16a) | [归约张量与布局证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#worker-sum) | Python 合成双卡记录 | 16/16 通过 | 验收成功 | 含错序、错误路径、缺帧和张量告警，不含设备执行 |
+| [TP-04Q16b](#tp-04q16b) | [Qwen3 稠密 TP2 的 FP32 归约](../docs/tp/IMPLEMENTATION_PLAN.md#worker-sum) | 已接生产路径与诊断 | 待编译及设备验证 | 未验收 | 逐卡复算每层两次 SUM，核对最终生成 |
+| [TP-04Q16c](#tp-04q16c) | [Qwen3.5 稠密 TP2 的 FP16 归约](../docs/tp/IMPLEMENTATION_PLAN.md#worker-sum) | 已接生产路径与诊断 | 待编译及设备验证 | 未验收 | 逐卡复算查表及每层两次 SUM，核对最终生成 |
 | [TP-04Q17](#tp-04q17) | [10.4 GPU 通信组初始化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 已接异步握手核验和本卡 NCCL 成员检查 | 待编译及 TP4 实机验证 | 未验收 | 核对参与成员及各卡就绪情况，所需通信不可用时该组不得接单。权重准备时序见 [TP-04M1](#tp-04m1) |
 | [TP-04Q17a](#tp-04q17a) | [通信组启动协议夹具与成员判定](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | Python 模拟 | 17/17 通过 | 验收成功 | 双进程故障帧和合成成员记录，不含原生控制端 |
 | [TP-04Q17b](#tp-04q17b) | [慢卡半帧期间的启动失败反馈](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | 复用 C++ 进程组主机检查 | 待编译及主机验证 | 未验收 | 有效错误立即中止，错误归属正确，已启动的进程全部回收 |
@@ -3515,6 +3518,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q16"></a>
 
 **TP-04Q16｜公共 GPU 集合通信模块**　2026-12-26 用户确认[集合通信独立于进程控制协议，全项目共用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives)。沿正式 TP 推理入口对照[图 71](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ipc-collectives)，核对 Qwen3 和 Qwen3.5 执行器在需要跨卡归约时调用各 Worker 内的公共通信模块，检查各卡归约结果及其使用情况。对照进程控制消息确认协调器无需转发层间张量。逐层执行边界沿用 [TP-04M2](#tp-04m2)。
+
+<a id="tp-04q16a"></a>
+
+**TP-04Q16a｜归约张量与布局证据判定**　2026-12-28 [Python 专项](../test/distributed/run_worker_sum.py) 20261228T071008Z_worker_sum_53a08989 检查两种精度、错误序号、进程、形状、精度、路径、非有限数、截断输入及单点数值告警。另有 225 项兼容模拟，未在本地执行 C++ 或 CUDA。
+
+<a id="tp-04q16b"></a>
+
+**TP-04Q16b｜Qwen3 稠密 TP2 的 FP32 归约**　从[正式进程生成入口](../tools/weaveinfer/qwen3_process_chat.py)运行 TP1 与 TP2，以每层注意力和下投影两次归约核验 FP32 NCCL 的本卡输入与结果。TP2 记录要与两张卡的启动和退出身份匹配，按三级规则保留生成结论。
+
+<a id="tp-04q16c"></a>
+
+**TP-04Q16c｜Qwen3.5 稠密 TP2 的 FP16 归约**　同样通过[正式入口](../tools/weaveinfer/qwen3_process_chat.py)运行两个并行规模，按文本层数核对每轮词嵌入和每层两次投影。TP2 使用 FP16 NCCL，检查各卡向量及实际生成。不得用投影微测试代替。
 
 <a id="tp-04q17"></a>
 

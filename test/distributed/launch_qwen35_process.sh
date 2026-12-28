@@ -77,6 +77,10 @@ elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime
     runner=run_model_lifetime.py
+elif [[ ${1:-} == --page-ownership-only ]]; then
+    shift
+    name=page_ownership
+    runner=run_page_ownership.py
 elif [[ ${1:-} == --request-references-only ]]; then
     shift
     name=request_references

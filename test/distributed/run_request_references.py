@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """跨卡按需查询、共享引用核对和独立请求退出后的继续生成。"""
 
+import json
+import os
 import struct
+
+from run_page_ownership import audit, identity
 
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
@@ -104,8 +108,13 @@ def probe(args, directory, row, *, peer=False):
     build = args.build.resolve()
     name = row["case"]
     command = [str(build / "weaveinfer_request_references_check")]
+    env = os.environ.copy()
     if name in DEVICE:
         row.update(world=DEVICE[name], backend=f"process/TP{DEVICE[name]}")
+        trace = directory / "trace"
+        trace.mkdir()
+        env.update(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(trace.resolve()),
+                   WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory.resolve()))
         command.extend(["device", str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(DEVICE[name])])
     elif name in PAGES:
         command.extend(["pages", name])
@@ -114,30 +123,53 @@ def probe(args, directory, row, *, peer=False):
         world, states, error = CASES[name]
         command.extend([name, str(world), *map(str, wire(directory, name))])
         expected = "REJECTED " + error if error else "REFERENCES " + states
-    native = row["native"] = run_case(name, command, directory, 900 if name in DEVICE else 30, parse_json=False)
+    native = row["native"] = run_case(name, command, directory, 900 if name in DEVICE else 30,
+                                      parse_json=False, environment=env)
     if native["status"] != "PASS":
         raise ValueError(f"{name} {row['backend']} failed")
     output = (directory / f"{name}.stdout.log").read_text()
     if name in DEVICE:
-        return name, output
+        return name, output, args.model.resolve()
     if output != expected + "\n":
         raise ValueError(f"{name} {output!r} expected {expected!r}")
 
 
-def device(directory, name, output, row):
-    """/** 逐阶段核对所有卡。释放 A 后 B 继续解码，随后全新请求能再次领取缓存。 */"""
+def device(directory, name, output, model, row):
+    """/** 按卡核对重发前后的资源归属，并将两条未取消请求分别与单独执行的结果比对。 */"""
+    from run_generation_rounds import audit_samples, require
+    from transformers import AutoTokenizer
+
     expected = []
     for owner, generation, presence, position in ((1, 1, "H", 129), (1, 2, "D", 0), (1, 1, "A", 0),
-                                                  (2, 1, "H", 130), (2, 1, "A", 0), (4, 1, "H", 128)):
+                                                  (2, 1, "H", 130), (1, 1, "A", 0), (2, 1, "H", 130),
+                                                  (5, 1, "H", 2), (2, 1, "A", 0), (5, 1, "A", 0), (4, 1, "H", 128)):
         for rank in range(DEVICE[name]):
             expected.append(f"REF {rank} {owner} {generation} {presence} {position} {(position + 127) // 128}")
+    config = json.loads((model / "config.json").read_text())
+    text = config.get("text_config", config)
+    vocab = text["vocab_size"]
+    kinds = text.get("layer_types")
+    layers = "".join("L" if (kinds[i] == "linear_attention" if kinds else
+                              (i + 1) % text["full_attention_interval"] != 0) else "F"
+                     for i in range(text["num_hidden_layers"]))
     lines = output.splitlines()
-    if len(lines) != len(expected) + 1:
-        raise ValueError(f"{name} missing or duplicate evidence")
-    label, first, second, vocab = lines.pop(4 * DEVICE[name]).split()
-    if lines != expected or label != "SAMPLE" or not 0 <= int(first) < int(vocab) or not 0 <= int(second) < int(vocab):
-        raise ValueError(f"{name} incorrect release, continuation or restored prefix")
-    row.update(evidence=lines, peer_tokens=[int(first), int(second)], vocab=int(vocab))
+    generated = {}
+    for index, owner in ((7, 2), (8, 5), (10, 6), (10, 7)):
+        tag, source, first, second, size = lines.pop(index * DEVICE[name]).split()
+        require(tag == "SAMPLE" and int(source) == owner and int(size) == vocab, "unexpected sample identity")
+        generated[owner] = [int(first), int(second)]
+    require(lines == expected, "unconfirmed reference or incorrect progress")
+    row.update(evidence=lines, vocab=vocab, generated=generated)
+    audit(directory / "trace", layers, DEVICE[name], generated, row)
+
+    def result(owner):
+        prompt = list(range(1000, 1130)) if owner in (2, 6) else [137, 138]
+        return dict(uuid=identity(owner), token_ids=generated[owner], status="PASS", finish_reason="length",
+                    request=dict(token_ids=prompt, max_new_tokens=2, temperature=0, top_k=0, top_p=1, seed=0,
+                                 eos_token_ids=[]))
+    row.update(batch=[result(2), result(5)], solo=[result(6), result(7)])
+    tokenizer = AutoTokenizer.from_pretrained(str(model), local_files_only=True, trust_remote_code=False)
+    audit_samples(directory, vocab, tokenizer, row)
 
 
 if __name__ == "__main__":

@@ -11514,8 +11514,8 @@ namespace weaveinfer {
                 Data &downBias = *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName);
                 // 融合到本卡残差的路径不能先于进程组 SUM 写入隐藏状态。
                 if (processProjectionSum) {
-                    Qwen3CudaLinearSwiglu(cudaRunner, attenInput, gateUpWeight, gateUpBias,
-                                         gateupResult, swigluResult);
+                    Qwen35ProcessGateUp(cudaRunner, attenInput, gateUpWeight, gateUpBias,
+                                        gateupResult, swigluResult);
                     project(swigluResult, downWeight, downBias, mlpPart);
                     continue;
                 }

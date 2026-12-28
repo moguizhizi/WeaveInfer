@@ -2277,3 +2277,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程执行器](../../src/distributed/qwen35_executor.cpp)只在开启逐卡索引诊断时记录恢复来源、解除的引用总数和其中新领的回载目标页数。显存直接命中、仅从 CPU 恢复线性状态的新增目标页数均为零，按来源区分。另在进入主机加载前记录请求、资源代次、上下文、恢复位置及目标页数。
 - [Python 常驻入口](../../test/distributed/run_host_prefix.py)配置 TP2、16 或 18 页的逐卡容量及压力请求。[核验脚本](../../test/distributed/run_host_rollback.py)检查单卡或双卡分配失败时，失败卡没有发起主机加载，另一卡已经完成的恢复也未执行前向。撤销上下文后从零续算，逐卡核对实际输入、物理页范围、Decode 与冷请求的生成对照。已有显存恢复用例另查来源。
 - [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)的 --host-rollback-only 支持合成记录和已有设备产物两种模式。见 [TP-04S19c](../../project/TODO.md#tp-04s19c)。当前压力请求先于故障请求结束，尚需单独核对其他活动请求的共享引用。
+
+<a id="tp-cancel-row"></a>
+
+### 7.74 多卡在途批次只取消一个请求
+
+- [C++ 调度器](../../src/distributed/generation_round.cpp)在普通执行、归还伴随续算及恢复重试中，对照运行集合逐行确认 UUID、资源代次、已执行范围和全组占用。已经提交的三行保留原通信顺序。取消行仍计实际占页，停止交付并退出下一轮，按原代次完成归还。打开 WEAVEINFER_GENERATION_PROGRESS_TRACE 时，额外按卡记录已丢弃行的已确认位置、页数和槽位，正常服务不增加消息或同步。
+- [C++ 检查器](../../test/distributed/tp_cancel_check.cpp)在第二轮已提交、控制线程还未消费回执时发出取消。三个请求各有 128 个输入，首轮占三页，第二轮跨页后实际占六页。部分卡归还时仍保留六页，取消行交付终态时剩四页。主机检查用正式编解码生成可控的回执，设备检查由正式进程组执行，再在原组上分别独立运行同伴请求。
+- [Bash 入口](../../test/distributed/launch_qwen35_process.sh)使用 --tp-cancel-only，配合 --fixtures-only 检查合成记录，或使用已有构建产物进行主机及模型检查。[Python 判定](../../test/distributed/run_tp_cancel.py)在设备模式核对根卡采样的两步与实际交付的一步，分别对齐同伴的四个输出和独立生成结果，按 exact、top5、top5_near_tie 逐级判定。未在通信线上模拟 HTTP 取消，未通过增加跨卡等待控制时序。见 [TP-04S5](../../project/TODO.md#tp-04s5)。

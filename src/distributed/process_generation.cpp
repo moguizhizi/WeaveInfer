@@ -24,6 +24,15 @@ const char *ProcessGeneration::ReasonText(FinishReason reason) {
     throw std::logic_error("missing generation finish reason");
 }
 
+/** 当前进程启动时固定诊断开关，不在每轮调度中反复读取环境。 */
+static bool TraceGenerationProgress() {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        return value && value[0] == '1' && !value[1];
+    }();
+    return enabled;
+}
+
 /**
  * 仅在显式诊断时记录协调器的三个计数边界，不增加 Worker 通信。
  * @param event 提交、汇总前向完成或有效采样事件。
@@ -33,11 +42,7 @@ const char *ProcessGeneration::ReasonText(FinishReason reason) {
  */
 void ProcessGeneration::TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd,
                                     int64_t token) {
-    static const bool enabled = [] {
-        const auto *value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
-        return value && value[0] == '1' && !value[1];
-    }();
-    if (!enabled) return;
+    if (!TraceGenerationProgress()) return;
 
     const auto &key = request.Key();
     const auto id = RequestIdText(key.uuid);
@@ -536,8 +541,16 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
     if (const auto limit = ResidentLimit(); limit.pages) {
+        // 分层缓存只改变完整页来源。当前执行器仍要在一次 Prefill 结束时持有全部输入页。
         const auto required = limit.Required(prompt.size());
-        if (pools.FirstExceeded([required](size_t) { return required; })) {
+        const auto exceeded = pools.FirstExceeded([required](size_t) { return required; });
+        if (TraceGenerationProgress()) {
+            const auto id = RequestIdText(request.Key().uuid);
+            std::fprintf(stderr, "WEAVEINFER_KV_RESIDENCY %s %zu %u %u %llu %llu %d\n", id.data(), prompt.size(),
+                         options.maxNewTokens, limit.pageTokens, static_cast<unsigned long long>(required),
+                         static_cast<unsigned long long>(limit.pages), int(bool(exceeded)));
+        }
+        if (exceeded) {
             request.Finish(FinishReason::ERROR);
             if (request.Status() != RequestLifecycle::State::Finished)
                 throw std::logic_error("rejected request owns resources");

@@ -709,6 +709,8 @@ def serve(args, report, children, stack):
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "graph_lost_at_shutdown":
+                        report.pop("model_features")
                     if case == "resident_prefix_caps_lost":
                         report.pop("model_features")
                     if case == "resident_prefix_caps_changed":
@@ -808,6 +810,8 @@ def serve(args, report, children, stack):
                     return
                 result = dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
                               token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
+                if case == "graph_changed_result":
+                    result["execution"] = "eager"
                 if case == "resident_load_dp_cache":
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 0 if data["id"] == 1 else 128
@@ -844,6 +848,20 @@ def main():
         report = dict(status="PASS", backend=f"qwen35_process_tp{len(devices)}_eager", execution="eager", model_type="qwen3_5",
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=workers)
+        if args.get("--cuda-graph") == "1":
+            if len(devices) != 1:
+                raise ValueError("unexpected graph world")
+            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"]
+            report.update(backend="qwen35_process_tp1_decode_graph", execution="decode_cuda_graph",
+                          model_features=dict(common=list(names), ranks=[list(names)]))
+            if model.name == "graph_missing":
+                report.pop("model_features")
+            if model.name == "graph_wrong_rank":
+                report["model_features"]["ranks"][0].pop()
+            if model.name == "graph_wrong_mode":
+                report["execution"] = "eager"
+            if model.name == "graph_unexpected_backend":
+                report["backend"] = "qwen35_process_tp1_eager"
         if model.name.startswith("resident_load_dp_"):
             # 保留每次启动的真实 PID，启动在最后一个副本失败时也能逐组核实清理。
             (model / f"startup-{os.getpid()}.json").write_text(
@@ -902,10 +920,12 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
-            if len(devices) > 1:
+            if len(devices) > 1 or args.get("--cuda-graph") == "1":
                 report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
                                                   for _ in devices]
                 report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+                if model.name == "graph_bad_release":
+                    report["cache_after_unload"][0]["active"] = True
                 if model.name == "tp_missing_release":
                     report["cache_after_generate"].pop()
                 if model.name == "tp_bool_release":

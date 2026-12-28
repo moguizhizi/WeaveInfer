@@ -36,11 +36,11 @@ REJECT = {
     "wrong_coordinator": ([], "coordinator identity"),
     "switched_worker": ([], "worker changed during shutdown"),
     "tp_duplicate": (["--tp", "1,1"], "TP devices must be distinct"),
-    "graph": (["--cuda-graph"], "requires FP16 Eager"),
+    "graph": (["--cuda-graph", "--tp", "2"], "Decode Graph requires TP1"),
     "prefix_unaligned_tp2": (["--prefix-cache", "true", "--tp", "2",
                               "--prefix-cache-snapshot-interval-tokens", "127"], "invalid Qwen3.5 snapshot interval"),
-    "page": (["--page_size", "16"], "requires FP16 Eager"),
-    "capacity": (["--tokens", "4096"], "requires FP16 Eager"),
+    "page": (["--page_size", "16"], "requires FP16, page=128"),
+    "capacity": (["--tokens", "4096"], "requires FP16, page=128"),
     "moe": ([], "expected unquantized dense"),
     "quant": ([], "expected unquantized dense"),
 }
@@ -124,7 +124,7 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
     report["worker_memory"] = data
 
 
-def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=()):
+def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(), graph=False):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
      * @param name 入口名称或提前拒绝场景。
@@ -136,15 +136,18 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
      * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
      * @param batch 期望的显式并发数，-1 表示按设备自动选择。
      * @param tokens 期望的每轮 Token 预算，-1 表示按设备自动选择。
+     * @param graph 显式启用单行普通 Decode 图，预期后端和实际启动参数必须一致。
      * @param extra 传给正式命令入口的附加选项，独立于应答期望值。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
      */"""
+    backend = "qwen35_process_tp1_decode_graph" if graph else QWEN35_BACKEND
+    execution = "decode_cuda_graph" if graph else "eager"
     ratio = RATIOS.get(name, (None, None, 0.9))[2]
     if name in ("single", "single_wrong_coordinator", "single_custom"):
         request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
         try:
             report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio,
-                                max_batch=batch, max_batched_tokens=tokens)
+                                max_batch=batch, max_batched_tokens=tokens, cuda_graph=graph)
         except RuntimeError as error:
             if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
                 return dict(observed_error=str(error))
@@ -168,6 +171,8 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
 
     command = name if name in ENTRY else ("run" if name in ("graph", "tp_duplicate", "capacity", "moe", "switched_worker") else "serve")
     flags, reason = REJECT.get(name, ([], None))
+    if graph:
+        flags = [*flags, "--cuda-graph"]
     if name in RATIOS:
         command, option, ratio = RATIOS[name]
         flags = [option, str(ratio)]
@@ -200,11 +205,11 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
     if float(shutdown["gpu_memory_utilization"]) != ratio:
         raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
-            or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != QWEN35_BACKEND
-            or report["model_type"] != "qwen3_5" or report["execution"] != "eager"):
+            or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != backend
+            or report["model_type"] != "qwen3_5" or report["execution"] != execution):
         raise ValueError("wrong execution or incomplete shutdown")
     if command in ("serve", "server"):
-        if (result["status"] != "ready" or result["backend"] != QWEN35_BACKEND
+        if (result["status"] != "ready" or result["backend"] != backend
                 or result["workers"] != report["workers"] or result["model_load_count"] != 1):
             raise ValueError("different workers in health response")
         report["health"] = result

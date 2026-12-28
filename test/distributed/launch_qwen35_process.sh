@@ -253,6 +253,10 @@ elif [[ ${1:-} == --logits-only ]]; then
     shift
     name=vocabulary_logits
     runner=run_vocabulary_logits.py
+elif [[ ${1:-} == --lm-head-only ]]; then
+    shift
+    name=lm_head
+    runner=run_lm_head.py
 elif [[ ${1:-} == --projection-only ]]; then
     shift
     name=qwen35_projection

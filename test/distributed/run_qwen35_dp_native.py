@@ -26,17 +26,18 @@ FIXTURES = ("tp1", "tp2", "tied", "uneven", "lost", "duplicate", "swapped", "for
 DEVICE = ("layout_tp1", "layout_tp2", "batch_tp1", "batch_tp2")
 
 
-def partitions(logs, tp, vocab, hidden, tied, row):
+def partitions(logs, tp, vocab, hidden, tied, row, *, replicas=2):
     """/**
      * 逐副本复算两张词表的有效行。只接收原生协调器已核对全部源区间后的记录。
-     * @param logs 按 DP 编号排列的两个协调器日志，允许出现其他种类的诊断。
+     * @param logs 按 DP 编号排列的协调器日志，允许出现其他种类的诊断。
      * @param tp 每个副本的独立 TP 规模。
      * @param vocab 有效词表行数，不包含对齐填充。
      * @param hidden 每行的隐藏维。
      * @param tied 配置是否允许复用输入表，显式输出权重仍可独立加载。
      * @param row 保留所有读取到的分片证据，失败时不删除。
+     * @param replicas 启动前约定的副本数，普通 DP 检查固定两个，独立 TP 为一个。
      */"""
-    require(len(logs) == 2, "wrong replica count")
+    require(len(logs) == replicas and replicas > 0, "wrong replica count")
     rows = row["shards"] = []
     base, extra = divmod(vocab, tp)
     for dp, log in enumerate(logs):

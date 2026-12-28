@@ -2127,3 +2127,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型前向](../../src/models/qwen3_5.cpp)通过指令内回调提供本卡投影、旋转后的 Q、线性 V 的门控输入和实际输出。保留 CUDA C++ 的融合路径。门控前若数据尚未转置，按头借用有效前缀并跳过填充。[进程执行器](../../src/distributed/qwen35_executor.cpp)在缓存校验通过后从真实页表读取本轮每个位置的 K，覆盖直接写页的 Decode。
 - [C++ Worker](../../tools/src/tp_sum_trace.h)在已有多卡 Eager 归约诊断下设置 `WEAVEINFER_WORKER_HEAD_TRACE=1`，与 7.53、7.55 的额外采集模式互斥。记录层号、阶段、已提交归约次数和连续 FP16 形状。借用视图只用于同流复制，沿用有界缓冲区和原命令完成确认。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--head-norm-only`，追加 `--fixtures-only` 运行 [NumPy 合成检查](../../project/TODO.md#tp-04c5a3)。[Python 设备专项](../../test/distributed/run_qwen35_head_norm.py)使用单卡 PyTorch 和全宽权重对照各卡的 Q、K 和 Z 投影，再基于实际投影和门控前输入逐头复算归一化、部分旋转位置编码和 SiLU 门控。逐头报告误差，数值偏差保留 WARNING，证据不完整或布局、执行位置错误判失败。分别核对[普通分片](../../project/TODO.md#tp-04c5a4)和[复制 K 头](../../project/TODO.md#tp-04c5a5)，保留生成对照。
+
+<a id="executor-failure-wire"></a>
+
+### 7.57 公共执行器终止错误回执
+
+- [C++ 执行器边界](../../src/distributed/executor_result.h)保留[本地错误与可选来源](../../include/distributed/executor_command.h)。[Worker](../../src/distributed/executor_worker.cpp)区分重复请求、资源代次冲突、槽位耗尽及恢复状态异常。预热容量反馈和可独立处理的只读查询未命中继续使用专用应答。
+- [C++ 工作进程](../../tools/src/tp_worker.cpp)在当前连接没有未写完的帧时发送[结构化终止错误](../../src/distributed/executor_failure.h)。帧头关联会话和指令号，延迟归还沿用首发号。正文按小端编码，含 EFR1、Rank、操作、17 种错误码之一、5 种作用域之一和可选字段掩码。请求键、底层有符号错误码和本卡占用分别可选。请求范围必须有键，缺失占用不能解释为零。正文最多 4096 字节，必要时只缩短末尾诊断文本。
+- [C++ 协调器](../../src/distributed/process_group.cpp)按连接和原始计划核对错误，包括[提前批次](../../src/distributed/executor_window.h)和交错归还。收到可信的终止错误时，异步调用方可读取结构字段。若进程退出先于完整应答，只记录可核验的诊断。格式不可信、半帧或进程退出均按故障隔离，禁止用失败帧确认归还、采样或自动重发。此处仅处理终止路径，单请求可恢复错误需独立证明其余结果有效。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-failure-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_executor_failure.py) 独立构造与检查 17 个合法输入和 8 个异常输入。提供已构建的 [C++ 主机检查器](../../test/distributed/executor_failure_check.cpp) 后，同一组报文经正式编解码、混合批次关联和本地错误解包，核对逐字节回编码和准确拒绝原因。真实进程故障验证单列。

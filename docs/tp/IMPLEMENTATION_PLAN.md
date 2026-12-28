@@ -2042,3 +2042,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 检查器](../../test/distributed/run_inflight_recovery.py)经正式入口生成无故障对照，在同一连接的下一次提交中注入一次故障。[注入器](../../test/distributed/run_worker_recovery.py)核对专用协调器和目标子进程身份后，使用 pidfd 定向终止该 Worker。重建后再次提交独立请求，核验 Worker 更换及关闭结果。
 - [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
 - 完整生成逐请求按 exact、top5、top5_near_tie 顺序验收。附加 `--fixtures-only` 仅运行[模拟进程与合成轨迹](../../project/TODO.md#tp-04as2a)，不覆盖[分块重算](../../project/TODO.md#tp-04as2b)或[解码中断](../../project/TODO.md#tp-04as3b)设备验收。
+
+<a id="startup-weights"></a>
+
+### 7.47 本卡独立准备权重
+
+按[本地加载条件](QWEN35_PROCESS_MIGRATION.md#worker-local-load)，先接 Qwen3.5 稠密文本进程后端。原有控制检查、旧协议和其他模型不借用该模型的分片实现。
+
+1. [C++ 协调器](../../tools/src/tp_generate.cpp)在创建和重建[进程组](../../src/distributed/process_group.cpp)时传入快照绝对路径和执行器注册键。[C++ Worker](../../tools/src/tp_worker.cpp)绑定本卡并发送身份后，立即启动本地异步读取。控制线程继续参加通信组初始化，不等待另一张卡的读取进度。
+2. [执行服务](../../src/distributed/executor_worker.cpp)持有预读任务。[C++ 稠密读取器](../../src/distributed/qwen35_checkpoint.cpp)检查模型配置、[分片索引](../../src/distributed/checkpoint_index.h)和本卡区间，按目标顺序预读可完整容纳的原始分段。每个 Worker 最多暂存 16 MiB 原始权重，不占 GPU 页池。大段留到正式加载，预读线程不操作 CUDA 或 NCCL。
+3. [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)收到正式加载指令后才消费本卡任务，复核路径、模型、设备、Rank 和组规模，使用实际容量规划。文件号、大小及时间戳在交接和发布分片回执前分别核验，异常按加载失败处理。已读分段直接交给原转换和复制流程。首轮暂存在装载结束或失败时释放，容量重试重新建计划。整组仍需通信就绪、加载、预热与分片核对通过才接单。
+4. [Python 后台专项](../../test/distributed/run_startup_weights.py)经公共启动脚本的 \`--startup-weights-only\` 选择。附加 \`--fixtures-only\` 仅验[合成时序](../../project/TODO.md#tp-04m1a)，指定已有构建目录可验[主机交接](../../project/TODO.md#tp-04m1b)。设备模式另指定模型与架构。[延迟启动器](../../test/distributed/delayed_weight_worker.py)在三卡预读证据齐备后才原位启动 Rank 2，逐卡检查读取、建组和正式装载时序。与同配置正常 TP4 启动的实际生成按 exact、top5、top5_near_tie 逐级比较，设备结果见 [TP-04M1](../../project/TODO.md#tp-04m1)。

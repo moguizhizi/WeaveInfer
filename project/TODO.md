@@ -618,7 +618,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接单卡回执异常后清除候选，多副本待接入 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
 | [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 待实现后测量 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，Qwen3 普通 TP 和 Qwen3.5 稠密 TP1 已共用计划及收尾，其他路径待迁移 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
-| [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | 已确认具备本地加载条件即可开始，待实现 | 待验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
+| [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | Qwen3.5 稠密已接独立预读和 TP4 延迟启动入口 | 待编译及 TP4 实机验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
+| [TP-04M1a](#tp-04m1a) | [启动预读时序证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | Python 模拟 | 10/10 通过 | 验收成功 | 只验延迟放行条件和合成轨迹 |
+| [TP-04M1b](#tp-04m1b) | [本卡分片预读与正式加载交接](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | C++ 主机检查已接 | 待编译及主机验证 | 未验收 | 逐字节核对 TP1、TP2，身份不符或快照失效时拒绝 |
 | [TP-04M2](#tp-04m2) | [协调器按任务下发计划，Worker 自行推进各层计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-execution-scope) | 已确认六条执行约定，待实现 | 待验证 | 未验收 | 核对一次前向中的指令与通信顺序。各卡直接执行必要的集合通信，协调器按需等待相关结果，不得在层间增加全组确认或逐层发令 |
 | [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已抽取 [C++ 公共 CPU 规则](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)，普通 TP、MoE 及两条 PD 路径已接入，稠密 TP1 已接公共 GPU 采样器 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
 | [TP-04O](#tp-04o) | [12.1 默认 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接[稠密单卡贪心和随机采样](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-random)，多卡待接 | 待验证 | 未验收 | 核对 C++ 协调器管理采样参数并接收结果，普通生成在设备端选出 Token |
@@ -3152,6 +3154,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04m1"></a>
 
 **TP-04M1｜GPU Worker 启动时独立准备本卡权重**　2026-12-24 用户确认[各卡具备本地加载条件后独立读取和准备权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load)。对照[图 4](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-lifecycle)，在 TP4 启动时延迟 Worker 2 初始化，核对其余已具备条件的 Worker 可以在它完成初始化前开始读取本卡权重。检查通信组初始化和跨卡传输的依赖，确认在所有参与卡加载成功、分片匹配且通信可用后才对外接单。任一卡启动失败时不得将该 TP 组报告为就绪。此项只核对启动时序，常驻服务的请求执行见 [TP-04Z4](#tp-04z4)。
+
+2026-12-28 [启动预读专项](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights)在专用 TP4 会话中暂缓 Rank 2 启动，取另外三卡的实际预读事件后放行。对比正常启动的同配置输出，单独记录原生组初始化和文件交接凭据。仅覆盖进程后端 Qwen3.5 稠密路径。
+
+<a id="tp-04m1a"></a>
+
+**TP-04M1a｜启动预读时序证据判定**　2026-12-28 [Python 专项](../test/distributed/run_startup_weights.py) 20261228T064556Z_startup_weights_7d982432 核对正常时序、提前发布、迟读、缺失、截断、重复、错卡和交接不符等 10 项。同期权重、布局、完整性及配置的 43 项夹具和服务检查通过。未启动原生 Worker。
+
+<a id="tp-04m1b"></a>
+
+**TP-04M1b｜本卡分片预读与正式加载交接**　[主机检查器](../test/distributed/qwen35_weight_check.cpp)在临时目录使用小型单文件和分片夹具。核对三种本卡布局的实际区间、读取次数、转换前字节、容量更新和二次建计划，另外六项检查错误的路径、架构、设备、Rank、组规模及装载时快照失效。
 
 <a id="tp-04m2"></a>
 

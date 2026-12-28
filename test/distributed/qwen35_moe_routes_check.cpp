@@ -1,41 +1,13 @@
 #include "distributed/qwen35_moe_model.h"
 #include "distributed/qwen35_moe_cache.h"
 #include "distributed/worker_cuda.h"
-#include "distributed/worker_nccl.h"
+#include "qwen35_moe_group.h"
 #include <algorithm>
-#include <chrono>
 #include <fstream>
 #include <iostream>
-#include <thread>
 
 namespace {
 using namespace weaveinfer::distributed;
-namespace fs = std::filesystem;
-
-/** 只在测试进程组启动时交换 NCCL 身份，每个进程绑定一个逻辑设备。 */
-void Connect(int rank, int world, ncclComm_t &comm) {
-    RequireWorkerCuda(cudaSetDevice(rank), "select EP device");
-    if (world == 1) return;
-    ncclUniqueId id{};
-    if (!rank) {
-        RequireNccl(ncclGetUniqueId(&id), "EP bootstrap");
-        std::ofstream file("nccl.tmp", std::ios::binary);
-        file.write(reinterpret_cast<const char *>(&id), sizeof(id));
-        file.close();
-        if (!file) throw std::runtime_error("write group id");
-        fs::rename("nccl.tmp", "nccl.bin");
-    } else {
-        const auto start = std::chrono::steady_clock::now();
-        while (!fs::exists("nccl.bin")) {
-            if (std::chrono::steady_clock::now() - start > std::chrono::seconds(30))
-                throw std::runtime_error("missing group id");
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        std::ifstream file("nccl.bin", std::ios::binary);
-        if (!file.read(reinterpret_cast<char *>(&id), sizeof(id))) throw std::runtime_error("read group id");
-    }
-    RequireNccl(ncclCommInitRank(&comm, world, id, rank), "EP init");
-}
 
 /** 检查进程独占的一块临时设备区。执行结束后回收，不参与权重计费。 */
 struct Buffer {
@@ -242,7 +214,7 @@ int main(int argc, char **argv) {
         if (argc != 4) throw std::invalid_argument("expected RANK WORLD ACTIVE");
         const int rank = std::stoi(argv[1]), world = std::stoi(argv[2]);
         if (rank < 0 || rank >= world || world > 4) throw std::invalid_argument("invalid test group");
-        Connect(rank, world, comm);
+        moe_test::Connect(rank, world, comm);
         Run(rank, world, std::stoul(argv[3]), comm);
         if (comm) RequireNccl(ncclCommDestroy(comm), "EP destroy");
         return 0;

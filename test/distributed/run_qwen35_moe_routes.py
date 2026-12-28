@@ -234,12 +234,17 @@ def probe(args, directory, row, *, peer=False):
     """/** 启动独立的各卡进程，任何超时或失败都保留日志并回收本次所有进程组。 */"""
     name = row["case"]
     build(directory, name)
-    workers = ACTIVE[name]
+    group(args, directory, row, ACTIVE[name], "weaveinfer_qwen35_moe_routes_check")
+    return (name,)
+
+
+def group(args, directory, row, workers, binary):
+    """/** 各卡共享当前用例目录进行组初始化，逐进程记录工作量、返回码和完成凭据。 */"""
     row["workers"] = []
     with ExitStack() as stack:
         processes = []
         for rank, n in enumerate(workers):
-            cmd = [str(args.build.resolve() / "weaveinfer_qwen35_moe_routes_check"), str(rank), str(len(workers)), str(n)]
+            cmd = [str(args.build.resolve() / binary), str(rank), str(len(workers)), str(n)]
             out = stack.enter_context((directory / f"{rank}.stdout.log").open("wb"))
             err = stack.enter_context((directory / f"{rank}.stderr.log").open("wb"))
             proc = stack.enter_context(isolated_process(cmd, stdout=out, stderr=err, cwd=directory))
@@ -252,7 +257,6 @@ def probe(args, directory, row, *, peer=False):
     for rank, n in enumerate(workers):
         if f"complete {rank} {len(workers)} {n} " not in (directory / f"{rank}.stdout.log").read_text():
             raise ValueError("missing worker evidence")
-    return (name,)
 
 
 if __name__ == "__main__":

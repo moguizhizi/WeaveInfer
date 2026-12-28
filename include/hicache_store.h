@@ -84,6 +84,14 @@ struct Part {
     int gpu;          // 源或目标所在设备，负数为主机内存。
 };
 
+/**
+ * 借用一层 K 或 V 的完整物理页。只校验布局和范围，页引用和传输完成由调用方保证。
+ * @param manager 连续布局 [页数, 页长, 本卡头数, 头维度] 的池。
+ * @param id 本池内的物理页号。
+ * @return 页首地址、字节数及设备号，非法布局抛出异常。
+ */
+Part PageComponent(PagedCacheManager &manager, int id);
+
 /** 单次查询取得的只读 CPU 引用。卸载、淘汰等路径必须跳过正在回载的槽位。 */
 struct Hit {
     std::shared_ptr<HostPool::Slot> slot; // 保留至完成事件或取消后的清理结束。

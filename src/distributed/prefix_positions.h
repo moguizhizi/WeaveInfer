@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
@@ -37,17 +38,29 @@ public:
      */
     template<class Intersect>
     const Entry *Select(Intersect intersect) const {
-        std::array<uint8_t, Pages> flags{};
-        for (size_t i = 0; i < Pages; ++i) flags[i] = entries[i] != nullptr;
+        return SelectIncluding([](size_t) { return false; }, intersect).second;
+    }
+
+    /**
+     * 把本卡已核实的回载位置和显存快照合并，在同一次组内协商中选最长共同位置。
+     * @param reload 按完整页数判断缺失的显存快照能否通过本卡其他存储恢复。
+     * @param intersect 组内按位取交集，禁止增加本卡不能领取的位置。
+     * @return 共同页数和本卡显存快照。零页表示无命中，非零页且指针为空时才回载。
+     */
+    template<class Reload, class Intersect>
+    std::pair<size_t, const Entry *> SelectIncluding(Reload reload, Intersect intersect) const {
+        std::array<uint8_t, Pages> local{};
+        for (size_t i = 0; i < Pages; ++i) local[i] = entries[i] || reload(i + 1);
+        auto flags = local;
         intersect(flags);
 
-        const Entry *best = nullptr;
+        size_t best = 0;
         for (size_t i = 0; i < Pages; ++i) {
             if (!flags[i]) continue;
-            if (flags[i] != 1 || !entries[i]) throw std::runtime_error("invalid common prefix position");
-            best = entries[i];
+            if (flags[i] != 1 || !local[i]) throw std::runtime_error("invalid common prefix position");
+            best = i + 1;
         }
-        return best;
+        return {best, best ? entries[best - 1] : nullptr};
     }
 };
 

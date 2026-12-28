@@ -818,7 +818,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S8b](#tp-04s8b) | 故障组退出证据的判定 | Python 子进程与合成日志 | 7 个恢复场景及 12 个反例通过 | 验收成功 | 仅核对逐卡退出证据，不替代通信故障验收 |
 | [TP-04S8c](#tp-04s8c) | 强制回收快照与真实 waitpid 状态 | 已接 C++ 主机进程组 | 待编译运行 | 未验收 | 正常关组无强制记录，故障关组保留逐卡状态 |
 | [TP-04S8d](#tp-04s8d) | 设备工作组重建前的逐卡退出记录 | 已接常驻入口和恢复专项 | 待多卡验证 | 未验收 | 空闲、Prefill、Decode 及独立副本的原生退出证据 |
-| [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
+| [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接本卡流状态检查、首错保留和故障组隔离 | 待编译及设备故障验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
+| [TP-04S9a](#tp-04s9a) | 原生错误与清理结果的协议交付 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 7 个用例核对原生码、影响范围和代次 |
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 已接失联隔离及重建后恢复，待实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
 | [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
 | [TP-04S10b](#tp-04s10b) | [普通 DP 故障改造兼容性](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | 入口、路由和会话回归 | 148/148 后台模拟通过 | 验收成功 | 仅身份、取消、准入、时限和既有 DP 适配，不含 GPU |
@@ -4064,6 +4065,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s9"></a>
 
 **TP-04S9｜不可恢复的 CUDA 上下文故障**　核对失效上下文不再用于新任务，隔离并重建受影响的组。按[全组就绪条件](#tp-04m1)核对恢复服务的时点。
+
+<a id="tp-04s9a"></a>
+
+**TP-04S9a｜原始设备错误与收尾状态**　[主机专项](../test/distributed/batch_peer_check.cpp)模拟设备和通信错误、清理成功或失败、普通文本诊断及加载错误，将结果按正式协议编码后再解码。核对分类、原生码、失败请求代次及旧代拒绝，见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#worker-device-failure)。此项不包含真实 CUDA 上下文故障。
 
 <a id="tp-04s10"></a>
 

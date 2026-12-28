@@ -2320,3 +2320,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程组](../../src/distributed/process_group.cpp)仅向本组尚未退出的成员通过 pidfd 发送终止信号。强制回收完成或超时后按原会话逐卡保存 Rank、设备、PID、发信结果、回收标识、可取得的 waitpid 状态及是否曾超时。外部已回收时不推测退出码。后续重试不能抹去超时，禁止据此自动重建。
 - [C++ 常驻协调器](../../tools/src/tp_generate.cpp)在重新启动前或最终退出时将快照按卡写入标准错误，每条以 WEAVEINFER_WORKER_STOP 开头。signal_errno 为零只表示已发信，退出状态由 exit_code 或 signal 记录。保持原来的服务协议。退出后还需核实新组设备与资源安全，进程记录不代表 NCCL 正常销毁。
 - [Python 恢复检查](../../test/distributed/run_worker_recovery.py)和[在途检查](../../test/distributed/run_inflight_recovery.py)按故障前的成员逐项核对日志。模拟模式使用独立 Python 子进程，设备模式读取 C++ 原生日志。独立服务副本不得产生本次故障的回收记录。主机、模拟及设备验收分列于[待办主表](../../project/TODO.md#tp-04s8b)。
+
+<a id="worker-device-failure"></a>
+
+### 7.79 设备失败与清理状态
+
+- [C++ Worker](../../tools/src/tp_worker.cpp)在已有健康检查点查询本卡 CUDA 流。未完成表示仍有在途工作，其他查询错误阻止就绪或心跳成功。故障沿用原进程组隔离与重建条件。正常关闭的规约和释放日志各输出完整单行，供逐卡顺序检查。
+- [C++ 失败处理](../../src/distributed/executor_result.h)在执行器边界保留原生码，清理同步失败时只补缺失的码。访问安全未知时禁止复用。NCCL 错误保持组级分类。Qwen3.5 稠密执行器分别处理加载、恢复、前向提交、延迟完成和卸载，Qwen3 稠密执行器独立保留底层错误。CUDA C++ 的公共规约、采样及 Qwen3 层调用在各自原有检查点提供设备或通信诊断，C++ 词表汇总区保留拷贝错误码。不改变算子、权重或通信顺序。
+- [Python 验收入口](../../test/distributed/run_batch_peer.py)在 --build 模式另行核对 7 个 [C++ 错误交付用例](../../test/distributed/batch_peer_check.cpp)。只核对错误分类与协议归属，设备故障后的全组停止、资源安全和新组重新接单另见 [TP-04S9](../../project/TODO.md#tp-04s9)。

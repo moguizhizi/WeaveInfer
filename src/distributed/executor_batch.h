@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 
 namespace weaveinfer::distributed::sync_worker {
 
@@ -331,12 +332,15 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
  * @param vocab 本卡应返回的词表范围。回复和采样 ID 使用全局词表。
  * @param sample 接收批内序号、紧凑采样行号和暂存应答，返回实际采样 ID。
  * @param isolateSampling 仅独立多请求批次可在设备已同步且无共享缓存时报告非有限分数。
+ * @param confirm 通信组本卡状态检查。前向完成后、最后一行采样完成后分别执行，单卡可省略。
+ *                抛出异常即停止交付，禁止更新活动表或按可隔离故障回执。
  * @return 按原计划排列的应答。已隔离的采样故障只登记实际前向占用，不提交任何输出。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
                                        const std::optional<LogitsView> &logits,
-                                       const VocabularyShard &vocab, Sample sample, bool isolateSampling = false) {
+                                       const VocabularyShard &vocab, Sample sample, bool isolateSampling = false,
+                                       const std::function<void()> &confirm = nullptr) {
     const auto &items = submitted.items;
     // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
     size_t rows = 0;
@@ -403,6 +407,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     }
 
     if (logits && logits->buffer.wait) logits->buffer.wait();
+    if (confirm) confirm();
     uint32_t failed = 0;
     row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -419,6 +424,9 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
         if (replies[i].token >= vocab.total) throw std::runtime_error("invalid sampled token");
     }
+
+    // 非有限分数标记也依赖广播。通信失败时不得把整组故障降为可隔离的采样失败。
+    if (row && confirm) confirm();
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。
     std::array<ActiveRequest *, kMaxLocalRequests> targets{};

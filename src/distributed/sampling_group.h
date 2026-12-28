@@ -39,9 +39,9 @@ public:
      *               非法分数产生的保留值也由同一次广播传递，消费前逐卡检查。
      */
     void Publish(float *output) const {
-        if (broadcast && ncclBroadcast(output, output, 1, ncclFloat32, 0, broadcast, cudaStreamPerThread)
-                             != ncclSuccess)
-            throw std::runtime_error("sampling token broadcast failed");
+        if (broadcast)
+            RequireNccl(ncclBroadcast(output, output, 1, ncclFloat32, 0, broadcast, cudaStreamPerThread),
+                        "sampling token broadcast failed");
     }
 
 private:

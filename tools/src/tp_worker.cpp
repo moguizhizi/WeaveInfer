@@ -735,11 +735,7 @@ struct DeviceRuntime {
 
     void CheckHealth() {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        if (!controlOnly) {
-            ncclResult_t asynchronous;
-            CheckNccl(ncclCommGetAsyncError(comm, &asynchronous));
-            CheckNccl(asynchronous);
-        }
+        if (!controlOnly) weaveinfer::distributed::ConfirmWorkerCollective(comm);
 #endif
     }
 };
@@ -1246,6 +1242,11 @@ int main(int argc, char **argv) {
                 std::chrono::milliseconds(10000);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             if (sums) sums->Finish();
+            // 公共批次在回填活动表前已检查。兼容入口同样不能交付已知故障组的计算结果。
+            if (world > 1 && (response == Kind::PrefillLogits || response == Kind::LayerOutput ||
+                response == Kind::MoeLayerOutput || response == Kind::MoeLogits ||
+                response == Kind::PDPrefillDone || response == Kind::AllReduceResult))
+                runtime.CheckHealth();
             // 每个 Rank 使用会话独占目录。原子替换避免服务读取部分计数。
             if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.metrics &&
                 runtime.layerExecutor && (message.kind == Kind::EndQwen3Request ||

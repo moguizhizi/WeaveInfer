@@ -62,8 +62,8 @@ public:
                 throw std::runtime_error("cannot prepare vocabulary scores");
             send = slot;
         }
-        if (ncclAllGather(send, received, width, ncclFloat32, group, cudaStreamPerThread) != ncclSuccess)
-            throw std::runtime_error("vocabulary allgather failed");
+        RequireNccl(ncclAllGather(send, received, width, ncclFloat32, group, cudaStreamPerThread),
+                    "vocabulary allgather failed");
 
         const auto extra = shard.total % world;
         if (!extra) return received;

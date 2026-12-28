@@ -172,7 +172,9 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
             }
             return token;
-        }, isolateSampling);
+        }, isolateSampling, [this] {
+            if (parallel.world > 1) ConfirmWorkerCollective(comm);
+        });
 }
 
 /**

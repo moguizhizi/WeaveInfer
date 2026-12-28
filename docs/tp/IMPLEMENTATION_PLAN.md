@@ -2152,3 +2152,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../src/distributed/process_group.cpp)将[卸载操作](../../src/distributed/executor_protocol.h)放在公共控制帧头，线上正文长度为零。加载回滚也走该帧。正常卸载前停止接单并完成请求收尾，卸载和关闭进程分两步执行。
 - [C++ Worker](../../tools/src/tp_worker.cpp)仅在本卡把卸载帧转换为执行器操作。[本卡执行器管理](../../src/distributed/executor_worker.cpp)在修改状态前拒绝重复加载及仍有活动请求的卸载。所有参与卡在原指令上[一致确认忙碌](../../src/distributed/executor_failure.h)后，保留原模型和请求。应答不齐、部分成功、卸载中途出错或回滚不确定均隔离，禁止自动重发。空闲卸载在本卡执行器和托管资源清理后确认，后续加载创建新实例。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--model-lifetime-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_model_lifetime.py) 验证合成报文和重载记录。用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/model_lifetime_check.cpp)。再提供 `--model` 与 `--architecture` 使用可见设备 0 和 1，分别在单卡和双卡执行[忙碌后续算](../../project/TODO.md#tp-04q3c)、[重载隔离](../../project/TODO.md#tp-04b5a)和卸载后心跳检查。C++ 以实际返回的各行分数复核贪心采样，Python 核对两轮进度记录、词表、逐卡 PID 和关闭结果。
+
+<a id="executor-pending"></a>
+
+### 7.60 公共 Worker 跟踪本卡在途操作
+
+- [C++ 完成记录](../../src/distributed/executor_pending.h)对初始化、批次和抢占释放先探测一次。立即完成直接核对，未就绪时保留原句柄、原指令、提交映射及分数引用。不重发模型操作，不传递本地指针。模型提交错误与完成错误均按原操作反馈。
+- [C++ Worker 事件循环](../../tools/src/tp_worker.cpp)在无新指令时也检查本地事件，未就绪时可续写上一帧、推进已在途的独立归还、预取允许的后继计划并接收迟到撤销。连接只有部分数据时不等待收齐才检查设备。当前每卡跟踪一条初始化或批次，可与一条独立普通归还并存。后继帧的接收不会重入模型。
+- [C++ 活动表](../../src/distributed/executor_batch.h)在完成时重新核对初始化槽位、批次身份和释放上下文。[执行服务](../../src/distributed/executor_worker.cpp)保留提前批次的原始排列与执行前跳过的行，普通批次按完成结果采样。仍有在途任务时禁止卸载。发生故障时模型和托管缓冲存活至进程隔离。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-pending-only`。追加 `--fixtures-only` 运行 [Python 合成检查](../../test/distributed/run_executor_pending.py)，用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/executor_pending_check.cpp)。合成和主机范围见 [TP-04B11](../../project/TODO.md#tp-04b11)。Qwen3.5 稠密执行器的普通初始化与前向当前仍可同步完成，设备延迟及真正跨批计算重叠需另行核对。

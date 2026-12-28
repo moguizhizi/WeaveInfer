@@ -25,11 +25,21 @@ inline std::function<void(int, const char *, const Data &)> &ForwardActivationTr
     static thread_local std::function<void(int, const char *, const Data &)> trace;
     return trace;
 }
+
 /**
  * 取得本次指令的本卡归一化观察入口，仅在显式诊断时借用向量或激活。
  * @return 未绑定时为空，回调只在提交前向的线程内有效。
  */
 inline std::function<void(int, const char *, const Data &)> &ForwardNormTrace() {
+    static thread_local std::function<void(int, const char *, const Data &)> trace;
+    return trace;
+}
+
+/**
+ * 按本次指令借用逐头计算证据。输入和输出均来自实际执行路径，不保留设备指针。
+ * @return 默认未绑定，只在本线程的多卡 Eager 逐头诊断中有效。
+ */
+inline std::function<void(int, const char *, const Data &)> &ForwardHeadTrace() {
     static thread_local std::function<void(int, const char *, const Data &)> trace;
     return trace;
 }

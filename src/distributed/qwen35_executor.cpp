@@ -1351,6 +1351,7 @@ private:
         if (forwardTrace) {
             trace.activation = ForwardActivationTrace();
             trace.normalization = ForwardNormTrace();
+            trace.heads = ForwardHeadTrace();
         }
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
@@ -1420,6 +1421,24 @@ private:
                 if (!updates.Complete() || !CacheReady(req, end)) {
                     failureCode = Code::RESOURCE_UNKNOWN;
                     throw std::runtime_error("inconsistent hybrid cache layout or progress");
+                }
+                if (trace.heads) {
+                    // CacheReady 已核验页池、逻辑长度和物理页号。融合 Decode 直接写页，
+                    // Prefill 与 Decode 都在受保护的请求上下文中按本轮实际位置取 K。
+                    const size_t width = size_t(kvLayout.heads) * kvLayout.width;
+                    for (int i = 0; i < model->block_cnt; ++i) {
+                        if (model->IsLinearAttentionLayer(i)) continue;
+                        const auto &key = req.cache.pastKeyValues[i].first;
+                        const auto *pool = key.pagedKVCacheData;
+                        for (uint32_t pos = item.start; pos < end; ++pos) {
+                            const auto page = key.pageIndex.at(pos / kvLayout.pageLen);
+                            const size_t offset = size_t(page) * kvLayout.pageLen + pos % kvLayout.pageLen;
+                            auto *ptr = static_cast<uint16_t *>(pool->cudaData) + offset * width;
+                            Data view(DataType::FLOAT16, {1, kvLayout.heads, kvLayout.width}, DataDevice::CUDA, ptr);
+                            view.dataDeviceIds = pool->dataDeviceIds;
+                            trace.heads(i, "key_row", view);
+                        }
+                    }
                 }
                 if (probe) {
                     for (int i = 0; i < model->block_cnt; ++i) {

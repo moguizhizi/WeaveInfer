@@ -852,7 +852,9 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("sum trace requires multi-GPU Eager");
             const auto *mlp = std::getenv("WEAVEINFER_WORKER_MLP_TRACE");
             const auto *norm = std::getenv("WEAVEINFER_WORKER_NORM_TRACE");
-            sums.emplace(root, mlp && std::string(mlp) == "1", norm && std::string(norm) == "1");
+            const auto *heads = std::getenv("WEAVEINFER_WORKER_HEAD_TRACE");
+            sums.emplace(root, mlp && std::string(mlp) == "1", norm && std::string(norm) == "1",
+                         heads && std::string(heads) == "1");
         }
         ControlReplay replay;
         std::optional<DeferredRelease> deferred;

@@ -30,6 +30,7 @@ class WorkerSumTrace final : public ProcessSumObserver, public LinearSwigluTrace
 
     const bool traceMlp;            ///< 仅在单独开启稠密 MLP 诊断时借用同一页锁定区尾部。
     const bool traceNorm;           ///< 与门控专项分开采集，每次归一化记录之前已提交的归约次数。
+    const bool traceHeads;          ///< 只保存逐头专项的连续 FP16 区间，与隐藏向量和门控专项互斥。
     size_t tail{capacity};          ///< 每条命令自后向前保存各层输入和激活，始终不低于归约数据末尾。
     size_t sums{};                  ///< 本条指令已经提交输出复制的归约次数，用于确定投影所在层。
     std::ostringstream mlp;         ///< 各层的实际算子路径、形状与归约次序，随当前指令清空。
@@ -39,11 +40,12 @@ class WorkerSumTrace final : public ProcessSumObserver, public LinearSwigluTrace
     std::vector<Region> states;      ///< 其他激活按提交顺序读取，每条命令开始前清空。
     std::ostringstream stages;       ///< 各激活的实际层号、阶段、前置归约次数和连续布局。
 
-    /** 本卡激活只允许连续 FP16[1,T,H]。 */
-    static bool ValidActivation(const Data &t) {
+    /** 普通激活须为连续 FP16[1,T,H]。逐头专项还接受本卡连续的 [头数,T,D]。 */
+    static bool ValidActivation(const Data &t, bool heads = false) {
         return t.dataDevice == DataDevice::CUDA && t.dataType == DataType::FLOAT16 && t.cudaData &&
-               t.dims.size() == 3 && t.dims[0] == 1 && t.dims[1] > 0 && t.dims[2] > 0 &&
-               t.strides.size() == 3 && t.strides[2] == 1 && t.strides[1] == uint64_t(t.dims[2]);
+               t.dims.size() == 3 && (heads ? t.dims[0] > 0 : t.dims[0] == 1) && t.dims[1] > 0 && t.dims[2] > 0 &&
+               t.strides.size() == 3 && t.strides[2] == 1 && t.strides[1] == uint64_t(t.dims[2]) &&
+               (t.dims[0] == 1 || t.strides[0] == uint64_t(t.dims[1]) * t.dims[2]);
     }
 
     /** 将本卡中间张量写入诊断区尾部。前向失败时不生成不完整的设备证据。 */
@@ -51,23 +53,26 @@ class WorkerSumTrace final : public ProcessSumObserver, public LinearSwigluTrace
         const bool vector = traceNorm && tensor.dataDevice == DataDevice::CUDA && tensor.cudaData &&
                             tensor.dataType == DataType::FLOAT32 && tensor.dims.size() == 1 && tensor.dims[0] > 0 &&
                             tensor.strides.size() == 1 && tensor.strides[0] == 1;
-        if (!sequence || layer < 0 || !stage || !*stage || (!vector && !ValidActivation(tensor)))
+        if (!sequence || layer < 0 || !stage || !*stage || (!vector && !ValidActivation(tensor, traceHeads)))
             throw std::runtime_error("invalid activation trace");
 
         const int rows = vector ? 1 : tensor.dims[1];
         const int width = tensor.dims.back();
         const size_t unit = vector ? sizeof(float) : sizeof(uint16_t);
+        const size_t groups = traceHeads ? tensor.dims[0] : 1;
         const uint64_t elements = uint64_t(rows) * width;
-        if (elements > (tail - used) / unit)
+        if (elements > (tail - used) / unit / groups)
             throw std::runtime_error("oversized activation trace");
 
-        const size_t bytes = elements * unit;
+        const size_t bytes = elements * unit * groups;
         tail -= bytes;
         if (cudaMemcpyAsync(host + tail, tensor.cudaData, bytes, cudaMemcpyDeviceToHost,
                             cudaStreamPerThread) != cudaSuccess)
             throw std::runtime_error("cannot copy activation trace");
         states.emplace_back(tail, bytes);
-        stages << layer << ' ' << stage << ' ' << sums << ' ' << rows << ' ' << width;
+        stages << layer << ' ' << stage << ' ' << sums;
+        if (traceHeads) stages << ' ' << groups;
+        stages << ' ' << rows << ' ' << width;
         if (traceNorm) stages << (vector ? " f32" : " f16");
         stages << '\n';
     }
@@ -79,6 +84,7 @@ class WorkerSumTrace final : public ProcessSumObserver, public LinearSwigluTrace
             LinearSwigluTrace::Current() = nullptr;
         }
         if (traceNorm) ForwardNormTrace() = nullptr;
+        if (traceHeads) ForwardHeadTrace() = nullptr;
         ForwardTrace() = nullptr;
         ProcessAllReduce::ObserveSums(nullptr);
     }
@@ -89,10 +95,13 @@ public:
      * @param root 本次运行独占的输出目录，按进程号隔离各卡。
      * @param gateUp 是否额外记录 LinearSwiglu 调用及其本卡激活。
      * @param norms 是否转为采集本卡归一化，复用门控专项的有界暂存区和落盘顺序。
+     * @param heads 是否采集逐头归一化相关的实际投影与旋转、门控结果。
      */
-    explicit WorkerSumTrace(const char *root, bool gateUp, bool norms)
-        : directory(std::filesystem::path(root) / std::to_string(getpid())), traceMlp(gateUp), traceNorm(norms) {
-        if (traceNorm && traceMlp) throw std::invalid_argument("select one activation trace");
+    explicit WorkerSumTrace(const char *root, bool gateUp, bool norms, bool heads)
+        : directory(std::filesystem::path(root) / std::to_string(getpid())), traceMlp(gateUp),
+          traceNorm(norms), traceHeads(heads) {
+        if (int(traceNorm) + int(traceMlp) + int(traceHeads) > 1)
+            throw std::invalid_argument("select one activation trace");
         if (!std::filesystem::create_directory(directory)) throw std::runtime_error("stale worker sum trace");
     }
 
@@ -122,8 +131,8 @@ public:
         records.str(std::string{});
         records << (plan ? "batch" : message.kind == Kind::DecodeQwen3 ? "decode" : "prefill") << '\n';
         used = 0;
-        if (traceMlp || traceNorm) {
-            if (LinearSwigluTrace::Current() || ForwardActivationTrace() || ForwardNormTrace())
+        if (traceMlp || traceNorm || traceHeads) {
+            if (LinearSwigluTrace::Current() || ForwardActivationTrace() || ForwardNormTrace() || ForwardHeadTrace())
                 throw std::logic_error("nested activation trace");
             gates.clear();
             states.clear();
@@ -131,7 +140,8 @@ public:
             mlp.str(std::string{});
             tail = capacity;
             sums = 0;
-            auto &observer = traceNorm ? ForwardNormTrace() : ForwardActivationTrace();
+            auto &observer = traceHeads ? ForwardHeadTrace() :
+                (traceNorm ? ForwardNormTrace() : ForwardActivationTrace());
             observer = [this](int layer, const char *stage, const Data &tensor) {
                 Capture(layer, stage, tensor);
             };
@@ -213,11 +223,12 @@ public:
             paths.close();
             if (!values || !paths || !mlp) throw std::runtime_error("cannot save MLP trace");
         }
-        if (traceMlp || traceNorm) {
-            std::ofstream tensors(path / (traceNorm ? "norms.bin" : "activations.bin"), std::ios::binary);
+        if (traceMlp || traceNorm || traceHeads) {
+            const std::string name = traceHeads ? "heads" : (traceNorm ? "norms" : "activations");
+            std::ofstream tensors(path / (name + ".bin"), std::ios::binary);
             for (const auto &region : states) tensors.write(host + region.first, region.second);
             tensors.close();
-            std::ofstream order(path / (traceNorm ? "norms.txt" : "activations.txt"));
+            std::ofstream order(path / (name + ".txt"));
             order << stages.str();
             order.close();
             if (!tensors || !order || !stages) throw std::runtime_error("cannot save activation trace");

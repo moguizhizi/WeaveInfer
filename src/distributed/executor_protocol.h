@@ -21,9 +21,9 @@ public:
     uint32_t U32() { auto n = Get32(data, offset); offset += 4; return n; }
     uint64_t U64() { auto n = Get64(data, offset); offset += 8; return n; }
     /** 读取有长度前缀的非空字符串，拒绝路径中的内嵌零。 */
-    std::string Text() {
+    std::string Text(size_t limit = kMaxPayload) {
         auto n = U32();
-        if (!n || n > data.size() - offset) throw std::runtime_error("invalid model string length");
+        if (!n || n > limit || n > data.size() - offset) throw std::runtime_error("invalid model string length");
         std::string text(data.begin() + offset, data.begin() + offset + n);
         if (text.find('\0') != std::string::npos) throw std::runtime_error("embedded model string NUL");
         offset += n;
@@ -39,6 +39,8 @@ public:
         return key;
     }
     bool Empty() const { return offset == data.size(); }
+    /** 可选扩展前先确认剩余空间足以读取四字节标记，短尾部交给 Finish 拒绝。 */
+    bool HasTag() const { return data.size() - offset >= 4; }
     /** 只查看下一扩展标记，截断时由有界读取报错。 */
     bool NextIs(uint32_t tag) const { return !Empty() && Get32(data, offset) == tag; }
     /** 提取一份有长度前缀的单项应答，禁止越界或空帧。 */
@@ -97,6 +99,20 @@ inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
 inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
+
+inline constexpr uint32_t kModelFeatures = 0x31504143; // CAP1
+
+/** 限制每卡加载应答的能力数量和名称长度。允许新增可选名称，禁止重复或包含控制字符。 */
+inline bool ValidFeatures(const FeatureSet &features) {
+    if (features.empty() || features.size() > 64) return false;
+    for (auto it = features.begin(); it != features.end(); ++it) {
+        const auto &name = *it;
+        if (name.empty() || name.size() > 64 || name.front() < 'a' || name.front() > 'z' ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
+            std::find(features.begin(), it, name) != it) return false;
+    }
+    return true;
+}
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
@@ -529,7 +545,17 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, reply.prefill->alignment);
             Put32(out, reply.prefill->tailMinimum);
         }
-    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill) {
+        if (!reply.enabled.empty()) {
+            if (!ValidFeatures(reply.enabled)) throw std::invalid_argument("invalid model features");
+            Put32(out, kModelFeatures);
+            Put32(out, uint32_t(reply.enabled.size()));
+            for (const auto &feature : reply.enabled) {
+                Put32(out, uint32_t(feature.size()));
+                out.insert(out.end(), feature.begin(), feature.end());
+            }
+            if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
+        }
+    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
@@ -633,16 +659,23 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         reply.weights.reserve(slices);
         for (uint32_t i = 0; i < slices; ++i)
             reply.weights.push_back({in.Text(), in.U64(), in.U64(), in.U64(), in.U64()});
-        if (!in.Empty()) {
+        if (!in.Empty() && !in.NextIs(kModelFeatures)) {
             if (in.U32() != kKVCapacity) throw std::runtime_error("unknown load reply extension");
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
-            if (!in.Empty()) {
+            if (!in.Empty() && !in.NextIs(kModelFeatures)) {
                 if (in.U32() != kPrefillRules) throw std::runtime_error("unknown load reply extension");
                 reply.prefill = PrefillLimits{in.U32(), in.U32(), in.U32()};
                 if (!reply.prefill->Valid()) throw std::runtime_error("invalid loaded Prefill limits");
             }
+        }
+        if (in.HasTag() && in.NextIs(kModelFeatures)) {
+            in.U32();
+            const auto count = in.U32();
+            if (!count || count > 64) throw std::runtime_error("invalid model feature count");
+            for (uint32_t i = 0; i < count; ++i) reply.enabled.push_back(in.Text(64));
+            if (!ValidFeatures(reply.enabled)) throw std::runtime_error("invalid model features");
         }
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))

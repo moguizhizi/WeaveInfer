@@ -157,6 +157,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
+    features = std::move(confirmed.enabled);
+    rankFeatures = std::move(confirmed.rankFeatures);
     prefill = confirmed.prefill.value_or(PrefillLimits{});
     const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
     if (!backend.fusedPrefill && (required > load.prefillLimit ||
@@ -434,6 +436,8 @@ void ProcessGeneration::Unload() {
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
+    features.clear();
+    rankFeatures.clear();
     pools = {};
     readyPages.reset();
 }
@@ -455,6 +459,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
+    if (!features.empty() && options.temperature > 0 &&
+        std::find(features.begin(), features.end(), "random_sampling") == features.end())
+        throw std::invalid_argument("unsupported model feature: random_sampling");
     if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
         throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)

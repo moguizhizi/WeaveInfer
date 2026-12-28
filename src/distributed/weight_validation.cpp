@@ -1,6 +1,7 @@
 #include "weight_validation.h"
 #include "executor_protocol.h"
 #include "qwen35_checkpoint.h"
+#include <algorithm>
 
 namespace weaveinfer::distributed {
 
@@ -38,8 +39,22 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
             if (unavailable[rank]) continue;
             try {
                 replies[rank] = protocol::DecodeReply(cmd, messages[rank].payload);
-                if (devices.size() > 1 && !replies[rank]->kvPages)
+                const auto &reply = *replies[rank];
+                if (devices.size() > 1 && !reply.kvPages)
                     throw std::runtime_error("missing loaded KV capacity");
+                const auto &features = reply.enabled;
+                auto has = [&](const char *name) {
+                    return std::find(features.begin(), features.end(), name) != features.end();
+                };
+                if (features.empty()) throw std::runtime_error("missing model feature report");
+                for (const auto *name : {"text", "greedy", "gpu_sampling"})
+                    if (!has(name)) throw std::runtime_error(std::string("unsupported model feature: ") + name);
+                if (cmd.prefillLimit && !has("chunked_prefill"))
+                    throw std::runtime_error("unsupported model feature: chunked_prefill");
+                if (cmd.requestSlots > 1 && !has("preempt_release"))
+                    throw std::runtime_error("unsupported model feature: preempt_release");
+                if (bool(cmd.prefix) != has("prefix_cache") || (has("host_prefix") && !cmd.prefix))
+                    throw std::runtime_error("inconsistent model feature: prefix_cache");
             } catch (const std::exception &error) {
                 throw std::runtime_error(location(rank) + error.what());
             }
@@ -51,11 +66,23 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
         if (shortage) throw *shortage;
 
         auto result = std::move(replies.front().value());
+        result.rankFeatures.reserve(devices.size());
+        result.rankFeatures.push_back(result.enabled);
         if (devices.size() > 1) {
             result.rankKVPages.reserve(devices.size());
             result.rankKVPages.push_back(result.kvPages);
             for (size_t rank = 1; rank < devices.size(); ++rank) {
                 const auto &local = replies[rank].value();
+                auto hostPrefix = [](const FeatureSet &names) {
+                    return std::find(names.begin(), names.end(), "host_prefix") != names.end();
+                };
+                if (hostPrefix(result.enabled) != hostPrefix(local.enabled))
+                    throw std::runtime_error(location(rank) + "inconsistent model feature: host_prefix");
+                result.rankFeatures.push_back(local.enabled);
+                auto &common = result.enabled;
+                common.erase(std::remove_if(common.begin(), common.end(), [&](const auto &feature) {
+                    return std::find(local.enabled.begin(), local.enabled.end(), feature) == local.enabled.end();
+                }), common.end());
                 if (bool(local.prefill) != bool(result.prefill))
                     throw std::runtime_error(location(rank) + "incomplete TP Prefill limits");
                 if (local.prefill) result.prefill->Intersect(*local.prefill);

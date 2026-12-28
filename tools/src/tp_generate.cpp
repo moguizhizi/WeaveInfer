@@ -787,6 +787,16 @@ int main(int argc, char **argv) {
                 }
             };
             SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+
+            auto featureList = [](const FeatureSet &features) {
+                Json::array values;
+                for (const auto &name : features) values.emplace_back(name);
+                return values;
+            };
+            Json::array ranks;
+            for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
+            report["model_features"] = Json::object{{"common", featureList(resident->Features())},
+                                                    {"ranks", std::move(ranks)}};
             if (session && resident->ResidentLimit().pages) {
                 report["continuous_batching"] = 1;
                 report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},

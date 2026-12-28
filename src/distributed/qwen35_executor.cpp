@@ -903,6 +903,7 @@ public:
             DenseLayout next;
             auto info = qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
+            if (hostRuntime) info.enabled.push_back("host_prefix");
             if (p.options.prefixCache) {
                 policy = qwen35::SnapshotPolicy::Plan(p.options.pageSize, p.options.snapshotTokens,
                                                       p.options.snapshotPages);

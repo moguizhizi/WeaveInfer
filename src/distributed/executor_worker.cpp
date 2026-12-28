@@ -256,6 +256,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             reply.vocab = model.vocabSize;
             reply.kvPages = model.capacity.pages;
             reply.prefill = model.prefill;
+            reply.enabled = model.enabled;
+            // 该能力描述本卡在采样组中承担的职责，非根卡只需准备好接收结果。
+            reply.enabled.push_back("gpu_sampling");
+            if (!group.Samples() || scratch) reply.enabled.push_back("random_sampling");
             reply.weights = std::move(model.weights);
             break;
         }

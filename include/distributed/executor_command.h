@@ -146,6 +146,8 @@ struct ExecutorReply {
     std::optional<uint32_t> readyPages{}; ///< 仅前缀初始化、批末或首次归还确认后更新。本卡可直接使用的页数，组内汇总取最小值。
     std::vector<uint32_t> rankReadyPages{}; ///< 仅在多卡汇总后按 Rank 保存各卡空闲量，供调度器逐卡核对上限。
     std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
+    FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
+    std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。

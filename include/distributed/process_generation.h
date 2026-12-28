@@ -205,6 +205,11 @@ public:
 
     /** 返回当前副本绑定的 Worker 数。卸载后仍用于校验本次退出回执。 */
     size_t Participants() const { return backend.ranks; }
+
+    /** 加载完成后可供本副本使用的共同能力，旧适配器无上报时为空。 */
+    const FeatureSet &Features() const { return features; }
+    /** 本次模型加载的逐卡原始声明，按 Rank 排列，随模型卸载失效。 */
+    const std::vector<FeatureSet> &RankFeatures() const { return rankFeatures; }
     /** 无活动请求时清理可复用前缀。 */
     void Clear();
     /** 显式卸载实例，保留通信组。 */
@@ -254,6 +259,8 @@ private:
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
+    FeatureSet features;                  ///< 仅在加载时写入的组内能力交集，不被后续的计算回执覆盖。
+    std::vector<FeatureSet> rankFeatures;  ///< 本次加载的逐卡能力，与进程组顺序一致。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
     bool uncertain{};              ///< 在途或通信异常时不得报告空闲。

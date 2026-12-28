@@ -45,6 +45,10 @@ elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control
     runner=run_replica_control.py
+elif [[ ${1:-} == --control-retry-only ]]; then
+    shift
+    name=control_retry
+    runner=run_control_retry.py
 elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies

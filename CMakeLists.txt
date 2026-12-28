@@ -782,6 +782,10 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_group_replies_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_group_replies_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_control_retry_check EXCLUDE_FROM_ALL test/distributed/control_retry_check.cpp)
+    target_include_directories(weaveinfer_control_retry_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_control_retry_check PRIVATE weaveinfer_process_tp)
+
     add_executable(weaveinfer_tp_worker tools/src/tp_worker.cpp)
     target_include_directories(weaveinfer_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_process_tp)

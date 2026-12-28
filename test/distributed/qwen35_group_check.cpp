@@ -118,10 +118,12 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
 
     Json::array states;
     for (size_t rank = 0; rank < world; ++rank) {
-        const auto progress = group.QueryWorker(rank, {ExecutorOp::QueryState, b});
+        auto progressResult = group.QueryWorkerAsync(rank, {ExecutorOp::QueryState, b});
         ExecutorCommand usage{ExecutorOp::QueryState};
         usage.memoryStats = true;
-        const auto resources = group.QueryWorker(rank, usage);
+        auto resourceResult = group.QueryWorkerAsync(rank, usage);
+        const auto resources = resourceResult.get();
+        const auto progress = progressResult.get();
         Check(progress.computed == 3 && progress.usage.pages == 1 && progress.usage.slots == 1 &&
               resources.usage.slots == 2 && resources.usage.pages == 2 && resources.memory &&
               resources.memory->storage.kvPool, "wrong per-worker progress or usage");
@@ -151,6 +153,9 @@ int main(int argc, char **argv) {
         options.workerPath = argv[1];
         for (int i = 3; i < argc; ++i) options.devices.push_back(std::stoi(argv[i]));
         options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+        // 仅本项设备验证启用设计中的评估参数，检查正常执行、未命中和收尾均可使用同一协议。
+        options.releaseRetry = {10000, 2};
+        options.queryRetry = {10000, 2};
         options.pageSize = 128;
         options.cacheTokens = 2048;
         ProcessGroup group;

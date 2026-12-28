@@ -2469,3 +2469,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在显式开启多卡图诊断时，按 Worker 分目录记录多请求前向完成后的图规格、真实行数和逐行身份、位置。普通前向的图规格为零。诊断时等待本卡末项完成后再写文件，正常调度不增加查询或屏障。
 - [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)在 TP2、TP4 各以相同输入执行两种模式。首轮四行回放后移除 D，把 C、A、B 重新排列。关闭补齐时三行执行普通前向，开启时第四行使用独立页。补入 E 后以 B、C、A、E 再次精确回放。每轮从批次回执核对各卡占用，仅在全部请求结束后逐卡检查归零。
 - [Python 验收](../../test/distributed/run_qwen35_tp_graph_padding.py)由后台启动器的 --qwen35-tp-graph-padding-only 选择。核对每张卡的实际输入、页表、补齐元数据和回放次数。允许不同卡的物理页编号不同。分别执行全贪心和混合随机采样，对照根卡的逐步采样记录及结果槽，按请求比较两种模式。模拟范围见 [TP-04AL2a](../../project/TODO.md#tp-04al2a)，设备范围见 [TP-04AL2b](../../project/TODO.md#tp-04al2b) 和 [TP-04AL2c](../../project/TODO.md#tp-04al2c)。单卡延迟下的独立推进仍需单独验证。
+
+<a id="dense-tp-graph-sum"></a>
+
+### 7.96 单行解码图的逐次归约验证
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)仅在指定 WEAVEINFER_QWEN35_DECODE_SUM_DIR 后开启[本卡观察器](../../src/distributed/qwen35_decode_sum_trace.h)。加载时为每卡分配独立的页锁定主机缓冲区。按实际调用顺序保留查表、各层注意力和 MLP 输出投影的 FP16 输入及归约结果，形状均为 [1,1,H]。
+- [CUDA C++ 公共归约](../../src/distributed/process_allreduce.cu)仍在前向流上执行 NCCL SUM。普通前向通过同一观察器逐次提交异步拷贝，图路径仅在单行捕获时记录拷贝节点。临时前缀及预热不记作回放。重建 KV 池后重新捕获并更新代次。每轮覆盖旧记录，复用已有的本卡完成确认后才写文件，销毁图后释放页锁定内存。诊断有额外搬运开销，不用于性能比较。
+- [Python 专项](../../test/distributed/run_qwen35_tp_graph_sum.py)通过 --qwen35-tp-graph-sum-only 对照同组普通前向和图回放。按请求身份、位置、卡号及捕获代次验证证据。每次将各卡贡献按 FP64 求和后转 FP16，分别比较各卡输出。两路径的输入前缀一致时再按序比较贡献和结果，分歧后记录跳过的位置。缺失、非有限、身份或形状错误判失败，专属张量偏差记录告警，与生成三级判定分开。见 [TP-04AL3a](../../project/TODO.md#tp-04al3a)、[TP-04AL3b](../../project/TODO.md#tp-04al3b)、[TP-04AL3c](../../project/TODO.md#tp-04al3c)。

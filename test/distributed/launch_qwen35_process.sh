@@ -65,6 +65,10 @@ elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry
     runner=run_control_retry.py
+elif [[ ${1:-} == --executor-failure-only ]]; then
+    shift
+    name=executor_failure
+    runner=run_executor_failure.py
 elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies

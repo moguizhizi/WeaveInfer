@@ -2095,3 +2095,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 配置解析](../../src/distributed/qwen35_config.cpp)校验 V 头能否按 K 头分组。[C++ 本卡分片器](../../src/distributed/qwen35_checkpoint.cpp)在读取文件索引之前核对 TP 规模，计算各卡首尾边界，检查本卡至少取得一个完整 K 头和对应的全部 V 头。常规加载和启动预读都先做这项检查。协调器按同一规则核对已加载的各卡权重回执，不增加卡间等待。
 - [Python 专项](../../test/distributed/run_linear_limit.py)经[后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--linear-limit-only`。添加 `--fixtures-only` 检查[合成证据](../../project/TODO.md#tp-04c3b1)。指定已有构建目录 `--build` 则调用 [C++ 主机读取器](../../test/distributed/qwen35_weight_check.cpp)检查[双卡各自的拒绝顺序](../../project/TODO.md#tp-04c3b2)。另加 `--architecture` 后，使用[正式生成入口](../../tools/src/tp_generate.cpp)验证[整组拒绝](../../project/TODO.md#tp-04c3b3)，无需下载模型。
 - 负向夹具同时提供非法分组和损坏的分片索引，必须先报告实际 TP 规模、K 头数与分组原因。合法的等分和非均分读取继续通过 `--partition-only` 对照手工区间和源文件字节。
+
+<a id="dense-gate-up"></a>
+
+### 7.53 Qwen3.5 稠密本卡 Gate 与 Up
+
+1. [C++ 模型前向](../../src/models/qwen3_5.cpp)在进程 TP 的 Down 投影前调用[本卡门控入口](../../include/models/qwen3_5_projection.h)，检查连续 FP16 输入、同卡的 Gate 与 Up 行、无偏置和输出缓冲区。保留[公共 CUDA 算子的路径选择](../../src/devices/cuda/cudadevice.cpp)。当前 [CUDA C++ 融合实现](../../src/devices/cuda/linear/fastllm-linear-fp16.cu)支持 1 至 7 个输入位置，8 个及以上由公共算子分步执行。该边界只适用于本专项的稠密 FP16 配置。
+2. 在 7.50 的双卡 Eager 诊断上显式设置 `WEAVEINFER_WORKER_MLP_TRACE=1`。[C++ Worker](../../tools/src/tp_sum_trace.h)仅在计算指令内绑定[算子观察器](../../include/devices/cuda/linear_swiglu_trace.h)，按实际分支记录融合或分步、形状和之前的归约次数。同流复制输入与门控结果，复用页锁定区尾部。归约从头部写入，两端不得重叠。命令结束后共用完成确认，记录只用于功能检查。
+3. [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--mlp-only`。添加 `--fixtures-only` 核对[合成数据](../../project/TODO.md#tp-04c4a1)。设备模式指定构建目录、实际架构和稠密模型目录，运行[正式双卡入口](../../project/TODO.md#tp-04c4a2)及[本卡拒绝检查](../../project/TODO.md#tp-04c4a3)。[Python 与 NumPy](../../test/distributed/run_qwen35_mlp.py)按原始权重的全局行号分别计算两次投影，分步路径先将两份中间值舍入为 FP16，再核对各通道门控。对照值采用 FP32 累加，非零误差保留为 WARNING，实际路径不符、证据缺失或非有限值判失败。生成结果单独执行三级验收。

@@ -345,7 +345,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C3b3](#tp-04c3b3) | [正式双卡入口拒绝非法线性分组](../docs/tp/IMPLEMENTATION_PLAN.md#linear-limit) | 已接两种失败配置 | 待 TP2 设备检查 | 未验收 | 核对组内身份、错误原因、禁止发布、权重未读和失败退出 |
 | [TP-04C3c](#tp-04c3c) | [线性注意力支持 TP 规模超过 K 头数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-large-tp) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估更大 TP 规模下的头分配与计算方式，单独验证正确性和开销 |
 | [TP-04C4](#tp-04c4) | [15.4 普通 TP 的稠密 MLP 权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已接 Gate、Up 配对行、Down 列和本卡中间层宽度 | 待验证 | 未验收 | 对照原始权重核对 Gate、Up 输出行与 Down 输入列同卡同序，所有通道完整覆盖且无重叠 |
-| [TP-04C4a](#tp-04c4a) | [15.4 本卡 Gate、Up 融合计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已确认支持合并存储和融合计算，待实现 | 待验证 | 未验收 | 核实实际执行融合路径，逐通道对照独立投影与门控计算结果 |
+| [TP-04C4a](#tp-04c4a) | [15.4 本卡 Gate、Up 融合计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已接本卡输入校验、融合与分步路径记录 | 待编译及设备验证 | 未验收 | 核实实际执行融合路径，逐通道对照独立投影与门控计算结果 |
+| [TP-04C4a1](#tp-04c4a1) | [稠密 Gate/Up 独立对照与证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | Python 合成输入、权重及分片记录 | 20/20 通过 | 验收成功 | 仅合成证据，含不等宽、错误路径及单项告警 |
+| [TP-04C4a2](#tp-04c4a2) | [实际融合路径与门控输出](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | 已接双卡正式生成专项 | 待 TP2 验证 | 未验收 | 7、8、9 个位置及后续单步 Decode，核对每层每卡路径与独立投影 |
+| [TP-04C4a3](#tp-04c4a3) | [稠密门控非法布局拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | 已接七项设备负向用例 | 待单卡验证 | 未验收 | 错误维度、精度、偏置、步长、输入或工作区别名均在提交前拒绝 |
 | [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已接 Down 投影的进程 TP 求和与残差 | 待多卡整层对照 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
 | [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认按专家编号对 EP 组大小取余，待实现 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已确认按专家归属计算并回传，待实现 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
@@ -2015,6 +2018,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4a"></a>
 
 **TP-04C4a｜本卡 Gate、Up 融合计算**　2026-12-26 用户确认支持本卡 Gate、Up 权重合并存储及融合计算。核对合并后的通道顺序，确认正式推理路径进入融合实现。固定输入与权重，将融合结果与分开计算 Gate、Up 后逐通道计算 `SiLU(Gate(x)) × Up(x)` 的结果对照，记录张量误差。
+
+<a id="tp-04c4a1"></a>
+
+**TP-04C4a1｜稠密 Gate/Up 独立对照与证据检查**　2026-12-28 [Python 专项](../test/distributed/run_qwen35_mlp.py) 20261228T073255Z_qwen35_mlp_f7f87518 涵盖 FP16、BF16、FP32 源权重，两层手工点积，错序、错形状、非法文件及激活误差。另有 316 项兼容模拟。未执行原生程序。
+
+<a id="tp-04c4a2"></a>
+
+**TP-04C4a2｜实际融合路径与门控输出**　使用 Qwen3.5 稠密模型检查双卡 Eager 真实门控路径。基于 [TP-04M2c](#tp-04m2c) 的逐轮证据关联相邻两次归约，逐层用本卡输入和原始矩阵复算门控，另行核对各卡输入、归约及生成。
+
+<a id="tp-04c4a3"></a>
+
+**TP-04C4a3｜稠密门控非法布局拒绝**　[设备检查器](../test/distributed/qwen35_projection_check.cpp)以独立的本卡张量调用正式门控入口。核对预期拒绝、输出与工作区未分配，输入回读保持原值。
 
 <a id="tp-04c4b"></a>
 

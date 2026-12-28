@@ -2198,3 +2198,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)按代次查询时用 C++ 核对各层的 K、V 页池、请求持有的只读前缀、私有尾页和线性层状态。若已无活动请求，仍检查零引用页和可淘汰页。额外残留或无法解释的引用按资源未知处理。查询不清除缓存，不提交 CUDA 计算。
 - [Worker 活动表](../../src/distributed/executor_batch.h)与执行器对同一代次交叉核实。[C++ 应答汇总](../../src/distributed/executor_protocol.h)分别报告本代仍持有、UUID 不存在、同 UUID 的其他代次。未计算过但仍占槽也算持有。出现部分卡仍持有时保留来源和进度。消息缺失、通信异常或两份记录冲突时隔离，禁止用未命中代替归还确认。
 - [Python 后台检查](../../test/distributed/run_request_references.py)使用 `--request-references-only`。19 份合成输入由[C++ 检查器](../../test/distributed/request_references_check.cpp)另行解码和回编码，主机另测 6 种页池关系。TP1、TP2、TP4 进程各测一次共享恢复、私有追加、退出、同伴续算和前缀再领取。入口及验收范围见 [TP-04L3p](../../project/TODO.md#tp-04l3p)。
+
+<a id="prefix-token-budget"></a>
+
+### 7.65 已恢复位置和副本计算预算
+
+- [C++ 进程调度器](../../src/distributed/generation_round.cpp)按各卡共同确认的恢复位置生成执行区间。命中上限只约束尝试恢复的范围。实际恢复 128 个位置的 1152 Token 输入还要计算 1024 个位置，TP1、TP2、TP4 每个副本均计 1024。
+- [C++ 单轮预算](../../include/distributed/generation_budget.h)分别记录计算量和驻留量。页长 128 时，上例占用 9 页，其中 1 页来自缓存。提交前撤销只退本次计划的 1024 个位置和 8 个新页，已领的 1 页、请求名额和模型状态槽保留到归还确认。
+- [Python 证据校验](../../test/distributed/run_prefix_budget.py)使用后台入口 `--prefix-budget-only`。[C++ 检查器](../../test/distributed/prefix_budget_check.cpp)在主机核对混合预算及逐卡回执，设备模式通过两个真实请求先发布再复用一页，按加载回执核对余量并按实际词表分数复核贪心输出。合成、主机和进程验收分别见 [TP-04L12e](../../project/TODO.md#tp-04l12e) 与 [TP-04L13c](../../project/TODO.md#tp-04l13c)。

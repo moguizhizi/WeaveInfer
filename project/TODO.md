@@ -537,12 +537,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L12b](#tp-04l12b) | [8.3.2 普通 Prefill 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 按本轮实际安排的输入 Token 数计入 |
 | [TP-04L12c](#tp-04l12c) | [8.3.2 分块 Prefill 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 只计入本轮分块长度 |
 | [TP-04L12d](#tp-04l12d) | [8.3.2 普通 Decode 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 普通解码每个请求每步通常计 1 个 Token |
-| [TP-04L12e](#tp-04l12e) | [8.3.2 Prefix Cache 命中计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认，待实现 | 待验证 | 未验收 | 排除完整复用且无需重算的位置 |
+| [TP-04L12e](#tp-04l12e) | [8.3.2 Prefix Cache 命中计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已接实际恢复位置与计算区间核对 | 待主机验证 | 未验收 | 排除完整复用且无需重算的位置 |
+| [TP-04L12e1](#tp-04l12e1) | 前缀命中与组内预算合成记录 | 已补预算证据核对 | 合成 25/25 | 验收成功 | 仅核对判定器和异常证据 |
+| [TP-04L12e2](#tp-04l12e2) | 单卡恢复后扣减 | 已补实际发布和命中用例 | 待设备验证 | 未验收 | TP1 检查首块、采样输出及活动页归零 |
 | [TP-04L12f](#tp-04l12f) | [8.3.2 抢占后重算计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 重算位置在重新计算的轮次计入一次 |
 | [TP-04L12g](#tp-04l12g) | [8.3.2 MTP 计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-counting) | 已确认[方案 C](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)，待实现 | 待验证 | 未验收 | 主模型按实际参与验证的候选数 K 加 1 计数。核对基本位置只计一次，验证后拒绝候选不退还预算 |
 | [TP-04L13a](#tp-04l13a) | [8.3.2 每副本独立预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 核对各副本独立扣减本轮额度，互不借用 |
 | [TP-04L13b](#tp-04l13b) | [8.3.2 跨轮额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 稠密单卡按实际计算位置共用每轮预算 | 待验证 | 未验收 | 核对本轮未用额度不累积到下一轮 |
-| [TP-04L13c](#tp-04l13c) | [8.3.2 TP 组内计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已确认，待实现 | 待验证 | 未验收 | 核对同一次计算只按请求安排的 Token 数扣减一次 |
+| [TP-04L13c](#tp-04l13c) | [8.3.2 TP 组内计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-constraints) | 已接副本内单次扣减和逐卡回执检查 | 待主机验证 | 未验收 | 核对同一次计算只按请求安排的 Token 数扣减一次 |
+| [TP-04L13c1](#tp-04l13c1) | 多卡命中后的组内预算 | 已补 TP2、TP4 进程用例 | 待设备验证 | 未验收 | 按实际页池容量核对剩余页数和一份计算用量 |
 | [TP-04L13d](#tp-04l13d) | [8.3.2 执行计划的四类约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-round-token-constraints) | 已接单卡独立四维检查，已编写各维单独受限用例 | 待验证 | 未验收 | 核对计划同时满足并发、Token、KV Cache 和模型特有资源限制 |
 | [TP-04L13e](#tp-04l13e) | [8.3 准入与组批共用资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduler-shared-budget) | 稠密单卡已接[单轮共享预算](../docs/tp/IMPLEMENTATION_PLAN.md#generation-budget)及提交前撤回 | 待验证 | 未验收 | 核对新请求从准入到编入批次时首块用量只计一次，后续候选使用更新后的余量 |
 | [TP-04L13f](#tp-04l13f) | [共享预算诊断工具](../docs/tp/IMPLEMENTATION_PLAN.md#generation-budget) | Python 解析预算轨迹并比对批次回执 | 22/22 通过 | 验收成功 | 仅覆盖模拟日志的接受与拒绝 |
@@ -2885,6 +2888,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04L12e｜Prefix Cache 命中计数**　按[图 35](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-round-token-counting)核对输入 3072、完整复用 1024、其余全部安排计算时计入 2048。若仅部分状态可恢复，以实际需要计算的位置为准。
 
+[C++ 主机检查](../test/distributed/prefix_budget_check.cpp)覆盖完整设计示例、冷启动、部分恢复、最长整页和提交前取消。与 TP-04L13c 共用 8 个主机用例。
+
+<a id="tp-04l12e1"></a>
+
+**TP-04L12e1｜合成预算记录**　[独立 Python 校验](../test/distributed/run_prefix_budget.py)覆盖重复扣减、按卡数多扣、误用恢复上限、占用提前归还和输出错配。后台记录 `20261228T092758Z_prefix_budget_5ff287ce`，25 项通过，退出码 0。范围限合成记录。
+
+<a id="tp-04l12e2"></a>
+
+**TP-04L12e2｜单卡恢复**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#prefix-token-budget)依次输入 129 和 1152 个 Token，核实第二个请求复用首 128 个位置，扣 1024 个 Token，输出和结束事件各一次。
+
 <a id="tp-04l12f"></a>
 
 **TP-04L12f｜抢占后重算计数**　对照[重新准入](#tp-04w)前后的执行计划。若需重算，按本轮重算长度计入，在 Prefill 中已统计的位置不重复扣减。
@@ -2904,6 +2917,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l13c"></a>
 
 **TP-04L13c｜TP 组内计数**　同一请求在 TP4 副本上安排 1024 个 Token 的计算，核对该副本的预算只扣减 1024 个 Token，计数不随参与计算的卡数增加。
+
+主机用例通过[正式控制与批次协议](../src/distributed/executor_protocol.h)汇总 1、2、4 卡回执，检查分发前预算和实际执行区间。
+
+<a id="tp-04l13c1"></a>
+
+**TP-04L13c1｜多卡恢复**　沿用[同组输入](#tp-04l12e2)，按 TP2 和 TP4 分别检查整组确认的恢复长度、提交时余量、实际输出和退出结果。
 
 <a id="tp-04l13d"></a>
 

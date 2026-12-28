@@ -2688,3 +2688,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 缓存对象](../../src/distributed/qwen35_moe_cache.h)由本卡执行线程独占。[实现](../../src/distributed/qwen35_moe_cache.cpp)分别为每层 K、V 建立公共分页池，每个请求按槽独占线性注意力各层的卷积历史和递归矩阵。按实际 FP16 布局核算常驻字节，整个批次预检页数，提交前可以撤销增量。
 - 首次使用槽时由 CUDA Runtime 在原流上清零线性状态。开始访问后禁止撤销和归还，直到本卡事件完成才一次性确认该请求的连续进度。失败时冻结该代次，事件结果未知时隔离资源。归还同时核对请求 UUID、代次和上下文句柄。Worker 卸载前必须确认本卡已停止访问。
 - [C++ 进程检查](../../test/distributed/qwen35_moe_routes_check.cpp)在专家计算前后回读各层的设备标记，检查换序跨页、重复占用、超额预留、在途归还、失败冻结及复用槽清零。[Python 判读](../../test/distributed/run_qwen35_moe_routes.py)按 Rank 独立推算状态和页数，沿用后台启动器的 `--qwen35-moe-routes-only`。该检查覆盖缓存隔离，完整模型生成及前缀快照复用另行验证。
+
+<a id="tp-moe-full"></a>
+
+### 7.122 Qwen3.5 MoE 本卡批次位置映射和分页全注意力
+
+- [C++ 批次映射](../../src/distributed/qwen35_moe_cache.cpp)按本卡请求的 UUID、上下文句柄和代次核对追加位置、行范围、在途状态与流。一次异步上传各行位置、各层 KV 页对和线性状态区间，按本卡有效行构造。每个在途批次独占映射直至设备访问结束，禁止按换序后的行号寻找历史。
+- [CUDA C++ 全注意力](../../src/distributed/qwen35_moe_full.cu)使用[本模型 cuBLAS 接口](../../src/distributed/qwen35_moe_math.cuh)执行 FP16 投影、FP32 累加。每个头按配置完成 Q/K 归一化、部分旋转和分组查询。按请求的绝对位置限制可见范围，在线计算 Softmax 后做门控及输出投影。当前支持头宽至 256，超限显式拒绝。上游负责层前归一化和残差。
+- [C++ 设备检查](../../test/distributed/qwen35_moe_attention_check.cpp)和 [Python 参考](../../test/distributed/run_qwen35_moe_attention.py)使用后台启动器 `--qwen35-moe-attention-only`。模拟模式只验证标量参考和证据判读，设备模式需指定已有产物及架构。对同一请求逐步或分块追加，检查跨页历史与每轮投影输出，保留原始张量及差异统计。

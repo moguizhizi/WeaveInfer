@@ -339,6 +339,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15](#tp-04b15) | [同版本稠密模型与 MoE 模型独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-isolation) | 已独立实现 MoE 读取、模型绑定和稀疏前馈，待完整执行及注册 | 待验证 | 未验收 | 核对两类模型各有专用适配器和执行器，无相互依赖，不在共用执行器中按类型切换模型逻辑 |
 | [TP-04B15a](#tp-04b15a) | [MoE 层序及状态编号判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | Python 合成证据 | 29/29 模拟通过 | 验收成功 | 仅覆盖绑定记录及路由审计，含重复层序、错层、错状态和错误前馈分支 |
 | [TP-04B15b](#tp-04b15b) | [MoE 本卡模型与逐层设备绑定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | 已接专用 C++ 层计划和设备视图 | 待编译及 GPU 验证 | 未验收 | 核对真实设备权重、词表别名、各层绑定和每类状态下标 |
+| [TP-04B15c](#tp-04b15c) | [MoE 全注意力参考值和记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-full) | Python 标量参考与损坏证据 | 17/17 模拟通过 | 验收成功 | 仅验证请求隔离的参考计算、完整性检查与张量告警 |
+| [TP-04B15d](#tp-04b15d) | [MoE 单层分页全注意力](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-full) | 已接 C++ 位置表、CUDA C++ 计算和 cuBLAS 投影 | 待编译及 GPU 验证 | 未验收 | 核对各轮输出和完整有效 KV，覆盖跨页、分块、换序、逐步追加和位置缩放 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留原协议和采样路径 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
 | [TP-04B18](#tp-04b18) | Qwen3 使用公共协调流程 | 普通 TP 单次命令和常驻会话已接入，保留原控制帧和 CPU 采样 | 未编译 | 未验收 | 回归正式入口生成、采样、取消、收尾及故障反馈 |
@@ -2149,6 +2151,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15b"></a>
 
 **TP-04B15b｜MoE 模型绑定**　[独立 C++ 模型](../src/distributed/qwen35_moe_model.cpp)完成设备绑定后，由[各卡检查程序](../test/distributed/qwen35_moe_routes_check.cpp)导出层计划并从首层取得专家入口。执行器注册和整模型生成另行核对。
+
+<a id="tp-04b15c"></a>
+
+**TP-04B15c｜MoE 全注意力参考值和记录判读**　20261228T171523Z_qwen35_moe_attention_e6ccb7f9 由 [Python 单层对照](../test/distributed/run_qwen35_moe_attention.py)分别按批次和独立请求计算参考历史，验证 11 种输入及 6 种证据变异。合成模式不执行模型。
+
+<a id="tp-04b15d"></a>
+
+**TP-04B15d｜MoE 单层分页全注意力**　[设备检查](../test/distributed/qwen35_moe_attention_check.cpp)绑定混合模型中的全注意力层，用实际页表按位置回读 K、V 和输出投影。错误行偏移、过短工作区须拒绝，数值偏差单列 WARNING。完整执行器另按 [TP-04B15](#tp-04b15) 验证。
 
 <a id="tp-04b16"></a>
 

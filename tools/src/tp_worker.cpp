@@ -31,6 +31,7 @@
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
 #include "distributed/worker_collective.h"
+#include "tp_sum_trace.h"
 #include "weight_trace.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/control_replay.h"
@@ -845,6 +846,12 @@ int main(int argc, char **argv) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
         std::optional<weaveinfer::distributed::ExecutorWorker> executor;
+        std::optional<weaveinfer::distributed::WorkerSumTrace> sums;
+        if (const auto *root = std::getenv("WEAVEINFER_WORKER_SUM_TRACE_DIR"); root && *root) {
+            if (runtime.controlOnly || runtime.cudaGraph || world < 2)
+                throw std::invalid_argument("sum trace requires multi-GPU Eager");
+            sums.emplace(root);
+        }
         ControlReplay replay;
         std::optional<DeferredRelease> deferred;
 #endif
@@ -969,6 +976,7 @@ int main(int argc, char **argv) {
             if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
+            if (sums) sums->Begin(message);
 #endif
             switch (message.kind) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
@@ -1163,6 +1171,7 @@ int main(int argc, char **argv) {
                     }
                     phase = "shutdown";
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (sums) sums->Close();
                     if (executor) {
                         executor->Unload();
                         executor.reset();
@@ -1182,6 +1191,7 @@ int main(int argc, char **argv) {
                 std::chrono::milliseconds(Get32(message.payload, 4)) :
                 std::chrono::milliseconds(10000);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (sums) sums->Finish();
             // 每个 Rank 使用会话独占目录。原子替换避免服务读取部分计数。
             if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.metrics &&
                 runtime.layerExecutor && (message.kind == Kind::EndQwen3Request ||

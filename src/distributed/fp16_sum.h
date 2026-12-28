@@ -1,6 +1,7 @@
 #pragma once
 
 #include "worker_collective.h"
+#include "distributed/process_allreduce.h"
 
 namespace weaveinfer::distributed {
 
@@ -26,11 +27,7 @@ public:
      * @param elements 参与求和的元素数，不含填充。
      */
     void operator()(void *output, size_t elements) const {
-        if (!output || uintptr_t(output) % alignof(uint16_t) || !elements || elements > INT32_MAX)
-            throw std::invalid_argument("invalid FP16 SUM buffer");
-        if (group && ncclAllReduce(output, output, elements, ncclFloat16, ncclSum, group,
-                                   cudaStreamPerThread) != ncclSuccess)
-            throw std::runtime_error("process FP16 allreduce failed");
+        ProcessAllReduce::SumFp16(output, elements, group);
     }
 
 private:

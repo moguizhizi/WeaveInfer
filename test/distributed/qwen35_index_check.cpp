@@ -1,4 +1,5 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/decode_graph_plan.h"
 #include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
@@ -1479,6 +1480,7 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     options.pageSize = 128;
     options.cacheTokens = 2048;
     options.operationTimeoutMs = 300000;
+    options.cudaGraph = exitMode == "graph_pair";
     group.Start(options);
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
@@ -1553,6 +1555,29 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         out.flush();
     };
 
+    if (exitMode == "graph_pair" || exitMode == "eager_pair") {
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
+        Check(graphs.Supports(1, 1) == options.cudaGraph && graphs.Supports(2, 2) == options.cudaGraph,
+              "wrong two-row graph capabilities");
+        const RequestKey a{{1}, 1}, b{{2}, 1};
+        begin(a, 1000, 127);
+        begin(b, 2000, 128);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 128, 1)});
+        usage(2, 2);
+        batch({Item(b, Phase::Decode, 128, 1, 2), Item(a, Phase::Decode, 127, 1, 2)});
+        usage(2, 3);
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 129, 1, 3)});
+        usage(2, 4);
+        end(a);
+        usage(1, 2);
+        batch({Item(b, Phase::Decode, 130, 1, 4)});
+        end(b);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (exitMode == "kv_budget") {
         Check(loaded.kvPages >= 18, "device test needs at least 18 pages per pool");
         const RequestKey a{{1}, 1}, b{{2}, 1};
@@ -1704,10 +1729,60 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     group.Stop();
     out.close();
 }
+/**
+ * 验证图回放的进度提交边界。禁止在同批后续行失败时保留已更新的首行。
+ * @param name 当前独立的主机检查项，不执行设备计算。
+ */
+void GraphProgress(const std::string &name) {
+    using Position = qwen35::CachePosition;
+    using Write = weaveinfer::Qwen35CacheProgress::Write;
+    Position a, b;
+    a.Restore(127);
+    b.Restore(name == "overflow" ? UINT32_MAX : 128);
+    bool entered = false;
+    auto step = [&](auto &writes) {
+        entered = true;
+        Check(!a.UsableAt(127) && !b.UsableAt(128), "batch write allowed stale access");
+        writes.Record(0, Write::KV, 1);
+        writes.Record(1, Write::Conv, 1);
+        if (name == "partial") return;
+        writes.Record(1, Write::Recurrent, 1);
+        if (name == "second_failed") throw std::runtime_error("second row layout failure");
+    };
+    std::vector<Position *> rows{&b, &a};
+    if (name == "reorder") {
+        Position::UpdateDecodeBatch(rows, "FL", step);
+        Check(entered && a.UsableAt(128) && b.UsableAt(129), "wrong batch progress");
+        return;
+    }
+    if (name == "duplicate") rows.back() = &b;
+    if (name == "null") rows.back() = nullptr;
+    if (name == "empty") rows.clear();
+    Reject([&] { Position::UpdateDecodeBatch(rows, "FL", step); });
+    const bool written = name == "partial" || name == "second_failed";
+    Check(entered == written && a.Confirmed() == 127 && b.Confirmed() == (name == "overflow" ? UINT32_MAX : 128) &&
+          a.UsableAt(a.Confirmed()) != written && b.UsableAt(b.Confirmed()) != written, "wrong partial completion");
+    if (written) {
+        Reject([&] { a.Confirm(128); });
+        Reject([&] { b.Confirm(129); });
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--graph-progress") {
+            GraphProgress(argv[2]);
+            std::cout << "QWEN35_PROGRESS_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--decode-pair") {
+            const std::string mode = argv[2];
+            Check(mode == "graph" || mode == "eager", "invalid pair mode");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_pair");
+            std::cout << "QWEN35_PAIR_PASS " << mode << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--startup-adjustment") {
             StartupAdjustment(argv[2]);
             std::cout << "QWEN35_ADJUST_PASS " << argv[2] << '\n';

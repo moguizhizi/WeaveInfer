@@ -163,6 +163,14 @@ def check_fixture(directory, name, row):
             raise AssertionError(f"history mismatch {ctx}")
 
 
+def workspace_evidence(text, vocab, row):
+    """/** 核对单卡混排中两次多行拼接的首行身份、实际行宽和复用，其余单行或无采样批次不得借用。 */"""
+    lines = row["workspace"] = [line for line in text.splitlines() if line.startswith("QWEN35_WORKSPACE")]
+    expected = [f"QWEN35_WORKSPACE 0 1 128 2 {vocab} 0", f"QWEN35_WORKSPACE 0 2 129 2 {vocab} 1"]
+    if lines != expected:
+        raise ValueError("unexpected multi-row workspace usage")
+
+
 def native(args, directory, row, *, peer=False, shared=False):
     """/**
      * 通过已有 C++ 检查器运行单项主机用例或完整的单卡正式进程组对照。
@@ -214,6 +222,8 @@ def native(args, directory, row, *, peer=False, shared=False):
         matrix = (text["linear_num_value_heads"], text["linear_key_head_dim"], text["linear_value_head_dim"])
         channels = 2 * text["linear_num_key_heads"] * matrix[1] + matrix[0] * matrix[2]
         layout = layers, (text["num_key_value_heads"], text["head_dim"]), channels, matrix
+        if not peer and name == "tp1_batch":
+            workspace_evidence((directory / f"{name}.stderr.log").read_text(), text["vocab_size"], row)
         row["layout"] = layout
         return layout, text["vocab_size"], lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
 

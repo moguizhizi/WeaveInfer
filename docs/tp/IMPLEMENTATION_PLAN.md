@@ -2501,3 +2501,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../tools/src/tp_generate.cpp)在首次启动、容量重试及故障重建时使用同一上限。[加载协议](../../src/distributed/executor_protocol.h)仅在开启时于分块配置后、前缀配置前追加 MTP1 及上限。重复、零值、乱序、截断及误用于其他指令的配置均拒绝。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)把预测列为加载必需能力。执行器需要确认当前路径支持预测并报告 mtp 和唯一的 mtp_max_N。各卡通过 CAP1 报告各自的 N。[公共检查](../../include/distributed/mtp.h)在求交前逐卡验证，[生成控制](../../src/distributed/process_generation.cpp)取原始配置和各卡上限的最小值。候选上限不提高基本解码的启动门槛。尚未提供预测网络的执行器不得声明已启用，也不得忽略正数配置。
 - [Python 参数和回执检查](../../test/distributed/run_mtp_capability.py)与[C++ 主机协议检查](../../test/distributed/mtp_capability_check.cpp)通过 --mtp-capability-only 分开执行。对应 [TP-04AM6a](../../project/TODO.md#tp-04am6a)、[TP-04AM6b](../../project/TODO.md#tp-04am6b)。实际权重、预测、验证和回退另行验收。
+
+<a id="mtp-batch-plan"></a>
+
+### 7.100 多 Token 预测批次计划与输入映射
+
+- [C++ 批次协议](../../src/distributed/executor_protocol.h)保留 ExecuteBatch 原有行顺序、请求代次及位置。含预测时追加 MVR1，逐行给出候选数 K。预填充和普通解码行填零，整批没有预测时省略扩展。验证行的主模型位置数须为 K+1，步号对应首个待提交输出。禁止误用普通解码图或提前提交未知起点的续算。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在下发前核实本次加载的共同上限。[Worker](../../src/distributed/executor_worker.cpp)重新核对本卡能力，[批次输入](../../src/distributed/executor_batch.h)按 UUID、代次和位置找到本地上一步结果槽，按验证位置累加偏移。随机候选接受规则尚待确认，当前计划只允许贪心验证。执行器未声明预测能力时不会收到验证行。
+- [C++ 主机检查器](../../test/distributed/mtp_plan_check.cpp)通过[Python 启动器](../../test/distributed/run_mtp_plan.py)的 --mtp-plan-only 运行，核对混排、换序、普通帧兼容及非法计划拒绝。见 [TP-04AM4a](../../project/TODO.md#tp-04am4a)。此项验证计划传递到执行器的输入边界，候选生成、批量验证及结果回传单列。

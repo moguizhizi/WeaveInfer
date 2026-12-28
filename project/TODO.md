@@ -1047,7 +1047,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AM1](#tp-04am1) | [18.1 公共 MTP 框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认全项目共用，待实现 | 待验证 | 未验收 | 核对候选管理、接受规则和结果提交共用同一流程，公共层无模型专有分支 |
 | [TP-04AM2](#tp-04am2) | [18.1 GPU Worker 内的 MTP 流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已确认由 Worker 组织预测与验证，待实现 | 待验证 | 未验收 | 跟踪候选生成、主模型验证和结果反馈，核对未接受的候选不会推进生成进度 |
 | [TP-04AM3](#tp-04am3) | [18.1 MTP 调度与预算分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认由 C++ 请求调度器统一安排，待实现 | 待验证 | 未验收 | 核对请求选择、预测数量及预算均来自调度计划，计数细节见 [TP-04L12g](#tp-04l12g) |
-| [TP-04AM4](#tp-04am4) | [18.1 MTP 批次计划传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已确认优先扩展 ExecuteBatch，待实现 | 待验证 | 未验收 | 核对一轮计划可以驱动多个候选的计算，无需逐候选往返协调进程 |
+| [TP-04AM4](#tp-04am4) | [18.1 MTP 批次计划传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已接入混合计划传输及本卡映射，待实际执行 | 待验证 | 未验收 | 核对一轮计划可以驱动多个候选的计算，无需逐候选往返协调进程 |
+| [TP-04AM4a](#tp-04am4a) | 预测行传输与 Worker 输入映射 | 已接入 C++ 主机检查 | 0/26 | 未验收 | 真实编解码、不同 K、换序、设备槽归属及错误路径 |
 | [TP-04AM5](#tp-04am5) | [18.1 MTP 专有代码隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认按模型架构版本和类型独立实现，待实现 | 待验证 | 未验收 | 核对稠密和 MoE 执行器各自维护网络、权重、前向和专有状态，无交叉依赖 |
 | [TP-04AM6](#tp-04am6) | [18.1 MTP 能力校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已接入逐卡检查和缺失拒绝，待实际预测路径 | 待验证 | 未验收 | 核对实际可用能力，显式要求 MTP 而无法支持时须明确报错 |
 | [TP-04AM6a](#tp-04am6a) | 进程 MTP 参数及能力回执 | Python 模拟 | 25/25 | 验收成功 | 旧协议、越界、双卡上限不同及缺失拒绝 |
@@ -5050,6 +5051,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04am4"></a>
 
 **TP-04AM4｜MTP 批次计划传递**　2026-12-26 用户确认优先通过[现有批次指令](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-execute-batch)下发 MTP 计划。核对一轮多候选任务的进程消息与本卡执行记录，确认 Worker 可按批次计划推进预测与验证，候选之间无需协调器逐个发令。可选字段遵循[公共协议扩展约定](#tp-04q10)。
+
+<a id="tp-04am4a"></a>
+
+**TP-04AM4a｜验证计划与设备槽**　按[实施计划 7.100](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-batch-plan)运行主机专项。K 分别为 4 和 2 的两行共占 8 个主模型位置，与普通解码或 7 个预填充位置混合后应分别占 9 或 15 个位置。检查各行结果槽、起点、步号与代次，不使用设备执行结果替代主机检查。
 
 <a id="tp-04am5"></a>
 

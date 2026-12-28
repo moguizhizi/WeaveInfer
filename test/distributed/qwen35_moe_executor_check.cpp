@@ -1,4 +1,5 @@
 #include "distributed/qwen35_moe_executor.h"
+#include "qwen35_moe_group.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
 #include <chrono>
@@ -78,13 +79,21 @@ uint64_t Receipt(const ReleaseInfo &receipt, RequestKey key) {
     return receipt.returned[0].id;
 }
 
-/** 使用正式工厂、设备前向和抢占归还接口，保留三轮原始 FP32 分数给独立参考。 */
-void Run(const std::string &directory) {
-    Check(cudaSetDevice(0) == cudaSuccess, "GPU unavailable");
-    std::ofstream output(directory + "/executor.logits", std::ios::binary);
+/**
+ * 验证本卡执行器的加载、混排、空闲、抢占恢复和卸载，保存原始 FP32 分数。
+ * @param directory 独立用例的目录，各卡只写自己对应的输出文件。
+ * @param rank 当前逻辑卡编号，也是测试进程可见的设备号。
+ * @param world 测试进程数，单卡只执行三轮。
+ * @param comm 多卡时借用的专家组，单卡传空。
+ */
+void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
+    Check(cudaSetDevice(rank) == cudaSuccess, "GPU unavailable");
+    const auto file = comm ? std::to_string(rank) : std::string("executor");
+    std::ofstream output(directory + "/" + file + ".logits", std::ios::binary);
     ExecutorRegistry registry;
-    LoadParams params{directory + "/model", "qwen3_5_moe", {0, 0, 1}, {16, 2, 0}, {},
+    LoadParams params{directory + "/model", "qwen3_5_moe", {rank, uint32_t(rank), uint32_t(world)}, {16, 2, 0}, {},
                       {"text", "greedy", "chunked_prefill", "preempt_release"}};
+    if (comm) params.required.push_back("expert_parallel");
     params.options.prefillLimit = 4;
     WarmupMemory memory{};
     params.options.recordWarmup = [&](const WarmupMemory &sample) {
@@ -97,7 +106,7 @@ void Run(const std::string &directory) {
               "incorrect MoE page planning");
         return 4 * existing;
     };
-    qwen35_moe::Register(registry, qwen35_moe::Prepare(params));
+    qwen35_moe::Register(registry, qwen35_moe::Prepare(params), comm);
     Rejected(registry.Create("qwen3_5"), ExecutorCode::MODEL_NOT_REGISTERED);
     auto model = Take(registry.Create(params.modelType));
     auto unsupported = params;
@@ -115,33 +124,70 @@ void Run(const std::string &directory) {
     auto one = Finish(model->BeginRequest(a));
     auto duplicate = model->BeginRequest(a);
     Rejected(Await(duplicate), ExecutorCode::REQUEST_EXISTS);
-    auto two = Finish(model->BeginRequest({second, prompt({4}), 0, 16, {}}));
+    auto two = Finish(model->BeginRequest({second, prompt({4u + uint32_t(rank)}), 0, 16, {}}));
     Check(one.context && two.context && one.context != two.context, "MoE context alias");
     Rejected(model->UnloadModel(), ExecutorCode::BUSY);
 
     BatchInput initial;
     initial.items = {{first, one.context, Phase::Prefill, 0, 2, 0, {}},
                      {second, two.context, Phase::Prefill, 2, 1, 0, 1}};
+    for (auto width : {2u, 9u, 0u}) {
+        if (!comm && !width) continue;
+        initial.expertRows = width;
+        Rejected(model->ExecuteBatch(initial), ExecutorCode::INVALID_ARGUMENT);
+    }
+    initial.expertRows = comm ? 3 : 0;
     auto invalid = initial;
     invalid.items[1].context = one.context;
     Rejected(model->ExecuteBatch(invalid), ExecutorCode::INVALID_STATE);
     Execute(*model, initial, output);
 
     float *device = nullptr;
-    const float token = 9.f;
+    const float token = 9.f + rank;
     Check(cudaMalloc(reinterpret_cast<void **>(&device), sizeof(float)) == cudaSuccess &&
           cudaMemcpy(device, &token, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "decode input");
     BatchInput mixed;
     mixed.items = {{second, two.context, Phase::Decode, 0, 1, 1, 2},
                    {first, one.context, Phase::Prefill, 1, 1, 2, 1}};
     mixed.items.front().decodeToken = device;
+    mixed.expertRows = comm ? 2 : 0;
     Execute(*model, mixed, output);
+
+    if (comm) {
+        BatchInput uneven;
+        uneven.expertRows = 1;
+        if (!rank) {
+            uneven.items = {{second, two.context, Phase::Decode, 0, 1, 2, 3}};
+            uneven.items.front().decodeToken = device;
+            Execute(*model, uneven, output);
+        } else {
+            auto task = Take(model->ExecuteBatch(uneven));
+            auto report = Take(Await(task.completion));
+            Check(!task.logits && !report.release && report.items.empty(), "idle rank reported local work");
+            for (const auto &req : {one, two}) {
+                const auto state = Take(model->QueryState({QueryScope::Request, req.key.uuid}));
+                Check(state.request && state.request->key == req.key && state.usage && state.usage->pages == 1 &&
+                      state.request->tokens == (req.key == first ? 3u : 2u), "idle rank changed local state");
+            }
+        }
+
+        // 空闲卡重新参加 Decode，实测前两步留下的 KV、卷积历史和递归状态。
+        const uint32_t start = rank ? 2 : 3;
+        BatchInput resumed;
+        resumed.expertRows = 1;
+        resumed.items = {{second, two.context, Phase::Decode, 0, 1, start, start + 1}};
+        resumed.items.front().decodeToken = device;
+        Execute(*model, resumed, output);
+    }
     Check(cudaFree(device) == cudaSuccess, "free decode input");
 
     BatchInput release;
     release.release = AllocationRelease{first, {3, 0}};
     Rejected(model->ExecuteBatch(release), ExecutorCode::INVALID_STATE);
     release.release->point.accepted = 1;
+    release.expertRows = 1;
+    Rejected(model->ExecuteBatch(release), ExecutorCode::INVALID_ARGUMENT);
+    release.expertRows = 0;
     auto replay = [&] {
         auto task = Take(model->ExecuteBatch(release));
         auto report = Take(Await(task.completion));
@@ -157,6 +203,7 @@ void Run(const std::string &directory) {
              ExecutorCode::GENERATION_MISMATCH);
     BatchInput restored;
     restored.items = {{next, three.context, Phase::Prefill, 0, 4, 0, 2}};
+    restored.expertRows = comm ? 4 : 0;
     Execute(*model, restored, output);
 
     for (const auto &req : {two, three, two}) {
@@ -176,11 +223,24 @@ void Run(const std::string &directory) {
 } // namespace
 
 int main(int argc, char **argv) {
+    ncclComm_t comm = nullptr;
     try {
-        Check(argc == 2, "expect case directory");
-        Run(argv[1]);
+        if (argc == 2) {
+            Run(argv[1], 0, 1, nullptr);
+            return 0;
+        }
+        Check(argc == 4, "expect case directory or rank, world, rounds");
+        const int rank = std::stoi(argv[1]), world = std::stoi(argv[2]);
+        Check((world == 2 || world == 4) && rank >= 0 && rank < world && std::stoi(argv[3]) == 5,
+              "invalid MoE group");
+        moe_test::Connect(rank, world, comm);
+        Run(".", rank, world, comm);
+        RequireNccl(ncclCommDestroy(comm), "finish executor test group");
+        comm = nullptr;
+        std::cout << "complete " << rank << " " << world << " 5 executor\n";
         return 0;
     } catch (const std::exception &e) {
+        if (comm) ncclCommAbort(comm);
         std::cerr << "MoE executor: " << e.what() << "\n";
         return 1;
     }

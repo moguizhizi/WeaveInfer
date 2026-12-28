@@ -880,6 +880,15 @@ class Qwen3ProcessSession:
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
                             tokens != expected):
                         raise RuntimeError("token events do not match final result")
+            except worker_recovery.RequestRecoveryFailed as error:
+                # 组级故障已终止读者。只保存已交付的片段，不构造空闲负载或成功输出。
+                error.report["streamed_token_ids"] = tokens
+                try:
+                    if self.request_log:
+                        path.with_suffix(".response.json").write_text(json.dumps(error.report, ensure_ascii=False, indent=2))
+                finally:
+                    self._dispose("failed")
+                raise
             except BaseException:
                 self._dispose("failed")
                 raise

@@ -907,6 +907,24 @@ void ProcessGeneration::InterruptRound(const GenerationEvents &events) {
     interrupted = true;
 }
 
+std::vector<RecoveryRequest> ProcessGeneration::RecoveryRequests() const {
+    if (!interrupted) throw std::logic_error("no interrupted worker group");
+    std::vector<RecoveryRequest> rows;
+    rows.reserve(waiting.size() + running.size());
+    const auto append = [&](const Waiting &item, const char *kind) {
+        rows.push_back({item.sequence, item.request.Key().generation, item.admission != 0,
+                        item.result.tokenIds.size(), kind,
+                        item.result.cleanupGeneration ? ReasonText(item.request.Reason()) : "error"});
+    };
+    for (const auto &entry : waiting) append(entry.second, "waiting");
+    for (const auto &entry : running) {
+        const auto &item = entry.second;
+        append(item, item.result.cleanupGeneration ? "cleanup" :
+                     item.result.interruptedGeneration ? "interrupted" : "prefill");
+    }
+    return rows;
+}
+
 void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEvents &events) {
     RequireIdle();
     if (!old.interrupted || !events.done || !loaded || lastOrder || !waiting.empty() ||

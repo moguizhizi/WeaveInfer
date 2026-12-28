@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from .worker_recovery import RequestRecoveryFailed
 from .parallel_config import build_parallel_plan
 from .process_tp import ProcessTPModel, validate_options
 from .qwen3_process_chat import validate_request
@@ -624,6 +625,8 @@ class ProcessDPModel:
             record.update(status='FAIL', error=f'{type(error).__name__}: {error}')
             if hasattr(error, 'report'):
                 error.report = dict(error.report, dp_rank=rank, dp_request_id=request_id, dp_routing=ticket['decision'])
+            if isinstance(error, RequestRecoveryFailed):
+                raise  # 保留组级终止时按原 UUID 生成的错误凭据，不重派已经提交的请求。
             if acquired and isinstance(error, Exception) and self.replicas[rank].state == 'failed':
                 raise ReplicaUnavailable(f'DP replica {rank} failed: {error}') from error
             raise

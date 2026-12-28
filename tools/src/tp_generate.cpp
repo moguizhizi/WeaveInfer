@@ -144,6 +144,28 @@ struct SessionHandoff {
 };
 
 /**
+ * 为重建最终失败的组级应答附上原提交的逐项证据。只通知客户端，不把失联当成资源归还。
+ * @param executor 尚未交接到新组的旧执行记录。
+ * @param handoff 控制线程保存的提交与已确认输出，按原序号核实交付进度。
+ * @return 只包含已登记且未交付的请求。尚在通信队列中的提交由服务读者报告未确认。
+ */
+Json::array RecoveryFailures(const ProcessGeneration &executor, const SessionHandoff &handoff) {
+    Json::array failures;
+    if (!executor.Interrupted()) return failures;
+    for (const auto &item : executor.RecoveryRequests()) {
+        const auto &frame = handoff.frames.at(item.sequence);
+        const auto output = handoff.outputs.find(item.sequence);
+        const size_t count = output == handoff.outputs.end() ? 0 : output->second.steps.size();
+        if (count != item.generated) throw std::logic_error("inconsistent recovery output history");
+        failures.emplace_back(Json::object{{"id", frame["id"]}, {"uuid", frame["uuid"]},
+            {"generation", std::to_string(item.generation)}, {"kind", item.kind},
+            {"admitted", item.admitted}, {"step_count", static_cast<long long>(count)},
+            {"finish_reason", item.finishReason}});
+    }
+    return failures;
+}
+
+/**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
  * @param executor 已加载模型的公共生成会话。
  * @param legacy 旧控制协议的诊断快照来源，公共二进制协议传空。
@@ -921,7 +943,7 @@ int main(int argc, char **argv) {
                     if (socket.Connected()) {
                         socket.Write(Json::object{{"event", "worker_group_failed"},
                             {"worker_attempts", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
-                            {"reason", error.what()}});
+                            {"requests", RecoveryFailures(*resident, handoff)}, {"reason", error.what()}});
                         socket.Finish();
                     }
                     throw;

@@ -43,6 +43,16 @@ struct GenerationEvents {
     std::function<bool(uint32_t)> noOutput; ///< 由同一控制线程核对服务侧提交尚未交付任何 Token。未知时禁止重算。
 };
 
+/** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */
+struct RecoveryRequest {
+    uint32_t sequence{};      ///< 原服务连接提交号，标识故障前已经登记且尚未交付的请求。
+    uint64_t generation{};    ///< 失效组内最后的资源代次，首次等待时为尚未分配的第一代。
+    bool admitted{};          ///< 是否曾获准执行，抢占退回等待后此值仍为真。
+    size_t generated{};       ///< 故障前已接受的输出步数，不能作为成功交付结果。
+    std::string kind;         ///< waiting、prefill 可等待恢复。interrupted 和 cleanup 已终止执行。
+    std::string finishReason; ///< 清理故障保留原裁决。其余请求在重建最终失败时按错误反馈。
+};
+
 /** 协调器报告的收尾故障快照。仅在请求归还失败后生成，独立于原始生成异常。 */
 struct GenerationCleanupFailure {
     std::string uuid;        ///< 协调器内部请求 UUID 的 32 位十六进制表示，含独立 CLI 分配的 UUID。
@@ -196,6 +206,8 @@ public:
     void Advance(const GenerationEvents &events);
     /** 仅已确认进程组故障、并完整保留请求与交付记录时允许进入重建。 */
     bool Interrupted() const { return interrupted; }
+    /** 列出仍依赖当前故障组的原提交，不改变资源记录、队列顺序或已锁定的结束原因。 */
+    std::vector<RecoveryRequest> RecoveryRequests() const;
     /**
      * 在旧组回收和新组加载全部通过后接收原控制线程保管的请求，不重发旧批次。
      * @param old 已完成故障分类的旧会话。转交一次后不可再使用。

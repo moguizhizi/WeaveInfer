@@ -7,6 +7,8 @@ import struct
 import threading
 import time
 
+from . import worker_recovery
+
 
 class _Pending:
     """/** 调用者持有的单次提交。接收线程投递消息，调用者独立消费至最终应答或断连。 */"""
@@ -17,6 +19,10 @@ class _Pending:
         self.deadline = time.monotonic() + timeout  # 绝对截止时间，收到中间事件不续期。
         self.events = queue.Queue()  # 单读者按线序接收 Token、负载和最终应答。
         self.exposed = False  # 隔离事件到达时已在提交表内，只有这类请求可以收到重建后的故障回执。
+        self.streaming = message.get("stream_tokens") is True  # 只对显式流式提交核对已转交的步数。
+        payload = message.get("request")
+        self.limit = payload.get("max_new_tokens", 32) if isinstance(payload, dict) else 0  # 故障凭据的输出上限。
+        self.steps = 0  # 唯一读者已按线序转交的 Token 事件数，不代表调用者已消费。
         self.cancel_sent = False  # 仅调用线程置位，回调异常和外部取消共用一次通知。
 
 
@@ -133,6 +139,8 @@ class SessionResponses:
                 if ticket.uuid is not None and event not in ("token", "load", "result"):
                     raise RuntimeError("unexpected generation event")
                 self._observe(result)
+                if event == "token":
+                    ticket.steps += 1
                 if event not in ("token", "load"):
                     with self._lock:
                         del self._pending[ticket.sequence]
@@ -141,9 +149,16 @@ class SessionResponses:
                     return
         except BaseException as error:
             with self._lock:
+                # 先核实整组再通知各调用者，防止某一调用者关闭连接而丢失其他请求的故障原因。
+                reports = {}
+                if isinstance(error, worker_recovery.GroupFailure):
+                    try:
+                        reports = worker_recovery.failures(error, self._pending)
+                    except Exception as invalid:
+                        error = invalid
                 self._error = f"session receive failed: {error}"
                 for ticket in self._pending.values():
-                    ticket.events.put(RuntimeError(self._error))
+                    ticket.events.put(reports.get(ticket.sequence) or RuntimeError(self._error))
                 self._pending.clear()
             # 协议错误也必须唤醒仅监听挂断的副本监督器，不能等下一条请求才发现读者已经退出。
             try:

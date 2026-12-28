@@ -2485,3 +2485,10 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在多卡图诊断目录已指定且显式启用 WEAVEINFER_QWEN35_TEST_GRAPH_PEER 时注入。在单行、已确认位置为 1 的 Decode 中，末卡暂缓 500 毫秒，其他卡按原有计划准备输入。delay 恢复正常前向，missing 让末卡在本地可用性检查时报告图失效，保留现有隔离和进程组中止流程。
 - [C++ 模型执行路径](../../src/models/qwen3_5.cpp)在正式 CUDA Graph 提交前后记录两种事件。就绪表示输入准备指令已经提交且通过地址检查，提交返回不代表设备计算完成。验证其他卡能在末卡恢复前到达提交位置，允许集合通信仍有依赖。失效场景不销毁在用图，不要求其他卡在被中止前已从提交调用返回。
 - [Python 验收](../../test/distributed/run_qwen35_tp_graph_peer.py)通过 --qwen35-tp-graph-peer-only 启动正式生成入口，分别运行 TP2 和 TP4。延迟后按正常生成标准比对。注入失效时检查原始错误、上一确认位置、不可复用标志、首个已接受的采样、无额外回放或普通前向重试、整组退出回执。模拟见 [TP-04AL2d](../../project/TODO.md#tp-04al2d)，设备验证见 [TP-04AL2e](../../project/TODO.md#tp-04al2e)、[TP-04AL2f](../../project/TODO.md#tp-04al2f)、[TP-04AL5a](../../project/TODO.md#tp-04al5a)、[TP-04AL5b](../../project/TODO.md#tp-04al5b)。
+
+<a id="dense-tp-graph-fallback"></a>
+
+### 7.98 多卡无兼容图时整批回退
+
+- [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)使用五个请求槽，分别构造关闭补齐的三行批次和超过四行捕获范围的五行批次。先核对共同规格和下发前的选图结果，再通过正式批次接口执行一次 Prefill、倒序和正序各一次 Decode。结束后逐卡核对请求槽和 KV 页归零。
+- [Python 专项](../../test/distributed/run_qwen35_tp_graph_fallback.py)通过 --qwen35-tp-graph-fallback-only 在 TP2、TP4 对照显式 Eager 与开启图后回退。各卡须按原排列收到完整批次，图回放计数均为零。按各卡的实际头数核对输入、进度、KV、卷积及递归状态，根卡核对采样和结果槽。生成采用三级比较，同一历史的张量差异单独记录，重复推进、历史覆写和证据缺失判失败。见 [TP-04AL4a](../../project/TODO.md#tp-04al4a)、[TP-04AL4b](../../project/TODO.md#tp-04al4b)、[TP-04AL4c](../../project/TODO.md#tp-04al4c)。

@@ -161,6 +161,10 @@ elif [[ ${1:-} == --tp-preemption-only ]]; then
     shift
     name=tp_preemption
     runner=run_tp_preemption.py
+elif [[ ${1:-} == --kv-room-only ]]; then
+    shift
+    name=kv_room
+    runner=run_kv_room.py
 elif [[ ${1:-} == --tp-retry-batch-only ]]; then
     shift
     name=tp_retry_batch

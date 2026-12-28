@@ -2,8 +2,10 @@
 
 #include "distributed/process_generation.h"
 #include "tp_service_io.h"
+#include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -126,8 +128,45 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
     }
     if (message.object_items().count("stream_load") && !message["stream_load"].is_bool())
         throw std::runtime_error("stream_load must be boolean");
-    const bool streamLoad = message["stream_load"].bool_value();
-    if (!legacy && streamLoad) throw std::invalid_argument("load telemetry unsupported");
+}
+
+/**
+ * 按各卡常驻单池的有效上限和本轮已确认的活动页构造负载。分母不跨卡求和。
+ * @param executor 常驻副本的控制线程独占，调用期间不发送查询或等待设备。
+ * @return 逐卡可用页数和最高占用比例。版本 2 的可用页包含无活动引用的可回收页。
+ */
+inline Json::object ResidentLoad(const ProcessGeneration &executor) {
+    const auto used = executor.ActivePages();
+    Json::array workers;
+    double pressure = 0;
+    for (size_t rank = 0; rank < executor.Participants(); ++rank) {
+        const auto total = executor.ResidentCapacity(rank);
+        if (!total || total > std::numeric_limits<int>::max() || used > total)
+            throw std::logic_error("invalid resident KV pool");
+        workers.push_back(Json::object{{"rank", int(rank)}, {"total_pages", int(total)},
+                                       {"free_pages", int(total - used)}});
+        pressure = std::max(pressure, double(used) / double(total));
+    }
+    return {{"workers", workers}, {"kv_cache_usage", pressure}};
+}
+
+/**
+ * 下发某次提交在副本负载序列中的采样点，按消息编号和 UUID 共同关联。
+ * @param socket 仅负责将响应排入已有的非阻塞写队列。
+ * @param executor 提供已核对的页数，不触发 Worker 通信。
+ * @param frame 原生成消息，仅调用期间借用。
+ * @param sequence 该次提交从零开始的负载事件序号。
+ * @param complete 该请求已交付或无需分配，其他请求仍可占用页面。
+ */
+inline void SendResidentLoad(ServiceIO &socket, const ProcessGeneration &executor, const Json &frame,
+                             uint32_t sequence, bool complete) {
+    auto load = ResidentLoad(executor);
+    load["event"] = "load";
+    load["id"] = frame["id"];
+    load["uuid"] = frame["uuid"];
+    load["sequence"] = static_cast<long long>(sequence);
+    load["phase"] = complete ? "complete" : "running";
+    socket.Write(std::move(load));
 }
 
 /**
@@ -156,6 +195,8 @@ class WaitingSubmissions {
                 {"max_available_pages", static_cast<long long>(exceeded->limit.pages)},
                 {"max_supported_input_tokens", static_cast<long long>(exceeded->limit.pages * exceeded->limit.pageTokens)}};
         }
+        if (events.done && message["stream_load"].bool_value())
+            SendResidentLoad(socket, executor, message, 0, true);
         socket.Write(std::move(result));
     }
 
@@ -211,6 +252,8 @@ public:
             ParseGeneration(request, prompt, options);
             // 仅服务侧已校验的有符号十进制整数，不能经 JSON 浮点数中转或进入模型输入。
             RequestPriority priority(message.object_items().count("priority") ? message["priority"].string_value() : "0");
+            if (!events.done && message["stream_load"].bool_value())
+                throw std::invalid_argument("load telemetry unsupported");
             if (!events.done && message.object_items().count("deadline_ns"))
                 throw std::invalid_argument("request deadline unsupported");
             executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options),

@@ -688,11 +688,18 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead) {
+    if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
     CheckRoundProgress(plans, replies);
     if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {
         ObserveReadyPages(replies.back());
+    }
+
+    // 一批的所有回执已经核对。先统一更新实际占页量，避免首行的负载回调漏掉同批后续行。
+    for (size_t i = 0; i < orders.size(); ++i) running.at(orders[i]).residentTokens = replies.at(i).computed;
+    if (events.resident) {
+        for (auto order : orders) events.resident(running.at(order).sequence);
     }
 
     // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
@@ -713,7 +720,6 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         auto &request = item.request;
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
-        item.residentTokens = reply.computed;
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
         // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
         if (Stopped(item, events)) {

@@ -253,6 +253,7 @@ class Qwen3ProcessSession:
         self.prefix_cache = prefix_cache
         self.cuda_graph = cuda_graph
         self._graph_state = None
+        self._resident_load_limit = None  # v2 负载协议的共同页容量，只有稠密常驻会话握手确认后可用。
         self.timeout, self.trace = timeout, trace
         self.state = "new"
         # 只有隔离进程组退出且回收成功后才置位。会话不能重启，P/D 可据此清理失效的本地记录。
@@ -344,8 +345,13 @@ class Qwen3ProcessSession:
                 decodes = len(ids) - 1
             self._check_graph(result, decodes=decodes)
         elif result.get("event") == "load":
-            self.load_state = validate_load(result, len(self.devices), idle=result.get("phase") == "complete",
-                                            running=result.get("phase") == "running", previous=self.load_state)
+            # 版本 2 的 complete 只表示本请求结束，同组其他请求仍可持有页。
+            self.load_state = validate_load(result, len(self.devices),
+                                            idle=self._resident_load_limit is None and result.get("phase") == "complete",
+                                            running=result.get("phase") == "running", previous=self.load_state,
+                                            resident_limit=self._resident_load_limit)
+            if self._resident_load_limit is not None:
+                result["_load_received_at"] = self.load_state["sampled_at"]
 
     def _wait_idle(self):
         """/** 调用者持有会话锁。排空已登记的生成请求，等待时允许它们完成退出。 */"""
@@ -604,8 +610,16 @@ class Qwen3ProcessSession:
                 self._check_graph(self.ready)
                 self.load_state = None
                 self.load_observer = None
-                if type(self.ready.get('load_stats')) is int and self.ready['load_stats'] == 1:
-                    self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True)
+                if 'load_stats' in self.ready:
+                    version = self.ready['load_stats']
+                    if type(version) is not int or version not in (1, 2):
+                        raise RuntimeError("invalid load telemetry version")
+                    if version == 2:
+                        if not self._dense_qwen35 or not self.ready.get("session_multiplex") or "kv_capacity" not in self.ready:
+                            raise RuntimeError("missing resident load capability")
+                        self._resident_load_limit = self.ready["kv_capacity"]["max_available_pages"]
+                    self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True,
+                                                    resident_limit=self._resident_load_limit)
                 multiplex = self.ready.get("session_multiplex", 0)
                 if type(multiplex) is not int or multiplex not in (0, 1):
                     raise RuntimeError("invalid session multiplex capability")
@@ -685,11 +699,16 @@ class Qwen3ProcessSession:
                         len(loads) >= 4096 or event.get('phase') not in ('running', 'complete') or
                         (loads and loads[-1]['phase'] == 'complete')):
                     raise RuntimeError('invalid or out-of-order KV load event')
-                state = validate_load(event, len(self.devices), idle=event['phase'] == 'complete',
+                state = validate_load(event, len(self.devices),
+                                      idle=self._resident_load_limit is None and event['phase'] == 'complete',
                                       running=event['phase'] == 'running',
-                                      previous=self.load_state if responses is None else None)
+                                      previous=self.load_state if responses is None else None,
+                                      resident_limit=self._resident_load_limit)
                 if responses is None:
                     self.load_state = state
+                elif self._resident_load_limit is not None:
+                    # 慢流延迟消费时保留读者实际接收时刻，副本池据此丢弃过期状态。
+                    state["sampled_at"] = event["_load_received_at"]
                 loads.append(dict(state, sequence=event['sequence'], phase=event['phase']))
                 observer(copy.deepcopy(state))
 

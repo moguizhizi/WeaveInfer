@@ -398,6 +398,26 @@ void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t r
     readyPages = reply.readyPages;
 }
 
+/**
+ * 从已核实的逐请求占页进度计算当前活动页数。每个请求独立向上取整，再去掉共享页的重复引用。
+ * 已收到计算回执但尚未确认归还的页仍占用容量。可安全淘汰的未引用前缀不算活动页。
+ * @return 各卡同布局单池的活动占用。缺少容量或计数不一致时拒绝发布负载。
+ */
+uint64_t ProcessGeneration::ActivePages() const {
+    const auto limit = ResidentLimit();
+    if (!limit.pages) throw std::logic_error("missing resident KV capacity");
+    uint64_t logical = 0;
+    for (const auto &entry : running) {
+        const auto pages = limit.Required(entry.second.residentTokens);
+        if (pages > limit.pages || pages > std::numeric_limits<uint64_t>::max() - logical)
+            throw std::logic_error("invalid resident KV usage");
+        logical += pages;
+    }
+    if (logical < sharedPages || logical - sharedPages > limit.pages)
+        throw std::logic_error("inconsistent active KV usage");
+    return logical - sharedPages;
+}
+
 void ProcessGeneration::Isolate(const RequestKey &key) {
     uncertain = true;
     for (size_t rank = 0; rank < backend.ranks; ++rank) last->Lost(key, rank);

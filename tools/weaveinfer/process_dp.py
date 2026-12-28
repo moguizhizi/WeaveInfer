@@ -371,7 +371,8 @@ class ProcessDPModel:
         """/** 接收会话已校验的真实KV统计，不用异步事件覆盖本地请求计数。 */"""
         with self._condition:
             if self.replicas[rank].session is session and rank not in self._isolated:
-                self._loads[rank] = copy.deepcopy(state)
+                if self._loads[rank] is None or self._loads[rank]['sampled_at'] <= state['sampled_at']:
+                    self._loads[rank] = copy.deepcopy(state)
 
     def load_snapshot(self):
         """/** 在同一锁内读取等待/运行数和最近KV压力，供路由、日志和健康接口使用。 */"""

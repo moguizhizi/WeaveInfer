@@ -129,6 +129,8 @@ void RecordStep(Json::array &steps, uint64_t &recorded, uint32_t token, const st
 
 /** 单个连接序号对应的流式输出。仅控制线程写入，最终应答入队后销毁。 */
 struct SessionOutput {
+    uint32_t loadSequence{}; ///< 下一条负载序号，计入已发出的运行中事件，最后一条留给结束确认。
+    std::chrono::steady_clock::time_point lastLoad{}; ///< 最近一次负载反馈时刻，首次发送前不参与节流。
     Json::array steps;   ///< 本请求的逐步 Token 及可选诊断，抢占重算期间保留。
     uint64_t recorded{}; ///< 已保留的完整词表元素数，各请求分别限额。
 };
@@ -326,7 +328,11 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
     ready["token_events"] = true;
     if (const auto limit = executor.ResidentLimit(); limit.pages) {
-        if (!legacy) ready["request_deadline"] = "monotonic_ns";
+        if (!legacy) {
+            ready["request_deadline"] = "monotonic_ns";
+            ready["load_stats"] = 2;
+            ready["load"] = ResidentLoad(executor);
+        }
         ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
                                              {"page_tokens", static_cast<long long>(limit.pageTokens)}};
     }
@@ -365,6 +371,16 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                              free.slots, free.tokens, static_cast<unsigned long long>(free.pages), free.stateSlots);
             };
         }
+        events.resident = [&](uint32_t id) {
+            const auto &frame = waiting.Message(id);
+            if (!frame["stream_load"].bool_value()) return;
+            auto &out = outputs[id];
+            const auto now = std::chrono::steady_clock::now();
+            if (out.loadSequence >= 4095 ||
+                (out.loadSequence && now - out.lastLoad < std::chrono::milliseconds(100))) return;
+            SendResidentLoad(socket, executor, frame, out.loadSequence++, false);
+            out.lastLoad = now;
+        };
         events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
             const auto &frame = waiting.Message(id);
             auto &output = outputs[id];
@@ -381,6 +397,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
+            if (frame["stream_load"].bool_value())
+                SendResidentLoad(socket, executor, frame, outputs[id].loadSequence, true);
             outputs.erase(id);
             if (!error.empty()) {
                 response["status"] = "FAIL";

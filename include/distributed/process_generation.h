@@ -20,6 +20,8 @@ struct GenerationResult {
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
 struct GenerationEvents {
+    /** 整批占页进度更新后按提交序号通知，仅用于可选负载反馈，不能据此交付生成结果。 */
+    std::function<void(uint32_t)> resident;
     std::function<bool(uint32_t)> cancelled; ///< 从通信线程读取本次提交的取消标记。
     std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。
     /** 交付一个已确认的输出。分数仅在本次回调期间有效，普通生成传空向量。 */
@@ -210,6 +212,11 @@ public:
                                   const std::function<void()> &collect);
     /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
+
+    /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
+    uint64_t ResidentCapacity(size_t rank) const { return pools.Capacity(rank); }
+    /** 当前副本已确认的每个同布局页池的活动占用。共享前缀只计一次，不扣除下一轮增长预算。 */
+    uint64_t ActivePages() const;
 
     /** 返回当前副本绑定的 Worker 数。卸载后仍用于校验本次退出回执。 */
     size_t Participants() const { return backend.ranks; }

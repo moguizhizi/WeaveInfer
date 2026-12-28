@@ -328,18 +328,26 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 if (current != active.end()) {
                     const auto code = current->second.begin.key == cmd.key ? ExecutorCode::REQUEST_EXISTS :
                                                                             ExecutorCode::GENERATION_MISMATCH;
+                    if (cmd.key.generation == 1) throw BeginRejected(cmd.key, code, "busy worker request slot");
                     throw ExecutorFailure({code, ErrorScope::Request, "busy worker request slot", cmd.key});
                 }
+                // 未发出模型初始化，输入错误和身份冲突都不会影响既有上下文。
+                const auto outside = [&](uint32_t id) { return id >= model.vocabSize; };
+                if (cmd.key.generation == 1 && std::any_of(cmd.prompt.begin(), cmd.prompt.end(), outside))
+                    throw BeginRejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "input token outside vocabulary");
+                if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(), outside)) {
+                    if (cmd.key.generation == 1)
+                        throw BeginRejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "invalid continuation EOS");
+                    throw ExecutorFailure({ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request,
+                                           "invalid continuation EOS", cmd.key});
+                }
+
                 slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
                 if (slot == model.capacity.slots)
                     throw ExecutorFailure({ExecutorCode::RESOURCE_EXHAUSTED, ErrorScope::Request,
                                            "busy worker request slot", cmd.key});
             }
 
-            if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
-                    [&](uint32_t id) { return id >= model.vocabSize; }))
-                throw ExecutorFailure({ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request,
-                                       "invalid continuation EOS", cmd.key});
             BeginParams params{cmd.key, {}, 0, cmd.capacity, std::nullopt};
             if (!cmd.retryPrefix)
                 params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));

@@ -70,6 +70,32 @@ public:
         : std::runtime_error(Describe(error, source)), detail(std::move(error)), origin(source) {}
 };
 
+/**
+ * 首次初始化在调用模型分配接口前被拒绝。只证明本条指令没有新增占用，
+ * 不代表同名的既有请求已归还。单卡给出本地理由，协调器收到全组一致证据后再交给调度器。
+ */
+class BeginRejected final : public std::runtime_error {
+public:
+    const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
+    const ExecutorCode code;        ///< 预检失败原因，不能由普通执行异常或超时推断。
+    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地预检时为零。
+
+    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0)
+        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks) {}
+
+    /** 仅允许不可重试的输入或身份冲突，资源暂缺不按永久拒绝处理。 */
+    static bool Supported(ExecutorCode status) {
+        return status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+               status == ExecutorCode::GENERATION_MISMATCH;
+    }
+
+    /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
+    bool Confirmed(const RequestKey &request, size_t ranks) const {
+        return ranks && confirmedRanks == ranks && key == request && key.generation == 1 &&
+               key.uuid != RequestId{} && Supported(code);
+    }
+};
+
 /** 单卡提前续算的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。

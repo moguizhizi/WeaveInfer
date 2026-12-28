@@ -73,10 +73,13 @@ inline Message EncodeExecutorFailure(const ExecutorError &error, ExecutorOrigin 
  * @param session 当前进程组启动会话。
  * @param sequence 此次事务允许的控制序号。
  * @param rank 收到帧的连接对应的组内 Rank。
+ * @param expected 必须由当前事务决定是否允许接收初始化拒绝。
  * @return 结构化错误，协议错误一律抛出普通异常，不能作为有效的任务反馈。
  */
-inline ExecutorFailure DecodeExecutorFailure(const Message &frame, uint64_t session, uint64_t sequence, uint32_t rank) {
-    if (frame.kind != Kind::ExecutorFailure || !session || !sequence || frame.session != session ||
+inline ExecutorFailure DecodeExecutorFailure(const Message &frame, uint64_t session, uint64_t sequence,
+                                             uint32_t rank, Kind expected = Kind::ExecutorFailure) {
+    if ((expected != Kind::ExecutorFailure && expected != Kind::BeginRejected) ||
+        frame.kind != expected || !session || !sequence || frame.session != session ||
         frame.sequence != sequence || frame.payload.size() > kExecutorFailureLimit)
         throw std::runtime_error("invalid executor failure frame");
     BodyReader in(frame.payload);
@@ -100,6 +103,44 @@ inline ExecutorFailure DecodeExecutorFailure(const Message &frame, uint64_t sess
     else error.message = in.Text(kExecutorFailureLimit);
     in.Finish();
     return ExecutorFailure(std::move(error), ExecutorOrigin{session, sequence, rank, op});
+}
+
+/** 将工作进程确认未分配的预检错误编码为独立帧，终止错误与请求拒绝不可混用。 */
+inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
+    if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks ||
+        rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code))
+        throw std::invalid_argument("invalid initial request rejection");
+    auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key}, origin);
+    frame.kind = Kind::BeginRejected;
+    return frame;
+}
+
+/**
+ * 在常规初始化收齐回执后确认本次没有产生任何新分配。每卡独立预检，沿用原事务的连接顺序。
+ * @param cmd 初次申请上下文的原始指令。
+ * @param replies 按 Rank 排列的原始回执，不能混入成功、迟到或终止帧。
+ * @param session 启动会话号。
+ * @param sequence 本次初始化发出的指令号。
+ * @param ranks 当前参与卡数。
+ * @return 仅全组拒绝同一输入且原因一致时返回请求级异常，否则必须隔离。
+ */
+inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std::vector<Message> &replies,
+                                           uint64_t session, uint64_t sequence, size_t ranks) {
+    if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || cmd.key.generation != 1 ||
+        !ranks || ranks > UINT32_MAX || replies.size() != ranks)
+        throw std::runtime_error("incomplete initial request rejection");
+
+    std::optional<ExecutorError> first;
+    for (size_t i = 0; i < ranks; ++i) {
+        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::BeginRejected);
+        const auto &detail = failure.detail;
+        if (failure.origin->op != cmd.op || !detail.key || !(*detail.key == cmd.key) ||
+            detail.scope != ErrorScope::Request || detail.usage || detail.nativeCode || detail.message.empty() ||
+            !BeginRejected::Supported(detail.code) || (first && first->code != detail.code))
+            throw std::runtime_error("inconsistent initial request rejection");
+        if (!first) first = detail;
+    }
+    return BeginRejected(cmd.key, first->code, first->message, ranks);
 }
 
 /** 指令关联只比较提交时的身份，查询未指定代次时允许返回该 UUID 的实际代次。 */

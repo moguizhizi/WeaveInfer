@@ -1141,6 +1141,12 @@ struct ProcessGroup::Impl {
             if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
                 Validate(message, Kind::ReloadCancelled, session, sequence);
                 if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
+            } else if (reply == Kind::ExecutorReply && message.kind == Kind::BeginRejected) {
+                // 仅初次申请可报告未分配，不能将已有占用的前缀回退按未启动处理。
+                const auto original = DecodeCommand(payload);
+                if (original.op != ExecutorOp::BeginRequest || original.key.generation != 1 || original.retryPrefix)
+                    throw std::runtime_error("unexpected initial request rejection");
+                Validate(message, Kind::BeginRejected, session, sequence);
             } else if (reply == Kind::ExecutorReply) {
                 ValidateExecution(message, session, sequence, rank, payload);
             } else {
@@ -1757,6 +1763,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload, target) :
                 impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
+            if (command.op == ExecutorOp::BeginRequest && !messages.empty() &&
+                messages.front().kind == Kind::BeginRejected)
+                throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());
             if (command.op == ExecutorOp::LoadModel) {
                 // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
                 return ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
@@ -1781,6 +1790,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                                                protocol::EncodeCommand(next), deadline);
                 return protocol::DecodeGroupControlReply(next, received, impl->children.size(), true);
             });
+        } catch (const BeginRejected &) {
+            // 全组均未触及模型或分配资源，已有请求继续执行。
+            throw;
         } catch (const RequestQueryError &) {
             // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。
             throw;

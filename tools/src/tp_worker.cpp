@@ -1010,6 +1010,17 @@ int main(int argc, char **argv) {
                         response = Kind::ExecutorReply;
                         break;
                     }
+                    if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest) {
+                        try {
+                            payload = executor->Dispatch(message.payload);
+                            response = Kind::ExecutorReply;
+                        } catch (const weaveinfer::distributed::BeginRejected &rejection) {
+                            auto frame = EncodeBeginRejection(rejection, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
+                        }
+                        break;
+                    }
                     payload = executor->Dispatch(message.payload, [&] {
                         if (deferred) return;
                         // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。

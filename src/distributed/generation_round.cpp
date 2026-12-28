@@ -467,7 +467,21 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 }
             }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
-            const auto init = BeginRound(order, begin, events, commands, selected, room, available);
+            std::optional<ExecutorReply> init;
+            try {
+                init = BeginRound(order, begin, events, commands, selected, room, available);
+            } catch (const BeginRejected &rejection) {
+                if (!rejection.Confirmed(begin.key, backend.ranks)) throw;
+                // 只撤销本次申请。旧的同名上下文仍在使用，不能发送 EndRequest 或增加可用额度。
+                for (size_t rank = 0; rank < backend.ranks; ++rank)
+                    request.AllocationRejected(begin.key, rank);
+                // 已在等待期间裁定的取消或超时不可改写。同一轮首次发现错误时按最高优先级收尾。
+                request.Finish(FinishReason::ERROR);
+                item.error = request.Reason() == FinishReason::CANCELLED ? GenerationCancelled().what() :
+                             request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : rejection.what();
+                Deliver(running, order, &events);
+                return true;
+            }
             if (!init) return true;
             room.RefreshReady(readyPages);
             if (init->computed) room.Restore(init->computed, init->sharedPages, available);

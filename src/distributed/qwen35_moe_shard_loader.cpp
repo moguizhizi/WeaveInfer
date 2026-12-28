@@ -29,7 +29,7 @@ const Json &ParseModel(const Json &root, Qwen35MoeShardPlan &p) {
         for (const auto &[name, value] : text.object_items()) {
             if (name == "model_type" || !root.object_items().count(name)) continue;
             if (name == "tie_word_embeddings" || name == "layer_types" || name == "mlp_only_layers" ||
-                name == "full_attention_interval" || name == "decoder_sparse_step" ||
+                name == "full_attention_interval" || name == "decoder_sparse_step" || name == "norm_topk_prob" ||
                 name.find("num_") == 0 || name.find("linear_") == 0 || name == "head_dim" ||
                 name == "vocab_size" || name == "hidden_size" || name.find("intermediate_size") != std::string::npos)
                 Require(root[name] == value, "conflicting MoE parameter: " + name);
@@ -41,6 +41,10 @@ const Json &ParseModel(const Json &root, Qwen35MoeShardPlan &p) {
     p.experts = Dimension(text, "num_experts");
     p.topK = Dimension(text, "num_experts_per_tok");
     p.expertWidth = Dimension(text, "moe_intermediate_size");
+    if (text.object_items().count("norm_topk_prob")) {
+        Require(text["norm_topk_prob"].is_bool(), "invalid MoE norm_topk_prob");
+        p.normalize = text["norm_topk_prob"].bool_value();
+    }
     if (!text["shared_expert_intermediate_size"].is_null())
         p.sharedWidth = checkpoint::Integer(text["shared_expert_intermediate_size"], "shared_expert_intermediate_size");
     Require(p.sharedWidth <= std::numeric_limits<int>::max() && p.topK <= p.experts, "invalid MoE expert dimensions");

@@ -981,6 +981,7 @@ if (BUILD_PROCESS_TP)
             src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
             src/distributed/qwen3_executor.cpp src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
+            src/distributed/qwen35_moe_block.cu
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
@@ -990,6 +991,10 @@ if (BUILD_PROCESS_TP)
         add_executable(weaveinfer_qwen35_moe_device_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_device_check.cpp)
         target_include_directories(weaveinfer_qwen35_moe_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
         target_link_libraries(weaveinfer_qwen35_moe_device_check PRIVATE weaveinfer_tp_device_weights)
+        add_executable(weaveinfer_qwen35_moe_routes_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_routes_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_routes_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_moe_routes_check PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_qwen35_device_check EXCLUDE_FROM_ALL test/distributed/qwen35_weight_check.cpp)
         target_compile_definitions(weaveinfer_qwen35_device_check PRIVATE WEAVEINFER_CHECK_DEVICE_WEIGHTS)
         target_include_directories(weaveinfer_qwen35_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src

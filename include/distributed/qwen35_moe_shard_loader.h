@@ -14,6 +14,7 @@ struct Qwen35MoeShardPlan {
     uint64_t topK = 0;                      ///< 单个 Token 选择的路由专家数。
     uint64_t expertWidth = 0;               ///< 单个路由专家的中间维度，不拆分通道。
     uint64_t sharedWidth = 0;               ///< 共享专家的中间维度，0 表示未配置。
+    bool normalize = true;                  ///< 选择 Top-K 后是否在入选专家间重新归一化。
     std::string prefix;                     ///< 从输入 Embedding 识别的文本权重前缀。
     std::string output;                     ///< 词表输出权重名，绑定时可直接指向输入 Embedding。
     std::vector<uint64_t> localExperts;     ///< 本卡各稀疏层共用的全局专家编号，递增排列。

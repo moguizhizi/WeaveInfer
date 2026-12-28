@@ -855,7 +855,9 @@ def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     devices = [int(d) for d in args["--devices"].split(",")]
-    if args.get("--model-type") != "qwen3_5" or len(devices) != len(set(devices)) or min(devices) < 0:
+    moe = Path(args["--model"]).name.startswith("resident_moe_")
+    target = "qwen3_5_moe" if moe else "qwen3_5"
+    if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
     model = Path(args["--model"])
     with ExitStack() as stack:
@@ -958,6 +960,19 @@ def main():
                 dict(max_batch=1, max_batched_tokens=tokens, prefill_limit=2048, worker_pid=child.pid + 1,
                      status="capacity", reason="simulated warmup capacity"),
                 dict(max_batch=1, max_batched_tokens=1024, prefill_limit=1024, worker_pid=child.pid, status="ready")]
+        if moe:
+            if model.name == "resident_moe_budget" and os.getenv("WEAVEINFER_WORKER_WEIGHT_READERS") != "3":
+                raise ValueError("incorrect worker reader count")
+            if len(devices) != 1 or args.get("--cuda-graph") == "1" or args.get("--prefix-cache") == "1":
+                raise ValueError("unexpected MoE options")
+            workers[0].update(device_total_bytes=str(24 << 30), gpu="fixture")
+            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
+            report.update(backend="qwen35_moe_process_tp1_eager", model_type=target,
+                          model_features=dict(common=names, ranks=[names]))
+            if model.name == "resident_moe_identity":
+                report["model_type"] = "qwen3_5"
+            elif model.name == "resident_moe_features":
+                report.pop("model_features")
         (model / "started.json").write_text(json.dumps(report))
         if model.name == "ratio_missing":
             report.pop("gpu_memory_utilization")
@@ -969,7 +984,7 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
-            if len(devices) > 1 or args.get("--cuda-graph") == "1":
+            if moe or len(devices) > 1 or args.get("--cuda-graph") == "1":
                 report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
                                                   for _ in devices]
                 report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]

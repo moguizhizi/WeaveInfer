@@ -133,7 +133,7 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
 
 
 def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(),
-             graph=False, padding=True, world=1):
+             graph=False, padding=True, world=1, moe=False):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
      * @param name 入口名称或提前拒绝场景。
@@ -147,11 +147,14 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
      * @param tokens 期望的每轮 Token 预算，-1 表示按设备自动选择。
      * @param padding 关闭后仅按实际请求数精确选图。
      * @param graph 显式启用普通 Decode 图，预期后端和实际启动参数必须一致。
+     * @param moe 本用例预期为单卡 MoE，按参数核对执行器，不从返回值推导。
      * @param world 实际参与推理的进程数，使用从零开始的逻辑设备编号。
      * @param extra 传给正式命令入口的附加选项，独立于应答期望值。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
      */"""
     backend = f"qwen35_process_tp{world}_" + ("decode_graph" if graph else "eager")
+    if moe:
+        backend = "qwen35_moe_process_tp1_eager"
     devices = ",".join(map(str, range(world)))
     execution = "decode_cuda_graph" if graph else "eager"
     ratio = RATIOS.get(name, (None, None, 0.9))[2]
@@ -220,7 +223,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
         raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
             or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != backend
-            or report["model_type"] != "qwen3_5" or report["execution"] != execution):
+            or report["model_type"] != ("qwen3_5_moe" if moe else "qwen3_5") or report["execution"] != execution):
         raise ValueError("wrong execution or incomplete shutdown")
     if command in ("serve", "server"):
         if (result["status"] != "ready" or result["backend"] != backend

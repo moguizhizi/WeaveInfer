@@ -43,6 +43,7 @@ using Code = ExecutorCode;
 using Scope = ErrorScope;
 using qwen35::DenseLayout;
 constexpr char kContextPool[] = "qwen35.context";
+constexpr char kPagePool[] = "qwen35.kv"; ///< 本卡各全注意力层 K、V 池同号页构成一项使用权，仅在本代内解释。
 constexpr int kServicePositions = 2048;
 
 /**
@@ -1768,6 +1769,19 @@ private:
         const auto confirmed = current->position.Confirmed();
         const auto pages = current->pages.size();
         const auto shared = prefixes ? SharedPages(current->pages, current) : 0;
+        if (shared > current->readOnly) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "shared writable page on release", request};
+        }
+
+        // 先保存本代解除的每份使用权。冻结的页可能只剩最后一条请求引用，仍由索引决定其去留。
+        ReleaseInfo info{request, {{kContextPool, handle}}, {}, shared};
+        info.returned.reserve(1 + pages - current->readOnly);
+        info.detached.reserve(current->readOnly);
+        for (size_t i = 0; i < pages; ++i) {
+            auto &list = i < current->readOnly ? info.detached : info.returned;
+            list.push_back({kPagePool, uint64_t(current->pages[i])});
+        }
         active.erase(request.uuid);
         if (pages && !CheckOwnership(true)) {
             isolated = true;
@@ -1775,11 +1789,27 @@ private:
                                  "unconfirmed per-request KV release", request};
         }
 
-        ReleaseInfo info{request, {{kContextPool, handle}}, {}, shared};
         ReportPageRoom(info);
         if (!released.Remember(info, preempt)) {
             isolated = true;
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed release receipt", request};
+        }
+        if (!indexTraceDir.empty()) {
+            // 历史确认不重复落盘。仅在诊断时导出本卡页号与仍被活动请求持有的引用数。
+            std::ostringstream record;
+            WriteRequestId(record, request.uuid);
+            record << ' ' << request.generation << ' ' << handle << ' ' << shared << '\n';
+            for (const auto *list : {&info.returned, &info.detached}) {
+                for (const auto &ref : *list) {
+                    if (ref.pool != kPagePool) continue;
+                    const auto holders = std::count_if(active.begin(), active.end(), [&](const auto &item) {
+                        const auto &held = item.second->pages;
+                        return std::find(held.begin(), held.end(), int(ref.id)) != held.end();
+                    });
+                    record << (list == &info.returned ? "R " : "D ") << ref.id << ' ' << holders << '\n';
+                }
+            }
+            WriteIndexRecord(indexTraceDir + "/ownership_" + std::to_string(handle) + ".txt", record.str());
         }
         if (!releaseTraceDir.empty()) {
             const auto remaining = Usage();

@@ -79,6 +79,9 @@ private:
 struct Position {
     uint32_t pageBase;  ///< 该请求的逻辑零号页在一层映射中的起始下标。
     uint32_t position;  ///< 请求内绝对位置，用于因果掩码和位置编码。
+    uint32_t id;        ///< 主机输入 ID，有本卡采样引用时忽略。
+    uint32_t sample;    ///< 本行应输出的分数行号，无采样时为 UINT32_MAX。
+    const float *local; ///< 可选的本卡 FP32 标量 ID，调用方保持到本批访问结束。
 };
 
 /** 一对已解析的物理页首地址，仅本卡设备使用。 */
@@ -106,8 +109,16 @@ public:
     BatchIndex(const BatchIndex &) = delete;
     BatchIndex &operator=(const BatchIndex &) = delete;
 
-    /** 校验各请求的提交阶段、流和位置范围，在本批次首层执行前仅传输一次映射。 */
-    void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream);
+    /**
+     * 校验各请求的提交阶段、流和位置范围，在本批次首层执行前仅传输一次映射。
+     * @param items 实际参与的请求，零行卡传空数组。
+     * @param stream 本批次所有投影和专家通信使用的本卡流。
+     * @param tokens 每行一个输入编号，设备采样位置保留占位。为空仅用于已有激活的单层调用。
+     */
+    void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream,
+                 const std::vector<uint32_t> *tokens = nullptr);
+    uint32_t Samples() const { return samples; }
+    bool HasInput() const { return hasInput; }
     /** 在读写前核对层数、每页宽度和线性状态字节，防止不兼容的缓存布局越界。 */
     bool Compatible(const Qwen35MoeText &config) const;
     const Position *Positions() const { return reinterpret_cast<const Position *>(device); }
@@ -127,6 +138,8 @@ private:
     uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。
     uint8_t *device = nullptr;      ///< 本卡映射，依次为位置、分层 KV 页对和线性区间。
     uint32_t rows = 0;              ///< 已提交的有效行数，空闲卡为零。
+    uint32_t samples = 0;           ///< 批内产生分数的请求数，按请求顺序紧凑排列。
+    bool hasInput = false;          ///< 仅显式附带逐行输入时允许整模型前向。
     uint32_t requests = 0;          ///< 已提交的请求数，每个请求每层只有一个区间。
     uint32_t pages = 0;             ///< 每层已提交的页对数，包含历史页。
     cudaStream_t stream = nullptr;  ///< 唯一消费映射的流，准备失败时为空。

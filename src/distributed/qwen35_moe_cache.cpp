@@ -301,12 +301,14 @@ BatchIndex::~BatchIndex() {
     cudaFreeHost(host);
 }
 
-void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t target) {
+void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t target,
+                         const std::vector<uint32_t> *tokens) {
     auto &c = *cache.impl;
     stream = nullptr;
     c.driver.CheckDevice();
     if (!target || items.size() > c.slots.size()) throw std::invalid_argument("invalid MoE batch index");
-    rows = pages = 0;
+    hasInput = false;
+    rows = pages = samples = 0;
     requests = uint32_t(items.size());
     std::set<ContextRef> contexts;
     for (const auto &item : items) {
@@ -316,12 +318,21 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
             item.count > capacity - rows || held > c.limit.pages - pages ||
             held != c.limit.Required(item.start + item.count))
             throw std::invalid_argument("invalid MoE row or page mapping");
-        for (uint32_t j = 0; j < item.count; ++j)
-            new (host + size_t(rows + j) * sizeof(Position)) Position{pages, item.start + j};
+        if (tokens && (tokens->size() < rows + item.count || item.draftCount || item.prepareDraft ||
+                       (item.phase == Phase::Decode && item.count != 1) ||
+                       (item.decodeToken && item.phase != Phase::Decode) || (item.sampleStep && !*item.sampleStep)))
+            throw std::invalid_argument("invalid MoE token input");
+        for (uint32_t j = 0; j < item.count; ++j) {
+            const uint32_t sample = item.sampleStep && j + 1 == item.count ? samples++ : UINT32_MAX;
+            const uint32_t id = tokens ? (*tokens)[rows + j] : 0;
+            new (host + size_t(rows + j) * sizeof(Position))
+                Position{pages, item.start + j, id, sample, item.decodeToken};
+        }
         rows += item.count;
         pages += uint32_t(held);
     }
 
+    if (tokens && tokens->size() != rows) throw std::invalid_argument("extra MoE token input");
     size_t used = size_t(rows) * sizeof(Position);
     for (size_t layer = 0; layer < c.pools.size() / 2; ++layer) {
         for (const auto &item : items) {
@@ -343,6 +354,7 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
     }
 
     if (used) RequireWorkerCuda(cudaMemcpyAsync(device, host, used, cudaMemcpyHostToDevice, target), "MoE index upload");
+    hasInput = tokens != nullptr;
     stream = target;
 }
 

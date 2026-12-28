@@ -191,6 +191,57 @@ void Check(const qwen35::DenseLayout &layout, const fs::path &out, int, size_t r
     for (size_t i = 0; i < data.size(); ++i) Save(out, layout.targets[i], data[i]);
     std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"source_bytes\":" << total << "}\n";
 }
+
+/**
+ * 检查提前读取与正式加载交接。变更快照时只移除专用输出目录中刚创建的目录链接。
+ * @param p 小型夹具的加载身份，按值修改，不影响其他检查。
+ * @param out 本用例私有的新目录。
+ * @param mode 正常装载、启动身份不匹配或装载期间文件路径失效。
+ */
+void CheckStartup(LoadParams p, const fs::path &out, const std::string &mode) {
+    const auto link = out / "snapshot";
+    if (mode == "startup_changed") {
+        fs::create_directory_symlink(fs::absolute(p.modelDir), link);
+        p.modelDir = link.string();
+    }
+    auto read = qwen35::PrepareDense(p);
+    p.limits = {16, 2, 0};
+    if (mode == "startup_rank") p.parallel.rank ^= 1;
+    else if (mode == "startup_device") ++p.parallel.device;
+    else if (mode == "startup_world") ++p.parallel.world;
+    else if (mode == "startup_type") p.modelType = "unregistered";
+    else if (mode == "startup_path") p.modelDir += "/.";
+    else if (mode != "startup" && mode != "startup_changed") throw std::invalid_argument("unknown startup mode");
+
+    qwen35::DenseLayout layout;
+    std::vector<ShardSlice> receipt;
+    const auto expected = mode == "startup_changed" ? "checkpoint changed during worker startup" :
+                                                       "unexpected prepared weight owner";
+    try {
+        auto info = read(p, layout);
+        if (info.capacity.slots != 2 || info.capacity.pages != 16 || layout.prepared.empty() ||
+            !layout.verifySources || info.vocabBegin != layout.vocabulary.begin)
+            throw std::runtime_error("invalid prepared metadata");
+        if (mode == "startup_changed") {
+            if (!fs::remove(link)) throw std::runtime_error("cannot invalidate test snapshot");
+            qwen35::LoadDense(layout, 3, 1 << 20,
+                              [](size_t, uint64_t, const ShardTensorPlan &, const LoadedShardTensor &) {}, &receipt);
+        }
+    } catch (const std::exception &error) {
+        if (mode == "startup" || !receipt.empty() || std::string(error.what()).find(expected) == std::string::npos)
+            throw;
+        std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"observed_error\":\""
+                  << expected << "\"}\n";
+        return;
+    }
+    if (mode != "startup") throw std::runtime_error("invalid startup accepted");
+
+    // 第二次读取必须重新建计划，不能在容量重试或卸载重载后再次使用原暂存。
+    qwen35::DenseLayout retry;
+    read(p, retry);
+    if (!retry.prepared.empty() || retry.verifySources) throw std::runtime_error("stale startup data reused");
+    Check(layout, out, p.parallel.device, 3);
+}
 #endif
 
 /** 在新建的测试进程中执行一次指定 Rank 的加载，错误保留原始诊断并以非零状态退出。 */
@@ -202,6 +253,12 @@ int Run(int argc, char **argv) {
     p.parallel.world = std::stoul(argv[3]);
     p.parallel.rank = std::stoul(argv[4]);
     p.parallel.device = std::stoi(argv[6]);
+#ifndef WEAVEINFER_CHECK_DEVICE_WEIGHTS
+    if (argc == 8 && std::string(argv[7]).rfind("startup", 0) == 0) {
+        CheckStartup(p, argv[2], argv[7]);
+        return 0;
+    }
+#endif
     qwen35::DenseLayout layout;
     const auto info = qwen35::ReadPlan(p, layout);
     if (argc == 8) {

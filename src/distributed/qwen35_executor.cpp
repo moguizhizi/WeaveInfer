@@ -2140,12 +2140,13 @@ public:
 
         BatchReport report;
         report.items.reserve(requests.size());
+        const bool traceOrder = !graphTraceDir.empty() && parallel.world > 1 && requests.size() > 1;
         if (input.graphRows) {
             if (auto error = RunGraphBatch(requests, input, *scores, report))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
         } else {
             // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
-            const bool defer = !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
+            const bool defer = !traceOrder && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
                                kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
                                indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
             uint32_t row = 0;
@@ -2172,6 +2173,20 @@ public:
                 report.items.emplace_back(item.key, std::move(*result));
                 if (item.sampleStep) ++row;
             }
+        }
+
+        // 仅在多卡诊断时写入已完成的排列。避免诊断文件错误中断仍借用缓冲区的尾项。
+        if (traceOrder) {
+            std::ostringstream record;
+            record << parallel.rank << ' ' << input.graphRows << ' ' << requests.size() << '\n';
+            for (size_t i = 0; i < requests.size(); ++i) {
+                const auto &item = input.items[i];
+                WriteRequestId(record, item.key.uuid);
+                record << ' ' << requests[i]->handle << ' ' << item.key.generation << ' '
+                       << item.start << ' ' << item.count << '\n';
+            }
+            WriteIndexRecord(ItemPath(*requests.front(), input.items.front(), graphTraceDir, "order") + ".txt",
+                             record.str());
         }
 
         std::optional<LogitsView> view;

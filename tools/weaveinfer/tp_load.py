@@ -5,7 +5,7 @@ import math
 import time
 
 
-def validate_load(value, world, *, idle=False, running=False, previous=None, resident_limit=None):
+def validate_load(value, world, *, idle=False, running=False, previous=None, resident_limit=None, expert_parallel=False):
     """/** 校验各worker页面计数及组内最大压力；空页池仅允许在尚未执行时出现。 */"""
     if not isinstance(value, dict):
         raise RuntimeError('missing native KV load statistics')
@@ -26,9 +26,10 @@ def validate_load(value, world, *, idle=False, running=False, previous=None, res
     if resident_limit is not None:
         # 每个 TP 分片覆盖同一段 Token。单池上限可不同，已确认的活动页数必须相同。
         totals = [worker['total_pages'] for worker in workers]
-        occupied = {w['total_pages'] - w['free_pages'] for w in workers}
-        if (not totals or min(totals) != resident_limit or len(occupied) != 1 or
-                (running and not next(iter(occupied))) or
+        # 专家组只在请求归属卡保留 KV，首版以最小池限制全组活动总量。
+        occupied = [w['total_pages'] - w['free_pages'] for w in workers]
+        invalid = sum(occupied) > resident_limit if expert_parallel else len(set(occupied)) != 1
+        if (not totals or min(totals) != resident_limit or invalid or (running and not any(occupied)) or
                 (previous and totals != [w['total_pages'] for w in previous['workers']])):
             raise RuntimeError('inconsistent resident KV load')
     usage = value.get('kv_cache_usage')

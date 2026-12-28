@@ -192,7 +192,8 @@ class Qwen3ProcessSession:
                  cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
-                 worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0):
+                 worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0,
+                 expert_routing=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -203,8 +204,11 @@ class Qwen3ProcessSession:
         family = model_backend(self.model)
         self._family = family  # 从模型配置固定，启动、重建和关停都要核对。
         self._uses_executor = family in QWEN35_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
-        self.backend = (qwen35_backend(device_ids, cuda_graph=cuda_graph, family=family)
-                        if self._uses_executor else family)
+        self._expert_routing = expert_routing  # 本次进程组的固定路由，None 表示普通单卡或 TP。
+        if expert_routing is not None and family != QWEN35_MOE_BACKEND:
+            raise ValueError("expert routing requires the Qwen3.5 MoE executor")
+        self.backend = (qwen35_backend(device_ids, cuda_graph=cuda_graph, family=family,
+                                       expert_routing=expert_routing) if self._uses_executor else family)
         if family == QWEN35_MOE_BACKEND and prefix_cache:
             raise ValueError("Qwen3.5 MoE does not support prefix cache")
         if worker_restart_limit is not None or worker_restart_interval_ms is not None:
@@ -368,6 +372,7 @@ class Qwen3ProcessSession:
             log.write(json.dumps(frame, ensure_ascii=False) + "\n")
         if worker_recovery.check_transition(self.ready, frame, self.worker_recovering):
             check_qwen35_process(frame, self.devices, self._process.pid, family=self._family,
+                                 expert_routing=self._expert_routing,
                                  cuda_graph=self.cuda_graph,
                                  cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True, utilization=self.utilization,
                                  online=self.online, chunked_prefill_size=self.chunked_prefill_size,
@@ -378,6 +383,7 @@ class Qwen3ProcessSession:
             pages = capacity.get("rank_pages")
             limit = capacity["max_available_pages"]
             load = validate_load(frame["load"], len(self.devices), idle=True,
+                                 expert_parallel=self._expert_routing is not None,
                                  previous=self.load_state if pages is None else None, resident_limit=limit)
             if pages is not None and pages != [w["total_pages"] for w in load["workers"]]:
                 raise RuntimeError("rebuilt KV load does not match rank capacities")
@@ -433,6 +439,7 @@ class Qwen3ProcessSession:
         elif result.get("event") == "load":
             # 版本 2 的 complete 只表示本请求结束，同组其他请求仍可持有页。
             self.load_state = validate_load(result, len(self.devices),
+                                            expert_parallel=self._expert_routing is not None,
                                             idle=self._resident_load_limit is None and result.get("phase") == "complete",
                                             running=result.get("phase") == "running", previous=self.load_state,
                                             resident_limit=self._resident_load_limit)
@@ -598,6 +605,9 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self._uses_executor:
                     command += ["--model-type", QWEN35_EXECUTORS[self._family]]
+                    if self._expert_routing is not None:
+                        count = str(len(self.devices))
+                        command += ["--attention-dp", count, "--ep", count, "--dp-routing", self._expert_routing]
                     if self._restart_limit is not None:
                         command += ["--worker-restart-limit", str(self._restart_limit),
                                     "--worker-restart-interval-ms", str(self._restart_interval)]
@@ -659,6 +669,8 @@ class Qwen3ProcessSession:
                     self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
                     self.ready.get("model_load_count") != 1):
                     raise RuntimeError("invalid session startup response")
+                if self._expert_routing is not None and self.ready.get("load_stats") != 2:
+                    raise RuntimeError("expert group requires resident load telemetry")
                 if self._family == QWEN35_MOE_BACKEND and (
                         not self.ready.get("continuous_batching") or "kv_capacity" not in self.ready or
                         not self.ready.get("session_multiplex")):
@@ -676,6 +688,7 @@ class Qwen3ProcessSession:
                 workers = self.ready.get("workers", [])
                 if self._uses_executor:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, family=self._family,
+                                         expert_routing=self._expert_routing,
                                          cuda_graph=self.cuda_graph,
                                          cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True,
                                          utilization=self.utilization, online=self.online,
@@ -711,6 +724,7 @@ class Qwen3ProcessSession:
                             raise RuntimeError("missing resident load capability")
                         self._resident_load_limit = self.ready["kv_capacity"]["max_available_pages"]
                     self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True,
+                                                    expert_parallel=self._expert_routing is not None,
                                                     resident_limit=self._resident_load_limit)
                 multiplex = self.ready.get("session_multiplex", 0)
                 if type(multiplex) is not int or multiplex not in (0, 1):
@@ -800,6 +814,7 @@ class Qwen3ProcessSession:
                 if responses is not None and self._restart_limit is not None:
                     limit = event["_received_capacity"]["max_available_pages"]
                 state = validate_load(event, len(self.devices),
+                                      expert_parallel=self._expert_routing is not None,
                                       idle=limit is None and event['phase'] == 'complete',
                                       running=event['phase'] == 'running',
                                       previous=self.load_state if responses is None else None, resident_limit=limit)
@@ -1019,6 +1034,7 @@ class Qwen3ProcessSession:
                         if not worker_recovery.same(self.shutdown.get(name), self.ready.get(name)):
                             raise RuntimeError("worker recovery changed during shutdown")
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, family=self._family,
+                                         expert_routing=self._expert_routing,
                                          cuda_graph=self.cuda_graph,
                                          cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=False,
                                          initial_workers=self._initial_workers,

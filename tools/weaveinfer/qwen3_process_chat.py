@@ -38,6 +38,7 @@ def mtp_arguments(family, mtp):
 def graph_arguments(family, cuda_graph, padding):
     """/**
      * 构造原生图参数。默认保留协调器的安全补齐策略，禁用时必须由公共执行器显式确认。
+     * @param expert_routing 专家组路由策略，仅显式创建多卡 EP 时传入。
      * @param family 从模型配置读取的执行器类型。
      * @param cuda_graph 当前会话是否启用图。
      * @param padding 是否允许将较小批次补齐到共同安全规格。
@@ -51,13 +52,18 @@ def graph_arguments(family, cuda_graph, padding):
     return flags if padding else flags + ["--cuda-graph-padding", "0"]
 
 
-def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND):
+def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND, expert_routing=None):
     """/** 根据调用方指定的逻辑设备顺序和模型架构确定预期的进程后端，禁止重复绑定同一设备。 */"""
     if (not devices or len(devices) > 1024 or any(type(d) is not int or not 0 <= d <= 2147483647 for d in devices)
             or len(set(devices)) != len(devices)):
         raise ValueError("devices must be distinct nonnegative indices")
     if type(cuda_graph) is not bool:
         raise ValueError("cuda_graph must be boolean")
+    if expert_routing is not None:
+        if (family != QWEN35_MOE_BACKEND or cuda_graph or len(devices) not in (2, 4) or
+                expert_routing not in ("load", "round_robin")):
+            raise ValueError("expected Qwen3.5 MoE Eager EP2/EP4 with load or round_robin")
+        return f"qwen35_moe_process_ep{len(devices)}_eager"
     if family == QWEN35_MOE_BACKEND:
         if len(devices) != 1 or cuda_graph:
             raise ValueError("Qwen3.5 MoE requires single GPU Eager")
@@ -278,7 +284,7 @@ def check_mtp_report(report, requested):
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                          online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1,
                          initial_workers=None, cuda_graph=False, cuda_graph_padding=True, mtp=0,
-                         family=QWEN35_BACKEND):
+                         family=QWEN35_BACKEND, expert_routing=None):
     """/**
      * 核对 Qwen3.5 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
@@ -298,12 +304,19 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     expected = "decode_cuda_graph" if cuda_graph else "eager"
-    if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph, family=family)
+    if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph, family=family,
+                                                  expert_routing=expert_routing)
             or report.get("model_type") != QWEN35_EXECUTORS[family] or report.get("execution") != expected):
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     if cuda_graph:
         if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
             raise RuntimeError("Qwen3.5 graph padding mismatch")
+    if expert_routing is not None:
+        if (any(type(report.get(k)) is not int or report[k] != len(devices) for k in ("attention_dp", "ep"))
+                or report.get("dp_routing") != expert_routing):
+            raise RuntimeError("invalid Qwen3.5 expert topology or routing")
+    elif any(k in report for k in ("attention_dp", "ep", "dp_routing")):
+        raise RuntimeError("unexpected expert topology on ordinary TP")
     pid = report.get("coordinator_pid")
     if type(pid) is not int or not 0 < pid <= 2147483647 or pid != coordinator_pid or pid == os.getpid():
         raise RuntimeError("invalid Qwen3.5 coordinator identity")
@@ -379,6 +392,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         check_mtp_report(report, mtp)
         if family == QWEN35_MOE_BACKEND:
             features = set(report["model_features"]["common"])
+            if any(("expert_parallel" in rank) != (expert_routing is not None)
+                   for rank in report["model_features"]["ranks"]):
+                raise RuntimeError("inconsistent Qwen3.5 expert capabilities")
             if (features.intersection({"prefix_cache", "host_prefix", "disk_prefix", "mtp"}) or
                     (slots > 1 and "preempt_release" not in features)):
                 raise RuntimeError("invalid Qwen3.5 MoE capability report")

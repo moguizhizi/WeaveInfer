@@ -354,6 +354,16 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         for child in children:
             child.stdin.close()
             child.wait(timeout=3)
+    if mode == "probe" or mode.startswith("flight_"):
+        # 模拟会话以旧组首个子进程号区分，退出依据使用实际 wait 结果，不假定其余成员被信号终止。
+        for worker, child in zip(report["workers"], children, strict=True):
+            evidence = dict(session=str(children[0].pid), rank=worker["rank"], device=worker["device"],
+                            pid=child.pid, reaped=child.returncode is not None, timed_out=False)
+            if child.returncode < 0:
+                evidence["signal"] = -child.returncode
+            else:
+                evidence["exit_code"] = child.returncode
+            print("WEAVEINFER_WORKER_STOP", json.dumps(evidence), file=sys.stderr, flush=True)
     lost = dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="idle exit")
     if mode == "origin":
         lost["coordinator_pid"] += 1

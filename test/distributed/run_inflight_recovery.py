@@ -10,12 +10,18 @@ from run_http_admission import require
 from run_qwen35_batch import run_suite
 from run_qwen35_dp import environment
 from run_resident_load import factory
-from run_worker_recovery import stop_test_worker
+from run_worker_recovery import stop_test_worker, verify_stops
 from weaveinfer.qwen3_process_session import GenerationInterrupted
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 DEVICE = ("prefill_tp1", "prefill_tp2", "decode_tp1", "decode_tp2")
 TRACE = ("restart", "interruption", "no_chunk", "late", "skip_begin", "wrong_generation", "replay")
+STOPS = {"stop_session": "mixed worker sessions", "stop_pid": "incomplete termination evidence",
+         "stop_extra": "mixed worker sessions", "stop_duplicate": "incomplete termination evidence",
+         "stop_rank": "wrong stopped member", "stop_wait": "missing or contradictory wait evidence",
+         "stop_unreaped": "unconfirmed child cleanup", "stop_timeout": "unconfirmed child cleanup",
+         "stop_healthy": "unrelated replica stopped", "stop_victim": "incorrect injected exit",
+         "stop_signal_only": "missing or contradictory wait evidence", "stop_bool": "bad signal evidence"}
 TAG = "WEAVEINFER_GENERATION_PROGRESS"
 
 
@@ -110,6 +116,7 @@ def exercise(config, tp, decode, row, fixture_root=None):
                 _, _, gen, event, phase, start, count, _, _, position, _, token = line.split()
                 progress.append((int(gen), event, phase, int(start), int(count), int(position), int(token)))
             check_trace(progress, decode, tokens, len(prompt["token_ids"]))
+    row["forced_stops"] = verify_stops(session.output, before["workers"], row["victim"])
     row["shutdown"] = session.shutdown
     require(session.process_group_reaped and session.shutdown["shutdown_complete"] and
             session.shutdown["workers"] == row["after"]["workers"], "new group not cleanly stopped")
@@ -160,8 +167,50 @@ def synthetic(name, row):
     require(name in ("restart", "interruption"), "malformed trace accepted")
 
 
+def invalid_stops(directory, name, row):
+    """/** 只注入一处非法退出证据，必须按指定原因拒绝。合成 PID 不参与实际进程操作。 */"""
+    members = [dict(pid=i + 100, rank=i, device=i) for i in (0, 1)]
+    events = [dict(w, session="123", reaped=True, timed_out=False, signal=9) for w in members]
+    first = events[0]
+    if name == "stop_session":
+        first["session"] = "124"
+    elif name == "stop_pid":
+        first["pid"] = 200
+    elif name == "stop_extra":
+        events.append(dict(first, pid=200))
+    elif name == "stop_duplicate":
+        events.append(first)
+    elif name == "stop_rank":
+        first["rank"] = 1
+    elif name == "stop_wait":
+        first["exit_code"] = 0
+    elif name == "stop_unreaped":
+        first["reaped"] = False
+    elif name == "stop_timeout":
+        first["timed_out"] = True
+    elif name == "stop_victim":
+        events[1]["signal"] = 15
+    elif name == "stop_signal_only":
+        first.pop("signal")
+        first["signal_errno"] = 0
+    elif name == "stop_bool":
+        first["signal_errno"] = False
+    (directory / "native.stderr.log").write_text("".join("WEAVEINFER_WORKER_STOP " + json.dumps(e) + "\n"
+                                                        for e in events))
+    row["synthetic_stops"] = events
+    try:
+        verify_stops(directory, members, None if name == "stop_healthy" else members[-1])
+    except AssertionError as error:
+        row["rejected"] = str(error)
+        require(str(error) == STOPS[name], "unexpected rejection")
+        return
+    raise AssertionError("accepted unconfirmed stop")
+
+
 def fixture(directory, name, row):
     """/** 模拟服务路径使用独立的子进程和模型工厂，不加载模型或运行设备检查。 */"""
+    if name in STOPS:
+        return invalid_stops(directory, name, row)
     if name in TRACE:
         return synthetic(name, row)
     root = directory / ("resident_load_dp_wr_flight_" + name + "_probe")
@@ -193,5 +242,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE), (), DEVICE, fixture, audit,
+    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS), (), DEVICE, fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2"))

@@ -134,7 +134,7 @@ void Exercise(const fs::path &root, const std::string &name) {
         Require(rows.size() == 2 && rows[0].token == 5 && rows[1].token == 6 &&
                 rows[0].HasUsageFrom(2) && rows[1].HasUsageFrom(2), "wrong healthy results");
         group.Stop();
-        Require(group.LastError().empty(), "healthy shutdown failed");
+        Require(group.LastError().empty() && group.ForcedStops().empty(), "healthy shutdown failed");
     } else {
         for (auto &plan : plans) plan.key.uuid.front() += 2;
         auto queued = group.ExecuteModelBatchAsync(plans);
@@ -186,6 +186,17 @@ void Exercise(const fs::path &root, const std::string &name) {
         }
         Require(group.Workers().empty() && !fs::exists(root / "unexpected_dispatch"), "old workers still active");
         group.StopForRebuild();
+        const auto stops = group.ForcedStops();
+        Require(stops.size() == 2 && stops.front().session, "missing old group identity");
+        for (size_t i = 0; i < stops.size(); ++i) {
+            const auto &stop = stops[i];
+            Require(stop.rank == workers[i].rank && stop.device == workers[i].device &&
+                    stop.pid == workers[i].pid && stop.session == stops.front().session &&
+                    stop.reaped && !stop.timedOut && stop.waitStatus, "incomplete worker stop evidence");
+            if (i == target && (mode == "exit" || mode == "short"))
+                Require(WIFEXITED(*stop.waitStatus) && WEXITSTATUS(*stop.waitStatus) == 23,
+                        "lost original exit code");
+        }
         std::cerr << reason << '\n';
     }
 

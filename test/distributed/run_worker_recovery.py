@@ -228,6 +228,44 @@ def stop_test_worker(session):
     return worker
 
 
+def verify_stops(output, old, victim=None):
+    """/**
+     * 按受测旧组 PID 定位故障会话，区分启动阶段可能已结束的试探组。
+     * @param output 已停止的本次独立协调器的日志目录。
+     * @param old 注入故障前已核验的成员表，健康副本不能有本组强制回收记录。
+     * @param victim 受测目标。空值表示不应受故障影响。
+     * @return 与本次受测组匹配的完整逐卡记录，信号已发送不能替代实际退出证据。
+     */"""
+    tag = "WEAVEINFER_WORKER_STOP "
+    events = [json.loads(line[len(tag):]) for line in
+              (output / "native.stderr.log").read_text(errors="replace").splitlines() if line.startswith(tag)]
+    group = {item["pid"] for item in old}
+    matched = [event for event in events if event["pid"] in group]
+    if victim is None:
+        require(not matched, "unrelated replica stopped")
+        return []
+
+    require(len(matched) == len(old) and len(group) == len(old), "incomplete termination evidence")
+    key = matched[0]["session"]
+    require(type(key) is str and key.isascii() and key.isdecimal() and 0 < int(key) < 2 ** 64 and
+            matched == [event for event in events if event["session"] == key], "mixed worker sessions")
+    for event, member in zip(matched, old, strict=True):
+        require(all(type(event[k]) is int and event[k] == member[k] for k in ("pid", "device", "rank")),
+                "wrong stopped member")
+        require(event["reaped"] is True and event["timed_out"] is False, "unconfirmed child cleanup")
+        require("signal_errno" not in event or
+                (type(event["signal_errno"]) is int and event["signal_errno"] >= 0), "bad signal evidence")
+        require(("exit_code" in event) != ("signal" in event), "missing or contradictory wait evidence")
+        if "signal" in event:
+            require(type(event["signal"]) is int and 0 < event["signal"] < signal.NSIG, "bad exit signal")
+        else:
+            require(type(event["exit_code"]) is int and 0 <= event["exit_code"] <= 255, "bad exit code")
+        if member == victim:
+            require(event.get("signal") == signal.SIGKILL, "incorrect injected exit")
+    require(victim in old, "victim was not a member")
+    return matched
+
+
 def exercise(config, tp, dp, row, *, fixture_root=None):
     """/**
      * 通过正式模型入口执行故障前后相同输入。独立副本必须在故障组恢复前接单。
@@ -288,6 +326,8 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
         generate("resumed", 0)
         row["events"] = [json.loads(line) for line in (target.output / "worker-events.jsonl").read_text().splitlines()]
 
+    row["forced_stops"] = [verify_stops(s.output, before[i]["workers"], row["victim"] if not i else None)
+                           for i, s in enumerate(sessions)]
     row["shutdown"] = [s.shutdown for s in sessions]
     require(all(r["shutdown_complete"] and r["workers"] == s.ready["workers"]
                 for s, r in zip(sessions, row["shutdown"], strict=True)), "missing shutdown evidence")

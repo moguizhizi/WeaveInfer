@@ -8,6 +8,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
@@ -349,8 +350,10 @@ private:
              const GenerationOptions *options = nullptr);
     void CheckPrediction(const ExecutorCommand &cmd, const ExecutorReply &reply,
                          const GenerationOptions &options) const;
-    void ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
-                           GenerationBudget &room) const;
+    /** 同一批次的预测扣账记录。仅诊断启用时按请求序号保存本轮余量，发布后立即销毁。 */
+    using PredictionCharges = std::vector<std::pair<uint32_t, AdmissionRoom>>;
+    PredictionCharges ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+                                        GenerationBudget &room, const GenerationEvents &events) const;
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */

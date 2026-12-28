@@ -163,10 +163,14 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
  * @param plans 本次尚未提交的计划，每个请求只含一个输入段。
  * @param orders 与计划逐项对应的请求序号。
  * @param room 本轮唯一账本，提交前撤回时按扩展后的完整长度退账。
+ * @param events 仅在启用预算诊断时保留快照。
+ * @return 按计划顺序保留的请求序号和追加后的余额。由调用方在基本任务确认记账后发布。
  */
-void ProcessGeneration::ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
-                                           GenerationBudget &room) const {
-    if (!mtpLimit) return;
+ProcessGeneration::PredictionCharges ProcessGeneration::ExpandPredictions(
+        std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+        GenerationBudget &room, const GenerationEvents &events) const {
+    PredictionCharges charges;
+    if (!mtpLimit) return charges;
     for (size_t i = 0; i < plans.size(); ++i) {
         auto &cmd = plans[i];
         const auto &item = running.at(orders.at(i));
@@ -177,7 +181,10 @@ void ProcessGeneration::ExpandPredictions(std::vector<ExecutorCommand> &plans, c
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
         cmd.draftCount = room.ExtendDecode(cmd.start, capacity, std::min(item.nextDraftLimit, mtpLimit));
         cmd.count += cmd.draftCount;
+        if (cmd.draftCount && events.budget)
+            charges.emplace_back(item.sequence, room.Available());
     }
+    return charges;
 }
 
 /** 只有正式提交时才推进执行阶段。提前组装的候选不改变本请求的在途范围。 */
@@ -221,6 +228,8 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     for (size_t i = 0; i < commands.size(); ++i) {
         if (commands[i].trace || Stopped(running.at(orders.at(i)), events)) return initialize();
     }
+    AdmissionRoom firstCharge{};
+    PredictionCharges charges;
     if (recompute) {
         if (Stopped(item, events)) return initialize();
         auto first = PlanGenerationStep(request, room.Allowance(0, available, request.PrefillEnd()),
@@ -230,7 +239,8 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         commands.push_back(std::move(first));
         orders.push_back(order);
         // 只有重算首块已扣账才能使用余量。恢复前缀时保留它尚未确认的页数与首块额度。
-        ExpandPredictions(commands, orders, room);
+        if (events.budget) firstCharge = room.Available();
+        charges = ExpandPredictions(commands, orders, room, events);
     }
     for (size_t i = 0; i < commands.size(); ++i) {
         if (orders[i] == order) {
@@ -258,8 +268,9 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     if (recompute) {
         // 即使期间已取消，首块也已发出。保留本轮开销，丢弃迟到结果并按本代正常归还。
         if (events.budget) {
-            events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
-            events.budget(BudgetPoint::Planned, item.sequence, room.Available());
+            events.budget(BudgetPoint::Admitted, item.sequence, firstCharge);
+            events.budget(BudgetPoint::Planned, item.sequence, firstCharge);
+            for (const auto &[id, free] : charges) events.budget(BudgetPoint::Prediction, id, free);
         }
         if (!Stopped(item, events)) {
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(begin.key, rank, Phase::Prefill);
@@ -639,7 +650,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     for (auto candidate : orders)
         if (Stopped(running.at(candidate), events)) return false;
 
-    ExpandPredictions(plans, orders, room);
+    const auto charges = ExpandPredictions(plans, orders, room, events);
     nextRound.clear();
     bool rotated = false;
     for (size_t i = 0; i < orders.size(); ++i) {
@@ -651,6 +662,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         }
         if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, snapshots[i]);
     }
+    for (const auto &[id, free] : charges) events.budget(BudgetPoint::Prediction, id, free);
     if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
 
     auto window = std::make_shared<ReleaseBatchWindow>(events.wake);
@@ -936,7 +948,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         std::vector<ExecutorCommand> commands;
         auto room = NewBudget();
         const auto selected = SelectRound(events, commands, room);
-        ExpandPredictions(commands, selected, room);
+        for (const auto &[id, free] : ExpandPredictions(commands, selected, room, events))
+            events.budget(BudgetPoint::Prediction, id, free);
         std::vector<ExecutorCommand> plans;
         std::vector<uint64_t> orders;
         std::vector<ExecutorReply> replies;

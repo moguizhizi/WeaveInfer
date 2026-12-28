@@ -470,6 +470,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                     case BudgetPoint::Candidate: stage = "candidate"; break;
                     case BudgetPoint::Admitted: stage = "admitted"; break;
                     case BudgetPoint::Planned: stage = "planned"; break;
+                    case BudgetPoint::Prediction: stage = "prediction"; break;
                     case BudgetPoint::Withdrawn: stage = "withdrawn"; break;
                     case BudgetPoint::Submit: break;
                 }

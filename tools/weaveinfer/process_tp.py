@@ -1,7 +1,7 @@
 """WeaveInfer 正式入口的进程 TP 适配层；权重、采样和前向仍由 C++/CUDA 执行。"""
 
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
@@ -285,8 +285,8 @@ class ProcessTPModel:
         self.output = Path(getattr(args, 'tp_output', 'process-tp-results')).resolve() / (
             datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_' + uuid.uuid4().hex[:8])
         self.output.mkdir(parents=True)
-        self._text_lock = threading.Lock()
-        self._stream_lock = self._text_lock
+        self._text_lock = threading.Lock()  # 仅保护共享分词器，生成、流消费和收尾都不能占用该锁。
+        self._serial_text = threading.Lock()  # 旧协议整次文本调用互斥，避免流与同步请求交叉提交。
         self._lifecycle_lock = threading.Lock()
         self._pending_cancels = []
         self._closing = False
@@ -309,13 +309,12 @@ class ProcessTPModel:
             session_options['snapshot_tokens'] = getattr(args, 'prefix_cache_snapshot_interval_tokens', None)
             session_options['snapshot_pages'] = getattr(args, 'prefix_cache_snapshot_interval_pages', -1)
         if moe:
-            from contextlib import nullcontext
             from .qwen_moe_process_session import QwenMoeProcessSession
             session_class = QwenMoeProcessSession
             session_options.update(routing=getattr(args, 'dp_routing', None) or 'load',
                                    queue_size=getattr(args, 'tp_queue_size', 8),
                                    batch_invariant=getattr(args, 'batch_invariant', False))
-            self._stream_lock = nullcontext()
+            self._serial_text = nullcontext()  # 原有 Qwen2 MoE 会话自行管理并发。
         else:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment, weight_reader_count
@@ -413,13 +412,22 @@ class ProcessTPModel:
                                max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed,
                                coordinator_length_check=self._uses_executor and "kv_capacity" in self.ready)
 
+    def _text_submission(self):
+        """/** 会话握手确认支持多请求后，文本接口允许独立提交，普通 DP 延迟启动时也按当前会话判断。 */"""
+        if self._uses_executor and self.session.ready.get("session_multiplex") == 1:
+            return nullcontext()
+        return self._serial_text
+
     def response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                  temperature=0.0, repeat_penalty=1.0, seed=0):
-        with self._text_lock:
-            request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
+        """/** 分词和解码分别访问共享分词器，等待原生结果时保留本次调用的私有输入。 */"""
+        with self._text_submission():
+            with self._text_lock:
+                request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
             report = self.generate(request)
-            return self.hf_tokenizer.decode(report['token_ids'], skip_special_tokens=True,
-                                            clean_up_tokenization_spaces=False)
+            with self._text_lock:
+                return self.hf_tokenizer.decode(report['token_ids'], skip_special_tokens=True,
+                                                clean_up_tokenization_spaces=False)
 
     def stream_response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                         temperature=0.0, repeat_penalty=1.0, seed=0):
@@ -432,7 +440,7 @@ class ProcessTPModel:
         """/** 执行已分词的正式请求；DP在分发前准备相同Token，提前关闭流仍取消并等待回收。 */"""
         from .qwen3_process_server import IncrementalTextDecoder
 
-        with self._stream_lock:
+        with self._text_submission():
             events, cancel, done, errors = queue.Queue(maxsize=64), threading.Event(), threading.Event(), []
             decoder = IncrementalTextDecoder(self.hf_tokenizer)
 
@@ -444,11 +452,17 @@ class ProcessTPModel:
                 except queue.Full:
                     raise RuntimeError('text stream consumer too slow')
 
+            def on_token(token):
+                with self._text_lock:
+                    delta = decoder.push(token)
+                emit(delta)
+
             def run():
                 try:
-                    self.generate(request, cancel_event=cancel, on_token=lambda token: emit(decoder.push(token)),
-                                  _uuid=_uuid)
-                    emit(decoder.finish())
+                    self.generate(request, cancel_event=cancel, on_token=on_token, _uuid=_uuid)
+                    with self._text_lock:
+                        tail = decoder.finish()
+                    emit(tail)
                 except BaseException as error:
                     errors.append(error)
                 finally:

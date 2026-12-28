@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -77,15 +78,16 @@ public:
      * 计算当前卡上仍有其他活动引用的页数。各请求交集都是从零开始的只读前缀，取最长即可去重。
      * @param key 受检分配。
      * @param rank 本卡编号。不能跨卡比较来源键。
+     * @param excluded 抢占试算中拟归还的活动请求，默认按真实持有者核对。不改变来源键。
      * @return 未归还的其他分配仍持有的完整页数。
      */
-    uint32_t Shared(const RequestKey &key, size_t rank) const {
+    uint32_t Shared(const RequestKey &key, size_t rank, const std::set<RequestId> &excluded = std::set<RequestId>{}) const {
         const auto &self = Find(key);
         if (rank >= ranks) throw std::out_of_range("invalid prefix rank");
         uint32_t shared = 0;
         for (const auto &entry : active) {
             const auto &peer = entry.second;
-            if (&peer == &self) continue;
+            if (&peer == &self || excluded.count(peer.key.uuid)) continue;
             const auto limit = std::min(self.full, peer.full);
             uint32_t common = 0;
             while (common < limit && self.Source(rank, common) == peer.Source(rank, common)) ++common;

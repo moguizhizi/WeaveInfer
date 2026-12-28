@@ -283,8 +283,10 @@ private:
     /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
     std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
                                       GenerationBudget &room);
-    /** 只在运行集合整体缺页时，用已确认的归还恢复页容量并保留请求历史。 */
-    void PreemptLatest(const GenerationEvents &events);
+    /** 副本内逐卡试算完整名单。没有能继续执行的保留请求时返回空。 */
+    std::vector<uint64_t> PreemptionPlan() const;
+    /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
+    void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */

@@ -54,6 +54,9 @@ public:
     /** 返回同等需求的共同上限，不包含当前动态占用。 */
     ResidentKVLimit Common() const { return common; }
 
+    /** 本卡所有同布局必需池的单池上限。编号越界表示缺少容量证据。 */
+    uint64_t Capacity(size_t rank) const { return capacities.at(rank); }
+
     /**
      * 逐卡核对最低需求，等于上限时允许通过，禁止用另一张卡的富余页抵扣。
      * @param required 按组内编号返回该卡所需的逻辑页数，不触发 Worker 查询。

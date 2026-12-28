@@ -96,6 +96,13 @@ public:
         state = State::Running;
     }
 
+    /** 只读核对本代暂停条件。重算要求仍能分配下一代，完整的 Token 历史由调度器另行核实。 */
+    bool CanRecompute() const {
+        return state == State::Running && reason == FinishReason::NONE && !HasPendingStep() &&
+               progress.planned == progress.computed && key.generation < std::numeric_limits<uint64_t>::max() &&
+               progress.generated <= std::numeric_limits<uint32_t>::max() - promptLength && AllInUse();
+    }
+
     /**
      * 只在调度器已经保留请求历史、且当前计划和采样均已确认的安全边界执行正式抢占。
      * @param command 当前请求身份。仅跳过本轮时不调用，抢占本身不发出结束指令或归还资源。

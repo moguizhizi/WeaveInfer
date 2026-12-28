@@ -1,4 +1,5 @@
 #include "distributed/process_generation.h"
+#include "distributed/kv_preemption.h"
 
 #include <algorithm>
 #include <chrono>
@@ -214,22 +215,59 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
 }
 
 /**
- * 仅在本轮没有任何可计算位置时按优先级和实际准入顺序选择释放对象。
- * 每次领取完整前缀后必须安排至少一个真实输入。共享前缀不单独提供可写空间。
+ * 在最小 Prefill 分块或一步 Decode 都无法安排时，逐卡复核实际占用和增量。
+ * 当前常驻路径中同卡各层的 K、V 池使用同一份逻辑页表和容量，每池分别需要相同
+ * 数量的页，因此每卡只保存一个等价约束。不能把各池容量相加或跨卡抵扣。
+ * @return 能让至少一个保留请求前进的有序名单。试算不改变任何分配和队列。
  */
-void ProcessGeneration::PreemptLatest(const GenerationEvents &events) {
-    if (running.size() < 2) throw std::runtime_error("no viable generation under confirmed KV capacity");
-    const auto victim = std::max_element(running.begin(), running.end(), [](const auto &a, const auto &b) {
-        const auto &left = a.second.ticket.priority;
-        const auto &right = b.second.ticket.priority;
-        if (left < right) return true;
-        if (right < left) return false;
-        return a.second.admission < b.second.admission;
+std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
+    if (running.size() < 2) return {};
+    const auto limit = ResidentLimit();
+    std::vector<KVPreemptionRow> rows;
+    rows.reserve(running.size());
+    uint64_t logical = 0;
+    for (const auto &entry : running) {
+        const auto &item = entry.second;
+        const auto &request = item.request;
+        const auto counts = request.Counts();
+        const auto step = PlanGenerationStep(request, 1, false);
+        const auto held = limit.Required(counts.computed);
+        logical += held;
+        const auto extra = limit.Required(uint64_t(step.start) + step.count) - held;
+        const bool recoverable = request.CanRecompute() && counts.computed &&
+                                 counts.generated == item.result.tokenIds.size();
+        rows.push_back({entry.first, request.Key(), item.admission, item.ticket.priority, recoverable,
+                        std::vector<uint64_t>(backend.ranks, extra)});
+    }
+
+    if (logical < sharedPages || logical - sharedPages > limit.pages)
+        throw std::logic_error("inconsistent KV occupancy");
+    std::vector<uint64_t> available;
+    for (size_t rank = 0; rank < backend.ranks; ++rank)
+        available.push_back(pools.Capacity(rank) - (logical - sharedPages));
+
+    return PlanKVPreemption(rows, std::move(available), [&](const KVPreemptionRow &row, size_t rank,
+                                                           const std::set<RequestId> &excluded) {
+        const auto held = limit.Required(running.at(row.order).request.Counts().computed);
+        const auto remaining = prefix ? prefixRefs.Shared(row.key, rank, excluded) : 0;
+        if (remaining > held) throw std::logic_error("invalid KV reference range");
+        return held - remaining;
     });
+}
+
+/**
+ * 只执行本次试算的首项，确认归还前不计入可分配容量。执行期间仍处理取消和到期。
+ * @param order 已核对过的本副本入队序号。
+ * @param events 本次控制线程处理的请求事件。
+ */
+void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &events) {
+    const auto victim = running.find(order);
+    if (victim == running.end()) throw std::logic_error("stale KV preemption plan");
     auto &item = victim->second;
     auto &request = item.request;
     const auto key = request.Key();
-    if (!request.Counts().computed || request.Counts().generated != item.result.tokenIds.size())
+    if (!request.CanRecompute() || !request.Counts().computed ||
+        request.Counts().generated != item.result.tokenIds.size())
         throw std::logic_error("unrecoverable preemption history");
 
     request.Preempt(key);
@@ -282,9 +320,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, room.Available());
     };
 
-    // 解除最后一个共享引用前，单次抢占可能只归还状态槽。每次确认后重新试算，
-    // 每次最多移除一个请求，尝试总数受初始运行集合大小限制。
-    const size_t attempts = prefix ? std::max<size_t>(1, running.size()) : 2;
+    // 每次重试前至少有一项已确认归还。禁止预支计划中的页或抢占最后一个请求。
+    const size_t attempts = std::max<size_t>(1, running.size());
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto &entry : running) room.Hold(entry.second.request.Counts().computed);
 
@@ -302,9 +339,19 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         }
 
         if (!running.empty() && selected.empty()) {
-            if (attempt + 1 == attempts) throw std::runtime_error("no progress after KV reclamation");
-            PreemptLatest(events);
+            const auto proposal = PreemptionPlan();
+            const auto before = running.size();
             FinishRound(events);
+            if (running.size() == before) {
+                if (proposal.empty()) {
+                    // 试算无解且没有未确认的事务。保留现有分配和请求以便诊断或取消。
+                    uncertain = false;
+                    throw std::runtime_error("no viable generation under confirmed KV capacity");
+                }
+                PreemptOne(proposal.front(), events);
+                FinishRound(events);
+            }
+            if (running.empty()) return selected;
             room = NewBudget();
             continue;
         }
@@ -617,7 +664,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         uncertain = false;
     } catch (...) {
         nextRound.clear();
-        for (auto &entry : running) entry.second.request.GroupLost();
+        if (uncertain)
+            for (auto &entry : running) entry.second.request.GroupLost();
         throw;
     }
 }

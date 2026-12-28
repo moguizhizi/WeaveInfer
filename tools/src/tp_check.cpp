@@ -362,8 +362,8 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             report["failure_return_ms"] = elapsed;
             report["failure_phase"] = "idle_monitor";
             report["observed_error"] = group.LastError();
-            Require(elapsed < 5000 && group.State() == ProcessGroupState::Failed && group.Workers().empty(),
-                    "idle monitor did not fail and reap the group before heartbeat deadline");
+            Require(elapsed < 5000 && group.State() == ProcessGroupState::Failed,
+                    "idle monitor did not isolate the group before heartbeat deadline");
             const auto error = group.LastError();
             if (mode == "heartbeat_timeout") {
                 Require(error.find("timeout") != std::string::npos && elapsed >= 900,
@@ -372,12 +372,17 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
                 Require(error.rfind("rank " + std::to_string(victim.rank), 0) == 0 && error.find("timeout") == std::string::npos,
                         "idle exit lost fault rank or fell through to timeout: " + error);
             }
-            RequireReaped(workers);
             bool rejected = false;
             try { group.Ping(); } catch (const std::exception &) { rejected = true; }
             Require(rejected, "failed group accepted a command");
+            report["isolation_seen"] = true;
+
             auto stopping = Clock::now();
             group.StopForRebuild();
+            RequireReaped(workers);
+            Require(group.Workers().empty() && Clock::now() - started < std::chrono::seconds(5),
+                    "worker retirement not confirmed before deadline");
+            report["old_group_reaped"] = true;
             report["stop_return_ms"] = std::chrono::duration<double, std::milli>(Clock::now() - stopping).count();
             Require(report["stop_return_ms"].number_value() < 5000 && group.LastError() == error,
                     "failure cleanup hung or overwrote diagnostic");
@@ -983,6 +988,45 @@ void CheckWake(const std::string &mode, json11::Json::object &report) {
     if (mode == "wake_early") {
         receipt.Publish();
         Require(io.WaitWorker(receipt, Clock::now()), "lost early notification");
+    } else if (mode == "wake_isolation") {
+        auto lost = io.NewGroupWatch();
+        lost->Publish();
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "isolation did not wake pending transaction");
+        const auto limit = Clock::now() + 40ms;
+        Require(!io.WaitWorker(receipt, limit) && Clock::now() >= limit, "isolation caused repeated wakes");
+        receipt.Publish();
+        Require(io.WaitWorker(receipt, Clock::now()), "lost original completion after isolation");
+        report["original_receipt"] = true;
+    } else if (mode == "wake_replacement") {
+        const Json a = Json::object{{"op", "generate"}, {"id", 1}, {"uuid", "A"}};
+        const Json b = Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "B"}};
+        auto lost = io.NewGroupWatch();
+        stream.Put(SessionPair::Frame(a));
+        Json item;
+        Require(io.Read(item) && item == a, "missing original generation");
+        stream.Put(SessionPair::Frame(b));
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "missing queued request");
+        lost->Publish();
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "missing failure");
+        const auto limit = Clock::now() + 40ms;
+        Require(!io.WaitWorker(receipt, limit) && Clock::now() >= limit, "spinning on queued request");
+
+        stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}));
+        Require(!io.WaitWorker(receipt, until) && Clock::now() < until, "cancellation blocked by isolation");
+        std::vector<Json> requests;
+        std::set<uint32_t> cancelled;
+        io.TakeReady(requests, cancelled);
+        Require(requests.empty() && cancelled == std::set<uint32_t>{1}, "old group accepted work or lost cancellation");
+        receipt.Publish();
+        Require(io.WaitWorker(receipt, Clock::now()), "original receipt missing");
+        auto next = io.NewGroupWatch();
+        cancelled.clear();
+        io.TakeReady(requests, cancelled);
+        Require(requests == std::vector<Json>{b}, "replacement did not receive original command");
+        next->Publish();
+        WorkerReceipt replacement(io.Signal());
+        Require(!io.WaitWorker(replacement, until) && Clock::now() < until, "replacement did not rearm failure");
+        report["replacement_id"] = 2;
     } else if (mode == "wake_wrong_group") {
         WorkerReceipt foreign(std::make_shared<SchedulerWake>());
         foreign.Publish();
@@ -2931,15 +2975,19 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
             Require(kill(workers.back().pid, SIGKILL) == 0, "could not kill peer");
             bool rejected = false;
             try { group.CheckAllReduce(4096, 3); } catch (const std::exception &) { rejected = true; }
-            Require(rejected && group.State() == ProcessGroupState::Failed && group.Workers().empty(),
-                    "collective failure left peers spinning");
+            Require(rejected && group.State() == ProcessGroupState::Failed,
+                    "collective failure did not isolate group");
             report["observed_error"] = group.LastError();
+            group.StopForRebuild();
+            Require(group.Workers().empty(), "collective failure left peers spinning");
+            RequireReaped(workers);
         } else if (caseName == "crash" || caseName == "stall") {
             Require(kill(workers.back().pid, caseName == "crash" ? SIGKILL : SIGSTOP) == 0,
                     "could not inject worker failure");
             auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(
                 options.operationTimeoutMs + options.heartbeatIntervalMs + options.shutdownTimeoutMs + 2000);
-            while (group.State() == ProcessGroupState::Ready && std::chrono::steady_clock::now() < deadline) {
+            while ((group.State() == ProcessGroupState::Ready || !group.Workers().empty()) &&
+                   std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             Require(group.State() == ProcessGroupState::Failed && group.Workers().empty(),

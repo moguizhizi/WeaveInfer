@@ -1927,7 +1927,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 });
                 impl->mtpLimit = ReplicaMtpLimit(command.mtp, loaded.rankFeatures, impl->children.size());
                 impl->graphs = impl->options.cudaGraph ?
-                    DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding) : DecodeGraphs{};
+                    DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding,
+                                       impl->mtpLimit) : DecodeGraphs{};
                 if (impl->options.expertParallel) {
                     impl->expertVocab = loaded.vocab;
                     impl->expertCursor = 0;

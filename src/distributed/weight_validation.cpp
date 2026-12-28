@@ -94,8 +94,8 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                     throw std::runtime_error("missing loaded KV capacity");
                 const auto &features = reply.enabled;
                 // 先逐卡拒绝畸形规格，避免与其他卡求交时掩盖单卡报告错误。
-                DecodeGraphs::Read(features, cmd.requestSlots);
-                LocalMtpLimit(features, cmd.mtp);
+                const auto mtp = std::min(cmd.mtp, LocalMtpLimit(features, cmd.mtp));
+                DecodeGraphs::Read(features, cmd.requestSlots, true, mtp);
                 auto has = [&](const char *name) {
                     return std::find(features.begin(), features.end(), name) != features.end();
                 };

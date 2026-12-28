@@ -163,11 +163,13 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                                               const std::function<void()> &prefetch,
                                               std::vector<ExecutorCommand> original, uint32_t skipped,
                                               uint32_t graphRows, uint32_t expertRows) {
-    if (graphRows && !graphs.Supports(plans.size(), graphRows))
-        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "unavailable decode graph"});
+    const bool verify = protocol::CheckMtpPlans(plans, mtpLimit);
+    if (graphRows && (verify ? graphRows != plans.size() || !graphs.SelectVerification(plans)
+                             : !graphs.Supports(plans.size(), graphRows)))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               verify ? "unavailable mtp verification graph" : "unavailable decode graph"});
 
     auto *results = static_cast<float *>(memory.Address(output));
-    const bool verify = protocol::CheckMtpPlans(plans, mtpLimit);
     auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit);
     const bool eligible = !mtpLimit && !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
@@ -404,7 +406,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     throw std::runtime_error("inconsistent worker model plan");
 
                 mtpLimit = std::min(cmd.mtp, LocalMtpLimit(next.enabled, cmd.mtp));
-                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding);
+                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding, mtpLimit);
                 if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;

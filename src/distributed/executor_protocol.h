@@ -1042,6 +1042,8 @@ inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plan
 
 /** DGR1 仅跟在普通批次的全部真实行之后。缺少扩展时固定执行 Eager。 */
 inline constexpr uint32_t kDecodeGraphRows = 0x31524744;
+/** MVG1 只跟在 MVR1 后。请求数沿用批次头，显式携带每个请求的验证长度。 */
+inline constexpr uint32_t kMtpGraphWidth = 0x3147564d;
 
 /**
  * 在唯一通信线程按当前模型的共同规格下发同一份前向计划。
@@ -1049,11 +1051,14 @@ inline constexpr uint32_t kDecodeGraphRows = 0x31524744;
  * @param graphs 已确认可用的共同图。续算尾批可能在设备执行前撤销部分行，不使用此入口。
  * @return 可直接发送的批次。首版 Eager 不增加控制帧字节。
  */
-inline std::vector<uint8_t> EncodeScheduledPlans(const std::vector<ExecutorCommand> &plans, DecodeGraphs graphs) {
+inline std::vector<uint8_t> EncodeScheduledPlans(const std::vector<ExecutorCommand> &plans, const DecodeGraphs &graphs) {
     auto payload = EncodePlans(plans);
     if (auto rows = graphs.Select(plans)) {
         Put32(payload, kDecodeGraphRows);
         Put32(payload, rows);
+    } else if (const auto width = graphs.SelectVerification(plans)) {
+        Put32(payload, kMtpGraphWidth);
+        Put32(payload, width);
     }
     return payload;
 }
@@ -1081,6 +1086,13 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
         in.U32();
         for (auto &cmd : plans) cmd.draftCount = in.U32();
         if (!CheckMtpPlans(plans, UINT32_MAX)) throw std::runtime_error("empty mtp verification extension");
+        if (in.NextIs(kMtpGraphWidth)) {
+            in.U32();
+            const auto width = in.U32();
+            if (!width || width != DecodeGraphs::VerificationWidth(plans))
+                throw std::runtime_error("invalid mtp graph plan");
+            rows = count;
+        }
     } else if (!ahead && in.NextIs(kDecodeGraphRows)) {
         in.U32();
         rows = in.U32();

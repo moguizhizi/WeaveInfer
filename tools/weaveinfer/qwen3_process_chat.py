@@ -244,6 +244,11 @@ def check_model_features(info, world, *, graph=False, padding=True, slots=16):
                 len(set(names)) != len(names) or not required.issubset(names)):
             raise RuntimeError(f"invalid model features at rank {rank}")
         for name in names:
+            if name.startswith("mtp_graph_"):
+                shape = re.fullmatch(r"mtp_graph_([1-9]|1[0-6])_([1-9][0-9]{0,3})", name)
+                if (not graph or "mtp" not in names or not shape or int(shape[1]) > slots or
+                        not 2 <= int(shape[2]) <= 2048):
+                    raise RuntimeError(f"invalid MTP Graph capability at rank {rank}")
             if not name.startswith("decode_graph_"):
                 continue
             match = re.fullmatch(r"decode_graph_(pad_)?([1-9]|1[0-6])", name)
@@ -276,7 +281,10 @@ def check_mtp_report(report, requested):
                 (values and (not re.fullmatch(r"[1-9][0-9]{0,9}", values[0]) or int(values[0]) > 0xffffffff))):
             raise RuntimeError(f"invalid mtp capability at rank {rank}")
         if values:
-            limit = min(limit, int(values[0]))
+            local = min(requested, int(values[0]))
+            if any(int(name.rsplit("_", 1)[1]) - 1 > local for name in names if name.startswith("mtp_graph_")):
+                raise RuntimeError(f"MTP Graph exceeds prediction limit at rank {rank}")
+            limit = min(limit, local)
     if requested and (type(report.get("mtp_limit")) is not int or report["mtp_limit"] != limit):
         raise RuntimeError("inconsistent mtp limit")
 

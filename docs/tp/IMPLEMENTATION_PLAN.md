@@ -2111,3 +2111,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型前向](../../src/models/qwen3_5.cpp)在 Down 投影前后将本卡隐藏状态借给[本次执行的可选回调](../../src/distributed/qwen35_executor.cpp)。[C++ Worker](../../tools/src/tp_sum_trace.h)在 7.53 的诊断模式下同流复制，按命令、层号、实际归约次数关联数据。复用同一块有界的页锁定存储，设备完成后按记录区间分别写出门控与残差，层间不增加同步。
 - [专项入口](../../test/distributed/launch_qwen35_process.sh)使用 `--mlp-output-only`。[Python 检查器](../../test/distributed/run_qwen35_mlp_output.py)在 `--fixtures-only` 下使用 NumPy 检查[合成证据](../../project/TODO.md#tp-04c4b1)。指定构建、架构与模型后沿用 7.53 的三个[正式双卡生成用例](../../project/TODO.md#tp-04c4b2)。推理进程退出后，测试用 PyTorch 在单卡对同一份实际归一化输入进行全宽 FP32 投影，保留 FP16 的门控、输出及分步投影舍入边界，保存各层结果。该参考计算只用于验收。
 - 独立核对本卡激活乘对应列、完整 MLP 与归约输出、以及加残差后的张量。参考计算引入的非零误差记录为 WARNING。缺失或不同步的证据、两卡收到不同的归约结果、实际归约结果未恰好与残差相加一次均判功能失败。最终生成另行对照。
+
+<a id="dense-norm"></a>
+
+### 7.55 普通 TP 本卡归一化
+
+- [C++ 模型前向](../../src/models/qwen3_5.cpp)沿用 CUDA C++ 归一化算子。在注意力前、MLP 前和 LM Head 前，通过[执行器](../../src/distributed/qwen35_executor.cpp)借用的诊断回调记录实际 FP16 输入输出和 FP32 权重。全注意力层分别记录 Q、K 向量，线性层记录 V 头共用向量。末次原地归一化前先保留选中的末行。
+- [C++ Worker](../../tools/src/tp_sum_trace.h)仅在多卡 Eager 归约诊断下开启 `WEAVEINFER_WORKER_NORM_TRACE=1`，与门控专项互斥。复用 7.53 的同流异步复制、命令级完成确认和容量限制，保存逐次归约计数。正常执行不绑定观察器。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--norm-only`。追加 `--fixtures-only` 运行 [NumPy 合成检查](../../project/TODO.md#tp-04c5a1)。[Python 设备专项](../../test/distributed/run_qwen35_norm.py)在正式进程退出后，独立解析原始模型文件，除线性 V 权重外均按 FP32 加一，逐卡核对实际权重。用嵌入归约结果和每次投影归约后的残差确定输入，再用单卡 PyTorch FP32 复算[完整隐藏向量归一化](../../project/TODO.md#tp-04c5a2)，结果舍入为 FP16。张量参考计算的非零误差记 WARNING。权重加载或数据依赖错误、记录缺失和额外归约均判失败。另按 7.51 检查协调器指令与生成结果。此项不覆盖逐头归一化输出。

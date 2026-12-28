@@ -147,6 +147,9 @@ struct RuntimeOptions {
     std::function<void(uint8_t *, size_t)> intersectPrefixes{};
     bool graphPadding{true}; ///< 进程组是否允许预留图补齐资源。关闭后只捕获精确规格，不另占 KV 页。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
+    /// 本卡 Worker 在启用贪心预测时提供。借用设备端连续 FP32 分数和有效列数，同步返回全局候选 ID。
+    /// 只在加载成功后的前向中使用，不跨进程传递，不写请求的真实结果槽，卸载时解除绑定。
+    std::function<uint32_t(const float *, uint32_t)> selectDraft{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

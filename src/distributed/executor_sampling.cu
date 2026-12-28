@@ -159,15 +159,13 @@ SamplingWorkspace PlanSampling(uint32_t vocab) {
     return {vocab, stride, temporary};
 }
 
-uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, float *output,
-                         const SamplingParameters &params, double uniform,
-                         const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace) {
-    if (!output || view.rows.size() != 1 || !view.buffer.data || !view.vocabCount ||
-        view.vocabBegin || view.vocabCount > 250000 || view.stride < view.vocabCount ||
-        view.buffer.bytes < sizeof(float) * view.vocabCount || !params.Valid() ||
-        !(uniform >= 0.0 && uniform < 1.0))
+/** 本卡分数就绪后共用的选择、广播与校验过程。调用方保证输入已按全局词表排列。 */
+static uint32_t SampleScores(const SamplingGroup &group, const float *scores, uint32_t vocab, float *output,
+                             const SamplingParameters &params, double uniform,
+                             const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace,
+                             const DeviceBuffer *dependency) {
+    if (!scores || !output || !vocab || vocab > 250000 || !params.Valid() || !(uniform >= 0.0 && uniform < 1.0))
         throw std::invalid_argument("invalid device sampling input");
-    const auto vocab = view.vocabCount;
     if (group.NeedsDraw(params) && (!scratch || plan.vocab != vocab || !plan.temporary ||
         plan.stride != ((sizeof(uint64_t) * vocab + 255) / 256) * 256 || plan.temporary > SIZE_MAX - 2 * plan.stride))
         throw std::invalid_argument("invalid device sampling workspace");
@@ -175,8 +173,7 @@ uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, flo
         throw std::invalid_argument("unexpected sampling state on receiving rank");
 
     if (trace) trace->resize(vocab);
-    if (view.buffer.wait) view.buffer.wait();
-    auto *scores = static_cast<const float*>(view.buffer.data.get());
+    if (dependency && dependency->wait) dependency->wait();
     if (group.Samples()) {
         if (params.temperature == 0) {
             GreedyRow<<<1, 256, 0, cudaStreamPerThread>>>(scores, vocab, output);
@@ -204,14 +201,28 @@ uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, flo
     float id = -2.0f;
     Check(cudaMemcpyAsync(&id, output, sizeof(id), cudaMemcpyDeviceToHost, cudaStreamPerThread));
     if (trace) {
-        Check(cudaMemcpyAsync(trace->data(), scores, sizeof(float) * view.vocabCount,
+        Check(cudaMemcpyAsync(trace->data(), scores, sizeof(float) * vocab,
                               cudaMemcpyDeviceToHost, cudaStreamPerThread));
     }
     Check(cudaStreamSynchronize(cudaStreamPerThread));
     // 两种采样核只在发现非有限输入时写 -1。必须先确认广播、回读与流同步成功。
     if (id == -1.0f) throw NonfiniteLogits();
-    if (!(id >= 0 && id < view.vocabCount) || id != float(uint32_t(id)))
+    if (!(id >= 0 && id < vocab) || id != float(uint32_t(id)))
         throw std::runtime_error("invalid sampled token or nonfinite model logits");
     return uint32_t(id);
+}
+
+uint32_t SelectDraftToken(const SamplingGroup &group, const float *scores, uint32_t vocab, float *output) {
+    return SampleScores(group, scores, vocab, output, SamplingParameters{}, 0.0, {}, nullptr, nullptr, nullptr);
+}
+
+uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, float *output,
+                         const SamplingParameters &params, double uniform,
+                         const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace) {
+    if (view.rows.size() != 1 || !view.buffer.data || view.vocabBegin || view.stride < view.vocabCount ||
+        view.buffer.bytes < sizeof(float) * view.vocabCount)
+        throw std::invalid_argument("invalid device sampling view");
+    return SampleScores(group, static_cast<const float *>(view.buffer.data.get()), view.vocabCount,
+                        output, params, uniform, plan, scratch, trace, &view.buffer);
 }
 }

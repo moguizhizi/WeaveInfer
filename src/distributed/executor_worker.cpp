@@ -250,12 +250,27 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            const size_t resultBytes = sizeof(float) * cmd.requestSlots;
+            // 预测链逐候选串行消费，整卡共享一个临时槽，不能覆盖仍待主模型读取的上轮输出。
+            const size_t resultBytes = sizeof(float) * (size_t(cmd.requestSlots) + (cmd.mtp ? 1 : 0));
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.mtp = cmd.mtp;
-            if (cmd.mtp) params.required.push_back("mtp");
+            if (cmd.mtp) {
+                params.required.push_back("mtp");
+                params.options.selectDraft = [this, slot = cmd.requestSlots](const float *shard, uint32_t columns) {
+                    if (!vocabulary || !output || !mtpLimit || model.capacity.slots != slot ||
+                        model.vocabSize != vocabulary->Local().total ||
+                        columns != vocabulary->Local().count || (parallel.world > 1 && !group.Broadcasts()))
+                        throw std::logic_error("invalid prediction sampling workspace");
+
+                    // 与最终采样共用逐行词表汇总区。调用返回前确认候选，后续预测才可复用该区。
+                    const auto *scores = vocabulary->Gather(shard, columns, gathered ? memory.Address(gathered) : nullptr,
+                                                            vocabulary->Bytes());
+                    auto *temporary = static_cast<float *>(memory.Address(output)) + slot;
+                    return SelectDraftToken(group, scores, model.vocabSize, temporary);
+                };
+            }
             params.options.graph = graphRequested;
             params.options.graphPadding = graphPadding;
             if (cmd.prefix) {

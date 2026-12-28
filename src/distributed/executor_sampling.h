@@ -23,6 +23,16 @@ struct SamplingWorkspace {
 SamplingWorkspace PlanSampling(uint32_t vocab);
 
 /**
+ * 在公共采样流中选取并分发一个临时候选，不推进真实请求的随机流或输出序号。
+ * @param group 同一 TP 组的采样策略，未验证独立采样时仅根卡执行选择。
+ * @param scores 已按全局 ID 排列的设备 FP32[vocab]，仅在调用期间借用。
+ * @param vocab 不含通信填充的完整词表长度。
+ * @param output 与请求结果隔离的设备 FP32[1]，所有参与卡各自提供。
+ * @return 同步确认的全局候选 ID，分数或通信异常时抛出。
+ */
+uint32_t SelectDraftToken(const SamplingGroup &group, const float *scores, uint32_t vocab, float *output);
+
+/**
  * 按组内策略选取或接收单个 Token。零温度取最大分数，同分取最小 ID。
  * 正温度按分数降序、ID 升序截取 Top-K，再按累计概率截取 Top-P，使用同一随机数选取。
  * @param group 由全组部署配置确定的本卡职责。通信失败时禁止改成本卡采样。

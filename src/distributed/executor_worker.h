@@ -69,8 +69,8 @@ private:
     std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
-    uint64_t gathered{};                         ///< 多卡单行汇总区编号。准入时可独占借作前缀协商区，单卡或卸载后为零。
-    uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
+    uint64_t gathered{};                         ///< 多卡单行汇总区编号。前缀协商、候选和最终采样依次独占，单卡或卸载后为零。
+    uint64_t output{};                           ///< 本卡 FP32 结果区编号。每个请求槽占一项，启用 MTP 后尾部追加一项临时候选，卸载后归零。
     SamplingWorkspace sampling{};                ///< 本模型单行排序布局，仅接收的卡只保留词表长度。
     uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。
     sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。

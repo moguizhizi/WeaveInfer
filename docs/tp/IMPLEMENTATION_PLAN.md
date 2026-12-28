@@ -2215,3 +2215,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. [C++ 请求调度](../../src/distributed/generation_round.cpp)交接原队列及符合重算条件的无输出请求。当前各卡等量驻留，只有共同上限下降才需逐请求复查。满足上限的请求保留原序号、优先级、保护资格和期限。超限项直接从等待状态收尾，未执行的计算不申请 GPU 页。已有输出的中断请求沿用原处理。
 3. [C++ 应答](../../tools/src/tp_generation_queue.h)复用首次拒绝的输入长度、最低页数和上限。曾准入但还没有输出的恢复项另带本次等待代次和新组序号，保留原准入事实。[Python 服务](../../tools/weaveinfer/qwen3_process_session.py)用接收当时的容量核实应答和负载，避免慢回调跨过重建后引用新上限。[组事件校验](../../tools/weaveinfer/worker_recovery.py)要求逐卡数据、共同上限与新组空闲快照一致。旧版未给逐卡证明时只能沿用原容量。
 4. 后台入口 `--capacity-recheck-only` 分开执行 [Python 会话模拟](../../test/distributed/run_capacity_recheck.py)和 [C++ 主机调度检查](../../test/distributed/capacity_recheck.cpp)。当前 Qwen3.5 稠密入口上下文限制为 2048，启动至少保障 16 页。长输入的复查拒绝在主机调度和模拟协议中构造。实机只验证实际可达的容量交接和生成，不为制造超限而降低启动保障。验收见 [TP-04L24c](../../project/TODO.md#tp-04l24c)。
+
+<a id="rank-release"></a>
+
+### 7.67 归还进度与整组完成
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)按可读连接校验会话、实际下发序号、请求身份、代次和零占用。普通归还、抢占释放和穿插一批独立计算时，已核实的非末卡回执可先交接。进行中通知、查询与补发尾帧均不生成归还记录。
+- [C++ 通知凭据](../../include/distributed/scheduler_wake.h)在本副本交接锁内传递值。独立批次先完成时，后续归还事件转到第二个凭据。[服务通信](../../tools/src/tp_service_io.h)复用原条件变量，单卡事件只唤醒控制线程，不能使事务提前成功。
+- [C++ 控制线程](../../src/distributed/generation_round.cpp)取走记录后在锁外更新[本代生命周期](../../include/distributed/request_lifecycle.h)，同一卡只归还一次。末卡必须通过整组核对，之后才更新共享引用、页池和名额。失败时保留已归还的卡，其他占用按未知处理。开启原有生成进度跟踪后可观察 `WEAVEINFER_RANK_RELEASED`，仅包含提前登记的卡。
+- [Python 报告核验](../../test/distributed/run_release_batch.py)分别检查合成和实际主机证据。[普通归还](../../test/distributed/release_progress_check.cpp)与[独立批次](../../test/distributed/release_batch_check.cpp)使用 C++ 本地套接字和正式编解码。按 [TP-04L3g](../../project/TODO.md#tp-04l3g) 和 [TP-04L3h](../../project/TODO.md#tp-04l3h) 分别验证独立通知与汇总条件。

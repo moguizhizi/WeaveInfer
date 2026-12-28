@@ -46,15 +46,19 @@ def history(logs, request, tokens, limit, vocab, row):
     require(step >= len(tokens), "missing verification")
 
 
-def audit(directory, request, vocab, decode, row):
-    """/** 两侧都要求正式 Eager 后端、采样证据、回收和卸载成功，再执行逐级比对。 */"""
-    eager, mtp = [inspect_run(directory / label, request, vocab, decode, row[label], False)
-                  for label in ("eager", "mtp")]
+def audit(directory, request, vocab, decode, row, *, replay=None):
+    """/** 两侧都要求正式进程后端、采样证据、回收和卸载成功，再执行逐级比对。 */"""
+    eager = inspect_run(directory / "eager", request, vocab, decode, row["eager"], False)
+    mtp = inspect_run(directory / "mtp", request, vocab, decode, row["mtp"], replay is not None, replay=replay)
     check_mtp_report(eager, 0)
     check_mtp_report(mtp, row["requested"])
     limit = min(row["requested"], 5)
     require(mtp["mtp_limit"] == limit, "capability")
-    history((directory / "mtp/stderr.log").read_text(), request, mtp["token_ids"], limit, vocab, row)
+    logs = (directory / "mtp/stderr.log").read_text()
+    require("QWEN35_MTP_RANK" not in logs and (replay is not None or "QWEN35_MTP_DECODE" not in logs),
+            "unexpected multi-rank or graph evidence")
+    require("QWEN35_MTP" not in (directory / "eager/stderr.log").read_text(), "unexpected prediction")
+    history(logs, request, mtp["token_ids"], limit, vocab, row)
     row["alignment"] = compare_generation_all(mtp, eager)
     require(row["alignment"]["status"] == "PASS", "alignment")
 
@@ -110,7 +114,7 @@ def fixture(directory, name, row):
         require(not FIXTURES[name], "missed invalid evidence")
 
 
-def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, world=1):
+def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, world=1, graph=False):
     """/** 使用同一输入、分块和页策略，显式启停公共预测参数。 */"""
     from transformers import AutoTokenizer
 
@@ -131,13 +135,13 @@ def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, wor
         command = [str(build / "weaveinfer_tp_generate"), "--worker", str(build / "weaveinfer_tp_worker"),
                    "--model", str(model), "--model-type", "qwen3_5", "--devices", devices, "--request", str(prompt),
                    "--page-size", "128", "--tokens", "2048", "--chunked-prefill-size", "128",
-                   "--prefix-cache", str(prefix), "--cuda-graph", "0"]
+                   "--prefix-cache", str(prefix), "--cuda-graph", str(int(graph and label == "mtp"))]
         if label == "mtp":
             command.extend(["--mtp", str(requested)])
         clean = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
         settings = dict(WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_QWEN35_MTP_TRACE="1",
                         WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
-        if world > 1:
+        if world > 1 or graph:
             settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
         if progress:
             settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)

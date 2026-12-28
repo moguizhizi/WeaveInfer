@@ -4,7 +4,7 @@
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
-EXPECTED = dict(off=1, single=5, pair=9, reverse=9, mixed=15)
+EXPECTED = dict(off=1, single=5, pair=9, reverse=9, mixed=15, equal_verify=9, different_verify=9, plain_graph=3)
 EXPECTED.update(dict.fromkeys(("zero", "negative_size", "prefill", "trace", "no_step", "first", "no_position",
                                "ahead", "single_control", "repeat", "truncated", "swapped", "strip", "graph",
                                "over_limit", "disabled", "worker_limit", "random", "lost_sample", "generation",

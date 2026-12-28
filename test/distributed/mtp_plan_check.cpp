@@ -43,6 +43,9 @@ int Verify(const std::string &name) {
     try {
         Plans plans{Row(3, 4), Row(1, 2), Row(2, 0)};
         if (name == "single" || name == "ahead") plans.resize(1);
+        if (name == "equal_verify") plans = {Row(3, 2), Row(2, 2), Row(1, 2)};
+        if (name == "different_verify") plans = {Row(3, 3), Row(2, 2), Row(1, 1)};
+        if (name == "plain_graph") plans = {Row(3, 0), Row(2, 0), Row(1, 0)};
         if (name == "off" || name == "zero") plans = {Row(2, 0)};
         if (name == "mixed") {
             auto &last = plans.back();
@@ -75,7 +78,8 @@ int Verify(const std::string &name) {
         uint32_t graphRows = 42;
         const auto decoded = DecodePlans(body, false, &graphRows);
         const auto verify = CheckMtpPlans(decoded, name == "over_limit" ? 3 : name == "disabled" ? 0 : 4);
-        if (graphRows || verify != (name != "off") || decoded.size() != plans.size())
+        const uint32_t expectedGraph = name == "plain_graph" ? 3 : 0;
+        if (graphRows != expectedGraph || verify != (name != "off" && !expectedGraph) || decoded.size() != plans.size())
             throw std::logic_error("unexpected verification plan");
 
         ActiveRequests active;

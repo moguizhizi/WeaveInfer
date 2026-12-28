@@ -24,7 +24,7 @@ FIXTURES = {"tp2": "", "tp4": "", "reject": "", "reordered": "", "remote_id": ""
             "too_many": "draft", "over_limit": "draft", "no_verification": "missing verification"}
 
 
-def audit(directory, request, world, vocab, decode, row):
+def audit(directory, request, world, vocab, decode, row, *, replay=None):
     """/**
      * 各卡日志允许交错，但同卡必须按生成步推进，所有卡的候选序列及本地槽中的最终输出均应一致。
      * @param directory 本次单请求的普通解码和 MTP 两侧目录。
@@ -33,9 +33,10 @@ def audit(directory, request, world, vocab, decode, row):
      * @param vocab 完整词表长度，不按本卡投影宽度限制候选 ID。
      * @param decode 模型本地分词器。
      * @param row 保存分卡证据和逐级生成比对结论。
+     * @param replay 仅在启用普通图时传入已回放的输出下标，验证前向仍逐卡核对。
      */"""
-    eager, mtp = [inspect(directory / name, request, world, vocab, decode, row[name], False)
-                  for name in ("eager", "mtp")]
+    eager = inspect(directory / "eager", request, world, vocab, decode, row["eager"], False)
+    mtp = inspect(directory / "mtp", request, world, vocab, decode, row["mtp"], replay is not None, replay=replay)
     check_mtp_report(eager, 0)
     check_mtp_report(mtp, row["requested"])
     limit = min(row["requested"], 5)
@@ -44,6 +45,9 @@ def audit(directory, request, world, vocab, decode, row):
     streams = [[] for _ in range(world)]
     for line in (directory / "mtp/stderr.log").read_text().splitlines():
         if "QWEN35_MTP" not in line:
+            continue
+        if line.startswith("QWEN35_MTP_DECODE "):
+            require(replay is not None, "unexpected graph")
             continue
         kind, rank, result, record = line.split(maxsplit=3)
         require(kind == "QWEN35_MTP_RANK" and 0 <= int(rank) < world, "rank")
@@ -69,7 +73,7 @@ def probe(args, directory, row, *, peer=False):
     return request, world, vocab, decode
 
 
-def fixture(directory, name, row):
+def build_mtp_fixture(directory, name, row):
     """/** 模拟实际进程报告、全词表采样文件和各卡独立进度。每例只改变待核对的条件。 */"""
     world = 4 if name == "tp4" else 2
     request = dict(token_ids=[2], max_new_tokens=3, temperature=0, top_k=0, top_p=1, eos_token_ids=[])
@@ -121,6 +125,12 @@ def fixture(directory, name, row):
         if fault == "reordered":
             lines.reverse()
         (path / "stderr.log").write_text("\n".join(lines))
+    return request, world
+
+
+def fixture(directory, name, row):
+    """/** 核对模拟的多卡候选、采样和请求进度。 */"""
+    request, world = build_mtp_fixture(directory, name, row)
     try:
         audit(directory, request, world, 8, str, row)
     except (RuntimeError, ValueError) as error:

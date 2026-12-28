@@ -177,6 +177,10 @@ elif [[ ${1:-} == --mtp-plan-only ]]; then
     shift
     name=mtp_plan
     runner=run_mtp_plan.py
+elif [[ ${1:-} == --mtp-graph-only ]]; then
+    shift
+    name=mtp_graph
+    runner=run_mtp_graph.py
 elif [[ ${1:-} == --mtp-tp-only ]]; then
     shift
     name=mtp_tp

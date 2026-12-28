@@ -62,7 +62,7 @@ def lifecycle(logs, world, count, record):
     return pages
 
 
-def inspect(path, request, world, vocab, decode, record, graph):
+def inspect(path, request, world, vocab, decode, record, graph, *, replay=None):
     """/** 核对正式单请求入口的参与者、每卡规格、设备端 Token 和页表，收集全词表生成证据。 */"""
     require(record["exit_code"] == 0, "exit")
     report = parse_report((path / "stdout.log").read_text())
@@ -81,14 +81,15 @@ def inspect(path, request, world, vocab, decode, record, graph):
     logs = [line for line in (path / "stderr.log").read_text().splitlines() if "QWEN35_GRAPH" in line]
     record.update(graph_events=logs, backend=backend, token_ids=report["token_ids"])
     require(graph or not logs, "unexpected graph")
-    pages = lifecycle(logs, world, count, record) if graph else 0
+    calls = count - 1 if replay is None else len(replay)
+    pages = lifecycle(logs, world, calls + 1, record) if graph else 0
     context = sample_output(path, report, vocab, decode)
     require(set(path.glob("rank_*")) == {path / f"rank_{i}" for i in range(world)}, "directories")
     record["ranks"] = [{} for _ in range(world)]
     for rank, entry in enumerate(record["ranks"]):
         directory = path / f"rank_{rank}"
         require(directory.is_dir() and not any(directory.glob("sample_*")), "peer sample")
-        check_inputs(directory, request, report, entry, context, pages)
+        check_inputs(directory, request, report, entry, context, pages, replay=replay)
     return report
 
 

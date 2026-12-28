@@ -163,13 +163,14 @@ def check_fixture(directory, name, row):
             raise AssertionError(f"history mismatch {ctx}")
 
 
-def native(args, directory, row, *, peer=False):
+def native(args, directory, row, *, peer=False, shared=False):
     """/**
      * 通过已有 C++ 检查器运行单项主机用例或完整的单卡正式进程组对照。
      * @param args 包含已有构建目录和可选模型路径。
      * @param directory 一次检查的私有目录。
      * @param row 逐项保存命令、实际退出状态和诊断证据。
      * @param peer 启用同批退出用例及前向、回收顺序诊断。
+     * @param shared 同批退出时从同一个已发布的 GPU 前缀恢复。
      * @return 设备用例返回缓存布局、词表大小及解码函数，主机用例无需设备证据。
      */"""
     name = row["case"]
@@ -179,7 +180,7 @@ def native(args, directory, row, *, peer=False):
     marker = f"QWEN35_PLAN_PASS {name}" if peer else f"QWEN35_MAPPING_PASS {name}"
     if args.model:
         marker = f"QWEN35_PEER_PASS {name}" if peer else "QWEN35_BATCH_PASS"
-        cmd.extend(["--peer-exit", name] if peer else ["--batch-isolation"])
+        cmd.extend(["--shared-exit" if shared else "--peer-exit", name] if peer else ["--batch-isolation"])
         cmd.extend([str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
                     str(directory / "results.txt")])
         for key in ("WEAVEINFER_TP", "WEAVEINFER_QWEN35_THREAD_TP", "WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV",

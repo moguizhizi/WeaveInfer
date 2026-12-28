@@ -89,7 +89,7 @@ def reentry_fixture(directory, name, *, sampling=False):
         (directory / filename).write_bytes(data)
 
 
-def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
+def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None, shared=None):
     """/**
      * 对照进程组逐项回执与 Worker 在前向完成后采集的索引，检查请求和代次隔离。
      * @param directory 只包含一次运行的原始记录。
@@ -98,6 +98,7 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
      * @param batches 各轮按提交顺序排列的上下文、起点与长度。
      * @param requests 以本次运行的上下文编号索引请求身份、代次和输入长度。
      * @param retire 在指定轮次开始前已归还的上下文编号，轮次从零开始。
+     * @param shared 可选的只读整页，给出发布者与必须领取该页的上下文集合。其他页仍须独占。
      * @return 实际核对步数。覆盖错误、身份混淆和引用冲突直接失败。
      */"""
     if not {"L", "F"} == set(layers):
@@ -112,6 +113,7 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
         raise ValueError("wrong reply count")
 
     previous, sampled = {}, {}
+    published = None
     checked = 0
     for rnd, batch in enumerate(batches):
         if rnd in retire:
@@ -157,8 +159,18 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
             old = previous.get(ctx, ())
             if pages[:len(old)] != old:
                 raise ValueError(f"changed live pages {name}")
-            if any(set(pages).intersection(peer) for owner, peer in previous.items() if owner != ctx):
-                raise ValueError(f"shared writable pages {name}")
+            if shared and ctx == shared[0]:
+                if start or end != 128 or published is not None:
+                    raise ValueError("invalid prefix publisher")
+                published = pages[0]
+            if shared and ctx in shared[1] and pages[0] != published:
+                raise ValueError(f"missing physical prefix {name}")
+            for owner, peer in previous.items():
+                if owner == ctx:
+                    continue
+                allowed = {published} if shared and owner in shared[1] and ctx in shared[1] else set()
+                if set(pages).intersection(peer) != allowed:
+                    raise ValueError(f"shared writable pages {name}")
             previous[ctx] = pages
             offset += count
             checked += 1

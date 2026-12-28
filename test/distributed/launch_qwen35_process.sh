@@ -73,6 +73,10 @@ elif [[ ${1:-} == --entry-only ]]; then
     shift
     name=qwen35_entry
     runner=run_qwen35_entry.py
+elif [[ ${1:-} == --shared-prefix-only ]]; then
+    shift
+    name=qwen35_shared_prefix
+    runner=run_qwen35_shared_prefix.py
 elif [[ ${1:-} == --peer-only ]]; then
     shift
     name=qwen35_peer

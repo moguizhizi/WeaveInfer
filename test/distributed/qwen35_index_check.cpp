@@ -1377,15 +1377,34 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
 }
 
 /**
+ * 核对单卡共享前缀实验中每个阶段的物理页和实际线性状态字节数。
+ * @param group 本次验收独占的已加载进程组。
+ * @param stage 输出记录的稳定名称。
+ * @param slots 正在使用的请求槽位数。
+ * @param pages 所有活动请求去重后持有的 KV 页数，排除零引用索引。
+ * 将实际存储量写入标准输出，供脚本按模型布局校验快照与私有状态的份数。
+ */
+void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_t pages) {
+    ExecutorCommand query{ExecutorOp::QueryState};
+    query.memoryStats = true;
+    const auto state = group.ExecuteModel(query);
+    Check(state.memory && state.usage.slots == slots && state.usage.pages == pages, "incorrect physical prefix usage");
+    const auto &storage = state.memory->storage;
+    std::cout << "QWEN35_SHARED " << stage << ' ' << state.usage.slots << ' ' << state.usage.pages << ' '
+              << storage.kvPool << ' ' << storage.convolution << ' ' << storage.recurrent << '\n';
+}
+
+/**
  * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
  * @param worker 已有正式 Worker 的路径。
  * @param model 稠密单卡 FP16 模型目录。
  * @param path 由检查器独占的逐项进度和采样 ID 文件。
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
+ * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
-              const std::string &exitMode = "") {
+              const std::string &exitMode = "", bool shared = false) {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
@@ -1398,6 +1417,7 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     load.modelDir = model;
     load.modelType = "qwen3_5";
     load.requestSlots = 2;
+    if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
     const auto vocab = loaded.vocab;
     Check(vocab > 3500, "test prompt exceeds vocabulary");
@@ -1426,8 +1446,16 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
         if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (shared) {
+            cmd.restoreLimit = 128;
+            cmd.restorePages = 1;
+        }
         const auto reply = group.ExecuteModel(cmd);
-        Check(!reply.computed && !reply.usage.pages && reply.usage.slots == 1, "dirty initial request");
+        const auto tag = key.uuid.front();
+        const bool hit = shared && (tag == 1 || tag == 2 || tag == 5);
+        const bool reused = shared && (tag == 2 || tag == 5);
+        Check(reply.computed == (hit ? 128u : 0u) && reply.usage.pages == uint64_t(hit) &&
+              reply.sharedPages == uint32_t(reused) && reply.usage.slots == 1, "unexpected initial prefix");
     };
     auto end = [&](RequestKey key) {
         ExecutorCommand cmd{ExecutorOp::EndRequest, key};
@@ -1476,16 +1504,27 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         return;
     }
     if (!exitMode.empty()) {
-        // A、B 的首个完整页输入相同。当前 TP1 关闭前缀复用，两份物理页均应独占。
+        // A、B 的首个完整页输入相同。仅显式共享组先建立独立的可复用前缀。
         const RequestKey a{{1}, 1}, b{{2}, 1}, solo{{3}, 1};
         Check(exitMode == "length" || exitMode == "cancel" || exitMode == "error", "invalid peer exit");
         const auto reason = exitMode == "length" ? FinishReason::LENGTH :
                             exitMode == "cancel" ? FinishReason::CANCELLED : FinishReason::ERROR;
+        if (shared) {
+            const RequestKey seed{{4}, 1};
+            begin(seed, 1000, 129);
+            batch({Item(seed, Phase::Prefill, 0, 128, 0)});
+            ExecutorCommand stop{ExecutorOp::EndRequest, seed};
+            stop.reason = FinishReason::CANCELLED;
+            Check(!group.ExecuteModel(stop).sharedPages, "unexpected seed references");
+            SharedUsage(group, "seed", 0, 0);
+        }
         begin(a, 1000, 129);
         begin(b, 1000, 130);
-        batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
+        if (shared) SharedUsage(group, "restored", 2, 1);
+        else batch({Item(a, Phase::Prefill, 0, 128, 0), Item(b, Phase::Prefill, 0, 128, 0)});
         batch({Item(b, Phase::Prefill, 128, 2, 1), Item(a, Phase::Prefill, 128, 1, 1)});
-        usage(2, 4);
+        if (shared) SharedUsage(group, "suffix", 2, 3);
+        else usage(2, 4);
         ExpectQueryError(group, {b.uuid, 2}, ExecutorCode::GENERATION_MISMATCH);
         const auto current = group.ExecuteModel({ExecutorOp::QueryState, {b.uuid, 0}});
         Check(current.computed == 130 && current.usage.slots == 1 && current.usage.pages == 2,
@@ -1503,8 +1542,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         }
         ExecutorCommand finish{ExecutorOp::EndRequest, a};
         finish.reason = reason;
-        group.ExecuteModel(finish);
-        group.ExecuteModel(finish);
+        Check(group.ExecuteModel(finish).sharedPages == uint32_t(shared), "wrong detached references");
+        Check(!group.ExecuteModel(finish).sharedPages, "duplicate detachment");
         ExpectQueryError(group, a, ExecutorCode::REQUEST_NOT_FOUND);
         usage(1, 2);
         const auto peer = group.ExecuteModel({ExecutorOp::QueryState, b});
@@ -1512,10 +1551,24 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         std::cout << "QWEN35_QUERY 2 1 live " << peer.computed << ' ' << peer.usage.slots << ' '
                   << peer.usage.pages << '\n';
 
+        if (shared) {
+            SharedUsage(group, "retired", 1, 2);
+            // 双方均已写入私有后缀，再次领取，逐层核对最初发布的快照未变。
+            const RequestKey probe{{5}, 1};
+            begin(probe, 1000, 129);
+            SharedUsage(group, "probe", 2, 2);
+            ExecutorCommand stop{ExecutorOp::EndRequest, probe};
+            stop.reason = FinishReason::CANCELLED;
+            Check(group.ExecuteModel(stop).sharedPages == 1, "probe did not share live prefix");
+            const auto cleared = group.ExecuteModel({ExecutorOp::ClearCache});
+            Check(cleared.usage.slots == 1 && cleared.usage.pages == 2, "clear lost active pages");
+            SharedUsage(group, "cleared", 1, 2);
+        }
         batch({Item(b, Phase::Decode, 130, 1, 2)});
         batch({Item(b, Phase::Decode, 131, 1, 3)});
         end(b);
         usage(0, 0);
+        if (shared) SharedUsage(group, "released", 0, 0);
 
         begin(solo, 1000, 130);
         batch({Item(solo, Phase::Prefill, 0, 128, 0)});
@@ -1638,8 +1691,8 @@ int main(int argc, char **argv) {
             std::cout << "QWEN35_PLAN_PASS " << argv[2] << '\n';
             return 0;
         }
-        if (argc == 6 && std::string(argv[1]) == "--peer-exit") {
-            Exercise(argv[3], argv[4], argv[5], false, argv[2]);
+        if (argc == 6 && (std::string(argv[1]) == "--peer-exit" || std::string(argv[1]) == "--shared-exit")) {
+            Exercise(argv[3], argv[4], argv[5], false, argv[2], std::string(argv[1]) == "--shared-exit");
             std::cout << "QWEN35_PEER_PASS " << argv[2] << '\n';
             return 0;
         }

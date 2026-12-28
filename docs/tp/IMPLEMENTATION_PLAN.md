@@ -2357,3 +2357,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)用 C++ 在确认本卡设备访问结束、核实页池后记录本代使用权。各层 K 和 V 的同号页构成一项。上下文与可写页列入归还清单，冻结的前缀页列入解除清单，另计仍有活动持有者的页数。销毁请求上下文后再核对各层实际引用，成功才登记回执。物理编号只在本卡解释，历史回执不重复操作页池或刷新预算。
 - [C++ 设备检查](../../test/distributed/request_references_check.cpp)在一个常驻模型实例内让 A、B 领取相同前缀，A 退出后 C 复用其尾页。重发 A 的归还指令并核实各卡占用。B 和 C 均继续生成，随后在同一实例上按相同前缀条件分别运行独立对照。只在显式索引诊断下导出首次归还清单，沿用原 CUDA C++ 前向和采样路径。
 - [Python 设备入口](../../test/distributed/run_request_references.py)通过 --request-references-only 逐卡核对页表、解码输入、重复归还后的持有者和缓存再次领取，再按每条请求自己的采样记录依次执行 exact、top5、top5_near_tie。独立的 [Python 模拟检查](../../test/distributed/run_page_ownership.py)通过 --page-ownership-only --fixtures-only 只验证证据判定。验收范围分列于[主表](../../project/TODO.md#tp-04s14a)。
+
+<a id="dense-state-slots"></a>
+
+### 7.83 Qwen3.5 稠密模型的本卡专用状态槽
+
+- [C++ 状态池](../../src/distributed/qwen35_state_slots.h)在模型加载时按本卡请求上限建立空闲表。卷积历史与递归矩阵同生共用，成对领取。各卡独立选择本地槽号，执行计划仍以请求 UUID、代次和上下文标识关联，不要求各卡槽号相同。
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每次初始化绑定独占槽。前缀重试先核实旧槽的使用已结束，再换上下文。恢复或首次前向才按需申请 FP16 张量，逐层核对窗口和矩阵的实际占用，分别与本卡单槽预算比对。公共 KV 页池继续负责物理页。收尾确认设备访问结束后解除页引用，销毁本代张量，复用槽号与主机描述符容器容量。设备内存交还原分配器，未承诺复用相同地址。
+- [进程前向入口](../../src/models/qwen3_5.cpp)用 C++ 借用槽内逐层描述符，沿用 CUDA C++ 算子。状态槽不新增跨卡通信。未改变线程后端入口、MoE 实现或公共协议。
+- [Python 检查器](../../test/distributed/run_page_ownership.py)核对每张卡两槽交替、前缀恢复进度和剩余占用。模拟证据见 [TP-04S18a](../../project/TODO.md#tp-04s18a)。[正式设备用例](../../test/distributed/request_references_check.cpp)通过 C++ 进程组执行，以[逐请求生成对照](../../test/distributed/run_request_references.py)和首次归还记录共同验证 [TP-04S18b](../../project/TODO.md#tp-04s18b)。跨卡延迟场景单独保留。

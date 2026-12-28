@@ -838,7 +838,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S17a](#tp-04s17a) | 回执保留期报告判定 | Python 模拟报告 | 10/10 通过 | 验收成功 | 仅覆盖时间边界和错误证据，不含真实计时 |
 | [TP-04S17b](#tp-04s17b) | 回执索引、借用与旧代保护 | C++ 主机检查已编写 | 待编译运行 10 例 | 未验收 | 含多读者、同键重载和独立实例 |
 | [TP-04S17c](#tp-04s17c) | [候选保留期 60 秒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-retry-candidates) | C++ 主机计时检查已编写 | 待编译运行 1 例 | 未验收 | 30 秒时可读，重放不续期，到期后空闲自动清理 |
-| [TP-04S18](#tp-04s18) | [模型特有资源的分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation) | 已确认分配职责，待落实 | 待验证 | 未验收 | 执行器优先复用本卡专用池，可直接申请本卡显存。公共资源由对应管理器分配，各卡独立推进，不新增全组同步屏障 |
+| [TP-04S18](#tp-04s18) | [模型特有资源的分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation) | 已接[本卡专用状态槽](../docs/tp/IMPLEMENTATION_PLAN.md#dense-state-slots) | 待验证 | 未验收 | 稠密执行器按本卡容量领取成对状态，逐层核对两类字节。待验证单卡延迟时其他卡推进无关计算 |
+| [TP-04S18a](#tp-04s18a) | 状态槽报告判定 | Python | 34/34，含 14 个新增反例 | 验收成功 | 仅核对模拟记录中的归属、进度、容量及重复归还后复用 |
+| [TP-04S18b](#tp-04s18b) | TP1、TP2、TP4 本卡双槽交替 | 已接正式进程检查 | 待编译运行 | 未验收 | 逐卡确认共享前缀、独占状态复用及旧回执重放后两条请求继续生成 |
 | [TP-04S19](#tp-04s19) | [模型特有资源分配失败时的回滚](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation) | 已接[稠密前缀状态回滚](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-rollback)，普通前向另验 | 待验证 | 未验收 | 部分分配失败时只回滚本次新增的分配并反馈结果。无法确认安全时隔离相关资源，保护其他请求及既有分配 |
 | [TP-04S19a](#tp-04s19a) | TP2 恢复分配失败模拟报告 | Python | 6/6 新用例 | 验收成功 | 仅覆盖三种逐卡回滚记录及三种错误证据 |
 | [TP-04S19b](#tp-04s19b) | TP2 显存前缀恢复分配故障 | 已接诊断与正式入口 | 待编译运行 | 未验收 | 逐卡检查失败时的资源归还和后续生成 |
@@ -4151,6 +4153,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s18"></a>
 
 **TP-04S18｜模型特有资源的分配**　2026-12-24 用户确认[第 13.3 节的六条分配原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation)。按[图 81](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation)核对各卡公共缓存管理器分配 KV 页、Qwen3.5 执行器从专用池取得卷积历史和递归状态槽位。执行器可直接申请本卡显存。公共框架只需了解需求、可用容量和分配结果。延迟一张卡分配时，核对其他卡仍能推进满足依赖的本地计算，遵守[最小必要同步原则](#tp-04ac)。
+
+<a id="tp-04s18a"></a>
+
+**TP-04S18a｜槽号与占用证据**　后台 --page-ownership-only --fixtures-only 在 20261228T120226Z_page_ownership_e0276f2a 复核 34 个模拟用例。按卡独立判断两槽占用，拒绝错误代次、错槽、重复记录、越界、进度或归还后占用错误。
+
+<a id="tp-04s18b"></a>
+
+**TP-04S18b｜双槽交替**　--request-references-only 的三个设备场景复用[双槽流程](../docs/tp/IMPLEMENTATION_PLAN.md#dense-state-slots)。请求 B 持续占用一槽，C 领取 A 归还的槽。重发 A 的归还后 B、C 继续生成，与独立对照逐请求比较。每次正式归还需要唯一的本卡槽位记录。
 
 <a id="tp-04s19"></a>
 

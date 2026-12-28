@@ -1980,3 +1980,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. 每次尝试按原设备顺序重新创建整个通信组。按首轮成功的并发、Token 和分块配置加载模型。逐卡复核运行时、设备、权重分片、功能声明及页容量。新建执行器和缓存池，禁止恢复旧组缓存引用。
 3. 每次创建都消耗一次额度，包括握手、加载或能力检查失败。先回收本次所有进程，再判断能否重试。重建成功后累计次数不清零。新组就绪事件携带累计尝试序号和新组成员，初始启动记录保留原身份。次数耗尽或回收不确定时报告错误并停止。
 4. [C++ 控制专项](../../tools/src/tp_check.cpp)由 [Python 会话检查](../../test/distributed/run_session_io.py)核实重建、清理和次数，见 [TP-04AR2a](../../project/TODO.md#tp-04ar2a)。在途请求分类、真实权重重载和服务路由分别验收。
+
+<a id="worker-recovery-service"></a>
+
+### 7.41 空闲 Worker 组恢复与服务路由
+
+[原生 C++ 协调器](#idle-worker-rebuild)控制本组重建。常驻稠密 Qwen3.5 的 Python 服务入口在单副本和普通 DP 模式下按原值转交上述两个显式参数。缺一项、值越界或选择不支持的后端时拒绝启动。默认入口和默认重建策略保持原样。
+
+1. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)按接收顺序处理组事件和生成应答。组事件独立于请求编号。旧组的有效结果可以在重建后交付给慢回调，旧组身份不能用于新结果。
+2. [Python 协议校验](../../tools/weaveinfer/worker_recovery.py)核对协调器、累计尝试序号、启动记录和能力。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)复核旧成员退出、新成员所属进程组及逐卡空闲容量。保留首次握手，后续组事件另存于 worker-events.jsonl。重建失败或协议不符时终止该会话并唤醒监督线程。
+3. [Python 副本选择](../../tools/weaveinfer/process_dp.py)逐副本刷新组身份、前缀和负载，隔离期间只向其他可用副本派发。全部不可用时新请求返回 HTTP 503。协调进程存活且正在重建时不并行启动外层协调器重建。
+4. [Python 后台专项](../../test/distributed/run_worker_recovery.py)使用 --worker-recovery-only --fixtures-only，模拟协调器更换真实子进程。验收范围见 [TP-04AR4a](../../project/TODO.md#tp-04ar4a)。实机加载和在途恢复另验。

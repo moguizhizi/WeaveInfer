@@ -77,6 +77,10 @@ elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime
     runner=run_model_lifetime.py
+elif [[ ${1:-} == --request-references-only ]]; then
+    shift
+    name=request_references
+    runner=run_request_references.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

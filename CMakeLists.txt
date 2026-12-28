@@ -924,6 +924,7 @@ if (BUILD_PROCESS_TP)
     add_library(weaveinfer_tp_weights STATIC
         src/distributed/weight_loading.cpp src/distributed/qwen3_shard_loader.cpp
         src/distributed/qwen35_config.cpp src/distributed/qwen35_checkpoint.cpp
+        src/distributed/qwen35_moe_shard_loader.cpp
         third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include

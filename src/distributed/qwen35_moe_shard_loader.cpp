@@ -1,0 +1,231 @@
+#include "distributed/qwen35_moe_shard_loader.h"
+#include "checkpoint_index.h"
+
+namespace weaveinfer::distributed {
+namespace {
+using checkpoint::Json;
+using checkpoint::Multiply;
+using checkpoint::Require;
+using Shape = std::vector<uint64_t>;
+
+/** 只接受可由设备维度表示的正整数。 */
+uint64_t Dimension(const Json &text, const std::string &name) {
+    const auto n = checkpoint::Integer(text[name], name);
+    Require(n && n <= std::numeric_limits<int>::max(), "invalid MoE dimension: " + name);
+    return n;
+}
+
+/** 在建立索引前核对架构、路由规模和外层配置，拒绝稠密模型或量化权重。 */
+const Json &ParseModel(const Json &root, Qwen35MoeShardPlan &p) {
+    const bool nested = root.object_items().count("text_config");
+    const auto &text = nested ? root["text_config"] : root;
+    const auto type = root["model_type"].string_value();
+    Require(type == "qwen3_5_moe" || (!nested && type == "qwen3_5_moe_text"), "expected qwen3_5_moe");
+    Require(text.is_object() && (!nested || text["model_type"].string_value() == "qwen3_5_moe_text"),
+            "invalid MoE text_config");
+    Require(root["quantization_config"].is_null() && text["quantization_config"].is_null(),
+            "unsupported MoE quantization");
+    if (nested) {
+        for (const auto &[name, value] : text.object_items()) {
+            if (name == "model_type" || !root.object_items().count(name)) continue;
+            if (name == "tie_word_embeddings" || name == "layer_types" || name == "mlp_only_layers" ||
+                name == "full_attention_interval" || name == "decoder_sparse_step" ||
+                name.find("num_") == 0 || name.find("linear_") == 0 || name == "head_dim" ||
+                name == "vocab_size" || name == "hidden_size" || name.find("intermediate_size") != std::string::npos)
+                Require(root[name] == value, "conflicting MoE parameter: " + name);
+        }
+    }
+
+    p.hidden = Dimension(text, "hidden_size");
+    p.vocab = Dimension(text, "vocab_size");
+    p.experts = Dimension(text, "num_experts");
+    p.topK = Dimension(text, "num_experts_per_tok");
+    p.expertWidth = Dimension(text, "moe_intermediate_size");
+    if (!text["shared_expert_intermediate_size"].is_null())
+        p.sharedWidth = checkpoint::Integer(text["shared_expert_intermediate_size"], "shared_expert_intermediate_size");
+    Require(p.sharedWidth <= std::numeric_limits<int>::max() && p.topK <= p.experts, "invalid MoE expert dimensions");
+    return text;
+}
+
+/** 加载期间临时核对全部专家的源布局，同时收集本卡读取任务。引用仅在构造读取器期间有效。 */
+struct Planner {
+    const checkpoint::Sources &sources;  ///< 全局只读文件元数据。
+    Qwen35MoeShardPlan &p;               ///< 当前构造中的本卡计划。
+    std::set<std::string> seen;          ///< 每个源只声明一次，包含其他卡的逐专家权重。
+
+    /** 核对完整源形状。未分配给本卡的专家也须有合法元数据。 */
+    void Check(const std::string &name, const Shape &shape) {
+        const auto source = sources.find(name);
+        Require(source != sources.end(), "missing MoE tensor: " + name);
+        Require(source->second.shape == shape, "unexpected MoE shape: " + name);
+        Require(seen.insert(name).second, "duplicate MoE source: " + name);
+    }
+
+    /** 把连续的完整源行加入本卡计划，三维专家权重保留后两个轴。 */
+    void Rows(const std::string &name, const std::string &source, uint64_t begin, uint64_t count) {
+        auto shape = sources.at(source).shape;
+        shape[0] = count;
+        uint64_t width = 1;
+        for (size_t i = 1; i < shape.size(); ++i) width = Multiply(width, shape[i]);
+        auto tensor = checkpoint::MakeTensor(sources, name, shape, {{source, begin, begin + count, 0, width}});
+        Require(tensor.bytes <= std::numeric_limits<uint64_t>::max() - p.tensorBytes, "MoE weight size overflow");
+        p.tensorBytes += tensor.bytes;
+        p.tensors.push_back(std::move(tensor));
+    }
+
+    /** 普通权重由所有卡完整读取，分离的路由专家只由归属卡读取。 */
+    void Whole(const std::string &name, const Shape &shape, bool local = true) {
+        Check(name, shape);
+        if (local) Rows(name, name, 0, shape[0]);
+    }
+
+    /** 处理稠密 MLP、共享专家和独立存放的路由专家。 */
+    void Mlp(const std::string &base, uint64_t width, bool local = true) {
+        Whole(base + "gate_proj.weight", {width, p.hidden}, local);
+        Whole(base + "up_proj.weight", {width, p.hidden}, local);
+        Whole(base + "down_proj.weight", {p.hidden, width}, local);
+    }
+
+    /** 每层只允许一种路由专家源布局，三维打包按全局专家编号直接截取。 */
+    void Sparse(const std::string &base, bool first) {
+        Whole(base + "gate.weight", {p.experts, p.hidden});
+        if (p.sharedWidth) {
+            Whole(base + "shared_expert_gate.weight", {1, p.hidden});
+            Mlp(base + "shared_expert.", p.sharedWidth);
+        }
+
+        const auto experts = base + "experts.";
+        const auto gateUp = experts + "gate_up_proj", down = experts + "down_proj";
+        if (sources.count(gateUp) || sources.count(down)) {
+            Check(gateUp, {p.experts, 2 * p.expertWidth, p.hidden});
+            Check(down, {p.experts, p.hidden, p.expertWidth});
+            for (uint64_t id = p.rank; id < p.experts; id += p.world) {
+                if (first) p.localExperts.push_back(id);
+                const auto prefix = experts + std::to_string(id);
+                Rows(prefix + ".gate_up_proj", gateUp, id, 1);
+                Rows(prefix + ".down_proj", down, id, 1);
+            }
+        } else {
+            for (uint64_t id = 0; id < p.experts; ++id) {
+                const bool local = id % p.world == uint64_t(p.rank);
+                Mlp(experts + std::to_string(id) + ".", p.expertWidth, local);
+                if (first && local) p.localExperts.push_back(id);
+            }
+        }
+    }
+
+    /** Attention TP=1 时各副本持有本层所有头、归一化和卷积权重。 */
+    void Attention(const std::string &layer, bool full, const Json &text) {
+        const auto h = p.hidden;
+        Whole(layer + "input_layernorm.weight", {h});
+        Whole(layer + "post_attention_layernorm.weight", {h});
+        if (full) {
+            const auto base = layer + "self_attn.";
+            const auto q = Dimension(text, "num_attention_heads"), kv = Dimension(text, "num_key_value_heads");
+            const auto d = Dimension(text, "head_dim");
+            Require(q % kv == 0, "invalid MoE attention heads");
+            Whole(base + "q_proj.weight", {2 * q * d, h});
+            Whole(base + "k_proj.weight", {kv * d, h});
+            Whole(base + "v_proj.weight", {kv * d, h});
+            Whole(base + "o_proj.weight", {h, q * d});
+            Whole(base + "q_norm.weight", {d});
+            Whole(base + "k_norm.weight", {d});
+        } else {
+            const auto base = layer + "linear_attn.";
+            const auto k = Dimension(text, "linear_num_key_heads"), v = Dimension(text, "linear_num_value_heads");
+            const auto d = Dimension(text, "linear_value_head_dim"), vw = v * d;
+            const auto width = 2 * k * Dimension(text, "linear_key_head_dim") + vw;
+            Require(v % k == 0, "invalid MoE linear heads");
+            Whole(base + "in_proj_qkv.weight", {width, h});
+            Whole(base + "in_proj_z.weight", {vw, h});
+            Whole(base + "in_proj_a.weight", {v, h});
+            Whole(base + "in_proj_b.weight", {v, h});
+            Whole(base + "conv1d.weight", {width, 1, Dimension(text, "linear_conv_kernel_dim")});
+            Whole(base + "A_log", {v});
+            Whole(base + "dt_bias", {v});
+            Whole(base + "norm.weight", {d});
+            Whole(base + "out_proj.weight", {h, vw});
+        }
+    }
+
+    /** 词表在本卡完整保留，绑定输出未单独存储时不重复计费。 */
+    void Vocabulary(bool tied) {
+        const bool nested = sources.count("model.language_model.embed_tokens.weight");
+        Require(nested != bool(sources.count("model.embed_tokens.weight")), "missing or ambiguous MoE embedding");
+        p.prefix = nested ? "model.language_model." : "model.";
+        const auto embedding = p.prefix + "embed_tokens.weight";
+        Whole(embedding, {p.vocab, p.hidden});
+        Whole(p.prefix + "norm.weight", {p.hidden});
+        p.output = tied && !sources.count("lm_head.weight") ? embedding : "lm_head.weight";
+        if (p.output != embedding) Whole(p.output, {p.vocab, p.hidden});
+    }
+
+    /** 显式注意力层序优先，稠密 MLP 层不持有路由专家。 */
+    void Layers(const Json &text) {
+        const auto layers = Dimension(text, "num_hidden_layers");
+        const auto &types = text["layer_types"];
+        const bool listed = text.object_items().count("layer_types");
+        Require(layers <= sources.size() && (!listed || (types.is_array() && types.array_items().size() == layers)),
+                "invalid MoE layer count");
+        const auto interval = listed ? 0 : Dimension(text, "full_attention_interval");
+        const auto step = text["decoder_sparse_step"].is_null() ? 1 : Dimension(text, "decoder_sparse_step");
+        const auto &dense = text["mlp_only_layers"];
+        Require(dense.is_null() || dense.is_array(), "invalid mlp_only_layers");
+        std::set<uint64_t> excluded;
+        for (const auto &item : dense.array_items()) {
+            const auto index = checkpoint::Integer(item, "mlp_only_layers");
+            Require(index < layers && excluded.insert(index).second, "invalid MoE dense layer");
+        }
+
+        bool sparse = false;
+        for (uint64_t i = 0; i < layers; ++i) {
+            const auto layer = p.prefix + "layers." + std::to_string(i) + ".";
+            const auto kind = listed ? types.array_items()[i].string_value() :
+                              ((i + 1) % interval ? "linear_attention" : "full_attention");
+            Require(kind == "linear_attention" || kind == "full_attention", "invalid MoE attention type");
+            Attention(layer, kind == "full_attention", text);
+            if (excluded.count(i) || (i + 1) % step) {
+                Mlp(layer + "mlp.", Dimension(text, "intermediate_size"));
+                continue;
+            }
+
+            Sparse(layer + "mlp.", !sparse);
+            sparse = true;
+        }
+        Require(sparse, "missing MoE sparse layer");
+        for (const auto &[name, source] : sources) {
+            if (seen.count(name) || name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0 ||
+                name.rfind("mtp.", 0) == 0) continue;
+            throw std::runtime_error("unexpected MoE tensor: " + name);
+        }
+    }
+};
+} // namespace
+
+Qwen35MoeShardLoader::Qwen35MoeShardLoader(const std::string &directory, int rank, int world) {
+    Require(!directory.empty() && rank >= 0 && rank < world, "invalid MoE rank/world");
+    plan.rank = rank;
+    plan.world = world;
+    const auto path = std::filesystem::absolute(directory);
+    const auto config = checkpoint::ReadModelConfig(path);
+    const auto &text = ParseModel(config, plan);
+    const auto &tie = text["tie_word_embeddings"].is_null() ? config["tie_word_embeddings"] : text["tie_word_embeddings"];
+    Require(tie.is_null() || tie.is_bool(), "invalid MoE tie_word_embeddings");
+
+    checkpoint::Index index;
+    index.IndexDirectory(path, 5);
+    sources = std::move(index.sources);
+    Planner planner{sources, plan, {}};
+    planner.Vocabulary(tie.bool_value());
+    planner.Layers(text);
+    for (size_t i = 0; i < plan.tensors.size(); ++i)
+        Require(positions.emplace(plan.tensors[i].name, i).second, "duplicate local MoE target");
+}
+
+LoadedShardTensor Qwen35MoeShardLoader::LoadTensor(const std::string &name, uint64_t maxBytes) const {
+    const auto it = positions.find(name);
+    Require(it != positions.end(), "unknown local MoE tensor: " + name);
+    return checkpoint::ReadTensor(sources, plan.tensors.at(it->second), maxBytes, plan.rank);
+}
+
+} // namespace weaveinfer::distributed

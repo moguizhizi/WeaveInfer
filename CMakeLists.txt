@@ -831,6 +831,10 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_mtp_capability_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_mtp_capability_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_mtp_plan_check EXCLUDE_FROM_ALL test/distributed/mtp_plan_check.cpp)
+    target_include_directories(weaveinfer_mtp_plan_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_mtp_plan_check PRIVATE weaveinfer_process_tp)
+
     add_executable(weaveinfer_input_rejection_check EXCLUDE_FROM_ALL test/distributed/input_rejection_check.cpp)
     target_include_directories(weaveinfer_input_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_input_rejection_check PRIVATE weaveinfer_process_tp)

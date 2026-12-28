@@ -113,6 +113,10 @@ elif [[ ${1:-} == --batch-isolation-only ]]; then
     shift
     name=batch_isolation
     runner=run_batch_isolation.py
+elif [[ ${1:-} == --batch-peer-only ]]; then
+    shift
+    name=batch_peer
+    runner=run_batch_peer.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

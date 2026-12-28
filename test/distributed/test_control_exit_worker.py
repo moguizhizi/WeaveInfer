@@ -17,7 +17,7 @@ import control_exit_worker as fixture
 
 
 @contextmanager
-def workers(mode, *, evidence=None):
+def workers(mode, *, evidence=None, batch=False):
     """/** 独立启动两个协议对端。可选证据目录按卡记录命令、PID、退出码和原始输出。 */"""
     with tempfile.TemporaryDirectory(prefix="fastllm-exit-fixture-") as directory:
         connections, processes = [], []
@@ -26,12 +26,16 @@ def workers(mode, *, evidence=None):
                 parent, child = socket.socketpair()
                 connections.append(parent)
                 parent.settimeout(3)
-                args = [sys.executable, str(Path(fixture.__file__).resolve()),
+                script = Path(fixture.__file__).resolve()
+                if batch:
+                    script = script.with_name("batch_peer_worker.py")
+                args = [sys.executable, str(script),
                         "--control-fd", str(child.fileno()), "--rank", str(rank),
                         "--world-size", "2", "--device", str(rank), "--session", "123",
-                        "--control-only", "1"]
+                        "--control-only", "0" if batch else "1"]
+                root = str(evidence) if batch and evidence is not None else directory
                 environment = dict(os.environ, WEAVEINFER_TEST_EXIT_MODE=mode,
-                                   WEAVEINFER_TEST_EXIT_DIR=directory)
+                                   WEAVEINFER_TEST_EXIT_DIR=root)
                 with child, ExitStack() as logs:
                     out, err = subprocess.DEVNULL, subprocess.PIPE
                     if evidence is not None:
@@ -52,7 +56,7 @@ def workers(mode, *, evidence=None):
                     process.stderr.close()
                 if evidence is not None:
                     info = dict(mode=mode, pid=process.pid, command=process.args, exit_code=process.returncode,
-                                cleanup_requested=stopped, control_directory=directory)
+                                cleanup_requested=stopped, control_directory=root)
                     (evidence / f"worker{rank}.json").write_text(json.dumps(info, indent=2))
 
 

@@ -390,6 +390,48 @@ def replace_workers(channel, root, report, ready, children, stack):
         report["workers"] = report["initial_workers"]
 
 
+def fail_group(channel, reader, mode):
+    """/** 收齐指定提交后模拟单次组失败，覆盖准备、生成、收尾并保留错序回执。 */"""
+    rows = []
+    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate") else ("waiting",)
+    for kind in kinds:
+        data = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
+        key = dict(id=data["id"], uuid=data["uuid"])
+        count = int(kind == "interrupted") + 2 * int(kind == "cleanup")
+        if data.get("stream_tokens"):
+            for step in range(count):
+                send(channel, dict(key, event="token", index=step, token_id=3 + step))
+        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=count,
+                         finish_reason="length" if kind == "cleanup" else "error"))
+    pid = os.getpid()
+    send(channel, dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="lost"))
+    failed = dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, requests=rows,
+                  reason="attempts exhausted")
+    if mode == "reap":
+        failed.update(reason="worker still present", worker_attempts=0)
+    if mode == "mixed":
+        rows.reverse()
+    if mode == "duplicate":
+        rows[-1] = rows[0]
+    if mode == "unconfirmed":
+        rows.clear()
+    if mode == "bad_uuid":
+        rows[0]["uuid"] = "bad"
+    if mode == "wrong_id":
+        rows[0]["id"] += 1
+    if mode == "bad_count":
+        rows[0].update(kind="interrupted", admitted=True, step_count=1)
+    if mode == "bad_reason":
+        rows[0]["finish_reason"] = "length"
+    if mode == "bad_generation":
+        rows[0]["generation"] = "0"
+    if mode == "bad_list":
+        failed["requests"] = {}
+    if mode == "bad_attempt":
+        failed["worker_attempts"] = 3
+    send(channel, failed)
+
+
 def handoff(channel, root, report, ready, children, stack, cache, data):
     """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
     mode = root.name.removeprefix("resident_load_dp_wr_")
@@ -538,6 +580,8 @@ def serve(args, report, children, stack):
         if case.startswith("resident_load_dp_wr_") and not midflight and not case.endswith(("_no_ack", "_slow", "_probe")):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
+            if case.startswith("resident_load_dp_final_") and not report["workers"][0]["device"]:
+                return fail_group(channel, reader, case.removeprefix("resident_load_dp_final_"))
             if case.startswith("resident_load_dp_pair_"):
                 dp_pair(channel, reader, Path(args["--model"]), report, cache)
             while header := reader.read(4):

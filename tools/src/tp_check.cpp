@@ -2109,6 +2109,18 @@ void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) 
         Require(std::string(error.what()) == "lost test group", "unexpected generation exception");
     }
     Require(failed && old.Interrupted() && results.empty(), "failure not isolated");
+    const auto snapshot = old.RecoveryRequests();
+    Require(snapshot.size() == 3, "missing interrupted submission");
+    std::set<uint32_t> identities;
+    for (const auto &item : snapshot) {
+        const bool first = item.sequence == 1;
+        const auto kind = !first ? "waiting" : cleanup ? "cleanup" :
+                          (decode || missing) ? "interrupted" : "prefill";
+        Require(identities.insert(item.sequence).second && item.sequence >= 1 && item.sequence <= 3 &&
+                item.generation == 1 && item.admitted == first && item.kind == kind &&
+                item.generated == outputs[item.sequence].size() &&
+                item.finishReason == (first && cleanup ? "length" : "error"), "wrong group failure detail");
+    }
     replacing = true;
     if (timeout) std::this_thread::sleep_until(until);
     ProcessGeneration next(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});

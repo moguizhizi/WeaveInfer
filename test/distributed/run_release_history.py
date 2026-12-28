@@ -6,7 +6,9 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 TIMED = {"idle": 200, "pinned": 200, "reload": 200, "candidate": 60000}
-HOST = (*TIMED, "reuse", "new_generation", "shutdown", "invalid", "worker", "immutable", "generation")
+OWNERSHIP = ("claim_context", "claim_other_pool", "claim_retry", "claim_self", "ref_empty_pool",
+             "ref_duplicate", "ref_cross", "ref_returned", "ref_detached", "ref_excess")
+HOST = (*TIMED, "reuse", "new_generation", "shutdown", "invalid", "worker", "immutable", "generation", *OWNERSHIP)
 GOOD = ("idle", "candidate", "shutdown")
 BAD = ("early", "late", "failure", "wrong_path", "no_elapsed", "float_time", "unknown")
 

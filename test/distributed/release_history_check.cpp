@@ -74,7 +74,7 @@ void Owner(RequestKey current) {
     ReleaseHistory history(100ms);
     Check(history.Remember(Info(first)), "original confirmation");
     sync_worker::ActiveRequests active;
-    active[current.uuid].begin = BeginInfo{current, 7, 0, {}, false, "context"};
+    active[current.uuid].begin = BeginInfo{current, 7, 256, {2, 1, 0}, false, "context"};
     {
         auto saved = history.Find(first);
         Check(saved && !sync_worker::ConfirmRelease(active, first, saved->info), "removed new owner");
@@ -83,6 +83,81 @@ void Owner(RequestKey current) {
     Check(!history.Find(first) && !sync_worker::ConfirmRelease(active, first, Info(first)), "stale replay");
     Check(active.size() == 1 && active.at(current.uuid).begin.key == current, "changed active identity");
     Check(sync_worker::ConfirmRelease(active, current, Info(current)) && active.empty(), "lost valid owner");
+}
+
+/**
+ * 通过真实初始化完成入口验证独占上下文只能有一个持有者。不同资源池可使用相同编号。
+ * @param mode 撞用同一记录、跨池同号、重新协商时指向本请求或占用同伴记录。
+ */
+void Claim(const std::string &mode) {
+    using namespace sync_worker;
+    ActiveRequests active;
+    ModelInfo model{};
+    model.vocabSize = 32;
+    model.capacity = {16, 2, 0};
+    ExecutorCommand cmd{ExecutorOp::BeginRequest, first};
+    BeginInfo info{first, 7, 0, {0, 1, 0}, false, "context"};
+    active.emplace(other.uuid, ActiveRequest{{other, 7, 128, {1, 1, 0}, false, "context"}, 128, {}, 0, 0});
+    if (mode == "claim_other_pool") info.contextPool = "other";
+    if (mode == "claim_retry" || mode == "claim_self") {
+        active.emplace(first.uuid, ActiveRequest{{first, 8, 256, {2, 1, 0}, false, "context"}, 256, {}, 0, 1});
+        cmd.retryPrefix = 256;
+        cmd.restorePages = 1;
+        cmd.restoreLimit = 128;
+        info.restoredTokens = 128;
+        info.usage.pages = 1;
+        if (mode == "claim_self") {
+            info.context = 9;
+            info.sharedPages = 1;
+            info.sharedWith = first;
+        }
+    }
+    try {
+        FinishBegin(active, model, cmd, 1, info, false);
+    } catch (const ExecutorFailure &error) {
+        const auto expected = mode == "claim_self" ? ExecutorCode::INVALID_STATE : ExecutorCode::RESOURCE_UNKNOWN;
+        Check(mode != "claim_other_pool" && error.detail.code == expected &&
+              error.detail.scope == ErrorScope::Worker && active.at(other.uuid).begin.context == 7 &&
+              active.count(first.uuid) == size_t(cmd.retryPrefix != 0), "bad ownership rejection");
+        if (cmd.retryPrefix)
+            Check(active.at(first.uuid).begin.context == 8 && active.at(first.uuid).computed == 256,
+                  "changed original retry record");
+        return;
+    }
+    Check(mode == "claim_other_pool" && active.size() == 2 && active.at(first.uuid).begin.contextPool == "other",
+          "accepted duplicate owner or rejected a distinct pool");
+}
+
+/**
+ * 重复记录和跨请求核销必须被拒绝。活动表与首次回执仍可用于原请求的正确收尾。
+ * @param mode 选择资源清单冲突、误报共享页数或同伴上下文。
+ */
+void Receipt(const std::string &mode) {
+    sync_worker::ActiveRequests active;
+    active[first.uuid].begin = BeginInfo{first, 7, 256, {2, 1, 0}, false, "context"};
+    active[other.uuid].begin = BeginInfo{other, 7, 256, {2, 1, 0}, false, "other"};
+    auto data = Info(first);
+    if (mode == "ref_empty_pool") data.detached.front().pool.clear();
+    else if (mode == "ref_duplicate") data.detached.push_back({"prefix", 5});
+    else if (mode == "ref_cross") data.returned.push_back({"prefix", 5});
+    else if (mode == "ref_returned") data.returned.push_back({"other", 7});
+    else if (mode == "ref_detached") data.detached.push_back({"other", 7});
+    else if (mode == "ref_excess") data.sharedPages = 3;
+    else throw std::invalid_argument("unknown ownership case");
+
+    ReleaseHistory history;
+    if (mode == "ref_empty_pool" || mode == "ref_duplicate" || mode == "ref_cross")
+        Check(!history.Remember(data) && !history.Find(first), "stored conflicting references");
+    try {
+        sync_worker::ConfirmRelease(active, first, data);
+    } catch (const std::runtime_error &) {
+        Check(active.size() == 2 && history.Remember(Info(first)), "corrupted active records");
+        const auto saved = history.Find(first);
+        Check(saved && sync_worker::ConfirmRelease(active, first, saved->info) && active.size() == 1 &&
+              active.at(other.uuid).begin.context == 7, "corrupted valid owner");
+        return;
+    }
+    throw std::runtime_error("accepted invalid ownership");
 }
 
 /** 核对保留期内的身份、快照、访问和销毁行为。 */
@@ -140,6 +215,8 @@ int main(int argc, char **argv) {
         if (mode == "idle" || mode == "pinned" || mode == "reload" || mode == "candidate") Timed(mode);
         else if (mode == "reuse") Owner(other);
         else if (mode == "new_generation") Owner(next);
+        else if (mode.rfind("claim_", 0) == 0) Claim(mode);
+        else if (mode.rfind("ref_", 0) == 0) Receipt(mode);
         else Inspect(mode);
         std::cout << ",\"status\":\"PASS\"}\n";
         return 0;

@@ -27,8 +27,8 @@ void Check(bool condition, const char *reason) {
 /** 按两次未就绪、一次最终结果驱动 Worker 的同一完成句柄。 */
 void Observe(const std::string &mode, const ExecutorCommand &cmd) {
     sync_worker::ActiveRequests active;
-    active[key.uuid].begin = BeginInfo{key, 12, 0, {}, false, "context"};
-    active[peer.uuid].begin = BeginInfo{peer, 13, 0, {}, false, "context"};
+    active[key.uuid].begin = BeginInfo{key, 12, 256, {2, 1, 0}, false, "context"};
+    active[peer.uuid].begin = BeginInfo{peer, 13, 256, {2, 1, 0}, false, "context"};
     unsigned checks = 0;
     Completion<ReleaseInfo> operation([&]() -> std::optional<Result<ReleaseInfo>> {
         if (++checks < 3) return std::nullopt;

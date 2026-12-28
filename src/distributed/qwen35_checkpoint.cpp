@@ -110,31 +110,41 @@ void Add(DenseLayout &layout, const std::string &name,
     Require(layout.tensors.emplace(name, std::move(plan)).second, "duplicate planned tensor: " + name);
 }
 
-/** 按配置层序记录两类注意力及稠密前馈层的本卡范围。所有尺寸在配置解析时做过溢出检查。 */
-void PlanSources(const ParallelConfig &p, DenseLayout &layout) {
+/**
+ * 根据模型配置与本卡身份划定完整头组，先于权重索引解析和张量读取。
+ * @param p 本卡在普通 TP 组内的编号与组大小。
+ * @param layout 持有已解析的全局尺寸。所有线性层共用同一组头数和同一套分片。
+ */
+void PlanPartition(const ParallelConfig &p, DenseLayout &layout) {
     const auto &c = layout.config;
     Require(p.world && p.rank < p.world, "invalid Qwen3.5 rank/world");
     Require(p.world <= c.keyHeads, "TP=" + std::to_string(p.world) + " exceeds linear K heads=" +
             std::to_string(c.keyHeads) + " (replication unsupported)");
+    const auto [queries, kv] = FullHeads(c, p);
+    const auto keys = Split(c.keyHeads, p.rank, p.world);
+    const auto values = Channels(keys, c.valueHeads / c.keyHeads);
+    layout.partition = {queries, kv, keys, values, Split(c.mlp, p.rank, p.world)};
     layout.rank = p.rank;
     layout.world = p.world;
     layout.vocabulary = VocabularyShard::Plan(c.vocab, p.rank, p.world);
+    layout.CheckPartition();
+}
+
+/** 按已核对的本卡头组和文件前缀展开各层权重，不重新决定分片。 */
+void PlanSources(DenseLayout &layout) {
+    const auto &c = layout.config;
+    const auto &[qHeads, kvHeads, keys, values, mlp] = layout.partition;
     const Slice vocab{layout.vocabulary.begin, layout.vocabulary.count};
     Add(layout, layout.prefix + "embed_tokens.weight", {c.vocab, c.hidden}, {vocab});
     Add(layout, layout.prefix + "norm.weight", {c.hidden});
     if (layout.output == "lm_head.weight") Add(layout, layout.output, {c.vocab, c.hidden}, {vocab});
 
-    const auto [qHeads, kvHeads] = FullHeads(c, p);
     const auto q = Channels(qHeads, c.headDim);
     const auto kv = Channels(kvHeads, c.headDim);
-    const auto keys = Split(c.keyHeads, p.rank, p.world);
-    const auto values = Channels(keys, c.valueHeads / c.keyHeads);
     const auto v = Channels(values, c.valueDim);
     const auto kWidth = c.keyHeads * c.keyDim, vWidth = c.valueHeads * c.valueDim;
     const std::vector<Slice> qkv{Channels(keys, c.keyDim), Channels(keys, c.keyDim, kWidth),
                                  Channels(values, c.valueDim, 2 * kWidth)};
-    const auto mlp = Split(c.mlp, p.rank, p.world);
-    layout.partition = {qHeads, kvHeads, keys, values, mlp};
     const auto h = c.hidden;
     for (size_t i = 0; i < c.layers.size(); ++i) {
         const auto layer = layout.prefix + "layers." + std::to_string(i) + ".";
@@ -346,9 +356,19 @@ void DenseLayout::CheckPartition() const {
     const auto &part = partition;
     const auto expectedHeads = FullHeads(config, {0, rank, world});
     auto same = [](Slice a, Slice b) { return a.begin == b.begin && a.count == b.count; };
+    // 按完整头分界复核两端，避免直接复用分配结果掩盖漏头或重叠。
+    const auto boundary = [&](uint32_t index) {
+        return index * (config.keyHeads / world) + std::min(index, config.keyHeads % world);
+    };
+    const auto first = boundary(rank), end = boundary(rank + 1);
+    if (first >= end || !same(part.keys, {first, end - first}) ||
+        !same(part.values, Channels(part.keys, config.valueHeads / config.keyHeads))) {
+        throw std::invalid_argument("invalid dense projection partition: TP=" + std::to_string(world) +
+            " rank=" + std::to_string(rank) + " linear K heads=" + std::to_string(config.keyHeads) +
+            " V heads=" + std::to_string(config.valueHeads) + " expected K range=[" +
+            std::to_string(first) + "," + std::to_string(end) + ") with all associated V heads");
+    }
     Require(same(part.queries, expectedHeads.first) && same(part.kv, expectedHeads.second) &&
-            same(part.keys, Split(config.keyHeads, rank, world)) &&
-            same(part.values, Channels(part.keys, config.valueHeads / config.keyHeads)) &&
             same(part.mlp, Split(config.mlp, rank, world)), "invalid dense projection partition");
 }
 
@@ -401,13 +421,13 @@ ModelInfo BuildPlan(const LoadParams &p, DenseLayout &layout, const std::functio
     if (observe) observe(directory / "config.json");
     next.config = ReadDenseConfig(p);
     const auto &c = next.config;
-    const auto &tp = p.parallel;
+    PlanPartition(p.parallel, next);
     checkpoint::Index index;
     index.IndexDirectory(directory, 5, observe);
     next.prefix = TextPrefix(index, c.layers);
     const auto embedding = next.prefix + "embed_tokens.weight";
     next.output = c.tied && !index.sources.count("lm_head.weight") ? embedding : "lm_head.weight";
-    PlanSources(tp, next);
+    PlanSources(next);
     for (const auto &[name, plan] : next.tensors) {
         const auto it = index.sources.find(name);
         Require(it != index.sources.end(), "missing tensor: " + name);
@@ -516,7 +536,8 @@ void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &d
             expected.config = config;
             expected.prefix = prefix;
             expected.output = shared ? prefix + "embed_tokens.weight" : "lm_head.weight";
-            PlanSources({devices[rank], rank, uint32_t(devices.size())}, expected);
+            PlanPartition({devices[rank], rank, uint32_t(devices.size())}, expected);
+            PlanSources(expected);
             Require(replies[rank]->vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
                     std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank]->vocab));
             CheckSlices(expected, replies[rank]->weights);

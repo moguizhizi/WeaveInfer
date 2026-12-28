@@ -151,8 +151,11 @@ DenseConfig ReadDenseConfig(const LoadParams &p) {
     c.keyDim = Dimension(text, "linear_key_head_dim");
     c.valueDim = Dimension(text, "linear_value_head_dim");
     c.kernel = Dimension(text, "linear_conv_kernel_dim");
-    Require(c.qHeads % c.kvHeads == 0 && c.valueHeads % c.keyHeads == 0 && c.kernel == 4 &&
-            c.maxPositions >= 2048, "incompatible attention layout or context length");
+    Require(c.valueHeads % c.keyHeads == 0, "incompatible attention layout: TP=" +
+            std::to_string(p.parallel.world) + " linear K heads=" + std::to_string(c.keyHeads) +
+            " must divide V heads=" + std::to_string(c.valueHeads));
+    Require(c.qHeads % c.kvHeads == 0 && c.kernel == 4 && c.maxPositions >= 2048,
+            "incompatible attention layout or context length");
     const uint64_t full = 2ULL * (c.qHeads + c.kvHeads) * c.headDim;
     const uint64_t linear = 2ULL * c.keyHeads * c.keyDim + 2ULL * c.valueHeads * c.valueDim;
     Require(std::max(full, linear) <= uint64_t(INT32_MAX), "Qwen3.5 merged projection exceeds tensor dimensions");

@@ -2646,3 +2646,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [交接区](../../include/distributed/scheduler_wake.h)按卡通知，携带请求 UUID、代次、起点、本卡完成位置、占用和跳过标记，不传递采样结果或可用额度。[服务事件等待](../../tools/src/tp_service_io.h)和[调度控制线程](../../src/distributed/generation_round.cpp)在同一副本处理，核对词表与本卡逻辑页数。仅整组结果通过一致性校验后才能推进请求、发布 Token 或恢复预算。
 - [提前计算](../../src/distributed/executor_window.h)的首批和续算分别交接。恢复期间的独立批次不能替代前缀协商。归还与计算交错时按当前未完成的凭据投递。[常驻入口](../../tools/src/tp_generate.cpp)仅当开启进度诊断时记录逐卡行。正常路径不增加跨进程指令、设备同步或集合通信。
 - [C++ 主机检查](../../test/distributed/tp_window_check.cpp)用本地套接字在根卡暂停回包时取出同一批次的进度，覆盖行序变化、跳过与过期帧。[交错回收检查](../../test/distributed/release_batch_check.cpp)在 TP4 下先等控制线程核对 Rank 3 进度，再允许其余卡回包，并核对异常归属及整组交付。后台入口分别使用 `--tp-window-only` 和 `--release-batch-only`。仅 [Python 合成报告](../../test/distributed/run_release_batch.py)通过不能证明真实接收时序或性能。
+
+<a id="tp-moe-ep-shards"></a>
+
+### 7.117 Qwen3.5 MoE 在 Attention TP=1 下的本卡权重
+
+- [MoE 专用 C++ 读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)独立校验未量化的文本层和完整专家集合。[计划](../../include/distributed/qwen35_moe_shard_loader.h)以 EP 组内编号确定本卡专家。每层可用独立矩阵或按专家打包的三维矩阵，同层禁止混用。按首维截取打包专家，保留 Gate/Up 和 Down 的原始轴序。分离矩阵按全局编号过滤。其他卡的专家只检查元数据。
+- 每卡完整读取输入和输出词表、两类注意力、归一化、路由器、配置中存在的稠密 MLP、共享专家及其门控。绑定的输出若未单独存放，复用输入矩阵。视觉和 MTP 权重不进入本次文本计划。只复用[公共 C++ 索引](../../src/distributed/checkpoint_index.h)和[区间读取](../../src/distributed/weight_loading.cpp)，不调用其他模型的专有实现。
+- [C++ 分片检查入口](../../tools/src/tp_shard_check.cpp)显式指定 `--model-type qwen3_5_moe` 时使用该读取器，`--world-size` 和 `--rank` 代表 EP 组大小及组内编号。指定 `--output` 才实际读出原始字节。未指定模型类型时保留已有入口行为。
+- [Python 专项](../../test/distributed/run_qwen35_moe_shards.py)通过后台启动器的 `--qwen35-moe-shards-only` 入口运行。`--fixtures-only` 检查证据审计器，`--build` 指向已有产物时核对实际 C++ 读取、错误原因和退出码。EP4 分别核对 7 个专家在四个 Rank 上的归属和每份文件字节。主机读取、Worker 设备加载和多卡生成分开验收，尚未开放 MoE 生成入口。

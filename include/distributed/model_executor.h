@@ -231,6 +231,7 @@ struct BatchItem {
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
     std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
     uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
+    bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {
@@ -328,6 +329,8 @@ struct BatchReport {
     std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
     std::optional<uint32_t> readyPages{}; ///< 普通批次完成后的本卡直接可用页数。未上报与没有空闲页分开表示。
     std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
+    /// 仅有页池统计且包含验证行时提供。所有请求提交有效前缀后重新读取本卡可用页和安全总量。
+    std::function<std::pair<uint32_t, uint32_t>()> retainedRoom{};
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {

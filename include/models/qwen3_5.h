@@ -122,6 +122,51 @@ namespace weaveinfer {
             Unchanged = 6     ///< 可选转置未执行，保留原矩阵供普通单步算子使用。
         };
 
+        /** 一条序列的预测层 KV。由各后端自己的请求对象持有，不能与主模型的分页 KV 混用。 */
+        struct MtpKvCache {
+            Data key; ///< 预测层 K，按 [本卡头数,有效长度,头维度] 读取。
+            Data value; ///< 预测层 V，物理容量始终与 K 一致。
+            int tokens = 0; ///< 已写入的预测位置数，链式预测结束后须截掉未经主模型确认的输入。
+        };
+
+        /** 稠密进程的预测上下文，按请求代次独占。仅完整重算或新请求从位置零建立。 */
+        struct ProcessDraft {
+            MtpKvCache kv; ///< 空闲时比主模型少一个位置，最后一个输入尚缺与之配对的输出。
+            Data last; ///< 上一次主模型确认位置的归一化隐状态，FP16 [1,1,H]。
+        };
+
+        /**
+         * 从本卡真实输入和上次主模型隐状态开始，连续预测候选。保留第一个真实输入对应的预测 KV。
+         * @param draft 当前请求独占的预测上下文。
+         * @param start 主模型已确认的输入长度。
+         * @param token Worker 借用的本卡上次采样结果，FP32[1]。
+         * @param count 候选数。零表示普通 Decode，仅更新预测 KV。
+         * @return 按预测顺序排列的候选 ID。设备或进度异常时抛出，当前代次不得续用。
+         */
+        std::vector<uint32_t> PredictProcessTokens(ProcessDraft &draft, uint32_t start, const float *token,
+                                                   uint32_t count);
+
+        /**
+         * 以主模型实际保留的隐状态和后继 ID 校准预测层，最后一个位置留到下次 Decode。
+         * @param draft 当前请求的预测上下文，写入前须已对齐 start。
+         * @param start 本段主模型输入起点。
+         * @param hidden 本次前向归一化输出 FP16 [1,T,H]，T 可以包含已拒绝的后缀。
+         * @param shifted 位置 start+1 起已确认的输入，分块中间段还包含下一块首个真实 ID。
+         * @param pending 末位置是否需要等待下一次采样。为真时留存一行隐状态。
+         */
+        void AlignProcessDraft(ProcessDraft &draft, uint32_t start, Data &hidden,
+                               const std::vector<uint32_t> &shifted, bool pending);
+
+        /**
+         * 稠密进程一次验证的请求私有暂存区。每个可能回退的位置独立保留两类线性状态。
+         * 本卡在主模型提交前分配，采样确认并完成恢复后销毁，不进入共享前缀索引。
+         */
+        struct ProcessVerification {
+            static constexpr int maxDrafts = 5; ///< 现有序列算子最多处理六行，首行留给上次真实采样结果。
+            std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
+            std::vector<std::vector<int>> written; ///< 对应位置的提交掩码，位 0 为卷积，位 1 为递归，初始均为零。
+        };
+
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
         struct ProcessTrace {
             Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
@@ -139,14 +184,16 @@ namespace weaveinfer {
             std::function<void(int, const char *, const Data &)> normalization;
             // 逐头诊断专用。借用实际投影、旋转后 Q 与门控前后 V，回调不得修改原张量。
             std::function<void(int, const char *, const Data &)> heads;
+            Data *hidden = nullptr; ///< 开启预测时借用本请求的 FP16 [1,T,H] 目标，保存归一化后的实际输入隐状态。
+            ProcessVerification *verification = nullptr; ///< 只在一次 K+1 行的主模型验证中借用，普通前向为空。
         };
 
         /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
-         * @param tokens Prefill 的连续输入 ID，借用设备端单步结果时必须为空。
+         * @param tokens Prefill 的连续输入 ID，普通 Decode 为空，验证时仅传入 K 个候选。
          * @param start 已确认的请求内计算进度。
          * @param layers 借用本卡请求槽的逐层 KV 引用或独占 FP16 卷积历史、递归矩阵，前向期间禁止换槽。
-         * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
+         * @param logits 普通采样输出 FP32 [1,1,V]，验证输出 [1,K+1,V]，V 为本卡词表宽度。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。
@@ -349,11 +396,6 @@ namespace weaveinfer {
 
         int num_k_heads, num_v_heads, head_k_dim, head_v_dim;
         int mtp_num_hidden_layers = 0;
-        struct MtpKvCache {
-            Data key;
-            Data value;
-            int tokens = 0;
-        };
         bool mtpWeightsPrepared = false;
         bool mtpSharedWeightsPrepared = false;
         int mtpWeightsPreparedDevice = -1;
@@ -498,7 +540,7 @@ namespace weaveinfer {
                               const std::vector<int> &inputTokens,
                               const Data &positionIds, int sampleRow,
                               Data *sampledHiddenStates = nullptr,
-                              bool cacheOnly = false);
+                              bool cacheOnly = false, const float *processToken = nullptr);
         std::vector<int> RunMtpGreedyDraftBatch(
                               int device,
                               const std::vector<int> &devices,

@@ -302,6 +302,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
         const auto &req = found->second;
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
+        item.prepareDraft = mtpLimit && req.guard.has_value() && req.sampling.temperature == 0;
         if (cmd.step) {
             if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
             item.sampleStep = cmd.step;
@@ -518,6 +519,11 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     // 非有限分数标记也依赖广播。通信失败时不得把整组故障降为可隔离的采样失败。
     if (row && confirm) confirm();
 
+    // 共享页和回载会影响可用量。只有验证行全部完成回退后，才能取得整批的实际页数。
+    const bool verifying = std::any_of(items.begin(), items.end(), [](const auto &item) { return item.draftCount; });
+    if ((verifying && (report.readyPages || report.safePages)) != bool(report.retainedRoom))
+        throw std::runtime_error("missing or unexpected verification page accounting");
+
     // 整批采样成功才允许模型提交缓存。任何回退失败均令本批失效，不发布部分进度。
     for (size_t i = 0; i < items.size(); ++i) {
         if (!replies[i].verified) continue;
@@ -530,6 +536,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             final.pages < previous.pages || final.pages - previous.pages > reply.usage.pages)
             throw std::runtime_error("unconfirmed retained verification prefix");
         reply.usage.pages = final.pages - previous.pages;
+    }
+
+    if (report.retainedRoom) {
+        const auto [ready, safe] = report.retainedRoom();
+        if (ready > safe) throw std::runtime_error("invalid retained page accounting");
+        report.readyPages = ready;
+        report.safePages = safe;
     }
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。

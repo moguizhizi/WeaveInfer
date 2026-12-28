@@ -421,6 +421,7 @@ class DenseExecutor final : public IModelExecutor {
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
         qwen35::DenseStateSlots::Lease cache; ///< 持有成对的卷积与递归状态和对应的 KV 页描述符。
+        std::unique_ptr<Qwen3_5Model::ProcessDraft> draft; ///< 本代从零开始建立的预测历史，恢复缺失预测状态的前缀时保持为空。
         qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
         uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
@@ -443,6 +444,7 @@ class DenseExecutor final : public IModelExecutor {
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
     bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
+    uint32_t draftLimit{}; ///< 本次加载核准的每请求候选上限，零表示不维护预测状态，卸载时清空。
     bool graphReady{};                   ///< 全部已声明规格捕获和临时页归还均已确认，模型卸载前清除。
     uint64_t graphReplays{};             ///< 本实例完成的单行图回放数，不包含预热、失败和普通前向。
     uint64_t batchGraphReplays{};        ///< 完成的双行回放次数，按批次计数，模型卸载时清零。
@@ -999,8 +1001,10 @@ class DenseExecutor final : public IModelExecutor {
      * @param req 已完整通过本段前向核对的请求。
      * @param item 原批次项或在快照边界切出的连续子段。
      * @param oldPages 前向前已持有的逻辑页数，新增页可能淘汰旧索引。
+     * @param accepted 验证后真正进入主模型缓存的候选，不含上一轮输入和本轮补充输出。
      */
-    void PublishPrefix(Request &req, const BatchItem &item, size_t oldPages) {
+    void PublishPrefix(Request &req, const BatchItem &item, size_t oldPages,
+                       const std::vector<uint32_t> &accepted = std::vector<uint32_t>()) {
         if (oldPages != req.pages.size() && !prefixes->Entries().empty()) prefixes->Prune();
         const auto end = req.position.Confirmed();
         if (req.inputs.size() != item.start || item.start + item.count != end)
@@ -1009,7 +1013,9 @@ class DenseExecutor final : public IModelExecutor {
             const auto &prompt = *req.params.input;
             req.inputs.insert(req.inputs.end(), prompt.begin() + item.start, prompt.begin() + end);
         } else {
+            if (accepted.size() + 1 != item.count) throw std::logic_error("invalid verified prefix length");
             req.inputs.push_back(int(item.decodeId.value()));
+            req.inputs.insert(req.inputs.end(), accepted.begin(), accepted.end());
         }
         if (!policy.Due(end, req.saved)) return;
         if (prefixes->Publish(req.handle, req.inputs, req.pages, [&] {
@@ -1082,6 +1088,15 @@ public:
         try {
             DenseLayout next;
             auto info = startup ? startup(p, next) : qwen35::ReadPlan(p, next);
+            const auto &config = next.config;
+            if (p.options.mtp) {
+                if (!config.mtp || next.world != 1 || p.options.graph || config.keyDim != 128 ||
+                    config.kernel != 4 || !p.options.recordWarmup)
+                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "Qwen3.5 MTP requires dense TP1 eager"};
+                draftLimit = std::min<uint32_t>(p.options.mtp, Qwen3_5Model::ProcessVerification::maxDrafts);
+                info.enabled.emplace_back("mtp");
+                info.enabled.emplace_back("mtp_max_" + std::to_string(draftLimit));
+            } else draftLimit = 0;
             info.enabled.push_back("preempt_release");
             if (hostRuntime) info.enabled.push_back("host_prefix");
             if (p.options.prefixCache) {
@@ -1093,7 +1108,6 @@ public:
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())
                     return ExecutorError{Code::UNSUPPORTED, Scope::Operation, feature};
 
-            const auto &config = next.config;
             if (p.options.graph && (config.keyDim != 128 || config.kernel != 4 || !p.options.kvBudget))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported Qwen3.5 graph layout or budget"};
             const auto &local = next.partition;
@@ -1110,11 +1124,28 @@ public:
                 info.convolution.snapshots = CacheBytes(cache.convolution, kSnapshotLimit);
                 info.recurrent.snapshots = CacheBytes(cache.recurrent, kSnapshotLimit);
             }
+            if (draftLimit) {
+                const auto snapshots = CacheBytes(info.capacity.slots, draftLimit);
+                info.convolution.temporary = CacheBytes(cache.convolution, snapshots);
+                info.recurrent.temporary = CacheBytes(cache.recurrent, snapshots);
+            }
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
             // 多行图输出和逐项前向拼接都使用连续 FP32 矩阵，不能挤占 KV 额度。
-            const auto scratch = info.capacity.slots > 1 ?
-                CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), info.capacity.slots) : 0;
+            const auto scoreRows = CacheBytes(info.capacity.slots, 1 + draftLimit);
+            uint64_t scratch = scoreRows > 1 ? CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), scoreRows) : 0;
+            if (draftLimit) {
+                // 预测层使用独立的 FP16 K/V，前向中保留待确认隐状态和一份分数拼接源。
+                auto reserve = [&](uint64_t bytes) {
+                    if (bytes > UINT64_MAX - scratch) throw std::overflow_error("Qwen3.5 prediction budget overflow");
+                    scratch += bytes;
+                };
+                reserve(CacheBytes(CacheBytes(config.kvHeads, config.headDim),
+                                   2 * sizeof(uint16_t) * kServicePositions * info.capacity.slots));
+                reserve(CacheBytes(CacheBytes(config.hidden, sizeof(uint16_t)),
+                                   kServicePositions + info.capacity.slots + scoreRows));
+                reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), 1 + draftLimit));
+            }
             const auto slotFailure = [&](uint32_t first) {
                 isolated = true;
                 std::string message = "insufficient Qwen3.5 state slots";
@@ -1326,7 +1357,7 @@ public:
             } else {
                 exclusivePools = std::move(pools);
             }
-            scoreWorkspace.emplace(info.capacity.slots > 1 ? info.capacity.slots : 0);
+            scoreWorkspace.emplace(scoreRows > 1 ? scoreRows : 0);
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
@@ -1621,11 +1652,16 @@ private:
         const bool prefill = item.phase == Phase::Prefill;
         // 仅诊断时回读实际使用的设备槽，不能用主机回执替代输入证据。
         if (!prefill && (!indexTraceDir.empty() || !progressTraceDir.empty())) {
-            float id = -1;
-            if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
-                !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
-                throw std::runtime_error("invalid device decode trace");
-            ids.push_back(uint32_t(id));
+            if (item.draftCount) {
+                // 已在采样前读取并核对。当前槽已经属于本轮最后一个输出，不能再从中读 X。
+                ids.insert(ids.begin(), item.decodeId.value());
+            } else {
+                float id = -1;
+                if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                    !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
+                    throw std::runtime_error("invalid device decode trace");
+                ids.insert(ids.begin(), uint32_t(id));
+            }
         }
         if (!indexTraceDir.empty()) TraceIndex(req, item, prefill ? 0 : ids.front());
         if (!progressTraceDir.empty()) TraceProgress(ItemPath(req, item, progressTraceDir, "progress"), req, ids);
@@ -1717,6 +1753,135 @@ private:
     }
 
     /**
+     * 校验验证行所有可回退位置。前向已完成，主模型活动状态仍是完整 K+1 行的结果。
+     * @param req 当前请求，必须持有与验证结束位置对应的完整页表。
+     * @param state 本请求在本批次独占的快照。
+     * @param count 验证候选数，每个线性层须同时写入 count 个窗口和矩阵。
+     */
+    void CheckVerification(const Request &req, const Qwen3_5Model::ProcessVerification &state, uint32_t count) const {
+        std::unordered_set<const void *> addresses;
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            const auto &[window, matrix] = req.cache->layers.at(i);
+            addresses.insert(window.cudaData);
+            addresses.insert(matrix.cudaData);
+        }
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            if (state.states.at(i).size() != count || state.written.at(i).size() != count)
+                throw std::runtime_error("missing Qwen3.5 verification snapshots");
+            for (size_t n = 0; n < count; ++n) {
+                const auto &[window, matrix] = state.states[i][n];
+                if (state.written[i][n] != 3 || !convLayout.Valid(window) || !recurrentLayout.Valid(matrix) ||
+                    window.isFake || matrix.isFake || window.cudaDataBorrowed || matrix.cudaDataBorrowed ||
+                    !addresses.insert(window.cudaData).second || !addresses.insert(matrix.cudaData).second)
+                    throw std::runtime_error("invalid Qwen3.5 verification snapshot");
+            }
+        }
+    }
+
+    /**
+     * 仅在部分接受时恢复请求持有的三类缓存。先检查所有后缀页，再同步完成本卡两份状态的复制。
+     * @param req 仍处于等待确认状态的请求。
+     * @param state 已校验的独占快照，按本请求内有效前缀选择。
+     * @param slot 快照下标，零表示只保留上一轮输出 X。
+     * @param keep 保留的完整及部分 KV 页总数。
+     * @param tailLen 最后一页有效位置数，满页取页长。
+     */
+    void Rollback(Request &req, const Qwen3_5Model::ProcessVerification &state, uint32_t slot,
+                  uint32_t keep, uint32_t tailLen) {
+        auto &layers = req.cache->layers;
+        std::vector<Data *> caches;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (plan.layerPlanId[i] != 'F') continue;
+            for (auto *part : {&layers[i].first, &layers[i].second}) {
+                auto *pool = part->pagedKVCacheData;
+                if (!pool || part->pageIndex != req.pages)
+                    throw std::runtime_error("changed Qwen3.5 verification page map");
+                std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+                for (size_t n = keep; n < req.pages.size(); ++n) {
+                    const auto page = req.pages[n];
+                    if (pool->pageRefCount.at(page) != 1 || pool->pageToTrieNode.count(page) ||
+                        pool->transfers.count(page))
+                        throw std::runtime_error("nonexclusive Qwen3.5 verification page");
+                }
+                caches.push_back(part);
+            }
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            auto restore = [](Data &dst, const Data &src) {
+                RequireWorkerCuda(cudaMemcpyAsync(dst.cudaData, src.cudaData, src.GetBytes(),
+                    cudaMemcpyDeviceToDevice, cudaStreamPerThread), "restore Qwen3.5 verification snapshot");
+                dst.isLinearAttentionTransposed = src.isLinearAttentionTransposed;
+            };
+            const auto &snapshot = state.states.at(i).at(slot);
+            restore(layers[i].first, snapshot.first);
+            restore(layers[i].second, snapshot.second);
+        }
+        RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm Qwen3.5 verification rollback");
+
+        for (auto *part : caches) {
+            while (part->pageIndex.size() > keep) {
+                const auto page = part->pageIndex.back();
+                part->pageIndex.pop_back();
+                part->pagedKVCacheData->ReleasePageIndex(page);
+            }
+            part->lastPageLen = int(tailLen);
+            part->Resize({kvLayout.heads, int((keep - 1) * kvLayout.pageLen + tailLen), kvLayout.width});
+        }
+    }
+
+    /**
+     * 贪心验证完成后对齐预测层和主模型，最后才允许发布快照、推进采样步和报告页数。
+     * @param item 仍持有原始代次和采样槽的验证计划副本。
+     * @param before 进入验证前的页数。
+     * @param state 已完成写入的临时快照。
+     * @param hidden 主模型验证的全部归一化输出。
+     * @param ids 实际送入验证前向的候选，不含 X。
+     * @param end 已交付输出所对应的主模型输入结束位置。
+     * @return 保留的实际总占用。任何一步失败都隔离当前 Worker。
+     */
+    ResourceUsage Retain(BatchItem item, size_t before, const Qwen3_5Model::ProcessVerification &state,
+                         Data &hidden, std::vector<uint32_t> ids, uint32_t end) {
+        try {
+            auto &req = *std::get<Request *>(Lookup(item.key));
+            if (isolated || req.handle != item.context || !req.draft || !item.sampleStep || req.nextStep != *item.sampleStep ||
+                ids.size() != item.draftCount)
+                throw std::logic_error("stale Qwen3.5 verification");
+            const auto candidates = ids;
+            req.position.Retain(item.start, item.count, end, uint32_t(kvLayout.pageLen), req.pages, req.readOnly,
+                [&](auto slot, auto keep, auto tailLen) { Rollback(req, state, slot, keep, tailLen); },
+                [&] {
+                    item.count = end - item.start;
+                    ids.resize(item.count - 1);
+                    model->AlignProcessDraft(*req.draft, item.start, hidden, ids, true);
+                    RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm Qwen3.5 prediction alignment");
+                    embedding->Check();
+                    if (!CacheReady(req, end)) return false;
+                    auto inputs = ids;
+                    TraceItem(req, item, inputs);
+                    return true;
+                });
+            if (prefixes) PublishPrefix(req, item, before, ids);
+            if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
+                std::ostringstream line;
+                line << "QWEN35_MTP " << req.handle << ' ' << item.key.generation << ' ' << req.nextStep
+                     << ' ' << item.start << ' ' << end << ' ' << req.pages.size() << ' ' << req.draft->kv.tokens
+                     << ' ' << item.decodeId.value();
+                for (auto id : candidates) line << ' ' << id;
+                std::fprintf(stderr, "%s\n", line.str().c_str());
+            }
+            req.nextStep += item.count;
+            return {req.pages.size(), 1, 0};
+        } catch (...) {
+            isolated = true;
+            cudaDeviceSynchronize();
+            throw;
+        }
+    }
+
+    /**
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
@@ -1735,6 +1900,8 @@ private:
         const auto &prompt = *req.params.input;
         std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
+        std::shared_ptr<Qwen3_5Model::ProcessVerification> verification;
+        std::shared_ptr<Data> hidden;
 
         if (pending) {
             pending->segment = item;
@@ -1791,7 +1958,24 @@ private:
                 };
             }
 
+            // 已恢复的前缀缺少预测层历史，整代保持普通 Decode，禁止从空 KV 伪造就绪。
+            if (item.prepareDraft && draftLimit && !item.start)
+                req.draft = std::make_unique<Qwen3_5Model::ProcessDraft>();
+            if (req.draft) {
+                hidden = std::make_shared<Data>();
+                trace.hidden = hidden.get();
+                if (item.draftCount) {
+                    verification = std::make_shared<Qwen3_5Model::ProcessVerification>();
+                    trace.verification = verification.get();
+                }
+            }
             req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
+                if (req.draft && !prefill) {
+                    ids = model->PredictProcessTokens(*req.draft, item.start, item.decodeToken, item.draftCount);
+                    if (ids.size() != item.draftCount ||
+                        std::any_of(ids.begin(), ids.end(), [&](auto id) { return id >= plan.vocabSize; }))
+                        throw std::runtime_error("invalid Qwen3.5 process predictions");
+                }
                 trace.progress = &updates;
                 auto forward = [&] {
                     model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
@@ -1803,8 +1987,9 @@ private:
                     sums->Record(false, forward);
                 } else forward();
                 trace.progress = nullptr;
+                const auto elements = uint64_t(1 + item.draftCount) * plan.vocabCount;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
-                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabCount))
+                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != elements))
                     throw std::runtime_error("invalid CUDA logits");
                 if (sample && rows > 1) {
                     if (!row) {
@@ -1822,11 +2007,16 @@ private:
                                          plan.vocabCount, int(previous != nullptr));
                     }
                     RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
-                                                       logits.cudaData, sizeof(float) * plan.vocabCount,
+                                                       logits.cudaData, sizeof(float) * elements,
                                                        cudaMemcpyDeviceToDevice, cudaStreamPerThread),
                                       "cannot assemble batch logits");
                 }
                 if (pending) return;
+                if (req.draft && !verification) {
+                    std::vector<uint32_t> shifted;
+                    if (prefill) shifted.assign(prompt.begin() + item.start + 1, prompt.begin() + end + !sample);
+                    model->AlignProcessDraft(*req.draft, item.start, *hidden, shifted, sample);
+                }
                 RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
                 embedding->Check();
                 if (traceSum) sums->Save(item, false);
@@ -1867,11 +2057,30 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
                 if (convFile && std::fclose(convFile.release()) != 0)
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
-                TraceItem(req, item, ids);
+                if (verification) {
+                    CheckVerification(req, *verification, item.draftCount);
+                    if (!indexTraceDir.empty() || !progressTraceDir.empty() || std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
+                        float id = -1;
+                        if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                            id != float(item.decodeId.value()))
+                            throw std::runtime_error("wrong Qwen3.5 verification token");
+                    }
+                } else TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);
             });
             if (pending) return std::nullopt;
+            if (verification) {
+                if (prefixes && before != req.pages.size()) prefixes->Prune();
+                ItemProgress progress{item.start, item.count, {req.pages.size() - before, 0, 0}, {}, row};
+                progress.nextDraftLimit = draftLimit;
+                auto &result = progress.verification.emplace();
+                result.candidates = ids;
+                result.retain = [this, item, before, verification, hidden, ids = std::move(ids)](uint32_t keep) {
+                    return Retain(item, before, *verification, *hidden, ids, keep);
+                };
+                return progress;
+            }
             req.position.Confirm(end);
             if (prefixes) PublishPrefix(req, item, before);
         } catch (const ExecutorFailure &e) {
@@ -1891,6 +2100,7 @@ private:
         ItemProgress progress{item.start, item.count, {req.pages.size() - before, 0, 0}, {}, std::nullopt};
         if (sample) {
             progress.logitsRow = row;
+            if (req.draft) progress.nextDraftLimit = draftLimit;
             ++req.nextStep;
         }
         return progress;
@@ -1924,7 +2134,10 @@ private:
             segment.offset += segment.count;
         }
         ItemProgress progress{item.start, item.count, {req.pages.size() - before, 0, 0}, {}, std::nullopt};
-        if (item.sampleStep) progress.logitsRow = row;
+        if (item.sampleStep) {
+            progress.logitsRow = row;
+            if (req.draft) progress.nextDraftLimit = draftLimit;
+        }
         return progress;
     }
 
@@ -2140,7 +2353,11 @@ public:
                 item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || item.count > UINT32_MAX - offset ||
-                item.phase != (prefill ? Phase::Prefill : Phase::Decode) || (!prefill && item.count != 1) ||
+                item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+                item.draftCount > draftLimit || (prefill && item.draftCount) ||
+                (!prefill && item.count != 1 + item.draftCount) ||
+                (item.draftCount && (!req.draft || !item.prepareDraft || input.graphRows || !item.decodeId)) ||
+                (req.draft && !item.prepareDraft) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
             if ((prefill && (item.decodeToken || item.decodeId)) || (!prefill && !item.decodeToken) ||
@@ -2163,7 +2380,10 @@ public:
             pages += pool.Additional(item.start, item.count);
             if (pages > pool.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
-            if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
+            if (item.sampleStep) {
+                for (uint32_t n = 0; n <= item.draftCount; ++n)
+                    rows.push_back({item.key, *item.sampleStep + n});
+            }
         }
 
         // 单行直接由模型输出，只有多行拼接占用启动预算中的临时区。
@@ -2194,7 +2414,7 @@ public:
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
         } else {
             // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
-            const bool defer = !traceOrder && !sums && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
+            const bool defer = !draftLimit && !traceOrder && !sums && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
                                kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
                                indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
             uint32_t row = 0;
@@ -2219,7 +2439,7 @@ public:
                 if (auto *error = std::get_if<ExecutorError>(&*result))
                     return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
                 report.items.emplace_back(item.key, std::move(*result));
-                if (item.sampleStep) ++row;
+                if (item.sampleStep) row += 1 + item.draftCount;
             }
         }
 
@@ -2248,6 +2468,17 @@ public:
             return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(poll))};
         }
         ReportPageRoom(report);
+        if (prefixes && std::any_of(input.items.begin(), input.items.end(), [](const auto &item) { return item.draftCount; })) {
+            report.retainedRoom = [this] {
+                if (isolated || !CheckOwnership(false)) {
+                    isolated = true;
+                    throw std::runtime_error("inconsistent Qwen3.5 verification ownership");
+                }
+                BatchReport current;
+                ReportPageRoom(current);
+                return std::make_pair(current.readyPages.value(), current.safePages.value());
+            };
+        }
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }
 
@@ -2410,6 +2641,7 @@ public:
         prefixes.reset();
         stateSlots.reset();
         scoreWorkspace.reset();
+        draftLimit = 0;
         exclusivePools.clear();
         intersectPrefixes = {};
         model = nullptr;

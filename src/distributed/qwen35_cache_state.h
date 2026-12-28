@@ -171,6 +171,38 @@ public:
     }
 
     /**
+     * 验证前向完成后，仅提交已确认的输入前缀。回退失败会永久撤销本段的确认资格。
+     * @param start 验证前的确认位置，至少已有一个输入。
+     * @param count 验证行数，含上一轮的真实输入和所有候选。
+     * @param end 主模型保留的绝对结束位置，不含尚未送入模型的补充输出。
+     * @param page 页长，单位 Token。
+     * @param pages 验证后各全注意力层共同的物理页号，回退时截去独占后缀。
+     * @param readOnly 已由共享前缀冻结的完整页数。
+     * @param rollback 部分接受时按快照下标、保留页数和尾页有效长度恢复所有层，失败抛异常。
+     * @param check 核对三类状态的最终布局和设备访问结果，失败时不提交进度。
+     */
+    template<class Rollback, class Check>
+    void Retain(uint32_t start, uint32_t count, uint32_t end, uint32_t page,
+                std::vector<int> &pages, size_t readOnly, Rollback &&rollback, Check &&check) {
+        if (valid || !start || start != confirmed || count < 2 || count > UINT32_MAX - start ||
+            pendingEnd != start + count || end <= start || end > pendingEnd || !page ||
+            pages.size() != (pendingEnd - 1) / page + 1 || readOnly > start / page)
+            throw std::logic_error("invalid Qwen3.5 verification interval");
+
+        const bool partial = end != pendingEnd;
+        pendingEnd = 0;
+        if (partial) {
+            const auto keep = (end - 1) / page + 1;
+            rollback(end - start - 1, keep, (end - 1) % page + 1);
+            pages.resize(keep);
+        }
+        if (!check()) throw std::runtime_error("unconfirmed Qwen3.5 verification cache");
+
+        confirmed = end;
+        valid = true;
+    }
+
+    /**
      * 对同一批所有请求提交一次同步 Decode。先验证全部位置，再统一撤销旧前缀。
      * @param positions 按批次顺序借用的独立请求状态，不能重复或为空。
      * @param layers 当前实例的固定层序。

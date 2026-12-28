@@ -815,6 +815,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S7b](#tp-04s7b) | TP2 在途失败、排队撤销和进程回收 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 不交付部分批次，保留原始退出或故障证据 |
 | [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接批次交付前的本卡通信检查及故障组隔离 | 待编译及多卡故障注入 | 未验收 | 确认各卡终止记录、故障组不再使用部分结果和健康副本续算 |
 | [TP-04S8a](#tp-04s8a) | 本卡通信检查与批次进度提交的先后顺序 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 7 个用例覆盖纯前向、正常采样和非有限分数 |
+| [TP-04S8b](#tp-04s8b) | 故障组退出证据的判定 | Python 子进程与合成日志 | 7 个恢复场景及 12 个反例通过 | 验收成功 | 仅核对逐卡退出证据，不替代通信故障验收 |
+| [TP-04S8c](#tp-04s8c) | 强制回收快照与真实 waitpid 状态 | 已接 C++ 主机进程组 | 待编译运行 | 未验收 | 正常关组无强制记录，故障关组保留逐卡状态 |
+| [TP-04S8d](#tp-04s8d) | 设备工作组重建前的逐卡退出记录 | 已接常驻入口和恢复专项 | 待多卡验证 | 未验收 | 空闲、Prefill、Decode 及独立副本的原生退出证据 |
 | [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 已接失联隔离及重建后恢复，待实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
 | [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
@@ -4045,6 +4048,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s8a"></a>
 
 **TP-04S8a｜通信故障优先于局部采样故障**　[主机检查器](../test/distributed/batch_peer_check.cpp)经正式批次完成入口注入检查异常。确认前向异常阻止采样，采样后通信异常阻止整批回填，包括收到非有限分数标记的情况。控制组逐行核对 Token、位置和占用。详见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#batch-collective-check)，真实通信故障另验。
+
+<a id="tp-04s8b"></a>
+
+**TP-04S8b｜退出证据判定**　模拟协调器以受测子进程的实际退出状态生成记录。[空闲及独立副本](../test/distributed/run_worker_recovery.py)的三个模拟用例见 `20261228T112715Z_worker_recovery_179ab5c8`。[在途故障](../test/distributed/run_inflight_recovery.py)的四个模拟用例及十二个非法记录用例见 `20261228T112715Z_inflight_recovery_10a7526c`。只验证日志判定逻辑。
+
+<a id="tp-04s8c"></a>
+
+**TP-04S8c｜主机回收快照**　[主机专项](../test/distributed/batch_peer_check.cpp)在正式进程组停止后核对逐卡身份、超时与原始退出状态，进程主动以 23 退出时不能被协调器补发信号覆盖。见[强制回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#forced-worker-stops)。
+
+<a id="tp-04s8d"></a>
+
+**TP-04S8d｜设备退出记录**　使用正式服务入口的 Worker 恢复及在途重建专项核实旧成员的逐卡退出原因和新组生成。真实设备进程退出与 NCCL 故障注入分开验证，进程退出不能证明显存已经可以复用。
 
 <a id="tp-04s9"></a>
 

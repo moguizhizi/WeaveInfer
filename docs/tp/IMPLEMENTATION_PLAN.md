@@ -2312,3 +2312,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 公共 Worker](../../src/distributed/executor_worker.cpp)借用本卡已经初始化的通信组。[批次完成入口](../../src/distributed/executor_batch.h)在前向完成且分数就绪后核对一次，本批提交过采样时在写回请求进度前再核对一次。纯中间分块只查一次，单卡不查。非有限分数标记也依赖广播，通信异常时不得进入局部采样失败路径。任何已写的设备结果槽随故障组隔离，不尝试回滚设备计算或复用随机流。
 - [C++ 通信检查](../../src/distributed/worker_nccl.h)区分 NCCL 查询自身的错误和通信组已报告的异步错误，记录原生错误码。分数汇总、Token 广播、前缀交集和启动容量归约在提交失败时同样停止交付。沿用原有设备完成条件，不增加集合通信或协调器轮询。本卡查询只反映当前已知故障，仍依赖指令超时和进程退出监测处理无响应。兼容入口在发送计算结果前也检查本地组状态。
 - [Python 测试入口](../../test/distributed/run_batch_peer.py)的 --build 模式另含 7 个 [C++ 主机用例](../../test/distributed/batch_peer_check.cpp)，通过回调模拟本卡通信状态，核对采样次数、错误作用域及活动表。--fixtures-only 仍只验证 14 个双进程对端用例。真实多卡故障验收见 [TP-04S8](../../project/TODO.md#tp-04s8)。
+
+<a id="forced-worker-stops"></a>
+
+### 7.78 受影响进程组的强制回收记录
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)仅向本组尚未退出的成员通过 pidfd 发送终止信号。强制回收完成或超时后按原会话逐卡保存 Rank、设备、PID、发信结果、回收标识、可取得的 waitpid 状态及是否曾超时。外部已回收时不推测退出码。后续重试不能抹去超时，禁止据此自动重建。
+- [C++ 常驻协调器](../../tools/src/tp_generate.cpp)在重新启动前或最终退出时将快照按卡写入标准错误，每条以 WEAVEINFER_WORKER_STOP 开头。signal_errno 为零只表示已发信，退出状态由 exit_code 或 signal 记录。保持原来的服务协议。退出后还需核实新组设备与资源安全，进程记录不代表 NCCL 正常销毁。
+- [Python 恢复检查](../../test/distributed/run_worker_recovery.py)和[在途检查](../../test/distributed/run_inflight_recovery.py)按故障前的成员逐项核对日志。模拟模式使用独立 Python 子进程，设备模式读取 C++ 原生日志。独立服务副本不得产生本次故障的回收记录。主机、模拟及设备验收分列于[待办主表](../../project/TODO.md#tp-04s8b)。

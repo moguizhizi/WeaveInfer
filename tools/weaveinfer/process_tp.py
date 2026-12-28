@@ -275,6 +275,16 @@ class ProcessTPModel:
         environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
         if self._dense_qwen35:
             environment['WEAVEINFER_WORKER_WEIGHT_READERS'] = str(weight_reader_count(args))
+            if _defer_startup:
+                # 本卡上下文编号只在本次会话内唯一。各副本和重建后的新进程都要使用独占的诊断目录。
+                for key in ('WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR', 'WEAVEINFER_QWEN35_INDEX_TRACE_DIR',
+                            'WEAVEINFER_QWEN35_RELEASE_TRACE_DIR', 'WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR',
+                            'WEAVEINFER_QWEN35_KV_TRACE_DIR', 'WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR',
+                            'WEAVEINFER_QWEN35_CONV_TRACE_DIR'):
+                    if environment.get(key):
+                        folder = Path(environment[key]) / self.output.parent.name / self.output.name
+                        folder.mkdir(parents=True, exist_ok=True)
+                        environment[key] = str(folder)
         self.session = session_class(binary, worker, self.model_path, self.devices,
                                           self.output / 'session', timeout=getattr(args, 'tp_timeout', 180),
                                           cuda_graph=getattr(args, 'cuda_graph', False),

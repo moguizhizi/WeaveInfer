@@ -2,6 +2,8 @@
 #include "checkpoint_index.h"
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace weaveinfer::distributed::qwen35 {
@@ -426,6 +428,25 @@ void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &d
             throw std::runtime_error("rank=" + std::to_string(rank) + " gpu=" +
                                      std::to_string(devices[rank]) + " " + e.what());
         }
+    }
+
+    // 只为完整通过分片核验的组记录实际源区间。部分卡预热失败时不会留下整组加载成功的假象。
+    const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+    if (!trace || trace[0] != '1' || trace[1] ||
+        std::any_of(replies.begin(), replies.end(), [](const auto &reply) { return !reply; })) return;
+    const auto embedding = prefix + "embed_tokens.weight";
+    for (size_t rank = 0; rank < replies.size(); ++rank) {
+        const auto &slices = replies[rank]->weights;
+        const auto findSource = [&](const std::string &name) -> const ShardSlice & {
+            const auto it = std::find_if(slices.begin(), slices.end(), [&](const auto &s) { return s.source == name; });
+            Require(it != slices.end(), "missing validated vocabulary source");
+            return *it;
+        };
+        const auto &input = findSource(embedding);
+        const auto &head = shared ? input : findSource("lm_head.weight");
+        std::fprintf(stderr, "WEAVEINFER_QWEN35_VOCAB %zu %d %u %u %u %u %u %u %d %zu\n",
+                     rank, devices[rank], config.vocab, config.hidden, uint32_t(input.rowBegin), uint32_t(input.rowEnd),
+                     uint32_t(head.rowBegin), uint32_t(head.rowEnd), int(shared), slices.size());
     }
 }
 

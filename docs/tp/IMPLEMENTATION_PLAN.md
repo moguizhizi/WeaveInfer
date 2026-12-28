@@ -2712,3 +2712,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [模型前向](../../src/distributed/qwen35_moe_forward.cu)用 CUDA C++ 做词表查找、层前归一化、残差和输出行选择，按配置逐层调用本模型的线性或全注意力。稠密前馈例外层仅在本卡执行，稀疏层使用 NCCL 交换隐藏行、专家编号及计算结果。空闲卡跳过本地计算，仍执行相同顺序的专家交换。
 - [C++ 批次映射](../../src/distributed/qwen35_moe_cache.h)给出每行 ID 或本卡设备结果槽的引用。分块中间步骤可以不申请分数，其他请求按批次顺序收集各自末行。cuBLAS 完成投影，输出为连续 FP32 全词表行。工作区按全组约定容量预检，逐层复用，故障标记随本轮保留。采样、进度确认和结果发布由调用者负责。
 - [C++ 进程组检查](../../test/distributed/qwen35_moe_forward_check.cpp)与 [Python 单请求对照](../../test/distributed/run_qwen35_moe_forward.py)通过后台启动器 `--qwen35-moe-forward-only` 验证两层小模型。逐轮回读分数与进度，覆盖混排、换序、交替空闲、独立输出权重、共享专家和稠密前馈例外。分数张量按张量规则单列偏差，服务生成另按逐请求 Token 规则验收。
+
+<a id="tp-moe-executor"></a>
+
+### 7.125 Qwen3.5 MoE 单卡统一执行器
+
+- [Worker 工厂](../../src/distributed/executor_worker.cpp)以精确模型类型选择专用读取器和执行器。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)先绑定权重、KV 页池和每槽状态，再执行真实的短前向。公共预算只抵回已建 KV 数据，扩容时扣除新增页映射并先销毁旧池。
+- C++ 在提交前检查每行的请求代次、输入区间、资源需求和采样步。CUDA C++ 与 cuBLAS 复用整模型前向，设备事件完成后才能确认追加。公共 Worker 持有 FP32 分数视图期间禁止下一批覆盖。抢占只在已计算位置和已接受步数均匹配时执行，历史回执不能释放新代次。
+- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。暂不注册分层缓存或 Graph 路径，不启用前缀恢复、MTP 或多卡服务。协调器回执校验和服务入口另行接入。
+- [Python 判读](../../test/distributed/run_qwen35_moe_executor.py)使用独立逐请求参考。后台启动参数 `--qwen35-moe-executor-only --fixtures-only` 仅检查报告逻辑。设备验收使用预先构建的 `weaveinfer_qwen35_moe_executor_check`，同时检查 C++ 回收行为和四行原始分数。

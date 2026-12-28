@@ -775,6 +775,7 @@ int main(int argc, char **argv) {
         // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
         std::optional<weaveinfer::distributed::ExecutorWorker> executor;
         ControlReplay replay;
+        std::optional<DeferredRelease> deferred;
 #endif
 
         phase = "hello";
@@ -823,6 +824,31 @@ int main(int argc, char **argv) {
         while (true) {
             phase = "receive";
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (deferred) {
+                phase = "release_progress";
+                if (auto result = executor->PollRelease()) {
+                    const auto end = Clock::now() + std::chrono::seconds(10);
+                    deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
+                    deferred.reset();
+                    continue;
+                }
+
+                // 不等下一条指令才检查进度。未到齐的帧留在连接上，独立批次和查询仍可执行。
+                Message ready{};
+                pollfd watch{kWorkerFd, POLLIN, 0};
+                if (poll(&watch, 1, 1) < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error("release monitor failed");
+                }
+                if (watch.revents & (POLLERR | POLLHUP | POLLNVAL))
+                    throw std::runtime_error("release monitor disconnected");
+                if (!(watch.revents & POLLIN)) continue;
+                if (!TryReceive(kWorkerFd, ready)) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    continue;
+                }
+                queued.emplace(std::move(ready));
+            }
             auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
             queued.reset();
             if (message.kind == Kind::CancelAhead) {
@@ -867,7 +893,13 @@ int main(int argc, char **argv) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             const bool retryControl = message.kind == Kind::ExecutorCommand && message.payload.size() >= 4 &&
                                       Get32(message.payload, 0) == kRetryControl;
-            if (!retryControl) replay.Clear();
+            if (deferred && retryControl) {
+                deferred->Join(message);
+                continue;
+            }
+            if (deferred && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping)
+                throw std::runtime_error("control during pending release");
+            if (!retryControl && !deferred) replay.Clear();
             if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
@@ -891,6 +923,7 @@ int main(int argc, char **argv) {
                         break;
                     }
                     payload = executor->Dispatch(message.payload, [&] {
+                        if (deferred) return;
                         // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
                         allowAhead = true;
                         Message next{};
@@ -1088,6 +1121,12 @@ int main(int argc, char **argv) {
             phase = "reply";
             const auto deadline = Clock::now() + responseTimeout;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (response == Kind::ExecutorReply && payload.empty()) {
+                if (deferred || previous.Pending() || queued) throw std::logic_error("overlapping release");
+                deferred.emplace(message, retryControl);
+                Send(kWorkerFd, deferred->Progress(), deadline);
+                continue;
+            }
             if (allowAhead) {
                 const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},

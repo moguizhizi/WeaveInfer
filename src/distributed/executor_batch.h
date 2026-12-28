@@ -100,6 +100,45 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
 }
 
 /**
+ * Worker 控制线程独占的一次普通归还。只有完成句柄交付有效回执后才能核销活动表，
+ * 进行中时仍保留原上下文和采样槽。句柄借用的模型实例必须晚于本对象销毁。
+ */
+class ReleaseWatch {
+    ExecutorCommand command;            ///< 原始归还操作、请求 UUID 和代次，保留至最终回执编码。
+    Completion<ReleaseInfo> operation;  ///< 执行器只调用一次，后续仅非阻塞检查同一句柄。
+
+public:
+    ReleaseWatch(ExecutorCommand original, Completion<ReleaseInfo> pending)
+        : command(std::move(original)), operation(std::move(pending)) {
+        if (command.op != ExecutorOp::EndRequest) throw std::logic_error("expected normal release");
+    }
+
+    /** 借用原始命令生成最终应答，不允许补发改写请求身份或原因。 */
+    const ExecutorCommand &Command() const { return command; }
+
+    /** 禁止在归还期间复用该请求的行或开始新代次。 */
+    bool Owns(const RequestKey &request) const { return command.key.uuid == request.uuid; }
+
+    /**
+     * 核对实际归还的使用权，重复确认不再次报告共享页变化。
+     * @param active 本卡活动记录，完成前绝不撤销。
+     * @param vocab 已加载模型的完整词表大小。
+     * @return 尚未完成时为空。回执冲突或执行器失败时抛异常并保留活动记录。
+     */
+    std::optional<ExecutorReply> Poll(ActiveRequests &active, uint32_t vocab) {
+        auto result = operation.TryTake();
+        if (!result) return std::nullopt;
+        auto receipt = Require(std::move(*result));
+        ExecutorReply reply{vocab};
+        if (ConfirmRelease(active, command.key, receipt)) {
+            reply.sharedPages = receipt.sharedPages;
+            reply.readyPages = receipt.readyPages;
+        }
+        return reply;
+    }
+};
+
+/**
  * 独立提交一次抢占释放。旧代或已移除的请求只能由执行器的历史回执证明已释放。
  * @param active 本卡活动上下文，核对成功前不撤销本代引用。
  * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。

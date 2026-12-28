@@ -22,10 +22,12 @@ public:
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
-    /** 解码并执行单条公共命令。协议、计算或设备访问异常由上层隔离本 Worker。 */
+    /** 解码并执行单条公共命令。仅普通归还可返回空字节串，调用方须继续检查同一操作。 */
     std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload,
                                   const std::function<void()> &prefetch = nullptr,
                                   const std::function<uint32_t()> &revoked = nullptr);
+    /** 检查已启动的本卡归还。空值表示尚未结束，失败时由上层隔离本 Worker。 */
+    std::optional<std::vector<uint8_t>> PollRelease();
     /** 仅在完全卸载后允许切回旧协议。 */
     bool Loaded() const { return executor != nullptr; }
 
@@ -38,6 +40,7 @@ private:
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
+    std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t gathered{};                         ///< 多卡单行汇总区编号。准入时可独占借作前缀协商区，单卡或卸载后为零。

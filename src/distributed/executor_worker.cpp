@@ -134,6 +134,19 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
         });
 }
 
+/**
+ * 非阻塞检查当前归还。同一操作只在设备访问结束且使用权核销完成后编码一次最终回执。
+ * @return 仍在进行时为空，归属不明或模型错误时抛异常并终止该 Worker。
+ */
+std::optional<std::vector<uint8_t>> ExecutorWorker::PollRelease() {
+    if (!releasing) throw std::logic_error("missing pending release");
+    auto result = releasing->Poll(active, model.vocabSize);
+    if (!result) return std::nullopt;
+    auto bytes = protocol::EncodeReply(releasing->Command(), *result);
+    releasing.reset();
+    return bytes;
+}
+
 std::vector<uint8_t> ExecutorWorker::Dispatch(
         const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
         const std::function<uint32_t()> &revoked) {
@@ -141,6 +154,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         if (!executor) throw std::runtime_error("no model loaded");
         const bool ahead = protocol::IsAhead(payload);
         const auto plans = protocol::DecodePlans(payload, ahead);
+        if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
+            return releasing->Owns(plan.key);
+        }))) throw std::runtime_error("batch conflicts with pending release");
         if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch), parallel.rank);
         if (parallel.world != 1) throw std::runtime_error("ahead decode requires a single worker");
 
@@ -160,6 +176,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("no model loaded");
+    if (releasing && cmd.op != ExecutorOp::QueryState)
+        throw std::logic_error("control conflicts with pending release");
     ExecutorReply reply;
     reply.vocab = model.vocabSize;
     switch (cmd.op) {
@@ -341,12 +359,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
-            const auto receipt = Completed(end);
-            if (sync_worker::ConfirmRelease(active, cmd.key, receipt)) {
-                reply.sharedPages = receipt.sharedPages;
-                reply.readyPages = receipt.readyPages;
-            }
-            break;
+            releasing.emplace(std::move(cmd), std::move(end));
+            auto bytes = PollRelease();
+            if (!bytes) return {};
+            return std::move(*bytes);
         }
         case ExecutorOp::ClearCache: {
             const auto cleared = Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));

@@ -1642,11 +1642,48 @@ public:
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }
 
-    /** 正常收尾必须携带结束原因。抢占经独立执行计划归还分配。 */
+    /**
+     * 正常收尾时先检查本卡执行流。仍有在途访问时返回可重复检查的句柄，抢占仍经独立计划。
+     * @param p 本次普通归还的请求身份、分配代次与已确定原因。
+     * @return 历史确认、立即完成的结果或待检查的事件。设备错误时保留原上下文并隔离。
+     */
     Completion<ReleaseInfo> EndRequest(EndParams p) override {
         if (p.reason == FinishReason::NONE)
             return Completion<ReleaseInfo>(ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing reason", p.key});
-        return Completion<ReleaseInfo>(ReleaseAllocation(p.key, p.reason, std::nullopt));
+        if (auto prior = released.Find(p.key)) return Completion<ReleaseInfo>(prior->info);
+        if (isolated || std::holds_alternative<ExecutorError>(Lookup(p.key)))
+            return Completion<ReleaseInfo>(ReleaseAllocation(p.key, p.reason, std::nullopt));
+
+        auto status = cudaStreamQuery(cudaStreamPerThread);
+        if (status == cudaSuccess)
+            return Completion<ReleaseInfo>(ReleaseAllocation(p.key, p.reason, std::nullopt));
+
+        /** 只标记本次归还之前的本线程流访问，后续独立批次不会改写原事件。 */
+        struct ReleaseFence {
+            cudaEvent_t event{}; ///< 由完成句柄共享持有，结果取走或故障退出后销毁。
+            ~ReleaseFence() { if (event) cudaEventDestroy(event); }
+        };
+        auto fence = std::make_shared<ReleaseFence>();
+        if (status == cudaErrorNotReady) {
+            status = cudaEventCreateWithFlags(&fence->event, cudaEventDisableTiming);
+            if (status == cudaSuccess) status = cudaEventRecord(fence->event, cudaStreamPerThread);
+        }
+        if (status != cudaSuccess) {
+            isolated = true;
+            return Completion<ReleaseInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                         cudaGetErrorString(status), p.key, int(status)});
+        }
+
+        return Completion<ReleaseInfo>([this, p, fence]() -> std::optional<Result<ReleaseInfo>> {
+            const auto ready = cudaEventQuery(fence->event);
+            if (ready == cudaErrorNotReady) return std::nullopt;
+            if (ready != cudaSuccess) {
+                isolated = true;
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, cudaGetErrorString(ready), p.key, int(ready)};
+            }
+            // 单流事件不足以证明其他访问都已结束，保持设备同步与原页归属校验。
+            return ReleaseAllocation(p.key, p.reason, std::nullopt);
+        });
     }
 
     /** 查询本卡已确认的位置和占用，不触发计算。 */

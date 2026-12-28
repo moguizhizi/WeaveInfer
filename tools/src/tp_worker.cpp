@@ -826,27 +826,16 @@ int main(int argc, char **argv) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             if (deferred) {
                 phase = "release_progress";
-                if (auto result = executor->PollRelease()) {
-                    const auto end = Clock::now() + std::chrono::seconds(10);
-                    deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
-                    deferred.reset();
-                    continue;
-                }
-
-                // 不等下一条指令才检查进度。未到齐的帧留在连接上，独立批次和查询仍可执行。
                 Message ready{};
-                pollfd watch{kWorkerFd, POLLIN, 0};
-                if (poll(&watch, 1, 1) < 0) {
-                    if (errno == EINTR) continue;
-                    throw std::runtime_error("release monitor failed");
-                }
-                if (watch.revents & (POLLERR | POLLHUP | POLLNVAL))
-                    throw std::runtime_error("release monitor disconnected");
-                if (!(watch.revents & POLLIN)) continue;
-                if (!TryReceive(kWorkerFd, ready)) {
-                    std::this_thread::sleep_for(std::chrono::microseconds(100));
-                    continue;
-                }
+                if (!ReceiveDuringRelease(kWorkerFd, ready, [&] {
+                    if (auto result = executor->PollRelease()) {
+                        const auto end = Clock::now() + std::chrono::seconds(10);
+                        deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
+                        deferred.reset();
+                        return true;
+                    }
+                    return false;
+                })) continue;
                 queued.emplace(std::move(ready));
             }
             auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());

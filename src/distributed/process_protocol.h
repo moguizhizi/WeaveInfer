@@ -120,6 +120,14 @@ void HoldReplyReader(int fd, Deadline deadline);
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
 /** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */
 bool TryReceive(int fd, Message &message);
+/**
+ * Worker 在跟踪一次归还时增量读取下一帧，连接上的数据由当前线程独占消费。
+ * @param fd 借用本卡的控制连接。
+ * @param message 收齐后交付调用者做会话、指令号和业务校验。
+ * @param finish 检查一次原句柄并在就绪时发送最终回执。返回真后不再调用。
+ * @return 已读完整消息时为真。归还先完成且没有消费下一帧时为假。断连或协议错误抛异常。
+ */
+bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish);
 Message Receive(int fd, Deadline deadline, const WaitContext *context = nullptr);
 void CheckWorkerExits(const WaitContext &context);
 void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequence);

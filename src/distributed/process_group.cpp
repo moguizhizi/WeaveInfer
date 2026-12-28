@@ -342,10 +342,13 @@ void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequ
 }
 
 namespace {
-/** 当前控制事务每条连接各自保存未收齐的帧，已完成的连接仍由 pidfd 监视。 */
+/** 连接唯一读者在一次收包期间持有的帧头和分段进度。消息体由调用者保管至收齐或断连。 */
 struct PendingFrame {
     std::vector<uint8_t> header = std::vector<uint8_t>(32); ///< 定长控制头，解析后清空。
     size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
+
+    /** 已消费帧头或进入正文时必须用本对象续读，不可重新从帧头开始。 */
+    bool Started() const { return received != 0 || header.empty(); }
 
     /** 每次至多读取一个头和一段消息体，短读时立即让其他连接继续。 */
     bool Read(int fd, Message &result) {
@@ -489,6 +492,25 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
     return messages;
 }
 } // namespace
+
+bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish) {
+    PendingFrame reader;
+    bool completed = false;
+    for (;;) {
+        if (!completed && finish()) {
+            completed = true;
+            if (!reader.Started()) return false;
+        }
+
+        // 仍有设备事件时定期检查。已确认归还但读入了部分帧时，沿用空闲接收的阻塞语义。
+        pollfd item{fd, POLLIN, 0};
+        const auto ready = poll(&item, 1, completed ? -1 : 1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (item.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            throw std::runtime_error("release monitor disconnected");
+        if ((item.revents & POLLIN) && reader.Read(fd, message)) return true;
+    }
+}
 
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
@@ -657,7 +679,7 @@ void PendingReply::Drain() {
  */
 bool PendingReply::ReceiveOrDrain(Message &incoming) {
     PendingFrame reader;
-    while (Pending() || reader.received || reader.header.empty()) {
+    while (Pending() || reader.Started()) {
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();

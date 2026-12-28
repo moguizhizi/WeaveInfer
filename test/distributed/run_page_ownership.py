@@ -13,12 +13,44 @@ CASES = {"one": "", "two": "", "four": "", "lost_rank": "rank list", "stale": "r
          "missing_tail": "release contents", "lost_peer": "release contents", "wrong_kind": "release contents",
          "late": "release contents", "new_page": "page reuse", "alias": "page reuse",
          "moved": "changed pages", "generation": "forward identity", "wrong_token": "forward identity",
-         "misaligned_kv": "invalid KV mapping", "wrong_prefix": "prefix sharing", "extra": "forward list"}
+         "misaligned_kv": "invalid KV mapping", "wrong_prefix": "prefix sharing", "extra": "forward list",
+         "slot_missing": "slot list", "slot_extra": "slot list", "slot_stale": "slot owner",
+         "slot_context": "slot owner", "slot_uuid": "slot owner", "slot_overlap": "slot reuse",
+         "slot_peer": "slot reuse", "slot_negative": "slot capacity", "slot_outside": "slot capacity",
+         "slot_capacity": "slot capacity", "slot_count": "slot progress", "slot_prefix": "slot progress",
+         "slot_short": "slot progress", "slot_duplicate": "slot record"}
 
 
 def identity(owner):
     """/** 与主机检查器的固定 16 字节请求标识一致。 */"""
     return f"{owner:02x}" + "00" * 15
+
+
+def check_slots(folder, rank):
+    """/** 对照正式执行顺序核实双槽归还、前缀恢复及旧回执重放。各卡独立编号。 */"""
+    if {f"state_slot_{i}.txt" for i in range(1, 8)} != {p.name for p in folder.glob("state_slot_*.txt")}:
+        raise ValueError(f"rank {rank} wrong slot list")
+
+    slots = {}
+    for ctx, owner, position, used in ((1, 3, 128, 0), (2, 1, 129, 1), (3, 2, 131, 1), (4, 5, 3, 0),
+                                       (5, 4, 128, 0), (6, 6, 131, 0), (7, 7, 3, 0)):
+        lines = (folder / f"state_slot_{ctx}.txt").read_text().splitlines()
+        if len(lines) != 1 or len(lines[0].split()) != 7:
+            raise ValueError(f"rank {rank} wrong slot record {ctx}")
+        fields = lines[0].split()
+        if fields[:3] != [identity(owner), "1", str(ctx)]:
+            raise ValueError(f"rank {rank} wrong slot owner {ctx}")
+        slot, confirmed, remaining, capacity = map(int, fields[3:])
+        if capacity != 2 or not 0 <= slot < capacity:
+            raise ValueError(f"rank {rank} wrong slot capacity {ctx}")
+        if confirmed != position or remaining != used:
+            raise ValueError(f"rank {rank} wrong slot progress {ctx}")
+        slots[ctx] = slot
+
+    # A 归还时 B 仍占一槽，C 只能用 A 归还的一槽。重发 A 的归还指令不得释放 C。
+    if slots[2] == slots[3] or slots[4] != slots[2]:
+        raise ValueError(f"rank {rank} wrong slot reuse")
+    return slots
 
 
 def audit(root, layers, world, generated, row):
@@ -70,7 +102,8 @@ def audit(root, layers, world, generated, row):
             body = [f"R {p} 0" for p in returned] + [f"D {p} {n}" for p, n in detached]
             if lines[1:] != body:
                 raise ValueError(f"rank {rank} wrong release contents {ctx}")
-        row["ownership"].append(dict(rank=rank, prefix=shared, returned=a, peer=b, reused=pages[4][0]))
+        row["ownership"].append(dict(rank=rank, prefix=shared, returned=a, peer=b, reused=pages[4][0],
+                                     state_slots=check_slots(folder, rank)))
 
 
 def fixture(directory, name, row):
@@ -95,9 +128,32 @@ def fixture(directory, name, row):
                                  (5, 4, f"D {shared} 0"), (6, 6, f"R {a} 0\nD {shared} 0"), (7, 7, f"R {b} 0")):
             (folder / f"ownership_{ctx}.txt").write_text(f"{identity(owner)} 1 {ctx} {int(ctx == 2)}\n{body}\n")
 
+        # 模拟卡间编号不同，A 与 C 在本卡复用，B 始终持有另一槽。
+        for i, (owner, end) in enumerate(zip((3, 1, 2, 5, 4, 6, 7), (128, 129, 131, 3, 128, 131, 3)), 1):
+            slot = (rank + (i == 3)) % 2
+            (folder / f"state_slot_{i}.txt").write_text(
+                f"{identity(owner)} 1 {i} {slot} {end} {int(i in (2, 3))} 2\n")
+
     record = folder / "ownership_2.txt"
     original = record.read_text()
-    if name == "lost_rank":
+    if name.startswith("slot_"):
+        target = folder / "state_slot_2.txt"
+        if name == "slot_missing":
+            target.unlink()
+        elif name == "slot_extra":
+            (folder / "state_slot_8.txt").touch()
+        elif name == "slot_duplicate":
+            target.write_text(target.read_text() * 2)
+        else:
+            i, field, bad = {"slot_stale": (2, 1, 2), "slot_context": (4, 2, 2), "slot_uuid": (4, 0, identity(1)),
+                             "slot_overlap": (3, 3, 1), "slot_peer": (4, 3, 0), "slot_negative": (2, 3, -1),
+                             "slot_outside": (4, 3, 2), "slot_capacity": (4, 6, 3), "slot_count": (3, 5, 0),
+                             "slot_prefix": (5, 4, 0), "slot_short": (4, 4, 2)}[name]
+            target = folder / f"state_slot_{i}.txt"
+            fields = target.read_text().split()
+            fields[field] = str(bad)
+            target.write_text(" ".join(fields) + "\n")
+    elif name == "lost_rank":
         folder.rename(root / "foreign")
     elif name == "missing":
         record.unlink()

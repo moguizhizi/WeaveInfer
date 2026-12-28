@@ -1881,3 +1881,16 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 每次调度调用至多在收尾处安排一批。轮间先收到取消或超时并完成独立续算时，本次直接返回，禁止再按相同预算下发普通批次。等待期间可处理服务消息、到期及取消，不在独立批次上叠加提前提交。有空槽且已有排队项时保留正常准入流程。连续多批推进和实际设备重叠仍需核对。
 
 [请求记录](../../include/distributed/process_generation.h)在 C++ 调度器内单独保存各卡确认的实际占页位置。初始化恢复后按恢复长度登记，整批校验通过后即使输出因取消作废也按实际计算位置更新。被撤销且未执行的行不增加占用。抢占归还确认后清零。多个终止项同时存在时均保留占用，续算跳过全部终止项。详见[主机用例](../../project/TODO.md#tp-04s1c)与[报告检查](../../project/TODO.md#tp-04s1d)。
+
+<a id="http-cancellation"></a>
+
+### 7.31 按单次提交取消 HTTP 请求
+
+对应[目标定位及响应](QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)。范围为单个服务实例，保留原聊天和取消路径。
+
+| 模块与技术 | 职责及验证边界 |
+| --- | --- |
+| [HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)，Python | 服务端生成 UUID。提交时若需要立即拿到标识，可在 HTTP/1.1 上发送 `X-Request-Receipt: 1`。服务接收后发送 102 中间回执，包含 `X-Request-ID`、`X-Submission-ID`。最终 JSON 或 SSE 响应头也携带这两个字段。客户端或代理不支持 1xx 时省略该选项，断连仍按本次请求处理 |
+| [取消定位](../../tools/weaveinfer/qwen3_process_server.py)，Python 和标准库 SQLite | DELETE 路径携带外部 ID，可用 `X-Submission-ID` 指明本次提交。按完成顺序保留最近 4096 对标识，不保存请求内容。单实例临时索引为每个已结束的外部 ID 记录是否复用，随实例关闭释放。索引失效时旧式查询返回 503，精确查询仍可用。查找与受理在同一条件锁内完成 |
+| [并发会话](../../tools/weaveinfer/tp_session_io.py)，Python 与[服务命令接收](../../tools/src/tp_service_io.h)，C++ | 普通 TP 通过原序号与 UUID 通知取消。已转发的提交等原生回执后再收尾，重复取消不重复通知。未转发的旧队列项由入口直接撤销。副本池及旧协议的跨进程身份另行核对 |
+| [HTTP 取消回归](../../test/distributed/run_http_cancellation.py)，Python | 后台使用 `--http-cancellation-only --fixtures-only`，验证真实套接字和模拟执行端。见[本机检查](../../project/TODO.md#tp-04s3f)及[旧入口兼容](../../project/TODO.md#tp-04s3g)。多卡延迟清理另按[异步受理](../../project/TODO.md#tp-04s3b)验收 |

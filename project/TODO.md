@@ -714,13 +714,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S1b](#tp-04s1b) | 独立续算的报告判定 | Python 合成证据 | 27/27 后台通过 | 验收成功 | 仅验证提交、交付、故障归属和结果计数 |
 | [TP-04S1c](#tp-04s1c) | 取消和超时后的占用核算与续算 | C++ 常驻调度，按实际执行回执保留占用 | 6 例待编译运行 | 未验收 | 迟到结果丢弃但仍占页，满池不预支，轮间事件、满员排队与多人退出不导致重复执行 |
 | [TP-04S1d](#tp-04s1d) | 满池取消后的报告判定 | Python 模拟提前使用未归还页 | 1/1 后台通过 | 验收成功 | 一次错误提前提交须被识别 |
-| [TP-04S2](#tp-04s2) | [普通聊天断连取消](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | 已确认按原请求对象定位，已有对象校验，内部 UUID 关联待接入 | 待验证 | 未验收 | 流式和非流式请求断连仅取消原提交，旧回调不得取消复用同一外部 ID 的新请求 |
-| [TP-04S3](#tp-04s3) | [主动取消的目标匹配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | 已确认设计，待实现 | 待验证 | 未验收 | 核对外部 ID 与唯一标识指向同一次提交，失配时不得退回到按外部 ID 取消 |
-| [TP-04S3a](#tp-04s3a) | [旧客户端取消与 HTTP 409](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待实现 | 待验证 | 未验收 | 保留 DELETE 入口，只有外部 ID 时须能唯一定位，歧义时返回 409 且不发出取消指令 |
-| [TP-04S3b](#tp-04s3b) | [异步受理取消与 HTTP 202](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待接入 | 待验证 | 未验收 | 受理后返回 202，响应无需等待 GPU 资源归还 |
-| [TP-04S3c](#tp-04s3c) | [同一提交重复取消的幂等性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待实现 | 待验证 | 未验收 | 已受理且尚未结束时重复取消仍返回 202，不重复执行中止或回收 |
-| [TP-04S3d](#tp-04s3d) | [已结束请求的 HTTP 200 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待实现 | 待验证 | 未验收 | 唯一匹配已结束记录时返回 200，保留原结束原因 |
-| [TP-04S3e](#tp-04s3e) | [找不到提交记录的 HTTP 404 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 已确认设计，待接入 | 待验证 | 未验收 | 查无匹配记录时返回 404，不影响复用外部 ID 的新请求 |
+| [TP-04S2](#tp-04s2) | [普通聊天断连取消](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | HTTP 断连按原对象处理，普通 TP 并发会话传递内部 UUID | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 流式和非流式请求断连仅取消原提交，旧回调不得取消复用同一外部 ID 的新请求 |
+| [TP-04S3](#tp-04s3) | [主动取消的目标匹配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface) | 按外部 ID 和服务端提交标识核对 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 核对外部 ID 与唯一标识指向同一次提交，失配时不得退回到按外部 ID 取消 |
+| [TP-04S3a](#tp-04s3a) | [旧客户端取消与 HTTP 409](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 单实例按复用历史判断歧义 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 保留 DELETE 入口，只有外部 ID 时须能唯一定位，歧义时返回 409 且不发出取消指令 |
+| [TP-04S3b](#tp-04s3b) | [异步受理取消与 HTTP 202](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 排队或执行期间受理，不提前归还执行中名额 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 受理后返回 202，响应无需等待 GPU 资源归还 |
+| [TP-04S3c](#tp-04s3c) | [同一提交重复取消的幂等性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 同一活动提交只通知一次 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 已受理且尚未结束时重复取消仍返回 202，不重复执行中止或回收 |
+| [TP-04S3d](#tp-04s3d) | [已结束请求的 HTTP 200 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 保留近期结束记录，禁止覆盖原结果 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 唯一匹配已结束记录时返回 200，保留原结束原因 |
+| [TP-04S3e](#tp-04s3e) | [找不到提交记录的 HTTP 404 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 精确失配禁止退回同名请求 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 查无匹配记录时返回 404，不影响复用外部 ID 的新请求 |
+| [TP-04S3f](#tp-04s3f) | [HTTP 取消定位与回执](../docs/tp/IMPLEMENTATION_PLAN.md#http-cancellation) | Python 回环 HTTP 与模拟执行端 | 27/27 后台通过 | 验收成功 | 验证排队、生成、断连、历史淘汰、外部 ID 复用、并发重复和目标失配，不代表设备验收 |
+| [TP-04S3g](#tp-04s3g) | 旧版 HTTP 与 SSE 兼容回归 | 正式 HTTP 入口与模拟常驻会话 | 30/30 后台通过 | 验收成功 | 覆盖既有聊天、取消、断连、错误和超时用例，结束后取消按新约定返回 200 |
 | [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已接请求取消、时限和输入检查，独占资源失败等范围待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
 | [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已按请求抑制失效输出，多卡协同待补 | 待编译及验证 | 未验收 | 核对 A 退出后续调度，B、C 继续生成，各卡保持本轮通信顺序 |
 | [TP-04S6](#tp-04s6) | [批次级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 仅本批次结果不可信时，其他独立批次仍可执行 |
@@ -3512,7 +3514,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s3"></a>
 
-**TP-04S3｜主动取消的目标匹配**　2026-12-24 用户确认[主动取消须定位一次具体提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface)。2026-12-27 用户确认[兼容旧入口并支持唯一标识精确取消](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)。实现时细化标识字段及其在排队和生成期间的交付方式。按[图 21](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cancel-target)让 A、B 先后使用同一外部 ID，核对 Python 服务匹配的提交与 C++ 收到的 UUID 一致。只有明确指向 B 的取消才能影响 B。
+**TP-04S3｜主动取消的目标匹配**　2026-12-24 用户确认[主动取消须定位一次具体提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface)。2026-12-27 用户确认[兼容旧入口并支持唯一标识精确取消](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details)。服务端以 `X-Submission-ID` 交付本次 UUID，排队期间可选临时回执。按[图 21](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-cancel-target)让 A、B 先后使用同一外部 ID，核对 Python 服务匹配的提交与 C++ 收到的 UUID 一致。只有明确指向 B 的取消才能影响 B。
 
 <a id="tp-04s3a"></a>
 
@@ -3533,6 +3535,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s3e"></a>
 
 **TP-04S3e｜找不到提交记录的 HTTP 404 响应**　覆盖不存在的请求和 A 的结束记录已清理两种情况。使用 A 的旧标识且不能匹配任何记录时，核对返回 404，不向复用外部 ID 的 B 转发取消。仅提供有歧义的外部 ID 时按 [TP-04S3a](#tp-04s3a) 验证。
+
+<a id="tp-04s3f"></a>
+
+**TP-04S3f｜单次提交取消**　2026-12-28 本机回环通过[正式 HTTP 入口](../tools/weaveinfer/qwen3_process_server.py)收发临时回执、最终 JSON、SSE 和取消响应。执行端阻塞时四个并发取消只置位一次。完成记录被淘汰后旧标识返回 404，同名活动项仍要求精确标识。历史索引失效时拒绝猜测。证据 `20261228T044001Z_http_cancellation_bf54a3b7`。另在[时限回归](../test/distributed/run_request_deadline.py)核对模拟协调器收到的 UUID。
+
+<a id="tp-04s3g"></a>
+
+**TP-04S3g｜原接口兼容**　2026-12-28 复跑[普通聊天](../test/distributed/test_qwen3_http.py)及[流式聊天](../test/distributed/test_qwen3_stream.py)的回环用例。证据 `20261228T044016Z_legacyCancelFinal_static_60900471`。真实 C++ 协调器、设备清理和跨副本身份传递另行验证。
 
 <a id="tp-04s4"></a>
 

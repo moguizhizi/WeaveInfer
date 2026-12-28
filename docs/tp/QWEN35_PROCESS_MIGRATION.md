@@ -142,7 +142,7 @@ flowchart TD
 <details>
 <summary>迁移对照：现有服务入口与工作进程的启动关系</summary>
 
-Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:420](../../tools/weaveinfer/process_tp.py#L420)和 [HTTP 服务 qwen3_process_server.py:683](../../tools/weaveinfer/qwen3_process_server.py#L683)，无需额外启动一个 Python 服务进程。
+Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:492](../../tools/weaveinfer/process_tp.py#L492)和 [HTTP 服务 qwen3_process_server.py:887](../../tools/weaveinfer/qwen3_process_server.py#L887)，无需额外启动一个 Python 服务进程。
 
 Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 qwen3_process_session.py:238](../../tools/weaveinfer/qwen3_process_session.py#L238)，协调器[启动进程组 tp_generate.cpp:690](../../tools/src/tp_generate.cpp#L690)，由进程组[按设备创建 GPU 工作进程 process_group.cpp:1034](../../src/distributed/process_group.cpp#L1034)。
 
@@ -480,7 +480,7 @@ Python 服务进程负责客户端连接、请求提交、取消转发和结果�
 
 | 标识 | 谁生成、何时生成 | 用途与有效范围 |
 | --- | --- | --- |
-| 外部请求 ID（字符串） | 保留现有 HTTP 机制。客户端可通过 [X-Request-ID 指定 qwen3_process_server.py:599](../../tools/weaveinfer/qwen3_process_server.py#L599)，未提供时由[服务入口生成 qwen3_process_server.py:186](../../tools/weaveinfer/qwen3_process_server.py#L186) | 供客户端关联请求、响应和查询。请求排队或执行期间，服务入口[拒绝重复的外部 ID qwen3_process_server.py:194](../../tools/weaveinfer/qwen3_process_server.py#L194)。请求结束后允许复用 |
+| 外部请求 ID（字符串） | 保留现有 HTTP 机制。客户端可通过 [X-Request-ID 指定 qwen3_process_server.py:788](../../tools/weaveinfer/qwen3_process_server.py#L788)，未提供时由[服务入口生成 qwen3_process_server.py:283](../../tools/weaveinfer/qwen3_process_server.py#L283) | 供客户端关联请求、响应和查询。请求排队或执行期间，服务入口[拒绝重复的外部 ID qwen3_process_server.py:291](../../tools/weaveinfer/qwen3_process_server.py#L291)。请求结束后允许复用 |
 | 内部请求 ID（128 位 UUID v4） | 服务入口在请求通过校验后、选择副本和入队之前独立生成一次，客户端不能指定 | 从接收请求到资源回收完成，同一请求跨进程、跨副本沿用同一个 UUID。每次新提交都生成新 UUID，C++ 内部用固定 16 字节的二进制表示 |
 
 <a id="fig-request-id"></a>
@@ -1147,8 +1147,8 @@ sequenceDiagram
 
 | 取消入口 | 已确认的目标定位规则 | 现有普通 TP 服务行为 |
 | --- | --- | --- |
-| [普通聊天断连取消](../../project/TODO.md#tp-04s2) | 优先通过中断本次 HTTP 请求取消。Python 服务入口核对该 HTTP 请求绑定的原请求对象，使用该对象绑定的内部 UUID。即使外部 ID 已被新请求复用，也不得改用新请求的 UUID | [流式断连 qwen3_process_server.py:508](../../tools/weaveinfer/qwen3_process_server.py#L508)和[非流式断连 qwen3_process_server.py:605](../../tools/weaveinfer/qwen3_process_server.py#L605)均传入原请求对象，取消前[校验对象身份 qwen3_process_server.py:250](../../tools/weaveinfer/qwen3_process_server.py#L250) |
-| [客户端主动取消](../../project/TODO.md#tp-04s3) | 必须唯一确定本次提交。外部 ID 存在复用歧义时，须额外提供能区分两次提交的标识。缺失、失配或无法确认目标时，不向引擎发送取消指令 | [现有 DELETE 接口 qwen3_process_server.py:568](../../tools/weaveinfer/qwen3_process_server.py#L568)仅按外部 ID 查找当前请求，无法据此区分旧请求和复用该 ID 的新请求 |
+| [普通聊天断连取消](../../project/TODO.md#tp-04s2) | 优先通过中断本次 HTTP 请求取消。Python 服务入口核对该 HTTP 请求绑定的原请求对象，使用该对象绑定的内部 UUID。即使外部 ID 已被新请求复用，也不得改用新请求的 UUID | [流式断连 qwen3_process_server.py:691](../../tools/weaveinfer/qwen3_process_server.py#L691)和[非流式断连 qwen3_process_server.py:803](../../tools/weaveinfer/qwen3_process_server.py#L803)均传入原请求对象，取消前[校验对象身份 qwen3_process_server.py:389](../../tools/weaveinfer/qwen3_process_server.py#L389) |
+| [客户端主动取消](../../project/TODO.md#tp-04s3) | 必须唯一确定本次提交。外部 ID 存在复用歧义时，须额外提供能区分两次提交的标识。缺失、失配或无法确认目标时，不向引擎发送取消指令 | [现有 DELETE 接口 qwen3_process_server.py:750](../../tools/weaveinfer/qwen3_process_server.py#L750)核对提交标识，旧客户端仅凭已复用的外部 ID 取消时返回 409 |
 
 确认目标后，Python 服务入口将取消事件与该 UUID 绑定。C++ 请求生命周期管理模块按[状态修改权限](#request-state-authority)和[结束原因裁决规则](#finish-reason-priority)处理。取消不代表 GPU 已停止访问或资源已归还，仍须遵循[请求收尾规则](#nonblocking-cleanup)。两条路径见[图 21](#fig-cancel-target)。
 
@@ -1159,7 +1159,7 @@ sequenceDiagram
 **保留 `DELETE /v1/requests/{request_id}`，按单次提交异步取消。** Python 服务先核对目标，再将取消事件绑定到该次提交的内部 UUID。接口受理后返回 HTTP 202，无需等待 GPU 完成在途计算或归还资源。
 
 - **旧客户端只传外部 ID。** 能唯一确定提交时沿用原入口。若外部 ID 已复用且无法区分目标，返回 409，提示补充本次提交的唯一标识。即使当前只有一个同名请求在运行，也不能据此认定它就是目标。见 [TP-04S3a](../../project/TODO.md#tp-04s3a)。
-- **客户端携带唯一标识。** 服务入口核对该标识与外部 ID 是否指向同一次提交。查不到匹配记录时，禁止退回到只按外部 ID 查找当前请求。标识的具体字段及排队、生成期间的交付方式在接口实现时细化。见 [TP-04S3](../../project/TODO.md#tp-04s3)。
+- **客户端携带唯一标识。** 服务入口核对该标识与外部 ID 是否指向同一次提交。查不到匹配记录时，禁止退回到只按外部 ID 查找当前请求。[HTTP 入口](IMPLEMENTATION_PLAN.md#http-cancellation)通过响应头 `X-Submission-ID` 返回本次 UUID。支持中间响应的客户端可在提交时设置 `X-Request-Receipt: 1`，在排队期间通过 HTTP 102 获得两个标识。主动取消时将提交标识放入同名请求头。见 [TP-04S3](../../project/TODO.md#tp-04s3)。
 
 | 主动取消时的情况 | HTTP 响应 | 服务端处理 |
 | --- | --- | --- |
@@ -1452,7 +1452,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:536](../../tools/weaveinfer/util.py#L536)。[入口检查 qwen3_process_server.py:204](../../tools/weaveinfer/qwen3_process_server.py#L204)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
+**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:538](../../tools/weaveinfer/util.py#L538)。[入口检查 qwen3_process_server.py:293](../../tools/weaveinfer/qwen3_process_server.py#L293)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:554](../../tools/weaveinfer/qwen3_process_server.py#L554)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
 
 <a id="continuous-batching"></a>
 
@@ -3240,7 +3240,7 @@ flowchart TD
 
 **同一推理副本内，A 的生成过程不得阻塞 B 的提交、接收和调度。** B 通过入队检查后，即使本轮资源不足也能进入等待队列。何时加入计算批次由调度器决定。见[图 62](#fig-session-concurrency)。
 
-普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:507](../../tools/weaveinfer/qwen3_process_session.py#L507)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:456](../../tools/weaveinfer/qwen3_process_server.py#L456)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
+普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:507](../../tools/weaveinfer/qwen3_process_session.py#L507)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:554](../../tools/weaveinfer/qwen3_process_server.py#L554)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
 
 1. **保留常驻进程和模型权重。** 同一副本复用已启动的 C++ 协调进程、GPU Worker 和已加载权重。普通请求结束时只[回收该请求的资源](#request-kv-cleanup)。见 [TP-04L3q](../../project/TODO.md#tp-04l3q)。
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。
@@ -6657,7 +6657,7 @@ flowchart TD
 | --- | --- | --- |
 | [入口与排队](#entry-queue-boundary) | Python 服务[校验优先级与权限](#priority-validation)，按[未结束请求总数](#entry-request-limit)限流并转发。各副本独立排队和准入，抢占后[保留首次入队序号](#preemption-requeue)，空闲时[通过条件变量等待事件或到期](#scheduler-wakeup) | 验证并发限流、名额归还、等待前后事件不遗漏及定时唤醒。入口 Token 总量限流留作扩展 |
 | [队首阻塞与等待保护](#head-of-line) | 每轮默认最多向后检查 8 个请求，设为 0 关闭有限跳过。[等待保护](#request-starvation)独立生效，默认阈值为 5 秒，可配置 | 验证[等待保护的触发边界](../../project/TODO.md#tp-04l9a)和搜索边界，并[对比四种搜索上限](../../project/TODO.md#tp-04l8c) |
-| [错误与取消](#cancel-interface-details) | 按单次提交异步取消，兼容旧入口，重复取消幂等处理。[确认 KV 容量超限时返回 HTTP 400](#kv-rejection-next) | 唯一标识的字段与交付方式，验证[外部 ID 复用后的取消响应](#fig-cancel-target) |
+| [错误与取消](#cancel-interface-details) | 按单次提交异步取消，兼容旧入口，重复取消幂等处理。[确认 KV 容量超限时返回 HTTP 400](#kv-rejection-next) | 联调[外部 ID 复用后的取消响应](#fig-cancel-target) |
 | [分块与抢占](#dynamic-prefill) | 按执行器上报的限制选择[合法中间块和尾块](#prefill-chunk-limits)，保留未抢占请求的执行阶段，正式抢占后[默认重算缺失部分](#preemption-resume) | 验证对齐边界、短尾块与跨轮续算。单独评估[整请求 Swap 的适用条件与开销](#preemption-swap) |
 | [启动显存规划](#startup-memory-plan) | 默认按[每卡总显存的 90%](#startup-memory-utilization)规划。按[在线与离线档位](#startup-batch-defaults)选初值，[保障单请求最大服务上下文](#startup-cache-capacity)，采用[首个满足约束且通过预热的组合](#startup-parameter-selection)，显式上限冲突时报错 | 验证实际预热峰值、调整顺序和停止条件。动态安全余量、默认档位优化及多组参数自动调优单独评估 |
 | [公共显存管理](#unified-gpu-memory-manager) | 每卡独立管理，保留各专用池和直接分配路径 | 单独评估[混合注意力统一缓存池](#hybrid-cache-pool) |

@@ -66,7 +66,11 @@ def http_case(directory, mode, session, row):
             expected = str(math.ceil(job.deadline * 1_000_000_000)) if mode != "legacy" else None
         require(message.get("deadline_ns") == expected, "service changed original deadline")
         if mode == "cancel":
-            require(call(server, "A", method="DELETE")[0] == 202, "explicit cancellation failed")
+            require(job.internal_uuid == message["uuid"], "coordinator received a different UUID")
+            require(call(server, "A", method="DELETE", headers={"X-Submission-ID": "0" * 32})[0] == 404,
+                    "unmatched submission cancelled")
+            require(call(server, "A", method="DELETE", headers={"X-Submission-ID": message["uuid"]})[0] == 202,
+                    "explicit cancellation failed")
         status, response = first.result(timeout=6)
         row.update(status_code=status, response=response, original_deadline=expected)
         require(status == (499 if mode == "cancel" else 504), str(response))

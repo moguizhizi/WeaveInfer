@@ -173,6 +173,10 @@ elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
     runner=run_http_admission.py
+elif [[ ${1:-} == --http-cancellation-only ]]; then
+    shift
+    name=http_cancellation
+    runner=run_http_cancellation.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

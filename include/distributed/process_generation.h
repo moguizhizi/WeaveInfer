@@ -123,7 +123,7 @@ struct GenerationBackend {
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
     /** 常驻服务初始化时交接排队、到期与取消事件。整组回执校验前不能使用任何已恢复状态。 */
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> beginAsync;
-    /** 多卡常驻路径借用本轮已核算的其他请求。入队时复制两条指令，完成通知覆盖两次组内通信。 */
+    /** 多卡常驻路径借用独立请求和可选的从零重算首块。入队时复制两条指令，完成通知覆盖两次组内通信。 */
     std::function<std::future<RestoreBatchReply>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                                  std::shared_ptr<WorkerReceipt>)> restoreBatchAsync;
 };
@@ -303,9 +303,10 @@ private:
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
     /** 校验整组控制回执，成功后才更新公共共享页数。 */
     void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply);
-    /** 恢复时提前执行已有的独立批次，执行过的行从待提交列表移除，保留本轮原有扣账。 */
-    ExecutorReply BeginRound(const ExecutorCommand &begin, const GenerationEvents &events,
-                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders);
+    /** 确认重新分配和可独立执行的首批，返回空值表示本轮已经提交了该请求的重算首块。 */
+    std::optional<ExecutorReply> BeginRound(uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
+                                            std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,
+                                            GenerationBudget &room, const AdmissionRoom &available);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
     void FinishRound(const GenerationEvents &events);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

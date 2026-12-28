@@ -203,30 +203,27 @@ public:
      * @param opening 仅兼容协议的首次整段 Prefill 同时建立上下文，此时还没有分配回执。
      */
     void Submitted(const ExecutorCommand &cmd, bool opening = false) {
-        Require(State::Running);
-        CheckKey(cmd.key);
-        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || ahead || cmd.start != progress.planned || !cmd.count ||
-            cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
-            throw std::logic_error("invalid generation range");
-
-        const uint32_t end = cmd.start + cmd.count;
-        const bool prefill = cmd.start < prefillEnd;
-        // 历史重算不重新采样，末段只预测尚未生成的下一步。
-        const auto step = end < prefillEnd ? 0 : end - promptLength + 1;
-        if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-            (prefill ? end > prefillEnd : cmd.count != 1))
-            throw std::logic_error("invalid generation step");
         if (opening) {
-            if (phase || cmd.start || key.generation != 1 || end != promptLength || cmd.prompt.size() != promptLength)
+            if (phase || cmd.start || key.generation != 1 || cmd.count != promptLength || cmd.prompt.size() != promptLength)
                 throw std::logic_error("invalid opening prefill");
-        } else if (!current && phase != cmd.phase) {
+        } else if ((!current && phase != cmd.phase) || (current && !phase && key.generation > 1)) {
             throw std::logic_error("inactive generation phase");
         }
+        RecordRange(cmd);
+    }
 
-        const Range range{cmd.start, end, cmd.step, cmd.phase};
-        if (current) ahead = range;
-        else current = range;
-        progress.planned = range.end;
+    /**
+     * 登记随多卡重新分配提交的重算首块。只记录在途范围，不提前确认资源或进入执行阶段。
+     * @param begin 本次已登记在途的全部分配，后续按卡确认实际占用。
+     * @param cmd 仅允许从零开始的首段历史。任何待恢复的前缀都必须先等共同确认。
+     */
+    void SubmittedRecompute(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
+        if (!IsRecomputeStart(begin, cmd) || phase || current || resources.size() < 2 ||
+            begin.prompt.size() != prefillEnd || begin.step != progress.generated ||
+            !std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.pending && entry.status == Resource::Unallocated;
+            })) throw std::logic_error("invalid pending recompute");
+        RecordRange(cmd);
     }
 
     /**
@@ -240,6 +237,9 @@ public:
         if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || !cmd.count || uint64_t(cmd.start) + cmd.count != end)
             throw std::logic_error("invalid completed range");
         if (state != State::Running || end <= progress.computed) return false;
+        // 重算首块允许先登记在途范围。各卡占用未齐时，不能把本卡完成当作整组进度。
+        if (key.generation > 1 && !cmd.start && (!phase || !AllInUse()))
+            throw std::logic_error("unconfirmed recompute allocation");
         if (!current || current->start != cmd.start || current->end != end ||
             current->step != cmd.step || current->phase != cmd.phase || (phase && phase != cmd.phase))
             throw std::logic_error("unmatched forward completion");
@@ -370,6 +370,30 @@ private:
         bool pending{}; ///< 发出初始化前置位，收到分配结果或隔离时清除。期间禁止结束请求。
         bool resumeReady{}; ///< 每次抢占清空，核对原资源仍可使用及进度匹配后置位，仅重新准入时读取。
     };
+
+    /**
+     * 校验同一代的连续输入和采样位置，全部通过后再登记当前段或提前一段。
+     * @param cmd 执行阶段或首块提交条件已核实的指令。非法范围不改变已登记的进度。
+     */
+    void RecordRange(const ExecutorCommand &cmd) {
+        Require(State::Running);
+        CheckKey(cmd.key);
+        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || ahead || cmd.start != progress.planned || !cmd.count ||
+            cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
+            throw std::logic_error("invalid generation range");
+
+        const uint32_t end = cmd.start + cmd.count;
+        const bool prefill = cmd.start < prefillEnd;
+        // 历史重算不重新采样，末段只预测尚未生成的下一步。
+        const auto step = end < prefillEnd ? 0 : end - promptLength + 1;
+        if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+            (prefill ? end > prefillEnd : cmd.count != 1))
+            throw std::logic_error("invalid generation step");
+        const Range range{cmd.start, end, cmd.step, cmd.phase};
+        if (current) ahead = range;
+        else current = range;
+        progress.planned = range.end;
+    }
 
     /** 优先级与协议枚举值独立，只有同一次裁决的事件才比较大小。 */
     static int Priority(FinishReason event) {

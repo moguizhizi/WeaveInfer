@@ -419,26 +419,26 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 } // namespace
 
 /**
- * 先发送全组恢复指令，再按本卡成功回执的到达顺序发送独立批次。两帧在每条连接中严格有序。
- * 不使用恢复请求的前缀。所有卡收到相同的独立批次，后续集合通信自然遵循既有依赖。
+ * 先发送全组初始化指令，再按本卡成功回执的到达顺序发送批次。两帧在每条连接中严格有序。
+ * 只有从零重算才可包含重新分配的请求。所有卡收到相同的批次，后续集合通信自然遵循既有依赖。
  * @param watch 通信线程借用的同组连接和退出监听，本次调用不会转移句柄。
  * @param sequence 上一次下发的指令号。本次独占后续两个序号，错误时不得复用。
  * @param timeout 每条指令的时限。第二条从第一张卡开始接收该指令时计时。
- * @param begin 需要重新准入并尝试恢复前缀的请求。
- * @param peers 已具备输入和资源的独立请求，只允许非诊断批次。
+ * @param begin 需要重新准入的请求。
+ * @param plans 已就绪的独立请求和可选的重算首块，只允许非诊断批次。
  * @return 两份完整的逐卡核对结果。任一卡失败都由调用方隔离，不能只补发给部分卡。
  */
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
-                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &peers) {
+                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans) {
     if (watch.workers.size() < 2 || sequence > UINT64_MAX - 2 || begin.op != ExecutorOp::BeginRequest ||
-        begin.key.generation < 2 || !begin.restoreLimit || begin.guard ||
-        std::any_of(peers.begin(), peers.end(), [&](const auto &cmd) {
-            return cmd.trace || cmd.key.uuid == begin.key.uuid;
+        begin.key.generation < 2 || begin.guard ||
+        std::any_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+            return cmd.trace || (cmd.key.uuid == begin.key.uuid && !IsRecomputeStart(begin, cmd));
         })) throw std::invalid_argument("invalid independent restore batch");
 
     // 两次编码均须在首次发送之前完成，不能让计划错误留下半次事务。
     Message init{Kind::ExecutorCommand, watch.session, sequence + 1, EncodeCommand(begin)};
-    Message batch{Kind::ExecutorCommand, watch.session, sequence + 2, EncodePlans(peers)};
+    Message batch{Kind::ExecutorCommand, watch.session, sequence + 2, EncodePlans(plans)};
     sequence = batch.sequence;
     watch.sequence = init.sequence;
     const auto initDeadline = Clock::now() + timeout;
@@ -457,7 +457,7 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
     auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t, const Message &message) {
         Validate(message, Kind::ExecutorReply, watch.session, batch.sequence);
     });
-    return {std::move(result), DecodeGroupPlanReplies(peers, completed, watch.workers.size())};
+    return {std::move(result), DecodeGroupPlanReplies(plans, completed, watch.workers.size())};
 }
 
 bool TestReplyPressure() {
@@ -1485,18 +1485,18 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
 /**
  * 同一通信线程独占恢复与独立批次的两个序号，确保中间不会插入心跳或其他控制帧。
  * @param begin 已登记在途的重新准入请求。
- * @param peers 已提交的独立批次，不含恢复请求。
+ * @param plans 已提交的批次，不依赖待恢复的前缀。
  * @param receipt 服务事件交接凭据。异常和正常返回均只发布一次。
  * @return 两帧完成后的结果。部分发送或回执异常时隔离当前组。
  */
 std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
-        ExecutorCommand begin, std::vector<ExecutorCommand> peers, std::shared_ptr<WorkerReceipt> receipt) {
-    return impl->Submit([this, begin = std::move(begin), peers = std::move(peers)] {
+        ExecutorCommand begin, std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
+    return impl->Submit([this, begin = std::move(begin), plans = std::move(plans)] {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() < 2)
             throw std::logic_error("restore batch requires a ready TP group");
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,
-                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, peers);
+                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans);
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);

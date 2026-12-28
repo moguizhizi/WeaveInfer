@@ -138,32 +138,73 @@ void ProcessGeneration::SubmitRow(Waiting &item, const ExecutorCommand &cmd) {
 }
 
 /**
- * 恢复和其他已就绪的请求使用两条普通指令。只有后一条允许在组内确认前执行。
+ * 本卡确认重新分配后即可接收本地任务。依赖共同前缀的请求仍须等待全组恢复确认。
+ * @param order 本次申请资源的请求在运行集合中的键。
  * @param begin 初始化指令，重算时仍沿用原 UUID 和原采样步。
  * @param events 控制线程借用的服务事件回调。
- * @param commands 本轮已核算的独立计划，成功执行后清除，不能随恢复请求再次下发。
+ * @param commands 已核算的独立计划。随初始化下发的行只扣账和提交一次。
  * @param orders 按提交顺序关联运行集合，与计划一同消费。
- * @return 核对后的初始化应答。通信或计算失败时整组隔离，不重试。
+ * @param room 本轮共享预算，只有确定从零重算才在此扣除首块。
+ * @param available 当前请求能用的首块预算，已尊重其他请求的等待保护。
+ * @return 待安排首块的初始化应答。空值表示已经提交重算首块，失败则隔离整组。
  */
-ExecutorReply ProcessGeneration::BeginRound(const ExecutorCommand &begin, const GenerationEvents &events,
-                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders) {
+std::optional<ExecutorReply> ProcessGeneration::BeginRound(
+        uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
+        std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,
+        GenerationBudget &room, const AdmissionRoom &available) {
+    auto &item = running.at(order);
+    auto &request = item.request;
+    auto allocated = [&] {
+        for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
+    };
+    auto initialize = [&] {
+        auto init = Control(begin, events);
+        allocated();
+        return init;
+    };
+    const bool recompute = !begin.restoreLimit;
     if (!backend.restoreBatchAsync || !events.wait || backend.ranks < 2 || begin.key.generation < 2 ||
-        !begin.restoreLimit || commands.empty()) return Control(begin, events);
+        (!recompute && commands.empty())) return initialize();
 
     // 诊断拆帧或已有撤销时，保留原来逐行复核和退回未提交预算的路径。
     for (size_t i = 0; i < commands.size(); ++i) {
-        if (commands[i].trace || Stopped(running.at(orders.at(i)), events)) return Control(begin, events);
+        if (commands[i].trace || Stopped(running.at(orders.at(i)), events)) return initialize();
     }
-    for (size_t i = 0; i < commands.size(); ++i) SubmitRow(running.at(orders[i]), commands[i]);
+    if (recompute) {
+        if (Stopped(item, events)) return initialize();
+        auto first = PlanGenerationStep(request, room.Allowance(0, available), events.trace && events.trace(item.sequence));
+        if (first.trace) return initialize();
+        room.Debit(0, first.count, begin.capacity, true);
+        commands.push_back(std::move(first));
+        orders.push_back(order);
+    }
+    for (size_t i = 0; i < commands.size(); ++i) {
+        if (orders[i] == order) {
+            request.SubmittedRecompute(begin, commands[i]);
+            TraceCounts("submit", request, commands[i]);
+        } else SubmitRow(running.at(orders[i]), commands[i]);
+    }
 
     auto receipt = std::make_shared<WorkerReceipt>(events.wake);
     auto pending = backend.restoreBatchAsync(begin, commands, receipt);
     Await(events, *receipt);
     auto result = pending.get();
     ConfirmControl(begin, result.initialization);
-    AcceptRound(events, commands, orders, result.peers, false, false);
+    allocated();
+    if (recompute) {
+        // 即使期间已取消，首块也已发出。保留本轮开销，丢弃迟到结果并按本代正常归还。
+        if (events.budget) {
+            events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
+            events.budget(BudgetPoint::Planned, item.sequence, room.Available());
+        }
+        if (!Stopped(item, events)) {
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(begin.key, rank, Phase::Prefill);
+        }
+    }
+    AcceptRound(events, commands, orders, result.batch, false, false);
     commands.clear();
     orders.clear();
+    if (recompute) return std::nullopt;
     return std::move(result.initialization);
 }
 
@@ -282,6 +323,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             item.admission = ++lastAdmission;
             auto &request = item.request;
             request.Admit();
+            item.result.restoredTokens = 0; // 只记录本代已确认的恢复位置。
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
                                              item.options.Sampling());
@@ -300,16 +342,16 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - 1));
             }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
-            const auto init = BeginRound(begin, events, commands, selected);
-            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
-            if (init.computed) room.Restore(init.computed, init.sharedPages, available);
+            const auto init = BeginRound(order, begin, events, commands, selected, room, available);
+            if (!init) return true;
+            if (init->computed) room.Restore(init->computed, init->sharedPages, available);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
             if (Stopped(item, events)) {
                 room.HoldCancelledAdmission();
                 return true;
             }
-            item.result.restoredTokens = init.computed;
-            if (init.computed) request.Restored(begin.key, init.computed);
+            item.result.restoredTokens = init->computed;
+            if (init->computed) request.Restored(begin.key, init->computed);
             plan(order, &available, nullptr);
             return true;
         }, lastOrder);

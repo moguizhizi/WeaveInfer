@@ -100,8 +100,8 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
     };
     backend.beginAsync = backend.releaseAsync;
     if (backend.ranks > 1) {
-        backend.restoreBatchAsync = [&group](const auto &begin, const auto &peers, auto receipt) {
-            return group.ExecuteRestoreBatchAsync(begin, peers, std::move(receipt));
+        backend.restoreBatchAsync = [&group](const auto &begin, const auto &plans, auto receipt) {
+            return group.ExecuteRestoreBatchAsync(begin, plans, std::move(receipt));
         };
     }
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {

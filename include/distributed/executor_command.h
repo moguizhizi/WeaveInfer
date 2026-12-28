@@ -68,6 +68,20 @@ struct ExecutorCommand {
 };
 
 /**
+ * 检查本代初始化和首个重算分块是否可以在同一条连接上连续下发。
+ * @param begin 抢占后重新分配，必须明确从零重算，不能包含任何待协商的恢复范围。
+ * @param cmd 同一代的首块，只在覆盖所有历史位置时允许产生下一步新输出。
+ * @return 两条指令在身份、输入范围与采样步号上相容。完整帧校验仍由协议层执行。
+ */
+inline bool IsRecomputeStart(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
+    return begin.op == ExecutorOp::BeginRequest && begin.key.generation > 1 && !begin.restoreLimit &&
+           !begin.restorePages && !begin.guard && begin.step < begin.prompt.size() &&
+           cmd.op == ExecutorOp::ExecuteBatch && cmd.key == begin.key && !cmd.release && !cmd.trace &&
+           cmd.phase == Phase::Prefill && !cmd.start && cmd.count && cmd.count <= begin.prompt.size() &&
+           cmd.step == (cmd.count == begin.prompt.size() ? begin.step + 1 : 0);
+}
+
+/**
  * 协调进程提交前发现的单请求计划错误。持有值拷贝，脱离原批次后仍能定位故障代次。
  * 仅当整个批次尚未发送且身份唯一时使用。不能据此重试已提交的工作。
  */
@@ -144,11 +158,11 @@ struct ExecutorReply {
 };
 
 /**
- * 通信线程交给调度器的一次多卡恢复及独立批次的结果。两帧分别校验，不改变线上消息布局。
+ * 通信线程交给调度器的一次多卡重新准入及首批计算的结果。两帧分别校验，不改变线上消息布局。
  * 只有两次组内通信都已确认才发布，失败时由进程组隔离，禁止重放可能已经计算的行。
  */
 struct RestoreBatchReply {
     ExecutorReply initialization;       ///< 恢复请求的新代次、位置和资源核对结果，不能替代其他请求的回执。
-    std::vector<ExecutorReply> peers;    ///< 原计划顺序下其他请求的实际进度和采样结果，不包含正在恢复的 UUID。
+    std::vector<ExecutorReply> batch;    ///< 原计划顺序下的计算结果。仅从零重算时允许包含新代次的首块。
 };
 }

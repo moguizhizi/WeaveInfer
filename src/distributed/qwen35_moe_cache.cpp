@@ -259,6 +259,13 @@ Occupancy Cache::Query(const RequestKey &key, ContextRef context) const {
             slot.stage != Stage::Idle && slot.stage != Stage::Failed};
 }
 
+std::vector<int> Cache::RetirementPages(const RequestKey &key, ContextRef context) const {
+    const auto &slot = impl->Find(key, context);
+    if (slot.stage != Stage::Idle && slot.stage != Stage::Failed)
+        throw std::logic_error("MoE pages not safe to retire");
+    return slot.pages.front();
+}
+
 KVView Cache::KV(const BatchItem &item, size_t state) const {
     const auto &slot = impl->Match(item, Stage::Writing);
     if (state >= impl->pools.size() / 2) throw std::out_of_range("invalid MoE KV layer");

@@ -3,6 +3,7 @@
 #include "executor_protocol.h"
 #include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
+#include "qwen35_moe_executor.h"
 #include "worker_collective.h"
 #include "worker_cuda.h"
 #include <cuda_runtime_api.h>
@@ -14,13 +15,15 @@ using sync_worker::Require;
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
 struct ExecutorWorker::Startup {
+    std::shared_ptr<qwen35_moe::Prepared> moe; ///< MoE 独立读取索引，仅交给同目录的单卡加载。
     qwen35::DenseReader dense; ///< Qwen3.5 稠密文本的单次读取器，其他架构不得借用。
 };
 
 std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParams &hint) {
-    if (hint.modelType != "qwen3_5") throw std::invalid_argument("unsupported startup model type");
     auto startup = std::make_shared<Startup>();
-    startup->dense = qwen35::PrepareDense(hint);
+    if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
+    else if (hint.modelType == "qwen3_5_moe") startup->moe = qwen35_moe::Prepare(hint);
+    else throw std::invalid_argument("unsupported startup model type");
     return startup;
 }
 
@@ -29,6 +32,8 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
     : parallel(parallel), comm(comm), graphRequested(graph), graphPadding(padding), group(parallel, comm),
       memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
+    if (!host && !graph && parallel.world == 1)
+        qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
         if (!parallel.rank) sampleTraceDir = dir;
         const auto *trace = std::getenv("WEAVEINFER_TRACE_VOCAB_SHARDS");

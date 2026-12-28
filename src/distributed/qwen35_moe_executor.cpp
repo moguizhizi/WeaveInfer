@@ -1,0 +1,452 @@
+#include "qwen35_moe_executor.h"
+#include "qwen35_moe_forward.h"
+#include "distributed/startup_schedule.h"
+#include "distributed/kv_page_demand.h"
+#include "worker_cuda.h"
+#include "release_history.h"
+#include "worker_memory.h"
+#include <algorithm>
+#include <limits>
+
+namespace weaveinfer::distributed::qwen35_moe {
+namespace {
+using Code = ExecutorCode;
+using Scope = ErrorScope;
+constexpr uint32_t pageSize = 128;
+constexpr uint32_t positions = 2048;
+constexpr uint32_t minimumPages = positions / pageSize;
+constexpr const char *contextPool = "qwen35_moe.context";
+constexpr const char *pagePool = "qwen35_moe.page";
+
+/** 本卡活动请求。输入只读，进度仅在本轮的全部设备操作成功之后发布。 */
+struct Request {
+    RequestKey key;          ///< 引擎内部 UUID 和本次资源代次。
+    ContextRef context;      ///< 由本次模型加载的槽表签发。
+    TokenBufferRef prompt;   ///< 含抢占前已接受的历史，重算期仍按 Prefill 输入。
+    uint32_t capacity;       ///< 当前代次允许写入的位置数上限。
+    uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
+};
+
+/** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
+struct Runtime {
+    CudaMemoryDriver driver;                ///< 只操作本 Worker 已绑定设备。
+    Model model;                            ///< 本次加载的所有权重和逐层执行参数。
+    ModelInfo info;                         ///< 已发布能力及容量，加载完成后不变。
+    CacheStorage storage{};                 ///< 当前实际的三个常驻池字节数。
+    std::unique_ptr<Cache> cache;           ///< 归属卡请求槽和物理页。
+    std::unique_ptr<BatchIndex> index;      ///< 唯一在途批次的行及状态映射。
+    std::map<RequestId, Request> active;    ///< 按 UUID 找本卡上下文，操作前另查代次。
+    cudaStream_t stream = cudaStreamPerThread; ///< 绑定 Worker 执行线程，采样后由同一线程续算。
+    cublasHandle_t blas = nullptr;          ///< 仅在本流使用的投影句柄。
+    cudaEvent_t done = nullptr;             ///< 本轮全部写入和错误标记回读的结束事件。
+    uint32_t *status = nullptr;             ///< 锁页主机错误标记，事件完成后才能读取。
+    uint8_t *workspace = nullptr;           ///< 前向工作区、分数和错误标记的唯一底层分配。
+    size_t scratch = 0;                     ///< 预检通过的前向最大字节数，向上对齐至 256。
+    size_t scores = 0;                      ///< 本卡分数缓冲区可容纳的 FP32 元素总数。
+    uint32_t chunk = 0;                     ///< 单请求每次追加的最大输入长度。
+    bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
+    bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
+
+    Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader)
+        : driver(p.parallel.device),
+          model(loader, p.parallel.device, nullptr, 2, SIZE_MAX, p.options.modelStorageLimit) {}
+
+    ~Runtime() {
+        if (pending || isolated) cudaStreamSynchronize(stream);
+        if (done) cudaEventDestroy(done);
+        if (blas) cublasDestroy(blas);
+        if (workspace) cudaFree(workspace);
+        if (status) cudaFreeHost(status);
+    }
+
+    float *Logits() const { return reinterpret_cast<float *>(workspace + scratch); }
+    uint32_t *Failure() const { return reinterpret_cast<uint32_t *>(Logits() + scores); }
+
+    /** 在所有可恢复的主机预检查之后，才允许给本轮请求写入状态。 */
+    void Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens) {
+        driver.CheckDevice();
+        cache->Reserve(items);
+        pending = true;
+        for (const auto &item : items) cache->Start(item, stream);
+        index->Prepare(items, stream, &tokens);
+        Forward(model, *index, index->Rows(), blas, workspace, scratch, Logits(), scores, Failure());
+        RequireWorkerCuda(cudaMemcpyAsync(status, Failure(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
+                          "read MoE batch status");
+        for (const auto &item : items) cache->Record(item);
+        RequireWorkerCuda(cudaEventRecord(done, stream), "record MoE batch completion");
+    }
+
+    /** 由 Worker 轮询一次。未完成不阻塞，设备异常或标记异常均禁止推进请求。 */
+    bool Poll(const std::vector<BatchItem> &items) {
+        const auto rc = cudaEventQuery(done);
+        if (rc == cudaErrorNotReady) return false;
+        RequireWorkerCuda(rc, "check MoE batch completion");
+        for (const auto &item : items)
+            if (!cache->Complete(item, !*status)) throw std::logic_error("missing MoE slot event");
+        if (*status) throw std::runtime_error("invalid MoE input or nonfinite output");
+        pending = false;
+        return true;
+    }
+
+    /** 用与推理相同的前向执行一条短请求。同步只发生在加载预热，预热请求不进入活动表。 */
+    void Warmup(const LoadParams &p, const Qwen35MoeShardPlan &plan) {
+        const auto &c = model.Config();
+        if (c.positions < positions || c.vocab > 1u << 24)
+            throw std::invalid_argument("unsupported MoE positions or vocabulary");
+        chunk = p.options.prefillLimit ? p.options.prefillLimit : positions;
+        const auto slots = uint32_t(p.limits.slots);
+        const auto rows = slots * chunk;
+        info.modelType = p.modelType;
+        info.vocabSize = info.vocabCount = c.vocab;
+        info.capacity = p.limits;
+        info.enabled = {"text", "greedy", "chunked_prefill", "preempt_release"};
+        info.weightBytes = model.WeightBytes();
+        info.layerPlanId = "qwen3_5_moe:";
+        for (const auto &layer : c.layers) {
+            info.layerPlanId += layer.full ? 'F' : 'L';
+            info.layerPlanId += layer.denseWidth ? 'D' : 'S';
+        }
+        for (const auto &tensor : plan.tensors)
+            info.weights.insert(info.weights.end(), tensor.slices.begin(), tensor.slices.end());
+
+        const auto per = Cache::Storage(c, pageSize, 1, 1);
+        info.convolution.perSlot = per.convolution;
+        info.recurrent.perSlot = per.recurrent;
+        storage = Cache::Storage(c, pageSize, minimumPages, slots);
+        const auto budget = p.options.modelStorageLimit;
+        auto room = budget;
+        auto charge = [&](uint64_t bytes, bool fixed) {
+            if (bytes > room) throw WarmupCapacityError("insufficient MoE startup capacity", fixed && slots > 1);
+            room -= bytes;
+        };
+        charge(model.WeightBytes(), true);
+        charge(storage.convolution, true);
+        charge(storage.recurrent, true);
+        charge(storage.kvPool, true);
+        const auto need = ForwardBytes(model, rows);
+        if (need > SIZE_MAX - 255) throw std::overflow_error("MoE scratch alignment");
+        scratch = (need + 255) & ~size_t(255);
+        scores = size_t(slots) * c.vocab;
+        const auto io = scores * sizeof(float) + sizeof(uint32_t);
+        charge(io, true);
+        charge(scratch, false);
+
+        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("MoE BLAS initialization failed");
+        RequireWorkerCuda(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "MoE batch event");
+        RequireWorkerCuda(cudaMallocHost(reinterpret_cast<void **>(&status), sizeof(uint32_t)), "MoE status");
+        workspace = static_cast<uint8_t *>(driver.Allocate(scratch + io));
+        cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, minimumPages, slots, budget);
+        index = std::make_unique<BatchIndex>(*cache, rows);
+        charge(index->DeviceBytes(), false);
+        WarmupMemory sample{};
+        sample.weights = model.WeightBytes();
+        sample.activeState = sample.states = storage.convolution + storage.recurrent;
+        sample.kv = storage.kvPool;
+        sample.vocab = c.vocab;
+        auto observe = [&] {
+            const auto d = driver.Info();
+            sample.total = d.total;
+            sample.minFree = sample.samples ? std::min<uint64_t>(d.free, sample.minFree) : d.free;
+            ++sample.samples;
+        };
+
+        BatchItem item{};
+        item.key.uuid[0] = 1;
+        item.key.generation = 1;
+        item.context = cache->Acquire(item.key, positions);
+        item.count = 1;
+        item.sampleStep = 1;
+        observe();
+        Start({item}, {0});
+        observe();
+        RequireWorkerCuda(cudaEventSynchronize(done), "warm up MoE forward");
+        if (!Poll({item})) throw std::logic_error("missing MoE warmup");
+        cache->Release(item.key, item.context);
+        observe();
+        if (p.options.recordWarmup) p.options.recordWarmup(sample);
+        if (!p.options.kvBudget || slots == 1) return;
+
+        // 基础索引和两个状态池已经常驻。只从预热占用中扣回现有 KV 数据。
+        const auto available = p.options.kvBudget(model.WeightBytes(), 0, storage.kvPool);
+        const auto local = std::min<uint64_t>(available, room + storage.kvPool);
+        if (local < storage.kvPool) throw WarmupCapacityError("insufficient MoE base KV capacity");
+        const auto more = (local - storage.kvPool) / (per.kvPool + c.fullLayers * sizeof(Page));
+        if (!more) return;
+
+        // 仅实例尚未发布且预热流完成时允许扩池，不能让新旧两套同时驻留。
+        const auto pages = uint32_t(std::min<uint64_t>(minimumPages * slots, minimumPages + more));
+        index.reset();
+        cache.reset();
+        storage = Cache::Storage(c, pageSize, pages, slots);
+        cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, pages, slots, budget);
+        index = std::make_unique<BatchIndex>(*cache, rows);
+        info.capacity.pages = pages;
+    }
+};
+
+/** 单卡文本模型执行器。异步前向只有一个写入批次，各请求独立维护位置和代次。 */
+class Executor final : public IModelExecutor {
+    std::shared_ptr<Prepared> prepared;  ///< 同一 Worker 预读的可选索引，首次匹配后消费。
+    std::shared_ptr<Runtime> runtime;    ///< 已发布的运行环境，卸载前确认无使用者。
+    ReleaseHistory released;            ///< 本实例的历史回执，仅保存主机元数据。
+
+    /** 核对已确认的上一次采样步。按实际持有的本卡页返回回执，历史重放不再次操作缓存。 */
+    Result<ReleaseInfo> Retire(RequestKey key, std::optional<ReleasePoint> point) {
+        if (auto receipt = released.Find(key)) {
+            if (point && !(point == receipt->preempt))
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "conflicting MoE release", key};
+            return receipt->info;
+        }
+        if (!runtime || runtime->isolated)
+            return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable", key};
+        auto &r = *runtime;
+        const auto it = r.active.find(key.uuid);
+        if (it == r.active.end())
+            return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown MoE request", key};
+        const auto &req = it->second;
+        if (!(req.key == key))
+            return ExecutorError{Code::GENERATION_MISMATCH, Scope::Request, "stale MoE release", key};
+        try {
+            const auto held = r.cache->Query(key, req.context);
+            if (held.busy) return ExecutorError{Code::BUSY, Scope::Request, "MoE request in flight", key};
+            if (point && (point->computed != held.completed || point->accepted != req.step - 1))
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "wrong MoE release boundary", key};
+
+            ReleaseInfo info{key, {{contextPool, req.context}}, {}};
+            for (const auto page : r.cache->RetirementPages(key, req.context))
+                info.returned.push_back({pagePool, uint64_t(page)});
+            r.cache->Release(key, req.context);
+            r.active.erase(it);
+            if (!released.Remember(info, point)) throw std::runtime_error("duplicate MoE receipt");
+            return info;
+        } catch (const std::exception &error) {
+            r.isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, error.what(), key};
+        }
+    }
+
+    /** 校验整个计划后再预留。预检失败保持原批次无写入，提交后失败隔离整卡。 */
+    Result<BatchSubmission> Submit(BatchInput input) {
+        auto &r = *runtime;
+        const auto slots = r.info.capacity.slots;
+        if (input.items.empty() || input.items.size() > slots || r.pending || runtime.use_count() != 1)
+            return ExecutorError{Code::BUSY, Scope::Batch, "invalid or busy MoE batch"};
+        std::set<ContextRef> owners;
+        std::vector<uint32_t> tokens;
+        LogitsView scores;
+        scores.stride = scores.vocabCount = r.info.vocabSize;
+        BatchReport report;
+        const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
+        uint64_t demand = 0;
+        for (const auto &item : input.items) {
+            const auto it = r.active.find(item.key.uuid);
+            if (it == r.active.end())
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown MoE batch request", item.key};
+            const auto &req = it->second;
+            const uint64_t end = uint64_t(item.start) + item.count;
+            const auto length = req.prompt->size();
+            const bool prefill = item.start < length;
+            if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
+                item.offset != tokens.size() || !item.count || end > req.capacity || !item.pageMap.empty() ||
+                item.draftCount || item.prepareDraft || item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+                (prefill && (item.count > r.chunk || end > length || item.decodeToken || item.decodeId)) ||
+                (!prefill && (item.count != 1 || !item.decodeToken ||
+                              (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
+                item.sampleStep.has_value() != (end >= length) ||
+                (item.sampleStep && *item.sampleStep != req.step) ||
+                r.cache->Query(req.key, req.context).completed != item.start)
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
+
+            if (prefill) tokens.insert(tokens.end(), req.prompt->begin() + item.start, req.prompt->begin() + end);
+            else tokens.push_back(UINT32_MAX);
+            ItemProgress progress{};
+            progress.start = item.start;
+            progress.count = item.count;
+            progress.allocated.pages = limit.Additional(item.start, item.count);
+            demand += progress.allocated.pages;
+            if (item.sampleStep) {
+                progress.logitsRow = uint32_t(scores.rows.size());
+                scores.rows.push_back({item.key, *item.sampleStep});
+            }
+            report.items.emplace_back(item.key, std::move(progress));
+        }
+        if (demand > r.cache->ReadyPages())
+            return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
+
+        std::optional<LogitsView> output;
+        if (!scores.rows.empty()) {
+            scores.buffer.data = std::shared_ptr<const void>(runtime, r.Logits());
+            scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
+            output.emplace(std::move(scores));
+        }
+        r.Start(input.items, tokens);
+        Completion<BatchReport> complete([held = runtime, items = std::move(input.items), report = std::move(report)]()
+            mutable -> std::optional<Result<BatchReport>> {
+            try {
+                if (!held->Poll(items)) return std::nullopt;
+                for (const auto &item : items)
+                    if (item.sampleStep) ++held->active.at(item.key.uuid).step;
+                return std::move(report);
+            } catch (const std::exception &e) {
+                held->isolated = true;
+                return ExecutorError{Code::COMPUTE_FAILED, Scope::Worker, e.what()};
+            }
+        });
+        return BatchSubmission{std::move(output), std::move(complete)};
+    }
+
+public:
+    explicit Executor(std::shared_ptr<Prepared> startup) : prepared(std::move(startup)) {}
+
+    Result<ModelInfo> LoadModel(const LoadParams &p) override {
+        if (runtime) return ExecutorError{Code::BUSY, Scope::Worker, "MoE model already loaded"};
+        if (p.modelType != "qwen3_5_moe" || p.parallel.world != 1 || p.parallel.rank || p.parallel.device < 0 ||
+            p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
+            p.limits.bytes || p.options.graph || p.options.precision != "float16" || p.options.prefixCache ||
+            p.options.snapshotPages || p.options.snapshotTokens || p.options.mtp || p.options.pageSize != pageSize ||
+            p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires single GPU Qwen3.5 MoE FP16 eager"};
+        for (const auto &feature : p.required)
+            if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
+                feature != "preempt_release")
+                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
+        try {
+            auto loader = prepared && prepared->directory == p.modelDir ? std::move(prepared->loader) : nullptr;
+            if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, 0, 1);
+            auto next = std::make_shared<Runtime>(p, *loader);
+            next->Warmup(p, loader->Plan());
+            ModelInfo response = next->info;
+            runtime = std::move(next);
+            return response;
+        } catch (const WarmupCapacityError &e) {
+            return ExecutorError{e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
+        } catch (const std::exception &e) {
+            return ExecutorError{Code::LOAD_FAILED, Scope::Worker, e.what()};
+        }
+    }
+
+    Completion<BeginInfo> BeginRequest(BeginParams p) override {
+        const auto reject = [&](Code code, const char *reason) {
+            return Completion<BeginInfo>(ExecutorError{code, Scope::Request, reason, p.key});
+        };
+        if (!runtime || runtime->isolated) return reject(Code::NOT_READY, "MoE model unavailable");
+        auto &r = *runtime;
+        if (p.positionBegin || p.retryPrefix || p.restore || p.cancelled)
+            return reject(Code::UNSUPPORTED, "MoE requires original input or recomputed history");
+        if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
+            p.input->size() > p.capacityTokens || p.capacityTokens > positions || p.accepted >= p.input->size() ||
+            (p.accepted && p.key.generation == 1) ||
+            std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= r.info.vocabSize; }))
+            return reject(Code::INVALID_ARGUMENT, "invalid MoE request");
+        if (r.active.count(p.key.uuid) || released.AlreadyReleased(p.key))
+            return reject(Code::REQUEST_EXISTS, "duplicate MoE request");
+        if (r.active.size() >= r.info.capacity.slots) return reject(Code::BUSY, "no free MoE slot");
+
+        try {
+            BeginInfo info{p.key, 0, 0, {0, 1, 0}, false, contextPool};
+            info.context = r.cache->Acquire(p.key, p.capacityTokens);
+            try {
+                r.active.emplace(p.key.uuid, Request{p.key, info.context, std::move(p.input), p.capacityTokens, p.accepted + 1});
+                return Completion<BeginInfo>(std::move(info));
+            } catch (...) {
+                r.active.erase(p.key.uuid);
+                r.cache->Release(p.key, info.context);
+                throw;
+            }
+        } catch (const std::exception &e) {
+            return Completion<BeginInfo>(ExecutorError{Code::INTERNAL_ERROR, Scope::Worker, e.what(), p.key});
+        }
+    }
+
+    Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
+        if (!runtime || runtime->isolated) return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable"};
+        if (input.localTokens || input.tokens.data || input.tokens.bytes || input.tokens.wait ||
+            input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition || input.graphRows)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE input"};
+        if (input.release) {
+            if (!input.items.empty()) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "mixed MoE release"};
+            auto result = Retire(input.release->key, input.release->point);
+            if (auto *error = std::get_if<ExecutorError>(&result)) return *error;
+            BatchReport report;
+            report.release = std::get<ReleaseInfo>(std::move(result));
+            return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
+        }
+        try {
+            return Submit(std::move(input));
+        } catch (const std::exception &e) {
+            runtime->isolated = true;
+            return ExecutorError{Code::COMPUTE_FAILED, Scope::Worker, e.what()};
+        }
+    }
+
+    Completion<ReleaseInfo> EndRequest(EndParams p) override {
+        if (p.reason == FinishReason::NONE)
+            return Completion<ReleaseInfo>(ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing reason", p.key});
+        return Completion<ReleaseInfo>(Retire(p.key, std::nullopt));
+    }
+
+    Result<StateSnapshot> QueryState(const StateQuery &p) const override {
+        StateSnapshot state{};
+        state.loaded = bool(runtime);
+        if (!runtime || runtime->isolated) {
+            if (!runtime && p.scope == QueryScope::Model && !p.uuid && !p.generation && !p.cacheStorage) return state;
+            return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable"};
+        }
+        auto &r = *runtime;
+        if (p.scope == QueryScope::Request) {
+            if (!p.uuid || *p.uuid == RequestId{} || (p.generation && !*p.generation) || p.cacheStorage)
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid MoE request query"};
+            const auto it = r.active.find(*p.uuid);
+            const RequestKey asked{*p.uuid, p.generation.value_or(0)};
+            if (it == r.active.end())
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown MoE request", asked};
+            const auto key = it->second.key;
+            if (p.generation && !(key == asked))
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale MoE query", asked};
+            const auto held = r.cache->Query(key, it->second.context);
+            state.request = RequestProgress{key, held.completed};
+            state.usage = ResourceUsage{held.pages, 1, 0};
+        } else {
+            if (p.uuid || p.generation || (p.cacheStorage && p.scope != QueryScope::Resources))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "unexpected MoE query key"};
+            if (p.scope == QueryScope::Resources)
+                state.usage = ResourceUsage{r.info.capacity.pages - r.cache->ReadyPages(), r.active.size(), 0};
+            if (p.cacheStorage) state.storage = r.storage;
+        }
+        return state;
+    }
+
+    Result<ClearInfo> ClearCache(const ClearParams &) override {
+        return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "MoE prefix cache disabled"};
+    }
+
+    Result<Done> UnloadModel() override {
+        if (runtime && runtime->isolated)
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "MoE resources isolated"};
+        if (runtime && (runtime->pending || !runtime->active.empty() || runtime.use_count() != 1))
+            return ExecutorError{Code::BUSY, Scope::Worker, "MoE model in use"};
+        released.Clear();
+        runtime.reset();
+        return Done{};
+    }
+};
+
+} // namespace
+
+std::shared_ptr<Prepared> Prepare(const LoadParams &hint) {
+    if (hint.modelType != "qwen3_5_moe" || hint.parallel.world != 1 || hint.parallel.rank)
+        throw std::invalid_argument("unsupported MoE startup");
+    auto prepared = std::make_shared<Prepared>();
+    prepared->directory = hint.modelDir;
+    prepared->loader = std::make_unique<Qwen35MoeShardLoader>(hint.modelDir, 0, 1);
+    return prepared;
+}
+
+void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared) {
+    registry.Register("qwen3_5_moe", [prepared = std::move(prepared)] {
+        return std::make_unique<Executor>(prepared);
+    });
+}
+
+} // namespace weaveinfer::distributed::qwen35_moe

@@ -64,6 +64,8 @@ public:
     uint32_t ReadyPages() const;
     /** 核实代次和上下文再读取占用。 */
     Occupancy Query(const RequestKey &key, ContextRef context) const;
+    /** 在安全回收前复制逻辑页标识，首个 K 池的页号唯一代表一组分层页。 */
+    std::vector<int> RetirementPages(const RequestKey &key, ContextRef context) const;
     /** 只在提交期借用该请求拥有的全注意力页，参数为全注意力内部层号。 */
     KVView KV(const BatchItem &item, size_t state) const;
     /** 只在提交期借用成对的线性状态，参数为线性注意力内部层号。 */

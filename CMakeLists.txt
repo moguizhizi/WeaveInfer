@@ -983,6 +983,7 @@ if (BUILD_PROCESS_TP)
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
             src/distributed/qwen35_moe_model.cpp src/distributed/qwen35_moe_cache.cpp
             src/distributed/qwen35_moe_block.cu src/distributed/qwen35_moe_full.cu
+            src/distributed/qwen35_moe_linear.cu
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)

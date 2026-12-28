@@ -2808,3 +2808,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - Python [文本入口](../../tools/weaveinfer/process_tp.py) 在 Qwen3.5 稠密或 MoE 执行器声明多请求能力后，分别保护输入分词、增量解码和最终解码。等待原生回执、消费流及回收线程时均不持有分词器锁。解码进度、队列与取消信号由单个流持有，旧单请求协议保留整次调用的互斥。
 - Python [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py) 将同一专家组的请求按各自 UUID 和截止时间直接转交。C++ 协调器负责选卡和生成计划，CUDA C++ 与 NCCL 的设备执行路径保持原有职责。
 - [并发回归](../../test/distributed/run_expert_concurrency.py) 通过 `--expert-concurrency-only --fixtures-only` 启动，覆盖单卡稠密和 MoE EP2、EP4 文本请求。HTTP 用例在环回地址验证 JSON、SSE、取消和并发限制。模拟进程收到两项后才逆序回复，第二项先收尾后核对第一项的占页。未执行设备计算。
+
+<a id="tp-moe-ep-native"></a>
+
+### 7.136 专家组常驻并发与逐卡生成证据
+
+- C++ [进程组](../../src/distributed/process_group.cpp) 沿用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`。在绑定或归还获得确认后记录内部 UUID、代次、归属卡和资源数。整批核对后按指令序号记录各卡通信行数、本地请求数、输入起止位置、生成步和实际页数，包含零请求的参与卡。
+- C++ [Worker](../../src/distributed/executor_worker.cpp) 沿用 `WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR` 保存 CUDA C++ 实际采样行。普通 TP 仅根卡保存，EP 各卡在文件名中附带物理 Rank，避免本地上下文编号重叠。默认不开启诊断。NCCL 专家通信、采样及回执协议不变。
+- Python [判读入口](../../test/distributed/run_expert_native.py) 选择 `--expert-native-only`。模拟模式检查判读器。设备模式使用已有构建和微型权重，EP2、EP4 分别验证 load 与 round_robin。通过正式工厂并发提交两个跨页输入，再在原组逐个独立运行。核对批次确实跨卡、空闲卡参与、占用和释放、上下文隔离、流式及最终 Token。按请求使用 exact、top5、top5_near_tie 三级判定。设备实测和性能验证分别保留。

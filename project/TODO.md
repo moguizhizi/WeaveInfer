@@ -1059,8 +1059,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AN3](#tp-04an3) | [18.2 按资源调整预测数量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认可逐请求动态缩小，待实现 | 待验证 | 未验收 | 按[第 18.4 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget)核对 Token 余量、KV 页、临时快照容量及执行器上限 |
 | [TP-04AN4](#tp-04an4) | [18.2 Qwen3.5 链式预测](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认由执行器按顺序预测，待实现 | 待验证 | 未验收 | 核对后续候选使用前一步的预测结果和相应隐藏状态 |
 | [TP-04AN5](#tp-04an5) | [18.2 主模型批量验证](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认一次验证前向，待实现 | 待验证 | 未验收 | 核对每个请求的 K 个候选与 K+1 个验证位置逐一对应 |
-| [TP-04AN6](#tp-04an6) | [18.2 贪心采样的接受与输出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认严格匹配连续前缀，待实现 | 待验证 | 未验收 | 覆盖首个拒绝、中途拒绝和全部接受，核对替换或额外输出 |
-| [TP-04AN7](#tp-04an7) | [18.2 MTP 逐 Token 停止](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认沿用普通生成的停止规则，待实现 | 待验证 | 未验收 | 核对 EOS、指定停止 Token、输出及上下文长度限制 |
+| [TP-04AN6](#tp-04an6) | [18.2 贪心采样的接受与输出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 公共贪心验证与回执已编码，待接入模型预测和缓存回退 | 待验证 | 未验收 | 覆盖首个拒绝、中途拒绝和全部接受，核对替换或额外输出 |
+| [TP-04AN6a](#tp-04an6a) | [贪心验证与进度回执主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-greedy-output) | 已接入 C++ 检查与 Python 启动器 | 待编译运行 0/30 | 未验收 | 核对连续接受、跨页回退、混排、停止和多卡应答拒绝 |
+| [TP-04AN7](#tp-04an7) | [18.2 MTP 逐 Token 停止](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 公共验证行按停止 ID 截断，协调端核对长度并逐个交付，待设备联调 | 待验证 | 未验收 | 核对 EOS、指定停止 Token、输出及上下文长度限制 |
 | [TP-04AN8](#tp-04an8) | [18.2 MTP 随机采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认保持目标分布，具体算法待评估 | 待确定验证方案 | 未验收 | 评估接受和拒绝后的补采样对主模型目标分布的影响 |
 | [TP-04AO1](#tp-04ao1) | [18.3 MTP 有效输入前缀](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 首个或中途拒绝时，缓存止于最后一个有效输入 |
 | [TP-04AO2](#tp-04ao2) | [18.3 全部接受时保留缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已确认，待实现 | 待验证 | 未验收 | 无需回退或重算，额外输出留作下一轮输入 |
@@ -5099,6 +5100,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04an6"></a>
 
 **TP-04AN6｜贪心采样的接受与输出**　2026-12-26 用户在[第 18.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认贪心采样只接受严格匹配的连续前缀。使用[图 114](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-verification)中的四个候选，在未触发停止条件时分别核对输出 F、A B F 和 A B C D E。首次不匹配后不得再采用依赖错误前缀的结果，已输出的 X 不重复提交。
+
+<a id="tp-04an6a"></a>
+
+**TP-04AN6a｜验证行的主机检查**　通过 --mtp-output-only 驱动正式 C++ Worker 完成流程、批次回执和请求生命周期。检查接受数量、精确输出、保留位置、请求代次及错误类别。采样选择和恢复回调使用固定输入，不能据此判定真实 GPU 预测或回退通过。
 
 <a id="tp-04an7"></a>
 

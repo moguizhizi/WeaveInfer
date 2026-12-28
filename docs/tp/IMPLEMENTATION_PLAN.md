@@ -2509,3 +2509,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 批次协议](../../src/distributed/executor_protocol.h)保留 ExecuteBatch 原有行顺序、请求代次及位置。含预测时追加 MVR1，逐行给出候选数 K。预填充和普通解码行填零，整批没有预测时省略扩展。验证行的主模型位置数须为 K+1，步号对应首个待提交输出。禁止误用普通解码图或提前提交未知起点的续算。
 - [C++ 进程组](../../src/distributed/process_group.cpp)在下发前核实本次加载的共同上限。[Worker](../../src/distributed/executor_worker.cpp)重新核对本卡能力，[批次输入](../../src/distributed/executor_batch.h)按 UUID、代次和位置找到本地上一步结果槽，按验证位置累加偏移。随机候选接受规则尚待确认，当前计划只允许贪心验证。执行器未声明预测能力时不会收到验证行。
 - [C++ 主机检查器](../../test/distributed/mtp_plan_check.cpp)通过[Python 启动器](../../test/distributed/run_mtp_plan.py)的 --mtp-plan-only 运行，核对混排、换序、普通帧兼容及非法计划拒绝。见 [TP-04AM4a](../../project/TODO.md#tp-04am4a)。此项验证计划传递到执行器的输入边界，候选生成、批量验证及结果回传单列。
+
+<a id="mtp-greedy-output"></a>
+
+### 7.101 贪心验证、缓存提交与逐 Token 交付
+
+- [C++ 模型接口](../../include/distributed/model_executor.h)由执行器提供 K 个全局候选 ID、主模型 K+1 行分数及本卡前缀提交回调。所有参与卡须使用一致的候选序列。模型负责实际缓存恢复和归还，回调返回恢复后的总占用。
+- [C++ Worker](../../src/distributed/executor_batch.h)在采样前核对整批行号、步号、代次和验证页增量。严格接受连续匹配的前缀，首次不同采用主模型结果，全部匹配时再取一行，遇到停止 ID 立即终止本请求。整批采样及通信检查通过后才提交各项缓存。回退或占用确认失败禁止发布进度。
+- [C++ 批次回执](../../src/distributed/executor_protocol.h)按验证行附加 VMR1，核对起点、候选数、实际保留长度与匹配数。末个 ID 沿用普通结果字段，仅根卡额外发送此前的有效输出。[请求生命周期](../../include/distributed/request_lifecycle.h)将计划上界收缩至实际保留区间，[协调端](../../src/distributed/generation_round.cpp)核对停止边界并逐个交付。普通行线格式不变。
+- [C++ 主机检查器](../../test/distributed/mtp_output_check.cpp)配合 [Python 运行器](../../test/distributed/run_mtp_output.py)的 --mtp-output-only，构造确定的分数选择及缓存回调，核验跨页、混排、停止位置、故障和多卡回执。见 [TP-04AN6a](../../project/TODO.md#tp-04an6a)。调度扩展、真实设备候选预测与混合缓存快照另行验证。

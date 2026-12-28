@@ -5367,7 +5367,7 @@ flowchart TD
 
 稠密模型和 MoE 模型继续使用[各自的适配器和执行器](#model-version-isolation)，共用[权重加载模块](#weight-loading)。
 
-1. **普通 DP 各副本独立加载。** 每个副本合计持有完整模型，副本内部沿用已确认的 TP 切分与复制规则。TP=1 时每个副本加载完整权重。TP>1 时输入 Embedding 与 LM Head 按[第 15.6 节](#lm-head-layout)在副本内切分，每个副本独立覆盖全部有效词表行。见[图 103](#fig-dp-weights)和 [TP-04AH](../../project/TODO.md#tp-04ah)。
+1. **普通 DP 各副本独立加载。** 每个副本合计持有完整模型，副本内部沿用已确认的 TP 切分与复制规则。TP=1 时每个副本加载完整权重。TP>1 时输入 Embedding 与 LM Head 按[第 15.6 节](#lm-head-layout)在副本内切分，每个副本独立覆盖全部有效词表行。见[图 103](#fig-dp-weights)和 [TP-04AH](../../project/TODO.md#tp-04ah)。稠密副本的[进程入口和分组核验](IMPLEMENTATION_PLAN.md#dense-dp)与实际权重验收分别记录。
 2. **Attention DP/EP 在 TP=1 时，每张卡完整复制除路由专家以外的所有权重。** 包括输入 Embedding、全注意力、线性注意力、归一化、路由器、LM Head，以及模型配置中存在的稠密 MLP、共享专家和共享专家门控。输入查表和输出投影在请求归属卡完成。见 [TP-04AH1](../../project/TODO.md#tp-04ah1)。
 3. **路由专家按编号取余分配。** 沿用现有分配策略，每层路由专家的归属为 `ep_rank = expert_id % ep_size`。编号从 0 开始，结果是 EP 组内的 Rank。每个路由专家由一个 Rank 持有完整权重。共享专家不参与取余。见[图 104](#fig-ep-weights)和 [TP-04C4c](../../project/TODO.md#tp-04c4c)。
 4. **请求和缓存保持本卡归属。** 模型路由器为每个 Token 选择专家，按专家归属执行计算。仅在专家计算需要时交换 Token 隐藏状态、路由信息和计算结果，归属卡接收并合并所需结果后继续执行。请求上下文、KV Cache、卷积历史和递归状态均留在归属卡。见 [TP-04C4d](../../project/TODO.md#tp-04c4d) 和 [TP-04C4e](../../project/TODO.md#tp-04c4e)。

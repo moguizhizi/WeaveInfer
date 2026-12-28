@@ -1934,3 +1934,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 常驻服务](../../tools/src/tp_generate.cpp)在握手时给出各卡容量。订阅后首批立即反馈，后续运行事件相隔至少 100 毫秒，最多 4095 次，结束事件另发。使用[已有 JSON 写队列](../../tools/src/tp_generation_queue.h)，不新增全组查询。版本 2 的 complete 只结束该请求的事件流，free_pages 包含可回收空间，不能取代准入预算。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)按请求校验事件顺序，[协议校验](../../tools/weaveinfer/tp_load.py)核对最小容量、各卡有效占用一致和最大压力。[Python 副本池](../../tools/weaveinfer/process_dp.py)按会话和接收时刻过滤迟到回调。兼容协议仍要求完成时完全空闲。
 - [Python 模拟](../../test/distributed/run_resident_load.py)由 --resident-load-only --fixtures-only 启动。验收分为[负载协议](../../project/TODO.md#tp-04aha)与[原生页核算](../../project/TODO.md#tp-04ahb)，后者需单独核实原生执行和资源归还。
+
+<a id="dense-dp"></a>
+
+### 7.36 Qwen3.5 稠密普通 DP 入口与分组
+
+- [Python 模型工厂](../../tools/weaveinfer/util.py)按[普通 DP 设备规划](../../tools/weaveinfer/parallel_config.py)拆分有序逻辑卡号。[副本池](../../tools/weaveinfer/process_dp.py)逐组发起启动，核对模型配置、组内 TP 规模、常驻批处理、容量、取消和流式能力，默认负载策略另需版本 2 页统计。任何副本首次启动失败均关闭整个池。重建仅替换失联组。
+- [Python TP 适配器](../../tools/weaveinfer/process_tp.py)沿用文本配置和真实设备顺序，按分配的设备列表启动独立的 [C++ 协调器](../../tools/src/tp_generate.cpp)。组内复用 [Qwen3.5 C++ 执行器](../../src/distributed/qwen35_executor.cpp)及其 CUDA 计算路径，组间不交换权重和 KV。未改动算子、MoE 入口或默认后端。
+- [启动与请求模拟](../../test/distributed/run_qwen35_dp.py)使用 --qwen35-dp-only --fixtures-only，核对[入口与分组](../../project/TODO.md#tp-04ahc)。真实加载另需核对[逐副本分片覆盖](../../project/TODO.md#tp-04ah)和实际生成。策略适用范围见[普通 DP 说明](../dp/README.md)。

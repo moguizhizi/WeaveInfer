@@ -8,6 +8,7 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace weaveinfer::distributed;
@@ -185,6 +186,105 @@ void Exercise(ProcessGeneration &engine, size_t world, uint32_t target, bool fau
     if (fault || !cancelled || finished.size() != 3 || engine.RunningCount() || engine.NextWaiting() ||
         engine.ActivePages()) throw std::runtime_error("unfinished cancellation");
 }
+
+/**
+ * 在首个输出已交付后分别交接隔离、取消和超时，推迟第二轮原事务的异常。
+ * @param mode 同次唤醒时错误优先，较早确认的原因不可被后续故障覆盖。
+ * @param world 模拟参与卡数。以正常协议完成首轮，故障轮不得发布额外输出。
+ */
+void FaultOrder(const std::string &mode, size_t world) {
+    const bool timed = mode == "lost_timeout" || mode == "timeout_first" || mode == "lost_both";
+    const bool earlier = mode == "cancel_first" || mode == "timeout_first";
+    const bool recover = mode != "lost_no_restart";
+    const std::string expected = earlier ? (timed ? "timeout" : "cancelled") : "error";
+    bool failed = false, cancelled = false, delivered = false, expiredWaiting = false;
+    size_t frames = 0, wakes = 0;
+    std::vector<uint32_t> output;
+    std::function<void()> complete;
+    auto backend = Host(world, "none", complete);
+    backend.batchAsync = [&, submit = backend.batchAsync](const Plans &plans, auto receipt) {
+        if (++frames == 1) return submit(plans, receipt);
+        if (frames != 2 || plans.size() != 1 || plans[0].step != 2 || complete)
+            throw std::runtime_error("unexpected fault frame");
+        auto pending = std::make_shared<std::promise<Results>>();
+        complete = [pending, receipt] {
+            pending->set_exception(std::make_exception_ptr(std::runtime_error("lost worker")));
+            receipt->Publish();
+        };
+        return pending->get_future();
+    };
+
+    ProcessGeneration old(backend, "host", "text", 128, 0.9, {1, 512});
+    GenerationOptions options;
+    options.maxNewTokens = 4;
+    const auto limit = timed ? Clock::now() + std::chrono::milliseconds(300) : Clock::time_point::max();
+    old.Enqueue(1, Id(1), {1, 2}, options, RequestPriority{}, limit);
+    GenerationEvents events;
+    events.wake = std::make_shared<SchedulerWake>();
+    events.groupFailed = [&] { return failed; };
+    if (recover) events.noOutput = [](uint32_t) { return false; };
+    events.cancelled = [&](uint32_t id) { return id == 1 && cancelled; };
+    events.wait = [&](const WorkerReceipt &receipt, auto until) {
+        if (frames == 2 && !wakes) {
+            if (until != limit || output != std::vector<uint32_t>{5})
+                throw std::runtime_error("lost prior output or deadline");
+            if (timed) std::this_thread::sleep_until(limit);
+            // 已交接的无资源请求仍按自身截止时间结束。
+            old.Enqueue(2, Id(2), {2}, options, RequestPriority{}, Clock::now());
+            failed = !earlier;
+            cancelled = !timed || mode == "lost_both";
+            ++wakes;
+            return false;
+        }
+        if (frames == 2) {
+            if (until != Clock::time_point::max() || !expiredWaiting || delivered || !complete)
+                throw std::runtime_error("stale deadline or lost transaction");
+            failed = true;
+            if (wakes++ == 1) return false;
+        }
+        auto publish = std::move(complete);
+        complete = {};
+        publish();
+        std::unique_lock<std::mutex> lock(events.wake->mutex);
+        return receipt.Ready(lock);
+    };
+    events.token = [&](uint32_t, uint32_t token, const auto &) { output.push_back(token); };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (id == 2 && !expiredWaiting && !result.admitted && result.finishReason == "timeout" &&
+            result.tokenIds.empty() && !error.empty()) {
+            expiredWaiting = true;
+            return;
+        }
+        if (id != 1 || delivered || failed || error.empty() || result.finishReason != expected ||
+            result.tokenIds != output || result.interruptedGeneration != (earlier ? 0u : 1u) ||
+            result.cleanupGeneration != (earlier ? 1u : 0u))
+            throw std::runtime_error("incorrect fault handoff");
+        delivered = true;
+    };
+
+    old.Advance(events);
+    try {
+        old.Advance(events);
+        throw std::runtime_error("accepted worker failure");
+    } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) != "lost worker") throw;
+    }
+    if (frames != 2 || wakes != 3 || delivered || complete || !expiredWaiting ||
+        output != std::vector<uint32_t>{5} || old.Interrupted() != recover)
+        throw std::runtime_error("invalid fault boundary");
+    if (!recover) return;
+
+    const auto snapshot = old.RecoveryRequests();
+    if (snapshot.size() != 1 || snapshot[0].sequence != 1 || snapshot[0].generated != 1 ||
+        snapshot[0].kind != (earlier ? "cleanup" : "interrupted") || snapshot[0].finishReason != expected)
+        throw std::runtime_error("changed original stop reason");
+    failed = false;
+    ProcessGeneration next(backend, "host", "text", 128, 0.9, {1, 512});
+    next.RecoverFrom(old, events);
+    if (!delivered || frames != 2 || next.NextWaiting() || next.RunningCount())
+        throw std::runtime_error("missing handoff or duplicate submission");
+    next.Unload();
+}
 } // namespace
 
 /** 主机检查可控故障，设备模式另在同一组上执行两个未取消请求的独立对照。 */
@@ -195,6 +295,11 @@ int main(int argc, char **argv) {
         const auto target = uint32_t(std::stoul(argv[3]));
         const std::string fault = argv[4];
         if ((world != 2 && world != 4) || target < 1 || target > 3) throw std::invalid_argument("case parameters");
+        if (argc == 5 && fault == "race") {
+            FaultOrder(argv[1], world);
+            std::cout << "CHECKED " << argv[1] << ' ' << world << '\n';
+            return 0;
+        }
         if (fault != "none" && ((fault != "missing" && fault != "pages") || target != 3))
             throw std::invalid_argument("invalid host failure");
         std::function<void()> complete;

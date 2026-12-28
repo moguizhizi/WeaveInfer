@@ -13,6 +13,7 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 HOST = ("first", "middle", "last", "four", "missing", "pages")
+RACES = ("lost_cancel", "lost_timeout", "lost_both", "cancel_first", "timeout_first", "lost_no_restart")
 DEVICE = ("gpu_first", "gpu_middle", "gpu_last", "gpu_four")
 SAMPLES = ("samples", "missing_discard", "third_sample", "swapped_peer", "bad_solo")
 BAD = ("early", "no_growth", "no_rank", "duplicate_rank", "stale", "wrong_owner", "wrong_step",
@@ -26,7 +27,7 @@ BATCH = "WEAVEINFER_GENERATION_BATCH"
 def params(name):
     """/** 确定当前组规模和取消位置。损坏回执放在末行，便于发现提前交付的同伴结果。 */"""
     mode = name.removeprefix("gpu_")
-    return (4 if mode == "four" else 2), {"first": 1, "last": 3, "missing": 3, "pages": 3}.get(mode, 2)
+    return (4 if mode in ("four", "lost_both", "cancel_first") else 2), {"first": 1, "last": 3, "missing": 3, "pages": 3}.get(mode, 2)
 
 
 def identity(i):
@@ -199,7 +200,7 @@ def probe(args, directory, row, *, peer=False):
     world, target = params(name)
     build = args.build.resolve()
     command = [str(build / "weaveinfer_tp_cancel_check"), name, str(world), str(target),
-               name if name in ("missing", "pages") else "none"]
+               "race" if name in RACES else name if name in ("missing", "pages") else "none"]
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1")
     if args.model:
         command += [str(build / "weaveinfer_tp_worker"), str(args.model.resolve())]
@@ -208,7 +209,11 @@ def probe(args, directory, row, *, peer=False):
                                      parse_json=False, environment=env)
     native["backend"] = f"process/tp{world}" if args.model else "process/host"
     require(native["status"] == "PASS", "native cancellation failed")
-    audit(name, (directory / f"{name}.stdout.log").read_text(), (directory / f"{name}.stderr.log").read_text(), row)
+    stdout = (directory / f"{name}.stdout.log").read_text()
+    if name in RACES:
+        require(stdout == f"CHECKED {name} {world}\n", "missing stop priority check")
+        return
+    audit(name, stdout, (directory / f"{name}.stderr.log").read_text(), row)
     if args.model:
         return (args.model.resolve(),)
 
@@ -224,5 +229,5 @@ def device(directory, model, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("多卡在途批次取消与同伴续算", HOST + BAD + SAMPLES, HOST, DEVICE, fixture, device,
+    raise SystemExit(run_suite("多卡在途批次取消与同伴续算", HOST + BAD + SAMPLES, HOST + RACES, DEVICE, fixture, device,
                                probe=probe, device_backend="process/TP2-TP4"))

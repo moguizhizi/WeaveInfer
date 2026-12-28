@@ -196,22 +196,25 @@ class ProcessDPModel:
                 raise ValueError("duplicate active DP UUID")
             snapshot = self.load_snapshot()
             candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
+            # 已预约但尚未取得执行位的队首同样占用副本。全部忙时仍在选定副本 FIFO 等待。
+            idle = [r for r in candidates if r not in self._busy and not self._queues[r]]
+            choices = idle or candidates
             scores = {}
             if self.routing == 'load':
                 rank = min(candidates, key=lambda item: snapshot[item]['score'])
             elif self.routing == 'prefix':
                 if request is None:
                     raise ValueError('prefix routing requires tokenized request')
-                scores = {rank: self._prefix_score(rank, request['token_ids']) for rank in candidates}
-                rank = max(candidates, key=lambda item: scores[item])
+                scores = {rank: self._prefix_score(rank, request['token_ids']) for rank in choices}
+                rank = max(choices, key=lambda item: scores[item])
             else:
-                rank = candidates[0]
+                rank = choices[0]
             self._next_rank = (self._next_rank + 1) % self.dp_size
             request_id, self._next_id = self._next_id, self._next_id + 1
             ticket = dict(owner=self, rank=rank, id=request_id, uuid=key, state='queued', started=started,
                           deadline=deadline, cancel=cancel_event, error=None, logged=False,
                           decision=dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
-                                        idle_ranks=[r for r in candidates if r not in self._busy],
+                                        idle_ranks=idle,
                                         estimated_reused_tokens=scores.get(rank), wait_ms=0.0))
             self._queues[rank].append(ticket)
             self._reservations[request_id] = ticket

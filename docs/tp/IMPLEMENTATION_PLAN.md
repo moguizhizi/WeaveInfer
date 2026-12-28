@@ -1788,3 +1788,20 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [文本请求准备](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 在调用模板或分词器前检查输入，避免模板忽略图片后仍产生正常文本。HTTP 已在消息校验时拒绝非文本输入。新增模型能力须在对应请求入口明确检查，未知可选名称不会自动开放新输入形式 |
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 17 例检查分片、能力帧、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。
+
+<a id="tp-control-retry"></a>
+
+### 7.25 归还和按卡查询的有界重试
+
+[进程组](../../include/distributed/process_group.h)提供异步指定卡查询，原同步入口仍可用。通信线程按连接完成本次事务，调用者只收到一次结果或异常。正常推理无需增加状态查询。重试仅对公共协议的普通归还和只读查询开放。每个操作可分别通过 C++ 启动配置 `releaseRetry`、`queryRetry` 指定间隔和补发次数，二者均为零时沿用原帧。总时限取本组 `operationTimeoutMs`，由首次发送起算。启用时总时限须短于 60 秒回收记录保留期，最后一次补发必须早于总截止时刻。设计中的 10 秒间隔、两次补发和 30 秒总时限仅用于评估。
+
+| 模块与技术 | 行为和边界 |
+| --- | --- |
+| [重试参数](../../include/distributed/control_retry.h)和[通信线程](../../src/distributed/process_group.cpp)，C++、非阻塞 Unix 流套接字 | 已确认的连接停止参与本次收发，继续监视进程退出。每次补发使用更大的指令序号，保留各卡读到的半帧。已到总时限、断连、帧损坏或进程退出时交给原故障路径，禁止恢复未确认资源额度 |
+| [回执记录](../../src/distributed/control_replay.h)和 [Worker 入口](../../tools/src/tp_worker.cpp)，C++ | 同一会话下的首发与补发都携带 RTY1、首次非零序号和原始控制体。重复帧须逐字节匹配。Worker 只执行一次，重取时返回原始回执，保留当时的共享引用和页数。下一事务到达同一连接后可以清除短期帧副本。模型内按代次保留的归还记录独立于该副本 |
+| [控制接收](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 任一次有效确认均可完成本卡操作。对其他已发送序号保留记录，无需在成功路径等齐重发应答。在后续单卡、整组或关闭操作中只消费同卡、同会话、已登记序号且内容一致的迟到副本。冲突或未知应答仍触发隔离。连接按序传输，后续事务的应答到达后可撤销之前的记录 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash 和[报告核对](../../test/distributed/run_control_retry.py)，Python | `--control-retry-only --fixtures-only` 独立检查 20 份模拟报告。缺失参与卡、额外发送、查询广播、错过时限或执行失败均不得判为成功 |
+| [主机连接检查](../../test/distributed/control_retry_check.cpp)，C++ | `--control-retry-only --build <已有产物目录>` 调用已构建的 `weaveinfer_control_retry_check`，16 例用四对 Unix 套接字覆盖丢失、先后顺序、截断到半帧再续读、断连及超时。其中一例按候选时限实际等待。另 11 例核对策略、只允许两种操作及拒绝冲突重放 |
+| [稠密多卡检查](../../test/distributed/qwen35_group_check.cpp)，C++ 与真实 GPU Worker | 对 TP2、TP4 显式使用候选配置，核对查询、未命中、归还和继续计算。正常回执成功不能证明丢失应答时的设备行为 |
+
+当前 Worker 同步提供最终归还结果。显式进行中反馈、同副本在等待确认期间跨事务交错执行独立计算和故障恢复后的状态核对仍需单独接入。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。

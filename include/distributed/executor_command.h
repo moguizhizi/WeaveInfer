@@ -259,6 +259,7 @@ struct ExecutorReply {
     uint32_t failedSample{}; ///< 零表示无批次采样故障。非零为失败请求在原计划中的一基序号，全批只允许收尾。
 
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
+    uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
 
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
@@ -267,6 +268,8 @@ struct ExecutorReply {
      * @return 普通行不含验证结果或验证行的长度、词表与占用均合法时为真。
      */
     bool ValidVerification(const ExecutorCommand &cmd, bool peer = false) const {
+        if (nextDraftLimit && (cmd.op != ExecutorOp::ExecuteBatch || !cmd.step || cmd.release ||
+                               failedSample || !rejectedInput.empty())) return false;
         if (!cmd.draftCount) return !verified;
         if (!verified || cmd.op != ExecutorOp::ExecuteBatch || cmd.phase != Phase::Decode || cmd.release ||
             !cmd.start || cmd.step < 2 || cmd.trace || uint64_t(cmd.draftCount) + 1 != cmd.count ||
@@ -289,7 +292,7 @@ struct ExecutorReply {
      * @return 仅在该代已完成本次输入、资源仍由原请求持有时返回真。
      */
     bool ValidFailedSample(const ExecutorCommand &cmd, size_t ranks) const {
-        return !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
+        return !nextDraftLimit && !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
                cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
                HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
@@ -310,7 +313,7 @@ struct ExecutorReply {
      * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
-        return !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
+        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
                !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&

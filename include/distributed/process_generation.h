@@ -286,6 +286,7 @@ private:
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
         uint32_t residentTokens{};    ///< 本代各卡已证实占页的输入位置数。迟到计算也计入，撤销未执行行不计，抢占归还后清零。
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
+        uint32_t nextDraftLimit{}; ///< 最近确认的预测额度，按请求代次保存。普通回执也须刷新，抢占后清零。
     };
     bool interrupted{}; ///< 仅在故障分类完成后置位，移交至新组时清除，旧会话始终禁止执行。
     AdmissionTicket::Clock::time_point interruptedAt{}; ///< 进入等待重建的时刻，用于累计可重算请求的等待时长。
@@ -344,7 +345,12 @@ private:
     /** 根据已确认进度生成本轮计划，只有末块和 Decode 才携带采样步号。 */
     ExecutorCommand Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const;
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
-    bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
+    bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{},
+             const GenerationOptions *options = nullptr);
+    void CheckPrediction(const ExecutorCommand &cmd, const ExecutorReply &reply,
+                         const GenerationOptions &options) const;
+    void ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+                           GenerationBudget &room) const;
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */

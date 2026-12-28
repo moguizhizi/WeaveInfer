@@ -97,6 +97,7 @@ inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 /** 仅在显式开启 MTP 时追加，位于可选分块上限之后、前缀配置之前。 */
 inline constexpr uint32_t kMtpLimit = 0x3150544d; // MTP1
+inline constexpr uint32_t kMtpReady = 0x3144524d; // MRD1，当前请求下一轮可用的本卡预测额度。
 inline constexpr uint32_t kMtpResult = 0x31524d56; // VMR1，前缀恢复后回传的验证范围与接受数。
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
@@ -632,6 +633,10 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         Put32(out, reply.verified->accepted);
         if (!rank) for (auto id : reply.verified->prefix) Put32(out, id);
     }
+    if (reply.nextDraftLimit) {
+        Put32(out, kMtpReady);
+        Put32(out, reply.nextDraftLimit);
+    }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
     if (reply.declinedPrefix) {
         if (cmd.op != ExecutorOp::BeginRequest || reply.declinedPrefix > cmd.restoreLimit ||
@@ -760,6 +765,11 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             for (uint32_t pos = cmd.start + 1; pos < reply.computed; ++pos) output.prefix.push_back(in.U32());
         }
         if (!reply.ValidVerification(cmd, rank != 0)) throw std::runtime_error("invalid mtp result");
+    }
+    if (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.step && in.HasTag() && in.NextIs(kMtpReady)) {
+        in.U32();
+        reply.nextDraftLimit = in.U32();
+        if (!reply.nextDraftLimit) throw std::runtime_error("invalid next mtp limit");
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
@@ -1304,6 +1314,7 @@ inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<Execu
                 (result.verified && (!item.verified || item.verified->accepted != result.verified->accepted)) ||
                 item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
                 throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
+            result.nextDraftLimit = std::min(result.nextDraftLimit, item.nextDraftLimit);
             MergeReadyPages(result, item);
             result.rankUsage.push_back(item.usage);
         }

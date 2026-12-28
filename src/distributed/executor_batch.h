@@ -22,6 +22,7 @@ struct ActiveRequest {
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
     bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
+    uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -306,7 +307,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             item.sampleStep = cmd.step;
         }
         if (cmd.draftCount) {
-            if (cmd.draftCount > mtpLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
+            if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
                 req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
                 throw std::runtime_error("unsupported worker mtp plan");
             item.draftCount = cmd.draftCount;
@@ -387,13 +388,14 @@ void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_
  * @param isolateSampling 仅独立多请求批次可在设备已同步且无共享缓存时报告非有限分数。
  * @param confirm 通信组本卡状态检查。前向完成后、最后一行采样完成后分别执行，单卡可省略。
  *                抛出异常即停止交付，禁止更新活动表或按可隔离故障回执。
+ * @param mtpLimit 已协商的本卡候选上限，禁止没有已对齐输入的请求声明下一步可预测。
  * @return 按原计划排列的应答。已隔离的采样故障只登记实际前向占用，不提交任何输出。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
                                        const std::optional<LogitsView> &logits,
                                        const VocabularyShard &vocab, Sample sample, bool isolateSampling = false,
-                                       const std::function<void()> &confirm = nullptr) {
+                                       const std::function<void()> &confirm = nullptr, uint32_t mtpLimit = 0) {
     const auto &items = submitted.items;
     // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
     size_t rows = 0;
@@ -453,6 +455,10 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
             isolateSampling = false;
+        if (progress.nextDraftLimit && (!item.sampleStep || !req.guard || req.sampling.temperature != 0 ||
+                                        progress.nextDraftLimit > mtpLimit))
+            throw std::runtime_error("invalid next mtp limit");
+        replies[i].nextDraftLimit = progress.nextDraftLimit;
         if (bool(progress.verification) != bool(item.draftCount))
             throw std::runtime_error("missing or unexpected verification");
         if (progress.verification) {
@@ -541,11 +547,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 throw std::runtime_error("unsafe batch sampling failure");
             replies[i].token = 0;
             replies[i].failedSample = failed;
+            replies[i].nextDraftLimit = 0;
         }
     }
     for (size_t i = 0; i < items.size(); ++i) {
         if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
+        req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
         if (failed) {

@@ -150,7 +150,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (cache && (backend.fusedPrefill || backend.residentPageTokens != 128 ||
                   !cache->Valid(backend.residentPageTokens)))
         throw std::invalid_argument("invalid generation prefix configuration");
-    if (mtp && (backend.fusedPrefill || backend.sample))
+    if (mtp && (!backend.batch || !backend.residentPageTokens || backend.fusedPrefill || backend.sample))
         throw std::invalid_argument("mtp requires the public GPU executor");
     prefix = cache;
     queue = AdmissionQueue(policy);
@@ -179,7 +179,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
         pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
                                 std::move(confirmed.rankKVPages));
-    if (budget.maxBatch > 1 && ResidentLimit().pages < budget.maxBatch)
+    if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
 }
 
@@ -333,7 +333,29 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
     return compute;
 }
 
-bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input) {
+/**
+ * 单请求和连续批处理共享的验证结果检查。拒绝越过停止词或长度边界的任何输出。
+ * @param cmd 原始生成段，验证步号对应首个候选位置。
+ * @param reply 合并后的参与卡回执，下一步额度按本代各卡最小值计算。
+ * @param options 客户端本次生成的固定参数。
+ */
+void ProcessGeneration::CheckPrediction(const ExecutorCommand &cmd, const ExecutorReply &reply,
+                                         const GenerationOptions &options) const {
+    if (!reply.ValidVerification(cmd) || cmd.draftCount > mtpLimit || reply.nextDraftLimit > mtpLimit ||
+        ((reply.verified || reply.nextDraftLimit) && options.temperature != 0))
+        throw std::runtime_error("invalid prediction capability or result");
+    if (!reply.verified) return;
+    const auto &ids = options.eosTokenIds;
+    auto stop = [&](uint32_t token) { return std::find(ids.begin(), ids.end(), token) != ids.end(); };
+    const auto &out = *reply.verified;
+    if (cmd.step > options.maxNewTokens || cmd.draftCount > options.maxNewTokens - cmd.step ||
+        std::any_of(out.prefix.begin(), out.prefix.end(), stop) ||
+        (out.accepted > out.prefix.size() && !stop(reply.token)))
+        throw std::runtime_error("invalid verified stop boundary");
+}
+
+bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &input,
+                            const GenerationOptions *options) {
     const bool batch = cmd.op == ExecutorOp::ExecuteBatch;
     const bool opening = batch && backend.fusedPrefill && !cmd.start;
     if (batch) {
@@ -348,7 +370,11 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     uncertain = true;
     std::optional<ExecutorReply> reply;
     try {
-        reply = backend.submit(cmd, input);
+        if (cmd.draftCount) {
+            auto result = backend.batch({cmd});
+            if (result.size() != 1) throw std::runtime_error("missing single verification result");
+            reply = std::move(result.front());
+        } else reply = backend.submit(cmd, input);
     } catch (const ModelBusy &busy) {
         if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
             busy.confirmedRanks == backend.ranks)
@@ -380,6 +406,7 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             (cmd.step && !backend.sample && reply->token >= reply->vocab) ||
             ((cmd.trace || (cmd.step && backend.sample)) && reply->logits.size() != reply->vocab))
             throw std::runtime_error("invalid generation progress or result");
+        if (options) CheckPrediction(cmd, *reply, *options);
         if (!last->ForwardCompleted(cmd, reply->computed))
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
@@ -498,6 +525,7 @@ void ProcessGeneration::Unload() {
     loaded = false;
     features.clear();
     rankFeatures.clear();
+    mtpLimit = 0;
     pools = {};
     readyPages.reset();
     safePages.reset();
@@ -661,6 +689,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
             auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
+            if (mtpLimit) begin.guard.emplace().eos = options.eosTokenIds;
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
                 begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
@@ -682,7 +711,15 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         while (request.Status() == RequestLifecycle::State::Running) {
             // 当前事务已确认。只允许控制线程在下一轮提交前修改等待队列。
             if (collect) collect();
-            const auto compute = Plan(prompt, capacity, trace);
+            auto compute = Plan(prompt, capacity, trace);
+            if (mtpLimit && compute.phase == Phase::Decode && !trace && confirmed.nextDraftLimit) {
+                auto room = NewBudget();
+                room.Hold(compute.start);
+                room.Debit(compute.start, 1, capacity, false, request.PrefillEnd());
+                compute.draftCount = room.ExtendDecode(compute.start, capacity,
+                                                       std::min(mtpLimit, confirmed.nextDraftLimit));
+                compute.count += compute.draftCount;
+            }
             const bool opening = backend.fusedPrefill && !compute.start;
             // 合并启动帧只有一次通信。收到确认后才能认领各卡上下文，回载取消也必须收尾。
             if (opening) {
@@ -698,30 +735,35 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             }
 
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(compute.key, rank, compute.phase);
-            if (!opening) Run(compute, input);
+            if (!opening) Run(compute, input, &options);
             check();
             if (!compute.step) continue;
 
-            uint32_t token = confirmed.token;
+            uint32_t finalToken = confirmed.token;
             if (backend.sample) {
                 const double uniform = random->Draw(compute.step);
-                token = backend.sample(confirmed.logits, options, uniform);
-                if (token >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
-                input.previous = token;
+                finalToken = backend.sample(confirmed.logits, options, uniform);
+                if (finalToken >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
+                input.previous = finalToken;
             }
-            if (!request.Sampled(key, compute.step)) throw std::logic_error("obsolete generation sample");
-            TraceCounts("sample", request, compute, token);
-            result.tokenIds.push_back(token);
-            if (observer) observer(token, confirmed.logits);
-            // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
-            const bool cancel = !backend.sample && cancelled && cancelled();
-            const auto &eos = options.eosTokenIds;
-            request.FinishIfNeeded({
-                request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
-                std::find(eos.begin(), eos.end(), token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
-                cancel ? FinishReason::CANCELLED : FinishReason::NONE
-            });
-            if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
+            const auto lastIndex = confirmed.verified ? confirmed.verified->prefix.size() : 0;
+            for (size_t j = 0; j <= lastIndex; ++j) {
+                const auto token = j == lastIndex ? finalToken : confirmed.verified->prefix[j];
+                if (!request.Sampled(key, compute.step + j)) throw std::logic_error("obsolete generation sample");
+                TraceCounts("sample", request, compute, token);
+                result.tokenIds.push_back(token);
+                if (observer) observer(token, confirmed.logits);
+                // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
+                const bool cancel = !backend.sample && cancelled && cancelled();
+                const auto &eos = options.eosTokenIds;
+                request.FinishIfNeeded({
+                    request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
+                    std::find(eos.begin(), eos.end(), token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
+                    cancel ? FinishReason::CANCELLED : FinishReason::NONE
+                });
+                if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
+                if (request.Status() != RequestLifecycle::State::Running) break;
+            }
         }
     } catch (const GenerationCancelled &) {
         if (uncertain) Isolate(key);

@@ -296,6 +296,7 @@ struct ItemProgress {
     ResourceUsage released;            ///< 已归还资源。
     std::optional<uint32_t> logitsRow; ///< 本项首个采样行，验证批次连续占用 K+1 行。
     std::optional<MtpVerification> verification{}; ///< 仅本轮预测验证提供，普通行不得附带。
+    uint32_t nextDraftLimit{}; ///< 本代本次确认后已对齐的预测资源上限。对所有可能保留位置均须成立，零表示不可预测。
 };
 /** 本卡实际完成的归还与解除引用。 */
 struct ReleaseInfo {

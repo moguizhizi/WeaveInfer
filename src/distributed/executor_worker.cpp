@@ -186,7 +186,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             return token;
         }, isolateSampling, [this] {
             if (parallel.world > 1) ConfirmWorkerCollective(comm);
-        });
+        }, mtpLimit);
 }
 
 /**

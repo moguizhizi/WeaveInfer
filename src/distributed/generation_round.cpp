@@ -158,6 +158,28 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
     }
 }
 
+/**
+ * 为已扣账的运行请求追加预测验证位置。先做完基本解码和预填充分配，再按计划顺序使用余量。
+ * @param plans 本次尚未提交的计划，每个请求只含一个输入段。
+ * @param orders 与计划逐项对应的请求序号。
+ * @param room 本轮唯一账本，提交前撤回时按扩展后的完整长度退账。
+ */
+void ProcessGeneration::ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+                                           GenerationBudget &room) const {
+    if (!mtpLimit) return;
+    for (size_t i = 0; i < plans.size(); ++i) {
+        auto &cmd = plans[i];
+        const auto &item = running.at(orders.at(i));
+        if (cmd.phase != Phase::Decode || cmd.trace || !item.nextDraftLimit || item.options.temperature != 0)
+            continue;
+        if (!cmd.step || cmd.count != 1 || cmd.draftCount)
+            throw std::logic_error("invalid basic decode for mtp");
+        const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
+        cmd.draftCount = room.ExtendDecode(cmd.start, capacity, std::min(item.nextDraftLimit, mtpLimit));
+        cmd.count += cmd.draftCount;
+    }
+}
+
 /** 只有正式提交时才推进执行阶段。提前组装的候选不改变本请求的在途范围。 */
 void ProcessGeneration::SubmitRow(Waiting &item, const ExecutorCommand &cmd) {
     for (size_t rank = 0; rank < backend.ranks; ++rank) item.request.Execute(cmd.key, rank, cmd.phase);
@@ -207,6 +229,8 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         room.Debit(0, first.count, begin.capacity, true, request.PrefillEnd());
         commands.push_back(std::move(first));
         orders.push_back(order);
+        // 只有重算首块已扣账才能使用余量。恢复前缀时保留它尚未确认的页数与首块额度。
+        ExpandPredictions(commands, orders, room);
     }
     for (size_t i = 0; i < commands.size(); ++i) {
         if (orders[i] == order) {
@@ -371,6 +395,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
     Control(request.PlanPreemptRelease(), events, &request);
     request.GroupReleased(key);
     item.residentTokens = 0;
+    item.nextDraftLimit = 0;
     if (Stopped(item, events)) {
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
         if (request.Status() != RequestLifecycle::State::Finished)
@@ -475,6 +500,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             else request.Admit();
             // 仍有可能在途时保留原申请记录，故障恢复不能把已提交的请求当作从未发送。
             item.admission = ++lastAdmission;
+            item.nextDraftLimit = 0;
             item.result.restoredTokens = 0; // 只记录本代已确认的恢复位置。
             const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
@@ -613,6 +639,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     for (auto candidate : orders)
         if (Stopped(running.at(candidate), events)) return false;
 
+    ExpandPredictions(plans, orders, room);
     nextRound.clear();
     bool rotated = false;
     for (size_t i = 0; i < orders.size(); ++i) {
@@ -764,22 +791,12 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
             throw std::runtime_error("unexpected generation input rejection");
         if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
-            !reply.ValidVerification(cmd) || (!rejected && !cmd.draftCount && reply.computed != cmd.start + cmd.count) ||
+            (!rejected && !cmd.draftCount && reply.computed != cmd.start + cmd.count) ||
             reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
             throw std::runtime_error("invalid generation batch progress");
-        if (reply.verified) {
-            const auto &options = running.at(orders[i]).options;
-            const auto &ids = options.eosTokenIds;
-            auto stop = [&](uint32_t token) { return std::find(ids.begin(), ids.end(), token) != ids.end(); };
-            const auto &out = *reply.verified;
-            if (options.temperature != 0 || cmd.step > options.maxNewTokens ||
-                out.prefix.size() > options.maxNewTokens - cmd.step ||
-                std::any_of(out.prefix.begin(), out.prefix.end(), stop) ||
-                (out.accepted > out.prefix.size() && !stop(reply.token)))
-                throw std::runtime_error("invalid verified stop boundary");
-        }
+        CheckPrediction(cmd, reply, running.at(orders[i]).options);
     }
 }
 
@@ -868,6 +885,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             discard();
             continue;
         }
+        item.nextDraftLimit = reply.nextDraftLimit;
         if (ahead) request.Execute(cmd.key, 0, cmd.phase);
         if (!request.ForwardCompleted(cmd, reply.computed))
             throw std::runtime_error("obsolete generation batch response");
@@ -916,6 +934,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         std::vector<ExecutorCommand> commands;
         auto room = NewBudget();
         const auto selected = SelectRound(events, commands, room);
+        ExpandPredictions(commands, selected, room);
         std::vector<ExecutorCommand> plans;
         std::vector<uint64_t> orders;
         std::vector<ExecutorReply> replies;
@@ -927,7 +946,11 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         auto execute = [&](const std::vector<ExecutorCommand> &batch) {
             if (!events.wait || !backend.batchAsync) return backend.batch(batch);
             // 首轮常规下发。只对全员在途、无诊断、可连续采样的批次开放一轮追加。
-            if (backend.windowAsync && !split && batch.size() == running.size() &&
+            // 可预测的解码还没有确认实际保留长度，不能提前固定下一个输入位置。
+            const bool verifying = std::any_of(batch.begin(), batch.end(), [](const auto &cmd) {
+                return cmd.draftCount != 0;
+            });
+            if (!mtpLimit && backend.windowAsync && !split && batch.size() == running.size() &&
                 std::all_of(batch.begin(), batch.end(), [](const auto &cmd) { return !cmd.trace && cmd.step; })) {
                 window = std::make_shared<BatchWindow>(events.wake);
                 completion = backend.windowAsync(batch, window);
@@ -942,7 +965,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             }
             auto receipt = std::make_shared<WorkerReceipt>(events.wake);
             auto pending = backend.batchAsync(batch, receipt);
-            if (!split && pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
+            if (!verifying && !split && pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
                 PrepareNext(events);
             Await(events, *receipt);
             return pending.get();
@@ -954,7 +977,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             const auto &cmd = commands[i];
             if (Stopped(item, events)) {
                 room.Withdraw(cmd.start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
-                              item.request.PrefillEnd());
+                              item.request.PrefillEnd(), cmd.draftCount);
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }

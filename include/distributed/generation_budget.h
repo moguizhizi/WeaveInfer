@@ -103,7 +103,7 @@ class GenerationBudget {
     ResidentKVLimit pool; ///< 单池可用上限和页长。各层及 K、V 池保持同样的占用，不跨池相加。
     AdmissionRoom limits; ///< 预热确认的本轮上限，提交前撤回计算时用于防止额度溢出。
     AdmissionRoom free;   ///< 未被实际占用和本轮计划占用的余量，包含仅为运行请求逻辑预留的页。
-    uint32_t chunk;       ///< 本轮单请求最大计算位置数，受预热和分块配置约束。
+    uint32_t chunk;       ///< 本轮单请求最大预填充块长，不限制解码的额外验证位置。
     uint64_t reserved{};  ///< 下一步最小合法计算还需的页数，按已安排计划的结束位置计算，轮末作废。
 
     uint64_t overlap{};   ///< 登记本轮全部运行项时待抵扣的重复引用数，每个共享物理页只收取一次。
@@ -295,9 +295,54 @@ public:
         reserved += growth;
     }
 
+    /**
+     * 在本轮基本解码、续算和首块已经扣账后，为单个解码行追加可执行的候选。
+     * 只使用本卡已经空闲的新增页。用验证终点的下一步增长替换该行原来的增长预留，
+     * 保留其他请求的额度。验证后缩短有效前缀不会退回本轮已经计算的 Token。
+     * @param start 已扣账的单步 Decode 起点。每行仅调用一次。
+     * @param capacity 本代最大可驻留输入长度，最后一个输出不用再输入。
+     * @param limit 本代上一步确认的预测资源上限，已取参与卡和用户配置的最小值。
+     * @return 已额外扣账的 K。零表示保留已安排的一步普通 Decode。
+     */
+    uint32_t ExtendDecode(uint32_t start, uint32_t capacity, uint32_t limit) {
+        if (start >= capacity || overlap || restored || free.tokens == limits.tokens)
+            throw std::logic_error("missing basic decode debit");
+        const uint32_t end = start + 1;
+        uint32_t upper = std::min({limit, free.tokens, capacity - end});
+        if (!upper) return 0;
+
+        const auto previous = Growth(end, capacity, 0);
+        if (previous > reserved) throw std::logic_error("missing decode growth reservation");
+        const auto other = reserved - previous;
+        const auto pages = Spendable().pages;
+        if (other > pages) return 0;
+        const uint64_t ready = immediate ? *immediate - std::min<uint64_t>(*immediate, appended) : pages;
+
+        // 候选越多，含下一步在内的总页需求单调不减。到达容量边界后不再预留下一步。
+        uint32_t count = 0;
+        while (count < upper) {
+            const auto k = count + (upper - count + 1) / 2;
+            const auto added = pool.Additional(end, k);
+            if (added <= ready && added + Growth(end + k, capacity, 0) <= pages - other)
+                count = k;
+            else upper = k - 1;
+        }
+        if (count) {
+            const auto extra = pool.Additional(end, count);
+            reserved = other + Growth(end + count, capacity, 0);
+            free.Withhold({0, count, extra, 0});
+            appended += extra;
+        }
+        return count;
+    }
+
     /** 提交前撤回尚未发出的计算。保留旧页、并发名额和模型状态槽，直到本卡确认归还。 */
-    void Withdraw(uint32_t start, uint32_t count, uint32_t capacity, uint32_t prefillEnd = 0) {
-        const auto pages = Additional(start, count, capacity);
+    void Withdraw(uint32_t start, uint32_t count, uint32_t capacity, uint32_t prefillEnd = 0,
+                  uint32_t drafts = 0) {
+        if (start > capacity || count > capacity - start ||
+            (drafts ? (start < prefillEnd || uint64_t(drafts) + 1 != count) : count > chunk))
+            throw std::logic_error("invalid generation budget range");
+        const auto pages = pool.Additional(start, count);
         const auto growth = Growth(start + count, capacity, prefillEnd);
         if (!count || count > limits.tokens - free.tokens || pages > limits.pages - free.pages ||
             pages > appended || growth > reserved)

@@ -44,7 +44,7 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
             qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
     }
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
-        if (!parallel.rank) sampleTraceDir = dir;
+        if (!vocabularyGroup.rank) sampleTraceDir = dir;
         const auto *trace = std::getenv("WEAVEINFER_TRACE_VOCAB_SHARDS");
         if (trace && trace[0] == '1' && !trace[1]) vocabularyTraceDir = dir;
     }
@@ -92,11 +92,13 @@ static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchIt
  * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
+ * @param expertRank 专家组的物理 Rank。各卡独立签发上下文，文件须按卡隔离。普通 TP 留空。
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
                         const std::vector<float> &scores, const SamplingParameters &sampling,
-                        double uniform, int source, uint32_t slot) {
-    const auto stem = std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
+                        double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
+    const auto prefix = expertRank ? "rank" + std::to_string(*expertRank) + "_" : std::string{};
+    const auto stem = prefix + std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
     const auto path = dir + "/sample_" + stem + ".bin";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
@@ -243,7 +245,8 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
                 auto sampled = item;
                 sampled.sampleStep = view.rows[row].step;
-                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot);
+                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot,
+                            expertParallel ? std::optional<uint32_t>{parallel.rank} : std::nullopt);
             }
             return token;
         }, isolateSampling, [this] {

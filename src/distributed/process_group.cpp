@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1981,6 +1982,15 @@ bool ProcessGroup::ExpertParallel() const {
     return impl->options.expertParallel;
 }
 
+/** 沿用生成进度诊断开关。只记录已确认的请求归属及计算区间，不发送额外控制指令。 */
+static bool TraceExpertProgress() {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
         std::optional<size_t> target, ExecutorCommand command, std::shared_ptr<WorkerReceipt> receipt) {
     const bool begin = command.op == ExecutorOp::BeginRequest;
@@ -2049,6 +2059,12 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
             } else {
                 impl->expertOwners.erase(owner);
             }
+            if (TraceExpertProgress())
+                std::fprintf(stderr, "WEAVEINFER_EP_OWNER %s %zu %s %llu %llu %llu\n",
+                             begin ? "bind" : "release", rank, RequestIdText(cmd.key.uuid).data(),
+                             static_cast<unsigned long long>(cmd.key.generation),
+                             static_cast<unsigned long long>(result.usage.pages),
+                             static_cast<unsigned long long>(result.usage.slots));
             return result;
         } catch (const BeginRejected &) {
             throw;
@@ -2095,6 +2111,22 @@ std::vector<std::vector<ExecutorReply>> ProcessGroup::Impl::ExpertRound(
                 if (reply.vocab != expertVocab || reply.nextDraftLimit)
                     throw std::runtime_error("unexpected expert execution capability");
         });
+        // 整批通过校验后按原卡号记录，空闲卡也要有该轮专家通信的完成证据。
+        if (TraceExpertProgress()) {
+            for (uint32_t rank = 0; rank < world; ++rank) {
+                std::fprintf(stderr, "WEAVEINFER_EP_BATCH %llu %u %u %zu\n",
+                             static_cast<unsigned long long>(nextSequence), rank, width, plans[rank].size());
+                for (size_t i = 0; i < plans[rank].size(); ++i) {
+                    const auto &cmd = plans[rank][i];
+                    const auto &reply = replies[rank][i];
+                    std::fprintf(stderr, "WEAVEINFER_EP_ROW %llu %u %s %llu %u %u %llu %llu\n",
+                                 static_cast<unsigned long long>(nextSequence), rank, RequestIdText(cmd.key.uuid).data(),
+                                 static_cast<unsigned long long>(cmd.key.generation), cmd.start, reply.computed,
+                                 static_cast<unsigned long long>(cmd.step),
+                                 static_cast<unsigned long long>(reply.usage.pages));
+                }
+            }
+        }
         return replies;
     } catch (const std::exception &error) {
         Fail(error.what());

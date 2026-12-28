@@ -2435,4 +2435,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../src/distributed/process_group.cpp)将关闭补齐的配置传给 [GPU 工作进程](../../tools/src/tp_worker.cpp)和[公共执行入口](../../src/distributed/executor_worker.cpp)。选图和接收指令时都要核对能力。关闭后保留精确四行图，三行走 Eager。
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)在容量至少为四槽时捕获四行图。开启补齐且每池可用页数大于已承诺的最低容量时，各全注意力层 K、V 池单独持有相同末页号，将可分配页数减一后上报。预留页不参与请求分配、前缀命中和淘汰。物理存储统计仍包含该页，计算空闲量时仅扣除一次。余量不足时只声明精确规格。卸载时先确认设备访问结束，销毁图后归还末页。
 - [C++ 模型实现](../../src/models/qwen3_5.cpp)使用 CUDA Runtime 和原有 CUDA C++ 算子。补齐时真实行只读写本请求状态，尾行输入、位置、卷积与递归中转区先清零，全注意力只使用专属页的第一个位置。回放后只复制前三行 FP32 分数与对应状态，公共采样器只接收三个真实请求。再次切到完整四行时，第四条请求使用自己的状态和设备输入。
-- [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-graph-padding-only` 使用[C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)执行 4 → 3 → 4。第四个请求退出，新请求在第三轮加入。[Python 验收](../../test/distributed/run_qwen35_graph_padding.py)分别运行精确模式和允许补齐模式，核对真实输入与补齐页、请求回执、贪心采样参数和结果槽，逐请求比较生成和同输入的三种缓存。设备用例需要实测容量至少多出一页，不能以 Eager 代替补齐回放。模拟和主机检查分别见 [TP-04AK2a](../../project/TODO.md#tp-04ak2a)、[TP-04AK2b](../../project/TODO.md#tp-04ak2b)，随机采样另验。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-graph-padding-only` 使用[C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)执行 4 → 3 → 4。第四个请求退出，新请求在第三轮加入。[Python 验收](../../test/distributed/run_qwen35_graph_padding.py)分别运行精确模式和允许补齐模式，核对真实输入与补齐页、请求回执、贪心采样参数和结果槽，逐请求比较生成和同输入的三种缓存。设备用例需要实测容量至少多出一页，不能以 Eager 代替补齐回放。模拟和主机检查分别见 [TP-04AK2a](../../project/TODO.md#tp-04ak2a)、[TP-04AK2b](../../project/TODO.md#tp-04ak2b)，随机采样见[四行图随机流检查](#dense-four-random)。
+
+<a id="dense-four-random"></a>
+
+### 7.92 四行图随机流检查
+
+- [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)复用 4 → 3 → 4 的独立上下文。第二个请求保持贪心，其余四个按请求指定不同种子。在同一配置下对比关闭补齐和开启补齐的实际采样。第四个请求归还后，第五个请求复用其结果槽并从自己的第一步开始。
+- [Python 验收](../../test/distributed/run_qwen35_graph_padding.py)在 `--qwen35-graph-padding-only` 设备模式中增加 `random_four`。每次执行包含 16 次真实采样，其中 12 次抽取随机数。逐步核对请求、资源代次、上下文、输入与输出槽位，复算独立随机流，并按本次 FP32 分数核对选中 Token 与 CPU 参考值。贪心请求及补齐行不得产生抽样记录。
+- 同一请求跨配置按生成三级规则比较，同输入历史下另核对三类缓存。模拟证据校验和设备执行分别见 [TP-04AK2e](../../project/TODO.md#tp-04ak2e) 和 [TP-04AK2d](../../project/TODO.md#tp-04ak2d)。

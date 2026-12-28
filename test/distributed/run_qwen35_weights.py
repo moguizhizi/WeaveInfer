@@ -87,7 +87,7 @@ def destination(key):
     return key, 0
 
 
-def reference(directory, world, rank, device, *, select=selected):
+def reference(directory, world, rank, device, *, select=selected, extra_targets=0):
     """从磁盘独立解码每个预期元素，保留文件内字节位置及融合后形状。"""
     groups, positions = defaultdict(list), Counter()
     for path in directory.glob("*.safetensors"):
@@ -126,7 +126,7 @@ def reference(directory, world, rank, device, *, select=selected):
     for key, parts in groups.items():
         dims = [sum(d[0] for _, d, _ in parts), *parts[0][1][1:]]
         result[key] = (dims, b"".join(data for _, _, data in sorted(parts)))
-    if len(result) != 20 + int("lm_head.weight" in groups) or max(positions.values()) != 1:
+    if len(result) != 20 + extra_targets + int("lm_head.weight" in groups) or max(positions.values()) != 1:
         raise AssertionError("incomplete or overlapping reference")
     return result, positions
 

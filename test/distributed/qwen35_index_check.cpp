@@ -1456,6 +1456,10 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         const bool reused = shared && (tag == 2 || tag == 5);
         Check(reply.computed == (hit ? 128u : 0u) && reply.usage.pages == uint64_t(hit) &&
               reply.sharedPages == uint32_t(reused) && reply.usage.slots == 1, "unexpected initial prefix");
+        if (reused) {
+            const RequestKey source{{uint8_t(tag == 2 ? 1 : 2)}, 1};
+            Check(reply.sharedWith == std::vector<RequestKey>{source}, "wrong live prefix source");
+        } else Check(reply.sharedWith.empty(), "unexpected live prefix source");
     };
     auto end = [&](RequestKey key) {
         ExecutorCommand cmd{ExecutorOp::EndRequest, key};

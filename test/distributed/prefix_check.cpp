@@ -1,5 +1,6 @@
 #include "distributed/executor_protocol.h"
 #include "distributed/generation_budget.h"
+#include "distributed/prefix_references.h"
 #include "distributed/prefix_positions.h"
 #include "distributed/qwen35_cache_state.h"
 #include <iostream>
@@ -81,9 +82,106 @@ void CheckPeers(const std::string &name) {
     }
 }
 
+/**
+ * 使用每卡本地来源键构造真实控制回执，检验调度端的共享引用和释放条件。
+ * @param name 单一收发或归属错误。每次拒绝后继续检查剩余分配。
+ */
+void CheckReferences(const std::string &name) {
+    const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1}, next{{1}, 2};
+    ExecutorCommand cmd{ExecutorOp::BeginRequest, c};
+    cmd.prompt.assign(385, 7);
+    cmd.restoreLimit = 384;
+    cmd.restorePages = 3;
+    cmd.capacity = 386;
+    ExecutorReply reply{64};
+    reply.computed = 384;
+    reply.usage = {3, 1, 0};
+    reply.sharedPages = 2;
+    reply.sharedWith = {a};
+    auto data = protocol::EncodeReply(cmd, reply);
+    if (name == "refs_truncated") {
+        data.pop_back();
+        Reject([&] { protocol::DecodeReply(cmd, data); });
+        return;
+    }
+    if (name == "refs_self") {
+        data[data.size() - 24] = c.uuid.front();
+        Reject([&] { protocol::DecodeReply(cmd, data); });
+        return;
+    }
+    if (name == "refs_zero_generation") {
+        std::fill(data.end() - 8, data.end(), 0);
+        Reject([&] { protocol::DecodeReply(cmd, data); });
+        return;
+    }
+    if (name == "refs_extra_source") {
+        reply.sharedWith.push_back(b);
+        Reject([&] { protocol::EncodeReply(cmd, reply); });
+        return;
+    }
+
+    std::vector<protocol::Message> ranks(2);
+    ranks.front().payload = data;
+    reply.sharedWith = {b};
+    if (name == "refs_missing_rank") reply.sharedWith.clear();
+    ranks.back().payload = protocol::EncodeReply(cmd, reply);
+    if (name == "refs_missing_rank") {
+        Reject([&] { protocol::DecodeGroupControlReply(cmd, ranks, 2); });
+        return;
+    }
+    const auto received = protocol::DecodeGroupControlReply(cmd, ranks, 2);
+    Require(received.sharedWith == std::vector<RequestKey>{a, b});
+
+    PrefixReferences refs;
+    refs.Attach(a, 2, 0, 0, {});
+    refs.Advance(a, 3);
+    if (name == "refs_rank_order") {
+        refs.Attach(b, 2, 3, 0, {});
+        refs.Attach(c, 2, 3, 2, received.sharedWith);
+        Require(refs.Shared(a, 0) == 2 && refs.Shared(a, 1) == 0);
+        Require(refs.Shared(b, 0) == 0 && refs.Shared(b, 1) == 2);
+        Reject([&] { refs.Detach(a, 2); });
+        refs.Detach(c, 2);
+        refs.Detach(b, 0);
+        refs.Detach(a, 0);
+        Require(refs.Empty());
+        return;
+    }
+    if (name == "refs_unknown") {
+        Reject([&] { refs.Attach(c, 2, 3, 2, received.sharedWith); });
+    } else if (name == "refs_stale") {
+        Reject([&] { refs.Attach(c, 2, 3, 2, {a, next}); });
+    } else if (name == "refs_range") {
+        Reject([&] { refs.Attach(c, 2, 4, 4, {a, a}); });
+    } else if (name == "refs_legacy") {
+        Reject([&] { refs.Attach(c, 2, 3, 2, {}); });
+    } else if (name == "refs_rollback") {
+        Reject([&] { refs.Advance(a, 2); });
+    } else if (name != "refs_chain" && name != "refs_readmit" && name != "refs_duplicate") {
+        throw std::invalid_argument("unknown reference case");
+    }
+    refs.Attach(b, 2, 3, 3, {a, a});
+    refs.Attach(c, 2, 3, 2, received.sharedWith);
+    Require(refs.Shared(a, 0) == 3 && refs.Shared(c, 1) == 2);
+    refs.Detach(a, 3);
+    if (name == "refs_duplicate") Reject([&] { refs.Detach(a, 3); });
+    if (name == "refs_readmit") {
+        refs.Attach(next, 2, 3, 0, {});
+        Require(!refs.Shared(next, 0) && !refs.Shared(next, 1));
+        Reject([&] { refs.Detach(a, 3); });
+        refs.Detach(next, 0);
+    }
+    Require(refs.Shared(b, 0) == 2 && refs.Shared(b, 1) == 2);
+    refs.Detach(b, 2);
+    refs.Detach(c, 0);
+    Require(refs.Empty());
+}
+
 /** 检查全页边界、共享物理占用和公共二进制协议，不分配设备资源。 */
 void Check(const std::string &name) {
-    if (name == "sparse") {
+    if (name.rfind("refs_", 0) == 0) {
+        CheckReferences(name);
+    } else if (name == "sparse") {
         CheckPositions({{2, 6}, {2, 4}}, 256);
     } else if (name == "longest") {
         CheckPositions({{6, 2, 4}, {4, 2, 5}}, 512);

@@ -12,7 +12,10 @@ FIXTURES = tuple("resident_prefix_" + key for key in (
     "tp2", "tp4", "default", "pages", "missing", "changed", "unaligned", "over", "absent"))
 HOST = ("sparse", "longest", "disjoint", "empty_local", "empty_peer", "all_empty", "four_ranks",
         "collective_failure", "bad_intersection", "bad_bit", "zero_pages", "too_many_pages", "duplicate_pages",
-        "tp_receipts", "tp_partial", "tp_different_position", "tp_different_sharing")
+        "tp_receipts", "tp_partial", "tp_different_position", "tp_different_sharing",
+        "refs_truncated", "refs_self", "refs_zero_generation", "refs_extra_source", "refs_missing_rank",
+        "refs_rank_order", "refs_unknown", "refs_stale", "refs_range", "refs_legacy", "refs_rollback",
+        "refs_chain", "refs_readmit", "refs_duplicate")
 
 
 def check_entry(directory, name, row):

@@ -177,6 +177,12 @@ void AlterFeatures(const std::string &mode, FeatureSet &names, FeatureSet &reaso
     } else if (mode == "caps_unasked") {
         names.emplace_back("prefix_cache");
         reason = {"inconsistent model feature: prefix_cache"};
+    } else if (mode == "caps_disk_without_host") {
+        names.emplace_back("disk_prefix");
+        reason = {"disk_prefix requires host_prefix"};
+    } else if (mode == "caps_disk_partial") {
+        remove("disk_prefix");
+        reason = {"inconsistent model feature: disk_prefix"};
     } else if (mode == "caps_mixed") {
         names.emplace_back("host_prefix");
         reason = {"inconsistent model feature: host_prefix"};
@@ -244,6 +250,10 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
         if (mode == "truncated") reply.enabled.clear();
         if (caps) {
             if (cmd.prefix) reply.enabled.emplace_back("prefix_cache");
+            if (mode == "caps_disk" || mode == "caps_disk_partial") {
+                reply.enabled.emplace_back("host_prefix");
+                reply.enabled.emplace_back("disk_prefix");
+            }
             if (mode == "caps_common") {
                 reply.enabled.emplace_back("decode_graph_4");
                 if (rank == 0) reply.enabled.emplace_back("decode_graph_pad_4");
@@ -318,7 +328,7 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
     } else if (reason.empty()) {
         if (mode != "valid" && mode != "kv_per_rank" && mode != "kv_equal" && mode != "kv_above" &&
             mode != "caps_single" && mode != "caps_common" && mode != "caps_optional" &&
-            mode != "caps_prefix" && mode != "caps_greedy" && mode != "caps_sample")
+            mode != "caps_prefix" && mode != "caps_disk" && mode != "caps_greedy" && mode != "caps_sample")
             throw std::runtime_error("unknown receipt test");
         confirm();
     } else {
@@ -341,7 +351,8 @@ int main(int argc, char **argv) {
         ExecutorCommand cmd{ExecutorOp::LoadModel};
         cmd.modelType = "qwen3_5";
         cmd.modelDir = argv[1];
-        if (mode == "caps_prefix" || mode == "caps_mixed") cmd.prefix = PrefixOptions{};
+        if (mode == "caps_prefix" || mode == "caps_mixed" || mode.rfind("caps_disk", 0) == 0)
+            cmd.prefix = PrefixOptions{};
         if (mode.rfind("kv_", 0) == 0 || mode.rfind("caps_", 0) == 0) {
             cmd.requestSlots = 4;
             cmd.prefillLimit = 128;

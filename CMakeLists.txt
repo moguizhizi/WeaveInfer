@@ -851,6 +851,13 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_replica_schedule_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_replica_schedule_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_disk_prefix_check EXCLUDE_FROM_ALL test/distributed/disk_prefix_check.cpp
+            src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
+    target_include_directories(weaveinfer_disk_prefix_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(weaveinfer_disk_prefix_check PRIVATE WEAVEINFER_HICACHE_HOST_TEST)
+    target_compile_features(weaveinfer_disk_prefix_check PRIVATE cxx_std_17)
+    target_link_libraries(weaveinfer_disk_prefix_check PRIVATE Threads::Threads)
+
     add_executable(weaveinfer_input_rejection_check EXCLUDE_FROM_ALL test/distributed/input_rejection_check.cpp)
     target_include_directories(weaveinfer_input_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_input_rejection_check PRIVATE weaveinfer_process_tp)

@@ -593,6 +593,13 @@ def serve(args, report, children, stack):
             if case.startswith("resident_prefix_host_"):
                 cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
                 selective = case.endswith("_selective")
+                disk = case.startswith("resident_prefix_host_disk_")
+                if disk:
+                    if (cfg.get("hicache_disk_bytes") != "9007199254740993" or
+                            cfg.get("hicache_disk_dir") != str(Path(args["--model"]).resolve())):
+                        raise ValueError("wrong worker disk prefix configuration")
+                elif any(key in cfg for key in ("hicache_disk_bytes", "hicache_disk_dir")):
+                    raise ValueError("unexpected worker disk prefix configuration")
                 if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
                         cfg["local_processes"] != len(report["workers"]) or
                         cfg["available_bytes"] != str(64 << 30) or
@@ -606,11 +613,16 @@ def serve(args, report, children, stack):
                 base = ["text", "greedy", "gpu_sampling", "chunked_prefill", "prefix_cache", "preempt_release"]
                 if case.startswith("resident_prefix_host_"):
                     base.append("host_prefix")
+                    if disk and not case.endswith("_missing"):
+                        base.append("disk_prefix")
                 ranks = [list(base) for _ in report["workers"]]
                 report["model_features"] = dict(common=list(base), ranks=ranks)
                 if len(ranks) > 1:
                     ranks[0].append("optional_on_root")
                     ranks[-1].reverse()
+                if case.endswith("_disk_partial"):
+                    ranks[-1].remove("disk_prefix")
+                    report["model_features"]["common"].remove("disk_prefix")
                 fault = case.removeprefix("resident_prefix_caps_")
                 if fault == "count":
                     ranks.pop()
@@ -622,6 +634,8 @@ def serve(args, report, children, stack):
                     ranks[-1].remove("gpu_sampling")
                 elif fault == "prefix":
                     ranks[-1].remove("prefix_cache")
+                    # 公共能力必须与实际交集一致，才能单独检验该卡遗漏前缀能力时的拒绝。
+                    report["model_features"]["common"].remove("prefix_cache")
                 elif fault == "host":
                     ranks[0].append("host_prefix")
                 elif fault == "duplicate":

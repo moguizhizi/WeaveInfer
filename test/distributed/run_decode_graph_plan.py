@@ -18,7 +18,7 @@ HOST = tuple(EXPECTED)
 def fixture(directory, name, row):
     """/** 仅核对 Python 正式会话的能力交集及卸载一致性，不模拟 GPU 图。 */"""
     world = 1 if name == "tp1" else 2 if name == "tp2" else 4
-    model = SimpleNamespace(devices=range(world), _prefix_options=None, _host_prefix=False,
+    model = SimpleNamespace(devices=range(world), _prefix_options=None, _host_prefix=False, _disk_prefix=False,
                             cuda_graph=True, cuda_graph_padding=True, _model_features=None)
     common = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1", "decode_graph_4"]
     padded = "decode_graph_pad_4"

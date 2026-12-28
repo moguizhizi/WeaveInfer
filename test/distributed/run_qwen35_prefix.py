@@ -58,6 +58,8 @@ def fixture(directory, name, row, *, devices=(0,), invalid=INVALID):
         flags += ["--enable-metrics"]
     if key.startswith("host_"):
         flags += ["--enable-hierarchical-cache"]
+        if key.startswith("host_disk_"):
+            flags += ["--hicache-disk-dir", str(directory.resolve()), "--hicache-disk-bytes", "9007199254740993"]
         if key == "host_selective":
             flags += ["--hicache-write-policy", "write_through_selective", "--hicache-eviction-policy", "arc"]
         if key == "host_writeback":

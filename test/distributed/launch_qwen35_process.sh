@@ -221,6 +221,10 @@ elif [[ ${1:-} == --replica-schedule-only ]]; then
     shift
     name=replica_schedule
     runner=run_replica_schedule.py
+elif [[ ${1:-} == --disk-prefix-only ]]; then
+    shift
+    name=disk_prefix
+    runner=run_disk_prefix.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

@@ -157,6 +157,17 @@ def failures(error, pending):
     return reports
 
 
+def check_stop(frame, epoch):
+    """/** 只允许旧组已回收且未输出的请求在重建中结束。时限和取消凭据另由提交方核实。 */"""
+    reason = frame.get("finish_reason")
+    if (type(epoch) is not int or frame.get("event") != "result" or
+            not same(frame.get("worker_recovery"), dict(kind="stopped", worker_epoch=epoch, old_group_reaped=True)) or
+            frame.get("status") != "FAIL" or frame.get("steps") != [] or frame.get("reusable") is not True or
+            type(frame.get("admitted")) is not bool or frame.get("cancelled") is not (reason == "cancelled") or
+            reason not in ("cancelled", "timeout") or "token_ids" in frame or "request_cleanup" in frame):
+        raise RuntimeError("invalid stop during worker recovery")
+
+
 def check_outcome(frame, epoch):
     """/**
      * 按接收顺序检查故障前提交的终止回执。正常重算成功沿用普通生成结果。

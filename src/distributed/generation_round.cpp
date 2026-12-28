@@ -925,6 +925,57 @@ std::vector<RecoveryRequest> ProcessGeneration::RecoveryRequests() const {
     return rows;
 }
 
+/** 仅在整组进程退出已经核实后，将未知的本代占用逐卡结清。 */
+void ProcessGeneration::ConfirmRetired(RequestLifecycle &request) {
+    for (size_t rank = 0; rank < request.Participants(); ++rank) {
+        if (request.ResourceAt(rank) == RequestLifecycle::Resource::Unknown)
+            request.VerifiedReleased(request.Key(), rank);
+    }
+    if (request.Status() != RequestLifecycle::State::Finished)
+        throw std::logic_error("incomplete recovery cleanup");
+}
+
+/** 旧代已经收尾。按原始提交建立纯主机等待记录，不接触设备或旧执行进度。 */
+void ProcessGeneration::RestartWaiting(uint64_t order, Waiting &item, AdmissionTicket::Clock::time_point since) {
+    auto fresh = item.request.RestartPrompt(item.prompt.size());
+    queue.Insert(item.ticket, since);
+    if (!positions.emplace(item.sequence, order).second)
+        throw std::logic_error("duplicate submission during recovery");
+    if (!waiting.emplace(order, Waiting{item.sequence, std::move(fresh), std::move(item.prompt),
+            std::move(item.options), std::move(item.ticket), {}, item.admission}).second)
+        throw std::logic_error("duplicate prompt during recovery");
+}
+
+AdmissionTicket::Clock::time_point ProcessGeneration::PollRecovery(const GenerationEvents &events) {
+    if (!interrupted || delivery || !events.done || !events.cancelled)
+        throw std::logic_error("invalid recovery event handling");
+
+    for (auto it = waiting.begin(); it != waiting.end();) {
+        auto current = it++;
+        if (events.cancelled(current->second.sequence))
+            FinishWaiting(current->first, FinishReason::CANCELLED, &events);
+    }
+    auto deadline = RefreshDeadlines(events);
+    for (auto it = running.begin(); it != running.end();) {
+        auto current = it++;
+        auto &item = current->second;
+        if (item.result.interruptedGeneration || item.result.cleanupGeneration) continue;
+        const bool cancelled = events.cancelled(item.sequence);
+        if (!cancelled && item.ticket.deadline > AdmissionTicket::Clock::now()) {
+            deadline = std::min(deadline, item.ticket.deadline);
+            continue;
+        }
+
+        // 旧执行的错误原因已经锁定。为原提交另建无设备占用的等待记录，只在该记录上裁决取消和超时。
+        const auto order = current->first;
+        ConfirmRetired(item.request);
+        RestartWaiting(order, item, interruptedAt);
+        running.erase(current);
+        FinishWaiting(order, cancelled ? FinishReason::CANCELLED : FinishReason::TIMEOUT, &events);
+    }
+    return deadline;
+}
+
 void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEvents &events) {
     RequireIdle();
     if (!old.interrupted || !events.done || !loaded || lastOrder || !waiting.empty() ||
@@ -945,21 +996,9 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         auto current = it++;
         auto &item = current->second;
         auto &request = item.request;
-        for (size_t rank = 0; rank < backend.ranks; ++rank) {
-            if (request.ResourceAt(rank) == RequestLifecycle::Resource::Unknown)
-                request.VerifiedReleased(request.Key(), rank);
-        }
-        if (request.Status() != RequestLifecycle::State::Finished)
-            throw std::logic_error("incomplete recovery cleanup");
-
+        ConfirmRetired(request);
         if (!item.result.interruptedGeneration && !item.result.cleanupGeneration) {
-            auto fresh = request.RestartPrompt(item.prompt.size());
-            queue.Insert(item.ticket, old.interruptedAt);
-            if (!positions.emplace(item.sequence, current->first).second)
-                throw std::logic_error("duplicate submission during recovery");
-            if (!waiting.emplace(current->first, Waiting{item.sequence, std::move(fresh), std::move(item.prompt),
-                    std::move(item.options), std::move(item.ticket), {}, item.admission}).second)
-                throw std::logic_error("duplicate prompt during recovery");
+            RestartWaiting(current->first, item, old.interruptedAt);
             old.running.erase(current);
             continue;
         }

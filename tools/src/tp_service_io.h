@@ -14,6 +14,7 @@
 #include <deque>
 #include <exception>
 #include <fcntl.h>
+#include <future>
 #include <map>
 #include <mutex>
 #include <poll.h>
@@ -427,6 +428,57 @@ public:
     bool WaitRebuild(std::chrono::milliseconds delay) {
         std::unique_lock<std::mutex> lock(mutex);
         return !available.wait_for(lock, delay, [&] { return failure || eof || shutdown; });
+    }
+
+    /**
+     * 控制线程等待重试时刻或启动凭据。持久取消标记随提交保留，只有通知集合在唤醒后消费。
+     * @param until 重试间隔的绝对终点，启动过程中传最大时刻。
+     * @param loaded 单次装载的结束凭据，间隔内为空。完成不代表成功。
+     * @param poll 只有旧组已确认退出后才调用，处理停止事件并返回下一个请求时限。
+     * @return 连接仍有效且未要求关闭时返回真，控制线程继续核实装载结果。
+     */
+    template<class Poll>
+    bool WaitRecovery(std::chrono::steady_clock::time_point until, WorkerReceipt *loaded, Poll poll) {
+        using Clock = std::chrono::steady_clock;
+        for (;;) {
+            const auto deadline = std::min(until, poll());
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto ready = [&] {
+                return failure || eof || shutdown || !cancellations.empty() || (loaded && loaded->Ready(lock));
+            };
+            if (deadline == Clock::time_point::max()) available.wait(lock, ready);
+            else available.wait_until(lock, deadline, ready);
+            if (failure || eof || shutdown) return false;
+            if (!cancellations.empty()) {
+                // 仅消费通知，下一轮仍逐项检查活动表。尚未登记的请求由入队路径核对同一标记。
+                cancellations.clear();
+                continue;
+            }
+            if ((loaded && loaded->Ready(lock)) || Clock::now() >= until) return true;
+        }
+    }
+
+    /**
+     * 仅在故障组仍有等待请求时借用一次临时启动任务，不改变正常推理的三个核心线程。
+     * @param start 只执行一次新组创建及加载，不读写原请求集合。
+     * @param poll 控制线程处理原提交的取消和时限。异常退出也要等启动任务停止访问借用数据。
+     */
+    template<class Start, class Poll>
+    void StartDuringRecovery(Start start, Poll poll) {
+        WorkerReceipt loaded(signal);
+        auto task = std::async(std::launch::async, [&] {
+            try {
+                start();
+            } catch (...) {
+                loaded.Publish();
+                throw;
+            }
+            loaded.Publish();
+        });
+        const bool connected = WaitRecovery(std::chrono::steady_clock::time_point::max(), &loaded, poll);
+        task.get();
+        if (!connected) throw std::runtime_error("session closed during worker recovery");
+        poll();
     }
 
     /** 通信协议损坏或客户端已离开时不可复用会话。 */

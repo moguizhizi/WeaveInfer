@@ -389,11 +389,12 @@ class Qwen3ProcessSession:
             return
         # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
         if self.worker_recovering:
-            raise RuntimeError("unexpected response during worker recovery")
+            worker_recovery.check_stop(result, self.ready.get("worker_epoch"))
         if result.get("event") == "result":
             if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
                 raise RuntimeError("wrong worker generation in response")
-            worker_recovery.check_outcome(result, self.ready.get("worker_epoch"))
+            if not self.worker_recovering:
+                worker_recovery.check_outcome(result, self.ready.get("worker_epoch"))
             if "worker_recovery" in result:
                 detail = {key: result[key] for key in ("id", "uuid", "worker_recovery", "finish_reason")}
                 with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
@@ -822,7 +823,9 @@ class Qwen3ProcessSession:
                     finally:
                         self._lock.acquire()
                 # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。
-                if observer is not None and "request_cleanup" not in result:
+                # 重建期间只有已核实的请求级回收证据，不能伪造新组可用容量。
+                stopped = result.get("worker_recovery", {}).get("kind") == "stopped"
+                if observer is not None and "request_cleanup" not in result and not stopped:
                     if (not loads or loads[-1]['phase'] != 'complete' or
                             (result.get('status') == 'PASS' and len(loads) < 2)):
                         raise RuntimeError(f'missing final KV load statistics: {result.get("error", "invalid report")}')

@@ -209,6 +209,12 @@ public:
     /** 列出仍依赖当前故障组的原提交，不改变资源记录、队列顺序或已锁定的结束原因。 */
     std::vector<RecoveryRequest> RecoveryRequests() const;
     /**
+     * 在进程组确认旧成员全部退出后，按原取消标记和绝对时限处理等待恢复的请求。
+     * @param events 控制线程的取消查询和终止回执，不能包含新计算或资源分配。
+     * @return 尚可恢复的最近请求时限，未指定时返回最大时刻。
+     */
+    AdmissionTicket::Clock::time_point PollRecovery(const GenerationEvents &events);
+    /**
      * 在旧组回收和新组加载全部通过后接收原控制线程保管的请求，不重发旧批次。
      * @param old 已完成故障分类的旧会话。转交一次后不可再使用。
      * @param events 新组的服务回调，按原提交序号交付已终止请求。
@@ -273,6 +279,8 @@ private:
     bool interrupted{}; ///< 仅在故障分类完成后置位，移交至新组时清除，旧会话始终禁止执行。
     AdmissionTicket::Clock::time_point interruptedAt{}; ///< 进入等待重建的时刻，用于累计可重算请求的等待时长。
     void InterruptRound(const GenerationEvents &events);
+    static void ConfirmRetired(RequestLifecycle &request);
+    void RestartWaiting(uint64_t order, Waiting &item, AdmissionTicket::Clock::time_point since);
     AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
     using Requests = std::map<uint64_t, Waiting>;
     Requests waiting; ///< 按副本首次入队号查找唯一请求记录。

@@ -144,6 +144,39 @@ struct SessionHandoff {
 };
 
 /**
+ * 在旧组退出后交付等待请求的取消或超时。只读取冻结的旧组身份，不访问正在写入的新组报告。
+ * @param socket 原会话，仍处于隔离期，不能据此重新接单。
+ * @param handoff 原始提交和已发出的服务事件，成功入队后移除。
+ * @param report 启动本次重建之前的会话报告，返回的回调只捕获需要的不可变元数据。
+ * @return 供控制线程在重试间隔和装载期间交接事件的回调。
+ */
+GenerationEvents RecoveryStops(ServiceIO &socket, SessionHandoff &handoff, const Json::object &report) {
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
+    events.done = [&, workers = report.at("workers"), epoch = report.at("worker_epoch"),
+                   backend = report.at("backend"), execution = report.at("execution")]
+                  (uint32_t id, const GenerationResult &result, const std::string &error) {
+        const auto &frame = handoff.frames.at(id);
+        const auto output = handoff.outputs.find(id);
+        const bool cancelled = result.finishReason == "cancelled";
+        if ((!cancelled && result.finishReason != "timeout") || !result.tokenIds.empty() ||
+            (output != handoff.outputs.end() && !output->second.steps.empty()))
+            throw std::logic_error("unexpected delivery during worker recovery");
+        Json::object response{{"event", "result"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
+            {"backend", backend}, {"workers", workers}, {"execution", execution}, {"request", frame["request"]},
+            {"steps", Json::array{}}, {"reusable", true}, {"admitted", result.admitted}, {"error", error},
+            {"status", "FAIL"}, {"cancelled", cancelled}, {"finish_reason", result.finishReason},
+            {"worker_recovery", Json::object{{"kind", "stopped"}, {"worker_epoch", epoch}, {"old_group_reaped", true}}},
+            {"cache_after_error", UnallocatedCache(workers.array_items().size())}};
+        if (!cancelled) response["deadline_ns"] = frame["deadline_ns"];
+        socket.Write(std::move(response));
+        handoff.outputs.erase(id);
+        handoff.frames.erase(id);
+    };
+    return events;
+}
+
+/**
  * 为重建最终失败的组级应答附上原提交的逐项证据。只通知客户端，不把失联当成资源归还。
  * @param executor 尚未交接到新组的旧执行记录。
  * @param handoff 控制线程保存的提交与已确认输出，按原序号核实交付进度。
@@ -932,11 +965,21 @@ int main(int argc, char **argv) {
                         if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
                             throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
                 };
+                const auto stops = RecoveryStops(socket, handoff, report);
+                const auto poll = [&] { return resident->PollRecovery(stops); };
+                const auto wait = [&](auto delay) {
+                    if (!resident->Interrupted()) return socket.WaitRebuild(delay);
+                    return socket.WaitRecovery(AdmissionTicket::Clock::now() + delay, nullptr, poll);
+                };
+                const auto run = [&](auto start) {
+                    if (resident->Interrupted() && !handoff.frames.empty())
+                        socket.StartDuringRecovery(start, poll);
+                    else start();
+                };
                 try {
-                    recovery.Restore(group, [&](auto delay) { return socket.WaitRebuild(delay); }, reload,
-                        [&](uint32_t attempt, const std::string &reason) {
-                            std::cerr << "WEAVEINFER_WORKER_REBUILD_FAILED " << attempt << " " << reason << std::endl;
-                        });
+                    recovery.Restore(group, wait, reload, [&](uint32_t attempt, const std::string &reason) {
+                        std::cerr << "WEAVEINFER_WORKER_REBUILD_FAILED " << attempt << " " << reason << std::endl;
+                    }, run);
                 } catch (const std::exception &error) {
                     report["worker_rebuild_error"] = error.what();
                     report["worker_attempts"] = int(recovery.Attempts());

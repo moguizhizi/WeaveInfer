@@ -1,4 +1,5 @@
 #include "distributed/process_group.h"
+#include "distributed/worker_recovery.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
@@ -592,6 +593,78 @@ void CheckIdleFailure(ProcessGroup &group, const ProcessWorkerInfo &victim, int 
     std::unique_lock<std::mutex> lock(socket.Signal()->mutex);
     Require(late->Ready(lock), "late failure watch missed failed group");
     report["late_watch_ready"] = true;
+}
+
+/**
+ * 在正式控制进程中验证有限重建、失败后的回收、重复故障和主动关停。
+ * @param options 使用本地两名控制 Worker，无需 GPU 或模型权重。
+ * @param name 决定加载确认时的故障注入点，实际握手和通信仍走 ProcessGroup。
+ * @param report 保留累计尝试、加载失败次数和成功次数，任一身份未回收时直接失败。
+ */
+void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11::Json::object &report) {
+    Require(options.controlOnly && options.devices.size() == 2, "rebuild cases require control-only TP2");
+    const bool abort = name == "rebuild_abort", exhaust = name == "rebuild_exhaust";
+    const bool repeat = name == "rebuild_repeat", retry = name == "rebuild_retry";
+    Require(abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
+            "unknown rebuild case");
+    const auto fds = OpenFdCount();
+    options.heartbeatIntervalMs = 60000;
+    ProcessGroup group;
+    group.Start(options);
+    WorkerRebuilds recovery(options, 2, 13);
+    int failed = 0, ready = 0, waits = 0;
+    auto members = group.Workers();
+    auto attempt = [&] {
+        recovery.Restore(group, [&](auto interval) {
+            Require(interval == std::chrono::milliseconds(13), "wrong rebuild interval");
+            RequireReaped(members);
+            ++waits;
+            return !abort;
+        }, [&] {
+            members = group.Workers();
+            Require(members.size() == 2, "partial worker group");
+            group.Ping();
+            if (exhaust || (retry && failed == 0)) throw std::runtime_error("injected load failure");
+        }, [&](uint32_t index, const std::string &reason) {
+            RequireReaped(members);
+            Require(index == uint32_t(failed + 1) && reason == "injected load failure" &&
+                    group.State() == ProcessGroupState::Stopped && group.Workers().empty(),
+                    "failed attempt not cleaned up");
+            ++failed;
+        });
+        group.Ping();
+        ++ready;
+    };
+
+    if (name == "rebuild_healthy") {
+        bool rejected = false;
+        try { attempt(); } catch (const std::logic_error &) { rejected = true; }
+        Require(rejected && group.State() == ProcessGroupState::Ready, "healthy group replaced");
+        group.Ping();
+    } else {
+        for (int i = 0; i < (repeat ? 3 : 1); ++i) {
+            CheckIdleFailure(group, members.at(1), SIGKILL, report);
+            std::string error;
+            try { attempt(); } catch (const std::runtime_error &e) { error = e.what(); }
+            if (exhaust || i == 2 || abort) {
+                Require(error.find(abort ? "session closed during worker recovery" :
+                        "worker rebuild attempts exhausted") == 0, "wrong recovery error: " + error);
+                Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(),
+                        "terminal failure retained group");
+                report["recovery_error"] = error;
+            } else {
+                Require(error.empty(), "rebuild failed: " + error);
+            }
+        }
+    }
+    group.Stop();
+    RequireReaped(members);
+    Require(OpenFdCount() == fds, "rebuild leaked descriptors");
+    report["attempts"] = int(recovery.Attempts());
+    report["waits"] = waits;
+    report["load_failures"] = failed;
+    report["ready_count"] = ready;
+    report["workers_reaped"] = true;
 }
 
 /**
@@ -2484,6 +2557,10 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     }
     if (caseName.rfind("io_", 0) == 0) {
         RunIoCase(options, caseName, report);
+        return;
+    }
+    if (caseName.rfind("rebuild_", 0) == 0) {
+        RunRebuildCase(options, caseName, report);
         return;
     }
     if (caseName.rfind("monitor_", 0) == 0) {

@@ -25,7 +25,10 @@ WAKE = ("wake_early", "wake_wrong_group", "wake_spurious", "wake_barrier", "wake
         "wake_cancel", "wake_incoming", "wake_disconnect", "wake_compute", "wake_release",
         "wake_preempt_cancel", "wake_failed_release")
 MONITOR = ("monitor_idle_exit_first", "monitor_idle_exit_last", "monitor_heartbeat_timeout", "monitor_group_isolation")
-HOST = (*MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
+# 顺序为创建尝试、间隔等待、加载失败、成功恢复。恢复成功不会重置累计上限。
+REBUILD = {"rebuild_ok": (1, 1, 0, 1), "rebuild_retry": (2, 2, 1, 1), "rebuild_exhaust": (2, 2, 2, 0),
+           "rebuild_repeat": (2, 2, 0, 2), "rebuild_healthy": (0, 0, 0, 0), "rebuild_abort": (0, 1, 0, 0)}
+HOST = (*REBUILD, *MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
         "session_truncated", "session_bad_id", "session_pressure")
 
 
@@ -143,10 +146,16 @@ def probe(args, directory, row, *, peer=False):
     """/** 验证已有 C++ 程序的连接收发和资源释放证据，不启动 GPU。 */"""
     name = row["case"]
     command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
-    if name in MONITOR:
+    if name in MONITOR or name in REBUILD:
         command.extend(["--worker", str(args.build.resolve() / "weaveinfer_tp_worker"), "--devices", "0,1"])
     result = run_case(name, command, directory, 20)
     row["result"] = result
+    if name in REBUILD:
+        counts = tuple(result.get(key) for key in ("attempts", "waits", "load_failures", "ready_count"))
+        if (result.get("backend") != "process/control-only" or result.get("workers_reaped") is not True or
+                result.get("status") != "PASS" or any(type(v) is not int for v in counts) or counts != REBUILD[name]):
+            raise AssertionError(f"wrong group recovery: {result}")
+        return
     if name in MONITOR:
         verify_monitor(name, result)
         return

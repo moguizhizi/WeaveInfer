@@ -1,7 +1,7 @@
 #pragma once
 
 #include "distributed/batch_window.h"
-#include "executor_protocol.h"
+#include "executor_failure.h"
 
 namespace weaveinfer::distributed::protocol {
 
@@ -48,7 +48,7 @@ inline BatchWindow::Tail ExchangeWindow(int fd, WaitContext watch, uint64_t &seq
     };
 
     const auto current = Receive(fd, deadline, &context);
-    Validate(current, Kind::ExecutorReply, session, firstSequence);
+    ValidateExecution(current, session, firstSequence, 0, plans);
     CheckWorkerExits(context);
     auto replies = DecodePlanReplies(plans, current.payload);
     // 读完首帧与最后一次发布计划可能相邻。持交接锁封口，已被接受的计划不得遗漏。
@@ -60,7 +60,7 @@ inline BatchWindow::Tail ExchangeWindow(int fd, WaitContext watch, uint64_t &seq
     deadline = Clock::now() + timeout;
     context.sequence = watch.sequence = sequence;
     const auto next = Receive(fd, deadline, &context);
-    Validate(next, Kind::ExecutorReply, session, sequence);
+    ValidateExecution(next, session, sequence, 0, tail);
     CheckWorkerExits(context);
     return DecodeAheadReplies(tail, next.payload);
 }

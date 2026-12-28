@@ -164,14 +164,16 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
         const std::function<uint32_t()> &revoked) {
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
-        if (!executor) throw std::runtime_error("no model loaded");
+        if (!executor) throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
         const bool ahead = protocol::IsAhead(payload);
         const auto plans = protocol::DecodePlans(payload, ahead);
         if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
             return releasing->Owns(plan.key);
-        }))) throw std::runtime_error("batch conflicts with pending release");
+        }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});
         if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch), parallel.rank);
-        if (parallel.world != 1) throw std::runtime_error("ahead decode requires a single worker");
+        if (parallel.world != 1)
+            throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Batch,
+                                   "ahead decode requires a single worker"});
 
         // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
         sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);
@@ -188,14 +190,16 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         return protocol::EncodeAheadReplies(plans, skipped, replies);
     }
     auto cmd = protocol::DecodeCommand(payload);
-    if (!executor && cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("no model loaded");
+    if (!executor && cmd.op != ExecutorOp::LoadModel)
+        throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
     if (releasing && cmd.op != ExecutorOp::QueryState)
-        throw std::logic_error("control conflicts with pending release");
+        throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "control conflicts with pending release"});
     ExecutorReply reply;
     reply.vocab = model.vocabSize;
     switch (cmd.op) {
         case ExecutorOp::LoadModel: {
-            if (executor || !active.empty()) throw std::runtime_error("model already loaded");
+            if (executor || !active.empty())
+                throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "model already loaded"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
@@ -279,7 +283,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     // 上层收到失败后立即退出本 Worker，避免提前析构仍可能被设备访问的权重。
                     candidate.release();
                 }
-                throw std::runtime_error(reason);
+                if (const auto *failure = dynamic_cast<const ExecutorFailure *>(&error)) {
+                    auto detail = failure->detail;
+                    detail.message = std::move(reason);
+                    throw ExecutorFailure(std::move(detail));
+                }
+                throw ExecutorFailure({ExecutorCode::LOAD_FAILED, ErrorScope::Worker, std::move(reason)});
             }
 
             model = std::move(next);
@@ -296,26 +305,41 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         }
         case ExecutorOp::BeginRequest: {
             if (parallel.world > 1 && cmd.guard)
-                throw std::runtime_error("continuation guard requires a single worker");
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request,
+                                       "continuation guard requires a single worker", cmd.key});
             const auto current = active.find(cmd.key.uuid);
             uint32_t slot = 0;
             if (cmd.retryPrefix) {
-                if (current == active.end() || !(current->second.begin.key == cmd.key) ||
-                    current->second.computed != current->second.begin.restoredTokens || current->second.sample)
-                    throw std::runtime_error("stale worker prefix retry");
+                if (current == active.end())
+                    throw ExecutorFailure({ExecutorCode::REQUEST_NOT_FOUND, ErrorScope::Request,
+                                           "stale worker prefix retry", cmd.key});
+                if (!(current->second.begin.key == cmd.key))
+                    throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
+                                           "stale worker prefix retry", cmd.key});
+                if (current->second.computed != current->second.begin.restoredTokens || current->second.sample)
+                    throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
+                                           "stale worker prefix retry", cmd.key});
                 const auto &last = current->second.begin;
                 if (cmd.retryPrefix != (last.declinedPrefix ? last.declinedPrefix : last.restoredTokens))
-                    throw std::runtime_error("worker prefix position mismatch");
+                    throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
+                                           "worker prefix position mismatch", cmd.key});
                 slot = current->second.resultSlot;
             } else {
+                if (current != active.end()) {
+                    const auto code = current->second.begin.key == cmd.key ? ExecutorCode::REQUEST_EXISTS :
+                                                                            ExecutorCode::GENERATION_MISMATCH;
+                    throw ExecutorFailure({code, ErrorScope::Request, "busy worker request slot", cmd.key});
+                }
                 slot = sync_worker::FirstFreeSlot(active, model.capacity.slots);
-                if (current != active.end() || slot == model.capacity.slots)
-                    throw std::runtime_error("busy worker request slot");
+                if (slot == model.capacity.slots)
+                    throw ExecutorFailure({ExecutorCode::RESOURCE_EXHAUSTED, ErrorScope::Request,
+                                           "busy worker request slot", cmd.key});
             }
 
             if (cmd.guard && std::any_of(cmd.guard->eos.begin(), cmd.guard->eos.end(),
                     [&](uint32_t id) { return id >= model.vocabSize; }))
-                throw std::runtime_error("invalid continuation EOS");
+                throw ExecutorFailure({ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request,
+                                       "invalid continuation EOS", cmd.key});
             BeginParams params{cmd.key, {}, 0, cmd.capacity, std::nullopt};
             if (!cmd.retryPrefix)
                 params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
@@ -327,15 +351,19 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
                 info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
                 info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
-                throw std::runtime_error("unexpected initialized context");
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                       "unexpected initialized context", cmd.key});
             if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
-                throw std::runtime_error("unexpected prefix page usage");
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                                       "unexpected prefix page usage", cmd.key});
             if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
                 info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
-                throw std::runtime_error("unconfirmed prefix rollback");
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                                       "unconfirmed prefix rollback", cmd.key});
             if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
                 uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
-                throw std::runtime_error("invalid post-restore KV capacity");
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                                       "invalid post-restore KV capacity", cmd.key});
             reply.declinedPrefix = info.declinedPrefix;
             reply.readyPages = info.readyPages;
             reply.computed = info.restoredTokens;
@@ -344,10 +372,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 const auto source = active.find(info.sharedWith.uuid);
                 if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
                     info.sharedPages > source->second.computed / 128)
-                    throw std::runtime_error("unknown shared prefix source");
+                    throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                           "unknown shared prefix source", cmd.key});
                 reply.sharedWith.push_back(info.sharedWith);
             } else if (!(info.sharedWith == RequestKey{})) {
-                throw std::runtime_error("unexpected shared prefix source");
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                       "unexpected shared prefix source", cmd.key});
             }
             reply.usage = info.usage;
 
@@ -367,7 +397,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::ExecuteBatch:
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
                                           "preempt_release") == model.enabled.end())
-                throw std::logic_error("unsupported allocation release");
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Operation,
+                                       "unsupported allocation release", cmd.key});
             sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release}, reply);
             break;
         case ExecutorOp::EndRequest: {
@@ -397,10 +428,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 if (error) return protocol::EncodeQueryError(cmd, *error);
             }
             auto state = Require(std::move(result));
-            if (!state.loaded || !state.usage) throw std::runtime_error("executor state unavailable");
+            if (!state.loaded || !state.usage)
+                throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Worker, "executor state unavailable"});
             reply.usage = *state.usage;
             if (cmd.memoryStats) {
-                if (!state.storage) throw std::runtime_error("missing executor storage statistics");
+                if (!state.storage)
+                    throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                                           "missing executor storage statistics"});
                 reply.memory = memory.Snapshot(*state.storage);
             }
             if (state.request) reply.computed = state.request->tokens;
@@ -416,7 +450,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
 }
 
 void ExecutorWorker::Unload() {
-    if (releasing || !active.empty()) throw std::runtime_error("worker requests still in use");
+    if (releasing || !active.empty())
+        throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "worker requests still in use"});
     if (!executor) return;
 
     Require(executor->UnloadModel());
@@ -428,7 +463,8 @@ void ExecutorWorker::Unload() {
     sampling = {};
     memory.Release(output);
     output = 0;
-    if (memory.AllocatedBytes()) throw std::runtime_error("outstanding worker memory");
+    if (memory.AllocatedBytes())
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
     model = {};
 }

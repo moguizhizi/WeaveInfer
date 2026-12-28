@@ -35,6 +35,41 @@ enum class ExecutorOp : uint32_t {
     LoadModel = 1, BeginRequest, ExecuteBatch, EndRequest, QueryState, ClearCache, UnloadModel
 };
 
+/** 由通信层核对过的执行失败来源。只关联原指令，不充当成功回执或资源归还证明。 */
+struct ExecutorOrigin {
+    uint64_t session;   ///< 进程组本次启动的会话号，重建后旧号失效。
+    uint64_t sequence;  ///< 原始执行指令序号，异步归还沿用首次提交号。
+    uint32_t rank;      ///< 报告错误的连接所属组内编号。
+    ExecutorOp op;      ///< 原公共操作类型，不携带模型专属指令。
+};
+
+/**
+ * 将模型局部失败保留到协调器的异步调用方。复制错误详情，不借用设备对象。
+ * 作用域只描述已知影响，通信中断或执行状态不可信时仍需隔离进程组。
+ */
+class ExecutorFailure final : public std::runtime_error {
+    /** 保留已有诊断格式供运维查看。调用方通过结构字段决定处置。 */
+    static std::string Describe(const ExecutorError &detail, const std::optional<ExecutorOrigin> &origin) {
+        const char *scope = "Unknown";
+        switch (detail.scope) {
+            case ErrorScope::Operation: scope = "Operation"; break;
+            case ErrorScope::Request: scope = "Request"; break;
+            case ErrorScope::Batch: scope = "Batch"; break;
+            case ErrorScope::Worker: scope = "Worker"; break;
+            case ErrorScope::Group: scope = "Group"; break;
+        }
+        std::string text;
+        if (origin) text = "rank " + std::to_string(origin->rank) + ": process TP worker: ";
+        return text + "executor error " + std::to_string(int(detail.code)) + " scope=" + scope + " " + detail.message;
+    }
+public:
+    const ExecutorError detail;                 ///< 本地执行器确认的错误码、最小范围和可选证据。
+    const std::optional<ExecutorOrigin> origin; ///< 本地解包失败时为空，协调器核验错误帧后填入。
+
+    explicit ExecutorFailure(ExecutorError error, std::optional<ExecutorOrigin> source = std::nullopt)
+        : std::runtime_error(Describe(error, source)), detail(std::move(error)), origin(source) {}
+};
+
 /** 单卡提前续算的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。

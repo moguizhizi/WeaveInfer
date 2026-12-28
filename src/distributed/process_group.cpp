@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "executor_failure.h"
 #include "control_replay.h"
 #include "executor_window.h"
 #include "weight_validation.h"
@@ -77,7 +78,8 @@ constexpr uint32_t kMagic = 0x46545031;
     std::vector<uint8_t> header(32);
     ssize_t count = recv(worker.fd, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
     if (count == static_cast<ssize_t>(header.size()) && Get32(header, 0) == kMagic &&
-        Get32(header, 4) == kVersion && Get32(header, 8) == static_cast<uint32_t>(Kind::Error) &&
+        Get32(header, 4) == kVersion &&
+        (Get32(header, 8) == uint32_t(Kind::Error) || Get32(header, 8) == uint32_t(Kind::ExecutorFailure)) &&
         Get64(header, 16) == context.session && Get64(header, 24) == context.sequence) {
         uint32_t length = Get32(header, 12);
         // 正式 worker 的错误文本上限为 4096 字节；诊断路径不得分配任意大小的帧。
@@ -85,7 +87,19 @@ constexpr uint32_t kMagic = 0x46545031;
             std::vector<uint8_t> frame(32 + length);
             count = recv(worker.fd, frame.data(), frame.size(), MSG_PEEK | MSG_DONTWAIT);
             if (count == static_cast<ssize_t>(frame.size())) {
-                reason += "; worker: " + std::string(frame.begin() + 32, frame.end());
+                if (Get32(header, 8) == uint32_t(Kind::ExecutorFailure)) {
+                    // 此处只掌握退出事件，无法复核指令正文。仅保留可信的诊断，不能作为业务回执。
+                    try {
+                        Message failure{Kind::ExecutorFailure, context.session, context.sequence,
+                                        {frame.begin() + 32, frame.end()}};
+                        reason += "; worker: " + std::string(DecodeExecutorFailure(
+                            failure, context.session, context.sequence, worker.rank).what());
+                    } catch (const std::exception &) {
+                        reason += "; invalid executor failure";
+                    }
+                } else {
+                    reason += "; worker: " + std::string(frame.begin() + 32, frame.end());
+                }
             }
         }
     }
@@ -468,7 +482,7 @@ struct ControlAttempts {
         const auto limit = sent.begin() + count;
         const auto accepted = std::find(sent.begin(), limit, reply.sequence);
         if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
-        Validate(reply, Kind::ExecutorReply, watch.session, *accepted);
+        ValidateExecution(reply, watch.session, *accepted, uint32_t(watch.workers[rank].rank), cmd);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
         if (!target) DecodeReply(cmd, reply.payload, rank);
         if (count == 1) return;
@@ -572,6 +586,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                             --remaining;
                         }
                     }
+                } catch (const ExecutorFailure &) {
+                    throw;
                 } catch (const std::exception &error) {
                     // 子进程退出时 socket 可比 pidfd 先就绪，保留真实退出码。
                     if (fds[i].revents & POLLHUP) {
@@ -652,7 +668,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         const bool sent = attempts.frozen[rank] != 0;
         if (message.sequence == batch.sequence) {
             if (!sent || result.sequence) throw std::runtime_error("unexpected independent batch reply");
-            Validate(message, Kind::ExecutorReply, watch.session, batch.sequence);
+            ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
             result = std::move(message);
             window.batchLast[rank] = release.sequence != 0;
             if (++computed == size) {
@@ -734,7 +750,7 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
 
     auto batchDeadline = Deadline::max();
     auto initialized = ReceiveGroup(watch, initDeadline, [&](size_t rank, const Message &message) {
-        Validate(message, Kind::ExecutorReply, watch.session, init.sequence);
+        ValidateExecution(message, watch.session, init.sequence, uint32_t(watch.workers[rank].rank), begin);
         DecodeReply(begin, message.payload, rank);
         if (batchDeadline == Deadline::max()) batchDeadline = Clock::now() + timeout;
         Send(watch.workers[rank].fd, batch, batchDeadline, &watch);
@@ -742,8 +758,8 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
     auto result = DecodeGroupControlReply(begin, initialized, watch.workers.size(), true);
 
     watch.sequence = batch.sequence;
-    auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t, const Message &message) {
-        Validate(message, Kind::ExecutorReply, watch.session, batch.sequence);
+    auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t rank, const Message &message) {
+        ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
     });
     auto replies = DecodeGroupPlanReplies(plans, completed, watch.workers.size());
     const bool retried = result.declinedPrefix != 0;
@@ -754,8 +770,8 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
         watch.sequence = ++sequence;
         Message retry{Kind::ExecutorCommand, watch.session, sequence, EncodeCommand(next)};
         for (const auto &worker : watch.workers) Send(worker.fd, retry, initDeadline, &watch);
-        auto received = ReceiveGroup(watch, initDeadline, [&](size_t, const Message &message) {
-            Validate(message, Kind::ExecutorReply, watch.session, retry.sequence);
+        auto received = ReceiveGroup(watch, initDeadline, [&](size_t rank, const Message &message) {
+            ValidateExecution(message, watch.session, retry.sequence, uint32_t(watch.workers[rank].rank), next);
         });
         return DecodeGroupControlReply(next, received, watch.workers.size(), true);
     });
@@ -1121,10 +1137,12 @@ struct ProcessGroup::Impl {
             };
         }
         std::optional<Kind> received;
-        auto validate = [&](const Message &message) {
+        auto validate = [&](uint32_t rank, const Message &message) {
             if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
                 Validate(message, Kind::ReloadCancelled, session, sequence);
                 if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
+            } else if (reply == Kind::ExecutorReply) {
+                ValidateExecution(message, session, sequence, rank, payload);
             } else {
                 Validate(message, reply, session, sequence);
             }
@@ -1133,16 +1151,19 @@ struct ProcessGroup::Impl {
             received = message.kind;
         };
         if (children.size() > 1)
-            return ReceiveGroup(context, deadline, [&](size_t, const Message &message) { validate(message); },
-                                nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown);
+            return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
+                validate(uint32_t(context.workers[i].rank), message);
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown);
 
         // 单连接仍须先核对重试尾帧。
         std::vector<Message> results;
         for (auto &child : children) {
             try {
                 auto message = ReceiveCurrent(child.fd, deadline, watch, &child.tail);
-                validate(message);
+                validate(uint32_t(child.info.rank), message);
                 results.push_back(std::move(message));
+            } catch (const ExecutorFailure &) {
+                throw;
             } catch (const WorkerExited &) {
                 throw;
             } catch (const std::exception &e) {
@@ -1768,6 +1789,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             impl->Fail(error.what());
             if (!impl->children.empty()) throw std::runtime_error(impl->error);
             throw;
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
+            throw;
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
@@ -1799,10 +1823,13 @@ std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
             auto watch = impl->WatchWorkers();
             Send(child.fd, {Kind::ExecutorCommand, impl->session, sequence, payload}, deadline, &watch);
             auto reply = Receive(child.fd, deadline, &watch);
-            Validate(reply, Kind::ExecutorReply, impl->session, sequence);
+            ValidateExecution(reply, impl->session, sequence, uint32_t(rank), query);
             CheckWorkerExits(watch);
             return protocol::DecodeReply(query, reply.payload, rank);
         } catch (const RequestQueryError &) {
+            throw;
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
             throw;
         } catch (const std::exception &error) {
             impl->Fail("query rank " + std::to_string(rank) + ": " + error.what());
@@ -1825,6 +1852,9 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
             return protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size());
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
+            throw;
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
@@ -1842,6 +1872,9 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
         try {
             protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
                                            impl->options.releaseRetry, end, plans, *window);
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
+            throw;
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
@@ -1864,6 +1897,9 @@ std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,
                 std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans);
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
+            throw;
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);
@@ -1887,6 +1923,9 @@ std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
         try {
             return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
                                   std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window);
+        } catch (const ExecutorFailure &error) {
+            impl->Fail(error.what());
+            throw;
         } catch (const std::exception &error) {
             impl->Fail(error.what());
             throw std::runtime_error(impl->error);

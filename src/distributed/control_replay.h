@@ -103,6 +103,9 @@ public:
             throw std::runtime_error("expected initial release command");
     }
 
+    /** 异步回收失败也必须关联首发指令，不能沿用之后的查询或计算序号。 */
+    uint64_t OriginalSequence() const { return first.sequence; }
+
     /** 只反馈一次进行中，回显原始身份和原因，严禁附带新容量。 */
     Message Progress() const { return {Kind::ReleasePending, first.session, first.sequence, first.payload}; }
 

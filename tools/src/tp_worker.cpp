@@ -34,6 +34,7 @@
 #include "tp_sum_trace.h"
 #include "weight_trace.h"
 #include "distributed/executor_protocol.h"
+#include "distributed/executor_failure.h"
 #include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/qwen3_executor.h"
@@ -759,6 +760,9 @@ int main(int argc, char **argv) {
     const char *phase = "arguments";
     bool canReport = false;
     PendingReply previous;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+    std::optional<weaveinfer::distributed::ExecutorOrigin> execution;
+#endif
     try {
         std::map<std::string, uint64_t> args;
         std::string modelType, modelDir;
@@ -912,8 +916,11 @@ int main(int argc, char **argv) {
         while (true) {
             phase = "receive";
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            execution.reset();
             if (deferred) {
                 phase = "release_progress";
+                execution = weaveinfer::distributed::ExecutorOrigin{session, deferred->OriginalSequence(),
+                    uint32_t(rank), weaveinfer::distributed::ExecutorOp::EndRequest};
                 Message ready{};
                 if (!ReceiveDuringRelease(kWorkerFd, ready, [&] {
                     if (auto result = executor->PollRelease()) {
@@ -925,6 +932,7 @@ int main(int argc, char **argv) {
                     return false;
                 })) continue;
                 queued.emplace(std::move(ready));
+                execution.reset();
             }
             auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
             queued.reset();
@@ -985,6 +993,8 @@ int main(int argc, char **argv) {
             switch (message.kind) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
                 case Kind::ExecutorCommand:
+                    execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
+                        static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
                         runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant ||
@@ -1259,10 +1269,24 @@ int main(int argc, char **argv) {
         // 旧帧尚未写完时，禁止把错误帧追加到半帧中。连接退出仍由协调器检测并隔离。
         if (canReport && !previous.Pending()) {
             try {
-                std::string reason = e.what();
-                reason.resize(std::min<size_t>(reason.size(), 4096));
-                Send(kWorkerFd, {Kind::Error, session, sequence, {reason.begin(), reason.end()}},
-                     Clock::now() + std::chrono::seconds(1));
+                const auto deadline = Clock::now() + std::chrono::seconds(1);
+                Message frame{Kind::Error, session, sequence, {}};
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                if (const auto *failure = dynamic_cast<const weaveinfer::distributed::ExecutorFailure *>(&e);
+                    execution && failure) {
+                    try {
+                        frame = EncodeExecutorFailure(failure->detail, *execution);
+                    } catch (const std::exception &) {
+                        // 无法形成可信的结构化错误时仍保留旧诊断，不得借机报告成功。
+                    }
+                }
+#endif
+                if (frame.kind == Kind::Error) {
+                    std::string reason = e.what();
+                    reason.resize(std::min<size_t>(reason.size(), 4096));
+                    frame.payload.assign(reason.begin(), reason.end());
+                }
+                Send(kWorkerFd, frame, deadline);
             } catch (...) {
             }
         }

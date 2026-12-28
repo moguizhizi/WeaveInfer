@@ -77,6 +77,10 @@ elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime
     runner=run_model_lifetime.py
+elif [[ ${1:-} == --input-rejection-only ]]; then
+    shift
+    name=input_rejection
+    runner=run_input_rejection.py
 elif [[ ${1:-} == --begin-rejection-only ]]; then
     shift
     name=begin_rejection

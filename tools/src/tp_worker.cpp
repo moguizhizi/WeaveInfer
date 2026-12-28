@@ -1032,8 +1032,10 @@ int main(int argc, char **argv) {
                         Validate(next, Kind::ExecutorCommand, session, sequence + 1);
                         if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
                         queued = std::move(next);
-                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
+                        if (traceAhead && world == 1) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
                             static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
+                        if (traceAhead && world > 1) std::fprintf(stderr, "WEAVEINFER_TP_AHEAD %d queued %llu %u\n",
+                            int(rank), static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
                     };
                     auto cancellations = [&] {
                         Message notice{};
@@ -1071,9 +1073,12 @@ int main(int argc, char **argv) {
                                 if (ahead) cancellations();
                             });
                     }
-                    if (traceAhead && ahead)
+                    if (traceAhead && ahead && world == 1)
                         std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
                             static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
+                    if (traceAhead && ahead && world > 1)
+                        std::fprintf(stderr, "WEAVEINFER_TP_AHEAD %d completed %llu %u %u\n",
+                            int(rank), static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
                     break;
                 }
 #endif
@@ -1281,7 +1286,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (allowAhead) {
-                const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool probe = world == 1 && queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
                                                     deadline, probe);
                 if (probe && blocked)

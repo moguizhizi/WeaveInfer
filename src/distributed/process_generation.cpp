@@ -91,11 +91,9 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
     backend.batchAsync = [&group](const auto &plans, auto receipt) {
         return group.ExecuteModelBatchAsync(plans, std::move(receipt));
     };
-    if (backend.ranks == 1) {
-        backend.windowAsync = [&group](const auto &plans, auto window) {
-            return group.ExecuteWindowAsync(plans, std::move(window));
-        };
-    }
+    backend.windowAsync = [&group](const auto &plans, auto window) {
+        return group.ExecuteWindowAsync(plans, std::move(window));
+    };
     backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
@@ -144,7 +142,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
     if (!schedule.maxBatch || schedule.maxBatch > kMaxLocalRequests ||
         schedule.maxBatch > schedule.maxBatchedTokens ||
-        (backend.ranks > 1 && backend.windowAsync) ||
+        (backend.windowAsync && (backend.fusedPrefill || backend.sample || !backend.batchAsync)) ||
         (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample)))
         throw std::invalid_argument("invalid generation batch capacity");
     if (cache && (backend.fusedPrefill || backend.residentPageTokens != 128 ||

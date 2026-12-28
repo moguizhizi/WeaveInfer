@@ -31,17 +31,17 @@ inline ncclComm_t WorkerCollective(int device, uint32_t rank, uint32_t world, nc
 }
 
 /**
- * 对同组 Worker 的离散前缀位置逐项取交集。所有卡使用同一输入和页长，未命中也提交全零。
+ * 对同组 Worker 的有效位置逐项取交集。即使本卡没有有效位置，也须以相同的长度参与。
  * @param group 已核实身份的本副本多卡通信组。
- * @param flags 主机 uint8[count]，第 i 个位置为 1 表示可恢复前 i+1 页。同步返回交集。
- * @param count 固定候选数，只由模型服务上限和页长确定。
+ * @param flags 主机 uint8[count]，每位为 1 表示本卡允许恢复该前缀或执行该续算行。同步返回交集。
+ * @param count 同一操作各卡共同的前缀候选数或原始续算行数。
  * @param workspace 本次操作独占的设备通信区，不得覆盖仍在消费的采样结果。
  * @param bytes 通信区可用字节数。设备或通信失败抛出异常，不能作为未命中继续执行。
  */
-inline void IntersectPrefixPositions(ncclComm_t group, uint8_t *flags, size_t count,
-                                     void *workspace, size_t bytes) {
+inline void IntersectWorkerFlags(ncclComm_t group, uint8_t *flags, size_t count,
+                                 void *workspace, size_t bytes) {
     if (!group || !flags || !count || !workspace || bytes < count)
-        throw std::invalid_argument("invalid prefix exchange buffer");
+        throw std::invalid_argument("invalid worker flag buffer");
     const auto stream = cudaStreamPerThread;
     const bool copied = cudaMemcpyAsync(workspace, flags, count, cudaMemcpyHostToDevice, stream) == cudaSuccess;
     const auto reduction = copied ? ncclAllReduce(workspace, workspace, count, ncclUint8, ncclMin, group, stream)
@@ -50,9 +50,9 @@ inline void IntersectPrefixPositions(ncclComm_t group, uint8_t *flags, size_t co
         cudaMemcpyAsync(flags, workspace, count, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
     // 即使归约提交失败，也须先收尾前一笔借用主机缓冲区的异步拷贝。
     const auto done = cudaStreamSynchronize(stream);
-    RequireNccl(reduction, "NCCL prefix positions");
+    RequireNccl(reduction, "NCCL worker flags");
     if (done != cudaSuccess || !submitted)
-        throw std::runtime_error("prefix position exchange failed");
+        throw std::runtime_error("worker flag exchange failed");
 
     ConfirmWorkerCollective(group);
 }

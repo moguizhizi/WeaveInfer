@@ -171,7 +171,7 @@ inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享�
 inline constexpr uint32_t kRetryPrefix = 0x32545352; // RST2，撤销一次已确认失效的恢复，沿用原请求输入。
 inline constexpr uint32_t kDeclinedPrefix = 0x314c4344; // DCL1，领取前确认该位置失效，不代表设备故障。
 inline constexpr uint32_t kRestoreLimit = 0x31545352; // RST1，初始化时声明整页恢复上限。
-/** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
+/** 普通 TP 提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
 
 /** 按原始 FP64 位模式发送，避免温度和 Top-P 在协议传递中舍入。 */
@@ -1285,6 +1285,24 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
 }
 
 /**
+ * 核对同一计划行的非根卡进度，仅归并资源，不覆盖根卡输出。
+ * @param result 根卡回执，依组内编号依次追加本地用量。
+ * @param item 已按非根卡协议核实的本卡回执。
+ * @param rank 连接所属的非零组内编号。缺卡、重复或进度冲突时抛出异常。
+ */
+inline void MergePlanProgress(ExecutorReply &result, const ExecutorReply &item, size_t rank) {
+    if (!rank || result.rankUsage.size() != rank)
+        throw std::runtime_error("out of order TP progress");
+    if (item.vocab != result.vocab || item.computed != result.computed ||
+        (result.verified && (!item.verified || item.verified->accepted != result.verified->accepted)) ||
+        item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
+        throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
+    result.nextDraftLimit = std::min(result.nextDraftLimit, item.nextDraftLimit);
+    MergeReadyPages(result, item);
+    result.rankUsage.push_back(item.usage);
+}
+
+/**
  * 汇总普通 TP 批次。通信线程已验证外层会话与序号，回执按连接索引存放，与就绪顺序无关。
  * @param plans 已下发的非空执行计划，各卡顺序相同。
  * @param messages 当前指令已收齐的控制帧，索引即组内编号。
@@ -1310,13 +1328,7 @@ inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<Execu
         for (size_t i = 0; i < results.size(); ++i) {
             auto &result = results[i];
             const auto &item = peer[i];
-            if (item.vocab != result.vocab || item.computed != result.computed ||
-                (result.verified && (!item.verified || item.verified->accepted != result.verified->accepted)) ||
-                item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
-                throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
-            result.nextDraftLimit = std::min(result.nextDraftLimit, item.nextDraftLimit);
-            MergeReadyPages(result, item);
-            result.rankUsage.push_back(item.usage);
+            MergePlanProgress(result, item, rank);
         }
     }
     return results;
@@ -1344,10 +1356,11 @@ inline uint32_t ReadRevocation(const Message &message, uint64_t session, uint64_
  * @param plans 原始计划，最多 16 项。
  * @param skipped 执行前跳过的位置掩码。
  * @param replies 未跳过项按原顺序返回的真实结果。
+ * @param rank 本卡组内编号，非根卡只回报本地进度和资源。
  * @return 完整的提前批次应答，拒绝多余或缺失的回执。
  */
 inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand> &plans, uint32_t skipped,
-                                               const std::vector<ExecutorReply> &replies) {
+                                               const std::vector<ExecutorReply> &replies, size_t rank = 0) {
     ValidatePlans(plans);
     if (skipped >> plans.size()) throw std::runtime_error("invalid skipped positions");
     std::vector<uint8_t> out;
@@ -1363,7 +1376,7 @@ inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand
             const auto &reply = replies.at(executed++);
             if (reply.readyPages && executed != replies.size())
                 throw std::runtime_error("KV pages before end of continuation");
-            auto frame = EncodeReply(cmd, reply);
+            auto frame = EncodeReply(cmd, reply, rank);
             Put32(out, uint32_t(frame.size()));
             out.insert(out.end(), frame.begin(), frame.end());
         }
@@ -1377,10 +1390,11 @@ inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand
  * 按提交顺序核对所有续算身份。空项仅表示 Worker 已跳过，控制线程仍须验证停止原因。
  * @param plans 已发送的续算计划。
  * @param payload 独立的第二帧应答。
+ * @param rank 由本卡连接确定，非根卡只核对进度，不能传回采样值。
  * @return 与原计划一一对应的实际结果，帧损坏时抛异常。
  */
 inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
-        const std::vector<ExecutorCommand> &plans, const std::vector<uint8_t> &payload) {
+        const std::vector<ExecutorCommand> &plans, const std::vector<uint8_t> &payload, size_t rank = 0) {
     BodyReader in(payload);
     if (plans.empty() || plans.size() > kMaxLocalRequests || in.U32() != kAheadBatch || in.U32() != plans.size())
         throw std::runtime_error("invalid continuation count");
@@ -1388,6 +1402,7 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
     if (skipped >> plans.size()) throw std::runtime_error("invalid continuation mask");
     std::vector<std::optional<ExecutorReply>> replies(plans.size());
     bool receivedPages = false;
+    uint32_t vocab = 0;
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         if (skipped & (1u << i)) {
@@ -1397,11 +1412,42 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
                 throw std::runtime_error("skipped continuation identity mismatch");
         } else {
             if (receivedPages) throw std::runtime_error("KV pages before end of continuation");
-            replies[i] = DecodeReply(cmd, in.ReplyFrame());
+            replies[i] = DecodeReply(cmd, in.ReplyFrame(), rank);
+            if (vocab && vocab != replies[i]->vocab)
+                throw std::runtime_error("inconsistent continuation vocabulary");
+            vocab = replies[i]->vocab;
             receivedPages = replies[i]->readyPages.has_value();
         }
     }
     in.Finish();
     return replies;
+}
+
+/**
+ * 按原始行号合并提前续算结果。收到全部回执后才能发布，空行必须在所有卡上同时跳过。
+ * @param plans 实际下发的续算计划，顺序在整个窗口内不变。
+ * @param messages 已按指令号核实的逐卡回执，以连接编号为下标。
+ * @param world 该副本的参与卡数，至少一张卡。
+ * @return 含逐卡用量和根卡输出的原始行数组，缺失、掩码分歧或进度差异均抛异常。
+ */
+inline std::vector<std::optional<ExecutorReply>> DecodeGroupAheadReplies(
+        const std::vector<ExecutorCommand> &plans, const std::vector<Message> &messages, size_t world) {
+    if (!world || messages.size() != world) throw std::runtime_error("incomplete TP continuation replies");
+    auto results = DecodeAheadReplies(plans, messages.front().payload);
+    if (world == 1) return results;
+
+    for (auto &result : results) {
+        if (!result) continue;
+        result->rankUsage.reserve(world);
+        result->rankUsage.push_back(result->usage);
+    }
+    for (size_t rank = 1; rank < world; ++rank) {
+        const auto peer = DecodeAheadReplies(plans, messages[rank].payload, rank);
+        for (size_t i = 0; i < results.size(); ++i) {
+            if (bool(peer[i]) != bool(results[i])) throw std::runtime_error("inconsistent TP continuation mask");
+            if (results[i]) MergePlanProgress(*results[i], *peer[i], rank);
+        }
+    }
+    return results;
 }
 }

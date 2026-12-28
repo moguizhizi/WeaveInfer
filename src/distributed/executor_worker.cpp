@@ -118,7 +118,7 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
     auto *results = static_cast<float *>(memory.Address(output));
     const bool verify = protocol::CheckMtpPlans(plans, mtpLimit);
     auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit);
-    const bool eligible = !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+    const bool eligible = !mtpLimit && !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
     // 图行数已经固定。提前计划也可能引用本批次的结果槽。两者都不能在本卡单独删行。
@@ -131,7 +131,7 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
         [this, plans = std::move(plans), original = std::move(original), skipped,
          submitted = std::move(submitted), logits = std::move(submission.logits)](BatchReport report) {
             auto replies = Finish(plans, submitted, std::move(report), logits);
-            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies);
+            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies, parallel.rank);
             return protocol::EncodePlanReplies(plans, replies, parallel.rank);
         }, eligible ? prefetch : nullptr);
 }
@@ -215,9 +215,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             return releasing->Owns(plan.key);
         }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});
         if (!ahead) return Execute(std::move(plans), prefetch, {}, 0, graphRows);
-        if (parallel.world != 1)
+        if (mtpLimit)
             throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Batch,
-                                   "ahead decode requires a single worker"});
+                                   "cannot submit ahead of unconfirmed verification"});
 
         // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
         sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);
@@ -226,10 +226,18 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         const auto now = protocol::Clock::now().time_since_epoch();
         skipped |= sync_worker::StoppedRows(plans, active,
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        if (parallel.world > 1) {
+            // 确认首轮采样后才借用词表汇总区。开始协商即固定本次提交，迟到的撤销在交付前处理。
+            if (!gathered || !vocabulary) throw std::logic_error("missing TP continuation workspace");
+            skipped = sync_worker::AgreeContinuation(plans.size(), skipped, [&](uint8_t *flags, size_t count) {
+                IntersectWorkerFlags(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
+            });
+        }
+
         std::vector<ExecutorCommand> ready;
         for (size_t i = 0; i < plans.size(); ++i)
             if (!(skipped & (1u << i))) ready.push_back(plans[i]);
-        if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {});
+        if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {}, parallel.rank);
         return Execute(std::move(ready), {}, std::move(plans), skipped, 0);
     }
     auto cmd = protocol::DecodeCommand(payload);
@@ -282,7 +290,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     // 只捕获长寿命的 Worker。初始化与逐行采样串行，采样返回前已完成通信区消费。
                     params.options.intersectPrefixes = [this](uint8_t *flags, size_t count) {
                         if (!gathered || !vocabulary) throw std::logic_error("missing TP prefix workspace");
-                        IntersectPrefixPositions(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
+                        IntersectWorkerFlags(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
                     };
                 }
             }
@@ -373,9 +381,6 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (parallel.world > 1 && cmd.guard && !mtpLimit)
-                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request,
-                                       "continuation guard requires a single worker", cmd.key});
             const auto current = active.find(cmd.key.uuid);
             uint32_t slot = 0;
             if (cmd.retryPrefix) {

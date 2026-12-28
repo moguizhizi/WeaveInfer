@@ -327,7 +327,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
 /**
  * 本代依赖已由 PrepareBatch 确认。到期或前一采样命中停止条件时，只移除该请求。
- * @param plans 已检查身份、位置和采样来源的单卡计划。
+ * @param plans 已检查身份、位置和采样来源的本卡计划。
  * @param active 本卡活动表。中间 Prefill 不从结果槽推断停止条件。
  * @param nowNs 同主机单调时钟纳秒数。
  * @return 执行前须跳过的原始行号掩码，不作为资源归还确认。
@@ -344,6 +344,30 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
             (cmd.phase == Phase::Decode && req.sample &&
              std::find(guard.eos.begin(), guard.eos.end(), *req.sample) != guard.eos.end()))
             skipped |= 1u << i;
+    }
+    return skipped;
+}
+
+/**
+ * 在多卡提前续算前核对执行行。取消和到期在各卡的观察时刻可能不同，必须先取有效行交集。
+ * @param count 各卡收到的原始行数，掩码中的低位对应较早的行。
+ * @param skipped 本卡确定失效的行，包含前一采样的停止条件，任何卡都不能恢复这些行。
+ * @param intersect 对连续的 uint8 标记原位取全组最小值，所有卡均须参与，包括本卡全跳过的情况。
+ * @return 各卡统一跳过的位置。非法标记或本卡失效行被恢复时抛异常，禁止继续前向。
+ */
+template<class Intersect>
+uint32_t AgreeContinuation(size_t count, uint32_t skipped, Intersect intersect) {
+    if (!count || count > kMaxLocalRequests || (skipped >> count))
+        throw std::runtime_error("invalid local continuation mask");
+
+    std::array<uint8_t, kMaxLocalRequests> allowed{};
+    for (size_t i = 0; i < count; ++i) allowed[i] = (skipped & (1u << i)) ? 0 : 1;
+    intersect(allowed.data(), count);
+
+    for (size_t i = 0; i < count; ++i) {
+        if (allowed[i] > 1 || (allowed[i] && (skipped & (1u << i))))
+            throw std::runtime_error("invalid collective continuation mask");
+        if (!allowed[i]) skipped |= 1u << i;
     }
     return skipped;
 }

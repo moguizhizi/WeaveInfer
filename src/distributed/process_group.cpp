@@ -620,6 +620,13 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 }
 } // namespace
 
+std::vector<Message> ReceiveWindowGroup(WaitContext &context, Deadline deadline,
+                                        const std::vector<ExecutorCommand> &plans) {
+    return ReceiveGroup(context, deadline, [&](size_t rank, const Message &message) {
+        ValidateExecution(message, context.session, context.sequence, uint32_t(context.workers[rank].rank), plans);
+    });
+}
+
 bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish) {
     PendingFrame reader;
     bool completed = false;
@@ -756,8 +763,9 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
                                        const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
                                        DecodeGraphs graphs) {
+    // 停止条件随本代重新下发，与初始化是否依赖已缓存的前缀无关。
     if (watch.workers.size() < 2 || sequence > UINT64_MAX - 2 || begin.op != ExecutorOp::BeginRequest ||
-        begin.key.generation < 2 || begin.guard || begin.retryPrefix ||
+        begin.key.generation < 2 || begin.retryPrefix ||
         std::any_of(plans.begin(), plans.end(), [&](const auto &cmd) {
             return cmd.trace || (cmd.key.uuid == begin.key.uuid && !IsRecomputeStart(begin, cmd));
         })) throw std::invalid_argument("invalid independent restore batch");
@@ -2052,7 +2060,7 @@ std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
 }
 
 /**
- * 在普通 TP1 批次仍在途时送出唯一的续算帧。两条指令独立编号，整段由同一通信线程独占。
+ * 在普通 TP 批次仍在途时送出唯一的续算帧。两条指令独立编号，整段由同一通信线程独占。
  * @param plans 本轮已核实的非诊断批次。
  * @param window 由控制线程按原计划行号提交或撤销，通信线程不访问请求状态。
  * @return 提前批次的独立回执。首帧发布后仍需等待本 future，任何通信异常都隔离进程组。
@@ -2062,11 +2070,11 @@ std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
     if (!window) throw std::invalid_argument("missing continuation window");
     ValidatePlans(plans);
     return impl->Submit([this, window, plans = std::move(plans)]() -> BatchWindow::Tail {
-        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
-            throw std::logic_error("window requires a ready TP1 GPU group");
+        if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
+            throw std::logic_error("window requires a ready TP GPU group");
         protocol::CheckMtpPlans(plans, 0);
         try {
-            return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
+            return ExchangeWindow(impl->WatchWorkers(), impl->sequence,
                                   std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window, impl->graphs);
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());

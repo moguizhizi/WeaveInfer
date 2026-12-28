@@ -114,7 +114,7 @@ public:
     }
 };
 
-/** 单卡提前续算或多 Token 验证的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
+/** 提前续算或多 Token 验证的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
     std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
@@ -157,7 +157,7 @@ struct ExecutorCommand {
  */
 inline bool IsRecomputeStart(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
     return begin.op == ExecutorOp::BeginRequest && begin.key.generation > 1 && !begin.restoreLimit &&
-           !begin.restorePages && !begin.retryPrefix && !begin.guard && begin.step < begin.prompt.size() &&
+           !begin.restorePages && !begin.retryPrefix && begin.step < begin.prompt.size() &&
            cmd.op == ExecutorOp::ExecuteBatch && cmd.key == begin.key && !cmd.release && !cmd.trace &&
            cmd.phase == Phase::Prefill && !cmd.start && cmd.count && cmd.count <= begin.prompt.size() &&
            cmd.step == (cmd.count == begin.prompt.size() ? begin.step + 1 : 0);

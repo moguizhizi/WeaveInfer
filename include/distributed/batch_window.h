@@ -9,7 +9,7 @@
 
 namespace weaveinfer::distributed {
 
-/** 一个 TP1 事务的单次续算入口。调度线程发布一次，通信线程独占取出和实际发送。 */
+/** 一个 TP 组事务的单次续算入口。调度线程发布一次，通信线程独占取出和实际发送。 */
 class BatchWindow {
     std::mutex mutex; ///< 只保护计划交接和撤销掩码，不跨套接字读写持有。
     bool sealed = false; ///< 通信线程取走续算或已读到首帧时关闭，之后不再接收新计划。

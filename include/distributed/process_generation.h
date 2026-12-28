@@ -140,7 +140,7 @@ struct GenerationBackend {
     /** 常驻服务可在等待整轮结果时接收新消息。入队后由通信线程保存计划副本并发布一次完成通知。 */
     std::function<std::future<std::vector<ExecutorReply>>(const std::vector<ExecutorCommand> &,
                                                          std::shared_ptr<WorkerReceipt>)> batchAsync;
-    /** 仅支持本卡设备续算的 TP1 后端提供。首轮和追加的一轮分别发布回执。 */
+    /** 仅支持设备端续算的后端提供。首轮和追加的一轮分别发布回执。 */
     std::function<std::future<BatchWindow::Tail>(const std::vector<ExecutorCommand> &,
                                                   std::shared_ptr<BatchWindow>)> windowAsync;
     /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
@@ -382,7 +382,7 @@ private:
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
                RequestLifecycle *reclaiming = nullptr);
-    /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
+    /** 提前一轮需复核整批身份、未决范围、各卡占用和副本预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
     void CheckRoundProgress(const std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,

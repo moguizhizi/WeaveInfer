@@ -731,7 +731,7 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
         auto &item = running.at(row.order);
         const auto &request = item.request;
         if (row.cmd.phase != Phase::Decode || row.cmd.count != 1 || !request.HasPendingStep() ||
-            request.ResourceAt(0) != RequestLifecycle::Resource::InUse || !(request.Key() == row.cmd.key) ||
+            !request.AllInUse() || !(request.Key() == row.cmd.key) ||
             row.cmd.start != request.Counts().planned || row.cmd.step != row.generated + 1 ||
             row.cmd.step > item.options.maxNewTokens || (events.trace && events.trace(item.sequence)) ||
             Stopped(item, events)) return false;
@@ -886,7 +886,9 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             continue;
         }
         item.nextDraftLimit = reply.nextDraftLimit;
-        if (ahead) request.Execute(cmd.key, 0, cmd.phase);
+        if (ahead) {
+            for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(cmd.key, rank, cmd.phase);
+        }
         if (!request.ForwardCompleted(cmd, reply.computed))
             throw std::runtime_error("obsolete generation batch response");
         TraceCounts("forward", request, cmd);

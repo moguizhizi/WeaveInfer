@@ -1892,5 +1892,15 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 | --- | --- |
 | [HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)，Python | 服务端生成 UUID。提交时若需要立即拿到标识，可在 HTTP/1.1 上发送 `X-Request-Receipt: 1`。服务接收后发送 102 中间回执，包含 `X-Request-ID`、`X-Submission-ID`。最终 JSON 或 SSE 响应头也携带这两个字段。客户端或代理不支持 1xx 时省略该选项，断连仍按本次请求处理 |
 | [取消定位](../../tools/weaveinfer/qwen3_process_server.py)，Python 和标准库 SQLite | DELETE 路径携带外部 ID，可用 `X-Submission-ID` 指明本次提交。按完成顺序保留最近 4096 对标识，不保存请求内容。单实例临时索引为每个已结束的外部 ID 记录是否复用，随实例关闭释放。索引失效时旧式查询返回 503，精确查询仍可用。查找与受理在同一条件锁内完成 |
-| [并发会话](../../tools/weaveinfer/tp_session_io.py)，Python 与[服务命令接收](../../tools/src/tp_service_io.h)，C++ | 普通 TP 通过原序号与 UUID 通知取消。已转发的提交等原生回执后再收尾，重复取消不重复通知。未转发的旧队列项由入口直接撤销。副本池及旧协议的跨进程身份另行核对 |
+| [并发会话](../../tools/weaveinfer/tp_session_io.py)，Python 与[服务命令接收](../../tools/src/tp_service_io.h)，C++ | 普通 TP 通过原序号与 UUID 通知取消。已转发的提交等原生回执后再收尾，重复取消不重复通知。未转发的旧队列项由入口直接撤销。普通 DP 交接见[下一节](#dp-identity)，旧协议的跨进程身份另行核对 |
 | [HTTP 取消回归](../../test/distributed/run_http_cancellation.py)，Python | 后台使用 `--http-cancellation-only --fixtures-only`，验证真实套接字和模拟执行端。见[本机检查](../../project/TODO.md#tp-04s3f)及[旧入口兼容](../../project/TODO.md#tp-04s3g)。多卡延迟清理另按[异步受理](../../project/TODO.md#tp-04s3b)验收 |
+
+<a id="dp-identity"></a>
+
+### 7.32 普通 DP 预约与请求身份
+
+[普通 DP](../dp/README.md) 的三种策略沿用同一提交标识，避免负载预约和延迟分词改变请求归属。
+
+- [Python 入口](../../tools/weaveinfer/qwen3_process_server.py)在副本选择前交接本次 UUID。直接调用[副本池](../../tools/weaveinfer/process_dp.py)时由预约入口在选卡前分配。池内调度序号、各副本的协议序号均与 UUID 独立。重复活动 UUID 不推进轮转游标。同一预约只允许一个调用者消费。
+- [Python TP 适配](../../tools/weaveinfer/process_tp.py)把预约标识传给普通生成和流式生成。[并发会话](../../tools/weaveinfer/tp_session_io.py)把同一标识交给 [C++ 协调器](../../tools/src/tp_service_io.h)，取消按会话序号与 UUID 一起匹配。旧版不支持复用协议的会话仍按原数据报路径执行。
+- [Python 模拟协调进程](../../test/distributed/test_qwen3_session.py)记录真实套接字中的生成与取消请求。使用 `--dp-identity-only --fixtures-only` 运行[身份回归](../../project/TODO.md#tp-04ta)，[空闲副本和旧入口](../../project/TODO.md#tp-04tb)另测。未更改 GPU 前向或采样。

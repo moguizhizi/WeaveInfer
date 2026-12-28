@@ -20,11 +20,11 @@
 | 层级 | 职责 | 实现语言及调用边界 | 代码依据 |
 | --- | --- | --- | --- |
 | 入口与配置 | 选择进程后端、规划副本与 GPU 分配 | Python；模型工厂创建副本池 | [util.py:645](../../tools/weaveinfer/util.py#L645)、[parallel_config.py:256](../../tools/weaveinfer/parallel_config.py#L256) |
-| 路由与队列 | 选择副本、固定请求归属、维护副本 FIFO 与执行位 | Python；在同一调度锁内登记预约 | [process_dp.py:168](../../tools/weaveinfer/process_dp.py#L168)、[process_dp.py:236](../../tools/weaveinfer/process_dp.py#L236) |
+| 路由与队列 | 选择副本、固定请求归属、维护副本 FIFO 与执行位 | Python；在同一调度锁内登记预约 | [process_dp.py:173](../../tools/weaveinfer/process_dp.py#L173)、[process_dp.py:262](../../tools/weaveinfer/process_dp.py#L262) |
 | 会话适配 | 启动独立原生协调器，传递请求及取消信号 | Python；通过 Unix socket 与 C++ 协调器通信 | [qwen3_process_session.py:186](../../tools/weaveinfer/qwen3_process_session.py#L186) |
 | 原生控制 | 管理 worker 进程组，执行 Prefill、采样、Decode 和请求结束 | C++；将前向工作提交给 GPU worker | [process_group.cpp:829](../../src/distributed/process_group.cpp#L829)、[qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80) |
 | GPU 计算 | 执行模型层计算并使用本副本 KV | CUDA C++；由原生执行器管理计算与同步 | [qwen3_layer.h:85](../../include/distributed/qwen3_layer.h#L85)、[qwen3_layer.h:89](../../include/distributed/qwen3_layer.h#L89) |
-| 负载反馈 | 校验原生 worker 的 KV 页统计，更新路由负载快照 | Python；使用原生统计，不以请求长度代替页占用 | [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)、[process_dp.py:155](../../tools/weaveinfer/process_dp.py#L155) |
+| 负载反馈 | 校验原生 worker 的 KV 页统计，更新路由负载快照 | Python；使用原生统计，不以请求长度代替页占用 | [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)、[process_dp.py:160](../../tools/weaveinfer/process_dp.py#L160) |
 
 当前 Python 层承担服务侧副本管理、预约和会话适配，便于复用正式文本、HTTP 与流式入口；
 模型前向、采样及生成循环由原生执行链完成。两层通过会话协议衔接。
@@ -40,13 +40,17 @@
 | `prefix` | 按 Token 前缀可复用长度选择副本；要求启用前缀缓存 |
 | `load` | 按等待数、运行数和原生 KV 使用率计算分数，选择分数最低的副本 |
 
-策略选择见 [process_dp.py:168](../../tools/weaveinfer/process_dp.py#L168)，
+策略选择见 [process_dp.py:173](../../tools/weaveinfer/process_dp.py#L173)，
 前缀缓存配置约束见 [parallel_config.py:141](../../tools/weaveinfer/parallel_config.py#L141)。
+
+轮转和前缀策略优先在没有活动请求、也没有未执行预约的副本中选择。全部繁忙时按各自策略选定副本排队。负载策略始终比较全部可用副本的分数。
+
+[Python 副本池](../../tools/weaveinfer/process_dp.py#L173)在选卡前固定[本次提交的 UUID](../tp/IMPLEMENTATION_PLAN.md#dp-identity)。入口已有标识时沿用，直接调用时由副本池生成。调度日志保留该标识供比对，并发会话据此向 C++ 协调器传递同一提交的生成及取消指令。
 
 三种策略均在选定副本后登记预约并进入该副本 FIFO。每副本最多一个活动请求，
 队首请求在副本空闲时获得执行位；生成或流式请求结束并完成清理后归还执行位。
-相关逻辑见 [process_dp.py:236](../../tools/weaveinfer/process_dp.py#L236)、
-[process_dp.py:272](../../tools/weaveinfer/process_dp.py#L272)。
+相关逻辑见 [process_dp.py:262](../../tools/weaveinfer/process_dp.py#L262)、
+[process_dp.py:315](../../tools/weaveinfer/process_dp.py#L315)。
 
 `load` 使用以下评分：
 
@@ -56,7 +60,7 @@
 
 KV 使用率来自原生 worker 的总页数与空闲页数，取副本内各 worker 的最大占用比例；
 图示 TP=1 时，每副本对应一个 GPU worker。计算与校验见
-[process_dp.py:155](../../tools/weaveinfer/process_dp.py#L155)、
+[process_dp.py:160](../../tools/weaveinfer/process_dp.py#L160)、
 [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)。
 
 ## 文件与版本

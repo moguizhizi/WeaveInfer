@@ -871,7 +871,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S27a](#tp-04s27a) | 工作区诊断记录判定 | Python | 10/10 | 验收成功 | 仅核对混排复用证据及反例 |
 | [TP-04S27b](#tp-04s27b) | 本卡工作区租约与容量 | C++ 主机检查已编写 | 待编译运行 10 例 | 未验收 | 核对末段、输出借用、区域隔离和扩容 |
 | [TP-04S27c](#tp-04s27c) | 单卡混排工作区复用与输出 | 已接单卡进程用例 | 待编译运行 | 未验收 | 两次多行拼接复用已确认的设备区域，各请求与单独执行对照 |
-| [TP-04S28](#tp-04s28) | [13.7 CUDA Graph 固定缓冲区的生命周期](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers) | 已确认六条原则，待落实 | 待验证 | 未验收 | 请求结束保留仍需回放的缓冲区，并发冲突须隔离。换址前使相关旧图失效，无使用者且设备访问结束后才释放 |
+| [TP-04S28](#tp-04s28) | [13.7 CUDA Graph 固定缓冲区的生命周期](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers) | 已接[回放和输出持有保护](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph) | 待验证 | 未验收 | Qwen3.5 跨请求固定地址、重建和并发回放隔离待接入验证 |
 | [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已接稠密 TP1 和普通 DP 选择副本前的 UUID 交接，旧协议仍需核对 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
 | [TP-04Ta](#tp-04ta) | [普通 DP 预约到会话的身份传递](../docs/tp/IMPLEMENTATION_PLAN.md#dp-identity) | 入口、选卡、排队与并发会话已接入 | 20/20 后台模拟通过 | 验收成功 | Python 正式工厂及套接字模拟，含撤销、取消、外部 ID 复用和日志，不含设备 |
 | [TP-04Tb](#tp-04tb) | 普通 DP 空闲副本与路由兼容 | 轮转和前缀优先空闲，保留负载评分 | 51 个测试方法后台通过 | 验收成功 | 仅原有普通副本池的 Python 工厂、队列、路由回归，后续故障隔离另行验收 |
@@ -989,7 +989,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AHf](#tp-04ahf) | [稠密副本分片与组批证据校验](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-native) | 已补正反例和副本目录隔离 | 26/26 后台模拟通过 | 验收成功 | 限 Python 检查器及模拟会话，加载与生成分别见 TP-04AH、TP-04AHe |
 | [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认 TP=1 时各卡完整复制路由专家以外的权重，待实现 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
-| [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 沿用公共框架分工，待接入进程后端 | 待验证 | 未验收 | 核对公共流程与模型专有前向分离，图和固定缓冲区归属本卡模型实例 |
+| [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已接[公共图管理](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph)与存量进程路径 | 待验证 | 未验收 | 仅迁移现有两处捕获入口。Qwen3.5 预热与执行能力另列 |
+| [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
+| [TP-04AJ1b](#tp-04aj1b) | 本卡图状态与失败保护 | C++ 主机检查已编写 | 待编译运行 17 例 | 未验收 | 覆盖持有、销毁、调用顺序和故障注入 |
+| [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
 | [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认加载后在预热阶段捕获，待实现 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
 | [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认更新本轮输入后回放，待实现 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
 | [TP-04AJ4](#tp-04aj4) | [17.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已确认首版 Prefill 使用 Eager，Decode 无兼容图时安全回退，待实现 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
@@ -4776,6 +4779,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aj1"></a>
 
 **TP-04AJ1｜CUDA Graph 公共机制与执行器分工**　根据 2026-12-26 确认的[第 17.1 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay)和[模型实现边界](#tp-04b13)，核对公共框架提供捕获、实例化、回放和销毁流程，执行器提供本模型前向及匹配条件。检查各 Worker 只使用本卡模型实例的图和缓冲区。稠密与 MoE 执行器独立性见 [TP-04B15](#tp-04b15)，固定缓冲区生命周期见 [TP-04S28](#tp-04s28)。
+
+<a id="tp-04aj1a"></a>
+
+**TP-04AJ1a｜旧会话协议回归**　后台 --worker-graph-only --fixtures-only 在 20261228T121258Z_worker_graph_ac2a2d8d 运行五个 Python 回归方法，检查 Eager 与 Graph 计数、缺失证据、错误回退、收尾及重新加载。没有加载原生模型。
+
+<a id="tp-04aj1b"></a>
+
+**TP-04AJ1b｜公共图主机检查**　--worker-graph-only 的主机模式使用已有 C++ 检查器，对空图、重复捕获、流错配、预热结果、在途访问、重复确认、多个消费者、旧弱引用、重复回放和销毁重建分别核对调用次序。在七个阶段分别注入异常，确认捕获体失败时中止捕获，失败后禁止重发。
+
+<a id="tp-04aj1c"></a>
+
+**TP-04AJ1c｜存量进程路径**　按原有 Qwen3 Decode、普通 TP 专家和 Attention DP/EP 设备验收，核对图工作区计数、每步结果、结束、清理及模型卸载。检查旧协议的请求级清理和已支持的模型级复用。Qwen3.5 实例的提前捕获另见 [TP-04AJ2](#tp-04aj2)。
 
 <a id="tp-04aj2"></a>
 

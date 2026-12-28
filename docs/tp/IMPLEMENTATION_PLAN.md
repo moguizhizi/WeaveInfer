@@ -2375,3 +2375,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)按启动时已预留的最大采样行数限制总容量。多行结果按本卡词表宽度拼成 FP32 矩阵，在准备 KV 页前取得区域，首行产生后按需申请设备存储。CUDA Runtime 在当前流内逐行复制。单行沿用模型直接输出，中间 Prefill 不占拼接区。
 - 末段提交持有区域至执行流确认，输出视图持有至[公共 Worker](../../src/distributed/executor_worker.cpp)完成必要的跨卡汇总和采样。取消或结束一条请求不会提前解除整批占用。卸载前核对访问已结束。稠密前向仍按批串行提交，此项没有开启并发前向或改变 CUDA C++ 算子。
 - [主机用例](../../test/distributed/forward_completion_check.cpp)用 C++ 向量模拟设备存储，覆盖异步持有与非重叠写入。[Python 模拟检查](../../test/distributed/run_forward_completion.py)与[设备入口](../../test/distributed/run_qwen35_batch.py)共用记录判定。设备用例还需核对混排和独立执行的实际输出。验收按 [TP-04S27](../../project/TODO.md#tp-04s27) 分列。
+
+<a id="worker-graph"></a>
+
+### 7.85 公共图操作与本卡固定存储的保护
+
+- [公共图管理器](../../src/distributed/worker_graph.h)用 C++ 管理本卡一个规格的预热、捕获、提交、完成与失效。模型在更新固定输入前检查流和占用，确认设备与通信完成后才能交付结果。借出的输出视图具有本次回放独立的引用计数。存在读者或设备任务时不得再次写入或销毁图。
+- [CUDA Runtime 适配](../../src/distributed/worker_cuda_graph.h)管理原图和可执行实例。捕获体抛错时结束捕获并保留原错误。提交结果不明时禁止重复计算，销毁失败时停止释放固定缓冲区，沿用 Worker 隔离流程。
+- [既有进程层执行入口](../../src/distributed/qwen3_layer.cu)用 CUDA C++ 准备模型输入和页表，向公共机制提供本卡前向，保持原有捕获时机、集合通信与回执。普通 TP 的兼容协议在请求收尾清理图，已有 Attention DP/EP 的图保留至卸载。公共管理器不依赖这些模型代码。
+- [C++ 主机检查器](../../test/distributed/worker_graph_check.cpp)通过模拟运行时验证生命周期。[Python 检查入口](../../test/distributed/run_worker_graph.py)复核调用序列，模拟模式沿用现有会话测试。验证分列在 [TP-04AJ1](../../project/TODO.md#tp-04aj1)。暂未在 Qwen3.5 进程执行器中启用图，不能据此认定加载阶段捕获、动态选图或跨卡回放已通过。

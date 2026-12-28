@@ -2518,3 +2518,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../src/distributed/executor_batch.h)在采样前核对整批行号、步号、代次和验证页增量。严格接受连续匹配的前缀，首次不同采用主模型结果，全部匹配时再取一行，遇到停止 ID 立即终止本请求。整批采样及通信检查通过后才提交各项缓存。回退或占用确认失败禁止发布进度。
 - [C++ 批次回执](../../src/distributed/executor_protocol.h)按验证行附加 VMR1，核对起点、候选数、实际保留长度与匹配数。末个 ID 沿用普通结果字段，仅根卡额外发送此前的有效输出。[请求生命周期](../../include/distributed/request_lifecycle.h)将计划上界收缩至实际保留区间，[协调端](../../src/distributed/generation_round.cpp)核对停止边界并逐个交付。普通行线格式不变。
 - [C++ 主机检查器](../../test/distributed/mtp_output_check.cpp)配合 [Python 运行器](../../test/distributed/run_mtp_output.py)的 --mtp-output-only，构造确定的分数选择及缓存回调，核验跨页、混排、停止位置、故障和多卡回执。见 [TP-04AN6a](../../project/TODO.md#tp-04an6a)。调度扩展、真实设备候选预测与混合缓存快照另行验证。
+
+<a id="mtp-scheduler-budget"></a>
+
+### 7.102 逐请求预测额度与主模型预算
+
+- [C++ Worker](../../src/distributed/executor_batch.h)在提交本代前缀及采样进度时，同时记录模型已对齐的下一轮候选上限。它须对本轮所有可能保留的位置都成立。每张卡独立检查本卡额度。[批次回执](../../src/distributed/executor_protocol.h)只在额度为正时附加 MRD1，协调器取所有参与卡的最小值，缺失按零处理。普通解码后也重新评估，不继承抢占前的值。
+- [C++ 协调端](../../src/distributed/generation_round.cpp)先安排基本解码、预填充和首块，再按执行顺序分配余量。[预算账本](../../include/distributed/generation_budget.h)只追加 K 个验证位置，优先使用尾页及已空闲页，并更新本请求的下一步增长预留。已开始验证的未匹配后缀仍计入本轮计算。提交前取消才撤回完整计划。启动下限沿用最大并发数减一加最小合法预填充长度。
+- [同步生成入口](../../src/distributed/process_generation.cpp)复用同一账本和结果校验。逐请求上限同时受用户配置、执行器能力、回执、长度和剩余资源限制。当前预测验证只支持贪心，完整分数诊断和随机采样沿用普通解码。验证结果确认前不提前提交后继批次。多卡恢复与首块并行且恢复页数还未确认时，保留恢复额度。
+- [C++ 预算检查器](../../test/distributed/mtp_budget_check.cpp)和 [Python 运行器](../../test/distributed/run_mtp_budget.py)通过 --mtp-budget-only 检查主机侧预算、主模型计数、连续生成和真实协议帧的多卡合并。模拟回执只用于驱动公共调度，不代表设备预测资源已可用。见 [TP-04AP1a](../../project/TODO.md#tp-04ap1a)。

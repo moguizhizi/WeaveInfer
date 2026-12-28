@@ -452,6 +452,13 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         if (diagnostics && std::string(diagnostics) == "1") {
+            events.rankProgress = [](const RankBatchProgress &progress) {
+                for (const auto &row : progress.rows)
+                    std::fprintf(stderr, "WEAVEINFER_RANK_PROGRESS %s %llu %zu %u %u %llu %d\n",
+                                 RequestIdText(row.key.uuid).data(), static_cast<unsigned long long>(row.key.generation),
+                                 progress.rank, row.start, row.computed,
+                                 static_cast<unsigned long long>(row.usage.pages), int(row.skipped));
+            };
             events.rankDraining = [](const RequestKey &key, size_t rank) {
                 std::fprintf(stderr, "WEAVEINFER_RANK_DRAINING %s %llu %zu\n", RequestIdText(key.uuid).data(),
                              static_cast<unsigned long long>(key.generation), rank);

@@ -105,6 +105,20 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
                 if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
             }
         }
+        if (backend.ranks > 1) {
+            // 先到的卡只报告本卡事实。取消、续算撤销及全组失败都不能把它转为公共计算结果。
+            for (const auto &progress : receipt.TakeBatches()) {
+                if (progress.rank >= backend.ranks || progress.rows.empty() ||
+                    (progress.vocab && progress.vocab != confirmed.vocab))
+                    throw std::runtime_error("invalid worker progress");
+                for (const auto &row : progress.rows) {
+                    if (!row.skipped && (!progress.vocab || row.computed <= row.start || row.usage.slots != 1 ||
+                                         row.usage.pages != ResidentLimit().Required(row.computed)))
+                        throw std::runtime_error("invalid worker resource progress");
+                }
+                if (events.rankProgress) events.rankProgress(progress);
+            }
+        }
         if (ready) {
             queue.RefreshProtection(Clock::now());
             return;

@@ -9,11 +9,13 @@ namespace weaveinfer::distributed::protocol {
  * 由进程组事件循环按就绪顺序收取一轮应答，等候期间仍可转发续算或撤销。
  * @param context 借用同一组连接与窗口唤醒事件，仅通信线程可读写。
  * @param deadline 本轮共用绝对时限。
- * @param plans 仅用于核对事务和结构化错误，逐行解码由调用者完成。
+ * @param plans 用于核对事务和结构化错误。
+ * @param onValidated 信封核实后按连接触发，调用方校验消息体和转交进度。
  * @return 按组内编号排列的完整应答，任一卡失败则抛异常。
  */
 std::vector<Message> ReceiveWindowGroup(WaitContext &context, Deadline deadline,
-                                        const std::vector<ExecutorCommand> &plans);
+                                        const std::vector<ExecutorCommand> &plans,
+                                        const std::function<void(size_t, const Message &)> &onValidated);
 
 /**
  * 在首轮结果等待期间接受一次续算。逐卡就绪读取，已就绪的回执不受连接顺序限制。
@@ -64,8 +66,11 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
         }
     };
 
-    const auto current = ReceiveWindowGroup(context, deadline, plans);
-    auto replies = DecodeGroupPlanReplies(plans, current, world);
+    RankBatchReplies<ExecutorReply> initial(plans, world);
+    const auto current = ReceiveWindowGroup(context, deadline, plans, [&](size_t rank, const Message &message) {
+        initial.Observe(rank, message, window.first.get());
+    });
+    auto replies = DecodeGroupPlanReplies(plans, current, world, false, &initial);
     // 读完首帧与最后一次发布计划可能相邻。持交接锁封口，已被接受的计划不得遗漏。
     context.onCancel();
     window.replies = std::move(replies);
@@ -74,7 +79,10 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
 
     deadline = Clock::now() + timeout;
     context.sequence = watch.sequence = sequence;
-    const auto next = ReceiveWindowGroup(context, deadline, tail);
-    return DecodeGroupAheadReplies(tail, next, world);
+    RankBatchReplies<std::optional<ExecutorReply>> ahead(tail, world);
+    const auto next = ReceiveWindowGroup(context, deadline, tail, [&](size_t rank, const Message &message) {
+        ahead.Observe(rank, message, window.done.get());
+    });
+    return DecodeGroupAheadReplies(tail, next, world, &ahead);
 }
 }

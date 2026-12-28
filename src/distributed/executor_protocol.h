@@ -1,6 +1,8 @@
 #pragma once
 #include "decode_graph_plan.h"
 #include "distributed/startup_schedule.h"
+#include "distributed/scheduler_wake.h"
+#include <type_traits>
 #include "process_protocol.h"
 #include <algorithm>
 #include <cmath>
@@ -11,7 +13,7 @@ namespace weaveinfer::distributed::protocol {
 /** 复用普通初始化和批次帧。每条连接先确认本地初始化，再下发不依赖共同前缀的行，两帧的序号连续且不同。 */
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
                                        const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
-                                       DecodeGraphs graphs = DecodeGraphs());
+                                       DecodeGraphs graphs = DecodeGraphs(), WorkerReceipt *progress = nullptr);
 
 /** 有界小端解码器。只在当前消息处理期间借用帧，不允许未消费的尾部。 */
 class BodyReader {
@@ -1302,21 +1304,98 @@ inline void MergePlanProgress(ExecutorReply &result, const ExecutorReply &item, 
     result.rankUsage.push_back(item.usage);
 }
 
+inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
+        const std::vector<ExecutorCommand> &plans, const std::vector<uint8_t> &payload, size_t rank);
+
+/**
+ * 通信线程独占一次批次事务的早到回执。完整解码后立即交接本卡进度，
+ * 原始结果保留在通信线程，收齐后按 Rank 移入汇总，避免重复解析及复制诊断分数。
+ * 普通批次每行必须执行，提前续算的空行表示本卡已确认跳过。
+ */
+template<class Row>
+class RankBatchReplies {
+    const std::vector<ExecutorCommand> &plans; ///< 借用本帧不可变计划，生命周期覆盖接收和汇总。
+    size_t world;                              ///< 本事务固定的组内连接数量。
+    size_t received{};                         ///< 已完成信封核对的卡数，末卡直接走整组解码。
+    std::vector<std::vector<Row>> early;       ///< 仅多卡异步事务按需分配。空槽表示尚无可复用的解码结果。
+
+public:
+    RankBatchReplies(const std::vector<ExecutorCommand> &commands, size_t ranks) : plans(commands), world(ranks) {}
+
+    /**
+     * 在原帧所属连接的会话、指令序号及类型正确后处理单卡消息体。
+     * @param rank 当前连接的卡号。
+     * @param message 已经完整接收的帧。整批采样失败只能在全组校验。
+     * @param sink 当前仍待完成的控制线程凭据，为空时沿用整组路径。
+     */
+    void Observe(size_t rank, const Message &message, WorkerReceipt *sink) {
+        if (!sink || world < 2) return;
+        if (rank >= world || received >= world || message.kind != Kind::ExecutorReply)
+            throw std::runtime_error("unexpected worker batch progress");
+        if (!early.empty() && !early[rank].empty())
+            throw std::runtime_error("duplicate worker batch progress");
+        if (++received == world || Get32(message.payload, 0) == kFailedSampleBatch) return;
+
+        if (early.empty()) early.resize(world);
+        auto &rows = early[rank];
+        if constexpr (std::is_same_v<Row, ExecutorReply>)
+            rows = DecodePlanReplies(plans, message.payload, rank);
+        else
+            rows = DecodeAheadReplies(plans, message.payload, rank);
+
+        RankBatchProgress progress{rank};
+        progress.rows.reserve(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto &cmd = plans[i];
+            const ExecutorReply *row = nullptr;
+            if constexpr (std::is_same_v<Row, ExecutorReply>) row = &rows[i];
+            else if (rows[i]) row = &*rows[i];
+            if (row) progress.vocab = row->vocab;
+            progress.rows.push_back({cmd.key, cmd.start, row ? row->computed : cmd.start,
+                                     row ? row->usage : ResourceUsage{}, !row});
+        }
+        sink->PublishBatch(std::move(progress));
+    }
+
+    /**
+     * 汇总时按卡号移出已解析行，只允许原事务取用。
+     * @param commands 接收期间借用的同一份计划。
+     * @param ranks 实际参与卡总数。
+     * @param rank 按连接编号选取的卡号。
+     * @return 该卡已解析的结果。空向量表示仍须解析该卡原帧。
+     */
+    std::vector<Row> Take(const std::vector<ExecutorCommand> &commands, size_t ranks, size_t rank) {
+        if (&commands != &plans || world != ranks || (received && received != world))
+            throw std::logic_error("foreign or incomplete worker progress");
+        if (early.empty()) return {};
+        return std::move(early.at(rank));
+    }
+};
+
 /**
  * 汇总普通 TP 批次。通信线程已验证外层会话与序号，回执按连接索引存放，与就绪顺序无关。
  * @param plans 已下发的非空执行计划，各卡顺序相同。
  * @param messages 当前指令已收齐的控制帧，索引即组内编号。
  * @param world 提交时参与执行的 Worker 数量。
  * @param standalone 只在独立执行时允许单卡输入拒绝或全组一致的整批采样失败。
+ * @param arrivals 仅复用本次多卡接收已核实的回执。
  * @return 仅发布根卡的采样结果。逻辑进度或页数不一致时整批失败，不发布部分结果。
  */
 inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<ExecutorCommand> &plans,
                                                         const std::vector<Message> &messages, size_t world,
-                                                        bool standalone = false) {
+                                                        bool standalone = false,
+                                                        RankBatchReplies<ExecutorReply> *arrivals = nullptr) {
     if (!world || messages.size() != world) throw std::runtime_error("incomplete TP batch replies");
     if (standalone && Get32(messages.front().payload, 0) == kFailedSampleBatch)
         return DecodeFailedSampleBatch(plans, messages);
-    auto results = DecodePlanReplies(plans, messages.front().payload, 0, world == 1 && standalone);
+    auto take = [&](size_t rank) {
+        if (arrivals) {
+            auto rows = arrivals->Take(plans, world, rank);
+            if (!rows.empty()) return rows;
+        }
+        return DecodePlanReplies(plans, messages[rank].payload, rank, world == 1 && standalone);
+    };
+    auto results = take(0);
     if (world == 1) return results;
 
     for (auto &result : results) {
@@ -1324,7 +1403,7 @@ inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<Execu
         result.rankUsage.push_back(result.usage);
     }
     for (size_t rank = 1; rank < world; ++rank) {
-        const auto peer = DecodePlanReplies(plans, messages[rank].payload, rank);
+        const auto peer = take(rank);
         for (size_t i = 0; i < results.size(); ++i) {
             auto &result = results[i];
             const auto &item = peer[i];
@@ -1428,12 +1507,21 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
  * @param plans 实际下发的续算计划，顺序在整个窗口内不变。
  * @param messages 已按指令号核实的逐卡回执，以连接编号为下标。
  * @param world 该副本的参与卡数，至少一张卡。
+ * @param arrivals 本次提前续算已核实的逐卡回执，不能混用首帧记录。
  * @return 含逐卡用量和根卡输出的原始行数组，缺失、掩码分歧或进度差异均抛异常。
  */
 inline std::vector<std::optional<ExecutorReply>> DecodeGroupAheadReplies(
-        const std::vector<ExecutorCommand> &plans, const std::vector<Message> &messages, size_t world) {
+        const std::vector<ExecutorCommand> &plans, const std::vector<Message> &messages, size_t world,
+        RankBatchReplies<std::optional<ExecutorReply>> *arrivals = nullptr) {
     if (!world || messages.size() != world) throw std::runtime_error("incomplete TP continuation replies");
-    auto results = DecodeAheadReplies(plans, messages.front().payload);
+    auto take = [&](size_t rank) {
+        if (arrivals) {
+            auto rows = arrivals->Take(plans, world, rank);
+            if (!rows.empty()) return rows;
+        }
+        return DecodeAheadReplies(plans, messages[rank].payload, rank);
+    };
+    auto results = take(0);
     if (world == 1) return results;
 
     for (auto &result : results) {
@@ -1442,7 +1530,7 @@ inline std::vector<std::optional<ExecutorReply>> DecodeGroupAheadReplies(
         result->rankUsage.push_back(result->usage);
     }
     for (size_t rank = 1; rank < world; ++rank) {
-        const auto peer = DecodeAheadReplies(plans, messages[rank].payload, rank);
+        const auto peer = take(rank);
         for (size_t i = 0; i < results.size(); ++i) {
             if (bool(peer[i]) != bool(results[i])) throw std::runtime_error("inconsistent TP continuation mask");
             if (results[i]) MergePlanProgress(*results[i], *peer[i], rank);

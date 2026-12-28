@@ -624,9 +624,11 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 } // namespace
 
 std::vector<Message> ReceiveWindowGroup(WaitContext &context, Deadline deadline,
-                                        const std::vector<ExecutorCommand> &plans) {
+                                        const std::vector<ExecutorCommand> &plans,
+                                        const std::function<void(size_t, const Message &)> &onValidated) {
     return ReceiveGroup(context, deadline, [&](size_t rank, const Message &message) {
         ValidateExecution(message, context.session, context.sequence, uint32_t(context.workers[rank].rank), plans);
+        onValidated(rank, message);
     });
 }
 
@@ -685,6 +687,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
     };
     const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
+    RankBatchReplies<ExecutorReply> arrivals(plans, size);
     std::vector<Message> releases(size), results(size);
     size_t released = 0, computed = 0;
     window.batchLast.resize(size);
@@ -696,10 +699,12 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         if (message.sequence == batch.sequence) {
             if (!sent || result.sequence) throw std::runtime_error("unexpected independent batch reply");
             ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
+            const auto &signal = window.published == ReleaseBatchWindow::First::None ? window.first : window.done;
+            arrivals.Observe(rank, message, signal.get());
             result = std::move(message);
             window.batchLast[rank] = release.sequence != 0;
             if (++computed == size) {
-                window.batch = DecodeGroupPlanReplies(plans, results, size);
+                window.batch = DecodeGroupPlanReplies(plans, results, size, false, &arrivals);
                 CheckWorkerExits(watch);
                 window.Publish(ReleaseBatchWindow::First::Batch);
             }
@@ -770,11 +775,12 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
  * @param begin 需要重新准入的请求。
  * @param plans 已就绪的独立请求和可选的重算首块，只允许非诊断批次。
  * @param graphs 全组确认的共同图。含重算首块的批次执行普通前向。
+ * @param progress 与本次恢复绑定的交接凭据。早到卡进度不得替代共同前缀确认。
  * @return 两份完整的逐卡核对结果。任一卡失败都由调用方隔离，不能只补发给部分卡。
  */
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
                                        const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
-                                       DecodeGraphs graphs) {
+                                       DecodeGraphs graphs, WorkerReceipt *progress) {
     // 停止条件随本代重新下发，与初始化是否依赖已缓存的前缀无关。
     if (watch.workers.size() < 2 || sequence > UINT64_MAX - 2 || begin.op != ExecutorOp::BeginRequest ||
         begin.key.generation < 2 || begin.retryPrefix ||
@@ -800,10 +806,12 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
     auto result = DecodeGroupControlReply(begin, initialized, watch.workers.size(), true);
 
     watch.sequence = batch.sequence;
+    RankBatchReplies<ExecutorReply> arrivals(plans, watch.workers.size());
     auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t rank, const Message &message) {
         ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
+        arrivals.Observe(rank, message, progress);
     });
-    auto replies = DecodeGroupPlanReplies(plans, completed, watch.workers.size());
+    auto replies = DecodeGroupPlanReplies(plans, completed, watch.workers.size(), false, &arrivals);
     const bool retried = result.declinedPrefix != 0;
     // 先收完已经发出的独立批次。即使需要多次撤销恢复，也不得重放其中任何一行。
     auto restored = CompletePrefixRestore(begin, std::move(result), [&](const ExecutorCommand &next) {
@@ -2000,15 +2008,18 @@ std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<Exe
 std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
     protocol::ValidatePlans(plans);
-    return impl->Submit([this, plans = std::move(plans)]() -> std::vector<ExecutorReply> {
+    const auto progress = receipt;
+    return impl->Submit([this, plans = std::move(plans), progress]() -> std::vector<ExecutorReply> {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("executor requires a ready GPU group");
         protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             const auto payload = protocol::EncodeScheduledPlans(plans, impl->graphs);
+            protocol::RankBatchReplies<ExecutorReply> arrivals(plans, impl->children.size());
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
-                Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
-            auto replies = protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true);
+                Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs), -1, {}, nullptr,
+                [&](size_t rank, const Message &message) { arrivals.Observe(rank, message, progress.get()); });
+            auto replies = protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true, &arrivals);
             if (replies.front().failedSample) throw BatchSamplingFailure(std::move(replies));
             return replies;
         } catch (const BatchSamplingFailure &) {
@@ -2054,13 +2065,14 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
  */
 std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
         ExecutorCommand begin, std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
-    return impl->Submit([this, begin = std::move(begin), plans = std::move(plans)] {
+    const auto progress = receipt;
+    return impl->Submit([this, begin = std::move(begin), plans = std::move(plans), progress] {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() < 2)
             throw std::logic_error("restore batch requires a ready TP group");
         protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,
-                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans, impl->graphs);
+                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans, impl->graphs, progress.get());
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;

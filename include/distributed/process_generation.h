@@ -51,6 +51,8 @@ struct GenerationEvents {
     std::function<void(const RequestKey &, size_t)> rankReleased;
     /** 控制线程已确认本代停止新提交且仍有在途访问。只供诊断，不改变额度和结束原因。 */
     std::function<void(const RequestKey &, size_t)> rankDraining;
+    /** 仅在控制线程核对早到的逐卡进度时调用，回调不拥有事件，不得提交公共结果。 */
+    std::function<void(const RankBatchProgress &)> rankProgress;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */

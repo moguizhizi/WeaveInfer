@@ -330,7 +330,8 @@ public:
         std::unique_lock<std::mutex> lock(mutex);
         const auto isolated = [&] { return groupFailure && groupFailure->Ready(lock); };
         const auto ready = [&] {
-            if (receipt.Ready(lock) || receipt.HasReleases(lock) || failure || eof || !cancellations.empty())
+            if (receipt.Ready(lock) || receipt.HasReleases(lock) || receipt.HasBatches(lock) ||
+                failure || eof || !cancellations.empty())
                 return true;
             if (isolated()) return !isolationSeen;
             return !incoming.empty() && incoming.front()["op"].string_value() == "generate";

@@ -2783,3 +2783,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [通信线程](../../src/distributed/process_group.cpp) 对统一队列中已准入的请求按活动数选卡，平局轮转，可显式选择 `--dp-routing round_robin`。每代初始化确认后绑定归属，释放确认后解绑。按归属拆分计算计划，未分到请求的卡仍参与专家通信。全部必要回执按原行序交付。
 - C++ [生成控制](../../src/distributed/process_generation.cpp) 共用等待、组批、取消和资源生命周期，每请求向唯一持有状态的卡核对占用。首版对整组使用最小单卡页容量及一个批次槽位上限，[负载报告](../../tools/src/tp_generation_queue.h) 按真实归属分别统计。尚未放开逐卡独立准入预算。未启用提前提交窗口或跨卡前缀恢复。
 - CUDA C++ 与 NCCL 沿用已有专家并行前向，各卡独立采样。[Python 验收](../../test/distributed/run_expert_generation.py) 用 `--expert-generation-only` 选择，区分模拟、主机拒绝和 EP2、EP4 实际设备检查，分别保存原始记录和逐级判读结果。
+
+<a id="tp-moe-ep-entry"></a>
+
+### 7.133 Qwen3.5 MoE 专家组显式 Python 入口
+
+- Python [模型工厂](../../tools/weaveinfer/util.py) 依据本地模型架构和显式并行参数分发。[模型会话](../../tools/weaveinfer/process_tp.py) 复用设备规划，显式进程模式下用 `--tp 1 --attention-dp 2 --ep 2` 选择两卡专家组，四卡时两个组规模均为 4。默认按负载选卡，可显式指定 `--dp-routing round_robin`。普通 DP、单卡、稠密 TP 及既有 Qwen2 MoE 保持各自路径。
+- Python [会话](../../tools/weaveinfer/qwen3_process_session.py) 向一个 C++ 协调器传递拓扑、路由、批次上限和分块参数。[握手](../../tools/weaveinfer/qwen3_process_chat.py) 核对各卡专家能力、路由及实际组规模，[负载校验](../../tools/weaveinfer/tp_load.py) 允许 EP 卡间活动页数不同。拒绝未支持的 Graph、前缀缓存、MTP 与批次不变性选项。
+- C++ 负责统一排队、请求归属和逐卡资源管理，CUDA C++ 执行本卡前向与采样，NCCL 进行专家通信。Python 不复制调度状态。[入口检查](../../test/distributed/run_expert_entry.py) 通过 `--expert-entry-only` 选择。模拟与设备独立，服务在监听前检查健康状态，未覆盖网络并发。

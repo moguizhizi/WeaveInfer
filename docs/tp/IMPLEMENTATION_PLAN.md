@@ -2748,3 +2748,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)按公共执行协议核对所有成员的模型、后端、KV 容量及并发能力。普通 DP 复用按负载分数和轮询分配。转交后由各副本 C++ 协调器独立准入和组织批次，CUDA C++ 执行本卡前向，故障时只隔离受影响的副本。
 - [入口检查](../../test/distributed/run_qwen35_moe_dp.py)使用 `--qwen35-moe-dp-only --fixtures-only` 验证路由和重建。用已有构建目录和架构参数时执行两种专家布局的双卡对照。[HTTP 检查](../../test/distributed/run_qwen35_dp_batch.py)使用 `--qwen35-dp-batch-only --fixtures-only` 验证并发转交和隔离。
 - 故障模拟原先在创建文件时就可能触发进程终止，见 `20261228T175705Z_dp_isolation_0d0946d5`。[Python 模拟协调器](../../test/distributed/test_qwen3_session.py)现在完整写入后原子发布请求记录。修正后三次独立运行各 22 项通过。
+
+<a id="tp-moe-ep-receipt"></a>
+
+### 7.129 Qwen3.5 MoE 多卡加载回执与核对
+
+- [C++ MoE 读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)保留单卡回执格式。EP 回执按每层每种投影合并，`[1:7:4]` 表示编号 1、5。打包权重按压缩后的逻辑行数和展平列宽核对，独立矩阵保留各自的行列范围。没有路由专家的卡仅报告复制权重。标记只用于加载回执，不参与文件寻址。
+- [C++ 协调器](../../src/distributed/weight_validation.cpp)仅打开一次完整索引，按连接对应的 Rank 和原组大小复算每卡回执，要求多卡明确声明专家并行能力。部分卡容量不足仍检查其他成功回执，防止错误被容量重试掩盖。沿用公共协议和消息上限，未开放多卡生成入口。
+- [Python 专项](../../test/distributed/run_qwen35_moe_ep_report.py)用 `--qwen35-moe-ep-report-only --fixtures-only` 校验判读器。指定已有构建目录后使用 [C++ 检查器](../../test/distributed/qwen35_moe_report_check.cpp)核验真实消息和回滚次数，独立于 CUDA 计算。

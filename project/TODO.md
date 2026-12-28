@@ -385,11 +385,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已接 Down 投影、合并与残差的逐层记录及单卡对照 | 待多卡整层对照 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
 | [TP-04C4b1](#tp-04c4b1) | [稠密输出与残差证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | Python 合成归约和残差 | 20/20 通过 | 验收成功 | 仅检查合成证据与对照方法，不含 GPU 计算 |
 | [TP-04C4b2](#tp-04c4b2) | [进程双卡 MLP 与单卡完整计算对照](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | 已接逐层同输入对照 | 待 TP2 设备验证 | 未验收 | 核对本卡贡献、各卡归约结果、全宽参考和残差只加一次 |
-| [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已实现逐卡读取与设备传输，待接入 MoE 执行器 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
+| [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接读取、传输和 EP 回执核对，待接多卡执行器 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
 | [TP-04C4c1](#tp-04c4c1) | [MoE 逐卡权重审计夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | Python 原始区间与损坏证据核对 | 16/16 模拟通过 | 验收成功 | 覆盖打包、分离、非整除和空专家卡，识别错卡、错行、缺失和多读 |
 | [TP-04C4c2](#tp-04c4c2) | [MoE 主机读取及错误拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | 已实现独立 C++ 读取器和检查入口 | 待编译验证 | 未验收 | 逐卡核对专家和复制权重的源区间及完整字节，非法布局或超出单张量预算须拒绝 |
 | [TP-04C4c3](#tp-04c4c3) | [MoE 设备权重回读判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | Python 合成设备记录 | 16/16 模拟通过 | 验收成功 | 仅验证目标内容、布局、计费和绑定证据判读 |
 | [TP-04C4c4](#tp-04c4c4) | [MoE 单卡设备权重加载与卸载](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | 已接 C++ 设备权重库和 CUDA 回读检查 | 待编译及 GPU 验证 | 未验收 | 按 EP 身份逐一回读，核对完整设备矩阵、失败清理、释放及精确预算重载 |
+| [TP-04C4c5](#tp-04c4c5) | [EP 专家回执展开与源区间核验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-receipt) | Python 独立判读 | 15/15 模拟通过 | 验收成功 | 按原始张量比对，覆盖非整除分配、空专家卡与错误记录 |
+| [TP-04C4c6](#tp-04c4c6) | [EP 权重回执编解码与失败处置](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-receipt) | 已接 C++ 协调器及主机检查器 | 待编译及主机验证 | 未验收 | 按连接核对本卡专家和复制权重，完整加载失败只卸载一次，部分加载隔离 |
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已接入整模型前向，待正式服务验证 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4d1](#tp-04c4d1) | [专家回传记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | Python 合成证据 | 24/24 模拟通过 | 验收成功 | 仅验证位置、填充、故障判定和张量告警 |
 | [TP-04C4d2](#tp-04c4d2) | [单层专家路由与多进程回传](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | 已接 C++、CUDA C++、NCCL 单层实现和独立进程检查 | 待编译及 GPU 验证 | 未验收 | 核对 EP1、EP2、EP4 下本地与远端贡献、空闲卡、共享分支及数值故障 |
@@ -1027,7 +1029,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AHg](#tp-04ahg) | [MoE 普通 DP 副本工厂与分发](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | Python 服务接入单卡副本 | 12/12 模拟通过 | 验收成功 | 按负载或轮询路由，核验进程身份、重建和拒绝路径 |
 | [TP-04AHh](#tp-04ahh) | [MoE 普通 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | HTTP 服务和会话已接入 | 7/7 模拟通过 | 验收成功 | 每副本两个请求、乱序响应、取消、限流和故障隔离 |
 | [TP-04AHi](#tp-04ahi) | [MoE 普通 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | 已补两种专家布局的双卡生成检查 | 待编译及 GPU 验证 | 未验收 | 单卡副本独立加载、真实组批、逐请求输出对照与收尾 |
-| [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已实现 TP=1 复制计划和本卡传输，待接入 MoE 执行器 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
+| [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接 TP=1 复制、传输及 EP 回执核对，待接多卡执行器 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
 | [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已接[公共图管理](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph)与存量进程路径 | 待验证 | 未验收 | 仅迁移现有两处捕获入口。Qwen3.5 预热与执行能力另列 |
 | [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
@@ -2377,6 +2379,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4c4"></a>
 
 **TP-04C4c4｜MoE 本卡设备权重**　[检查程序](../test/distributed/qwen35_moe_device_check.cpp)调用[设备加载实现](../src/distributed/qwen35_moe_weights.cpp)，核对分片打包、分离专家和共享投影。对超限及非有限值检查对应拒绝原因，同一进程内卸载再加载。跨卡执行由 [TP-04C4d](#tp-04c4d) 单独验证。
+
+<a id="tp-04c4c5"></a>
+
+**TP-04C4c5｜EP 专家回执展开与源区间核验**　[压缩记录判读](../test/distributed/run_qwen35_moe_ep_report.py)记录 `20261228T180351Z_qwen35_moe_ep_report_6cbac40b`。五种有效布局和十种故障注入，打包、独立矩阵、混合层、7 个专家分给 8 卡及非整除分配均按原始区间保留重复计数。
+
+<a id="tp-04c4c6"></a>
+
+**TP-04C4c6｜EP 权重回执编解码与失败处置**　[C++ 主机检查](../test/distributed/qwen35_moe_report_check.cpp)通过公共二进制回执和协调器核对五种合法布局与七种错误，含容量不足和坏回执并发。只验收加载确认，不代表 EP 进程组已经支持生成。
 
 <a id="tp-04c4d"></a>
 

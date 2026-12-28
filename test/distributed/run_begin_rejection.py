@@ -10,13 +10,14 @@ CONFLICT = "ISOLATE inconsistent initial request rejection"
 FRAME = "ISOLATE invalid executor failure frame"
 SOURCE = "ISOLATE invalid executor failure source"
 CASES = {
-    "tp1": "CONFIRMED 1", "tp4": "CONFIRMED 4", "partial": INCOMPLETE, "success": FRAME,
+    "slots": "CONFIRMED 4", "tp1": "CONFIRMED 1", "tp4": "CONFIRMED 4", "partial": INCOMPLETE, "success": FRAME,
     "terminal": FRAME, "worker": SOURCE, "session": FRAME, "sequence": FRAME, "uuid": CONFLICT,
     "generation": CONFLICT, "scope": CONFLICT, "changed_reason": CONFLICT, "transient": CONFLICT,
     "retry": INCOMPLETE, "recompute": INCOMPLETE, "usage": CONFLICT,
 }
-HOST = {**CASES, **dict.fromkeys(("direct", "round", "async", "cancel", "tie"), "PRESERVED 1 3")}
-DEVICE = {"unregistered_tp1": 1, "duplicate_tp1": 1, "invalid_tp1": 1, "duplicate_tp2": 2, "invalid_tp2": 2}
+HOST = {**CASES, "defer": "DEFERRED 4", "defer_cancel": "DEFERRED 3", "defer_wait": "DEFERRED 3",
+        "untracked": "UNKNOWN", **dict.fromkeys(("direct", "round", "async", "cancel", "tie"), "PRESERVED 1 3")}
+DEVICE = {"busy_tp1": 1, "busy_tp2": 2, "unregistered_tp1": 1, "duplicate_tp1": 1, "invalid_tp1": 1, "duplicate_tp2": 2, "invalid_tp2": 2}
 
 
 def inspect(request, ranks, replies):
@@ -37,7 +38,7 @@ def inspect(request, ranks, replies):
             return SOURCE
         if (item["uuid"], item["generation"], item["scope"]) != (1, 1, "request"):
             return CONFLICT
-        if item["code"] not in ("invalid", "exists", "stale") or "usage" in item:
+        if item["code"] not in ("invalid", "exists", "stale", "slots") or "usage" in item:
             return CONFLICT
         reasons.add(item["code"])
     return f"CONFIRMED {ranks}" if len(reasons) == 1 else CONFLICT
@@ -58,6 +59,9 @@ def fixture(directory, name, row):
         replies[-1][field] = value
     elif name == "partial":
         replies.pop()
+    elif name == "slots":
+        for reply in replies:
+            reply["code"] = "slots"
     elif name == "transient":
         for reply in replies:
             reply["code"] = "capacity"
@@ -93,8 +97,16 @@ def verify_device(directory, name, output, row):
             raise ValueError(f"{name} missing model identity: {output!r}")
         row["isolated"] = True
         return
+    if name.startswith("busy_"):
+        retry, output = output.splitlines()
+        label, token = retry.split()
+        if label != "READMITTED":
+            raise ValueError(f"missing readmission: {retry}")
+        row["readmitted_token"] = int(token)
     state, ranks, first, second, vocab = output.split()
     row.update(tokens=[int(first), int(second)], vocab=int(vocab))
+    if "readmitted_token" in row and not 0 <= row["readmitted_token"] < int(vocab):
+        raise ValueError(f"{name} invalid sample after release")
     if state != "RESUMED" or int(ranks) != DEVICE[name] or not all(0 <= t < int(vocab) for t in row["tokens"]):
         raise ValueError(f"{name} invalid continuation: {output!r}")
 

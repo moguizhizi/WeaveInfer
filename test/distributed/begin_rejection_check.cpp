@@ -26,7 +26,8 @@ void VerifyReceipts(const std::string &mode) {
     cmd.prompt = {2, 1};
     std::vector<Message> replies;
     for (size_t i = 0; i < ranks; ++i) {
-        const BeginRejected rejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "bad token");
+        const BeginRejected rejected(cmd.key, mode == "slots" ? ExecutorCode::BUSY :
+                                      ExecutorCode::INVALID_ARGUMENT, "initial rejection");
         replies.push_back(EncodeBeginRejection(rejected, {19, 8, uint32_t(i), cmd.op}));
     }
 
@@ -50,13 +51,14 @@ void VerifyReceipts(const std::string &mode) {
         detail.usage = ResourceUsage{};
         last = EncodeExecutorFailure(detail, {19, 8, uint32_t(ranks-1), cmd.op});
         last.kind = Kind::ExecutorRejected;
-    } else Check(mode == "tp1" || mode == "tp4", "unknown case");
+    } else Check(mode == "tp1" || mode == "tp4" || mode == "slots", "unknown case");
 
-    const bool valid = mode == "tp1" || mode == "tp4";
+    const bool valid = mode == "tp1" || mode == "tp4" || mode == "slots";
     try {
         auto rejection = ConfirmBeginRejection(cmd, replies, 19, 8, ranks);
         Check(valid && rejection.Confirmed(cmd.key, ranks) &&
-              rejection.code == ExecutorCode::INVALID_ARGUMENT, "unexpected rejection evidence");
+              rejection.code == (mode == "slots" ? ExecutorCode::BUSY : ExecutorCode::INVALID_ARGUMENT),
+              "unexpected rejection evidence");
         std::cout << "CONFIRMED " << rejection.confirmedRanks << '\n';
     } catch (const std::runtime_error &error) {
         Check(!valid, "valid evidence lost");
@@ -178,6 +180,133 @@ void Drive(const std::string &mode) {
 }
 
 /**
+ * A 使用唯一可用槽位，B 首次申请时各卡明确未执行，C 不能绕过该物理限制。
+ * @param mode 核对等待、恢复排队后的取消、等待应答期间取消，以及无已知占用的异常。
+ */
+void DriveBusy(const std::string &mode) {
+    const bool untracked = mode == "untracked";
+    const bool awaiting = mode == "defer_wait";
+    const bool cancelled = awaiting || mode == "defer_cancel";
+    bool busy = false;
+    std::vector<int> attempts, executed, released;
+    std::set<int> held;
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    const auto control = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        const int id = cmd.key.uuid.front() / 16;
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 16;
+            reply.prefill = PrefillLimits{1, 1, 1};
+            return DecodeReply(cmd, EncodeReply(cmd, reply));
+        }
+        if (cmd.op == ExecutorOp::BeginRequest) {
+            Check(cmd.key.generation == 1 && !cmd.step, "wrong retry generation");
+            attempts.push_back(id);
+            if (id == 2 && !busy) {
+                busy = true;
+                throw BeginRejected(cmd.key, ExecutorCode::BUSY, "no slot", 1);
+            }
+            Check(!held.count(1) && held.insert(id).second, "attempt before release");
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check(held.erase(id) == 1, "released foreign slot");
+            released.push_back(id);
+        }
+        return reply;
+    };
+    backend.submit = control;
+    backend.batch = [&](const std::vector<ExecutorCommand> &batch) {
+        std::vector<ExecutorReply> replies;
+        for (const auto &cmd : batch) {
+            const int id = cmd.key.uuid.front() / 16;
+            Check(held.count(id) && cmd.step == cmd.start + 1 && cmd.count == 1, "wrong batch");
+            executed.push_back(id);
+            ExecutorReply reply{32};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage = {1, 1, 0};
+            reply.token = id + 7;
+            replies.push_back(reply);
+        }
+        return replies;
+    };
+
+    GenerationEvents events;
+    bool notified = false;
+    if (awaiting) {
+        events.cancelled = [&](uint32_t seq) { return seq == 2 && busy; };
+        backend.beginAsync = [&](const ExecutorCommand &cmd, auto receipt) {
+            std::promise<ExecutorReply> promise;
+            try {
+                promise.set_value(control(cmd, GenerationInput{}));
+            } catch (...) {
+                promise.set_exception(std::current_exception());
+            }
+            receipt->Publish();
+            return promise.get_future();
+        };
+        events.wake = std::make_shared<SchedulerWake>();
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            std::unique_lock<std::mutex> lock(events.wake->mutex);
+            Check(receipt.Ready(lock), "missing busy receipt");
+            if (busy && !notified) {
+                notified = true;
+                return false;
+            }
+            return true;
+        };
+    }
+    std::set<uint32_t> done;
+    events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
+        Check(done.insert(seq).second, "duplicate terminal result");
+        if (seq == 2 && cancelled)
+            Check(result.finishReason == "cancelled" && error == GenerationCancelled().what() &&
+                  !result.admitted && result.tokenIds.empty(), "changed cancellation");
+        else
+            Check(result.admitted && error.empty() && result.finishReason == "length" &&
+                  result.tokenIds == std::vector<uint32_t>(seq == 1 ? 3 : 1, seq+7), "incorrect continuation");
+    };
+    ProcessGeneration session(std::move(backend), "host", "text", 2, 0.9, {2, 2});
+    GenerationOptions options;
+    for (uint32_t seq : {1u, 2u, 3u}) {
+        if (untracked && seq == 1) continue;
+        options.maxNewTokens = seq == 1 ? 3 : 1;
+        session.Enqueue(seq, std::to_string(seq) + "0112233445546778899aabbccddeeff", {5}, options);
+    }
+    if (untracked) {
+        try {
+            session.Advance(events);
+            Check(false, "untracked slot not reported");
+        } catch (const ExecutorFailure &e) {
+            Check(e.detail.code == ExecutorCode::RESOURCE_UNKNOWN && e.detail.scope == ErrorScope::Group &&
+                  attempts == std::vector<int>{2} && executed.empty() && released.empty() && done.empty(),
+                  "unexpected untracked slot error");
+        }
+        std::cout << "UNKNOWN\n";
+        return;
+    }
+
+    session.Advance(events);
+    Check(session.NextWaiting() == (awaiting ? 3u : 2u) && session.RunningCount() == 1 &&
+          attempts == std::vector<int>{1, 2} && executed == std::vector<int>{1}, "lost waiting position");
+    if (mode == "defer_cancel") Check(session.CancelWaiting(2, &events), "missing cancellation index");
+    session.Advance(events);
+    Check(attempts.size() == 2 && executed == std::vector<int>{1, 1}, "busy retry loop");
+    session.Advance(events);
+    Check(attempts.size() == 2 && released == std::vector<int>{1}, "retried before release");
+    session.Advance(events);
+    const std::vector<int> expected = cancelled ? std::vector<int>{1, 3} : std::vector<int>{1, 2, 3};
+    Check(done == std::set<uint32_t>{1, 2, 3} && released == expected && held.empty() &&
+          !session.NextWaiting() && !session.RunningCount() && notified == awaiting, "incorrect slot ownership");
+    Check(attempts == (cancelled ? std::vector<int>{1, 2, 3} : std::vector<int>{1, 2, 2, 3}),
+          "incorrect readmission order");
+    session.Unload();
+    std::cout << "DEFERRED " << attempts.size() << '\n';
+}
+
+/**
  * 使用正式独立 GPU Worker，验证未知模型类型的终止错误或首次请求冲突后的续算。
  * @param mode 对应真实设备用例。
  * @param worker 已构建的工作进程可执行文件。
@@ -198,7 +327,8 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelType = mode == "unregistered" ? "unregistered_qwen35_check" : "qwen3_5";
     load.modelDir = directory;
-    load.requestSlots = 2;
+    const bool busy = mode == "busy";
+    load.requestSlots = busy ? 1 : 2;
     load.prefillLimit = 8;
     if (mode == "unregistered") {
         Check(ranks == 1, "expected a single worker");
@@ -216,7 +346,7 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
         return;
     }
 
-    Check(mode == "duplicate" || mode == "invalid", "unknown device case");
+    Check(mode == "duplicate" || mode == "invalid" || busy, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.vocab > 1001, "unexpected vocabulary");
     const RequestKey key{{1}, 1};
@@ -236,14 +366,14 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     const bool duplicate = mode == "duplicate";
     if (!duplicate) {
         invalid.key.uuid[0] = 2;
-        invalid.prompt[0] = loaded.vocab;
+        if (!busy) invalid.prompt[0] = loaded.vocab;
     }
     try {
         group.ExecuteModelAsync(invalid).get();
         Check(false, "unexpected successful allocation");
     } catch (const BeginRejected &error) {
         Check(error.Confirmed(invalid.key, ranks) && error.code == (duplicate ? ExecutorCode::REQUEST_EXISTS :
-              ExecutorCode::INVALID_ARGUMENT), "invalid rejection reason");
+              busy ? ExecutorCode::BUSY : ExecutorCode::INVALID_ARGUMENT), "invalid rejection reason");
     }
 
     for (size_t i = 0; i < ranks; ++i) {
@@ -260,6 +390,22 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     ExecutorCommand end{ExecutorOp::EndRequest, key};
     end.reason = FinishReason::LENGTH;
     Check(group.ExecuteModel(end).HasUsageFrom(ranks), "incomplete release");
+    if (busy) {
+        const auto retry = group.ExecuteModel(invalid);
+        Check(retry.HasUsageFrom(ranks) && !retry.computed && retry.usage.slots == 1, "slot not restored");
+        step.key = invalid.key;
+        step.phase = Phase::Prefill;
+        step.start = 0;
+        step.count = 2;
+        step.step = 1;
+        const auto result = group.ExecuteModel(step);
+        Check(result.computed == 2 && result.logits.size() == loaded.vocab &&
+              result.token == SampleCpuRow(result.logits, SamplingParameters{}, 0.0), "invalid new occupant");
+        end.key = invalid.key;
+        end.reason = FinishReason::CANCELLED;
+        Check(group.ExecuteModel(end).HasUsageFrom(ranks), "missing retry release");
+        std::cout << "READMITTED " << result.token << '\n';
+    }
     Check(group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(ranks), "incomplete unload");
     group.Stop();
     Check(group.State() == ProcessGroupState::Stopped && group.Workers().empty() && group.LastError().empty(),
@@ -274,6 +420,8 @@ int main(int argc, char **argv) {
         Check(argc == 2 || argc == 5, "expected case [worker model world]");
         const std::string mode = argv[1];
         if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
+        else if (mode == "defer" || mode == "defer_cancel" || mode == "defer_wait" || mode == "untracked")
+            DriveBusy(mode);
         else if (mode == "direct" || mode == "round" || mode == "async" || mode == "cancel" ||
                  mode == "tie") Drive(mode);
         else VerifyReceipts(mode);

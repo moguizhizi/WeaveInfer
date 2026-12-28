@@ -2,6 +2,7 @@
 
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_protocol.h"
+#include "distributed/worker_forward_trace.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -21,6 +22,7 @@ class WorkerSumTrace final : public ProcessSumObserver {
     size_t used{};                   ///< 当前命令已经安排复制的字节数，完成并写盘后才可复用。
     uint64_t sequence{};             ///< 当前控制指令序号，零表示没有绑定本线程。
     std::ostringstream records;      ///< 按提交顺序记录本条指令的输入、输出和布局。
+    std::ostringstream layers;       ///< 本卡实际前向区间和层序，逐条命令清空，按序号与归约记录关联。
 
 public:
     /**
@@ -33,7 +35,10 @@ public:
 
     /** 失败时由 Worker 进程退出回收仍可能被访问的页。 */
     ~WorkerSumTrace() override {
-        if (sequence) ProcessAllReduce::ObserveSums(nullptr);
+        if (sequence) {
+            ForwardTrace() = nullptr;
+            ProcessAllReduce::ObserveSums(nullptr);
+        }
     }
     WorkerSumTrace(const WorkerSumTrace &) = delete;
     WorkerSumTrace &operator=(const WorkerSumTrace &) = delete;
@@ -53,10 +58,12 @@ public:
         if (sequence || !message.sequence) throw std::logic_error("invalid trace sequence");
         if (!host && cudaMallocHost(reinterpret_cast<void**>(&host), capacity) != cudaSuccess)
             throw std::runtime_error("cannot reserve sum trace");
+        layers.str(std::string{});
         records.str(std::string{});
         records << (plan ? "batch" : message.kind == Kind::DecodeQwen3 ? "decode" : "prefill") << '\n';
         used = 0;
         ProcessAllReduce::ObserveSums(this);
+        ForwardTrace() = &layers;
         sequence = message.sequence;
     }
 
@@ -76,6 +83,7 @@ public:
     /** 本条诊断命令返回前确认复制完成。未记录 SUM 的命令仍保留空记录，供验收发现缺失。 */
     void Finish() {
         if (!sequence) return;
+        ForwardTrace() = nullptr;
         ProcessAllReduce::ObserveSums(nullptr);
         if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
             throw std::runtime_error("cannot confirm worker sum trace");
@@ -88,7 +96,11 @@ public:
         std::ofstream index(path / "layout.txt");
         index << records.str();
         index.close();
-        if (!raw || !index || !records) throw std::runtime_error("cannot save worker sum trace");
+        std::ofstream forward(path / "layers.txt");
+        forward << layers.str();
+        forward.close();
+        if (!raw || !index || !records || !forward || !layers)
+            throw std::runtime_error("cannot save worker forward trace");
         sequence = 0;
     }
 

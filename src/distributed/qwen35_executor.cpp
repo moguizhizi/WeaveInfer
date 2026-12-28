@@ -14,6 +14,7 @@
 #include "vocabulary_embedding.h"
 #include "weight_transfer.h"
 #include "worker_collective.h"
+#include "worker_forward_trace.h"
 #include "worker_prefix.h"
 #include "worker_host_prefix.h"
 
@@ -1345,7 +1346,8 @@ private:
         std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
         Code failureCode = Code::COMPUTE_FAILED;
         Qwen3_5Model::ProcessTrace trace;
-        trace.recordLayers = traceLayers;
+        auto *forwardTrace = ForwardTrace();
+        trace.recordLayers = traceLayers || forwardTrace;
         try {
             const auto tracePath = [&](const std::string &dir, const char *prefix) {
                 return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +
@@ -1448,6 +1450,7 @@ private:
             return Isolate(req, item, Code::RESOURCE_UNKNOWN, "unknown Qwen3.5 forward failure");
         }
 
+        if (forwardTrace) *forwardTrace << item.start << ' ' << item.count << ' ' << trace.visited << '\n';
         if (traceLayers) {
             std::fprintf(stderr, "QWEN35_LAYERS context=%llu generation=%llu phase=%s start=%u count=%u layers=%s\n",
                          static_cast<unsigned long long>(req.handle), static_cast<unsigned long long>(item.key.generation),

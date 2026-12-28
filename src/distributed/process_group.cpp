@@ -6,6 +6,7 @@
 #include "control_replay.h"
 #include "executor_window.h"
 #include "weight_validation.h"
+#include "weight_trace.h"
 #include "pd_protocol.h"
 
 #include <algorithm>
@@ -232,11 +233,74 @@ static std::vector<uint8_t> Header(const Message &message) {
     return header;
 }
 
+/**
+ * 仅在显式的多卡 Eager 诊断中记录完整发出的指令，供离线核对本卡层序和归约。
+ * @param fd 本次实际写入的 Worker 连接。
+ * @param message 只记录控制标识、长度和计算区间，不记录提示词、权重、地址或激活。
+ * @param context 由通信线程持有的当前组成员快照。
+ */
+static void TraceDispatch(int fd, const Message &message, const WaitContext &context) {
+    const auto worker = std::find_if(context.workers.begin(), context.workers.end(),
+                                     [&](const auto &item) { return item.fd == fd; });
+    if (worker == context.workers.end()) throw std::logic_error("unknown plan trace target");
+
+    const auto &body = message.payload;
+    const char *action = "control";
+    uint32_t start = 0, count = 0;
+    switch (message.kind) {
+        case Kind::BeginCancellable:
+        case Kind::BeginQwen3Request:
+        case Kind::PrefillQwen3: {
+            const size_t offset = message.kind == Kind::PrefillQwen3 ? 8 : 12;
+            action = "prefill";
+            if (body.size() > offset) {
+                start = Get32(body, 0);
+                count = uint32_t((body.size() - offset) / 4);
+            }
+            break;
+        }
+        case Kind::DecodeQwen3:
+            // 兼容指令只下发上一 Token，绝对位置由本卡上下文维护。
+            action = "decode";
+            count = 1;
+            break;
+        case Kind::ExecutorCommand:
+            if (body.size() >= 8 && Get32(body, 0) == uint32_t(ExecutorOp::ExecuteBatch) && Get32(body, 4)) {
+                const auto plans = DecodePlans(body, IsAhead(body));
+                if (plans.size() == 1) {
+                    action = plans.front().phase == Phase::Prefill ? "prefill" : "decode";
+                    start = plans.front().start;
+                    count = plans.front().count;
+                } else {
+                    action = "batch";
+                    count = uint32_t(plans.size());
+                }
+            }
+            break;
+        case Kind::Initialize: action = "initialize"; break;
+        case Kind::ForwardLayer:
+        case Kind::ForwardMoeLayer: action = "layer"; break;
+        default: break;
+    }
+    WriteWeightTrace("[worker-plan] coordinator=%d session=%llu rank=%d pid=%d sequence=%llu kind=%u "
+                     "action=%s start=%u count=%u bytes=%zu\n",
+                     int(getpid()), static_cast<unsigned long long>(message.session), worker->rank, worker->pid,
+                     static_cast<unsigned long long>(message.sequence), uint32_t(message.kind), action, start, count,
+                     body.size());
+}
+
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context) {
     auto header = Header(message);
     Transfer(fd, header.data(), header.size(), true, deadline, context);
     // send 不会修改输入；统一传输函数的接收方向需要可写缓冲。
     Transfer(fd, const_cast<uint8_t*>(message.payload.data()), message.payload.size(), true, deadline, context);
+    if (context) {
+        static thread_local const bool trace = [] {
+            const auto *root = std::getenv("WEAVEINFER_WORKER_SUM_TRACE_DIR");
+            return root && *root;
+        }();
+        if (trace) TraceDispatch(fd, message, *context);
+    }
 }
 
 /** 两种接收方式共用帧头检查，先限制长度再分配消息体。 */

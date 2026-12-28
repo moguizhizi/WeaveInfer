@@ -3,6 +3,7 @@
 #include "distributed/qwen3_layer.h"
 #include "distributed/sm70_expert_gemm.h"
 #include "process_protocol.h"
+#include "worker_forward_trace.h"
 #include "qwen_moe_qkv.cuh"
 #include "qwen_moe_trace.cuh"
 #include "qwen_moe_block_trace.cuh"
@@ -942,10 +943,14 @@ struct Qwen3LayerExecutor::Impl {
         Embed<<<(t*h+255)/256,256,0,stream>>>(ids, embedding, x, t*h, h);
         Cuda(cudaGetLastError());
         weights.FinishLayer(-1);
+
+        auto *trace = ForwardTrace();
+        if (trace) *trace << positionBegin << ' ' << t << ' ';
         for (uint32_t layer = 0; layer < p.layerCount; ++layer) {
             weights.BeginLayer(layer);
             RunLayer(layer, t, positionBegin, Qwen3LayerStage::Full, x, workspace, cached, decodeMeta, experts);
             weights.FinishLayer(layer);
+            if (trace) *trace << (layer ? "," : "") << layer << 'F';
             if (pdNotifyFd >= 0) {
                 auto notice = new PDLayerNotice{pdNotifyFd, pdNotifyAddress, pdPrefillKey, uint32_t(p.rank), layer};
                 auto error = cudaLaunchHostFunc(stream, PDNotify, notice);
@@ -959,6 +964,7 @@ struct Qwen3LayerExecutor::Impl {
         Linear(workspace.norm, lmHead, logits, 1, p.vocabCount, h, true);
         weights.FinishLayer(-1);
         Cuda(cudaGetLastError());
+        if (trace) *trace << '\n';
     }
 
     /** 销毁请求图后释放其固定地址；调用方须先同步 stream，失败由 worker 整组退出。 */

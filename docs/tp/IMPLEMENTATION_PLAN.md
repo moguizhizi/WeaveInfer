@@ -2781,7 +2781,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - C++ [生成入口](../../tools/src/tp_generate.cpp) 仅在显式指定 `--model-type qwen3_5_moe --devices 0,1 --attention-dp 2 --ep 2` 等匹配拓扑时建立专家组。TP=1、FP16、Eager，禁止隐式多卡、前缀缓存、Graph 和 MTP。普通单卡与稠密 TP 沿用原入口。
 - C++ [通信线程](../../src/distributed/process_group.cpp) 对统一队列中已准入的请求按活动数选卡，平局轮转，可显式选择 `--dp-routing round_robin`。每代初始化确认后绑定归属，释放确认后解绑。按归属拆分计算计划，未分到请求的卡仍参与专家通信。全部必要回执按原行序交付。
-- C++ [生成控制](../../src/distributed/process_generation.cpp) 共用等待、组批、取消和资源生命周期，每请求向唯一持有状态的卡核对占用。首版对整组使用最小单卡页容量及一个批次槽位上限，[负载报告](../../tools/src/tp_generation_queue.h) 按真实归属分别统计。尚未放开逐卡独立准入预算。未启用提前提交窗口或跨卡前缀恢复。
+- C++ [生成控制](../../src/distributed/process_generation.cpp) 共用等待、组批、取消和资源生命周期，每请求向唯一持有状态的卡核对占用。整组共用批次槽位上限，[负载报告](../../tools/src/tp_generation_queue.h) 按真实归属分别统计。逐卡独立准入预算见 [7.134](#tp-moe-ep-budget)。未启用提前提交窗口或跨卡前缀恢复。
 - CUDA C++ 与 NCCL 沿用已有专家并行前向，各卡独立采样。[Python 验收](../../test/distributed/run_expert_generation.py) 用 `--expert-generation-only` 选择，区分模拟、主机拒绝和 EP2、EP4 实际设备检查，分别保存原始记录和逐级判读结果。
 
 <a id="tp-moe-ep-entry"></a>
@@ -2791,3 +2791,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - Python [模型工厂](../../tools/weaveinfer/util.py) 依据本地模型架构和显式并行参数分发。[模型会话](../../tools/weaveinfer/process_tp.py) 复用设备规划，显式进程模式下用 `--tp 1 --attention-dp 2 --ep 2` 选择两卡专家组，四卡时两个组规模均为 4。默认按负载选卡，可显式指定 `--dp-routing round_robin`。普通 DP、单卡、稠密 TP 及既有 Qwen2 MoE 保持各自路径。
 - Python [会话](../../tools/weaveinfer/qwen3_process_session.py) 向一个 C++ 协调器传递拓扑、路由、批次上限和分块参数。[握手](../../tools/weaveinfer/qwen3_process_chat.py) 核对各卡专家能力、路由及实际组规模，[负载校验](../../tools/weaveinfer/tp_load.py) 允许 EP 卡间活动页数不同。拒绝未支持的 Graph、前缀缓存、MTP 与批次不变性选项。
 - C++ 负责统一排队、请求归属和逐卡资源管理，CUDA C++ 执行本卡前向与采样，NCCL 进行专家通信。Python 不复制调度状态。[入口检查](../../test/distributed/run_expert_entry.py) 通过 `--expert-entry-only` 选择。模拟与设备独立，服务在监听前检查健康状态，未覆盖网络并发。
+
+<a id="tp-moe-ep-budget"></a>
+
+### 7.134 Qwen3.5 MoE 专家组逐卡准入预算
+
+- C++ [调度预算](../../include/distributed/generation_budget.h) 由每卡加载容量和已确认的活动占用重建，续算按归属卡扣页，下一步增长只保护本卡。队列以最大的单卡余量试算一个候选，组内仍共用并发、状态槽上限和每轮 Token 额度。单请求初始长度检查保留最小卡的静态安全上限。
+- C++ [请求调度](../../src/distributed/generation_round.cpp) 生成能容纳最小合法首块的卡列表，[通信线程](../../src/distributed/process_group.cpp) 仅在其中按负载或轮转选取。控制线程核对归属回执再按实际卡容量缩小首块。撤回仅退还未提交的计算，抢占试算只对同卡缺口记入可用页，确认归还后重新建账。选卡列表留在协调进程内。
+- Python [负载校验](../../tools/weaveinfer/tp_load.py) 对照每卡初始容量检查空闲页，允许专家组总占用超过最小单卡容量。普通 TP 仍核对等量占用。CUDA C++ 模型前向及 NCCL 专家通信不变。
+- [Python 检查入口](../../test/distributed/run_expert_group.py) 沿用 `--expert-group-only`，主机增加 13 个 C++ 预算和调度用例，设备路径验证候选选卡。用 `--expert-entry-only` 单独验证 Python 入口与报告。

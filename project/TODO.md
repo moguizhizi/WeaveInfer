@@ -406,10 +406,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e8](#tp-04c4e8) | [专家组生成报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已补 Python 逐项故障注入 | 22/22 模拟通过 | 验收成功 | 只验组身份、逐卡能力、退出和生成结果判读 |
 | [TP-04C4e9](#tp-04c4e9) | [专家组入口参数拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已补 C++ 正式入口与主机用例 | 待编译及主机验证 | 未验收 | 非法 EP、普通多卡误用和不支持模式均在拉起进程前拒绝 |
 | [TP-04C4e10](#tp-04c4e10) | [专家组公共生成流程](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已接 C++ 生成、按卡分发及回收 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 逐请求对照贪心输出，核对归属、逐卡资源与停机 |
-| [TP-04C4e11](#tp-04c4e11) | [专家组逐卡准入预算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 当前按最小池限制总量 | 待开发 | 未验收 | 按归属卡独立预算，验证异构容量、增长、抢占与回收 |
+| [TP-04C4e11](#tp-04c4e11) | [专家组逐卡准入预算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-budget) | 已接 C++ 按卡选取、增长和回收 | 待编译及 GPU 验证 | 未验收 | 按归属卡独立预算，验证异构容量、增长、抢占与回收 |
 | [TP-04C4e12](#tp-04c4e12) | [专家组 Python 入口与协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-entry) | 已接正式工厂、调度配置、握手校验 | 21/21 模拟通过 | 验收成功 | 模拟设备与原生应答，核对公开入口、组身份、路由及逐卡负载 |
 | [TP-04C4e13](#tp-04c4e13) | [专家组命令行文本生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-entry) | 已接 run、chat 入口 | 待编译及 GPU 验证 | 未验收 | 核对 EP2、EP4 下的正式子进程、实际生成记录和 CLI 文本 |
 | [TP-04C4e14](#tp-04c4e14) | [专家组服务启动及退出](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-entry) | 已接 serve、server 入口 | 待编译及 GPU 验证 | 未验收 | 逐卡加载、服务直接提交能力、路由和关停确认，不含 HTTP 并发 |
+| [TP-04C4e15](#tp-04c4e15) | [专家组独立页池负载判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-budget) | 已补每卡独立上限检查 | 25/25 模拟通过 | 验收成功 | 只验 Python 入口及逐卡报告，包含各卡同时满载和单卡超限 |
+| [TP-04C4e16](#tp-04c4e16) | [逐卡预算主机调度](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-budget) | 已补 C++ 预算及双请求调度用例 | 待编译及主机验证 | 未验收 | 核对独立限额、增长保护、撤回、分块、归属回执及两轮生成 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2458,11 +2460,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04c4e11"></a>
 
-**TP-04C4e11｜专家组逐卡准入预算**　验证同一轮可以累计使用超过单卡上限的页，任何卡均不得超额。用真实归属对照逐卡页数、各请求生成、取消及抢占后的回收。
+**TP-04C4e11｜专家组逐卡准入预算**　[设备检查](../test/distributed/expert_group_check.cpp) 覆盖空候选及唯一可选卡。验证同一轮可以累计使用超过单卡上限的页，任何卡均不得超额。用真实归属对照逐卡页数、各请求生成、取消及抢占后的回收。
 
 <a id="tp-04c4e12"></a>
 
-**TP-04C4e12｜专家组 Python 入口与协议**　使用 [公开入口检查](../test/distributed/run_expert_entry.py) 运行 4 个合法流程、4 个不支持配置、5 个非法握手与 8 个独立页数判定。`20261228T183916Z_expert_entry_6a76e680` 只使用模拟设备、固定分词器和进程应答。
+**TP-04C4e12｜专家组 Python 入口与协议**　首版总量限制下的历史记录，独立页池改动后见 [TP-04C4e15](#tp-04c4e15)。使用 [公开入口检查](../test/distributed/run_expert_entry.py) 运行 4 个合法流程、4 个不支持配置、5 个非法握手与 8 个独立页数判定。`20261228T183916Z_expert_entry_6a76e680` 只使用模拟设备、固定分词器和进程应答。
 
 <a id="tp-04c4e13"></a>
 
@@ -2471,6 +2473,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e14"></a>
 
 **TP-04C4e14｜专家组服务启动及退出**　使用 [服务健康检查](../test/distributed/run_qwen35_entry.py)，在监听前核对单个常驻组、直接提交、各物理卡身份、路由和清理记录。
+
+<a id="tp-04c4e15"></a>
+
+**TP-04C4e15｜专家组独立页池负载判读**　[入口与负载检查](../test/distributed/run_expert_entry.py) 在 `20261228T184729Z_expert_entry_7566f555` 覆盖 13 个入口与握手、12 个逐卡负载场景。含总占用超过最小池和异常页数，不含 C++ 或 GPU 实测。
+
+<a id="tp-04c4e16"></a>
+
+**TP-04C4e16｜逐卡预算主机调度**　[主机检查](../test/distributed/expert_group_check.cpp) 的 13 个预算用例包括正式控制器在模拟回执下两卡各占两页、按请求交付、归还，以及误选满卡时拦截批次。
 
 <a id="tp-04c5"></a>
 

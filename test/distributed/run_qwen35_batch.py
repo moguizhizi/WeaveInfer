@@ -219,7 +219,7 @@ def native(args, directory, row, *, peer=False, shared=False):
 
 
 def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native, world=1,
-              device_backend=None):
+              device_backend=None, model_free=False):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
@@ -232,6 +232,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param probe 已有产物的执行入口，返回设备验收所需的参数。
      * @param world 设备用例启动的实际 TP 组大小。主机和模拟检查单独标识。
      * @param device_backend 跨多个 TP 规模的设备套件可提供总体说明，实际配置仍逐例记录。
+     * @param model_free 纯通信专项使用 --build 和 --architecture 选择设备，无需模型目录。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -245,23 +246,26 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要独立输出目录")
-    if args.model and not device:
+    if model_free and args.model:
+        parser.error("纯通信专项无需 --model，请使用 --build 和 --architecture")
+    on_device = bool(args.model or (model_free and args.architecture))
+    if on_device and not device:
         parser.error("本组没有设备用例")
-    if args.model and (not args.architecture or not args.build):
+    if on_device and (not args.architecture or not args.build):
         parser.error("设备检查需要 --build 和 --architecture")
 
     if len(fixtures) + len(host) + len(device) > 50:
         parser.error("单个脚本用例总数超过 50")
-    cases = fixtures if args.fixtures_only else (device if args.model else host)
+    cases = fixtures if args.fixtures_only else (device if on_device else host)
     if not cases:
         parser.error("所选模式没有用例，请选择有对应检查的模式")
-    backend = "python/fixture" if args.fixtures_only else ((device_backend or f"process/TP{world}") if args.model else "C++/host")
+    backend = "python/fixture" if args.fixtures_only else ((device_backend or f"process/TP{world}") if on_device else "C++/host")
     meta = dict(report_title=title, expected_case_count=len(cases),
                 report_description=backend + "。逐请求生成接受等级和缓存差异见 JSON。", model=str(args.model),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
-                gpu=capture(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"]) if args.model else "未使用",
-                cuda=capture(["nvidia-smi"]) if args.model else "未使用", architecture=args.architecture or "无 GPU",
-                seed=0, warmup=int(bool(args.model)), iterations=1, repeats=1)
+                gpu=capture(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"]) if on_device else "未使用",
+                cuda=capture(["nvidia-smi"]) if on_device else "未使用", architecture=args.architecture or "无 GPU",
+                seed=0, warmup=int(on_device), iterations=1, repeats=1)
     rows = []
     for name in cases:
         row = dict(case=name, backend=backend, status="FAIL")
@@ -272,7 +276,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
                 verify_fixture(directory, name, row)
             else:
                 spec = probe(args, directory, row, peer=peer)
-                if args.model:
+                if on_device:
                     verify_device(directory, *spec, row)
             row["status"] = "PASS"
         except Exception:

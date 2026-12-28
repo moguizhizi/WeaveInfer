@@ -55,7 +55,7 @@ void RunWatchCase(ProcessGroupOptions options, const std::string &caseName, json
     Require(options.controlOnly && options.devices.size() == 2, "watch cases require control-only TP=2");
     const std::string mode = caseName.substr(6);
     const bool startup = mode.rfind("startup_", 0) == 0, stall = mode == "stall";
-    const bool shutdown = mode == "shutdown_order";
+    const bool shutdown = mode.rfind("shutdown_", 0) == 0;
     options.startupTimeoutMs = 30000;
     options.operationTimeoutMs = stall ? 1000 : 30000;
     options.shutdownTimeoutMs = 1000;
@@ -85,6 +85,17 @@ void RunWatchCase(ProcessGroupOptions options, const std::string &caseName, json
     if (shutdown) {
         Require(!rejected, "normal fixture failed before shutdown: " + group.LastError());
         group.Stop();
+        if (mode != "shutdown_order") {
+            const auto error = group.LastError();
+            report["observed_error"] = error;
+            Require(error.rfind("rank 1", 0) == 0 && error.find("timeout") == std::string::npos,
+                    "peer shutdown error lost behind partial Bye: " + error);
+            Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(), "shutdown leaked workers");
+            group.Stop();
+            Require(group.LastError() == error, "second Stop lost the original error");
+            report["workers_reaped"] = true;
+            return;
+        }
         Require(group.LastError().empty(), "normal peer exit was treated as a crash: " + group.LastError());
         group.Stop();
         // 验证上下文未持有上一次启动的失效句柄。
@@ -2591,12 +2602,89 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 用真实 TP2 规约检查关闭期间的提交边界。Rank 0 提交后，Rank 1 只在入口关闭后加入。
+ * @param options 正式 Worker 路径及指定的 NCCL 或共享显存规约配置。
+ * @param report 逐卡记录 FP32[257] 的输出、误差与进程回收证据。
+ */
+void RunCollectiveStop(ProcessGroupOptions options, json11::Json::object &report) {
+    using namespace std::chrono_literals;
+    const char *dir = std::getenv("WEAVEINFER_TEST_DRAIN_DIR");
+    Require(dir && *dir && !options.controlOnly && options.devices.size() == 2, "shutdown probe needs TP2");
+    const auto root = std::filesystem::path(dir);
+    Require(!std::filesystem::exists(root / "submitted") && !std::filesystem::exists(root / "closing"),
+            "stale shutdown gate");
+    options.operationTimeoutMs = 20000;
+    options.shutdownTimeoutMs = 10000;
+    options.heartbeatIntervalMs = 60000;
+    const auto baseline = OpenFdCount();
+    ProcessGroup group;
+    group.Start(options);
+    const auto workers = group.Workers();
+    Require(workers.size() == 2, "missing shutdown participants");
+    json11::Json::array members;
+    for (const auto &worker : workers)
+        members.push_back(json11::Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid}});
+    report["workers"] = members;
+    report["shape"] = "TP2 FP32[257] SUM during Stop";
+    Require(group.CheckAllReduce(257, 0).size() == 514, "missing warmup output");
+
+    auto result = std::async(std::launch::async, [&group] { return group.CheckAllReduce(257, 17); });
+    const auto deadline = std::chrono::steady_clock::now() + 8s;
+    while (!std::filesystem::exists(root / "submitted")) {
+        Require(result.wait_for(1ms) != std::future_status::ready && std::chrono::steady_clock::now() < deadline,
+                "no in-flight collective");
+    }
+    auto queued = group.PingAsync();
+    auto stop = std::async(std::launch::async, [&group] { group.Stop(); });
+    Require(queued.wait_for(2s) == std::future_status::ready, "queued call still waiting");
+    std::string reason;
+    try { queued.get(); } catch (const std::runtime_error &e) { reason = e.what(); }
+    Require(reason == "process TP group closed before dispatch" && group.State() == ProcessGroupState::Stopping,
+            "queued call not cancelled by Stop");
+    bool refused = false;
+    try { group.PingAsync(); } catch (const std::runtime_error &) { refused = true; }
+    Require(refused && result.wait_for(0ms) != std::future_status::ready &&
+            stop.wait_for(0ms) != std::future_status::ready, "unsafe stop boundary");
+    report["inflight_verified"] = true;
+    Require(std::filesystem::create_directory(root / "closing"), "cannot open shutdown gate");
+
+    auto values = result.get();
+    stop.get();
+    RequireReaped(workers);
+    Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty() && group.LastError().empty() &&
+            OpenFdCount() == baseline, "shutdown failed: " + group.LastError());
+    report["workers_reaped"] = true;
+    Require(values.size() == 514, "incomplete SUM");
+    double maximum = 0, sum = 0;
+    int failed = 0;
+    json11::Json::array actual;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const double expected = 3.0 * (1.0 + (i % 257) * 0.125 + 17 * 0.25);
+        Require(std::isfinite(values[i]), "non-finite SUM");
+        actual.push_back(double(values[i]));
+        const double error = std::abs(values[i] - expected);
+        maximum = std::max(maximum, error);
+        sum += error;
+        failed += error != 0;
+    }
+    report["actual"] = actual;
+    report["max_abs_error"] = maximum;
+    report["mean_abs_error"] = sum / values.size();
+    report["failed_elements"] = failed;
+    report["numeric_status"] = failed ? "WARNING" : "PASS";
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName == "collective_stop") {
+        RunCollectiveStop(options, report);
+        return;
+    }
     if (caseName.rfind("ahead_", 0) == 0) {
         Require(options.controlOnly, "ahead checks require control-only");
         const int baseline = OpenFdCount();

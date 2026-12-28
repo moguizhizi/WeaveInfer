@@ -11,6 +11,7 @@ from unittest.mock import patch
 from delayed_weight_worker import wait_for_local_reads
 from generation_alignment import compare_generation_top5
 from run_communicator_startup import verify_members
+from run_communicator_shutdown import verify_close
 from run_http_admission import require
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
@@ -149,6 +150,8 @@ def probe(args, directory, row, *, peer=False):
                                                       temperature=0, seed=0, eos_token_ids=[], trace_top5=True))
             result["text"] = model.hf_tokenizer.decode(result["token_ids"], skip_special_tokens=False)
         require(session.process_group_reaped and session.shutdown["shutdown_complete"], "group not reaped")
+        row[label + "_close"] = verify_close((session.output / "native.stderr.log").read_text(errors="replace"),
+                                             ready["workers"], False, check_sum=False)
     return ()
 
 

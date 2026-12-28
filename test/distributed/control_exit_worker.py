@@ -122,6 +122,24 @@ def main():
                 return startup_fault(connection, root, mode, rank, session, sequence, hello)
             connection.sendall(frame(READY, session, sequence))
         elif kind == SHUTDOWN:
+            if mode.startswith("shutdown_bad_"):
+                if rank == 0:
+                    connection.sendall(frame(BYE, session, sequence)[:12])
+                    marker.touch()
+                else:
+                    wait_for(marker.exists)
+                    if mode.endswith("_error"):
+                        connection.sendall(frame(ERROR, session, sequence, b"injected shutdown failure"))
+                    elif mode.endswith("_disconnect"):
+                        return
+                    else:
+                        connection.sendall(frame(BYE, session + int(mode.endswith("_session")),
+                                                 sequence + int(mode.endswith("_sequence")),
+                                                 b"unexpected" if mode.endswith("_payload") else b""))
+                continue
+            if mode == "shutdown_nonzero" and rank == 1:
+                connection.sendall(frame(BYE, session, sequence))
+                os._exit(23)
             if mode == "shutdown_order" and rank == 0:
                 peer = root / f"{session}.1.pid"
                 wait_for(peer.exists)
@@ -146,7 +164,7 @@ def main():
                 if mode == "heartbeat_healthy":
                     connection.sendall(frame(PONG, session, sequence))
                 # stop_heartbeat 保持进程存活但不回复，用于关闭与心跳超时的竞态。
-            elif mode == "shutdown_order":
+            elif mode.startswith("shutdown_"):
                 connection.sendall(frame(PONG, session, sequence))
             elif mode == "current_error_exit" and rank == 0:
                 connection.sendall(frame(ERROR, session, sequence, ERROR_TEXT))

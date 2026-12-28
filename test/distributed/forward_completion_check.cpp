@@ -1,6 +1,8 @@
+#include "distributed/batch_workspace.h"
 #include "distributed/qwen35_cache_state.h"
 
 #include <iostream>
+#include <vector>
 #include <stdexcept>
 #include <string>
 
@@ -37,10 +39,91 @@ void Reject(F fn) {
 }
 
 /**
+ * 使用带编号的主机向量模拟独立设备区域，实际调用公共工作区和输出别名的生命周期逻辑。
+ * @param name 每次只执行一个独立场景，检查租约归属、写入内容及申请次数。
+ */
+void Workspace(const std::string &name) {
+    using Buffer = std::vector<int>;
+    using Pool = weaveinfer::distributed::BatchWorkspace<Buffer>;
+    Pool pool(4);
+    int creates = 0;
+    auto allocate = [&](size_t units) {
+        ++creates;
+        return std::make_shared<Buffer>(units, creates);
+    };
+    auto check = [](bool ok) {
+        if (!ok) throw std::runtime_error("incorrect workspace ownership or contents");
+    };
+    if (name == "ws_bounds") {
+        check(!pool.Acquire(0, allocate) && !pool.Acquire(5, allocate) && !creates && !pool.Busy());
+        return;
+    }
+
+    auto a = pool.Acquire(2, allocate);
+    check(a && pool.Busy() && *a == Buffer(2, 1));
+    a->at(1) = 17;
+    if (name == "ws_serial") {
+        a.reset();
+        check(!pool.Busy());
+        auto b = pool.Acquire(2, allocate);
+        check(b && creates == 1 && b->at(1) == 17);
+    } else if (name == "ws_isolated") {
+        auto b = pool.Acquire(2, allocate);
+        check(b && *b == Buffer(2, 2));
+        b->at(1) = 43;
+        check(a->at(1) == 17 && !pool.Acquire(1, allocate) && creates == 2);
+    } else if (name == "ws_completion" || name == "ws_alias") {
+        auto tail = a;
+        std::shared_ptr<const void> view(a, a->data());
+        a.reset();
+        if (name == "ws_completion") view.reset();
+        else tail.reset();
+        check(!pool.Acquire(4, allocate) && creates == 1);
+        if (view) check(static_cast<const int *>(view.get())[1] == 17);
+        if (tail) check(tail->at(1) == 17);
+        tail.reset();
+        view.reset();
+        check(!pool.Busy() && pool.Acquire(4, allocate) && creates == 2);
+    } else if (name == "ws_old") {
+        std::weak_ptr<Buffer> old = a;
+        a.reset();
+        auto b = pool.Acquire(2, allocate);
+        check(b && !old.lock() && b->at(1) == 17 && creates == 1);
+    } else if (name == "ws_best") {
+        auto b = pool.Acquire(1, allocate);
+        a.reset();
+        b.reset();
+        auto c = pool.Acquire(1, allocate);
+        auto d = pool.Acquire(2, allocate);
+        check(c && d && *c == Buffer(1, 2) && d->at(1) == 17 && creates == 2);
+    } else if (name == "ws_grow") {
+        auto b = pool.Acquire(1, allocate);
+        b.reset();
+        auto c = pool.Acquire(2, allocate);
+        check(c && *c == Buffer(2, 3) && a->at(1) == 17 && !pool.Acquire(1, allocate));
+    } else if (name == "ws_failure") {
+        Reject<std::runtime_error>([&] {
+            pool.Acquire(2, [](size_t) { return std::shared_ptr<Buffer>{}; });
+        });
+        auto b = pool.Acquire(2, allocate);
+        check(b && *b == Buffer(2, 2) && a->at(1) == 17);
+    } else if (name == "ws_local") {
+        Pool other(2);
+        auto b = other.Acquire(2, allocate);
+        check(b && *b == Buffer(2, 2) && a->at(1) == 17);
+        a.reset();
+        check(!pool.Busy() && other.Busy());
+    } else {
+        throw std::invalid_argument("unknown workspace case");
+    }
+}
+
+/**
  * 核对单段、快照分段和故障后的缓存边界。这里没有设备执行证据。
  * @param name 固定的主机用例名。
  */
 void Exercise(const std::string &name) {
+    if (name.rfind("ws_", 0) == 0) return Workspace(name);
     CachePosition p;
     if (name == "empty") {
         Reject<std::logic_error>([&] { p.Confirm(0); });

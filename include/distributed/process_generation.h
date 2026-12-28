@@ -7,8 +7,11 @@
 #include "distributed/startup_schedule.h"
 #include <exception>
 #include <map>
+#include <memory>
 
 namespace weaveinfer::distributed {
+
+struct KVCapacityExceeded;
 
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
@@ -18,6 +21,8 @@ struct GenerationResult {
     uint32_t restoredTokens{}; ///< 最近一次实际准入确认的前缀长度，包含抢占前已接受并用于重建的输入。
     uint64_t interruptedGeneration{}; ///< 非零表示该代在组故障时终止，不得重放已经交付的输出。
     uint64_t cleanupGeneration{}; ///< 非零表示该代进入收尾后组失效，原原因保留，清理另报。
+    std::shared_ptr<const KVCapacityExceeded> kvRejection; ///< 仅排队复查超限时保留本次裁决快照，随结果移交。
+    uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -35,12 +40,14 @@ struct GenerationEvents {
     /** 可选的同步预算观察器。按阶段、会话内通信序号交付只读快照，零号表示整批提交前的最终复核。 */
     std::function<void(BudgetPoint, uint32_t, AdmissionRoom)> budget;
     std::shared_ptr<SchedulerWake> wake; ///< 常驻服务的副本交接区。与 wait 配套使用，独立同步调用留空。
-    /** 控制线程等待本次事务、服务消息或绝对期限。交接服务消息后返回 false，只有事务就绪才返回 true。 */
+    /** 控制线程等待本次事务、服务消息或绝对期限。服务消息、单卡归还或到期返回 false，只有事务就绪才返回 true。 */
     std::function<bool(const WorkerReceipt &, AdmissionTicket::Clock::time_point)> wait;
     /** 按会话序号同步观察续算候选。末参数为真表示已按真实进度复核并采用，仍可能在提交前撤回。 */
     std::function<void(uint32_t, const ExecutorCommand &, bool)> continuation;
-    std::function<bool()> groupFailed; ///< 仅启用整组重建时提供，区分已确认的组失效与本地交付异常。
-    std::function<bool(uint32_t)> noOutput; ///< 由同一控制线程核对服务侧提交尚未交付任何 Token。未知时禁止重算。
+    std::function<bool()> groupFailed; ///< 控制线程读取本地已公布的进程组故障，不发起 Worker 查询。
+    std::function<bool(uint32_t)> noOutput; ///< 仅启用重建时提供。核对服务侧提交从未交付 Token，未知时禁止重算。
+    /** 控制线程已登记单卡最终归还。只供诊断，不能据此交付请求或增加副本可用额度。 */
+    std::function<void(const RequestKey &, size_t)> rankReleased;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */
@@ -90,7 +97,7 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
  */
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
 
-/** 入队前已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
+/** 入队前或排队复查时已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
 struct KVCapacityExceeded final : std::invalid_argument {
     const uint32_t inputTokens;  ///< 套用模板后的实际输入长度，不含最大生成量。
     const uint64_t requiredPages; ///< 完成整个输入所需的最低同时驻留页数，含共享前缀。
@@ -306,6 +313,8 @@ private:
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
     std::optional<uint32_t> readyPages; ///< 控制线程在整组批次或归还确认后更新的直接可用页数。清缓存或卸载后撤销。
+    std::optional<uint32_t> safePages; ///< 最近完整回执中各卡安全回收后余量最小值，缺少新版证据时为空。
+    std::vector<uint32_t> rankSafePages; ///< 与上项同一快照，按卡保留供抢占试算。仅多卡新版回执使用。
     PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
@@ -338,7 +347,7 @@ private:
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill};
+                sharedPages, readyPages, prefill, safePages};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
@@ -360,24 +369,27 @@ private:
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
-    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr);
+    void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
+               RequestLifecycle *reclaiming = nullptr);
     /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
-    void CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
-                            const std::vector<ExecutorReply> &replies, bool allowInputRejection = false) const;
+    void CheckRoundProgress(const std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+                            const std::vector<ExecutorReply> &replies, bool standalone = false) const;
     /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                      bool split, bool ahead, bool ordinary = false);
     /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
-    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
+    AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false,
+                                                        bool awaiting = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 脱离调度集合，持有原对象直至同步通知完成，禁止重复交付或重新释放资源。 */
     void Deliver(Requests &source, uint64_t order, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
-    ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
+    ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events,
+                          RequestLifecycle *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
     /** 校验整组控制回执，成功后才更新公共共享页数。 */

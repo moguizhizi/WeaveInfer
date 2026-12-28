@@ -23,7 +23,7 @@ FIXTURES = (*BROKEN, *REJECTED, "mux_reorder", "mux_slow", "mux_duplicate", "mux
 QUEUE = ("queue_fcfs", "queue_wait_cancel", "queue_active_cancel", "queue_malformed", "queue_invalid", "queue_clear")
 WAKE = ("wake_early", "wake_wrong_group", "wake_spurious", "wake_barrier", "wake_protection",
         "wake_cancel", "wake_incoming", "wake_disconnect", "wake_compute", "wake_release",
-        "wake_preempt_cancel", "wake_failed_release")
+        "wake_preempt_cancel", "wake_failed_release", "wake_isolation", "wake_replacement")
 MONITOR = ("monitor_idle_exit_first", "monitor_idle_exit_last", "monitor_heartbeat_timeout", "monitor_group_isolation")
 # 顺序为创建尝试、间隔等待、加载失败、成功恢复。恢复成功不会重置累计上限。
 REBUILD = {"rebuild_ok": (1, 1, 0, 1), "rebuild_retry": (2, 2, 1, 1), "rebuild_exhaust": (2, 2, 2, 0),
@@ -128,7 +128,8 @@ def verify_monitor(name, result):
      * @param name 退出、失联或隔离场景，只有首卡用例在 Rank 0 注入退出。
      * @param result 本次主机程序输出，任何缺失、退出异常或归属冲突都要报错。
      */"""
-    fields = ("service_woken", "late_watch_ready", "fresh_watch_clean", "workers_reaped")
+    fields = ("service_woken", "late_watch_ready", "fresh_watch_clean", "workers_reaped",
+              "isolation_seen", "old_group_reaped")
     if (result.get("status") != "PASS" or result.get("backend") != "process/control-only" or
             any(result.get(key) is not True for key in fields) or result.get("failure_phase") != "idle_monitor" or
             result.get("fault_rank") != int(name != "monitor_idle_exit_first") or
@@ -167,6 +168,10 @@ def probe(args, directory, row, *, peer=False):
             raise AssertionError(f"incorrect queue execution: {result}")
     if name in ("wake_compute", "wake_release") and (result.get("order") != [2, 1] or result.get("token") != 1):
         raise AssertionError(f"wrong in-flight outcome: {result}")
+    if name == "wake_isolation" and result.get("original_receipt") is not True:
+        raise AssertionError(f"isolation replaced transaction evidence: {result}")
+    if name == "wake_replacement" and (type(result.get("replacement_id")) is not int or result["replacement_id"] != 2):
+        raise AssertionError(f"queue not handed to new group: {result}")
     if name == "wake_failed_release" and result.get("failure") != "injected cleanup failure":
         raise AssertionError(f"lost cleanup failure: {result}")
     verified = "wake_verified" if name in WAKE else "queue_verified" if name in QUEUE else "session_verified"

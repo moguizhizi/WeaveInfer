@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/admission_queue.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/prefill_limits.h"
 #include <algorithm>
 #include <cstdint>
@@ -10,21 +11,6 @@
 #include <vector>
 
 namespace weaveinfer::distributed {
-
-/**
- * 完整历史常驻的页池上限。协调器只在加载确认后保存，不随分配、归还和临时预留改变。
- * 同一组页池规格一致且均已确认时，保存各池共同可用的上限，不汇总不同层的页数。
- */
-struct ResidentKVLimit {
-    uint64_t pages{};      ///< 单个必需页池扣除固定保留后的页数，零表示未确认。
-    uint32_t pageTokens{}; ///< 每页可容纳的 Token 数，零表示当前路径不按完整历史检查。
-
-    /** 计算完整输入最低驻留页数，避免向上取整时加法溢出。 */
-    uint64_t Required(uint64_t tokens) const {
-        if (!pageTokens) throw std::logic_error("missing KV page size");
-        return tokens / pageTokens + (tokens % pageTokens != 0);
-    }
-};
 
 /** 无法组批时对单个请求下一输入位置的只读诊断。仅限整个历史常驻且各卡同页长的路径。 */
 enum class KVStepAvailability {
@@ -123,15 +109,23 @@ class GenerationBudget {
     uint64_t overlap{};   ///< 登记本轮全部运行项时待抵扣的重复引用数，每个共享物理页只收取一次。
     uint32_t restored{};  ///< 正在准入的已领前缀长度，首次安排实际输入后清零。
     std::optional<uint32_t> immediate; ///< 上次整批或归还后各卡共同空闲量。无回执时沿用旧上限。
+    std::optional<uint32_t> safe; ///< 最近回执给出的回收后物理余量，已含空闲页及已扣除的活动占用。旧帧为空。
     uint64_t appended{}; ///< 快照之后本轮新增物理页数，含在途候选的预计增长。撤回未提交的新增页时扣回。
 
     PrefillLimits rules; ///< 加载时核实的分块约束，作用于本轮及下一步增长，普通 Decode 不受限制。
+
+    /** 取本轮物理上限和已确认回收后余量的交集。两者都只扣一次本轮追加。 */
+    AdmissionRoom Spendable() const {
+        auto room = free;
+        if (safe) room.pages = std::min(room.pages, *safe - std::min<uint64_t>(*safe, appended));
+        return room;
+    }
 
     /** 精确计算新增页。已经占用的独占尾页有空位时先用尽空位。 */
     uint64_t Additional(uint32_t start, uint32_t count, uint32_t capacity) const {
         if (start > capacity || count > capacity - start || count > chunk)
             throw std::logic_error("invalid generation budget range");
-        return pool.Required(start + count) - pool.Required(start);
+        return pool.Additional(start, count);
     }
 
     /** 按下一合法输入计算跨页缺口，未调度的运行项仍保留原增长需求。 */
@@ -143,10 +137,11 @@ class GenerationBudget {
 public:
     GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize,
                      uint64_t shared = 0, std::optional<uint32_t> ready = std::nullopt,
-                     PrefillLimits prefill = PrefillLimits{})
+                     PrefillLimits prefill = PrefillLimits{}, std::optional<uint32_t> afterReclaim = std::nullopt)
         : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared),
-          immediate(ready), rules(prefill) {
-        if (!rules.Valid() || !pool.pageTokens || !chunk || (ready && *ready > pool.pages))
+          immediate(ready), safe(afterReclaim), rules(prefill) {
+        if (!rules.Valid() || !pool.pageTokens || !chunk || (ready && *ready > pool.pages) ||
+            (safe && (!ready || *safe < *ready || *safe > pool.pages)))
             throw std::logic_error("incomplete generation budget");
     }
 
@@ -167,7 +162,7 @@ public:
     void HoldPlanned(uint32_t confirmed, uint32_t planned) {
         if (planned < confirmed) throw std::logic_error("invalid in-flight KV interval");
         Hold(planned);
-        appended += pool.Required(planned) - pool.Required(confirmed);
+        appended += pool.Additional(confirmed, planned - confirmed);
     }
 
     /**
@@ -180,10 +175,12 @@ public:
         if (restored || !end || end % pool.pageTokens || shared > pool.Required(end))
             throw std::logic_error("invalid generation restore");
         const auto charge = pool.Required(end) - shared;
-        if (charge >= available.pages || charge >= Available().pages)
+        // available 来自恢复前。当前快照已扣除新领取的页，仅在静态账本再扣一次。
+        if (charge >= available.pages || charge >= free.pages || reserved >= free.pages - charge)
             throw std::logic_error("no room for restored request input");
         available.pages -= charge;
         free.pages -= charge;
+        available.pages = std::min(available.pages, Available().pages);
         restored = end;
     }
 
@@ -191,11 +188,17 @@ public:
      * 前缀初始化后用各卡最新空闲量重算可直接使用的额度，不改变物理占用账目。
      * @param ready 各卡上报的最小空闲量，已扣回载新页。缺少反馈时保留原快照。
      * @param submitted 此前计划已随重算初始化执行完毕，最新空闲量已反映其新增页。
+     * @param afterReclaim 同帧上报的安全回收后总量，包含已空闲的页。
      */
-    void RefreshReady(std::optional<uint32_t> ready, bool submitted = false) {
-        if (!ready) return;
-        if (*ready > pool.pages) throw std::logic_error("unconfirmed ready pages");
+    void RefreshReady(std::optional<uint32_t> ready, bool submitted = false,
+                      std::optional<uint32_t> afterReclaim = std::nullopt) {
+        if (!ready && !afterReclaim) return;
+        if (!ready || *ready > pool.pages || (safe && !afterReclaim) ||
+            (afterReclaim && (*afterReclaim < *ready || *afterReclaim > pool.pages ||
+                              (!submitted && *afterReclaim < appended))))
+            throw std::logic_error("unconfirmed ready pages");
         immediate = ready;
+        safe = afterReclaim;
         if (submitted) appended = 0;
     }
 
@@ -210,7 +213,7 @@ public:
     /** 返回准入可用量。运行请求仍可使用逻辑预留，普通候选和等待保护均不能重复占用。 */
     AdmissionRoom Available() const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
-        auto room = free;
+        auto room = Spendable();
         room.pages -= std::min(room.pages, reserved);
         return room;
     }
@@ -232,13 +235,14 @@ public:
         if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
         const auto minimum = rules.Next(start, end);
-        if (maximum < minimum || pool.Required(uint64_t(start) + minimum) - pool.Required(start) > room.pages)
+        const auto ceiling = Spendable().pages;
+        auto pages = std::min(room.pages, ceiling);
+        if (maximum < minimum || pool.Additional(start, minimum) > pages)
             return 0;
 
-        auto pages = room.pages;
         if (immediate) {
             // 恢复只读前缀不消耗空闲栈。实际追加、增长预留及其他请求的等待保护均须扣除。
-            const auto protectedPages = free.pages - std::min(free.pages, room.pages);
+            const auto protectedPages = ceiling - pages;
             const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
             pages = std::min(pages, ready - std::min(ready, protectedPages));
         }
@@ -249,7 +253,23 @@ public:
         return start < end ? rules.Largest(start, end, fit) : fit;
     }
 
-    uint32_t Continuation(uint32_t start, uint32_t end = 0) const { return Allowance(start, free, end); }
+    /**
+     * 试算续算量。归还与独立批次并行时，优先沿用已有尾页和已空闲页。
+     * @param start 当前请求已确认的计算位置。
+     * @param end 当前请求的 Prefill 终点，零表示只检查普通追加。
+     * @param retiring 同一副本本次即将正常归还的另一请求的实际驻留长度，无归还时为零。
+     * @return 可提交的预算上限。只有独占尾页恰好能补足最低需求时才暂缓本次淘汰。
+     */
+    uint32_t Continuation(uint32_t start, uint32_t end = 0, uint32_t retiring = 0) const {
+        const auto size = Allowance(start, free, end);
+        if (!size || !immediate || retiring % pool.pageTokens == 0) return size;
+
+        // 各卡同布局，未满的尾页不可共享。整页可能仍由其他请求或前缀索引持有。
+        // 这里只预测是否值得等本次归还，不增加预算。归还后必须用新回执重新计算。
+        const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
+        const auto minimum = pool.Additional(start, rules.Next(start, end));
+        return minimum == ready + 1 ? 0 : size;
+    }
 
     /**
      * 一次计入确认选中的计算范围，所有维度检查通过后才改变余量。
@@ -263,7 +283,7 @@ public:
         const uint32_t extra = newcomer ? 1 : 0;
         const AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
         if ((newcomer ? (start != restored || !count) : restored != 0) ||
-            !(newcomer ? Available() : free).Fits(need))
+            !(newcomer ? Available() : Spendable()).Fits(need))
             throw std::logic_error("generation budget exceeded");
         if (prefillEnd > capacity ||
             (count && start < prefillEnd && rules.Largest(start, prefillEnd, count) != count))

@@ -137,8 +137,7 @@ public:
      */
     bool Remember(const ReleaseInfo &info, std::optional<ReleasePoint> preempt = std::nullopt) {
         try {
-            if (info.key.uuid == RequestId{} || !info.key.generation ||
-                (info.returned.empty() && info.detached.empty())) return false;
+            if (info.key.uuid == RequestId{} || !info.key.generation || !info.DistinctResources()) return false;
             auto entry = std::make_shared<Entry>();
             entry->receipt = {info, preempt, {}};
             Key key{info.key.uuid, info.key.generation};

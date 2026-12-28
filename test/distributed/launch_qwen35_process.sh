@@ -77,10 +77,54 @@ elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime
     runner=run_model_lifetime.py
+elif [[ ${1:-} == --page-ownership-only ]]; then
+    shift
+    name=page_ownership
+    runner=run_page_ownership.py
 elif [[ ${1:-} == --request-references-only ]]; then
     shift
     name=request_references
     runner=run_request_references.py
+elif [[ ${1:-} == --prefix-budget-only ]]; then
+    shift
+    name=prefix_budget
+    runner=run_prefix_budget.py
+elif [[ ${1:-} == --capacity-recheck-only ]]; then
+    shift
+    name=capacity_recheck
+    runner=run_capacity_recheck.py
+elif [[ ${1:-} == --kv-demand-only ]]; then
+    shift
+    name=kv_demand
+    runner=run_kv_demand.py
+elif [[ ${1:-} == --kv-inventory-only ]]; then
+    shift
+    name=kv_inventory
+    runner=run_kv_inventory.py
+elif [[ ${1:-} == --kv-safe-only ]]; then
+    shift
+    name=kv_safe
+    runner=run_kv_safe.py
+elif [[ ${1:-} == --kv-release-only ]]; then
+    shift
+    name=kv_release
+    runner=run_kv_release.py
+elif [[ ${1:-} == --tp-cancel-only ]]; then
+    shift
+    name=tp_cancel
+    runner=run_tp_cancel.py
+elif [[ ${1:-} == --batch-isolation-only ]]; then
+    shift
+    name=batch_isolation
+    runner=run_batch_isolation.py
+elif [[ ${1:-} == --batch-peer-only ]]; then
+    shift
+    name=batch_peer
+    runner=run_batch_peer.py
+elif [[ ${1:-} == --worker-graph-only ]]; then
+    shift
+    name=worker_graph
+    runner=run_worker_graph.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection
@@ -97,6 +141,10 @@ elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies
     runner=run_group_replies.py
+elif [[ ${1:-} == --sample-failure-only ]]; then
+    shift
+    name=sample_failure
+    runner=run_sample_failure.py
 elif [[ ${1:-} == --sampling-group-only ]]; then
     shift
     name=sampling_group
@@ -261,6 +309,10 @@ elif [[ ${1:-} == --model-features-only ]]; then
     shift
     name=model_features
     runner=run_model_features.py
+elif [[ ${1:-} == --host-rollback-only ]]; then
+    shift
+    name=host_rollback
+    runner=run_host_rollback.py
 elif [[ ${1:-} == --host-prefix-only ]]; then
     shift
     name=host_prefix

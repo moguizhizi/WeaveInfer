@@ -344,8 +344,12 @@ public:
         if (std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
                 return entry.status == Resource::Released;
             })) return;
-        if (!AllInUse()) throw std::logic_error("incomplete group release");
+        // 先检查整个集合，防止发现未知占用前已经部分写入。已独立确认的卡不再归还。
+        for (const auto &entry : resources)
+            if (entry.pending || (entry.status != Resource::InUse && entry.status != Resource::Released))
+                throw std::logic_error("incomplete group release");
         for (size_t rank = 0; rank < resources.size(); ++rank) {
+            if (resources[rank].status == Resource::Released) continue;
             Quiescent(ack, rank);
             Released(ack, rank);
         }
@@ -374,6 +378,22 @@ public:
 
 private:
     friend class ProcessGeneration; ///< 仅控制线程可依据全组回执裁定首次准入，或在核实旧组退出后建立新代。
+
+    /**
+     * 仅登记整组收尾之前的单卡证据，末卡必须经过整组一致性检查。
+     * @param ack 原归还的请求 UUID 与资源代次。
+     * @param rank 已确认零占用的卡。拒绝重复、迟到或会提前结束请求的记录。
+     */
+    void PartialRelease(const RequestKey &ack, size_t rank) {
+        const auto &entry = Match(ack, rank);
+        if (entry.pending || entry.status != Resource::InUse ||
+            std::none_of(resources.begin(), resources.end(), [&](const WorkerResource &other) {
+                return &other != &entry && other.status == Resource::InUse && !other.pending;
+            }))
+            throw std::runtime_error("invalid independent release receipt");
+        Quiescent(ack, rank);
+        Released(ack, rank);
+    }
 
     /**
      * 连续调度首次准入时保留原等待状态，仅允许登记本次初始化。

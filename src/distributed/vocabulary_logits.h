@@ -2,6 +2,7 @@
 
 #include "distributed/vocabulary.h"
 #include "worker_collective.h"
+#include "worker_cuda.h"
 
 namespace weaveinfer::distributed {
 
@@ -55,15 +56,15 @@ public:
         auto *send = input;
         if (shard.total % world) {
             auto *slot = received + size_t(rank) * width;
-            if (cudaMemcpyAsync(slot, input, sizeof(float) * shard.count, cudaMemcpyDeviceToDevice,
-                                cudaStreamPerThread) != cudaSuccess ||
-                (shard.count < width &&
-                 cudaMemsetAsync(slot + shard.count, 0, sizeof(float), cudaStreamPerThread) != cudaSuccess))
-                throw std::runtime_error("cannot prepare vocabulary scores");
+            RequireWorkerCuda(cudaMemcpyAsync(slot, input, sizeof(float) * shard.count, cudaMemcpyDeviceToDevice,
+                                               cudaStreamPerThread), "cannot prepare vocabulary scores");
+            if (shard.count < width)
+                RequireWorkerCuda(cudaMemsetAsync(slot + shard.count, 0, sizeof(float), cudaStreamPerThread),
+                                  "cannot pad vocabulary scores");
             send = slot;
         }
-        if (ncclAllGather(send, received, width, ncclFloat32, group, cudaStreamPerThread) != ncclSuccess)
-            throw std::runtime_error("vocabulary allgather failed");
+        RequireNccl(ncclAllGather(send, received, width, ncclFloat32, group, cudaStreamPerThread),
+                    "vocabulary allgather failed");
 
         const auto extra = shard.total % world;
         if (!extra) return received;
@@ -71,11 +72,11 @@ public:
         auto *compact = received + size_t(width) * world;
         const size_t prefix = size_t(extra) * width;
         const size_t rowBytes = (width - 1) * sizeof(float);
-        if (cudaMemcpyAsync(compact, received, prefix * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cudaStreamPerThread) != cudaSuccess ||
-            cudaMemcpy2DAsync(compact + prefix, rowBytes, received + prefix, width * sizeof(float),
-                              rowBytes, world - extra, cudaMemcpyDeviceToDevice, cudaStreamPerThread) != cudaSuccess)
-            throw std::runtime_error("cannot compact vocabulary scores");
+        RequireWorkerCuda(cudaMemcpyAsync(compact, received, prefix * sizeof(float), cudaMemcpyDeviceToDevice,
+                                          cudaStreamPerThread), "cannot compact vocabulary scores");
+        RequireWorkerCuda(cudaMemcpy2DAsync(compact + prefix, rowBytes, received + prefix, width * sizeof(float),
+                                            rowBytes, world - extra, cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+                          "cannot compact vocabulary tail");
         return compact;
     }
 

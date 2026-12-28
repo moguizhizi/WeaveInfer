@@ -1,4 +1,5 @@
 #include "qwen3_executor.h"
+#include "executor_result.h"
 #include "distributed/qwen3_generation.h"
 #include "fastllm.h"
 #include "release_history.h"
@@ -88,7 +89,7 @@ public:
             return model;
         } catch (const std::exception &e) {
             isolated = true;
-            return ExecutorError{Code::LOAD_FAILED, Scope::Worker, e.what()};
+            return sync_worker::DeviceError(e, {Code::LOAD_FAILED, Scope::Worker, e.what()});
         }
     }
 
@@ -119,7 +120,7 @@ public:
             info.cancelled = true;
         } catch (const std::exception &e) {
             isolated = true;
-            return Completion<BeginInfo>(ExecutorError{Code::RESTORE_FAILED, Scope::Group, e.what(), p.key});
+            return Completion<BeginInfo>(sync_worker::DeviceError(e, {Code::RESTORE_FAILED, Scope::Group, e.what(), p.key}));
         }
         current = Request{info, uint32_t(p.input->size()), p.capacityTokens, info.restoredTokens};
         return Completion<BeginInfo>(info);
@@ -178,7 +179,7 @@ public:
             return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
         } catch (const std::exception &e) {
             isolated = true;
-            ExecutorError error{Code::COMPUTE_FAILED, Scope::Group, e.what(), item.key};
+            auto error = sync_worker::DeviceError(e, {Code::COMPUTE_FAILED, Scope::Group, e.what(), item.key});
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(error))};
         }
     }
@@ -193,7 +194,7 @@ public:
             Layer().EndRequest();
         } catch (const std::exception &e) {
             isolated = true;
-            return Completion<ReleaseInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker, e.what(), p.key});
+            return Completion<ReleaseInfo>(sync_worker::DeviceError(e, {Code::RELEASE_FAILED, Scope::Worker, e.what(), p.key}));
         }
         ReleaseInfo info{p.key, {{current->begin.contextPool, current->begin.context}}, {}};
         current.reset();
@@ -223,7 +224,7 @@ public:
                 const auto pool = io.layer ? io.layer->KVUsage() : Qwen3KVUsage{};
                 state.usage = ResourceUsage{pool.totalPages - pool.freePages, 0, 0};
             } catch (const std::exception &e) {
-                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()};
+                return sync_worker::DeviceError(e, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()});
             }
         } else if (p.scope != QueryScope::Model) {
             return ExecutorError{Code::INVALID_STATE, Scope::Operation, "invalid Qwen3 query"};
@@ -255,7 +256,7 @@ public:
             return ClearInfo{before - after, pool.freePages - free, pool.totalPages - pool.freePages};
         } catch (const std::exception &e) {
             isolated = true;
-            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()};
+            return sync_worker::DeviceError(e, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()});
         }
     }
 
@@ -274,7 +275,7 @@ public:
             return Done{};
         } catch (const std::exception &e) {
             isolated = true;
-            return ExecutorError{Code::RELEASE_FAILED, Scope::Worker, e.what()};
+            return sync_worker::DeviceError(e, {Code::RELEASE_FAILED, Scope::Worker, e.what()});
         }
     }
 };

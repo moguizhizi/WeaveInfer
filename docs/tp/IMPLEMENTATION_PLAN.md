@@ -865,7 +865,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 **慢卡场景。** 第一条心跳已发到两张卡。Rank 1 先回复，Rank 0 暂缓回复。此时调用方可以提交第二条心跳，读取本地的进程组状态和 Worker 身份。通信线程先收取 Rank 1 的完整帧，等 Rank 0 的应答也通过校验后完成第一条心跳，然后发送第二条。
 
-**停止与故障。** 主动停止时关闭提交入口，尚未出队的任务收到未发送错误，已出队的事务沿用原截止时间。通信线程完成退出握手和回收后，停止方才释放唤醒句柄。发生故障时先隔离本组、执行有界回收并发布结果，再通知排队者。无法确认回收的进程保留在本组，禁止重新启动。重新启动清除旧序号和加载标志。
+**停止与故障。** 主动停止时关闭提交入口，尚未出队的任务收到未发送错误，已出队的事务沿用原截止时间。通信线程完成退出握手和回收后，停止方才释放唤醒句柄。发生故障时先关闭提交入口并通知控制线程本组已隔离，完成有界回收并发布最终结果后再通知未下发的事务。无法确认回收的进程保留在本组，禁止重新启动。重新启动清除旧序号和加载标志。
 
 **本阶段边界。** 每组同一时刻仍只有一条普通在途事务，已支持同一事务中按连接就绪顺序接收多卡应答。独立资源事件的逐卡提前转交、协调器在等待计算结果期间处理其他调度事件，以及常驻会话多请求收发仍需后续接入。当前改动不改变默认入口。
 
@@ -1966,9 +1966,9 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.39 空闲会话故障与进程回收
 
-- [C++ 进程组](../../src/distributed/process_group.cpp)关闭故障组的收件队列，按原超时终止和回收整组，发布进程快照后在锁外通知控制线程。强制回收未按时完成会阻止该会话自动重建，后续清理可以继续收尾。预热重试也遵守此限制。进程回收只说明旧进程退出，设备资源的可用性仍要重新核验。
-- [C++ 服务通信](../../tools/src/tp_service_io.h)沿用本副本的调度通知。空闲时进程组故障直接唤醒服务读取，不取走下一条命令。新组单独登记，正常关闭不发故障通知。[常驻协调器](../../tools/src/tp_generate.cpp)保留故障原因，未启用重建时按原失败路径关闭连接。
-- [Python 后台入口](../../test/distributed/run_session_io.py)在 \`--session-io-only\` 主机模式使用已有的 [C++ 控制检查器](../../tools/src/tp_check.cpp)和 Worker，核对[故障通知、回收与独立组隔离](../../project/TODO.md#tp-04ar1a)。该控制模式不加载模型，设备资源和重建验收分别见 [TP-04AR1](../../project/TODO.md#tp-04ar1) 和 [TP-04AR2](../../project/TODO.md#tp-04ar2)。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在同一把交接锁下关闭故障组的收件队列、标记组故障并登记首个原因，锁外立即通知控制线程。进程身份保留到有界回收结束后更新，控制线程仍须在重建前加入通信线程并核实旧进程退出。强制回收未按时完成会阻止该会话自动重建，后续清理可以继续收尾。预热重试也遵守此限制。进程回收只说明旧进程退出，设备资源的可用性仍要重新核验。
+- [C++ 服务通信](../../tools/src/tp_service_io.h)沿用本副本的调度通知。空闲时进程组故障直接唤醒服务读取，不取走下一条命令。在途事务因本次隔离只额外唤醒一次，继续处理取消、时限和逐卡归还，仍以原事务的最终应答或异常为准。新生成命令留在服务队列，新组就绪后再按新容量准入。新组单独登记，正常关闭不发故障通知。[常驻协调器](../../tools/src/tp_generate.cpp)保留故障原因，未启用重建时按原失败路径关闭连接。
+- [Python 后台入口](../../test/distributed/run_session_io.py)在 `--session-io-only` 主机模式使用已有的 [C++ 控制检查器](../../tools/src/tp_check.cpp)和 Worker，核对[故障通知、回收与独立组隔离](../../project/TODO.md#tp-04ar1a)和[事务等待中的隔离](../../project/TODO.md#tp-04l3g3)。该控制模式不加载模型，设备资源和重建验收分别见 [TP-04AR1](../../project/TODO.md#tp-04ar1) 和 [TP-04AR2](../../project/TODO.md#tp-04ar2)。
 
 <a id="idle-worker-rebuild"></a>
 
@@ -2071,6 +2071,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 3. [CUDA C++ 规约模块](../../src/distributed/process_allreduce.cu)在普通 NCCL 路径只等待本卡流。共享显存规约先确认组内所有卡结束访问，再各自关闭导入的 IPC 映射，确认所有映射关闭后才释放本卡导出的存储。两次跨卡确认仅用于共享映射的生命周期。
 4. [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--communicator-shutdown-only`。[Python 检查器](../../test/distributed/run_communicator_shutdown.py)用 `--fixtures-only` 核对[协议与合成轨迹](../../project/TODO.md#tp-04q18a)，用 `--build` 调用[已构建的 C++ 检查器](../../tools/src/tp_check.cpp)执行[主机关闭测试](../../project/TODO.md#tp-04q18b)。再指定 `--architecture` 时运行两项 TP2 真机规约，无需模型。预热一次，正式自检中 Rank 0 提交后才关闭入口，Rank 1 在已拒绝新工作后才提交。逐卡核对 FP32 输出、后端与计数，保留数值告警。规约失败、证据缺失、释放乱序或进程未回收均为功能失败。该时序控制仅用于固定输入通信自检。
 5. [TP4 模型入口](../../test/distributed/run_startup_weights.py)在常规启动与延迟启动两组真实生成结束后，按启动时的成员身份核对[四卡释放记录](../../project/TODO.md#tp-04q18d)。设备记录需显式启用诊断，正常请求不附加控制往返。
+6. [Python 模拟进程](../../test/distributed/control_exit_worker.py)用同目录替换发布完整 PID。检查同伴退出时处理读取状态期间被父进程回收的情况，空快照须重查，权限或格式错误不能算已退出。[双进程夹具](../../test/distributed/test_control_exit_worker.py)在关闭专项中逐卡记录命令、原始输出、退出码及是否请求清理，供区分意外断连与预期退出。
 
 <a id="worker-sum"></a>
 
@@ -2198,3 +2199,188 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)按代次查询时用 C++ 核对各层的 K、V 页池、请求持有的只读前缀、私有尾页和线性层状态。若已无活动请求，仍检查零引用页和可淘汰页。额外残留或无法解释的引用按资源未知处理。查询不清除缓存，不提交 CUDA 计算。
 - [Worker 活动表](../../src/distributed/executor_batch.h)与执行器对同一代次交叉核实。[C++ 应答汇总](../../src/distributed/executor_protocol.h)分别报告本代仍持有、UUID 不存在、同 UUID 的其他代次。未计算过但仍占槽也算持有。出现部分卡仍持有时保留来源和进度。消息缺失、通信异常或两份记录冲突时隔离，禁止用未命中代替归还确认。
 - [Python 后台检查](../../test/distributed/run_request_references.py)使用 `--request-references-only`。19 份合成输入由[C++ 检查器](../../test/distributed/request_references_check.cpp)另行解码和回编码，主机另测 6 种页池关系。TP1、TP2、TP4 进程各测一次共享恢复、私有追加、退出、同伴续算和前缀再领取。入口及验收范围见 [TP-04L3p](../../project/TODO.md#tp-04l3p)。
+
+<a id="prefix-token-budget"></a>
+
+### 7.65 已恢复位置和副本计算预算
+
+- [C++ 进程调度器](../../src/distributed/generation_round.cpp)按各卡共同确认的恢复位置生成执行区间。命中上限只约束尝试恢复的范围。实际恢复 128 个位置的 1152 Token 输入还要计算 1024 个位置，TP1、TP2、TP4 每个副本均计 1024。
+- [C++ 单轮预算](../../include/distributed/generation_budget.h)分别记录计算量和驻留量。页长 128 时，上例占用 9 页，其中 1 页来自缓存。提交前撤销只退本次计划的 1024 个位置和 8 个新页，已领的 1 页、请求名额和模型状态槽保留到归还确认。
+- [Python 证据校验](../../test/distributed/run_prefix_budget.py)使用后台入口 `--prefix-budget-only`。[C++ 检查器](../../test/distributed/prefix_budget_check.cpp)在主机核对混合预算及逐卡回执，设备模式通过两个真实请求先发布再复用一页，按加载回执核对余量并按实际词表分数复核贪心输出。合成、主机和进程验收分别见 [TP-04L12e](../../project/TODO.md#tp-04l12e) 与 [TP-04L13c](../../project/TODO.md#tp-04l13c)。
+
+<a id="capacity-recheck"></a>
+
+### 7.66 进程组重建后的容量复查
+
+1. [C++ 常驻协调器](../../tools/src/tp_generate.cpp)保留模型能力、设备、页长和最低容量校验。新组就绪事件在 `kv_capacity.rank_pages` 中按 Rank 携带本次装载确认的单池上限，同时报告共同上限和空闲量。上限来自新组自己的装载回执，正常调度不新增 Worker 查询。
+2. [C++ 请求调度](../../src/distributed/generation_round.cpp)交接原队列及符合重算条件的无输出请求。当前各卡等量驻留，只有共同上限下降才需逐请求复查。满足上限的请求保留原序号、优先级、保护资格和期限。超限项直接从等待状态收尾，未执行的计算不申请 GPU 页。已有输出的中断请求沿用原处理。
+3. [C++ 应答](../../tools/src/tp_generation_queue.h)复用首次拒绝的输入长度、最低页数和上限。曾准入但还没有输出的恢复项另带本次等待代次和新组序号，保留原准入事实。[Python 服务](../../tools/weaveinfer/qwen3_process_session.py)用接收当时的容量核实应答和负载，避免慢回调跨过重建后引用新上限。[组事件校验](../../tools/weaveinfer/worker_recovery.py)要求逐卡数据、共同上限与新组空闲快照一致。旧版未给逐卡证明时只能沿用原容量。
+4. 后台入口 `--capacity-recheck-only` 分开执行 [Python 会话模拟](../../test/distributed/run_capacity_recheck.py)和 [C++ 主机调度检查](../../test/distributed/capacity_recheck.cpp)。当前 Qwen3.5 稠密入口上下文限制为 2048，启动至少保障 16 页。长输入的复查拒绝在主机调度和模拟协议中构造。实机只验证实际可达的容量交接和生成，不为制造超限而降低启动保障。验收见 [TP-04L24c](../../project/TODO.md#tp-04l24c)。
+
+<a id="rank-release"></a>
+
+### 7.67 归还进度与整组完成
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)按可读连接校验会话、实际下发序号、请求身份、代次和零占用。普通归还、抢占释放和穿插一批独立计算时，已核实的非末卡回执可先交接。进行中通知、查询与补发尾帧均不生成归还记录。
+- [C++ 通知凭据](../../include/distributed/scheduler_wake.h)在本副本交接锁内传递值。独立批次先完成时，后续归还事件转到第二个凭据。[服务通信](../../tools/src/tp_service_io.h)复用原条件变量，单卡事件只唤醒控制线程，不能使事务提前成功。
+- [C++ 控制线程](../../src/distributed/generation_round.cpp)取走记录后在锁外更新[本代生命周期](../../include/distributed/request_lifecycle.h)，同一卡只归还一次。末卡必须通过整组核对，之后才更新共享引用、页池和名额。失败时保留已归还的卡，其他占用按未知处理。开启原有生成进度跟踪后可观察 `WEAVEINFER_RANK_RELEASED`，仅包含提前登记的卡。
+- [Python 报告核验](../../test/distributed/run_release_batch.py)分别检查合成和实际主机证据。[普通归还](../../test/distributed/release_progress_check.cpp)与[独立批次](../../test/distributed/release_batch_check.cpp)使用 C++ 本地套接字和正式编解码。按 [TP-04L3g](../../project/TODO.md#tp-04l3g) 和 [TP-04L3h](../../project/TODO.md#tp-04l3h) 分别验证独立通知与汇总条件。
+
+<a id="kv-release-progress"></a>
+
+### 7.68 常驻 KV 页归还与独立续算
+
+1. [C++ 预算](../../include/distributed/generation_budget.h)沿用每张卡各必需池等量增长的约束。先检查 Token、最低合法分块和已有尾页，再核对最近一次各卡共同空闲量并扣除本轮已安排的新增页。仅将同副本正在归还的另一个请求未写满的一页作为可预期的空闲来源。完整页可能继续由前缀索引或其他请求持有。
+2. [C++ 调度](../../src/distributed/generation_round.cpp)在普通归还与一批独立计算交错时，若该尾页恰能补足追加的最低缺口，暂缓这一项，其他可执行项仍可提交。已有空闲页足够时立即继续。整页、没有空闲量证据或一页仍不足时沿用原容量判断及安全淘汰规则。试算不预支容量。
+3. 当前每次交错只关联一个实际归还事务。[进程组](../../src/distributed/process_group.cpp)用既有绝对时限约束归还与补发。控制线程仍交接请求、取消、时限和逐卡确认。整组归还后按实际回执复核，仍无空闲页时按正常调度重新评估，不能再等已结束的归还。通信超时按资源状态未知处理。独立调度等待上限尚未指定，异构页池及等待中追加更多批次另行覆盖。
+4. 后台入口 `--kv-release-only` 由 [Python](../../test/distributed/run_kv_release.py)核对合成报告或调用已有 [C++ 主机检查器](../../test/distributed/kv_release_check.cpp)。主机模拟回执与正式多卡验收分别记录，见 [TP-04L21k](../../project/TODO.md#tp-04l21k) 和 [TP-04L21l](../../project/TODO.md#tp-04l21l)。
+
+<a id="tp-kv-safe"></a>
+
+### 7.69 按各卡回收后的可用页数安排计算
+
+- [本卡物理页池](../../src/fastllm.cpp)和[公共前缀索引](../../src/distributed/worker_prefix.h)使用 C++。每个必需 K、V 池在一次持锁期间分别统计空闲页、可以安全移出的缓存页。受传输保护的空闲页、仍有引用的页及不能移出的祖先页均排除。无传输且整棵树均无活动引用时直接使用缓存页计数。先扣本池活动占用，再按执行器逻辑上限裁剪。统计不淘汰缓存，实际写入前仍由本卡逐池预检并确认。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)在前缀初始化、批次或归还确认后发布同一时点的两项容量。[Worker](../../src/distributed/executor_batch.h)和[二进制协议](../../src/distributed/executor_protocol.h)使用 C++。KVR2 回执按顺序写入空闲页数和含空闲页的回收后总量。各项分别在卡内及 TP 组内取最小值，保留各卡原始值。保留全组旧帧读取路径，同次操作中缺卡、混用版本、总量低于空闲量或超过本卡容量均报错。新格式需协调器和 Worker 同步升级。
+- [C++ 调度预算](../../include/distributed/generation_budget.h)取静态上限扣除实际占用后的剩余量与回收后总量的较小值。对后一项只扣快照后计划新增的页。前缀恢复按真实引用记账，已提交的追加随新回执结清，撤回时仅取消尚未提交的增量。新请求另扣增长预留和等待保护。最小分块需要 4 页，空闲 2 页、可回收 1 页时暂缓，另有可写尾页的请求可以继续。可回收增至 2 页才允许按最低需求执行。
+- [常驻调度器](../../src/distributed/generation_round.cpp)按卡试算抢占，归还与计算交错时采用各卡最后完成的操作。动态不足不能改变首次入队时的容量上限。当前同步轮次中，无在途归还且空副本仍无候选能推进时报告资源异常，避免空转。未来异步传输的独立完成通知及异构池布局不在本项内。
+- [Bash 后台启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-safe-only 配合 --fixtures-only 检查 [Python 合成记录](../../test/distributed/run_kv_safe.py)。使用 --build 指向已有产物时分别执行 [C++ 物理页池](../../test/distributed/worker_kv_room_check.cpp)和 [C++ 协议与调度](../../test/distributed/kv_prefill_check.cpp)用例，按 [TP-04L17b](../../project/TODO.md#tp-04l17b) 和 [TP-04L20c](../../project/TODO.md#tp-04l20c) 记录。真实多卡淘汰量和吞吐量须另行测量。
+
+<a id="tp-kv-inventory"></a>
+
+### 7.70 从已初始化的 KV 页池确定本卡上限
+
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)按层计划列出需要 K、V 的全注意力层。初次建池和按启动预算调整页数后，[C++ 容量核对](../../src/distributed/startup_cache.h)逐层检查两池的标识、页数与存储字节数。缺池、重复、层号不符或任一池不足时加载失败。当前稠密执行器另要求池的物理页数和页号分配顺序一致。
+- 对同规格、同需求的池，本卡仅上报各池可用上限的最小值。仅扣除仍计入物理页数的固定不可用页。稠密路径目前池内固定页为零。运行中占用、可淘汰页和下一步增长预留只改变当轮预算。[C++ 副本调度器](../../include/distributed/generation_budget.h)继续复用加载时各卡的上限。异构需求需另传逐池数据。
+- [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-inventory-only 通过 [Python](../../test/distributed/run_kv_inventory.py)核验回执。--fixtures-only 只检查合成报告。已有产物路径调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)，比较含 20 页固定保留的 1000 页与预先扣除后的 980 页，并检查四卡最小容量和临时无可用页的边界。见 [TP-04L23a](../../project/TODO.md#tp-04l23a)。
+
+<a id="tp-kv-demand"></a>
+
+### 7.71 同规格 KV 池逐请求计算追加量
+
+1. [C++ 页需求](../../include/distributed/kv_page_demand.h)由[调度预算](../../include/distributed/generation_budget.h)和[稠密执行器](../../src/distributed/qwen35_executor.cpp)共用。按每个请求追加前后的完整历史页数之差求新增页数，再在本卡求和。当前每层 K、V 均需相同的增量。已持有页数必须与本代进度吻合，未满尾页不能标为只读共享。拒绝的输入不参与追加量计算。
+2. [C++ 页池预检](../../src/distributed/worker_prefix.h)在前向前只读核对所有池空闲页号及领取顺序。禁用前缀时仅使用空闲页。开启前缀时复用原来的安全淘汰和传输保护。任一池不足不能从另一池借用。只写独占尾页时无需领页。各卡本地检查，不增加全组查询。
+3. [C++ 分层回载](../../src/distributed/worker_host_prefix.h)从共同恢复页数中扣除本卡直接复用部分，实际领取和跟踪记录使用同一数量。每页 128 个位置，恢复 32 页、追加 2048 个位置，直接复用时新取 16 页。已有 12 页时先回载 20 页，再追加 16 页。无论命中多少，输入 8192 个位置的最低完整驻留量都为 64 页。以上长度用于页数试算，未扩大当前正式入口的上下文上限。
+4. [Bash](../../test/distributed/launch_qwen35_process.sh)的 --kv-demand-only 配合 --fixtures-only 检查 [Python 报告判定](../../test/distributed/run_kv_demand.py)。[C++ 主机用例](../../test/distributed/worker_kv_room_check.cpp)使用已有检查器，覆盖逐请求取整、两层四池、只读页与回载计数。正式设备分配与生成另验。见 [TP-04L15b](../../project/TODO.md#tp-04l15b)。
+
+<a id="tp-restore-rollback"></a>
+
+### 7.72 前缀恢复期间的部分分配回滚
+
+- [CUDA C++ 分配接口](../../include/devices/cuda/worker_restore.h)在[显存池](../../src/devices/cuda/fastllm-cuda.cu)中按原池的页外缓冲规则分配新建的 FP16 卷积历史及递归矩阵。仅前缀恢复主动选择该接口。明确缺显存时允许撤销本次恢复，不清空其他空闲缓冲。设备不匹配、捕获期间调用、禁止分配、CUDA 异常或无法确认的访问由故障路径处理。其他张量及普通前向沿用原分配路径。
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)从显存或主机目录领取前缀页后，先申请全部私有状态，再发起复制。分配缺额发生在复制前。仅在失败路径确认本卡设备访问结束，核对未发布上下文与所有活动请求的各池引用，撤销该上下文的页引用和已申请的状态，再次核对归属。任何一步不确定时保留隔离，不反馈可复用额度。
+- [C++ 组内恢复协议](../../src/distributed/executor_protocol.h)沿用已选位置不可用的应答。没有持页且进度为零的失败卡保留上下文槽，其他卡不能提前使用旧位置的结果。各卡按原资源代次撤销本次初始化、确认归还，缩短范围重新协商。仅最终共同位置和最新空闲量进入准入账目。此处不处理普通前向已经写入状态后的故障。
+- [Python TP2 入口](../../test/distributed/run_qwen35_tp_eviction.py)和[逐卡核验](../../test/distributed/run_qwen35_tp_retry.py)通过 --tp-retry-only 检查首卡、另一张卡和两卡均在取得一份卷积历史后拒绝递归分配的场景。诊断开关只允许在多卡前缀索引跟踪中使用。核对每卡实际撤销页数、私有缓冲数量、上下文及冷启动生成对照。模拟记录和注入故障均不能替代真实显存不足的验证。见 [TP-04S19](../../project/TODO.md#tp-04s19)。
+
+<a id="host-restore-rollback"></a>
+
+### 7.73 主机回载前的分配失败与组内重试
+
+- [C++ 进程执行器](../../src/distributed/qwen35_executor.cpp)只在开启逐卡索引诊断时记录恢复来源、解除的引用总数和其中新领的回载目标页数。显存直接命中、仅从 CPU 恢复线性状态的新增目标页数均为零，按来源区分。另在进入主机加载前记录请求、资源代次、上下文、恢复位置及目标页数。
+- [Python 常驻入口](../../test/distributed/run_host_prefix.py)配置 TP2、16 或 18 页的逐卡容量及压力请求。[核验脚本](../../test/distributed/run_host_rollback.py)检查单卡或双卡分配失败时，失败卡没有发起主机加载，另一卡已经完成的恢复也未执行前向。撤销上下文后从零续算，逐卡核对实际输入、物理页范围、Decode 与冷请求的生成对照。已有显存恢复用例另查来源。
+- [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)的 --host-rollback-only 支持合成记录和已有设备产物两种模式。见 [TP-04S19c](../../project/TODO.md#tp-04s19c)。当前压力请求先于故障请求结束，尚需单独核对其他活动请求的共享引用。
+
+<a id="tp-cancel-row"></a>
+
+### 7.74 多卡在途批次只取消一个请求
+
+- [C++ 调度器](../../src/distributed/generation_round.cpp)在普通执行、归还伴随续算及恢复重试中，对照运行集合逐行确认 UUID、资源代次、已执行范围和全组占用。已经提交的三行保留原通信顺序。取消行仍计实际占页，停止交付并退出下一轮，按原代次完成归还。打开 WEAVEINFER_GENERATION_PROGRESS_TRACE 时，额外按卡记录已丢弃行的已确认位置、页数和槽位，正常服务不增加消息或同步。
+- [C++ 检查器](../../test/distributed/tp_cancel_check.cpp)在第二轮已提交、控制线程还未消费回执时发出取消。三个请求各有 128 个输入，首轮占三页，第二轮跨页后实际占六页。部分卡归还时仍保留六页，取消行交付终态时剩四页。主机检查用正式编解码生成可控的回执，设备检查由正式进程组执行，再在原组上分别独立运行同伴请求。
+- [Bash 入口](../../test/distributed/launch_qwen35_process.sh)使用 --tp-cancel-only，配合 --fixtures-only 检查合成记录，或使用已有构建产物进行主机及模型检查。[Python 判定](../../test/distributed/run_tp_cancel.py)在设备模式核对根卡采样的两步与实际交付的一步，分别对齐同伴的四个输出和独立生成结果，按 exact、top5、top5_near_tie 逐级判定。未在通信线上模拟 HTTP 取消，未通过增加跨卡等待控制时序。见 [TP-04S5](../../project/TODO.md#tp-04s5)。
+
+<a id="batch-sample-failure"></a>
+
+### 7.75 普通多请求批次的采样故障隔离
+
+- [CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用贪心及随机采样的非法分数标记。只有设备回读和流同步成功，且多卡已通过同一广播取得标记时，才允许在当前行停止后续采样。CUDA 或集合通信报错沿用进程组故障处理。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)与[批次完成逻辑](../../src/distributed/executor_batch.h)仅在独立多请求批次中保留真实前向占用，废弃所有行的输出。提前续算、共享缓存、诊断拆帧、归还窗口和未能确认的资源变化不适用。已写入的请求禁止重试和抢占，仍可按原代次归还。
+- [C++ 编解码](../../src/distributed/executor_protocol.h)仅在失败时发送 BSF1，保留失败行号、原计划和本卡占用，不传 Token。各卡必须报告相同的失败行和执行位置。[进程组](../../src/distributed/process_group.cpp)对缺卡、部分成功或错代次按原故障路径处理。[请求调度](../../src/distributed/generation_round.cpp)在整批确认后保留已有终止原因，其他批内请求按错误收尾，归还确认前继续计入页预算。批外请求可继续执行。
+- [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)使用 --batch-isolation-only。[Python](../../test/distributed/run_batch_isolation.py)的 --fixtures-only 只检查独立构造的帧，[C++ 主机检查器](../../test/distributed/batch_isolation_check.cpp)使用正式完成入口、协议和调度器，模拟采样及进程通信。模型设备故障与实际复用仍需单独验收，见 [TP-04S6](../../project/TODO.md#tp-04s6)。
+- [采样器专项](../../test/distributed/run_sample_failure.py)由 Bash 的 --sample-failure-only 入口启动。Python 构造两行 FP32 分片，第一行末列分别覆盖 NaN、正无穷和负无穷。第二行对应独立请求，重新以种子 42 计算参考 ID。[C++ 检查器](../../test/distributed/vocabulary_logits_check.cpp)在原通信组复用工作区，调用正式 CUDA C++ 汇总和采样路径，仅将首行的专用异常写为检查文件中的无效 ID。设备模式使用已有产物和 --devices 指定可见卡，逐位核对有效词表、广播接收、抽样流和下一行结果。该专项不覆盖真实模型的批次调度与资源回收。
+
+<a id="batch-peer-failure"></a>
+
+### 7.76 TP2 已收到部分计算结果时的成员故障
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)逐连接区分“帧头已解析”和“整帧已接收”。成员退出时，即使只差正文最后一个字节，也不发布本批次。已确认退出时附带实际 Rank、PID、原指令序号及退出状态。完整错误帧仍按原会话、指令和请求归属核对。旧组关闭提交入口，唤醒控制线程，未发批次不再下发，回收旧进程后才可尝试重建。
+- [C++ 主机专项](../../test/distributed/batch_peer_check.cpp)走正式通信线程和异步批次接口。[Python 对端](../../test/distributed/batch_peer_worker.py)仅模拟组初始化及执行应答。先让一张卡完成，再放行另一张卡的故障。在途批次须报错、排队批次须以未下发结束、后续提交须拒绝。正常对照必须返回两个实际 ID 和两份逐卡占用。主机模式还核对故障通知和子进程回收。
+- [Bash 启动入口](../../test/distributed/launch_qwen35_process.sh)的 --batch-peer-only 由[Python 验证脚本](../../test/distributed/run_batch_peer.py)管理两种测试。--fixtures-only 通过真实子进程验证报文与退出行为，--build 指向已有 C++ 主机产物。两种模式均无 GPU 和实际权重，结构化 CUDA 和 NCCL 错误帧只用于验证故障传播。设备接单及重建另验，见 [TP-04S7](../../project/TODO.md#tp-04s7)。
+
+<a id="batch-collective-check"></a>
+
+### 7.77 批次结果交付前的通信状态检查
+
+- [C++ 公共 Worker](../../src/distributed/executor_worker.cpp)借用本卡已经初始化的通信组。[批次完成入口](../../src/distributed/executor_batch.h)在前向完成且分数就绪后核对一次，本批提交过采样时在写回请求进度前再核对一次。纯中间分块只查一次，单卡不查。非有限分数标记也依赖广播，通信异常时不得进入局部采样失败路径。任何已写的设备结果槽随故障组隔离，不尝试回滚设备计算或复用随机流。
+- [C++ 通信检查](../../src/distributed/worker_nccl.h)区分 NCCL 查询自身的错误和通信组已报告的异步错误，记录原生错误码。分数汇总、Token 广播、前缀交集和启动容量归约在提交失败时同样停止交付。沿用原有设备完成条件，不增加集合通信或协调器轮询。本卡查询只反映当前已知故障，仍依赖指令超时和进程退出监测处理无响应。兼容入口在发送计算结果前也检查本地组状态。
+- [Python 测试入口](../../test/distributed/run_batch_peer.py)的 --build 模式另含 7 个 [C++ 主机用例](../../test/distributed/batch_peer_check.cpp)，通过回调模拟本卡通信状态，核对采样次数、错误作用域及活动表。--fixtures-only 仍只验证 14 个双进程对端用例。真实多卡故障验收见 [TP-04S8](../../project/TODO.md#tp-04s8)。
+
+<a id="forced-worker-stops"></a>
+
+### 7.78 受影响进程组的强制回收记录
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)仅向本组尚未退出的成员通过 pidfd 发送终止信号。强制回收完成或超时后按原会话逐卡保存 Rank、设备、PID、发信结果、回收标识、可取得的 waitpid 状态及是否曾超时。外部已回收时不推测退出码。后续重试不能抹去超时，禁止据此自动重建。
+- [C++ 常驻协调器](../../tools/src/tp_generate.cpp)在重新启动前或最终退出时将快照按卡写入标准错误，每条以 WEAVEINFER_WORKER_STOP 开头。signal_errno 为零只表示已发信，退出状态由 exit_code 或 signal 记录。保持原来的服务协议。退出后还需核实新组设备与资源安全，进程记录不代表 NCCL 正常销毁。
+- [Python 恢复检查](../../test/distributed/run_worker_recovery.py)和[在途检查](../../test/distributed/run_inflight_recovery.py)按故障前的成员逐项核对日志。模拟模式使用独立 Python 子进程，设备模式读取 C++ 原生日志。独立服务副本不得产生本次故障的回收记录。主机、模拟及设备验收分列于[待办主表](../../project/TODO.md#tp-04s8b)。
+
+<a id="worker-device-failure"></a>
+
+### 7.79 设备失败与清理状态
+
+- [C++ Worker](../../tools/src/tp_worker.cpp)在已有健康检查点查询本卡 CUDA 流。未完成表示仍有在途工作，其他查询错误阻止就绪或心跳成功。故障沿用原进程组隔离与重建条件。正常关闭的规约和释放日志各输出完整单行，供逐卡顺序检查。
+- [C++ 失败处理](../../src/distributed/executor_result.h)在执行器边界保留原生码，清理同步失败时只补缺失的码。访问安全未知时禁止复用。NCCL 错误保持组级分类。Qwen3.5 稠密执行器分别处理加载、恢复、前向提交、延迟完成和卸载，Qwen3 稠密执行器独立保留底层错误。CUDA C++ 的公共规约、采样及 Qwen3 层调用在各自原有检查点提供设备或通信诊断，C++ 词表汇总区保留拷贝错误码。不改变算子、权重或通信顺序。
+- [Python 验收入口](../../test/distributed/run_batch_peer.py)在 --build 模式另行核对 7 个 [C++ 错误交付用例](../../test/distributed/batch_peer_check.cpp)。只核对错误分类与协议归属，设备故障后的全组停止、资源安全和新组重新接单另见 [TP-04S9](../../project/TODO.md#tp-04s9)。
+
+<a id="worker-stop-order"></a>
+
+### 7.80 在途事务的结束事件优先级
+
+- [C++ 常驻入口](../../tools/src/tp_generate.cpp)在启用和关闭重建时都可读取本地已发布的组故障。仅启用重建时登记服务输出核对回调，关闭重建时继续走原有清理失败报告和退出流程。
+- [C++ 控制线程](../../src/distributed/generation_round.cpp)在等待 Worker 事务期间，先处理不占设备资源的等待请求。若本次复核活动请求时已知组故障，继续收取逐卡归还和原事务结果，不让同次或更晚的取消和超时先写入原因，也不再用这些活动项的过期时限唤醒。控制线程取得原异常后沿用已有故障分类。更早锁定的原因保留，已有输出的请求禁止重算。此检查不查询远端 Worker。
+- [Python 入口](../../test/distributed/run_tp_cancel.py)的 --build 模式调用 [C++ 主机检查器](../../test/distributed/tp_cancel_check.cpp)，核对六种事件顺序下的等待、故障分类和原请求交付。主机用例与 GPU 进程验证分列于[待办主表](../../project/TODO.md#tp-04s11a)。
+
+<a id="worker-resource-owner"></a>
+
+### 7.81 本卡资源的持有和最终回收
+
+| 本卡资源 | 负责模块与使用边界 |
+| --- | --- |
+| 模型权重及模型专有状态 | [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)用 C++ 持有模型实例。请求持有各自的卷积历史和递归状态，收尾只销毁该代上下文。权重保留到模型卸载。 |
+| KV 页与共享前缀 | C++ 页池持有物理页，缓存索引保留可复用前缀。执行器对各层键值池核实本请求的页表与使用权，按代次归还或解除引用。 |
+| 采样槽及上下文索引 | [公共 Worker](../../src/distributed/executor_batch.h)用 C++ 在本卡登记，普通归还与抢占均在确认后解除。相同编号可以分属不同池，同池同编号不能同时绑定两个请求。前缀重试可更换本请求上下文，不能把自己当作共享来源。 |
+| 历史确认 | [本卡回执索引](../../src/distributed/release_history.h)仅保留 C++ 元数据。归还与解引用两份清单中同一池的同一个分配记录只能出现一次。不能核销其他请求的上下文，解除后仍共享的页数不能超过本代持有页数。 |
+
+[Python 检查入口](../../test/distributed/run_release_history.py)在 --build 模式运行 [C++ 主机用例](../../test/distributed/release_history_check.cpp)。[TP-04S12a](../../project/TODO.md#tp-04s12a)检查资源身份和回执，连续请求的模型复用还需真实设备验证。未改变 CUDA C++ 算子或通信消息格式。
+
+<a id="page-ownership-replay"></a>
+
+### 7.82 独占尾页复用与共享前缀解除
+
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)用 C++ 在确认本卡设备访问结束、核实页池后记录本代使用权。各层 K 和 V 的同号页构成一项。上下文与可写页列入归还清单，冻结的前缀页列入解除清单，另计仍有活动持有者的页数。销毁请求上下文后再核对各层实际引用，成功才登记回执。物理编号只在本卡解释，历史回执不重复操作页池或刷新预算。
+- [C++ 设备检查](../../test/distributed/request_references_check.cpp)在一个常驻模型实例内让 A、B 领取相同前缀，A 退出后 C 复用其尾页。重发 A 的归还指令并核实各卡占用。B 和 C 均继续生成，随后在同一实例上按相同前缀条件分别运行独立对照。只在显式索引诊断下导出首次归还清单，沿用原 CUDA C++ 前向和采样路径。
+- [Python 设备入口](../../test/distributed/run_request_references.py)通过 --request-references-only 逐卡核对页表、解码输入、重复归还后的持有者和缓存再次领取，再按每条请求自己的采样记录依次执行 exact、top5、top5_near_tie。独立的 [Python 模拟检查](../../test/distributed/run_page_ownership.py)通过 --page-ownership-only --fixtures-only 只验证证据判定。验收范围分列于[主表](../../project/TODO.md#tp-04s14a)。
+
+<a id="dense-state-slots"></a>
+
+### 7.83 Qwen3.5 稠密模型的本卡专用状态槽
+
+- [C++ 状态池](../../src/distributed/qwen35_state_slots.h)在模型加载时按本卡请求上限建立空闲表。卷积历史与递归矩阵同生共用，成对领取。各卡独立选择本地槽号，执行计划仍以请求 UUID、代次和上下文标识关联，不要求各卡槽号相同。
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每次初始化绑定独占槽。前缀重试先核实旧槽的使用已结束，再换上下文。恢复或首次前向才按需申请 FP16 张量，逐层核对窗口和矩阵的实际占用，分别与本卡单槽预算比对。公共 KV 页池继续负责物理页。收尾确认设备访问结束后解除页引用，销毁本代张量，复用槽号与主机描述符容器容量。设备内存交还原分配器，未承诺复用相同地址。
+- [进程前向入口](../../src/models/qwen3_5.cpp)用 C++ 借用槽内逐层描述符，沿用 CUDA C++ 算子。状态槽不新增跨卡通信。未改变线程后端入口、MoE 实现或公共协议。
+- [Python 检查器](../../test/distributed/run_page_ownership.py)核对每张卡两槽交替、前缀恢复进度和剩余占用。模拟证据见 [TP-04S18a](../../project/TODO.md#tp-04s18a)。[正式设备用例](../../test/distributed/request_references_check.cpp)通过 C++ 进程组执行，以[逐请求生成对照](../../test/distributed/run_request_references.py)和首次归还记录共同验证 [TP-04S18b](../../project/TODO.md#tp-04s18b)。跨卡延迟场景单独保留。
+
+<a id="batch-workspace"></a>
+
+### 7.84 多行采样分数的本卡工作区
+
+- [C++ 工作区](../../src/distributed/batch_workspace.h)在执行器内按容量选择最小可用区域。每次借用独立计数，旧弱引用不能访问新批次。需要增长时只回收空闲区域，仍超预算则本次不提交。独占提交线程管理区域，消费者可持有输出别名。
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)按启动时已预留的最大采样行数限制总容量。多行结果按本卡词表宽度拼成 FP32 矩阵，在准备 KV 页前取得区域，首行产生后按需申请设备存储。CUDA Runtime 在当前流内逐行复制。单行沿用模型直接输出，中间 Prefill 不占拼接区。
+- 末段提交持有区域至执行流确认，输出视图持有至[公共 Worker](../../src/distributed/executor_worker.cpp)完成必要的跨卡汇总和采样。取消或结束一条请求不会提前解除整批占用。卸载前核对访问已结束。稠密前向仍按批串行提交，此项没有开启并发前向或改变 CUDA C++ 算子。
+- [主机用例](../../test/distributed/forward_completion_check.cpp)用 C++ 向量模拟设备存储，覆盖异步持有与非重叠写入。[Python 模拟检查](../../test/distributed/run_forward_completion.py)与[设备入口](../../test/distributed/run_qwen35_batch.py)共用记录判定。设备用例还需核对混排和独立执行的实际输出。验收按 [TP-04S27](../../project/TODO.md#tp-04s27) 分列。
+
+<a id="worker-graph"></a>
+
+### 7.85 公共图操作与本卡固定存储的保护
+
+- [公共图管理器](../../src/distributed/worker_graph.h)用 C++ 管理本卡一个规格的预热、捕获、提交、完成与失效。模型在更新固定输入前检查流和占用，确认设备与通信完成后才能交付结果。借出的输出视图具有本次回放独立的引用计数。存在读者或设备任务时不得再次写入或销毁图。
+- [CUDA Runtime 适配](../../src/distributed/worker_cuda_graph.h)管理原图和可执行实例。捕获体抛错时结束捕获并保留原错误。提交结果不明时禁止重复计算，销毁失败时停止释放固定缓冲区，沿用 Worker 隔离流程。
+- [既有进程层执行入口](../../src/distributed/qwen3_layer.cu)用 CUDA C++ 准备模型输入和页表，向公共机制提供本卡前向，保持原有捕获时机、集合通信与回执。普通 TP 的兼容协议在请求收尾清理图，已有 Attention DP/EP 的图保留至卸载。公共管理器不依赖这些模型代码。
+- [C++ 主机检查器](../../test/distributed/worker_graph_check.cpp)通过模拟运行时验证生命周期。[Python 检查入口](../../test/distributed/run_worker_graph.py)复核调用序列，模拟模式沿用现有会话测试。验证分列在 [TP-04AJ1](../../project/TODO.md#tp-04aj1)。暂未在 Qwen3.5 进程执行器中启用图，不能据此认定加载阶段捕获、动态选图或跨卡回放已通过。

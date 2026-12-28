@@ -8,13 +8,16 @@ from run_qwen35_batch import run_suite
 from run_qwen35_prefix import probe
 from run_qwen35_tp_eviction import LABELS, capture, forward_pages, mask
 
-# 输入长度、各卡领取前淘汰的位置、按顺序撤销的位置、最终可用位置。用例不注入恢复结果。
+# 输入长度、各卡注入故障的位置、按顺序撤销的位置、最终可用位置。用例不注入恢复结果。
 SCENARIOS = {
     "root_lost": (769, (768, 0), (768,), 512),
     "peer_lost": (769, (0, 768), (768,), 512),
     "both_lost": (513, (512, 512), (512,), 256),
     "cold": (257, (256, 0), (256,), 0),
     "twice": (769, (512, 768), (768, 512), 256),
+    "state_root": (769, (768, 0), (768,), 512),
+    "state_peer": (513, (0, 512), (512,), 256),
+    "state_both": (257, (256, 256), (256,), 0),
 }
 ERRORS = {
     "lost_evidence": "rollback evidence", "wrong_request": "rollback receipt",
@@ -23,6 +26,7 @@ ERRORS = {
     "wrong_resume": "coordinator", "lost_first_chunk": "missing forward",
     "old_context": "forward identity", "wrong_page": "prefix page",
     "extra_vote": "selection evidence", "late_decode": "decode input",
+    "state_missing": "state evidence", "state_pages": "state receipt", "state_slots": "state receipt",
 }
 HOST = tuple("retry_" + case for case in (
     "2048", "budget_zero", "chunk", "wrong_position", "wrong_key", "unaligned", "truncated",
@@ -54,6 +58,12 @@ def audit(directory, layers, scenario, row):
         if {p.name for p in folder.glob("prefix_*")} != {f"prefix_{i}.txt" for i in range(1, final + 2)}:
             raise ValueError("missing or extra selection evidence")
 
+        expected_states = set()
+        if scenario.startswith("state_") and lost[rank]:
+            expected_states.add("restore_release_2.txt")
+        if {p.name for p in folder.glob("restore_release_*")} != expected_states:
+            raise ValueError("missing or extra state evidence")
+
         used = set()
         seed_pages = ()
         for ctx, end in enumerate((0, *failures, selected, 0), 1):
@@ -70,6 +80,13 @@ def audit(directory, layers, scenario, row):
                 evidence = (folder / f"rollback_{ctx}.txt").read_text().split()
                 if evidence != [key, "1", str(ctx), str(end), str(held)]:
                     raise ValueError("invalid rollback receipt")
+                if scenario.startswith("state_") and not held:
+                    # 失败点在第一个递归矩阵分配前，应只撤销一份卷积历史。种子请求已经退出。
+                    release = (folder / f"restore_release_{ctx}.txt").read_text().split()
+                    if release != [key, "1", str(ctx), str(end), str(end // 128), "1", "0", "gpu", "0"]:
+                        raise ValueError("invalid state receipt")
+                    row.setdefault("state_releases", []).append(dict(rank=rank, uuid=key, context=ctx,
+                                                                    pages=end // 128, parts=1))
                 row["rollbacks"].append(dict(rank=rank, uuid=key, context=ctx, position=end, restored=held))
                 continue
             pages = forward_pages(folder, layers, used, ctx, result, length, end, seed_pages)
@@ -80,10 +97,11 @@ def audit(directory, layers, scenario, row):
 
 
 def device(directory, args, row):
-    """/** 通过正式 TP2 常驻会话建立快照、触发领取前失效，清空后按相同输入对照生成。 */"""
+    """/** 通过正式 TP2 常驻会话建立快照、触发领取前失效或状态分配缺额，清空后按相同输入对照生成。 */"""
     name = row["case"]
     length, lost, _, _ = SCENARIOS[name]
-    layers = capture(directory, args, row, length, length, (0, 0), lost)
+    fault = {"state_failure": lost} if name.startswith("state_") else {"expiry": lost}
+    layers = capture(directory, args, row, length, length, (0, 0), **fault)
     audit(directory, layers, name, row)
     row["generation"] = compare_generation_top5(row["result"], row["reference"])
     if row["generation"]["status"] != "PASS":
@@ -92,7 +110,7 @@ def device(directory, args, row):
 
 def fixture(directory, name, row):
     """/** 生成两卡独立页号和撤销记录。每个负例只破坏一项证据，不执行模型或通信。 */"""
-    scenario = name if name in SCENARIOS else "root_lost"
+    scenario = name if name in SCENARIOS else ("state_peer" if name.startswith("state_") else "root_lost")
     length, lost, failures, selected = SCENARIOS[scenario]
     for i, label in enumerate(LABELS, 1):
         row[label] = dict(uuid=f"{i:032x}", restored_tokens=selected if i == 2 else 0,
@@ -109,6 +127,10 @@ def fixture(directory, name, row):
             (folder / f"prefix_{ctx}.txt").write_text(f"{key} 1 {maximum} {flags} {flags} {end}")
             if kind == "failed":
                 held = 0 if lost[rank] == end else end
+                if scenario.startswith("state_") and not held and name != "state_missing":
+                    pages = 0 if name == "state_pages" else end // 128
+                    parts = 2 if name == "state_slots" else 1
+                    (folder / f"restore_release_{ctx}.txt").write_text(f"{key} 1 {ctx} {end} {pages} {parts} 0 gpu 0")
                 (folder / f"rollback_{ctx}.txt").write_text(f"{key} 1 {ctx} {end} {held}")
                 maximum = end - 128
                 continue
@@ -161,5 +183,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    sys.exit(run_suite("TP2 领取失效后撤销与缩短重试", (*SCENARIOS, *ERRORS), HOST, SCENARIOS,
+    sys.exit(run_suite("TP2 领取失效及状态分配失败后的撤销与缩短重试", (*SCENARIOS, *ERRORS), HOST, SCENARIOS,
                        fixture, device, probe=probe, world=2))

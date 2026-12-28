@@ -44,6 +44,26 @@ struct ReleaseBatchWindow {
         return available;
     }
 
+    /**
+     * 按与空闲量相同的逐卡顺序提取安全回收后总量，避免混用归还前的旧占用。
+     * @param ranks 副本卡数。
+     * @param perRank 多卡时保存逐卡快照，旧帧或单卡清空。
+     * @return 共同安全余量。旧帧不提供该证据。
+     */
+    std::optional<uint32_t> LatestSafePages(size_t ranks, std::vector<uint32_t> &perRank) const {
+        if (!ranks || batch.empty() || batchLast.size() != ranks ||
+            released.safePages.has_value() != batch.back().safePages.has_value())
+            throw std::runtime_error("missing release batch safe capacity");
+        perRank.clear();
+        if (!released.safePages) return std::nullopt;
+        if (ranks == 1) return batchLast[0] ? batch.back().safePages : released.safePages;
+        for (size_t rank = 0; rank < ranks; ++rank) {
+            const auto &last = batchLast[rank] ? batch.back() : released;
+            perRank.push_back(last.rankSafePages.at(rank));
+        }
+        return *std::min_element(perRank.begin(), perRank.end());
+    }
+
     /** 每项完成时由唯一通信线程调用。第二项由事务的完成通知交付。 */
     void Publish(First part) {
         if (published != First::None) return;

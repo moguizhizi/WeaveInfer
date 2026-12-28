@@ -4,6 +4,7 @@
 
 #include <initializer_list>
 #include <stdexcept>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
@@ -235,13 +236,40 @@ struct ExecutorReply {
 
     uint32_t sharedPages{}; ///< 初始化或收尾时与其他活动请求重合的逻辑页数。逐卡核对，不传物理地址。
     std::vector<RequestKey> sharedWith{}; ///< 仅初始化共享时有效。本卡回复一个来源键，汇总后按 Rank 保存。
-    uint32_t declinedPrefix{}; ///< 仅单卡初始化应答。选中后确认失效的位置，单位 Token。非零时禁止使用本次结果。
+    uint32_t declinedPrefix{}; ///< 仅单卡初始化应答。已确认失效或已撤销分配的前缀位置，单位 Token。非零时禁止使用本次结果。
     std::optional<uint32_t> readyPages{}; ///< 仅前缀初始化、批末或首次归还确认后更新。本卡可直接使用的页数，组内汇总取最小值。
     std::vector<uint32_t> rankReadyPages{}; ///< 仅在多卡汇总后按 Rank 保存各卡空闲量，供调度器逐卡核对上限。
     std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
     FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
     std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
     std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
+
+    std::optional<uint32_t> safePages{}; ///< 与空闲量同帧，已含立即可用页的安全回收后总量，旧帧为空。
+    std::vector<uint32_t> rankSafePages{}; ///< 本副本逐卡安全总量。仅协调器汇总时填入，不能与其他卡相加。
+
+    uint32_t failedSample{}; ///< 零表示无批次采样故障。非零为失败请求在原计划中的一基序号，全批只允许收尾。
+
+    /**
+     * 核实普通批次采样失败后仅剩前向占用。不得附带可交付结果、缓存共享或加载状态。
+     * @param cmd 本项实际执行的计划，故障位置由整批调用者另行核对。
+     * @param ranks 当前证据覆盖的参与卡数量，本卡编码前为一。
+     * @return 仅在该代已完成本次输入、资源仍由原请求持有时返回真。
+     */
+    bool ValidFailedSample(const ExecutorCommand &cmd, size_t ranks) const {
+        return failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
+               cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
+               vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
+               HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
+               !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
+               rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() &&
+               !prefill && enabled.empty() && rankFeatures.empty();
+    }
+
+    /** 本卡的两项容量有序，缺少总量仅用于兼容旧回执。 */
+    bool ValidPageRoom() const {
+        return (!readyPages || *readyPages <= INT32_MAX / 128) &&
+               (!safePages || (readyPages && *readyPages <= *safePages && *safePages <= INT32_MAX / 128));
+    }
 
     /**
      * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
@@ -253,9 +281,9 @@ struct ExecutorReply {
                !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
-               (!readyPages || *readyPages <= INT32_MAX / 128) && weights.empty() && !memory && !kvPages &&
+               rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&
                rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
-               !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
+               !failedSample && !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
     }
 
     /**
@@ -273,6 +301,17 @@ struct ExecutorReply {
         }
         return true;
     }
+};
+
+/**
+ * 通信线程已核实所有卡的整批采样失败，仅对原始独立批次生效。
+ * 用独立异常让直接调用者无法把空 Token 字段解释为有效 ID 零。收到后须逐项正常归还。
+ */
+struct BatchSamplingFailure final : std::runtime_error {
+    std::vector<ExecutorReply> rows; ///< 按提交顺序持有前向实际占用，不含可继续使用的采样结果。
+
+    explicit BatchSamplingFailure(std::vector<ExecutorReply> evidence)
+        : std::runtime_error("nonfinite logits in generation batch"), rows(std::move(evidence)) {}
 };
 
 /**

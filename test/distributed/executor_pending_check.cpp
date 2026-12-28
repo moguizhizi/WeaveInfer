@@ -86,6 +86,7 @@ void Begin(const std::string &mode) {
             if (mode == "busy_slot") {
                 auto other = fresh;
                 other.key.uuid[0] = 2;
+                ++other.context;
                 active.emplace(other.key.uuid, ActiveRequest{other, 0, {}, 0, 0});
             }
             bytes = pending.Poll().value();
@@ -168,7 +169,10 @@ void Batch(const std::string &mode) {
 /** 抢占确认前不可撤销活动记录，错误的上下文或混合批次不能恢复可用额度。 */
 void Preempt(const std::string &mode) {
     ActiveRequests active;
-    active.emplace(key.uuid, ActiveRequest{fresh, 0, {}, 0, 0});
+    auto restored = fresh;
+    restored.restoredTokens = 128;
+    restored.usage.pages = 1;
+    active.emplace(key.uuid, ActiveRequest{restored, 128, {}, 0, 0});
     PendingExecution pending;
     int polls = 0;
     BatchReport report;

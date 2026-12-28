@@ -3,6 +3,9 @@
 #include "distributed/qwen3_layer.h"
 #include "distributed/sm70_expert_gemm.h"
 #include "process_protocol.h"
+#include "worker_cuda.h"
+#include "worker_cuda_graph.h"
+#include "worker_nccl.h"
 #include "worker_forward_trace.h"
 #include "qwen_moe_qkv.cuh"
 #include "qwen_moe_trace.cuh"
@@ -55,9 +58,7 @@ __global__ void Embed(const uint32_t *ids, const half *embedding, half *x, int c
 }
 
 void Cuda(cudaError_t result) {
-    if (result != cudaSuccess) {
-        throw std::runtime_error(std::string("Qwen3 layer CUDA: ") + cudaGetErrorString(result));
-    }
+    RequireWorkerCuda(result, "Qwen3 layer CUDA");
 }
 void Blas(cublasStatus_t result) {
     if (result != CUBLAS_STATUS_SUCCESS) {
@@ -86,9 +87,7 @@ __global__ void PackMoeQkv(const half *q, const half *k, const half *v, half *qk
 }
 
 void Nccl(ncclResult_t result) {
-    if (result != ncclSuccess) {
-        throw std::runtime_error(std::string("Qwen3 layer NCCL: ") + ncclGetErrorString(result));
-    }
+    RequireNccl(result, "Qwen3 layer NCCL");
 }
 
 /**
@@ -247,12 +246,12 @@ struct Qwen3LayerExecutor::Impl {
     size_t promptSize = 0; // 本轮 Prompt 边界。
     size_t recorded = 0; // 已检查卸载资格的完整页数。
     std::chrono::steady_clock::time_point prefillBegin; // 仅用于标定 Prefill 耗时。
-    std::vector<void*> graphBuffers;
-    size_t graphAllocated = 0;
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t graphExec = nullptr;
-    uint32_t *graphIds = nullptr, *graphMeta = nullptr;
-    half *graphX = nullptr;
+    std::vector<void*> graphBuffers; ///< 图固定地址列表，失效确认后统一释放，借出分数由 graphScores 持有。
+    size_t graphAllocated = 0;       ///< 本卡图的分配字节，含仍供采样借用的固定输出。
+    WorkerCudaGraph decodeGraph;    ///< 当前模型普通 Decode 的本卡实例，持有至既定销毁边界。
+    uint32_t *graphIds = nullptr;    ///< 回放前更新的设备 Token 输入。
+    uint32_t *graphMeta = nullptr;   ///< 设备端位置和有效数量，按当前模型布局准备。
+    half *graphX = nullptr;          ///< 单步 FP16 隐藏状态，图有效期内保持地址。
     float *graphLogits = nullptr; // 捕获和重放复用的固定输出地址。
     std::shared_ptr<const void> graphScores; // 公共接口借出的设备分数，末次消费前不得覆盖。
     std::shared_ptr<cudaError_t> scoreStatus = std::make_shared<cudaError_t>(cudaSuccess); // 同步 Worker 检查末次引用释放结果，失败后不可复用。
@@ -969,14 +968,7 @@ struct Qwen3LayerExecutor::Impl {
 
     /** 销毁请求图后释放其固定地址；调用方须先同步 stream，失败由 worker 整组退出。 */
     void ReleaseGraph() {
-        if (graphExec) {
-            Cuda(cudaGraphExecDestroy(graphExec));
-            graphExec = nullptr;
-        }
-        if (graph) {
-            Cuda(cudaGraphDestroy(graph));
-            graph = nullptr;
-        }
+        decodeGraph.Invalidate();
         graphQkvPlans.clear();
         if (!graphBuffers.empty()) {
             // SetStream 将 cuBLAS 的用户工作区恢复为默认值，避免释放后继续引用。
@@ -1331,7 +1323,8 @@ std::vector<float> Qwen3LayerExecutor::Decode(uint32_t tokenId, std::shared_ptr<
 
 std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores) {
     auto &r = *impl;
-    if (r.graphScores.use_count() > 1 || (scores && r.graphExec && !r.graphScores))
+    r.decodeGraph.RequireWritable(r.stream);
+    if (scores && r.decodeGraph.Active() && !r.graphScores)
         throw std::runtime_error("Qwen3 graph output unavailable");
     const auto &p = r.weights.Plan();
     const uint32_t meta[] = {r.request.tokens, r.request.positionBegin + r.request.tokens};
@@ -1339,7 +1332,7 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId, std::shared
     r.Validate(0, 1, p.hiddenSize, meta[1], Qwen3LayerStage::Full);
     r.ValidateWeight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize});
 
-    if (!r.graphExec) {
+    if (!r.decodeGraph.Active()) {
         r.graphIds = static_cast<uint32_t*>(r.Allocate(sizeof(uint32_t), true));
         r.graphMeta = static_cast<uint32_t*>(r.Allocate(sizeof(meta), true));
         r.graphX = static_cast<half*>(r.Allocate(size_t(p.hiddenSize) * sizeof(half), true));
@@ -1352,36 +1345,25 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId, std::shared
     Cuda(cudaMemcpyAsync(r.graphIds, &tokenId, sizeof(tokenId), cudaMemcpyHostToDevice, r.stream));
     Cuda(cudaMemcpyAsync(r.graphMeta, meta, sizeof(meta), cudaMemcpyHostToDevice, r.stream));
 
-    if (!r.graphExec) {
-        // warmup 只覆盖当前 KV 槽位，不推进有效长度；重放重新从 embedding 开始计算。
-        r.EnqueueTokens(r.graphIds, r.graphX, r.graphWorkspace, r.graphLogits, 1, meta[1], true, r.graphMeta,
-                        p.model == ShardModel::Qwen2MoeTP ? &r.graphMoe : nullptr);
-        r.Synchronize();
-        ++r.graphInfo.warmups;
-        Cuda(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
-        try {
+    if (!r.decodeGraph.Active()) {
+        // 预热只覆盖当前 KV 槽位，不推进有效长度。捕获和回放沿用相同固定地址。
+        r.decodeGraph.Capture(r.stream, [&] {
             r.EnqueueTokens(r.graphIds, r.graphX, r.graphWorkspace, r.graphLogits, 1, meta[1], true, r.graphMeta,
                             p.model == ShardModel::Qwen2MoeTP ? &r.graphMoe : nullptr);
-        } catch (...) {
-            // 即便捕获失效，也必须结束捕获；失败不允许退回 Eager。
-            cudaGraph_t abandoned = nullptr;
-            cudaStreamEndCapture(r.stream, &abandoned);
-            if (abandoned) cudaGraphDestroy(abandoned);
-            throw;
-        }
-        Cuda(cudaStreamEndCapture(r.stream, &r.graph));
-        Cuda(cudaGraphInstantiate(&r.graphExec, r.graph, nullptr, nullptr, 0));
+        }, [&] { r.Synchronize(); });
+        ++r.graphInfo.warmups;
         ++r.graphInfo.captures;
     }
 
-    Cuda(cudaGraphLaunch(r.graphExec, r.stream));
+    r.decodeGraph.Launch(r.stream);
     std::vector<float> result(p.vocabCount);
     Cuda(cudaMemcpyAsync(result.data(), r.graphLogits, result.size() * sizeof(float), cudaMemcpyDeviceToHost, r.stream));
     r.Synchronize();
     for (float value : result) {
         if (!std::isfinite(value)) throw std::runtime_error("Qwen3 CUDA Graph produced nonfinite logits");
     }
-    if (scores) *scores = r.graphScores;
+    r.decodeGraph.Confirm();
+    if (scores) *scores = r.decodeGraph.Borrow(r.graphScores);
     ++r.graphInfo.replays;
     ++r.request.tokens;
     return result;
@@ -1463,10 +1445,11 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
 
     if (graph) {
         // 捕获、预热及首次回放共用一次分配。Hold 可能持有在途接收页，不能推进。
+        r.decodeGraph.RequireWritable(r.stream);
         r.paged->PrepareDecode(r.request.tokens, local != 0);
         const uint32_t token = local ? ids[0] : 0;
         const uint32_t meta[] = {local ? r.request.tokens : 0, position, local};
-        if (!r.graphExec) {
+        if (!r.decodeGraph.Active()) {
             r.graphIds = static_cast<uint32_t*>(r.Allocate(sizeof(token), true));
             r.graphMeta = static_cast<uint32_t*>(r.Allocate(sizeof(meta), true));
             r.graphX = static_cast<half*>(r.Allocate(p.hiddenSize * sizeof(half), true));
@@ -1482,25 +1465,15 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
             r.EnqueueMoe(r.graphIds, r.graphX, r.graphWorkspace, r.graphMoe,
                          r.graphLogits, 1, 1, 0, r.graphMeta);
         };
-        if (!r.graphExec) {
-            enqueue();
-            r.Synchronize();
+        if (!r.decodeGraph.Active()) {
+            r.decodeGraph.Capture(r.stream, enqueue, [&] { r.Synchronize(); });
             ++r.graphInfo.warmups;
-            Cuda(cudaStreamBeginCapture(r.stream, cudaStreamCaptureModeThreadLocal));
-            try { enqueue(); }
-            catch (...) {
-                cudaGraph_t abandoned = nullptr;
-                cudaStreamEndCapture(r.stream, &abandoned);
-                if (abandoned) cudaGraphDestroy(abandoned);
-                throw;
-            }
-            Cuda(cudaStreamEndCapture(r.stream, &r.graph));
-            Cuda(cudaGraphInstantiate(&r.graphExec, r.graph, nullptr, nullptr, 0));
             ++r.graphInfo.captures;
         }
-        Cuda(cudaGraphLaunch(r.graphExec, r.stream));
+        r.decodeGraph.Launch(r.stream);
         if (local) Cuda(cudaMemcpyAsync(result.data(), r.graphLogits, result.size() * sizeof(float), cudaMemcpyDeviceToHost, r.stream));
         r.Synchronize();
+        r.decodeGraph.Confirm();
         ++r.graphInfo.replays;
     } else {
         const size_t rows = std::max<uint32_t>(1, local);
@@ -1646,7 +1619,7 @@ Qwen3KVUsage Qwen3LayerExecutor::KVUsage() const {
 Qwen3RequestInfo Qwen3LayerExecutor::RequestInfo() const {
     auto info = impl->request;
     info.graph = impl->graphInfo;
-    info.graph.active = impl->graphExec != nullptr;
+    info.graph.active = impl->decodeGraph.Active();
     if (!impl->paged) return info;
     info.graph.workspaceBytes = impl->graphAllocated + impl->paged->GraphBytes();
     info.prefix = impl->paged->Info(impl->prefixInfo);

@@ -2,8 +2,17 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace weaveinfer::distributed {
+
+/**
+ * GPU 采样器已经同步并读到非有限词表分数专用的 -1 标记。
+ * 只说明本行无法生成有效 ID。外层仍须确认整批归属及共享资源安全，设备、通信故障不得使用此类型。
+ */
+struct NonfiniteLogits final : std::runtime_error {
+    NonfiniteLogits() : std::runtime_error("invalid sampled token or nonfinite model logits") {}
+};
 
 /** 公共指令初始化时按值传递的固定采样参数。Worker 持有到本代归还，抽样位置另计。 */
 struct SamplingParameters {

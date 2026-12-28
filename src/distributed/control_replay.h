@@ -170,11 +170,12 @@ struct ControlTail {
  * @param policy 本次操作的重试配置。普通归还允许关闭。
  * @param body 与首次操作完全一致的原始控制消息体。
  * @param target 只读查询的卡号。归还时为空并覆盖所有参与卡。
+ * @param progress 可选的本次归还凭据。仅交付已核实的非末卡回执，查询不发布进度。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。
  */
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
-                                          std::optional<size_t> target);
+                                          std::optional<size_t> target, WorkerReceipt *progress = nullptr);
 
 /** 同一通信线程按本卡进度下发一批独立计算，两个事务分别汇总，不把补发应用于计算。 */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,

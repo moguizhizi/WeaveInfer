@@ -114,8 +114,8 @@ def audit(directory, layers, scenario, row):
             raise ValueError("unexpected index")
 
 
-def capture(directory, args, row, seed_len, target_len, evictions, expiry=(0, 0)):
-    """/** 正式常驻 TP2 路径仅在发布后或领取前注入快照淘汰，保留原冷、热请求和逐卡证据。 */"""
+def capture(directory, args, row, seed_len, target_len, evictions, expiry=(0, 0), state_failure=(0, 0)):
+    """/** 正式常驻 TP2 路径注入快照淘汰或领取后的状态分配失败，保留冷、热请求和逐卡证据。 */"""
     trace = directory / "trace"
     trace.mkdir()
     model_path = args.model.resolve()
@@ -129,6 +129,7 @@ def capture(directory, args, row, seed_len, target_len, evictions, expiry=(0, 0)
     source = [11 + i % 27 for i in range(seed_len)]
     job = dict(request(source[:target_len], 8), trace_top5=True)
     settings = dict(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(trace.resolve()),
+                    WEAVEINFER_QWEN35_TEST_RESTORE_STATE=",".join(map(str, state_failure)),
                     WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM=",".join(map(str, expiry)),
                     WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT=",".join(map(str, evictions)),
                     WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",

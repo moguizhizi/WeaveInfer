@@ -12,6 +12,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,6 +54,21 @@ struct ProcessWorkerInfo {
     int ncclVersion = 0;         ///< Worker 使用的 NCCL 版本，控制模式为零。
     std::string deviceName;      ///< CUDA 设备名称或控制模式说明。
     uint64_t deviceTotal{};      ///< 按需上报的单卡总显存字节数，未请求时为零。
+};
+
+/**
+ * 协调器对故障会话内单个 Worker 的终止及回收记录。
+ * 按会话与 Rank 关联，快照不占有子进程或通信句柄，不能据此判定设备资源已可复用。
+ */
+struct WorkerStopInfo {
+    uint64_t session;                 ///< 创建本组时生成的会话号，区别同一副本的重建前后。
+    int rank;                         ///< 故障会话内的组员编号。
+    int device;                       ///< 创建时指定的可见设备编号，握手未完成时也可用。
+    int pid;                          ///< 本次创建的子进程标识，只用于记录，不能据此补发信号。
+    std::optional<int> signalError;   ///< 未尝试时为空，零表示通过 pidfd 发出信号，正数为失败的 errno。
+    bool reaped;                      ///< 已确认进程退出且不再持有待回收的子进程。
+    std::optional<int> waitStatus;    ///< waitpid 原始状态，未回收或外部已回收时为空。
+    bool timedOut;                    ///< 曾超过强制回收期限，后续即使回收成功也不得自动重建。
 };
 
 struct ProcessModelInfo {
@@ -216,6 +232,7 @@ public:
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
      * 通过 rejectedInput 报告已证明未执行的 Prefill 拒绝。该行须另行收尾，不得读取 token。
+     * 多请求的非有限分数经全组核实后抛出 BatchSamplingFailure，仅能按原代次归还这一批。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
      */
@@ -225,7 +242,8 @@ public:
      * 将整轮执行计划作为一个有序事务交给通信线程，入队前检查计划是否合法。
      * @param plans 调用方交付的批次副本，返回后可以立即准备下一轮。
      * @param receipt 可选的本次事务唤醒凭据。异常也触发通知，调用方仍须核对 future。
-     * @return 所有计划的应答按输入顺序返回，逐行检查 rejectedInput。未发送或应答校验失败时报告异常。
+     * @return 成功时逐行检查 rejectedInput。整批采样失效时 future 抛出 BatchSamplingFailure。
+     *         未发送或无法核实完整占用时禁止按已隔离的批次故障处理。
      */
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
@@ -413,7 +431,8 @@ public:
     void Stop();
 
     /**
-     * 为当前会话登记一个故障通知，已发布故障时立即通知。正常停止不触发。
+     * 为当前会话登记一个隔离通知，已发布故障时立即通知。正常停止不触发。
+     * 隔离后禁止向旧组提交。通知可能早于进程退出，自动重建前仍须调用 StopForRebuild 核实回收。
      * @param receipt 本组控制线程新建的凭据，不能复用其他组的事务或再次登记。
      */
     void WatchFailure(std::shared_ptr<WorkerReceipt> receipt);
@@ -427,6 +446,9 @@ public:
     ProcessGroupState State() const;
     std::string LastError() const;
     std::vector<ProcessWorkerInfo> Workers() const;
+
+    /** 当前会话最后一次强制回收的逐卡快照。正常关闭为空，停止后仍可读，下一次启动时清空。 */
+    std::vector<WorkerStopInfo> ForcedStops() const;
 
 private:
     void StopSession(bool rebuilding);

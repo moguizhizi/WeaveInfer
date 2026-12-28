@@ -1,10 +1,12 @@
 #pragma once
 
+#include "distributed/model_executor.h"
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -14,17 +16,50 @@ struct SchedulerWake {
     std::condition_variable available; ///< 只唤醒控制线程，通知本身不承载事件，不能视为资源归还。
 };
 
+/** 由通信线程核实且尚未由控制线程登记的单卡归还。只保留值，不持有请求对象。 */
+struct RankRelease {
+    RequestKey key;  ///< 归还指令对应的请求 UUID 和资源代次，控制线程据此拒绝迟到回执。
+    size_t rank;     ///< 已核对连接的组内编号，不依赖回执到达次序。
+    uint32_t vocab;  ///< 本卡最终回执中的词表大小，必须与当前加载记录相同。
+};
+
 /**
  * 一次已提交事务的唤醒凭据。通信线程只持有凭据，不借用服务连接和请求对象。
  * 即使服务先断开，最后一条通知也只会到达原副本的交接区。
  */
 class WorkerReceipt {
     const std::shared_ptr<SchedulerWake> wake; ///< 强引用保持交接锁存活至事务完成。
+    mutable std::vector<RankRelease> releases; ///< 归还事件按到达顺序交接。操作完成与事件待取相互独立。
     bool ready = false; ///< future 已保存应答或异常后置位。每次事务使用新凭据，无需复位。
 
 public:
     explicit WorkerReceipt(std::shared_ptr<SchedulerWake> source) : wake(std::move(source)) {
         if (!wake) throw std::invalid_argument("missing scheduler signal");
+    }
+
+    /** 交接已核实的本卡零占用。最后一张卡由整组结果交付，单卡事件不兑现整组预算。 */
+    void PublishRelease(RankRelease record) {
+        {
+            std::lock_guard<std::mutex> lock(wake->mutex);
+            if (ready) throw std::logic_error("release after transaction completion");
+            releases.push_back(std::move(record));
+        }
+        wake->available.notify_one();
+    }
+
+    /** 持有交接锁时检查是否应唤醒控制线程，不用局部进度代替事务完成。 */
+    bool HasReleases(const std::unique_lock<std::mutex> &lock) const {
+        if (!lock.owns_lock() || lock.mutex() != &wake->mutex)
+            throw std::logic_error("foreign scheduler receipt");
+        return !releases.empty();
+    }
+
+    /** 控制线程批量取走已到达事件，在交接锁外更新请求状态。 */
+    std::vector<RankRelease> TakeReleases() const {
+        std::vector<RankRelease> result;
+        std::lock_guard<std::mutex> lock(wake->mutex);
+        result.swap(releases);
+        return result;
     }
 
     /** 在通信线程发布完成事件，关闭时未发送的事务也必须通知。 */

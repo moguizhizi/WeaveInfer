@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
-#include <nccl.h>
+#include "worker_nccl.h"
 #include <cstdint>
 #include <stdexcept>
 
@@ -43,16 +43,18 @@ inline void IntersectPrefixPositions(ncclComm_t group, uint8_t *flags, size_t co
     if (!group || !flags || !count || !workspace || bytes < count)
         throw std::invalid_argument("invalid prefix exchange buffer");
     const auto stream = cudaStreamPerThread;
-    const bool submitted =
-        cudaMemcpyAsync(workspace, flags, count, cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-        ncclAllReduce(workspace, workspace, count, ncclUint8, ncclMin, group, stream) == ncclSuccess &&
+    const bool copied = cudaMemcpyAsync(workspace, flags, count, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    const auto reduction = copied ? ncclAllReduce(workspace, workspace, count, ncclUint8, ncclMin, group, stream)
+                                  : ncclSuccess;
+    const bool submitted = copied && reduction == ncclSuccess &&
         cudaMemcpyAsync(flags, workspace, count, cudaMemcpyDeviceToHost, stream) == cudaSuccess;
-    if (cudaStreamSynchronize(stream) != cudaSuccess || !submitted)
+    // 即使归约提交失败，也须先收尾前一笔借用主机缓冲区的异步拷贝。
+    const auto done = cudaStreamSynchronize(stream);
+    RequireNccl(reduction, "NCCL prefix positions");
+    if (done != cudaSuccess || !submitted)
         throw std::runtime_error("prefix position exchange failed");
 
-    ncclResult_t status = ncclSuccess;
-    if (ncclCommGetAsyncError(group, &status) != ncclSuccess || status != ncclSuccess)
-        throw std::runtime_error("cannot confirm common prefix positions");
+    ConfirmWorkerCollective(group);
 }
 
 /**
@@ -78,14 +80,18 @@ inline uint32_t FirstInsufficientSlotRank(int device, uint32_t rank, uint32_t wo
     if (cudaMalloc(&buffer, sizeof(value)) != cudaSuccess)
         throw std::runtime_error("cannot allocate warmup slot status");
     const auto stream = cudaStreamPerThread;
-    const bool submitted =
-        cudaMemcpyAsync(buffer, &value, sizeof(value), cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-        ncclAllReduce(buffer, buffer, 1, ncclUint32, ncclMin, group, stream) == ncclSuccess &&
+    const bool copied = cudaMemcpyAsync(buffer, &value, sizeof(value), cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    const auto reduction = copied ? ncclAllReduce(buffer, buffer, 1, ncclUint32, ncclMin, group, stream)
+                                  : ncclSuccess;
+    const bool submitted = copied && reduction == ncclSuccess &&
         cudaMemcpyAsync(&value, buffer, sizeof(value), cudaMemcpyDeviceToHost, stream) == cudaSuccess;
 
     // 只在本次启动裁决等待设备。访问状态不明时保留缓冲区，由故障进程退出清理。
-    if (cudaStreamSynchronize(stream) != cudaSuccess)
+    const auto done = cudaStreamSynchronize(stream);
+    RequireNccl(reduction, "NCCL warmup capacity");
+    if (done != cudaSuccess)
         throw std::runtime_error("unconfirmed warmup slot exchange");
+    ConfirmWorkerCollective(group);
     if (cudaFree(buffer) != cudaSuccess || !submitted || value > world || (insufficient && value > rank))
         throw std::runtime_error("invalid warmup slot exchange");
     return value;

@@ -121,7 +121,7 @@ void Observe(ProcessGroup &group, size_t world, const RequestKey &key, RequestPr
 }
 
 /**
- * 预先发布完整前缀。两个请求追加私有尾页后回收第一条，再检查第二条可继续解码。
+ * 预先发布完整前缀。让新请求复用已归还的私有页，重发旧归还并对两条存活请求分别生成独立对照。
  * @param worker 正式 GPU Worker 已有可执行文件。
  * @param directory 稠密模型目录。
  * @param world 使用连续可见设备编号的副本大小。
@@ -143,13 +143,20 @@ void Device(const char *worker, const char *directory, size_t world) {
     const auto vocab = group.ExecuteModel(load).vocab;
     Check(vocab > 2000, "unexpected vocabulary");
 
-    const RequestKey seed{{3}, 1}, a{{1}, 1}, b{{2}, 1}, probe{{4}, 1};
+    const RequestKey seed{{3}, 1}, a{{1}, 1}, b{{2}, 1}, probe{{4}, 1}, c{{5}, 1}, soloB{{6}, 1}, soloC{{7}, 1};
     auto begin = [&](const RequestKey &key) {
         ExecutorCommand cmd{ExecutorOp::BeginRequest, key};
         cmd.capacity = 132;
-        cmd.prompt.resize(key == b ? 130 : 129);
+        if (key == c || key == soloC) {
+            cmd.prompt = {137, 138};
+            const auto reply = group.ExecuteModel(cmd);
+            Check(reply.HasUsageFrom(world) && !reply.computed && !reply.usage.pages && !reply.sharedPages,
+                  "unexpected warm short request");
+            return;
+        }
+        cmd.prompt.resize(key == seed || key == probe ? 129 : 130);
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), 1000u);
-        if (key == a) cmd.prompt.back() = 2000;
+        if (key == a) cmd.prompt[128] = 2000;
         cmd.restoreLimit = 128;
         cmd.restorePages = 1;
         const auto reply = group.ExecuteModel(cmd);
@@ -160,10 +167,11 @@ void Device(const char *worker, const char *directory, size_t world) {
     };
     auto end = [&](const RequestKey &key, unsigned shared) {
         ExecutorCommand cmd{ExecutorOp::EndRequest, key};
-        cmd.reason = key == b ? FinishReason::LENGTH : FinishReason::CANCELLED;
+        cmd.reason = key == a || key == seed || key == probe ? FinishReason::CANCELLED : FinishReason::LENGTH;
         const auto reply = group.ExecuteModel(cmd);
         Check(reply.HasUsageFrom(world) && !reply.usage.slots && !reply.usage.pages && reply.sharedPages == shared,
               "wrong detached pages");
+        return reply;
     };
     begin(seed);
     ExecutorCommand publish{ExecutorOp::ExecuteBatch, seed};
@@ -175,13 +183,14 @@ void Device(const char *worker, const char *directory, size_t world) {
     ExecutorCommand first{ExecutorOp::ExecuteBatch, a};
     first.start = 128;
     first.count = 1;
-    first.step = 1;
+    // A 停在分块 Prefill，已经持有可写尾页，但没有采样结果。
     auto second = first;
     second.key = b;
+    second.step = 1;
     second.count = 2;
     const auto replies = group.ExecuteModelBatch({second, first});
     Check(replies.size() == 2 && replies[0].computed == 130 && replies[1].computed == 129 &&
-          replies[0].token < vocab && replies[1].token < vocab, "invalid suffix response");
+          replies[0].token < vocab && !replies[1].token, "invalid suffix response");
     Observe(group, world, a, RequestPresence::Held, 129);
     Observe(group, world, {a.uuid, 2}, RequestPresence::DifferentGeneration, 0);
     end(a, 1);
@@ -192,20 +201,52 @@ void Device(const char *worker, const char *directory, size_t world) {
         Check(local.usage.slots == 1 && local.usage.pages == 2, "incorrect usage after exit");
     }
 
-    second.phase = Phase::Decode;
-    second.start = 130;
-    second.count = 1;
-    second.step = 2;
-    second.trace = true;
-    const auto next = group.ExecuteModel(second);
-    Check(next.computed == 131 && next.logits.size() == vocab &&
-          next.token == SampleCpuRow(next.logits, SamplingParameters{}, 0.0), "wrong remaining sample");
-    std::cout << "SAMPLE " << replies[0].token << ' ' << next.token << ' ' << vocab << '\n';
-    end(b, 0);
+    auto prefill = [&](const RequestKey &key, uint32_t start) {
+        begin(key);
+        ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
+        cmd.start = start;
+        cmd.count = 2;
+        cmd.step = 1;
+        auto reply = group.ExecuteModel(cmd);
+        Check(reply.computed == start + 2 && reply.token < vocab, "wrong first sample");
+        return reply.token;
+    };
+    auto decode = [&](const RequestKey &key, uint32_t start, uint32_t token) {
+        ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
+        cmd.phase = Phase::Decode;
+        cmd.start = start;
+        cmd.count = 1;
+        cmd.step = 2;
+        cmd.trace = true;
+        const auto next = group.ExecuteModel(cmd);
+        Check(next.computed == start + 1 && next.logits.size() == vocab &&
+              next.token == SampleCpuRow(next.logits, SamplingParameters{}, 0.0), "wrong remaining sample");
+        std::cout << "SAMPLE " << unsigned(key.uuid.front()) << ' ' << token << ' ' << next.token << ' ' << vocab << '\n';
+        end(key, 0);
+    };
+
+    const auto fresh = prefill(c, 0);
+    const auto replay = end(a, 0);
+    Check(!replay.readyPages && !replay.safePages && replay.rankReadyPages.empty() &&
+          replay.rankSafePages.empty(), "replayed capacity credit");
+    Observe(group, world, a, RequestPresence::Absent, 0);
+    Observe(group, world, b, RequestPresence::Held, 130);
+    Observe(group, world, c, RequestPresence::Held, 2);
+    for (size_t i = 0; i < world; ++i) {
+        const auto local = group.QueryWorker(i, {ExecutorOp::QueryState});
+        Check(local.usage.slots == 2 && local.usage.pages == 3, "duplicate release changed ownership");
+    }
+    decode(b, 130, replies[0].token);
     Observe(group, world, b, RequestPresence::Absent, 0);
+    decode(c, 2, fresh);
+    Observe(group, world, c, RequestPresence::Absent, 0);
     begin(probe);
     Observe(group, world, probe, RequestPresence::Held, 128);
     end(probe, 0);
+
+    // 相同模型实例和前缀条件，各自独立完成两步生成。比较器按 UUID 和步号读取正式采样记录。
+    decode(soloB, 130, prefill(soloB, 128));
+    decode(soloC, 2, prefill(soloC, 0));
     Check(group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(world), "unload failed");
     group.Stop();
     Check(group.State() == ProcessGroupState::Stopped && group.LastError().empty(), "unclean shutdown");

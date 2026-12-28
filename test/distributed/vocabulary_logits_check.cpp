@@ -24,6 +24,11 @@ void Check(ncclResult_t code) {
     if (code != ncclSuccess) throw std::runtime_error(ncclGetErrorString(code));
 }
 
+/** 只在此专项使用独立的请求身份验证非有限分数后的同组复用。 */
+bool FailureMode(const std::string &mode) {
+    return mode == "broadcast_failure_greedy" || mode == "broadcast_failure_random";
+}
+
 /**
  * 每线程代表一个 Rank，在同一工作区顺序汇总多行，保留每行的分数及真实采样 ID。
  * @param dir 本次用例的分片文件和逐卡输出目录。
@@ -73,11 +78,12 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
         std::ofstream output(dir / ("result" + suffix), std::ios::binary);
         std::ofstream evidence;
         if (recordGroup) evidence.open(dir / ("sampler" + suffix), std::ios::binary);
-        const bool greedy = mode == "greedy" || mode == "broadcast_greedy";
+        const bool failure = FailureMode(mode);
+        const bool greedy = mode == "greedy" || mode == "broadcast_greedy" || mode == "broadcast_failure_greedy";
         const auto params = greedy ? SamplingParameters{} : SamplingParameters{1.0, 3, 0.61, 42};
         const uint32_t accepted = mode == "independent_resume" || mode == "broadcast_resume" ? 7 : 0;
         std::optional<RequestSamplingStream> stream;
-        if (recordGroup && group.NeedsDraw(params)) stream.emplace(params.seed, accepted);
+        if (recordGroup && !failure && group.NeedsDraw(params)) stream.emplace(params.seed, accepted);
 
         for (uint32_t row = 0; row < rows; ++row) {
             // 各卡同一请求使用不同槽号。先以非法 ID 覆盖，漏写结果不能沿用上一行。
@@ -87,12 +93,26 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             if ((world == 1) != (scores == source)) throw std::runtime_error("unexpected logits alias");
 
             DeviceBuffer buffer{std::shared_ptr<const void>(scores, [](const void *) {}), sizeof(float) * vocab, {}};
-            const uint64_t step = accepted + row + 1;
-            LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{{{1}, 1}, step}}};
+            // 故障专项的两行分别属于两个请求。第一行失败后不允许沿原请求继续抽样。
+            const uint64_t step = failure ? 1 : accepted + row + 1;
+            const RequestKey key{{uint8_t(failure ? row + 1 : 1)}, 1};
+            if (failure && group.NeedsDraw(params)) stream.emplace(params.seed);
+            LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{key, step}}};
             std::vector<float> trace;
             const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup ? 0.0 : 0.78);
-            const auto id = SampleDeviceRow(group, single, static_cast<float *>(result) + rank, params,
-                                            uniform, plan, group.NeedsDraw(params) ? scratch : nullptr, &trace);
+            uint32_t id{};
+            bool rejected = false;
+            try {
+                id = SampleDeviceRow(group, single, static_cast<float *>(result) + rank, params,
+                                     uniform, plan, group.NeedsDraw(params) ? scratch : nullptr, &trace);
+            } catch (const NonfiniteLogits &) {
+                // 只把正式采样器的专用异常写为无效 ID，其他 CUDA 或通信错误仍由检查器上抛。
+                if (!failure || row || (world > 1 && !group.Broadcasts())) throw;
+                rejected = true;
+                id = UINT32_MAX;
+            }
+            if (failure && ((row == 0) != rejected))
+                throw std::runtime_error("unexpected nonfinite sample outcome");
             if (recordGroup) {
                 const uint64_t values[] = {step, group.Samples(), plan.Bytes(), rank, id,
                     stream ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX};
@@ -124,7 +144,8 @@ int Run(int argc, char **argv) {
                            mode == "broadcast_resume" || mode == "independent_resume";
     if (vocab < world || vocab > 250000 || rows < 1 || rows > 16 || pad < 0 || pad > 256 ||
         (mode != "greedy" && mode != "top_p" && mode != "short_stride" &&
-         !(mode == "short_workspace" && world > 1) && !(groupMode && world > 1)))
+         !(mode == "short_workspace" && world > 1) && !(groupMode && world > 1) &&
+         !(FailureMode(mode) && rows == 2)))
         throw std::invalid_argument("invalid vocabulary test input");
 
     std::vector<int> devices;

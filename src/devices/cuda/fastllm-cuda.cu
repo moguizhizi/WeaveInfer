@@ -8,6 +8,7 @@
 #define WEAVEINFER_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
 #include "devices/cuda/worker_memory_probe.h"
+#include "devices/cuda/worker_restore.h"
 #include "fastllm.h"
 #include "utils/utils.h"
 
@@ -5035,22 +5036,39 @@ void FastllmCudaGraphMemoryPoolRelease(const std::vector<void*> &reservedPointer
  * @param sourceFile  发起分配的源码文件；未知时为nullptr。
  * @param sourceLine  发起分配的源码行号；未知时为0。
  * @param metadata    可选Data元数据快照；函数返回前完成复制。
- * @return 成功时返回设备地址，失败时返回nullptr并设置CUDA错误状态。
+ * @param restoreDevice 非负值仅供可撤销的前缀恢复，要求在该设备上且不处于捕获中。
+ * @return 通常失败按原路径设置 CUDA 错误。可撤销恢复仅对明确的容量不足返回空指针。
  */
 static void *FastllmCudaMallocImpl(size_t size, const char *sourceFile,
                                    int sourceLine,
-                                   const CudaAllocationMetadata *metadata) {
+                                   const CudaAllocationMetadata *metadata, int restoreDevice = -1) {
     sourceFile = sourceFile == nullptr ? "<unknown>" : sourceFile;
 
     int id = -1;
     cudaError_t state = cudaSuccess;
     state = cudaGetDevice(&id);
+    if (restoreDevice >= 0 && (state != cudaSuccess || id != restoreDevice ||
+                               FastllmCudaGetThreadError() || cudaPeekAtLastError() != cudaSuccess))
+        throw std::runtime_error("unconfirmed CUDA device for prefix restore");
     checkCudaErrors("Error: CUDA error when find device!", state);
     FastllmCudaMemPoolView view = FastllmGetCudaMemPoolView(id);
     FastllmCudaGraphCaptureIdentity captureIdentity =
         FastllmCudaGraphCurrentCaptureIdentity();
     const bool capturePoolOnly = captureIdentity.valid ||
         FastllmCudaGraphIsCapturing();
+    if (restoreDevice >= 0 && capturePoolOnly)
+        throw std::runtime_error("prefix restore during CUDA capture");
+    // 可选恢复缺少空间时直接撤销，禁止为重试该快照而清空其他请求预热的空闲缓冲。
+    auto declined = [&](cudaError_t status, void *address) {
+        if (restoreDevice < 0 || status == cudaSuccess) return false;
+        if (status != cudaErrorMemoryAllocation || address || FastllmCudaGetThreadError() ||
+            fastllmCudaMallocDisabled.load(std::memory_order_relaxed))
+            throw std::runtime_error("CUDA restore allocation failed: " + std::string(cudaGetErrorString(status)));
+        const auto pending = cudaGetLastError();
+        if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation)
+            throw std::runtime_error("unconfirmed CUDA restore allocation");
+        return true;
+    };
     const bool useAnyFittingPooledBuffer = capturePoolOnly ||
         fastllmCudaMallocDisabled.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(*view.lock);
@@ -5114,6 +5132,7 @@ static void *FastllmCudaMallocImpl(size_t size, const char *sourceFile,
         }
         state = FastllmCudaCheckedMalloc(
             &ret, size, sourceFile, sourceLine);
+        if (declined(state, ret)) return nullptr;
         if (cudaSuccess != state && FastllmCudaRetryMallocAfterReleasingIdle(
                 size, &ret, id, sourceFile, sourceLine)) {
             state = cudaSuccess;
@@ -5197,6 +5216,7 @@ static void *FastllmCudaMallocImpl(size_t size, const char *sourceFile,
         return nullptr;
     }
     state = FastllmCudaCheckedMalloc(&ret, size, sourceFile, sourceLine);
+    if (declined(state, ret)) return nullptr;
     if (cudaSuccess != state && FastllmCudaRetryMallocAfterReleasingIdle(
             size, &ret, id, sourceFile, sourceLine)) {
         state = cudaSuccess;
@@ -5265,6 +5285,40 @@ void *FastllmCudaMallocWithDataTag(size_t size, const void *owner,
     metadata.isFake = isFake;
     metadata.isKVCache = isKVCache;
     return FastllmCudaMallocImpl(size, file, line, &metadata);
+}
+
+bool weaveinfer::TryAllocateRestoreState(Data &state) {
+    if (!state.isKVCache || !state.isLinearAttention || state.isPagedKVCache || state.isModelWeight ||
+        state.isFake || state.directMemory || state.cudaDataBorrowed || state.cudaData || state.cpuData ||
+        state.expansionSize || state.expansionBytes || state.dataType != DataType::FLOAT16 ||
+        state.dataDevice != DataDevice::CUDA || state.dataDeviceIds.size() != 1 || state.dataDeviceIds[0] < 0 ||
+        (state.dims.size() != 3 && state.dims.size() != 4) || !FastllmCudaDataHasDenseStrides(state) ||
+        std::any_of(state.dims.begin(), state.dims.end(), [](int n) { return n <= 0; }))
+        throw std::logic_error("invalid prefix state destination");
+
+    const auto count = state.Count(0);
+    const auto bytes = state.GetBytes();
+    if (!count || count > SIZE_MAX / 2 || bytes != count * 2)
+        throw std::logic_error("invalid prefix state size");
+    CudaAllocationMetadata meta;
+    meta.owner = &state;
+    meta.isKVCache = true;
+    meta.dataType = int(state.dataType);
+    meta.dimCount = int(state.dims.size());
+    std::copy(state.dims.begin(), state.dims.end(), meta.dims.begin());
+    auto *address = FastllmCudaMallocImpl(size_t(bytes), __FILE__, __LINE__, &meta, state.dataDeviceIds[0]);
+    if (!address) return false;
+
+    state.cudaData = address;
+    state.expansionSize = count;
+    state.expansionBytes = bytes;
+    if (FastllmCudaGetThreadError()) throw std::runtime_error("unsafe prefix state reuse");
+    return true;
+}
+
+bool weaveinfer::RestoreDeviceIdle() {
+    return !FastllmCudaGetThreadError() && cudaPeekAtLastError() == cudaSuccess &&
+           cudaDeviceSynchronize() == cudaSuccess;
 }
 
 void FastllmCudaForceFree(void *ret) {

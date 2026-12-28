@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <utility>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 using namespace weaveinfer::distributed;
@@ -33,6 +34,25 @@ using namespace weaveinfer::distributed::session;
 using json11::Json;
 namespace fs = std::filesystem;
 namespace {
+/**
+ * 向协调器诊断日志输出故障会话每一张卡的终止证据。只在回收后读取，不向服务协议添加字段。
+ * @param group 尚未再次启动的进程组，正常退出没有强制回收记录。
+ */
+void ReportWorkerStops(const ProcessGroup &group) {
+    for (const auto &stop : group.ForcedStops()) {
+        Json::object item{{"session", std::to_string(stop.session)}, {"rank", stop.rank},
+                          {"device", stop.device}, {"pid", stop.pid}, {"reaped", stop.reaped},
+                          {"timed_out", stop.timedOut}};
+        if (stop.signalError) item["signal_errno"] = *stop.signalError;
+        if (stop.waitStatus) {
+            const auto status = *stop.waitStatus;
+            if (WIFEXITED(status)) item["exit_code"] = WEXITSTATUS(status);
+            if (WIFSIGNALED(status)) item["signal"] = WTERMSIG(status);
+        }
+        std::cerr << ("WEAVEINFER_WORKER_STOP " + Json(item).dump() + "\n");
+    }
+}
+
 /**
  * 从实际采样的完整 FP32 词表生成有界候选证据，不修改 logits 或随机状态。
  *
@@ -397,8 +417,16 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             ready["load_stats"] = 2;
             ready["load"] = ResidentLoad(executor);
         }
-        ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
-                                             {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+        Json::object capacity{{"max_available_pages", static_cast<long long>(limit.pages)},
+                              {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+        if (rebuilt) {
+            // 重建允许实际页数变化。服务读者用新组的逐卡加载上限核对同一事件的空闲快照。
+            Json::array pages;
+            for (size_t rank = 0; rank < executor.Participants(); ++rank)
+                pages.emplace_back(static_cast<long long>(executor.ResidentCapacity(rank)));
+            capacity["rank_pages"] = std::move(pages);
+        }
+        ready["kv_capacity"] = std::move(capacity);
     }
     if (legacy) {
         ready["load_stats"] = 1;
@@ -412,8 +440,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
         if (report.count("worker_restart_limit")) {
-            events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
             events.noOutput = [&](uint32_t id) {
                 const auto it = outputs.find(id);
                 return handoff.frames.count(id) && (it == outputs.end() || it->second.steps.empty());
@@ -423,6 +451,10 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         if (diagnostics && std::string(diagnostics) == "1") {
+            events.rankReleased = [](const RequestKey &key, size_t rank) {
+                std::fprintf(stderr, "WEAVEINFER_RANK_RELEASED %s %llu %zu\n", RequestIdText(key.uuid).data(),
+                             static_cast<unsigned long long>(key.generation), rank);
+            };
             events.continuation = [](uint32_t id, const ExecutorCommand &cmd, bool adopted) {
                 const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
                 const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
@@ -470,7 +502,11 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
-            if (generated.interruptedGeneration || generated.cleanupGeneration) {
+            if (generated.kvRejection) response["kv_rejection"] = KVRejectionEvidence(*generated.kvRejection);
+            if (generated.rejectedGeneration) {
+                response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
+                    {"generation", std::to_string(generated.rejectedGeneration)}, {"kind", "capacity"}};
+            } else if (generated.interruptedGeneration || generated.cleanupGeneration) {
                 const auto gen = generated.interruptedGeneration ? generated.interruptedGeneration : generated.cleanupGeneration;
                 response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
                     {"generation", std::to_string(gen)}, {"kind", generated.interruptedGeneration ? "interrupted" : "cleanup"}};
@@ -891,6 +927,7 @@ int main(int argc, char **argv) {
             };
             auto restart = [&] {
                 group.StopForRebuild();
+                ReportWorkerStops(group);
                 group.Start(options);
                 hardware = describeWorkers();
                 for (size_t rank = 0; rank < original.size(); ++rank) {
@@ -963,9 +1000,10 @@ int main(int argc, char **argv) {
                     if (replacement->RankFeatures() != resident->RankFeatures() ||
                         replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
                         throw std::runtime_error("replacement worker capabilities changed");
+                    // 新组可用页数受启动时显存余量影响。逐卡核实最低保障，随后由新会话复查原队列。
                     for (size_t i = 0; i < next.size(); ++i)
-                        if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
-                            throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
+                        if (replacement->ResidentCapacity(i) < replacement->ResidentLimit().Required(2048))
+                            throw std::runtime_error("insufficient replacement KV capacity at rank " + std::to_string(i));
                 };
                 const auto stops = RecoveryStops(socket, handoff, report);
                 const auto poll = [&] { return resident->PollRecovery(stops); };
@@ -974,6 +1012,8 @@ int main(int argc, char **argv) {
                     return socket.WaitRecovery(AdmissionTicket::Clock::now() + delay, nullptr, poll);
                 };
                 const auto run = [&](auto start) {
+                    // 记录旧会话，再允许启动线程覆盖逐卡快照。首次及后续失败尝试都经过此处。
+                    ReportWorkerStops(group);
                     if (resident->Interrupted() && !handoff.frames.empty())
                         socket.StartDuringRecovery(start, poll);
                     else start();
@@ -1038,6 +1078,7 @@ int main(int argc, char **argv) {
             report["cleanup_error"] = cleanup.what();
         }
     }
+    ReportWorkerStops(group);
     if (!report.count("steps")) report["steps"] = Json::array{};
     std::cout << Json(report).dump() << std::endl;
     return report["status"].string_value() == "PASS" ? 0 : 1;

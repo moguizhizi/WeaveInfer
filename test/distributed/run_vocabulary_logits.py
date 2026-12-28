@@ -143,7 +143,7 @@ def matrix(devices):
     return cases
 
 
-def run_suite(title, matrix, faults, simulate, verify, sizes=(1, 2, 4)):
+def run_suite(title, matrix, faults, simulate, verify, sizes=(1, 2, 4), *, prepare_inputs=prepare):
     """两类检查复用分片输入、原生入口、后台输出及失败报告。各自提供用例和证据规则。"""
     parser = argparse.ArgumentParser(description=title)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -178,7 +178,7 @@ def run_suite(title, matrix, faults, simulate, verify, sizes=(1, 2, 4)):
                    world=world, dtype="FP32", shape=[rows, vocab], mode=mode, pad=pad, status="FAIL")
         try:
             directory.mkdir()
-            reference = prepare(directory, world, vocab, pad, rows)
+            reference = prepare_inputs(directory, world, vocab, pad, rows)
             if devices:
                 command = [str(args.build.resolve() / "weaveinfer_vocabulary_logits_check"), str(directory),
                            str(vocab), str(rows), str(pad), mode, *map(str, devices[:world])]

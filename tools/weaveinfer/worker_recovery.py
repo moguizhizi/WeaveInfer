@@ -90,8 +90,23 @@ def check_transition(current, frame, recovering):
             not epoch < frame["worker_epoch"] <= current["worker_restart_limit"]):
         raise RuntimeError("invalid worker recovery epoch")
 
+    # 旧版就绪帧没有逐卡证明，只允许原容量。新版只放宽页数，页长和其余能力须保持一致。
+    capacity = frame.get("kv_capacity")
+    resized = isinstance(capacity, dict) and "rank_pages" in capacity
+    if resized:
+        pages = capacity["rank_pages"]
+        if (not isinstance(pages, list) or not pages or len(pages) != len(current["workers"]) or
+                any(type(n) is not int or not 16 <= n <= (2**31 - 1) // 128 for n in pages) or
+                type(capacity.get("max_available_pages")) is not int or min(pages) != capacity["max_available_pages"]):
+            raise RuntimeError("invalid rebuilt KV capacity")
+
     def stable(data):
-        return {k: v for k, v in data.items() if k not in ("event", "worker_epoch", "workers", "load", "nccl_libraries")}
+        fields = {k: v for k, v in data.items() if k not in
+                  ("event", "worker_epoch", "workers", "load", "nccl_libraries")}
+        if resized:
+            fields["kv_capacity"] = {k: v for k, v in fields["kv_capacity"].items()
+                                     if k not in ("max_available_pages", "rank_pages")}
+        return fields
 
     def profiles(data):
         return [dict(w, pid=0) for w in data["workers"]]
@@ -186,7 +201,12 @@ def check_outcome(frame, epoch):
         raise RuntimeError("invalid worker recovery outcome")
     generation = info["generation"]
     _check_generation(generation)
-    if info["kind"] == "interrupted":
+    if info["kind"] == "capacity":
+        if (frame.get("error") != "kv_cache_capacity_exceeded" or frame.get("finish_reason") != "error" or
+                frame.get("status") != "FAIL" or frame.get("cancelled") is not False or frame.get("steps") != [] or
+                "kv_rejection" not in frame):
+            raise RuntimeError("invalid recovered capacity rejection")
+    elif info["kind"] == "interrupted":
         if (frame.get("error") != INTERRUPTED or frame.get("finish_reason") != "error" or
                 frame.get("status") != "FAIL" or frame.get("cancelled") is not False):
             raise RuntimeError("invalid interruption reason")

@@ -31,6 +31,7 @@
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
 #include "distributed/worker_collective.h"
+#include "distributed/worker_cuda.h"
 #include "tp_sum_trace.h"
 #include "weight_trace.h"
 #include "distributed/executor_protocol.h"
@@ -202,8 +203,7 @@ struct DeviceRuntime {
         CheckHealth();
         if (probe) {
             const auto info = allReduce->Info();
-            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu
-",
+            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu\n",
                 rank, int(getpid()), int(info.active), static_cast<unsigned long long>(info.customCalls),
                 static_cast<unsigned long long>(info.ncclCalls));
         }
@@ -231,8 +231,7 @@ struct DeviceRuntime {
             const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
             auto record = [&](const char *phase) {
                 if (trace && std::string(trace) == "1")
-                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d
-",
+                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d\n",
                                                  phase, rank, int(getpid()), int(customAllReduce));
             };
             CheckHealth();
@@ -736,9 +735,10 @@ struct DeviceRuntime {
     void CheckHealth() {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!controlOnly) {
-            ncclResult_t asynchronous;
-            CheckNccl(ncclCommGetAsyncError(comm, &asynchronous));
-            CheckNccl(asynchronous);
+            // 心跳和既有检查点只探测本卡，不阻塞在途工作。其他错误禁止再报告就绪。
+            const auto status = cudaStreamQuery(stream);
+            if (status != cudaErrorNotReady) weaveinfer::distributed::RequireWorkerCuda(status, "CUDA worker stream");
+            weaveinfer::distributed::ConfirmWorkerCollective(comm);
         }
 #endif
     }
@@ -1246,6 +1246,11 @@ int main(int argc, char **argv) {
                 std::chrono::milliseconds(10000);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             if (sums) sums->Finish();
+            // 公共批次在回填活动表前已检查。兼容入口同样不能交付已知故障组的计算结果。
+            if (world > 1 && (response == Kind::PrefillLogits || response == Kind::LayerOutput ||
+                response == Kind::MoeLayerOutput || response == Kind::MoeLogits ||
+                response == Kind::PDPrefillDone || response == Kind::AllReduceResult))
+                runtime.CheckHealth();
             // 每个 Rank 使用会话独占目录。原子替换避免服务读取部分计数。
             if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.metrics &&
                 runtime.layerExecutor && (message.kind == Kind::EndQwen3Request ||

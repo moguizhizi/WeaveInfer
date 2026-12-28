@@ -43,6 +43,73 @@ void Reject(F run) {
 }
 
 /**
+ * 调用正式本卡容量核对和逐卡准入判定，不分配设备存储。
+ * @param name 包含固定页、初始化前已扣除、布局缺失及多卡容量差异的场景。
+ * @return 当前场景全部校验通过后，返回可用页数或预期拒绝的零值。
+ */
+uint64_t PoolInventory(const std::string &name) {
+    const auto plan = FullHistoryKV::Plan(2048, 128, 512, 4);
+    const auto bytes = plan.pageBytes;
+    if (name == "wrong_count") {
+        Reject([&] { (void)StartupKVPools(plan, {3}); });
+    } else if (name == "wrong_order") {
+        Reject([&] { (void)StartupKVPools(plan, {9, 3}); });
+    } else if (name == "duplicate_layer") {
+        Reject([&] { (void)StartupKVPools(plan, {3, 3}); });
+    } else if (name == "tp4" || name == "temporary") {
+        std::vector<uint64_t> limits;
+        for (uint64_t pages : {1000u, 980u, 960u, 1000u}) {
+            StartupKVPools local(plan, {3, 9});
+            local.Record(3, true, 1100, 0, 1100 * bytes);
+            local.Record(3, false, 1000, 0, 1000 * bytes);
+            local.Record(9, true, 1024, 0, 1024 * bytes);
+            local.Record(9, false, 1024, 1024 - pages, 1024 * bytes);
+            limits.push_back(local.Capacity());
+        }
+        const ResidentKVPools group(4, {960, 128}, limits);
+        if (name == "temporary") {
+            GenerationBudget room(group.Common(), 4, 256, 4, 256, 0, 0, {}, 0);
+            room.Hold(128);
+            Check(!room.Continuation(128) && !room.Available().pages, "ignored temporary shortage");
+        }
+        const auto required = group.Common().Required(122880);
+        Check(!group.FirstExceeded([&](size_t) { return required; }), "rejected exact fit");
+        Check(group.FirstExceeded([&](size_t) { return required + 1; }) == 2, "missed rank 2");
+        return group.Common().pages;
+    } else {
+        StartupKVPools pools(plan, {3, 9});
+        pools.Record(3, true, 1024, 2, 1024 * bytes);
+        if (name == "duplicate_pool") {
+            Reject([&] { pools.Record(3, true, 1024, 2, 1024 * bytes); });
+            return 0;
+        }
+        pools.Record(3, false, 1000, 0, 1000 * bytes);
+        if (name == "wrong_layer") {
+            Reject([&] { pools.Record(8, true, 1000, 0, 1000 * bytes); });
+            return 0;
+        }
+        pools.Record(9, true, 1000, 0, 1000 * bytes);
+        if (name == "missing_v") {
+            Reject([&] { pools.Capacity(); });
+        } else if (name == "short_v") {
+            Reject([&] { pools.Record(9, false, 18, 3, 18 * bytes); });
+        } else if (name == "truncated_v") {
+            Reject([&] { pools.Record(9, false, 18, 2, 18 * bytes - 1); });
+        } else if (name == "reserved" || name == "net" || name == "extra_pool") {
+            const uint64_t fixed = name == "net" ? 0 : 20;
+            const auto usable = pools.Record(9, false, 980 + fixed, fixed, (980 + fixed) * bytes);
+            Check(usable == 980 && pools.Capacity() == 980, "incorrect fixed page deduction");
+            if (name == "extra_pool") {
+                Reject([&] { pools.Record(10, true, 1000, 0, 1000 * bytes); });
+                return 0;
+            }
+            return pools.Capacity();
+        } else throw std::invalid_argument("unknown startup inventory case");
+    }
+    return 0;
+}
+
+/**
  * 逐项调用 Worker 启动时使用的完整历史页池核算逻辑，不分配设备缓存。
  * @param name 主机用例名称，每个异常场景单独执行并记录结论。
  */
@@ -1724,6 +1791,12 @@ int main(int argc, char **argv) {
         if (argc == 2 && std::string(argv[1]) == "--progress") {
             Progress();
             std::cout << "QWEN35_PROGRESS_PASS\n";
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--startup-inventory") {
+            const auto pages = PoolInventory(argv[2]);
+            std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[2]
+                      << R"(","usable":)" << pages << "}" << std::endl;
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--startup-capacity") {

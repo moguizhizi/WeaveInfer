@@ -32,10 +32,11 @@ bool ProcessGeneration::Stopped(Waiting &item, const GenerationEvents &events, b
  * 直接按时限索引处理等待项，只遍历有实际槽位的少量活动项。到期后不再用该时刻唤醒。
  * @param events 排队请求可立即交付，活动请求及归还中的抢占请求仍须等原回执。
  * @param checkActive 交接服务事件后同时处理取消，避免等待已取消请求的截止时刻。
- * @return 尚未结束的最近请求时限。没有时限时返回最大时刻。
+ * @param awaiting 正在等待原事务时，组故障和取消或超时同时可见须保留故障的优先级。
+ * @return 未结束的最近请求时限。组隔离后只跟踪等待队列，避免到期的活动项连续唤醒。
  */
 AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const GenerationEvents &events,
-                                                                       bool checkActive) {
+                                                                       bool checkActive, bool awaiting) {
     const auto now = AdmissionTicket::Clock::now();
     auto next = queue.Earliest();
     while (next.second && next.first <= now) {
@@ -46,7 +47,12 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
     for (auto &entry : running) {
         auto &item = entry.second;
         if (item.request.Reason() != FinishReason::NONE) continue;
-        if ((checkActive || item.ticket.deadline <= now) && Stopped(item, events)) continue;
+        if (checkActive || item.ticket.deadline <= now) {
+            // 通信线程先封闭故障组，稍后才交付原事务。隔离期间仍让独立等待项按时结束。
+            if (awaiting && events.groupFailed && events.groupFailed()) return next.first;
+            awaiting = false;
+            if (Stopped(item, events)) continue;
+        }
         deadline = std::min(deadline, item.ticket.deadline);
     }
     return deadline;
@@ -57,12 +63,14 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
  * @param events 持有本副本的交接区和服务事件处理入口。
  * @param window 已提交续算时，按预排位置异步转发控制线程确认的撤销。
  * @param receipt 只对应本次事务。唤醒后仍由调用方取得原 future 的应答或异常。
+ * @param reclaiming 当前等待归还的请求，控制线程在等待期间独占。整组确认前不解除副本占用。
  */
-void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window) {
+void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window,
+                              RequestLifecycle *reclaiming) {
     using Clock = AdmissionTicket::Clock;
     bool checkActive = window != nullptr;
     for (;;) {
-        const auto deadline = RefreshDeadlines(events, checkActive);
+        const auto deadline = RefreshDeadlines(events, checkActive, true);
         if (window) {
             uint32_t mask = 0;
             for (size_t i = 0; i < nextRound.size(); ++i)
@@ -79,6 +87,15 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
             throw;
         }
         receiving = false;
+        if (reclaiming && backend.ranks > 1) {
+            // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
+            for (const auto &ack : receipt.TakeReleases()) {
+                if (ack.vocab != confirmed.vocab || ack.rank >= backend.ranks)
+                    throw std::runtime_error("invalid independent release receipt");
+                reclaiming->PartialRelease(ack.key, ack.rank);
+                if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
+            }
+        }
         if (ready) {
             queue.RefreshProtection(Clock::now());
             return;
@@ -92,15 +109,17 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
  * 严格核实本副本所有参与卡的初始化或归还证据。提交失败或回执不完整时隔离会话。
  * @param cmd 首块准入或已结束代次的归还命令。初始化前已将该请求移出等待队列。
  * @param events 等待期间接收本副本的新事件，不重入组批或提前发布已恢复前缀。
+ * @param reclaiming 普通归还或抢占释放的所属请求，初始化时为空。
  */
-ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events) {
+ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events,
+                                         RequestLifecycle *reclaiming) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     std::optional<ExecutorReply> reply;
     const auto &submitAsync = begin ? backend.beginAsync : backend.releaseAsync;
     if (events.wait && submitAsync) {
         auto receipt = std::make_shared<WorkerReceipt>(events.wake);
         auto pending = submitAsync(cmd, receipt);
-        Await(events, *receipt);
+        Await(events, *receipt, nullptr, reclaiming);
         reply = pending.get();
     } else {
         reply = backend.submit(cmd, GenerationInput{});
@@ -124,7 +143,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
-        if (reply.readyPages) ObserveReadyPages(reply, reply.usage.pages);
+        if (reply.readyPages || (safePages && reply.computed)) ObserveReadyPages(reply, reply.usage.pages);
         if (prefix) prefixRefs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
                                       reply.sharedPages, reply.sharedWith);
         sharedPages += reply.sharedPages;
@@ -205,7 +224,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         // 不推进请求进度，也不提前交付该批次的输出。
         if (recompute || !prefix || result.initialization.computed >= begin.restoreLimit)
             throw std::runtime_error("invalid restore retry");
-        CheckRoundProgress(commands, result.batch);
+        CheckRoundProgress(commands, orders, result.batch);
         for (size_t i = 0; i < commands.size(); ++i)
             prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
     }
@@ -226,7 +245,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     // 常规顺序为初始化后计算，撤销重试则最后完成初始化。采用实际最后完成的页池证据。
     if (result.retried && result.initialization.readyPages)
         ObserveReadyPages(result.initialization, result.initialization.usage.pages);
-    room.RefreshReady(readyPages, true);
+    room.RefreshReady(readyPages, true, safePages);
     commands.clear();
     orders.clear();
     if (recompute) return std::nullopt;
@@ -272,8 +291,12 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
     if (logical < sharedPages || logical - sharedPages > limit.pages)
         throw std::logic_error("inconsistent KV occupancy");
     std::vector<uint64_t> available;
-    for (size_t rank = 0; rank < backend.ranks; ++rank)
-        available.push_back(pools.Capacity(rank) - (logical - sharedPages));
+    for (size_t rank = 0; rank < backend.ranks; ++rank) {
+        auto pages = pools.Capacity(rank) - (logical - sharedPages);
+        if (safePages)
+            pages = std::min<uint64_t>(pages, backend.ranks == 1 ? *safePages : rankSafePages.at(rank));
+        available.push_back(pages);
+    }
 
     return PlanKVPreemption(rows, std::move(available), [&](const KVPreemptionRow &row, size_t rank,
                                                            const std::set<RequestId> &excluded) {
@@ -311,6 +334,9 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         const auto count = prefill.Next(counts.computed, item.request.PrefillEnd());
         const auto status = pools.CheckNext(counts.computed, logical - sharedPages, count);
         if (status == KVStepAvailability::Busy) continue;
+        const auto extra = ResidentLimit().Required(uint64_t(counts.computed) + count) -
+                           ResidentLimit().Required(counts.computed);
+        if (status == KVStepAvailability::Writable && safePages && extra > *safePages) continue;
         if (status == KVStepAvailability::Writable)
             throw std::logic_error("writable request omitted from generation batch");
         if (!counts.generated || uint64_t(counts.computed) + 1 != item.prompt.size() + counts.generated)
@@ -342,7 +368,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
         throw std::logic_error("unrecoverable preemption history");
 
     request.Preempt(key);
-    Control(request.PlanPreemptRelease(), events);
+    Control(request.PlanPreemptRelease(), events, &request);
     request.GroupReleased(key);
     item.residentTokens = 0;
     if (Stopped(item, events)) {
@@ -426,6 +452,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
         if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;
         const auto now = AdmissionTicket::Clock::now();
+        bool attempted = false;
         auto remaining = [&] { return room.Available(); };
         auto minimum = [&](uint64_t order) {
             if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, room.Available());
@@ -434,6 +461,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             return room.Minimum(uint32_t(item.prompt.size() + item.result.tokenIds.size()));
         };
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
+            attempted = true;
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
             auto it = waiting.find(order);
             if (it->second.ticket.deadline <= AdmissionTicket::Clock::now() ||
@@ -510,7 +538,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             }
             if (initial) request.ResolveInitialAdmission(true);
             if (!init) return true;
-            room.RefreshReady(readyPages);
+            room.RefreshReady(readyPages, false, safePages);
             if (init->computed) room.Restore(init->computed, init->sharedPages, available);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
             if (Stopped(item, events)) {
@@ -522,6 +550,12 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             plan(order, &available, nullptr);
             return true;
         }, lastOrder);
+        // 此路径没有独立在途传输或归还。空副本仍不能容纳任何候选的最小一步时，
+        // 保留等待项并报告动态资源异常，不空转，也不当成输入超出静态上限。
+        if (!attempted && running.empty() && !waiting.empty() && safePages && *safePages < ResidentLimit().pages) {
+            uncertain = false;
+            throw std::runtime_error("no safe KV admission on idle replica");
+        }
         return selected;
     }
     throw std::logic_error("unreachable generation retry");
@@ -554,6 +588,8 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     std::vector<uint64_t> orders;
     std::vector<ExecutorCommand> plans;
     std::vector<AdmissionRoom> snapshots;
+    // 独立续算可以和本次归还交错；需要尾页的行留到确认后，其他候选仍可入选。
+    const auto retiring = running.at(order).residentTokens;
     for (auto candidate : ContinuationOrder(false)) {
         if (candidate == order) continue;
         auto &item = running.at(candidate);
@@ -562,7 +598,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         const auto start = item.request.Counts().computed;
         const auto until = item.request.PrefillEnd();
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
-        const auto size = room.Continuation(start, until);
+        const auto size = room.Continuation(start, until, retiring);
         if (!size) {
             room.Debit(start, 0, capacity, false, until);
             continue;
@@ -599,11 +635,11 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         Deliver(running, order, &events);
     };
     auto advance = [&] { AcceptRound(events, plans, orders, window->batch, false, false); };
-    Await(events, *window->first);
+    Await(events, *window->first, nullptr, &running.at(order).request);
     const auto first = window->published;
     if (first == ReleaseBatchWindow::First::Release) deliver();
     else if (first == ReleaseBatchWindow::First::Batch) advance();
-    Await(events, *window->done);
+    Await(events, *window->done, nullptr, released ? nullptr : &running.at(order).request);
     pending.get();
     if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
         throw std::runtime_error("incomplete release batch");
@@ -612,6 +648,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
 
     // 终态交付期间不能启动新一轮，直到两组证据均已核实并完成最后的逐卡核算。
     readyPages = window->LatestReadyPages(backend.ranks);
+    safePages = window->LatestSafePages(backend.ranks, rankSafePages);
     return true;
 }
 
@@ -637,11 +674,11 @@ bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
                 advanced = true;
                 continue;
             }
-            Control(end, events);
+            Control(end, events, &request);
             request.GroupReleased(end.key);
         } catch (...) {
             if (released) throw;
-            if (events.groupFailed && events.groupFailed()) throw;
+            if (events.noOutput && events.groupFailed && events.groupFailed()) throw;
             cleanupError = std::current_exception();
             request.GroupLost();
             last.emplace(request);
@@ -701,18 +738,29 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
 /**
  * 核实每条实际提交记录的进度、占用与输出，任何一项不完整时拒绝整批。
  * @param plans 按提交顺序保存的执行行。
+ * @param orders 原始入队序号，逐行核对运行集合中的 UUID 和资源代次。
  * @param replies 进程组已按行汇总的设备回执。
- * @param allowInputRejection 仅独立的普通单卡多请求批次可确认单项未执行。
+ * @param standalone 独立批次允许单卡输入拒绝或经全组核实的采样故障。
  */
 void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
+                                            const std::vector<uint64_t> &orders,
                                             const std::vector<ExecutorReply> &replies,
-                                            bool allowInputRejection) const {
+                                            bool standalone) const {
+    if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
     if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
+    const auto failed = replies.empty() ? 0u : replies.front().failedSample;
+    if (failed && (!standalone || prefix || plans.size() < 2 || failed > plans.size() || !plans[failed - 1].step))
+        throw std::runtime_error("unexpected batch sampling failure");
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        // 通信层已核对回执和指令。取消行不再经过前向确认，在记账前仍须核实请求和资源代次。
+        if (!(running.at(orders[i]).request.Key() == cmd.key))
+            throw std::runtime_error("generation batch owner mismatch");
+        if (reply.failedSample != failed || (failed && !reply.ValidFailedSample(cmd, backend.ranks)))
+            throw std::runtime_error("unconfirmed sample failure");
         const bool rejected = !reply.rejectedInput.empty();
-        if (rejected && (!allowInputRejection || backend.ranks != 1 || plans.size() < 2 ||
+        if (rejected && (!standalone || backend.ranks != 1 || plans.size() < 2 ||
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
             throw std::runtime_error("unexpected generation input rejection");
         if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
@@ -737,8 +785,7 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead, bool ordinary) {
-    if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
-    CheckRoundProgress(plans, replies, ordinary && !split && !ahead);
+    CheckRoundProgress(plans, orders, replies, ordinary && !split && !ahead);
     if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {
@@ -749,6 +796,18 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
     for (size_t i = 0; i < orders.size(); ++i) running.at(orders[i]).residentTokens = replies.at(i).computed;
     if (events.resident) {
         for (auto order : orders) events.resident(running.at(order).sequence);
+    }
+
+    if (!replies.empty() && replies.front().failedSample) {
+        // 设备已写入的页仍由原请求持有，只有归还回执才能释放。已裁定的取消或超时不可改写。
+        nextRound.clear();
+        for (size_t i = 0; i < orders.size(); ++i) {
+            auto &item = running.at(orders[i]);
+            item.request.Finish(FinishReason::ERROR);
+            if (item.request.Reason() == FinishReason::ERROR) item.error = "nonfinite logits in generation batch";
+            TraceCounts("batch_error", item.request, plans[i]);
+        }
+        return;
     }
 
     // 只记录已得到整批确认的多请求帧。诊断拆帧和单独生成不算作混排证据。
@@ -781,9 +840,21 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             continue;
         }
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
-        // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
-        if (Stopped(item, events)) {
+        // 多卡共用的执行帧不能按请求撤销。保留各卡已执行区间和实际占页，丢弃这一行的输出。
+        auto discard = [&] {
             TraceCounts("discard", request, cmd);
+            if (!traceBatches || backend.ranks < 2) return;
+            const auto id = RequestIdText(cmd.key.uuid);
+            for (size_t rank = 0; rank < reply.rankUsage.size(); ++rank) {
+                const auto &usage = reply.rankUsage[rank];
+                std::fprintf(stderr, "WEAVEINFER_TP_DISCARD %s %llu %llu %zu %u %llu %u\n", id.data(),
+                             static_cast<unsigned long long>(cmd.key.generation),
+                             static_cast<unsigned long long>(cmd.step), rank, reply.computed,
+                             static_cast<unsigned long long>(usage.pages), unsigned(usage.slots));
+            }
+        };
+        if (Stopped(item, events)) {
+            discard();
             continue;
         }
         if (ahead) request.Execute(cmd.key, 0, cmd.phase);
@@ -791,7 +862,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             throw std::runtime_error("obsolete generation batch response");
         TraceCounts("forward", request, cmd);
         if (Stopped(item, events)) {
-            TraceCounts("discard", request, cmd);
+            discard();
             continue;
         }
         if (!cmd.step) continue;
@@ -883,7 +954,14 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         }
 
         if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
-        if (!split && !plans.empty()) replies = execute(plans);
+        if (!split && !plans.empty()) {
+            try {
+                replies = execute(plans);
+            } catch (const BatchSamplingFailure &failure) {
+                if (window || failure.rows.empty() || !failure.rows.front().failedSample) throw;
+                replies = failure.rows;
+            }
+        }
         AcceptRound(events, plans, orders, replies, split, false, !window);
         if (window) {
             Await(events, *window->done, offered ? window.get() : nullptr);
@@ -917,7 +995,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
         uncertain = false;
     } catch (...) {
         nextRound.clear();
-        if (uncertain && !delivery && !cleanupError && events.groupFailed && events.groupFailed())
+        if (uncertain && !delivery && !cleanupError && events.noOutput && events.groupFailed && events.groupFailed())
             InterruptRound(events);
         else if (uncertain)
             for (auto &entry : running) entry.second.request.GroupLost();
@@ -1041,8 +1119,9 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         old.delivery || old.backend.ranks != backend.ranks || old.confirmed.vocab != confirmed.vocab ||
         old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
         throw std::logic_error("invalid generation handoff");
-    for (size_t i = 0; i < backend.ranks; ++i)
-        if (old.ResidentCapacity(i) != ResidentCapacity(i)) throw std::logic_error("changed recovery capacity");
+    // 该执行路径每卡需要相同的整段历史。共同上限未降低时，旧的通过结论仍然成立。
+    const auto limit = ResidentLimit();
+    const bool shrunk = limit.pages < old.ResidentLimit().pages;
 
     // 完整移动排队、年龄、时限和保护索引。没有队列重建、重新编号或延长期限。
     old.interrupted = false;
@@ -1066,10 +1145,21 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         if (request.Reason() == FinishReason::ERROR && item.error.empty()) item.error = "generation failed";
         old.Deliver(old.running, current->first, &events);
     }
-    // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
+    // 只检查保留下来的完整输入。旧组已交付输出的请求不在这里重算或重新拒绝。
     for (auto it = waiting.begin(); it != waiting.end();) {
         auto current = it++;
-        if (events.cancelled && events.cancelled(current->second.sequence))
+        auto &item = current->second;
+        if (shrunk) {
+            const auto required = limit.Required(item.prompt.size());
+            if (pools.FirstExceeded([required](size_t) { return required; })) {
+                item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
+                    uint32_t(item.prompt.size()), required, limit);
+                FinishWaiting(current->first, FinishReason::ERROR, &events);
+                continue;
+            }
+        }
+        // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
+        if (events.cancelled && events.cancelled(item.sequence))
             FinishWaiting(current->first, FinishReason::CANCELLED, &events);
     }
     RefreshDeadlines(events);

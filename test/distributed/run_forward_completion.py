@@ -5,13 +5,17 @@ import os
 
 from run_model_lifetime import DEVICE, verify_device as verify_generation
 from run_process_tp import run_case
-from run_qwen35_batch import run_suite
+from run_qwen35_batch import run_suite, workspace_evidence
 
 
 HOST = ("empty", "incomplete", "submit_error", "overlap", "resume", "restore", "wrong_end",
-        "old_end", "device_error", "complete", "duplicate", "segments")
+        "old_end", "device_error", "complete", "duplicate", "segments",
+        "ws_bounds", "ws_serial", "ws_isolated", "ws_completion", "ws_alias", "ws_old", "ws_best", "ws_grow",
+        "ws_failure", "ws_local")
 FIXTURES = ("immediate", "delayed", "interleaved", "missing", "extra", "rank", "slot", "generation",
-            "start", "segment", "end", "invalid_wait", "order", "short", "malformed")
+            "start", "segment", "end", "invalid_wait", "order", "short", "malformed",
+            "ws_valid", "ws_missing", "ws_extra", "ws_rank", "ws_context", "ws_position", "ws_rows", "ws_vocab",
+            "ws_uninitialized", "ws_reallocated")
 PREFIX = "QWEN35_COMPLETED"
 
 
@@ -39,6 +43,30 @@ def inspect(text, world, row):
 
 def fixture(directory, name, row):
     """/** 合成逐卡记录，只核对证据识别。每个反例独立改变一项输入。 */"""
+    if name.startswith("ws_"):
+        lines = ["QWEN35_WORKSPACE 0 1 128 2 128 0", "QWEN35_WORKSPACE 0 2 129 2 128 1"]
+        if name == "ws_missing":
+            lines.pop()
+        elif name == "ws_extra":
+            lines.append(lines[1])
+        elif name != "ws_valid":
+            index, column, value = {"ws_rank": (1, 1, 1), "ws_context": (1, 2, 1), "ws_position": (1, 3, 128),
+                                    "ws_rows": (0, 4, 1), "ws_vocab": (1, 5, 127),
+                                    "ws_uninitialized": (0, 6, 1), "ws_reallocated": (1, 6, 0)}[name]
+            fields = lines[index].split()
+            fields[column] = str(value)
+            lines[index] = " ".join(fields)
+        try:
+            workspace_evidence("\n".join(lines), 128, row)
+        except ValueError as error:
+            if name == "ws_valid":
+                raise
+            row["rejected"] = str(error)
+            return
+        if name != "ws_valid":
+            raise ValueError("missed invalid workspace trace")
+        return
+
     entries = [[PREFIX, rank, 1, 1, start, start, end, int(name != "immediate")]
                for start, end in [(0, 2), (2, 3)] * 2 for rank in (1, 0)]
     changes = {"rank": (1, -1), "slot": (2, 3), "generation": (3, 2), "start": (4, 1),

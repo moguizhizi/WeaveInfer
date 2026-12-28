@@ -1,4 +1,4 @@
-#include "distributed/process_group.h"
+#include "distributed/process_generation.h"
 #include "distributed/executor_failure.h"
 #include <algorithm>
 #include <iomanip>
@@ -16,7 +16,7 @@ void Check(bool ok, const char *why) {
 template<class F> void Refused(F call) {
     try {
         call();
-    } catch (const std::invalid_argument &) {
+    } catch (const std::logic_error &) {
         return;
     } catch (const std::runtime_error &) {
         return;
@@ -24,8 +24,143 @@ template<class F> void Refused(F call) {
     throw std::runtime_error("expected expert protocol rejection");
 }
 
+/**
+ * 用两份不等大的主机容量回执驱动正式调度器。首项用尽卡 0，次项只能分配到卡 1。
+ * @param misroute 为真时模拟错误的归属回执，必须在向设备提交批次前终止。
+ */
+void CheckAdmission(bool misroute) {
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    size_t opened = 0, closed = 0, batches = 0, delivered = 0;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 2;
+            reply.rankKVPages = {2, 3};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Check(opened < 2 && cmd.expertEligible == std::vector<bool>{opened == 0, true}, "bad EP mask");
+            reply.expertOwner = misroute ? 0 : opened;
+            reply.usage.slots = 1;
+            ++opened;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check(cmd.reason == FinishReason::LENGTH, "wrong finish");
+            ++closed;
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel && closed == 2, "unexpected EP control");
+            reply.rankUsage.resize(2);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        ++batches;
+        Check(plans.size() == 2 && batches <= 2, "split an admissible expert batch");
+        std::vector<ExecutorReply> rows;
+        for (const auto &plan : plans) {
+            Check(plan.start == (batches == 1 ? 0u : 160u) && plan.count == (batches == 1 ? 160u : 1u),
+                  "incorrect EP range");
+            ExecutorReply reply{16};
+            reply.computed = plan.start + plan.count;
+            reply.usage.pages = 2;
+            reply.usage.slots = 1;
+            reply.token = plan.key.uuid[0] >> 4;
+            if (plan.trace) reply.logits.resize(16);
+            rows.push_back(std::move(reply));
+        }
+        return rows;
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
+    GenerationEvents events;
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Check(error.empty() && result.tokenIds == std::vector<uint32_t>{id, id} && result.finishReason == "length",
+              "wrong expert output");
+        ++delivered;
+    };
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    for (uint32_t id = 1; id <= 2; ++id)
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                           std::vector<uint32_t>(160, id), options);
+
+    if (misroute) {
+        Refused([&] { generation.Advance(events); });
+        Check(opened == 2 && !batches && !delivered, "misrouted EP execution");
+        return;
+    }
+    generation.Advance(events);
+    Check(batches == 1 && generation.WorkerPages(0) == 2 && generation.WorkerPages(1) == 2,
+          "incorrect activity per rank");
+    generation.Advance(events);
+    Check(batches == 2 && delivered == 2 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
+          "unreleased expert pages");
+    generation.Unload();
+}
+
+/**
+ * 在主机按卡验证续算、增长保护及撤回边界。每次只创建一轮独立的调度预算。
+ * @param mode 用例名称，未知值直接失败。
+ */
+void BudgetCase(const std::string &mode) {
+    GenerationBudget room({2, 128}, 4, 1024, 4, 512, 0, std::nullopt, {}, std::nullopt, {2, 4});
+    if (mode == "budget_independent") {
+        room.Debit(0, 256, 256, true, 256, 0);
+        room.Debit(0, 512, 512, true, 512, 1);
+        const auto left = room.Available();
+        Check(!left.pages && left.slots == 2 && left.stateSlots == 2 && left.tokens == 256, "bad shared limits");
+    } else if (mode == "budget_growth" || mode == "budget_withdraw") {
+        room.Hold(127, 0);
+        room.Debit(127, 1, 130, false, 0, 0);
+        Check(room.Eligible(1) == std::vector<bool>{false, true} && room.Continuation(128, 0, 0, 0) == 128,
+              "growth must protect only from newcomers");
+        if (mode == "budget_withdraw") {
+            room.Withdraw(127, 1, 130, 0, 0, 0);
+            Check(room.Available().tokens == 1024 && room.Available().slots == 3 &&
+                  room.Eligible(1) == std::vector<bool>{true, true}, "incorrect growth withdrawal");
+        }
+    } else if (mode == "budget_tail") {
+        room.Hold(129, 0);
+        Check(room.Continuation(129, 400, 0, 0) == 127, "unused tail lost");
+    } else if (mode == "budget_depleted") {
+        room.Hold(256, 0);
+        Check(room.Continuation(256, 0, 0, 0) == 0, "cross-rank continuation");
+        Refused([&] { room.Debit(256, 1, 300, false, 0, 0); });
+    } else if (mode == "budget_planned") {
+        room.HoldPlanned(128, 129, 0);
+        Check(room.Eligible(1) == std::vector<bool>{false, true}, "lost planned range");
+    } else if (mode == "budget_missing") {
+        Refused([&] { room.Hold(128); });
+    } else if (mode == "budget_rank") {
+        Refused([&] { room.Debit(0, 1, 1, true, 1, 2); });
+    } else if (mode == "budget_capacity") {
+        Refused([] { GenerationBudget bad({2, 128}, 2, 512, 2, 512, 0, {}, {}, {}, {3, 4}); });
+    } else if (mode == "budget_ready") {
+        Refused([&] { room.RefreshReady(1); });
+    } else if (mode == "budget_shrink") {
+        room.Hold(128, 0);
+        Check(room.Allowance(0, room.Available(), 400, 0, true) == 128, "oversized first chunk");
+        room.Debit(0, 128, 400, true, 400, 0);
+        room.Withdraw(0, 128, 400, 400, 0, 0);
+        Check(room.Eligible(1) == std::vector<bool>{true, true} && room.Available().slots == 2,
+              "withdrawal returned held slot");
+    } else if (mode == "budget_generation" || mode == "budget_misroute") {
+        CheckAdmission(mode == "budget_misroute");
+    } else {
+        throw std::invalid_argument("unknown budget case");
+    }
+}
+
 /** 不访问 GPU，使用正式编解码器检查本卡与空闲卡的独立身份。 */
 void Host(const std::string &mode) {
+    if (mode.rfind("budget_", 0) == 0) {
+        BudgetCase(mode);
+        std::cout << "HOST " << mode << " OK\n";
+        return;
+    }
+
     ExecutorCommand a{ExecutorOp::ExecuteBatch, {{1}, 1}};
     a.count = 3;
     a.step = 1;
@@ -128,6 +263,18 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
         const auto reply = group.ExecuteExpertControlAsync(std::nullopt, end).get();
         Check(!reply.usage.slots && !reply.usage.pages, "unreleased automatic owner");
     }
+
+    // 仅有一张卡可接收首块时，轮转和负载策略都必须遵守同一份候选范围。
+    ExecutorCommand masked{ExecutorOp::BeginRequest, {{22}, 1}};
+    masked.capacity = 8;
+    masked.prompt = {3, 5};
+    masked.expertEligible.assign(world, false);
+    Refused([&] { group.ExecuteExpertControlAsync(std::nullopt, masked).get(); });
+    masked.expertEligible.back() = true;
+    Check(group.ExecuteExpertControlAsync(std::nullopt, masked).get().expertOwner == world - 1, "bad masked owner");
+    ExecutorCommand release{ExecutorOp::EndRequest, masked.key};
+    release.reason = FinishReason::CANCELLED;
+    Check(!group.ExecuteExpertControlAsync(std::nullopt, release).get().usage.slots, "masked owner leaked");
 
     std::vector<RequestKey> keys(world);
     for (uint32_t i = 0; i < world; ++i) {

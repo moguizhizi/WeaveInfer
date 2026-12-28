@@ -11,7 +11,10 @@ from run_qwen35_moe_generate import REQUEST
 
 DEVICES = {"packed": 2, "mixed": 2, "split": 2, "ep4": 4}
 HOST = ("mixed", "idle", "all_idle", "duplicate", "small", "wrong_rank", "wrong_width", "truncated",
-        "idle_tail", "ordinary", "stale", "remote_reject")
+        "idle_tail", "ordinary", "stale", "remote_reject",
+        "budget_independent", "budget_growth", "budget_withdraw", "budget_tail", "budget_depleted",
+        "budget_planned", "budget_missing", "budget_rank", "budget_capacity", "budget_ready", "budget_shrink",
+        "budget_generation", "budget_misroute")
 BAD = ("missing", "duplicate", "misroute", "position", "round", "shape", "token", "nan", "wrong",
        "leak", "missing_done", "double_done")
 
@@ -122,7 +125,7 @@ def fixture(directory, case, row):
 
 
 def probe(args, directory, row, *, peer=False):
-    """/** 主机路径只处理协议，设备路径使用正式进程组和本地权重目录。 */"""
+    """/** 主机路径检查协议、按卡预算和调度，设备路径使用正式进程组和本地权重目录。 */"""
     name = row["case"]
     build = args.build.resolve()
     cmd = [str(build / "weaveinfer_expert_group_check")]

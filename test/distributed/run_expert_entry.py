@@ -21,13 +21,15 @@ BAD_FLAGS = {"graph": (("--cuda-graph",), "Eager EP"), "invariant": (("--batch-i
              "prefix": (("--prefix-cache", "true"), "prefix cache"), "mtp": (("--mtp", "1"), "GPU executor")}
 BAD_REPORT = {"policy": "topology or routing", "attention": "topology or routing", "count": "topology or routing",
               "members": "expert capabilities", "stats": "resident load telemetry"}
-LOAD = ("idle_peer", "balanced", "empty", "limit", "overflow", "drift", "pressure", "bad_tp")
+VALID_LOAD = ("idle_peer", "balanced", "limit", "multi_pool", "both_full", "rank_empty")
+LOAD = VALID_LOAD + ("empty", "overflow", "root_over", "drift", "pressure", "bad_tp")
 
 
 def load_check(name, row):
-    """/** 直接验证公开解析器。只有专家模式允许有空闲卡，整体活动页也不得超过准入总量。 */"""
+    """/** 直接验证公开解析器。专家模式逐卡检查占用范围，普通 TP 仍须等量。 */"""
     first, second = {"idle_peer": (0, 2), "balanced": (3, 3), "empty": (0, 0),
-                     "limit": (4, 12), "overflow": (8, 9)}.get(name, (1, 3))
+                     "limit": (4, 12), "multi_pool": (8, 9), "both_full": (16, 17), "rank_empty": (0, 17),
+                     "overflow": (8, 18), "root_over": (17, 0)}.get(name, (1, 3))
     previous = dict(workers=[dict(total_pages=16), dict(total_pages=17)])
     pages = (16, 18 if name == "drift" else 17)
     workers = [dict(rank=i, total_pages=n, free_pages=n - used)
@@ -38,11 +40,11 @@ def load_check(name, row):
         actual = validate_load(value, 2, previous=previous, resident_limit=16, running=True,
                                expert_parallel=name != "bad_tp")
     except RuntimeError as exc:
-        if name in ("idle_peer", "balanced", "limit"):
+        if name in VALID_LOAD:
             raise
         row["reason_detected"] = str(exc)
         return
-    if name not in ("idle_peer", "balanced", "limit") or actual["workers"] != workers:
+    if name not in VALID_LOAD or actual["workers"] != workers:
         raise ValueError("incorrect active page report")
 
 

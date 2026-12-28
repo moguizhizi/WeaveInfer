@@ -557,6 +557,10 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --expert-native-only ]]; then
+    shift
+    name=expert_native
+    runner=run_expert_native.py
 elif [[ ${1:-} == --expert-concurrency-only ]]; then
     shift
     name=expert_concurrency

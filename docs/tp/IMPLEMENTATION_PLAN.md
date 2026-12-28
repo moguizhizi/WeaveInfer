@@ -2593,3 +2593,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../tools/src/tp_generate.cpp)把同一副本的有序设备快照传给[公共选择器](../../include/distributed/startup_schedule.h)。每张卡按自身型号和总显存分别选档，再分别取并发数与每轮预算的最小值。独立副本各自计算。显式配置优先，硬件初值仍须通过本组各卡实际加载和预热。
 - [C++ 生成流程](../../src/distributed/process_generation.cpp)加载后核对一个最小 Prefill 块和其余槽各一步 Decode 的总预算。若要重算，协调器记录执行器要求的最小块长，先调整自动项，再按原设备重建。后续工作区不足时不越过这个下限。显式参数冲突或重复报告相同缺口时停止重试。
 - [Python 服务适配](../../tools/weaveinfer/qwen3_process_chat.py)按回执顺序核对调整原因、组内进程身份和最低预算，不从错误字符串解析块长。推理轮次不新增状态查询。后台入口 --replica-schedule-only 分别覆盖 [C++ 选择](../../project/TODO.md#tp-04ae2a)、[模拟应答](../../project/TODO.md#tp-04ae2b)和[启动实测](../../project/TODO.md#tp-04ae2c)。
+
+<a id="mtp-rounds"></a>
+
+### 7.111 常驻多请求的预测预算与逐卡恢复
+
+- [C++ 调度器](../../src/distributed/generation_round.cpp)沿用先基本计算、再追加预测的顺序。开启进度诊断时，按请求记录每次追加 K 个验证位置后的余额。普通批次、重算首块与归还期间的独立续算均先报告基本任务。提交前撤回按完整宽度退账，执行后拒绝候选只修正保留位置。
+- [C++ 协调入口](../../tools/src/tp_generate.cpp)把预测事件写入现有诊断流。记录不增加 Worker 指令或 GPU 同步。[主机检查](../../test/distributed/mtp_budget_check.cpp)用同一请求的余额差核对下发的候选数，整批再核对提交总量。
+- [Python 后台检查](../../test/distributed/run_mtp_rounds.py)使用 --mtp-rounds-only。按会话内序号、UUID、上下文和生成步关联预算、实际提交与各卡保留记录。逐请求确认真实输入、接受前缀和缓存位置，对照同一常驻会话的独立和并发输出。分别记录[模拟判读](../../project/TODO.md#tp-04ap1b)与[正式设备对照](../../project/TODO.md#tp-04ap1c)。

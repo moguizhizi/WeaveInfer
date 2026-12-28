@@ -1087,6 +1087,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AO7b](#tp-04ao7b) | [稠密单卡 MTP 逐层对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-cache-evidence) | 正式生成入口已接入 | 待运行 0/3 | 未验收 | 对齐真实有效前缀，单列回退及后续推进的覆盖范围 |
 | [TP-04AP1](#tp-04ap1) | [18.4 基本解码优先](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget) | 公共调度先安排基本解码再追加候选，待验证 | 待验证 | 未验收 | 多个请求竞争预算时，MTP 额外预测不得挤占其他请求的基本解码额度 |
 | [TP-04AP1a](#tp-04ap1a) | [预测调度的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-scheduler-budget) | 已接入 C++ 检查与 Python 启动器 | 待编译运行 0/24 | 未验收 | 核对基本解码、预算边界、页预留、撤回与按轮恢复 |
+| [TP-04AP1b](#tp-04ap1b) | [多请求预测扣账与保留位置判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-rounds) | 已接入 Python 记录核对 | 模拟 34/34 | 验收成功 | 只检查合成记录中请求、预算、验证和各卡缓存的对应关系 |
+| [TP-04AP1c](#tp-04ap1c) | [并发解码与预测恢复](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-rounds) | 正式常驻会话已接入 6 项设备对照 | 待编译及 GPU 验证 | 未验收 | TP1、TP2、TP4 三请求竞争，分别验证 3 和 5 个位置下的真实扣账、逐卡截断和恢复生成 |
 | [TP-04AP2](#tp-04ap2) | [18.4 本轮预算不足时的普通 Decode 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 单请求和连续批处理按剩余额度缩小 K 或回退，待验证 | 待验证 | 未验收 | 先缩小预测数量，只够基本解码时执行一步普通 Decode，基本解码也无法执行时暂缓 |
 | [TP-04AP2a](#tp-04ap2a) | [18.4 普通 Decode 后自动恢复 MTP](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 稠密执行器已按各卡确认的历史就绪上限恢复预测 | 待验证 | 未验收 | 每轮重新评估资源，预测状态与当前请求进度对齐后才能恢复 MTP |
 | [TP-04AP2b](#tp-04ap2b) | [18.4 解码方式切换时的生成连续性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 两条生成入口已按保留长度续算，待模型联调 | 待验证 | 未验收 | 核对输入、缓存进度和采样状态连续，切换不改变请求阶段或用户配置 |
@@ -5228,6 +5230,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ap1a"></a>
 
 **TP-04AP1a｜预测调度的主机检查**　通过 --mtp-budget-only 检查启动下限、额外验证的真实扣账、提交前撤回、多卡额度交集、单请求及连续批处理的输出连续性。检查器使用确定的模拟回执，GPU 候选计算和缓存恢复仍须独立验收。
+
+<a id="tp-04ap1b"></a>
+
+**TP-04AP1b｜多请求预测扣账判读**　[后台用例](../test/distributed/run_mtp_rounds.py)分别修改请求序号、预测扣账前后余额、实际提交宽度、候选、保留区间、广播和缓存位置。核对目录 20261228T155304Z_mtp_rounds_046e0c95 中的原始记录和判定原因。合成数据不代表多卡已经实际完成验证。
+
+<a id="tp-04ap1c"></a>
+
+**TP-04AP1c｜并发解码与预测恢复**　同一副本内对照三个贪心请求的独立与并发输出。每轮只允许 3 个位置时，三请求同批 Decode 必须各执行一步。允许 5 个位置时，要求看到三个请求同批执行，其中至少一项追加验证且至少一项保持普通 Decode。两种情况均须看到上述普通解码请求后来恢复预测，逐步核对设备输入、有效前缀、主模型页数、预测位置和实际交付。推理错误、缺少同批或恢复证据均不得通过。
 
 <a id="tp-04ap2"></a>
 

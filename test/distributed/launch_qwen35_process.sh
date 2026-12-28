@@ -329,6 +329,10 @@ elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --forward-plan-only ]]; then
+    shift
+    name=forward_plan
+    runner=run_forward_plan.py
 elif [[ ${1:-} == --worker-sum-only ]]; then
     shift
     name=worker_sum

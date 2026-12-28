@@ -2800,3 +2800,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [请求调度](../../src/distributed/generation_round.cpp) 生成能容纳最小合法首块的卡列表，[通信线程](../../src/distributed/process_group.cpp) 仅在其中按负载或轮转选取。控制线程核对归属回执再按实际卡容量缩小首块。撤回仅退还未提交的计算，抢占试算只对同卡缺口记入可用页，确认归还后重新建账。选卡列表留在协调进程内。
 - Python [负载校验](../../tools/weaveinfer/tp_load.py) 对照每卡初始容量检查空闲页，允许专家组总占用超过最小单卡容量。普通 TP 仍核对等量占用。CUDA C++ 模型前向及 NCCL 专家通信不变。
 - [Python 检查入口](../../test/distributed/run_expert_group.py) 沿用 `--expert-group-only`，主机增加 13 个 C++ 预算和调度用例，设备路径验证候选选卡。用 `--expert-entry-only` 单独验证 Python 入口与报告。
+
+<a id="tp-moe-ep-concurrency"></a>
+
+### 7.135 单协调器并发文本提交与专家组 HTTP 接入
+
+- Python [文本入口](../../tools/weaveinfer/process_tp.py) 在 Qwen3.5 稠密或 MoE 执行器声明多请求能力后，分别保护输入分词、增量解码和最终解码。等待原生回执、消费流及回收线程时均不持有分词器锁。解码进度、队列与取消信号由单个流持有，旧单请求协议保留整次调用的互斥。
+- Python [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py) 将同一专家组的请求按各自 UUID 和截止时间直接转交。C++ 协调器负责选卡和生成计划，CUDA C++ 与 NCCL 的设备执行路径保持原有职责。
+- [并发回归](../../test/distributed/run_expert_concurrency.py) 通过 `--expert-concurrency-only --fixtures-only` 启动，覆盖单卡稠密和 MoE EP2、EP4 文本请求。HTTP 用例在环回地址验证 JSON、SSE、取消和并发限制。模拟进程收到两项后才逆序回复，第二项先收尾后核对第一项的占页。未执行设备计算。

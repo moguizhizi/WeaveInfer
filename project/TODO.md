@@ -412,6 +412,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e14](#tp-04c4e14) | [专家组服务启动及退出](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-entry) | 已接 serve、server 入口 | 待编译及 GPU 验证 | 未验收 | 逐卡加载、服务直接提交能力、路由和关停确认，不含 HTTP 并发 |
 | [TP-04C4e15](#tp-04c4e15) | [专家组独立页池负载判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-budget) | 已补每卡独立上限检查 | 25/25 模拟通过 | 验收成功 | 只验 Python 入口及逐卡报告，包含各卡同时满载和单卡超限 |
 | [TP-04C4e16](#tp-04c4e16) | [逐卡预算主机调度](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-budget) | 已补 C++ 预算及双请求调度用例 | 待编译及主机验证 | 未验收 | 核对独立限额、增长保护、撤回、分块、归属回执及两轮生成 |
+| [TP-04C4e17](#tp-04c4e17) | [同一协调器的并发文本提交](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-concurrency) | Python 已拆分分词和生成等待 | 12/12 模拟通过 | 验收成功 | 单卡稠密、MoE 专家组 EP2 和 EP4，同步、流式、混合提交及逆序输出 |
+| [TP-04C4e18](#tp-04c4e18) | [专家组 HTTP 并发与独立取消](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-concurrency) | Python 已接真实本机 HTTP 服务和模拟进程 | 8/8 模拟通过 | 验收成功 | EP2、EP4 直接提交、SSE、限流、取消、逐卡负载及乱序收尾 |
+| [TP-04C4e19](#tp-04c4e19) | [专家组实际并发组批与状态归属](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-concurrency) | 已接多请求服务入口 | 待编译及 GPU 验证 | 未验收 | 同一常驻组并发生成，核对按卡绑定、组批、逐请求结果和回收 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2481,6 +2484,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e16"></a>
 
 **TP-04C4e16｜逐卡预算主机调度**　[主机检查](../test/distributed/expert_group_check.cpp) 的 13 个预算用例包括正式控制器在模拟回执下两卡各占两页、按请求交付、归还，以及误选满卡时拦截批次。
+
+<a id="tp-04c4e17"></a>
+
+**TP-04C4e17｜同一协调器的并发文本提交**　[文本回归](../test/distributed/run_expert_concurrency.py) 记录 `20261228T185228Z_expert_concurrency_81195e2d`。每组分别覆盖同步、双流、两种混合顺序。第二个请求须先独立完成，逐项检查文本与已归还的页。仅使用模拟计算。
+
+<a id="tp-04c4e18"></a>
+
+**TP-04C4e18｜专家组 HTTP 并发与独立取消**　[服务回归](../test/distributed/run_expert_concurrency.py) 同次记录中 8 项通过本机 HTTP 连接，模拟原生进程先收到两个不同 UUID，逆序结束。覆盖两种路由配置，不验证实际选卡策略。
+
+<a id="tp-04c4e19"></a>
+
+**TP-04C4e19｜专家组实际并发组批与状态归属**　[逐卡预算](#tp-04c4e11) 和 [公共生成流程](#tp-04c4e10) 的联合设备验证。模拟进程应答仅检查服务层。
 
 <a id="tp-04c5"></a>
 

@@ -729,7 +729,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S7](#tp-04s7) | [Worker 崩溃时停止受影响 TP 组](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 停止故障组接单、提交和使用不完整的分片结果 |
 | [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对受影响的通信组协调中止，依赖该通信的任务停止 |
 | [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
-| [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
+| [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 协调器失联已隔离，待 Worker 组与实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
+| [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
+| [TP-04S10b](#tp-04s10b) | [普通 DP 故障改造兼容性](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | 入口、路由和会话回归 | 148/148 后台模拟通过 | 验收成功 | 仅身份、取消、准入、时限和既有 DP 适配，不含 GPU |
 | [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密单卡已接在途取消与时限，故障和多卡反馈待补 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
@@ -939,18 +941,18 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AS2](#tp-04as2) | [19.2 未对外输出的 Prefill 重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认输入完整且尚未输出后才可从头重算，旧代次收尾与重算资格的衔接待细化 |
 | [TP-04AS3](#tp-04as3) | [19.2 Decode 中断反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 终止受影响的生成并明确报错，不重复发送已返回内容 |
 | [TP-04AS4](#tp-04as4) | [19.2 收尾请求的故障清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 保留原结束原因，按卡核实回收结果，清理失败独立记录 |
-| [TP-04AS5](#tp-04as5) | [19.2 故障期间的新请求路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 优先选择健康副本，无可用副本时明确返回服务不可用 |
+| [TP-04AS5](#tp-04as5) | [19.2 故障期间的新请求路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 普通 DP 已剔除失联副本，待原生故障验证 | [模拟通过](#tp-04s10a) | 未验收 | 优先选择健康副本，无可用副本时明确返回服务不可用 |
 | [TP-04AS6](#tp-04as6) | [19.2 恢复期间的取消和超时](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 沿用原请求的取消关系及超时时限，已经终止的请求不再调度 |
 | [TP-04AS7](#tp-04as7) | [19.2 重建最终失败时结束等待](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 向仍依赖故障组的保留请求报告失败，继续隔离未核实的资源 |
 | [TP-04AS8](#tp-04as8) | [19.2 运行中请求的透明恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论如何从中断位置继续生成，首版不承诺恢复 Decode |
 | [TP-04AS9](#tp-04as9) | [19.2 已接收请求的跨副本迁移](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论故障组已有请求能否转交健康副本 |
-| [TP-04AT1](#tp-04at1) | [19.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 现有 Python 服务监督协调进程，失联副本立即停止接单 |
-| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 旧协调进程及 Worker 全部退出且所需资源安全后才允许重建 |
+| [TP-04AT1](#tp-04at1) | [19.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已监听连接和组长退出 | [模拟通过](#tp-04s10a) | 未验收 | 现有 Python 服务监督协调进程，失联副本立即停止接单 |
+| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已接入会话回收，待 TP4 与异常清理核验 | [模拟通过](#tp-04s10a) | 未验收 | 旧协调进程及 Worker 全部退出且所需资源安全后才允许重建 |
 | [TP-04AT3](#tp-04at3) | [19.3 新会话与副本重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | Python 服务创建新会话和协调进程，新协调进程按原配置创建全部 Worker |
 | [TP-04AT4](#tp-04at4) | [19.3 副本就绪后恢复路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 新协调进程确认全组就绪，Python 服务核对新会话应答后恢复路由 |
 | [TP-04AT5](#tp-04at5) | [19.3 协调进程自动重启上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 每次失败先清理，达到上限后停止重启、保持隔离并上报 |
-| [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
-| [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 原队列、Prefill、Decode 和发送中断时结果不明的请求明确报错，禁止自动重发 |
+| [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 未发送预约可改派，待恢复等待分支 | [模拟通过](#tp-04s10a) | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
+| [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已报中断且不重发，待原生分阶段验证 | [模拟通过](#tp-04s10a) | 未验收 | 原队列、Prefill、Decode 和发送中断时结果不明的请求明确报错，禁止自动重发 |
 | [TP-04AT8](#tp-04at8) | [19.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已确认，待实现 | 待验证 | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
 | [TP-04AT9](#tp-04at9) | [19.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
 | [TP-04AT10](#tp-04at10) | [19.3 协调进程热备](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估备用协调进程接管故障副本的条件 |
@@ -3573,6 +3575,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s10"></a>
 
 **TP-04S10｜健康独立副本持续服务**　使用没有共享故障依赖的两个副本。分别在一个副本发生 [Worker 组故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery)和[协调进程崩溃](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)时，核对另一副本的进程身份、接单和生成结果，确认它无需重启或等待故障副本恢复。
+
+<a id="tp-04s10a"></a>
+
+**TP-04S10a｜普通 DP 故障隔离和请求去向**　2026-12-28 的 `20261228T045749Z_dp_isolation_4e2292de` 使用独立模拟进程和本机套接字，检查 TP2 组回收、三种路由、撤销和超时、JSON 与 SSE 中断、断连时仍存活的进程、全部失联与正常停服。核对实际生成内容、调度身份和原生模拟端接收次数。没有验证 GPU 资源归还。
+
+<a id="tp-04s10b"></a>
+
+**TP-04S10b｜普通 DP 故障改造兼容性**　2026-12-28 的 `20261228T045749Z` 至 `20261228T045750Z` 后台报告覆盖身份、HTTP 取消、准入、时限和三组既有 DP 测试，核对副本选择、停止和队列记账。按模拟范围记录，原生验收单列。
 
 <a id="tp-04s11"></a>
 

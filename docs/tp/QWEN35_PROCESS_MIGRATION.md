@@ -142,7 +142,7 @@ flowchart TD
 <details>
 <summary>迁移对照：现有服务入口与工作进程的启动关系</summary>
 
-Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:493](../../tools/weaveinfer/process_tp.py#L493)和 [HTTP 服务 qwen3_process_server.py:890](../../tools/weaveinfer/qwen3_process_server.py#L890)，无需额外启动一个 Python 服务进程。
+Qwen3.5 的 HTTP 服务复用现有[服务入口 process_tp.py:493](../../tools/weaveinfer/process_tp.py#L493)和 [HTTP 服务 qwen3_process_server.py:898](../../tools/weaveinfer/qwen3_process_server.py#L898)，无需额外启动一个 Python 服务进程。
 
 Qwen3.5 复用普通 TP 的协调器。现有 Python 会话[启动协调进程 qwen3_process_session.py:238](../../tools/weaveinfer/qwen3_process_session.py#L238)，协调器[启动进程组 tp_generate.cpp:690](../../tools/src/tp_generate.cpp#L690)，由进程组[按设备创建 GPU 工作进程 process_group.cpp:1034](../../src/distributed/process_group.cpp#L1034)。
 
@@ -480,7 +480,7 @@ Python 服务进程负责客户端连接、请求提交、取消转发和结果�
 
 | 标识 | 谁生成、何时生成 | 用途与有效范围 |
 | --- | --- | --- |
-| 外部请求 ID（字符串） | 保留现有 HTTP 机制。客户端可通过 [X-Request-ID 指定 qwen3_process_server.py:791](../../tools/weaveinfer/qwen3_process_server.py#L791)，未提供时由[服务入口生成 qwen3_process_server.py:284](../../tools/weaveinfer/qwen3_process_server.py#L284) | 供客户端关联请求、响应和查询。请求排队或执行期间，服务入口[拒绝重复的外部 ID qwen3_process_server.py:292](../../tools/weaveinfer/qwen3_process_server.py#L292)。请求结束后允许复用 |
+| 外部请求 ID（字符串） | 保留现有 HTTP 机制。客户端可通过 [X-Request-ID 指定 qwen3_process_server.py:799](../../tools/weaveinfer/qwen3_process_server.py#L799)，未提供时由[服务入口生成 qwen3_process_server.py:285](../../tools/weaveinfer/qwen3_process_server.py#L285) | 供客户端关联请求、响应和查询。请求排队或执行期间，服务入口[拒绝重复的外部 ID qwen3_process_server.py:293](../../tools/weaveinfer/qwen3_process_server.py#L293)。请求结束后允许复用 |
 | 内部请求 ID（128 位 UUID v4） | 服务入口在请求通过校验后、选择副本和入队之前独立生成一次，客户端不能指定 | 从接收请求到资源回收完成，同一请求跨进程、跨副本沿用同一个 UUID。每次新提交都生成新 UUID，C++ 内部用固定 16 字节的二进制表示 |
 
 <a id="fig-request-id"></a>
@@ -1147,8 +1147,8 @@ sequenceDiagram
 
 | 取消入口 | 已确认的目标定位规则 | 现有普通 TP 服务行为 |
 | --- | --- | --- |
-| [普通聊天断连取消](../../project/TODO.md#tp-04s2) | 优先通过中断本次 HTTP 请求取消。Python 服务入口核对该 HTTP 请求绑定的原请求对象，使用该对象绑定的内部 UUID。即使外部 ID 已被新请求复用，也不得改用新请求的 UUID | [流式断连 qwen3_process_server.py:694](../../tools/weaveinfer/qwen3_process_server.py#L694)和[非流式断连 qwen3_process_server.py:806](../../tools/weaveinfer/qwen3_process_server.py#L806)均传入原请求对象，取消前[校验对象身份 qwen3_process_server.py:391](../../tools/weaveinfer/qwen3_process_server.py#L391) |
-| [客户端主动取消](../../project/TODO.md#tp-04s3) | 必须唯一确定本次提交。外部 ID 存在复用歧义时，须额外提供能区分两次提交的标识。缺失、失配或无法确认目标时，不向引擎发送取消指令 | [现有 DELETE 接口 qwen3_process_server.py:753](../../tools/weaveinfer/qwen3_process_server.py#L753)核对提交标识，旧客户端仅凭已复用的外部 ID 取消时返回 409 |
+| [普通聊天断连取消](../../project/TODO.md#tp-04s2) | 优先通过中断本次 HTTP 请求取消。Python 服务入口核对该 HTTP 请求绑定的原请求对象，使用该对象绑定的内部 UUID。即使外部 ID 已被新请求复用，也不得改用新请求的 UUID | [流式断连 qwen3_process_server.py:702](../../tools/weaveinfer/qwen3_process_server.py#L702)和[非流式断连 qwen3_process_server.py:814](../../tools/weaveinfer/qwen3_process_server.py#L814)均传入原请求对象，取消前[校验对象身份 qwen3_process_server.py:396](../../tools/weaveinfer/qwen3_process_server.py#L396) |
+| [客户端主动取消](../../project/TODO.md#tp-04s3) | 必须唯一确定本次提交。外部 ID 存在复用歧义时，须额外提供能区分两次提交的标识。缺失、失配或无法确认目标时，不向引擎发送取消指令 | [现有 DELETE 接口 qwen3_process_server.py:761](../../tools/weaveinfer/qwen3_process_server.py#L761)核对提交标识，旧客户端仅凭已复用的外部 ID 取消时返回 409 |
 
 确认目标后，Python 服务入口将取消事件与该 UUID 绑定。C++ 请求生命周期管理模块按[状态修改权限](#request-state-authority)和[结束原因裁决规则](#finish-reason-priority)处理。取消不代表 GPU 已停止访问或资源已归还，仍须遵循[请求收尾规则](#nonblocking-cleanup)。两条路径见[图 21](#fig-cancel-target)。
 
@@ -1452,7 +1452,7 @@ flowchart TD
 
 确认最低 KV 页需求超过副本上限时，服务[返回 HTTP 400 并提示缩短输入](#kv-rejection-next)。暂时缺页时继续按预算调度。全部调度事项见 [TP-04L](../../project/TODO.md#tp-04l)。
 
-**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:538](../../tools/weaveinfer/util.py#L538)。[入口检查 qwen3_process_server.py:294](../../tools/weaveinfer/qwen3_process_server.py#L294)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:557](../../tools/weaveinfer/qwen3_process_server.py#L557)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
+**迁移对照。** 进程后端的 HTTP 服务按[未结束请求总数](#entry-request-limit)限流，使用 [`--tp-max-inflight-requests` 配置上限，见 util.py:538](../../tools/weaveinfer/util.py#L538)。[入口检查 qwen3_process_server.py:295](../../tools/weaveinfer/qwen3_process_server.py#L295)通过后，支持并发协议的普通 TP 会话[直接转发 qwen3_process_server.py:565](../../tools/weaveinfer/qwen3_process_server.py#L565)。未迁移的旧会话和副本池保留原有等待队列与预约限制。Qwen3.5 稠密单卡的 C++ 控制线程已接入[副本等待队列](IMPLEMENTATION_PLAN.md#generation-queue)，仍需接入多请求组批。
 
 <a id="continuous-batching"></a>
 
@@ -3240,7 +3240,7 @@ flowchart TD
 
 **同一推理副本内，A 的生成过程不得阻塞 B 的提交、接收和调度。** B 通过入队检查后，即使本轮资源不足也能进入等待队列。何时加入计算批次由调度器决定。见[图 62](#fig-session-concurrency)。
 
-普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:507](../../tools/weaveinfer/qwen3_process_session.py#L507)后释放提交锁，由[连接读线程 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:557](../../tools/weaveinfer/qwen3_process_server.py#L557)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
+普通 TP 常驻会话协商并发能力后，Python 在[提交生成请求 qwen3_process_session.py:537](../../tools/weaveinfer/qwen3_process_session.py#L537)后释放提交锁，由[连接读线程 tp_session_io.py:107](../../tools/weaveinfer/tp_session_io.py#L107)按序号和 UUID 分发应答。C++ [服务线程接收命令 tp_service_io.h:148](../../tools/src/tp_service_io.h#L148)，取消事件可独立到达。[HTTP 入口 qwen3_process_server.py:565](../../tools/weaveinfer/qwen3_process_server.py#L565)可直接转发新请求。Qwen3.5 稠密单卡由[控制线程 tp_generation_queue.h:174](../../tools/src/tp_generation_queue.h#L174)处理已到达的生成和取消事件，按[首次入队序号 process_generation.cpp:309](../../src/distributed/process_generation.cpp#L309)选择队首。兼容协议仍逐次执行。详见[步间交接范围](IMPLEMENTATION_PLAN.md#generation-queue)。
 
 1. **保留常驻进程和模型权重。** 同一副本复用已启动的 C++ 协调进程、GPU Worker 和已加载权重。普通请求结束时只[回收该请求的资源](#request-kv-cleanup)。见 [TP-04L3q](../../project/TODO.md#tp-04l3q)。
 2. **Python 会话允许连续提交。** Python 等待或转发 A 的结果期间，仍可向同一副本提交 B。取消覆盖整次生成的互斥锁，保留消息读写和共享数据所需的同步保护。见 [TP-04L3r](../../project/TODO.md#tp-04l3r)。
@@ -3693,7 +3693,7 @@ flowchart TD
 4. **大规模数据优先传引用。** 可通过共享内存、数据引用或[位置映射](#fig-decode-mapping)访问已有数据时，避免逐轮重复序列化。例如，下一轮 Decode 可引用 GPU 已持有的采样结果。见 [TP-04Q15](../../project/TODO.md#tp-04q15)。
 5. **保留第一条链路改用二进制编码的能力。** 后续可根据性能测试评估是否替换 JSON，保持请求和结果的业务语义不变。
 
-Python 常驻会话协商并发能力后使用[长度前缀和 UTF-8 JSON 发送请求 tp_session_io.py:37](../../tools/weaveinfer/tp_session_io.py#L37)，并[读取 JSON 应答 tp_session_io.py:101](../../tools/weaveinfer/tp_session_io.py#L101)。[取消帧 tp_session_io.py:56](../../tools/weaveinfer/tp_session_io.py#L56)携带原命令序号和请求 UUID，旧版保留[独立取消数据报 qwen3_process_session.py:165](../../tools/weaveinfer/qwen3_process_session.py#L165)。对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:249](../../src/distributed/process_group.cpp#L249)消息。
+Python 常驻会话协商并发能力后使用[长度前缀和 UTF-8 JSON 发送请求 tp_session_io.py:43](../../tools/weaveinfer/tp_session_io.py#L43)，并[读取 JSON 应答 tp_session_io.py:107](../../tools/weaveinfer/tp_session_io.py#L107)。[取消帧 tp_session_io.py:62](../../tools/weaveinfer/tp_session_io.py#L62)携带原命令序号和请求 UUID，旧版保留[独立取消数据报 qwen3_process_session.py:165](../../tools/weaveinfer/qwen3_process_session.py#L165)。对外的 DELETE 入口及响应见[取消接口设计](#cancel-interface-details)。协调器与 Worker 通过二进制消息头和消息体[发送 process_group.cpp:217](../../src/distributed/process_group.cpp#L217)及[接收 process_group.cpp:249](../../src/distributed/process_group.cpp#L249)消息。
 
 <a id="fig-ipc-encoding"></a>
 

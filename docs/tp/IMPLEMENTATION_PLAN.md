@@ -1904,3 +1904,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 入口](../../tools/weaveinfer/qwen3_process_server.py)在副本选择前交接本次 UUID。直接调用[副本池](../../tools/weaveinfer/process_dp.py)时由预约入口在选卡前分配。池内调度序号、各副本的协议序号均与 UUID 独立。重复活动 UUID 不推进轮转游标。同一预约只允许一个调用者消费。
 - [Python TP 适配](../../tools/weaveinfer/process_tp.py)把预约标识传给普通生成和流式生成。[并发会话](../../tools/weaveinfer/tp_session_io.py)把同一标识交给 [C++ 协调器](../../tools/src/tp_service_io.h)，取消按会话序号与 UUID 一起匹配。旧版不支持复用协议的会话仍按原数据报路径执行。
 - [Python 模拟协调进程](../../test/distributed/test_qwen3_session.py)记录真实套接字中的生成与取消请求。使用 `--dp-identity-only --fixtures-only` 运行[身份回归](../../project/TODO.md#tp-04ta)，[空闲副本和旧入口](../../project/TODO.md#tp-04tb)另测。未更改 GPU 前向或采样。
+
+<a id="dp-isolation"></a>
+
+### 7.33 普通 DP 协调进程失联与请求隔离
+
+对应[协调进程故障恢复](QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。普通 DP 保留各自的协调器和 GPU 组，单个连接失效时其余副本继续服务。
+
+- [Python 副本池](../../tools/weaveinfer/process_dp.py)使用一个服务线程观察各会话的连接事件，停服时主动唤醒退出。[会话适配](../../tools/weaveinfer/qwen3_process_session.py)检查组长退出、连接挂断和[唯一读者](../../tools/weaveinfer/tp_session_io.py)的失败状态，检测不消费应答，也不提前回收组长。失联后撤销本地前缀目录和路由资格，等调用者归还执行位后在调度锁外清理进程组。断连和清理完成分别记录。
+- [Python 服务](../../tools/weaveinfer/qwen3_process_server.py)向失联副本上结果不明的请求返回 503，已开始的 SSE 流只补中断事件。副本池仅改派尚未取得执行位的预约，保留 UUID、时限和取消关系。无独立健康副本时停止接单。故障检测与改派均在入口侧，原生 C++ 调度与 GPU 计算保持原路径。
+- [Python 故障回归](../../test/distributed/run_dp_isolation.py)使用 `--dp-isolation-only --fixtures-only`，覆盖进程退出、套接字断连、清理、改派和实际客户端输出。见[故障模拟](../../project/TODO.md#tp-04s10a)与[兼容回归](../../project/TODO.md#tp-04s10b)。独立 Worker 故障、原生资源确认及重建验收另列。

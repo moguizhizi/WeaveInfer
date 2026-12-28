@@ -44,6 +44,7 @@ struct ProcessGroupOptions {
     std::string startupModelType; ///< 允许异步预读的执行器注册键，空值表示等待正式加载。
     std::string startupModelDir;  ///< 与注册键一起传给本组及重建组的本地快照绝对路径。
     bool graphPadding = true; ///< 普通执行器仅可向上补齐到所有卡都确认隔离的规格。关闭后只精确选图。
+    bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -208,6 +209,22 @@ public:
      * @return 本卡确认的快照。请求不存在或代次不匹配由 RequestQueryError 报告。
      */
     ExecutorReply QueryWorker(size_t rank, const ExecutorCommand &query);
+
+    /**
+     * 将初始化、抢占归还或结束操作只提交给请求归属卡。普通查询使用 QueryWorkerAsync。
+     * @param rank 请求在当前 EP 组内的固定归属，不能使用普通 TP 组。
+     * @param command 单个请求的控制指令，禁止通过此入口提交前向。
+     * @return 归属卡确认的回执。非确定失败时隔离整个通信组。
+     */
+    std::future<ExecutorReply> ExecuteExpertControlAsync(size_t rank, ExecutorCommand command);
+
+    /**
+     * 在同一轮对所有卡下发不同本地请求，不向其他卡复制 Token、采样参数或请求资源。
+     * @param plans 按连接编号排列的本地批次，空闲卡传空向量。
+     * @return 按原卡和原行排列的真实结果，所有空闲卡完成后对应向量仍为空。
+     */
+    std::future<std::vector<std::vector<ExecutorReply>>> ExecuteExpertBatchAsync(
+        std::vector<std::vector<ExecutorCommand>> plans);
 
     /**
      * 提交一次定向诊断，控制线程可继续处理不依赖查询结果的操作。

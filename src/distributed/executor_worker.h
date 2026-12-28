@@ -32,9 +32,11 @@ public:
      * @param startup 本卡可选的预读任务，首次加载移交后不再复用旧数据。
      * @param graph 本进程组的图选项，决定是否要求执行器在启动时捕获。
      * @param padding 是否允许为非精确规格预留本地隔离资源。
+     * @param expertParallel 显式选择 Attention TP=1 的专家组，采样仅使用本地词表。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
-                   std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true);
+                   std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true,
+                   bool expertParallel = false);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -54,8 +56,10 @@ public:
     bool Loaded() const { return executor != nullptr; }
 
 private:
-    const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
-    ncclComm_t comm;                            ///< 借用到 Worker 退出，公共采样和执行器使用同一组。
+    const ParallelConfig parallel;               ///< 当前进程绑定的设备和模型并行身份。
+    ncclComm_t comm;                            ///< 由 Worker 持有至退出，EP 只用于专家通信。
+    const bool expertParallel;                  ///< 启动时显式指定，拒绝在同一组混用 TP 计划与 EP 计划。
+    const ParallelConfig vocabularyGroup;       ///< EP 每卡为独立词表和采样源，普通 TP 沿用组内身份。
     const bool graphRequested;                   ///< 进程组创建后保持不变，重载时需再次确认图规格。
     const bool graphPadding;                     ///< 创建时确定，关闭后拒绝所有含补齐行的批次。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
@@ -77,7 +81,8 @@ private:
     sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。
 
     std::vector<uint8_t> Execute(std::vector<ExecutorCommand> plans, const std::function<void()> &prefetch,
-                                 std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows);
+                                 std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows,
+                                 uint32_t expertRows = 0);
     std::vector<ExecutorReply> Finish(const std::vector<ExecutorCommand> &plans, const BatchInput &submitted,
                                       BatchReport report, const std::optional<LogitsView> &logits);
 };

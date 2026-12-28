@@ -169,7 +169,7 @@ struct ControlTail {
  * @param timeoutMs 整个事务的总等待上限，单位毫秒。
  * @param policy 本次操作的重试配置。普通归还允许关闭。
  * @param body 与首次操作完全一致的原始控制消息体。
- * @param target 只读查询的卡号。归还时为空并覆盖所有参与卡。
+ * @param target 只读查询或 EP 独立归还的目标卡。普通 TP 归还传空，覆盖所有参与卡。
  * @param progress 可选的本次归还凭据。仅交付已核实的非末卡回执，查询不发布进度。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。
  */

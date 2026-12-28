@@ -2023,6 +2023,131 @@ void CheckReplicaControl(const std::string &mode, size_t world, json11::Json::ob
 }
 
 /**
+ * 用前后两组独立的主机回执驱动正式入队、组批、故障隔离和终态交付。
+ * @param mode 指定在分块输入、初始化、Decode 或清理发生的故障。
+ * @param report 保存新组准入顺序、输出和原请求的终止原因。没有真实设备或模型。
+ */
+void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    const bool cleanup = mode == "handoff_cleanup";
+    const bool decode = mode == "handoff_decode";
+    const bool cancel = mode == "handoff_cancel";
+    const bool timeout = mode == "handoff_timeout";
+    const bool priority = mode == "handoff_priority";
+    const bool missing = mode == "handoff_unknown";
+    const bool begin = mode == "handoff_begin";
+    Require(cleanup || decode || cancel || timeout || priority || missing || begin || mode == "handoff_prefill",
+            "unknown request handoff");
+    const uint32_t length = cleanup || decode ? 1 : 5;
+    bool failed = false, replacing = false;
+    std::vector<uint32_t> admitted;
+    std::map<uint32_t, GenerationResult> results;
+    std::map<uint32_t, std::vector<uint32_t>> outputs;
+    std::map<uint32_t, std::string> errors;
+    const auto fail = [&] {
+        failed = true;
+        throw std::runtime_error("lost test group");
+    };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 2;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 16;
+        else if (cmd.op == ExecutorOp::BeginRequest) {
+            if (!replacing && begin) fail();
+            const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+            Require(cmd.prompt == std::vector<uint32_t>(id == 1 ? length : 1, id) && !cmd.step,
+                    "restarted with stale history");
+            Require(cmd.key.generation == (replacing && id == 1 ? 2u : 1u), "wrong resource generation");
+            if (replacing) admitted.push_back(id);
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            if (cleanup && !replacing) fail();
+        } else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected control");
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &batch) {
+        Require(batch.size() == 1, "wrong handoff batch");
+        const auto &cmd = batch.front();
+        if (!replacing && cmd.start) fail();
+        const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+        if (replacing && !cmd.start) Require(admitted.back() == id, "missing new admission");
+        ExecutorReply reply{32};
+        reply.computed = cmd.start + cmd.count;
+        reply.usage.pages = (reply.computed + 1) / 2;
+        reply.usage.slots = 1;
+        if (cmd.step) reply.token = id + 8;
+        return std::vector<ExecutorReply>{reply};
+    };
+    GenerationEvents events;
+    events.groupFailed = [&] { return failed && !replacing; };
+    events.noOutput = [&](uint32_t id) { return !missing && outputs[id].empty(); };
+    events.cancelled = [&](uint32_t id) { return cancel && replacing && id == 1; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) { outputs[id].push_back(token); };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(replacing && results.emplace(id, result).second && outputs[id] == result.tokenIds,
+                "early, repeated or inconsistent delivery");
+        errors.emplace(id, error);
+    };
+
+    ProcessGeneration old(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});
+    const auto until = Clock::now() + std::chrono::milliseconds(100);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        GenerationOptions options;
+        options.maxNewTokens = decode && id == 1 ? 3 : 1;
+        old.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                    std::vector<uint32_t>(id == 1 ? length : 1, id), options,
+                    RequestPriority(priority && id == 2 ? "1" : "0"),
+                    timeout && id == 2 ? until : Clock::time_point::max());
+    }
+    try {
+        for (int step = 0; step < 2; ++step) old.Advance(events);
+    } catch (const std::runtime_error &error) {
+        Require(std::string(error.what()) == "lost test group", "unexpected generation exception");
+    }
+    Require(failed && old.Interrupted() && results.empty(), "failure not isolated");
+    replacing = true;
+    if (timeout) std::this_thread::sleep_until(until);
+    ProcessGeneration next(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});
+    next.RecoverFrom(old, events);
+    Require(!old.Interrupted(), "repeat handoff possible");
+    for (int step = 0; step < 12 && results.size() < 3; ++step) next.Advance(events);
+    Require(results.size() == 3 && !next.NextWaiting() && !next.ActivePages(), "unfinished requests");
+    next.RequireIdle();
+    next.Unload();
+
+    std::vector<uint32_t> expected;
+    if (!(decode || cleanup || missing || cancel)) expected.push_back(1);
+    if (priority) expected.push_back(3);
+    if (!timeout) expected.push_back(2);
+    if (!priority) expected.push_back(3);
+    Require(admitted == expected, "lost original order or replayed output");
+    for (uint32_t id = 1; id <= 3; ++id) {
+        const auto &result = results.at(id);
+        const bool interrupted = id == 1 && (decode || missing);
+        const std::string reason = interrupted ? "error" : cancel && id == 1 ? "cancelled" :
+                                   timeout && id == 2 ? "timeout" : "length";
+        Require(result.finishReason == reason && errors.at(id).empty() == (reason == "length") &&
+                result.interruptedGeneration == uint64_t(interrupted) &&
+                result.cleanupGeneration == uint64_t(id == 1 && cleanup), "wrong retained reason");
+        const bool generated = reason == "length" || (decode && id == 1);
+        Require(outputs[id] == (generated ? std::vector<uint32_t>{id + 8} : std::vector<uint32_t>{}),
+                "unexpected generated output");
+    }
+    json11::Json::array order;
+    for (auto id : admitted) order.emplace_back(int(id));
+    report["order"] = std::move(order);
+    report["first_reason"] = results.at(1).finishReason;
+    report["second_reason"] = results.at(2).finishReason;
+    report["first_output_count"] = int(outputs[1].size());
+    report["deliveries"] = int(results.size());
+    report["shape"] = "host scheduler handoff, one slot, three submissions";
+}
+
+/**
  * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
  * @param mode 启动、调度、抢占、诊断或异常路径。
  * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
@@ -2531,6 +2656,11 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         report["ranks"] = world;
         report["replica_verified"] = true;
         report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("handoff_", 0) == 0) {
+        Require(options.controlOnly, "handoff checks require control-only");
+        CheckRequestHandoff(caseName, report);
         return;
     }
     if (caseName.rfind("round_", 0) == 0) {

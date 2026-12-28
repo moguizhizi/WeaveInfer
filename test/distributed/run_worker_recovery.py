@@ -12,9 +12,11 @@ from generation_alignment import compare_generation_top5
 
 from run_http_admission import require
 from run_qwen35_batch import run_suite
+from run_process_tp import run_case
 from run_qwen35_dp import check_pool, environment, request
 from run_resident_load import factory
 from weaveinfer.process_dp import ReplicaUnavailable
+from weaveinfer.qwen3_process_session import GenerationInterrupted
 from weaveinfer.worker_recovery import WorkerUnavailable
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
@@ -28,7 +30,8 @@ BROKEN = {"origin": "unexpected worker recovery origin", "duplicate": "invalid w
           "capacity": "changed session capabilities", "history": "changed session capabilities",
           "load": "invalid KV load page counts", "drift": "inconsistent resident KV load",
           "survivor": "old worker still in coordinator group"}
-CASES = (*INVALID, *BROKEN, "probe_tp1", "probe_tp2", "probe_dp2", "slow", "skip", "tp1", "tp2", "dp", "all", "old_result", "close")
+MIDFLIGHT = ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
+CASES = (*INVALID, *BROKEN, *MIDFLIGHT, "probe_tp1", "probe_tp2", "probe_dp2", "slow", "skip", "tp1", "tp2", "dp", "all", "old_result", "close")
 
 
 def wait(predicate, detail, timeout=6):
@@ -117,6 +120,43 @@ def check_recovery(model, root, name, row):
         require({r["dp_rank"] for r in outputs} == {0, 1}, "worker group never rejoined routing")
 
 
+def midflight(model, root, name, row):
+    """/** 在正式读者和调用者间验证流式片段、负载序号和恢复后的请求可用性。 */"""
+    session = model.session
+    loads = row["loads"] = []
+    session.load_observer = loads.append
+    tokens = row["tokens"] = []
+    (root / "trigger").touch()
+    (root / "resume").touch()
+    job = request()
+    if name not in ("retry", "cleanup"):
+        job["max_new_tokens"] = 2
+    bad = dict(bad_epoch="invalid worker recovery outcome",
+               bad_generation="invalid interrupted resource generation", bad_output="invalid interrupted generation progress")
+    try:
+        result = row["result"] = model.generate(job, on_token=tokens.append)
+        require(name in ("retry", "cleanup") and result["token_ids"] == [3] and result["finish_reason"] == "length",
+                "unexpected completed result")
+    except GenerationInterrupted as error:
+        row["result"] = error.report
+        require(name == "interrupt" and "token_ids" not in error.report, "invalid interruption")
+    except RuntimeError as error:
+        if name not in bad or bad[name] not in str(error) or model.state != "failed":
+            raise
+        row["rejected"] = str(error)
+        return
+    require(len(loads) == (3 if name == "retry" else 2) and tokens == [3], "lost or duplicated output")
+    require(model.state == "ready" and session.ready["worker_epoch"] == 1, "failed restored connection")
+    history = [json.loads(line) for line in (session.output / "worker-events.jsonl").read_text().splitlines()]
+    details = [e for e in history if e["event"] == "request_recovery"]
+    if name == "retry":
+        require(not details, "replayed request reported interruption")
+    else:
+        require(len(details) == 1 and details[0]["uuid"] == row["result"]["uuid"] and
+                details[0]["finish_reason"] == row["result"]["finish_reason"], "lost recovery record")
+    require(model.generate(request())["token_ids"] == [3], "next generation failed")
+
+
 def fixture(directory, name, row):
     """/** 逐例建立独立的模拟协调端，核实参数拒绝或新组的首次正式生成。 */"""
     if name.startswith("probe_"):
@@ -148,11 +188,22 @@ def fixture(directory, name, row):
             return
         with model:
             require(name not in INVALID, "invalid options accepted")
-            check_recovery(model, root, name, row)
+            if name in MIDFLIGHT:
+                midflight(model, root, name, row)
+            else:
+                check_recovery(model, root, name, row)
         sessions = [r.session for r in model.replicas] if name in ("dp", "all") else [model.session]
         require(all(s.process_group_reaped for s in sessions), "worker group not reaped")
 
 
+HOST = {"handoff_prefill": ([1, 2, 3], "length", "length", 1),
+        "handoff_begin": ([1, 2, 3], "length", "length", 1),
+        "handoff_priority": ([1, 3, 2], "length", "length", 1),
+        "handoff_cancel": ([2, 3], "cancelled", "length", 0),
+        "handoff_timeout": ([1, 3], "length", "timeout", 1),
+        "handoff_decode": ([2, 3], "error", "length", 1),
+        "handoff_unknown": ([2, 3], "error", "length", 0),
+        "handoff_cleanup": ([2, 3], "length", "length", 1)}
 DEVICE = ("restart_tp1", "restart_tp2", "route_dp2")
 
 
@@ -263,7 +314,16 @@ def audit(directory, row):
 
 
 def probe(args, directory, row, *, peer=False):
-    """/** 仅在显式设备模式启动独立的正式协调器和 Worker，不访问已运行的服务。 */"""
+    """/** 主机模式核实 C++ 调度证据。仅在显式设备模式启动独立的正式协调器和 Worker。 */"""
+    name = row["case"]
+    if name in HOST:
+        binary = args.build.resolve() / "weaveinfer_tp_check"
+        data = row["result"] = run_case(name, [str(binary), "--control-only", "--case", name], directory, 20)
+        require(data.get("case") == name and data.get("status") == "PASS" and
+                data.get("backend") == "process/control-only" and data.get("deliveries") == 3 and
+                (data["order"], data["first_reason"], data["second_reason"], data["first_output_count"]) == HOST[name],
+                "unexpected scheduler handoff")
+        return ()
     tp = 2 if row["case"] == "restart_tp2" else 1
     dp = 2 if row["case"] == "route_dp2" else 1
     build = args.build.resolve()
@@ -284,5 +344,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, (), DEVICE, fixture, audit,
+    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, HOST, DEVICE, fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2、DP2"))

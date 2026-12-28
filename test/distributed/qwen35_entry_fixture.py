@@ -390,6 +390,38 @@ def replace_workers(channel, root, report, ready, children, stack):
         report["workers"] = report["initial_workers"]
 
 
+def handoff(channel, root, report, ready, children, stack, cache, data):
+    """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
+    mode = root.name.removeprefix("resident_load_dp_wr_")
+    key = dict(id=data["id"], uuid=data["uuid"])
+    send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+    if mode != "retry":
+        send(channel, dict(key, event="token", index=0, token_id=3))
+    replace_workers(channel, root, report, ready, children, stack)
+    if mode == "retry":
+        send(channel, dict(key, event="load", sequence=1, phase="running", **resident_load(report, 2)))
+        send(channel, dict(key, event="token", index=0, token_id=3))
+    send(channel, dict(key, event="load", sequence=2 if mode == "retry" else 1, phase="complete",
+                       **resident_load(report, 0)))
+    result = dict(report, event="result", **key, request=data["request"], steps=[dict(token_id=3)],
+                  admitted=True, reusable=True)
+    if mode != "retry":
+        result["worker_recovery"] = dict(generation="1", worker_epoch=1,
+                                         kind="cleanup" if mode == "cleanup" else "interrupted")
+    if mode in ("retry", "cleanup"):
+        result.update(token_ids=[3], finish_reason="length", cache_after_generate=cache)
+    else:
+        result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
+                      error="generation interrupted by worker group failure")
+        if mode == "bad_epoch":
+            result["worker_recovery"]["worker_epoch"] = 0
+        if mode == "bad_generation":
+            result["worker_recovery"]["generation"] = "01"
+        if mode == "bad_output":
+            result["token_ids"] = [3]
+    send(channel, result)
+
+
 def serve(args, report, children, stack):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
     cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
@@ -501,7 +533,9 @@ def serve(args, report, children, stack):
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
         send(channel, ready)
-        if case.startswith("resident_load_dp_wr_") and not case.endswith(("_no_ack", "_slow", "_probe")):
+        midflight = case in {"resident_load_dp_wr_" + name for name in (
+            "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
+        if case.startswith("resident_load_dp_wr_") and not midflight and not case.endswith(("_no_ack", "_slow", "_probe")):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_pair_"):
@@ -558,6 +592,9 @@ def serve(args, report, children, stack):
                             evidence.update(input_tokens=2048, required_pages=16)
                         result["kv_rejection"] = evidence
                     send(channel, result)
+                    continue
+                if midflight and data["id"] == 1:
+                    handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
                 if case.startswith("resident_load_"):
                     resident_events(channel, report, data, case)

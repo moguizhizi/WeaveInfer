@@ -40,6 +40,8 @@ struct ProcessGroupOptions {
     bool reportDeviceMemory = false; ///< 启动规划需要逐卡总量时启用 Hello 扩展，不影响旧入口。
     ControlRetryPolicy releaseRetry{}; ///< 普通 EndRequest 的回执重试。保持关闭直至明确传入评估参数。
     ControlRetryPolicy queryRetry{};   ///< 定向只读查询的独立配置，不适用于批次及其他控制命令。
+    std::string startupModelType; ///< 允许异步预读的执行器注册键，空值表示等待正式加载。
+    std::string startupModelDir;  ///< 与注册键一起传给本组及重建组的本地快照绝对路径。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */

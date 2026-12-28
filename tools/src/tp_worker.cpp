@@ -29,6 +29,7 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "weight_trace.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
@@ -701,8 +702,17 @@ int main(int argc, char **argv) {
     PendingReply previous;
     try {
         std::map<std::string, uint64_t> args;
+        std::string modelType, modelDir;
         for (int i = 1; i < argc; i += 2) {
-            if (i + 1 >= argc || !args.emplace(argv[i], ParseUnsigned(argv[i + 1])).second) {
+            if (i + 1 >= argc) throw std::runtime_error("missing worker argument value");
+            const std::string key = argv[i];
+            if (key == "--startup-model-type" || key == "--startup-model-dir") {
+                auto &value = key == "--startup-model-type" ? modelType : modelDir;
+                if (!value.empty() || !argv[i + 1][0]) throw std::runtime_error("invalid worker startup argument");
+                value = argv[i + 1];
+                continue;
+            }
+            if (!args.emplace(key, ParseUnsigned(argv[i + 1])).second) {
                 throw std::runtime_error("invalid/duplicate worker arguments");
             }
         }
@@ -718,6 +728,9 @@ int main(int argc, char **argv) {
             args.at("--parent-pid") > INT_MAX || args.at("--session") == 0) {
             throw std::runtime_error("invalid worker identity");
         }
+        if (modelDir.empty() != modelType.empty() ||
+            (!modelDir.empty() && (modelDir.front() != '/' || args.at("--control-only"))))
+            throw std::runtime_error("invalid worker startup model");
         if (args.count("--batch-invariant") && (args.at("--batch-invariant") > 1 ||
             (args.at("--batch-invariant") && args.at("--control-only"))))
             throw std::runtime_error("invalid batch-invariant worker mode");
@@ -814,6 +827,12 @@ int main(int argc, char **argv) {
         // 同一 Begin 最多追加一帧，仅在下一条普通命令前接受相同序号的迟到取消。
         bool acceptCancel = false;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        std::shared_ptr<weaveinfer::distributed::ExecutorWorker::Startup> startup;
+        if (!modelType.empty()) {
+            phase = "prepare_weights";
+            startup = weaveinfer::distributed::ExecutorWorker::Prepare(
+                {modelDir, modelType, {device, uint32_t(rank), uint32_t(world)}});
+        }
         std::optional<Message> queued;
         bool allowAhead = false;
         uint32_t aheadCount = 0, revoked = 0;
@@ -905,7 +924,7 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
-                                         runtime.comm, runtime.hierarchicalCache.get());
+                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup));
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;
@@ -1056,6 +1075,13 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("invalid Initialize state");
                     }
                     runtime.Initialize(world, rank, message.payload);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (startup) {
+                        const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+                        if (trace && std::string(trace) == "1")
+                            weaveinfer::WriteWeightTrace("[weight-startup] rank=%d event=communicator\n", rank);
+                    }
+#endif
                     initialized = true;
                     response = Kind::Ready;
                     break;

@@ -1,10 +1,17 @@
 #include "qwen35_checkpoint.h"
 #include "checkpoint_index.h"
+#include "weight_trace.h"
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <iterator>
+#include <memory>
+#include <optional>
+#include <sys/stat.h>
+#include <tuple>
 
 namespace weaveinfer::distributed::qwen35 {
 namespace {
@@ -364,13 +371,39 @@ DenseCachePlan DenseLayout::PlanCache(uint32_t positions, uint32_t pageSize) con
             CacheBytes(vWidth * config.keyDim, layerBytes)};
 }
 
-ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
+namespace {
+using Path = checkpoint::fs::path;
+
+/** 设备号、文件号、长度及纳秒级修改和状态时间。仅可选索引允许缺失。 */
+using FileStamp = std::tuple<dev_t, ino_t, off_t, time_t, long, time_t, long>;
+
+/** 获取跟随符号链接后的文件身份，防止预读与后续读取混入两份快照。 */
+std::optional<FileStamp> Stamp(const Path &path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT) return std::nullopt;
+        throw std::runtime_error("cannot inspect Qwen3.5 checkpoint: " + path.string());
+    }
+    return FileStamp{st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                     st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+}
+
+/**
+ * 启动预读和普通加载共用布局推导，预读时同时登记文件快照。
+ * @param p 当前 Worker 的目录、模型架构和分片身份。
+ * @param layout 通过全部布局校验后才写入本卡读取计划。
+ * @param observe 在读取前记录每个依赖文件的身份，普通加载可为空。
+ * @return 该分片的模型信息，文件不完整或计划不合法时抛出异常。
+ */
+ModelInfo BuildPlan(const LoadParams &p, DenseLayout &layout, const std::function<void(const Path &)> &observe) {
     DenseLayout next;
+    const auto directory = checkpoint::fs::absolute(p.modelDir);
+    if (observe) observe(directory / "config.json");
     next.config = ReadDenseConfig(p);
     const auto &c = next.config;
     const auto &tp = p.parallel;
     checkpoint::Index index;
-    index.IndexDirectory(checkpoint::fs::absolute(p.modelDir), 5);
+    index.IndexDirectory(directory, 5, observe);
     next.prefix = TextPrefix(index, c.layers);
     const auto embedding = next.prefix + "embed_tokens.weight";
     next.output = c.tied && !index.sources.count("lm_head.weight") ? embedding : "lm_head.weight";
@@ -397,6 +430,69 @@ ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
                      {"text", "greedy", "chunked_prefill"}};
     layout = std::move(next);
     return result;
+}
+
+/** 单次启动的本卡预读结果。后台只写私有数据，控制线程接管后才允许设备装载。 */
+struct DenseStartup {
+    DenseLayout layout; ///< 本卡已校验的切分方案和有限的原始字节，移交后由加载线程释放。
+    ModelInfo info; ///< 仅含模型信息，容量在正式加载时绑定。
+    std::map<Path, std::optional<FileStamp>> files; ///< 首次访问前的配置、索引和权重文件身份。
+};
+
+/** 记录本卡准备与使用时序。不开启诊断时不产生额外 I/O。 */
+void TracePreparation(const DenseLayout &layout, const char *event) {
+    const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+    if (trace && std::string(trace) == "1")
+        WriteWeightTrace("[weight-startup] rank=%u event=%s parts=%zu\n", layout.rank, event, layout.prepared.size());
+}
+} // namespace
+
+ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
+    return BuildPlan(p, layout, {});
+}
+
+DenseReader PrepareDense(const LoadParams &hint) {
+    auto pending = std::make_shared<std::future<DenseStartup>>(std::async(std::launch::async, [hint] {
+        DenseStartup startup;
+        auto &layout = startup.layout;
+        startup.info = BuildPlan(hint, layout, [&](const Path &path) {
+            auto stamp = Stamp(path);
+            Require(stamp || path.filename() == "model.safetensors.index.json",
+                    "missing checkpoint source: " + path.string());
+            startup.files.emplace(path, stamp);
+        });
+        CheckBindings(layout);
+
+        // 只暂存能完整放入本卡主机预算的源段，大张量留给正式装载的并行读取器。
+        uint64_t remaining = 16ULL << 20;
+        for (const auto &target : layout.targets) {
+            for (const auto &part : target.parts) {
+                if (part.bytes > remaining) continue;
+                auto data = checkpoint::ReadTensor(layout.sources, part, remaining, layout.rank);
+                remaining -= data.bytesRead;
+                layout.prepared.emplace(part.name, std::move(data));
+            }
+        }
+        TracePreparation(layout, "prepared");
+        return startup;
+    }));
+
+    return [hint, pending](const LoadParams &p, DenseLayout &layout) {
+        if (!pending->valid()) return ReadPlan(p, layout);
+        auto startup = pending->get();
+        Require(p.modelDir == hint.modelDir && p.modelType == hint.modelType &&
+                p.parallel.device == hint.parallel.device && p.parallel.rank == hint.parallel.rank &&
+                p.parallel.world == hint.parallel.world, "unexpected prepared weight owner");
+        startup.layout.verifySources = [files = std::move(startup.files)] {
+            for (const auto &[path, identity] : files)
+                Require(Stamp(path) == identity, "checkpoint changed during worker startup: " + path.string());
+        };
+        startup.layout.verifySources();
+        startup.info.capacity = p.limits;
+        layout = std::move(startup.layout);
+        TracePreparation(layout, "accepted");
+        return std::move(startup.info);
+    };
 }
 
 void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
@@ -465,11 +561,16 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
         const auto &target = layout.targets[i];
         uint64_t offset = 0, bytes = 0;
         for (const auto &part : target.parts) {
-            auto loaded = checkpoint::ReadTensor(layout.sources, part, limit, layout.rank);
+            const auto ready = layout.prepared.find(part.name);
+            LoadedShardTensor local;
+            if (ready == layout.prepared.end())
+                local = checkpoint::ReadTensor(layout.sources, part, limit, layout.rank);
+            const auto &loaded = ready == layout.prepared.end() ? local : ready->second;
             uint64_t size = checkpoint::Multiply(part.bytes / checkpoint::ItemSize(part.dtype), target.fp32 ? 4 : 2);
             Require(size <= UINT64_MAX - offset && loaded.bytesRead <= UINT64_MAX - bytes,
                     "projection size overflow: " + target.name);
-            Require(!part.zeroFill && loaded.bytesRead == part.bytes, "incomplete weight read: " + part.name);
+            Require(!part.zeroFill && loaded.bytesRead == part.bytes && loaded.data.size() == part.bytes,
+                    "incomplete weight read: " + part.name);
             write(i, offset, part, loaded);
             completed[i].insert(completed[i].end(), part.slices.begin(), part.slices.end());
             offset += size;
@@ -484,6 +585,7 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
     std::vector<ShardSlice> actual;
     for (auto &parts : completed)
         actual.insert(actual.end(), std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
+    if (layout.verifySources) layout.verifySources();
     CheckSlices(layout, actual);
     if (receipt) *receipt = std::move(actual);
     return total;

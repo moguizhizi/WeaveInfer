@@ -348,6 +348,7 @@ class DenseExecutor final : public IModelExecutor {
     using Prefixes = WorkerPrefixCache<Layers>;
     // 主机快照按线性层保存卷积、递归两个物理转置标记。逻辑尺寸由本次不可变分片配置确定。
     using Transposes = std::vector<uint8_t>;
+    qwen35::DenseReader startup;            ///< 本卡预读任务，一次加载后只允许重新读取快照。
     const hicache::Runtime *hostRuntime;      ///< 借用 Worker 的启动预算，空值表示仅使用显存。
     std::unique_ptr<WorkerHostPrefix> host;  ///< 仅显式开启分层缓存时创建，绝不跨模型复用目录。
     int device{-1};                          ///< 本次加载的 CUDA 设备号，卸载后清除。
@@ -857,7 +858,8 @@ class DenseExecutor final : public IModelExecutor {
 
 public:
     /** 借用已初始化的进程通信组，加载后至卸载前始终保持同一组。 */
-    DenseExecutor(ncclComm_t comm, const hicache::Runtime *runtime) : hostRuntime(runtime), comm(comm) {}
+    DenseExecutor(ncclComm_t comm, const hicache::Runtime *runtime, qwen35::DenseReader read)
+        : startup(std::move(read)), hostRuntime(runtime), comm(comm) {}
 
     /** 加载本卡 FP16 文本模型并预热。拒绝将未支持的配置交给其他执行路径。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
@@ -883,7 +885,7 @@ public:
         std::unique_ptr<Qwen3_5Model> loaded;
         try {
             DenseLayout next;
-            auto info = qwen35::ReadPlan(p, next);
+            auto info = startup ? startup(p, next) : qwen35::ReadPlan(p, next);
             info.enabled.push_back("preempt_release");
             if (hostRuntime) info.enabled.push_back("host_prefix");
             if (p.options.prefixCache) {
@@ -954,6 +956,7 @@ public:
             loaded = std::make_unique<Qwen3_5Model>();
             auto *q = loaded.get();
             auto receipt = qwen35::LoadWeights(*q, next, p.parallel.device, afterKV - stateBytes, info.weightBytes);
+            next.prepared.clear();
             if (!q->CanUseGPUForward()) throw std::runtime_error("Qwen3.5 CUDA forward unavailable");
             CheckWeights(*q, info, next);
             auto lookup = std::make_shared<VocabularyEmbedding>(next.vocabulary, p.parallel.device, next.rank,
@@ -1770,7 +1773,10 @@ public:
 };
 } // namespace
 
-void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm, const hicache::Runtime *host) {
-    registry.Register("qwen3_5", [comm, host] { return std::make_unique<DenseExecutor>(comm, host); });
+void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm, const hicache::Runtime *host,
+                         qwen35::DenseReader read) {
+    registry.Register("qwen3_5", [comm, host, read = std::move(read)] {
+        return std::make_unique<DenseExecutor>(comm, host, read);
+    });
 }
 } // namespace weaveinfer::distributed

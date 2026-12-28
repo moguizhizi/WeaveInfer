@@ -709,6 +709,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        const auto model = fs::absolute(args.at("--model")).string();
         ProcessGroupOptions options;
         const auto batch = args.count("--max-batch") ? ParseScheduleLimit("--max_batch", args.at("--max-batch")) : -1;
         const auto tokens = args.count("--max-batched-tokens") ?
@@ -815,6 +816,8 @@ int main(int argc, char **argv) {
                 options.prefixCache = false;
             }
             options.reportDeviceMemory = true;
+            options.startupModelType = args.at("--model-type");
+            options.startupModelDir = model;
         }
         group.Start(options);
         auto describeWorkers = [&] {
@@ -838,7 +841,6 @@ int main(int argc, char **argv) {
         auto hardware = describeWorkers();
         ScheduleCandidate accepted{};
         uint32_t acceptedChunk = 0;
-        const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
             const auto original = hardware;
             // 按实际型号和本卡总量分别选档。同一批计划需在每张卡上成立，不能累加显存或预算。

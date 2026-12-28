@@ -11,9 +11,22 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host)
+/** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
+struct ExecutorWorker::Startup {
+    qwen35::DenseReader dense; ///< Qwen3.5 稠密文本的单次读取器，其他架构不得借用。
+};
+
+std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParams &hint) {
+    if (hint.modelType != "qwen3_5") throw std::invalid_argument("unsupported startup model type");
+    auto startup = std::make_shared<Startup>();
+    startup->dense = qwen35::PrepareDense(hint);
+    return startup;
+}
+
+ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
+                               std::shared_ptr<Startup> startup)
     : parallel(parallel), comm(comm), group(parallel, comm), memory(CudaMemoryDriver(parallel.device)) {
-    RegisterQwen35Dense(registry, comm, host);
+    RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
     if (!parallel.rank) {
         if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
     }

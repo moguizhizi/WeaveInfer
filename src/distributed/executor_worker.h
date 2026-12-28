@@ -12,13 +12,25 @@ namespace weaveinfer::distributed {
 /** 单卡 Worker 持有的公共执行服务。模型计算不接触控制连接、会话或请求主状态。 */
 class ExecutorWorker {
 public:
+    /** 随当前 Worker 创建和销毁的主机预读任务，仅由本卡控制线程移交。 */
+    struct Startup;
+
+    /**
+     * 绑定本卡后，在主机侧异步准备权重。不会访问尚未创建的通信组。
+     * @param hint 启动时收到的模型身份和本卡分片信息。
+     * @return 交给本卡执行器的预读任务，注册键不支持时抛出异常。
+     */
+    static std::shared_ptr<Startup> Prepare(const LoadParams &hint);
+
     /**
      * 在通信组初始化后建立本卡执行服务。
      * @param parallel 进程启动时确定的设备与组内编号，加载指令不能改写。
      * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
      * @param host 可选的本进程主机缓存预算，寿命覆盖注册表和模型实例。
+     * @param startup 本卡可选的预读任务，首次加载移交后不再复用旧数据。
      */
-    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr);
+    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
+                   std::shared_ptr<Startup> startup = nullptr);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 

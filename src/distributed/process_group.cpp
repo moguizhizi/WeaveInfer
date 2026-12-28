@@ -1324,6 +1324,10 @@ struct ProcessGroup::Impl {
             "--cuda-graph", options.cudaGraph ? "1" : "0",
             "--custom-allreduce", options.customAllReduce ? "1" : "0",
             "--prefix-cache", options.prefixCache ? "1" : "0"};
+        if (!options.startupModelType.empty()) {
+            args.insert(args.end(), {"--startup-model-type", options.startupModelType,
+                                     "--startup-model-dir", options.startupModelDir});
+        }
         if (options.batchInvariant) { args.push_back("--batch-invariant"); args.push_back("1"); }
         if (options.reportDeviceMemory) { args.push_back("--report-device-memory"); args.push_back("1"); }
         if (options.pageSize) { args.push_back("--page-size"); args.push_back(std::to_string(options.pageSize)); }
@@ -1490,7 +1494,12 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         options.startupTimeoutMs <= 0 || options.operationTimeoutMs <= 0 ||
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
         !options.releaseRetry.Valid(options.operationTimeoutMs) || !options.queryRetry.Valid(options.operationTimeoutMs) ||
-        (options.controlOnly && (options.cudaGraph || options.customAllReduce || options.prefixCache ||
+        options.startupModelType.empty() != options.startupModelDir.empty() ||
+        (!options.startupModelDir.empty() && options.startupModelDir.front() != '/') ||
+        options.startupModelDir.find('\0') != std::string::npos ||
+        options.startupModelType.find('\0') != std::string::npos ||
+        (options.controlOnly && (!options.startupModelType.empty() || options.cudaGraph ||
+                                 options.customAllReduce || options.prefixCache ||
                                  options.batchInvariant || options.reportDeviceMemory)) ||
         (options.customAllReduce && options.devices.size() != 2)) {
         throw std::invalid_argument("invalid process TP worker path, devices or timeout");

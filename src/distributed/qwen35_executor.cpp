@@ -240,6 +240,30 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
 }
 
 /**
+ * 逐卡诊断配置必须覆盖整个 TP 组。所有 Worker 先检查完整列表，再只使用本卡的值。
+ * @param text 逗号分隔的无符号十进制数，按组内 Rank 排列。
+ * @param parallel 本次加载的固定通信组布局。
+ * @param valid 逐项检查实际单位和上下限。禁止仅一张卡接受非法配置。
+ * @return 本卡对应数值。格式、卡数或取值不符时终止加载。
+ */
+template<class Check>
+uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, Check valid) {
+    uint32_t local = 0;
+    for (uint32_t i = 0; i < parallel.world; ++i) {
+        const auto comma = text.find(',');
+        const auto part = text.substr(0, comma);
+        uint32_t value = 0;
+        const auto parsed = std::from_chars(part.data(), part.data() + part.size(), value);
+        if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() ||
+            (comma == text.npos) != (i + 1 == parallel.world) || !valid(value))
+            throw std::invalid_argument("invalid per-rank Qwen3.5 diagnostic");
+        if (i == parallel.rank) local = value;
+        if (comma != text.npos) text.remove_prefix(comma + 1);
+    }
+    return local;
+}
+
+/**
  * 预热后在单模型、无活动请求的本卡 Worker 内确定最终共享页池。
  * 先保留预热工作区的实测占用。替换页池时先解除旧地址依赖，再释放并整池重建。
  * @param model 已同步的稠密 Eager 模型，禁止用于已有回放图的实例。
@@ -249,10 +273,12 @@ void PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout,
  * @param weights 已去重的权重字节数。
  * @param states 未分配的线性状态池所需字节数。
  * @param trace 是否逐池记录最终可用页数。
+ * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
-                       const LoadParams &params, uint64_t weights, uint64_t states, bool trace) {
+                       const LoadParams &params, uint64_t weights, uint64_t states, bool trace,
+                       uint32_t diagnosticLimit) {
     const auto device = params.parallel.device;
     const auto &budget = params.options.kvBudget;
     const auto perPage = minimum.totalBytes / minimum.pages;
@@ -260,6 +286,8 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
     PrepareStartupKV(model, layout, minimum, pages, device, false);
     if (budget) {
         auto available = budget(weights, states, minimum.totalBytes);
+        if (diagnosticLimit && perPage && available / perPage >= diagnosticLimit)
+            available = diagnosticLimit * perPage;
         for (;;) {
             const auto target = minimum.PagesWithin(available, layout.pageLen);
             std::fprintf(stderr, "WORKER_KV_BUDGET gpu=%d current=%zu page_bytes=%zu available=%zu target=%zu\n",
@@ -347,6 +375,7 @@ class DenseExecutor final : public IModelExecutor {
     ModelInfo plan;                       ///< 模型实例固定的布局和容量。
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置与本卡 KV 头数的全注意力页布局。
     std::string indexTraceDir;            ///< 显式开启后记录本次访问的请求、页表及描述符编号。
+    bool tracePageRoom{};                ///< 仅显式限制诊断页池时记录逐层真实空闲量与淘汰计数，卸载后关闭。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
     std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
@@ -874,8 +903,17 @@ public:
             progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
             releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
             kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
+            uint32_t pageLimit = 0;
+            if (const auto *limits = std::getenv("WEAVEINFER_QWEN35_TEST_KV_PAGES")) {
+                if (indexTraceDir.empty() || !p.options.prefixCache || !p.options.kvBudget)
+                    throw std::invalid_argument("KV page diagnostic requires prefix, budget and index trace");
+                pageLimit = RankDiagnostic(limits, p.parallel, [&](uint32_t count) {
+                    return count >= minimum.pages && count <= uint32_t(INT32_MAX) / p.options.pageSize;
+                });
+                tracePageRoom = true;
+            }
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info.weightBytes, stateBytes,
-                                                !indexTraceDir.empty());
+                                                !indexTraceDir.empty(), pageLimit);
             recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
             recurrentTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR", p.parallel);
             convLayout = {cache.channels, int(config.kernel), cache.projection};
@@ -894,21 +932,11 @@ public:
             // 仅在显式多卡索引诊断中模拟各卡独立淘汰。不能注入命中、改写页号或指定恢复结果。
             auto configureEviction = [&](const char *fault, uint32_t &target) {
                 if (!fault) return;
-                std::string_view remaining(fault);
                 if (indexTraceDir.empty() || !p.options.prefixCache || next.world < 2)
                     throw std::invalid_argument("snapshot probe requires TP prefix and index tracing");
-                for (uint32_t i = 0; i < next.world; ++i) {
-                    const auto comma = remaining.find(',');
-                    const auto part = remaining.substr(0, comma);
-                    uint32_t end = 0;
-                    const auto parsed = std::from_chars(part.data(), part.data() + part.size(), end);
-                    if (parsed.ec != std::errc{} || parsed.ptr != part.data() + part.size() ||
-                        end >= kServicePositions || end % policy.page ||
-                        (comma == remaining.npos) != (i + 1 == next.world))
-                        throw std::invalid_argument("invalid per-rank snapshot probe");
-                    if (i == next.rank) target = end;
-                    if (comma != remaining.npos) remaining.remove_prefix(comma + 1);
-                }
+                target = RankDiagnostic(fault, p.parallel, [&](uint32_t end) {
+                    return end < kServicePositions && end % policy.page == 0;
+                });
             };
             configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"), evictSnapshot);
             configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM"), expireClaim);
@@ -1078,6 +1106,23 @@ private:
         const auto path = indexTraceDir + "/index_" + std::to_string(request.handle) + "_" +
                           std::to_string(item.start) + ".txt";
         WriteIndexRecord(path, record.str());
+        if (tracePageRoom) {
+            std::ostringstream room;
+            for (size_t i = 0; i < request.cache.pastKeyValues.size(); ++i) {
+                const auto &[key, value] = request.cache.pastKeyValues[i];
+                if (key.isLinearAttention) continue;
+                if (!key.pagedKVCacheData || !value.pagedKVCacheData || key.pagedKVCacheData == value.pagedKVCacheData)
+                    throw std::runtime_error("invalid traced KV pools");
+                for (auto *pool : {key.pagedKVCacheData, value.pagedKVCacheData}) {
+                    std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+                    room << i << ' ' << (pool == key.pagedKVCacheData ? "K" : "V") << ' '
+                         << pool->maxPages << ' ' << pool->freePages.size() << ' ' << pool->triePages.size()
+                         << ' ' << pool->evictedPages << ' ' << pool->transfers.size() << '\n';
+                }
+            }
+            WriteIndexRecord(indexTraceDir + "/room_" + std::to_string(request.handle) + "_" +
+                             std::to_string(item.start) + ".txt", room.str());
+        }
     }
 
     /**
@@ -1554,6 +1599,7 @@ public:
         plan = {};
         kvLayout = {};
         indexTraceDir.clear();
+        tracePageRoom = false;
         progressTraceDir.clear();
         releaseTraceDir.clear();
         kvTraceDir.clear();

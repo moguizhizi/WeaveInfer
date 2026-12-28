@@ -773,7 +773,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q17b](#tp-04q17b) | [慢卡半帧期间的启动失败反馈](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | 复用 C++ 进程组主机检查 | 待编译及主机验证 | 未验收 | 有效错误立即中止，错误归属正确，已启动的进程全部回收 |
 | [TP-04Q17c](#tp-04q17c) | [TP4 单卡绑定失败时禁止整组接单](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-startup) | 已补设备故障入口 | 待实机验证 | 未验收 | 其他三卡完成预读，目标卡绑定失败，确认整组未发布且完成清理 |
 | [TP-04Q18](#tp-04q18) | [10.4 GPU 通信组正常销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 已接关闭回执、执行器解绑定及通信句柄释放 | 待编译及 TP2 NCCL 在途规约验证 | 未验收 | 核对停止新提交、在途访问结束与本卡通信资源释放的顺序。故障中止见 [TP-04S8](#tp-04s8) |
-| [TP-04Q18a](#tp-04q18a) | [关闭协议夹具与释放顺序判定](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | Python 模拟 | 20/20 通过 | 验收成功 | 双进程关闭报文与合成证据，未运行 C++ |
+| [TP-04Q18a](#tp-04q18a) | [关闭协议夹具与释放顺序判定](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | Python 模拟 | 27/27 通过 | 验收成功 | 双进程关闭报文、同伴退出检查与合成证据，未运行 C++ |
 | [TP-04Q18b](#tp-04q18b) | [停止接单和回执异常处理](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已补原生主机测试 | 待编译及主机验证 | 未验收 | 队列撤销、慢卡半帧、错误归属、异常退出及重复关闭 |
 | [TP-04Q18c](#tp-04q18c) | [TP2 共享显存规约关闭](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已补在途规约设备入口 | 待编译及双卡验证 | 未验收 | 确认实际使用 IPC 映射，关闭导入后才释放导出资源 |
 | [TP-04Q18d](#tp-04q18d) | [TP4 生成结束后逐卡释放通信资源](../docs/tp/IMPLEMENTATION_PLAN.md#communicator-shutdown) | 已接模型验收入口 | 待编译及 TP4 验证 | 未验收 | 分别核对常规启动与延迟启动的成员身份和销毁顺序 |
@@ -3870,6 +3870,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q18a"></a>
 
 **TP-04Q18a｜关闭协议夹具与释放顺序判定**　2026-12-28 [Python 专项](../test/distributed/run_communicator_shutdown.py) 20261228T070240Z_communicator_shutdown_3e1a5d44 包含 7 项双进程报文和 13 项合成释放轨迹。另核对 1269 项启动、故障及兼容模拟，不包含真实规约或模型运行。
+
+20261228T110128Z_communicator_shutdown_15f7f805 的 shutdown_order 在收到完整关闭回执前断连，原夹具没有保存子进程错误输出，无法追溯唯一原因。补充 PID 发布、读取和原始输出保护后，20261228T110455Z_communicator_shutdown_78c44efb 及另两次独立复跑各覆盖原 20 项与 7 项退出状态边界。主机及设备验收仍分列。
 
 <a id="tp-04q18b"></a>
 

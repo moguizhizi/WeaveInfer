@@ -235,6 +235,8 @@ void CheckMonitorWork(ProcessGroup &group, const ProcessGroupOptions &options, j
     report["nccl_calls"] = static_cast<long long>(states.front().allReduce.ncclCalls);
 }
 
+void CheckIdleFailure(ProcessGroup &group, const ProcessWorkerInfo &victim, int signal, json11::Json::object &report);
+
 /**
  * 验证空闲退出唤醒、心跳及停止/重启生命周期，避免只验证操作中的退出监听。
  *
@@ -333,18 +335,17 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             RequireReaped(workers);
         } else {
             ProcessGroup survivor;
+            json11::Json::object peer;
             if (mode == "group_isolation") {
                 survivor.Start(options);
-                CheckMonitorWork(survivor, options, report);
+                CheckMonitorWork(survivor, options, peer);
+                report["healthy_workers"] = peer.at("workers");
             }
             const auto &victim = mode == "idle_exit_first" ? workers.front() : workers.back();
             report["fault_rank"] = victim.rank;
             auto started = Clock::now();
-            SignalWorker(victim, mode == "heartbeat_timeout" ? SIGSTOP : SIGKILL);
-            // 不发送前台命令：故障必须由后台监控独立发现。
-            while (group.State() == ProcessGroupState::Ready && Clock::now() - started < std::chrono::seconds(5)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
+            report["old_workers"] = report.at("workers");
+            CheckIdleFailure(group, victim, mode == "heartbeat_timeout" ? SIGSTOP : SIGKILL, report);
             double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
             report["failure_return_ms"] = elapsed;
             report["failure_phase"] = "idle_monitor";
@@ -364,19 +365,29 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             try { group.Ping(); } catch (const std::exception &) { rejected = true; }
             Require(rejected, "failed group accepted a command");
             auto stopping = Clock::now();
-            group.Stop();
+            group.StopForRebuild();
             report["stop_return_ms"] = std::chrono::duration<double, std::milli>(Clock::now() - stopping).count();
             Require(report["stop_return_ms"].number_value() < 5000 && group.LastError() == error,
                     "failure cleanup hung or overwrote diagnostic");
             group.Stop();
             group.Start(options);
+            const auto signal = std::make_shared<SchedulerWake>();
+            auto fresh = std::make_shared<WorkerReceipt>(signal);
+            group.WatchFailure(fresh);
             CheckMonitorWork(group, options, report);
             workers = group.Workers();
             group.Stop();
+            {
+                std::unique_lock<std::mutex> lock(signal->mutex);
+                Require(!fresh->Ready(lock), "restart inherited old failure or clean stop triggered failure");
+            }
+            report["fresh_watch_clean"] = true;
             Require(group.LastError().empty(), "restart inherited failed monitor state");
             RequireReaped(workers);
             if (mode == "group_isolation") {
-                CheckMonitorWork(survivor, options, report);
+                CheckMonitorWork(survivor, options, peer);
+                Require(report.at("healthy_workers") == peer.at("workers"), "healthy group unexpectedly replaced");
+                report["healthy_after"] = peer.at("workers");
                 auto survivors = survivor.Workers();
                 survivor.Stop();
                 Require(survivor.LastError().empty(), "one group's failure affected another group");
@@ -526,6 +537,62 @@ struct SessionPair {
                 "session response truncated or reordered");
     }
 };
+
+/**
+ * 不发送任何客户端消息，由进程组故障直接唤醒正式服务读取路径，覆盖迟登记和重复登记。
+ * @param group 已完成启动的本地测试进程组。
+ * @param victim 目标进程身份，仅对当前测试创建的 Worker 注入故障。
+ * @param signal 退出信号或心跳超时场景使用的停止信号。
+ * @param report 记录服务线程观察到的故障，回收和重建结果由外层独立检查。
+ */
+void CheckIdleFailure(ProcessGroup &group, const ProcessWorkerInfo &victim, int signal, json11::Json::object &report) {
+    SessionPair pair(SOCK_STREAM);
+    ServiceIO socket(pair.fds[0], -1);
+    group.WatchFailure(socket.NewGroupWatch());
+    bool rejected = false;
+    try {
+        group.WatchFailure(std::make_shared<WorkerReceipt>(socket.Signal()));
+    } catch (const std::logic_error &) {
+        rejected = true;
+    }
+    Require(rejected, "second failure watch displaced existing reader");
+    rejected = false;
+    try {
+        socket.NewGroupWatch();
+    } catch (const std::logic_error &) {
+        rejected = true;
+    }
+    Require(rejected, "active reader lost its failure watch");
+
+    auto read = [&]() -> std::string {
+        json11::Json unused;
+        try {
+            socket.Read(unused);
+        } catch (const std::runtime_error &error) {
+            return error.what();
+        }
+        return {};
+    };
+
+    auto result = std::async(std::launch::async, read);
+    try {
+        SignalWorker(victim, signal);
+        Require(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                "idle reader did not wake after worker failure");
+    } catch (...) {
+        shutdown(pair.fds[1], SHUT_RDWR);
+        throw;
+    }
+    const auto reason = result.get();
+    Require(reason == "worker group failed while awaiting service request", "unexpected idle wake: " + reason);
+    report["service_woken"] = true;
+
+    auto late = socket.NewGroupWatch();
+    group.WatchFailure(late);
+    std::unique_lock<std::mutex> lock(socket.Signal()->mutex);
+    Require(late->Ready(lock), "late failure watch missed failed group");
+    report["late_watch_ready"] = true;
+}
 
 /**
  * 在 A 的计算或归还尚未确认时，要求控制线程独立接收并取消 B。

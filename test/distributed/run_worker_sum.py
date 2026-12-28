@@ -135,7 +135,7 @@ def fixture(directory, name, row):
                 metrics["numeric_status"] == ("WARNING" if name == "warning" else "PASS"), "incorrect SUM metrics")
 
 
-def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, trace_norm=False):
+def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, trace_norm=False, trace_heads=False):
     """/** 同一模型、输入及采样设置分别执行 TP1 对照和 TP2 诊断。 */"""
     from transformers import AutoTokenizer
 
@@ -159,6 +159,7 @@ def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, t
         with patch.dict(os.environ, WEAVEINFER_WORKER_SUM_TRACE_DIR=trace, WEAVEINFER_WEIGHT_OFFLOAD_TRACE="1",
                         WEAVEINFER_WORKER_MLP_TRACE="1" if trace_mlp and trace else "0",
                         WEAVEINFER_WORKER_NORM_TRACE="1" if trace_norm and trace else "0",
+                        WEAVEINFER_WORKER_HEAD_TRACE="1" if trace_heads and trace else "0",
                         WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_SKIP_WARMUP="0",
                         WEAVEINFER_QWEN35_ENABLE_MTP="0", USE_TORCH="0"):
             native = row[key] = run_native(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",

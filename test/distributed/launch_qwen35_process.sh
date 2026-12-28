@@ -333,6 +333,10 @@ elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --head-norm-only ]]; then
+    shift
+    name=qwen35_head_norm
+    runner=run_qwen35_head_norm.py
 elif [[ ${1:-} == --norm-only ]]; then
     shift
     name=qwen35_norm

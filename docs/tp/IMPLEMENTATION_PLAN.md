@@ -2328,3 +2328,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../tools/src/tp_worker.cpp)在已有健康检查点查询本卡 CUDA 流。未完成表示仍有在途工作，其他查询错误阻止就绪或心跳成功。故障沿用原进程组隔离与重建条件。正常关闭的规约和释放日志各输出完整单行，供逐卡顺序检查。
 - [C++ 失败处理](../../src/distributed/executor_result.h)在执行器边界保留原生码，清理同步失败时只补缺失的码。访问安全未知时禁止复用。NCCL 错误保持组级分类。Qwen3.5 稠密执行器分别处理加载、恢复、前向提交、延迟完成和卸载，Qwen3 稠密执行器独立保留底层错误。CUDA C++ 的公共规约、采样及 Qwen3 层调用在各自原有检查点提供设备或通信诊断，C++ 词表汇总区保留拷贝错误码。不改变算子、权重或通信顺序。
 - [Python 验收入口](../../test/distributed/run_batch_peer.py)在 --build 模式另行核对 7 个 [C++ 错误交付用例](../../test/distributed/batch_peer_check.cpp)。只核对错误分类与协议归属，设备故障后的全组停止、资源安全和新组重新接单另见 [TP-04S9](../../project/TODO.md#tp-04s9)。
+
+<a id="worker-stop-order"></a>
+
+### 7.80 在途事务的结束事件优先级
+
+- [C++ 常驻入口](../../tools/src/tp_generate.cpp)在启用和关闭重建时都可读取本地已发布的组故障。仅启用重建时登记服务输出核对回调，关闭重建时继续走原有清理失败报告和退出流程。
+- [C++ 控制线程](../../src/distributed/generation_round.cpp)在等待 Worker 事务期间，先处理不占设备资源的等待请求。若本次复核活动请求时已知组故障，继续收取逐卡归还和原事务结果，不让同次或更晚的取消和超时先写入原因，也不再用这些活动项的过期时限唤醒。控制线程取得原异常后沿用已有故障分类。更早锁定的原因保留，已有输出的请求禁止重算。此检查不查询远端 Worker。
+- [Python 入口](../../test/distributed/run_tp_cancel.py)的 --build 模式调用 [C++ 主机检查器](../../test/distributed/tp_cancel_check.cpp)，核对六种事件顺序下的等待、故障分类和原请求交付。主机用例与 GPU 进程验证分列于[待办主表](../../project/TODO.md#tp-04s11a)。

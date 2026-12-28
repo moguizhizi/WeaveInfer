@@ -823,7 +823,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 已接失联隔离及重建后恢复，待实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
 | [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
 | [TP-04S10b](#tp-04s10b) | [普通 DP 故障改造兼容性](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | 入口、路由和会话回归 | 148/148 后台模拟通过 | 验收成功 | 仅身份、取消、准入、时限和既有 DP 适配，不含 GPU |
-| [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密单卡已接在途取消与时限，故障和多卡反馈待补 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
+| [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密进程路径已接在途取消、时限、组故障及逐卡反馈 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
+| [TP-04S11a](#tp-04s11a) | 在途事务同时收到组隔离与终止事件 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 6 个用例核对首次裁决、独立等待项、旧代收尾和原事务异常 |
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
 | [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
@@ -4085,6 +4086,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s11"></a>
 
 **TP-04S11｜事件传递与中止协调**　2026-12-24 用户确认[事件传递与中止协调的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination)。按[图 23](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-stop-coordination)追踪同一请求。Python 服务入口转发取消和断连，超时检测模块报告请求超时，推理协调器报告 Worker 故障。核对只有生命周期管理模块裁决并修改公共状态，调度器停止选取相关请求，协调器停止下发相应的新计算并通知相关 Worker。Worker 独立安全停止、回收资源并异步反馈。普通取消不增加全局同步屏障，无需强制中断每个 CUDA 算子。通信故障时由协调器组织受影响的参与方中止通信。分别按[同批取消](#tp-04s5)、[进程崩溃](#tp-04s7)、[通信故障](#tp-04s8)及[资源状态未知](#tp-04ab1)的范围验证处理结果。
+
+<a id="tp-04s11a"></a>
+
+**TP-04S11a｜同次唤醒与先后到达的结束事件**　[控制线程处理](../docs/tp/IMPLEMENTATION_PLAN.md#worker-stop-order)分别覆盖已启用和未启用重建。首轮已有输出，第二轮推迟原事务异常，检查故障同取消或超时一起到达、三者同到、取消或超时先确认、关闭重建共六条路径。等待请求须正常到期，故障请求不得额外交付或重算。2026-12-28 的 20261228T114139Z_tp_cancel_0142f5e4 只复查原 32 个 Python 模拟用例，未执行本项主机检查。
 
 <a id="tp-04s12"></a>
 

@@ -177,6 +177,10 @@ elif [[ ${1:-} == --mtp-plan-only ]]; then
     shift
     name=mtp_plan
     runner=run_mtp_plan.py
+elif [[ ${1:-} == --mtp-tp-only ]]; then
+    shift
+    name=mtp_tp
+    runner=run_mtp_tp.py
 elif [[ ${1:-} == --mtp-cache-only ]]; then
     shift
     name=mtp_cache

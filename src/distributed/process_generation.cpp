@@ -99,6 +99,11 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
     backend.beginAsync = backend.releaseAsync;
+    if (backend.ranks > 1) {
+        backend.restoreBatchAsync = [&group](const auto &begin, const auto &peers, auto receipt) {
+            return group.ExecuteRestoreBatchAsync(begin, peers, std::move(receipt));
+        };
+    }
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (!ValidSamplingParameters(options))
             throw std::invalid_argument("invalid GPU sampling parameters");

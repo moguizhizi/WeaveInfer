@@ -142,4 +142,13 @@ struct ExecutorReply {
         return true;
     }
 };
+
+/**
+ * 通信线程交给调度器的一次多卡恢复及独立批次的结果。两帧分别校验，不改变线上消息布局。
+ * 只有两次组内通信都已确认才发布，失败时由进程组隔离，禁止重放可能已经计算的行。
+ */
+struct RestoreBatchReply {
+    ExecutorReply initialization;       ///< 恢复请求的新代次、位置和资源核对结果，不能替代其他请求的回执。
+    std::vector<ExecutorReply> peers;    ///< 原计划顺序下其他请求的实际进度和采样结果，不包含正在恢复的 UUID。
+};
 }

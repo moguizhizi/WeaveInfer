@@ -105,22 +105,66 @@ ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const Gener
         reply = backend.submit(cmd, GenerationInput{});
     }
 
-    if (!reply || !reply->HasUsageFrom(backend.ranks) ||
-        ((backend.ranks > 1 || reply->vocab) && reply->vocab != confirmed.vocab) ||
-        reply->computed > cmd.restoreLimit || reply->computed % ResidentLimit().pageTokens ||
-        reply->usage.pages != ResidentLimit().Required(reply->computed) ||
-        reply->usage.slots != (begin ? 1u : 0u) || (!begin && reply->usage.bytes))
+    if (!reply) throw std::runtime_error("unconfirmed request resource change");
+    ConfirmControl(cmd, *reply);
+    return std::move(*reply);
+}
+
+/** 分离提交和核对，保证普通控制帧与带独立计算的恢复帧使用完全相同的记账条件。 */
+void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply) {
+    const bool begin = cmd.op == ExecutorOp::BeginRequest;
+    if (!reply.HasUsageFrom(backend.ranks) ||
+        ((backend.ranks > 1 || reply.vocab) && reply.vocab != confirmed.vocab) ||
+        reply.computed > cmd.restoreLimit || reply.computed % ResidentLimit().pageTokens ||
+        reply.usage.pages != ResidentLimit().Required(reply.computed) ||
+        reply.usage.slots != (begin ? 1u : 0u) || (!begin && reply.usage.bytes))
         throw std::runtime_error("unconfirmed request resource change");
     if (begin) {
-        if (reply->sharedPages > reply->usage.pages || reply->usage.pages - reply->sharedPages > cmd.restorePages)
+        if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages)
             throw std::runtime_error("invalid restored page accounting");
-        sharedPages += reply->sharedPages;
+        sharedPages += reply.sharedPages;
     } else {
-        if (reply->sharedPages > sharedPages || (running.size() == 1 && reply->sharedPages != sharedPages))
+        if (reply.sharedPages > sharedPages || (running.size() == 1 && reply.sharedPages != sharedPages))
             throw std::runtime_error("invalid detached page accounting");
-        sharedPages -= reply->sharedPages;
+        sharedPages -= reply.sharedPages;
     }
-    return std::move(*reply);
+}
+
+/** 只有正式提交时才推进执行阶段。提前组装的候选不改变本请求的在途范围。 */
+void ProcessGeneration::SubmitRow(Waiting &item, const ExecutorCommand &cmd) {
+    for (size_t rank = 0; rank < backend.ranks; ++rank) item.request.Execute(cmd.key, rank, cmd.phase);
+    item.request.Submitted(cmd);
+    TraceCounts("submit", item.request, cmd);
+}
+
+/**
+ * 恢复和其他已就绪的请求使用两条普通指令。只有后一条允许在组内确认前执行。
+ * @param begin 初始化指令，重算时仍沿用原 UUID 和原采样步。
+ * @param events 控制线程借用的服务事件回调。
+ * @param commands 本轮已核算的独立计划，成功执行后清除，不能随恢复请求再次下发。
+ * @param orders 按提交顺序关联运行集合，与计划一同消费。
+ * @return 核对后的初始化应答。通信或计算失败时整组隔离，不重试。
+ */
+ExecutorReply ProcessGeneration::BeginRound(const ExecutorCommand &begin, const GenerationEvents &events,
+                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders) {
+    if (!backend.restoreBatchAsync || !events.wait || backend.ranks < 2 || begin.key.generation < 2 ||
+        !begin.restoreLimit || commands.empty()) return Control(begin, events);
+
+    // 诊断拆帧或已有撤销时，保留原来逐行复核和退回未提交预算的路径。
+    for (size_t i = 0; i < commands.size(); ++i) {
+        if (commands[i].trace || Stopped(running.at(orders.at(i)), events)) return Control(begin, events);
+    }
+    for (size_t i = 0; i < commands.size(); ++i) SubmitRow(running.at(orders[i]), commands[i]);
+
+    auto receipt = std::make_shared<WorkerReceipt>(events.wake);
+    auto pending = backend.restoreBatchAsync(begin, commands, receipt);
+    Await(events, *receipt);
+    auto result = pending.get();
+    ConfirmControl(begin, result.initialization);
+    AcceptRound(events, commands, orders, result.peers, false, false);
+    commands.clear();
+    orders.clear();
+    return std::move(result.initialization);
 }
 
 /**
@@ -256,7 +300,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - 1));
             }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
-            const auto init = Control(begin, events);
+            const auto init = BeginRound(begin, events, commands, selected);
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
             if (init.computed) room.Restore(init.computed, init.sharedPages, available);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
@@ -480,9 +524,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 if (events.budget) events.budget(BudgetPoint::Withdrawn, item.sequence, room.Available());
                 continue;
             }
-            for (size_t rank = 0; rank < backend.ranks; ++rank) item.request.Execute(cmd.key, rank, cmd.phase);
-            item.request.Submitted(cmd);
-            TraceCounts("submit", item.request, cmd);
+            SubmitRow(item, cmd);
             plans.push_back(cmd);
             orders.push_back(selected[i]);
             if (split) {

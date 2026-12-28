@@ -8,6 +8,10 @@
 
 namespace weaveinfer::distributed::protocol {
 
+/** 复用普通初始化和批次帧。每条连接先确认本地初始化，再下发独立行，两帧的序号连续且不同。 */
+RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
+                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &peers);
+
 /** 有界小端解码器。只在当前消息处理期间借用帧，不允许未消费的尾部。 */
 class BodyReader {
     const std::vector<uint8_t> &data; ///< 已由控制帧限制为 1 MiB 以内。

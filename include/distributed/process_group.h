@@ -204,6 +204,10 @@ public:
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
+    /** 多卡重新准入时，各卡确认本卡恢复后即可接收其他请求的独立批次。 */
+    std::future<RestoreBatchReply> ExecuteRestoreBatchAsync(
+        ExecutorCommand begin, std::vector<ExecutorCommand> peers, std::shared_ptr<WorkerReceipt> receipt);
+
     /** 交付首轮计划。控制线程可在首轮回执前向窗口追加一次续算。 */
     std::future<BatchWindow::Tail> ExecuteWindowAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<BatchWindow> window);

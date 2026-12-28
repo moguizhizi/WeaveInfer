@@ -123,6 +123,9 @@ struct GenerationBackend {
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> releaseAsync;
     /** 常驻服务初始化时交接排队、到期与取消事件。整组回执校验前不能使用任何已恢复状态。 */
     std::function<std::future<ExecutorReply>(const ExecutorCommand &, std::shared_ptr<WorkerReceipt>)> beginAsync;
+    /** 多卡常驻路径借用本轮已核算的其他请求。入队时复制两条指令，完成通知覆盖两次组内通信。 */
+    std::function<std::future<RestoreBatchReply>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
+                                                 std::shared_ptr<WorkerReceipt>)> restoreBatchAsync;
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -296,6 +299,13 @@ private:
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
     ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
+    /** 按已确认的本卡资源登记实际提交的计算范围。 */
+    void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
+    /** 校验整组控制回执，成功后才更新公共共享页数。 */
+    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply);
+    /** 恢复时提前执行已有的独立批次，执行过的行从待提交列表移除，保留本轮原有扣账。 */
+    ExecutorReply BeginRound(const ExecutorCommand &begin, const GenerationEvents &events,
+                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
     void FinishRound(const GenerationEvents &events);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

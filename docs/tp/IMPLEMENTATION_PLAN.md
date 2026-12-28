@@ -1772,3 +1772,19 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [模拟协调器](../../test/distributed/qwen35_entry_fixture.py)和[会话检查](../../test/distributed/run_kv_progress.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--kv-progress-only --fixtures-only` 覆盖 TP1、TP4、流式部分输出和错误证据。只验证接收方，不能据此推断实际设备允许超出模型上下文 |
 
 模型上下文限制仍独立生效。生产配置若已确保整个可用上下文都能常驻，正常输入不会触发本节的单步超限。
+
+<a id="tp-model-features"></a>
+
+### 7.24 加载时确认各卡能力
+
+同一轮普通 TP 计算只能使用本次加载后各卡都支持的能力。协调器沿用加载应答，按 Rank 保留原始列表，按 Rank 0 的顺序计算交集。响应到达的先后顺序不影响结果。启动后不为能力确认补发逐轮查询。
+
+| 模块与技术 | 运行边界 |
+| --- | --- |
+| [模型执行器](../../src/distributed/qwen35_executor.cpp)与 [GPU Worker](../../src/distributed/executor_worker.cpp)，C++ | Qwen3.5 稠密文本执行器上报文本、贪心、分块和抢占归还。按配置追加显存前缀、主机前缀。公共采样模块根据本卡在采样组中的职责及工作区是否就绪追加采样能力。非根卡接收广播，只有采样卡执行最终抽样 |
+| [二进制编解码](../../src/distributed/executor_protocol.h)，C++ | 加载回执的分片、容量和分块约束之后追加 CAP1。用小端 uint32 编码数量和每个名字的字节长度。每卡 1 至 64 个不同名称，每个 1 至 64 字节，小写字母开头，后续允许小写字母、数字和下划线。帧总长仍受 1 MiB 限制。低层可解析省略该段的旧帧 |
+| [整组核对](../../src/distributed/weight_validation.cpp)与[公共生成会话](../../src/distributed/process_generation.cpp)，C++ | 稠密公共加载要求所有卡报告基础能力，有分块限制时检查分块能力，多槽检查抢占归还。前缀开关与指令一致，主机前缀要求全组一致。缺报或矛盾时定位 Rank 和设备，沿用加载失败卸载或隔离流程。仅正温度请求需要随机采样，缺少时在入队或执行前单独拒绝。卸载后清除能力 |
+| [协调器](../../tools/src/tp_generate.cpp)，C++ 与[会话适配](../../tools/weaveinfer/qwen3_process_session.py)，Python | 单次和常驻报告携带 model_features，含 ranks 和 common。Python 核对每卡配置、交集和卸载前后快照。未请求主机缓存且旧版会话始终省略该段时仍可连接。兼容模型的专有协议保持独立 |
+| [文本请求准备](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 在调用模板或分词器前检查输入，避免模板忽略图片后仍产生正常文本。HTTP 已在消息校验时拒绝非文本输入。新增模型能力须在对应请求入口明确检查，未知可选名称不会自动开放新输入形式 |
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 17 例检查分片、能力帧、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。

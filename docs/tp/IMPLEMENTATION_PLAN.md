@@ -2535,3 +2535,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 文本配置](../../src/distributed/qwen35_config.cpp)只在显式启用预测时要求一层稠密预测网络，层数与可连续预测的候选数分开处理。[C++ 加载计划](../../src/distributed/qwen35_checkpoint.cpp)将 15 个预测源张量组装为 12 个目标。输入投影按 [H, 2H] 和各归一化参数完整复制，预测层的全注意力和 MLP 按本卡头及通道切分，沿用同版的 QKV 与 Gate/Up 融合顺序。主干层序列、输入词表与输出头的绑定保持不变。
 - 预读时未获得预测开关的 Worker 收到正式配置后重新核对文件身份和源计划，只复用仍然匹配的预读数据。协调器据配置复核每张卡实际读取的分片。[C++ 设备装载](../../src/distributed/qwen35_weights.cpp)沿用 FP16 投影与 FP32 归一化的分配和容量检查。只有预测前向、状态与验证都已接通的执行器才能声明可执行能力。
 - [Python 权重夹具](../../test/distributed/run_mtp_weights.py)通过 --mtp-weights-only 独立枚举文件区间和目标数据。[C++ 权重检查器](../../test/distributed/qwen35_weight_check.cpp)分别支持主机原始字节和 CUDA 单卡回读指定分片。后者不执行多卡计算。验收拆分见 [TP-04AM5a](../../project/TODO.md#tp-04am5a)、[TP-04AM5b](../../project/TODO.md#tp-04am5b)、[TP-04AM5c](../../project/TODO.md#tp-04am5c)。
+
+<a id="mtp-dense-process"></a>
+
+### 7.104 Qwen3.5 稠密单卡预测、验证和混合缓存回退
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在 FP16 单卡 Eager 路径按加载选项启用一层预测网络。线性注意力 K 头宽度须为 128，卷积窗口为 4。序列算子最多支持 6 个位置，本执行器最多预测 5 个候选，实际数量还受用户上限和本轮调度预算约束。按并发上限和候选上限同时预留临时窗口、递归矩阵、独立预测 KV、隐状态和分数空间。关闭时不创建预测历史。多卡和图执行独立验收，当前组合在加载时明确拒绝。
+- [同版 C++ 模型](../../src/models/qwen3_5.cpp)在 Prefill 中将归一化隐状态与后继 Token 配对，分块边界仅使用已知提示词。待采样的位置保存末行隐状态，下一步直接读取本卡结果槽中的 X。后续候选依次依赖前一次预测的 ID 和隐状态。预测层暂时追加的后缀只用于本条预测链。普通 Decode 也按位置维护预测历史。未配置停止条件、随机采样或恢复的前缀缺少预测历史时使用普通解码。
+- 主模型一次前向验证同一请求的 X 和 K 个候选。[CUDA C++ 算子](../../src/devices/cuda/fastllm-cuda.cu)为每个可回退位置写入 FP16 卷积历史和递归矩阵。[Worker 完成流程](../../src/distributed/executor_batch.h)按本批紧凑分数行采样，确认输出后由[进程缓存位置](../../src/distributed/qwen35_cache_state.h)提交有效前缀。若保留 M 行，部分接受时恢复下标 M−1 的两份快照，只释放整页无效的独占 KV。全部接受时直接使用完整主模型状态。预测层根据保留的真实隐状态重建对应后缀。最后一个新输出留到下一轮，页容量在所有保留操作结束后读取。
+- [Python 对照检查](../../test/distributed/run_mtp_process.py)通过 --mtp-process-only 分开检查模拟证据和正式生成。设备检查使用相同提示词、分块和缓存策略，核对真实候选、采样槽、页数、主模型及预测位置和逐级 Token 比对。--mtp-output-only 另行检查 C++ 主机提交、回退失败与回执。各层设备张量一致性和性能另行验证，见 [TP-04AO7](../../project/TODO.md#tp-04ao7)。

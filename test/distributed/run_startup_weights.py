@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from delayed_weight_worker import wait_for_local_reads
 from generation_alignment import compare_generation_top5
+from run_communicator_startup import verify_members
 from run_http_admission import require
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
@@ -141,6 +142,7 @@ def probe(args, directory, row, *, peer=False):
             ready = row[label + "_startup"] = session.ready
             require(ready["backend"] == "qwen35_process_tp4_eager" and
                     [w["device"] for w in ready["workers"]] == list(range(4)), "incorrect process group")
+            verify_members((session.output / "native.stderr.log").read_text(errors="replace"), ready["workers"])
             if label == "delayed":
                 audit_trace(session.output / "native.stderr.log", row)
             result = row[label] = model.generate(dict(token_ids=[1, 2, 3], max_new_tokens=4, top_k=0, top_p=1,

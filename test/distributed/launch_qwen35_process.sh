@@ -329,6 +329,10 @@ elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --communicator-startup-only ]]; then
+    shift
+    name=communicator_startup
+    runner=run_communicator_startup.py
 elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights

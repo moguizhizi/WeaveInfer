@@ -46,4 +46,7 @@ if __name__ == "__main__":
             raise RuntimeError("requires private native session log")
         wait_for_local_reads(log, time.monotonic() + 40)
         os.write(2, b"[weight-gate] release rank=2\n")
+        if Path(__file__).name == "fail-bind-worker":
+            # 只影响本次测试的新进程，执行原生 Worker 的正常设备绑定失败路径。
+            os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     os.execv(target, [str(target), *sys.argv[1:]])

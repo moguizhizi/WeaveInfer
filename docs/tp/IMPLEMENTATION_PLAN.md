@@ -1991,3 +1991,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. [Python 协议校验](../../tools/weaveinfer/worker_recovery.py)核对协调器、累计尝试序号、启动记录和能力。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)复核旧成员退出、新成员所属进程组及逐卡空闲容量。保留首次握手，后续组事件另存于 worker-events.jsonl。重建失败或协议不符时终止该会话并唤醒监督线程。
 3. [Python 副本选择](../../tools/weaveinfer/process_dp.py)逐副本刷新组身份、前缀和负载，隔离期间只向其他可用副本派发。全部不可用时新请求返回 HTTP 503。协调进程存活且正在重建时不并行启动外层协调器重建。
 4. [Python 后台专项](../../test/distributed/run_worker_recovery.py)使用 --worker-recovery-only --fixtures-only，模拟协调器更换真实子进程。验收范围见 [TP-04AR4a](../../project/TODO.md#tp-04ar4a)。实机加载和在途恢复另验。
+
+<a id="worker-recovery-device"></a>
+
+### 7.42 空闲组重建的设备验收
+
+[Python 检查器](../../test/distributed/run_worker_recovery.py)通过[后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--worker-recovery-only`，设备模式需要已有产物目录、模型目录和编译架构。仅在 Linux 支持 pidfd 时对本用例启动的专用进程注入故障。固定进程句柄后再次核对父进程、进程组和成员身份，禁止向外部服务发信号。
+
+- [单卡及双卡](../../project/TODO.md#tp-04ar4b)先完成一轮生成，再让末卡退出。C++ 协调器负责整组替换和模型重载，Python 在故障期间检查拒绝接单，恢复后复用原连接提交相同请求。
+- [普通双副本](../../project/TODO.md#tp-04s10c)检查另一组能在重建期间持续生成，随后检查恢复组重新进入负载路由。用例显式选择重建间隔以观察隔离窗口，不设产品默认值。
+- Python 分别保存逐步输出、最终 Token、解码文本、候选证据、成员与清理记录。每个请求按 exact、top5、top5_near_tie 依次判断，身份或清理异常单独判失败。模拟模式只验证脚本与服务交接。

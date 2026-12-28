@@ -945,7 +945,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AR2a](#tp-04ar2a) | [空闲组重建控制流程](../docs/tp/IMPLEMENTATION_PLAN.md#idle-worker-rebuild) | 已接入六项主机用例 | 待编译和主机验证 | 未验收 | 验证有限重建、连续故障、主动关停与健康组保护 |
 | [TP-04AR3](#tp-04ar3) | [19.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接显式上限与间隔，默认值未定 | 待编译及实机验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
 | [TP-04AR4](#tp-04ar4) | [19.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 空闲组已接身份核验和服务交接，在途恢复待接入 | 待编译及实机验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
-| [TP-04AR4a](#tp-04ar4a) | [空闲组恢复与副本路由模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-service) | 已接入 Python 服务与多副本路由 | 28/28 模拟通过 | 验收成功 | 核对新旧成员、事件顺序、负载、隔离与恢复后生成，仅模拟协调器 |
+| [TP-04AR4a](#tp-04ar4a) | [空闲组恢复与副本路由模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-service) | 已接入 Python 服务与多副本路由 | 31/31 模拟通过 | 验收成功 | 核对新旧成员、事件顺序、负载、隔离与恢复后生成，仅模拟协调器 |
+| [TP-04AR4b](#tp-04ar4b) | [空闲组重载后真实生成](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-device) | 已接 TP1 和 TP2 设备用例 | 待编译和 GPU 验证 | 未验收 | 专用进程故障、全组替换与相同输入再生成 |
+| [TP-04S10c](#tp-04s10c) | [健康副本在重载期间独立生成](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-device) | 已接 DP2 设备用例 | 待编译和 GPU 验证 | 未验收 | 健康组在故障组恢复前完成同输入生成，旧副本重建后重新接单 |
 | [TP-04AS1](#tp-04as1) | [19.2 未执行请求保留原队列](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 首次排队的请求保留顺序和已等待时间，新组就绪后再检查准入 |
 | [TP-04AS2](#tp-04as2) | [19.2 未对外输出的 Prefill 重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认输入完整且尚未输出后才可从头重算，旧代次收尾与重算资格的衔接待细化 |
 | [TP-04AS3](#tp-04as3) | [19.2 Decode 中断反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 终止受影响的生成并明确报错，不重复发送已返回内容 |
@@ -4468,6 +4470,16 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ar4a"></a>
 
 **TP-04AR4a｜空闲组恢复与副本路由模拟**　2026-12-28 [后台专项](../test/distributed/run_worker_recovery.py)经正式模型工厂验证 TP1、TP2、普通 DP、慢回调、旧成员存活、错误身份、容量变化、重建失败和关停。证据 20261228T055953Z_worker_recovery_ecfe8844，28 项通过。另有 52 组共 1172 项模拟及兼容性回归通过。模拟协调器启动真实子进程，未执行原生编译、权重重载或 GPU 推理，实机见 [TP-04AR4](#tp-04ar4)。
+
+补充三项专用模拟。用进程文件描述符使本用例创建的子进程退出，复用设备专项的身份核验和三级输出比对流程，固定合成输出。证据 20261228T060422Z_worker_recovery_f9b8587d，共 31 项模拟通过，另有 5 组 108 项兼容回归通过。
+
+<a id="tp-04ar4b"></a>
+
+**TP-04AR4b｜空闲组重载后真实生成**　[设备专项](../test/distributed/run_worker_recovery.py)只使用新启动的协调器。分别使单卡 Worker 和双卡组的末卡退出，检查原协调器未变、全组替换、启动与退出证据、输入及采样参数一致、流式输出和最终结果一致，再按项目三级规则判定重建前后生成。实机报告待补。
+
+<a id="tp-04s10c"></a>
+
+**TP-04S10c｜健康副本在重载期间独立生成**　[设备专项](../test/distributed/run_worker_recovery.py)使用普通 DP2，每副本一张卡。要求另一副本在故障组恢复前完成独立请求并保持身份。重建后原副本再次接单，逐次记录生成结论和进程清理证据。实机报告待补。
 
 <a id="tp-04as1"></a>
 

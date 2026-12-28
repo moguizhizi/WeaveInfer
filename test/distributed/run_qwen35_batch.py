@@ -219,7 +219,7 @@ def native(args, directory, row, *, peer=False, shared=False):
 
 
 def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native, world=1,
-              device_backend=None, model_free=False):
+              device_backend=None, model_free=False, device_warmup=1):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
@@ -233,6 +233,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param world 设备用例启动的实际 TP 组大小。主机和模拟检查单独标识。
      * @param device_backend 跨多个 TP 规模的设备套件可提供总体说明，实际配置仍逐例记录。
      * @param model_free 纯通信专项使用 --build 和 --architecture 选择设备，无需模型目录。
+     * @param device_warmup 设备用例预热次数，加载阶段就应拒绝的测试填零。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -265,7 +266,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
                 gpu=capture(["nvidia-smi", "--query-gpu=name,uuid", "--format=csv,noheader"]) if on_device else "未使用",
                 cuda=capture(["nvidia-smi"]) if on_device else "未使用", architecture=args.architecture or "无 GPU",
-                seed=0, warmup=int(on_device), iterations=1, repeats=1)
+                seed=0, warmup=device_warmup if on_device else 0, iterations=1, repeats=1)
     rows = []
     for name in cases:
         row = dict(case=name, backend=backend, status="FAIL")

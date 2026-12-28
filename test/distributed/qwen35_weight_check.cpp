@@ -170,6 +170,12 @@ void CheckRejection(qwen35::DenseLayout &layout, const std::string &mode) {
         if (std::string(error.what()).find(expected) == std::string::npos ||
             ((mode == "source_limit" || mode.rfind("vocabulary_", 0) == 0 ||
               mode.rfind("partition_", 0) == 0) && writes.load() != 0)) throw;
+        if (mode == "partition_keys" || mode == "partition_values") {
+            const auto heads = "TP=" + std::to_string(layout.world) + " rank=" + std::to_string(layout.rank) +
+                " linear K heads=" + std::to_string(layout.config.keyHeads) +
+                " V heads=" + std::to_string(layout.config.valueHeads);
+            if (std::string(error.what()).find(heads) == std::string::npos) throw;
+        }
         std::cerr << error.what() << '\n';
         std::cout << "{\"status\":\"PASS\",\"backend\":\"process/host-weights\",\"observed_error\":\""
                   << expected << "\"}\n";

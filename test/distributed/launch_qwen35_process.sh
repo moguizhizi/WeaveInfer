@@ -325,6 +325,10 @@ elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation
     runner=run_qwen35_validation.py
+elif [[ ${1:-} == --linear-limit-only ]]; then
+    shift
+    name=linear_limit
+    runner=run_linear_limit.py
 elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition

@@ -331,7 +331,62 @@ def dp_pair(channel, reader, model, report, cache):
         send(channel, result)
 
 
-def serve(args, report):
+def replace_workers(channel, root, report, ready, children, stack):
+    """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
+    mode = root.name.removeprefix("resident_load_dp_wr_")
+    if report["workers"][0]["device"] and mode != "all":
+        return
+
+    def wait(name):
+        deadline = time.monotonic() + 10
+        while not (root / name).exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError(name)
+            time.sleep(0.01)
+
+    wait("trigger")
+    pid = os.getpid()
+    if mode != "survivor":
+        for child in children:
+            child.stdin.close()
+            child.wait(timeout=3)
+    lost = dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="idle exit")
+    if mode == "origin":
+        lost["coordinator_pid"] += 1
+    if mode != "unsolicited":
+        send(channel, lost)
+    if mode == "duplicate":
+        send(channel, lost)
+    if mode == "failed":
+        send(channel, dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, reason="load failed"))
+        return
+
+    wait("resume")
+    new = [stack.enter_context(subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                                                stdin=subprocess.PIPE)) for _ in children]
+    workers = [dict(old, pid=child.pid) for old, child in zip(report["workers"], new, strict=True)]
+    if mode == "stale":
+        workers[0]["pid"] = children[0].pid
+    if mode == "rank":
+        workers[0]["rank"] = 1
+    if mode == "foreign":
+        workers[0]["pid"] = pid
+    report.update(workers=workers, worker_epoch={"epoch": 0, "skip": 2, "excess": 3, "bool": True}.get(mode, 1))
+    fresh = dict(ready, event="worker_group_ready", **report)
+    if mode == "capacity":
+        fresh["kv_capacity"]["max_available_pages"] += 1
+    if mode == "history":
+        fresh["startup_attempts"][0]["worker_pid"] = new[0].pid
+    if mode == "load":
+        fresh["load"] = resident_load(report, 2)
+    if mode == "drift":
+        fresh["load"]["workers"][1].update(total_pages=18, free_pages=18)
+    send(channel, fresh)
+    if mode == "old_result":
+        report["workers"] = report["initial_workers"]
+
+
+def serve(args, report, children, stack):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
     cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
@@ -435,8 +490,15 @@ def serve(args, report):
         if case.startswith("kv_http_") and case != "kv_http_legacy":
             pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
-        send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                           token_events=True, cancellation="request_id_datagram", **capability))
+        if "--worker-restart-limit" in args and not case.endswith("_no_ack"):
+            report.update(worker_epoch=0, worker_restart_limit=int(args["--worker-restart-limit"]),
+                          worker_restart_interval_ms=int(args["--worker-restart-interval-ms"]),
+                          initial_workers=report["workers"])
+        ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
+                     token_events=True, cancellation="request_id_datagram", **capability)
+        send(channel, ready)
+        if case.startswith("resident_load_dp_wr_") and not case.endswith(("_no_ack", "_slow")):
+            replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_pair_"):
                 dp_pair(channel, reader, Path(args["--model"]), report, cache)
@@ -543,6 +605,8 @@ def serve(args, report):
                     if case == "resident_prefix_absent":
                         result.pop("restored_tokens")
                 send(channel, result)
+                if case == "resident_load_dp_wr_slow" and data["id"] == 1:
+                    replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 
 def main():
@@ -615,7 +679,7 @@ def main():
         if model.name in ("wrong_coordinator", "single_wrong_coordinator"):
             report["coordinator_pid"] = child.pid
         if "--session-fd" in args:
-            serve(args, report)
+            serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
             if len(devices) > 1:

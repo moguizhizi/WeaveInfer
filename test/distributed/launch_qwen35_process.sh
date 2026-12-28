@@ -201,6 +201,10 @@ elif [[ ${1:-} == --qwen35-dp-batch-only ]]; then
     shift
     name=qwen35_dp_batch
     runner=run_qwen35_dp_batch.py
+elif [[ ${1:-} == --worker-recovery-only ]]; then
+    shift
+    name=worker_recovery
+    runner=run_worker_recovery.py
 elif [[ ${1:-} == --qwen35-dp-native-only ]]; then
     shift
     name=qwen35_dp_native

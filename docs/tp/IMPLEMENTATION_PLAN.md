@@ -2032,3 +2032,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 2. [C++ 启动流程](../../include/distributed/worker_recovery.h)在仍有保留提交时，将单次建组和装载交给[临时异步任务](../../tools/src/tp_service_io.h)。任务不修改原请求。控制线程按取消、装载结束凭据和最近截止时间唤醒，返回前收回启动任务。空闲恢复及正常计算保持原有线程分工。
 3. [C++ 回执](../../tools/src/tp_generate.cpp)使用旧组冻结身份。只证明该请求不再持有设备资源，连接可继续接收组事件。未核验新组前不发布空闲负载、不恢复接单。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)核验[停止凭据](../../tools/weaveinfer/worker_recovery.py)、原始 UUID、取消发送记录及原时限。停止的提交不进入新组，也不会再次收到整组终止错误。
 4. 后台专项 --recovery-failure-only 分别提供[模拟服务检查](../../project/TODO.md#tp-04as6a)和[C++ 主机检查](../../project/TODO.md#tp-04as6b)。真实进程退出、权重重载及设备资源安全见 [TP-04AS6](../../project/TODO.md#tp-04as6)。
+
+<a id="inflight-recovery-device"></a>
+
+### 7.46 在途 Worker 故障的设备验收
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--inflight-recovery-only` 专项分别在 Qwen3.5 稠密模型 TP1、TP2 下使用 Eager、关闭前缀缓存。只允许在专用测试会话中运行，禁止指向已有服务。
+
+- [Python 检查器](../../test/distributed/run_inflight_recovery.py)经正式入口生成无故障对照，在同一连接的下一次提交中注入一次故障。[注入器](../../test/distributed/run_worker_recovery.py)核对专用协调器和目标子进程身份后，使用 pidfd 定向终止该 Worker。重建后再次提交独立请求，核验 Worker 更换及关闭结果。
+- [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
+- 完整生成逐请求按 exact、top5、top5_near_tie 顺序验收。附加 `--fixtures-only` 仅运行[模拟进程与合成轨迹](../../project/TODO.md#tp-04as2a)，不覆盖[分块重算](../../project/TODO.md#tp-04as2b)或[解码中断](../../project/TODO.md#tp-04as3b)设备验收。

@@ -12,8 +12,8 @@ from tp_process_utils import isolated_process, wait_case
 
 ACTIVE = {"single": (3,), "split": (3, 2), "packed": (1, 3), "idle": (0, 3), "idle_last": (1, 0),
           "uneven": (3, 0, 1, 2), "remote": (0, 0, 0, 2), "tied": (2, 3), "raw": (1, 2),
-          "all_idle": (0, 0), "fault": (1, 2)}
-BAD = ("owner", "duplicate", "invalid", "padding", "write", "input", "missing", "extra", "error", "nonfinite")
+          "all_idle": (0, 0), "fault": (1, 2), "mixed": (1, 3), "repeat": (1, 2)}
+BAD = ("state_index", "layer_kind", "feed_forward", "owner", "duplicate", "invalid", "padding", "write", "input", "missing", "extra", "error", "nonfinite")
 WARN = ("probability", "expert_value", "merged")
 FORMAT = struct.Struct("<I6i6f48e24e48s")
 
@@ -55,11 +55,13 @@ def values(key, shape, tied):
 
 def build(directory, name):
     """/** 改写测试夹具第一层的稀疏权重，保留两类保存格式、真实字节宽度和原始分片索引。 */"""
-    setup(directory, {"single": "single", "split": "split_ep4_rank0"}.get(name, "packed_ep4_rank0"))
+    setup(directory, {"single": "single", "mixed": "mixed", "split": "split_ep4_rank0"}.get(name, "packed_ep4_rank0"))
     model = directory / "model"
     path = model / "config.json"
     config = json.loads(path.read_text())
     config["text_config"]["norm_topk_prob"] = name != "raw"
+    if name == "repeat":
+        config["text_config"].update(num_hidden_layers=4, layer_types=["linear_attention", "full_attention"] * 2)
     path.write_text(json.dumps(config))
     for path in model.glob("*.safetensors"):
         blob = bytearray(path.read_bytes())
@@ -75,6 +77,27 @@ def build(directory, name):
                 raise ValueError("bad matrix " + key)
             blob[end + start:end + stop] = payload
         path.write_bytes(blob)
+    if name == "repeat":
+        index = model / "model.safetensors.index.json"
+        mapping = json.loads(index.read_text())
+        for part in set(mapping["weight_map"].values()):
+            path = model / part
+            blob = path.read_bytes()
+            end = 8 + struct.unpack_from("<Q", blob)[0]
+            header = json.loads(blob[8:end])
+            data = bytearray(blob[end:])
+            for key, tensor in list(header.items()):
+                if ".layers." not in key:
+                    continue
+                extra = key.replace(".layers.0.", ".layers.2.").replace(".layers.1.", ".layers.3.")
+                lo, hi = tensor["data_offsets"]
+                header[extra] = dict(tensor, data_offsets=[len(data), len(data) + hi - lo])
+                data.extend(data[lo:hi])
+                mapping["weight_map"][extra] = part
+            encoded = json.dumps(header).encode()
+            encoded += b" " * (-len(encoded) % 8)
+            path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+        index.write_text(json.dumps(mapping))
     for rank, n in enumerate(ACTIVE[name]):
         data = [float(i == column(rank, pos)) if pos < n else math.nan for pos in range(3) for i in range(8)]
         if name == "fault" and rank == 0:
@@ -109,11 +132,19 @@ def reference(directory, name, rank, n):
     return [int(fault), *ids, *scores, *experts, *output, (directory / f"{rank}.input").read_bytes()]
 
 
+def bindings(name):
+    """/** 固定四层示例中两类缓存分别计数，混合示例仅第二层采用稠密前馈。 */"""
+    lines = ["0 L 0 0 S", "1 F 0 12 D" if name == "mixed" else "1 F 0 0 S"]
+    return lines + (["2 L 1 0 S", "3 F 1 0 S"] if name == "repeat" else [])
+
+
 def audit(directory, name, row):
     """/** 将位置错误、越界写和缺失记录判为功能故障，单独统计有效张量误差。 */"""
     samples = []
     row["ranks"] = []
     for rank, active in enumerate(ACTIVE[name]):
+        if (directory / f"{rank}.layers").read_text().splitlines() != bindings(name):
+            raise ValueError("invalid MoE layer binding")
         data = (directory / f"{rank}.output").read_bytes()
         if len(data) != FORMAT.size:
             raise ValueError("wrong result length")
@@ -145,6 +176,11 @@ def fixture(directory, case, row):
     name = "uneven" if case in BAD + WARN else case
     build(directory, name)
     for rank, active in enumerate(ACTIVE[name]):
+        lines = bindings(name)
+        if rank == 2:
+            lines[1] = {"state_index": "1 F 1 0 S", "layer_kind": "1 L 0 0 S",
+                        "feed_forward": "1 F 0 0 D"}.get(case, lines[1])
+        (directory / f"{rank}.layers").write_text("\n".join(lines) + "\n")
         result = reference(directory, name, rank, active)
         if rank == 2:
             changes = {"owner": (1, 3), "duplicate": (2, result[1]), "invalid": (1, 7), "padding": (9, 1),

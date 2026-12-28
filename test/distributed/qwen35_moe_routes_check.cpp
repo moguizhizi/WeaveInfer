@@ -1,4 +1,4 @@
-#include "distributed/qwen35_moe_block.h"
+#include "distributed/qwen35_moe_model.h"
 #include "distributed/worker_cuda.h"
 #include "distributed/worker_nccl.h"
 #include <chrono>
@@ -55,12 +55,25 @@ void Save(std::ofstream &file, const void *data, size_t bytes) {
 void Run(int rank, int world, size_t active, ncclComm_t comm) {
     const Qwen35MoeShardLoader loader("model", rank, world);
     const auto &plan = loader.Plan();
-    Qwen35MoeDeviceWeights weights(loader, rank, 2, SIZE_MAX, SIZE_MAX);
+    const qwen35_moe::Model model(loader, rank, comm, 2, SIZE_MAX, SIZE_MAX);
+    if (!model.Norm() || !model.Embedding() || !model.Output() || !model.WeightBytes() ||
+        (model.Embedding() == model.Output()) != (plan.output != "lm_head.weight"))
+        throw std::runtime_error("invalid MoE vocabulary binding");
+    const auto prefix = std::to_string(rank);
+    std::ofstream bindings(prefix + ".layers");
+    for (size_t i = 0; i < model.Config().layers.size(); ++i) {
+        const auto &layer = model.At(i);
+        if (!layer.before || !layer.after) throw std::runtime_error("missing MoE norms");
+        bindings << i << ' ' << (std::holds_alternative<qwen35_moe::Full>(layer.attention) ? "F" : "L")
+                 << ' ' << layer.plan.state << ' ' << layer.plan.denseWidth << ' '
+                 << (std::holds_alternative<qwen35_moe::Block>(layer.feedForward) ? "S" : "D") << '\n';
+    }
+    bindings.close();
+    if (!bindings) throw std::runtime_error("write MoE bindings");
     constexpr size_t capacity = 3;
     if (plan.hidden != 8 || plan.topK != 2 || active > capacity) throw std::runtime_error("fixture dimensions");
-    const qwen35_moe::Block block(plan, weights, 0, rank, comm);
+    const auto &block = std::get<qwen35_moe::Block>(model.At(0).feedForward);
     const auto size = block.Workspace(capacity);
-    const auto prefix = std::to_string(rank);
     const size_t bytes = capacity * plan.hidden * 2;
     std::vector<uint8_t> host(bytes);
     std::ifstream source(prefix + ".input", std::ios::binary);

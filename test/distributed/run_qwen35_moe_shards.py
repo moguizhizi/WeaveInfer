@@ -19,7 +19,9 @@ ERRORS = {"wrong_model": "expected qwen3_5_moe", "dense": "invalid MoE text_conf
           "limit": "allocation limit exceeded", "invalid_rank": "invalid MoE rank/world",
           "missing_head": "missing MoE tensor", "alias": "missing or ambiguous MoE embedding",
           "conflict": "conflicting MoE parameter", "quant": "unsupported MoE quantization",
-          "sparse": "invalid MoE dense layer", "length": "invalid MoE layer count"}
+          "sparse": "invalid MoE dense layer", "length": "invalid MoE layer count",
+          "odd_rotary": "invalid MoE rotary dimension", "rope_alias": "conflicting MoE parameter",
+          "heads": "invalid MoE attention heads"}
 MUTATIONS = ("wrong_rank", "missing_shared", "wrong_source", "wrong_row", "wrong_data", "duplicate_target",
              "overread", "wrong_head", "wrong_bytes")
 FIXTURES = ("packed_ep4_rank0", "split_ep4_rank3", "single", "flat", "mixed", "empty_rank", "plan", *MUTATIONS)
@@ -43,6 +45,12 @@ def adapt(name, root, shapes):
         text["layer_types"].pop()
     if name == "conflict":
         root["num_experts"] = 9
+    if name == "odd_rotary":
+        text["partial_rotary_factor"] = 0.25
+    if name == "rope_alias":
+        text["rope_parameters"] = dict(partial_rotary_factor=1)
+    if name == "heads":
+        text["linear_num_key_heads"] = 3
     if name == "quant":
         root["quantization_config"] = {}
     if name == "alias":

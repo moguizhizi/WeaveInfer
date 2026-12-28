@@ -434,6 +434,36 @@ class Qwen3ProcessSession:
                     raise RuntimeError("CUDA Graph decode count mismatch")
         self._graph_state = copy.deepcopy(states)
 
+    def coordinator_fault(self):
+        """/** 检查本地会话及组长状态，不提前回收组长，不发送探测指令。 */"""
+        if self.state != "ready":
+            return "session " + self.state
+        try:
+            # 不能用 Popen.poll() 抢先回收组长，否则清理时进程组编号可能已复用。
+            if os.waitid(os.P_PID, self._process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return "coordinator exited"
+            if self._responses is not None and self._responses.failed:
+                return "session reader failed"
+            probe = select.poll()
+            probe.register(self._socket, select.POLLRDHUP)
+            if probe.poll(0):
+                return "coordinator disconnected"
+        except (OSError, ValueError):
+            return "coordinator unavailable"
+        return None
+
+    def watch_disconnect(self, poller):
+        """/** 监督线程只关心挂断和错误事件，正常消息仍由会话读取。 */"""
+        poller.register(self._socket, select.POLLRDHUP)
+
+    def discard_failed_group(self):
+        """/** 副本停止准入且已无调用者后回收失联进程组，不向失效连接发送关机指令。 */"""
+        with self._lock:
+            if self.state == "ready":
+                self._dispose("failed")
+            if not self.process_group_reaped:
+                raise RuntimeError("could not confirm coordinator group cleanup")
+
     def _dispose(self, state):
         self.state = "closing" if state == "closed" else state
         try:

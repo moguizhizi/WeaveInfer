@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import select
+import socket
 import threading
 import time
 import uuid
@@ -18,11 +20,15 @@ from .qwen3_process_chat import validate_request
 from .qwen3_process_session import BACKEND, GenerationCancelled
 
 
+class ReplicaUnavailable(RuntimeError):
+    """/** 一次执行所依赖的普通 DP 副本失联。调用方不得重试已交给该副本的生成。 */"""
+
+
 class ProcessDPModel:
     """/**
      * 管理互斥 GPU 上的完整模型副本；每个副本有独立协调器、TP worker 和 KV。
      * 全部副本就绪后才接受请求；三种策略都固定请求归属并在健康副本上排队。
-     * 启动失败回收已启动副本；运行故障停止整个池的新分配，不自动重试。
+     * 启动失败回收已启动副本。运行中隔离失联副本，已交付执行的请求不自动重试。
      * 调用者须使用上下文管理器或 close；Token 回调不得重入生成或关闭模型。
      */"""
 
@@ -52,6 +58,10 @@ class ProcessDPModel:
         self._prepare_lock = threading.Lock()
         self._status, self._failure = 'starting', None
         self._maintenance = False
+        self._isolated = {}  # rank -> 本次失联原因，停止新提交后保留至本副本实例销毁。
+        self._cleanup_errors = {}  # rank -> 无法确认进程组退出的原因，隔离和回收成功分别记录。
+        self._monitor = None  # 全部副本首次就绪后启动的 Python 服务监督线程，关停时先唤醒再回收。
+        self._wake = None  # 服务独占的本地通知套接字对，复用同一唤醒处理隔离、执行位归还及停服。
         self._busy, self._next_rank, self._next_id = set(), 0, 1
         self.replicas = []
         self._prefixes = [[] for _ in range(self.dp_size)]
@@ -108,7 +118,11 @@ class ProcessDPModel:
                 raise RuntimeError('DP replicas share worker PIDs')
             (self.output / 'allocation.json').write_text(json.dumps(self.plan, ensure_ascii=False, indent=2))
             (self.output / 'replicas.ready.json').write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
+            self._wake = socket.socketpair()
+            self._wake[1].setblocking(False)
             self._status = 'ready'
+            self._monitor = threading.Thread(target=self._supervise, name="dp-coordinators", daemon=True)
+            self._monitor.start()
             args.path = str(self.model_path)
         except BaseException as error:
             try:
@@ -122,10 +136,68 @@ class ProcessDPModel:
     @property
     def state(self):
         with self._condition:
-            if self._status == 'ready' and (self._failure is not None or
-                    any(replica.state != 'ready' for replica in self.replicas)):
-                return 'failed'
+            if self._status == 'ready':
+                self._detect_faults()
+                if self._failure is not None or len(self._isolated) == self.dp_size:
+                    return 'failed'
             return self._status
+
+    def _notify_monitor(self):
+        if self._wake is not None:
+            try:
+                self._wake[1].send(b"1")
+            except BlockingIOError:
+                pass  # 已有唤醒在途，监督线程会重新读取全部故障状态。
+
+    def _detect_faults(self):
+        """/** 持有调度锁时剔除失联副本。挂断只说明不能继续提交，回收另行核实。 */"""
+        for rank, replica in enumerate(self.replicas):
+            if rank in self._isolated:
+                continue
+            reason = replica.session.coordinator_fault()
+            if reason:
+                self._isolated[rank] = reason
+                self._prefixes[rank] = []
+                if len(self._isolated) == self.dp_size:
+                    self._cancel_queued(ReplicaUnavailable('no available DP replica'))
+                self._condition.notify_all()
+                self._notify_monitor()
+
+    def _supervise(self):
+        """/** 按连接事件监督普通 DP 副本。整组回收不能持有调度锁或阻塞健康副本。 */"""
+        handled = set()
+        reader = self._wake[0]
+        while True:
+            poller = select.poll()
+            poller.register(reader, select.POLLIN)
+            cleanup = []
+            with self._condition:
+                if self._status != 'ready':
+                    return
+                self._detect_faults()
+                for rank, replica in enumerate(self.replicas):
+                    if rank not in self._isolated:
+                        try:
+                            replica.session.watch_disconnect(poller)
+                        except (OSError, ValueError):
+                            self._notify_monitor()  # 执行线程恰好关闭连接，下一次检查按会话终态处理。
+                    elif rank not in handled and rank not in self._busy:
+                        cleanup.append(rank)
+                        handled.add(rank)
+            for rank in cleanup:
+                try:
+                    self.replicas[rank].session.discard_failed_group()
+                except Exception as error:
+                    with self._condition:
+                        self._cleanup_errors[rank] = str(error)
+            if any(fd == reader.fileno() for fd, _ in poller.poll()):
+                reader.recv(4096)
+
+    def replica_faults(self):
+        """/** 健康检查仅返回身份和本地故障信息，不因单个副本失效关闭健康副本。 */"""
+        with self._condition:
+            return [dict(dp_rank=rank, reason=reason, reaped=self.replicas[rank].session.process_group_reaped,
+                         cleanup_failed=rank in self._cleanup_errors) for rank, reason in sorted(self._isolated.items())]
 
     def _refresh_prefixes(self, rank):
         """/** 只使用原生已确认的完整目录替换本地记录；取消仍可能保留有效Prompt快照。 */"""
@@ -170,6 +242,31 @@ class ProcessDPModel:
                     score=waiting + running + waiting * 6 * max(0.0, usage - 0.5)))
             return result
 
+    def _select_replica(self, request):
+        """/** 在调度锁内按原策略选择可用副本，初次分发和确定未发送时的重新选择共用。 */"""
+        snapshot = self.load_snapshot()
+        candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
+        candidates = [r for r in candidates if r not in self._isolated]
+        if not candidates:
+            raise ReplicaUnavailable('no available DP replica')
+        # 已预约但尚未取得执行位的队首同样占用副本。全部忙时仍在选定副本 FIFO 等待。
+        idle = [r for r in candidates if r not in self._busy and not self._queues[r]]
+        choices = idle or candidates
+        scores = {}
+        if self.routing == 'load':
+            rank = min(candidates, key=lambda item: snapshot[item]['score'])
+        elif self.routing == 'prefix':
+            if request is None:
+                raise ValueError('prefix routing requires tokenized request')
+            scores = {rank: self._prefix_score(rank, request['token_ids']) for rank in choices}
+            rank = max(choices, key=lambda item: scores[item])
+        else:
+            rank = choices[0]
+        self._next_rank = (self._next_rank + 1) % self.dp_size
+        return rank, dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
+                          idle_ranks=idle, estimated_reused_tokens=scores.get(rank), wait_ms=0.0,
+                          isolated_ranks=sorted(self._isolated))
+
     def _reserve(self, cancel_event=None, deadline=None, request=None, *, _uuid=None):
         """/**
          * 先固定提交身份，再选择副本。入口与副本池之间只传递服务端生成的标识。
@@ -185,7 +282,7 @@ class ProcessDPModel:
             raise ValueError("expected lowercase UUID v4")
         with self._condition:
             if self.state != 'ready':
-                raise RuntimeError(f'DP pool is {self.state}; routing unavailable')
+                raise ReplicaUnavailable(f'DP pool is {self.state}; routing unavailable')
             started = time.monotonic()
             deadline = started + self.timeout if deadline is None else deadline
             if cancel_event is not None and cancel_event.is_set():
@@ -194,28 +291,11 @@ class ProcessDPModel:
                 raise TimeoutError('DP admission deadline exceeded')
             if key in self._reserved_uuids:
                 raise ValueError("duplicate active DP UUID")
-            snapshot = self.load_snapshot()
-            candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
-            # 已预约但尚未取得执行位的队首同样占用副本。全部忙时仍在选定副本 FIFO 等待。
-            idle = [r for r in candidates if r not in self._busy and not self._queues[r]]
-            choices = idle or candidates
-            scores = {}
-            if self.routing == 'load':
-                rank = min(candidates, key=lambda item: snapshot[item]['score'])
-            elif self.routing == 'prefix':
-                if request is None:
-                    raise ValueError('prefix routing requires tokenized request')
-                scores = {rank: self._prefix_score(rank, request['token_ids']) for rank in choices}
-                rank = max(choices, key=lambda item: scores[item])
-            else:
-                rank = choices[0]
-            self._next_rank = (self._next_rank + 1) % self.dp_size
+            rank, decision = self._select_replica(request)
             request_id, self._next_id = self._next_id, self._next_id + 1
             ticket = dict(owner=self, rank=rank, id=request_id, uuid=key, state='queued', started=started,
                           deadline=deadline, cancel=cancel_event, error=None, logged=False,
-                          decision=dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
-                                        idle_ranks=idle,
-                                        estimated_reused_tokens=scores.get(rank), wait_ms=0.0))
+                          decision=decision)
             self._queues[rank].append(ticket)
             self._reservations[request_id] = ticket
             self._reserved_uuids.add(key)
@@ -279,12 +359,23 @@ class ProcessDPModel:
                             raise ticket['error']
                         raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='DP reservation cancelled'))
                     if self.state != 'ready':
-                        raise RuntimeError(f'DP pool is {self.state}: {self._failure or "unavailable"}')
+                        raise ReplicaUnavailable(f'DP pool is {self.state}: {self._failure or "unavailable"}')
                     if any(event is not None and event.is_set() for event in (cancel_event, ticket['cancel'])):
                         raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='cancelled in DP queue'))
                     remaining = ticket['deadline'] - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError('waiting in DP replica queue timed out')
+                    if rank in self._isolated:
+                        # 仍在 Python 的预约队列里，未取得执行位，更未发送原生指令。
+                        # 只移动原凭据，保留请求标识、原始排队时间、取消信号和截止时间。
+                        target, decision = self._select_replica(request)
+                        decision['previous_ranks'] = [*ticket['decision'].get('previous_ranks', []), rank]
+                        self._queues[rank].remove(ticket)
+                        rank = target
+                        self._queues[rank].append(ticket)
+                        ticket.update(rank=rank, decision=decision)
+                        record.update(dp_rank=rank, dp_routing=decision)
+                        self._condition.notify_all()
                     if not self._maintenance and rank not in self._busy and self._queues[rank][0] is ticket:
                         self._queues[rank].popleft()
                         self._busy.add(rank)
@@ -298,14 +389,16 @@ class ProcessDPModel:
             record.update(status='FAIL', error=f'{type(error).__name__}: {error}')
             if hasattr(error, 'report'):
                 error.report = dict(error.report, dp_rank=rank, dp_request_id=request_id, dp_routing=ticket['decision'])
+            if acquired and isinstance(error, Exception) and self.replicas[rank].state == 'failed':
+                raise ReplicaUnavailable(f'DP replica {rank} failed: {error}') from error
             raise
         finally:
             with self._condition:
                 try:
-                    if acquired and self._status == 'ready' and self.replicas[rank].state != 'ready':
-                        self._failure = f'replica {rank} is {self.replicas[rank].state}'
-                    elif acquired and self._status == 'ready' and self.routing == 'prefix':
-                        self._refresh_prefixes(rank)
+                    if acquired and self._status == 'ready':
+                        self._detect_faults()
+                        if rank not in self._isolated and self.routing == 'prefix':
+                            self._refresh_prefixes(rank)
                     self._write_dispatch(ticket, record)
                 except Exception as error:
                     self._failure = f'cannot finalize DP dispatch: {error}'
@@ -313,13 +406,15 @@ class ProcessDPModel:
                 finally:
                     if acquired:
                         self._busy.discard(rank)
+                        if rank in self._isolated:
+                            self._notify_monitor()
                         self._reservations.pop(request_id, None)
                         self._reserved_uuids.discard(ticket['uuid'])
                         ticket['state'] = 'finished'
                     else:
                         self._withdraw(ticket)
                     if self.state == 'failed':
-                        self._cancel_queued(RuntimeError('DP pool failed'))
+                        self._cancel_queued(ReplicaUnavailable('DP pool failed'))
                     self._condition.notify_all()
 
     @contextmanager
@@ -328,65 +423,12 @@ class ProcessDPModel:
         with self._load_lease(cancel_event, reservation, request) as lease:
             yield lease
 
-    @contextmanager
-    def _idle_lease(self, cancel_event=None, request=None):
-        """/** 独占一个空闲副本直至请求/流结束；等待可取消，故障不重试。 */"""
-        started = time.monotonic()
-        deadline = started + self.timeout
-        with self._condition:
-            while True:
-                if self.state != 'ready':
-                    raise RuntimeError(f'DP pool is {self.state}: {self._failure or "unavailable"}')
-                if cancel_event is not None and cancel_event.is_set():
-                    raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True,
-                                                   error='cancelled before DP dispatch'))
-                candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
-                idle = [rank for rank in candidates if rank not in self._busy] if not self._maintenance else []
-                scores = {rank: self._prefix_score(rank, request['token_ids']) for rank in idle} if self.routing == 'prefix' else {}
-                rank = max(idle, key=lambda r: scores.get(r, 0)) if idle else None
-                if rank is not None:
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('waiting for an idle DP replica timed out')
-                self._condition.wait(min(0.05, remaining))
-            self._busy.add(rank)
-            self._next_rank = (rank + 1) % self.dp_size
-            request_id, self._next_id = self._next_id, self._next_id + 1
-
-        decision = dict(policy=self.routing, idle_ranks=idle, estimated_reused_tokens=scores.get(rank),
-                        wait_ms=(time.monotonic() - started) * 1000)
-        record = dict(dp_request_id=request_id, dp_rank=rank, status='PASS', dp_routing=decision)
-        try:
-            yield rank, request_id, self.replicas[rank], decision
-        except BaseException as error:
-            record.update(status='FAIL', error=f'{type(error).__name__}: {error}')
-            raise
-        finally:
-            with self._condition:
-                try:
-                    if self._status == 'ready' and self.replicas[rank].state != 'ready':
-                        self._prefixes[rank] = []
-                        self._failure = f'replica {rank} is {self.replicas[rank].state}'
-                    elif self._status == 'ready' and self.routing == 'prefix':
-                        self._refresh_prefixes(rank)
-                    if self.request_log:
-                        (self.output / f'dispatch-{request_id:06d}.json').write_text(
-                            json.dumps(record, ensure_ascii=False, indent=2))
-                except Exception as error:
-                    self._prefixes[rank] = []
-                    self._failure = f'cannot finalize DP dispatch: {error}'
-                    raise
-                finally:
-                    self._busy.remove(rank)
-                    self._condition.notify_all()
-
     def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
         """/** 生成已编码请求；返回原生结果及全局 DP 请求编号、副本编号。 */"""
         return self._generate_reserved(None, request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
 
     def _generate_reserved(self, reservation, request, *, cancel_event=None, on_token=None, _uuid=None):
-        """/** HTTP复用入队时的预约；直接调用在校验Token后预约，执行时不重新选副本。 */"""
+        """/** HTTP复用入队时的预约；直接调用在校验Token后预约。仅在未提交且原副本失联时改派。 */"""
         if reservation is not None and (not isinstance(reservation, dict) or reservation.get('owner') is not self):
             raise ValueError('foreign DP reservation')
         if reservation is not None and _uuid is not None and _uuid != reservation.get('uuid'):
@@ -454,6 +496,8 @@ class ProcessDPModel:
                     raise TimeoutError('waiting for DP callers before cache clear timed out')
                 if self.state != 'ready':
                     raise RuntimeError(f'DP pool is {self.state}')
+                if self._isolated:
+                    raise ReplicaUnavailable('cannot confirm cache clearance on isolated DP replicas')
                 clearing = True
             results = []
             for rank, replica in enumerate(self.replicas):
@@ -461,9 +505,12 @@ class ProcessDPModel:
                 if self.routing == 'prefix':
                     self._refresh_prefixes(rank)
             return results
-        except BaseException:
+        except BaseException as error:
             if clearing:
                 with self._condition:
+                    self._detect_faults()
+                    if rank in self._isolated and isinstance(error, Exception):
+                        raise ReplicaUnavailable(f'DP replica {rank} lost during cache clear') from error
                     self._prefixes = [[] for _ in range(self.dp_size)]
                     self._failure = 'DP prefix cache clear failed'
             raise
@@ -478,14 +525,30 @@ class ProcessDPModel:
             with self._condition:
                 if self._status == 'closed':
                     return
+                if self._status == 'ready':
+                    self._detect_faults()
                 self._status = 'closing'
+                self._notify_monitor()
                 self._cancel_queued(RuntimeError('DP pool closing'))
                 self._prefixes = [[] for _ in range(self.dp_size)]
                 self._condition.notify_all()
-            errors = []
+            if self._monitor is not None and self._monitor.ident is not None:
+                self._monitor.join()
+            with self._condition:
+                if self._wake is not None:
+                    for channel in self._wake:
+                        channel.close()
+                    self._wake = None
+
+            def close_replica(rank, replica):
+                if rank in self._isolated:
+                    replica.session.discard_failed_group()
+                replica.close()
+
+            errors = [f'replica {rank}: {reason}' for rank, reason in self._cleanup_errors.items()]
             if self.replicas:
                 with ThreadPoolExecutor(max_workers=len(self.replicas)) as pool:
-                    futures = [pool.submit(replica.close) for replica in self.replicas]
+                    futures = [pool.submit(close_replica, rank, replica) for rank, replica in enumerate(self.replicas)]
                     for future in futures:
                         try:
                             future.result()

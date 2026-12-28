@@ -24,6 +24,7 @@ import time
 import uuid
 
 from . import process_admission
+from .process_dp import ReplicaUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
@@ -302,7 +303,10 @@ class ChatService:
                     raise HTTPError(429, "request queue is full")
             if self._load_routing:
                 identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
-                job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
+                try:
+                    job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
+                except ReplicaUnavailable as error:
+                    raise HTTPError(503, "no available DP replica") from error
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
             self._jobs[request_id] = job
             self._inflight.add(job.internal_uuid)
@@ -354,6 +358,7 @@ class ChatService:
         try:
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
+                job.dp_rank = job.reservation['rank']  # 仍未发送时可能已交给其他健康副本。
             finished = time.monotonic()
             queue_end = finished if job.dequeued_at is None else job.dequeued_at
             timing = dict(enqueued_at=job.enqueued_at, dequeued_at=job.dequeued_at, finished_at=finished,
@@ -417,6 +422,7 @@ class ChatService:
                         ep_size=getattr(self.session, 'ep_size', 1),
                         dp_routing=getattr(self.session, 'routing', 'round_robin'),
                         replicas=self.session.ready.get('replicas', []),
+                        replica_faults=self.session.replica_faults() if self._dp_identity else [],
                         replica_load=self.session.load_snapshot() if self._load_routing else [])
 
     def _emit(self, job, text):
@@ -525,6 +531,8 @@ class ChatService:
             response, status = self._generate(job), 200
         except GenerationCancelled:
             status, response = job.cancel_status, error_body(job.cancel_reason)
+        except ReplicaUnavailable:
+            status, response = 503, error_body("DP replica unavailable; generation interrupted")
         except GenerationTimedOut as error:
             status, response = 504, error_body(error)
         except GenerationObserverError as error:

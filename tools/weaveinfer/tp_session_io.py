@@ -34,6 +34,12 @@ class SessionResponses:
         self._reader = threading.Thread(target=self._run, name="tp-session-reader", daemon=True)
         self._reader.start()  # ready 握手完成后接管全部响应，资源回收前必须退出。
 
+    @property
+    def failed(self):
+        """/** 只读连接故障状态，不从共享套接字读取数据或等待应答。 */"""
+        with self._lock:
+            return self._error is not None
+
     def _send(self, message):
         data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(data) > 1024 * 1024:

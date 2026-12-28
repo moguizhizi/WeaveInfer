@@ -33,6 +33,13 @@ std::vector<size_t> Observe(const std::string &mode) {
     }
     auto fence = std::make_shared<hicache::Fence>([] { throw std::runtime_error("retired a protected page"); });
     Cache cache({&k, &v}, 1, 4, 4);
+    if (mode == "two_limits" || mode == "logical_limit") {
+        // K 剩 3 空闲加 20 可回收，V 余 7 空闲但已有 16 张活动页。
+        Seed(k, 20);
+        Take(v, 16);
+        const auto room = cache.PageRoom(mode == "logical_limit" ? 20 : 23);
+        return {room.first, room.second, k.evictedPages, v.evictedPages};
+    }
     if (mode == "capacity") {
         Take(k, 600);
         const auto cached = Seed(k, 200);
@@ -96,6 +103,22 @@ std::vector<size_t> Observe(const std::string &mode) {
         try { k.ConfirmWorkerAppend(plan); }
         catch (const std::runtime_error &) { refused = true; }
         return {size_t(refused), k.evictedPages, k.PlanWorkerAppend(0).reclaimable, size_t(k.pageRefCount.at(last[0]))};
+    }
+    if (mode == "room_transfer" || mode == "room_child" || mode == "room_ready") {
+        if (mode == "room_transfer") {
+            v.transfers[ids.back()] = fence;
+            k.transfers[k.freePages.back()] = fence;
+        } else if (mode == "room_child") {
+            v.Pick(last);
+        }
+        const auto result = cache.PageRoom(capacity);
+        for (auto *pool : {&k, &v}) {
+            const auto snapshot = pool->WorkerPageRoom(capacity);
+            const auto plan = pool->PlanWorkerAppend(0);
+            if (snapshot.immediate != plan.immediate || snapshot.reclaimable != plan.reclaimable ||
+                !snapshot.order.empty()) throw std::runtime_error("page room disagrees with append plan");
+        }
+        return {result.first, result.second, k.evictedPages, v.evictedPages};
     }
     if (mode == "protected") v.transfers[ids.back()] = fence;
     else if (mode == "shared") {

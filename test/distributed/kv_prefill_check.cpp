@@ -41,6 +41,41 @@ Counts Measure(const std::string &mode) {
         return {none.Continuation(0), none.Continuation(96), none.Allowance(0, {1, 0, 2, 1}),
                 none.Allowance(128, {1, 10, 0, 1})};
     }
+    if (mode == "safe_floor") {
+        GenerationBudget low({28, 128}, 4, 4096, 4, 2048, 0, 2, {385, 1, 1}, 3);
+        GenerationBudget ok({28, 128}, 4, 4096, 4, 2048, 0, 2, {385, 1, 1}, 4);
+        return {low.Continuation(0, 1024), ok.Continuation(0, 1024)};
+    }
+    if (mode == "safe_growth") {
+        GenerationBudget cap({28, 128}, 4, 4096, 4, 2048, 0, 1, {}, 2);
+        cap.Hold(0);
+        cap.Debit(0, 128, 129, false, 128);
+        const auto left = cap.Available();
+        const auto next = cap.Continuation(128);
+        cap.Withdraw(0, 128, 129, 128);
+        return {left.pages, next, cap.Available().pages, cap.Continuation(0)};
+    }
+    if (mode == "safe_restore") {
+        GenerationBudget cap({28, 128}, 4, 4096, 4, 2048, 0, 1, {}, 3);
+        auto left = cap.Available();
+        cap.RefreshReady(0, false, 1);
+        cap.Restore(256, 0, left);
+        const auto n = cap.Allowance(256, left, 512);
+        cap.Debit(256, n, 512, true, 512);
+        return {left.pages, n, cap.Available().pages};
+    }
+    if (mode == "safe_window") {
+        ReleaseBatchWindow window(std::make_shared<SchedulerWake>());
+        window.batchLast = {1, 0};
+        window.batch.resize(1);
+        window.batch.back().safePages = 1;
+        window.batch.back().rankSafePages = {6, 1};
+        window.released.safePages = 0;
+        window.released.rankSafePages = {0, 5};
+        std::vector<uint32_t> totals;
+        const auto safe = window.LatestSafePages(2, totals);
+        return {safe.value(), totals.at(0), totals.at(1)};
+    }
     throw std::invalid_argument("unexpected budget case");
 }
 
@@ -50,7 +85,13 @@ Counts Receipt(const std::string &mode) {
     ExecutorReply reply{32};
     reply.sharedPages = 2;
     reply.readyPages = 0;
+    if (mode == "safe_short" || mode == "safe_order" || mode == "safe_pair") {
+        reply.readyPages = 2;
+        reply.safePages = 5;
+    }
     auto data = protocol::EncodeReply(end, reply);
+    if (mode == "safe_short") data.resize(data.size() - 4);
+    if (mode == "safe_order") data[data.size() - 4] = 1;
     if (mode == "short") data.pop_back();
     if (mode == "duplicate") {
         protocol::Put32(data, protocol::kReadyPages);
@@ -58,13 +99,106 @@ Counts Receipt(const std::string &mode) {
     }
     try {
         const auto result = protocol::DecodeReply(end, data);
+        if (reply.safePages) return {result.sharedPages, result.readyPages.value(), result.safePages.value()};
         return {result.sharedPages, result.readyPages.value()};
     } catch (const std::runtime_error &error) {
         const std::string reason = error.what();
-        if ((mode == "short" && reason == "truncated process TP integer") ||
+        if (((mode == "short" || mode == "safe_short") && reason == "truncated process TP integer") ||
+            (mode == "safe_order" && reason == "invalid available KV pages") ||
             (mode == "duplicate" && reason == "unexpected executor message suffix")) return {1};
         throw;
     }
+}
+
+/**
+ * 四卡普通批次。第一轮后仅非根卡不可再回收。B 仍可在尾页解码，归还后 A 才可跨页。
+ * @param mode 注入不同卡的旧格式、越界证据，或验证正常续算。
+ * @return 各轮按 A=1、B=2 编码的入选集合和请求完成次序，协议故障返回故障前交付数量。
+ */
+Counts SafeRound(const std::string &mode) {
+    constexpr size_t world = 4;
+    GenerationBackend backend;
+    backend.ranks = world;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    RequestKey first{};
+    Counts batches, done;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        if (cmd.op == ExecutorOp::LoadModel) {
+            ExecutorReply row{32};
+            row.kvPages = 16;
+            row.rankKVPages.assign(world, 16);
+            return row;
+        }
+        std::vector<protocol::Message> messages(world);
+        for (size_t rank = 0; rank < world; ++rank) {
+            ExecutorReply row{32};
+            if (cmd.op == ExecutorOp::BeginRequest) {
+                if (!first.generation) first = cmd.key;
+                row.usage.slots = 1;
+            }
+            if (cmd.op == ExecutorOp::EndRequest) {
+                row.readyPages = 0;
+                row.safePages = mode == "safe_idle" && cmd.key == first ? 0 : 1;
+            }
+            messages[rank].payload = protocol::EncodeReply(cmd, row, rank);
+        }
+        return protocol::DecodeGroupControlReply(cmd, messages, world);
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        std::vector<ExecutorReply> rows;
+        uint64_t mask = 0;
+        for (const auto &cmd : plans) {
+            mask |= cmd.key == first ? 1 : 2;
+            ExecutorReply row{32};
+            row.computed = cmd.start + cmd.count;
+            row.usage = {(row.computed + 127) / 128, 1, 0};
+            row.token = 8 + cmd.step;
+            rows.push_back(row);
+        }
+        batches.push_back(mask);
+        std::vector<protocol::Message> messages(world);
+        for (size_t rank = 0; rank < world; ++rank) {
+            auto &last = rows.back();
+            last.readyPages = rank == 3 ? 0 : 1;
+            last.safePages = rank == 3 ? 0 : 6;
+            if (rank == 2 && mode == "safe_mixed") last.safePages.reset();
+            if (rank == 2 && mode == "safe_over") last.safePages = 17;
+            messages[rank].payload = protocol::EncodePlanReplies(plans, rows, rank);
+        }
+        return protocol::DecodeGroupPlanReplies(plans, messages, world);
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "safe", 2048, 0.9, {2, 2048}, {}, PrefixOptions{128});
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    session.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(128, 1), options);
+    session.Enqueue(2, "20112233445546778899aabbccddeeff", {2}, options);
+    GenerationEvents events;
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (!error.empty() || result.finishReason != "length" || result.tokenIds != std::vector<uint32_t>{9, 10})
+            throw std::runtime_error("incorrect output for safe batch");
+        done.push_back(id);
+    };
+    try {
+        for (size_t i = 0; i < 4 && done.size() < 2; ++i) session.Advance(events);
+        if (mode == "safe_idle") {
+            session.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
+            session.Advance(events);
+            throw std::runtime_error("idle replica failed to diagnose unsafe capacity");
+        }
+        session.Unload();
+    } catch (const std::runtime_error &error) {
+        const std::string message = error.what();
+        if (mode == "safe_idle" && message == "no safe KV admission on idle replica")
+            return {batches.size(), done.size(), session.NextWaiting()};
+        if ((mode == "safe_mixed" && message == "incomplete TP available KV pages") ||
+            (mode == "safe_over" && message == "worker KV capacity exceeded"))
+            return {batches.size(), done.size()};
+        throw;
+    }
+    batches.insert(batches.end(), done.begin(), done.end());
+    return batches;
 }
 
 /**
@@ -176,7 +310,9 @@ int main(int argc, char **argv) {
     try {
         const std::string mode = argv[1];
         Counts data;
-        if (mode == "short" || mode == "duplicate" || mode == "shared") data = Receipt(mode);
+        if (mode == "safe_round" || mode == "safe_idle" || mode == "safe_mixed" || mode == "safe_over") data = SafeRound(mode);
+        else if (mode == "short" || mode == "duplicate" || mode == "shared" || mode == "safe_short" ||
+                 mode == "safe_order" || mode == "safe_pair") data = Receipt(mode);
         else if (mode == "flow" || mode == "empty" || mode == "clear" || mode == "direct" ||
                  mode == "over" || mode == "missing" || mode == "lost" || mode == "legacy" || mode == "reload") data = Drive(mode);
         else data = Measure(mode);

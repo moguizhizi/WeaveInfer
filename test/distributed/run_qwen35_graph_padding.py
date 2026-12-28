@@ -82,6 +82,17 @@ def inspect_run(path, label, vocab, decode, side, random):
     require(pages >= 16 and reserved == (pages if padded else -1), "reservation")
     require(logs[1] == f"QWEN35_FOUR_GRAPH unloaded gpu=0 exact=2 padded={int(padded)}", "replays")
 
+    outputs = read_samples(path, vocab, decode, side, random)
+    steps = [item for batch in BATCHES for item in batch]
+    require({p.name for p in path.glob("progress_*")} ==
+            {progress_file(*item, owners=OWNERS) for item in steps}, "cache files")
+
+    check_rows(path, path, pages, reserved, padded, outputs, side)
+    return outputs
+
+
+def read_samples(path, vocab, decode, side, random):
+    """/** 以协调器逐项回执和根卡采样记录核对 5 个独立请求。 */"""
     steps = [item for batch in BATCHES for item in batch]
     lines = (path / "results.txt").read_text().splitlines()
     require([list(map(int, line.split()[:-1])) for line in lines] ==
@@ -96,11 +107,13 @@ def inspect_run(path, label, vocab, decode, side, random):
         audit_sampling(path, (record(ctx, 1, ctx, start + count - LENGTHS[ctx] + 1, 0, 1, 0)
                               for ctx, start, count in steps), side)
     side["token_ids"] = {ctx: output["token_ids"] for ctx, output in outputs.items()}
-    require({p.name for p in path.glob("progress_*")} ==
-            {progress_file(*item, owners=OWNERS) for item in steps}, "cache files")
+    return outputs
 
+
+def check_rows(path, sample_path, pages, reserved, padded, outputs, side):
+    """/** 核对本卡真实输入及页表。设备页编号仅在本卡比较，结果槽取自根卡证据。 */"""
     files = set(path.glob("graph_*"))
-    mappings = set(path.glob("mapping_*"))
+    mappings = set(sample_path.glob("mapping_*"))
     slots = side["slot_by_context"] = {}
     tables = {}
     for batch in BATCHES:
@@ -108,7 +121,7 @@ def inspect_run(path, label, vocab, decode, side, random):
             tables.pop(4)
         for ctx, start, count in batch:
             step = start + count - LENGTHS[ctx] + 1
-            mapping = path / f"mapping_{ctx}_1_{step}.txt"
+            mapping = sample_path / f"mapping_{ctx}_1_{step}.txt"
             require(mapping in mappings, "slot files")
             mappings.remove(mapping)
             source, dest = map(int, mapping.read_text().split())
@@ -136,7 +149,6 @@ def inspect_run(path, label, vocab, decode, side, random):
         files.remove(tail)
     require(not files, "graph files")
     require(not mappings, "slot files")
-    return outputs
 
 
 def audit(directory, layout, vocab, decode, row):
@@ -195,7 +207,7 @@ def random_sample(path, ctx, step, scores, fault):
     return token
 
 
-def fixture(directory, name, row):
+def build_fixture(directory, name, row):
     """/** 在合成的真实行、填充行和缓存证据上检查拒绝路径，不运行设备算子。 */"""
     layers, kv, channels, matrix = LAYOUT
     for label in ("exact", "padded"):
@@ -264,6 +276,11 @@ def fixture(directory, name, row):
                                 ("extra_state", "progress_x"), ("extra_sample", "sampling_x")):
                 if fault == case:
                     (path / extra).touch()
+
+
+def fixture(directory, name, row):
+    """/** 核对单卡合成证据及预定错误分类。 */"""
+    build_fixture(directory, name, row)
     try:
         audit(directory, LAYOUT, 4096, str, row)
     except (ValueError, AssertionError) as exc:

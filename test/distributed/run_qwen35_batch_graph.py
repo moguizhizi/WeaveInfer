@@ -91,8 +91,8 @@ def audit(directory, vocab, decode, row):
     require(all(item["status"] == "PASS" for item in row["alignment"].values()), "alignment")
 
 
-def run_checks(args, directory, row, *, four=False):
-    """/** 复用单卡进程组检查器及独立的证据目录，按两种执行模式或单独主机模式运行。 */"""
+def run_checks(args, directory, row, *, four=False, world=1):
+    """/** 复用进程组检查器及独立的证据目录，按两种执行模式或单独主机模式运行。 */"""
     build = args.build.resolve()
     modes = ("exact", "padded") if four else ("eager", "graph")
     for label in (modes if args.model else ("host",)):
@@ -102,14 +102,17 @@ def run_checks(args, directory, row, *, four=False):
         settings = {}
         if args.model:
             option = "--decode-four" if four else "--decode-pair"
-            if four and row["case"] == "random_four":
+            if four and row["case"].endswith("random_four"):
                 option = "--draw-four"
             cmd += [option, label, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
                     str(path / "results.txt")]
             settings.update(WEAVEINFER_QWEN35_GRAPH_TRACE_DIR=str(path), WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path),
                             WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
                             WEAVEINFER_QWEN35_ENABLE_MTP="0")
-            if four:
+            if world > 1:
+                require(four and world in (2, 4), "unsupported TP test")
+                cmd.append(str(world))
+            elif four:
                 settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
         else:
             cmd += ["--padding-page" if four else "--graph-progress", row["case"]]

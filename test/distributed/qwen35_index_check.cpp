@@ -1463,21 +1463,24 @@ void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_
 }
 
 /**
- * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
+ * 运行多请求交替序列。多卡直接使用各卡进度回执，逐项额外查询只用于单卡验收。
  * @param worker 已有正式 Worker 的路径。
- * @param model 稠密单卡 FP16 模型目录。
+ * @param model 稠密 FP16 模型目录。
  * @param path 由检查器独占的逐项进度和采样 ID 文件。
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
  * @param draws 四行图专项使用独立随机流，第二个请求保持贪心以检查混合采样。
+ * @param world 普通 TP 组的卡数，默认单卡。多卡仅用于四行图模式。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
-              const std::string &exitMode = "", bool shared = false, bool draws = false) {
+              const std::string &exitMode = "", bool shared = false, bool draws = false,
+              size_t world = 1) {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
-    options.devices = {0};
+    options.devices.resize(world);
+    std::iota(options.devices.begin(), options.devices.end(), 0);
     options.pageSize = 128;
     options.cacheTokens = 2048;
     options.operationTimeoutMs = 300000;
@@ -1541,8 +1544,11 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         group.ExecuteModel(cmd);
     };
     auto usage = [&](uint32_t slots, uint32_t pages) {
-        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
-        Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+        if (world > 1 && slots) return;
+        for (size_t rank = 0; rank < world; ++rank) {
+            const auto state = group.QueryWorker(rank, {ExecutorOp::QueryState});
+            Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+        }
     };
     auto batch = [&](const std::vector<ExecutorCommand> &plan) {
         const auto replies = group.ExecuteModelBatch(plan);
@@ -1550,10 +1556,15 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         for (size_t i = 0; i < plan.size(); ++i) {
             const auto &item = plan[i];
             const auto &reply = replies[i];
-            const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
-            Check(state.computed == item.start + item.count && reply.computed == state.computed &&
-                  state.usage.pages == (state.computed + 127) / 128 && state.usage.pages == reply.usage.pages &&
-                  state.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            Check(reply.computed == item.start + item.count && reply.usage.pages == (reply.computed + 127) / 128 &&
+                  reply.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            if (world == 1) {
+                const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
+                Check(state.computed == reply.computed && state.usage.pages == reply.usage.pages &&
+                      state.usage.slots == 1, "wrong request state");
+            } else {
+                Check(reply.HasUsageFrom(world), "missing or inconsistent rank usage");
+            }
             out << int(item.key.uuid.front()) << ' ' << item.key.generation << ' ' << reply.computed
                 << ' ' << reply.token << '\n';
         }
@@ -1815,10 +1826,14 @@ int main(int argc, char **argv) {
             std::cout << "QWEN35_PAGE_PASS " << name << '\n';
             return 0;
         }
-        if (argc == 6 && (std::string(argv[1]) == "--decode-four" || std::string(argv[1]) == "--draw-four")) {
+        if ((argc == 6 || argc == 7) &&
+            (std::string(argv[1]) == "--decode-four" || std::string(argv[1]) == "--draw-four")) {
             const std::string mode = argv[2];
             Check(mode == "exact" || mode == "padded", "invalid four-row mode");
-            Exercise(argv[3], argv[4], argv[5], false, mode + "_four", false, std::string(argv[1]) == "--draw-four");
+            const std::string devices = argc == 7 ? argv[6] : "1";
+            Check(argc == 6 || devices == "2" || devices == "4", "invalid TP group size");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_four", false,
+                     std::string(argv[1]) == "--draw-four", size_t(devices.front() - '0'));
             std::cout << "QWEN35_FOUR_PASS " << mode << '\n';
             return 0;
         }

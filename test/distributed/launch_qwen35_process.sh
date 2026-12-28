@@ -137,6 +137,10 @@ elif [[ ${1:-} == --qwen35-batch-graph-only ]]; then
     shift
     name=qwen35_batch_graph
     runner=run_qwen35_batch_graph.py
+elif [[ ${1:-} == --qwen35-graph-padding-only ]]; then
+    shift
+    name=qwen35_graph_padding
+    runner=run_qwen35_graph_padding.py
 elif [[ ${1:-} == --qwen35-graph-entry-only ]]; then
     shift
     name=qwen35_graph_entry

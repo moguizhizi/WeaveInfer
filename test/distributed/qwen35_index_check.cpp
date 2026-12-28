@@ -1480,12 +1480,14 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     options.pageSize = 128;
     options.cacheTokens = 2048;
     options.operationTimeoutMs = 300000;
-    options.cudaGraph = exitMode == "graph_pair";
+    const bool four = exitMode == "padded_four" || exitMode == "exact_four";
+    options.cudaGraph = four || exitMode == "graph_pair";
+    options.graphPadding = exitMode != "exact_four";
     group.Start(options);
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
     load.modelType = "qwen3_5";
-    load.requestSlots = 2;
+    load.requestSlots = four ? 4 : 2;
     if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
     const auto vocab = loaded.vocab;
@@ -1514,7 +1516,7 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
         // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
-        if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (!four && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         if (shared) {
             cmd.restoreLimit = 128;
             cmd.restorePages = 1;
@@ -1555,6 +1557,37 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         out.flush();
     };
 
+    if (four) {
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
+        Check(graphs.Supports(4, 4) && graphs.Supports(3, 4) == options.graphPadding,
+              "wrong four-row graph capabilities or insufficient padding capacity");
+        const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1}, d{{4}, 1}, e{{5}, 1};
+        begin(a, 100, 127);
+        begin(b, 200, 128);
+        begin(c, 300, 126);
+        begin(d, 400, 125);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 128, 1),
+               Item(c, Phase::Prefill, 0, 126, 1), Item(d, Phase::Prefill, 0, 125, 1)});
+        usage(4, 4);
+        batch({Item(a, Phase::Decode, 127, 1, 2), Item(b, Phase::Decode, 128, 1, 2),
+               Item(c, Phase::Decode, 126, 1, 2), Item(d, Phase::Decode, 125, 1, 2)});
+        end(d);
+        usage(3, 4);
+        batch({Item(c, Phase::Decode, 127, 1, 3), Item(a, Phase::Decode, 128, 1, 3),
+               Item(b, Phase::Decode, 129, 1, 3)});
+        usage(3, 5);
+        begin(e, 500, 128);
+        batch({Item(e, Phase::Prefill, 0, 128, 1)});
+        batch({Item(b, Phase::Decode, 130, 1, 4), Item(c, Phase::Decode, 128, 1, 4),
+               Item(a, Phase::Decode, 129, 1, 4), Item(e, Phase::Decode, 128, 1, 2)});
+        usage(4, 8);
+        for (auto key : {a, b, c, e}) end(key);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (exitMode == "graph_pair" || exitMode == "eager_pair") {
         const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
         Check(graphs.Supports(1, 1) == options.cudaGraph && graphs.Supports(2, 2) == options.cudaGraph,
@@ -1771,6 +1804,21 @@ void GraphProgress(const std::string &name) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--padding-page") {
+            const std::string name = argv[2];
+            const auto pages = name == "minimum" ? 16u : name == "overflow" ? UINT32_MAX : 17u;
+            const auto planned = qwen35::PlanPaddingPage(pages, 16, name == "small" ? 3 : 4, name != "disabled");
+            Check(planned == (name == "extra" ? 16 : -1), "wrong padding reservation");
+            std::cout << "QWEN35_PAGE_PASS " << name << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--decode-four") {
+            const std::string mode = argv[2];
+            Check(mode == "exact" || mode == "padded", "invalid four-row mode");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_four");
+            std::cout << "QWEN35_FOUR_PASS " << mode << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--graph-progress") {
             GraphProgress(argv[2]);
             std::cout << "QWEN35_PROGRESS_PASS " << argv[2] << '\n';

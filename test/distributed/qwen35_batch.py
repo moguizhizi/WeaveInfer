@@ -94,7 +94,7 @@ def generations(directory, vocab, decode, *, batches=MIXED + SOLO, owners=OWNERS
     return records
 
 
-def check_cache(directory, layout, ctx, records, *, reference=None, segments=None, owners=OWNERS, restored=None):
+def check_cache(directory, layout, ctx, records, *, reference=None, segments=None, owners=OWNERS, restored=None, comparison_dir=None):
     """/**
      * 对照同请求的混排与单独前向，按逻辑坐标核对每段有效缓存。
      * @param directory 本次运行的原始证据目录。
@@ -103,6 +103,7 @@ def check_cache(directory, layout, ctx, records, *, reference=None, segments=Non
      * @param records 已验证采样 ID 和分数的生成轨迹。
      * @param reference 独立执行的上下文，换序场景默认比混排编号大三。
      * @param restored 可选的上下文到恢复证据的映射，首段由恢复产生时核实原始快照。
+     * @param comparison_dir 独立运行同一上下文的对照目录。此时 reference 仅为结果字典的配对键。
      * @param segments 同请求的有序前向区间，默认取换序用例的分块计划。
      * @param owners 本次活动和已退出的请求映射。
      * @return 每个同历史张量的误差、首次差异和因输入分歧跳过的段。错位或历史被改写时失败。
@@ -121,12 +122,16 @@ def check_cache(directory, layout, ctx, records, *, reference=None, segments=Non
         if not same:
             skipped.append(dict(start=start, count=count, reason="different input history"))
         paths = [restored[n] if not start and restored and n in restored else
-                 directory / progress_file(n, start, count, owners=owners) for n in inputs]
+                 directory / progress_file(n, start, count, owners=owners) for n in inputs
+                 if comparison_dir is None or n == ctx]
+        if comparison_dir is not None:
+            paths.append(comparison_dir / paths[0].name)
         with paths[0].open("rb") as mixed, paths[1].open("rb") as solo:
             streams = {ctx: mixed, ref: solo}
             for n, stream in streams.items():
-                tag, gen, _ = owners[n]
-                if stream.read(RANGE.size) != RANGE.pack(bytes([tag]) + bytes(15), n, gen, start, end):
+                handle = ctx if comparison_dir is not None else n
+                tag, gen, _ = owners[handle]
+                if stream.read(RANGE.size) != RANGE.pack(bytes([tag]) + bytes(15), handle, gen, start, end):
                     raise ValueError(f"wrong progress mapping {stream.name}")
                 if stream.read(4 * count) != struct.pack(f"={count}I", *inputs[n][start:end]):
                     raise ValueError(f"wrong forward input {stream.name}")

@@ -91,22 +91,25 @@ def audit(directory, vocab, decode, row):
     require(all(item["status"] == "PASS" for item in row["alignment"].values()), "alignment")
 
 
-def probe(args, directory, row, *, peer=False):
-    """/** 用同一套已有检查器启动正式进程组两次，或单独检查主机进度提交。 */"""
+def run_checks(args, directory, row, *, four=False):
+    """/** 复用单卡进程组检查器及独立的证据目录，按两种执行模式或单独主机模式运行。 */"""
     build = args.build.resolve()
-    for label in (("eager", "graph") if args.model else ("host",)):
+    modes = ("exact", "padded") if four else ("eager", "graph")
+    for label in (modes if args.model else ("host",)):
         path = directory / label
         path.mkdir(mode=0o700)
         cmd = [str(build / "weaveinfer_qwen35_index_check")]
         settings = {}
         if args.model:
-            cmd += ["--decode-pair", label, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
+            cmd += ["--decode-four" if four else "--decode-pair", label, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()),
                     str(path / "results.txt")]
             settings.update(WEAVEINFER_QWEN35_GRAPH_TRACE_DIR=str(path), WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path),
                             WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0",
                             WEAVEINFER_QWEN35_ENABLE_MTP="0")
+            if four:
+                settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
         else:
-            cmd += ["--graph-progress", row["case"]]
+            cmd += ["--padding-page" if four else "--graph-progress", row["case"]]
         env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
         env.update(settings)
         side = row[label] = dict(command=shlex.join(cmd), environment=settings)
@@ -115,13 +118,22 @@ def probe(args, directory, row, *, peer=False):
                 side["exit_code"] = wait_case(proc, 600)
         require(side["exit_code"] == 0, f"{label} exit")
         if not args.model:
-            require(f"QWEN35_PROGRESS_PASS {row['case']}" in (path / "stdout.log").read_text().splitlines(), "host")
+            marker = "QWEN35_PAGE_PASS" if four else "QWEN35_PROGRESS_PASS"
+            require(f"{marker} {row['case']}" in (path / "stdout.log").read_text().splitlines(), "host")
             return
     from transformers import AutoTokenizer
 
     config = json.loads((args.model / "config.json").read_text())
     tokenizer = AutoTokenizer.from_pretrained(str(args.model.resolve()), trust_remote_code=False, local_files_only=True)
-    return config.get("text_config", config)["vocab_size"], tokenizer.decode
+    return config.get("text_config", config), tokenizer.decode
+
+
+def probe(args, directory, row, *, peer=False):
+    """/** 主机只检查位置提交，设备模式返回词表大小和分词器。 */"""
+    result = run_checks(args, directory, row)
+    if result:
+        config, decode = result
+        return config["vocab_size"], decode
 
 
 def fixture(directory, name, row):

@@ -46,11 +46,18 @@ def wait_for(predicate):
 
 
 def process_exited(pid):
+    """/** 仅确认已退出或已回收。读到空快照时等待下一次检查，权限错误仍须上报。 */"""
     try:
-        # 子进程由 C++ 协调器回收；僵尸也表示已经退出。
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].startswith("Z")
-    except FileNotFoundError:
+        # 协调器可能在打开 stat 后、读取前回收同伴。文件不存在和进程已消失均为正常退出证据。
+        record = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
         return True
+    if not record:
+        return False
+    _, delimiter, state = record.rpartition(b") ")
+    if not delimiter or not state:
+        raise ValueError("invalid process status")
+    return state.startswith(b"Z")
 
 
 def startup_fault(connection, root, mode, rank, session, sequence, hello):
@@ -90,7 +97,10 @@ def main():
     root = Path(os.environ["WEAVEINFER_TEST_EXIT_DIR"])
     marker = root / f"{session}.waiting"
     own_pid = root / f"{session}.{rank}.pid"
-    own_pid.write_text(str(os.getpid()))
+    # 同伴以最终文件的存在为就绪条件，不能让它读到尚未写完的 PID。
+    staging = own_pid.with_suffix(f".{os.getpid()}.tmp")
+    staging.write_text(str(os.getpid()))
+    staging.replace(own_pid)
     connection = socket.socket(fileno=int(args["--control-fd"]))
     connection.setblocking(True)
 

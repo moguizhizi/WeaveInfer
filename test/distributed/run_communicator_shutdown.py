@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from unittest.mock import patch
 
 import control_exit_worker as wire
 from run_communicator_startup import verify_members
@@ -23,6 +24,9 @@ ERRORS = {
     "shutdown_nonzero": ("exited abnormally after shutdown",),
 }
 WIRE = ("shutdown_order", *ERRORS)
+PROC = {"peer_running": (b"123 (a) b) R 1", False), "peer_zombie": (b"123 (a) Z 1", True),
+        "peer_reaped": (FileNotFoundError(), True), "peer_reaped_during_read": (ProcessLookupError(), True),
+        "peer_empty": (b"", False), "peer_denied": (PermissionError(), None), "peer_invalid": (b"123", None)}
 EVENTS = ("sum", "drained", "released", "destroyed")
 TRACES = ("nccl", "custom", "no_sum", "early_destroy", "duplicate", "wrong_rank", "wrong_pid",
           "wrong_backend", "wrong_calls", "missing_rank", "no_destroy", "tp4_clean", "tp4_missing")
@@ -54,8 +58,21 @@ def verify_close(log, members, custom, *, check_sum=True):
 
 def fixture(directory, name, row):
     """/** 模拟协议含真实子进程。合成记录只检查证据判定规则，不代表任何设备执行。 */"""
+    if name in PROC:
+        value, expected = PROC[name]
+        with patch.object(Path, "read_bytes", side_effect=[value]):
+            try:
+                exited = wire.process_exited(123)
+            except (ValueError, PermissionError) as error:
+                require(expected is None and isinstance(error, PermissionError if name == "peer_denied" else ValueError),
+                        "unexpected status error")
+                row["rejected"] = type(error).__name__
+                return
+        require(expected is not None and exited is expected, "bad exit status")
+        row["exited"] = exited
+        return
     if name in WIRE:
-        with workers(name) as (sockets, peers):
+        with workers(name, evidence=directory) as (sockets, peers):
             row["pids"] = [p.pid for p in peers]
             for sock in sockets:
                 require(wire.receive(sock)[:3] == (wire.HELLO, 123, 0), "missing Hello")
@@ -177,5 +194,5 @@ def audit(directory, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("通信组关闭与在途规约", (*WIRE, *TRACES), (*WIRE, "io_stop"), ("nccl", "custom"),
+    raise SystemExit(run_suite("通信组关闭与在途规约", (*WIRE, *TRACES, *PROC), (*WIRE, "io_stop"), ("nccl", "custom"),
                                fixture, audit, probe=probe, world=2, model_free=True))

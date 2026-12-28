@@ -2021,3 +2021,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 服务读者](../../tools/weaveinfer/tp_session_io.py)先[核对整组记录](../../tools/weaveinfer/worker_recovery.py)，再分发给本连接中仍在等待的每个调用者。重复记录、串号或步数矛盾导致整帧拒绝。未见调度记录且没有输出的提交只报告未确认，不猜测执行或清理状态。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)保留已转交的流式片段并关闭失败会话。[副本池](../../tools/weaveinfer/process_dp.py)附加原路由信息，不重试已下发请求。HTTP 入口返回 503，隐藏内部进程与失败细节。
 - [专项](../../test/distributed/run_recovery_failure.py)使用后台入口的 --recovery-failure-only --fixtures-only，模拟错序故障记录、并发唤醒、旧组回收失败、耗尽尝试次数、协议拒绝及健康副本继续生成。[原生故障注入](../../project/TODO.md#tp-04as7)仍需单独验收。
+
+<a id="worker-recovery-stop"></a>
+
+### 7.45 等待重建时处理取消与到期
+
+[旧组回收](#idle-worker-rebuild)确认前，服务连接继续接收取消，原绝对时限继续计时。旧组回收无法确认时沿用[最终失败规则](#worker-final-failure)，不交付虚假的归还成功记录。
+
+1. [C++ 控制线程](../../src/distributed/generation_round.cpp)在重试间隔、新组启动和装载期间处理取消及超时。首次排队项按原索引结束。待重算 Prefill 先核实旧代归还，再为原提交建立无设备分配的等待记录，在该记录上裁决取消或到期。Decode 中断和已经收尾的旧请求保留原原因。
+2. [C++ 启动流程](../../include/distributed/worker_recovery.h)在仍有保留提交时，将单次建组和装载交给[临时异步任务](../../tools/src/tp_service_io.h)。任务不修改原请求。控制线程按取消、装载结束凭据和最近截止时间唤醒，返回前收回启动任务。空闲恢复及正常计算保持原有线程分工。
+3. [C++ 回执](../../tools/src/tp_generate.cpp)使用旧组冻结身份。只证明该请求不再持有设备资源，连接可继续接收组事件。未核验新组前不发布空闲负载、不恢复接单。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)核验[停止凭据](../../tools/weaveinfer/worker_recovery.py)、原始 UUID、取消发送记录及原时限。停止的提交不进入新组，也不会再次收到整组终止错误。
+4. 后台专项 --recovery-failure-only 分别提供[模拟服务检查](../../project/TODO.md#tp-04as6a)和[C++ 主机检查](../../project/TODO.md#tp-04as6b)。真实进程退出、权重重载及设备资源安全见 [TP-04AS6](../../project/TODO.md#tp-04as6)。

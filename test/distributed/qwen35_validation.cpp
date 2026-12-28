@@ -244,6 +244,10 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
         if (mode == "truncated") reply.enabled.clear();
         if (caps) {
             if (cmd.prefix) reply.enabled.emplace_back("prefix_cache");
+            if (mode == "caps_common") {
+                reply.enabled.emplace_back("decode_graph_4");
+                if (rank == 0) reply.enabled.emplace_back("decode_graph_pad_4");
+            }
             if (world > 1 && rank == 0) reply.enabled.emplace_back("optional_on_root");
             if (rank) std::reverse(reply.enabled.begin(), reply.enabled.end());
             if (last) AlterFeatures(mode, reply.enabled, reason);
@@ -289,6 +293,12 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
             auto common = expected.front();
             if (world > 1) common.pop_back();
             if (mode == "caps_optional") common.pop_back();
+            if (mode == "caps_common") {
+                common.pop_back(); // 仅根卡可以隔离补齐行。
+                const auto graphs = DecodeGraphs::Read(result.enabled, cmd.requestSlots);
+                if (!graphs.Supports(4, 4) || graphs.Supports(3, 4))
+                    throw std::runtime_error("lost exact graph or accepted partial padding");
+            }
             if (result.enabled != common || result.rankFeatures != expected)
                 throw std::runtime_error("wrong rank order or feature intersection");
             if (mode == "caps_greedy" || mode == "caps_sample")

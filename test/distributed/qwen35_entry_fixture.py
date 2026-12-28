@@ -709,6 +709,8 @@ def serve(args, report, children, stack):
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "exact_changed":
+                        report["cuda_graph_padding"] = True
                     if case == "graph_lost_at_shutdown":
                         report.pop("model_features")
                     if case == "resident_prefix_caps_lost":
@@ -854,6 +856,13 @@ def main():
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"]
             report.update(backend="qwen35_process_tp1_decode_graph", execution="decode_cuda_graph",
                           model_features=dict(common=list(names), ranks=[list(names)]))
+            report["cuda_graph_padding"] = args.get("--cuda-graph-padding", "1") == "1"
+            if model.name == "exact_missing":
+                report.pop("cuda_graph_padding")
+            if model.name == "exact_ignored":
+                report["cuda_graph_padding"] = True
+            if model.name == "exact_integer":
+                report["cuda_graph_padding"] = 0
             if model.name == "graph_missing":
                 report.pop("model_features")
             if model.name == "graph_wrong_rank":

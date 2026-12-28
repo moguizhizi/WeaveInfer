@@ -124,7 +124,7 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
     report["worker_memory"] = data
 
 
-def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(), graph=False):
+def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(), graph=False, padding=True):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
      * @param name 入口名称或提前拒绝场景。
@@ -136,6 +136,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
      * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
      * @param batch 期望的显式并发数，-1 表示按设备自动选择。
      * @param tokens 期望的每轮 Token 预算，-1 表示按设备自动选择。
+     * @param padding 关闭后仅按实际请求数精确选图。
      * @param graph 显式启用单行普通 Decode 图，预期后端和实际启动参数必须一致。
      * @param extra 传给正式命令入口的附加选项，独立于应答期望值。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
@@ -147,7 +148,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
         request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
         try:
             report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio,
-                                max_batch=batch, max_batched_tokens=tokens, cuda_graph=graph)
+                                max_batch=batch, max_batched_tokens=tokens, cuda_graph=graph, cuda_graph_padding=padding)
         except RuntimeError as error:
             if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
                 return dict(observed_error=str(error))
@@ -173,6 +174,8 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
     flags, reason = REJECT.get(name, ([], None))
     if graph:
         flags = [*flags, "--cuda-graph"]
+    if not padding:
+        flags = [*flags, "--no-cuda-graph-padding"]
     if name in RATIOS:
         command, option, ratio = RATIOS[name]
         flags = [option, str(ratio)]

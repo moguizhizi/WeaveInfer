@@ -6,7 +6,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import select
 import shlex
 import socket
@@ -24,7 +23,7 @@ from .tp_session_io import SessionResponses
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
-                                 graph_arguments, schedule_arguments)
+                                 check_model_features, graph_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -455,21 +454,11 @@ class Qwen3ProcessSession:
             return
 
         info = report.get("model_features")
-        if (not isinstance(info, dict) or info.keys() != {"common", "ranks"} or
-                not isinstance(info["ranks"], list) or len(info["ranks"]) != len(self.devices)):
-            raise RuntimeError("invalid model feature report")
-
-        required = {"text", "greedy", "gpu_sampling", "chunked_prefill"}
+        check_model_features(info, len(self.devices), graph=self.cuda_graph, padding=self.cuda_graph_padding)
         for rank, names in enumerate(info["ranks"]):
-            if (not isinstance(names, list) or not 1 <= len(names) <= 64 or
-                    any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names) or
-                    len(set(names)) != len(names) or not required.issubset(names) or
-                    ("prefix_cache" in names) != (self._prefix_options is not None) or
+            if (("prefix_cache" in names) != (self._prefix_options is not None) or
                     ("host_prefix" in names) != self._host_prefix):
                 raise RuntimeError(f"invalid model features at rank {rank}")
-        common = set.intersection(*(set(names) for names in info["ranks"]))
-        if info["common"] != [name for name in info["ranks"][0] if name in common]:
-            raise RuntimeError("inconsistent common model features")
         if reset:
             if info != self._model_features:
                 raise RuntimeError("model features changed during session")

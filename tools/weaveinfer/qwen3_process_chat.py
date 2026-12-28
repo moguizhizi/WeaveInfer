@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import sys
@@ -42,8 +43,6 @@ def qwen35_backend(devices, *, cuda_graph=False):
         raise ValueError("devices must be distinct nonnegative indices")
     if type(cuda_graph) is not bool:
         raise ValueError("cuda_graph must be boolean")
-    if cuda_graph and len(devices) != 1:
-        raise ValueError("Qwen3.5 Decode Graph requires TP1")
     return f"qwen35_process_tp{len(devices)}_" + ("decode_graph" if cuda_graph else "eager")
 
 
@@ -162,6 +161,41 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
                 raise RuntimeError("invalid Qwen3.5 startup adjustment")
 
 
+def check_model_features(info, world, *, graph=False, padding=True, slots=16):
+    """/**
+     * 单次和常驻入口按 Rank 0 的顺序重建共同能力，允许其他卡有局部扩展。
+     * @param info 本次加载的公共能力及逐卡报告，按设备参数的顺序排列。
+     * @param world 本副本的参与卡数，不能用实际应答数代替。
+     * @param graph 开启普通解码图时，每卡至少确认单行回放。
+     * @param padding 关闭补齐时禁止模型宣告可用的补齐规格。
+     * @param slots 经加载回执确认的实际请求槽数。
+     * @return 格式、能力依赖或交集不一致时抛出运行错误。
+     */"""
+    if (not isinstance(info, dict) or info.keys() != {"common", "ranks"} or
+            not isinstance(info["ranks"], list) or not world or len(info["ranks"]) != world):
+        raise RuntimeError("invalid model feature report")
+
+    required = {"text", "greedy", "gpu_sampling", "chunked_prefill"}
+    if graph:
+        required.add("decode_graph_1")
+    for rank, names in enumerate(info["ranks"]):
+        if (not isinstance(names, list) or not 1 <= len(names) <= 64 or
+                any(not isinstance(n, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", n) for n in names) or
+                len(set(names)) != len(names) or not required.issubset(names)):
+            raise RuntimeError(f"invalid model features at rank {rank}")
+        for name in names:
+            if not name.startswith("decode_graph_"):
+                continue
+            match = re.fullmatch(r"decode_graph_(pad_)?([1-9]|1[0-6])", name)
+            if (not graph or not match or int(match[2]) > slots or
+                    (match[1] and (not padding or "decode_graph_" + match[2] not in names))):
+                raise RuntimeError(f"invalid Decode Graph capability at rank {rank}")
+
+    common = set.intersection(*(set(names) for names in info["ranks"]))
+    if info["common"] != [name for name in info["ranks"][0] if name in common]:
+        raise RuntimeError("inconsistent common model features")
+
+
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                          online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1,
                          initial_workers=None, cuda_graph=False, cuda_graph_padding=True):
@@ -188,14 +222,6 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
     if cuda_graph:
         if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
             raise RuntimeError("Qwen3.5 graph padding mismatch")
-        # 仅当前明确支持的单行规格。加载交集和本卡能力均须确认，不能从后端名推断捕获成功。
-        info = report.get("model_features")
-        names = info.get("common") if isinstance(info, dict) else None
-        if (not isinstance(names, list) or not 1 <= len(names) <= 64 or
-                not all(isinstance(n, str) for n in names) or len(set(names)) != len(names) or
-                not {"text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"}.issubset(names) or
-                info.get("ranks") != [names] or set(info) != {"common", "ranks"}):
-            raise RuntimeError("missing or inconsistent Qwen3.5 Decode Graph capability")
     pid = report.get("coordinator_pid")
     if type(pid) is not int or not 0 < pid <= 2147483647 or pid != coordinator_pid or pid == os.getpid():
         raise RuntimeError("invalid Qwen3.5 coordinator identity")
@@ -255,6 +281,14 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         if "startup_attempts" in report:
             startup = report if initial_workers is None else dict(report, workers=initial_workers)
             check_startup_attempts(startup, chunked_prefill_size, max_batched_tokens, max_batch)
+
+    if cuda_graph:
+        slots = report["startup_attempts"][-1]["max_batch"] if "startup_attempts" in report else 1
+        try:
+            check_model_features(report.get("model_features"), len(devices), graph=True,
+                                 padding=cuda_graph_padding, slots=slots)
+        except RuntimeError as error:
+            raise RuntimeError("missing or inconsistent Qwen3.5 Decode Graph capability") from error
 
 
 def validate_request(request, vocab, *, coordinator_length_check=False):
@@ -445,7 +479,7 @@ def main():
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
                         help="仅按实际批次精确选图")
-    parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 仅支持 TP1")
+    parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 稠密模型按 TP 组共同规格执行")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)

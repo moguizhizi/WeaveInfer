@@ -664,7 +664,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L27a1](#tp-04l27a1) | Python 常驻会话并发协议 | 正式客户端连接模拟协调器 | 12/12 通过 | 验收成功 | 仅覆盖交错应答、慢回调、取消、拒绝、故障隔离与回收 |
 | [TP-04L27a2](#tp-04l27a2) | C++ 服务通信线程收发 | 已接 8 项主机用例 | 待编译及验证 | 未验收 | 核对帧收发、写背压、取消归属、协议故障和描述符回收 |
 | [TP-04L27b](#tp-04l27b) | [调度与控制线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 稠密单卡常驻会话已接服务、调度与 Worker 通信三线程 | 待联调及设备验证 | 未验收 | 生命周期管理、调度器和协调器控制逻辑同线程运行，核对事件处理与[公共状态修改权限](#tp-04v) |
-| [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已复用监控线程收发，逐卡事件及时转交待接入 | 待编译及验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
+| [TP-04L27c](#tp-04l27c) | [GPU Worker 通信线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-threads) | 已接逐卡在途及归还事件，计算结果交接待完善 | 待编译及验证 | 未验收 | 一个线程管理本副本所有 Worker 连接，核对指令发送、异步应答和异常传递 |
 | [TP-04L28](#tp-04l28) | [调度与 GPU 计算的重叠](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | [稠密普通 TP 已接在途续算试排和回执后复核](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-draft)，提前下发见 [TP-04O2](#tp-04o2) | 待编译及设备时间线验证 | 未验收 | 用同一时间线核对第 N 轮 GPU 计算期间 CPU 已在准备下一轮候选计划，且提交前完成复核 |
 | [TP-04L28e](#tp-04l28e) | 续算候选的主机调度检查 | 已接 8 个 C++ 延迟回执用例 | 待编译及运行 | 未验收 | 检查候选准备、复核、作废及实际生成记录 |
 | [TP-04L28f](#tp-04l28f) | 续算候选记录判定 | Python 合成证据 | 8/8 通过 | 验收成功 | 仅核对计划归属、顺序及非法记录的识别 |
@@ -919,7 +919,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AA1](#tp-04aa1) | [结束原因一经确定不可修改](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update) | 已接只写一次、清理异常保留与隔离，服务判定见 [TP-04AA1a](#tp-04aa1a) | 待编译及验证 | 未验收 | 核对迟到事件及清理故障均无法覆盖或重置原结束原因，清理故障单独记录并上报 |
 | [TP-04AA1a](#tp-04aa1a) | 常驻会话归还故障应答判定 | Python 进程模拟及错误注入 | 11/11 通过 | 验收成功 | 仅验证服务端保留主错误与清理故障、拒绝非法报告及禁止复用故障会话 |
 | [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | C++ 已接六类候选排序，实际超时与停止条件事件待接入 | 待编译及验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
-| [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已接[逐卡回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-resources)，在途状态的异步上报待接入 | 待编译及验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
+| [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已接[逐卡回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-resources)及[在途状态异步交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | 待编译及验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
+| [TP-04ABa](#tp-04aba) | [在途回收与最终归还的交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | C++ 主机用例已接正式协议与控制线程 | 待编译及验证 | 未验收 | 普通与交错回收、补发、故障和预算隔离 |
+| [TP-04ABb](#tp-04abb) | 单卡在途通知与独立归还报告判读 | Python 模拟 | 54/54 通过 | 验收成功 | 仅验证回收进度和交错批次合成报告 |
 | [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已接故障隔离及核实后的状态转换，故障恢复查询待接入 | 待编译及验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
 | [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)及[单卡抢占释放](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)，已接[多卡控制回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，多卡实机接入待完成 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
 | [TP-04AB2a](#tp-04ab2a) | 单卡抢占重入记录判定 | Python 合成记录 | 5/5 通过 | 验收成功 | 仅覆盖记录判定，含重算步骤、漏行及错误采样注入 |
@@ -4562,6 +4564,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ab"></a>
 
 **TP-04AB｜正常情况下的资源回收状态转换**　2026-12-24 用户确认[第 7.7 节的八条正常转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions)。按同一请求在同一 Worker 上的一次资源分配，对照[图 12](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-transitions)核对两条路径。成功分配后从 `UNALLOCATED` 进入 `IN_USE`。停止提交新计算后，仍有在途访问时先进入 `DRAINING`，已确认无在途访问时可直接进入 `QUIESCENT`。相关访问全部结束、资源仍由请求持有时为 `QUIESCENT`，完成归还或解除引用后才进入 `RELEASED`。核对 `IN_USE` 和 `DRAINING` 均不能直接转到 `RELEASED`，同一分配周期内 `RELEASED` 不能转回 `IN_USE`。
+
+<a id="tp-04aba"></a>
+
+**TP-04ABa｜在途回收交接**　[主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining)在对端暂停回包时核对控制线程能独立取得进行中事件。最终归还前不得增加可用资源，另查同代重复、错代、超时、独立批次先完成和末卡故障。不以主机回执替代设备事件及实际归还验证。
+
+<a id="tp-04abb"></a>
+
+**TP-04ABb｜在途通知报告判读**　20261228T162549Z_release_progress_4b62f3bc 的 26 例与 20261228T162549Z_release_batch_4aa2e8c0 的 28 例分别覆盖进度计数、时间窗口及交错事件。缺失或布尔型计数必须拒绝。均为合成报告。
 
 <a id="tp-04ab1"></a>
 

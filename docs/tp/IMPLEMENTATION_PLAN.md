@@ -2628,3 +2628,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../src/distributed/process_generation.cpp)在请求进入等待队列前，用实际输入长度除以每页 Token 数并向上取整，逐卡对照必需页池上限。开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 时记录 UUID、输入长度、最大输出数、页大小、最低页数、共同上限和超限判定。服务上下文长度另行校验。
 - 当前稠密路径的全注意力层仍需完整历史。GPU 共享页、CPU 及磁盘备份改变本轮新增或回载的页数，完成 Prefill 时都要具备全量页。分块只改变增长过程。沿用 CUDA C++ 前向和 C++ Worker 的逐层页表记录，无新增跨卡查询。
 - [Python 验证](../../test/distributed/run_kv_residency.py)使用 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 的 `--kv-residency-only`。配合 `--fixtures-only` 验证[合成证据](../../project/TODO.md#tp-04l22d1)。使用已有产物和模型时，TP2 分别核对页边界、输出上限、分块累计和异构卡容量。分层场景在命中前插入超限请求，要求拒绝不产生前向记录，随后复用原会话核实缓存来源，并与清空后的结果逐请求对照。设备诊断不用于计时。
+
+<a id="tp-rank-draining"></a>
+
+### 7.115 将逐卡在途回收进度交给控制线程
+
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)通过 C++ 和 CUDA Runtime 检查执行流及事件。仍有在途访问时保留原上下文。[Worker](../../tools/src/tp_worker.cpp)继续使用现有进行中通知，首次检查已经完成则直接发送最终确认。
+- [C++ 通信线程](../../src/distributed/process_group.cpp)先核对连接、会话、原指令序号和完整请求体，冻结本卡补发，再通过[同一事件队列](../../include/distributed/scheduler_wake.h)投递在途通知。普通回收和与独立计算交错的回收都适用。单卡和多卡都可以在事务完成前唤醒控制线程。
+- [调度控制线程](../../src/distributed/generation_round.cpp)按请求、代次和卡号更新[生命周期](../../include/distributed/request_lifecycle.h)。在途只进入 `DRAINING`，不恢复预算。收到已核实的零占用时依次确认 `QUIESCENT`、`RELEASED`。末卡由整组结果确认。断连时保留已确认归还，隔离未确认的卡。诊断开关开启时，[C++ 常驻入口](../../tools/src/tp_generate.cpp)分别记录在途与独立归还。
+- [C++ 回收进度检查](../../test/distributed/release_progress_check.cpp)在另一卡尚未回复时先取走在途事件。[交错批次检查](../../test/distributed/release_batch_check.cpp)覆盖单卡、两卡、四卡、多卡同时在途、直接归还、错序和超时。Python 分别核对[回收](../../test/distributed/run_release_progress.py)和[交错批次](../../test/distributed/run_release_batch.py)报告。使用原有的 `--release-progress-only`、`--release-batch-only` 后台入口，合成证据和实际主机运行分别验收。

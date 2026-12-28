@@ -519,9 +519,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L16a](#tp-04l16a) | [8.5.2 Decode 按需补页](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对尾页余量足够时不取新页，跨页时只补足缺口 |
 | [TP-04L16b](#tp-04l16b) | [运行中请求的 KV 增长预留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-growth-reservation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按下一次计算的实际缺口逐池预留，核对跨页、重算、解除和转为实际占用时不重复扣减 |
 | [TP-04L16c](#tp-04l16c) | [分配失败后调度器恢复资源额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-admission) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 区分撤销计划和归还资源，按卡确认实际归还后只恢复一次，未知资源保持隔离 |
-| [TP-04L17a](#tp-04l17a) | [8.5.3 KV 页立即可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 逐池核对仅计入可直接分配的空闲页 |
-| [TP-04L17b](#tp-04l17b) | [8.5.3 KV 页回收后可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已确认，待实现 | 待验证 | 未验收 | 核对空闲页与可安全回收的缓存页合计，排除受保护的页和重复引用 |
-| [TP-04L17c](#tp-04l17c) | [8.5.3 回收确认与容量更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) | 已确认，待实现 | 待验证 | 未验收 | 归入空闲池后才允许分配，回收前后同一页不重复计数 |
+| [TP-04L17a](#tp-04l17a) | [8.5.3 KV 页立即可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接本卡空闲页检查，待反馈调度器 | 待编译及 GPU 验证 | 未验收 | 逐池核对仅计入可直接分配的空闲页 |
+| [TP-04L17b](#tp-04l17b) | [8.5.3 KV 页回收后可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接[逐池试算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-room)，待跨卡预算联动 | 待编译及 GPU 验证 | 未验收 | 核对空闲页与可安全回收的缓存页合计，排除受保护的页和重复引用 |
+| [TP-04L17b1](#tp-04l17b1) | 本卡页池计数证据判定 | 已接 Python 合成证据 | 26/26 通过 | 验收成功 | 核对 12 组计数和 14 组负例，仅限报告判定 |
+| [TP-04L17b2](#tp-04l17b2) | 页池试算、确认与实际领页 | 已补 12 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 复用物理页管理器与本卡前缀索引，不含 CUDA 写入 |
+| [TP-04L17c](#tp-04l17c) | [8.5.3 回收确认与容量更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) | 已接本卡确认后分配，待调度更新 | 待编译及 GPU 验证 | 未验收 | 归入空闲池后才允许分配，回收前后同一页不重复计数 |
 | [TP-04L17d](#tp-04l17d) | [8.5.3 逻辑预留对准入容量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对准入时排除当前请求无权使用的额度，物理页统计不因预留改变 |
 | [TP-04L18a](#tp-04l18a) | [8.5.4 GPU 前缀页只读引用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接 Qwen3.5 稠密完整页共享及逐卡来源核对 | 待编译及 GPU 验证 | 未验收 | 核对引用计数、物理页复用和后续追加页的写入范围 |
 | [TP-04L18b](#tp-04l18b) | [8.5.4 前缀回载的 GPU 页预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 分别从 CPU、磁盘回载，逐池核对新增目标页只计一次 |
@@ -537,9 +539,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L19d](#tp-04l19d) | [8.6.1 普通 Decode 跳过缩块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 本步缺页时不进入 Prefill 缩块流程 |
 | [TP-04L20](#tp-04l20) | [8.6.2 KV 页不足时的淘汰触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 区分 Prefill、普通 Decode 和回载的实际缺页，排除仅受 Token 预算或并发名额限制的情况 |
 | [TP-04L20a](#tp-04l20a) | [8.6.2 最小执行需求与目标回收页数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 只补本轮最低需求的缺口，核对按整条目回收时的实际页数 |
-| [TP-04L20b](#tp-04l20b) | [8.6.2 淘汰候选页的安全检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 排除本轮计划复用、请求持有、在途访问、回收中和状态未知的页 |
-| [TP-04L20c](#tp-04l20c) | [8.6.2 避免无效淘汰](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 已知回收后仍有必需页池不能满足最低需求时，不为该请求淘汰缓存 |
-| [TP-04L20d](#tp-04l20d) | [8.6.2 各 GPU Worker 独立回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 逐卡逐池核对不同缺口和回收动作，检查无额外全组同步屏障 |
+| [TP-04L20b](#tp-04l20b) | [8.6.2 淘汰候选页的安全检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接驻留页引用、传输及索引检查，待真实传输验证 | 待编译及 GPU 验证 | 未验收 | 排除本轮计划复用、请求持有、在途访问、回收中和状态未知的页 |
+| [TP-04L20c](#tp-04l20c) | [8.6.2 避免无效淘汰](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接本卡全池预检，待调度侧容量判断 | 待编译及 GPU 验证 | 未验收 | 已知回收后仍有必需页池不能满足最低需求时，不为该请求淘汰缓存 |
+| [TP-04L20d](#tp-04l20d) | [8.6.2 各 GPU Worker 独立回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已接本卡独立预检及回收，待核对多卡差异 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对不同缺口和回收动作，检查无额外全组同步屏障 |
 | [TP-04L21](#tp-04l21) | [8.6.3 KV 页不足时的延迟执行](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-delay) | 已确认[新请求延后](#tp-04l21a)和[运行中请求暂缓调度](#tp-04l21c)共用处理规则，采用[逐轮复查](#tp-04l21f)、[条件变量等待](#tp-04l21g)、[事件通知](#tp-04l21h)、[定时唤醒](#tp-04l21i1)和[无法推进时的处理规则](#tp-04l21j)，待实现 | 待验证 | 未验收 | 分项验证延迟执行。正式抢占策略见 [TP-04X](#tp-04x) |
 | [TP-04L21a](#tp-04l21a) | [8.6.3 新请求延后时的排队状态](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 留在原等待队列，保持 WAITING 和原排队顺序，执行阶段无效，等待时间连续累计 |
 | [TP-04L21b](#tp-04l21b) | [8.6.3 未准入请求的资源占用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 不占并发名额，不扣本轮计算 Token 预算，不提前分配物理页 |
@@ -2694,6 +2696,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l17b"></a>
 
 **TP-04L17b｜KV 页回收后可用容量**　沿用[图 40](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) 的页池，核对 150 个空闲页和 200 个可安全回收页合计为 350 页。多个前缀条目共享的物理页最多计一次，仍有请求持有或设备访问未完成的页不计入。其他页池的余量不能补足本池缺口。
+
+<a id="tp-04l17b1"></a>
+
+**TP-04L17b1｜逐池计数的判定**　[Python 合成用例](../test/distributed/run_kv_room.py)核对在途页未归还、可回收页重复记账、错误淘汰、引用与版本保护等记录。证据目录 `20261228T024622Z_kv_room_4e2452b2`。
+
+<a id="tp-04l17b2"></a>
+
+**TP-04L17b2｜主机页池的预检与领取**　[C++ 主机检查器](../test/distributed/worker_kv_room_check.cpp)调用[正式页池和前缀索引](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-room)。以传输保护代替未完成的设备访问，对照图 40 和图 43，并核对单池不足时其他池及快照不变、旧计划失效、最近使用顺序及各本地缺口。仅顺序构造四种本卡容量，真实多卡仍见 [TP-04L20d](#tp-04l20d)。
 
 <a id="tp-04l17c"></a>
 

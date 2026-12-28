@@ -1555,6 +1555,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 - `--build <已有产物目录>` 使用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)模拟各卡标志取交集，核实离散位置、空交集、异常与逐卡回执判定。
 - 增加 `--model <模型目录> --architecture <编译架构>` 在两个可见设备上实际加载模型，比较命中、部分命中、清空和淘汰后的输出与同组冷启动请求。该组不强制制造两卡不同的淘汰时序，不能单独作为离散交集的设备验收。
 
+<a id="tp-kv-room"></a>
+
+#### KV 页追加前的本卡预检
+
+[第 8.5.3 节](QWEN35_PROCESS_MIGRATION.md#kv-page-capacity)和[第 8.6.2 节](QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction)区分当前空闲页与可安全回收页。Qwen3.5 稠密进程开启驻留前缀后，按下列次序执行。
+
+1. [执行器](../../src/distributed/qwen35_executor.cpp)用 C++ 校验整批计算范围，按去重后的活动页与各请求的尾页余量计算当前计划还需要的页数。没有新增页时直接使用已有页。
+2. [公共前缀索引](../../src/distributed/worker_prefix.h)用 C++ 检查本卡各层 K、V 池的预期领页顺序。空闲页充足且无传输时只核对栈顶。仅在所有池都能提供相同页号时继续，任一池不足不淘汰，页序或归属不可信时隔离。各卡分别执行，没有额外的通信轮次。
+3. [公共页池](../../src/fastllm.cpp)用 C++ 在池锁内试算和复核。活动引用、在途传输以及不能成为叶子的祖先均不可回收。按最近使用顺序仅移出当前计划所缺的叶子，先归入空闲池再由原有分配器领取，移除失效的状态快照。已确认执行范围由调度器负责，按空闲量缩短 Prefill 和跨卡预算联动单独验收。
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--kv-room-only`。[Python 判定器](../../test/distributed/run_kv_room.py)的 `--fixtures-only` 只验证合成证据。[C++ 主机用例](../../test/distributed/worker_kv_room_check.cpp)使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_room_check`。实际设备写入、跨卡通信与模型输出仍由正式进程用例验证。
+
 <a id="tp-prefix-retry"></a>
 
 #### 选定共同位置后有卡无法领取

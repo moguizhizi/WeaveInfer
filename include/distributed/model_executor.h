@@ -9,8 +9,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -288,6 +290,21 @@ struct ReleaseInfo {
     uint32_t sharedPages{};              ///< 本代解除后仍由其他活动请求引用的 KV 页数，不可计为新可用页。
     std::optional<uint32_t> readyPages{}; ///< 本次归还确认后本卡可直接领取的 KV 页数。历史回执不得刷新调度预算。
     std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
+
+    /**
+     * 按本实例内的资源池和分配编号核实单次回执。同一记录只能归还或解引用一次。
+     * @return 没有使用权、缺少池名或任一记录重复时返回 false。编号由各池自行解释。
+     */
+    bool DistinctResources() const {
+        if (returned.empty() && detached.empty()) return false;
+        if (returned.size() == 1 && detached.empty()) return !returned.front().pool.empty();
+
+        std::set<std::pair<std::string_view, uint64_t>> seen;
+        for (const auto *list : {&returned, &detached})
+            for (const auto &ref : *list)
+                if (ref.pool.empty() || !seen.emplace(ref.pool, ref.id).second) return false;
+        return true;
+    }
 };
 /** 原任务顺序下的结果，允许独立报告单项故障。 */
 struct BatchReport {

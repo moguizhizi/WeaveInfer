@@ -61,6 +61,13 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
         info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
         throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
                                "unexpected initialized context", cmd.key});
+    // 原请求重新协商时可以更换自己的上下文，但不能借用同池其他活动请求的独占记录。
+    for (const auto &item : active) {
+        const auto &owner = item.second.begin;
+        if (!(owner.key == cmd.key) && owner.context == info.context && owner.contextPool == info.contextPool)
+            throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                                   "context already owned by another request", cmd.key});
+    }
     if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "unexpected prefix page usage", cmd.key});
@@ -80,7 +87,7 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
     reply.sharedPages = info.sharedPages;
     if (info.sharedPages) {
         const auto source = active.find(info.sharedWith.uuid);
-        if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
+        if (source == active.end() || source->first == cmd.key.uuid || !(source->second.begin.key == info.sharedWith) ||
             info.sharedPages > source->second.computed / 128)
             throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
                                    "unknown shared prefix source", cmd.key});
@@ -170,6 +177,17 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
     const auto &begin = found->second.begin;
     if (begin.key.generation > expected.generation) return false;
     if (!ContextReturned(begin, receipt)) throw std::runtime_error("release context mismatch");
+    if (receipt.sharedPages > begin.usage.pages) throw std::runtime_error("excess shared pages on release");
+
+    // 其他池允许复用数字编号，但扩展回执不能归还或解除其他请求仍在使用的独占上下文。
+    for (const auto &item : active) {
+        if (item.first == expected.uuid) continue;
+        const auto &owner = item.second.begin;
+        for (const auto *list : {&receipt.returned, &receipt.detached})
+            for (const auto &ref : *list)
+                if (ref.id == owner.context && ref.pool == owner.contextPool)
+                    throw std::runtime_error("release references another active context");
+    }
     active.erase(found);
     return true;
 }

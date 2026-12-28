@@ -11,7 +11,8 @@ namespace weaveinfer::distributed::sync_worker {
  * @return 同一身份下该上下文恰好归还一次且未同时列为共享引用时返回 true。
  */
 inline bool ContextReturned(const BeginInfo &begin, const ReleaseInfo &receipt) {
-    if (!(begin.key == receipt.key) || !begin.context || begin.contextPool.empty()) return false;
+    if (!(begin.key == receipt.key) || !begin.context || begin.contextPool.empty() ||
+        !receipt.DistinctResources()) return false;
     bool returned = false;
     for (const auto &ref : receipt.returned) {
         if (ref.pool != begin.contextPool) continue;

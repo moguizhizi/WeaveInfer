@@ -1821,3 +1821,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [报告校验](../../test/distributed/run_release_history.py)，Python | `--release-history-only --fixtures-only` 核对 10 份模拟报告的字段、时间及异常判定。没有调用主机计时线程，无法证明设备实际归还 |
 
 主机和设备验收分别见 [TP-04S17](../../project/TODO.md#tp-04s17)。其他架构、未知资源的故障恢复与公共请求对象的销毁分别跟踪。
+
+<a id="tp-request-delivery"></a>
+
+### 7.27 请求对象销毁与终态交付
+
+[公共生成会话](../../include/distributed/process_generation.h)由 C++ 控制线程独占请求记录。执行计划、Worker 回执和下一轮候选都使用值副本。生成和结束回调只在本次调用中借用数据。交付完成指结果或通知已转给服务通信线程，网络对端无需先读完，也无需等待[本卡回执过期](#tp-release-history)。
+
+| 模块与技术 | 移交和故障边界 |
+| --- | --- |
+| [等待及同步生成](../../src/distributed/process_generation.cpp)，C++ | 排队取消或到期先确认无占用。带回调时即使从未准入也交付一次，抢占后仍保留原输出。直接取消且无回调时由返回值通知。同步生成在结果或异常已独立保存、确认终态后清除原对象，归还异常保留隔离信息 |
+| [连续批处理](../../src/distributed/generation_round.cpp)，C++ | 正常收尾及抢占归还期间结束都须核实所有参与卡。已结束的原对象脱离调度集合，留在控制线程唯一的交付位置直到回调返回。回调异常时保留到会话退出，不能再次调度或重复归还。缺卡时仅走异常通知 |
+| [消息交接](../../tools/src/tp_generation_queue.h)和[服务通信](../../tools/src/tp_service_io.h)，C++ | 原提交消息保留到响应移交。完整响应进入发送队列后才撤销会话序号、内部 UUID 与取消关联。单项兼容入口保留原响应字段 |
+| [主机测试](../../test/distributed/request_delivery_check.cpp)，C++ 与[报告核对](../../test/distributed/run_request_delivery.py)，Python | 用已有产物执行 `--request-delivery-only --build <目录>`。12 例使用双卡内存回执驱动正式调度和收尾，核对回调期间对象存续、完成后能否卸载、取消、超时、输出、异常、缺卡和重复归还次数。另由[抢占回载检查](../../tools/src/tp_check.cpp)核对等待取消先于重载完成 |
+
+真实服务与逐卡延迟验收见 [TP-04S16](../../project/TODO.md#tp-04s16)。

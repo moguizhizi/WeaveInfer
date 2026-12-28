@@ -727,7 +727,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
 | [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
 | [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已接[本卡上下文归还校验](../docs/tp/IMPLEMENTATION_PLAN.md#context-receipt)和[普通 TP 整代归还核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，已接[按卡补发和迟到确认核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-control-retry)，进行中跟踪待接入 | 待编译及验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
-| [TP-04S16](#tp-04s16) | [公共请求对象销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention) | 已确认销毁条件，待落实 | 待验证 | 未验收 | 仅在请求已进入 `FINISHED`、结果或结束通知已移交且无其他引用时销毁，不等待本卡回收记录过期 |
+| [TP-04S16](#tp-04s16) | [公共请求对象销毁](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention) | [公共生成会话与服务交付](../docs/tp/IMPLEMENTATION_PLAN.md#tp-request-delivery)已接入 | 待编译与真实会话验证 | 未验收 | 进入终态、通知已移交、无回调借用后销毁，缺少资源确认时保留隔离信息 |
+| [TP-04S16a](#tp-04s16a) | 双卡内存回执与终态交付 | C++ 主机检查和 Python 报告核对已编写 | 12 例待编译运行 | 未验收 | 覆盖原请求在回调期间的持有、同步入口、未准入取消、缺卡及移交失败 |
 | [TP-04S17](#tp-04s17) | [本卡回收记录保留与清理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-retention) | [Qwen3 和 Qwen3.5 稠密执行器](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-history)已接入，其他执行器随各自迁移 | 待编译及逐卡验证 | 未验收 | 设备检查覆盖页换主、迟到归还、未知状态隔离和无关请求独立推进 |
 | [TP-04S17a](#tp-04s17a) | 回执保留期报告判定 | Python 模拟报告 | 10/10 通过 | 验收成功 | 仅覆盖时间边界和错误证据，不含真实计时 |
 | [TP-04S17b](#tp-04s17b) | 回执索引、借用与旧代保护 | C++ 主机检查已编写 | 待编译运行 10 例 | 未验收 | 含多读者、同键重载和独立实例 |
@@ -3553,6 +3554,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s16"></a>
 
 **TP-04S16｜公共请求对象销毁**　2026-12-24 用户确认[请求对象和回收记录分别管理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-retention)。分别延迟最后一张卡的归还确认、结果移交和最后一个回调解除引用，核对任一条件未满足时对象仍有效。条件全部满足后及时销毁，即使 Worker 仍保留回收记录也不延长请求对象的生命周期。
+
+<a id="tp-04s16a"></a>
+
+**TP-04S16a｜主机终态交付**　使用[主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#tp-request-delivery)分别测同步成功、输出异常、准入前取消，连续批处理长度、EOS、输出异常、排队超时、带回调及无回调取消、两种交付异常和末卡归还证据缺失。核对实际 Token、原因、回调和归还次数。禁止将 Python 会话模拟检查替代这项验收。
 
 <a id="tp-04s17"></a>
 

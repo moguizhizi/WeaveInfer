@@ -2739,3 +2739,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [单次请求](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)从本地配置固定模型类型和预期后端，校验启动与重建回执、批处理能力和会话退出。[服务层](../../tools/weaveinfer/qwen3_process_server.py)按请求 UUID 关联生命周期。Python 只做分词、配置和协议适配，C++ 负责调度和资源管理，CUDA C++ 负责 MoE 前向和公共 GPU 采样。
 - [C++ 权重读取公共参数](../../src/distributed/weight_transfer.h)从各 Worker 环境解析读取线程数，默认 2，范围 1 到 32。稠密与 MoE 专有加载器分别使用该值，各自解释权重布局。
 - [Python 验证](../../test/distributed/run_qwen35_moe_entry.py)通过 `--qwen35-moe-entry-only --fixtures-only` 检查入口参数和进程协议。使用已有构建目录及架构参数时运行单卡生成和服务就绪检查，不打开网络端口。
+
+<a id="tp-moe-dp"></a>
+
+### 7.128 Qwen3.5 MoE 普通 DP 单卡副本
+
+- [Python 工厂](../../tools/weaveinfer/process_tp.py)允许普通 DP 为每个 MoE 副本指定独立设备。`--tp-backend process --dp 2 --tp 1` 建立两个单卡进程组，各自加载全部权重和专家。副本内部仍要求 FP16 Eager，不启用跨副本专家通信。
+- [Python 副本池](../../tools/weaveinfer/process_dp.py)按公共执行协议核对所有成员的模型、后端、KV 容量及并发能力。普通 DP 复用按负载分数和轮询分配。转交后由各副本 C++ 协调器独立准入和组织批次，CUDA C++ 执行本卡前向，故障时只隔离受影响的副本。
+- [入口检查](../../test/distributed/run_qwen35_moe_dp.py)使用 `--qwen35-moe-dp-only --fixtures-only` 验证路由和重建。用已有构建目录和架构参数时执行两种专家布局的双卡对照。[HTTP 检查](../../test/distributed/run_qwen35_dp_batch.py)使用 `--qwen35-dp-batch-only --fixtures-only` 验证并发转交和隔离。
+- 故障模拟原先在创建文件时就可能触发进程终止，见 `20261228T175705Z_dp_isolation_0d0946d5`。[Python 模拟协调器](../../test/distributed/test_qwen3_session.py)现在完整写入后原子发布请求记录。修正后三次独立运行各 22 项通过。

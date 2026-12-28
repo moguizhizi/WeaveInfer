@@ -1017,13 +1017,16 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AG](#tp-04ag) | [15.1 Qwen3.5 普通进程 TP 的输入 Embedding 布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#embedding-layout) | 已接分片读取及设备回读检查 | 待验证 | 未验收 | 核对各卡加载的有效行覆盖完整词表、无重叠，每行保留完整隐藏维度。查表与合并见 [TP-01](#tp-01) |
 | [TP-04AG1](#tp-04ag1) | [词表布局夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-vocabulary) | Python 独立列举 TP1、TP2 词表区间 | 7 组权重夹具通过 | 验收成功 | 限源数据、行号和形状参考，不含原生加载 |
 | [TP-04AG2](#tp-04ag2) | [本卡词表映射与源区间校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-vocabulary) | C++ 检查器已接映射导出及四种故障 | 待编译及主机验证 | 未验收 | 核对逐行映射及加载回执，错误区间须在写入前拒绝 |
-| [TP-04AH](#tp-04ah) | [15.9 Qwen3.5 普通 DP 副本权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-dp-weights) | 稠密副本已接入独立 TP 加载及分片检查，MoE 待接入 | 待实机核对分片 | 未验收 | 核对每个副本独立覆盖完整模型，输入 Embedding 与 LM Head 按本副本的 TP 规模切分 |
+| [TP-04AH](#tp-04ah) | [15.9 Qwen3.5 普通 DP 副本权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-dp-weights) | 稠密副本已接独立 TP 加载及分片检查，MoE 已接 TP=1 独立副本 | 待实机核对分片 | 未验收 | 核对每个副本独立覆盖完整模型，输入 Embedding 与 LM Head 按本副本的 TP 规模切分 |
 | [TP-04AHa](#tp-04aha) | [常驻会话 KV 页负载协议](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | Python 会话接入版本 2 | 17/17 后台模拟通过 | 验收成功 | 仅握手、流式反馈与拒绝路径 |
 | [TP-04AHb](#tp-04ahb) | [常驻批次活动页核算](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | C++ 已接入并补主机断言 | 待编译及运行 | 未验收 | 核实批内占用、共享页去重与归还次序 |
 | [TP-04AHc](#tp-04ahc) | [Qwen3.5 稠密普通 DP 入口与分组](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp) | Python 工厂、会话和路由接入 | 15/15 后台模拟通过 | 验收成功 | 含启动失败清理和独立副本重建，不含 GPU 加载 |
 | [TP-04AHd](#tp-04ahd) | [稠密 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | Python 入口与副本池已接入 | 13/13 后台模拟通过 | 验收成功 | 核对在途数、逆序应答、取消、故障和权限 |
 | [TP-04AHe](#tp-04ahe) | [稠密 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | 已补正式模型入口的组批检查 | 待实机验证 | 未验收 | 分别检查每个副本实际收到多请求批次和逐请求输出 |
 | [TP-04AHf](#tp-04ahf) | [稠密副本分片与组批证据校验](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-native) | 已补正反例和副本目录隔离 | 26/26 后台模拟通过 | 验收成功 | 限 Python 检查器及模拟会话，加载与生成分别见 TP-04AH、TP-04AHe |
+| [TP-04AHg](#tp-04ahg) | [MoE 普通 DP 副本工厂与分发](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | Python 服务接入单卡副本 | 12/12 模拟通过 | 验收成功 | 按负载或轮询路由，核验进程身份、重建和拒绝路径 |
+| [TP-04AHh](#tp-04ahh) | [MoE 普通 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | HTTP 服务和会话已接入 | 7/7 模拟通过 | 验收成功 | 每副本两个请求、乱序响应、取消、限流和故障隔离 |
+| [TP-04AHi](#tp-04ahi) | [MoE 普通 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | 已补两种专家布局的双卡生成检查 | 待编译及 GPU 验证 | 未验收 | 单卡副本独立加载、真实组批、逐请求输出对照与收尾 |
 | [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已实现 TP=1 复制计划和本卡传输，待接入 MoE 执行器 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
 | [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已接[公共图管理](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph)与存量进程路径 | 待验证 | 未验收 | 仅迁移现有两处捕获入口。Qwen3.5 预热与执行能力另列 |
@@ -5011,6 +5014,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ahf"></a>
 
 **TP-04AHf｜稠密副本分片与组批证据校验**　2026-12-28 的 `20261228T053849Z_qwen35_dp_native_a1c3366b` 核对[检查器](../test/distributed/run_qwen35_dp_native.py)对词表余行、共享权重、错误卡号、区间重叠、缺失回执、串行伪组批、预算与回执不符、采样记录缺漏和请求错配的判断。反例逐一限定失败原因。两个模拟副本各自创建采样目录。同期 9 组 200 项相关入口模拟通过。设备用例另见[稠密副本验收](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-native)。
+
+<a id="tp-04ahg"></a>
+
+**TP-04AHg｜MoE 普通 DP 副本工厂与分发**　[副本模拟](../test/distributed/run_qwen35_moe_dp.py)记录 `20261228T175808Z_qwen35_moe_dp_4d894fca`。独立协调器按逻辑卡绑定，覆盖 DP2/DP4、指定副本失效后原卡重建、非法词表输入和错误设备回执。不含设备执行。
+
+<a id="tp-04ahh"></a>
+
+**TP-04AHh｜MoE 普通 DP 同副本并发转交**　[HTTP 并发](../test/distributed/run_qwen35_dp_batch.py)记录 `20261228T175808Z_qwen35_dp_batch_798f237b`。共 20 例，其中 MoE 7 例。以每组第二个请求已被接收作为放行条件，检查流式结果、优先级、同副本逆序收尾及隔离后的健康副本。模拟不证明 GPU 已组批。
+
+<a id="tp-04ahi"></a>
+
+**TP-04AHi｜MoE 普通 DP 实机批次执行**　[设备检查](../test/distributed/run_qwen35_moe_dp.py)使用两个单卡副本，分别以整体打包与独立专家矩阵生成。检查活动页、真实批次与独占采样目录，按 UUID 逐步核对并发和同卡串行输出，保留三级结论。
 
 <a id="tp-04ah1"></a>
 

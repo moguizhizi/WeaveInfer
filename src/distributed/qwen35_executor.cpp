@@ -14,6 +14,7 @@
 #include "weight_transfer.h"
 #include "worker_collective.h"
 #include "worker_prefix.h"
+#include "worker_host_prefix.h"
 
 #include <algorithm>
 #include <charconv>
@@ -346,6 +347,11 @@ Qwen3_5Model::ProcessEmbedding BindEmbedding(std::shared_ptr<VocabularyEmbedding
 class DenseExecutor final : public IModelExecutor {
     using Layers = std::vector<std::pair<Data, Data>>;
     using Prefixes = WorkerPrefixCache<Layers>;
+    // 主机快照按线性层保存卷积、递归两个物理转置标记。逻辑尺寸由本次不可变分片配置确定。
+    using Transposes = std::vector<uint8_t>;
+    const hicache::Runtime *hostRuntime;      ///< 借用 Worker 的启动预算，空值表示仅使用显存。
+    std::unique_ptr<WorkerHostPrefix> host;  ///< 仅显式开启分层缓存时创建，绝不跨模型复用目录。
+    int device{-1};                          ///< 本次加载的 CUDA 设备号，卸载后清除。
     // 沿用线程端全局和单请求的默认快照数量上限。每个实例独立计费与淘汰。
     static constexpr uint32_t kSnapshotLimit = 8;
     static constexpr uint32_t kRequestLimit = 4;
@@ -356,6 +362,7 @@ class DenseExecutor final : public IModelExecutor {
     /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
     struct Request {
         BeginParams params;        ///< 持有 Prompt，直到收尾完成。
+        std::shared_ptr<hicache::Request> hostAccess; ///< 持有本代主机访问记录，不持有设备数据。
         ContextRef handle{};       ///< 实例内不复用的逻辑槽位，与层号一起定位卷积和递归状态。
         std::vector<int> pages;    ///< 已核对的本请求物理页号，所有全注意力层的 K、V 共用编号，各池独立。
         size_t readOnly{};         ///< 已恢复或发布的只读前缀页数，未写满尾页永远不包含在内。
@@ -647,6 +654,76 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
+     * 按层收集连续的 FP16 卷积和递归分量。主机目录只持有转置标记，不保留设备地址。
+     * @param layers 请求独占的各层状态，已完成前向或已按当前分片布局分配。
+     * @param flags 备份时输出逐分量的物理转置标记，回载时传空。
+     * @return 供本次写穿或回载使用的借用分量，布局不符时拒绝传输。
+     */
+    std::vector<hicache::Part> LinearParts(const Layers &layers, Transposes *flags = nullptr) const {
+        if (!ValidLinear(layers)) throw std::runtime_error("invalid Qwen3.5 host snapshot source");
+        std::vector<hicache::Part> parts;
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!model->IsLinearAttentionLayer(int(i))) continue;
+            for (auto *data : {&layers[i].first, &layers[i].second}) {
+                parts.push_back({static_cast<uint8_t *>(data->cudaData), size_t(data->GetBytes()), device});
+                if (flags) flags->push_back(data->isLinearAttentionTransposed);
+            }
+        }
+        return parts;
+    }
+
+    /** 校验每个线性层在同一前缀位置的卷积窗口和递归矩阵大小，禁止按总字节数推断可恢复性。 */
+    bool ValidHostLinear(const hicache::Hit &hit) const {
+        const auto flags = std::static_pointer_cast<Transposes>(hit.layout);
+        if (!flags || flags->size() != hit.sizes.size() ||
+            std::any_of(flags->begin(), flags->end(), [](uint8_t x) { return x > 1; })) return false;
+        const size_t conv = size_t(convLayout.channels) * convLayout.window * sizeof(uint16_t);
+        const size_t state = size_t(recurrentLayout.heads) * recurrentLayout.keyDim *
+                             recurrentLayout.valueDim * sizeof(uint16_t);
+        size_t j = 0;
+        for (int i = 0; i < model->block_cnt; ++i) {
+            if (!model->IsLinearAttentionLayer(i)) continue;
+            if (j + 2 > hit.sizes.size() || hit.sizes[j] != conv || hit.sizes[j + 1] != state) return false;
+            j += 2;
+        }
+        return j && j == hit.sizes.size();
+    }
+
+    /**
+     * 为 CPU 回载建立独立可写的 FP16 状态，卷积 [1,C,4]、递归 [1,H,K,V]。
+     * @param hit 本次加载中已通过尺寸检查的只读状态快照。
+     * @param layers 新请求上下文，各线性层此前未分配，异常时由初始化失败路径统一回收。
+     */
+    void AllocateHostLinear(const hicache::Hit &hit, Layers &layers) const {
+        const auto flags = std::static_pointer_cast<Transposes>(hit.layout);
+        size_t index = 0;
+        auto allocate = [&](Data &to, const std::vector<int> &dims) {
+            if (to.cudaData || to.cpuData || to.isPagedKVCache)
+                throw std::logic_error("nonempty Qwen3.5 host reload target");
+            to.dataDevice = DataDevice::CUDA;
+            to.dataDeviceIds = {device};
+            to.dataType = DataType::FLOAT16;
+            to.isKVCache = to.isLinearAttention = true;
+            to.isLinearAttentionTransposed = flags->at(index++);
+            to.Resize(dims);
+            to.Allocate(false);
+        };
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (!model->IsLinearAttentionLayer(int(i))) continue;
+            allocate(layers[i].first, {1, convLayout.channels, convLayout.window});
+            allocate(layers[i].second, {1, recurrentLayout.heads, recurrentLayout.keyDim, recurrentLayout.valueDim});
+        }
+    }
+
+    /** 在完整快照发布或选择性写穿的二次命中时备份，原始输入不包含已接受的生成位置。 */
+    void BackupPrefix(const Request &req) const {
+        auto flags = std::make_shared<Transposes>();
+        auto parts = LinearParts(req.cache.pastKeyValues, flags.get());
+        host->Save(req.hostAccess, req.inputs, req.pages, req.params.input->size() - req.params.accepted,
+                   std::move(parts), std::move(flags));
+    }
+
+    /**
      * 领取最长有效快照对应的完整页，再复制私有线性状态。仅领取前明确失效允许缩短重试。
      * @param req 新建的空请求，尚未向 Worker 发布上下文。
      * @param maximum 由准入预算和请求边界限制的可恢复长度，单位 Token。
@@ -658,8 +735,17 @@ class DenseExecutor final : public IModelExecutor {
         // 使用固定的逻辑页上限。各卡页池容量、快照集合或活动引用数可能不同。
         const auto positions = prefixes->Candidates<kServicePositions / 128>(
             *req.params.input, maximum, fits, [&](const Layers &layers) { return ValidLinear(layers); });
+        WorkerHostPrefix::Plan reload;
+        if (host) {
+            const auto begin = req.params.input->begin();
+            reload = host->Find(std::vector<int>(begin, begin + maximum),
+                [&](size_t total, const std::vector<int> &resident) {
+                    return total - SharedPages(resident) <= req.params.restore->pageBudget;
+                }, [&](const hicache::Hit &state) { return ValidHostLinear(state); });
+        }
+
         std::optional<std::ostringstream> trace;
-        const auto *hit = positions.Select([&](auto &flags) {
+        const auto [count, hit] = positions.SelectIncluding([&](size_t n) { return reload.Has(n); }, [&](auto &flags) {
             if (!indexTraceDir.empty()) {
                 WriteRequestId(trace.emplace(), req.params.key.uuid);
                 *trace << ' ' << req.params.key.generation << ' ' << maximum << ' ';
@@ -672,12 +758,12 @@ class DenseExecutor final : public IModelExecutor {
             }
         });
         if (trace) {
-            *trace << ' ' << (hit ? hit->tokens.size() : 0) << '\n';
+            *trace << ' ' << (count * policy.page) << '\n';
             WriteIndexRecord(indexTraceDir + "/prefix_" + std::to_string(req.handle) + ".txt", trace->str());
         }
-        if (!hit) return;
-        req.selectedPrefix = uint32_t(hit->tokens.size());
-        if (expireClaim == req.selectedPrefix) {
+        if (!count) return;
+        req.selectedPrefix = uint32_t(count * policy.page);
+        if (hit && expireClaim == req.selectedPrefix) {
             // 验收时只移除选中的本卡快照。删除后禁止使用借用指针，也不删除其他请求的页。
             if (!prefixes->EvictSnapshot(hit->owner, expireClaim))
                 throw std::runtime_error("missing selected snapshot");
@@ -691,13 +777,39 @@ class DenseExecutor final : public IModelExecutor {
             targets.push_back(&layers[i].first);
             targets.push_back(&layers[i].second);
         }
-        if (!prefixes->Claim(*hit, targets)) return;
-        CopyLinear(*hit->state, layers);
-        req.readOnly = hit->pages.size();
-        req.inputs = hit->tokens;
-        const auto end = uint32_t(req.inputs.size());
-        if (!CacheReady(req, end) || req.pages != hit->pages)
+        const auto end = req.selectedPrefix;
+        if (hit) {
+            if (!prefixes->Claim(*hit, targets)) return;
+            CopyLinear(*hit->state, layers);
+        } else {
+            if (!host->Claim(reload, count, targets, [&](size_t pages) { return prefixes->PrepareAppend(pages); }))
+                return;
+            AllocateHostLinear(reload.snapshots.at(count - 1), layers);
+            host->Load(req.hostAccess, reload, targets.front()->pageIndex, LinearParts(layers));
+        }
+
+        req.readOnly = count;
+        req.inputs.assign(req.params.input->begin(), req.params.input->begin() + end);
+        if (!CacheReady(req, end) || (hit && req.pages != hit->pages))
             throw std::runtime_error("inconsistent Qwen3.5 restored prefix");
+        if (hit && host && hostRuntime->config.writePolicy == "write_through_selective") {
+            // 显存命中会跳过已恢复区间的前向，不能依赖后续快照发布登记第二次访问。
+            BackupPrefix(req);
+        }
+        if (!hit) {
+            const auto kept = std::min(count, reload.resident.size());
+            if (kept < count) {
+                for (auto *data : targets) RecordPagedCachePrefix(*data, req.inputs);
+                prefixes->Prune();
+            }
+            if (!indexTraceDir.empty()) {
+                std::ostringstream record;
+                WriteRequestId(record, req.params.key.uuid);
+                record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << ' ' << kept
+                       << ' ' << count - kept << ' ' << reload.snapshots[count - 1].sizes.size() << '\n';
+                WriteIndexRecord(indexTraceDir + "/host_" + std::to_string(req.handle) + ".txt", record.str());
+            }
+        }
         // 诊断时保留首次续写前的逐层内容，使用独立文件，不能把恢复记成一次真实前向。
         if (!progressTraceDir.empty()) {
             const auto path = progressTraceDir + "/restore_" + std::to_string(req.handle) + "_" +
@@ -738,6 +850,7 @@ class DenseExecutor final : public IModelExecutor {
             })) {
             req.readOnly = req.pages.size();
             req.saved = true;
+            if (host) BackupPrefix(req);
             if (evictSnapshot == end) {
                 if (!prefixes->EvictSnapshot(req.handle, end))
                     throw std::runtime_error("missing published Qwen3.5 snapshot");
@@ -762,11 +875,18 @@ class DenseExecutor final : public IModelExecutor {
 
 public:
     /** 借用已初始化的进程通信组，加载后至卸载前始终保持同一组。 */
-    explicit DenseExecutor(ncclComm_t comm) : comm(comm) {}
+    DenseExecutor(ncclComm_t comm, const hicache::Runtime *runtime) : hostRuntime(runtime), comm(comm) {}
 
     /** 加载本卡 FP16 文本模型并预热。拒绝将未支持的配置交给其他执行路径。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (owner || isolated) return ExecutorError{Code::BUSY, Scope::Worker, "executor unavailable"};
+        if (hostRuntime) {
+            const auto &config = hostRuntime->config;
+            if (!p.options.prefixCache || !config.enabled || config.metrics || !config.reloadExperiment.empty() ||
+                config.writePolicy == "write_back" ||
+                (config.snapshotTokens && uint32_t(config.snapshotTokens) != p.options.snapshotTokens))
+                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "invalid Qwen3.5 worker host cache options"};
+        }
         if (GetLowMemMode())
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "process decode requires CUDA embedding"};
         if (!p.parallel.world || p.parallel.rank >= p.parallel.world || (p.parallel.world > 1 && !comm) ||
@@ -948,6 +1068,11 @@ public:
                     if (q->IsLinearAttentionLayer(i)) continue;
                     for (bool key : {true, false}) pools.push_back(q->GetPagedKVCacheManager(i, key));
                 }
+                if (hostRuntime) {
+                    host = std::make_unique<WorkerHostPrefix>(
+                        std::make_shared<hicache::Cache>(*hostRuntime), pools, policy.page);
+                    device = p.parallel.device;
+                }
                 prefixes = std::make_unique<Prefixes>(std::move(pools), policy.page, kSnapshotLimit, kRequestLimit);
                 if (next.world > 1) intersectPrefixes = p.options.intersectPrefixes;
             }
@@ -1040,6 +1165,7 @@ public:
         next->nextStep = p.accepted + 1;
         next->params = std::move(p);
         next->handle = ++serial;
+        if (host) next->hostAccess = host->Begin();
         next->cache.Init(model->block_cnt, DataType::FLOAT16, DataType::FLOAT16);
         if (!indexTraceDir.empty()) {
             for (size_t i = 0; i < next->cache.pastKeyValues.size(); ++i) {
@@ -1581,6 +1707,7 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "invalid prefix ownership"};
         }
         // 空闲的前缀页原本已经计入可回收额度，清除索引不重复增加物理可用页数。
+        if (host) host->Clear();
         const auto removed = prefixes->Clear();
         if (!CheckOwnership(true)) {
             isolated = true;
@@ -1595,6 +1722,9 @@ public:
         if (!model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model not loaded"};
         if (cudaDeviceSynchronize() != cudaSuccess)
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
+        if (host) host->Clear();
+        host.reset();
+        device = -1;
         prefixes.reset();
         intersectPrefixes = {};
         model = nullptr;
@@ -1623,7 +1753,7 @@ public:
 };
 } // namespace
 
-void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm) {
-    registry.Register("qwen3_5", [comm] { return std::make_unique<DenseExecutor>(comm); });
+void RegisterQwen35Dense(ExecutorRegistry &registry, ncclComm_t comm, const hicache::Runtime *host) {
+    registry.Register("qwen3_5", [comm, host] { return std::make_unique<DenseExecutor>(comm, host); });
 }
 } // namespace weaveinfer::distributed

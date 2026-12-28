@@ -872,14 +872,14 @@ int main(int argc, char **argv) {
                 case Kind::ExecutorCommand:
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
                         runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
-                        runtime.batchInvariant || runtime.hierarchicalCache ||
+                        runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
-                                         runtime.comm);
+                                         runtime.comm, runtime.hierarchicalCache.get());
                     payload = executor->Dispatch(message.payload, [&] {
                         // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
                         allowAhead = true;

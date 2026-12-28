@@ -11,9 +11,9 @@ namespace weaveinfer::distributed {
 using sync_worker::Completed;
 using sync_worker::Require;
 
-ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm)
+ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host)
     : parallel(parallel), comm(comm), group(parallel, comm), memory(CudaMemoryDriver(parallel.device)) {
-    RegisterQwen35Dense(registry, comm);
+    RegisterQwen35Dense(registry, comm, host);
     if (!parallel.rank) {
         if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
     }

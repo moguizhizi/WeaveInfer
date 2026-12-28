@@ -6,6 +6,7 @@
 #include <functional>
 #include <nccl.h>
 
+namespace weaveinfer::hicache { struct Runtime; }
 namespace weaveinfer::distributed {
 
 /** 单卡 Worker 持有的公共执行服务。模型计算不接触控制连接、会话或请求主状态。 */
@@ -15,8 +16,9 @@ public:
      * 在通信组初始化后建立本卡执行服务。
      * @param parallel 进程启动时确定的设备与组内编号，加载指令不能改写。
      * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
+     * @param host 可选的本进程主机缓存预算，寿命覆盖注册表和模型实例。
      */
-    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm);
+    ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 

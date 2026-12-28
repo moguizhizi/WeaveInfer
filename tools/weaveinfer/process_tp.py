@@ -220,9 +220,8 @@ class ProcessTPModel:
         if self._dense_qwen35:
             from .weight_offload import configuration
             if (_device_ids is not None or _defer_startup or getattr(args, 'dp', 1) > 1 or
-                    getattr(args, 'enable_hierarchical_cache', False) or
                     getattr(args, 'enable_cpu_weight_offload', False) or configuration(args)):
-                raise ValueError('Qwen3.5 process TP does not support DP, hierarchical cache or weight offload')
+                raise ValueError('Qwen3.5 process TP does not support DP or weight offload')
             self.backend = qwen35_backend([int(d) for d in self.devices.split(",")])
         self._text_config = text_config(self.config)  # 嵌套文本词表与视觉配置分开校验。
         binary = native_binary(getattr(args, 'tp_binary', ''), 'weaveinfer_moe_generate' if moe else 'weaveinfer_tp_generate')
@@ -263,10 +262,13 @@ class ProcessTPModel:
         from .weight_offload import worker_environment, weight_reader_count
         cache_config = _cache_config if _defer_startup else hicache.startup_config(args, len(self.devices.split(",")))
         if self._dense_qwen35 and cache_config:
-            if cache_config["enable_metrics"] or cache_config["enable_hierarchical_cache"]:
-                raise ValueError("Qwen3.5 process TP does not support hierarchical cache or HiCache metrics")
-            # 单卡混合前缀的快照间隔通过 LoadModel 传递，不激活旧分层缓存。
-            cache_config = None
+            if cache_config["enable_metrics"]:
+                raise ValueError("Qwen3.5 process TP does not support HiCache metrics")
+            if not cache_config["enable_hierarchical_cache"]:
+                # 单独配置的快照间隔仍通过加载指令传递。
+                cache_config = None
+            elif cache_config["hicache_write_policy"] == "write_back":
+                raise ValueError("Qwen3.5 process TP requires a write-through HiCache policy")
         environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
         if self._dense_qwen35:
             environment['WEAVEINFER_WORKER_WEIGHT_READERS'] = str(weight_reader_count(args))

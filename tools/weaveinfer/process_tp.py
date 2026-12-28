@@ -249,8 +249,6 @@ class ProcessTPModel:
             from .weight_offload import configuration
             family = QWEN35_BACKEND if self._dense_qwen35 else QWEN35_MOE_BACKEND
             if not self._dense_qwen35:
-                if _device_ids is not None or _defer_startup:
-                    raise ValueError('Qwen3.5 MoE requires a single process replica')
                 if (getattr(args, 'prefix_cache', '') == 'true' or getattr(args, 'enable_hierarchical_cache', False)
                         or _cache_config or self.enable_metrics):
                     raise ValueError('Qwen3.5 MoE does not support prefix cache or HiCache')

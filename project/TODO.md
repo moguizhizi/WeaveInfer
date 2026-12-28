@@ -825,7 +825,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S10b](#tp-04s10b) | [普通 DP 故障改造兼容性](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | 入口、路由和会话回归 | 148/148 后台模拟通过 | 验收成功 | 仅身份、取消、准入、时限和既有 DP 适配，不含 GPU |
 | [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密进程路径已接在途取消、时限、组故障及逐卡反馈 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
 | [TP-04S11a](#tp-04s11a) | 在途事务同时收到组隔离与终止事件 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 6 个用例核对首次裁决、独立等待项、旧代收尾和原事务异常 |
-| [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已确认七条原则，待落实 | 待验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
+| [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已接公共 Worker 归属核对和稠密模型独立收尾 | 待编译及连续请求验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
+| [TP-04S12a](#tp-04s12a) | 本卡上下文持有与归还清单 | 已写 C++ 主机检查器 | 10 例待编译运行 | 未验收 | 区分跨池同号、抢用、重试、回执重复与跨请求误归还 |
 | [TP-04S13](#tp-04s13) | [请求独占资源归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认归还条件与[幂等回收机制](#tp-04s15)，待落实 | 待验证 | 未验收 | 设备访问结束后才可归还，重复消息不得让同一页再次入池或撤销新使用者的分配 |
 | [TP-04S14](#tp-04s14) | [请求共享引用解除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-ownership) | 已确认只解除本次请求的引用，按[幂等回收机制](#tp-04s15)落实 | 待验证 | 未验收 | A 收尾只解除 A 的引用，重复消息不得扣减 B 的引用，B 可继续使用共享前缀 |
 | [TP-04S15](#tp-04s15) | [资源归还确认与重复回收防护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#release-idempotency) | 已接[本卡上下文归还校验](../docs/tp/IMPLEMENTATION_PLAN.md#context-receipt)和[普通 TP 整代归还核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，已接[按卡补发和迟到确认核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-control-retry)，已接按卡跟踪进行中的普通归还 | 待编译及验证 | 未验收 | 各卡独立维护回收记录，协调器异步跟踪。核对进行中重试、确认丢失、重复反馈和旧代次迟到时，同一份资源只归还一次 |
@@ -4094,6 +4095,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s12"></a>
 
 **TP-04S12｜资源所有权与最终回收责任**　2026-12-24 用户确认[七条资源所有权原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership)。按资源逐项核对最终回收主体和使用者。公共管理器管理公共资源，模型执行器管理模型特有资源，各 GPU Worker 独立管理本卡物理资源，生命周期管理模块核对回收反馈。连续处理两个请求时，核对首个请求结束后模型权重仍可供下一个请求使用。
+
+<a id="tp-04s12a"></a>
+
+**TP-04S12a｜上下文与回执归属**　[本卡所有权核对](../docs/tp/IMPLEMENTATION_PLAN.md#worker-resource-owner)使用活动表和回执索引，检查非法初始化及错误的归还清单不能改变原持有者。正常跨池同号、同池冲突、前缀重试碰撞、引用自身共四项，归还清单六项。2026-12-28 的 20261228T114650Z_release_history_eebd930d 仅复查 10 个 Python 合成记录，未运行新增原生检查。
 
 <a id="tp-04s13"></a>
 

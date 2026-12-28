@@ -1,5 +1,6 @@
 #pragma once
 
+#include "distributed/prefill_limits.h"
 #include "distributed/weight_loading.h"
 
 #include <array>
@@ -172,6 +173,7 @@ struct ModelInfo {
     uint64_t weightBytes{}; ///< 供本卡启动核算的目标权重字节数。零表示执行器未上报，不随源区间传输。
     StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
     StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
+    PrefillLimits prefill{}; ///< 本次加载的文本分块限制，Worker 随资源上限一起回报。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

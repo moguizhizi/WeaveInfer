@@ -213,7 +213,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY);
             auto next = Require(std::move(loaded));
             try {
-                if (next.modelType != cmd.modelType || !vocabulary ||
+                if (next.modelType != cmd.modelType || !vocabulary || !next.prefill.Valid() ||
                     next.vocabBegin != vocabulary->Local().begin || next.vocabCount != vocabulary->Local().count ||
                     !next.vocabSize || next.vocabSize != sampling.vocab || next.layerPlanId.empty() || next.weights.empty() ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
@@ -255,6 +255,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             executor = std::move(candidate);
             reply.vocab = model.vocabSize;
             reply.kvPages = model.capacity.pages;
+            reply.prefill = model.prefill;
             reply.weights = std::move(model.weights);
             break;
         }

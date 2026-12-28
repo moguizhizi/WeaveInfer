@@ -872,6 +872,8 @@ public:
             q->SetKVCacheDataType(DataType::FLOAT16);
             q->maxBatch = 1;
             const auto limit = p.options.prefillLimit ? int(p.options.prefillLimit) : kServicePositions;
+            // 稠密文本路径按实际位置执行，KV 页边界和快照间隔均不限制计算块长。
+            info.prefill = PrefillLimits{};
             q->chunkedPrefillSize = limit;
             if (info.capacity.slots > 1 && next.world > 1) {
                 const auto first = FirstInsufficientSlotRank(p.parallel.device, next.rank, next.world, comm, false);
@@ -1021,9 +1023,9 @@ public:
         if (active.size() >= plan.capacity.slots) return reject(Code::BUSY, "no free request slot");
         if (p.positionBegin || p.cancelled || (p.restore && (!prefixes || !p.restore->sources.empty())))
             return reject(Code::UNSUPPORTED, "expected local prefix lookup from position zero");
-        if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
+        if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->size() < plan.prefill.tailMinimum ||
             (p.restore && (!p.restore->tokens || p.restore->tokens % policy.page ||
-                           p.restore->tokens >= p.input->size())) ||
+                           p.restore->tokens > p.input->size() - plan.prefill.tailMinimum)) ||
             p.input->size() > p.capacityTokens || p.capacityTokens > kServicePositions ||
             p.accepted >= p.input->size() || (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t t) { return t >= plan.vocabSize; }))
@@ -1483,7 +1485,8 @@ public:
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || end > req.params.capacityTokens ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-                (prefill && (end > length || item.count > uint32_t(model->chunkedPrefillSize))) ||
+                (prefill && (end > length || item.count > uint32_t(model->chunkedPrefillSize) ||
+                             plan.prefill.Largest(item.start, uint32_t(length), item.count) != item.count)) ||
                 (!prefill && item.count != 1) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};

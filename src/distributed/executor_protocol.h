@@ -96,6 +96,7 @@ inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
+inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
@@ -520,7 +521,15 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, kKVCapacity);
             Put64(out, reply.kvPages);
         }
-    } else if (!reply.weights.empty() || reply.kvPages) {
+        if (reply.prefill) {
+            if (!reply.kvPages || !reply.prefill->Valid() || out.size() > kMaxPayload - 16)
+                throw std::invalid_argument("invalid loaded Prefill limits");
+            Put32(out, kPrefillRules);
+            Put32(out, reply.prefill->minimum);
+            Put32(out, reply.prefill->alignment);
+            Put32(out, reply.prefill->tailMinimum);
+        }
+    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
@@ -628,6 +637,11 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
+            if (!in.Empty()) {
+                if (in.U32() != kPrefillRules) throw std::runtime_error("unknown load reply extension");
+                reply.prefill = PrefillLimits{in.U32(), in.U32(), in.U32()};
+                if (!reply.prefill->Valid()) throw std::runtime_error("invalid loaded Prefill limits");
+            }
         }
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))

@@ -145,6 +145,7 @@ struct ExecutorReply {
     uint32_t declinedPrefix{}; ///< 仅单卡初始化应答。选中后确认失效的位置，单位 Token。非零时禁止使用本次结果。
     std::optional<uint32_t> readyPages{}; ///< 仅批末或首次归还确认后更新。本卡可直接使用的页数，组内汇总取最小值。
     std::vector<uint32_t> rankReadyPages{}; ///< 仅在多卡汇总后按 Rank 保存各卡空闲量，供调度器逐卡核对上限。
+    std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。

@@ -55,7 +55,11 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
             result.rankKVPages.reserve(devices.size());
             result.rankKVPages.push_back(result.kvPages);
             for (size_t rank = 1; rank < devices.size(); ++rank) {
-                const auto pages = replies[rank].value().kvPages;
+                const auto &local = replies[rank].value();
+                if (bool(local.prefill) != bool(result.prefill))
+                    throw std::runtime_error(location(rank) + "incomplete TP Prefill limits");
+                if (local.prefill) result.prefill->Intersect(*local.prefill);
+                const auto pages = local.kvPages;
                 result.rankKVPages.push_back(pages);
                 result.kvPages = std::min(result.kvPages, pages);
             }

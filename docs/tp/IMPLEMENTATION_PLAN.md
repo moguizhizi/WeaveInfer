@@ -2477,3 +2477,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)仅在指定 WEAVEINFER_QWEN35_DECODE_SUM_DIR 后开启[本卡观察器](../../src/distributed/qwen35_decode_sum_trace.h)。加载时为每卡分配独立的页锁定主机缓冲区。按实际调用顺序保留查表、各层注意力和 MLP 输出投影的 FP16 输入及归约结果，形状均为 [1,1,H]。
 - [CUDA C++ 公共归约](../../src/distributed/process_allreduce.cu)仍在前向流上执行 NCCL SUM。普通前向通过同一观察器逐次提交异步拷贝，图路径仅在单行捕获时记录拷贝节点。临时前缀及预热不记作回放。重建 KV 池后重新捕获并更新代次。每轮覆盖旧记录，复用已有的本卡完成确认后才写文件，销毁图后释放页锁定内存。诊断有额外搬运开销，不用于性能比较。
 - [Python 专项](../../test/distributed/run_qwen35_tp_graph_sum.py)通过 --qwen35-tp-graph-sum-only 对照同组普通前向和图回放。按请求身份、位置、卡号及捕获代次验证证据。每次将各卡贡献按 FP64 求和后转 FP16，分别比较各卡输出。两路径的输入前缀一致时再按序比较贡献和结果，分歧后记录跳过的位置。缺失、非有限、身份或形状错误判失败，专属张量偏差记录告警，与生成三级判定分开。见 [TP-04AL3a](../../project/TODO.md#tp-04al3a)、[TP-04AL3b](../../project/TODO.md#tp-04al3b)、[TP-04AL3c](../../project/TODO.md#tp-04al3c)。
+
+<a id="dense-tp-graph-peer"></a>
+
+### 7.97 末卡延迟与收到计划后图失效
+
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在多卡图诊断目录已指定且显式启用 WEAVEINFER_QWEN35_TEST_GRAPH_PEER 时注入。在单行、已确认位置为 1 的 Decode 中，末卡暂缓 500 毫秒，其他卡按原有计划准备输入。delay 恢复正常前向，missing 让末卡在本地可用性检查时报告图失效，保留现有隔离和进程组中止流程。
+- [C++ 模型执行路径](../../src/models/qwen3_5.cpp)在正式 CUDA Graph 提交前后记录两种事件。就绪表示输入准备指令已经提交且通过地址检查，提交返回不代表设备计算完成。验证其他卡能在末卡恢复前到达提交位置，允许集合通信仍有依赖。失效场景不销毁在用图，不要求其他卡在被中止前已从提交调用返回。
+- [Python 验收](../../test/distributed/run_qwen35_tp_graph_peer.py)通过 --qwen35-tp-graph-peer-only 启动正式生成入口，分别运行 TP2 和 TP4。延迟后按正常生成标准比对。注入失效时检查原始错误、上一确认位置、不可复用标志、首个已接受的采样、无额外回放或普通前向重试、整组退出回执。模拟见 [TP-04AL2d](../../project/TODO.md#tp-04al2d)，设备验证见 [TP-04AL2e](../../project/TODO.md#tp-04al2e)、[TP-04AL2f](../../project/TODO.md#tp-04al2f)、[TP-04AL5a](../../project/TODO.md#tp-04al5a)、[TP-04AL5b](../../project/TODO.md#tp-04al5b)。

@@ -557,6 +557,10 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --qwen35-moe-device-only ]]; then
+    shift
+    name=qwen35_moe_device
+    runner=run_qwen35_moe_device.py
 elif [[ ${1:-} == --qwen35-moe-shards-only ]]; then
     shift
     name=qwen35_moe_shards

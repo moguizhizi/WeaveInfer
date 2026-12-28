@@ -995,17 +995,20 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
 | [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认加载后在预热阶段捕获，待实现 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
 | [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认更新本轮输入后回放，待实现 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
-| [TP-04AJ4](#tp-04aj4) | [17.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已确认首版 Prefill 使用 Eager，Decode 无兼容图时安全回退，待实现 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
+| [TP-04AJ4](#tp-04aj4) | [17.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 协调器下发前选择普通前向已接入，待设备验证 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
 | [TP-04AJ5](#tp-04aj5) | [Prefill 的 CUDA Graph 适用性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 后续优化，待讨论 | 待确定验证方案 | 未验收 | 分析整段与分块 Prefill 的可复用性、捕获成本及实际收益，独立于首版 Decode 回放验收 |
-| [TP-04AK1](#tp-04ak1) | [17.2 普通 Decode 动态批次选图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection) | 已确认精确匹配优先，允许补齐时向上选最小兼容规格，待实现 | 待验证 | 未验收 | 核对实际请求数、可用规格与选中的图，跳过不兼容的规格 |
+| [TP-04AK1](#tp-04ak1) | [17.2 普通 Decode 动态批次选图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection) | C++ 精确优先及最小安全补齐已接入，待原生检查 | 待验证 | 未验收 | 核对实际请求数、可用规格与选中的图，跳过不兼容的规格 |
+| [TP-04AK1a](#tp-04ak1a) | 会话图规格交集报告 | Python 模拟 | 7/7 | 验收成功 | 单卡、双卡、四卡及不一致的报告 |
+| [TP-04AK1b](#tp-04ak1b) | 普通 Decode 选图和批次报文 | C++ 主机检查已编写 | 待编译运行 29 例 | 未验收 | 覆盖选图、原序回读、非法规格与协议拒绝 |
+| [TP-04AL1a](#tp-04al1a) | 两卡加载应答中的补齐能力交集 | C++ 加载校验已补用例 | 待编译运行 | 未验收 | 只有根卡允许补齐时仍保留共同精确规格 |
 | [TP-04AK2](#tp-04ak2) | [17.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认填充位置与真实请求隔离，待实现 | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
-| [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认支持仅精确匹配模式，待实现 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
+| [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 进程组支持关闭补齐，待服务配置接入和设备验证 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
 | [TP-04AK4](#tp-04ak4) | [17.2 捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 具体规格待实测确定 | 待验证 | 未验收 | 比较候选规格的显存占用、预热时间、回放覆盖率、延迟和吞吐量 |
-| [TP-04AL1](#tp-04al1) | [17.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认各卡持有本卡图，预热时确认共同规格，待实现 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
-| [TP-04AL2](#tp-04al2) | [17.3 TP 组统一执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 已确认执行前统一选择模式，各卡独立推进，待实现 | 待验证 | 未验收 | 核对各卡模式、批次规格和请求排列一致，无逐轮全组查询或额外同步屏障 |
+| [TP-04AL1](#tp-04al1) | [17.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 逐卡规格校验和交集已接入，待实际预热捕获 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
+| [TP-04AL2](#tp-04al2) | [17.3 TP 组统一执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 按共同规格统一下发，待设备回放验证 | 待验证 | 未验收 | 核对各卡模式、批次规格和请求排列一致，无逐轮全组查询或额外同步屏障 |
 | [TP-04AL3](#tp-04al3) | [17.3 图内集合通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认支持捕获满足条件的集合通信，待实现 | 待验证 | 未验收 | 核对各卡回放对应同一次集合捕获，通信顺序及归约结果正确 |
-| [TP-04AL4](#tp-04al4) | [17.3 TP 组执行前回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 已确认安全回退时全组使用 Eager，待实现 | 待验证 | 未验收 | 无共同兼容图且允许回退时，核对全组尚未提交前向，各卡用原始批次执行一次 |
-| [TP-04AL5](#tp-04al5) | [17.3 执行计划下发后图失效](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已确认禁止单卡切换和盲目重发，待实现 | 待验证 | 未验收 | 模拟其他卡可能已提交的情况，核对故障上报、中止及防止重复写入 |
+| [TP-04AL4](#tp-04al4) | [17.3 TP 组执行前回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 下发前缺少共同规格时统一使用 Eager，待设备验证 | 待验证 | 未验收 | 无共同兼容图且允许回退时，核对全组尚未提交前向，各卡用原始批次执行一次 |
+| [TP-04AL5](#tp-04al5) | [17.3 执行计划下发后图失效](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 已拒绝本卡未确认规格，待实际图失效注入 | 待验证 | 未验收 | 模拟其他卡可能已提交的情况，核对故障上报、中止及防止重复写入 |
 | [TP-04AL6](#tp-04al6) | [分段 CUDA Graph 的本地模式选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 后续评估，待讨论 | 待确定验证方案 | 未验收 | 集合通信放在图外时，评估各卡独立选择本地计算模式的可行性 |
 | [TP-04AM1](#tp-04am1) | [18.1 公共 MTP 框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已确认全项目共用，待实现 | 待验证 | 未验收 | 核对候选管理、接受规则和结果提交共用同一流程，公共层无模型专有分支 |
 | [TP-04AM2](#tp-04am2) | [18.1 GPU Worker 内的 MTP 流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已确认由 Worker 组织预测与验证，待实现 | 待验证 | 未验收 | 跟踪候选生成、主模型验证和结果反馈，核对未接受的候选不会推进生成进度 |
@@ -4811,6 +4814,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ak1"></a>
 
 **TP-04AK1｜普通 Decode 动态批次选图**　2026-12-26 用户确认[第 17.2 节的公共选图规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection)。沿用[预热捕获](#tp-04aj2)，以 1、2、4、8 为示例规格。启用 Padding 且各规格兼容时，实际请求数为 4、3、5 的批次应分别选择规格 4、4、8。若规格 4 不兼容而规格 8 可用，3 个请求应选择规格 8。无兼容图时按[执行前回退](#tp-04aj4)核对。
+
+<a id="tp-04ak1a"></a>
+
+**TP-04AK1a｜会话图能力**　后台 --decode-graph-plan-only --fixtures-only 在 20261228T122112Z_decode_graph_plan_c20fc864 核对原会话对共同、单卡独有、缺失及变化能力的处理。只覆盖 Python 会话检查。
+
+<a id="tp-04ak1b"></a>
+
+**TP-04AK1b｜协议与选图**　--decode-graph-plan-only 主机模式用实际 C++ 编解码回读真实请求顺序和规格，覆盖禁用补齐、跳过不安全规格、畸形能力、提前续算拒绝选图及本卡能力失效。见[下发流程](../docs/tp/IMPLEMENTATION_PLAN.md#decode-graph-plan)。
+
+<a id="tp-04al1a"></a>
+
+**TP-04AL1a｜共同规格**　--model-features-only 主机模式的 caps_common 通过双卡分片加载校验，要求保留 4 行精确图，禁止将根卡单独拥有的补齐能力用于 3 行批次。
 
 <a id="tp-04ak2"></a>
 

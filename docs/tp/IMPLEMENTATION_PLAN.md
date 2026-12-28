@@ -2384,3 +2384,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CUDA Runtime 适配](../../src/distributed/worker_cuda_graph.h)管理原图和可执行实例。捕获体抛错时结束捕获并保留原错误。提交结果不明时禁止重复计算，销毁失败时停止释放固定缓冲区，沿用 Worker 隔离流程。
 - [既有进程层执行入口](../../src/distributed/qwen3_layer.cu)用 CUDA C++ 准备模型输入和页表，向公共机制提供本卡前向，保持原有捕获时机、集合通信与回执。普通 TP 的兼容协议在请求收尾清理图，已有 Attention DP/EP 的图保留至卸载。公共管理器不依赖这些模型代码。
 - [C++ 主机检查器](../../test/distributed/worker_graph_check.cpp)通过模拟运行时验证生命周期。[Python 检查入口](../../test/distributed/run_worker_graph.py)复核调用序列，模拟模式沿用现有会话测试。验证分列在 [TP-04AJ1](../../project/TODO.md#tp-04aj1)。暂未在 Qwen3.5 进程执行器中启用图，不能据此认定加载阶段捕获、动态选图或跨卡回放已通过。
+
+<a id="decode-graph-plan"></a>
+
+### 7.86 普通 Decode 批次选图与统一下发
+
+- [C++ 规格检查](../../src/distributed/decode_graph_plan.h)复用加载能力报告。每个预热完成的规格声明 decode_graph_N，能隔离尾行的规格另报 decode_graph_pad_N。先按本次加载的槽位上限核对各卡报告，再由[加载校验](../../src/distributed/weight_validation.cpp)取交集。缺少共同补齐能力时仍可精确匹配。
+- [协调器通信线程](../../src/distributed/process_group.cpp)在加载确认后保存交集，卸载和重建时清空。启用图时按实际行数精确优先，再选最小兼容规格。组配置 graphPadding 关闭时只选精确图。Prefill、混排、诊断、缺少可用规格以及可撤销的提前续算尾批使用 Eager。回收或恢复期间下发的独立批次沿用同一规则。
+- [C++ 协议](../../src/distributed/executor_protocol.h)对图批次在普通真实行后追加 DGR1 和图行数。各卡接收相同顺序，空位只在尾部，不携带伪请求身份。旧 Eager 消息不变。[GPU Worker 控制逻辑](../../src/distributed/executor_worker.cpp)只核对下发规格，禁止自行换图、删行、降级或重发。当前执行器尚未声明可回放规格，Qwen3.5 设备图与服务开关仍待接入。此处未更改 CUDA 算子。
+- [Python 检查](../../test/distributed/run_decode_graph_plan.py)验证会话报告和原生结果。C++ 检查覆盖[协议与选图](../../test/distributed/decode_graph_plan_check.cpp)和[双卡能力交集](../../test/distributed/qwen35_validation.cpp)。验收范围见 [TP-04AK1](../../project/TODO.md#tp-04ak1)。

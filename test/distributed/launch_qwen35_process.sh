@@ -165,6 +165,10 @@ elif [[ ${1:-} == --kv-room-only ]]; then
     shift
     name=kv_room
     runner=run_kv_room.py
+elif [[ ${1:-} == --kv-prefill-only ]]; then
+    shift
+    name=kv_prefill
+    runner=run_kv_prefill.py
 elif [[ ${1:-} == --tp-retry-batch-only ]]; then
     shift
     name=tp_retry_batch

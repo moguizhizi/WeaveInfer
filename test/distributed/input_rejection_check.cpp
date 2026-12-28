@@ -203,12 +203,23 @@ void Round(const std::string &mode) {
 }
 
 /**
- * 正式单卡批次中间行超出提示词末尾。检查两侧请求能继续 Decode，拒绝项仍需单独归还。
+ * 正式单卡批次越界后，检查有效请求仍可 Decode，拒绝项保留原页且单独归还。
  * @param worker 已构建的独立 GPU 工作进程路径。
- * @param directory 本机 Qwen3.5 稠密模型目录。
+ * @param directory 本机稠密模型或本次生成的独立 MoE 测试模型。
+ * @param mode 稠密模型固定拒绝中间行。MoE 覆盖不同位置、分块限制及先前已有进度的请求。
  */
-void Device(const std::string &worker, const std::string &directory) {
+void Device(const std::string &worker, const std::string &directory, const std::string &mode) {
+    const bool moe = mode != "device";
+    const bool prior = mode == "moe_prior";
+    const bool chunk = mode == "moe_chunk";
+    const auto reject = [&](uint32_t id) {
+        return mode == "moe_all" || id == (mode == "moe_head" ? 1u : mode == "moe_tail" ? 3u : 2u);
+    };
     ProcessGroupOptions options;
+    if (moe) {
+        options.startupModelType = "qwen3_5_moe";
+        options.startupModelDir = directory;
+    }
     options.workerPath = worker;
     options.devices.push_back(0);
     options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
@@ -218,22 +229,30 @@ void Device(const std::string &worker, const std::string &directory) {
     group.Start(options);
     const auto pid = group.Workers().at(0).pid;
     ExecutorCommand load{ExecutorOp::LoadModel};
-    load.modelType = "qwen3_5";
+    load.modelType = moe ? options.startupModelType : "qwen3_5";
     load.modelDir = directory;
     load.requestSlots = 3;
-    load.prefillLimit = 8;
+    load.prefillLimit = chunk ? 2 : 8;
     const auto vocab = group.ExecuteModel(load).vocab;
-    Check(vocab > 1003, "wrong vocabulary");
+    Check(moe ? vocab == 16 : vocab > 1003, "wrong vocabulary");
 
     std::vector<ExecutorCommand> plans;
     for (uint32_t id = 1; id <= 3; ++id) {
         ExecutorCommand begin{ExecutorOp::BeginRequest, {{uint8_t(id)}, 1}};
         begin.capacity = 3;
-        begin.prompt = {1000, 1000 + id};
+        const uint32_t base = moe ? 2 : 1000;
+        begin.prompt = {base, base + id};
+        if (chunk && reject(id)) begin.prompt.push_back(7);
         const auto state = group.ExecuteModel(begin);
         Check(!state.computed && !state.usage.pages && state.usage.slots == 1, "invalid initial state");
         ExecutorCommand step{ExecutorOp::ExecuteBatch, begin.key};
-        step.count = id == 2 ? 3 : 2;
+        if (prior && reject(id)) {
+            step.count = 1;
+            const auto partial = group.ExecuteModel(step);
+            Check(partial.computed == 1 && partial.usage.pages == 1, "missing initial page");
+            step.start = 1;
+        }
+        step.count = (reject(id) ? 3u : 2u) - step.start;
         step.step = 1;
         plans.push_back(step);
     }
@@ -245,9 +264,12 @@ void Device(const std::string &worker, const std::string &directory) {
         const auto query = group.QueryWorker(0, {ExecutorOp::QueryState, cmd.key});
         Check(query.computed == reply.computed && query.usage.pages == reply.usage.pages &&
               query.usage.slots == 1 && reply.vocab == vocab, "wrong post-batch state");
-        if (i == 1) {
+        const bool failed = reject(uint32_t(i + 1));
+        if (failed) {
             Check(reply.rejectedInput == "invalid prefill input range" && reply.ValidInputRejection(cmd) &&
-                  !reply.usage.pages, "missing input rejection");
+                  reply.usage.pages == cmd.start, "missing input rejection");
+            if (moe)
+                std::cout << "REJECT " << i + 1 << ' ' << query.computed << ' ' << query.usage.pages << '\n';
         } else {
             Check(reply.rejectedInput.empty() && reply.computed == 2 && reply.usage.pages == 1 &&
                   reply.token < vocab, "unexpected successful row");
@@ -262,7 +284,7 @@ void Device(const std::string &worker, const std::string &directory) {
             std::cout << "CONTINUE " << i + 1 << ' ' << reply.token << ' ' << next.token << ' ' << vocab << '\n';
         }
         ExecutorCommand end{ExecutorOp::EndRequest, cmd.key};
-        end.reason = i == 1 ? FinishReason::ERROR : FinishReason::LENGTH;
+        end.reason = failed ? FinishReason::ERROR : FinishReason::LENGTH;
         const auto released = group.ExecuteModel(end);
         Check(!released.usage.slots && !released.usage.pages, "incomplete release");
     }
@@ -279,7 +301,9 @@ int main(int argc, char **argv) {
     try {
         Check(argc == 2 || argc == 4, "expected case [worker model]");
         const std::string mode = argv[1];
-        if (mode == "device" && argc == 4) Device(argv[2], argv[3]);
+        if (argc == 4 && (mode == "device" || mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
+                          mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk"))
+            Device(argv[2], argv[3], mode);
         else if (mode == "round" || mode == "round_bad_usage") Round(mode);
         else if (mode.rfind("wire_", 0) == 0) Wire(mode);
         else Worker(mode);

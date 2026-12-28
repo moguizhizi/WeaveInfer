@@ -557,6 +557,10 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --qwen35-moe-rejection-only ]]; then
+    shift
+    name=qwen35_moe_rejection
+    runner=run_qwen35_moe_rejection.py
 elif [[ ${1:-} == --expert-native-only ]]; then
     shift
     name=expert_native

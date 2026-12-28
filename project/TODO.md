@@ -730,7 +730,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，已接单卡生命周期模块 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已接[安全暂停和重入状态](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)，原序排队与输出交付待接入 | 待编译及验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
 | [TP-04W1](#tp-04w1) | [抢占后重新准入时各卡独立准备与计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#readmission-sync) | 已接逐卡核对、重新分配及本卡就绪检查，多卡实际恢复待接入 | 待编译及验证 | 未验收 | 延迟一张卡的资源准备，核对其余卡能先分配资源、回载并执行已满足依赖的本地计算，禁止提前使用未就绪的数据 |
-| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已接稠密普通 TP 逐卡回执核对，延迟确认期间的独立推进待验证 | 待编译及 GPU 验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
+| [TP-04W2](#tp-04w2) | [重新准入后多卡恢复状态的共同启用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) | 已接逐卡核对与[初始化期间的服务事件交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-handoff)，同组独立 GPU 计算仍待推进 | 待编译及 GPU 验证 | 未验收 | 核对各卡独立恢复到同一位置。任一卡未确认成功时禁止使用该状态，全部确认后才允许依赖该状态的计算 |
+| [TP-04W2a](#tp-04w2a) | 四卡重新准入回执的报告判定 | Python 合成证据 | 10/10 模拟通过 | 验收成功 | 只核对报告中的结束原因、恢复位置及异常归属，不代替实际调度 |
+| [TP-04W2b](#tp-04w2b) | 四卡重新准入期间的事件交接与预算 | 已接五项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 验证排队变化、原时限、取消、迟到的占用确认、续算和异常隔离 |
 | [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
 | [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已接单卡独占页 FCFS 与优先级抢占，其他场景待补 | 待编译与原生联调 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
@@ -3528,6 +3530,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04w2"></a>
 
 **TP-04W2｜重新准入后多卡恢复状态的共同启用**　2026-12-24 用户确认[共同恢复的两个确认点](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore)。共同位置的选择见 [TP-04I](#tp-04i)。按[图 109](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-common-restore) 的 TP4 示例，四张卡选定位置 512 后分别回载和校验 KV Cache、卷积历史及递归状态。延迟一张卡的成功确认，核对其余卡可以推进无关计算，但不能使用该共同前缀。全部确认成功后，核对从第 513 个 Token 继续计算。任一卡恢复失败时，不得使用部分恢复结果。
+
+<a id="tp-04w2a"></a>
+
+**TP-04W2a｜四卡重新准入回执的报告判定**　2026-12-28 按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-handoff)运行 `--deadline-only --fixtures-only`。目录 `20261228T011506Z_request_deadline_228c7e5b` 在 HTTP 取消用例关闭模拟进程时超时，无最终退出码。独立重跑目录 `20261228T012102Z_request_deadline_c3c9354c` 共 30 例，其中 20 项原有协议归 [TP-04L21i2](#tp-04l21i2)。本项单独核对 5 份符合预期的报告和 5 份错误报告。
+
+<a id="tp-04w2b"></a>
+
+**TP-04W2b｜四卡重新准入期间的事件交接与预算**　[主机检查器](../tools/src/tp_check.cpp)模拟抢占、恢复及四卡控制回执，沿公共生成会话检查恢复前后请求和预算。不得因结束事件提前释放名额、因回执迟到恢复已停止的请求，或让新到请求插入正在遍历的轮次。独立 GPU 计算仍归 [TP-04W2](#tp-04w2)。
 
 <a id="tp-04x"></a>
 

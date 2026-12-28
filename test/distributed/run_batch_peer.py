@@ -14,6 +14,10 @@ from test_control_exit_worker import workers
 
 CASES = tuple(f"{mode}_{rank}" for mode in ("ok", "exit", "short", "cuda", "nccl", "mixed", "stale")
               for rank in (0, 1))
+# 正式协议的分类编号和首个原生码，-1 表示本用例预期不携带原生码。
+DEVICE_ERRORS = {"device_cuda": (13, 700), "device_cuda_cleanup": (16, 700),
+                 "device_nccl": (14, 3), "device_nccl_cleanup": (14, 3),
+                 "device_plain": (13, -1), "device_cleanup": (16, 719), "device_load": (4, 700)}
 # 主机检查器的实际通信确认次数和调用采样的行数。无设备上下文。
 CHECKS = {"check_prefill": (1, 0), "check_prefill_error": (1, 0), "check_forward_error": (1, 0),
           "check_sample": (2, 2), "check_sample_error": (2, 2), "check_invalid": (2, 2),
@@ -104,7 +108,7 @@ def probe(args, directory, row, *, peer=False):
     """/** 使用现有 C++ 产物，只有两个协议对端由 Python 提供。 */"""
     name = row["case"]
     source = Path(__file__).resolve().parent
-    if name not in CHECKS:
+    if name in CASES:
         worker = directory / "worker"
         shutil.copyfile(source / "batch_peer_worker.py", worker)
         worker.chmod(0o700)
@@ -114,6 +118,11 @@ def probe(args, directory, row, *, peer=False):
     result = row["native"] = run_case(name, command, directory, 35, parse_json=False, environment=env)
     require(result["status"] == "PASS", result.get("reason", "native failed"))
     status, actual, first, second = (directory / f"{name}.stdout.log").read_text().split()
+    if name in DEVICE_ERRORS:
+        require(status == "CHECKED" and name == actual and (int(first), int(second)) == DEVICE_ERRORS[name],
+                "wrong device failure origin")
+        row.update(failure_code=int(first), native_code=None if second == "-1" else int(second))
+        return
     if name in CHECKS:
         require(status == "CHECKED" and name == actual and (int(first), int(second)) == CHECKS[name],
                 "wrong confirmation boundary")
@@ -125,4 +134,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("多卡部分成功与故障组隔离", CASES, CASES + tuple(CHECKS), (), fixture, None, probe=probe))
+    raise SystemExit(run_suite("多卡部分成功与故障组隔离", CASES, CASES + tuple(CHECKS) + tuple(DEVICE_ERRORS),
+                               (), fixture, None, probe=probe))

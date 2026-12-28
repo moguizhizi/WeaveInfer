@@ -1,6 +1,7 @@
 // 主机专项只以 Python 对端代替 Worker。正式进程组仍负责握手、下发、收帧、隔离和子进程回收。
 #include "distributed/process_group.h"
 #include "distributed/executor_batch.h"
+#include "distributed/executor_failure.h"
 
 #include <cerrno>
 #include <chrono>
@@ -17,6 +18,49 @@ namespace fs = std::filesystem;
 /** 检查器失败与正式接口报告的运行异常分开。 */
 void Require(bool ok, const std::string &reason) {
     if (!ok) throw std::logic_error(reason);
+}
+
+/**
+ * 通过正式错误映射及协议模拟主错误与设备清理错误的组合，不创建或破坏实际设备上下文。
+ * @param name 用例名。不同原生错误码用于证明首个错误来源未被覆盖。
+ */
+void DeviceCheck(const std::string &name) {
+    using namespace sync_worker;
+    const bool nccl = name == "device_nccl" || name == "device_nccl_cleanup";
+    const bool typed = nccl || name == "device_cuda" || name == "device_cuda_cleanup" || name == "device_load";
+    const int cleanup = name.find("cleanup") != std::string::npos ? 719 : 0;
+    const auto phase = name == "device_load" ? ExecutorCode::LOAD_FAILED : ExecutorCode::COMPUTE_FAILED;
+    const auto op = name == "device_load" ? ExecutorOp::LoadModel : ExecutorOp::ExecuteBatch;
+    const RequestKey key{{1}, 7};
+    ExecutorError original{phase, ErrorScope::Worker, "original diagnostic"};
+    if (op == ExecutorOp::ExecuteBatch) original.key = key;
+    // 诊断里提到 NCCL 并不代表异常来自该库。
+    if (typed) {
+        const ExecutorFailure first({nccl ? ExecutorCode::COLLECTIVE_FAILED : ExecutorCode::COMPUTE_FAILED,
+                                     nccl ? ErrorScope::Group : ErrorScope::Worker, "device error",
+                                     std::nullopt, nccl ? 3 : 700});
+        original = DeviceError(first, original);
+    } else {
+        original = DeviceError(std::runtime_error("NCCL text only"), original);
+    }
+    const auto error = IsolatedError(original, cleanup);
+    const ExecutorOrigin origin{123, 3, 1, op};
+    const auto frame = protocol::EncodeExecutorFailure(error, origin);
+    const auto decoded = protocol::DecodeExecutorFailure(frame, 123, 3, 1);
+    const auto &detail = decoded.detail;
+    const auto expected = nccl ? ExecutorCode::COLLECTIVE_FAILED :
+                          cleanup ? ExecutorCode::RESOURCE_UNKNOWN : phase;
+    Require(detail.code == expected && detail.scope == (nccl ? ErrorScope::Group : ErrorScope::Worker) &&
+            detail.message == original.message && detail.key == original.key && !detail.inputRejected &&
+            !detail.usage && decoded.origin && decoded.origin->op == op, "lost device isolation evidence");
+    if (op == ExecutorOp::ExecuteBatch) {
+        ExecutorCommand plan{op, key};
+        Require(protocol::FailureMatches(decoded, plan), "lost failed request");
+        ++plan.key.generation;
+        Require(!protocol::FailureMatches(decoded, plan), "accepted wrong generation");
+    }
+    std::cout << "CHECKED " << name << ' ' << int(detail.code) + 1 << ' '
+              << detail.nativeCode.value_or(-1) << '\n';
 }
 
 /**
@@ -213,7 +257,8 @@ void Exercise(const fs::path &root, const std::string &name) {
 int main(int argc, char **argv) {
     try {
         Require(argc == 3 && *argv[2], "expected directory and case");
-        if (std::string(argv[2]).rfind("check_", 0) == 0) CompletionCheck(argv[2]);
+        if (std::string(argv[2]).rfind("device_", 0) == 0) DeviceCheck(argv[2]);
+        else if (std::string(argv[2]).rfind("check_", 0) == 0) CompletionCheck(argv[2]);
         else Exercise(argv[1], argv[2]);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

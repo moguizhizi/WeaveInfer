@@ -648,10 +648,11 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
  * @param end 只针对正在退出的请求。
  * @param plans 已扣除原请求占用的独立计算计划。
  * @param window 首项通过整组校验即可通知控制线程。错误向调用者抛出，由进程组隔离。
+ * @param graphs 当前实例的共同图，仅供独立计算使用。
  */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
-                          ReleaseBatchWindow &window) {
+                          ReleaseBatchWindow &window, DecodeGraphs graphs) {
     const auto size = watch.workers.size();
     if (!size || !watch.session || watch.cancelFd >= 0 || !policy.Valid(timeoutMs) ||
         sequence > UINT64_MAX - policy.retries - 2 || end.op != ExecutorOp::EndRequest ||
@@ -664,7 +665,8 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
 
     const auto body = EncodeCommand(end);
     DecodeCommand(body);
-    const Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2, EncodePlans(plans)};
+    const Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2,
+                        EncodeScheduledPlans(plans, graphs)};
     ControlAttempts attempts{sequence, policy, std::nullopt, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(size)};
     const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
@@ -747,10 +749,12 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
  * @param timeout 每条指令的时限。第二条从第一张卡开始接收该指令时计时。
  * @param begin 需要重新准入的请求。
  * @param plans 已就绪的独立请求和可选的重算首块，只允许非诊断批次。
+ * @param graphs 全组确认的共同图。含重算首块的批次执行普通前向。
  * @return 两份完整的逐卡核对结果。任一卡失败都由调用方隔离，不能只补发给部分卡。
  */
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
-                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans) {
+                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
+                                       DecodeGraphs graphs) {
     if (watch.workers.size() < 2 || sequence > UINT64_MAX - 2 || begin.op != ExecutorOp::BeginRequest ||
         begin.key.generation < 2 || begin.guard || begin.retryPrefix ||
         std::any_of(plans.begin(), plans.end(), [&](const auto &cmd) {
@@ -759,7 +763,7 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
 
     // 两次编码均须在首次发送之前完成，不能让计划错误留下半次事务。
     Message init{Kind::ExecutorCommand, watch.session, sequence + 1, EncodeCommand(begin)};
-    Message batch{Kind::ExecutorCommand, watch.session, sequence + 2, EncodePlans(plans)};
+    Message batch{Kind::ExecutorCommand, watch.session, sequence + 2, EncodeScheduledPlans(plans, graphs)};
     sequence = batch.sequence;
     watch.sequence = init.sequence;
     const auto initDeadline = Clock::now() + timeout;
@@ -920,6 +924,7 @@ struct ProcessGroup::Impl {
     inline static thread_local Impl *owner = nullptr; ///< 回调期间防止同步等待本线程自己的任务。
 
     ProcessGroupOptions options;             ///< 启动时复制，整个会话内不变。
+    DecodeGraphs graphs;                     ///< 仅通信线程在模型加载确认后发布。跨控制事务不复用失效规格。
     ProcessGroupState state = ProcessGroupState::Stopped; ///< 通信线程内部状态，退出后由 Stop 接管。
     std::string error;                       ///< 隔离时公布首个原因，回收超时则在最终快照追加诊断。
     std::vector<Child> children;              ///< 按 Rank 排列，回收未确认时保留所有权。
@@ -1666,6 +1671,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         throw std::invalid_argument("invalid process TP worker path, devices or timeout");
     }
     impl->options = options;
+    impl->graphs = {};
     impl->state = ProcessGroupState::Starting;
     impl->reapTimedOut = false;
     impl->error.clear();
@@ -1807,7 +1813,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
     if (command.retryPrefix) throw std::invalid_argument("prefix retry requires an active restore");
     auto payload = protocol::EncodeCommand(command);
     const auto progress = receipt;
-    return impl->Submit([this, command = std::move(command), payload = std::move(payload), progress]() -> ExecutorReply {
+    return impl->Submit([this, command = std::move(command), payload = std::move(payload), progress]() mutable -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("executor requires a ready GPU group");
         if (impl->children.size() > 1 && (command.op == ExecutorOp::QueryState || command.guard))
@@ -1830,6 +1836,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 };
             }
 
+            if (!impl->graphs.Empty() && DecodeGraphs::Eligible(command))
+                payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
                                                target, progress.get()) :
@@ -1841,7 +1849,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             }
             if (command.op == ExecutorOp::LoadModel) {
                 // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
-                return ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
+                auto loaded = ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
                     ExecutorCommand unload{ExecutorOp::UnloadModel};
                     auto results = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply,
                         protocol::EncodeCommand(unload), Clock::now() +
@@ -1850,6 +1858,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                         throw std::runtime_error("model rollback not confirmed");
                     protocol::DecodeGroupControlReply(unload, results, impl->children.size());
                 });
+                impl->graphs = impl->options.cudaGraph ?
+                    DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding) : DecodeGraphs{};
+                return loaded;
             }
             if (command.op == ExecutorOp::ExecuteBatch && !command.release) {
                 auto results = protocol::DecodeGroupPlanReplies({command}, messages, impl->children.size());
@@ -1858,6 +1869,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             if (command.op == ExecutorOp::QueryState)
                 return protocol::DecodeReply(command, messages.at(0).payload);
             auto result = protocol::DecodeGroupControlReply(command, messages, impl->children.size(), true);
+            if (command.op == ExecutorOp::UnloadModel) impl->graphs = {};
             return protocol::CompletePrefixRestore(command, std::move(result), [&](const ExecutorCommand &next) {
                 if (impl->sequence == UINT64_MAX || Clock::now() >= deadline)
                     throw std::runtime_error("prefix recovery expired");
@@ -1959,11 +1971,12 @@ std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<Exe
 
 std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
-    auto payload = protocol::EncodePlans(plans);
-    return impl->Submit([this, plans = std::move(plans), payload = std::move(payload)]() -> std::vector<ExecutorReply> {
+    protocol::ValidatePlans(plans);
+    return impl->Submit([this, plans = std::move(plans)]() -> std::vector<ExecutorReply> {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("executor requires a ready GPU group");
         try {
+            const auto payload = protocol::EncodeScheduledPlans(plans, impl->graphs);
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
             auto replies = protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true);
@@ -1991,7 +2004,7 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
             throw std::logic_error("release batch requires a ready GPU group");
         try {
             protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
-                                           impl->options.releaseRetry, end, plans, *window);
+                                           impl->options.releaseRetry, end, plans, *window, impl->graphs);
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;
@@ -2016,7 +2029,7 @@ std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
             throw std::logic_error("restore batch requires a ready TP group");
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,
-                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans);
+                std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans, impl->graphs);
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;
@@ -2042,7 +2055,7 @@ std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
             throw std::logic_error("window requires a ready TP1 GPU group");
         try {
             return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
-                                  std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window);
+                                  std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window, impl->graphs);
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;

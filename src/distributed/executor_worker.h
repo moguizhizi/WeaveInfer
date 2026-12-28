@@ -1,4 +1,5 @@
 #pragma once
+#include "decode_graph_plan.h"
 #include "executor_batch.h"
 #include "executor_pending.h"
 #include "executor_sampling.h"
@@ -57,6 +58,7 @@ private:
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
+    DecodeGraphs graphs;                         ///< 当前实例实际预热的本卡图，卸载后清空。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
@@ -69,7 +71,7 @@ private:
     sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。
 
     std::vector<uint8_t> Execute(std::vector<ExecutorCommand> plans, const std::function<void()> &prefetch,
-                                 std::vector<ExecutorCommand> original, uint32_t skipped);
+                                 std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows);
     std::vector<ExecutorReply> Finish(const std::vector<ExecutorCommand> &plans, const BatchInput &submitted,
                                       BatchReport report, const std::optional<LogitsView> &logits);
 };

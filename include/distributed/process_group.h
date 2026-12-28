@@ -43,6 +43,7 @@ struct ProcessGroupOptions {
     ControlRetryPolicy queryRetry{};   ///< 定向只读查询的独立配置，不适用于批次及其他控制命令。
     std::string startupModelType; ///< 允许异步预读的执行器注册键，空值表示等待正式加载。
     std::string startupModelDir;  ///< 与注册键一起传给本组及重建组的本地快照绝对路径。
+    bool graphPadding = true; ///< 普通执行器仅可向上补齐到所有卡都确认隔离的规格。关闭后只精确选图。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */

@@ -1867,6 +1867,8 @@ public:
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+        if (input.graphRows)
+            return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};
         if (tail) return ExecutorError{Code::BUSY, Scope::Batch, "batch in flight"};
         if (input.release) {
             if (!input.items.empty() || input.localTokens || input.uncachedPosition ||

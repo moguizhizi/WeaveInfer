@@ -103,18 +103,25 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
  * @param prefetch 仅普通批次有资格接收一个后继计划，不执行后继计算。
  * @param original 提前批次的完整原始消息，普通批次为空。
  * @param skipped 提前批次中已跳过的位置掩码。
+ * @param graphRows 协调器已选定的本卡图规格，提前续算尾批固定为零。
  * @return 已完成的逐请求应答，仍在进行时返回空并由本卡事件循环继续检查。
  */
 std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                                               const std::function<void()> &prefetch,
-                                              std::vector<ExecutorCommand> original, uint32_t skipped) {
+                                              std::vector<ExecutorCommand> original, uint32_t skipped,
+                                              uint32_t graphRows) {
+    if (graphRows && !graphs.Supports(plans.size(), graphRows))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "unavailable decode graph"});
+
     auto *results = static_cast<float *>(memory.Address(output));
     auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
     const bool eligible = prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
-    // 提前计划可能已经引用本批次的结果槽。跨卡路径不得单方面跳过集合通信。
-    submitted.allowInputRejection = parallel.world == 1 && plans.size() > 1 && !eligible &&
+    // 图行数已经固定。提前计划也可能引用本批次的结果槽。两者都不能在本卡单独删行。
+    // 跨卡路径不得单方面跳过集合通信。
+    submitted.graphRows = graphRows;
+    submitted.allowInputRejection = !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
                                     original.empty() && !releasing;
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
@@ -197,11 +204,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
         const bool ahead = protocol::IsAhead(payload);
-        auto plans = protocol::DecodePlans(payload, ahead);
+        uint32_t graphRows = 0;
+        auto plans = protocol::DecodePlans(payload, ahead, &graphRows);
         if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
             return releasing->Owns(plan.key);
         }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});
-        if (!ahead) return Execute(std::move(plans), prefetch, {}, 0);
+        if (!ahead) return Execute(std::move(plans), prefetch, {}, 0, graphRows);
         if (parallel.world != 1)
             throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Batch,
                                    "ahead decode requires a single worker"});
@@ -217,7 +225,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         for (size_t i = 0; i < plans.size(); ++i)
             if (!(skipped & (1u << i))) ready.push_back(plans[i]);
         if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {});
-        return Execute(std::move(ready), {}, std::move(plans), skipped);
+        return Execute(std::move(ready), {}, std::move(plans), skipped, 0);
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel)
@@ -288,6 +296,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
+                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots);
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;
                 const auto state = Require(candidate->QueryState(query));
@@ -486,5 +495,6 @@ void ExecutorWorker::Unload() {
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
     model = {};
+    graphs = {};
 }
 }

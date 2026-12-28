@@ -180,6 +180,6 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
 /** 同一通信线程按本卡进度下发一批独立计算，两个事务分别汇总，不把补发应用于计算。 */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
-                          ReleaseBatchWindow &window);
+                          ReleaseBatchWindow &window, DecodeGraphs graphs = DecodeGraphs());
 
 } // namespace weaveinfer::distributed::protocol

@@ -1,5 +1,5 @@
 #pragma once
-#include "distributed/executor_command.h"
+#include "decode_graph_plan.h"
 #include "distributed/startup_schedule.h"
 #include "process_protocol.h"
 #include <algorithm>
@@ -10,7 +10,8 @@ namespace weaveinfer::distributed::protocol {
 
 /** 复用普通初始化和批次帧。每条连接先确认本地初始化，再下发不依赖共同前缀的行，两帧的序号连续且不同。 */
 RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
-                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans);
+                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
+                                       DecodeGraphs graphs = DecodeGraphs());
 
 /** 有界小端解码器。只在当前消息处理期间借用帧，不允许未消费的尾部。 */
 class BodyReader {
@@ -968,8 +969,33 @@ inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plan
     return out;
 }
 
-/** 完整读取并检查执行批次，任意成员非法时不提交整批。 */
-inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payload, bool ahead = false) {
+/** DGR1 仅跟在普通批次的全部真实行之后。缺少扩展时固定执行 Eager。 */
+inline constexpr uint32_t kDecodeGraphRows = 0x31524744;
+
+/**
+ * 在唯一通信线程按当前模型的共同规格下发同一份前向计划。
+ * @param plans 仅包含真实请求，补齐槽为末尾连续区间 [plans.size(), rows)。
+ * @param graphs 已确认可用的共同图。续算尾批可能在设备执行前撤销部分行，不使用此入口。
+ * @return 可直接发送的批次。首版 Eager 不增加控制帧字节。
+ */
+inline std::vector<uint8_t> EncodeScheduledPlans(const std::vector<ExecutorCommand> &plans, DecodeGraphs graphs) {
+    auto payload = EncodePlans(plans);
+    if (auto rows = graphs.Select(plans)) {
+        Put32(payload, kDecodeGraphRows);
+        Put32(payload, rows);
+    }
+    return payload;
+}
+
+/**
+ * 完整读取并检查执行批次，任意成员非法时不提交整批。
+ * @param payload 普通或提前计算帧。
+ * @param ahead 提前续算只接受原始行和撤销位。
+ * @param graphRows 执行方接收统一规格。异常归属核对只读原始行时可省略。
+ * @return 已校验的真实行。非法尺寸、混排选图和未知扩展均抛异常。
+ */
+inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payload, bool ahead = false,
+                                                uint32_t *graphRows = nullptr) {
     BodyReader in(payload);
     if (in.U32() != uint32_t(ExecutorOp::ExecuteBatch)) throw std::runtime_error("expected execution plan");
     if (ahead && in.U32() != kAheadBatch) throw std::runtime_error("expected continuation");
@@ -979,9 +1005,18 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
     const auto revoked = ahead ? in.U32() : 0u;
     plans.reserve(count);
     while (plans.size() < count) plans.push_back(ReadPlan(in));
+    uint32_t rows = 0;
+    if (!ahead && in.NextIs(kDecodeGraphRows)) {
+        in.U32();
+        rows = in.U32();
+        if (rows < count || rows > kMaxLocalRequests ||
+            !std::all_of(plans.begin(), plans.end(), DecodeGraphs::Eligible))
+            throw std::runtime_error("invalid decode graph plan");
+    }
     in.Finish();
     ValidatePlans(plans);
     if (ahead) ValidateAhead(plans, revoked);
+    if (graphRows) *graphRows = rows;
     return plans;
 }
 

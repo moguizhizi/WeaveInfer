@@ -13,17 +13,18 @@ namespace weaveinfer::distributed::protocol {
  * @param timeout 每轮各自的通信时限，提前发送不延长首轮时限。
  * @param plans 已通过入队校验的本轮计划。
  * @param window 控制线程和通信线程共享的单次交接区，首帧独立发布。
+ * @param graphs 首轮可用的组内共同图，提前续算尾批仍按撤销后的真实行执行。
  * @return 逐请求的续算结果。任意帧损坏均抛异常，调用方负责通知和隔离。
  */
 inline BatchWindow::Tail ExchangeWindow(int fd, WaitContext watch, uint64_t &sequence,
                                         std::chrono::milliseconds timeout, const std::vector<ExecutorCommand> &plans,
-                                        BatchWindow &window) {
+                                        BatchWindow &window, DecodeGraphs graphs = DecodeGraphs()) {
     const auto session = watch.session;
     if (sequence > UINT64_MAX - 2) throw std::overflow_error("continuation sequence exhausted");
     const auto firstSequence = ++sequence;
     auto deadline = Clock::now() + timeout;
     watch.sequence = firstSequence;
-    Send(fd, {Kind::ExecutorCommand, session, firstSequence, EncodePlans(plans)}, deadline, &watch);
+    Send(fd, {Kind::ExecutorCommand, session, firstSequence, EncodeScheduledPlans(plans, graphs)}, deadline, &watch);
 
     std::vector<ExecutorCommand> tail;
     auto context = watch;

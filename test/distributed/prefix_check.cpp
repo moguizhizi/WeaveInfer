@@ -177,9 +177,124 @@ void CheckReferences(const std::string &name) {
     Require(refs.Empty());
 }
 
+/**
+ * 核对缩短重试、通信故障和真实进度下的预算。使用正式消息编解码，不访问设备。
+ * @param name 单个协议或预算边界用例。
+ */
+void CheckRetry(const std::string &name) {
+    if (name == "retry_2048" || name == "retry_budget_zero" || name == "retry_chunk") {
+        // 图 41 的 6144 Token 算例只验证调度预算，不放宽正式进程入口的长度上限。
+        const uint32_t end = name == "retry_budget_zero" ? 0 : 2048;
+        const uint32_t tokens = name == "retry_chunk" ? 512 : 6144;
+        GenerationBudget room({48, 128}, 2, tokens, 2, 6144);
+        auto free = room.Available();
+        if (end) room.Restore(end, 0, free);
+        const auto count = std::min(6144u - end, room.Allowance(end, free));
+        const auto before = room.Available();
+        room.Debit(end, count, 6144, true);
+        const auto after = room.Available();
+        Require(count == (tokens == 512 ? 512u : end ? 4096u : 6144u));
+        // 512 个输入写满四页，尚未完成的请求还需为下一步保护一页。
+        const auto growth = tokens == 512 ? 1u : 0u;
+        Require(before.pages - after.pages == growth + (tokens == 512 ? 4u : end ? 32u : 48u));
+        Require(after.tokens == tokens - count && after.slots == 1);
+        return;
+    }
+
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{2}, 3}};
+    begin.restoreLimit = 768;
+    begin.restorePages = 6;
+    begin.capacity = 780;
+    begin.prompt.assign(769, 11);
+    begin.step = 2;
+    auto report = [&](const ExecutorCommand &cmd, uint32_t position, bool decline) {
+        ExecutorReply reply{64};
+        reply.computed = decline ? 0 : position;
+        reply.declinedPrefix = decline ? position : 0;
+        reply.usage = {reply.computed / 128, 1, 0};
+        protocol::Message msg{};
+        msg.payload = protocol::EncodeReply(cmd, reply);
+        return msg;
+    };
+
+    const bool cold = name == "retry_last";
+    const auto first = cold ? 128u : 768u;
+    std::vector<protocol::Message> group{report(begin, first, name != "retry_normal"),
+                                         report(begin, first, name == "retry_all")};
+    auto collect = [&] { return protocol::DecodeGroupControlReply(begin, group, 2, true); };
+    if (name == "retry_wrong_position") {
+        group[1] = report(begin, 512, false);
+        Reject(collect);
+    } else if (name == "retry_wrong_key") {
+        group[0].payload.at(4) ^= 1;
+        Reject(collect);
+    } else if (name == "retry_unaligned") {
+        group[0].payload.at(group[0].payload.size() - 4) = 1;
+        Reject(collect);
+    } else if (name == "retry_truncated") {
+        group[0].payload.pop_back();
+        Reject(collect);
+    } else if (name == "retry_implicit") {
+        Reject([&] { protocol::DecodeGroupControlReply(begin, group, 2); });
+    } else if (name == "retry_dirty") {
+        ExecutorReply dirty{64};
+        dirty.usage = {1, 1, 0};
+        dirty.declinedPrefix = 768;
+        Reject([&] { protocol::EncodeReply(begin, dirty); });
+    } else if (name == "retry_transport") {
+        int attempts = 0;
+        Reject([&] {
+            protocol::CompletePrefixRestore(begin, collect(), [&](const ExecutorCommand &) -> ExecutorReply {
+                ++attempts;
+                throw std::runtime_error("broken transport");
+            });
+        });
+        Require(attempts == 1);
+    } else if (name == "retry_extension" || name == "retry_bigger" || name == "retry_duplicate_prompt") {
+        ExecutorCommand next{ExecutorOp::BeginRequest, begin.key};
+        next.retryPrefix = 768;
+        next.restoreLimit = 640;
+        next.restorePages = 5;
+        if (name == "retry_extension") {
+            auto wire = protocol::EncodeCommand(next);
+            wire.push_back(0);
+            Reject([&] { protocol::DecodeCommand(wire); });
+        } else {
+            if (name == "retry_bigger") next.restorePages = 6;
+            else next.prompt = begin.prompt;
+            Reject([&] { protocol::EncodeCommand(next); });
+        }
+    } else if (cold || name == "retry_normal" || name == "retry_short" || name == "retry_all" ||
+               name == "retry_twice" || name == "retry_single") {
+        const size_t world = name == "retry_single" ? 1 : 2;
+        group.resize(world);
+        const auto result = protocol::DecodeGroupControlReply(begin, group, world, true);
+        uint32_t tries = 0;
+        const auto final = protocol::CompletePrefixRestore(begin, result, [&](const ExecutorCommand &next) {
+            auto cmd = protocol::DecodeCommand(protocol::EncodeCommand(next));
+            Require(cmd.key == begin.key && cmd.prompt.empty() && !cmd.capacity && !cmd.step);
+            Require(cmd.retryPrefix == (tries ? 512u : first) && cmd.restoreLimit == cmd.retryPrefix - 128 &&
+                    cmd.restorePages == cmd.restoreLimit / 128);
+            ++tries;
+            const bool again = name == "retry_twice" && tries == 1;
+            const auto pos = cold ? 0u : again ? 512u : 256u;
+            group[0] = report(cmd, pos, false);
+            if (world == 2) group[1] = report(cmd, pos, again);
+            return protocol::DecodeGroupControlReply(cmd, group, world, true);
+        });
+        Require(tries == (name == "retry_normal" ? 0u : name == "retry_twice" ? 2u : 1u));
+        Require(!final.declinedPrefix && final.computed == (cold ? 0u : tries ? 256u : 768u) &&
+                final.usage.pages == final.computed / 128 && final.HasUsageFrom(world));
+    } else {
+        throw std::invalid_argument("unknown retry case");
+    }
+}
+
 /** 检查全页边界、共享物理占用和公共二进制协议，不分配设备资源。 */
 void Check(const std::string &name) {
-    if (name.rfind("refs_", 0) == 0) {
+    if (name.rfind("retry_", 0) == 0) {
+        CheckRetry(name);
+    } else if (name.rfind("refs_", 0) == 0) {
         CheckReferences(name);
     } else if (name == "sparse") {
         CheckPositions({{2, 6}, {2, 4}}, 256);

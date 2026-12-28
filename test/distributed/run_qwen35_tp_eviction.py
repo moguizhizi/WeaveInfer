@@ -36,6 +36,34 @@ def mask(positions):
     return "".join("1" if end in positions else "0" for end in range(128, 2049, 128))
 
 
+def forward_pages(folder, layers, used, ctx, result, length, expected, seed_pages):
+    """/** 逐层确认真实续算起点、物理页与上一步采样 ID，返回该上下文最终页序。 */"""
+    key, generation = result["uuid"], "1"
+    # 从实际恢复边界开始逐段遍历，核对前缀物理页稳定、未漏算，Decode 消费本请求上一步结果。
+    pages = seed_pages[:expected // 128]
+    start = expected
+    while start < length + len(result["token_ids"]) - 1:
+        path = folder / f"index_{ctx}_{start}.txt"
+        if not path.is_file():
+            raise ValueError("missing forward evidence")
+        used.add(path.name)
+        lines = path.read_text().splitlines()
+        uuid, gen, handle, offset, origin, count, token = lines[0].split()
+        if (uuid, gen, int(handle)) != (key, generation, ctx):
+            raise ValueError("wrong forward identity")
+        end = start + int(count)
+        if int(origin) != start or int(offset) < 0 or end <= start or (
+                start < length and end > length) or (start >= length and end != start + 1):
+            raise ValueError("wrong forward position")
+        if int(token) != (0 if start < length else result["token_ids"][start - length]):
+            raise ValueError("wrong decode input")
+        current = layer_pages(lines, layers, end, path.name)
+        if current[:len(pages)] != pages:
+            raise ValueError("changed prefix page")
+        pages, start = current, end
+    return pages
+
+
 def audit(directory, layers, scenario, row):
     """/** 对照已知淘汰位置与实际逐卡索引，拒绝用协调器的单个长度替代各卡续算证据。 */"""
     seed_len, target_len, evictions, selected = SCENARIOS[scenario]
@@ -79,38 +107,15 @@ def audit(directory, layers, scenario, row):
                 raise ValueError("wrong selection")
             row["positions"].append(dict(rank=rank, request=key, local=local, common=group, selected=expected))
 
-            # 从实际恢复边界开始逐段遍历，核对前缀物理页稳定、未漏算，Decode 消费本请求上一步结果。
-            pages = seed_pages[:expected // 128]
-            start = expected
-            while start < length + len(result["token_ids"]) - 1:
-                path = folder / f"index_{ctx}_{start}.txt"
-                if not path.is_file():
-                    raise ValueError("missing forward evidence")
-                used.add(path.name)
-                lines = path.read_text().splitlines()
-                uuid, gen, handle, offset, origin, count, token = lines[0].split()
-                if (uuid, gen, int(handle)) != (key, generation, ctx):
-                    raise ValueError("wrong forward identity")
-                end = start + int(count)
-                if int(origin) != start or int(offset) < 0 or end <= start or (
-                        start < length and end > length) or (start >= length and end != start + 1):
-                    raise ValueError("wrong forward position")
-                if int(token) != (0 if start < length else result["token_ids"][start - length]):
-                    raise ValueError("wrong decode input")
-                current = layer_pages(lines, layers, end, path.name)
-                if current[:len(pages)] != pages:
-                    raise ValueError("changed prefix page")
-                pages, start = current, end
+            pages = forward_pages(folder, layers, used, ctx, result, length, expected, seed_pages)
             if ctx == 1:
                 seed_pages = pages
         if used != {p.name for p in folder.glob("index_*")}:
             raise ValueError("unexpected index")
 
 
-def device(directory, args, row):
-    """/** 正式常驻 TP2 路径只允许注入快照淘汰。命中、求交、实际恢复及冷对照均走原流程。 */"""
-    name = row["case"]
-    seed_len, target_len, evictions, _ = SCENARIOS[name]
+def capture(directory, args, row, seed_len, target_len, evictions, expiry=(0, 0)):
+    """/** 正式常驻 TP2 路径仅在发布后或领取前注入快照淘汰，保留原冷、热请求和逐卡证据。 */"""
     trace = directory / "trace"
     trace.mkdir()
     model_path = args.model.resolve()
@@ -124,6 +129,7 @@ def device(directory, args, row):
     source = [11 + i % 27 for i in range(seed_len)]
     job = dict(request(source[:target_len], 8), trace_top5=True)
     settings = dict(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(trace.resolve()),
+                    WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM=",".join(map(str, expiry)),
                     WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT=",".join(map(str, evictions)),
                     WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",
                     WEAVEINFER_SKIP_WARMUP="0", USE_TORCH="0")
@@ -146,6 +152,13 @@ def device(directory, args, row):
                 data["text"] = model.hf_tokenizer.decode(data["token_ids"], skip_special_tokens=False)
         if not model.session.process_group_reaped:
             raise RuntimeError("worker group still active")
+    return layers
+
+
+def device(directory, args, row):
+    """/** 按各卡预置的发布淘汰位置检查最终交集与生成结果。 */"""
+    name = row["case"]
+    layers = capture(directory, args, row, *SCENARIOS[name][:3])
     audit(directory, layers, name, row)
     row["generation"] = compare_generation_top5(row["result"], row["reference"])
     if row["generation"]["status"] != "PASS":

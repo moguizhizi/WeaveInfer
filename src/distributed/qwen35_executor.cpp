@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <map>
@@ -457,6 +458,7 @@ class DenseExecutor final : public IModelExecutor {
     qwen35::KVLayout kvLayout;            ///< 来自本次加载配置与本卡 KV 头数的全注意力页布局。
     std::string indexTraceDir;            ///< 显式开启后记录本次访问的请求、页表及描述符编号。
     bool tracePageRoom{};                ///< 仅显式限制诊断页池时记录逐层真实空闲量与淘汰计数，卸载后关闭。
+    std::string graphPeerTest;           ///< 显式诊断中选择末卡延迟或图失效，空值关闭，卸载时清除。
     std::string graphTraceDir;            ///< 显式指定后逐次核查已回放的输入和页表，卸载时清空。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
@@ -1218,6 +1220,12 @@ public:
             kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
             indexTraceDir = TraceDirectory("WEAVEINFER_QWEN35_INDEX_TRACE_DIR", p.parallel);
             graphTraceDir = TraceDirectory("WEAVEINFER_QWEN35_GRAPH_TRACE_DIR", p.parallel);
+            if (const auto *mode = std::getenv("WEAVEINFER_QWEN35_TEST_GRAPH_PEER"); mode && *mode) {
+                graphPeerTest = mode;
+                if (!p.options.graph || p.parallel.world < 2 || graphTraceDir.empty() ||
+                    (graphPeerTest != "delay" && graphPeerTest != "missing"))
+                    throw std::invalid_argument("invalid Qwen3.5 TP graph diagnostic");
+            }
             progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
             releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
             kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
@@ -1654,6 +1662,18 @@ private:
             current = 0;
             qwen35::CachePosition::UpdateDecodeBatch(positions, plan.layerPlanId, [&](Qwen35CacheProgress &writes) {
                 failure = Code::COMPUTE_FAILED;
+                if (!graphPeerTest.empty() && rows.size() == 1 && rows.front().start == 1) {
+                    auto &row = rows.front();
+                    row.traceLaunch = true;
+                    std::fprintf(stderr, "QWEN35_PEER plan gpu=%d\n", parallel.device);
+                    if (parallel.rank + 1 == parallel.world) {
+                        // 只让末卡在准备本轮输入之前暂缓，不查询或阻塞其他 Worker 的控制线程。
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        row.unavailable = graphPeerTest == "missing";
+                        std::fprintf(stderr, "QWEN35_PEER %s gpu=%d\n",
+                                     row.unavailable ? "missing" : "resume", parallel.device);
+                    }
+                }
                 if (sums && rows.size() == 1) sums->Prepare();
                 model->ForwardProcessDecodeGraph(rows, scores, writes,
                                                  input.graphRows == rows.size() ? -1 : paddingPage);
@@ -1720,6 +1740,8 @@ private:
             pending->segment = item;
             pending->segmentPages = before;
         }
+        if (!graphPeerTest.empty() && item.phase == Phase::Decode && item.start == 1)
+            std::fprintf(stderr, "QWEN35_PEER eager gpu=%d\n", parallel.device);
         Data temporary;
         Data &logits = (sample && rows == 1) ? scores : (pending ? pending->scratch : temporary);
         std::unique_ptr<qwen35::KVProbe> probe;
@@ -2399,6 +2421,7 @@ public:
         tracePageRoom = false;
         progressTraceDir.clear();
         graphTraceDir.clear();
+        graphPeerTest.clear();
         releaseTraceDir.clear();
         kvTraceDir.clear();
         convLayout = {};

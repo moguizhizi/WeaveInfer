@@ -161,6 +161,8 @@ namespace weaveinfer {
             const float *token; ///< 由 Worker 保留到回放结束的本卡 FP32[1] 采样输入。
             std::vector<std::pair<Data, Data>> *layers; ///< 对应请求槽的整套可写缓存，禁止与其他行共用。
             std::string tracePath; ///< 非空时在本步回放完成后导出本行实际设备输入，仅用于验收。
+            bool traceLaunch{}; ///< 仅多卡时序验收记录本轮就绪和提交事件，默认关闭。
+            bool unavailable{}; ///< 仅故障验收在本卡模拟图失效，仍走正式的不可用检查。
         };
 
         /**

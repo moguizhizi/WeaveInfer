@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -8129,6 +8130,7 @@ namespace weaveinfer {
         std::vector<void *> addresses;    ///< 捕获时按层登记的缓存及工作区地址，回放前按原顺序逐一匹配。
         std::vector<std::pair<int, Qwen35CacheProgress::Write>> writes; ///< 捕获算子实际提交的层序，仅回放完成后发布。
         distributed::WorkerCudaGraph graph; ///< 唯一可执行图，销毁前必须确认本卡访问结束。
+        bool traceLaunch{}; ///< 由本次输入重置，只在多卡故障验收时输出实际提交边界。
 
         /** 取得本轮的设备地址顺序。全注意力仅记录池首址，页号不固定。 */
         std::vector<void *> BoundAddresses(const std::vector<std::pair<Data *, Data *>> &inputs) const {
@@ -9603,7 +9605,9 @@ namespace weaveinfer {
             } else {
                 if (local->addresses != local->BoundAddresses(pastKeyValues))
                     throw std::runtime_error("stale Qwen3.5 graph binding");
+                if (local->traceLaunch) std::fprintf(stderr, "QWEN35_PEER ready gpu=%d\n", gpuId);
                 local->graph.Launch(stream);
+                if (local->traceLaunch) std::fprintf(stderr, "QWEN35_PEER submitted gpu=%d\n", gpuId);
                 for (int b = 0; b < realBatch; ++b) {
                     for (int i : linearLayers) {
                         auto &[history, recurrent] = local->linear.at(i);
@@ -12161,7 +12165,8 @@ namespace weaveinfer {
         if (!binding) throw std::logic_error("missing Qwen3.5 graph binding");
         auto &spec = *binding;
         auto &ids = spec.buffers.inputIds;
-        if (!spec.graph.Active() || !ids.cudaData || ids.dataType != DataType::FLOAT32 ||
+        spec.traceLaunch = rows.front().traceLaunch;
+        if (rows.front().unavailable || !spec.graph.Active() || !ids.cudaData || ids.dataType != DataType::FLOAT32 ||
             ids.dims != std::vector<int>{1, batch})
             throw std::runtime_error("scheduled Qwen3.5 decode graph unavailable");
         spec.graph.RequireWritable(cudaStreamPerThread);

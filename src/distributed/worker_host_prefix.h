@@ -44,6 +44,15 @@ public:
         std::vector<hicache::Hit> pages;      ///< 逻辑下标与页号位置对应，已驻留位置留空。
         std::vector<hicache::Hit> snapshots;  ///< 每个页尾完整的模型状态，未通过校验的位置留空。
 
+        /**
+         * 计算已选恢复位置还需从本卡页池申请的目标页数，按整页且只计一次。
+         * @param count 多卡共同恢复的页数，可能小于本卡已驻留长度。
+         * @return 本次领取引用之外需要新分配的页数，后续追加从恢复后的长度起算。
+         */
+        size_t ReloadPages(size_t count) const {
+            return count - std::min(count, resident.size());
+        }
+
         /** 仅当该位置的所有 KV 和状态都已通过校验且在本轮预算内才可参与协商。 */
         bool Has(size_t count) const {
             return count && count <= snapshots.size() && snapshots[count - 1].slot;
@@ -146,7 +155,8 @@ public:
     bool Claim(const Plan &plan, size_t count, const std::vector<Data *> &targets, Prepare prepare) const {
         if (!plan.Has(count) || targets.size() != pools.size())
             throw std::logic_error("invalid worker host claim");
-        const size_t kept = std::min(plan.resident.size(), count);
+        const size_t reload = plan.ReloadPages(count);
+        const size_t kept = count - reload;
         for (size_t i = 0; i < pools.size(); ++i) {
             auto *dst = targets[i];
             if (!dst || dst->pagedKVCacheData || !dst->pageIndex.empty() || dst->cudaData)
@@ -154,7 +164,7 @@ public:
             RestorePagedCachePages(*dst, *pools[i], plan.resident, int(kept));
             dst->pageIndex.reserve(count);
         }
-        if (!prepare(count - kept)) {
+        if (!prepare(reload)) {
             for (auto *dst : targets) ReleasePagedCacheReferences(*dst, true);
             return false;
         }

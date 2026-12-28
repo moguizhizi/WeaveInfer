@@ -15,6 +15,39 @@
 namespace weaveinfer::distributed {
 
 /**
+ * 预检本卡全部必需池能否按同一页号序列直接追加。只读各池的空闲栈，不领页或触发淘汰。
+ * @param pools 已在本次模型加载时逐层核实的 K、V 页池，由 Worker 串行访问。
+ * @param count 同规格池逐请求取整后合计的本轮新增页数。
+ * @return 存在传输保护或某个池空闲不足时返回 false，前缀路径可继续试算回收。
+ *         空闲页状态或领取顺序矛盾时抛出异常。
+ */
+inline bool WorkerFreePages(const std::vector<PagedCacheManager *> &pools, size_t count) {
+    if (!count) return true;
+    if (pools.empty()) throw std::logic_error("missing worker KV pools");
+
+    std::vector<int> order;
+    for (auto *pool : pools) {
+        if (!pool) throw std::logic_error("missing worker KV pool");
+        std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+        if (pool->freePages.size() < count || !pool->transfers.empty()) return false;
+        auto first = pool->freePages.rbegin();
+        if (order.empty()) {
+            order.assign(first, first + count);
+            if (std::unordered_set<int>(order.begin(), order.end()).size() != count)
+                throw std::runtime_error("duplicate worker free page");
+        } else if (!std::equal(order.begin(), order.end(), first)) {
+            throw std::runtime_error("inconsistent worker free page order");
+        }
+        for (int page : order) {
+            if (page < 0 || page >= pool->maxPages || pool->pageRefCount.at(page) ||
+                !pool->freePagesSet.count(page) || pool->triePagesSet.count(page) || pool->pageToTrieNode.count(page))
+                throw std::runtime_error("unsafe worker free page");
+        }
+    }
+    return true;
+}
+
+/**
  * 单个 Worker、单次模型加载持有的前缀索引。串行调用，借用同页号的各层 K/V 池。
  * 物理页由已有前缀树按使用顺序淘汰，快照仅绑定页号，不占用请求引用。
  * 模型执行器负责构造、校验和复制 State。索引只持有不可变的完整快照。
@@ -82,30 +115,7 @@ public:
     bool PrepareAppend(size_t count) {
         if (!count) return true;
 
-        // 普通追加只检查栈顶的目标页。涉及传输保护或缓存回收时才遍历前缀树。
-        std::vector<int> order;
-        bool direct = true;
-        for (auto *pool : pools) {
-            std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
-            if (pool->freePages.size() < count || !pool->transfers.empty()) {
-                direct = false;
-                break;
-            }
-            auto first = pool->freePages.rbegin();
-            if (order.empty()) {
-                order.assign(first, first + count);
-                if (std::unordered_set<int>(order.begin(), order.end()).size() != count)
-                    throw std::runtime_error("duplicate worker free page");
-            } else if (!std::equal(order.begin(), order.end(), first)) {
-                throw std::runtime_error("inconsistent worker free page order");
-            }
-            for (int page : order) {
-                if (page < 0 || page >= pool->maxPages || pool->pageRefCount.at(page) ||
-                    !pool->freePagesSet.count(page) || pool->triePagesSet.count(page) || pool->pageToTrieNode.count(page))
-                    throw std::runtime_error("unsafe worker free page");
-            }
-        }
-        if (direct) return true;
+        if (WorkerFreePages(pools, count)) return true;
 
         std::vector<KVAppendPlan> plans;
         plans.reserve(pools.size());

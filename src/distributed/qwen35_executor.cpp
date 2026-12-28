@@ -1,5 +1,6 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/worker_memory_probe.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/startup_schedule.h"
 #include "fp16_sum.h"
 #include "hicache.h"
@@ -367,6 +368,7 @@ class DenseExecutor final : public IModelExecutor {
     // 沿用线程端全局和单请求的默认快照数量上限。每个实例独立计费与淘汰。
     static constexpr uint32_t kSnapshotLimit = 8;
     static constexpr uint32_t kRequestLimit = 4;
+    std::vector<PagedCacheManager *> exclusivePools; ///< 禁用前缀时借用本卡全部 K、V 池，模型卸载前清空。
     std::unique_ptr<Prefixes> prefixes; ///< 本模型实例的本卡索引，销毁必须早于页池。
     std::function<void(uint8_t *, size_t)> intersectPrefixes; ///< 仅启用前缀的多卡实例借用，随模型卸载清空。
     qwen35::SnapshotPolicy policy;      ///< 在本次模型加载时按实际页长确定，禁用缓存时不使用。
@@ -816,16 +818,16 @@ class DenseExecutor final : public IModelExecutor {
             BackupPrefix(req);
         }
         if (!hit) {
-            const auto kept = std::min(count, reload.resident.size());
-            if (kept < count) {
+            const auto reloaded = reload.ReloadPages(count);
+            if (reloaded) {
                 for (auto *data : targets) RecordPagedCachePrefix(*data, req.inputs);
                 prefixes->Prune();
             }
             if (!indexTraceDir.empty()) {
                 std::ostringstream record;
                 WriteRequestId(record, req.params.key.uuid);
-                record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << ' ' << kept
-                       << ' ' << count - kept << ' ' << reload.snapshots[count - 1].sizes.size() << '\n';
+                record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << ' ' << count - reloaded
+                       << ' ' << reloaded << ' ' << reload.snapshots[count - 1].sizes.size() << '\n';
                 WriteIndexRecord(indexTraceDir + "/host_" + std::to_string(req.handle) + ".txt", record.str());
             }
         }
@@ -1087,12 +1089,12 @@ public:
             };
             configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"), evictSnapshot);
             configureEviction(std::getenv("WEAVEINFER_QWEN35_TEST_EXPIRE_CLAIM"), expireClaim);
+            std::vector<PagedCacheManager *> pools;
+            for (int i = 0; i < q->block_cnt; ++i) {
+                if (q->IsLinearAttentionLayer(i)) continue;
+                for (bool key : {true, false}) pools.push_back(q->GetPagedKVCacheManager(i, key));
+            }
             if (p.options.prefixCache) {
-                std::vector<PagedCacheManager *> pools;
-                for (int i = 0; i < q->block_cnt; ++i) {
-                    if (q->IsLinearAttentionLayer(i)) continue;
-                    for (bool key : {true, false}) pools.push_back(q->GetPagedKVCacheManager(i, key));
-                }
                 if (hostRuntime) {
                     host = std::make_unique<WorkerHostPrefix>(
                         std::make_shared<hicache::Cache>(*hostRuntime), pools, policy.page);
@@ -1100,6 +1102,8 @@ public:
                 }
                 prefixes = std::make_unique<Prefixes>(std::move(pools), policy.page, kSnapshotLimit, kRequestLimit);
                 if (next.world > 1) intersectPrefixes = p.options.intersectPrefixes;
+            } else {
+                exclusivePools = std::move(pools);
             }
             plan = info;
             embedding = std::move(lookup);
@@ -1717,6 +1721,7 @@ public:
         std::vector<SampleRow> rows;
         std::vector<bool> rejected;
         uint32_t offset = 0;
+        const ResidentKVLimit pool{plan.capacity.pages, uint32_t(kvLayout.pageLen)};
         const auto heldPages = Usage().pages;
         uint64_t pages = heldPages;
         for (const auto &item : input.items) {
@@ -1746,15 +1751,22 @@ public:
             rejected.push_back(badRange);
             offset += item.count;
             if (badRange) continue;
-            pages += (end + kvLayout.pageLen - 1) / kvLayout.pageLen - req.pages.size();
-            if (pages > plan.capacity.pages)
+            if (!pool.Matches(item.start, req.pages.size(), req.readOnly)) {
+                isolated = true;
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent KV append position", item.key};
+            }
+            pages += pool.Additional(item.start, item.count);
+            if (pages > pool.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
         }
 
-        if (prefixes && pages > heldPages) {
+        if (pages > heldPages) {
             try {
-                if (!prefixes->PrepareAppend(size_t(pages - heldPages)))
+                const auto additional = size_t(pages - heldPages);
+                const bool ready = prefixes ? prefixes->PrepareAppend(additional)
+                                            : WorkerFreePages(exclusivePools, additional);
+                if (!ready)
                     return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient safe KV pages"};
             } catch (const std::exception &error) {
                 isolated = true;
@@ -1920,6 +1932,7 @@ public:
         host.reset();
         device = -1;
         prefixes.reset();
+        exclusivePools.clear();
         intersectPrefixes = {};
         model = nullptr;
         owner.reset();

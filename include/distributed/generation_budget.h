@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/admission_queue.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/prefill_limits.h"
 #include <algorithm>
 #include <cstdint>
@@ -10,21 +11,6 @@
 #include <vector>
 
 namespace weaveinfer::distributed {
-
-/**
- * 完整历史常驻的页池上限。协调器只在加载确认后保存，不随分配、归还和临时预留改变。
- * 同一组页池规格一致且均已确认时，保存各池共同可用的上限，不汇总不同层的页数。
- */
-struct ResidentKVLimit {
-    uint64_t pages{};      ///< 单个必需页池扣除固定保留后的页数，零表示未确认。
-    uint32_t pageTokens{}; ///< 每页可容纳的 Token 数，零表示当前路径不按完整历史检查。
-
-    /** 计算完整输入最低驻留页数，避免向上取整时加法溢出。 */
-    uint64_t Required(uint64_t tokens) const {
-        if (!pageTokens) throw std::logic_error("missing KV page size");
-        return tokens / pageTokens + (tokens % pageTokens != 0);
-    }
-};
 
 /** 无法组批时对单个请求下一输入位置的只读诊断。仅限整个历史常驻且各卡同页长的路径。 */
 enum class KVStepAvailability {
@@ -139,7 +125,7 @@ class GenerationBudget {
     uint64_t Additional(uint32_t start, uint32_t count, uint32_t capacity) const {
         if (start > capacity || count > capacity - start || count > chunk)
             throw std::logic_error("invalid generation budget range");
-        return pool.Required(start + count) - pool.Required(start);
+        return pool.Additional(start, count);
     }
 
     /** 按下一合法输入计算跨页缺口，未调度的运行项仍保留原增长需求。 */
@@ -176,7 +162,7 @@ public:
     void HoldPlanned(uint32_t confirmed, uint32_t planned) {
         if (planned < confirmed) throw std::logic_error("invalid in-flight KV interval");
         Hold(planned);
-        appended += pool.Required(planned) - pool.Required(confirmed);
+        appended += pool.Additional(confirmed, planned - confirmed);
     }
 
     /**
@@ -251,7 +237,7 @@ public:
         const auto minimum = rules.Next(start, end);
         const auto ceiling = Spendable().pages;
         auto pages = std::min(room.pages, ceiling);
-        if (maximum < minimum || pool.Required(uint64_t(start) + minimum) - pool.Required(start) > pages)
+        if (maximum < minimum || pool.Additional(start, minimum) > pages)
             return 0;
 
         if (immediate) {
@@ -281,7 +267,7 @@ public:
         // 各卡同布局，未满的尾页不可共享。整页可能仍由其他请求或前缀索引持有。
         // 这里只预测是否值得等本次归还，不增加预算。归还后必须用新回执重新计算。
         const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
-        const auto minimum = pool.Required(uint64_t(start) + rules.Next(start, end)) - pool.Required(start);
+        const auto minimum = pool.Additional(start, rules.Next(start, end));
         return minimum == ready + 1 ? 0 : size;
     }
 

@@ -112,7 +112,7 @@ def fixture(directory, name, row):
     require(valid, "accepted invalid admission limits")
 
 
-def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False):
+def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
@@ -121,6 +121,8 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
      * @param sampling 可选的逐请求采样参数。仅采样专项指定，独立生成与混排使用同一组输入。
      * @param world 本次会话绑定的设备数量，独立生成和并发生成始终使用同一组卡。
      * @param stop_first 是否校准 A 的首步 EOS，其他请求继续执行。
+     * @param mtp 同一会话独立与并发请求共用的预测数量上限，零关闭。
+     * @param budget 每轮 Token 的显式上限，预测专项用紧预算制造竞争。
      * @return 本次模型的有效词表和本地分词器。
      */"""
     from threading import Barrier
@@ -132,12 +134,18 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
     vocab = cfg.get("text_config", cfg)["vocab_size"]
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
     lengths = [3, 132] if row["case"] == "round_mixed_gpu" else [3, 5, 7]
+    if mtp:
+        lengths = [1, 1, 1]  # 使三个首块在最紧的预算内也能同时进入运行集合。
     stop_first = stop_first or row["case"] == "ahead_eos_gpu"
     if stop_first:
         # A 至少经过三块 Prefill，使 B、C 有时间加入同一运行集合。
         lengths = [35, 5, 7]
     requests = [dict(token_ids=[3 + i + j % 23 for j in range(n)], max_new_tokens=6, temperature=0,
                      top_k=0, top_p=1, eos_token_ids=[]) for i, n in enumerate(lengths)]
+    if mtp:
+        # 同时运行三个长短不一的请求，待短请求退出后复查长请求是否能恢复多位置验证。
+        for request, length in zip(requests, (9, 15, 22), strict=True):
+            request["max_new_tokens"] = length
     if sampling is not None:
         for request, params in zip(requests, sampling, strict=True):
             request.update(params)
@@ -146,6 +154,8 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
             peer["max_new_tokens"] = 12
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
                WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
+    if mtp:
+        env["WEAVEINFER_QWEN35_MTP_TRACE"] = "1"
     # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
     env.pop("WEAVEINFER_TEST_REPLY_PRESSURE", None)
     env.pop("WEAVEINFER_TEST_LATE_REPLY_UUID", None)
@@ -156,7 +166,7 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, devices)), directory / "session", environment=env,
                                   online=True, max_batch=len(requests),
-                                  max_batched_tokens=17, chunked_prefill_size=16)
+                                  max_batched_tokens=budget, chunked_prefill_size=16, mtp=mtp)
     gate = Barrier(len(requests), timeout=15)
 
     def run(i, concurrent):

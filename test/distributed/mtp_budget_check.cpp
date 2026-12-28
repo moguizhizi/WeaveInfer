@@ -123,6 +123,8 @@ std::string Generate(const std::string &name) {
         }
         return reply;
     };
+    std::map<uint32_t, uint32_t> extra;
+    uint32_t remaining = tokens;
     GenerationBackend backend;
     backend.ranks = 1;
     backend.residentPageTokens = 128;
@@ -136,9 +138,15 @@ std::string Generate(const std::string &name) {
         std::vector<ExecutorReply> replies;
         for (const auto &cmd : plans) {
             total += cmd.count;
+            if (!single) {
+                const auto id = uint32_t(cmd.key.uuid.front() >> 4);
+                Check(extra[id] == cmd.draftCount);
+                extra.erase(id);
+            }
             replies.push_back(run(cmd));
         }
-        Check(total <= tokens);
+        Check(total <= tokens && extra.empty());
+        if (!single) Check(remaining == tokens - total);
         if (pair && held.size() == 2) Check(plans.size() == 2);
         if (pair) widths += '/';
         return replies;
@@ -170,6 +178,19 @@ std::string Generate(const std::string &name) {
     } else {
         GenerationEvents events;
         uint32_t done = 0;
+        bool planned = false;
+        events.budget = [&](BudgetPoint point, uint32_t id, AdmissionRoom balance) {
+            if (point == BudgetPoint::Planned) planned = true;
+            if (point == BudgetPoint::Prediction) {
+                Check(id && remaining > balance.tokens);
+                Check(extra.emplace(id, remaining - balance.tokens).second);
+            }
+            if (point == BudgetPoint::Submit) {
+                Check(!planned || remaining == balance.tokens);
+                planned = false;
+            }
+            remaining = balance.tokens;
+        };
         events.trace = [&](uint32_t) { return trace; };
         events.token = [&](uint32_t id, uint32_t token, const auto &) { delivered[id].push_back(token); };
         events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {

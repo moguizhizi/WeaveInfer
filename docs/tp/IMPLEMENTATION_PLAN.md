@@ -2561,3 +2561,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Qwen3.5 稠密 C++ 模型](../../src/models/qwen3_5.cpp)在各卡读取分片 Embedding，按本地头执行预测注意力。Attention 输出和 MLP Down 的局部乘积均沿用主模型的 FP16 规约，各自只加一次残差。按本地头数为每个活动预测上下文预留独立 KV，首次写入直接分配完整部署长度，避免扩容时旧分配和新分配同时存在。
 - [公共 CUDA C++ 采样](../../src/distributed/executor_sampling.cu)按全局词表 ID 执行贪心选择。预测层与主模型每次选择均由 Rank 0 计算并经 NCCL 广播。各卡独立比较相同候选与同一主模型输出，逐个判断停止条件。仅根卡返回有效输出，各卡确认接受数、实际保留位置和资源占用，协调器核对后才能推进。
 - [稠密 C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在显式启用诊断时回读各卡验证结束后的设备槽。[Python 对照工具](../../test/distributed/run_mtp_tp.py)通过 --mtp-tp-only 在相同的 TP2 或 TP4 组上对照两次 Eager 生成，核查实际候选、末次输出、各卡页数、预测 KV 长度和三级生成结果。关闭 EOS 以保持固定长度，停止词、逐层张量和图回放独立验收。见 [TP-04AQ3a](../../project/TODO.md#tp-04aq3a)、[TP-04AQ3b](../../project/TODO.md#tp-04aq3b)。
+
+<a id="mtp-graph-fallback"></a>
+
+### 7.107 MTP 验证的 Eager 回退与普通解码回放
+
+- [C++ 选图规则](../../src/distributed/decode_graph_plan.h)把普通单步图限定在全批 K 均为零、每行只消费一个位置的 Decode。当前尚未发布主模型验证图。只要计划中有候选，整个 TP 组保留各请求的 K、顺序和范围，按原计划执行 Eager 验证。即使所有行长度相同，也不能套用同请求数的普通图。已下发的图若失效仍按故障中止。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)允许同时配置 MTP 和普通解码图。预算只允许普通解码时，[C++ 模型](../../src/models/qwen3_5.cpp)在图外使用本卡真实输入推进该请求的预测 KV。普通图回放成功后从固定 FP16 缓冲区按真实行提取归一化隐状态，确认复制完成后才提交进度及下一轮可预测上限。填充行和没有预测历史的请求均跳过。CUDA C++ 前向和设备采样沿用现有实现。
+- [主机计划检查](../../test/distributed/mtp_plan_check.cpp)补齐等长验证、不等长验证和普通解码共用同一张三行普通图能力的边界。[Python 对照工具](../../test/distributed/run_mtp_graph.py)通过 --mtp-graph-only 在 TP1、TP2、TP4 上检查各卡回放、实际设备输入、预测 KV 和生成结果。每个输入位置必须恰好由一次验证保留或一次普通回放覆盖。证据判读与设备验收见 [TP-04AQ6a](../../project/TODO.md#tp-04aq6a)、[TP-04AQ6b](../../project/TODO.md#tp-04aq6b)。主模型验证图的捕获和匹配仍按 [TP-04AQ4](../../project/TODO.md#tp-04aq4)、[TP-04AQ5](../../project/TODO.md#tp-04aq5)独立推进。

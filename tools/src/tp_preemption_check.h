@@ -13,6 +13,37 @@ inline void Require(bool valid, const std::string &reason) {
 }
 
 /**
+ * 检查当前物理占用和单请求下一位置的差别，卡内池规格一致。场景输入由主机固定提供。
+ * @param mode 尾页、跨页、单池上限或账目异常。
+ * @param report 保存实际判定和本次采用的位置、占用，不记录虚构的设备结果。
+ */
+inline void CheckProgress(const std::string &mode, json11::Json::object &report) {
+    ResidentKVPools pools(4, {4, 128}, {8, 4, 7, 5});
+    uint32_t computed = 384;
+    uint64_t occupied = 4;
+    if (mode == "tail") computed = 511;
+    else if (mode == "fits") occupied = 3;
+    else if (mode == "full") computed = 512;
+    else if (mode == "bad_total") occupied = 5;
+    else if (mode == "bad_held") occupied = 2;
+    else if (mode == "unconfirmed") pools = {};
+    else if (mode == "max_position") {
+        pools = ResidentKVPools(1, {UINT32_MAX, 1}, {});
+        occupied = computed = UINT32_MAX;
+    } else if (mode != "busy") throw std::invalid_argument("unknown KV progress check");
+
+    report["computed"] = static_cast<long long>(computed);
+    report["occupied"] = static_cast<long long>(occupied);
+    try {
+        const auto result = pools.CheckNext(computed, occupied);
+        report["verdict"] = result == KVStepAvailability::Writable ? "writable" :
+                            result == KVStepAvailability::Busy ? "busy" : "exceeded";
+    } catch (const std::logic_error &error) {
+        report["verdict"] = error.what();
+    }
+}
+
+/**
  * 直接向公共试算函数提供不同页池和共享来源。每项都核实返回顺序、原始引用及容量。
  * @param mode 本次独立缺口、持有者或非法输入场景。
  * @param report 记录实际名单，非法输入场景仅记录拒绝原因。
@@ -119,7 +150,6 @@ void CheckFlow(const std::string &mode, json11::Json::object &report, Control co
     constexpr size_t world = 4;
     const uint32_t victim = priority ? 1 : 2;
     uint32_t releases = 0, resumes = 0, batches = 0;
-    bool cancel = false;
     std::map<uint32_t, RequestKey> live;
     std::map<uint32_t, std::vector<uint32_t>> tokens;
     std::set<uint32_t> finished;
@@ -188,25 +218,28 @@ void CheckFlow(const std::string &mode, json11::Json::object &report, Control co
     GenerationOptions options;
     options.maxNewTokens = 2;
     GenerationEvents events;
-    events.cancelled = [&](uint32_t) { return cancel; };
     events.token = [&](uint32_t id, uint32_t token, const auto &) { tokens[id].push_back(token); };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
-        Require(!live.count(id) && finished.insert(id).second && result.tokenIds == tokens[id] &&
-                (cancel ? result.finishReason == "cancelled" : error.empty() && result.finishReason == "length"),
+        Require(!live.count(id) && finished.insert(id).second && result.tokenIds == tokens[id],
                 "incorrect delivery after KV exhaustion");
+        if (alone && id == 1) {
+            Require(result.admitted && result.finishReason == "error" &&
+                    error == "next generation step exceeds resident KV capacity", "wrong growth diagnosis");
+            report["failure"] = error;
+        } else Require(error.empty() && result.finishReason == "length", "unexpected request error");
     };
     session.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(alone ? 128 : 384, 6),
                     options, RequestPriority(priority ? "7" : "0"));
     session.Advance(events);
     if (alone) {
-        std::string failure;
-        try { session.Advance(events); } catch (const std::runtime_error &error) { failure = error.what(); }
-        Require(failure == "no viable generation under confirmed KV capacity" && session.RunningCount() == 1 &&
-                live.size() == 1 && batches == 1 && !releases, "infeasible plan changed allocation");
-        report["failure"] = failure;
-        cancel = true;
+        options.maxNewTokens = 1;
+        session.Enqueue(3, "30112233445546778899aabbccddeeff", {6}, options);
         session.Advance(events);
-        Require(finished.size() == 1 && tokens[1] == std::vector<uint32_t>{9}, "could not cancel retained request");
+        Require(!session.RunningCount() && session.NextWaiting() == 3 && finished.count(1) &&
+                live.empty() && batches == 1 && !releases && tokens[1] == std::vector<uint32_t>{9},
+                "infeasible plan preempted or lost the admitted request");
+        session.Advance(events);
+        Require(finished.size() == 2 && tokens[3] == std::vector<uint32_t>{25}, "capacity failure leaked to peer");
     } else {
         session.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(384, 6), options);
         session.Advance(events);

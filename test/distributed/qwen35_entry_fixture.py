@@ -18,6 +18,31 @@ def send(channel, message):
     channel.sendall(struct.pack("!I", len(data)) + data)
 
 
+def growth_response(channel, name, report, cache, data):
+    """/**
+     * 模拟已交付部分 Token 的常驻页增长错误，保留真实消息标识供会话核对。
+     * @param channel 本次会话连接。
+     * @param name 用例目录名，指定所需的单处证据破坏。
+     * @param report 协调器与参与卡身份。
+     * @param cache 各卡已完成清理时的零占用证据。
+     * @param data 会话发送的原始请求。
+     */"""
+    mode = name.removeprefix("resident_growth_")
+    steps = [dict(token_id=7), dict(token_id=8)] if mode == "stream" else [dict(token_id=7)]
+    if data.get("stream_tokens"):
+        for index, step in enumerate(steps):
+            send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=index, **step))
+    result = dict(report, event="result", status="FAIL", cancelled=False, reusable=True, admitted=True,
+                  id=data["id"], uuid=data["uuid"], steps=steps, request=data["request"], finish_reason="error",
+                  cache_after_error=cache, error="next generation step exceeds resident KV capacity")
+    changes = dict(waiting=dict(admitted=False), no_steps=dict(steps=[]), flag=dict(cancelled=True),
+                   wrong_request=dict(request={}), wrong_reason=dict(finish_reason="length"),
+                   new_output=dict(token_ids=[7]), bad_token=dict(steps=[dict(token_id=True)]),
+                   active=dict(cache_after_error=[dict(cache[0], active=True), *cache[1:]]))
+    result.update(changes.get(mode, {}))
+    send(channel, result)
+
+
 def deadline_responses(channel, model, report, cache, receive, reader):
     """/**
      * 检查原始外层时限和取消帧，模拟到期回执，再用同一连接交付下一次生成。
@@ -272,6 +297,9 @@ def serve(args, report):
                     return
                 if case.startswith("resident_"):
                     (Path(args["--model"]) / f'frame-{data["id"]}.json').write_text(json.dumps(data))
+                    if case.startswith("resident_growth_") and data["id"] == 1:
+                        growth_response(channel, case, report, cache, data)
+                        continue
                     if case == "resident_bad_result":
                         report["workers"][-1]["rank"] = True
                     if case == "resident_short_result":

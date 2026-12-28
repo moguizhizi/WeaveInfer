@@ -2213,6 +2213,15 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         report["reaped"] = true;
         return;
     }
+    if (caseName.rfind("kv_progress_", 0) == 0) {
+        Require(options.controlOnly, "KV progress checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "per-rank KV occupancy and one input position; no tensor output";
+        preemption_check::CheckProgress(caseName.substr(std::string("kv_progress_").size()), report);
+        Require(OpenFdCount() == baseline, "KV progress check leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("kv_preempt_", 0) == 0) {
         Require(options.controlOnly, "preemption checks require control-only");
         const int baseline = OpenFdCount();

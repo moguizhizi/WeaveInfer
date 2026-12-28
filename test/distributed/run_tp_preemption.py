@@ -20,7 +20,7 @@ EXPECTED.update(
     overflow=dict(rejected="KV preemption credit overflow"),
     flow_fcfs=dict(victim=2, resumes=1, tokens_1=[9, 10], tokens_2=[17, 18]),
     flow_priority=dict(victim=1, resumes=1, tokens_1=[9, 10], tokens_2=[17, 18]),
-    flow_alone=dict(failure="no viable generation under confirmed KV capacity", tokens_1=[9]),
+    flow_alone=dict(failure="next generation step exceeds resident KV capacity", tokens_1=[9], tokens_3=[25]),
     flow_incomplete=dict(victim=2, failure="rank=3 invalid executor progress or usage"),
 )
 BAD = {

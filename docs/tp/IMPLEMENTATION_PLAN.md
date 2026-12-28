@@ -2087,3 +2087,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 通信线程](../../src/distributed/process_group.cpp)在上一节的短请求诊断开启时，按连接记录已发出的控制帧类型、区间、字节数、进程与序号。诊断不传输激活或逐层等待回执。退出帧不参与核对。
 - [C++ Worker](../../tools/src/tp_sum_trace.h)按前向指令绑定[线程内的记录流](../../src/distributed/worker_forward_trace.h)，与归约记录一同落盘。[Qwen3 的 CUDA C++ 执行器](../../src/distributed/qwen3_layer.cu)记录各层的实际提交顺序，[Qwen3.5 的 C++ 执行器](../../src/distributed/qwen35_executor.cpp)复用混合注意力前向的层序。提交记录不能单独证明设备计算成功。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--forward-plan-only`，加 `--fixtures-only` 运行[合成证据检查](../../project/TODO.md#tp-04m2a)。设备模式按上一节分别指定 [Qwen3](../../project/TODO.md#tp-04m2b) 或 [Qwen3.5](../../project/TODO.md#tp-04m2c) 模型目录、已有构建目录和架构。[Python 检查器](../../test/distributed/run_forward_plan.py)先检查归约张量和生成结果，再按各卡指令序号核对三次前向，允许跨卡日志交错。额外逐层指令、区间不符或层序不完整均失败。该检查限于双卡单请求 Eager，不能替代混合批次或计算图验收。
+
+<a id="linear-limit"></a>
+
+### 7.52 Qwen3.5 稠密线性注意力分片检查
+
+- [C++ 配置解析](../../src/distributed/qwen35_config.cpp)校验 V 头能否按 K 头分组。[C++ 本卡分片器](../../src/distributed/qwen35_checkpoint.cpp)在读取文件索引之前核对 TP 规模，计算各卡首尾边界，检查本卡至少取得一个完整 K 头和对应的全部 V 头。常规加载和启动预读都先做这项检查。协调器按同一规则核对已加载的各卡权重回执，不增加卡间等待。
+- [Python 专项](../../test/distributed/run_linear_limit.py)经[后台启动器](../../test/distributed/launch_qwen35_process.sh)使用 `--linear-limit-only`。添加 `--fixtures-only` 检查[合成证据](../../project/TODO.md#tp-04c3b1)。指定已有构建目录 `--build` 则调用 [C++ 主机读取器](../../test/distributed/qwen35_weight_check.cpp)检查[双卡各自的拒绝顺序](../../project/TODO.md#tp-04c3b2)。另加 `--architecture` 后，使用[正式生成入口](../../tools/src/tp_generate.cpp)验证[整组拒绝](../../project/TODO.md#tp-04c3b3)，无需下载模型。
+- 负向夹具同时提供非法分组和损坏的分片索引，必须先报告实际 TP 规模、K 头数与分组原因。合法的等分和非均分读取继续通过 `--partition-only` 对照手工区间和源文件字节。

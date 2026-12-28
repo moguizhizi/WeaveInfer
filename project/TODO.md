@@ -339,7 +339,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C2a2](#tp-04c2a2) | 普通 TP 的 FP16 输出投影与残差算子 | 已接正式算子和检查入口 | 待编译及 GPU 检查 | 未验收 | 逐卡对照完整矩阵乘和残差，覆盖 TP2 与 TP4 不等宽输入、单步与多位置 |
 | [TP-04C3](#tp-04c3) | [15.3 普通 TP 的线性注意力层权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-layout) | 已按本卡 K、V 分组读取投影并计算卷积和递归容量 | 待验证 | 未验收 | 组内卡数不超过 K 头数时，核对投影、门控、卷积通道、递归参数、归一化副本和输出投影列 |
 | [TP-04C3a](#tp-04c3a) | [15.3 线性注意力输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-linear-attention-layout) | 已接线性输出的进程 TP 求和与残差 | 待多卡整层对照 | 未验收 | 相同输入和初始状态下，将各卡合并后的输出与单卡完整输出投影对照 |
-| [TP-04C3b](#tp-04c3b) | [15.3 线性注意力的 TP 规模与分片检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-tp-limit) | 已接 K 头数量限制与范围检查，正式多卡入口待接入 | 待验证 | 未验收 | 检查合法分片能通过，组内卡数超过 K 头数或分片无效时在加载权重前拒绝并说明原因 |
+| [TP-04C3b](#tp-04c3b) | [15.3 线性注意力的 TP 规模与分片检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-tp-limit) | 已接正式预读、加载前检查与回执核对 | 待编译及验证 | 未验收 | 检查合法分片能通过，组内卡数超过 K 头数或分片无效时在加载权重前拒绝并说明原因 |
+| [TP-04C3b1](#tp-04c3b1) | [加载拒绝诊断判定](../docs/tp/IMPLEMENTATION_PLAN.md#linear-limit) | Python 构造冲突配置与错误回执 | 24/24 通过 | 验收成功 | 仅验证合成证据和判定逻辑 |
+| [TP-04C3b2](#tp-04c3b2) | [权重索引解析前的分片检查](../docs/tp/IMPLEMENTATION_PLAN.md#linear-limit) | 已接主机普通读取与启动预读 | 待 C++ 检查 | 未验收 | 两个 Rank 均优先报告分片错误，正常与变异分片另由投影专项核对 |
+| [TP-04C3b3](#tp-04c3b3) | [正式双卡入口拒绝非法线性分组](../docs/tp/IMPLEMENTATION_PLAN.md#linear-limit) | 已接两种失败配置 | 待 TP2 设备检查 | 未验收 | 核对组内身份、错误原因、禁止发布、权重未读和失败退出 |
 | [TP-04C3c](#tp-04c3c) | [线性注意力支持 TP 规模超过 K 头数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-large-tp) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估更大 TP 规模下的头分配与计算方式，单独验证正确性和开销 |
 | [TP-04C4](#tp-04c4) | [15.4 普通 TP 的稠密 MLP 权重切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已接 Gate、Up 配对行、Down 列和本卡中间层宽度 | 待验证 | 未验收 | 对照原始权重核对 Gate、Up 输出行与 Down 输入列同卡同序，所有通道完整覆盖且无重叠 |
 | [TP-04C4a](#tp-04c4a) | [15.4 本卡 Gate、Up 融合计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mlp-layout) | 已确认支持合并存储和融合计算，待实现 | 待验证 | 未验收 | 核实实际执行融合路径，逐通道对照独立投影与门控计算结果 |
@@ -1988,6 +1991,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c3b"></a>
 
 **TP-04C3b｜线性注意力的 TP 规模与分片检查**　2026-12-26 用户确认[进程后端首版限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#linear-attention-tp-limit)。按[图 92](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-config-parsing)核对加载前检查。组内卡数小于或等于 K 头数且分片合法时应通过。卡数超限、某卡未分到完整 K 头或头分配不匹配时，应在加载权重前拒绝，报告 TP 规模、该层 K 头数及原因。核对失败组未报告就绪，未通过复制 K 头绕过检查。
+
+<a id="tp-04c3b1"></a>
+
+**TP-04C3b1｜加载拒绝诊断判定**　2026-12-28 [Python 专项](../test/distributed/run_linear_limit.py) 20261228T072507Z_linear_limit_5ed198e0，核对错误码、作用域、Rank、配置、清理结果及负向对照。另有 292 项兼容模拟，未执行原生程序。
+
+<a id="tp-04c3b2"></a>
+
+**TP-04C3b2｜权重索引解析前的分片检查**　主机检查器使用损坏的索引和非法配置，逐卡验证先报分片错误。原有 [TP2/TP4 分片专项](../test/distributed/run_qwen35_partition.py)另核对合法边界、非均分及人为偏移的 K/V 分片。
+
+<a id="tp-04c3b3"></a>
+
+**TP-04C3b3｜正式双卡入口拒绝非法线性分组**　从正式生成命令启动两个 Worker，检查 TP2 超过一个 K 头、两个 K 头无法均分三个 V 头两种场景。退出信号、缺卡、权重读取、错误发布或重试均不能认作正确拒绝。
 
 <a id="tp-04c3c"></a>
 

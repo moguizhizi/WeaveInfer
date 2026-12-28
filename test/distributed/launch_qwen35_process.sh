@@ -149,6 +149,10 @@ elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
     runner=run_http_admission.py
+elif [[ ${1:-} == --tp-recompute-only ]]; then
+    shift
+    name=tp_recompute
+    runner=run_tp_recompute.py
 elif [[ ${1:-} == --deadline-only ]]; then
     shift
     name=request_deadline

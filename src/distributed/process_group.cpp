@@ -574,8 +574,10 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
             const auto &worker = context.workers[i];
             bool exited = HasExited(worker, fds[size + i].revents);
             if (fds[i].revents) {
+                bool complete = false;
                 try {
-                    if (pending[i].Read(worker.fd, messages[i], limit)) {
+                    complete = pending[i].Read(worker.fd, messages[i], limit);
+                    if (complete) {
                         if (worker.tail && worker.tail->Consume(messages[i])) {
                             pending[i] = PendingFrame{};
                         } else if (paired) {
@@ -598,13 +600,13 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                     throw;
                 } catch (const std::exception &error) {
                     // 子进程退出时 socket 可比 pidfd 先就绪，保留真实退出码。
-                    if (fds[i].revents & POLLHUP) {
-                        if (!exited) {
-                            pollfd process{worker.pidfd, POLLIN, 0};
-                            if (poll(&process, 1, 10) > 0) exited = HasExited(worker, process.revents);
-                        }
-                        if (exited && !pending[i].header.empty()) ThrowWorkerExited(worker, context);
+                    if (!complete && !exited && (fds[i].revents & POLLHUP)) {
+                        pollfd process{worker.pidfd, POLLIN, 0};
+                        if (poll(&process, 1, 10) > 0) exited = HasExited(worker, process.revents);
                     }
+                    // 读完头部就会清空 header，正文断在最后一个字节时仍须保留退出身份。
+                    // 完整帧的语义错误已经有更精确的诊断，不能用随后退出的状态覆盖。
+                    if (exited && !complete) ThrowWorkerExited(worker, context);
                     throw std::runtime_error("rank " + std::to_string(worker.rank) + ": " + error.what());
                 }
             }

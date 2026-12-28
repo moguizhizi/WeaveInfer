@@ -25,6 +25,7 @@ struct DenseConfig {
     double normEps{};       ///< RMSNorm 防止除零的正数，缺省值与同版本前向一致。
     double theta{};         ///< RoPE 频率基数。
     double rotaryFactor{};  ///< 全注意力每个头中参与旋转的维度比例。
+    bool mtp{};             ///< 仅显式加载且配置确认一层稠密预测网络时启用，独立于主模型层序列。
     uint32_t rotaryDim{};   ///< 实际旋转通道数，正偶数。
     std::string ropeType;   ///< 同版模型支持的 default、linear 或 dynamic。
     double ropeScale{};     ///< 位置缩放因子，默认 1。

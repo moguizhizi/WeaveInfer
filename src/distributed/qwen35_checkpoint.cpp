@@ -146,9 +146,17 @@ void PlanSources(DenseLayout &layout) {
     const std::vector<Slice> qkv{Channels(keys, c.keyDim), Channels(keys, c.keyDim, kWidth),
                                  Channels(values, c.valueDim, 2 * kWidth)};
     const auto h = c.hidden;
-    for (size_t i = 0; i < c.layers.size(); ++i) {
-        const auto layer = layout.prefix + "layers." + std::to_string(i) + ".";
-        const bool full = c.layers[i] == 'F';
+    if (c.mtp) {
+        // 每卡从完整词向量和主模型隐藏态开始。预测层的 Q/K/V、MLP 按本卡全注意力规则切分。
+        Add(layout, "mtp.fc.weight", {h, 2 * h});
+        Add(layout, "mtp.pre_fc_norm_embedding.weight", {h});
+        Add(layout, "mtp.pre_fc_norm_hidden.weight", {h});
+        Add(layout, "mtp.norm.weight", {h});
+    }
+    for (size_t i = 0; i < c.layers.size() + size_t(c.mtp); ++i) {
+        const bool draft = i == c.layers.size();
+        const auto layer = draft ? "mtp.layers.0." : layout.prefix + "layers." + std::to_string(i) + ".";
+        const bool full = draft || c.layers[i] == 'F';
 
         Add(layout, layer + "input_layernorm.weight", {h});
         Add(layout, layer + "post_attention_layernorm.weight", {h});
@@ -214,22 +222,30 @@ void VisitTargets(const DenseLayout &layout, Visitor visit) {
     const std::string root = "model.language_model.";
     auto add = [&](const std::string &name, std::vector<std::string> parts = std::vector<std::string>{},
                    bool fp32 = false, bool hostNorm = false) {
-        const bool head = name == "lm_head.weight";
+        const bool absolute = name == "lm_head.weight" || name.rfind("mtp.", 0) == 0;
         if (parts.empty()) parts.push_back(name);
-        if (!head) for (auto &part : parts) part = layout.prefix + part;
-        visit(head ? name : root + name, parts, fp32, hostNorm);
+        if (!absolute) for (auto &part : parts) part = layout.prefix + part;
+        visit(absolute ? name : root + name, parts, fp32, hostNorm);
     };
 
     add("embed_tokens.weight");
     if (layout.output == "lm_head.weight") add(layout.output);
     add("norm.weight", {}, true, true);
-    for (size_t i = 0; i < layout.config.layers.size(); ++i) {
-        const auto base = "layers." + std::to_string(i) + ".";
+    if (layout.config.mtp) {
+        add("mtp.fc.weight");
+        add("mtp.pre_fc_norm_embedding.weight", {}, true, true);
+        add("mtp.pre_fc_norm_hidden.weight", {}, true, true);
+        add("mtp.norm.weight", {}, true, true);
+    }
+    const auto layers = layout.config.layers.size();
+    for (size_t i = 0; i < layers + size_t(layout.config.mtp); ++i) {
+        const bool draft = i == layers;
+        const auto base = draft ? "mtp.layers.0." : "layers." + std::to_string(i) + ".";
         add(base + "input_layernorm.weight", {}, true, true);
         add(base + "post_attention_layernorm.weight", {}, true, true);
         add(base + "mlp.gateup_proj.weight", {base + "mlp.gate_proj.weight", base + "mlp.up_proj.weight"});
         add(base + "mlp.down_proj.weight");
-        if (layout.config.layers[i] == 'F') {
+        if (draft || layout.config.layers[i] == 'F') {
             const auto a = base + "self_attn.";
             add(a + "mergeqkv.weight", {a + "q_proj.weight", a + "k_proj.weight", a + "v_proj.weight"});
             add(a + "q_norm.weight", {}, true, true);
@@ -440,7 +456,7 @@ ModelInfo BuildPlan(const LoadParams &p, DenseLayout &layout, const std::functio
     for (const auto &entry : index.sources) {
         const auto &name = entry.first;
         if (name.rfind(next.prefix + "layers.", 0) == 0 || name == "lm_head.bias" ||
-            name == next.prefix + "norm.bias")
+            name == next.prefix + "norm.bias" || (c.mtp && name.rfind("mtp.", 0) == 0))
             Require(next.tensors.count(name), "unsupported Qwen3.5 text tensor: " + name);
     }
     PlanTargets(next);
@@ -508,6 +524,16 @@ DenseReader PrepareDense(const LoadParams &hint) {
                 Require(Stamp(path) == identity, "checkpoint changed during worker startup: " + path.string());
         };
         startup.layout.verifySources();
+        if (bool(p.options.mtp) != startup.layout.config.mtp) {
+            // 进程启动时可能只知道目录。按正式加载指令重建目标，保留同一版本的已预读主干分片。
+            DenseLayout complete;
+            startup.info = ReadPlan(p, complete);
+            startup.layout.verifySources();
+            complete.verifySources = std::move(startup.layout.verifySources);
+            for (auto &part : startup.layout.prepared)
+                if (complete.sources.count(part.first)) complete.prepared.emplace(part.first, std::move(part.second));
+            startup.layout = std::move(complete);
+        }
         startup.info.capacity = p.limits;
         layout = std::move(startup.layout);
         TracePreparation(layout, "accepted");
@@ -521,7 +547,9 @@ void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &d
             devices.size() == replies.size(), "incomplete TP weight reports");
     const auto loaded = std::find_if(replies.begin(), replies.end(), [](const auto &r) { return r.has_value(); });
     if (loaded == replies.end()) return;
-    const auto config = ReadDenseConfig({cmd.modelDir, cmd.modelType});
+    LoadParams expectedLoad{cmd.modelDir, cmd.modelType};
+    expectedLoad.options.mtp = cmd.mtp;
+    const auto config = ReadDenseConfig(expectedLoad);
     // 文本前缀和可选的独立输出头由文件决定，必须整组一致。其余名称和全部范围独立推导。
     const auto &first = loaded->value().weights;
     auto contains = [&](const std::string &name) {

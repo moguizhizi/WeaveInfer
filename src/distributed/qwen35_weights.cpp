@@ -43,6 +43,7 @@ void Configure(Qwen3_5Model &model, const DenseLayout &layout) {
     };
     w.AddDict("model_type", "qwen3_5");
     number("num_hidden_layers", c.layers.size());
+    if (c.mtp) number("mtp_num_hidden_layers", 1);
     number("hidden_size", c.hidden);
     number("intermediate_size", local.mlp.count);
     number("vocab_size", c.vocab);

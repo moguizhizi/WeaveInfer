@@ -855,7 +855,8 @@ def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     devices = [int(d) for d in args["--devices"].split(",")]
-    moe = Path(args["--model"]).name.startswith("resident_moe_")
+    moe = Path(args["--model"]).name.startswith(
+        ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_"))
     target = "qwen3_5_moe" if moe else "qwen3_5"
     if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")

@@ -22,10 +22,13 @@ FAILURES = {
 CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", *FAILURES))
 
 
-def factory(directory, tp, *extra):
-    """/** 由正式解析器启动本地 FP16 稠密模拟模型，保持嵌套文本配置与设备选择。 */"""
-    (directory / "config.json").write_text(json.dumps(
-        dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15))))
+def factory(directory, tp, *extra, moe=False):
+    """/** 由正式解析器启动本地 FP16 模拟模型，保持嵌套文本配置与设备选择。 */"""
+    data = dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15))
+    if moe:
+        from run_qwen35_moe_entry import config
+        data = config("run")
+    (directory / "config.json").write_text(json.dumps(data))
     binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
     args = make_normal_parser("process").parse_args([
         str(directory), "--tp-backend", "process", "--tp", str(tp), "--tp-binary", str(binary),

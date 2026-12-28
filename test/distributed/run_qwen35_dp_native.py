@@ -74,14 +74,14 @@ def batch_evidence(directory, log, vocab, tokenizer, row):
         raise ValueError(f"missing sample: {error}") from error
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, moe=False):
     """/** 用正式模型工厂独立启动两个进程组。只在生成用例中开启逐步采样记录，不请求逐行回传。 */"""
     del peer
     tp = int(row["case"][-1])
     generate = row["case"].startswith("batch_")
     build = args.build.resolve()
     model = args.model.resolve()
-    row["backend"] = f"process/DP2/TP{tp}/eager"
+    row["backend"] = f"process/DP2/TP{tp}/eager" + ("/MoE" if moe else "")
     config = make_normal_parser("process").parse_args([
         str(model), "--tp-backend", "process", "--dp", "2", "--tp", str(tp),
         "--tp-output", str(directory), "--tp-binary", str(build / "weaveinfer_tp_generate"),
@@ -95,7 +95,7 @@ def probe(args, directory, row, *, peer=False):
         if generate:
             os.environ[SAMPLE_DIR] = str(directory / "samples")
         with make_normal_llm_model(config) as pool:
-            check_pool(pool, 2, tp, "load", row)
+            check_pool(pool, 2, tp, "load", row, moe=moe)
             text = dict(text_config(pool.config))
             text.setdefault("tie_word_embeddings", pool.config.get("tie_word_embeddings", False))
             tokenizer = pool.hf_tokenizer
@@ -104,16 +104,16 @@ def probe(args, directory, row, *, peer=False):
                 for group, replica in zip(replicas, pool.replicas, strict=True):
                     group["samples"] = replica.session.environment[SAMPLE_DIR]
                 require(len({r["samples"] for r in replicas}) == 2, "shared sample directory")
-                collect(pool, replicas, row)
+                collect(pool, replicas, row, text["vocab_size"])
         require(pool.state == "closed" and all(r.session.process_group_reaped for r in pool.replicas),
                 "missing process group cleanup")
     return tp, text, tokenizer
 
 
-def collect(pool, replicas, row):
+def collect(pool, replicas, row, vocab):
     """/** 先并发运行四个请求，按实际归属记录，再交替单独运行完全相同的输入核对同卡结果。 */"""
     barrier = threading.Barrier(4, timeout=15)
-    requests = row["requests"] = [dict(token_ids=[3 + i + j % 23 for j in range(257 + 16 * i)], max_new_tokens=8,
+    requests = row["requests"] = [dict(token_ids=[(3 + i + j % 23) % vocab for j in range(257 + 16 * i)], max_new_tokens=8,
                                        seed=0, temperature=0, top_k=0, top_p=1, eos_token_ids=[]) for i in range(4)]
 
     def run(request, parallel):
@@ -148,10 +148,15 @@ def collect(pool, replicas, row):
             "residual DP load")
 
 
-def verify(directory, tp, text, tokenizer, row):
+def verify(directory, tp, text, tokenizer, row, *, moe=False):
     """/** 保留每张卡的范围和每个副本的独立结论，全部成功才允许该用例通过。 */"""
     logs = [(Path(group["output"]) / "native.stderr.log").read_text() for group in row["groups"]]
-    partitions(logs, tp, text["vocab_size"], text["hidden_size"], text.get("tie_word_embeddings", False), row)
+    if moe:
+        # MoE 的单卡加载报告按专家压缩，不使用稠密 TP 专属的词表诊断日志。
+        require(tp == 1 and len(logs) == 2 and text["vocab_size"] == 16 and text["num_experts"] == 7,
+                "wrong MoE test model")
+    else:
+        partitions(logs, tp, text["vocab_size"], text["hidden_size"], text.get("tie_word_embeddings", False), row)
     if row["case"].startswith("batch_"):
         for rank, group in enumerate(row["groups"]):
             root = Path(group["samples"])

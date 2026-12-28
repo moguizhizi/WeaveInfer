@@ -2816,3 +2816,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [进程组](../../src/distributed/process_group.cpp) 沿用 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`。在绑定或归还获得确认后记录内部 UUID、代次、归属卡和资源数。整批核对后按指令序号记录各卡通信行数、本地请求数、输入起止位置、生成步和实际页数，包含零请求的参与卡。
 - C++ [Worker](../../src/distributed/executor_worker.cpp) 沿用 `WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR` 保存 CUDA C++ 实际采样行。普通 TP 仅根卡保存，EP 各卡在文件名中附带物理 Rank，避免本地上下文编号重叠。默认不开启诊断。NCCL 专家通信、采样及回执协议不变。
 - Python [判读入口](../../test/distributed/run_expert_native.py) 选择 `--expert-native-only`。模拟模式检查判读器。设备模式使用已有构建和微型权重，EP2、EP4 分别验证 load 与 round_robin。通过正式工厂并发提交两个跨页输入，再在原组逐个独立运行。核对批次确实跨卡、空闲卡参与、占用和释放、上下文隔离、流式及最终 Token。按请求使用 exact、top5、top5_near_tie 三级判定。设备实测和性能验证分别保留。
+
+<a id="tp-moe-rejection"></a>
+
+### 7.137 Qwen3.5 MoE 单卡批内输入拒绝
+
+- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)沿用 Worker 允许的单卡普通批次范围。仅 Prefill 超出提示词或分块上限时逐项拒绝，回报原有槽和页。原始偏移、身份、代次、完成位置和采样步仍须逐项核对，失败时整批不提交。
+- CUDA C++ 前向与采样继续使用原实现。仅有效项按紧凑偏移传给本卡缓存和设备，回执按原计划顺序交付。单卡全拒绝不提交设备计算。多卡专家组禁止独立删行，空载卡仍参加必要通信。
+- [C++ 进程组检查](../../test/distributed/input_rejection_check.cpp)复用正式批次和查询接口。[Python 检查](../../test/distributed/run_qwen35_moe_rejection.py)通过后台入口 `--qwen35-moe-rejection-only` 生成小模型，逐请求对照独立标量参考并保留三级判读。模拟 19 项与单卡 6 项分别记录在 [TP-04B10f](../../project/TODO.md#tp-04b10f) 和 [TP-04B10g](../../project/TODO.md#tp-04b10g)。

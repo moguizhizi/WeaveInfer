@@ -867,7 +867,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S26D](#tp-04s26d) | [13.5.4 缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-consistency) | 已接稠密单卡和普通 TP 各层页和快照一致性检查 | 待编译及 GPU 验证 | 未验收 | 仅复用各参与卡均能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
 | [TP-04S26E](#tp-04s26e) | [13.5.5 缓存恢复机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore) | 已接稠密单卡和普通 TP 失效回退与设备故障隔离 | 待编译及 GPU 验证 | 未验收 | 禁止使用部分恢复结果，安全清理本次恢复产生的状态后再回退或重算 |
 | [TP-04S26F](#tp-04s26f) | [13.5.6 缓存淘汰机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-eviction) | 已接稠密单卡和普通 TP 页池淘汰和失效索引清理 | 待编译及 GPU 验证 | 未验收 | 更新本卡索引，保留可完整恢复的位置，禁止命中失效位置。存储回收见 [TP-04S25](#tp-04s25) |
-| [TP-04S27](#tp-04s27) | [13.6 模型计算工作区的并发复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-workspace) | 已确认七条原则，待落实 | 待验证 | 未验收 | 各卡执行器按需管理工作区。同批请求可共享，并发读写冲突须隔离，确认设备访问结束后方可覆盖，不增加跨卡同步屏障 |
+| [TP-04S27](#tp-04s27) | [13.6 模型计算工作区的并发复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-workspace) | 已接[本卡多行分数工作区](../docs/tp/IMPLEMENTATION_PLAN.md#batch-workspace) | 待验证 | 未验收 | 真实并发写入与在途保护待设备验收，保留现有单批前向约束 |
+| [TP-04S27a](#tp-04s27a) | 工作区诊断记录判定 | Python | 10/10 | 验收成功 | 仅核对混排复用证据及反例 |
+| [TP-04S27b](#tp-04s27b) | 本卡工作区租约与容量 | C++ 主机检查已编写 | 待编译运行 10 例 | 未验收 | 核对末段、输出借用、区域隔离和扩容 |
+| [TP-04S27c](#tp-04s27c) | 单卡混排工作区复用与输出 | 已接单卡进程用例 | 待编译运行 | 未验收 | 两次多行拼接复用已确认的设备区域，各请求与单独执行对照 |
 | [TP-04S28](#tp-04s28) | [13.7 CUDA Graph 固定缓冲区的生命周期](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers) | 已确认六条原则，待落实 | 待验证 | 未验收 | 请求结束保留仍需回放的缓冲区，并发冲突须隔离。换址前使相关旧图失效，无使用者且设备访问结束后才释放 |
 | [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已接稠密 TP1 和普通 DP 选择副本前的 UUID 交接，旧协议仍需核对 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
 | [TP-04Ta](#tp-04ta) | [普通 DP 预约到会话的身份传递](../docs/tp/IMPLEMENTATION_PLAN.md#dp-identity) | 入口、选卡、排队与并发会话已接入 | 20/20 后台模拟通过 | 验收成功 | Python 正式工厂及套接字模拟，含撤销、取消、外部 ID 复用和日志，不含设备 |
@@ -4269,6 +4272,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s27"></a>
 
 **TP-04S27｜模型计算工作区的并发复用**　2026-12-24 用户确认[工作区复用的七条原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-workspace)。按[图 90](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-workspace)核对 A、B 合批时共用一次批量计算的工作区，并发任务 C 的写入不影响该批次的输出。延迟区域 0 的最后一次 GPU 访问，确认任务 D 不能提前覆盖该区域。访问结束后，D 可在无其他依赖时复用区域 0，无需等待 C 或其他卡。
+
+<a id="tp-04s27a"></a>
+
+**TP-04S27a｜混排证据**　后台 --forward-completion-only --fixtures-only 在 20261228T120720Z_forward_completion_e4b76373 核对 25 份模拟记录，含 10 个工作区用例。缺失、多余、错误首行或复用标记均须拒绝。
+
+<a id="tp-04s27b"></a>
+
+**TP-04S27b｜区域持有者**　--forward-completion-only 的主机模式使用已有 C++ 产物。工作区用例覆盖串行复用、并发隔离、末段持有、输出别名、旧弱引用、最小匹配、空闲区回收、申请失败、各卡独立和预算边界。
+
+<a id="tp-04s27c"></a>
+
+**TP-04S27c｜设备复用**　--batch-only 设备模式在正式混排与独立对照基础上复核多行工作区。首次拼接后结束一个请求，下一次多行拼接时新请求已加入，仍应复用原存储并逐请求核对生成结果。
 
 <a id="tp-04s28"></a>
 

@@ -2366,3 +2366,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每次初始化绑定独占槽。前缀重试先核实旧槽的使用已结束，再换上下文。恢复或首次前向才按需申请 FP16 张量，逐层核对窗口和矩阵的实际占用，分别与本卡单槽预算比对。公共 KV 页池继续负责物理页。收尾确认设备访问结束后解除页引用，销毁本代张量，复用槽号与主机描述符容器容量。设备内存交还原分配器，未承诺复用相同地址。
 - [进程前向入口](../../src/models/qwen3_5.cpp)用 C++ 借用槽内逐层描述符，沿用 CUDA C++ 算子。状态槽不新增跨卡通信。未改变线程后端入口、MoE 实现或公共协议。
 - [Python 检查器](../../test/distributed/run_page_ownership.py)核对每张卡两槽交替、前缀恢复进度和剩余占用。模拟证据见 [TP-04S18a](../../project/TODO.md#tp-04s18a)。[正式设备用例](../../test/distributed/request_references_check.cpp)通过 C++ 进程组执行，以[逐请求生成对照](../../test/distributed/run_request_references.py)和首次归还记录共同验证 [TP-04S18b](../../project/TODO.md#tp-04s18b)。跨卡延迟场景单独保留。
+
+<a id="batch-workspace"></a>
+
+### 7.84 多行采样分数的本卡工作区
+
+- [C++ 工作区](../../src/distributed/batch_workspace.h)在执行器内按容量选择最小可用区域。每次借用独立计数，旧弱引用不能访问新批次。需要增长时只回收空闲区域，仍超预算则本次不提交。独占提交线程管理区域，消费者可持有输出别名。
+- [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)按启动时已预留的最大采样行数限制总容量。多行结果按本卡词表宽度拼成 FP32 矩阵，在准备 KV 页前取得区域，首行产生后按需申请设备存储。CUDA Runtime 在当前流内逐行复制。单行沿用模型直接输出，中间 Prefill 不占拼接区。
+- 末段提交持有区域至执行流确认，输出视图持有至[公共 Worker](../../src/distributed/executor_worker.cpp)完成必要的跨卡汇总和采样。取消或结束一条请求不会提前解除整批占用。卸载前核对访问已结束。稠密前向仍按批串行提交，此项没有开启并发前向或改变 CUDA C++ 算子。
+- [主机用例](../../test/distributed/forward_completion_check.cpp)用 C++ 向量模拟设备存储，覆盖异步持有与非重叠写入。[Python 模拟检查](../../test/distributed/run_forward_completion.py)与[设备入口](../../test/distributed/run_qwen35_batch.py)共用记录判定。设备用例还需核对混排和独立执行的实际输出。验收按 [TP-04S27](../../project/TODO.md#tp-04s27) 分列。

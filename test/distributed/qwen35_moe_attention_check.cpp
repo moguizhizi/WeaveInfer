@@ -42,18 +42,19 @@ void Save(std::ofstream &file, const void *source, size_t elements) {
     file.write(reinterpret_cast<const char *>(host.data()), elements * 2);
 }
 
-/** 用两个上下文重放变长批次，保存输出和每条请求的完整有效 KV 历史。 */
-void Check() {
+/** 用两个上下文重放变长批次，保存输出和每条请求的有效 KV 历史或线性状态。 */
+void Check(bool linear) {
     RequireWorkerCuda(cudaSetDevice(0), "select attention device");
     const Qwen35MoeShardLoader loader("model", 0, 1);
     const Model model(loader, 0, nullptr, 2, SIZE_MAX, SIZE_MAX);
     const auto &c = model.Config();
-    if (c.hidden != 8 || c.kv != 1 || c.headDim != 4 || c.fullLayers != 1)
+    if (c.hidden != 8 || c.kv != 1 || c.headDim != 4 || c.fullLayers != 1 || c.linearLayers != 1)
         throw std::runtime_error("unexpected attention fixture dimensions");
     Cache cache(c, 0, 4, 16, 2, SIZE_MAX);
     BatchIndex index(cache, 16);
     RunBuffers gpu;
-    gpu.Init(FullBytes(c, 16));
+    const auto required = linear ? LinearBytes : FullBytes;
+    gpu.Init(required(c, 16));
     BatchItem slots[2]{};
     for (unsigned i = 0; i < 2; ++i) {
         slots[i].key.uuid[0] = i + 1;
@@ -92,13 +93,14 @@ void Check() {
         RequireWorkerCuda(cudaMemcpyAsync(gpu.input, x, rows * 16, cudaMemcpyHostToDevice, gpu.stream), "input rows");
         RequireWorkerCuda(cudaMemsetAsync(gpu.failure, 0, 4, gpu.stream), "reset failure");
         const auto run = [&](size_t bytes) {
-            FullForward(model, 1, index, gpu.blas, gpu.input, gpu.output, gpu.scratch, bytes, gpu.failure);
+            const auto forward = linear ? LinearForward : FullForward;
+            forward(model, linear ? 0 : 1, index, gpu.blas, gpu.input, gpu.output, gpu.scratch, bytes, gpu.failure);
         };
         try {
-            run(FullBytes(c, rows) - 1);
+            run(required(c, rows) - 1);
             throw std::runtime_error("accepted short scratch");
         } catch (const std::invalid_argument &) {}
-        run(FullBytes(c, rows));
+        run(required(c, rows));
         RequireWorkerCuda(cudaStreamSynchronize(gpu.stream), "attention completion");
         uint32_t failure;
         RequireWorkerCuda(cudaMemcpy(&failure, gpu.failure, 4, cudaMemcpyDeviceToHost), "read failure");
@@ -106,13 +108,20 @@ void Check() {
         Save(file, gpu.output, rows * 8);
 
         for (const auto &item : items) {
-            const auto kv = cache.KV(item, 0);
-            for (uint32_t j = 0; j < item.start + item.count; ++j) {
-                const auto row = [j](void *base, int page) {
-                    return static_cast<uint8_t *>(base) + (page * 4 + j % 4) * 8;
-                };
-                Save(file, row(kv.key, kv.keys.at(j / 4)), 4);
-                Save(file, row(kv.value, kv.values.at(j / 4)), 4);
+            if (linear) {
+                const auto view = cache.LinearState(item, 0);
+                const auto storage = Cache::Storage(c, 4, 1, 1);
+                Save(file, view.conv, storage.convolution / 2);
+                Save(file, view.state, storage.recurrent / 2);
+            } else {
+                const auto kv = cache.KV(item, 0);
+                for (uint32_t j = 0; j < item.start + item.count; ++j) {
+                    const auto row = [j](void *base, int page) {
+                        return static_cast<uint8_t *>(base) + (page * 4 + j % 4) * 8;
+                    };
+                    Save(file, row(kv.key, kv.keys.at(j / 4)), 4);
+                    Save(file, row(kv.value, kv.values.at(j / 4)), 4);
+                }
             }
             cache.Record(item);
         }
@@ -131,9 +140,11 @@ void Check() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
-        Check();
+        if (argc > 2 || (argc == 2 && std::string(argv[1]) != "linear"))
+            throw std::invalid_argument("expected optional linear mode");
+        Check(argc == 2);
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

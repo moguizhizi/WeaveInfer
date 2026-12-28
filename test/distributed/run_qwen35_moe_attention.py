@@ -36,13 +36,15 @@ def project(x, matrix):
     return [half(sum(a * b for a, b in zip(x, line))) for line in matrix]
 
 
-def weights(directory, name):
+def weights(directory, name, branch=".self_attn."):
     """/** 构造符号和行顺序均可区分的投影，数值在三种源精度上都能精确表示。 */"""
     setup(directory, "single")
     model = directory / "model"
     path = model / "config.json"
     config = json.loads(path.read_text())
     text = config["text_config"]
+    if name == "norm_epsilon":
+        text["rms_norm_eps"] = 0.001
     if name == "scaled":
         text["rope_scaling"] = {"rope_type": "linear", "factor": 2.0}
     if name == "full_rotary":
@@ -53,14 +55,17 @@ def weights(directory, name):
         blob = bytearray(path.read_bytes())
         end = 8 + struct.unpack_from("<Q", blob)[0]
         for key, spec in json.loads(blob[8:end]).items():
-            if ".self_attn." not in key:
+            if branch not in key:
                 continue
-            label = key.split(".self_attn.")[1].split(".")[0]
+            label = key.split(branch)[1].split(".")[0]
             shape = spec["shape"]
             serial = sum(map(ord, label))
             values = [((j * j * 3 + j * 7 + serial * (j + 1)) % 31 - 15) / 64
                       for j in range(math.prod(shape))]
-            result[label] = values if len(shape) == 1 else [values[i:i + 8] for i in range(0, len(values), 8)]
+            if name == "zero_keys" and label == "in_proj_qkv":
+                values[32:64] = [0] * 32
+            d = shape[-1]
+            result[label] = values if len(shape) == 1 else [values[i:i + d] for i in range(0, len(values), d)]
             dtype = spec["dtype"]
             fmt = {"BF16": "<f", "F32": "<f", "F16": "<e"}[dtype]
             lo, hi = spec["data_offsets"]
@@ -102,21 +107,21 @@ def full(x, history, w, name):
     return project(context, w["o_proj"])
 
 
-def build(directory, name):
+def build(directory, name, *, calculate=full, cases=SCHEDULES):
     """/** 固定请求内输入，改变同批顺序和切分位置时仍以同一连续历史为参照。 */"""
-    w = weights(directory, name)
+    w = weights(directory, name, ".self_attn." if calculate is full else ".linear_attn.")
     history = [[], []]
     expected, batches, inputs = [], [], []
     request_inputs, outputs = [[], []], [[], []]
-    for batch in SCHEDULES[name]:
+    for batch in cases[name]:
         batches.append(str(len(batch)) + " " + " ".join(f"{rid} {count}" for rid, count in batch))
         for rid, count in batch:
             for _ in range(count):
-                pos = len(history[rid])
+                pos = len(request_inputs[rid])
                 x = [((pos * 11 + d * 7 + 3 * rid + pos * d) % 23 - 11) / 16 for d in range(8)]
                 inputs.extend(x)
                 request_inputs[rid].append(x)
-                y = full(x, history[rid], w, name)
+                y = calculate(x, history[rid], w, name)
                 outputs[rid].extend(y)
                 expected.extend(y)
         for rid, _ in batch:
@@ -124,7 +129,7 @@ def build(directory, name):
                 expected.extend(entry)
     for rid, sequence in enumerate(request_inputs):
         isolated = []
-        single = [v for x in sequence for v in full(x, isolated, w, name)]
+        single = [v for x in sequence for v in calculate(x, isolated, w, name)]
         if single != outputs[rid] or isolated != history[rid]:
             raise ValueError("reference request history changed with batch order")
     (directory / "batches.txt").write_text("\n".join(batches) + "\n")
@@ -132,7 +137,7 @@ def build(directory, name):
     (directory / "expected.bin").write_bytes(struct.pack(f"<{len(expected)}e", *expected))
 
 
-def audit(directory, name, row):
+def audit(directory, name, row, *, cases=SCHEDULES):
     """/** 严格区分记录不全、非有限值和有效张量数值差异。 */"""
     expected = (directory / "expected.bin").read_bytes()
     actual = (directory / "observed.bin").read_bytes()
@@ -144,22 +149,22 @@ def audit(directory, name, row):
         raise ValueError("nonfinite MoE attention")
     threshold = 0.001
     count = sum(e > threshold for e in errors)
-    row.update(schedule=SCHEDULES[name], threshold=threshold, compared_elements=len(errors),
+    row.update(schedule=cases[name], threshold=threshold, compared_elements=len(errors),
                max_abs=max(errors), mean_abs=sum(errors) / len(errors), failed_elements=count,
                numeric_status="WARNING" if count else "PASS")
 
 
-def fixture(directory, case, row):
+def fixture(directory, case, row, *, calculate=full, cases=SCHEDULES):
     """/** 合成模式不调用 CUDA。异常记录必须被发现，数值超差须保留告警。 */"""
-    name = case if case in SCHEDULES else "reorder"
-    build(directory, name)
+    name = case if case in cases else "reorder"
+    build(directory, name, calculate=calculate, cases=cases)
     data = (directory / "expected.bin").read_bytes()
     changes = {"truncated": data[:-2], "extra": data + bytes(2),
                "nan": struct.pack("<e", math.nan) + data[2:], "infinite": data[:-2] + struct.pack("<e", math.inf),
                "output_changed": struct.pack("<e", 7) + data[2:], "cache_changed": data[:-2] + struct.pack("<e", 7)}
     (directory / "observed.bin").write_bytes(changes.get(case, data))
     try:
-        audit(directory, name, row)
+        audit(directory, name, row, cases=cases)
     except ValueError as e:
         if case not in INVALID:
             raise
@@ -169,17 +174,19 @@ def fixture(directory, case, row):
         raise ValueError("wrong attention verdict")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, calculate=full, cases=SCHEDULES):
     """/** 使用已有单卡检查程序，保存每个子进程的完整运行记录。 */"""
     name = row["case"]
-    build(directory, name)
+    build(directory, name, calculate=calculate, cases=cases)
     cmd = [str(args.build.resolve() / "weaveinfer_qwen35_moe_attention_check")]
+    if calculate is not full:
+        cmd.append("linear")
     row.update(command=shlex.join(cmd), cwd=str(directory))
     with (directory / "stdout.log").open("wb") as out, (directory / "stderr.log").open("wb") as err:
         with isolated_process(cmd, stdout=out, stderr=err, cwd=directory) as proc:
             row["pid"] = proc.pid
             row["exit"] = wait_case(proc, 120)
-    if row["exit"] or (directory / "stdout.log").read_text().strip() != f"attention rounds {len(SCHEDULES[name])}":
+    if row["exit"] or (directory / "stdout.log").read_text().strip() != f"attention rounds {len(cases[name])}":
         raise ValueError("MoE attention worker failure")
     return (name,)
 

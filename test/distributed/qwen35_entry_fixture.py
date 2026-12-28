@@ -344,7 +344,11 @@ def replace_workers(channel, root, report, ready, children, stack):
                 raise TimeoutError(name)
             time.sleep(0.01)
 
-    wait("trigger")
+    if mode == "probe":
+        if children[-1].wait(timeout=8) != -9:
+            raise RuntimeError("test worker did not exit as expected")
+    else:
+        wait("trigger")
     pid = os.getpid()
     if mode != "survivor":
         for child in children:
@@ -497,7 +501,7 @@ def serve(args, report, children, stack):
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
         send(channel, ready)
-        if case.startswith("resident_load_dp_wr_") and not case.endswith(("_no_ack", "_slow")):
+        if case.startswith("resident_load_dp_wr_") and not case.endswith(("_no_ack", "_slow", "_probe")):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_pair_"):
@@ -604,8 +608,12 @@ def serve(args, report, children, stack):
                     }.get(case, 256 if data["id"] == 2 else 0)
                     if case == "resident_prefix_absent":
                         result.pop("restored_tokens")
+                if case == "resident_load_dp_wr_probe" and data["request"].get("trace_top5"):
+                    top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
+                               candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
+                    result["steps"] = [dict(token_id=3, top5=top)]
                 send(channel, result)
-                if case == "resident_load_dp_wr_slow" and data["id"] == 1:
+                if case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") and data["id"] == 1:
                     replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 

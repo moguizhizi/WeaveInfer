@@ -622,10 +622,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L21m](#tp-04l21m) | [8.6.3 进入抢占评估的条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-progress) | 已接普通 TP 常驻页全体缺页试算，分层回载待补 | 待编译及主机与设备验证 | 未验收 | 正常归还和安全淘汰均不能恢复执行时进入评估，评估本身不改变请求状态 |
 | [TP-04L21n](#tp-04l21n) | [8.6.3 抢占无效时的原因检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已接[常驻页增长诊断](../docs/tp/IMPLEMENTATION_PLAN.md#kv-progress-check)及请求级收尾，异构池待补 | 待编译及主机和设备验证 | 未验收 | 区分暂时缺页、最低需求超过副本容量及资源异常 |
 | [TP-04L21n1](#tp-04l21n1) | 常驻页增长失败的会话回执 | Python 正式会话与模拟协调器 | 15/15 通过 | 验收成功 | 仅覆盖回执核实、流式进度、会话复用及错误隔离，不含 C++ 判定与 GPU 生成 |
-| [TP-04L22a](#tp-04l22a) | [8.7.1 最低 KV 驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡按实际输入核算，待验证 | 待验证 | 未验收 | 按完成 Prefill 并得到首个输出所需的页数核算，不计入全部最大生成量 |
-| [TP-04L22b](#tp-04l22b) | [8.7.1 分块 Prefill 的累计页需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 稠密单卡按完整历史计算，待验证 | 待验证 | 未验收 | 调整分块大小只改变每轮追加量，完整历史常驻时按完整输入核算 |
-| [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 稠密路径完整输入查上限，按实际共享引用扣除重复占用 | 待验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
-| [TP-04L22d](#tp-04l22d) | [8.7.1 执行方式对最低驻留量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 按实际支持的滑动窗口或分层计算能力核算 |
+| [TP-04L22a](#tp-04l22a) | [8.7.1 最低 KV 驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已接稠密路径入队前判定及 TP2 输入、输出边界检查 | 待编译及验证 | 未验收 | 按完成 Prefill 并得到首个输出所需的页数核算，不计入全部最大生成量 |
+| [TP-04L22b](#tp-04l22b) | [8.7.1 分块 Prefill 的累计页需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已接 TP2 两种分块大小及逐卡累计页表检查 | 待编译及验证 | 未验收 | 调整分块大小只改变每轮追加量，完整历史常驻时按完整输入核算 |
+| [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已接 TP2 驻留命中与清空后重算对照 | 待编译及验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
+| [TP-04L22d](#tp-04l22d) | [8.7.1 执行方式对最低驻留量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已接完整历史回载路径及 TP2 主机、磁盘来源检查 | 待编译及验证 | 未验收 | 分层存储不降低完整驻留量，滑动窗口及分层计算仅在支持时另核 |
+| [TP-04L22d1](#tp-04l22d1) | [最低驻留量判定与页表增长的证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-residency) | Python 合成入队记录、增长及回载证据 | 34/34 通过 | 验收成功 | 仅覆盖模拟证据及损坏拒绝 |
 | [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 同规格池按卡内最小值逐卡比较，异构需求待接 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
 | [TP-04L22f](#tp-04l22f) | [8.7.1 模型特有状态单独核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独核算模型状态槽及各池 KV 页 | 待验证 | 未验收 | 卷积历史与递归状态单独计入模型特有资源预算 |
 | [TP-04L22g](#tp-04l22g) | [8.7.1 上下文长度独立校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独检查服务上下文，待验证 | 待验证 | 未验收 | 最低 KV 页检查与上下文长度限制分别生效 |
@@ -3354,6 +3355,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l22d"></a>
 
 **TP-04L22d｜执行方式对最低驻留量的影响**　对照实际执行路径所需的同时驻留页数。仅在支持分层计算或滑动窗口时按该路径核算。只有分层存储、推理时仍需完整回载的路径不得直接扣除 CPU 或磁盘中的页。
+
+[进程端检查](../docs/tp/IMPLEMENTATION_PLAN.md#kv-residency)先建立两页前缀，施压后发出超过整池一个 Token 的请求，再使用相同前缀续算。对照两卡上下文、前向记录、回载收据及清理后输出，检查被拒请求未占用上下文或破坏缓存。
+
+<a id="tp-04l22d1"></a>
+
+**TP-04L22d1｜最低驻留量证据判读**　20261228T162034Z_kv_residency_bfed6499 覆盖 7 组冷请求、3 组分层场景和 24 组损坏证据。模拟判读核对请求归属、完整输入、分块增长、容量和拒绝回执，不含真实 C++ 调度及 GPU 页分配。
 
 <a id="tp-04l22e"></a>
 

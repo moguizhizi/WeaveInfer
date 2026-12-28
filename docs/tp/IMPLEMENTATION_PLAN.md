@@ -2620,3 +2620,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../src/distributed/executor_worker.cpp)仅在指定采样记录目录且设置 `WEAVEINFER_TRACE_VOCAB_SHARDS=1` 时，在已有同步采样完成后用 CUDA Runtime 读取本卡原始 FP32 有效列。每份记录附带请求、代次、上下文、生成步、Rank、有效范围、步长和本卡收到的 Token。常规路径不回读本地分数，不更改集合通信和采样次序。[词表汇总](../../src/distributed/vocabulary_logits.h)沿用 NCCL AllGather 和 CUDA 设备拷贝去除填充。
 - [Python 判读](../../test/distributed/run_lm_head.py)从实际加载回执独立复算区间，在每个生成步逐位核对本卡分数和 Rank 0 完整词表的对应列。搬运造成位模式变化、缺少任意卡、步号错配或混入填充均为功能故障。生成结果另按每请求三级规则判定。
 - [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--lm-head-only`。仅提供 `--fixtures-only` 时检查[合成证据](../../project/TODO.md#tp-04af1)。指定已有产物、模型和架构时分别检查[实际 TP2、TP4](../../project/TODO.md#tp-04af)。诊断增加设备回读和文件写入，不能用于性能计时。
+
+<a id="kv-residency"></a>
+
+### 7.114 完整历史的最低驻留量与入队判定
+
+- [C++ 协调器](../../src/distributed/process_generation.cpp)在请求进入等待队列前，用实际输入长度除以每页 Token 数并向上取整，逐卡对照必需页池上限。开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 时记录 UUID、输入长度、最大输出数、页大小、最低页数、共同上限和超限判定。服务上下文长度另行校验。
+- 当前稠密路径的全注意力层仍需完整历史。GPU 共享页、CPU 及磁盘备份改变本轮新增或回载的页数，完成 Prefill 时都要具备全量页。分块只改变增长过程。沿用 CUDA C++ 前向和 C++ Worker 的逐层页表记录，无新增跨卡查询。
+- [Python 验证](../../test/distributed/run_kv_residency.py)使用 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 的 `--kv-residency-only`。配合 `--fixtures-only` 验证[合成证据](../../project/TODO.md#tp-04l22d1)。使用已有产物和模型时，TP2 分别核对页边界、输出上限、分块累计和异构卡容量。分层场景在命中前插入超限请求，要求拒绝不产生前向记录，随后复用原会话核实缓存来源，并与清空后的结果逐请求对照。设备诊断不用于计时。

@@ -2696,3 +2696,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 批次映射](../../src/distributed/qwen35_moe_cache.cpp)按本卡请求的 UUID、上下文句柄和代次核对追加位置、行范围、在途状态与流。一次异步上传各行位置、各层 KV 页对和线性状态区间，按本卡有效行构造。每个在途批次独占映射直至设备访问结束，禁止按换序后的行号寻找历史。
 - [CUDA C++ 全注意力](../../src/distributed/qwen35_moe_full.cu)使用[本模型 cuBLAS 接口](../../src/distributed/qwen35_moe_math.cuh)执行 FP16 投影、FP32 累加。每个头按配置完成 Q/K 归一化、部分旋转和分组查询。按请求的绝对位置限制可见范围，在线计算 Softmax 后做门控及输出投影。当前支持头宽至 256，超限显式拒绝。上游负责层前归一化和残差。
 - [C++ 设备检查](../../test/distributed/qwen35_moe_attention_check.cpp)和 [Python 参考](../../test/distributed/run_qwen35_moe_attention.py)使用后台启动器 `--qwen35-moe-attention-only`。模拟模式只验证标量参考和证据判读，设备模式需指定已有产物及架构。对同一请求逐步或分块追加，检查跨页历史与每轮投影输出，保留原始张量及差异统计。
+
+<a id="tp-moe-linear"></a>
+
+### 7.123 Qwen3.5 MoE 本卡线性注意力与跨轮递归
+
+- [本卡线性注意力](../../src/distributed/qwen35_moe_linear.cu)沿用本模型 C++ 批次位置表和 cuBLAS 投影。CUDA C++ 按通道推进因果卷积，窗口从旧到新保存未卷积的 QKV。每个键头共用一次归一化结果，按值头独立计算衰减和更新率。键头宽度上限为 256。
+- 每个请求按连续位置更新自己的 FP16 递归矩阵，布局为值头、键通道、值通道。当前步先用 FP32 更新值计算输出，为下一位置保存时再舍入。卷积窗口、矩阵与批次顺序无关。输出按值头归一化，使用实际增益和 SiLU 门控，投影后交给上层处理残差。
+- [C++ 单卡检查](../../test/distributed/qwen35_moe_attention_check.cpp)与[Python 矩阵参考](../../test/distributed/run_qwen35_moe_linear.py)使用后台启动器 `--qwen35-moe-linear-only`。每轮核对投影输出、卷积窗口和完整递归矩阵。模拟检查不替代设备验证，设备模式显式选择线性路径。

@@ -2637,3 +2637,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 通信线程](../../src/distributed/process_group.cpp)先核对连接、会话、原指令序号和完整请求体，冻结本卡补发，再通过[同一事件队列](../../include/distributed/scheduler_wake.h)投递在途通知。普通回收和与独立计算交错的回收都适用。单卡和多卡都可以在事务完成前唤醒控制线程。
 - [调度控制线程](../../src/distributed/generation_round.cpp)按请求、代次和卡号更新[生命周期](../../include/distributed/request_lifecycle.h)。在途只进入 `DRAINING`，不恢复预算。收到已核实的零占用时依次确认 `QUIESCENT`、`RELEASED`。末卡由整组结果确认。断连时保留已确认归还，隔离未确认的卡。诊断开关开启时，[C++ 常驻入口](../../tools/src/tp_generate.cpp)分别记录在途与独立归还。
 - [C++ 回收进度检查](../../test/distributed/release_progress_check.cpp)在另一卡尚未回复时先取走在途事件。[交错批次检查](../../test/distributed/release_batch_check.cpp)覆盖单卡、两卡、四卡、多卡同时在途、直接归还、错序和超时。Python 分别核对[回收](../../test/distributed/run_release_progress.py)和[交错批次](../../test/distributed/run_release_batch.py)报告。使用原有的 `--release-progress-only`、`--release-batch-only` 后台入口，合成证据和实际主机运行分别验收。
+
+<a id="tp-rank-progress"></a>
+
+### 7.116 控制线程接收早到的计算进度
+
+- [C++ 通信线程](../../src/distributed/process_group.cpp)按就绪顺序核对连接、会话、指令和消息类型。[批次协议](../../src/distributed/executor_protocol.h)在多卡异步计算中立即解码先到卡的完整消息体。回执只在原计划和原事务内保留，整组到齐后按 Rank 移入汇总。末卡直接随整组解析。单卡、同步调用和全组采样失败沿用原有结果路径。
+- [交接区](../../include/distributed/scheduler_wake.h)按卡通知，携带请求 UUID、代次、起点、本卡完成位置、占用和跳过标记，不传递采样结果或可用额度。[服务事件等待](../../tools/src/tp_service_io.h)和[调度控制线程](../../src/distributed/generation_round.cpp)在同一副本处理，核对词表与本卡逻辑页数。仅整组结果通过一致性校验后才能推进请求、发布 Token 或恢复预算。
+- [提前计算](../../src/distributed/executor_window.h)的首批和续算分别交接。恢复期间的独立批次不能替代前缀协商。归还与计算交错时按当前未完成的凭据投递。[常驻入口](../../tools/src/tp_generate.cpp)仅当开启进度诊断时记录逐卡行。正常路径不增加跨进程指令、设备同步或集合通信。
+- [C++ 主机检查](../../test/distributed/tp_window_check.cpp)用本地套接字在根卡暂停回包时取出同一批次的进度，覆盖行序变化、跳过与过期帧。[交错回收检查](../../test/distributed/release_batch_check.cpp)在 TP4 下先等控制线程核对 Rank 3 进度，再允许其余卡回包，并核对异常归属及整组交付。后台入口分别使用 `--tp-window-only` 和 `--release-batch-only`。仅 [Python 合成报告](../../test/distributed/run_release_batch.py)通过不能证明真实接收时序或性能。

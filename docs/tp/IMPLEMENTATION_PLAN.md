@@ -545,7 +545,7 @@ test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "
 
 ### 4.18 显式进程入口与进程身份
 
-[TP-04F](../../project/TODO.md#tp-04f) 只覆盖显式启用进程后端的 Qwen3.5 稠密文本 TP1 Eager。命令行和 HTTP 服务共用模型工厂。启动方、C++ 协调器和 GPU Worker 各有独立 PID。默认入口切换仍按[阶段 10](../../project/TODO.md#tp-04j)的验收条件执行。
+[TP-04F](../../project/TODO.md#tp-04f) 覆盖显式启用进程后端的 Qwen3.5 稠密文本 TP1 Eager。显式图模式另见[单行图入口](#dense-graph-entry)。命令行和 HTTP 服务共用模型工厂。启动方、C++ 协调器和 GPU Worker 各有独立 PID。默认入口切换仍按[阶段 10](../../project/TODO.md#tp-04j)的验收条件执行。
 
 | 模块 | 实现与边界 |
 | --- | --- |
@@ -2402,3 +2402,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Worker 启动](../../tools/src/tp_worker.cpp)把本组开关交给 [C++ 公共执行入口](../../src/distributed/executor_worker.cpp)，加载时核对模型已发布的规格。[稠密执行器](../../src/distributed/qwen35_executor.cpp)在页池初始化后执行捕获，归还临时页并核查引用后重新读取预算。调整页池前销毁图，重建后重新捕获。最终准备成功才发布 `decode_graph_1`。启动时无法捕获按失败处理。
 - [模型实现](../../src/models/qwen3_5.cpp)用 C++ 调用 CUDA Runtime 和既有 CUDA C++ 查表、全注意力、卷积及递归算子。单卡专用工作区持有固定输入、位置、页表和中间结果。每次提交前按顺序核对固定地址、重填实际元数据。FP16 卷积历史与 VK 布局递归矩阵在请求槽和图专用区之间同流复制，不绑定请求地址。FP32 分数归本轮输出所有。流完成、缓存写入顺序及实际布局确认后再推进进度。失败时按 Worker 故障处理，禁止本卡重发。
 - [Python 验收](../../test/distributed/run_qwen35_graph.py)由[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-graph-only` 运行。设备模式对同一输入分别独立启动 Eager 和图模式。启用 `WEAVEINFER_QWEN35_GRAPH_TRACE_DIR` 回读图固定区的 Token、位置、页表和插入位置，结合采样记录核对上下步归属及卸载回放总数，逐请求执行生成三级比对。该诊断会增加数据回传，仅用于准确性与路径检查。模拟模式 `--fixtures-only` 只检查证据判定。见 [TP-04AJ2](../../project/TODO.md#tp-04aj2) 与 [TP-04AJ3](../../project/TODO.md#tp-04aj3)。
+
+<a id="dense-graph-entry"></a>
+
+### 7.88 单行图的 Python 入口与会话校验
+
+- [模型工厂](../../tools/weaveinfer/process_tp.py)将 `--cuda-graph` 交给[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)。`run`、`chat`、`serve` 和 `server` 仍需显式选择进程后端。普通 DP 的开关由各副本分别传递。Qwen3.5 稠密图仅支持每副本 TP1，未开启时仍运行 Eager。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)在传递请求身份时沿用稠密模型语义，执行模式不改变 UUID。
+- [单次与交互入口](../../tools/weaveinfer/qwen3_process_chat.py)使用同一开关。Python 校验模型类型、设备身份、启动与卸载报告中的模式和本卡规格。常驻会话同时校验重建时的能力一致性和请求结果的执行模式。C++ 仍按[普通 Decode 选图规则](#decode-graph-plan)决定每一批如何执行。会话报告中的 `decode_cuda_graph` 表示已启用图能力，核对实际回放须使用[设备证据](#dense-single-graph)。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--qwen35-graph-entry-only`。该 [Python 专项](../../test/distributed/run_qwen35_graph_entry.py)检查命令下发、服务监听前健康状态、单步生成和进程回收。设备模式下单步生成只需 Prefill，应有捕获和卸载记录且回放次数为零。模拟模式还覆盖伪造模式、规格缺失和卸载证据异常。见 [TP-04AJ2a](../../project/TODO.md#tp-04aj2a) 和 [TP-04AJ2b](../../project/TODO.md#tp-04aj2b)。

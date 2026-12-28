@@ -994,6 +994,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AJ1b](#tp-04aj1b) | 本卡图状态与失败保护 | C++ 主机检查已编写 | 待编译运行 17 例 | 未验收 | 覆盖持有、销毁、调用顺序和故障注入 |
 | [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
 | [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已接入[稠密单卡单行捕获](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)，待编译与设备验证 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
+| [TP-04AJ2a](#tp-04aj2a) | 单行图参数和进程应答核对 | Python 模拟 | 12/12 | 验收成功 | 单次、命令行、服务和错误应答 |
+| [TP-04AJ2b](#tp-04aj2b) | 单行图入口实际加载和关闭 | Python 入口与 C++ 进程组 | 待编译及设备运行 5 例 | 未验收 | 核对首步结束或仅加载时的捕获及零回放 |
 | [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 稠密单卡单行图已接入，待其他规格及设备验证 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
 | [TP-04AJ3a](#tp-04aj3a) | 单行图验收证据判定 | Python 模拟 | 32/32 | 验收成功 | 仅生成比对、回放记录与异常证据检查 |
 | [TP-04AJ3b](#tp-04aj3b) | 单行图实际生成 | C++ 与 CUDA，Python 对照 | 待编译及设备运行 5 例 | 未验收 | 短输入、跨页、分块和首步结束 |
@@ -4800,6 +4802,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aj2"></a>
 
 **TP-04AJ2｜普通 Decode 预热捕获**　2026-12-26 用户确认[预热阶段提前捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay)。从正式进程入口启用 CUDA Graph，核对模型加载、示例输入预热、普通 Decode 前向捕获及实例化的顺序。检查首个正式请求的计算起点和输出与相同条件的 Eager 对照相符，预热用的 KV、卷积历史和递归状态未混入请求。
+
+<a id="tp-04aj2a"></a>
+
+**TP-04AJ2a｜图入口应答**　[Python 专项](../test/distributed/run_qwen35_graph_entry.py)通过正式入口启动模拟进程，检查参数、后端、图规格、输出及 PID 回收。记录 20261228T124730Z_qwen35_graph_entry_80cb05f4。服务检查止于监听前，不含设备推理或 HTTP 传输。
+
+<a id="tp-04aj2b"></a>
+
+**TP-04AJ2b｜图入口设备加载**　[五个入口](../docs/tp/IMPLEMENTATION_PLAN.md#dense-graph-entry)须按相同配置启动、确认真实图能力和设备日志、完整关闭。多步生成另见 [TP-04AJ3b](#tp-04aj3b)。
 
 <a id="tp-04aj3"></a>
 

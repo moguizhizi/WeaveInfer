@@ -2655,3 +2655,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - 每卡完整读取输入和输出词表、两类注意力、归一化、路由器、配置中存在的稠密 MLP、共享专家及其门控。绑定的输出若未单独存放，复用输入矩阵。视觉和 MTP 权重不进入本次文本计划。只复用[公共 C++ 索引](../../src/distributed/checkpoint_index.h)和[区间读取](../../src/distributed/weight_loading.cpp)，不调用其他模型的专有实现。
 - [C++ 分片检查入口](../../tools/src/tp_shard_check.cpp)显式指定 `--model-type qwen3_5_moe` 时使用该读取器，`--world-size` 和 `--rank` 代表 EP 组大小及组内编号。指定 `--output` 才实际读出原始字节。未指定模型类型时保留已有入口行为。
 - [Python 专项](../../test/distributed/run_qwen35_moe_shards.py)通过后台启动器的 `--qwen35-moe-shards-only` 入口运行。`--fixtures-only` 检查证据审计器，`--build` 指向已有产物时核对实际 C++ 读取、错误原因和退出码。EP4 分别核对 7 个专家在四个 Rank 上的归属和每份文件字节。主机读取、Worker 设备加载和多卡生成分开验收，尚未开放 MoE 生成入口。
+
+<a id="tp-moe-device-weights"></a>
+
+### 7.118 Qwen3.5 MoE 本卡权重传输与常驻布局
+
+- [C++ 权重对象](../../src/distributed/qwen35_moe_weights.h)独占本卡权重分配。[布局与加载](../../src/distributed/qwen35_moe_weights.cpp)在读取前核对每个源片的主机上限和转换后的显存总额，每个设备目标起点按 256 字节对齐。共享词表沿用同一个地址。FP16 前向中归一化、卷积核、线性注意力的 A_log 和 dt_bias 以 FP32 常驻。
+- 对打包专家去掉长度为一的专家轴。对独立的 Gate 和 Up，两个源片直接写入同一矩阵的上、下半段。两种文件布局得到相同的本地二维接口。C++ 读取线程按源文件交替领取任务，通过[公共传输](../../src/distributed/weight_transfer.cpp)转换精度并使用 CUDA Runtime 的线程独立复制流。最后一个写入者完成后才发布地址。失败时先结束所有读取任务，再释放分配。
+- [C++ 设备检查](../../test/distributed/qwen35_moe_device_check.cpp)在逻辑设备零上逐个模拟 EP 身份，回读原始设备内容，检查单次预算不足、非有限值、重复卸载和按精确预算重载。[Python 对照](../../test/distributed/run_qwen35_moe_device.py)按源分片独立换算精度、核对逐元素字节、完整覆盖范围与词表别名。使用后台启动器 `--qwen35-moe-device-only`，模拟模式只检查证据，设备模式指定已有产物目录和架构。此项不验证同时运行多卡或模型生成。

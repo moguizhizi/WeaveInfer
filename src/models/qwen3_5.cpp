@@ -6606,8 +6606,8 @@ namespace weaveinfer {
     }
 
     void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding,
-                                             ProcessProjectionSum sum) {
-        if (sum && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
+                                             ProcessProjectionSum sum, ProcessDraftSelection select) {
+        if ((sum || select) && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid Qwen3.5 dense layer count or architecture");
@@ -6637,6 +6637,7 @@ namespace weaveinfer {
         }
         processEmbedding = std::move(embedding);
         processProjectionSum = std::move(sum);
+        processSelectDraft = std::move(select);
         processLayers = std::move(layers);
     }
 
@@ -21144,6 +21145,16 @@ namespace weaveinfer {
         if (weight.weight.find(denseGateupName) != weight.weight.end() &&
             weight.weight.find(denseDownName) != weight.weight.end()) {
             Data gateupResult, swigluResult;
+            if (processProjectionSum) {
+                // Gate/Up 沿中间维切分。Down 的局部乘积必须先规约，再加入一次完整残差。
+                Qwen3CudaDirectRunner runner(device);
+                Data partial;
+                Qwen35ProcessGateUp(runner, mlpInput, weight[denseGateupName], *GetEmptyData(),
+                                    gateupResult, swigluResult);
+                Qwen35ProcessProjection(runner, swigluResult, weight[denseDownName], *GetEmptyData(),
+                                        partial, hiddenStates, processProjectionSum);
+                return;
+            }
             MLPBlock(&mlpInput, &weight[denseGateupName], &weight[denseDownName],
                      &gateupResult, &swigluResult, &hiddenStates);
             return;
@@ -21810,7 +21821,7 @@ namespace weaveinfer {
 #ifndef USE_CUDA
         throw std::logic_error("Qwen3.5 prediction requires CUDA");
 #else
-        if (!start || start > 2048 || !token || count > QWEN35_MTP_PREFIX_SNAPSHOT_MAX ||
+        if (!processSelectDraft || !start || start > 2048 || !token || count > QWEN35_MTP_PREFIX_SNAPSHOT_MAX ||
             count >= 2048 - start || draft.kv.tokens != int(start - 1) ||
             draft.last.dims != std::vector<int>{1, 1, embed_dim} || !draft.last.cudaData)
             throw std::logic_error("unaligned Qwen3.5 prediction inputs");
@@ -21825,7 +21836,8 @@ namespace weaveinfer {
                 {i ? int(ids.back()) : 0}, positions, 0, i + 1 < count ? &next[i % 2] : nullptr,
                 !count, i ? nullptr : token);
             if (count) {
-                if (id < 0 || id >= weight["lm_head.weight"].dims.at(0))
+                // 候选属于完整词表，可能落在其他卡的输出分片。公共采样器已检查全局上界。
+                if (id < 0)
                     throw std::runtime_error("invalid Qwen3.5 draft ID");
                 ids.push_back(uint32_t(id));
             }
@@ -22010,7 +22022,8 @@ namespace weaveinfer {
                 past.dataDevice = DataDevice::CUDA;
                 past.dataDeviceIds = {device};
             }
-            int unitLen = 128;
+            // 进程部署已按完整上下文计入独占预测 KV，避免跨页扩容期间同时持有新旧分配。
+            const int unitLen = processLayers.empty() ? 128 : 2048;
             auto needsExpansion = [&]() {
                 if (past.dims.empty()) {
                     return past.expansionDims.size() != cur.dims.size() ||
@@ -22047,8 +22060,14 @@ namespace weaveinfer {
             ToDataType(gate, attenOutput.dataType);
         }
         MulTo(attenOutput, gate);
-        Linear(attenOutput, weight[prefix + "self_attn.o_proj.weight"], *GetEmptyData(), projected);
-        AddTo(hiddenStates, projected);
+        if (processProjectionSum) {
+            Qwen3CudaDirectRunner runner(device);
+            Qwen35ProcessProjection(runner, attenOutput, weight[prefix + "self_attn.o_proj.weight"],
+                                    *GetEmptyData(), projected, hiddenStates, processProjectionSum);
+        } else {
+            Linear(attenOutput, weight[prefix + "self_attn.o_proj.weight"], *GetEmptyData(), projected);
+            AddTo(hiddenStates, projected);
+        }
 
         RunMtpFeedForward(device, hiddenStates);
 
@@ -22086,6 +22105,14 @@ namespace weaveinfer {
         Data &lmHead = weight["lm_head.weight"];
         if (!tensorParallelDraft) {
             Linear(*sampleHiddenPtr, lmHead, *GetEmptyData(), logits);
+            if (!processLayers.empty()) {
+                ToDataType(logits, DataType::FLOAT32);
+                if (!processSelectDraft || logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
+                    logits.dataType != DataType::FLOAT32 || logits.dims != std::vector<int>{1, 1, lmHead.dims.at(0)} ||
+                    logits.strides.at(2) != 1 || logits.dims.back() <= 0)
+                    throw std::runtime_error("invalid Qwen3.5 process draft scores");
+                return int(processSelectDraft(static_cast<const float *>(logits.cudaData), uint32_t(logits.dims.back())));
+            }
             return sampleGreedyFromCudaLogits(logits);
         }
 

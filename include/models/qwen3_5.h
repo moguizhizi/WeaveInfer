@@ -87,15 +87,18 @@ namespace weaveinfer {
         using ProcessEmbedding = std::function<void(const Data &, const Data &, Data &)>;
         /** 进程 TP 中原地合并完整隐藏宽度的 FP16 部分和，参数按设备地址和元素数传递。 */
         using ProcessProjectionSum = std::function<void(void *, size_t)>;
+        /** 借用本卡 FP32 词表分片及有效宽度，由公共采样器返回已核对的全局候选 ID。 */
+        using ProcessDraftSelection = std::function<uint32_t(const float *, uint32_t)>;
 
         /**
          * 在稠密进程实例预热前，按配置顺序一次性绑定本卡已加载的注意力投影。
          * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
          * @param embedding 由进程执行器提供的本卡词表查表及合并操作，仅检查权重时允许为空。
          * @param sum 仅多卡进程使用的输出规约，借用 Worker 通信组，不依赖线程后端拓扑。
+         * @param select 仅启用预测时绑定，借用 Worker 的汇总区和临时槽，不能用于最终采样。
          */
         void BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding = nullptr,
-                                  ProcessProjectionSum sum = nullptr);
+                                  ProcessProjectionSum sum = nullptr, ProcessDraftSelection select = nullptr);
 
         /**
          * 获取稠密进程单卡正式前向所用的全注意力池编号，供预热后核对和重建页池。
@@ -307,6 +310,7 @@ namespace weaveinfer {
         std::map<int, std::shared_ptr<DenseProcessGraph>> processGraphs; ///< 按行数独占固定地址，卸载或重建页池前统一失效。
         std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
         ProcessProjectionSum processProjectionSum; ///< 进程 TP 模型加载时绑定，单卡及线程实例保持为空。
+        ProcessDraftSelection processSelectDraft; ///< 随模型绑定并释放，完成本次候选广播后才可发起下一次。
         ProcessEmbedding processEmbedding;  ///< 与层计划一起发布，预热和实际推理共用，模型卸载时释放。
 
     protected:

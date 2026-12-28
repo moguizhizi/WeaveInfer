@@ -1090,9 +1090,9 @@ public:
             auto info = startup ? startup(p, next) : qwen35::ReadPlan(p, next);
             const auto &config = next.config;
             if (p.options.mtp) {
-                if (!config.mtp || next.world != 1 || p.options.graph || config.keyDim != 128 ||
+                if (!config.mtp || !p.options.selectDraft || p.options.graph || config.keyDim != 128 ||
                     config.kernel != 4 || !p.options.recordWarmup)
-                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "Qwen3.5 MTP requires dense TP1 eager"};
+                    return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "Qwen3.5 MTP requires dense eager with worker sampling"};
                 draftLimit = std::min<uint32_t>(p.options.mtp, Qwen3_5Model::ProcessVerification::maxDrafts);
                 info.enabled.emplace_back("mtp");
                 info.enabled.emplace_back("mtp_max_" + std::to_string(draftLimit));
@@ -1140,7 +1140,7 @@ public:
                     if (bytes > UINT64_MAX - scratch) throw std::overflow_error("Qwen3.5 prediction budget overflow");
                     scratch += bytes;
                 };
-                reserve(CacheBytes(CacheBytes(config.kvHeads, config.headDim),
+                reserve(CacheBytes(CacheBytes(local.kv.count, config.headDim),
                                    2 * sizeof(uint16_t) * kServicePositions * info.capacity.slots));
                 reserve(CacheBytes(CacheBytes(config.hidden, sizeof(uint16_t)),
                                    kServicePositions + info.capacity.slots + scoreRows));
@@ -1194,7 +1194,7 @@ public:
             if (next.world > 1) sum = ProcessFp16Sum(p.parallel.device, next.rank, next.world, comm);
             q->BindProcessLayerPlan(info.layerPlanId,
                                     BindEmbedding(lookup, p.parallel.device, next.vocabulary.rows, config.hidden),
-                                    std::move(sum));
+                                    std::move(sum), p.options.selectDraft);
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
             const char *completion = std::getenv("WEAVEINFER_QWEN35_COMPLETION_TRACE");
@@ -1863,15 +1863,24 @@ private:
                     TraceItem(req, item, inputs);
                     return true;
                 });
-            if (prefixes) PublishPrefix(req, item, before, ids);
             if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
                 std::ostringstream line;
-                line << "QWEN35_MTP " << req.handle << ' ' << item.key.generation << ' ' << req.nextStep
+                if (parallel.world > 1) {
+                    // 核对非根卡实际收到的最后输出。原始输入在前向前已独立核对。
+                    float result = -1;
+                    RequireWorkerCuda(cudaMemcpy(&result, item.decodeToken, sizeof(result), cudaMemcpyDeviceToHost),
+                                      "read Qwen3.5 verification output");
+                    if (!(result >= 0 && result < plan.vocabSize) || result != float(uint32_t(result)))
+                        throw std::runtime_error("invalid Qwen3.5 verification output");
+                    line << "QWEN35_MTP_RANK " << parallel.rank << ' ' << uint32_t(result) << ' ';
+                } else line << "QWEN35_MTP ";
+                line << req.handle << ' ' << item.key.generation << ' ' << req.nextStep
                      << ' ' << item.start << ' ' << end << ' ' << req.pages.size() << ' ' << req.draft->kv.tokens
                      << ' ' << item.decodeId.value();
                 for (auto id : candidates) line << ' ' << id;
                 std::fprintf(stderr, "%s\n", line.str().c_str());
             }
+            if (prefixes) PublishPrefix(req, item, before, ids);
             req.nextStep += item.count;
             return {req.pages.size(), 1, 0};
         } catch (...) {

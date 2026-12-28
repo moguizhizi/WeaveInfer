@@ -260,6 +260,10 @@ def resident_events(channel, report, data, case):
     if not data.get("stream_load"):
         return
     first = resident_load(report, 2)
+    if case.startswith("resident_load_moe_ep_"):
+        for worker in first["workers"][:-1]:
+            worker["free_pages"] = worker["total_pages"]
+        first["kv_cache_usage"] = 2 / first["workers"][-1]["total_pages"]
     if case == "resident_load_unbalanced":
         first["workers"][1]["free_pages"] += 1
     if case == "resident_load_drift":
@@ -668,6 +672,8 @@ def serve(args, report, children, stack):
                               request_deadline="monotonic_ns")
             if case.startswith("resident_load_"):
                 capability.update(load_stats=2, load=resident_load(report, 0))
+                if case == "resident_load_moe_ep_stats":
+                    capability.pop("load_stats")
                 if case.startswith("resident_load_dp_") and report["workers"][0]["device"] != 0:
                     if case.endswith("_fallback"):
                         capability.pop("request_deadline")
@@ -856,7 +862,7 @@ def main():
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     devices = [int(d) for d in args["--devices"].split(",")]
     moe = Path(args["--model"]).name.startswith(
-        ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_"))
+        ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))
     target = "qwen3_5_moe" if moe else "qwen3_5"
     if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
@@ -964,12 +970,32 @@ def main():
         if moe:
             if model.name == "resident_moe_budget" and os.getenv("WEAVEINFER_WORKER_WEIGHT_READERS") != "3":
                 raise ValueError("incorrect worker reader count")
-            if len(devices) != 1 or args.get("--cuda-graph") == "1" or args.get("--prefix-cache") == "1":
+            expert = model.name.startswith("resident_load_moe_ep_")
+            if ((not expert and len(devices) != 1) or args.get("--cuda-graph") == "1" or
+                    args.get("--prefix-cache") == "1"):
                 raise ValueError("unexpected MoE options")
-            workers[0].update(device_total_bytes=str(24 << 30), gpu="fixture")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
-            report.update(backend="qwen35_moe_process_tp1_eager", model_type=target,
-                          model_features=dict(common=names, ranks=[names]))
+            backend = "qwen35_moe_process_tp1_eager"
+            if expert:
+                size = len(devices)
+                if any(args[k] != str(size) for k in ("--attention-dp", "--ep")):
+                    raise ValueError("unexpected expert group")
+                names.append("expert_parallel")
+                backend = f"qwen35_moe_process_ep{size}_eager"
+                report.update(ep=size, attention_dp=size, dp_routing=args["--dp-routing"])
+            else:
+                workers[0].update(device_total_bytes=str(24 << 30), gpu="fixture")
+            report.update(backend=backend, model_type=target,
+                          model_features=dict(common=names, ranks=[list(names) for _ in devices]))
+            if model.name == "resident_load_moe_ep_members":
+                report["model_features"]["ranks"][-1].remove("expert_parallel")
+                report["model_features"]["common"].remove("expert_parallel")
+            elif model.name == "resident_load_moe_ep_policy":
+                report["dp_routing"] = "bogus"
+            elif model.name == "resident_load_moe_ep_count":
+                report["ep"] = 2.0
+            elif model.name == "resident_load_moe_ep_attention":
+                report.pop("attention_dp")
             if model.name == "resident_moe_identity":
                 report["model_type"] = "qwen3_5"
             elif model.name == "resident_moe_features":

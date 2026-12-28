@@ -171,6 +171,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            if (cmd.prefix) {
+                params.options.prefixCache = true;
+                params.options.snapshotTokens = cmd.prefix->tokens;
+                params.options.snapshotPages = cmd.prefix->pages;
+                params.required.push_back("prefix_cache");
+            }
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 sampling = group.Samples() ? PlanSampling(sample.vocab) : SamplingWorkspace{sample.vocab};
                 vocabulary.emplace(sample.vocab, device, parallel.rank, parallel.world, comm);
@@ -256,13 +262,20 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto prompt = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
             BeginParams params{cmd.key, std::move(prompt), 0, cmd.capacity, std::nullopt};
             params.accepted = cmd.step;
+            if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
             auto begin = executor->BeginRequest(std::move(params));
             auto info = Completed(begin);
             if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
-                info.restoredTokens || info.cancelled)
+                info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
+                info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
                 throw std::runtime_error("unexpected initialized context");
+            if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
+                throw std::runtime_error("unexpected prefix page usage");
+            reply.computed = info.restoredTokens;
+            reply.sharedPages = info.sharedPages;
             reply.usage = info.usage;
-            sync_worker::ActiveRequest request{info, 0, std::nullopt, cmd.step, slot, std::move(cmd.guard), cmd.sampling};
+            sync_worker::ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
+                                               std::move(cmd.guard), cmd.sampling};
             if (group.NeedsDraw(cmd.sampling))
                 request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
             active.emplace(cmd.key.uuid, std::move(request));
@@ -272,21 +285,21 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
                                           "preempt_release") == model.enabled.end())
                 throw std::logic_error("unsupported allocation release");
-            sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release});
+            reply.sharedPages = sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release});
             break;
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
-            sync_worker::ConfirmRelease(active, cmd.key, Completed(end));
+            const auto receipt = Completed(end);
+            if (sync_worker::ConfirmRelease(active, cmd.key, receipt)) reply.sharedPages = receipt.sharedPages;
             break;
         }
-        case ExecutorOp::ClearCache:
-            Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));
+        case ExecutorOp::ClearCache: {
+            const auto cleared = Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));
             if (active.size() == 1) reply.computed = active.begin()->second.computed;
-            for (const auto &entry : active) {
-                reply.usage.pages += entry.second.begin.usage.pages;
-                reply.usage.slots += entry.second.begin.usage.slots;
-            }
+            reply.usage.pages = cleared.protectedPages;
+            reply.usage.slots = active.size();
             break;
+        }
         case ExecutorOp::QueryState: {
             StateQuery query{QueryScope::Resources};
             query.cacheStorage = cmd.memoryStats;

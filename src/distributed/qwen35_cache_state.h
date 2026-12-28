@@ -1,9 +1,73 @@
 #pragma once
 
 #include "models/qwen3_5_progress.h"
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace weaveinfer::distributed::qwen35 {
+
+/** 稠密执行器的整页快照策略，加载时确定，所有请求按已计算的绝对位置计数。 */
+struct SnapshotPolicy {
+    uint32_t page{};       ///< 每页的 Token 数。
+    uint32_t interval{};   ///< 两次定期保存间的 Token 数。
+    bool explicitTokens{}; ///< 显式按 Token 指定时，第一份快照也必须对齐间隔。
+
+    /** 校验互斥配置及实际页长。默认沿用 16 页，乘积不能超过分块接口的正整数范围。 */
+    static SnapshotPolicy Plan(uint32_t page, uint32_t tokens, uint32_t pages) {
+        if (!page || (tokens && pages) || tokens % page || tokens > INT32_MAX ||
+            (!tokens && (pages ? pages : 16u) > INT32_MAX / page))
+            throw std::invalid_argument("invalid Qwen3.5 snapshot interval");
+        return {page, tokens ? tokens : (pages ? pages : 16u) * page, tokens != 0};
+    }
+
+    /** @return 输入段已全部确认后，当前位置是否应当保存一份快照。 */
+    bool Due(uint32_t end, bool saved) const {
+        return end && end % page == 0 && ((!explicitTokens && !saved) || end % interval == 0);
+    }
+};
+
+/**
+ * 核对两份活动页表的交集。仅允许在同一个已发布或已领取的只读前缀上共享物理页。
+ * @param a,b 两个请求各自已核对过范围与唯一性的物理页号。
+ * @param aRead,bRead 两个请求从位置零开始冻结的完整页数。
+ * @return 非连续重叠、位置错开或可写页重叠均为 false。
+ */
+inline bool CompatiblePages(const std::vector<int> &a, size_t aRead, const std::vector<int> &b, size_t bRead) {
+    if (aRead > a.size() || bRead > b.size()) return false;
+    size_t common = 0;
+    while (common < std::min(aRead, bRead) && a[common] == b[common]) ++common;
+    for (auto it = a.begin() + common; it != a.end(); ++it)
+        if (std::find(b.begin(), b.end(), *it) != b.end()) return false;
+    return true;
+}
+
+/**
+ * 核对允许完整页共享时的页池账目。调用方先校验各请求间共享的只读范围。
+ * @param owned 每个请求持有的每个逻辑页各列一次，重复项即同一物理页的多个引用。
+ * @param references 本池当前实际引用数。
+ * @param free 未登记的空闲页。
+ * @param cached 已登记、无活动引用的可淘汰页。
+ * @return 所有引用完全对应且零引用页恰好在一个可用列表中时为 true。
+ */
+inline bool SharedPagesMatch(const std::vector<int> &owned, const std::vector<int> &references,
+                             const std::vector<int> &free, const std::vector<int> &cached) {
+    auto remaining = references;
+    for (int p : owned) {
+        if (p < 0 || size_t(p) >= remaining.size() || remaining[p] <= 0) return false;
+        --remaining[p];
+    }
+    for (const auto *list : {&free, &cached}) {
+        for (int p : *list) {
+            if (p < 0 || size_t(p) >= remaining.size() || references[p] || remaining[p]) return false;
+            remaining[p] = -1;
+        }
+    }
+    for (size_t i = 0; i < remaining.size(); ++i)
+        if (references[i] < 0 || remaining[i] != (references[i] ? 0 : -1)) return false;
+    return true;
+}
 
 /**
  * 核对关闭前缀复用时一个 K 或 V 页池的全部物理页归属。调用方持有页池锁。
@@ -51,6 +115,12 @@ public:
      * @return 写入中或曾中途失败时返回 false，旧完成位置也不可复用。
      */
     bool UsableAt(uint32_t start) const { return valid && start == confirmed; }
+
+    /** 只在新上下文的所有层都已领取完整页且私有状态复制成功后确认一次恢复位置。 */
+    void Restore(uint32_t end) {
+        if (!end || !UsableAt(0)) throw std::logic_error("invalid Qwen3.5 prefix restore");
+        confirmed = end;
+    }
 
     /**
      * 执行一次原地更新。写入前撤销整个旧前缀的可用性，异常离开时保持失效，

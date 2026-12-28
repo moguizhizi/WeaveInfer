@@ -115,8 +115,8 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy)
-    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy) {}
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
+    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -126,7 +126,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
                                      const std::string &type, uint32_t chunk, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy)
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
@@ -135,11 +135,16 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         (backend.ranks > 1 && backend.windowAsync) ||
         (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample)))
         throw std::invalid_argument("invalid generation batch capacity");
+    if (cache && (backend.ranks != 1 || backend.fusedPrefill || backend.residentPageTokens != 128 ||
+                  !cache->Valid(backend.residentPageTokens)))
+        throw std::invalid_argument("invalid generation prefix configuration");
+    prefix = cache;
     queue = AdmissionQueue(policy);
     budget = schedule;
     chunkSize = backend.batch ? std::min(chunk, budget.maxBatchedTokens) : chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.requestSlots = budget.maxBatch;
+    load.prefix = prefix;
     load.modelDir = directory;
     load.modelType = type;
     load.gpuMemoryUtilization = utilization;
@@ -509,7 +514,13 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         request.Admit();
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
-            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling()));
+            auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
+            if (prefix) {
+                begin.restorePages = uint32_t((prompt.size() - 1) / backend.residentPageTokens);
+                begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
+            }
+            Run(begin);
+            result.restoredTokens = confirmed.computed;
             allocate();
         }
 

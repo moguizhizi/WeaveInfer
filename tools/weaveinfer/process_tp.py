@@ -107,6 +107,10 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
             allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batch', 'max_batched_tokens'})
     allowed.update(OPTIONS)
     allowed.update(hicache.OPTIONS)
+    if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if not allow_pd and not is_attention_ep(args) and model_backend(path) == QWEN35_BACKEND:
+            allowed.add("prefix_cache_snapshot_interval_pages")
     if offload:
         allowed.add('threads')
     if offload.get('mode') == 'paged':
@@ -244,6 +248,8 @@ class ProcessTPModel:
             session_options['chunked_prefill_size'] = getattr(args, 'chunked_prefill_size', -1)
             session_options['max_batch'] = getattr(args, 'max_batch', -1)
             session_options['max_batched_tokens'] = getattr(args, 'max_batched_tokens', -1)
+            session_options['snapshot_tokens'] = getattr(args, 'prefix_cache_snapshot_interval_tokens', None)
+            session_options['snapshot_pages'] = getattr(args, 'prefix_cache_snapshot_interval_pages', -1)
         if moe:
             from contextlib import nullcontext
             from .qwen_moe_process_session import QwenMoeProcessSession
@@ -256,6 +262,11 @@ class ProcessTPModel:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment, weight_reader_count
         cache_config = _cache_config if _defer_startup else hicache.startup_config(args, len(self.devices.split(",")))
+        if self._dense_qwen35 and cache_config:
+            if cache_config["enable_metrics"] or cache_config["enable_hierarchical_cache"]:
+                raise ValueError("Qwen3.5 process TP does not support hierarchical cache or HiCache metrics")
+            # 单卡混合前缀的快照间隔通过 LoadModel 传递，不激活旧分层缓存。
+            cache_config = None
         environment = hicache.worker_environment(worker_environment(args, _environment), cache_config)
         if self._dense_qwen35:
             environment['WEAVEINFER_WORKER_WEIGHT_READERS'] = str(weight_reader_count(args))

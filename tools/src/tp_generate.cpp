@@ -19,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -173,6 +174,7 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
         report["finish_reason"] = result.finishReason;
+        if (report.count("prefix_cache")) report["restored_tokens"] = int(result.restoredTokens);
         report["cache_after_generate"] = EmptyCache(executor, legacy);
         if (legacy) report["graph"] = GraphState(legacy->States());
     } catch (...) {
@@ -394,6 +396,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 for (auto token : generated.tokenIds) ids.push_back(static_cast<long long>(token));
                 response["token_ids"] = std::move(ids);
                 response["finish_reason"] = generated.finishReason;
+                if (report.count("prefix_cache")) response["restored_tokens"] = int(generated.restoredTokens);
                 response["cache_after_generate"] = UnallocatedCache(executor.Participants());
                 response["status"] = "PASS";
             }
@@ -551,6 +554,7 @@ int main(int argc, char **argv) {
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
+                key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
@@ -649,6 +653,12 @@ int main(int argc, char **argv) {
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
+        std::optional<PrefixOptions> prefix;
+        const PrefixOptions interval{ParsePagedSize(args, "--prefix-cache-snapshot-interval-tokens"),
+                                     ParsePagedSize(args, "--prefix-cache-snapshot-interval-pages")};
+        if ((interval.tokens || interval.pages) && (!args.count("--model-type") || !options.prefixCache ||
+                                                     !interval.Valid(128)))
+            throw std::invalid_argument("snapshot interval requires a compatible prefix cache and aligned pages");
         const uint32_t chunk = ParsePagedSize(args, "--chunked-prefill-size");
         if (chunk && !args.count("--model-type")) throw std::invalid_argument("chunking requires model executor");
         double utilization = kDefaultGpuMemoryUtilization;
@@ -681,11 +691,19 @@ int main(int argc, char **argv) {
         }
         if (args.count("--model-type")) {
             if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
-                options.cudaGraph || options.prefixCache || options.customAllReduce || maxTensorBytes ||
+                options.cudaGraph || (options.prefixCache && options.devices.size() != 1) ||
+                options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
                 throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
             report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
+            if (options.prefixCache) {
+                prefix = interval;
+                report["prefix_cache"] = Json::object{{"snapshot_tokens", int(interval.tokens)},
+                                                      {"snapshot_pages", int(interval.pages)}};
+                // 公共执行器由 LoadModel 配置，不能同时启用旧工作进程的专有缓存协议。
+                options.prefixCache = false;
+            }
             options.reportDeviceMemory = true;
         }
         group.Start(options);
@@ -738,7 +756,7 @@ int main(int argc, char **argv) {
                 }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan, admission);
+                                                                   chunkLimit, utilization, plan, admission, prefix);
                 } catch (const WarmupCapacityError &error) {
                     attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
                     attempt["reason"] = error.what();

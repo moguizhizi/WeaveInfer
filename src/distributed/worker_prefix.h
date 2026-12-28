@@ -1,0 +1,169 @@
+#pragma once
+
+#include "fastllm.h"
+#include <algorithm>
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace weaveinfer::distributed {
+
+/**
+ * 单个 Worker、单次模型加载持有的前缀索引。串行调用，借用同页号的各层 K/V 池。
+ * 物理页由已有前缀树按使用顺序淘汰，快照仅绑定页号，不占用请求引用。
+ * 模型执行器负责构造、校验和复制 State。索引只持有不可变的完整快照。
+ */
+template<class State>
+class WorkerPrefixCache {
+public:
+    /** 一次已完成的发布。即使请求或缓存条目被移除，已领取的请求页仍由各自的描述符持有。 */
+    struct Entry {
+        std::vector<int> tokens;           ///< 从位置零开始的完整输入，只含实际写入 KV 的位置。
+        std::vector<int> pages;            ///< 本卡每个池中相同的物理页号，按前缀位置排列。
+        uint64_t owner;                    ///< 本次加载内不重用的上下文号，只用于限制单请求保留条数。
+        std::unique_ptr<const State> state; ///< 所有模型特有状态的只读副本，移除条目时整体销毁。
+    };
+
+private:
+    std::vector<PagedCacheManager *> pools; ///< 从加载完成到卸载前借用，按层序先 K 后 V。
+    size_t pageSize;                         ///< 一页的实际 Token 数，非零。
+    size_t limit;                            ///< 全卡快照上限，已计入本卡状态池预算。
+    size_t perRequest;                       ///< 单个上下文允许保留的最大快照数。
+    std::list<Entry> records;                ///< 最近成功发布或领取的条目排在队首。
+
+    /** 逐池重查完整 Token 与内容版本，禁止用另一份同长前缀拼接模型状态。 */
+    bool Resident(const std::vector<int> &tokens, const std::vector<int> &pages) const {
+        std::vector<int> found;
+        for (auto *pool : pools) {
+            pool->Query(tokens, found);
+            if (found != pages) return false;
+        }
+        return true;
+    }
+
+public:
+    WorkerPrefixCache(std::vector<PagedCacheManager *> layers, size_t pageTokens,
+                      size_t maxRecords, size_t maxPerRequest)
+        : pools(std::move(layers)), pageSize(pageTokens), limit(maxRecords), perRequest(maxPerRequest) {
+        if (pools.empty() || !pageSize || !limit || !perRequest ||
+            std::any_of(pools.begin(), pools.end(), [&](auto *p) {
+                return !p || p->pageLen <= 0 || size_t(p->pageLen) != pageSize;
+            })) throw std::invalid_argument("invalid worker prefix cache");
+    }
+
+    /** 在新页分配或重登记后撤销已失效的快照，防止相同页号后续复用造成误命中。 */
+    void Prune() {
+        records.remove_if([&](const Entry &row) { return !Resident(row.tokens, row.pages); });
+    }
+
+    /**
+     * 只在整段前向确认后发布。先淘汰同键和超额快照，再分配新副本，避免瞬时多占一个槽。
+     * @param owner 发布者在本次模型加载内的上下文号。
+     * @param tokens 已计算的完整 Token 序列，长度必须对齐整页。
+     * @param pages 本卡各池共用的已确认页表。
+     * @param save 执行器复制并检查模型状态的回调，返回前设备复制须已完成。
+     * @return 只有全部索引与快照均可用才返回 true。冲突时保留仍有活动引用的旧路径。
+     */
+    template<class Save>
+    bool Publish(uint64_t owner, const std::vector<int> &tokens, const std::vector<int> &pages, Save save) {
+        if (!owner || tokens.empty() || tokens.size() % pageSize || tokens.size() / pageSize != pages.size())
+            throw std::logic_error("invalid worker prefix boundary");
+
+        // 覆盖一条仍被其他请求引用的祖先路径可能让零引用的父页无法作为叶子回收。
+        std::vector<int> found;
+        for (auto *pool : pools) {
+            pool->Query(tokens, found);
+            std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+            for (size_t i = 0; i < found.size(); ++i) {
+                if (found[i] != pages[i] && pool->pageRefCount.at(found[i])) return false;
+            }
+        }
+
+        records.remove_if([&](const Entry &row) { return row.tokens == tokens; });
+        size_t count = 0;
+        records.remove_if([&](const Entry &row) { return row.owner == owner && ++count >= perRequest; });
+        if (records.size() >= limit) records.pop_back();
+        auto snapshot = save();
+        if (!snapshot) return false;
+        for (auto *pool : pools) pool->Record(tokens, pages);
+        Prune();
+        if (!Resident(tokens, pages)) return false;
+        records.push_front({tokens, pages, owner, std::move(snapshot)});
+        return true;
+    }
+
+    /**
+     * 取得不超过上限的最长完整前缀。查找不增加页引用，调用方在下一次写页前须完成领取。
+     * @param input 本次不可变输入，至少保留最后一个位置计算下一步分数。
+     * @param maximum 调度允许恢复的最大位置，单位 Token。
+     * @param fits 按本次可领额度筛选，不修改未选中的条目。
+     * @param valid 对整份模型状态进行只读布局检查。
+     * @return 借用条目，下一次修改索引前有效。校验失败时继续尝试更短位置。
+     */
+    template<class Fits, class Valid>
+    const Entry *Find(const std::vector<uint32_t> &input, size_t maximum, Fits fits, Valid valid) {
+        auto best = records.end();
+        for (auto it = records.begin(); it != records.end();) {
+            const auto size = it->tokens.size();
+            if (size <= maximum && size < input.size() && (best == records.end() || size > best->tokens.size()) &&
+                std::equal(it->tokens.begin(), it->tokens.end(), input.begin())) {
+                if (!Resident(it->tokens, it->pages) || !valid(*it->state)) {
+                    it = records.erase(it);
+                    continue;
+                }
+                if (fits(it->pages)) best = it;
+            }
+            ++it;
+        }
+        return best == records.end() ? nullptr : &*best;
+    }
+
+    /**
+     * 领取已确认的完整页。每个池各增加一次活动引用，描述符随请求归还。
+     * @param row 最近一次查询借用的本卡条目。
+     * @param targets 按登记顺序提供全新的空 K/V 描述符，形状为 [本卡头数, 前缀长度, 头维度]。
+     */
+    void Claim(const Entry &row, const std::vector<Data *> &targets) {
+        auto current = std::find_if(records.begin(), records.end(), [&](const Entry &r) { return &r == &row; });
+        if (current == records.end() || targets.size() != pools.size() || !Resident(row.tokens, row.pages))
+            throw std::logic_error("invalid worker prefix claim");
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto *dst = targets[i];
+            if (!dst || dst->pagedKVCacheData || !dst->pageIndex.empty() || dst->cudaData ||
+                pools[i]->dims.size() != 4 || std::find(targets.begin(), targets.begin() + i, dst) != targets.begin() + i)
+                throw std::logic_error("invalid worker prefix destination");
+        }
+        for (size_t i = 0; i < targets.size(); ++i) {
+            auto &dst = *targets[i];
+            auto *pool = pools[i];
+            dst.dataType = pool->dataType;
+            dst.UpdateUnitSize();
+            dst.dataDevice = pool->dataDevice;
+            dst.dataDeviceIds = pool->dataDeviceIds;
+            dst.Resize({pool->dims[2], int(row.tokens.size()), pool->dims[3]});
+            dst.pageLen = dst.lastPageLen = pool->pageLen;
+            dst.pageIndex = row.pages;
+            pool->Pick(dst.pageIndex);
+            dst.pagedKVCacheData = pool;
+            dst.isKVCache = dst.isPagedKVCache = true;
+        }
+        records.splice(records.begin(), records, current);
+    }
+
+    /** 仅供本卡资源统计遍历，返回的引用不得跨操作保存。 */
+    const std::list<Entry> &Entries() const { return records; }
+
+    /** 串行清理所有前缀，保留已领取的活动引用。返回移除的快照条数。 */
+    size_t Clear() {
+        const auto total = records.size();
+        records.clear();
+        for (auto *pool : pools) pool->ClearPrefix();
+        return total;
+    }
+};
+
+} // namespace weaveinfer::distributed

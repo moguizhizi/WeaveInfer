@@ -89,6 +89,9 @@ class GenerationBudget {
     uint32_t chunk;       ///< 本轮单请求最大计算位置数，受预热和分块配置约束。
     uint64_t reserved{};  ///< 下一步跨页的运行请求数，按已安排计划的结束位置计算，轮末作废。
 
+    uint64_t overlap{};   ///< 登记本轮全部运行项时待抵扣的重复引用数，每个共享物理页只收取一次。
+    uint32_t restored{};  ///< 正在准入的已领前缀长度，首次安排实际输入后清零。
+
     /** 精确计算新增页。已经占用的独占尾页有空位时先用尽空位。 */
     uint64_t Additional(uint32_t start, uint32_t count, uint32_t capacity) const {
         if (start > capacity || count > capacity - start || count > chunk)
@@ -101,20 +104,41 @@ class GenerationBudget {
     }
 
 public:
-    GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize)
-        : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize) {
+    GenerationBudget(ResidentKVLimit kv, uint32_t slots, uint32_t tokens, uint32_t states, uint32_t chunkSize,
+                     uint64_t shared = 0)
+        : pool(kv), limits{slots, tokens, kv.pages, states}, free(limits), chunk(chunkSize), overlap(shared) {
         if (!pool.pageTokens || !chunk) throw std::logic_error("incomplete generation budget");
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
     void Hold(uint32_t computed) {
-        const AdmissionRoom held{1, 0, pool.Required(computed), 1};
+        const auto skip = std::min<uint64_t>(overlap, computed / pool.pageTokens);
+        const AdmissionRoom held{1, 0, pool.Required(computed) - skip, 1};
         if (!free.Fits(held)) throw std::logic_error("inconsistent active generation usage");
         free.Withhold(held);
+        overlap -= skip;
+    }
+
+    /**
+     * 确认新请求已领取的只读前缀。先从准入余量扣除原可回收页，不计计算 Token。
+     * @param end 实际恢复位置，必须是完整页边界。
+     * @param shared 已被其他活动请求使用的页数。
+     * @param available 当前候选可见的剩余预算，可能已扣除等待保护。
+     */
+    void Restore(uint32_t end, uint32_t shared, AdmissionRoom &available) {
+        if (restored || !end || end % pool.pageTokens || shared > pool.Required(end))
+            throw std::logic_error("invalid generation restore");
+        const auto charge = pool.Required(end) - shared;
+        if (charge >= available.pages || charge >= Available().pages)
+            throw std::logic_error("no room for restored request input");
+        available.pages -= charge;
+        free.pages -= charge;
+        restored = end;
     }
 
     /** 返回准入可用量。运行请求仍可使用逻辑预留，普通候选和等待保护均不能重复占用。 */
     AdmissionRoom Available() const {
+        if (overlap) throw std::logic_error("unaccounted shared pages");
         auto room = free;
         room.pages -= std::min(room.pages, reserved);
         return room;
@@ -125,6 +149,7 @@ public:
 
     /** 返回满足本次调用可用量的连续位置上限，调用本身不改预算。 */
     uint32_t Allowance(uint32_t start, const AdmissionRoom &room) const {
+        if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
         if (room.pages >= pool.Required(maximum)) return maximum;
         const auto tail = (pool.pageTokens - start % pool.pageTokens) % pool.pageTokens;
@@ -143,9 +168,11 @@ public:
     void Debit(uint32_t start, uint32_t count, uint32_t capacity, bool newcomer) {
         const uint32_t extra = newcomer ? 1 : 0;
         const AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
-        if ((newcomer && (start || !count)) || !(newcomer ? Available() : free).Fits(need))
+        if ((newcomer ? (start != restored || !count) : restored != 0) ||
+            !(newcomer ? Available() : free).Fits(need))
             throw std::logic_error("generation budget exceeded");
         free.Withhold(need);
+        restored = 0;
         if (Grows(start + count, capacity)) ++reserved;
     }
 

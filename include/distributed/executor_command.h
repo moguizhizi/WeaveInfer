@@ -10,6 +10,18 @@ namespace weaveinfer::distributed {
 /** 当前普通 TP 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
 
+/** 每次进程模型加载时固定的本卡前缀规则。缺少此配置表示关闭，空配置表示启用默认规则。 */
+struct PrefixOptions {
+    uint32_t tokens{}; ///< 优先按 Token 指定间隔，正数必须与实际页长对齐。
+    uint32_t pages{};  ///< 兼容按页指定，两个字段不能同时非零。
+
+    /** 校验间隔可由分块接口表示。两字段均为零时使用模型默认值。 */
+    bool Valid(uint32_t pageSize) const {
+        return pageSize && !(tokens && pages) && tokens <= INT32_MAX && tokens % pageSize == 0 &&
+               pages <= INT32_MAX / pageSize;
+    }
+};
+
 /** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
 inline constexpr double kDefaultGpuMemoryUtilization = 0.90;
 
@@ -50,6 +62,9 @@ struct ExecutorCommand {
     uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
     std::optional<ContinuationGuard> guard{}; ///< 仅 BeginRequest 可携带，无此字段时禁止提前续算。
     SamplingParameters sampling{}; ///< 本代固定参数，仅 BeginRequest 可设置，后续批次按请求键查找。
+    std::optional<PrefixOptions> prefix{}; ///< 仅加载时指定，未设置时沿用原帧。
+    uint32_t restoreLimit{}; ///< 初始化时最多可恢复的整页 Token 数，零表示本次不领取。
+    uint32_t restorePages{}; ///< 允许领取的原零引用页数，剩余页留给本轮的实际输入。
 };
 
 /**
@@ -109,6 +124,8 @@ struct ExecutorReply {
     uint64_t kvPages{}; ///< 单卡加载时为本卡页数。普通 TP 汇总时为各卡同等需求下的共同上限。旧单卡帧零表示未上报。
     std::vector<ResourceUsage> rankUsage; ///< 协调器聚合多卡控制或计算回执时按编号保存各卡独立占用，不回写控制帧。
     std::vector<uint64_t> rankKVPages; ///< 仅多卡加载汇总时按组内编号保存各卡同规格池上限，交给本副本调度器。
+
+    uint32_t sharedPages{}; ///< 初始化或收尾时与其他活动请求重合的逻辑页数。逐卡核对，不传物理地址。
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。

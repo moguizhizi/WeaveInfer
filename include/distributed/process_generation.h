@@ -14,6 +14,7 @@ struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
     std::string finishReason;       ///< 生命周期首次裁决的原因，包括超时和取消。
     bool admitted = true;           ///< 初次等待期间已结束时为假。抢占后仍保留首次准入事实。
+    uint32_t restoredTokens{}; ///< 最近一次实际准入确认的前缀长度，包含抢占前已接受并用于重建的输入。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -129,12 +130,12 @@ public:
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{});
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{});
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -237,6 +238,8 @@ private:
     };
     std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
+    std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
+    uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
@@ -262,7 +265,7 @@ private:
     void Isolate(const RequestKey &key);
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
-        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize};
+        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize, sharedPages};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
@@ -290,7 +293,7 @@ private:
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，只有归还允许在等待期间变更等待队列。 */
-    void Control(const ExecutorCommand &cmd, const GenerationEvents &events);
+    ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
     /** 按请求归还已经结束的分配，未收到本次确认时绝不交付成功或复用槽位。 */
     void FinishRound(const GenerationEvents &events);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

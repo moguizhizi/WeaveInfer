@@ -113,6 +113,9 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 /** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
+inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
+inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
+inline constexpr uint32_t kRestoreLimit = 0x31545352; // RST1，初始化时声明整页恢复上限。
 /** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
 
@@ -150,6 +153,11 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
+        throw std::invalid_argument("invalid prefix cache options");
+    if (cmd.restorePages > cmd.restoreLimit / 128 || (cmd.restoreLimit && (cmd.op != ExecutorOp::BeginRequest || cmd.restoreLimit % 128 ||
+                             cmd.restoreLimit >= cmd.prompt.size())))
+        throw std::invalid_argument("invalid prefix restore limit");
     if (withSampling && (cmd.op != ExecutorOp::BeginRequest || !cmd.sampling.Valid()))
         throw std::invalid_argument("invalid request sampling parameters");
     if (cmd.guard && cmd.op != ExecutorOp::BeginRequest)
@@ -181,8 +189,9 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit) {
-                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) > kMaxPayload)
+            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit || cmd.prefix) {
+                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) +
+                    (cmd.prefix ? 12 : 0) > kMaxPayload)
                     throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
             }
@@ -197,6 +206,11 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 Put32(out, kPrefillLimit);
                 Put32(out, cmd.prefillLimit);
             }
+            if (cmd.prefix) {
+                Put32(out, kPrefixOptions);
+                Put32(out, cmd.prefix->tokens);
+                Put32(out, cmd.prefix->pages);
+            }
             break;
         case ExecutorOp::BeginRequest:
             PutKey(out, cmd.key);
@@ -206,7 +220,12 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
             for (auto token : cmd.prompt) Put32(out, token);
-            if (cmd.step || cmd.guard || withSampling) Put64(out, cmd.step);
+            if (cmd.step || cmd.guard || withSampling || cmd.restoreLimit) Put64(out, cmd.step);
+            if (cmd.restoreLimit) {
+                Put32(out, kRestoreLimit);
+                Put32(out, cmd.restoreLimit);
+                Put32(out, cmd.restorePages);
+            }
             if (cmd.guard) {
                 if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withSampling ? 28 : 0)) / 4)
                     throw std::invalid_argument("oversized continuation guard");
@@ -255,7 +274,11 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                     throw std::runtime_error("invalid request slots");
                 while (!in.Empty()) {
                     const auto tag = in.U32();
-                    if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
+                    if (tag == kPrefixOptions) {
+                        cmd.prefix = PrefixOptions{in.U32(), in.U32()};
+                        if (!cmd.prefix->Valid(128)) throw std::runtime_error("invalid prefix cache interval");
+                        break; // 加载帧最后一段。Finish 拒绝重复及乱序。
+                    } else if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
                         cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization) {
                         const auto bits = in.U64();
                         std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
@@ -284,6 +307,14 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                     throw std::runtime_error("invalid replay output count");
                 while (!in.Empty()) {
                     const auto tag = in.U32();
+                    if (tag == kRestoreLimit && !cmd.guard && !cmd.restoreLimit) {
+                        cmd.restoreLimit = in.U32();
+                        cmd.restorePages = in.U32();
+                        if (!cmd.restoreLimit || cmd.restoreLimit % 128 || cmd.restoreLimit >= cmd.prompt.size() ||
+                            cmd.restorePages > cmd.restoreLimit / 128)
+                            throw std::runtime_error("invalid prefix restore limit");
+                        continue;
+                    }
                     if (tag == kSamplingParameters) {
                         cmd.sampling = {ReadSamplingDouble(in), in.U32(), ReadSamplingDouble(in), in.U32()};
                         if (!cmd.sampling.Valid() || cmd.sampling.IsDefault())
@@ -461,6 +492,12 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
+    if (cmd.restoreLimit || reply.sharedPages) {
+        if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest && !cmd.release)
+            throw std::invalid_argument("unexpected shared page receipt");
+        Put32(out, kSharedPages);
+        Put32(out, reply.sharedPages);
+    }
     if (cmd.memoryStats != reply.memory.has_value())
         throw std::invalid_argument("unexpected memory statistics");
     if (reply.memory) {
@@ -511,7 +548,9 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
          reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
-        (cmd.op == ExecutorOp::BeginRequest && (reply.computed || reply.usage.slots != 1)) ||
+        (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
+            (reply.computed && reply.computed >= cmd.prompt.size()) ||
+            reply.usage.pages != reply.computed / 128 || reply.usage.slots != 1)) ||
         ((cmd.release || cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
           cmd.op == ExecutorOp::LoadModel) && (reply.computed || reply.usage.pages ||
           reply.usage.slots || reply.usage.bytes)))
@@ -539,6 +578,14 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
+    if (cmd.restoreLimit || (!in.Empty() && (cmd.op == ExecutorOp::EndRequest || cmd.release))) {
+        if (in.U32() != kSharedPages) throw std::runtime_error("missing shared page receipt");
+        reply.sharedPages = in.U32();
+        if (reply.sharedPages > 16 || (!cmd.restoreLimit && !reply.sharedPages) ||
+            (cmd.restoreLimit && (reply.sharedPages > reply.usage.pages ||
+                                  reply.usage.pages - reply.sharedPages > cmd.restorePages)))
+            throw std::runtime_error("invalid shared page receipt");
+    }
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
             throw std::runtime_error("missing memory statistics");
@@ -572,7 +619,8 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
     for (size_t rank = 1; rank < world; ++rank) {
         try {
             const auto peer = DecodeReply(cmd, messages[rank].payload);
-            if (peer.vocab != result.vocab || peer.computed != result.computed)
+            if (peer.vocab != result.vocab || peer.computed != result.computed ||
+                peer.sharedPages != result.sharedPages)
                 throw std::runtime_error("inconsistent TP control progress");
             result.rankUsage.push_back(peer.usage);
         } catch (const std::exception &error) {
@@ -592,7 +640,7 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->prefillLimit ||
+            it->memoryStats || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||

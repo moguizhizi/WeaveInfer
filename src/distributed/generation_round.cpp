@@ -92,7 +92,7 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
  * @param cmd 首块准入或已结束代次的归还命令。准入时仍在遍历等待队列，不能重入交接。
  * @param events 归还期间接收本副本的新事件，不重新组批。
  */
-void ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events) {
+ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     std::optional<ExecutorReply> reply;
     if (!begin && events.wait && backend.releaseAsync) {
@@ -106,14 +106,25 @@ void ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEven
 
     if (!reply || !reply->HasUsageFrom(backend.ranks) ||
         ((backend.ranks > 1 || reply->vocab) && reply->vocab != confirmed.vocab) ||
-        reply->computed || reply->usage.pages ||
+        reply->computed > cmd.restoreLimit || reply->computed % ResidentLimit().pageTokens ||
+        reply->usage.pages != ResidentLimit().Required(reply->computed) ||
         reply->usage.slots != (begin ? 1u : 0u) || (!begin && reply->usage.bytes))
         throw std::runtime_error("unconfirmed request resource change");
+    if (begin) {
+        if (reply->sharedPages > reply->usage.pages || reply->usage.pages - reply->sharedPages > cmd.restorePages)
+            throw std::runtime_error("invalid restored page accounting");
+        sharedPages += reply->sharedPages;
+    } else {
+        if (reply->sharedPages > sharedPages || (running.size() == 1 && reply->sharedPages != sharedPages))
+            throw std::runtime_error("invalid detached page accounting");
+        sharedPages -= reply->sharedPages;
+    }
+    return std::move(*reply);
 }
 
 /**
- * 仅在本轮没有任何可计算位置时按优先级和实际准入顺序选择释放对象。这里没有共享页和待清理分配，
- * 所有请求的最小下一步都是一个位置。非空满页归还后，至少一个同伴可继续计算。
+ * 仅在本轮没有任何可计算位置时按优先级和实际准入顺序选择释放对象。
+ * 每次领取完整前缀后必须安排至少一个真实输入。共享前缀不单独提供可写空间。
  */
 void ProcessGeneration::PreemptLatest(const GenerationEvents &events) {
     if (running.size() < 2) throw std::runtime_error("no viable generation under confirmed KV capacity");
@@ -180,7 +191,10 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, room.Available());
     };
 
-    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    // 解除最后一个共享引用前，单次抢占可能只归还状态槽。每次确认后重新试算，
+    // 每次最多移除一个请求，尝试总数受初始运行集合大小限制。
+    const size_t attempts = prefix ? std::max<size_t>(1, running.size()) : 2;
+    for (size_t attempt = 0; attempt < attempts; ++attempt) {
         for (const auto &entry : running) room.Hold(entry.second.request.Counts().computed);
 
         // 候选只替代续算顺序和指令构造。重新核算本轮预算，准入始终扫描当前等待队列。
@@ -197,7 +211,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         }
 
         if (!running.empty() && selected.empty()) {
-            if (attempt) throw std::runtime_error("no progress after KV reclamation");
+            if (attempt + 1 == attempts) throw std::runtime_error("no progress after KV reclamation");
             PreemptLatest(events);
             FinishRound(events);
             room = NewBudget();
@@ -233,9 +247,21 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                     guard.deadlineNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         item.ticket.deadline.time_since_epoch()).count();
             }
+            if (prefix) {
+                if (!available.pages) throw std::logic_error("missing room for first prefix input");
+                const auto page = ResidentLimit().pageTokens;
+                const auto pages = uint32_t((begin.prompt.size() - 1) / page);
+                begin.restoreLimit = pages * page;
+                begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - 1));
+            }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
-            Control(begin, events);
+            const auto init = Control(begin, events);
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
+            item.result.restoredTokens = init.computed;
+            if (init.computed) {
+                room.Restore(init.computed, init.sharedPages, available);
+                request.Restored(begin.key, init.computed);
+            }
             plan(order, &available, nullptr);
             return true;
         });

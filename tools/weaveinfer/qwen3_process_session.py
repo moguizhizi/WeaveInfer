@@ -161,7 +161,7 @@ class Qwen3ProcessSession:
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
                  cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
-                 waiting_protection_ms=5000):
+                 waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -188,8 +188,19 @@ class Qwen3ProcessSession:
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
         if self._dense_qwen35 and (cuda_graph or custom_allreduce or
-                prefix_cache or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
-            raise ValueError("Qwen3.5 process requires FP16 Eager without prefix cache, page=128, tokens=2048")
+                (prefix_cache and len(device_ids) > 1) or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
+            raise ValueError("Qwen3.5 process requires FP16 Eager, page=128, tokens=2048, prefix cache only on TP1")
+        self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
+        if (type(snapshot_pages) is not int or
+                (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or
+                (snapshot_tokens is not None and (type(snapshot_tokens) is not int or
+                    not 1 <= snapshot_tokens <= 2147483647 or snapshot_tokens % 128 or snapshot_pages != -1))):
+            raise ValueError("invalid Qwen3.5 snapshot interval")
+        if self._dense_qwen35 and prefix_cache:
+            self._prefix_options = dict(snapshot_tokens=snapshot_tokens or 0,
+                                        snapshot_pages=0 if snapshot_pages == -1 else snapshot_pages)
+        elif snapshot_tokens is not None or snapshot_pages != -1:
+            raise ValueError("snapshot interval requires Qwen3.5 prefix cache")
         if (type(chunked_prefill_size) is not int or
                 (chunked_prefill_size != -1 and not 1 <= chunked_prefill_size <= 2147483647)):
             raise ValueError("chunked_prefill_size must be -1 or positive int32")
@@ -331,6 +342,16 @@ class Qwen3ProcessSession:
 
     def _check_graph(self, report, *, reset=False, decodes=None, cleared=False):
         key = "graph_after_unload" if reset else "graph"
+        if self._dense_qwen35 and report.get("event") in ("ready", "shutdown"):
+            actual = report.get("prefix_cache")
+            if (actual != self._prefix_options or (actual is not None and (
+                    any(type(value) is not int for value in actual.values()) or
+                    report.get("continuous_batching") != 1))):
+                raise RuntimeError("Qwen3.5 prefix cache configuration mismatch")
+        if self._prefix_options is not None:
+            if report.get("execution") != "eager" or key in report:
+                raise RuntimeError("invalid Qwen3.5 prefix execution mode")
+            return
         if not self.cuda_graph and not self.custom_allreduce and not self.prefix_cache and key not in report:
             return  # Eager 客户端兼容旧原生报告；Graph 必须具有执行证据。
         expected = "decode_cuda_graph" if self.cuda_graph else "eager"
@@ -419,6 +440,10 @@ class Qwen3ProcessSession:
                     command += ["--custom-allreduce", "1"]
                 if self.prefix_cache:
                     command += ["--prefix-cache", "1"]
+                for unit in ("tokens", "pages"):
+                    value = (self._prefix_options or {}).get("snapshot_" + unit)
+                    if value:
+                        command += ["--prefix-cache-snapshot-interval-" + unit, str(value)]
                 (self.output / "command.txt").write_text(shlex.join(command) + "\n")
                 stdout = self._stack.enter_context((self.output / "native.stdout.log").open("wb"))
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
@@ -646,6 +671,13 @@ class Qwen3ProcessSession:
                         len(ids) > request.get("max_new_tokens", 32) or
                         result.get("finish_reason") not in ("eos", "length")):
                         raise RuntimeError("invalid session generated output")
+                    if self._prefix_options is not None:
+                        restored = result.get("restored_tokens")
+                        # 抢占重入后，已提交的输出也可能成为输入，末尾仍须实际计算。
+                        limit = len(request["token_ids"]) + len(ids) - 1
+                        if (type(restored) is not int or not 0 <= restored < limit or
+                                restored % (self._prefix_options["snapshot_tokens"] or 128)):
+                            raise RuntimeError("invalid Qwen3.5 restored prefix length")
                     eos = request.get("eos_token_ids", [])
                     finish = "eos" if ids[-1] in eos else "length"
                     if (result["finish_reason"] != finish or any(token in eos for token in ids[:-1]) or

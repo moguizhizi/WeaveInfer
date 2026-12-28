@@ -104,8 +104,9 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
  * @param active 本卡活动上下文，核对成功前不撤销本代引用。
  * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
  * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
+ * @return 实际移除时仍被其他请求持有的页数。重复收尾不再扣减共享计数。
  */
-inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
+inline uint32_t ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
     const auto found = active.find(release.key.uuid);
     if (found != active.end()) {
         const auto &req = found->second;
@@ -121,7 +122,7 @@ inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, c
     auto report = Completed(submission.completion);
     if (submission.logits || !report.items.empty() || !report.release)
         throw std::runtime_error("missing or mixed preemption receipt");
-    ConfirmRelease(active, release.key, *report.release);
+    return ConfirmRelease(active, release.key, *report.release) ? report.release->sharedPages : 0;
 }
 
 /**
@@ -156,6 +157,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
                 throw std::runtime_error("missing per-request decode token");
             item.decodeToken = results + req.resultSlot;
+            item.decodeId = req.sample;
         }
         batch.items.push_back(std::move(item));
         offset += cmd.count;

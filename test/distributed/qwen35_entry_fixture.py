@@ -231,6 +231,16 @@ def serve(args, report):
             return concurrent(channel, Path(args["--model"]), report, cache)
         case = Path(args["--model"]).name
         capability = {}
+        if case.startswith("resident_prefix_"):
+            if args.get("--prefix-cache") != "1" or "WEAVEINFER_WORKER_HICACHE" in os.environ:
+                raise ValueError("expected native prefix cache without legacy worker config")
+            report["prefix_cache"] = {
+                "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
+                for unit in ("tokens", "pages")}
+            if case == "resident_prefix_missing":
+                report.pop("prefix_cache")
+            if case == "resident_prefix_bool":
+                report["prefix_cache"]["snapshot_pages"] = False
         if case.startswith("resident_"):
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
                               request_deadline="monotonic_ns")
@@ -249,6 +259,8 @@ def serve(args, report):
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "resident_prefix_changed":
+                        report["prefix_cache"]["snapshot_tokens"] = 256
                     if case == "resident_bad_close":
                         cache[-1]["active"] = True
                     if case == "resident_switched":
@@ -289,6 +301,10 @@ def serve(args, report):
                         result["kv_rejection"] = evidence
                     send(channel, result)
                     continue
+                if case.startswith("resident_prefix_") and data["op"] == "clear_prefix_cache":
+                    send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
+                                       execution="eager", cache=cache))
+                    continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
                 case = Path(args["--model"]).name
@@ -318,8 +334,18 @@ def serve(args, report):
                         result["cancelled"] = False
                     send(channel, result)
                     return
-                send(channel, dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
-                                   token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache))
+                result = dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
+                              token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
+                if case.startswith("resident_prefix_"):
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = {
+                        "resident_prefix_unaligned": 127, "resident_prefix_over": 384,
+                        "resident_prefix_fraction": 128.0, "resident_prefix_negative": -128,
+                        "resident_prefix_wrong_step": 128,
+                    }.get(case, 256 if data["id"] == 2 else 0)
+                    if case == "resident_prefix_absent":
+                        result.pop("restored_tokens")
+                send(channel, result)
 
 
 def main():

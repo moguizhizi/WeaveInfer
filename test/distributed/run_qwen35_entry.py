@@ -37,7 +37,7 @@ REJECT = {
     "switched_worker": ([], "worker changed during shutdown"),
     "tp_duplicate": (["--tp", "1,1"], "TP devices must be distinct"),
     "graph": (["--cuda-graph"], "requires FP16 Eager"),
-    "prefix": (["--prefix-cache", "true"], "requires FP16 Eager"),
+    "prefix": (["--prefix-cache", "true", "--tp", "2"], "requires FP16 Eager"),
     "page": (["--page_size", "16"], "requires FP16 Eager"),
     "capacity": (["--tokens", "4096"], "requires FP16 Eager"),
     "moe": ([], "expected unquantized dense"),

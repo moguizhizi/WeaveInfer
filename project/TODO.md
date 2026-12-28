@@ -527,7 +527,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L18b](#tp-04l18b) | [8.5.4 前缀回载的 GPU 页预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 分别从 CPU、磁盘回载，逐池核对新增目标页只计一次 |
 | [TP-04L18c](#tp-04l18c) | [8.5.4 前缀引用与可回收容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接常驻请求[领取和归还记账](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-references)，分层回载另验 | 待编译及 GPU 验证 | 未验收 | 核对共享页被引用时立即排除且不重复扣减，持有期间禁止淘汰 |
 | [TP-04L18c1](#tp-04l18c1) | 共享前缀来源与逐卡引用记录 | 已接 14 项 C++ 主机检查 | 待编译及主机执行 | 未验收 | 核对共享来源、活动代次、连续范围、解除顺序及错误帧拒绝 |
-| [TP-04L18d](#tp-04l18d) | [8.5.4 缓存失效或恢复失败后的预算重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 安全清理后按有效前缀重算本轮 KV 页和 Token 预算，重新检查准入 |
+| [TP-04L18d](#tp-04l18d) | [8.5.4 缓存失效或恢复失败后的预算重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接[常驻前缀撤销与缩短重试](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-retry) | 待编译及 GPU 验证 | 未验收 | 安全清理后按有效前缀重算本轮 KV 页和 Token 预算，重新检查准入 |
+| [TP-04L18d1](#tp-04l18d1) | 失效回退逐卡记录判定 | 已接 Python 合成证据 | 17/17 通过 | 验收成功 | 仅核对记录和异常判定，不含真实通信或设备执行 |
+| [TP-04L18d2](#tp-04l18d2) | 撤销协议与预算重算 | 已接 19 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 核对单卡、TP、错误帧、缩短与从头重算、增长预留 |
+| [TP-04L18d3](#tp-04l18d3) | TP2 领取前失效与安全清理 | 已补 5 组正式设备对照 | 待编译及 GPU 验证 | 未验收 | 核对撤销证据、逐卡页和续算进度，对照冷请求生成 |
 | [TP-04L19a](#tp-04l19a) | [8.6.1 KV 页不足时优先缩小 Prefill 分块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对最大合法块长，能缩块执行时保留缓存 |
 | [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
 | [TP-04L19c](#tp-04l19c) | [8.6.1 最小合法分块与淘汰评估边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 区分 KV 页不足和 Token 预算不足，核对何时进入淘汰评估 |
@@ -2717,6 +2720,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l18d"></a>
 
 **TP-04L18d｜缓存失效或恢复失败后的预算重算**　覆盖前缀失效和单卡部分恢复失败。核对各卡按[恢复规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore)安全清理本次新增引用与私有状态，执行器校验有效位置，各 Worker [重新协商共同恢复位置](#tp-04i)。沿用[图 41](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) 的输入和页长，假设本轮可安排全部剩余输入且有效前缀均驻留本卡。回退至 2048 个 Token 时应重算为 4096 个计算 Token、每池新增 32 页。无共同前缀时应为 6144 个计算 Token、每池新增 48 页。调度器应按更新后的需求重新判断准入。
+
+<a id="tp-04l18d1"></a>
+
+**TP-04L18d1｜失效回退逐卡记录判定**　[后台模拟入口](../test/distributed/run_qwen35_tp_retry.py)的五个完整场景与十二个损坏记录，证据目录 `20261228T023126Z_qwen35_tp_retry_e6cc8446`。覆盖撤销、选择、真实前向起点和输入的判定逻辑，数据由脚本合成。
+
+<a id="tp-04l18d2"></a>
+
+**TP-04L18d2｜撤销协议与预算重算**　[主机检查器](../test/distributed/prefix_check.cpp)按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-retry)核对不同卡的确认和拒绝、身份及位置不符、异常中断、重复缩短、截止零上限、资源预算及额外的增长预留。6144 Token 只用于公共预算算例。
+
+<a id="tp-04l18d3"></a>
+
+**TP-04L18d3｜TP2 领取前失效与安全清理**　通过[常驻入口](../test/distributed/run_qwen35_tp_retry.py)分别触发两张卡单独或同时失效、无共同快照、连续两次缩短。确认未使用失效槽位，核对旧引用和私有状态清理后同代重建、已领取卡与未领取卡的不同进度及续算范围。设备通信异常仍走隔离路径。
 
 <a id="tp-04l19a"></a>
 

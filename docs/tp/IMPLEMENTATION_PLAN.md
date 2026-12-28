@@ -1555,6 +1555,25 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 - `--build <已有产物目录>` 使用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)模拟各卡标志取交集，核实离散位置、空交集、异常与逐卡回执判定。
 - 增加 `--model <模型目录> --architecture <编译架构>` 在两个可见设备上实际加载模型，比较命中、部分命中、清空和淘汰后的输出与同组冷启动请求。该组不强制制造两卡不同的淘汰时序，不能单独作为离散交集的设备验收。
 
+<a id="tp-prefix-retry"></a>
+
+#### 选定共同位置后有卡无法领取
+
+[TP-04L18d](../../project/TODO.md#tp-04l18d) 对应[图 109](QWEN35_PROCESS_MIGRATION.md#fig-common-restore)。先区分明确失效与结果不可信。协商前已淘汰的快照从本卡候选中排除。协商后若能确认本卡尚未领取任何页，且选中位置的页索引已失效，允许缩短范围。通信失败、进度矛盾、设备复制失败或归属不明仍隔离。常规命中没有额外消息。
+
+| 模块及实现 | 处理顺序 |
+| --- | --- |
+| [缓存索引](../../src/distributed/worker_prefix.h)与[稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++、CUDA Runtime | 领取前校验索引，先领整页后复制私有卷积和递归状态。撤销时确认本卡设备停止访问，逐池核对引用，销毁本次上下文，再次核对引用。保留原请求、输入和仍有效的共享快照，不登记本代已结束 |
+| [公共协议](../../src/distributed/executor_protocol.h)与[进程组](../../src/distributed/process_group.cpp)，C++ | 仅在各卡选中位置相同、至少一卡明确报告领取失效时，沿原截止时间发新序号。DCL1 报告未持页的失败位置，RST2 携带原请求键、撤销位置和受限页预算，不重传输入。恢复上限降至该位置前一个页边界，按原规则重新求交集。上限为零时只清理，首次输入从零开始 |
+| [Worker](../../src/distributed/executor_worker.cpp)，C++ | 校验代次、旧位置和未执行条件，保留采样槽、随机流和停止条件。失效上下文禁止执行。若重准入时已下发其他请求的独立批次，先收全并核实该批结果，只重试前缀恢复 |
+| [调度器](../../src/distributed/generation_round.cpp)，C++ | 只按最终确认的共同长度和逐卡来源计费。独立批次产生的共享来源先核对物理增长。复用前缀不扣计算量，按实际剩余页和 Token 预算决定首块大小 |
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--tp-retry-only`。三种验收分别记录。
+
+- `--fixtures-only` 使用 [Python 判定器](../../test/distributed/run_qwen35_tp_retry.py)核对合成记录，拒绝遗失的撤销证据、错误进度、失效上下文执行及错误的 Decode 输入。
+- `--build <已有产物目录>` 使用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)核对控制帧、缩短上限、通信失败不重试及[图 41](QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget)的 6144 Token 预算算例。该算例仅验证公共预算算法，当前设备路径仍限制为 2048 个位置。
+- 另加 `--model <模型目录> --architecture <编译架构>` 通过 Python 正式 TP2 会话构造已发布快照。只有开启索引诊断时才允许逐卡指定领取前淘汰位置。核对两卡各次选择、清理后的逐卡回执、实际续算页号和首块，分别对照清空缓存后的生成。覆盖根卡、非根卡、双卡同时失效、完全重算及连续两次失效。
+
 <a id="tp-prefix-eviction"></a>
 
 ### 7.17 两卡独立淘汰后的共同续算

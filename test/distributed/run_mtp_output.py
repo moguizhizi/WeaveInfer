@@ -4,12 +4,13 @@
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
-EXPECTED = dict(all_matched="4 12345", first="0 7", middle="2 127", last="3 1237", zero_id="0 0",
+EXPECTED = dict(all_matched="4 12345", first="0 7", page_room="0 7", middle="2 127", last="3 1237", zero_id="0 0",
                 eos_first="1 1", eos_second="2 12", eos_last="4 1234", eos_correction="0 7", eos_bonus="4 12345")
 EXPECTED.update(dict.fromkeys(("bad_row", "stale_step", "truncated", "bad_candidate", "few_candidates", "no_restore",
                                "no_result", "bad_token", "restore_error", "stale_pages", "late_failure", "peer_accept",
                                "peer_position", "over_accept", "bad_prefix", "peer_suffix", "lost_tail", "wrong_range",
-                               "ahead", "lost_page"), "rejected"))
+                               "ahead", "lost_page", "short_map", "old_start", "freeze_tail", "zero_keep", "over_keep",
+                               "no_room", "bad_room", "invalid_layout"), "rejected"))
 
 
 def probe(args, directory, row, *, peer=False):

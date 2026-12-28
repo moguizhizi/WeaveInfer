@@ -1,4 +1,5 @@
 #include "distributed/executor_batch.h"
+#include "distributed/qwen35_cache_state.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/request_lifecycle.h"
 #include <iostream>
@@ -50,7 +51,19 @@ std::string Verify(const std::string &name) {
     if (name == "stale_step") --logits.rows[4].step;
     if (name == "truncated") logits.rows.pop_back();
 
-    unsigned retained = 0, calls = 0;
+    if (!batch.items.at(0).prepareDraft || !batch.items.at(1).prepareDraft)
+        throw std::logic_error("missing prediction preparation");
+    qwen35::CachePosition position;
+    position.Restore(127);
+    position.Submit(127, 5, "FL", [](weaveinfer::Qwen35CacheProgress &writes) {
+        using Write = weaveinfer::Qwen35CacheProgress::Write;
+        writes.Record(0, Write::KV, 5);
+        writes.Record(1, Write::Conv, 5);
+        writes.Record(1, Write::Recurrent, 5);
+    });
+    std::vector<int> pages{3, 1};
+    if (name == "short_map") pages.pop_back();
+    unsigned retained = 0, calls = 0, restored = 0;
     ItemProgress verified{127, 5, {1, 0, 0}, {}, 0};
     if (name == "lost_page") verified.allocated.pages = 0;
     auto &v = verified.verification.emplace();
@@ -59,18 +72,39 @@ std::string Verify(const std::string &name) {
     if (name == "few_candidates") v.candidates.pop_back();
     v.retain = [&](uint32_t end) -> ResourceUsage {
         if (retained || end < 128 || end > 132) throw std::logic_error("wrong retained position");
-        if (name == "restore_error") throw std::runtime_error("state restoration failed");
+        position.Retain(name == "old_start" ? 126 : 127, 5, name == "zero_keep" ? 127 :
+                        (name == "over_keep" ? 133 : end), 128, pages, name == "freeze_tail" ? 1 : 0,
+            [&](uint32_t slot, uint32_t keep, uint32_t tail) {
+                if (slot != end - 128 || keep != (end + 127) / 128 || tail != end - 128 * (keep - 1) ||
+                    ++restored != 1 || end == 132 || position.UsableAt(127))
+                    throw std::logic_error("wrong rollback position");
+                if (name == "restore_error") throw std::runtime_error("state restoration failed");
+            }, [&] {
+                return name != "invalid_layout" && pages.size() == (end + 127) / 128 && pages.front() == 3 &&
+                       (pages.size() == 1 || pages.back() == 1) && restored == unsigned(end < 132);
+            });
+        if (!position.UsableAt(end)) throw std::logic_error("invalid committed position");
         retained = end;
         return {name == "stale_pages" ? 3u : (end + 127) / 128, 1, 0};
     };
     if (name == "no_restore") v.retain = {};
     if (name == "no_result") verified.verification.reset();
     BatchReport report;
+    const bool room = name == "page_room" || name == "no_room" || name == "bad_room";
+    if (room) {
+        report.readyPages = 0;
+        report.safePages = 1;
+        if (name != "no_room") report.retainedRoom = [&] {
+            if (retained != 128 || !position.UsableAt(128)) throw std::logic_error("premature page accounting");
+            return std::make_pair(1u, name == "bad_room" ? 0u : 2u);
+        };
+    }
     report.items.emplace_back(key, std::move(verified));
     report.items.emplace_back(other, ItemProgress{127, 1, {}, {}, 5});
 
     std::array<uint32_t, 6> target{1, 2, 3, 4, 5, 6};
-    if (name == "first" || name == "eos_correction") target[0] = 7;
+    if (name == "first" || name == "eos_correction" || name == "restore_error" ||
+        name == "invalid_layout" || room) target[0] = 7;
     if (name == "middle") target[2] = 7;
     if (name == "last") target[3] = 7;
     if (name == "bad_token") target[2] = 8;
@@ -91,6 +125,8 @@ std::string Verify(const std::string &name) {
                 throw std::logic_error("partial publication after failure");
         if ((name == "bad_row" || name == "stale_step" || name == "truncated") && calls)
             throw std::logic_error("sampled malformed table");
+        if ((name == "restore_error" || name == "invalid_layout") && (position.UsableAt(128) || position.UsableAt(127)))
+            throw std::logic_error("reused invalid rollback");
         if (name == "late_failure" && retained) throw std::logic_error("premature cache commit");
         throw;
     }
@@ -102,6 +138,8 @@ std::string Verify(const std::string &name) {
         active.at(other.uuid).accepted != 2 || replies.back().verified)
         throw std::logic_error("mixed progress mismatch");
 
+    if (room && (replies.back().readyPages != 1u || replies.back().safePages != 2u))
+        throw std::logic_error("stale verification room");
     auto root = EncodePlanReplies(plans, replies);
     if (name == "peer_accept") --replies.front().verified->accepted;
     if (name == "peer_position") {
@@ -168,6 +206,11 @@ std::string Verify(const std::string &name) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::map<std::string, std::string> rejected{
+        {"no_room", "missing or unexpected verification page accounting"},
+        {"bad_room", "invalid retained page accounting"}, {"short_map", "invalid Qwen3.5 verification interval"},
+        {"old_start", "invalid Qwen3.5 verification interval"}, {"freeze_tail", "invalid Qwen3.5 verification interval"},
+        {"zero_keep", "invalid Qwen3.5 verification interval"}, {"over_keep", "invalid Qwen3.5 verification interval"},
+        {"invalid_layout", "unconfirmed Qwen3.5 verification cache"},
         {"lost_page", "invalid verification allocation"},
         {"bad_row", "sample row mismatch"}, {"stale_step", "sample row mismatch"},
         {"truncated", "invalid batch logits"}, {"bad_candidate", "invalid verification candidates"},

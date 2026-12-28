@@ -993,8 +993,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
 | [TP-04AJ1b](#tp-04aj1b) | 本卡图状态与失败保护 | C++ 主机检查已编写 | 待编译运行 17 例 | 未验收 | 覆盖持有、销毁、调用顺序和故障注入 |
 | [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
-| [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认加载后在预热阶段捕获，待实现 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
-| [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已确认更新本轮输入后回放，待实现 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
+| [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已接入[稠密单卡单行捕获](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)，待编译与设备验证 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
+| [TP-04AJ3](#tp-04aj3) | [17.1 匹配的 Decode 批次回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 稠密单卡单行图已接入，待其他规格及设备验证 | 待验证 | 未验收 | 核对连续两轮使用同一图且各自读取正确的 Token、位置和缓存映射，对照 Eager 输出及进度 |
+| [TP-04AJ3a](#tp-04aj3a) | 单行图验收证据判定 | Python 模拟 | 32/32 | 验收成功 | 仅生成比对、回放记录与异常证据检查 |
+| [TP-04AJ3b](#tp-04aj3b) | 单行图实际生成 | C++ 与 CUDA，Python 对照 | 待编译及设备运行 5 例 | 未验收 | 短输入、跨页、分块和首步结束 |
 | [TP-04AJ4](#tp-04aj4) | [17.1 执行前选择 Eager](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 协调器下发前选择普通前向已接入，待设备验证 | 待验证 | 未验收 | 核对实际执行路径、输出和缓存更新，确保同一段只执行一次 |
 | [TP-04AJ5](#tp-04aj5) | [Prefill 的 CUDA Graph 适用性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 后续优化，待讨论 | 待确定验证方案 | 未验收 | 分析整段与分块 Prefill 的可复用性、捕获成本及实际收益，独立于首版 Decode 回放验收 |
 | [TP-04AK1](#tp-04ak1) | [17.2 普通 Decode 动态批次选图](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-batch-selection) | C++ 精确优先及最小安全补齐已接入，待原生检查 | 待验证 | 未验收 | 核对实际请求数、可用规格与选中的图，跳过不兼容的规格 |
@@ -4802,6 +4804,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aj3"></a>
 
 **TP-04AJ3｜匹配的 Decode 批次回放**　2026-12-26 用户确认[匹配后回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay)。选择满足同一图规格的连续两轮普通 Decode，记录实际回放、每个请求的输入 Token、位置、缓存映射和完成进度。分别核对两轮读取本轮输入，逐请求与相同条件的 Eager 生成结果比对。计算进度见 [TP-04D7](#tp-04d7)，输入归属见 [TP-04B7](#tp-04b7)。
+
+<a id="tp-04aj3a"></a>
+
+**TP-04AJ3a｜单行图证据**　用[合成记录](../test/distributed/run_qwen35_graph.py)检查能力报告、回放次数、设备输入与槽位、生成三级判定和清理。记录 20261228T124132Z_qwen35_graph_1709b7b0。未执行 GPU 计算。
+
+<a id="tp-04aj3b"></a>
+
+**TP-04AJ3b｜单行图设备对照**　按照[单卡图流程](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)对相同请求独立运行普通前向和图回放，检查生成、页内偏移和物理页归属。首步结束时应有捕获且零回放，其余每次普通 Decode 均须有对应的实际设备输入和采样记录。
 
 <a id="tp-04aj4"></a>
 

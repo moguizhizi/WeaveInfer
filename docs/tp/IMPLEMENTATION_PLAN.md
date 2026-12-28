@@ -2391,5 +2391,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 规格检查](../../src/distributed/decode_graph_plan.h)复用加载能力报告。每个预热完成的规格声明 decode_graph_N，能隔离尾行的规格另报 decode_graph_pad_N。先按本次加载的槽位上限核对各卡报告，再由[加载校验](../../src/distributed/weight_validation.cpp)取交集。缺少共同补齐能力时仍可精确匹配。
 - [协调器通信线程](../../src/distributed/process_group.cpp)在加载确认后保存交集，卸载和重建时清空。启用图时按实际行数精确优先，再选最小兼容规格。组配置 graphPadding 关闭时只选精确图。Prefill、混排、诊断、缺少可用规格以及可撤销的提前续算尾批使用 Eager。回收或恢复期间下发的独立批次沿用同一规则。
-- [C++ 协议](../../src/distributed/executor_protocol.h)对图批次在普通真实行后追加 DGR1 和图行数。各卡接收相同顺序，空位只在尾部，不携带伪请求身份。旧 Eager 消息不变。[GPU Worker 控制逻辑](../../src/distributed/executor_worker.cpp)只核对下发规格，禁止自行换图、删行、降级或重发。当前执行器尚未声明可回放规格，Qwen3.5 设备图与服务开关仍待接入。此处未更改 CUDA 算子。
+- [C++ 协议](../../src/distributed/executor_protocol.h)对图批次在普通真实行后追加 DGR1 和图行数。各卡接收相同顺序，空位只在尾部，不携带伪请求身份。旧 Eager 消息不变。[GPU Worker 控制逻辑](../../src/distributed/executor_worker.cpp)只核对下发规格，禁止自行换图、删行、降级或重发。设备规格由[稠密单卡执行器](#dense-single-graph)预热后上报。此处未更改 CUDA 算子。
 - [Python 检查](../../test/distributed/run_decode_graph_plan.py)验证会话报告和原生结果。C++ 检查覆盖[协议与选图](../../test/distributed/decode_graph_plan_check.cpp)和[双卡能力交集](../../test/distributed/qwen35_validation.cpp)。验收范围见 [TP-04AK1](../../project/TODO.md#tp-04ak1)。
+
+<a id="dense-single-graph"></a>
+
+### 7.87 稠密单卡的单行普通 Decode 图
+
+- [C++ 生成入口](../../tools/src/tp_generate.cpp)的 Qwen3.5 稠密 FP16 路径可显式指定 `--cuda-graph 1`，限定单设备、128 Token 页和 2048 位置。默认保持 Eager。单行指一条普通 Decode，即使当前有多个活动请求也以本轮真实行数选图。Prefill、混排、逐步分数诊断和不匹配的批次在提交前使用 Eager。
+- [Worker 启动](../../tools/src/tp_worker.cpp)把本组开关交给 [C++ 公共执行入口](../../src/distributed/executor_worker.cpp)，加载时核对模型已发布的规格。[稠密执行器](../../src/distributed/qwen35_executor.cpp)在页池初始化后执行捕获，归还临时页并核查引用后重新读取预算。调整页池前销毁图，重建后重新捕获。最终准备成功才发布 `decode_graph_1`。启动时无法捕获按失败处理。
+- [模型实现](../../src/models/qwen3_5.cpp)用 C++ 调用 CUDA Runtime 和既有 CUDA C++ 查表、全注意力、卷积及递归算子。单卡专用工作区持有固定输入、位置、页表和中间结果。每次提交前按顺序核对固定地址、重填实际元数据。FP16 卷积历史与 VK 布局递归矩阵在请求槽和图专用区之间同流复制，不绑定请求地址。FP32 分数归本轮输出所有。流完成、缓存写入顺序及实际布局确认后再推进进度。失败时按 Worker 故障处理，禁止本卡重发。
+- [Python 验收](../../test/distributed/run_qwen35_graph.py)由[后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-graph-only` 运行。设备模式对同一输入分别独立启动 Eager 和图模式。启用 `WEAVEINFER_QWEN35_GRAPH_TRACE_DIR` 回读图固定区的 Token、位置、页表和插入位置，结合采样记录核对上下步归属及卸载回放总数，逐请求执行生成三级比对。该诊断会增加数据回传，仅用于准确性与路径检查。模拟模式 `--fixtures-only` 只检查证据判定。见 [TP-04AJ2](../../project/TODO.md#tp-04aj2) 与 [TP-04AJ3](../../project/TODO.md#tp-04aj3)。

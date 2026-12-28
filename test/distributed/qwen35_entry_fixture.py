@@ -295,8 +295,14 @@ def dp_pair(channel, reader, model, report, cache):
 
     def load(data, active, final):
         if data.get("stream_load"):
+            snapshot = resident_load(report, active)
+            if report.get("ep"):
+                # 每个请求在对应的独立 Attention 卡占一页，先结束第 2 个请求。
+                for worker in snapshot["workers"]:
+                    worker["free_pages"] = worker["total_pages"] - int(worker["rank"] < active)
+                snapshot["kv_cache_usage"] = int(active > 0) / snapshot["workers"][0]["total_pages"]
             send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=int(final),
-                               phase="complete" if final else "running", **resident_load(report, active)))
+                               phase="complete" if final else "running", **snapshot))
 
     frames = []
     for index in (1, 2):
@@ -724,7 +730,7 @@ def serve(args, report, children, stack):
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_final_") and not report["workers"][0]["device"]:
                 return fail_group(channel, reader, case.removeprefix("resident_load_dp_final_"))
-            if case.startswith("resident_load_dp_pair_"):
+            if case.startswith(("resident_load_dp_pair_", "resident_load_moe_ep_pair_", "resident_load_text_pair_")):
                 dp_pair(channel, reader, Path(args["--model"]), report, cache)
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))

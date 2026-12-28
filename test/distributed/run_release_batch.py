@@ -32,6 +32,10 @@ def verify(mode, data):
             raise ValueError(f"invalid {key}")
     partial = data.get("partial")
     count = 0 if not values["paired"] or mode in {"stale", "forged"} else values["world"] - 1
+    draining = 0 if not values["paired"] or mode in {"stale", "forged"} else (
+        values["world"] - int(mode in {"mixed", "prefix"}))
+    if type(data.get("draining")) is not int or data["draining"] != draining:
+        raise ValueError("wrong draining count")
     allowed_counts = (0, 1) if mode == "bad_release" else (count,)
     if type(partial) is not int or partial not in allowed_counts:
         raise ValueError("wrong individual confirmations")
@@ -72,9 +76,11 @@ def fixture(directory, name, row):
         "bad_release": dict(order="B", done=0, cleanup=1), "timeout": dict(order="B", done=0, cleanup=1),
     }.get(mode, {}))
     data["partial"] = 0 if not data["paired"] or mode in {"stale", "bad_release"} else data["world"] - 1
+    data["draining"] = 0 if not data["paired"] or mode == "stale" else (
+        data["world"] - int(mode in {"mixed", "prefix"}))
     data.update(damage)
     if name == "missing":
-        del data["partial"]
+        del data["draining"]
     row["evidence"] = data
     (directory / "native.json").write_text(json.dumps(data))
     try:

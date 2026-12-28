@@ -180,7 +180,7 @@ void Drive(const std::string &mode) {
     auto delivered = firstDelivery.get_future();
     std::promise<void> firstRank;
     auto registered = firstRank.get_future();
-    std::vector<size_t> partial;
+    std::vector<size_t> partial, draining;
     RequestKey retiring{};
     int submitted = 0, cleanup = 0, done = 0, ordinary = 0;
     std::string order;
@@ -273,6 +273,13 @@ void Drive(const std::string &mode) {
                                           [&] { return receipt.Ready(lock) || receipt.HasReleases(lock); });
         return receipt.Ready(lock);
     };
+    events.rankDraining = [&](const RequestKey &key, size_t rank) {
+        Check(key == retiring && rank < world && engine.ActivePages() &&
+              std::find(draining.begin(), draining.end(), rank) == draining.end() &&
+              std::find(partial.begin(), partial.end(), rank) == partial.end(), "wrong draining event");
+        Check(rank || (mode != "mixed" && mode != "prefix"), "spurious pending event");
+        draining.push_back(rank);
+    };
     events.rankReleased = [&](const RequestKey &key, size_t rank) {
         Check(key == retiring && rank < world && !done && engine.ActivePages() &&
               std::find(partial.begin(), partial.end(), rank) == partial.end(), "wrong rank confirmation");
@@ -343,6 +350,8 @@ void Drive(const std::string &mode) {
         broken ? "invalid executor progress or usage" : "";
     Check(broken ? failure.find(expectedFailure) != std::string::npos : failure.empty(), "wrong failure");
     const bool noRank = skip || mode == "stale" || mode == "forged";
+    const auto expectedDraining = noRank ? 0 : world - (mode == "mixed" || mode == "prefix");
+    Check(draining.size() == expectedDraining, "missing in-flight notification");
     // 无效归还前若另一张卡先返回，其独立确认仍有效。
     if (mode == "bad_release") Check(partial.empty() || partial == std::vector<size_t>{1}, "accepted invalid rank");
     else Check(partial.size() == (noRank ? 0 : world - 1), "lost rank confirmation");
@@ -352,6 +361,7 @@ void Drive(const std::string &mode) {
     if (mode == "batch_first" || mode == "tp4") Check(order == "BA", "late B");
     if (mode == "release_first" || skip) Check(order == "AB", "late A");
     std::cout << ",\"order\":\"" << order << "\",\"paired\":" << submitted << ",\"done\":" << done
+              << ",\"draining\":" << draining.size()
               << ",\"partial\":" << partial.size() << ",\"cleanup\":" << cleanup << ",\"tokens\":" << tokens.size() << ",\"world\":" << world;
 }
 } // namespace

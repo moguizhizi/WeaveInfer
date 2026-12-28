@@ -42,6 +42,9 @@ def verify(mode, data):
                 type(data.get("probes")) is not int or data["probes"] < minimum):
             raise ValueError("invalid pending release input evidence")
         return
+    expected = 0 if mode in {"identity", "session", "sequence"} else 1
+    if type(data.get("draining")) is not int or data["draining"] != expected:
+        raise ValueError("wrong draining count")
     count = data.get("sends")
     if type(count) is not int or count != (2 if mode in RETRY else 1):
         raise ValueError("wrong send count")
@@ -65,7 +68,8 @@ def fixture(directory, name, row):
     elif mode in WATCH:
         data["polls"] = 1 if name == "lost_poll" else 3
     else:
-        data["sends"] = {"resent": 2, "missed_retry": 1, "bool": True}.get(name, 2 if mode in RETRY else 1)
+        data["draining"] = True if name == "bool" else 1
+        data["sends"] = {"resent": 2, "missed_retry": 1}.get(name, 2 if mode in RETRY else 1)
         if name != "no_time":
             data["elapsed_ms"] = {"early": 699, "extended": 2200, "no_wait": 349, "float": 1.0}.get(
                 name, 700 if mode == "silent" else 350)

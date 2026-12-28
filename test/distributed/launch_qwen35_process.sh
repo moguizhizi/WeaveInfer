@@ -109,6 +109,10 @@ elif [[ ${1:-} == --tp-cancel-only ]]; then
     shift
     name=tp_cancel
     runner=run_tp_cancel.py
+elif [[ ${1:-} == --batch-isolation-only ]]; then
+    shift
+    name=batch_isolation
+    runner=run_batch_isolation.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

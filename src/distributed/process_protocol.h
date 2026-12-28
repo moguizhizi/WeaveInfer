@@ -41,12 +41,15 @@ struct Message {
     std::vector<uint8_t> payload;
 };
 
+struct ControlTail;
+
 /** 通信线程为本次事务借用的 Worker 身份和句柄，事务结束后才可关闭或回收。 */
 struct WorkerWatch {
     int rank;   ///< 本次启动的组内编号，按此编号归属响应。
     int fd;     ///< 当前会话的非阻塞控制连接。
     int pidfd;  ///< 对应子进程的 Linux 退出监听句柄。
     int pid;    ///< 本次创建的子进程号，用于读取退出诊断。
+    ControlTail *tail{}; ///< 通信线程借用本连接的迟到回执记录。无重试的独立检查可为空。
 };
 
 /** 单次控制事务的退出监控上下文；session/sequence 用于识别退出前留下的错误回复。 */

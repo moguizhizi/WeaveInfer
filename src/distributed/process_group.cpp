@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "control_replay.h"
 #include "executor_window.h"
 #include "weight_validation.h"
 #include "pd_protocol.h"
@@ -278,12 +279,23 @@ bool TryReceive(int fd, Message &message) {
     return true;
 }
 
-Message Receive(int fd, Deadline deadline, const WaitContext *context) {
+/** 读取一条新应答。关闭阶段允许进程退出，仍须核对已发送的重试帧。 */
+static Message ReceiveCurrent(int fd, Deadline deadline, const WaitContext *context, ControlTail *tail) {
     std::vector<uint8_t> header(32);
-    Transfer(fd, header.data(), header.size(), false, deadline, context);
-    auto message = ParseHeader(header);
-    Transfer(fd, message.payload.data(), message.payload.size(), false, deadline, context);
-    return message;
+    for (;;) {
+        Transfer(fd, header.data(), header.size(), false, deadline, context);
+        auto message = ParseHeader(header);
+        Transfer(fd, message.payload.data(), message.payload.size(), false, deadline, context);
+        if (!tail || !tail->Consume(message)) return message;
+    }
+}
+
+Message Receive(int fd, Deadline deadline, const WaitContext *context) {
+    if (context) {
+        for (const auto &worker : context->workers)
+            if (worker.fd == fd) return ReceiveCurrent(fd, deadline, context, worker.tail);
+    }
+    return ReceiveCurrent(fd, deadline, context, nullptr);
 }
 
 /**
@@ -355,14 +367,43 @@ struct PendingFrame {
 };
 
 /**
+ * 单次控制操作的跟踪记录，仅由连接所属的通信线程读写。
+ * 每次补发都覆盖当时仍未确认的连接，已确认卡只保留其确认时已发出的序号。
+ */
+struct ControlAttempts {
+    uint64_t &sequence; ///< 进程组指令计数器，每次发包前递增。
+    ControlRetryPolicy policy; ///< 仅本操作生效，不能重置总时限。
+    std::optional<size_t> target; ///< 定向查询只激活一条连接，其余卡仍监听进程退出。
+    std::vector<uint8_t> body; ///< 首次指令号和不可变的原始消息体。
+    std::vector<uint64_t> sent; ///< 首发和各次补发的序号，按发送顺序记录。
+    Deadline next; ///< 本轮允许补发的最早时刻，没有剩余次数时取总截止时刻。
+
+    /** 补发只针对未确认卡，且不为已经到期的操作启动新一轮。 */
+    void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds) {
+        const auto now = Clock::now();
+        if (now < next || now >= end) return;
+        if (sequence == UINT64_MAX) throw std::overflow_error("control retry sequence exhausted");
+        sent.push_back(++sequence);
+        watch.sequence = sequence;
+        next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
+        for (size_t i = 0; i < watch.workers.size(); ++i) {
+            if (fds[i].fd < 0) continue;
+            Send(fds[i].fd, {Kind::ExecutorCommand, watch.session, sequence, body}, end, &watch);
+        }
+    }
+};
+
+/**
  * 多卡同一指令按连接就绪顺序读取和校验，输出保持原有 Rank 布局。
  * @param context 当前指令借用的连接、退出监听及可选取消通知。
  * @param deadline 包含发送和接收时间的统一截止时间。
  * @param validate 一帧收齐即传入连接下标和完整应答，检查序号与响应类型，错误不等待慢卡。
+ * @param attempts 仅可重试控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
-                                  const std::function<void(size_t, const Message&)> &validate) {
+                                  const std::function<void(size_t, const Message&)> &validate,
+                                  ControlAttempts *attempts = nullptr) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -373,14 +414,21 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
     fds.push_back({context.cancelFd, POLLIN, 0});
 
     size_t remaining = size;
+    if (attempts && attempts->target) {
+        remaining = 1;
+        for (size_t i = 0; i < size; ++i)
+            if (i != *attempts->target) fds[i].fd = -1;
+    }
+    if (attempts) attempts->SendPending(context, deadline, fds);
     while (remaining) {
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        auto ready = poll(fds.data(), fds.size(), int(std::clamp<int64_t>(ms, 1, INT_MAX)));
+        const auto until = attempts ? attempts->next : deadline;
+        const auto ms = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
+        auto ready = poll(fds.data(), fds.size(), int(std::clamp<int64_t>(ms, 0, INT_MAX)));
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
-        if (!ready) continue;
+        if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
         if (fds.back().revents) {
             if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("process TP cancellation channel failed");
@@ -394,9 +442,13 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
             if (fds[i].revents) {
                 try {
                     if (pending[i].Read(worker.fd, messages[i])) {
-                        validate(i, messages[i]);
-                        fds[i].fd = -1;
-                        --remaining;
+                        if (worker.tail && worker.tail->Consume(messages[i])) {
+                            pending[i] = PendingFrame{};
+                        } else {
+                            validate(i, messages[i]);
+                            fds[i].fd = -1;
+                            --remaining;
+                        }
                     }
                 } catch (const std::exception &error) {
                     // 子进程退出时 socket 可比 pidfd 先就绪，保留真实退出码。
@@ -412,11 +464,43 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
             }
             if (exited) ThrowWorkerExited(worker, context);
         }
+        if (remaining && attempts) attempts->SendPending(context, deadline, fds);
     }
     CheckWorkerExits(context);
     return messages;
 }
 } // namespace
+
+std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
+                                          ControlRetryPolicy policy, const std::vector<uint8_t> &body,
+                                          std::optional<size_t> target) {
+    const auto cmd = DecodeCommand(body);
+    if (watch.workers.empty() || !watch.session || !policy.retries || !policy.Valid(timeoutMs) ||
+        (target && *target >= watch.workers.size()) || bool(target) != (cmd.op == ExecutorOp::QueryState) ||
+        sequence >= UINT64_MAX - policy.retries || watch.cancelFd >= 0)
+        throw std::invalid_argument("invalid control retry transaction");
+    for (const auto &worker : watch.workers)
+        if (!worker.tail) throw std::invalid_argument("missing control reply tracker");
+
+    ControlAttempts attempts{sequence, policy, target, WrapControl(sequence + 1, body), {}, Clock::now()};
+    const auto end = attempts.next + std::chrono::milliseconds(timeoutMs);
+    auto replies = ReceiveGroup(watch, end, [&](size_t rank, const Message &reply) {
+        const auto accepted = std::find(attempts.sent.begin(), attempts.sent.end(), reply.sequence);
+        if (accepted == attempts.sent.end()) throw std::runtime_error("unmatched control reply sequence");
+        Validate(reply, Kind::ExecutorReply, watch.session, *accepted);
+        // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
+        if (!target) DecodeReply(cmd, reply.payload, rank);
+        if (attempts.sent.size() == 1) return;
+        auto &tail = *watch.workers[rank].tail;
+        tail.accepted = reply;
+        tail.outstanding = attempts.sent;
+        tail.outstanding.erase(tail.outstanding.begin() + (accepted - attempts.sent.begin()));
+    }, &attempts);
+    if (!target) return replies;
+    std::vector<Message> single;
+    single.push_back(std::move(replies[*target]));
+    return single;
+}
 
 /**
  * 先发送全组初始化指令，再按本卡成功回执的到达顺序发送批次。两帧在每条连接中严格有序。
@@ -577,6 +661,7 @@ struct ProcessGroup::Impl {
         int pidfd = -1;         ///< Linux 进程句柄，回收前用于监听退出和发送信号。
         bool reaped = false;    ///< 确认退出或已由外部回收后置位，禁止再次发信号。
         int exitStatus = 0;     ///< waitpid 返回的原始退出状态，仅在已回收后使用。
+        ControlTail tail{};     ///< 仅本连接在途重试对应的历史应答，重启后重新创建。
     };
 
     // Start/Stop 持有 lifecycle，通信线程不获取它。交接锁不跨越通信、回收或 future 等待。
@@ -767,13 +852,13 @@ struct ProcessGroup::Impl {
      * 在通信线程中为本次事务借用全组退出句柄，清理前必须结束使用。
      * @return 包含 rank、socket、pidfd 及当前消息标识的上下文，不拥有句柄。
      */
-    WaitContext WatchWorkers() const {
+    WaitContext WatchWorkers() {
         WaitContext context;
         context.session = session;
         context.sequence = sequence;
         context.workers.reserve(children.size());
-        for (const auto &child : children) {
-            context.workers.push_back({child.info.rank, child.fd, child.pidfd, child.info.pid});
+        for (auto &child : children) {
+            context.workers.push_back({child.info.rank, child.fd, child.pidfd, child.info.pid, &child.tail});
         }
         return context;
     }
@@ -840,7 +925,7 @@ struct ProcessGroup::Impl {
         std::vector<Message> results;
         for (auto &child : children) {
             try {
-                auto message = Receive(child.fd, deadline, watch);
+                auto message = ReceiveCurrent(child.fd, deadline, watch, &child.tail);
                 validate(message);
                 results.push_back(std::move(message));
             } catch (const WorkerExited &) {
@@ -1265,6 +1350,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         unique.size() != options.devices.size() || *unique.begin() < 0 ||
         options.startupTimeoutMs <= 0 || options.operationTimeoutMs <= 0 ||
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
+        !options.releaseRetry.Valid(options.operationTimeoutMs) || !options.queryRetry.Valid(options.operationTimeoutMs) ||
         (options.controlOnly && (options.cudaGraph || options.customAllReduce || options.prefixCache ||
                                  options.batchInvariant || options.reportDeviceMemory)) ||
         (options.customAllReduce && options.devices.size() != 2)) {
@@ -1417,7 +1503,13 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         try {
             const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
             const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
-            auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
+            const auto policy = command.op == ExecutorOp::EndRequest ? impl->options.releaseRetry :
+                                command.op == ExecutorOp::QueryState ? impl->options.queryRetry : ControlRetryPolicy{};
+            const std::optional<size_t> target = command.op == ExecutorOp::QueryState ?
+                                                 std::optional<size_t>(0) : std::nullopt;
+            auto messages = policy.retries ?
+                protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload, target) :
+                impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
             if (command.op == ExecutorOp::LoadModel) {
                 // 收齐同一指令的应答后才可另发卸载。通信中断时由外层 Fail 直接隔离并回收进程。
                 return ConfirmWeightLoad(command, impl->options.devices, messages, [&] {
@@ -1458,13 +1550,23 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
 }
 
 ExecutorReply ProcessGroup::QueryWorker(size_t rank, const ExecutorCommand &query) {
+    return QueryWorkerAsync(rank, query).get();
+}
+
+std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
+        size_t rank, ExecutorCommand query, std::shared_ptr<WorkerReceipt> receipt) {
     if (query.op != ExecutorOp::QueryState) throw std::invalid_argument("expected read-only worker query");
     auto payload = protocol::EncodeCommand(query);
-    return impl->Submit([this, rank, query, payload = std::move(payload)]() -> ExecutorReply {
+    return impl->Submit([this, rank, query = std::move(query), payload = std::move(payload)]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || rank >= impl->children.size())
             throw std::invalid_argument("invalid query worker or group state");
         auto &child = impl->children[rank];
         try {
+            if (impl->options.queryRetry.retries) {
+                auto replies = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence,
+                    impl->options.operationTimeoutMs, impl->options.queryRetry, payload, rank);
+                return protocol::DecodeReply(query, replies.front().payload, rank);
+            }
             const auto deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
             // 全组指令序号单调递增。未查询的连接下次收到更大的序号，不需要补发空帧。
             const auto sequence = ++impl->sequence;
@@ -1480,7 +1582,7 @@ ExecutorReply ProcessGroup::QueryWorker(size_t rank, const ExecutorCommand &quer
             impl->Fail("query rank " + std::to_string(rank) + ": " + error.what());
             throw std::runtime_error(impl->error);
         }
-    }).get();
+    }, std::move(receipt));
 }
 
 std::vector<ExecutorReply> ProcessGroup::ExecuteModelBatch(const std::vector<ExecutorCommand> &plans) {

@@ -4,6 +4,7 @@
 #include "distributed/batch_window.h"
 #include "distributed/scheduler_wake.h"
 #include "distributed/executor_command.h"
+#include "distributed/control_retry.h"
 
 #include <cstdint>
 #include <functional>
@@ -36,6 +37,8 @@ struct ProcessGroupOptions {
     bool batchInvariant = false; // 固定 SM70 专家 GEMM，组生命周期内不可切换。
     uint32_t pageSize = 0, cacheTokens = 0; // 0 沿用默认页长和容量，EP 默认按上下文上限建池。
     bool reportDeviceMemory = false; ///< 启动规划需要逐卡总量时启用 Hello 扩展，不影响旧入口。
+    ControlRetryPolicy releaseRetry{}; ///< 普通 EndRequest 的回执重试。保持关闭直至明确传入评估参数。
+    ControlRetryPolicy queryRetry{};   ///< 定向只读查询的独立配置，不适用于批次及其他控制命令。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -185,6 +188,16 @@ public:
      * @return 本卡确认的快照。请求不存在或代次不匹配由 RequestQueryError 报告。
      */
     ExecutorReply QueryWorker(size_t rank, const ExecutorCommand &query);
+
+    /**
+     * 提交一次定向诊断，控制线程可继续处理不依赖查询结果的操作。
+     * @param rank 当前副本内的目标编号，其他卡不参与收发。
+     * @param query 按值持有查询范围、请求 UUID 及代次。
+     * @param receipt 与本次通信关联的可选通知，结果或异常就绪后发布一次。
+     * @return 仅本卡的查询结果。无论是否补发，调用者只观察一次完成。
+     */
+    std::future<ExecutorReply> QueryWorkerAsync(size_t rank, ExecutorCommand query,
+                                                std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
      * 向本副本所有 Worker 提交同一轮有序的公共执行计划。

@@ -30,6 +30,7 @@
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
 #include "distributed/executor_protocol.h"
+#include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/qwen3_executor.h"
 #endif
@@ -773,6 +774,7 @@ int main(int argc, char **argv) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
         std::optional<weaveinfer::distributed::ExecutorWorker> executor;
+        ControlReplay replay;
 #endif
 
         phase = "hello";
@@ -863,6 +865,9 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unexpected worker command payload");
             }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            const bool retryControl = message.kind == Kind::ExecutorCommand && message.payload.size() >= 4 &&
+                                      Get32(message.payload, 0) == kRetryControl;
+            if (!retryControl) replay.Clear();
             if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
@@ -880,6 +885,11 @@ int main(int argc, char **argv) {
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
                                          runtime.comm, runtime.hierarchicalCache.get());
+                    if (retryControl) {
+                        payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
+                        response = Kind::ExecutorReply;
+                        break;
+                    }
                     payload = executor->Dispatch(message.payload, [&] {
                         // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
                         allowAhead = true;

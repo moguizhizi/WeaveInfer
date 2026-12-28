@@ -336,7 +336,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B12b](#tp-04b12b) | 公共执行错误主机编解码 | 已补 C++ 主机检查器与后台入口 | 待编译运行 | 未验收 | 对照逐字段往返及拒绝原因 |
 | [TP-04B13](#tp-04b13) | [模型架构版本独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-version-isolation) | 已分别实现稠密 Qwen3 和 Qwen3.5 执行器 | 待验证 | 未验收 | 核对各版本适配器和执行器无跨版本专有代码依赖，公共层不按版本切换模型逻辑 |
 | [TP-04B14](#tp-04b14) | [同一架构不同规模的配置加载](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-version-isolation) | 设计已确认，已按配置解析文本层，其他规模待覆盖 | 待验证 | 未验收 | 核对同版本、同类型且仅参数规模不同的模型可使用同一套实现，各次加载的配置、权重和运行状态相互独立 |
-| [TP-04B15](#tp-04b15) | [同版本稠密模型与 MoE 模型独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-isolation) | 已独立实现 MoE 权重读取，MoE 执行器及注册待接入 | 待验证 | 未验收 | 核对两类模型各有专用适配器和执行器，无相互依赖，不在共用执行器中按类型切换模型逻辑 |
+| [TP-04B15](#tp-04b15) | [同版本稠密模型与 MoE 模型独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-isolation) | 已独立实现 MoE 读取、模型绑定和稀疏前馈，待完整执行及注册 | 待验证 | 未验收 | 核对两类模型各有专用适配器和执行器，无相互依赖，不在共用执行器中按类型切换模型逻辑 |
+| [TP-04B15a](#tp-04b15a) | [MoE 层序及状态编号判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | Python 合成证据 | 29/29 模拟通过 | 验收成功 | 仅覆盖绑定记录及路由审计，含重复层序、错层、错状态和错误前馈分支 |
+| [TP-04B15b](#tp-04b15b) | [MoE 本卡模型与逐层设备绑定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | 已接专用 C++ 层计划和设备视图 | 待编译及 GPU 验证 | 未验收 | 核对真实设备权重、词表别名、各层绑定和每类状态下标 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留原协议和采样路径 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
 | [TP-04B18](#tp-04b18) | Qwen3 使用公共协调流程 | 普通 TP 单次命令和常驻会话已接入，保留原控制帧和 CPU 采样 | 未编译 | 未验收 | 回归正式入口生成、采样、取消、收尾及故障反馈 |
@@ -2137,6 +2139,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15"></a>
 
 **TP-04B15｜同版本稠密模型与 MoE 模型独立实现**　2026-12-26 用户确认[同版本内的模型实现边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-version-isolation)。以 Qwen3.5 为例，检查两套适配器和执行器的配置解析、权重规划、前向计算及特有状态管理。允许移植后独立维护，禁止互相继承、包装或调用专有代码，也禁止将两类模型的专有逻辑合并进公共基类。通用算子和公共框架继续共用。注册选择见 [TP-04B3](#tp-04b3)，专家分配见 [TP-04C4c](#tp-04c4c)，Token 路由见 [TP-04C4d](#tp-04c4d)。
+
+<a id="tp-04b15a"></a>
+
+**TP-04B15a｜MoE 层序及状态编号判读**　20261228T165951Z_qwen35_moe_routes_6eeef288 核对[模拟证据](../test/distributed/run_qwen35_moe_routes.py)。其中包含四层交错与稠密前馈例外两种新布局，以及层类型、状态编号和前馈选择三种故障。
+
+<a id="tp-04b15b"></a>
+
+**TP-04B15b｜MoE 模型绑定**　[独立 C++ 模型](../src/distributed/qwen35_moe_model.cpp)完成设备绑定后，由[各卡检查程序](../test/distributed/qwen35_moe_routes_check.cpp)导出层计划并从首层取得专家入口。执行器注册和整模型生成另行核对。
 
 <a id="tp-04b16"></a>
 

@@ -2672,3 +2672,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CUDA C++ 实现](../../src/distributed/qwen35_moe_block.cu)在归属卡计算路由分数，以 FP32 执行 Softmax 和 Top-K，同分优先较小专家号。按模型配置决定是否将选中概率重新归一化。NCCL AllGather 交换定长隐藏行和专家号，无效行隐藏值清零、编号为负一。每张卡只计算自己的专家，为其他专家返回零。ReduceScatter 按原卡和原行回传每条路径的结果，归属卡依照入选顺序加权，并在本地计算可选共享分支。权重和各类缓存不跨卡搬运。
 - 各步使用调用者的 CUDA 流。非有限路由分数设置设备故障标记，本行不选专家，仍完成本轮通信。调用者在批次完成边界核对标记。当前实现采用固定容量工作区和固定顺序的点积，尚未验证吞吐或图回放。
 - [C++ 检查程序](../../test/distributed/qwen35_moe_routes_check.cpp)每个进程绑定一张卡，验证工作区不足时在通信前拒绝。[Python 对照](../../test/distributed/run_qwen35_moe_routes.py)用独热向量和已知投影推导每个路由位置的结果。后台启动器 `--qwen35-moe-routes-only` 可运行模拟证据，指定已有构建目录和架构时验证 EP1、EP2、EP4，需四张可见设备。编号、越界、缺失及故障标记错误按功能失败处理，单独统计有效行的数值误差。层级检查不覆盖完整生成和请求缓存隔离。
+
+<a id="tp-moe-layers"></a>
+
+### 7.120 Qwen3.5 MoE 层序、状态编号和设备参数绑定
+
+- [MoE 配置与层计划](../../include/distributed/qwen35_moe_shard_loader.h)由[专用 C++ 读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)解析。先核对头分组、投影宽度、位置编码和归一化参数。显式层序优先，否则按全注意力周期展开。稠密前馈名单和稀疏间隔独立于注意力类型。
+- [C++ 本卡模型](../../src/distributed/qwen35_moe_model.cpp)持有常驻权重并建立[逐层只读视图](../../src/distributed/qwen35_moe_model.h)。每层选择全注意力或线性注意力，再选择本地稠密前馈或已核对通信组的稀疏前馈。全注意力和线性注意力各自从零分配层内状态下标。例如线性、全、线性、全四层依次使用线性状态 0、KV 层 0、线性状态 1、KV 层 1。请求的页号与状态槽留在各自上下文。
+- [多进程 C++ 检查](../../test/distributed/qwen35_moe_routes_check.cpp)改由完整模型绑定后调用第一层的稀疏前馈，并导出每层实际绑定。[Python 专项](../../test/distributed/run_qwen35_moe_routes.py)核对各卡顺序、类型、下标和稠密前馈例外。[主机读取专项](../../test/distributed/run_qwen35_moe_shards.py)另检查冲突的位置参数、奇数旋转宽度和不兼容的头数。此步不代表已执行所有注意力层。

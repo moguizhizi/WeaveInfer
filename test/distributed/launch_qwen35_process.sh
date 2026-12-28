@@ -557,6 +557,10 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --qwen35-moe-attention-only ]]; then
+    shift
+    name=qwen35_moe_attention
+    runner=run_qwen35_moe_attention.py
 elif [[ ${1:-} == --qwen35-moe-routes-only ]]; then
     shift
     name=qwen35_moe_routes

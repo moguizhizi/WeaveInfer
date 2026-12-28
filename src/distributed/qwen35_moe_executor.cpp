@@ -89,9 +89,10 @@ struct Runtime {
     }
 
     /** 用与推理相同的前向执行一条短请求。同步只发生在加载预热，预热请求不进入活动表。 */
-    void Warmup(const LoadParams &p, const Qwen35MoeShardPlan &plan) {
+    void Warmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
         const auto &c = model.Config();
-        if (c.positions < positions || c.vocab > 1u << 24)
+        // 当前执行器应答帧的词表上限，拒绝无法编码的加载结果。
+        if (c.positions < positions || c.vocab > 250000)
             throw std::invalid_argument("unsupported MoE positions or vocabulary");
         chunk = p.options.prefillLimit ? p.options.prefillLimit : positions;
         const auto slots = uint32_t(p.limits.slots);
@@ -106,8 +107,7 @@ struct Runtime {
             info.layerPlanId += layer.full ? 'F' : 'L';
             info.layerPlanId += layer.denseWidth ? 'D' : 'S';
         }
-        for (const auto &tensor : plan.tensors)
-            info.weights.insert(info.weights.end(), tensor.slices.begin(), tensor.slices.end());
+        info.weights = loader.SingleDeviceReport();
 
         const auto per = Cache::Storage(c, pageSize, 1, 1);
         info.convolution.perSlot = per.convolution;
@@ -315,7 +315,7 @@ public:
             auto loader = prepared && prepared->directory == p.modelDir ? std::move(prepared->loader) : nullptr;
             if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, 0, 1);
             auto next = std::make_shared<Runtime>(p, *loader);
-            next->Warmup(p, loader->Plan());
+            next->Warmup(p, *loader);
             ModelInfo response = next->info;
             runtime = std::move(next);
             return response;

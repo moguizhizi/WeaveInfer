@@ -64,6 +64,12 @@ public:
     /** @return 与本读取器同生命周期的只读计划。 */
     const Qwen35MoeShardPlan &Plan() const { return plan; }
 
+    /**
+     * 生成单卡加载区间回执。仅合并已逐项核实的相邻专家，保留每层、每个投影的源布局。
+     * @return 有序源区间。非单卡计划、编号断裂、维度变化或重复源抛出异常。
+     */
+    std::vector<ShardSlice> SingleDeviceReport() const;
+
     /** @return 按源文件交替派发的任务下标，单文件为空，目标物理布局不受读取次序影响。 */
     std::vector<size_t> ParallelReadOrder() const { return checkpoint::ReadOrder(sources, plan.tensors); }
 

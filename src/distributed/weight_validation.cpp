@@ -1,10 +1,45 @@
 #include "distributed/mtp.h"
+#include "distributed/qwen35_moe_shard_loader.h"
 #include "weight_validation.h"
 #include "executor_protocol.h"
 #include "qwen35_checkpoint.h"
 #include <algorithm>
 
 namespace weaveinfer::distributed {
+
+namespace {
+/** 单卡加载后按源文件索引重建应有回执，拒绝稠密模型、非单卡或缺失的能力和区间。 */
+void ValidateSingleMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
+                       const std::vector<std::optional<ExecutorReply>> &replies) {
+    if (devices.size() != 1 || cmd.prefix || cmd.mtp)
+        throw std::runtime_error("unsupported Qwen3.5 MoE load configuration");
+    if (!replies.front()) return;
+    const auto &reply = *replies.front();
+    const auto where = "rank=0 gpu=" + std::to_string(devices.front()) + " ";
+    const Qwen35MoeShardLoader expected(cmd.modelDir, 0, 1);
+    if (reply.vocab != expected.Plan().vocab)
+        throw std::runtime_error(where + "MoE vocabulary expected=" + std::to_string(expected.Plan().vocab) +
+                                 " actual=" + std::to_string(reply.vocab));
+    if (!reply.prefill || reply.kvPages < 16 || reply.kvPages > 16ull * cmd.requestSlots)
+        throw std::runtime_error(where + "invalid MoE cache or Prefill limits");
+
+    const auto slices = expected.SingleDeviceReport();
+    const auto describe = [](const ShardSlice &s) {
+        return s.source + " rows=[" + std::to_string(s.rowBegin) + "," + std::to_string(s.rowEnd) +
+               ") cols=[" + std::to_string(s.columnBegin) + "," + std::to_string(s.columnEnd) + ")";
+    };
+    for (size_t i = 0; i < slices.size(); ++i) {
+        const auto &a = slices[i];
+        if (i == reply.weights.size()) throw std::runtime_error(where + "missing MoE weight " + describe(a));
+        const auto &b = reply.weights[i];
+        if (a.source != b.source || a.rowBegin != b.rowBegin || a.rowEnd != b.rowEnd ||
+            a.columnBegin != b.columnBegin || a.columnEnd != b.columnEnd)
+            throw std::runtime_error(where + "MoE weight expected=" + describe(a) + " actual=" + describe(b));
+    }
+    if (reply.weights.size() > slices.size())
+        throw std::runtime_error(where + "unexpected MoE weight " + describe(reply.weights[slices.size()]));
+}
+} // namespace
 
 ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<int> &devices,
                                 const std::vector<protocol::Message> &messages, const std::function<void()> &unload) {
@@ -68,6 +103,7 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
 
         // 容量不足不能掩盖其他卡的协议或分片故障。校验仍按原组规模和各卡的实际 Rank 计算。
         if (cmd.modelType == "qwen3_5") qwen35::ValidateWeightReports(cmd, devices, replies);
+        else if (cmd.modelType == "qwen3_5_moe") ValidateSingleMoe(cmd, devices, replies);
         else throw std::runtime_error("unregistered weight validator: " + cmd.modelType);
         if (shortage) throw *shortage;
 

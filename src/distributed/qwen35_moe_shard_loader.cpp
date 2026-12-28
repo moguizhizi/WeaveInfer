@@ -287,6 +287,55 @@ Qwen35MoeShardLoader::Qwen35MoeShardLoader(const std::string &directory, int ran
         Require(positions.emplace(plan.tensors[i].name, i).second, "duplicate local MoE target");
 }
 
+std::vector<ShardSlice> Qwen35MoeShardLoader::SingleDeviceReport() const {
+    Require(plan.world == 1 && !plan.rank, "MoE report requires one device");
+    std::vector<ShardSlice> result;
+    size_t index = 0;
+    auto next = [&]() -> const ShardSlice & {
+        const auto &tensor = plan.tensors.at(index++);
+        Require(tensor.slices.size() == 1, "invalid MoE source count for " + tensor.name);
+        return tensor.slices.front();
+    };
+
+    // 专家编号必须完整连续才可缩写。分离文件的名称区间表示多个同形矩阵，
+    // 三维打包源则直接合并首轴范围。避免把数万条专家记录挤入单条加载回执。
+    const std::string marker = ".mlp.experts.";
+    while (index < plan.tensors.size()) {
+        const auto &name = plan.tensors[index].name;
+        const auto pos = name.find(marker);
+        if (pos == std::string::npos) {
+            result.push_back(next());
+            continue;
+        }
+
+        const auto base = name.substr(0, pos + marker.size());
+        const bool packed = name == base + "0.gate_up_proj";
+        const auto projections = packed ? std::vector<std::string>{"gate_up_proj", "down_proj"} :
+            std::vector<std::string>{"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
+        const auto first = result.size();
+        for (uint64_t id = 0; id < plan.experts; ++id) {
+            for (size_t part = 0; part < projections.size(); ++part) {
+                const auto target = base + std::to_string(id) + "." + projections[part];
+                Require(plan.tensors.at(index).name == target, "missing MoE expert target " + target);
+                const auto &actual = next();
+                const auto rows = part + 1 == projections.size() ? plan.hidden : plan.expertWidth;
+                const auto cols = part + 1 == projections.size() ? plan.expertWidth : plan.hidden;
+                const auto width = packed ? Multiply(Multiply(rows, cols), part ? 1 : 2) : cols;
+                Require(actual.source == (packed ? base + projections[part] : target) &&
+                        actual.rowBegin == (packed ? id : 0) && actual.rowEnd == (packed ? id + 1 : rows) &&
+                        !actual.columnBegin && actual.columnEnd == width, "wrong MoE slice for " + target);
+                if (!id) {
+                    result.push_back(actual);
+                    if (!packed)
+                        result.back().source = base + "[0," + std::to_string(plan.experts) + ")." + projections[part];
+                }
+                if (packed) result[first + part].rowEnd = id + 1;
+            }
+        }
+    }
+    return result;
+}
+
 LoadedShardTensor Qwen35MoeShardLoader::LoadTensor(const std::string &name, uint64_t maxBytes) const {
     const auto it = positions.find(name);
     Require(it != positions.end(), "unknown local MoE tensor: " + name);

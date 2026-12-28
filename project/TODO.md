@@ -741,6 +741,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S21](#tp-04s21) | [模型执行器的回收结果反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-release-feedback) | 已接[稠密执行器设备事件及完成句柄](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-progress) | 待验证 | 未验收 | 核对回收完成、进行中和失败三条路径，失败时提供原因。仅模型特有资源已回收时不得提前确认本卡全部归还 |
 | [TP-04S21a](#tp-04s21a) | 完成句柄与活动记录核销 | C++ 主机检查已编写 | 4 例待编译运行 | 未验收 | 两次未完成后分别返回正常、错误上下文、错代或回收故障 |
 | [TP-04S22](#tp-04s22) | [GPU Worker 跟踪未完成的回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-release-feedback) | 已接控制线程空闲检查和进度上报，协调器跨事务下发待接 | 待验证 | 未验收 | Worker 后续检查原回收任务，既不重复归还也不阻塞独立任务。无新请求时仍能取得最终结果 |
+| [TP-04S22a](#tp-04s22a) | 归还期间控制帧增量接收 | 已接 Worker 正式收包路径 | 9 例主机检查待编译运行 | 未验收 | 半帧期间能完成原归还，消息不串帧，大消息持续读取，断连和损坏按故障处理 |
+| [TP-04S22b](#tp-04s22b) | 增量接收报告判定 | Python 合成报告 | 8/8 后台通过 | 验收成功 | 仅核对字节数、回收确认、轮询和错误证据 |
 | [TP-04S23](#tp-04s23) | [请求结束与前缀快照保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已接 TP1 请求退出后保留索引和快照 | 待编译及 GPU 验证 | 未验收 | A 仅归还自身使用权和引用，满足结束条件后无需等待缓存淘汰。缓存管理器和 B 的引用仍有效 |
 | [TP-04S24](#tp-04s24) | [共享前缀快照只读](../docs/tp/QWEN35_PROCESS_MIGRATION.md#prefix-cache-ownership) | 已接 TP1 只读完整页和私有线性状态 | 待编译及 GPU 验证 | 未验收 | 不同请求从同一前缀继续生成时，各自的写入不得改变共享快照中的 KV、卷积历史和递归状态 |
 | [TP-04S25](#tp-04s25) | [前缀快照底层存储回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-prefix-cache-ownership) | 已接 TP1 页引用及同步复制后淘汰 | 待编译及 GPU 验证 | 未验收 | 只有条目已淘汰、全部引用已解除且相关设备访问已结束，本卡才能回收快照存储 |
@@ -3609,6 +3611,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s22"></a>
 
 **TP-04S22｜GPU Worker 跟踪未完成的回收**　2026-12-24 用户确认由 Worker 后续检查进行中的回收，不新增专用回收线程。按[图 83](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-release-feedback)延迟 A 的递归状态访问结束，核对 A 的槽位仍受保护，已具备执行条件的独立请求 B 可以推进。对照同一请求 UUID、Worker 和资源代次核实后续检查沿用[原回收记录](#tp-04s15)，没有重复启动回收。另核对无新请求到达时仍能跟踪到完成或失败。
+
+<a id="tp-04s22a"></a>
+
+**TP-04S22a｜增量接收**　[主机检查](../test/distributed/release_progress_check.cpp)用真实 Unix 流式连接驱动[正式接收函数](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-inbox)。三个分段场景收到原请求归还确认才补发另一请求查询的余段，校验完整指令、请求身份和后续心跳。另覆盖空闲完成、连续心跳、1 MiB 传输、超限头、半帧断连及句柄失败。长帧只检查传输完整性。
+
+<a id="tp-04s22b"></a>
+
+**TP-04S22b｜增量接收证据**　2026-12-28 后台目录 `20261228T041852Z_release_progress_2a5669a0`，退出码 0。26 份报告中原有 18 份见 [TP-04Q9f](#tp-04q9f)，新增 4 份合法和 4 份分别缺失或损坏字节数、确认、探测次数、故障原因的模拟证据。仅检查 Python 判定逻辑。
 
 <a id="tp-04s23"></a>
 

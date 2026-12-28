@@ -1849,6 +1849,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [执行服务](../../src/distributed/executor_worker.cpp)与[本卡活动表](../../src/distributed/executor_batch.h)，C++ | 保存原指令和完成句柄。未完成前保留采样槽和活动项，禁止对该请求继续计算。核对本代上下文凭证后只撤销一次。无效应答和设备错误进入故障路径 |
 | [Worker 事件循环](../../tools/src/tp_worker.cpp)和[控制重放](../../src/distributed/control_replay.h)，C++ | 一条连接跟踪一次普通归还，不另起归还线程。没有输入时也继续检查。首次未完成回显原序号和消息体，同一事务在途补发只登记序号。最终回执补入重放记录，归并的所有序号使用同一结果 |
 | [控制协议](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 追加 `ReleasePending` 帧，既有编号不变。按原会话、首发序号、连接和完整消息体核对，无补发配置时仍支持进度。每张卡最多一次进度，暂停该卡补发并保存已发送范围。其他卡仍可按时补发。最终结果须来自该连接真正发送过的序号，进度不延长总时限 |
-| [主机检查](../../test/distributed/release_progress_check.cpp)，C++ 和[报告核对](../../test/distributed/run_release_progress.py)，Python | `--release-progress-only --build <已有产物目录>` 驱动 4 例完成句柄和 11 例双连接检查。`--fixtures-only` 单独检查 18 份模拟报告 |
+| [主机检查](../../test/distributed/release_progress_check.cpp)，C++ 和[报告核对](../../test/distributed/run_release_progress.py)，Python | `--release-progress-only --build <已有产物目录>` 驱动 4 例完成句柄、11 例双连接和 9 例增量接收检查。`--fixtures-only` 单独检查 26 份模拟报告 |
 
-Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。现有协调器仍按同组事务串行下发，最终归还保留设备同步，端到端交错执行及其收益尚未验证。当前事件循环在进行中时最多等待约 1 毫秒再检查一次，遇到半帧时短暂退让，不在空闲无归还任务时轮询。
+Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。现有协调器仍按同组事务串行下发，最终归还保留设备同步，端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
+
+<a id="tp-release-inbox"></a>
+
+### 7.29 回收期间接收独立指令
+
+[Worker 控制线程](../../tools/src/tp_worker.cpp)在检查原完成句柄期间调用[进程协议](../../src/distributed/process_group.cpp)的 C++ 增量接收函数。每次读取一段可用数据，复用协调器的定长头、长度上限和短读处理。大于套接字缓冲区的合法帧可以边发送边消费。提前提交批次的窥读逻辑仍只查看完整帧。
+
+- 下一帧先收齐时，按原会话、序号和在途保护规则分发，后续继续检查归还。
+- 归还先完成时，立即发送原确认。尚未读入字节则返回空闲接收，已读入部分字节则保留原进度直到收齐，不再访问回收句柄。
+- 消息损坏、断连或设备检查失败时进入故障处理，不把半帧交给执行器。
+
+[C++ 主机测试](../../test/distributed/release_progress_check.cpp)用 4 KiB 请求发送缓冲和 1 MiB 消息体施加压力，另以只读查询在三个位置截断并检查后续心跳。[Python 报告校验](../../test/distributed/run_release_progress.py)分别核对收包长度、原任务完成标志、检查次数及故障。详见[主机用例](../../project/TODO.md#tp-04s22a)和[模拟报告](../../project/TODO.md#tp-04s22b)。

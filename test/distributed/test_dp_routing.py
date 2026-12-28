@@ -75,6 +75,21 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(GenerationCancelled):
                 future.result(timeout=5)
 
+    def test_reserved_replica_is_not_idle(self):
+        for policy in ('round_robin', 'prefix'):
+            with self.subTest(policy=policy), make_normal_llm_model(self.args('--dp-routing', policy)) as model:
+                first = model._reserve(request=self.request)
+                second = model._reserve(request=self.request)
+                self.assertEqual((first['rank'], second['rank']), (0, 1))
+                self.assertTrue(model._withdraw(second))
+                try:
+                    result = model.generate(self.request)
+                    self.assertEqual(result['dp_rank'], 1)
+                    self.assertEqual(result['token_ids'], [self.request['token_ids'][0]])
+                    self.assertEqual(result['dp_routing']['idle_ranks'], [1])
+                finally:
+                    self.assertTrue(model._withdraw(first))
+
     def test_cancelled_prefill_directory_is_retained_and_clear_removes_it(self):
         with make_normal_llm_model(self.args()) as model:
             cancel = threading.Event()

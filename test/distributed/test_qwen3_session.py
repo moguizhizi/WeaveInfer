@@ -95,6 +95,11 @@ def fixture():
 
     def send(value):
         nonlocal saved_prompt
+        if mode == 'dp_routing_uuid':
+            if value['event'] == 'ready':
+                value['session_multiplex'] = 1
+            elif value['event'] in ('token', 'load', 'result'):
+                value['uuid'] = message['uuid']
         if value['event'] == 'ready' and mode != 'load_legacy':
             value.update(load_stats=1, load=load_state())
         if value['event'] not in ('token', 'load') and mode != 'graph_missing':
@@ -211,6 +216,9 @@ def fixture():
             send(dict(event='prefix_cache_cleared', id=message['id'], status='PASS', cache=cache))
             continue
         request = message["request"]
+        if mode == 'dp_routing_uuid':
+            root = Path(args['--model'])
+            (root / f'uuid-{devices[0]}-{message["id"]}.json').write_text(json.dumps(message))
         load_sequence = 0
 
         def emit_load(complete=False):
@@ -316,6 +324,12 @@ def fixture():
                 result["steps"] = [dict(token_id=token)]*count
         if (mode == "cancel" and request.get("max_new_tokens", 1) > 1) or (mode == 'dp_smoke' and request.get('max_new_tokens') == 128) or (mode.startswith('dp_routing') and request.get('max_new_tokens', 1) >= 128):
             while True:
+                if mode == 'dp_routing_uuid':
+                    cancel = json.loads(read(struct.unpack("!I", read(4))[0]))
+                    (root / f'cancel-{devices[0]}-{message["id"]}.json').write_text(json.dumps(cancel))
+                    if cancel != dict(op="cancel", id=message["id"], uuid=message["uuid"]):
+                        raise RuntimeError("wrong DP cancellation identity")
+                    break
                 if select.select([cancellation], [], [], 5)[0]:
                     cancelled_id = struct.unpack("!I", cancellation.recv(4))[0]
                     if cancelled_id == message["id"]:

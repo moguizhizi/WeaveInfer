@@ -38,6 +38,10 @@ class ProcessDPTests(unittest.TestCase):
     def args(self, *flags):
         return self.fixture.args(['--dp', '2', '--tp', '1', '--tp-timeout', '5', *flags])
 
+    def model_options(self):
+        """/** 只序列化模型配置允许的公开选项，排除命令行解析器的内部标记。 */"""
+        return {k: v for k, v in vars(self.args()).items() if not k.startswith("_") and k not in ("command", "version")}
+
     def rename_model(self, mode):
         self.model = self.fixture.model.rename(self.root / mode)
         self.fixture.model = self.model
@@ -245,7 +249,7 @@ class ProcessDPTests(unittest.TestCase):
     def test_request_log_json_validation_before_worker_start(self):
         config = self.root / 'log-options.json'
         for value in (False, 0, None, 'invalid'):
-            config.write_text(json.dumps(dict(vars(self.args()), tp_request_log=value)))
+            config.write_text(json.dumps(dict(self.model_options(), tp_request_log=value)))
             with self.subTest(value=value), mock.patch.object(process_tp, 'Qwen3ProcessSession') as session:
                 with self.assertRaisesRegex(ValueError, 'tp-request-log'):
                     make_normal_llm_model(make_normal_parser('test').parse_args([str(config)]))
@@ -391,7 +395,7 @@ class ProcessDPTests(unittest.TestCase):
 
     def test_json_uses_same_factory_and_rejects_unsupported_before_launch(self):
         config = self.root / 'options.json'
-        config.write_text(json.dumps(vars(self.args())))
+        config.write_text(json.dumps(self.model_options()))
         with make_normal_llm_model(make_normal_parser('test').parse_args([str(config)])) as model:
             self.assertEqual(model.dp_size, 2)
         with mock.patch.object(process_tp, 'Qwen3ProcessSession') as native:

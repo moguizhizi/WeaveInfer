@@ -177,6 +177,10 @@ elif [[ ${1:-} == --http-cancellation-only ]]; then
     shift
     name=http_cancellation
     runner=run_http_cancellation.py
+elif [[ ${1:-} == --dp-identity-only ]]; then
+    shift
+    name=dp_identity
+    runner=run_dp_identity.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

@@ -1951,3 +1951,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)对每张预约分别记账。等待数是入口尚未交接的预约数，运行数是已取得执行资格并等待收尾的调用数。按预约号归还，同一副本最后一项收尾后才允许维护或重建。已移交的调用在失联时中断，不向其他副本重放。
 - [Python TP 适配器](../../tools/weaveinfer/process_tp.py)复用本组并发会话和取消协议。请求的最低驻留量、准入顺序、每轮资源与混合批次仍由各组 [C++ 调度器](../../src/distributed/generation_round.cpp)决定。兼容副本保留单请求串行交接。
 - [Python 并发模拟](../../test/distributed/run_qwen35_dp_batch.py)通过 --qwen35-dp-batch-only --fixtures-only 运行，见[转交回归](../../project/TODO.md#tp-04ahd)。真实多副本组批和生成另列[原生执行](../../project/TODO.md#tp-04ahe)。
+
+<a id="dense-dp-native"></a>
+
+### 7.38 稠密副本的分片和原生组批验收
+
+[Python 验收入口](../../test/distributed/run_qwen35_dp_native.py)接入[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--qwen35-dp-native-only`。加 `--fixtures-only` 检查[证据判断和目录隔离](../../project/TODO.md#tp-04ahf)。实机模式使用已有进程产物、未量化稠密模型和四张可见卡，分别启动 DP2×TP1、DP2×TP2，独立记录加载和生成结论。
+
+- [分片检查](../../project/TODO.md#tp-04ah)开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`。[C++ 加载检查](../../src/distributed/qwen35_checkpoint.cpp)在各卡权重源区间全部通过核验后，记录两张词表的实际有效区间、绑定方式和分片数。Python 按模型配置独立复算起止行，逐组检查组员身份、无重叠完整覆盖和相同 Rank 布局。此记录不验证逐元素数值。
+- [组批检查](../../project/TODO.md#tp-04ahe)通过正式服务模型工厂并发生成四个请求，要求每个副本的 C++ 调度预算与多请求成功回执吻合。再将相同输入逐一送回原副本，以 [Rank 0 的采样记录](../../src/distributed/executor_worker.cpp)按 UUID 和步号对照回调及输出，逐请求按项目三级规则检查。结束后核对活动页、在途数和进程退出。HTTP 交接仍由[入口专项](../../project/TODO.md#tp-04ahd)检查。
+- [Python TP 适配器](../../tools/weaveinfer/process_tp.py)仅在指定诊断目录时按副本和会话分目录保存。使用 Worker 本地分数记录，保持组批路径。诊断含额外数据搬运，不用于计时。

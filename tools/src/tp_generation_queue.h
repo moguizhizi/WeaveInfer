@@ -148,10 +148,6 @@ class WaitingSubmissions {
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
             {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache(executor.Participants())}, {"error", reason}};
-        if (cancelled && events.done) {
-            result["finish_reason"] = "cancelled";
-            result["request"] = message["request"];
-        }
         if (exceeded) {
             // 仅在需求严格超限时构造，页数乘积小于实际输入长度，JSON 整数可精确表示。
             result["kv_rejection"] = Json::object{
@@ -165,9 +161,18 @@ class WaitingSubmissions {
 
     /** 运行中的取消保留给本请求的取消探针，迟到或重复事件不再次交付。 */
     void Cancel(uint32_t id) {
-        if (!executor.CancelWaiting(id, &events) || !envelopes.count(id)) return;
-        Reject(envelopes.at(id), GenerationCancelled().what(), true);
-        envelopes.erase(id);
+        if (events.done) {
+            executor.CancelWaiting(id, &events);
+            return;
+        }
+
+        // 单项入口也在销毁原对象前移交取消通知，保持原有应答字段。
+        GenerationEvents single;
+        single.done = [this](uint32_t sequence, const GenerationResult &, const std::string &error) {
+            Reject(envelopes.at(sequence), error, true);
+            envelopes.erase(sequence);
+        };
+        executor.CancelWaiting(id, &single);
     }
 
 public:

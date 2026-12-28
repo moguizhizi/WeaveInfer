@@ -366,16 +366,22 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         Check();
         if (eof || draining) throw std::runtime_error("session client disconnected");
+        auto it = active.end();
         if (response["event"].string_value() == "result") {
-            const auto it = active.find(Sequence(response));
+            it = active.find(Sequence(response));
             if (it == active.end() || it->second.uuid != response["uuid"].string_value())
                 throw std::runtime_error("unknown session completion");
+        }
+
+        // 入队成功才算完成移交。入队异常时保留原请求身份，不能提前接受重复 UUID。
+        const bool notify = outgoing.empty();
+        outgoing.push_back(std::move(response));
+        if (it != active.end()) {
             uuids.erase(it->second.uuid);
             cancellations.erase(it->first);
             active.erase(it);
         }
-        if (outgoing.empty()) Notify(wake);
-        outgoing.push_back(std::move(response));
+        if (notify) Notify(wake);
     }
 
     /** 返回内部通知描述符，Worker 通信线程只监听，本函数不转移所有权。 */

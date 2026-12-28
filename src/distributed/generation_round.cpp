@@ -345,10 +345,8 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
         if (request.Status() != RequestLifecycle::State::Finished)
             throw std::logic_error("preempted request still owns resources");
-        item.result.finishReason = ReasonText(request.Reason());
-        events.done(item.sequence, item.result, request.Reason() == FinishReason::TIMEOUT ?
-                    "request deadline exceeded" : GenerationCancelled().what());
-        running.erase(victim);
+        item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
+        Deliver(running, order, &events);
         return;
     }
     queue.Insert(item.ticket, AdmissionTicket::Clock::now());
@@ -510,12 +508,7 @@ void ProcessGeneration::FinishRound(const GenerationEvents &events) {
             if (events.cleanupFailed) events.cleanupFailed(item.sequence, item.error);
             throw;
         }
-        if (request.Status() != RequestLifecycle::State::Finished)
-            throw std::logic_error("unconfirmed request cleanup");
-        item.result.finishReason = ReasonText(end.reason);
-        auto completed = running.extract(it);
-        const auto &result = completed.mapped();
-        events.done(result.sequence, result.result, result.error);
+        Deliver(running, it->first, &events);
     }
 }
 
@@ -658,7 +651,7 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
  * @param events 回调仅借用到本次调用结束。执行或归还结果不明时停止调度，由外层隔离进程组。
  */
 void ProcessGeneration::Advance(const GenerationEvents &events) {
-    if (!loaded || uncertain || !backend.batch || backend.fusedPrefill || backend.sample ||
+    if (!loaded || uncertain || delivery || !backend.batch || backend.fusedPrefill || backend.sample ||
         !ResidentLimit().pages || !confirmed.vocab || !events.done)
         throw std::logic_error("continuous generation unavailable");
 

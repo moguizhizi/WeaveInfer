@@ -417,7 +417,7 @@ std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() cons
 
 void ProcessGeneration::RequireIdle() const {
     if (uncertain || !running.empty() || sharedPages || !prefixRefs.Empty() ||
-        (last && last->Status() != RequestLifecycle::State::Finished) ||
+        last || delivery ||
         confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
         throw std::runtime_error("unconfirmed or active request resources");
 }
@@ -474,6 +474,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
                                     std::vector<uint32_t> prompt, GenerationOptions options,
                                     RequestPriority priority, AdmissionTicket::Clock::time_point deadline) {
+    if (delivery) throw std::logic_error("request delivery in progress or failed");
     if (!sequence || uuid.empty() || positions.count(sequence) ||
         std::any_of(running.begin(), running.end(), [sequence](const auto &e) { return e.second.sequence == sequence; }))
         throw std::invalid_argument("invalid generation submission");
@@ -500,6 +501,7 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
 bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents *events) {
     auto position = positions.find(sequence);
     if (position == positions.end()) return false;
+    if (delivery) throw std::logic_error("request delivery in progress or failed");
     FinishWaiting(position->second, FinishReason::CANCELLED, events);
     return true;
 }
@@ -508,7 +510,7 @@ bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents 
  * 在控制线程终止一项已归还或未分配资源的等待请求。
  * @param order 副本内首次入队序号。
  * @param reason 本次触发原因。到期时同时核对已到达的显式取消。
- * @param events 连续批处理的结果交付入口。原先首次准入前取消的应答仍由消息交接层发送。
+ * @param events 服务入口交付结果，直接调用且没有回调时由取消返回值通知调用方。
  */
 void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events) {
     auto &item = waiting.at(order);
@@ -518,16 +520,30 @@ void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const
     request.FinishIfNeeded({reason, cancelled ? FinishReason::CANCELLED : FinishReason::NONE});
     if (request.Status() != RequestLifecycle::State::Finished)
         throw std::logic_error("waiting request still owns resources");
-    if ((item.admission || reason == FinishReason::TIMEOUT) && events && events->done) {
-        // 抢占退回等待队列后，已发出的 Token 仍属于本次响应，不能改报为从未准入。
-        item.result.admitted = item.admission != 0;
-        item.result.finishReason = ReasonText(request.Reason());
-        events->done(item.sequence, item.result, request.Reason() == FinishReason::TIMEOUT ?
-                     "request deadline exceeded" : GenerationCancelled().what());
-    }
+    // 首次准入前没有设备分配。抢占重排仍须带回已交付的 Token 和原准入事实。
+    item.result.admitted = item.admission != 0;
+    item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
     queue.Remove(item.ticket, AdmissionTicket::Clock::now());
     positions.erase(item.sequence);
-    waiting.erase(order);
+    Deliver(waiting, order, events);
+}
+
+/**
+ * 在最后一次资源确认后交付结果。回调仅借用记录，跨线程交接必须复制所需内容。
+ * 通知抛错时本会话不可复用。保留未移交的对象供异常退出，禁止再次调度或归还。
+ * @param source 等待或运行集合，位置和时限索引已移除。
+ * @param order 首次入队序号。
+ * @param events 接收终态的同步回调，仅显式取消允许省略。
+ */
+void ProcessGeneration::Deliver(Requests &source, uint64_t order, const GenerationEvents *events) {
+    auto it = source.find(order);
+    if (delivery || it == source.end() || it->second.request.Status() != RequestLifecycle::State::Finished)
+        throw std::logic_error("premature or recursive request delivery");
+    delivery.emplace(source.extract(it));
+    auto &item = delivery->mapped();
+    item.result.finishReason = ReasonText(item.request.Reason());
+    if (events && events->done) events->done(item.sequence, item.result, item.error);
+    delivery.reset();
 }
 
 GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
@@ -656,9 +672,13 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             if (!error) throw;
         }
     }
+    // 同步接口以独立的结果值或原始异常交付，不保留已确认结束的请求正文。
+    if (!uncertain && request.Status() == RequestLifecycle::State::Finished) {
+        if (!error) result.finishReason = ReasonText(request.Reason());
+        last.reset();
+    }
     if (error) std::rethrow_exception(error);
     RequireIdle();
-    result.finishReason = ReasonText(request.Reason());
     return result;
 }
 }

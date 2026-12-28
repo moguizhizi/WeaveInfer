@@ -24,7 +24,7 @@ struct GenerationEvents {
     std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。
     /** 交付一个已确认的输出。分数仅在本次回调期间有效，普通生成传空向量。 */
     std::function<void(uint32_t, uint32_t, const std::vector<float> &)> token;
-    /** 未分配或确认归还后交付一次结果。错误字符串非空表示取消、超时或交付失败。 */
+    /** 未分配或确认归还后交付一次结果，含首次准入前取消。返回即完成移交，不能保留参数引用。 */
     std::function<void(uint32_t, const GenerationResult &, const std::string &)> done;
     /** 归还失败时单独通知原请求，错误字符串仅表示归还前的异常。通知后会话必须退出。 */
     std::function<void(uint32_t, const std::string &)> cleanupFailed;
@@ -176,7 +176,12 @@ public:
                      AdmissionTicket::Clock::time_point deadline = AdmissionTicket::Clock::time_point::max());
     /** 取普通排序队首的通信序号。空队列返回 0，等待保护只在整轮规划中判定。 */
     uint32_t NextWaiting() const { return waiting.empty() ? 0 : waiting.at(queue.First()).sequence; }
-    /** 仅取消尚未准入的提交。返回 false 表示当前不在等待队列，不能据此判定运行中的请求已结束。 */
+    /**
+     * 取消尚未准入或抢占后排队的请求。提供结束回调时先同步交付结果，未提供时由返回值通知调用方。
+     * @param sequence 原消息序号。
+     * @param events 控制线程借用的事件，缺省不触发回调。
+     * @return 成功取消返回真。假表示当前不在等待队列，不代表运行中的请求已经结束。
+     */
     bool CancelWaiting(uint32_t sequence, const GenerationEvents *events = nullptr);
     /** 一次调度只推进一轮。仅在等待或运行集合非空时调用，失败时隔离未确认的资源。 */
     void Advance(const GenerationEvents &events);
@@ -231,10 +236,12 @@ private:
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
     };
     AdmissionQueue queue; ///< 等待集合的策略与时间索引，不持有请求正文。
-    std::map<uint64_t, Waiting> waiting; ///< 按副本首次入队号查找唯一请求记录。
+    using Requests = std::map<uint64_t, Waiting>;
+    Requests waiting; ///< 按副本首次入队号查找唯一请求记录。
     std::map<uint32_t, uint64_t> positions; ///< 通信序号到排队序号的反查索引，取消或准入时移除。
     uint64_t lastOrder{}; ///< 本副本最近一次分配的入队序号，取消或取出后不回退。
-    std::map<uint64_t, Waiting> running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。
+    Requests running; ///< 按首次入队序号保存当前活动记录，只在控制线程操作。
+    std::optional<Requests::node_type> delivery; ///< 同步结束回调借用的唯一终态记录。移交失败时保留至会话退出。
     uint64_t lastAdmission{}; ///< 副本实际准入序号，抢占后重新准入分配新值。
     uint64_t prefillCursor{}; ///< 上次首先获得续算机会的 Prefill 原入队号，下一轮从后继开始。
     /**
@@ -255,7 +262,7 @@ private:
     PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
-    std::optional<RequestLifecycle> last; ///< 保留最近一次收尾或隔离记录，已确认完成后才能替换。
+    std::optional<RequestLifecycle> last; ///< 同步入口在途对象或异常隔离记录，结果或异常就绪且确认归还后立即清除。
     std::exception_ptr cleanupError; ///< 仅在收尾异常时保存。会话同时隔离，不再接受新请求。
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
@@ -320,6 +327,8 @@ private:
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */
     void FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events);
+    /** 脱离调度集合，持有原对象直至同步通知完成，禁止重复交付或重新释放资源。 */
+    void Deliver(Requests &source, uint64_t order, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
     ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */

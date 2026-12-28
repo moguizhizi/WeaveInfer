@@ -443,20 +443,22 @@ struct ControlAttempts {
  * @param attempts 仅控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
  * @param paired 归还和独立计算交错时负责两种帧的校验。返回真才停止本卡接收。
  * @param limit 握手只接收身份和错误帧，其他事务默认沿用协议上限。
+ * @param shutdown 仅关闭时允许已发送完整回执的进程先退出，退出码由回收阶段核验。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                                   const std::function<void(size_t, const Message&)> &validate,
                                   ControlAttempts *attempts = nullptr,
                                   const std::function<bool(size_t, Message&)> &paired = nullptr,
-                                  uint32_t limit = kMaxPayload) {
+                                  uint32_t limit = kMaxPayload, bool shutdown = false) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
     std::vector<pollfd> fds;
     fds.reserve(2 * size + 1);
     for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
-    for (const auto &w : context.workers) fds.push_back({w.pidfd, POLLIN, 0});
+    // 关闭时先读尽各连接已缓冲的尾帧和 Bye。提前断连仍会报错，不能用进程退出替代回执。
+    for (const auto &w : context.workers) fds.push_back({shutdown ? -1 : w.pidfd, POLLIN, 0});
     fds.push_back({context.cancelFd, POLLIN, 0});
 
     size_t remaining = size;
@@ -522,7 +524,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
         }
         if (remaining && attempts) attempts->SendPending(context, deadline, fds);
     }
-    CheckWorkerExits(context);
+    if (!shutdown) CheckWorkerExits(context);
     return messages;
 }
 } // namespace
@@ -1066,10 +1068,11 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("inconsistent process TP replies");
             received = message.kind;
         };
-        if (watch && children.size() > 1)
-            return ReceiveGroup(context, deadline, [&](size_t, const Message &message) { validate(message); });
+        if (children.size() > 1)
+            return ReceiveGroup(context, deadline, [&](size_t, const Message &message) { validate(message); },
+                                nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown);
 
-        // 单连接与正常关闭沿用原有流程。已回复 Bye 的子进程可直接退出。
+        // 单连接仍须先核对重试尾帧。
         std::vector<Message> results;
         for (auto &child : children) {
             try {

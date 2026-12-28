@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <poll.h>
@@ -179,11 +180,32 @@ struct DeviceRuntime {
         float *data = nullptr;
         CheckCuda(cudaMalloc(reinterpret_cast<void**>(&data), values.size() * sizeof(float)));
         CheckCuda(cudaMemcpyAsync(data, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+        // 仅固定输入的通信自检使用。第二张卡等到协调器关闭入口，第一张卡须已提交真实规约。
+        const char *gate = std::getenv("WEAVEINFER_TEST_DRAIN_DIR");
+        const bool probe = gate && *gate && salt == 17 && count == 257;
+        if (probe && rank == 1) {
+            const auto deadline = Clock::now() + std::chrono::seconds(10);
+            while (!std::filesystem::exists(std::filesystem::path(gate) / "closing")) {
+                if (Clock::now() >= deadline) throw std::runtime_error("shutdown probe gate timed out");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         allReduce->Sum(data, count);
+        if (probe && rank == 0 && !std::filesystem::create_directory(std::filesystem::path(gate) / "submitted"))
+            throw std::runtime_error("stale shutdown probe");
         CheckCuda(cudaMemcpyAsync(values.data(), data, values.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CheckCuda(cudaStreamSynchronize(stream));
         CheckCuda(cudaFree(data));
         CheckHealth();
+        if (probe) {
+            const auto info = allReduce->Info();
+            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu
+",
+                rank, int(getpid()), int(info.active), static_cast<unsigned long long>(info.customCalls),
+                static_cast<unsigned long long>(info.ncclCalls));
+        }
+
         std::vector<uint8_t> result;
         for (float value : values) {
             uint32_t bits;
@@ -196,15 +218,34 @@ struct DeviceRuntime {
 #endif
     }
 
-    void Shutdown() {
+    /**
+     * 在最后一笔在途事务返回、公共执行器解除借用后销毁本卡通信资源。
+     * 任一步失败均由主循环上报错误，禁止回复正常关闭。
+     * @param rank 仅用于关联本次会话的关闭诊断。
+     */
+    void Shutdown(int rank) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!controlOnly) {
-            UnloadWeights();
+            const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+            auto record = [&](const char *phase) {
+                if (trace && std::string(trace) == "1")
+                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d
+",
+                                                 phase, rank, int(getpid()), int(customAllReduce));
+            };
+            CheckHealth();
             CheckCuda(cudaStreamSynchronize(stream));
+            UnloadWeights();
+            CheckHealth();
+            record("drained");
+
             allReduce->Close();
             allReduce.reset();
+            CheckHealth();
+            record("released");
             CheckNccl(ncclCommDestroy(comm));
             comm = nullptr;
+            record("destroyed");
             // 线程默认流由CUDA运行时管理，不调用cudaStreamDestroy。
             stream = nullptr;
         }
@@ -1120,7 +1161,14 @@ int main(int argc, char **argv) {
                     if (!initialized) {
                         throw std::runtime_error("Shutdown before Initialize");
                     }
-                    runtime.Shutdown();
+                    phase = "shutdown";
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (executor) {
+                        executor->Unload();
+                        executor.reset();
+                    }
+#endif
+                    runtime.Shutdown(rank);
                     Send(kWorkerFd, {Kind::Bye, session, sequence, {}}, Clock::now() + std::chrono::seconds(10));
                     _exit(0);
                 default:

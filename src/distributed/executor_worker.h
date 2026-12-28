@@ -40,6 +40,8 @@ public:
                                   const std::function<uint32_t()> &revoked = nullptr);
     /** 检查已启动的本卡归还。空值表示尚未结束，失败时由上层隔离本 Worker。 */
     std::optional<std::vector<uint8_t>> PollRelease();
+    /** 在显式卸载或通信组关闭时解除本卡模型借用。在途归还或活动请求存在时拒绝销毁。 */
+    void Unload();
     /** 仅在完全卸载后允许切回旧协议。 */
     bool Loaded() const { return executor != nullptr; }
 

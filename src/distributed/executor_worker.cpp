@@ -408,21 +408,28 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             return protocol::EncodeReply(cmd, reply);
         }
         case ExecutorOp::UnloadModel: {
-            Require(executor->UnloadModel());
-            if (gathered) memory.Release(gathered);
-            gathered = 0;
-            vocabulary.reset();
-            if (scratch) memory.Release(scratch);
-            scratch = 0;
-            sampling = {};
-            memory.Release(output);
-            output = 0;
-            if (memory.AllocatedBytes()) throw std::runtime_error("outstanding worker memory");
-            executor.reset();
-            model = {};
+            Unload();
             break;
         }
     }
     return protocol::EncodeReply(cmd, reply);
+}
+
+void ExecutorWorker::Unload() {
+    if (releasing || !active.empty()) throw std::runtime_error("worker requests still in use");
+    if (!executor) return;
+
+    Require(executor->UnloadModel());
+    if (gathered) memory.Release(gathered);
+    gathered = 0;
+    vocabulary.reset();
+    if (scratch) memory.Release(scratch);
+    scratch = 0;
+    sampling = {};
+    memory.Release(output);
+    output = 0;
+    if (memory.AllocatedBytes()) throw std::runtime_error("outstanding worker memory");
+    executor.reset();
+    model = {};
 }
 }

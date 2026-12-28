@@ -211,12 +211,15 @@ ProcessAllReduceInfo ProcessAllReduce::Info() {
 void ProcessAllReduce::Close() {
     auto &r = *impl;
     if (!r.local) return;
-    r.Barrier(); // 全部 stream 完成，才能关闭本进程导入的对端映射。
-    if (r.peer) {
+    if (r.custom) {
+        r.Barrier(); // 全部 stream 完成，才能关闭本进程导入的对端映射。
         Cuda(cudaIpcCloseMemHandle(r.peer));
         r.peer = nullptr;
+        r.Barrier(); // 所有映射都已关闭，才能释放 owner 分配。
+    } else {
+        // 普通 NCCL 路径仅有本卡计数区，无跨进程显存映射。
+        Cuda(cudaStreamSynchronize(r.stream));
     }
-    r.Barrier(); // 所有映射都已关闭，才能释放 owner 分配。
     Cuda(cudaFree(r.local));
     r.local = nullptr;
     Cuda(cudaFree(r.barrier));

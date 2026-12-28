@@ -35,7 +35,7 @@ public:
      */
     ProcessAllReduceInfo Info();
 
-    /** 集体关闭；先同步并关闭对端映射，再经屏障释放所有者分配。 */
+    /** 普通路径等待本卡流结束。共享显存路径另行确认所有对端停止访问并解除映射。 */
     void Close();
 
 private:

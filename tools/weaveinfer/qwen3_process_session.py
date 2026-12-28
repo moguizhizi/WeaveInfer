@@ -21,6 +21,7 @@ from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
 from .tp_session_io import SessionResponses
+from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
                                  schedule_arguments)
@@ -183,7 +184,8 @@ class Qwen3ProcessSession:
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
                  cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
-                 waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1):
+                 waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
+                 worker_restart_limit=None, worker_restart_interval_ms=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -194,6 +196,15 @@ class Qwen3ProcessSession:
         family = model_backend(self.model)
         self._dense_qwen35 = family == QWEN35_BACKEND  # 模型配置决定协议能力，不能按返回的后端名放宽检查。
         self.backend = qwen35_backend(device_ids) if self._dense_qwen35 else family  # 绑定预期的卡数与执行路径。
+        if worker_restart_limit is not None or worker_restart_interval_ms is not None:
+            worker_recovery.validate(worker_restart_limit, worker_restart_interval_ms)
+            if not self._dense_qwen35:
+                raise ValueError("worker restart requires the resident Qwen3.5 process executor")
+        self._restart_limit = worker_restart_limit  # 由原生协调器累计执行，服务只核验已协商的上限。
+        self._restart_interval = worker_restart_interval_ms  # 毫秒，未开启重建时为 None。
+        self._initial_workers = None  # 首次握手后固定，只有预热证据绑定这组 PID。
+        self.worker_recovering = False  # 唯一读者收到隔离后置位，核实新组后清除，不能代替进程退出确认。
+        self.worker_observer = None  # 普通 DP 监督器的事件唤醒回调，不取得会话提交锁。
         self.utilization = gpu_memory_utilization(family, utilization)  # 会话加载时固定，启动与卸载应答均需核对。
         if type(online) is not bool:
             raise ValueError("online must be boolean")
@@ -332,8 +343,52 @@ class Qwen3ProcessSession:
         self._next_id += 1
         return result
 
+    def _observe_recovery(self, frame):
+        """/**
+         * 由唯一读者核实组事件，不等待生成调用者或触碰其提交锁。组身份和初始负载全部核验后才可准入。
+         * @param frame 原生组事件，无请求序号。非法事件必须使本会话失效。
+         */"""
+        if self._restart_limit is None:
+            raise RuntimeError("unsolicited worker recovery")
+        with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(frame, ensure_ascii=False) + "\n")
+        if worker_recovery.check_transition(self.ready, frame, self.worker_recovering):
+            check_qwen35_process(frame, self.devices, self._process.pid, live=True, utilization=self.utilization,
+                                  online=self.online, chunked_prefill_size=self.chunked_prefill_size,
+                                  max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
+                                  initial_workers=self._initial_workers)
+            self._empty(frame["cache"])
+            load = validate_load(frame["load"], len(self.devices), idle=True, previous=self.load_state,
+                                 resident_limit=self._resident_load_limit)
+            for worker in self._workers:
+                try:
+                    if os.getpgid(worker["pid"]) == self._process.pid:
+                        raise RuntimeError("old worker still in coordinator group")
+                except ProcessLookupError:
+                    pass
+            if "nccl_libraries" in self.ready:
+                from .v100_nccl import verify_process
+                frame["nccl_libraries"] = [verify_process(w["pid"], w.get("nccl_version")) for w in frame["workers"]]
+            self._workers = copy.deepcopy(frame["workers"])
+            self.load_state = load
+            self.ready = dict(frame, event="ready")
+            self.worker_recovering = False
+        else:
+            self.worker_recovering = True
+        if self.worker_observer is not None:
+            self.worker_observer()
+
     def _observe_frame(self, result):
         """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
+        if result.get("event") in ("worker_group_unavailable", "worker_group_failed", "worker_group_ready"):
+            self._observe_recovery(result)
+            return
+        # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
+        if self.worker_recovering:
+            raise RuntimeError("unexpected response during worker recovery")
+        if (self._restart_limit is not None and result.get("event") == "result" and
+                not worker_recovery.same(result.get("workers"), self._workers)):
+            raise RuntimeError("wrong worker generation in response")
         if result.get("event") == "result" and result.get("reusable") is True:
             decodes = None
             if result.get("status") == "PASS":
@@ -518,6 +573,9 @@ class Qwen3ProcessSession:
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self._dense_qwen35:
                     command += ["--model-type", "qwen3_5"]
+                    if self._restart_limit is not None:
+                        command += ["--worker-restart-limit", str(self._restart_limit),
+                                    "--worker-restart-interval-ms", str(self._restart_interval)]
                     command += self._schedule_flags
                     if self.online:
                         command += ["--schedule-mode", "online"]
@@ -629,10 +687,13 @@ class Qwen3ProcessSession:
                         self.ready["request_deadline"] != "monotonic_ns" or not multiplex
                         or not self._dense_qwen35 or "kv_capacity" not in self.ready):
                     raise RuntimeError("invalid request deadline capability")
+                worker_recovery.check_initial(self.ready, self._restart_limit, self._restart_interval)
+                if self._restart_limit is not None:
+                    self._initial_workers = copy.deepcopy(self._workers)
+                (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 if multiplex:
                     self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
                     self._stack.callback(self._responses.stop)
-                (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 self.state = "ready"
                 return self
             except BaseException:
@@ -653,6 +714,8 @@ class Qwen3ProcessSession:
                 raise TimeoutError("session busy: management operation in progress")
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
+            if self.worker_recovering:
+                raise worker_recovery.WorkerUnavailable("worker group is recovering")
             can_cancel = self._responses is not None or self.ready.get("cancellation") == "request_id_datagram"
             if cancel_event is not None and not can_cancel:
                 raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
@@ -760,7 +823,7 @@ class Qwen3ProcessSession:
                 if self._dense_qwen35 and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                        result.get("workers") != self._workers or
+                        (self._restart_limit is None and result.get("workers") != self._workers) or
                         (self._dense_qwen35 and len(self.devices) > 1 and (
                             result.get("execution") != "eager" or any(
                                 type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
@@ -879,6 +942,9 @@ class Qwen3ProcessSession:
                 raise
             if self.state in ("closed", "failed"):
                 return
+            if self.worker_recovering:
+                self._dispose("closed")
+                return
             if self.state in ("new", "starting"):
                 # 尚未完成 ready 握手，不能发送 shutdown 或继续等待权重加载。
                 self._dispose("closed")
@@ -894,7 +960,11 @@ class Qwen3ProcessSession:
                         raise RuntimeError("admission policy changed during session")
                     if self.shutdown.get("continuous_batching") != self.ready.get("continuous_batching"):
                         raise RuntimeError("Qwen3.5 continuous batching changed during session")
+                    for name in ("worker_epoch", "initial_workers", "worker_restart_limit", "worker_restart_interval_ms"):
+                        if not worker_recovery.same(self.shutdown.get(name), self.ready.get(name)):
+                            raise RuntimeError("worker recovery changed during shutdown")
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, live=False,
+                                        initial_workers=self._initial_workers,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,
                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)

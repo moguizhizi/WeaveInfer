@@ -112,6 +112,10 @@ class SessionResponses:
                 if not 0 < size <= 512 * 1024 * 1024:
                     raise RuntimeError("invalid session response size")
                 result = json.loads(self._exact(size))
+                if (isinstance(result, dict) and "id" not in result and "uuid" not in result and
+                        result.get("event") in ("worker_group_unavailable", "worker_group_ready", "worker_group_failed")):
+                    self._observe(result)
+                    continue
                 if not isinstance(result, dict) or type(result.get("id")) is not int:
                     raise RuntimeError("invalid session response id")
                 with self._lock:
@@ -134,6 +138,11 @@ class SessionResponses:
                 for ticket in self._pending.values():
                     ticket.events.put(RuntimeError(self._error))
                 self._pending.clear()
+            # 协议错误也必须唤醒仅监听挂断的副本监督器，不能等下一条请求才发现读者已经退出。
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def stop(self):
         """/** 回收进程前解除阻塞读取并等待唯一读者退出。 */"""

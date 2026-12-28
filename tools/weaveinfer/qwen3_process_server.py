@@ -25,6 +25,7 @@ import uuid
 
 from . import process_admission
 from .process_dp import ReplicaUnavailable
+from .worker_recovery import WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
@@ -534,6 +535,8 @@ class ChatService:
             response, status = self._generate(job), 200
         except GenerationCancelled:
             status, response = job.cancel_status, error_body(job.cancel_reason)
+        except WorkerUnavailable:
+            status, response = 503, error_body("worker group temporarily unavailable")
         except ReplicaUnavailable:
             status, response = 503, error_body("DP replica unavailable; generation interrupted")
         except GenerationTimedOut as error:

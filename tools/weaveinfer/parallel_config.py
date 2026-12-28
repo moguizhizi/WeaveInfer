@@ -140,6 +140,11 @@ def validate_parallel_options(args, *, planning=False):
         raise ValueError('--dp-routing load requires DP>1 or Attention DP/EP with process backend')
     if routing == 'prefix' and ((dp <= 1 and not attention_ep) or backend != 'process' or getattr(args, 'prefix_cache', '') != 'true'):
         raise ValueError('--dp-routing prefix requires DP>1 or Attention DP/EP, --tp-backend process and --prefix-cache true')
+    if getattr(args, 'worker_restart_limit', None) is not None or getattr(args, 'worker_restart_interval_ms', None) is not None:
+        from .worker_recovery import options as worker_options
+        if backend != 'process' or attention_ep:
+            raise ValueError('worker restart requires ordinary process backend')
+        worker_options(args)
     attempts = getattr(args, 'dp_restart_limit', None)
     interval = getattr(args, 'dp_restart_interval_ms', None)
     if attempts is not None or interval is not None:

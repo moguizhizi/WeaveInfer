@@ -143,7 +143,8 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
 
 
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
-                         online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1):
+                         online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1,
+                         initial_workers=None):
     """/**
      * 核对稠密 TP 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
@@ -155,6 +156,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param max_batch 本次指定的并发上限，-1 为自动。
      * @param max_batched_tokens 本次指定的每轮计算上限，-1 为自动。
      * @param chunked_prefill_size 单请求分块上限，-1 为默认值。
+     * @param initial_workers 已确认的原始成员，仅用于核对不变的预热记录。当前组仍逐卡检查。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
      */"""
     if (report.get("backend") != qwen35_backend(devices) or report.get("model_type") != "qwen3_5"
@@ -217,7 +219,8 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                 (max_batched_tokens != -1 and candidate["max_batched_tokens"] != max_batched_tokens)):
             raise RuntimeError("Qwen3.5 startup schedule limits mismatch")
         if "startup_attempts" in report:
-            check_startup_attempts(report, chunked_prefill_size, max_batched_tokens, max_batch)
+            startup = report if initial_workers is None else dict(report, workers=initial_workers)
+            check_startup_attempts(startup, chunked_prefill_size, max_batched_tokens, max_batch)
 
 
 def validate_request(request, vocab, *, coordinator_length_check=False):

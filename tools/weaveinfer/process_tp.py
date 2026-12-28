@@ -92,6 +92,13 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     batch, tokens = getattr(args, 'max_batch', -1), getattr(args, 'max_batched_tokens', -1)
     if type(batch) is not int or type(tokens) is not int:
         raise ValueError("--max_batch and --max_batched_tokens must be integers")
+    from . import worker_recovery
+    recovery = worker_recovery.options(args)
+    if recovery:
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND:
+            raise ValueError("worker restart requires the resident Qwen3.5 process executor")
+        allowed.update(recovery)
     admission = process_admission.options(args)
     if process_admission.settings(**admission) != process_admission.DEFAULT_POLICY:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
@@ -244,6 +251,8 @@ class ProcessTPModel:
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self._dense_qwen35:
+            from . import worker_recovery
+            session_options.update(worker_recovery.options(args))
             session_options.update(process_admission.options(args))
             session_options['utilization'] = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)
             session_options['online'] = getattr(args, 'command', None) in ('serve', 'server')
@@ -299,6 +308,11 @@ class ProcessTPModel:
 
     @property
     def state(self):
+        if self.session.state == "ready" and "worker_epoch" in self.session.ready:
+            if self.session.coordinator_fault():
+                return "failed"
+            if self.session.worker_recovering:
+                return "recovering"
         return self.session.state
 
     @property

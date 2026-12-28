@@ -58,6 +58,7 @@ class ProcessDPModel:
         self._prepare_lock = threading.Lock()
         self._status, self._failure = 'starting', None
         self._maintenance = False
+        self._worker_down = set()  # 协调器仍存活、仅 Worker 组不可用的副本，禁止在此期间重启其协调器。
         self._isolated = {}  # rank -> 本次失联原因，停止新提交后保留至本副本实例销毁。
         self._cleanup_errors = {}  # rank -> 无法确认进程组退出的原因，隔离和回收成功分别记录。
         self._monitor = None  # 全部副本首次就绪后启动的 Python 服务监督线程，关停时先唤醒再回收。
@@ -78,6 +79,7 @@ class ProcessDPModel:
         self._queues = [deque() for _ in range(self.dp_size)]
         self._reservations = {}  # 副本池内的递增调度号 -> 预约，撤销或归还执行位时移除。
         self._reserved_uuids = set()  # 跨副本的排队及执行中 UUID，和预约表受同一条件锁保护。
+        self._worker_views = {}  # 各副本上次用于刷新路由的握手，独立跟踪同时完成的组重建。
         self._loads = [None for _ in range(self.dp_size)]
         self._replica_args = copy.deepcopy(args)  # 首次启动时冻结单副本配置，重建时不读取调用者的后续改动。
         self._replica_args.dp, self._replica_args.tp = 1, str(self.tp_size)
@@ -125,6 +127,10 @@ class ProcessDPModel:
             (self.output / 'replicas.ready.json').write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
             self._wake = socket.socketpair()
             self._wake[1].setblocking(False)
+            for rank, replica in enumerate(self.replicas):
+                if "worker_epoch" in replica.ready:
+                    self._worker_views[rank] = self.ready["replicas"][rank]["ready"]
+                    replica.session.worker_observer = self._wake_for_workers
             self._status = 'ready'
             self._monitor = threading.Thread(target=self._supervise, name="dp-coordinators", daemon=True)
             self._monitor.start()
@@ -149,23 +155,24 @@ class ProcessDPModel:
 
     def _ready_snapshot(self, replicas):
         """/** 在完整核验后整体替换健康接口展示的副本和 Worker 身份，保留旧记录供诊断。 */"""
-        workers = [dict(worker, dp_rank=rank) for rank, replica in enumerate(replicas)
-                   for worker in replica.ready['workers']]
+        reports = [replica.ready for replica in replicas]
+        workers = [dict(worker, dp_rank=rank) for rank, report in enumerate(reports)
+                   for worker in report['workers']]
         if len({worker['pid'] for worker in workers}) != self.dp_size * self.tp_size:
             raise RuntimeError('DP replicas share worker PIDs')
         ready = dict(event='ready', status='PASS', backend=self.backend, dp_size=self.dp_size,
                      tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
                      cancellation='request_id_datagram', token_events=True, workers=workers,
                      replicas=[dict(dp_rank=rank, devices=replica.session.devices,
-                                    output=str(replica.output), ready=replica.ready)
+                                    output=str(replica.output), ready=reports[rank])
                                for rank, replica in enumerate(replicas)])
         if self._dense_qwen35:
             # 各副本单独进行容量判断。只对外公布所有副本都能处理的控制能力。
             ready['session_multiplex'] = 1
-            if all(r.ready.get('request_deadline') == 'monotonic_ns' for r in replicas):
+            if all(r.get('request_deadline') == 'monotonic_ns' for r in reports):
                 ready['request_deadline'] = 'monotonic_ns'
-            if all('admission_policy' in r.ready for r in replicas):
-                ready['admission_policy'] = copy.deepcopy(replicas[0].ready['admission_policy'])
+            if all('admission_policy' in r for r in reports):
+                ready['admission_policy'] = copy.deepcopy(reports[0]['admission_policy'])
         return ready
 
     def _check_replica(self, replica):
@@ -201,6 +208,9 @@ class ProcessDPModel:
             if self.routing == 'load':
                 self._loads[rank] = copy.deepcopy(session.load_state)
                 session.load_observer = lambda state: self._update_load(rank, session, state)
+            if "worker_epoch" in candidate.ready:
+                self._worker_views[rank] = ready["replicas"][rank]["ready"]
+                session.worker_observer = self._wake_for_workers
             self._prefixes[rank] = prefixes
             self.replicas[rank] = candidate
             self.ready = ready
@@ -306,8 +316,8 @@ class ProcessDPModel:
                 self._detect_faults()
                 if self._failure is not None:
                     return 'failed'
-                if len(self._isolated) == self.dp_size:
-                    return 'recovering' if self._recovering else 'failed'
+                if len(self._isolated) + len(self._worker_down) == self.dp_size:
+                    return 'recovering' if self._recovering or self._worker_down else 'failed'
             return self._status
 
     def _notify_monitor(self):
@@ -317,6 +327,12 @@ class ProcessDPModel:
             except BlockingIOError:
                 pass  # 已有唤醒在途，监督线程会重新读取全部故障状态。
 
+    def _wake_for_workers(self):
+        """/** 接收线程只发唤醒信号。监督线程在调度锁内统一刷新路由和身份，避免读者等待请求退出。 */"""
+        with self._condition:
+            if self._status == "ready":
+                self._notify_monitor()
+
     def _detect_faults(self):
         """/** 持有调度锁时剔除失联副本。挂断只说明不能继续提交，回收另行核实。 */"""
         for rank, replica in enumerate(self.replicas):
@@ -324,6 +340,7 @@ class ProcessDPModel:
                 continue
             reason = replica.session.coordinator_fault()
             if reason:
+                self._worker_down.discard(rank)
                 self._isolated[rank] = reason
                 self._prefixes[rank] = []
                 if self._attempts[rank] < self._restart_limit:
@@ -332,6 +349,20 @@ class ProcessDPModel:
                     self._cancel_queued(ReplicaUnavailable('no available DP replica'))
                 self._condition.notify_all()
                 self._notify_monitor()
+            elif "worker_epoch" in replica.ready:
+                if replica.session.worker_recovering:
+                    if rank not in self._worker_down:
+                        self._worker_down.add(rank)
+                        self._condition.notify_all()
+                elif rank in self._worker_down or self._worker_views.get(rank) is not replica.ready:
+                    # 隔离与恢复可能在同一次唤醒前发生，仍要更新组身份和重新初始化的空闲负载。
+                    self.ready = self._ready_snapshot(self.replicas)
+                    self._worker_views[rank] = self.ready["replicas"][rank]["ready"]
+                    self._worker_down.discard(rank)
+                    self._prefixes[rank] = []
+                    if self.routing == "load":
+                        self._loads[rank] = copy.deepcopy(replica.session.load_state)
+                    self._condition.notify_all()
 
     def _supervise(self):
         """/** 按连接事件监督普通 DP 副本。整组回收不能持有调度锁或阻塞健康副本。 */"""
@@ -358,10 +389,18 @@ class ProcessDPModel:
     def replica_faults(self):
         """/** 健康检查仅返回身份和本地故障信息，不因单个副本失效关闭健康副本。 */"""
         with self._condition:
-            return [dict(dp_rank=rank, reason=reason, reaped=self.replicas[rank].session.process_group_reaped,
+            if self._status == "ready":
+                self._detect_faults()
+            faults = [dict(dp_rank=rank, reason=reason, reaped=self.replicas[rank].session.process_group_reaped,
                          cleanup_failed=rank in self._cleanup_errors, recovering=rank in self._recovering,
                          attempts=self._attempts[rank], restart_limit=self._restart_limit,
                          restart_failed=rank in self._recovery_errors) for rank, reason in sorted(self._isolated.items())]
+            for rank in sorted(self._worker_down):
+                live = self.replicas[rank].ready
+                faults.append(dict(dp_rank=rank, reason="worker group unavailable", recovering=True, reaped=False,
+                                   cleanup_failed=False, restart_failed=False, scope="workers",
+                                   worker_epoch=live["worker_epoch"], restart_limit=live["worker_restart_limit"]))
+            return faults
 
     def _refresh_prefixes(self, rank):
         """/** 只使用原生已确认的完整目录替换本地记录；取消仍可能保留有效Prompt快照。 */"""
@@ -421,7 +460,7 @@ class ProcessDPModel:
         """/** 在调度锁内按原策略选择可用副本，初次分发和确定未发送时的重新选择共用。 */"""
         snapshot = self.load_snapshot()
         candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
-        candidates = [r for r in candidates if r not in self._isolated]
+        candidates = [r for r in candidates if r not in self._isolated and r not in self._worker_down]
         if not candidates:
             raise ReplicaUnavailable('no available DP replica')
         # 已预约但尚未取得执行位的队首同样占用副本。全部忙时仍在选定副本 FIFO 等待。
@@ -440,7 +479,7 @@ class ProcessDPModel:
         self._next_rank = (self._next_rank + 1) % self.dp_size
         return rank, dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
                           idle_ranks=idle, estimated_reused_tokens=scores.get(rank), wait_ms=0.0,
-                          isolated_ranks=sorted(self._isolated))
+                          isolated_ranks=sorted(self._isolated.keys() | self._worker_down))
 
     def _reserve(self, cancel_event=None, deadline=None, request=None, *, _uuid=None):
         """/**
@@ -557,7 +596,7 @@ class ProcessDPModel:
                     if state == 'recovering':
                         self._condition.wait(min(0.05, remaining))
                         continue
-                    if rank in self._isolated:
+                    if rank in self._isolated or rank in self._worker_down:
                         # 仍在 Python 的预约队列里，未取得执行位，更未发送原生指令。
                         # 只移动原凭据，保留请求标识、原始排队时间、取消信号和截止时间。
                         target, decision = self._select_replica(request)
@@ -703,7 +742,7 @@ class ProcessDPModel:
                     raise TimeoutError('waiting for DP callers before cache clear timed out')
                 if self.state != 'ready':
                     raise RuntimeError(f'DP pool is {self.state}')
-                if self._isolated:
+                if self._isolated or self._worker_down:
                     raise ReplicaUnavailable('cannot confirm cache clearance on isolated DP replicas')
                 clearing = True
             results = []

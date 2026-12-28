@@ -11516,7 +11516,9 @@ namespace weaveinfer {
                 if (processProjectionSum) {
                     Qwen35ProcessGateUp(cudaRunner, attenInput, gateUpWeight, gateUpBias,
                                         gateupResult, swigluResult);
+                    if (trace && trace->activation) trace->activation(i, "before_down", hiddenStates);
                     project(swigluResult, downWeight, downBias, mlpPart);
+                    if (trace && trace->activation) trace->activation(i, "after_down", hiddenStates);
                     continue;
                 }
                 bool fusedTpMlp =

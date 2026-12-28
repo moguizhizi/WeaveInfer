@@ -1,6 +1,9 @@
 #pragma once
 
+#include <functional>
 #include <ostream>
+
+namespace weaveinfer { class Data; }
 
 namespace weaveinfer::distributed {
 
@@ -11,6 +14,15 @@ namespace weaveinfer::distributed {
  */
 inline std::ostream *&ForwardTrace() {
     static thread_local std::ostream *trace = nullptr;
+    return trace;
+}
+
+/**
+ * 借用当前线程的可选中间张量诊断回调。模型提供层号和阶段，Worker 只记录顺序与形状。
+ * @return 每条命令绑定期间可用的同流复制入口。回调不得保留张量或跨线程访问。
+ */
+inline std::function<void(int, const char *, const Data &)> &ForwardActivationTrace() {
+    static thread_local std::function<void(int, const char *, const Data &)> trace;
     return trace;
 }
 } // namespace weaveinfer::distributed

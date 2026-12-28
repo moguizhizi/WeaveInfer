@@ -9,6 +9,8 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 #include <unistd.h>
 
 namespace weaveinfer::distributed {
@@ -31,6 +33,45 @@ class WorkerSumTrace final : public ProcessSumObserver, public LinearSwigluTrace
     size_t sums{};                  ///< 本条指令已经提交输出复制的归约次数，用于确定投影所在层。
     std::ostringstream mlp;         ///< 各层的实际算子路径、形状与归约次序，随当前指令清空。
 
+    using Region = std::pair<size_t, size_t>; ///< 本命令页锁定区的字节起点和长度，复制完成后按文件顺序读取。
+    std::vector<Region> gates;       ///< 门控输入和输出区间，落盘保留原先从末层到首层的顺序。
+    std::vector<Region> states;      ///< 其他激活按提交顺序读取，每条命令开始前清空。
+    std::ostringstream stages;       ///< 各激活的实际层号、阶段、前置归约次数和连续布局。
+
+    /** 本卡激活只允许连续 FP16[1,T,H]。 */
+    static bool ValidActivation(const Data &t) {
+        return t.dataDevice == DataDevice::CUDA && t.dataType == DataType::FLOAT16 && t.cudaData &&
+               t.dims.size() == 3 && t.dims[0] == 1 && t.dims[1] > 0 && t.dims[2] > 0 &&
+               t.strides.size() == 3 && t.strides[2] == 1 && t.strides[1] == uint64_t(t.dims[2]);
+    }
+
+    /** 将本卡中间张量写入诊断区尾部。前向失败时不生成不完整的设备证据。 */
+    void Capture(int layer, const char *stage, const Data &tensor) {
+        if (!sequence || layer < 0 || !stage || !*stage || !ValidActivation(tensor))
+            throw std::runtime_error("invalid activation trace");
+        const uint64_t elements = uint64_t(tensor.dims[1]) * tensor.dims[2];
+        if (elements > (tail - used) / sizeof(uint16_t))
+            throw std::runtime_error("oversized activation trace");
+
+        const size_t bytes = elements * sizeof(uint16_t);
+        tail -= bytes;
+        if (cudaMemcpyAsync(host + tail, tensor.cudaData, bytes, cudaMemcpyDeviceToHost,
+                            cudaStreamPerThread) != cudaSuccess)
+            throw std::runtime_error("cannot copy activation trace");
+        states.emplace_back(tail, bytes);
+        stages << layer << ' ' << stage << ' ' << sums << ' ' << tensor.dims[1] << ' ' << tensor.dims[2] << '\n';
+    }
+
+    /** 解绑本命令的借用入口，所有主机区间保留到设备完成。 */
+    void Detach() {
+        if (traceMlp) {
+            ForwardActivationTrace() = nullptr;
+            LinearSwigluTrace::Current() = nullptr;
+        }
+        ForwardTrace() = nullptr;
+        ProcessAllReduce::ObserveSums(nullptr);
+    }
+
 public:
     /**
      * 绑定本进程诊断目录，不创建额外设备流。
@@ -44,11 +85,7 @@ public:
 
     /** 失败时由 Worker 进程退出回收仍可能被访问的页。 */
     ~WorkerSumTrace() override {
-        if (sequence) {
-            if (traceMlp) LinearSwigluTrace::Current() = nullptr;
-            ForwardTrace() = nullptr;
-            ProcessAllReduce::ObserveSums(nullptr);
-        }
+        if (sequence) Detach();
     }
     WorkerSumTrace(const WorkerSumTrace &) = delete;
     WorkerSumTrace &operator=(const WorkerSumTrace &) = delete;
@@ -73,10 +110,17 @@ public:
         records << (plan ? "batch" : message.kind == Kind::DecodeQwen3 ? "decode" : "prefill") << '\n';
         used = 0;
         if (traceMlp) {
-            if (LinearSwigluTrace::Current()) throw std::logic_error("nested MLP trace");
+            if (LinearSwigluTrace::Current() || ForwardActivationTrace())
+                throw std::logic_error("nested MLP trace");
+            gates.clear();
+            states.clear();
+            stages.str(std::string{});
             mlp.str(std::string{});
             tail = capacity;
             sums = 0;
+            ForwardActivationTrace() = [this](int layer, const char *stage, const Data &tensor) {
+                Capture(layer, stage, tensor);
+            };
             LinearSwigluTrace::Current() = this;
         }
         ProcessAllReduce::ObserveSums(this);
@@ -105,12 +149,8 @@ public:
      * @param fused 算子返回的实际路径标志。
      */
     void Submitted(const Data &input, const Data &output, bool fused) override {
-        const auto valid = [](const Data &t) {
-            return t.dataDevice == DataDevice::CUDA && t.dataType == DataType::FLOAT16 && t.cudaData &&
-                   t.dims.size() == 3 && t.dims[0] == 1 && t.dims[1] > 0 && t.dims[2] > 0 &&
-                   t.strides.size() == 3 && t.strides[2] == 1 && t.strides[1] == t.dims[2];
-        };
-        if (!traceMlp || !sequence || !valid(input) || !valid(output) || input.dims[1] != output.dims[1])
+        if (!traceMlp || !sequence || !ValidActivation(input) || !ValidActivation(output) ||
+            input.dims[1] != output.dims[1])
             throw std::runtime_error("invalid MLP trace input");
 
         const uint64_t rows = input.dims[1];
@@ -124,6 +164,7 @@ public:
             cudaMemcpyAsync(host + tail + x, output.cudaData, bytes - x, cudaMemcpyDeviceToHost,
                             cudaStreamPerThread) != cudaSuccess)
             throw std::runtime_error("cannot copy MLP trace");
+        gates.emplace_back(tail, bytes);
         mlp << sums << ' ' << rows << ' ' << input.dims[2] << ' ' << output.dims[2]
             << (fused ? " fused\n" : " separate\n");
     }
@@ -131,9 +172,7 @@ public:
     /** 本条诊断命令返回前确认复制完成。未记录 SUM 的命令仍保留空记录，供验收发现缺失。 */
     void Finish() {
         if (!sequence) return;
-        if (traceMlp) LinearSwigluTrace::Current() = nullptr;
-        ForwardTrace() = nullptr;
-        ProcessAllReduce::ObserveSums(nullptr);
+        Detach();
         if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
             throw std::runtime_error("cannot confirm worker sum trace");
         const auto path = directory / std::to_string(sequence);
@@ -152,12 +191,20 @@ public:
             throw std::runtime_error("cannot save worker forward trace");
         if (traceMlp) {
             std::ofstream values(path / "mlp.bin", std::ios::binary);
-            values.write(host + tail, capacity - tail);
+            for (auto it = gates.rbegin(); it != gates.rend(); ++it)
+                values.write(host + it->first, it->second);
             values.close();
             std::ofstream paths(path / "mlp.txt");
             paths << mlp.str();
             paths.close();
-            if (!values || !paths || !mlp) throw std::runtime_error("cannot save MLP trace");
+            std::ofstream tensors(path / "activations.bin", std::ios::binary);
+            for (const auto &region : states) tensors.write(host + region.first, region.second);
+            tensors.close();
+            std::ofstream order(path / "activations.txt");
+            order << stages.str();
+            order.close();
+            if (!values || !paths || !mlp || !tensors || !order || !stages)
+                throw std::runtime_error("cannot save MLP trace");
         }
         sequence = 0;
     }

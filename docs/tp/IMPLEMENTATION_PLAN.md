@@ -2410,3 +2410,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [模型工厂](../../tools/weaveinfer/process_tp.py)将 `--cuda-graph` 交给[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)。`run`、`chat`、`serve` 和 `server` 仍需显式选择进程后端。普通 DP 的开关由各副本分别传递。Qwen3.5 稠密图仅支持每副本 TP1，未开启时仍运行 Eager。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)在传递请求身份时沿用稠密模型语义，执行模式不改变 UUID。
 - [单次与交互入口](../../tools/weaveinfer/qwen3_process_chat.py)使用同一开关。Python 校验模型类型、设备身份、启动与卸载报告中的模式和本卡规格。常驻会话同时校验重建时的能力一致性和请求结果的执行模式。C++ 仍按[普通 Decode 选图规则](#decode-graph-plan)决定每一批如何执行。会话报告中的 `decode_cuda_graph` 表示已启用图能力，核对实际回放须使用[设备证据](#dense-single-graph)。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--qwen35-graph-entry-only`。该 [Python 专项](../../test/distributed/run_qwen35_graph_entry.py)检查命令下发、服务监听前健康状态、单步生成和进程回收。设备模式下单步生成只需 Prefill，应有捕获和卸载记录且回放次数为零。模拟模式还覆盖伪造模式、规格缺失和卸载证据异常。见 [TP-04AJ2a](../../project/TODO.md#tp-04aj2a) 和 [TP-04AJ2b](../../project/TODO.md#tp-04aj2b)。
+
+<a id="graph-exact-entry"></a>
+
+### 7.89 关闭普通 Decode 图的批次补齐
+
+- [Python 参数](../../tools/weaveinfer/util.py)默认允许安全补齐。[工厂](../../tools/weaveinfer/process_tp.py)、[单次与交互](../../tools/weaveinfer/qwen3_process_chat.py)、[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)可对支持公共图的执行器同时指定 `--cuda-graph --no-cuda-graph-padding`。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)使用 `cuda_graph=True, cuda_graph_padding=False`，启动、重建和关闭时核对布尔回执。未开启图或走旧专有协议时拒绝关闭补齐。
+- [C++ 协调器](../../tools/src/tp_generate.cpp)接收原生参数 `--cuda-graph-padding 0`，将组配置交给[选图逻辑](../../src/distributed/process_group.cpp)。关闭时只允许实际请求数精确匹配的规格。默认允许补齐也需要所有参与卡具备隔离能力。当前单行规格没有可补齐的尾行。
+- [检查入口](../../test/distributed/run_qwen35_graph_entry.py)复用 `--qwen35-graph-entry-only`。分别检查默认值与显式关闭、启动前拒绝不兼容选项、原生回执缺失或变化。检查范围见 [TP-04AK3a](../../project/TODO.md#tp-04ak3a) 和 [TP-04AK3b](../../project/TODO.md#tp-04ak3b)。多行批次的实际选择仍由 [TP-04AK3](../../project/TODO.md#tp-04ak3) 验收。

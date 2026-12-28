@@ -1006,7 +1006,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AK1b](#tp-04ak1b) | 普通 Decode 选图和批次报文 | C++ 主机检查已编写 | 待编译运行 29 例 | 未验收 | 覆盖选图、原序回读、非法规格与协议拒绝 |
 | [TP-04AL1a](#tp-04al1a) | 两卡加载应答中的补齐能力交集 | C++ 加载校验已补用例 | 待编译运行 | 未验收 | 只有根卡允许补齐时仍保留共同精确规格 |
 | [TP-04AK2](#tp-04ak2) | [17.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已确认填充位置与真实请求隔离，待实现 | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
-| [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 进程组支持关闭补齐，待服务配置接入和设备验证 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
+| [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | [服务和协调器配置](../docs/tp/IMPLEMENTATION_PLAN.md#graph-exact-entry)已接入，待多行设备验证 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
+| [TP-04AK3a](#tp-04ak3a) | 关闭图补齐的入口与应答 | Python 模拟 | 10/10 | 验收成功 | 五种入口及选项冲突、回执缺失或变化 |
+| [TP-04AK3b](#tp-04ak3b) | 关闭补齐的原生参数传递 | Python 入口与 C++ 协调器 | 待编译及设备运行 5 例 | 未验收 | 检查真实原生回执和单行图生命周期 |
 | [TP-04AK4](#tp-04ak4) | [17.2 捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 具体规格待实测确定 | 待验证 | 未验收 | 比较候选规格的显存占用、预热时间、回放覆盖率、延迟和吞吐量 |
 | [TP-04AL1](#tp-04al1) | [17.3 TP 组预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 逐卡规格校验和交集已接入，待实际预热捕获 | 待验证 | 未验收 | 核对参与卡的捕获结果，未获全组确认的规格不得用于推理 |
 | [TP-04AL2](#tp-04al2) | [17.3 TP 组统一执行计划](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-tp-execution) | 按共同规格统一下发，待设备回放验证 | 待验证 | 未验收 | 核对各卡模式、批次规格和请求排列一致，无逐轮全组查询或额外同步屏障 |
@@ -4850,6 +4852,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ak2"></a>
 
 **TP-04AK2｜填充位置的状态隔离**　2026-12-26 用户确认[填充位置必须与真实请求隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection)。连续用同一张规格 4 的图处理 A、B、C、D，随后 D 退出，本轮只处理 A、B、C，下一轮 E 加入。与相同输入及采样参数的无填充对照逐请求比较 KV Cache、卷积历史、递归状态、采样状态和输出。核对填充位置不消耗真实请求的随机数、不产生输出或推进进度，E 不继承 D 的状态。
+
+<a id="tp-04ak3a"></a>
+
+**TP-04AK3a｜显式关闭补齐**　[模拟进程入口](../test/distributed/run_qwen35_graph_entry.py)的 exact 系列用例核对实际启动参数、单次生成、常驻会话和服务应答。记录 20261228T125141Z_qwen35_graph_entry_9c80d917，另含原 12 个图入口用例。
+
+<a id="tp-04ak3b"></a>
+
+**TP-04AK3b｜关闭补齐的原生参数**　从[五个入口](../docs/tp/IMPLEMENTATION_PLAN.md#graph-exact-entry)显式关闭补齐，检查协调器回执、捕获及正常卸载，不将参数核对等同于多行补齐隔离。
 
 <a id="tp-04ak3"></a>
 

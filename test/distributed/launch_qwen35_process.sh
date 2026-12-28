@@ -65,6 +65,10 @@ elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry
     runner=run_control_retry.py
+elif [[ ${1:-} == --forward-completion-only ]]; then
+    shift
+    name=forward_completion
+    runner=run_forward_completion.py
 elif [[ ${1:-} == --executor-pending-only ]]; then
     shift
     name=executor_pending

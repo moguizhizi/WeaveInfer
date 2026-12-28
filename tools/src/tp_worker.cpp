@@ -202,8 +202,7 @@ struct DeviceRuntime {
         CheckHealth();
         if (probe) {
             const auto info = allReduce->Info();
-            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu
-",
+            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu\n",
                 rank, int(getpid()), int(info.active), static_cast<unsigned long long>(info.customCalls),
                 static_cast<unsigned long long>(info.ncclCalls));
         }
@@ -231,8 +230,7 @@ struct DeviceRuntime {
             const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
             auto record = [&](const char *phase) {
                 if (trace && std::string(trace) == "1")
-                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d
-",
+                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d\n",
                                                  phase, rank, int(getpid()), int(customAllReduce));
             };
             CheckHealth();

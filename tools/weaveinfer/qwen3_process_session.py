@@ -110,6 +110,27 @@ def _valid_stopped_progress(result, request):
             and not any(step["token_id"] in request.get("eos_token_ids", []) for step in steps[:-1]))
 
 
+def _check_kv_growth(result, request, capacity):
+    """/**
+     * 核对常驻页耗尽时已交付的采样步，禁止将临时缺页或首次拒绝当作已准入请求的增长错误。
+     * @param result 已匹配身份和执行后端的回执，资源归还状态仍由公共会话核对。
+     * @param request 原始请求，至少已交付一步且尚未命中停止条件。
+     * @param capacity 就绪回执的单池上限，不使用当前空闲量或用户指定的最大生成量推算页数。
+     */"""
+    if result.get("error") != "next generation step exceeds resident KV capacity":
+        return
+    if (not capacity or result.get("finish_reason") != "error" or result.get("admitted") is not True
+            or result.get("cancelled") is not False or result.get("request") != request
+            or not _valid_stopped_progress(result, request)):
+        raise RuntimeError("invalid KV growth result")
+    steps = result["steps"]
+    limit = capacity["page_tokens"] * capacity["max_available_pages"]
+    if (not steps or len(steps) >= request.get("max_new_tokens", 32)
+            or steps[-1]["token_id"] in request.get("eos_token_ids", [])
+            or len(request["token_ids"]) + len(steps) != limit + 1):
+        raise RuntimeError("inconsistent KV growth evidence")
+
+
 def _check_cancelled(result, request, sent):
     """/**
      * 连续批处理仅接受本次提交实际发出的取消。旧版入队前回执可以省略原始请求和结束原因。
@@ -656,6 +677,7 @@ class Qwen3ProcessSession:
                 _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
+                _check_kv_growth(result, request, self.ready.get("kv_capacity"))
                 _check_timeout(result, request, _deadline_ns)
                 if self.ready.get("continuous_batching"):
                     _check_cancelled(result, request, ticket.cancel_sent)

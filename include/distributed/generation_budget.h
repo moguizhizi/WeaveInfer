@@ -25,6 +25,13 @@ struct ResidentKVLimit {
     }
 };
 
+/** 无法组批时对单个请求下一输入位置的只读诊断。仅限整个历史常驻且各卡同页长的路径。 */
+enum class KVStepAvailability {
+    Writable, ///< 本请求有可写尾页或每张卡均能再分配一页，不能把其他调度限制归因于缺页。
+    Busy,     ///< 单独执行可容纳，目前至少有一个必需池的余量不足。
+    Exceeded  ///< 即使释放所有其他请求，本请求的下一位置仍超过至少一张卡的实际池上限。
+};
+
 /**
  * 调度器在模型加载后持有的本副本容量快照。当前各层 K、V 池已在卡内核实同规格，
  * 每张卡保存一个上限。仅当每卡所需页数相同，才可用共同上限折算组批余量。
@@ -56,6 +63,24 @@ public:
 
     /** 本卡所有同布局必需池的单池上限。编号越界表示缺少容量证据。 */
     uint64_t Capacity(size_t rank) const { return capacities.at(rank); }
+
+    /**
+     * 抢占试算无解时分别核对下一位置的最低驻留量和实际增量，不扩大首次准入的检查范围。
+     * @param computed 当前分配已确认的输入长度，包含已恢复的前缀。
+     * @param occupied 副本内每个等价池的已占用物理页数，已扣除重复引用，不含逻辑预留。
+     * @return 单步可执行性。未加载或账目矛盾时抛出异常，不能误报为容量超限。
+     */
+    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied) const {
+        const auto held = common.Required(computed);
+        const auto next = common.Required(uint64_t(computed) + 1);
+        if (occupied < held || occupied > common.pages)
+            throw std::logic_error("inconsistent KV occupancy");
+        if (FirstExceeded([next](size_t) { return next; })) return KVStepAvailability::Exceeded;
+        const auto additional = next - held;
+        for (const auto pages : capacities)
+            if (pages - occupied < additional) return KVStepAvailability::Busy;
+        return KVStepAvailability::Writable;
+    }
 
     /**
      * 逐卡核对最低需求，等于上限时允许通过，禁止用另一张卡的富余页抵扣。

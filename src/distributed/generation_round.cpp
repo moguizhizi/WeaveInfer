@@ -215,6 +215,18 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
 }
 
 /**
+ * 试算和真正抢占前共用同一份准入条件。只计算已接受的历史，不提前计入剩余生成上限。
+ * @param item 当前运行项，结果历史由本控制线程持有。
+ * @return 旧代能够安全暂停且新代能从头重算时为真。
+ */
+bool ProcessGeneration::CanRebuildHistory(const Waiting &item) const {
+    const auto counts = item.request.Counts();
+    const auto limit = ResidentLimit();
+    return item.request.CanRecompute() && counts.computed && counts.generated == item.result.tokenIds.size() &&
+           limit.Required(item.prompt.size() + counts.generated) <= limit.pages;
+}
+
+/**
  * 在最小 Prefill 分块或一步 Decode 都无法安排时，逐卡复核实际占用和增量。
  * 当前常驻路径中同卡各层的 K、V 池使用同一份逻辑页表和容量，每池分别需要相同
  * 数量的页，因此每卡只保存一个等价约束。不能把各池容量相加或跨卡抵扣。
@@ -234,9 +246,7 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
         const auto held = limit.Required(counts.computed);
         logical += held;
         const auto extra = limit.Required(uint64_t(step.start) + step.count) - held;
-        const bool recoverable = request.CanRecompute() && counts.computed &&
-                                 counts.generated == item.result.tokenIds.size();
-        rows.push_back({entry.first, request.Key(), item.admission, item.ticket.priority, recoverable,
+        rows.push_back({entry.first, request.Key(), item.admission, item.ticket.priority, CanRebuildHistory(item),
                         std::vector<uint64_t>(backend.ranks, extra)});
     }
 
@@ -256,6 +266,48 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
 }
 
 /**
+ * 抢占试算没有可行方案且正常收尾未释放容量时，复查各卡共同确认的进度。
+ *
+ * 先核对全体账目，再单独裁决已经产生输出且连下一位置也无法常驻的请求。
+ * 输入能生成首个 Token 就不走入队前拒绝路径。仍只是暂时不足时保留现场供诊断，
+ * 当前同步轮次没有其他在途归还可等待，禁止空转。未确认的回执直接走事务故障处理。
+ */
+void ProcessGeneration::DiagnoseKVBlockage() {
+    uint64_t logical = 0;
+    for (const auto &entry : running) {
+        const auto &item = entry.second;
+        const auto &request = item.request;
+        const auto counts = request.Counts();
+        if (!request.AllInUse() || request.HasPendingStep() || counts.planned != counts.computed ||
+            counts.generated != item.result.tokenIds.size())
+            throw std::runtime_error("unconfirmed generation progress during KV diagnosis");
+        logical += ResidentLimit().Required(counts.computed);
+    }
+    if (logical < sharedPages) throw std::logic_error("inconsistent KV occupancy");
+
+    std::vector<Waiting *> exceeded;
+    for (auto &entry : running) {
+        auto &item = entry.second;
+        const auto counts = item.request.Counts();
+        const auto status = pools.CheckNext(counts.computed, logical - sharedPages);
+        if (status == KVStepAvailability::Busy) continue;
+        if (status == KVStepAvailability::Writable)
+            throw std::logic_error("writable request omitted from generation batch");
+        if (!counts.generated || uint64_t(counts.computed) + 1 != item.prompt.size() + counts.generated)
+            throw std::runtime_error("admitted input exceeds confirmed KV capacity");
+        exceeded.push_back(&item);
+    }
+    if (exceeded.empty()) {
+        uncertain = false;
+        throw std::runtime_error("no viable generation under confirmed KV capacity");
+    }
+    for (auto *item : exceeded) {
+        item->error = "next generation step exceeds resident KV capacity";
+        item->request.Finish(FinishReason::ERROR);
+    }
+}
+
+/**
  * 只执行本次试算的首项，确认归还前不计入可分配容量。执行期间仍处理取消和到期。
  * @param order 已核对过的本副本入队序号。
  * @param events 本次控制线程处理的请求事件。
@@ -266,8 +318,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
     auto &item = victim->second;
     auto &request = item.request;
     const auto key = request.Key();
-    if (!request.CanRecompute() || !request.Counts().computed ||
-        request.Counts().generated != item.result.tokenIds.size())
+    if (!CanRebuildHistory(item))
         throw std::logic_error("unrecoverable preemption history");
 
     request.Preempt(key);
@@ -343,12 +394,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             const auto before = running.size();
             FinishRound(events);
             if (running.size() == before) {
-                if (proposal.empty()) {
-                    // 试算无解且没有未确认的事务。保留现有分配和请求以便诊断或取消。
-                    uncertain = false;
-                    throw std::runtime_error("no viable generation under confirmed KV capacity");
-                }
-                PreemptOne(proposal.front(), events);
+                if (proposal.empty()) DiagnoseKVBlockage();
+                else PreemptOne(proposal.front(), events);
                 FinishRound(events);
             }
             if (running.empty()) return selected;

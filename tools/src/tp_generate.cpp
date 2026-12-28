@@ -385,7 +385,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             if (!error.empty()) {
                 response["status"] = "FAIL";
                 response["cancelled"] = generated.finishReason == "cancelled";
-                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout")
+                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout" ||
+                    generated.finishReason == "error")
                     response["finish_reason"] = generated.finishReason;
                 if (generated.finishReason == "timeout")
                     response["deadline_ns"] = frame["deadline_ns"];

@@ -283,8 +283,12 @@ private:
     /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
     std::vector<uint64_t> SelectRound(const GenerationEvents &events, std::vector<ExecutorCommand> &commands,
                                       GenerationBudget &room);
+    /** 核对暂停边界与重算所需的完整历史，防止把无法再次准入的请求放回等待队列。 */
+    bool CanRebuildHistory(const Waiting &item) const;
     /** 副本内逐卡试算完整名单。没有能继续执行的保留请求时返回空。 */
     std::vector<uint64_t> PreemptionPlan() const;
+    /** 抢占无解后核对单请求真实增长上限，只有确认超过上限才按请求级错误收尾。 */
+    void DiagnoseKVBlockage();
     /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
     void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */

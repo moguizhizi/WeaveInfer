@@ -38,6 +38,13 @@ class ControlReplay {
     std::vector<uint8_t> request; ///< 首发完整控制体，防止同序号对应不同的操作对象。
     std::vector<uint8_t> response; ///< 首次处理得到的原始回执，含当时的引用数、空闲页或查询未命中信息。
 public:
+    /** 延迟完成的首发在核销后补入最终回执，后续重试只取这份副本。 */
+    void Complete(const Message &origin, const std::vector<uint8_t> &bytes) {
+        if (origin.session != session || origin.sequence != first || origin.payload != request ||
+            !response.empty() || bytes.empty()) throw std::runtime_error("invalid deferred control response");
+        response = bytes;
+    }
+
     /** 同卡开始其他操作，释放上一条事务的应答副本。执行器独立维护资源代次记录。 */
     void Clear() {
         first = session = 0;
@@ -49,7 +56,7 @@ public:
      * 识别首发及其后续重试。只有首发允许调用实际执行器。
      * @param message 已通过本连接会话和递增序号校验的控制消息。
      * @param execute 首次处理原始指令的同步回调，异常交给 Worker 故障处理。
-     * @return 原始应答。序号、内容或会话冲突时拒绝，不重新执行。
+     * @return 原始应答。普通归还为空时交给控制线程跟踪。序号、内容或会话冲突时拒绝。
      */
     template<class Execute>
     std::vector<uint8_t> Dispatch(const Message &message, Execute execute) {
@@ -73,6 +80,51 @@ public:
         first = original;
         request = bytes;
         return response;
+    }
+};
+
+/**
+ * Worker 的一项在途归还。只保存原始控制头、归还身份和相同操作的补发序号。
+ * 与模型完成句柄同属控制线程，不保存请求正文或设备数据。普通控制协议每次只有一个归还事务。
+ */
+class DeferredRelease {
+    Message first;                      ///< 已解码并启动的首次归还，兼容未包装的旧协议。
+    bool wrapped;                       ///< 首发含 RTY1 时才允许归并在途补发和补填重放缓存。
+    std::vector<uint64_t> duplicates;    ///< 进度抵达前已发出的同一操作的补发，完成时逐一应答。
+
+public:
+    DeferredRelease(const Message &original, bool retry) : first(original), wrapped(retry) {
+        if (first.kind != Kind::ExecutorCommand || !first.sequence || !first.session ||
+            (wrapped && (first.payload.size() != 44 || Get32(first.payload, 0) != kRetryControl ||
+                         Get64(first.payload, 4) != first.sequence)) ||
+            (!wrapped && first.payload.size() != 32) ||
+            Get32(first.payload, wrapped ? 12 : 0) != uint32_t(ExecutorOp::EndRequest))
+            throw std::runtime_error("expected initial release command");
+    }
+
+    /** 只反馈一次进行中，回显原始身份和原因，严禁附带新容量。 */
+    Message Progress() const { return {Kind::ReleasePending, first.session, first.sequence, first.payload}; }
+
+    /** 归并首发的在途补发，禁止启动其他归还或混入另一代次。 */
+    void Join(const Message &retry) {
+        if (!wrapped || retry.kind != first.kind || retry.session != first.session || retry.payload != first.payload ||
+            retry.sequence <= (duplicates.empty() ? first.sequence : duplicates.back()))
+            throw std::runtime_error("conflicting pending release");
+        duplicates.push_back(retry.sequence);
+    }
+
+    /**
+     * 只使用一次实际核销产生的完整确认，按原序号和已收到的补发序号依次应答。
+     * @param replay 本卡的控制重放记录。
+     * @param bytes 已完成的归还回执。
+     * @param send 由 Worker 控制线程写回当前连接，断连或超时交给故障处理。
+     */
+    template<class SendReply>
+    void Finish(ControlReplay &replay, const std::vector<uint8_t> &bytes, SendReply send) const {
+        if (bytes.empty()) throw std::runtime_error("missing deferred release receipt");
+        if (wrapped) replay.Complete(first, bytes);
+        send(Message{Kind::ExecutorReply, first.session, first.sequence, bytes});
+        for (auto sequence : duplicates) send(Message{Kind::ExecutorReply, first.session, sequence, bytes});
     }
 };
 
@@ -106,11 +158,12 @@ struct ControlTail {
 };
 
 /**
- * 使用独立序号重取尚未确认的查询或归还结果。
+ * 接收归还进度和最终回执，可选用独立序号重取尚未确认的查询或归还结果。
+ * 未启用重试的归还沿用原帧。已明确进行中的卡不再补发，仍按原截止时刻核对最终回执。
  * @param watch 通信线程借用的组内连接和退出监听，逐卡维护未消费的重发应答。
  * @param sequence 组内最近使用的序号，每次实际发送前更新。
  * @param timeoutMs 整个事务的总等待上限，单位毫秒。
- * @param policy 本次操作的已启用重试配置。
+ * @param policy 本次操作的重试配置。普通归还允许关闭。
  * @param body 与首次操作完全一致的原始控制消息体。
  * @param target 只读查询的卡号。归还时为空并覆盖所有参与卡。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。

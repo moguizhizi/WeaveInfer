@@ -378,16 +378,32 @@ struct ControlAttempts {
     std::vector<uint64_t> sent; ///< 首发和各次补发的序号，按发送顺序记录。
     Deadline next; ///< 本轮允许补发的最早时刻，没有剩余次数时取总截止时刻。
 
-    /** 补发只针对未确认卡，且不为已经到期的操作启动新一轮。 */
+    std::vector<size_t> frozen; ///< 各卡反馈进行中时已发出的序号个数，零表示仍允许补发。
+
+    /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
+    void Progress(size_t rank, const Message &reply, uint64_t session) {
+        if (target || sent.empty() || frozen.at(rank) || reply.payload != body)
+            throw std::runtime_error("invalid release progress");
+        Validate(reply, Kind::ReleasePending, session, sent.front());
+        frozen[rank] = sent.size();
+    }
+
+    /** 补发只针对未确认且未报告进行中的卡，绝不重置总时限。 */
     void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds) {
         const auto now = Clock::now();
         if (now < next || now >= end) return;
+        size_t rank = 0;
+        while (rank < frozen.size() && (fds[rank].fd < 0 || frozen[rank])) ++rank;
+        if (rank == frozen.size()) {
+            next = end;
+            return;
+        }
         if (sequence == UINT64_MAX) throw std::overflow_error("control retry sequence exhausted");
         sent.push_back(++sequence);
         watch.sequence = sequence;
         next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
         for (size_t i = 0; i < watch.workers.size(); ++i) {
-            if (fds[i].fd < 0) continue;
+            if (fds[i].fd < 0 || frozen[i]) continue;
             Send(fds[i].fd, {Kind::ExecutorCommand, watch.session, sequence, body}, end, &watch);
         }
     }
@@ -444,6 +460,9 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                     if (pending[i].Read(worker.fd, messages[i])) {
                         if (worker.tail && worker.tail->Consume(messages[i])) {
                             pending[i] = PendingFrame{};
+                        } else if (attempts && messages[i].kind == Kind::ReleasePending) {
+                            attempts->Progress(i, messages[i], context.session);
+                            pending[i] = PendingFrame{};
                         } else {
                             validate(i, messages[i]);
                             fds[i].fd = -1;
@@ -475,25 +494,29 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
                                           std::optional<size_t> target) {
     const auto cmd = DecodeCommand(body);
-    if (watch.workers.empty() || !watch.session || !policy.retries || !policy.Valid(timeoutMs) ||
+    if (watch.workers.empty() || !watch.session || !policy.Valid(timeoutMs) ||
+        !Replayable(cmd.op) || (target && !policy.retries) ||
         (target && *target >= watch.workers.size()) || bool(target) != (cmd.op == ExecutorOp::QueryState) ||
         sequence >= UINT64_MAX - policy.retries || watch.cancelFd >= 0)
         throw std::invalid_argument("invalid control retry transaction");
     for (const auto &worker : watch.workers)
         if (!worker.tail) throw std::invalid_argument("missing control reply tracker");
 
-    ControlAttempts attempts{sequence, policy, target, WrapControl(sequence + 1, body), {}, Clock::now()};
+    ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
+                             {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     const auto end = attempts.next + std::chrono::milliseconds(timeoutMs);
     auto replies = ReceiveGroup(watch, end, [&](size_t rank, const Message &reply) {
-        const auto accepted = std::find(attempts.sent.begin(), attempts.sent.end(), reply.sequence);
-        if (accepted == attempts.sent.end()) throw std::runtime_error("unmatched control reply sequence");
+        const auto count = attempts.frozen[rank] ? attempts.frozen[rank] : attempts.sent.size();
+        const auto limit = attempts.sent.begin() + count;
+        const auto accepted = std::find(attempts.sent.begin(), limit, reply.sequence);
+        if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
         Validate(reply, Kind::ExecutorReply, watch.session, *accepted);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
         if (!target) DecodeReply(cmd, reply.payload, rank);
-        if (attempts.sent.size() == 1) return;
+        if (count == 1) return;
         auto &tail = *watch.workers[rank].tail;
         tail.accepted = reply;
-        tail.outstanding = attempts.sent;
+        tail.outstanding.assign(attempts.sent.begin(), limit);
         tail.outstanding.erase(tail.outstanding.begin() + (accepted - attempts.sent.begin()));
     }, &attempts);
     if (!target) return replies;
@@ -1507,7 +1530,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                                 command.op == ExecutorOp::QueryState ? impl->options.queryRetry : ControlRetryPolicy{};
             const std::optional<size_t> target = command.op == ExecutorOp::QueryState ?
                                                  std::optional<size_t>(0) : std::nullopt;
-            auto messages = policy.retries ?
+            auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload, target) :
                 impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline);
             if (command.op == ExecutorOp::LoadModel) {

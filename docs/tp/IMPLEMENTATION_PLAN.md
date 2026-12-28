@@ -1516,3 +1516,18 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 - `--fixtures-only` 验证参数和会话收发，使用模拟子进程。
 - `--build <已有产物目录>` 调用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)，目标为 `weaveinfer_prefix_check`。
 - 另加 `--model <模型目录> --architecture <实际编译架构>` 运行正式进程入口，覆盖跨块、整页、前缀变化、主动清理、Decode、容量淘汰、短前缀回退和非边界尾段。保存每次实际恢复长度，清空后重新生成作为冷对照，按 exact、top5、top5_near_tie 逐级判定。
+
+<a id="tp-shared-prefix"></a>
+
+### 7.15 单卡共享前缀下的请求退出与续算
+
+[TP-04E2c](../../project/TODO.md#tp-04e2c) 使用稠密 TP1 的正式进程组。先计算并发布 128 个 Token 的完整前缀，再结束发布者。A、B 从相同位置恢复，按 B、A 顺序分别计算两个和一个不同的后缀 Token。分别验证 A 达到长度限制、取消、提交时被定位为计划错误这三种情况。每次都重复结束 A，再由第三个请求领取原始前缀，确认快照未被覆盖。结束探针、清空前缀索引后，B 仍应能继续两步 Decode。最后在同一 Worker 上从头计算 B 作为独立对照。
+
+| 模块和技术 | 验收职责 |
+| --- | --- |
+| [执行器](../../src/distributed/qwen35_executor.cpp)，C++ 和 CUDA Runtime | 仅在显式进度诊断时，通过 CUDA Runtime 在续写前回读已恢复的每层 KV、卷积窗口和递归矩阵。C++ 单独记录恢复位置和身份，不把恢复算成新的前向 |
+| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 逐次检查恢复与归还回执。两请求恢复时共用一页，后缀写入后占三页，A 退出后剩两页。重复结束不能再次扣减引用。清空索引后只保留 B 的私有状态及其仍在使用的页 |
+| [证据检查](../../test/distributed/run_qwen35_shared_prefix.py)，Python | 核对每层物理页号、快照原始位模式、状态字节数、层序和回收顺序。核对 B 的历史缓存不被改写，按项目三级规则逐请求比较生成结果，保留同输入下的分层张量误差 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 选择 `--shared-prefix-only`，搭配 `--fixtures-only` 验证合成记录判定。设备验证使用 `--build <已有产物目录> --model <模型目录> --architecture <编译架构>`，需要已构建的检查器和 Worker |
+
+模拟证据只验证判定逻辑。设备侧共享须由实际命中的完整页、存储统计和续算结果共同证明。提交前拒绝不覆盖 GPU 执行中发生的设备故障。

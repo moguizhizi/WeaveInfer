@@ -498,7 +498,7 @@ class DenseExecutor final : public IModelExecutor {
 
     /**
      * 读取当前单卡实例所持有的设备缓存，按底层分配地址核对独占关系。
-     * 逐层统计常驻页池，不遍历请求的页表累加物理字节。线性状态仅在首次前向后持有。
+     * 逐层统计常驻页池，不遍历请求的页表累加物理字节。分别核对快照及已恢复或计算的私有状态。
      * @return 各类存储的分配字节数。布局、指针归属或容量不明时返回空值。
      */
     std::optional<CacheStorage> Storage() const {
@@ -617,6 +617,12 @@ class DenseExecutor final : public IModelExecutor {
         const auto end = uint32_t(req.inputs.size());
         if (!CacheReady(req, end) || req.pages != hit->pages)
             throw std::runtime_error("inconsistent Qwen3.5 restored prefix");
+        // 诊断时保留首次续写前的逐层内容，使用独立文件，不能把恢复记成一次真实前向。
+        if (!progressTraceDir.empty()) {
+            const auto path = progressTraceDir + "/restore_" + std::to_string(req.handle) + "_" +
+                              std::to_string(req.params.key.generation) + ".bin";
+            TraceProgress(path, req, std::vector<uint32_t>(req.inputs.begin(), req.inputs.end()));
+        }
         req.position.Restore(end);
     }
 

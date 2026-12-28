@@ -1554,3 +1554,17 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 - `--fixtures-only` 验证 TP2、TP4 会话的设备顺序、传参、清理、回执与拒绝路径。
 - `--build <已有产物目录>` 使用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)模拟各卡标志取交集，核实离散位置、空交集、异常与逐卡回执判定。
 - 增加 `--model <模型目录> --architecture <编译架构>` 在两个可见设备上实际加载模型，比较命中、部分命中、清空和淘汰后的输出与同组冷启动请求。该组不强制制造两卡不同的淘汰时序，不能单独作为离散交集的设备验收。
+
+<a id="tp-prefix-eviction"></a>
+
+### 7.17 两卡独立淘汰后的共同续算
+
+[TP-04I](../../project/TODO.md#tp-04i) 的设备用例在普通 TP2 常驻会话中先发布快照，再用第二个请求恢复。清空索引后，让第三个请求从头计算同一输入，逐请求按项目三级规则比较输出。设备报告按实际 TP 组大小标记，合成检查单独归入 [TP-04Id](../../project/TODO.md#tp-04id)。
+
+| 模块和技术 | 职责 |
+| --- | --- |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)和[前缀索引](../../src/distributed/worker_prefix.h)，C++ | 仅在多卡前缀已启用且指定 `WEAVEINFER_QWEN35_INDEX_TRACE_DIR` 时允许通过 `WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT` 逐卡指定一次淘汰位置。零表示跳过。成功发布后移除该位置的线性状态快照，保留 KV 页和活动引用。分别记录实际淘汰、归约前后的标志和选定位置 |
+| [多卡判定器](../../test/distributed/run_qwen35_tp_eviction.py)，Python | 核对请求标识及代次、各卡淘汰回执、候选集合和共同位置，再检查第一次续算起点、后续完整计算范围、各层 KV 物理页和 Decode 输入。物理页号仅在本卡比较。覆盖唯一交点、多个交点、输入边界、交集为空和单卡无候选 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 选择 `--tp-eviction-only`。搭配 `--fixtures-only` 检查合成记录。设备验证搭配 `--build <已有产物目录> --model <模型目录> --architecture <编译架构>`，实际使用两张卡和原有 NCCL 归约路径 |
+
+以 769 个输入 Token、间隔 256 为例，两卡各自发布 256、512、768 三份快照。第一张卡淘汰 512，第二张卡淘汰 768。两卡应从第 257 个 Token 开始续算。即使输出一致，缺少实际淘汰记录或任一卡从头计算也不能通过这个用例。诊断开关默认关闭，不指定归约结果，也不替换模型计算。

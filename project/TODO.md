@@ -418,10 +418,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04H](#tp-04h) | [稠密单卡混合前缀恢复](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-prefix) | 已接 FP16 Eager 常驻入口及设备对照 | 待编译及 GPU 验证 | 未验收 | 实际恢复位置符合预期且通过清缓存后同输入的生成对照 |
 | [TP-04Ha](#tp-04ha) | 单卡前缀参数及会话回执 | 已接模型工厂、启动与收尾检查 | 17/17 模拟通过 | 验收成功 | 只验 Python 会话及模拟应答，不覆盖实际缓存 |
 | [TP-04Hb](#tp-04hb) | 混合前缀主机契约 | 已补 C++ 检查器 | 待编译及主机执行 | 未验收 | 核对间隔、引用、页预算和协议拒绝 |
-| [TP-04I](#tp-04i) | [16.4 Qwen3.5 多卡前缀恢复位置协商](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已接[普通 TP 组内逐位置求交集](../docs/tp/IMPLEMENTATION_PLAN.md#tp-common-prefix) | 待编译及 GPU 验证 | 未验收 | 核对 TP2 离散快照交集、请求边界和空交集，确认选取位置无需经协调器往返。关联 [KV-17A](#kv-17a) |
+| [TP-04I](#tp-04i) | [16.4 Qwen3.5 多卡前缀恢复位置协商](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-hybrid-common-position) | 已接[普通 TP 组内逐位置求交集](../docs/tp/IMPLEMENTATION_PLAN.md#tp-common-prefix)和[五组独立淘汰设备用例](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-eviction) | 待编译及 GPU 验证 | 未验收 | 核对 TP2 离散快照交集、请求边界和空交集，确认选取位置无需经协调器往返。关联 [KV-17A](#kv-17a) |
 | [TP-04Ia](#tp-04ia) | 多卡前缀会话配置与回执 | 已接 TP2、TP4 模拟会话 | 9/9 通过 | 验收成功 | 只验证 Python 入口和模拟收发，未执行 NCCL 或模型计算 |
 | [TP-04Ib](#tp-04ib) | 多卡离散候选与回执判定 | 已补 C++ 主机检查器 | 待编译及主机执行 | 未验收 | 核对逐位置求交集、空集合、通信异常传播及不完整或矛盾的恢复回执 |
 | [TP-04Ic](#tp-04ic) | TP2 缓存冷热生成对照 | 已接常驻设备入口 | 待编译及 GPU 验证 | 未验收 | 真实命中、部分命中、清空、淘汰及 Decode 保存后，对照同组冷请求生成 |
+| [TP-04Id](#tp-04id) | 两卡独立淘汰后的恢复记录判定 | 已补 Python 合成逐卡记录 | 22/22 模拟通过 | 验收成功 | 仅验证淘汰回执、候选交集、续算位置和逐层索引的判定，设备执行归 TP-04I |
 | [TP-04J](#tp-04j) | [20.5 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
 | [TP-04J1](#tp-04j1) | [20.5 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
 | [TP-04J2](#tp-04j2) | [20.5 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
@@ -2254,6 +2255,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ic"></a>
 
 **TP-04Ic｜TP2 缓存冷热生成对照**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#tp-common-prefix)运行八组实际设备对照。逐个核对恢复长度，保留冷、热请求的原始 Token 和三级比较结果，单独核对退出。两卡候选不同的设备验证仍归 TP-04I。
+
+<a id="tp-04id"></a>
+
+**TP-04Id｜两卡独立淘汰后的恢复记录判定**　2026-12-28 经[后台入口](../test/distributed/launch_qwen35_process.sh)执行 `--tp-eviction-only --fixtures-only`，证据目录 `20261228T003804Z_qwen35_tp_eviction_5a43af19`。[判定器](../test/distributed/run_qwen35_tp_eviction.py)使用五组正常记录和十七组异常记录，含缺失或错误的淘汰回执、误用各卡最大值的最小值、续算页号变化和 Decode 输入错位。合成记录未加载模型、执行 NCCL 或验证 GPU 生成。
 
 <a id="tp-04j"></a>
 

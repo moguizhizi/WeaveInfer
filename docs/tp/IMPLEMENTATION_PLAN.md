@@ -1631,3 +1631,20 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [多卡前缀检查](../../test/distributed/run_qwen35_tp_prefix.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-prefix-only --build <已有产物目录>` 运行原有 17 项及新增 14 项主机用例。单卡设备检查仍用 `--shared-prefix-only`。入口合成报告不验证 C++ 账目 |
 
 本节只提供活动引用证据。评估抢占名单时仍须核对受限卡的各个必需页池，不能直接把逻辑页数当作预计回收量。
+
+<a id="tp-preemption-plan"></a>
+
+### 7.22 缺页时先试算抢占名单
+
+按[第 8.6.4 节](QWEN35_PROCESS_MIGRATION.md#kv-preemption-count)，只有运行请求在本轮都无法取得最小计算量时才试算。假设 D 可以归还 4 页，C 可以再归还 8 页。保留请求缺 1 页时只选 D，缺 10 页时需要 D 和 C。若两张卡的余量分别只能满足不同请求，仍不能确认有请求可以继续执行。
+
+| 模块与技术 | 职责 |
+| --- | --- |
+| [请求生命周期](../../include/distributed/request_lifecycle.h)和[生成调度](../../src/distributed/generation_round.cpp)，C++ | 复核本代各卡已在用、没有未完成的前向或采样、输入与已交付历史可用于重算、仍能递增代次。按当前路径的一个输入位置试算最小分块或 Decode，只有写不进尾页才产生新页需求 |
+| [页池上限](../../include/distributed/generation_budget.h)和[活动引用](../../include/distributed/prefix_references.h)，C++ | 每卡各层 K、V 采用相同页表、同规格单池上限，故每张卡保留一个等价约束。实际占用取逻辑页合计减去重复引用。候选归还量只含名单外没有其他持有者的页，原始持有者退出后也须检查继承的引用。无活动引用且允许淘汰的页仍由本卡按需回收 |
+| [抢占名单](../../include/distributed/kv_preemption.h)，C++ | 在独立的逐池余量上试算。按优先级数值从大到小、最近准入在先选取能补足缺口的请求。仅归还状态槽的请求先跳过，每次持有者变化后重新判断。至少留下一个请求，首次满足同一个请求的全部页需求即停止 |
+| [正式调度入口](../../src/distributed/generation_round.cpp)，C++ | 完整名单可行才执行首项。若期间发生取消或到期，先处理正常收尾并重算。每次实际归还后重新核算，不能预支后续名单的页。无解时保留请求和分配并报告无法推进。实际归还证据不完整时仍隔离会话 |
+| [检查器](../../tools/src/tp_preemption_check.h)与[主机入口](../../tools/src/tp_check.cpp)，C++ | 18 项直接检查逐池试算，4 项通过正式连续调度入口注入 TP4 主机回执。模拟加载上限刻意缩小到 4 页或 1 页，后续控制和执行回执走逐卡编解码。覆盖共享页下的 FCFS 和优先级、末卡仍占用、无解后取消 |
+| [报告检查](../../test/distributed/run_tp_preemption.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--tp-preemption-only --fixtures-only` 核对 28 份合成报告，`--tp-preemption-only --build <已有产物目录>` 单独运行 22 个主机用例。真实设备的回收顺序和重算输出仍需另验 |
+
+当前常驻路径的最小合法计算只追加一个位置，单次新增量至多一页。跨池不同缺口和多项名单由独立主机输入覆盖。异构页表、分层缓存回载或外部锁定页接入时，须提供各自的池上限、最小需求和可回收证据。无解后的原因分类见 [TP-04L21n](../../project/TODO.md#tp-04l21n)。

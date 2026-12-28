@@ -350,8 +350,14 @@ struct PendingFrame {
     /** 已消费帧头或进入正文时必须用本对象续读，不可重新从帧头开始。 */
     bool Started() const { return received != 0 || header.empty(); }
 
-    /** 每次至多读取一个头和一段消息体，短读时立即让其他连接继续。 */
-    bool Read(int fd, Message &result) {
+    /**
+     * 每次至多读取一个头和一段消息体，短读时立即让其他连接继续。
+     * @param fd 当前 Worker 连接。
+     * @param result 当前帧，读到完整头后才分配消息体。
+     * @param limit 当前阶段允许的最大消息体字节数，身份握手仅需容纳身份或错误。
+     * @return 收齐一帧时返回真。断连或超长消息中止本次操作。
+     */
+    bool Read(int fd, Message &result, uint32_t limit = kMaxPayload) {
         for (;;) {
             auto &part = header.empty() ? result.payload : header;
             auto n = recv(fd, part.data() + received, part.size() - received, MSG_DONTWAIT);
@@ -361,6 +367,7 @@ struct PendingFrame {
             received += size_t(n);
             if (received < part.size()) return false;
             if (header.empty()) return true;
+            if (Get32(header, 12) > limit) throw std::runtime_error("process TP payload exceeds limit");
             result = ParseHeader(header);
             header.clear();
             received = 0;
@@ -435,12 +442,14 @@ struct ControlAttempts {
  * @param validate 一帧收齐即传入连接下标和完整应答，检查序号与响应类型，错误不等待慢卡。
  * @param attempts 仅控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
  * @param paired 归还和独立计算交错时负责两种帧的校验。返回真才停止本卡接收。
+ * @param limit 握手只接收身份和错误帧，其他事务默认沿用协议上限。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
                                   const std::function<void(size_t, const Message&)> &validate,
                                   ControlAttempts *attempts = nullptr,
-                                  const std::function<bool(size_t, Message&)> &paired = nullptr) {
+                                  const std::function<bool(size_t, Message&)> &paired = nullptr,
+                                  uint32_t limit = kMaxPayload) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -478,7 +487,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
             bool exited = HasExited(worker, fds[size + i].revents);
             if (fds[i].revents) {
                 try {
-                    if (pending[i].Read(worker.fd, messages[i])) {
+                    if (pending[i].Read(worker.fd, messages[i], limit)) {
                         if (worker.tail && worker.tail->Consume(messages[i])) {
                             pending[i] = PendingFrame{};
                         } else if (paired) {
@@ -1551,8 +1560,9 @@ void ProcessGroup::Impl::Connect() {
     }
     auto startupWatch = WatchWorkers();
     std::set<std::vector<uint8_t>> deviceUuids;
-    for (auto &child : children) {
-        auto hello = Receive(child.fd, deadline, &startupWatch);
+    // 先就绪的连接先核验。慢卡的半帧不能遮住另一张卡的身份错误或初始化失败。
+    ReceiveGroup(startupWatch, deadline, [&](size_t index, const Message &hello) {
+        auto &child = children.at(index);
         Validate(hello, Kind::Hello, session, 0);
         if (hello.payload.size() < 40 || hello.payload.size() > 512 ||
             Get32(hello.payload, 0) != uint32_t(child.info.rank) ||
@@ -1570,7 +1580,7 @@ void ProcessGroup::Impl::Connect() {
         if (!options.controlOnly && !deviceUuids.insert(uuid).second) {
             throw std::runtime_error("multiple process TP ranks refer to the same CUDA device UUID");
         }
-    }
+    }, nullptr, nullptr, 4096); // Hello 最长 512 字节，启动失败时的错误诊断最长 4096 字节。
 
     std::vector<uint8_t> id;
     if (!options.controlOnly) {

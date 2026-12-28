@@ -29,6 +29,7 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "distributed/worker_collective.h"
 #include "weight_trace.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/control_replay.h"
@@ -131,7 +132,14 @@ struct DeviceRuntime {
 #endif
     }
 
-    void Initialize(int world, int rank, const std::vector<uint8_t> &payload) {
+    /**
+     * 初始化本卡通信组并在发布就绪前核验实际成员。失败由协调器隔离本组。
+     * @param device 本进程绑定的逻辑设备号。
+     * @param world 协调器分配的组规模。
+     * @param rank 本卡在组内的编号。
+     * @param payload 本组唯一 NCCL 标识，纯控制模式必须为空。
+     */
+    void Initialize(int device, int world, int rank, const std::vector<uint8_t> &payload) {
         if (controlOnly) {
             if (!payload.empty()) {
                 throw std::runtime_error("control-only initialization must have empty payload");
@@ -145,7 +153,16 @@ struct DeviceRuntime {
         ncclUniqueId id;
         memcpy(&id, payload.data(), sizeof(id));
         CheckNccl(ncclCommInitRank(&comm, world, id, rank));
+        if (!comm) throw std::runtime_error("missing worker communicator");
+        weaveinfer::distributed::WorkerCollective(device, rank, world, comm);
+        CheckHealth();
         allReduce = std::make_unique<weaveinfer::distributed::ProcessAllReduce>(stream, comm, customAllReduce);
+        CheckHealth();
+
+        const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+        if (trace && std::string(trace) == "1")
+            weaveinfer::WriteWeightTrace("[worker-comm] ready rank=%d world=%d device=%d pid=%d\n",
+                                         rank, world, device, int(getpid()));
 #endif
     }
 
@@ -1074,7 +1091,7 @@ int main(int argc, char **argv) {
                     if (initialized || (!runtime.controlOnly && rank == 0 && !idCreated)) {
                         throw std::runtime_error("invalid Initialize state");
                     }
-                    runtime.Initialize(world, rank, message.payload);
+                    runtime.Initialize(device, world, rank, message.payload);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
                     if (startup) {
                         const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");

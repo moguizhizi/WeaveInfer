@@ -1,5 +1,6 @@
 #include "distributed/qwen35_moe_shard_loader.h"
 #include "checkpoint_index.h"
+#include <initializer_list>
 
 namespace weaveinfer::distributed {
 namespace {
@@ -13,6 +14,65 @@ uint64_t Dimension(const Json &text, const std::string &name) {
     const auto n = checkpoint::Integer(text[name], name);
     Require(n && n <= std::numeric_limits<int>::max(), "invalid MoE dimension: " + name);
     return n;
+}
+
+/** 合并文本层、外层和位置编码子对象的同一字段，显式冲突时停止加载。 */
+Json Unique(const std::string &key, std::initializer_list<Json> values) {
+    Json result;
+    for (const auto &value : values) {
+        if (value.is_null()) continue;
+        Require(result.is_null() || result == value, "conflicting MoE parameter: " + key);
+        result = value;
+    }
+    return result;
+}
+
+/** 只接受 FP32 可表示的正参数，避免位置或归一化产生无效结果。 */
+float Positive(const Json &v, const std::string &name, float fallback) {
+    if (v.is_null()) return fallback;
+    const auto x = v.number_value();
+    Require(v.is_number() && std::isfinite(x) && x >= std::numeric_limits<float>::min() &&
+            x <= std::numeric_limits<float>::max(), "invalid MoE parameter: " + name);
+    return static_cast<float>(x);
+}
+
+/** 解析 MoE 文本前向所需尺寸和位置参数，先检查通道乘积，再收窄到算子索引宽度。 */
+void AttentionConfig(const Json &root, const Json &text, Qwen35MoeText &p) {
+    p.positions = Dimension(text, "max_position_embeddings");
+    p.queries = Dimension(text, "num_attention_heads");
+    p.kv = Dimension(text, "num_key_value_heads");
+    p.headDim = Dimension(text, "head_dim");
+    p.keyHeads = Dimension(text, "linear_num_key_heads");
+    p.valueHeads = Dimension(text, "linear_num_value_heads");
+    p.keyDim = Dimension(text, "linear_key_head_dim");
+    p.valueDim = Dimension(text, "linear_value_head_dim");
+    p.kernel = Dimension(text, "linear_conv_kernel_dim");
+    Require(p.queries % p.kv == 0 && p.valueHeads % p.keyHeads == 0, "invalid MoE attention heads");
+    Require(2ull * p.queries * p.headDim <= INT32_MAX &&
+            2ull * p.keyHeads * p.keyDim + uint64_t(p.valueHeads) * p.valueDim <= INT32_MAX,
+            "MoE attention channel overflow");
+
+    for (const auto *obj : {&root, &text}) {
+        for (const auto *key : {"rope_parameters", "rope_scaling"})
+            Require((*obj)[key].is_null() || (*obj)[key].is_object(), "invalid MoE position config");
+    }
+    auto parameter = [&](const std::string &key) {
+        return Unique(key, {root[key], text[key], root["rope_parameters"][key], text["rope_parameters"][key]});
+    };
+    const auto &a = root["rope_scaling"], &b = text["rope_scaling"];
+    const auto type = Unique("rope_type", {parameter("rope_type"), a["type"], b["type"], a["rope_type"], b["rope_type"]});
+    p.ropeType = type.is_null() ? "default" : type.string_value();
+    Require(p.ropeType == "default" || p.ropeType == "linear" || p.ropeType == "dynamic", "invalid MoE rope type");
+    const auto scale = Unique("rope_scale", {a["factor"], b["factor"], root["rope_parameters"]["factor"],
+                                             text["rope_parameters"]["factor"]});
+    Require(p.ropeType == "default" || !scale.is_null(), "missing MoE rope scale");
+    p.ropeScale = Positive(scale, "rope_scale", 1.f);
+    p.theta = Positive(parameter("rope_theta"), "rope_theta", 10000.f);
+    p.epsilon = Positive(Unique("rms_norm_eps", {root["rms_norm_eps"], text["rms_norm_eps"]}), "rms_norm_eps", 1e-6f);
+    const auto fraction = Positive(parameter("partial_rotary_factor"), "partial_rotary_factor", 0.25f);
+    Require(fraction <= 1, "invalid MoE rotary fraction");
+    p.rotary = uint32_t(double(p.headDim) * fraction + 1e-5);
+    Require(p.rotary && !(p.rotary % 2) && p.rotary <= p.headDim, "invalid MoE rotary dimension");
 }
 
 /** 在建立索引前核对架构、路由规模和外层配置，拒绝稠密模型或量化权重。 */
@@ -31,11 +91,12 @@ const Json &ParseModel(const Json &root, Qwen35MoeShardPlan &p) {
             if (name == "tie_word_embeddings" || name == "layer_types" || name == "mlp_only_layers" ||
                 name == "full_attention_interval" || name == "decoder_sparse_step" || name == "norm_topk_prob" ||
                 name.find("num_") == 0 || name.find("linear_") == 0 || name == "head_dim" ||
-                name == "vocab_size" || name == "hidden_size" || name.find("intermediate_size") != std::string::npos)
+                name == "vocab_size" || name == "max_position_embeddings" || name == "hidden_size" || name.find("intermediate_size") != std::string::npos)
                 Require(root[name] == value, "conflicting MoE parameter: " + name);
         }
     }
 
+    AttentionConfig(root, text, p);
     p.hidden = Dimension(text, "hidden_size");
     p.vocab = Dimension(text, "vocab_size");
     p.experts = Dimension(text, "num_experts");
@@ -119,15 +180,13 @@ struct Planner {
     }
 
     /** Attention TP=1 时各副本持有本层所有头、归一化和卷积权重。 */
-    void Attention(const std::string &layer, bool full, const Json &text) {
+    void Attention(const std::string &layer, bool full) {
         const auto h = p.hidden;
         Whole(layer + "input_layernorm.weight", {h});
         Whole(layer + "post_attention_layernorm.weight", {h});
         if (full) {
             const auto base = layer + "self_attn.";
-            const auto q = Dimension(text, "num_attention_heads"), kv = Dimension(text, "num_key_value_heads");
-            const auto d = Dimension(text, "head_dim");
-            Require(q % kv == 0, "invalid MoE attention heads");
+            const auto q = p.queries, kv = p.kv, d = p.headDim;
             Whole(base + "q_proj.weight", {2 * q * d, h});
             Whole(base + "k_proj.weight", {kv * d, h});
             Whole(base + "v_proj.weight", {kv * d, h});
@@ -136,15 +195,13 @@ struct Planner {
             Whole(base + "k_norm.weight", {d});
         } else {
             const auto base = layer + "linear_attn.";
-            const auto k = Dimension(text, "linear_num_key_heads"), v = Dimension(text, "linear_num_value_heads");
-            const auto d = Dimension(text, "linear_value_head_dim"), vw = v * d;
-            const auto width = 2 * k * Dimension(text, "linear_key_head_dim") + vw;
-            Require(v % k == 0, "invalid MoE linear heads");
+            const auto v = p.valueHeads, d = p.valueDim, vw = v * d;
+            const auto width = 2 * p.keyHeads * p.keyDim + vw;
             Whole(base + "in_proj_qkv.weight", {width, h});
             Whole(base + "in_proj_z.weight", {vw, h});
             Whole(base + "in_proj_a.weight", {v, h});
             Whole(base + "in_proj_b.weight", {v, h});
-            Whole(base + "conv1d.weight", {width, 1, Dimension(text, "linear_conv_kernel_dim")});
+            Whole(base + "conv1d.weight", {width, 1, p.kernel});
             Whole(base + "A_log", {v});
             Whole(base + "dt_bias", {v});
             Whole(base + "norm.weight", {d});
@@ -187,9 +244,13 @@ struct Planner {
             const auto kind = listed ? types.array_items()[i].string_value() :
                               ((i + 1) % interval ? "linear_attention" : "full_attention");
             Require(kind == "linear_attention" || kind == "full_attention", "invalid MoE attention type");
-            Attention(layer, kind == "full_attention", text);
-            if (excluded.count(i) || (i + 1) % step) {
-                Mlp(layer + "mlp.", Dimension(text, "intermediate_size"));
+            const bool full = kind == "full_attention";
+            const bool localMlp = excluded.count(i) || (i + 1) % step;
+            const auto denseWidth = localMlp ? uint32_t(Dimension(text, "intermediate_size")) : 0u;
+            p.layers.push_back({full, full ? p.fullLayers++ : p.linearLayers++, denseWidth});
+            Attention(layer, full);
+            if (localMlp) {
+                Mlp(layer + "mlp.", denseWidth);
                 continue;
             }
 

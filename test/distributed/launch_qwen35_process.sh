@@ -45,6 +45,10 @@ elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control
     runner=run_replica_control.py
+elif [[ ${1:-} == --release-history-only ]]; then
+    shift
+    name=release_history
+    runner=run_release_history.py
 elif [[ ${1:-} == --control-retry-only ]]; then
     shift
     name=control_retry

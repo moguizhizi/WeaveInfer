@@ -210,6 +210,7 @@ struct BeginInfo {
     uint32_t sharedPages{};    ///< 已由其他活动请求持有的物理页数，每页只计一次。
     RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
     uint32_t declinedPrefix{}; ///< 非零表示本卡选中该位置后确认失效，未持页、无有效进度，等待协调器撤销本次恢复。
+    std::optional<uint32_t> readyPages{}; ///< 核实前缀恢复后本卡直接可分配的页数，已包含本次回载的物理影响。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {

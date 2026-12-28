@@ -298,7 +298,11 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
                 info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
                 throw std::runtime_error("unconfirmed prefix rollback");
+            if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+                uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
+                throw std::runtime_error("invalid post-restore KV capacity");
             reply.declinedPrefix = info.declinedPrefix;
+            reply.readyPages = info.readyPages;
             reply.computed = info.restoredTokens;
             reply.sharedPages = info.sharedPages;
             if (info.sharedPages) {

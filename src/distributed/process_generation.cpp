@@ -365,26 +365,28 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     if (batch || cmd.op == ExecutorOp::EndRequest) ObserveReadyPages(*reply);
+    if (cmd.op == ExecutorOp::BeginRequest && reply->readyPages) ObserveReadyPages(*reply, reply->usage.pages);
     confirmed = std::move(*reply);
     uncertain = false;
     return true;
 }
 
 /**
- * 只消费已确认的整批或本代归还回执。逐卡核对上限，绝不以总和或根卡值替代共同余量。
+ * 只消费已确认的前缀恢复、整批或本代归还回执。逐卡核对上限，绝不以总和或根卡值替代共同余量。
  * @param reply 本次操作的最终回执。旧实现允许一直无扩展，启用后缺少任一卡的证据则拒绝续算。
+ * @param restored 前缀初始化已占用的页数，这些页不可能同时在空闲栈中。
  */
-void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply) {
+void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t restored) {
     const auto &ranks = reply.rankReadyPages;
     if (!reply.readyPages) {
         if (readyPages || !ranks.empty()) throw std::runtime_error("missing available KV pages");
         return;
     }
-    if (!prefix || *reply.readyPages > ResidentLimit().pages ||
+    if (!prefix || restored > ResidentLimit().pages || *reply.readyPages > ResidentLimit().pages - restored ||
         (backend.ranks == 1 ? !ranks.empty() : ranks.size() != backend.ranks))
         throw std::runtime_error("invalid available KV pages");
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
-        if (ranks[rank] > pools.Capacity(rank)) throw std::runtime_error("worker KV capacity exceeded");
+        if (ranks[rank] > pools.Capacity(rank) - restored) throw std::runtime_error("worker KV capacity exceeded");
     }
     if (!ranks.empty() && *std::min_element(ranks.begin(), ranks.end()) != *reply.readyPages)
         throw std::runtime_error("inconsistent available KV pages");

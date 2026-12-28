@@ -124,6 +124,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
+        if (reply.readyPages) ObserveReadyPages(reply, reply.usage.pages);
         if (prefix) prefixRefs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
                                       reply.sharedPages, reply.sharedWith);
         sharedPages += reply.sharedPages;
@@ -219,6 +220,10 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         }
     }
     AcceptRound(events, commands, orders, result.batch, false, false);
+    // 常规顺序为初始化后计算，撤销重试则最后完成初始化。采用实际最后完成的页池证据。
+    if (result.retried && result.initialization.readyPages)
+        ObserveReadyPages(result.initialization, result.initialization.usage.pages);
+    room.RefreshReady(readyPages, true);
     commands.clear();
     orders.clear();
     if (recompute) return std::nullopt;
@@ -463,6 +468,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
             const auto init = BeginRound(order, begin, events, commands, selected, room, available);
             if (!init) return true;
+            room.RefreshReady(readyPages);
             if (init->computed) room.Restore(init->computed, init->sharedPages, available);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
             if (Stopped(item, events)) {

@@ -555,7 +555,8 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         Put32(out, reply.sharedPages);
     }
     if (reply.readyPages) {
-        if ((cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest) ||
+        const bool restore = cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit && !reply.declinedPrefix;
+        if ((!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest) ||
             *reply.readyPages > INT32_MAX / 128 || out.size() > kMaxPayload - 8)
             throw std::invalid_argument("invalid available KV pages");
         Put32(out, kReadyPages);
@@ -672,7 +673,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.sharedWith.push_back(source);
         }
     }
-    if ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch) && in.NextIs(kReadyPages)) {
+    if ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
+         (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit)) && in.NextIs(kReadyPages)) {
         in.U32();
         reply.readyPages = in.U32();
         if (*reply.readyPages > INT32_MAX / 128) throw std::runtime_error("invalid available KV pages");

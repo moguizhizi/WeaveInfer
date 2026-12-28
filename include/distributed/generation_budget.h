@@ -187,6 +187,18 @@ public:
         restored = end;
     }
 
+    /**
+     * 前缀初始化后用各卡最新空闲量重算可直接使用的额度，不改变物理占用账目。
+     * @param ready 各卡上报的最小空闲量，已扣回载新页。缺少反馈时保留原快照。
+     * @param submitted 此前计划已随重算初始化执行完毕，最新空闲量已反映其新增页。
+     */
+    void RefreshReady(std::optional<uint32_t> ready, bool submitted = false) {
+        if (!ready) return;
+        if (*ready > pool.pages) throw std::logic_error("unconfirmed ready pages");
+        immediate = ready;
+        if (submitted) appended = 0;
+    }
+
     /** 初始化期间请求已结束。保留已领取的前缀、名额和状态槽，未发出计算不扣 Token。 */
     void HoldCancelledAdmission() {
         const AdmissionRoom held{1, 0, 0, 1};

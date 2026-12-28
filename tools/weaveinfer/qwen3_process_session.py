@@ -63,9 +63,13 @@ def _check_kv_rejection(result, request, capacity):
     if not exceeded and "kv_rejection" not in result:
         return
     evidence = result.get("kv_rejection")
-    if (not exceeded or not capacity or not isinstance(evidence, dict) or result.get("admitted") is not False
+    restarted = result.get("worker_recovery", {}).get("kind") == "capacity"
+    if (not exceeded or not capacity or not isinstance(evidence, dict) or result.get("admitted") is not restarted
             or result.get("cancelled") is not False or result.get("steps") != [] or result.get("status") != "FAIL"
-            or result.get("reusable") is not True or "request_cleanup" in result):
+            or result.get("reusable") is not True or "request_cleanup" in result or "token_ids" in result
+            or "cache_after_generate" in result or ("worker_recovery" in result and not restarted)
+            or ("request" in result and result["request"] != request)
+            or (restarted and (result.get("request") != request or result.get("finish_reason") != "error"))):
         raise RuntimeError("invalid KV rejection result")
     tokens = len(request["token_ids"])
     size = capacity["page_tokens"]
@@ -362,8 +366,13 @@ class Qwen3ProcessSession:
                                   max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
                                   initial_workers=self._initial_workers)
             self._empty(frame["cache"])
-            load = validate_load(frame["load"], len(self.devices), idle=True, previous=self.load_state,
-                                 resident_limit=self._resident_load_limit)
+            capacity = frame["kv_capacity"]
+            pages = capacity.get("rank_pages")
+            limit = capacity["max_available_pages"]
+            load = validate_load(frame["load"], len(self.devices), idle=True,
+                                 previous=self.load_state if pages is None else None, resident_limit=limit)
+            if pages is not None and pages != [w["total_pages"] for w in load["workers"]]:
+                raise RuntimeError("rebuilt KV load does not match rank capacities")
             for worker in self._workers:
                 try:
                     if os.getpgid(worker["pid"]) == self._process.pid:
@@ -374,6 +383,7 @@ class Qwen3ProcessSession:
                 from .v100_nccl import verify_process
                 frame["nccl_libraries"] = [verify_process(w["pid"], w.get("nccl_version")) for w in frame["workers"]]
             self._workers = copy.deepcopy(frame["workers"])
+            self._resident_load_limit = limit
             self.load_state = load
             self.ready = dict(frame, event="ready")
             self.worker_recovering = False
@@ -390,6 +400,9 @@ class Qwen3ProcessSession:
         # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
         if self.worker_recovering:
             worker_recovery.check_stop(result, self.ready.get("worker_epoch"))
+        if self._restart_limit is not None and result.get("event") in ("load", "result"):
+            # 在读者线程绑定收到此帧时的就绪记录。即使慢回调跨过重建，也只核对本帧对应的页池。
+            result["_received_capacity"] = self.ready["kv_capacity"]
         if result.get("event") == "result":
             if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
                 raise RuntimeError("wrong worker generation in response")
@@ -772,11 +785,13 @@ class Qwen3ProcessSession:
                         len(loads) >= 4096 or event.get('phase') not in ('running', 'complete') or
                         (loads and loads[-1]['phase'] == 'complete')):
                     raise RuntimeError('invalid or out-of-order KV load event')
+                limit = self._resident_load_limit
+                if responses is not None and self._restart_limit is not None:
+                    limit = event["_received_capacity"]["max_available_pages"]
                 state = validate_load(event, len(self.devices),
-                                      idle=self._resident_load_limit is None and event['phase'] == 'complete',
+                                      idle=limit is None and event['phase'] == 'complete',
                                       running=event['phase'] == 'running',
-                                      previous=self.load_state if responses is None else None,
-                                      resident_limit=self._resident_load_limit)
+                                      previous=self.load_state if responses is None else None, resident_limit=limit)
                 if responses is None:
                     self.load_state = state
                 elif self._resident_load_limit is not None:
@@ -822,6 +837,9 @@ class Qwen3ProcessSession:
                         result = responses.wait(ticket, token_callback, load_callback, cancel_event)
                     finally:
                         self._lock.acquire()
+                capacity = self.ready.get("kv_capacity")
+                if responses is not None and self._restart_limit is not None:
+                    capacity = result.pop("_received_capacity")
                 # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。
                 # 重建期间只有已核实的请求级回收证据，不能伪造新组可用容量。
                 stopped = result.get("worker_recovery", {}).get("kind") == "stopped"
@@ -840,13 +858,13 @@ class Qwen3ProcessSession:
                             result.get("execution") != "eager" or any(
                                 type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
-                _check_kv_rejection(result, request, self.ready.get("kv_capacity"))
+                _check_kv_rejection(result, request, capacity)
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
-                if ("worker_recovery" in result and result.get("status") == "FAIL" and
+                if ("worker_recovery" in result and result.get("status") == "FAIL" and "kv_rejection" not in result and
                         (result.get("request") != request or not _valid_stopped_progress(result, request))):
                     raise RuntimeError("invalid interrupted generation progress")
-                _check_kv_growth(result, request, self.ready.get("kv_capacity"))
+                _check_kv_growth(result, request, capacity)
                 _check_timeout(result, request, _deadline_ns)
                 if self.ready.get("continuous_batching"):
                     _check_cancelled(result, request, ticket.cancel_sent)

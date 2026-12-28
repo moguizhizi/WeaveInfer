@@ -7,8 +7,11 @@
 #include "distributed/startup_schedule.h"
 #include <exception>
 #include <map>
+#include <memory>
 
 namespace weaveinfer::distributed {
+
+struct KVCapacityExceeded;
 
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
@@ -18,6 +21,8 @@ struct GenerationResult {
     uint32_t restoredTokens{}; ///< 最近一次实际准入确认的前缀长度，包含抢占前已接受并用于重建的输入。
     uint64_t interruptedGeneration{}; ///< 非零表示该代在组故障时终止，不得重放已经交付的输出。
     uint64_t cleanupGeneration{}; ///< 非零表示该代进入收尾后组失效，原原因保留，清理另报。
+    std::shared_ptr<const KVCapacityExceeded> kvRejection; ///< 仅排队复查超限时保留本次裁决快照，随结果移交。
+    uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -90,7 +95,7 @@ ExecutorCommand PlanGenerationBegin(const RequestLifecycle &request, const std::
  */
 ExecutorCommand PlanGenerationStep(const RequestLifecycle &request, uint32_t chunkSize, bool trace);
 
-/** 入队前已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
+/** 入队前或排队复查时已确认输入本身超限。只保存可交付的数值证据，不借用请求或模型资源。 */
 struct KVCapacityExceeded final : std::invalid_argument {
     const uint32_t inputTokens;  ///< 套用模板后的实际输入长度，不含最大生成量。
     const uint64_t requiredPages; ///< 完成整个输入所需的最低同时驻留页数，含共享前缀。

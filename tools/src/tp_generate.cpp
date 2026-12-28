@@ -397,8 +397,16 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             ready["load_stats"] = 2;
             ready["load"] = ResidentLoad(executor);
         }
-        ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
-                                             {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+        Json::object capacity{{"max_available_pages", static_cast<long long>(limit.pages)},
+                              {"page_tokens", static_cast<long long>(limit.pageTokens)}};
+        if (rebuilt) {
+            // 重建允许实际页数变化。服务读者用新组的逐卡加载上限核对同一事件的空闲快照。
+            Json::array pages;
+            for (size_t rank = 0; rank < executor.Participants(); ++rank)
+                pages.emplace_back(static_cast<long long>(executor.ResidentCapacity(rank)));
+            capacity["rank_pages"] = std::move(pages);
+        }
+        ready["kv_capacity"] = std::move(capacity);
     }
     if (legacy) {
         ready["load_stats"] = 1;
@@ -470,7 +478,11 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
-            if (generated.interruptedGeneration || generated.cleanupGeneration) {
+            if (generated.kvRejection) response["kv_rejection"] = KVRejectionEvidence(*generated.kvRejection);
+            if (generated.rejectedGeneration) {
+                response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
+                    {"generation", std::to_string(generated.rejectedGeneration)}, {"kind", "capacity"}};
+            } else if (generated.interruptedGeneration || generated.cleanupGeneration) {
                 const auto gen = generated.interruptedGeneration ? generated.interruptedGeneration : generated.cleanupGeneration;
                 response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
                     {"generation", std::to_string(gen)}, {"kind", generated.interruptedGeneration ? "interrupted" : "cleanup"}};
@@ -963,9 +975,10 @@ int main(int argc, char **argv) {
                     if (replacement->RankFeatures() != resident->RankFeatures() ||
                         replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
                         throw std::runtime_error("replacement worker capabilities changed");
+                    // 新组可用页数受启动时显存余量影响。逐卡核实最低保障，随后由新会话复查原队列。
                     for (size_t i = 0; i < next.size(); ++i)
-                        if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
-                            throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
+                        if (replacement->ResidentCapacity(i) < replacement->ResidentLimit().Required(2048))
+                            throw std::runtime_error("insufficient replacement KV capacity at rank " + std::to_string(i));
                 };
                 const auto stops = RecoveryStops(socket, handoff, report);
                 const auto poll = [&] { return resident->PollRecovery(stops); };

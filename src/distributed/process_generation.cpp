@@ -559,7 +559,13 @@ void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const
         throw std::logic_error("waiting request still owns resources");
     // 首次准入前没有设备分配。抢占重排仍须带回已交付的 Token 和原准入事实。
     item.result.admitted = item.admission != 0;
-    item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
+    if (request.Reason() == FinishReason::ERROR) {
+        if (!item.result.kvRejection) throw std::logic_error("missing waiting rejection");
+        item.error = item.result.kvRejection->what();
+        if (item.result.admitted) item.result.rejectedGeneration = request.Key().generation;
+    } else {
+        item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
+    }
     queue.Remove(item.ticket, AdmissionTicket::Clock::now());
     positions.erase(item.sequence);
     Deliver(waiting, order, events);

@@ -1041,8 +1041,9 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         old.delivery || old.backend.ranks != backend.ranks || old.confirmed.vocab != confirmed.vocab ||
         old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
         throw std::logic_error("invalid generation handoff");
-    for (size_t i = 0; i < backend.ranks; ++i)
-        if (old.ResidentCapacity(i) != ResidentCapacity(i)) throw std::logic_error("changed recovery capacity");
+    // 该执行路径每卡需要相同的整段历史。共同上限未降低时，旧的通过结论仍然成立。
+    const auto limit = ResidentLimit();
+    const bool shrunk = limit.pages < old.ResidentLimit().pages;
 
     // 完整移动排队、年龄、时限和保护索引。没有队列重建、重新编号或延长期限。
     old.interrupted = false;
@@ -1066,10 +1067,21 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         if (request.Reason() == FinishReason::ERROR && item.error.empty()) item.error = "generation failed";
         old.Deliver(old.running, current->first, &events);
     }
-    // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
+    // 只检查保留下来的完整输入。旧组已交付输出的请求不在这里重算或重新拒绝。
     for (auto it = waiting.begin(); it != waiting.end();) {
         auto current = it++;
-        if (events.cancelled && events.cancelled(current->second.sequence))
+        auto &item = current->second;
+        if (shrunk) {
+            const auto required = limit.Required(item.prompt.size());
+            if (pools.FirstExceeded([required](size_t) { return required; })) {
+                item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
+                    uint32_t(item.prompt.size()), required, limit);
+                FinishWaiting(current->first, FinishReason::ERROR, &events);
+                continue;
+            }
+        }
+        // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
+        if (events.cancelled && events.cancelled(item.sequence))
             FinishWaiting(current->first, FinishReason::CANCELLED, &events);
     }
     RefreshDeadlines(events);

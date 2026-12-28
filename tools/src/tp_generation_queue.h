@@ -17,6 +17,19 @@ namespace weaveinfer::distributed::session {
 using json11::Json;
 
 /**
+ * 入队前拒绝和排队期间复查共用同一份容量证据。
+ * @param exceeded 发生拒绝时的实际输入及页池快照。超限时容量乘积小于输入长度。
+ * @return 可精确表示的 JSON 整数，供入口复核并交付给原请求。
+ */
+inline Json KVRejectionEvidence(const KVCapacityExceeded &exceeded) {
+    return Json::object{
+        {"input_tokens", static_cast<long long>(exceeded.inputTokens)},
+        {"required_pages", static_cast<long long>(exceeded.requiredPages)},
+        {"max_available_pages", static_cast<long long>(exceeded.limit.pages)},
+        {"max_supported_input_tokens", static_cast<long long>(exceeded.limit.pages * exceeded.limit.pageTokens)}};
+}
+
+/**
  * 读取同一 Linux 主机上服务入口确定的 CLOCK_MONOTONIC 绝对纳秒时刻。
  * @param message 生成消息外层。只允许规范正整数文本，防止 JSON double 丢失精度。
  * @return 未传时返回最大时刻。非法字段须在请求入队之前拒绝。
@@ -188,14 +201,7 @@ class WaitingSubmissions {
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
             {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache(executor.Participants())}, {"error", reason}};
-        if (exceeded) {
-            // 仅在需求严格超限时构造，页数乘积小于实际输入长度，JSON 整数可精确表示。
-            result["kv_rejection"] = Json::object{
-                {"input_tokens", static_cast<long long>(exceeded->inputTokens)},
-                {"required_pages", static_cast<long long>(exceeded->requiredPages)},
-                {"max_available_pages", static_cast<long long>(exceeded->limit.pages)},
-                {"max_supported_input_tokens", static_cast<long long>(exceeded->limit.pages * exceeded->limit.pageTokens)}};
-        }
+        if (exceeded) result["kv_rejection"] = KVRejectionEvidence(*exceeded);
         if (events.done && message["stream_load"].bool_value())
             SendResidentLoad(socket, executor, message, 0, true);
         socket.Write(std::move(result));

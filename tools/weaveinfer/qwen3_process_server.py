@@ -246,6 +246,7 @@ class ChatService:
         self._remaining = 0
         # 普通 DP 提供 HTTP 预预约；Attention DP/EP 在联合轮次队列内执行 load。
         # 策略同名不代表两类执行器都实现了普通 DP 的预约接口。
+        self._dp_identity = getattr(session, "accepts_submission_uuid", False) is True  # 普通 DP 预约和执行沿用入口 UUID。
         self._load_routing = (getattr(session, 'routing', None) == 'load' and
                               callable(getattr(session, '_reserve', None)))
         # 只有明确声明并发协议的会话可绕过旧版 Python 排队。副本池保留原预约协议。
@@ -300,7 +301,8 @@ class ChatService:
                 if waiting >= self.queue_size:
                     raise HTTPError(429, "request queue is full")
             if self._load_routing:
-                job.reservation = self.session._reserve(job.cancel, job.deadline)
+                identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
+                job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
             self._jobs[request_id] = job
             self._inflight.add(job.internal_uuid)
@@ -468,10 +470,11 @@ class ChatService:
             timer.start()
         try:
             if job.reservation is not None:
+                identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
                 report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
-                    on_token=on_token if decoder or self._metrics is not None else None)
+                    on_token=on_token if decoder or self._metrics is not None else None, **identity)
             else:
-                identified = self._direct or getattr(self.session, "backend", None) == QWEN35_BACKEND
+                identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
                 extra = {"_uuid": job.internal_uuid} if identified else {}
                 if job.payload.get("priority", 0):
                     extra["priority"] = job.payload["priority"]

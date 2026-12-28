@@ -28,6 +28,7 @@ class ProcessDPModel:
 
     tp_backend = 'process'
     backend = BACKEND
+    accepts_submission_uuid = True  # 仅供入口向本地副本池交接服务端 UUID，原生透传能力由各副本握手决定。
 
     def __init__(self, args):
         from .util import load_model_args
@@ -55,7 +56,8 @@ class ProcessDPModel:
         self.replicas = []
         self._prefixes = [[] for _ in range(self.dp_size)]
         self._queues = [deque() for _ in range(self.dp_size)]
-        self._reservations = {}
+        self._reservations = {}  # 副本池内的递增调度号 -> 预约，撤销或归还执行位时移除。
+        self._reserved_uuids = set()  # 跨副本的排队及执行中 UUID，和预约表受同一条件锁保护。
         self._loads = [None for _ in range(self.dp_size)]
         environment = dict(os.environ)
         environment.setdefault('USE_TORCH', '0')
@@ -168,8 +170,19 @@ class ProcessDPModel:
                     score=waiting + running + waiting * 6 * max(0.0, usage - 0.5)))
             return result
 
-    def _reserve(self, cancel_event=None, deadline=None, request=None):
-        """/** 原子选择并登记固定副本；HTTP可先预约再分词，取消和超时沿用同一截止时间。 */"""
+    def _reserve(self, cancel_event=None, deadline=None, request=None, *, _uuid=None):
+        """/**
+         * 先固定提交身份，再选择副本。入口与副本池之间只传递服务端生成的标识。
+         * @param cancel_event 该提交的取消信号，未提供时只检查时限。
+         * @param deadline 单调时钟截止秒数，省略时使用副本池超时。
+         * @param request 已校验的输入，前缀路由必须提供。
+         * @param _uuid HTTP 入口生成的小写 UUID v4，无 HTTP 入口时在此生成。
+         * @return 本次预约，撤销或执行结束后失效。非法或重复标识不推进选卡游标。
+         */"""
+        key = uuid.uuid4().hex if _uuid is None else _uuid
+        parsed = uuid.UUID(hex=key) if isinstance(key, str) else None
+        if parsed is None or parsed.version != 4 or parsed.hex != key:
+            raise ValueError("expected lowercase UUID v4")
         with self._condition:
             if self.state != 'ready':
                 raise RuntimeError(f'DP pool is {self.state}; routing unavailable')
@@ -179,6 +192,8 @@ class ProcessDPModel:
                 raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='cancelled before DP admission'))
             if deadline <= started:
                 raise TimeoutError('DP admission deadline exceeded')
+            if key in self._reserved_uuids:
+                raise ValueError("duplicate active DP UUID")
             snapshot = self.load_snapshot()
             candidates = [(self._next_rank + offset) % self.dp_size for offset in range(self.dp_size)]
             scores = {}
@@ -193,19 +208,21 @@ class ProcessDPModel:
                 rank = candidates[0]
             self._next_rank = (self._next_rank + 1) % self.dp_size
             request_id, self._next_id = self._next_id, self._next_id + 1
-            ticket = dict(owner=self, rank=rank, id=request_id, state='queued', started=started,
+            ticket = dict(owner=self, rank=rank, id=request_id, uuid=key, state='queued', started=started,
                           deadline=deadline, cancel=cancel_event, error=None, logged=False,
                           decision=dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
                                         idle_ranks=[r for r in candidates if r not in self._busy],
                                         estimated_reused_tokens=scores.get(rank), wait_ms=0.0))
             self._queues[rank].append(ticket)
             self._reservations[request_id] = ticket
+            self._reserved_uuids.add(key)
             self._condition.notify_all()
             return ticket
 
     def _write_dispatch(self, ticket, record):
         """/** 每个预约只保存一份终态记录，覆盖尚未进入执行线程的撤销。 */"""
         if not ticket['logged']:
+            record['uuid'] = ticket['uuid']
             if self.request_log:
                 (self.output / f'dispatch-{ticket["id"]:06d}.json').write_text(
                     json.dumps(record, ensure_ascii=False, indent=2))
@@ -218,8 +235,11 @@ class ProcessDPModel:
                 raise ValueError('foreign DP reservation')
             if ticket['state'] != 'queued':
                 return False
+            if self._reservations.get(ticket['id']) is not ticket:
+                raise ValueError('foreign DP reservation')
             self._queues[ticket['rank']].remove(ticket)
             self._reservations.pop(ticket['id'], None)
+            self._reserved_uuids.discard(ticket['uuid'])
             ticket['state'], ticket['error'] = 'cancelled', error
             ticket['decision']['wait_ms'] = (time.monotonic() - ticket['started']) * 1000
             try:
@@ -242,6 +262,10 @@ class ProcessDPModel:
         if not isinstance(ticket, dict) or ticket.get('owner') is not self:
             raise ValueError('foreign DP reservation')
         rank, request_id = ticket['rank'], ticket['id']
+        with self._condition:
+            if ticket.get('claimed') or (ticket['state'] == 'queued' and self._reservations.get(request_id) is not ticket):
+                raise ValueError('duplicate or foreign DP reservation')
+            ticket['claimed'] = True  # 一张排队凭据只能由一个调用者消费，取消仍由原凭据定位。
         acquired = False
         record = dict(dp_rank=rank, dp_request_id=request_id, status='PASS', dp_routing=ticket['decision'])
         try:
@@ -266,7 +290,7 @@ class ProcessDPModel:
                         ticket['decision']['wait_ms'] = (time.monotonic() - ticket['started']) * 1000
                         break
                     self._condition.wait(min(0.05, remaining))
-            yield rank, request_id, self.replicas[rank], ticket['decision']
+            yield rank, request_id, self.replicas[rank], ticket['decision'], ticket['uuid']
         except BaseException as error:
             record.update(status='FAIL', error=f'{type(error).__name__}: {error}')
             if hasattr(error, 'report'):
@@ -287,6 +311,7 @@ class ProcessDPModel:
                     if acquired:
                         self._busy.discard(rank)
                         self._reservations.pop(request_id, None)
+                        self._reserved_uuids.discard(ticket['uuid'])
                         ticket['state'] = 'finished'
                     else:
                         self._withdraw(ticket)
@@ -353,12 +378,16 @@ class ProcessDPModel:
                     self._busy.remove(rank)
                     self._condition.notify_all()
 
-    def generate(self, request, *, cancel_event=None, on_token=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None):
         """/** 生成已编码请求；返回原生结果及全局 DP 请求编号、副本编号。 */"""
-        return self._generate_reserved(None, request, cancel_event=cancel_event, on_token=on_token)
+        return self._generate_reserved(None, request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
 
-    def _generate_reserved(self, reservation, request, *, cancel_event=None, on_token=None):
+    def _generate_reserved(self, reservation, request, *, cancel_event=None, on_token=None, _uuid=None):
         """/** HTTP复用入队时的预约；直接调用在校验Token后预约，执行时不重新选副本。 */"""
+        if reservation is not None and (not isinstance(reservation, dict) or reservation.get('owner') is not self):
+            raise ValueError('foreign DP reservation')
+        if reservation is not None and _uuid is not None and _uuid != reservation.get('uuid'):
+            raise ValueError("DP reservation UUID mismatch")
         try:
             request = copy.deepcopy(request)
             validate_request(request, self.config['vocab_size'])
@@ -366,9 +395,11 @@ class ProcessDPModel:
             if reservation is not None:
                 self._withdraw(reservation)
             raise
-        with self._lease(cancel_event, request, reservation) as (rank, request_id, replica, decision):
+        if reservation is None:
+            reservation = self._reserve(cancel_event, request=request, _uuid=_uuid)
+        with self._lease(cancel_event, request, reservation) as (rank, request_id, replica, decision, key):
             try:
-                result = replica.generate(request, cancel_event=cancel_event, on_token=on_token)
+                result = replica.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=key)
             except Exception as error:
                 if hasattr(error, 'report'):
                     error.report = dict(error.report, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
@@ -390,8 +421,8 @@ class ProcessDPModel:
     def stream_response(self, query, *args, **kwargs):
         """/** 流结束或迭代器关闭后才归还副本，复用 TP 取消与 KV 回收语义。 */"""
         request = self._prepare_request(query, *args, **kwargs)
-        with self._lease(request=request) as (_, _, replica, _):
-            stream = replica._stream_request(request)
+        with self._lease(request=request) as (_, _, replica, _, key):
+            stream = replica._stream_request(request, _uuid=key)
             try:
                 yield from stream
             finally:
@@ -463,6 +494,7 @@ class ProcessDPModel:
                 for ticket in self._reservations.values():
                     ticket['state'] = 'finished'
                 self._reservations.clear()
+                self._reserved_uuids.clear()
                 self._status = 'failed' if errors else 'closed'
                 self._condition.notify_all()
             (self.output / 'replicas.shutdown.json').write_text(json.dumps(

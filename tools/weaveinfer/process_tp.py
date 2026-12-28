@@ -350,7 +350,7 @@ class ProcessTPModel:
             request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
         yield from self._stream_request(request)
 
-    def _stream_request(self, request):
+    def _stream_request(self, request, *, _uuid=None):
         """/** 执行已分词的正式请求；DP在分发前准备相同Token，提前关闭流仍取消并等待回收。 */"""
         from .qwen3_process_server import IncrementalTextDecoder
 
@@ -368,7 +368,8 @@ class ProcessTPModel:
 
             def run():
                 try:
-                    self.generate(request, cancel_event=cancel, on_token=lambda token: emit(decoder.push(token)))
+                    self.generate(request, cancel_event=cancel, on_token=lambda token: emit(decoder.push(token)),
+                                  _uuid=_uuid)
                     emit(decoder.finish())
                 except BaseException as error:
                     errors.append(error)

@@ -9,7 +9,7 @@ from run_qwen35_batch import run_suite
 CHUNKS = [256, 1, 127, 1, 1]
 EXPECTED = {
     "flow": CHUNKS, "direct": CHUNKS, "empty": [1, 127, 1, 127, 1, 127, 1, 1],
-    "legacy": [385, 1], "clear": [385, 1],
+    "legacy": [385, 1], "clear": [385, 1], "reload": [128, 1, 127, 1, 1],
     "missing": [0], "over": [0], "lost": [1],
     "short": [1], "duplicate": [1], "shared": [2, 0],
     "fig42": [1024, 3072, 19, 1], "withdraw": [1024, 4096, 28],
@@ -52,11 +52,14 @@ def host(args, directory, row, *, peer=False):
 def fixture(directory, name, row):
     """/** 按本轮空闲量与独占尾页重建单请求轨迹。非法轨迹必须被拒绝。 */"""
     mode, override = BAD.get(name, (name, None))
-    if mode in ("flow", "direct", "empty", "clear", "legacy"):
+    if mode in ("flow", "direct", "empty", "clear", "legacy", "reload"):
         ready = min(7, 7, 0 if mode == "empty" else 2, 7)
         if mode in ("clear", "legacy"):
             ready = 16
         progress = 0
+        if mode == "reload":
+            progress = 128
+            ready = min(7, 7, 1, 7)
         observed = []
         while progress < 385:
             n = min(385 - progress, max(1, (-progress) % 128 + ready * 128))

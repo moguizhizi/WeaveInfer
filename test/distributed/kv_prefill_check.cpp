@@ -110,7 +110,15 @@ Counts Drive(const std::string &mode) {
         std::vector<protocol::Message> messages(world);
         for (size_t rank = 0; rank < world; ++rank) {
             ExecutorReply row{32};
-            if (cmd.op == ExecutorOp::BeginRequest) row.usage.slots = 1;
+            if (cmd.op == ExecutorOp::BeginRequest) {
+                row.usage.slots = 1;
+                if (mode == "reload" && !seed) {
+                    // 恢复 1 页后最小余量从 2 页降到 1 页，不能沿用归还时的旧值或再扣一次。
+                    row.computed = 128;
+                    row.usage.pages = 1;
+                    row.readyPages = rank == 2 ? 1 : 7;
+                }
+            }
             if (!legacy && cmd.op == ExecutorOp::EndRequest && !(mode == "missing" && rank == 3)) {
                 row.readyPages = rank == 2 ? (mode == "empty" ? 0 : 2) : 7;
                 if (mode == "over" && rank == 3) row.readyPages = 17;
@@ -135,6 +143,8 @@ Counts Drive(const std::string &mode) {
         GenerationEvents events;
         bool done = false;
         events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+            if (mode == "reload" && seq == 2 && result.restoredTokens != 128)
+                throw std::runtime_error("unexpected restored position");
             if (id != seq || !error.empty() || result.finishReason != "length" || result.tokenIds != expected)
                 throw std::runtime_error("unexpected output");
             done = true;
@@ -168,7 +178,7 @@ int main(int argc, char **argv) {
         Counts data;
         if (mode == "short" || mode == "duplicate" || mode == "shared") data = Receipt(mode);
         else if (mode == "flow" || mode == "empty" || mode == "clear" || mode == "direct" ||
-                 mode == "over" || mode == "missing" || mode == "lost" || mode == "legacy") data = Drive(mode);
+                 mode == "over" || mode == "missing" || mode == "lost" || mode == "legacy" || mode == "reload") data = Drive(mode);
         else data = Measure(mode);
         std::cout << R"({"backend":"scheduler/host","status":"PASS","scenario":")" << mode << R"(","observed":[)";
         for (size_t i = 0; i < data.size(); ++i) std::cout << (i ? "," : "") << data[i];

@@ -20,6 +20,11 @@ FAULTS = ("capability", "mismatch", "early", "missing", "conflict", "unallocated
 FIXTURES = tuple("mux_round_deadline_" + mode for mode in ("http", "legacy", "cancel", "partial",
                  *FAULTS, *("invalid_" + name for name in BAD_INPUTS)))
 RESTORE = {
+    "deadline_restore_peer_ok": ("length", 512),
+    "deadline_restore_peer_cancel": ("cancelled", 0),
+    "deadline_restore_peer_discard": ("length", 512),
+    "deadline_restore_peer_mismatch": "rank=3 inconsistent TP control progress",
+    "deadline_restore_peer_stale": "rank 3: process TP session/sequence mismatch",
     "deadline_restore_ok": ("length", 512),
     "deadline_restore_cancel": ("cancelled", 0),
     "deadline_restore_timeout": ("timeout", 0),
@@ -152,6 +157,12 @@ def probe(args, directory, row, *, peer=False):
 def verify_restore(name, result):
     """/** 逐项核对 TP4 主机回执，确认正常续算、结束后收尾和整组隔离互不替代。 */"""
     expected = RESTORE[name]
+    if name.startswith("deadline_restore_peer_"):
+        require(result.get("early_ranks") == [2, 0, 1], str(result))
+        if isinstance(expected, str):
+            require("peer_finish" not in result, str(result))
+        else:
+            require(result.get("peer_finish") == ("cancelled" if name.endswith("_discard") else "length"), str(result))
     if isinstance(expected, str):
         require(result.get("failure") == expected and "restored_tokens" not in result
                 and "handoff_verified" not in result, str(result))

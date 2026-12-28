@@ -2141,7 +2141,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.58 首次初始化预检拒绝
 
-- [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。临时容量不足、前缀回退、重算、模型内失败均不得套用此证明。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。一般容量不足、前缀回退、重算、模型内失败均不得套用此证明。首次预检明确没有空槽的处理见[第 7.62 节](#initial-slots)。
 - [C++ 协调器](../../src/distributed/process_group.cpp)用已有初始化回执核对所有参与卡的身份、代次、范围和错误码，不追加查询或同步。收齐一致证据后，[同步生成](../../src/distributed/process_generation.cpp)或[连续批处理](../../src/distributed/generation_round.cpp)解除本次分配待确认标记，不发归还或扣除计算预算。已裁决的结束原因保持不变，同次裁决错误优先。成功与拒绝混杂、超时或来源不可信时隔离。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--begin-rejection-only`。[Python](../../test/distributed/run_begin_rejection.py) 的 `--fixtures-only` 只核对合成证据。`--build` 指向已有产物，运行 [C++ 主机协议和调度检查](../../test/distributed/begin_rejection_check.cpp)。追加 `--model` 与 `--architecture` 进入真实进程专项，使用可见设备 0 和 1。单卡检查未注册类型的终止与隔离。TP1 和 TP2 各用重复身份与越界 Token 检查旧请求仍可 Decode，并核对两个采样位置与对应词表的贪心结果。
 
@@ -2170,3 +2170,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)使用 CUDA Runtime 非阻塞查询每线程流，沿用现有 CUDA C++ 模型算子。批次末项的末段保留分数张量和拼接源，完成时核对请求、代次、上下文、起点与采样步。按完整调度区间一次提交总进度和页增量，随后 Worker 才可消费采样行。跨快照的前序段、需复用工作区的前序项以及逐层、缓存读回诊断保留同步。故障时隔离实例，禁止重放。
 - [C++ 公共事件循环](../../src/distributed/executor_pending.h)在原线程继续处理允许的通信。旧请求归还需要核对整张卡的共享页池，须等本卡末段确认，避免核销尚未稳定的页表。没有增加跨卡屏障。这里不承诺多批同时执行或任何吞吐收益。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--forward-completion-only`。[Python 证据检查](../../test/distributed/run_forward_completion.py)用 `--fixtures-only` 验证回执识别。指定 `--build` 检查[已有的 C++ 主机产物](../../test/distributed/forward_completion_check.cpp)。再指定 `--model` 和 `--architecture` 时调用[正式进程重载用例](../../test/distributed/model_lifetime_check.cpp)，逐卡核对两轮 Prefill、Decode 的缓存位置和贪心采样。仅在观察到查询未就绪后成功完成时记录延迟路径命中，实际范围见 [TP-04B11f](../../project/TODO.md#tp-04b11f) 至 [TP-04B11j](../../project/TODO.md#tp-04b11j)。
+
+<a id="initial-slots"></a>
+
+### 7.62 首次申请没有空闲请求槽位
+
+- [C++ Worker](../../src/distributed/executor_worker.cpp)在首次申请进入模型前检查实际采样槽。仅槽位已满且未调用模型时以请求级 BUSY 回应。[C++ 公共回执](../../include/distributed/executor_command.h)复用原事务，所有参与卡确认同一身份和原因才可暂缓。缺卡、成功和拒绝混杂、部分分配、前缀回退、重算或笼统的资源错误不得推断为无占用。
+- [C++ 生命周期](../../include/distributed/request_lifecycle.h)在连续调度的首次申请期间保留等待状态并跟踪在途分配，确认成功才能进入运行。若申请期间已取消或到期，成功的分配转入归还，明确没有占用的申请直接完成收尾。此时不触发抢占，也不发送多余归还。
+- [C++ 连续调度](../../src/distributed/generation_round.cpp)将明确未占槽的请求放回[原等待索引](../../include/distributed/admission_queue.h)，保留 UUID、代次、优先级、原序号、累计等待、截止时间和原有保护。本轮不扣计算预算，已有任务继续计算。普通归还或抢占释放经全部核验后才重新评估等待项。若没有任何已知持有者，按组级资源账目异常处理，禁止空转。独立调用者收到明确忙碌回执，自行决定何时重新发起申请。
+- [Python 合成回执检查](../../test/distributed/run_begin_rejection.py)通过后台入口的 `--begin-rejection-only` 和 `--fixtures-only` 运行。[C++ 主机及真实进程检查](../../test/distributed/begin_rejection_check.cpp)分别验证原顺序、取消、无归还来源和单槽 TP1、TP2 的原进程续算与重新申请。用例总数为 17 个合成、26 个主机、7 个设备，验收各自独立。见 [TP-04S4e](../../project/TODO.md#tp-04s4e) 至 [TP-04S4h](../../project/TODO.md#tp-04s4h)。

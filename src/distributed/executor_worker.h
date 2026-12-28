@@ -1,5 +1,6 @@
 #pragma once
 #include "executor_batch.h"
+#include "executor_pending.h"
 #include "executor_sampling.h"
 #include "worker_memory.h"
 #include "vocabulary_logits.h"
@@ -34,10 +35,14 @@ public:
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
-    /** 解码并执行单条公共命令。仅普通归还可返回空字节串，调用方须继续检查同一操作。 */
+    /** 解码并提交单条公共命令。空字节串表示有在途计算、初始化或归还，禁止按成功应答发送。 */
     std::vector<uint8_t> Dispatch(const std::vector<uint8_t> &payload,
                                   const std::function<void()> &prefetch = nullptr,
                                   const std::function<uint32_t()> &revoked = nullptr);
+    /** 区分未完成的初始化、批次与独立跟踪的普通归还。 */
+    bool PendingExecution() const { return pending.Pending(); }
+    /** 非阻塞推进原始提交，返回空值时继续保留本次提交映射。 */
+    std::optional<std::vector<uint8_t>> PollExecution() { return pending.Poll(); }
     /** 检查已启动的本卡归还。空值表示尚未结束，失败时由上层隔离本 Worker。 */
     std::optional<std::vector<uint8_t>> PollRelease();
     /** 在显式卸载或通信组关闭时解除本卡模型借用。在途归还或活动请求存在时拒绝销毁。 */
@@ -61,8 +66,12 @@ private:
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
     SamplingWorkspace sampling{};                ///< 本模型单行排序布局，仅接收的卡只保留词表长度。
     uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。
-    std::vector<ExecutorReply> Execute(const std::vector<ExecutorCommand> &plans,
-                                       const std::function<void()> &prefetch);
+    sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。
+
+    std::vector<uint8_t> Execute(std::vector<ExecutorCommand> plans, const std::function<void()> &prefetch,
+                                 std::vector<ExecutorCommand> original, uint32_t skipped);
+    std::vector<ExecutorReply> Finish(const std::vector<ExecutorCommand> &plans, const BatchInput &submitted,
+                                      BatchReport report, const std::optional<LogitsView> &logits);
 };
 
 }

@@ -42,6 +42,77 @@ inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
 }
 
 /**
+ * 按原始申请核对完成结果，完整恢复证明到达后才发布新上下文或替换前缀重试记录。
+ * @param active 本卡活动请求表，仅在核对完成时更新。
+ * @param model 当前模型的词表与本卡容量。
+ * @param cmd 提交时固定的请求标识、恢复预算与采样参数。
+ * @param slot 初始化前选定的本卡采样槽号。
+ * @param info 执行器完成后返回的实际占用及进度。
+ * @param draw 仅本卡负责非贪心抽样时建立请求的随机流。
+ * @return 本卡完整回执。身份、活动记录或资源不一致时隔离。
+ */
+inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model, ExecutorCommand &cmd,
+                                 uint32_t slot, BeginInfo info, bool draw) {
+    ExecutorReply reply{model.vocabSize};
+    if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
+        info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
+        info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "unexpected initialized context", cmd.key});
+    if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "unexpected prefix page usage", cmd.key});
+    if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
+        info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "unconfirmed prefix rollback", cmd.key});
+    if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+        uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "invalid post-restore KV capacity", cmd.key});
+    reply.declinedPrefix = info.declinedPrefix;
+    reply.readyPages = info.readyPages;
+    reply.computed = info.restoredTokens;
+    reply.sharedPages = info.sharedPages;
+    if (info.sharedPages) {
+        const auto source = active.find(info.sharedWith.uuid);
+        if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
+            info.sharedPages > source->second.computed / 128)
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                   "unknown shared prefix source", cmd.key});
+        reply.sharedWith.push_back(info.sharedWith);
+    } else if (!(info.sharedWith == RequestKey{})) {
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "unexpected shared prefix source", cmd.key});
+    }
+    reply.usage = info.usage;
+
+    if (cmd.retryPrefix) {
+        // 本次尚未进行任何前向，保留原槽位、停止条件、已接受步数和随机流。
+        const auto current = active.find(cmd.key.uuid);
+        if (current == active.end() || !(current->second.begin.key == cmd.key) ||
+            current->second.resultSlot != slot || current->second.sample ||
+            current->second.computed != current->second.begin.restoredTokens ||
+            cmd.retryPrefix != (current->second.begin.declinedPrefix ? current->second.begin.declinedPrefix :
+                                                                      current->second.begin.restoredTokens))
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                   "stale prefix completion", cmd.key});
+        current->second.begin = std::move(info);
+        current->second.computed = reply.computed;
+        return reply;
+    }
+    ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
+                                       std::move(cmd.guard), cmd.sampling};
+    if (draw)
+        request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
+    if (slot >= model.capacity.slots || slot != FirstFreeSlot(active, model.capacity.slots) ||
+        !active.emplace(cmd.key.uuid, std::move(request)).second)
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "stale request completion", cmd.key});
+    return reply;
+}
+
+/**
  * 对照本卡活动表核实执行器的按请求查询。只读借用两份记录，不更新进度或归还状态。
  * @param active Worker 在初始化、计算和归还回执后维护的本卡活动表。
  * @param key 原查询目标。零代次只按 UUID 定位当前分配。
@@ -139,14 +210,14 @@ public:
 };
 
 /**
- * 独立提交一次抢占释放。旧代或已移除的请求只能由执行器的历史回执证明已释放。
- * @param active 本卡活动上下文，核对成功前不撤销本代引用。
- * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
- * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
- * @param reply 仅首次完成归还时转交共享引用数和空闲页数。重复收尾不得发布旧容量。
+ * 提交一次抢占释放，独立于普通回收。原代的槽位须保留到完成回执通过校验。
+ * @param active 当前 Worker 的活动表，旧代请求由执行器核对历史回执。
+ * @param executor 当前模型的本卡实例。
+ * @param release 只携带原代次、计算和采样边界。
+ * @return 执行器接受的提交。提交前拒绝通过公共错误反馈。
  */
-inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release,
-                             ExecutorReply &reply) {
+inline BatchSubmission SubmitPreempted(const ActiveRequests &active, IModelExecutor &executor,
+                                        const AllocationRelease &release) {
     const auto found = active.find(release.key.uuid);
     if (found != active.end()) {
         const auto &req = found->second;
@@ -158,11 +229,22 @@ inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, c
 
     BatchInput input;
     input.release = release;
-    auto submission = Require(executor.ExecuteBatch(std::move(input)));
-    auto report = Completed(submission.completion);
-    if (submission.logits || !report.items.empty() || !report.release || report.readyPages)
+    return Require(executor.ExecuteBatch(std::move(input)));
+}
+
+/**
+ * 抢占释放完成时按原指令核对设备回执。仅首次核销可报告共享页和最新可用容量。
+ * @param active 本卡原始活动记录，校验失败时保留。
+ * @param key 提交时的请求与资源代次。
+ * @param report 仅允许包含释放结果。
+ * @param logits 释放操作不得混入采样行。
+ * @param reply 由 Worker 编码回传的本卡占用变化。
+ */
+inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const BatchReport &report,
+                            const std::optional<LogitsView> &logits, ExecutorReply &reply) {
+    if (logits || !report.items.empty() || !report.release || report.readyPages)
         throw std::runtime_error("missing or mixed preemption receipt");
-    if (ConfirmRelease(active, release.key, *report.release)) {
+    if (ConfirmRelease(active, key, *report.release)) {
         reply.sharedPages = report.release->sharedPages;
         reply.readyPages = report.release->readyPages;
     }

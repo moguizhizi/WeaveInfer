@@ -8,7 +8,6 @@
 #include <cstdlib>
 
 namespace weaveinfer::distributed {
-using sync_worker::Completed;
 using sync_worker::Require;
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
@@ -99,21 +98,44 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
 }
 
 /**
- * 将命令里的请求身份解析为本卡上下文，按本轮顺序组织输入并回填独立的进度和采样 ID。
- * @param plans 协议已校验的非重复请求列表，允许纯 Prefill、纯 Decode 或两者混排。
- * @param prefetch 普通批次前向已提交后尝试收取一帧，禁止等待或在回调中重入计算。
- * @return 逐项应答。键、上下文或结果行不一致时抛出异常，由进程组隔离该 Worker。
+ * 保存解码后的请求顺序及本卡提交映射，异步完成时禁止借用下一轮批次位置。
+ * @param plans 实际执行的有序请求，普通批次保留原顺序，提前批次已移除执行前失效项。
+ * @param prefetch 仅普通批次有资格接收一个后继计划，不执行后继计算。
+ * @param original 提前批次的完整原始消息，普通批次为空。
+ * @param skipped 提前批次中已跳过的位置掩码。
+ * @return 已完成的逐请求应答，仍在进行时返回空并由本卡事件循环继续检查。
  */
-std::vector<ExecutorReply> ExecutorWorker::Execute(
-        const std::vector<ExecutorCommand> &plans, const std::function<void()> &prefetch) {
+std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
+                                              const std::function<void()> &prefetch,
+                                              std::vector<ExecutorCommand> original, uint32_t skipped) {
     auto *results = static_cast<float *>(memory.Address(output));
-    const auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
+    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
+    const bool eligible = prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+        return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
+    });
     auto submission = Require(executor->ExecuteBatch(submitted));
-    auto report = Completed(submission.completion);
-    if (prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
-            return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
-        })) prefetch();
-    return sync_worker::FinishBatch(active, submitted, std::move(report), submission.logits, vocabulary->Local(),
+    return pending.Start(std::move(submission.completion),
+        [this, plans = std::move(plans), original = std::move(original), skipped,
+         submitted = std::move(submitted), logits = std::move(submission.logits)](BatchReport report) {
+            auto replies = Finish(plans, submitted, std::move(report), logits);
+            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies);
+            return protocol::EncodePlanReplies(plans, replies, parallel.rank);
+        }, eligible ? prefetch : nullptr);
+}
+
+/**
+ * 前向完成后核对原始上下文并按行采样。仅整批校验及采样成功才推进本卡请求进度。
+ * @param plans 提交时的实际任务列表。
+ * @param submitted 本轮原始映射，设备采样槽由本卡持续持有。
+ * @param report 已消费一次的逐请求完成结果。
+ * @param logits 仅需采样时存在的本卡 FP32 分数分片及有效行映射。
+ * @return 按原提交顺序排列的行回执。
+ */
+std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorCommand> &plans,
+                                                   const BatchInput &submitted, BatchReport report,
+                                                   const std::optional<LogitsView> &logits) {
+    auto *results = static_cast<float *>(memory.Address(output));
+    return sync_worker::FinishBatch(active, submitted, std::move(report), logits, vocabulary->Local(),
         [&](size_t index, size_t row, ExecutorReply &reply) {
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
             const auto &item = submitted.items[index];
@@ -126,7 +148,7 @@ std::vector<ExecutorReply> ExecutorWorker::Execute(
                 throw std::logic_error("unexpected request sampling stream");
 
             // 借用已确认的连续单行，直至同步采样完成。诊断记录不改变协议的返回内容。
-            const auto &view = *submission.logits;
+            const auto &view = *logits;
             const auto *shard = static_cast<const float *>(view.buffer.data.get()) + row * view.stride;
             const auto *scores = vocabulary->Gather(shard, view.stride, gathered ? memory.Address(gathered) : nullptr,
                                                     vocabulary->Bytes());
@@ -163,14 +185,15 @@ std::optional<std::vector<uint8_t>> ExecutorWorker::PollRelease() {
 std::vector<uint8_t> ExecutorWorker::Dispatch(
         const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
         const std::function<uint32_t()> &revoked) {
+    if (pending.Pending()) throw std::logic_error("command during pending execution");
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
         const bool ahead = protocol::IsAhead(payload);
-        const auto plans = protocol::DecodePlans(payload, ahead);
+        auto plans = protocol::DecodePlans(payload, ahead);
         if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
             return releasing->Owns(plan.key);
         }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});
-        if (!ahead) return protocol::EncodePlanReplies(plans, Execute(plans, prefetch), parallel.rank);
+        if (!ahead) return Execute(std::move(plans), prefetch, {}, 0);
         if (parallel.world != 1)
             throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Batch,
                                    "ahead decode requires a single worker"});
@@ -185,9 +208,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         std::vector<ExecutorCommand> ready;
         for (size_t i = 0; i < plans.size(); ++i)
             if (!(skipped & (1u << i))) ready.push_back(plans[i]);
-        std::vector<ExecutorReply> replies;
-        if (!ready.empty()) replies = Execute(ready, {});
-        return protocol::EncodeAheadReplies(plans, skipped, replies);
+        if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {});
+        return Execute(std::move(ready), {}, std::move(plans), skipped);
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel)
@@ -359,60 +381,25 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             params.accepted = cmd.step;
             if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
             auto begin = executor->BeginRequest(std::move(params));
-            auto info = Completed(begin);
-            if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
-                info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
-                info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
-                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
-                                       "unexpected initialized context", cmd.key});
-            if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
-                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
-                                       "unexpected prefix page usage", cmd.key});
-            if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
-                info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
-                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
-                                       "unconfirmed prefix rollback", cmd.key});
-            if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
-                uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
-                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
-                                       "invalid post-restore KV capacity", cmd.key});
-            reply.declinedPrefix = info.declinedPrefix;
-            reply.readyPages = info.readyPages;
-            reply.computed = info.restoredTokens;
-            reply.sharedPages = info.sharedPages;
-            if (info.sharedPages) {
-                const auto source = active.find(info.sharedWith.uuid);
-                if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
-                    info.sharedPages > source->second.computed / 128)
-                    throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
-                                           "unknown shared prefix source", cmd.key});
-                reply.sharedWith.push_back(info.sharedWith);
-            } else if (!(info.sharedWith == RequestKey{})) {
-                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
-                                       "unexpected shared prefix source", cmd.key});
-            }
-            reply.usage = info.usage;
-
-            if (cmd.retryPrefix) {
-                // 本次尚未进行任何前向，保留原槽位、停止条件、已接受步数和随机流。
-                current->second.begin = std::move(info);
-                current->second.computed = reply.computed;
-                break;
-            }
-            sync_worker::ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
-                                               std::move(cmd.guard), cmd.sampling};
-            if (group.NeedsDraw(cmd.sampling))
-                request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
-            active.emplace(cmd.key.uuid, std::move(request));
-            break;
+            return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot](BeginInfo info) mutable {
+                auto response = sync_worker::FinishBegin(active, model, cmd, slot, std::move(info),
+                                                          group.NeedsDraw(cmd.sampling));
+                return protocol::EncodeReply(cmd, response);
+            });
         }
-        case ExecutorOp::ExecuteBatch:
+        case ExecutorOp::ExecuteBatch: {
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),
                                           "preempt_release") == model.enabled.end())
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Operation,
                                        "unsupported allocation release", cmd.key});
-            sync_worker::ReleasePreempted(active, *executor, {cmd.key, *cmd.release}, reply);
-            break;
+            auto submission = sync_worker::SubmitPreempted(active, *executor, {cmd.key, *cmd.release});
+            return pending.Start(std::move(submission.completion),
+                [this, cmd = std::move(cmd), logits = std::move(submission.logits)](BatchReport report) {
+                    ExecutorReply receipt{model.vocabSize};
+                    sync_worker::FinishPreempted(active, cmd.key, report, logits, receipt);
+                    return protocol::EncodeReply(cmd, receipt);
+                });
+        }
         case ExecutorOp::EndRequest: {
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             releasing.emplace(std::move(cmd), std::move(end));
@@ -462,7 +449,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
 }
 
 void ExecutorWorker::Unload() {
-    if (releasing || !active.empty())
+    if (pending.Pending() || releasing || !active.empty())
         throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, "worker requests still in use"});
     if (!executor) return;
 

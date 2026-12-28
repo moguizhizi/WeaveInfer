@@ -760,7 +760,11 @@ int main(int argc, char **argv) {
     const char *phase = "arguments";
     bool canReport = false;
     PendingReply previous;
+    // 故障隔离走 _exit，未完成的模型句柄和本卡资源不能在异常报告前因栈展开而释放。
+    DeviceRuntime runtime{};
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+    std::optional<weaveinfer::distributed::ExecutorWorker> executor;
+    std::optional<weaveinfer::distributed::WorkerSumTrace> sums;
     std::optional<weaveinfer::distributed::ExecutorOrigin> execution;
 #endif
     try {
@@ -829,9 +833,11 @@ int main(int argc, char **argv) {
         }).detach();
         int world = static_cast<int>(args.at("--world-size"));
         int device = static_cast<int>(args.at("--device"));
-        DeviceRuntime runtime{args.at("--control-only") != 0, args.at("--cuda-graph") != 0,
-                              args.at("--custom-allreduce") != 0, args.at("--prefix-cache") != 0,
-                              args.count("--batch-invariant") && args.at("--batch-invariant") != 0};
+        runtime.controlOnly = args.at("--control-only") != 0;
+        runtime.cudaGraph = args.at("--cuda-graph") != 0;
+        runtime.customAllReduce = args.at("--custom-allreduce") != 0;
+        runtime.prefixCache = args.at("--prefix-cache") != 0;
+        runtime.batchInvariant = args.count("--batch-invariant") && args.at("--batch-invariant") != 0;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         for (const auto &name : {"--page-size", "--tokens"}) {
             if (args.count(name) && (!args.at(name) || args.at(name) > INT_MAX))
@@ -848,9 +854,6 @@ int main(int argc, char **argv) {
         phase = "device_bind";
         runtime.Bind(device);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
-        std::optional<weaveinfer::distributed::ExecutorWorker> executor;
-        std::optional<weaveinfer::distributed::WorkerSumTrace> sums;
         if (const auto *root = std::getenv("WEAVEINFER_WORKER_SUM_TRACE_DIR"); root && *root) {
             if (runtime.controlOnly || runtime.cudaGraph || world < 2)
                 throw std::invalid_argument("sum trace requires multi-GPU Eager");
@@ -912,25 +915,30 @@ int main(int argc, char **argv) {
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
         const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
+        // 归还可与独立批次同时在途。若归还失败，保留首发指令身份供终止路径编码。
+        auto advanceRelease = [&] {
+            const auto saved = execution;
+            const auto savedPhase = phase;
+            phase = "release_progress";
+            execution = weaveinfer::distributed::ExecutorOrigin{session, deferred->OriginalSequence(),
+                uint32_t(rank), weaveinfer::distributed::ExecutorOp::EndRequest};
+            if (auto result = executor->PollRelease()) {
+                const auto end = Clock::now() + std::chrono::seconds(10);
+                deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
+                deferred.reset();
+            }
+            execution = saved;
+            phase = savedPhase;
+            return !deferred;
+        };
 #endif
         while (true) {
             phase = "receive";
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
             execution.reset();
             if (deferred) {
-                phase = "release_progress";
-                execution = weaveinfer::distributed::ExecutorOrigin{session, deferred->OriginalSequence(),
-                    uint32_t(rank), weaveinfer::distributed::ExecutorOp::EndRequest};
                 Message ready{};
-                if (!ReceiveDuringRelease(kWorkerFd, ready, [&] {
-                    if (auto result = executor->PollRelease()) {
-                        const auto end = Clock::now() + std::chrono::seconds(10);
-                        deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
-                        deferred.reset();
-                        return true;
-                    }
-                    return false;
-                })) continue;
+                if (!ReceiveDuringRelease(kWorkerFd, ready, advanceRelease)) continue;
                 queued.emplace(std::move(ready));
                 execution.reset();
             }
@@ -993,7 +1001,7 @@ int main(int argc, char **argv) {
 #endif
             switch (message.kind) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-                case Kind::ExecutorCommand:
+                case Kind::ExecutorCommand: {
                     execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
                         static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
@@ -1011,6 +1019,24 @@ int main(int argc, char **argv) {
                         response = Kind::ExecutorReply;
                         break;
                     }
+                    auto prefetch = [&] {
+                        if (deferred || queued) return;
+                        // 普通批次前向提交后、采样前最多取一条完整计划，不等半帧。
+                        allowAhead = true;
+                        Message next{};
+                        if (!TryReceive(kWorkerFd, next)) return;
+                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
+                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
+                        queued = std::move(next);
+                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
+                            static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
+                    };
+                    auto cancellations = [&] {
+                        Message notice{};
+                        while (TryReceive(kWorkerFd, notice))
+                            revoked = ReadRevocation(notice, session, sequence, aheadCount, revoked);
+                        return revoked;
+                    };
                     if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest ||
                         execution->op == weaveinfer::distributed::ExecutorOp::LoadModel ||
                         execution->op == weaveinfer::distributed::ExecutorOp::UnloadModel) {
@@ -1026,30 +1052,26 @@ int main(int argc, char **argv) {
                             response = frame.kind;
                             payload = std::move(frame.payload);
                         }
-                        break;
+                    } else {
+                        payload = executor->Dispatch(message.payload, prefetch, cancellations);
+                        response = Kind::ExecutorReply;
                     }
-                    payload = executor->Dispatch(message.payload, [&] {
-                        if (deferred) return;
-                        // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
-                        allowAhead = true;
-                        Message next{};
-                        if (!TryReceive(kWorkerFd, next)) return;
-                        Validate(next, Kind::ExecutorCommand, session, sequence + 1);
-                        if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
-                        queued = std::move(next);
-                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
-                            static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
-                    }, [&] {
-                        Message notice{};
-                        while (TryReceive(kWorkerFd, notice))
-                            revoked = ReadRevocation(notice, session, sequence, aheadCount, revoked);
-                        return revoked;
-                    });
+
+                    if (executor->PendingExecution()) {
+                        phase = "execution_progress";
+                        payload = weaveinfer::distributed::sync_worker::DriveExecution(
+                            kWorkerFd, previous, [&] { return executor->PollExecution(); }, [&] {
+                                if (deferred) advanceRelease();
+                                if (allowAhead && !queued) prefetch();
+                                // 已提交的行必须完成，迟到撤销只能影响上层采纳，不能修改提交映射。
+                                if (ahead) cancellations();
+                            });
+                    }
                     if (traceAhead && ahead)
                         std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
                             static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
-                    response = Kind::ExecutorReply;
                     break;
+                }
 #endif
                 case Kind::PDPrefill:
                     if (!initialized) throw std::runtime_error("PD Prefill before Initialize");

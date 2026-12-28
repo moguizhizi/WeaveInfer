@@ -111,6 +111,8 @@ public:
     bool Start(int connection, const Message &reply, Deadline until, bool pressureProbe = false);
     /** 仅在没有已排队的续算时调用，接收先到达的下一帧或写完上一轮结果。 */
     bool ReceiveOrDrain(Message &incoming);
+    /** 检查本卡计算句柄时最多续写一次上一帧，暂时不可写则交回本卡事件循环。 */
+    void Advance() { if (Pending()) Progress(); }
     /** 发送下一个应答之前按原时限写完上一帧，禁止交错两个消息体。 */
     void Drain();
 };

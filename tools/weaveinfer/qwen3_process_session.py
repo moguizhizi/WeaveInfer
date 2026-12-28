@@ -456,10 +456,17 @@ class Qwen3ProcessSession:
         """/** 监督线程只关心挂断和错误事件，正常消息仍由会话读取。 */"""
         poller.register(self._socket, select.POLLRDHUP)
 
+    def interrupt_startup(self):
+        """/** 停服时解除候选会话的握手等待。启动线程仍独占读操作和进程组清理。 */"""
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # 握手失败已经触发关闭，最终结果由回收路径核对。
+
     def discard_failed_group(self):
         """/** 副本停止准入且已无调用者后回收失联进程组，不向失效连接发送关机指令。 */"""
         with self._lock:
-            if self.state == "ready":
+            if self.state in ("starting", "ready"):
                 self._dispose("failed")
             if not self.process_group_reaped:
                 raise RuntimeError("could not confirm coordinator group cleanup")

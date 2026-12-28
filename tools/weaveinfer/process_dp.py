@@ -62,6 +62,15 @@ class ProcessDPModel:
         self._cleanup_errors = {}  # rank -> 无法确认进程组退出的原因，隔离和回收成功分别记录。
         self._monitor = None  # 全部副本首次就绪后启动的 Python 服务监督线程，关停时先唤醒再回收。
         self._wake = None  # 服务独占的本地通知套接字对，复用同一唤醒处理隔离、执行位归还及停服。
+        self._restart_limit = getattr(args, 'dp_restart_limit', None) or 0  # 显式指定的每副本总尝试上限，未配置不重建。
+        self._restart_interval = (getattr(args, 'dp_restart_interval_ms', None) or 0) / 1000  # 回收确认后等待秒数。
+        self._starting = {}  # 已启动但尚未完成握手的候选会话，仅供停服解除等待，禁止用于路由。
+        self._attempts = [0] * self.dp_size  # 按固定副本编号累计已开始的重建次数，成功不重置。
+        self._recovering = set()  # 仍能重建的隔离副本，只有已接收但未提交的请求可以等待。
+        self._cleanup_started = set()  # 已为本代实例提交清理任务的副本，新会话发布时解除。
+        self._recovery_log_errors = {}  # 按副本保留日志写入失败，诊断异常不能触发再次重建。
+        self._recovery_errors = {}  # 最近一次重建失败原因，新实例通过就绪检查后清除。
+        self._recovery_pool = None  # 仅在监测到故障时创建清理线程，停服时等待在途任务退出。
         self._busy, self._next_rank, self._next_id = set(), 0, 1
         self.replicas = []
         self._prefixes = [[] for _ in range(self.dp_size)]
@@ -69,53 +78,39 @@ class ProcessDPModel:
         self._reservations = {}  # 副本池内的递增调度号 -> 预约，撤销或归还执行位时移除。
         self._reserved_uuids = set()  # 跨副本的排队及执行中 UUID，和预约表受同一条件锁保护。
         self._loads = [None for _ in range(self.dp_size)]
-        environment = dict(os.environ)
-        environment.setdefault('USE_TORCH', '0')
+        self._replica_args = copy.deepcopy(args)  # 首次启动时冻结单副本配置，重建时不读取调用者的后续改动。
+        self._replica_args.dp, self._replica_args.tp = 1, str(self.tp_size)
+        self._replica_args.dp_routing = 'round_robin'
+        self._replica_args.dp_restart_limit = self._replica_args.dp_restart_interval_ms = None
+        self._environment = dict(os.environ)  # 保持原 CUDA 可见设备及编号顺序。
+        self._environment.setdefault('USE_TORCH', '0')
         from .hicache import startup_config
-        cache_config = startup_config(args, self.plan["total_gpus"])
+        self._cache_config = startup_config(args, self.plan["total_gpus"])  # 统一沿用首次启动的分层缓存配置。
 
         try:
-            for assignment in self.plan['replicas']:
-                replica_args = copy.deepcopy(args)
-                replica_args.dp, replica_args.tp = 1, str(self.tp_size)
-                replica_args.dp_routing = 'round_robin'
-                replica_args.tp_output = str(self.output / f"replica-{assignment['dp_rank']}")
-                devices = [device['logical_id'] for device in assignment['devices']]
-                replica = ProcessTPModel(replica_args, _device_ids=devices, _environment=environment,
-                                         _defer_startup=True, _cache_config=cache_config)
+            for rank in range(self.dp_size):
+                replica = self._create_replica(rank)
                 self.replicas.append(replica)
                 replica.session.start()
 
             # 先让全部原生进程开始加载，再按固定 rank 收集 ready；完成顺序不改变设备映射。
             for replica in self.replicas:
                 replica.session.wait_ready()
-                if (replica.ready.get('cancellation') != 'request_id_datagram' or
-                        replica.ready.get('token_events') is not True):
-                    raise RuntimeError('all DP replicas require cancellation and token events')
-
+                self._check_replica(replica)
             if self.routing == 'prefix':
                 for rank in range(self.dp_size):
                     self._refresh_prefixes(rank)
             if self.routing == 'load':
                 for rank, replica in enumerate(self.replicas):
-                    if replica.session.load_state is None:
-                        raise RuntimeError('load routing requires native load_stats=1; rebuild coordinator and worker')
                     self._loads[rank] = copy.deepcopy(replica.session.load_state)
-                    replica.session.load_observer = lambda state, rank=rank: self._update_load(rank, state)
+                    replica.session.load_observer = lambda state, rank=rank, session=replica.session: (
+                        self._update_load(rank, session, state))
 
             first = self.replicas[0]
             self.model_path, self.config, self.hf_tokenizer = first.model_path, first.config, first.hf_tokenizer
             self.devices = [replica.devices for replica in self.replicas]
-            self.ready = dict(event='ready', status='PASS', backend=BACKEND, dp_size=self.dp_size,
-                              tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
-                              cancellation='request_id_datagram', token_events=True,
-                              workers=[dict(worker, dp_rank=rank) for rank, replica in enumerate(self.replicas)
-                                       for worker in replica.ready['workers']],
-                              replicas=[dict(dp_rank=rank, devices=replica.session.devices,
-                                             output=str(replica.output), ready=replica.ready)
-                                        for rank, replica in enumerate(self.replicas)])
-            if len({worker['pid'] for worker in self.ready['workers']}) != self.dp_size * self.tp_size:
-                raise RuntimeError('DP replicas share worker PIDs')
+            self.ready = self._ready_snapshot(self.replicas)
+            self._recovery_pool = ThreadPoolExecutor(max_workers=self.dp_size, thread_name_prefix='dp-recovery')
             (self.output / 'allocation.json').write_text(json.dumps(self.plan, ensure_ascii=False, indent=2))
             (self.output / 'replicas.ready.json').write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
             self._wake = socket.socketpair()
@@ -133,13 +128,161 @@ class ProcessDPModel:
                     dict(status='FAIL', error=f'{type(error).__name__}: {error}'), ensure_ascii=False))
             raise
 
+    def _create_replica(self, rank):
+        """/** 按首次启动保留的逻辑设备和配置创建全新会话，不复用旧套接字、缓存或协议序号。 */"""
+        assignment = self.plan['replicas'][rank]
+        devices = [device['logical_id'] for device in assignment['devices']]
+        options = copy.deepcopy(self._replica_args)
+        options.tp_output = str(self.output / f"replica-{rank}")
+        return ProcessTPModel(options, _device_ids=devices, _environment=self._environment,
+                              _defer_startup=True, _cache_config=self._cache_config)
+
+    def _ready_snapshot(self, replicas):
+        """/** 在完整核验后整体替换健康接口展示的副本和 Worker 身份，保留旧记录供诊断。 */"""
+        workers = [dict(worker, dp_rank=rank) for rank, replica in enumerate(replicas)
+                   for worker in replica.ready['workers']]
+        if len({worker['pid'] for worker in workers}) != self.dp_size * self.tp_size:
+            raise RuntimeError('DP replicas share worker PIDs')
+        return dict(event='ready', status='PASS', backend=BACKEND, dp_size=self.dp_size,
+                    tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
+                    cancellation='request_id_datagram', token_events=True, workers=workers,
+                    replicas=[dict(dp_rank=rank, devices=replica.session.devices,
+                                   output=str(replica.output), ready=replica.ready)
+                              for rank, replica in enumerate(replicas)])
+
+    def _check_replica(self, replica):
+        """/** 首次启动和重建共用相同的入口能力检查，模型及通信就绪由原生握手校验。 */"""
+        if (replica.ready.get('cancellation') != 'request_id_datagram' or
+                replica.ready.get('token_events') is not True):
+            raise RuntimeError('all DP replicas require cancellation and token events')
+        if self.routing == 'load' and replica.session.load_state is None:
+            raise RuntimeError('load routing requires native load_stats=1; rebuild coordinator and worker')
+
+    def _install_replica(self, rank, old, candidate):
+        """/** 检查新会话的就绪证据。持锁发布整组身份和路由状态，停服后禁止接单。 */"""
+        self._check_replica(candidate)
+        session = candidate.session
+        if (session.devices != old.session.devices or
+                candidate.ready.get('session_multiplex', 0) != old.ready.get('session_multiplex', 0) or
+                any(os.getpgid(w['pid']) != session._process.pid for w in candidate.ready['workers'])):
+            raise RuntimeError('replacement process group or capabilities mismatch')
+        prefixes = self._validated_prefixes(candidate) if self.routing == 'prefix' else []
+        with self._condition:
+            if self._status != 'ready' or self.replicas[rank] is not old or session.coordinator_fault():
+                raise ReplicaUnavailable('replacement superseded or unavailable')
+            replicas = list(self.replicas)
+            replicas[rank] = candidate
+            ready = self._ready_snapshot(replicas)
+            if self.routing == 'load':
+                self._loads[rank] = copy.deepcopy(session.load_state)
+                session.load_observer = lambda state: self._update_load(rank, session, state)
+            self._prefixes[rank] = prefixes
+            self.replicas[rank] = candidate
+            self.ready = ready
+            del self._isolated[rank]
+            self._cleanup_started.discard(rank)
+            self._recovery_errors.pop(rank, None)
+            self._recovering.discard(rank)
+            self._condition.notify_all()
+            self._notify_monitor()
+
+    @staticmethod
+    def _reap_replica(replica):
+        """/** 只对所属进程组执行清理。旧组或登记的 Worker 仍存在时保留隔离，不复用设备。 */"""
+        session = replica.session
+        session.discard_failed_group()
+        try:
+            os.killpg(session._process.pid, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise RuntimeError('old coordinator group is still present')
+        for worker in getattr(session, '_workers', ()):
+            try:
+                os.kill(worker['pid'], 0)
+            except ProcessLookupError:
+                continue
+            raise RuntimeError('previous worker is still present')
+
+    def _recover(self, rank, old):
+        """/**
+         * 在普通 DP 副本独立的任务中清理原进程组并按显式策略尝试重建。
+         * 进程组清理无法确认时立即停止。每次尝试均先计数，失败时先销毁候选组。
+         * @param rank 普通副本池中的固定编号，重建不改变设备分配。
+         * @param old 本次隔离的实例，终态回调不能覆盖后来安装的实例。
+         */"""
+        try:
+            self._reap_replica(old)
+            while True:
+                with self._condition:
+                    if (self._attempts[rank] >= self._restart_limit or self._status != 'ready' or
+                            self._condition.wait_for(lambda: self._status != 'ready', self._restart_interval)):
+                        return
+                    self._attempts[rank] += 1
+                    attempt = self._attempts[rank]
+
+                evidence = dict(dp_rank=rank, attempt=attempt, old_pid=old.session._process.pid,
+                                old_group_reaped=True, installed=False)
+                candidate = None
+                try:
+                    candidate = self._create_replica(rank)
+                    if candidate.model_path != self.model_path or candidate.config != self.config:
+                        raise RuntimeError('replacement model configuration changed')
+                    with self._condition:
+                        if self._status != 'ready':
+                            evidence['cancelled'] = True
+                            return
+                    candidate.session.start()
+                    evidence.update(pid=candidate.session._process.pid, output=str(candidate.output))
+                    with self._condition:
+                        if self._status != 'ready':
+                            raise ReplicaUnavailable('service stopping during replacement')
+                        self._starting[rank] = candidate.session
+                    try:
+                        candidate.session.wait_ready()
+                    finally:
+                        with self._condition:
+                            self._starting.pop(rank, None)
+
+                    self._install_replica(rank, old, candidate)
+                    evidence['installed'] = True
+                    return
+                except Exception as error:
+                    evidence['error'] = str(error)
+                    with self._condition:
+                        self._recovery_errors[rank] = str(error)
+                    if candidate is not None and getattr(candidate.session, '_process', None) is not None:
+                        evidence['candidate_group_reaped'] = False
+                        self._reap_replica(candidate)
+                        evidence['candidate_group_reaped'] = True
+                finally:
+                    path = self.output / f'recovery-{rank}-{attempt}.json'
+                    try:
+                        path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
+                    except OSError as error:
+                        with self._condition:
+                            self._recovery_log_errors[rank] = str(error)
+        except Exception as error:
+            with self._condition:
+                self._cleanup_errors[rank] = str(error)
+        finally:
+            with self._condition:
+                if self.replicas[rank] is old:
+                    self._recovering.discard(rank)
+                    if len(self._isolated) == self.dp_size and not self._recovering:
+                        self._cancel_queued(ReplicaUnavailable('no available DP replica'))
+                    self._condition.notify_all()
+                    self._notify_monitor()
+
     @property
     def state(self):
         with self._condition:
             if self._status == 'ready':
                 self._detect_faults()
-                if self._failure is not None or len(self._isolated) == self.dp_size:
+                if self._failure is not None:
                     return 'failed'
+                if len(self._isolated) == self.dp_size:
+                    return 'recovering' if self._recovering else 'failed'
             return self._status
 
     def _notify_monitor(self):
@@ -158,19 +301,19 @@ class ProcessDPModel:
             if reason:
                 self._isolated[rank] = reason
                 self._prefixes[rank] = []
-                if len(self._isolated) == self.dp_size:
+                if self._attempts[rank] < self._restart_limit:
+                    self._recovering.add(rank)
+                if len(self._isolated) == self.dp_size and not self._recovering:
                     self._cancel_queued(ReplicaUnavailable('no available DP replica'))
                 self._condition.notify_all()
                 self._notify_monitor()
 
     def _supervise(self):
         """/** 按连接事件监督普通 DP 副本。整组回收不能持有调度锁或阻塞健康副本。 */"""
-        handled = set()
         reader = self._wake[0]
         while True:
             poller = select.poll()
             poller.register(reader, select.POLLIN)
-            cleanup = []
             with self._condition:
                 if self._status != 'ready':
                     return
@@ -181,15 +324,9 @@ class ProcessDPModel:
                             replica.session.watch_disconnect(poller)
                         except (OSError, ValueError):
                             self._notify_monitor()  # 执行线程恰好关闭连接，下一次检查按会话终态处理。
-                    elif rank not in handled and rank not in self._busy:
-                        cleanup.append(rank)
-                        handled.add(rank)
-            for rank in cleanup:
-                try:
-                    self.replicas[rank].session.discard_failed_group()
-                except Exception as error:
-                    with self._condition:
-                        self._cleanup_errors[rank] = str(error)
+                    elif rank not in self._cleanup_started and rank not in self._busy:
+                        self._cleanup_started.add(rank)
+                        self._recovery_pool.submit(self._recover, rank, replica)
             if any(fd == reader.fileno() for fd, _ in poller.poll()):
                 reader.recv(4096)
 
@@ -197,15 +334,21 @@ class ProcessDPModel:
         """/** 健康检查仅返回身份和本地故障信息，不因单个副本失效关闭健康副本。 */"""
         with self._condition:
             return [dict(dp_rank=rank, reason=reason, reaped=self.replicas[rank].session.process_group_reaped,
-                         cleanup_failed=rank in self._cleanup_errors) for rank, reason in sorted(self._isolated.items())]
+                         cleanup_failed=rank in self._cleanup_errors, recovering=rank in self._recovering,
+                         attempts=self._attempts[rank], restart_limit=self._restart_limit,
+                         restart_failed=rank in self._recovery_errors) for rank, reason in sorted(self._isolated.items())]
 
     def _refresh_prefixes(self, rank):
         """/** 只使用原生已确认的完整目录替换本地记录；取消仍可能保留有效Prompt快照。 */"""
-        replica = self.replicas[rank]
+        self._prefixes[rank] = self._validated_prefixes(self.replicas[rank])
+
+    @staticmethod
+    def _validated_prefixes(replica):
+        """/** 新旧会话各自校验目录内容，失败时禁止发布该副本的缓存命中信息。 */"""
         directory = replica.session.prefix_directory()
         if any(token >= replica.config['vocab_size'] for entry in directory for token in entry['token_ids']):
             raise RuntimeError('prefix directory token outside model vocabulary')
-        self._prefixes[rank] = directory
+        return directory
 
     def _prefix_score(self, rank, ids):
         """/** 匹配Token前缀及RoPE起点0，至少留一个Prompt Token重算，与原生恢复边界相同。 */"""
@@ -224,10 +367,11 @@ class ProcessDPModel:
         page = prefix.get('page_len', 1) if prefix.get('directory_version') == 2 else 1
         return best // page * page
 
-    def _update_load(self, rank, state):
+    def _update_load(self, rank, session, state):
         """/** 接收会话已校验的真实KV统计，不用异步事件覆盖本地请求计数。 */"""
         with self._condition:
-            self._loads[rank] = copy.deepcopy(state)
+            if self.replicas[rank].session is session and rank not in self._isolated:
+                self._loads[rank] = copy.deepcopy(state)
 
     def load_snapshot(self):
         """/** 在同一锁内读取等待/运行数和最近KV压力，供路由、日志和健康接口使用。 */"""
@@ -302,6 +446,19 @@ class ProcessDPModel:
             self._condition.notify_all()
             return ticket
 
+    def _reserve_accepted(self, cancel_event, deadline, request, key):
+        """/** 轮转和前缀策略在 HTTP 接收后才分词。仅已接收的任务可在原期限内等候重建。 */"""
+        with self._condition:
+            while self.state == 'recovering':
+                if cancel_event.is_set():
+                    raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True,
+                                                   error='cancelled during DP recovery'))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('DP recovery exceeded request deadline')
+                self._condition.wait(min(0.05, remaining))
+            return self._reserve(cancel_event, deadline, request, _uuid=key)
+
     def _write_dispatch(self, ticket, record):
         """/** 每个预约只保存一份终态记录，覆盖尚未进入执行线程的撤销。 */"""
         if not ticket['logged']:
@@ -358,13 +515,17 @@ class ProcessDPModel:
                         if ticket['error'] is not None:
                             raise ticket['error']
                         raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='DP reservation cancelled'))
-                    if self.state != 'ready':
-                        raise ReplicaUnavailable(f'DP pool is {self.state}: {self._failure or "unavailable"}')
+                    state = self.state
+                    if state not in ('ready', 'recovering'):
+                        raise ReplicaUnavailable(f'DP pool is {state}: {self._failure or "unavailable"}')
                     if any(event is not None and event.is_set() for event in (cancel_event, ticket['cancel'])):
                         raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='cancelled in DP queue'))
                     remaining = ticket['deadline'] - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError('waiting in DP replica queue timed out')
+                    if state == 'recovering':
+                        self._condition.wait(min(0.05, remaining))
+                        continue
                     if rank in self._isolated:
                         # 仍在 Python 的预约队列里，未取得执行位，更未发送原生指令。
                         # 只移动原凭据，保留请求标识、原始排队时间、取消信号和截止时间。
@@ -528,12 +689,16 @@ class ProcessDPModel:
                 if self._status == 'ready':
                     self._detect_faults()
                 self._status = 'closing'
+                for session in self._starting.values():
+                    session.interrupt_startup()
                 self._notify_monitor()
                 self._cancel_queued(RuntimeError('DP pool closing'))
                 self._prefixes = [[] for _ in range(self.dp_size)]
                 self._condition.notify_all()
             if self._monitor is not None and self._monitor.ident is not None:
                 self._monitor.join()
+            if self._recovery_pool is not None:
+                self._recovery_pool.shutdown(wait=True)
             with self._condition:
                 if self._wake is not None:
                     for channel in self._wake:
@@ -564,8 +729,8 @@ class ProcessDPModel:
                 self._status = 'failed' if errors else 'closed'
                 self._condition.notify_all()
             (self.output / 'replicas.shutdown.json').write_text(json.dumps(
-                dict(status='FAIL' if errors else 'PASS', errors=errors,
-                     replicas=[dict(dp_rank=i, state=replica.state) for i, replica in enumerate(self.replicas)]),
+                dict(status='FAIL' if errors else 'PASS', errors=errors, restart_attempts=self._attempts,
+                     recovery_log_errors=self._recovery_log_errors, replicas=[dict(dp_rank=i, state=replica.state) for i, replica in enumerate(self.replicas)]),
                 ensure_ascii=False, indent=2))
             if errors:
                 raise RuntimeError('DP cleanup failed: ' + '; '.join(errors))

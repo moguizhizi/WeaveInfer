@@ -130,7 +130,7 @@ class Job:
     enqueued_at: float | None = None  # 入队时的单调时钟秒数，入队前为 None。
     dequeued_at: float | None = None  # 调度出队时的单调时钟秒数，出队前为 None。
     events: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=64))  # 最多缓存 64 条流式文本事件，供 HTTP 线程读取。
-    reservation: dict | None = None  # 普通 DP load 调度的预约记录；取消/收尾时撤销，无预约接口时为 None。
+    reservation: dict | None = None  # 普通 DP 预约。负载策略在接收时登记，其他策略在分词后登记，尚未预约时为 None。
 
 
 class IncrementalTextDecoder:
@@ -335,7 +335,7 @@ class ChatService:
         with self._condition:
             while not self._stopping:
                 now = time.monotonic()
-                if self._jobs and self.session.state != 'ready':
+                if self._jobs and self.session.state not in ('ready', 'recovering'):
                     self.failure = 'native session unavailable' if self._direct else 'DP pool unavailable'
                     self._stopping = True
                     for job in list(self._jobs.values()):
@@ -475,6 +475,8 @@ class ChatService:
                                     args=(job.id, 504, "request deadline exceeded"), kwargs=dict(expected_job=job))
             timer.start()
         try:
+            if self._dp_identity and job.reservation is None:
+                job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
             if job.reservation is not None:
                 identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
                 report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
@@ -541,11 +543,11 @@ class ChatService:
             status, response = error.status, error_body(error)
         except TimeoutError as error:
             status, response = 504, error_body(error)
-            if self.session.state != 'ready':
+            if self.session.state not in ('ready', 'recovering'):
                 self.failure = str(error)
                 status = 503
         except (GenerationRejected, ValueError) as error:
-            if self.session.state != "ready":
+            if self.session.state not in ("ready", "recovering"):
                 self.failure = str(error)
                 status, response = 503, error_body("native session failed; inspect server logs")
             else:

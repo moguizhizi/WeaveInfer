@@ -140,6 +140,14 @@ def validate_parallel_options(args, *, planning=False):
         raise ValueError('--dp-routing load requires DP>1 or Attention DP/EP with process backend')
     if routing == 'prefix' and ((dp <= 1 and not attention_ep) or backend != 'process' or getattr(args, 'prefix_cache', '') != 'true'):
         raise ValueError('--dp-routing prefix requires DP>1 or Attention DP/EP, --tp-backend process and --prefix-cache true')
+    attempts = getattr(args, 'dp_restart_limit', None)
+    interval = getattr(args, 'dp_restart_interval_ms', None)
+    if attempts is not None or interval is not None:
+        if backend != 'process' or dp <= 1 or attention_ep:
+            raise ValueError('coordinator restart requires ordinary DP>1 with process backend')
+        if (type(attempts) is not int or attempts <= 0 or type(interval) is not int or
+                not 0 <= interval <= 2147483647):
+            raise ValueError('set positive --dp-restart-limit and nonnegative int32 --dp-restart-interval-ms together')
     request_log = getattr(args, 'tp_request_log', 'on')
     if request_log not in ('on', 'off'):
         raise ValueError('--tp-request-log must be on or off')

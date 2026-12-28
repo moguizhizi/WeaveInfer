@@ -95,6 +95,7 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     ProcessGroupOptions options;
     options.workerPath = worker;
     options.expertParallel = true;
+    options.expertRoundRobin = world == 4;
     options.startupModelType = "qwen3_5_moe";
     options.startupModelDir = model;
     options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
@@ -106,9 +107,27 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     load.modelDir = model;
     load.modelType = options.startupModelType;
     load.prefillLimit = 4;
+    load.requestSlots = 2;
     const auto info = group.ExecuteModel(load);
     Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
           std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
+
+    // 显式把请求固定在卡 0，不影响轮转起点。自动准入按负载避开卡 0，纯轮转仍选卡 0。
+    Check(group.ExpertParallel(), "missing expert topology");
+    for (uint8_t id : {20, 21}) {
+        ExecutorCommand begin{ExecutorOp::BeginRequest, {{id}, 1}};
+        begin.capacity = 8;
+        begin.prompt = {2, 5, 7};
+        const auto target = id == 20 ? std::optional<size_t>{0} : std::nullopt;
+        const auto reply = group.ExecuteExpertControlAsync(target, begin).get();
+        Check(reply.expertOwner == (id == 20 || options.expertRoundRobin ? 0u : 1u), "wrong automatic owner");
+    }
+    for (uint8_t id : {20, 21}) {
+        ExecutorCommand end{ExecutorOp::EndRequest, {{id}, 1}};
+        end.reason = FinishReason::CANCELLED;
+        const auto reply = group.ExecuteExpertControlAsync(std::nullopt, end).get();
+        Check(!reply.usage.slots && !reply.usage.pages, "unreleased automatic owner");
+    }
 
     std::vector<RequestKey> keys(world);
     for (uint32_t i = 0; i < world; ++i) {
@@ -140,7 +159,23 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
             std::swap(wrong[0], wrong[1]);
             Refused([&] { group.ExecuteExpertBatchAsync(wrong).get(); });
         }
-        const auto replies = group.ExecuteExpertBatchAsync(plans).get();
+        std::vector<std::vector<ExecutorReply>> replies(world);
+        if (round == 1) {
+            replies = group.ExecuteExpertBatchAsync(plans).get();
+        } else {
+            // 倒序提交，空闲卡没有实际行。用不同提示长度与独立输出确认逆映射。
+            std::vector<ExecutorCommand> flat;
+            for (auto it = plans.rbegin(); it != plans.rend(); ++it)
+                if (!it->empty()) flat.push_back(it->front());
+            auto stale = flat;
+            ++stale.front().key.generation;
+            Refused([&] { group.ExecuteRoutedBatchAsync(stale).get(); });
+            auto rows = group.ExecuteRoutedBatchAsync(flat).get();
+            Check(rows.size() == flat.size(), "lost routed response");
+            size_t index = 0;
+            for (uint32_t i = world; i > 0; --i)
+                if (!plans[i - 1].empty()) replies[i - 1].push_back(std::move(rows.at(index++)));
+        }
         Check(replies.size() == world, "missing expert response");
         for (uint32_t i = 0; i < world; ++i) {
             Check(replies[i].size() == plans[i].size(), "invalid local batch size");

@@ -557,6 +557,10 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --expert-generation-only ]]; then
+    shift
+    name=expert_generation
+    runner=run_expert_generation.py
 elif [[ ${1:-} == --expert-group-only ]]; then
     shift
     name=expert_group

@@ -247,6 +247,7 @@ class Qwen3ProcessSession:
         self.chunked_prefill_size = chunked_prefill_size  # 单次 Prefill 的上限，-1 沿用协调器默认值。
         self.environment = dict(environment) if environment is not None else None
         self._model_features = None  # 当前会话加载时的能力快照，卸载时核对，旧协议无此字段。
+        self._disk_prefix = False  # 从子进程启动配置读取，逐卡核对临时磁盘层是否生效。
         self._host_prefix = False  # 创建子进程时从实际传入的配置固定，父进程后续环境变化不影响本会话。
         self.output = Path(output).resolve()
         if self.environment is not None:
@@ -459,7 +460,8 @@ class Qwen3ProcessSession:
         check_model_features(info, len(self.devices), graph=self.cuda_graph, padding=self.cuda_graph_padding)
         for rank, names in enumerate(info["ranks"]):
             if (("prefix_cache" in names) != (self._prefix_options is not None) or
-                    ("host_prefix" in names) != self._host_prefix):
+                    ("host_prefix" in names) != self._host_prefix or
+                    ("disk_prefix" in names) != self._disk_prefix):
                 raise RuntimeError(f"invalid model features at rank {rank}")
         if reset:
             if info != self._model_features:
@@ -623,6 +625,7 @@ class Qwen3ProcessSession:
                 if self._dense_qwen35:
                     from .hicache import WORKER_CONFIG
                     native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))
+                    self._disk_prefix = "hicache_disk_dir" in native_config
                     self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(
                     command, pass_fds=(child.fileno(), cancel_child.fileno()), stdout=stdout, stderr=stderr,

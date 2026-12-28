@@ -910,7 +910,8 @@ class DenseExecutor final : public IModelExecutor {
             reload = host->Find(std::vector<int>(begin, begin + maximum),
                 [&](size_t total, const std::vector<int> &resident) {
                     return total - SharedPages(resident) <= req.params.restore->pageBudget;
-                }, [&](const hicache::Hit &state) { return ValidHostLinear(state); });
+                }, [&](size_t n) { return positions.Has(n); },
+                [&](const hicache::Hit &state) { return ValidHostLinear(state); });
         }
 
         std::optional<std::ostringstream> trace;
@@ -985,6 +986,14 @@ class DenseExecutor final : public IModelExecutor {
                 record << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << ' ' << count - reloaded
                        << ' ' << reloaded << ' ' << reload.snapshots[count - 1].sizes.size() << '\n';
                 WriteIndexRecord(indexTraceDir + "/host_" + std::to_string(req.handle) + ".txt", record.str());
+                if (hostRuntime->config.diskBytes) {
+                    std::ostringstream source;
+                    WriteRequestId(source, req.params.key.uuid);
+                    source << ' ' << req.params.key.generation << ' ' << req.handle << ' ' << end << ' '
+                           << reloaded << ' ' << reload.DiskPages(count) << ' '
+                           << (reload.snapshots[count - 1].serial == 0) << '\n';
+                    WriteIndexRecord(indexTraceDir + "/disk_" + std::to_string(req.handle) + ".txt", source.str());
+                }
             }
         }
         // 诊断时保留首次续写前的逐层内容，使用独立文件，不能把恢复记成一次真实前向。
@@ -1099,6 +1108,7 @@ public:
             } else draftLimit = 0;
             info.enabled.push_back("preempt_release");
             if (hostRuntime) info.enabled.push_back("host_prefix");
+            if (hostRuntime && hostRuntime->config.diskBytes) info.enabled.push_back("disk_prefix");
             if (p.options.prefixCache) {
                 policy = qwen35::SnapshotPolicy::Plan(p.options.pageSize, p.options.snapshotTokens,
                                                       p.options.snapshotPages);

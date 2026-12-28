@@ -560,6 +560,36 @@ Hit Cache::Lookup(const Key &key) {
     return {entry.slot, entry.sizes, entry.id, entry.layout};
 }
 
+/**
+ * 磁盘回载中转与 CPU 驻留副本共享主机上限。已使用或仍在传输的槽位不允许淘汰。
+ * @param sizes 一份完整页或状态的各层分量字节数，顺序与后续设备回载一致。
+ * @return 临时槽位。无预算或分配失败返回空，调用方可缩短命中位置。
+ */
+std::shared_ptr<HostPool::Slot> Cache::Stage(const std::vector<size_t> &sizes) {
+    auto &s = *state;
+    if (!s.budget || sizes.empty()) return {};
+    uint64_t bytes = 0;
+    for (auto size : sizes) {
+        if (!size || size > config.processBytes - bytes) return {};
+        bytes += size;
+    }
+
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.Poll(false);
+    std::vector<std::pair<std::vector<size_t>, std::shared_ptr<HostPool::Slot>>> free;
+    if (!s.MakeRoom(bytes, free)) return {};
+    for (auto &entry : free)
+        if (entry.first == sizes) return std::move(entry.second);
+    free.clear();
+
+    try {
+        auto pool = HostPool::Create(s.budget, sizes, 1, s.allocate);
+        return pool ? pool->Acquire() : nullptr;
+    } catch (const std::bad_alloc &) {
+        return {};
+    }
+}
+
 void Cache::Attach(const Key &key, std::shared_ptr<void> layout) {
     if (!key.snapshot || !layout) return;
     std::lock_guard<std::mutex> lock(state->mutex);

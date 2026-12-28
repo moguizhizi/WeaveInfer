@@ -127,6 +127,10 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
             schedule_arguments(QWEN35_BACKEND, batch, tokens, session=True)
             allowed.update({'chunked_prefill_size', 'threads', 'gpu_mem_ratio', 'max_batch', 'max_batched_tokens'})
     allowed.update(OPTIONS)
+    if any(getattr(args, key, None) is not None for key in hicache.DISK_OPTIONS):
+        path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
+        if allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND:
+            raise ValueError("disk prefixes require the dense Qwen3.5 process backend")
     allowed.update(hicache.OPTIONS)
     if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
@@ -289,7 +293,10 @@ class ProcessTPModel:
         else:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment, weight_reader_count
-        cache_config = _cache_config if _defer_startup else hicache.startup_config(args, len(self.devices.split(",")))
+        cache_config = _cache_config if _defer_startup else hicache.startup_config(
+            args, len(self.devices.split(",")), allow_disk=self._dense_qwen35)
+        if cache_config and "hicache_disk_dir" in cache_config and not self._dense_qwen35:
+            raise ValueError("disk prefixes require the dense Qwen3.5 process backend")
         if self._dense_qwen35 and cache_config:
             if cache_config["enable_metrics"]:
                 raise ValueError("Qwen3.5 process TP does not support HiCache metrics")

@@ -31,6 +31,11 @@ public:
         entries[pages - 1] = &entry;
     }
 
+    /** 该位置已有完整显存候选时，无需为它单独读入主机或磁盘状态。 */
+    bool Has(size_t pages) const {
+        return pages && pages <= Pages && entries[pages - 1];
+    }
+
     /**
      * 选择最长共同前缀。即使本卡全未命中也必须参加同一次协商。
      * @param intersect 对每个位置的 0/1 标志原地取组内最小值，单卡时保持原值。

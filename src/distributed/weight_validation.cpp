@@ -59,6 +59,8 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                     throw std::runtime_error("unsupported model feature: preempt_release");
                 if (bool(cmd.prefix) != has("prefix_cache") || (has("host_prefix") && !cmd.prefix))
                     throw std::runtime_error("inconsistent model feature: prefix_cache");
+                if (has("disk_prefix") && !has("host_prefix"))
+                    throw std::runtime_error("disk_prefix requires host_prefix");
             } catch (const std::exception &error) {
                 throw std::runtime_error(location(rank) + error.what());
             }
@@ -77,11 +79,13 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
             result.rankKVPages.push_back(result.kvPages);
             for (size_t rank = 1; rank < devices.size(); ++rank) {
                 const auto &local = replies[rank].value();
-                auto hostPrefix = [](const FeatureSet &names) {
-                    return std::find(names.begin(), names.end(), "host_prefix") != names.end();
-                };
-                if (hostPrefix(result.enabled) != hostPrefix(local.enabled))
-                    throw std::runtime_error(location(rank) + "inconsistent model feature: host_prefix");
+                for (const auto *feature : {"host_prefix", "disk_prefix"}) {
+                    auto enabled = [feature](const FeatureSet &names) {
+                        return std::find(names.begin(), names.end(), feature) != names.end();
+                    };
+                    if (enabled(result.enabled) != enabled(local.enabled))
+                        throw std::runtime_error(location(rank) + "inconsistent model feature: " + feature);
+                }
                 result.rankFeatures.push_back(local.enabled);
                 auto &common = result.enabled;
                 common.erase(std::remove_if(common.begin(), common.end(), [&](const auto &feature) {

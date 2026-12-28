@@ -89,7 +89,7 @@ class ProcessDPModel:
         self._environment = dict(os.environ)  # 保持原 CUDA 可见设备及编号顺序。
         self._environment.setdefault('USE_TORCH', '0')
         from .hicache import startup_config
-        self._cache_config = startup_config(args, self.plan["total_gpus"])  # 统一沿用首次启动的分层缓存配置。
+        self._cache_config = startup_config(args, self.plan["total_gpus"], allow_disk=True)  # 统一沿用首次启动的分层缓存配置。
 
         try:
             for rank in range(self.dp_size):

@@ -2,6 +2,7 @@
 
 #include "fastllm.h"
 #include "hicache_store.h"
+#include "worker_disk_prefix.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -14,8 +15,16 @@ namespace weaveinfer::distributed {
  */
 class WorkerHostPrefix {
     std::shared_ptr<hicache::Cache> cache;    ///< 与进程内其他缓存共用内存预算，按本模型单独建索引。
+    std::unique_ptr<WorkerDiskPrefix> disk;   ///< 可选的私有磁盘副本，不改变 CPU 目录的所有权。
     std::vector<PagedCacheManager *> pools;   ///< 按全注意力层先 K 后 V 排列，卸载前由模型保有。
     size_t page;                             ///< 每个完整物理页的 Token 数，所有池一致。
+
+    /** 先复用 CPU 目录，只有确实缺失时才从本模型临时文件中恢复。 */
+    hicache::Hit Lookup(const hicache::Key &key) const {
+        auto hit = cache->Lookup(key);
+        if (!hit.slot && disk) return disk->Read(key, *cache);
+        return hit;
+    }
 
     /** 校验单个逻辑对象的全部分量，再把主机槽位映射到已独占的目标存储。 */
     static void Append(std::vector<hicache::Copy> &copies, const hicache::Hit &source,
@@ -53,6 +62,14 @@ public:
             return count - std::min(count, resident.size());
         }
 
+        /** 仅统计最终选中的前缀中从磁盘恢复的完整 KV 页，快照单独记账。 */
+        size_t DiskPages(size_t count) const {
+            size_t reads = 0;
+            for (size_t i = resident.size(); i < count; ++i)
+                if (pages.at(i).slot && !pages[i].serial) ++reads;
+            return reads;
+        }
+
         /** 仅当该位置的所有 KV 和状态都已通过校验且在本轮预算内才可参与协商。 */
         bool Has(size_t count) const {
             return count && count <= snapshots.size() && snapshots[count - 1].slot;
@@ -65,13 +82,18 @@ public:
             !page || pools.empty() || std::any_of(pools.begin(), pools.end(), [&](auto *pool) {
                 return !pool || pool->pageLen <= 0 || size_t(pool->pageLen) != page;
             })) throw std::invalid_argument("invalid worker host prefix configuration");
+        if (cache->config.diskBytes)
+            disk = std::make_unique<WorkerDiskPrefix>(cache->config.diskDirectory, cache->config.diskBytes);
     }
 
     /** 为一次上下文分配登记主机层访问，随请求结束结算实际复用。 */
     std::shared_ptr<hicache::Request> Begin() { return cache->Begin(); }
 
     /** 显式清理与模型卸载同步撤销主机目录，活动请求持有的设备数据不依赖这些槽位。 */
-    void Clear() { cache->Clear(); }
+    void Clear() {
+        cache->Clear();
+        if (disk) disk->Clear();
+    }
 
     /**
      * 在完整快照发布后备份已确认的页和模型状态。键包含起点及全部历史，KV 与状态分开索引。
@@ -100,17 +122,22 @@ public:
         // 本次源为可继续写入的请求。只有全部写穿操作完成后，才能让下一段前向复用它们。
         cache->Drain();
         if (saveState && !cache->Lookup(snapshot).layout) cache->Attach(snapshot, std::move(layout));
+        if (disk) {
+            for (const auto &key : keys) disk->Save(key, cache->Lookup(key));
+            if (saveState) disk->Save(snapshot, cache->Lookup(snapshot));
+        }
     }
 
     /**
      * 查找从起点起连续可恢复的前缀，遇到 KV 缺口立即停止，单个快照缺失不影响其他位置。
      * @param tokens 由调度器限制的最长可恢复输入。
      * @param fits 按完整页数及其中已驻留的物理页表核对预算。
+     * @param resident 本卡已有同位置的完整显存快照，可省略冗余的状态读取。
      * @param valid 模型校验该位置的快照布局与分量大小。
      * @return 本次协商借用的主机副本，不分配 GPU 页。
      */
-    template<class Fits, class Valid>
-    Plan Find(const std::vector<int> &tokens, Fits fits, Valid valid) const {
+    template<class Fits, class Resident, class Valid>
+    Plan Find(const std::vector<int> &tokens, Fits fits, Resident resident, Valid valid) const {
         Plan plan;
         const auto keys = hicache::Keys(tokens, 0, tokens.size(), page);
         if (keys.empty()) return plan;
@@ -129,15 +156,18 @@ public:
         for (size_t i = 0; i < keys.size(); ++i) {
             if (i < plan.resident.size()) {
                 existing.push_back(plan.resident[i]);
+                if (!fits(i + 1, existing)) continue;
             } else {
-                auto hit = cache->Lookup(keys[i]);
+                // 驻留段已结束，后续每多恢复一页都需要新目标页，超出预算后不再读取磁盘。
+                if (!fits(i + 1, existing)) break;
+                auto hit = Lookup(keys[i]);
                 if (!hit.slot || hit.sizes != bytes) break;
                 plan.pages[i] = std::move(hit);
             }
-            if (!fits(i + 1, existing)) continue;
+            if (resident(i + 1)) continue;
             auto key = keys[i];
             key.snapshot = true;
-            auto state = cache->Lookup(key);
+            auto state = Lookup(key);
             if (state.slot && state.layout && valid(state)) plan.snapshots[i] = std::move(state);
         }
         return plan;
@@ -200,8 +230,9 @@ public:
         Append(copies, snapshot, state);
         if (!cache->Load(std::move(copies))(true))
             throw std::runtime_error("unconfirmed worker host reload");
-        for (size_t i = plan.resident.size(); i < ids.size(); ++i) cache->Used(plan.pages[i], access);
-        cache->Used(snapshot, access);
+        for (size_t i = plan.resident.size(); i < ids.size(); ++i)
+            if (plan.pages[i].serial) cache->Used(plan.pages[i], access);
+        if (snapshot.serial) cache->Used(snapshot, access);
     }
 };
 

@@ -96,7 +96,7 @@ Part PageComponent(PagedCacheManager &manager, int id);
 struct Hit {
     std::shared_ptr<HostPool::Slot> slot; // 保留至完成事件或取消后的清理结束。
     std::vector<size_t> sizes; // 逐层检查目标大小。
-    uint64_t serial; // 只有成功复用后才登记使用。
+    uint64_t serial = 0; // CPU 驻留对象的目录编号。临时中转槽位为零，不登记 CPU 复用。
     std::shared_ptr<void> layout; // 模型在快照移出显存时移交的形状与切片说明，不持有实际张量。
 };
 
@@ -132,6 +132,8 @@ public:
     void Drain();
     /** 只允许完整副本命中。 */
     Hit Lookup(const Key &key);
+    /** 从同一主机预算借用独立中转槽位，调用者释放最后一个引用时归还，不发布为 CPU 命中。 */
+    std::shared_ptr<HostPool::Slot> Stage(const std::vector<size_t> &sizes);
     /** 仅为仍然驻留的快照保留恢复所需的模型元数据。 */
     void Attach(const Key &key, std::shared_ptr<void> layout);
     /**

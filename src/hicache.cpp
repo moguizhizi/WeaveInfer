@@ -67,6 +67,9 @@ Config ParseConfig(const std::string &json, int groupSize) {
     if (root.object_items().count("prefix_cache_snapshot_interval_tokens")) {
         config.snapshotTokens = Count(root["prefix_cache_snapshot_interval_tokens"], "snapshot tokens");
     }
+    const bool disk = root.object_items().count("hicache_disk_dir") || root.object_items().count("hicache_disk_bytes");
+    if (disk && (!config.enabled || config.writePolicy == "write_back"))
+        throw std::invalid_argument("disk prefixes require write-through hierarchical caching");
     if (!config.enabled) {
         return config;
     }
@@ -82,6 +85,18 @@ Config ParseConfig(const std::string &json, int groupSize) {
     config.instanceBytes = config.hostFraction == 1 ? remaining :
         static_cast<uint64_t>(static_cast<long double>(remaining) * config.hostFraction);
     config.processBytes = config.instanceBytes / processes;
+    if (disk) {
+        config.diskDirectory = root["hicache_disk_dir"].string_value();
+        const auto &bytes = root["hicache_disk_bytes"].string_value();
+        if (config.diskDirectory.empty() || config.diskDirectory.front() != '/' ||
+            config.diskDirectory.find('\0') != std::string::npos || bytes.empty() ||
+            bytes.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("invalid HiCache disk directory or budget");
+        const auto total = std::stoull(bytes);
+        if (total > uint64_t(std::numeric_limits<int64_t>::max()) || total < uint64_t(processes) || !config.processBytes)
+            throw std::invalid_argument("insufficient or invalid HiCache disk or staging budget");
+        config.diskBytes = total / processes;
+    }
     return config;
 }
 

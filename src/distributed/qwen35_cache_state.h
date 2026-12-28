@@ -99,7 +99,8 @@ inline bool ExclusivePagesMatch(const std::vector<int> &owned, const std::vector
  */
 class CachePosition {
     uint32_t confirmed{};  ///< 上一次完整前向的结束位置，不包括本轮未确认的写入。
-    bool valid{true};      ///< 开始原地写入即撤销，只有同一段成功提交才能恢复。
+    uint32_t pendingEnd{}; ///< 收齐逐层提交后记录本段结束位置。零表示无可确认区间。
+    bool valid{true};      ///< 开始原地写入即撤销，只有设备完成且布局核验成功才能恢复。
 
 public:
     CachePosition() = default;
@@ -123,15 +124,15 @@ public:
     }
 
     /**
-     * 执行一次原地更新。写入前撤销整个旧前缀的可用性，异常离开时保持失效，
+     * 提交一次原地更新。写入前撤销整个旧前缀的可用性，异常离开时保持失效，
      * 不能仅回退计数来恢复已经被覆盖的窗口、矩阵或 KV 页。
      * @param start 本段请求内起点。
      * @param count 本段实际输入位置数。
      * @param layers 本次借用的模型层序。
-     * @param forward 同步执行本段前向、设备完成和实际布局核对，失败时必须抛出异常。
+     * @param forward 提交本段前向，失败时必须抛出异常。返回后仍需确认设备完成及布局。
      */
     template<class Forward>
-    void Update(uint32_t start, uint32_t count, std::string_view layers, Forward forward) {
+    void Submit(uint32_t start, uint32_t count, std::string_view layers, Forward &&forward) {
         if (!UsableAt(start) || count > UINT32_MAX - start)
             throw std::logic_error("invalid Qwen3.5 cache position");
         Qwen35CacheProgress writes(layers, count);
@@ -140,8 +141,33 @@ public:
         forward(writes);
         if (!writes.Complete()) throw std::runtime_error("incomplete Qwen3.5 cache writes");
 
-        confirmed = start + count;
+        pendingEnd = start + count;
+    }
+
+    /**
+     * 仅由当前请求的执行器在设备访问结束且布局核对通过后调用。
+     * @param end 本段独占结束位置，不允许用历史位置或其他段的长度确认。
+     */
+    void Confirm(uint32_t end) {
+        if (valid || !pendingEnd || pendingEnd != end)
+            throw std::logic_error("invalid Qwen3.5 cache completion");
+
+        confirmed = pendingEnd;
+        pendingEnd = 0;
         valid = true;
+    }
+
+    /**
+     * 在同一调用内提交并确认已同步的原地更新。
+     * @param start 本段请求内起点。
+     * @param count 本段输入长度。
+     * @param layers 固定的层序。
+     * @param forward 在返回前完成设备同步和布局核对，失败抛出异常。
+     */
+    template<class Forward>
+    void Update(uint32_t start, uint32_t count, std::string_view layers, Forward forward) {
+        Submit(start, count, layers, forward);
+        Confirm(start + count);
     }
 };
 

@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 
 namespace weaveinfer::distributed {
@@ -376,6 +377,24 @@ class DenseExecutor final : public IModelExecutor {
         qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
         uint64_t nextStep{1};      ///< 本代首次采样从已接受步数加一开始，此后仅在产生分数行时递增。
     };
+    /**
+     * 当前批次最后一个提交段，独占本卡前向和输出缓冲区直到原线程确认设备完成。
+     * 快照边界之前的各段已完成，批次应答仍按调度器原始区间合并一次。
+     */
+    struct ForwardTail {
+        BatchItem segment;             ///< 末段的身份、位置和输入引用，Decode 槽仍由 Worker 保留。
+        uint32_t start{};              ///< 本次调度的完整区间起点，可能早于末段。
+        size_t initialPages{};         ///< 整个区间开始时的页数，用于上报总增量。
+        size_t segmentPages{};         ///< 末段开始时的页数，用于核对快照追加。
+        uint32_t row{};                ///< 原始采样行，未请求采样时忽略。
+        std::shared_ptr<Data> scores;  ///< 保留分数行的目标存储，故障隔离前也不得复用。
+        Data scratch;                  ///< 多行拼接的设备源，复制结束前不能归还。
+        std::thread::id thread = std::this_thread::get_id(); ///< 只有提交线程可检查其每线程流。
+        bool waited{};                 ///< 曾观察到设备未就绪，仅供验收区分立即完成。
+    };
+    std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
+    uint32_t completionRank{};         ///< 加载时确定的本卡进程组编号，仅用于完成记录。
+    bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
     std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
@@ -969,6 +988,9 @@ public:
                                     std::move(sum));
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
+            const char *completion = std::getenv("WEAVEINFER_QWEN35_COMPLETION_TRACE");
+            completionRank = p.parallel.rank;
+            traceCompletion = completion && std::string(completion) == "1";
             if (traceLayers) {
                 std::string order;
                 for (int i = 0; i < q->block_cnt; ++i) order += q->IsLinearAttentionLayer(i) ? 'L' : 'F';
@@ -1091,6 +1113,7 @@ public:
             return Completion<BeginInfo>(ExecutorError{code, Scope::Request, why, p.key});
         };
         if (!model || isolated) return reject(Code::NOT_READY, "model unavailable");
+        if (tail) return reject(Code::BUSY, "batch in flight");
         if (p.retryPrefix) {
             const auto it = active.find(p.key.uuid);
             if (it == active.end() || !(it->second->params.key == p.key) || !prefixes ||
@@ -1327,10 +1350,11 @@ private:
      * @param scores 本卡紧凑的 FP32 词表分片。单行直接使用模型输出，多行按采样顺序存放。
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
-     * @return 本项已完成范围及新增页数。提交后出错时隔离本卡，不继续执行后续项。
+     * @param pending 仅最后一段可借用执行器保留的缓冲区。诊断和中间段须在本次调用内完成。
+     * @return 已完成范围及新增页数，空表示交由原线程跟踪完成。提交后出错时隔离本卡。
      */
-    Result<ItemProgress> RunItem(Request &req, const BatchItem &item, Data &scores,
-                                 uint32_t row, uint32_t rows) {
+    std::optional<Result<ItemProgress>> RunItem(Request &req, const BatchItem &item, Data &scores,
+                                                uint32_t row, uint32_t rows, ForwardTail *pending) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
         const bool sample = item.sampleStep.has_value();
@@ -1339,8 +1363,12 @@ private:
         std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
 
+        if (pending) {
+            pending->segment = item;
+            pending->segmentPages = before;
+        }
         Data temporary;
-        Data &logits = (sample && rows == 1) ? scores : temporary;
+        Data &logits = (sample && rows == 1) ? scores : (pending ? pending->scratch : temporary);
         std::unique_ptr<qwen35::KVProbe> probe;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
         std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
@@ -1393,7 +1421,7 @@ private:
                 };
             }
 
-            req.position.Update(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
+            req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
                 model->ForwardProcessTokens(ids, item.start, req.cache, logits, !sample, &trace, item.decodeToken);
                 trace.progress = nullptr;
@@ -1413,6 +1441,7 @@ private:
                                         cudaStreamPerThread) != cudaSuccess)
                         throw std::runtime_error("cannot assemble batch logits");
                 }
+                if (pending) return;
                 if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
                     throw std::runtime_error("CUDA forward failure");
                 embedding->Check();
@@ -1466,6 +1495,8 @@ private:
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(tracePath(releaseTraceDir, "initial"), req, ids);
             });
+            if (pending) return std::nullopt;
+            req.position.Confirm(end);
             if (prefixes) PublishPrefix(req, item, before);
         } catch (const std::exception &e) {
             return Isolate(req, item, failureCode, e.what());
@@ -1494,12 +1525,13 @@ private:
      * @param scores 本批结果缓冲区，只有原区间末尾可以产生采样行。
      * @param row 当前采样行。
      * @param rows 本批总采样行数。
-     * @return 原区间的总进度。任一子段失败时不提交不完整的进度。
+     * @param pending 整批末项的在途记录，跨快照边界时只传给最后一段。
+     * @return 原区间的总进度。末段尚未确认时返回空，任一子段失败时不发布部分进度。
      */
-    Result<ItemProgress> RunRange(Request &req, const BatchItem &item, Data &scores,
-                                  uint32_t row, uint32_t rows) {
+    std::optional<Result<ItemProgress>> RunRange(Request &req, const BatchItem &item, Data &scores,
+                                                 uint32_t row, uint32_t rows, ForwardTail *pending) {
         if (!prefixes || item.phase != Phase::Prefill)
-            return RunItem(req, item, scores, row, rows);
+            return RunItem(req, item, scores, row, rows, pending);
 
         const auto before = req.pages.size();
         const auto end = item.start + item.count;
@@ -1508,14 +1540,72 @@ private:
             segment.count = hicache::ChunkLimit(int(segment.start), int(end - segment.start), int(policy.interval));
             const bool last = segment.start + segment.count == end;
             segment.sampleStep = last ? item.sampleStep : std::nullopt;
-            auto result = RunItem(req, segment, scores, row, rows);
-            if (auto *error = std::get_if<ExecutorError>(&result)) return *error;
+            auto result = RunItem(req, segment, scores, row, rows, last ? pending : nullptr);
+            if (!result || std::holds_alternative<ExecutorError>(*result)) return result;
             segment.start += segment.count;
             segment.offset += segment.count;
         }
         ItemProgress progress{item.start, item.count, {req.pages.size() - before, 0, 0}, {}, std::nullopt};
         if (item.sampleStep) progress.logitsRow = row;
         return progress;
+    }
+
+    /**
+     * 在提交线程检查最后一段，未完成时不读取设备结果、不发布页数和采样行。
+     * @param report 已完成的前序项，末段完成时合并调度原区间后一次性移出。
+     * @return 仍在计算时为空。提交后的任何故障都隔离实例，禁止重放。
+     */
+    std::optional<Result<BatchReport>> PollTail(BatchReport &report) {
+        if (!tail || isolated || tail->thread != std::this_thread::get_id()) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "invalid forward completion owner"};
+        }
+        const auto &item = tail->segment;
+        const auto found = Lookup(item.key);
+        const auto *ptr = std::get_if<Request *>(&found);
+        if (!ptr || (*ptr)->handle != item.context || (*ptr)->position.Confirmed() != item.start ||
+            (item.sampleStep && *item.sampleStep != (*ptr)->nextStep)) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "stale forward completion", item.key};
+        }
+
+        auto &req = **ptr;
+        const auto status = cudaStreamQuery(cudaStreamPerThread);
+        if (status == cudaErrorNotReady) {
+            tail->waited = true;
+            return std::nullopt;
+        }
+        if (status != cudaSuccess)
+            return Isolate(req, item, Code::COMPUTE_FAILED, cudaGetErrorString(status));
+
+        const auto end = item.start + item.count;
+        Code failure = Code::COMPUTE_FAILED;
+        try {
+            embedding->Check();
+            failure = Code::RESOURCE_UNKNOWN;
+            if (!CacheReady(req, end)) throw std::runtime_error("inconsistent hybrid cache layout or progress");
+            req.position.Confirm(end);
+            if (prefixes) PublishPrefix(req, item, tail->segmentPages);
+
+            ItemProgress progress{tail->start, end - tail->start,
+                                  {req.pages.size() - tail->initialPages, 0, 0}, {}, std::nullopt};
+            if (item.sampleStep) progress.logitsRow = tail->row;
+            report.items.emplace_back(item.key, std::move(progress));
+            report.readyPages = ReadyPages();
+            if (item.sampleStep) ++req.nextStep;
+            if (traceCompletion)
+                std::fprintf(stderr, "QWEN35_COMPLETED %u %llu %llu %u %u %u %d\n", completionRank,
+                             static_cast<unsigned long long>(req.handle),
+                             static_cast<unsigned long long>(item.key.generation), tail->start, item.start, end,
+                             int(tail->waited));
+        } catch (const std::exception &e) {
+            return Isolate(req, item, failure, e.what());
+        } catch (...) {
+            return Isolate(req, item, Code::RESOURCE_UNKNOWN, "unknown Qwen3.5 completion failure");
+        }
+
+        tail.reset();
+        return std::move(report);
     }
 
     /**
@@ -1589,6 +1679,7 @@ public:
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+        if (tail) return ExecutorError{Code::BUSY, Scope::Batch, "batch in flight"};
         if (input.release) {
             if (!input.items.empty() || input.localTokens || input.uncachedPosition ||
                 input.tokens.data || input.tokens.bytes || input.tokens.wait ||
@@ -1651,23 +1742,39 @@ public:
         BatchReport report;
         report.items.reserve(requests.size());
         auto scores = std::make_shared<Data>(DataType::FLOAT32);
+        // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
+        const bool defer = !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
+                           kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
+                           indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
         uint32_t row = 0;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &item = input.items[i];
-            auto result = RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()));
-            if (auto *error = std::get_if<ExecutorError>(&result))
+            if (defer && i + 1 == requests.size()) {
+                tail.emplace();
+                tail->start = item.start;
+                tail->initialPages = requests[i]->pages.size();
+                tail->row = row;
+                tail->scores = scores;
+            }
+            auto result = RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()), tail ? &*tail : nullptr);
+            if (!result) break;
+            if (auto *error = std::get_if<ExecutorError>(&*result))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
-            report.items.emplace_back(item.key, std::move(result));
+            report.items.emplace_back(item.key, std::move(*result));
             if (item.sampleStep) ++row;
         }
 
-        report.readyPages = ReadyPages();
         std::optional<LogitsView> view;
         if (!rows.empty()) {
             const auto vocab = plan.vocabCount;
             DeviceBuffer buffer{std::shared_ptr<const void>(scores, scores->cudaData), sizeof(float) * vocab * rows.size(), {}};
             view = LogitsView{std::move(buffer), vocab, plan.vocabBegin, vocab, std::move(rows)};
         }
+        if (tail) {
+            auto poll = [this, report = std::move(report)]() mutable { return PollTail(report); };
+            return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(poll))};
+        }
+        report.readyPages = ReadyPages();
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(report))};
     }
 
@@ -1680,6 +1787,8 @@ public:
         if (p.reason == FinishReason::NONE)
             return Completion<ReleaseInfo>(ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "missing reason", p.key});
         if (auto prior = released.Find(p.key)) return Completion<ReleaseInfo>(prior->info);
+        if (tail && !isolated)
+            return Completion<ReleaseInfo>(ExecutorError{Code::BUSY, Scope::Worker, "batch in flight", p.key});
         if (isolated || std::holds_alternative<ExecutorError>(Lookup(p.key)))
             return Completion<ReleaseInfo>(ReleaseAllocation(p.key, p.reason, std::nullopt));
 
@@ -1704,6 +1813,8 @@ public:
         }
 
         return Completion<ReleaseInfo>([this, p, fence]() -> std::optional<Result<ReleaseInfo>> {
+            // 旧请求的归还会遍历共享页池，末段确认前不能用半更新的页表核销。
+            if (tail && !isolated) return std::nullopt;
             const auto ready = cudaEventQuery(fence->event);
             if (ready == cudaErrorNotReady) return std::nullopt;
             if (ready != cudaSuccess) {
@@ -1718,6 +1829,7 @@ public:
     /** 查询本卡已确认的位置和占用，不触发计算。 */
     Result<StateSnapshot> QueryState(const StateQuery &p) const override {
         if (isolated) return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache"};
+        if (tail) return ExecutorError{Code::BUSY, Scope::Worker, "batch in flight"};
         StateSnapshot snapshot{model != nullptr, std::nullopt, std::nullopt};
         if (p.cacheStorage && p.scope != QueryScope::Resources)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "expected worker storage query"};
@@ -1746,6 +1858,7 @@ public:
     /** 整库清理只撤销可复用索引和快照，活动请求持有的完整页与私有状态仍可续算。 */
     Result<ClearInfo> ClearCache(const ClearParams &p) override {
         if (isolated) return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "isolated Qwen3.5 cache"};
+        if (tail) return ExecutorError{Code::BUSY, Scope::Worker, "batch in flight"};
         if (!std::holds_alternative<AllPrefixes>(p.scope))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "prefix selection disabled"};
         if (!prefixes) return ClearInfo{0, 0, Usage().pages};
@@ -1792,6 +1905,7 @@ public:
         evictSnapshot = 0;
         expireClaim = 0;
         traceLayers = false;
+        traceCompletion = false;
         ClearAllPagedCacheManagers();
         released.Clear();
         return Done{};

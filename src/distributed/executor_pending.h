@@ -5,6 +5,7 @@
 
 #include <cerrno>
 #include <poll.h>
+#include <time.h>
 
 namespace weaveinfer::distributed::sync_worker {
 
@@ -82,7 +83,13 @@ std::vector<uint8_t> DriveExecution(int fd, protocol::PendingReply &previous, Ta
         progress();
         // 后继帧可能只到达一部分。按固定间隔非阻塞窥读，避免对半帧持续触发可读事件。
         pollfd item{fd, short(previous.Pending() ? POLLOUT : 0), 0};
+#if defined(__linux__) && defined(_GNU_SOURCE)
+        // 仅在非阻塞探测仍未完成时短暂休眠，避免每个 Decode 步都按整毫秒等待。
+        constexpr timespec pause{0, 50000};
+        const auto ready = ppoll(&item, 1, &pause, nullptr);
+#else
         const auto ready = poll(&item, 1, 1);
+#endif
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0 || (item.revents & (POLLERR | POLLHUP | POLLNVAL)))
             throw std::runtime_error("executor monitor disconnected");

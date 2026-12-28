@@ -1,5 +1,6 @@
 #include "distributed/qwen3_generation.h"
 #include "distributed/startup_schedule.h"
+#include "distributed/worker_recovery.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
@@ -308,25 +309,24 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
  * @param group 已加载模型的进程组；退出时卸载并停止。
  * @param executor 常驻公共生成会话，持有最近一次的资源确认。
  * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
- * @param endpoint 独立控制通道，id 必须从 1 开始连续递增。
+ * @param socket 当前协调器独占的服务通信线程，重建时保留命令序号、收发队列和取消标记。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
- * @param cancellation 兼容旧客户端的取消数据报通道，新客户端按序号及 UUID 发送取消帧。
+ * @param rebuilt 已完成空闲组重建时只发送新组就绪事件，不重复初始握手。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
-           SessionEndpoint &endpoint, bool trace, Json::object &report, SessionEndpoint *cancellation) {
-    ServiceIO socket(endpoint.Descriptor(), cancellation ? cancellation->Descriptor() : -1);
+           ServiceIO &socket, bool trace, Json::object &report, bool rebuilt) {
     group.WatchFailure(socket.NewGroupWatch());
     auto ready = report;
-    ready["event"] = "ready";
+    ready["event"] = rebuilt ? "worker_group_ready" : "ready";
     ready["protocol"] = 1;
     ready["session_multiplex"] = 1;
     ready["status"] = "PASS";
     ready["model_load_count"] = 1;
     ready["cache"] = EmptyCache(executor, legacy);
     if (legacy) ready["graph"] = GraphState(legacy->States());
-    ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
+    ready["cancellation"] = socket.HasCancelChannel() ? "request_id_datagram" : "none";
     ready["token_events"] = true;
     if (const auto limit = executor.ResidentLimit(); limit.pages) {
         if (!legacy) {
@@ -579,6 +579,7 @@ int main(int argc, char **argv) {
                 key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
+                key != "--worker-restart-limit" && key != "--worker-restart-interval-ms" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
@@ -643,6 +644,26 @@ int main(int argc, char **argv) {
         if (batch > int32_t(kMaxLocalRequests))
             throw std::invalid_argument("--max_batch exceeds replica request slot capacity");
 
+        auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
+            if (!args.count(key)) return;
+            const auto &value = args.at(key);
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, target);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
+                throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
+        };
+        uint32_t restartLimit = 0, restartInterval = 0;
+        if (args.count("--worker-restart-limit") || args.count("--worker-restart-interval-ms")) {
+            if (!session || !args.count("--model-type") || !args.count("--worker-restart-limit") ||
+                !args.count("--worker-restart-interval-ms"))
+                throw std::invalid_argument("worker restart requires a resident executor and both restart options");
+            readLimit("--worker-restart-limit", 1, restartLimit);
+            readLimit("--worker-restart-interval-ms", 0, restartInterval);
+            report["worker_epoch"] = 0;
+            report["worker_restart_limit"] = int(restartLimit);
+            report["worker_restart_interval_ms"] = int(restartInterval);
+        }
+
         AdmissionPolicy admission;
         if (args.count("--scheduling-policy") || args.count("--admission-lookahead") || args.count("--waiting-protection-ms")) {
             if (!session || !args.count("--model-type"))
@@ -652,14 +673,6 @@ int main(int argc, char **argv) {
                 if (name != "fcfs" && name != "priority") throw std::invalid_argument("invalid --scheduling-policy");
                 admission.priority = name == "priority";
             }
-            auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
-                if (!args.count(key)) return;
-                const auto &value = args.at(key);
-                const auto end = value.data() + value.size();
-                const auto parsed = std::from_chars(value.data(), end, target);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
-                    throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
-            };
             readLimit("--admission-lookahead", 0, admission.lookahead);
             readLimit("--waiting-protection-ms", 1, admission.protectionMs);
         }
@@ -747,6 +760,8 @@ int main(int argc, char **argv) {
             return hardware;
         };
         auto hardware = describeWorkers();
+        ScheduleCandidate accepted{};
+        uint32_t acceptedChunk = 0;
         const auto model = fs::absolute(args.at("--model")).string();
         if (args.count("--model-type")) {
             const auto original = hardware;
@@ -791,6 +806,7 @@ int main(int argc, char **argv) {
                     report["startup_attempts"] = attempts;
                     throw;
                 }
+                acceptedChunk = chunkLimit;
                 attempt["status"] = "ready";
                 attempts.push_back(attempt);
                 report["startup_attempts"] = attempts;
@@ -805,7 +821,7 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("changed GPU during warmup retry at rank " + std::to_string(rank));
                 }
             };
-            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+            accepted = SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
 
             auto featureList = [](const FeatureSet &features) {
                 Json::array values;
@@ -832,11 +848,65 @@ int main(int argc, char **argv) {
             resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");
         }
 
-        auto &executor = *resident;
         auto *legacy = compatibility.get();
         if (session) {
-            Serve(group, executor, legacy, *session, trace, report, cancellation.get());
+            ServiceIO socket(session->Descriptor(), cancellation ? cancellation->Descriptor() : -1);
+            WorkerRebuilds recovery(options, restartLimit, restartInterval);
+            if (restartLimit) report["initial_workers"] = report.at("workers");
+            for (;;) {
+                try {
+                    Serve(group, *resident, legacy, socket, trace, report, recovery.Attempts() != 0);
+                    break;
+                } catch (const IdleGroupFailure &) {
+                    if (!restartLimit || legacy || !socket.Connected()) throw;
+                }
+
+                // 只有服务线程尚未取走下一条命令时才到这里。旧组不再执行任何查询、卸载或请求。
+                if (resident->NextWaiting()) throw std::logic_error("worker recovery would lose waiting requests");
+                resident->RequireIdle();
+                socket.Write(Json::object{{"event", "worker_group_unavailable"},
+                    {"worker_epoch", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
+                    {"reason", group.LastError()}});
+                const auto reload = [&] {
+                    const auto next = describeWorkers();
+                    for (size_t i = 0; i < hardware.size(); ++i) {
+                        const auto &a = hardware[i];
+                        const auto &b = next[i];
+                        if (a.deviceName != b.deviceName || a.deviceTotal != b.deviceTotal ||
+                            a.cudaRuntimeVersion != b.cudaRuntimeVersion || a.ncclVersion != b.ncclVersion)
+                            throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
+                    }
+                    auto replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
+                        acceptedChunk, utilization, accepted, admission, prefix);
+                    replacement->RequireIdle();
+                    if (replacement->RankFeatures() != resident->RankFeatures() ||
+                        replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
+                        throw std::runtime_error("replacement worker capabilities changed");
+                    for (size_t i = 0; i < next.size(); ++i)
+                        if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
+                            throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
+                    resident = std::move(replacement);
+                };
+                try {
+                    recovery.Restore(group, [&](auto delay) { return socket.WaitRebuild(delay); }, reload,
+                        [&](uint32_t attempt, const std::string &reason) {
+                            std::cerr << "WEAVEINFER_WORKER_REBUILD_FAILED " << attempt << " " << reason << std::endl;
+                        });
+                } catch (const std::exception &error) {
+                    report["worker_rebuild_error"] = error.what();
+                    report["worker_attempts"] = int(recovery.Attempts());
+                    if (socket.Connected()) {
+                        socket.Write(Json::object{{"event", "worker_group_failed"},
+                            {"worker_attempts", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
+                            {"reason", error.what()}});
+                        socket.Finish();
+                    }
+                    throw;
+                }
+                report["worker_epoch"] = int(recovery.Attempts());
+            }
         } else {
+            auto &executor = *resident;
             Generate(executor, legacy, "", request, trace, report);
             executor.Unload();
             report["cache_after_unload"] = EmptyCache(executor, legacy);

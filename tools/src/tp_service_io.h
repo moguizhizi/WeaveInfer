@@ -54,6 +54,11 @@ public:
     int Descriptor() const { return fd; }
 };
 
+/** 仅在控制线程空闲且未取走下一条指令时抛出，不能用于重放在途计算。 */
+struct IdleGroupFailure final : std::runtime_error {
+    IdleGroupFailure() : std::runtime_error("worker group failed while awaiting service request") {}
+};
+
 /**
  * 常驻协调进程的服务通信线程。独占 Python 控制流与兼容取消通道，只负责消息交接。
  * 请求状态、资源和调度决策仍归控制线程。每帧为网络序 uint32 长度和 UTF-8 JSON。
@@ -351,7 +356,7 @@ public:
         available.wait(lock, [&] { return failure || eof || lost() || !incoming.empty(); });
         Check();
         if (eof) return false;
-        if (lost()) throw std::runtime_error("worker group failed while awaiting service request");
+        if (lost()) throw IdleGroupFailure();
         message = std::move(incoming.front());
         incoming.pop_front();
         return true;
@@ -402,6 +407,9 @@ public:
     /** 返回内部通知描述符，Worker 通信线程只监听，本函数不转移所有权。 */
     int Interrupt() const { return interrupt; }
 
+    /** 是否保留兼容客户端的取消数据报通道，进程组更新不改变服务连接。 */
+    bool HasCancelChannel() const { return legacyCancel >= 0; }
+
     /** 按原命令查询取消，消费唤醒计数不会移除其他请求的取消标记。 */
     bool Cancelled(uint32_t id) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -409,6 +417,16 @@ public:
         Check();
         if (eof) throw std::runtime_error("session client disconnected");
         return active.at(id).cancelled;
+    }
+
+    /**
+     * 回收旧组后的有界间隔等待，服务线程继续接收消息，不占用其他副本的交接锁。
+     * @param delay 本次重新建组前的等待时长，零表示只检查连接和关闭状态。
+     * @return 仅在客户端仍连接且未关闭服务时允许重新创建 Worker。
+     */
+    bool WaitRebuild(std::chrono::milliseconds delay) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return !available.wait_for(lock, delay, [&] { return failure || eof || shutdown; });
     }
 
     /** 通信协议损坏或客户端已离开时不可复用会话。 */

@@ -555,9 +555,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L13g](#tp-04l13g) | [共享预算主机控制流](../docs/tp/IMPLEMENTATION_PLAN.md#generation-budget) | 10 项 C++ 主机用例已编写 | 待编译与运行 | 未验收 | 核对各维不足、首块仅扣一次、撤回与实际生成 |
 | [TP-04L13h](#tp-04l13h) | [单卡提交预算与实际批次一致](../docs/tp/IMPLEMENTATION_PLAN.md#generation-budget) | 已接混排及并发 Decode 生成回归 | 待编译及 GPU 验证 | 未验收 | 对照提交前余量和已确认的多请求帧 |
 | [TP-04L14](#tp-04l14) | [8.3.2 每轮 Token 预算配置入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-option) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 核对启动参数独立传入调度器，不覆盖并发上限或 Prefill 分块大小 |
-| [TP-04L15a](#tp-04l15a) | [8.5.1 进程端新增 KV 页数计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按本轮追加量和独占尾页可写余量核对页数，覆盖首次计算、跨页和分块缩小 |
-| [TP-04L15b](#tp-04l15b) | [8.5.1 进程端逐池汇总需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已确认，待实现 | 待验证 | 未验收 | 按卡、层及 K/V 页池分别汇总逐请求取整后的需求 |
-| [TP-04L15c](#tp-04l15c) | [8.5.1 进程端前缀页需求计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已确认，待实现 | 待验证 | 未验收 | 已驻留且直接复用的完整页不重复计入，回载新占的目标页只计一次 |
+| [TP-04L15a](#tp-04l15a) | [8.5.1 进程端新增 KV 页数计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 调度和 Worker 已共用[完整历史追加规则](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-demand) | 待验证 | 未验收 | 按本轮追加量和独占尾页可写余量核对页数，覆盖首次计算、跨页和分块缩小 |
+| [TP-04L15b](#tp-04l15b) | [8.5.1 进程端逐池汇总需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 稠密同规格池已接独占及前缀两条预检路径，异构池待接 | 待验证 | 未验收 | 按卡、层及 K/V 页池分别汇总逐请求取整后的需求 |
+| [TP-04L15b1](#tp-04l15b1) | KV 追加与回载模拟报告 | Python | 26/26 | 验收成功 | 仅覆盖合成记录判定 |
+| [TP-04L15b2](#tp-04l15b2) | 本卡追加预检与主机需求核算 | C++ 检查器已接 | 待编译运行 | 未验收 | 16 项，核对实际页池余量及异常路径 |
+| [TP-04L15c](#tp-04l15c) | [8.5.1 进程端前缀页需求计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已接显存复用、主机回载与后续追加计数，实际传输待验 | 待验证 | 未验收 | 已驻留且直接复用的完整页不重复计入，回载新占的目标页只计一次 |
 | [TP-04L16](#tp-04l16) | [8.5.2 KV 页分配策略 · Prefill 逐轮分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对仅按本轮实际分块补页，保留已有有效页，不提前占齐整个输入所需页 |
 | [TP-04L16a](#tp-04l16a) | [8.5.2 Decode 按需补页](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对尾页余量足够时不取新页，跨页时只补足缺口 |
 | [TP-04L16b](#tp-04l16b) | [运行中请求的 KV 增长预留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-growth-reservation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按下一次计算的实际缺口逐池预留，核对跨页、重算、解除和转为实际占用时不重复扣减 |
@@ -620,9 +622,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L21n1](#tp-04l21n1) | 常驻页增长失败的会话回执 | Python 正式会话与模拟协调器 | 15/15 通过 | 验收成功 | 仅覆盖回执核实、流式进度、会话复用及错误隔离，不含 C++ 判定与 GPU 生成 |
 | [TP-04L22a](#tp-04l22a) | [8.7.1 最低 KV 驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡按实际输入核算，待验证 | 待验证 | 未验收 | 按完成 Prefill 并得到首个输出所需的页数核算，不计入全部最大生成量 |
 | [TP-04L22b](#tp-04l22b) | [8.7.1 分块 Prefill 的累计页需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 稠密单卡按完整历史计算，待验证 | 待验证 | 未验收 | 调整分块大小只改变每轮追加量，完整历史常驻时按完整输入核算 |
-| [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
+| [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 稠密路径完整输入查上限，按实际共享引用扣除重复占用 | 待验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
 | [TP-04L22d](#tp-04l22d) | [8.7.1 执行方式对最低驻留量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 按实际支持的滑动窗口或分层计算能力核算 |
-| [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已确认进程端设计，待实现 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
+| [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 同规格池按卡内最小值逐卡比较，异构需求待接 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
 | [TP-04L22f](#tp-04l22f) | [8.7.1 模型特有状态单独核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独核算模型状态槽及各池 KV 页 | 待验证 | 未验收 | 卷积历史与递归状态单独计入模型特有资源预算 |
 | [TP-04L22g](#tp-04l22g) | [8.7.1 上下文长度独立校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独检查服务上下文，待验证 | 待验证 | 未验收 | 最低 KV 页检查与上下文长度限制分别生效 |
 | [TP-04L23](#tp-04l23) | [8.7.2 副本最大可用 KV 页容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 稠密同规格池已接[逐卡容量快照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity)，正式多卡待接 | 待验证 | 未验收 | 分别维护立即可用容量、回收后可用容量与单个请求可使用的上限 |
@@ -2981,6 +2983,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l15b"></a>
 
 **TP-04L15b｜进程端逐池汇总需求**　同一卡同一页池内，两个没有可写尾页的请求各追加 1 个 Token，预计合计需要 2 个新页。逐卡核对各层 K、V 页池的独立需求，不能跨请求共用独占余量或跨池抵扣。
+
+<a id="tp-04l15b1"></a>
+
+**TP-04L15b1｜KV 追加模拟报告**　后台 --kv-demand-only --fixtures-only 在 20261228T102514Z_kv_demand_fb3fef83 核对 16 项预期记录及 10 项损坏记录。
+
+<a id="tp-04l15b2"></a>
+
+**TP-04L15b2｜本卡追加预检**　[主机检查器](../test/distributed/worker_kv_room_check.cpp)直接调用正式的新增页计算和预检。两个请求分别跨页应各领一页。最后一个 V 池不足或页面受传输保护时，其他池空闲页不得减少。完整页回载计数通过计划对象检查，不包含设备传输。
 
 <a id="tp-04l15c"></a>
 

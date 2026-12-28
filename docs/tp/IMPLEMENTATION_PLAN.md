@@ -2251,3 +2251,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)按层计划列出需要 K、V 的全注意力层。初次建池和按启动预算调整页数后，[C++ 容量核对](../../src/distributed/startup_cache.h)逐层检查两池的标识、页数与存储字节数。缺池、重复、层号不符或任一池不足时加载失败。当前稠密执行器另要求池的物理页数和页号分配顺序一致。
 - 对同规格、同需求的池，本卡仅上报各池可用上限的最小值。仅扣除仍计入物理页数的固定不可用页。稠密路径目前池内固定页为零。运行中占用、可淘汰页和下一步增长预留只改变当轮预算。[C++ 副本调度器](../../include/distributed/generation_budget.h)继续复用加载时各卡的上限。异构需求需另传逐池数据。
 - [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)的 --kv-inventory-only 通过 [Python](../../test/distributed/run_kv_inventory.py)核验回执。--fixtures-only 只检查合成报告。已有产物路径调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)，比较含 20 页固定保留的 1000 页与预先扣除后的 980 页，并检查四卡最小容量和临时无可用页的边界。见 [TP-04L23a](../../project/TODO.md#tp-04l23a)。
+
+<a id="tp-kv-demand"></a>
+
+### 7.71 同规格 KV 池逐请求计算追加量
+
+1. [C++ 页需求](../../include/distributed/kv_page_demand.h)由[调度预算](../../include/distributed/generation_budget.h)和[稠密执行器](../../src/distributed/qwen35_executor.cpp)共用。按每个请求追加前后的完整历史页数之差求新增页数，再在本卡求和。当前每层 K、V 均需相同的增量。已持有页数必须与本代进度吻合，未满尾页不能标为只读共享。拒绝的输入不参与追加量计算。
+2. [C++ 页池预检](../../src/distributed/worker_prefix.h)在前向前只读核对所有池空闲页号及领取顺序。禁用前缀时仅使用空闲页。开启前缀时复用原来的安全淘汰和传输保护。任一池不足不能从另一池借用。只写独占尾页时无需领页。各卡本地检查，不增加全组查询。
+3. [C++ 分层回载](../../src/distributed/worker_host_prefix.h)从共同恢复页数中扣除本卡直接复用部分，实际领取和跟踪记录使用同一数量。每页 128 个位置，恢复 32 页、追加 2048 个位置，直接复用时新取 16 页。已有 12 页时先回载 20 页，再追加 16 页。无论命中多少，输入 8192 个位置的最低完整驻留量都为 64 页。以上长度用于页数试算，未扩大当前正式入口的上下文上限。
+4. [Bash](../../test/distributed/launch_qwen35_process.sh)的 --kv-demand-only 配合 --fixtures-only 检查 [Python 报告判定](../../test/distributed/run_kv_demand.py)。[C++ 主机用例](../../test/distributed/worker_kv_room_check.cpp)使用已有检查器，覆盖逐请求取整、两层四池、只读页与回载计数。正式设备分配与生成另验。见 [TP-04L15b](../../project/TODO.md#tp-04l15b)。

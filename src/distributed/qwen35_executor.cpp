@@ -311,6 +311,7 @@ class DenseExecutor final : public IModelExecutor {
     static constexpr uint32_t kSnapshotLimit = 8;
     static constexpr uint32_t kRequestLimit = 4;
     std::unique_ptr<Prefixes> prefixes; ///< 本模型实例的本卡索引，销毁必须早于页池。
+    std::function<void(uint8_t *, size_t)> intersectPrefixes; ///< 仅启用前缀的多卡实例借用，随模型卸载清空。
     qwen35::SnapshotPolicy policy;      ///< 在本次模型加载时按实际页长确定，禁用缓存时不使用。
 
     /** 与本次分配绑定的缓存和进度。销毁时由 ResponseContext 解除分页缓存引用。 */
@@ -600,8 +601,12 @@ class DenseExecutor final : public IModelExecutor {
         auto fits = [&](const std::vector<int> &pages) {
             return pages.size() - SharedPages(pages) <= req.params.restore->pageBudget;
         };
-        const auto *hit = prefixes->Find(*req.params.input, maximum, fits,
-                                         [&](const Layers &layers) { return ValidLinear(layers); });
+        // 使用固定的逻辑页上限。各卡页池容量、快照集合或活动引用数可能不同。
+        const auto positions = prefixes->Candidates<kServicePositions / 128>(
+            *req.params.input, maximum, fits, [&](const Layers &layers) { return ValidLinear(layers); });
+        const auto *hit = positions.Select([&](auto &flags) {
+            if (intersectPrefixes) intersectPrefixes(flags.data(), flags.size());
+        });
         if (!hit) return;
         auto &layers = req.cache.pastKeyValues;
         std::vector<Data *> targets;
@@ -682,7 +687,7 @@ public:
         if (!p.parallel.world || p.parallel.rank >= p.parallel.world || (p.parallel.world > 1 && !comm) ||
             p.modelType != "qwen3_5" ||
             p.options.precision != "float16" || p.options.graph ||
-            (p.options.prefixCache && p.parallel.world != 1) ||
+            (p.options.prefixCache && p.parallel.world > 1 && !p.options.intersectPrefixes) ||
             (!p.options.prefixCache && (p.options.snapshotTokens || p.options.snapshotPages)) ||
             p.options.pageSize != 128 || p.limits.pages != kServicePositions / 128 ||
             !p.limits.slots || p.limits.slots > p.limits.pages || p.options.prefillLimit > kServicePositions ||
@@ -837,6 +842,7 @@ public:
                     for (bool key : {true, false}) pools.push_back(q->GetPagedKVCacheManager(i, key));
                 }
                 prefixes = std::make_unique<Prefixes>(std::move(pools), policy.page, kSnapshotLimit, kRequestLimit);
+                if (next.world > 1) intersectPrefixes = p.options.intersectPrefixes;
             }
             plan = info;
             embedding = std::move(lookup);
@@ -1400,6 +1406,7 @@ public:
         if (cudaDeviceSynchronize() != cudaSuccess)
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed"};
         prefixes.reset();
+        intersectPrefixes = {};
         model = nullptr;
         owner.reset();
         embedding.reset();

@@ -138,6 +138,9 @@ struct RuntimeOptions {
     std::function<void(const WarmupMemory &)> recordWarmup{};
     uint32_t snapshotTokens{}; ///< 前缀快照间隔，非零时必须对齐整页。零保留按页配置的首次快照规则。
     uint32_t snapshotPages{};  ///< 按页间隔，与 Token 方式互斥。均为零时使用模型默认间隔。
+    /// 多卡启用前缀时由本地 Worker 提供。模型加载至卸载期间，仅在请求初始化时同步求交集。
+    /// 入参是按页排列的主机 0/1 标记和组内固定长度。原地返回，通信失败抛出异常，不跨进程传递。
+    std::function<void(uint8_t *, size_t)> intersectPrefixes{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

@@ -2,6 +2,7 @@
 #include "executor_protocol.h"
 #include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
+#include "worker_collective.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -176,6 +177,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 params.options.snapshotTokens = cmd.prefix->tokens;
                 params.options.snapshotPages = cmd.prefix->pages;
                 params.required.push_back("prefix_cache");
+                if (parallel.world > 1) {
+                    // 只捕获长寿命的 Worker。初始化与逐行采样串行，采样返回前已完成通信区消费。
+                    params.options.intersectPrefixes = [this](uint8_t *flags, size_t count) {
+                        if (!gathered || !vocabulary) throw std::logic_error("missing TP prefix workspace");
+                        IntersectPrefixPositions(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
+                    };
+                }
             }
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 sampling = group.Samples() ? PlanSampling(sample.vocab) : SamplingWorkspace{sample.vocab};

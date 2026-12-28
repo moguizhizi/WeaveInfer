@@ -38,7 +38,7 @@ private:
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
-    uint64_t gathered{};                         ///< 多卡单行汇总区的登记编号，单卡或已卸载时为零。
+    uint64_t gathered{};                         ///< 多卡单行汇总区编号。准入时可独占借作前缀协商区，单卡或卸载后为零。
     uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
     SamplingWorkspace sampling{};                ///< 本模型单行排序布局，仅接收的卡只保留词表长度。
     uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。

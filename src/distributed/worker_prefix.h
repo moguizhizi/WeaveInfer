@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fastllm.h"
+#include "prefix_positions.h"
 #include <algorithm>
 #include <cstdint>
 #include <list>
@@ -97,29 +98,31 @@ public:
     }
 
     /**
-     * 取得不超过上限的最长完整前缀。查找不增加页引用，调用方在下一次写页前须完成领取。
+     * 收集不超过上限的每个可恢复位置。查找不增加页引用，调用方在下一次写页前须完成领取。
+     * @tparam Pages 组内相同的最大逻辑页数。
      * @param input 本次不可变输入，至少保留最后一个位置计算下一步分数。
      * @param maximum 调度允许恢复的最大位置，单位 Token。
      * @param fits 按本次可领额度筛选，不修改未选中的条目。
      * @param valid 对整份模型状态进行只读布局检查。
      * @return 借用条目，下一次修改索引前有效。校验失败时继续尝试更短位置。
      */
-    template<class Fits, class Valid>
-    const Entry *Find(const std::vector<uint32_t> &input, size_t maximum, Fits fits, Valid valid) {
-        auto best = records.end();
+    template<size_t Pages, class Fits, class Valid>
+    PrefixPositions<Entry, Pages> Candidates(const std::vector<uint32_t> &input, size_t maximum,
+                                              Fits fits, Valid valid) {
+        PrefixPositions<Entry, Pages> available;
         for (auto it = records.begin(); it != records.end();) {
             const auto size = it->tokens.size();
-            if (size <= maximum && size < input.size() && (best == records.end() || size > best->tokens.size()) &&
+            if (size <= maximum && size < input.size() &&
                 std::equal(it->tokens.begin(), it->tokens.end(), input.begin())) {
                 if (!Resident(it->tokens, it->pages) || !valid(*it->state)) {
                     it = records.erase(it);
                     continue;
                 }
-                if (fits(it->pages)) best = it;
+                if (fits(it->pages)) available.Add(it->pages.size(), *it);
             }
             ++it;
         }
-        return best == records.end() ? nullptr : &*best;
+        return available;
     }
 
     /**

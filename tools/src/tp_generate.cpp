@@ -691,8 +691,7 @@ int main(int argc, char **argv) {
         }
         if (args.count("--model-type")) {
             if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
-                options.cudaGraph || (options.prefixCache && options.devices.size() != 1) ||
-                options.customAllReduce || maxTensorBytes ||
+                options.cudaGraph || options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
                 throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
             report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";

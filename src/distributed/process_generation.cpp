@@ -135,7 +135,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         (backend.ranks > 1 && backend.windowAsync) ||
         (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample)))
         throw std::invalid_argument("invalid generation batch capacity");
-    if (cache && (backend.ranks != 1 || backend.fusedPrefill || backend.residentPageTokens != 128 ||
+    if (cache && (backend.fusedPrefill || backend.residentPageTokens != 128 ||
                   !cache->Valid(backend.residentPageTokens)))
         throw std::invalid_argument("invalid generation prefix configuration");
     prefix = cache;

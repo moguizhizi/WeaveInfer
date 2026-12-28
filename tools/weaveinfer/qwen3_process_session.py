@@ -188,8 +188,8 @@ class Qwen3ProcessSession:
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
         if self._dense_qwen35 and (cuda_graph or custom_allreduce or
-                (prefix_cache and len(device_ids) > 1) or page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
-            raise ValueError("Qwen3.5 process requires FP16 Eager, page=128, tokens=2048, prefix cache only on TP1")
+                page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
+            raise ValueError("Qwen3.5 process requires FP16 Eager, page=128, tokens=2048")
         self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
         if (type(snapshot_pages) is not int or
                 (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or

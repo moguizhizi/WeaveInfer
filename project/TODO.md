@@ -336,13 +336,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B12b](#tp-04b12b) | 公共执行错误主机编解码 | 已补 C++ 主机检查器与后台入口 | 待编译运行 | 未验收 | 对照逐字段往返及拒绝原因 |
 | [TP-04B13](#tp-04b13) | [模型架构版本独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-version-isolation) | 已分别实现稠密 Qwen3 和 Qwen3.5 执行器 | 待验证 | 未验收 | 核对各版本适配器和执行器无跨版本专有代码依赖，公共层不按版本切换模型逻辑 |
 | [TP-04B14](#tp-04b14) | [同一架构不同规模的配置加载](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-version-isolation) | 设计已确认，已按配置解析文本层，其他规模待覆盖 | 待验证 | 未验收 | 核对同版本、同类型且仅参数规模不同的模型可使用同一套实现，各次加载的配置、权重和运行状态相互独立 |
-| [TP-04B15](#tp-04b15) | [同版本稠密模型与 MoE 模型独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-isolation) | 已独立实现 MoE 读取、模型绑定和稀疏前馈，待完整执行及注册 | 待验证 | 未验收 | 核对两类模型各有专用适配器和执行器，无相互依赖，不在共用执行器中按类型切换模型逻辑 |
+| [TP-04B15](#tp-04b15) | [同版本稠密模型与 MoE 模型独立实现](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-isolation) | 已独立实现 MoE 读取、绑定、缓存与整模型前向，待执行器注册 | 待验证 | 未验收 | 核对两类模型各有专用适配器和执行器，无相互依赖，不在共用执行器中按类型切换模型逻辑 |
 | [TP-04B15a](#tp-04b15a) | [MoE 层序及状态编号判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | Python 合成证据 | 29/29 模拟通过 | 验收成功 | 仅覆盖绑定记录及路由审计，含重复层序、错层、错状态和错误前馈分支 |
 | [TP-04B15b](#tp-04b15b) | [MoE 本卡模型与逐层设备绑定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-layers) | 已接专用 C++ 层计划和设备视图 | 待编译及 GPU 验证 | 未验收 | 核对真实设备权重、词表别名、各层绑定和每类状态下标 |
 | [TP-04B15c](#tp-04b15c) | [MoE 全注意力参考值和记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-full) | Python 标量参考与损坏证据 | 17/17 模拟通过 | 验收成功 | 仅验证请求隔离的参考计算、完整性检查与张量告警 |
 | [TP-04B15d](#tp-04b15d) | [MoE 单层分页全注意力](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-full) | 已接 C++ 位置表、CUDA C++ 计算和 cuBLAS 投影 | 待编译及 GPU 验证 | 未验收 | 核对各轮输出和完整有效 KV，覆盖跨页、分块、换序、逐步追加和位置缩放 |
 | [TP-04B15e](#tp-04b15e) | [MoE 线性注意力参考和状态判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-linear) | Python 独立递归与窗口对照 | 17/17 模拟通过 | 验收成功 | 仅验证标量参考、证据完整性和张量告警 |
 | [TP-04B15f](#tp-04b15f) | [MoE 单层线性注意力](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-linear) | 已接 CUDA C++ 卷积、门控递归及 cuBLAS 投影 | 待编译及 GPU 验证 | 未验收 | 核对每轮输出、完整窗口与递归矩阵，含零键、不同稳定项及分块换序 |
+| [TP-04B15g](#tp-04b15g) | [MoE 混合前向记录与独立参考](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-forward) | Python 逐请求参考和异常注入 | 17/17 模拟通过 | 验收成功 | 检查每轮有效行、分数记录、空闲卡和缓存进度的判读 |
+| [TP-04B15h](#tp-04b15h) | [MoE 多轮混合模型前向](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-forward) | 已接 CUDA C++ 层执行、cuBLAS 投影、NCCL 专家通信 | 待编译及 GPU 验证 | 未验收 | 核对每轮词表分数、缓存占用、无分数的分块与 EP1、EP2、EP4 空闲卡参与 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留原协议和采样路径 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
 | [TP-04B18](#tp-04b18) | Qwen3 使用公共协调流程 | 普通 TP 单次命令和常驻会话已接入，保留原控制帧和 CPU 采样 | 未编译 | 未验收 | 回归正式入口生成、采样、取消、收尾及故障反馈 |
@@ -381,10 +383,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4c2](#tp-04c4c2) | [MoE 主机读取及错误拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | 已实现独立 C++ 读取器和检查入口 | 待编译验证 | 未验收 | 逐卡核对专家和复制权重的源区间及完整字节，非法布局或超出单张量预算须拒绝 |
 | [TP-04C4c3](#tp-04c4c3) | [MoE 设备权重回读判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | Python 合成设备记录 | 16/16 模拟通过 | 验收成功 | 仅验证目标内容、布局、计费和绑定证据判读 |
 | [TP-04C4c4](#tp-04c4c4) | [MoE 单卡设备权重加载与卸载](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | 已接 C++ 设备权重库和 CUDA 回读检查 | 待编译及 GPU 验证 | 未验收 | 按 EP 身份逐一回读，核对完整设备矩阵、失败清理、释放及精确预算重载 |
-| [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已实现稀疏层路由及 NCCL 回传，待接入完整模型 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
+| [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已接入整模型前向，待正式服务验证 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4d1](#tp-04c4d1) | [专家回传记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | Python 合成证据 | 24/24 模拟通过 | 验收成功 | 仅验证位置、填充、故障判定和张量告警 |
 | [TP-04C4d2](#tp-04c4d2) | [单层专家路由与多进程回传](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | 已接 C++、CUDA C++、NCCL 单层实现和独立进程检查 | 待编译及 GPU 验证 | 未验收 | 核对 EP1、EP2、EP4 下本地与远端贡献、空闲卡、共享分支及数值故障 |
-| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接本卡缓存和独立稀疏层，待整模型联调 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
+| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接本卡缓存和整模型前向，待正式服务验证 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
 | [TP-04C4e1](#tp-04c4e1) | [MoE 归属记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | Python 合成记录 | 35/35 模拟通过 | 验收成功 | 仅核对缓存、层绑定和专家路由证据，含 6 种缓存损坏记录 |
 | [TP-04C4e2](#tp-04c4e2) | [MoE 本卡分配和专家通信前后缓存隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | 已接 C++ 页池与状态槽、CUDA 事件和设备检查 | 待编译及 GPU 验证 | 未验收 | 检查请求换序、跨页、失败冻结、旧代次拒绝和原卡回收 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
@@ -2169,6 +2171,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15f"></a>
 
 **TP-04B15f｜MoE 单层线性注意力**　[C++ 单层检查](../test/distributed/qwen35_moe_attention_check.cpp)在本卡绑定混合模型的线性注意力层。按每轮每个请求的有效顺序保存两个状态区并与参考值比较。实际多层混合前向归入 [TP-04B15](#tp-04b15)。
+
+<a id="tp-04b15g"></a>
+
+**TP-04B15g｜MoE 混合前向记录与独立参考**　20261228T172454Z_qwen35_moe_forward_073a71e5 由 [Python 参考](../test/distributed/run_qwen35_moe_forward.py)逐条执行小模型公式，核对 9 种计划、7 种功能故障和 1 种张量偏差的判定。全组空闲没有有效分数，张量比较记 SKIP。
+
+<a id="tp-04b15h"></a>
+
+**TP-04B15h｜MoE 多轮混合模型前向**　[多进程设备检查](../test/distributed/qwen35_moe_forward_check.cpp)记录每卡每轮的有效行、采样行、逻辑长度、剩余页数和完整词表分数。设备 Decode 编号由测试预置到独立槽。此项不覆盖真实采样和服务。
 
 <a id="tp-04b16"></a>
 

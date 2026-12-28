@@ -2704,3 +2704,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [本卡线性注意力](../../src/distributed/qwen35_moe_linear.cu)沿用本模型 C++ 批次位置表和 cuBLAS 投影。CUDA C++ 按通道推进因果卷积，窗口从旧到新保存未卷积的 QKV。每个键头共用一次归一化结果，按值头独立计算衰减和更新率。键头宽度上限为 256。
 - 每个请求按连续位置更新自己的 FP16 递归矩阵，布局为值头、键通道、值通道。当前步先用 FP32 更新值计算输出，为下一位置保存时再舍入。卷积窗口、矩阵与批次顺序无关。输出按值头归一化，使用实际增益和 SiLU 门控，投影后交给上层处理残差。
 - [C++ 单卡检查](../../test/distributed/qwen35_moe_attention_check.cpp)与[Python 矩阵参考](../../test/distributed/run_qwen35_moe_linear.py)使用后台启动器 `--qwen35-moe-linear-only`。每轮核对投影输出、卷积窗口和完整递归矩阵。模拟检查不替代设备验证，设备模式显式选择线性路径。
+
+<a id="tp-moe-forward"></a>
+
+### 7.124 Qwen3.5 MoE 多轮混合前向
+
+- [模型前向](../../src/distributed/qwen35_moe_forward.cu)用 CUDA C++ 做词表查找、层前归一化、残差和输出行选择，按配置逐层调用本模型的线性或全注意力。稠密前馈例外层仅在本卡执行，稀疏层使用 NCCL 交换隐藏行、专家编号及计算结果。空闲卡跳过本地计算，仍执行相同顺序的专家交换。
+- [C++ 批次映射](../../src/distributed/qwen35_moe_cache.h)给出每行 ID 或本卡设备结果槽的引用。分块中间步骤可以不申请分数，其他请求按批次顺序收集各自末行。cuBLAS 完成投影，输出为连续 FP32 全词表行。工作区按全组约定容量预检，逐层复用，故障标记随本轮保留。采样、进度确认和结果发布由调用者负责。
+- [C++ 进程组检查](../../test/distributed/qwen35_moe_forward_check.cpp)与 [Python 单请求对照](../../test/distributed/run_qwen35_moe_forward.py)通过后台启动器 `--qwen35-moe-forward-only` 验证两层小模型。逐轮回读分数与进度，覆盖混排、换序、交替空闲、独立输出权重、共享专家和稠密前馈例外。分数张量按张量规则单列偏差，服务生成另按逐请求 Token 规则验收。

@@ -2136,3 +2136,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 工作进程](../../tools/src/tp_worker.cpp)在当前连接没有未写完的帧时发送[结构化终止错误](../../src/distributed/executor_failure.h)。帧头关联会话和指令号，延迟归还沿用首发号。正文按小端编码，含 EFR1、Rank、操作、17 种错误码之一、5 种作用域之一和可选字段掩码。请求键、底层有符号错误码和本卡占用分别可选。请求范围必须有键，缺失占用不能解释为零。正文最多 4096 字节，必要时只缩短末尾诊断文本。
 - [C++ 协调器](../../src/distributed/process_group.cpp)按连接和原始计划核对错误，包括[提前批次](../../src/distributed/executor_window.h)和交错归还。收到可信的终止错误时，异步调用方可读取结构字段。若进程退出先于完整应答，只记录可核验的诊断。格式不可信、半帧或进程退出均按故障隔离，禁止用失败帧确认归还、采样或自动重发。此处仅处理终止路径，单请求可恢复错误需独立证明其余结果有效。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-failure-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_executor_failure.py) 独立构造与检查 17 个合法输入和 8 个异常输入。提供已构建的 [C++ 主机检查器](../../test/distributed/executor_failure_check.cpp) 后，同一组报文经正式编解码、混合批次关联和本地错误解包，核对逐字节回编码和准确拒绝原因。真实进程故障验证单列。
+
+<a id="begin-rejection"></a>
+
+### 7.58 首次初始化预检拒绝
+
+- [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。临时容量不足、前缀回退、重算、模型内失败均不得套用此证明。
+- [C++ 协调器](../../src/distributed/process_group.cpp)用已有初始化回执核对所有参与卡的身份、代次、范围和错误码，不追加查询或同步。收齐一致证据后，[同步生成](../../src/distributed/process_generation.cpp)或[连续批处理](../../src/distributed/generation_round.cpp)解除本次分配待确认标记，不发归还或扣除计算预算。已裁决的结束原因保持不变，同次裁决错误优先。成功与拒绝混杂、超时或来源不可信时隔离。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--begin-rejection-only`。[Python](../../test/distributed/run_begin_rejection.py) 的 `--fixtures-only` 只核对合成证据。`--build` 指向已有产物，运行 [C++ 主机协议和调度检查](../../test/distributed/begin_rejection_check.cpp)。追加 `--model` 与 `--architecture` 进入真实进程专项，使用可见设备 0 和 1。单卡检查未注册类型的终止与隔离。TP1 和 TP2 各用重复身份与越界 Token 检查旧请求仍可 Decode，并核对两个采样位置与对应词表的贪心结果。

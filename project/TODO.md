@@ -309,7 +309,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | 待验证 | 未验收 | 核对各架构版本的稠密模型与 MoE 模型分别注册创建函数，Worker 按加载指令中的模型类型选择，无需在公共流程添加专属分支 |
 | [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已确认每个 Worker 在加载时创建一个本卡实例，已接单卡常驻实例 | 待验证 | 未验收 | 核对各卡独立创建，连续及并发请求复用各自卡上的实例。请求上下文隔离见 [TP-04L3b](#tp-04l3b) |
 | [TP-04B5](#tp-04b5) | [11.2 卸载时销毁执行器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认实例随模型卸载销毁，已接空闲卸载与销毁 | 待验证 | 未验收 | 核对安全卸载后实例已销毁，重新加载时创建新实例。卸载指令和 Worker 存活见 [TP-04Q3](#tp-04q3) |
-| [TP-04B6](#tp-04b6) | [11.2 未注册模型的加载错误](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认明确报错，已接未注册错误 | 待验证 | 未验收 | 核对错误指明模型类型，不创建其他类型的执行器，故障组不得报告就绪或接单 |
+| [TP-04B6](#tp-04b6) | [11.2 未注册模型的加载错误](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接未注册终止错误与真实单卡检查入口 | 待验证 | 未验收 | 核对错误指明模型类型，不创建其他类型的执行器，故障组不得报告就绪或接单 |
 | [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已确认由 Worker 准备，已接单项输入，多请求映射待接入 | 待验证 | 未验收 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
 | [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已确认按需提供本卡分片，已接单卡有效词表行 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
 | [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已确认区分提交与完成，已接同步单项进度 | 待验证 | 未验收 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
@@ -754,7 +754,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S3e](#tp-04s3e) | [找不到提交记录的 HTTP 404 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 精确失配禁止退回同名请求 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 查无匹配记录时返回 404，不影响复用外部 ID 的新请求 |
 | [TP-04S3f](#tp-04s3f) | [HTTP 取消定位与回执](../docs/tp/IMPLEMENTATION_PLAN.md#http-cancellation) | Python 回环 HTTP 与模拟执行端 | 27/27 后台通过 | 验收成功 | 验证排队、生成、断连、历史淘汰、外部 ID 复用、并发重复和目标失配，不代表设备验收 |
 | [TP-04S3g](#tp-04s3g) | 旧版 HTTP 与 SSE 兼容回归 | 正式 HTTP 入口与模拟常驻会话 | 30/30 后台通过 | 验收成功 | 覆盖既有聊天、取消、断连、错误和超时用例，结束后取消按新约定返回 200 |
-| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已接请求取消、时限和输入检查，独占资源失败等范围待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
+| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接取消、时限、输入检查和首次初始化预检拒绝，独占资源失败等范围待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
+| [TP-04S4a](#tp-04s4a) | 首次初始化拒绝的合成回执 | 已补独立 Python 证据 | 16/16 通过 | 验收成功 | 仅覆盖逐卡合成判断 |
+| [TP-04S4b](#tp-04s4b) | 首次初始化拒绝的主机协议 | 已补 C++ 正式协议专项 | 待编译运行 | 未验收 | 核对缺卡、错代、成功与拒绝混合及异常字段 |
+| [TP-04S4c](#tp-04s4c) | 首次初始化拒绝的主机调度 | 已接同步、异步拒绝和取消交错 | 待编译运行 | 未验收 | 核对相邻请求、实际提交和归还身份 |
+| [TP-04S4d](#tp-04s4d) | 进程首次初始化拒绝后续算 | 已补 TP1、TP2 真实入口 | 待设备验证 | 未验收 | 核对旧请求进度、设备采样、进程存活及最终释放 |
 | [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 稠密单卡已按请求抑制失效输出，多卡协同待补 | 待编译及验证 | 未验收 | 核对 A 退出后续调度，B、C 继续生成，各卡保持本轮通信顺序 |
 | [TP-04S6](#tp-04s6) | [批次级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 仅本批次结果不可信时，其他独立批次仍可执行 |
 | [TP-04S7](#tp-04s7) | [Worker 崩溃时停止受影响 TP 组](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已确认处理范围，待落实 | 待验证 | 未验收 | 停止故障组接单、提交和使用不完整的分片结果 |
@@ -1875,7 +1879,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04b6"></a>
 
-**TP-04B6｜未注册模型的加载错误**　沿[模型选择流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)检查查表失败的分支。向 Worker 下发未注册的模型类型，核对协调器收到明确的加载失败和对应模型类型，未调用其他模型的创建函数。按[启动就绪条件](#tp-04m1)检查该组没有对外接单。
+**TP-04B6｜未注册模型的加载错误**　沿[模型选择流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)检查查表失败的分支。向 Worker 下发未注册的模型类型，核对协调器收到明确的加载失败和对应模型类型，未调用其他模型的创建函数。按[启动就绪条件](#tp-04m1)检查该组没有对外接单。用[单卡进程专项](../test/distributed/begin_rejection_check.cpp)核对异步错误码、原类型、Rank、会话、指令序号及进程回收。
 
 <a id="tp-04b7"></a>
 
@@ -3731,6 +3735,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s4"></a>
 
 **TP-04S4｜请求级故障隔离**　按内部 UUID 对照 A 和其他请求的调度记录。取消、断连、请求超时后停止 A 的新计算，参数非法时仅拒绝 A。独占资源明确分配失败时核对等待或终止路径，结果不明时遵循[资源隔离规则](#tp-04ab1)。普通取消不得终止 Worker。
+
+<a id="tp-04s4a"></a>
+
+**TP-04S4a｜逐卡合成证据**　2026-12-28 后台记录 `20261228T081420Z_begin_rejection_1e0cf5ee`，退出码 0。单卡、四卡正常拒绝与 14 种不可作为拒绝处理的组合，见[独立检查](../test/distributed/run_begin_rejection.py)。未运行 C++ 或设备。
+
+<a id="tp-04s4b"></a>
+
+**TP-04S4b｜主机协议**　通过[正式编解码](../src/distributed/executor_failure.h)复核 16 种组合。即使某卡报告已知零占用，混入资源证据的拒绝也不能作为无分配回执。全组缺任一卡、混入终止错误或成功帧、错代、重试恢复和临时资源不足都不满足条件。
+
+<a id="tp-04s4c"></a>
+
+**TP-04S4c｜主机调度**　[主机检查器](../test/distributed/begin_rejection_check.cpp)以合成回执驱动正式生成会话。检查独立调用、同步轮次、异步等待、取消先裁决及取消与错误同时出现。B 未获分配时只交付一次，A、C 使用原预算，B 不执行计算或归还。
+
+<a id="tp-04s4d"></a>
+
+**TP-04S4d｜真实进程续算**　[实施计划 7.58](../docs/tp/IMPLEMENTATION_PLAN.md#begin-rejection)分别下发重复请求和越界输入，核对所有 Worker 的原进程号和原请求位置，续算后对照真实采样与完整词表并正常归还。未注册模型独立按 [TP-04B6](#tp-04b6) 核对。
 
 <a id="tp-04s5"></a>
 

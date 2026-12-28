@@ -10,6 +10,7 @@
 #include "qwen3_5.h"
 #include "qwen35_cache_state.h"
 #include "qwen35_conv_history.h"
+#include "qwen35_decode_sum_trace.h"
 #include "qwen35_paged_kv.h"
 #include "qwen35_state_slots.h"
 #include "qwen35_weights.h"
@@ -289,11 +290,12 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @param trace 是否逐池记录最终可用页数。
  * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
  * @param graphGroup 多卡图使用的本副本通信组。其他路径为空，不参与图规格或页数协商。
+ * @param sums 可选的单行解码诊断，捕获时录制固定地址的 SUM 拷贝节点。
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
                        const LoadParams &params, const ModelInfo &info, uint64_t states, bool trace,
-                       uint32_t diagnosticLimit, ncclComm_t graphGroup) {
+                       uint32_t diagnosticLimit, ncclComm_t graphGroup, qwen35::DecodeSumTrace *sums) {
     const auto device = params.parallel.device;
     const auto &budget = params.options.kvBudget;
     const auto perPage = minimum.totalBytes / minimum.pages;
@@ -307,7 +309,9 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
         auto usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
         if (params.options.graph) {
             // 固定张量和图实例进入显存读数。预热临时页归还后再次核对各池及分配顺序。
-            model.CaptureProcessGraph(1);
+            auto capture = [&] { model.CaptureProcessGraph(1); };
+            if (sums) sums->Record(true, capture);
+            else capture();
             if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
             if (info.capacity.slots >= 4) model.CaptureProcessGraph(4);
             usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
@@ -444,6 +448,7 @@ class DenseExecutor final : public IModelExecutor {
     uint64_t fourGraphReplays{};         ///< 已完成的精确四行回放次数，卸载时清零。
     uint64_t paddedGraphReplays{};       ///< 三个真实请求使用四行图的次数，只在全批确认后计入。
     int paddingPage{-1};                ///< 图专用末页号，所有全注意力池各持一份引用。-1 表示未预留。
+    std::unique_ptr<qwen35::DecodeSumTrace> sums; ///< 可选的逐卡诊断，固定页锁定内存晚于图销毁。
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
     std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
@@ -1232,8 +1237,11 @@ public:
             if (p.options.graph && (traceLayers || ForwardTrace() || !kvTraceDir.empty() ||
                 !convTraceDir.empty() || !recurrentTraceDir.empty()))
                 throw std::invalid_argument("graph cannot run per-layer diagnostics");
+            const auto sumDir = TraceDirectory("WEAVEINFER_QWEN35_DECODE_SUM_DIR", p.parallel);
+            if (!sumDir.empty())
+                sums = std::make_unique<qwen35::DecodeSumTrace>(sumDir, p.parallel, config.hidden, info.layerPlanId.size());
             info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info, stateBytes,
-                                                !indexTraceDir.empty(), pageLimit, graphGroup);
+                                                !indexTraceDir.empty(), pageLimit, graphGroup, sums.get());
             if (p.options.graph) {
                 if (graphGroup) ConfirmWorkerCollective(graphGroup);
                 lookup->Check();
@@ -1332,6 +1340,14 @@ public:
                 } catch (const std::exception &cleanup) {
                     loaded.release();
                     reason += std::string("; graph cleanup unconfirmed: ") + cleanup.what();
+                }
+            }
+            if (status == cudaSuccess && loaded && sums) {
+                try {
+                    sums->Close();
+                    sums.reset();
+                } catch (const std::exception &cleanup) {
+                    reason += std::string("; SUM cleanup unconfirmed: ") + cleanup.what();
                 }
             }
             if (status != cudaSuccess) {
@@ -1638,10 +1654,12 @@ private:
             current = 0;
             qwen35::CachePosition::UpdateDecodeBatch(positions, plan.layerPlanId, [&](Qwen35CacheProgress &writes) {
                 failure = Code::COMPUTE_FAILED;
+                if (sums && rows.size() == 1) sums->Prepare();
                 model->ForwardProcessDecodeGraph(rows, scores, writes,
                                                  input.graphRows == rows.size() ? -1 : paddingPage);
                 if (parallel.world > 1) ConfirmWorkerCollective(comm);
                 embedding->Check();
+                if (sums && rows.size() == 1) sums->Save(input.items.front(), true);
                 if (scores.dataDevice != DataDevice::CUDA || !scores.cudaData ||
                     scores.dataType != DataType::FLOAT32 || scores.Count(0) != rows.size() * plan.vocabCount)
                     throw std::runtime_error("invalid graph logits");
@@ -1753,8 +1771,15 @@ private:
 
             req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
-                model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
-                                            item.decodeToken);
+                auto forward = [&] {
+                    model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
+                                                item.decodeToken);
+                };
+                const bool traceSum = sums && !graphReady && item.phase == Phase::Decode && rows == 1;
+                if (traceSum) {
+                    sums->Prepare();
+                    sums->Record(false, forward);
+                } else forward();
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                                logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabCount))
@@ -1782,6 +1807,7 @@ private:
                 if (pending) return;
                 RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
                 embedding->Check();
+                if (traceSum) sums->Save(item, false);
 
                 // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
                 if (!updates.Complete() || !CacheReady(req, end)) {
@@ -2146,7 +2172,7 @@ public:
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
         } else {
             // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
-            const bool defer = !traceOrder && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
+            const bool defer = !traceOrder && !sums && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
                                kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
                                indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
             uint32_t row = 0;
@@ -2346,6 +2372,15 @@ public:
                              static_cast<unsigned long long>(paddedGraphReplays));
             graphReady = false;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
+        }
+        if (sums) {
+            try {
+                sums->Close();
+                sums.reset();
+            } catch (const std::exception &error) {
+                isolated = true;
+                return sync_worker::DeviceError(error, {Code::RESOURCE_UNKNOWN, Scope::Worker, error.what()});
+            }
         }
         if (host) host->Clear();
         host.reset();

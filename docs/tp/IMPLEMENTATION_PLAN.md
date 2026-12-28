@@ -2160,4 +2160,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 完成记录](../../src/distributed/executor_pending.h)对初始化、批次和抢占释放先探测一次。立即完成直接核对，未就绪时保留原句柄、原指令、提交映射及分数引用。不重发模型操作，不传递本地指针。模型提交错误与完成错误均按原操作反馈。
 - [C++ Worker 事件循环](../../tools/src/tp_worker.cpp)在无新指令时也检查本地事件，未就绪时可续写上一帧、推进已在途的独立归还、预取允许的后继计划并接收迟到撤销。连接只有部分数据时不等待收齐才检查设备。当前每卡跟踪一条初始化或批次，可与一条独立普通归还并存。后继帧的接收不会重入模型。
 - [C++ 活动表](../../src/distributed/executor_batch.h)在完成时重新核对初始化槽位、批次身份和释放上下文。[执行服务](../../src/distributed/executor_worker.cpp)保留提前批次的原始排列与执行前跳过的行，普通批次按完成结果采样。仍有在途任务时禁止卸载。发生故障时模型和托管缓冲存活至进程隔离。
-- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-pending-only`。追加 `--fixtures-only` 运行 [Python 合成检查](../../test/distributed/run_executor_pending.py)，用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/executor_pending_check.cpp)。合成和主机范围见 [TP-04B11](../../project/TODO.md#tp-04b11)。Qwen3.5 稠密执行器的普通初始化与前向当前仍可同步完成，设备延迟及真正跨批计算重叠需另行核对。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-pending-only`。追加 `--fixtures-only` 运行 [Python 合成检查](../../test/distributed/run_executor_pending.py)，用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/executor_pending_check.cpp)。合成和主机范围见 [TP-04B11](../../project/TODO.md#tp-04b11)。Qwen3.5 稠密执行器的普通初始化仍可同步完成，前向末段跟踪见[下一节](#forward-completion)。
+
+<a id="forward-completion"></a>
+
+### 7.61 Qwen3.5 稠密批次的末段完成
+
+- [C++ 缓存进度](../../src/distributed/qwen35_cache_state.h)在原地写入前禁止续算。全注意力 KV、卷积历史及递归状态的逐层写入均已提交后，仅记录待确认位置。原提交线程确认 CUDA 流已结束、嵌入检查和实际布局校验通过后，才允许按该位置续算。中途失败保留旧位置供诊断，禁止据此复用已改写的状态。
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)使用 CUDA Runtime 非阻塞查询每线程流，沿用现有 CUDA C++ 模型算子。批次末项的末段保留分数张量和拼接源，完成时核对请求、代次、上下文、起点与采样步。按完整调度区间一次提交总进度和页增量，随后 Worker 才可消费采样行。跨快照的前序段、需复用工作区的前序项以及逐层、缓存读回诊断保留同步。故障时隔离实例，禁止重放。
+- [C++ 公共事件循环](../../src/distributed/executor_pending.h)在原线程继续处理允许的通信。旧请求归还需要核对整张卡的共享页池，须等本卡末段确认，避免核销尚未稳定的页表。没有增加跨卡屏障。这里不承诺多批同时执行或任何吞吐收益。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--forward-completion-only`。[Python 证据检查](../../test/distributed/run_forward_completion.py)用 `--fixtures-only` 验证回执识别。指定 `--build` 检查[已有的 C++ 主机产物](../../test/distributed/forward_completion_check.cpp)。再指定 `--model` 和 `--architecture` 时调用[正式进程重载用例](../../test/distributed/model_lifetime_check.cpp)，逐卡核对两轮 Prefill、Decode 的缓存位置和贪心采样。仅在观察到查询未就绪后成功完成时记录延迟路径命中，实际范围见 [TP-04B11f](../../project/TODO.md#tp-04b11f) 至 [TP-04B11j](../../project/TODO.md#tp-04b11j)。

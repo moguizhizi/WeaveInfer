@@ -2103,3 +2103,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 1. [C++ 模型前向](../../src/models/qwen3_5.cpp)在进程 TP 的 Down 投影前调用[本卡门控入口](../../include/models/qwen3_5_projection.h)，检查连续 FP16 输入、同卡的 Gate 与 Up 行、无偏置和输出缓冲区。保留[公共 CUDA 算子的路径选择](../../src/devices/cuda/cudadevice.cpp)。当前 [CUDA C++ 融合实现](../../src/devices/cuda/linear/fastllm-linear-fp16.cu)支持 1 至 7 个输入位置，8 个及以上由公共算子分步执行。该边界只适用于本专项的稠密 FP16 配置。
 2. 在 7.50 的双卡 Eager 诊断上显式设置 `WEAVEINFER_WORKER_MLP_TRACE=1`。[C++ Worker](../../tools/src/tp_sum_trace.h)仅在计算指令内绑定[算子观察器](../../include/devices/cuda/linear_swiglu_trace.h)，按实际分支记录融合或分步、形状和之前的归约次数。同流复制输入与门控结果，复用页锁定区尾部。归约从头部写入，两端不得重叠。命令结束后共用完成确认，记录只用于功能检查。
 3. [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--mlp-only`。添加 `--fixtures-only` 核对[合成数据](../../project/TODO.md#tp-04c4a1)。设备模式指定构建目录、实际架构和稠密模型目录，运行[正式双卡入口](../../project/TODO.md#tp-04c4a2)及[本卡拒绝检查](../../project/TODO.md#tp-04c4a3)。[Python 与 NumPy](../../test/distributed/run_qwen35_mlp.py)按原始权重的全局行号分别计算两次投影，分步路径先将两份中间值舍入为 FP16，再核对各通道门控。对照值采用 FP32 累加，非零误差保留为 WARNING，实际路径不符、证据缺失或非有限值判失败。生成结果单独执行三级验收。
+
+<a id="dense-output"></a>
+
+### 7.54 同一输入下的完整 MLP 对照
+
+- [C++ 模型前向](../../src/models/qwen3_5.cpp)在 Down 投影前后将本卡隐藏状态借给[本次执行的可选回调](../../src/distributed/qwen35_executor.cpp)。[C++ Worker](../../tools/src/tp_sum_trace.h)在 7.53 的诊断模式下同流复制，按命令、层号、实际归约次数关联数据。复用同一块有界的页锁定存储，设备完成后按记录区间分别写出门控与残差，层间不增加同步。
+- [专项入口](../../test/distributed/launch_qwen35_process.sh)使用 `--mlp-output-only`。[Python 检查器](../../test/distributed/run_qwen35_mlp_output.py)在 `--fixtures-only` 下使用 NumPy 检查[合成证据](../../project/TODO.md#tp-04c4b1)。指定构建、架构与模型后沿用 7.53 的三个[正式双卡生成用例](../../project/TODO.md#tp-04c4b2)。推理进程退出后，测试用 PyTorch 在单卡对同一份实际归一化输入进行全宽 FP32 投影，保留 FP16 的门控、输出及分步投影舍入边界，保存各层结果。该参考计算只用于验收。
+- 独立核对本卡激活乘对应列、完整 MLP 与归约输出、以及加残差后的张量。参考计算引入的非零误差记录为 WARNING。缺失或不同步的证据、两卡收到不同的归约结果、实际归约结果未恰好与残差相加一次均判功能失败。最终生成另行对照。

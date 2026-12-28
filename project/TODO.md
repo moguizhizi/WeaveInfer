@@ -349,7 +349,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4a1](#tp-04c4a1) | [稠密 Gate/Up 独立对照与证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | Python 合成输入、权重及分片记录 | 20/20 通过 | 验收成功 | 仅合成证据，含不等宽、错误路径及单项告警 |
 | [TP-04C4a2](#tp-04c4a2) | [实际融合路径与门控输出](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | 已接双卡正式生成专项 | 待 TP2 验证 | 未验收 | 7、8、9 个位置及后续单步 Decode，核对每层每卡路径与独立投影 |
 | [TP-04C4a3](#tp-04c4a3) | [稠密门控非法布局拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#dense-gate-up) | 已接七项设备负向用例 | 待单卡验证 | 未验收 | 错误维度、精度、偏置、步长、输入或工作区别名均在提交前拒绝 |
-| [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已接 Down 投影的进程 TP 求和与残差 | 待多卡整层对照 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
+| [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已接 Down 投影、合并与残差的逐层记录及单卡对照 | 待多卡整层对照 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
+| [TP-04C4b1](#tp-04c4b1) | [稠密输出与残差证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | Python 合成归约和残差 | 20/20 通过 | 验收成功 | 仅检查合成证据与对照方法，不含 GPU 计算 |
+| [TP-04C4b2](#tp-04c4b2) | [进程双卡 MLP 与单卡完整计算对照](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | 已接逐层同输入对照 | 待 TP2 设备验证 | 未验收 | 核对本卡贡献、各卡归约结果、全宽参考和残差只加一次 |
 | [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认按专家编号对 EP 组大小取余，待实现 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已确认按专家归属计算并回传，待实现 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已确认请求和缓存保留在归属卡，待实现 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
@@ -2034,6 +2036,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4b"></a>
 
 **TP-04C4b｜稠密 MLP 输出合并**　2026-12-26 用户确认[图 98 的合并方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout)。各卡独立执行本地投影和门控，通过一次 AllReduce SUM 合并 Down 投影的部分和。将各卡合并后的张量与相同输入下的单卡完整 MLP 输出对照，记录误差。按[最小必要同步原则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync)检查没有额外的全组屏障。双卡生成见 [TP-04G](#tp-04g)。
+
+<a id="tp-04c4b1"></a>
+
+**TP-04C4b1｜稠密输出与残差证据检查**　2026-12-28 [Python 专项](../test/distributed/run_qwen35_mlp_output.py) 20261228T073708Z_qwen35_mlp_output_2fd4f21e，覆盖两层手工矩阵、通道非均分、归约错序、错误层号、非法形状、加两次或未加残差和独立数值告警。另有 336 项兼容模拟。
+
+<a id="tp-04c4b2"></a>
+
+**TP-04C4b2｜进程双卡 MLP 与单卡完整计算对照**　对同一层实际输入，独立以单卡全宽权重计算 Gate、Up 和 Down，核对双卡结果、每张卡的部分和与残差更新。需保留 [TP-04Q16c](#tp-04q16c) 的实际归约记录，不以最终生成相符代替逐层核对。
 
 <a id="tp-04c4c"></a>
 

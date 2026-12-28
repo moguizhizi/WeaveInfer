@@ -2407,7 +2407,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.88 单行图的 Python 入口与会话校验
 
-- [模型工厂](../../tools/weaveinfer/process_tp.py)将 `--cuda-graph` 交给[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)。`run`、`chat`、`serve` 和 `server` 仍需显式选择进程后端。普通 DP 的开关由各副本分别传递。Qwen3.5 稠密图仅支持每副本 TP1，未开启时仍运行 Eager。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)在传递请求身份时沿用稠密模型语义，执行模式不改变 UUID。
+- [模型工厂](../../tools/weaveinfer/process_tp.py)将 `--cuda-graph` 交给[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)。`run`、`chat`、`serve` 和 `server` 仍需显式选择进程后端。普通 DP 的开关由各副本分别传递。Qwen3.5 稠密图支持每副本 TP1 和[多卡 TP](#dense-tp-graph-entry)，未开启时仍运行 Eager。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)在传递请求身份时沿用稠密模型语义，执行模式不改变 UUID。
 - [单次与交互入口](../../tools/weaveinfer/qwen3_process_chat.py)使用同一开关。Python 校验模型类型、设备身份、启动与卸载报告中的模式和本卡规格。常驻会话同时校验重建时的能力一致性和请求结果的执行模式。C++ 仍按[普通 Decode 选图规则](#decode-graph-plan)决定每一批如何执行。会话报告中的 `decode_cuda_graph` 表示已启用图能力，核对实际回放须使用[设备证据](#dense-single-graph)。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--qwen35-graph-entry-only`。该 [Python 专项](../../test/distributed/run_qwen35_graph_entry.py)检查命令下发、服务监听前健康状态、单步生成和进程回收。设备模式下单步生成只需 Prefill，应有捕获和卸载记录且回放次数为零。模拟模式还覆盖伪造模式、规格缺失和卸载证据异常。见 [TP-04AJ2a](../../project/TODO.md#tp-04aj2a) 和 [TP-04AJ2b](../../project/TODO.md#tp-04aj2b)。
 
@@ -2453,3 +2453,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [执行器](../../src/distributed/qwen35_executor.cpp)和[公共启动归约](../../src/distributed/worker_collective.h)使用 C++、CUDA Runtime 和 NCCL。各卡完成常规预热后，先确认是否有卡报告容量不足，避免同组其他卡独自进入捕获。初次捕获使用最低页数，之后按包含图开销的本地预算逐轮取每池页数的组内最小值。所有卡使用同一目标作出保留或重建决定。重建时先销毁图，再替换页池、按相同顺序重新捕获。复核只能维持或收缩。仅在启动期进行这些确认，普通推理沿用已加载的能力交集。
 - [Qwen3.5 稠密模型](../../src/models/qwen3_5.cpp)由 C++ 组织固定地址和回放，CUDA C++ 算子负责本卡计算。与进程 Eager 相同，词表分片查表和每层注意力、MLP 输出投影均在当前流调用进程组 FP16 SUM，投影先求和再加残差。按本卡头数维护缓存，输出本卡词表分数。分数汇总、公共采样和结果广播保留在图外。已提交的图失败后禁止本地重算。
 - [Python 专项](../../test/distributed/run_qwen35_tp_graph.py)通过 `--qwen35-tp-graph-only` 在同一 TP 组对照 Eager 和 Graph，分别覆盖短输入、跨页、分块及只做 Prefill。逐卡检查启动页数收敛、共同能力、回放次数、设备输入、各自页表和退出回执，使用 Rank 0 汇总的分数核对生成结果。模拟范围见 [TP-04AL1b](../../project/TODO.md#tp-04al1b)，设备范围见 [TP-04AL1c](../../project/TODO.md#tp-04al1c)、[TP-04AL1d](../../project/TODO.md#tp-04al1d)。逐次通信张量的对照另见 [TP-04AL3](../../project/TODO.md#tp-04al3)。
+
+<a id="dense-tp-graph-entry"></a>
+
+### 7.94 多卡图的 Python 入口及能力核验
+
+- [Python 单次入口](../../tools/weaveinfer/qwen3_process_chat.py)与[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)使用指定的设备序列和图参数。确认启动报告中的实际槽数，逐卡核对图规格及补齐所依赖的精确规格。共同能力须等于按 Rank 0 顺序计算的交集，单卡私有能力不进入共同计划。检查不需要新增一次状态查询。
+- 常驻会话检查回收时的逐卡能力与启动快照是否一致。[服务入口](../../tools/weaveinfer/qwen3_process_server.py)保留相同开关语义。Python 负责配置及回执，选图和回放仍分别由 C++ 协调器和 GPU Worker 执行。
+- [Python 验收](../../test/distributed/run_qwen35_tp_graph_entry.py)使用 `--qwen35-tp-graph-entry-only`，按 TP2 和 TP4 分别验证单次生成、run、chat、serve 和 server，包含关闭补齐的路径。单 Token 请求只经过 Prefill，这组用例核对进程身份、能力、结果和卸载，不计作 Decode 实测。详见 [TP-04AL1e](../../project/TODO.md#tp-04al1e)、[TP-04AL1f](../../project/TODO.md#tp-04al1f)、[TP-04AL1g](../../project/TODO.md#tp-04al1g)。

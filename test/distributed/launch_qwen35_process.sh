@@ -349,6 +349,10 @@ elif [[ ${1:-} == --kv-admission-only ]]; then
     shift
     name=kv_admission
     runner=run_kv_admission.py
+elif [[ ${1:-} == --kv-residency-only ]]; then
+    shift
+    name=kv_residency
+    runner=run_kv_residency.py
 elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission

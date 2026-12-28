@@ -106,8 +106,8 @@ def audit(root, row, layers, scenario):
                                    compared_snapshot_bytes=size))
 
 
-def capture(directory, args, row, name, state_failure=(0, 0), *, disk=False):
-    """/** 正式 TP2 主机缓存入口。仅对指定卡的状态分配注入一次缺额，保留真实调度、回载与输出。 */"""
+def capture(directory, args, row, name, state_failure=(0, 0), *, disk=False, before_result=None):
+    """/** 正式 TP2 主机缓存入口。可在施压后插入应当被拒绝的请求，后续仍校验连续的上下文编号。 */"""
     trace = directory / "trace"
     trace.mkdir()
     limits, pressure, evicted = CASES[name]
@@ -156,6 +156,8 @@ def capture(directory, args, row, name, state_failure=(0, 0), *, disk=False):
             if name == "selective":
                 row["reuse"] = model.generate(request(SEED + [72]))
             row["pressure"] = model.generate(request([53] * pressure))
+            if before_result is not None:
+                before_result(model)
             row["result"] = model.generate(job)
             row["clear"] = model.clear_prefix_cache()
             row["reference"] = model.generate(job)

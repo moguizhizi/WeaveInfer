@@ -4,6 +4,7 @@
 #include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
 #include "worker_collective.h"
+#include "worker_cuda.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -28,9 +29,42 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
     : parallel(parallel), comm(comm), graphRequested(graph), graphPadding(padding), group(parallel, comm),
       memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
-    if (!parallel.rank) {
-        if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+    if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
+        if (!parallel.rank) sampleTraceDir = dir;
+        const auto *trace = std::getenv("WEAVEINFER_TRACE_VOCAB_SHARDS");
+        if (trace && trace[0] == '1' && !trace[1]) vocabularyTraceDir = dir;
     }
+}
+
+/**
+ * 逐卡保存本次实际参与词表汇总的本地 FP32 有效列，供诊断分片边界与全局 Token 的映射。
+ * 仅在同步采样已确认而模型输出仍由当前批次持有时读取，不从汇总结果反向切片。
+ * @param dir 当前会话独占的采样目录，文件名包含 Rank、上下文、代次和生成步。
+ * @param rank 本 Worker 在副本内的编号。
+ * @param item 输入行所属的请求，UUID 与代次由协调器下发。
+ * @param view 当前批次的本卡分数矩阵，行宽为 stride，尾部填充不写出。
+ * @param shard 传给本轮集合通信的本卡原始地址，采样结束后仍由 view 保持有效。
+ * @param step 已核对行归属后的实际生成步。
+ * @param token 本卡确认的广播结果。
+ */
+static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchItem &item,
+                            const LogitsView &view, const float *shard, uint64_t step, uint32_t token) {
+    std::vector<float> local(view.vocabCount);
+    RequireWorkerCuda(cudaMemcpy(local.data(), shard, local.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                      "cannot read local vocabulary row");
+
+    std::vector<uint8_t> header;
+    protocol::PutKey(header, item.key);
+    protocol::Put64(header, item.context);
+    protocol::Put64(header, step);
+    for (auto field : {rank, view.vocabBegin, view.vocabCount, view.stride, token}) protocol::Put32(header, field);
+    const auto path = dir + "/vocab_" + std::to_string(rank) + "_" + std::to_string(item.context) + "_" +
+                      std::to_string(item.key.generation) + "_" + std::to_string(step) + ".bin";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+    if (!file || std::fwrite(header.data(), 1, header.size(), file.get()) != header.size() ||
+        std::fwrite(local.data(), sizeof(float), local.size(), file.get()) != local.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record local vocabulary row");
 }
 
 /**
@@ -177,6 +211,8 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
                                                sampling, request.random ? memory.Address(scratch) : nullptr, trace);
+            if (!vocabularyTraceDir.empty())
+                TraceVocabulary(vocabularyTraceDir, parallel.rank, item, view, shard, view.rows[row].step, token);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
                 auto sampled = item;

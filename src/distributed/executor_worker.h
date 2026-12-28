@@ -68,6 +68,7 @@ private:
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
     std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
+    std::string vocabularyTraceDir;              ///< 显式核对词表分片时各卡按 Rank 分文件保存本地行，关闭时不回读。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
     uint64_t gathered{};                         ///< 多卡单行汇总区编号。前缀协商、候选和最终采样依次独占，单卡或卸载后为零。
     uint64_t output{};                           ///< 本卡 FP32 结果区编号。每个请求槽占一项，启用 MTP 后尾部追加一项临时候选，卸载后归零。

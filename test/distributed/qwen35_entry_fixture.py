@@ -257,8 +257,20 @@ def serve(args, report):
         case = Path(args["--model"]).name
         capability = {}
         if case.startswith("resident_prefix_"):
-            if args.get("--prefix-cache") != "1" or "WEAVEINFER_WORKER_HICACHE" in os.environ:
-                raise ValueError("expected native prefix cache without legacy worker config")
+            if args.get("--prefix-cache") != "1":
+                raise ValueError("expected native prefix cache")
+            if case.startswith("resident_prefix_host_"):
+                cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
+                selective = case.endswith("_selective")
+                if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
+                        cfg["local_processes"] != len(report["workers"]) or
+                        cfg["available_bytes"] != str(64 << 30) or
+                        cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
+                        cfg["hicache_write_policy"] != ("write_through_selective" if selective else "write_through") or
+                        cfg["hicache_eviction_policy"] != ("arc" if selective else "lru")):
+                    raise ValueError("wrong worker host cache configuration")
+            elif "WEAVEINFER_WORKER_HICACHE" in os.environ:
+                raise ValueError("unexpected worker host cache configuration")
             report["prefix_cache"] = {
                 "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
                 for unit in ("tokens", "pages")}

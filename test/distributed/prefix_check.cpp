@@ -296,6 +296,31 @@ void Check(const std::string &name) {
         CheckRetry(name);
     } else if (name.rfind("refs_", 0) == 0) {
         CheckReferences(name);
+    } else if (name == "host_longer" || name == "host_resident" || name == "host_common" ||
+               name == "host_forged" || name == "host_empty") {
+        PrefixPositions<int, 16> positions;
+        const int entry = 2;
+        positions.Add(2, entry);
+        int calls = 0;
+        auto select = [&] {
+            return positions.SelectIncluding([](size_t n) { return n == 1 || n == 2 || n == 4; }, [&](auto &flags) {
+                ++calls;
+                Require(flags[0] && flags[1] && !flags[2] && flags[3]);
+                if (name == "host_forged") flags[2] = 1;
+                if (name != "host_longer") flags[3] = 0;
+                if (name == "host_common" || name == "host_empty") flags[1] = 0;
+                if (name == "host_empty") flags[0] = 0;
+            });
+        };
+        if (name == "host_forged") {
+            Reject(select);
+        } else {
+            const auto [pages, hit] = select();
+            const size_t expected = name == "host_longer" ? 4 : name == "host_resident" ? 2 :
+                                    name == "host_common" ? 1 : 0;
+            Require(pages == expected && hit == (expected == 2 ? &entry : nullptr));
+        }
+        Require(calls == 1);
     } else if (name == "sparse") {
         CheckPositions({{2, 6}, {2, 4}}, 256);
     } else if (name == "longest") {

@@ -43,7 +43,7 @@ def options(directory, model, binary, worker, flags, devices=(0,)):
     return args
 
 
-def fixture(directory, name, row, *, devices=(0,)):
+def fixture(directory, name, row, *, devices=(0,), invalid=INVALID):
     """/** 模拟协调器只用于验证参数传递、会话清理及不可信回执的拒绝。 */"""
     key = name.removeprefix("resident_prefix_")
     (directory / "config.json").write_text(json.dumps(
@@ -56,6 +56,14 @@ def fixture(directory, name, row, *, devices=(0,)):
         flags += ["--prefix-cache-snapshot-interval-tokens", {"misaligned": "127", "wrong_step": "256"}.get(key, "128")]
     if key == "metrics":
         flags += ["--enable-metrics"]
+    if key.startswith("host_"):
+        flags += ["--enable-hierarchical-cache"]
+        if key == "host_selective":
+            flags += ["--hicache-write-policy", "write_through_selective", "--hicache-eviction-policy", "arc"]
+        if key == "host_writeback":
+            flags += ["--hicache-write-policy", "write_back"]
+        if key == "host_disabled":
+            flags[1] = "false"
     args = options(directory / "logs", directory, binary, binary, flags, devices)
     module = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: SimpleNamespace()))
     visible = ",".join(map(str, range(len(devices))))
@@ -75,9 +83,9 @@ def fixture(directory, name, row, *, devices=(0,)):
                     result = model.generate(request([1] * 257))
                     row["outputs"].append(result)
                     require(result["restored_tokens"] == length and result["token_ids"] == [3], "receipt mismatch")
-            require(key not in INVALID and model.session.process_group_reaped, "missed rejection or leaked process")
+            require(key not in invalid and model.session.process_group_reaped, "missed rejection or leaked process")
         except (ValueError, RuntimeError) as error:
-            if key not in INVALID or INVALID[key] not in str(error):
+            if key not in invalid or invalid[key] not in str(error):
                 raise
             row["detected"] = str(error)
 

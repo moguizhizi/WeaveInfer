@@ -158,6 +158,35 @@ public:
     }
 
     /**
+     * 对同一批所有请求提交一次同步 Decode。先验证全部位置，再统一撤销旧前缀。
+     * @param positions 按批次顺序借用的独立请求状态，不能重复或为空。
+     * @param layers 当前实例的固定层序。
+     * @param forward 返回前必须完成整批回放、逐行状态回写与布局核验。失败抛出异常，
+     *                所有行均保持失效，不允许部分确认或原地重试。
+     */
+    template<class Forward>
+    static void UpdateDecodeBatch(const std::vector<CachePosition *> &positions, std::string_view layers,
+                                  Forward &&forward) {
+        if (positions.empty()) throw std::logic_error("empty Qwen3.5 graph batch");
+        for (auto it = positions.begin(); it != positions.end(); ++it) {
+            auto *p = *it;
+            if (!p || !p->valid || !p->confirmed || p->confirmed == UINT32_MAX ||
+                std::find(positions.begin(), it, p) != it)
+                throw std::logic_error("invalid Qwen3.5 graph position");
+        }
+
+        Qwen35CacheProgress writes(layers, 1);
+        for (auto *p : positions) p->valid = false;
+        forward(writes);
+        if (!writes.Complete()) throw std::runtime_error("incomplete Qwen3.5 graph writes");
+
+        for (auto *p : positions) {
+            ++p->confirmed;
+            p->valid = true;
+        }
+    }
+
+    /**
      * 在同一调用内提交并确认已同步的原地更新。
      * @param start 本段请求内起点。
      * @param count 本段输入长度。

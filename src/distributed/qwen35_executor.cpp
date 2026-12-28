@@ -306,7 +306,8 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
         auto usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
         if (params.options.graph) {
             // 固定张量和图实例进入显存读数。预热临时页归还后再次核对各池及分配顺序。
-            model.CaptureProcessGraph();
+            model.CaptureProcessGraph(1);
+            if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
             usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
         }
         return usable;
@@ -424,8 +425,9 @@ class DenseExecutor final : public IModelExecutor {
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
     bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
-    bool graphReady{};                   ///< 单行图捕获和临时页归还均已确认，模型卸载前清除。
+    bool graphReady{};                   ///< 全部已声明规格捕获和临时页归还均已确认，模型卸载前清除。
     uint64_t graphReplays{};             ///< 本实例完成的单行图回放数，不包含预热、失败和普通前向。
+    uint64_t batchGraphReplays{};        ///< 完成的双行回放次数，按批次计数，模型卸载时清零。
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
     std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
@@ -1079,7 +1081,7 @@ public:
             }
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
-            // RunItem 按请求依次执行，多个采样行另存一份连续 FP32 矩阵，不能挤占 KV 额度。
+            // 多行图输出和逐项前向拼接都使用连续 FP32 矩阵，不能挤占 KV 额度。
             const auto scratch = info.capacity.slots > 1 ?
                 CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), info.capacity.slots) : 0;
             const auto slotFailure = [&](uint32_t first) {
@@ -1203,6 +1205,11 @@ public:
                 info.enabled.emplace_back("decode_graph_1");
                 std::fprintf(stderr, "QWEN35_GRAPH ready gpu=%d rows=1 pages=%zu\n",
                              p.parallel.device, size_t(info.capacity.pages));
+                if (info.capacity.slots >= 2) {
+                    info.enabled.emplace_back("decode_graph_2");
+                    std::fprintf(stderr, "QWEN35_BATCH_GRAPH ready gpu=%d rows=2 pages=%zu\n",
+                                 p.parallel.device, size_t(info.capacity.pages));
+                }
             }
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
@@ -1246,7 +1253,7 @@ public:
             scoreWorkspace.emplace(info.capacity.slots > 1 ? info.capacity.slots : 0);
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
-            graphReplays = 0;
+            graphReplays = batchGraphReplays = 0;
             plan = info;
             embedding = std::move(lookup);
             owner = std::move(loaded);
@@ -1518,6 +1525,95 @@ private:
         return sync_worker::IsolatedError(std::move(error), int(status));
     }
 
+    /** 按请求身份和逻辑位置命名本轮诊断文件，批次换序不改变归属。 */
+    static std::string ItemPath(const Request &req, const BatchItem &item, const std::string &dir, const char *prefix) {
+        return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +
+               std::to_string(item.key.generation) + "_" + std::to_string(item.start) + "_" +
+               std::to_string(item.count) + (item.phase == Phase::Prefill ? "_prefill.bin" : "_decode.bin");
+    }
+
+    /** 在确认位置前记录本行实际输入和追加后的页表，仅在指定诊断目录时回读设备。 */
+    void TraceItem(const Request &req, const BatchItem &item, std::vector<uint32_t> &ids) const {
+        const bool prefill = item.phase == Phase::Prefill;
+        // 仅诊断时回读实际使用的设备槽，不能用主机回执替代输入证据。
+        if (!prefill && (!indexTraceDir.empty() || !progressTraceDir.empty())) {
+            float id = -1;
+            if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
+                throw std::runtime_error("invalid device decode trace");
+            ids.push_back(uint32_t(id));
+        }
+        if (!indexTraceDir.empty()) TraceIndex(req, item, prefill ? 0 : ids.front());
+        if (!progressTraceDir.empty()) TraceProgress(ItemPath(req, item, progressTraceDir, "progress"), req, ids);
+    }
+
+    /**
+     * 回放本次计划选定的完整 Decode 图。所有行均已通过身份、位置与页预算检查。
+     * @param requests 本批独立的本卡请求槽，与指令行一一对应。
+     * @param input 只含普通单步 Decode，按原顺序读取各请求的设备端采样槽。
+     * @param scores 本批独占的连续 FP32 分数，行序由计划决定。
+     * @param report 整批完成且所有布局有效后才发布逐请求进度及分数行号。
+     * @return 成功时为空，任一环节失败均隔离本卡，不允许按单项再次执行。
+     */
+    std::optional<ExecutorError> RunGraphBatch(const std::vector<Request *> &requests, const BatchInput &input,
+                                               Data &scores, BatchReport &report) {
+        std::vector<qwen35::CachePosition *> positions;
+        std::vector<Qwen3_5Model::ProcessDecodeRow> rows;
+        std::vector<size_t> before;
+        size_t current = 0;
+        Code failure = Code::RESOURCE_UNKNOWN;
+        try {
+            for (size_t i = 0; i < requests.size(); ++i) {
+                current = i;
+                auto &req = *requests[i];
+                const auto &item = input.items[i];
+                if (!CacheReady(req, item.start))
+                    throw std::runtime_error("invalid graph input cache");
+                positions.push_back(&req.position);
+                before.push_back(req.pages.size());
+                rows.push_back({item.start, item.decodeToken, &req.cache->layers,
+                                graphTraceDir.empty() ? std::string{} : ItemPath(req, item, graphTraceDir, "graph")});
+            }
+
+            current = 0;
+            qwen35::CachePosition::UpdateDecodeBatch(positions, plan.layerPlanId, [&](Qwen35CacheProgress &writes) {
+                failure = Code::COMPUTE_FAILED;
+                model->ForwardProcessDecodeGraph(rows, scores, writes);
+                embedding->Check();
+                if (scores.dataDevice != DataDevice::CUDA || !scores.cudaData ||
+                    scores.dataType != DataType::FLOAT32 || scores.Count(0) != rows.size() * plan.vocabCount)
+                    throw std::runtime_error("invalid graph logits");
+                failure = Code::RESOURCE_UNKNOWN;
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    current = i;
+                    if (!CacheReady(*requests[i], input.items[i].start + 1))
+                        throw std::runtime_error("inconsistent graph cache layout or progress");
+                    std::vector<uint32_t> ids;
+                    TraceItem(*requests[i], input.items[i], ids);
+                }
+            });
+
+            for (size_t i = 0; i < requests.size(); ++i) {
+                current = i;
+                auto &req = *requests[i];
+                const auto &item = input.items[i];
+                if (prefixes) PublishPrefix(req, item, before[i]);
+                ItemProgress progress{item.start, 1, {req.pages.size() - before[i], 0, 0}, {}, uint32_t(i)};
+                report.items.emplace_back(item.key, std::move(progress));
+                ++req.nextStep;
+            }
+            if (rows.size() == 1) ++graphReplays;
+            else ++batchGraphReplays;
+            return std::nullopt;
+        } catch (const ExecutorFailure &e) {
+            return Isolate(*requests[current], input.items[current], e.detail);
+        } catch (const std::exception &e) {
+            return Isolate(*requests[current], input.items[current], {failure, Scope::Worker, e.what()});
+        } catch (...) {
+            return Isolate(*requests[current], input.items[current], {failure, Scope::Worker, "graph batch failure"});
+        }
+    }
+
     /**
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
@@ -1526,11 +1622,10 @@ private:
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
      * @param pending 仅最后一段可借用执行器保留的缓冲区。诊断和中间段须在本次调用内完成。
-     * @param graph 只由本次下发的单行图指令开启，不能由执行器自行选择。
      * @return 已完成范围及新增页数，空表示交由原线程跟踪完成。提交后出错时隔离本卡。
      */
     std::optional<Result<ItemProgress>> RunItem(Request &req, const BatchItem &item, Data &scores,
-                                                uint32_t row, uint32_t rows, ForwardTail *pending, bool graph = false) {
+                                                uint32_t row, uint32_t rows, ForwardTail *pending) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
         const bool sample = item.sampleStep.has_value();
@@ -1558,14 +1653,8 @@ private:
             trace.heads = ForwardHeadTrace();
         }
         try {
-            const auto tracePath = [&](const std::string &dir, const char *prefix) {
-                return dir + "/" + prefix + "_" + std::to_string(req.handle) + "_" +
-                       std::to_string(item.key.generation) + "_" + std::to_string(item.start) + "_" +
-                       std::to_string(item.count) + (prefill ? "_prefill.bin" : "_decode.bin");
-            };
-            if (graph && !graphTraceDir.empty()) trace.graphInputPath = tracePath(graphTraceDir, "graph");
             if (!kvTraceDir.empty() && int(end) > kvLayout.pageLen - 2 && int(item.start) <= kvLayout.pageLen) {
-                const auto file = tracePath(kvTraceDir, "kv");
+                const auto file = ItemPath(req, item, kvTraceDir, "kv");
                 probe = std::make_unique<qwen35::KVProbe>(file, kvLayout, int(item.start), int(end));
                 trace.beforeAppend = [&probe](int layer, const Data &key, const Data &value) {
                     probe->BeforeAppend(layer, false, key);
@@ -1573,7 +1662,7 @@ private:
                 };
             }
             if (!recurrentTraceDir.empty()) {
-                recurrentFile.reset(std::fopen(tracePath(recurrentTraceDir, "recurrent").c_str(), "wbx"));
+                recurrentFile.reset(std::fopen(ItemPath(req, item, recurrentTraceDir, "recurrent").c_str(), "wbx"));
                 if (!recurrentFile) throw std::runtime_error("cannot create Qwen3.5 recurrent trace");
                 trace.recurrent = [this, &recurrentFile](
                         int layer, Qwen3_5Model::RecurrentEvent event, const Data &state) {
@@ -1581,7 +1670,7 @@ private:
                 };
             }
             if (!convTraceDir.empty()) {
-                convFile.reset(std::fopen(tracePath(convTraceDir, "conv").c_str(), "wbx"));
+                convFile.reset(std::fopen(ItemPath(req, item, convTraceDir, "conv").c_str(), "wbx"));
                 if (!convFile) throw std::runtime_error("cannot create Qwen3.5 convolution trace");
                 trace.convHistory = [this, &convFile, count = int(item.count)](
                         int layer, const Data &merged, const Data &history, bool fusedPrefill) {
@@ -1601,7 +1690,7 @@ private:
             req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 trace.progress = &updates;
                 model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
-                                            item.decodeToken, graph);
+                                            item.decodeToken);
                 trace.progress = nullptr;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
                                logits.dataType != DataType::FLOAT32 || logits.Count(0) != plan.vocabCount))
@@ -1627,8 +1716,7 @@ private:
                                       "cannot assemble batch logits");
                 }
                 if (pending) return;
-                // 单行图已在回写线性状态和输出后确认同一条流，不能再附加等待。
-                if (!graph) RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
+                RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
                 embedding->Check();
 
                 // 固定窗口和递归矩阵沿用原尺寸。还须证明本段确实更新过每一层。
@@ -1667,22 +1755,12 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 recurrent trace");
                 if (convFile && std::fclose(convFile.release()) != 0)
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
-                // 仅诊断时回读实际使用的设备槽，不能用主机回执替代输入证据。
-                if (!prefill && (!indexTraceDir.empty() || !progressTraceDir.empty())) {
-                    float id = -1;
-                    if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
-                        !(id >= 0 && id < plan.vocabSize) || id != float(uint32_t(id)))
-                        throw std::runtime_error("invalid device decode trace");
-                    ids.push_back(uint32_t(id));
-                }
-                if (!indexTraceDir.empty()) TraceIndex(req, item, prefill ? 0 : ids.front());
-                if (!progressTraceDir.empty()) TraceProgress(tracePath(progressTraceDir, "progress"), req, ids);
+                TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
-                    TraceProgress(tracePath(releaseTraceDir, "initial"), req, ids);
+                    TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);
             });
             if (pending) return std::nullopt;
             req.position.Confirm(end);
-            if (graph) ++graphReplays;
             if (prefixes) PublishPrefix(req, item, before);
         } catch (const ExecutorFailure &e) {
             return Isolate(req, item, e.detail);
@@ -1901,14 +1979,16 @@ private:
 
 public:
     /**
-     * 先完成整批资源与身份检查，再逐项调用单请求前向，结果行按需要采样的请求紧凑排列。
+     * 先完成整批资源与身份检查，再回放指定图或逐项前向，结果行按需要采样的请求紧凑排列。
      * @param input 独立的抢占释放计划或有序计算区间。Prefill 读取本地输入，Decode 使用本卡 ID。
      * @return 校验不通过时不触碰任何缓存。执行故障由完成句柄反馈，整批禁止重放。
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
-        if (input.graphRows && (!graphReady || input.graphRows != 1 || input.release || input.items.size() != 1 ||
-                                input.items.front().phase != Phase::Decode || input.allowInputRejection))
+        if (input.graphRows && (!graphReady || input.graphRows > 2 || input.release ||
+                                input.graphRows != input.items.size() || input.allowInputRejection ||
+                                std::any_of(input.items.begin(), input.items.end(),
+                                            [](const auto &item) { return item.phase != Phase::Decode; })))
             return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};
         if (tail) return ExecutorError{Code::BUSY, Scope::Batch, "batch in flight"};
         if (input.release) {
@@ -1994,35 +2074,38 @@ public:
 
         BatchReport report;
         report.items.reserve(requests.size());
-        // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
-        const bool defer = !input.graphRows && !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
-                           kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
-                           indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
-        uint32_t row = 0;
-        for (size_t i = 0; i < requests.size(); ++i) {
-            const auto &item = input.items[i];
-            if (rejected[i]) {
-                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
-                error.usage = ResourceUsage{requests[i]->pages.size(), 1, 0};
-                error.inputRejected = true;
-                report.items.emplace_back(item.key, std::move(error));
-                continue;
-            }
-            if (defer && i + 1 == requests.size()) {
-                tail.emplace();
-                tail->start = item.start;
-                tail->initialPages = requests[i]->pages.size();
-                tail->row = row;
-                tail->scores = scores;
-            }
-            auto result = input.graphRows
-                ? RunItem(*requests[i], item, *scores, row, uint32_t(rows.size()), nullptr, true)
-                : RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()), tail ? &*tail : nullptr);
-            if (!result) break;
-            if (auto *error = std::get_if<ExecutorError>(&*result))
+        if (input.graphRows) {
+            if (auto error = RunGraphBatch(requests, input, *scores, report))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
-            report.items.emplace_back(item.key, std::move(*result));
-            if (item.sampleStep) ++row;
+        } else {
+            // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。
+            const bool defer = !traceLayers && !ForwardTrace() && !faultStart && !tracePageRoom &&
+                               kvTraceDir.empty() && convTraceDir.empty() && recurrentTraceDir.empty() &&
+                               indexTraceDir.empty() && progressTraceDir.empty() && releaseTraceDir.empty();
+            uint32_t row = 0;
+            for (size_t i = 0; i < requests.size(); ++i) {
+                const auto &item = input.items[i];
+                if (rejected[i]) {
+                    ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
+                    error.usage = ResourceUsage{requests[i]->pages.size(), 1, 0};
+                    error.inputRejected = true;
+                    report.items.emplace_back(item.key, std::move(error));
+                    continue;
+                }
+                if (defer && i + 1 == requests.size()) {
+                    tail.emplace();
+                    tail->start = item.start;
+                    tail->initialPages = requests[i]->pages.size();
+                    tail->row = row;
+                    tail->scores = scores;
+                }
+                auto result = RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()), tail ? &*tail : nullptr);
+                if (!result) break;
+                if (auto *error = std::get_if<ExecutorError>(&*result))
+                    return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
+                report.items.emplace_back(item.key, std::move(*result));
+                if (item.sampleStep) ++row;
+            }
         }
 
         std::optional<LogitsView> view;
@@ -2162,8 +2245,11 @@ public:
             }
             std::fprintf(stderr, "QWEN35_GRAPH unloaded gpu=%d rows=1 replays=%llu\n",
                          parallel.device, static_cast<unsigned long long>(graphReplays));
+            if (plan.capacity.slots >= 2)
+                std::fprintf(stderr, "QWEN35_BATCH_GRAPH unloaded gpu=%d rows=2 replays=%llu\n",
+                             parallel.device, static_cast<unsigned long long>(batchGraphReplays));
             graphReady = false;
-            graphReplays = 0;
+            graphReplays = batchGraphReplays = 0;
         }
         if (host) host->Clear();
         host.reset();

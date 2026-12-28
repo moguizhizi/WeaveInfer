@@ -89,7 +89,31 @@ def reentry_fixture(directory, name, *, sampling=False):
         (directory / filename).write_bytes(data)
 
 
-def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None):
+def layer_pages(lines, layers, end, name):
+    """/** 对照本卡层序验证线性状态槽和全部 K、V 页，返回共同的物理页号序列。 */"""
+    if len(lines) != len(layers) + 1 or "F" not in layers:
+        raise ValueError(f"wrong layer count {name}")
+    pages = None
+    n = (end + 127) // 128
+    for i, kind in enumerate(layers):
+        rec = lines[i + 1].split()
+        where = f"{name} layer={i}"
+        if rec[:2] != [str(i), kind]:
+            raise ValueError(f"wrong layer {where}")
+        indices = tuple(map(int, rec[2:]))
+        if kind == "L":
+            if indices != (2 * i, 2 * i + 1):
+                raise ValueError(f"wrong linear slots {where}")
+            continue
+        if len(indices) != 2 * n or indices[:n] != indices[n:] or min(indices) < 0 or len(set(indices)) != n:
+            raise ValueError(f"invalid KV mapping {where}")
+        if pages is not None and indices[:n] != pages:
+            raise ValueError(f"inconsistent layer pages {where}")
+        pages = indices[:n]
+    return pages
+
+
+def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None, shared=None):
     """/**
      * 对照进程组逐项回执与 Worker 在前向完成后采集的索引，检查请求和代次隔离。
      * @param directory 只包含一次运行的原始记录。
@@ -98,6 +122,7 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
      * @param batches 各轮按提交顺序排列的上下文、起点与长度。
      * @param requests 以本次运行的上下文编号索引请求身份、代次和输入长度。
      * @param retire 在指定轮次开始前已归还的上下文编号，轮次从零开始。
+     * @param shared 可选的只读整页，给出发布者与必须领取该页的上下文集合。其他页仍须独占。
      * @return 实际核对步数。覆盖错误、身份混淆和引用冲突直接失败。
      */"""
     if not {"L", "F"} == set(layers):
@@ -112,6 +137,7 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
         raise ValueError("wrong reply count")
 
     previous, sampled = {}, {}
+    published = None
     checked = 0
     for rnd, batch in enumerate(batches):
         if rnd in retire:
@@ -137,28 +163,22 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
             elif fields[3]:
                 raise ValueError(f"intermediate prefill sampled {name}")
 
-            pages = None
-            n = (end + 127) // 128
-            for i, kind in enumerate(layers):
-                rec = lines[i + 1].split()
-                where = f"{name} layer={i}"
-                if rec[:2] != [str(i), kind]:
-                    raise ValueError(f"wrong layer {where}")
-                indices = tuple(map(int, rec[2:]))
-                if kind == "L":
-                    if indices != (2 * i, 2 * i + 1):
-                        raise ValueError(f"wrong linear slots {where}")
-                    continue
-                if len(indices) != 2 * n or indices[:n] != indices[n:] or min(indices) < 0 or len(set(indices)) != n:
-                    raise ValueError(f"invalid KV mapping {where}")
-                if pages is not None and indices[:n] != pages:
-                    raise ValueError(f"inconsistent layer pages {where}")
-                pages = indices[:n]
+            pages = layer_pages(lines, layers, end, name)
             old = previous.get(ctx, ())
             if pages[:len(old)] != old:
                 raise ValueError(f"changed live pages {name}")
-            if any(set(pages).intersection(peer) for owner, peer in previous.items() if owner != ctx):
-                raise ValueError(f"shared writable pages {name}")
+            if shared and ctx == shared[0]:
+                if start or end != 128 or published is not None:
+                    raise ValueError("invalid prefix publisher")
+                published = pages[0]
+            if shared and ctx in shared[1] and pages[0] != published:
+                raise ValueError(f"missing physical prefix {name}")
+            for owner, peer in previous.items():
+                if owner == ctx:
+                    continue
+                allowed = {published} if shared and owner in shared[1] and ctx in shared[1] else set()
+                if set(pages).intersection(peer) != allowed:
+                    raise ValueError(f"shared writable pages {name}")
             previous[ctx] = pages
             offset += count
             checked += 1

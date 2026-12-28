@@ -7,10 +7,9 @@
 
 namespace weaveinfer {
 namespace hicache {
-namespace {
 
 /** 仅接受连续的 [pages, tokens, heads, dimension]，拒绝无法整字节寻址的分片。 */
-Part Page(PagedCacheManager &manager, int id) {
+Part PageComponent(PagedCacheManager &manager, int id) {
     if (manager.dims.size() != 4 || manager.dims[1] != manager.pageLen ||
         id < 0 || id >= manager.maxPages || manager.unitSize <= 0 || manager.unitSizeDiv <= 0)
         throw std::invalid_argument("invalid HiCache page shape or id");
@@ -28,8 +27,6 @@ Part Page(PagedCacheManager &manager, int id) {
         throw std::invalid_argument("missing HiCache page storage");
     return {base + id * bytes, bytes, gpu ? (manager.dataDeviceIds.empty() ? 0 : manager.dataDeviceIds[0]) : -1};
 }
-
-} // namespace
 
 void SavePages(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Request> &request,
                const std::vector<Data*> &layers, const std::vector<int> &tokens, uint32_t position,
@@ -62,7 +59,7 @@ void SavePages(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Reques
         auto &key = keys[recorded];
         if (!cache->Eligible(key, prompt, request)) continue;
         std::vector<Part> parts;
-        for (auto *data : layers) parts.push_back(Page(*data->pagedKVCacheData, data->pageIndex[recorded]));
+        for (auto *data : layers) parts.push_back(PageComponent(*data->pagedKVCacheData, data->pageIndex[recorded]));
         // 反复命中同一组只读页时复用已有写回保护，避免请求越多回调链越长。
         if (cache->config.writePolicy == "write_back") {
             std::shared_ptr<Fence> first;
@@ -170,7 +167,7 @@ int Reload::Plan(const std::shared_ptr<Cache> &cache, const std::shared_ptr<Requ
         auto hit = cache->Lookup(keys[p]);
         if (!hit.slot || hit.sizes.size() != layers.size()) break;
         for (size_t i = 0; i < layers.size(); ++i) {
-            if (Page(*layers[i], 0).bytes != hit.sizes[i]) throw std::runtime_error("stale HiCache layout");
+            if (PageComponent(*layers[i], 0).bytes != hit.sizes[i]) throw std::runtime_error("stale HiCache layout");
             if (p >= s.pages[i].size()) bytes += hit.sizes[i];
         }
         s.hits.push_back(std::move(hit));
@@ -239,7 +236,7 @@ bool Reload::Start(int length, const std::vector<Data*> &prepared, size_t reserv
     for (size_t i = 0; i < s.layers.size(); ++i) {
         std::vector<Copy> copies;
         for (size_t p = s.existing[i]; p < s.count; ++p) {
-            auto part = Page(*s.layers[i], s.pages[i][p]);
+            auto part = PageComponent(*s.layers[i], s.pages[i][p]);
             copies.push_back({part.address, s.hits[p-s.base].slot->Data(i), part.bytes, part.gpu});
         }
         if (copies.empty()) continue;

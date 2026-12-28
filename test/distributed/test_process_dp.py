@@ -38,6 +38,10 @@ class ProcessDPTests(unittest.TestCase):
     def args(self, *flags):
         return self.fixture.args(['--dp', '2', '--tp', '1', '--tp-timeout', '5', *flags])
 
+    def model_options(self):
+        """/** 只序列化模型配置允许的公开选项，排除命令行解析器的内部标记。 */"""
+        return {k: v for k, v in vars(self.args()).items() if not k.startswith("_") and k not in ("command", "version")}
+
     def rename_model(self, mode):
         self.model = self.fixture.model.rename(self.root / mode)
         self.fixture.model = self.model
@@ -245,7 +249,7 @@ class ProcessDPTests(unittest.TestCase):
     def test_request_log_json_validation_before_worker_start(self):
         config = self.root / 'log-options.json'
         for value in (False, 0, None, 'invalid'):
-            config.write_text(json.dumps(dict(vars(self.args()), tp_request_log=value)))
+            config.write_text(json.dumps(dict(self.model_options(), tp_request_log=value)))
             with self.subTest(value=value), mock.patch.object(process_tp, 'Qwen3ProcessSession') as session:
                 with self.assertRaisesRegex(ValueError, 'tp-request-log'):
                     make_normal_llm_model(make_normal_parser('test').parse_args([str(config)]))
@@ -317,15 +321,19 @@ class ProcessDPTests(unittest.TestCase):
         self.assertTrue((output / 'startup.failure.json').exists())
         self.assertTrue(next((output / 'replica-0').glob('*/session/shutdown.json')).is_file())
 
-    def test_worker_failure_blocks_new_dispatch_without_retry(self):
+    def test_coordinator_exit_keeps_independent_replica_ready(self):
         with make_normal_llm_model(self.args()) as model:
-            os.kill(model.replicas[0].session._process.pid, signal.SIGKILL)
-            with self.assertRaises((RuntimeError, OSError)):
-                model.generate(self.request)
-            self.assertEqual(model.state, 'failed')
-            with self.assertRaisesRegex(RuntimeError, 'DP pool is failed'):
-                model.generate(self.request)
-            self.assertEqual(model.replicas[1].session._next_id, 1)
+            lost = model.replicas[0].session
+            os.kill(lost._process.pid, signal.SIGKILL)
+            deadline = time.monotonic() + 4
+            while not lost.process_group_reaped:
+                self.assertLess(time.monotonic(), deadline, 'idle coordinator was not reaped')
+                time.sleep(0.01)
+            self.assertEqual(model.state, 'ready')
+            self.assertEqual(model.replica_faults()[0]['dp_rank'], 0)
+            result = model.generate(self.request)
+            self.assertEqual((result['dp_rank'], result['token_ids']), (1, [1]))
+            self.assertEqual(lost._next_id, 1)
 
     def test_cli_termination_during_startup_reaps_and_restores_handler(self):
         from weaveinfer import process_dp
@@ -391,7 +399,7 @@ class ProcessDPTests(unittest.TestCase):
 
     def test_json_uses_same_factory_and_rejects_unsupported_before_launch(self):
         config = self.root / 'options.json'
-        config.write_text(json.dumps(vars(self.args())))
+        config.write_text(json.dumps(self.model_options()))
         with make_normal_llm_model(make_normal_parser('test').parse_args([str(config)])) as model:
             self.assertEqual(model.dp_size, 2)
         with mock.patch.object(process_tp, 'Qwen3ProcessSession') as native:

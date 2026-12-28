@@ -7,6 +7,27 @@
 
 namespace weaveinfer { namespace distributed {
 
+/**
+ * Worker 在 Eager 诊断期间借用的本线程观察器。仅能按流序读取张量，不能持有或改写设备地址。
+ * 实例由诊断调用者持有，解绑并确认复制完成后才能销毁其主机缓冲区。
+ */
+class ProcessSumObserver {
+public:
+    virtual ~ProcessSumObserver() = default;
+
+    /**
+     * 在同一生产流记录一次原地 SUM 的输入或输出。
+     * @param data 本次调用期间有效的连续设备向量。
+     * @param count 有效元素数。
+     * @param type 仅支持 FP16、FP32。
+     * @param stream 本轮的本卡执行流。
+     * @param custom 本次是否实际使用共享显存后端。
+     * @param output 假为提交前的本卡贡献，真为归约后结果。
+     */
+    virtual void Observe(const void *data, size_t count, ncclDataType_t type, cudaStream_t stream,
+                         bool custom, bool output) = 0;
+};
+
 /** 单机进程通信器；固定 IPC 缓冲属于通信组，晚于全部请求图释放。 */
 class ProcessAllReduce {
 public:
@@ -30,17 +51,30 @@ public:
     void Sum(float *data, size_t count);
 
     /**
+     * 使用已核验的 Worker 通信组，将连续 FP16[count] 在当前线程默认流原地求和。
+     * @param data 由调用方持有至同流消费完成的设备输出。
+     * @param count 有效元素数，范围为 1 至 INT32_MAX。
+     * @param group 仅借用，单卡传空时只校验布局。通信失败直接抛出。
+     */
+    static void SumFp16(void *data, size_t count, ncclComm_t group);
+
+    /** 仅诊断时绑定当前前向线程的观察器。传空解除借用，禁止覆盖尚未解绑的观察器。 */
+    static void ObserveSums(ProcessSumObserver *observer);
+
+    /**
      * 同步生产 stream 后读取 GPU 实际调用次数；不能在 capture 中调用。
      * @return 组级路径、计数和本地分配字节；关闭后或屏障未完成时抛异常。
      */
     ProcessAllReduceInfo Info();
 
-    /** 集体关闭；先同步并关闭对端映射，再经屏障释放所有者分配。 */
+    /** 普通路径等待本卡流结束。共享显存路径另行确认所有对端停止访问并解除映射。 */
     void Close();
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl;
+    static void Submit(void *data, size_t count, ncclDataType_t type, ncclComm_t group,
+                       cudaStream_t stream, Impl *workspace);
+    std::unique_ptr<Impl> impl; ///< FP32 固定工作区和本卡流，独占到 Close 完成。
 };
 
 }} // namespace weaveinfer::distributed

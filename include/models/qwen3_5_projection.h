@@ -9,6 +9,49 @@
 namespace weaveinfer {
 #ifdef USE_CUDA
 
+/** 校验本卡稠密算子的 FP16 连续存储，拒绝未就绪、跨卡或有步长间隙的张量。 */
+inline bool Qwen35LocalMatrix(const Data &t, int device) {
+    if (!t.cudaData || t.dataDevice != DataDevice::CUDA || t.dataType != DataType::FLOAT16 ||
+        t.dataDeviceIds.size() != 1 || t.dataDeviceIds.front() != device ||
+        t.strides.size() != t.dims.size()) return false;
+    uint64_t width = 1;
+    for (size_t i = t.dims.size(); i-- > 0;) {
+        if (t.dims[i] <= 0 || t.strides[i] != width || width > UINT64_MAX / t.dims[i]) return false;
+        width *= t.dims[i];
+    }
+    return true;
+}
+
+/**
+ * 进程 TP 按本卡连续通道执行 SiLU(X × Gateᵀ) × (X × Upᵀ)，乘法逐元素进行。
+ * 复用公共 CUDA 算子的融合与回退选择，后续 Down 只读取本卡的 K 个通道。
+ * @param runner 绑定当前 GPU 的算子执行器。
+ * @param input 归一化后的 FP16[B,T,H]。
+ * @param weight 本卡 FP16[2K,H]，先 Gate 的 K 行，再是同序 Up 的 K 行。
+ * @param bias 当前稠密进程布局不带偏置。
+ * @param middle 非融合路径使用的独立 FP16[B,T,2K] 工作区。
+ * @param output 本卡 FP16[B,T,K]，禁止与输入、权重或工作区共用正在访问的地址。
+ */
+inline void Qwen35ProcessGateUp(Qwen3CudaDirectRunner &runner, Data &input, Data &weight, const Data &bias,
+                                Data &middle, Data &output) {
+    const auto device = runner.DeviceId();
+    const auto aliases = [](const Data &a, const Data &b) {
+        return &a == &b || (a.cudaData && a.cudaData == b.cudaData);
+    };
+    if (!bias.dims.empty() || input.dims.size() != 3 || weight.dims.size() != 2 ||
+        !Qwen35LocalMatrix(input, device) || !Qwen35LocalMatrix(weight, device) ||
+        input.dims[2] != weight.dims[1] || weight.dims[0] % 2 ||
+        input.Count(0) > INT32_MAX || uint64_t(input.dims[0]) * input.dims[1] > INT32_MAX / weight.dims[0] ||
+        aliases(input, middle) || aliases(input, output) || aliases(weight, middle) ||
+        aliases(weight, output) || aliases(middle, output))
+        throw std::invalid_argument("invalid Qwen3.5 process Gate/Up layout");
+
+    qwen3cuda::Qwen3CudaLinearSwiglu(runner, input, weight, bias, middle, output);
+    if (!Qwen35LocalMatrix(output, device) || output.dims.size() != 3 || output.dims[0] != input.dims[0] ||
+        output.dims[1] != input.dims[1] || output.dims[2] != weight.dims[0] / 2)
+        throw std::runtime_error("invalid Qwen3.5 process Gate/Up result");
+}
+
 /**
  * 稠密进程 TP 的行并行输出投影，先合并所有卡的局部乘积，再给本卡隐藏状态加一次残差。
  * 在同一执行流依次提交 Linear、SUM 和 AddTo，各卡只需持有本地输入列。当前仅支持无偏置 FP16。
@@ -23,17 +66,7 @@ namespace weaveinfer {
 inline void Qwen35ProcessProjection(Qwen3CudaDirectRunner &runner, Data &input, Data &weight,
                                     const Data &bias, Data &partial, Data &hidden,
                                     const std::function<void(void *, size_t)> &sum) {
-    auto local = [&](const Data &t) {
-        if (!t.cudaData || t.dataDevice != DataDevice::CUDA || t.dataType != DataType::FLOAT16 ||
-            t.dataDeviceIds.size() != 1 || t.dataDeviceIds.front() != runner.DeviceId() ||
-            t.strides.size() != t.dims.size()) return false;
-        uint64_t width = 1;
-        for (size_t i = t.dims.size(); i-- > 0;) {
-            if (t.dims[i] <= 0 || t.strides[i] != width || width > UINT64_MAX / t.dims[i]) return false;
-            width *= t.dims[i];
-        }
-        return true;
-    };
+    auto local = [&](const Data &t) { return Qwen35LocalMatrix(t, runner.DeviceId()); };
     if (!sum || !bias.dims.empty() || &partial == &hidden || &partial == &input || &partial == &weight ||
         (partial.cudaData && (partial.cudaData == hidden.cudaData || partial.cudaData == input.cudaData ||
                               partial.cudaData == weight.cudaData)) ||

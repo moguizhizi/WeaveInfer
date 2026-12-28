@@ -112,7 +112,9 @@ class HTTPTests(unittest.TestCase):
         self.assertIsNone(audits['waiter']['timing']['service_ms'])
         self.assertGreaterEqual(audits['waiter']['timing']['queue_ms'], 0)
         self.assertEqual(self.session.state, "ready")
-        self.assertEqual(self.call("DELETE", "/v1/requests/active")[0], 404)
+        status, ended = self.call("DELETE", "/v1/requests/active")
+        self.assertEqual(status, 200)
+        self.assertEqual(ended["status"], "finished")
 
     def test_disconnect_cancels_active_then_allows_next(self):
         connection = socket.create_connection(self.server.server_address)

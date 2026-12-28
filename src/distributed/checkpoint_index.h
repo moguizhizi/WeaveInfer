@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -202,10 +203,18 @@ struct Index {
         Require(end == fileSize - base, "unindexed safetensors payload: " + path.string());
     }
 
-    /** 打开标准 HF 单文件或 weight_map 分片索引，验证映射与真实文件头一致。 */
-    void IndexDirectory(const fs::path &directory, size_t maxRank) {
+    /**
+     * 打开标准 HF 单文件或分片索引，验证映射与真实文件头一致。
+     * @param directory 模型根目录。
+     * @param maxRank 张量最大维数。
+     * @param observe 预读时在访问前登记每份文件，包含可能不存在的分片索引。
+     */
+    void IndexDirectory(const fs::path &directory, size_t maxRank,
+                        const std::function<void(const fs::path &)> &observe = nullptr) {
         fs::path index = directory / "model.safetensors.index.json";
+        if (observe) observe(index);
         if (!fs::exists(index)) {
+            if (observe) observe(directory / "model.safetensors");
             IndexFile(directory / "model.safetensors", maxRank);
             return;
         }
@@ -219,6 +228,7 @@ struct Index {
             files.insert(name);
         }
         for (const auto &name : files) {
+            if (observe) observe(directory / name);
             IndexFile(directory / name, maxRank);
         }
         Require(sources.size() == mapping.object_items().size(), "weight_map/header tensor count mismatch");

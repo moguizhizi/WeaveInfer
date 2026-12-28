@@ -1,6 +1,8 @@
 // 主机模式核对真实分片读取、回执编解码和拒绝路径。设备模式只对无效文件启动正式 TP1 Worker。
 #include "distributed/executor_protocol.h"
+#include "distributed/generation_budget.h"
 #include "distributed/process_group.h"
+#include "distributed/process_generation.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/weight_validation.h"
 
@@ -39,7 +41,7 @@ void WorkerFailure(const ExecutorCommand &cmd, const std::string &worker, int de
     Rejected([&] { group.ExecuteModel(cmd); }, reason);
     if (group.State() != ProcessGroupState::Failed || !group.Workers().empty())
         throw std::runtime_error("failed group still active");
-    Rejected([&] { group.ExecuteModel(cmd); }, {"requires a ready TP1"});
+    Rejected([&] { group.ExecuteModel(cmd); }, {"requires a ready GPU group"});
     group.Stop();
 }
 
@@ -48,6 +50,8 @@ ExecutorReply Read(const ExecutorCommand &cmd, const ParallelConfig &tp, const s
     qwen35::DenseLayout layout;
     auto info = qwen35::ReadPlan({cmd.modelDir, cmd.modelType, tp}, layout);
     ExecutorReply reply{info.vocabSize};
+    reply.enabled = info.enabled;
+    reply.enabled.insert(reply.enabled.end(), {"preempt_release", "gpu_sampling", "random_sampling"});
     reply.weights.push_back({"previous"});
     const bool fail = mode == "writer_failure";
     if (mode == "swap_gate" || mode == "precision") {
@@ -86,19 +90,136 @@ ShardSlice &Find(ExecutorReply &reply, const std::string &key) {
     throw std::runtime_error("missing fixture slice: " + key);
 }
 
-/** 从各卡读取结果编码真实应答，仅在指定的 Rank 注入错误，记录整组清理回调次数。 */
+/**
+ * 检查协调器保留各卡上限，并按本次请求的实际需求决定准入。
+ * @param result 正式加载汇总结果，TP1 输入为旧版无容量帧。
+ * @param world 提交时的卡数。
+ * @param mode 常规核对，或设计中的四卡异构需求及容量边界。
+ */
+void VerifyCapacity(const ExecutorReply &result, uint32_t world, const std::string &mode) {
+    if (result.weights.empty()) throw std::runtime_error("missing confirmed report");
+    if (world == 1) {
+        if (result.kvPages || !result.rankKVPages.empty()) throw std::runtime_error("invented single capacity");
+        return;
+    }
+    const std::vector<uint64_t> expected = world == 2 ? std::vector<uint64_t>{1000, 980} :
+                                                     std::vector<uint64_t>{1000, 980, 960, 1000};
+    if (result.rankKVPages != expected || result.kvPages != (world == 2 ? 980u : 960u))
+        throw std::runtime_error("lost per-rank capacity");
+    ResidentKVPools pools(world, {result.kvPages, 128}, result.rankKVPages);
+    if (mode == "valid") {
+        if (!result.prefill || result.prefill->minimum != 8 || result.prefill->alignment != 192 ||
+            result.prefill->tailMinimum != 2)
+            throw std::runtime_error("incorrect TP Prefill limits");
+        return;
+    }
+
+    std::vector<uint64_t> needs(world, mode == "kv_above" ? 961 : 960);
+    if (mode == "kv_per_rank") needs = {990, 970, 950, 990};
+    const auto blocked = pools.FirstExceeded([&](size_t rank) { return needs.at(rank); });
+    if (mode == "kv_above" ? blocked != 2u : blocked.has_value())
+        throw std::runtime_error("wrong capacity decision");
+}
+
+/**
+ * 复用单卡真实汇总回执驱动协调器准入，拒绝时不能占用排队位置或创建上下文。
+ * @param load 已校验的单卡加载结果。
+ * @param random 是否启用了随机采样。
+ */
+void CheckAdmission(const ExecutorReply &load, bool random) {
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        if (cmd.op == ExecutorOp::LoadModel) return load;
+        if (cmd.op != ExecutorOp::UnloadModel) throw std::runtime_error("unexpected allocation");
+        return ExecutorReply{};
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "qwen3_5", 128, 0.9, {1, 128});
+    if (session.Features() != load.enabled || session.RankFeatures() != load.rankFeatures)
+        throw std::runtime_error("lost features");
+    GenerationOptions options;
+    options.temperature = 0.7;
+    const auto submit = [&] {
+        return session.Enqueue(1, "10112233445546778899aabbccddeeff", {1}, options);
+    };
+    if (!random) {
+        Rejected(submit, {"unsupported model feature: random_sampling"});
+        options.temperature = 0;
+    }
+    if (submit() != 1 || !session.CancelWaiting(1)) throw std::runtime_error("incorrect request admission");
+    session.Unload();
+    if (!session.Features().empty() || !session.RankFeatures().empty())
+        throw std::runtime_error("features outlived model");
+}
+
+/**
+ * 注入最后一张卡的回执错误，区分字段损坏和缺少必要能力。
+ * @param mode 受测能力场景。
+ * @param names 当前卡将要上报的能力。
+ * @param reason 预期的错误信息片段，正常路径保持为空。
+ */
+void AlterFeatures(const std::string &mode, FeatureSet &names, FeatureSet &reason) {
+    auto remove = [&](const std::string &key) {
+        const auto found = std::find(names.begin(), names.end(), key);
+        if (found == names.end()) throw std::runtime_error("missing test feature");
+        names.erase(found);
+    };
+    if (mode == "caps_missing") {
+        names.clear();
+        reason = {"missing model feature report"};
+    } else if (mode == "caps_required" || mode == "caps_chunk" || mode == "caps_preempt") {
+        const std::string key = mode == "caps_required" ? "gpu_sampling" :
+                                mode == "caps_chunk" ? "chunked_prefill" : "preempt_release";
+        remove(key);
+        reason = {"unsupported model feature: " + key};
+    } else if (mode == "caps_unasked") {
+        names.emplace_back("prefix_cache");
+        reason = {"inconsistent model feature: prefix_cache"};
+    } else if (mode == "caps_mixed") {
+        names.emplace_back("host_prefix");
+        reason = {"inconsistent model feature: host_prefix"};
+    } else if (mode == "caps_optional" || mode == "caps_greedy") {
+        remove("random_sampling");
+    } else if (mode == "caps_duplicate") {
+        names.emplace_back("test");
+    } else if (mode == "caps_zero" || mode == "caps_count" || mode == "caps_overlong") {
+        names.clear();
+    }
+}
+
+/** 从各卡读取结果编码真实应答，在指定的 Rank 注入错误，记录整组清理回调次数。 */
 void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode) {
     std::vector<int> devices;
     std::vector<protocol::Message> messages;
     std::vector<std::string> reason;
+    std::vector<FeatureSet> expected;
+    const bool caps = mode.rfind("caps_", 0) == 0;
+    const bool mixed = mode == "kv_slots" || mode == "kv_conflict";
     for (uint32_t rank = 0; rank < world; ++rank) {
         devices.push_back(3 + int(rank));
         auto reply = Read(cmd, {devices.back(), rank, world}, mode);
         const bool last = rank + 1 == world;
+        if (world > 1) reply.kvPages = rank == 1 ? 980 : rank == 2 ? 960 : 1000;
+        if ((mixed && !rank) || (mode == "kv_slots" && rank == 2) ||
+            (last && (mode == "kv_peer_short" || mode == "kv_bad_frame"))) {
+            const bool slots = mode == "kv_slots" && rank == 2;
+            auto frame = protocol::EncodeWarmupCapacity(cmd, slots ? "slots" : "warmup", slots);
+            if (mode == "kv_bad_frame") {
+                frame[4] ^= 1;
+                reason = {"unexpected warmup capacity report"};
+            }
+            messages.push_back({protocol::Kind::ExecutorReply, 1, 1, std::move(frame)});
+            continue;
+        }
         auto &gate = Find(reply, "layers.0.mlp.gate_proj.weight");
         if (gate.rowBegin != rank * (12 / world) || gate.rowEnd != (rank + 1) * (12 / world))
             throw std::runtime_error("wrong MLP fixture range");
-        if (last && (mode == "duplicate" || mode == "rollback_failure")) {
+        if (last && mode == "kv_missing") {
+            reply.kvPages = 0;
+            reason = {"missing loaded KV capacity"};
+        } else if (last && (mode == "duplicate" || mode == "rollback_failure" || mode == "kv_conflict")) {
             gate.rowBegin = 0;
             gate.rowEnd = 12 / world;
             reason = {"gate_proj.weight", "expected=rows=[" + std::to_string(12 - 12 / world) + ",12)",
@@ -116,11 +237,41 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
             ++reply.vocab;
             reason = {"vocabulary mismatch"};
         }
+        // 合法回执同时核对各卡约束交集。尾部破坏用例先写完扩展，区别于截断场景。
+        if (mode == "trailing") reply.kvPages = 16;
+        if ((mode == "valid" && world > 1) || mode == "trailing")
+            reply.prefill = rank ? PrefillLimits{8, 96, 1} : PrefillLimits{4, 64, 2};
+        if (mode == "truncated") reply.enabled.clear();
+        if (caps) {
+            if (cmd.prefix) reply.enabled.emplace_back("prefix_cache");
+            if (world > 1 && rank == 0) reply.enabled.emplace_back("optional_on_root");
+            if (rank) std::reverse(reply.enabled.begin(), reply.enabled.end());
+            if (last) AlterFeatures(mode, reply.enabled, reason);
+            expected.push_back(reply.enabled);
+        }
         auto frame = protocol::EncodeReply(cmd, reply);
-        if (last && mode == "truncated") {
+        if (last && (mode == "caps_count" || mode == "caps_zero" || mode == "caps_overlong")) {
+            protocol::Put32(frame, protocol::kModelFeatures);
+            if (mode == "caps_overlong") {
+                protocol::Put32(frame, 1);
+                protocol::Put32(frame, 65);
+                frame.insert(frame.end(), 65, 'a');
+                reason = {"invalid model string length"};
+            } else {
+                protocol::Put32(frame, mode == "caps_zero" ? 0 : 65);
+                reason = {"invalid model feature count"};
+            }
+        } else if (last && mode == "caps_short") {
+            frame.pop_back();
+            reason = {"invalid model string length"};
+        } else if (last && (mode == "caps_duplicate" || mode == "caps_name")) {
+            if (mode == "caps_duplicate") std::copy_n("text", 4, frame.end() - 4);
+            else frame.back() = 'A';
+            reason = {"invalid model features"};
+        } else if (last && mode == "truncated") {
             frame.pop_back();
             reason = {"truncated process TP integer"};
-        } else if (last && mode == "trailing") {
+        } else if (last && (mode == "trailing" || mode == "caps_trailing")) {
             frame.push_back(0);
             reason = {"unexpected executor"};
         }
@@ -129,15 +280,36 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
 
     size_t rollbacks = 0;
     auto confirm = [&] {
-        auto replies = ConfirmWeightLoad(cmd, devices, messages, [&] {
+        auto result = ConfirmWeightLoad(cmd, devices, messages, [&] {
             ++rollbacks;
             if (mode == "rollback_failure") throw std::runtime_error("cleanup timeout");
         });
-        if (replies.size() != world || replies.back().weights.empty())
-            throw std::runtime_error("missing confirmed report");
+        VerifyCapacity(result, world, mode);
+        if (caps) {
+            auto common = expected.front();
+            if (world > 1) common.pop_back();
+            if (mode == "caps_optional") common.pop_back();
+            if (result.enabled != common || result.rankFeatures != expected)
+                throw std::runtime_error("wrong rank order or feature intersection");
+            if (mode == "caps_greedy" || mode == "caps_sample")
+                CheckAdmission(result, mode == "caps_sample");
+        }
     };
-    if (reason.empty()) {
-        if (mode != "valid") throw std::runtime_error("unknown receipt test");
+    if (mode == "kv_peer_short" || mode == "kv_slots") {
+        try {
+            confirm();
+            throw std::runtime_error("missed capacity failure");
+        } catch (const WarmupCapacityError &error) {
+            const bool slots = mode == "kv_slots";
+            const std::string expected = slots ? "rank=2 gpu=5 slots" : "rank=1 gpu=4 warmup";
+            if (error.slotsOnly != slots || error.what() != expected)
+                throw std::runtime_error("wrong capacity failure");
+        }
+    } else if (reason.empty()) {
+        if (mode != "valid" && mode != "kv_per_rank" && mode != "kv_equal" && mode != "kv_above" &&
+            mode != "caps_single" && mode != "caps_common" && mode != "caps_optional" &&
+            mode != "caps_prefix" && mode != "caps_greedy" && mode != "caps_sample")
+            throw std::runtime_error("unknown receipt test");
         confirm();
     } else {
         reason.insert(reason.end(), {"scope=Group", "rank=" + std::to_string(world - 1),
@@ -145,7 +317,8 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
         if (mode == "rollback_failure") reason.emplace_back("unload unconfirmed: cleanup timeout");
         Rejected(confirm, reason);
     }
-    if (rollbacks != (reason.empty() ? 0u : 1u)) throw std::runtime_error("wrong unload count");
+    const bool rollback = !reason.empty() && !mixed && mode != "kv_bad_frame";
+    if (rollbacks != size_t(rollback)) throw std::runtime_error("wrong unload count");
 }
 } // namespace
 
@@ -158,6 +331,11 @@ int main(int argc, char **argv) {
         ExecutorCommand cmd{ExecutorOp::LoadModel};
         cmd.modelType = "qwen3_5";
         cmd.modelDir = argv[1];
+        if (mode == "caps_prefix" || mode == "caps_mixed") cmd.prefix = PrefixOptions{};
+        if (mode.rfind("kv_", 0) == 0 || mode.rfind("caps_", 0) == 0) {
+            cmd.requestSlots = 4;
+            cmd.prefillLimit = 128;
+        }
         const std::map<std::string, std::vector<std::string>> rejected{
             {"missing_file", {"part2.safetensors"}}, {"truncated_file", {"tensor size/offset mismatch"}},
             {"offset", {"tensor size/offset mismatch", "expected_bytes=", "payload_bytes="}},

@@ -6048,6 +6048,135 @@ namespace weaveinfer {
     }
 
     /**
+     * 逐物理页计算可回收容量。即使父页没有活动引用，仍须等所有子页均可移出才计入。
+     * @param pool 已持有页锁的本卡单个 K 或 V 池。只观察传输保护，不等待或解除它。
+     * @return 可按现有叶子淘汰顺序回收的总页数。索引或引用不一致时拒绝本次计划。
+     */
+    static size_t ReclaimablePrefixPages(const PagedCacheManager &pool) {
+        std::vector<CacheTrieNode *> leaves;
+        std::unordered_map<CacheTrieNode *, size_t> children;
+        for (int page : pool.triePages) {
+            if (page < 0 || page >= pool.maxPages || pool.pageRefCount.at(page) != 0 ||
+                !pool.triePagesSet.count(page) || pool.freePagesSet.count(page))
+                throw std::runtime_error("invalid cached page ownership");
+            auto *node = pool.pageToTrieNode.at(page);
+            if (!node || node->pageId != page || !node->parent || pool.pageTimestamp.at(page) != node->timestamp ||
+                node->parent->children.at(node->edgeHash) != node)
+                throw std::runtime_error("invalid cached page link");
+            if (!children.emplace(node, node->children.size()).second)
+                throw std::runtime_error("duplicate cached page");
+            if (pool.transfers.count(page)) continue;
+            if (node->children.empty()) leaves.push_back(node);
+        }
+
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            auto parent = children.find(leaves[i]->parent);
+            if (parent == children.end() || pool.transfers.count(parent->first->pageId)) continue;
+            if (!parent->second) throw std::runtime_error("inconsistent prefix children");
+            --parent->second;
+            if (!parent->second) leaves.push_back(parent->first);
+        }
+        return leaves.size();
+    }
+
+    /**
+     * 在持锁期间生成不含在途页的预选，保持原分配器的空闲页栈和叶子 LRU 次序。
+     * @param pool 本卡物理页池。所有活动请求须已领取其前缀使用权。
+     * @param count 执行计划实际需要追加的物理页数，零表示只统计容量。
+     * @return 空闲和可回收数量分别给出，只有全部追加量可满足时才返回完整页序。
+     */
+    static KVAppendPlan PlanReadyPages(const PagedCacheManager &pool, size_t count) {
+        if (pool.maxPages < 0 || pool.pageRefCount.size() != size_t(pool.maxPages) ||
+            pool.pageLastUsed.size() != size_t(pool.maxPages) || pool.freePagesSet.size() != pool.freePages.size() ||
+            pool.triePagesSet.size() != pool.triePages.size() ||
+            pool.freePages.size() + pool.triePages.size() > size_t(pool.maxPages))
+            throw std::runtime_error("invalid worker page pool");
+
+        KVAppendPlan plan;
+        std::unordered_set<int> seen;
+        for (auto it = pool.freePages.rbegin(); it != pool.freePages.rend(); ++it) {
+            const int page = *it;
+            if (page < 0 || page >= pool.maxPages || pool.pageRefCount.at(page) || !pool.freePagesSet.count(page) ||
+                pool.pageToTrieNode.count(page) || !seen.insert(page).second)
+                throw std::runtime_error("invalid free page ownership");
+            if (pool.transfers.count(page)) continue;
+            ++plan.immediate;
+            if (plan.order.size() < count) plan.order.push_back(page);
+        }
+        plan.reclaimable = ReclaimablePrefixPages(pool);
+        if (count > plan.immediate + plan.reclaimable) {
+            plan.order.clear();
+            return plan;
+        }
+        if (plan.order.size() < count) {
+            auto candidates = pool.triePages;
+            candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [&](int page) {
+                return pool.transfers.count(page) != 0;
+            }), candidates.end());
+            std::unordered_map<CacheTrieNode *, size_t> removed;
+            while (plan.order.size() < count) {
+                const int index = SelectPrefixLeaf(pool, candidates, &removed);
+                if (index < 0) throw std::runtime_error("missing eligible prefix leaf");
+                const int page = candidates[index];
+                plan.order.push_back(page);
+                ++removed[pool.pageToTrieNode.at(page)->parent];
+                candidates[index] = candidates.back();
+                candidates.pop_back();
+            }
+        }
+        return plan;
+    }
+
+    /**
+     * 在进程端批次写入前预选，预选期间不改变任何引用、淘汰次序或传输状态。
+     * @param count 本次追加页数，也可传零单独读取两项容量。
+     * @return 本池预选快照，不能跨页池使用。
+     */
+    KVAppendPlan PagedCacheManager::PlanWorkerAppend(size_t count) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        return PlanReadyPages(*this, count);
+    }
+
+    /**
+     * 在本池锁内确认即将使用的物理页，复核失败时禁止继续写入。
+     * 依次移除叶子，再把它们放在原空闲页之后供正常分配器领取。未完成传输的页不参与。
+     * @param plan 所有必需池均已完成预检后的本池计划。不接受统计快照或容量不足的计划。
+     */
+    void PagedCacheManager::ConfirmWorkerAppend(const KVAppendPlan &plan) {
+        std::lock_guard<std::mutex> guard(pageIndexLocker);
+        const auto count = plan.order.size();
+        if (!count) throw std::invalid_argument("missing worker append order");
+        const auto now = PlanReadyPages(*this, count);
+        if (plan.immediate != now.immediate || plan.reclaimable != now.reclaimable || plan.order != now.order)
+            throw std::runtime_error("stale worker append plan");
+
+        if (!transfers.empty()) {
+            std::stable_partition(freePages.begin(), freePages.end(), [&](int page) {
+                return transfers.count(page) != 0;
+            });
+        }
+        const auto target = count - std::min(count, plan.immediate);
+        for (size_t i = count - target; i < count; ++i) {
+            const auto page = plan.order[i];
+            auto *node = pageToTrieNode.at(page);
+            if (!node->children.empty() || transfers.count(page) || pageRefCount.at(page) ||
+                !triePagesSet.erase(page))
+                throw std::runtime_error("unsafe prefix reclaim");
+            RemoveTrieLeaf(node, page, pageToTrieNode);
+            ++evictedPages;
+            if (!freePagesSet.insert(page).second) throw std::runtime_error("duplicate reclaimed page");
+        }
+        if (target) {
+            triePages.erase(std::remove_if(triePages.begin(), triePages.end(), [&](int page) {
+                return !triePagesSet.count(page);
+            }), triePages.end());
+            freePages.insert(freePages.end() - plan.immediate, plan.order.rbegin(), plan.order.rbegin() + target);
+        }
+        if (freePages.size() < count || !std::equal(plan.order.begin(), plan.order.end(), freePages.rbegin()))
+            throw std::runtime_error("unconfirmed worker append order");
+    }
+
+    /**
      * 为批量 Decode 生成即将写入的物理页号，按顺序模拟叶子淘汰。
      * 调度器串行执行预选、写入与领页。只兑现旧内容的搬运保护，不提前修改索引、
      * 引用或淘汰计数。候选不足时在首次写入前报错。

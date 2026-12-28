@@ -32,7 +32,11 @@ enum class Kind : uint32_t {
     CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
     ReloadCancelled,  // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
     ExecutorCommand, ExecutorReply, // 公共执行接口，保留所有旧指令编号。
-    CancelAhead ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
+    CancelAhead, ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
+    ReleasePending, ///< 原归还尚在进行，回显首发序号和消息体。本帧不确认释放或恢复容量。
+    ExecutorFailure, ///< 公共执行器的终止错误，原会话、指令序号和来源卡必须匹配。
+    ExecutorRejected, ///< 执行前拒绝，未修改已有执行器或请求资源。各操作独立核对拒绝依据。
+    ExecutorUnload   ///< 独立的公共模型卸载，操作由帧头标识，线上消息体必须为空。
 };
 struct Message {
     Kind kind;
@@ -41,12 +45,15 @@ struct Message {
     std::vector<uint8_t> payload;
 };
 
+struct ControlTail;
+
 /** 通信线程为本次事务借用的 Worker 身份和句柄，事务结束后才可关闭或回收。 */
 struct WorkerWatch {
     int rank;   ///< 本次启动的组内编号，按此编号归属响应。
     int fd;     ///< 当前会话的非阻塞控制连接。
     int pidfd;  ///< 对应子进程的 Linux 退出监听句柄。
     int pid;    ///< 本次创建的子进程号，用于读取退出诊断。
+    ControlTail *tail{}; ///< 通信线程借用本连接的迟到回执记录。无重试的独立检查可为空。
 };
 
 /** 单次控制事务的退出监控上下文；session/sequence 用于识别退出前留下的错误回复。 */
@@ -104,6 +111,8 @@ public:
     bool Start(int connection, const Message &reply, Deadline until, bool pressureProbe = false);
     /** 仅在没有已排队的续算时调用，接收先到达的下一帧或写完上一轮结果。 */
     bool ReceiveOrDrain(Message &incoming);
+    /** 检查本卡计算句柄时最多续写一次上一帧，暂时不可写则交回本卡事件循环。 */
+    void Advance() { if (Pending()) Progress(); }
     /** 发送下一个应答之前按原时限写完上一帧，禁止交错两个消息体。 */
     void Drain();
 };
@@ -116,6 +125,14 @@ void HoldReplyReader(int fd, Deadline deadline);
 void Send(int fd, const Message &message, Deadline deadline, const WaitContext *context = nullptr);
 /** 只取已完整到达的帧。单读者独占连接，半帧保留给后续读取。 */
 bool TryReceive(int fd, Message &message);
+/**
+ * Worker 在跟踪一次归还时增量读取下一帧，连接上的数据由当前线程独占消费。
+ * @param fd 借用本卡的控制连接。
+ * @param message 收齐后交付调用者做会话、指令号和业务校验。
+ * @param finish 检查一次原句柄并在就绪时发送最终回执。返回真后不再调用。
+ * @return 已读完整消息时为真。归还先完成且没有消费下一帧时为假。断连或协议错误抛异常。
+ */
+bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish);
 Message Receive(int fd, Deadline deadline, const WaitContext *context = nullptr);
 void CheckWorkerExits(const WaitContext &context);
 void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequence);

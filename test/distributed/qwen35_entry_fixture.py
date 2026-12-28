@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """只为进程入口测试模拟原生应答，协调器和工作进程使用独立的真实 PID。"""
 
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,31 @@ def send(channel, message):
     """/** 将本次模拟的 JSON 应答按常驻会话格式封装。 */"""
     data = json.dumps(message).encode()
     channel.sendall(struct.pack("!I", len(data)) + data)
+
+
+def growth_response(channel, name, report, cache, data):
+    """/**
+     * 模拟已交付部分 Token 的常驻页增长错误，保留真实消息标识供会话核对。
+     * @param channel 本次会话连接。
+     * @param name 用例目录名，指定所需的单处证据破坏。
+     * @param report 协调器与参与卡身份。
+     * @param cache 各卡已完成清理时的零占用证据。
+     * @param data 会话发送的原始请求。
+     */"""
+    mode = name.removeprefix("resident_growth_")
+    steps = [dict(token_id=7), dict(token_id=8)] if mode == "stream" else [dict(token_id=7)]
+    if data.get("stream_tokens"):
+        for index, step in enumerate(steps):
+            send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=index, **step))
+    result = dict(report, event="result", status="FAIL", cancelled=False, reusable=True, admitted=True,
+                  id=data["id"], uuid=data["uuid"], steps=steps, request=data["request"], finish_reason="error",
+                  cache_after_error=cache, error="next generation step exceeds resident KV capacity")
+    changes = dict(waiting=dict(admitted=False), no_steps=dict(steps=[]), flag=dict(cancelled=True),
+                   wrong_request=dict(request={}), wrong_reason=dict(finish_reason="length"),
+                   new_output=dict(token_ids=[7]), bad_token=dict(steps=[dict(token_id=True)]),
+                   active=dict(cache_after_error=[dict(cache[0], active=True), *cache[1:]]))
+    result.update(changes.get(mode, {}))
+    send(channel, result)
 
 
 def deadline_responses(channel, model, report, cache, receive, reader):
@@ -155,7 +181,7 @@ def concurrent(channel, model, report, cache):
     ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                  token_events=True, cancellation="request_id_datagram",
                  session_multiplex=True if case == "mux_bad_capability" else 1)
-    if case.startswith("mux_round_") and case != "mux_round_no_kv":
+    if (case.startswith("mux_round_") or len(cache) > 1) and case != "mux_round_no_kv":
         ready["kv_capacity"] = dict(page_tokens=128, max_available_pages=16)
     if case == "mux_round_no_mux":
         ready["session_multiplex"] = 0
@@ -222,28 +248,433 @@ def concurrent(channel, model, report, cache):
         send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
-def serve(args, report):
+def resident_load(report, active):
+    """/** 模拟各卡有效单池上限不同、同一请求占用的活动页数相同。 */"""
+    workers = [dict(rank=w["rank"], total_pages=16 + w["rank"], free_pages=16 + w["rank"] - active)
+               for w in report["workers"]]
+    return dict(workers=workers, kv_cache_usage=active / 16)
+
+
+def resident_events(channel, report, data, case):
+    """/** 仅在入口显式订阅后返回按提交编号和 UUID 关联的常驻负载。 */"""
+    if not data.get("stream_load"):
+        return
+    first = resident_load(report, 2)
+    if case == "resident_load_unbalanced":
+        first["workers"][1]["free_pages"] += 1
+    if case == "resident_load_drift":
+        first["workers"][1].update(total_pages=18, free_pages=16)
+    if case == "resident_load_zero":
+        first = resident_load(report, 0)
+    if case == "resident_load_pressure":
+        first["kv_cache_usage"] = 0.75
+    event = dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0, phase="running", **first)
+    if case == "resident_load_sequence":
+        event["sequence"] = 1
+    send(channel, event)
+    if data.get("stream_tokens"):
+        send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=0, token_id=3))
+    if case != "resident_load_incomplete":
+        final = resident_load(report, 1 if case == "resident_load_other" else 0)
+        send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=1, phase="complete", **final))
+
+
+def dp_pair(channel, reader, model, report, cache):
+    """/** 两个请求均已送达本组后再逆序应答，逐项释放。用于检查另一个请求仍在执行时的归属和占用。 */"""
+    device = report["workers"][0]["device"]
+
+    def read():
+        header = reader.read(4)
+        if not header:
+            raise RuntimeError("DP session closed during batch")
+        return json.loads(reader.read(struct.unpack("!I", header)[0]))
+
+    def load(data, active, final):
+        if data.get("stream_load"):
+            send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=int(final),
+                               phase="complete" if final else "running", **resident_load(report, active)))
+
+    frames = []
+    for index in (1, 2):
+        data = read()
+        if data["op"] != "generate" or data["id"] != index or data["request"]["max_new_tokens"] != 1:
+            raise RuntimeError("expected multiplexed DP submissions")
+        frames.append(data)
+        load(data, index, False)
+        path = model / f"dev{device}-frame-{index}.json"
+        path.with_suffix(".tmp").write_text(json.dumps(data))
+        path.with_suffix(".tmp").replace(path)
+
+    for data in reversed(frames):
+        index = data["id"]
+        cancel = device == 0 and index == 2 and model.name.endswith("_cancel")
+        if cancel:
+            if read() != dict(id=index, uuid=data["uuid"], op="cancel"):
+                raise RuntimeError("misdirected DP cancellation")
+        else:
+            end = time.monotonic() + 6
+            while not (model / f"release-{index}").exists():
+                if time.monotonic() >= end:
+                    raise TimeoutError("missing release notification")
+                time.sleep(0.005)
+
+        result = dict(report, event="result", id=index, uuid=data["uuid"], request=data["request"], reusable=True)
+        if cancel:
+            result.update(status="FAIL", cancelled=True, admitted=True, steps=[], cache_after_error=cache,
+                          finish_reason="cancelled", error="generation cancelled")
+        else:
+            token = data["request"]["token_ids"][0] + index + device
+            if data.get("stream_tokens"):
+                send(channel, dict(event="token", id=index, uuid=data["uuid"], index=0, token_id=token))
+            result.update(token_ids=[token], finish_reason="length", cache_after_generate=cache)
+        load(data, index - 1, True)
+        send(channel, result)
+
+
+def replace_workers(channel, root, report, ready, children, stack, during=None):
+    """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
+    mode = root.name.removeprefix("resident_load_dp_wr_")
+    if report["workers"][0]["device"] and mode != "all":
+        return
+
+    def wait(name):
+        deadline = time.monotonic() + 10
+        while not (root / name).exists():
+            if time.monotonic() > deadline:
+                raise TimeoutError(name)
+            time.sleep(0.01)
+
+    if mode == "probe" or mode.startswith("flight_"):
+        if children[-1].wait(timeout=8) != -9:
+            raise RuntimeError("test worker did not exit as expected")
+    else:
+        wait("trigger")
+    pid = os.getpid()
+    if mode != "survivor":
+        for child in children:
+            child.stdin.close()
+            child.wait(timeout=3)
+    lost = dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="idle exit")
+    if mode == "origin":
+        lost["coordinator_pid"] += 1
+    if mode != "unsolicited":
+        send(channel, lost)
+    if mode == "duplicate":
+        send(channel, lost)
+    if mode == "failed":
+        send(channel, dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, reason="load failed"))
+        return
+
+    if during is not None:
+        during()
+    wait("resume")
+    new = [stack.enter_context(subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                                                stdin=subprocess.PIPE)) for _ in children]
+    workers = [dict(old, pid=child.pid) for old, child in zip(report["workers"], new, strict=True)]
+    if mode == "stale":
+        workers[0]["pid"] = children[0].pid
+    if mode == "rank":
+        workers[0]["rank"] = 1
+    if mode == "foreign":
+        workers[0]["pid"] = pid
+    report.update(workers=workers, worker_epoch={"epoch": 0, "skip": 2, "excess": 3, "bool": True}.get(mode, 1))
+    fresh = dict(ready, event="worker_group_ready", **report)
+    if mode == "capacity":
+        fresh["kv_capacity"]["max_available_pages"] += 1
+    if mode == "history":
+        fresh["startup_attempts"][0]["worker_pid"] = new[0].pid
+    if mode == "load":
+        fresh["load"] = resident_load(report, 2)
+    if mode == "drift":
+        fresh["load"]["workers"][1].update(total_pages=18, free_pages=18)
+    send(channel, fresh)
+    if mode == "old_result":
+        report["workers"] = report["initial_workers"]
+
+
+def inflight_probe(channel, root, report, ready, children, stack, cache, data):
+    """/** 验证专用检查器的注入时刻与服务事件。只处理模拟提交，不产生原生进度证据。 */"""
+    key = dict(id=data["id"], uuid=data["uuid"])
+    inject = data["id"] == 2
+    decode = "flight_decode_" in root.name
+    send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+    if inject and not decode:
+        replace_workers(channel, root, report, ready, children, stack)
+    top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
+               candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
+    count = 2 if inject and decode else data["request"]["max_new_tokens"]
+    if data.get("stream_tokens"):
+        for step in range(count):
+            send(channel, dict(key, event="token", index=step, token_id=3))
+    if inject and decode:
+        replace_workers(channel, root, report, ready, children, stack)
+    send(channel, dict(key, event="load", sequence=1, phase="complete", **resident_load(report, 0)))
+    result = dict(report, event="result", **key, admitted=True, request=data["request"],
+                  steps=[dict(token_id=3, top5=top)] * count, reusable=True)
+    if inject and decode:
+        result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
+                      error="generation interrupted by worker group failure",
+                      worker_recovery=dict(generation="1", worker_epoch=1, kind="interrupted"))
+    else:
+        result.update(token_ids=[3] * count, finish_reason="length", cache_after_generate=cache)
+    send(channel, result)
+
+
+def stop_in_rebuild(channel, reader, root, report, ready, children, stack, cache, data):
+    """/** 在新组尚未就绪时，仅交付收到取消或到期的原提交。等待测试端放行后才启动新组。 */"""
+    name = root.name.removeprefix("resident_load_dp_wr_stop_")
+    key = dict(id=data["id"], uuid=data["uuid"])
+    prefill = name.startswith("prefill")
+    if prefill:
+        send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+
+    def stop():
+        timeout = "deadline_ns" in data
+        if not timeout and name != "unsent":
+            cancel = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
+            if cancel != dict(key, op="cancel"):
+                raise RuntimeError("unexpected cancellation frame")
+        if timeout and name != "early":
+            time.sleep(max(0, (int(data["deadline_ns"]) - time.monotonic_ns()) / 1e9))
+        info = dict(kind="stopped", worker_epoch=0, old_group_reaped=name != "unreaped")
+        result = dict(report, event="result", **key, admitted=prefill, reusable=True, worker_recovery=info,
+                      request=data["request"], status="FAIL", cancelled=not timeout, steps=[], cache_after_error=cache,
+                      finish_reason="timeout" if timeout else "cancelled",
+                      error="request deadline exceeded" if timeout else "generation cancelled")
+        if timeout:
+            result["deadline_ns"] = "1" if name == "wrong_deadline" else data["deadline_ns"]
+        if name == "output":
+            result["steps"] = [dict(token_id=3)]
+        if name == "epoch":
+            info["worker_epoch"] = 1
+        send(channel, result)
+
+    replace_workers(channel, root, report, ready, children, stack, during=stop)
+
+
+def fail_group(channel, reader, mode):
+    """/** 收齐指定提交后模拟单次组失败，覆盖准备、生成、收尾并保留错序回执。 */"""
+    rows = []
+    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate") else ("waiting",)
+    for kind in kinds:
+        data = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
+        key = dict(id=data["id"], uuid=data["uuid"])
+        count = int(kind == "interrupted") + 2 * int(kind == "cleanup")
+        if data.get("stream_tokens"):
+            for step in range(count):
+                send(channel, dict(key, event="token", index=step, token_id=3 + step))
+        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=count,
+                         finish_reason="length" if kind == "cleanup" else "error"))
+    pid = os.getpid()
+    send(channel, dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="lost"))
+    failed = dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, requests=rows,
+                  reason="attempts exhausted")
+    if mode == "reap":
+        failed.update(reason="worker still present", worker_attempts=0)
+    if mode == "mixed":
+        rows.reverse()
+    if mode == "duplicate":
+        rows[-1] = rows[0]
+    if mode == "unconfirmed":
+        rows.clear()
+    if mode == "bad_uuid":
+        rows[0]["uuid"] = "bad"
+    if mode == "wrong_id":
+        rows[0]["id"] += 1
+    if mode == "bad_count":
+        rows[0].update(kind="interrupted", admitted=True, step_count=1)
+    if mode == "bad_reason":
+        rows[0]["finish_reason"] = "length"
+    if mode == "bad_generation":
+        rows[0]["generation"] = "0"
+    if mode == "bad_list":
+        failed["requests"] = {}
+    if mode == "bad_attempt":
+        failed["worker_attempts"] = 3
+    send(channel, failed)
+
+
+def handoff(channel, root, report, ready, children, stack, cache, data):
+    """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
+    mode = root.name.removeprefix("resident_load_dp_wr_")
+    key = dict(id=data["id"], uuid=data["uuid"])
+    send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
+    if mode != "retry":
+        send(channel, dict(key, event="token", index=0, token_id=3))
+    replace_workers(channel, root, report, ready, children, stack)
+    if mode == "retry":
+        send(channel, dict(key, event="load", sequence=1, phase="running", **resident_load(report, 2)))
+        send(channel, dict(key, event="token", index=0, token_id=3))
+    send(channel, dict(key, event="load", sequence=2 if mode == "retry" else 1, phase="complete",
+                       **resident_load(report, 0)))
+    result = dict(report, event="result", **key, request=data["request"], steps=[dict(token_id=3)],
+                  admitted=True, reusable=True)
+    if mode != "retry":
+        result["worker_recovery"] = dict(generation="1", worker_epoch=1,
+                                         kind="cleanup" if mode == "cleanup" else "interrupted")
+    if mode in ("retry", "cleanup"):
+        result.update(token_ids=[3], finish_reason="length", cache_after_generate=cache)
+    else:
+        result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
+                      error="generation interrupted by worker group failure")
+        if mode == "bad_epoch":
+            result["worker_recovery"]["worker_epoch"] = 0
+        if mode == "bad_generation":
+            result["worker_recovery"]["generation"] = "01"
+        if mode == "bad_output":
+            result["token_ids"] = [3]
+    send(channel, result)
+
+
+def serve(args, report, children, stack):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
-    cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0)]
+    cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
     with socket.socket(fileno=int(args["--session-fd"])) as channel:
         if Path(args["--model"]).name.startswith("mux_"):
             return concurrent(channel, Path(args["--model"]), report, cache)
         case = Path(args["--model"]).name
         capability = {}
+        if case.startswith("resident_prefix_") or case == "resident_load_dp_cache":
+            if args.get("--prefix-cache") != "1":
+                raise ValueError("expected native prefix cache")
+            if case.startswith("resident_prefix_host_"):
+                cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
+                selective = case.endswith("_selective")
+                if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
+                        cfg["local_processes"] != len(report["workers"]) or
+                        cfg["available_bytes"] != str(64 << 30) or
+                        cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
+                        cfg["hicache_write_policy"] != ("write_through_selective" if selective else "write_through") or
+                        cfg["hicache_eviction_policy"] != ("arc" if selective else "lru")):
+                    raise ValueError("wrong worker host cache configuration")
+            elif "WEAVEINFER_WORKER_HICACHE" in os.environ:
+                raise ValueError("unexpected worker host cache configuration")
+            if case.startswith(("resident_prefix_host_", "resident_prefix_caps_")):
+                base = ["text", "greedy", "gpu_sampling", "chunked_prefill", "prefix_cache", "preempt_release"]
+                if case.startswith("resident_prefix_host_"):
+                    base.append("host_prefix")
+                ranks = [list(base) for _ in report["workers"]]
+                report["model_features"] = dict(common=list(base), ranks=ranks)
+                if len(ranks) > 1:
+                    ranks[0].append("optional_on_root")
+                    ranks[-1].reverse()
+                fault = case.removeprefix("resident_prefix_caps_")
+                if fault == "count":
+                    ranks.pop()
+                elif fault == "null":
+                    report["model_features"] = None
+                elif fault == "extra":
+                    report["model_features"]["extra"] = []
+                elif fault == "missing":
+                    ranks[-1].remove("gpu_sampling")
+                elif fault == "prefix":
+                    ranks[-1].remove("prefix_cache")
+                elif fault == "host":
+                    ranks[0].append("host_prefix")
+                elif fault == "duplicate":
+                    ranks[0].append("text")
+                elif fault == "invalid":
+                    ranks[0].append("Bad")
+                elif fault == "overlong":
+                    ranks[0].append("a" * 65)
+                elif fault == "oversized":
+                    ranks[0].extend("a" + str(i) for i in range(64))
+                elif fault == "empty":
+                    ranks[0].clear()
+                elif fault == "wrong_common":
+                    report["model_features"]["common"].append("optional_on_root")
+                elif fault == "order":
+                    report["model_features"]["common"].reverse()
+                elif fault == "not_string":
+                    ranks[0].append([])
+                elif case == "resident_prefix_host_missing":
+                    report.pop("model_features")
+            report["prefix_cache"] = {
+                "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
+                for unit in ("tokens", "pages")}
+            if case == "resident_prefix_missing":
+                report.pop("prefix_cache")
+            if case == "resident_prefix_bool":
+                report["prefix_cache"]["snapshot_pages"] = False
+        if case.startswith("resident_"):
+            capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
+                              request_deadline="monotonic_ns")
+            if case.startswith("resident_load_"):
+                capability.update(load_stats=2, load=resident_load(report, 0))
+                if case.startswith("resident_load_dp_") and report["workers"][0]["device"] != 0:
+                    if case.endswith("_fallback"):
+                        capability.pop("request_deadline")
+                    if case.endswith("_legacy"):
+                        capability["load_stats"] = 1
+                    if case.endswith("_missing"):
+                        capability.pop("kv_capacity")
+                        capability.pop("load_stats")
+                    if case.endswith("_device"):
+                        report["workers"][0]["device"] = 0
+                if case == "resident_load_version":
+                    capability["load_stats"] = 3
+                if case == "resident_load_bool":
+                    capability["load_stats"] = True
+                if case == "resident_load_missing":
+                    capability.pop("kv_capacity")
+                if case == "resident_load_wrong_limit":
+                    capability["kv_capacity"]["max_available_pages"] = 17
+                if case == "resident_load_at_start":
+                    capability.update(load=resident_load(report, 1))
+            if case == "resident_no_batch":
+                report.pop("continuous_batching")
+            elif case == "resident_no_capacity":
+                capability.pop("kv_capacity")
+            elif case == "resident_bad_idle":
+                cache.pop()
         if case.startswith("kv_http_") and case != "kv_http_legacy":
             pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
-        send(channel, dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
-                           token_events=True, cancellation="request_id_datagram", **capability))
+        if "--worker-restart-limit" in args and not case.endswith("_no_ack"):
+            report.update(worker_epoch=0, worker_restart_limit=int(args["--worker-restart-limit"]),
+                          worker_restart_interval_ms=int(args["--worker-restart-interval-ms"]),
+                          initial_workers=report["workers"])
+        ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
+                     token_events=True, cancellation="request_id_datagram", **capability)
+        send(channel, ready)
+        stopping = case.startswith("resident_load_dp_wr_stop_")
+        midflight = stopping or case in {"resident_load_dp_wr_" + name for name in (
+            "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
+        if case.startswith("resident_load_dp_wr_") and not midflight and not case.endswith(("_no_ack", "_slow", "_probe")):
+            replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
+            if case.startswith("resident_load_dp_final_") and not report["workers"][0]["device"]:
+                return fail_group(channel, reader, case.removeprefix("resident_load_dp_final_"))
+            if case.startswith("resident_load_dp_pair_"):
+                dp_pair(channel, reader, Path(args["--model"]), report, cache)
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "resident_prefix_caps_lost":
+                        report.pop("model_features")
+                    if case == "resident_prefix_caps_changed":
+                        report["model_features"]["ranks"][0].append("changed")
+                    if case == "resident_prefix_changed":
+                        report["prefix_cache"]["snapshot_tokens"] = 256
+                    if case == "resident_bad_close":
+                        cache[-1]["active"] = True
+                    if case == "resident_switched":
+                        report["workers"][-1]["gpu"] = "changed"
                     if Path(args["--model"]).name == "switched_worker":
                         report["workers"][0]["pid"] += 10000000
                     send(channel, dict(report, event="shutdown", id=data["id"], cache_after_unload=cache,
                                        shutdown_complete=True))
                     return
+                if case.startswith("resident_"):
+                    marker = f'dev{report["workers"][0]["device"]}-' if case.startswith("resident_load_dp_") else ""
+                    (Path(args["--model"]) / f'{marker}frame-{data["id"]}.json').write_text(json.dumps(data))
+                    if case.startswith("resident_growth_") and data["id"] == 1:
+                        growth_response(channel, case, report, cache, data)
+                        continue
+                    if case == "resident_bad_result":
+                        report["workers"][-1]["rank"] = True
+                    if case == "resident_short_result":
+                        cache.pop()
                 if case.startswith("kv_http_") and data["id"] == 1 and case not in ("kv_http_equal", "kv_http_legacy"):
                     result = dict(report, event="result", id=data["id"], uuid=data["uuid"], status="FAIL",
                                   reusable=True, steps=[], cancelled=False, admitted=False, cache_after_error=cache,
@@ -268,6 +699,21 @@ def serve(args, report):
                             evidence.update(input_tokens=2048, required_pages=16)
                         result["kv_rejection"] = evidence
                     send(channel, result)
+                    continue
+                if case.startswith("resident_load_dp_wr_flight_"):
+                    inflight_probe(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
+                    continue
+                if stopping and data["id"] == 1:
+                    stop_in_rebuild(channel, reader, Path(args["--model"]), report, ready, children, stack, cache, data)
+                    continue
+                if midflight and data["id"] == 1:
+                    handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
+                    continue
+                if case.startswith("resident_load_"):
+                    resident_events(channel, report, data, case)
+                if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
+                    send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
+                                       execution="eager", cache=cache))
                     continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
@@ -298,25 +744,69 @@ def serve(args, report):
                         result["cancelled"] = False
                     send(channel, result)
                     return
-                send(channel, dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
-                                   token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache))
+                result = dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
+                              token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
+                if case == "resident_load_dp_cache":
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = 0 if data["id"] == 1 else 128
+                if case.startswith("resident_prefix_"):
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = {
+                        "resident_prefix_unaligned": 127, "resident_prefix_over": 384,
+                        "resident_prefix_fraction": 128.0, "resident_prefix_negative": -128,
+                        "resident_prefix_wrong_step": 128,
+                    }.get(case, 256 if data["id"] == 2 else 0)
+                    if case == "resident_prefix_absent":
+                        result.pop("restored_tokens")
+                if case == "resident_load_dp_wr_probe" and data["request"].get("trace_top5"):
+                    top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
+                               candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
+                    result["steps"] = [dict(token_id=3, top5=top)]
+                send(channel, result)
+                if case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") and data["id"] == 1:
+                    replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 
 def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
-    if args.get("--model-type") != "qwen3_5" or args["--devices"] != "0":
+    devices = [int(d) for d in args["--devices"].split(",")]
+    if args.get("--model-type") != "qwen3_5" or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
     model = Path(args["--model"])
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE) as child:
-        report = dict(status="PASS", backend="qwen35_process_tp1_eager", execution="eager", model_type="qwen3_5",
+    with ExitStack() as stack:
+        children = [stack.enter_context(subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE)) for _ in devices]
+        child = children[0]
+        workers = [dict(rank=i, device=d, pid=children[i].pid, gpu="fixture") for i, d in enumerate(devices)]
+        report = dict(status="PASS", backend=f"qwen35_process_tp{len(devices)}_eager", execution="eager", model_type="qwen3_5",
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
-                      coordinator_pid=os.getpid(), workers=[dict(rank=0, device=0, pid=child.pid, gpu="fixture")])
+                      coordinator_pid=os.getpid(), workers=workers)
+        if model.name.startswith("resident_load_dp_"):
+            # 保留每次启动的真实 PID，启动在最后一个副本失败时也能逐组核实清理。
+            (model / f"startup-{os.getpid()}.json").write_text(
+                json.dumps([os.getpid(), *(w["pid"] for w in workers)]))
         mode = args.get("--schedule-mode", "offline")
         tokens = int(args.get("--max-batched-tokens", 2048 if mode == "online" else 8192))
         batch = int(args.get("--max-batch", min(256, tokens)))
         report["startup_candidate"] = dict(mode=mode, device_total_bytes=str(24 << 30), max_batch=batch,
                                            max_batched_tokens=tokens)
+        if len(devices) > 1 or model.name.startswith("resident_"):
+            for w in workers:
+                w.update(device_total_bytes=str((80 if w["rank"] == 0 else 24) << 30),
+                         gpu="H100" if w["rank"] == 0 else "fixture")
+            session = "--session-fd" in args
+            if session:
+                report["continuous_batching"] = 1
+            report["chunked_prefill_size"] = int(args.get("--chunked-prefill-size", 2048))
+            report["startup_attempts"] = [
+                dict(max_batch=min(16 if session else 1, batch), max_batched_tokens=tokens,
+                     prefill_limit=min(2048, tokens, report["chunked_prefill_size"]), worker_pid=child.pid,
+                     worker_pids=[w["pid"] for w in workers], status="ready")]
+            if session:
+                report["admission_policy"] = dict(policy=args.get("--scheduling-policy", "fcfs"),
+                    lookahead=int(args.get("--admission-lookahead", 8)),
+                    protection_ms=int(args.get("--waiting-protection-ms", 5000)))
         if model.name.startswith("mux_round_"):
             report["continuous_batching"] = 1
             report["chunked_prefill_size"] = 2048
@@ -347,9 +837,17 @@ def main():
         if model.name in ("wrong_coordinator", "single_wrong_coordinator"):
             report["coordinator_pid"] = child.pid
         if "--session-fd" in args:
-            serve(args, report)
+            serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
+            if len(devices) > 1:
+                report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
+                                                  for _ in devices]
+                report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+                if model.name == "tp_missing_release":
+                    report["cache_after_generate"].pop()
+                if model.name == "tp_bool_release":
+                    report["cache_after_unload"][-1]["tokens"] = False
             print(json.dumps(dict(report, request=request, token_ids=[3], finish_reason="length",
                                   shutdown_complete=True)))
 

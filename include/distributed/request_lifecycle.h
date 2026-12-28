@@ -40,6 +40,14 @@ public:
     FinishReason Reason() const { return reason; }
     std::optional<Phase> CurrentPhase() const { return phase; }
     Resource ResourceAt(size_t rank) const { return resources.at(rank).status; }
+    /** 请求在创建时绑定的参与卡数，抢占后重新分配也保持不变。 */
+    size_t Participants() const { return resources.size(); }
+    /** 复核已记录的本代占用，不发起查询，也不要求 Worker 额外同步。 */
+    bool AllInUse() const {
+        return std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+            return !entry.pending && entry.status == Resource::InUse;
+        });
+    }
     /** 返回输入与输出进度副本。重新分配时输入进度从头恢复，输出步号保留。 */
     Progress Counts() const { return progress; }
     /** 本次准入需要作为输入的历史长度。重算时包含抢占前所有已接受输出。 */
@@ -48,7 +56,8 @@ public:
     bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
     /** 仅全新分配可以提交整份输入。单卡分配已发出后不再允许重复构造组级初始化。 */
     bool CanInitialize() const {
-        return state == State::Running && !progress.planned && !phase &&
+        return (state == State::Running || (state == State::Waiting && admitting)) &&
+               !progress.planned && !phase &&
                std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
                    return entry.status == Resource::Unallocated && !entry.pending;
                });
@@ -66,6 +75,7 @@ public:
      */
     void Admit() {
         Require(State::Waiting);
+        if (admitting) throw std::logic_error("initial admission in progress");
         bool retained = false;
         bool released = false;
         for (const auto &entry : resources) {
@@ -88,6 +98,13 @@ public:
         state = State::Running;
     }
 
+    /** 只读核对本代暂停条件。重算要求仍能分配下一代，完整的 Token 历史由调度器另行核实。 */
+    bool CanRecompute() const {
+        return state == State::Running && reason == FinishReason::NONE && !HasPendingStep() &&
+               progress.planned == progress.computed && key.generation < std::numeric_limits<uint64_t>::max() &&
+               progress.generated <= std::numeric_limits<uint32_t>::max() - promptLength && AllInUse();
+    }
+
     /**
      * 只在调度器已经保留请求历史、且当前计划和采样均已确认的安全边界执行正式抢占。
      * @param command 当前请求身份。仅跳过本轮时不调用，抢占本身不发出结束指令或归还资源。
@@ -98,9 +115,7 @@ public:
         if (HasPendingStep() || progress.planned != progress.computed ||
             promptLength + progress.generated > std::numeric_limits<uint32_t>::max())
             throw std::logic_error("request not at a recoverable boundary");
-        if (std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
-                return entry.pending || entry.status != Resource::InUse;
-            })) throw std::logic_error("request allocation incomplete");
+        if (!AllInUse()) throw std::logic_error("request allocation incomplete");
 
         for (auto &entry : resources) entry.resumeReady = false;
         phase.reset();
@@ -108,14 +123,16 @@ public:
     }
 
     /**
-     * 为单卡重算路径构造已正式抢占的本代释放指令。仅协调线程在同步提交前调用。
-     * @return 带已确认进度的独立计划。未分配、已确认保留、已释放或多卡请求均拒绝。
+     * 为重算路径构造已正式抢占的本代释放指令。整组共用同一已确认进度。
+     * @return 带已确认进度的独立计划。任一卡未分配、已确认保留或已归还时禁止整组释放。
      */
     ExecutorCommand PlanPreemptRelease() const {
         Require(State::Waiting);
-        if (resources.size() != 1 || resources.front().status != Resource::InUse ||
-            resources.front().resumeReady || HasPendingStep() || progress.planned != progress.computed)
-            throw std::logic_error("no preempted TP1 allocation to release");
+        if (!AllInUse() || HasPendingStep() || progress.planned != progress.computed ||
+            std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.resumeReady;
+            }))
+            throw std::logic_error("no complete preempted allocation to release");
 
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, key};
         cmd.release = ReleasePoint{progress.computed, progress.generated};
@@ -143,7 +160,7 @@ public:
      * @param rank 参与本次分配的 Worker 编号，不等待其他卡。
      */
     void AllocationSubmitted(const RequestKey &command, size_t rank) {
-        Require(State::Running);
+        Require(admitting ? State::Waiting : State::Running);
         auto &entry = Match(command, rank);
         if (entry.status != Resource::Unallocated || entry.pending)
             throw std::logic_error("duplicate allocation submission");
@@ -195,30 +212,27 @@ public:
      * @param opening 仅兼容协议的首次整段 Prefill 同时建立上下文，此时还没有分配回执。
      */
     void Submitted(const ExecutorCommand &cmd, bool opening = false) {
-        Require(State::Running);
-        CheckKey(cmd.key);
-        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || ahead || cmd.start != progress.planned || !cmd.count ||
-            cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
-            throw std::logic_error("invalid generation range");
-
-        const uint32_t end = cmd.start + cmd.count;
-        const bool prefill = cmd.start < prefillEnd;
-        // 历史重算不重新采样，末段只预测尚未生成的下一步。
-        const auto step = end < prefillEnd ? 0 : end - promptLength + 1;
-        if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-            (prefill ? end > prefillEnd : cmd.count != 1))
-            throw std::logic_error("invalid generation step");
         if (opening) {
-            if (phase || cmd.start || key.generation != 1 || end != promptLength || cmd.prompt.size() != promptLength)
+            if (phase || cmd.start || key.generation != 1 || cmd.count != promptLength || cmd.prompt.size() != promptLength)
                 throw std::logic_error("invalid opening prefill");
-        } else if (!current && phase != cmd.phase) {
+        } else if ((!current && phase != cmd.phase) || (current && !phase && key.generation > 1)) {
             throw std::logic_error("inactive generation phase");
         }
+        RecordRange(cmd);
+    }
 
-        const Range range{cmd.start, end, cmd.step, cmd.phase};
-        if (current) ahead = range;
-        else current = range;
-        progress.planned = range.end;
+    /**
+     * 登记随多卡重新分配提交的重算首块。只记录在途范围，不提前确认资源或进入执行阶段。
+     * @param begin 本次已登记在途的全部分配，后续按卡确认实际占用。
+     * @param cmd 仅允许从零开始的首段历史。任何待恢复的前缀都必须先等共同确认。
+     */
+    void SubmittedRecompute(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
+        if (!IsRecomputeStart(begin, cmd) || phase || current || resources.size() < 2 ||
+            begin.prompt.size() != prefillEnd || begin.step != progress.generated ||
+            !std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.pending && entry.status == Resource::Unallocated;
+            })) throw std::logic_error("invalid pending recompute");
+        RecordRange(cmd);
     }
 
     /**
@@ -232,6 +246,9 @@ public:
         if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || !cmd.count || uint64_t(cmd.start) + cmd.count != end)
             throw std::logic_error("invalid completed range");
         if (state != State::Running || end <= progress.computed) return false;
+        // 重算首块允许先登记在途范围。各卡占用未齐时，不能把本卡完成当作整组进度。
+        if (key.generation > 1 && !cmd.start && (!phase || !AllInUse()))
+            throw std::logic_error("unconfirmed recompute allocation");
         if (!current || current->start != cmd.start || current->end != end ||
             current->step != cmd.step || current->phase != cmd.phase || (phase && phase != cmd.phase))
             throw std::logic_error("unmatched forward completion");
@@ -318,6 +335,27 @@ public:
         return ConfirmRelease(ack, rank, Resource::Quiescent);
     }
 
+    /**
+     * 在通信层已经核对每张卡的最终零占用回执后登记本代归还。
+     * @param ack 已核实的组级请求键。迟到或重复回执不能再次归还，也不能覆盖部分已知状态。
+     */
+    void GroupReleased(const RequestKey &ack) {
+        CheckKey(ack);
+        if (std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.status == Resource::Released;
+            })) return;
+        if (!AllInUse()) throw std::logic_error("incomplete group release");
+        for (size_t rank = 0; rank < resources.size(); ++rank) {
+            Quiescent(ack, rank);
+            Released(ack, rank);
+        }
+    }
+
+    /** 将当前代次未确认的参与卡全部隔离，已经归还的资源保持原状态。 */
+    void GroupLost() {
+        for (size_t rank = 0; rank < resources.size(); ++rank) Lost(key, rank);
+    }
+
     /** 仅在核实本代资源已经归还后使用。通信恢复或超时本身不构成证据。 */
     bool VerifiedReleased(const RequestKey &ack, size_t rank) {
         return ConfirmRelease(ack, rank, Resource::Unknown);
@@ -335,12 +373,82 @@ public:
     }
 
 private:
+    friend class ProcessGeneration; ///< 仅控制线程可依据全组回执裁定首次准入，或在核实旧组退出后建立新代。
+
+    /**
+     * 连续调度首次准入时保留原等待状态，仅允许登记本次初始化。
+     * 已经抢占、恢复或仍有分配记录的请求不能走这条路径。
+     */
+    void PrepareInitialAdmission() {
+        Require(State::Waiting);
+        if (admitting || key.generation != 1 || progress.planned || progress.computed || progress.generated ||
+            std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return entry.pending || entry.status != Resource::Unallocated;
+            }))
+            throw std::logic_error("invalid initial admission");
+        admitting = true;
+    }
+
+    /**
+     * 消费全组首次初始化结果。期间已取消或到期时保留原裁决，即使迟到的分配成功也只做收尾。
+     * @param allocated 全部参与卡已确认占用为真，全部明确未分配为假。
+     */
+    void ResolveInitialAdmission(bool allocated) {
+        if (!admitting || std::any_of(resources.begin(), resources.end(), [&](const WorkerResource &entry) {
+                return entry.pending || entry.status != (allocated ? Resource::InUse : Resource::Unallocated);
+            }))
+            throw std::logic_error("unconfirmed initial admission");
+        admitting = false;
+        if (allocated && state == State::Waiting) state = State::Running;
+    }
+
+    /**
+     * 旧组完全退出后，为未产生输出的原始输入建立新一代等待记录。新组核验通过前只能取消或到期。
+     * 只从已隔离且完成清理的旧执行记录继承 UUID 和输入长度，不复用在途区间或设备位置。
+     * @param input 原始输入实际保留的 Token 数。执行器另行核对故障前没有任何对外交付。
+     * @return 处于等待状态的全新执行记录。旧代仍保留自己的终止原因，禁止再次执行。
+     */
+    RequestLifecycle RestartPrompt(size_t input) const {
+        Require(State::Finished);
+        if (reason != FinishReason::ERROR || input != promptLength || progress.generated ||
+            key.generation == std::numeric_limits<uint64_t>::max())
+            throw std::logic_error("unsafe prompt recovery");
+        RequestLifecycle replacement(key.uuid, resources.size(), input);
+        replacement.key.generation = key.generation + 1;
+        replacement.Enqueue();
+        return replacement;
+    }
+
     /** 协调器按当前代次跟踪本卡的分配应答和回收进度，不持有 Worker 的物理资源。 */
     struct WorkerResource {
         Resource status{Resource::Unallocated}; ///< 已确认的状态，故障后需核实才能离开 Unknown。
         bool pending{}; ///< 发出初始化前置位，收到分配结果或隔离时清除。期间禁止结束请求。
         bool resumeReady{}; ///< 每次抢占清空，核对原资源仍可使用及进度匹配后置位，仅重新准入时读取。
     };
+
+    /**
+     * 校验同一代的连续输入和采样位置，全部通过后再登记当前段或提前一段。
+     * @param cmd 执行阶段或首块提交条件已核实的指令。非法范围不改变已登记的进度。
+     */
+    void RecordRange(const ExecutorCommand &cmd) {
+        Require(State::Running);
+        CheckKey(cmd.key);
+        if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || ahead || cmd.start != progress.planned || !cmd.count ||
+            cmd.count > std::numeric_limits<uint32_t>::max() - cmd.start)
+            throw std::logic_error("invalid generation range");
+
+        const uint32_t end = cmd.start + cmd.count;
+        const bool prefill = cmd.start < prefillEnd;
+        // 历史重算不重新采样，末段只预测尚未生成的下一步。
+        const auto step = end < prefillEnd ? 0 : end - promptLength + 1;
+        if (cmd.step != step || cmd.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+            (prefill ? end > prefillEnd : cmd.count != 1))
+            throw std::logic_error("invalid generation step");
+        const Range range{cmd.start, end, cmd.step, cmd.phase};
+        if (current) ahead = range;
+        else current = range;
+        progress.planned = range.end;
+    }
 
     /** 优先级与协议枚举值独立，只有同一次裁决的事件才比较大小。 */
     static int Priority(FinishReason event) {
@@ -369,6 +477,7 @@ private:
     std::optional<Range> current;         ///< 等待汇总前向结果或有效采样的当前段。
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。
     RequestKey key;                       ///< 本请求当前有效分配身份。
+    bool admitting{};                    ///< 首次准入预检期间置位，全组明确分配或无占用后清除，等待期间禁止重复准入。
     State state{State::Created};           ///< 调度归属与收尾进度。
     std::optional<Phase> phase;           ///< 空表示当前无计算阶段。
     FinishReason reason{FinishReason::NONE}; ///< 在首次进入收尾时确定。

@@ -1,6 +1,7 @@
 #include "distributed/process_allreduce.h"
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -11,6 +12,7 @@ constexpr size_t kAllocation = 2 * 1024 * 1024; // IPC 独占 2 MiB，避免暴�
 constexpr size_t kDataOffset = 4096;
 constexpr size_t kMaxElements = 65536;
 constexpr int kBlocks = 16;
+thread_local ProcessSumObserver *observer = nullptr; // 只在显式 Eager 诊断的一条计算命令内借用。
 
 struct alignas(128) Signals {
     unsigned long long ready[kBlocks];
@@ -177,20 +179,49 @@ ProcessAllReduce::ProcessAllReduce(cudaStream_t stream, ncclComm_t comm, bool cu
 /** 异常路径禁止隐式集体析构；父进程终止全部 worker 并回收 CUDA 上下文。 */
 ProcessAllReduce::~ProcessAllReduce() = default;
 
+void ProcessAllReduce::ObserveSums(ProcessSumObserver *next) {
+    if (observer && next) throw std::logic_error("overlapping worker sum diagnostics");
+    observer = next;
+}
+
 void ProcessAllReduce::Sum(float *data, size_t count) {
-    auto &r = *impl;
-    if (!r.local || !data || !count) throw std::invalid_argument("invalid process AllReduce input/state");
-    if (r.custom && count <= kMaxElements) {
+    if (!impl->local || !data || !count) throw std::invalid_argument("invalid process AllReduce input/state");
+    Submit(data, count, ncclFloat32, impl->comm, impl->stream, impl.get());
+}
+
+void ProcessAllReduce::SumFp16(void *data, size_t count, ncclComm_t group) {
+    if (!data || uintptr_t(data) % alignof(uint16_t) || !count || count > INT32_MAX)
+        throw std::invalid_argument("invalid FP16 SUM buffer");
+    if (group) Submit(data, count, ncclFloat16, group, cudaStreamPerThread, nullptr);
+}
+
+/**
+ * 在调用者的流上提交一次等精度原地求和，全程不切换设备或等待主机。
+ * @param data 连续设备向量，计算后保留全组结果。
+ * @param count 所有参与者相同的有效元素数。
+ * @param type 由两个公开入口固定为 FP16 或 FP32。
+ * @param group 由当前 Worker 持有的本副本通信句柄。
+ * @param stream 同流顺序保证生产、归约、消费依次执行。
+ * @param workspace 仅 FP32 路径提供计数及可选 IPC 区，FP16 使用原有 NCCL 路径。
+ */
+void ProcessAllReduce::Submit(void *data, size_t count, ncclDataType_t type, ncclComm_t group,
+                              cudaStream_t stream, Impl *workspace) {
+    const bool custom = workspace && workspace->custom && count <= kMaxElements;
+    if (observer) observer->Observe(data, count, type, stream, custom, false);
+
+    if (custom) {
+        auto &r = *workspace;
         auto localData = reinterpret_cast<float*>(static_cast<char*>(r.local) + kDataOffset);
         auto peerData = reinterpret_cast<float*>(static_cast<char*>(r.peer) + kDataOffset);
-        Cuda(cudaMemcpyAsync(localData, data, count * sizeof(float), cudaMemcpyDeviceToDevice, r.stream));
-        Reduce<<<kBlocks,256,0,r.stream>>>(static_cast<Signals*>(r.local), static_cast<Signals*>(r.peer),
-            r.rank == 0 ? localData : peerData, r.rank == 0 ? peerData : localData, data, count);
+        Cuda(cudaMemcpyAsync(localData, data, count * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        Reduce<<<kBlocks,256,0,stream>>>(static_cast<Signals*>(r.local), static_cast<Signals*>(r.peer),
+            r.rank == 0 ? localData : peerData, r.rank == 0 ? peerData : localData, static_cast<float*>(data), count);
     } else {
-        CountNccl<<<1,1,0,r.stream>>>(static_cast<Signals*>(r.local));
-        Nccl(ncclAllReduce(data, data, count, ncclFloat, ncclSum, r.comm, r.stream));
+        if (workspace) CountNccl<<<1,1,0,stream>>>(static_cast<Signals*>(workspace->local));
+        Nccl(ncclAllReduce(data, data, count, type, ncclSum, group, stream));
     }
-    Cuda(cudaGetLastError());
+    if (workspace) Cuda(cudaGetLastError());
+    if (observer) observer->Observe(data, count, type, stream, custom, true);
 }
 
 ProcessAllReduceInfo ProcessAllReduce::Info() {
@@ -211,12 +242,15 @@ ProcessAllReduceInfo ProcessAllReduce::Info() {
 void ProcessAllReduce::Close() {
     auto &r = *impl;
     if (!r.local) return;
-    r.Barrier(); // 全部 stream 完成，才能关闭本进程导入的对端映射。
-    if (r.peer) {
+    if (r.custom) {
+        r.Barrier(); // 全部 stream 完成，才能关闭本进程导入的对端映射。
         Cuda(cudaIpcCloseMemHandle(r.peer));
         r.peer = nullptr;
+        r.Barrier(); // 所有映射都已关闭，才能释放 owner 分配。
+    } else {
+        // 普通 NCCL 路径仅有本卡计数区，无跨进程显存映射。
+        Cuda(cudaStreamSynchronize(r.stream));
     }
-    r.Barrier(); // 所有映射都已关闭，才能释放 owner 分配。
     Cuda(cudaFree(r.local));
     r.local = nullptr;
     Cuda(cudaFree(r.barrier));

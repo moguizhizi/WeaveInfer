@@ -1,6 +1,7 @@
 #pragma once
 #include "distributed/model_executor.h"
 #include "distributed/sampling_parameters.h"
+#include "sampling_group.h"
 
 namespace weaveinfer::distributed {
 
@@ -22,18 +23,20 @@ struct SamplingWorkspace {
 SamplingWorkspace PlanSampling(uint32_t vocab);
 
 /**
- * 在当前卡上选取单个 Token。零温度取最大分数，同分取最小 ID。
+ * 按组内策略选取或接收单个 Token。零温度取最大分数，同分取最小 ID。
  * 正温度按分数降序、ID 升序截取 Top-K，再按累计概率截取 Top-P，使用同一随机数选取。
+ * @param group 由全组部署配置确定的本卡职责。通信失败时禁止改成本卡采样。
  * @param view 完整 FP32 词表单行，忽略末尾填充。不得与输出或工作区重叠。
  * @param output 本请求独占的 FP32[1] 设备结果，直接供下一次嵌入读取。
  * @param params 本代固定参数，禁止负温度和非法累计概率。
- * @param uniform 由本请求当前生成步取得的 [0,1) 双精度数，贪心传零。
+ * @param uniform 由本请求当前生成步取得的 [0,1) 双精度数，贪心和仅接收结果时传零。
  * @param plan 本卡加载时查询的布局。
- * @param scratch 按布局分配的本卡连续工作区，贪心不使用。
+ * @param scratch 按布局分配的本卡连续工作区，贪心和仅接收结果时不使用。
  * @param trace 非空时接收本行有效分数，仅诊断使用。
  * @return 同步确认后的整数 ID。非法分数或设备失败抛异常，不回退主机采样。
  */
-uint32_t SampleDeviceRow(const LogitsView &view, float *output, const SamplingParameters &params, double uniform,
+uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, float *output,
+                         const SamplingParameters &params, double uniform,
                          const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace);
 
 } // namespace weaveinfer::distributed

@@ -8,6 +8,10 @@
 
 namespace weaveinfer::distributed::protocol {
 
+/** 复用普通初始化和批次帧。每条连接先确认本地初始化，再下发不依赖共同前缀的行，两帧的序号连续且不同。 */
+RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, std::chrono::milliseconds timeout,
+                                       const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans);
+
 /** 有界小端解码器。只在当前消息处理期间借用帧，不允许未消费的尾部。 */
 class BodyReader {
     const std::vector<uint8_t> &data; ///< 已由控制帧限制为 1 MiB 以内。
@@ -17,9 +21,9 @@ public:
     uint32_t U32() { auto n = Get32(data, offset); offset += 4; return n; }
     uint64_t U64() { auto n = Get64(data, offset); offset += 8; return n; }
     /** 读取有长度前缀的非空字符串，拒绝路径中的内嵌零。 */
-    std::string Text() {
+    std::string Text(size_t limit = kMaxPayload) {
         auto n = U32();
-        if (!n || n > data.size() - offset) throw std::runtime_error("invalid model string length");
+        if (!n || n > limit || n > data.size() - offset) throw std::runtime_error("invalid model string length");
         std::string text(data.begin() + offset, data.begin() + offset + n);
         if (text.find('\0') != std::string::npos) throw std::runtime_error("embedded model string NUL");
         offset += n;
@@ -35,6 +39,10 @@ public:
         return key;
     }
     bool Empty() const { return offset == data.size(); }
+    /** 可选扩展前先确认剩余空间足以读取四字节标记，短尾部交给 Finish 拒绝。 */
+    bool HasTag() const { return data.size() - offset >= 4; }
+    /** 只查看下一扩展标记，截断时由有界读取报错。 */
+    bool NextIs(uint32_t tag) const { return !Empty() && Get32(data, offset) == tag; }
     /** 提取一份有长度前缀的单项应答，禁止越界或空帧。 */
     std::vector<uint8_t> ReplyFrame() {
         const auto size = U32();
@@ -90,6 +98,21 @@ inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
+inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
+
+inline constexpr uint32_t kModelFeatures = 0x31504143; // CAP1
+
+/** 限制每卡加载应答的能力数量和名称长度。允许新增可选名称，禁止重复或包含控制字符。 */
+inline bool ValidFeatures(const FeatureSet &features) {
+    if (features.empty() || features.size() > 64) return false;
+    for (auto it = features.begin(); it != features.end(); ++it) {
+        const auto &name = *it;
+        if (name.empty() || name.size() > 64 || name.front() < 'a' || name.front() > 'z' ||
+            name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos ||
+            std::find(features.begin(), it, name) != it) return false;
+    }
+    return true;
+}
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
@@ -113,6 +136,13 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 /** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
+inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
+inline constexpr uint32_t kReadyPages = 0x3152564b; // KVR1，批末或归还后可直接领取的本卡页数。
+inline constexpr uint32_t kSharedPages = 0x31524853; // SHR1，仅报告本次增减的共享页数。
+inline constexpr uint32_t kSharedSource = 0x32524853; // SHR2，初始化共享时另附本卡活动请求键。
+inline constexpr uint32_t kRetryPrefix = 0x32545352; // RST2，撤销一次已确认失效的恢复，沿用原请求输入。
+inline constexpr uint32_t kDeclinedPrefix = 0x314c4344; // DCL1，领取前确认该位置失效，不代表设备故障。
+inline constexpr uint32_t kRestoreLimit = 0x31545352; // RST1，初始化时声明整页恢复上限。
 /** 单卡提前一轮的 ExecuteBatch 扩展，后接原有批次大小及逐项计划。 */
 inline constexpr uint32_t kAheadBatch = 0x31444841; // AHD1
 
@@ -150,6 +180,17 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
+        throw std::invalid_argument("invalid prefix cache options");
+    if (cmd.retryPrefix && (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix >= 2048 ||
+        cmd.key.uuid == RequestId{} || !cmd.key.generation || cmd.requestSlots != 1 || cmd.phase != Phase::Prefill ||
+        !cmd.modelType.empty() || !cmd.modelDir.empty() ||
+        cmd.retryPrefix % 128 || cmd.restoreLimit != cmd.retryPrefix - 128 || cmd.capacity || !cmd.prompt.empty() ||
+        cmd.step || cmd.guard || withSampling || cmd.trace || cmd.count || cmd.start || cmd.reason != FinishReason::NONE))
+        throw std::invalid_argument("invalid prefix retry");
+    if (cmd.restorePages > cmd.restoreLimit / 128 || (cmd.restoreLimit && (cmd.op != ExecutorOp::BeginRequest ||
+        cmd.restoreLimit % 128 || (!cmd.retryPrefix && cmd.restoreLimit >= cmd.prompt.size()))))
+        throw std::invalid_argument("invalid prefix restore limit");
     if (withSampling && (cmd.op != ExecutorOp::BeginRequest || !cmd.sampling.Valid()))
         throw std::invalid_argument("invalid request sampling parameters");
     if (cmd.guard && cmd.op != ExecutorOp::BeginRequest)
@@ -181,8 +222,9 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit) {
-                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) > kMaxPayload)
+            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit || cmd.prefix) {
+                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) +
+                    (cmd.prefix ? 12 : 0) > kMaxPayload)
                     throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
             }
@@ -197,16 +239,32 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 Put32(out, kPrefillLimit);
                 Put32(out, cmd.prefillLimit);
             }
+            if (cmd.prefix) {
+                Put32(out, kPrefixOptions);
+                Put32(out, cmd.prefix->tokens);
+                Put32(out, cmd.prefix->pages);
+            }
             break;
         case ExecutorOp::BeginRequest:
             PutKey(out, cmd.key);
+            if (cmd.retryPrefix) {
+                Put32(out, kRetryPrefix); // 与首帧合法的容量范围互斥，不重传 Prompt 和采样参数。
+                Put32(out, cmd.retryPrefix);
+                Put32(out, cmd.restorePages);
+                break;
+            }
             Put32(out, cmd.capacity);
             if (cmd.prompt.empty() || cmd.prompt.size() > cmd.capacity || cmd.capacity > 2048 ||
                 cmd.step >= cmd.prompt.size() || (cmd.step && cmd.key.generation <= 1))
                 throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
             for (auto token : cmd.prompt) Put32(out, token);
-            if (cmd.step || cmd.guard || withSampling) Put64(out, cmd.step);
+            if (cmd.step || cmd.guard || withSampling || cmd.restoreLimit) Put64(out, cmd.step);
+            if (cmd.restoreLimit) {
+                Put32(out, kRestoreLimit);
+                Put32(out, cmd.restoreLimit);
+                Put32(out, cmd.restorePages);
+            }
             if (cmd.guard) {
                 if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withSampling ? 28 : 0)) / 4)
                     throw std::invalid_argument("oversized continuation guard");
@@ -234,11 +292,38 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             PutKey(out, cmd.key);
             if (cmd.memoryStats) Put32(out, kMemoryStats);
             break;
-        case ExecutorOp::ClearCache:
-        case ExecutorOp::UnloadModel: break;
+        case ExecutorOp::ClearCache: break;
+        case ExecutorOp::UnloadModel:
+            if (!(cmd.key == RequestKey{}) || !cmd.modelType.empty() || !cmd.modelDir.empty() ||
+                !cmd.prompt.empty() || cmd.capacity || cmd.start || cmd.count || cmd.phase != Phase::Prefill ||
+                cmd.step || cmd.trace || cmd.reason != FinishReason::NONE || cmd.requestSlots != 1)
+                throw std::invalid_argument("unload accepts no parameters");
+            break;
         default: throw std::invalid_argument("unknown executor operation");
     }
     return out;
+}
+
+/**
+ * 封装组内下发帧。公共卸载的操作号只占用帧头，不发送模型名、策略或额外的操作字。
+ * @param command 已经由本地控制编码器校验的命令，非执行器消息原样返回。
+ * @return 可直接提交给各卡的消息，卸载携带多余字节时拒绝下发。
+ */
+inline Message WireCommand(Message command) {
+    if (command.kind == Kind::ExecutorCommand && Get32(command.payload, 0) == uint32_t(ExecutorOp::UnloadModel)) {
+        if (command.payload.size() != 4) throw std::invalid_argument("unexpected unload body");
+        command.kind = Kind::ExecutorUnload;
+        command.payload.clear();
+    }
+    return command;
+}
+
+/** 本卡检查独立卸载帧，再转成执行器的本地操作号，复用既有权限检查和执行入口。 */
+inline void ExpandUnload(Message &command) {
+    if (command.kind != Kind::ExecutorUnload) return;
+    if (!command.payload.empty()) throw std::runtime_error("unexpected unload body");
+    command.kind = Kind::ExecutorCommand;
+    Put32(command.payload, uint32_t(ExecutorOp::UnloadModel));
 }
 
 /** 对称解码，在分配请求缓存或提交设备操作前完成整帧校验。 */
@@ -255,7 +340,11 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                     throw std::runtime_error("invalid request slots");
                 while (!in.Empty()) {
                     const auto tag = in.U32();
-                    if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
+                    if (tag == kPrefixOptions) {
+                        cmd.prefix = PrefixOptions{in.U32(), in.U32()};
+                        if (!cmd.prefix->Valid(128)) throw std::runtime_error("invalid prefix cache interval");
+                        break; // 加载帧最后一段。Finish 拒绝重复及乱序。
+                    } else if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
                         cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization) {
                         const auto bits = in.U64();
                         std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
@@ -275,6 +364,16 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
         case ExecutorOp::BeginRequest: {
             cmd.key = in.Key();
             cmd.capacity = in.U32();
+            if (cmd.capacity == kRetryPrefix) {
+                cmd.capacity = 0;
+                cmd.retryPrefix = in.U32();
+                cmd.restorePages = in.U32();
+                if (!cmd.retryPrefix || cmd.retryPrefix >= 2048 || cmd.retryPrefix % 128 ||
+                    cmd.restorePages >= cmd.retryPrefix / 128)
+                    throw std::runtime_error("invalid prefix retry");
+                cmd.restoreLimit = cmd.retryPrefix - 128;
+                break;
+            }
             auto n = in.U32();
             if (!n || n > cmd.capacity || cmd.capacity > 2048) throw std::runtime_error("invalid prompt length");
             while (n--) cmd.prompt.push_back(in.U32());
@@ -284,6 +383,14 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                     throw std::runtime_error("invalid replay output count");
                 while (!in.Empty()) {
                     const auto tag = in.U32();
+                    if (tag == kRestoreLimit && !cmd.guard && !cmd.restoreLimit) {
+                        cmd.restoreLimit = in.U32();
+                        cmd.restorePages = in.U32();
+                        if (!cmd.restoreLimit || cmd.restoreLimit % 128 || cmd.restoreLimit >= cmd.prompt.size() ||
+                            cmd.restorePages > cmd.restoreLimit / 128)
+                            throw std::runtime_error("invalid prefix restore limit");
+                        continue;
+                    }
                     if (tag == kSamplingParameters) {
                         cmd.sampling = {ReadSamplingDouble(in), in.U32(), ReadSamplingDouble(in), in.U32()};
                         if (!cmd.sampling.Valid() || cmd.sampling.IsDefault())
@@ -408,23 +515,33 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
     return out;
 }
 
-/** 进度和资源占用随应答返回，正常请求结束无需额外全组查询。 */
-inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply) {
+/**
+ * 编码本卡回执。普通执行批次的非根卡省去 ID 和诊断行长度两个字段，避免与合法 ID 零混淆。
+ * @param cmd 原指令，释放及其他控制操作保持原帧。
+ * @param reply 本卡已确认的结果，剔除通信字段不影响本卡续算。
+ * @param rank 发送 Worker 的组内编号，单卡为零。
+ * @return 不含外层控制头的消息体。
+ */
+inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
+    if (!reply.rejectedInput.empty()) throw std::invalid_argument("unexpected single input rejection");
+    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
     PutKey(out, cmd.key);
     Put64(out, cmd.step);
     Put32(out, reply.vocab);
     Put32(out, reply.computed);
-    Put32(out, reply.token);
+    if (!progressOnly) Put32(out, reply.token);
     Put64(out, reply.usage.pages);
     Put64(out, reply.usage.slots);
     Put64(out, reply.usage.bytes);
-    Put32(out, uint32_t(reply.logits.size()));
-    for (float value : reply.logits) {
-        uint32_t bits;
-        std::memcpy(&bits, &value, sizeof(bits));
-        Put32(out, bits);
+    if (!progressOnly) {
+        Put32(out, uint32_t(reply.logits.size()));
+        for (float value : reply.logits) {
+            uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            Put32(out, bits);
+        }
     }
     if (cmd.op == ExecutorOp::LoadModel) {
         if (reply.weights.size() > kMaxPayload / 37)
@@ -448,10 +565,57 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, kKVCapacity);
             Put64(out, reply.kvPages);
         }
-    } else if (!reply.weights.empty() || reply.kvPages) {
+        if (reply.prefill) {
+            if (!reply.kvPages || !reply.prefill->Valid() || out.size() > kMaxPayload - 16)
+                throw std::invalid_argument("invalid loaded Prefill limits");
+            Put32(out, kPrefillRules);
+            Put32(out, reply.prefill->minimum);
+            Put32(out, reply.prefill->alignment);
+            Put32(out, reply.prefill->tailMinimum);
+        }
+        if (!reply.enabled.empty()) {
+            if (!ValidFeatures(reply.enabled)) throw std::invalid_argument("invalid model features");
+            Put32(out, kModelFeatures);
+            Put32(out, uint32_t(reply.enabled.size()));
+            for (const auto &feature : reply.enabled) {
+                Put32(out, uint32_t(feature.size()));
+                out.insert(out.end(), feature.begin(), feature.end());
+            }
+            if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
+        }
+    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (cmd.release) PutReleasePoint(out, *cmd.release);
+    if (reply.declinedPrefix) {
+        if (cmd.op != ExecutorOp::BeginRequest || reply.declinedPrefix > cmd.restoreLimit ||
+            reply.declinedPrefix % 128 || reply.computed || reply.usage.pages || reply.usage.slots != 1 ||
+            reply.usage.bytes || reply.sharedPages || !reply.sharedWith.empty())
+            throw std::invalid_argument("invalid declined prefix");
+        Put32(out, kDeclinedPrefix);
+        Put32(out, reply.declinedPrefix);
+    } else if (!reply.sharedWith.empty()) {
+        const auto &source = reply.sharedWith.front();
+        if (cmd.op != ExecutorOp::BeginRequest || !cmd.restoreLimit || !reply.sharedPages ||
+            reply.sharedWith.size() != 1 || !source.generation || source.uuid == RequestId{} ||
+            source.uuid == cmd.key.uuid) throw std::invalid_argument("invalid shared prefix source");
+        Put32(out, kSharedSource);
+        Put32(out, reply.sharedPages);
+        PutKey(out, source);
+    } else if (cmd.restoreLimit || reply.sharedPages) {
+        if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest && !cmd.release)
+            throw std::invalid_argument("unexpected shared page receipt");
+        Put32(out, kSharedPages);
+        Put32(out, reply.sharedPages);
+    }
+    if (reply.readyPages) {
+        const bool restore = cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit && !reply.declinedPrefix;
+        if ((!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest) ||
+            *reply.readyPages > INT32_MAX / 128 || out.size() > kMaxPayload - 8)
+            throw std::invalid_argument("invalid available KV pages");
+        Put32(out, kReadyPages);
+        Put32(out, *reply.readyPages);
+    }
     if (cmd.memoryStats != reply.memory.has_value())
         throw std::invalid_argument("unexpected memory statistics");
     if (reply.memory) {
@@ -465,8 +629,14 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
     return out;
 }
 
-/** 对照原提交信息检查结果归属、进度和可选诊断列。 */
-inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data) {
+/**
+ * 对照原提交信息及连接角色检查结果归属、进度和可选诊断列。
+ * @param cmd 已提交的指令。
+ * @param data 仅当前请求的帧体，缺失或多余字段均拒绝。
+ * @param rank 由连接确定的组内编号，禁止依据帧长度选择角色。
+ * @return 本卡回执，普通批次非根卡仅供核对进度和占用。
+ */
+inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0) {
     BodyReader in(data);
     if (in.U32() != uint32_t(cmd.op) || !(in.Key() == cmd.key) || in.U64() != cmd.step)
         throw std::runtime_error("executor reply identity mismatch");
@@ -482,19 +652,23 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                                                      ExecutorCode::GENERATION_MISMATCH);
     }
     reply.computed = in.U32();
-    reply.token = in.U32();
+    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    if (!progressOnly) reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
-    auto count = in.U32();
+    const auto count = progressOnly ? 0u : in.U32();
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
-    if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace ? reply.vocab : 0u) ||
-        (cmd.op == ExecutorOp::QueryState && (reply.token || (!aggregate && reply.usage.slots != 1))) ||
+    if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
+        (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
+        (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && (reply.computed != uint64_t(cmd.start) + cmd.count ||
-         reply.usage.slots != 1 || (cmd.step ? reply.token >= reply.vocab : reply.token != 0))) ||
+         reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
-        (cmd.op == ExecutorOp::BeginRequest && (reply.computed || reply.usage.slots != 1)) ||
+        (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
+            (reply.computed && !cmd.retryPrefix && reply.computed >= cmd.prompt.size()) ||
+            reply.usage.pages != reply.computed / 128 || reply.usage.slots != 1)) ||
         ((cmd.release || cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::UnloadModel ||
           cmd.op == ExecutorOp::LoadModel) && (reply.computed || reply.usage.pages ||
           reply.usage.slots || reply.usage.bytes)))
@@ -513,15 +687,59 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         reply.weights.reserve(slices);
         for (uint32_t i = 0; i < slices; ++i)
             reply.weights.push_back({in.Text(), in.U64(), in.U64(), in.U64(), in.U64()});
-        if (!in.Empty()) {
+        if (!in.Empty() && !in.NextIs(kModelFeatures)) {
             if (in.U32() != kKVCapacity) throw std::runtime_error("unknown load reply extension");
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
+            if (!in.Empty() && !in.NextIs(kModelFeatures)) {
+                if (in.U32() != kPrefillRules) throw std::runtime_error("unknown load reply extension");
+                reply.prefill = PrefillLimits{in.U32(), in.U32(), in.U32()};
+                if (!reply.prefill->Valid()) throw std::runtime_error("invalid loaded Prefill limits");
+            }
+        }
+        if (in.HasTag() && in.NextIs(kModelFeatures)) {
+            in.U32();
+            const auto count = in.U32();
+            if (!count || count > 64) throw std::runtime_error("invalid model feature count");
+            for (uint32_t i = 0; i < count; ++i) reply.enabled.push_back(in.Text(64));
+            if (!ValidFeatures(reply.enabled)) throw std::runtime_error("invalid model features");
         }
     }
     if (cmd.release && !(ReadReleasePoint(in) == *cmd.release))
         throw std::runtime_error("allocation release progress mismatch");
+    if (cmd.restoreLimit || ((cmd.op == ExecutorOp::EndRequest || cmd.release) && !in.Empty() &&
+                             !in.NextIs(kReadyPages))) {
+        const auto tag = in.U32();
+        if (tag == kDeclinedPrefix) {
+            reply.declinedPrefix = in.U32();
+            if (cmd.op != ExecutorOp::BeginRequest || !reply.declinedPrefix ||
+                reply.declinedPrefix > cmd.restoreLimit || reply.declinedPrefix % 128 ||
+                reply.computed || reply.usage.bytes)
+                throw std::runtime_error("invalid declined prefix");
+            in.Finish();
+            return reply;
+        }
+        if (tag != kSharedPages && tag != kSharedSource) throw std::runtime_error("missing shared page receipt");
+        reply.sharedPages = in.U32();
+        if (reply.sharedPages > 16 || (!cmd.restoreLimit && !reply.sharedPages) ||
+            (cmd.restoreLimit && (reply.sharedPages > reply.usage.pages ||
+                                  reply.usage.pages - reply.sharedPages > cmd.restorePages)))
+            throw std::runtime_error("invalid shared page receipt");
+        if (tag == kSharedSource) {
+            const auto source = in.Key();
+            if (cmd.op != ExecutorOp::BeginRequest || !cmd.restoreLimit || !reply.sharedPages ||
+                !source.generation || source.uuid == RequestId{} || source.uuid == cmd.key.uuid)
+                throw std::runtime_error("invalid shared prefix source");
+            reply.sharedWith.push_back(source);
+        }
+    }
+    if ((cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
+         (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit)) && in.NextIs(kReadyPages)) {
+        in.U32();
+        reply.readyPages = in.U32();
+        if (*reply.readyPages > INT32_MAX / 128) throw std::runtime_error("invalid available KV pages");
+    }
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
             throw std::runtime_error("missing memory statistics");
@@ -534,6 +752,138 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
 }
 
 /**
+ * 汇总按需查询的逐卡证据。允许只在部分卡发现残留，不能以首卡结果代替全组。
+ * @param key 原始目标，要求指定完整代次。
+ * @param messages 按已验证的连接编号存放，外层接收器负责去重。
+ * @param session 本组当前通信会话。
+ * @param sequence 本次只读事务的指令序号。
+ * @param world 本副本参与查询的卡数。
+ * @return 每卡一条结论。只接受明确的未找到或代次不同，其他异常一律交给组故障处理。
+ */
+inline std::vector<RequestReference> DecodeRequestReferences(const RequestKey &key, const std::vector<Message> &messages,
+                                                             uint64_t session, uint64_t sequence, size_t world) {
+    if (key.uuid == RequestId{} || !key.generation || !world || messages.size() != world)
+        throw std::runtime_error("invalid request reference query");
+    const ExecutorCommand cmd{ExecutorOp::QueryState, key};
+    std::vector<RequestReference> result;
+    result.reserve(world);
+    for (size_t rank = 0; rank < world; ++rank) {
+        const auto &message = messages[rank];
+        Validate(message, Kind::ExecutorReply, session, sequence);
+        try {
+            const auto reply = DecodeReply(cmd, message.payload, rank);
+            result.push_back({key, rank, RequestPresence::Held, reply.computed, reply.usage});
+        } catch (const RequestQueryError &error) {
+            if (!(error.key == key) || (error.code != ExecutorCode::REQUEST_NOT_FOUND &&
+                                       error.code != ExecutorCode::GENERATION_MISMATCH)) throw;
+            const auto presence = error.code == ExecutorCode::REQUEST_NOT_FOUND ?
+                                  RequestPresence::Absent : RequestPresence::DifferentGeneration;
+            result.push_back({key, rank, presence});
+        }
+    }
+    return result;
+}
+
+/**
+ * 在已按连接确定顺序的组内收齐本次空闲量。各卡可以不同，禁止混用带证据与无证据的回执。
+ * @param result 首卡结果，逐步写入各卡实测余量和共同下限。
+ * @param peer 后续卡的本次应答。缺少扩展仅用于兼容全组旧帧。
+ */
+inline void MergeReadyPages(ExecutorReply &result, const ExecutorReply &peer) {
+    if (result.readyPages.has_value() != peer.readyPages.has_value())
+        throw std::runtime_error("incomplete TP available KV pages");
+    if (!peer.readyPages) return;
+    if (result.rankReadyPages.empty()) result.rankReadyPages.push_back(*result.readyPages);
+    result.rankReadyPages.push_back(*peer.readyPages);
+    result.readyPages = std::min(*result.readyPages, *peer.readyPages);
+}
+
+/**
+ * 逐卡核对请求初始化、独立归还、结束、清缓存或卸载的回执。按需查询不走组操作。
+ * @param cmd 原指令，抢占归还必须携带已确认的输入进度及生成步。
+ * @param messages 通信线程按连接编号收齐并检查会话与指令序号后的结果。
+ * @param world 参与本次操作的组内卡数。
+ * @param allowDeclined 仅恢复事务内部允许接收失效回执。先核实所有卡均选择了同一位置。
+ * @return 完整汇总或仅含词表和待撤销位置的内部结果。未确认的占用不得用于准入。
+ */
+inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const std::vector<Message> &messages,
+                                              size_t world, bool allowDeclined = false) {
+    if (cmd.op != ExecutorOp::BeginRequest && cmd.op != ExecutorOp::EndRequest &&
+        cmd.op != ExecutorOp::ClearCache && cmd.op != ExecutorOp::UnloadModel &&
+        !(cmd.op == ExecutorOp::ExecuteBatch && cmd.release))
+        throw std::invalid_argument("expected group control command");
+    if (!world || messages.size() != world) throw std::runtime_error("incomplete TP control replies");
+    ExecutorReply result;
+    uint32_t selected = 0;
+    bool declined = false, restored = false;
+    for (size_t rank = 0; rank < world; ++rank) {
+        try {
+            auto peer = DecodeReply(cmd, messages[rank].payload, rank);
+            const auto position = peer.declinedPrefix ? peer.declinedPrefix : peer.computed;
+            if (rank && (peer.vocab != result.vocab || position != selected))
+                throw std::runtime_error("inconsistent TP control progress");
+            selected = position;
+            if (peer.declinedPrefix) {
+                if (!allowDeclined) throw std::runtime_error("unresolved prefix claim");
+                declined = true;
+                result.vocab = peer.vocab;
+                continue;
+            }
+
+            if (!restored) {
+                result = std::move(peer);
+                restored = true;
+                if (world > 1) result.rankUsage.push_back(result.usage);
+                continue;
+            }
+            if (peer.sharedPages != result.sharedPages || peer.sharedWith.empty() != result.sharedWith.empty())
+                throw std::runtime_error("inconsistent TP control progress");
+            MergeReadyPages(result, peer);
+            result.rankUsage.push_back(peer.usage);
+            if (!peer.sharedWith.empty()) result.sharedWith.push_back(peer.sharedWith.front());
+        } catch (const std::exception &error) {
+            throw std::runtime_error("rank=" + std::to_string(rank) + " " + error.what());
+        }
+    }
+    if (declined) {
+        ExecutorReply rejected;
+        rejected.vocab = result.vocab;
+        rejected.declinedPrefix = selected;
+        return rejected;
+    }
+    if (!result.HasUsageFrom(world)) throw std::runtime_error("inconsistent TP control usage");
+    return result;
+}
+
+/**
+ * 仅在组内一致选中位置且至少一张卡确认该位置失效时缩短恢复范围。
+ * @param begin 本次初始化命令，已知其输入和原始物理页预算。
+ * @param result 已按连接核验的组内控制回执。
+ * @param exchange 发送新序号的撤销指令并收齐全部响应，沿用原截止时间，任何异常直接上抛。
+ * @return 最终共同恢复结果。每轮上限至少减少一页，零上限仅清理，不再查询快照。
+ */
+template<class Exchange>
+ExecutorReply CompletePrefixRestore(const ExecutorCommand &begin, ExecutorReply result, Exchange exchange) {
+    if (result.declinedPrefix && (begin.op != ExecutorOp::BeginRequest ||
+        result.declinedPrefix > begin.restoreLimit || result.declinedPrefix % 128))
+        throw std::runtime_error("invalid initial prefix rejection");
+    while (result.declinedPrefix) {
+        ExecutorCommand next{ExecutorOp::BeginRequest};
+        next.key = begin.key;
+        next.retryPrefix = result.declinedPrefix;
+        next.restoreLimit = next.retryPrefix - 128;
+        next.restorePages = std::min(begin.restorePages, next.restoreLimit / 128);
+
+        auto reduced = exchange(next);
+        if (result.vocab != reduced.vocab || reduced.declinedPrefix > next.restoreLimit || reduced.declinedPrefix % 128 ||
+            reduced.computed > next.restoreLimit)
+            throw std::runtime_error("inconsistent prefix retry");
+        result = std::move(reduced);
+    }
+    return result;
+}
+
+/**
  * 先检查整批身份、指令及诊断模式，再定位请求自身的非法计算参数。
  * 身份有歧义时拒绝整批，不能因首项参数错误而误报可隔离的单请求故障。
  * @param plans 按本轮执行顺序排列的计算指令。多项应答仅回传采样 ID，避免整行词表超过帧上限。
@@ -542,7 +892,7 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->prefillLimit ||
+            it->memoryStats || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||
@@ -609,15 +959,83 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
     return plans;
 }
 
-/** 多项应答按提交顺序逐项封装，单项沿用原帧。 */
+/** BRI1 固定表示单卡多请求批次中的请求级 INVALID_ARGUMENT，不能与成功行混用字段。 */
+inline constexpr uint32_t kRejectedInput = 0x31495242;
+
+/**
+ * 仅编码已确认未写入的单项拒绝。原始计划作为身份与位置证据，不传虚假的采样结果。
+ * @param cmd 被拒绝的原始行。
+ * @param reply 已核实原进度与资源占用的本卡报告。
+ * @param rank 本卡在组内的编号。
+ * @return 单项载荷。上层另行编码长度，禁止跨卡或不完整的拒绝回执。
+ */
+inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank) {
+    if (rank || !reply.ValidInputRejection(cmd) || reply.usage.pages != (uint64_t(cmd.start) + 127) / 128)
+        throw std::invalid_argument("invalid input rejection");
+    std::vector<uint8_t> out;
+    Put32(out, kRejectedInput);
+    PutPlan(out, cmd);
+    Put32(out, reply.vocab);
+    Put64(out, reply.usage.pages);
+    Put64(out, reply.usage.slots);
+    Put64(out, reply.usage.bytes);
+    Put32(out, uint32_t(reply.rejectedInput.size()));
+    out.insert(out.end(), reply.rejectedInput.begin(), reply.rejectedInput.end());
+    if (reply.readyPages) {
+        Put32(out, kReadyPages);
+        Put32(out, *reply.readyPages);
+    }
+    return out;
+}
+
+/**
+ * 对照提交快照还原单卡拒绝记录。任何字段错配均使整批失效。
+ * @param cmd 原计划，必须与回执逐项对应。
+ * @param frame 已从普通多请求批次取出的完整单项。
+ * @return 保持原位置的失败项，末项可携带整个批次结束时的可用页数。
+ */
+inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::vector<uint8_t> &frame) {
+    BodyReader in(frame);
+    if (in.U32() != kRejectedInput) throw std::runtime_error("missing input rejection marker");
+    const auto row = ReadPlan(in);
+    if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count || row.step != cmd.step ||
+        row.phase != cmd.phase || row.trace != cmd.trace)
+        throw std::runtime_error("mismatched rejected plan");
+
+    ExecutorReply reply;
+    reply.computed = row.start;
+    reply.vocab = in.U32();
+    reply.usage = {in.U64(), in.U64(), in.U64()};
+    reply.rejectedInput = in.Text(4096);
+    if (in.NextIs(kReadyPages)) {
+        in.U32();
+        reply.readyPages = in.U32();
+    }
+    in.Finish();
+    // 本版普通协议沿用初始化帧的 128 Token 页长，拒绝项保留原尾页。
+    if (!reply.ValidInputRejection(cmd) || reply.usage.pages != (row.start + 127) / 128)
+        throw std::runtime_error("invalid input rejection");
+    return reply;
+}
+
+/**
+ * 按提交顺序封装批次回执，单项无需长度前缀。
+ * @param plans 实际执行的请求计划。
+ * @param replies 本卡已提交的进度和采样结果，与计划逐项对应。
+ * @param rank 发送连接的组内编号，仅零号发送采样值及诊断行。
+ * @return 执行批次消息体。行数不匹配或多项帧过大时抛异常。
+ */
 inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand> &plans,
-                                             const std::vector<ExecutorReply> &replies) {
+                                             const std::vector<ExecutorReply> &replies, size_t rank = 0) {
     if (plans.empty() || replies.size() != plans.size()) throw std::invalid_argument("invalid batch results");
-    if (plans.size() == 1) return EncodeReply(plans.front(), replies.front());
+    if (plans.size() == 1) return EncodeReply(plans.front(), replies.front(), rank);
     std::vector<uint8_t> out;
     Put32(out, uint32_t(plans.size()));
     for (size_t i = 0; i < plans.size(); ++i) {
-        const auto frame = EncodeReply(plans[i], replies[i]);
+        if (replies[i].readyPages && i + 1 != plans.size())
+            throw std::invalid_argument("KV pages before end of batch");
+        const auto frame = replies[i].rejectedInput.empty() ? EncodeReply(plans[i], replies[i], rank) :
+                                                               EncodeRejectedInput(plans[i], replies[i], rank);
         if (out.size() + 4 + frame.size() > kMaxPayload) throw std::invalid_argument("oversized batch reply");
         Put32(out, uint32_t(frame.size()));
         out.insert(out.end(), frame.begin(), frame.end());
@@ -625,21 +1043,72 @@ inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand>
     return out;
 }
 
-/** 按原计划逐项检查 UUID、代次、步号和已计算位置，拒绝缺失、重排和多余应答。 */
+/**
+ * 按原计划逐项检查 UUID、代次、步号和已计算位置，拒绝缺失、重排和多余应答。
+ * @param plans 原请求计划。
+ * @param payload 单个 Worker 返回的完整消息体。
+ * @param rank 源连接组内编号，单卡为零。
+ * @param allowInputRejection 仅普通单卡批次允许拒绝个别未提交行。
+ * @return 逐项回执。单项直接移动，避免复制可选诊断行。
+ */
 inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCommand> &plans,
-                                                    const std::vector<uint8_t> &payload) {
-    if (plans.size() == 1) return {DecodeReply(plans.front(), payload)};
+                                                    const std::vector<uint8_t> &payload, size_t rank = 0,
+                                                    bool allowInputRejection = false) {
+    std::vector<ExecutorReply> replies;
+    if (plans.size() == 1) {
+        replies.push_back(DecodeReply(plans.front(), payload, rank));
+        return replies;
+    }
     BodyReader in(payload);
     if (plans.empty() || in.U32() != plans.size()) throw std::runtime_error("batch reply count mismatch");
-    std::vector<ExecutorReply> replies;
+    replies.reserve(plans.size());
     for (const auto &cmd : plans) {
-        auto reply = DecodeReply(cmd, in.ReplyFrame());
+        auto frame = in.ReplyFrame();
+        const bool rejected = Get32(frame, 0) == kRejectedInput;
+        if (rejected && (rank || !allowInputRejection)) throw std::runtime_error("unexpected batch input rejection");
+        auto reply = rejected ? DecodeRejectedInput(cmd, frame) : DecodeReply(cmd, frame, rank);
+        if (reply.readyPages && replies.size() + 1 != plans.size())
+            throw std::runtime_error("KV pages before end of batch");
         if (!replies.empty() && reply.vocab != replies.front().vocab)
             throw std::runtime_error("inconsistent batch vocabulary");
         replies.push_back(std::move(reply));
     }
     in.Finish();
     return replies;
+}
+
+/**
+ * 汇总普通 TP 批次。通信线程已验证外层会话与序号，回执按连接索引存放，与就绪顺序无关。
+ * @param plans 已下发的非空执行计划，各卡顺序相同。
+ * @param messages 当前指令已收齐的控制帧，索引即组内编号。
+ * @param world 提交时参与执行的 Worker 数量。
+ * @param allowInputRejection 普通批次可申请单卡输入隔离，提前续算及复合操作默认禁用。
+ * @return 仅发布根卡的采样结果。逻辑进度或页数不一致时整批失败，不发布部分结果。
+ */
+inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<ExecutorCommand> &plans,
+                                                        const std::vector<Message> &messages, size_t world,
+                                                        bool allowInputRejection = false) {
+    if (!world || messages.size() != world) throw std::runtime_error("incomplete TP batch replies");
+    auto results = DecodePlanReplies(plans, messages.front().payload, 0, world == 1 && allowInputRejection);
+    if (world == 1) return results;
+
+    for (auto &result : results) {
+        result.rankUsage.reserve(world);
+        result.rankUsage.push_back(result.usage);
+    }
+    for (size_t rank = 1; rank < world; ++rank) {
+        const auto peer = DecodePlanReplies(plans, messages[rank].payload, rank);
+        for (size_t i = 0; i < results.size(); ++i) {
+            auto &result = results[i];
+            const auto &item = peer[i];
+            if (item.vocab != result.vocab || item.computed != result.computed ||
+                item.usage.pages != result.usage.pages || item.usage.slots != result.usage.slots)
+                throw std::runtime_error("inconsistent TP batch progress at rank " + std::to_string(rank));
+            MergeReadyPages(result, item);
+            result.rankUsage.push_back(item.usage);
+        }
+    }
+    return results;
 }
 
 /** 识别公共批次中的单轮续算标记，不对其他指令的参数作推断。 */
@@ -680,7 +1149,10 @@ inline std::vector<uint8_t> EncodeAheadReplies(const std::vector<ExecutorCommand
         if (skipped & (1u << i)) {
             PutPlan(out, cmd);
         } else {
-            auto frame = EncodeReply(cmd, replies.at(executed++));
+            const auto &reply = replies.at(executed++);
+            if (reply.readyPages && executed != replies.size())
+                throw std::runtime_error("KV pages before end of continuation");
+            auto frame = EncodeReply(cmd, reply);
             Put32(out, uint32_t(frame.size()));
             out.insert(out.end(), frame.begin(), frame.end());
         }
@@ -704,6 +1176,7 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
     const auto skipped = in.U32();
     if (skipped >> plans.size()) throw std::runtime_error("invalid continuation mask");
     std::vector<std::optional<ExecutorReply>> replies(plans.size());
+    bool receivedPages = false;
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         if (skipped & (1u << i)) {
@@ -712,7 +1185,9 @@ inline std::vector<std::optional<ExecutorReply>> DecodeAheadReplies(
                 row.phase != cmd.phase || row.step != cmd.step || row.trace != cmd.trace)
                 throw std::runtime_error("skipped continuation identity mismatch");
         } else {
+            if (receivedPages) throw std::runtime_error("KV pages before end of continuation");
             replies[i] = DecodeReply(cmd, in.ReplyFrame());
+            receivedPages = replies[i]->readyPages.has_value();
         }
     }
     in.Finish();

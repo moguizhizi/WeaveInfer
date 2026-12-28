@@ -2,8 +2,10 @@
 #define WEAVEINFER_DISTRIBUTED_PROCESS_GROUP_H
 #include "distributed/pd_native.h"
 #include "distributed/batch_window.h"
+#include "distributed/release_window.h"
 #include "distributed/scheduler_wake.h"
 #include "distributed/executor_command.h"
+#include "distributed/control_retry.h"
 
 #include <cstdint>
 #include <functional>
@@ -36,6 +38,10 @@ struct ProcessGroupOptions {
     bool batchInvariant = false; // 固定 SM70 专家 GEMM，组生命周期内不可切换。
     uint32_t pageSize = 0, cacheTokens = 0; // 0 沿用默认页长和容量，EP 默认按上下文上限建池。
     bool reportDeviceMemory = false; ///< 启动规划需要逐卡总量时启用 Hello 扩展，不影响旧入口。
+    ControlRetryPolicy releaseRetry{}; ///< 普通 EndRequest 的回执重试。保持关闭直至明确传入评估参数。
+    ControlRetryPolicy queryRetry{};   ///< 定向只读查询的独立配置，不适用于批次及其他控制命令。
+    std::string startupModelType; ///< 允许异步预读的执行器注册键，空值表示等待正式加载。
+    std::string startupModelDir;  ///< 与注册键一起传给本组及重建组的本地快照绝对路径。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -163,14 +169,14 @@ public:
     std::future<void> PingAsync();
 
     /**
-     * 在单卡组提交一条公共模型命令并核对实际应答。
+     * 向本副本提交一条公共模型命令并核对所有参与卡的应答。多卡按需查询使用 QueryWorker。
      * @param command 模型或请求操作，按值编码，设备引用留在 Worker 内。
-     * @return 本卡确认的进度。协议或设备故障时终止组，禁止重放计算。
+     * @return 本副本确认的进度。协议或设备故障时终止组，禁止重放计算。
      */
     ExecutorReply ExecuteModel(const ExecutorCommand &command);
 
     /**
-     * 提交一条独立持有输入的单卡公共指令。编码失败时不入队。
+     * 提交一条独立持有输入的公共指令。编码失败时不入队。
      * @param command 当前会话的指令，按值交接后不再借用调用线程的数据。
      * @param receipt 可选的本次事务唤醒凭据。事务入队后由通信线程持有到结果就绪。
      * @return 本条指令的应答或错误。放弃读取结果不会撤销已经提交的操作。
@@ -179,9 +185,37 @@ public:
                                                  std::shared_ptr<WorkerReceipt> receipt = nullptr);
 
     /**
-     * 向单卡 Worker 提交一轮有序的公共执行计划。
+     * 由本组通信线程向指定 Worker 发送只读查询，其他卡无需回传状态。
+     * @param rank 当前副本内的编号，不是 CUDA 可见设备号。
+     * @param query 仅接受 QueryState，可指定请求及代次或查询本卡资源。
+     * @return 本卡确认的快照。请求不存在或代次不匹配由 RequestQueryError 报告。
+     */
+    ExecutorReply QueryWorker(size_t rank, const ExecutorCommand &query);
+
+    /**
+     * 提交一次定向诊断，控制线程可继续处理不依赖查询结果的操作。
+     * @param rank 当前副本内的目标编号，其他卡不参与收发。
+     * @param query 按值持有查询范围、请求 UUID 及代次。
+     * @param receipt 与本次通信关联的可选通知，结果或异常就绪后发布一次。
+     * @return 仅本卡的查询结果。无论是否补发，调用者只观察一次完成。
+     */
+    std::future<ExecutorReply> QueryWorkerAsync(size_t rank, ExecutorCommand query,
+                                                std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /**
+     * 显式诊断本组各卡对同一代次的持有情况，复用只读查询，不参与正常推理和回收确认。
+     * @param key 待核查的请求 UUID 和非零资源代次。
+     * @param receipt 可选的通信事务完成通知。诊断期间可继续处理无关调度。
+     * @return 按 Rank 排列的逐卡证据。任一卡无法核实则整次查询异常并隔离，不返回部分结论。
+     */
+    std::future<std::vector<RequestReference>> QueryRequestReferencesAsync(
+        RequestKey key, std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /**
+     * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
-     * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后失败仍走进程组隔离。
+     * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
+     * 通过 rejectedInput 报告已证明未执行的 Prefill 拒绝。该行须另行收尾，不得读取 token。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
      */
@@ -191,10 +225,18 @@ public:
      * 将整轮执行计划作为一个有序事务交给通信线程，入队前检查计划是否合法。
      * @param plans 调用方交付的批次副本，返回后可以立即准备下一轮。
      * @param receipt 可选的本次事务唤醒凭据。异常也触发通知，调用方仍须核对 future。
-     * @return 所有计划的应答按输入顺序返回，未发送或应答校验失败时报告异常。
+     * @return 所有计划的应答按输入顺序返回，逐行检查 rejectedInput。未发送或应答校验失败时报告异常。
      */
     std::future<std::vector<ExecutorReply>> ExecuteModelBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /** 每张卡确认收到归还后即可接收独立计划。整组归还确认与批次结果分别交付。 */
+    std::future<void> ExecuteReleaseBatchAsync(ExecutorCommand end, std::vector<ExecutorCommand> plans,
+                                                std::shared_ptr<ReleaseBatchWindow> window);
+
+    /** 多卡重新准入时，各卡确认本地分配后即可接收独立请求或重算首块。 */
+    std::future<RestoreBatchReply> ExecuteRestoreBatchAsync(
+        ExecutorCommand begin, std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt);
 
     /** 交付首轮计划。控制线程可在首轮回执前向窗口追加一次续算。 */
     std::future<BatchWindow::Tail> ExecuteWindowAsync(
@@ -370,11 +412,24 @@ public:
      */
     void Stop();
 
+    /**
+     * 为当前会话登记一个故障通知，已发布故障时立即通知。正常停止不触发。
+     * @param receipt 本组控制线程新建的凭据，不能复用其他组的事务或再次登记。
+     */
+    void WatchFailure(std::shared_ptr<WorkerReceipt> receipt);
+
+    /**
+     * 自动重建前关闭旧会话并核实回收。已强制回收超时的会话即使稍后退出也要上报隔离。
+     * @return 全部退出且未发生强制回收超时才返回，否则抛异常。设备资源还须在新组中重新核验。
+     */
+    void StopForRebuild();
+
     ProcessGroupState State() const;
     std::string LastError() const;
     std::vector<ProcessWorkerInfo> Workers() const;
 
 private:
+    void StopSession(bool rebuilding);
     /** 统一加载事务；模型类型必须由公开入口明确选择，失败终止通信组。 */
     std::vector<ProcessModelInfo> LoadModel(const std::string &directory,
         uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int timeoutMs, bool moe);

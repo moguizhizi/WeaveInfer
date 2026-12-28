@@ -132,6 +132,12 @@ namespace weaveinfer {
             std::function<void(int, const Data &, const Data &, bool)> convHistory;
             // 回调仅在当前层内借用矩阵，物理顺序以数据的转置标记为准，禁止保留指针。
             std::function<void(int, RecurrentEvent, const Data &)> recurrent;
+            // 仅显式 Eager 诊断借用本卡激活，层号从零开始，阶段名区分同层各次写入。
+            std::function<void(int, const char *, const Data &)> activation;
+            // 仅归一化诊断按实际运算顺序借用本卡权重与输入输出，最终归一化使用总层数作为层号。
+            std::function<void(int, const char *, const Data &)> normalization;
+            // 逐头诊断专用。借用实际投影、旋转后 Q 与门控前后 V，回调不得修改原张量。
+            std::function<void(int, const char *, const Data &)> heads;
         };
 
         /**

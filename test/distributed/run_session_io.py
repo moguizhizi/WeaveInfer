@@ -24,7 +24,11 @@ QUEUE = ("queue_fcfs", "queue_wait_cancel", "queue_active_cancel", "queue_malfor
 WAKE = ("wake_early", "wake_wrong_group", "wake_spurious", "wake_barrier", "wake_protection",
         "wake_cancel", "wake_incoming", "wake_disconnect", "wake_compute", "wake_release",
         "wake_preempt_cancel", "wake_failed_release")
-HOST = (*WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
+MONITOR = ("monitor_idle_exit_first", "monitor_idle_exit_last", "monitor_heartbeat_timeout", "monitor_group_isolation")
+# 顺序为创建尝试、间隔等待、加载失败、成功恢复。恢复成功不会重置累计上限。
+REBUILD = {"rebuild_ok": (1, 1, 0, 1), "rebuild_retry": (2, 2, 1, 1), "rebuild_exhaust": (2, 2, 2, 0),
+           "rebuild_repeat": (2, 2, 0, 2), "rebuild_healthy": (0, 0, 0, 0), "rebuild_abort": (0, 1, 0, 0)}
+HOST = (*REBUILD, *MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
         "session_truncated", "session_bad_id", "session_pressure")
 
 
@@ -118,12 +122,43 @@ def fixture(directory, name, row):
     row["reaped"] = True
 
 
+def verify_monitor(name, result):
+    """/**
+     * 检查控制模式下的正式组故障、空闲唤醒和重建边界，不把模拟输出当作设备恢复。
+     * @param name 退出、失联或隔离场景，只有首卡用例在 Rank 0 注入退出。
+     * @param result 本次主机程序输出，任何缺失、退出异常或归属冲突都要报错。
+     */"""
+    fields = ("service_woken", "late_watch_ready", "fresh_watch_clean", "workers_reaped")
+    if (result.get("status") != "PASS" or result.get("backend") != "process/control-only" or
+            any(result.get(key) is not True for key in fields) or result.get("failure_phase") != "idle_monitor" or
+            result.get("fault_rank") != int(name != "monitor_idle_exit_first") or
+            not result.get("observed_error") or result["fd_count_before"] != result["fd_count_after"]):
+        raise AssertionError(f"incomplete worker failure evidence: {result}")
+    for key in ("old_workers", "workers"):
+        if [(w["rank"], w["device"]) for w in result[key]] != [(0, 0), (1, 1)]:
+            raise AssertionError(f"wrong {key} identity")
+    if name == "monitor_group_isolation":
+        if len(result["healthy_workers"]) != 2 or result["healthy_workers"] != result["healthy_after"]:
+            raise AssertionError("unrelated group replaced")
+
+
 def probe(args, directory, row, *, peer=False):
     """/** 验证已有 C++ 程序的连接收发和资源释放证据，不启动 GPU。 */"""
     name = row["case"]
     command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
+    if name in MONITOR or name in REBUILD:
+        command.extend(["--worker", str(args.build.resolve() / "weaveinfer_tp_worker"), "--devices", "0,1"])
     result = run_case(name, command, directory, 20)
     row["result"] = result
+    if name in REBUILD:
+        counts = tuple(result.get(key) for key in ("attempts", "waits", "load_failures", "ready_count"))
+        if (result.get("backend") != "process/control-only" or result.get("workers_reaped") is not True or
+                result.get("status") != "PASS" or any(type(v) is not int for v in counts) or counts != REBUILD[name]):
+            raise AssertionError(f"wrong group recovery: {result}")
+        return
+    if name in MONITOR:
+        verify_monitor(name, result)
+        return
     if name in QUEUE:
         started = [1, 2] if name == "queue_clear" else (
             [1, 3] if name in ("queue_wait_cancel", "queue_invalid", "queue_malformed") else [1, 2, 3])

@@ -94,7 +94,7 @@ def generations(directory, vocab, decode, *, batches=MIXED + SOLO, owners=OWNERS
     return records
 
 
-def check_cache(directory, layout, ctx, records, *, reference=None, segments=None, owners=OWNERS):
+def check_cache(directory, layout, ctx, records, *, reference=None, segments=None, owners=OWNERS, restored=None):
     """/**
      * 对照同请求的混排与单独前向，按逻辑坐标核对每段有效缓存。
      * @param directory 本次运行的原始证据目录。
@@ -102,6 +102,7 @@ def check_cache(directory, layout, ctx, records, *, reference=None, segments=Non
      * @param ctx 混排请求的上下文。
      * @param records 已验证采样 ID 和分数的生成轨迹。
      * @param reference 独立执行的上下文，换序场景默认比混排编号大三。
+     * @param restored 可选的上下文到恢复证据的映射，首段由恢复产生时核实原始快照。
      * @param segments 同请求的有序前向区间，默认取换序用例的分块计划。
      * @param owners 本次活动和已退出的请求映射。
      * @return 每个同历史张量的误差、首次差异和因输入分歧跳过的段。错位或历史被改写时失败。
@@ -119,7 +120,8 @@ def check_cache(directory, layout, ctx, records, *, reference=None, segments=Non
         same = inputs[ctx][:end] == inputs[ref][:end]
         if not same:
             skipped.append(dict(start=start, count=count, reason="different input history"))
-        paths = [directory / progress_file(n, start, count, owners=owners) for n in inputs]
+        paths = [restored[n] if not start and restored and n in restored else
+                 directory / progress_file(n, start, count, owners=owners) for n in inputs]
         with paths[0].open("rb") as mixed, paths[1].open("rb") as solo:
             streams = {ctx: mixed, ref: solo}
             for n, stream in streams.items():

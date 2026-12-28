@@ -1,5 +1,6 @@
 #pragma once
 
+#include "distributed/prefill_limits.h"
 #include "distributed/weight_loading.h"
 
 #include <array>
@@ -72,6 +73,7 @@ struct ExecutorError {
     std::optional<RequestKey> key{};          ///< 请求相关时指定原代次。
     std::optional<int> nativeCode{};          ///< 设备或通信错误码。
     std::optional<ResourceUsage> usage{};     ///< 已确认的占用，缺失不表示零。
+    bool inputRejected{};                     ///< 仅请求级输入预检可置位，证明本项未提交且独占状态未改写。
 };
 /** 无额外负载的成功结果。 */
 struct Done {};
@@ -136,6 +138,11 @@ struct RuntimeOptions {
     uint32_t prefillLimit{}; ///< 当前部署单请求的预热和运行块长上限，单位 Token。零使用执行器默认值。
     /// 仅在本地同步加载期间借用一次。先提交实测值，再询问 KV 预算，独立检查器可省略。
     std::function<void(const WarmupMemory &)> recordWarmup{};
+    uint32_t snapshotTokens{}; ///< 前缀快照间隔，非零时必须对齐整页。零保留按页配置的首次快照规则。
+    uint32_t snapshotPages{};  ///< 按页间隔，与 Token 方式互斥。均为零时使用模型默认间隔。
+    /// 多卡启用前缀时由本地 Worker 提供。模型加载至卸载期间，仅在请求初始化时同步求交集。
+    /// 入参是按页排列的主机 0/1 标记和组内固定长度。原地返回，通信失败抛出异常，不跨进程传递。
+    std::function<void(uint8_t *, size_t)> intersectPrefixes{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */
@@ -151,6 +158,7 @@ struct LoadParams {
 struct StatePoolDemand {
     uint64_t perSlot{};    ///< 单请求在本卡全部相关层的常驻字节。无此类状态时为零。
     uint64_t temporary{};  ///< 整个候选批次验证与回滚的额外峰值字节，已经按执行方式汇总。
+    uint64_t snapshots{};  ///< 跨请求快照的独立字节预算，仅启用前缀复用时保留。
 };
 
 /** 模型加载后向协调器报告的实际布局。 */
@@ -166,6 +174,7 @@ struct ModelInfo {
     uint64_t weightBytes{}; ///< 供本卡启动核算的目标权重字节数。零表示执行器未上报，不随源区间传输。
     StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
     StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
+    PrefillLimits prefill{}; ///< 本次加载的文本分块限制，Worker 随资源上限一起回报。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;
@@ -178,6 +187,7 @@ struct ResourceRef {
 struct RestorePlan {
     uint32_t tokens{};                ///< 期望恢复的完整前缀长度。
     std::vector<ResourceRef> sources;  ///< 关联页和混合快照。
+    uint32_t pageBudget{UINT32_MAX};  ///< 允许从零引用转入使用的页数。活动共享页不消耗该额度。
 };
 /** 初始化时移交输入的只读引用，不触发前向。 */
 struct BeginParams {
@@ -188,8 +198,9 @@ struct BeginParams {
     std::optional<RestorePlan> restore; ///< 未指定时从头计算。
     std::function<bool()> cancelled{}; ///< 仅在本次同步回载中检查取消，不得保存或跨进程传递。
     uint64_t accepted{};               ///< 输入末尾已确认的输出数。重算时据此续接采样步号，不计作已恢复的缓存。
+    uint32_t retryPrefix{}; ///< 非零时仅撤销本代尚未使用的该长度快照，沿用原输入与采样进度。单位 Token。
 };
-/** 仅报告已经确认的本卡恢复进度。 */
+/** 本卡恢复结果。确认失效的占位上下文只能重新协商或收尾。 */
 struct BeginInfo {
     RequestKey key;             ///< 原初始化身份。
     ContextRef context{};       ///< 执行器内的非零上下文编号。
@@ -197,6 +208,10 @@ struct BeginInfo {
     ResourceUsage usage;        ///< 初始占用。
     bool cancelled{};           ///< 回载已一致取消，仍须按该键收尾，禁止继续前向。
     std::string contextPool{};  ///< 本卡上下文所属池。与 context 共同标识本次独占使用权，不跨进程传输。
+    uint32_t sharedPages{};    ///< 已由其他活动请求持有的物理页数，每页只计一次。
+    RequestKey sharedWith{};   ///< 本卡与该活动代次共用前 sharedPages 个完整页。没有重叠时为空，不传物理页号。
+    uint32_t declinedPrefix{}; ///< 非零表示本卡选中该位置后确认失效，未持页、无有效进度，等待协调器撤销本次恢复。
+    std::optional<uint32_t> readyPages{}; ///< 核实前缀恢复后本卡直接可分配的页数，已包含本次回载的物理影响。
 };
 /** 有序批次中的一个连续计算区间。 */
 struct BatchItem {
@@ -209,6 +224,7 @@ struct BatchItem {
     std::optional<uint64_t> sampleStep;   ///< 末位置需要采样时指定从 1 起的生成步。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
+    std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {
@@ -239,6 +255,7 @@ struct BatchInput {
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
     std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
+    bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -267,11 +284,14 @@ struct ReleaseInfo {
     RequestKey key;                     ///< 已完成的代次。
     std::vector<ResourceRef> returned;   ///< 已归还的独占资源。
     std::vector<ResourceRef> detached;   ///< 已解除的共享引用。
+    uint32_t sharedPages{};              ///< 本代解除后仍由其他活动请求引用的 KV 页数，不可计为新可用页。
+    std::optional<uint32_t> readyPages{}; ///< 本次归还确认后本卡可直接领取的 KV 页数。历史回执不得刷新调度预算。
 };
 /** 原任务顺序下的结果，允许独立报告单项故障。 */
 struct BatchReport {
     std::vector<std::pair<RequestKey, Result<ItemProgress>>> items; ///< 逐项已确认进度。
     std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
+    std::optional<uint32_t> readyPages{}; ///< 普通批次完成后的本卡直接可用页数。未上报与没有空闲页分开表示。
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {

@@ -75,6 +75,21 @@ class RoutingTests(unittest.TestCase):
             with self.assertRaises(GenerationCancelled):
                 future.result(timeout=5)
 
+    def test_reserved_replica_is_not_idle(self):
+        for policy in ('round_robin', 'prefix'):
+            with self.subTest(policy=policy), make_normal_llm_model(self.args('--dp-routing', policy)) as model:
+                first = model._reserve(request=self.request)
+                second = model._reserve(request=self.request)
+                self.assertEqual((first['rank'], second['rank']), (0, 1))
+                self.assertTrue(model._withdraw(second))
+                try:
+                    result = model.generate(self.request)
+                    self.assertEqual(result['dp_rank'], 1)
+                    self.assertEqual(result['token_ids'], [self.request['token_ids'][0]])
+                    self.assertEqual(result['dp_routing']['idle_ranks'], [1])
+                finally:
+                    self.assertTrue(model._withdraw(first))
+
     def test_cancelled_prefill_directory_is_retained_and_clear_removes_it(self):
         with make_normal_llm_model(self.args()) as model:
             cancel = threading.Event()
@@ -151,12 +166,16 @@ class RoutingTests(unittest.TestCase):
                     with self.assertRaises(GenerationCancelled):
                         future.result(timeout=5)
 
-    def test_missing_directory_refuses_policy_and_corruption_fails_pool(self):
+    def test_missing_directory_refuses_policy_and_corruption_isolates_its_replica(self):
         self.fixture.rename_model('dp_routing_missing')
         with self.assertRaisesRegex(RuntimeError, 'directory'):
             make_normal_llm_model(self.args())
         self.fixture.rename_model('dp_routing_corrupt')
         with make_normal_llm_model(self.args()) as model:
+            with self.assertRaisesRegex(RuntimeError, 'directory'):
+                model.generate(self.request)
+            self.assertEqual(model.state, 'ready')
+            self.assertEqual([v['dp_rank'] for v in model.replica_faults()], [0])
             with self.assertRaisesRegex(RuntimeError, 'directory'):
                 model.generate(self.request)
             self.assertEqual(model.state, 'failed')

@@ -7,6 +7,8 @@ import struct
 import threading
 import time
 
+from . import worker_recovery
+
 
 class _Pending:
     """/** 调用者持有的单次提交。接收线程投递消息，调用者独立消费至最终应答或断连。 */"""
@@ -16,6 +18,11 @@ class _Pending:
         self.uuid = message.get("uuid")  # 生成命令的内部请求标识，控制命令为空。
         self.deadline = time.monotonic() + timeout  # 绝对截止时间，收到中间事件不续期。
         self.events = queue.Queue()  # 单读者按线序接收 Token、负载和最终应答。
+        self.exposed = False  # 隔离事件到达时已在提交表内，只有这类请求可以收到重建后的故障回执。
+        self.streaming = message.get("stream_tokens") is True  # 只对显式流式提交核对已转交的步数。
+        payload = message.get("request")
+        self.limit = payload.get("max_new_tokens", 32) if isinstance(payload, dict) else 0  # 故障凭据的输出上限。
+        self.steps = 0  # 唯一读者已按线序转交的 Token 事件数，不代表调用者已消费。
         self.cancel_sent = False  # 仅调用线程置位，回调异常和外部取消共用一次通知。
 
 
@@ -33,6 +40,12 @@ class SessionResponses:
         self._error = None  # 首次接收失败后拒绝新提交。
         self._reader = threading.Thread(target=self._run, name="tp-session-reader", daemon=True)
         self._reader.start()  # ready 握手完成后接管全部响应，资源回收前必须退出。
+
+    @property
+    def failed(self):
+        """/** 只读连接故障状态，不从共享套接字读取数据或等待应答。 */"""
+        with self._lock:
+            return self._error is not None
 
     def _send(self, message):
         data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -106,6 +119,14 @@ class SessionResponses:
                 if not 0 < size <= 512 * 1024 * 1024:
                     raise RuntimeError("invalid session response size")
                 result = json.loads(self._exact(size))
+                if (isinstance(result, dict) and "id" not in result and "uuid" not in result and
+                        result.get("event") in ("worker_group_unavailable", "worker_group_ready", "worker_group_failed")):
+                    if result["event"] == "worker_group_unavailable":
+                        with self._lock:
+                            for ticket in self._pending.values():
+                                ticket.exposed = True
+                    self._observe(result)
+                    continue
                 if not isinstance(result, dict) or type(result.get("id")) is not int:
                     raise RuntimeError("invalid session response id")
                 with self._lock:
@@ -113,9 +134,13 @@ class SessionResponses:
                 if ticket is None or result.get("uuid") != ticket.uuid:
                     raise RuntimeError("session response ID or UUID mismatch")
                 event = result.get("event")
+                if "worker_recovery" in result and (not ticket.exposed or not ticket.uuid or event != "result"):
+                    raise RuntimeError("unexpected worker recovery result")
                 if ticket.uuid is not None and event not in ("token", "load", "result"):
                     raise RuntimeError("unexpected generation event")
                 self._observe(result)
+                if event == "token":
+                    ticket.steps += 1
                 if event not in ("token", "load"):
                     with self._lock:
                         del self._pending[ticket.sequence]
@@ -124,10 +149,22 @@ class SessionResponses:
                     return
         except BaseException as error:
             with self._lock:
+                # 先核实整组再通知各调用者，防止某一调用者关闭连接而丢失其他请求的故障原因。
+                reports = {}
+                if isinstance(error, worker_recovery.GroupFailure):
+                    try:
+                        reports = worker_recovery.failures(error, self._pending)
+                    except Exception as invalid:
+                        error = invalid
                 self._error = f"session receive failed: {error}"
                 for ticket in self._pending.values():
-                    ticket.events.put(RuntimeError(self._error))
+                    ticket.events.put(reports.get(ticket.sequence) or RuntimeError(self._error))
                 self._pending.clear()
+            # 协议错误也必须唤醒仅监听挂断的副本监督器，不能等下一条请求才发现读者已经退出。
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def stop(self):
         """/** 回收进程前解除阻塞读取并等待唯一读者退出。 */"""

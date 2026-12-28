@@ -14,6 +14,7 @@
 #include <deque>
 #include <exception>
 #include <fcntl.h>
+#include <future>
 #include <map>
 #include <mutex>
 #include <poll.h>
@@ -54,6 +55,11 @@ public:
     int Descriptor() const { return fd; }
 };
 
+/** 仅在控制线程空闲且未取走下一条指令时抛出，不能用于重放在途计算。 */
+struct IdleGroupFailure final : std::runtime_error {
+    IdleGroupFailure() : std::runtime_error("worker group failed while awaiting service request") {}
+};
+
 /**
  * 常驻协调进程的服务通信线程。独占 Python 控制流与兼容取消通道，只负责消息交接。
  * 请求状态、资源和调度决策仍归控制线程。每帧为网络序 uint32 长度和 UTF-8 JSON。
@@ -73,6 +79,7 @@ class ServiceIO {
     int interrupt = -1;        ///< 本地取消提示，供可中止的 Worker 事务监听，不承载请求内容。
     std::thread io;            ///< 本进程内唯一直接收发 Python 会话数据的线程。
     const std::shared_ptr<SchedulerWake> signal = std::make_shared<SchedulerWake>(); ///< 本副本独享，事务只共享锁和通知。
+    std::shared_ptr<WorkerReceipt> groupFailure; ///< 本次 Worker 会话的故障凭据，控制线程在启动或重建后换新。
     std::mutex &mutex = signal->mutex; ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
     std::condition_variable &available = signal->available; ///< 等待完整消息、取消、断连、异常或指定 Worker 回执。
     std::deque<Json> incoming; ///< 已收齐的命令，按会话序号交给控制线程。
@@ -331,12 +338,26 @@ public:
         return receipt.Ready(lock);
     }
 
-    /** 等待下一条完整命令。只有控制线程消费命令，干净断连时返回 false。 */
+    /**
+     * 由控制线程在开始接单前创建本次进程组的故障凭据。旧组通知不能污染新凭据。
+     * @return 转交给本组通信线程的凭据，与服务消息共用条件变量。
+     */
+    std::shared_ptr<WorkerReceipt> NewGroupWatch() {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (groupFailure && !groupFailure->Ready(lock))
+            throw std::logic_error("previous worker group watch still active");
+        groupFailure = std::make_shared<WorkerReceipt>(signal);
+        return groupFailure;
+    }
+
+    /** 等待下一条完整命令。故障优先于取走新命令，干净断连时返回 false。 */
     bool Read(Json &message) {
         std::unique_lock<std::mutex> lock(mutex);
-        available.wait(lock, [&] { return failure || eof || !incoming.empty(); });
+        const auto lost = [&] { return groupFailure && groupFailure->Ready(lock); };
+        available.wait(lock, [&] { return failure || eof || lost() || !incoming.empty(); });
         Check();
         if (eof) return false;
+        if (lost()) throw IdleGroupFailure();
         message = std::move(incoming.front());
         incoming.pop_front();
         return true;
@@ -366,20 +387,29 @@ public:
         std::lock_guard<std::mutex> lock(mutex);
         Check();
         if (eof || draining) throw std::runtime_error("session client disconnected");
+        auto it = active.end();
         if (response["event"].string_value() == "result") {
-            const auto it = active.find(Sequence(response));
+            it = active.find(Sequence(response));
             if (it == active.end() || it->second.uuid != response["uuid"].string_value())
                 throw std::runtime_error("unknown session completion");
+        }
+
+        // 入队成功才算完成移交。入队异常时保留原请求身份，不能提前接受重复 UUID。
+        const bool notify = outgoing.empty();
+        outgoing.push_back(std::move(response));
+        if (it != active.end()) {
             uuids.erase(it->second.uuid);
             cancellations.erase(it->first);
             active.erase(it);
         }
-        if (outgoing.empty()) Notify(wake);
-        outgoing.push_back(std::move(response));
+        if (notify) Notify(wake);
     }
 
     /** 返回内部通知描述符，Worker 通信线程只监听，本函数不转移所有权。 */
     int Interrupt() const { return interrupt; }
+
+    /** 是否保留兼容客户端的取消数据报通道，进程组更新不改变服务连接。 */
+    bool HasCancelChannel() const { return legacyCancel >= 0; }
 
     /** 按原命令查询取消，消费唤醒计数不会移除其他请求的取消标记。 */
     bool Cancelled(uint32_t id) {
@@ -388,6 +418,67 @@ public:
         Check();
         if (eof) throw std::runtime_error("session client disconnected");
         return active.at(id).cancelled;
+    }
+
+    /**
+     * 回收旧组后的有界间隔等待，服务线程继续接收消息，不占用其他副本的交接锁。
+     * @param delay 本次重新建组前的等待时长，零表示只检查连接和关闭状态。
+     * @return 仅在客户端仍连接且未关闭服务时允许重新创建 Worker。
+     */
+    bool WaitRebuild(std::chrono::milliseconds delay) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return !available.wait_for(lock, delay, [&] { return failure || eof || shutdown; });
+    }
+
+    /**
+     * 控制线程等待重试时刻或启动凭据。持久取消标记随提交保留，只有通知集合在唤醒后消费。
+     * @param until 重试间隔的绝对终点，启动过程中传最大时刻。
+     * @param loaded 单次装载的结束凭据，间隔内为空。完成不代表成功。
+     * @param poll 只有旧组已确认退出后才调用，处理停止事件并返回下一个请求时限。
+     * @return 连接仍有效且未要求关闭时返回真，控制线程继续核实装载结果。
+     */
+    template<class Poll>
+    bool WaitRecovery(std::chrono::steady_clock::time_point until, WorkerReceipt *loaded, Poll poll) {
+        using Clock = std::chrono::steady_clock;
+        for (;;) {
+            const auto deadline = std::min(until, poll());
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto ready = [&] {
+                return failure || eof || shutdown || !cancellations.empty() || (loaded && loaded->Ready(lock));
+            };
+            if (deadline == Clock::time_point::max()) available.wait(lock, ready);
+            else available.wait_until(lock, deadline, ready);
+            if (failure || eof || shutdown) return false;
+            if (!cancellations.empty()) {
+                // 仅消费通知，下一轮仍逐项检查活动表。尚未登记的请求由入队路径核对同一标记。
+                cancellations.clear();
+                continue;
+            }
+            if ((loaded && loaded->Ready(lock)) || Clock::now() >= until) return true;
+        }
+    }
+
+    /**
+     * 仅在故障组仍有等待请求时借用一次临时启动任务，不改变正常推理的三个核心线程。
+     * @param start 只执行一次新组创建及加载，不读写原请求集合。
+     * @param poll 控制线程处理原提交的取消和时限。异常退出也要等启动任务停止访问借用数据。
+     */
+    template<class Start, class Poll>
+    void StartDuringRecovery(Start start, Poll poll) {
+        WorkerReceipt loaded(signal);
+        auto task = std::async(std::launch::async, [&] {
+            try {
+                start();
+            } catch (...) {
+                loaded.Publish();
+                throw;
+            }
+            loaded.Publish();
+        });
+        const bool connected = WaitRecovery(std::chrono::steady_clock::time_point::max(), &loaded, poll);
+        task.get();
+        if (!connected) throw std::runtime_error("session closed during worker recovery");
+        poll();
     }
 
     /** 通信协议损坏或客户端已离开时不可复用会话。 */

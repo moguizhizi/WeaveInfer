@@ -22,9 +22,9 @@ void Check(ncclResult_t status) {
 }
 
 /**
- * 读取一份 FP16 夹具并上传到当前设备，输入文件必须恰好覆盖张量。
+ * 读取一份指定精度的夹具并上传到当前设备，输入文件必须恰好覆盖张量。
  * @param path 当前卡的矩阵或所有卡相同的残差文件。
- * @param data 本线程独占的 FP16 张量，调用前已经设定逻辑形状。
+ * @param data 本线程独占的 FP16 或 FP32 张量，调用前已经设定逻辑形状。
  * @param device 当前卡的可见编号。
  */
 void Load(const fs::path &path, Data &data, int device) {
@@ -82,6 +82,40 @@ void Project(const fs::path &dir, int tokens, int hidden, int width, int device,
 }
 
 /**
+ * 使用独立设备输入验证本卡 Gate/Up 的拒绝边界，不执行普通生成。
+ * @param dir 仅供此用例读取的 FP16 或 FP32[1,1,8] 输入与 FP16[4,8] 或 [3,8] 权重目录。
+ * @param fault 指定一个非法维度、精度、偏置或独占缓冲区冲突。
+ * @return 仅匹配布局拒绝且输入未被改写时返回零，其他异常由检查器报告。
+ */
+int RejectGateUp(const fs::path &dir, const std::string &fault) {
+    Check(cudaSetDevice(0));
+    Qwen3CudaDirectRunner runner(0);
+    Data input(fault == "reject_fp32" ? DataType::FLOAT32 : DataType::FLOAT16, {1, 1, 8});
+    Data weight(DataType::FLOAT16, {fault == "reject_odd" ? 3 : 4, 8});
+    Load(dir / "input.bin", input, 0);
+    Load(dir / "weight.bin", weight, 0);
+    Data middle, output, bias;
+    if (fault == "reject_bias") bias.Resize({4});
+    else if (fault == "reject_stride") weight.strides[0] += 1;
+    else if (fault == "reject_shape") weight.Reshape({8, 4});
+    else if (fault != "reject_fp32" && fault != "reject_odd" && fault != "reject_input" && fault != "reject_workspace")
+        throw std::invalid_argument("unknown Gate/Up fault");
+
+    auto &target = fault == "reject_input" ? input : (fault == "reject_workspace" ? middle : output);
+    try {
+        Qwen35ProcessGateUp(runner, input, weight, bias, middle, target);
+    } catch (const std::invalid_argument &e) {
+        if (std::string(e.what()) != "invalid Qwen3.5 process Gate/Up layout" || output.cudaData || middle.cudaData)
+            throw;
+        Save(dir / "after.bin", input);
+        std::cout << "{\"status\":\"PASS\",\"backend\":\"process/reject-gate-up\",\"reason\":\""
+                  << e.what() << "\"}\n";
+        return 0;
+    }
+    throw std::runtime_error("Gate/Up accepted an invalid layout");
+}
+
+/**
  * 为一个投影用例创建临时通信组，每卡独立调用正式算子。异常向上传播并由外层超时保护。
  * @param argc 目录和形状后按卡成对提供设备号与本卡列数。
  * @param argv 本轮检查器参数。
@@ -132,6 +166,8 @@ int Run(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 4 && std::string(argv[1]) == "--reject-gate-up")
+            return RejectGateUp(argv[2], argv[3]);
         return Run(argc, argv);
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

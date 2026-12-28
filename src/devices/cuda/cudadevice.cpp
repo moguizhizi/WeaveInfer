@@ -4,6 +4,7 @@
 
 #include "devices/cpu/cpudevice.h"
 #include "devices/cuda/cudadevice.h"
+#include "devices/cuda/linear_swiglu_trace.h"
 
 #include "fastllm-cuda.cuh"
 #ifndef USE_ROCM
@@ -5601,12 +5602,12 @@ namespace weaveinfer {
         Data &middle = *(datas.find("middle")->second);
         Data &bias = *(datas.find("bias")->second);
 
-        if (DoCudaLinearSwiglu(input, weight, bias, middle, output)) {
-            return;
-        } else {
+        const bool fused = DoCudaLinearSwiglu(input, weight, bias, middle, output);
+        if (!fused) {
             DoCudaLinear(input, weight, bias, middle);
             DoCudaSwiglu(middle, output);
         }
+        if (auto *trace = LinearSwigluTrace::Current()) trace->Submitted(input, output, fused);
     }
 
     void DoCudaSplitReshape(Data &input, int axis, int start, int end, Data &output) {

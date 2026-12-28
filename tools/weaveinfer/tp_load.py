@@ -1,11 +1,11 @@
-"""普通DP真实KV压力协议；统计只来自worker页管理器。"""
+"""普通 DP 的 KV 负载协议，支持 Worker 页池统计和常驻会话确认的活动页。"""
 
 import copy
 import math
 import time
 
 
-def validate_load(value, world, *, idle=False, running=False, previous=None):
+def validate_load(value, world, *, idle=False, running=False, previous=None, resident_limit=None):
     """/** 校验各worker页面计数及组内最大压力；空页池仅允许在尚未执行时出现。 */"""
     if not isinstance(value, dict):
         raise RuntimeError('missing native KV load statistics')
@@ -23,6 +23,14 @@ def validate_load(value, world, *, idle=False, running=False, previous=None):
         if previous is not None and previous['workers'][rank]['total_pages'] > 0 and total == 0:
             raise RuntimeError('KV load pool disappeared before model unload')
         usages.append(1.0 - free / total if total else 0.0)
+    if resident_limit is not None:
+        # 每个 TP 分片覆盖同一段 Token。单池上限可不同，已确认的活动页数必须相同。
+        totals = [worker['total_pages'] for worker in workers]
+        occupied = {w['total_pages'] - w['free_pages'] for w in workers}
+        if (not totals or min(totals) != resident_limit or len(occupied) != 1 or
+                (running and not next(iter(occupied))) or
+                (previous and totals != [w['total_pages'] for w in previous['workers']])):
+            raise RuntimeError('inconsistent resident KV load')
     usage = value.get('kv_cache_usage')
     if (type(usage) not in (int, float) or not 0 <= usage <= 1 or not math.isfinite(usage) or
             not math.isclose(usage, max(usages), rel_tol=1e-9, abs_tol=1e-9)):

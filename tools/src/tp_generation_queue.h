@@ -2,8 +2,10 @@
 
 #include "distributed/process_generation.h"
 #include "tp_service_io.h"
+#include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -71,9 +73,13 @@ inline bool TraceTop5(const Json &request) {
     return request["trace_top5"].bool_value();
 }
 
-/** 仅用于确认无本请求分配的单卡回执，不代表同卡其他请求空闲。 */
-inline Json::array UnallocatedCache() {
-    return {Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}}};
+/**
+ * 为从未分配或已完成全组归还的请求构造逐卡回执，不代表其他请求空闲。
+ * @param ranks 当前副本的参与卡数，单卡兼容调用默认为 1。
+ * @return 与 Worker 顺序一致的空占用记录。
+ */
+inline Json::array UnallocatedCache(size_t ranks = 1) {
+    return Json::array(ranks, Json::object{{"active", false}, {"tokens", 0}, {"capacity", 0}, {"device_bytes", 0}});
 }
 
 /**
@@ -122,8 +128,45 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
     }
     if (message.object_items().count("stream_load") && !message["stream_load"].is_bool())
         throw std::runtime_error("stream_load must be boolean");
-    const bool streamLoad = message["stream_load"].bool_value();
-    if (!legacy && streamLoad) throw std::invalid_argument("load telemetry unsupported");
+}
+
+/**
+ * 按各卡常驻单池的有效上限和本轮已确认的活动页构造负载。分母不跨卡求和。
+ * @param executor 常驻副本的控制线程独占，调用期间不发送查询或等待设备。
+ * @return 逐卡可用页数和最高占用比例。版本 2 的可用页包含无活动引用的可回收页。
+ */
+inline Json::object ResidentLoad(const ProcessGeneration &executor) {
+    const auto used = executor.ActivePages();
+    Json::array workers;
+    double pressure = 0;
+    for (size_t rank = 0; rank < executor.Participants(); ++rank) {
+        const auto total = executor.ResidentCapacity(rank);
+        if (!total || total > std::numeric_limits<int>::max() || used > total)
+            throw std::logic_error("invalid resident KV pool");
+        workers.push_back(Json::object{{"rank", int(rank)}, {"total_pages", int(total)},
+                                       {"free_pages", int(total - used)}});
+        pressure = std::max(pressure, double(used) / double(total));
+    }
+    return {{"workers", workers}, {"kv_cache_usage", pressure}};
+}
+
+/**
+ * 下发某次提交在副本负载序列中的采样点，按消息编号和 UUID 共同关联。
+ * @param socket 仅负责将响应排入已有的非阻塞写队列。
+ * @param executor 提供已核对的页数，不触发 Worker 通信。
+ * @param frame 原生成消息，仅调用期间借用。
+ * @param sequence 该次提交从零开始的负载事件序号。
+ * @param complete 该请求已交付或无需分配，其他请求仍可占用页面。
+ */
+inline void SendResidentLoad(ServiceIO &socket, const ProcessGeneration &executor, const Json &frame,
+                             uint32_t sequence, bool complete) {
+    auto load = ResidentLoad(executor);
+    load["event"] = "load";
+    load["id"] = frame["id"];
+    load["uuid"] = frame["uuid"];
+    load["sequence"] = static_cast<long long>(sequence);
+    load["phase"] = complete ? "complete" : "running";
+    socket.Write(std::move(load));
 }
 
 /**
@@ -134,7 +177,8 @@ class WaitingSubmissions {
     ServiceIO &socket;                  ///< 借用外层会话的非阻塞通信线程，析构前不关闭连接。
     ProcessGeneration &executor;        ///< 持有请求及其输入，只有正式准入时才申请设备资源。
     const Json::object &report;         ///< 启动时确认的后端和 Worker 身份，响应时逐项复制。
-    std::map<uint32_t, Json> envelopes; ///< 连续批处理保留原消息到最终回执，单项调用取出时交给外层。
+    std::map<uint32_t, Json> local; ///< 单次服务或控制检查使用的原始消息。
+    std::map<uint32_t, Json> &envelopes; ///< 有重建能力时借用协调器保存的原始消息，最终交付后才移除。
     GenerationEvents events; ///< 仅连续批处理使用。回调借用外层服务的逐请求输出对象。
 
     /** 本请求从未提交给 Worker，无需查询或回收正在执行的其他请求。 */
@@ -143,11 +187,7 @@ class WaitingSubmissions {
         Json::object result{{"event", "result"}, {"id", message["id"]}, {"uuid", message["uuid"]},
             {"backend", report.at("backend")}, {"workers", report.at("workers")}, {"execution", report.at("execution")},
             {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", cancelled},
-            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache()}, {"error", reason}};
-        if (cancelled && events.done) {
-            result["finish_reason"] = "cancelled";
-            result["request"] = message["request"];
-        }
+            {"steps", Json::array{}}, {"cache_after_error", UnallocatedCache(executor.Participants())}, {"error", reason}};
         if (exceeded) {
             // 仅在需求严格超限时构造，页数乘积小于实际输入长度，JSON 整数可精确表示。
             result["kv_rejection"] = Json::object{
@@ -156,25 +196,37 @@ class WaitingSubmissions {
                 {"max_available_pages", static_cast<long long>(exceeded->limit.pages)},
                 {"max_supported_input_tokens", static_cast<long long>(exceeded->limit.pages * exceeded->limit.pageTokens)}};
         }
+        if (events.done && message["stream_load"].bool_value())
+            SendResidentLoad(socket, executor, message, 0, true);
         socket.Write(std::move(result));
     }
 
     /** 运行中的取消保留给本请求的取消探针，迟到或重复事件不再次交付。 */
     void Cancel(uint32_t id) {
-        if (!executor.CancelWaiting(id, &events) || !envelopes.count(id)) return;
-        Reject(envelopes.at(id), GenerationCancelled().what(), true);
-        envelopes.erase(id);
+        if (events.done) {
+            executor.CancelWaiting(id, &events);
+            return;
+        }
+
+        // 单项入口也在销毁原对象前移交取消通知，保持原有应答字段。
+        GenerationEvents single;
+        single.done = [this](uint32_t sequence, const GenerationResult &, const std::string &error) {
+            Reject(envelopes.at(sequence), error, true);
+            envelopes.erase(sequence);
+        };
+        executor.CancelWaiting(id, &single);
     }
 
 public:
-    WaitingSubmissions(ServiceIO &io, ProcessGeneration &generation, const Json::object &metadata)
-        : socket(io), executor(generation), report(metadata) {}
+    WaitingSubmissions(ServiceIO &io, ProcessGeneration &generation, const Json::object &metadata,
+                       std::map<uint32_t, Json> *pending = nullptr)
+        : socket(io), executor(generation), report(metadata), envelopes(pending ? *pending : local) {}
 
     /** 借用尚未交付最终响应的消息，禁止在跨轮计算中保存引用。 */
     const Json &Message(uint32_t id) const { return envelopes.at(id); }
 
     /** 由服务入口提供逐请求输出处理。收尾成功后才解除原消息的持有关系。 */
-    void EnableRounds(GenerationEvents handlers) {
+    void EnableRounds(GenerationEvents handlers, ProcessGeneration *previous = nullptr) {
         if (!handlers.done) throw std::logic_error("missing round delivery");
         events = std::move(handlers);
         events.wake = socket.Signal();
@@ -188,6 +240,7 @@ public:
             done(id, result, error);
             envelopes.erase(id);
         };
+        if (previous) executor.RecoverFrom(*previous, events);
     }
 
     /** 仅在控制线程处理完整生成帧。校验失败不影响已有队首，也不消耗设备资源。 */
@@ -202,6 +255,8 @@ public:
             ParseGeneration(request, prompt, options);
             // 仅服务侧已校验的有符号十进制整数，不能经 JSON 浮点数中转或进入模型输入。
             RequestPriority priority(message.object_items().count("priority") ? message["priority"].string_value() : "0");
+            if (!events.done && message["stream_load"].bool_value())
+                throw std::invalid_argument("load telemetry unsupported");
             if (!events.done && message.object_items().count("deadline_ns"))
                 throw std::invalid_argument("request deadline unsupported");
             executor.Enqueue(id, message["uuid"].string_value(), std::move(prompt), std::move(options),

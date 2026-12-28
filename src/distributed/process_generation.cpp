@@ -75,11 +75,11 @@ RequestId RequestUuid(const std::string &input) {
     return id;
 }
 
-/** 公共二进制协议由单卡 Worker 执行 GPU 采样，加载回执提供词表大小。 */
-GenerationBackend SingleWorker(ProcessGroup &group) {
+/** 公共二进制协议由 Worker 执行 GPU 采样，使用创建时的组规模核对每次回执。 */
+GenerationBackend WorkerBackend(ProcessGroup &group) {
     GenerationBackend backend;
-    backend.ranks = 1;
-    // 当前单卡公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
+    backend.ranks = group.Workers().size();
+    // 当前公共协议固定 128 个位置一页，加载时已逐层核对 K、V 页池的共同上限。
     backend.residentPageTokens = 128;
     backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
         return group.ExecuteModel(cmd);
@@ -90,15 +90,26 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
     backend.batchAsync = [&group](const auto &plans, auto receipt) {
         return group.ExecuteModelBatchAsync(plans, std::move(receipt));
     };
-    backend.windowAsync = [&group](const auto &plans, auto window) {
-        return group.ExecuteWindowAsync(plans, std::move(window));
-    };
+    if (backend.ranks == 1) {
+        backend.windowAsync = [&group](const auto &plans, auto window) {
+            return group.ExecuteWindowAsync(plans, std::move(window));
+        };
+    }
     backend.releaseAsync = [&group](const auto &cmd, auto receipt) {
         return group.ExecuteModelAsync(cmd, std::move(receipt));
     };
+    backend.beginAsync = backend.releaseAsync;
+    backend.releaseBatchAsync = [&group](const auto &end, const auto &plans, auto window) {
+        return group.ExecuteReleaseBatchAsync(end, plans, std::move(window));
+    };
+    if (backend.ranks > 1) {
+        backend.restoreBatchAsync = [&group](const auto &begin, const auto &plans, auto receipt) {
+            return group.ExecuteRestoreBatchAsync(begin, plans, std::move(receipt));
+        };
+    }
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (!ValidSamplingParameters(options))
-            throw std::invalid_argument("invalid TP1 sampling parameters");
+            throw std::invalid_argument("invalid GPU sampling parameters");
         if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
             prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
             throw std::invalid_argument("invalid request length");
@@ -113,8 +124,8 @@ GenerationBackend SingleWorker(ProcessGroup &group) {
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy)
-    : ProcessGeneration(SingleWorker(group), directory, type, chunkSize, utilization, schedule, policy) {}
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
+    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -124,40 +135,58 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
                                      const std::string &type, uint32_t chunk, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy)
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
     if (!schedule.maxBatch || schedule.maxBatch > kMaxLocalRequests ||
         schedule.maxBatch > schedule.maxBatchedTokens ||
-        (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample || backend.ranks != 1)))
+        (backend.ranks > 1 && backend.windowAsync) ||
+        (schedule.maxBatch > 1 && (!backend.batch || backend.fusedPrefill || backend.sample)))
         throw std::invalid_argument("invalid generation batch capacity");
+    if (cache && (backend.fusedPrefill || backend.residentPageTokens != 128 ||
+                  !cache->Valid(backend.residentPageTokens)))
+        throw std::invalid_argument("invalid generation prefix configuration");
+    prefix = cache;
     queue = AdmissionQueue(policy);
     budget = schedule;
     chunkSize = backend.batch ? std::min(chunk, budget.maxBatchedTokens) : chunk;
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.requestSlots = budget.maxBatch;
+    load.prefix = prefix;
     load.modelDir = directory;
     load.modelType = type;
     load.gpuMemoryUtilization = utilization;
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
-    if (backend.residentPageTokens && confirmed.kvPages)
-        limit = {confirmed.kvPages, backend.residentPageTokens};
-    if (budget.maxBatch > 1 && limit.pages < budget.maxBatch)
+    features = std::move(confirmed.enabled);
+    rankFeatures = std::move(confirmed.rankFeatures);
+    prefill = confirmed.prefill.value_or(PrefillLimits{});
+    const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
+    if (!backend.fusedPrefill && (required > load.prefillLimit ||
+        required + budget.maxBatch - 1 > budget.maxBatchedTokens)) {
+        Run({ExecutorOp::UnloadModel});
+        throw PrefillBudgetError(required);
+    }
+    if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
+        pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
+                                std::move(confirmed.rankKVPages));
+    if (budget.maxBatch > 1 && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
 }
 
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {
     const auto cmd = request.PlanPreemptRelease();
+    if (group.Workers().size() != request.Participants())
+        throw std::logic_error("preempted request group size mismatch");
     try {
         // 通信层已逐项核对释放标记、原代次、进度和零占用。没有应答时绝不恢复预算。
-        group.ExecuteModel(cmd);
-        request.Quiescent(cmd.key, 0);
-        request.Released(cmd.key, 0);
+        const auto result = group.ExecuteModel(cmd);
+        if (!result.HasUsageFrom(request.Participants())) throw std::runtime_error("incomplete release");
+        request.GroupReleased(cmd.key);
     } catch (...) {
-        request.Lost(cmd.key, 0);
+        request.GroupLost();
         throw;
     }
 }
@@ -240,7 +269,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         // 已知有成员将退出时，等实际归还后重新组批，不推测哪些页可以复用。
         if (request.Status() != RequestLifecycle::State::Running ||
             start >= item.prompt.size() + item.options.maxNewTokens - 1) return;
-        trial.Hold(start);
+        trial.HoldPlanned(request.Counts().computed, start);
     }
 
     nextRound.reserve(running.size());
@@ -251,11 +280,12 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         const auto start = progress.planned;
         // 本路径一次只有一个在途段。中间 Prefill 块不采样，未入选的请求沿用原输出数。
         const auto generated = progress.generated + (start > progress.computed && start >= request.PrefillEnd());
-        const auto size = trial.Continuation(start);
+        const auto size = trial.Continuation(start, request.PrefillEnd());
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, request.Key()};
         cmd.start = start;
         if (size) cmd = GenerationRange(request, start, generated, size, false);
-        trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1, false);
+        trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
+                    false, request.PrefillEnd());
         nextRound.push_back({order, generated, size, std::move(cmd)});
         if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
     }
@@ -269,14 +299,24 @@ bool ProcessGeneration::MatchesNext() const {
         const auto &request = found->second.request;
         const auto counts = request.Counts();
         if (request.Status() != RequestLifecycle::State::Running || request.HasPendingStep() ||
-            request.ResourceAt(0) != RequestLifecycle::Resource::InUse || !(request.Key() == row.cmd.key) ||
+            !request.AllInUse() || !(request.Key() == row.cmd.key) ||
             counts.computed != row.cmd.start || counts.generated != row.generated) return false;
     }
     return true;
 }
 
 ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const {
-    auto compute = PlanGenerationStep(*last, chunkSize, trace);
+    auto allowed = chunkSize;
+    const auto start = last->Counts().computed;
+    const auto end = last->PrefillEnd();
+    if (readyPages) {
+        auto room = NewBudget();
+        room.Hold(start);
+        allowed = room.Continuation(start, end);
+    } else if (!backend.fusedPrefill && start < end) {
+        allowed = prefill.Largest(start, end, chunkSize);
+    }
+    auto compute = PlanGenerationStep(*last, allowed, trace);
     if (backend.fusedPrefill && !compute.start) {
         compute.prompt = prompt;
         compute.capacity = capacity;
@@ -297,7 +337,21 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     uncertain = true;
-    auto reply = backend.submit(cmd, input);
+    std::optional<ExecutorReply> reply;
+    try {
+        reply = backend.submit(cmd, input);
+    } catch (const ModelBusy &busy) {
+        if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
+            busy.confirmedRanks == backend.ranks)
+            uncertain = false;
+        throw;
+    } catch (const BeginRejected &rejection) {
+        if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || !rejection.Confirmed(cmd.key, backend.ranks))
+            throw;
+        for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationRejected(cmd.key, rank);
+        uncertain = false;
+        throw;
+    }
     if (!reply) {
         if (!batch || !backend.fusedPrefill || cmd.phase != Phase::Prefill)
             throw std::runtime_error("missing generation response");
@@ -306,6 +360,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     }
 
     // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
+    if (backend.residentPageTokens && backend.ranks > 1 && cmd.op != ExecutorOp::LoadModel &&
+        !reply->HasUsageFrom(backend.ranks))
+        throw std::runtime_error("missing worker resource receipts");
     if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
         throw std::runtime_error("changed worker vocabulary");
@@ -318,15 +375,61 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
     } else if (cmd.op == ExecutorOp::BeginRequest) {
-        if (reply->computed >= cmd.prompt.size()) throw std::runtime_error("invalid restored prefix");
+        if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
+            reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
+            throw std::runtime_error("invalid restored prefix");
         if (reply->computed) last->Restored(cmd.key, reply->computed);
     } else if (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes) {
         throw std::runtime_error("unreleased generation resources");
     }
 
+    if (batch || cmd.op == ExecutorOp::EndRequest) ObserveReadyPages(*reply);
+    if (cmd.op == ExecutorOp::BeginRequest && reply->readyPages) ObserveReadyPages(*reply, reply->usage.pages);
     confirmed = std::move(*reply);
     uncertain = false;
     return true;
+}
+
+/**
+ * 只消费已确认的前缀恢复、整批或本代归还回执。逐卡核对上限，绝不以总和或根卡值替代共同余量。
+ * @param reply 本次操作的最终回执。旧实现允许一直无扩展，启用后缺少任一卡的证据则拒绝续算。
+ * @param restored 前缀初始化已占用的页数，这些页不可能同时在空闲栈中。
+ */
+void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t restored) {
+    const auto &ranks = reply.rankReadyPages;
+    if (!reply.readyPages) {
+        if (readyPages || !ranks.empty()) throw std::runtime_error("missing available KV pages");
+        return;
+    }
+    if (!prefix || restored > ResidentLimit().pages || *reply.readyPages > ResidentLimit().pages - restored ||
+        (backend.ranks == 1 ? !ranks.empty() : ranks.size() != backend.ranks))
+        throw std::runtime_error("invalid available KV pages");
+    for (size_t rank = 0; rank < ranks.size(); ++rank) {
+        if (ranks[rank] > pools.Capacity(rank) - restored) throw std::runtime_error("worker KV capacity exceeded");
+    }
+    if (!ranks.empty() && *std::min_element(ranks.begin(), ranks.end()) != *reply.readyPages)
+        throw std::runtime_error("inconsistent available KV pages");
+    readyPages = reply.readyPages;
+}
+
+/**
+ * 从已核实的逐请求占页进度计算当前活动页数。每个请求独立向上取整，再去掉共享页的重复引用。
+ * 已收到计算回执但尚未确认归还的页仍占用容量。可安全淘汰的未引用前缀不算活动页。
+ * @return 各卡同布局单池的活动占用。缺少容量或计数不一致时拒绝发布负载。
+ */
+uint64_t ProcessGeneration::ActivePages() const {
+    const auto limit = ResidentLimit();
+    if (!limit.pages) throw std::logic_error("missing resident KV capacity");
+    uint64_t logical = 0;
+    for (const auto &entry : running) {
+        const auto pages = limit.Required(entry.second.residentTokens);
+        if (pages > limit.pages || pages > std::numeric_limits<uint64_t>::max() - logical)
+            throw std::logic_error("invalid resident KV usage");
+        logical += pages;
+    }
+    if (logical < sharedPages || logical - sharedPages > limit.pages)
+        throw std::logic_error("inconsistent active KV usage");
+    return logical - sharedPages;
 }
 
 void ProcessGeneration::Isolate(const RequestKey &key) {
@@ -350,7 +453,8 @@ std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() cons
 }
 
 void ProcessGeneration::RequireIdle() const {
-    if (uncertain || !running.empty() || (last && last->Status() != RequestLifecycle::State::Finished) ||
+    if (uncertain || !running.empty() || sharedPages || !prefixRefs.Empty() ||
+        last || delivery ||
         confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
         throw std::runtime_error("unconfirmed or active request resources");
 }
@@ -360,6 +464,7 @@ void ProcessGeneration::Clear() {
     if (!waiting.empty()) throw std::logic_error("pending generation before cache clear");
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::ClearCache});
+    readyPages.reset();
 }
 
 void ProcessGeneration::Unload() {
@@ -368,7 +473,10 @@ void ProcessGeneration::Unload() {
     if (!loaded) throw std::logic_error("no loaded model");
     Run({ExecutorOp::UnloadModel});
     loaded = false;
-    limit = {};
+    features.clear();
+    rankFeatures.clear();
+    pools = {};
+    readyPages.reset();
 }
 
 RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt, const GenerationOptions &options,
@@ -376,9 +484,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (!loaded) throw std::logic_error("no loaded model");
     if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
-    if (limit.pages) {
+    if (const auto limit = ResidentLimit(); limit.pages) {
         const auto required = limit.Required(prompt.size());
-        if (required > limit.pages) {
+        if (pools.FirstExceeded([required](size_t) { return required; })) {
             request.Finish(FinishReason::ERROR);
             if (request.Status() != RequestLifecycle::State::Finished)
                 throw std::logic_error("rejected request owns resources");
@@ -388,6 +496,11 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
+    if (!features.empty() && options.temperature > 0 &&
+        std::find(features.begin(), features.end(), "random_sampling") == features.end())
+        throw std::invalid_argument("unsupported model feature: random_sampling");
+    if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
+        throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)
         throw std::invalid_argument("fused Prefill requires the full prompt");
 
@@ -398,6 +511,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
                                     std::vector<uint32_t> prompt, GenerationOptions options,
                                     RequestPriority priority, AdmissionTicket::Clock::time_point deadline) {
+    if (delivery) throw std::logic_error("request delivery in progress or failed");
     if (!sequence || uuid.empty() || positions.count(sequence) ||
         std::any_of(running.begin(), running.end(), [sequence](const auto &e) { return e.second.sequence == sequence; }))
         throw std::invalid_argument("invalid generation submission");
@@ -424,6 +538,7 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
 bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents *events) {
     auto position = positions.find(sequence);
     if (position == positions.end()) return false;
+    if (delivery) throw std::logic_error("request delivery in progress or failed");
     FinishWaiting(position->second, FinishReason::CANCELLED, events);
     return true;
 }
@@ -432,7 +547,7 @@ bool ProcessGeneration::CancelWaiting(uint32_t sequence, const GenerationEvents 
  * 在控制线程终止一项已归还或未分配资源的等待请求。
  * @param order 副本内首次入队序号。
  * @param reason 本次触发原因。到期时同时核对已到达的显式取消。
- * @param events 连续批处理的结果交付入口。原先首次准入前取消的应答仍由消息交接层发送。
+ * @param events 服务入口交付结果，直接调用且没有回调时由取消返回值通知调用方。
  */
 void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const GenerationEvents *events) {
     auto &item = waiting.at(order);
@@ -442,16 +557,30 @@ void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const
     request.FinishIfNeeded({reason, cancelled ? FinishReason::CANCELLED : FinishReason::NONE});
     if (request.Status() != RequestLifecycle::State::Finished)
         throw std::logic_error("waiting request still owns resources");
-    if ((item.admission || reason == FinishReason::TIMEOUT) && events && events->done) {
-        // 抢占退回等待队列后，已发出的 Token 仍属于本次响应，不能改报为从未准入。
-        item.result.admitted = item.admission != 0;
-        item.result.finishReason = ReasonText(request.Reason());
-        events->done(item.sequence, item.result, request.Reason() == FinishReason::TIMEOUT ?
-                     "request deadline exceeded" : GenerationCancelled().what());
-    }
+    // 首次准入前没有设备分配。抢占重排仍须带回已交付的 Token 和原准入事实。
+    item.result.admitted = item.admission != 0;
+    item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
     queue.Remove(item.ticket, AdmissionTicket::Clock::now());
     positions.erase(item.sequence);
-    waiting.erase(order);
+    Deliver(waiting, order, events);
+}
+
+/**
+ * 在最后一次资源确认后交付结果。回调仅借用记录，跨线程交接必须复制所需内容。
+ * 通知抛错时本会话不可复用。保留未移交的对象供异常退出，禁止再次调度或归还。
+ * @param source 等待或运行集合，位置和时限索引已移除。
+ * @param order 首次入队序号。
+ * @param events 接收终态的同步回调，仅显式取消允许省略。
+ */
+void ProcessGeneration::Deliver(Requests &source, uint64_t order, const GenerationEvents *events) {
+    auto it = source.find(order);
+    if (delivery || it == source.end() || it->second.request.Status() != RequestLifecycle::State::Finished)
+        throw std::logic_error("premature or recursive request delivery");
+    delivery.emplace(source.extract(it));
+    auto &item = delivery->mapped();
+    item.result.finishReason = ReasonText(item.request.Reason());
+    if (events && events->done) events->done(item.sequence, item.result, item.error);
+    delivery.reset();
 }
 
 GenerationResult ProcessGeneration::GenerateNext(uint32_t sequence, bool trace,
@@ -500,7 +629,13 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         request.Admit();
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
-            Run(PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling()));
+            auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
+            if (prefix) {
+                begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
+                begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
+            }
+            Run(begin);
+            result.restoredTokens = confirmed.computed;
             allocate();
         }
 
@@ -574,9 +709,13 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             if (!error) throw;
         }
     }
+    // 同步接口以独立的结果值或原始异常交付，不保留已确认结束的请求正文。
+    if (!uncertain && request.Status() == RequestLifecycle::State::Finished) {
+        if (!error) result.finishReason = ReasonText(request.Reason());
+        last.reset();
+    }
     if (error) std::rethrow_exception(error);
     RequireIdle();
-    result.finishReason = ReasonText(request.Reason());
     return result;
 }
 }

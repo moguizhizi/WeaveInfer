@@ -1,5 +1,6 @@
 #include "distributed/qwen3_generation.h"
 #include "distributed/startup_schedule.h"
+#include "distributed/worker_recovery.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
@@ -19,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -74,7 +76,7 @@ Json Top5Evidence(const std::vector<float> &logits, uint32_t token) {
 /** 核对公共会话的回收确认。兼容协议直接复用各卡收尾回执，避免额外全组查询。 */
 Json::array EmptyCache(const ProcessGeneration &executor, Qwen3GenerationAdapter *legacy) {
     executor.RequireIdle();
-    if (!legacy) return UnallocatedCache();
+    if (!legacy) return UnallocatedCache(executor.Participants());
     Json::array states;
     for (const auto &info : legacy->States()) {
         if (info.active || info.tokens || info.capacity || info.positionBegin || info.deviceBytes ||
@@ -128,9 +130,73 @@ void RecordStep(Json::array &steps, uint64_t &recorded, uint32_t token, const st
 
 /** 单个连接序号对应的流式输出。仅控制线程写入，最终应答入队后销毁。 */
 struct SessionOutput {
+    uint32_t loadSequence{}; ///< 下一条负载序号，计入已发出的运行中事件，最后一条留给结束确认。
+    std::chrono::steady_clock::time_point lastLoad{}; ///< 最近一次负载反馈时刻，首次发送前不参与节流。
     Json::array steps;   ///< 本请求的逐步 Token 及可选诊断，抢占重算期间保留。
     uint64_t recorded{}; ///< 已保留的完整词表元素数，各请求分别限额。
 };
+
+/** 单个服务连接在组切换期间保管的主机记录，由调度线程独占。禁止移交旧组的通信对象和设备句柄。 */
+struct SessionHandoff {
+    std::map<uint32_t, Json> frames; ///< 原始生成消息，按连接内单调编号保留至最终响应。
+    std::map<uint32_t, SessionOutput> outputs; ///< 已交付的步骤与负载事件序号，恢复后不能重新从零发送。
+    std::unique_ptr<ProcessGeneration> previous; ///< 旧组隔离后的请求记录，仅在完整重建成功后转交一次。
+};
+
+/**
+ * 在旧组退出后交付等待请求的取消或超时。只读取冻结的旧组身份，不访问正在写入的新组报告。
+ * @param socket 原会话，仍处于隔离期，不能据此重新接单。
+ * @param handoff 原始提交和已发出的服务事件，成功入队后移除。
+ * @param report 启动本次重建之前的会话报告，返回的回调只捕获需要的不可变元数据。
+ * @return 供控制线程在重试间隔和装载期间交接事件的回调。
+ */
+GenerationEvents RecoveryStops(ServiceIO &socket, SessionHandoff &handoff, const Json::object &report) {
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
+    events.done = [&, workers = report.at("workers"), epoch = report.at("worker_epoch"),
+                   backend = report.at("backend"), execution = report.at("execution")]
+                  (uint32_t id, const GenerationResult &result, const std::string &error) {
+        const auto &frame = handoff.frames.at(id);
+        const auto output = handoff.outputs.find(id);
+        const bool cancelled = result.finishReason == "cancelled";
+        if ((!cancelled && result.finishReason != "timeout") || !result.tokenIds.empty() ||
+            (output != handoff.outputs.end() && !output->second.steps.empty()))
+            throw std::logic_error("unexpected delivery during worker recovery");
+        Json::object response{{"event", "result"}, {"id", frame["id"]}, {"uuid", frame["uuid"]},
+            {"backend", backend}, {"workers", workers}, {"execution", execution}, {"request", frame["request"]},
+            {"steps", Json::array{}}, {"reusable", true}, {"admitted", result.admitted}, {"error", error},
+            {"status", "FAIL"}, {"cancelled", cancelled}, {"finish_reason", result.finishReason},
+            {"worker_recovery", Json::object{{"kind", "stopped"}, {"worker_epoch", epoch}, {"old_group_reaped", true}}},
+            {"cache_after_error", UnallocatedCache(workers.array_items().size())}};
+        if (!cancelled) response["deadline_ns"] = frame["deadline_ns"];
+        socket.Write(std::move(response));
+        handoff.outputs.erase(id);
+        handoff.frames.erase(id);
+    };
+    return events;
+}
+
+/**
+ * 为重建最终失败的组级应答附上原提交的逐项证据。只通知客户端，不把失联当成资源归还。
+ * @param executor 尚未交接到新组的旧执行记录。
+ * @param handoff 控制线程保存的提交与已确认输出，按原序号核实交付进度。
+ * @return 只包含已登记且未交付的请求。尚在通信队列中的提交由服务读者报告未确认。
+ */
+Json::array RecoveryFailures(const ProcessGeneration &executor, const SessionHandoff &handoff) {
+    Json::array failures;
+    if (!executor.Interrupted()) return failures;
+    for (const auto &item : executor.RecoveryRequests()) {
+        const auto &frame = handoff.frames.at(item.sequence);
+        const auto output = handoff.outputs.find(item.sequence);
+        const size_t count = output == handoff.outputs.end() ? 0 : output->second.steps.size();
+        if (count != item.generated) throw std::logic_error("inconsistent recovery output history");
+        failures.emplace_back(Json::object{{"id", frame["id"]}, {"uuid", frame["uuid"]},
+            {"generation", std::to_string(item.generation)}, {"kind", item.kind},
+            {"admitted", item.admitted}, {"step_count", static_cast<long long>(count)},
+            {"finish_reason", item.finishReason}});
+    }
+    return failures;
+}
 
 /**
  * 通过正式生成接口处理单个请求；单次命令与常驻会话共用采样和 KV 生命周期。
@@ -173,6 +239,7 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         for (auto token : result.tokenIds) ids.push_back(static_cast<long long>(token));
         report["token_ids"] = std::move(ids);
         report["finish_reason"] = result.finishReason;
+        if (report.count("prefix_cache")) report["restored_tokens"] = int(result.restoredTokens);
         report["cache_after_generate"] = EmptyCache(executor, legacy);
         if (legacy) report["graph"] = GraphState(legacy->States());
     } catch (...) {
@@ -304,27 +371,32 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
  * @param group 已加载模型的进程组；退出时卸载并停止。
  * @param executor 常驻公共生成会话，持有最近一次的资源确认。
  * @param legacy 旧协议的诊断、PD 和负载能力，公共二进制协议传空。
- * @param endpoint 独立控制通道，id 必须从 1 开始连续递增。
+ * @param socket 当前协调器独占的服务通信线程，重建时保留命令序号、收发队列和取消标记。
  * @param trace 是否记录与单请求入口相同的 logits。
  * @param report 会话启动信息与最终清理状态。
- * @param cancellation 兼容旧客户端的取消数据报通道，新客户端按序号及 UUID 发送取消帧。
+ * @param rebuilt 重建后只发送新组就绪事件，不重复初始握手。
+ * @param handoff 服务连接持有的跨组交付记录，不持有通信线程的回调。
  * @return 正常返回表示 EOF 或 shutdown 已完成清理；致命错误抛异常并交由 main 回收。
  */
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
-           SessionEndpoint &endpoint, bool trace, Json::object &report, SessionEndpoint *cancellation) {
-    ServiceIO socket(endpoint.Descriptor(), cancellation ? cancellation->Descriptor() : -1);
+           ServiceIO &socket, bool trace, Json::object &report, bool rebuilt, SessionHandoff &handoff) {
+    group.WatchFailure(socket.NewGroupWatch());
     auto ready = report;
-    ready["event"] = "ready";
+    ready["event"] = rebuilt ? "worker_group_ready" : "ready";
     ready["protocol"] = 1;
     ready["session_multiplex"] = 1;
     ready["status"] = "PASS";
     ready["model_load_count"] = 1;
     ready["cache"] = EmptyCache(executor, legacy);
     if (legacy) ready["graph"] = GraphState(legacy->States());
-    ready["cancellation"] = cancellation ? "request_id_datagram" : "none";
+    ready["cancellation"] = socket.HasCancelChannel() ? "request_id_datagram" : "none";
     ready["token_events"] = true;
     if (const auto limit = executor.ResidentLimit(); limit.pages) {
-        if (!legacy) ready["request_deadline"] = "monotonic_ns";
+        if (!legacy) {
+            ready["request_deadline"] = "monotonic_ns";
+            ready["load_stats"] = 2;
+            ready["load"] = ResidentLoad(executor);
+        }
         ready["kv_capacity"] = Json::object{{"max_available_pages", static_cast<long long>(limit.pages)},
                                              {"page_tokens", static_cast<long long>(limit.pageTokens)}};
     }
@@ -333,11 +405,20 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         ready["pd_storage_protocol"] = 1;
         ready["load"] = LoadState(group);
     }
+    if (group.State() != ProcessGroupState::Ready)
+        throw std::runtime_error("worker group lost before ready: " + group.LastError());
     socket.Write(ready);
-    WaitingSubmissions waiting(socket, executor, report);
-    std::map<uint32_t, SessionOutput> outputs;
+    WaitingSubmissions waiting(socket, executor, report, &handoff.frames);
+    auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        if (report.count("worker_restart_limit")) {
+            events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
+            events.noOutput = [&](uint32_t id) {
+                const auto it = outputs.find(id);
+                return handoff.frames.count(id) && (it == outputs.end() || it->second.steps.empty());
+            };
+        }
         events.cancelled = [&](uint32_t id) { return socket.Cancelled(id); };
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
@@ -363,6 +444,16 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                              free.slots, free.tokens, static_cast<unsigned long long>(free.pages), free.stateSlots);
             };
         }
+        events.resident = [&](uint32_t id) {
+            const auto &frame = waiting.Message(id);
+            if (!frame["stream_load"].bool_value()) return;
+            auto &out = outputs[id];
+            const auto now = std::chrono::steady_clock::now();
+            if (out.loadSequence >= 4095 ||
+                (out.loadSequence && now - out.lastLoad < std::chrono::milliseconds(100))) return;
+            SendResidentLoad(socket, executor, frame, out.loadSequence++, false);
+            out.lastLoad = now;
+        };
         events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
             const auto &frame = waiting.Message(id);
             auto &output = outputs[id];
@@ -379,22 +470,31 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"backend", report.at("backend")}, {"workers", report.at("workers")},
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
+            if (generated.interruptedGeneration || generated.cleanupGeneration) {
+                const auto gen = generated.interruptedGeneration ? generated.interruptedGeneration : generated.cleanupGeneration;
+                response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
+                    {"generation", std::to_string(gen)}, {"kind", generated.interruptedGeneration ? "interrupted" : "cleanup"}};
+            }
+            if (frame["stream_load"].bool_value())
+                SendResidentLoad(socket, executor, frame, outputs[id].loadSequence, true);
             outputs.erase(id);
             if (!error.empty()) {
                 response["status"] = "FAIL";
                 response["cancelled"] = generated.finishReason == "cancelled";
-                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout")
+                if (generated.finishReason == "cancelled" || generated.finishReason == "timeout" ||
+                    generated.finishReason == "error")
                     response["finish_reason"] = generated.finishReason;
                 if (generated.finishReason == "timeout")
                     response["deadline_ns"] = frame["deadline_ns"];
                 response["error"] = error;
-                response["cache_after_error"] = UnallocatedCache();
+                response["cache_after_error"] = UnallocatedCache(executor.Participants());
             } else {
                 Json::array ids;
                 for (auto token : generated.tokenIds) ids.push_back(static_cast<long long>(token));
                 response["token_ids"] = std::move(ids);
                 response["finish_reason"] = generated.finishReason;
-                response["cache_after_generate"] = UnallocatedCache();
+                if (report.count("prefix_cache")) response["restored_tokens"] = int(generated.restoredTokens);
+                response["cache_after_generate"] = UnallocatedCache(executor.Participants());
                 response["status"] = "PASS";
             }
             socket.Write(std::move(response));
@@ -413,7 +513,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
             socket.Write(std::move(response));
             socket.Finish();
         };
-        waiting.EnableRounds(std::move(events));
+        waiting.EnableRounds(std::move(events), handoff.previous.get());
+        handoff.previous.reset();
     }
     uint32_t shutdownId = 0;
     Json message;
@@ -424,7 +525,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         const auto op = message["op"].string_value();
         if (op == "shutdown") { shutdownId = id; break; }
         if (op == "pd") {
-            if (!legacy) throw std::invalid_argument("PD unsupported for TP1 executor");
+            if (!legacy) throw std::invalid_argument("PD unsupported for dense Qwen3.5 executor");
             legacy->Invalidate();
             auto response = PDOperation(group, message["request"], pdRandom);
             socket.Write(Json::object{{"event", "pd_result"}, {"id", static_cast<long long>(id)},
@@ -526,8 +627,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
 
 /**
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
- * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，--devices 默认 0,1；
- *                 --model-type qwen3_5 使用单卡稠密执行器，--chunked-prefill-size 指定分块上限。
+ * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
+ *                 --model-type qwen3_5 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
@@ -551,8 +652,10 @@ int main(int argc, char **argv) {
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
                 key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
+                key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
+                key != "--worker-restart-limit" && key != "--worker-restart-interval-ms" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
@@ -606,16 +709,37 @@ int main(int argc, char **argv) {
             }
         }
 
+        const auto model = fs::absolute(args.at("--model")).string();
         ProcessGroupOptions options;
         const auto batch = args.count("--max-batch") ? ParseScheduleLimit("--max_batch", args.at("--max-batch")) : -1;
         const auto tokens = args.count("--max-batched-tokens") ?
             ParseScheduleLimit("--max_batched_tokens", args.at("--max-batched-tokens")) : -1;
         if (!args.count("--model-type") && (args.count("--max-batch") || args.count("--max-batched-tokens")))
-            throw std::invalid_argument("schedule limits require the Qwen3.5 TP1 process backend");
+            throw std::invalid_argument("schedule limits require the Qwen3.5 process backend");
         if (!session && batch > 1)
             throw std::invalid_argument("single-request generation requires --max_batch=1 or -1");
         if (batch > int32_t(kMaxLocalRequests))
-            throw std::invalid_argument("--max_batch exceeds TP1 request slot capacity");
+            throw std::invalid_argument("--max_batch exceeds replica request slot capacity");
+
+        auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
+            if (!args.count(key)) return;
+            const auto &value = args.at(key);
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, target);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
+                throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
+        };
+        uint32_t restartLimit = 0, restartInterval = 0;
+        if (args.count("--worker-restart-limit") || args.count("--worker-restart-interval-ms")) {
+            if (!session || !args.count("--model-type") || !args.count("--worker-restart-limit") ||
+                !args.count("--worker-restart-interval-ms"))
+                throw std::invalid_argument("worker restart requires a resident executor and both restart options");
+            readLimit("--worker-restart-limit", 1, restartLimit);
+            readLimit("--worker-restart-interval-ms", 0, restartInterval);
+            report["worker_epoch"] = 0;
+            report["worker_restart_limit"] = int(restartLimit);
+            report["worker_restart_interval_ms"] = int(restartInterval);
+        }
 
         AdmissionPolicy admission;
         if (args.count("--scheduling-policy") || args.count("--admission-lookahead") || args.count("--waiting-protection-ms")) {
@@ -626,14 +750,6 @@ int main(int argc, char **argv) {
                 if (name != "fcfs" && name != "priority") throw std::invalid_argument("invalid --scheduling-policy");
                 admission.priority = name == "priority";
             }
-            auto readLimit = [&](const std::string &key, uint32_t minimum, uint32_t &target) {
-                if (!args.count(key)) return;
-                const auto &value = args.at(key);
-                const auto end = value.data() + value.size();
-                const auto parsed = std::from_chars(value.data(), end, target);
-                if (parsed.ec != std::errc{} || parsed.ptr != end || target < minimum || target > INT32_MAX)
-                    throw std::invalid_argument(key + " must be in [" + std::to_string(minimum) + ", 2147483647]");
-            };
             readLimit("--admission-lookahead", 0, admission.lookahead);
             readLimit("--waiting-protection-ms", 1, admission.protectionMs);
         }
@@ -649,6 +765,12 @@ int main(int argc, char **argv) {
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
+        std::optional<PrefixOptions> prefix;
+        const PrefixOptions interval{ParsePagedSize(args, "--prefix-cache-snapshot-interval-tokens"),
+                                     ParsePagedSize(args, "--prefix-cache-snapshot-interval-pages")};
+        if ((interval.tokens || interval.pages) && (!args.count("--model-type") || !options.prefixCache ||
+                                                     !interval.Valid(128)))
+            throw std::invalid_argument("snapshot interval requires a compatible prefix cache and aligned pages");
         const uint32_t chunk = ParsePagedSize(args, "--chunked-prefill-size");
         if (chunk && !args.count("--model-type")) throw std::invalid_argument("chunking requires model executor");
         double utilization = kDefaultGpuMemoryUtilization;
@@ -680,45 +802,81 @@ int main(int argc, char **argv) {
             options.devices.push_back(std::stoi(item));
         }
         if (args.count("--model-type")) {
-            if (args.at("--model-type") != "qwen3_5" || options.devices.size() != 1 ||
-                options.cudaGraph || options.prefixCache || options.customAllReduce || maxTensorBytes ||
+            if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
+                options.cudaGraph || options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected Qwen3.5 TP1 FP16 Eager, page size 128 and capacity 2048");
-            report["backend"] = "qwen35_process_tp1_eager";
+                throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
+            report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
+            if (options.prefixCache) {
+                prefix = interval;
+                report["prefix_cache"] = Json::object{{"snapshot_tokens", int(interval.tokens)},
+                                                      {"snapshot_pages", int(interval.pages)}};
+                // 公共执行器由 LoadModel 配置，不能同时启用旧工作进程的专有缓存协议。
+                options.prefixCache = false;
+            }
             options.reportDeviceMemory = true;
+            options.startupModelType = args.at("--model-type");
+            options.startupModelDir = model;
         }
         group.Start(options);
         auto describeWorkers = [&] {
             auto hardware = group.Workers();
+            if (hardware.empty() || hardware.size() != options.devices.size())
+                throw std::runtime_error("incomplete worker startup profiles");
             Json::array workers;
             for (const auto &worker : hardware) {
-                workers.push_back(Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
-                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}});
+                const auto rank = workers.size();
+                if (worker.rank != int(rank) || worker.device != options.devices[rank])
+                    throw std::runtime_error("unexpected worker startup order");
+                Json::object profile{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid},
+                    {"gpu", worker.deviceName}, {"cuda_runtime_version", worker.cudaRuntimeVersion}, {"nccl_version", worker.ncclVersion}};
+                if (options.reportDeviceMemory && hardware.size() > 1)
+                    profile["device_total_bytes"] = std::to_string(worker.deviceTotal);
+                workers.push_back(std::move(profile));
             }
             report["workers"] = workers;
             return hardware;
         };
         auto hardware = describeWorkers();
-        const auto model = fs::absolute(args.at("--model")).string();
+        ScheduleCandidate accepted{};
+        uint32_t acceptedChunk = 0;
         if (args.count("--model-type")) {
-            if (hardware.size() != 1) throw std::runtime_error("missing single worker startup profile");
-            const auto gpu = hardware.front();
-            const auto initial = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
-            // 当前 TP1 Eager 路径允许单 Token 的 Prefill。候选并发数不代表已开放的活动名额。
+            const auto original = hardware;
+            // 按实际型号和本卡总量分别选档。同一批计划需在每张卡上成立，不能累加显存或预算。
+            auto total = original.front().deviceTotal;
+            auto initial = InitialSchedule(original.front().deviceName, total, scheduleMode);
+            for (size_t rank = 1; rank < original.size(); ++rank) {
+                const auto &gpu = original[rank];
+                const auto local = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
+                total = std::min(total, gpu.deviceTotal);
+                initial.maxBatch = std::min(initial.maxBatch, local.maxBatch);
+                initial.maxBatchedTokens = std::min(initial.maxBatchedTokens, local.maxBatchedTokens);
+            }
             const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
-                {"device_total_bytes", std::to_string(gpu.deviceTotal)},
+                {"device_total_bytes", std::to_string(total)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
             const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
             Json::array attempts;
             auto load = [&](ScheduleCandidate plan, uint32_t chunkLimit) {
                 Json::object attempt{{"max_batch", int(plan.maxBatch)}, {"max_batched_tokens", int(plan.maxBatchedTokens)},
                                      {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
+                if (hardware.size() > 1) {
+                    Json::array pids;
+                    for (const auto &worker : hardware) pids.push_back(worker.pid);
+                    attempt["worker_pids"] = std::move(pids);
+                }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan, admission);
+                                                                   chunkLimit, utilization, plan, admission, prefix);
+                } catch (const PrefillBudgetError &error) {
+                    attempt["status"] = "prefill_budget";
+                    attempt["reason"] = error.what();
+                    attempts.push_back(attempt);
+                    report["startup_attempts"] = attempts;
+                    throw;
                 } catch (const WarmupCapacityError &error) {
                     attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
                     attempt["reason"] = error.what();
@@ -726,21 +884,32 @@ int main(int argc, char **argv) {
                     report["startup_attempts"] = attempts;
                     throw;
                 }
+                acceptedChunk = chunkLimit;
                 attempt["status"] = "ready";
                 attempts.push_back(attempt);
                 report["startup_attempts"] = attempts;
             };
             auto restart = [&] {
-                group.Stop();
-                if (group.State() != ProcessGroupState::Stopped || !group.Workers().empty())
-                    throw std::runtime_error("unconfirmed warmup worker cleanup");
+                group.StopForRebuild();
                 group.Start(options);
                 hardware = describeWorkers();
-                if (hardware.size() != 1 || hardware.front().device != gpu.device ||
-                    hardware.front().deviceName != gpu.deviceName || hardware.front().deviceTotal != gpu.deviceTotal)
-                    throw std::runtime_error("changed TP1 GPU during warmup retry");
+                for (size_t rank = 0; rank < original.size(); ++rank) {
+                    const auto &gpu = original[rank];
+                    if (hardware[rank].deviceName != gpu.deviceName || hardware[rank].deviceTotal != gpu.deviceTotal)
+                        throw std::runtime_error("changed GPU during warmup retry at rank " + std::to_string(rank));
+                }
             };
-            SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+            accepted = SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+
+            auto featureList = [](const FeatureSet &features) {
+                Json::array values;
+                for (const auto &name : features) values.emplace_back(name);
+                return values;
+            };
+            Json::array ranks;
+            for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
+            report["model_features"] = Json::object{{"common", featureList(resident->Features())},
+                                                    {"ranks", std::move(ranks)}};
             if (session && resident->ResidentLimit().pages) {
                 report["continuous_batching"] = 1;
                 report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},
@@ -757,11 +926,80 @@ int main(int argc, char **argv) {
             resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");
         }
 
-        auto &executor = *resident;
         auto *legacy = compatibility.get();
         if (session) {
-            Serve(group, executor, legacy, *session, trace, report, cancellation.get());
+            ServiceIO socket(session->Descriptor(), cancellation ? cancellation->Descriptor() : -1);
+            WorkerRebuilds recovery(options, restartLimit, restartInterval);
+            SessionHandoff handoff;
+            if (restartLimit) report["initial_workers"] = report.at("workers");
+            for (;;) {
+                try {
+                    Serve(group, *resident, legacy, socket, trace, report, recovery.Attempts() != 0, handoff);
+                    break;
+                } catch (const IdleGroupFailure &) {
+                    if (!restartLimit || legacy || !socket.Connected() || resident->NextWaiting()) throw;
+                    resident->RequireIdle();
+                } catch (...) {
+                    // 只处理已完成请求分类的故障。协议、交付或本地调度异常不能触发批次重发。
+                    if (!restartLimit || legacy || !socket.Connected() || !resident->Interrupted()) throw;
+                }
+
+                std::unique_ptr<ProcessGeneration> replacement;
+                socket.Write(Json::object{{"event", "worker_group_unavailable"},
+                    {"worker_epoch", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
+                    {"reason", group.LastError()}});
+                const auto reload = [&] {
+                    const auto next = describeWorkers();
+                    for (size_t i = 0; i < hardware.size(); ++i) {
+                        const auto &a = hardware[i];
+                        const auto &b = next[i];
+                        if (a.deviceName != b.deviceName || a.deviceTotal != b.deviceTotal ||
+                            a.cudaRuntimeVersion != b.cudaRuntimeVersion || a.ncclVersion != b.ncclVersion)
+                            throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
+                    }
+                    replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
+                        acceptedChunk, utilization, accepted, admission, prefix);
+                    replacement->RequireIdle();
+                    if (replacement->RankFeatures() != resident->RankFeatures() ||
+                        replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
+                        throw std::runtime_error("replacement worker capabilities changed");
+                    for (size_t i = 0; i < next.size(); ++i)
+                        if (replacement->ResidentCapacity(i) != resident->ResidentCapacity(i))
+                            throw std::runtime_error("replacement KV capacity changed at rank " + std::to_string(i));
+                };
+                const auto stops = RecoveryStops(socket, handoff, report);
+                const auto poll = [&] { return resident->PollRecovery(stops); };
+                const auto wait = [&](auto delay) {
+                    if (!resident->Interrupted()) return socket.WaitRebuild(delay);
+                    return socket.WaitRecovery(AdmissionTicket::Clock::now() + delay, nullptr, poll);
+                };
+                const auto run = [&](auto start) {
+                    if (resident->Interrupted() && !handoff.frames.empty())
+                        socket.StartDuringRecovery(start, poll);
+                    else start();
+                };
+                try {
+                    recovery.Restore(group, wait, reload, [&](uint32_t attempt, const std::string &reason) {
+                        std::cerr << "WEAVEINFER_WORKER_REBUILD_FAILED " << attempt << " " << reason << std::endl;
+                    }, run);
+                } catch (const std::exception &error) {
+                    report["worker_rebuild_error"] = error.what();
+                    report["worker_attempts"] = int(recovery.Attempts());
+                    if (socket.Connected()) {
+                        socket.Write(Json::object{{"event", "worker_group_failed"},
+                            {"worker_attempts", int(recovery.Attempts())}, {"coordinator_pid", int(getpid())},
+                            {"requests", RecoveryFailures(*resident, handoff)}, {"reason", error.what()}});
+                        socket.Finish();
+                    }
+                    throw;
+                }
+                // 创建或握手失败仍可能重试。只有最后一次装载和组状态检查都成功，才转移请求。
+                if (resident->Interrupted()) handoff.previous = std::move(resident);
+                resident = std::move(replacement);
+                report["worker_epoch"] = int(recovery.Attempts());
+            }
         } else {
+            auto &executor = *resident;
             Generate(executor, legacy, "", request, trace, report);
             executor.Unload();
             report["cache_after_unload"] = EmptyCache(executor, legacy);
@@ -779,6 +1017,7 @@ int main(int argc, char **argv) {
         report["group_failed"] = group.State() == ProcessGroupState::Failed;
         if (resident) ReportCleanup(*resident, report);
         auto previous = group.LastError();
+        if (!previous.empty()) report["group_error"] = previous;
         try {
             bool cacheClean = true;
             if (resident && group.State() == ProcessGroupState::Ready) {

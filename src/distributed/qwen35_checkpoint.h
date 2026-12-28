@@ -82,6 +82,8 @@ struct DenseLayout {
     DensePartition partition;                 ///< 当前 Rank 使用的投影范围，KV 组按需复制。
     checkpoint::Sources sources;              ///< 只保留参与文本前向的文件索引，供各读取线程共享。
     std::vector<DenseTarget> targets;         ///< 预先确定的目标布局，所有读取任务结束前不可变更。
+    std::function<void()> verifySources;     ///< 仅预读路径核对文件身份，加载回执发布前再检查一次。
+    std::map<std::string, LoadedShardTensor> prepared; ///< 启动时预读的本卡源数据，装载完成即释放。
     DenseConfig config;                       ///< 与权重索引核对过的文本结构与层序。
     std::string prefix;                       ///< 来自实际输入权重名的文本前缀。
     std::string output;                       ///< 输出投影的源张量名，绑定且无独立输出时指向输入词表。
@@ -114,6 +116,16 @@ DenseConfig ReadDenseConfig(const LoadParams &p);
  */
 ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout);
 
+/** 只在本卡控制线程消费一次预读结果。重试加载需要重新读取本卡文件。 */
+using DenseReader = std::function<ModelInfo(const LoadParams &, DenseLayout &)>;
+
+/**
+ * 在本卡绑定后异步准备稠密文本权重，不依赖通信组、设备分配和最终请求容量。
+ * @param hint 本进程独占的模型目录、注册键和并行身份，其他字段不参与预读。
+ * @return 供正式加载调用的读取器，身份不符、文件变化或读取失败时抛出异常。
+ */
+DenseReader PrepareDense(const LoadParams &hint);
+
 /** 写入器只在当前回调内借用读取结果，参数为目标下标、转换后字节偏移、分段计划和原始数据。 */
 using DenseWriter = std::function<void(size_t, uint64_t, const ShardTensorPlan &, const LoadedShardTensor &)>;
 
@@ -133,8 +145,9 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
  * 协调器只读取配置，逐卡重建预期范围并核对成功应答。调用方在整组通过前禁止接单。
  * @param cmd 原始加载命令，提供模型目录和架构注册键。
  * @param devices 按组内 Rank 排列的真实设备号。
- * @param replies 由通信连接关联到相同 Rank 的回执，缺失或不符合计划时抛异常。
+ * @param replies 由通信连接关联到相同 Rank 的回执。空项仅表示已验证的容量不足，
+ *                仍须检查其他卡的权重，禁止将分片错误降级为可重试的资源不足。
  */
 void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
-                           const std::vector<ExecutorReply> &replies);
+                           const std::vector<std::optional<ExecutorReply>> &replies);
 } // namespace weaveinfer::distributed::qwen35

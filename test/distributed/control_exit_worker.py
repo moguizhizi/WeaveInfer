@@ -53,6 +53,33 @@ def process_exited(pid):
         return True
 
 
+def startup_fault(connection, root, mode, rank, session, sequence, hello):
+    """/** Rank 0 保持半帧不退出，Rank 1 发送完整的故障证据后等候控制连接关闭。 */"""
+    marker = root / f"{session}.partial"
+    if rank == 0:
+        packet = frame(READY if sequence else HELLO, session, sequence, b"" if sequence else hello)
+        connection.sendall(packet[:12])
+        marker.touch()
+    else:
+        wait_for(marker.exists)
+        if mode.endswith("_error"):
+            packet = frame(ERROR, session, sequence, b"injected startup failure")
+        elif sequence:
+            packet = frame(READY, session, sequence + int(mode.endswith("_sequence")),
+                           b"unexpected" if mode.endswith("_payload") else b"")
+        else:
+            broken = bytearray(hello)
+            for key, offset in (("rank", 0), ("device", 4), ("pid", 8), ("capability", 12)):
+                if mode.endswith("_" + key):
+                    broken[offset] ^= 1
+            packet = frame(HELLO, session + int(mode.endswith("_session")), 0, broken)
+            if mode.endswith("_size"):
+                packet = frame(HELLO, session, 0, bytes(4097))[:HEADER.size]
+        connection.sendall(packet)
+    receive(connection)
+    raise ValueError("coordinator advanced past the startup failure")
+
+
 def main():
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     if args["--control-only"] != "1" or args["--world-size"] != "2":
@@ -81,15 +108,38 @@ def main():
         return
 
     hello = struct.pack("<IIIIII", rank, int(args["--device"]), os.getpid(), 0, 0, 0)
-    connection.sendall(frame(HELLO, session, 0, hello + bytes(16) + b"control exit fixture"))
+    hello += bytes(16) + b"control exit fixture"
+    if mode.startswith("startup_hello_"):
+        return startup_fault(connection, root, mode, rank, session, 0, hello)
+    connection.sendall(frame(HELLO, session, 0, hello))
     ping_count = 0
     while True:
         kind, message_session, sequence, payload = receive(connection)
         if message_session != session or payload:
             raise ValueError("unexpected test command")
         if kind == INITIALIZE:
+            if mode.startswith("startup_ready_"):
+                return startup_fault(connection, root, mode, rank, session, sequence, hello)
             connection.sendall(frame(READY, session, sequence))
         elif kind == SHUTDOWN:
+            if mode.startswith("shutdown_bad_"):
+                if rank == 0:
+                    connection.sendall(frame(BYE, session, sequence)[:12])
+                    marker.touch()
+                else:
+                    wait_for(marker.exists)
+                    if mode.endswith("_error"):
+                        connection.sendall(frame(ERROR, session, sequence, b"injected shutdown failure"))
+                    elif mode.endswith("_disconnect"):
+                        return
+                    else:
+                        connection.sendall(frame(BYE, session + int(mode.endswith("_session")),
+                                                 sequence + int(mode.endswith("_sequence")),
+                                                 b"unexpected" if mode.endswith("_payload") else b""))
+                continue
+            if mode == "shutdown_nonzero" and rank == 1:
+                connection.sendall(frame(BYE, session, sequence))
+                os._exit(23)
             if mode == "shutdown_order" and rank == 0:
                 peer = root / f"{session}.1.pid"
                 wait_for(peer.exists)
@@ -114,7 +164,7 @@ def main():
                 if mode == "heartbeat_healthy":
                     connection.sendall(frame(PONG, session, sequence))
                 # stop_heartbeat 保持进程存活但不回复，用于关闭与心跳超时的竞态。
-            elif mode == "shutdown_order":
+            elif mode.startswith("shutdown_"):
                 connection.sendall(frame(PONG, session, sequence))
             elif mode == "current_error_exit" and rank == 0:
                 connection.sendall(frame(ERROR, session, sequence, ERROR_TEXT))

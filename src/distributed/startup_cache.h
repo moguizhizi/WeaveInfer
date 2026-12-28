@@ -36,9 +36,10 @@ struct StatePoolPlan {
         const auto slots = model.capacity.slots;
         if (!slots) throw std::invalid_argument("missing model state slots");
         auto bytes = [slots](const StatePoolDemand &demand) {
-            if (demand.perSlot > (UINT64_MAX - demand.temporary) / slots)
+            if (demand.snapshots > UINT64_MAX - demand.temporary ||
+                demand.perSlot > (UINT64_MAX - demand.temporary - demand.snapshots) / slots)
                 throw std::overflow_error("state pool capacity overflow");
-            return demand.perSlot * slots + demand.temporary;
+            return demand.perSlot * slots + demand.temporary + demand.snapshots;
         };
         return {bytes(model.convolution), bytes(model.recurrent)};
     }

@@ -9,6 +9,102 @@ if [[ ${1:-} == --control-only ]]; then
     shift
     name=executor_contract
     runner=run_executor_contract.py
+elif [[ ${1:-} == --prefix-only ]]; then
+    shift
+    name=qwen35_prefix
+    runner=run_qwen35_prefix.py
+elif [[ ${1:-} == --tp-retry-only ]]; then
+    shift
+    name=qwen35_tp_retry
+    runner=run_qwen35_tp_retry.py
+elif [[ ${1:-} == --tp-eviction-only ]]; then
+    shift
+    name=qwen35_tp_eviction
+    runner=run_qwen35_tp_eviction.py
+elif [[ ${1:-} == --tp-prefix-only ]]; then
+    shift
+    name=qwen35_tp_prefix
+    runner=run_qwen35_tp_prefix.py
+elif [[ ${1:-} == --tp-session-only ]]; then
+    shift
+    name=qwen35_tp_session
+    runner=run_qwen35_tp_session.py
+elif [[ ${1:-} == --tp-generate-only ]]; then
+    shift
+    name=qwen35_tp_generate
+    runner=run_qwen35_tp_generate.py
+elif [[ ${1:-} == --model-group-only ]]; then
+    shift
+    name=qwen35_group
+    runner=run_qwen35_group.py
+elif [[ ${1:-} == --warmup-slots-only ]]; then
+    shift
+    name=warmup_slots
+    runner=run_warmup_slots.py
+elif [[ ${1:-} == --replica-control-only ]]; then
+    shift
+    name=replica_control
+    runner=run_replica_control.py
+elif [[ ${1:-} == --release-batch-only ]]; then
+    shift
+    name=release_batch
+    runner=run_release_batch.py
+elif [[ ${1:-} == --release-progress-only ]]; then
+    shift
+    name=release_progress
+    runner=run_release_progress.py
+elif [[ ${1:-} == --request-delivery-only ]]; then
+    shift
+    name=request_delivery
+    runner=run_request_delivery.py
+elif [[ ${1:-} == --release-history-only ]]; then
+    shift
+    name=release_history
+    runner=run_release_history.py
+elif [[ ${1:-} == --control-retry-only ]]; then
+    shift
+    name=control_retry
+    runner=run_control_retry.py
+elif [[ ${1:-} == --forward-completion-only ]]; then
+    shift
+    name=forward_completion
+    runner=run_forward_completion.py
+elif [[ ${1:-} == --executor-pending-only ]]; then
+    shift
+    name=executor_pending
+    runner=run_executor_pending.py
+elif [[ ${1:-} == --model-lifetime-only ]]; then
+    shift
+    name=model_lifetime
+    runner=run_model_lifetime.py
+elif [[ ${1:-} == --request-references-only ]]; then
+    shift
+    name=request_references
+    runner=run_request_references.py
+elif [[ ${1:-} == --input-rejection-only ]]; then
+    shift
+    name=input_rejection
+    runner=run_input_rejection.py
+elif [[ ${1:-} == --begin-rejection-only ]]; then
+    shift
+    name=begin_rejection
+    runner=run_begin_rejection.py
+elif [[ ${1:-} == --executor-failure-only ]]; then
+    shift
+    name=executor_failure
+    runner=run_executor_failure.py
+elif [[ ${1:-} == --group-replies-only ]]; then
+    shift
+    name=group_replies
+    runner=run_group_replies.py
+elif [[ ${1:-} == --sampling-group-only ]]; then
+    shift
+    name=sampling_group
+    runner=run_sampling_group.py
+elif [[ ${1:-} == --logits-only ]]; then
+    shift
+    name=vocabulary_logits
+    runner=run_vocabulary_logits.py
 elif [[ ${1:-} == --projection-only ]]; then
     shift
     name=qwen35_projection
@@ -37,6 +133,10 @@ elif [[ ${1:-} == --entry-only ]]; then
     shift
     name=qwen35_entry
     runner=run_qwen35_entry.py
+elif [[ ${1:-} == --shared-prefix-only ]]; then
+    shift
+    name=qwen35_shared_prefix
+    runner=run_qwen35_shared_prefix.py
 elif [[ ${1:-} == --peer-only ]]; then
     shift
     name=qwen35_peer
@@ -101,6 +201,90 @@ elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
     runner=run_http_admission.py
+elif [[ ${1:-} == --http-cancellation-only ]]; then
+    shift
+    name=http_cancellation
+    runner=run_http_cancellation.py
+elif [[ ${1:-} == --dp-identity-only ]]; then
+    shift
+    name=dp_identity
+    runner=run_dp_identity.py
+elif [[ ${1:-} == --dp-isolation-only ]]; then
+    shift
+    name=dp_isolation
+    runner=run_dp_isolation.py
+elif [[ ${1:-} == --dp-recovery-only ]]; then
+    shift
+    name=dp_recovery
+    runner=run_dp_recovery.py
+elif [[ ${1:-} == --resident-load-only ]]; then
+    shift
+    name=resident_load
+    runner=run_resident_load.py
+elif [[ ${1:-} == --qwen35-dp-only ]]; then
+    shift
+    name=qwen35_dp
+    runner=run_qwen35_dp.py
+elif [[ ${1:-} == --qwen35-dp-batch-only ]]; then
+    shift
+    name=qwen35_dp_batch
+    runner=run_qwen35_dp_batch.py
+elif [[ ${1:-} == --inflight-recovery-only ]]; then
+    shift
+    name=inflight_recovery
+    runner=run_inflight_recovery.py
+elif [[ ${1:-} == --recovery-failure-only ]]; then
+    shift
+    name=recovery_failure
+    runner=run_recovery_failure.py
+elif [[ ${1:-} == --worker-recovery-only ]]; then
+    shift
+    name=worker_recovery
+    runner=run_worker_recovery.py
+elif [[ ${1:-} == --qwen35-dp-native-only ]]; then
+    shift
+    name=qwen35_dp_native
+    runner=run_qwen35_dp_native.py
+elif [[ ${1:-} == --kv-progress-only ]]; then
+    shift
+    name=kv_progress
+    runner=run_kv_progress.py
+elif [[ ${1:-} == --tp-preemption-only ]]; then
+    shift
+    name=tp_preemption
+    runner=run_tp_preemption.py
+elif [[ ${1:-} == --kv-room-only ]]; then
+    shift
+    name=kv_room
+    runner=run_kv_room.py
+elif [[ ${1:-} == --model-features-only ]]; then
+    shift
+    name=model_features
+    runner=run_model_features.py
+elif [[ ${1:-} == --host-prefix-only ]]; then
+    shift
+    name=host_prefix
+    runner=run_host_prefix.py
+elif [[ ${1:-} == --tp-kv-pressure-only ]]; then
+    shift
+    name=tp_kv_pressure
+    runner=run_tp_kv_pressure.py
+elif [[ ${1:-} == --prefill-limits-only ]]; then
+    shift
+    name=prefill_limits
+    runner=run_prefill_limits.py
+elif [[ ${1:-} == --kv-prefill-only ]]; then
+    shift
+    name=kv_prefill
+    runner=run_kv_prefill.py
+elif [[ ${1:-} == --tp-retry-batch-only ]]; then
+    shift
+    name=tp_retry_batch
+    runner=run_tp_retry_batch.py
+elif [[ ${1:-} == --tp-recompute-only ]]; then
+    shift
+    name=tp_recompute
+    runner=run_tp_recompute.py
 elif [[ ${1:-} == --deadline-only ]]; then
     shift
     name=request_deadline
@@ -169,10 +353,50 @@ elif [[ ${1:-} == --validation-only ]]; then
     shift
     name=qwen35_validation
     runner=run_qwen35_validation.py
+elif [[ ${1:-} == --linear-limit-only ]]; then
+    shift
+    name=linear_limit
+    runner=run_linear_limit.py
 elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --head-norm-only ]]; then
+    shift
+    name=qwen35_head_norm
+    runner=run_qwen35_head_norm.py
+elif [[ ${1:-} == --norm-only ]]; then
+    shift
+    name=qwen35_norm
+    runner=run_qwen35_norm.py
+elif [[ ${1:-} == --mlp-output-only ]]; then
+    shift
+    name=qwen35_mlp_output
+    runner=run_qwen35_mlp_output.py
+elif [[ ${1:-} == --mlp-only ]]; then
+    shift
+    name=qwen35_mlp
+    runner=run_qwen35_mlp.py
+elif [[ ${1:-} == --forward-plan-only ]]; then
+    shift
+    name=forward_plan
+    runner=run_forward_plan.py
+elif [[ ${1:-} == --worker-sum-only ]]; then
+    shift
+    name=worker_sum
+    runner=run_worker_sum.py
+elif [[ ${1:-} == --communicator-shutdown-only ]]; then
+    shift
+    name=communicator_shutdown
+    runner=run_communicator_shutdown.py
+elif [[ ${1:-} == --communicator-startup-only ]]; then
+    shift
+    name=communicator_startup
+    runner=run_communicator_startup.py
+elif [[ ${1:-} == --startup-weights-only ]]; then
+    shift
+    name=startup_weights
+    runner=run_startup_weights.py
 elif [[ ${1:-} == --weights-only ]]; then
     shift
     name=qwen35_weights

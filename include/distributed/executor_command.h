@@ -7,8 +7,20 @@
 
 namespace weaveinfer::distributed {
 
-/** 当前 TP1 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
+/** 当前普通 TP 控制协议的请求数上限，独立于预热后确定的本卡页池容量。 */
 inline constexpr uint32_t kMaxLocalRequests = 16;
+
+/** 每次进程模型加载时固定的本卡前缀规则。缺少此配置表示关闭，空配置表示启用默认规则。 */
+struct PrefixOptions {
+    uint32_t tokens{}; ///< 优先按 Token 指定间隔，正数必须与实际页长对齐。
+    uint32_t pages{};  ///< 兼容按页指定，两个字段不能同时非零。
+
+    /** 校验间隔可由分块接口表示。两字段均为零时使用模型默认值。 */
+    bool Valid(uint32_t pageSize) const {
+        return pageSize && !(tokens && pages) && tokens <= INT32_MAX && tokens % pageSize == 0 &&
+               pages <= INT32_MAX / pageSize;
+    }
+};
 
 /** 各卡独立按总显存计算引擎上限，默认留出 10%。 */
 inline constexpr double kDefaultGpuMemoryUtilization = 0.90;
@@ -23,13 +35,90 @@ enum class ExecutorOp : uint32_t {
     LoadModel = 1, BeginRequest, ExecuteBatch, EndRequest, QueryState, ClearCache, UnloadModel
 };
 
+/** 由通信层核对过的执行失败来源。只关联原指令，不充当成功回执或资源归还证明。 */
+struct ExecutorOrigin {
+    uint64_t session;   ///< 进程组本次启动的会话号，重建后旧号失效。
+    uint64_t sequence;  ///< 原始执行指令序号，异步归还沿用首次提交号。
+    uint32_t rank;      ///< 报告错误的连接所属组内编号。
+    ExecutorOp op;      ///< 原公共操作类型，不携带模型专属指令。
+};
+
+/**
+ * 将模型局部失败保留到协调器的异步调用方。复制错误详情，不借用设备对象。
+ * 作用域只描述已知影响，通信中断或执行状态不可信时仍需隔离进程组。
+ */
+class ExecutorFailure : public std::runtime_error {
+    /** 保留已有诊断格式供运维查看。调用方通过结构字段决定处置。 */
+    static std::string Describe(const ExecutorError &detail, const std::optional<ExecutorOrigin> &origin) {
+        const char *scope = "Unknown";
+        switch (detail.scope) {
+            case ErrorScope::Operation: scope = "Operation"; break;
+            case ErrorScope::Request: scope = "Request"; break;
+            case ErrorScope::Batch: scope = "Batch"; break;
+            case ErrorScope::Worker: scope = "Worker"; break;
+            case ErrorScope::Group: scope = "Group"; break;
+        }
+        std::string text;
+        if (origin) text = "rank " + std::to_string(origin->rank) + ": process TP worker: ";
+        return text + "executor error " + std::to_string(int(detail.code)) + " scope=" + scope + " " + detail.message;
+    }
+public:
+    const ExecutorError detail;                 ///< 本地执行器确认的错误码、最小范围和可选证据。
+    const std::optional<ExecutorOrigin> origin; ///< 本地解包失败时为空，协调器核验错误帧后填入。
+
+    explicit ExecutorFailure(ExecutorError error, std::optional<ExecutorOrigin> source = std::nullopt)
+        : std::runtime_error(Describe(error, source)), detail(std::move(error)), origin(source) {}
+};
+
+/**
+ * 模型加载或卸载在修改本卡状态前被拒绝，原执行器及活动请求仍然有效。
+ * 仅全部连接确认操作未开始后才允许协调器继续使用该模型。
+ */
+class ModelBusy final : public ExecutorFailure {
+public:
+    const size_t confirmedRanks; ///< 协调器收齐的拒绝数，本地预检时为零。来源保留第一个 Rank 的诊断。
+
+    explicit ModelBusy(std::string reason, std::optional<ExecutorOrigin> source = std::nullopt, size_t ranks = 0)
+        : ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Operation, std::move(reason)}, source),
+          confirmedRanks(ranks) {}
+};
+
+/**
+ * 首次初始化在调用模型分配接口前被拒绝。只证明本条指令没有新增占用，
+ * 不代表同名的既有请求已归还。单卡给出本地理由，协调器收到全组一致证据后再交给调度器。
+ */
+class BeginRejected final : public std::runtime_error {
+public:
+    const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
+    const ExecutorCode code;        ///< 预检失败原因，不能由普通执行异常或超时推断。
+    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地预检时为零。
+
+    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0)
+        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks) {}
+
+    /** 只有首次预检的槽位忙碌可以暂缓。模型内资源不足和提交后的失败不在此列。 */
+    static bool Supported(ExecutorCode status) {
+        return status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+               status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY;
+    }
+
+    /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
+    bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
+
+    /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
+    bool Confirmed(const RequestKey &request, size_t ranks) const {
+        return ranks && confirmedRanks == ranks && key == request && key.generation == 1 &&
+               key.uuid != RequestId{} && Supported(code);
+    }
+};
+
 /** 单卡提前续算的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
     std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
 };
 
-/** 协调进程的文本命令。公共 TP1 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
+/** 协调进程的文本命令。公共 TP 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
 struct ExecutorCommand {
     ExecutorOp op;                      ///< 指令名。
     RequestKey key{};                   ///< 初始化、执行、结束时指定，查询时可选。
@@ -50,7 +139,25 @@ struct ExecutorCommand {
     uint32_t prefillLimit{}; ///< 加载时确定的单请求最大 Prefill 块长，单位 Token。零沿用原帧及执行器默认值。
     std::optional<ContinuationGuard> guard{}; ///< 仅 BeginRequest 可携带，无此字段时禁止提前续算。
     SamplingParameters sampling{}; ///< 本代固定参数，仅 BeginRequest 可设置，后续批次按请求键查找。
+    std::optional<PrefixOptions> prefix{}; ///< 仅加载时指定，未设置时沿用原帧。
+    uint32_t restoreLimit{}; ///< 初始化时最多可恢复的整页 Token 数，零表示本次不领取。
+    uint32_t restorePages{}; ///< 允许领取的原零引用页数，剩余页留给本轮的实际输入。
+    uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
 };
+
+/**
+ * 检查本代初始化和首个重算分块是否可以在同一条连接上连续下发。
+ * @param begin 抢占后重新分配，必须明确从零重算，不能包含任何待协商的恢复范围。
+ * @param cmd 同一代的首块，只在覆盖所有历史位置时允许产生下一步新输出。
+ * @return 两条指令在身份、输入范围与采样步号上相容。完整帧校验仍由协议层执行。
+ */
+inline bool IsRecomputeStart(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
+    return begin.op == ExecutorOp::BeginRequest && begin.key.generation > 1 && !begin.restoreLimit &&
+           !begin.restorePages && !begin.retryPrefix && !begin.guard && begin.step < begin.prompt.size() &&
+           cmd.op == ExecutorOp::ExecuteBatch && cmd.key == begin.key && !cmd.release && !cmd.trace &&
+           cmd.phase == Phase::Prefill && !cmd.start && cmd.count && cmd.count <= begin.prompt.size() &&
+           cmd.step == (cmd.count == begin.prompt.size() ? begin.step + 1 : 0);
+}
 
 /**
  * 协调进程提交前发现的单请求计划错误。持有值拷贝，脱离原批次后仍能定位故障代次。
@@ -74,6 +181,22 @@ struct RequestQueryError final : std::runtime_error {
         : std::runtime_error(status == ExecutorCode::REQUEST_NOT_FOUND ?
                              "query request not found" : "query generation mismatch"),
           key(requested), code(status) {}
+};
+
+/** 协调器按卡保留的只读查询结论。缺失或损坏的应答直接报错，不产生未命中结论。 */
+enum class RequestPresence {
+    Held,               ///< 该 UUID 和代次仍持有请求上下文，即使尚未占用 KV 页也算持有。
+    Absent,             ///< 本卡活动表和执行器均未找到该 UUID，不等同于已收到归还回执。
+    DifferentGeneration ///< 同一 UUID 对应其他代次，本次查询不读取或修改它的进度。
+};
+
+/** 按需核查指定请求的本卡引用。值由通信线程复制给调用方，仅描述本次查询时刻。 */
+struct RequestReference {
+    RequestKey key;           ///< 查询目标的 UUID 和资源代次，始终保留调用方指定的身份。
+    size_t rank;              ///< 来源连接在当前组中的编号，独立于响应先后。
+    RequestPresence presence; ///< 本卡是否仍持有目标代次，不改变调度器的资源账目。
+    uint32_t computed{};      ///< 仅持有时有效，单位为已确认的 Token 数。
+    ResourceUsage usage{};    ///< 仅持有时有效，页数包含该请求引用的共享前缀，不能跨请求或跨卡相加。
 };
 
 /** GPU Worker 按需返回的本卡只读快照。所有值以字节计，驱动读数含其他进程影响。 */
@@ -101,11 +224,64 @@ struct WorkerMemoryStats {
 struct ExecutorReply {
     uint32_t vocab{};             ///< 实际词表大小，旧协议在首次计算前未知，取零。
     uint32_t computed{};          ///< 已确认位置，结束时归零。
-    uint32_t token{};             ///< 有采样任务时的全局 ID。
-    ResourceUsage usage{};        ///< 该卡已确认的请求占用。
+    uint32_t token{};             ///< 有采样任务时的全局 ID。普通 TP 汇总只采信组内 Rank 0，零也是合法 ID。
+    ResourceUsage usage{};        ///< 本卡占用。普通 TP 批次汇总保留 Rank 0 的值，逻辑页数不跨卡相加。
     std::vector<float> logits;    ///< 主机采样或显式诊断时返回的完整 FP32 词表行。
     std::vector<ShardSlice> weights; ///< 仅加载应答使用，Rank 由连接确定，不传文件路径、权重数据或设备地址。
     std::optional<WorkerMemoryStats> memory{}; ///< 仅显式本卡统计应答携带，不影响请求占用和调度进度。
-    uint64_t kvPages{}; ///< 加载时本卡逐池确认的可用页数，区别于当前请求占用。兼容旧帧时零表示未上报。
+    uint64_t kvPages{}; ///< 单卡加载时为本卡页数。普通 TP 汇总时为各卡同等需求下的共同上限。旧单卡帧零表示未上报。
+    std::vector<ResourceUsage> rankUsage; ///< 协调器聚合多卡控制或计算回执时按编号保存各卡独立占用，不回写控制帧。
+    std::vector<uint64_t> rankKVPages; ///< 仅多卡加载汇总时按组内编号保存各卡同规格池上限，交给本副本调度器。
+
+    uint32_t sharedPages{}; ///< 初始化或收尾时与其他活动请求重合的逻辑页数。逐卡核对，不传物理地址。
+    std::vector<RequestKey> sharedWith{}; ///< 仅初始化共享时有效。本卡回复一个来源键，汇总后按 Rank 保存。
+    uint32_t declinedPrefix{}; ///< 仅单卡初始化应答。选中后确认失效的位置，单位 Token。非零时禁止使用本次结果。
+    std::optional<uint32_t> readyPages{}; ///< 仅前缀初始化、批末或首次归还确认后更新。本卡可直接使用的页数，组内汇总取最小值。
+    std::vector<uint32_t> rankReadyPages{}; ///< 仅在多卡汇总后按 Rank 保存各卡空闲量，供调度器逐卡核对上限。
+    std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
+    FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
+    std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
+    std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
+
+    /**
+     * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
+     * @param cmd 本卡已解码或协调器已提交的对应计划。
+     * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
+     */
+    bool ValidInputRejection(const ExecutorCommand &cmd) const {
+        return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
+               !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
+               !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
+               sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
+               (!readyPages || *readyPages <= INT32_MAX / 128) && weights.empty() && !memory && !kvPages &&
+               rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
+               !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
+    }
+
+    /**
+     * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。
+     * @param ranks 参与本次操作的 Worker 数，单卡直接检查原有本卡结果。
+     * @return 各卡逻辑页、槽位与汇总一致，且完全释放时各卡均无工作区占用。
+     */
+    bool HasUsageFrom(size_t ranks) const {
+        if (declinedPrefix) return false;
+        if (ranks == 1) return rankUsage.empty();
+        if (!ranks || rankUsage.size() != ranks || rankUsage.front().bytes != usage.bytes) return false;
+        for (const auto &local : rankUsage) {
+            if (local.pages != usage.pages || local.slots != usage.slots || (!usage.slots && local.bytes))
+                return false;
+        }
+        return true;
+    }
+};
+
+/**
+ * 通信线程交给调度器的一次多卡重新准入及首批计算的结果。两帧分别校验，不改变线上消息布局。
+ * 初始化（含必要的缩短重试）及独立批次均已确认才发布，失败时由进程组隔离，禁止重放可能已经计算的行。
+ */
+struct RestoreBatchReply {
+    ExecutorReply initialization;       ///< 恢复请求的新代次、位置和资源核对结果，不能替代其他请求的回执。
+    std::vector<ExecutorReply> batch;    ///< 原计划顺序下的计算结果。仅从零重算时允许包含新代次的首块。
+    bool retried{}; ///< 仅协调进程内部使用。为真时最终恢复在独立批次之后，可能引用该批新发布的前缀。
 };
 }

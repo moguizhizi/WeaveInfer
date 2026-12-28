@@ -28,7 +28,7 @@ INVALID = {
     "zero": (1, 0, "positive int32"), "negative": (1, -2, "positive int32"),
     "boolean": (True, -1, "positive int32"), "float": (-1, 1.0, "positive int32"),
     "large_token": (-1, 1 << 31, "positive int32"), "large_batch": (1 << 31, -1, "positive int32"),
-    "unsupported": (2, -1, "--max_batch=1"), "legacy": (-1, 64, "Qwen3.5 TP1"),
+    "unsupported": (2, -1, "--max_batch=1"), "legacy": (-1, 64, "Qwen3.5 process backend"),
 }
 REPLY = ("missing", "reduced_batch", "reduced_budget", "infeasible", "increased_budget")
 CONFIG = ("json_limits", "json_conflict", "thread", "factory_batch", "factory_tokens")
@@ -124,7 +124,7 @@ def check_config(directory, name, row):
     (directory / "config.json").write_text(json.dumps({"model_type": "qwen3_5", "text_config": {"vocab_size": 16}}))
     flags, reason = {
         "thread": (["thread", "--max_batched_tokens", "3"], "requires --tp_backend process"),
-        "factory_batch": (["process", "--max_batch", "17"], "TP1 request slot capacity"),
+        "factory_batch": (["process", "--max_batch", "17"], "replica request slot capacity"),
         "factory_tokens": (["process", "--max_batched_tokens", "0"], "positive int32"),
     }[name]
     args = parser.parse_args([str(directory), "--tp", "1", "--tp-backend", *flags])

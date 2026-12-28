@@ -1,8 +1,17 @@
 #include "qwen35_checkpoint.h"
 #include "checkpoint_index.h"
+#include "weight_trace.h"
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <iterator>
+#include <memory>
+#include <optional>
+#include <sys/stat.h>
+#include <tuple>
 
 namespace weaveinfer::distributed::qwen35 {
 namespace {
@@ -101,31 +110,41 @@ void Add(DenseLayout &layout, const std::string &name,
     Require(layout.tensors.emplace(name, std::move(plan)).second, "duplicate planned tensor: " + name);
 }
 
-/** 按配置层序记录两类注意力及稠密前馈层的本卡范围。所有尺寸在配置解析时做过溢出检查。 */
-void PlanSources(const ParallelConfig &p, DenseLayout &layout) {
+/**
+ * 根据模型配置与本卡身份划定完整头组，先于权重索引解析和张量读取。
+ * @param p 本卡在普通 TP 组内的编号与组大小。
+ * @param layout 持有已解析的全局尺寸。所有线性层共用同一组头数和同一套分片。
+ */
+void PlanPartition(const ParallelConfig &p, DenseLayout &layout) {
     const auto &c = layout.config;
     Require(p.world && p.rank < p.world, "invalid Qwen3.5 rank/world");
     Require(p.world <= c.keyHeads, "TP=" + std::to_string(p.world) + " exceeds linear K heads=" +
             std::to_string(c.keyHeads) + " (replication unsupported)");
+    const auto [queries, kv] = FullHeads(c, p);
+    const auto keys = Split(c.keyHeads, p.rank, p.world);
+    const auto values = Channels(keys, c.valueHeads / c.keyHeads);
+    layout.partition = {queries, kv, keys, values, Split(c.mlp, p.rank, p.world)};
     layout.rank = p.rank;
     layout.world = p.world;
     layout.vocabulary = VocabularyShard::Plan(c.vocab, p.rank, p.world);
+    layout.CheckPartition();
+}
+
+/** 按已核对的本卡头组和文件前缀展开各层权重，不重新决定分片。 */
+void PlanSources(DenseLayout &layout) {
+    const auto &c = layout.config;
+    const auto &[qHeads, kvHeads, keys, values, mlp] = layout.partition;
     const Slice vocab{layout.vocabulary.begin, layout.vocabulary.count};
     Add(layout, layout.prefix + "embed_tokens.weight", {c.vocab, c.hidden}, {vocab});
     Add(layout, layout.prefix + "norm.weight", {c.hidden});
     if (layout.output == "lm_head.weight") Add(layout, layout.output, {c.vocab, c.hidden}, {vocab});
 
-    const auto [qHeads, kvHeads] = FullHeads(c, p);
     const auto q = Channels(qHeads, c.headDim);
     const auto kv = Channels(kvHeads, c.headDim);
-    const auto keys = Split(c.keyHeads, p.rank, p.world);
-    const auto values = Channels(keys, c.valueHeads / c.keyHeads);
     const auto v = Channels(values, c.valueDim);
     const auto kWidth = c.keyHeads * c.keyDim, vWidth = c.valueHeads * c.valueDim;
     const std::vector<Slice> qkv{Channels(keys, c.keyDim), Channels(keys, c.keyDim, kWidth),
                                  Channels(values, c.valueDim, 2 * kWidth)};
-    const auto mlp = Split(c.mlp, p.rank, p.world);
-    layout.partition = {qHeads, kvHeads, keys, values, mlp};
     const auto h = c.hidden;
     for (size_t i = 0; i < c.layers.size(); ++i) {
         const auto layer = layout.prefix + "layers." + std::to_string(i) + ".";
@@ -337,9 +356,19 @@ void DenseLayout::CheckPartition() const {
     const auto &part = partition;
     const auto expectedHeads = FullHeads(config, {0, rank, world});
     auto same = [](Slice a, Slice b) { return a.begin == b.begin && a.count == b.count; };
+    // 按完整头分界复核两端，避免直接复用分配结果掩盖漏头或重叠。
+    const auto boundary = [&](uint32_t index) {
+        return index * (config.keyHeads / world) + std::min(index, config.keyHeads % world);
+    };
+    const auto first = boundary(rank), end = boundary(rank + 1);
+    if (first >= end || !same(part.keys, {first, end - first}) ||
+        !same(part.values, Channels(part.keys, config.valueHeads / config.keyHeads))) {
+        throw std::invalid_argument("invalid dense projection partition: TP=" + std::to_string(world) +
+            " rank=" + std::to_string(rank) + " linear K heads=" + std::to_string(config.keyHeads) +
+            " V heads=" + std::to_string(config.valueHeads) + " expected K range=[" +
+            std::to_string(first) + "," + std::to_string(end) + ") with all associated V heads");
+    }
     Require(same(part.queries, expectedHeads.first) && same(part.kv, expectedHeads.second) &&
-            same(part.keys, Split(config.keyHeads, rank, world)) &&
-            same(part.values, Channels(part.keys, config.valueHeads / config.keyHeads)) &&
             same(part.mlp, Split(config.mlp, rank, world)), "invalid dense projection partition");
 }
 
@@ -362,17 +391,43 @@ DenseCachePlan DenseLayout::PlanCache(uint32_t positions, uint32_t pageSize) con
             CacheBytes(vWidth * config.keyDim, layerBytes)};
 }
 
-ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
+namespace {
+using Path = checkpoint::fs::path;
+
+/** 设备号、文件号、长度及纳秒级修改和状态时间。仅可选索引允许缺失。 */
+using FileStamp = std::tuple<dev_t, ino_t, off_t, time_t, long, time_t, long>;
+
+/** 获取跟随符号链接后的文件身份，防止预读与后续读取混入两份快照。 */
+std::optional<FileStamp> Stamp(const Path &path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) {
+        if (errno == ENOENT) return std::nullopt;
+        throw std::runtime_error("cannot inspect Qwen3.5 checkpoint: " + path.string());
+    }
+    return FileStamp{st.st_dev, st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                     st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+}
+
+/**
+ * 启动预读和普通加载共用布局推导，预读时同时登记文件快照。
+ * @param p 当前 Worker 的目录、模型架构和分片身份。
+ * @param layout 通过全部布局校验后才写入本卡读取计划。
+ * @param observe 在读取前记录每个依赖文件的身份，普通加载可为空。
+ * @return 该分片的模型信息，文件不完整或计划不合法时抛出异常。
+ */
+ModelInfo BuildPlan(const LoadParams &p, DenseLayout &layout, const std::function<void(const Path &)> &observe) {
     DenseLayout next;
+    const auto directory = checkpoint::fs::absolute(p.modelDir);
+    if (observe) observe(directory / "config.json");
     next.config = ReadDenseConfig(p);
     const auto &c = next.config;
-    const auto &tp = p.parallel;
+    PlanPartition(p.parallel, next);
     checkpoint::Index index;
-    index.IndexDirectory(checkpoint::fs::absolute(p.modelDir), 5);
+    index.IndexDirectory(directory, 5, observe);
     next.prefix = TextPrefix(index, c.layers);
     const auto embedding = next.prefix + "embed_tokens.weight";
     next.output = c.tied && !index.sources.count("lm_head.weight") ? embedding : "lm_head.weight";
-    PlanSources(tp, next);
+    PlanSources(next);
     for (const auto &[name, plan] : next.tensors) {
         const auto it = index.sources.find(name);
         Require(it != index.sources.end(), "missing tensor: " + name);
@@ -397,32 +452,118 @@ ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
     return result;
 }
 
+/** 单次启动的本卡预读结果。后台只写私有数据，控制线程接管后才允许设备装载。 */
+struct DenseStartup {
+    DenseLayout layout; ///< 本卡已校验的切分方案和有限的原始字节，移交后由加载线程释放。
+    ModelInfo info; ///< 仅含模型信息，容量在正式加载时绑定。
+    std::map<Path, std::optional<FileStamp>> files; ///< 首次访问前的配置、索引和权重文件身份。
+};
+
+/** 记录本卡准备与使用时序。不开启诊断时不产生额外 I/O。 */
+void TracePreparation(const DenseLayout &layout, const char *event) {
+    const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+    if (trace && std::string(trace) == "1")
+        WriteWeightTrace("[weight-startup] rank=%u event=%s parts=%zu\n", layout.rank, event, layout.prepared.size());
+}
+} // namespace
+
+ModelInfo ReadPlan(const LoadParams &p, DenseLayout &layout) {
+    return BuildPlan(p, layout, {});
+}
+
+DenseReader PrepareDense(const LoadParams &hint) {
+    auto pending = std::make_shared<std::future<DenseStartup>>(std::async(std::launch::async, [hint] {
+        DenseStartup startup;
+        auto &layout = startup.layout;
+        startup.info = BuildPlan(hint, layout, [&](const Path &path) {
+            auto stamp = Stamp(path);
+            Require(stamp || path.filename() == "model.safetensors.index.json",
+                    "missing checkpoint source: " + path.string());
+            startup.files.emplace(path, stamp);
+        });
+        CheckBindings(layout);
+
+        // 只暂存能完整放入本卡主机预算的源段，大张量留给正式装载的并行读取器。
+        uint64_t remaining = 16ULL << 20;
+        for (const auto &target : layout.targets) {
+            for (const auto &part : target.parts) {
+                if (part.bytes > remaining) continue;
+                auto data = checkpoint::ReadTensor(layout.sources, part, remaining, layout.rank);
+                remaining -= data.bytesRead;
+                layout.prepared.emplace(part.name, std::move(data));
+            }
+        }
+        TracePreparation(layout, "prepared");
+        return startup;
+    }));
+
+    return [hint, pending](const LoadParams &p, DenseLayout &layout) {
+        if (!pending->valid()) return ReadPlan(p, layout);
+        auto startup = pending->get();
+        Require(p.modelDir == hint.modelDir && p.modelType == hint.modelType &&
+                p.parallel.device == hint.parallel.device && p.parallel.rank == hint.parallel.rank &&
+                p.parallel.world == hint.parallel.world, "unexpected prepared weight owner");
+        startup.layout.verifySources = [files = std::move(startup.files)] {
+            for (const auto &[path, identity] : files)
+                Require(Stamp(path) == identity, "checkpoint changed during worker startup: " + path.string());
+        };
+        startup.layout.verifySources();
+        startup.info.capacity = p.limits;
+        layout = std::move(startup.layout);
+        TracePreparation(layout, "accepted");
+        return std::move(startup.info);
+    };
+}
+
 void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &devices,
-                           const std::vector<ExecutorReply> &replies) {
+                           const std::vector<std::optional<ExecutorReply>> &replies) {
     Require(cmd.op == ExecutorOp::LoadModel && !devices.empty() && devices.size() <= 1024 &&
             devices.size() == replies.size(), "incomplete TP weight reports");
+    const auto loaded = std::find_if(replies.begin(), replies.end(), [](const auto &r) { return r.has_value(); });
+    if (loaded == replies.end()) return;
     const auto config = ReadDenseConfig({cmd.modelDir, cmd.modelType});
     // 文本前缀和可选的独立输出头由文件决定，必须整组一致。其余名称和全部范围独立推导。
-    const auto &first = replies.front().weights;
+    const auto &first = loaded->value().weights;
     auto contains = [&](const std::string &name) {
         return std::any_of(first.begin(), first.end(), [&](const ShardSlice &s) { return s.source == name; });
     };
     const std::string prefix = contains("model.embed_tokens.weight") ? "model." : "model.language_model.";
     const bool shared = config.tied && !contains("lm_head.weight");
     for (uint32_t rank = 0; rank < devices.size(); ++rank) {
+        if (!replies[rank]) continue;
         try {
             DenseLayout expected;
             expected.config = config;
             expected.prefix = prefix;
             expected.output = shared ? prefix + "embed_tokens.weight" : "lm_head.weight";
-            PlanSources({devices[rank], rank, uint32_t(devices.size())}, expected);
-            Require(replies[rank].vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
-                    std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank].vocab));
-            CheckSlices(expected, replies[rank].weights);
+            PlanPartition({devices[rank], rank, uint32_t(devices.size())}, expected);
+            PlanSources(expected);
+            Require(replies[rank]->vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
+                    std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank]->vocab));
+            CheckSlices(expected, replies[rank]->weights);
         } catch (const std::exception &e) {
             throw std::runtime_error("rank=" + std::to_string(rank) + " gpu=" +
                                      std::to_string(devices[rank]) + " " + e.what());
         }
+    }
+
+    // 只为完整通过分片核验的组记录实际源区间。部分卡预热失败时不会留下整组加载成功的假象。
+    const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+    if (!trace || trace[0] != '1' || trace[1] ||
+        std::any_of(replies.begin(), replies.end(), [](const auto &reply) { return !reply; })) return;
+    const auto embedding = prefix + "embed_tokens.weight";
+    for (size_t rank = 0; rank < replies.size(); ++rank) {
+        const auto &slices = replies[rank]->weights;
+        const auto findSource = [&](const std::string &name) -> const ShardSlice & {
+            const auto it = std::find_if(slices.begin(), slices.end(), [&](const auto &s) { return s.source == name; });
+            Require(it != slices.end(), "missing validated vocabulary source");
+            return *it;
+        };
+        const auto &input = findSource(embedding);
+        const auto &head = shared ? input : findSource("lm_head.weight");
+        std::fprintf(stderr, "WEAVEINFER_QWEN35_VOCAB %zu %d %u %u %u %u %u %u %d %zu\n",
+                     rank, devices[rank], config.vocab, config.hidden, uint32_t(input.rowBegin), uint32_t(input.rowEnd),
+                     uint32_t(head.rowBegin), uint32_t(head.rowEnd), int(shared), slices.size());
     }
 }
 
@@ -441,11 +582,16 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
         const auto &target = layout.targets[i];
         uint64_t offset = 0, bytes = 0;
         for (const auto &part : target.parts) {
-            auto loaded = checkpoint::ReadTensor(layout.sources, part, limit, layout.rank);
+            const auto ready = layout.prepared.find(part.name);
+            LoadedShardTensor local;
+            if (ready == layout.prepared.end())
+                local = checkpoint::ReadTensor(layout.sources, part, limit, layout.rank);
+            const auto &loaded = ready == layout.prepared.end() ? local : ready->second;
             uint64_t size = checkpoint::Multiply(part.bytes / checkpoint::ItemSize(part.dtype), target.fp32 ? 4 : 2);
             Require(size <= UINT64_MAX - offset && loaded.bytesRead <= UINT64_MAX - bytes,
                     "projection size overflow: " + target.name);
-            Require(!part.zeroFill && loaded.bytesRead == part.bytes, "incomplete weight read: " + part.name);
+            Require(!part.zeroFill && loaded.bytesRead == part.bytes && loaded.data.size() == part.bytes,
+                    "incomplete weight read: " + part.name);
             write(i, offset, part, loaded);
             completed[i].insert(completed[i].end(), part.slices.begin(), part.slices.end());
             offset += size;
@@ -460,6 +606,7 @@ uint64_t LoadDense(const DenseLayout &layout, size_t readers, uint64_t limit, co
     std::vector<ShardSlice> actual;
     for (auto &parts : completed)
         actual.insert(actual.end(), std::make_move_iterator(parts.begin()), std::make_move_iterator(parts.end()));
+    if (layout.verifySources) layout.verifySources();
     CheckSlices(layout, actual);
     if (receipt) *receipt = std::move(actual);
     return total;

@@ -3,7 +3,7 @@
 
 import argparse
 import hmac
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,16 +17,19 @@ import select
 import shlex
 import signal
 import socket
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 
 from . import process_admission
+from .process_dp import ReplicaUnavailable
+from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, prepare_request
-from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationObserverError, GenerationRejected,
-                                    GenerationTimedOut, Qwen3ProcessSession)
+from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
+from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
+                                    GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
 
 class HTTPError(ValueError):
@@ -128,7 +131,7 @@ class Job:
     enqueued_at: float | None = None  # 入队时的单调时钟秒数，入队前为 None。
     dequeued_at: float | None = None  # 调度出队时的单调时钟秒数，出队前为 None。
     events: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=64))  # 最多缓存 64 条流式文本事件，供 HTTP 线程读取。
-    reservation: dict | None = None  # 普通 DP load 调度的预约记录；取消/收尾时撤销，无预约接口时为 None。
+    reservation: dict | None = None  # 普通 DP 预约。负载策略在接收时登记，其他策略在分词后登记，尚未预约时为 None。
 
 
 class IncrementalTextDecoder:
@@ -152,6 +155,57 @@ class IncrementalTextDecoder:
             raise ValueError("tokenizer changed an already emitted text prefix")
         delta, self.text = text[len(self.text):], text
         return delta
+
+
+class SubmissionHistory:
+    """/** 保存单个 HTTP 服务实例内的取消定位信息，由 ChatService 的条件锁串行访问。
+
+    最近的结束记录仅保存 UUID 与外部 ID。更早的提交只保留外部 ID 的歧义信息，
+    不让结束记录的淘汰使旧客户端误取消同名新请求。实例关闭时释放临时索引。
+    */"""
+
+    def __init__(self, capacity=4096):
+        self._capacity = capacity  # 内存中最多保留的结束记录数，按完成顺序淘汰。
+        self._recent = OrderedDict()  # 已结束提交的 UUID -> 外部 ID，不持有请求或生成结果。
+        # 空文件名表示 SQLite 私有临时库。只记录是否发生过多次提交，避免常驻所有历史请求。
+        self._index = sqlite3.connect("", isolation_level=None, check_same_thread=False)  # 服务独占，仅在条件锁内访问。
+        self._index.execute("CREATE TABLE submitted(id TEXT PRIMARY KEY, reused INTEGER) WITHOUT ROWID")
+        self._available = True  # 索引出错后只允许精确匹配，禁止用残缺记录推断目标唯一。
+
+    def contains(self, submission_id):
+        return submission_id in self._recent
+
+    def finish(self, job):
+        self._recent[job.internal_uuid] = job.id
+        if len(self._recent) > self._capacity:
+            self._recent.popitem(last=False)
+        if self._available:
+            try:
+                self._index.execute("INSERT INTO submitted VALUES (?, 0) ON CONFLICT(id) DO UPDATE SET reused=1",
+                                    (job.id,))
+            except sqlite3.Error:
+                self._available = False
+
+    def finished(self, request_id, submission_id, active):
+        """/** 精确标识失配时只查原提交。旧入口必须同时排除已淘汰的同名历史。 */"""
+        if submission_id is not None:
+            return self._recent.get(submission_id) == request_id
+
+        row = None
+        if self._available:
+            try:
+                row = self._index.execute("SELECT reused FROM submitted WHERE id=?", (request_id,)).fetchone()
+            except sqlite3.Error:
+                self._available = False
+        if not self._available:
+            raise HTTPError(503, "submission history unavailable; provide X-Submission-ID")
+        if row and (active or row[0]):
+            raise HTTPError(409, "ambiguous request ID; provide X-Submission-ID")
+        return bool(row) and request_id in self._recent.values()
+
+    def close(self):
+        self._available = False
+        self._index.close()
 
 
 class ChatService:
@@ -181,6 +235,7 @@ class ChatService:
         self.max_inflight_requests = max_inflight_requests  # 全部副本共用，None 时不限制未结束请求数。
         self._jobs = {}  # 本服务持有的单次提交，外部 ID 仅用于当前活动记录的检索。
         self._inflight = set()  # 已占名额的内部 UUID，收到最终结果或提交前失败才移除。
+        self._history = SubmissionHistory()  # 结束记录和复用标记随服务实例销毁，由条件锁保护。
         self._active = {}  # 已转发或准备输入的请求，取消事件只通知对应调用者。
         self._queue = deque()  # 仅旧协议及未迁移的副本池使用，支持并发收发时保持为空。
         # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
@@ -193,10 +248,11 @@ class ChatService:
         self._remaining = 0
         # 普通 DP 提供 HTTP 预预约；Attention DP/EP 在联合轮次队列内执行 load。
         # 策略同名不代表两类执行器都实现了普通 DP 的预约接口。
+        self._dp_identity = getattr(session, "accepts_submission_uuid", False) is True  # 普通 DP 预约和执行沿用入口 UUID。
         self._load_routing = (getattr(session, 'routing', None) == 'load' and
                               callable(getattr(session, '_reserve', None)))
-        # 只有明确声明并发协议的会话可绕过旧版 Python 排队。副本池保留原预约协议。
-        self._direct = (session.ready.get("session_multiplex") == 1 and not self._load_routing)
+        # 普通 DP 只有全组确认并发能力才直接转交。仍复用负载预约和 UUID，无需等待前一个请求结束。
+        self._direct = (session.ready.get("session_multiplex") == 1 and (not self._load_routing or self._dp_identity))
         # 会话握手后固定。支持截止时间时，服务仍抑制过期输出，但不把超时转成显式取消。
         self._native_deadlines = self._direct and session.ready.get("request_deadline") == "monotonic_ns"
         self._relays = set()  # 直接转发模式下尚未退出的调用线程，停服时与会话一同排空。
@@ -239,7 +295,7 @@ class ChatService:
                 raise HTTPError(409, "request ID is already active or queued")
             if self.max_inflight_requests is not None and len(self._inflight) >= self.max_inflight_requests:
                 raise HTTPError(503, "in-flight request limit reached")
-            if job.internal_uuid in self._inflight:
+            if job.internal_uuid in self._inflight or self._history.contains(job.internal_uuid):
                 raise HTTPError(503, "internal request identity collision")
             if not self._direct:
                 waiting = (sum(item.reservation['state'] == 'queued' for item in self._jobs.values())
@@ -247,7 +303,11 @@ class ChatService:
                 if waiting >= self.queue_size:
                     raise HTTPError(429, "request queue is full")
             if self._load_routing:
-                job.reservation = self.session._reserve(job.cancel, job.deadline)
+                identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
+                try:
+                    job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
+                except ReplicaUnavailable as error:
+                    raise HTTPError(503, "no available DP replica") from error
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
             self._jobs[request_id] = job
             self._inflight.add(job.internal_uuid)
@@ -265,6 +325,8 @@ class ChatService:
                     self._jobs.pop(job.id)
                     self._inflight.remove(job.internal_uuid)
                     self._relays.discard(relay)
+                    if job.reservation is not None:
+                        self.session._withdraw(job.reservation)
                     raise HTTPError(503, "cannot forward request") from error
             else:
                 self._queue.append(job)
@@ -276,7 +338,7 @@ class ChatService:
         with self._condition:
             while not self._stopping:
                 now = time.monotonic()
-                if self._jobs and self.session.state != 'ready':
+                if self._jobs and self.session.state not in ('ready', 'recovering'):
                     self.failure = 'native session unavailable' if self._direct else 'DP pool unavailable'
                     self._stopping = True
                     for job in list(self._jobs.values()):
@@ -299,6 +361,7 @@ class ChatService:
         try:
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
+                job.dp_rank = job.reservation['rank']  # 仍未发送时可能已交给其他健康副本。
             finished = time.monotonic()
             queue_end = finished if job.dequeued_at is None else job.dequeued_at
             timing = dict(enqueued_at=job.enqueued_at, dequeued_at=job.dequeued_at, finished_at=finished,
@@ -313,26 +376,39 @@ class ChatService:
             self.failure = f"cannot persist HTTP result: {error}"
             status, response = 503, error_body("cannot persist request result")
         job.status, job.response = status, response
+        self._history.finish(job)
         self._jobs.pop(job.id)
         self._inflight.remove(job.internal_uuid)
         job.done.set()
         self._condition.notify_all()
+
+    def cancel_submission(self, request_id, submission_id=None):
+        """/** 在同一临界区内核对提交身份和受理取消，返回 HTTP 状态及响应，不等待原生回执。 */"""
+        with self._condition:
+            job = self._jobs.get(request_id)
+            if self._history.finished(request_id, submission_id, job is not None):
+                return 200, dict(id=request_id, status="finished", cancellation_requested=False)
+            if job is None or (submission_id is not None and job.internal_uuid != submission_id):
+                raise HTTPError(404, "submission not found")
+            self.cancel(request_id, expected_job=job)
+            return 202, dict(id=request_id, cancellation_requested=True)
 
     def cancel(self, request_id, status=499, reason="request cancelled", *, expected_job=None):
         with self._condition:
             job = self._jobs.get(request_id)
             if job is None or (expected_job is not None and job is not expected_job):
                 return False
-            if not job.cancel.is_set():
-                job.cancel_status, job.cancel_reason = status, reason
-                job.cancel.set()
-                if status != 504:
-                    job.native_cancel.set()
-            if job.reservation is not None:
-                self.session._withdraw(job.reservation)
+            if job.cancel.is_set():
+                return True
+            job.cancel_status, job.cancel_reason = status, reason
+            job.cancel.set()
+            if status != 504:
+                job.native_cancel.set()
             if self._active.get(job.id) is not job:
                 self._queue.remove(job)
                 self._finish(job, job.cancel_status, error_body(job.cancel_reason))
+            elif job.reservation is not None:
+                self.session._withdraw(job.reservation)
             return True
 
     def health(self):
@@ -349,6 +425,7 @@ class ChatService:
                         ep_size=getattr(self.session, 'ep_size', 1),
                         dp_routing=getattr(self.session, 'routing', 'round_robin'),
                         replicas=self.session.ready.get('replicas', []),
+                        replica_faults=self.session.replica_faults() if self._dp_identity else [],
                         replica_load=self.session.load_snapshot() if self._load_routing else [])
 
     def _emit(self, job, text):
@@ -366,7 +443,7 @@ class ChatService:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
                 top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
-                coordinator_length_check=self._direct and "kv_capacity" in self.session.ready)
+                coordinator_length_check=self._direct and (self._dp_identity or "kv_capacity" in self.session.ready))
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
                             job.cancel_reason if job.cancel.is_set() else "request deadline exceeded")
@@ -401,20 +478,22 @@ class ChatService:
                                     args=(job.id, 504, "request deadline exceeded"), kwargs=dict(expected_job=job))
             timer.start()
         try:
+            if self._dp_identity and job.reservation is None:
+                job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
+            identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
+            extra = {"_uuid": job.internal_uuid} if identified else {}
+            if job.payload.get("priority", 0):
+                extra["priority"] = job.payload["priority"]
+            if self._native_deadlines:
+                # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
+                extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
+            cancel_event = job.native_cancel if self._native_deadlines else job.cancel
+            callback = on_token if decoder or self._metrics is not None else None
             if job.reservation is not None:
-                report = self.session._generate_reserved(job.reservation, request, cancel_event=job.cancel,
-                    on_token=on_token if decoder or self._metrics is not None else None)
+                report = self.session._generate_reserved(job.reservation, request, cancel_event=cancel_event,
+                                                         on_token=callback, **extra)
             else:
-                identified = self._direct or getattr(self.session, "backend", None) == QWEN35_BACKEND
-                extra = {"_uuid": job.internal_uuid} if identified else {}
-                if job.payload.get("priority", 0):
-                    extra["priority"] = job.payload["priority"]
-                if self._native_deadlines:
-                    # 沿用提交时刻，排队、分词和等待写入均不延长时限。超时由协调器独立裁决。
-                    extra["_deadline_ns"] = math.ceil(job.deadline * 1_000_000_000)
-                cancel_event = job.native_cancel if self._native_deadlines else job.cancel
-                report = self.session.generate(request, cancel_event=cancel_event,
-                    on_token=on_token if decoder or self._metrics is not None else None, **extra)
+                report = self.session.generate(request, cancel_event=cancel_event, on_token=callback, **extra)
             job.native_id = report["id"]
             job.dp_rank, job.dp_request_id = report.get('dp_rank'), report.get('dp_request_id')
         except (GenerationRejected, GenerationObserverError) as error:
@@ -456,6 +535,12 @@ class ChatService:
             response, status = self._generate(job), 200
         except GenerationCancelled:
             status, response = job.cancel_status, error_body(job.cancel_reason)
+        except (GenerationInterrupted, RequestRecoveryFailed) as error:
+            status, response = 503, error_body(error)
+        except WorkerUnavailable:
+            status, response = 503, error_body("worker group temporarily unavailable")
+        except ReplicaUnavailable:
+            status, response = 503, error_body("DP replica unavailable; generation interrupted")
         except GenerationTimedOut as error:
             status, response = 504, error_body(error)
         except GenerationObserverError as error:
@@ -464,11 +549,11 @@ class ChatService:
             status, response = error.status, error_body(error)
         except TimeoutError as error:
             status, response = 504, error_body(error)
-            if self.session.state != 'ready':
+            if self.session.state not in ('ready', 'recovering'):
                 self.failure = str(error)
                 status = 503
         except (GenerationRejected, ValueError) as error:
-            if self.session.state != "ready":
+            if self.session.state not in ("ready", "recovering"):
                 self.failure = str(error)
                 status, response = 503, error_body("native session failed; inspect server logs")
             else:
@@ -552,6 +637,8 @@ class ChatService:
         if (any(thread.is_alive() for thread in self._threads + relays)
                 or (self._deadline_thread is not None and self._deadline_thread.is_alive())):
             raise RuntimeError("scheduler did not stop within session timeout")
+        with self._condition:
+            self._history.close()
         if not self._threads:
             self.session.close()
         if self.failure is not None or self.session.state != "closed":
@@ -559,7 +646,9 @@ class ChatService:
 
 
 class ChatHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
+    """/** 每条连接只处理一次 HTTP 请求。可选中间回执和最终响应绑定同一个服务端提交。 */"""
+
+    protocol_version = "HTTP/1.1"  # 允许客户端明确请求 102 回执，不复用连接。
 
     def log_message(self, format, *args):
         pass  # 每个已提交请求单独保存 JSON，避免并发 stderr 混入文本输出。
@@ -568,14 +657,18 @@ class ChatHandler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(10)
 
-    def _reply(self, status, body, request_id=None):
+    def _submission_headers(self, job):
+        self.send_header("X-Request-ID", job.id)
+        self.send_header("X-Submission-ID", job.internal_uuid)
+
+    def _reply(self, status, body, job=None):
         data = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
-        if request_id:
-            self.send_header("X-Request-ID", request_id)
+        if job is not None:
+            self._submission_headers(job)
         if status == 429:
             self.send_header("Retry-After", "1")
         self.end_headers()
@@ -608,7 +701,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
-            self.send_header("X-Request-ID", job.id)
+            self._submission_headers(job)
             self.end_headers()
             self._sse_data(chunk(dict(role="assistant", content="")))
 
@@ -642,7 +735,7 @@ class ChatHandler(BaseHTTPRequestHandler):
             if started:
                 self._sse_data(dict(error=dict(job.response["error"], code=job.status)))
             else:
-                self._reply(job.status, job.response, job.id)
+                self._reply(job.status, job.response, job)
             return
         if not started:
             start()
@@ -675,9 +768,11 @@ class ChatHandler(BaseHTTPRequestHandler):
             return self._reply(200, dict(object="list", data=[dict(id=service.model_name, object="model", owned_by="weaveinfer")]))
         if self.command == "DELETE" and self.path.startswith("/v1/requests/"):
             request_id = self.path[len("/v1/requests/"):]
-            if not service.cancel(request_id):
-                raise HTTPError(404, "request not active or queued")
-            return self._reply(202, dict(id=request_id, cancellation_requested=True))
+            keys = self.headers.get_all("X-Submission-ID", [])
+            if len(keys) > 1:
+                raise HTTPError(400, "only one X-Submission-ID is allowed")
+            status, body = service.cancel_submission(request_id, keys[0] if keys else None)
+            return self._reply(status, body)
         if self.command != "POST" or self.path != "/v1/chat/completions":
             raise HTTPError(404, "unknown endpoint")
         lengths = self.headers.get_all("Content-Length", [])
@@ -704,11 +799,22 @@ class ChatHandler(BaseHTTPRequestHandler):
             payload = json.loads(raw, object_pairs_hook=pairs)
         except (ValueError, UnicodeError, RecursionError) as error:
             raise HTTPError(400, "invalid JSON body") from error
+        receipts = self.headers.get_all("X-Request-Receipt", [])
+        if receipts and (receipts != ["1"] or self.request_version != "HTTP/1.1"):
+            raise HTTPError(400, "early receipt requires HTTP/1.1 and X-Request-Receipt: 1")
+        if "X-Submission-ID" in self.headers or len(self.headers.get_all("X-Request-ID", [])) > 1:
+            raise HTTPError(400, "only one external X-Request-ID may be specified")
         request_id = self.headers.get("X-Request-ID")
         job = service.submit(payload, request_id, authorization=self.headers.get_all("Authorization", []))
         try:
             if service._direct:
                 self.server.release_input(self.connection)
+            if receipts:
+                # 仅按需发送中间回执，在排队期间即可精确取消。最终 HTTP 状态仍由生成结果决定。
+                self.send_response_only(102, "Processing")
+                self._submission_headers(job)
+                self.end_headers()
+                self.wfile.flush()
             if payload.get("stream"):
                 return self._stream_reply(service, job)
             while not job.done.wait(0.05):
@@ -717,7 +823,7 @@ class ChatHandler(BaseHTTPRequestHandler):
                     return
                 if time.monotonic() >= job.deadline:
                     service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
-            self._reply(job.status, job.response, job.id)
+            self._reply(job.status, job.response, job)
         finally:
             if not job.done.is_set():
                 service.cancel(job.id, 499, "client disconnected", expected_job=job)
@@ -841,7 +947,7 @@ def main():
     parser.add_argument("--model-name", default="qwen3")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
-    parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
@@ -854,6 +960,10 @@ def main():
     parser.add_argument("--session-timeout", type=float, default=180)
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
+    if args.devices is None:
+        if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+            parser.error("Qwen3.5 requires explicit --devices")
+        args.devices = "0,1"
     if (not 0 <= args.port <= 65535 or args.queue_size < 1 or not args.model_name or
             (args.max_inflight_requests is not None and args.max_inflight_requests < 1) or
             not math.isfinite(args.request_timeout) or not math.isfinite(args.session_timeout) or

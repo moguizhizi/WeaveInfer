@@ -134,8 +134,8 @@ public:
         }
     }
 
-    /** 准入或撤销时同步移除全部排队索引，保护至此解除。 */
-    void Remove(AdmissionTicket &ticket, Clock::time_point now) {
+    /** 准入或撤销时同步移除排队索引。返回此前是否持有等待保护，便于准入未执行时恢复。 */
+    bool Remove(AdmissionTicket &ticket, Clock::time_point now) {
         const auto rank = ranked.find({ticket.priority, ticket.order});
         const auto age = ages.find({ticket.since, ticket.order});
         if (now < ticket.since || rank == ranked.end() || age == ages.end())
@@ -145,7 +145,20 @@ public:
         ranked.erase(rank);
         ages.erase(age);
         ticket.elapsed = now - ticket.since;
-        if (protectedOrder == ticket.order) protectedOrder = 0;
+        if (protectedOrder != ticket.order) return false;
+        protectedOrder = 0;
+        return true;
+    }
+
+    /**
+     * 首次申请明确未占槽时撤销本次出队，保留等待原点、时限和已取得的保护。
+     * @param ticket 原始登记记录，优先级与序号均不变。
+     * @param removed 移出索引的时刻。使用同一时刻复原，预检期间继续累计等待。
+     * @param protectedBefore 原请求是否已持有等待保护。
+     */
+    void Restore(AdmissionTicket &ticket, Clock::time_point removed, bool protectedBefore) {
+        Insert(ticket, removed);
+        if (protectedBefore) protectedOrder = ticket.order;
     }
 
     /**
@@ -153,10 +166,12 @@ public:
      * @param now 取自单调时钟的本轮准入时刻。
      * @param remaining 返回扣除已规划用量和运行中请求增长后的当前可用量。
      * @param minimum 根据请求计算首个合法块的最低需求，不含本轮之后的输出。
-     * @param admit 在给定余量内扣账并移除本请求。返回 false 表示遇到取消等事件，本轮停止接纳。
+     * @param admit 在给定余量内扣账并移除本请求。允许等待期间移除其他排队项，返回 false 停止接纳。
+     * @param cutoff 本轮开始时的末尾登记序号。交接期间新到的请求留到下一轮。
      */
     template<class Remaining, class Minimum, class Admit>
-    void Scan(Clock::time_point now, Remaining remaining, Minimum minimum, Admit admit) {
+    void Scan(Clock::time_point now, Remaining remaining, Minimum minimum, Admit admit,
+              uint64_t cutoff = UINT64_MAX) {
         if (ages.empty()) return;
         RefreshProtection(now);
 
@@ -165,23 +180,31 @@ public:
             const auto need = minimum(protectedOrder);
             const auto room = remaining();
             if (!room.Fits(need)) held = need;
-            else if (!admit(protectedOrder, room)) return;
+            else if (!admit(protectedOrder, room) || protectedOrder) return;
         }
 
         bool blocked = false;
         uint32_t left = policy.lookahead;
         for (auto it = ranked.begin(); it != ranked.end() && (!blocked || left);) {
-            const auto order = (it++)->second;
-            if (order == protectedOrder) continue;
+            const auto order = it->second;
+            if (order == protectedOrder || order > cutoff) {
+                ++it;
+                continue;
+            }
             if (blocked) --left;
             auto room = remaining();
             room.Withhold(held);
             if (!room.slots || !room.tokens) break;
             if (!room.Fits(minimum(order))) {
                 blocked = true;
+                ++it;
                 continue;
             }
-            if (!admit(order, room)) break;
+            // 等待初始化回执时，下一个排队项也可能被取消。不得跨回调保存可失效的后继迭代器。
+            const auto key = *it;
+            const auto original = protectedOrder;
+            if (!admit(order, room) || protectedOrder != original) break;
+            it = ranked.upper_bound(key);
         }
     }
 };

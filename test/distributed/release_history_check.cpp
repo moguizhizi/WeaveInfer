@@ -1,0 +1,151 @@
+// 主机检查直接调用 Worker 回执索引和活动上下文核销逻辑，不创建设备上下文。
+#include "distributed/executor_batch.h"
+#include "distributed/release_history.h"
+
+#include <iostream>
+
+namespace {
+using namespace weaveinfer::distributed;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+constexpr RequestKey first{{11}, 1};
+constexpr RequestKey next{{11}, 2};
+constexpr RequestKey other{{12}, 1};
+
+/** 检查实际索引和回执内容，失败时中止当前独立场景。 */
+void Check(bool ok, const char *reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+
+/** 构造已核验的上下文和共享引用，保留原卡报告的直接可用页数。 */
+ReleaseInfo Info(RequestKey key, uint64_t id = 7) {
+    return ReleaseInfo{key, {{"context", id}}, {{"prefix", 5}}, 2, 17};
+}
+
+/** 只读观察到期结果。没有新建、归还或手工扫表动作。 */
+void AwaitExpiry(const ReleaseHistory &history, RequestKey key, Clock::time_point deadline) {
+    while (history.Find(key)) {
+        Check(Clock::now() < deadline, "idle expiration stalled");
+        std::this_thread::sleep_for(5ms);
+    }
+}
+
+/** 检查到期时刻及保留期内其他请求的独立清理，输出真实经过的毫秒数。 */
+void Timed(const std::string &mode) {
+    const auto limit = mode == "candidate" ? std::chrono::milliseconds(kReleaseHistoryMs) : 200ms;
+    ReleaseHistory history(limit);
+    const auto start = Clock::now();
+    const auto end = start + limit + 3s;
+    Check(history.Remember(Info(first)), "first confirmation");
+    if (mode == "pinned" || mode == "reload") {
+        {
+            auto pin = history.Find(first);
+            auto second = history.Find(first);
+            Check(pin && second && history.Remember(Info(other)), "borrow confirmations");
+            AwaitExpiry(history, other, end);
+            Check(history.Find(first) && pin->info.readyPages == 17, "lost in-flight record");
+            if (mode == "reload") {
+                history.Clear();
+                Check(!history.Find(first) && history.Remember(Info(first, 10)), "reload confirmation");
+                Check(second->info.returned.front().id == 7, "borrowed record changed");
+            }
+        }
+        if (mode == "reload") {
+            auto after = history.Find(first);
+            Check(after && after->info.returned.front().id == 10, "old borrower removed new record");
+        } else {
+            Check(!history.Find(first), "expired borrower retained");
+        }
+    } else {
+        if (mode == "candidate") {
+            std::this_thread::sleep_until(start + 30s);
+            Check(bool(history.Find(first)), "retry window cut short");
+        }
+        AwaitExpiry(history, first, end);
+        Check(!history.AlreadyReleased(first), "stale admission index");
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+    Check(elapsed >= limit && elapsed < limit + 3s, "wrong expiration time");
+    std::cout << ",\"elapsed_ms\":" << elapsed.count();
+}
+
+/** 通过正式收尾检查模拟旧回执到达，此时活动表已换代或复用了相同编号。 */
+void Owner(RequestKey current) {
+    ReleaseHistory history(100ms);
+    Check(history.Remember(Info(first)), "original confirmation");
+    sync_worker::ActiveRequests active;
+    active[current.uuid].begin = BeginInfo{current, 7, 0, {}, false, "context"};
+    {
+        auto saved = history.Find(first);
+        Check(saved && !sync_worker::ConfirmRelease(active, first, saved->info), "removed new owner");
+    }
+    AwaitExpiry(history, first, Clock::now() + 3s);
+    Check(!history.Find(first) && !sync_worker::ConfirmRelease(active, first, Info(first)), "stale replay");
+    Check(active.size() == 1 && active.at(current.uuid).begin.key == current, "changed active identity");
+    Check(sync_worker::ConfirmRelease(active, current, Info(current)) && active.empty(), "lost valid owner");
+}
+
+/** 核对保留期内的身份、快照、访问和销毁行为。 */
+void Inspect(const std::string &mode) {
+    if (mode == "shutdown") {
+        const auto start = Clock::now();
+        auto owner = std::make_unique<ReleaseHistory>();
+        Check(owner->Remember(Info(first)), "original record");
+        auto saved = owner->Find(first);
+        owner.reset();
+        Check(Clock::now() - start < 3s && saved && saved->info.key == first, "shutdown held by timer");
+        return;
+    }
+    ReleaseHistory history;
+    if (mode == "invalid") {
+        Check(!history.Remember(Info({{}, 1})) && !history.Remember(Info({first.uuid, 0})) &&
+              !history.Remember(ReleaseInfo{first, {}, {}}), "invalid identity accepted");
+        return;
+    }
+    auto data = Info(first);
+    Check(history.Remember(data, ReleasePoint{4, 3}), "missing original");
+    if (mode == "worker") {
+        ReleaseHistory peer;
+        Check(!peer.Find(first) && peer.Remember(Info(first, 9)), "cross-worker record");
+        auto a = history.Find(first);
+        auto b = peer.Find(first);
+        Check(a && b && a->info.returned.front().id == 7 && b->info.returned.front().id == 9, "aliased worker");
+    } else if (mode == "immutable") {
+        data.detached.clear();
+        data.readyPages = 30;
+        Check(!history.Remember(data), "overwrote confirmation");
+        auto found = history.Find(first);
+        Check(found && found->info.sharedPages == 2 && found->info.readyPages == 17 &&
+              found->info.detached.size() == 1 && found->info.detached.front().id == 5 &&
+              found->preempt && *found->preempt == ReleasePoint{4, 3}, "mutable receipt");
+    } else if (mode == "generation") {
+        Check(history.AlreadyReleased(first) && !history.AlreadyReleased(next) &&
+              !history.AlreadyReleased(other) && !history.Find(next), "incorrect admission");
+        Check(history.Remember(Info(next, 8)) && history.Remember(Info(other, 9)), "new confirmation");
+        auto old = history.Find(first);
+        auto current = history.Find(next);
+        Check(old && current && old->info.returned.front().id == 7 &&
+              current->info.returned.front().id == 8 && !current->preempt, "wrong replay");
+    } else {
+        throw std::runtime_error("unknown history case");
+    }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+    try {
+        Check(argc == 2, "expected scenario");
+        const std::string mode = argv[1];
+        std::cout << "{\"backend\":\"process/release-history\"";
+        if (mode == "idle" || mode == "pinned" || mode == "reload" || mode == "candidate") Timed(mode);
+        else if (mode == "reuse") Owner(other);
+        else if (mode == "new_generation") Owner(next);
+        else Inspect(mode);
+        std::cout << ",\"status\":\"PASS\"}\n";
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << e.what() << '\n';
+        std::cout << ",\"status\":\"FAIL\"}\n";
+        return 1;
+    }
+}

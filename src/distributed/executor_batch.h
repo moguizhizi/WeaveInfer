@@ -2,6 +2,7 @@
 
 #include "distributed/executor_command.h"
 #include "distributed/process_sampling.h"
+#include "distributed/vocabulary.h"
 #include "executor_result.h"
 
 #include <algorithm>
@@ -18,7 +19,7 @@ struct ActiveRequest {
     uint32_t resultSlot{UINT32_MAX}; ///< 本代独占的设备采样槽，归还确认后可复用。未绑定时禁止计算。
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
-    std::optional<RequestSamplingStream> random{}; ///< 正温度按原种子和已接受步数重建。只在实际采样时推进。
+    std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -38,6 +39,77 @@ inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
     }
 
     return uint32_t(std::find(used.begin(), used.begin() + capacity, false) - used.begin());
+}
+
+/**
+ * 按原始申请核对完成结果，完整恢复证明到达后才发布新上下文或替换前缀重试记录。
+ * @param active 本卡活动请求表，仅在核对完成时更新。
+ * @param model 当前模型的词表与本卡容量。
+ * @param cmd 提交时固定的请求标识、恢复预算与采样参数。
+ * @param slot 初始化前选定的本卡采样槽号。
+ * @param info 执行器完成后返回的实际占用及进度。
+ * @param draw 仅本卡负责非贪心抽样时建立请求的随机流。
+ * @return 本卡完整回执。身份、活动记录或资源不一致时隔离。
+ */
+inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model, ExecutorCommand &cmd,
+                                 uint32_t slot, BeginInfo info, bool draw) {
+    ExecutorReply reply{model.vocabSize};
+    if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
+        info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
+        info.usage.pages != info.restoredTokens / 128 || info.usage.slots != 1 || info.cancelled)
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "unexpected initialized context", cmd.key});
+    if (info.sharedPages > info.usage.pages || info.usage.pages - info.sharedPages > cmd.restorePages)
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "unexpected prefix page usage", cmd.key});
+    if (info.declinedPrefix && (info.declinedPrefix > cmd.restoreLimit ||
+        info.declinedPrefix % 128 || info.restoredTokens || info.usage.bytes))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "unconfirmed prefix rollback", cmd.key});
+    if (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+        uint64_t(*info.readyPages) + info.usage.pages > model.capacity.pages))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               "invalid post-restore KV capacity", cmd.key});
+    reply.declinedPrefix = info.declinedPrefix;
+    reply.readyPages = info.readyPages;
+    reply.computed = info.restoredTokens;
+    reply.sharedPages = info.sharedPages;
+    if (info.sharedPages) {
+        const auto source = active.find(info.sharedWith.uuid);
+        if (source == active.end() || !(source->second.begin.key == info.sharedWith) ||
+            info.sharedPages > source->second.computed / 128)
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                   "unknown shared prefix source", cmd.key});
+        reply.sharedWith.push_back(info.sharedWith);
+    } else if (!(info.sharedWith == RequestKey{})) {
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "unexpected shared prefix source", cmd.key});
+    }
+    reply.usage = info.usage;
+
+    if (cmd.retryPrefix) {
+        // 本次尚未进行任何前向，保留原槽位、停止条件、已接受步数和随机流。
+        const auto current = active.find(cmd.key.uuid);
+        if (current == active.end() || !(current->second.begin.key == cmd.key) ||
+            current->second.resultSlot != slot || current->second.sample ||
+            current->second.computed != current->second.begin.restoredTokens ||
+            cmd.retryPrefix != (current->second.begin.declinedPrefix ? current->second.begin.declinedPrefix :
+                                                                      current->second.begin.restoredTokens))
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                                   "stale prefix completion", cmd.key});
+        current->second.begin = std::move(info);
+        current->second.computed = reply.computed;
+        return reply;
+    }
+    ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
+                                       std::move(cmd.guard), cmd.sampling};
+    if (draw)
+        request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
+    if (slot >= model.capacity.slots || slot != FirstFreeSlot(active, model.capacity.slots) ||
+        !active.emplace(cmd.key.uuid, std::move(request)).second)
+        throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Worker,
+                               "stale request completion", cmd.key});
+    return reply;
 }
 
 /**
@@ -99,12 +171,53 @@ inline bool ConfirmRelease(ActiveRequests &active, const RequestKey &expected, c
 }
 
 /**
- * 独立提交一次抢占释放。旧代或已移除的请求只能由执行器的历史回执证明已释放。
- * @param active 本卡活动上下文，核对成功前不撤销本代引用。
- * @param executor 当前 Worker 绑定的执行器，负责确认最后访问并归还本代分配。
- * @param release 已经解码的请求身份及暂停进度，不能夹带前向或采样。
+ * Worker 控制线程独占的一次普通归还。只有完成句柄交付有效回执后才能核销活动表，
+ * 进行中时仍保留原上下文和采样槽。句柄借用的模型实例必须晚于本对象销毁。
  */
-inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, const AllocationRelease &release) {
+class ReleaseWatch {
+    ExecutorCommand command;            ///< 原始归还操作、请求 UUID 和代次，保留至最终回执编码。
+    Completion<ReleaseInfo> operation;  ///< 执行器只调用一次，后续仅非阻塞检查同一句柄。
+
+public:
+    ReleaseWatch(ExecutorCommand original, Completion<ReleaseInfo> pending)
+        : command(std::move(original)), operation(std::move(pending)) {
+        if (command.op != ExecutorOp::EndRequest) throw std::logic_error("expected normal release");
+    }
+
+    /** 借用原始命令生成最终应答，不允许补发改写请求身份或原因。 */
+    const ExecutorCommand &Command() const { return command; }
+
+    /** 禁止在归还期间复用该请求的行或开始新代次。 */
+    bool Owns(const RequestKey &request) const { return command.key.uuid == request.uuid; }
+
+    /**
+     * 核对实际归还的使用权，重复确认不再次报告共享页变化。
+     * @param active 本卡活动记录，完成前绝不撤销。
+     * @param vocab 已加载模型的完整词表大小。
+     * @return 尚未完成时为空。回执冲突或执行器失败时抛异常并保留活动记录。
+     */
+    std::optional<ExecutorReply> Poll(ActiveRequests &active, uint32_t vocab) {
+        auto result = operation.TryTake();
+        if (!result) return std::nullopt;
+        auto receipt = Require(std::move(*result));
+        ExecutorReply reply{vocab};
+        if (ConfirmRelease(active, command.key, receipt)) {
+            reply.sharedPages = receipt.sharedPages;
+            reply.readyPages = receipt.readyPages;
+        }
+        return reply;
+    }
+};
+
+/**
+ * 提交一次抢占释放，独立于普通回收。原代的槽位须保留到完成回执通过校验。
+ * @param active 当前 Worker 的活动表，旧代请求由执行器核对历史回执。
+ * @param executor 当前模型的本卡实例。
+ * @param release 只携带原代次、计算和采样边界。
+ * @return 执行器接受的提交。提交前拒绝通过公共错误反馈。
+ */
+inline BatchSubmission SubmitPreempted(const ActiveRequests &active, IModelExecutor &executor,
+                                        const AllocationRelease &release) {
     const auto found = active.find(release.key.uuid);
     if (found != active.end()) {
         const auto &req = found->second;
@@ -116,11 +229,25 @@ inline void ReleasePreempted(ActiveRequests &active, IModelExecutor &executor, c
 
     BatchInput input;
     input.release = release;
-    auto submission = Require(executor.ExecuteBatch(std::move(input)));
-    auto report = Completed(submission.completion);
-    if (submission.logits || !report.items.empty() || !report.release)
+    return Require(executor.ExecuteBatch(std::move(input)));
+}
+
+/**
+ * 抢占释放完成时按原指令核对设备回执。仅首次核销可报告共享页和最新可用容量。
+ * @param active 本卡原始活动记录，校验失败时保留。
+ * @param key 提交时的请求与资源代次。
+ * @param report 仅允许包含释放结果。
+ * @param logits 释放操作不得混入采样行。
+ * @param reply 由 Worker 编码回传的本卡占用变化。
+ */
+inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const BatchReport &report,
+                            const std::optional<LogitsView> &logits, ExecutorReply &reply) {
+    if (logits || !report.items.empty() || !report.release || report.readyPages)
         throw std::runtime_error("missing or mixed preemption receipt");
-    ConfirmRelease(active, release.key, *report.release);
+    if (ConfirmRelease(active, key, *report.release)) {
+        reply.sharedPages = report.release->sharedPages;
+        reply.readyPages = report.release->readyPages;
+    }
 }
 
 /**
@@ -142,7 +269,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
         if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
-            !found->second.begin.context || cmd.start != found->second.computed)
+            !found->second.begin.context || found->second.begin.declinedPrefix || cmd.start != found->second.computed)
             throw std::runtime_error("invalid worker execution key or position");
 
         const auto &req = found->second;
@@ -155,6 +282,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
                 throw std::runtime_error("missing per-request decode token");
             item.decodeToken = results + req.resultSlot;
+            item.decodeId = req.sample;
         }
         batch.items.push_back(std::move(item));
         offset += cmd.count;
@@ -192,24 +320,35 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
  * @param submitted 保留的本轮批次快照，批内位置不得用于查找下一轮的请求。
  * @param report 按提交顺序返回的完成记录，整批消费一次。
- * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，词表从零开始。
- * @param vocab 本卡完整词表大小。
+ * @param logits 仅需采样的项占行，FP32 矩阵按物理跨度存放，有效列从本卡分片起点开始。
+ * @param vocab 本卡应返回的词表范围。回复和采样 ID 使用全局词表。
  * @param sample 接收批内序号、紧凑采样行号和暂存应答，返回实际采样 ID。
  * @return 按原计划排列的应答。异常时本次调用不提交任何主机进度。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
-                                       const std::optional<LogitsView> &logits, uint32_t vocab, Sample sample) {
+                                       const std::optional<LogitsView> &logits,
+                                       const VocabularyShard &vocab, Sample sample) {
     const auto &items = submitted.items;
-    const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
-        return item.sampleStep.has_value();
-    }));
-    if (submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
-        report.items.size() != items.size() ||
+    // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
+    size_t rows = 0;
+    if (report.items.size() != items.size()) throw std::runtime_error("unexpected completed batch");
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &item = items[i];
+        if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
+            if (!submitted.allowInputRejection || items.size() < 2 || !error->inputRejected ||
+                item.phase != Phase::Prefill || error->code != ExecutorCode::INVALID_ARGUMENT ||
+                error->scope != ErrorScope::Request || !error->key || !(*error->key == item.key) ||
+                !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
+                error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
+                throw ExecutorFailure(*error);
+        } else if (item.sampleStep) ++rows;
+    }
+    if (!vocab.Valid() || submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
         bool(logits) != bool(rows))
         throw std::runtime_error("unexpected completed batch");
-    if (logits && (!vocab || logits->rows.size() != rows || logits->vocabBegin || logits->vocabCount != vocab ||
-                   logits->stride < vocab || !logits->buffer.data ||
+    if (logits && (logits->rows.size() != rows || logits->vocabBegin != vocab.begin ||
+                   logits->vocabCount != vocab.count || logits->stride < vocab.count || !logits->buffer.data ||
                    logits->buffer.bytes < uint64_t(rows) * logits->stride * sizeof(float)))
         throw std::runtime_error("invalid batch logits");
 
@@ -225,7 +364,17 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     size_t row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
-        resolve(item);
+        const auto &req = *resolve(item);
+        if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
+            const auto &usage = req.begin.usage;
+            if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
+                error->usage->bytes != usage.bytes)
+                throw std::runtime_error("changed allocation on rejected input");
+            replies[i].rejectedInput = error->message;
+            replies[i].computed = item.start;
+            replies[i].vocab = vocab.total;
+            continue;
+        }
         const auto progress = Require(std::move(report.items[i].second));
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
@@ -238,15 +387,15 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
         replies[i].computed = item.start + item.count;
         replies[i].usage.pages = progress.allocated.pages;
-        replies[i].vocab = vocab;
+        replies[i].vocab = vocab.total;
     }
 
     if (logits && logits->buffer.wait) logits->buffer.wait();
     row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        if (!items[i].sampleStep) continue;
+        if (!items[i].sampleStep || !replies[i].rejectedInput.empty()) continue;
         replies[i].token = sample(i, row++, replies[i]);
-        if (replies[i].token >= vocab) throw std::runtime_error("invalid sampled token");
+        if (replies[i].token >= vocab.total) throw std::runtime_error("invalid sampled token");
     }
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。
@@ -260,6 +409,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         replies[i].usage.pages += pages;
     }
     for (size_t i = 0; i < items.size(); ++i) {
+        if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
@@ -268,6 +418,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             req.accepted = *items[i].sampleStep;
         }
     }
+    replies.back().readyPages = report.readyPages;
     return replies;
 }
 

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <poll.h>
@@ -29,7 +30,12 @@
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/executor_worker.h"
+#include "distributed/worker_collective.h"
+#include "tp_sum_trace.h"
+#include "weight_trace.h"
 #include "distributed/executor_protocol.h"
+#include "distributed/executor_failure.h"
+#include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/qwen3_executor.h"
 #endif
@@ -129,7 +135,14 @@ struct DeviceRuntime {
 #endif
     }
 
-    void Initialize(int world, int rank, const std::vector<uint8_t> &payload) {
+    /**
+     * 初始化本卡通信组并在发布就绪前核验实际成员。失败由协调器隔离本组。
+     * @param device 本进程绑定的逻辑设备号。
+     * @param world 协调器分配的组规模。
+     * @param rank 本卡在组内的编号。
+     * @param payload 本组唯一 NCCL 标识，纯控制模式必须为空。
+     */
+    void Initialize(int device, int world, int rank, const std::vector<uint8_t> &payload) {
         if (controlOnly) {
             if (!payload.empty()) {
                 throw std::runtime_error("control-only initialization must have empty payload");
@@ -143,7 +156,16 @@ struct DeviceRuntime {
         ncclUniqueId id;
         memcpy(&id, payload.data(), sizeof(id));
         CheckNccl(ncclCommInitRank(&comm, world, id, rank));
+        if (!comm) throw std::runtime_error("missing worker communicator");
+        weaveinfer::distributed::WorkerCollective(device, rank, world, comm);
+        CheckHealth();
         allReduce = std::make_unique<weaveinfer::distributed::ProcessAllReduce>(stream, comm, customAllReduce);
+        CheckHealth();
+
+        const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+        if (trace && std::string(trace) == "1")
+            weaveinfer::WriteWeightTrace("[worker-comm] ready rank=%d world=%d device=%d pid=%d\n",
+                                         rank, world, device, int(getpid()));
 #endif
     }
 
@@ -160,11 +182,32 @@ struct DeviceRuntime {
         float *data = nullptr;
         CheckCuda(cudaMalloc(reinterpret_cast<void**>(&data), values.size() * sizeof(float)));
         CheckCuda(cudaMemcpyAsync(data, values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+        // 仅固定输入的通信自检使用。第二张卡等到协调器关闭入口，第一张卡须已提交真实规约。
+        const char *gate = std::getenv("WEAVEINFER_TEST_DRAIN_DIR");
+        const bool probe = gate && *gate && salt == 17 && count == 257;
+        if (probe && rank == 1) {
+            const auto deadline = Clock::now() + std::chrono::seconds(10);
+            while (!std::filesystem::exists(std::filesystem::path(gate) / "closing")) {
+                if (Clock::now() >= deadline) throw std::runtime_error("shutdown probe gate timed out");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         allReduce->Sum(data, count);
+        if (probe && rank == 0 && !std::filesystem::create_directory(std::filesystem::path(gate) / "submitted"))
+            throw std::runtime_error("stale shutdown probe");
         CheckCuda(cudaMemcpyAsync(values.data(), data, values.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CheckCuda(cudaStreamSynchronize(stream));
         CheckCuda(cudaFree(data));
         CheckHealth();
+        if (probe) {
+            const auto info = allReduce->Info();
+            weaveinfer::WriteWeightTrace("[worker-close] sum rank=%d pid=%d custom=%d calls=%llu nccl=%llu
+",
+                rank, int(getpid()), int(info.active), static_cast<unsigned long long>(info.customCalls),
+                static_cast<unsigned long long>(info.ncclCalls));
+        }
+
         std::vector<uint8_t> result;
         for (float value : values) {
             uint32_t bits;
@@ -177,15 +220,34 @@ struct DeviceRuntime {
 #endif
     }
 
-    void Shutdown() {
+    /**
+     * 在最后一笔在途事务返回、公共执行器解除借用后销毁本卡通信资源。
+     * 任一步失败均由主循环上报错误，禁止回复正常关闭。
+     * @param rank 仅用于关联本次会话的关闭诊断。
+     */
+    void Shutdown(int rank) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         if (!controlOnly) {
-            UnloadWeights();
+            const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+            auto record = [&](const char *phase) {
+                if (trace && std::string(trace) == "1")
+                    weaveinfer::WriteWeightTrace("[worker-close] %s rank=%d pid=%d custom=%d
+",
+                                                 phase, rank, int(getpid()), int(customAllReduce));
+            };
+            CheckHealth();
             CheckCuda(cudaStreamSynchronize(stream));
+            UnloadWeights();
+            CheckHealth();
+            record("drained");
+
             allReduce->Close();
             allReduce.reset();
+            CheckHealth();
+            record("released");
             CheckNccl(ncclCommDestroy(comm));
             comm = nullptr;
+            record("destroyed");
             // 线程默认流由CUDA运行时管理，不调用cudaStreamDestroy。
             stream = nullptr;
         }
@@ -698,10 +760,26 @@ int main(int argc, char **argv) {
     const char *phase = "arguments";
     bool canReport = false;
     PendingReply previous;
+    // 故障隔离走 _exit，未完成的模型句柄和本卡资源不能在异常报告前因栈展开而释放。
+    DeviceRuntime runtime{};
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+    std::optional<weaveinfer::distributed::ExecutorWorker> executor;
+    std::optional<weaveinfer::distributed::WorkerSumTrace> sums;
+    std::optional<weaveinfer::distributed::ExecutorOrigin> execution;
+#endif
     try {
         std::map<std::string, uint64_t> args;
+        std::string modelType, modelDir;
         for (int i = 1; i < argc; i += 2) {
-            if (i + 1 >= argc || !args.emplace(argv[i], ParseUnsigned(argv[i + 1])).second) {
+            if (i + 1 >= argc) throw std::runtime_error("missing worker argument value");
+            const std::string key = argv[i];
+            if (key == "--startup-model-type" || key == "--startup-model-dir") {
+                auto &value = key == "--startup-model-type" ? modelType : modelDir;
+                if (!value.empty() || !argv[i + 1][0]) throw std::runtime_error("invalid worker startup argument");
+                value = argv[i + 1];
+                continue;
+            }
+            if (!args.emplace(key, ParseUnsigned(argv[i + 1])).second) {
                 throw std::runtime_error("invalid/duplicate worker arguments");
             }
         }
@@ -717,6 +795,9 @@ int main(int argc, char **argv) {
             args.at("--parent-pid") > INT_MAX || args.at("--session") == 0) {
             throw std::runtime_error("invalid worker identity");
         }
+        if (modelDir.empty() != modelType.empty() ||
+            (!modelDir.empty() && (modelDir.front() != '/' || args.at("--control-only"))))
+            throw std::runtime_error("invalid worker startup model");
         if (args.count("--batch-invariant") && (args.at("--batch-invariant") > 1 ||
             (args.at("--batch-invariant") && args.at("--control-only"))))
             throw std::runtime_error("invalid batch-invariant worker mode");
@@ -752,9 +833,11 @@ int main(int argc, char **argv) {
         }).detach();
         int world = static_cast<int>(args.at("--world-size"));
         int device = static_cast<int>(args.at("--device"));
-        DeviceRuntime runtime{args.at("--control-only") != 0, args.at("--cuda-graph") != 0,
-                              args.at("--custom-allreduce") != 0, args.at("--prefix-cache") != 0,
-                              args.count("--batch-invariant") && args.at("--batch-invariant") != 0};
+        runtime.controlOnly = args.at("--control-only") != 0;
+        runtime.cudaGraph = args.at("--cuda-graph") != 0;
+        runtime.customAllReduce = args.at("--custom-allreduce") != 0;
+        runtime.prefixCache = args.at("--prefix-cache") != 0;
+        runtime.batchInvariant = args.count("--batch-invariant") && args.at("--batch-invariant") != 0;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         for (const auto &name : {"--page-size", "--tokens"}) {
             if (args.count(name) && (!args.at(name) || args.at(name) > INT_MAX))
@@ -771,8 +854,17 @@ int main(int argc, char **argv) {
         phase = "device_bind";
         runtime.Bind(device);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        // 首个公共指令到达时通信组已初始化，执行器只借用当前 Worker 的句柄。
-        std::optional<weaveinfer::distributed::ExecutorWorker> executor;
+        if (const auto *root = std::getenv("WEAVEINFER_WORKER_SUM_TRACE_DIR"); root && *root) {
+            if (runtime.controlOnly || runtime.cudaGraph || world < 2)
+                throw std::invalid_argument("sum trace requires multi-GPU Eager");
+            const auto *mlp = std::getenv("WEAVEINFER_WORKER_MLP_TRACE");
+            const auto *norm = std::getenv("WEAVEINFER_WORKER_NORM_TRACE");
+            const auto *heads = std::getenv("WEAVEINFER_WORKER_HEAD_TRACE");
+            sums.emplace(root, mlp && std::string(mlp) == "1", norm && std::string(norm) == "1",
+                         heads && std::string(heads) == "1");
+        }
+        ControlReplay replay;
+        std::optional<DeferredRelease> deferred;
 #endif
 
         phase = "hello";
@@ -811,18 +903,48 @@ int main(int argc, char **argv) {
         // 同一 Begin 最多追加一帧，仅在下一条普通命令前接受相同序号的迟到取消。
         bool acceptCancel = false;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        std::shared_ptr<weaveinfer::distributed::ExecutorWorker::Startup> startup;
+        if (!modelType.empty()) {
+            phase = "prepare_weights";
+            startup = weaveinfer::distributed::ExecutorWorker::Prepare(
+                {modelDir, modelType, {device, uint32_t(rank), uint32_t(world)}});
+        }
         std::optional<Message> queued;
         bool allowAhead = false;
         uint32_t aheadCount = 0, revoked = 0;
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
         const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
+        // 归还可与独立批次同时在途。若归还失败，保留首发指令身份供终止路径编码。
+        auto advanceRelease = [&] {
+            const auto saved = execution;
+            const auto savedPhase = phase;
+            phase = "release_progress";
+            execution = weaveinfer::distributed::ExecutorOrigin{session, deferred->OriginalSequence(),
+                uint32_t(rank), weaveinfer::distributed::ExecutorOp::EndRequest};
+            if (auto result = executor->PollRelease()) {
+                const auto end = Clock::now() + std::chrono::seconds(10);
+                deferred->Finish(replay, *result, [&](const Message &reply) { Send(kWorkerFd, reply, end); });
+                deferred.reset();
+            }
+            execution = saved;
+            phase = savedPhase;
+            return !deferred;
+        };
 #endif
         while (true) {
             phase = "receive";
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            execution.reset();
+            if (deferred) {
+                Message ready{};
+                if (!ReceiveDuringRelease(kWorkerFd, ready, advanceRelease)) continue;
+                queued.emplace(std::move(ready));
+                execution.reset();
+            }
             auto message = queued ? std::move(*queued) : Receive(kWorkerFd, Deadline::max());
             queued.reset();
+            ExpandUnload(message);
             if (message.kind == Kind::CancelAhead) {
                 // 已开始计算的批次仍需完整返回，迟到通知不得撤销后面的同位置请求。
                 revoked = ReadRevocation(message, session, sequence, aheadCount, revoked);
@@ -863,25 +985,43 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unexpected worker command payload");
             }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            const bool retryControl = message.kind == Kind::ExecutorCommand && message.payload.size() >= 4 &&
+                                      Get32(message.payload, 0) == kRetryControl;
+            if (deferred && retryControl) {
+                deferred->Join(message);
+                continue;
+            }
+            if (deferred && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping)
+                throw std::runtime_error("control during pending release");
+            if (!retryControl && !deferred) replay.Clear();
             if (executor && executor->Loaded() && message.kind != Kind::ExecutorCommand && message.kind != Kind::Ping &&
                 message.kind != Kind::Shutdown)
                 throw std::runtime_error("legacy command while generic model loaded");
+            if (sums) sums->Begin(message);
 #endif
             switch (message.kind) {
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-                case Kind::ExecutorCommand:
-                    if (!initialized || runtime.controlOnly || world != 1 || rank != 0 || runtime.weights ||
+                case Kind::ExecutorCommand: {
+                    execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
+                        static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
+                    if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
                         runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
-                        runtime.batchInvariant || runtime.hierarchicalCache ||
+                        runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
-                                         runtime.comm);
-                    payload = executor->Dispatch(message.payload, [&] {
-                        // 只在普通批次前向提交后、采样前尝试取一次完整计划，不等半帧。
+                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup));
+                    if (retryControl) {
+                        payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
+                        response = Kind::ExecutorReply;
+                        break;
+                    }
+                    auto prefetch = [&] {
+                        if (deferred || queued) return;
+                        // 普通批次前向提交后、采样前最多取一条完整计划，不等半帧。
                         allowAhead = true;
                         Message next{};
                         if (!TryReceive(kWorkerFd, next)) return;
@@ -890,17 +1030,48 @@ int main(int argc, char **argv) {
                         queued = std::move(next);
                         if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
                             static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
-                    }, [&] {
+                    };
+                    auto cancellations = [&] {
                         Message notice{};
                         while (TryReceive(kWorkerFd, notice))
                             revoked = ReadRevocation(notice, session, sequence, aheadCount, revoked);
                         return revoked;
-                    });
+                    };
+                    if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::LoadModel ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::UnloadModel) {
+                        try {
+                            payload = executor->Dispatch(message.payload);
+                            response = Kind::ExecutorReply;
+                        } catch (const weaveinfer::distributed::ModelBusy &busy) {
+                            auto frame = EncodeModelBusy(busy, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
+                        } catch (const weaveinfer::distributed::BeginRejected &rejection) {
+                            auto frame = EncodeBeginRejection(rejection, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
+                        }
+                    } else {
+                        payload = executor->Dispatch(message.payload, prefetch, cancellations);
+                        response = Kind::ExecutorReply;
+                    }
+
+                    if (executor->PendingExecution()) {
+                        phase = "execution_progress";
+                        payload = weaveinfer::distributed::sync_worker::DriveExecution(
+                            kWorkerFd, previous, [&] { return executor->PollExecution(); }, [&] {
+                                if (deferred) advanceRelease();
+                                if (allowAhead && !queued) prefetch();
+                                // 已提交的行必须完成，迟到撤销只能影响上层采纳，不能修改提交映射。
+                                if (ahead) cancellations();
+                            });
+                    }
                     if (traceAhead && ahead)
                         std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
                             static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
-                    response = Kind::ExecutorReply;
                     break;
+                }
 #endif
                 case Kind::PDPrefill:
                     if (!initialized) throw std::runtime_error("PD Prefill before Initialize");
@@ -1023,7 +1194,14 @@ int main(int argc, char **argv) {
                     if (initialized || (!runtime.controlOnly && rank == 0 && !idCreated)) {
                         throw std::runtime_error("invalid Initialize state");
                     }
-                    runtime.Initialize(world, rank, message.payload);
+                    runtime.Initialize(device, world, rank, message.payload);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (startup) {
+                        const auto *trace = std::getenv("WEAVEINFER_WEIGHT_OFFLOAD_TRACE");
+                        if (trace && std::string(trace) == "1")
+                            weaveinfer::WriteWeightTrace("[weight-startup] rank=%d event=communicator\n", rank);
+                    }
+#endif
                     initialized = true;
                     response = Kind::Ready;
                     break;
@@ -1045,7 +1223,15 @@ int main(int argc, char **argv) {
                     if (!initialized) {
                         throw std::runtime_error("Shutdown before Initialize");
                     }
-                    runtime.Shutdown();
+                    phase = "shutdown";
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (sums) sums->Close();
+                    if (executor) {
+                        executor->Unload();
+                        executor.reset();
+                    }
+#endif
+                    runtime.Shutdown(rank);
                     Send(kWorkerFd, {Kind::Bye, session, sequence, {}}, Clock::now() + std::chrono::seconds(10));
                     _exit(0);
                 default:
@@ -1059,6 +1245,7 @@ int main(int argc, char **argv) {
                 std::chrono::milliseconds(Get32(message.payload, 4)) :
                 std::chrono::milliseconds(10000);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (sums) sums->Finish();
             // 每个 Rank 使用会话独占目录。原子替换避免服务读取部分计数。
             if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.metrics &&
                 runtime.layerExecutor && (message.kind == Kind::EndQwen3Request ||
@@ -1078,6 +1265,12 @@ int main(int argc, char **argv) {
             phase = "reply";
             const auto deadline = Clock::now() + responseTimeout;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (response == Kind::ExecutorReply && payload.empty()) {
+                if (deferred || previous.Pending() || queued) throw std::logic_error("overlapping release");
+                deferred.emplace(message, retryControl);
+                Send(kWorkerFd, deferred->Progress(), deadline);
+                continue;
+            }
             if (allowAhead) {
                 const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
@@ -1116,10 +1309,24 @@ int main(int argc, char **argv) {
         // 旧帧尚未写完时，禁止把错误帧追加到半帧中。连接退出仍由协调器检测并隔离。
         if (canReport && !previous.Pending()) {
             try {
-                std::string reason = e.what();
-                reason.resize(std::min<size_t>(reason.size(), 4096));
-                Send(kWorkerFd, {Kind::Error, session, sequence, {reason.begin(), reason.end()}},
-                     Clock::now() + std::chrono::seconds(1));
+                const auto deadline = Clock::now() + std::chrono::seconds(1);
+                Message frame{Kind::Error, session, sequence, {}};
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                if (const auto *failure = dynamic_cast<const weaveinfer::distributed::ExecutorFailure *>(&e);
+                    execution && failure) {
+                    try {
+                        frame = EncodeExecutorFailure(failure->detail, *execution);
+                    } catch (const std::exception &) {
+                        // 无法形成可信的结构化错误时仍保留旧诊断，不得借机报告成功。
+                    }
+                }
+#endif
+                if (frame.kind == Kind::Error) {
+                    std::string reason = e.what();
+                    reason.resize(std::min<size_t>(reason.size(), 4096));
+                    frame.payload.assign(reason.begin(), reason.end());
+                }
+                Send(kWorkerFd, frame, deadline);
             } catch (...) {
             }
         }

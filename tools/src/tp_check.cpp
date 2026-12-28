@@ -1,8 +1,10 @@
 #include "distributed/process_group.h"
+#include "distributed/worker_recovery.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
 #include "tp_budget_check.h"
+#include "tp_preemption_check.h"
 #include "tp_ahead_check.h"
 #include "../../src/distributed/executor_protocol.h"
 
@@ -53,7 +55,7 @@ void RunWatchCase(ProcessGroupOptions options, const std::string &caseName, json
     Require(options.controlOnly && options.devices.size() == 2, "watch cases require control-only TP=2");
     const std::string mode = caseName.substr(6);
     const bool startup = mode.rfind("startup_", 0) == 0, stall = mode == "stall";
-    const bool shutdown = mode == "shutdown_order";
+    const bool shutdown = mode.rfind("shutdown_", 0) == 0;
     options.startupTimeoutMs = 30000;
     options.operationTimeoutMs = stall ? 1000 : 30000;
     options.shutdownTimeoutMs = 1000;
@@ -83,6 +85,17 @@ void RunWatchCase(ProcessGroupOptions options, const std::string &caseName, json
     if (shutdown) {
         Require(!rejected, "normal fixture failed before shutdown: " + group.LastError());
         group.Stop();
+        if (mode != "shutdown_order") {
+            const auto error = group.LastError();
+            report["observed_error"] = error;
+            Require(error.rfind("rank 1", 0) == 0 && error.find("timeout") == std::string::npos,
+                    "peer shutdown error lost behind partial Bye: " + error);
+            Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(), "shutdown leaked workers");
+            group.Stop();
+            Require(group.LastError() == error, "second Stop lost the original error");
+            report["workers_reaped"] = true;
+            return;
+        }
         Require(group.LastError().empty(), "normal peer exit was treated as a crash: " + group.LastError());
         group.Stop();
         // 验证上下文未持有上一次启动的失效句柄。
@@ -234,6 +247,8 @@ void CheckMonitorWork(ProcessGroup &group, const ProcessGroupOptions &options, j
     report["nccl_calls"] = static_cast<long long>(states.front().allReduce.ncclCalls);
 }
 
+void CheckIdleFailure(ProcessGroup &group, const ProcessWorkerInfo &victim, int signal, json11::Json::object &report);
+
 /**
  * 验证空闲退出唤醒、心跳及停止/重启生命周期，避免只验证操作中的退出监听。
  *
@@ -332,18 +347,17 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             RequireReaped(workers);
         } else {
             ProcessGroup survivor;
+            json11::Json::object peer;
             if (mode == "group_isolation") {
                 survivor.Start(options);
-                CheckMonitorWork(survivor, options, report);
+                CheckMonitorWork(survivor, options, peer);
+                report["healthy_workers"] = peer.at("workers");
             }
             const auto &victim = mode == "idle_exit_first" ? workers.front() : workers.back();
             report["fault_rank"] = victim.rank;
             auto started = Clock::now();
-            SignalWorker(victim, mode == "heartbeat_timeout" ? SIGSTOP : SIGKILL);
-            // 不发送前台命令：故障必须由后台监控独立发现。
-            while (group.State() == ProcessGroupState::Ready && Clock::now() - started < std::chrono::seconds(5)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
+            report["old_workers"] = report.at("workers");
+            CheckIdleFailure(group, victim, mode == "heartbeat_timeout" ? SIGSTOP : SIGKILL, report);
             double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
             report["failure_return_ms"] = elapsed;
             report["failure_phase"] = "idle_monitor";
@@ -363,19 +377,29 @@ void RunMonitorCase(ProcessGroupOptions options, const std::string &caseName, js
             try { group.Ping(); } catch (const std::exception &) { rejected = true; }
             Require(rejected, "failed group accepted a command");
             auto stopping = Clock::now();
-            group.Stop();
+            group.StopForRebuild();
             report["stop_return_ms"] = std::chrono::duration<double, std::milli>(Clock::now() - stopping).count();
             Require(report["stop_return_ms"].number_value() < 5000 && group.LastError() == error,
                     "failure cleanup hung or overwrote diagnostic");
             group.Stop();
             group.Start(options);
+            const auto signal = std::make_shared<SchedulerWake>();
+            auto fresh = std::make_shared<WorkerReceipt>(signal);
+            group.WatchFailure(fresh);
             CheckMonitorWork(group, options, report);
             workers = group.Workers();
             group.Stop();
+            {
+                std::unique_lock<std::mutex> lock(signal->mutex);
+                Require(!fresh->Ready(lock), "restart inherited old failure or clean stop triggered failure");
+            }
+            report["fresh_watch_clean"] = true;
             Require(group.LastError().empty(), "restart inherited failed monitor state");
             RequireReaped(workers);
             if (mode == "group_isolation") {
-                CheckMonitorWork(survivor, options, report);
+                CheckMonitorWork(survivor, options, peer);
+                Require(report.at("healthy_workers") == peer.at("workers"), "healthy group unexpectedly replaced");
+                report["healthy_after"] = peer.at("workers");
                 auto survivors = survivor.Workers();
                 survivor.Stop();
                 Require(survivor.LastError().empty(), "one group's failure affected another group");
@@ -525,6 +549,134 @@ struct SessionPair {
                 "session response truncated or reordered");
     }
 };
+
+/**
+ * 不发送任何客户端消息，由进程组故障直接唤醒正式服务读取路径，覆盖迟登记和重复登记。
+ * @param group 已完成启动的本地测试进程组。
+ * @param victim 目标进程身份，仅对当前测试创建的 Worker 注入故障。
+ * @param signal 退出信号或心跳超时场景使用的停止信号。
+ * @param report 记录服务线程观察到的故障，回收和重建结果由外层独立检查。
+ */
+void CheckIdleFailure(ProcessGroup &group, const ProcessWorkerInfo &victim, int signal, json11::Json::object &report) {
+    SessionPair pair(SOCK_STREAM);
+    ServiceIO socket(pair.fds[0], -1);
+    group.WatchFailure(socket.NewGroupWatch());
+    bool rejected = false;
+    try {
+        group.WatchFailure(std::make_shared<WorkerReceipt>(socket.Signal()));
+    } catch (const std::logic_error &) {
+        rejected = true;
+    }
+    Require(rejected, "second failure watch displaced existing reader");
+    rejected = false;
+    try {
+        socket.NewGroupWatch();
+    } catch (const std::logic_error &) {
+        rejected = true;
+    }
+    Require(rejected, "active reader lost its failure watch");
+
+    auto read = [&]() -> std::string {
+        json11::Json unused;
+        try {
+            socket.Read(unused);
+        } catch (const std::runtime_error &error) {
+            return error.what();
+        }
+        return {};
+    };
+
+    auto result = std::async(std::launch::async, read);
+    try {
+        SignalWorker(victim, signal);
+        Require(result.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                "idle reader did not wake after worker failure");
+    } catch (...) {
+        shutdown(pair.fds[1], SHUT_RDWR);
+        throw;
+    }
+    const auto reason = result.get();
+    Require(reason == "worker group failed while awaiting service request", "unexpected idle wake: " + reason);
+    report["service_woken"] = true;
+
+    auto late = socket.NewGroupWatch();
+    group.WatchFailure(late);
+    std::unique_lock<std::mutex> lock(socket.Signal()->mutex);
+    Require(late->Ready(lock), "late failure watch missed failed group");
+    report["late_watch_ready"] = true;
+}
+
+/**
+ * 在正式控制进程中验证有限重建、失败后的回收、重复故障和主动关停。
+ * @param options 使用本地两名控制 Worker，无需 GPU 或模型权重。
+ * @param name 决定加载确认时的故障注入点，实际握手和通信仍走 ProcessGroup。
+ * @param report 保留累计尝试、加载失败次数和成功次数，任一身份未回收时直接失败。
+ */
+void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11::Json::object &report) {
+    Require(options.controlOnly && options.devices.size() == 2, "rebuild cases require control-only TP2");
+    const bool abort = name == "rebuild_abort", exhaust = name == "rebuild_exhaust";
+    const bool repeat = name == "rebuild_repeat", retry = name == "rebuild_retry";
+    Require(abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
+            "unknown rebuild case");
+    const auto fds = OpenFdCount();
+    options.heartbeatIntervalMs = 60000;
+    ProcessGroup group;
+    group.Start(options);
+    WorkerRebuilds recovery(options, 2, 13);
+    int failed = 0, ready = 0, waits = 0;
+    auto members = group.Workers();
+    auto attempt = [&] {
+        recovery.Restore(group, [&](auto interval) {
+            Require(interval == std::chrono::milliseconds(13), "wrong rebuild interval");
+            RequireReaped(members);
+            ++waits;
+            return !abort;
+        }, [&] {
+            members = group.Workers();
+            Require(members.size() == 2, "partial worker group");
+            group.Ping();
+            if (exhaust || (retry && failed == 0)) throw std::runtime_error("injected load failure");
+        }, [&](uint32_t index, const std::string &reason) {
+            RequireReaped(members);
+            Require(index == uint32_t(failed + 1) && reason == "injected load failure" &&
+                    group.State() == ProcessGroupState::Stopped && group.Workers().empty(),
+                    "failed attempt not cleaned up");
+            ++failed;
+        });
+        group.Ping();
+        ++ready;
+    };
+
+    if (name == "rebuild_healthy") {
+        bool rejected = false;
+        try { attempt(); } catch (const std::logic_error &) { rejected = true; }
+        Require(rejected && group.State() == ProcessGroupState::Ready, "healthy group replaced");
+        group.Ping();
+    } else {
+        for (int i = 0; i < (repeat ? 3 : 1); ++i) {
+            CheckIdleFailure(group, members.at(1), SIGKILL, report);
+            std::string error;
+            try { attempt(); } catch (const std::runtime_error &e) { error = e.what(); }
+            if (exhaust || i == 2 || abort) {
+                Require(error.find(abort ? "session closed during worker recovery" :
+                        "worker rebuild attempts exhausted") == 0, "wrong recovery error: " + error);
+                Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(),
+                        "terminal failure retained group");
+                report["recovery_error"] = error;
+            } else {
+                Require(error.empty(), "rebuild failed: " + error);
+            }
+        }
+    }
+    group.Stop();
+    RequireReaped(members);
+    Require(OpenFdCount() == fds, "rebuild leaked descriptors");
+    report["attempts"] = int(recovery.Attempts());
+    report["waits"] = waits;
+    report["load_failures"] = failed;
+    report["ready_count"] = ready;
+    report["workers_reaped"] = true;
+}
 
 /**
  * 在 A 的计算或归还尚未确认时，要求控制线程独立接收并取消 B。
@@ -1296,12 +1448,771 @@ void CheckRoundStartup(const std::string &mode) {
 }
 
 /**
+ * 模拟多条 Worker 连接，用正式控制协议核对各卡资源。故障只发生在最后一张卡。
+ * @param cmd 协调器下发的非计算指令或抢占归还。
+ * @param local 各卡未注入故障时的基础回执。
+ * @param world 本副本卡数。
+ * @param fault 指定单一字段异常，空值表示完整确认。
+ * @return 正式汇总结果。缺帧、错代或残留占用必须由协议拒绝。
+ */
+ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &local, size_t world,
+                             const std::string &fault = "") {
+    std::vector<protocol::Message> messages;
+    for (size_t rank = 0; rank < world; ++rank) {
+        auto sent = cmd;
+        auto reply = local;
+        if (cmd.op == ExecutorOp::BeginRequest) reply.usage.bytes = 64 + rank;
+        if (rank + 1 == world) {
+            if (fault == "restore") {
+                reply.computed = 256;
+                reply.usage.pages = 2;
+            }
+            if (fault == "missing") break;
+            if (fault == "occupied") reply.usage.bytes = 1;
+            if (fault == "stale") --sent.key.generation;
+            if (fault == "point") ++sent.release.value().accepted;
+            if (fault == "vocab") ++reply.vocab;
+            if (fault == "slot") reply.usage.slots = 0;
+            if (fault == "sample") reply.token = 1;
+        }
+        messages.push_back({protocol::Kind::ExecutorReply, 11, 8, protocol::EncodeReply(sent, reply, rank)});
+    }
+    return protocol::DecodeGroupControlReply(cmd, messages, world);
+}
+
+/**
+ * 在四条套接字上执行正式恢复交换。前三张卡必须先收到可用批次，最后一张卡才会发出初始化回执。
+ * @param begin 由正式抢占后产生的第二代初始化指令。
+ * @param plans 前缀恢复期间只有独立任务，从零重算可带首块。
+ * @param mode 在恢复重试用例中指定需模拟的位置失效、通信错误或同批共享来源。
+ * @param mismatch 最后一个恢复位置与其余卡不一致。
+ * @param stale 最后一个批次回执沿用上一条指令的序号。
+ * @param report 保留在最后一张卡确认前收到任务的真实连接序号。
+ * @return 正式协议解码结果。任何等待顺序错误均在有界期限内失败。
+ */
+RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
+                                            const std::string &mode, bool mismatch, bool stale,
+                                            json11::Json::object &report) {
+    using namespace protocol;
+    using namespace std::chrono_literals;
+    std::vector<std::unique_ptr<SessionPair>> channels;
+    WaitContext watch;
+    watch.session = 11;
+    for (int i = 0; i < 4; ++i) {
+        channels.push_back(std::make_unique<SessionPair>(SOCK_STREAM | SOCK_NONBLOCK));
+        watch.workers.push_back({i, channels.back()->fds[0], -1, -1});
+    }
+
+    uint64_t sequence = 50;
+    const auto deadline = protocol::Clock::now() + 5s;
+    auto transaction = std::async(std::launch::async, [&] {
+        return ExchangeRestoreBatch(watch, sequence, 4s, begin, plans);
+    });
+    for (const auto &pair : channels) {
+        const auto message = Receive(pair->fds[1], deadline);
+        Validate(message, Kind::ExecutorCommand, watch.session, 51);
+        Require(message.payload == EncodeCommand(begin), "unexpected restore frame");
+    }
+
+    json11::Json::array early;
+    const bool restart = !begin.restoreLimit;
+    const bool retry = mode.rfind("tp_retry_", 0) == 0;
+    const std::vector<int> order = restart ? std::vector<int>{0, 3, 1, 2} : std::vector<int>{2, 0, 1, 3};
+    for (int rank : order) {
+        const int fd = channels[rank]->fds[1];
+        Message unsolicited{};
+        Require(!TryReceive(fd, unsolicited), "sent before local confirmation");
+        ExecutorReply local{64};
+        local.computed = restart ? 0 : (rank == order.back() && mismatch ? 256 : 512);
+        if (retry && rank == 1) {
+            local.declinedPrefix = local.computed;
+            local.computed = 0;
+        }
+        local.usage.pages = local.computed / 128;
+        local.usage.slots = 1;
+        Send(fd, {Kind::ExecutorReply, watch.session, 51, EncodeReply(begin, local, rank)}, deadline);
+
+        const auto message = Receive(fd, deadline);
+        Validate(message, Kind::ExecutorCommand, watch.session, 52);
+        Require(message.payload == EncodePlans(plans), "changed batch during readmission");
+        if (rank != order.back()) early.emplace_back(rank);
+        std::vector<ExecutorReply> completed;
+        for (const auto &plan : DecodePlans(message.payload)) {
+            ExecutorReply reply{64};
+            reply.computed = plan.start + plan.count;
+            reply.usage.slots = 1;
+            reply.usage.pages = (reply.computed + 127) / 128;
+            if (plan.step) reply.token = uint32_t(plan.key.uuid[0] >> 4) * 8 + plan.step;
+            completed.push_back(reply);
+        }
+        const uint64_t replySequence = rank == order.back() && stale ? 51 : 52;
+        Send(fd, {Kind::ExecutorReply, watch.session, replySequence, EncodePlanReplies(plans, completed, rank)},
+             deadline);
+    }
+    report["early_ranks"] = early;
+    json11::Json::array limits;
+    if (retry && !stale) {
+        // 独立批次不能再次出现。每张卡仅接收带相同代次的缩短指令，第二次故障换一张卡。
+        const bool twice = mode == "tp_retry_cold";
+        for (uint32_t i = 0; i < (twice ? 2u : 1u); ++i) {
+            const uint64_t serial = 53 + i;
+            const uint32_t position = i ? 256 : 512;
+            for (int rank : order) {
+                const auto fd = channels[rank]->fds[1];
+                const auto frame = Receive(fd, deadline);
+                Validate(frame, Kind::ExecutorCommand, watch.session, serial);
+                const auto next = DecodeCommand(frame.payload);
+                Require(next.op == ExecutorOp::BeginRequest && next.key == begin.key && next.prompt.empty() &&
+                        next.retryPrefix == position && next.restoreLimit == position - 128 &&
+                        next.restorePages == next.restoreLimit / 128, "invalid reduced restore frame");
+                if (rank == order.front()) {
+                    limits.emplace_back(int(next.restoreLimit));
+                    report["retry_limits"] = limits;
+                }
+
+                ExecutorReply local{64};
+                local.computed = i ? 0 : 256;
+                if (twice && !i && rank == 0) {
+                    local.declinedPrefix = 256;
+                    local.computed = 0;
+                }
+                if (mode == "tp_retry_mismatch" && rank == order.back()) local.computed = 128;
+                if (mode == "tp_retry_shared") {
+                    // 独立批次恰好发布本次领取的两页。控制端须先验证该批，再接受共享来源。
+                    local.sharedPages = 2;
+                    local.sharedWith = {plans.front().key};
+                }
+                local.usage = {local.computed / 128, 1, 0};
+                const bool wrong = mode == "tp_retry_stale" && rank == order.back();
+                Send(fd, {Kind::ExecutorReply, watch.session, wrong ? serial - 1 : serial,
+                          EncodeReply(next, local, rank)}, deadline);
+            }
+        }
+    }
+
+    auto drained = [&] {
+        Require(sequence == 52 + limits.size(), "wrong restore command sequence");
+        for (const auto &pair : channels) {
+            Message extra{};
+            Require(!TryReceive(pair->fds[1], extra), "duplicate batch after recovery");
+        }
+    };
+    RestoreBatchReply result;
+    try {
+        result = transaction.get();
+    } catch (...) {
+        drained();
+        throw;
+    }
+    drained();
+    Require(result.retried == retry, "incorrect retry marker");
+    return result;
+}
+
+/**
+ * 通过正式调度器将两个请求推进到跨页抢占，再延迟第二代的 TP4 初始化回执。
+ * 交接期间取消后继排队项、插入新请求、处理过期项，验证共同恢复与从零重算的下发时机。
+ * @param mode 覆盖正常恢复、两类请求的取消、超时、缺卡、恢复位置不一致和批次回执序号错误。
+ * @param report 只记录四卡主机协议和调度证据，不代表实际 NCCL 或模型计算。
+ */
+void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    constexpr size_t world = 4;
+    const bool restart = mode.rfind("tp_recompute_", 0) == 0;
+    const bool split = mode == "tp_recompute_split" || mode == "tp_recompute_split_cancel";
+    const bool retry = mode.rfind("tp_retry_", 0) == 0;
+    const bool shared = mode == "tp_retry_shared";
+    const bool failedRetry = mode == "tp_retry_mismatch" || mode == "tp_retry_stale";
+    const bool paired = retry || mode.rfind("deadline_restore_peer_", 0) == 0 || mode == "tp_recompute_peer";
+    const uint32_t boundary = restart ? 1024 : 512;
+    const uint32_t firstCount = split ? boundary - 1 : boundary + 1;
+    const auto restored = retry ? (mode == "tp_retry_cold" ? 0u : 256u) : boundary;
+    const bool cancelPeer = mode == "deadline_restore_peer_discard" || mode == "tp_retry_discard";
+    const bool stale = mode == "deadline_restore_peer_stale" || mode == "tp_recompute_stale" ||
+                       mode == "tp_retry_batch_stale";
+    const bool cancel = mode == "deadline_restore_cancel" || mode == "deadline_restore_peer_cancel" ||
+                        mode == "tp_recompute_cancel" || mode == "tp_recompute_split_cancel" || mode == "tp_retry_cancel";
+    const bool timeout = mode == "deadline_restore_timeout";
+    const bool missing = mode == "deadline_restore_missing";
+    const bool mismatch = mode == "deadline_restore_mismatch" || mode == "deadline_restore_peer_mismatch";
+    Require(mode == "deadline_restore_ok" || mode == "deadline_restore_peer_ok" || cancel || timeout ||
+            missing || mismatch || stale || cancelPeer || split || mode == "tp_recompute_ok" ||
+            mode == "tp_recompute_peer" || mode == "tp_retry_short" || mode == "tp_retry_cold" ||
+            shared || failedRetry, "unknown restore case");
+
+    std::map<uint32_t, uint64_t> allocations;
+    std::map<uint32_t, GenerationResult> results;
+    std::optional<ExecutorCommand> pending;
+    std::shared_ptr<WorkerReceipt> signal;
+    std::promise<ExecutorReply> response;
+    std::promise<RestoreBatchReply> combined;
+    std::vector<ExecutorCommand> dispatched;
+    bool interrupted = false, acknowledged = false, resumed = false, preempted = false;
+    auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
+    GenerationBackend backend;
+    backend.ranks = world;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{64};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 16;
+            reply.rankKVPages.assign(world, reply.kvPages);
+            return reply;
+        }
+        if (cmd.op == ExecutorOp::UnloadModel) {
+            Require(allocations.empty(), "unload before release");
+        } else {
+            const auto id = number(cmd);
+            Require(!pending && allocations.at(id) == cmd.key.generation, "unexpected control or premature release");
+            if (cmd.release) {
+                Require(!preempted && id == 2 && cmd.release->computed == boundary && cmd.release->accepted == 2,
+                        "unexpected preemption");
+                preempted = true;
+            } else Require(cmd.op == ExecutorOp::EndRequest, "synchronous begin");
+            if (shared && (id == 2 || id == 7) && allocations.count(7) && allocations.count(2))
+                reply.sharedPages = 2;
+            allocations.erase(id);
+        }
+        return ReplicaControl(cmd, reply, world);
+    };
+    backend.beginAsync = [&](const ExecutorCommand &cmd, auto receipt) {
+        Require(cmd.op == ExecutorOp::BeginRequest && !pending &&
+                allocations.emplace(number(cmd), cmd.key.generation).second, "overlapping initialization");
+        pending = cmd;
+        signal = std::move(receipt);
+        response = std::promise<ExecutorReply>();
+        return response.get_future();
+    };
+    if (paired || restart) {
+        backend.restoreBatchAsync = [&](const ExecutorCommand &cmd, const auto &plans, auto receipt) {
+            Require(!pending && dispatched.empty() && cmd.key.generation == 2 && number(cmd) == 2 &&
+                    allocations.emplace(2, 2).second, "unexpected paired initialization");
+            Require(plans.size() == size_t(paired) + size_t(restart), "wrong readmission batch size");
+            if (paired) Require(number(plans.front()) == 7 && plans.front().step == 1 && !plans.front().start &&
+                                plans.front().count == (shared ? 256u : 1u), "incorrect independent batch");
+            if (restart) {
+                const auto &first = plans.back();
+                Require(first.key == cmd.key && !first.start && first.phase == Phase::Prefill &&
+                        first.count == firstCount && first.step == (split ? 0u : 3u), "incorrect recompute input");
+                report["first_count"] = int(first.count);
+                report["first_step"] = int(first.step);
+            }
+            dispatched = plans;
+            pending = cmd;
+            signal = std::move(receipt);
+            return combined.get_future();
+        };
+    }
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        Require(!pending, "submitted before confirmation");
+        std::vector<ExecutorReply> replies;
+        for (const auto &cmd : plans) {
+            const auto id = number(cmd);
+            Require(allocations.at(id) == cmd.key.generation && id != 3 && id != 6 && id != 7, "invalid batch membership");
+            if (cmd.key.generation == 2) {
+                Require(id == 2 && acknowledged && !cancel && !timeout && !resumed && (!restart || split) &&
+                        cmd.start == (split ? firstCount : restored) && cmd.count == (split ? 2u : boundary + 1 - restored) &&
+                        cmd.step == 3, "invalid restored continuation");
+                resumed = true;
+                if (retry) report["resume_count"] = int(cmd.count);
+            }
+            ExecutorReply reply{64};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage.slots = 1;
+            reply.usage.pages = (reply.computed + 127) / 128;
+            if (cmd.step) reply.token = id * 8 + cmd.step;
+            replies.push_back(reply);
+        }
+        std::vector<protocol::Message> messages;
+        for (size_t rank = 0; rank < world; ++rank)
+            messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
+        return protocol::DecodeGroupPlanReplies(plans, messages, world);
+    };
+
+    std::optional<PrefixOptions> prefix;
+    if (!restart) prefix = PrefixOptions{256};
+    ProcessGeneration generation(std::move(backend), "host", "restore", split ? firstCount : 2048,
+                                 0.9, {3, 2048}, {paired}, prefix);
+    GenerationEvents events;
+    events.wake = std::make_shared<SchedulerWake>();
+    const auto due = timeout ? Clock::now() + std::chrono::seconds(1) : Clock::time_point::max();
+    auto enqueue = [&](uint32_t id) {
+        GenerationOptions options;
+        options.maxNewTokens = id <= 2 ? 3 : 1;
+        const auto deadline = id == 6 ? Clock::now() : id == 2 ? due : Clock::time_point::max();
+        const RequestPriority priority(id == 7 ? "-1" : "0");
+        const bool source = shared && id == 7;
+        const auto length = id == 1 ? 2047 - boundary : id == 2 ? boundary - 1 : source ? 256u : 1u;
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                           std::vector<uint32_t>(length, source ? 2u : id), options, priority, deadline);
+    };
+    events.cancelled = [&](uint32_t id) {
+        return interrupted && ((id == 2 && cancel) || (id == 7 && cancelPeer));
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(!allocations.count(id) && results.emplace(id, result).second, "duplicate or premature completion");
+        Require(error.empty() == (id != 3 && id != 6 && !(id == 2 && (timeout || cancel)) && !(id == 7 && cancelPeer)),
+                "wrong terminal error");
+        if (id == 3) Require(!acknowledged && !result.admitted && result.finishReason == "cancelled",
+                             "waiting cancellation did not precede handoff");
+        if (id == 6) Require(!acknowledged && !result.admitted && result.finishReason == "timeout",
+                             "waiting expiry blocked by initialization");
+    };
+    events.wait = [&](const WorkerReceipt &receipt, Clock::time_point deadline) {
+        Require(pending && signal.get() == &receipt, "wrong transaction");
+        const auto &cmd = *pending;
+        const bool restore = cmd.key.generation == 2;
+        if (restore && !interrupted) {
+            Require(preempted && number(cmd) == 2 && cmd.restoreLimit == (restart ? 0u : boundary) &&
+                    cmd.restorePages == (restart ? 0u : 4u) && cmd.prompt.size() == boundary + 1 &&
+                    cmd.prompt[boundary - 1] == 17 && cmd.prompt[boundary] == 18 && cmd.step == 2,
+                    "reentry lost request history");
+            Require(generation.CancelWaiting(3, &events) && results.count(3), "next waiting request not cancelled");
+            enqueue(5);
+            enqueue(6);
+            if (timeout) {
+                Require(deadline == due, "restore deadline lost");
+                std::this_thread::sleep_until(due);
+            }
+            interrupted = true;
+            return false;
+        }
+        if (restore) Require(results.count(6) && !results.count(2) && !resumed, "wrong delayed handoff");
+        if (restore && (paired || restart)) {
+            Require(!dispatched.empty(), "missing readmission batch");
+            try {
+                combined.set_value(CheckIndependentExchange(cmd, dispatched, mode, mismatch, stale, report));
+                acknowledged = true;
+            } catch (...) {
+                combined.set_exception(std::current_exception());
+            }
+            pending.reset();
+            signal->Publish();
+            return true;
+        }
+        ExecutorReply reply{64};
+        reply.usage.slots = 1;
+        if (restore) {
+            reply.computed = 512;
+            reply.usage.pages = 4;
+        }
+        try {
+            response.set_value(ReplicaControl(cmd, reply, world, restore && missing ? "missing" :
+                                              restore && mismatch ? "restore" : ""));
+            if (restore) acknowledged = true;
+        } catch (...) {
+            response.set_exception(std::current_exception());
+        }
+        pending.reset();
+        signal->Publish();
+        return true;
+    };
+
+    // 两请求首轮合计占 16 页，下一步恰好写满各自的尾页。再推进时两项均需新页。
+    enqueue(1);
+    enqueue(2);
+    for (int i = 0; i < 3; ++i) generation.Advance(events);
+    Require(preempted && results.at(1).tokenIds == std::vector<uint32_t>{9, 10, 11} &&
+            generation.NextWaiting() == 2, "expected preempted request");
+    // 让请求 7 在被抢占的请求前获得独立的输入、页和状态槽。
+    if (paired) enqueue(7);
+    enqueue(3);
+    enqueue(4);
+    bool budgetChecked = false;
+    events.budget = [&](BudgetPoint point, uint32_t id, AdmissionRoom room) {
+        if (point != BudgetPoint::Candidate || id != 4) return;
+        const bool stopped = cancel || timeout;
+        const uint32_t extra = paired ? 1 : 0;
+        const auto charged = restart ? firstCount : (stopped ? 0u : boundary + 1 - restored);
+        const auto pages = restart ? (firstCount + 127) / 128 : (stopped ? restored / 128 : 5u);
+        // 已共享的两页由独立请求首次领取，恢复不重复计费。
+        const auto peerTokens = shared ? 256u : extra;
+        const auto extraPages = shared ? 0u : extra;
+        if (retry) {
+            report["remaining_tokens"] = int(room.tokens);
+            report["remaining_pages"] = int(room.pages);
+        }
+        Require(acknowledged && room.slots == 2 - extra && room.stateSlots == 2 - extra &&
+                room.tokens == 2048 - charged - peerTokens && room.pages == 16 - pages - extraPages,
+                "unconfirmed resource reuse or incorrect token charge");
+        budgetChecked = true;
+    };
+    try {
+        generation.Advance(events);
+    } catch (const std::runtime_error &error) {
+        const std::string expected = stale && restart ? "rank 2: process TP session/sequence mismatch" :
+                                     (stale || mode == "tp_retry_stale") ? "rank 3: process TP session/sequence mismatch" :
+                                     missing ? "incomplete TP control replies" :
+                                               "rank=3 inconsistent TP control progress";
+        Require((missing || mismatch || stale || failedRetry) && error.what() == expected && interrupted && !acknowledged &&
+                !resumed && allocations.count(2) && !results.count(2) && !results.count(7), "unsafe partial recovery");
+        report["failure"] = error.what();
+        return;
+    }
+    Require(!missing && !mismatch && !stale && !failedRetry && interrupted && acknowledged && budgetChecked && results.count(4) &&
+            generation.NextWaiting() == 5 && !results.count(5), "unexpected admission during restore");
+    if (paired) {
+        const auto &peer = results.at(7);
+        Require(cancelPeer ? (peer.tokenIds.empty() && peer.finishReason == "cancelled") :
+                             (peer.tokenIds == std::vector<uint32_t>{57} && peer.finishReason == "length"),
+                "wrong independent completion");
+        report["peer_finish"] = peer.finishReason;
+    }
+    events.budget = {};
+    const bool stopped = cancel || timeout;
+    if (split && !stopped) Require(!results.count(2), "intermediate recompute sampled");
+    generation.Advance(events);
+    const auto &result = results.at(2);
+    const std::vector<uint32_t> expected = stopped ? std::vector<uint32_t>{17, 18} : std::vector<uint32_t>{17, 18, 19};
+    Require(resumed == (!stopped && (!restart || split)) && result.tokenIds == expected &&
+            result.restoredTokens == ((restart || stopped) ? 0u : restored)
+            && result.finishReason == (cancel ? "cancelled" : timeout ? "timeout" : "length"), "bad restore output");
+    generation.RequireIdle();
+    generation.Unload();
+    Require(results.at(4).tokenIds == std::vector<uint32_t>{33} && results.at(5).tokenIds == std::vector<uint32_t>{41},
+            "unrelated output lost");
+    report["restored_tokens"] = int(result.restoredTokens);
+    report["finish_reason"] = result.finishReason;
+    if (restart) {
+        report["tail_count"] = resumed ? 2 : 0;
+        report["output_count"] = int(result.tokenIds.size());
+    }
+    report["handoff_verified"] = true;
+}
+
+/**
+ * 检查重算首块的提交与完成边界。先完成一次分配和抢占，确保受测对象具有真实的新代次。
+ * @param mode 单项错误来源，覆盖待协商前缀、旧代次、错误起点、过早采样和未确认分配。
+ * @param report 记录首次拒绝的阶段及未被错误推进的计算位置。
+ */
+void CheckRecomputeGuard(const std::string &mode, json11::Json::object &report) {
+    RequestLifecycle request({1}, 4, 257);
+    request.Enqueue();
+    request.Admit();
+    const auto old = request.Key();
+    for (size_t rank = 0; rank < 4; ++rank) {
+        request.AllocationSubmitted(old, rank);
+        request.Allocated(old, rank);
+    }
+    request.Preempt(old);
+    request.GroupReleased(old);
+    request.Admit();
+
+    auto begin = PlanGenerationBegin(request, std::vector<uint32_t>(257, 1), {}, 259);
+    auto first = PlanGenerationStep(request, 128, false);
+    for (size_t rank = 0; rank < 4; ++rank) request.AllocationSubmitted(begin.key, rank);
+    if (mode == "tp_recompute_guard_pending") {
+        request.SubmittedRecompute(begin, first);
+        for (size_t rank : {0, 3, 1}) {
+            request.Allocated(begin.key, rank);
+            request.Execute(begin.key, rank, Phase::Prefill);
+        }
+        try {
+            request.ForwardCompleted(first, 128);
+            throw std::runtime_error("progress published before last allocation");
+        } catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "unconfirmed recompute allocation", "unexpected guard");
+        }
+        Require(request.Counts().planned == 128 && !request.Counts().computed, "unexpected pending progress");
+        request.Allocated(begin.key, 2);
+        request.Execute(begin.key, 2, Phase::Prefill);
+        Require(request.ForwardCompleted(first, 128), "confirmed progress lost");
+        report["rejected_at"] = "completion";
+    } else {
+        if (mode == "tp_recompute_guard_prefix") begin.restoreLimit = 128;
+        else if (mode == "tp_recompute_guard_generation") first.key = old;
+        else if (mode == "tp_recompute_guard_position") first.start = 1;
+        else if (mode == "tp_recompute_guard_sample") first.step = 1;
+        else throw std::invalid_argument("unknown recompute guard");
+        try {
+            request.SubmittedRecompute(begin, first);
+            throw std::runtime_error("unsafe early submission");
+        } catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "invalid pending recompute", "wrong submission guard");
+        }
+        Require(!request.Counts().planned && !request.HasPendingStep(), "rejected plan retained");
+        // 故意不给有效连接。协议若越过发送前校验，序号会被占用且收发失败。
+        protocol::WaitContext watch;
+        watch.workers.assign(4, protocol::WorkerWatch{0, -1, -1, -1});
+        uint64_t sequence = 50;
+        try {
+            protocol::ExchangeRestoreBatch(watch, sequence, std::chrono::milliseconds(20), begin, {first});
+            throw std::runtime_error("invalid batch sent");
+        } catch (const std::invalid_argument &error) {
+            Require(sequence == 50 && std::string(error.what()) == "invalid independent restore batch",
+                    "incorrect wire guard");
+        }
+        report["rejected_at"] = "submission";
+    }
+    report["computed"] = int(request.Counts().computed);
+}
+
+/**
+ * 单独检验错误回执和抢占后的生命周期。所有资源均为主机记录。
+ * @param mode 指定一种错误、重复确认或部分保留。
+ * @param world 参与卡数。
+ * @param report 只在核对异常来源后写入证据。
+ */
+void CheckReplicaControl(const std::string &mode, size_t world, json11::Json::object &report) {
+    RequestLifecycle request({1}, world, 3);
+    request.Enqueue();
+    const auto allocate = [&] {
+        request.Admit();
+        const auto key = request.Key();
+        for (size_t rank = 0; rank < world; ++rank) {
+            request.AllocationSubmitted(key, rank);
+            request.Allocated(key, rank);
+        }
+        return key;
+    };
+    auto key = allocate();
+    if (mode == "stale") {
+        request.Preempt(key);
+        ReplicaControl(request.PlanPreemptRelease(), ExecutorReply{32}, world);
+        request.GroupReleased(key);
+        key = allocate();
+        Require(key.generation == 2, "failed to create second generation");
+    }
+    request.Preempt(key);
+    if (mode == "retained") {
+        request.ConfirmRetained(key, world - 1, 0, 0);
+        try { request.PlanPreemptRelease(); }
+        catch (const std::logic_error &error) {
+            Require(std::string(error.what()) == "no complete preempted allocation to release", error.what());
+            report["retained"] = true;
+            return;
+        }
+        throw std::runtime_error("released retained resources");
+    }
+    auto cmd = request.PlanPreemptRelease();
+    ExecutorReply reply{32};
+    if (mode == "duplicate") {
+        ReplicaControl(cmd, reply, world);
+        request.GroupReleased(key);
+        request.GroupReleased(key);
+        request.Admit();
+        Require(request.Key().generation == 2 && request.CanInitialize(), "duplicate release changed allocation");
+        report["generation"] = int(request.Key().generation);
+        return;
+    }
+
+    const std::map<std::string, std::string> reasons{
+        {"missing", "incomplete TP control replies"}, {"stale", "executor reply identity mismatch"},
+        {"point", "allocation release progress mismatch"}, {"vocab", "inconsistent TP control progress"},
+        {"slot", "invalid executor progress or usage"}, {"sample", "invalid executor progress or usage"},
+        {"occupied", "invalid executor progress or usage"}, {"query", "expected group control command"}
+    };
+    const auto expected = reasons.at(mode);
+    if (mode == "slot") {
+        cmd = ExecutorCommand{ExecutorOp::BeginRequest, key};
+        reply.usage.slots = 1;
+    } else if (mode == "sample" || mode == "occupied") {
+        cmd = ExecutorCommand{ExecutorOp::EndRequest, key};
+        cmd.reason = FinishReason::LENGTH;
+    } else if (mode == "query") {
+        cmd = ExecutorCommand{ExecutorOp::QueryState, key};
+    }
+    try { ReplicaControl(cmd, reply, world, mode); }
+    catch (const std::exception &error) {
+        const auto prefix = mode == "missing" || mode == "query" ? std::string{} :
+                            "rank=" + std::to_string(world - 1) + " ";
+        Require(error.what() == prefix + expected, error.what());
+        if (mode == "query") {
+            Require(request.AllInUse() && request.Status() == RequestLifecycle::State::Waiting,
+                    "read-only query changed request");
+        } else {
+            request.GroupLost();
+            for (size_t rank = 0; rank < world; ++rank)
+                Require(request.ResourceAt(rank) == RequestLifecycle::Resource::Unknown, "released unknown resource");
+            Require(request.Status() == RequestLifecycle::State::Finishing, "premature completion");
+        }
+        report["failure"] = error.what();
+        return;
+    }
+    throw std::runtime_error("accepted malformed group control");
+}
+
+/**
+ * 用前后两组独立的主机回执驱动正式入队、组批、故障隔离和终态交付。
+ * @param mode 指定在分块输入、初始化、Decode 或清理发生的故障。
+ * @param report 保存新组准入顺序、输出和原请求的终止原因。没有真实设备或模型。
+ */
+void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) {
+    using Clock = AdmissionTicket::Clock;
+    const bool cleanup = mode == "handoff_cleanup";
+    const bool decode = mode == "handoff_decode";
+    const bool loading = mode == "handoff_stop_cancel" || mode == "handoff_stop_deadline";
+    const bool race = mode == "handoff_stop_race";
+    const bool cancel = mode == "handoff_cancel" || mode == "handoff_stop_cancel" || race;
+    const bool timeout = mode == "handoff_timeout" || mode == "handoff_stop_deadline";
+    const bool priority = mode == "handoff_priority";
+    const bool missing = mode == "handoff_unknown";
+    const bool begin = mode == "handoff_begin";
+    Require(cleanup || decode || cancel || timeout || priority || missing || begin || mode == "handoff_prefill",
+            "unknown request handoff");
+    const uint32_t length = cleanup || decode ? 1 : 5;
+    bool failed = false, replacing = false;
+    std::vector<uint32_t> admitted;
+    std::map<uint32_t, GenerationResult> results;
+    std::map<uint32_t, std::vector<uint32_t>> outputs;
+    std::map<uint32_t, std::string> errors;
+    const auto fail = [&] {
+        failed = true;
+        throw std::runtime_error("lost test group");
+    };
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 2;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{32};
+        if (cmd.op == ExecutorOp::LoadModel) reply.kvPages = 16;
+        else if (cmd.op == ExecutorOp::BeginRequest) {
+            if (!replacing && begin) fail();
+            const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+            Require(cmd.prompt == std::vector<uint32_t>(id == 1 ? length : 1, id) && !cmd.step,
+                    "restarted with stale history");
+            Require(cmd.key.generation == (replacing && id == 1 ? 2u : 1u), "wrong resource generation");
+            if (replacing) admitted.push_back(id);
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            if (cleanup && !replacing) fail();
+        } else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected control");
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &batch) {
+        Require(batch.size() == 1, "wrong handoff batch");
+        const auto &cmd = batch.front();
+        if (!replacing && cmd.start) fail();
+        const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+        if (replacing && !cmd.start) Require(admitted.back() == id, "missing new admission");
+        ExecutorReply reply{32};
+        reply.computed = cmd.start + cmd.count;
+        reply.usage.pages = (reply.computed + 1) / 2;
+        reply.usage.slots = 1;
+        if (cmd.step) reply.token = id + 8;
+        return std::vector<ExecutorReply>{reply};
+    };
+    GenerationEvents events;
+    events.groupFailed = [&] { return failed && !replacing; };
+    events.noOutput = [&](uint32_t id) { return !missing && outputs[id].empty(); };
+    events.cancelled = [&](uint32_t id) { return cancel && replacing && id == 1; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) { outputs[id].push_back(token); };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Require(replacing && results.emplace(id, result).second && outputs[id] == result.tokenIds,
+                "early, repeated or inconsistent delivery");
+        errors.emplace(id, error);
+    };
+
+    ProcessGeneration old(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});
+    const auto until = Clock::now() + std::chrono::milliseconds(100);
+    for (uint32_t id = 1; id <= 3; ++id) {
+        GenerationOptions options;
+        options.maxNewTokens = decode && id == 1 ? 3 : 1;
+        old.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                    std::vector<uint32_t>(id == 1 ? length : 1, id), options,
+                    RequestPriority(priority && id == 2 ? "1" : "0"),
+                    (timeout && id == 2) || (race && id == 1) ? until : Clock::time_point::max());
+    }
+    try {
+        for (int step = 0; step < 2; ++step) old.Advance(events);
+    } catch (const std::runtime_error &error) {
+        Require(std::string(error.what()) == "lost test group", "unexpected generation exception");
+    }
+    Require(failed && old.Interrupted() && results.empty(), "failure not isolated");
+    const auto snapshot = old.RecoveryRequests();
+    Require(snapshot.size() == 3, "missing interrupted submission");
+    std::set<uint32_t> identities;
+    for (const auto &item : snapshot) {
+        const bool first = item.sequence == 1;
+        const auto kind = !first ? "waiting" : cleanup ? "cleanup" :
+                          (decode || missing) ? "interrupted" : "prefill";
+        Require(identities.insert(item.sequence).second && item.sequence >= 1 && item.sequence <= 3 &&
+                item.generation == 1 && item.admitted == first && item.kind == kind &&
+                item.generated == outputs[item.sequence].size() &&
+                item.finishReason == (first && cleanup ? "length" : "error"), "wrong group failure detail");
+    }
+    replacing = true;
+    if (loading) {
+        // 启动任务必须在原请求停止以后才能完成。若控制线程同步等待启动，独立的三秒保护会报错。
+        SessionPair stream(SOCK_STREAM);
+        ServiceIO io(stream.fds[0], -1);
+        using Json = json11::Json;
+        for (int id = 1; id <= 3; ++id) {
+            stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", id}, {"uuid", std::to_string(id)}}));
+            Json frame;
+            Require(io.Read(frame) && frame["id"].int_value() == id, "invalid test submission");
+        }
+        std::promise<void> stopped;
+        auto signal = stopped.get_future();
+        auto handlers = events;
+        handlers.cancelled = [&](uint32_t id) { return io.Cancelled(id); };
+        handlers.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+            events.done(id, result, error);
+            io.Write(Json::object{{"event", "result"}, {"id", int(id)}, {"uuid", std::to_string(id)}});
+            stopped.set_value();
+        };
+        io.StartDuringRecovery([&] {
+            if (cancel) stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "1"}}));
+            Require(signal.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                    "worker loading blocked recovery stop");
+        }, [&] { return old.PollRecovery(handlers); });
+        io.Finish();
+    } else if (race) {
+        std::this_thread::sleep_until(until);
+        old.PollRecovery(events);
+    } else if (timeout) std::this_thread::sleep_until(until);
+    if (loading || race) {
+        Require(results.size() == 1 && results.at(cancel ? 1 : 2).admitted == cancel &&
+                old.RecoveryRequests().size() == 2, "missing stop before replacement");
+        report["before_load"] = int(results.size());
+    }
+    ProcessGeneration next(backend, "host", "handoff", 2, 0.9, {1, 2}, {priority});
+    next.RecoverFrom(old, events);
+    Require(!old.Interrupted(), "repeat handoff possible");
+    for (int step = 0; step < 12 && results.size() < 3; ++step) next.Advance(events);
+    Require(results.size() == 3 && !next.NextWaiting() && !next.ActivePages(), "unfinished requests");
+    next.RequireIdle();
+    next.Unload();
+
+    std::vector<uint32_t> expected;
+    if (!(decode || cleanup || missing || cancel)) expected.push_back(1);
+    if (priority) expected.push_back(3);
+    if (!timeout) expected.push_back(2);
+    if (!priority) expected.push_back(3);
+    Require(admitted == expected, "lost original order or replayed output");
+    for (uint32_t id = 1; id <= 3; ++id) {
+        const auto &result = results.at(id);
+        const bool interrupted = id == 1 && (decode || missing);
+        const std::string reason = interrupted ? "error" : cancel && id == 1 ? "cancelled" :
+                                   timeout && id == 2 ? "timeout" : "length";
+        Require(result.finishReason == reason && errors.at(id).empty() == (reason == "length") &&
+                result.interruptedGeneration == uint64_t(interrupted) &&
+                result.cleanupGeneration == uint64_t(id == 1 && cleanup), "wrong retained reason");
+        const bool generated = reason == "length" || (decode && id == 1);
+        Require(outputs[id] == (generated ? std::vector<uint32_t>{id + 8} : std::vector<uint32_t>{}),
+                "unexpected generated output");
+    }
+    json11::Json::array order;
+    for (auto id : admitted) order.emplace_back(int(id));
+    report["order"] = std::move(order);
+    report["first_reason"] = results.at(1).finishReason;
+    report["second_reason"] = results.at(2).finishReason;
+    report["first_output_count"] = int(outputs[1].size());
+    report["deliveries"] = int(results.size());
+    report["shape"] = "host scheduler handoff, one slot, three submissions";
+}
+
+/**
  * 用确定性主机回执驱动正式生成调度器，核对逐轮计划、实际输出、释放和隔离。
  * @param mode 启动、调度、抢占、诊断或异常路径。
  * @param report 仅记录主机控制流证据，不视为 GPU 生成结果。
  * @param preview 在明确等到控制线程准备候选后才发布主机回执，复核计划采用与撤销边界。
+ * @param world 模拟连接数。多卡用例逐卡编解码后把正式汇总结果送入调度器。
  */
-void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false) {
+void RunRoundCase(const std::string &mode, json11::Json::object &report, bool preview = false, size_t world = 1) {
     if (mode == "round_slot_retry" || mode == "round_warmup_retry" ||
         mode == "round_fixed" || mode == "round_slot_identity") {
         CheckRoundStartup(mode);
@@ -1330,7 +2241,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     auto number = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
 
     GenerationBackend backend;
-    backend.ranks = 1;
+    backend.ranks = world;
     backend.residentPageTokens = pageTokens;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
@@ -1339,6 +2250,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
         if (cmd.op == ExecutorOp::LoadModel) {
             Require(cmd.requestSlots == 2 && cmd.prefillLimit == chunk, "bad model limits");
             reply.kvPages = preempt || growth || shrink ? 2 : 16;
+            if (world > 1) reply.rankKVPages.assign(world, reply.kvPages);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Require(active.emplace(id, cmd.key.generation).second, "duplicate begin");
             if (cmd.key.generation != 1) {
@@ -1360,10 +2272,14 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
                 ++releases;
             } else {
                 Require(cmd.op == ExecutorOp::EndRequest, "unexpected command");
-                if (endFailure) throw std::runtime_error("injected cleanup failure");
+                if (endFailure) {
+                    if (world > 1) return ReplicaControl(cmd, reply, world, "occupied");
+                    throw std::runtime_error("injected cleanup failure");
+                }
             }
             active.erase(id);
         }
+        if (world > 1 && cmd.op != ExecutorOp::LoadModel) return ReplicaControl(cmd, reply, world);
         return reply;
     };
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
@@ -1387,6 +2303,12 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
         if (mode == "round_bad_position") ++replies.back().computed;
         if (mode == "round_bad_count") replies.pop_back();
         if (mode == "round_sample_cancel") cancelled = true;
+        if (world > 1) {
+            std::vector<protocol::Message> messages;
+            for (size_t rank = 0; rank < world; ++rank)
+                messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
+            return protocol::DecodeGroupPlanReplies(plans, messages, world);
+        }
         return replies;
     };
 
@@ -1490,7 +2412,9 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     if (corrupt || endFailure) {
         std::string detail;
         try { session.Advance(events); } catch (const std::runtime_error &error) { detail = error.what(); }
-        const auto expected = endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
+        const std::string expected = endFailure && world > 1 ?
+            "rank=" + std::to_string(world - 1) + " invalid executor progress or usage" :
+            endFailure ? "injected cleanup failure" : mode == "round_bad_count" ?
             "invalid generation batch size" : "invalid generation batch progress";
         Require(detail == expected && finished.empty() && frames.size() == 1, "wrong failure boundary");
         if (preview) Require(drafted == 2 && !adopted && !publish, "candidate survived failed batch");
@@ -1678,12 +2602,89 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
 }
 
 /**
+ * 用真实 TP2 规约检查关闭期间的提交边界。Rank 0 提交后，Rank 1 只在入口关闭后加入。
+ * @param options 正式 Worker 路径及指定的 NCCL 或共享显存规约配置。
+ * @param report 逐卡记录 FP32[257] 的输出、误差与进程回收证据。
+ */
+void RunCollectiveStop(ProcessGroupOptions options, json11::Json::object &report) {
+    using namespace std::chrono_literals;
+    const char *dir = std::getenv("WEAVEINFER_TEST_DRAIN_DIR");
+    Require(dir && *dir && !options.controlOnly && options.devices.size() == 2, "shutdown probe needs TP2");
+    const auto root = std::filesystem::path(dir);
+    Require(!std::filesystem::exists(root / "submitted") && !std::filesystem::exists(root / "closing"),
+            "stale shutdown gate");
+    options.operationTimeoutMs = 20000;
+    options.shutdownTimeoutMs = 10000;
+    options.heartbeatIntervalMs = 60000;
+    const auto baseline = OpenFdCount();
+    ProcessGroup group;
+    group.Start(options);
+    const auto workers = group.Workers();
+    Require(workers.size() == 2, "missing shutdown participants");
+    json11::Json::array members;
+    for (const auto &worker : workers)
+        members.push_back(json11::Json::object{{"rank", worker.rank}, {"device", worker.device}, {"pid", worker.pid}});
+    report["workers"] = members;
+    report["shape"] = "TP2 FP32[257] SUM during Stop";
+    Require(group.CheckAllReduce(257, 0).size() == 514, "missing warmup output");
+
+    auto result = std::async(std::launch::async, [&group] { return group.CheckAllReduce(257, 17); });
+    const auto deadline = std::chrono::steady_clock::now() + 8s;
+    while (!std::filesystem::exists(root / "submitted")) {
+        Require(result.wait_for(1ms) != std::future_status::ready && std::chrono::steady_clock::now() < deadline,
+                "no in-flight collective");
+    }
+    auto queued = group.PingAsync();
+    auto stop = std::async(std::launch::async, [&group] { group.Stop(); });
+    Require(queued.wait_for(2s) == std::future_status::ready, "queued call still waiting");
+    std::string reason;
+    try { queued.get(); } catch (const std::runtime_error &e) { reason = e.what(); }
+    Require(reason == "process TP group closed before dispatch" && group.State() == ProcessGroupState::Stopping,
+            "queued call not cancelled by Stop");
+    bool refused = false;
+    try { group.PingAsync(); } catch (const std::runtime_error &) { refused = true; }
+    Require(refused && result.wait_for(0ms) != std::future_status::ready &&
+            stop.wait_for(0ms) != std::future_status::ready, "unsafe stop boundary");
+    report["inflight_verified"] = true;
+    Require(std::filesystem::create_directory(root / "closing"), "cannot open shutdown gate");
+
+    auto values = result.get();
+    stop.get();
+    RequireReaped(workers);
+    Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty() && group.LastError().empty() &&
+            OpenFdCount() == baseline, "shutdown failed: " + group.LastError());
+    report["workers_reaped"] = true;
+    Require(values.size() == 514, "incomplete SUM");
+    double maximum = 0, sum = 0;
+    int failed = 0;
+    json11::Json::array actual;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const double expected = 3.0 * (1.0 + (i % 257) * 0.125 + 17 * 0.25);
+        Require(std::isfinite(values[i]), "non-finite SUM");
+        actual.push_back(double(values[i]));
+        const double error = std::abs(values[i] - expected);
+        maximum = std::max(maximum, error);
+        sum += error;
+        failed += error != 0;
+    }
+    report["actual"] = actual;
+    report["max_abs_error"] = maximum;
+    report["mean_abs_error"] = sum / values.size();
+    report["failed_elements"] = failed;
+    report["numeric_status"] = failed ? "WARNING" : "PASS";
+}
+
+/**
  * 通过公开 ProcessGroup 接口验证结果及生命周期，不加载模型。
  * @param options 与正式进程底座共用的启动参数。
  * @param caseName 正常运行、重启或故障注入场景名。
  * @param report 保存实际返回值、误差和实际 worker 元数据，异常时保留部分结果。
  */
 void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json::object &report) {
+    if (caseName == "collective_stop") {
+        RunCollectiveStop(options, report);
+        return;
+    }
     if (caseName.rfind("ahead_", 0) == 0) {
         Require(options.controlOnly, "ahead checks require control-only");
         const int baseline = OpenFdCount();
@@ -1694,11 +2695,51 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         report["reaped"] = true;
         return;
     }
+    if (caseName.rfind("kv_progress_", 0) == 0) {
+        Require(options.controlOnly, "KV progress checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "per-rank KV occupancy and one input position; no tensor output";
+        preemption_check::CheckProgress(caseName.substr(std::string("kv_progress_").size()), report);
+        Require(OpenFdCount() == baseline, "KV progress check leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("kv_preempt_", 0) == 0) {
+        Require(options.controlOnly, "preemption checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "KV pool deficits or TP4 host receipts; no tensor output";
+        const auto mode = caseName.substr(std::string("kv_preempt_").size());
+        if (mode.rfind("flow_", 0) == 0) preemption_check::CheckFlow(mode, report, ReplicaControl);
+        else preemption_check::CheckPlan(mode, report);
+        Require(OpenFdCount() == baseline, "preemption check leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("tp_retry_", 0) == 0) {
+        Require(options.controlOnly, "retry checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "TP4 prefix retry after independent batch; no tensor output";
+        CheckRestoreWait(caseName, report);
+        Require(OpenFdCount() == baseline, "prefix retry leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("tp_recompute_", 0) == 0) {
+        Require(options.controlOnly, "recompute checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "TP4 recompute from zero with delayed rank 2; no tensor output";
+        if (caseName.rfind("tp_recompute_guard_", 0) == 0) CheckRecomputeGuard(caseName, report);
+        else CheckRestoreWait(caseName, report);
+        Require(OpenFdCount() == baseline, "recompute check leaked descriptors");
+        report["reaped"] = true;
+        return;
+    }
     if (caseName.rfind("deadline_", 0) == 0) {
         Require(options.controlOnly, "deadline checks require control-only");
         const int baseline = OpenFdCount();
         report["shape"] = "host monotonic deadline and worker receipts; no tensor output";
-        CheckDeadline(caseName, report);
+        if (caseName.rfind("deadline_restore_", 0) == 0) CheckRestoreWait(caseName, report);
+        else CheckDeadline(caseName, report);
         Require(OpenFdCount() == baseline, "deadline check leaked descriptors");
         report["deadline_verified"] = true;
         report["reaped"] = true;
@@ -1738,6 +2779,25 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         report["reaped"] = true;
         return;
     }
+    if (caseName.rfind("replica2_", 0) == 0 || caseName.rfind("replica4_", 0) == 0) {
+        Require(options.controlOnly, "replica checks require control-only");
+        const auto world = caseName[7] - '0';
+        const auto scenario = caseName.substr(9);
+        const std::set<std::string> rounds{"round_mix", "round_trace", "round_recompute", "round_end_failure",
+                                           "round_requeue_cancel", "wake_preempt_cancel", "round_cancel"};
+        if (rounds.count(scenario)) RunRoundCase(scenario, report, false, world);
+        else CheckReplicaControl(scenario, world, report);
+        report["shape"] = "host TP control and per-worker receipts; no tensor output";
+        report["ranks"] = world;
+        report["replica_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("handoff_", 0) == 0) {
+        Require(options.controlOnly, "handoff checks require control-only");
+        CheckRequestHandoff(caseName, report);
+        return;
+    }
     if (caseName.rfind("round_", 0) == 0) {
         Require(options.controlOnly, "round checks require control-only");
         RunRoundCase(caseName, report);
@@ -1762,6 +2822,10 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     }
     if (caseName.rfind("io_", 0) == 0) {
         RunIoCase(options, caseName, report);
+        return;
+    }
+    if (caseName.rfind("rebuild_", 0) == 0) {
+        RunRebuildCase(options, caseName, report);
         return;
     }
     if (caseName.rfind("monitor_", 0) == 0) {

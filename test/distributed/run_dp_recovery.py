@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""普通 DP 故障后的分组重建。只运行正式 Python 工厂和本机模拟协调器。"""
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+from run_dp_identity import POLICIES, records
+from run_dp_isolation import terminate, wait_for
+from run_http_admission import call, payload, require, serving
+from run_qwen35_batch import run_suite
+from test_process_dp import ProcessDPTests
+from weaveinfer.parallel_config import validate_parallel_options
+from weaveinfer.util import make_normal_llm_model
+
+INVALID = {
+    "missing_limit": (None, 0), "missing_interval": (1, None), "zero_limit": (0, 0),
+    "negative_limit": (-1, 0), "negative_interval": (1, -1), "bool_limit": (True, 0),
+    "bool_interval": (1, False), "large_interval": (1, 2**31), "single": (1, 0),
+    "thread": (1, 0), "attention": (1, 0),
+}
+CASES = tuple(INVALID) + tuple(f"{kind}_{policy}" for policy in POLICIES
+                               for kind in ("replace", "waiting", "cancel")) + (
+    "replace_tp2", "startup_failure", "startup_retry", "changed_model", "limit", "both_exhausted",
+    "lost_cleanup", "stop_handshake", "stop_interval", "creation_error", "bad_capability", "timeout", "completed", "independent", "busy", "empty_pool")
+
+
+@contextmanager
+def hold_startup(folder):
+    """/** 仅阻止新模拟组发回 ready，退出测试时释放所有闸门。 */"""
+    (folder / "hold-restart").touch()
+    try:
+        yield
+    finally:
+        for device in range(4):
+            (folder / f"release-{device}").touch()
+
+
+def check_options(template, name, row):
+    args = template.args()
+    args.dp_restart_limit, args.dp_restart_interval_ms = INVALID[name]
+    if name == "single":
+        args.dp = 1
+    elif name == "thread":
+        args.tp_backend = "thread"
+    elif name == "attention":
+        args.dp, args.ep, args.attention_dp = 1, 2, 2
+    try:
+        validate_parallel_options(args)
+    except ValueError as error:
+        row["error"] = str(error)
+        require("restart" in str(error), "rejected for unrelated option")
+        return
+    raise AssertionError("invalid recovery policy accepted")
+
+
+def wait_replacement(model, old, rank=0):
+    wait_for(lambda: model.replicas[rank] is not old, "replacement did not become available")
+    require(old.session.process_group_reaped and model.replicas[rank].state == "ready", "replaced before cleanup")
+    require(all(not Path(f"/proc/{w['pid']}").exists() for w in old.ready["workers"]), "old workers survived")
+    require(model.ready["replicas"][rank]["ready"] == model.replicas[rank].ready, "stale ready snapshot")
+
+
+def replace_case(model, template, row):
+    """/** 在候选组只完成进程创建时验证隔离，再核对正式生成、设备与旧代观察者。 */"""
+    old, peer = model.replicas
+    with hold_startup(template.model):
+        terminate(model)
+        gate = template.model / "launch-0.json"
+        wait_for(gate.exists, "replacement not started")
+        workers = json.loads(gate.read_text())
+        row["gated_workers"] = workers
+        require(old.session.process_group_reaped and model.replicas[0] is old, "published unready group")
+        require(model.replica_faults()[0]["recovering"], "missing recovery")
+        result = model.generate(template.request)
+        require((result["dp_rank"], result["token_ids"]) == (1, [1]), "healthy group blocked")
+        require(model.replicas[1] is peer, "replaced healthy peer")
+    wait_replacement(model, old)
+    fresh = model.replicas[0]
+    require(fresh.session.devices == old.session.devices and fresh.ready["workers"] == workers and
+            fresh.output != old.output and fresh.session._socket is not old.session._socket, "wrong generation")
+    if model.routing == "load":
+        before = model.load_snapshot()
+        old.session.load_observer(dict(kv_cache_usage=1, sampled_at=1))
+        require(model.load_snapshot() == before, "late load changed replacement")
+    # 旧请求仍可命中健康组的前缀，改用不同的首 Token 验证新组已经参与选卡。
+    results = [model.generate(dict(template.request, token_ids=[token, 2])) for token in (3, 4)]
+    row["routes"] = [item["dp_rank"] for item in results]
+    require(0 in row["routes"] and [r["token_ids"] for r in results] == [[3], [4]], "replacement did not run")
+    require(not model.replica_faults(), "isolation survived rejoin")
+
+
+def wait_case(model, template, kind, row):
+    """/** 正式 HTTP 已接收的请求停在分词之前，模拟所有副本同时进入重建。 */"""
+    folder = template.model
+    with serving(folder, model, 4, timeout=1 if kind == "timeout" else 8) as (service, server), hold_startup(folder):
+        with service._tokenizer_lock:
+            job = service.submit(payload(), "queued")
+            original = job.internal_uuid, job.deadline
+            terminate(model, 0)
+            terminate(model, 1)
+            wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in (0, 1)), "rebuild not started")
+        require(model.state == "recovering" and not job.done.is_set(), "entry prematurely ended")
+        require(call(server, "health", method="GET")[0] == 503, "unready pool healthy")
+        require(call(server, "new", payload())[0] == 503, "admission during full outage")
+        if kind == "cancel":
+            require(service.cancel_submission(job.id, job.internal_uuid)[0] == 202, "cancel failed")
+        elif kind == "waiting":
+            (folder / "release-1").touch()
+        elif kind == "both_exhausted":
+            for d in (0, 1):
+                (folder / f"fail-{d}").touch()
+                (folder / f"release-{d}").touch()
+        require(job.done.wait(4), "request stuck")
+        row["http"] = job.response
+        row["native"] = records(folder, "uuid-*.json")
+        require(original == (job.internal_uuid, job.deadline), "deadline or identity reset")
+        if kind == "waiting":
+            require(job.status == 200 and job.dp_rank == 1 and job.response["choices"][0]["message"]["content"] == "1",
+                    "not sent when first healthy replica returned")
+            require([m["uuid"] for m in row["native"]] == [job.internal_uuid], "wrong dispatch count or identity")
+        else:
+            expected = {"cancel": 499, "timeout": 504, "both_exhausted": 503}[kind]
+            require(job.status == expected and not row["native"], "wrong terminal status or unexpected submission")
+        if kind != "both_exhausted":
+            (folder / "release-0").touch()
+            (folder / "release-1").touch()
+            wait_for(lambda: not model.replica_faults(), "pool did not recover")
+            require(call(server, "after", payload())[0] == 200, "admission did not resume")
+
+
+def failure_case(model, template, name, row):
+    """/** 逐次核对启动失败后的整组回收，第二次尝试前必须已经回收上一次。 */"""
+    old = model.replicas[0]
+    attempts = []
+    factory = model._create_replica
+
+    def make(rank):
+        if attempts and not attempts[-1].session.process_group_reaped:
+            raise AssertionError("overlap with failed group")
+        replica = factory(rank)
+        attempts.append(replica)
+        if name == "startup_retry" and len(attempts) == 2:
+            (template.model / "fail-0").unlink()
+        return replica
+
+    with hold_startup(template.model), patch.object(model, "_create_replica", side_effect=make):
+        (template.model / "fail-0").touch()
+        (template.model / "release-0").touch()
+        terminate(model)
+        wait_for(lambda: model._attempts[0] == 2 and not model._recovering, "retry loop did not finish")
+        require(len(attempts) == 2 and attempts[0].session.process_group_reaped, "missing failed attempt cleanup")
+        row["coordinators"] = [a.session._process.pid for a in attempts]
+        if name == "startup_retry":
+            wait_replacement(model, old)
+            require(model.replicas[0] is attempts[1], "wrong instance")
+        else:
+            require(attempts[-1].session.process_group_reaped and model.replica_faults()[0]["restart_failed"],
+                    "final attempt not cleaned")
+            require(model.generate(template.request)["dp_rank"] == 1, "retry failure spread")
+
+
+def extra_case(model, template, name, row):
+    old = model.replicas[0]
+    if name == "lost_cleanup":
+        clean = old.session.discard_failed_group
+
+        def uncertain():
+            clean()
+            raise RuntimeError("unconfirmed group exit")
+
+        with patch.object(old.session, "discard_failed_group", side_effect=uncertain):
+            terminate(model)
+            wait_for(lambda: 0 in model._cleanup_errors, "no cleanup error")
+        require(model._attempts[0] == 0 and model.generate(template.request)["dp_rank"] == 1,
+                "unsafe replacement or outage")
+        try:
+            model.close()
+        except RuntimeError as error:
+            row["error"] = str(error)
+            require("unconfirmed group exit" in str(error), "lost cleanup evidence")
+        else:
+            raise AssertionError("silent cleanup failure")
+    elif name == "stop_handshake":
+        with hold_startup(template.model):
+            terminate(model)
+            marker = template.model / "launch-0.json"
+            wait_for(lambda: marker.exists() and 0 in model._starting, "replacement did not start")
+            children = json.loads(marker.read_text())
+            model.close()
+            require(not model._starting and model.replicas[0] is old, "replacement installed during close")
+            require(all(not Path(f"/proc/{w['pid']}").exists() for w in children), "candidate survived shutdown")
+    elif name == "creation_error":
+        with patch.object(model, "_create_replica", side_effect=OSError("cannot start")) as launch:
+            terminate(model)
+            wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "failure not reported")
+            require(launch.call_count == 1 and model.replicas[0] is old, "attempt not counted")
+    elif name == "bad_capability":
+        factory = model._create_replica
+        candidates = []
+
+        def change_capability(rank):
+            candidate = factory(rank)
+            candidates.append(candidate)
+            ready = candidate.session.wait_ready
+
+            def incompatible_ready():
+                ready()
+                candidate.ready["token_events"] = False
+
+            candidate.session.wait_ready = incompatible_ready
+            return candidate
+
+        with patch.object(model, "_create_replica", side_effect=change_capability):
+            terminate(model)
+            wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "capability mismatch ignored")
+        require(candidates[0].session.process_group_reaped and model.replicas[0] is old, "bad candidate published")
+    elif name == "stop_interval":
+        terminate(model)
+        wait_for(lambda: old.session.process_group_reaped, "not reaped")
+        model.close()
+        require(not any(model._attempts), "shutdown launched replacement")
+    elif name == "limit":
+        terminate(model)
+        wait_replacement(model, old)
+        second = model.replicas[0]
+        terminate(model)
+        wait_for(lambda: second.session.process_group_reaped, "not reaped after reaching limit")
+        require(model._attempts == [1, 0] and not model._recovering, "attempt limit reset")
+        require(model.generate(template.request)["dp_rank"] == 1, "exhaustion spread")
+    elif name == "changed_model":
+        config = dict(model.config, vocab_size=model.config["vocab_size"] + 1)
+        (template.model / "config.json").write_text(json.dumps(config))
+        terminate(model)
+        wait_for(lambda: 0 in model._recovery_errors, "configuration drift accepted")
+        require(model.replicas[0] is old and model.generate(template.request)["dp_rank"] == 1, "wrong model loaded")
+    elif name == "independent":
+        peer = model.replicas[1]
+        with hold_startup(template.model):
+            terminate(model)
+            wait_for(lambda: (template.model / "launch-0.json").exists(), "no group zero")
+            terminate(model, 1)
+            (template.model / "release-1").touch()
+            wait_replacement(model, peer, 1)
+            require(model.replicas[0] is old and model.generate(template.request)["dp_rank"] == 1, "unrelated wait")
+        wait_replacement(model, old)
+    elif name == "empty_pool":
+        terminate(model)
+        terminate(model, 1)
+        wait_for(lambda: model._attempts == [1, 1] and not model._recovering, "no pair of replacements")
+        require(model.generate(template.request)["token_ids"] == [1], "new pool unavailable")
+    else:
+        with serving(template.model, model, 4) as (service, server):
+            if name == "busy":
+                job = service.submit(dict(payload(), max_tokens=128), "active")
+                wait_for(lambda: list(template.model.glob("uuid-*.json")), "never submitted")
+                terminate(model)
+                require(job.done.wait(4) and job.status == 503, "interruption not reported")
+            else:
+                require(name == "completed", "unexpected fixture")
+                status, answer = call(server, "completed", payload())
+                require(status == 200 and answer["choices"][0]["message"]["content"] == "1", "lost completed job")
+                terminate(model)
+            wait_replacement(model, old)
+            row["native"] = records(template.model, "uuid-*.json")
+            row["http"] = records(template.model, "http-*.json")
+            require(len(row["http"]) == len(row["native"]) == 1, "duplicate result or replay")
+            require(row["http"][0]["status"] == (503 if name == "busy" else 200), "terminal status changed")
+
+
+def fixture(directory, name, row):
+    template = ProcessDPTests()
+    try:
+        template.setUp()
+        if name in INVALID:
+            check_options(template, name, row)
+            return
+        template.rename_model("dp_routing_uuid")
+        kind, _, policy = name.partition("_")
+        if policy not in POLICIES:
+            kind, policy = name, "load"
+        flags = ["--dp-routing", policy, "--tp-output", str(directory / "output"),
+                 "--dp-restart-limit", "2" if name.startswith("startup") else "1",
+                 "--dp-restart-interval-ms", "60000" if name == "stop_interval" else "0"]
+        if policy == "prefix":
+            flags.extend(["--prefix-cache", "true"])
+        if name in ("replace_tp2", "startup_retry", "startup_failure"):
+            flags.extend(["--tp", "2"])
+        args = template.args(*flags)
+        model = make_normal_llm_model(args)
+        row["old_workers"] = model.ready["workers"]
+        args.tp_binary = "must-not-be-read-again"
+        try:
+            if kind in ("replace", "replace_tp2"):
+                replace_case(model, template, row)
+            elif kind in ("waiting", "cancel", "timeout", "both_exhausted"):
+                wait_case(model, template, kind, row)
+            elif name.startswith("startup"):
+                failure_case(model, template, name, row)
+            else:
+                extra_case(model, template, name, row)
+        finally:
+            row.update(attempts=model._attempts, faults=model.replica_faults(),
+                       recovery_errors=model._recovery_errors, new_workers=model.ready["workers"])
+            if name != "lost_cleanup" or "error" not in row:
+                model.close()
+        row["attempt_log"] = records(model.output, "recovery-*.json")
+        require(len(row["attempt_log"]) == sum(model._attempts), "missing attempt evidence")
+        for entry in row["attempt_log"]:
+            require(entry["old_group_reaped"] and (entry["installed"] or "pid" not in entry or
+                    entry.get("candidate_group_reaped")), "missing failed group cleanup")
+        require(not model._monitor.is_alive() and not model._reservations and not model._busy, "pool still active")
+        require(all(not Path(f"/proc/{w['pid']}").exists() for w in row["old_workers"] + row["new_workers"]),
+                "process survived shutdown")
+    finally:
+        template.doCleanups()
+
+
+if __name__ == "__main__":
+    if "--fixtures-only" not in sys.argv:
+        sys.exit("仅使用本机 Python 模拟进程")
+    sys.exit(run_suite("普通 DP 协调器有限重建", CASES, (), (), fixture, None))

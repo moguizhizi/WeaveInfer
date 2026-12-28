@@ -35,11 +35,12 @@ REJECT = {
     "same_pid": ([], "worker identity"),
     "wrong_coordinator": ([], "coordinator identity"),
     "switched_worker": ([], "worker changed during shutdown"),
-    "tp2": (["--tp", "2"], "requires TP1"),
-    "graph": (["--cuda-graph"], "requires TP1"),
-    "prefix": (["--prefix-cache", "true"], "requires TP1"),
-    "page": (["--page_size", "16"], "requires TP1"),
-    "capacity": (["--tokens", "4096"], "requires TP1"),
+    "tp_duplicate": (["--tp", "1,1"], "TP devices must be distinct"),
+    "graph": (["--cuda-graph"], "requires FP16 Eager"),
+    "prefix_unaligned_tp2": (["--prefix-cache", "true", "--tp", "2",
+                              "--prefix-cache-snapshot-interval-tokens", "127"], "invalid Qwen3.5 snapshot interval"),
+    "page": (["--page_size", "16"], "requires FP16 Eager"),
+    "capacity": (["--tokens", "4096"], "requires FP16 Eager"),
     "moe": ([], "expected unquantized dense"),
     "quant": ([], "expected unquantized dense"),
 }
@@ -165,7 +166,7 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
         finally:
             service.close()
 
-    command = name if name in ENTRY else ("run" if name in ("graph", "tp2", "capacity", "moe", "switched_worker") else "serve")
+    command = name if name in ENTRY else ("run" if name in ("graph", "tp_duplicate", "capacity", "moe", "switched_worker") else "serve")
     flags, reason = REJECT.get(name, ([], None))
     if name in RATIOS:
         command, option, ratio = RATIOS[name]

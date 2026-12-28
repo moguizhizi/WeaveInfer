@@ -764,6 +764,16 @@ namespace weaveinfer {
         std::vector<int> tokenIds;
     };
 
+    /**
+     * 进程 Worker 一次追加前的本池快照。只记录物理页号，不取得占用权。
+     * 限同一控制线程在本池下一次变动前核对和兑现，不能跨进程传递。
+     */
+    struct KVAppendPlan {
+        size_t immediate{}; ///< 未被引用、无在途访问且已归入空闲池的物理页数。
+        size_t reclaimable{}; ///< 可以按叶子顺序安全移出的前缀页数，不含空闲页。
+        std::vector<int> order; ///< 预期领页顺序，先空闲页，再按最近使用顺序移出的叶子。容量不足时为空。
+    };
+
     /** 持有同一层分量的物理池。分层传输保护在页再次获分配前解除。 */
     class PagedCacheManager : public Data {
         public:
@@ -818,6 +828,10 @@ namespace weaveinfer {
             int GetUnusedPageIndex(bool pick);
             /** 批量追加前按分配顺序预选页面并等待旧内容的传输结束。 */
             std::vector<int> PrepareAppendPages(int count);
+            /** 在本卡已确认前一次设备访问完成后，只读试算可用容量及领页顺序。 */
+            KVAppendPlan PlanWorkerAppend(size_t count);
+            /** 确认预选结果未变后，只把本次确实需要的缓存页移入空闲池，不领取活动引用。 */
+            void ConfirmWorkerAppend(const KVAppendPlan &plan);
             void EvictTrieSubtree(CacheTrieNode *node);
             void ReleasePageIndex(int pageIndex);
             void ReleasePageIndices(const std::vector<int> &pageIndices);

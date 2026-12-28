@@ -218,26 +218,33 @@ class LoadRoutingTests(unittest.TestCase):
             self.release(0, 3)  # 原生编号2属于clear_prefix_cache。
             self.assertEqual(queued.result(3)['token_ids'], self.request['token_ids'][:1])
 
-    def test_worker_failure_wakes_waiters_and_records_abandoned_admission(self):
+    def test_coordinator_failure_reroutes_only_unsent_admission(self):
         with self.running() as (model, pool, active, _):
             ticket = model._reserve()
             abandoned = model._reserve()
+            original = ticket['uuid'], ticket['deadline']
             queued = pool.submit(model._generate_reserved, ticket, self.request)
             os.kill(model.replicas[0].ready['workers'][0]['pid'], signal.SIGKILL)
             with self.assertRaises(RuntimeError):
                 active[0].result(3)
-            with self.assertRaises(RuntimeError):
-                queued.result(3)
-            self.assertEqual(model.state, 'failed')
-            self.assertEqual(abandoned['state'], 'cancelled')
-            record = json.loads((model.output / f'dispatch-{abandoned["id"]:06d}.json').read_text())
-            self.assertEqual(record['status'], 'FAIL')
-            self.assertEqual(record['dp_rank'], abandoned['rank'])
-            with self.assertRaises(RuntimeError):
-                model.generate(self.request)
+            self.wait_for(lambda: ticket['rank'] == 1)
+            self.assertEqual(model.state, 'ready')
+            self.assertEqual((ticket['uuid'], ticket['deadline']), original)
+            self.assertEqual(abandoned['state'], 'queued')
+            self.assertTrue(model._withdraw(abandoned))
+            self.release(1, 1)
+            self.assertEqual(active[1].result(3)['dp_rank'], 1)
+            self.wait_for(lambda: (self.fixture.model / 'begin-1-2').exists())
+            self.release(1, 2)
+            result = queued.result(3)
+            self.assertEqual((result['dp_rank'], result['token_ids']), (1, self.request['token_ids'][:1]))
+            self.assertEqual(result['dp_routing']['previous_ranks'], [0])
+            self.assertFalse(model._reservations)
+            self.assertFalse((self.fixture.model / 'begin-1-3').exists())
 
     def test_close_with_paused_stream_releases_accounting(self):
-        self.fixture.rename_model('dp_smoke')
+        # 只发首个 Token 后等协作取消，避免把 128 个同步突发事件的队列溢出混入停服检查。
+        self.fixture.rename_model('cancel')
         with make_normal_llm_model(self.fixture.args()) as model:
             stream = model.stream_response('hi', max_length=128)
             try:

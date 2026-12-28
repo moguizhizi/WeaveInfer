@@ -137,6 +137,10 @@ elif [[ ${1:-} == --qwen35-tp-graph-only ]]; then
     shift
     name=qwen35_tp_graph
     runner=run_qwen35_tp_graph.py
+elif [[ ${1:-} == --qwen35-tp-graph-sum-only ]]; then
+    shift
+    name=qwen35_tp_graph_sum
+    runner=run_qwen35_tp_graph_sum.py
 elif [[ ${1:-} == --qwen35-batch-graph-only ]]; then
     shift
     name=qwen35_batch_graph

@@ -141,7 +141,7 @@ def probe(args, directory, row, *, peer=False):
     return generate(args, directory, row, DEVICE[row["case"]], "0")
 
 
-def generate(args, directory, row, shape, devices):
+def generate(args, directory, row, shape, devices, *, sums=False):
     """/** 两次生成共用同一输入、设备顺序及分块设置，分别保留两组进程的原始日志。 */"""
     from transformers import AutoTokenizer
 
@@ -166,6 +166,8 @@ def generate(args, directory, row, shape, devices):
         settings = dict(WEAVEINFER_QWEN35_GRAPH_TRACE_DIR=str(path),
                         WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_SKIP_WARMUP="0",
                         WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0")
+        if sums:
+            settings["WEAVEINFER_QWEN35_DECODE_SUM_DIR"] = str(path)
         env.update(settings)
         row[label] = dict(command=shlex.join(cmd), environment=settings)
         with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:

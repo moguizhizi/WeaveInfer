@@ -150,8 +150,8 @@ def events(world, fault):
     return lines
 
 
-def fixture(directory, name, row):
-    """/** 在完整双卡或四卡证据中逐项注入故障，保留首次拒绝原因。 */"""
+def build_tp_fixture(directory, name, row):
+    """/** 以相同输入模拟有无回放的两次进程组调用。 */"""
     request = build_fixture(directory, "valid", row)
     world = 4 if name == "tp4" else 2
     for label in ("eager", "graph"):
@@ -189,6 +189,12 @@ def fixture(directory, name, row):
                                                           page, pos, page))
         for trace in path.glob("graph_*"):
             trace.unlink()
+    return request, world
+
+
+def fixture(directory, name, row):
+    """/** 在完整双卡或四卡证据中逐项注入故障，保留首次拒绝原因。 */"""
+    request, world = build_tp_fixture(directory, name, row)
     try:
         audit(directory, request, world, 8, str, row)
     except ValueError as exc:

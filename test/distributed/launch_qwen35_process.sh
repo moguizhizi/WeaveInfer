@@ -45,6 +45,10 @@ elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control
     runner=run_replica_control.py
+elif [[ ${1:-} == --request-delivery-only ]]; then
+    shift
+    name=request_delivery
+    runner=run_request_delivery.py
 elif [[ ${1:-} == --release-history-only ]]; then
     shift
     name=release_history

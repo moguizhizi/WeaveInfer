@@ -1601,7 +1601,10 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Require(!allocations.count(id) && results.emplace(id, result).second, "duplicate or premature completion");
-        Require(error.empty() == (id != 6 && !(id == 2 && (timeout || cancel)) && !(id == 7 && cancelPeer)), "wrong terminal error");
+        Require(error.empty() == (id != 3 && id != 6 && !(id == 2 && (timeout || cancel)) && !(id == 7 && cancelPeer)),
+                "wrong terminal error");
+        if (id == 3) Require(!acknowledged && !result.admitted && result.finishReason == "cancelled",
+                             "waiting cancellation did not precede handoff");
         if (id == 6) Require(!acknowledged && !result.admitted && result.finishReason == "timeout",
                              "waiting expiry blocked by initialization");
     };
@@ -1614,7 +1617,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
                     cmd.restorePages == (restart ? 0u : 4u) && cmd.prompt.size() == boundary + 1 &&
                     cmd.prompt[boundary - 1] == 17 && cmd.prompt[boundary] == 18 && cmd.step == 2,
                     "reentry lost request history");
-            Require(generation.CancelWaiting(3, &events), "next waiting request not cancellable");
+            Require(generation.CancelWaiting(3, &events) && results.count(3), "next waiting request not cancelled");
             enqueue(5);
             enqueue(6);
             if (timeout) {

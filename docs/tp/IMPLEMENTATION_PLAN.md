@@ -1851,7 +1851,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [控制协议](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 追加 `ReleasePending` 帧，既有编号不变。按原会话、首发序号、连接和完整消息体核对，无补发配置时仍支持进度。每张卡最多一次进度，暂停该卡补发并保存已发送范围。其他卡仍可按时补发。最终结果须来自该连接真正发送过的序号，进度不延长总时限 |
 | [主机检查](../../test/distributed/release_progress_check.cpp)，C++ 和[报告核对](../../test/distributed/run_release_progress.py)，Python | `--release-progress-only --build <已有产物目录>` 驱动 4 例完成句柄、11 例双连接和 9 例增量接收检查。`--fixtures-only` 单独检查 26 份模拟报告 |
 
-Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。现有协调器仍按同组事务串行下发，最终归还保留设备同步，端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
+Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。常驻调度器可在[轮末下发一批独立计算](#tp-release-batch)，最终归还保留设备同步。端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
 
 <a id="tp-release-inbox"></a>
 
@@ -1864,3 +1864,18 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - 消息损坏、断连或设备检查失败时进入故障处理，不把半帧交给执行器。
 
 [C++ 主机测试](../../test/distributed/release_progress_check.cpp)用 4 KiB 请求发送缓冲和 1 MiB 消息体施加压力，另以只读查询在三个位置截断并检查后续心跳。[Python 报告校验](../../test/distributed/run_release_progress.py)分别核对收包长度、原任务完成标志、检查次数及故障。详见[主机用例](../../project/TODO.md#tp-04s22a)和[模拟报告](../../project/TODO.md#tp-04s22b)。
+
+<a id="tp-release-batch"></a>
+
+### 7.30 归还 A 时推进独立批次
+
+[收尾期间独立执行](QWEN35_PROCESS_MIGRATION.md#nonblocking-cleanup)先覆盖常驻生成轮末的一次普通归还和一批已准入的续算。仍由原有三个协调线程和各卡控制线程执行，不改变消息格式。验收分为[主机交错](../../project/TODO.md#tp-04s1a)、[报告判定](../../project/TODO.md#tp-04s1b)及[实际 GPU 执行](../../project/TODO.md#tp-04s1)。
+
+| 模块与技术 | 职责及边界 |
+| --- | --- |
+| [调度控制](../../src/distributed/generation_round.cpp)，C++ | 正常 EOS 或达到长度时，在等待队列为空、活动项位置已确认的条件下按原续算顺序重算一轮。占用包括 A 的页、状态槽和并发名额，只下发其他活动项。分块、Token 及页预算沿用原约束。未取得合法分块、诊断和其他不满足条件的场景沿用单独归还 |
+| [常驻后端](../../src/distributed/process_generation.cpp)与[进程组](../../src/distributed/process_group.cpp)，C++ | 各卡分别在核对归还进行中或最终确认后接收同一有序批次。批次序号越过所有可能的归还补发，仅尚未反馈的卡可以补发归还。两项共用原总时限，只发送一次计算。错误时隔离，未确认资源不得复用 |
+| [两项结果的交接](../../include/distributed/release_window.h)，C++ | 一项收齐必要回执即可通知调度器，计算先完成可交付 B 的有效 Token，归还先完成可交付 A 的终态。后到的错误不重复结束已交付的请求。两项均经核对后按各卡最后完成的操作重建空闲页下限 |
+| [主机用例](../../test/distributed/release_batch_check.cpp)，C++ 与[证据校验](../../test/distributed/run_release_batch.py)，Python | 后台入口 `--release-batch-only --build <已有产物目录>`。用模拟 Worker 和真实套接字验证实际调度与输出，`--fixtures-only` 单独运行合成报告检查 |
+
+每次调度调用至多在收尾处增加一批，期间可处理服务消息、到期及取消，不能再叠加提前提交。等待新准入、取消后物理进度不确定、多项同时退出和连续多批推进仍需单独核对。不得用本轮主机结果推断设备并行或性能增益。

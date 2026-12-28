@@ -19,7 +19,7 @@ FIXTURES = ("fp16", "fp32", "warning", "missing", "extra", "stale", "truncated",
 LENGTHS = (3, 1, 1)
 
 
-def check_sums(root, workers, family, layers, hidden):
+def check_sums(root, workers, family, layers, hidden, lengths=LENGTHS):
     """/**
      * 按相同控制指令序号和层内提交次序复算每个位置的两卡求和。
      * @param root 由两卡本地记录的独立目录。
@@ -27,6 +27,7 @@ def check_sums(root, workers, family, layers, hidden):
      * @param family 当前模型注册名。
      * @param layers 原始模型层数，每层两次稠密输出归约。
      * @param hidden 各卡共享的完整隐藏宽度。
+     * @param lengths 各次实际前向的 Token 数量。
      * @return 逐次及整体张量误差。缺帧、非有限、错序、错形状属于功能故障。
      */"""
     require(family in ("qwen3", "qwen3_5") and hidden > 0 and layers > 0, "unsupported model")
@@ -39,12 +40,12 @@ def check_sums(root, workers, family, layers, hidden):
     require(len(set(names)) == 2 and set(names) == {p.name for p in root.iterdir()}, "wrong member directory")
     dirs = [root / name for name in names]
     sequences = sorted(int(p.name) for p in dirs[0].iterdir())
-    require(len(sequences) == len(LENGTHS) and min(sequences) > 0 and
+    require(len(sequences) == len(lengths) and min(sequences) > 0 and
             all({p.name for p in folder.iterdir()} == set(map(str, sequences)) for folder in dirs),
             "unexpected batch count or sequence")
 
     rows = []
-    for index, (sequence, tokens) in enumerate(zip(sequences, LENGTHS)):
+    for index, (sequence, tokens) in enumerate(zip(sequences, lengths)):
         kind = "batch" if first else ("decode" if index else "prefill")
         elements = tokens * hidden
         expected = [kind] + [f"{op} {width} {elements} nccl" for op in ("in", "out")] * calls
@@ -134,7 +135,7 @@ def fixture(directory, name, row):
                 metrics["numeric_status"] == ("WARNING" if name == "warning" else "PASS"), "incorrect SUM metrics")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False):
     """/** 同一模型、输入及采样设置分别执行 TP1 对照和 TP2 诊断。 */"""
     from transformers import AutoTokenizer
 
@@ -145,7 +146,8 @@ def probe(args, directory, row, *, peer=False):
     text = text_config(config)
     limits = dict(max_batch=1, max_batched_tokens=128) if family == "qwen3_5" else {}
     row.update(family=family, hidden=text["hidden_size"], layers=text["num_hidden_layers"])
-    request = dict(token_ids=[1, 2, 3], max_new_tokens=3, temperature=0, top_k=0, top_p=1, seed=0,
+    row["lengths"] = [prompt_size, 1, 1]
+    request = dict(token_ids=list(range(1, prompt_size + 1)), max_new_tokens=3, temperature=0, top_k=0, top_p=1, seed=0,
                    eos_token_ids=[], trace_top5=True)
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
     root = directory / "sums"
@@ -155,6 +157,7 @@ def probe(args, directory, row, *, peer=False):
         target.mkdir()
         trace = str(root) if key == "result" else ""
         with patch.dict(os.environ, WEAVEINFER_WORKER_SUM_TRACE_DIR=trace, WEAVEINFER_WEIGHT_OFFLOAD_TRACE="1",
+                        WEAVEINFER_WORKER_MLP_TRACE="1" if trace_mlp and trace else "0",
                         WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_SKIP_WARMUP="0",
                         WEAVEINFER_QWEN35_ENABLE_MTP="0", USE_TORCH="0"):
             native = row[key] = run_native(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
@@ -169,7 +172,7 @@ def audit(directory, row):
     workers = row["result"]["workers"]
     log = (directory / "result" / "native.stderr.log").read_text(errors="replace")
     row["close"] = verify_close(log, workers, False, check_sum=False)
-    row.update(check_sums(directory / "sums", workers, row["family"], row["layers"], row["hidden"]))
+    row.update(check_sums(directory / "sums", workers, row["family"], row["layers"], row["hidden"], row["lengths"]))
     alignment = row["generation"] = compare_generation_top5(row["result"], row["reference"])
     for key in ("exact_status", "top5_status", "top5_near_tie_status", "accepted_by", "first_divergence_token_1based"):
         row[key] = alignment.get(key)

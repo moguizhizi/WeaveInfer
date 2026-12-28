@@ -35,7 +35,7 @@ def layer_order(config):
     return ",".join(f"{index}{kind}" for index, kind in enumerate(order))
 
 
-def verify(log, root, config, report, sequences):
+def verify(log, root, config, report, sequences, lengths=LENGTHS):
     """/**
      * 核对短请求每轮只有一条实际前向命令。按各连接的序号关联双卡层序和已验证的 SUM。
      * @param log 协调器和本组两张卡共用的运行日志。
@@ -43,10 +43,11 @@ def verify(log, root, config, report, sequences):
      * @param config 原始模型配置，独立推导期望。
      * @param report 本轮正式生成的 Worker 身份，兼容入口不要求额外返回协调器 PID。
      * @param sequences 归约检查器已验证的计算指令序号。
+     * @param lengths 每条计算命令预期的 Token 数量。
      * @return 按卡保存的控制流与前向区间，任何缺失、冲突或额外单层指令均拒绝。
      */"""
     members = report["workers"]
-    require(len(members) == 2 and len(sequences) == len(LENGTHS), "incorrect TP2 evidence")
+    require(len(members) == 2 and len(sequences) == len(lengths), "incorrect TP2 evidence")
     order = layer_order(config)
     hybrid = config["model_type"] == "qwen3_5"
     owner = None
@@ -78,7 +79,7 @@ def verify(log, root, config, report, sequences):
                 "unexpected control inside this request")
         position = 0
         for index, (seq, kind, action, start, count, size) in enumerate(plans):
-            require(action == ("decode" if index else "prefill") and count == LENGTHS[index], "wrong batch")
+            require(action == ("decode" if index else "prefill") and count == lengths[index], "wrong batch")
             if hybrid:
                 # 公共单请求计划包含请求键和区间，不包含中间张量。
                 require(kind == 45 and start == position and size == 56, "unexpected public execution plan")
@@ -178,7 +179,7 @@ def audit(directory, config, row):
     """/** 仅在原始张量和生成对照均完整时关联各卡证据。 */"""
     audit_sums(directory, row)
     log = (directory / "result" / "native.stderr.log").read_text(errors="replace")
-    row["forward"] = verify(log, directory / "sums", config, row["result"], row["sequences"])
+    row["forward"] = verify(log, directory / "sums", config, row["result"], row["sequences"], row["lengths"])
 
 
 if __name__ == "__main__":

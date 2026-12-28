@@ -333,6 +333,10 @@ elif [[ ${1:-} == --partition-only ]]; then
     shift
     name=qwen35_partition
     runner=run_qwen35_partition.py
+elif [[ ${1:-} == --mlp-only ]]; then
+    shift
+    name=qwen35_mlp
+    runner=run_qwen35_mlp.py
 elif [[ ${1:-} == --forward-plan-only ]]; then
     shift
     name=forward_plan

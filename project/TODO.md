@@ -1157,7 +1157,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ3a](#tp-04aq3a) | [多卡预测记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 已完成 | 模拟 24/24 | 验收成功 | 仅检查 Python 对候选、结果、位置及采样归属的核对 |
 | [TP-04AQ3b](#tp-04aq3b) | [稠密 TP 贪心预测对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 正式进程入口已接入 | 待运行 0/8 | 未验收 | TP2、TP4 逐卡输入和进度，对照同配置普通生成 |
 | [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认，待实现 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
-| [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已确认，待实现 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
+| [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
+| [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
+| [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
 | [TP-04AQ6](#tp-04aq6) | [18.5 MTP 验证前的 Eager 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接入无验证图时的全组 Eager 回退和普通图预测历史维护 | 待验证 | 未验收 | 无共同兼容图或验证长度不同时，全组在提交前保留原候选执行 Eager |
 | [TP-04AQ6a](#tp-04aq6a) | [验证回退与普通图证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 已完成 | 模拟 20/20 | 验收成功 | 仅检查记录覆盖、各卡回放与预测历史的核对 |
 | [TP-04AQ6b](#tp-04aq6b) | [验证回退与普通图设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 正式生成对照已编码 | 待运行 0/12 | 未验收 | TP1、TP2、TP4 普通图与 Eager 验证共存 |
@@ -5572,6 +5574,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq5"></a>
 
 **TP-04AQ5｜MTP 验证图的匹配与回放**　2026-12-26 用户确认[第 18.5 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection)。保持请求数为 4，分别使用每请求 5 个和 3 个验证位置。核对全组选择对应的验证图，普通 Decode 的 Graph 4 不参与匹配。批次换序后更新本卡映射，检查各卡确实回放并遵循[集合通信顺序](#tp-04al3)，逐请求与相同输入的 Eager 验证结果对照。
+
+<a id="tp-04aq5a"></a>
+
+**TP-04AQ5a｜验证图逐卡能力与共同规格判读**　[Python 启动报告](../test/distributed/run_mtp_graph_plan.py)覆盖异构上限、非共同能力、关闭补齐、伪造交集和越界规格。`20261228T190941Z_mtp_graph_plan_98bfb3f0` 退出码 0，只检查启动报告。
+
+<a id="tp-04aq5b"></a>
+
+**TP-04AQ5b｜验证图选图与进程组计划**　[C++ 计划检查](../test/distributed/decode_graph_plan_check.cpp)验证 4 个请求每项 5 或 3 个位置，拒绝非法能力、长度和帧后缀。缺少精确规格时保留原始验证输入，实际捕获和回放另见 TP-04AQ4、TP-04AQ5。
 
 <a id="tp-04aq6"></a>
 

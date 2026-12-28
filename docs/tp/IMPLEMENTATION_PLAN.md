@@ -2824,3 +2824,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)沿用 Worker 允许的单卡普通批次范围。仅 Prefill 超出提示词或分块上限时逐项拒绝，回报原有槽和页。原始偏移、身份、代次、完成位置和采样步仍须逐项核对，失败时整批不提交。
 - CUDA C++ 前向与采样继续使用原实现。仅有效项按紧凑偏移传给本卡缓存和设备，回执按原计划顺序交付。单卡全拒绝不提交设备计算。多卡专家组禁止独立删行，空载卡仍参加必要通信。
 - [C++ 进程组检查](../../test/distributed/input_rejection_check.cpp)复用正式批次和查询接口。[Python 检查](../../test/distributed/run_qwen35_moe_rejection.py)通过后台入口 `--qwen35-moe-rejection-only` 生成小模型，逐请求对照独立标量参考并保留三级判读。模拟 19 项与单卡 6 项分别记录在 [TP-04B10f](../../project/TODO.md#tp-04b10f) 和 [TP-04B10g](../../project/TODO.md#tp-04b10g)。
+
+<a id="mtp-graph-plan"></a>
+
+### 7.138 主模型验证图的共同规格与批次计划
+
+- C++ [规格解析与选择](../../src/distributed/decode_graph_plan.h)从已加载的各卡能力中识别 `mtp_graph_B_L`。B 为真实请求数，L 为每请求的 K+1 个主模型验证位置。单卡报告先按本卡槽数和候选上限检查，[进程组](../../src/distributed/process_group.cpp)按已确认的能力交集和最小上限选择。仅精确匹配，混排、变长、无共同规格时仍用原候选按 Eager 验证。
+- C++ [批次协议](../../src/distributed/executor_protocol.h)只在含验证候选数的 MVR1 后附加 MVG1 和 L，请求数沿用原批次头。普通图仍用 DGR1。[Worker](../../src/distributed/executor_worker.cpp)在提交前核对本卡规格和全部真实行。已下发的验证图指令与本卡能力不符时报告异常，禁止各卡单独回退。
+- Python [服务适配](../../tools/weaveinfer/qwen3_process_chat.py)复核逐卡规格与交集。后台入口 `--mtp-graph-plan-only` 的 Python 模拟与 C++ 主机检查分别见 [TP-04AQ5a](../../project/TODO.md#tp-04aq5a)、[TP-04AQ5b](../../project/TODO.md#tp-04aq5b)。此项只接入计划层，模型未成功捕获并上报验证图时不选择回放。

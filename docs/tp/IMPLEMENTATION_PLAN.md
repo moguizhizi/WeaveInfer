@@ -2285,3 +2285,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 调度器](../../src/distributed/generation_round.cpp)在普通执行、归还伴随续算及恢复重试中，对照运行集合逐行确认 UUID、资源代次、已执行范围和全组占用。已经提交的三行保留原通信顺序。取消行仍计实际占页，停止交付并退出下一轮，按原代次完成归还。打开 WEAVEINFER_GENERATION_PROGRESS_TRACE 时，额外按卡记录已丢弃行的已确认位置、页数和槽位，正常服务不增加消息或同步。
 - [C++ 检查器](../../test/distributed/tp_cancel_check.cpp)在第二轮已提交、控制线程还未消费回执时发出取消。三个请求各有 128 个输入，首轮占三页，第二轮跨页后实际占六页。部分卡归还时仍保留六页，取消行交付终态时剩四页。主机检查用正式编解码生成可控的回执，设备检查由正式进程组执行，再在原组上分别独立运行同伴请求。
 - [Bash 入口](../../test/distributed/launch_qwen35_process.sh)使用 --tp-cancel-only，配合 --fixtures-only 检查合成记录，或使用已有构建产物进行主机及模型检查。[Python 判定](../../test/distributed/run_tp_cancel.py)在设备模式核对根卡采样的两步与实际交付的一步，分别对齐同伴的四个输出和独立生成结果，按 exact、top5、top5_near_tie 逐级判定。未在通信线上模拟 HTTP 取消，未通过增加跨卡等待控制时序。见 [TP-04S5](../../project/TODO.md#tp-04s5)。
+
+<a id="batch-sample-failure"></a>
+
+### 7.75 普通多请求批次的采样故障隔离
+
+- [CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用贪心及随机采样的非法分数标记。只有设备回读和流同步成功，且多卡已通过同一广播取得标记时，才允许在当前行停止后续采样。CUDA 或集合通信报错沿用进程组故障处理。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)与[批次完成逻辑](../../src/distributed/executor_batch.h)仅在独立多请求批次中保留真实前向占用，废弃所有行的输出。提前续算、共享缓存、诊断拆帧、归还窗口和未能确认的资源变化不适用。已写入的请求禁止重试和抢占，仍可按原代次归还。
+- [C++ 编解码](../../src/distributed/executor_protocol.h)仅在失败时发送 BSF1，保留失败行号、原计划和本卡占用，不传 Token。各卡必须报告相同的失败行和执行位置。[进程组](../../src/distributed/process_group.cpp)对缺卡、部分成功或错代次按原故障路径处理。[请求调度](../../src/distributed/generation_round.cpp)在整批确认后保留已有终止原因，其他批内请求按错误收尾，归还确认前继续计入页预算。批外请求可继续执行。
+- [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)使用 --batch-isolation-only。[Python](../../test/distributed/run_batch_isolation.py)的 --fixtures-only 只检查独立构造的帧，[C++ 主机检查器](../../test/distributed/batch_isolation_check.cpp)使用正式完成入口、协议和调度器，模拟采样及进程通信。模型设备故障与实际复用仍需单独验收，见 [TP-04S6](../../project/TODO.md#tp-04s6)。

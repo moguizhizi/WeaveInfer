@@ -802,6 +802,8 @@ struct ProcessGroup::Impl {
     ProcessGroupState visibleState = ProcessGroupState::Stopped; ///< 已公布的生命周期状态。
     std::string visibleError;                ///< 最近一次故障或退出诊断，重新启动时清空。
     std::vector<ProcessWorkerInfo> visibleWorkers; ///< 已公布的进程身份，不含文件描述符。
+    std::shared_ptr<WorkerReceipt> failureWatch; ///< 交接锁内登记，发布故障时取走，正常停止时丢弃。
+    bool reapTimedOut = false;                ///< 仅通信线程和加入线程后的生命周期所有者写，下一次显式启动时清除。
     int wakeFd = -1;                         ///< 当前会话的 eventfd，线程退出后才可关闭。
     std::thread io;                          ///< 本副本唯一的控制连接读写线程，兼管心跳和退出监听。
     inline static thread_local Impl *owner = nullptr; ///< 回调期间防止同步等待本线程自己的任务。
@@ -890,11 +892,18 @@ struct ProcessGroup::Impl {
         std::vector<ProcessWorkerInfo> workers;
         for (const auto &child : children) workers.push_back(child.info);
 
-        std::lock_guard<std::mutex> lock(mailbox);
-        visibleWorkers.swap(workers);
-        visibleError = error;
-        visibleState = state;
-        closing = state != ProcessGroupState::Ready;
+        std::shared_ptr<WorkerReceipt> notify;
+        {
+            std::lock_guard<std::mutex> lock(mailbox);
+            visibleWorkers.swap(workers);
+            visibleError = error;
+            visibleState = state;
+            closing = state != ProcessGroupState::Ready;
+            if (state == ProcessGroupState::Failed) notify.swap(failureWatch);
+            if (state == ProcessGroupState::Stopped) failureWatch.reset();
+        }
+        // 凭据使用调度器的交接锁，不能在本组收件锁内通知。通知本身不代表回收成功。
+        if (notify) notify->Publish();
     }
 
     /**
@@ -961,6 +970,7 @@ struct ProcessGroup::Impl {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         } while (Clock::now() < deadline);
+        if (force) reapTimedOut = true;
         return false;
     }
 
@@ -1487,6 +1497,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     }
     impl->options = options;
     impl->state = ProcessGroupState::Starting;
+    impl->reapTimedOut = false;
     impl->error.clear();
     impl->sequence = 0;
     impl->moeModel = false;
@@ -2225,7 +2236,29 @@ std::vector<Qwen3KVUsage> ProcessGroup::Qwen3KVUsages() {
     }).get();
 }
 
-void ProcessGroup::Stop() {
+void ProcessGroup::WatchFailure(std::shared_ptr<WorkerReceipt> receipt) {
+    if (!receipt) throw std::invalid_argument("missing worker group failure receipt");
+    {
+        std::lock_guard<std::mutex> lock(impl->mailbox);
+        if (impl->visibleState == ProcessGroupState::Ready && !impl->failureWatch) {
+            impl->failureWatch = std::move(receipt);
+            return;
+        }
+        if (impl->visibleState != ProcessGroupState::Failed)
+            throw std::logic_error("worker group unavailable or already watched");
+    }
+    // 空闲故障可能早于控制线程进入等待，不得因迟登记漏掉已经完成的清理。
+    receipt->Publish();
+}
+
+void ProcessGroup::Stop() { StopSession(false); }
+void ProcessGroup::StopForRebuild() { StopSession(true); }
+
+/**
+ * 加入本组的通信线程，再核实旧会话已经没有进程和控制连接。
+ * @param rebuilding 自动重建必须保留首次强制回收超时，普通退出仍可重复收尾。
+ */
+void ProcessGroup::StopSession(bool rebuilding) {
     if (Impl::owner == impl.get()) throw std::logic_error("cannot stop the group on its communication thread");
     std::lock_guard<std::mutex> lifecycleLock(impl->lifecycle);
     for (auto &task : impl->CloseQueue(true)) task(false);
@@ -2244,6 +2277,8 @@ void ProcessGroup::Stop() {
     }
     impl->state = ProcessGroupState::Stopped;
     impl->Publish();
+    if (rebuilding && impl->reapTimedOut)
+        throw std::runtime_error("automatic rebuild blocked by worker reap timeout: " + impl->error);
 }
 
 ProcessGroupState ProcessGroup::State() const {

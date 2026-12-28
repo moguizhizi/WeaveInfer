@@ -73,6 +73,7 @@ class ServiceIO {
     int interrupt = -1;        ///< 本地取消提示，供可中止的 Worker 事务监听，不承载请求内容。
     std::thread io;            ///< 本进程内唯一直接收发 Python 会话数据的线程。
     const std::shared_ptr<SchedulerWake> signal = std::make_shared<SchedulerWake>(); ///< 本副本独享，事务只共享锁和通知。
+    std::shared_ptr<WorkerReceipt> groupFailure; ///< 本次 Worker 会话的故障凭据，控制线程在启动或重建后换新。
     std::mutex &mutex = signal->mutex; ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
     std::condition_variable &available = signal->available; ///< 等待完整消息、取消、断连、异常或指定 Worker 回执。
     std::deque<Json> incoming; ///< 已收齐的命令，按会话序号交给控制线程。
@@ -331,12 +332,26 @@ public:
         return receipt.Ready(lock);
     }
 
-    /** 等待下一条完整命令。只有控制线程消费命令，干净断连时返回 false。 */
+    /**
+     * 由控制线程在开始接单前创建本次进程组的故障凭据。旧组通知不能污染新凭据。
+     * @return 转交给本组通信线程的凭据，与服务消息共用条件变量。
+     */
+    std::shared_ptr<WorkerReceipt> NewGroupWatch() {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (groupFailure && !groupFailure->Ready(lock))
+            throw std::logic_error("previous worker group watch still active");
+        groupFailure = std::make_shared<WorkerReceipt>(signal);
+        return groupFailure;
+    }
+
+    /** 等待下一条完整命令。故障优先于取走新命令，干净断连时返回 false。 */
     bool Read(Json &message) {
         std::unique_lock<std::mutex> lock(mutex);
-        available.wait(lock, [&] { return failure || eof || !incoming.empty(); });
+        const auto lost = [&] { return groupFailure && groupFailure->Ready(lock); };
+        available.wait(lock, [&] { return failure || eof || lost() || !incoming.empty(); });
         Check();
         if (eof) return false;
+        if (lost()) throw std::runtime_error("worker group failed while awaiting service request");
         message = std::move(incoming.front());
         incoming.pop_front();
         return true;

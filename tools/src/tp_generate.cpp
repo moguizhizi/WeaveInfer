@@ -317,6 +317,7 @@ Json PDOperation(ProcessGroup &group, const Json &request, std::map<std::string,
 void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdapter *legacy,
            SessionEndpoint &endpoint, bool trace, Json::object &report, SessionEndpoint *cancellation) {
     ServiceIO socket(endpoint.Descriptor(), cancellation ? cancellation->Descriptor() : -1);
+    group.WatchFailure(socket.NewGroupWatch());
     auto ready = report;
     ready["event"] = "ready";
     ready["protocol"] = 1;
@@ -341,6 +342,8 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         ready["pd_storage_protocol"] = 1;
         ready["load"] = LoadState(group);
     }
+    if (group.State() != ProcessGroupState::Ready)
+        throw std::runtime_error("worker group lost before ready: " + group.LastError());
     socket.Write(ready);
     WaitingSubmissions waiting(socket, executor, report);
     std::map<uint32_t, SessionOutput> outputs;
@@ -793,9 +796,7 @@ int main(int argc, char **argv) {
                 report["startup_attempts"] = attempts;
             };
             auto restart = [&] {
-                group.Stop();
-                if (group.State() != ProcessGroupState::Stopped || !group.Workers().empty())
-                    throw std::runtime_error("unconfirmed warmup worker cleanup");
+                group.StopForRebuild();
                 group.Start(options);
                 hardware = describeWorkers();
                 for (size_t rank = 0; rank < original.size(); ++rank) {
@@ -853,6 +854,7 @@ int main(int argc, char **argv) {
         report["group_failed"] = group.State() == ProcessGroupState::Failed;
         if (resident) ReportCleanup(*resident, report);
         auto previous = group.LastError();
+        if (!previous.empty()) report["group_error"] = previous;
         try {
             bool cacheClean = true;
             if (resident && group.State() == ProcessGroupState::Ready) {

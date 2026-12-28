@@ -400,11 +400,24 @@ public:
      */
     void Stop();
 
+    /**
+     * 为当前会话登记一个故障通知，已发布故障时立即通知。正常停止不触发。
+     * @param receipt 本组控制线程新建的凭据，不能复用其他组的事务或再次登记。
+     */
+    void WatchFailure(std::shared_ptr<WorkerReceipt> receipt);
+
+    /**
+     * 自动重建前关闭旧会话并核实回收。已强制回收超时的会话即使稍后退出也要上报隔离。
+     * @return 全部退出且未发生强制回收超时才返回，否则抛异常。设备资源还须在新组中重新核验。
+     */
+    void StopForRebuild();
+
     ProcessGroupState State() const;
     std::string LastError() const;
     std::vector<ProcessWorkerInfo> Workers() const;
 
 private:
+    void StopSession(bool rebuilding);
     /** 统一加载事务；模型类型必须由公开入口明确选择，失败终止通信组。 */
     std::vector<ProcessModelInfo> LoadModel(const std::string &directory,
         uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int timeoutMs, bool moe);
